@@ -1068,4 +1068,615 @@ describe('ManagedFxDriver real libfx@0.0.20 execution, steering, followup, adapt
       'Spend cap must not fire when model pricing is unavailable',
     );
   });
+
+  it('emits turn.failed and session.updated(error) when pre-turn budget hooks or prompt emit throw', async () => {
+    const openAiServer = createServer(async (req, res) => {
+      if (req.url?.includes('/chat/completions')) {
+        await readJsonBody(req);
+        sendOpenAiSse(res, { content: 'Should not reach LLM on pre-turn error.' });
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((resolve) => openAiServer.listen(0, '127.0.0.1', resolve));
+    const port = (openAiServer.address() as AddressInfo).port;
+    cleanups.push(() => new Promise<void>((resolve) => openAiServer.close(() => resolve())));
+
+    const baseConfig = async (): Promise<ManagedResolvedProviderConfig> => ({
+      providerId: 'openai',
+      model: 'gpt-6.3-astra',
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      apiKey: 'sk-test-preturn-err',
+      effortMode: 'auto_fast',
+    });
+
+    // Case 1: getSessionBudgetState throws
+    const events1: ManagedDriverEvent[] = [];
+    const driver1 = new ManagedFxDriver({
+      resolveProviderConfig: baseConfig,
+      instructions: () => 'Test pre-turn budget lookup throw.',
+      getSessionBudgetState: () => {
+        throw new Error('budget store unavailable');
+      },
+      onEvent: (ev) => events1.push(ev),
+    });
+    cleanups.push(() => driver1.close());
+
+    const outcome1 = await (await driver1.submitInput('sess_preturn_lookup_err', 'Hi')).completion;
+    assert.equal(outcome1.stopReason, 'error');
+    assert.match(outcome1.error ?? '', /budget store unavailable/);
+    assert.equal(driver1.isSessionRunning('sess_preturn_lookup_err'), false);
+    assert.equal(
+      events1.some((e) => e.type === 'turn.failed' && /budget store unavailable/.test(e.error)),
+      true,
+    );
+    assert.equal(
+      events1.some((e) => e.type === 'session.updated' && e.status === 'error'),
+      true,
+    );
+
+    // Case 2: onSessionBudgetUpdated throws after user approves raising cap
+    const events2: ManagedDriverEvent[] = [];
+    const driver2 = new ManagedFxDriver({
+      resolveProviderConfig: baseConfig,
+      instructions: () => 'Test pre-turn budget update throw.',
+      getSessionBudgetState: () => ({
+        currentSteps: 5,
+        maxSteps: 5,
+      }),
+      onSessionBudgetUpdated: async () => {
+        throw new Error('budget persist failed');
+      },
+      onEvent: (ev) => {
+        events2.push(ev);
+        if (ev.type === 'question.asked') {
+          void driver2.answerQuestion('sess_preturn_update_err', ev.request.requestId, {
+            budget_cap_action: 'raise_5',
+          });
+        }
+      },
+    });
+    cleanups.push(() => driver2.close());
+
+    const outcome2 = await (await driver2.submitInput('sess_preturn_update_err', 'Hi')).completion;
+    assert.equal(outcome2.stopReason, 'error');
+    assert.match(outcome2.error ?? '', /budget persist failed/);
+    assert.equal(driver2.isSessionRunning('sess_preturn_update_err'), false);
+    assert.equal(driver2.getPendingQuestion('sess_preturn_update_err'), null);
+    assert.equal(
+      events2.some((e) => e.type === 'turn.failed' && /budget persist failed/.test(e.error)),
+      true,
+    );
+    assert.equal(
+      events2.some((e) => e.type === 'session.updated' && e.status === 'error'),
+      true,
+    );
+
+    // Case 3: emitEvent throws during pre-turn budget prompt setup (question.asked)
+    const events3: ManagedDriverEvent[] = [];
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const driver3 = new ManagedFxDriver({
+        resolveProviderConfig: baseConfig,
+        instructions: () => 'Test pre-turn emit throw.',
+        getSessionBudgetState: () => ({
+          currentSteps: 5,
+          maxSteps: 5,
+        }),
+        emitEvent: (_sessionId, payload) => {
+          if (payload.type === 'question.asked') {
+            throw new Error('emit sink failure');
+          }
+        },
+        onEvent: (ev) => events3.push(ev),
+      });
+      cleanups.push(() => driver3.close());
+
+      const outcome3 = await (await driver3.submitInput('sess_preturn_emit_err', 'Hi')).completion;
+      assert.equal(outcome3.stopReason, 'error');
+      assert.match(outcome3.error ?? '', /emit sink failure/);
+      assert.equal(driver3.isSessionRunning('sess_preturn_emit_err'), false);
+      assert.equal(driver3.getPendingQuestion('sess_preturn_emit_err'), null);
+      assert.equal(
+        events3.some((e) => e.type === 'turn.failed' && /emit sink failure/.test(e.error)),
+        true,
+      );
+      assert.equal(
+        events3.some((e) => e.type === 'session.updated' && e.status === 'error'),
+        true,
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(unhandled.length, 0, 'Must not produce unhandled rejections on emit error');
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
+  it('settles prompt waits cleanly without unhandled rejections or lock deadlocks when emitEvent throws', async () => {
+    let openAiCallCount = 0;
+    const openAiServer = createServer(async (req, res) => {
+      if (req.url?.includes('/chat/completions')) {
+        await readJsonBody(req);
+        openAiCallCount += 1;
+        if (openAiCallCount === 1) {
+          sendOpenAiSse(res, {
+            toolCalls: [
+              {
+                id: 'tc_ask_emit_err',
+                name: 'ask_user_questions',
+                arguments: {
+                  questions: [
+                    {
+                      id: 'q1',
+                      question: 'Proceed?',
+                      options: [{ id: 'yes', label: 'Yes' }],
+                    },
+                  ],
+                },
+              },
+            ],
+          });
+          return;
+        }
+        if (openAiCallCount === 2) {
+          sendOpenAiSse(res, { content: 'Recovered after ask_user_questions emit error.' });
+          return;
+        }
+        if (openAiCallCount === 3) {
+          sendOpenAiSse(res, {
+            toolCalls: [{ id: 'tc_budget_emit_step1', name: 'work_tool', arguments: { n: 1 } }],
+          });
+          return;
+        }
+        if (openAiCallCount === 4) {
+          sendOpenAiSse(res, {
+            toolCalls: [{ id: 'tc_budget_emit_step2', name: 'work_tool', arguments: { n: 2 } }],
+          });
+          return;
+        }
+        if (openAiCallCount === 5) {
+          sendOpenAiSse(res, { content: 'Recovered after mid-turn budget emit error.' });
+          return;
+        }
+        if (openAiCallCount === 6) {
+          sendOpenAiSse(res, {
+            toolCalls: [{ id: 'tc_after_unlock', name: 'work_tool', arguments: { n: 3 } }],
+          });
+          return;
+        }
+        sendOpenAiSse(res, { content: 'Subsequent tool call ran without deadlock.' });
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((resolve) => openAiServer.listen(0, '127.0.0.1', resolve));
+    const port = (openAiServer.address() as AddressInfo).port;
+    cleanups.push(() => new Promise<void>((resolve) => openAiServer.close(() => resolve())));
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+
+    try {
+      // Subcase A: emitEvent throws during ask_user_questions
+      const eventsAsk: ManagedDriverEvent[] = [];
+      const driverAsk = new ManagedFxDriver({
+        resolveProviderConfig: async (): Promise<ManagedResolvedProviderConfig> => ({
+          providerId: 'openai',
+          model: 'gpt-6.3-astra',
+          baseUrl: `http://127.0.0.1:${port}/v1`,
+          apiKey: 'sk-test-emit-err',
+          effortMode: 'auto_fast',
+        }),
+        instructions: () => 'Ask a question.',
+        emitEvent: (_sessionId, payload) => {
+          if (payload.type === 'question.asked') {
+            throw new Error('question emit failed');
+          }
+        },
+        onEvent: (ev) => eventsAsk.push(ev),
+      });
+      cleanups.push(() => driverAsk.close());
+
+      const askOutcome = await (await driverAsk.submitInput('sess_ask_emit_err', 'Ask me')).completion;
+      assert.equal(askOutcome.stopReason, 'end_turn');
+      assert.equal(askOutcome.text, 'Recovered after ask_user_questions emit error.');
+      assert.equal(driverAsk.getPendingQuestion('sess_ask_emit_err'), null);
+      assert.equal(driverAsk.isSessionRunning('sess_ask_emit_err'), false);
+
+      // Subcase B: emitEvent throws during mid-turn budget-cap prompt inside withSessionBudgetLock
+      let failQuestionEmit = true;
+      let maxSteps: number | null = 1;
+      const executed: number[] = [];
+
+      const driverBudget = new ManagedFxDriver({
+        resolveProviderConfig: async (): Promise<ManagedResolvedProviderConfig> => ({
+          providerId: 'openai',
+          model: 'gpt-6.3-astra',
+          baseUrl: `http://127.0.0.1:${port}/v1`,
+          apiKey: 'sk-test-emit-err',
+          effortMode: 'auto_fast',
+        }),
+        instructions: () => 'Run work_tool.',
+        tools: () => [
+          {
+            name: 'work_tool',
+            description: 'Does work',
+            idempotent: true,
+            inputSchema: { type: 'object', properties: { n: { type: 'number' } } },
+            execute: async (args) => {
+              const n = Number((args as { n?: number }).n ?? 0);
+              executed.push(n);
+              return { ok: true, n };
+            },
+          },
+        ],
+        getSessionBudgetState: () => ({
+          currentSteps: 0,
+          maxSteps,
+        }),
+        emitEvent: (_sessionId, payload) => {
+          if (failQuestionEmit && payload.type === 'question.asked') {
+            throw new Error('mid-turn budget emit failed');
+          }
+        },
+      });
+      cleanups.push(() => driverBudget.close());
+
+      const budgetOutcome1 = await (
+        await driverBudget.submitInput('sess_mid_emit_err', 'Run tool')
+      ).completion;
+      assert.equal(budgetOutcome1.stopReason, 'end_turn');
+      assert.equal(driverBudget.getPendingQuestion('sess_mid_emit_err'), null);
+      assert.deepEqual(executed, [1], 'Step 2 must not execute when mid-turn budget prompt emit fails');
+
+      // Now raise cap and ensure budgetGateLocks was released so a second turn runs cleanly!
+      failQuestionEmit = false;
+      maxSteps = 10;
+      const budgetOutcome2 = await (
+        await driverBudget.submitInput('sess_mid_emit_err', 'Run tool again')
+      ).completion;
+      assert.equal(budgetOutcome2.stopReason, 'end_turn');
+      assert.equal(budgetOutcome2.text, 'Subsequent tool call ran without deadlock.');
+      assert.deepEqual(executed, [1, 3]);
+
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(unhandled.length, 0, 'Must not produce unhandled rejections');
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
+  it('expires unanswered user questions and budget prompts at configured timeouts and releases locks', async () => {
+    let openAiCallCount = 0;
+    const openAiServer = createServer(async (req, res) => {
+      if (req.url?.includes('/chat/completions')) {
+        await readJsonBody(req);
+        openAiCallCount += 1;
+        if (openAiCallCount === 1) {
+          sendOpenAiSse(res, {
+            toolCalls: [
+              {
+                id: 'tc_ask_timeout',
+                name: 'ask_user_questions',
+                arguments: {
+                  questions: [
+                    {
+                      id: 'q1',
+                      question: 'Choose a color',
+                      options: [{ id: 'blue', label: 'Blue' }],
+                    },
+                  ],
+                },
+              },
+            ],
+          });
+          return;
+        }
+        if (openAiCallCount === 2) {
+          sendOpenAiSse(res, { content: 'Continued after question timeout.' });
+          return;
+        }
+        if (openAiCallCount === 3) {
+          sendOpenAiSse(res, {
+            toolCalls: [{ id: 'tc_budget_timeout_step1', name: 'work_tool', arguments: { n: 1 } }],
+          });
+          return;
+        }
+        if (openAiCallCount === 4) {
+          sendOpenAiSse(res, {
+            toolCalls: [{ id: 'tc_budget_timeout_step2', name: 'work_tool', arguments: { n: 2 } }],
+          });
+          return;
+        }
+        if (openAiCallCount === 5) {
+          sendOpenAiSse(res, {
+            toolCalls: [{ id: 'tc_budget_after_timeout', name: 'work_tool', arguments: { n: 3 } }],
+          });
+          return;
+        }
+        sendOpenAiSse(res, { content: 'Ran after budget timeout unlocked session.' });
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((resolve) => openAiServer.listen(0, '127.0.0.1', resolve));
+    const port = (openAiServer.address() as AddressInfo).port;
+    cleanups.push(() => new Promise<void>((resolve) => openAiServer.close(() => resolve())));
+
+    // Subcase A: ask_user_questions times out
+    const askEvents: ManagedDriverEvent[] = [];
+    const driverAsk = new ManagedFxDriver({
+      resolveProviderConfig: async (): Promise<ManagedResolvedProviderConfig> => ({
+        providerId: 'openai',
+        model: 'gpt-6.3-astra',
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        apiKey: 'sk-test-timeout',
+        effortMode: 'auto_fast',
+      }),
+      instructions: () => 'Ask a question.',
+      questionTimeoutMs: 40,
+      onEvent: (ev) => askEvents.push(ev),
+    });
+    cleanups.push(() => driverAsk.close());
+
+    const askOutcome = await (await driverAsk.submitInput('sess_q_timeout', 'Ask')).completion;
+    assert.equal(askOutcome.stopReason, 'end_turn');
+    assert.equal(askOutcome.text, 'Continued after question timeout.');
+    assert.equal(driverAsk.getPendingQuestion('sess_q_timeout'), null);
+    assert.equal(driverAsk.isSessionRunning('sess_q_timeout'), false);
+    const askStatuses = askEvents
+      .filter((e): e is Extract<ManagedDriverEvent, { type: 'session.updated' }> => e.type === 'session.updated')
+      .map((e) => e.status);
+    assert.ok(askStatuses.includes('waiting_question'));
+    assert.equal(askStatuses[askStatuses.length - 1], 'idle');
+
+    // Subcase B: mid-turn budget_cap prompt times out, releases budgetGateLocks & activeRuns, transitions out of waiting_question
+    const budgetEvents: ManagedDriverEvent[] = [];
+    let maxSteps: number | null = 1;
+    const executed: number[] = [];
+
+    const driverBudget = new ManagedFxDriver({
+      resolveProviderConfig: async (): Promise<ManagedResolvedProviderConfig> => ({
+        providerId: 'openai',
+        model: 'gpt-6.3-astra',
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        apiKey: 'sk-test-timeout',
+        effortMode: 'auto_fast',
+      }),
+      instructions: () => 'Run work_tool.',
+      budgetPromptTimeoutMs: 40,
+      tools: () => [
+        {
+          name: 'work_tool',
+          description: 'Does work',
+          idempotent: true,
+          inputSchema: { type: 'object', properties: { n: { type: 'number' } } },
+          execute: async (args) => {
+            const n = Number((args as { n?: number }).n ?? 0);
+            executed.push(n);
+            return { ok: true, n };
+          },
+        },
+      ],
+      getSessionBudgetState: () => ({ currentSteps: 0, maxSteps }),
+      onEvent: (ev) => {
+        budgetEvents.push(ev);
+      },
+    });
+    cleanups.push(() => driverBudget.close());
+
+    const budgetOutcome = await (
+      await driverBudget.submitInput('sess_b_timeout', 'Do work')
+    ).completion;
+    assert.equal(budgetOutcome.stopReason, 'cancelled');
+    assert.equal(driverBudget.getPendingQuestion('sess_b_timeout'), null);
+    assert.equal(driverBudget.isSessionRunning('sess_b_timeout'), false);
+    assert.deepEqual(executed, [1], 'Timed out mid-turn budget prompt must not allow step 2 execution');
+    const budgetStatuses = budgetEvents
+      .filter((e): e is Extract<ManagedDriverEvent, { type: 'session.updated' }> => e.type === 'session.updated')
+      .map((e) => e.status);
+    assert.ok(budgetStatuses.includes('waiting_question'));
+    assert.equal(budgetStatuses[budgetStatuses.length - 1], 'cancelled');
+
+    // Verify budgetGateLocks was released by running another turn after raising cap
+    maxSteps = 10;
+    const afterTimeoutOutcome = await (
+      await driverBudget.submitInput('sess_b_timeout', 'Retry after cap raise')
+    ).completion;
+    assert.equal(afterTimeoutOutcome.stopReason, 'end_turn');
+    assert.equal(afterTimeoutOutcome.text, 'Ran after budget timeout unlocked session.');
+    assert.deepEqual(executed, [1, 3]);
+  });
+
+  it('settles all queued follow-up promises with stopReason cancelled when a budget-cap prompt is stopped or declined', async () => {
+    const openAiServer = createServer(async (req, res) => {
+      if (req.url?.includes('/chat/completions')) {
+        await readJsonBody(req);
+        sendOpenAiSse(res, { content: 'Should not run after budget stop.' });
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((resolve) => openAiServer.listen(0, '127.0.0.1', resolve));
+    const port = (openAiServer.address() as AddressInfo).port;
+    cleanups.push(() => new Promise<void>((resolve) => openAiServer.close(() => resolve())));
+
+    const runStopCase = async (
+      sessionId: string,
+      answerPayload: { budget_cap_action: string } | { action: 'declined'; answers: Record<string, never> },
+    ) => {
+      let resolvePromptReady!: (requestId: string) => void;
+      const promptReady = new Promise<string>((resolve) => {
+        resolvePromptReady = resolve;
+      });
+
+      const driver = new ManagedFxDriver({
+        resolveProviderConfig: async (): Promise<ManagedResolvedProviderConfig> => ({
+          providerId: 'openai',
+          model: 'gpt-6.3-astra',
+          baseUrl: `http://127.0.0.1:${port}/v1`,
+          apiKey: 'sk-test-budget-stop-queue',
+          effortMode: 'auto_fast',
+        }),
+        instructions: () => 'Test budget stop queue settlement.',
+        getSessionBudgetState: () => ({
+          currentSteps: 5,
+          maxSteps: 5,
+        }),
+        onEvent: (ev) => {
+          if (ev.type === 'question.asked') {
+            resolvePromptReady(ev.request.requestId);
+          }
+        },
+      });
+      cleanups.push(() => driver.close());
+
+      const first = await driver.submitInput(sessionId, 'Initial turn');
+      const requestId = await promptReady;
+
+      const followup1 = await driver.submitInput(sessionId, 'Followup 1', { mode: 'followup' });
+      const followup2 = await driver.submitInput(sessionId, 'Followup 2', { mode: 'followup' });
+      assert.equal(followup1.action, 'queued_followup');
+      assert.equal(followup2.action, 'queued_followup');
+
+      await driver.answerQuestion(sessionId, requestId, answerPayload);
+
+      const [firstDone, f1Done, f2Done] = await Promise.all([
+        first.completion,
+        followup1.completion,
+        followup2.completion,
+      ]);
+      assert.equal(firstDone.stopReason, 'cancelled');
+      assert.equal(f1Done.stopReason, 'cancelled');
+      assert.equal(f2Done.stopReason, 'cancelled');
+      assert.equal(driver.isSessionRunning(sessionId), false);
+    };
+
+    await runStopCase('sess_budget_stop_queue', { budget_cap_action: 'stop' });
+    await runStopCase('sess_budget_decline_queue', { action: 'declined', answers: {} });
+  });
+
+  it('preserves active budget-cap prompt and queues input when submitInput is called with mode steer or auto', async () => {
+    let openAiCallCount = 0;
+    const receivedUserPrompts: string[] = [];
+    const openAiServer = createServer(async (req, res) => {
+      if (req.url?.includes('/chat/completions')) {
+        const body = await readJsonBody(req);
+        const messages = Array.isArray(body.messages)
+          ? (body.messages as Array<{ role?: string; content?: string }>)
+          : [];
+        const lastUser = [...messages].reverse().find((m) => m.role === 'user');
+        if (typeof lastUser?.content === 'string') {
+          receivedUserPrompts.push(lastUser.content);
+        }
+        openAiCallCount += 1;
+        if (openAiCallCount === 1) {
+          sendOpenAiSse(res, {
+            toolCalls: [{ id: 'tc_steer_cap_1', name: 'echo_tool', arguments: { step: 1 } }],
+          });
+          return;
+        }
+        if (openAiCallCount === 2) {
+          sendOpenAiSse(res, {
+            toolCalls: [{ id: 'tc_steer_cap_2', name: 'echo_tool', arguments: { step: 2 } }],
+          });
+          return;
+        }
+        if (openAiCallCount === 3) {
+          sendOpenAiSse(res, { content: 'Primary turn finished after cap raise.' });
+          return;
+        }
+        sendOpenAiSse(res, { content: `Handled queued guidance #${openAiCallCount - 3}.` });
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((resolve) => openAiServer.listen(0, '127.0.0.1', resolve));
+    const port = (openAiServer.address() as AddressInfo).port;
+    cleanups.push(() => new Promise<void>((resolve) => openAiServer.close(() => resolve())));
+
+    let budgetState: { maxSteps?: number | null; maxSpendUsd?: number | null } = { maxSteps: 1 };
+    const executedSteps: number[] = [];
+    let resolveBudgetPrompt!: (requestId: string) => void;
+    const budgetPromptReady = new Promise<string>((resolve) => {
+      resolveBudgetPrompt = resolve;
+    });
+
+    const driver = new ManagedFxDriver({
+      resolveProviderConfig: async (): Promise<ManagedResolvedProviderConfig> => ({
+        providerId: 'openai',
+        model: 'gpt-6.3-astra',
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        apiKey: 'sk-test-steer-budget',
+        effortMode: 'auto_fast',
+      }),
+      instructions: () => 'Execute echo_tool.',
+      tools: () => [
+        {
+          name: 'echo_tool',
+          description: 'Echo step',
+          idempotent: true,
+          inputSchema: { type: 'object', properties: { step: { type: 'number' } } },
+          execute: async (args) => {
+            const step = Number((args as { step?: number }).step ?? 0);
+            executedSteps.push(step);
+            return { ok: true, step };
+          },
+        },
+      ],
+      getSessionBudgetState: () => ({
+        currentSteps: 0,
+        maxSteps: budgetState.maxSteps,
+      }),
+      onSessionBudgetUpdated: (_sessionId, updated) => {
+        budgetState = { ...updated };
+      },
+      onEvent: (ev) => {
+        if (ev.type === 'question.asked' && ev.request.requestId.startsWith('qreq_budget_')) {
+          resolveBudgetPrompt(ev.request.requestId);
+        }
+      },
+    });
+    cleanups.push(() => driver.close());
+
+    const sessionId = 'sess_steer_during_budget';
+    const primary = await driver.submitInput(sessionId, 'Run two steps');
+    const budgetRequestId = await budgetPromptReady;
+
+    // Live steer & auto input arrive while paused on the budget-cap prompt
+    const steerAttempt = await driver.submitInput(sessionId, 'Focus on summary after step 2', {
+      mode: 'steer',
+    });
+    const autoAttempt = await driver.submitInput(sessionId, 'Also include bullet points', {
+      mode: 'auto',
+    });
+
+    assert.equal(steerAttempt.action, 'queued_followup');
+    assert.equal(autoAttempt.action, 'queued_followup');
+    assert.equal(
+      driver.getPendingQuestion(sessionId)?.requestId,
+      budgetRequestId,
+      'Budget-cap prompt must remain active after live steer/auto input',
+    );
+    assert.equal(driver.isSessionRunning(sessionId), true);
+
+    // Approve raising the cap -> primary turn resumes and finishes, then queued inputs run cleanly
+    await driver.answerQuestion(sessionId, budgetRequestId, { budget_cap_action: 'raise_5' });
+
+    const [primaryDone, steerDone, autoDone] = await Promise.all([
+      primary.completion,
+      steerAttempt.completion,
+      autoAttempt.completion,
+    ]);
+    assert.equal(primaryDone.stopReason, 'end_turn');
+    assert.equal(primaryDone.text, 'Primary turn finished after cap raise.');
+    assert.deepEqual(executedSteps, [1, 2]);
+    assert.equal(steerDone.stopReason, 'end_turn');
+    assert.equal(autoDone.stopReason, 'end_turn');
+    assert.ok(receivedUserPrompts.includes('Focus on summary after step 2'));
+    assert.ok(receivedUserPrompts.includes('Also include bullet points'));
+  });
 });

@@ -1247,6 +1247,40 @@ export function createDurableManagedAgentBackend(
         throw err;
       }
 
+      if (submitted.action === 'started' || submitted.action === 'queued_followup') {
+        void submitted.completion.catch((err) => {
+          const errorMsg = err instanceof Error ? err.message : String(err);
+          try {
+            if (submitted.turnId) {
+              activeTurnIds.delete(submitted.turnId);
+              inflightTurns.delete(submitted.turnId);
+            }
+            persistedUserMessages.delete(submitted.messageId);
+            activeTurnSessions.delete(sessionId);
+            const current = store.getSession(sessionId);
+            if (
+              current &&
+              (current.status === 'running' ||
+                current.status === 'waiting_question' ||
+                current.status === 'waiting_human')
+            ) {
+              store.updateSession(sessionId, {
+                status: 'error',
+                pendingQuestion: null,
+                lastMessagePreview: errorMsg,
+                emitEvent: true,
+              });
+            }
+            factoryCtx.onTurnFinished({
+              sessionId,
+              hasRemainingActiveTurns: activeTurnIds.size > 0,
+            });
+          } catch {
+            // Best-effort cleanup on unexpected completion rejection
+          }
+        });
+      }
+
       if (submitted.action === 'steered') {
         store.appendMessage({
           id: submitted.messageId,
