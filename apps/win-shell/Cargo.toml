@@ -25,7 +25,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.33"
-windows = { version = "0.58", features = ["Win32_System_WinRT"] }
+windows = { version = "0.101", features = ["Win32_System_WinRT"] }
 windows-sys = { version = "0.59", features = [
   "Win32_Foundation",
   "Win32_Globalization",
