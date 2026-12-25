@@ -1049,10 +1049,10 @@ export function encodePcm16FramesToWavBase64(
  */
 export class WebRtcPreRollAudioBridge {
   private readonly ctx: AudioContext;
-  private readonly rawMicStream: MediaStream;
+  private rawMicStream: MediaStream;
   private readonly onEarlySpeechReady?: (payload: WebRtcPreRollEarlySpeechPayload) => void;
   private readonly replaySafetyTimeoutMs?: number;
-  private readonly micSource: MediaStreamAudioSourceNode;
+  private micSource: MediaStreamAudioSourceNode;
   private readonly analyser: AnalyserNode;
   private readonly analyserBuf: Float32Array;
   private readonly frames: Array<{ pcm: Int16Array; rms: number }> = [];
@@ -1116,6 +1116,51 @@ export class WebRtcPreRollAudioBridge {
 
   get outboundStream(): MediaStream {
     return this.txDest?.stream ?? this.rawMicStream;
+  }
+
+  get isPreRollOutboundActive(): boolean {
+    return !this.disposed && this.txDest !== null;
+  }
+
+  private getLiveRawMicTrack(): MediaStreamTrack | null {
+    const tracks = this.rawMicStream.getAudioTracks();
+    for (const track of tracks) {
+      if (track && track.readyState !== 'ended') {
+        return track;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Rebinds the pre-roll bridge to a replacement microphone stream after hardware
+   * disconnect or `devicechange` recovery without creating a new `AudioContext`.
+   */
+  replaceRawMicStream(nextStream: MediaStream): void {
+    if (this.disposed || this.ctx.state === 'closed') return;
+    if (this.rawMicStream === nextStream) return;
+    this.rawMicStream = nextStream;
+
+    let nextMicSource: MediaStreamAudioSourceNode;
+    try {
+      nextMicSource = this.ctx.createMediaStreamSource(nextStream);
+    } catch {
+      return;
+    }
+
+    const prevMicSource = this.micSource;
+    this.micSource = nextMicSource;
+    this.micCapture?.replaceSource(nextMicSource);
+    try {
+      prevMicSource.disconnect();
+    } catch {
+      // Ignore
+    }
+    try {
+      nextMicSource.connect(this.analyser);
+    } catch {
+      // Ignore
+    }
   }
 
   private pushCapturedFrame(pcm: Int16Array, rms: number): void {
@@ -1274,7 +1319,7 @@ export class WebRtcPreRollAudioBridge {
     this.stopPreRollCapture();
 
     const captured = this.frames.splice(0, this.frames.length);
-    const rawMicTrack = this.rawMicStream.getAudioTracks()[0] ?? null;
+    const rawMicTrack = this.getLiveRawMicTrack();
     if (sender && rawMicTrack && typeof sender.replaceTrack === 'function') {
       void sender.replaceTrack(rawMicTrack).catch(() => undefined);
     }
@@ -1318,12 +1363,12 @@ export class WebRtcPreRollAudioBridge {
     this.stopPreRollCapture();
 
     const captured = this.frames.splice(0, this.frames.length);
-    const rawMicTrack = this.rawMicStream.getAudioTracks()[0] ?? null;
     let swapped = false;
     const swapToRawMic = () => {
       if (swapped || this.disposed) return;
       swapped = true;
       this.clearReplaySafetyTimer();
+      const rawMicTrack = this.getLiveRawMicTrack();
       if (sender && rawMicTrack && typeof sender.replaceTrack === 'function') {
         void sender.replaceTrack(rawMicTrack).catch(() => undefined);
       }

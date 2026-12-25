@@ -8,10 +8,16 @@ export interface WorkerReplyBase {
   error?: string;
 }
 
+const DEFAULT_IDLE_TIMEOUT_MS = 30_000;
+const DEFAULT_JOB_TIMEOUT_MS = 15_000;
+
 export interface SingletonWorkerPoolOptions<TReply extends WorkerReplyBase, TResult> {
   label: string;
   scriptName: string;
   idleTimeoutMs?: number;
+  jobTimeoutMs?: number;
+  workerUrl?: URL;
+  createWorker?: (workerUrl: URL) => Worker;
   parseReply: (msg: TReply) => TResult | null;
 }
 
@@ -32,17 +38,26 @@ export function createSingletonWorkerPool<TReply extends WorkerReplyBase, TResul
   options: SingletonWorkerPoolOptions<TReply, TResult>,
 ): SingletonWorkerPool<TResult> {
   const { label, scriptName, parseReply } = options;
-  const idleTimeoutMs = options.idleTimeoutMs ?? 30_000;
+  const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
+  const jobTimeoutMs = options.jobTimeoutMs ?? DEFAULT_JOB_TIMEOUT_MS;
+  const createWorker = options.createWorker ?? ((url: URL) => new Worker(url));
 
   let worker: Worker | null = null;
   let seq = 0;
   let idleTimer: ReturnType<typeof setTimeout> | null = null;
   const pending = new Map<
     number,
-    { resolve: (result: TResult) => void; reject: (err: Error) => void }
+    {
+      resolve: (result: TResult) => void;
+      reject: (err: Error) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
   >();
 
   function resolveWorkerUrl(): URL | null {
+    if (options.workerUrl) {
+      return options.workerUrl;
+    }
     try {
       const sibling = new URL(`./${scriptName}`, import.meta.url);
       if (existsSync(fileURLToPath(sibling))) {
@@ -68,11 +83,14 @@ export function createSingletonWorkerPool<TReply extends WorkerReplyBase, TResul
     if (w) {
       void w.terminate().catch(() => null);
     }
-    if (err) {
-      for (const entry of pending.values()) {
-        entry.reject(err);
-      }
+    if (pending.size > 0) {
+      const reason = err ?? new Error(`${label} worker torn down`);
+      const entries = Array.from(pending.values());
       pending.clear();
+      for (const entry of entries) {
+        clearTimeout(entry.timer);
+        entry.reject(reason);
+      }
     }
   }
 
@@ -93,11 +111,13 @@ export function createSingletonWorkerPool<TReply extends WorkerReplyBase, TResul
 
   function getOrSpawnWorker(workerUrl: URL): Worker {
     if (!worker) {
-      const w = new Worker(workerUrl);
+      const w = createWorker(workerUrl);
       w.on('message', (msg: TReply) => {
+        if (worker !== w) return;
         const entry = pending.get(msg.id);
         if (!entry) return;
         pending.delete(msg.id);
+        clearTimeout(entry.timer);
         scheduleIdle();
         if (msg.ok) {
           const parsed = parseReply(msg);
@@ -107,6 +127,12 @@ export function createSingletonWorkerPool<TReply extends WorkerReplyBase, TResul
           }
         }
         entry.reject(new Error(msg.error || `${label} worker failed`));
+      });
+      w.on('messageerror', (err) => {
+        if (worker === w) {
+          const detail = err instanceof Error ? err.message : String(err);
+          teardown(new Error(`${label} worker message deserialization error: ${detail}`));
+        }
       });
       w.on('error', (err) => {
         if (worker === w) {
@@ -138,11 +164,17 @@ export function createSingletonWorkerPool<TReply extends WorkerReplyBase, TResul
       const { message, transferList } = buildMessage(id);
       const w = getOrSpawnWorker(workerUrl);
       return await new Promise<TResult>((resolve, reject) => {
-        pending.set(id, { resolve, reject });
+        const timer = setTimeout(() => {
+          if (!pending.has(id)) return;
+          teardown(new Error(`${label} worker job timed out after ${jobTimeoutMs}ms`));
+        }, jobTimeoutMs);
+        timer.unref();
+        pending.set(id, { resolve, reject, timer });
         try {
           w.postMessage(message, transferList);
         } catch (err) {
           pending.delete(id);
+          clearTimeout(timer);
           scheduleIdle();
           reject(err instanceof Error ? err : new Error(String(err)));
         }
