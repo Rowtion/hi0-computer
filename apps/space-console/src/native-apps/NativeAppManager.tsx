@@ -27,6 +27,25 @@ const Hi0ActivityApp = lazyWithReload(() =>
 
 export type NativeAppId = 'activity';
 
+export const ACTIVITY_OUTPUTS_TARGET = 'outputs';
+
+export function parseActivityTarget(targetPath?: string | null): {
+  initialGalleryView: boolean;
+  initialManagedSessionId: string | null;
+} {
+  if (targetPath === ACTIVITY_OUTPUTS_TARGET) {
+    return { initialGalleryView: true, initialManagedSessionId: null };
+  }
+  if (targetPath && targetPath.startsWith('managed:')) {
+    const sessionId = targetPath.slice('managed:'.length);
+    return {
+      initialGalleryView: false,
+      initialManagedSessionId: sessionId.length > 0 ? sessionId : null,
+    };
+  }
+  return { initialGalleryView: false, initialManagedSessionId: null };
+}
+
 export interface NativeAppWindowState {
   id: NativeAppId;
   open: boolean;
@@ -115,16 +134,26 @@ export const NativeAppManager = memo(function NativeAppManager({
     return t('outputs.host.openFolder');
   }, [t, locale]);
   const [searchSignal, setSearchSignal] = useState(0);
+  const [gallerySignal, setGallerySignal] = useState(0);
   const headerDragProps = useWindowDrag({
     excludeSelector: 'button, a, input, [role="tab"], .hi0-act-fullscreen__actions',
   });
 
   const st = windows.activity;
   const isOpen = Boolean(st?.open && !st.minimized);
-  const initialManagedSessionId =
-    st?.targetPath && st.targetPath.startsWith('managed:')
-      ? st.targetPath.slice('managed:'.length)
-      : null;
+  const { initialGalleryView, initialManagedSessionId } = parseActivityTarget(st?.targetPath);
+  const prevActivityZRef = useRef<number | undefined>(st?.zIndex);
+
+  useEffect(() => {
+    if (isOpen && initialGalleryView && st?.zIndex !== prevActivityZRef.current) {
+      setGallerySignal((s) => s + 1);
+    }
+    prevActivityZRef.current = st?.zIndex;
+  }, [isOpen, initialGalleryView, st?.zIndex]);
+
+  const handleOpenOutputs = useCallback(() => {
+    setGallerySignal((s) => s + 1);
+  }, []);
 
   useEscapeLayer(isOpen, ESCAPE_LAYER_PRIORITY.ACTIVITY, () => onClose('activity'));
 
@@ -232,9 +261,12 @@ export const NativeAppManager = memo(function NativeAppManager({
                   entries={activityEntries}
                   liveHierarchies={liveHierarchies}
                   recentOutputs={recentOutputs}
+                  initialGalleryView={initialGalleryView}
+                  galleryFocusSignal={gallerySignal}
                   initialManagedSessionId={initialManagedSessionId}
                   searchFocusSignal={searchSignal}
                   onOpenOutput={(p, siblings, originRect) => onOpenQuickLook(p, siblings, originRect)}
+                  onOpenOutputs={handleOpenOutputs}
                   onUploadFiles={handleOpenUploadPicker}
                   uploadingFiles={uploadProgress !== null}
                   onOpenMcpSettings={onOpenMcpSettings}
