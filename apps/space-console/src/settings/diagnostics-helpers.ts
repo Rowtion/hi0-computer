@@ -114,7 +114,7 @@ const DOCTOR_CODE_KEYS: Record<string, DoctorCodeKeys> = {
   },
 };
 
-export interface LocalizedDoctorCheck {
+interface LocalizedDoctorCheck {
   label: string;
   detail: string;
   advice?: string;

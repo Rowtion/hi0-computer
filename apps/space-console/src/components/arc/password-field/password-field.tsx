@@ -1,14 +1,17 @@
 "use client";
 
 import { useId, useState } from "react";
-import type { InputHTMLAttributes, Ref } from "react";
+import type { InputHTMLAttributes, ReactNode, Ref } from "react";
 import { Eye, EyeOff } from "lucide-react";
 import styles from "./password-field.module.css";
 
 export interface PasswordFieldProps extends Omit<InputHTMLAttributes<HTMLInputElement>, "type"> {
   label: string;
+  hideLabel?: boolean;
+  labelAccessory?: ReactNode;
   description?: string;
   error?: string;
+  errorDataCode?: string;
   revealAriaLabel?: string;
   concealAriaLabel?: string;
   ref?: Ref<HTMLInputElement>;
@@ -16,8 +19,11 @@ export interface PasswordFieldProps extends Omit<InputHTMLAttributes<HTMLInputEl
 
 export function PasswordField({
   label,
+  hideLabel = false,
+  labelAccessory,
   description,
   error,
+  errorDataCode,
   revealAriaLabel = "Show secret",
   concealAriaLabel = "Hide secret",
   id,
@@ -37,9 +43,18 @@ export function PasswordField({
 
     return (
       <div className={styles.field}>
-        <label className={styles.label} htmlFor={controlId}>
-          {label}
-        </label>
+        {labelAccessory && !hideLabel ? (
+          <div className={styles.labelRow}>
+            <label className={styles.label} htmlFor={controlId}>
+              {label}
+            </label>
+            {labelAccessory}
+          </div>
+        ) : (
+          <label className={hideLabel ? styles.srOnly : styles.label} htmlFor={controlId}>
+            {label}
+          </label>
+        )}
         <div className={styles.controlWrap}>
           <input
             {...props}
@@ -74,7 +89,12 @@ export function PasswordField({
           </span>
         ) : null}
         {error ? (
-          <span id={errorId} className={styles.error} role="alert">
+          <span
+            id={errorId}
+            className={styles.error}
+            role="alert"
+            data-error-code={errorDataCode || undefined}
+          >
             {error}
           </span>
         ) : null}

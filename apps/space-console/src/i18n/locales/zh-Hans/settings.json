@@ -483,5 +483,7 @@
   "settings.network.desc": "管理出站联网策略与允许访问的域名白名单",
   "settings.route.generalMaintenance": "维护与重置",
   "settings.general.maintenanceTitle": "维护与重置",
-  "settings.general.maintenanceDesc": "清除浏览器登录态、重置容器环境或卸载 Hi0"
+  "settings.general.maintenanceDesc": "清除浏览器登录态、重置容器环境或卸载 Hi0",
+  "settings.agent.oauthDisconnectAria": "断开订阅账号连接",
+  "settings.agent.removeProviderAria": "移除 {{name}}"
 }

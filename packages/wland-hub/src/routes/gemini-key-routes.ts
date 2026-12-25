@@ -1,6 +1,9 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
+  type GeminiKeyPublicStatus,
   type GeminiKeyVault,
+  GeminiVaultError,
+  type GeminiVaultErrorCode,
   validateGeminiApiKey,
 } from '../gemini-key-vault.js';
 import type { ManagedAgentHost } from '../managed-agent-host.js';
@@ -97,7 +100,26 @@ export function createGeminiKeyRouteController(
       }
 
       const verifiedAt = verified ? Date.now() : undefined;
-      const status = vault.setKey(rawKey, { verifiedAt });
+      let status: GeminiKeyPublicStatus;
+      try {
+        status = vault.setKey(rawKey, { verifiedAt });
+      } catch (err) {
+        if (err instanceof GeminiVaultError) {
+          sendJson(res, err.status, {
+            ok: false,
+            code: err.code,
+            error: err.message,
+          });
+          return true;
+        }
+        const fallbackCode: GeminiVaultErrorCode = 'VAULT_WRITE_FAILED';
+        sendJson(res, 500, {
+          ok: false,
+          code: fallbackCode,
+          error: 'Failed to save the Gemini API key to the local credential vault.',
+        });
+        return true;
+      }
 
       // Synchronize managed agent provider metadata (session-store routes gemini key through vault, never plaintext SQLite)
       try {

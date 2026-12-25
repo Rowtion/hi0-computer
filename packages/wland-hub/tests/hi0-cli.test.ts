@@ -167,7 +167,7 @@ test('runDoctor reports pass when runtime, hub, clients, and skill are healthy',
   const home = makeTempHome();
   try {
     mkdirSync(join(home, '.codex'), { recursive: true });
-    runInit({ clients: ['codex'] }, { homeDir: home, hubUrl: 'http://127.0.0.1:1108' });
+    runInit({}, { homeDir: home, hubUrl: 'http://127.0.0.1:1108' });
 
     const mockExec = async (file: string, args: string[]): Promise<ExecResult> => {
       if (file === 'container' && args[0] === '--version') {
@@ -325,7 +325,7 @@ test('hi0 uninstall previews without --yes and executes cleanup when --yes is pa
   const home = makeTempHome();
   try {
     mkdirSync(join(home, '.codex'), { recursive: true });
-    runInit({ clients: ['codex'] }, { homeDir: home, hubUrl: 'http://127.0.0.1:1108' });
+    runInit({}, { homeDir: home, hubUrl: 'http://127.0.0.1:1108' });
 
     const baseDataDir = join(home, 'Library', 'Application Support', 'Hi0');
     mkdirSync(baseDataDir, { recursive: true });
