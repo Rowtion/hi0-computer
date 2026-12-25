@@ -252,3 +252,78 @@ test('Hub HTTP endpoints expose Apple Container installer status and trigger ins
     rmSync(cacheDir, { recursive: true, force: true });
   }
 });
+
+test('AppleContainerInstaller and ensureAppleContainerKernelFromMirror reject disallowed redirects and allow GitHub CDN redirects', async () => {
+  const cacheDir = mkdtempSync(join(tmpdir(), 'hi0-apple-redir-'));
+  const fakeHome = mkdtempSync(join(tmpdir(), 'hi0-apple-kernel-redir-'));
+  try {
+    const pkgPayload = Buffer.from('apple-cdn-pkg-payload');
+    const pkgRequested: string[] = [];
+    const opened: string[] = [];
+
+    const installer = new AppleContainerInstaller({
+      cacheDir,
+      mirrorUrl: 'https://dl.hi0.app/deps/apple-container/container.pkg',
+      upstreamUrl: 'https://github.com/apple/container/releases/download/1.7.1/container.pkg',
+      expectedSha256: sha256Hex(pkgPayload),
+      expectedSizeBytes: pkgPayload.byteLength,
+      fetchFn: async (input, init) => {
+        assert.equal(init?.redirect, 'manual');
+        const url = String(input);
+        pkgRequested.push(url);
+        if (url.startsWith('https://dl.hi0.app/')) {
+          return new Response(null, {
+            status: 302,
+            headers: { location: 'http://127.0.0.1:9999/internal-probe-canary' },
+          });
+        }
+        if (url.startsWith('https://github.com/')) {
+          return new Response(null, {
+            status: 302,
+            headers: { location: 'https://objects.githubusercontent.com/apple/container.pkg' },
+          });
+        }
+        return makeByteResponse(pkgPayload);
+      },
+      openPkgFn: async (pkgPath) => {
+        opened.push(pkgPath);
+      },
+    });
+
+    const snap = await installer.installAndOpen();
+    assert.equal(snap.phase, 'opened');
+    assert.equal(opened.length, 1);
+    assert.equal(
+      pkgRequested.some((u) => u.includes('127.0.0.1')),
+      false,
+      'Must never request disallowed loopback redirect target',
+    );
+    assert.ok(pkgRequested.includes('https://objects.githubusercontent.com/apple/container.pkg'));
+
+    const kernelRequested: string[] = [];
+    await assert.rejects(
+      () =>
+        ensureAppleContainerKernelFromMirror({
+          homeDir: fakeHome,
+          mirrorUrl: 'https://dl.hi0.app/deps/apple-container/vmlinux.tar.gz',
+          expectedArchiveSha256: '0'.repeat(64),
+          expectedBinarySha256: '0'.repeat(64),
+          fetchFn: async (input, init) => {
+            assert.equal(init?.redirect, 'manual');
+            const url = String(input);
+            kernelRequested.push(url);
+            return new Response(null, {
+              status: 302,
+              headers: { location: 'https://evil.example/vmlinux.tar.gz' },
+            });
+          },
+          runContainer: async () => '',
+        }),
+      /disallowed host: evil\.example/i,
+    );
+    assert.deepEqual(kernelRequested, ['https://dl.hi0.app/deps/apple-container/vmlinux.tar.gz']);
+  } finally {
+    rmSync(cacheDir, { recursive: true, force: true });
+    rmSync(fakeHome, { recursive: true, force: true });
+  }
+});

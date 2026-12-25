@@ -2084,3 +2084,74 @@ test('RuntimeBootstrapManager.start with forceRetry aborts an in-flight WSL2 imp
     rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
+
+test('WslRuntimeInstaller rejects disallowed redirects and allows official GitHub release CDN redirects', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-wsl-redir-'));
+  try {
+    const payload = Buffer.alloc(1500, 0x33);
+    const sha256 = createHash('sha256').update(payload).digest('hex');
+    const requested: string[] = [];
+
+    const installer = new WslRuntimeInstaller({
+      cacheDir: dir,
+      mirrorUrl: 'https://dl.hi0.app/runtime/v1/wsl-test.msi',
+      upstreamUrl: 'https://github.com/microsoft/WSL/releases/download/2.7.14/wsl.2.7.14.0.x64.msi',
+      expectedSha256: sha256,
+      expectedSizeBytes: payload.length,
+      minParallelBytes: 1024,
+      chunkSizeBytes: 512,
+      parallelConcurrency: 2,
+      fetchFn: async (input, init) => {
+        assert.equal(init?.redirect, 'manual');
+        const url = String(input);
+        requested.push(url);
+        if (url.startsWith('https://dl.hi0.app/')) {
+          return new Response(null, {
+            status: 302,
+            headers: { location: 'http://127.0.0.1:9999/internal-probe-canary' },
+          });
+        }
+        if (url.startsWith('https://github.com/')) {
+          return new Response(null, {
+            status: 302,
+            headers: {
+              location: 'https://release-assets.githubusercontent.com/microsoft/wsl.msi',
+            },
+          });
+        }
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (method === 'HEAD') {
+          return new Response(null, {
+            status: 200,
+            headers: { 'accept-ranges': 'bytes', 'content-length': String(payload.length) },
+          });
+        }
+        const range = (init?.headers as Record<string, string>)?.Range ?? '';
+        const m = range.match(/^bytes=(\d+)-(\d+)$/);
+        assert.ok(m);
+        const start = Number(m[1]);
+        const end = Number(m[2]);
+        const slice = payload.subarray(start, end + 1);
+        return new Response(slice, {
+          status: 206,
+          headers: {
+            'content-length': String(slice.length),
+            'content-range': `bytes ${start}-${end}/${payload.length}`,
+          },
+        });
+      },
+      installMsiFn: async () => ({ ok: true, needsReboot: false, output: 'installed' }),
+    });
+
+    const snap = await installer.installAndWait();
+    assert.equal(snap.phase, 'done');
+    assert.equal(
+      requested.some((u) => u.includes('127.0.0.1')),
+      false,
+      'WslRuntimeInstaller must never follow redirects to loopback hosts',
+    );
+    assert.ok(requested.includes('https://release-assets.githubusercontent.com/microsoft/wsl.msi'));
+  } finally {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
