@@ -4,8 +4,11 @@ import {
   checkForHi0Update,
   clearUpdateCheckCache,
   compareSemver,
+  DEFAULT_RELEASES_API_URL,
+  DEFAULT_UPDATE_MANIFEST_URL,
   parseAllowedExternalHostUrl,
 } from '../src/update-checker.js';
+import { generateUpdateSigningKeyPair, signReleaseManifest } from '../src/update-signature.js';
 
 test('compareSemver orders alpha, beta, and stable releases accurately', () => {
   assert.ok(compareSemver('0.1.0-alpha.2', '0.1.0-alpha.1') > 0);
@@ -111,4 +114,321 @@ test('parseAllowedExternalHostUrl permits official Hi0 release & OAuth HTTPS URL
   assert.equal(parseAllowedExternalHostUrl('https://evil.example.com/Rowtion/hi0'), null);
   assert.equal(parseAllowedExternalHostUrl('file:///etc/passwd'), null);
   assert.equal(parseAllowedExternalHostUrl('javascript:alert(1)'), null);
+});
+
+function abortableHang(signal: AbortSignal | null | undefined): Promise<Response> {
+  return new Promise<Response>((_resolve, reject) => {
+    const onAbort = () => {
+      reject(Object.assign(new Error('This operation was aborted'), { name: 'AbortError' }));
+    };
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+test('checkForHi0Update gives GitHub Releases API fallback a fresh timeout budget after manifest timeout', async () => {
+  clearUpdateCheckCache();
+  const seenUrls: string[] = [];
+  const signals: Array<AbortSignal | null | undefined> = [];
+
+  const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    seenUrls.push(url);
+    signals.push(init?.signal);
+    if (url === DEFAULT_UPDATE_MANIFEST_URL) {
+      return abortableHang(init?.signal);
+    }
+    assert.equal(url, DEFAULT_RELEASES_API_URL);
+    assert.ok(init?.signal, 'fallback fetch must receive an AbortSignal');
+    assert.equal(init.signal.aborted, false, 'fallback AbortSignal must not already be aborted');
+    assert.notEqual(init.signal, signals[0], 'fallback fetch must use a fresh AbortController');
+    return new Response(
+      JSON.stringify([
+        {
+          tag_name: 'v0.5.0',
+          name: 'Hi0 v0.5.0',
+          draft: false,
+          html_url: 'https://github.com/Rowtion/hi0-computer/releases/tag/v0.5.0',
+          assets: [
+            {
+              name: 'Hi0-0.5.0-arm64.dmg',
+              browser_download_url:
+                'https://github.com/Rowtion/hi0-computer/releases/download/v0.5.0/Hi0-0.5.0-arm64.dmg',
+            },
+          ],
+        },
+      ]),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  }) as unknown as typeof fetch;
+
+  const res = await checkForHi0Update({
+    currentVersion: '0.4.0',
+    force: true,
+    platform: 'darwin',
+    arch: 'arm64',
+    requestTimeoutMs: 25,
+    fetchImpl: mockFetch,
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.source, 'github-api');
+  assert.equal(res.latestVersion, '0.5.0');
+  assert.equal(res.updateAvailable, true);
+  assert.deepEqual(seenUrls, [DEFAULT_UPDATE_MANIFEST_URL, DEFAULT_RELEASES_API_URL]);
+
+  // When both manifest and GitHub API fallback time out, Timeout error is preserved
+  const allTimeoutFetch = (async (_input: string | URL | Request, init?: RequestInit) =>
+    abortableHang(init?.signal)) as unknown as typeof fetch;
+
+  const timeoutRes = await checkForHi0Update({
+    currentVersion: '0.4.0',
+    force: true,
+    platform: 'darwin',
+    arch: 'arm64',
+    requestTimeoutMs: 20,
+    fetchImpl: allTimeoutFetch,
+  });
+  assert.equal(timeoutRes.ok, false);
+  assert.equal(timeoutRes.error, 'Timeout');
+});
+
+test('checkForHi0Update fails over from custom mirror outages to DEFAULT_UPDATE_MANIFEST_URL for signed auto-updates and deduplicates identical mirror URLs', async () => {
+  const prevMirror = process.env.HI0_UPDATE_MIRROR_URL;
+  const kp = generateUpdateSigningKeyPair();
+  const signedManifest = signReleaseManifest(
+    {
+      version: '0.5.0',
+      releaseName: 'Hi0 v0.5.0',
+      releaseUrl: 'https://github.com/Rowtion/hi0-computer/releases/tag/v0.5.0',
+      platforms: {
+        'darwin-arm64': {
+          url: 'https://dl.hi0.app/releases/v0.5.0/Hi0-0.5.0-arm64.dmg',
+          sha256: 'a'.repeat(64),
+          sizeBytes: 60_000_000,
+        },
+      },
+    },
+    kp.privateKeyPem,
+  );
+  const mirrorManifestUrl = 'https://mirror.example.com/hi0/releases/latest.json';
+
+  try {
+    process.env.HI0_UPDATE_MIRROR_URL = 'https://mirror.example.com/hi0';
+    clearUpdateCheckCache();
+
+    // 1. Mirror HTTP 503 fails over to DEFAULT_UPDATE_MANIFEST_URL under forAutoApply: true
+    const seenOn503: string[] = [];
+    const res503 = await checkForHi0Update({
+      currentVersion: '0.4.0',
+      force: true,
+      platform: 'darwin',
+      arch: 'arm64',
+      publicKey: kp.publicKeyBase64,
+      forAutoApply: true,
+      fetchImpl: (async (input: string | URL | Request) => {
+        const url = String(input);
+        seenOn503.push(url);
+        if (url === mirrorManifestUrl) {
+          return new Response('mirror down', { status: 503 });
+        }
+        assert.equal(url, DEFAULT_UPDATE_MANIFEST_URL);
+        return new Response(JSON.stringify(signedManifest), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }) as unknown as typeof fetch,
+    });
+    assert.equal(res503.ok, true);
+    assert.equal(res503.source, 'manifest');
+    assert.equal(res503.signatureVerified, true);
+    assert.equal(res503.latestVersion, '0.5.0');
+    assert.deepEqual(seenOn503, [mirrorManifestUrl, DEFAULT_UPDATE_MANIFEST_URL]);
+
+    // 2. Mirror timeout fails over to DEFAULT_UPDATE_MANIFEST_URL with a fresh AbortSignal
+    const seenOnTimeout: string[] = [];
+    const resTimeoutFailover = await checkForHi0Update({
+      currentVersion: '0.4.0',
+      force: true,
+      platform: 'darwin',
+      arch: 'arm64',
+      publicKey: kp.publicKeyBase64,
+      forAutoApply: true,
+      requestTimeoutMs: 25,
+      fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        seenOnTimeout.push(url);
+        if (url === mirrorManifestUrl) {
+          return abortableHang(init?.signal);
+        }
+        assert.equal(url, DEFAULT_UPDATE_MANIFEST_URL);
+        assert.equal(init?.signal?.aborted, false);
+        return new Response(JSON.stringify(signedManifest), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }) as unknown as typeof fetch,
+    });
+    assert.equal(resTimeoutFailover.ok, true);
+    assert.equal(resTimeoutFailover.signatureVerified, true);
+    assert.deepEqual(seenOnTimeout, [mirrorManifestUrl, DEFAULT_UPDATE_MANIFEST_URL]);
+
+    // 3. Mirror invalid JSON fails over to DEFAULT_UPDATE_MANIFEST_URL
+    const seenOnBadJson: string[] = [];
+    const resBadJson = await checkForHi0Update({
+      currentVersion: '0.4.0',
+      force: true,
+      platform: 'darwin',
+      arch: 'arm64',
+      publicKey: kp.publicKeyBase64,
+      forAutoApply: true,
+      fetchImpl: (async (input: string | URL | Request) => {
+        const url = String(input);
+        seenOnBadJson.push(url);
+        if (url === mirrorManifestUrl) {
+          return new Response('<html>502 bad gateway</html>', { status: 200 });
+        }
+        return new Response(JSON.stringify(signedManifest), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }) as unknown as typeof fetch,
+    });
+    assert.equal(resBadJson.ok, true);
+    assert.equal(resBadJson.signatureVerified, true);
+    assert.deepEqual(seenOnBadJson, [mirrorManifestUrl, DEFAULT_UPDATE_MANIFEST_URL]);
+
+    // 4. All manifest hosts returning non-OK statuses preserves HTTP status reporting under allowUnsignedFallback: false
+    const allHttpFail = await checkForHi0Update({
+      currentVersion: '0.4.0',
+      force: true,
+      platform: 'darwin',
+      arch: 'arm64',
+      publicKey: kp.publicKeyBase64,
+      forAutoApply: true,
+      fetchImpl: (async (input: string | URL | Request) => {
+        const url = String(input);
+        return new Response('error', { status: url === mirrorManifestUrl ? 503 : 502 });
+      }) as unknown as typeof fetch,
+    });
+    assert.equal(allHttpFail.ok, false);
+    assert.match(allHttpFail.error ?? '', /HTTP 502/);
+    assert.match(allHttpFail.error ?? '', /unsigned GitHub Releases API fallback is disallowed/i);
+
+    // 5. Final manifest attempt aborting under allowUnsignedFallback: false preserves Timeout error
+    const finalAbort = await checkForHi0Update({
+      currentVersion: '0.4.0',
+      force: true,
+      platform: 'darwin',
+      arch: 'arm64',
+      publicKey: kp.publicKeyBase64,
+      forAutoApply: true,
+      requestTimeoutMs: 20,
+      fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+        if (String(input) === mirrorManifestUrl) {
+          return new Response('mirror down', { status: 503 });
+        }
+        return abortableHang(init?.signal);
+      }) as unknown as typeof fetch,
+    });
+    assert.equal(finalAbort.ok, false);
+    assert.equal(finalAbort.error, 'Timeout');
+
+    // 6. Deduplicate when HI0_UPDATE_MIRROR_URL resolves to DEFAULT_UPDATE_MANIFEST_URL
+    process.env.HI0_UPDATE_MIRROR_URL = 'https://dl.hi0.app/';
+    const seenDedup: string[] = [];
+    const dedupRes = await checkForHi0Update({
+      currentVersion: '0.4.0',
+      force: true,
+      platform: 'darwin',
+      arch: 'arm64',
+      publicKey: kp.publicKeyBase64,
+      forAutoApply: true,
+      fetchImpl: (async (input: string | URL | Request) => {
+        seenDedup.push(String(input));
+        return new Response('unavailable', { status: 503 });
+      }) as unknown as typeof fetch,
+    });
+    assert.equal(dedupRes.ok, false);
+    assert.deepEqual(seenDedup, [DEFAULT_UPDATE_MANIFEST_URL]);
+    assert.match(dedupRes.error ?? '', /HTTP 503/);
+  } finally {
+    if (prevMirror === undefined) {
+      delete process.env.HI0_UPDATE_MIRROR_URL;
+    } else {
+      process.env.HI0_UPDATE_MIRROR_URL = prevMirror;
+    }
+  }
+});
+
+test('checkForHi0Update fails closed without mirror failover on forged signature or disallowed unsigned array', async () => {
+  const prevMirror = process.env.HI0_UPDATE_MIRROR_URL;
+  const kp = generateUpdateSigningKeyPair();
+  const mirrorManifestUrl = 'https://mirror.example.com/hi0/releases/latest.json';
+
+  try {
+    process.env.HI0_UPDATE_MIRROR_URL = 'https://mirror.example.com/hi0';
+    clearUpdateCheckCache();
+
+    // 1. Forged Ed25519 signature on mirror fails closed immediately without trying DEFAULT_UPDATE_MANIFEST_URL
+    const seenForged: string[] = [];
+    const forgedRes = await checkForHi0Update({
+      currentVersion: '0.4.0',
+      force: true,
+      platform: 'darwin',
+      arch: 'arm64',
+      publicKey: kp.publicKeyBase64,
+      forAutoApply: true,
+      fetchImpl: (async (input: string | URL | Request) => {
+        seenForged.push(String(input));
+        return new Response(
+          JSON.stringify({
+            version: '0.5.0',
+            platforms: {
+              'darwin-arm64': {
+                url: 'https://mirror.example.com/hi0/Hi0-0.5.0.dmg',
+                sha256: 'b'.repeat(64),
+              },
+            },
+            signatureAlg: 'ed25519',
+            signature: 'forged-invalid-signature',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as unknown as typeof fetch,
+    });
+    assert.equal(forgedRes.ok, false);
+    assert.equal(forgedRes.signatureVerified, false);
+    assert.match(forgedRes.error ?? '', /signature rejected/i);
+    assert.deepEqual(seenForged, [mirrorManifestUrl]);
+
+    // 2. Unsigned GitHub array from mirror under allowUnsignedFallback: false fails closed without failover
+    const seenArray: string[] = [];
+    const arrayRes = await checkForHi0Update({
+      currentVersion: '0.4.0',
+      force: true,
+      platform: 'darwin',
+      arch: 'arm64',
+      allowUnsignedFallback: false,
+      fetchImpl: (async (input: string | URL | Request) => {
+        seenArray.push(String(input));
+        return new Response(JSON.stringify([{ tag_name: 'v0.5.0' }]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }) as unknown as typeof fetch,
+    });
+    assert.equal(arrayRes.ok, false);
+    assert.match(arrayRes.error ?? '', /unsigned GitHub API payload rejected/i);
+    assert.deepEqual(seenArray, [mirrorManifestUrl]);
+  } finally {
+    if (prevMirror === undefined) {
+      delete process.env.HI0_UPDATE_MIRROR_URL;
+    } else {
+      process.env.HI0_UPDATE_MIRROR_URL = prevMirror;
+    }
+  }
 });

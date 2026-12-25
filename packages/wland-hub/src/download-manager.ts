@@ -1,6 +1,5 @@
 import { createHash } from 'node:crypto';
 import fs, {
-  createReadStream,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -247,7 +246,15 @@ export interface DownloadParallelRangesOptions {
   /** Optional redirect validator (defaults to HTTPS-only non-private/non-loopback policy; redirects are always followed manually up to `maxRedirects`). */
   validateRedirectUrl?: (nextUrl: string) => boolean;
   maxRedirects?: number;
+  /** Maximum in-memory bytes buffered for out-of-order inline SHA-256 hashing (defaults to min(32 MB, 4 chunks)). */
+  maxInlineHashBufferBytes?: number;
   onProgress?: (info: DownloadProgressInfo) => void;
+}
+
+export interface DownloadParallelRangesResult {
+  completed: boolean;
+  downloadedBytes: number;
+  sha256?: string;
 }
 
 export interface DownloadVerifiedFileOptions {
@@ -309,7 +316,7 @@ export function computeDownloadProgress(
 export async function computeFileSha256(filePath: string): Promise<string> {
   const hash = createHash('sha256');
   await new Promise<void>((resolvePromise, rejectPromise) => {
-    const stream = createReadStream(filePath);
+    const stream = fs.createReadStream(filePath, { highWaterMark: 1024 * 1024 });
     stream.on('data', (chunk) => hash.update(chunk));
     stream.on('end', () => resolvePromise());
     stream.on('error', rejectPromise);
@@ -576,11 +583,13 @@ export async function downloadSingleStream(
 
 /**
  * High-throughput multi-connection HTTP Range downloader with per-chunk resume metadata.
- * Returns `true` when parallel download completed, or `false` to fall back to single-stream download.
+ * Returns `{ completed: true, downloadedBytes, sha256? }` when parallel download completed
+ * (with inline `sha256` on fresh non-resumed downloads), or `{ completed: false, downloadedBytes: 0 }`
+ * to fall back to single-stream download.
  */
 export async function downloadParallelRanges(
   options: DownloadParallelRangesOptions,
-): Promise<boolean> {
+): Promise<DownloadParallelRangesResult> {
   const fetchFn = options.fetchFn ?? proxyFetch;
   const minParallelBytes = options.minParallelBytes ?? 16 * 1024 * 1024;
   const chunkSize = options.chunkSizeBytes ?? 8 * 1024 * 1024;
@@ -590,6 +599,10 @@ export async function downloadParallelRanges(
   const chunkStallTimeoutMs = Math.min(stallTimeoutMs, 25_000);
   const outerSignal = options.signal;
   const matchUrlInMeta = options.matchUrlInMeta !== false;
+  const maxHashBufferBytes = Math.max(
+    0,
+    options.maxInlineHashBufferBytes ?? Math.min(32 * 1024 * 1024, chunkSize * 4),
+  );
 
   if (outerSignal?.aborted) {
     throw outerSignal.reason instanceof Error
@@ -601,7 +614,7 @@ export async function downloadParallelRanges(
     options.expectedSizeBytes > 0 &&
     options.expectedSizeBytes < minParallelBytes
   ) {
-    return false;
+    return { completed: false, downloadedBytes: 0 };
   }
 
   let totalBytes = options.expectedSizeBytes ?? 0;
@@ -625,12 +638,14 @@ export async function downloadParallelRanges(
         maxRedirects: options.maxRedirects,
         onRedirectHop: resetHeadTimer,
       });
-      if (!headRes.ok) return false;
+      if (!headRes.ok) return { completed: false, downloadedBytes: 0 };
       const acceptRanges = (headRes.headers.get('accept-ranges') || '').toLowerCase();
       const headerLen = Number(headRes.headers.get('content-length') || 0);
-      if (!acceptRanges.includes('bytes')) return false;
+      if (!acceptRanges.includes('bytes')) return { completed: false, downloadedBytes: 0 };
       if (headerLen > 0) totalBytes = headerLen;
-      if (totalBytes < minParallelBytes) return false;
+      if (totalBytes <= 0 || totalBytes < minParallelBytes) {
+        return { completed: false, downloadedBytes: 0 };
+      }
     } finally {
       if (headTimer) clearTimeout(headTimer);
       outerSignal?.removeEventListener('abort', onAbort);
@@ -646,7 +661,7 @@ export async function downloadParallelRanges(
           ? err
           : new Error('Download aborted');
     }
-    return false;
+    return { completed: false, downloadedBytes: 0 };
   }
 
   const totalChunks = Math.ceil(totalBytes / chunkSize);
@@ -750,7 +765,7 @@ export async function downloadParallelRanges(
       speedBps: 0,
       etaSec: 0,
     });
-    return true;
+    return { completed: true, downloadedBytes: totalBytes };
   }
 
   if (outerSignal?.aborted) {
@@ -764,6 +779,81 @@ export async function downloadParallelRanges(
     existsSync(options.destPath) &&
     statSync(options.destPath).size === totalBytes;
   const fh = await fsOpen(options.destPath, openExisting ? 'r+' : 'w+');
+
+  // Compute SHA-256 inline strictly in chunk-index order for fresh non-resumed downloads.
+  // Resumed downloads omit sha256 so callers verify the full file from disk.
+  const inlineHash = !openExisting ? createHash('sha256') : null;
+  let inlineHashInvalidated = false;
+  let nextHashChunkIdx = 0;
+  const bufferedChunks = new Map<number, Buffer>();
+  const spilledChunks = new Set<number>();
+  let bufferedBytes = 0;
+  let hashDrainPromise: Promise<void> | null = null;
+  let hashDrainNeeded = false;
+
+  const readChunkAndHash = async (chunkIdx: number): Promise<void> => {
+    const start = chunkIdx * chunkSize;
+    const expectedLen = chunkByteLength(chunkIdx);
+    const readBuf = Buffer.allocUnsafe(Math.min(expectedLen, 1024 * 1024));
+    let remaining = expectedLen;
+    let pos = start;
+    while (remaining > 0) {
+      const toRead = Math.min(remaining, readBuf.byteLength);
+      const { bytesRead } = await fh.read(readBuf, 0, toRead, pos);
+      if (bytesRead <= 0) {
+        inlineHashInvalidated = true;
+        return;
+      }
+      inlineHash!.update(readBuf.subarray(0, bytesRead));
+      pos += bytesRead;
+      remaining -= bytesRead;
+    }
+  };
+
+  const runHashDrain = async (): Promise<void> => {
+    try {
+      while (hashDrainNeeded && !inlineHashInvalidated) {
+        hashDrainNeeded = false;
+        while (nextHashChunkIdx < totalChunks && !inlineHashInvalidated) {
+          const buf = bufferedChunks.get(nextHashChunkIdx);
+          if (buf) {
+            bufferedChunks.delete(nextHashChunkIdx);
+            bufferedBytes -= buf.byteLength;
+            inlineHash!.update(buf);
+            nextHashChunkIdx += 1;
+            continue;
+          }
+          if (spilledChunks.has(nextHashChunkIdx)) {
+            spilledChunks.delete(nextHashChunkIdx);
+            await readChunkAndHash(nextHashChunkIdx);
+            if (inlineHashInvalidated) break;
+            nextHashChunkIdx += 1;
+            continue;
+          }
+          break;
+        }
+      }
+    } catch {
+      inlineHashInvalidated = true;
+    }
+  };
+
+  const triggerHashDrain = (): Promise<void> => {
+    if (!inlineHash || inlineHashInvalidated) return Promise.resolve();
+    hashDrainNeeded = true;
+    if (hashDrainPromise) return hashDrainPromise;
+    const start = (): Promise<void> => {
+      const p = runHashDrain().then(() => {
+        if (hashDrainNeeded && !inlineHashInvalidated) {
+          return start();
+        }
+        hashDrainPromise = null;
+      });
+      hashDrainPromise = p;
+      return p;
+    };
+    return start();
+  };
 
   try {
     if (!openExisting) {
@@ -827,6 +917,17 @@ export async function downloadParallelRanges(
       for (let attempt = 1; attempt <= maxChunkRetries; attempt += 1) {
         if (runAbort.signal.aborted) throw new Error('Download aborted');
         inFlightBytes.set(chunkIdx, 0);
+        let chunkBuffer: Buffer | null = null;
+        let reservedBytes = 0;
+        if (inlineHash && !inlineHashInvalidated) {
+          if (chunkIdx < nextHashChunkIdx) {
+            inlineHashInvalidated = true;
+          } else if (bufferedBytes + expectedLen <= maxHashBufferBytes) {
+            chunkBuffer = Buffer.allocUnsafe(expectedLen);
+            reservedBytes = expectedLen;
+            bufferedBytes += reservedBytes;
+          }
+        }
         const chunkCtrl = new AbortController();
         const onRunAbort = () => chunkCtrl.abort();
         runAbort.signal.addEventListener('abort', onRunAbort, { once: true });
@@ -863,6 +964,15 @@ export async function downloadParallelRanges(
               if (!value || value.byteLength === 0) continue;
               resetChunkStallTimer(`Range chunk ${chunkIdx} stalled`);
               await fh.write(value, 0, value.byteLength, offset);
+              if (chunkBuffer) {
+                if (written + value.byteLength <= expectedLen) {
+                  chunkBuffer.set(value, written);
+                } else {
+                  bufferedBytes -= reservedBytes;
+                  reservedBytes = 0;
+                  chunkBuffer = null;
+                }
+              }
               offset += value.byteLength;
               written += value.byteLength;
               inFlightBytes.set(chunkIdx, written);
@@ -881,6 +991,18 @@ export async function downloadParallelRanges(
           inFlightBytes.delete(chunkIdx);
           completedSet.add(chunkIdx);
           completedBytes += expectedLen;
+          if (inlineHash && !inlineHashInvalidated) {
+            if (chunkIdx < nextHashChunkIdx) {
+              inlineHashInvalidated = true;
+            } else if (chunkBuffer) {
+              bufferedChunks.set(chunkIdx, chunkBuffer);
+              chunkBuffer = null;
+              reservedBytes = 0;
+            } else {
+              spilledChunks.add(chunkIdx);
+            }
+            void triggerHashDrain();
+          }
           scheduleSaveMeta();
           emitProgress();
           return;
@@ -895,6 +1017,11 @@ export async function downloadParallelRanges(
           }
           await new Promise((r) => setTimeout(r, 350 * attempt));
         } finally {
+          if (reservedBytes > 0) {
+            bufferedBytes -= reservedBytes;
+            reservedBytes = 0;
+            chunkBuffer = null;
+          }
           if (stallTimer) clearTimeout(stallTimer);
           runAbort.signal.removeEventListener('abort', onRunAbort);
         }
@@ -942,10 +1069,26 @@ export async function downloadParallelRanges(
       throw new Error(`Incomplete parallel download (${completedSet.size}/${totalChunks} chunks)`);
     }
 
+    await triggerHashDrain();
     await flushSaveMeta(true);
     emitProgress(true);
-    return true;
+    const sha256 =
+      inlineHash && !inlineHashInvalidated && nextHashChunkIdx === totalChunks
+        ? inlineHash.digest('hex').toLowerCase()
+        : undefined;
+    return {
+      completed: true,
+      downloadedBytes: totalBytes,
+      ...(sha256 ? { sha256 } : {}),
+    };
   } finally {
+    const pendingDrain = hashDrainPromise as Promise<void> | null;
+    if (pendingDrain) {
+      await pendingDrain.catch(() => undefined);
+    }
+    bufferedChunks.clear();
+    spilledChunks.clear();
+    bufferedBytes = 0;
     await fh.close().catch(() => undefined);
   }
 }
@@ -1024,10 +1167,13 @@ export async function downloadVerifiedFile(
       };
       let inlineSha256: string | undefined;
       let inlineBytes = 0;
-      const usedParallel = options.parallel
+      const parallelRes = options.parallel
         ? await downloadParallelRanges({ ...common, ...options.parallel })
-        : false;
-      if (!usedParallel) {
+        : null;
+      if (parallelRes?.completed) {
+        inlineSha256 = parallelRes.sha256;
+        inlineBytes = parallelRes.downloadedBytes;
+      } else {
         await cleanupPart();
         const streamRes = await downloadSingleStream(common);
         inlineSha256 = streamRes.sha256;

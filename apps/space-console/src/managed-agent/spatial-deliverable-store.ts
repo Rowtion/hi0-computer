@@ -1,9 +1,10 @@
 import { useSyncExternalStore } from 'react';
 import { t } from '../i18n';
 import {
-  compileStreamingHi0Ui,
+  createStreamingHi0UiCompiler,
   resolveInlineHi0UiScopeKey,
   type Hi0UiDocument,
+  type StreamingHi0UiCompiler,
 } from './intelligent-ui-compiler';
 import type { LiveVoiceStageSource } from './useLiveDuplexVoice';
 
@@ -106,7 +107,17 @@ let liveCanvasActivity: LiveCanvasActivityState = IDLE_LIVE_ACTIVITY;
 const dismissedOutputIds = new Set<string>();
 const pendingCompileTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const lastCompileAtByOutputId = new Map<string, number>();
+const streamingCompilersByOutputId = new Map<string, StreamingHi0UiCompiler>();
 const listeners = new Set<() => void>();
+
+function getOrCreateStreamingCompiler(outputId: string): StreamingHi0UiCompiler {
+  let compiler = streamingCompilersByOutputId.get(outputId);
+  if (!compiler) {
+    compiler = createStreamingHi0UiCompiler();
+    streamingCompilersByOutputId.set(outputId, compiler);
+  }
+  return compiler;
+}
 
 function clearPendingCompileTimer(outputId: string): void {
   const timer = pendingCompileTimers.get(outputId);
@@ -122,6 +133,7 @@ function clearAllPendingCompileTimers(): void {
   }
   pendingCompileTimers.clear();
   lastCompileAtByOutputId.clear();
+  streamingCompilersByOutputId.clear();
 }
 
 function flushDeferredDeliverableCompile(outputId: string): void {
@@ -135,7 +147,7 @@ function flushDeferredDeliverableCompile(outputId: string): void {
     const code = extracted.rawCode || current.rawHi0UiCode;
     if (!code) return null;
     const fenceClosed = extracted.fenceClosed;
-    const compiled = compileStreamingHi0Ui(code, { fenceClosed });
+    const compiled = getOrCreateStreamingCompiler(outputId).compile(code, { fenceClosed });
     lastCompileAtByOutputId.set(outputId, Date.now());
     if (!compiled.ok || !compiled.document) {
       return null;
@@ -589,11 +601,12 @@ function buildUpdatedDeliverable(
 
     if (mustCompileNow || (rawCodeChanged && elapsed >= SPATIAL_COMPILE_THROTTLE_MS)) {
       clearPendingCompileTimer(outputId);
-      const compiled = compileStreamingHi0Ui(extracted.rawCode, {
+      const compiled = getOrCreateStreamingCompiler(outputId).compile(extracted.rawCode, {
         fenceClosed: input.final || extracted.fenceClosed,
       });
       if (input.final) {
         lastCompileAtByOutputId.delete(outputId);
+        streamingCompilersByOutputId.delete(outputId);
       } else {
         lastCompileAtByOutputId.set(outputId, Date.now());
       }
@@ -607,6 +620,7 @@ function buildUpdatedDeliverable(
   } else if (input.final) {
     clearPendingCompileTimer(outputId);
     lastCompileAtByOutputId.delete(outputId);
+    streamingCompilersByOutputId.delete(outputId);
   }
 
   if (deferredCompileDelayMs !== null) {
@@ -689,6 +703,7 @@ export function upsertSpatialDeliverableFromLiveOutput(
       if (evicted) {
         clearPendingCompileTimer(evicted.outputId);
         lastCompileAtByOutputId.delete(evicted.outputId);
+        streamingCompilersByOutputId.delete(evicted.outputId);
       }
     }
     activeDeliverables = next;
@@ -772,6 +787,7 @@ export function abortUnfinishedSpatialDeliverable(outputId?: string): boolean {
   if (outputId) {
     clearPendingCompileTimer(outputId);
     lastCompileAtByOutputId.delete(outputId);
+    streamingCompilersByOutputId.delete(outputId);
   }
   let changed = false;
   const remaining: SpatialDeliverableItem[] = [];
@@ -779,6 +795,7 @@ export function abortUnfinishedSpatialDeliverable(outputId?: string): boolean {
     if ((!outputId || item.outputId === outputId) && isUnfinishedSynthesizingDeliverable(item)) {
       clearPendingCompileTimer(item.outputId);
       lastCompileAtByOutputId.delete(item.outputId);
+      streamingCompilersByOutputId.delete(item.outputId);
       dismissedOutputIds.add(item.outputId);
       changed = true;
     } else {
@@ -797,6 +814,7 @@ export function abortUnfinishedSpatialDeliverable(outputId?: string): boolean {
   ) {
     clearPendingCompileTimer(lastStashedDeliverable.outputId);
     lastCompileAtByOutputId.delete(lastStashedDeliverable.outputId);
+    streamingCompilersByOutputId.delete(lastStashedDeliverable.outputId);
     dismissedOutputIds.add(lastStashedDeliverable.outputId);
     updateStashedSnapshot(null, false);
     changed = true;
@@ -813,6 +831,7 @@ export function dismissSpatialDeliverable(outputId?: string): void {
   if (outputId) {
     clearPendingCompileTimer(outputId);
     lastCompileAtByOutputId.delete(outputId);
+    streamingCompilersByOutputId.delete(outputId);
     dismissedOutputIds.add(outputId);
     const idx = activeDeliverables.findIndex((item) => item.outputId === outputId);
     if (idx < 0) return;

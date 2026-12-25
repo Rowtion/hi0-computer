@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import {
   createFxAgent,
   memory,
+  type Durability,
   type FxAgent,
   type FxFetch,
   type FxModelOptions,
@@ -241,6 +242,27 @@ export interface ManagedDuplexSidecarOptions {
   createAgent?: (options: FxNodeAgentOptions) => FxAgent;
   /** Optional attached bidirectional PCM audio transport. */
   audioTransport?: ManagedDuplexAudioTransport;
+  /** Maximum ephemeral sessions per `FxAgent` generation before rotating `memory()` durability (default: 24). */
+  maxSessionsPerGeneration?: number;
+  /** Maximum estimated payload bytes (prompts, base64 images, outputs) per generation before rotating (default: 16 MiB). */
+  maxBytesPerGeneration?: number;
+  /** Idle reclamation window in ms after which an idle generation is closed (default: 5 minutes; <= 0 disables timer). */
+  idleReclaimMs?: number;
+  /** Optional clock override for deterministic tests (defaults to `Date.now`). */
+  now?: () => number;
+}
+
+const DEFAULT_MAX_SESSIONS_PER_GENERATION = 24;
+const DEFAULT_MAX_BYTES_PER_GENERATION = 16 * 1024 * 1024;
+const DEFAULT_IDLE_RECLAIM_MS = 5 * 60_000;
+
+interface SidecarAgentGeneration {
+  readonly agent: FxAgent;
+  readonly signature: string;
+  readonly createdAt: number;
+  lastUsedAt: number;
+  sessionCount: number;
+  estimatedBytes: number;
 }
 
 const SIDECAR_SYSTEM_INSTRUCTIONS = [
@@ -444,18 +466,45 @@ function buildSidecarPromptInput(
   return blocks.length > 1 ? blocks : combinedText;
 }
 
+function estimateTextBytes(text: string | undefined): number {
+  if (!text) return 0;
+  return Buffer.byteLength(text, 'utf8');
+}
+
+function estimatePromptPayloadBytes(payload: FxSessionPromptInput): number {
+  if (typeof payload === 'string') {
+    return Buffer.byteLength(payload, 'utf8');
+  }
+  if (!Array.isArray(payload)) {
+    return 0;
+  }
+  let total = 0;
+  for (const block of payload) {
+    if (!block || typeof block !== 'object') continue;
+    if (block.type === 'text' && typeof block.text === 'string') {
+      total += Buffer.byteLength(block.text, 'utf8');
+    } else if (block.type === 'image' && typeof block.data === 'string') {
+      total += Buffer.byteLength(block.data, 'utf8');
+    }
+  }
+  return total;
+}
+
 /**
  * Parallel Read-Only Forked Sidecar Interaction Engine (`Inkling` / `Skydive` Text Duplex).
  *
- * Runs ephemeral, tool-free `libfx` queries over `memory()` durability grounded in a live
- * execution snapshot + optional stage frame, streaming `sidecar.started` -> `sidecar.delta` ->
- * `sidecar.completed` over SSE while leaving the active primary `fxSession` worker turn
- * 100% uninterrupted and unmutated.
+ * Runs ephemeral, tool-free `libfx` queries over per-generation `memory()` durability grounded
+ * in a live execution snapshot + optional stage frame, streaming `sidecar.started` ->
+ * `sidecar.delta` -> `sidecar.completed` over SSE while leaving the active primary `fxSession`
+ * worker turn 100% uninterrupted and unmutated.
  */
 export class ManagedDuplexSidecar {
   private readonly options: ManagedDuplexSidecarOptions;
   private readonly createAgentFn: (options: FxNodeAgentOptions) => FxAgent;
-  private readonly sidecarDurability = memory();
+  private readonly maxSessionsPerGeneration: number;
+  private readonly maxBytesPerGeneration: number;
+  private readonly idleReclaimMs: number;
+  private readonly nowFn: () => number;
   private readonly googleToolImages = new GoogleToolImageRegistry();
   private readonly googleWireModelStorage = new AsyncLocalStorage<string>();
   private readonly activeGoogleWireModels = new Map<
@@ -465,17 +514,39 @@ export class ManagedDuplexSidecar {
   private readonly unsupportedLowEffort = new Set<string>();
   private readonly activeQueries = new Map<string, AbortController>();
   private readonly agentActiveQueryCounts = new Map<FxAgent, number>();
+  private readonly generationsByAgent = new Map<FxAgent, SidecarAgentGeneration>();
   private readonly retiringAgents = new Set<FxAgent>();
+  private readonly closedAgents = new WeakSet<FxAgent>();
 
-  private cachedAgent: FxAgent | null = null;
-  private cachedSignature: string | null = null;
+  private activeGeneration: SidecarAgentGeneration | null = null;
+  private idleReclaimTimer: ReturnType<typeof setTimeout> | null = null;
   private latestConfig: ManagedResolvedProviderConfig | null = null;
   private agentLock: Promise<void> = Promise.resolve();
+  private closed = false;
   private audioTransport: ManagedDuplexAudioTransport | null;
 
   constructor(options: ManagedDuplexSidecarOptions) {
     this.options = options;
     this.createAgentFn = options.createAgent ?? ((opts) => createFxAgent(opts));
+    this.maxSessionsPerGeneration =
+      typeof options.maxSessionsPerGeneration === 'number' &&
+      Number.isFinite(options.maxSessionsPerGeneration) &&
+      options.maxSessionsPerGeneration >= 1
+        ? Math.floor(options.maxSessionsPerGeneration)
+        : DEFAULT_MAX_SESSIONS_PER_GENERATION;
+    this.maxBytesPerGeneration =
+      typeof options.maxBytesPerGeneration === 'number' &&
+      Number.isFinite(options.maxBytesPerGeneration) &&
+      options.maxBytesPerGeneration >= 1
+        ? Math.floor(options.maxBytesPerGeneration)
+        : DEFAULT_MAX_BYTES_PER_GENERATION;
+    this.idleReclaimMs =
+      typeof options.idleReclaimMs === 'number' && Number.isFinite(options.idleReclaimMs)
+        ? options.idleReclaimMs <= 0
+          ? 0
+          : Math.floor(options.idleReclaimMs)
+        : DEFAULT_IDLE_RECLAIM_MS;
+    this.nowFn = options.now ?? (() => Date.now());
     this.audioTransport = options.audioTransport ?? null;
   }
 
@@ -502,14 +573,17 @@ export class ManagedDuplexSidecar {
     await this.options.emitEvent?.(sessionId, payload);
   }
 
-  private buildSidecarAgentOptions(config: ManagedResolvedProviderConfig): {
+  private buildSidecarAgentOptions(
+    config: ManagedResolvedProviderConfig,
+    durability: Durability,
+  ): {
     signature: string;
     agentOptions: FxNodeAgentOptions;
   } {
     return buildLibfxAgentOptionsAndSignature({
       config,
       agentName: 'hi0-duplex-sidecar',
-      durability: this.sidecarDurability,
+      durability,
       tools: [],
       fetchImpl: this.options.fetchImpl,
       resilientFetch: this.options.resilientFetch,
@@ -545,24 +619,130 @@ export class ManagedDuplexSidecar {
     });
   }
 
+  private closeAgentOnce(agent: FxAgent): Promise<void> {
+    if (this.closedAgents.has(agent)) {
+      return Promise.resolve();
+    }
+    this.closedAgents.add(agent);
+    return agent.close().catch(() => {});
+  }
+
+  private clearIdleReclaimTimer(): void {
+    if (this.idleReclaimTimer !== null) {
+      clearTimeout(this.idleReclaimTimer);
+      this.idleReclaimTimer = null;
+    }
+  }
+
+  private scheduleIdleReclaim(): void {
+    this.clearIdleReclaimTimer();
+    if (this.closed || this.idleReclaimMs <= 0 || !this.activeGeneration) {
+      return;
+    }
+    const targetAgent = this.activeGeneration.agent;
+    if ((this.agentActiveQueryCounts.get(targetAgent) ?? 0) > 0) {
+      return;
+    }
+    const remainingMs = Math.max(
+      1,
+      this.idleReclaimMs - (this.nowFn() - this.activeGeneration.lastUsedAt),
+    );
+    const timer = setTimeout(() => {
+      this.idleReclaimTimer = null;
+      if (this.closed) return;
+      if (this.activeGeneration?.agent !== targetAgent) return;
+      if ((this.agentActiveQueryCounts.get(targetAgent) ?? 0) > 0) return;
+      if (this.nowFn() - this.activeGeneration.lastUsedAt >= this.idleReclaimMs) {
+        this.retireAgent(targetAgent);
+      } else {
+        this.scheduleIdleReclaim();
+      }
+    }, remainingMs);
+    timer.unref?.();
+    this.idleReclaimTimer = timer;
+  }
+
+  private shouldRotateGeneration(gen: SidecarAgentGeneration, now: number): boolean {
+    if (gen.sessionCount >= this.maxSessionsPerGeneration) {
+      return true;
+    }
+    if (gen.estimatedBytes >= this.maxBytesPerGeneration) {
+      return true;
+    }
+    if (
+      this.idleReclaimMs > 0 &&
+      (this.agentActiveQueryCounts.get(gen.agent) ?? 0) === 0 &&
+      now - gen.lastUsedAt >= this.idleReclaimMs
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  private recordGenerationUsage(
+    agent: FxAgent,
+    sessionsDelta: number,
+    bytesDelta: number,
+  ): void {
+    const gen = this.generationsByAgent.get(agent);
+    if (!gen) return;
+    if (sessionsDelta > 0) {
+      gen.sessionCount += sessionsDelta;
+    }
+    if (bytesDelta > 0) {
+      gen.estimatedBytes += bytesDelta;
+    }
+    gen.lastUsedAt = this.nowFn();
+  }
+
+  private retireAgent(agent: FxAgent): void {
+    if (this.activeGeneration?.agent === agent) {
+      this.activeGeneration = null;
+      this.clearIdleReclaimTimer();
+    }
+    const activeCount = this.agentActiveQueryCounts.get(agent) ?? 0;
+    if (activeCount <= 0) {
+      this.agentActiveQueryCounts.delete(agent);
+      this.retiringAgents.delete(agent);
+      this.generationsByAgent.delete(agent);
+      void this.closeAgentOnce(agent);
+    } else {
+      this.retiringAgents.add(agent);
+    }
+  }
+
   private acquireAgent(agent: FxAgent): void {
     this.agentActiveQueryCounts.set(agent, (this.agentActiveQueryCounts.get(agent) ?? 0) + 1);
   }
 
   private releaseAgent(agent: FxAgent): void {
     const next = (this.agentActiveQueryCounts.get(agent) ?? 1) - 1;
-    if (next <= 0) {
-      this.agentActiveQueryCounts.delete(agent);
-      if (this.retiringAgents.delete(agent)) {
-        void agent.close().catch(() => {});
-      }
-    } else {
+    if (next > 0) {
       this.agentActiveQueryCounts.set(agent, next);
+      return;
+    }
+    this.agentActiveQueryCounts.delete(agent);
+    if (this.retiringAgents.delete(agent)) {
+      this.generationsByAgent.delete(agent);
+      void this.closeAgentOnce(agent);
+      return;
+    }
+    if (this.closed) {
+      this.generationsByAgent.delete(agent);
+      return;
+    }
+    if (this.activeGeneration?.agent === agent) {
+      const now = this.nowFn();
+      this.activeGeneration.lastUsedAt = now;
+      if (this.shouldRotateGeneration(this.activeGeneration, now)) {
+        this.retireAgent(agent);
+      } else {
+        this.scheduleIdleReclaim();
+      }
     }
   }
 
-  private async ensureSidecarAgent(config: ManagedResolvedProviderConfig): Promise<FxAgent> {
-    this.latestConfig = config;
+  private async runWithAgentLock<T>(fn: () => Promise<T> | T): Promise<T> {
     let release!: () => void;
     const prev = this.agentLock;
     this.agentLock = new Promise<void>((r) => {
@@ -570,27 +750,50 @@ export class ManagedDuplexSidecar {
     });
     await prev;
     try {
-      const { signature, agentOptions } = this.buildSidecarAgentOptions(config);
-      if (this.cachedAgent && this.cachedSignature === signature) {
-        this.acquireAgent(this.cachedAgent);
-        return this.cachedAgent;
-      }
-      const retiring = this.cachedAgent;
-      this.cachedAgent = this.createAgentFn(agentOptions);
-      this.cachedSignature = signature;
-      if (retiring) {
-        const activeCount = this.agentActiveQueryCounts.get(retiring) ?? 0;
-        if (activeCount <= 0) {
-          void retiring.close().catch(() => {});
-        } else {
-          this.retiringAgents.add(retiring);
-        }
-      }
-      this.acquireAgent(this.cachedAgent);
-      return this.cachedAgent;
+      return await fn();
     } finally {
       release();
     }
+  }
+
+  private async ensureSidecarAgent(config: ManagedResolvedProviderConfig): Promise<FxAgent> {
+    return this.runWithAgentLock(() => {
+      if (this.closed) {
+        throw new Error('ManagedDuplexSidecar is closed.');
+      }
+      this.latestConfig = config;
+      this.clearIdleReclaimTimer();
+
+      const { signature, agentOptions } = this.buildSidecarAgentOptions(config, memory());
+      const now = this.nowFn();
+      if (
+        this.activeGeneration &&
+        this.activeGeneration.signature === signature &&
+        !this.shouldRotateGeneration(this.activeGeneration, now)
+      ) {
+        this.activeGeneration.lastUsedAt = now;
+        this.acquireAgent(this.activeGeneration.agent);
+        return this.activeGeneration.agent;
+      }
+
+      const retiring = this.activeGeneration;
+      const nextAgent = this.createAgentFn(agentOptions);
+      const nextGeneration: SidecarAgentGeneration = {
+        agent: nextAgent,
+        signature,
+        createdAt: now,
+        lastUsedAt: now,
+        sessionCount: 0,
+        estimatedBytes: 0,
+      };
+      this.activeGeneration = nextGeneration;
+      this.generationsByAgent.set(nextAgent, nextGeneration);
+      if (retiring) {
+        this.retireAgent(retiring.agent);
+      }
+      this.acquireAgent(nextAgent);
+      return nextAgent;
+    });
   }
 
   /**
@@ -598,6 +801,9 @@ export class ManagedDuplexSidecar {
    * snapshot without aborting, blocking, or mutating any active primary `fxSession` turn.
    */
   async askWhileRunning(input: ManagedSidecarAskInput): Promise<ManagedSidecarAskResult> {
+    if (this.closed) {
+      throw new Error('ManagedDuplexSidecar is closed.');
+    }
     const question = input.question.trim();
     if (!question) {
       throw new Error('Sidecar question must not be empty.');
@@ -630,6 +836,13 @@ export class ManagedDuplexSidecar {
         ? { ...snapshot, stageFrame }
         : snapshot;
 
+      if (this.closed) {
+        throw new Error('ManagedDuplexSidecar is closed.');
+      }
+      if (abortController.signal.aborted) {
+        throw new Error('Sidecar query cancelled.');
+      }
+
       const activeTurnId = hydratedSnapshot.activeTurn?.turnId;
       emittedStarted = true;
       await this.emit(input.sessionId, {
@@ -640,6 +853,12 @@ export class ManagedDuplexSidecar {
       });
 
       const config = await this.options.resolveProviderConfig(input.sessionId);
+      if (this.closed) {
+        throw new Error('ManagedDuplexSidecar is closed.');
+      }
+      if (abortController.signal.aborted) {
+        throw new Error('Sidecar query cancelled.');
+      }
       const preset = getManagedProviderPreset(config.providerId);
       const rawBaseUrl = (config.baseUrl || preset.defaultBaseUrl).trim().replace(/\/+$/, '');
       const isNativeGoogle =
@@ -693,13 +912,18 @@ export class ManagedDuplexSidecar {
               startedAt: Date.now(),
             });
           }
+          const promptPayload = buildSidecarPromptInput(snapshotBlock, question, candidateImages);
+          this.recordGenerationUsage(
+            sidecarAgent,
+            1,
+            estimatePromptPayloadBytes(promptPayload),
+          );
           const result = await this.googleWireModelStorage.run(activeModel, async () => {
             const fxSession = sidecarAgent.session(ephemeralSessionId, {
               model: modelOpts,
               instructions: SIDECAR_SYSTEM_INSTRUCTIONS,
               context: { hi0SessionId: input.sessionId, sidecarQueryId: queryId },
             });
-            const promptPayload = buildSidecarPromptInput(snapshotBlock, question, candidateImages);
             const turn = fxSession.prompt(promptPayload, {
               messageId: `smsg_${randomUUID().replace(/-/g, '')}`,
               signal: abortController.signal,
@@ -719,6 +943,9 @@ export class ManagedDuplexSidecar {
 
             return await turn.result;
           });
+          if (answer.length > 0) {
+            this.recordGenerationUsage(sidecarAgent, 0, estimateTextBytes(answer));
+          }
           if (abortController.signal.aborted || result.stopReason === 'cancelled') {
             lastError = 'Sidecar query cancelled.';
             break;
@@ -843,6 +1070,9 @@ export class ManagedDuplexSidecar {
   async synthesizeIntelligentUi(
     input: ManagedSidecarUiSynthesisInput,
   ): Promise<ManagedSidecarUiSynthesisResult> {
+    if (this.closed) {
+      throw new Error('ManagedDuplexSidecar is closed.');
+    }
     const goal = input.goal.trim();
     if (!goal) {
       throw new Error('Intelligent UI synthesis goal must not be empty.');
@@ -866,6 +1096,12 @@ export class ManagedDuplexSidecar {
       const config =
         input.providerConfigOverride ??
         (await this.options.resolveProviderConfig(input.sessionId));
+      if (this.closed) {
+        throw new Error('ManagedDuplexSidecar is closed.');
+      }
+      if (abortController.signal.aborted) {
+        throw new Error('Intelligent UI synthesis cancelled.');
+      }
       const preset = getManagedProviderPreset(config.providerId);
       const rawBaseUrl = (config.baseUrl || preset.defaultBaseUrl).trim().replace(/\/+$/, '');
       const isNativeGoogle =
@@ -956,6 +1192,11 @@ export class ManagedDuplexSidecar {
               startedAt: Date.now(),
             });
           }
+          this.recordGenerationUsage(
+            sidecarAgent,
+            1,
+            estimatePromptPayloadBytes(promptPayload),
+          );
           const result = await this.googleWireModelStorage.run(activeModel, async () => {
             const fxSession = sidecarAgent.session(ephemeralSessionId, {
               model: modelOpts,
@@ -984,6 +1225,9 @@ export class ManagedDuplexSidecar {
 
             return await turn.result;
           });
+          if (rawText.length > 0) {
+            this.recordGenerationUsage(sidecarAgent, 0, estimateTextBytes(rawText));
+          }
           if (abortController.signal.aborted || result.stopReason === 'cancelled') {
             lastError = 'Intelligent UI synthesis cancelled.';
             break;
@@ -1065,33 +1309,48 @@ export class ManagedDuplexSidecar {
             const repairModelOpts: FxModelOptions = useLowEffort
               ? { id: baseModelId, effort: 'low' }
               : { id: baseModelId };
-            const repairSession = sidecarAgent.session(repairSessionId, {
-              model: repairModelOpts,
-              instructions: synthesisInstructions,
-              context: {
-                hi0SessionId: input.sessionId,
-                uiSynthesisId: `${outputId}_repair`,
-              },
-            });
+            const repairPrompt = buildInteractiveHtmlAppRepairPrompt(
+              candidateHtml || rawText,
+              smoke.error,
+            );
+            this.recordGenerationUsage(
+              sidecarAgent,
+              1,
+              estimatePromptPayloadBytes(repairPrompt),
+            );
             let repairedRawText = '';
-            const repairTurn = repairSession.prompt(
-              buildInteractiveHtmlAppRepairPrompt(candidateHtml || rawText, smoke.error),
-              {
+            const repairResult = await this.googleWireModelStorage.run(activeModel, async () => {
+              const repairSession = sidecarAgent.session(repairSessionId, {
+                model: repairModelOpts,
+                instructions: synthesisInstructions,
+                context: {
+                  hi0SessionId: input.sessionId,
+                  uiSynthesisId: `${outputId}_repair`,
+                },
+              });
+              const repairTurn = repairSession.prompt(repairPrompt, {
                 messageId: `uirepair_${randomUUID().replace(/-/g, '')}`,
                 signal: abortController.signal,
-              },
-            );
-            for await (const ev of repairTurn) {
-              if (ev.type === 'text_delta' && typeof ev.delta === 'string' && ev.delta.length > 0) {
-                repairedRawText += ev.delta;
-                await emitProgress('repairing', {
-                  milestone: detectInteractiveHtmlMilestone(repairedRawText),
-                  charsReceived: repairedRawText.length,
-                  attempt: 2,
-                });
+              });
+              for await (const ev of repairTurn) {
+                if (
+                  ev.type === 'text_delta' &&
+                  typeof ev.delta === 'string' &&
+                  ev.delta.length > 0
+                ) {
+                  repairedRawText += ev.delta;
+                  await emitProgress('repairing', {
+                    milestone: detectInteractiveHtmlMilestone(repairedRawText),
+                    charsReceived: repairedRawText.length,
+                    attempt: 2,
+                  });
+                }
               }
+              return await repairTurn.result;
+            });
+            if (repairedRawText.length > 0) {
+              this.recordGenerationUsage(sidecarAgent, 0, estimateTextBytes(repairedRawText));
             }
-            const repairResult = await repairTurn.result;
             if (
               !abortController.signal.aborted &&
               (repairResult.stopReason === 'end_turn' ||
@@ -1162,25 +1421,35 @@ export class ManagedDuplexSidecar {
   }
 
   async close(): Promise<void> {
+    this.closed = true;
+    this.clearIdleReclaimTimer();
     for (const ctrl of this.activeQueries.values()) {
       ctrl.abort();
     }
     this.activeQueries.clear();
-    if (this.audioTransport) {
-      await this.audioTransport.detach().catch(() => {});
-      this.audioTransport = null;
-    }
-    if (this.cachedAgent) {
-      const agent = this.cachedAgent;
-      this.cachedAgent = null;
-      this.cachedSignature = null;
-      await agent.close().catch(() => {});
-    }
-    if (this.retiringAgents.size > 0) {
-      const retiring = Array.from(this.retiringAgents);
+
+    await this.runWithAgentLock(async () => {
+      if (this.audioTransport) {
+        await this.audioTransport.detach().catch(() => {});
+        this.audioTransport = null;
+      }
+      const agentsToClose = new Set<FxAgent>();
+      if (this.activeGeneration) {
+        agentsToClose.add(this.activeGeneration.agent);
+        this.activeGeneration = null;
+      }
+      for (const agent of this.retiringAgents) {
+        agentsToClose.add(agent);
+      }
+      for (const agent of this.generationsByAgent.keys()) {
+        agentsToClose.add(agent);
+      }
       this.retiringAgents.clear();
+      this.generationsByAgent.clear();
       this.agentActiveQueryCounts.clear();
-      await Promise.all(retiring.map((agent) => agent.close().catch(() => {})));
-    }
+      if (agentsToClose.size > 0) {
+        await Promise.all(Array.from(agentsToClose, (agent) => this.closeAgentOnce(agent)));
+      }
+    });
   }
 }
