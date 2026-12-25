@@ -676,3 +676,114 @@ test('ManagedSessionStore coalesces deltas in exact causal order, scrubs split s
   }
 });
 
+test('ManagedSessionStore.deleteProvider clears vaulted secrets, invalidates secret cache, and rolls back on vault errors', () => {
+  const vaultedSecrets = new Map<string, string>();
+  let failDelete = false;
+  const store = new ManagedSessionStore({
+    secretStore: {
+      handles: (pid) => pid === 'gemini',
+      get: (pid) => vaultedSecrets.get(pid) ?? null,
+      set: (pid, secret) => {
+        vaultedSecrets.set(pid, secret);
+      },
+      delete: (pid) => {
+        if (failDelete) {
+          throw new Error('OS keychain locked');
+        }
+        vaultedSecrets.delete(pid);
+      },
+    },
+  });
+
+  try {
+    const session = store.createSession({ title: 'Vault Delete Test' });
+    const openaiKey = 'openaiFallbackKey_111111';
+    const geminiKey = 'geminiVaultSecret_222222';
+    const vaultOnlyKey = 'geminiVaultOnlyKey_333333';
+    const rollbackKey = 'geminiRollbackKey_444444';
+
+    // 1. Full removal: SQLite row + vault secret + active_provider fallback + secret-cache invalidation
+    store.updateProviderConfig({ provider: 'openai', apiKey: openaiKey, setActive: false });
+    store.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: geminiKey,
+      model: 'gemini-2.5-pro',
+      setActive: true,
+    });
+    assert.equal(vaultedSecrets.get('gemini'), geminiKey);
+    assert.equal(store.isProviderConfigured('gemini'), true);
+    assert.equal(store.getPublicConfig().configuredProviders.gemini?.hasApiKey, true);
+
+    const scrubbedBeforeDelete = store.appendEvent({
+      type: 'text.delta',
+      sessionId: session.id,
+      delta: `key=${geminiKey}`,
+    });
+    assert.equal(scrubbedBeforeDelete.type, 'text.delta');
+    assert.equal(scrubbedBeforeDelete.delta, 'key=[REDACTED]');
+
+    const deletedFull = store.deleteProvider('gemini');
+    assert.equal(deletedFull.deleted, true);
+    assert.equal(vaultedSecrets.has('gemini'), false);
+    assert.equal(deletedFull.config.configuredProviders.gemini, undefined);
+    assert.equal(deletedFull.config.activeProvider, 'openai');
+    assert.equal(store.isProviderConfigured('gemini'), false);
+    assert.equal(store.getPublicConfig().configuredProviders.gemini, undefined);
+
+    const unscrubbedAfterDelete = store.appendEvent({
+      type: 'text.delta',
+      sessionId: session.id,
+      delta: `removed=${geminiKey}`,
+    });
+    assert.equal(unscrubbedAfterDelete.type, 'text.delta');
+    assert.equal(unscrubbedAfterDelete.delta, `removed=${geminiKey}`);
+
+    // Deleting again when neither SQLite row nor vault key exists returns deleted: false
+    const deletedAgain = store.deleteProvider('gemini');
+    assert.equal(deletedAgain.deleted, false);
+
+    // 2. Vault-only removal: secret exists in vault with no SQLite row
+    vaultedSecrets.set('gemini', vaultOnlyKey);
+    assert.equal(store.isProviderConfigured('gemini'), true);
+    assert.equal(store.getPublicConfig().configuredProviders.gemini?.hasApiKey, true);
+
+    const deletedVaultOnly = store.deleteProvider('gemini');
+    assert.equal(deletedVaultOnly.deleted, true);
+    assert.equal(vaultedSecrets.has('gemini'), false);
+    assert.equal(deletedVaultOnly.config.configuredProviders.gemini, undefined);
+    assert.equal(store.isProviderConfigured('gemini'), false);
+
+    const unscrubbedVaultOnly = store.appendEvent({
+      type: 'text.delta',
+      sessionId: session.id,
+      delta: `vaultOnly=${vaultOnlyKey}`,
+    });
+    assert.equal(unscrubbedVaultOnly.type, 'text.delta');
+    assert.equal(unscrubbedVaultOnly.delta, `vaultOnly=${vaultOnlyKey}`);
+
+    // 3. Atomic rollback when secretStore.delete throws
+    store.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: rollbackKey,
+      model: 'gemini-2.5-pro',
+      setActive: true,
+    });
+    assert.equal(store.getPublicConfig().activeProvider, 'gemini');
+
+    failDelete = true;
+    assert.throws(() => store.deleteProvider('gemini'), /OS keychain locked/);
+    failDelete = false;
+
+    const afterFailedDelete = store.getPublicConfig();
+    assert.equal(afterFailedDelete.activeProvider, 'gemini');
+    assert.equal(afterFailedDelete.model, 'gemini-2.5-pro');
+    assert.equal(afterFailedDelete.configuredProviders.gemini?.hasApiKey, true);
+    assert.equal(afterFailedDelete.configuredProviders.gemini?.model, 'gemini-2.5-pro');
+    assert.equal(store.isProviderConfigured('gemini'), true);
+    assert.equal(vaultedSecrets.get('gemini'), rollbackKey);
+  } finally {
+    store.close();
+  }
+});
+
+
