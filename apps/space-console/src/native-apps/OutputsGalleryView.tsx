@@ -4,12 +4,14 @@ import {
   CheckSquare,
   Download,
   FolderOutput,
+  Plus,
   RotateCcw,
   Search,
   Trash2,
   X,
 } from 'lucide-react';
 import { OutputFileIcon } from '../components/OutputFileIcon';
+import { OutputThumbnail } from '../components/OutputThumbnail';
 import type { QuickLookOriginRect } from '../components/SpaceQuickLookOverlay';
 import { useI18n } from '../i18n';
 import { extractFileExtension } from '../lib/file-types';
@@ -43,6 +45,7 @@ export interface OutputsGalleryViewProps {
     siblings?: LiveWorkspaceOutput[],
     originRect?: QuickLookOriginRect | null,
   ) => void;
+  onCreateSession?: () => void;
 }
 
 const CATEGORY_ORDER: readonly OutputCategoryFilter[] = [
@@ -76,6 +79,7 @@ export function OutputsGalleryView({
   defaultFilters,
   defaultSelectionMode = false,
   onOpenOutput,
+  onCreateSession,
 }: OutputsGalleryViewProps) {
   const { t, tp } = useI18n();
   const { announce } = useLiveAnnouncer();
@@ -87,7 +91,6 @@ export function OutputsGalleryView({
   }));
   const [selectionMode, setSelectionMode] = useState(defaultSelectionMode);
   const [selectedRels, setSelectedRels] = useState<string[]>([]);
-  const [failedThumbs, setFailedThumbs] = useState<Record<string, boolean>>({});
   const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
   const [bulkDeletingMode, setBulkDeletingMode] = useState<'gallery' | 'disk' | null>(null);
   const [bulkDeleteError, setBulkDeleteError] = useState<string | null>(null);
@@ -466,6 +469,20 @@ export function OutputsGalleryView({
             <EmptyState
               icon={<FolderOutput size={24} strokeWidth={1.6} />}
               title={t('outputs.empty.declared')}
+              description={t('outputs.empty.declaredHint')}
+              action={
+                onCreateSession ? (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    data-action="create-session-empty"
+                    onClick={onCreateSession}
+                  >
+                    <Plus size={13} aria-hidden="true" />
+                    <span>{t('activity.managed.newSession')}</span>
+                  </Button>
+                ) : undefined
+              }
             />
           </div>
         ) : items.length === 0 ? (
@@ -492,7 +509,7 @@ export function OutputsGalleryView({
             {items.map((item) => {
               const rel = normalizeWorkspaceRel(item.path);
               const isSelected = selectedRelSet.has(rel);
-              const isImg = isImageOutputItem(item) && !failedThumbs[rel];
+              const isImg = isImageOutputItem(item);
               const displayTitle = item.title?.trim() || item.name;
               const extBadge =
                 extractFileExtension(item.name).replace(/^\./, '').toUpperCase() || 'FILE';
@@ -524,13 +541,12 @@ export function OutputsGalleryView({
                 >
                   <div className="hi0-og-card__preview">
                     {isImg ? (
-                      <img
+                      <OutputThumbnail
                         src={buildOutputThumbUrl(item.previewPath || item.path, item.mtimeMs, 420)}
+                        name={item.name}
                         alt={displayTitle}
-                        loading="lazy"
-                        decoding="async"
-                        className="hi0-og-card__img"
-                        onError={() => setFailedThumbs((prev) => ({ ...prev, [rel]: true }))}
+                        iconSize={34}
+                        imgClassName="hi0-og-card__img"
                       />
                     ) : (
                       <div className="hi0-og-card__icon-stage">

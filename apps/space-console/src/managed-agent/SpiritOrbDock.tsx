@@ -38,6 +38,7 @@ import {
   DOCKED_QUIET_PAUSE_MS,
   hasCompletedBootstrapFirstTurn,
   resolveBootstrapCapsuleSubmitAction,
+  resolveBootstrapEscapeAction,
   shouldTriggerDawnReveal,
   type VoiceBootstrapPhase,
 } from '../onboarding/voice-bootstrap-state';
@@ -52,6 +53,7 @@ import { LiveSubtitleOverlay } from './LiveSubtitleOverlay';
 import { LiveVoiceAmbientOverlay } from './LiveVoiceAmbientOverlay';
 import { ManagedMarkdown } from './ManagedMarkdown';
 import { ManagedQuestionCard } from './ManagedQuestionCard';
+import { StageModelPopover } from './StageModelPopover';
 import {
   DEFAULT_ORB_STYLE,
   perceivedLuma,
@@ -581,6 +583,8 @@ export interface SpiritOrbDockHandle {
   launchBootstrapMission: (instruction: string, label?: string) => boolean;
   /** Marks first-boot awakening complete on the active Live Voice hook & WS so reconnects never re-enter bootstrap. */
   completeBootstrap: () => void;
+  /** Stops active bootstrap voice and clears bootstrap mode when returning to Hi0Onboarding for recovery. */
+  stopBootstrapVoice: () => void;
 }
 
 export interface SpiritOrbDockProps {
@@ -598,6 +602,8 @@ export interface SpiritOrbDockProps {
   onBootstrapPhaseChange?: (phase: VoiceBootstrapPhase) => void;
   /** Called when bootstrap finishes or is dismissed (persists completion & strips ?onboarding=1 while keeping live voice alive). */
   onCompleteVoiceBootstrap?: () => void;
+  /** Called when Escape is pressed during `abyss` before the runtime is ready, returning to Hi0Onboarding without marking setup done. */
+  onAbortVoiceBootstrapToOnboarding?: () => void;
   /** Called when a user clicks one of the 3 docked try-me mission capsules. */
   onLaunchBootstrapMission?: (prompt: string, label: string) => void;
   /** Imperative handle ref allowing Hi0Onboarding to start voice synchronously in its click handler. */
@@ -674,6 +680,7 @@ export function SpiritOrbDock({
   bootstrapRuntimePercent = 100,
   onBootstrapPhaseChange,
   onCompleteVoiceBootstrap,
+  onAbortVoiceBootstrapToOnboarding,
   onLaunchBootstrapMission,
   dockHandleRef,
   topBannerVisible = false,
@@ -929,6 +936,10 @@ export function SpiritOrbDock({
       launchBootstrapMission: (instruction: string, label?: string) =>
         liveLaunchBootstrapMission(instruction, label),
       completeBootstrap: () => liveCompleteBootstrap(),
+      stopBootstrapVoice: () => {
+        liveCompleteBootstrap();
+        liveStopVoice();
+      },
     }),
     [
       liveCancelBootstrapAudioPrep,
@@ -937,6 +948,7 @@ export function SpiritOrbDock({
       livePrepareBootstrapAudio,
       livePrewarmMic,
       liveStartVoice,
+      liveStopVoice,
       locale,
       setStage,
     ],
@@ -1094,18 +1106,33 @@ export function SpiritOrbDock({
     return () => window.clearTimeout(timer);
   }, [bootstrapPhase, liveSendBootstrapStageCue, liveVoice.active, liveVoice.status]);
 
-  // Escape key exits bootstrap cleanly while keeping live voice online
+  // Escape key returns to Hi0Onboarding if pressed during `abyss` before runtime readiness,
+  // or exits bootstrap cleanly while keeping live voice online once ready.
   useEffect(() => {
     if (!isBootstrapActive) return;
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === 'Escape') {
         ev.preventDefault();
+        const action = resolveBootstrapEscapeAction({
+          bootstrapPhase,
+          bootstrapRuntimeReady,
+        });
+        if (action === 'return_to_onboarding' && onAbortVoiceBootstrapToOnboarding) {
+          onAbortVoiceBootstrapToOnboarding();
+          return;
+        }
         onCompleteVoiceBootstrap?.();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isBootstrapActive, onCompleteVoiceBootstrap]);
+  }, [
+    bootstrapPhase,
+    bootstrapRuntimeReady,
+    isBootstrapActive,
+    onAbortVoiceBootstrapToOnboarding,
+    onCompleteVoiceBootstrap,
+  ]);
 
   // Focus the native bottom capsule input when entering silent abyss mode or when mic is denied
   useEffect(() => {
@@ -2194,10 +2221,12 @@ export function SpiritOrbDock({
       return;
     }
     if (stage === 'orb' && !pendingQuestion) {
+      const restingHalfW =
+        configured && !isBootstrapActive && !effectiveLiveVoiceActive ? 77 : ORB_RADIUS_PX;
       onObstacleRectChange({
-        left: Math.round(safePoint.x - ORB_RADIUS_PX),
+        left: Math.round(safePoint.x - restingHalfW),
         top: Math.round(safePoint.y - ORB_RADIUS_PX),
-        right: Math.round(safePoint.x + ORB_RADIUS_PX),
+        right: Math.round(safePoint.x + restingHalfW),
         bottom: Math.round(safePoint.y + ORB_RADIUS_PX),
       });
       return;
@@ -2245,6 +2274,9 @@ export function SpiritOrbDock({
       ro?.disconnect();
     };
   }, [
+    configured,
+    effectiveLiveVoiceActive,
+    isBootstrapActive,
     onObstacleRectChange,
     pendingQuestion,
     rail.edge,
@@ -2716,11 +2748,21 @@ export function SpiritOrbDock({
           >
             {renderNativeCapsuleForm()}
           </section>
-          {onCompleteVoiceBootstrap ? (
+          {onCompleteVoiceBootstrap || onAbortVoiceBootstrapToOnboarding ? (
             <ChromeButton
               type="button"
               className="hi0-spirit-bootstrap-exit"
-              onClick={onCompleteVoiceBootstrap}
+              onClick={() => {
+                const action = resolveBootstrapEscapeAction({
+                  bootstrapPhase,
+                  bootstrapRuntimeReady,
+                });
+                if (action === 'return_to_onboarding' && onAbortVoiceBootstrapToOnboarding) {
+                  onAbortVoiceBootstrapToOnboarding();
+                  return;
+                }
+                onCompleteVoiceBootstrap?.();
+              }}
             >
               {t('onboarding.voice.continueToDesktop')}
             </ChromeButton>
@@ -3239,7 +3281,20 @@ export function SpiritOrbDock({
                 onPointerEnter={scheduleHoverOpen}
                 onPointerLeave={scheduleHoverClose}
               >
-                {!configured && orbHovered && !dragOffset && !visibleVoiceError ? (
+                {orbHovered &&
+                !dragOffset &&
+                !visibleVoiceError &&
+                !isAbyssOrRevealing &&
+                !isBootstrapActive &&
+                !pendingQuestion &&
+                !showOverheadSidecarCard &&
+                !ephemeralReply &&
+                !showOverheadThinkingPill &&
+                !showCapsuleAttachments &&
+                !sentBubble &&
+                !fileDropActive &&
+                !liveVoice.playbackBlocked &&
+                (!configured || !effectiveLiveVoiceActive) ? (
                   <div
                     id={dormantTipId}
                     className="hi0-spirit-dock__hover-tip"
@@ -3247,13 +3302,17 @@ export function SpiritOrbDock({
                     data-placement={safePoint.tooltipPlacement}
                     data-halign={safePoint.horizontalAlign}
                   >
-                    <span
-                      className="hi0-spirit-dock__hover-dot"
-                      data-state="dormant"
-                      aria-hidden="true"
-                    />
+                    {!configured ? (
+                      <span
+                        className="hi0-spirit-dock__hover-dot"
+                        data-state="dormant"
+                        aria-hidden="true"
+                      />
+                    ) : null}
                     <span className="hi0-spirit-dock__hover-text">
-                      {t('managed.orb.dormantHoverHint')}
+                      {configured
+                        ? t('managed.orb.hoverWakeHint')
+                        : t('managed.orb.dormantHoverHint')}
                     </span>
                   </div>
                 ) : null}
@@ -3325,10 +3384,10 @@ export function SpiritOrbDock({
                   />
                 </ChromeButton>
 
-                {/* Hover/focus-revealed micro-satellite controls: Keyboard (`⌘K`) + System Settings (`⌘,`) */}
-                {!dragOffset && !isAbyssOrRevealing ? (
+                {/* Resting / hover-revealed micro-satellite controls: Keyboard (`⌘K`) + System Settings (`⌘,`) */}
+                {!dragOffset && !isBootstrapActive ? (
                   <InertLayer
-                    active={!orbHovered}
+                    active={!((configured && !effectiveLiveVoiceActive) || orbHovered)}
                     fallbackFocusRef={orbBtnRef}
                     className="hi0-spirit-orb-satellites"
                   >
@@ -3339,7 +3398,8 @@ export function SpiritOrbDock({
                         data-satellite="keyboard"
                         data-side={microKeyboardSide}
                         data-slot="0"
-                        data-visible={String(orbHovered)}
+                        data-visible={String(!effectiveLiveVoiceActive || orbHovered)}
+                        data-resting={!effectiveLiveVoiceActive && !orbHovered ? 'true' : undefined}
                         aria-label={t('managed.orb.typeTriggerAria')}
                         title={t('managed.orb.typeTriggerAria')}
                         onFocus={scheduleHoverOpen}
@@ -3350,7 +3410,7 @@ export function SpiritOrbDock({
                           setStage('capsule');
                         }}
                       >
-                        <Keyboard size={13} strokeWidth={1.9} aria-hidden="true" />
+                        <Keyboard size={15} strokeWidth={1.8} aria-hidden="true" />
                       </ChromeButton>
                     ) : null}
 
@@ -3360,7 +3420,10 @@ export function SpiritOrbDock({
                       data-satellite="settings"
                       data-side={settingsSatelliteSide}
                       data-slot={settingsSatelliteSlot}
-                      data-visible={String(orbHovered)}
+                      data-visible={String((configured && !effectiveLiveVoiceActive) || orbHovered)}
+                      data-resting={
+                        configured && !effectiveLiveVoiceActive && !orbHovered ? 'true' : undefined
+                      }
                       aria-label={t('managed.orb.settingsTriggerAria')}
                       title={t('managed.orb.settingsTriggerAria')}
                       onFocus={scheduleHoverOpen}
@@ -3375,7 +3438,7 @@ export function SpiritOrbDock({
                         }
                       }}
                     >
-                      <Settings size={13} strokeWidth={1.9} aria-hidden="true" />
+                      <Settings size={15} strokeWidth={1.8} aria-hidden="true" />
                     </ChromeButton>
                   </InertLayer>
                 ) : null}
@@ -3408,6 +3471,13 @@ export function SpiritOrbDock({
                   </div>
 
                   <div className="hi0-spirit-panel__tools">
+                    {configured ? (
+                      <StageModelPopover
+                        compact
+                        placement="bottom"
+                        onManageProviders={onOpenAgentSettings}
+                      />
+                    ) : null}
                     <ChromeButton
                       type="button"
                       className="hi0-spirit-panel__tool-btn hi0-spirit-voice-btn"

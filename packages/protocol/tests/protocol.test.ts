@@ -5,7 +5,10 @@ import {
   CODE_MODE_TOOL_NAMES,
   HubClientCommandSchema,
   MCP_TOOL_NAMES,
+  SETTINGS_OPEN_TARGETS,
+  SETTINGS_ROUTES,
   TakeoverKindSchema,
+  isSettingsRouteId,
   MANAGED_PROVIDER_IDS,
   MANAGED_AUTH_KINDS,
   MANAGED_EFFORT_MODES,
@@ -464,4 +467,27 @@ test('canonical provider presets, inferModelCapabilities, and relay helpers are 
     slugifyRelayProfileId('OneAPI Claude', ['custom:oneapi-claude']),
     'custom:oneapi-claude-2',
   );
+});
+
+test('SETTINGS_ROUTES and SETTINGS_OPEN_TARGETS define the shared active Settings route manifest', () => {
+  assert.deepEqual([...SETTINGS_ROUTES], [
+    'general',
+    'general/about',
+    'general/diagnostics',
+    'general/licenses',
+    'general/maintenance',
+    'appearance',
+    'voice',
+    'connectors',
+    'agent',
+    'mcp',
+    'network',
+  ]);
+  assert.deepEqual([...SETTINGS_OPEN_TARGETS], [...SETTINGS_ROUTES, 'close']);
+  for (const route of SETTINGS_ROUTES) {
+    assert.equal(isSettingsRouteId(route), true, `expected ${route} to be a valid SettingsRouteId`);
+  }
+  for (const retired of ['resources', 'general/language', 'close', '', null, undefined, 123]) {
+    assert.equal(isSettingsRouteId(retired), false, `expected ${String(retired)} to be rejected`);
+  }
 });
