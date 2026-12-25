@@ -3,10 +3,13 @@ import openaiIconUrl from '../assets/ai-icons/openai.svg';
 import cursorIconUrl from '../assets/ai-icons/cursor.svg';
 import antigravityColorIconUrl from '../assets/ai-icons/antigravity-color.svg';
 import geminiColorIconUrl from '../assets/ai-icons/gemini-color.svg';
+import windsurfIconUrl from '../assets/ai-icons/windsurf.svg';
+import vscodeIconUrl from '../assets/ai-icons/vscode.svg';
+import opencodeIconUrl from '../assets/ai-icons/opencode.svg';
 import type { MessageKey } from '../i18n';
 
 /**
- * 6 Tier-1 verified external AI clients supported for one-click MCP setup.
+ * 9 Tier-1 verified external AI clients supported for one-click MCP setup.
  * All other MCP clients connect cleanly via "Other Clients / Copy Standard MCP Config".
  */
 export const TIER1_AGENT_IDS = [
@@ -16,6 +19,9 @@ export const TIER1_AGENT_IDS = [
   'cursor',
   'claude-code',
   'gemini-cli',
+  'windsurf',
+  'vscode',
+  'opencode',
 ] as const;
 
 export type BuiltinClientId = (typeof TIER1_AGENT_IDS)[number];
@@ -122,6 +128,28 @@ export const BUILTIN_AGENT_META: Record<BuiltinClientId, BuiltinAgentMeta> = {
     openTipKey: 'onboarding.agents.openTip.terminal',
     connectHintKey: 'onboarding.agents.connectHint.terminal',
   },
+  windsurf: {
+    name: 'Windsurf',
+    avClass: 'hi0-ob-av-light',
+    iconUrl: windsurfIconUrl,
+    openTipKey: 'onboarding.agents.openTip.reloadMcp',
+    connectHintKey: 'onboarding.agents.connectHint.autoRefresh',
+  },
+  vscode: {
+    name: 'VS Code',
+    avClass: 'hi0-ob-av-light',
+    iconUrl: vscodeIconUrl,
+    openTipKey: 'onboarding.agents.openTip.enableMcp',
+    connectHintKey: 'onboarding.agents.connectHint.enableMcp',
+  },
+  opencode: {
+    name: 'OpenCode',
+    avClass: 'hi0-ob-av-dark',
+    iconUrl: opencodeIconUrl,
+    invertIcon: true,
+    openTipKey: 'onboarding.agents.openTip.terminal',
+    connectHintKey: 'onboarding.agents.connectHint.terminal',
+  },
 };
 
 const BUILTIN_AGENT_ID_SET = new Set<string>(TIER1_AGENT_IDS);
@@ -131,7 +159,7 @@ export function isBuiltinClientId(value: string | null | undefined): value is Bu
 }
 
 /**
- * Filter and sort Hub `/api/mcp/clients` responses strictly to the 6 Tier-1 clients,
+ * Filter and sort Hub `/api/mcp/clients` responses strictly to the 9 Tier-1 clients,
  * normalizing display names to the canonical Tier-1 labels.
  */
 export function filterTier1Clients(

@@ -9,6 +9,10 @@ import {
   applySubtitleStylePatch,
   buildDeliverableMarkdownFilename,
   buildGroundedFallbackHi0UiDocument,
+  buildHi0SystemSettingsParametersSchema,
+  buildRecallHistoryParametersSchema,
+  buildRememberPreferenceParametersSchema,
+  buildSynthesizeIntelligentUiParametersSchema,
   compileStreamingHi0Ui,
   composeIntelligentUiSynthesisInstructions,
   composeInteractiveHtmlAppInstructions,
@@ -1651,9 +1655,18 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       'subtitle controls should be consolidated into configure_system without duplicate tool bloat',
     );
     const systemTool = toolSpecs.find((t) => t.name === 'configure_system');
+    assert.deepEqual(
+      systemTool?.parameters,
+      buildHi0SystemSettingsParametersSchema(),
+      'configure_system schema must match shared buildHi0SystemSettingsParametersSchema()',
+    );
     assert.ok(
-      systemTool?.parameters?.properties && 'subtitleScale' in systemTool.parameters.properties,
-      'configure_system schema must expose relative subtitleScale property',
+      systemTool?.parameters?.properties &&
+        'subtitleScale' in systemTool.parameters.properties &&
+        'orbDefaultInteraction' in systemTool.parameters.properties &&
+        'inspect' in systemTool.parameters.properties &&
+        'action' in systemTool.parameters.properties,
+      'configure_system schema must expose inspect, action, orbDefaultInteraction, and subtitleScale',
     );
     const openSettingsProp = systemTool?.parameters?.properties?.openSettings as
       | { enum?: unknown[] }
@@ -1670,6 +1683,12 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       'configure_system.openSettings must not advertise retired resources route',
     );
     assert.ok(toolNames.includes('synthesize_intelligent_ui'));
+    const synthTool = toolSpecs.find((t) => t.name === 'synthesize_intelligent_ui');
+    assert.deepEqual(synthTool?.parameters, buildSynthesizeIntelligentUiParametersSchema());
+    const recallTool = toolSpecs.find((t) => t.name === 'recall_history');
+    assert.deepEqual(recallTool?.parameters, buildRecallHistoryParametersSchema());
+    const rememberTool = toolSpecs.find((t) => t.name === 'remember_preference');
+    assert.deepEqual(rememberTool?.parameters, buildRememberPreferenceParametersSchema());
     assert.equal(
       toolNames.includes('render_live_output'),
       false,

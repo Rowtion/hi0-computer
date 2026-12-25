@@ -31,7 +31,16 @@ import {
   type OutputTimeRange,
 } from '../lib/outputs-model';
 import type { LiveWorkspaceOutput } from '../types/activity';
-import { Button, Dialog, DialogContent, EmptyState, useLiveAnnouncer } from '../ui';
+import {
+  Button,
+  Dialog,
+  DialogContent,
+  EmptyState,
+  Select,
+  Tabs,
+  ToggleButton,
+  useLiveAnnouncer,
+} from '../ui';
 import { formatByteSize, formatFullTimestamp } from './activity-helpers';
 import './outputs-gallery.css';
 
@@ -252,35 +261,35 @@ export function OutputsGalleryView({
   };
 
   return (
-    <div className="hi0-og-shell" data-selection-mode={selectionMode ? 'true' : 'false'}>
+    <Tabs.Root
+      value={filters.category}
+      onValueChange={(next) =>
+        setFilters((prev) => ({ ...prev, category: next as OutputCategoryFilter }))
+      }
+      className="hi0-og-shell"
+      data-selection-mode={selectionMode ? 'true' : 'false'}
+    >
       <div className="hi0-og-controls">
         <div className="hi0-og-controls__row">
-          <div
-            className="hi0-og-categories"
-            role="tablist"
-            aria-label={t('apps.files')}
-          >
+          <Tabs.List className="hi0-og-categories" aria-label={t('apps.files')}>
             {CATEGORY_ORDER.map((cat) => {
               const count = categoryCounts[cat];
               const active = filters.category === cat;
               if (cat !== 'all' && count === 0 && !active) return null;
               return (
-                <button
+                <Tabs.Trigger
                   key={cat}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
+                  value={cat}
                   className="hi0-og-cat-pill"
                   data-category={cat}
                   data-active={active ? 'true' : 'false'}
-                  onClick={() => setFilters((prev) => ({ ...prev, category: cat }))}
                 >
                   <span>{categoryLabel(cat)}</span>
                   <span className="hi0-og-cat-pill__count tabular-nums">{count}</span>
-                </button>
+                </Tabs.Trigger>
               );
             })}
-          </div>
+          </Tabs.List>
 
           <div className="hi0-og-filters">
             <div className="hi0-og-search">
@@ -306,60 +315,68 @@ export function OutputsGalleryView({
               ) : null}
             </div>
 
-            <select
+            <Select
+              size="sm"
+              hideLabel
+              label={t('outputs.gallery.agentFilterAria')}
               className="hi0-og-select"
               data-filter="agent"
-              aria-label={t('outputs.gallery.agentFilterAria')}
               value={filters.agentId ?? ''}
-              onChange={(ev) =>
+              options={[
+                { value: '', label: t('outputs.gallery.allAgents') },
+                ...agentOptions.map((agent) => ({
+                  value: agent.id,
+                  label: `${agent.label} (${agent.count})`,
+                })),
+              ]}
+              onValueChange={(value) =>
                 setFilters((prev) => ({
                   ...prev,
-                  agentId: ev.target.value ? ev.target.value : null,
+                  agentId: value ? value : null,
                 }))
               }
-            >
-              <option value="">{t('outputs.gallery.allAgents')}</option>
-              {agentOptions.map((agent) => (
-                <option key={agent.id} value={agent.id}>
-                  {`${agent.label} (${agent.count})`}
-                </option>
-              ))}
-            </select>
+            />
 
-            <select
+            <Select
+              size="sm"
+              hideLabel
+              label={t('outputs.gallery.timeFilterAria')}
               className="hi0-og-select"
               data-filter="time"
-              aria-label={t('outputs.gallery.timeFilterAria')}
               value={filters.timeRange}
-              onChange={(ev) =>
+              options={[
+                { value: 'all', label: t('outputs.gallery.timeAll') },
+                { value: 'today', label: t('outputs.time.today') },
+                { value: 'yesterday', label: t('outputs.time.yesterday') },
+                { value: 'earlier', label: t('outputs.time.earlier') },
+              ]}
+              onValueChange={(value) =>
                 setFilters((prev) => ({
                   ...prev,
-                  timeRange: ev.target.value as OutputTimeRange,
+                  timeRange: value as OutputTimeRange,
                 }))
               }
-            >
-              <option value="all">{t('outputs.gallery.timeAll')}</option>
-              <option value="today">{t('outputs.time.today')}</option>
-              <option value="yesterday">{t('outputs.time.yesterday')}</option>
-              <option value="earlier">{t('outputs.time.earlier')}</option>
-            </select>
+            />
 
-            <select
+            <Select
+              size="sm"
+              hideLabel
+              label={t('outputs.gallery.sortAria')}
               className="hi0-og-select"
               data-filter="sort"
-              aria-label={t('outputs.gallery.sortAria')}
               value={filters.sort}
-              onChange={(ev) =>
+              options={[
+                { value: 'modified_desc', label: t('outputs.gallery.sortModifiedDesc') },
+                { value: 'modified_asc', label: t('outputs.gallery.sortModifiedAsc') },
+                { value: 'created_desc', label: t('outputs.gallery.sortCreatedDesc') },
+              ]}
+              onValueChange={(value) =>
                 setFilters((prev) => ({
                   ...prev,
-                  sort: ev.target.value as OutputGallerySort,
+                  sort: value as OutputGallerySort,
                 }))
               }
-            >
-              <option value="modified_desc">{t('outputs.gallery.sortModifiedDesc')}</option>
-              <option value="modified_asc">{t('outputs.gallery.sortModifiedAsc')}</option>
-              <option value="created_desc">{t('outputs.gallery.sortCreatedDesc')}</option>
-            </select>
+            />
 
             {filtersActive ? (
               <button
@@ -455,7 +472,7 @@ export function OutputsGalleryView({
         ) : null}
       </div>
 
-      <div className="hi0-og-scroll">
+      <Tabs.Content value={filters.category} className="hi0-og-scroll">
         {totalNonDir === 0 ? (
           <div className="hi0-og-empty">
             <EmptyState
@@ -508,29 +525,8 @@ export function OutputsGalleryView({
               const agentLabel = item.ownerDisplayName?.trim() || ownerFallback;
               const ts = item.mtimeMs || item.createdAtMs || 0;
 
-              return (
-                <button
-                  key={item.path}
-                  type="button"
-                  role="listitem"
-                  className="hi0-og-card"
-                  data-output-path={rel}
-                  data-selected={isSelected ? 'true' : undefined}
-                  aria-pressed={selectionMode ? isSelected : undefined}
-                  onClick={(ev) => {
-                    if (selectionMode) {
-                      toggleSelectRel(rel);
-                      return;
-                    }
-                    const rect = ev.currentTarget.getBoundingClientRect();
-                    onOpenOutput(item.path, items, {
-                      left: rect.left,
-                      top: rect.top,
-                      width: rect.width,
-                      height: rect.height,
-                    });
-                  }}
-                >
+              const cardContent = (
+                <>
                   <div className="hi0-og-card__preview">
                     {isImg ? (
                       <OutputThumbnail
@@ -578,12 +574,46 @@ export function OutputsGalleryView({
                       ) : null}
                     </div>
                   </div>
-                </button>
+                </>
+              );
+
+              return (
+                <div key={item.path} role="listitem" className="hi0-og-card-item">
+                  {selectionMode ? (
+                    <ToggleButton
+                      pressed={isSelected}
+                      className="hi0-og-card"
+                      data-output-path={rel}
+                      data-selected={isSelected ? 'true' : undefined}
+                      onClick={() => toggleSelectRel(rel)}
+                    >
+                      {cardContent}
+                    </ToggleButton>
+                  ) : (
+                    <button
+                      type="button"
+                      className="hi0-og-card"
+                      data-output-path={rel}
+                      data-selected={isSelected ? 'true' : undefined}
+                      onClick={(ev) => {
+                        const rect = ev.currentTarget.getBoundingClientRect();
+                        onOpenOutput(item.path, items, {
+                          left: rect.left,
+                          top: rect.top,
+                          width: rect.width,
+                          height: rect.height,
+                        });
+                      }}
+                    >
+                      {cardContent}
+                    </button>
+                  )}
+                </div>
               );
             })}
           </div>
         )}
-      </div>
+      </Tabs.Content>
 
       <Dialog
         open={bulkDeleteOpen}
@@ -637,6 +667,6 @@ export function OutputsGalleryView({
           </div>
         </DialogContent>
       </Dialog>
-    </div>
+    </Tabs.Root>
   );
 }

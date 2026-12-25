@@ -1,40 +1,37 @@
 "use client";
 
-import { forwardRef } from "react";
-import type { ComponentPropsWithoutRef, ElementRef } from "react";
+import type { ComponentProps } from "react";
 import { DropdownMenu as DropdownMenuPrimitive } from "radix-ui";
 
-const DropdownMenuTrigger = forwardRef<
-  ElementRef<typeof DropdownMenuPrimitive.Trigger>,
-  ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.Trigger>
->(function DropdownMenuTrigger(props, ref) {
-  return <DropdownMenuPrimitive.Trigger ref={ref} {...props} />;
-});
+function DropdownMenuTrigger(props: ComponentProps<typeof DropdownMenuPrimitive.Trigger>) {
+  return <DropdownMenuPrimitive.Trigger {...props} />;
+}
 DropdownMenuTrigger.displayName = "DropdownMenu.Trigger";
 
-const DropdownMenuContent = forwardRef<
-  ElementRef<typeof DropdownMenuPrimitive.Content>,
-  ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.Content>
->(function DropdownMenuContent(props, ref) {
-  return <DropdownMenuPrimitive.Content ref={ref} {...props} />;
-});
+function DropdownMenuContent(props: ComponentProps<typeof DropdownMenuPrimitive.Content>) {
+  return <DropdownMenuPrimitive.Content {...props} />;
+}
 DropdownMenuContent.displayName = "DropdownMenu.Content";
 
-const DropdownMenuItem = forwardRef<
-  ElementRef<typeof DropdownMenuPrimitive.Item>,
-  ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.Item>
->(function DropdownMenuItem(props, ref) {
-  return <DropdownMenuPrimitive.Item ref={ref} {...props} />;
-});
+function DropdownMenuItem(props: ComponentProps<typeof DropdownMenuPrimitive.Item>) {
+  return <DropdownMenuPrimitive.Item {...props} />;
+}
 DropdownMenuItem.displayName = "DropdownMenu.Item";
 
-const DropdownMenuSeparator = forwardRef<
-  ElementRef<typeof DropdownMenuPrimitive.Separator>,
-  ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.Separator>
->(function DropdownMenuSeparator(props, ref) {
-  return <DropdownMenuPrimitive.Separator ref={ref} {...props} />;
-});
+function DropdownMenuSeparator(props: ComponentProps<typeof DropdownMenuPrimitive.Separator>) {
+  return <DropdownMenuPrimitive.Separator {...props} />;
+}
 DropdownMenuSeparator.displayName = "DropdownMenu.Separator";
+
+function DropdownMenuRadioGroup(props: ComponentProps<typeof DropdownMenuPrimitive.RadioGroup>) {
+  return <DropdownMenuPrimitive.RadioGroup {...props} />;
+}
+DropdownMenuRadioGroup.displayName = "DropdownMenu.RadioGroup";
+
+function DropdownMenuRadioItem(props: ComponentProps<typeof DropdownMenuPrimitive.RadioItem>) {
+  return <DropdownMenuPrimitive.RadioItem {...props} />;
+}
+DropdownMenuRadioItem.displayName = "DropdownMenu.RadioItem";
 
 export const DropdownMenu = {
   Root: DropdownMenuPrimitive.Root,
@@ -42,5 +39,7 @@ export const DropdownMenu = {
   Portal: DropdownMenuPrimitive.Portal,
   Content: DropdownMenuContent,
   Item: DropdownMenuItem,
+  RadioGroup: DropdownMenuRadioGroup,
+  RadioItem: DropdownMenuRadioItem,
   Separator: DropdownMenuSeparator,
 };

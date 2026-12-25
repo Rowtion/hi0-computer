@@ -394,18 +394,17 @@ function bytesPerPixelForColorType(colorType: number): number | null {
   return null;
 }
 
-/**
- * Masks sensitive rectangular regions directly inside a PNG buffer using pure Node.js zlib
- * (zero native C++ dependencies). Returns the original PNG untouched when no regions overlap
- * or if the input PNG uses an unsupported color/interlace format.
- */
-export function redactPngRegions(
-  png: Buffer,
-  regions: readonly RedactRect[],
-  options: { pad?: number } = {},
-): { png: Buffer; redactedCount: number } {
-  if (regions.length === 0 || png.length < 33 || !png.subarray(0, 8).equals(PNG_SIG)) {
-    return { png, redactedCount: 0 };
+interface ParsedPngChunks {
+  width: number;
+  height: number;
+  bpp: number;
+  ihdrData: Buffer;
+  idatChunks: Buffer[];
+}
+
+function parsePngChunks(png: Buffer): ParsedPngChunks | null {
+  if (png.length < 33 || !png.subarray(0, 8).equals(PNG_SIG)) {
+    return null;
   }
 
   let width = 0;
@@ -455,39 +454,29 @@ export function redactPngRegions(
     interlace !== 0 ||
     idatChunks.length === 0
   ) {
-    return { png, redactedCount: 0 };
+    return null;
   }
 
-  const pad = Math.max(0, Math.round(options.pad ?? 2));
-  const clampedRects: Array<{ x0: number; y0: number; x1: number; y1: number }> = [];
-  for (const r of regions) {
-    if (!Number.isFinite(r.x) || !Number.isFinite(r.y) || !Number.isFinite(r.width) || !Number.isFinite(r.height)) {
-      continue;
-    }
-    if (r.width <= 0 || r.height <= 0) continue;
-    const x0 = Math.max(0, Math.floor(r.x) - pad);
-    const y0 = Math.max(0, Math.floor(r.y) - pad);
-    const x1 = Math.min(width, Math.ceil(r.x + r.width) + pad);
-    const y1 = Math.min(height, Math.ceil(r.y + r.height) + pad);
-    if (x1 > x0 && y1 > y0) {
-      clampedRects.push({ x0, y0, x1, y1 });
-    }
-  }
-  if (clampedRects.length === 0) {
-    return { png, redactedCount: 0 };
-  }
+  return { width, height, bpp, ihdrData, idatChunks };
+}
 
+function decodePngScanlines(
+  idatChunks: readonly Buffer[],
+  width: number,
+  height: number,
+  bpp: number,
+): Buffer | null {
   let inflated: Buffer;
   try {
     inflated = inflateSync(Buffer.concat(idatChunks));
   } catch {
-    return { png, redactedCount: 0 };
+    return null;
   }
 
   const stride = width * bpp;
   const expectedLen = height * (1 + stride);
   if (inflated.length < expectedLen) {
-    return { png, redactedCount: 0 };
+    return null;
   }
 
   const pixels = Buffer.allocUnsafe(height * stride);
@@ -518,11 +507,60 @@ export function redactPngRegions(
           val = (raw + paethPredictor(left, up, upLeft)) & 0xff;
           break;
         default:
-          return { png, redactedCount: 0 };
+          return null;
       }
       pixels[dstRowStart + i] = val;
     }
   }
+
+  return pixels;
+}
+
+/**
+ * Masks sensitive rectangular regions directly inside a PNG buffer using pure Node.js zlib
+ * (zero native C++ dependencies). Returns the original PNG untouched when no regions overlap
+ * or if the input PNG uses an unsupported color/interlace format.
+ */
+export function redactPngRegions(
+  png: Buffer,
+  regions: readonly RedactRect[],
+  options: { pad?: number } = {},
+): { png: Buffer; redactedCount: number } {
+  if (regions.length === 0) {
+    return { png, redactedCount: 0 };
+  }
+
+  const parsed = parsePngChunks(png);
+  if (!parsed) {
+    return { png, redactedCount: 0 };
+  }
+
+  const { width, height, bpp, ihdrData, idatChunks } = parsed;
+  const pad = Math.max(0, Math.round(options.pad ?? 2));
+  const clampedRects: Array<{ x0: number; y0: number; x1: number; y1: number }> = [];
+  for (const r of regions) {
+    if (!Number.isFinite(r.x) || !Number.isFinite(r.y) || !Number.isFinite(r.width) || !Number.isFinite(r.height)) {
+      continue;
+    }
+    if (r.width <= 0 || r.height <= 0) continue;
+    const x0 = Math.max(0, Math.floor(r.x) - pad);
+    const y0 = Math.max(0, Math.floor(r.y) - pad);
+    const x1 = Math.min(width, Math.ceil(r.x + r.width) + pad);
+    const y1 = Math.min(height, Math.ceil(r.y + r.height) + pad);
+    if (x1 > x0 && y1 > y0) {
+      clampedRects.push({ x0, y0, x1, y1 });
+    }
+  }
+  if (clampedRects.length === 0) {
+    return { png, redactedCount: 0 };
+  }
+
+  const pixels = decodePngScanlines(idatChunks, width, height, bpp);
+  if (!pixels) {
+    return { png, redactedCount: 0 };
+  }
+
+  const stride = width * bpp;
 
   const writePixel = (x: number, y: number, r: number, g: number, b: number) => {
     const idx = y * stride + x * bpp;
@@ -589,101 +627,18 @@ export function redactPngRegions(
 export function decodePngToRgba(
   png: Buffer,
 ): { width: number; height: number; data: Uint8Array<ArrayBuffer> } | null {
-  if (png.length < 33 || !png.subarray(0, 8).equals(PNG_SIG)) {
-    return null;
-  }
-  let width = 0;
-  let height = 0;
-  let bitDepth = 0;
-  let colorType = 0;
-  let compression = 0;
-  let filterMethod = 0;
-  let interlace = 0;
-  const idatChunks: Buffer[] = [];
-
-  let offset = 8;
-  while (offset + 12 <= png.length) {
-    const length = png.readUInt32BE(offset);
-    const type = png.subarray(offset + 4, offset + 8).toString('ascii');
-    const dataStart = offset + 8;
-    const dataEnd = dataStart + length;
-    if (dataEnd + 4 > png.length) break;
-    const data = png.subarray(dataStart, dataEnd);
-    if (type === 'IHDR' && data.length >= 13) {
-      width = data.readUInt32BE(0);
-      height = data.readUInt32BE(4);
-      bitDepth = data[8]!;
-      colorType = data[9]!;
-      compression = data[10]!;
-      filterMethod = data[11]!;
-      interlace = data[12]!;
-    } else if (type === 'IDAT') {
-      idatChunks.push(data);
-    } else if (type === 'IEND') {
-      break;
-    }
-    offset = dataEnd + 4;
-  }
-
-  const bpp = bytesPerPixelForColorType(colorType);
-  if (
-    width <= 0 ||
-    height <= 0 ||
-    bitDepth !== 8 ||
-    bpp === null ||
-    compression !== 0 ||
-    filterMethod !== 0 ||
-    interlace !== 0 ||
-    idatChunks.length === 0
-  ) {
+  const parsed = parsePngChunks(png);
+  if (!parsed) {
     return null;
   }
 
-  let inflated: Buffer;
-  try {
-    inflated = inflateSync(Buffer.concat(idatChunks));
-  } catch {
+  const { width, height, bpp, idatChunks } = parsed;
+  const pixels = decodePngScanlines(idatChunks, width, height, bpp);
+  if (!pixels) {
     return null;
   }
 
   const stride = width * bpp;
-  if (inflated.length < height * (1 + stride)) {
-    return null;
-  }
-
-  const pixels = Buffer.allocUnsafe(height * stride);
-  for (let y = 0; y < height; y += 1) {
-    const srcRowStart = y * (1 + stride);
-    const filterType = inflated[srcRowStart]!;
-    const dstRowStart = y * stride;
-    for (let i = 0; i < stride; i += 1) {
-      const raw = inflated[srcRowStart + 1 + i]!;
-      const left = i >= bpp ? pixels[dstRowStart + i - bpp]! : 0;
-      const up = y > 0 ? pixels[dstRowStart - stride + i]! : 0;
-      const upLeft = y > 0 && i >= bpp ? pixels[dstRowStart - stride + i - bpp]! : 0;
-      let val: number;
-      switch (filterType) {
-        case 0:
-          val = raw;
-          break;
-        case 1:
-          val = (raw + left) & 0xff;
-          break;
-        case 2:
-          val = (raw + up) & 0xff;
-          break;
-        case 3:
-          val = (raw + ((left + up) >>> 1)) & 0xff;
-          break;
-        case 4:
-          val = (raw + paethPredictor(left, up, upLeft)) & 0xff;
-          break;
-        default:
-          return null;
-      }
-      pixels[dstRowStart + i] = val;
-    }
-  }
 
   const rgba = new Uint8Array(new ArrayBuffer(width * height * 4));
   if (bpp === 4) {

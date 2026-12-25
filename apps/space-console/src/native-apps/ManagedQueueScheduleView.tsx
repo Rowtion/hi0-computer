@@ -12,7 +12,7 @@ import {
   Trash2,
   XCircle,
 } from 'lucide-react';
-import { Button, IconButton, Input, Textarea } from '../ui';
+import { Button, IconButton, Input, Select, Textarea, type SelectOption } from '../ui';
 import { useI18n } from '../i18n';
 import type {
   ManagedQueuedTask,
@@ -154,6 +154,27 @@ export function ManagedQueueScheduleView({
   const [schedCron, setSchedCron] = useState('0 8 * * 1-5');
   const [schedTimezone, setSchedTimezone] = useState(() => getDefaultTimezone());
   const [schedMisfire, setSchedMisfire] = useState<ManagedScheduleMisfirePolicy>('coalesce');
+
+  const priorityOptions = useMemo<SelectOption[]>(
+    () => PRIORITIES.map((p) => ({ value: p, label: t(`activity.queue.priority.${p}`) })),
+    [t],
+  );
+
+  const scheduleTypeOptions = useMemo<SelectOption[]>(
+    () => [
+      { value: 'cron', label: t('activity.queue.scheduleForm.typeCron') },
+      { value: 'once', label: t('activity.queue.scheduleForm.typeOnce') },
+    ],
+    [t],
+  );
+
+  const misfirePolicyOptions = useMemo<SelectOption[]>(
+    () => [
+      { value: 'coalesce', label: t('activity.queue.scheduleForm.misfireCoalesce') },
+      { value: 'skip', label: t('activity.queue.scheduleForm.misfireSkip') },
+    ],
+    [t],
+  );
 
   const activeQueueCount = useMemo(
     () =>
@@ -441,20 +462,16 @@ export function ManagedQueueScheduleView({
                 />
               </div>
 
-              <label className="hi0-qs-field">
-                <span className="hi0-qs-field__label">{t('activity.queue.form.priorityLabel')}</span>
-                <select
+              <div className="hi0-qs-field">
+                <Select
+                  label={t('activity.queue.form.priorityLabel')}
                   className="hi0-qs-select"
+                  size="sm"
                   value={queuePriority}
-                  onChange={(ev) => setQueuePriority(ev.target.value as ManagedTaskPriority)}
-                >
-                  {PRIORITIES.map((p) => (
-                    <option key={p} value={p}>
-                      {t(`activity.queue.priority.${p}`)}
-                    </option>
-                  ))}
-                </select>
-              </label>
+                  options={priorityOptions}
+                  onValueChange={(val) => setQueuePriority(val as ManagedTaskPriority)}
+                />
+              </div>
 
               <div className="hi0-qs-field">
                 <Input
@@ -508,25 +525,22 @@ export function ManagedQueueScheduleView({
                     <div className="hi0-qs-card__top">
                       <div className="hi0-qs-card__badges">
                         {canReprioritize ? (
-                          <select
+                          <Select
+                            label={t('activity.queue.reprioritizeAria')}
+                            hideLabel
+                            size="sm"
                             className="hi0-qs-priority-select"
                             data-priority={task.priority}
-                            aria-label={t('activity.queue.reprioritizeAria')}
                             value={task.priority}
                             disabled={isBusy}
-                            onChange={(ev) => {
-                              const nextPriority = ev.target.value as ManagedTaskPriority;
+                            options={priorityOptions}
+                            onValueChange={(val) => {
+                              const nextPriority = val as ManagedTaskPriority;
                               void runWithBusy(task.id, () =>
                                 onUpdateQueuedTask(task.id, { priority: nextPriority }),
                               );
                             }}
-                          >
-                            {PRIORITIES.map((p) => (
-                              <option key={p} value={p}>
-                                {t(`activity.queue.priority.${p}`)}
-                              </option>
-                            ))}
-                          </select>
+                          />
                         ) : (
                           <span className="hi0-qs-pill" data-priority={task.priority}>
                             {t(`activity.queue.priority.${task.priority}`)}
@@ -697,34 +711,27 @@ export function ManagedQueueScheduleView({
                 />
               </div>
 
-              <label className="hi0-qs-field">
-                <span className="hi0-qs-field__label">{t('activity.queue.form.priorityLabel')}</span>
-                <select
+              <div className="hi0-qs-field">
+                <Select
+                  label={t('activity.queue.form.priorityLabel')}
                   className="hi0-qs-select"
+                  size="sm"
                   value={schedPriority}
-                  onChange={(ev) => setSchedPriority(ev.target.value as ManagedTaskPriority)}
-                >
-                  {PRIORITIES.map((p) => (
-                    <option key={p} value={p}>
-                      {t(`activity.queue.priority.${p}`)}
-                    </option>
-                  ))}
-                </select>
-              </label>
+                  options={priorityOptions}
+                  onValueChange={(val) => setSchedPriority(val as ManagedTaskPriority)}
+                />
+              </div>
 
-              <label className="hi0-qs-field">
-                <span className="hi0-qs-field__label">
-                  {t('activity.queue.scheduleForm.typeLabel')}
-                </span>
-                <select
+              <div className="hi0-qs-field">
+                <Select
+                  label={t('activity.queue.scheduleForm.typeLabel')}
                   className="hi0-qs-select"
+                  size="sm"
                   value={schedType}
-                  onChange={(ev) => setSchedType(ev.target.value as ManagedTaskScheduleType)}
-                >
-                  <option value="cron">{t('activity.queue.scheduleForm.typeCron')}</option>
-                  <option value="once">{t('activity.queue.scheduleForm.typeOnce')}</option>
-                </select>
-              </label>
+                  options={scheduleTypeOptions}
+                  onValueChange={(val) => setSchedType(val as ManagedTaskScheduleType)}
+                />
+              </div>
 
               {schedType === 'cron' ? (
                 <div className="hi0-qs-field hi0-qs-field--wide">
@@ -776,23 +783,18 @@ export function ManagedQueueScheduleView({
                 />
               </div>
 
-              <label className="hi0-qs-field">
-                <span className="hi0-qs-field__label">
-                  {t('activity.queue.scheduleForm.misfireLabel')}
-                </span>
-                <select
+              <div className="hi0-qs-field">
+                <Select
+                  label={t('activity.queue.scheduleForm.misfireLabel')}
                   className="hi0-qs-select"
+                  size="sm"
                   value={schedMisfire}
-                  onChange={(ev) =>
-                    setSchedMisfire(ev.target.value as ManagedScheduleMisfirePolicy)
+                  options={misfirePolicyOptions}
+                  onValueChange={(val) =>
+                    setSchedMisfire(val as ManagedScheduleMisfirePolicy)
                   }
-                >
-                  <option value="coalesce">
-                    {t('activity.queue.scheduleForm.misfireCoalesce')}
-                  </option>
-                  <option value="skip">{t('activity.queue.scheduleForm.misfireSkip')}</option>
-                </select>
-              </label>
+                />
+              </div>
             </div>
 
             <div className="hi0-qs-form__footer">

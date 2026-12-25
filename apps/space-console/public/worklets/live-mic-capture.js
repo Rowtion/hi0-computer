@@ -1,8 +1,13 @@
 class Hi0LiveMicCaptureProcessor extends AudioWorkletProcessor {
-  constructor() {
+  constructor(options) {
     super();
-    this._targetRate = 16000;
-    this._frameSamples = 320; // 20ms @ 16kHz = 640 bytes Int16LE
+    const requestedRate =
+      options && options.processorOptions && options.processorOptions.targetSampleRateHz;
+    this._targetRate =
+      typeof requestedRate === 'number' && Number.isFinite(requestedRate) && requestedRate > 0
+        ? Math.round(requestedRate)
+        : 16000;
+    this._frameSamples = Math.max(1, Math.round(this._targetRate * 0.02)); // 20ms frame (320 @ 16kHz)
     this._outQueue = new Int16Array(this._frameSamples);
     this._outIndex = 0;
     this._sumSq = 0;

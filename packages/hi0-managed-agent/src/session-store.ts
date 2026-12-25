@@ -56,7 +56,7 @@ import {
   hardenSqliteFilePermissions,
   openManagedSqliteDb,
 } from './sqlite-world.js';
-import { redactSecrets } from './untrusted.js';
+import { redactSecrets } from './secret-redaction.js';
 import {
   buildCjkFtsQueryTerms,
   tokenizeForCjkFts,

@@ -203,11 +203,6 @@ pub fn load_persisted_theme_preference_from(path: &Path) -> Option<ThemePreferen
     ThemePreference::parse(&raw)
 }
 
-#[allow(dead_code)]
-pub fn load_theme_preference_from(path: &Path) -> ThemePreference {
-    load_persisted_theme_preference_from(path).unwrap_or(ThemePreference::System)
-}
-
 pub fn load_persisted_theme_preference() -> Option<ThemePreference> {
     load_persisted_theme_preference_from(&theme_preference_path())
 }
@@ -588,18 +583,6 @@ pub fn classify_hub_status_probe(
         needs_onboarding,
         auth_required,
     })
-}
-
-#[allow(dead_code)]
-pub fn parse_hub_status_probe(
-    body: &str,
-    expected_version: &str,
-    first_run_uninitialized: bool,
-) -> Option<HubStatusProbe> {
-    match classify_hub_status_probe(body, expected_version, first_run_uninitialized) {
-        HubProbeResult::Ready(probe) => Some(probe),
-        _ => None,
-    }
 }
 
 #[cfg(any(windows, test))]

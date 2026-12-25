@@ -146,7 +146,7 @@ def read_gpu_status() -> dict:
     gpu_path = GPU_STATUS_PATH
     if os.path.isfile(gpu_path):
         try:
-            with open(gpu_path, "r", encoding="utf-8") as f:
+            with open(gpu_path, encoding="utf-8") as f:
                 loaded = json.load(f)
             if isinstance(loaded, dict):
                 raw = loaded
@@ -235,7 +235,7 @@ def _overlay_live_proxy_env(
     try:
         if not os.path.isfile(proxy_env_path) or os.path.islink(proxy_env_path):
             return env
-        with open(proxy_env_path, "r", encoding="utf-8", errors="ignore") as f:
+        with open(proxy_env_path, encoding="utf-8", errors="ignore") as f:
             for raw_line in f:
                 line = raw_line.strip()
                 if not line or line.startswith("#"):
@@ -332,7 +332,7 @@ def _is_pid_alive_non_zombie(pid: int) -> bool:
     if os.path.exists("/proc"):
         stat_path = f"/proc/{pid}/stat"
         try:
-            with open(stat_path, "r", encoding="utf-8", errors="ignore") as f:
+            with open(stat_path, encoding="utf-8", errors="ignore") as f:
                 state_char = _parse_proc_stat_state(f.read())
             if not state_char:
                 return False
@@ -353,7 +353,7 @@ def read_firewall_status() -> dict:
             "blockedCidrs": [],
         }
     try:
-        with open(FIREWALL_STATUS_PATH, "r", encoding="utf-8") as f:
+        with open(FIREWALL_STATUS_PATH, encoding="utf-8") as f:
             raw = json.load(f)
         if not isinstance(raw, dict):
             return {
@@ -522,7 +522,7 @@ def _pick_desktop_category(raw: str | None) -> str:
 def parse_desktop_file(path: str) -> dict | None:
     """Parse a FreeDesktop .desktop file's [Desktop Entry] section, filtering hidden/terminal entries."""
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
+        with open(path, encoding="utf-8", errors="replace") as f:
             lines = f.readlines()
     except OSError:
         return None
@@ -782,7 +782,7 @@ def _reap_confirmed_orphan_zombies() -> int:
                     continue
                 try:
                     with open(
-                        f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace"
+                        f"/proc/{pid}/stat", encoding="utf-8", errors="replace"
                     ) as f:
                         stat_text = f.read()
                     rparen = stat_text.rfind(")")
@@ -844,7 +844,7 @@ def _parse_dpkg_status_installed(status_path: str) -> frozenset[str]:
     installed: set[str] = set()
     cur_pkg = ""
     cur_ok = False
-    with open(status_path, "r", encoding="utf-8", errors="replace") as f:
+    with open(status_path, encoding="utf-8", errors="replace") as f:
         for raw_line in f:
             if not raw_line.strip():
                 if cur_pkg and cur_ok:
@@ -1606,7 +1606,7 @@ def _scan_running_gui_comms(target_uid: int | None = None) -> dict[str, int]:
         state_char = ""
         name_from_status = ""
         try:
-            with open(status_path, "r", encoding="utf-8", errors="ignore") as sf:
+            with open(status_path, encoding="utf-8", errors="ignore") as sf:
                 for line in sf:
                     if line.startswith("Name:"):
                         name_from_status = line[5:].strip()
@@ -1626,7 +1626,6 @@ def _scan_running_gui_comms(target_uid: int | None = None) -> dict[str, int]:
         try:
             with open(
                 os.path.join(proc_root, pid_str, "comm"),
-                "r",
                 encoding="utf-8",
                 errors="ignore",
             ) as cf:
@@ -1680,7 +1679,7 @@ def read_resource_profile() -> dict:
     mem_avail_mb = 0
     if os.path.isfile("/proc/meminfo"):
         try:
-            with open("/proc/meminfo", "r", encoding="utf-8", errors="ignore") as f:
+            with open("/proc/meminfo", encoding="utf-8", errors="ignore") as f:
                 for line in f:
                     if line.startswith("MemTotal:"):
                         parts = line.split()
@@ -2502,14 +2501,14 @@ class Handler(BaseHTTPRequestHandler):
                 uptime_sec = 0.0
                 with (
                     contextlib.suppress(OSError, ValueError, IndexError),
-                    open("/proc/uptime", "r", encoding="utf-8") as f,
+                    open("/proc/uptime", encoding="utf-8") as f,
                 ):
                     uptime_sec = float(f.read().split()[0])
                 mem_total_mb = 0
                 mem_avail_mb = 0
                 with (
                     contextlib.suppress(OSError, ValueError, IndexError),
-                    open("/proc/meminfo", "r", encoding="utf-8") as f,
+                    open("/proc/meminfo", encoding="utf-8") as f,
                 ):
                     for line in f:
                         if line.startswith("MemTotal:"):
