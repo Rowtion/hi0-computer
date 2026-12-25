@@ -858,7 +858,7 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
 
     // Verify convertMcpToolResponseToFxResult converts both hi0_screenshot and hi0_execute(includeScreenshot: true)
     // base64 payloads into libfx's `{ type: 'libfx.tool-result', text, images }` without leaking base64 into text!
-    const convertedShot = convertMcpToolResponseToFxResult('hi0_screenshot', {
+    const convertedShot = (await convertMcpToolResponseToFxResult('hi0_screenshot', {
       ok: true,
       epoch: 1,
       controlState: 'AGENT_CONTROL',
@@ -869,14 +869,14 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
         dataBase64: TINY_PNG_BASE64,
       },
       disposition: { delivery: 'confirmed', retry: 'safe' },
-    }) as FxToolResult;
+    })) as FxToolResult;
     assert.equal(convertedShot.type, 'libfx.tool-result');
     assert.equal(convertedShot.images.length, 1);
     assert.equal(convertedShot.images[0]?.mimeType, 'image/png');
     assert.equal((convertedShot.images[0] as { data?: string })?.data, TINY_PNG_BASE64);
     assert.equal(convertedShot.text.includes(TINY_PNG_BASE64), false);
 
-    const convertedExec = convertMcpToolResponseToFxResult('hi0_execute', {
+    const convertedExec = (await convertMcpToolResponseToFxResult('hi0_execute', {
       ok: true,
       epoch: 1,
       controlState: 'AGENT_CONTROL',
@@ -886,7 +886,7 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
         screenshotBase64: TINY_PNG_BASE64,
       },
       disposition: { delivery: 'confirmed', retry: 'safe' },
-    }) as FxToolResult;
+    })) as FxToolResult;
     assert.equal(convertedExec.type, 'libfx.tool-result');
     assert.equal(convertedExec.images.length, 1);
     assert.equal(convertedExec.images[0]?.mimeType, 'image/jpeg');
