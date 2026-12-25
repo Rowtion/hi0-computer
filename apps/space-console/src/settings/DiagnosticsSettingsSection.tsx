@@ -14,7 +14,7 @@ import { useKeyedCopyFeedback } from '../lib/clipboard';
 import { formatRuntimeEnvironmentSummary, presentDoctorCheck } from '../lib/human-copy';
 import { hubFetch } from '../lib/hub-auth';
 import { openUpdateExternalUrl } from '../lib/use-in-app-updater';
-import { Badge, Button } from '../ui';
+import { Badge, Button, useLiveAnnouncer } from '../ui';
 import {
   formatDoctorReportText,
   HI0_DOCS_URL,
@@ -40,11 +40,14 @@ export function DiagnosticsSettingsSection({
   onOpenMcpSettings,
 }: DiagnosticsSettingsSectionProps) {
   const { t, locale } = useI18n();
+  const { announce } = useLiveAnnouncer();
   const [report, setReport] = useState<DoctorReport | null>(null);
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<{ message?: string } | null>(null);
   const { copiedKeys, copyKey } = useKeyedCopyFeedback(2000);
   const seqRef = useRef(0);
+  const prevErrorRef = useRef<string | null>(null);
+  const prevLoadingRef = useRef(false);
 
   const runDiagnostics = useCallback(async () => {
     const seq = ++seqRef.current;
@@ -57,24 +60,47 @@ export function DiagnosticsSettingsSection({
         | null;
       if (seq !== seqRef.current) return;
       if (!res.ok || !data || !Array.isArray(data.checks)) {
-        setError(data?.error || t('settings.diagnostics.loadError'));
+        setError({ message: data?.error || undefined });
         return;
       }
       setReport(data);
     } catch {
       if (seq !== seqRef.current) return;
-      setError(t('settings.diagnostics.loadError'));
+      setError({});
     } finally {
       if (seq === seqRef.current) {
         setLoading(false);
       }
     }
-  }, [t]);
+  }, []);
 
   useEffect(() => {
     if (!active) return;
     void runDiagnostics();
   }, [active, runDiagnostics]);
+
+  useEffect(() => {
+    const loadErrorLabel = t('settings.diagnostics.loadError');
+    const errorText = error ? error.message?.trim() || loadErrorLabel : null;
+    if (errorText && errorText !== prevErrorRef.current) {
+      const message = errorText === loadErrorLabel ? errorText : `${loadErrorLabel} ${errorText}`;
+      announce(message, {
+        politeness: 'assertive',
+        dedupeKey: 'diagnostics:error',
+      });
+    }
+    prevErrorRef.current = errorText;
+  }, [announce, error, t]);
+
+  useEffect(() => {
+    if (loading && !prevLoadingRef.current) {
+      announce(t('settings.diagnostics.running'), {
+        politeness: 'polite',
+        dedupeKey: 'diagnostics:running',
+      });
+    }
+    prevLoadingRef.current = loading;
+  }, [announce, loading, t]);
 
   const handleCopyText = useCallback(
     async (key: string, text: string) => {
@@ -162,7 +188,9 @@ export function DiagnosticsSettingsSection({
             <div className="hi0-macset__row">
               <div className="hi0-macset__row-text">
                 <span className="hi0-macset__row-title">{t('settings.diagnostics.loadError')}</span>
-                <span className="hi0-macset__row-sub">{error}</span>
+                <span className="hi0-macset__row-sub">
+                  {error.message || t('settings.diagnostics.loadError')}
+                </span>
               </div>
             </div>
           ) : null}

@@ -2078,6 +2078,7 @@ impl WebViewFactory {
         let popup_hub_state = Arc::clone(&self.hub_state);
 
         let mut builder = WebViewBuilder::with_web_context(&mut self.web_context)
+            .with_autoplay(true)
             .with_background_color(ThemePreference::webview_background_rgba(is_dark))
             .with_initialization_script_for_main_only(NATIVE_BRIDGE_INIT_SCRIPT, true)
             .with_devtools(cfg!(debug_assertions))

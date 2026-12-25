@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronUp, Hand, ShieldAlert, Wrench, X } from 'lucide-react';
 import { TechnicalDetailsDisclosure } from '../components/TechnicalDetailsDisclosure';
 import { useI18n } from '../i18n';
@@ -12,7 +12,7 @@ import {
 } from '../lib/human-copy';
 import type { ManagedQuestionItem, ManagedQuestionRequest } from '../managed-agent/types';
 import type { BlockedAgentNotice } from '../types/activity';
-import { Badge, Button, Input } from '../ui';
+import { Badge, Button, Input, useLiveAnnouncer } from '../ui';
 import { RollingNumber } from './MotionPrimitives';
 
 export interface NeedsYouApprovalItem {
@@ -123,9 +123,100 @@ export function NeedsYouTray({
   onCollapse,
 }: NeedsYouTrayProps) {
   const { t, locale } = useI18n();
+  const { announce } = useLiveAnnouncer();
   const [selectedByQ, setSelectedByQ] = useState<Record<string, string[]>>({});
   const [freeformByQ, setFreeformByQ] = useState<Record<string, string>>({});
   const [submittingQuestion, setSubmittingQuestion] = useState(false);
+
+  const announcedQuestionIdRef = useRef<string | null>(null);
+  const announcedApprovalIdsRef = useRef<Set<string>>(new Set());
+  const prevAwaitingHumanRef = useRef(false);
+  const announcedBlockedNoticeKeyRef = useRef<string | null>(null);
+  const prevBlockedDomainRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const reqId = pendingQuestion?.requestId ?? null;
+    if (!reqId) {
+      announcedQuestionIdRef.current = null;
+      return;
+    }
+    if (announcedQuestionIdRef.current === reqId) return;
+    announcedQuestionIdRef.current = reqId;
+    const firstQuestion = pendingQuestion?.questions?.[0]?.question?.trim();
+    const message = firstQuestion
+      ? `${t('drawer.needsYou.title')}: ${firstQuestion}`
+      : t('managed.question.cardAria');
+    announce(message, {
+      politeness: 'assertive',
+      dedupeKey: `needs-you:question:${reqId}`,
+      throttleMs: 2000,
+    });
+  }, [announce, pendingQuestion, t]);
+
+  useEffect(() => {
+    const activeIds = new Set(pendingApprovals.map((item) => item.id));
+    for (const prevId of Array.from(announcedApprovalIdsRef.current)) {
+      if (!activeIds.has(prevId)) {
+        announcedApprovalIdsRef.current.delete(prevId);
+      }
+    }
+    for (const item of pendingApprovals) {
+      if (announcedApprovalIdsRef.current.has(item.id)) continue;
+      announcedApprovalIdsRef.current.add(item.id);
+      const toolLabel = item.toolName || item.tool || 'connector_call';
+      const connectorLabel = (item.connector || 'connector').toUpperCase();
+      const preview = formatApprovalPreview(item);
+      const summary = preview
+        ? `${connectorLabel} ${toolLabel}: ${preview}`
+        : `${connectorLabel} ${toolLabel}`;
+      announce(`${t('drawer.needsYou.title')}: ${summary}`, {
+        politeness: 'assertive',
+        dedupeKey: `needs-you:approval:${item.id}`,
+        throttleMs: 2000,
+      });
+    }
+  }, [announce, pendingApprovals, t]);
+
+  useEffect(() => {
+    if (awaitingHuman && !prevAwaitingHumanRef.current) {
+      const message = takeoverReason?.trim()
+        ? `${t('desktop.control.awaitingHuman')}: ${takeoverReason.trim()}`
+        : t('desktop.control.awaitingHuman');
+      announce(message, {
+        politeness: 'assertive',
+        dedupeKey: 'needs-you:takeover',
+        throttleMs: 2000,
+      });
+    }
+    prevAwaitingHumanRef.current = awaitingHuman;
+  }, [announce, awaitingHuman, takeoverReason, t]);
+
+  useEffect(() => {
+    if (!blockedNotice) {
+      announcedBlockedNoticeKeyRef.current = null;
+      return;
+    }
+    const summary = formatActivitySummary(blockedNotice, locale);
+    const key = `${blockedNotice.actionId}:${summary}`;
+    if (announcedBlockedNoticeKeyRef.current === key) return;
+    announcedBlockedNoticeKeyRef.current = key;
+    announce(t('drawer.requestSummary', { summary }), {
+      politeness: 'assertive',
+      dedupeKey: `needs-you:blocked-notice:${blockedNotice.actionId}`,
+      throttleMs: 2000,
+    });
+  }, [announce, blockedNotice, locale, t]);
+
+  useEffect(() => {
+    if (blockedEgressDomain && blockedEgressDomain !== prevBlockedDomainRef.current) {
+      announce(t('drawer.state.blockedDomain', { domain: blockedEgressDomain }), {
+        politeness: 'assertive',
+        dedupeKey: `needs-you:egress:${blockedEgressDomain}`,
+        throttleMs: 2000,
+      });
+    }
+    prevBlockedDomainRef.current = blockedEgressDomain;
+  }, [announce, blockedEgressDomain, t]);
 
   const totalCount = countNeedsYouDecisions({
     pendingQuestion,

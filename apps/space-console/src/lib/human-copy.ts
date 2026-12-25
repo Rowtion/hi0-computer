@@ -547,7 +547,7 @@ export function presentDoctorCheck(
 
   switch (item.id) {
     case 'node-version': {
-      const title = t('settings.diagnostics.check.nodeVersion.label', undefined, locale);
+      const title = t('settings.diagnostics.check.nodeVersion.title', undefined, locale);
       if (item.status === 'pass') {
         const majorMatch = detail.match(/v?(\d+)/);
         const summary = majorMatch
@@ -564,7 +564,7 @@ export function presentDoctorCheck(
     }
 
     case 'vm-runtime': {
-      const title = t('settings.diagnostics.check.vmRuntime.label', undefined, locale);
+      const title = t('settings.diagnostics.check.vmRuntime.title', undefined, locale);
       if (item.status === 'pass') {
         return {
           title,
@@ -591,7 +591,7 @@ export function presentDoctorCheck(
     }
 
     case 'hub-health': {
-      const title = t('settings.diagnostics.check.hubHealth.label', undefined, locale);
+      const title = t('settings.diagnostics.check.hubHealth.title', undefined, locale);
       if (item.status === 'pass') {
         return {
           title,
@@ -614,7 +614,7 @@ export function presentDoctorCheck(
     }
 
     case 'mcp-clients': {
-      const title = t('settings.diagnostics.check.mcpClients.label', undefined, locale);
+      const title = t('settings.diagnostics.check.mcpClients.title', undefined, locale);
       const detectedZeroMatch = detail.match(/^(\d+)\s+detected\s*\(([^)]+)\),\s*0\s+connected/i);
       if (detectedZeroMatch) {
         const count = Number(detectedZeroMatch[1]);
@@ -673,7 +673,7 @@ export function presentDoctorCheck(
     }
 
     case 'agent-skill': {
-      const title = t('settings.diagnostics.check.agentSkill.label', undefined, locale);
+      const title = t('settings.diagnostics.check.agentSkill.title', undefined, locale);
       if (item.status === 'pass') {
         return {
           title,

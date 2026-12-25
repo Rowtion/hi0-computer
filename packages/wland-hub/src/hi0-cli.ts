@@ -50,6 +50,8 @@ export interface DoctorCheckItem {
   status: DoctorCheckStatus;
   detail: string;
   advice?: string;
+  code?: string;
+  params?: Record<string, string | number | boolean>;
   meta?: Record<string, unknown>;
 }
 
@@ -359,6 +361,8 @@ async function checkVmRuntime(
         status: 'fail',
         detail: ver.error || 'Apple container CLI not installed',
         advice: 'Install Apple container (brew install --cask container) or open Hi0 Computer to run guided setup.',
+        code: 'vm_apple_not_installed',
+        params: { runtime: 'Apple container' },
       };
     }
     const imgs = await execFn('container', ['image', 'ls'], 5_000);
@@ -371,6 +375,8 @@ async function checkVmRuntime(
         status: 'warn',
         detail: `${versionLine} (container daemon not running yet)`,
         advice: 'Run `container system start` or launch Hi0 Computer.',
+        code: 'vm_apple_daemon_stopped',
+        params: { runtime: 'Apple container', version: versionLine },
       };
     }
     if (!hasImage) {
@@ -380,6 +386,8 @@ async function checkVmRuntime(
         status: 'warn',
         detail: `${versionLine} — hi0-runtime image not pulled yet`,
         advice: 'Launch Hi0 Computer once to download the hi0-runtime Linux image automatically.',
+        code: 'vm_apple_image_missing',
+        params: { runtime: 'Apple container', version: versionLine },
       };
     }
     return {
@@ -387,6 +395,8 @@ async function checkVmRuntime(
       label: 'VM Runtime (Apple container)',
       status: 'pass',
       detail: `${versionLine}, hi0-runtime image ready`,
+      code: 'vm_apple_ready',
+      params: { runtime: 'Apple container', version: versionLine },
     };
   }
 
@@ -399,6 +409,8 @@ async function checkVmRuntime(
         status: 'fail',
         detail: st.error || 'WSL 2 not available',
         advice: 'Run `wsl --install` or launch Hi0 Computer on Windows for guided WSL 2 setup.',
+        code: 'vm_wsl2_unavailable',
+        params: { runtime: 'WSL 2' },
       };
     }
     const list = await execFn('wsl.exe', ['-l', '-q'], 5_000);
@@ -409,6 +421,8 @@ async function checkVmRuntime(
           label: 'VM Runtime (WSL 2)',
           status: 'pass',
           detail: 'WSL 2 ready, Hi0Computer distro imported',
+          code: 'vm_wsl2_ready',
+          params: { runtime: 'WSL 2' },
         }
       : {
           id: 'vm-runtime',
@@ -416,6 +430,8 @@ async function checkVmRuntime(
           status: 'warn',
           detail: 'WSL 2 available, Hi0Computer distro not imported yet',
           advice: 'Launch Hi0 Computer once to import the Linux runtime distro.',
+          code: 'vm_wsl2_distro_missing',
+          params: { runtime: 'WSL 2' },
         };
   }
 
@@ -428,6 +444,8 @@ async function checkVmRuntime(
       status: 'fail',
       detail: ver.error || `${bin} CLI not installed`,
       advice: `Install ${bin} or set HI0_VM_RUNTIME to an available backend.`,
+      code: 'vm_cli_not_installed',
+      params: { runtime: bin, bin },
     };
   }
   const info = await execFn(bin, ['info'], 5_000);
@@ -439,6 +457,8 @@ async function checkVmRuntime(
       status: 'warn',
       detail: `${versionLine} (daemon not reachable)`,
       advice: `Start the ${bin} daemon and re-run \`hi0 doctor\`.`,
+      code: 'vm_cli_daemon_unreachable',
+      params: { runtime: bin, bin, version: versionLine },
     };
   }
   return {
@@ -446,6 +466,8 @@ async function checkVmRuntime(
     label: `VM Runtime (${bin})`,
     status: 'pass',
     detail: `${versionLine}, daemon reachable`,
+    code: 'vm_cli_ready',
+    params: { runtime: bin, bin, version: versionLine },
   };
 }
 
@@ -467,6 +489,8 @@ async function checkHubStatus(
         status: 'fail',
         detail: `HTTP ${res.status} from ${hubUrl}/api/status`,
         advice: `Check whether another process is occupying port ${DEFAULT_HI0_HUB_PORT}, or restart Hi0 Computer.`,
+        code: 'hub_http_error',
+        params: { status: res.status, hubUrl, port: DEFAULT_HI0_HUB_PORT },
       };
     }
     const data = (await res.json()) as {
@@ -486,6 +510,8 @@ async function checkHubStatus(
         status: 'warn',
         detail: `Reachable at ${hubUrl} (control=${controlState}, vmRunning=${vmRunning}, waylandReady=${waylandReady})`,
         advice: 'Wait for desktop boot to complete or check the Hi0 Computer window.',
+        code: 'hub_booting',
+        params: { hubUrl, controlState, vmRunning, waylandReady },
         meta: { controlState, vmRunning, waylandReady },
       };
     }
@@ -494,6 +520,8 @@ async function checkHubStatus(
       label: 'Hi0 Computer Hub',
       status: 'pass',
       detail: `Running at ${hubUrl} (control=${controlState}, Wayland ready)`,
+      code: 'hub_ready',
+      params: { hubUrl, controlState },
       meta: { controlState, vmRunning, waylandReady },
     };
   } catch (err) {
@@ -504,6 +532,8 @@ async function checkHubStatus(
       status: 'warn',
       detail: `Not running at ${hubUrl} (${msg})`,
       advice: 'Launch Hi0.app or run `pnpm hub:start` before connecting MCP clients.',
+      code: 'hub_unreachable',
+      params: { hubUrl },
     };
   } finally {
     clearTimeout(timer);
@@ -536,6 +566,8 @@ export async function runDoctor(deps: Hi0CliDeps = {}): Promise<DoctorReport> {
           label: 'Node.js',
           status: 'pass',
           detail: `${nodeVersion} (>= 22 required)`,
+          code: 'node_ok',
+          params: { version: nodeVersion, minMajor: 22 },
         }
       : {
           id: 'node-version',
@@ -543,6 +575,8 @@ export async function runDoctor(deps: Hi0CliDeps = {}): Promise<DoctorReport> {
           status: 'fail',
           detail: `${nodeVersion} is older than Node.js 22`,
           advice: 'Install Node.js >= 22 (e.g. via fnm, nvm, or nodejs.org).',
+          code: 'node_too_old',
+          params: { version: nodeVersion, minMajor: 22 },
         },
   );
 
@@ -573,29 +607,50 @@ export async function runDoctor(deps: Hi0CliDeps = {}): Promise<DoctorReport> {
       status: 'warn',
       detail: 'No supported AI MCP clients detected on this machine',
       advice: `Configure any Streamable HTTP MCP client manually with URL ${hubUrl}/mcp.`,
+      code: 'mcp_none_detected',
+      params: { hubUrl },
     });
   } else if (connectedClients.length === 0) {
+    const names = detectedClients.map((c) => c.name).join(', ');
     checks.push({
       id: 'mcp-clients',
       label: 'MCP Clients',
       status: 'warn',
-      detail: `${detectedClients.length} detected (${detectedClients.map((c) => c.name).join(', ')}), 0 connected`,
+      detail: `${detectedClients.length} detected (${names}), 0 connected`,
       advice: 'Run `pnpm hi0 init` (or open Settings -> AI Apps & Connections in Hi0 Computer) to connect them.',
+      code: 'mcp_none_connected',
+      params: { detected: detectedClients.length, names },
     });
   } else if (disconnectedDetected.length > 0) {
+    const names = connectedClients.map((c) => c.name).join(', ');
+    const missingIds = disconnectedDetected.map((c) => c.id).join(', ');
     checks.push({
       id: 'mcp-clients',
       label: 'MCP Clients',
       status: 'pass',
-      detail: `${connectedClients.length}/${detectedClients.length} detected connected (${connectedClients.map((c) => c.name).join(', ')})`,
-      advice: `Unconnected detected clients: ${disconnectedDetected.map((c) => c.id).join(', ')}. Run \`pnpm hi0 init\` to add them.`,
+      detail: `${connectedClients.length}/${detectedClients.length} detected connected (${names})`,
+      advice: `Unconnected detected clients: ${missingIds}. Run \`pnpm hi0 init\` to add them.`,
+      code: 'mcp_partial_connected',
+      params: {
+        connected: connectedClients.length,
+        detected: detectedClients.length,
+        names,
+        missingIds,
+      },
     });
   } else {
+    const names = connectedClients.map((c) => c.name).join(', ');
     checks.push({
       id: 'mcp-clients',
       label: 'MCP Clients',
       status: 'pass',
-      detail: `${connectedClients.length}/${detectedClients.length} detected connected (${connectedClients.map((c) => c.name).join(', ')})`,
+      detail: `${connectedClients.length}/${detectedClients.length} detected connected (${names})`,
+      code: 'mcp_all_connected',
+      params: {
+        connected: connectedClients.length,
+        detected: detectedClients.length,
+        names,
+      },
     });
   }
 
@@ -603,23 +658,29 @@ export async function runDoctor(deps: Hi0CliDeps = {}): Promise<DoctorReport> {
   const skillTargets = resolveSkillInstallTargets(homeDir, { pathExists: checkExists });
   const installedTargets = skillTargets.filter((dir) => checkExists(join(dir, 'SKILL.md')));
   if (installedTargets.length === skillTargets.length && installedTargets.length > 0) {
+    const paths = installedTargets.join(', ');
     checks.push({
       id: 'agent-skill',
       label: 'Hi0 Computer Skill',
       status: 'pass',
-      detail: `Installed at ${installedTargets.join(', ')}`,
+      detail: `Installed at ${paths}`,
+      code: 'skill_installed',
+      params: { paths },
     });
   } else {
     const missing = skillTargets.filter((dir) => !checkExists(join(dir, 'SKILL.md')));
+    const missingPaths = missing.join(', ');
     checks.push({
       id: 'agent-skill',
       label: 'Hi0 Computer Skill',
       status: 'warn',
       detail:
         installedTargets.length > 0
-          ? `Partially installed (missing: ${missing.join(', ')})`
+          ? `Partially installed (missing: ${missingPaths})`
           : 'Not installed in ~/.agents/skills/hi0-computer',
       advice: 'Run `pnpm hi0 init` (or `npx skills add Rowtion/hi0-computer`) to install the Code Mode skill.',
+      code: installedTargets.length > 0 ? 'skill_partial' : 'skill_missing',
+      params: installedTargets.length > 0 ? { missing: missingPaths } : {},
     });
   }
 
