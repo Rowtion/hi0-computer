@@ -279,6 +279,9 @@ export function isAllowedViewerApiRoute(
   if (m === 'POST' && pathname === '/api/workspace/input') {
     return canControl;
   }
+  if (m === 'GET' && pathname === '/api/clipboard') {
+    return canControl;
+  }
   if (isRead && (pathname === '/api/wallpaper' || pathname.startsWith('/api/wallpaper/'))) {
     return true;
   }
@@ -4029,6 +4032,54 @@ export async function createHubServer(options: HubServerOptions = {}) {
         shellRuns: shellRuns.listRuns(),
       });
       sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/clipboard') {
+      const MAX_CLIPBOARD_BYTES = 1024 * 1024;
+      const sendClipboardJson = (status: number, payload: unknown): void => {
+        const body = JSON.stringify(payload);
+        res.writeHead(status, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Length': Buffer.byteLength(body),
+          'Cache-Control': 'no-store',
+        });
+        res.end(body);
+      };
+      if (hubAuth?.kind === 'viewer') {
+        const snap = arbiter.getSnapshot();
+        const isLocalPrivacyTakeover =
+          (snap.state === 'AWAITING_HUMAN' || snap.state === 'HUMAN_TAKEOVER') &&
+          !(typeof snap.controllerClientId === 'string' && snap.controllerClientId.startsWith('mcp-app:'));
+        if (isLocalPrivacyTakeover) {
+          sendClipboardJson(403, {
+            ok: false,
+            error: 'Guest clipboard is locked during owner privacy takeover',
+          });
+          return;
+        }
+      }
+      if (typeof options.vm?.getGuestClipboard !== 'function') {
+        sendClipboardJson(503, { ok: false, error: 'Guest clipboard is unavailable' });
+        return;
+      }
+      try {
+        const rawText = await options.vm.getGuestClipboard();
+        const text = typeof rawText === 'string' ? rawText : '';
+        if (Buffer.byteLength(text, 'utf8') > MAX_CLIPBOARD_BYTES) {
+          sendClipboardJson(413, {
+            ok: false,
+            error: 'Guest clipboard payload exceeds 1 MiB limit',
+          });
+          return;
+        }
+        sendClipboardJson(200, { ok: true, text });
+      } catch (err) {
+        sendClipboardJson(503, {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Failed to read guest clipboard',
+        });
+      }
       return;
     }
 

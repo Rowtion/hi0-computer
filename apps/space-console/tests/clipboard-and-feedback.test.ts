@@ -234,3 +234,70 @@ test('optimistic state rollback and global ActionFeedbackProvider are wired acro
   const drawerSrc = readFileSync(join(SRC_DIR, 'agent-island/AgentActivityDrawer.tsx'), 'utf8');
   assert.match(drawerSrc, /feedback\.allowDomainFailed/, 'handleAllowBlockedDomain must warn on failure');
 });
+
+test('WlandStage bridges guest clipboard reads through copyTextToClipboard and skips sync during agent control', () => {
+  const stageSrc = readFileSync(join(SRC_DIR, 'WlandStage.tsx'), 'utf8');
+
+  // Preserve Wayland clipboard isolation and explicit host-to-guest paste
+  assert.match(stageSrc, /clipboard:\s*false/, 'WlandStage must keep clipboard: false in createWland');
+  assert.match(
+    stageSrc,
+    /el\.addEventListener\('paste',\s*onExplicitPaste,\s*true\)/,
+    'WlandStage must preserve onExplicitPaste listener',
+  );
+
+  // Route all host clipboard writes through copyTextToClipboard (single-writer invariant)
+  assert.match(
+    stageSrc,
+    /import\s*\{\s*copyTextToClipboard\s*\}\s*from\s*'\.\/lib\/clipboard'/,
+    'WlandStage must import copyTextToClipboard from ./lib/clipboard',
+  );
+  assert.match(
+    stageSrc,
+    /await copyTextToClipboard\(text\)/,
+    'WlandStage must write guest clipboard text via copyTextToClipboard',
+  );
+  assert.doesNotMatch(
+    stageSrc,
+    /navigator\.clipboard\??\.writeText/,
+    'WlandStage must not call navigator.clipboard.writeText directly',
+  );
+
+  // Fetch /api/clipboard with cache: no-store and retry once on empty/unchanged text
+  assert.match(
+    stageSrc,
+    /hubFetch\('\/api\/clipboard',\s*\{\s*cache:\s*'no-store'\s*\}\)/,
+    'WlandStage must fetch /api/clipboard with cache: no-store',
+  );
+  assert.match(
+    stageSrc,
+    /attempt === 0 && \(!text \|\| text === lastSyncedGuestClipboard\)/,
+    'WlandStage must retry once when guest clipboard text is empty or unchanged',
+  );
+
+  // Guard handlers and async sync against agent control and re-entrant copy events
+  assert.match(
+    stageSrc,
+    /const onExplicitCopyOrCut = \(\) => \{\s*if \(cancelled \|\| !instance \|\| isAgentControlRef\.current \|\| isSyncingHostClipboard\) return;/,
+    'onExplicitCopyOrCut must skip sync during agent control or re-entrant writes',
+  );
+  assert.match(
+    stageSrc,
+    /const onCopyShortcutKeyDown = \(ev: KeyboardEvent\) => \{\s*if \(cancelled \|\| !instance \|\| isAgentControlRef\.current \|\| isSyncingHostClipboard\) return;/,
+    'onCopyShortcutKeyDown must skip sync during agent control or re-entrant writes',
+  );
+  assert.match(
+    stageSrc,
+    /const runGuestClipboardSync = async \(seq: number, attempt: number\): Promise<void> => \{\s*if \(cancelled \|\| !instance \|\| isAgentControlRef\.current \|\| seq !== clipboardSyncSeq\)/,
+    'runGuestClipboardSync must abort if agent control becomes active',
+  );
+
+  // Register and clean up copy, cut, and keydown listeners + pending timers
+  assert.match(stageSrc, /el\.addEventListener\('copy',\s*onExplicitCopyOrCut,\s*true\)/);
+  assert.match(stageSrc, /el\.addEventListener\('cut',\s*onExplicitCopyOrCut,\s*true\)/);
+  assert.match(stageSrc, /el\.addEventListener\('keydown',\s*onCopyShortcutKeyDown,\s*true\)/);
+  assert.match(stageSrc, /el\.removeEventListener\('copy',\s*onExplicitCopyOrCut,\s*true\)/);
+  assert.match(stageSrc, /el\.removeEventListener\('cut',\s*onExplicitCopyOrCut,\s*true\)/);
+  assert.match(stageSrc, /el\.removeEventListener\('keydown',\s*onCopyShortcutKeyDown,\s*true\)/);
+  assert.match(stageSrc, /if \(clipboardSyncTimer !== undefined\) \{\s*window\.clearTimeout\(clipboardSyncTimer\);/);
+});
