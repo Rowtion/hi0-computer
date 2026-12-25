@@ -8,7 +8,7 @@
     3. Single-instance Named Mutex guard (second Hi0.exe exits cleanly without disrupting first)
     4. Bundled MCP stdio JSON-RPC (initialize + tools/list -> 4 Code Mode tools)
     5. Win32 Job Object cleanup (hard-killing Hi0.exe immediately tears down child node.exe Hub)
-    6. Silent Inno Setup uninstallation (unins000.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART) + clean file & registry removal
+    6. Live-process Inno Setup uninstallation (relaunch Hi0.exe -> unins000.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART) + clean file & registry removal
 #>
 [CmdletBinding()]
 param(
@@ -235,6 +235,63 @@ const rpc = (id, method, params) => new Promise((resolve, reject) => {
     throw "Child Hub on port $TestPort survived after Hi0.exe was terminated!"
   }
   Write-Information '  OK: Child node.exe Hub terminated automatically via Job Object'
+
+  # 6. Relaunch Hi0.exe and verify live-process Inno Setup Uninstall
+  Write-Information '[6/6] Relaunching Hi0.exe and verifying live-process Inno Setup uninstall...'
+  $issPath = Join-Path $RootDir 'apps\win-installer\hi0-setup.iss'
+  if (-not (Test-Path $issPath)) {
+    throw "Expected Inno Setup script missing: $issPath"
+  }
+  $issContent = Get-Content -Path $issPath -Raw
+  $uninstallStepMatch = [regex]::Match(
+    $issContent,
+    'procedure\s+CurUninstallStepChanged\(CurUninstallStep:\s*TUninstallStep\);([\s\S]*?)\r?\nend;'
+  )
+  if (-not $uninstallStepMatch.Success) {
+    throw "Could not locate CurUninstallStepChanged in $issPath"
+  }
+  $uninstallStepBody = $uninstallStepMatch.Groups[1].Value
+  if ($uninstallStepBody -notmatch '\bStopRunningHi0Processes\b') {
+    throw "Expected CurUninstallStepChanged in $issPath to call StopRunningHi0Processes"
+  }
+  if ($uninstallStepBody -match '\bUninstallSilent\b') {
+    throw "CurUninstallStepChanged in $issPath must not gate StopRunningHi0Processes on UninstallSilent"
+  }
+  Write-Information '  OK: Verified hi0-setup.iss calls StopRunningHi0Processes unconditionally in CurUninstallStepChanged'
+
+  $hi0Proc = Start-Process -FilePath $Hi0Exe -PassThru
+  $liveStatus = $null
+  $relaunchDeadline = (Get-Date).AddSeconds(35)
+  while ((Get-Date) -lt $relaunchDeadline) {
+    if ($hi0Proc.HasExited) {
+      Show-Hi0Log
+      throw "Relaunched Hi0.exe exited prematurely with code $($hi0Proc.ExitCode)"
+    }
+    try {
+      $resp = Invoke-RestMethod -Uri $statusUrl -TimeoutSec 2
+      if ($resp.ok -eq $true -and $resp.control) {
+        $liveStatus = $resp
+        break
+      }
+    } catch {
+      Start-Sleep -Milliseconds 300
+    }
+  }
+  if (-not $liveStatus) {
+    Show-Hi0Log
+    throw "Timed out waiting for relaunched Hi0 Hub at $statusUrl before uninstall"
+  }
+  Write-Information "  OK: Relaunched Hi0.exe (PID $($hi0Proc.Id)) is live and healthy before uninstall"
+
+  $uninstProc = Start-Process -FilePath $UninstallExe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
+  if ($uninstProc.ExitCode -ne 0) {
+    throw "Inno Setup silent uninstall failed with exit code $($uninstProc.ExitCode)"
+  }
+  if (-not $hi0Proc.WaitForExit(10000)) {
+    throw "Live Hi0.exe (PID $($hi0Proc.Id)) was not stopped by unins000.exe"
+  }
+  $hi0Proc = $null
+  Write-Information '  OK: unins000.exe stopped live Hi0.exe process cleanly'
 } finally {
   if ($hi0Proc -and -not $hi0Proc.HasExited) {
     Stop-Process -Id $hi0Proc.Id -Force -ErrorAction SilentlyContinue
@@ -245,12 +302,6 @@ const rpc = (id, method, params) => new Promise((resolve, reject) => {
   $env:HI0_DISABLE_UPDATE_CHECK = $prevDisableUpdate
 }
 
-# 6. Silent Inno Setup Uninstall
-Write-Information '[6/6] Running silent Inno Setup uninstall...'
-$uninstProc = Start-Process -FilePath $UninstallExe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
-if ($uninstProc.ExitCode -ne 0) {
-  throw "Inno Setup silent uninstall failed with exit code $($uninstProc.ExitCode)"
-}
 $LocalAppDataHi0 = Join-Path $env:LOCALAPPDATA 'Hi0'
 # Inno Setup uninstaller stages a temporary copy to remove unins000.exe cleanly; wait briefly for files to clear
 for ($i = 0; $i -lt 25; $i++) {

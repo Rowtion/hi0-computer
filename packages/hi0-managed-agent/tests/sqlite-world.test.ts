@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { createFxAgent, type FxFetch } from 'libfx';
+import { createFxAgent, type FxFetch } from 'libfx/node';
 import {
   SqliteDurableWorld,
   WorldHttpError,
@@ -905,7 +905,9 @@ test('SqliteDurableWorld batches stream writes and flushes buffered chunks befor
 
     // Writing to a closed stream rejects with 409
     await assert.rejects(
-      () => world.streams.write(runId, 'delta_stream', 'after-close'),
+      async () => {
+        await world.streams.write(runId, 'delta_stream', 'after-close');
+      },
       (err: unknown) => err instanceof WorldHttpError && err.status === 409,
     );
   } finally {

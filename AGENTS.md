@@ -15,6 +15,7 @@ cargo check --release --locked --target x86_64-pc-windows-msvc
 ```
 
 Notes:
+- The Rust toolchain version, components (`clippy`, `rustfmt`), and target (`x86_64-pc-windows-msvc`) are pinned in `apps/win-shell/rust-toolchain.toml` (matching `rust-version` in `apps/win-shell/Cargo.toml`); `rustup` automatically selects this pinned toolchain inside `apps/win-shell`, and Windows CI installs the same channel from that file.
 - `apps/win-shell/Cargo.lock` is committed and enforced with `--locked` in CI and `scripts/build-win.ps1`. Whenever you update dependencies in `apps/win-shell/Cargo.toml`, regenerate and commit `apps/win-shell/Cargo.lock`.
 - Format code with `cargo fmt --all` inside `apps/win-shell` so `cargo fmt --all -- --check` exits with code 0.
 - Do not suppress `clippy` warnings globally; fix reported lints directly.
@@ -41,8 +42,8 @@ uvx ruff==0.17.6 format --check container
 # Type check (mypy)
 uvx mypy==2.4.1 container
 
-# Unit tests
-PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s container/tests -v
+# Unit tests (Python 3.13 via uv)
+PYTHONDONTWRITEBYTECODE=1 uv run --no-project --python 3.13 python -B -m unittest discover -s container/tests -v
 ```
 
 To auto-format Python files under `container/`:

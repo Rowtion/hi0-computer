@@ -1,5 +1,5 @@
 # Hi0 App Runtime V1 — Multi-Arch (arm64 / amd64) Debian Trixie + wlandr + Foot + uv (Plan A)
-FROM docker.io/library/debian:trixie-slim
+FROM docker.io/library/debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 
 ARG TARGETARCH
 
@@ -63,12 +63,17 @@ RUN set -euo pipefail; \
 RUN set -euo pipefail; \
     arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
     case "$arch" in \
-      arm64|aarch64) wlandr_arch="arm64" ;; \
-      amd64|x86_64)  wlandr_arch="x64" ;; \
+      arm64|aarch64) \
+        wlandr_arch="arm64"; \
+        wlandr_sha256="87fea9c5ad35a13b0e35c71b90e5fd31f9f844e2257e4348316d22f6b238f0ab" ;; \
+      amd64|x86_64) \
+        wlandr_arch="x64"; \
+        wlandr_sha256="ca50e570d06f08cce074a1760cf8cce844a8a47074800bb0417c635d090e6bd0" ;; \
       *) echo "Unsupported architecture for wlandr: $arch" >&2; exit 1 ;; \
     esac; \
     mkdir -p /tmp/wlandr-dl; \
     curl -fsSL "https://github.com/pithings/wland/releases/download/v0.1.0-261208-e72f4c9/wlandr-linux-${wlandr_arch}.tar.gz" -o /tmp/wlandr-dl/wlandr.tar.gz; \
+    printf '%s  %s\n' "$wlandr_sha256" /tmp/wlandr-dl/wlandr.tar.gz | sha256sum -c -; \
     tar -xzf /tmp/wlandr-dl/wlandr.tar.gz -C /tmp/wlandr-dl; \
     bin="$(find /tmp/wlandr-dl -name wlandr -type f -print -quit)"; \
     test -n "$bin"; \
