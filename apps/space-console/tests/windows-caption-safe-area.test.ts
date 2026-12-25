@@ -196,12 +196,13 @@ function buildFixtureHtml(): string {
   const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
   const islandCss = readFileSync(resolve(consoleRoot, 'src/agent-island/dynamic-island-morph.css'), 'utf8');
   const handoffCss = readFileSync(resolve(consoleRoot, 'src/security/handoff.css'), 'utf8');
+  const managedStageCss = readFileSync(resolve(consoleRoot, 'src/managed-agent/managed-stage.css'), 'utf8');
 
   return `<!doctype html>
 <html lang="en" data-theme="dark" data-hi0-shell="windows">
   <head>
     <meta charset="utf-8" />
-    <style>${generatedTokens}\n${tokensCss}\n${globalCss}\n${consoleCss}\n${islandCss}\n${handoffCss}</style>
+    <style>${generatedTokens}\n${tokensCss}\n${globalCss}\n${consoleCss}\n${islandCss}\n${handoffCss}\n${managedStageCss}</style>
   </head>
   <body>
     <div class="hi0-shell-drag-strip" aria-hidden="true"></div>
@@ -232,6 +233,21 @@ function buildFixtureHtml(): string {
       <div class="hi0-di-cluster">
         <div class="hi0-di-row">
           <div class="hi0-di-shell" style="width: 520px; height: 157px; border-radius: 26px;"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="hi0-di-toast-tray" data-offset="none" style="transition: none;">
+      <div class="hi0-di-toast" data-tone="info">
+        <span class="hi0-di-toast__dot"></span>
+        <span>Workspace preferences saved</span>
+      </div>
+    </div>
+
+    <div class="hi0-live-subtitles" data-placement="top" style="top: 16px;">
+      <div class="hi0-live-subtitles__stack">
+        <div class="hi0-live-subtitles__viewport">
+          <span class="hi0-live-subtitles__line">Checking your workspace status now</span>
         </div>
       </div>
     </div>
@@ -277,6 +293,8 @@ test(
           handoffBar: Rect;
           fsExitZone: Rect;
           fsExitPill: Rect;
+          toastTray: Rect;
+          liveSubtitles: Rect;
           hitAtWinClose: string | null;
           hitAtExitZone: string | null;
         }>(`(() => {
@@ -298,6 +316,8 @@ test(
             handoffBar: toRect(document.querySelector('.hi0-handoff-bar')),
             fsExitZone: toRect(document.querySelector('.hi0-fs-exit-zone')),
             fsExitPill: toRect(document.querySelector('.hi0-fs-exit-pill')),
+            toastTray: toRect(document.querySelector('.hi0-di-toast-tray')),
+            liveSubtitles: toRect(document.querySelector('.hi0-live-subtitles')),
             hitAtWinClose: hitWin ? hitWin.className : null,
             hitAtExitZone: hitExit ? hitExit.className : null,
           };
@@ -323,37 +343,63 @@ test(
       assert.equal(winState.fsExitPill.top, 44);
       assert.equal(rectsOverlap(winState.winControls, winState.fsExitZone), false, '.hi0-fs-exit-zone must not overlap .hi0-shell-win-controls');
       assert.equal(rectsOverlap(winState.winControls, winState.fsExitPill), false, '.hi0-fs-exit-pill must not overlap .hi0-shell-win-controls');
+      assert.equal(winState.toastTray.top, 54);
+      assert.equal(rectsOverlap(winState.winControls, winState.toastTray), false, 'Default .hi0-di-toast-tray must not overlap .hi0-shell-win-controls');
+      assert.equal(winState.liveSubtitles.top, 52);
+      assert.equal(rectsOverlap(winState.winControls, winState.liveSubtitles), false, 'Compact occluded top .hi0-live-subtitles must not overlap .hi0-shell-win-controls');
+
+      // Island-offset toast clears collapsed Dynamic Island (top 42px, height ~36px -> bottom 78px) and caption controls
+      await cdp.evaluate(`document.querySelector('.hi0-di-toast-tray').setAttribute('data-offset', 'island')`);
+      const islandToastState = await measure();
+      assert.equal(islandToastState.toastTray.top, 102);
+      assert.equal(rectsOverlap(islandToastState.winControls, islandToastState.toastTray), false, 'Island-offset .hi0-di-toast-tray must not overlap .hi0-shell-win-controls');
+      assert.ok(islandToastState.toastTray.top > 78, `Island-offset toast (top=${islandToastState.toastTray.top}) must clear collapsed Windows Dynamic Island`);
+
+      // Fullscreen Windows mode keeps top live subtitles at their inline offset without extra caption margin
+      await cdp.evaluate(`document.documentElement.setAttribute('data-hi0-fullscreen', 'true')`);
+      const winFullscreenState = await measure();
+      assert.equal(winFullscreenState.liveSubtitles.top, 16);
+      await cdp.evaluate(`document.documentElement.removeAttribute('data-hi0-fullscreen')`);
 
       // Hit-testing: caption controls remain clickable; exit zone is hoverable right below caption strip
       assert.match(winState.hitAtWinClose ?? '', /hi0-shell-win-controls__btn/);
       assert.match(winState.hitAtExitZone ?? '', /hi0-fs-exit-zone/);
 
-      // 2. Active handoff state: .hi0-di-anchor[data-handoff-active='true'] clears 2-line wrapped .hi0-handoff-bar
+      // 2. Active handoff state: .hi0-di-anchor[data-handoff-active='true'] and .hi0-di-toast-tray[data-offset='handoff'] clear 2-line wrapped .hi0-handoff-bar
       await cdp.evaluate(`(() => {
         const anchor = document.querySelector('.hi0-di-anchor');
         anchor.style.transition = 'none';
         anchor.setAttribute('data-handoff-active', 'true');
         document.querySelector('.hi0-fs-exit-zone').setAttribute('data-visible', 'false');
+        document.querySelector('.hi0-di-toast-tray').setAttribute('data-offset', 'handoff');
       })()`);
 
       const handoffState = await measure();
       assert.equal(handoffState.diShell.top, 94);
+      assert.equal(handoffState.toastTray.top, 108);
       assert.ok(
         handoffState.handoffBar.height > 40,
         `Expected 2-line wrapped handoff bar at 640px (height > 40px), got ${handoffState.handoffBar.height}`,
       );
       assert.equal(rectsOverlap(handoffState.winControls, handoffState.diShell), false, 'Handoff-active .hi0-di-shell must not overlap .hi0-shell-win-controls');
       assert.equal(rectsOverlap(handoffState.winControls, handoffState.fsExitZone), false, 'Collapsed .hi0-fs-exit-zone must not overlap .hi0-shell-win-controls');
+      assert.equal(rectsOverlap(handoffState.winControls, handoffState.toastTray), false, 'Handoff-offset .hi0-di-toast-tray must not overlap .hi0-shell-win-controls');
       assert.equal(
         rectsOverlap(handoffState.handoffCluster, handoffState.diShell),
         false,
         `2-line wrapped .hi0-handoff-cluster (bottom=${handoffState.handoffCluster.bottom}) must not collide with .hi0-di-anchor[data-handoff-active='true'] (top=${handoffState.diShell.top})`,
+      );
+      assert.equal(
+        rectsOverlap(handoffState.handoffCluster, handoffState.toastTray),
+        false,
+        `2-line wrapped .hi0-handoff-cluster (bottom=${handoffState.handoffCluster.bottom}) must not collide with .hi0-di-toast-tray[data-offset='handoff'] (top=${handoffState.toastTray.top})`,
       );
 
       // 3. Non-Windows shell keeps --hi0-win-caption-height: 0px and original offsets unchanged
       await cdp.evaluate(`(() => {
         document.documentElement.removeAttribute('data-hi0-shell');
         document.querySelector('.hi0-di-anchor').setAttribute('data-handoff-active', 'false');
+        document.querySelector('.hi0-di-toast-tray').setAttribute('data-offset', 'none');
       })()`);
       const nonWinState = await measure();
       assert.equal(nonWinState.captionHeight, '0px');
@@ -361,10 +407,20 @@ test(
       assert.equal(nonWinState.diShell.top, 18);
       assert.equal(nonWinState.handoffCluster.top, 12);
       assert.equal(nonWinState.fsExitZone.top, 0);
+      assert.equal(nonWinState.toastTray.top, 18);
+      assert.equal(nonWinState.liveSubtitles.top, 16);
 
-      await cdp.evaluate(`document.querySelector('.hi0-di-anchor').setAttribute('data-handoff-active', 'true')`);
+      await cdp.evaluate(`document.querySelector('.hi0-di-toast-tray').setAttribute('data-offset', 'island')`);
+      const nonWinIslandToast = await measure();
+      assert.equal(nonWinIslandToast.toastTray.top, 66);
+
+      await cdp.evaluate(`(() => {
+        document.querySelector('.hi0-di-anchor').setAttribute('data-handoff-active', 'true');
+        document.querySelector('.hi0-di-toast-tray').setAttribute('data-offset', 'handoff');
+      })()`);
       const nonWinHandoffState = await measure();
       assert.equal(nonWinHandoffState.diShell.top, 64);
+      assert.equal(nonWinHandoffState.toastTray.top, 72);
     } finally {
       cleanup();
       await new Promise<void>((res) => server.close(() => res()));

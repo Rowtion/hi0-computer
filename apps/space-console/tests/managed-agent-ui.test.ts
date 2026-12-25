@@ -3024,6 +3024,155 @@ test('Hi0BrowserWindow and SpiritOrbDock obey React Rules of Hooks with zero hoo
   }
 });
 
+test('useManagedAgent accumulates usage and estimated cost on turn.completed and turn.failed, and ManagedSessionDetailView displays estimates, unavailable notice, and budget caps', async () => {
+  const {
+    applyManagedEventToSnapshot,
+    getManagedAgentSnapshot,
+    resetManagedAgentStoreForTest,
+  } = await import('../src/managed-agent/useManagedAgent');
+  const { ManagedSessionDetailView } = await import(
+    '../src/managed-agent/ManagedSessionDetailView'
+  );
+  const { setLocale } = await import('../src/i18n/index');
+
+  setLocale('en');
+  resetManagedAgentStoreForTest();
+  let snap = getManagedAgentSnapshot();
+
+  snap = {
+    ...snap,
+    sessionDetails: {
+      s_usage: {
+        id: 's_usage',
+        agentId: 'default-operator',
+        title: 'Budgeted Task',
+        status: 'running',
+        provider: 'anthropic',
+        model: 'claude-sonnet-5-5',
+        createdAt: 1000,
+        updatedAt: 1000,
+        budget: { maxSteps: 10, maxSpendUsd: 0.5 },
+        messages: [],
+      },
+    },
+  };
+
+  // Turn 1 completes with usage + cost estimate
+  snap = applyManagedEventToSnapshot(snap, {
+    seq: 1,
+    sessionId: 's_usage',
+    timestamp: 1100,
+    type: 'turn.completed',
+    usage: { inputTokens: 12_000, outputTokens: 3_000, cacheReadTokens: 5_000 },
+    estimatedCostUsd: 0.0825,
+    message: {
+      id: 'm_asst_1',
+      sessionId: 's_usage',
+      role: 'assistant',
+      text: 'Turn 1 complete',
+      createdAt: 1100,
+      usage: { inputTokens: 12_000, outputTokens: 3_000, cacheReadTokens: 5_000 },
+      estimatedCostUsd: 0.0825,
+      toolTraces: [
+        { callId: 'tc1', toolName: 'shell', status: 'completed', startedAt: 1050, endedAt: 1080 },
+      ],
+    },
+  });
+
+  assert.deepEqual(snap.sessionDetails.s_usage?.usage, {
+    inputTokens: 12_000,
+    outputTokens: 3_000,
+    cacheReadTokens: 5_000,
+  });
+  assert.equal(snap.sessionDetails.s_usage?.estimatedCostUsd, 0.0825);
+  assert.equal(snap.sessionDetails.s_usage?.stepCount, 1);
+
+  // Turn 2 fails with partial usage -> still accumulated on session
+  snap = applyManagedEventToSnapshot(snap, {
+    seq: 2,
+    sessionId: 's_usage',
+    timestamp: 1200,
+    type: 'turn.failed',
+    error: 'Rate limited',
+    usage: { inputTokens: 4_000, outputTokens: 500 },
+    estimatedCostUsd: 0.0195,
+  });
+
+  assert.deepEqual(snap.sessionDetails.s_usage?.usage, {
+    inputTokens: 16_000,
+    outputTokens: 3_500,
+    cacheReadTokens: 5_000,
+  });
+  assert.equal(snap.sessionDetails.s_usage?.estimatedCostUsd, 0.102);
+
+  const baseDetailProps = {
+    configured: true,
+    streaming: null,
+    onCreateSession: async () => undefined,
+    onDeleteSession: async () => undefined,
+    onSendPrompt: async () => undefined,
+    onSteer: async () => undefined,
+    onCancel: async () => undefined,
+    onAnswerQuestion: async () => undefined,
+    onUpdateBudget: async () => undefined,
+  };
+
+  // Render priced session detail view
+  const pricedHtml = renderToStaticMarkup(
+    React.createElement(ManagedSessionDetailView, {
+      ...baseDetailProps,
+      session: snap.sessionDetails.s_usage!,
+    }),
+  );
+  assert.ok(pricedHtml.includes('24.5k tokens'), 'Expected cumulative formatted token count');
+  assert.ok(pricedHtml.includes('Est. $0.102'), 'Expected estimated USD cost label');
+  assert.ok(pricedHtml.includes('Steps 1/10'), 'Expected active step cap progress badge');
+  assert.ok(pricedHtml.includes('Est. $0.102/$0.500'), 'Expected active spend cap progress badge');
+  assert.ok(
+    pricedHtml.includes('hi0-msess__turn-usage') && pricedHtml.includes('Est. $0.083'),
+    'Expected per-turn usage and cost estimate on assistant message',
+  );
+  assert.ok(pricedHtml.includes('Budget'), 'Expected Budget control button');
+
+  // Render unpriced custom-relay session -> must show "Cost est. unavailable" instead of guessing
+  const unpricedHtml = renderToStaticMarkup(
+    React.createElement(ManagedSessionDetailView, {
+      ...baseDetailProps,
+      session: {
+        id: 's_unpriced',
+        agentId: 'default-operator',
+        title: 'Custom Relay Task',
+        status: 'idle',
+        provider: 'custom:relay',
+        model: 'private-llm',
+        createdAt: 1000,
+        updatedAt: 1100,
+        usage: { inputTokens: 5_000, outputTokens: 1_000 },
+        messages: [
+          {
+            id: 'm_unpriced_1',
+            sessionId: 's_unpriced',
+            role: 'assistant',
+            text: 'Done via custom relay.',
+            createdAt: 1100,
+            usage: { inputTokens: 5_000, outputTokens: 1_000 },
+          },
+        ],
+      },
+    }),
+  );
+  assert.ok(unpricedHtml.includes('6.0k tokens'), 'Expected token count for unpriced model');
+  assert.ok(
+    unpricedHtml.includes('Cost est. unavailable'),
+    'Expected Cost est. unavailable notice for unpriced model',
+  );
+  assert.equal(
+    unpricedHtml.includes('Est. $'),
+    false,
+    'Unpriced model must not display a guessed dollar estimate',
+  );
+});
+
 test('SpiritOrbDock mounts StageModelPopover in panel header, clamps popover within viewport, and Settings exposes single-provider and Gemini Voice controls inline', async () => {
   const { setLocale } = await import('../src/i18n');
   const { SpiritOrbDock } = await import('../src/managed-agent/SpiritOrbDock');

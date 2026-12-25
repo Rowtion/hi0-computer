@@ -94,20 +94,9 @@
     0 14px 34px rgb(15 23 42 / 0.08);
 }
 
+.hi0-dentry-layer[data-wallpaper-tone='light'] .hi0-dcard[data-glass-tone='dark'],
 .hi0-dcard[data-glass-tone='dark'] {
   color: #f4f8ff;
-}
-
-@media (prefers-reduced-transparency: reduce) {
-  .hi0-dcard,
-  .hi0-dentry-layer[data-wallpaper-tone='light'] .hi0-dcard,
-  .hi0-dentry-layer[data-wallpaper-tone='light'] .hi0-dcard:not([data-glass-ready]),
-  .hi0-dcard[data-glass-tone='light'],
-  .hi0-dcard[data-glass-tone='dark'] {
-    background: var(--hi0-card);
-    color: var(--hi0-ink);
-    border-color: var(--hi0-border);
-  }
 }
 
 /* ── Card Header ─────────────────────────────────────────────────────────── */
@@ -626,6 +615,100 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* ── Reduced-Transparency Semantic Token Overrides ───────────────────────── */
+
+@media (prefers-reduced-transparency: reduce) {
+  .hi0-dcard,
+  .hi0-dentry-layer[data-wallpaper-tone='light'] .hi0-dcard,
+  .hi0-dentry-layer[data-wallpaper-tone='light'] .hi0-dcard:not([data-glass-ready]),
+  .hi0-dentry-layer[data-wallpaper-tone='light'] .hi0-dcard[data-glass-tone='dark'],
+  .hi0-dcard[data-glass-tone='light'],
+  .hi0-dcard[data-glass-tone='dark'] {
+    background: var(--hi0-card);
+    color: var(--hi0-ink);
+    border-color: var(--hi0-border);
+  }
+
+  .hi0-dcard__count:not([data-unseen='true']) {
+    background: var(--hi0-sunken);
+  }
+
+  .hi0-dcard__task,
+  .hi0-dentry-layer[data-wallpaper-tone='light'] .hi0-dcard__task,
+  .hi0-dcard[data-glass-tone='light'] .hi0-dcard__task {
+    background: var(--hi0-sunken);
+    border-color: var(--hi0-border);
+  }
+
+  .hi0-dcard__task:hover,
+  .hi0-dentry-layer[data-wallpaper-tone='light'] .hi0-dcard__task:hover,
+  .hi0-dcard[data-glass-tone='light'] .hi0-dcard__task:hover {
+    background: var(--hi0-control-hover);
+    border-color: var(--hi0-border-strong);
+  }
+
+  .hi0-dcard__thumb-chip,
+  .hi0-dentry-layer[data-wallpaper-tone='light'] .hi0-dcard__thumb-chip,
+  .hi0-dcard[data-glass-tone='light'] .hi0-dcard__thumb-chip {
+    background: var(--hi0-control);
+    border-color: var(--hi0-border);
+  }
+
+  .hi0-dcard__thumb-chip:hover,
+  .hi0-dentry-layer[data-wallpaper-tone='light'] .hi0-dcard__thumb-chip:hover,
+  .hi0-dcard[data-glass-tone='light'] .hi0-dcard__thumb-chip:hover {
+    background: var(--hi0-control-hover);
+    border-color: var(--hi0-border-strong);
+  }
+
+  .hi0-dcard__thumb-ext {
+    opacity: 1;
+  }
+
+  .hi0-dcard__thumb-pill[data-kind='web'] .hi0-dcard__thumb-ext,
+  .hi0-dentry-layer[data-wallpaper-tone='light'] .hi0-dcard__thumb-pill[data-kind='web'] .hi0-dcard__thumb-ext,
+  .hi0-dcard[data-glass-tone='light'] .hi0-dcard__thumb-pill[data-kind='web'] .hi0-dcard__thumb-ext {
+    color: var(--hi0-accent-text);
+  }
+
+  .hi0-dcard__thumb-pill[data-kind='doc'] .hi0-dcard__thumb-ext,
+  .hi0-dentry-layer[data-wallpaper-tone='light'] .hi0-dcard__thumb-pill[data-kind='doc'] .hi0-dcard__thumb-ext,
+  .hi0-dcard[data-glass-tone='light'] .hi0-dcard__thumb-pill[data-kind='doc'] .hi0-dcard__thumb-ext {
+    color: var(--hi0-warning);
+  }
+
+  .hi0-dcard__thumb-pill[data-kind='data'] .hi0-dcard__thumb-ext,
+  .hi0-dentry-layer[data-wallpaper-tone='light'] .hi0-dcard__thumb-pill[data-kind='data'] .hi0-dcard__thumb-ext,
+  .hi0-dcard[data-glass-tone='light'] .hi0-dcard__thumb-pill[data-kind='data'] .hi0-dcard__thumb-ext {
+    color: var(--hi0-success);
+  }
+
+  .hi0-dcard__tasks-empty,
+  .hi0-dentry-layer[data-wallpaper-tone='light'] .hi0-dcard__tasks-empty,
+  .hi0-dcard[data-glass-tone='light'] .hi0-dcard__tasks-empty {
+    border-color: var(--hi0-border);
+  }
+
+  .hi0-dcard__app:hover,
+  .hi0-dentry-layer[data-wallpaper-tone='light'] .hi0-dcard__app:hover,
+  .hi0-dcard[data-glass-tone='light'] .hi0-dcard__app:hover {
+    background: var(--hi0-control-hover);
+  }
+
+  .hi0-dcard__app-pip,
+  .hi0-dentry-layer[data-wallpaper-tone='light'] .hi0-dcard__app-pip,
+  .hi0-dcard[data-glass-tone='light'] .hi0-dcard__app-pip {
+    box-shadow: 0 0 0 2px var(--hi0-card);
+  }
+
+  .hi0-dcard__app-more-plate,
+  .hi0-dentry-layer[data-wallpaper-tone='light'] .hi0-dcard__app-more-plate,
+  .hi0-dcard[data-glass-tone='light'] .hi0-dcard__app-more-plate {
+    background: var(--hi0-sunken);
+    border-color: var(--hi0-border);
+  }
 }
 
 /* ── Opt-In Micro-Motion (Respects prefers-reduced-motion) ───────────────── */

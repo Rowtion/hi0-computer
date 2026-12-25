@@ -11,6 +11,29 @@ import {
 export const WSL2_MODERN_MSI_VERSION = '2.7.14.0';
 export const WSL2_MODERN_MSI_FILENAME = `wsl-${WSL2_MODERN_MSI_VERSION}-x64.msi`;
 
+const ALLOWED_WSL_DOWNLOAD_HOSTS = new Set([
+  'dl.hi0.app',
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+]);
+
+function isAllowedWslDownloadUrl(rawUrl: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'https:') return false;
+  if (parsed.username || parsed.password) return false;
+  const host = parsed.hostname.toLowerCase();
+  if (ALLOWED_WSL_DOWNLOAD_HOSTS.has(host)) return true;
+  if (host === 'github.com' && /^\/microsoft\/wsl\/releases\/download\//i.test(parsed.pathname)) {
+    return true;
+  }
+  return false;
+}
+
 export type WslInstallPhase =
   | 'idle'
   | 'downloading'
@@ -150,6 +173,8 @@ export class WslRuntimeInstaller {
         expectedSizeBytes: this.expectedSizeBytes,
         fetchFn: this.fetchFn,
         stallTimeoutMs: this.stallTimeoutMs,
+        validateRedirectUrl: isAllowedWslDownloadUrl,
+        maxRedirects: 5,
         parallel: {
           minParallelBytes: this.minParallelBytes,
           chunkSizeBytes: this.chunkSizeBytes,

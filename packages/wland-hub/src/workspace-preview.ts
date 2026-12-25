@@ -1,8 +1,10 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import {
+  type BigIntStats,
   constants as fsConstants,
   createReadStream,
   lstatSync,
+  type Stats,
   statSync,
 } from 'node:fs';
 import {
@@ -264,18 +266,19 @@ export type ResolvedWorkspacePreviewFile =
     }
   | { ok: false; status: number; error: string };
 
-/**
- * Symlink-free filesystem confinement check for a validated preview relative path:
- * - Walks every path component from `realpath(workspaceDir)` with `lstatSync` (rejecting ANY symlink)
- * - Verifies target is a regular file (never directory/FIFO/socket/device)
- * - Verifies `realpath(target)` remains strictly inside `realpath(workspaceDir)`
- * - Enforces `maxBytes` size cap
- */
-export function resolveSafeWorkspacePreviewFile(
+type WorkspacePreviewFsRequest =
+  | { op: 'realpath'; path: string }
+  | { op: 'stat'; path: string }
+  | { op: 'lstat'; path: string }
+  | { op: 'lstatBigInt'; path: string };
+
+type WorkspacePreviewFsResult = string | Stats | BigIntStats;
+
+function* resolveSafeWorkspacePreviewFileSteps(
   workspaceDir: string,
   segments: readonly string[],
   options?: { requireHtml?: boolean; maxBytes?: number },
-): ResolvedWorkspacePreviewFile {
+): Generator<WorkspacePreviewFsRequest, ResolvedWorkspacePreviewFile, WorkspacePreviewFsResult> {
   const maxBytes = options?.maxBytes ?? MAX_SPACE_PREVIEW_FILE_BYTES;
   const trimmedRoot = typeof workspaceDir === 'string' ? workspaceDir.trim() : '';
   if (!trimmedRoot) {
@@ -292,8 +295,9 @@ export function resolveSafeWorkspacePreviewFile(
 
   let rootReal: string;
   try {
-    rootReal = realpathCanonical(resolve(trimmedRoot));
-    if (!statSync(rootReal).isDirectory()) {
+    rootReal = (yield { op: 'realpath', path: resolve(trimmedRoot) }) as string;
+    const rootStat = (yield { op: 'stat', path: rootReal }) as Stats;
+    if (!rootStat.isDirectory()) {
       return { ok: false, status: 404, error: 'Workspace directory unavailable' };
     }
   } catch {
@@ -303,9 +307,9 @@ export function resolveSafeWorkspacePreviewFile(
   let cur = rootReal;
   for (let i = 0; i < segCheck.segments.length - 1; i += 1) {
     cur = join(cur, segCheck.segments[i]!);
-    let st;
+    let st: Stats;
     try {
-      st = lstatSync(cur);
+      st = (yield { op: 'lstat', path: cur }) as Stats;
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
       return {
@@ -323,9 +327,9 @@ export function resolveSafeWorkspacePreviewFile(
   }
 
   cur = join(cur, segCheck.segments[segCheck.segments.length - 1]!);
-  let lst;
+  let lst: BigIntStats;
   try {
-    lst = lstatSync(cur, { bigint: true });
+    lst = (yield { op: 'lstatBigInt', path: cur }) as BigIntStats;
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
     return {
@@ -346,7 +350,7 @@ export function resolveSafeWorkspacePreviewFile(
 
   let realTarget: string;
   try {
-    realTarget = realpathCanonical(cur);
+    realTarget = (yield { op: 'realpath', path: cur }) as string;
   } catch {
     return { ok: false, status: 403, error: 'Failed to resolve target path' };
   }
@@ -372,105 +376,79 @@ export function resolveSafeWorkspacePreviewFile(
   };
 }
 
+/**
+ * Symlink-free filesystem confinement check for a validated preview relative path:
+ * - Walks every path component from `realpath(workspaceDir)` with `lstatSync` (rejecting ANY symlink)
+ * - Verifies target is a regular file (never directory/FIFO/socket/device)
+ * - Verifies `realpath(target)` remains strictly inside `realpath(workspaceDir)`
+ * - Enforces `maxBytes` size cap
+ */
+export function resolveSafeWorkspacePreviewFile(
+  workspaceDir: string,
+  segments: readonly string[],
+  options?: { requireHtml?: boolean; maxBytes?: number },
+): ResolvedWorkspacePreviewFile {
+  const gen = resolveSafeWorkspacePreviewFileSteps(workspaceDir, segments, options);
+  let step = gen.next();
+  while (!step.done) {
+    const req = step.value;
+    let res: WorkspacePreviewFsResult;
+    try {
+      switch (req.op) {
+        case 'realpath':
+          res = realpathCanonical(req.path);
+          break;
+        case 'stat':
+          res = statSync(req.path);
+          break;
+        case 'lstat':
+          res = lstatSync(req.path);
+          break;
+        case 'lstatBigInt':
+          res = lstatSync(req.path, { bigint: true });
+          break;
+      }
+    } catch (err) {
+      step = gen.throw(err);
+      continue;
+    }
+    step = gen.next(res);
+  }
+  return step.value;
+}
+
 async function resolveSafeWorkspacePreviewFileAsync(
   workspaceDir: string,
   segments: readonly string[],
   options?: { requireHtml?: boolean; maxBytes?: number },
 ): Promise<ResolvedWorkspacePreviewFile> {
-  const maxBytes = options?.maxBytes ?? MAX_SPACE_PREVIEW_FILE_BYTES;
-  const trimmedRoot = typeof workspaceDir === 'string' ? workspaceDir.trim() : '';
-  if (!trimmedRoot) {
-    return { ok: false, status: 404, error: 'Workspace unavailable' };
-  }
-
-  const encodedForValidation = segments.map((s) => encodeURIComponent(s));
-  const segCheck = validatePreviewRelSegments(encodedForValidation, {
-    requireHtml: options?.requireHtml,
-  });
-  if (!segCheck.ok) {
-    return segCheck;
-  }
-
-  let rootReal: string;
-  try {
-    rootReal = await realpathAsync(resolve(trimmedRoot));
-    if (!(await statAsync(rootReal)).isDirectory()) {
-      return { ok: false, status: 404, error: 'Workspace directory unavailable' };
-    }
-  } catch {
-    return { ok: false, status: 404, error: 'Workspace directory unavailable' };
-  }
-
-  let cur = rootReal;
-  for (let i = 0; i < segCheck.segments.length - 1; i += 1) {
-    cur = join(cur, segCheck.segments[i]!);
-    let st;
+  const gen = resolveSafeWorkspacePreviewFileSteps(workspaceDir, segments, options);
+  let step = gen.next();
+  while (!step.done) {
+    const req = step.value;
+    let res: WorkspacePreviewFsResult;
     try {
-      st = await lstatAsync(cur);
+      switch (req.op) {
+        case 'realpath':
+          res = await realpathAsync(req.path);
+          break;
+        case 'stat':
+          res = await statAsync(req.path);
+          break;
+        case 'lstat':
+          res = await lstatAsync(req.path);
+          break;
+        case 'lstatBigInt':
+          res = await lstatAsync(req.path, { bigint: true });
+          break;
+      }
     } catch (err) {
-      const code = (err as NodeJS.ErrnoException)?.code;
-      return {
-        ok: false,
-        status: code === 'ENOENT' || code === 'ENOTDIR' ? 404 : 403,
-        error: code === 'ENOENT' ? 'Not found' : 'Forbidden path component',
-      };
+      step = gen.throw(err);
+      continue;
     }
-    if (st.isSymbolicLink()) {
-      return { ok: false, status: 403, error: 'Symbolic link rejected in Space preview' };
-    }
-    if (!st.isDirectory()) {
-      return { ok: false, status: 404, error: 'Not found' };
-    }
+    step = gen.next(res);
   }
-
-  cur = join(cur, segCheck.segments[segCheck.segments.length - 1]!);
-  let lst;
-  try {
-    lst = await lstatAsync(cur, { bigint: true });
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException)?.code;
-    return {
-      ok: false,
-      status: code === 'ENOENT' || code === 'ENOTDIR' ? 404 : 403,
-      error: code === 'ENOENT' ? 'Not found' : 'Forbidden target',
-    };
-  }
-  if (lst.isSymbolicLink()) {
-    return { ok: false, status: 403, error: 'Symbolic link rejected in Space preview' };
-  }
-  if (lst.isDirectory()) {
-    return { ok: false, status: 403, error: 'Directory access is forbidden in Space preview' };
-  }
-  if (!lst.isFile()) {
-    return { ok: false, status: 403, error: 'Target is not a regular file' };
-  }
-
-  let realTarget: string;
-  try {
-    realTarget = await realpathAsync(cur);
-  } catch {
-    return { ok: false, status: 403, error: 'Failed to resolve target path' };
-  }
-  if (
-    !isPathEqualOrInside(realTarget, rootReal) ||
-    normalizeComparablePath(realTarget) === normalizeComparablePath(rootReal)
-  ) {
-    return { ok: false, status: 403, error: 'Target escapes Space workspace root' };
-  }
-
-  const size = Number(lst.size);
-  if (!Number.isFinite(size) || size < 0 || size > maxBytes) {
-    return { ok: false, status: 413, error: 'File exceeds Space preview size limit' };
-  }
-
-  return {
-    ok: true,
-    absPath: realTarget,
-    mimeType: segCheck.mimeType,
-    size,
-    ino: lst.ino,
-    dev: lst.dev,
-  };
+  return step.value;
 }
 
 export type OpenedVerifiedPreviewFile =

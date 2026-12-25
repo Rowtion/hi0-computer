@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { dirname, join } from 'node:path';
 import {
   buildGroundedFallbackHi0UiDocument,
+  buildSynthesizeIntelligentUiParametersSchema,
   createCoreSharedCapabilities,
   extractInteractiveHtmlFromStream,
   extractRawHi0UiJsonFromStream,
@@ -1412,40 +1413,7 @@ export function createHubSharedCapabilities(
       writes: true,
       description:
         'Render or refine a quick standalone visual card or mini-app on Hi0’s Spatial Canvas when there are NO local workspace plots/files to assemble. Whenever you already generated figures/tables/data in `/workspace/out/` or are authoring an analytical/research report, write a freeform HTML report directly in `/workspace/out/<name>.html` (embedding `./*.png` plots) and call `hi0_present` instead of summarizing into this tool. Use kind="dashboard" only for fast micro-cards (weather, quick KPI snapshot, calculator); use kind="app" for freeform HTML5/SVG/Canvas creations.',
-      parameters: {
-        type: 'object',
-        properties: {
-          goal: {
-            type: 'string',
-            description:
-              'What the visual card or interactive app should present, or how to refine `targetOutputId`, in the user’s language.',
-          },
-          kind: {
-            type: 'string',
-            enum: ['auto', 'dashboard', 'app'],
-            description:
-              '"dashboard" for fast Apple Editorial declarative cards; "app" for freeform HTML5/SVG/Canvas creations; "auto" (default) picks automatically.',
-          },
-          targetOutputId: {
-            type: 'string',
-            description:
-              'Optional existing canvas card outputId (e.g. `iui_abc12345`) to refine in place.',
-          },
-          title: {
-            type: 'string',
-            description: 'Short card or app title.',
-          },
-          contextNotes: {
-            type: 'string',
-            description: 'Verified facts, numbers, dates, rules, or constraints to include.',
-          },
-          saveToOutputs: {
-            type: 'boolean',
-            description: 'Archive to `/workspace/out/` (default true).',
-          },
-        },
-        required: ['goal'],
-      },
+      parameters: buildSynthesizeIntelligentUiParametersSchema(),
       execute: async (rawArgs, ctx) => {
         const rawGoal =
           typeof rawArgs.goal === 'string' && rawArgs.goal.trim()

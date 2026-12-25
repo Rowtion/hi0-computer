@@ -24,6 +24,29 @@ export const APPLE_CONTAINER_KERNEL_BINARY_NAME = 'vmlinux-6.18.56-208-debug';
 export const APPLE_CONTAINER_KERNEL_BINARY_SHA256 =
   '98a1005f8cc395e99b85775b9dce2b239190520b102bf549f4225104dcd7f511';
 
+const ALLOWED_APPLE_CONTAINER_DOWNLOAD_HOSTS = new Set([
+  'dl.hi0.app',
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+]);
+
+function isAllowedAppleContainerDownloadUrl(rawUrl: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'https:') return false;
+  if (parsed.username || parsed.password) return false;
+  const host = parsed.hostname.toLowerCase();
+  if (ALLOWED_APPLE_CONTAINER_DOWNLOAD_HOSTS.has(host)) return true;
+  if (host === 'github.com' && /^\/apple\/container\/releases\/download\//i.test(parsed.pathname)) {
+    return true;
+  }
+  return false;
+}
+
 export type AppleContainerInstallPhase =
   | 'idle'
   | 'downloading'
@@ -170,6 +193,8 @@ export class AppleContainerInstaller {
         expectedSizeBytes: this.expectedSizeBytes,
         fetchFn: this.fetchFn,
         stallTimeoutMs: this.stallTimeoutMs,
+        validateRedirectUrl: isAllowedAppleContainerDownloadUrl,
+        maxRedirects: 5,
         label: 'Apple Container installer',
         onSourceSelected: ({ url, totalBytes }) =>
           this.update({
@@ -246,6 +271,8 @@ export async function ensureAppleContainerKernelFromMirror(
       fetchFn,
       stallTimeoutMs: 30_000,
       signal: options.signal,
+      validateRedirectUrl: isAllowedAppleContainerDownloadUrl,
+      maxRedirects: 5,
     });
 
     const archiveSha = await computeFileSha256(archivePath);

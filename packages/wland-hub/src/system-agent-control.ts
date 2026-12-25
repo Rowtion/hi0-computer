@@ -1,6 +1,6 @@
-import { SETTINGS_OPEN_TARGETS } from '@hi0/protocol';
 import {
   applySubtitleStylePatch,
+  buildHi0SystemSettingsParametersSchema,
   DEFAULT_HI0_LIVE_VOICE,
   DEFAULT_LIVE_SUBTITLE_STYLE,
   HI0_LIVE_VOICE_CATALOG,
@@ -444,114 +444,7 @@ export function createHi0SystemSettingsTool(
     name: 'hi0_system_settings',
     description:
       'Inspect or directly update Hi0 Computer system settings (spoken voice persona, live on-screen subtitles size/color/placement/visibility, light/dark theme, desktop wallpaper, UI language, Spirit Orb preset, or opening a Settings tab). Always use this instead of telling the user to open System Settings manually.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        action: {
-          type: 'string',
-          enum: ['get', 'set'],
-          description: 'Use "get" to inspect current Hi0 system settings, or "set" (default) to update them.',
-        },
-        voice: {
-          type: 'string',
-          description:
-            'Spoken voice persona ("Zephyr", "Aoede", "Kore", "Leda", "Puck", "Charon", "Orus", "Fenrir", or "next", "female", "male", "warm", "calm", "bright").',
-        },
-        orbDefaultInteraction: {
-          type: 'string',
-          enum: ['voice', 'text'],
-          description:
-            'Default action when clicking the Spirit Orb on the desktop: "voice" (start live duplex voice) or "text" (open the typing/file-drop composer without enabling mic).',
-        },
-        subtitleAction: {
-          type: 'string',
-          enum: ['increase', 'decrease', 'reset', 'hide', 'show'],
-          description: 'Adjust live subtitle font size or visibility.',
-        },
-        fontSize: {
-          type: 'number',
-          description: 'Exact live subtitle font size in pixels (16–64).',
-        },
-        subtitleColor: {
-          type: 'string',
-          description: 'Live subtitle color ("auto", "white", "amber", "cyan", "red", or "#RRGGBB").',
-        },
-        subtitlePlacement: {
-          type: 'string',
-          enum: ['top', 'bottom'],
-          description: 'Live subtitle screen placement.',
-        },
-        subtitlesVisible: {
-          type: 'boolean',
-          description: 'Show or hide live subtitles.',
-        },
-        theme: {
-          type: 'string',
-          enum: ['light', 'dark', 'system'],
-          description: 'Hi0 system color theme.',
-        },
-        wallpaper: {
-          type: 'string',
-          description:
-            'Wallpaper preset ("alpine-mist", "abyss-sea", "amber-dusk", "forest-veil", "glacier-silk", "paper-morning", "solid-dark", "solid-light", "random") or a /workspace image path.',
-        },
-        wallpaperPath: {
-          type: 'string',
-          description:
-            'Path to a PNG/JPEG/WebP/AVIF/GIF image inside /workspace (e.g. "/workspace/out/wallpaper.png" or "input/photo.jpg") to apply directly as the desktop wallpaper.',
-        },
-        networkMode: {
-          type: 'string',
-          enum: ['all', 'allowlist', 'none'],
-          description: 'Outbound network access mode ("all", "allowlist", "none").',
-        },
-        allowedDomains: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'Allowed outbound domains when networkMode is "allowlist".',
-        },
-        language: {
-          type: 'string',
-          enum: ['zh-Hans', 'en'],
-          description: 'Hi0 UI language.',
-        },
-        orbPreset: {
-          type: 'string',
-          enum: ['ink', 'cloud', 'auto', 'nebula', 'slate', 'cobalt', 'jade', 'amber', 'custom'],
-          description:
-            'Spirit Orb style preset: "cloud" (pure white sphere), "ink" (black), "auto" (match theme), "nebula" (black with glowing ring), "slate" (gray), "cobalt" (deep blue), "jade" (pale green), "amber" (warm cream/gold), or "custom".',
-        },
-        orbBodyColor: {
-          type: 'string',
-          description:
-            'Custom Spirit Orb body color (hex "#RRGGBB" or color name like "white", "pink", "purple", "red", "blue", "green", "gold").',
-        },
-        orbAccentColor: {
-          type: 'string',
-          description: 'Custom Spirit Orb accent / rim / nebula-ring color (hex "#RRGGBB" or color name).',
-        },
-        orbEyeColor: {
-          type: 'string',
-          description: 'Custom Spirit Orb eye color (hex "#RRGGBB" or color name). Auto-contrasted if omitted.',
-        },
-        orbSilhouette: {
-          type: 'string',
-          enum: ['sphere', 'nebula'],
-          description: 'Spirit Orb shape ("sphere" or "nebula" with glowing ring).',
-        },
-        orbEyeStyle: {
-          type: 'string',
-          enum: ['capsule', 'dot', 'oval', 'happy', 'calm', 'spark'],
-          description: 'Spirit Orb eye expression.',
-        },
-        openSettings: {
-          type: 'string',
-          enum: [...SETTINGS_OPEN_TARGETS],
-          description: 'Open or close a Hi0 Settings tab when requested.',
-        },
-      },
-      additionalProperties: true,
-    },
+    inputSchema: buildHi0SystemSettingsParametersSchema({ additionalProperties: true }),
     idempotent: false,
     writes: true,
     execute: async (rawInput) => {

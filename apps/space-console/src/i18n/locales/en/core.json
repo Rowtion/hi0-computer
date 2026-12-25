@@ -189,7 +189,7 @@
   "onboarding.os.voiceClearingKey": "Clearing…",
   "onboarding.os.voiceErrInvalidKey": "Invalid Gemini API key. Check that you copied the full key from Google AI Studio and try again.",
   "onboarding.os.voiceErrQuota": "Gemini API quota or billing limit reached. Check your Google AI Studio quota or billing settings and retry.",
-  "onboarding.os.voiceErrNetwork": "Unable to reach the Gemini API. Check your internet connection or proxy settings and retry.",
+  "onboarding.os.voiceErrNetwork": "Unable to reach the Gemini API. Check your internet connection or HTTP_PROXY / HTTPS_PROXY / NO_PROXY environment variables and retry.",
   "onboarding.os.voiceMicCheckTitle": "Microphone check",
   "onboarding.os.voiceMicTestBtn": "Test Microphone",
   "onboarding.os.voiceMicStopBtn": "Stop Test",
