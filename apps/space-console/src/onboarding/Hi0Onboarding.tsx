@@ -62,6 +62,7 @@ import {
   type BootstrapStartResult,
   type RuntimeBootstrapSnapshot,
 } from './bootstrap-start';
+import { saveOnboardingGeminiKey } from './gemini-key-save';
 import { resolveGeminiModelFromDiscovered } from './gemini-model-resolver';
 import { OnboardingByokBrainForm, type SavedBrainSummary } from './OnboardingByokBrainForm';
 import { OnboardingModelSystemStep } from './OnboardingModelSystemStep';
@@ -1755,28 +1756,16 @@ export function Hi0Onboarding({
           probeRes.ok ? probeRes.models : [],
         );
 
-        const saveRes = await hubFetch('/api/managed/providers/config', {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            activeProvider: 'gemini',
-            provider: 'gemini',
-            providerId: 'gemini',
-            model: resolvedModel,
-            effortMode: 'auto_fast',
-            setActive: true,
-            apiKey: trimmedKey,
-          }),
-        });
-        const saveData = (await saveRes.json().catch(() => ({ ok: false }))) as {
-          ok?: boolean;
-          error?: string;
-        };
-        if (!saveRes.ok || saveData.ok === false) {
+        const saveResult = await saveOnboardingGeminiKey(
+          resolvedModel,
+          hubFetch,
+          t('onboarding.os.voiceSaveError'),
+        );
+        if (!saveResult.ok) {
           if (!reconfigureMode) {
             onCancelVoiceBootstrapPrep?.();
           }
-          setVoiceKeyError(saveData.error || t('onboarding.os.voiceSaveError'));
+          setVoiceKeyError(saveResult.error);
           return;
         }
 
