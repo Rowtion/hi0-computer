@@ -1078,19 +1078,26 @@ test('Hub /api/mcp/clients separates static configured status from liveHandshake
           liveHandshake: boolean;
           lastSeenAt: number | null;
         };
-        user: { id: string; token: string };
+        user: { id: string; tokenPreview: string };
       };
       assert.equal(installJson.client.configured, true);
       assert.equal(installJson.client.connected, true);
       assert.equal(installJson.client.liveHandshake, false);
       assert.equal(installJson.client.lastSeenAt, null);
+      assert.equal('token' in installJson.user, false);
+
+      const provisionedClaudeCfg = JSON.parse(readFileSync(join(hubHome, '.claude.json'), 'utf8')) as {
+        mcpServers?: { hi0?: { headers?: { Authorization?: string } } };
+      };
+      const provisionedAuth = provisionedClaudeCfg.mcpServers?.hi0?.headers?.Authorization ?? '';
+      assert.match(provisionedAuth, /^Bearer hi0_u_/);
 
       // 3. After a live MCP initialize call with the client Bearer token: liveHandshake=true & non-null lastSeenAt
       const initRes = await fetch(`${hub.url}/mcp?user=claude-code`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${installJson.user.token}`,
+          Authorization: provisionedAuth,
         },
         body: JSON.stringify({
           jsonrpc: '2.0',
@@ -1122,6 +1129,101 @@ test('Hub /api/mcp/clients separates static configured status from liveHandshake
       assert.equal(ccAfter.connected, true);
       assert.equal(ccAfter.liveHandshake, true);
       assert.ok(typeof ccAfter.lastSeenAt === 'number' && ccAfter.lastSeenAt > 0);
+    } finally {
+      await hub.close();
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Hub POST /api/mcp/clients/:id/install sanitizes user.token on install and re-install while provisioning host config', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-mcp-install-sanitize-'));
+  try {
+    const hubHome = join(tmp, 'home');
+    mkdirSync(hubHome, { recursive: true });
+    const hub = await createHubServer({
+      port: 0,
+      host: '127.0.0.1',
+      hostHomeDir: hubHome,
+      usersStorePath: join(tmp, 'users.json'),
+      baseDataDir: tmp,
+      hostBrowser: null,
+    });
+    try {
+      const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
+
+      // 1. Initial install: returns sanitized PublicOsUser (id + tokenPreview, no token)
+      const res1 = await fetch(`${hub.url}/api/mcp/clients/cursor/install`, {
+        method: 'POST',
+        headers: authHeaders,
+      });
+      assert.equal(res1.status, 200);
+      const body1 = (await res1.json()) as {
+        ok: boolean;
+        user: Record<string, unknown>;
+        users: Array<Record<string, unknown>>;
+      };
+      assert.equal(body1.ok, true);
+      assert.equal(body1.user.id, 'cursor');
+      assert.equal(typeof body1.user.tokenPreview, 'string');
+      assert.ok((body1.user.tokenPreview as string).length > 0);
+      assert.equal('token' in body1.user, false);
+      for (const u of body1.users) {
+        assert.equal('token' in u, false);
+      }
+
+      const cursorCfgPath = join(hubHome, '.cursor', 'mcp.json');
+      const cfg1 = JSON.parse(readFileSync(cursorCfgPath, 'utf8')) as {
+        mcpServers?: { hi0?: { headers?: { Authorization?: string } } };
+      };
+      const authHeader1 = cfg1.mcpServers?.hi0?.headers?.Authorization ?? '';
+      assert.match(authHeader1, /^Bearer hi0_u_/);
+
+      // 2. Re-install (re-POST): still omits user.token and preserves the provisioned Bearer token
+      const res2 = await fetch(`${hub.url}/api/mcp/clients/cursor/install`, {
+        method: 'POST',
+        headers: authHeaders,
+      });
+      assert.equal(res2.status, 200);
+      const body2 = (await res2.json()) as {
+        ok: boolean;
+        user: Record<string, unknown>;
+        users: Array<Record<string, unknown>>;
+      };
+      assert.equal(body2.ok, true);
+      assert.equal(body2.user.id, 'cursor');
+      assert.equal(body2.user.tokenPreview, body1.user.tokenPreview);
+      assert.equal('token' in body2.user, false);
+      for (const u of body2.users) {
+        assert.equal('token' in u, false);
+      }
+
+      const cfg2 = JSON.parse(readFileSync(cursorCfgPath, 'utf8')) as {
+        mcpServers?: { hi0?: { headers?: { Authorization?: string } } };
+      };
+      const authHeader2 = cfg2.mcpServers?.hi0?.headers?.Authorization ?? '';
+      assert.equal(authHeader2, authHeader1);
+
+      // 3. Provisioned token still authenticates against /mcp?user=cursor
+      const initRes = await fetch(`${hub.url}/mcp?user=cursor`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: authHeader2,
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: {
+            protocolVersion: '2025-03-26',
+            capabilities: {},
+            clientInfo: { name: 'cursor', version: '1.0.0' },
+          },
+        }),
+      });
+      assert.equal(initRes.status, 200);
     } finally {
       await hub.close();
     }

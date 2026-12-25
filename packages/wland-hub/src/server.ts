@@ -3569,7 +3569,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         sendJson(res, 200, {
           ok: true,
           client: installed.client,
-          user,
+          user: toPublicOsUser(user),
           skillsInstalled,
           clients: registry.listClients(),
           users: osUsers.list(),
