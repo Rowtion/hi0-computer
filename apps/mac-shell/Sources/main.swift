@@ -3276,9 +3276,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func checkStatus(timeout: TimeInterval = 1.0, _ completion: @escaping (HubStatusProbeResult) -> Void) {
-        let statusURL = hubURL.appendingPathComponent("api/status")
+        let healthURL = hubURL.appendingPathComponent("api/health")
         let expectedVersion = isExternalHubMode ? nil : expectedAppVersion
-        var req = URLRequest(url: statusURL)
+        var req = URLRequest(url: healthURL)
         req.timeoutInterval = timeout
         req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         URLSession.shared.dataTask(with: req) { [weak self] data, response, _ in
@@ -3287,12 +3287,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                let data,
                let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                (json["ok"] as? Bool) == true,
-               json["control"] != nil {
+               (json["control"] != nil || json["degradedSubsystems"] != nil) {
                 let foundVersion = (json["appVersion"] as? String)?
                     .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                if let expectedVersion, foundVersion != expectedVersion {
+                if let expectedVersion, (foundVersion != expectedVersion || json["control"] == nil) {
                     result = .staleVersion(foundVersion: foundVersion.isEmpty ? "unknown" : foundVersion)
-                } else {
+                } else if json["control"] != nil {
                     let authRequired = (json["authRequired"] as? Bool) ?? false
                     var needsOnboarding = false
                     let spaceUninitialized: Bool
@@ -3302,7 +3302,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                         spaceUninitialized = self?.isFirstRunUninitialized() ?? false
                     }
                     let vmObj = json["vm"] as? [String: Any]
-                    let vmWaylandReady = (vmObj?["waylandReady"] as? Bool) ?? false
+                    let vmWaylandReady = (json["vmWaylandReady"] as? Bool)
+                        ?? (vmObj?["waylandReady"] as? Bool)
+                        ?? false
                     if spaceUninitialized {
                         needsOnboarding = true
                     } else if !vmWaylandReady,

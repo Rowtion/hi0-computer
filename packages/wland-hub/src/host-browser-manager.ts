@@ -66,6 +66,7 @@ export const HOST_BROWSER_FRAME_HEADER_BYTES = 10;
  */
 export const DEFAULT_HOST_BROWSER_IDLE_MS = 0;
 export const DEFAULT_HOST_BROWSER_SCREENCAST_QUALITY = 82;
+const SCREENCAST_RESTART_DEBOUNCE_MS = 100;
 
 export interface NormalizedUserAgentOverride {
   userAgent: string;
@@ -1087,7 +1088,15 @@ export class HostBrowserManager {
   private readonly diagnostics = new HostBrowserDiagnosticsStore();
   private screencastSessionId: string | null = null;
   private screencastTargetId: string | null = null;
-  private screencastSyncQueue: Promise<void> = Promise.resolve();
+  private screencastSyncInFlight: Promise<void> | null = null;
+  private screencastSyncPending = false;
+  private screencastForceRestartPending = false;
+  private screencastRestartDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private inputSendGate: Promise<void> = Promise.resolve();
+  private readonly inputRecoveryInFlight = new Map<
+    string,
+    Promise<{ targetId: string; sessionId: string }>
+  >();
   private lastScreencastSelfHealAt = 0;
   private deferredAckTimer: ReturnType<typeof setTimeout> | null = null;
   private deferredAck: { ackId: number; sessionId: string; startedAt: number } | null = null;
@@ -1851,6 +1860,10 @@ export class HostBrowserManager {
   private cleanupDisconnectedState(): void {
     this.clearIdleTimer();
     this.clearDeferredScreencastAck();
+    this.clearScreencastRestartTimer();
+    this.screencastSyncPending = false;
+    this.screencastForceRestartPending = false;
+    this.inputRecoveryInFlight.clear();
     this.normalizedUaOverride = null;
     this.ws = null;
     this.screencastSessionId = null;
@@ -2071,6 +2084,7 @@ export class HostBrowserManager {
   async stop(graceMs?: number): Promise<void> {
     this.clearIdleTimer();
     this.clearDeferredScreencastAck();
+    this.clearScreencastRestartTimer();
     if (this.stopPromise) return this.stopPromise;
     this.stopPromise = (async () => {
       const ws = this.ws;
@@ -2856,6 +2870,7 @@ export class HostBrowserManager {
       this.activeTabId = tid;
     }
     const sessionId = await this.waitForTargetSession(tid, timeoutMs);
+    await this.syncTabViewportIfStale(tid, sessionId, timeoutMs);
     return { targetId: tid, sessionId };
   }
 
@@ -3369,23 +3384,7 @@ export class HostBrowserManager {
     await this.sendRaw('Target.activateTarget', { targetId }).catch(() => undefined);
     const sid = await this.waitForTargetSession(targetId).catch(() => null);
     if (sid) {
-      const targetVpSig = this.currentViewportSig();
-      if (this.tabViewportSig.get(targetId) !== targetVpSig) {
-        await this.sendRaw(
-          'Emulation.setDeviceMetricsOverride',
-          {
-            width: this.viewport.width,
-            height: this.viewport.height,
-            deviceScaleFactor: this.viewport.dpr,
-            mobile: false,
-          },
-          sid,
-        )
-          .then(() => {
-            this.tabViewportSig.set(targetId, targetVpSig);
-          })
-          .catch(() => undefined);
-      }
+      await this.syncTabViewportIfStale(targetId, sid);
       await this.sendRaw('Page.bringToFront', {}, sid).catch(() => undefined);
     }
 
@@ -3447,6 +3446,10 @@ export class HostBrowserManager {
       this.activeTabId = nextId;
       if (nextId) {
         await this.sendRaw('Target.activateTarget', { targetId: nextId }).catch(() => undefined);
+        const nextSid = this.targetToSession.get(nextId);
+        if (nextSid) {
+          await this.syncTabViewportIfStale(nextId, nextSid);
+        }
       }
       if (this.frameSubscribers.size > 0) {
         await this.syncScreencast();
@@ -3669,6 +3672,32 @@ export class HostBrowserManager {
     };
   }
 
+  private async syncTabViewportIfStale(
+    targetId: string,
+    sessionId: string,
+    timeoutMs?: number,
+  ): Promise<void> {
+    const targetVpSig = this.currentViewportSig();
+    if (this.tabViewportSig.get(targetId) === targetVpSig) {
+      return;
+    }
+    await this.sendRaw(
+      'Emulation.setDeviceMetricsOverride',
+      {
+        width: this.viewport.width,
+        height: this.viewport.height,
+        deviceScaleFactor: this.viewport.dpr,
+        mobile: false,
+      },
+      sessionId,
+      timeoutMs,
+    )
+      .then(() => {
+        this.tabViewportSig.set(targetId, targetVpSig);
+      })
+      .catch(() => undefined);
+  }
+
   async resizeViewport(width: number, height: number, dpr?: number): Promise<HostBrowserViewport> {
     const nextW = clampViewportDimension(width, 100, 4096, this.viewport.width);
     const nextH = clampViewportDimension(height, 100, 4096, this.viewport.height);
@@ -3689,38 +3718,20 @@ export class HostBrowserManager {
         deviceScaleFactor: this.viewport.dpr,
         mobile: false,
       };
-      // Apply active tab first for immediate visual responsiveness
-      if (this.activeTabId) {
-        const activeSid = this.targetToSession.get(this.activeTabId);
+      // Apply only to the active tab immediately; background tabs lazily sync on activateTab or captureScreenshot.
+      const activeTid = this.activeTabId;
+      if (activeTid) {
+        const activeSid = this.targetToSession.get(activeTid);
         if (activeSid) {
           await this.sendRaw('Emulation.setDeviceMetricsOverride', metricsParams, activeSid)
             .then(() => {
-              if (this.activeTabId) {
-                this.tabViewportSig.set(this.activeTabId, targetVpSig);
-              }
+              this.tabViewportSig.set(activeTid, targetVpSig);
             })
             .catch(() => undefined);
         }
       }
-      // Keep all attached background tabs synchronized with the target viewport so tab switches
-      // and background screenshots render at exact dimensions without flicker
-      const bgUpdates: Array<Promise<unknown>> = [];
-      for (const [tid, sid] of this.targetToSession.entries()) {
-        if (tid === this.activeTabId) continue;
-        if (this.tabViewportSig.get(tid) === targetVpSig) continue;
-        bgUpdates.push(
-          this.sendRaw('Emulation.setDeviceMetricsOverride', metricsParams, sid)
-            .then(() => {
-              this.tabViewportSig.set(tid, targetVpSig);
-            })
-            .catch(() => undefined),
-        );
-      }
-      if (bgUpdates.length > 0) {
-        await Promise.allSettled(bgUpdates);
-      }
       if (changed && this.frameSubscribers.size > 0 && this.activeTabId) {
-        await this.syncScreencast(true);
+        this.scheduleScreencastRestart();
       }
     }
 
@@ -3792,6 +3803,7 @@ export class HostBrowserManager {
       await this.ensureStarted();
       this.touchActivity();
       const resolved = await this.resolveActiveOrTargetSession(targetId);
+      await this.syncTabViewportIfStale(resolved.targetId, resolved.sessionId);
       const params: Record<string, unknown> = { format };
       if (format === 'jpeg') {
         params.quality = Math.max(10, Math.min(100, Math.round(options?.quality ?? 94)));
@@ -3959,11 +3971,48 @@ export class HostBrowserManager {
     this.deferredAckTimer.unref?.();
   }
 
+  private clearScreencastRestartTimer(): void {
+    if (this.screencastRestartDebounceTimer) {
+      clearTimeout(this.screencastRestartDebounceTimer);
+      this.screencastRestartDebounceTimer = null;
+    }
+  }
+
+  private scheduleScreencastRestart(debounceMs = SCREENCAST_RESTART_DEBOUNCE_MS): void {
+    this.clearScreencastRestartTimer();
+    this.screencastRestartDebounceTimer = setTimeout(() => {
+      this.screencastRestartDebounceTimer = null;
+      if (this.isRunning() && this.frameSubscribers.size > 0 && this.activeTabId) {
+        void this.syncScreencast(true);
+      }
+    }, debounceMs);
+    this.screencastRestartDebounceTimer.unref?.();
+  }
+
   private syncScreencast(forceRestart = false): Promise<void> {
-    this.screencastSyncQueue = this.screencastSyncQueue
-      .then(() => this.doSyncScreencast(forceRestart))
-      .catch(() => undefined);
-    return this.screencastSyncQueue;
+    if (forceRestart) {
+      this.clearScreencastRestartTimer();
+      this.screencastForceRestartPending = true;
+    }
+    this.screencastSyncPending = true;
+    if (this.screencastSyncInFlight) {
+      return this.screencastSyncInFlight;
+    }
+    this.screencastSyncInFlight = (async () => {
+      while (this.screencastSyncPending) {
+        this.screencastSyncPending = false;
+        const restart = this.screencastForceRestartPending;
+        this.screencastForceRestartPending = false;
+        try {
+          await this.doSyncScreencast(restart);
+        } catch {
+          // Ignore transient screencast sync errors
+        }
+      }
+    })().finally(() => {
+      this.screencastSyncInFlight = null;
+    });
+    return this.screencastSyncInFlight;
   }
 
   private async doSyncScreencast(forceRestart: boolean): Promise<void> {
@@ -3971,6 +4020,7 @@ export class HostBrowserManager {
       this.frameSubscribers.size > 0 && this.isRunning() && this.activeTabId !== null;
 
     if (!shouldStream) {
+      this.clearScreencastRestartTimer();
       const oldSid = this.screencastSessionId;
       this.clearDeferredScreencastAck();
       this.screencastSessionId = null;
@@ -3991,6 +4041,7 @@ export class HostBrowserManager {
       return;
     }
 
+    this.clearScreencastRestartTimer();
     const oldSid = this.screencastSessionId;
     if (oldSid) {
       this.clearDeferredScreencastAck();
@@ -4004,24 +4055,7 @@ export class HostBrowserManager {
     this.screencastSessionId = desiredSid;
     this.screencastTargetId = desiredTargetId;
 
-    const targetVpSig = this.currentViewportSig();
-    if (this.tabViewportSig.get(desiredTargetId) !== targetVpSig) {
-      await this.sendRaw(
-        'Emulation.setDeviceMetricsOverride',
-        {
-          width: this.viewport.width,
-          height: this.viewport.height,
-          deviceScaleFactor: this.viewport.dpr,
-          mobile: false,
-        },
-        desiredSid,
-        3_000,
-      )
-        .then(() => {
-          this.tabViewportSig.set(desiredTargetId, targetVpSig);
-        })
-        .catch(() => undefined);
-    }
+    await this.syncTabViewportIfStale(desiredTargetId, desiredSid, 3_000);
 
     // Symmetric DPR-aware cap (4096px @ 1x, 5120px @ 2x, 6144px @ 3x) so narrow tall sidebars
     // never get downscaled/blurred by an artificial 2560px height ceiling.
@@ -4151,25 +4185,71 @@ export class HostBrowserManager {
     }
   }
 
+  private recoverInputSession(
+    failedTargetId: string,
+    failedSessionId: string,
+    requestedTargetId?: string,
+  ): Promise<{ targetId: string; sessionId: string }> {
+    const existing = this.inputRecoveryInFlight.get(failedTargetId);
+    if (existing) {
+      return existing;
+    }
+    const currentSid = this.targetToSession.get(failedTargetId);
+    if (currentSid && currentSid !== failedSessionId) {
+      return this.resolveActiveOrTargetSession(requestedTargetId);
+    }
+    const recovery = (async () => {
+      if (this.targetToSession.get(failedTargetId) === failedSessionId) {
+        this.targetToSession.delete(failedTargetId);
+      }
+      this.sessionToTarget.delete(failedSessionId);
+      this.sessionReady.delete(failedSessionId);
+      return await this.resolveActiveOrTargetSession(requestedTargetId);
+    })().finally(() => {
+      if (this.inputRecoveryInFlight.get(failedTargetId) === recovery) {
+        this.inputRecoveryInFlight.delete(failedTargetId);
+      }
+    });
+    this.inputRecoveryInFlight.set(failedTargetId, recovery);
+    return recovery;
+  }
+
   private async sendInputWithRecovery(
     method: 'Input.dispatchMouseEvent' | 'Input.dispatchKeyEvent',
     params: Record<string, unknown>,
     targetId?: string,
   ): Promise<void> {
-    const resolved = await this.resolveActiveOrTargetSession(targetId);
+    let resolved!: { targetId: string; sessionId: string };
+    let sendPromise!: Promise<unknown>;
+
+    // Serialize session resolution and send initiation (not CDP response) so pipelined
+    // inputs preserve strict FIFO wire order and pause while stale-session recovery runs.
+    const gate = this.inputSendGate.then(async () => {
+      while (true) {
+        const checkTid = targetId && targetId.trim() ? targetId.trim() : this.activeTabId;
+        const pendingRecovery = checkTid ? this.inputRecoveryInFlight.get(checkTid) : undefined;
+        if (!pendingRecovery) break;
+        await pendingRecovery.catch(() => undefined);
+      }
+      resolved = await this.resolveActiveOrTargetSession(targetId);
+      sendPromise = this.sendRaw(method, params, resolved.sessionId);
+      sendPromise.catch(() => undefined);
+    });
+    this.inputSendGate = gate.catch(() => undefined);
+    await gate;
+
     try {
-      await this.sendRaw(method, params, resolved.sessionId);
+      await sendPromise;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (!/session.*not found|target closed|not attached/i.test(msg)) {
         throw err;
       }
-      if (this.targetToSession.get(resolved.targetId) === resolved.sessionId) {
-        this.targetToSession.delete(resolved.targetId);
-      }
-      this.sessionToTarget.delete(resolved.sessionId);
-      this.sessionReady.delete(resolved.sessionId);
-      const retried = await this.resolveActiveOrTargetSession(targetId);
+      const retried = await this.recoverInputSession(
+        resolved.targetId,
+        resolved.sessionId,
+        targetId,
+      );
       await this.sendRaw(method, params, retried.sessionId);
     }
   }
