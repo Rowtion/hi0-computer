@@ -178,6 +178,19 @@ export interface ManagedToolTrace {
   screenshots?: ManagedToolScreenshot[];
 }
 
+export interface ManagedTurnUsage {
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  reasoningTokens?: number;
+}
+
+export interface ManagedSessionBudget {
+  maxSteps?: number | null;
+  maxSpendUsd?: number | null;
+}
+
 export interface ManagedMessage {
   id: string;
   sessionId: string;
@@ -188,9 +201,12 @@ export interface ManagedMessage {
   sidecar?: boolean;
   queryId?: string;
   toolTraces?: ManagedToolTrace[];
+  usage?: ManagedTurnUsage;
+  estimatedCostUsd?: number | null;
   createdAt: number;
   stopReason?: string;
 }
+
 
 export interface ManagedSessionSummary {
   id: string;
@@ -201,6 +217,10 @@ export interface ManagedSessionSummary {
   model: string;
   lastMessagePreview?: string;
   pendingQuestion?: ManagedQuestionRequest | null;
+  usage?: ManagedTurnUsage;
+  estimatedCostUsd?: number | null;
+  stepCount?: number;
+  budget?: ManagedSessionBudget;
   createdAt: number;
   updatedAt: number;
 }
@@ -275,6 +295,8 @@ export type ManagedSessionEvent =
       stopReason?: string;
       message?: ManagedMessage;
       status?: ManagedSessionStatus;
+      usage?: ManagedTurnUsage;
+      estimatedCostUsd?: number | null;
     })
   | (ManagedSessionEventBase & {
       type: 'turn.failed';
@@ -282,6 +304,8 @@ export type ManagedSessionEvent =
       error: string;
       code?: string;
       cancelled?: boolean;
+      usage?: ManagedTurnUsage;
+      estimatedCostUsd?: number | null;
     })
   | (ManagedSessionEventBase & {
       type: 'turn.heartbeat';
@@ -322,6 +346,7 @@ export type ManagedSessionEventInput = ManagedSessionEvent extends infer E
     ? Omit<E, 'seq' | 'timestamp'> & { timestamp?: number }
     : never
   : never;
+
 
 export interface ManagedAgentStatusResponse {
   ok: true;
