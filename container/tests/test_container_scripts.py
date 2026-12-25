@@ -587,9 +587,13 @@ class TestContainerScriptsHardening(unittest.TestCase):
         self.assertIn("_wsl_ldconf_changed=1", gpu_block)
         self.assertIn("[ ! -s /etc/ld.so.cache ]", gpu_block)
         self.assertIn(
-            "[ /etc/ld.so.conf.d/hi0-wsl-gpu.conf -nt /etc/ld.so.cache ]", gpu_block
+            '[ -n "$(find /etc/ld.so.conf.d/hi0-wsl-gpu.conf -prune -newer /etc/ld.so.cache 2>/dev/null)" ]',
+            gpu_block,
         )
-        self.assertIn("[ /usr/lib/wsl/lib -nt /etc/ld.so.cache ]", gpu_block)
+        self.assertIn(
+            '[ -n "$(find /usr/lib/wsl/lib -prune -newer /etc/ld.so.cache 2>/dev/null)" ]',
+            gpu_block,
+        )
 
         # Live behavioral test of the guarded ldconfig snippet
         ld_start = gpu_block.index("if [ -d /usr/lib/wsl/lib ]; then")

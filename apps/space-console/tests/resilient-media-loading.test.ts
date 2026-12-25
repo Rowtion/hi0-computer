@@ -54,9 +54,10 @@ test('OutputThumbnail renders loading placeholder for valid src and OutputFileIc
   assert.doesNotMatch(errorHtml, /<img/);
 });
 
-test('OutputThumbnail is wired into Activity, Dock peek cards, SpatialTaskWindowCard, and ManagedSessionDetailView', () => {
+test('OutputThumbnail is wired into Activity, OutputsGalleryView, Dock peek cards, SpatialTaskWindowCard, and ManagedSessionDetailView', () => {
   const targets = [
     'src/native-apps/Hi0ActivityApp.tsx',
+    'src/native-apps/OutputsGalleryView.tsx',
     'src/components/DockOutputsStack.tsx',
     'src/components/SpatialTaskWindowCard.tsx',
     'src/managed-agent/ManagedSessionDetailView.tsx',
@@ -65,6 +66,15 @@ test('OutputThumbnail is wired into Activity, Dock peek cards, SpatialTaskWindow
     const src = readFileSync(resolve(consoleRoot, rel), 'utf8');
     assert.match(src, /OutputThumbnail/, `${rel} must use shared OutputThumbnail`);
   }
+  const gallerySrc = readFileSync(
+    resolve(consoleRoot, 'src/native-apps/OutputsGalleryView.tsx'),
+    'utf8',
+  );
+  assert.doesNotMatch(
+    gallerySrc,
+    /failedThumbs/,
+    'OutputsGalleryView must not latch failedThumbs by path',
+  );
 });
 
 test('ModalSuspenseFallback enforces 150ms reveal delay and renders accessible role="status" for modal and inline variants', async () => {
@@ -109,10 +119,33 @@ test('ModalSuspenseFallback enforces 150ms reveal delay and renders accessible r
   assert.match(inlineHtml, /role="status"/);
   assert.match(inlineHtml, /hi0-suspense-fallback--inline/);
 
-  // Verify App.tsx and NativeAppManager.tsx use ModalSuspenseFallback instead of fallback={null}
+  // Verify App.tsx, WlandStage.tsx, Hi0BrowserWindow.tsx, and NativeAppManager.tsx use ModalSuspenseFallback instead of fallback={null}
   const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
+  assert.match(appSrc, /<Suspense fallback=\{<ModalSuspenseFallback \/>\}>[\s\S]*?<SpaceQuickLookOverlay/);
   assert.match(appSrc, /<Suspense fallback=\{<ModalSuspenseFallback \/>\}>[\s\S]*?<SettingsModal/);
   assert.match(appSrc, /<Suspense fallback=\{<ModalSuspenseFallback \/>\}>[\s\S]*?<Hi0Onboarding/);
+  assert.doesNotMatch(appSrc, /<Suspense fallback=\{null\}>/);
+
+  const wlandSrc = readFileSync(resolve(consoleRoot, 'src/WlandStage.tsx'), 'utf8');
+  assert.match(
+    wlandSrc,
+    /<Suspense fallback=\{<ModalSuspenseFallback variant="inline" \/>\}>[\s\S]*?<HostBrowserViewport/,
+  );
+  assert.match(
+    wlandSrc,
+    /<Suspense fallback=\{<ModalSuspenseFallback \/>\}>[\s\S]*?<Hi0BrowserWindow/,
+  );
+  assert.doesNotMatch(wlandSrc, /<Suspense fallback=\{null\}>/);
+
+  const browserWinSrc = readFileSync(
+    resolve(consoleRoot, 'src/components/Hi0BrowserWindow.tsx'),
+    'utf8',
+  );
+  assert.match(
+    browserWinSrc,
+    /<Suspense fallback=\{<ModalSuspenseFallback variant="inline" \/>\}>[\s\S]*?<LazySpatialTaskWindowCard/,
+  );
+  assert.doesNotMatch(browserWinSrc, /<Suspense fallback=\{null\}>/);
 
   const navSrc = readFileSync(resolve(consoleRoot, 'src/native-apps/NativeAppManager.tsx'), 'utf8');
   assert.match(navSrc, /<Suspense fallback=\{<ModalSuspenseFallback variant="inline" \/>\}>/);
