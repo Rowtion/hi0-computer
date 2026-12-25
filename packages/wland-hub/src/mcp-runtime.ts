@@ -127,6 +127,7 @@ export interface McpVmController {
   restart?(): Promise<VmStatus>;
   reset(): Promise<VmStatus>;
   cdpTargets?(cdpPort?: number): Promise<CdpTarget[]>;
+  isCdpTargetsKnownUnsupported?(): boolean;
   cdpCommand?<T = unknown>(
     method: string,
     params?: Record<string, unknown>,
@@ -683,6 +684,10 @@ export function createMcpRuntime(options: {
   const { arbiter, vm, shadow, hostBrowser } = options;
   const MAX_CDP_BATCH_SLICE = 32;
 
+  function canProbeVmCdpTargets(): boolean {
+    return Boolean(vm?.cdpTargets && !vm.isCdpTargetsKnownUnsupported?.());
+  }
+
   async function resolveUseHostBrowserForCdp(
     cdpPort?: number,
     targetId?: string,
@@ -690,13 +695,13 @@ export function createMcpRuntime(options: {
     if (cdpPort !== undefined) return false;
     if (!hostBrowser?.shouldRouteDefaultCdp()) return false;
     if (hostBrowser.isRunning()) {
-      if (targetId && vm?.cdpTargets) {
+      if (targetId && canProbeVmCdpTargets()) {
         if (hostBrowser.hasTrackedTarget?.(targetId)) {
           return true;
         }
         const hostTargets = await hostBrowser.cdpTargets().catch(() => []);
         if (!hostTargets.some((t) => t.targetId === targetId)) {
-          const vmTargets = await vm.cdpTargets().catch(() => []);
+          const vmTargets = await vm!.cdpTargets!().catch(() => []);
           if (vmTargets.some((t) => t.targetId === targetId)) {
             return false;
           }
@@ -704,8 +709,8 @@ export function createMcpRuntime(options: {
       }
       return true;
     }
-    if (vm?.cdpTargets) {
-      const vmTargets = await vm.cdpTargets().catch(() => []);
+    if (canProbeVmCdpTargets()) {
+      const vmTargets = await vm!.cdpTargets!().catch(() => []);
       if (vmTargets.length > 0) {
         return false;
       }
@@ -731,17 +736,21 @@ export function createMcpRuntime(options: {
 
   async function listCdpTargets(cdpPort?: number): Promise<CdpTarget[]> {
     if (cdpPort !== undefined) {
-      return vm?.cdpTargets ? vm.cdpTargets(cdpPort) : [];
+      return canProbeVmCdpTargets() ? vm!.cdpTargets!(cdpPort) : [];
     }
     if (hostBrowser?.shouldRouteDefaultCdp() && hostBrowser.isRunning()) {
-      const hostTargets = await hostBrowser.cdpTargets().catch(() => []);
-      if (!vm?.cdpTargets) return hostTargets;
-      const vmTargets = await vm.cdpTargets().catch(() => []);
+      if (!canProbeVmCdpTargets()) {
+        return hostBrowser.cdpTargets().catch(() => []);
+      }
+      const [hostTargets, vmTargets] = await Promise.all([
+        hostBrowser.cdpTargets().catch(() => []),
+        vm!.cdpTargets!().catch(() => []),
+      ]);
       if (vmTargets.length === 0) return hostTargets;
       const seen = new Set(hostTargets.map((t) => t.targetId));
       return [...hostTargets, ...vmTargets.filter((t) => !seen.has(t.targetId))];
     }
-    return vm?.cdpTargets ? vm.cdpTargets() : [];
+    return canProbeVmCdpTargets() ? vm!.cdpTargets!() : [];
   }
 
   const snapshotStore = createGuiSnapshotStore({
@@ -1243,7 +1252,7 @@ export function createMcpRuntime(options: {
     ctx: { app?: string; win?: { appId: string; title: string } },
   ): Promise<string | undefined> {
     if (explicitTargetId) return explicitTargetId;
-    if (!hostBrowser?.shouldRouteDefaultCdp() && !vm?.cdpTargets) return undefined;
+    if (!hostBrowser?.shouldRouteDefaultCdp() && !canProbeVmCdpTargets()) return undefined;
     const shouldResolve =
       Boolean(cdpRoute.isBrowserUrl) ||
       Boolean(cdpRoute.cdpPort) ||
@@ -1273,8 +1282,8 @@ export function createMcpRuntime(options: {
     if (hint?.windowId) {
       win = shadow.findWindow({ windowId: hint.windowId });
     }
-    if (!win && vm?.cdpTargets) {
-      const targets = await vm.cdpTargets(cdpPort).catch(() => []);
+    if (!win && canProbeVmCdpTargets()) {
+      const targets = await vm!.cdpTargets!(cdpPort).catch(() => []);
       const target = resolvedTargetId
         ? targets.find((t) => t.targetId === resolvedTargetId)
         : selectCdpTargetForApp(targets, {
@@ -2025,10 +2034,10 @@ export function createMcpRuntime(options: {
           }
         }
         const portTargetsMap = new Map<number, CdpTarget[]>();
-        if (activePorts.size > 0 && vm?.cdpTargets) {
+        if (activePorts.size > 0 && canProbeVmCdpTargets()) {
           await Promise.all(
             Array.from(activePorts).map(async (p) => {
-              const list = await vm.cdpTargets!(p).catch(() => []);
+              const list = await vm!.cdpTargets!(p).catch(() => []);
               portTargetsMap.set(p, list);
             }),
           );
