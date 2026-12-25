@@ -247,11 +247,11 @@ const DOM_IDENTITY_HELPERS_SNIPPET = `
 export const OBSERVE_EXPRESSION = `(snapId, maxNodes, rawQuery, includeTextSample = true) => {
   const limit = Math.max(1, Math.min(Number(maxNodes) || 60, 120));
   const queryNeedle = typeof rawQuery === 'string' ? rawQuery.trim().toLowerCase() : '';
+  const queryTokens = queryNeedle ? queryNeedle.split(/\\s+/).filter(Boolean) : [];
   const selector = 'a[href],button,input,textarea,select,option,[role="button"],[role="link"],[role="textbox"],[role="checkbox"],[role="radio"],[role="option"],[role="tab"],[role="menuitem"],[role="menubar"],[role="treeitem"],[role="row"],[role="listitem"],[role="combobox"],[role="switch"],[role="gridcell"],[role="status"],[role="alert"],[role="heading"],[role="dialog"],[aria-live],h1,h2,h3,canvas,svg';
 ${DOM_DEEP_TRAVERSAL_SNIPPET}
   const { entries, scopes } = deepQueryAllWithScopes(document, selector);
   if (queryNeedle) {
-    const queryTokens = queryNeedle.split(/\\s+/).filter(Boolean);
     const seenEls = new Set(entries.map((entry) => entry.el));
     let extraMatches = 0;
     for (const scope of scopes) {
@@ -289,6 +289,11 @@ ${DOM_IDENTITY_HELPERS_SNIPPET}
 
   const nodes = [];
   const chartRectIndexByKey = new Map();
+  const queryMatchesRedacted = queryNeedle
+    ? '[redacted]'.includes(queryNeedle) || queryNeedle.includes('redacted')
+    : false;
+  const sensitiveNameRe =
+    /(^|[\\s_\\-./:])(pass(word|wd|code|phrase)?|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|client[_-]?secret|cvv|cvc|otp|totp|pin)($|[\\s_\\-./:])/i;
   for (const entry of entries) {
     if (nodes.length >= limit) break;
     const el = entry.el;
@@ -296,6 +301,42 @@ ${DOM_IDENTITY_HELPERS_SNIPPET}
     const oy = entry.offsetY;
     const tag = el.tagName.toLowerCase();
     if (tag === 'option') continue;
+    let inputType;
+    let role;
+    if (queryNeedle) {
+      inputType = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : undefined;
+      role = resolveDomRole(el, tag, inputType);
+      const bypassPreFilter =
+        tag === 'canvas' ||
+        tag === 'svg' ||
+        queryMatchesRedacted ||
+        Boolean(el.getAttribute('aria-labelledby')) ||
+        ('labels' in el && Boolean(el.labels && el.labels.length > 0)) ||
+        (typeof el.closest === 'function' && Boolean(el.closest('label'))) ||
+        (typeof el.querySelector === 'function' && Boolean(el.querySelector('slot'))) ||
+        (Boolean(el.shadowRoot) &&
+          typeof el.shadowRoot.querySelector === 'function' &&
+          Boolean(el.shadowRoot.querySelector('slot')));
+      if (!bypassPreFilter) {
+        const quickHay = [
+          role,
+          el.getAttribute('aria-label'),
+          el.getAttribute('placeholder'),
+          el.getAttribute('title'),
+          el.getAttribute('alt'),
+          el.getAttribute('name'),
+          el.id,
+          tag === 'a' && typeof el.href === 'string' && el.href ? el.href : '',
+          tag === 'a' ? el.getAttribute('href') : '',
+          'value' in el && typeof el.value === 'string' ? el.value : '',
+          el.textContent,
+        ]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase();
+        if (!queryTokens.every((tok) => quickHay.includes(tok))) continue;
+      }
+    }
     const rawRect = el.getBoundingClientRect();
     let rect = {
       left: rawRect.left + ox,
@@ -315,7 +356,9 @@ ${DOM_IDENTITY_HELPERS_SNIPPET}
     const elWin = (el.ownerDocument && el.ownerDocument.defaultView) || window;
     const style = elWin.getComputedStyle(el);
     if (style.visibility === 'hidden' || style.display === 'none') continue;
-    const inputType = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : undefined;
+    if (inputType === undefined && tag === 'input') {
+      inputType = (el.getAttribute('type') || 'text').toLowerCase();
+    }
     if (tag === 'input' && (inputType === 'radio' || inputType === 'checkbox')) {
       const scope = resolveRootQueryScope(el);
       const lbl =
@@ -352,7 +395,9 @@ ${DOM_IDENTITY_HELPERS_SNIPPET}
     const existingChartIdx = chartKey ? chartRectIndexByKey.get(chartKey) : undefined;
     const nodeId = existingChartIdx !== undefined ? 'n' + (existingChartIdx + 1) : 'n' + (nodes.length + 1);
     snapMap[nodeId] = el;
-    const role = resolveDomRole(el, tag, inputType);
+    if (role === undefined) {
+      role = resolveDomRole(el, tag, inputType);
+    }
     const cx = Math.round(rect.left + rect.width / 2);
     const cy = Math.round(rect.top + rect.height / 2);
     const inViewport = cx >= 0 && cy >= 0 && cx <= vw && cy <= vh;
@@ -377,8 +422,6 @@ ${DOM_IDENTITY_HELPERS_SNIPPET}
     const dataSecret =
       el.hasAttribute('data-hi0-secret') ||
       (el.getAttribute('data-secret') || '').toLowerCase() === 'true';
-    const sensitiveNameRe =
-      /(^|[\\s_\\-./:])(pass(word|wd|code|phrase)?|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|client[_-]?secret|cvv|cvc|otp|totp|pin)($|[\\s_\\-./:])/i;
     const isEditableField =
       (tag === 'input' &&
         inputType !== 'button' &&

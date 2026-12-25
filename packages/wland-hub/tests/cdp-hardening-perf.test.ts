@@ -1176,6 +1176,12 @@ type FakeDomEl = {
   ownerDocument: FakeDomRoot;
   shadowRoot?: FakeDomRoot;
   contentDocument?: FakeDomRoot;
+  href?: string;
+  value?: string;
+  labels?: FakeDomEl[];
+  closest?: (sel: string) => FakeDomEl | null;
+  querySelector?: (sel: string) => FakeDomEl | null;
+  previousElementSibling?: FakeDomEl | null;
   getAttribute: (attr: string) => string | null;
   hasAttribute: (attr: string) => boolean;
   getBoundingClientRect: () => { left: number; top: number; right: number; bottom: number; width: number; height: number };
@@ -1193,7 +1199,7 @@ type FakeDomRoot = {
   starQueryCount: number;
   querySelector: (sel: string) => FakeDomEl | null;
   querySelectorAll: (sel: string) => FakeDomEl[];
-  getElementById: () => null;
+  getElementById: (id: string) => FakeDomEl | null;
 };
 
 function makeFakeEl(opts: {
@@ -1201,7 +1207,15 @@ function makeFakeEl(opts: {
   id?: string;
   textContent: string;
   innerText?: string;
+  attrs?: Record<string, string>;
+  href?: string;
+  value?: string;
+  labels?: FakeDomEl[];
+  closest?: (sel: string) => FakeDomEl | null;
+  querySelector?: (sel: string) => FakeDomEl | null;
+  previousElementSibling?: FakeDomEl | null;
   onInnerTextRead?: () => void;
+  onRectRead?: () => void;
   childrenCount?: number;
   rect?: { left: number; top: number; width: number; height: number };
   ownerDocument: FakeDomRoot;
@@ -1211,6 +1225,7 @@ function makeFakeEl(opts: {
 }): FakeDomEl {
   const rect = opts.rect ?? { left: 10, top: 20, width: 100, height: 30 };
   const innerTextVal = opts.innerText ?? opts.textContent;
+  const attrs = opts.attrs ?? {};
   const el: FakeDomEl = {
     tagName: opts.tagName.toUpperCase(),
     id: opts.id ?? '',
@@ -1219,16 +1234,25 @@ function makeFakeEl(opts: {
     ownerDocument: opts.ownerDocument,
     ...(opts.shadowRoot ? { shadowRoot: opts.shadowRoot } : {}),
     ...(opts.contentDocument ? { contentDocument: opts.contentDocument } : {}),
-    getAttribute: () => null,
-    hasAttribute: () => false,
-    getBoundingClientRect: () => ({
-      left: rect.left,
-      top: rect.top,
-      right: rect.left + rect.width,
-      bottom: rect.top + rect.height,
-      width: rect.width,
-      height: rect.height,
-    }),
+    ...(opts.href !== undefined ? { href: opts.href } : {}),
+    ...(opts.value !== undefined ? { value: opts.value } : {}),
+    ...(opts.labels !== undefined ? { labels: opts.labels } : {}),
+    ...(opts.closest !== undefined ? { closest: opts.closest } : {}),
+    ...(opts.querySelector !== undefined ? { querySelector: opts.querySelector } : {}),
+    ...(opts.previousElementSibling !== undefined ? { previousElementSibling: opts.previousElementSibling } : {}),
+    getAttribute: (attr: string) => (Object.prototype.hasOwnProperty.call(attrs, attr) ? attrs[attr] : null),
+    hasAttribute: (attr: string) => Object.prototype.hasOwnProperty.call(attrs, attr),
+    getBoundingClientRect: () => {
+      opts.onRectRead?.();
+      return {
+        left: rect.left,
+        top: rect.top,
+        right: rect.left + rect.width,
+        bottom: rect.top + rect.height,
+        width: rect.width,
+        height: rect.height,
+      };
+    },
     getRootNode: () => opts.rootNode ?? opts.ownerDocument,
     get innerText() {
       opts.onInnerTextRead?.();
@@ -1275,7 +1299,20 @@ function runObserveInProcess(
   snapId: string,
   maxNodes: number,
   rawQuery?: string,
-): { nodes: Array<{ tag: string; role: string; text: string; x: number; y: number }>; [k: string]: unknown } {
+): {
+  nodes: Array<{
+    tag: string;
+    role: string;
+    name?: string;
+    text: string;
+    value?: string;
+    href?: string;
+    redacted?: boolean;
+    x: number;
+    y: number;
+  }>;
+  [k: string]: unknown;
+} {
   const fn = new Function(
     'window',
     'document',
@@ -1295,7 +1332,19 @@ function runObserveInProcess(
     snapId: string,
     maxNodes: number,
     rawQuery?: string,
-  ) => { nodes: Array<{ tag: string; role: string; text: string; x: number; y: number }> };
+  ) => {
+    nodes: Array<{
+      tag: string;
+      role: string;
+      name?: string;
+      text: string;
+      value?: string;
+      href?: string;
+      redacted?: boolean;
+      x: number;
+      y: number;
+    }>;
+  };
   return fn(snapId, maxNodes, rawQuery);
 }
 
@@ -2009,6 +2058,328 @@ test('buildSensitiveRectsProbeExpression filters non-sensitive inputs before lay
     { x: 160, y: 258, width: 160, height: 44 },
   ]);
   assert.deepEqual(iframeStyleReads, ['otp-field']);
+});
+
+test('OBSERVE_EXPRESSION pre-filters non-matching interactive elements before layout, style, and innerText reads', () => {
+  let nonMatchingRectReads = 0;
+  let nonMatchingStyleReads = 0;
+  let nonMatchingInnerTextReads = 0;
+  let matchingRectReads = 0;
+  let matchingStyleReads = 0;
+  let matchingInnerTextReads = 0;
+
+  const matchingEls = new Set<FakeDomEl>();
+  const topDoc = makeFakeRoot({
+    styleFor: (el) => {
+      if (matchingEls.has(el)) {
+        matchingStyleReads += 1;
+      } else {
+        nonMatchingStyleReads += 1;
+      }
+      return { display: 'block', visibility: 'visible', opacity: '1' };
+    },
+  });
+
+  const nonMatchingBtn = makeFakeEl({
+    tagName: 'button',
+    textContent: 'Cancel Request',
+    onRectRead: () => {
+      nonMatchingRectReads += 1;
+    },
+    onInnerTextRead: () => {
+      nonMatchingInnerTextReads += 1;
+    },
+    ownerDocument: topDoc,
+  });
+  const nonMatchingLink = makeFakeEl({
+    tagName: 'a',
+    href: 'https://example.test/help',
+    textContent: 'Help Center',
+    onRectRead: () => {
+      nonMatchingRectReads += 1;
+    },
+    onInnerTextRead: () => {
+      nonMatchingInnerTextReads += 1;
+    },
+    ownerDocument: topDoc,
+  });
+  const nonMatchingInput = makeFakeEl({
+    tagName: 'input',
+    attrs: { type: 'text', placeholder: 'Search catalog', name: 'q' },
+    textContent: '',
+    onRectRead: () => {
+      nonMatchingRectReads += 1;
+    },
+    onInnerTextRead: () => {
+      nonMatchingInnerTextReads += 1;
+    },
+    ownerDocument: topDoc,
+  });
+  const nonMatchingHeading = makeFakeEl({
+    tagName: 'h2',
+    textContent: 'Product Overview',
+    onRectRead: () => {
+      nonMatchingRectReads += 1;
+    },
+    onInnerTextRead: () => {
+      nonMatchingInnerTextReads += 1;
+    },
+    ownerDocument: topDoc,
+  });
+  const matchingBtn = makeFakeEl({
+    tagName: 'button',
+    textContent: 'Submit Order',
+    rect: { left: 40, top: 80, width: 140, height: 36 },
+    onRectRead: () => {
+      matchingRectReads += 1;
+    },
+    onInnerTextRead: () => {
+      matchingInnerTextReads += 1;
+    },
+    ownerDocument: topDoc,
+  });
+  matchingEls.add(matchingBtn);
+
+  const interactive = [nonMatchingBtn, nonMatchingLink, nonMatchingInput, nonMatchingHeading, matchingBtn];
+  topDoc.querySelectorAll = (sel: string) => {
+    if (sel === '*') {
+      topDoc.starQueryCount += 1;
+      return interactive;
+    }
+    if (sel === 'p,span,div,li,td,th,label,h4,h5,h6') {
+      return [];
+    }
+    return interactive;
+  };
+
+  const fakeWindow: Record<string, unknown> = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    getComputedStyle: topDoc.defaultView!.getComputedStyle,
+  };
+
+  const res = runObserveInProcess(topDoc, fakeWindow, 'snap-pf-1', 60, 'Submit Order');
+  assert.equal(nonMatchingRectReads, 0);
+  assert.equal(nonMatchingStyleReads, 0);
+  assert.equal(nonMatchingInnerTextReads, 0);
+  assert.ok(matchingRectReads > 0);
+  assert.ok(matchingStyleReads > 0);
+  assert.ok(matchingInnerTextReads > 0);
+
+  assert.deepEqual(
+    res.nodes.map((n) => ({ tag: n.tag, role: n.role, name: n.name, text: n.text })),
+    [{ tag: 'button', role: 'button', name: 'Submit Order', text: 'Submit Order' }],
+  );
+  const refs = (fakeWindow.__hi0Refs as Record<string, Record<string, unknown>>)['snap-pf-1'];
+  assert.deepEqual(Object.keys(refs), ['n1']);
+  assert.equal(refs.n1, matchingBtn);
+});
+
+test('OBSERVE_EXPRESSION query pre-filter preserves parity for implicit roles, multi-word queries, indirect labels, canvas/svg, and [redacted]', () => {
+  const topDoc = makeFakeRoot({});
+  const byId = new Map<string, FakeDomEl>();
+  topDoc.getElementById = (id: string) => byId.get(id) ?? null;
+
+  // Implicit roles: link, heading, button (submit input)
+  const docLink = makeFakeEl({
+    tagName: 'a',
+    href: 'https://example.test/billing/invoices',
+    attrs: { href: 'https://example.test/billing/invoices' },
+    textContent: 'API Guide',
+    ownerDocument: topDoc,
+  });
+  const revHeading = makeFakeEl({
+    tagName: 'h2',
+    textContent: 'Quarterly Revenue',
+    ownerDocument: topDoc,
+  });
+  const submitInput = makeFakeEl({
+    tagName: 'input',
+    attrs: { type: 'submit' },
+    value: 'Save Draft',
+    textContent: '',
+    ownerDocument: topDoc,
+  });
+
+  // Multi-word across newlines and field boundaries
+  const multilineBtn = makeFakeEl({
+    tagName: 'button',
+    textContent: 'Deploy\n  Production',
+    innerText: 'Deploy\nProduction',
+    ownerDocument: topDoc,
+  });
+
+  // Indirect labels: aria-labelledby, <label for> (el.labels), wrapping <label> (el.closest('label'))
+  const labelledByRef = makeFakeEl({
+    tagName: 'span',
+    id: 'lbl-account',
+    textContent: 'Account Number',
+    ownerDocument: topDoc,
+  });
+  byId.set('lbl-account', labelledByRef);
+  const ariaLabelledInput = makeFakeEl({
+    tagName: 'input',
+    id: 'acc-input',
+    attrs: { type: 'text', 'aria-labelledby': 'lbl-account' },
+    textContent: '',
+    ownerDocument: topDoc,
+  });
+
+  const forLabelEl = makeFakeEl({
+    tagName: 'label',
+    textContent: 'Accept Terms',
+    ownerDocument: topDoc,
+  });
+  const forLabelCheckbox = makeFakeEl({
+    tagName: 'input',
+    id: 'terms-chk',
+    attrs: { type: 'checkbox' },
+    labels: [forLabelEl],
+    textContent: '',
+    ownerDocument: topDoc,
+  });
+
+  const wrapLabelEl = makeFakeEl({
+    tagName: 'label',
+    textContent: 'Remember Device',
+    ownerDocument: topDoc,
+  });
+  const wrapLabelCheckbox = makeFakeEl({
+    tagName: 'input',
+    attrs: { type: 'checkbox' },
+    closest: (sel: string) => (sel === 'label' ? wrapLabelEl : null),
+    textContent: '',
+    ownerDocument: topDoc,
+  });
+
+  // Canvas and SVG nodes named via container heading
+  const canvasHeading = makeFakeEl({
+    tagName: 'h3',
+    textContent: 'Revenue Trend',
+    ownerDocument: topDoc,
+  });
+  const canvasContainer = makeFakeEl({
+    tagName: 'div',
+    textContent: '',
+    querySelector: () => canvasHeading,
+    ownerDocument: topDoc,
+  });
+  const chartCanvas = makeFakeEl({
+    tagName: 'canvas',
+    textContent: '',
+    rect: { left: 20, top: 200, width: 240, height: 120 },
+    closest: (sel: string) => (sel.includes('chart') ? canvasContainer : null),
+    ownerDocument: topDoc,
+  });
+
+  const svgHeading = makeFakeEl({
+    tagName: 'h3',
+    textContent: 'Latency Breakdown',
+    ownerDocument: topDoc,
+  });
+  const svgContainer = makeFakeEl({
+    tagName: 'div',
+    textContent: '',
+    querySelector: () => svgHeading,
+    ownerDocument: topDoc,
+  });
+  const chartSvg = makeFakeEl({
+    tagName: 'svg',
+    textContent: '',
+    rect: { left: 300, top: 200, width: 240, height: 120 },
+    closest: (sel: string) => (sel.includes('chart') ? svgContainer : null),
+    ownerDocument: topDoc,
+  });
+
+  // Sensitive / password input for [redacted] queries
+  const passwordInput = makeFakeEl({
+    tagName: 'input',
+    attrs: { type: 'password', name: 'user_password', placeholder: 'Password' },
+    value: 'SuperSecret123',
+    textContent: '',
+    ownerDocument: topDoc,
+  });
+
+  const interactive = [
+    docLink,
+    revHeading,
+    submitInput,
+    multilineBtn,
+    ariaLabelledInput,
+    forLabelCheckbox,
+    wrapLabelCheckbox,
+    chartCanvas,
+    chartSvg,
+    passwordInput,
+  ];
+  topDoc.querySelectorAll = (sel: string) => {
+    if (sel === '*') {
+      topDoc.starQueryCount += 1;
+      return interactive;
+    }
+    if (sel === 'p,span,div,li,td,th,label,h4,h5,h6') {
+      return [];
+    }
+    return interactive;
+  };
+
+  const fakeWindow: Record<string, unknown> = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    getComputedStyle: topDoc.defaultView!.getComputedStyle,
+  };
+
+  // Implicit role queries
+  const linkRes = runObserveInProcess(topDoc, fakeWindow, 's-link', 60, 'link api guide');
+  assert.deepEqual(linkRes.nodes.map((n) => n.name), ['API Guide']);
+
+  const hrefBoundaryRes = runObserveInProcess(topDoc, fakeWindow, 's-href', 60, 'api guide https://example.test/billing');
+  assert.deepEqual(hrefBoundaryRes.nodes.map((n) => n.href), ['https://example.test/billing/invoices']);
+
+  const headingRes = runObserveInProcess(topDoc, fakeWindow, 's-h2', 60, 'heading quarterly');
+  assert.deepEqual(headingRes.nodes.map((n) => n.name), ['Quarterly Revenue']);
+
+  const buttonRes = runObserveInProcess(topDoc, fakeWindow, 's-btn', 60, 'button save draft');
+  assert.deepEqual(buttonRes.nodes.map((n) => n.name), ['Save Draft']);
+
+  // Multi-word across newlines and role+name boundary
+  const multiLineRes = runObserveInProcess(topDoc, fakeWindow, 's-ml', 60, 'button deploy production');
+  assert.deepEqual(multiLineRes.nodes.map((n) => n.name), ['Deploy Production']);
+
+  // Indirect labels
+  const labelledByRes = runObserveInProcess(topDoc, fakeWindow, 's-lb', 60, 'account number');
+  assert.deepEqual(labelledByRes.nodes.map((n) => n.name), ['Account Number']);
+
+  const forLabelRes = runObserveInProcess(topDoc, fakeWindow, 's-for', 60, 'checkbox accept terms');
+  assert.deepEqual(forLabelRes.nodes.map((n) => n.name), ['Accept Terms']);
+
+  const wrapLabelRes = runObserveInProcess(topDoc, fakeWindow, 's-wrap', 60, 'remember device');
+  assert.deepEqual(wrapLabelRes.nodes.map((n) => n.name), ['Remember Device']);
+
+  // Canvas & SVG
+  const canvasRes = runObserveInProcess(topDoc, fakeWindow, 's-canvas', 60, 'revenue trend canvas');
+  assert.deepEqual(canvasRes.nodes.map((n) => ({ tag: n.tag, role: n.role, name: n.name })), [
+    { tag: 'canvas', role: 'chart', name: 'Revenue Trend canvas' },
+  ]);
+
+  const svgRes = runObserveInProcess(topDoc, fakeWindow, 's-svg', 60, 'latency breakdown svg');
+  assert.deepEqual(svgRes.nodes.map((n) => ({ tag: n.tag, role: n.role, name: n.name })), [
+    { tag: 'svg', role: 'chart', name: 'Latency Breakdown svg' },
+  ]);
+
+  // [redacted] queries match sensitive field while raw secret does not
+  const redactedRes = runObserveInProcess(topDoc, fakeWindow, 's-red', 60, '[redacted]');
+  assert.deepEqual(redactedRes.nodes.map((n) => ({ tag: n.tag, value: n.value, redacted: n.redacted })), [
+    { tag: 'input', value: '[redacted]', redacted: true },
+  ]);
+
+  const multiWordRedactedRes = runObserveInProcess(topDoc, fakeWindow, 's-red2', 60, 'password [redacted]');
+  assert.deepEqual(multiWordRedactedRes.nodes.map((n) => ({ tag: n.tag, value: n.value, redacted: n.redacted })), [
+    { tag: 'input', value: '[redacted]', redacted: true },
+  ]);
+
+  const rawSecretRes = runObserveInProcess(topDoc, fakeWindow, 's-sec', 60, 'SuperSecret123');
+  assert.equal(rawSecretRes.nodes.length, 0);
 });
 
 test('all migrated CDP helper keys are deterministic, distinct, version on source changes, and preserve thin wrappers', () => {
