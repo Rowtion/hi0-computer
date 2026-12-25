@@ -2557,7 +2557,11 @@ export function createManagedLiveWebSocketController(
         bootstrapLocale === 'zh-Hans'
           ? '[BOOTSTRAP_WAKE] 你刚刚首次苏醒。请用 1–2 句自然温暖的中文向用户问好，顺口说一句「我正在准备我自己的独立电脑」，然后停顿倾听。绝不要提前给自己报名字。'
           : '[BOOTSTRAP_WAKE] You have just awakened for the first time. Greet the user warmly in 1–2 short, natural sentences, casually mention you are getting your own isolated computer ready in the background, and then pause to listen. Never announce a name for yourself yet.';
-      transport.notifySystemEvent(prompt);
+      if (transport.transportKind === 'webrtc') {
+        transport.queueWebRtcAnnouncePrompt(prompt);
+      } else {
+        transport.notifySystemEvent(prompt);
+      }
     };
 
     const flushPendingAssistantTranscripts = (): void => {
@@ -3326,10 +3330,6 @@ export function createManagedLiveWebSocketController(
       if (stageVisionTimer) {
         clearInterval(stageVisionTimer);
         stageVisionTimer = null;
-      }
-      if (bootstrapFallbackTimer) {
-        clearTimeout(bootstrapFallbackTimer);
-        bootstrapFallbackTimer = null;
       }
       void pushLiveStageVisionFrame(true);
       stageVisionTimer = setInterval(() => {

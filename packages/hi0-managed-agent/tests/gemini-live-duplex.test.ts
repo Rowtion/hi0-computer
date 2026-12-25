@@ -3841,4 +3841,67 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     assert.equal(transport.currentInteractionId, interactionBeforeLateResolve);
     await transport.detach();
   });
+
+  it('queueWebRtcAnnouncePrompt holds [BOOTSTRAP_WAKE] until interaction.connected and flushes after 2,800ms fallback if interaction.connected never arrives', async (t) => {
+    const transport = new GeminiLiveDuplexTransport({
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyFakeBootstrapWebRtcKey',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      }),
+    });
+    cleanups.push(() => transport.detach());
+
+    // Part 1: queued [BOOTSTRAP_WAKE] waits for interaction.connected and flushes immediately on arrival
+    const sentImmediate: Array<Record<string, unknown>> = [];
+    transport.attachWebRtcDataChannelBridge(
+      (payload) => {
+        sentImmediate.push(payload);
+        return true;
+      },
+      { emitReady: false },
+    );
+
+    const wakePrompt = '[BOOTSTRAP_WAKE] You have just awakened for the first time.';
+    assert.equal(transport.queueWebRtcAnnouncePrompt(wakePrompt), true);
+    assert.equal(
+      sentImmediate.length,
+      0,
+      '[BOOTSTRAP_WAKE] must be buffered before interaction.connected arrives',
+    );
+
+    transport.handleExternalUpstreamEvent({ event_type: 'interaction.connected' });
+    assert.equal(sentImmediate.length, 1);
+    assert.equal(sentImmediate[0]?.event_type, 'input');
+    const content = sentImmediate[0]?.content as Array<{ type?: string; text?: string }> | undefined;
+    assert.equal(content?.[0]?.text, wakePrompt);
+
+    // Part 2: if interaction.connected never arrives, bounded 2,800ms fallback flushes once
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    try {
+      const sentFallback: Array<Record<string, unknown>> = [];
+      transport.attachWebRtcDataChannelBridge(
+        (payload) => {
+          sentFallback.push(payload);
+          return true;
+        },
+        { emitReady: false },
+      );
+
+      assert.equal(transport.queueWebRtcAnnouncePrompt(wakePrompt), true);
+      t.mock.timers.tick(2_799);
+      assert.equal(sentFallback.length, 0, 'Must not flush before 2,800ms fallback elapses');
+
+      t.mock.timers.tick(1);
+      assert.equal(sentFallback.length, 1, 'Must flush queued prompt at 2,800ms bounded fallback');
+      assert.equal(sentFallback[0]?.event_type, 'input');
+
+      // Late interaction.connected must NOT duplicate the already-flushed prompt
+      transport.handleExternalUpstreamEvent({ event_type: 'interaction.connected' });
+      assert.equal(sentFallback.length, 1);
+    } finally {
+      t.mock.timers.reset();
+    }
+
+    await transport.detach();
+  });
 });
