@@ -757,8 +757,8 @@ export function createDurableManagedAgentBackend(
     ...(options.heartbeatIntervalMs !== undefined
       ? { heartbeatIntervalMs: options.heartbeatIntervalMs }
       : {}),
-    getLiveToolActivity: (sessionId, activeToolName) =>
-      factoryCtx.getLiveToolActivity?.(sessionId, activeToolName) ?? null,
+    getLiveToolActivity: (sessionId, activeToolName, activityOptions) =>
+      factoryCtx.getLiveToolActivity?.(sessionId, activeToolName, activityOptions) ?? null,
     getSessionBudgetState: (sessionId) => {
       const sess = store.getSession(sessionId);
       if (!sess) return null;
@@ -797,11 +797,13 @@ export function createDurableManagedAgentBackend(
     },
   });
 
-  const buildLiveSnapshotMetadata = (sessionId: string): ManagedLiveExecutionSnapshot => {
+  const buildLiveSnapshotMetadata = async (
+    sessionId: string,
+  ): Promise<ManagedLiveExecutionSnapshot> => {
     const sess = store.getSession(sessionId);
     const recentMessages = store.listMessages(sessionId).slice(-6);
     const isRunning = fxDriver.isSessionRunning(sessionId);
-    const activeTurn = fxDriver.getActiveTurnTelemetry(sessionId);
+    const activeTurn = await fxDriver.getActiveTurnTelemetry(sessionId);
     return {
       sessionId,
       ...(sess?.title ? { sessionTitle: sess.title } : {}),
@@ -824,7 +826,7 @@ export function createDurableManagedAgentBackend(
     sessionId: string,
     snapOpts?: { includeStageFrame?: boolean },
   ): Promise<ManagedLiveExecutionSnapshot> => {
-    const metadata = buildLiveSnapshotMetadata(sessionId);
+    const metadata = await buildLiveSnapshotMetadata(sessionId);
     if (snapOpts?.includeStageFrame === false) {
       return metadata;
     }
