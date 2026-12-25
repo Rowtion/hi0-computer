@@ -27,6 +27,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Lint PowerShell scripts (PSScriptAnalyzer)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Get-Module -ListAvailable -Name PSScriptAnalyzer | Where-Object { $_.Version -eq [version]'1.23.0' })) {
+            Install-Module -Name PSScriptAnalyzer -RequiredVersion 1.23.0 -Scope CurrentUser -Force -SkipPublisherCheck
+          }
+          Import-Module PSScriptAnalyzer -RequiredVersion 1.23.0
+          $results = @(
+            foreach ($script in @('scripts/build-win.ps1', 'scripts/e2e-win-smoke.ps1')) {
+              Invoke-ScriptAnalyzer -Path $script -Severity Error,Warning
+            }
+          )
+          if ($results.Count -gt 0) {
+            $results | Format-Table ScriptName, Line, Severity, RuleName, Message -AutoSize -Wrap
+            exit 1
+          }
+
       - uses: pnpm/action-setup@v4
 
       - uses: actions/setup-node@v4
