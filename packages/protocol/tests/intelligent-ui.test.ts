@@ -7,6 +7,7 @@ import {
   HI0_UI_ALLOWED_INTENTS,
   cleanStateKey,
   compileStreamingHi0Ui,
+  createStreamingHi0UiCompiler,
   evaluateHi0UiExpression,
   formatHi0UiNumber,
   isValidHi0UiActionUrl,
@@ -27,6 +28,7 @@ test('packages/protocol/src/intelligent-ui.ts has zero runtime imports and zero 
 test('@hi0/protocol/intelligent-ui subpath resolves and exports the shared compiler API', async () => {
   const subpath = await import('@hi0/protocol/intelligent-ui');
   assert.equal(subpath.compileStreamingHi0Ui, compileStreamingHi0Ui);
+  assert.equal(subpath.createStreamingHi0UiCompiler, createStreamingHi0UiCompiler);
   assert.equal(subpath.evaluateHi0UiExpression, evaluateHi0UiExpression);
   assert.equal(subpath.normalizeHi0UiDocument, normalizeHi0UiDocument);
   assert.equal(subpath.normalizeHi0UiNode, normalizeHi0UiNode);
@@ -170,4 +172,215 @@ test('formatHi0UiNumber, cleanStateKey, isValidHi0UiActionUrl, and normalizeHi0U
   });
   assert.equal(doc?.version, 1);
   assert.equal(doc?.root.type, 'text');
+});
+
+test('incremental stateful compiler and compileStreamingHi0Ui match single-pass repairPartialHi0UiJson across every split', () => {
+  const payload = JSON.stringify(
+    {
+      version: 1,
+      id: 'equiv-stream-1',
+      title: 'Escapes & Numbers "Quoted" \\u0041',
+      subtitle: 'Line1\nLine2\tTabbed',
+      badge: 'LIVE',
+      initialState: { count: 42, ratio: -12.5e2, active: true, paused: false, note: 'ok' },
+      root: {
+        type: 'stack',
+        gap: 'md',
+        children: [
+          {
+            type: 'metric',
+            label: 'Throughput',
+            value: 1234.56,
+            format: 'number',
+            tone: 'success',
+          },
+          {
+            type: 'text',
+            content: 'Unicode \\u2713 and literal \\\\u1234 plus quotes "hi"',
+          },
+          {
+            type: 'table',
+            columns: [
+              { key: 'svc', label: 'Service' },
+              { key: 'ok', label: 'Healthy' },
+            ],
+            rows: [
+              { svc: 'edge-1', ok: true },
+              { svc: 'edge-2', ok: false },
+            ],
+          },
+        ],
+      },
+    },
+    null,
+    2,
+  );
+
+  const session = createStreamingHi0UiCompiler();
+  for (let i = 1; i <= payload.length; i += 1) {
+    const prefix = payload.slice(0, i);
+    const fromSession = session.compile(prefix, { fenceClosed: false });
+    const fromGlobal = compileStreamingHi0Ui(prefix, { fenceClosed: false });
+
+    const repaired = repairPartialHi0UiJson(prefix);
+    const expectedDoc = repaired
+      ? normalizeHi0UiDocument(JSON.parse(repaired), { allowEmptyStreamingShell: true })
+      : null;
+
+    assert.equal(fromSession.ok, Boolean(expectedDoc), `session.ok mismatch at split ${i}`);
+    assert.equal(fromGlobal.ok, Boolean(expectedDoc), `global.ok mismatch at split ${i}`);
+    assert.deepEqual(fromSession.document, expectedDoc, `session.document mismatch at split ${i}`);
+    assert.deepEqual(fromGlobal.document, expectedDoc, `global.document mismatch at split ${i}`);
+  }
+
+  // Verify prefix divergence falls back cleanly to a fresh scan
+  const diverged = JSON.stringify({
+    version: 1,
+    id: 'diverged-card',
+    title: 'Fresh Payload',
+    root: { type: 'text', content: 'Replaced mid-stream' },
+  });
+  const divergedRes = session.compile(diverged.slice(0, diverged.length - 4), {
+    fenceClosed: false,
+  });
+  assert.equal(divergedRes.ok, true);
+  assert.equal(divergedRes.document?.id, 'diverged-card');
+
+  // Verify reset() clears state and allows compiling a new stream
+  session.reset();
+  const afterReset = session.compile(diverged, { fenceClosed: true });
+  assert.equal(afterReset.ok, true);
+  assert.equal(afterReset.streaming, false);
+  assert.equal(afterReset.document?.id, 'diverged-card');
+});
+
+test('incremental scanner handles mid-escape, incomplete \\uXXXX, partial keywords/numbers, and trailing commas across chunk boundaries', () => {
+  const cases: string[][] = [
+    // Dangling backslash across chunks
+    [
+      '{"id":"esc1","title":"Hello\\',
+      '{"id":"esc1","title":"Hello\\nWorld","root":{"type":"text","content":"ok"}}',
+    ],
+    // Incomplete \uXXXX with even vs odd backslashes across chunks
+    [
+      '{"id":"uni1","title":"Hi\\u12',
+      '{"id":"uni1","title":"Hi\\u1234","root":{"type":"text","content":"ok"}}',
+    ],
+    [
+      '{"id":"uni2","title":"Hi\\\\u12',
+      '{"id":"uni2","title":"Hi\\\\u1234","root":{"type":"text","content":"ok"}}',
+    ],
+    // Partial keywords and numbers across chunks
+    [
+      '{"id":"prim1","initialState":{"a":tr',
+      '{"id":"prim1","initialState":{"a":true,"b":fal',
+      '{"id":"prim1","initialState":{"a":true,"b":false,"c":12.',
+      '{"id":"prim1","initialState":{"a":true,"b":false,"c":12.5e+',
+      '{"id":"prim1","initialState":{"a":true,"b":false,"c":12.5e+2},"root":{"type":"text","content":"done"}}',
+    ],
+    // Mid-key and trailing comma rollbacks across chunks
+    [
+      '{"id":"roll1","title":"T","root":{"type":"stack","children":[{"type":"text","content":"A"},',
+      '{"id":"roll1","title":"T","root":{"type":"stack","children":[{"type":"text","content":"A"},{"typ',
+      '{"id":"roll1","title":"T","root":{"type":"stack","children":[{"type":"text","content":"A"},{"type":"text","content":"B"}]}}',
+    ],
+  ];
+
+  for (const chunks of cases) {
+    const compiler = createStreamingHi0UiCompiler();
+    for (const chunk of chunks) {
+      const res = compiler.compile(chunk, { fenceClosed: false });
+      const repaired = repairPartialHi0UiJson(chunk);
+      const expected = repaired
+        ? normalizeHi0UiDocument(JSON.parse(repaired), { allowEmptyStreamingShell: true })
+        : null;
+      assert.equal(res.ok, Boolean(expected));
+      assert.deepEqual(res.document, expected);
+    }
+  }
+});
+
+test('compileStreamingHi0Ui strips fences at most once per call and triggers zero JSON.parse exceptions on unclosed nested braces', () => {
+  const payload = JSON.stringify({
+    version: 1,
+    id: 'fast-wrapper-test',
+    title: 'Nested Braces',
+    root: {
+      type: 'stack',
+      children: [
+        { type: 'metric', label: 'A', value: 1 },
+        { type: 'metric', label: 'B', value: 2 },
+        { type: 'text', content: 'Final item' },
+      ],
+    },
+  });
+
+  // Collect partial prefixes that specifically end with a nested `}` (not the root `}`)
+  const nestedBracePrefixes: string[] = [];
+  for (let i = 1; i < payload.length - 1; i += 1) {
+    if (payload[i - 1] === '}') {
+      nestedBracePrefixes.push(payload.slice(0, i));
+    }
+  }
+  assert.ok(nestedBracePrefixes.length >= 2, 'Expected multiple nested `}` truncation points');
+
+  const origTrimStart = String.prototype.trimStart;
+  const origParse = JSON.parse;
+  let trimStartCalls = 0;
+  let parseThrows = 0;
+
+  String.prototype.trimStart = function (...args: Parameters<typeof String.prototype.trimStart>) {
+    trimStartCalls += 1;
+    return origTrimStart.apply(this, args);
+  };
+  JSON.parse = function (...args: Parameters<typeof JSON.parse>) {
+    try {
+      return origParse.apply(JSON, args);
+    } catch (err) {
+      parseThrows += 1;
+      throw err;
+    }
+  };
+
+  try {
+    // 1. Unfenced partial chunks ending in nested `}` -> at most 1 trimStart per call, 0 JSON.parse throws
+    for (const prefix of nestedBracePrefixes) {
+      trimStartCalls = 0;
+      const res = compileStreamingHi0Ui(prefix, { fenceClosed: false });
+      assert.equal(res.ok, true);
+      assert.equal(res.streaming, true);
+      assert.ok(
+        trimStartCalls <= 1,
+        `Expected stripFenceWrapper (trimStart) <= 1 per unfenced call, got ${trimStartCalls}`,
+      );
+    }
+    assert.equal(parseThrows, 0, 'Unclosed chunks ending in nested `}` must trigger zero JSON.parse throws');
+
+    // 2. Fenced partial chunk -> stripFenceWrapper runs once (no double call inside repair)
+    const fenced = `\`\`\`hi0-ui\n${nestedBracePrefixes[0]}`;
+    trimStartCalls = 0;
+    const fencedRes = compileStreamingHi0Ui(fenced, { fenceClosed: false });
+    assert.equal(fencedRes.ok, true);
+    assert.equal(parseThrows, 0);
+    // Opening fence strip calls trimStart once on raw and once on post-newline inner text (still 1 stripFenceWrapper call, vs 4 if called twice)
+    assert.ok(
+      trimStartCalls <= 2,
+      `Expected single stripFenceWrapper execution (<=2 trimStart calls with opening fence), got ${trimStartCalls}`,
+    );
+
+    // 3. Omitted fenceClosed on partial chunk ending in nested `}` -> 0 JSON.parse throws
+    const omittedFenceRes = compileStreamingHi0Ui(nestedBracePrefixes[1] ?? nestedBracePrefixes[0]!);
+    assert.equal(omittedFenceRes.ok, true);
+    assert.equal(omittedFenceRes.streaming, true);
+    assert.equal(parseThrows, 0);
+
+    // 4. Omitted fenceClosed on complete balanced root payload -> fast path succeeds with streaming: false
+    const completeOmittedRes = compileStreamingHi0Ui(payload);
+    assert.equal(completeOmittedRes.ok, true);
+    assert.equal(completeOmittedRes.streaming, false);
+    assert.equal(parseThrows, 0);
+  } finally {
+    String.prototype.trimStart = origTrimStart;
+    JSON.parse = origParse;
+  }
 });

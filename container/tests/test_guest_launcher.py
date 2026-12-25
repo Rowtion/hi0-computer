@@ -59,6 +59,7 @@ class GuestLauncherTests(unittest.TestCase):
         ]
         for p in self.patches:
             p.start()
+        guest_launcher.invalidate_app_discovery_caches()
 
     def tearDown(self) -> None:
         for p in reversed(self.patches):
@@ -4001,6 +4002,300 @@ print(json.dumps({{
             if proc.poll() is None:
                 proc.kill()
                 proc.wait(timeout=2.0)
+
+    def test_launch_app_returns_asynchronously_without_synchronous_sleep(self) -> None:
+        import time
+
+        sleep_cmd = [sys.executable, "-c", "import time; time.sleep(5)"]
+        builtin_entry = {
+            "id": "fast-builtin",
+            "title": "Fast Builtin",
+            "kind": "builtin",
+            "preinstalled": True,
+            "installed": True,
+            "cmd": sleep_cmd,
+        }
+        user_entry = {
+            "id": "fast-user-app",
+            "title": "Fast User App",
+            "kind": "user",
+            "preinstalled": False,
+            "installed": True,
+            "cmd": sleep_cmd,
+        }
+        by_id = {"fast-builtin": builtin_entry, "fast-user-app": user_entry}
+        procs_to_clean: list[guest_launcher.subprocess.Popen] = []
+
+        with (
+            mock.patch.object(
+                guest_launcher,
+                "_resolve_all_apps",
+                return_value=([builtin_entry, user_entry], by_id),
+            ),
+            mock.patch.object(guest_launcher, "is_entry_installed", return_value=True),
+            mock.patch.object(
+                guest_launcher,
+                "build_app_cmd",
+                side_effect=lambda _app_id, _args=None, entry=None: list(sleep_cmd),
+            ),
+            mock.patch.object(
+                guest_launcher, "_gui_env", return_value=os.environ.copy()
+            ),
+            mock.patch.object(guest_launcher, "_apply_gpu_env"),
+            mock.patch.object(guest_launcher, "ensure_workspace_subdirs"),
+        ):
+            try:
+                for app_id in ("fast-builtin", "fast-user-app"):
+                    t0 = time.monotonic()
+                    res = guest_launcher.launch_app(app_id)
+                    elapsed_ms = (time.monotonic() - t0) * 1000.0
+                    self.assertTrue(res["ok"], f"{app_id} failed: {res}")
+                    self.assertEqual(res["app"], app_id)
+                    self.assertFalse(res["alreadyRunning"])
+                    self.assertLess(
+                        elapsed_ms,
+                        100.0,
+                        f"Expected async launch for {app_id} without 150ms/850ms sleep, took {elapsed_ms:.1f}ms",
+                    )
+                    with guest_launcher.PROC_LOCK:
+                        proc = guest_launcher.PROCESSES.get(app_id)
+                    if proc is not None:
+                        procs_to_clean.append(proc)
+            finally:
+                with guest_launcher.PROC_LOCK:
+                    guest_launcher.PROCESSES.pop("fast-builtin", None)
+                    guest_launcher.PROCESSES.pop("fast-user-app", None)
+                for proc in procs_to_clean:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=2.0)
+
+    def test_launch_app_async_watcher_records_x11_incompatible_crash(self) -> None:
+        import time
+
+        x11_cmd = [
+            sys.executable,
+            "-c",
+            "import sys; sys.stderr.write('QXcbConnection: Could not connect to display\\n'); sys.exit(1)",
+        ]
+        x11_entry = {
+            "id": "async-x11-crash",
+            "title": "Async X11 App",
+            "kind": "user",
+            "preinstalled": False,
+            "installed": True,
+            "cmd": x11_cmd,
+        }
+        by_id = {"async-x11-crash": x11_entry}
+
+        with (
+            mock.patch.object(
+                guest_launcher, "_resolve_all_apps", return_value=([x11_entry], by_id)
+            ),
+            mock.patch.object(guest_launcher, "is_entry_installed", return_value=True),
+            mock.patch.object(
+                guest_launcher, "build_app_cmd", return_value=list(x11_cmd)
+            ),
+            mock.patch.object(
+                guest_launcher, "_gui_env", return_value=os.environ.copy()
+            ),
+            mock.patch.object(guest_launcher, "_apply_gpu_env"),
+            mock.patch.object(guest_launcher, "ensure_workspace_subdirs"),
+        ):
+            t0 = time.monotonic()
+            res = guest_launcher.launch_app("async-x11-crash")
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["app"], "async-x11-crash")
+            self.assertLess(elapsed_ms, 100.0)
+
+            # Background _watch_startup_crash thread should record WAYLAND_INCOMPATIBLE quickly
+            deadline = time.monotonic() + 3.0
+            issues: list[dict] = []
+            while time.monotonic() < deadline:
+                issues = guest_launcher.get_recent_launch_issues("async-x11-crash")
+                if issues:
+                    break
+                time.sleep(0.02)
+            self.assertEqual(len(issues), 1)
+            self.assertEqual(issues[0]["code"], "WAYLAND_INCOMPATIBLE")
+            self.assertIn("Async X11 App", issues[0]["error"])
+            with guest_launcher.PROC_LOCK:
+                self.assertNotIn("async-x11-crash", guest_launcher.PROCESSES)
+
+    def test_binary_availability_ttl_cache_and_invalidation(self) -> None:
+        now = [100.0]
+        which_results = iter(["/usr/bin/demo-bin", None, "/usr/bin/demo-bin"])
+
+        with (
+            mock.patch.object(
+                guest_launcher.time, "monotonic", side_effect=lambda: now[0]
+            ),
+            mock.patch.object(
+                guest_launcher.shutil,
+                "which",
+                side_effect=lambda *args, **kwargs: next(which_results),
+            ) as which_mock,
+        ):
+            self.assertTrue(guest_launcher._is_binary_available("demo-bin"))
+            self.assertEqual(which_mock.call_count, 1)
+
+            # Warm hit within TTL reuses cached result
+            now[0] += guest_launcher.BINARY_AVAILABILITY_CACHE_TTL_SEC / 2.0
+            self.assertTrue(guest_launcher._is_binary_available("demo-bin"))
+            self.assertEqual(which_mock.call_count, 1)
+
+            # Past TTL re-probes shutil.which
+            now[0] += guest_launcher.BINARY_AVAILABILITY_CACHE_TTL_SEC
+            self.assertFalse(guest_launcher._is_binary_available("demo-bin"))
+            self.assertEqual(which_mock.call_count, 2)
+
+            # Explicit invalidation forces immediate re-probe within TTL
+            guest_launcher.invalidate_app_discovery_caches()
+            self.assertTrue(guest_launcher._is_binary_available("demo-bin"))
+            self.assertEqual(which_mock.call_count, 3)
+
+    def test_discover_desktop_apps_cache_reuse_isolation_invalidation_and_ttl(
+        self,
+    ) -> None:
+        py_bin = sys.executable
+        first_desktop = os.path.join(self.desktop_sys, "alpha.desktop")
+        second_desktop = os.path.join(self.desktop_user, "beta.desktop")
+        with open(first_desktop, "w", encoding="utf-8") as f:
+            f.write(
+                f"[Desktop Entry]\n"
+                f"Type=Application\n"
+                f"Name=Alpha App\n"
+                f"Exec={py_bin} --alpha\n"
+                f"Categories=Utility;\n"
+                f"StartupWMClass=alpha-wm\n"
+            )
+
+        now = [200.0]
+        with (
+            mock.patch.object(
+                guest_launcher.time, "monotonic", side_effect=lambda: now[0]
+            ),
+            mock.patch.object(
+                guest_launcher,
+                "parse_desktop_file",
+                wraps=guest_launcher.parse_desktop_file,
+            ) as parse_mock,
+        ):
+            apps1 = guest_launcher.discover_desktop_apps()
+            self.assertEqual([a["id"] for a in apps1], ["alpha"])
+            self.assertEqual(parse_mock.call_count, 1)
+
+            # Mutating returned dicts/lists must not corrupt cached entries
+            apps1[0]["title"] = "MUTATED"
+            apps1[0]["execCmd"].append("--mutated")
+            apps1[0]["wmAppIds"].append("mutated-wm")
+
+            # Warm hit reuses cache without re-parsing and returns fresh copies
+            now[0] += 1.0
+            apps2 = guest_launcher.discover_desktop_apps()
+            self.assertEqual(parse_mock.call_count, 1)
+            self.assertEqual(apps2[0]["title"], "Alpha App")
+            self.assertEqual(apps2[0]["execCmd"], [py_bin, "--alpha"])
+            self.assertEqual(apps2[0]["wmAppIds"], ["alpha-wm"])
+
+            # exclude_ids and exclude_bins still filter on cache hits
+            self.assertEqual(
+                guest_launcher.discover_desktop_apps(exclude_ids={"alpha"}), []
+            )
+            self.assertEqual(parse_mock.call_count, 1)
+
+            # Adding a new .desktop file invalidates cache immediately
+            with open(second_desktop, "w", encoding="utf-8") as f:
+                f.write(
+                    f"[Desktop Entry]\n"
+                    f"Type=Application\n"
+                    f"Name=Beta App\n"
+                    f"Exec={py_bin} --beta\n"
+                    f"Categories=Development;\n"
+                )
+            st = os.stat(self.desktop_user)
+            os.utime(self.desktop_user, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+            apps3 = guest_launcher.discover_desktop_apps()
+            self.assertEqual({a["id"] for a in apps3}, {"alpha", "beta"})
+            self.assertEqual(parse_mock.call_count, 3)
+
+            # Removing a .desktop file invalidates cache immediately
+            os.remove(second_desktop)
+            st = os.stat(self.desktop_user)
+            os.utime(self.desktop_user, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000))
+            apps4 = guest_launcher.discover_desktop_apps()
+            self.assertEqual([a["id"] for a in apps4], ["alpha"])
+            self.assertEqual(parse_mock.call_count, 4)
+
+            # TTL expiry forces a re-parse even when directory signature is unchanged
+            now[0] += guest_launcher.DESKTOP_APPS_CACHE_TTL_SEC + 0.1
+            apps5 = guest_launcher.discover_desktop_apps()
+            self.assertEqual([a["id"] for a in apps5], ["alpha"])
+            self.assertEqual(parse_mock.call_count, 5)
+
+    def test_uninstall_app_invalidates_discovery_and_binary_caches(self) -> None:
+        import hi0_app
+
+        user_root = os.path.join(self.tmp.name, "hi0-user-apps-cache")
+        script = os.path.join(self.tmp.name, "cached_demo.py")
+        with open(script, "w", encoding="utf-8") as f:
+            f.write("#!/usr/bin/env python3\nprint('cached-demo')\n")
+        reg = hi0_app.register_native_app(
+            name="Cached Demo", exec_spec=script, root=user_root
+        )
+        self.assertTrue(reg["ok"], reg)
+        wrapper_name = os.path.basename(reg["wrapper"])
+        user_apps_desktop_dir = os.path.join(user_root, "applications")
+
+        with (
+            mock.patch.object(guest_launcher, "USER_APPS_DIR", user_root),
+            mock.patch.object(
+                guest_launcher,
+                "DESKTOP_APP_DIRS",
+                [self.desktop_sys, user_apps_desktop_dir],
+            ),
+        ):
+            before = guest_launcher.status_payload()
+            self.assertIn("cached-demo", {a["id"] for a in before["apps"]})
+            self.assertTrue(guest_launcher._is_binary_available(wrapper_name))
+
+            rm = guest_launcher.uninstall_app("cached-demo")
+            self.assertTrue(rm["ok"], rm)
+            self.assertNotIn("cached-demo", {a["id"] for a in rm["apps"]})
+            # Binary cache must also be cleared immediately so removed wrapper is not stale True
+            self.assertFalse(guest_launcher._is_binary_available(wrapper_name))
+
+    def test_status_payload_skips_orphan_proc_scan_while_reaping_tracked_procs(
+        self,
+    ) -> None:
+        exited_proc = mock.MagicMock()
+        exited_proc.poll.return_value = 0
+        running_proc = mock.MagicMock()
+        running_proc.poll.return_value = None
+        retired_exited = mock.MagicMock()
+        retired_exited.poll.return_value = 0
+        retired_running = mock.MagicMock()
+        retired_running.poll.return_value = None
+
+        guest_launcher.PROCESSES["exited-app"] = exited_proc
+        guest_launcher.PROCESSES["running-app"] = running_proc
+        guest_launcher.RETIRED_PROCS.extend([retired_exited, retired_running])
+
+        with mock.patch.object(
+            guest_launcher, "_reap_confirmed_orphan_zombies"
+        ) as orphan_mock:
+            payload = guest_launcher.status_payload()
+            self.assertTrue(payload["ok"])
+            orphan_mock.assert_not_called()
+            # Tracked PROCESSES and RETIRED_PROCS are still reaped immediately
+            self.assertNotIn("exited-app", guest_launcher.PROCESSES)
+            self.assertIn("running-app", guest_launcher.PROCESSES)
+            self.assertEqual(guest_launcher.RETIRED_PROCS, [retired_running])
+
+            # Default reap_retired_procs() (used by background reaper thread) still scans orphans
+            guest_launcher.reap_retired_procs()
+            orphan_mock.assert_called_once()
 
 
 if __name__ == "__main__":
