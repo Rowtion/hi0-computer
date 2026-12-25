@@ -151,11 +151,17 @@ test('Hi0Onboarding orders the 6 Tier-1 clients strictly and pre-checks unconnec
     'cursor',
     'claude-code',
     'gemini-cli',
+    'windsurf',
+    'vscode',
+    'opencode',
   ]);
   assert.equal(BUILTIN_AGENT_META.cursor.name, 'Cursor');
   assert.equal(BUILTIN_AGENT_META['gemini-cli'].name, 'Gemini CLI');
   assert.equal(BUILTIN_AGENT_META['gemini-cli'].openTipKey, 'onboarding.agents.openTip.terminal');
   assert.equal(BUILTIN_AGENT_META['gemini-cli'].connectHintKey, 'onboarding.agents.connectHint.terminal');
+  assert.equal(BUILTIN_AGENT_META.windsurf.name, 'Windsurf');
+  assert.equal(BUILTIN_AGENT_META.vscode.name, 'VS Code');
+  assert.equal(BUILTIN_AGENT_META.opencode.name, 'OpenCode');
 
   const makeClient = (
     id: string,
@@ -176,6 +182,8 @@ test('Hi0Onboarding orders the 6 Tier-1 clients strictly and pre-checks unconnec
 
   const rawSample = [
     makeClient('windsurf', true, false),
+    makeClient('vscode', true, false),
+    makeClient('opencode', true, false),
     makeClient('kiro', true, false),
     makeClient('gemini-cli', true, false),
     makeClient('claude-code', true, false),
@@ -189,7 +197,16 @@ test('Hi0Onboarding orders the 6 Tier-1 clients strictly and pre-checks unconnec
   const ordered = selectOnboardingClients(sample);
   assert.deepEqual(
     ordered.map((c) => c.id),
-    ['antigravity', 'codex', 'claude-desktop', 'claude-code', 'gemini-cli'],
+    [
+      'antigravity',
+      'codex',
+      'claude-desktop',
+      'claude-code',
+      'gemini-cli',
+      'windsurf',
+      'vscode',
+      'opencode',
+    ],
   );
 
   // When only Gemini CLI is detected, onboarding exposes it in the connection checklist
@@ -203,7 +220,7 @@ test('Hi0Onboarding orders the 6 Tier-1 clients strictly and pre-checks unconnec
 
   // Non-Tier-1 clients are filtered out cleanly
   assert.deepEqual(
-    selectOnboardingClients(filterTier1Clients([makeClient('windsurf', true, false), makeClient('kiro', true, false)])),
+    selectOnboardingClients(filterTier1Clients([makeClient('kiro', true, false), makeClient('goose', true, false)])),
     [],
   );
 

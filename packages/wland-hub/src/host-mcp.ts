@@ -20,6 +20,9 @@ export const HOST_MCP_CLIENT_IDS = [
   'cursor',
   'claude-code',
   'gemini-cli',
+  'windsurf',
+  'vscode',
+  'opencode',
 ] as const;
 
 export type HostMcpClientId = (typeof HOST_MCP_CLIENT_IDS)[number];
@@ -50,6 +53,7 @@ export interface HostMcpClientStatus {
 
 export interface HostMcpManagerOptions {
   homeDir?: string;
+  platform?: NodeJS.Platform;
   hubUrl: string;
   stdioCommand: string;
   stdioScriptPath: string;
@@ -83,10 +87,14 @@ function winCliPaths(home: string, bin: string): string[] {
   ];
 }
 
-function winProgramPaths(home: string, relPaths: readonly string[]): string[] {
+function winProgramPaths(
+  home: string,
+  relPaths: readonly string[],
+  platform: NodeJS.Platform = process.platform,
+): string[] {
   const localAppData = getLocalAppDataDir(home);
   const programFiles =
-    process.platform === 'win32' ? process.env.ProgramFiles || 'C:\\Program Files' : '';
+    platform === 'win32' ? process.env.ProgramFiles || 'C:\\Program Files' : '';
   const out: string[] = [];
   for (const rel of relPaths) {
     const parts = rel.split(/[\\/]+/);
@@ -97,6 +105,11 @@ function winProgramPaths(home: string, relPaths: readonly string[]): string[] {
     }
   }
   return out;
+}
+
+function getXdgConfigDir(home: string): string {
+  const isDefaultHome = home === homedir();
+  return (isDefaultHome && process.env.XDG_CONFIG_HOME) || join(home, '.config');
 }
 
 function parseTomlTableHeaderSegments(rawHeader: string): string[] {
@@ -469,7 +482,12 @@ function inspectJsonMcpServerAt(
           Array.isArray(entry.args) && typeof entry.args[0] === 'string' && entry.args[0].trim()
             ? entry.args[0].trim()
             : undefined;
-        const url = typeof entry.url === 'string' && entry.url.trim() ? entry.url.trim() : undefined;
+        const url =
+          typeof entry.url === 'string' && entry.url.trim()
+            ? entry.url.trim()
+            : typeof entry.serverUrl === 'string' && entry.serverUrl.trim()
+              ? entry.serverUrl.trim()
+              : undefined;
         const hasUrl = Boolean(url);
         const envObj =
           entry.env && typeof entry.env === 'object' && !Array.isArray(entry.env)
@@ -617,11 +635,15 @@ interface HostMcpClientDef {
   jsonKeyPath?: readonly string[];
   altJsonKeyPaths?: readonly (readonly string[])[];
   openApps: readonly string[];
-  winExecutables?: (home: string) => readonly string[];
+  winExecutables?: (home: string, platform?: NodeJS.Platform) => readonly string[];
   winStorePackagePrefixes?: readonly string[];
-  resolveConfigPath: (home: string, checkExists: (p: string) => boolean) => string;
-  resolveAllConfigPaths?: (home: string) => readonly string[];
-  detectPaths: (home: string) => readonly string[];
+  resolveConfigPath: (
+    home: string,
+    checkExists: (p: string) => boolean,
+    platform?: NodeJS.Platform,
+  ) => string;
+  resolveAllConfigPaths?: (home: string, platform?: NodeJS.Platform) => readonly string[];
+  detectPaths: (home: string, platform?: NodeJS.Platform) => readonly string[];
   buildJsonEntry?: (ctx: BuildEntryContext) => Record<string, unknown>;
   buildManualCommand: (ctx: BuildEntryContext) => string;
 }
@@ -731,12 +753,12 @@ const CLIENT_DEFS: readonly HostMcpClientDef[] = [
     openApps: ['Claude'],
     winExecutables: (home) =>
       winProgramPaths(home, ['AnthropicClaude\\claude.exe', 'Claude\\Claude.exe']),
-    resolveConfigPath: (home) =>
-      join(getAppSupportDir(home), 'Claude', 'claude_desktop_config.json'),
-    detectPaths: (home) => [
-      join(getAppSupportDir(home), 'Claude'),
+    resolveConfigPath: (home, _checkExists, platform) =>
+      join(getAppSupportDir(home, platform), 'Claude', 'claude_desktop_config.json'),
+    detectPaths: (home, platform) => [
+      join(getAppSupportDir(home, platform), 'Claude'),
       '/Applications/Claude.app',
-      ...winProgramPaths(home, ['AnthropicClaude\\claude.exe', 'Claude\\Claude.exe']),
+      ...winProgramPaths(home, ['AnthropicClaude\\claude.exe', 'Claude\\Claude.exe'], platform),
     ],
     buildJsonEntry: (ctx) => stdioEntry(ctx),
     buildManualCommand: (ctx) =>
@@ -811,6 +833,130 @@ const CLIENT_DEFS: readonly HostMcpClientDef[] = [
     buildManualCommand: (ctx) =>
       `gemini mcp add --scope user -e HI0_HUB_URL="${ctx.hubUrl}" -e HI0_USER="${ctx.userId}" -e HI0_TOKEN="${ctx.token ?? '<YOUR_HI0_TOKEN>'}" ${SERVER_KEY} "${ctx.stdioCommand}" "${ctx.stdioScriptPath}"`,
   },
+  {
+    id: 'windsurf',
+    name: 'Windsurf',
+    transport: 'http',
+    format: 'json',
+    jsonKeyPath: ['mcpServers'],
+    openApps: ['Windsurf'],
+    winExecutables: (home, platform) =>
+      winProgramPaths(home, ['Windsurf\\Windsurf.exe'], platform),
+    resolveConfigPath: (home) => join(home, '.codeium', 'windsurf', 'mcp_config.json'),
+    detectPaths: (home, platform) => [
+      join(home, '.codeium', 'windsurf'),
+      join(home, '.codeium', 'windsurf', 'mcp_config.json'),
+      '/Applications/Windsurf.app',
+      '/usr/bin/windsurf',
+      '/usr/local/bin/windsurf',
+      join(home, '.local', 'bin', 'windsurf'),
+      ...winProgramPaths(home, ['Windsurf\\Windsurf.exe'], platform),
+      ...winCliPaths(home, 'windsurf'),
+    ],
+    buildJsonEntry: ({ endpoint, token }) =>
+      withHttpBearerHeader({ serverUrl: endpoint }, token),
+    buildManualCommand: ({ endpoint, token }) =>
+      JSON.stringify(
+        {
+          mcpServers: {
+            [SERVER_KEY]: withHttpBearerHeader(
+              { serverUrl: endpoint },
+              token ?? '<YOUR_HI0_TOKEN>',
+            ),
+          },
+        },
+        null,
+        2,
+      ),
+  },
+  {
+    id: 'vscode',
+    name: 'VS Code',
+    transport: 'http',
+    format: 'json',
+    jsonKeyPath: ['servers'],
+    openApps: ['Visual Studio Code'],
+    winExecutables: (home, platform) =>
+      winProgramPaths(home, ['Microsoft VS Code\\Code.exe'], platform),
+    resolveConfigPath: (home, _checkExists, platform) =>
+      join(getAppSupportDir(home, platform), 'Code', 'User', 'mcp.json'),
+    detectPaths: (home, platform) => [
+      join(getAppSupportDir(home, platform), 'Code', 'User', 'mcp.json'),
+      join(getAppSupportDir(home, platform), 'Code'),
+      '/Applications/Visual Studio Code.app',
+      '/usr/bin/code',
+      '/usr/local/bin/code',
+      '/snap/bin/code',
+      join(home, '.vscode'),
+      ...winProgramPaths(home, ['Microsoft VS Code\\Code.exe'], platform),
+      ...winCliPaths(home, 'code'),
+    ],
+    buildJsonEntry: ({ endpoint, token }) =>
+      withHttpBearerHeader({ type: 'http', url: endpoint }, token),
+    buildManualCommand: ({ endpoint, token }) =>
+      JSON.stringify(
+        {
+          servers: {
+            [SERVER_KEY]: withHttpBearerHeader(
+              { type: 'http', url: endpoint },
+              token ?? '<YOUR_HI0_TOKEN>',
+            ),
+          },
+        },
+        null,
+        2,
+      ),
+  },
+  {
+    id: 'opencode',
+    name: 'OpenCode',
+    transport: 'http',
+    format: 'json',
+    jsonKeyPath: ['mcp'],
+    openApps: ['OpenCode', 'iTerm', 'Terminal'],
+    winExecutables: (home, platform) =>
+      winProgramPaths(home, ['OpenCode\\OpenCode.exe'], platform),
+    resolveConfigPath: (home, checkExists, platform) => {
+      const primary = join(getXdgConfigDir(home), 'opencode', 'opencode.json');
+      if (checkExists(primary)) return primary;
+      const appSupport = join(getAppSupportDir(home, platform), 'opencode', 'opencode.json');
+      if (appSupport !== primary && checkExists(appSupport)) return appSupport;
+      return primary;
+    },
+    resolveAllConfigPaths: (home, platform) => [
+      join(getXdgConfigDir(home), 'opencode', 'opencode.json'),
+      join(getAppSupportDir(home, platform), 'opencode', 'opencode.json'),
+    ],
+    detectPaths: (home, platform) => [
+      join(getXdgConfigDir(home), 'opencode'),
+      join(getXdgConfigDir(home), 'opencode', 'opencode.json'),
+      join(getAppSupportDir(home, platform), 'opencode'),
+      '/Applications/OpenCode.app',
+      '/opt/homebrew/bin/opencode',
+      '/usr/local/bin/opencode',
+      '/usr/bin/opencode',
+      join(home, '.local', 'bin', 'opencode'),
+      join(home, '.opencode', 'bin', 'opencode'),
+      join(home, '.npm-global', 'bin', 'opencode'),
+      ...winProgramPaths(home, ['OpenCode\\OpenCode.exe'], platform),
+      ...winCliPaths(home, 'opencode'),
+    ],
+    buildJsonEntry: ({ endpoint, token }) =>
+      withHttpBearerHeader({ type: 'remote', url: endpoint, enabled: true }, token),
+    buildManualCommand: ({ endpoint, token }) =>
+      JSON.stringify(
+        {
+          mcp: {
+            [SERVER_KEY]: withHttpBearerHeader(
+              { type: 'remote', url: endpoint, enabled: true },
+              token ?? '<YOUR_HI0_TOKEN>',
+            ),
+          },
+        },
+        null,
+        2,
+      ),
+  },
 ];
 
 const CLIENT_DEF_MAP = new Map<HostMcpClientId, HostMcpClientDef>(
@@ -862,6 +1008,7 @@ export function findWinStorePackageFamilyName(
 
 export class HostMcpRegistry {
   private readonly home: string;
+  private readonly platform: NodeJS.Platform;
   private readonly hubUrl: string;
   private readonly stdioCommand: string;
   private readonly stdioScriptPath: string;
@@ -871,6 +1018,7 @@ export class HostMcpRegistry {
 
   constructor(options: HostMcpManagerOptions) {
     this.home = options.homeDir ?? homedir();
+    this.platform = options.platform ?? process.platform;
     this.hubUrl = options.hubUrl.replace(/\/+$/, '');
     this.stdioCommand = options.stdioCommand;
     this.stdioScriptPath = options.stdioScriptPath;
@@ -904,13 +1052,15 @@ export class HostMcpRegistry {
   }
 
   private configPathFor(id: HostMcpClientId): string {
-    return this.defFor(id).resolveConfigPath(this.home, this.checkExists);
+    return this.defFor(id).resolveConfigPath(this.home, this.checkExists, this.platform);
   }
 
   private allConfigPathsFor(id: HostMcpClientId): string[] {
     const def = this.defFor(id);
     const primary = this.configPathFor(id);
-    const extras = def.resolveAllConfigPaths ? def.resolveAllConfigPaths(this.home) : [];
+    const extras = def.resolveAllConfigPaths
+      ? def.resolveAllConfigPaths(this.home, this.platform)
+      : [];
     const seen = new Set<string>();
     const out: string[] = [];
     for (const p of [primary, ...extras]) {
@@ -926,7 +1076,7 @@ export class HostMcpRegistry {
     const cfg = this.configPathFor(id);
     if (this.checkExists(cfg)) return true;
     const def = this.defFor(id);
-    if (def.detectPaths(this.home).some((p) => this.checkExists(p))) return true;
+    if (def.detectPaths(this.home, this.platform).some((p) => this.checkExists(p))) return true;
     if (def.winStorePackagePrefixes && def.winStorePackagePrefixes.length > 0) {
       return Boolean(
         findWinStorePackageFamilyName(this.home, def.winStorePackagePrefixes, this.checkExists),

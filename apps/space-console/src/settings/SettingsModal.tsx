@@ -210,6 +210,7 @@ export interface SettingsModalProps {
   vmResources?: RuntimeResourcesInfo | null;
   vmGpu?: RuntimeGpuInfo | null;
   onAgentChanged?: () => void;
+  onOpenConnectApps?: () => void;
   onOpenOnboarding?: (step: OnboardingSetupStep) => void;
   onReplayVoiceBootstrap?: () => void;
   onOpenSpaceFinder?: () => void;
@@ -238,6 +239,7 @@ export function SettingsModal({
   workspaceDir = '',
   egressMode = 'all',
   onAgentChanged,
+  onOpenConnectApps,
   onOpenOnboarding,
   onReplayVoiceBootstrap,
   onOpenSpaceFinder,
@@ -533,6 +535,14 @@ export function SettingsModal({
                       <ExternalAgentAccessRow
                         active={open && !isDetailRoute}
                         onChanged={onAgentChanged}
+                        onOpenConnectApps={
+                          onOpenConnectApps
+                            ? () => {
+                                onOpenChange(false);
+                                onOpenConnectApps();
+                              }
+                            : undefined
+                        }
                       />
 
                       <div className="hi0-macset__row" data-setting-row="language">

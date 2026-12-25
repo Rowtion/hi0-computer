@@ -4698,6 +4698,7 @@ export function App() {
               void refreshMcpClients();
               void managedAgent.refreshStatus();
             }}
+            onOpenConnectApps={openDynamicIslandConnect}
             onOpenOnboarding={openOnboardingSetup}
             onReplayVoiceBootstrap={handleReplayVoiceBootstrap}
             onOpenSpaceFinder={() => void handleOpenSpaceFinder()}
