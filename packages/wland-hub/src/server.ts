@@ -27,6 +27,7 @@ import { AppIconStore, isValidAppIconId } from './app-icons.js';
 import { MacAppUpdater } from './app-updater.js';
 import { AppleContainerInstaller } from './apple-container-installer.js';
 import { describeControlContext, InputArbiter } from './arbiter.js';
+import { AudioMux } from './audio-mux.js';
 import { CodeModeDispatcher } from './code-mode-bridge.js';
 import { CODE_MODE_MCP_TOOL_DEFINITIONS } from './code-mode-mcp.js';
 import type { CftInstallerLike } from './cft-installer.js';
@@ -391,6 +392,7 @@ export interface HubServerOptions {
   hostHomeDir?: string;
   usersStorePath?: string;
   upstreamDisplayWsUrl?: string;
+  upstreamAudioWsUrl?: string;
   initialControlState?: ControlState;
   initialControlLocked?: boolean;
   initialControllerClientId?: string;
@@ -687,9 +689,12 @@ export async function createHubServer(options: HubServerOptions = {}) {
       : Number.isFinite(envExternalAgentIdleYieldMs) && envExternalAgentIdleYieldMs > 0
         ? envExternalAgentIdleYieldMs
         : undefined;
-  // Ephemeral test servers (port: 0) must never default to the live container's 18080 display socket
+  // Ephemeral test servers (port: 0) must never default to the live container's 18080/18082 sockets
   const upstreamDisplayWsUrl =
     options.upstreamDisplayWsUrl ?? (port === 0 ? 'ws://127.0.0.1:1/ws' : 'ws://127.0.0.1:18080/ws');
+  const upstreamAudioWsUrl =
+    options.upstreamAudioWsUrl ??
+    (port === 0 ? 'ws://127.0.0.1:1/ws' : 'ws://127.0.0.1:18082/ws');
   const staticDir = options.staticDir ? resolve(options.staticDir) : null;
   const consoleBuildId = (() => {
     if (!staticDir) return null;
@@ -4403,11 +4408,15 @@ export async function createHubServer(options: HubServerOptions = {}) {
 
   const controlWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
   const displayWss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 * 1024 });
+  const audioWss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
   const activityWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
   const hostBrowserWss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
 
+  const audioMux = new AudioMux({ upstreamWsUrl: upstreamAudioWsUrl });
+
   attachServerErrorGuard(controlWss, { subsystem: 'hub-server', operation: 'wss.control' });
   attachServerErrorGuard(displayWss, { subsystem: 'hub-server', operation: 'wss.display' });
+  attachServerErrorGuard(audioWss, { subsystem: 'hub-server', operation: 'wss.audio' });
   attachServerErrorGuard(activityWss, { subsystem: 'hub-server', operation: 'wss.activity' });
   attachServerErrorGuard(hostBrowserWss, { subsystem: 'hub-server', operation: 'wss.host-browser' });
 
@@ -4744,6 +4753,13 @@ export async function createHubServer(options: HubServerOptions = {}) {
       });
       return;
     }
+    if (url.pathname === '/ws/audio') {
+      console.log(`[hi0-hub] WS upgrade /ws/audio origin=${String(req.headers.origin)}`);
+      audioWss.handleUpgrade(req, socket, head, (ws) => {
+        audioMux.attachViewer(ws);
+      });
+      return;
+    }
     if (url.pathname === '/ws/activity') {
       if (wsAuth.kind !== 'session') {
         socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
@@ -4790,8 +4806,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
     mcpRuntime.close();
     await devPortProxy.close().catch(() => undefined);
     displayMux.close();
+    audioMux.close();
     controlWss.close();
     displayWss.close();
+    audioWss.close();
     activityWss.close();
     hostBrowserWss.close();
     throw err;
@@ -4996,6 +5014,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
             },
             { name: 'controlWss.close', run: () => { controlWss.close(); } },
             { name: 'displayWss.close', run: () => { displayWss.close(); } },
+            { name: 'audioMux.close', run: () => { audioMux.close(); } },
+            { name: 'audioWss.close', run: () => { audioWss.close(); } },
             { name: 'activityWss.close', run: () => { activityWss.close(); } },
             { name: 'hostBrowserWss.close', run: () => { hostBrowserWss.close(); } },
             {

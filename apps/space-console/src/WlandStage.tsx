@@ -15,6 +15,7 @@ import wasmUrl from 'wland/wland.wasm?url';
 import type { ControlState } from '@hi0/protocol';
 import type { LiveActivityHighlight } from './types/activity';
 import { AgentPointerOverlay } from './components/AgentPointerOverlay';
+import { StageAudioControl } from './components/StageAudioControl';
 import { SurfaceErrorBoundary } from './components/SurfaceErrorBoundary';
 import { renderFirstPartyTitlebarIconSvg } from './AppIcon';
 import {
@@ -64,6 +65,10 @@ import {
   type HostBrowserActiveSurface,
   type HostBrowserContextRequest,
 } from './components/host-browser-helpers';
+import {
+  DesktopAudioPlayer,
+  type DesktopAudioState,
+} from './lib/desktop-audio-player';
 import { lazyWithReload } from './lib/lazy-with-reload';
 
 const Hi0BrowserWindow = lazyWithReload(() =>
@@ -158,6 +163,8 @@ export interface WlandStageProps {
   spatialTaskWindow?: SpatialTaskWindowData | null;
   /** Callback invoked after OS files are dropped and uploaded to /workspace/input. */
   onFilesUploaded?: (result: SpaceUploadBatchResult) => void;
+  /** True while Spirit Orb Gemini Live voice capture is active (ducks guest desktop audio). */
+  spiritOrbVoiceActive?: boolean;
 }
 
 interface AgentWindowGeometry {
@@ -1057,10 +1064,73 @@ export const WlandStage = memo(function WlandStage({
   highlightedSourceUrl = null,
   spatialTaskWindow = null,
   onFilesUploaded,
+  spiritOrbVoiceActive = false,
 }: WlandStageProps) {
   const { t, locale } = useI18n();
   const [fileDropActive, setFileDropActive] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<SpaceUploadProgress | null>(null);
+  const desktopAudioRef = useRef<DesktopAudioPlayer | null>(null);
+  const [desktopAudioState, setDesktopAudioState] = useState<DesktopAudioState>(() => ({
+    volume: 0.85,
+    muted: false,
+    connected: false,
+    unlocked: false,
+    ducked: false,
+    decoderMode: 'unavailable',
+  }));
+
+  useEffect(() => {
+    const player = new DesktopAudioPlayer({
+      onStateChange: (next) => {
+        setDesktopAudioState(next);
+      },
+    });
+    desktopAudioRef.current = player;
+    setDesktopAudioState(player.getState());
+    return () => {
+      desktopAudioRef.current = null;
+      player.dispose();
+    };
+  }, []);
+
+  useEffect(() => {
+    const player = desktopAudioRef.current;
+    if (!player) return;
+    if (waylandReady) {
+      player.start();
+    } else {
+      player.stop();
+    }
+  }, [waylandReady]);
+
+  useEffect(() => {
+    desktopAudioRef.current?.setDucked(Boolean(spiritOrbVoiceActive));
+  }, [spiritOrbVoiceActive]);
+
+  const unlockDesktopAudio = useCallback(() => {
+    void desktopAudioRef.current?.unlock();
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !waylandReady) return;
+    const onFirstGesture = () => {
+      void desktopAudioRef.current?.unlock();
+    };
+    window.addEventListener('pointerdown', onFirstGesture, { passive: true, capture: true });
+    window.addEventListener('keydown', onFirstGesture, { passive: true, capture: true });
+    return () => {
+      window.removeEventListener('pointerdown', onFirstGesture, true);
+      window.removeEventListener('keydown', onFirstGesture, true);
+    };
+  }, [waylandReady]);
+
+  const handleToggleDesktopAudioMute = useCallback(() => {
+    desktopAudioRef.current?.toggleMute();
+  }, []);
+
+  const handleDesktopAudioVolumeChange = useCallback((volume: number) => {
+    desktopAudioRef.current?.setVolume(volume);
+  }, []);
   const fileDragDepthRef = useRef(0);
   const onFilesUploadedRef = useRef(onFilesUploaded);
   onFilesUploadedRef.current = onFilesUploaded;
@@ -4029,6 +4099,18 @@ export const WlandStage = memo(function WlandStage({
           <span className="hi0-pill-dot" />
           <span>{t('stage.status.reconnecting')}</span>
         </div>
+      ) : null}
+
+      {waylandReady || hasEverBeenReady ? (
+        <StageAudioControl
+          volume={desktopAudioState.volume}
+          muted={desktopAudioState.muted}
+          ducked={desktopAudioState.ducked}
+          unlocked={desktopAudioState.unlocked}
+          onToggleMute={handleToggleDesktopAudioMute}
+          onVolumeChange={handleDesktopAudioVolumeChange}
+          onUserGesture={unlockDesktopAudio}
+        />
       ) : null}
 
       {uploadProgress ? (

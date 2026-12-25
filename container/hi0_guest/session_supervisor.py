@@ -29,12 +29,18 @@ from collections.abc import Callable
 
 DEFAULT_WAYLAND_SOCKET = "/run/hi0-gui/wayland-0"
 DEFAULT_DISPLAY_PORT = "48080"
+DEFAULT_AUDIO_PORT = "48082"
 DEFAULT_BACKEND_SOCKET = "/run/hi0-launcher/backend.sock"
 DEFAULT_ATSPI_BIN = "/usr/libexec/at-spi-bus-launcher"
 DEFAULT_WLANDR_BIN = "wlandr"
 DEFAULT_GUEST_LAUNCHER_SCRIPT = "/usr/local/lib/hi0/guest_launcher.py"
+DEFAULT_AUDIO_STREAMER_SCRIPT = "/usr/local/lib/hi0/hi0_guest/audio_streamer.py"
 DEFAULT_ATSPI_LOG = "/tmp/hi0-atspi.log"
 DEFAULT_WLANDR_LOG = "/tmp/hi0-wlandr.log"
+DEFAULT_PIPEWIRE_LOG = "/tmp/hi0-pipewire.log"
+DEFAULT_PIPEWIRE_PULSE_LOG = "/tmp/hi0-pipewire-pulse.log"
+DEFAULT_WIREPLUMBER_LOG = "/tmp/hi0-wireplumber.log"
+DEFAULT_AUDIO_STREAMER_LOG = "/tmp/hi0-audio-streamer.log"
 
 DEFAULT_WAYLAND_READY_TIMEOUT_SEC = 10.0
 DEFAULT_POLL_INTERVAL_SEC = 0.1
@@ -121,6 +127,7 @@ class ManagedDaemon:
     initial_backoff: float = DEFAULT_INITIAL_BACKOFF_SEC
     max_backoff: float = DEFAULT_MAX_BACKOFF_SEC
     stable_reset_sec: float = DEFAULT_STABLE_RESET_SEC
+    critical: bool = True
     pre_start: Callable[[], object] | None = None
     post_start: Callable[[], object] | None = None
     on_exit: Callable[[int], object] | None = None
@@ -169,6 +176,14 @@ class SessionSupervisor:
         atspi_log: str | None = DEFAULT_ATSPI_LOG,
         wlandr_log: str | None = DEFAULT_WLANDR_LOG,
         atspi_post_start: Callable[[], None] | None = None,
+        pipewire_cmd: list[str] | None = None,
+        pipewire_log: str | None = DEFAULT_PIPEWIRE_LOG,
+        pipewire_pulse_cmd: list[str] | None = None,
+        pipewire_pulse_log: str | None = DEFAULT_PIPEWIRE_PULSE_LOG,
+        wireplumber_cmd: list[str] | None = None,
+        wireplumber_log: str | None = DEFAULT_WIREPLUMBER_LOG,
+        audio_streamer_cmd: list[str] | None = None,
+        audio_streamer_log: str | None = DEFAULT_AUDIO_STREAMER_LOG,
         wayland_ready_timeout: float = DEFAULT_WAYLAND_READY_TIMEOUT_SEC,
         poll_interval: float = DEFAULT_POLL_INTERVAL_SEC,
         max_restarts: int = DEFAULT_MAX_RESTARTS,
@@ -222,6 +237,39 @@ class SessionSupervisor:
             max_backoff=max_backoff,
             stable_reset_sec=stable_reset_sec,
         )
+
+        self._audio_daemons: list[ManagedDaemon] = []
+        for name, cmd, log_path in (
+            ("pipewire", pipewire_cmd, pipewire_log),
+            ("pipewire-pulse", pipewire_pulse_cmd, pipewire_pulse_log),
+            ("wireplumber", wireplumber_cmd, wireplumber_log),
+        ):
+            if cmd:
+                self._audio_daemons.append(
+                    ManagedDaemon(
+                        name=name,
+                        cmd=list(cmd),
+                        log_path=log_path,
+                        max_restarts=max_restarts,
+                        initial_backoff=initial_backoff,
+                        max_backoff=max_backoff,
+                        stable_reset_sec=stable_reset_sec,
+                        critical=False,
+                    )
+                )
+
+        self._audio_streamer: ManagedDaemon | None = None
+        if audio_streamer_cmd:
+            self._audio_streamer = ManagedDaemon(
+                name="audio-streamer",
+                cmd=list(audio_streamer_cmd),
+                log_path=audio_streamer_log,
+                max_restarts=max_restarts,
+                initial_backoff=initial_backoff,
+                max_backoff=max_backoff,
+                stable_reset_sec=stable_reset_sec,
+                critical=False,
+            )
 
         self._watch_poller: select.poll | None = None
         if self.auth_proxy_watch_fd is not None and self.auth_proxy_watch_fd >= 0:
@@ -328,6 +376,10 @@ class SessionSupervisor:
                 self._daemons.append(self._atspi)
                 self._atspi.start()
 
+            for audio_daemon in self._audio_daemons:
+                self._daemons.append(audio_daemon)
+                audio_daemon.start()
+
             self._daemons.append(self._wlandr)
             self._wlandr.start()
 
@@ -336,6 +388,10 @@ class SessionSupervisor:
 
             if self._shutdown_event.is_set():
                 return 0
+
+            if self._audio_streamer is not None:
+                self._daemons.append(self._audio_streamer)
+                self._audio_streamer.start()
 
             self._daemons.append(self._guest_launcher)
             self._guest_launcher.start()
@@ -362,6 +418,13 @@ class SessionSupervisor:
                                 daemon.restart_count = 0
                             daemon.restart_count += 1
                             if daemon.restart_count > daemon.max_restarts:
+                                if not daemon.critical:
+                                    _log(
+                                        f"optional daemon {daemon.name} exited (rc={rc}) and exceeded "
+                                        f"max restarts ({daemon.max_restarts}); leaving disabled"
+                                    )
+                                    daemon.next_restart_at = None
+                                    continue
                                 _log(
                                     f"{daemon.name} exited (rc={rc}) and exceeded "
                                     f"max restarts ({daemon.max_restarts}); exiting"
@@ -453,6 +516,16 @@ def main(argv: list[str] | None = None) -> int:
         help="TCP port for wlandr",
     )
     parser.add_argument(
+        "--audio-port",
+        default=os.environ.get("HI0_AUDIO_PORT", DEFAULT_AUDIO_PORT),
+        help="TCP port for guest Opus audio WebSocket streamer",
+    )
+    parser.add_argument(
+        "--audio-streamer",
+        default=DEFAULT_AUDIO_STREAMER_SCRIPT,
+        help="Path to audio_streamer.py",
+    )
+    parser.add_argument(
         "--unix-socket",
         default=DEFAULT_BACKEND_SOCKET,
         help="AF_UNIX socket path passed to guest_launcher.py",
@@ -532,11 +605,34 @@ def main(argv: list[str] | None = None) -> int:
         str(args.allowed_peer_uid),
     ]
 
+    pipewire_bin = shutil.which("pipewire")
+    pipewire_pulse_bin = shutil.which("pipewire-pulse")
+    wireplumber_bin = shutil.which("wireplumber")
+    pipewire_cmd = [pipewire_bin] if pipewire_bin else None
+    pipewire_pulse_cmd = [pipewire_pulse_bin] if pipewire_pulse_bin else None
+    wireplumber_cmd = [wireplumber_bin] if wireplumber_bin else None
+    audio_streamer_cmd: list[str] | None = None
+    if (
+        pipewire_cmd is not None
+        and args.audio_streamer
+        and os.path.isfile(args.audio_streamer)
+    ):
+        audio_streamer_cmd = [
+            sys.executable,
+            args.audio_streamer,
+            "--port",
+            str(args.audio_port),
+        ]
+
     supervisor = SessionSupervisor(
         wayland_socket=args.wayland_socket,
         wlandr_cmd=wlandr_cmd,
         guest_launcher_cmd=guest_launcher_cmd,
         atspi_cmd=atspi_cmd,
+        pipewire_cmd=pipewire_cmd,
+        pipewire_pulse_cmd=pipewire_pulse_cmd,
+        wireplumber_cmd=wireplumber_cmd,
+        audio_streamer_cmd=audio_streamer_cmd,
         wayland_ready_timeout=args.wayland_ready_timeout,
         auth_proxy_watch_fd=watch_fd,
     )
