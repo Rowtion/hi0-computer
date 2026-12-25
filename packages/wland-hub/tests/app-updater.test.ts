@@ -824,22 +824,27 @@ test('MacAppUpdater on Linux verifies signed manifest + SHA-256, blocks unsigned
     assert.equal(applied.phase, 'applying');
     assert.equal(spawnedScripts.length, 1);
 
-    // Execute generated swap script and verify atomic replacement
-    execFileSync('/bin/sh', [spawnedScripts[0]!], {
-      env: { ...process.env, HI0_SKIP_RELAUNCH: '1' },
-      stdio: 'pipe',
-    });
-    assert.deepEqual(readFileSync(targetAppImage), newAppImageBytes);
-    assert.equal(existsSync(`${targetAppImage}.hi0-prev`), false);
+    const scriptBody = readFileSync(spawnedScripts[0]!, 'utf8');
+    assert.match(scriptBody, /^#!\/bin\/sh/m);
+    assert.match(scriptBody, /mv "\$TARGET" "\$BACKUP"/);
+    assert.match(scriptBody, /mv "\$STAGED" "\$TARGET"/);
+    assert.match(scriptBody, /mv "\$BACKUP" "\$TARGET"/);
+
+    // Execute generated swap script and verify atomic replacement on POSIX hosts
+    if (process.platform !== 'win32') {
+      execFileSync('/bin/sh', [spawnedScripts[0]!], {
+        env: { ...process.env, HI0_SKIP_RELAUNCH: '1' },
+        stdio: 'pipe',
+      });
+      assert.deepEqual(readFileSync(targetAppImage), newAppImageBytes);
+      assert.equal(existsSync(`${targetAppImage}.hi0-prev`), false);
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
 
 test('buildLinuxAtomicSwapScript restores backup automatically if swap fails', () => {
-  if (typeof process.getuid === 'function' && process.getuid() === 0) {
-    return;
-  }
   const root = mkdtempSync(join(tmpdir(), 'hi0-linux-rollback-'));
   const roStageDir = join(root, 'ro-stage');
   try {
@@ -852,7 +857,6 @@ test('buildLinuxAtomicSwapScript restores backup automatically if swap fails', (
     mkdirSync(roStageDir, { recursive: true });
     const stagedFile = join(roStageDir, 'Hi0.AppImage');
     writeFileSync(stagedFile, Buffer.from('staged-v0.5.0-binary'));
-    chmodSync(roStageDir, 0o555);
 
     const scriptPath = join(root, 'apply-update.sh');
     const script = buildLinuxAtomicSwapScript({
@@ -862,6 +866,15 @@ test('buildLinuxAtomicSwapScript restores backup automatically if swap fails', (
       shellPid: null,
       targetKind: 'appimage',
     });
+    assert.match(script, /if mv "\$STAGED" "\$TARGET"; then/);
+    assert.match(script, /mv "\$BACKUP" "\$TARGET" 2>\/dev\/null \|\| true/);
+
+    // POSIX permission-based rollback execution only applies on non-root POSIX hosts
+    if (process.platform === 'win32' || (typeof process.getuid === 'function' && process.getuid() === 0)) {
+      return;
+    }
+
+    chmodSync(roStageDir, 0o555);
     writeFileSync(scriptPath, script, 'utf8');
     chmodSync(scriptPath, 0o700);
 

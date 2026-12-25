@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { generateKeyPairSync, sign } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
@@ -15,35 +15,101 @@ import {
 } from '../src/proxy-fetch.js';
 import { checkForHi0Update, clearUpdateCheckCache } from '../src/update-checker.js';
 
-function createSelfSignedCert(dir: string): { key: string; cert: string } {
-  const keyPath = join(dir, 'server.key');
-  const certPath = join(dir, 'server.crt');
-  execFileSync(
-    '/usr/bin/openssl',
-    [
-      'req',
-      '-x509',
-      '-newkey',
-      'rsa:2048',
-      '-keyout',
-      keyPath,
-      '-out',
-      certPath,
-      '-days',
-      '1',
-      '-nodes',
-      '-subj',
-      '/CN=127.0.0.1',
-      '-addext',
-      'basicConstraints=critical,CA:TRUE',
-      '-addext',
-      'subjectAltName=IP:127.0.0.1,DNS:localhost',
-    ],
-    { stdio: 'pipe' },
-  );
+function derLength(len: number): Buffer {
+  if (len < 0x80) return Buffer.from([len]);
+  const bytes: number[] = [];
+  let n = len;
+  while (n > 0) {
+    bytes.unshift(n & 0xff);
+    n >>= 8;
+  }
+  return Buffer.from([0x80 | bytes.length, ...bytes]);
+}
+
+function derTag(tag: number, content: Buffer): Buffer {
+  return Buffer.concat([Buffer.from([tag]), derLength(content.length), content]);
+}
+
+function derSequence(items: Buffer[]): Buffer {
+  return derTag(0x30, Buffer.concat(items));
+}
+
+function derSet(items: Buffer[]): Buffer {
+  return derTag(0x31, Buffer.concat(items));
+}
+
+function derOid(oid: string): Buffer {
+  const parts = oid.split('.').map(Number);
+  const out: number[] = [parts[0]! * 40 + parts[1]!];
+  for (let i = 2; i < parts.length; i++) {
+    let val = parts[i]!;
+    const enc: number[] = [val & 0x7f];
+    val >>= 7;
+    while (val > 0) {
+      enc.unshift((val & 0x7f) | 0x80);
+      val >>= 7;
+    }
+    out.push(...enc);
+  }
+  return derTag(0x06, Buffer.from(out));
+}
+
+function derUtcTime(date: Date): Buffer {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const s =
+    pad(date.getUTCFullYear() % 100) +
+    pad(date.getUTCMonth() + 1) +
+    pad(date.getUTCDate()) +
+    pad(date.getUTCHours()) +
+    pad(date.getUTCMinutes()) +
+    pad(date.getUTCSeconds()) +
+    'Z';
+  return derTag(0x17, Buffer.from(s, 'ascii'));
+}
+
+function createSelfSignedCert(): { key: string; cert: string } {
+  const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const sigAlg = derSequence([derOid('1.2.840.10045.4.3.2')]); // ecdsa-with-SHA256
+  const name = derSequence([
+    derSet([derSequence([derOid('2.5.4.3'), derTag(0x0c, Buffer.from('127.0.0.1', 'utf8'))])]),
+  ]);
+  const now = Date.now();
+  const validity = derSequence([
+    derUtcTime(new Date(now - 60_000)),
+    derUtcTime(new Date(now + 24 * 60 * 60 * 1000)),
+  ]);
+  const spki = publicKey.export({ type: 'spki', format: 'der' }) as Buffer;
+  const basicConstraintsExt = derSequence([
+    derOid('2.5.29.19'),
+    derTag(0x01, Buffer.from([0xff])), // critical = TRUE
+    derTag(0x04, derSequence([derTag(0x01, Buffer.from([0xff]))])), // cA = TRUE
+  ]);
+  const sanExt = derSequence([
+    derOid('2.5.29.17'),
+    derTag(
+      0x04,
+      derSequence([
+        derTag(0x87, Buffer.from([127, 0, 0, 1])), // iPAddress 127.0.0.1
+        derTag(0x82, Buffer.from('localhost', 'ascii')), // dNSName localhost
+      ]),
+    ),
+  ]);
+  const tbs = derSequence([
+    derTag(0xa0, derTag(0x02, Buffer.from([0x02]))), // version v3 (2)
+    derTag(0x02, Buffer.from([0x01])), // serialNumber 1
+    sigAlg,
+    name,
+    validity,
+    name,
+    spki,
+    derTag(0xa3, derSequence([basicConstraintsExt, sanExt])),
+  ]);
+  const sig = sign('sha256', tbs, privateKey);
+  const certDer = derSequence([tbs, sigAlg, derTag(0x03, Buffer.concat([Buffer.from([0x00]), sig]))]);
+  const b64 = certDer.toString('base64').match(/.{1,64}/g)?.join('\n') ?? '';
   return {
-    key: readFileSync(keyPath, 'utf8'),
-    cert: readFileSync(certPath, 'utf8'),
+    key: privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+    cert: `-----BEGIN CERTIFICATE-----\n${b64}\n-----END CERTIFICATE-----\n`,
   };
 }
 
@@ -320,7 +386,7 @@ test('downloadSingleStream, downloadParallelRanges, and checkForHi0Update route 
 
 test('downloadSingleStream, downloadParallelRanges, and checkForHi0Update tunnel HTTPS requests via HTTPS_PROXY CONNECT', async () => {
   const root = mkdtempSync(join(tmpdir(), 'hi0-proxy-https-'));
-  const { key, cert } = createSelfSignedCert(root);
+  const { key, cert } = createSelfSignedCert();
   const payload = Buffer.alloc(48 * 1024, 0x62);
   const manifestJson = JSON.stringify({
     version: '0.9.1',
