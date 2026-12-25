@@ -270,6 +270,42 @@ fn plan_webview_failure_action(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnsureWebViewAction<'a> {
+    NoOp,
+    RebuildWithHubUrl(&'a str),
+    RebuildWithErrorPage { title: &'a str, detail: &'a str },
+    RebuildWithBootHtml,
+    LoadHubUrl(&'a str),
+    LoadBootHtml,
+}
+
+fn plan_ensure_webview_loaded<'a>(
+    needs_rebuild: bool,
+    webview_loaded_hub: bool,
+    hub_url: Option<&'a str>,
+    active_error_page: Option<&'a (String, String)>,
+) -> EnsureWebViewAction<'a> {
+    if needs_rebuild {
+        if let Some((title, detail)) = active_error_page {
+            EnsureWebViewAction::RebuildWithErrorPage {
+                title: title.as_str(),
+                detail: detail.as_str(),
+            }
+        } else if let Some(url) = hub_url {
+            EnsureWebViewAction::RebuildWithHubUrl(url)
+        } else {
+            EnsureWebViewAction::RebuildWithBootHtml
+        }
+    } else if webview_loaded_hub || active_error_page.is_some() {
+        EnsureWebViewAction::NoOp
+    } else if let Some(url) = hub_url {
+        EnsureWebViewAction::LoadHubUrl(url)
+    } else {
+        EnsureWebViewAction::LoadBootHtml
+    }
+}
+
 /// Sliding-window crash loop guard for WebView2 `ProcessFailed` events: allows up to 3 automatic
 /// reloads within 30 seconds before surfacing the branded error screen so crashes recover cleanly
 /// without entering an infinite reload loop.
@@ -749,12 +785,12 @@ fn attach_webview2_permission_handler(webview: &wry::WebView, hub_state: Arc<Mut
         } else {
             String::new()
         };
-        let (port, loaded) = {
+        let (port, hub_displayed) = {
             let g = hub_state.lock().unwrap();
-            (g.port, g.loaded)
+            (g.port, g.is_hub_displayed())
         };
         if kind == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE {
-            if is_trusted_media_permission_uri(&uri, port, loaded) {
+            if is_trusted_media_permission_uri(&uri, port, hub_displayed) {
                 log_shell("granted WebView2 microphone permission for trusted local Hub");
                 let _ = unsafe { args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW) };
             } else {
@@ -766,7 +802,7 @@ fn attach_webview2_permission_handler(webview: &wry::WebView, hub_state: Arc<Mut
             return Ok(());
         }
         if kind == COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ
-            || !is_trusted_media_permission_uri(&uri, port, loaded)
+            || !is_trusted_media_permission_uri(&uri, port, hub_displayed)
         {
             log_shell(&format!(
                 "blocked WebView2 permission kind={} for uri={uri}",
@@ -1126,6 +1162,7 @@ struct HubState {
     port: u16,
     child: Option<Child>,
     loaded: bool,
+    webview_showing_error: bool,
     job: Option<JobObjectGuard>,
     session_token: String,
     has_external_token: bool,
@@ -1133,6 +1170,12 @@ struct HubState {
     restart_attempts: u32,
     hub_generation: u64,
     listening_signal: Arc<HubListeningSignal>,
+}
+
+impl HubState {
+    fn is_hub_displayed(&self) -> bool {
+        self.loaded && !self.webview_showing_error
+    }
 }
 
 struct HubMonitorContext {
@@ -2080,11 +2123,11 @@ impl WebViewFactory {
             .with_initialization_script_for_main_only(NATIVE_BRIDGE_INIT_SCRIPT, true)
             .with_devtools(cfg!(debug_assertions))
             .with_navigation_handler(move |uri| {
-                let (port, loaded) = {
+                let (port, hub_displayed) = {
                     let g = nav_hub_state.lock().unwrap();
-                    (g.port, g.loaded)
+                    (g.port, g.is_hub_displayed())
                 };
-                match classify_main_frame_navigation(&uri, port, loaded) {
+                match classify_main_frame_navigation(&uri, port, hub_displayed) {
                     MainFrameNavPolicy::Allow => true,
                     MainFrameNavPolicy::OpenExternal => {
                         open_url_in_browser(&uri);
@@ -2109,12 +2152,12 @@ impl WebViewFactory {
                 false
             })
             .with_ipc_handler(move |req| {
-                let (port, loaded) = {
+                let (port, hub_displayed) = {
                     let g = ipc_hub_state.lock().unwrap();
-                    (g.port, g.loaded)
+                    (g.port, g.is_hub_displayed())
                 };
                 let sender_uri = req.uri().to_string();
-                if !is_trusted_ipc_sender_uri(&sender_uri, port, loaded) {
+                if !is_trusted_ipc_sender_uri(&sender_uri, port, hub_displayed) {
                     log_shell(&format!("blocked untrusted IPC sender: {sender_uri}"));
                     return;
                 }
@@ -2197,6 +2240,7 @@ fn main() {
         port: preferred_port,
         child: None,
         loaded: false,
+        webview_showing_error: false,
         job: JobObjectGuard::new(),
         session_token,
         has_external_token,
@@ -2375,6 +2419,7 @@ fn main() {
     let mut webview_loaded_hub = false;
     let mut webview_invalidated = false;
     let mut hub_url: Option<String> = None;
+    let mut active_error_page: Option<(String, String)> = None;
     let mut webview_crash_tracker = WebViewCrashTracker::new();
 
     event_loop.run(move |event, _, control_flow| {
@@ -2385,37 +2430,78 @@ fn main() {
                                      webview_loaded_hub: &mut bool,
                                      webview_factory: &mut WebViewFactory,
                                      hub_url: &Option<String>,
+                                     active_error_page: &Option<(String, String)>,
                                      loc: &str,
                                      is_dark: bool| {
             let needs_rebuild = webview.is_none() || *webview_invalidated;
-            if needs_rebuild {
-                *webview = None;
-                let boot = boot_html(loc, is_dark);
-                let result = if let Some(ref url) = hub_url {
-                    webview_factory.build(&window, is_dark, None, Some(url))
-                } else {
-                    webview_factory.build(&window, is_dark, Some(&boot), None)
-                };
-                match result {
-                    Ok(new_wv) => {
-                        apply_native_theme(&window, &new_wv, is_dark);
-                        *webview = Some(new_wv);
-                        *webview_invalidated = false;
-                        *webview_loaded_hub = hub_url.is_some();
-                        log_shell("rebuilt WebView2 controller in-process");
-                    }
-                    Err(err) => {
-                        *webview_loaded_hub = false;
-                        log_shell(&format!("failed to rebuild WebView2: {err}"));
-                        show_webview2_error_dialog(loc, &err.to_string());
+            match plan_ensure_webview_loaded(
+                needs_rebuild,
+                *webview_loaded_hub,
+                hub_url.as_deref(),
+                active_error_page.as_ref(),
+            ) {
+                EnsureWebViewAction::NoOp => {}
+                EnsureWebViewAction::RebuildWithHubUrl(url) => {
+                    *webview = None;
+                    match webview_factory.build(&window, is_dark, None, Some(url)) {
+                        Ok(new_wv) => {
+                            apply_native_theme(&window, &new_wv, is_dark);
+                            *webview = Some(new_wv);
+                            *webview_invalidated = false;
+                            *webview_loaded_hub = true;
+                            log_shell("rebuilt WebView2 controller in-process");
+                        }
+                        Err(err) => {
+                            *webview_loaded_hub = false;
+                            log_shell(&format!("failed to rebuild WebView2: {err}"));
+                            show_webview2_error_dialog(loc, &err.to_string());
+                        }
                     }
                 }
-            } else if !*webview_loaded_hub {
-                if let Some(ref wv) = webview {
-                    if let Some(ref url) = hub_url {
+                EnsureWebViewAction::RebuildWithErrorPage { title, detail } => {
+                    *webview = None;
+                    let err_html = startup_error_html(loc, is_dark, title, detail);
+                    match webview_factory.build(&window, is_dark, Some(&err_html), None) {
+                        Ok(new_wv) => {
+                            apply_native_theme(&window, &new_wv, is_dark);
+                            *webview = Some(new_wv);
+                            *webview_invalidated = false;
+                            *webview_loaded_hub = false;
+                            log_shell("rebuilt WebView2 controller in-process");
+                        }
+                        Err(err) => {
+                            *webview_loaded_hub = false;
+                            log_shell(&format!("failed to rebuild WebView2: {err}"));
+                            show_webview2_error_dialog(loc, &err.to_string());
+                        }
+                    }
+                }
+                EnsureWebViewAction::RebuildWithBootHtml => {
+                    *webview = None;
+                    let boot = boot_html(loc, is_dark);
+                    match webview_factory.build(&window, is_dark, Some(&boot), None) {
+                        Ok(new_wv) => {
+                            apply_native_theme(&window, &new_wv, is_dark);
+                            *webview = Some(new_wv);
+                            *webview_invalidated = false;
+                            *webview_loaded_hub = false;
+                            log_shell("rebuilt WebView2 controller in-process");
+                        }
+                        Err(err) => {
+                            *webview_loaded_hub = false;
+                            log_shell(&format!("failed to rebuild WebView2: {err}"));
+                            show_webview2_error_dialog(loc, &err.to_string());
+                        }
+                    }
+                }
+                EnsureWebViewAction::LoadHubUrl(url) => {
+                    if let Some(ref wv) = webview {
                         *webview_loaded_hub = true;
                         let _ = wv.load_url(url);
-                    } else {
+                    }
+                }
+                EnsureWebViewAction::LoadBootHtml => {
+                    if let Some(ref wv) = webview {
                         let _ = wv.load_html(&boot_html(loc, is_dark));
                     }
                 }
@@ -2427,6 +2513,7 @@ fn main() {
                                         webview_loaded_hub: &mut bool,
                                         webview_factory: &mut WebViewFactory,
                                         hub_url: &Option<String>,
+                                        active_error_page: &Option<(String, String)>,
                                         user_hid_window: &mut bool,
                                         dismissed_wake_session_key: &mut Option<String>,
                                         is_window_visible: &mut bool,
@@ -2441,6 +2528,7 @@ fn main() {
                 webview_loaded_hub,
                 webview_factory,
                 hub_url,
+                active_error_page,
                 loc,
                 is_dark,
             );
@@ -2531,6 +2619,7 @@ fn main() {
                         &mut webview_loaded_hub,
                         &mut webview_factory,
                         &hub_url,
+                        &active_error_page,
                         loc,
                         is_dark,
                     );
@@ -2566,6 +2655,7 @@ fn main() {
                         &mut webview_loaded_hub,
                         &mut webview_factory,
                         &hub_url,
+                        &active_error_page,
                         &mut user_hid_window,
                         &mut dismissed_wake_session_key,
                         &mut is_window_visible,
@@ -2610,6 +2700,7 @@ fn main() {
                         &mut webview_loaded_hub,
                         &mut webview_factory,
                         &hub_url,
+                        &active_error_page,
                         loc,
                         is_dark,
                     );
@@ -2635,10 +2726,15 @@ fn main() {
                     url,
                     needs_onboarding,
                 } => {
+                    active_error_page = None;
                     hub_url = Some(url.clone());
                     let loc = *locale_ref.lock().unwrap();
                     let s = ShellStrings::for_locale(loc);
-                    let port = hub_state.lock().unwrap().port;
+                    let port = {
+                        let mut g = hub_state.lock().unwrap();
+                        g.webview_showing_error = false;
+                        g.port
+                    };
                     item_runtime.set_text(format!("{} · :{port}", s.runtime_running));
                     if is_window_visible
                         || (!user_hid_window && (needs_onboarding || show_window_on_launch))
@@ -2678,6 +2774,8 @@ fn main() {
                 }
                 UserEvent::HubRestarting { attempt } => {
                     hide_unload.cancel();
+                    active_error_page = None;
+                    hub_state.lock().unwrap().webview_showing_error = false;
                     webview_loaded_hub = false;
                     hub_url = None;
                     let loc = *locale_ref.lock().unwrap();
@@ -2726,10 +2824,15 @@ fn main() {
                         }
                         WebViewFailureAction::RebuildInProcess => {
                             // Drop dead WebView2 controller and rebuild in-process without restarting local Hub
+                            active_error_page = None;
                             webview = None;
                             webview_invalidated = true;
                             webview_loaded_hub = false;
-                            let hub_loaded = hub_state.lock().unwrap().loaded;
+                            let hub_loaded = {
+                                let mut g = hub_state.lock().unwrap();
+                                g.webview_showing_error = false;
+                                g.loaded
+                            };
                             let target_url = if hub_loaded { hub_url.clone() } else { None };
                             let boot = boot_html(loc, is_dark);
                             let build_res = if let Some(ref url) = target_url {
@@ -2781,7 +2884,12 @@ fn main() {
                             show_webview2_error_dialog(loc, &detail);
                         }
                         WebViewFailureAction::ReloadInPlace => {
-                            let hub_loaded = hub_state.lock().unwrap().loaded;
+                            active_error_page = None;
+                            let hub_loaded = {
+                                let mut g = hub_state.lock().unwrap();
+                                g.webview_showing_error = false;
+                                g.loaded
+                            };
                             if webview.is_none() || webview_invalidated {
                                 ensure_webview_loaded(
                                     &mut webview,
@@ -2789,6 +2897,7 @@ fn main() {
                                     &mut webview_loaded_hub,
                                     &mut webview_factory,
                                     &hub_url,
+                                    &active_error_page,
                                     loc,
                                     is_dark,
                                 );
@@ -2835,6 +2944,8 @@ fn main() {
                                     ),
                                 )
                             };
+                            active_error_page = Some((title.clone(), detail.clone()));
+                            hub_state.lock().unwrap().webview_showing_error = true;
                             if let Some(ref wv) = webview {
                                 let _ = wv.load_html(&startup_error_html(
                                     loc,
@@ -2850,9 +2961,14 @@ fn main() {
                 }
                 UserEvent::ShowStartupError { title, detail } => {
                     hide_unload.cancel();
-                    hub_state.lock().unwrap().loaded = false;
+                    {
+                        let mut g = hub_state.lock().unwrap();
+                        g.loaded = false;
+                        g.webview_showing_error = true;
+                    }
                     webview_loaded_hub = false;
                     hub_url = None;
+                    active_error_page = Some((title.clone(), detail.clone()));
                     let loc = *locale_ref.lock().unwrap();
                     let is_dark = theme_preference.resolve_is_dark(system_dark);
                     let err_html = startup_error_html(loc, is_dark, &title, &detail);
@@ -2993,9 +3109,11 @@ fn main() {
                     IpcMessage::Retry => {
                         hide_unload.cancel();
                         webview_crash_tracker.reset();
+                        active_error_page = None;
                         let request_gen = {
                             let mut g = hub_state.lock().unwrap();
                             g.loaded = false;
+                            g.webview_showing_error = false;
                             g.restart_attempts = 0;
                             g.hub_generation = g.hub_generation.wrapping_add(1);
                             g.hub_generation
@@ -3081,6 +3199,7 @@ fn main() {
                         &mut webview_loaded_hub,
                         &mut webview_factory,
                         &hub_url,
+                        &active_error_page,
                         &mut user_hid_window,
                         &mut dismissed_wake_session_key,
                         &mut is_window_visible,
@@ -3113,6 +3232,7 @@ fn main() {
                                 &mut webview_loaded_hub,
                                 &mut webview_factory,
                                 &hub_url,
+                                &active_error_page,
                                 &mut user_hid_window,
                                 &mut dismissed_wake_session_key,
                                 &mut is_window_visible,
@@ -3134,13 +3254,15 @@ fn main() {
                     "reload" => {
                         hide_unload.cancel();
                         webview_crash_tracker.reset();
+                        active_error_page = None;
                         user_hid_window = false;
                         dismissed_wake_session_key = None;
                         let loc = *locale_ref.lock().unwrap();
                         let is_dark = theme_preference.resolve_is_dark(system_dark);
                         let s = ShellStrings::for_locale(loc);
                         let (loaded, port, token) = {
-                            let g = hub_state.lock().unwrap();
+                            let mut g = hub_state.lock().unwrap();
+                            g.webview_showing_error = false;
                             (g.loaded, g.port, g.session_token.clone())
                         };
                         // Mirror macOS reloadPage(): reveal window if hidden/minimized instead of loading invisibly
@@ -3277,14 +3399,14 @@ mod tests {
     use super::{
         boot_html, classify_main_frame_navigation, classify_new_window_request,
         compute_initial_window_bounds, decide_pre_spawn_hub_action, ensure_hub_child_started,
-        is_trusted_ipc_sender_uri, is_trusted_media_permission_uri, plan_hub_crash_recovery,
-        plan_webview_failure_action, should_apply_shell_wake, should_label_hide,
-        should_reclaim_existing_hub, should_show_window_on_launch, shutdown_hub,
+        is_trusted_ipc_sender_uri, is_trusted_media_permission_uri, plan_ensure_webview_loaded,
+        plan_hub_crash_recovery, plan_webview_failure_action, should_apply_shell_wake,
+        should_label_hide, should_reclaim_existing_hub, should_show_window_on_launch, shutdown_hub,
         startup_error_html, stop_hub_for_restart, stop_hub_for_restart_if_generation,
-        wait_for_hub_readiness, HideUnloadScheduler, HubCrashAction, HubReadinessOutcome,
-        HubSpawnTransition, HubState, InitialWindowBounds, MainFrameNavPolicy, NewWindowPolicy,
-        PreSpawnHubAction, WebViewCrashTracker, WebViewFailureAction, HIDE_UNLOAD_GRACE,
-        NATIVE_BRIDGE_INIT_SCRIPT,
+        wait_for_hub_readiness, EnsureWebViewAction, HideUnloadScheduler, HubCrashAction,
+        HubReadinessOutcome, HubSpawnTransition, HubState, InitialWindowBounds, MainFrameNavPolicy,
+        NewWindowPolicy, PreSpawnHubAction, WebViewCrashTracker, WebViewFailureAction,
+        HIDE_UNLOAD_GRACE, NATIVE_BRIDGE_INIT_SCRIPT,
     };
     use crate::runtime::{
         build_hub_auth_url, build_hub_process_command, build_terminate_stale_hub_ps_script,
@@ -3669,6 +3791,116 @@ mod tests {
             1108,
             true
         ));
+    }
+
+    #[test]
+    fn ensure_webview_loaded_preserves_active_error_pages_on_focus_and_rebuild() {
+        let err = (
+            "Hi0 Computer Service Stopped".to_string(),
+            "Check hi0-hub.log and click Retry.".to_string(),
+        );
+        let hub_url = "http://127.0.0.1:1108/?token=abc";
+
+        // Healthy WebView with an active startup error page (hub_url = None) must stay untouched on focus
+        assert_eq!(
+            plan_ensure_webview_loaded(false, false, None, Some(&err)),
+            EnsureWebViewAction::NoOp
+        );
+        // Healthy WebView with an active renderer-crash error page (hub_url = Some) must stay untouched on focus
+        assert_eq!(
+            plan_ensure_webview_loaded(false, false, Some(hub_url), Some(&err)),
+            EnsureWebViewAction::NoOp
+        );
+        // Invalidated WebView during an active error state must rebuild with the saved error page
+        assert_eq!(
+            plan_ensure_webview_loaded(true, false, None, Some(&err)),
+            EnsureWebViewAction::RebuildWithErrorPage {
+                title: err.0.as_str(),
+                detail: err.1.as_str(),
+            }
+        );
+        assert_eq!(
+            plan_ensure_webview_loaded(true, false, Some(hub_url), Some(&err)),
+            EnsureWebViewAction::RebuildWithErrorPage {
+                title: err.0.as_str(),
+                detail: err.1.as_str(),
+            }
+        );
+
+        // Without an active error page, normal Hub/boot loading and rebuild behavior is preserved
+        assert_eq!(
+            plan_ensure_webview_loaded(false, true, Some(hub_url), None),
+            EnsureWebViewAction::NoOp
+        );
+        assert_eq!(
+            plan_ensure_webview_loaded(false, false, Some(hub_url), None),
+            EnsureWebViewAction::LoadHubUrl(hub_url)
+        );
+        assert_eq!(
+            plan_ensure_webview_loaded(false, false, None, None),
+            EnsureWebViewAction::LoadBootHtml
+        );
+        assert_eq!(
+            plan_ensure_webview_loaded(true, false, Some(hub_url), None),
+            EnsureWebViewAction::RebuildWithHubUrl(hub_url)
+        );
+        assert_eq!(
+            plan_ensure_webview_loaded(true, false, None, None),
+            EnsureWebViewAction::RebuildWithBootHtml
+        );
+    }
+
+    #[test]
+    fn allows_about_blank_ipc_while_error_page_active_and_blocks_after_hub_reload() {
+        let state = make_test_hub_state(1108);
+
+        // Hub is loaded and running, then renderer crashes and shows inline error page
+        {
+            let mut g = state.lock().unwrap();
+            g.loaded = true;
+            g.webview_showing_error = true;
+            assert!(!g.is_hub_displayed());
+            assert!(is_trusted_ipc_sender_uri(
+                "about:blank",
+                g.port,
+                g.is_hub_displayed()
+            ));
+            assert_eq!(
+                classify_main_frame_navigation(
+                    "data:text/html,<h1>err</h1>",
+                    g.port,
+                    g.is_hub_displayed()
+                ),
+                MainFrameNavPolicy::Allow
+            );
+            assert!(!is_trusted_media_permission_uri(
+                "http://127.0.0.1:1108/",
+                g.port,
+                g.is_hub_displayed()
+            ));
+        }
+
+        // Once the Hub reloads and the error page clears, about:blank IPC is blocked again
+        {
+            let mut g = state.lock().unwrap();
+            g.webview_showing_error = false;
+            assert!(g.is_hub_displayed());
+            assert!(!is_trusted_ipc_sender_uri(
+                "about:blank",
+                g.port,
+                g.is_hub_displayed()
+            ));
+            assert!(is_trusted_ipc_sender_uri(
+                "http://127.0.0.1:1108/",
+                g.port,
+                g.is_hub_displayed()
+            ));
+            assert!(is_trusted_media_permission_uri(
+                "http://127.0.0.1:1108/",
+                g.port,
+                g.is_hub_displayed()
+            ));
+        }
     }
 
     #[test]
@@ -4257,6 +4489,7 @@ mod tests {
             port,
             child: None,
             loaded: false,
+            webview_showing_error: false,
             job: JobObjectGuard::new(),
             session_token: "test-token-123".to_string(),
             has_external_token: false,
