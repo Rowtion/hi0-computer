@@ -210,25 +210,96 @@ export function tokenizeCodeLine(line: string, lang: EditorLanguage): SyntaxToke
   return tokens;
 }
 
+function renderHighlightedLine(
+  line: string,
+  lineIdx: number,
+  hasNewline: boolean,
+  lang: EditorLanguage,
+): ReactNode {
+  const tokens = tokenizeCodeLine(line, lang);
+  return (
+    <span key={lineIdx} className="hi0-ed-hl-line">
+      {tokens.map((tok, tIdx) =>
+        tok.kind === 'plain' ? (
+          tok.text
+        ) : (
+          <span key={tIdx} className={`hi0-tok-${tok.kind}`}>
+            {tok.text}
+          </span>
+        ),
+      )}
+      {hasNewline ? '\n' : ''}
+    </span>
+  );
+}
+
+export interface IncrementalCodeHighlightCache {
+  prevCode: string;
+  prevLang: EditorLanguage | null;
+  completedNodes: ReactNode[];
+  completedEndOffset: number;
+  lastResult: ReactNode[];
+}
+
+export function createIncrementalCodeHighlightCache(): IncrementalCodeHighlightCache {
+  return {
+    prevCode: '',
+    prevLang: null,
+    completedNodes: [],
+    completedEndOffset: 0,
+    lastResult: [],
+  };
+}
+
+export function renderHighlightedCodeIncremental(
+  cache: IncrementalCodeHighlightCache,
+  code: string,
+  lang: EditorLanguage,
+): ReactNode[] {
+  if (cache.prevLang === lang && code === cache.prevCode && cache.lastResult.length > 0) {
+    return cache.lastResult;
+  }
+
+  const isAppend =
+    cache.prevLang === lang &&
+    code.length >= cache.prevCode.length &&
+    code.startsWith(cache.prevCode);
+
+  if (!isAppend) {
+    cache.completedNodes = [];
+    cache.completedEndOffset = 0;
+  }
+
+  const tail = cache.completedEndOffset === 0 ? code : code.slice(cache.completedEndOffset);
+  const tailLines = tail.split('\n');
+  const completedTailCount = tailLines.length - 1;
+  const baseIdx = cache.completedNodes.length;
+
+  for (let i = 0; i < completedTailCount; i++) {
+    cache.completedNodes.push(renderHighlightedLine(tailLines[i], baseIdx + i, true, lang));
+  }
+
+  if (completedTailCount > 0) {
+    cache.completedEndOffset = code.lastIndexOf('\n') + 1;
+  }
+
+  const trailingNode = renderHighlightedLine(
+    tailLines[completedTailCount],
+    cache.completedNodes.length,
+    false,
+    lang,
+  );
+
+  const result = [...cache.completedNodes, trailingNode];
+  cache.prevCode = code;
+  cache.prevLang = lang;
+  cache.lastResult = result;
+  return result;
+}
+
 export function renderHighlightedCode(code: string, lang: EditorLanguage): ReactNode {
   const lines = code.split('\n');
-  return lines.map((line, idx) => {
-    const tokens = tokenizeCodeLine(line, lang);
-    return (
-      <span key={idx} className="hi0-ed-hl-line">
-        {tokens.map((tok, tIdx) =>
-          tok.kind === 'plain' ? (
-            tok.text
-          ) : (
-            <span key={tIdx} className={`hi0-tok-${tok.kind}`}>
-              {tok.text}
-            </span>
-          ),
-        )}
-        {idx < lines.length - 1 ? '\n' : ''}
-      </span>
-    );
-  });
+  return lines.map((line, idx) => renderHighlightedLine(line, idx, idx < lines.length - 1, lang));
 }
 
 export function renderInlineMarkdown(text: string): ReactNode[] {

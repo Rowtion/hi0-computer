@@ -20,6 +20,37 @@ export type MarkdownBlockToken =
   | { type: 'list'; group: MarkdownListGroup }
   | { type: 'paragraph'; lines: string[] };
 
+export interface MarkdownBlockSegment {
+  token: MarkdownBlockToken;
+  startLine: number;
+  endLine: number;
+  startOffset: number;
+  endOffset: number;
+  rawText: string;
+  hi0UiIndex: number | null;
+}
+
+export interface IncrementalMarkdownBlockCache {
+  prevSource: string;
+  finalizedSegments: MarkdownBlockSegment[];
+  activeSegments: MarkdownBlockSegment[];
+  reparseOffset: number;
+  reparseLineBase: number;
+  finalizedHi0UiCount: number;
+}
+
+export interface IncrementalMarkdownParseResult {
+  reset: boolean;
+  finalizedSegments: readonly MarkdownBlockSegment[];
+  newlyFinalizedStart: number;
+  activeSegments: readonly MarkdownBlockSegment[];
+}
+
+function isHi0UiLangTag(langTag: string): boolean {
+  const normalized = langTag.toLowerCase();
+  return normalized === 'hi0-ui' || normalized === 'hi0_ui' || normalized === 'hi0ui';
+}
+
 export function parseCodeLang(raw: string): EditorLanguage {
   const clean = raw.trim().toLowerCase();
   if (clean === 'ts' || clean === 'tsx' || clean === 'typescript') return 'typescript';
@@ -140,10 +171,56 @@ function consumeNestedList(
   return { group, nextIdx: i };
 }
 
-export function parseMarkdownBlocks(source: string): MarkdownBlockToken[] {
-  const lines = source.replace(/\r\n/g, '\n').split('\n');
-  const tokens: MarkdownBlockToken[] = [];
+function scanLinesWithOffsets(
+  source: string,
+  baseOffset: number,
+): { lines: string[]; offsets: number[] } {
+  const lines: string[] = [];
+  const offsets: number[] = [];
+  let pos = baseOffset;
+  const len = source.length;
+
+  while (pos <= len) {
+    const nlIdx = source.indexOf('\n', pos);
+    offsets.push(pos);
+    if (nlIdx === -1) {
+      lines.push(source.slice(pos));
+      break;
+    }
+    const lineEnd = nlIdx > pos && source.charCodeAt(nlIdx - 1) === 13 ? nlIdx - 1 : nlIdx;
+    lines.push(source.slice(pos, lineEnd));
+    pos = nlIdx + 1;
+  }
+
+  offsets.push(len);
+  return { lines, offsets };
+}
+
+function parseLinesToSegments(
+  lines: readonly string[],
+  offsets: readonly number[],
+  source: string,
+  baseLine: number,
+  baseHi0UiIndex: number,
+): MarkdownBlockSegment[] {
+  const segments: MarkdownBlockSegment[] = [];
   let i = 0;
+  let hi0UiIndex = baseHi0UiIndex;
+
+  const pushSegment = (startIdx: number, endIdx: number, token: MarkdownBlockToken) => {
+    const startOffset = offsets[startIdx];
+    const endOffset = offsets[endIdx];
+    const uiIdx = token.type === 'code' && isHi0UiLangTag(token.langTag) ? hi0UiIndex++ : null;
+    segments.push({
+      token,
+      startLine: baseLine + startIdx,
+      endLine: baseLine + endIdx,
+      startOffset,
+      endOffset,
+      rawText: source.slice(startOffset, endOffset),
+      hi0UiIndex: uiIdx,
+    });
+  };
 
   while (i < lines.length) {
     const line = lines[i];
@@ -153,6 +230,8 @@ export function parseMarkdownBlocks(source: string): MarkdownBlockToken[] {
       i += 1;
       continue;
     }
+
+    const startIdx = i;
 
     // Fenced code block
     const fenceMatch = /^```(.*)$/.exec(line.trim());
@@ -166,7 +245,7 @@ export function parseMarkdownBlocks(source: string): MarkdownBlockToken[] {
       }
       const fenceClosed = i < lines.length;
       if (fenceClosed) i += 1;
-      tokens.push({
+      pushSegment(startIdx, i, {
         type: 'code',
         langTag,
         code: codeLines.join('\n'),
@@ -177,20 +256,20 @@ export function parseMarkdownBlocks(source: string): MarkdownBlockToken[] {
 
     // Horizontal rule
     if (/^\s*(?:---+|\*\*\*+|___+)\s*$/.test(line)) {
-      tokens.push({ type: 'hr' });
       i += 1;
+      pushSegment(startIdx, i, { type: 'hr' });
       continue;
     }
 
     // Headings (allow empty heading text like "# " from a fresh template without stalling)
     const headingMatch = /^(#{1,6})\s+(.*)$/.exec(line);
     if (headingMatch) {
-      tokens.push({
+      i += 1;
+      pushSegment(startIdx, i, {
         type: 'heading',
         level: headingMatch[1].length,
         text: headingMatch[2].trim(),
       });
-      i += 1;
       continue;
     }
 
@@ -201,7 +280,7 @@ export function parseMarkdownBlocks(source: string): MarkdownBlockToken[] {
         quoteLines.push(lines[i].replace(/^\s*>\s?/, ''));
         i += 1;
       }
-      tokens.push({ type: 'blockquote', lines: quoteLines });
+      pushSegment(startIdx, i, { type: 'blockquote', lines: quoteLines });
       continue;
     }
 
@@ -218,7 +297,7 @@ export function parseMarkdownBlocks(source: string): MarkdownBlockToken[] {
         rows.push(splitTableRow(lines[i]));
         i += 1;
       }
-      tokens.push({ type: 'table', headers, rows });
+      pushSegment(startIdx, i, { type: 'table', headers, rows });
       continue;
     }
 
@@ -226,8 +305,8 @@ export function parseMarkdownBlocks(source: string): MarkdownBlockToken[] {
     const listCheck = parseListLine(line);
     if (listCheck) {
       const { group, nextIdx } = consumeNestedList(lines, i, listCheck.indent);
-      tokens.push({ type: 'list', group });
       i = nextIdx > i ? nextIdx : i + 1;
+      pushSegment(startIdx, i, { type: 'list', group });
       continue;
     }
 
@@ -250,8 +329,120 @@ export function parseMarkdownBlocks(source: string): MarkdownBlockToken[] {
       paraLines.push(lines[i]);
       i += 1;
     }
-    tokens.push({ type: 'paragraph', lines: paraLines });
+    pushSegment(startIdx, i, { type: 'paragraph', lines: paraLines });
   }
 
-  return tokens;
+  return segments;
+}
+
+function isSegmentFinalized(
+  seg: MarkdownBlockSegment,
+  lines: readonly string[],
+  localEndLine: number,
+): boolean {
+  switch (seg.token.type) {
+    case 'code':
+      return seg.token.fenceClosed && localEndLine < lines.length;
+    case 'hr':
+    case 'heading':
+      return localEndLine < lines.length;
+    case 'blockquote':
+    case 'table':
+    case 'paragraph':
+      // The line immediately following the block must also be terminated by '\n'
+      // so future appends cannot extend the block or turn a paragraph into a GFM table.
+      return localEndLine + 1 < lines.length;
+    case 'list':
+      // consumeNestedList peeks past a single blank line; if the boundary line is blank,
+      // the line after that blank line must also be terminated by '\n'.
+      if (localEndLine + 1 >= lines.length) return false;
+      if (lines[localEndLine].trim() !== '') return true;
+      return localEndLine + 2 < lines.length;
+  }
+}
+
+export function createIncrementalMarkdownBlockCache(): IncrementalMarkdownBlockCache {
+  return {
+    prevSource: '',
+    finalizedSegments: [],
+    activeSegments: [],
+    reparseOffset: 0,
+    reparseLineBase: 0,
+    finalizedHi0UiCount: 0,
+  };
+}
+
+export function parseMarkdownBlocksIncremental(
+  cache: IncrementalMarkdownBlockCache,
+  source: string,
+): IncrementalMarkdownParseResult {
+  if (source === cache.prevSource) {
+    return {
+      reset: false,
+      finalizedSegments: cache.finalizedSegments,
+      newlyFinalizedStart: cache.finalizedSegments.length,
+      activeSegments: cache.activeSegments,
+    };
+  }
+
+  const isAppend =
+    cache.prevSource.length > 0 &&
+    source.length >= cache.prevSource.length &&
+    source.startsWith(cache.prevSource);
+
+  if (!isAppend) {
+    cache.finalizedSegments = [];
+    cache.activeSegments = [];
+    cache.reparseOffset = 0;
+    cache.reparseLineBase = 0;
+    cache.finalizedHi0UiCount = 0;
+  }
+
+  const { lines, offsets } = scanLinesWithOffsets(source, cache.reparseOffset);
+  const tailSegments = parseLinesToSegments(
+    lines,
+    offsets,
+    source,
+    cache.reparseLineBase,
+    cache.finalizedHi0UiCount,
+  );
+
+  let newlyFinalized = 0;
+  while (newlyFinalized < tailSegments.length) {
+    const seg = tailSegments[newlyFinalized];
+    const localEndLine = seg.endLine - cache.reparseLineBase;
+    if (!isSegmentFinalized(seg, lines, localEndLine)) {
+      break;
+    }
+    newlyFinalized += 1;
+  }
+
+  const newlyFinalizedStart = cache.finalizedSegments.length;
+  if (newlyFinalized > 0) {
+    for (let idx = 0; idx < newlyFinalized; idx++) {
+      const seg = tailSegments[idx];
+      cache.finalizedSegments.push(seg);
+      if (seg.hi0UiIndex !== null) {
+        cache.finalizedHi0UiCount += 1;
+      }
+    }
+    const lastFinalized = tailSegments[newlyFinalized - 1];
+    cache.reparseLineBase = lastFinalized.endLine;
+    cache.reparseOffset = lastFinalized.endOffset;
+  }
+
+  cache.activeSegments = newlyFinalized > 0 ? tailSegments.slice(newlyFinalized) : tailSegments;
+  cache.prevSource = source;
+
+  return {
+    reset: !isAppend,
+    finalizedSegments: cache.finalizedSegments,
+    newlyFinalizedStart,
+    activeSegments: cache.activeSegments,
+  };
+}
+
+export function parseMarkdownBlocks(source: string): MarkdownBlockToken[] {
+  const { lines, offsets } = scanLinesWithOffsets(source, 0);
+  return parseLinesToSegments(lines, offsets, source, 0, 0).map((seg) => seg.token);
 }
