@@ -798,7 +798,9 @@ pub fn classify_hub_status_probe(
     let Ok(json) = serde_json::from_str::<serde_json::Value>(body.trim()) else {
         return HubProbeResult::NotHi0;
     };
-    if json.get("ok").and_then(|v| v.as_bool()) != Some(true) || json.get("control").is_none() {
+    if json.get("ok").and_then(|v| v.as_bool()) != Some(true)
+        || (json.get("control").is_none() && json.get("degradedSubsystems").is_none())
+    {
         return HubProbeResult::NotHi0;
     }
     let found_version = json
@@ -807,18 +809,28 @@ pub fn classify_hub_status_probe(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     // Never reuse a stale Hub left over from a previous Hi0 version after an in-place upgrade
-    if found_version.as_deref() != Some(expected_version) {
+    // (including pre-/api/health-control v0.4.0 Hubs that returned degradedSubsystems without control).
+    if found_version.as_deref() != Some(expected_version) || json.get("control").is_none() {
         return HubProbeResult::StaleVersion { found_version };
     }
     let auth_required = json
         .get("authRequired")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let vm_wayland_ready = json
+        .get("vmWaylandReady")
+        .and_then(|v| v.as_bool())
+        .or_else(|| {
+            json.get("vm")
+                .and_then(|v| v.get("waylandReady"))
+                .and_then(|v| v.as_bool())
+        })
+        .unwrap_or(false);
     let mut needs_onboarding = match json.get("spaceInitialized").and_then(|v| v.as_bool()) {
         Some(initialized) => !initialized,
         None => first_run_uninitialized,
     };
-    if !needs_onboarding {
+    if !needs_onboarding && !vm_wayland_ready {
         if let Some(bootstrap) = json.get("bootstrap").and_then(|v| v.as_object()) {
             let ready = bootstrap
                 .get("ready")
@@ -869,7 +881,7 @@ pub fn probe_hub_status_detailed_with_timeout(port: u16, timeout: Duration) -> H
     let _ = stream.set_read_timeout(Some(remaining));
     let _ = stream.set_write_timeout(Some(remaining));
     let req =
-        format!("GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+        format!("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
     if stream.write_all(req.as_bytes()).is_err() {
         return HubProbeResult::NotHi0;
     }

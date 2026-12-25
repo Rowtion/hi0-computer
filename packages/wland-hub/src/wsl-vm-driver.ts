@@ -749,6 +749,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
   } | null = null;
   private lastEntryStderr = '';
   private lastImportedArchivePath: string | null = null;
+  private pendingIsVmRunning: Promise<boolean> | null = null;
 
   constructor(options: WslVmDriverOptions = {}) {
     super({
@@ -1263,7 +1264,13 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     return { distroName: candidateName, installDir: candidateDir };
   }
 
+  override invalidateProbeCache(opts?: { keepEngine?: boolean }): void {
+    super.invalidateProbeCache(opts);
+    this.pendingIsVmRunning = null;
+  }
+
   private async terminateAndUnregisterDistro(distro: string): Promise<void> {
+    this.invalidateProbeCache({ keepEngine: true });
     try {
       await this.execWslFn(['--terminate', distro], 15_000);
     } catch {
@@ -1284,6 +1291,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
         // Ignore
       }
     }
+    this.invalidateProbeCache({ keepEngine: true });
   }
 
   private removeDirBestEffort(dirPath: string): void {
@@ -1455,19 +1463,41 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     await this.retireOldDistrosAfterSwap(staged);
   }
 
-  async isVmRunning(): Promise<boolean> {
+  async isVmRunning(opts?: { bypassCache?: boolean }): Promise<boolean> {
     if (this.localMode) {
       return (await this.fetchGuestHealth()) !== null;
     }
-    try {
-      const { stdout } = await this.execWslFn(['--list', '--running', '--quiet'], 10_000);
-      const running = parseWslDistroList(stdout);
-      const isRunning = running.some((name) => name.toLowerCase() === this.distroName.toLowerCase());
-      this.setCachedVmRunning(isRunning);
-      return isRunning;
-    } catch {
-      return false;
+    if (!opts?.bypassCache) {
+      const cached = this.getCachedVmRunning();
+      if (cached !== undefined) {
+        return cached;
+      }
+      if (this.pendingIsVmRunning) {
+        return this.pendingIsVmRunning;
+      }
     }
+    const runProbe = async (): Promise<boolean> => {
+      try {
+        const { stdout } = await this.execWslFn(['--list', '--running', '--quiet'], 10_000);
+        const running = parseWslDistroList(stdout);
+        const isRunning = running.some(
+          (name) => name.toLowerCase() === this.distroName.toLowerCase(),
+        );
+        if (this.pendingIsVmRunning === job) {
+          this.setCachedVmRunning(isRunning);
+        }
+        return isRunning;
+      } catch {
+        return false;
+      }
+    };
+    const job = runProbe().finally(() => {
+      if (this.pendingIsVmRunning === job) {
+        this.pendingIsVmRunning = null;
+      }
+    });
+    this.pendingIsVmRunning = job;
+    return job;
   }
 
   async inspectRunningMappedPorts(): Promise<{
@@ -1566,6 +1596,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
 
     // Ensure any stale instance of our distro is terminated cleanly before starting fresh mounts
     if (await this.isVmRunning()) {
+      this.invalidateProbeCache({ keepEngine: true });
       try {
         await this.execWslFn(['--terminate', this.distroName], 15_000);
       } catch {
@@ -1590,6 +1621,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       proc.stdin.end(`${this.launcherToken}\n`);
     }
     this.guestEntryProc = proc;
+    this.invalidateProbeCache({ keepEngine: true });
     this.activeMappedPorts = {
       displayPort: this.displayPort,
       launcherPort: this.launcherPort,
@@ -1608,6 +1640,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       if (this.guestEntryProc === proc) {
         this.guestEntryProc = null;
         this.clearCachedStatus();
+        this.invalidateProbeCache({ keepEngine: true });
         this.resetShellDispatcher();
       }
       if (typeof code === 'number' && code !== 0 && this.lastEntryStderr.trim()) {
@@ -1777,6 +1810,8 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       await this.execWslFn(['--terminate', this.distroName], 20_000);
     } catch {
       // Ignore if already stopped
+    } finally {
+      this.invalidateProbeCache({ keepEngine: true });
     }
   }
 
