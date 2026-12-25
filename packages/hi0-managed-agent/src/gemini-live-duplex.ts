@@ -33,7 +33,7 @@ import {
   buildRememberPreferenceParametersSchema,
   buildSynthesizeIntelligentUiParametersSchema,
 } from './tool-schemas.js';
-import { redactSecrets } from './untrusted.js';
+import { redactSecrets } from './secret-redaction.js';
 
 export const GEMINI_LIVE_DUPLEX_DEFAULT_MODEL = 'gemini-live-duplex-1';
 export const GEMINI_LIVE_MULTILINGUAL_MODEL = 'gemini-live-1';

@@ -49,7 +49,7 @@ import {
   type IntelligentUiSynthesisMode,
   type IntelligentUiSynthesisRequest,
 } from './ui-synthesizer.js';
-import { redactSecrets } from './untrusted.js';
+import { redactSecrets } from './secret-redaction.js';
 
 export interface ManagedStageFrame {
   mimeType: string;

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { normalizeHi0UiDocument, type Hi0UiDocument } from '@hi0/protocol/intelligent-ui';
-import { redactSecrets } from './untrusted.js';
+import { redactSecrets } from './secret-redaction.js';
 
 export interface LiveVisualOutputPayload {
   id: string;

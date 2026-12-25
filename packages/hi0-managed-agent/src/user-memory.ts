@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { redactSecrets } from './untrusted.js';
+import { redactSecrets } from './secret-redaction.js';
 
 export const USER_PROFILE_REL_PATH = '.hi0/USER_PROFILE.md';
 export const MAX_USER_PROFILE_ENTRIES = 40;
