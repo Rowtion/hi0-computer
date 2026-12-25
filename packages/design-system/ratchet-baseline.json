@@ -176,7 +176,7 @@
       "rawButtons": 1
     },
     "apps/space-console/src/settings/SettingsModal.tsx": {
-      "rawButtons": 10
+      "rawButtons": 8
     },
     "apps/space-console/src/settings/WallpaperSettingsSection.tsx": {
       "rawButtons": 4,

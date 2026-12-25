@@ -4,6 +4,7 @@ import { createServer, type IncomingMessage } from 'node:http';
 import type { AddressInfo, Socket } from 'node:net';
 import { after, describe, it } from 'node:test';
 import type { Duplex } from 'node:stream';
+import { SETTINGS_OPEN_TARGETS } from '@hi0/protocol';
 import {
   applySubtitleStylePatch,
   buildDeliverableMarkdownFilename,
@@ -1648,6 +1649,19 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     assert.ok(
       systemTool?.parameters?.properties && 'subtitleScale' in systemTool.parameters.properties,
       'configure_system schema must expose relative subtitleScale property',
+    );
+    const openSettingsProp = systemTool?.parameters?.properties?.openSettings as
+      | { enum?: unknown[] }
+      | undefined;
+    assert.deepEqual(
+      openSettingsProp?.enum,
+      [...SETTINGS_OPEN_TARGETS],
+      'configure_system.openSettings enum must match shared SETTINGS_OPEN_TARGETS registry',
+    );
+    assert.equal(
+      openSettingsProp?.enum?.includes('resources'),
+      false,
+      'configure_system.openSettings must not advertise retired resources route',
     );
     assert.ok(toolNames.includes('synthesize_intelligent_ui'));
     assert.equal(
