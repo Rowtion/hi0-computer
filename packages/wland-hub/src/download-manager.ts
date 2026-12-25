@@ -8,11 +8,167 @@ import fs, {
   statSync,
 } from 'node:fs';
 import fsPromises, { open as fsOpen, writeFile as fsWriteFile } from 'node:fs/promises';
+import { isIP } from 'node:net';
 import { dirname } from 'node:path';
 import { Readable } from 'node:stream';
 
 const RETRYABLE_FS_ERROR_CODES = new Set(['EBUSY', 'EPERM']);
 const CLEANUP_RETRY_DELAYS_MS = [25, 50, 100, 150];
+const DEFAULT_MAX_REDIRECTS = 5;
+const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
+const CROSS_ORIGIN_SAFE_HEADERS = new Set(['range', 'accept']);
+
+class RedirectValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'RedirectValidationError';
+  }
+}
+
+function isDisallowedIpv4(host: string): boolean {
+  const parts = host.split('.');
+  if (parts.length !== 4) return true;
+  const octets = parts.map((p) => Number(p));
+  if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+  const [a, b, c] = octets as [number, number, number, number];
+  if (a === 0) return true; // 0.0.0.0/8 unspecified
+  if (a === 10) return true; // 10.0.0.0/8 RFC 1918
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local / metadata
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 RFC 1918
+  if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24 IETF protocol assignments
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16 RFC 1918
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 benchmarking
+  if (a >= 224) return true; // 224.0.0.0/4 multicast & 240.0.0.0/4 reserved/broadcast
+  return false;
+}
+
+function isDisallowedIpv6(rawHost: string): boolean {
+  const normalized = rawHost.toLowerCase().split('%')[0] ?? '';
+  if (!normalized || normalized === '::' || normalized === '::1') return true;
+  // IPv4-mapped IPv6 in dotted form: ::ffff:127.0.0.1
+  const dottedMapped = normalized.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+  if (dottedMapped?.[1]) {
+    return isDisallowedIpv4(dottedMapped[1]);
+  }
+  // IPv4-mapped IPv6 in WHATWG URL normalized hex-pair form: ::ffff:7f00:1
+  const hexMapped = normalized.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+  if (hexMapped?.[1] && hexMapped[2]) {
+    const hi = Number.parseInt(hexMapped[1], 16);
+    const lo = Number.parseInt(hexMapped[2], 16);
+    const ipv4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+    return isDisallowedIpv4(ipv4);
+  }
+  const firstSegment = normalized.split(':')[0] ?? '';
+  if (firstSegment.length > 0) {
+    const firstWord = Number.parseInt(firstSegment, 16);
+    if (!Number.isNaN(firstWord)) {
+      if ((firstWord & 0xfe00) === 0xfc00) return true; // fc00::/7 unique local
+      if ((firstWord & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+      if ((firstWord & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+    }
+  }
+  return false;
+}
+
+/**
+ * Default fail-closed redirect policy used when callers omit `validateRedirectUrl`:
+ * requires HTTPS without embedded credentials and blocks loopback, private, link-local,
+ * unspecified, multicast, and internal/local hosts.
+ */
+function isSafeDefaultRedirectUrl(nextUrl: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(nextUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'https:') return false;
+  if (parsed.username || parsed.password) return false;
+
+  const rawHost = parsed.hostname.toLowerCase();
+  const host = rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost;
+  if (!host) return false;
+
+  const ipVersion = isIP(host);
+  if (ipVersion === 4) return !isDisallowedIpv4(host);
+  if (ipVersion === 6) return !isDisallowedIpv6(host);
+
+  if (
+    host === 'localhost' ||
+    host === 'ip6-localhost' ||
+    host === 'ip6-loopback' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    !host.includes('.')
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function filterCrossOriginHeaders(headers: Record<string, string>): Record<string, string> {
+  const filtered: Record<string, string> = {};
+  for (const [key, value] of Object.entries(headers)) {
+    if (CROSS_ORIGIN_SAFE_HEADERS.has(key.toLowerCase())) {
+      filtered[key] = value;
+    }
+  }
+  return filtered;
+}
+
+async function fetchWithRedirectGuard(options: {
+  fetchFn: typeof fetch;
+  url: string;
+  method?: 'GET' | 'HEAD';
+  headers?: Record<string, string>;
+  signal?: AbortSignal;
+  validateRedirectUrl?: (nextUrl: string) => boolean;
+  maxRedirects?: number;
+  onRedirectHop?: () => void;
+}): Promise<Response> {
+  const maxRedirects = options.maxRedirects ?? DEFAULT_MAX_REDIRECTS;
+  const validateRedirectUrl = options.validateRedirectUrl ?? isSafeDefaultRedirectUrl;
+  let currentUrl = options.url;
+  let currentHeaders = options.headers ? { ...options.headers } : {};
+
+  for (let hop = 0; hop <= maxRedirects; hop += 1) {
+    const candidate = await options.fetchFn(currentUrl, {
+      ...(options.method ? { method: options.method } : {}),
+      redirect: 'manual',
+      headers: Object.keys(currentHeaders).length > 0 ? currentHeaders : undefined,
+      signal: options.signal,
+    });
+    if (REDIRECT_STATUS_CODES.has(candidate.status)) {
+      await candidate.body?.cancel().catch(() => undefined);
+      const location = candidate.headers.get('location');
+      if (!location) {
+        throw new RedirectValidationError(`HTTP ${candidate.status} redirect missing Location header`);
+      }
+      let nextParsed: URL;
+      try {
+        nextParsed = new URL(location, currentUrl);
+      } catch {
+        throw new RedirectValidationError(`HTTP ${candidate.status} redirect has invalid Location header`);
+      }
+      const resolvedNext = nextParsed.toString();
+      if (!validateRedirectUrl(resolvedNext)) {
+        throw new RedirectValidationError(`Redirect points to disallowed host: ${nextParsed.hostname}`);
+      }
+      const prevOrigin = new URL(currentUrl).origin;
+      if (nextParsed.origin !== prevOrigin) {
+        currentHeaders = filterCrossOriginHeaders(currentHeaders);
+      }
+      currentUrl = resolvedNext;
+      options.onRedirectHop?.();
+      continue;
+    }
+    return candidate;
+  }
+  throw new RedirectValidationError('Too many redirects while downloading');
+}
 
 /**
  * Remove a file with bounded retries for transient Windows file-lock errors (`EBUSY` / `EPERM`).
@@ -68,7 +224,7 @@ export interface DownloadSingleStreamOptions {
   expectedSizeBytes?: number;
   /** Enable single-stream HTTP `Range: bytes=<offset>-` resume from an existing partial file. */
   resume?: boolean;
-  /** Optional redirect allowlist validator (when set, redirects are followed manually up to `maxRedirects`). */
+  /** Optional redirect validator (defaults to HTTPS-only non-private/non-loopback policy; redirects are always followed manually up to `maxRedirects`). */
   validateRedirectUrl?: (nextUrl: string) => boolean;
   maxRedirects?: number;
   onProgress?: (info: DownloadProgressInfo) => void;
@@ -87,6 +243,9 @@ export interface DownloadParallelRangesOptions {
   maxChunkRetries?: number;
   /** Include URL match check in `.chunks.json` resume metadata (defaults to true). */
   matchUrlInMeta?: boolean;
+  /** Optional redirect validator (defaults to HTTPS-only non-private/non-loopback policy; redirects are always followed manually up to `maxRedirects`). */
+  validateRedirectUrl?: (nextUrl: string) => boolean;
+  maxRedirects?: number;
   onProgress?: (info: DownloadProgressInfo) => void;
 }
 
@@ -98,9 +257,20 @@ export interface DownloadVerifiedFileOptions {
   fetchFn?: typeof fetch;
   stallTimeoutMs?: number;
   signal?: AbortSignal;
+  /** Optional redirect validator forwarded to both parallel and single-stream downloads. */
+  validateRedirectUrl?: (nextUrl: string) => boolean;
+  maxRedirects?: number;
   parallel?: Omit<
     DownloadParallelRangesOptions,
-    'url' | 'destPath' | 'fetchFn' | 'stallTimeoutMs' | 'signal' | 'expectedSizeBytes' | 'onProgress'
+    | 'url'
+    | 'destPath'
+    | 'fetchFn'
+    | 'stallTimeoutMs'
+    | 'signal'
+    | 'expectedSizeBytes'
+    | 'validateRedirectUrl'
+    | 'maxRedirects'
+    | 'onProgress'
   >;
   label?: string;
   onSourceSelected?: (info: { url: string; totalBytes: number }) => void;
@@ -244,48 +414,16 @@ export async function downloadSingleStream(
     }, stallTimeoutMs);
   };
 
-  const fetchWithOptionalRedirectGuard = async (
-    startUrl: string,
-    headers: Record<string, string>,
-  ): Promise<Response> => {
-    if (!options.validateRedirectUrl) {
-      return fetchFn(startUrl, {
-        redirect: 'follow',
-        headers: Object.keys(headers).length > 0 ? headers : undefined,
-        signal: reqController.signal,
-      });
-    }
-    const maxRedirects = options.maxRedirects ?? 5;
-    let currentUrl = startUrl;
-    for (let hop = 0; hop <= maxRedirects; hop += 1) {
-      const candidate = await fetchFn(currentUrl, {
-        redirect: 'manual',
-        headers: Object.keys(headers).length > 0 ? headers : undefined,
-        signal: reqController.signal,
-      });
-      if (
-        candidate.status === 301 ||
-        candidate.status === 302 ||
-        candidate.status === 303 ||
-        candidate.status === 307 ||
-        candidate.status === 308
-      ) {
-        const location = candidate.headers.get('location');
-        if (!location) {
-          throw new Error(`HTTP ${candidate.status} redirect missing Location header`);
-        }
-        const resolvedNext = new URL(location, currentUrl).toString();
-        if (!options.validateRedirectUrl(resolvedNext)) {
-          throw new Error(`Redirect points to disallowed host: ${new URL(resolvedNext).hostname}`);
-        }
-        currentUrl = resolvedNext;
-        resetStallTimer();
-        continue;
-      }
-      return candidate;
-    }
-    throw new Error('Too many redirects while downloading');
-  };
+  const fetchGuarded = (startUrl: string, headers: Record<string, string>): Promise<Response> =>
+    fetchWithRedirectGuard({
+      fetchFn,
+      url: startUrl,
+      headers,
+      signal: reqController.signal,
+      validateRedirectUrl: options.validateRedirectUrl,
+      maxRedirects: options.maxRedirects,
+      onRedirectHop: resetStallTimer,
+    });
 
   resetStallTimer();
   let res: Response;
@@ -294,11 +432,11 @@ export async function downloadSingleStream(
     if (resume && existingBytes > 0) {
       headers.Range = `bytes=${existingBytes}-`;
     }
-    res = await fetchWithOptionalRedirectGuard(options.url, headers);
+    res = await fetchGuarded(options.url, headers);
     if (resume && res.status === 416 && existingBytes > 0) {
       await removeFileWithRetry(options.destPath);
       existingBytes = 0;
-      res = await fetchWithOptionalRedirectGuard(options.url, {});
+      res = await fetchGuarded(options.url, {});
     }
   } catch (err) {
     if (stallTimer) clearTimeout(stallTimer);
@@ -453,7 +591,9 @@ export async function downloadParallelRanges(
   const matchUrlInMeta = options.matchUrlInMeta !== false;
 
   if (outerSignal?.aborted) {
-    return false;
+    throw outerSignal.reason instanceof Error
+      ? outerSignal.reason
+      : new Error('Download aborted');
   }
   if (
     options.expectedSizeBytes !== undefined &&
@@ -466,11 +606,24 @@ export async function downloadParallelRanges(
   let totalBytes = options.expectedSizeBytes ?? 0;
   try {
     const headCtrl = new AbortController();
-    const headTimer = setTimeout(() => headCtrl.abort(), 8_000);
+    let headTimer: ReturnType<typeof setTimeout> | null = null;
+    const resetHeadTimer = () => {
+      if (headTimer) clearTimeout(headTimer);
+      headTimer = setTimeout(() => headCtrl.abort(), 8_000);
+    };
+    resetHeadTimer();
     const onAbort = () => headCtrl.abort();
     outerSignal?.addEventListener('abort', onAbort, { once: true });
     try {
-      const headRes = await fetchFn(options.url, { method: 'HEAD', signal: headCtrl.signal });
+      const headRes = await fetchWithRedirectGuard({
+        fetchFn,
+        url: options.url,
+        method: 'HEAD',
+        signal: headCtrl.signal,
+        validateRedirectUrl: options.validateRedirectUrl,
+        maxRedirects: options.maxRedirects,
+        onRedirectHop: resetHeadTimer,
+      });
       if (!headRes.ok) return false;
       const acceptRanges = (headRes.headers.get('accept-ranges') || '').toLowerCase();
       const headerLen = Number(headRes.headers.get('content-length') || 0);
@@ -478,10 +631,20 @@ export async function downloadParallelRanges(
       if (headerLen > 0) totalBytes = headerLen;
       if (totalBytes < minParallelBytes) return false;
     } finally {
-      clearTimeout(headTimer);
+      if (headTimer) clearTimeout(headTimer);
       outerSignal?.removeEventListener('abort', onAbort);
     }
-  } catch {
+  } catch (err) {
+    if (err instanceof RedirectValidationError) {
+      throw err;
+    }
+    if (outerSignal?.aborted) {
+      throw outerSignal.reason instanceof Error
+        ? outerSignal.reason
+        : err instanceof Error
+          ? err
+          : new Error('Download aborted');
+    }
     return false;
   }
 
@@ -589,6 +752,12 @@ export async function downloadParallelRanges(
     return true;
   }
 
+  if (outerSignal?.aborted) {
+    throw outerSignal.reason instanceof Error
+      ? outerSignal.reason
+      : new Error('Download aborted');
+  }
+
   const openExisting =
     completedSet.size > 0 &&
     existsSync(options.destPath) &&
@@ -660,14 +829,24 @@ export async function downloadParallelRanges(
         const chunkCtrl = new AbortController();
         const onRunAbort = () => chunkCtrl.abort();
         runAbort.signal.addEventListener('abort', onRunAbort, { once: true });
-        let stallTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
-          chunkCtrl.abort(new Error(`Range chunk ${chunkIdx} timed out`));
-        }, chunkStallTimeoutMs);
+        let stallTimer: ReturnType<typeof setTimeout> | null = null;
+        const resetChunkStallTimer = (reason: string) => {
+          if (stallTimer) clearTimeout(stallTimer);
+          stallTimer = setTimeout(() => {
+            chunkCtrl.abort(new Error(reason));
+          }, chunkStallTimeoutMs);
+        };
+        resetChunkStallTimer(`Range chunk ${chunkIdx} timed out`);
 
         try {
-          const res = await fetchFn(options.url, {
+          const res = await fetchWithRedirectGuard({
+            fetchFn,
+            url: options.url,
             headers: { Range: `bytes=${start}-${end}` },
             signal: chunkCtrl.signal,
+            validateRedirectUrl: options.validateRedirectUrl,
+            maxRedirects: options.maxRedirects,
+            onRedirectHop: () => resetChunkStallTimer(`Range chunk ${chunkIdx} timed out`),
           });
           if (res.status !== 206 || !res.body) {
             await res.body?.cancel().catch(() => undefined);
@@ -681,10 +860,7 @@ export async function downloadParallelRanges(
               const { done, value } = await reader.read();
               if (done) break;
               if (!value || value.byteLength === 0) continue;
-              if (stallTimer) clearTimeout(stallTimer);
-              stallTimer = setTimeout(() => {
-                chunkCtrl.abort(new Error(`Range chunk ${chunkIdx} stalled`));
-              }, chunkStallTimeoutMs);
+              resetChunkStallTimer(`Range chunk ${chunkIdx} stalled`);
               await fh.write(value, 0, value.byteLength, offset);
               offset += value.byteLength;
               written += value.byteLength;
@@ -709,7 +885,11 @@ export async function downloadParallelRanges(
           return;
         } catch (err) {
           inFlightBytes.delete(chunkIdx);
-          if (runAbort.signal.aborted || attempt >= maxChunkRetries) {
+          if (
+            err instanceof RedirectValidationError ||
+            runAbort.signal.aborted ||
+            attempt >= maxChunkRetries
+          ) {
             throw err instanceof Error ? err : new Error(String(err));
           }
           await new Promise((r) => setTimeout(r, 350 * attempt));
@@ -837,6 +1017,8 @@ export async function downloadVerifiedFile(
         stallTimeoutMs: options.stallTimeoutMs,
         signal: options.signal,
         expectedSizeBytes,
+        validateRedirectUrl: options.validateRedirectUrl,
+        maxRedirects: options.maxRedirects,
         onProgress,
       };
       let inlineSha256: string | undefined;
