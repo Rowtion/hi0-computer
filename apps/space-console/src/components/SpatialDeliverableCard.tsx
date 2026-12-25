@@ -16,6 +16,7 @@ import { ChromeButton, DropdownMenu, InertLayer } from '../ui';
 import { useI18n } from '../i18n';
 import { useActionFeedback } from '../lib/action-feedback';
 import { useCopyFeedback } from '../lib/clipboard';
+import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { appendViewerTokenToUrl, hubFetch } from '../lib/hub-auth';
 import { normalizeWorkspaceRel } from '../lib/outputs-model';
 import { openInFinder } from '../settings/space-types';
@@ -345,21 +346,22 @@ export function SpatialDeliverableCard({
     }
   }, []);
 
-  // Escape when overflow menu is closed exits focused view (when menu is open, Radix DropdownMenu handles Escape in both tile and focused views)
-  useEffect(() => {
-    if (isTile || typeof window === 'undefined') return;
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key !== 'Escape' || ev.defaultPrevented) return;
-      if (menuOpen) return;
-      // Avoid hijacking Escape if user is typing in a table filter input
-      const activeTag = (document.activeElement?.tagName ?? '').toLowerCase();
-      if (activeTag === 'input' || activeTag === 'textarea' || activeTag === 'select') return;
-      ev.preventDefault();
-      onToggleFocus();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isTile, menuOpen, onToggleFocus]);
+  // Dismiss overflow menu before exiting focused view (in both tile and focused views); yield when typing in form controls
+  useEscapeLayer(menuOpen, ESCAPE_LAYER_PRIORITY.DELIVERABLE_MENU, () => {
+    closeOverflowMenu(true);
+  });
+
+  useEscapeLayer(!isTile && !menuOpen, ESCAPE_LAYER_PRIORITY.DELIVERABLE_FOCUS, () => {
+    const activeEl =
+      typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+    if (activeEl?.matches('input, textarea, select, [role="combobox"], [role="listbox"]')) {
+      return false;
+    }
+    onToggleFocus();
+    return true;
+  });
 
   const handleHoverUrl = useCallback(
     (url: string | null) => {
