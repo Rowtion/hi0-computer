@@ -76,15 +76,16 @@ export function DiagnosticsSettingsSection({ active }: DiagnosticsSettingsSectio
   }, [active, runDiagnostics]);
 
   useEffect(() => {
-    if (error && error !== prevErrorRef.current) {
-      const loadErrorLabel = t('settings.diagnostics.loadError');
-      const message = error === loadErrorLabel ? error : `${loadErrorLabel} ${error}`;
+    const loadErrorLabel = t('settings.diagnostics.loadError');
+    const errorText = error ? error.message?.trim() || loadErrorLabel : null;
+    if (errorText && errorText !== prevErrorRef.current) {
+      const message = errorText === loadErrorLabel ? errorText : `${loadErrorLabel} ${errorText}`;
       announce(message, {
         politeness: 'assertive',
         dedupeKey: 'diagnostics:error',
       });
     }
-    prevErrorRef.current = error;
+    prevErrorRef.current = errorText;
   }, [announce, error, t]);
 
   useEffect(() => {

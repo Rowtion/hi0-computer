@@ -138,15 +138,24 @@ export function LiveSubtitleOverlay({
     }
 
     if (isFinal) {
-      const delta = extractUnannouncedSubtitleDelta(lastAnnouncedSubtitleRef.current, normalized);
-      if (delta) {
-        lastAnnouncedSubtitleRef.current = normalized;
-        announce(delta, {
+      const flushFinal = () => {
+        const delta = extractUnannouncedSubtitleDelta(lastAnnouncedSubtitleRef.current, normalized);
+        if (!delta) return;
+        const accepted = announce(delta, {
           politeness: 'polite',
           dedupeKey: 'live-subtitle:final',
           throttleMs: SUBTITLE_FINAL_THROTTLE_MS,
         });
-      }
+        if (accepted !== false) {
+          lastAnnouncedSubtitleRef.current = normalized;
+        } else {
+          subtitleDebounceRef.current = setTimeout(() => {
+            subtitleDebounceRef.current = null;
+            flushFinal();
+          }, SUBTITLE_FINAL_THROTTLE_MS + 10);
+        }
+      };
+      flushFinal();
       return;
     }
 
@@ -159,20 +168,27 @@ export function LiveSubtitleOverlay({
       return;
     }
 
-    subtitleDebounceRef.current = setTimeout(() => {
-      subtitleDebounceRef.current = null;
-      const pendingDelta = extractUnannouncedSubtitleDelta(
-        lastAnnouncedSubtitleRef.current,
-        normalized,
-      );
-      if (!pendingDelta) return;
-      lastAnnouncedSubtitleRef.current = normalized;
-      announce(pendingDelta, {
-        politeness: 'polite',
-        dedupeKey: 'live-subtitle:sentence',
-        throttleMs: SUBTITLE_SENTENCE_THROTTLE_MS,
-      });
-    }, SUBTITLE_SENTENCE_DEBOUNCE_MS);
+    const scheduleSentenceFlush = (delayMs: number) => {
+      subtitleDebounceRef.current = setTimeout(() => {
+        subtitleDebounceRef.current = null;
+        const pendingDelta = extractUnannouncedSubtitleDelta(
+          lastAnnouncedSubtitleRef.current,
+          normalized,
+        );
+        if (!pendingDelta) return;
+        const accepted = announce(pendingDelta, {
+          politeness: 'polite',
+          dedupeKey: 'live-subtitle:sentence',
+          throttleMs: SUBTITLE_SENTENCE_THROTTLE_MS,
+        });
+        if (accepted !== false) {
+          lastAnnouncedSubtitleRef.current = normalized;
+        } else {
+          scheduleSentenceFlush(SUBTITLE_SENTENCE_THROTTLE_MS);
+        }
+      }, delayMs);
+    };
+    scheduleSentenceFlush(SUBTITLE_SENTENCE_DEBOUNCE_MS);
   }, [announce, displayText, isFinal]);
 
   useEffect(() => {
