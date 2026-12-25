@@ -8,8 +8,10 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from .atspi_bridge import (
         _ATSPI_ALIAS_GROUPS,
+        _ATSPI_ERRORS,
         _ATSPI_REVERSE_DNS_TLDS,
         AtspiBridge,
+        AtspiBridgeError,
         _atspi_app_matches,
         _atspi_candidate_tokens,
         _atspi_title_matches,
@@ -59,8 +61,10 @@ def set_launcher_attr(name: str, value: Any) -> None:
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "_ATSPI_ALIAS_GROUPS": ("atspi_bridge", "_ATSPI_ALIAS_GROUPS"),
+    "_ATSPI_ERRORS": ("atspi_bridge", "_ATSPI_ERRORS"),
     "_ATSPI_REVERSE_DNS_TLDS": ("atspi_bridge", "_ATSPI_REVERSE_DNS_TLDS"),
     "AtspiBridge": ("atspi_bridge", "AtspiBridge"),
+    "AtspiBridgeError": ("atspi_bridge", "AtspiBridgeError"),
     "_atspi_app_matches": ("atspi_bridge", "_atspi_app_matches"),
     "_atspi_candidate_tokens": ("atspi_bridge", "_atspi_candidate_tokens"),
     "_atspi_title_matches": ("atspi_bridge", "_atspi_title_matches"),
@@ -112,9 +116,11 @@ __all__ = [
     "LOCAL_THEMES_DIR",
     "PROC_NET_TCP_PATHS",
     "_ATSPI_ALIAS_GROUPS",
+    "_ATSPI_ERRORS",
     "_ATSPI_REVERSE_DNS_TLDS",
     "_DEV_PORT_RESERVED",
     "AtspiBridge",
+    "AtspiBridgeError",
     "_atspi_app_matches",
     "_atspi_candidate_tokens",
     "_atspi_title_matches",

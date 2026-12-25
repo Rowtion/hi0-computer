@@ -674,16 +674,10 @@
 @keyframes hi0CardAuraPulse {
   0%,
   100% {
-    box-shadow:
-      0 0 0 3px color-mix(in oklab, var(--hi0-accent) 44%, transparent),
-      0 0 28px 6px color-mix(in oklab, var(--hi0-accent) 30%, transparent),
-      var(--hi0-shadow-float);
+    opacity: 0.38;
   }
   50% {
-    box-shadow:
-      0 0 0 5px color-mix(in oklab, var(--hi0-accent) 68%, transparent),
-      0 0 44px 12px color-mix(in oklab, var(--hi0-accent) 44%, transparent),
-      var(--hi0-shadow-float);
+    opacity: 1;
   }
 }
 
@@ -757,10 +751,8 @@
   will-change: transform;
   transition:
     transform 380ms cubic-bezier(0.22, 1, 0.36, 1),
-    border-color 180ms ease,
-    box-shadow 260ms cubic-bezier(0.22, 1, 0.36, 1),
     opacity 240ms ease,
-    filter 240ms ease;
+    border-color 180ms ease;
   cursor: pointer;
 }
 
@@ -853,8 +845,22 @@
     var(--hi0-shadow-float);
 }
 
+.hi0-browser-spatial-card[data-ai-active='true']::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  border-radius: inherit;
+  pointer-events: none;
+  will-change: opacity;
+  opacity: 0.72;
+  box-shadow:
+    inset 0 0 0 2px color-mix(in oklab, var(--hi0-wallpaper-accent, var(--hi0-accent)) 68%, transparent),
+    inset 0 0 24px 2px color-mix(in oklab, var(--hi0-wallpaper-accent, var(--hi0-accent)) 36%, transparent);
+}
+
 @media (prefers-reduced-motion: no-preference) {
-  .hi0-browser-spatial-card[data-ai-active='true'] {
+  .hi0-browser-spatial-card[data-ai-active='true']::after {
     animation: hi0CardAuraPulse 2.4s ease-in-out infinite;
   }
 }
@@ -1768,10 +1774,28 @@
 
 .hi0-spatial-deliverable[data-streaming='true'] {
   border-color: color-mix(in oklab, var(--hi0-accent) 64%, var(--hi0-border-strong));
+  box-shadow:
+    0 0 0 4px color-mix(in oklab, var(--hi0-accent) 44%, transparent),
+    0 0 36px 8px color-mix(in oklab, var(--hi0-accent) 28%, transparent),
+    var(--hi0-shadow-float);
+}
+
+.hi0-spatial-deliverable[data-streaming='true']::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  border-radius: inherit;
+  pointer-events: none;
+  will-change: opacity;
+  opacity: 0.72;
+  box-shadow:
+    inset 0 0 0 2px color-mix(in oklab, var(--hi0-accent) 64%, transparent),
+    inset 0 0 24px 2px color-mix(in oklab, var(--hi0-accent) 32%, transparent);
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  .hi0-spatial-deliverable[data-streaming='true'] {
+  .hi0-spatial-deliverable[data-streaming='true']::after {
     animation: hi0CardAuraPulse 2.8s ease-in-out infinite;
   }
 }
@@ -2696,6 +2720,8 @@
   }
   .hi0-browser-tab-spinner,
   .hi0-browser-progress[data-loading='true'] .hi0-browser-progress__bar,
+  .hi0-browser-spatial-card[data-ai-active='true']::after,
+  .hi0-spatial-deliverable[data-streaming='true']::after,
   .hi0-spatial-deliverable__building-bar,
   .hi0-spatial-switcher-dot {
     animation: none;

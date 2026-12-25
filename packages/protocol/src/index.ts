@@ -238,6 +238,21 @@ export interface PendingHostFolderLinkRequest {
   requestedAt: number;
 }
 
+export interface RuntimeVmReadiness {
+  vmRunning: boolean;
+  waylandReady: boolean;
+  lifecycleState: 'running' | 'paused' | 'stopped';
+}
+
+export interface RuntimeBootstrapReadiness {
+  phase: string;
+  ready: boolean;
+  percent: number;
+  needsReboot: boolean;
+  error: string | null;
+  errorCode: string | null;
+}
+
 export type HubServerEvent =
   | {
       type: 'session.state';
@@ -252,6 +267,12 @@ export type HubServerEvent =
         reason: string;
         deadlineAt?: number | null;
       };
+    }
+  | {
+      type: 'runtime.readiness';
+      seq: number;
+      vm?: RuntimeVmReadiness;
+      bootstrap?: RuntimeBootstrapReadiness;
     }
   | {
       type: 'windows.sync';
