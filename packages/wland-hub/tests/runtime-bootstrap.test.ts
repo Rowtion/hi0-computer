@@ -1426,18 +1426,20 @@ input.pipe(zlib.createZstdCompress()).pipe(process.stdout);
     const scriptPath = resolve(import.meta.dirname, '../../../scripts/export-runtime-image.sh');
 
     // 1. Default compression (zstd) for both OCI and WSL2 rootfs
-    execFileSync('bash', [scriptPath], {
-      env: {
-        ...process.env,
-        PATH: `${fakeBin}:${process.env.PATH ?? '/usr/bin:/bin'}`,
-        HI0_EXPORT_ENGINE: 'docker',
-        HI0_EXPORT_FORMAT: 'both',
-        HI0_RUNTIME_ARCH: 'amd64',
-        HI0_VM_IMAGE: 'hi0-runtime:v1',
-        HI0_RELEASE_OUT_DIR: outDirZstd,
-      },
-      stdio: 'pipe',
-    });
+    for (const exportFormat of ['oci', 'wsl-rootfs'] as const) {
+      execFileSync('bash', [scriptPath], {
+        env: {
+          ...process.env,
+          PATH: `${fakeBin}:${process.env.PATH ?? '/usr/bin:/bin'}`,
+          HI0_EXPORT_ENGINE: 'docker',
+          HI0_EXPORT_FORMAT: exportFormat,
+          HI0_RUNTIME_ARCH: 'amd64',
+          HI0_VM_IMAGE: 'hi0-runtime:v1',
+          HI0_RELEASE_OUT_DIR: outDirZstd,
+        },
+        stdio: 'pipe',
+      });
+    }
 
     const zstOciPath = join(outDirZstd, 'hi0-runtime-v1-amd64.tar.zst');
     const zstWslPath = join(outDirZstd, 'hi0-runtime-v1-amd64-rootfs.tar.zst');
@@ -1511,6 +1513,146 @@ input.pipe(zlib.createZstdCompress()).pipe(process.stdout);
     assert.match(gzManifest.url ?? '', /hi0-runtime-v1-arm64\.tar\.gz$/);
     assert.equal(gzManifest.platforms?.['linux/arm64:oci']?.compression, 'gzip');
     assert.equal(gzManifest.platforms?.['linux/arm64:oci']?.sha256, expectedGzSha);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('scripts/export-runtime-image.sh builds wsl-vhdx with ext4 /etc/wsl.conf hardening verification and rejects missing hardening', () => {
+  if (process.platform !== 'linux') return;
+  const hasE2fsTools =
+    (existsSync('/sbin/mke2fs') || existsSync('/usr/sbin/mke2fs') || existsSync('/opt/android-sdk/platform-tools/mke2fs')) &&
+    (existsSync('/sbin/debugfs') || existsSync('/usr/sbin/debugfs'));
+  if (!hasE2fsTools) return;
+
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-export-vhdx-test-'));
+  try {
+    const fakeBin = join(dir, 'bin');
+    const outDir = join(dir, 'out');
+    const rootfsFixture = join(dir, 'fixture-rootfs');
+    mkdirSync(fakeBin, { recursive: true });
+    mkdirSync(outDir, { recursive: true });
+    mkdirSync(join(rootfsFixture, 'etc'), { recursive: true });
+
+    const validWslConf = '[automount]\nenabled = false\n\n[interop]\nenabled = false\nappendWindowsPath = false\n';
+    writeFileSync(join(rootfsFixture, 'etc', 'wsl.conf'), validWslConf, 'utf8');
+
+    const stubDocker = join(fakeBin, 'docker');
+    writeFileSync(
+      stubDocker,
+      `#!/usr/bin/env bash
+set -euo pipefail
+case "\${1:-}" in
+  create)
+    echo "fake-cid-123"
+    ;;
+  export)
+    tar -cf - -C "$HI0_TEST_ROOTFS_DIR" .
+    ;;
+  rm)
+    exit 0
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+`,
+      'utf8',
+    );
+    chmodSync(stubDocker, 0o755);
+
+    const stubQemuImg = join(fakeBin, 'qemu-img');
+    writeFileSync(
+      stubQemuImg,
+      `#!/usr/bin/env bash
+set -euo pipefail
+# Verify expected subformat=dynamic flag and copy raw image to destination vhdx
+if [[ "$*" != *"convert -f raw -O vhdx -o subformat=dynamic"* ]]; then
+  echo "Unexpected qemu-img args: $*" >&2
+  exit 1
+fi
+src="\${@: -2:1}"
+dst="\${@: -1:1}"
+cp "$src" "$dst"
+`,
+      'utf8',
+    );
+    chmodSync(stubQemuImg, 0o755);
+
+    const scriptPath = resolve(import.meta.dirname, '../../../scripts/export-runtime-image.sh');
+    execFileSync('bash', [scriptPath], {
+      env: {
+        ...process.env,
+        PATH: `${fakeBin}:${process.env.PATH ?? '/usr/bin:/bin:/sbin:/usr/sbin'}`,
+        HI0_TEST_ROOTFS_DIR: rootfsFixture,
+        HI0_ALLOW_UNPRIVILEGED_VHDX_TEST: '1',
+        HI0_EXPORT_ENGINE: 'docker',
+        HI0_EXPORT_FORMAT: 'wsl-vhdx',
+        HI0_RUNTIME_ARCH: 'amd64',
+        HI0_VM_IMAGE: 'hi0-runtime:v1',
+        HI0_VHDX_SIZE_MB: '8',
+        HI0_RELEASE_OUT_DIR: outDir,
+      },
+      stdio: 'pipe',
+    });
+
+    const vhdxGzPath = join(outDir, 'hi0-runtime-v1-amd64.vhdx.gz');
+    const shaPath = `${vhdxGzPath}.sha256`;
+    const manifestPath = join(outDir, 'manifest.json');
+    assert.equal(existsSync(vhdxGzPath), true, 'expected hi0-runtime-v1-amd64.vhdx.gz');
+    assert.equal(existsSync(shaPath), true, 'expected .vhdx.gz.sha256 sidecar');
+    const gzBytes = readFileSync(vhdxGzPath);
+    const expectedSha = createHash('sha256').update(gzBytes).digest('hex');
+    assert.equal(readFileSync(shaPath, 'utf8').trim(), `${expectedSha}  hi0-runtime-v1-amd64.vhdx.gz`);
+
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
+      platforms?: Record<
+        string,
+        {
+          format?: string;
+          compression?: string;
+          sha256?: string;
+          sizeBytes?: number;
+          uncompressedSizeBytes?: number;
+          url?: string;
+        }
+      >;
+    };
+    const entry = manifest.platforms?.['linux/amd64:wsl-vhdx'];
+    assert.ok(entry, 'manifest must contain linux/amd64:wsl-vhdx');
+    assert.equal(entry.format, 'wsl-vhdx');
+    assert.equal(entry.compression, 'gzip');
+    assert.equal(entry.sha256, expectedSha);
+    assert.equal(entry.sizeBytes, gzBytes.byteLength);
+    assert.ok(typeof entry.uncompressedSizeBytes === 'number' && entry.uncompressedSizeBytes > 0);
+    assert.match(entry.url ?? '', /hi0-runtime-v1-amd64\.vhdx\.gz$/);
+
+    // Tamper /etc/wsl.conf so automount is enabled and verify export fails before publishing
+    writeFileSync(
+      join(rootfsFixture, 'etc', 'wsl.conf'),
+      '[automount]\nenabled = true\n\n[interop]\nenabled = false\nappendWindowsPath = false\n',
+      'utf8',
+    );
+    const badOutDir = join(dir, 'bad-out');
+    mkdirSync(badOutDir, { recursive: true });
+    assert.throws(() => {
+      execFileSync('bash', [scriptPath], {
+        env: {
+          ...process.env,
+          PATH: `${fakeBin}:${process.env.PATH ?? '/usr/bin:/bin:/sbin:/usr/sbin'}`,
+          HI0_TEST_ROOTFS_DIR: rootfsFixture,
+        HI0_ALLOW_UNPRIVILEGED_VHDX_TEST: '1',
+          HI0_EXPORT_ENGINE: 'docker',
+          HI0_EXPORT_FORMAT: 'wsl-vhdx',
+          HI0_RUNTIME_ARCH: 'amd64',
+          HI0_VM_IMAGE: 'hi0-runtime:v1',
+          HI0_VHDX_SIZE_MB: '8',
+          HI0_RELEASE_OUT_DIR: badOutDir,
+        },
+        stdio: 'pipe',
+      });
+    }, /automount|enabled/i);
+    assert.equal(existsSync(join(badOutDir, 'hi0-runtime-v1-amd64.vhdx.gz')), false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

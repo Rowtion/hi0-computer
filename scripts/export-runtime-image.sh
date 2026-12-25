@@ -4,11 +4,13 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 IMAGE_REF="${HI0_VM_IMAGE:-hi0-runtime:v1}"
 ARCH="${HI0_RUNTIME_ARCH:-arm64}"
-# Format: oci | wsl-rootfs | both (default: oci on macOS Apple container, both on Docker)
+# Format: oci | wsl-rootfs | wsl-vhdx | both | all (default: oci on macOS Apple container)
 ENGINE="${HI0_EXPORT_ENGINE:-auto}"
 FORMAT="${HI0_EXPORT_FORMAT:-oci}"
-# Archive compression: zstd (default) | gzip | none
+# Archive compression for OCI & WSL2 rootfs: zstd (default) | gzip | none
 OCI_COMPRESSION="${HI0_OCI_COMPRESSION:-zstd}"
+# Virtual disk size in MiB for dynamic ext4.vhdx (sparse on disk)
+VHDX_SIZE_MB="${HI0_VHDX_SIZE_MB:-32768}"
 VERSION="${HI0_RUNTIME_VERSION:-1.1.0}"
 BASE_URL="${HI0_RELEASE_BASE_URL:-https://dl.hi0.app/runtime/v1}"
 OUT_DIR="${HI0_RELEASE_OUT_DIR:-$ROOT_DIR/dist/release/runtime/v1}"
@@ -37,14 +39,53 @@ if ! command -v python3 >/dev/null 2>&1; then
   exit 1
 fi
 
-if [[ "$OCI_COMPRESSION" == "gzip" ]] && ! command -v gzip >/dev/null 2>&1; then
-  echo "Error: required command 'gzip' not found in PATH." >&2
-  exit 1
+if [[ "$FORMAT" == "oci" || "$FORMAT" == "wsl-rootfs" || "$FORMAT" == "both" || "$FORMAT" == "all" ]]; then
+  if [[ "$OCI_COMPRESSION" == "gzip" ]] && ! command -v gzip >/dev/null 2>&1; then
+    echo "Error: required command 'gzip' not found in PATH." >&2
+    exit 1
+  fi
+  if [[ "$OCI_COMPRESSION" == "zstd" ]] && ! command -v zstd >/dev/null 2>&1; then
+    echo "Error: required command 'zstd' not found in PATH." >&2
+    exit 1
+  fi
 fi
-if [[ "$OCI_COMPRESSION" == "zstd" ]] && ! command -v zstd >/dev/null 2>&1; then
-  echo "Error: required command 'zstd' not found in PATH." >&2
-  exit 1
+
+if [[ "$FORMAT" == "wsl-vhdx" || "$FORMAT" == "both" || "$FORMAT" == "all" ]]; then
+  if ! command -v gzip >/dev/null 2>&1; then
+    echo "Error: required command 'gzip' not found in PATH." >&2
+    exit 1
+  fi
 fi
+
+resolve_sbin_cmd() {
+  local name="$1"
+  if command -v "$name" >/dev/null 2>&1; then
+    command -v "$name"
+    return 0
+  fi
+  if [[ -x "/sbin/$name" ]]; then
+    printf '%s\n' "/sbin/$name"
+    return 0
+  fi
+  if [[ -x "/usr/sbin/$name" ]]; then
+    printf '%s\n' "/usr/sbin/$name"
+    return 0
+  fi
+  return 1
+}
+
+run_root() {
+  if [[ "$(id -u)" -eq 0 ]]; then
+    "$@"
+  elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+    sudo "$@"
+  elif [[ "${HI0_ALLOW_UNPRIVILEGED_VHDX_TEST:-0}" == "1" ]]; then
+    "$@"
+  else
+    echo "Error: wsl-vhdx export requires root privileges or passwordless sudo (-n) to preserve root ownership and setuid bits." >&2
+    exit 1
+  fi
+}
 
 compute_sha256() {
   local f="$1"
@@ -67,6 +108,7 @@ mkdir -p "$OUT_DIR"
 CLEANUP_TMP_TAR=""
 CLEANUP_RAW_TMP_TAR=""
 CLEANUP_CONTAINER_ID=""
+CLEANUP_VHDX_WORK_DIR=""
 
 cleanup_exports() {
   if [[ -n "$CLEANUP_CONTAINER_ID" ]]; then
@@ -80,6 +122,10 @@ cleanup_exports() {
   if [[ -n "$CLEANUP_RAW_TMP_TAR" ]]; then
     rm -f "$CLEANUP_RAW_TMP_TAR"
     CLEANUP_RAW_TMP_TAR=""
+  fi
+  if [[ -n "$CLEANUP_VHDX_WORK_DIR" ]]; then
+    run_root rm -rf "$CLEANUP_VHDX_WORK_DIR" 2>/dev/null || rm -rf "$CLEANUP_VHDX_WORK_DIR" 2>/dev/null || true
+    CLEANUP_VHDX_WORK_DIR=""
   fi
 }
 trap cleanup_exports EXIT
@@ -185,6 +231,119 @@ export_wsl_rootfs() {
   echo "  WSL2 SHA-256: $sha256"
 }
 
+verify_ext4_wsl_conf() {
+  local raw_img="$1"
+  local debugfs_bin="$2"
+  local wsl_conf_content
+  if ! wsl_conf_content="$("$debugfs_bin" -R "cat /etc/wsl.conf" "$raw_img" 2>/dev/null)"; then
+    echo "Error: failed to read /etc/wsl.conf from generated ext4 image $raw_img" >&2
+    exit 1
+  fi
+  if [[ -z "$wsl_conf_content" ]]; then
+    echo "Error: /etc/wsl.conf is missing or empty inside generated ext4 image $raw_img" >&2
+    exit 1
+  fi
+  python3 - "$wsl_conf_content" <<'PY'
+import configparser, sys
+
+raw = sys.argv[1]
+cfg = configparser.ConfigParser()
+cfg.read_string(raw)
+
+def assert_false(section: str, key: str) -> None:
+    if not cfg.has_section(section):
+        raise SystemExit(f"Error: /etc/wsl.conf missing [{section}] section")
+    val = cfg.get(section, key, fallback="").strip().lower()
+    if val != "false":
+        raise SystemExit(f"Error: /etc/wsl.conf [{section}] {key} must be 'false', got {val!r}")
+
+assert_false("automount", "enabled")
+assert_false("interop", "enabled")
+assert_false("interop", "appendWindowsPath")
+print("  Verified /etc/wsl.conf hardening inside ext4 image (automount=false, interop=false, appendWindowsPath=false)")
+PY
+}
+
+export_wsl_vhdx() {
+  if [[ "$ENGINE" != "docker" ]]; then
+    echo "Error: wsl-vhdx export requires HI0_EXPORT_ENGINE=docker (docker create + docker export)." >&2
+    exit 1
+  fi
+
+  local mke2fs_bin debugfs_bin
+  if ! mke2fs_bin="$(resolve_sbin_cmd mke2fs)"; then
+    echo "Error: required command 'mke2fs' (e2fsprogs) not found in PATH or /sbin:/usr/sbin." >&2
+    exit 1
+  fi
+  if ! debugfs_bin="$(resolve_sbin_cmd debugfs)"; then
+    echo "Error: required command 'debugfs' (e2fsprogs) not found in PATH or /sbin:/usr/sbin." >&2
+    exit 1
+  fi
+  if ! command -v qemu-img >/dev/null 2>&1; then
+    echo "Error: required command 'qemu-img' (qemu-utils) not found in PATH." >&2
+    exit 1
+  fi
+
+  local vhdx_gz_name="${SAFE_STEM}-${ARCH}.vhdx.gz"
+  local vhdx_gz_path="$OUT_DIR/$vhdx_gz_name"
+  local sha_path="$OUT_DIR/${vhdx_gz_name}.sha256"
+  local tmp_vhdx_gz="$OUT_DIR/.${vhdx_gz_name}.tmp.$$"
+  local work_dir rootfs_dir raw_img tmp_vhdx cid=""
+  work_dir="$(mktemp -d "${TMPDIR:-/tmp}/hi0-vhdx-export.XXXXXX")"
+  rootfs_dir="$work_dir/rootfs"
+  raw_img="$work_dir/ext4.raw"
+  tmp_vhdx="$work_dir/ext4.vhdx"
+  mkdir -p "$rootfs_dir"
+
+  CLEANUP_TMP_TAR="$tmp_vhdx_gz"
+  CLEANUP_VHDX_WORK_DIR="$work_dir"
+
+  echo "==> Exporting sparse WSL2 ext4.vhdx.gz ($IMAGE_REF, linux/$ARCH)"
+  cid="$(docker create --platform "linux/$ARCH" "$IMAGE_REF" /bin/true)"
+  CLEANUP_CONTAINER_ID="$cid"
+  docker export "$cid" | run_root tar --numeric-owner -xpf - -C "$rootfs_dir"
+  docker rm -f "$cid" >/dev/null 2>&1 || true
+  CLEANUP_CONTAINER_ID=""
+  cid=""
+
+  local rootfs_mb target_mb
+  rootfs_mb="$(run_root du -sm "$rootfs_dir" | awk '{print $1}')"
+  target_mb="$VHDX_SIZE_MB"
+  if [[ "$rootfs_mb" =~ ^[0-9]+$ ]] && (( rootfs_mb + 2048 > target_mb )); then
+    target_mb=$(( rootfs_mb + 2048 ))
+  fi
+
+  truncate -s "${target_mb}M" "$raw_img"
+  run_root "$mke2fs_bin" -t ext4 -d "$rootfs_dir" -L hi0-runtime -m 1 -F "$raw_img" >/dev/null
+  if [[ "$(id -u)" -ne 0 ]]; then
+    run_root chown "$(id -u):$(id -g)" "$raw_img" 2>/dev/null || true
+  fi
+  run_root rm -rf "$rootfs_dir"
+
+  verify_ext4_wsl_conf "$raw_img" "$debugfs_bin"
+
+  qemu-img convert -f raw -O vhdx -o subformat=dynamic "$raw_img" "$tmp_vhdx"
+  rm -f "$raw_img"
+
+  local uncompressed_size_bytes size_bytes sha256 created_at
+  uncompressed_size_bytes="$(file_size_bytes "$tmp_vhdx")"
+  gzip -6 -c "$tmp_vhdx" > "$tmp_vhdx_gz"
+  rm -f "$tmp_vhdx"
+
+  size_bytes="$(file_size_bytes "$tmp_vhdx_gz")"
+  sha256="$(compute_sha256 "$tmp_vhdx_gz")"
+  created_at="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+  printf '%s  %s\n' "$sha256" "$vhdx_gz_name" > "$sha_path"
+  mv -f "$tmp_vhdx_gz" "$vhdx_gz_path"
+  CLEANUP_TMP_TAR=""
+  rm -rf "$work_dir"
+  CLEANUP_VHDX_WORK_DIR=""
+
+  update_manifest "linux/${ARCH}:wsl-vhdx" "$ARCH" "wsl-vhdx" "gzip" "${BASE_URL%/}/${vhdx_gz_name}" "$size_bytes" "$sha256" "$created_at" "$uncompressed_size_bytes"
+  echo "  WSL2 VHDX   : $vhdx_gz_path ($(awk "BEGIN { printf \"%.1f MB\", $size_bytes / 1048576 }"), uncompressed $(awk "BEGIN { printf \"%.1f MB\", $uncompressed_size_bytes / 1048576 }"))"
+  echo "  WSL2 SHA-256: $sha256"
+}
+
 update_manifest() {
   local platform_key="$1"
   local arch="$2"
@@ -194,8 +353,9 @@ update_manifest() {
   local size_raw="$6"
   local sha256="$7"
   local created_at="$8"
+  local uncompressed_size_raw="${9:-}"
 
-  python3 - "$MANIFEST_PATH" "$IMAGE_REF" "$VERSION" "$platform_key" "$arch" "$fmt" "$comp" "$url" "$size_raw" "$sha256" "$created_at" <<'PY'
+  python3 - "$MANIFEST_PATH" "$IMAGE_REF" "$VERSION" "$platform_key" "$arch" "$fmt" "$comp" "$url" "$size_raw" "$sha256" "$created_at" "$uncompressed_size_raw" <<'PY'
 import json, os, sys
 
 (
@@ -210,7 +370,8 @@ import json, os, sys
     size_raw,
     sha256,
     created_at,
-) = sys.argv[1:12]
+    uncompressed_size_raw,
+) = sys.argv[1:13]
 
 payload = {}
 if os.path.isfile(manifest_path):
@@ -232,6 +393,8 @@ entry = {
     "compression": comp,
     "createdAt": created_at,
 }
+if uncompressed_size_raw:
+    entry["uncompressedSizeBytes"] = int(uncompressed_size_raw)
 
 # Preserve legacy top-level fields for macOS arm64 OCI backward compatibility
 if platform_key == "linux/arm64:oci" or not payload.get("url"):
@@ -258,12 +421,23 @@ case "$FORMAT" in
   wsl-rootfs)
     export_wsl_rootfs
     ;;
+  wsl-vhdx)
+    export_wsl_vhdx
+    ;;
   both)
     export_oci
     export_wsl_rootfs
+    if [[ "$(uname -s)" == "Linux" ]]; then
+      export_wsl_vhdx
+    fi
+    ;;
+  all)
+    export_oci
+    export_wsl_rootfs
+    export_wsl_vhdx
     ;;
   *)
-    echo "Error: unknown HI0_EXPORT_FORMAT '$FORMAT' (expected oci | wsl-rootfs | both)" >&2
+    echo "Error: unknown HI0_EXPORT_FORMAT '$FORMAT' (expected oci | wsl-rootfs | wsl-vhdx | both | all)" >&2
     exit 1
     ;;
 esac

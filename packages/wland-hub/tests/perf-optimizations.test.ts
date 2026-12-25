@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 import test from 'node:test';
+import { createSandboxKernelTools } from '@hi0/managed-agent';
 import type { ActivityEntry, HubServerEvent } from '@hi0/protocol';
 import { WebSocketServer } from 'ws';
 import {
@@ -14,6 +15,7 @@ import {
 } from '../src/activity.js';
 import { CodeModeDispatcher } from '../src/code-mode-bridge.js';
 import { DeclaredOutputsStore } from '../src/declared-outputs.js';
+import { verifyDeliverableFileBeforePresent } from '../src/deliverable-quality-gate.js';
 import { HostBrowserManager } from '../src/host-browser-manager.js';
 import {
   cropRgbaImage,
@@ -36,6 +38,7 @@ import {
 } from '../src/redaction.js';
 import { ShadowCompositor } from '../src/shadow-compositor.js';
 import { ShellRunRegistry } from '../src/shell-stream.js';
+import { pruneToolResultSpillDir, spillJsonPayloadToWorkspace } from '../src/tool-result-spill.js';
 import { OsUserManager } from '../src/users.js';
 
 function localPythonSpawnSpec(runnerPyCode: string, _cwd: string) {
@@ -883,6 +886,102 @@ test('recordKernelToolActivity computes async workspaceDiff and emits it on acti
     assert.deepEqual(activityDone.entry.workspaceDiff, ['/workspace/out/kernel-artifact.txt']);
   } finally {
     await host.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('async I/O migration keeps event loop responsive during 8 MiB sandbox writes, 50-file spill prunes, and 4 MiB deliverable checks', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-async-io-el-'));
+  const measure = async (fn: () => Promise<void>) => {
+    const h = monitorEventLoopDelay({ resolution: 1 });
+    let ticks = 0;
+    const timer = setInterval(() => {
+      ticks += 1;
+    }, 1);
+    h.enable();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    ticks = 0;
+    try {
+      await fn();
+      const ticksDuringWork = ticks;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return {
+        maxLagMs: h.max / 1e6,
+        p99LagMs: h.percentile(99) / 1e6,
+        ticksDuringWork,
+      };
+    } finally {
+      h.disable();
+      clearInterval(timer);
+    }
+  };
+
+  try {
+    // 1. 8 MiB sandbox write_file yields to the event loop across async open/write/close/rename
+    const tools = createSandboxKernelTools({
+      checkControlGate: () => 'AGENT_CONTROL',
+      getWorkspaceRoot: () => tmp,
+    });
+    const writeTool = tools.find((t) => t.name === 'write_file');
+    assert.ok(writeTool, 'Expected write_file tool');
+    const payload8MiB = 'a'.repeat(8 * 1024 * 1024 - 16);
+    const writeStats = await measure(async () => {
+      for (let i = 0; i < 3; i += 1) {
+        const res: unknown = await writeTool.execute(
+          { path: `/workspace/async-bench/file_${i}.txt`, content: payload8MiB },
+          { sessionId: 'bench', executionId: `w_${i}`, signal: new AbortController().signal },
+        );
+        assert.equal(typeof res, 'string');
+      }
+    });
+    assert.ok(
+      writeStats.ticksDuringWork > 0,
+      `Expected event-loop timer ticks during 8 MiB async writes (maxLagMs=${writeStats.maxLagMs.toFixed(1)})`,
+    );
+
+    // 2. 50-file spill rotation + prune yields to the event loop and handles vanished/nonexistent dirs cleanly
+    const spillWs = join(tmp, 'spill-ws');
+    const spillPayload = JSON.stringify({ rows: 'x'.repeat(128 * 1024) });
+    for (let i = 0; i < 55; i += 1) {
+      await spillJsonPayloadToWorkspace(spillPayload, {
+        workspaceDir: spillWs,
+        runId: `seed_${i}`,
+        maxFiles: 60,
+      });
+    }
+    const spillStats = await measure(async () => {
+      for (let i = 0; i < 8; i += 1) {
+        const desc = await spillJsonPayloadToWorkspace(spillPayload, {
+          workspaceDir: spillWs,
+          runId: `rot_${i}`,
+          maxFiles: 50,
+        });
+        assert.equal(desc.truncated, true);
+      }
+    });
+    assert.ok(
+      spillStats.ticksDuringWork > 0,
+      `Expected event-loop timer ticks during 50-file async spill prunes (maxLagMs=${spillStats.maxLagMs.toFixed(1)})`,
+    );
+    await pruneToolResultSpillDir(join(tmp, 'does-not-exist'));
+
+    // 3. ~4 MiB deliverable check yields to the event loop
+    const htmlPath = join(tmp, 'deliverable_4MiB.html');
+    const htmlBody = `<!doctype html><html><body><p>Ready</p><div data-pad="${'z'.repeat(3.9 * 1024 * 1024)}"></div></body></html>`;
+    writeFileSync(htmlPath, htmlBody, 'utf8');
+    const gateStats = await measure(async () => {
+      for (let i = 0; i < 3; i += 1) {
+        const res = await verifyDeliverableFileBeforePresent(htmlPath, {
+          relOrDisplayPath: '/workspace/deliverable_4MiB.html',
+        });
+        assert.equal(res.ok, true);
+      }
+    });
+    assert.ok(
+      gateStats.ticksDuringWork > 0,
+      `Expected event-loop timer ticks during 4 MiB async deliverable checks (maxLagMs=${gateStats.maxLagMs.toFixed(1)})`,
+    );
+  } finally {
     rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
