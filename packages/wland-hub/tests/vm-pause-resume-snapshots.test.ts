@@ -2,16 +2,19 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { createServer, type Server } from 'node:http';
 import {
+  constants as fsConstants,
   existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   readlinkSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import * as fsp from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -21,6 +24,8 @@ import { ensureSpaceSubdirs } from '../src/space-config.js';
 import {
   AppleContainerVmDriver,
   assertSafeSnapshotId,
+  copyDirectoryTreeSafe,
+  restoreDirectoryTreeStaged,
   sanitizeSnapshotName,
   VmLifecycleError,
 } from '../src/vm-driver.js';
@@ -56,11 +61,12 @@ async function startFakeGuestLauncher(
   };
 }
 
-test('AppleContainerVmDriver: pause, resume, create/list/restore/delete snapshots, and staged restore rollback', async () => {
+test('AppleContainerVmDriver: pause, resume, local OCI create/list/restore/delete snapshots without image save/load, and staged restore rollback', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hi0-apple-snap-'));
   let guestHealthy = true;
   let containerRunning = true;
-  let failNextImageLoad = false;
+  let failNextRun = false;
+  const committedImages = new Set<string>();
   const calls: string[][] = [];
   const launcher = await startFakeGuestLauncher(() => guestHealthy);
 
@@ -97,6 +103,9 @@ test('AppleContainerVmDriver: pause, resume, create/list/restore/delete snapshot
           return '';
         }
         if (args[0] === 'run') {
+          if (failNextRun) {
+            throw new Error('apple container run failed');
+          }
           containerRunning = true;
           guestHealthy = true;
           return '';
@@ -104,20 +113,25 @@ test('AppleContainerVmDriver: pause, resume, create/list/restore/delete snapshot
         if (args[0] === 'commit') {
           assert.equal(args[1], vm.vmName);
           assert.ok(args[2]?.startsWith('hi0-snapshot:'), 'commit must tag hi0-snapshot:<id>');
+          committedImages.add(args[2]!);
+          return '';
+        }
+        if (args[0] === 'image' && args[1] === 'inspect') {
+          const ref = args[2]!;
+          if (committedImages.has(ref)) {
+            return JSON.stringify([{ name: ref, size: 8192 }]);
+          }
+          throw new Error('image not found');
+        }
+        if (args[0] === 'image' && args[1] === 'rm') {
+          committedImages.delete(args[args.length - 1]!);
           return '';
         }
         if (args[0] === 'image' && args[1] === 'save') {
-          const outIdx = args.indexOf('-o');
-          const outPath = outIdx >= 0 ? args[outIdx + 1] : '';
-          assert.ok(outPath, 'image save must specify -o path');
-          writeFileSync(outPath, 'fake-apple-oci-image-tar-payload', 'utf8');
-          return '';
+          throw new Error('image save must not be called for local OCI snapshots');
         }
         if (args[0] === 'image' && args[1] === 'load') {
-          if (failNextImageLoad) {
-            throw new Error('corrupt archive load failure');
-          }
-          return '';
+          throw new Error('image load must not be called when local OCI image exists');
         }
         return '';
       },
@@ -129,6 +143,9 @@ test('AppleContainerVmDriver: pause, resume, create/list/restore/delete snapshot
       allowedDomains: policy.allowedDomains,
       appliedAt: Date.now(),
     });
+    vm.loadImageArchive = async () => {
+      throw new Error('loadImageArchive must not be called when hasImage is true');
+    };
 
     // Seed initialized Hi0 workspace and userState files (including relative internal symlink & outside-escaping symlink)
     ensureSpaceSubdirs(vm.workspaceDir);
@@ -165,16 +182,46 @@ test('AppleContainerVmDriver: pause, resume, create/list/restore/delete snapshot
     assert.equal(calls.some((c) => c[0] === 'run'), false, 'resume must not recreate container');
     assert.equal(calls.some((c) => c[0] === 'delete'), false, 'resume must not delete container');
 
-    // 3. Create checkpoint including workspace (via container commit + container image save)
+    // 3. Create checkpoint including workspace (via container commit only, no container image save)
     calls.length = 0;
     const snap = await vm.createSnapshot({ name: 'Before risky edit', includeWorkspace: true });
     assert.equal(snap.name, 'Before risky edit');
     assert.equal(snap.runtime, 'apple-container');
     assert.equal(snap.artifactType, 'oci-image');
+    assert.equal(snap.artifactRef, `hi0-snapshot:${snap.id.toLowerCase()}`);
     assert.equal(snap.includesWorkspace, true);
-    assert.ok(snap.sizeBytes > 0);
+    const snapDirForSize = join(vm.getSnapshotsRootDir(), snap.id);
+    const sumRegularFiles = (root: string): number => {
+      if (!existsSync(root)) return 0;
+      let total = 0;
+      const walk = (p: string): void => {
+        for (const entry of readdirSync(p)) {
+          const full = join(p, entry);
+          const st = lstatSync(full);
+          if (st.isSymbolicLink()) continue;
+          if (st.isDirectory()) walk(full);
+          else if (st.isFile()) total += st.size;
+        }
+      };
+      walk(root);
+      return total;
+    };
+    const expectedHostBytes =
+      sumRegularFiles(join(snapDirForSize, 'user-state')) +
+      sumRegularFiles(join(snapDirForSize, 'workspace'));
+    assert.ok(expectedHostBytes > 0);
+    assert.equal(snap.sizeBytes, expectedHostBytes + 8192);
     assert.ok(calls.some((c) => c[0] === 'commit' && c[1] === vm.vmName));
-    assert.ok(calls.some((c) => c[0] === 'image' && c[1] === 'save'));
+    assert.equal(
+      calls.some((c) => c[0] === 'image' && c[1] === 'save'),
+      false,
+      'createSnapshot must not call container image save',
+    );
+    assert.equal(
+      existsSync(join(vm.getSnapshotsRootDir(), snap.id, 'image.oci.tar')),
+      false,
+      'no image.oci.tar archive should be created',
+    );
 
     const listed = await vm.listSnapshots();
     assert.equal(listed.length, 1);
@@ -184,15 +231,10 @@ test('AppleContainerVmDriver: pause, resume, create/list/restore/delete snapshot
     writeFileSync(join(vm.workspaceDir, 'notes.txt'), 'mutated-v2', 'utf8');
     writeFileSync(join(vm.userStateDir, 'prefs.json'), '{"v":2}', 'utf8');
 
-    // 4. Staged restore failure: if image load fails, active container is NOT deleted and host files roll back
+    // 4. Staged restore failure: if container run fails, host files roll back
     calls.length = 0;
-    failNextImageLoad = true;
-    await assert.rejects(() => vm.restoreSnapshot(snap.id), /corrupt archive load failure/);
-    assert.equal(
-      calls.some((c) => c[0] === 'delete'),
-      false,
-      'failed staged load must not destroy active container',
-    );
+    failNextRun = true;
+    await assert.rejects(() => vm.restoreSnapshot(snap.id), /apple container run failed/);
     assert.equal(
       readFileSync(join(vm.workspaceDir, 'notes.txt'), 'utf8'),
       'mutated-v2',
@@ -204,13 +246,22 @@ test('AppleContainerVmDriver: pause, resume, create/list/restore/delete snapshot
       'failed restore must roll back userStateDir',
     );
 
-    // 5. Successful restore reverts workspace and userState to saved checkpoint, boots from hi0-snapshot:<id>, and preserves internal relative symlinks while stripping outside symlinks
-    failNextImageLoad = false;
+    // 5. Successful restore checks hasImage(imageRef), skips loadImageArchive, boots from hi0-snapshot:<id>, and preserves internal relative symlinks while stripping outside symlinks
+    failNextRun = false;
     calls.length = 0;
     const restoredStatus = await vm.restoreSnapshot(snap.id);
     assert.equal(restoredStatus.vmRunning, true);
     assert.equal(restoredStatus.waylandReady, true);
     assert.equal(restoredStatus.lifecycleState, 'running');
+    assert.ok(
+      calls.some((c) => c[0] === 'image' && c[1] === 'inspect' && c[2] === snap.artifactRef),
+      'restore must check hasImage(imageRef)',
+    );
+    assert.equal(
+      calls.some((c) => c[0] === 'image' && c[1] === 'load'),
+      false,
+      'restore must not call image load when local image exists',
+    );
     const appleRunCall = calls.find((c) => c[0] === 'run');
     assert.ok(appleRunCall, 'restore must run restored container');
     assert.equal(
@@ -225,7 +276,7 @@ test('AppleContainerVmDriver: pause, resume, create/list/restore/delete snapshot
     assert.equal(readlinkSync(binSymlinkPath), '../pkg/cli.js');
     assert.equal(existsSync(join(vm.workspaceDir, 'escape-link')), false);
 
-    // 6. Delete checkpoint removes metadata and rootfs archive from disk
+    // 6. Delete checkpoint removes metadata from disk
     const snapDir = join(vm.getSnapshotsRootDir(), snap.id);
     assert.equal(existsSync(snapDir), true);
     const delRes = await vm.deleteSnapshot(snap.id);
@@ -448,11 +499,18 @@ test('WslVmDriver: pause/resume without unregistering, wsl --export snapshot, an
     assert.equal(resumed.lifecycleState, 'running');
     assert.equal(wslCalls.some((c) => c[0] === '--import'), false);
 
-    // 3. Create snapshot via wsl --export
+    // 3. Create snapshot via wsl --export and verify sizeBytes does not double-count distro.tar
+    mkdirSync(driver.userStateDir, { recursive: true });
+    writeFileSync(join(driver.userStateDir, 'wsl-state.txt'), 'abcde', 'utf8');
     wslCalls.length = 0;
     const snap = await driver.createSnapshot({ name: 'WSL Baseline' });
     assert.equal(snap.artifactType, 'wsl-tar');
     assert.equal(snap.artifactRef, 'distro.tar');
+    assert.equal(
+      snap.sizeBytes,
+      Buffer.byteLength('abcde') + Buffer.byteLength('fake-wsl-distro-tar'),
+      'WslVmDriver snapshot sizeBytes must sum host bytes + distro.tar without double-counting',
+    );
     assert.ok(wslCalls.some((c) => c[0] === '--export' && c[1] === driver.distroName));
 
     // 4. Failed staged --import preserves active distro name & VHDX
@@ -731,6 +789,294 @@ test('Hub server: authenticated pause, resume, and snapshot HTTP routes enforce 
   } finally {
     await hub.close();
     await launcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('AppleContainerVmDriver: legacy archive fallback when local image tag is absent, and SNAPSHOT_IMAGE_MISSING / SNAPSHOT_ARCHIVE_MISSING rollback', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-apple-legacy-snap-'));
+  let guestHealthy = true;
+  let containerRunning = true;
+  let failNextImageLoad = false;
+  const localImages = new Set<string>();
+  const calls: string[][] = [];
+  const loadedArchives: string[] = [];
+  const launcher = await startFakeGuestLauncher(() => guestHealthy);
+
+  try {
+    const vm: AppleContainerVmDriver = new AppleContainerVmDriver({
+      baseDataDir: dir,
+      launcherPort: launcher.port,
+      execContainer: async (args): Promise<string> => {
+        calls.push([...args]);
+        if (args[0] === 'system' && args[1] === 'status') return 'running';
+        if (args[0] === 'list') {
+          return JSON.stringify([
+            {
+              id: vm.vmName,
+              status: containerRunning ? 'running' : 'stopped',
+              configuration: {
+                id: vm.vmName,
+                publishedPorts: [
+                  { hostPort: vm.displayPort, containerPort: 48080 },
+                  { hostPort: vm.launcherPort, containerPort: 48081 },
+                ],
+              },
+            },
+          ]);
+        }
+        if (args[0] === 'image' && args[1] === 'inspect') {
+          const ref = args[2]!;
+          if (localImages.has(ref)) {
+            return JSON.stringify([{ name: ref, size: 4096 }]);
+          }
+          throw new Error('image not found');
+        }
+        if (args[0] === 'run') {
+          containerRunning = true;
+          guestHealthy = true;
+          return '';
+        }
+        return '';
+      },
+    });
+    vm.applyNetworkEgressPolicy = async (policy) => ({
+      ok: true,
+      firewallActive: true,
+      mode: policy.mode,
+      allowedDomains: policy.allowedDomains,
+      appliedAt: Date.now(),
+    });
+    vm.loadImageArchive = async (tarPath) => {
+      loadedArchives.push(tarPath);
+      if (failNextImageLoad) {
+        throw new Error('corrupt legacy archive');
+      }
+    };
+
+    ensureSpaceSubdirs(vm.workspaceDir);
+    mkdirSync(vm.appsDir, { recursive: true });
+    mkdirSync(vm.userStateDir, { recursive: true });
+    writeFileSync(join(vm.workspaceDir, 'doc.txt'), 'live-workspace', 'utf8');
+    writeFileSync(join(vm.userStateDir, 'prefs.json'), '{"live":true}', 'utf8');
+
+    // 1. Local OCI manifest whose image tag was pruned and has no archive -> SNAPSHOT_IMAGE_MISSING without touching active container or host dirs
+    const missingLocalId = 'snap-missing-local';
+    const missingLocalDir = join(vm.getSnapshotsRootDir(), missingLocalId);
+    mkdirSync(join(missingLocalDir, 'user-state'), { recursive: true });
+    ensureSpaceSubdirs(join(missingLocalDir, 'workspace'));
+    writeFileSync(join(missingLocalDir, 'user-state', 'prefs.json'), '{"old":true}', 'utf8');
+    writeFileSync(join(missingLocalDir, 'workspace', 'doc.txt'), 'old-workspace', 'utf8');
+    writeFileSync(
+      join(missingLocalDir, 'manifest.json'),
+      JSON.stringify({
+        id: missingLocalId,
+        name: 'Pruned Local',
+        runtime: 'apple-container',
+        vmName: vm.vmName,
+        createdAt: new Date().toISOString(),
+        sizeBytes: 100,
+        includesWorkspace: true,
+        artifactType: 'oci-image',
+        artifactRef: `hi0-snapshot:${missingLocalId}`,
+        stateDir: 'user-state',
+        workspaceDir: 'workspace',
+      }),
+      'utf8',
+    );
+
+    calls.length = 0;
+    await assert.rejects(
+      () => vm.restoreSnapshot(missingLocalId),
+      (err: unknown) => err instanceof VmLifecycleError && err.code === 'SNAPSHOT_IMAGE_MISSING',
+    );
+    assert.equal(calls.some((c) => c[0] === 'delete' || c[0] === 'stop'), false);
+    assert.equal(readFileSync(join(vm.workspaceDir, 'doc.txt'), 'utf8'), 'live-workspace');
+    assert.equal(readFileSync(join(vm.userStateDir, 'prefs.json'), 'utf8'), '{"live":true}');
+
+    // 2. Legacy manifest (artifactRef: 'image.oci.tar') with neither local tag nor archive -> SNAPSHOT_ARCHIVE_MISSING without touching active container or host dirs
+    const missingArchiveId = 'snap-missing-archive';
+    const missingArchiveDir = join(vm.getSnapshotsRootDir(), missingArchiveId);
+    mkdirSync(join(missingArchiveDir, 'user-state'), { recursive: true });
+    writeFileSync(join(missingArchiveDir, 'user-state', 'prefs.json'), '{"old":true}', 'utf8');
+    writeFileSync(
+      join(missingArchiveDir, 'manifest.json'),
+      JSON.stringify({
+        id: missingArchiveId,
+        name: 'Missing Legacy Archive',
+        runtime: 'apple-container',
+        vmName: vm.vmName,
+        createdAt: new Date().toISOString(),
+        sizeBytes: 100,
+        includesWorkspace: false,
+        artifactType: 'oci-image',
+        artifactRef: 'image.oci.tar',
+        stateDir: 'user-state',
+      }),
+      'utf8',
+    );
+
+    calls.length = 0;
+    await assert.rejects(
+      () => vm.restoreSnapshot(missingArchiveId),
+      (err: unknown) => err instanceof VmLifecycleError && err.code === 'SNAPSHOT_ARCHIVE_MISSING',
+    );
+    assert.equal(calls.some((c) => c[0] === 'delete' || c[0] === 'stop'), false);
+    assert.equal(readFileSync(join(vm.userStateDir, 'prefs.json'), 'utf8'), '{"live":true}');
+
+    // 3. Legacy manifest with local tag pruned and image.oci.tar present:
+    //    a) failed loadImageArchive rolls back host dirs without destroying container
+    //    b) successful loadImageArchive restores snapshot cleanly
+    const legacyId = 'snap-legacy-tar';
+    const legacyDir = join(vm.getSnapshotsRootDir(), legacyId);
+    mkdirSync(join(legacyDir, 'user-state'), { recursive: true });
+    ensureSpaceSubdirs(join(legacyDir, 'workspace'));
+    writeFileSync(join(legacyDir, 'user-state', 'prefs.json'), '{"legacy":1}', 'utf8');
+    writeFileSync(join(legacyDir, 'workspace', 'doc.txt'), 'legacy-workspace', 'utf8');
+    writeFileSync(join(legacyDir, 'image.oci.tar'), 'fake-legacy-oci-tar', 'utf8');
+    writeFileSync(
+      join(legacyDir, 'manifest.json'),
+      JSON.stringify({
+        id: legacyId,
+        name: 'Legacy Tar Snapshot',
+        runtime: 'apple-container',
+        vmName: vm.vmName,
+        createdAt: new Date().toISOString(),
+        sizeBytes: 200,
+        includesWorkspace: true,
+        artifactType: 'oci-image',
+        artifactRef: 'image.oci.tar',
+        stateDir: 'user-state',
+        workspaceDir: 'workspace',
+      }),
+      'utf8',
+    );
+
+    calls.length = 0;
+    loadedArchives.length = 0;
+    failNextImageLoad = true;
+    await assert.rejects(() => vm.restoreSnapshot(legacyId), /corrupt legacy archive/);
+    assert.equal(loadedArchives.length, 1);
+    assert.equal(calls.some((c) => c[0] === 'delete' || c[0] === 'stop'), false);
+    assert.equal(readFileSync(join(vm.workspaceDir, 'doc.txt'), 'utf8'), 'live-workspace');
+    assert.equal(readFileSync(join(vm.userStateDir, 'prefs.json'), 'utf8'), '{"live":true}');
+
+    failNextImageLoad = false;
+    calls.length = 0;
+    loadedArchives.length = 0;
+    const restored = await vm.restoreSnapshot(legacyId);
+    assert.equal(restored.vmRunning, true);
+    assert.equal(loadedArchives.length, 1);
+    assert.equal(loadedArchives[0], join(legacyDir, 'image.oci.tar'));
+    assert.equal(readFileSync(join(vm.workspaceDir, 'doc.txt'), 'utf8'), 'legacy-workspace');
+    assert.equal(readFileSync(join(vm.userStateDir, 'prefs.json'), 'utf8'), '{"legacy":1}');
+  } finally {
+    await launcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('copyDirectoryTreeSafe & restoreDirectoryTreeStaged: uses COPYFILE_FICLONE with fallback, enforces symlink/skipPaths/maxBytes guards, and stays non-blocking', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-reflink-async-'));
+  try {
+    const srcDir = join(dir, 'src');
+    const skipDir = join(srcDir, 'skipped');
+    mkdirSync(join(srcDir, 'nested'), { recursive: true });
+    mkdirSync(skipDir, { recursive: true });
+    writeFileSync(join(srcDir, 'a.txt'), 'alpha', 'utf8');
+    writeFileSync(join(srcDir, 'nested', 'b.txt'), 'bravo', 'utf8');
+    writeFileSync(join(skipDir, 'ignored.txt'), 'do-not-copy', 'utf8');
+    symlinkSync('./a.txt', join(srcDir, 'rel-link'));
+    symlinkSync('../outside-target', join(srcDir, 'escape-rel-link'));
+    symlinkSync('/etc/hosts', join(srcDir, 'escape-abs-link'));
+
+    // 1. Verify COPYFILE_FICLONE is passed and every unsupported reflink errno falls back transparently
+    for (const errnoCode of ['ENOTSUP', 'EXDEV', 'ENOSYS', 'EPERM', 'EINVAL'] as const) {
+      const destDir = join(dir, `dest-${errnoCode}`);
+      const copyCalls: Array<{ mode: number | undefined }> = [];
+      const usedBytesRef = { total: 0 };
+
+      const mockCopyFile: typeof fsp.copyFile = async (src, dest, mode) => {
+        copyCalls.push({ mode });
+        if (mode === fsConstants.COPYFILE_FICLONE) {
+          throw Object.assign(new Error(`reflink unsupported: ${errnoCode}`), { code: errnoCode });
+        }
+        await fsp.copyFile(src, dest);
+      };
+
+      await copyDirectoryTreeSafe(srcDir, destDir, {
+        skipPaths: [skipDir],
+        usedBytesRef,
+        copyFile: mockCopyFile,
+      });
+
+      assert.equal(readFileSync(join(destDir, 'a.txt'), 'utf8'), 'alpha');
+      assert.equal(readFileSync(join(destDir, 'nested', 'b.txt'), 'utf8'), 'bravo');
+      assert.equal(existsSync(join(destDir, 'skipped')), false);
+      assert.equal(lstatSync(join(destDir, 'rel-link')).isSymbolicLink(), true);
+      assert.equal(readlinkSync(join(destDir, 'rel-link')), './a.txt');
+      assert.equal(existsSync(join(destDir, 'escape-rel-link')), false);
+      assert.equal(existsSync(join(destDir, 'escape-abs-link')), false);
+      assert.equal(usedBytesRef.total, Buffer.byteLength('alpha') + Buffer.byteLength('bravo'));
+      assert.ok(
+        copyCalls.some((c) => c.mode === fsConstants.COPYFILE_FICLONE),
+        `must attempt COPYFILE_FICLONE before ${errnoCode} fallback`,
+      );
+      assert.ok(
+        copyCalls.some((c) => c.mode === undefined),
+        `must fall back to standard async copyFile on ${errnoCode}`,
+      );
+    }
+
+    // 2. Verify maxBytes budget enforcement throws SNAPSHOT_STORAGE_LIMIT_REACHED
+    await assert.rejects(
+      () =>
+        copyDirectoryTreeSafe(srcDir, join(dir, 'dest-over-budget'), {
+          skipPaths: [skipDir],
+          maxBytes: 4,
+        }),
+      (err: unknown) => err instanceof VmLifecycleError && err.code === 'SNAPSHOT_STORAGE_LIMIT_REACHED',
+    );
+
+    // 3. Verify event-loop responsiveness while restoreDirectoryTreeStaged copies many files asynchronously
+    const bulkSrc = join(dir, 'bulk-src');
+    const bulkTarget = join(dir, 'bulk-target');
+    mkdirSync(bulkSrc, { recursive: true });
+    mkdirSync(bulkTarget, { recursive: true });
+    writeFileSync(join(bulkTarget, 'existing.txt'), 'before-restore', 'utf8');
+    for (let i = 0; i < 40; i += 1) {
+      writeFileSync(join(bulkSrc, `file-${i}.bin`), Buffer.alloc(1024, i % 256));
+    }
+
+    let timerTicks = 0;
+    const timer = setInterval(() => {
+      timerTicks += 1;
+    }, 5);
+    const slowAsyncCopy: typeof fsp.copyFile = async (src, dest, mode) => {
+      await new Promise((resolve) => setTimeout(resolve, 6));
+      await fsp.copyFile(src, dest, mode);
+    };
+
+    try {
+      const staged = await restoreDirectoryTreeStaged(bulkSrc, bulkTarget, {
+        concurrency: 4,
+        copyFile: slowAsyncCopy,
+      });
+      assert.ok(
+        timerTicks >= 2,
+        `expected event loop timers to fire during async staged restore (observed ${timerTicks} ticks)`,
+      );
+      assert.equal(existsSync(join(bulkTarget, 'file-39.bin')), true);
+      assert.equal(existsSync(join(bulkTarget, 'existing.txt')), false);
+
+      // Verify async rollback restores pre-existing target directory
+      await staged.rollback();
+      assert.equal(readFileSync(join(bulkTarget, 'existing.txt'), 'utf8'), 'before-restore');
+      assert.equal(existsSync(join(bulkTarget, 'file-0.bin')), false);
+    } finally {
+      clearInterval(timer);
+    }
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

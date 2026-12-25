@@ -2070,4 +2070,70 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
     });
     assert.equal(badPatchRes.status, 400);
   });
+
+  it('GET /api/status calls lightweight isConfigured() instead of getStatus()', async () => {
+    const dataDir = makeTempDir('status-is-configured-data');
+    const workspaceDir = makeTempDir('status-is-configured-ws');
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: dataDir,
+      workspaceDir,
+      vm: {
+        status: async () => makeMockVmStatus(workspaceDir),
+      } as never,
+    });
+    closers.push(() => hub.close());
+
+    const origGetStatus = hub.managedAgentHost.getStatus.bind(hub.managedAgentHost);
+    const origIsConfigured = hub.managedAgentHost.isConfigured.bind(hub.managedAgentHost);
+    let getStatusCalls = 0;
+    let isConfiguredCalls = 0;
+
+    hub.managedAgentHost.getStatus = () => {
+      getStatusCalls += 1;
+      return origGetStatus();
+    };
+    hub.managedAgentHost.isConfigured = () => {
+      isConfiguredCalls += 1;
+      return origIsConfigured();
+    };
+
+    const authHeaders = {
+      'X-Hi0-Session-Token': hub.sessionToken,
+      'Content-Type': 'application/json',
+    };
+
+    // 1. Unconfigured: GET /api/status calls isConfigured() only
+    const resBefore = await fetch(`${hub.url}/api/status`, { headers: authHeaders });
+    assert.equal(resBefore.status, 200);
+    const jsonBefore = (await resBefore.json()) as { ok: boolean; agentConfigured: boolean };
+    assert.equal(jsonBefore.ok, true);
+    assert.equal(jsonBefore.agentConfigured, false);
+    assert.equal(isConfiguredCalls, 1);
+    assert.equal(getStatusCalls, 0);
+
+    // 2. Configured: GET /api/status still calls isConfigured() only and reports true
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'anthropic',
+      apiKey: 'sk-ant-api03-status-check-1234567890',
+      model: 'claude-sonnet-4-6',
+      setActive: true,
+    });
+    isConfiguredCalls = 0;
+    getStatusCalls = 0;
+
+    const resAfter = await fetch(`${hub.url}/api/status`, { headers: authHeaders });
+    assert.equal(resAfter.status, 200);
+    const jsonAfter = (await resAfter.json()) as { ok: boolean; agentConfigured: boolean };
+    assert.equal(jsonAfter.ok, true);
+    assert.equal(jsonAfter.agentConfigured, true);
+    assert.equal(isConfiguredCalls, 1);
+    assert.equal(getStatusCalls, 0);
+
+    // 3. Full status endpoint GET /api/managed/status still calls getStatus()
+    const fullStatusRes = await fetch(`${hub.url}/api/managed/status`, { headers: authHeaders });
+    assert.equal(fullStatusRes.status, 200);
+    assert.equal(getStatusCalls, 1);
+  });
 });
