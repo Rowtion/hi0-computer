@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { t, useI18n, type LocaleId, type MessageKey } from '../i18n';
 import { appendViewerTokenToUrl } from '../lib/hub-auth';
 import { GeminiLiveWebRtcClient } from './gemini-live-webrtc-client';
 import {
@@ -824,10 +825,30 @@ export function attachMicDisconnectRecovery(
   return cleanup;
 }
 
+const VOICE_ERROR_CODE_TO_KEY: Record<string, MessageKey> = {
+  mic_unavailable: 'managed.voice.error.micUnavailable',
+  audiocontext_failed: 'managed.voice.error.audioContextFailed',
+  mic_permission_denied: 'managed.voice.error.micPermissionDenied',
+};
+
+/**
+ * Resolve a structured Live Voice error code to a localized user-facing message.
+ */
+export function resolveLiveVoiceErrorMessage(
+  code: string,
+  fallback?: string,
+  localeOverride?: LocaleId,
+): string {
+  const mappedKey = VOICE_ERROR_CODE_TO_KEY[code];
+  if (mappedKey) return t(mappedKey, undefined, localeOverride);
+  return fallback ?? code;
+}
+
 export function useLiveDuplexVoice(
   options: UseLiveDuplexVoiceOptions,
 ): UseLiveDuplexVoiceResult {
   const { sessionId, configured, onOpenAgentSettings } = options;
+  const { locale } = useI18n();
 
   const [status, setStatus] = useState<LiveVoiceStatus>('idle');
   const [voiceLevel, setVoiceLevel] = useState(0);
@@ -1600,7 +1621,7 @@ export function useLiveDuplexVoice(
       ) {
         setStatus('error');
         setErrorCode('mic_unavailable');
-        setError('Microphone capture is not available in this environment.');
+        setError(resolveLiveVoiceErrorMessage('mic_unavailable'));
         return;
       }
 
@@ -1690,11 +1711,11 @@ export function useLiveDuplexVoice(
             active: true,
             outputId: cur.outputId,
             kind: cur.kind,
-            title: cur.title || cur.document?.title || 'Interactive App',
+            title: cur.title || cur.document?.title || t('managed.deliverable.fallbackAppTitle'),
             cards: ready.map((d) => ({
               outputId: d.outputId,
               kind: d.kind,
-              title: d.title || d.document?.title || 'Interactive Card',
+              title: d.title || d.document?.title || t('managed.deliverable.fallbackCardTitle'),
             })),
           });
         } else {
@@ -2092,7 +2113,7 @@ export function useLiveDuplexVoice(
           if (!mountedRef.current) return;
           setStatus('error');
           setErrorCode('audiocontext_failed');
-          setError(err instanceof Error ? err.message : 'Failed to initialize AudioContext.');
+          setError(resolveLiveVoiceErrorMessage('audiocontext_failed'));
           return;
         }
 
@@ -2826,12 +2847,14 @@ export function useLiveDuplexVoice(
       }
 
       let stream: MediaStream;
+      let micUnavailable = false;
       try {
         if (
           typeof navigator === 'undefined' ||
           !navigator.mediaDevices?.getUserMedia
         ) {
-          throw new Error('Microphone capture is not available in this environment.');
+          micUnavailable = true;
+          throw new Error('mic_unavailable');
         }
         if (claimedPrewarm && !claimedPrewarm.cancelled) {
           stream = claimedPrewarm.stream ?? (await claimedPrewarm.promise);
@@ -2840,7 +2863,7 @@ export function useLiveDuplexVoice(
             audio: { ...LIVE_MIC_AUDIO_CONSTRAINTS },
           });
         }
-      } catch (err) {
+      } catch (_err) {
         if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
         if (isBootstrapStart) {
           // Graceful degradation when mic permission is denied or unavailable during first-boot:
@@ -2857,8 +2880,9 @@ export function useLiveDuplexVoice(
         }
         releaseAllResources();
         setStatus('error');
-        setErrorCode('mic_permission_denied');
-        setError(err instanceof Error ? err.message : 'Microphone permission was denied.');
+        const nextCode = micUnavailable ? 'mic_unavailable' : 'mic_permission_denied';
+        setErrorCode(nextCode);
+        setError(resolveLiveVoiceErrorMessage(nextCode));
         return;
       }
 
@@ -3134,11 +3158,11 @@ export function useLiveDuplexVoice(
               active: true,
               outputId: cur.outputId,
               kind: cur.kind,
-              title: cur.title || cur.document?.title || 'Interactive App',
+              title: cur.title || cur.document?.title || t('managed.deliverable.fallbackAppTitle'),
               cards: ready.map((d) => ({
                 outputId: d.outputId,
                 kind: d.kind,
-                title: d.title || d.document?.title || 'Interactive Card',
+                title: d.title || d.document?.title || t('managed.deliverable.fallbackCardTitle'),
               })),
             }),
           );
@@ -3353,6 +3377,11 @@ export function useLiveDuplexVoice(
   const active =
     status === 'connecting' || status === 'listening' || status === 'speaking';
 
+  const localizedError =
+    errorCode && VOICE_ERROR_CODE_TO_KEY[errorCode]
+      ? resolveLiveVoiceErrorMessage(errorCode, error ?? undefined, locale)
+      : error;
+
   return useMemo(
     () => ({
       status,
@@ -3368,7 +3397,7 @@ export function useLiveDuplexVoice(
       clearLiveOutput,
       recentToolCall,
       liveActivityPhase,
-      error,
+      error: localizedError,
       errorCode,
       activeModel,
       activeTransport,
@@ -3404,12 +3433,12 @@ export function useLiveDuplexVoice(
       caption,
       clearLiveOutput,
       completeBootstrap,
-      error,
       errorCode,
       launchBootstrapMission,
       liveActivityPhase,
       liveOutput,
       liveSources,
+      localizedError,
       preferredModel,
       preferredVoice,
       prepareBootstrapAudio,
