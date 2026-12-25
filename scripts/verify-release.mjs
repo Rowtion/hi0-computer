@@ -31,13 +31,31 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { assertVersionParity } from './check-version-parity.mjs';
+import { verifyWindowsBundle, verifyWindowsEmbeddedCliBoot } from './verify-win-bundle.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, '..');
 
-const args = new Set(process.argv.slice(2));
+const argv = process.argv.slice(2);
+const args = new Set(argv);
 const OFFLINE = args.has('--offline');
 const REQUIRE_DMG = args.has('--require-dmg');
+const REQUIRE_WIN = args.has('--require-win');
+
+function resolveWinArch() {
+  for (let i = 0; i < argv.length; i += 1) {
+    if (argv[i] === '--arch' && i + 1 < argv.length) {
+      return argv[i + 1];
+    }
+    if (argv[i].startsWith('--arch=')) {
+      return argv[i].slice('--arch='.length);
+    }
+  }
+  return process.env.TARGET_ARCH || process.env.HI0_WIN_ARCH || (process.arch === 'arm64' ? 'arm64' : 'x64');
+}
+
+const WIN_ARCH = resolveWinArch();
 const MANIFEST_URL =
   process.env.HI0_RUNTIME_MANIFEST_URL || 'https://dl.hi0.app/runtime/v1/manifest.json';
 
@@ -80,6 +98,13 @@ console.log('\nHi0 Computer · Layer 1 Release Verification\n');
 
 const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
 const version = String(pkg.version || '').trim();
+const targetVersion = String(process.env.HI0_VERSION || version).trim();
+
+// 0. Cross-manifest version parity (root package.json, wland-hub, win-shell Cargo.toml, Hi0.exe.manifest)
+await runCheck('Cross-manifest version parity', async () => {
+  const res = assertVersionParity({ rootDir: ROOT, expectedVersion: targetVersion });
+  return `v${res.version} (manifest ${res.winFileVersion})`;
+});
 
 // 1. Workspace build artifacts
 await runCheck('Workspace dist artifacts present', async () => {
@@ -274,6 +299,24 @@ if (process.platform === 'darwin' && (REQUIRE_DMG || existsSync(appBundleDir) ||
       rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
+}
+
+// 2b. Windows staged bundle, checksums, plugin manifests & embedded Node boot (checked if present or --require-win)
+const winStageDir = join(ROOT, 'dist', `Hi0-win-${WIN_ARCH}`);
+const winSetupExe = join(ROOT, 'dist', `Hi0-${targetVersion}-win-${WIN_ARCH}-setup.exe`);
+const winPortableZip = join(ROOT, 'dist', `Hi0-${targetVersion}-win-${WIN_ARCH}-portable.zip`);
+if (
+  process.platform === 'win32' &&
+  (REQUIRE_WIN || existsSync(winStageDir) || existsSync(winSetupExe) || existsSync(winPortableZip))
+) {
+  await runCheck(
+    `Windows bundle, plugins & SHA256SUMS freshness (Hi0-win-${WIN_ARCH})`,
+    async () => verifyWindowsBundle({ rootDir: ROOT, version: targetVersion, arch: WIN_ARCH }),
+  );
+
+  await runCheck('Bundled Windows cli.js real boot under embedded node.exe', async () =>
+    verifyWindowsEmbeddedCliBoot({ stageDir: winStageDir, version: targetVersion }),
+  );
 }
 
 // 3. Remote runtime image manifest & multi-arch HEAD check

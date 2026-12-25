@@ -389,6 +389,37 @@ fn relaunch_hi0_non_elevated(target_install_dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Build the raw command-line argument passed to `cmd.exe /D /S /C` for detached
+/// self-cleanup of `hi0-updater.exe` and its staging directory.
+///
+/// Wrapped in outer double quotes so `cmd.exe /S /C` strips the outer pair and
+/// preserves the inner quotes around `%HI0_CLEANUP_EXE%` and `%HI0_CLEANUP_DIR%`
+/// without Rust's Windows argument escaping turning them into literal `\"`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn build_self_delete_cmd_raw_arg() -> &'static str {
+    "\"ping -n 3 127.0.0.1 >nul & del /F /Q \"%HI0_CLEANUP_EXE%\" >nul 2>&1 & rmdir /S /Q \"%HI0_CLEANUP_DIR%\" >nul 2>&1\""
+}
+
+#[cfg(windows)]
+fn spawn_self_delete_command(
+    cleanup_exe: &Path,
+    cleanup_dir: &Path,
+) -> std::io::Result<std::process::Child> {
+    let system_root = system_root_dir();
+    let cmd_exe = system_root.join("System32").join("cmd.exe");
+    Command::new(cmd_exe)
+        .args(["/D", "/S", "/C"])
+        .raw_arg(build_self_delete_cmd_raw_arg())
+        .current_dir(&system_root)
+        .env("HI0_CLEANUP_EXE", cleanup_exe)
+        .env("HI0_CLEANUP_DIR", cleanup_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
+        .spawn()
+}
+
 /// Remove staged installer and manifest immediately, and schedule self-cleanup
 /// of the copied `hi0-updater.exe` and `staging_root_dir` if we are running from
 /// inside `staging_root_dir`.
@@ -424,20 +455,7 @@ fn cleanup_staging_and_schedule_self_delete(
                 if cur.starts_with(&stage) {
                     let clean_cur = strip_win_verbatim_prefix(&cur);
                     let clean_stage = strip_win_verbatim_prefix(&stage);
-                    let cmd_exe = system_root_dir().join("System32").join("cmd.exe");
-                    let _ = Command::new(cmd_exe)
-                        .args([
-                            "/D",
-                            "/C",
-                            "ping -n 3 127.0.0.1 >nul & del /F /Q \"%HI0_CLEANUP_EXE%\" >nul 2>&1 & rmdir /S /Q \"%HI0_CLEANUP_DIR%\" >nul 2>&1",
-                        ])
-                        .env("HI0_CLEANUP_EXE", &clean_cur)
-                        .env("HI0_CLEANUP_DIR", &clean_stage)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
-                        .spawn();
+                    let _ = spawn_self_delete_command(&clean_cur, &clean_stage);
                 }
             }
         }
@@ -648,6 +666,57 @@ mod tests {
         assert!(!staged_exe.exists());
         assert!(!manifest.exists());
         assert!(!stage_dir.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn builds_outer_quoted_self_delete_raw_arg_with_unescaped_env_quotes() {
+        let raw_arg = build_self_delete_cmd_raw_arg();
+        assert!(
+            raw_arg.starts_with('"') && raw_arg.ends_with('"'),
+            "cmd.exe /S /C raw_arg must be wrapped in outer double quotes: {raw_arg}"
+        );
+        assert!(
+            !raw_arg.contains(r#"\""#),
+            "raw_arg must not contain backslash-escaped quotes: {raw_arg}"
+        );
+        assert_eq!(
+            raw_arg,
+            "\"ping -n 3 127.0.0.1 >nul & del /F /Q \"%HI0_CLEANUP_EXE%\" >nul 2>&1 & rmdir /S /Q \"%HI0_CLEANUP_DIR%\" >nul 2>&1\""
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn self_delete_cmd_removes_temp_file_and_dir_with_spaces() {
+        let base = env::temp_dir().join(format!(
+            "hi0 updater self delete test {}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let stage_dir = base.join("stage dir with spaces");
+        fs::create_dir_all(&stage_dir).unwrap();
+
+        let dummy_exe = stage_dir.join("hi0-updater.exe");
+        fs::write(&dummy_exe, b"MZ_STUB").unwrap();
+
+        let clean_exe = strip_win_verbatim_prefix(&dummy_exe);
+        let clean_stage = strip_win_verbatim_prefix(&stage_dir);
+        let mut child = spawn_self_delete_command(&clean_exe, &clean_stage).unwrap();
+        let status = child.wait().unwrap();
+        assert!(
+            status.success(),
+            "cmd.exe self-delete exited unsuccessfully: {status}"
+        );
+        assert!(
+            !dummy_exe.exists(),
+            "expected dummy updater executable to be removed"
+        );
+        assert!(
+            !stage_dir.exists(),
+            "expected staging directory with spaces to be removed"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

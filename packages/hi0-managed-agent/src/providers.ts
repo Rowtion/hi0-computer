@@ -32,7 +32,7 @@ import {
   inferModelCapabilities,
   parseFxCodingAgentCatalog,
 } from './model-catalog.js';
-import { maskSecretToken } from './secret-redaction.js';
+import { maskSecretToken, redactSecretText } from './secret-redaction.js';
 import { isGoogleAutoModelAlias } from './gemini-decision-router.js';
 import type { ManagedOAuthCredentials } from './types.js';
 
@@ -288,12 +288,34 @@ function extractReadableErrorDetail(bodyText: string): string {
   return trimmed.slice(0, 180);
 }
 
-function mapHttpProbeError(status: number, bodyText: string): string {
-  const detail = extractReadableErrorDetail(bodyText);
-  if (status === 401 || status === 403) {
+export function mapHttpProbeError(
+  status: number,
+  bodyText: string,
+  secretKey?: string,
+): string {
+  const scrub = (text: string): string => {
+    let safe = redactSecretText(text);
+    const trimmedKey = secretKey?.trim();
+    if (trimmedKey && trimmedKey.length >= 4) {
+      safe = safe.split(trimmedKey).join('[redacted]');
+    }
+    return safe;
+  };
+
+  const safeBody = scrub(bodyText);
+  const detail = scrub(extractReadableErrorDetail(safeBody));
+  const lowerBody = safeBody.toLowerCase();
+  const isInvalidKey400 =
+    status === 400 &&
+    (lowerBody.includes('api_key_invalid') ||
+      lowerBody.includes('api key not valid') ||
+      lowerBody.includes('invalid api key') ||
+      lowerBody.includes('api_key_not_found'));
+
+  if (status === 401 || status === 403 || isInvalidKey400) {
     return detail
       ? `Invalid API key or unauthorized access (HTTP ${status}): ${detail}`
-      : 'Invalid API key or unauthorized access (HTTP 401/403).';
+      : `Invalid API key or unauthorized access (HTTP ${status}).`;
   }
   if (status === 402) {
     return detail
@@ -656,7 +678,7 @@ export async function fetchProviderModels(
         modelInfos: fallbackInfos,
         latencyMs: Math.max(1, Date.now() - startedAt),
         source: 'preset',
-        error: mapHttpProbeError(res.status, errText),
+        error: mapHttpProbeError(res.status, errText, apiKey),
       };
     }
 
@@ -729,7 +751,7 @@ export async function fetchProviderModels(
         modelInfos: fallbackInfos,
         latencyMs: Math.max(1, Date.now() - startedAt),
         source: 'preset',
-        error: mapHttpProbeError(res.status, errText),
+        error: mapHttpProbeError(res.status, errText, apiKey),
       };
     }
 
@@ -774,7 +796,7 @@ export async function fetchProviderModels(
         modelInfos: fallbackInfos,
         latencyMs: Math.max(1, Date.now() - startedAt),
         source: 'preset',
-        error: mapHttpProbeError(res.status, errText),
+        error: mapHttpProbeError(res.status, errText, apiKey),
       };
     }
 
@@ -837,7 +859,7 @@ export async function fetchProviderModels(
       modelInfos: fallbackInfos,
       latencyMs: Math.max(1, Date.now() - startedAt),
       source: 'preset',
-      error: mapHttpProbeError(res.status, errText),
+      error: mapHttpProbeError(res.status, errText, apiKey),
     };
   } catch (err) {
     const isAbort = err instanceof Error && err.name === 'AbortError';
@@ -1019,7 +1041,7 @@ export async function probeProviderConnection(
           modelInfos: fallbackInfos,
           latencyMs: Math.max(1, Date.now() - startedAt),
           stage: 'models',
-          error: mapHttpProbeError(catRes.status, errText),
+          error: mapHttpProbeError(catRes.status, errText, apiKey),
         };
       }
 
@@ -1092,7 +1114,7 @@ export async function probeProviderConnection(
         modelInfos: discoveredInfos,
         latencyMs: Math.max(1, Date.now() - infStart),
         stage: 'inference',
-        error: mapHttpProbeError(infRes.status, errText),
+        error: mapHttpProbeError(infRes.status, errText, apiKey),
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -1185,7 +1207,7 @@ export async function probeProviderConnection(
           modelInfos: fallbackInfos,
           latencyMs: Math.max(1, Date.now() - startedAt),
           stage: 'models',
-          error: mapHttpProbeError(modelsRes.status, errText),
+          error: mapHttpProbeError(modelsRes.status, errText, apiKey),
         };
       }
 
@@ -1258,7 +1280,7 @@ export async function probeProviderConnection(
         modelInfos: discoveredInfos,
         latencyMs: Math.max(1, Date.now() - infStart),
         stage: 'inference',
-        error: mapHttpProbeError(genRes.status, genErrText),
+        error: mapHttpProbeError(genRes.status, genErrText, apiKey),
       };
     }
 
@@ -1304,7 +1326,7 @@ export async function probeProviderConnection(
           modelInfos: fallbackInfos,
           latencyMs: Math.max(1, Date.now() - startedAt),
           stage: 'models',
-          error: mapHttpProbeError(modelsRes.status, modelsErrText),
+          error: mapHttpProbeError(modelsRes.status, modelsErrText, apiKey),
         };
       }
 
@@ -1367,7 +1389,7 @@ export async function probeProviderConnection(
         modelInfos: discoveredInfos,
         latencyMs: Math.max(1, Date.now() - infStart),
         stage: 'inference',
-        error: mapHttpProbeError(msgRes.status, msgErrText),
+        error: mapHttpProbeError(msgRes.status, msgErrText, apiKey),
       };
     }
 
@@ -1427,7 +1449,7 @@ export async function probeProviderConnection(
         modelInfos: fallbackInfos,
         latencyMs: Math.max(1, Date.now() - startedAt),
         stage: 'models',
-        error: mapHttpProbeError(modelsRes.status, modelsErrText),
+        error: mapHttpProbeError(modelsRes.status, modelsErrText, apiKey),
       };
     }
 
@@ -1502,7 +1524,7 @@ export async function probeProviderConnection(
           modelInfos: discoveredInfos,
           latencyMs: Math.max(1, Date.now() - infStart),
           stage: 'inference',
-          error: mapHttpProbeError(chatRes.status, firstErrText),
+          error: mapHttpProbeError(chatRes.status, firstErrText, apiKey),
         };
       }
     }
@@ -1534,7 +1556,7 @@ export async function probeProviderConnection(
       modelInfos: discoveredInfos,
       latencyMs: Math.max(1, Date.now() - infStart),
       stage: 'inference',
-      error: mapHttpProbeError(chatRes.status, chatErrText),
+      error: mapHttpProbeError(chatRes.status, chatErrText, apiKey),
     };
   } catch (err) {
     const isAbort = err instanceof Error && err.name === 'AbortError';

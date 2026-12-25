@@ -147,6 +147,8 @@ export interface RuntimeBootstrapDriver {
   readonly imageFormat?: 'oci' | 'wsl-rootfs';
   /** When true, `loadImageArchive` accepts `.tar.gz` directly without pre-extracting to `.tar`. */
   readonly supportsGzipArchive?: boolean;
+  /** When true, `loadImageArchive` already swaps to a fresh instance atomically so post-upgrade `reset()` is unnecessary. */
+  readonly swapsInstanceOnImport?: boolean;
   checkContainerCli(): Promise<boolean>;
   getEngineDiagnostics?(): Promise<EngineDiagnostics>;
   isEngineKnownActive?(): boolean;
@@ -1658,11 +1660,12 @@ export class RuntimeBootstrapManager {
     if (isStale()) return this.getSnapshot();
 
     // 7. Boot isolated micro-VM and wait for Wayland display readiness
-    //    When upgrading an existing image in place, recreate the container via reset() if supported.
+    //    When upgrading an existing image in place, recreate the container via reset() if supported,
+    //    unless the driver already swaps instances atomically during loadImageArchive().
     this.patch({ phase: 'starting_vm', speedBps: 0, etaSec: null });
     try {
       const vmStatus =
-        upgradingExistingImage && this.driver.reset
+        upgradingExistingImage && this.driver.reset && !this.driver.swapsInstanceOnImport
           ? await this.driver.reset()
           : await this.driver.ensureRunning();
       if (!vmStatus.vmRunning) {
