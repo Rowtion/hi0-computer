@@ -179,12 +179,14 @@ test('copyTextToClipboard returns false without throwing when both Clipboard API
 
 test('all clipboard writes in space-console go through src/lib/clipboard.ts', () => {
   const files = walkSourceFiles(SRC_DIR);
+  const normSrcDir = SRC_DIR.replace(/\\/g, '/');
   const offenders: string[] = [];
   for (const file of files) {
-    if (file.endsWith('/lib/clipboard.ts')) continue;
+    const norm = file.replace(/\\/g, '/');
+    if (norm.endsWith('/lib/clipboard.ts')) continue;
     const src = readFileSync(file, 'utf8');
     if (/navigator\.clipboard\??\.writeText/.test(src)) {
-      offenders.push(file.replace(`${SRC_DIR}/`, ''));
+      offenders.push(norm.replace(`${normSrcDir}/`, ''));
     }
   }
   assert.deepEqual(
@@ -196,12 +198,14 @@ test('all clipboard writes in space-console go through src/lib/clipboard.ts', ()
 
 test('no openInFinder caller discards the returned boolean with bare void openInFinder(...)', () => {
   const files = walkSourceFiles(SRC_DIR);
+  const normSrcDir = SRC_DIR.replace(/\\/g, '/');
   const offenders: string[] = [];
   for (const file of files) {
-    if (file.endsWith('/settings/space-types.ts')) continue;
+    const norm = file.replace(/\\/g, '/');
+    if (norm.endsWith('/settings/space-types.ts')) continue;
     const src = readFileSync(file, 'utf8');
     if (/void\s+openInFinder\([^)]*\)\s*[;})]/.test(src)) {
-      offenders.push(file.replace(`${SRC_DIR}/`, ''));
+      offenders.push(norm.replace(`${normSrcDir}/`, ''));
     }
   }
   assert.deepEqual(
