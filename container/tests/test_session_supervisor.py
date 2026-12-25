@@ -1,3 +1,4 @@
+import io
 import os
 import signal
 import socket
@@ -356,7 +357,7 @@ class SessionSupervisorTests(unittest.TestCase):
         t0 = time.monotonic()
         with (
             mock.patch.object(
-                session_supervisor.shutil, "which", return_value="/usr/bin/dbus-send"
+                session_supervisor, "_which", return_value="/usr/bin/dbus-send"
             ),
             mock.patch.object(
                 session_supervisor,
@@ -380,7 +381,7 @@ class SessionSupervisorTests(unittest.TestCase):
         stop_event = threading.Event()
         with (
             mock.patch.object(
-                session_supervisor.shutil, "which", return_value="/usr/bin/dbus-send"
+                session_supervisor, "_which", return_value="/usr/bin/dbus-send"
             ),
             mock.patch.object(
                 session_supervisor,
@@ -399,6 +400,210 @@ class SessionSupervisorTests(unittest.TestCase):
             thread2.join(timeout=1.0)
             self.assertFalse(thread2.is_alive())
             self.assertLess(time.monotonic() - t1, 1.0)
+
+    def test_starts_wlandr_and_guest_launcher_before_audio_daemons(self) -> None:
+        wayland_sock = os.path.join(self.tmp.name, "wayland-0")
+        wlandr_marker = os.path.join(self.tmp.name, "wlandr.pids")
+        launcher_marker = os.path.join(self.tmp.name, "launcher.pids")
+        atspi_marker = os.path.join(self.tmp.name, "atspi.pids")
+        pw_marker = os.path.join(self.tmp.name, "pw.pids")
+        pwp_marker = os.path.join(self.tmp.name, "pwp.pids")
+        wp_marker = os.path.join(self.tmp.name, "wp.pids")
+        as_marker = os.path.join(self.tmp.name, "as.pids")
+
+        sup = session_supervisor.SessionSupervisor(
+            wayland_socket=wayland_sock,
+            wlandr_cmd=_fake_wlandr_script(wayland_sock, wlandr_marker),
+            guest_launcher_cmd=_fake_sleep_daemon(launcher_marker),
+            atspi_cmd=_fake_sleep_daemon(atspi_marker),
+            pipewire_cmd=_fake_sleep_daemon(pw_marker),
+            pipewire_pulse_cmd=_fake_sleep_daemon(pwp_marker),
+            wireplumber_cmd=_fake_sleep_daemon(wp_marker),
+            audio_streamer_cmd=_fake_sleep_daemon(as_marker),
+            atspi_log=os.path.join(self.tmp.name, "atspi.log"),
+            wlandr_log=os.path.join(self.tmp.name, "wlandr.log"),
+            pipewire_log=os.path.join(self.tmp.name, "pw.log"),
+            pipewire_pulse_log=os.path.join(self.tmp.name, "pwp.log"),
+            wireplumber_log=os.path.join(self.tmp.name, "wp.log"),
+            audio_streamer_log=os.path.join(self.tmp.name, "as.log"),
+            wayland_ready_timeout=5.0,
+            poll_interval=0.05,
+            shutdown_timeout=3.0,
+        )
+
+        started_order: list[str] = []
+        orig_start = session_supervisor.ManagedDaemon.start
+
+        def tracked_start(
+            daemon: session_supervisor.ManagedDaemon,
+        ) -> subprocess.Popen[bytes]:
+            started_order.append(daemon.name)
+            return orig_start(daemon)
+
+        result: list[int] = []
+        with mock.patch.object(
+            session_supervisor.ManagedDaemon, "start", tracked_start
+        ):
+            t = threading.Thread(target=lambda: result.append(sup.run()), daemon=True)
+            t.start()
+            try:
+                self.assertEqual(len(_wait_for_lines(as_marker, 1, timeout=5.0)), 1)
+            finally:
+                sup.request_shutdown(signal.SIGTERM)
+                t.join(timeout=5.0)
+
+        self.assertEqual(result, [0])
+        self.assertEqual(
+            started_order,
+            [
+                "at-spi-bus-launcher",
+                "wlandr",
+                "guest-launcher",
+                "pipewire",
+                "pipewire-pulse",
+                "wireplumber",
+                "audio-streamer",
+            ],
+        )
+
+    def test_wayland_timeout_does_not_start_audio_daemons(self) -> None:
+        wayland_sock = os.path.join(self.tmp.name, "wayland-never")
+        launcher_marker = os.path.join(self.tmp.name, "launcher.pids")
+        audio_marker = os.path.join(self.tmp.name, "audio.pids")
+
+        sup = session_supervisor.SessionSupervisor(
+            wayland_socket=wayland_sock,
+            wlandr_cmd=[sys.executable, "-c", "import time; time.sleep(30)"],
+            guest_launcher_cmd=_fake_sleep_daemon(launcher_marker),
+            atspi_cmd=None,
+            pipewire_cmd=_fake_sleep_daemon(audio_marker),
+            pipewire_pulse_cmd=_fake_sleep_daemon(audio_marker),
+            wireplumber_cmd=_fake_sleep_daemon(audio_marker),
+            audio_streamer_cmd=_fake_sleep_daemon(audio_marker),
+            wlandr_log=os.path.join(self.tmp.name, "wlandr.log"),
+            pipewire_log=os.path.join(self.tmp.name, "pw.log"),
+            pipewire_pulse_log=os.path.join(self.tmp.name, "pwp.log"),
+            wireplumber_log=os.path.join(self.tmp.name, "wp.log"),
+            audio_streamer_log=os.path.join(self.tmp.name, "as.log"),
+            wayland_ready_timeout=0.25,
+            poll_interval=0.05,
+            shutdown_timeout=2.0,
+        )
+
+        rc = sup.run()
+        self.assertNotEqual(rc, 0)
+        self.assertFalse(os.path.exists(launcher_marker))
+        self.assertFalse(os.path.exists(audio_marker))
+
+    def test_parse_args_flags_defaults_help_and_errors(self) -> None:
+        with mock.patch.dict(
+            os.environ,
+            {"HI0_DISPLAY_PORT": "51080", "HI0_AUDIO_PORT": "51082"},
+            clear=False,
+        ):
+            defaults = session_supervisor._parse_args([])
+            self.assertEqual(
+                defaults.wayland_socket, session_supervisor.DEFAULT_WAYLAND_SOCKET
+            )
+            self.assertEqual(defaults.display_port, "51080")
+            self.assertEqual(defaults.audio_port, "51082")
+            self.assertEqual(
+                defaults.audio_streamer,
+                session_supervisor.DEFAULT_AUDIO_STREAMER_SCRIPT,
+            )
+            self.assertEqual(
+                defaults.unix_socket, session_supervisor.DEFAULT_BACKEND_SOCKET
+            )
+            self.assertEqual(defaults.allowed_peer_uid, 1001)
+            self.assertEqual(defaults.atspi_bin, session_supervisor.DEFAULT_ATSPI_BIN)
+            self.assertEqual(defaults.wlandr_bin, session_supervisor.DEFAULT_WLANDR_BIN)
+            self.assertEqual(
+                defaults.guest_launcher,
+                session_supervisor.DEFAULT_GUEST_LAUNCHER_SCRIPT,
+            )
+            self.assertEqual(
+                defaults.wayland_ready_timeout,
+                session_supervisor.DEFAULT_WAYLAND_READY_TIMEOUT_SEC,
+            )
+            self.assertIsNone(defaults.auth_proxy_watch_fd)
+
+        parsed = session_supervisor._parse_args(
+            [
+                "--wayland-socket",
+                "/tmp/wl-1",
+                "--display-port=49080",
+                "--audio-port",
+                "49082",
+                "--audio-streamer=/tmp/as.py",
+                "--unix-socket",
+                "/tmp/backend.sock",
+                "--allowed-peer-uid=1002",
+                "--atspi-bin",
+                "/tmp/atspi",
+                "--wlandr-bin=/tmp/wlandr",
+                "--guest-launcher",
+                "/tmp/launcher.py",
+                "--wayland-ready-timeout=3.5",
+                "--auth-proxy-watch-fd",
+                "7",
+            ]
+        )
+        self.assertEqual(parsed.wayland_socket, "/tmp/wl-1")
+        self.assertEqual(parsed.display_port, "49080")
+        self.assertEqual(parsed.audio_port, "49082")
+        self.assertEqual(parsed.audio_streamer, "/tmp/as.py")
+        self.assertEqual(parsed.unix_socket, "/tmp/backend.sock")
+        self.assertEqual(parsed.allowed_peer_uid, 1002)
+        self.assertEqual(parsed.atspi_bin, "/tmp/atspi")
+        self.assertEqual(parsed.wlandr_bin, "/tmp/wlandr")
+        self.assertEqual(parsed.guest_launcher, "/tmp/launcher.py")
+        self.assertEqual(parsed.wayland_ready_timeout, 3.5)
+        self.assertEqual(parsed.auth_proxy_watch_fd, 7)
+
+        for help_flag in ("-h", "--help"):
+            buf = io.StringIO()
+            with (
+                mock.patch.object(sys, "stdout", buf),
+                self.assertRaises(SystemExit) as ctx,
+            ):
+                session_supervisor._parse_args([help_flag])
+            self.assertEqual(ctx.exception.code, 0)
+            self.assertIn("--wayland-socket", buf.getvalue())
+            self.assertIn("--auth-proxy-watch-fd", buf.getvalue())
+
+        for bad_argv in (
+            ["--unknown-flag", "1"],
+            ["--display-port"],
+            ["--allowed-peer-uid", "not-an-int"],
+            ["--wayland-ready-timeout", "not-a-float"],
+            ["--auth-proxy-watch-fd", "abc"],
+            ["positional"],
+        ):
+            err_buf = io.StringIO()
+            with (
+                mock.patch.object(sys, "stderr", err_buf),
+                self.assertRaises(SystemExit) as ctx,
+            ):
+                session_supervisor._parse_args(bad_argv)
+            self.assertEqual(ctx.exception.code, 2)
+
+    def test_no_heavy_eager_imports(self) -> None:
+        code = (
+            "import json, sys\n"
+            f"sys.path.insert(0, {CONTAINER_DIR!r})\n"
+            "import hi0_guest.session_supervisor\n"
+            "heavy = ['argparse', 'dataclasses', 'shutil', 'inspect']\n"
+            "loaded = [m for m in heavy if m in sys.modules]\n"
+            "print(json.dumps(loaded))\n"
+        )
+        res = subprocess.run(
+            [sys.executable, "-c", code],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+        )
+        self.assertEqual(res.stdout.strip(), "[]")
 
 
 if __name__ == "__main__":
