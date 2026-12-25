@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { after, describe, it } from 'node:test';
+import type { ManagedSessionEvent } from '@hi0/protocol';
 import {
   classifyRunningInputIntent,
   createSqliteDurability,
@@ -18,7 +19,6 @@ import {
   type ManagedPcmAudioFrame,
   type ManagedResolvedProviderConfig,
   type ManagedDriverEvent,
-  type ManagedSessionEvent,
 } from '../src/index.js';
 
 // Valid 1x1 PNG base64
