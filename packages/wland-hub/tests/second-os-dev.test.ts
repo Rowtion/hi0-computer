@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import * as http from 'node:http';
 import * as net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import {
   DevPortProxyManager,
@@ -563,5 +565,194 @@ test('DevPortProxyManager pins Origin port to hubPort, restricts hostForward por
     devServer.closeAllConnections?.();
     await new Promise<void>((r) => hostServer.close(() => r()));
     await new Promise<void>((r) => devServer.close(() => r()));
+  }
+});
+
+test('DevPortProxyManager returns HTTP 504 and destroys tunnel socket when guest server stalls', async () => {
+  // Guest server accepts the HTTP request and intentionally never sends response headers
+  const stalledGuestServer = http.createServer((_req, _res) => {
+    // Never respond
+  });
+  await new Promise<void>((r) => stalledGuestServer.listen(0, '127.0.0.1', r));
+  const guestPort = (stalledGuestServer.address() as net.AddressInfo).port;
+
+  let hubPort = 0;
+  const openedTunnels: net.Socket[] = [];
+  const proxy = new DevPortProxyManager({
+    getLauncherPort: () => null,
+    getHubPort: () => hubPort,
+    httpRequestTimeoutMs: 100,
+    fetchGuestPorts: async () => [
+      {
+        port: guestPort,
+        bind: '127.0.0.1',
+        protocol: 'tcp',
+        pid: 202,
+        process: 'node',
+        cmdline: 'node server.js',
+        suggestedName: 'stalled',
+      },
+    ],
+    openTunnel: async (port) => {
+      const socket = await new Promise<net.Socket>((resolveConn, rejectConn) => {
+        const s = net.createConnection({ host: '127.0.0.1', port }, () => resolveConn(s));
+        s.once('error', rejectConn);
+      });
+      openedTunnels.push(socket);
+      return { socket, initialData: Buffer.alloc(0) };
+    },
+  });
+
+  const hostServer = http.createServer((req, res) => {
+    const parsed = parsePortlessHost(req.headers.host);
+    if (!parsed) {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+    void proxy.handlePortlessHttp(req, res, parsed);
+  });
+  await new Promise<void>((r) => hostServer.listen(0, '127.0.0.1', r));
+  hubPort = (hostServer.address() as net.AddressInfo).port;
+
+  try {
+    const t0 = Date.now();
+    const response = await new Promise<{ status: number; body: string }>((resolveRes, rejectReq) => {
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port: hubPort,
+          path: '/hang',
+          method: 'GET',
+          headers: { Host: `stalled.hi0.localhost:${hubPort}` },
+        },
+        (res) => {
+          let body = '';
+          res.setEncoding('utf8');
+          res.on('data', (chunk) => {
+            body += chunk;
+          });
+          res.on('end', () => resolveRes({ status: res.statusCode ?? 0, body }));
+        },
+      );
+      req.on('error', rejectReq);
+      req.end();
+    });
+    const elapsedMs = Date.now() - t0;
+
+    assert.equal(response.status, 504, 'Stalled guest server must produce HTTP 504');
+    assert.match(response.body, /timed out/i);
+    assert.ok(elapsedMs < 1500, `Expected 504 promptly after 100ms timeout, took ${elapsedMs}ms`);
+    assert.equal(openedTunnels.length, 1);
+    assert.equal(openedTunnels[0]!.destroyed, true, 'Upstream CONNECT tunnel socket must be destroyed on timeout');
+  } finally {
+    await proxy.close();
+    hostServer.closeAllConnections?.();
+    stalledGuestServer.closeAllConnections?.();
+    await new Promise<void>((r) => hostServer.close(() => r()));
+    await new Promise<void>((r) => stalledGuestServer.close(() => r()));
+  }
+});
+
+test('DevPortProxyManager destroys proxyReq and upstream tunnel when piped POST request emits error', async () => {
+  const guestServer = http.createServer((req, _res) => {
+    req.resume();
+  });
+  await new Promise<void>((r) => guestServer.listen(0, '127.0.0.1', r));
+  const guestPort = (guestServer.address() as net.AddressInfo).port;
+
+  const openedTunnels: net.Socket[] = [];
+  const proxy = new DevPortProxyManager({
+    getLauncherPort: () => null,
+    getHubPort: () => 1108,
+    httpRequestTimeoutMs: 5_000,
+    fetchGuestPorts: async () => [
+      {
+        port: guestPort,
+        bind: '127.0.0.1',
+        protocol: 'tcp',
+        pid: 303,
+        process: 'node',
+        cmdline: 'node upload.js',
+        suggestedName: 'upload',
+      },
+    ],
+    openTunnel: async (port) => {
+      const socket = await new Promise<net.Socket>((resolveConn, rejectConn) => {
+        const s = net.createConnection({ host: '127.0.0.1', port }, () => resolveConn(s));
+        s.once('error', rejectConn);
+      });
+      openedTunnels.push(socket);
+      return { socket, initialData: Buffer.alloc(0) };
+    },
+  });
+
+  // Synthetic IncomingMessage (PassThrough stream) and ServerResponse to deterministically emit req 'error' mid-POST
+  const fakeReq = new PassThrough() as PassThrough & {
+    method: string;
+    url: string;
+    headers: http.IncomingHttpHeaders;
+    rawHeaders: string[];
+  };
+  fakeReq.method = 'POST';
+  fakeReq.url = '/upload';
+  fakeReq.headers = {
+    host: 'upload.hi0.localhost:1108',
+    'content-type': 'application/octet-stream',
+    'content-length': '1024',
+  };
+  fakeReq.rawHeaders = ['Host', 'upload.hi0.localhost:1108', 'Content-Length', '1024'];
+
+  const fakeRes = new EventEmitter() as EventEmitter & {
+    headersSent: boolean;
+    writableEnded: boolean;
+    destroyed: boolean;
+    endCalls: number;
+    writeHead: (code: number, headers?: http.OutgoingHttpHeaders) => void;
+    end: () => void;
+  };
+  fakeRes.headersSent = false;
+  fakeRes.writableEnded = false;
+  fakeRes.destroyed = false;
+  fakeRes.endCalls = 0;
+  fakeRes.writeHead = () => {
+    fakeRes.headersSent = true;
+  };
+  fakeRes.end = () => {
+    fakeRes.endCalls += 1;
+    fakeRes.writableEnded = true;
+  };
+
+  try {
+    const handlePromise = proxy.handlePortlessHttp(
+      fakeReq as unknown as http.IncomingMessage,
+      fakeRes as unknown as http.ServerResponse,
+      parsePortlessHost('upload.hi0.localhost:1108')!,
+    );
+
+    // Wait for tunnel to open and piping to begin, then emit an error on the incoming POST stream
+    const deadline = Date.now() + 2000;
+    while (openedTunnels.length === 0 && Date.now() < deadline) {
+      await new Promise<void>((r) => setTimeout(r, 10));
+    }
+    assert.equal(openedTunnels.length, 1);
+
+    fakeReq.write(Buffer.alloc(128, 0x41));
+    fakeReq.emit('error', new Error('simulated client upload abort'));
+
+    await Promise.race([
+      handlePromise,
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('handlePortlessHttp did not settle after req error')), 2000),
+      ),
+    ]);
+
+    assert.equal(openedTunnels[0]!.destroyed, true, 'Upstream tunnel socket must be destroyed on req error');
+    assert.equal(fakeRes.writableEnded, true, 'Response must be ended when open on req error');
+    assert.equal(fakeRes.endCalls, 1);
+  } finally {
+    await proxy.close();
+    guestServer.closeAllConnections?.();
+    await new Promise<void>((r) => guestServer.close(() => r()));
   }
 });

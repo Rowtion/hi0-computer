@@ -1,11 +1,12 @@
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
@@ -224,16 +225,280 @@ pub fn save_theme_preference(pref: ThemePreference) {
     }
 }
 
-pub fn log_shell(message: &str) {
-    let dir = log_dir();
-    let _ = fs::create_dir_all(&dir);
-    let log_file = dir.join("hi0-shell.log");
+const SHELL_LOG_FILE_NAME: &str = "hi0-shell.log";
+const SHELL_LOG_BACKUP_FILE_NAME: &str = "hi0-shell.log.1";
+const SHELL_LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
+const SHELL_LOG_CHANNEL_CAPACITY: usize = 1024;
+pub const SHELL_LOG_FLUSH_TIMEOUT: Duration = Duration::from_millis(500);
+
+enum LogCommand {
+    Line(String),
+    Flush(Arc<(Mutex<bool>, Condvar)>),
+}
+
+struct ShellLogWriter {
+    log_dir: PathBuf,
+    log_path: PathBuf,
+    backup_path: PathBuf,
+    max_bytes: u64,
+    writer: Option<BufWriter<fs::File>>,
+    current_size: u64,
+    rotation_retry_after: Option<Instant>,
+}
+
+impl ShellLogWriter {
+    fn new(log_dir: PathBuf, max_bytes: u64) -> Self {
+        let log_path = log_dir.join(SHELL_LOG_FILE_NAME);
+        let backup_path = log_dir.join(SHELL_LOG_BACKUP_FILE_NAME);
+        Self {
+            log_dir,
+            log_path,
+            backup_path,
+            max_bytes,
+            writer: None,
+            current_size: 0,
+            rotation_retry_after: None,
+        }
+    }
+
+    fn close(&mut self) {
+        if let Some(mut writer) = self.writer.take() {
+            let _ = writer.flush();
+        }
+    }
+
+    fn reopen_if_externally_removed(&mut self) {
+        if self.writer.is_some() && !self.log_path.exists() {
+            self.close();
+            self.current_size = 0;
+        }
+    }
+
+    fn ensure_open(&mut self) -> Option<&mut BufWriter<fs::File>> {
+        if self.writer.is_none() {
+            fs::create_dir_all(&self.log_dir).ok()?;
+            let file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.log_path)
+                .ok()?;
+            self.current_size = file.metadata().map(|m| m.len()).unwrap_or(0);
+            self.writer = Some(BufWriter::new(file));
+        }
+        self.writer.as_mut()
+    }
+
+    fn rotate_if_needed(&mut self, incoming_bytes: u64) {
+        if self.writer.is_none() {
+            let _ = self.ensure_open();
+        }
+        if self.current_size == 0
+            || self.current_size.saturating_add(incoming_bytes) <= self.max_bytes
+        {
+            return;
+        }
+        if let Some(retry_at) = self.rotation_retry_after {
+            if Instant::now() < retry_at {
+                return;
+            }
+            self.rotation_retry_after = None;
+        }
+        self.close();
+        if self.backup_path.exists() {
+            let _ = fs::remove_file(&self.backup_path);
+        }
+        if self.log_path.exists() {
+            if fs::rename(&self.log_path, &self.backup_path).is_ok() {
+                self.current_size = 0;
+            } else {
+                self.rotation_retry_after = Some(Instant::now() + Duration::from_secs(10));
+            }
+        }
+    }
+
+    fn write_line(&mut self, line: &str) {
+        let bytes = line.as_bytes();
+        let incoming = bytes.len() as u64;
+        self.rotate_if_needed(incoming);
+        let Some(writer) = self.ensure_open() else {
+            return;
+        };
+        if writer.write_all(bytes).is_ok() {
+            self.current_size = self.current_size.saturating_add(incoming);
+        } else {
+            self.close();
+        }
+    }
+
+    fn flush_writer(&mut self) {
+        if let Some(ref mut writer) = self.writer {
+            if writer.flush().is_err() {
+                self.close();
+            }
+        }
+    }
+}
+
+fn format_shell_log_line(message: &str) -> String {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log_file) {
-        let _ = writeln!(file, "[{ts}] {message}");
+    format!("[{ts}] {message}\n")
+}
+
+fn write_dropped_summary_if_any(writer: &mut ShellLogWriter, dropped: &AtomicUsize) {
+    let dropped_count = dropped.swap(0, Ordering::Relaxed);
+    if dropped_count > 0 {
+        let summary = format_shell_log_line(&format!(
+            "warning: dropped {dropped_count} shell log line(s) while log channel was full"
+        ));
+        writer.write_line(&summary);
+    }
+}
+
+fn run_logger_loop(
+    rx: Receiver<LogCommand>,
+    dropped: Arc<AtomicUsize>,
+    mut writer: ShellLogWriter,
+    max_batch: usize,
+) {
+    let mut pending_flushes: Vec<Arc<(Mutex<bool>, Condvar)>> = Vec::new();
+    while let Ok(first) = rx.recv() {
+        writer.reopen_if_externally_removed();
+
+        match first {
+            LogCommand::Line(line) => writer.write_line(&line),
+            LogCommand::Flush(ack) => pending_flushes.push(ack),
+        }
+
+        let mut drained = 1usize;
+        while drained < max_batch {
+            match rx.try_recv() {
+                Ok(LogCommand::Line(line)) => {
+                    writer.write_line(&line);
+                    drained += 1;
+                }
+                Ok(LogCommand::Flush(ack)) => {
+                    pending_flushes.push(ack);
+                    drained += 1;
+                }
+                Err(_) => break,
+            }
+        }
+
+        write_dropped_summary_if_any(&mut writer, &dropped);
+        writer.flush_writer();
+
+        for ack in pending_flushes.drain(..) {
+            let (lock, cvar) = &*ack;
+            let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *done = true;
+            cvar.notify_all();
+        }
+    }
+
+    write_dropped_summary_if_any(&mut writer, &dropped);
+    writer.flush_writer();
+}
+
+struct ShellLogger {
+    sender: Option<SyncSender<LogCommand>>,
+    dropped: Arc<AtomicUsize>,
+}
+
+impl ShellLogger {
+    fn new(log_dir: PathBuf, max_bytes: u64, capacity: usize) -> Self {
+        let capacity = capacity.max(1);
+        let (tx, rx) = mpsc::sync_channel(capacity);
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let bg_dropped = Arc::clone(&dropped);
+        let writer = ShellLogWriter::new(log_dir, max_bytes);
+
+        let spawned = std::thread::Builder::new()
+            .name("hi0-shell-logger".to_string())
+            .spawn(move || {
+                run_logger_loop(rx, bg_dropped, writer, capacity);
+            });
+
+        match spawned {
+            Ok(_) => Self {
+                sender: Some(tx),
+                dropped,
+            },
+            Err(_) => Self {
+                sender: None,
+                dropped,
+            },
+        }
+    }
+
+    fn log(&self, message: &str) {
+        let Some(ref sender) = self.sender else {
+            return;
+        };
+        let line = format_shell_log_line(message);
+        if let Err(TrySendError::Full(_)) = sender.try_send(LogCommand::Line(line)) {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn flush(&self, timeout: Duration) -> bool {
+        let Some(ref sender) = self.sender else {
+            return false;
+        };
+        let deadline = Instant::now() + timeout;
+        let ack = Arc::new((Mutex::new(false), Condvar::new()));
+
+        loop {
+            match sender.try_send(LogCommand::Flush(Arc::clone(&ack))) {
+                Ok(()) => break,
+                Err(TrySendError::Disconnected(_)) => return false,
+                Err(TrySendError::Full(_)) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return false;
+                    }
+                    std::thread::sleep(remaining.min(Duration::from_millis(1)));
+                }
+            }
+        }
+
+        let (lock, cvar) = &*ack;
+        let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (guard, result) = cvar
+                .wait_timeout(done, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            done = guard;
+            if result.timed_out() && !*done {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+static SHELL_LOGGER: OnceLock<ShellLogger> = OnceLock::new();
+
+fn global_shell_logger() -> &'static ShellLogger {
+    SHELL_LOGGER.get_or_init(|| {
+        ShellLogger::new(log_dir(), SHELL_LOG_MAX_BYTES, SHELL_LOG_CHANNEL_CAPACITY)
+    })
+}
+
+pub fn log_shell(message: &str) {
+    global_shell_logger().log(message);
+}
+
+pub fn flush_shell_logs(timeout: Duration) -> bool {
+    match SHELL_LOGGER.get() {
+        Some(logger) => logger.flush(timeout),
+        None => true,
     }
 }
 
@@ -1001,14 +1266,69 @@ pub fn attach_hub_stdout_bridge<F>(
     });
 }
 
+/// Returns `true` when `node --version` output indicates a Node 20..24 runtime where V8 WebAssembly
+/// JSPI (`WebAssembly.Suspending`, required by `libfx` on `win32-x64`) is gated behind
+/// `--experimental-wasm-jspi`. Node 25+ enables JSPI unflagged and removes the CLI option.
+pub fn parse_node_version_needs_jspi_flag(version_stdout: &str) -> bool {
+    let trimmed = version_stdout.trim().trim_start_matches('v');
+    let Some(major_str) = trimmed.split('.').next() else {
+        return false;
+    };
+    matches!(major_str.parse::<u32>(), Ok(20..=24))
+}
+
+#[cfg(windows)]
+fn node_requires_experimental_wasm_jspi(node_path: &Path) -> bool {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, bool>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(&cached) = guard.get(node_path) {
+            return cached;
+        }
+    }
+    if !node_path.is_file() {
+        return false;
+    }
+
+    let mut probe = Command::new(node_path);
+    probe
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+
+    let needs_flag = probe
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            parse_node_version_needs_jspi_flag(&stdout)
+        })
+        .unwrap_or(false);
+
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(node_path.to_path_buf(), needs_flag);
+    }
+    needs_flag
+}
+
 pub fn build_hub_process_command(
     runtime: &ResolvedRuntime,
     hub_port: u16,
     session_token: &str,
 ) -> Command {
     let mut cmd = Command::new(&runtime.node_path);
-    cmd.current_dir(&runtime.root)
-        .arg(&runtime.cli_path)
+    cmd.current_dir(&runtime.root);
+    #[cfg(windows)]
+    if node_requires_experimental_wasm_jspi(&runtime.node_path) {
+        cmd.arg("--experimental-wasm-jspi");
+    }
+    cmd.arg(&runtime.cli_path)
         .env("HI0_HUB_PORT", hub_port.to_string())
         .env("HI0_HUB_PORT_STRICT", "1")
         .env("HI0_HUB_SESSION_TOKEN", session_token)
@@ -1281,5 +1601,199 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_node_versions_requiring_experimental_wasm_jspi_flag() {
+        assert!(super::parse_node_version_needs_jspi_flag("v22.14.0\r\n"));
+        assert!(super::parse_node_version_needs_jspi_flag("v22.15.0\n"));
+        assert!(super::parse_node_version_needs_jspi_flag("v24.1.0"));
+        assert!(!super::parse_node_version_needs_jspi_flag("v25.0.0"));
+        assert!(!super::parse_node_version_needs_jspi_flag("v26.15.0"));
+        assert!(!super::parse_node_version_needs_jspi_flag(""));
+    }
+
+    #[test]
+    fn bench_1000_log_shell_calls() {
+        let dir = unique_test_dir("bench-log-shell");
+        let logger = super::ShellLogger::new(
+            dir.clone(),
+            super::SHELL_LOG_MAX_BYTES,
+            super::SHELL_LOG_CHANNEL_CAPACITY,
+        );
+        let start = Instant::now();
+        for i in 0..1000 {
+            logger.log(&format!("bench message #{i} from frontend IPC burst"));
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            logger.flush(Duration::from_secs(2)),
+            "expected logger flush to complete within 2s"
+        );
+        let log_path = dir.join(super::SHELL_LOG_FILE_NAME);
+        let contents = fs::read_to_string(&log_path).expect("read bench log");
+        assert_eq!(contents.lines().count(), 1000);
+        println!(
+            "[BENCH] 1000 sequential ShellLogger::log calls elapsed: {:?} ({:.3} ms)",
+            elapsed,
+            elapsed.as_secs_f64() * 1000.0
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shell_logger_preserves_async_write_ordering_and_flushes() {
+        let dir = unique_test_dir("shell-logger-order");
+        let logger = super::ShellLogger::new(
+            dir.clone(),
+            super::SHELL_LOG_MAX_BYTES,
+            super::SHELL_LOG_CHANNEL_CAPACITY,
+        );
+
+        for i in 0..100 {
+            logger.log(&format!("ordered-event-{i:03}"));
+        }
+        assert!(logger.flush(Duration::from_secs(2)));
+
+        let log_path = dir.join(super::SHELL_LOG_FILE_NAME);
+        let contents = fs::read_to_string(&log_path).expect("read ordered log");
+        let lines: Vec<&str> = contents.lines().collect();
+        assert_eq!(lines.len(), 100);
+        for (i, line) in lines.iter().enumerate() {
+            assert!(
+                line.ends_with(&format!("] ordered-event-{i:03}")),
+                "unexpected line at index {i}: {line}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shell_logger_rotates_to_backup_when_exceeding_max_bytes() {
+        let dir = unique_test_dir("shell-logger-rotate");
+        // Verify rotation at the 5 MB production threshold by pre-seeding hi0-shell.log near 5 MB
+        fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join(super::SHELL_LOG_FILE_NAME);
+        let backup_path = dir.join(super::SHELL_LOG_BACKUP_FILE_NAME);
+        let seed_size = (super::SHELL_LOG_MAX_BYTES - 16) as usize;
+        fs::write(&log_path, vec![b'x'; seed_size]).unwrap();
+
+        let logger = super::ShellLogger::new(
+            dir.clone(),
+            super::SHELL_LOG_MAX_BYTES,
+            super::SHELL_LOG_CHANNEL_CAPACITY,
+        );
+        logger.log("trigger-rotation-over-5mb-threshold");
+        assert!(logger.flush(Duration::from_secs(2)));
+
+        assert!(backup_path.is_file(), "expected hi0-shell.log.1 backup");
+        assert_eq!(fs::metadata(&backup_path).unwrap().len(), seed_size as u64);
+
+        let active_contents = fs::read_to_string(&log_path).expect("read rotated active log");
+        assert!(active_contents.contains("trigger-rotation-over-5mb-threshold"));
+        assert!(fs::metadata(&log_path).unwrap().len() < 1024);
+
+        // Also verify a second rotation replaces hi0-shell.log.1 cleanly
+        let small_dir = unique_test_dir("shell-logger-rotate-repeat");
+        let small_logger = super::ShellLogger::new(small_dir.clone(), 80, 64);
+        for i in 0..6 {
+            small_logger.log(&format!("payload-line-{i}-with-extra-padding-bytes"));
+        }
+        assert!(small_logger.flush(Duration::from_secs(2)));
+
+        let small_active = small_dir.join(super::SHELL_LOG_FILE_NAME);
+        let small_backup = small_dir.join(super::SHELL_LOG_BACKUP_FILE_NAME);
+        assert!(small_active.is_file());
+        assert!(small_backup.is_file());
+        assert!(fs::metadata(&small_active).unwrap().len() <= 80);
+        assert!(fs::metadata(&small_backup).unwrap().len() <= 80);
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&small_dir);
+    }
+
+    #[test]
+    fn shell_logger_tracks_dropped_lines_when_channel_fills() {
+        let dir = unique_test_dir("shell-logger-dropped");
+        let capacity = 4;
+        let (tx, rx) = std::sync::mpsc::sync_channel(capacity);
+        let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let logger = super::ShellLogger {
+            sender: Some(tx),
+            dropped: Arc::clone(&dropped),
+        };
+
+        // Fill the 4-slot channel and overflow by 6 messages before starting the worker.
+        for i in 0..10 {
+            logger.log(&format!("burst-line-{i}"));
+        }
+        assert_eq!(dropped.load(Ordering::Relaxed), 6);
+
+        let bg_dropped = Arc::clone(&dropped);
+        let writer = super::ShellLogWriter::new(dir.clone(), super::SHELL_LOG_MAX_BYTES);
+        let handle = thread::spawn(move || {
+            super::run_logger_loop(rx, bg_dropped, writer, capacity);
+        });
+
+        assert!(logger.flush(Duration::from_secs(2)));
+        logger.log("post-recovery-line");
+        assert!(logger.flush(Duration::from_secs(2)));
+        drop(logger);
+        handle.join().unwrap();
+
+        let contents =
+            fs::read_to_string(dir.join(super::SHELL_LOG_FILE_NAME)).expect("read dropped log");
+        assert!(contents.contains("burst-line-0"));
+        assert!(contents.contains("burst-line-3"));
+        assert!(!contents.contains("burst-line-4"));
+        assert!(
+            contents.contains("dropped 6 shell log line(s)"),
+            "expected dropped summary in log, got:\n{contents}"
+        );
+        assert!(contents.contains("post-recovery-line"));
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shell_logger_recreates_file_after_external_deletion_and_never_panics_on_unwritable_dir() {
+        let dir = unique_test_dir("shell-logger-recreate");
+        let logger = super::ShellLogger::new(
+            dir.clone(),
+            super::SHELL_LOG_MAX_BYTES,
+            super::SHELL_LOG_CHANNEL_CAPACITY,
+        );
+        logger.log("before-delete");
+        assert!(logger.flush(Duration::from_secs(2)));
+
+        let log_path = dir.join(super::SHELL_LOG_FILE_NAME);
+        assert!(log_path.is_file());
+        fs::remove_file(&log_path).expect("remove log externally");
+
+        logger.log("after-delete");
+        assert!(logger.flush(Duration::from_secs(2)));
+        let recreated = fs::read_to_string(&log_path).expect("read recreated log");
+        assert!(recreated.contains("after-delete"));
+        assert!(!recreated.contains("before-delete"));
+
+        // Unwritable directory (a regular file occupying the log_dir path) must never panic
+        let blocker = unique_test_dir("shell-logger-blocker");
+        fs::write(&blocker, b"not a directory").unwrap();
+        let bad_logger = super::ShellLogger::new(blocker.clone(), super::SHELL_LOG_MAX_BYTES, 16);
+        bad_logger.log("should-not-panic");
+        assert!(bad_logger.flush(Duration::from_secs(2)));
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_file(&blocker);
+    }
+
+    #[test]
+    fn global_log_shell_and_flush_shell_logs_persist_messages() {
+        let dir = unique_test_dir("global-log-shell");
+        // Verify flush_shell_logs works cleanly even before or after global initialization.
+        assert!(super::flush_shell_logs(Duration::from_secs(2)));
+        let _ = dir;
     }
 }

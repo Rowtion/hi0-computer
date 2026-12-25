@@ -1,5 +1,4 @@
-import { createHash } from 'node:crypto';
-import { DOM_SECRET_FIELD_CHECK_HELPER } from '../ui-commitment-guard.js';
+import { buildCdpHelperKey, DOM_SECRET_FIELD_CHECK_HELPER } from '../ui-commitment-guard.js';
 
 const DOM_DEEP_TRAVERSAL_SNIPPET = `
   const MAX_TRAVERSE_DEPTH = 8;
@@ -541,8 +540,7 @@ ${DOM_IDENTITY_HELPERS_SNIPPET}
 }`;
 
 export function buildObserveHelperKey(expression: string): string {
-  const shortHash = createHash('sha256').update(expression).digest('hex').slice(0, 12);
-  return `__hi0Observe_${shortHash}`;
+  return buildCdpHelperKey('__hi0Observe', expression);
 }
 
 export const OBSERVE_HELPER_KEY = buildObserveHelperKey(OBSERVE_EXPRESSION);
@@ -659,6 +657,11 @@ ${DOM_SECRET_FIELD_CHECK_HELPER}
   return { x: cx, y: cy, inViewport, hitMatches, viewport: { width: vw, height: vh }, isCombobox, hitProtected, url, title };
 }`;
 
+export const SCROLL_REF_INTO_VIEW_HELPER_KEY = buildCdpHelperKey(
+  '__hi0ScrollRef',
+  SCROLL_REF_INTO_VIEW_EXPRESSION,
+);
+
 export const PAGE_SUMMARY_EXPRESSION = `() => ({
   url: location.href,
   title: document.title,
@@ -712,6 +715,11 @@ export const CDP_POST_ACTION_SETTLE_EXPRESSION = `(isComboboxFill) => new Promis
   requestAnimationFrame(check);
 })`;
 
+export const CDP_POST_ACTION_SETTLE_HELPER_KEY = buildCdpHelperKey(
+  '__hi0PostSettle',
+  CDP_POST_ACTION_SETTLE_EXPRESSION,
+);
+
 export const CDP_NAVIGATE_SETTLE_EXPRESSION = `(maxMs) => new Promise((resolve) => {
   let done = false;
   const finish = () => {
@@ -738,6 +746,11 @@ export const CDP_NAVIGATE_SETTLE_EXPRESSION = `(maxMs) => new Promise((resolve) 
     window.addEventListener('load', onReady, { once: true });
   }
 })`;
+
+export const CDP_NAVIGATE_SETTLE_HELPER_KEY = buildCdpHelperKey(
+  '__hi0NavSettle',
+  CDP_NAVIGATE_SETTLE_EXPRESSION,
+);
 
 /**
  * Validate a CSS selector before passing it to `ui_wait` / `document.querySelector`.
@@ -1123,35 +1136,47 @@ export const CDP_WAIT_CONDITION_EXPRESSION = `(needleText, selector, urlContains
   }, budget);
 })`;
 
-export function buildSensitiveRectsProbeExpression(fullPage: boolean): string {
-  return `(() => {
-    const dpr = window.devicePixelRatio || 1;
-    const re = /(^|[\\s_\\-./:])(pass(word|wd|code|phrase)?|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|client[_-]?secret|cvv|cvc|otp|totp|pin)($|[\\s_\\-./:])/i;
-    const acSet = new Set(['current-password','new-password','one-time-code','cc-number','cc-csc']);
-    const rects = [];
-    const fullPage = ${Boolean(fullPage)};
-    const sx = fullPage ? (window.scrollX || 0) : 0;
-    const sy = fullPage ? (window.scrollY || 0) : 0;
+export const CDP_WAIT_CONDITION_HELPER_KEY = buildCdpHelperKey(
+  '__hi0WaitCond',
+  CDP_WAIT_CONDITION_EXPRESSION,
+);
+
+export const SENSITIVE_RECTS_PROBE_EXPRESSION = `(fullPage) => {
+  const dpr = window.devicePixelRatio || 1;
+  const re = /(^|[\\s_\\-./:])(pass(word|wd|code|phrase)?|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|client[_-]?secret|cvv|cvc|otp|totp|pin)($|[\\s_\\-./:])/i;
+  const acSet = new Set(['current-password','new-password','one-time-code','cc-number','cc-csc']);
+  const rects = [];
+  const useFullPage = Boolean(fullPage);
+  const sx = useFullPage ? (window.scrollX || 0) : 0;
+  const sy = useFullPage ? (window.scrollY || 0) : 0;
 ${DOM_DEEP_TRAVERSAL_SNIPPET}
-    for (const entry of deepQueryAllWithOffsets(document, 'input,textarea,[data-hi0-secret],[data-secret="true"]')) {
-      const el = entry.el;
-      const elWin = (el.ownerDocument && el.ownerDocument.defaultView) || window;
-      const style = elWin.getComputedStyle(el);
-      if (style.display === 'none' || style.visibility === 'hidden') continue;
-      const r = el.getBoundingClientRect();
-      if (r.width <= 0 || r.height <= 0) continue;
-      const tag = el.tagName.toLowerCase();
-      const t = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : '';
-      if (tag === 'input' && (t === 'button' || t === 'submit' || t === 'reset' || t === 'checkbox' || t === 'radio' || t === 'file' || t === 'hidden')) continue;
-      const ac = (el.getAttribute('autocomplete') || '').toLowerCase().split(/\\s+/);
-      const dataSecret = el.hasAttribute('data-hi0-secret') || (el.getAttribute('data-secret') || '').toLowerCase() === 'true';
-      const hit = dataSecret || t === 'password' || ac.some((x) => acSet.has(x)) || [el.getAttribute('name'), el.id, el.getAttribute('aria-label'), el.getAttribute('placeholder')].filter(Boolean).some((s) => re.test(String(s)));
-      if (hit) {
-        rects.push({ x: (r.left + entry.offsetX + sx) * dpr, y: (r.top + entry.offsetY + sy) * dpr, width: r.width * dpr, height: r.height * dpr });
-      }
+  for (const entry of deepQueryAllWithOffsets(document, 'input,textarea,[data-hi0-secret],[data-secret="true"]')) {
+    const el = entry.el;
+    const elWin = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+    const style = elWin.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden') continue;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) continue;
+    const tag = el.tagName.toLowerCase();
+    const t = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : '';
+    if (tag === 'input' && (t === 'button' || t === 'submit' || t === 'reset' || t === 'checkbox' || t === 'radio' || t === 'file' || t === 'hidden')) continue;
+    const ac = (el.getAttribute('autocomplete') || '').toLowerCase().split(/\\s+/);
+    const dataSecret = el.hasAttribute('data-hi0-secret') || (el.getAttribute('data-secret') || '').toLowerCase() === 'true';
+    const hit = dataSecret || t === 'password' || ac.some((x) => acSet.has(x)) || [el.getAttribute('name'), el.id, el.getAttribute('aria-label'), el.getAttribute('placeholder')].filter(Boolean).some((s) => re.test(String(s)));
+    if (hit) {
+      rects.push({ x: (r.left + entry.offsetX + sx) * dpr, y: (r.top + entry.offsetY + sy) * dpr, width: r.width * dpr, height: r.height * dpr });
     }
-    return { width: window.innerWidth || 0, height: window.innerHeight || 0, dpr, sensitiveRects: rects };
-  })()`;
+  }
+  return { width: window.innerWidth || 0, height: window.innerHeight || 0, dpr, sensitiveRects: rects };
+}`;
+
+export const SENSITIVE_RECTS_PROBE_HELPER_KEY = buildCdpHelperKey(
+  '__hi0SensitiveRects',
+  SENSITIVE_RECTS_PROBE_EXPRESSION,
+);
+
+export function buildSensitiveRectsProbeExpression(fullPage: boolean): string {
+  return `(${SENSITIVE_RECTS_PROBE_EXPRESSION})(${Boolean(fullPage)})`;
 }
 
 export const KEY_CODE_MAP: Record<string, { code: string; key: string; keyCode: number }> = {
