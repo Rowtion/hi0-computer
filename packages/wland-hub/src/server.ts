@@ -26,7 +26,11 @@ import {
 import { AppIconStore, isValidAppIconId } from './app-icons.js';
 import { MacAppUpdater } from './app-updater.js';
 import { AppleContainerInstaller } from './apple-container-installer.js';
-import { describeControlContext, InputArbiter } from './arbiter.js';
+import {
+  describeControlContext,
+  InputArbiter,
+  isExplicitPrivacyTakeoverActive,
+} from './arbiter.js';
 import { AudioMux } from './audio-mux.js';
 import { CodeModeDispatcher } from './code-mode-bridge.js';
 import { CODE_MODE_MCP_TOOL_DEFINITIONS } from './code-mode-mcp.js';
@@ -274,7 +278,7 @@ export function isAllowedViewerApiRoute(
   }
   if (
     isRead &&
-    /^\/api\/managed\/(?:status|providers|events|sessions(?:\/[^/]+(?:\/screenshots\/[^/]+)?)?)$/.test(
+    /^\/api\/managed\/(?:status|providers|events|queue|schedules|sessions(?:\/[^/]+(?:\/screenshots\/[^/]+)?)?)$/.test(
       pathname,
     )
   ) {
@@ -813,6 +817,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
       if (client.readyState === WebSocket.OPEN) {
         client.send(payload);
       }
+    }
+    if (event.type === 'session.state' && !isExplicitPrivacyTakeoverActive(arbiter)) {
+      managedAgentHostRef?.nudgeScheduler();
     }
   }
 
