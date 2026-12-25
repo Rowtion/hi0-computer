@@ -234,6 +234,32 @@ export interface ManagedToolTrace {
   isError?: boolean;
 }
 
+export const ManagedTurnUsageSchema = z.object({
+  inputTokens: z.number().int().nonnegative().optional(),
+  outputTokens: z.number().int().nonnegative().optional(),
+  cacheReadTokens: z.number().int().nonnegative().optional(),
+  cacheWriteTokens: z.number().int().nonnegative().optional(),
+  reasoningTokens: z.number().int().nonnegative().optional(),
+});
+
+export interface ManagedTurnUsage {
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  reasoningTokens?: number;
+}
+
+export const ManagedSessionBudgetSchema = z.object({
+  maxSteps: z.number().int().positive().nullable().optional(),
+  maxSpendUsd: z.number().positive().nullable().optional(),
+});
+
+export interface ManagedSessionBudget {
+  maxSteps?: number | null;
+  maxSpendUsd?: number | null;
+}
+
 export const ManagedMessageSchema = z.object({
   id: z.string().min(1),
   sessionId: z.string().min(1),
@@ -244,6 +270,8 @@ export const ManagedMessageSchema = z.object({
   sidecar: z.boolean().optional(),
   queryId: z.string().optional(),
   toolTraces: z.array(ManagedToolTraceSchema).optional(),
+  usage: ManagedTurnUsageSchema.optional(),
+  estimatedCostUsd: z.number().nonnegative().nullable().optional(),
   createdAt: z.number(),
   stopReason: z.string().optional(),
 });
@@ -258,6 +286,8 @@ export interface ManagedMessage {
   sidecar?: boolean;
   queryId?: string;
   toolTraces?: ManagedToolTrace[];
+  usage?: ManagedTurnUsage;
+  estimatedCostUsd?: number | null;
   createdAt: number;
   stopReason?: string;
 }
@@ -271,6 +301,10 @@ export const ManagedSessionSummarySchema = z.object({
   model: z.string(),
   lastMessagePreview: z.string().optional(),
   pendingQuestion: ManagedQuestionRequestSchema.nullable().optional(),
+  usage: ManagedTurnUsageSchema.optional(),
+  estimatedCostUsd: z.number().nonnegative().nullable().optional(),
+  stepCount: z.number().int().nonnegative().optional(),
+  budget: ManagedSessionBudgetSchema.optional(),
   createdAt: z.number(),
   updatedAt: z.number(),
 });
@@ -284,6 +318,10 @@ export interface ManagedSessionSummary {
   model: string;
   lastMessagePreview?: string;
   pendingQuestion?: ManagedQuestionRequest | null;
+  usage?: ManagedTurnUsage;
+  estimatedCostUsd?: number | null;
+  stepCount?: number;
+  budget?: ManagedSessionBudget;
   createdAt: number;
   updatedAt: number;
 }
@@ -358,6 +396,8 @@ export type ManagedSessionEvent =
       stopReason?: string;
       message?: ManagedMessage;
       status?: ManagedSessionStatus;
+      usage?: ManagedTurnUsage;
+      estimatedCostUsd?: number | null;
     })
   | (ManagedSessionEventBase & {
       type: 'turn.failed';
@@ -365,6 +405,8 @@ export type ManagedSessionEvent =
       error: string;
       code?: string;
       cancelled?: boolean;
+      usage?: ManagedTurnUsage;
+      estimatedCostUsd?: number | null;
     })
   | (ManagedSessionEventBase & {
       type: 'turn.heartbeat';
@@ -470,6 +512,8 @@ export const ManagedSessionEventSchema = z.discriminatedUnion('type', [
     stopReason: z.string().optional(),
     message: ManagedMessageSchema.optional(),
     status: ManagedSessionStatusSchema.optional(),
+    usage: ManagedTurnUsageSchema.optional(),
+    estimatedCostUsd: z.number().nonnegative().nullable().optional(),
   }),
   ManagedSessionEventBaseSchema.extend({
     type: z.literal('turn.failed'),
@@ -477,6 +521,8 @@ export const ManagedSessionEventSchema = z.discriminatedUnion('type', [
     error: z.string(),
     code: z.string().optional(),
     cancelled: z.boolean().optional(),
+    usage: ManagedTurnUsageSchema.optional(),
+    estimatedCostUsd: z.number().nonnegative().nullable().optional(),
   }),
   ManagedSessionEventBaseSchema.extend({
     type: z.literal('turn.heartbeat'),

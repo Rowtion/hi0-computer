@@ -64,6 +64,63 @@
   flex-shrink: 0;
 }
 
+.hi0-msess__usage-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--hi0-border);
+  background: var(--hi0-sunken);
+  color: var(--hi0-ink-secondary);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.hi0-msess__turn-usage {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--hi0-ink-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+
+.hi0-msess__budget-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--hi0-sunken);
+  border: 1px solid var(--hi0-border);
+}
+
+.hi0-msess__budget-fields {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.hi0-msess__budget-field {
+  flex: 1 1 150px;
+  min-width: 140px;
+}
+
+.hi0-msess__budget-btns {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.hi0-msess__budget-hint {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--hi0-ink-tertiary);
+}
+
 /* ── Task-Scoped Deliverables Preview Strip ──────────────────────────────── */
 
 .hi0-msess__deliverables-wrap {

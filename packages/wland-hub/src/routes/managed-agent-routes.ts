@@ -805,11 +805,63 @@ export function createManagedAgentRouteController(
           };
         }
 
+        let initialBudget: { maxSteps?: number | null; maxSpendUsd?: number | null } | undefined;
+        if (body.budget !== undefined && body.budget !== null) {
+          if (typeof body.budget !== 'object' || Array.isArray(body.budget)) {
+            sendJson(res, 400, {
+              ok: false,
+              code: 'INVALID_BUDGET',
+              error: 'budget must be an object with optional maxSteps and maxSpendUsd.',
+            });
+            return true;
+          }
+          const rawBudget = body.budget as Record<string, unknown>;
+          const parsedBudget: { maxSteps?: number | null; maxSpendUsd?: number | null } = {};
+          if (rawBudget.maxSteps !== undefined) {
+            if (rawBudget.maxSteps === null) {
+              parsedBudget.maxSteps = null;
+            } else if (
+              typeof rawBudget.maxSteps === 'number' &&
+              Number.isFinite(rawBudget.maxSteps) &&
+              rawBudget.maxSteps > 0
+            ) {
+              parsedBudget.maxSteps = Math.floor(rawBudget.maxSteps);
+            } else {
+              sendJson(res, 400, {
+                ok: false,
+                code: 'INVALID_BUDGET',
+                error: 'budget.maxSteps must be a positive integer or null.',
+              });
+              return true;
+            }
+          }
+          if (rawBudget.maxSpendUsd !== undefined) {
+            if (rawBudget.maxSpendUsd === null) {
+              parsedBudget.maxSpendUsd = null;
+            } else if (
+              typeof rawBudget.maxSpendUsd === 'number' &&
+              Number.isFinite(rawBudget.maxSpendUsd) &&
+              rawBudget.maxSpendUsd > 0
+            ) {
+              parsedBudget.maxSpendUsd = rawBudget.maxSpendUsd;
+            } else {
+              sendJson(res, 400, {
+                ok: false,
+                code: 'INVALID_BUDGET',
+                error: 'budget.maxSpendUsd must be a positive number or null.',
+              });
+              return true;
+            }
+          }
+          initialBudget = parsedBudget;
+        }
+
         const session = host.createSession({
           ...(typeof body.title === 'string' ? { title: body.title } : {}),
           ...(typeof body.agentId === 'string' ? { agentId: body.agentId } : {}),
           ...(isValidManagedProviderId(body.provider) ? { provider: body.provider } : {}),
           ...(typeof body.model === 'string' ? { model: body.model } : {}),
+          ...(initialBudget ? { budget: initialBudget } : {}),
         });
 
         if (initialPrompt) {
@@ -972,25 +1024,103 @@ export function createManagedAgentRouteController(
         if (method === 'PATCH') {
           try {
             const body = await readJsonBody(req);
-            const rawTitle = typeof body.title === 'string' ? body.title.trim() : '';
-            if (!rawTitle) {
+            const hasTitle = body.title !== undefined;
+            const hasBudget = body.budget !== undefined;
+            if (!hasTitle && !hasBudget) {
               sendJson(res, 400, {
                 ok: false,
                 code: 'INVALID_TITLE',
-                error: 'Non-empty title is required.',
+                error: 'Non-empty title or budget is required.',
               });
               return true;
             }
-            const renamed = host.renameSession(sessionId, rawTitle);
-            if (!renamed) {
-              sendJson(res, 404, {
-                ok: false,
-                code: 'NOT_FOUND',
-                error: `Managed session not found: ${sessionId}`,
-              });
-              return true;
+
+            let updated: ReturnType<typeof host.renameSession> = null;
+
+            if (hasTitle) {
+              const rawTitle = typeof body.title === 'string' ? body.title.trim() : '';
+              if (!rawTitle) {
+                sendJson(res, 400, {
+                  ok: false,
+                  code: 'INVALID_TITLE',
+                  error: 'Non-empty title is required.',
+                });
+                return true;
+              }
+              updated = host.renameSession(sessionId, rawTitle);
+              if (!updated) {
+                sendJson(res, 404, {
+                  ok: false,
+                  code: 'NOT_FOUND',
+                  error: `Managed session not found: ${sessionId}`,
+                });
+                return true;
+              }
             }
-            sendJson(res, 200, { ok: true, session: renamed });
+
+            if (hasBudget) {
+              if (body.budget === null) {
+                updated = host.updateSessionBudget(sessionId, null);
+              } else if (typeof body.budget === 'object' && !Array.isArray(body.budget)) {
+                const rawBudget = body.budget as Record<string, unknown>;
+                const parsedBudget: { maxSteps?: number | null; maxSpendUsd?: number | null } = {};
+                if (rawBudget.maxSteps !== undefined) {
+                  if (rawBudget.maxSteps === null) {
+                    parsedBudget.maxSteps = null;
+                  } else if (
+                    typeof rawBudget.maxSteps === 'number' &&
+                    Number.isFinite(rawBudget.maxSteps) &&
+                    rawBudget.maxSteps > 0
+                  ) {
+                    parsedBudget.maxSteps = Math.floor(rawBudget.maxSteps);
+                  } else {
+                    sendJson(res, 400, {
+                      ok: false,
+                      code: 'INVALID_BUDGET',
+                      error: 'budget.maxSteps must be a positive integer or null.',
+                    });
+                    return true;
+                  }
+                }
+                if (rawBudget.maxSpendUsd !== undefined) {
+                  if (rawBudget.maxSpendUsd === null) {
+                    parsedBudget.maxSpendUsd = null;
+                  } else if (
+                    typeof rawBudget.maxSpendUsd === 'number' &&
+                    Number.isFinite(rawBudget.maxSpendUsd) &&
+                    rawBudget.maxSpendUsd > 0
+                  ) {
+                    parsedBudget.maxSpendUsd = rawBudget.maxSpendUsd;
+                  } else {
+                    sendJson(res, 400, {
+                      ok: false,
+                      code: 'INVALID_BUDGET',
+                      error: 'budget.maxSpendUsd must be a positive number or null.',
+                    });
+                    return true;
+                  }
+                }
+                updated = host.updateSessionBudget(sessionId, parsedBudget);
+              } else {
+                sendJson(res, 400, {
+                  ok: false,
+                  code: 'INVALID_BUDGET',
+                  error: 'budget must be an object or null.',
+                });
+                return true;
+              }
+
+              if (!updated) {
+                sendJson(res, 404, {
+                  ok: false,
+                  code: 'NOT_FOUND',
+                  error: `Managed session not found: ${sessionId}`,
+                });
+                return true;
+              }
+            }
+
+            sendJson(res, 200, { ok: true, session: updated });
           } catch (err) {
             sendErrorFromException(sendJson, res, err);
           }

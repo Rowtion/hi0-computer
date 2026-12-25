@@ -7,6 +7,7 @@ export * from './resilient-fetch.js';
 export * from './anthropic-messages-fetch.js';
 export * from './google-interactions-fetch.js';
 export * from './model-catalog.js';
+export * from './pricing.js';
 export * from './providers.js';
 export * from './oauth.js';
 export * from './adaptive-effort.js';
@@ -32,6 +33,7 @@ export type {
   ManagedQuestionAnswerPayload,
   ManagedQuestionAnswerValue,
   ManagedResolvedProviderConfig,
+  ManagedSessionBudget,
   ManagedSessionEventPayload,
   ManagedTurnUsage,
 } from './types.js';

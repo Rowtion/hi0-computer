@@ -1184,6 +1184,7 @@ export function Hi0ActivityApp({
                   onAnswerQuestion={(reqId, answers, action, sid) =>
                     managed.answerQuestion(reqId, answers, action, sid)
                   }
+                  onUpdateBudget={(sid, budget) => managed.updateSessionBudget(sid, budget)}
                   onOpenAgentSettings={onOpenAgentSettings}
                 />
               ) : primaryStory ? (
