@@ -486,6 +486,7 @@ test('hi0_execute with N mutating nested RPCs runs only 2 workspace scans and re
     const activityLog: ActivityEntry[] = [];
     const outputOwners = new Map<string, { userId: string; displayName: string; color: string }>();
     const controlEvents: HubServerEvent[] = [];
+    const activityEvents: ActivityStreamEvent[] = [];
 
     const fakeMcpRuntime = {
       executeTool: async (tool: string, input: Record<string, unknown>) => {
@@ -563,7 +564,9 @@ test('hi0_execute with N mutating nested RPCs runs only 2 workspace scans and re
       broadcastControlEvent: (ev) => {
         controlEvents.push(ev);
       },
-      broadcastActivityEvent: () => {},
+      broadcastActivityEvent: (ev) => {
+        activityEvents.push(ev);
+      },
       snapshotWorkspaceTree: countingSnapshot,
     });
 
@@ -581,6 +584,16 @@ hi0.result({"written": ${N}})
     );
 
     assert.equal(res.ok, true, JSON.stringify(res));
+
+    // Wait for the asynchronous post-return workspace diff & activity.done continuation
+    const doneDeadline = Date.now() + 3_000;
+    while (
+      Date.now() < doneDeadline &&
+      !activityEvents.some((e) => e.type === 'activity.done' && e.entry.tool === 'hi0_execute')
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+
     // Must only scan before + after outer hi0_execute (2 total, not 2 + 2*N)
     assert.equal(scanCount, 2, `Expected exactly 2 workspace scans for ${N} nested writes, got ${scanCount}`);
 
@@ -879,6 +892,243 @@ test('recordKernelToolActivity computes async workspaceDiff and emits it on acti
     assert.deepEqual(activityDone.entry.workspaceDiff, ['/workspace/out/kernel-artifact.txt']);
   } finally {
     await host.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('runMcpTool returns before delayed workspace snapshots resolve and skips listOutputsWithOwners when headless', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-mcp-async-scan-'));
+  mkdirSync(join(tmp, 'out'), { recursive: true });
+
+  try {
+    let hasSubscribers = false;
+    let listOutputsCalls = 0;
+    const mockOutputs = [
+      {
+        path: '/workspace/out/async-result.txt',
+        name: 'async-result.txt',
+        area: 'out' as const,
+        size: 12,
+        mtimeMs: Date.now(),
+        isDirectory: false,
+      },
+    ];
+
+    // Controllable deferred snapshots to prove runMcpTool never awaits either snapshot
+    type SnapMap = Map<string, { mtimeMs: number; size: number }>;
+    const deferredSnaps: Array<{ resolve: (v: SnapMap) => void; reject: (err: Error) => void }> = [];
+    const delayedSnapshot: typeof snapshotWorkspaceTree = () =>
+      new Promise<SnapMap>((resolve, reject) => {
+        deferredSnaps.push({ resolve, reject });
+      });
+
+    const activityLog: ActivityEntry[] = [];
+    const outputOwners = new Map<string, { userId: string; displayName: string; color: string }>();
+    const controlEvents: HubServerEvent[] = [];
+    const activityEvents: ActivityStreamEvent[] = [];
+
+    const fakeMcpRuntime = {
+      executeTool: async (tool: string, input: Record<string, unknown>) => {
+        if (tool === 'workspace_files' && input.action === 'write') {
+          const relPath = String(input.path ?? '').replace(/^\/?workspace\//, '');
+          const absPath = join(tmp, relPath);
+          mkdirSync(join(absPath, '..'), { recursive: true });
+          writeFileSync(absPath, String(input.content ?? ''));
+          return {
+            ok: true,
+            data: { path: `/workspace/${relPath}`, bytes: String(input.content ?? '').length },
+            epoch: 0,
+            controlState: 'AGENT_CONTROL' as const,
+            disposition: { delivery: 'confirmed' as const, retry: 'safe' as const },
+          };
+        }
+        return {
+          ok: true,
+          data: { ok: true },
+          epoch: 0,
+          controlState: 'AGENT_CONTROL' as const,
+          disposition: { delivery: 'confirmed' as const, retry: 'safe' as const },
+        };
+      },
+    };
+
+    const { runMcpTool } = createMcpActionRunner({
+      autoYieldOnAgentTask: false,
+      workspaceDir: tmp,
+      arbiter: new InputArbiter({ initialState: 'AGENT_CONTROL' }),
+      osUsers: new OsUserManager(),
+      shellRuns: new ShellRunRegistry(),
+      declaredOutputs: new DeclaredOutputsStore({ getSpaceDir: () => tmp }),
+      outputOwners,
+      activityLog,
+      activeCodeModeAborts: new Set(),
+      getMcpRuntime: () =>
+        fakeMcpRuntime as unknown as ReturnType<typeof createMcpRuntime>,
+      getShadow: () => undefined,
+      getSessionTracker: () => null,
+      getCurrentSpaceState: () => ({
+        initialized: true,
+        spaceDir: tmp,
+        defaultSpaceDir: tmp,
+        linkedFolders: [],
+      }),
+      getEffectiveSpaceRoots: () => [],
+      getNetworkEgressPolicy: () => ({ mode: 'all', allowedDomains: [] }),
+      getOrCreateCodeModeDispatcher: () => null,
+      recordMcpClient: () => 'test-client',
+      listOutputsWithOwners: async () => {
+        listOutputsCalls += 1;
+        return mockOutputs;
+      },
+      findLinkedFolderForHostPath: () => ({ approved: false }),
+      requestHostFolderLinkFromMcp: async () => ({ approved: false, reason: 'denied' }),
+      isFolderApprovalTakeoverActive: () => false,
+      setFolderApprovalTakeoverActive: () => {},
+      hasPendingFolderLinkRequests: () => false,
+      cancelAllPendingFolderLinkRequests: () => {},
+      getLastHumanClientId: () => 'human',
+      setLastHumanClientId: () => {},
+      clearExternalAgentIdleTimer: () => {},
+      incrementActiveExternalAgentTools: () => {},
+      decrementActiveExternalAgentTools: () => 0,
+      scheduleExternalAgentIdleYield: () => {},
+      nextSeq: () => controlEvents.length + 1,
+      makeStateEvent: () => ({
+        type: 'session.state',
+        seq: 1,
+        state: 'AGENT_CONTROL',
+        epoch: 0,
+        controllerClientId: null,
+        locked: false,
+      }),
+      broadcastControlEvent: (ev) => {
+        controlEvents.push(ev);
+      },
+      broadcastActivityEvent: (ev) => {
+        activityEvents.push(ev);
+      },
+      hasActivitySubscribers: () => hasSubscribers,
+      snapshotWorkspaceTree: delayedSnapshot,
+    });
+
+    // 1. Headless call (hasSubscribers === false): must return immediately while pre-snapshot is still pending
+    const res1 = await runMcpTool(
+      'workspace_files',
+      { action: 'write', path: '/workspace/out/async-result.txt', content: 'hello-async!' },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+    assert.equal(res1.ok, true);
+    assert.equal(deferredSnaps.length, 1, 'Pre-execution snapshot should be in-flight without blocking return');
+    assert.equal(
+      activityEvents.some((e) => e.type === 'activity.done'),
+      false,
+      'activity.done should not fire before deferred snapshots settle',
+    );
+
+    // Resolve pre-execution snapshot (empty before), then wait for post-execution snapshot to be queued
+    deferredSnaps[0]!.resolve(new Map());
+    const snap2Deadline = Date.now() + 2_000;
+    while (Date.now() < snap2Deadline && deferredSnaps.length < 2) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.equal(deferredSnaps.length, 2, 'Expected post-execution snapshot to start after pre-snapshot resolved');
+    deferredSnaps[1]!.resolve(
+      new Map([['/workspace/out/async-result.txt', { mtimeMs: Date.now(), size: 12 }]]),
+    );
+
+    const done1Deadline = Date.now() + 2_000;
+    while (
+      Date.now() < done1Deadline &&
+      activityEvents.filter((e) => e.type === 'activity.done').length < 1
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+
+    assert.equal(listOutputsCalls, 0, 'Headless run must skip listOutputsWithOwners');
+    assert.deepEqual(activityLog[0]?.workspaceDiff, ['/workspace/out/async-result.txt']);
+    assert.ok(outputOwners.has('/workspace/out/async-result.txt'));
+    const resultEv1 = controlEvents.find(
+      (e): e is Extract<HubServerEvent, { type: 'action.result' }> => e.type === 'action.result',
+    );
+    assert.deepEqual(resultEv1?.workspaceDiff, ['/workspace/out/async-result.txt']);
+    const doneEv1 = activityEvents.find(
+      (e): e is Extract<ActivityStreamEvent, { type: 'activity.done' }> => e.type === 'activity.done',
+    );
+    assert.deepEqual(doneEv1?.entry.workspaceDiff, ['/workspace/out/async-result.txt']);
+    assert.equal(doneEv1?.recentOutputs, undefined);
+
+    // 2. With connected /ws/activity subscriber: listOutputsWithOwners runs and recentOutputs is delivered
+    hasSubscribers = true;
+    const res2 = await runMcpTool(
+      'workspace_files',
+      { action: 'write', path: '/workspace/out/async-result-2.txt', content: 'hello-ui' },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+    assert.equal(res2.ok, true);
+    assert.equal(deferredSnaps.length, 3);
+    deferredSnaps[2]!.resolve(new Map());
+    const snap4Deadline = Date.now() + 2_000;
+    while (Date.now() < snap4Deadline && deferredSnaps.length < 4) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    deferredSnaps[3]!.resolve(
+      new Map([['/workspace/out/async-result-2.txt', { mtimeMs: Date.now(), size: 8 }]]),
+    );
+
+    const done2Deadline = Date.now() + 2_000;
+    while (
+      Date.now() < done2Deadline &&
+      activityEvents.filter((e) => e.type === 'activity.done').length < 2
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+
+    assert.equal(listOutputsCalls, 1, 'Connected subscriber run must invoke listOutputsWithOwners');
+    const doneEvents = activityEvents.filter(
+      (e): e is Extract<ActivityStreamEvent, { type: 'activity.done' }> => e.type === 'activity.done',
+    );
+    assert.deepEqual(doneEvents[1]?.entry.workspaceDiff, ['/workspace/out/async-result-2.txt']);
+    assert.equal(doneEvents[1]?.recentOutputs?.length, 1);
+
+    // 3. Snapshot rejection in background continuation must not drop action.result or activity.done
+    const res3 = await runMcpTool(
+      'workspace_files',
+      { action: 'write', path: '/workspace/out/async-result-3.txt', content: 'err-case' },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+    assert.equal(res3.ok, true);
+    assert.equal(deferredSnaps.length, 5);
+    deferredSnaps[4]!.reject(new Error('transient fs failure'));
+    const snap6Deadline = Date.now() + 2_000;
+    while (Date.now() < snap6Deadline && deferredSnaps.length < 6) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    deferredSnaps[5]!.reject(new Error('transient post-scan failure'));
+
+    const done3Deadline = Date.now() + 2_000;
+    while (
+      Date.now() < done3Deadline &&
+      activityEvents.filter((e) => e.type === 'activity.done').length < 3
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+
+    assert.equal(
+      controlEvents.filter((e) => e.type === 'action.result').length,
+      3,
+      'action.result must still be emitted when snapshots reject',
+    );
+    assert.equal(
+      activityEvents.filter((e) => e.type === 'activity.done').length,
+      3,
+      'activity.done must still be emitted when snapshots reject',
+    );
+    // Activity log ordering remains newest-first across back-to-back calls
+    assert.equal(activityLog.length, 3);
+    assert.equal(activityLog[0]?.actionId, 'act_3');
+    assert.equal(activityLog[1]?.actionId, 'act_2');
+    assert.equal(activityLog[2]?.actionId, 'act_1');
+  } finally {
     rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
