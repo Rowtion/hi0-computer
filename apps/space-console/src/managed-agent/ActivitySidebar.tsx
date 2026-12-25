@@ -1,16 +1,16 @@
-import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ControlState } from '@hi0/protocol';
 import {
   AlertCircle,
   ArrowLeft,
   Check,
+  ChevronDown,
+  ChevronLeft,
   ChevronRight,
   Clock,
   CornerUpLeft,
   FileText,
-  FolderOpen,
   History,
-  Lightbulb,
   Loader2,
   MoreHorizontal,
   MoreVertical,
@@ -19,16 +19,14 @@ import {
   PlayCircle,
   RotateCw,
   Search,
-  SquareTerminal,
   Trash2,
-  UserCheck,
-  X,
 } from 'lucide-react';
+import { ActivityTimeline } from '../agent-island/ActivityTimeline';
 import { NeedsYouTray } from '../agent-island/NeedsYouTray';
 import type { QuickLookOriginRect } from '../components/quick-look-helpers';
 import { useI18n } from '../i18n';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
-import { formatClockTime } from '../native-apps/activity-helpers';
+import { normalizeWorkspaceRel } from '../lib/outputs-model';
 import type { BlockedAgentNotice, LiveWorkspaceOutput } from '../types/activity';
 import {
   Button,
@@ -37,8 +35,10 @@ import {
   IconButton,
   InertLayer,
   Input,
+  Popover,
   Select,
   Textarea,
+  Tooltip,
 } from '../ui';
 import {
   markActivityScheduledTaskRun,
@@ -48,10 +48,8 @@ import {
   toggleActivitySidebarOpen,
   upsertActivityScheduledTask,
   type ActivityCardIconKind,
-  type ActivityDetailStepItem,
   type ActivityScheduledCadence,
   type ActivityScheduledTaskItem,
-  type ActivityStepGlyph,
   type ActivityTaskCardItem,
 } from './activity-sidebar-store';
 import type { ManagedSessionDetail } from './types';
@@ -113,24 +111,6 @@ function renderCardStatusIcon(kind: ActivityCardIconKind) {
   }
 }
 
-function renderStepGlyph(glyph: ActivityStepGlyph) {
-  switch (glyph) {
-    case 'terminal':
-      return <SquareTerminal size={17.5} strokeWidth={1.75} aria-hidden="true" />;
-    case 'document':
-      return <FileText size={17.5} strokeWidth={1.75} aria-hidden="true" />;
-    case 'search':
-      return <Search size={17.5} strokeWidth={1.75} aria-hidden="true" />;
-    case 'workspace':
-      return <FolderOpen size={17.5} strokeWidth={1.75} aria-hidden="true" />;
-    case 'memory':
-      return <UserCheck size={17.5} strokeWidth={1.75} aria-hidden="true" />;
-    case 'thought':
-    default:
-      return <Lightbulb size={17.5} strokeWidth={1.75} aria-hidden="true" />;
-  }
-}
-
 export function formatActivityRelativeTime(
   timestampMs: number,
   nowMs: number,
@@ -159,6 +139,363 @@ export function formatActivityRelativeTime(
     return t('activitySidebar.lastRunPrefix' as never, { time: rel });
   }
   return rel;
+}
+
+const noopFormatDate = (d: Date | number) => new Date(d).toLocaleDateString();
+
+type EditableTimeCadence = Exclude<ActivityScheduledCadence, 'custom'>;
+
+interface ScheduleFormBaseline {
+  title: string;
+  prompt: string;
+  cadence: ActivityScheduledCadence;
+  timeOfDay: string;
+  minuteOfHour: number;
+  daysOfWeek: number[];
+  monthlyDay: number;
+  yearlyMonth: number;
+  yearlyDay: number;
+  runDate: string;
+  endDate: string | null;
+}
+
+function getLocalTodayParts(nowMs = Date.now()): {
+  year: number;
+  month: number;
+  day: number;
+  iso: string;
+} {
+  const d = new Date(nowMs);
+  const year = d.getFullYear();
+  const month = d.getMonth() + 1;
+  const day = d.getDate();
+  const iso = `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+  return { year, month, day, iso };
+}
+
+function getDaysInCalendarMonth(year: number, month1: number): number {
+  return new Date(year, month1, 0).getDate();
+}
+
+function maxDaysForYearlyMonth(month1: number): number {
+  // Leap-year aware max days when picking month+day without year (Feb allows up to 29)
+  return getDaysInCalendarMonth(2028, month1);
+}
+
+function formatTime12Hour(time24: string): string {
+  const [hRaw, mRaw] = time24.split(':');
+  const hour24 = Number(hRaw);
+  const minute = Number(mRaw);
+  if (!Number.isInteger(hour24) || !Number.isInteger(minute)) return '8:30 AM';
+  const period = hour24 >= 12 ? 'PM' : 'AM';
+  const hour12 = hour24 % 12 === 0 ? 12 : hour24 % 12;
+  return `${hour12}:${String(minute).padStart(2, '0')} ${period}`;
+}
+
+function formatMinuteSlot(minute: number): string {
+  return `:${String(Math.max(0, Math.min(59, minute))).padStart(2, '0')}`;
+}
+
+function formatPlainDateDisplay(
+  iso: string,
+  fmtDate: (value: Date | number, options?: Intl.DateTimeFormatOptions) => string = noopFormatDate,
+): string {
+  const parts = iso.split('-');
+  if (parts.length !== 3) return iso;
+  const year = Number(parts[0]);
+  const month = Number(parts[1]);
+  const day = Number(parts[2]);
+  if (!Number.isFinite(year) || !Number.isFinite(month) || !Number.isFinite(day)) return iso;
+  return fmtDate(new Date(year, month - 1, day, 12, 0, 0), {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+  });
+}
+
+function inferTimeOfDayFromText(text: string): string {
+  const m = text.match(/(?:(上午|早上|凌晨|下午|晚上|傍晚)\s*)?(\d{1,2})\s*[:：]\s*(\d{2})(?:\s*(am|pm))?/i);
+  if (!m) return '08:30';
+  const cnPeriod = m[1] ?? '';
+  let hour = Number(m[2]);
+  const minute = Number(m[3]);
+  const enPeriod = (m[4] ?? '').toLowerCase();
+  if (!Number.isInteger(hour) || !Number.isInteger(minute) || minute < 0 || minute > 59) {
+    return '08:30';
+  }
+  if ((enPeriod === 'pm' || cnPeriod === '下午' || cnPeriod === '晚上' || cnPeriod === '傍晚') && hour < 12) {
+    hour += 12;
+  } else if ((enPeriod === 'am' || cnPeriod === '凌晨') && hour === 12) {
+    hour = 0;
+  }
+  if (hour < 0 || hour > 23) return '08:30';
+  return `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
+}
+
+function inferDaysOfWeekFromText(text: string): number[] {
+  const found = new Set<number>();
+  const cnMap: Record<string, number> = {
+    一: 1,
+    二: 2,
+    三: 3,
+    四: 4,
+    五: 5,
+    六: 6,
+    日: 7,
+    天: 7,
+  };
+  for (const m of text.matchAll(/(?:周|星期)([一二三四五六日天])/g)) {
+    const d = cnMap[m[1]!];
+    if (d) found.add(d);
+  }
+  const enPatterns: Array<[RegExp, number]> = [
+    [/\bmon(?:day)?\b/i, 1],
+    [/\btue(?:s(?:day)?)?\b/i, 2],
+    [/\bwed(?:nesday)?\b/i, 3],
+    [/\bthu(?:r(?:s(?:day)?)?)?\b/i, 4],
+    [/\bfri(?:day)?\b/i, 5],
+    [/\bsat(?:urday)?\b/i, 6],
+    [/\bsun(?:day)?\b/i, 7],
+  ];
+  for (const [re, dow] of enPatterns) {
+    if (re.test(text)) found.add(dow);
+  }
+  return found.size > 0 ? [...found].sort((a, b) => a - b) : [1, 3, 5];
+}
+
+function deriveScheduleBaseline(
+  item: ActivityScheduledTaskItem,
+  nowMs: number,
+): ScheduleFormBaseline {
+  const today = getLocalTodayParts(nowMs);
+  const timeOfDay = item.timeOfDay ?? inferTimeOfDayFromText(item.scheduleText);
+  const minuteOfHour = item.minuteOfHour ?? 0;
+  const daysOfWeek =
+    item.daysOfWeek && item.daysOfWeek.length > 0
+      ? [...item.daysOfWeek].sort((a, b) => a - b)
+      : inferDaysOfWeekFromText(item.scheduleText);
+  const monthlyDay =
+    item.cadence === 'monthly' && item.dayOfMonth !== undefined ? item.dayOfMonth : 1;
+  const yearlyMonth = item.monthOfYear ?? today.month;
+  const yearlyDay =
+    item.cadence === 'yearly' && item.dayOfMonth !== undefined
+      ? Math.min(item.dayOfMonth, maxDaysForYearlyMonth(yearlyMonth))
+      : Math.min(today.day, maxDaysForYearlyMonth(yearlyMonth));
+  const runDate = item.runDate ?? today.iso;
+  const endDate = item.endDate ?? null;
+  return {
+    title: item.title,
+    prompt: item.prompt,
+    cadence: item.cadence,
+    timeOfDay,
+    minuteOfHour,
+    daysOfWeek,
+    monthlyDay,
+    yearlyMonth,
+    yearlyDay,
+    runDate,
+    endDate,
+  };
+}
+
+function DarkCalendarDatePicker({
+  fieldName,
+  rowLabel,
+  value,
+  allowNever = false,
+  neverLabel,
+  nowMs,
+  onSelectDate,
+}: {
+  fieldName: 'run-date' | 'end-date';
+  rowLabel: string;
+  value: string | null;
+  allowNever?: boolean;
+  neverLabel?: string;
+  nowMs: number;
+  onSelectDate: (nextIso: string | null) => void;
+}) {
+  const { formatDate, t } = useI18n();
+  const today = useMemo(() => getLocalTodayParts(nowMs), [nowMs]);
+  const [open, setOpen] = useState(false);
+
+  const parsedAnchor = useMemo(() => {
+    if (value) {
+      const [yStr, mStr] = value.split('-');
+      const y = Number(yStr);
+      const m = Number(mStr);
+      if (Number.isInteger(y) && Number.isInteger(m) && m >= 1 && m <= 12) {
+        return { year: y, month: m };
+      }
+    }
+    return { year: today.year, month: today.month };
+  }, [today.month, today.year, value]);
+
+  const [cursorYear, setCursorYear] = useState(parsedAnchor.year);
+  const [cursorMonth, setCursorMonth] = useState(parsedAnchor.month);
+
+  useEffect(() => {
+    if (open) {
+      setCursorYear(parsedAnchor.year);
+      setCursorMonth(parsedAnchor.month);
+    }
+  }, [open, parsedAnchor.month, parsedAnchor.year]);
+
+  const displayValue =
+    value === null
+      ? (neverLabel ?? t('activitySidebar.endDateNever'))
+      : formatPlainDateDisplay(value, formatDate);
+
+  const monthTitle = useMemo(
+    () =>
+      formatDate(new Date(cursorYear, cursorMonth - 1, 1, 12, 0, 0), {
+        year: 'numeric',
+        month: 'long',
+      }),
+    [cursorMonth, cursorYear, formatDate],
+  );
+
+  const weekdayHeaders = useMemo(
+    () => [
+      t('activitySidebar.weekdayTiny1'),
+      t('activitySidebar.weekdayTiny2'),
+      t('activitySidebar.weekdayTiny3'),
+      t('activitySidebar.weekdayTiny4'),
+      t('activitySidebar.weekdayTiny5'),
+      t('activitySidebar.weekdayTiny6'),
+      t('activitySidebar.weekdayTiny7'),
+    ],
+    [t],
+  );
+
+  const calendarCells = useMemo(() => {
+    const firstJsDow = new Date(cursorYear, cursorMonth - 1, 1).getDay();
+    const leadingBlanks = firstJsDow === 0 ? 6 : firstJsDow - 1; // Monday-first grid
+    const totalDays = getDaysInCalendarMonth(cursorYear, cursorMonth);
+    const cells: Array<{ key: string; day: number | null; iso: string | null }> = [];
+    for (let b = 0; b < leadingBlanks; b += 1) {
+      cells.push({ key: `blank_${b}`, day: null, iso: null });
+    }
+    for (let d = 1; d <= totalDays; d += 1) {
+      const iso = `${String(cursorYear).padStart(4, '0')}-${String(cursorMonth).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+      cells.push({ key: iso, day: d, iso });
+    }
+    return cells;
+  }, [cursorMonth, cursorYear]);
+
+  const stepMonth = (delta: number) => {
+    let nextM = cursorMonth + delta;
+    let nextY = cursorYear;
+    if (nextM < 1) {
+      nextM = 12;
+      nextY -= 1;
+    } else if (nextM > 12) {
+      nextM = 1;
+      nextY += 1;
+    }
+    setCursorYear(nextY);
+    setCursorMonth(nextM);
+  };
+
+  return (
+    <Popover.Root open={open} onOpenChange={setOpen}>
+      <Popover.Trigger asChild>
+        <ChromeButton
+          className="hi0-m3-sched-edit__inline-trigger"
+          data-field={fieldName}
+          aria-label={`${rowLabel}: ${displayValue}`}
+        >
+          <span>{displayValue}</span>
+          <ChevronDown size={15} strokeWidth={1.9} aria-hidden="true" />
+        </ChromeButton>
+      </Popover.Trigger>
+      <Popover.Portal>
+        <Popover.Content
+          className="hi0-m3-cal arc-ui"
+          data-hi0-scope="dark-obsidian"
+          data-hi0-theme="dark"
+          align="end"
+          sideOffset={6}
+          collisionPadding={12}
+        >
+          {allowNever ? (
+            <>
+              <ChromeButton
+                className="hi0-m3-cal__never"
+                data-action="select-end-date-never"
+                data-selected={value === null ? 'true' : 'false'}
+                onClick={() => {
+                  onSelectDate(null);
+                  setOpen(false);
+                }}
+              >
+                <span className="hi0-m3-cal__never-check" aria-hidden="true">
+                  {value === null ? <Check size={14} strokeWidth={2.2} /> : null}
+                </span>
+                <span>{neverLabel ?? t('activitySidebar.endDateNever')}</span>
+              </ChromeButton>
+              <div className="hi0-m3-menu__sep" aria-hidden="true" />
+            </>
+          ) : null}
+
+          <div className="hi0-m3-cal__nav">
+            <span className="hi0-m3-cal__month-label">{monthTitle}</span>
+            <div className="hi0-m3-cal__nav-btns">
+              <IconButton
+                size="sm"
+                variant="ghost"
+                aria-label={t('activitySidebar.calendarPrevMonthAria')}
+                data-action="calendar-prev-month"
+                onClick={() => stepMonth(-1)}
+              >
+                <ChevronLeft size={15} strokeWidth={2} aria-hidden="true" />
+              </IconButton>
+              <IconButton
+                size="sm"
+                variant="ghost"
+                aria-label={t('activitySidebar.calendarNextMonthAria')}
+                data-action="calendar-next-month"
+                onClick={() => stepMonth(1)}
+              >
+                <ChevronRight size={15} strokeWidth={2} aria-hidden="true" />
+              </IconButton>
+            </div>
+          </div>
+
+          <div className="hi0-m3-cal__weekdays" aria-hidden="true">
+            {weekdayHeaders.map((wd, idx) => (
+              <span key={idx} className="hi0-m3-cal__weekday">
+                {wd}
+              </span>
+            ))}
+          </div>
+
+          <div className="hi0-m3-cal__grid">
+            {calendarCells.map((cell) =>
+              cell.day === null || cell.iso === null ? (
+                <span key={cell.key} className="hi0-m3-cal__blank" aria-hidden="true" />
+              ) : (
+                <ChromeButton
+                  key={cell.key}
+                  className="hi0-m3-cal__day"
+                  data-date={cell.iso}
+                  data-selected={value === cell.iso ? 'true' : 'false'}
+                  data-today={today.iso === cell.iso ? 'true' : 'false'}
+                  aria-label={formatPlainDateDisplay(cell.iso, formatDate)}
+                  onClick={() => {
+                    onSelectDate(cell.iso);
+                    setOpen(false);
+                  }}
+                >
+                  {cell.day}
+                </ChromeButton>
+              ),
+            )}
+          </div>
+        </Popover.Content>
+      </Popover.Portal>
+    </Popover.Root>
+  );
 }
 
 function ScheduledTaskOverflowMenu({
@@ -193,6 +530,8 @@ function ScheduledTaskOverflowMenu({
       <DropdownMenu.Portal>
         <DropdownMenu.Content
           className="hi0-m3-menu arc-ui"
+          data-hi0-scope="dark-obsidian"
+          data-hi0-theme="dark"
           align="end"
           sideOffset={6}
           collisionPadding={12}
@@ -272,21 +611,182 @@ export const ActivitySidebar = memo(function ActivitySidebar({
   onModifyScheduleInChat,
   onOpenOutputItem,
 }: ActivitySidebarProps) {
-  const { t } = useI18n();
-  const emblemGradId = useId();
-  const triggerRef = useRef<HTMLButtonElement | null>(null);
-  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const { formatDate, t } = useI18n();
+  const toggleBtnRef = useRef<HTMLButtonElement | null>(null);
   const hydratedSessionsRef = useRef<Set<string>>(new Set());
   const lastFocusSeqRef = useRef<number | null>(requestedFocus?.seq ?? null);
 
-  const [view, setView] = useState<ActivitySidebarView>(initialView);
+  const [view, setView] = useState<ActivitySidebarView>(() =>
+    initialView.kind === 'task-detail' ? { kind: 'home' } : initialView,
+  );
+  const [navDirection, setNavDirection] = useState<'initial' | 'forward' | 'backward'>('initial');
+  const [sheetMounted, setSheetMounted] = useState(open);
+  const sheetCloseTimerRef = useRef<number | null>(null);
+  const [expandedTaskKey, setExpandedTaskKey] = useState<string | null>(() =>
+    initialView.kind === 'task-detail' ? initialView.taskKey : null,
+  );
+  const [collapsingTaskKeys, setCollapsingTaskKeys] = useState<Record<string, true>>({});
+  const collapseTimersRef = useRef<Map<string, number>>(new Map());
   const [nowMs, setNowMs] = useState(() => Date.now());
 
-  // Draft state for in-sidebar Scheduled Task Detail / Edit view
-  const [editTitle, setEditTitle] = useState('');
-  const [editPrompt, setEditPrompt] = useState('');
-  const [editCadence, setEditCadence] = useState<ActivityScheduledCadence>('daily');
-  const [editScheduleText, setEditScheduleText] = useState('');
+  const navigateView = useCallback((nextView: ActivitySidebarView) => {
+    setView((prev) => {
+      const depthOf = (v: ActivitySidebarView): number =>
+        v.kind === 'scheduled-edit' ? 2 : v.kind === 'scheduled-list' ? 1 : 0;
+      const prevDepth = depthOf(prev);
+      const nextDepth = depthOf(nextView);
+      if (nextDepth > prevDepth) {
+        setNavDirection('forward');
+      } else if (nextDepth < prevDepth) {
+        setNavDirection('backward');
+      }
+      return nextView;
+    });
+  }, []);
+
+  const scheduleCardCollapse = useCallback((cardKey: string) => {
+    if (
+      typeof window === 'undefined' ||
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+    ) {
+      return;
+    }
+    const existing = collapseTimersRef.current.get(cardKey);
+    if (existing !== undefined) {
+      window.clearTimeout(existing);
+    }
+    setCollapsingTaskKeys((prev) => (prev[cardKey] ? prev : { ...prev, [cardKey]: true }));
+    const timer = window.setTimeout(() => {
+      collapseTimersRef.current.delete(cardKey);
+      setCollapsingTaskKeys((prev) => {
+        if (!prev[cardKey]) return prev;
+        const next = { ...prev };
+        delete next[cardKey];
+        return next;
+      });
+    }, 220);
+    collapseTimersRef.current.set(cardKey, timer);
+  }, []);
+
+  const cancelCardCollapse = useCallback((cardKey: string) => {
+    if (typeof window !== 'undefined') {
+      const existing = collapseTimersRef.current.get(cardKey);
+      if (existing !== undefined) {
+        window.clearTimeout(existing);
+        collapseTimersRef.current.delete(cardKey);
+      }
+    }
+    setCollapsingTaskKeys((prev) => {
+      if (!prev[cardKey]) return prev;
+      const next = { ...prev };
+      delete next[cardKey];
+      return next;
+    });
+  }, []);
+
+  const handleToggleTaskExpand = useCallback(
+    (cardKey: string) => {
+      setExpandedTaskKey((prev) => {
+        if (prev === cardKey) {
+          scheduleCardCollapse(cardKey);
+          return null;
+        }
+        if (prev !== null) {
+          scheduleCardCollapse(prev);
+        }
+        cancelCardCollapse(cardKey);
+        return cardKey;
+      });
+    },
+    [cancelCardCollapse, scheduleCardCollapse],
+  );
+
+  // Coordinate smooth exit transition before unmounting the floating Hark card stream
+  useEffect(() => {
+    if (open) {
+      if (sheetCloseTimerRef.current !== null && typeof window !== 'undefined') {
+        window.clearTimeout(sheetCloseTimerRef.current);
+        sheetCloseTimerRef.current = null;
+      }
+      setNavDirection('initial');
+      setSheetMounted(true);
+      return;
+    }
+    if (!sheetMounted) return;
+    if (
+      typeof window === 'undefined' ||
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+    ) {
+      setSheetMounted(false);
+      return;
+    }
+    sheetCloseTimerRef.current = window.setTimeout(() => {
+      sheetCloseTimerRef.current = null;
+      setSheetMounted(false);
+      setNavDirection('initial');
+    }, 170);
+    return () => {
+      if (sheetCloseTimerRef.current !== null && typeof window !== 'undefined') {
+        window.clearTimeout(sheetCloseTimerRef.current);
+        sheetCloseTimerRef.current = null;
+      }
+    };
+  }, [open, sheetMounted]);
+
+  useEffect(
+    () => () => {
+      if (typeof window !== 'undefined') {
+        if (sheetCloseTimerRef.current !== null) {
+          window.clearTimeout(sheetCloseTimerRef.current);
+        }
+        for (const tId of collapseTimersRef.current.values()) {
+          window.clearTimeout(tId);
+        }
+        collapseTimersRef.current.clear();
+      }
+    },
+    [],
+  );
+
+  // Initial draft state for in-sidebar Scheduled Task Detail / Edit view (also covers SSR initialView='scheduled-edit')
+  const initialEditItem =
+    initialView.kind === 'scheduled-edit'
+      ? (scheduledTasks.find((s) => s.id === initialView.scheduleId) ?? null)
+      : null;
+  const initialBaseline = initialEditItem
+    ? deriveScheduleBaseline(initialEditItem, nowMs)
+    : null;
+
+  const [editBaseline, setEditBaseline] = useState<ScheduleFormBaseline | null>(initialBaseline);
+  const [editTitle, setEditTitle] = useState(() => initialBaseline?.title ?? '');
+  const [editPrompt, setEditPrompt] = useState(() => initialBaseline?.prompt ?? '');
+  const [editCadence, setEditCadence] = useState<ActivityScheduledCadence>(
+    () => initialBaseline?.cadence ?? 'daily',
+  );
+  const [editTimeOfDay, setEditTimeOfDay] = useState(
+    () => initialBaseline?.timeOfDay ?? '08:30',
+  );
+  const [editMinuteOfHour, setEditMinuteOfHour] = useState(
+    () => initialBaseline?.minuteOfHour ?? 0,
+  );
+  const [editDaysOfWeek, setEditDaysOfWeek] = useState<number[]>(
+    () => initialBaseline?.daysOfWeek ?? [1, 3, 5],
+  );
+  const [editMonthlyDay, setEditMonthlyDay] = useState(
+    () => initialBaseline?.monthlyDay ?? 1,
+  );
+  const [editYearlyMonth, setEditYearlyMonth] = useState(
+    () => initialBaseline?.yearlyMonth ?? getLocalTodayParts(nowMs).month,
+  );
+  const [editYearlyDay, setEditYearlyDay] = useState(
+    () => initialBaseline?.yearlyDay ?? getLocalTodayParts(nowMs).day,
+  );
+  const [editRunDate, setEditRunDate] = useState(
+    () => initialBaseline?.runDate ?? getLocalTodayParts(nowMs).iso,
+  );
+  const [editEndDate, setEditEndDate] = useState<string | null>(
+    () => initialBaseline?.endDate ?? null,
+  );
 
   const handleSetOpen = useCallback(
     (nextOpen: boolean) => {
@@ -295,13 +795,9 @@ export const ActivitySidebar = memo(function ActivitySidebar({
       } else {
         setActivitySidebarOpen(nextOpen);
       }
-      if (typeof window !== 'undefined') {
+      if (!nextOpen && typeof window !== 'undefined') {
         window.requestAnimationFrame(() => {
-          if (nextOpen) {
-            closeBtnRef.current?.focus({ preventScroll: true });
-          } else {
-            triggerRef.current?.focus({ preventScroll: true });
-          }
+          toggleBtnRef.current?.focus({ preventScroll: true });
         });
       }
     },
@@ -315,30 +811,22 @@ export const ActivitySidebar = memo(function ActivitySidebar({
     } else {
       toggleActivitySidebarOpen();
     }
-    if (typeof window !== 'undefined') {
-      window.requestAnimationFrame(() => {
-        if (nextOpen) {
-          closeBtnRef.current?.focus({ preventScroll: true });
-        } else {
-          triggerRef.current?.focus({ preventScroll: true });
-        }
-      });
-    }
   }, [onOpenChange, open]);
 
-  // Honor external request to open ActivitySidebar (optionally focused on a specific task)
+  // Honor external request to open ActivitySidebar (optionally focused on a specific task card expanded in-place)
   useEffect(() => {
     if (!requestedFocus || requestedFocus.seq === lastFocusSeqRef.current) return;
     lastFocusSeqRef.current = requestedFocus.seq;
+    setNavDirection('initial');
+    setView({ kind: 'home' });
     if (requestedFocus.taskKey) {
-      setView({ kind: 'task-detail', taskKey: requestedFocus.taskKey });
-    } else {
-      setView({ kind: 'home' });
+      cancelCardCollapse(requestedFocus.taskKey);
     }
+    setExpandedTaskKey(requestedFocus.taskKey ?? null);
     if (!open) {
       handleSetOpen(true);
     }
-  }, [handleSetOpen, open, requestedFocus]);
+  }, [cancelCardCollapse, handleSetOpen, open, requestedFocus]);
 
   // Refresh relative timestamps once every 30s while open
   useEffect(() => {
@@ -348,7 +836,7 @@ export const ActivitySidebar = memo(function ActivitySidebar({
     return () => window.clearInterval(timer);
   }, [open, visible]);
 
-  // Keyboard shortcut ⌘B / Ctrl+B toggles the Activity sidebar
+  // Keyboard shortcut ⌘B / Ctrl+B toggles the Hark left floating card stream
   useEffect(() => {
     if (!visible || receded || typeof window === 'undefined') return;
     const isEditableTarget = (node: EventTarget | null): boolean => {
@@ -380,7 +868,7 @@ export const ActivitySidebar = memo(function ActivitySidebar({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [handleToggleOpen, receded, visible]);
 
-  // Lazily hydrate ManagedSessionDetail for visible cards when sidebar is open
+  // Lazily hydrate ManagedSessionDetail for visible cards when open
   useEffect(() => {
     if (!visible || !open || cards.length === 0 || typeof window === 'undefined') return;
     let count = 0;
@@ -395,47 +883,147 @@ export const ActivitySidebar = memo(function ActivitySidebar({
     }
   }, [cards, open, sessionDetails, visible]);
 
+  const formatWeekdayList = useCallback(
+    (days: readonly number[]): string =>
+      [...days]
+        .sort((a, b) => a - b)
+        .map((d) => t(`activitySidebar.weekday${d}` as never))
+        .join(', '),
+    [t],
+  );
+
+  const formatStructuredScheduleText = useCallback(
+    (params: {
+      cadence: EditableTimeCadence;
+      timeOfDay: string;
+      minuteOfHour: number;
+      daysOfWeek: readonly number[];
+      monthlyDay: number;
+      yearlyMonth: number;
+      yearlyDay: number;
+      runDate: string;
+      endDate: string | null;
+    }): string => {
+      const timeLabel = formatTime12Hour(params.timeOfDay);
+      let base: string;
+      switch (params.cadence) {
+        case 'once':
+          return t('activitySidebar.summaryOnce', {
+            date: formatPlainDateDisplay(params.runDate, formatDate),
+            time: timeLabel,
+          });
+        case 'hourly':
+          base = t('activitySidebar.summaryHourly', {
+            minute: formatMinuteSlot(params.minuteOfHour),
+          });
+          break;
+        case 'daily':
+          base = t('activitySidebar.summaryDaily', { time: timeLabel });
+          break;
+        case 'weekly':
+          base = t('activitySidebar.summaryWeekly', {
+            days: formatWeekdayList(params.daysOfWeek),
+            time: timeLabel,
+          });
+          break;
+        case 'monthly':
+          base = t('activitySidebar.summaryMonthly', {
+            day: t('activitySidebar.monthlyDayValue', { day: params.monthlyDay }),
+            time: timeLabel,
+          });
+          break;
+        case 'yearly':
+          base = t('activitySidebar.summaryYearly', {
+            month: t(`activitySidebar.month${params.yearlyMonth}` as never),
+            day: params.yearlyDay,
+            time: timeLabel,
+          });
+          break;
+      }
+      if (params.endDate) {
+        return t('activitySidebar.summaryUntil', {
+          base,
+          endDate: formatPlainDateDisplay(params.endDate, formatDate),
+        });
+      }
+      return base;
+    },
+    [formatDate, formatWeekdayList, t],
+  );
+
   const resolveScheduleSummary = useCallback(
     (item: ActivityScheduledTaskItem): string => {
       if (item.scheduleText.trim()) return item.scheduleText.trim();
-      if (item.cadence === 'hourly') return t('activitySidebar.cadenceSummaryHourly');
-      if (item.cadence === 'weekly') return t('activitySidebar.cadenceSummaryWeekly');
-      if (item.cadence === 'daily') return t('activitySidebar.cadenceSummaryDaily');
+      if (item.cadence !== 'custom') {
+        const b = deriveScheduleBaseline(item, nowMs);
+        return formatStructuredScheduleText({
+          cadence: item.cadence,
+          timeOfDay: b.timeOfDay,
+          minuteOfHour: b.minuteOfHour,
+          daysOfWeek: b.daysOfWeek,
+          monthlyDay: b.monthlyDay,
+          yearlyMonth: b.yearlyMonth,
+          yearlyDay: b.yearlyDay,
+          runDate: b.runDate,
+          endDate: b.endDate,
+        });
+      }
       return t('activitySidebar.upcomingSingleFallback');
     },
-    [t],
+    [formatStructuredScheduleText, nowMs, t],
   );
 
   const populateScheduleDraft = useCallback(
     (item: ActivityScheduledTaskItem) => {
-      setEditTitle(item.title);
-      setEditPrompt(item.prompt);
-      setEditCadence(item.cadence);
-      setEditScheduleText(resolveScheduleSummary(item));
+      const base = deriveScheduleBaseline(item, Date.now());
+      setEditBaseline(base);
+      setEditTitle(base.title);
+      setEditPrompt(base.prompt);
+      setEditCadence(base.cadence);
+      setEditTimeOfDay(base.timeOfDay);
+      setEditMinuteOfHour(base.minuteOfHour);
+      setEditDaysOfWeek(base.daysOfWeek);
+      setEditMonthlyDay(base.monthlyDay);
+      setEditYearlyMonth(base.yearlyMonth);
+      setEditYearlyDay(base.yearlyDay);
+      setEditRunDate(base.runDate);
+      setEditEndDate(base.endDate);
     },
-    [resolveScheduleSummary],
+    [],
   );
 
-  // Sync edit form whenever view enters scheduled-edit
+  // Sync edit form whenever view enters a different scheduled-edit target
+  const activeEditId = view.kind === 'scheduled-edit' ? view.scheduleId : null;
+  const lastPopulatedIdRef = useRef<string | null>(initialEditItem?.id ?? null);
   useEffect(() => {
-    if (view.kind !== 'scheduled-edit') return;
-    const found = scheduledTasks.find((item) => item.id === view.scheduleId);
+    if (!activeEditId) {
+      lastPopulatedIdRef.current = null;
+      return;
+    }
+    if (lastPopulatedIdRef.current === activeEditId) return;
+    const found = scheduledTasks.find((item) => item.id === activeEditId);
     if (found) {
+      lastPopulatedIdRef.current = activeEditId;
       populateScheduleDraft(found);
     }
-  }, [populateScheduleDraft, scheduledTasks, view]);
+  }, [activeEditId, populateScheduleDraft, scheduledTasks]);
 
   const handleEscape = useCallback(() => {
     if (view.kind === 'scheduled-edit') {
-      setView({ kind: 'scheduled-list' });
+      navigateView({ kind: 'scheduled-list' });
       return;
     }
     if (view.kind === 'scheduled-list' || view.kind === 'task-detail') {
-      setView({ kind: 'home' });
+      navigateView({ kind: 'home' });
+      return;
+    }
+    if (expandedTaskKey !== null) {
+      scheduleCardCollapse(expandedTaskKey);
+      setExpandedTaskKey(null);
       return;
     }
     handleSetOpen(false);
-  }, [handleSetOpen, view.kind]);
+  }, [expandedTaskKey, handleSetOpen, navigateView, scheduleCardCollapse, view.kind]);
 
   useEscapeLayer(visible && open && !receded, ESCAPE_LAYER_PRIORITY.ACTIVITY - 10, handleEscape);
 
@@ -458,11 +1046,75 @@ export const ActivitySidebar = memo(function ActivitySidebar({
 
   const cadenceOptions = useMemo(
     () => [
-      { value: 'daily', label: t('activitySidebar.cadenceDaily') },
+      { value: 'once', label: t('activitySidebar.cadenceOnce') },
       { value: 'hourly', label: t('activitySidebar.cadenceHourly') },
+      { value: 'daily', label: t('activitySidebar.cadenceDaily') },
       { value: 'weekly', label: t('activitySidebar.cadenceWeekly') },
-      { value: 'custom', label: t('activitySidebar.cadenceCustom') },
+      { value: 'monthly', label: t('activitySidebar.cadenceMonthly') },
+      { value: 'yearly', label: t('activitySidebar.cadenceYearly') },
     ],
+    [t],
+  );
+
+  const timeSlotOptions = useMemo(() => {
+    const slots = new Set<string>();
+    for (let h = 0; h < 24; h += 1) {
+      for (const m of [0, 30]) {
+        slots.add(`${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`);
+      }
+    }
+    if (editTimeOfDay) slots.add(editTimeOfDay);
+    return [...slots]
+      .sort()
+      .map((val) => ({ value: val, label: formatTime12Hour(val) }));
+  }, [editTimeOfDay]);
+
+  const hourlyMinuteOptions = useMemo(() => {
+    const mins = new Set<number>([0, 15, 30, 45]);
+    mins.add(editMinuteOfHour);
+    return [...mins]
+      .sort((a, b) => a - b)
+      .map((m) => ({ value: String(m), label: formatMinuteSlot(m) }));
+  }, [editMinuteOfHour]);
+
+  const monthlyDayOptions = useMemo(
+    () =>
+      Array.from({ length: 31 }, (_, i) => {
+        const d = i + 1;
+        return {
+          value: String(d),
+          label: t('activitySidebar.monthlyDayValue', { day: d }),
+        };
+      }),
+    [t],
+  );
+
+  const yearlyMonthOptions = useMemo(
+    () =>
+      Array.from({ length: 12 }, (_, i) => {
+        const m = i + 1;
+        return {
+          value: String(m),
+          label: t(`activitySidebar.month${m}` as never),
+        };
+      }),
+    [t],
+  );
+
+  const yearlyDayOptions = useMemo(() => {
+    const maxDay = maxDaysForYearlyMonth(editYearlyMonth);
+    return Array.from({ length: maxDay }, (_, i) => {
+      const d = i + 1;
+      return { value: String(d), label: String(d) };
+    });
+  }, [editYearlyMonth]);
+
+  const weekdayItems = useMemo(
+    () =>
+      [1, 2, 3, 4, 5, 6, 7].map((dow) => ({
+        dow,
+        label: t(`activitySidebar.weekday${dow}` as never),
+      })),
     [t],
   );
 
@@ -490,10 +1142,10 @@ export const ActivitySidebar = memo(function ActivitySidebar({
       removeActivityScheduledTask(item.id);
       if (view.kind === 'scheduled-edit' && view.scheduleId === item.id) {
         const remaining = scheduledTasks.length - 1;
-        setView(remaining > 0 ? { kind: 'scheduled-list' } : { kind: 'home' });
+        navigateView(remaining > 0 ? { kind: 'scheduled-list' } : { kind: 'home' });
       }
     },
-    [scheduledTasks.length, view],
+    [navigateView, scheduledTasks.length, view],
   );
 
   if (!visible) return null;
@@ -509,150 +1161,145 @@ export const ActivitySidebar = memo(function ActivitySidebar({
   const needsYou =
     Boolean(pendingQuestion) || isAwaitingHuman || Boolean(activeBlockedNotice);
 
-  // When closed, render the clean, self-explanatory Material Design 3 `活动记录` trigger pill
-  if (!open) {
-    return (
-      <InertLayer active={receded}>
-        <ChromeButton
-          ref={triggerRef}
-          className="hi0-m3-activity-trigger"
-          data-action="open-activity-sidebar"
-          data-running={primaryRunningCard ? 'true' : undefined}
-          data-needs-you={needsYou ? 'true' : undefined}
-          data-receded={receded ? 'true' : undefined}
-          aria-expanded={false}
-          aria-label={
-            primaryRunningCard
-              ? t('activitySidebar.triggerRunningAria', { title: primaryRunningCard.title })
-              : t('activitySidebar.triggerAria')
-          }
-          onClick={handleToggleOpen}
-        >
-          {primaryRunningCard ? (
-            <Loader2
-              size={15.5}
-              strokeWidth={2}
-              className="hi0-m3-activity-trigger__icon hi0-m3-spin"
-              aria-hidden="true"
-            />
-          ) : (
-            <History
-              size={15.5}
-              strokeWidth={1.9}
-              className="hi0-m3-activity-trigger__icon"
-              aria-hidden="true"
-            />
-          )}
-          <span className="hi0-m3-activity-trigger__label">
-            {t('activitySidebar.triggerLabel')}
-          </span>
-          {primaryRunningCard ? (
-            <>
-              <span className="hi0-m3-activity-trigger__sep" aria-hidden="true" />
-              <span className="hi0-m3-activity-trigger__summary">
-                {primaryRunningCard.title}
-              </span>
-            </>
-          ) : null}
-        </ChromeButton>
-      </InertLayer>
-    );
-  }
-
-  const activeTaskCard =
-    view.kind === 'task-detail'
-      ? (cards.find((c) => c.key === view.taskKey) ?? null)
-      : null;
-
   const activeScheduleItem =
     view.kind === 'scheduled-edit'
       ? (scheduledTasks.find((s) => s.id === view.scheduleId) ?? null)
       : null;
 
-  const renderTaskCardRow = (card: ActivityTaskCardItem) => {
+  // Floating smoked-dark task card: collapses to Icon + Title + Relative Time, and expands IN-PLACE on click with chromeless ActivityTimeline
+  const renderTaskCardRow = (card: ActivityTaskCardItem, cardIdx = 0) => {
+    const isExpanded = expandedTaskKey === card.key;
+    const isCollapsing = !isExpanded && Boolean(collapsingTaskKeys[card.key]);
+    const showDetailDrawer = isExpanded || isCollapsing;
     const subtitle = formatActivityRelativeTime(
       card.latestActivityAt,
       nowMs,
       t as (key: never, params?: Record<string, string | number>) => string,
       card.isScheduledRun,
     );
+    const cardNeedsYou =
+      Boolean(card.pendingQuestion) ||
+      (card.status === 'running' && (isAwaitingHuman || Boolean(activeBlockedNotice)));
+
     return (
-      <ChromeButton
+      <div
         key={card.key}
-        className="hi0-m3-task-card"
-        data-action="open-task-detail"
+        className="hi0-m3-task-card hi0-m3-task-card--expandable"
         data-task-key={card.key}
         data-status={card.status}
-        onClick={() => setView({ kind: 'task-detail', taskKey: card.key })}
+        data-expanded={isExpanded ? 'true' : 'false'}
+        style={{ '--hi0-card-idx': Math.min(cardIdx, 6) } as React.CSSProperties}
       >
-        <span className="hi0-m3-task-card__icon" aria-hidden="true">
-          {renderCardStatusIcon(card.iconKind)}
-        </span>
-        <span className="hi0-m3-task-card__copy">
-          <span className="hi0-m3-task-card__title">{card.title}</span>
-          <span className="hi0-m3-task-card__sub">{subtitle}</span>
-        </span>
-        {card.isScheduledRun ? (
-          <ChevronRight
-            size={16}
-            strokeWidth={1.9}
-            className="hi0-m3-task-card__chev"
-            aria-hidden="true"
-          />
+        <div className="hi0-m3-task-card__head">
+          <ChromeButton
+            className="hi0-m3-task-card__main"
+            data-action="open-task-detail"
+            data-task-key={card.key}
+            aria-expanded={isExpanded}
+            onClick={() => handleToggleTaskExpand(card.key)}
+          >
+            <span className="hi0-m3-task-card__icon" aria-hidden="true">
+              {renderCardStatusIcon(card.iconKind)}
+            </span>
+            <span className="hi0-m3-task-card__copy">
+              <span className="hi0-m3-task-card__title" title={card.title}>
+                {card.title}
+              </span>
+              <span className="hi0-m3-task-card__sub">{subtitle}</span>
+            </span>
+          </ChromeButton>
+
+          {isExpanded ? (
+            <DropdownMenu.Root>
+              <DropdownMenu.Trigger asChild>
+                <IconButton
+                  size="sm"
+                  variant="ghost"
+                  className="hi0-m3-activity-overflow-icon"
+                  aria-label={t('activitySidebar.taskMenuAria')}
+                  data-action="task-detail-menu"
+                >
+                  <MoreHorizontal size={16} strokeWidth={2} aria-hidden="true" />
+                </IconButton>
+              </DropdownMenu.Trigger>
+              <DropdownMenu.Portal>
+                <DropdownMenu.Content
+                  className="hi0-m3-menu arc-ui"
+                  data-hi0-scope="dark-obsidian"
+                  data-hi0-theme="dark"
+                  align="end"
+                  sideOffset={6}
+                  collisionPadding={12}
+                >
+                  <DropdownMenu.Item
+                    className="hi0-m3-menu__item"
+                    data-action="ask-about-task"
+                    onSelect={() => onAskAboutTask(card)}
+                  >
+                    <CornerUpLeft size={16} strokeWidth={1.9} aria-hidden="true" />
+                    <span>{t('activitySidebar.askAboutTask')}</span>
+                  </DropdownMenu.Item>
+                </DropdownMenu.Content>
+              </DropdownMenu.Portal>
+            </DropdownMenu.Root>
+          ) : null}
+        </div>
+
+        {showDetailDrawer ? (
+          <div
+            className="hi0-m3-detail-collapse"
+            data-collapsing={isCollapsing ? 'true' : undefined}
+            aria-hidden={isCollapsing ? 'true' : undefined}
+          >
+            <div className="hi0-m3-detail-collapse__inner">
+              <div className="hi0-m3-detail-stream">
+                {cardNeedsYou ? (
+                  <NeedsYouTray
+                    pendingQuestion={card.pendingQuestion}
+                    onAnswerQuestion={
+                      onAnswerQuestion
+                        ? (reqId, answers, action) =>
+                            onAnswerQuestion(reqId, answers, action, card.sessionId)
+                        : undefined
+                    }
+                    awaitingHuman={card.status === 'running' && isAwaitingHuman}
+                    takeoverReason={card.status === 'running' ? takeoverReason : null}
+                    onHandback={onHandback ?? (() => undefined)}
+                    blockedNotice={card.status === 'running' ? activeBlockedNotice : null}
+                    controlLocked={controlLocked}
+                    onResolveBlockedNotice={() => {
+                      onDismissBlocked?.();
+                      if (controlLocked) {
+                        (onUnlockHuman ?? onHandback)?.();
+                      } else {
+                        onHandback?.();
+                      }
+                    }}
+                    onDismissBlocked={onDismissBlocked ?? (() => undefined)}
+                  />
+                ) : null}
+
+                <ActivityTimeline
+                  variant="compact"
+                  embedded
+                  hierarchy={card.hierarchy}
+                  entries={card.entries}
+                  layoutGroupId={`hi0-sidebar-${card.key}`}
+                  maxPhases={64}
+                  onOpenOutput={(rawPath) => {
+                    const rel = normalizeWorkspaceRel(rawPath);
+                    onOpenOutputItem?.(rel, card.outputs);
+                  }}
+                />
+              </div>
+            </div>
+          </div>
         ) : null}
-      </ChromeButton>
-    );
-  };
-
-  const renderStepRow = (step: ActivityDetailStepItem, taskOutputs: LiveWorkspaceOutput[]) => {
-    const clock = formatClockTime(step.timestampMs, false) || '';
-    const timeLabel =
-      step.repeatCount > 1 && clock
-        ? t('activitySidebar.stepRepeated', { time: clock, count: step.repeatCount })
-        : clock;
-
-    if (step.outputPath && onOpenOutputItem) {
-      const outputRel = step.outputPath;
-      return (
-        <ChromeButton
-          key={step.id}
-          className="hi0-m3-step hi0-m3-step--clickable"
-          data-action="open-step-deliverable"
-          onClick={(ev) => {
-            const rect = ev.currentTarget.getBoundingClientRect();
-            onOpenOutputItem(outputRel, taskOutputs, {
-              left: rect.left,
-              top: rect.top,
-              width: rect.width,
-              height: rect.height,
-            });
-          }}
-        >
-          <span className="hi0-m3-step__glyph" aria-hidden="true">
-            {renderStepGlyph(step.glyph)}
-          </span>
-          <span className="hi0-m3-step__body">
-            <span className="hi0-m3-step__text">{step.text}</span>
-            {timeLabel ? <span className="hi0-m3-step__time">{timeLabel}</span> : null}
-          </span>
-        </ChromeButton>
-      );
-    }
-
-    return (
-      <div key={step.id} className="hi0-m3-step" role="listitem">
-        <span className="hi0-m3-step__glyph" aria-hidden="true">
-          {renderStepGlyph(step.glyph)}
-        </span>
-        <span className="hi0-m3-step__body">
-          <span className="hi0-m3-step__text">{step.text}</span>
-          {timeLabel ? <span className="hi0-m3-step__time">{timeLabel}</span> : null}
-        </span>
       </div>
     );
   };
 
-  const renderScheduledRow = (item: ActivityScheduledTaskItem) => {
+  const renderScheduledRow = (item: ActivityScheduledTaskItem, rowIdx = 0) => {
     const summary = resolveScheduleSummary(item);
     return (
       <div
@@ -660,13 +1307,14 @@ export const ActivitySidebar = memo(function ActivitySidebar({
         className="hi0-m3-sched-card"
         data-scheduled-id={item.id}
         data-enabled={item.enabled ? 'true' : 'false'}
+        style={{ '--hi0-card-idx': Math.min(rowIdx, 6) } as React.CSSProperties}
       >
         <ChromeButton
           className="hi0-m3-sched-card__main"
           data-action="open-scheduled-edit"
           onClick={() => {
             populateScheduleDraft(item);
-            setView({ kind: 'scheduled-edit', scheduleId: item.id });
+            navigateView({ kind: 'scheduled-edit', scheduleId: item.id });
           }}
         >
           <span className="hi0-m3-task-card__icon" aria-hidden="true">
@@ -696,463 +1344,703 @@ export const ActivitySidebar = memo(function ActivitySidebar({
     );
   };
 
+  const toggleAriaLabel = open
+    ? t('activitySidebar.closeAria')
+    : primaryRunningCard
+      ? t('activitySidebar.triggerRunningAria', { title: primaryRunningCard.title })
+      : t('activitySidebar.triggerAria');
+
+  const shouldRenderSheet = open || sheetMounted;
+  const isSheetClosing = !open && sheetMounted;
+
   return (
-    <InertLayer
-      as="aside"
-      active={receded}
-      className="hi0-m3-activity-sheet arc-ui"
-      aria-label={t('activitySidebar.title')}
-      data-receded={receded ? 'true' : undefined}
-      data-view={view.kind}
-      onContextMenu={(ev) => ev.stopPropagation()}
-    >
-      {/* View 2: In-Sidebar Task Detail (`←  Title  ⋯  ×` + clean step timeline + `↩ 就任务提问`) */}
-      {view.kind === 'task-detail' && activeTaskCard ? (
-        <>
-          <header className="hi0-m3-activity-header hi0-m3-activity-header--subview">
-            <IconButton
-              size="md"
-              variant="secondary"
-              className="hi0-m3-activity-tonal-icon"
-              aria-label={t('activitySidebar.backAria')}
-              data-action="back-to-activity-home"
-              onClick={() => setView({ kind: 'home' })}
-            >
-              <ArrowLeft size={17} strokeWidth={2} aria-hidden="true" />
-            </IconButton>
+    <InertLayer active={receded}>
+      {/* Fixed-position Hark top-left toggle button: stays anchored in place, highlights when open, ZERO clock/time */}
+      <Tooltip content={toggleAriaLabel}>
+        <ChromeButton
+          ref={toggleBtnRef}
+          className="hi0-m3-activity-trigger arc-ui"
+          data-hi0-scope="dark-obsidian"
+          data-hi0-theme="dark"
+          data-side="left"
+          data-open={open ? 'true' : 'false'}
+          data-action={open ? 'close-activity-sidebar' : 'open-activity-sidebar'}
+          data-running={primaryRunningCard ? 'true' : undefined}
+          data-needs-you={needsYou ? 'true' : undefined}
+          data-receded={receded ? 'true' : undefined}
+          aria-expanded={open}
+          aria-label={toggleAriaLabel}
+          onClick={handleToggleOpen}
+        >
+          {primaryRunningCard ? (
+            <Loader2
+              size={17}
+              strokeWidth={2}
+              className="hi0-m3-activity-trigger__icon hi0-m3-spin"
+              aria-hidden="true"
+            />
+          ) : (
+            <History
+              size={17}
+              strokeWidth={2}
+              className="hi0-m3-activity-trigger__icon"
+              aria-hidden="true"
+            />
+          )}
+        </ChromeButton>
+      </Tooltip>
 
-            <h2 className="hi0-m3-activity-header__title" title={activeTaskCard.title}>
-              {activeTaskCard.title}
-            </h2>
-
-            <div className="hi0-m3-activity-header__actions">
-              <DropdownMenu.Root>
-                <DropdownMenu.Trigger asChild>
-                  <IconButton
-                    size="md"
-                    variant="ghost"
-                    className="hi0-m3-activity-overflow-icon"
-                    aria-label={t('activitySidebar.taskMenuAria')}
-                    data-action="task-detail-menu"
-                  >
-                    <MoreHorizontal size={17} strokeWidth={2} aria-hidden="true" />
-                  </IconButton>
-                </DropdownMenu.Trigger>
-                <DropdownMenu.Portal>
-                  <DropdownMenu.Content
-                    className="hi0-m3-menu arc-ui"
-                    align="end"
-                    sideOffset={6}
-                    collisionPadding={12}
-                  >
-                    <DropdownMenu.Item
-                      className="hi0-m3-menu__item"
-                      data-action="ask-about-task"
-                      onSelect={() => onAskAboutTask(activeTaskCard)}
-                    >
-                      <CornerUpLeft size={16} strokeWidth={1.9} aria-hidden="true" />
-                      <span>{t('activitySidebar.askAboutTask')}</span>
-                    </DropdownMenu.Item>
-                  </DropdownMenu.Content>
-                </DropdownMenu.Portal>
-              </DropdownMenu.Root>
-
-              <IconButton
-                ref={closeBtnRef}
-                size="md"
-                variant="ghost"
-                aria-label={t('activitySidebar.closeAria')}
-                data-action="close-activity-sidebar"
-                onClick={() => handleSetOpen(false)}
-              >
-                <X size={18} strokeWidth={1.9} aria-hidden="true" />
-              </IconButton>
-            </div>
-          </header>
-
-          <div className="hi0-m3-activity-body">
-            <div className="hi0-m3-timeline" role="list">
-              {activeTaskCard.steps.map((step) =>
-                renderStepRow(step, activeTaskCard.outputs),
-              )}
-            </div>
-          </div>
-        </>
-      ) : view.kind === 'scheduled-list' ? (
-        /* View 3: Scheduled Tasks List (`已排定的任务` grouped under `已启用` / `已暂停`) */
-        <>
-          <header className="hi0-m3-activity-header hi0-m3-activity-header--subview">
-            <IconButton
-              size="md"
-              variant="secondary"
-              className="hi0-m3-activity-tonal-icon"
-              aria-label={t('activitySidebar.backAria')}
-              data-action="back-to-activity-home"
-              onClick={() => setView({ kind: 'home' })}
-            >
-              <ArrowLeft size={17} strokeWidth={2} aria-hidden="true" />
-            </IconButton>
-
-            <h2 className="hi0-m3-activity-header__title">
-              {t('activitySidebar.scheduledTitle')}
-            </h2>
-
-            <div className="hi0-m3-activity-header__actions">
-              <IconButton
-                ref={closeBtnRef}
-                size="md"
-                variant="ghost"
-                aria-label={t('activitySidebar.closeAria')}
-                data-action="close-activity-sidebar"
-                onClick={() => handleSetOpen(false)}
-              >
-                <X size={18} strokeWidth={1.9} aria-hidden="true" />
-              </IconButton>
-            </div>
-          </header>
-
-          <div className="hi0-m3-activity-body">
-            {enabledSchedules.length > 0 ? (
-              <section className="hi0-m3-activity-section" data-section="scheduled-enabled">
-                <h3 className="hi0-m3-activity-section__label">
-                  {t('activitySidebar.scheduledEnabled')}
-                </h3>
-                <div className="hi0-m3-activity-list">
-                  {enabledSchedules.map((item) => renderScheduledRow(item))}
-                </div>
-              </section>
-            ) : null}
-
-            {pausedSchedules.length > 0 ? (
-              <section className="hi0-m3-activity-section" data-section="scheduled-paused">
-                <h3 className="hi0-m3-activity-section__label">
-                  {t('activitySidebar.scheduledPaused')}
-                </h3>
-                <div className="hi0-m3-activity-list">
-                  {pausedSchedules.map((item) => renderScheduledRow(item))}
-                </div>
-              </section>
-            ) : null}
-
-            {scheduledTasks.length === 0 ? (
-              <div className="hi0-m3-activity-empty">
-                {t('activitySidebar.scheduledEmpty')}
-              </div>
-            ) : null}
-          </div>
-        </>
-      ) : view.kind === 'scheduled-edit' && activeScheduleItem ? (
-        /* View 4: Scheduled Task Detail / Edit (`Title` pill, `计划`, `频率` card, `取消` + `保存`) */
-        (() => {
-          const baseSummary = resolveScheduleSummary(activeScheduleItem);
-          const isDirty =
-            editTitle.trim() !== activeScheduleItem.title ||
-            editPrompt.trim() !== activeScheduleItem.prompt ||
-            editCadence !== activeScheduleItem.cadence ||
-            editScheduleText.trim() !== baseSummary;
-          const canSave =
-            isDirty && editTitle.trim().length > 0 && editPrompt.trim().length > 0;
-
-          return (
-            <>
+      {/* Transparent card stream floating directly below the fixed highlighted button */}
+      {shouldRenderSheet ? (
+        <aside
+          className="hi0-m3-activity-sheet arc-ui"
+          data-hi0-scope="dark-obsidian"
+          data-hi0-theme="dark"
+          data-side="left"
+          aria-label={t('activitySidebar.title')}
+          data-receded={receded ? 'true' : undefined}
+          data-closing={isSheetClosing ? 'true' : undefined}
+          data-nav-dir={navDirection}
+          data-view={view.kind}
+          onContextMenu={(ev) => ev.stopPropagation()}
+        >
+          {/* View 2: Floating Scheduled Tasks List Card (`已排定的任务` grouped under `已启用` / `已暂停`) */}
+          {view.kind === 'scheduled-list' ? (
+            <div key="view-scheduled-list" className="hi0-hark-surface-card">
               <header className="hi0-m3-activity-header hi0-m3-activity-header--subview">
                 <IconButton
                   size="md"
                   variant="secondary"
                   className="hi0-m3-activity-tonal-icon"
                   aria-label={t('activitySidebar.backAria')}
-                  data-action="back-to-scheduled-list"
-                  onClick={() => setView({ kind: 'scheduled-list' })}
+                  data-action="back-to-activity-home"
+                  onClick={() => navigateView({ kind: 'home' })}
                 >
                   <ArrowLeft size={17} strokeWidth={2} aria-hidden="true" />
                 </IconButton>
 
-                <span className="hi0-m3-activity-header__title" />
-
-                <div className="hi0-m3-activity-header__actions">
-                  <ScheduledTaskOverflowMenu
-                    item={activeScheduleItem}
-                    ariaLabel={`${t('activitySidebar.scheduleMenuAria')}: ${activeScheduleItem.title}`}
-                    onRunNow={handleRunScheduleNow}
-                    onTogglePause={handleToggleSchedulePause}
-                    onModifyInChat={handleModifySchedule}
-                    onDelete={handleDeleteSchedule}
-                  />
-
-                  <IconButton
-                    ref={closeBtnRef}
-                    size="md"
-                    variant="ghost"
-                    aria-label={t('activitySidebar.closeAria')}
-                    data-action="close-activity-sidebar"
-                    onClick={() => handleSetOpen(false)}
-                  >
-                    <X size={18} strokeWidth={1.9} aria-hidden="true" />
-                  </IconButton>
-                </div>
+                <h2 className="hi0-m3-activity-header__title">
+                  {t('activitySidebar.scheduledTitle')}
+                </h2>
               </header>
 
-              <div className="hi0-m3-sched-edit">
-                <div className="hi0-m3-sched-edit__scroll">
-                  <div className="hi0-m3-sched-edit__title-field">
-                    <Input
-                      label={t('activitySidebar.editTitleAria')}
-                      hideLabel
-                      value={editTitle}
-                      onChange={(ev) => setEditTitle(ev.target.value)}
-                    />
-                  </div>
+              <div className="hi0-m3-activity-body">
+                {enabledSchedules.length > 0 ? (
+                  <section className="hi0-m3-activity-section" data-section="scheduled-enabled">
+                    <h3 className="hi0-m3-activity-section__label">
+                      {t('activitySidebar.scheduledEnabled')}
+                    </h3>
+                    <div className="hi0-m3-activity-list">
+                      {enabledSchedules.map((item, idx) => renderScheduledRow(item, idx))}
+                    </div>
+                  </section>
+                ) : null}
 
-                  <div className="hi0-m3-sched-edit__group">
-                    <span className="hi0-m3-sched-edit__label">
-                      {t('activitySidebar.editPlanLabel')}
-                    </span>
-                    <div className="hi0-m3-sched-edit__plan-field">
-                      <Textarea
-                        label={t('activitySidebar.editPlanLabel')}
-                        hideLabel
-                        rows={6}
-                        value={editPrompt}
-                        onChange={(ev) => setEditPrompt(ev.target.value)}
+                {pausedSchedules.length > 0 ? (
+                  <section className="hi0-m3-activity-section" data-section="scheduled-paused">
+                    <h3 className="hi0-m3-activity-section__label">
+                      {t('activitySidebar.scheduledPaused')}
+                    </h3>
+                    <div className="hi0-m3-activity-list">
+                      {pausedSchedules.map((item, idx) =>
+                        renderScheduledRow(item, enabledSchedules.length + idx),
+                      )}
+                    </div>
+                  </section>
+                ) : null}
+
+                {scheduledTasks.length === 0 ? (
+                  <div className="hi0-m3-activity-empty">
+                    {t('activitySidebar.scheduledEmpty')}
+                  </div>
+                ) : null}
+              </div>
+            </div>
+          ) : view.kind === 'scheduled-edit' && activeScheduleItem ? (
+            /* View 4: Floating Scheduled Task Edit Card (Gemini `频率` 6-cadence picker + Fixed Read-Only `自定义`) */
+            (() => {
+              const isFixedCustom = activeScheduleItem.cadence === 'custom';
+              const base =
+                editBaseline ?? deriveScheduleBaseline(activeScheduleItem, nowMs);
+              const timeCadence: EditableTimeCadence =
+                editCadence === 'custom' ? 'daily' : editCadence;
+              const isScheduleDirty =
+                !isFixedCustom &&
+                (editCadence !== base.cadence ||
+                  editTimeOfDay !== base.timeOfDay ||
+                  editMinuteOfHour !== base.minuteOfHour ||
+                  editDaysOfWeek.join(',') !== base.daysOfWeek.join(',') ||
+                  editMonthlyDay !== base.monthlyDay ||
+                  editYearlyMonth !== base.yearlyMonth ||
+                  editYearlyDay !== base.yearlyDay ||
+                  editRunDate !== base.runDate ||
+                  editEndDate !== base.endDate);
+              const isDirty =
+                editTitle.trim() !== base.title ||
+                editPrompt.trim() !== base.prompt ||
+                isScheduleDirty;
+              const canSave =
+                isDirty && editTitle.trim().length > 0 && editPrompt.trim().length > 0;
+
+              const formattedDaysSummary = formatWeekdayList(editDaysOfWeek);
+
+              return (
+                <div
+                  key={`view-scheduled-edit-${activeScheduleItem.id}`}
+                  className="hi0-hark-surface-card"
+                >
+                  <header className="hi0-m3-activity-header hi0-m3-activity-header--subview">
+                    <IconButton
+                      size="md"
+                      variant="secondary"
+                      className="hi0-m3-activity-tonal-icon"
+                      aria-label={t('activitySidebar.backAria')}
+                      data-action="back-to-scheduled-list"
+                      onClick={() => navigateView({ kind: 'scheduled-list' })}
+                    >
+                      <ArrowLeft size={17} strokeWidth={2} aria-hidden="true" />
+                    </IconButton>
+
+                    <span className="hi0-m3-activity-header__title" />
+
+                    <div className="hi0-m3-activity-header__actions">
+                      <ScheduledTaskOverflowMenu
+                        item={activeScheduleItem}
+                        ariaLabel={`${t('activitySidebar.scheduleMenuAria')}: ${activeScheduleItem.title}`}
+                        onRunNow={handleRunScheduleNow}
+                        onTogglePause={handleToggleSchedulePause}
+                        onModifyInChat={handleModifySchedule}
+                        onDelete={handleDeleteSchedule}
                       />
                     </div>
-                  </div>
+                  </header>
 
-                  <div className="hi0-m3-sched-edit__group">
-                    <span className="hi0-m3-sched-edit__label">
-                      {t('activitySidebar.editFrequencyLabel')}
-                    </span>
-                    <div className="hi0-m3-sched-edit__freq-card">
-                      <div className="hi0-m3-sched-edit__freq-head">
-                        <span className="hi0-m3-sched-edit__freq-title">
-                          {t('activitySidebar.editRepeatLabel')}
+                  <div className="hi0-m3-sched-edit">
+                    <div className="hi0-m3-sched-edit__scroll">
+                      <div className="hi0-m3-sched-edit__title-field">
+                        <Input
+                          label={t('activitySidebar.editTitleAria')}
+                          hideLabel
+                          value={editTitle}
+                          onChange={(ev) => setEditTitle(ev.target.value)}
+                        />
+                      </div>
+
+                      <div className="hi0-m3-sched-edit__group">
+                        <span className="hi0-m3-sched-edit__label">
+                          {t('activitySidebar.editPlanLabel')}
                         </span>
-                        <div className="hi0-m3-sched-edit__freq-select">
-                          <Select
-                            label={t('activitySidebar.editRepeatLabel')}
+                        <div className="hi0-m3-sched-edit__plan-field">
+                          <Textarea
+                            label={t('activitySidebar.editPlanLabel')}
                             hideLabel
-                            size="sm"
-                            options={cadenceOptions}
-                            value={editCadence}
-                            onValueChange={(nextValue) => {
-                              const nextCad = nextValue as ActivityScheduledCadence;
-                              setEditCadence(nextCad);
-                              if (nextCad === 'hourly') {
-                                setEditScheduleText(t('activitySidebar.cadenceSummaryHourly'));
-                              } else if (nextCad === 'daily') {
-                                setEditScheduleText(t('activitySidebar.cadenceSummaryDaily'));
-                              } else if (nextCad === 'weekly') {
-                                setEditScheduleText(t('activitySidebar.cadenceSummaryWeekly'));
-                              } else if (
-                                editScheduleText === t('activitySidebar.cadenceSummaryHourly') ||
-                                editScheduleText === t('activitySidebar.cadenceSummaryDaily') ||
-                                editScheduleText === t('activitySidebar.cadenceSummaryWeekly')
-                              ) {
-                                setEditScheduleText(
-                                  activeScheduleItem.scheduleText.trim() ||
-                                    t('activitySidebar.upcomingSingleFallback'),
-                                );
-                              }
-                            }}
+                            rows={5}
+                            value={editPrompt}
+                            onChange={(ev) => setEditPrompt(ev.target.value)}
                           />
                         </div>
                       </div>
-                      <div className="hi0-m3-sched-edit__freq-divider" aria-hidden="true" />
-                      <div className="hi0-m3-sched-edit__rule-field">
-                        <Textarea
-                          label={t('activitySidebar.editScheduleRuleAria')}
-                          hideLabel
-                          rows={4}
-                          value={editScheduleText}
-                          onChange={(ev) => {
-                            setEditScheduleText(ev.target.value);
-                            if (editCadence !== 'custom') {
-                              setEditCadence('custom');
-                            }
-                          }}
-                        />
+
+                      <div className="hi0-m3-sched-edit__group">
+                        <span className="hi0-m3-sched-edit__label">
+                          {t('activitySidebar.editFrequencyLabel')}
+                        </span>
+
+                        {isFixedCustom ? (
+                          <div
+                            className="hi0-m3-sched-edit__freq-card"
+                            data-cadence="custom"
+                            data-fixed-custom="true"
+                          >
+                            <div className="hi0-m3-sched-edit__freq-row">
+                              <span className="hi0-m3-sched-edit__freq-title">
+                                {t('activitySidebar.editRepeatLabel')}
+                              </span>
+                              <span
+                                className="hi0-m3-sched-edit__freq-static"
+                                data-field="repeat-custom-static"
+                              >
+                                {t('activitySidebar.cadenceCustom')}
+                              </span>
+                            </div>
+                            <div className="hi0-m3-sched-edit__freq-divider" aria-hidden="true" />
+                            <p
+                              className="hi0-m3-sched-edit__custom-rule"
+                              data-field="custom-rule-static"
+                            >
+                              {activeScheduleItem.scheduleText.trim() ||
+                                t('activitySidebar.upcomingSingleFallback')}
+                            </p>
+                          </div>
+                        ) : (
+                          <div className="hi0-m3-sched-edit__freq-stack">
+                            <div
+                              className="hi0-m3-sched-edit__freq-card"
+                              data-cadence={timeCadence}
+                            >
+                              <div className="hi0-m3-sched-edit__freq-row">
+                                <span className="hi0-m3-sched-edit__freq-title">
+                                  {t('activitySidebar.editRepeatLabel')}
+                                </span>
+                                <div
+                                  className="hi0-m3-sched-edit__inline-select"
+                                  data-field="repeat"
+                                >
+                                  <Select
+                                    label={t('activitySidebar.editRepeatLabel')}
+                                    hideLabel
+                                    size="sm"
+                                    options={cadenceOptions}
+                                    value={timeCadence}
+                                    onValueChange={(nextValue) =>
+                                      setEditCadence(nextValue as EditableTimeCadence)
+                                    }
+                                  />
+                                </div>
+                              </div>
+
+                              {timeCadence === 'once' ? (
+                                <>
+                                  <div
+                                    className="hi0-m3-sched-edit__freq-divider"
+                                    aria-hidden="true"
+                                  />
+                                  <div className="hi0-m3-sched-edit__freq-row">
+                                    <span className="hi0-m3-sched-edit__freq-title">
+                                      {t('activitySidebar.editDateLabel')}
+                                    </span>
+                                    <DarkCalendarDatePicker
+                                      fieldName="run-date"
+                                      rowLabel={t('activitySidebar.editDateLabel')}
+                                      value={editRunDate}
+                                      nowMs={nowMs}
+                                      onSelectDate={(iso) => {
+                                        if (iso) setEditRunDate(iso);
+                                      }}
+                                    />
+                                  </div>
+                                </>
+                              ) : null}
+
+                              {timeCadence === 'hourly' ? (
+                                <>
+                                  <div
+                                    className="hi0-m3-sched-edit__freq-divider"
+                                    aria-hidden="true"
+                                  />
+                                  <div className="hi0-m3-sched-edit__freq-row">
+                                    <span className="hi0-m3-sched-edit__freq-title">
+                                      {t('activitySidebar.editHourlyMinuteLabel')}
+                                    </span>
+                                    <div
+                                      className="hi0-m3-sched-edit__inline-select"
+                                      data-field="minute"
+                                    >
+                                      <Select
+                                        label={t('activitySidebar.editHourlyMinuteLabel')}
+                                        hideLabel
+                                        size="sm"
+                                        options={hourlyMinuteOptions}
+                                        value={String(editMinuteOfHour)}
+                                        onValueChange={(val) =>
+                                          setEditMinuteOfHour(Number(val))
+                                        }
+                                      />
+                                    </div>
+                                  </div>
+                                </>
+                              ) : null}
+
+                              {timeCadence === 'weekly' ? (
+                                <>
+                                  <div
+                                    className="hi0-m3-sched-edit__freq-divider"
+                                    aria-hidden="true"
+                                  />
+                                  <div className="hi0-m3-sched-edit__freq-row">
+                                    <span className="hi0-m3-sched-edit__freq-title">
+                                      {t('activitySidebar.editDaysLabel')}
+                                    </span>
+                                    <DropdownMenu.Root>
+                                      <DropdownMenu.Trigger asChild>
+                                        <ChromeButton
+                                          className="hi0-m3-sched-edit__inline-trigger"
+                                          data-field="days-of-week"
+                                          aria-label={`${t('activitySidebar.editDaysLabel')}: ${formattedDaysSummary}`}
+                                        >
+                                          <span className="hi0-m3-sched-edit__inline-trigger-text">
+                                            {formattedDaysSummary}
+                                          </span>
+                                          <ChevronDown
+                                            size={15}
+                                            strokeWidth={1.9}
+                                            aria-hidden="true"
+                                          />
+                                        </ChromeButton>
+                                      </DropdownMenu.Trigger>
+                                      <DropdownMenu.Portal>
+                                        <DropdownMenu.Content
+                                          className="hi0-m3-menu arc-ui"
+                                          data-hi0-scope="dark-obsidian"
+                                          data-hi0-theme="dark"
+                                          align="end"
+                                          sideOffset={6}
+                                          collisionPadding={12}
+                                        >
+                                          {weekdayItems.map((wd) => {
+                                            const checked = editDaysOfWeek.includes(wd.dow);
+                                            const isLastSelected =
+                                              checked && editDaysOfWeek.length === 1;
+                                            return (
+                                              <DropdownMenu.CheckboxItem
+                                                key={wd.dow}
+                                                className="hi0-m3-menu__item hi0-m3-menu__item--check"
+                                                checked={checked}
+                                                disabled={isLastSelected}
+                                                data-weekday={wd.dow}
+                                                onSelect={(ev) => ev.preventDefault()}
+                                                onCheckedChange={(nextChecked) => {
+                                                  setEditDaysOfWeek((prev) => {
+                                                    if (nextChecked === true) {
+                                                      return prev.includes(wd.dow)
+                                                        ? prev
+                                                        : [...prev, wd.dow].sort((a, b) => a - b);
+                                                    }
+                                                    if (prev.length <= 1) return prev;
+                                                    return prev.filter((d) => d !== wd.dow);
+                                                  });
+                                                }}
+                                              >
+                                                <span
+                                                  className="hi0-m3-menu__check-slot"
+                                                  aria-hidden="true"
+                                                >
+                                                  <DropdownMenu.ItemIndicator>
+                                                    <Check size={14} strokeWidth={2.2} />
+                                                  </DropdownMenu.ItemIndicator>
+                                                </span>
+                                                <span>{wd.label}</span>
+                                              </DropdownMenu.CheckboxItem>
+                                            );
+                                          })}
+                                        </DropdownMenu.Content>
+                                      </DropdownMenu.Portal>
+                                    </DropdownMenu.Root>
+                                  </div>
+                                </>
+                              ) : null}
+
+                              {timeCadence === 'monthly' ? (
+                                <>
+                                  <div
+                                    className="hi0-m3-sched-edit__freq-divider"
+                                    aria-hidden="true"
+                                  />
+                                  <div className="hi0-m3-sched-edit__freq-row">
+                                    <span className="hi0-m3-sched-edit__freq-title">
+                                      {t('activitySidebar.editDayOfMonthLabel')}
+                                    </span>
+                                    <div
+                                      className="hi0-m3-sched-edit__inline-select"
+                                      data-field="day-of-month"
+                                    >
+                                      <Select
+                                        label={t('activitySidebar.editDayOfMonthLabel')}
+                                        hideLabel
+                                        size="sm"
+                                        options={monthlyDayOptions}
+                                        value={String(editMonthlyDay)}
+                                        onValueChange={(val) =>
+                                          setEditMonthlyDay(Number(val))
+                                        }
+                                      />
+                                    </div>
+                                  </div>
+                                </>
+                              ) : null}
+
+                              {timeCadence === 'yearly' ? (
+                                <>
+                                  <div
+                                    className="hi0-m3-sched-edit__freq-divider"
+                                    aria-hidden="true"
+                                  />
+                                  <div className="hi0-m3-sched-edit__freq-row">
+                                    <span className="hi0-m3-sched-edit__freq-title">
+                                      {t('activitySidebar.editMonthLabel')}
+                                    </span>
+                                    <div
+                                      className="hi0-m3-sched-edit__inline-select"
+                                      data-field="month-of-year"
+                                    >
+                                      <Select
+                                        label={t('activitySidebar.editMonthLabel')}
+                                        hideLabel
+                                        size="sm"
+                                        options={yearlyMonthOptions}
+                                        value={String(editYearlyMonth)}
+                                        onValueChange={(val) => {
+                                          const nextMonth = Number(val);
+                                          setEditYearlyMonth(nextMonth);
+                                          setEditYearlyDay((prevDay) =>
+                                            Math.min(prevDay, maxDaysForYearlyMonth(nextMonth)),
+                                          );
+                                        }}
+                                      />
+                                    </div>
+                                  </div>
+                                  <div
+                                    className="hi0-m3-sched-edit__freq-divider"
+                                    aria-hidden="true"
+                                  />
+                                  <div className="hi0-m3-sched-edit__freq-row">
+                                    <span className="hi0-m3-sched-edit__freq-title">
+                                      {t('activitySidebar.editDayOfMonthLabel')}
+                                    </span>
+                                    <div
+                                      className="hi0-m3-sched-edit__inline-select"
+                                      data-field="yearly-day"
+                                    >
+                                      <Select
+                                        label={t('activitySidebar.editDayOfMonthLabel')}
+                                        hideLabel
+                                        size="sm"
+                                        options={yearlyDayOptions}
+                                        value={String(editYearlyDay)}
+                                        onValueChange={(val) =>
+                                          setEditYearlyDay(Number(val))
+                                        }
+                                      />
+                                    </div>
+                                  </div>
+                                </>
+                              ) : null}
+
+                              {timeCadence !== 'hourly' ? (
+                                <>
+                                  <div
+                                    className="hi0-m3-sched-edit__freq-divider"
+                                    aria-hidden="true"
+                                  />
+                                  <div className="hi0-m3-sched-edit__freq-row">
+                                    <span className="hi0-m3-sched-edit__freq-title">
+                                      {t('activitySidebar.editTimeLabel')}
+                                    </span>
+                                    <div
+                                      className="hi0-m3-sched-edit__inline-select"
+                                      data-field="time"
+                                    >
+                                      <Select
+                                        label={t('activitySidebar.editTimeLabel')}
+                                        hideLabel
+                                        size="sm"
+                                        options={timeSlotOptions}
+                                        value={editTimeOfDay}
+                                        onValueChange={setEditTimeOfDay}
+                                      />
+                                    </div>
+                                  </div>
+                                </>
+                              ) : null}
+                            </div>
+
+                            {timeCadence !== 'once' ? (
+                              <div
+                                className="hi0-m3-sched-edit__end-card"
+                                data-section="end-date-card"
+                              >
+                                <div className="hi0-m3-sched-edit__freq-row">
+                                  <span className="hi0-m3-sched-edit__freq-title">
+                                    {t('activitySidebar.editEndDateLabel')}
+                                  </span>
+                                  <DarkCalendarDatePicker
+                                    fieldName="end-date"
+                                    rowLabel={t('activitySidebar.editEndDateLabel')}
+                                    value={editEndDate}
+                                    allowNever
+                                    neverLabel={t('activitySidebar.endDateNever')}
+                                    nowMs={nowMs}
+                                    onSelectDate={setEditEndDate}
+                                  />
+                                </div>
+                              </div>
+                            ) : null}
+                          </div>
+                        )}
                       </div>
                     </div>
+
+                    <footer className="hi0-m3-sched-edit__footer">
+                      <Button
+                        size="md"
+                        variant="ghost"
+                        data-action="cancel-scheduled-edit"
+                        onClick={() => navigateView({ kind: 'scheduled-list' })}
+                      >
+                        {t('activitySidebar.cancelEdit')}
+                      </Button>
+                      <Button
+                        size="md"
+                        variant="primary"
+                        disabled={!canSave}
+                        data-action="save-scheduled-edit"
+                        onClick={() => {
+                          if (isFixedCustom) {
+                            upsertActivityScheduledTask({
+                              id: activeScheduleItem.id,
+                              title: editTitle.trim(),
+                              prompt: editPrompt.trim(),
+                              cadence: 'custom',
+                              scheduleText: activeScheduleItem.scheduleText,
+                              enabled: activeScheduleItem.enabled,
+                            });
+                          } else {
+                            const nextScheduleText = formatStructuredScheduleText({
+                              cadence: timeCadence,
+                              timeOfDay: editTimeOfDay,
+                              minuteOfHour: editMinuteOfHour,
+                              daysOfWeek: editDaysOfWeek,
+                              monthlyDay: editMonthlyDay,
+                              yearlyMonth: editYearlyMonth,
+                              yearlyDay: editYearlyDay,
+                              runDate: editRunDate,
+                              endDate: editEndDate,
+                            });
+                            upsertActivityScheduledTask({
+                              id: activeScheduleItem.id,
+                              title: editTitle.trim(),
+                              prompt: editPrompt.trim(),
+                              cadence: timeCadence,
+                              scheduleText: nextScheduleText,
+                              timeOfDay: editTimeOfDay,
+                              minuteOfHour: editMinuteOfHour,
+                              daysOfWeek: editDaysOfWeek,
+                              dayOfMonth:
+                                timeCadence === 'yearly' ? editYearlyDay : editMonthlyDay,
+                              monthOfYear: editYearlyMonth,
+                              runDate: editRunDate,
+                              endDate: editEndDate,
+                              enabled: activeScheduleItem.enabled,
+                            });
+                          }
+                          navigateView({ kind: 'scheduled-list' });
+                        }}
+                      >
+                        {t('activitySidebar.saveEdit')}
+                      </Button>
+                    </footer>
                   </div>
                 </div>
-
-                <footer className="hi0-m3-sched-edit__footer">
-                  <Button
-                    size="md"
-                    variant="ghost"
-                    data-action="cancel-scheduled-edit"
-                    onClick={() => setView({ kind: 'scheduled-list' })}
-                  >
-                    {t('activitySidebar.cancelEdit')}
-                  </Button>
-                  <Button
-                    size="md"
-                    variant="primary"
-                    disabled={!canSave}
-                    data-action="save-scheduled-edit"
-                    onClick={() => {
-                      upsertActivityScheduledTask({
-                        id: activeScheduleItem.id,
-                        title: editTitle.trim(),
-                        prompt: editPrompt.trim(),
-                        cadence: editCadence,
-                        scheduleText: editScheduleText.trim(),
-                        enabled: activeScheduleItem.enabled,
-                      });
-                      setView({ kind: 'scheduled-list' });
-                    }}
-                  >
-                    {t('activitySidebar.saveEdit')}
-                  </Button>
-                </footer>
-              </div>
-            </>
-          );
-        })()
-      ) : (
-        /* View 1: Root `活动记录` Home (Hero + `即将开始` grouped card + `更早` minimalist 2-line task cards) */
-        <>
-          <header className="hi0-m3-activity-header">
-            <h2 className="hi0-m3-activity-header__title">{t('activitySidebar.title')}</h2>
-            <IconButton
-              ref={closeBtnRef}
-              size="md"
-              variant="ghost"
-              aria-label={t('activitySidebar.closeAria')}
-              data-action="close-activity-sidebar"
-              onClick={() => handleSetOpen(false)}
-            >
-              <X size={18} strokeWidth={1.9} aria-hidden="true" />
-            </IconButton>
-          </header>
-
-          <div className="hi0-m3-activity-body">
-            <div className="hi0-m3-activity-hero">
-              <span className="hi0-m3-activity-hero__emblem" aria-hidden="true">
-                <svg width="38" height="38" viewBox="0 0 38 38" fill="none">
-                  <defs>
-                    <linearGradient id={emblemGradId} x1="4" y1="4" x2="34" y2="34">
-                      <stop offset="0%" stopColor="var(--md-sys-color-primary)" />
-                      <stop offset="55%" stopColor="var(--md-sys-color-secondary)" />
-                      <stop offset="100%" stopColor="var(--md-sys-color-tertiary)" />
-                    </linearGradient>
-                  </defs>
-                  <path
-                    d="M19 2C19.6 11.2 26.8 18.4 36 19C26.8 19.6 19.6 26.8 19 36C18.4 26.8 11.2 19.6 2 19C11.2 18.4 18.4 11.2 19 2Z"
-                    fill={`url(#${emblemGradId})`}
-                  />
-                </svg>
-              </span>
-              <span className="hi0-m3-activity-hero__name">Hi0</span>
-              <span className="hi0-m3-activity-hero__status">
-                {needsYou
-                  ? t('activitySidebar.statusNeedsYou')
-                  : primaryRunningCard
-                    ? t('activitySidebar.statusWorking')
-                    : t('activitySidebar.statusStandby')}
-              </span>
-            </div>
-
-            {needsYou ? (
-              <NeedsYouTray
-                pendingQuestion={pendingQuestion}
-                onAnswerQuestion={
-                  onAnswerQuestion
-                    ? (reqId, answers, action) =>
-                        onAnswerQuestion(
-                          reqId,
-                          answers,
-                          action,
-                          primaryRunningCard?.sessionId ?? null,
-                        )
-                    : undefined
-                }
-                awaitingHuman={isAwaitingHuman}
-                takeoverReason={takeoverReason}
-                onHandback={onHandback ?? (() => undefined)}
-                blockedNotice={activeBlockedNotice}
-                controlLocked={controlLocked}
-                onResolveBlockedNotice={() => {
-                  onDismissBlocked?.();
-                  if (controlLocked) {
-                    (onUnlockHuman ?? onHandback)?.();
-                  } else {
-                    onHandback?.();
-                  }
-                }}
-                onDismissBlocked={onDismissBlocked ?? (() => undefined)}
-              />
-            ) : null}
-
-            {/* Section: `即将开始` (`Upcoming` grouped scheduled tasks summary card) */}
-            {scheduledTasks.length > 0 ? (() => {
-              const lead = enabledSchedules[0] ?? scheduledTasks[0]!;
-              const extraCount = Math.max(0, scheduledTasks.length - 1);
-              const subText =
-                extraCount > 0
-                  ? t('activitySidebar.upcomingMore', { count: extraCount })
-                  : lead.enabled
-                    ? resolveScheduleSummary(lead)
-                    : t('activitySidebar.scheduledPaused');
+              );
+            })()
+          ) : (
+            /* View 1: Transparent Hark Floating Card Stream (Individual Smoked-Dark Cards Over Wallpaper) */
+            (() => {
+              let streamIdx = 0;
+              const needsYouIdx = needsYou ? streamIdx++ : 0;
+              const upcomingIdx = scheduledTasks.length > 0 ? streamIdx++ : 0;
+              const runningStartIdx = streamIdx;
+              const earlierStartIdx = runningStartIdx + runningCards.length;
 
               return (
-                <section className="hi0-m3-activity-section" data-section="upcoming">
-                  <h3 className="hi0-m3-activity-section__label">
-                    {t('activitySidebar.sectionUpcoming')}
-                  </h3>
-                  <ChromeButton
-                    className="hi0-m3-task-card hi0-m3-task-card--outlined"
-                    data-action="open-scheduled-list"
-                    onClick={() => setView({ kind: 'scheduled-list' })}
-                  >
-                    <span className="hi0-m3-task-card__icon" aria-hidden="true">
-                      <Clock size={19} strokeWidth={1.85} />
-                    </span>
-                    <span className="hi0-m3-task-card__copy">
-                      <span className="hi0-m3-task-card__title">{lead.title}</span>
-                      <span className="hi0-m3-task-card__sub">{subText}</span>
-                    </span>
-                    <ChevronRight
-                      size={16}
-                      strokeWidth={1.9}
-                      className="hi0-m3-task-card__chev"
-                      aria-hidden="true"
-                    />
-                  </ChromeButton>
-                </section>
+                <div key="view-home" className="hi0-hark-card-stream">
+                  {needsYou ? (
+                    <div
+                      className="hi0-hark-surface-card hi0-hark-surface-card--padded"
+                      style={{ '--hi0-card-idx': needsYouIdx } as React.CSSProperties}
+                    >
+                      <NeedsYouTray
+                        pendingQuestion={pendingQuestion}
+                        onAnswerQuestion={
+                          onAnswerQuestion
+                            ? (reqId, answers, action) =>
+                                onAnswerQuestion(
+                                  reqId,
+                                  answers,
+                                  action,
+                                  primaryRunningCard?.sessionId ?? null,
+                                )
+                            : undefined
+                        }
+                        awaitingHuman={isAwaitingHuman}
+                        takeoverReason={takeoverReason}
+                        onHandback={onHandback ?? (() => undefined)}
+                        blockedNotice={activeBlockedNotice}
+                        controlLocked={controlLocked}
+                        onResolveBlockedNotice={() => {
+                          onDismissBlocked?.();
+                          if (controlLocked) {
+                            (onUnlockHuman ?? onHandback)?.();
+                          } else {
+                            onHandback?.();
+                          }
+                        }}
+                        onDismissBlocked={onDismissBlocked ?? (() => undefined)}
+                      />
+                    </div>
+                  ) : null}
+
+                  {/* Floating Card: `即将开始` (`Upcoming` scheduled tasks summary) */}
+                  {scheduledTasks.length > 0 ? (() => {
+                    const lead = enabledSchedules[0] ?? scheduledTasks[0]!;
+                    const extraCount = Math.max(0, scheduledTasks.length - 1);
+                    const subText =
+                      extraCount > 0
+                        ? t('activitySidebar.upcomingMore', { count: extraCount })
+                        : lead.enabled
+                          ? resolveScheduleSummary(lead)
+                          : t('activitySidebar.scheduledPaused');
+
+                    return (
+                      <ChromeButton
+                        className="hi0-m3-task-card hi0-m3-task-card--upcoming"
+                        data-section="upcoming"
+                        data-action="open-scheduled-list"
+                        style={{ '--hi0-card-idx': upcomingIdx } as React.CSSProperties}
+                        onClick={() => navigateView({ kind: 'scheduled-list' })}
+                      >
+                        <span className="hi0-m3-task-card__icon" aria-hidden="true">
+                          <Clock size={19} strokeWidth={1.85} />
+                        </span>
+                        <span className="hi0-m3-task-card__copy">
+                          <span className="hi0-m3-task-card__eyebrow">
+                            {t('activitySidebar.sectionUpcoming')}
+                          </span>
+                          <span className="hi0-m3-task-card__title">{lead.title}</span>
+                          <span className="hi0-m3-task-card__sub">{subText}</span>
+                        </span>
+                        <ChevronRight
+                          size={16}
+                          strokeWidth={1.9}
+                          className="hi0-m3-task-card__chev"
+                          aria-hidden="true"
+                        />
+                      </ChromeButton>
+                    );
+                  })() : null}
+
+                  {/* Floating Smoked-Dark Task Cards (Running + Earlier) */}
+                  {runningCards.map((card, idx) =>
+                    renderTaskCardRow(card, runningStartIdx + idx),
+                  )}
+                  {earlierCards.map((card, idx) =>
+                    renderTaskCardRow(card, earlierStartIdx + idx),
+                  )}
+
+                  {cards.length === 0 && scheduledTasks.length === 0 ? (
+                    <div
+                      className="hi0-hark-surface-card hi0-m3-activity-empty"
+                      style={{ '--hi0-card-idx': 0 } as React.CSSProperties}
+                    >
+                      {t('activitySidebar.emptyTitle')}
+                    </div>
+                  ) : null}
+                </div>
               );
-            })() : null}
-
-            {/* Section: `正在进行` (Running tasks, if any) */}
-            {runningCards.length > 0 ? (
-              <section className="hi0-m3-activity-section" data-section="in-progress">
-                <h3 className="hi0-m3-activity-section__label">
-                  {t('activitySidebar.sectionInProgress')}
-                </h3>
-                <div className="hi0-m3-activity-list">
-                  {runningCards.map((card) => renderTaskCardRow(card))}
-                </div>
-              </section>
-            ) : null}
-
-            {/* Section: `更早` (Earlier minimalist 2-line task cards) */}
-            {earlierCards.length > 0 ? (
-              <section className="hi0-m3-activity-section" data-section="earlier">
-                <h3 className="hi0-m3-activity-section__label">
-                  {t('activitySidebar.sectionEarlier')}
-                </h3>
-                <div className="hi0-m3-activity-list">
-                  {earlierCards.map((card) => renderTaskCardRow(card))}
-                </div>
-              </section>
-            ) : null}
-
-            {cards.length === 0 && scheduledTasks.length === 0 ? (
-              <div className="hi0-m3-activity-empty">{t('activitySidebar.emptyTitle')}</div>
-            ) : null}
-          </div>
-        </>
-      )}
+            })()
+          )}
+        </aside>
+      ) : null}
     </InertLayer>
   );
 });

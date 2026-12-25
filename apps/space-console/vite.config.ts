@@ -53,6 +53,13 @@ function resolveManualChunk(id: string, meta: { getModuleInfo: GetModuleInfo }):
       return 'space-stage';
     }
     if (
+      /\/src\/settings\/(SettingsModal|AgentModelsSettingsSection|ConnectorsSettingsSection|DiagnosticsSettingsSection|ResourcesSettingsSection|WallpaperSettingsSection|UninstallSection)\.(ts|tsx)$/.test(
+        normalized,
+      )
+    ) {
+      return 'settings-core';
+    }
+    if (
       /\/src\/managed-agent\/(SpiritOrbDock|useLiveDuplexVoice|ZeroSpiritOrb|LiveVoiceAmbientOverlay|LiveSubtitleOverlay|orb-style|live-subtitle-style)\.(ts|tsx)$/.test(
         normalized,
       )

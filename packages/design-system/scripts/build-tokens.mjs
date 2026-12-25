@@ -353,6 +353,15 @@ ${renderArcBridgeVars(themes.dark, 'dark')}
 [data-hi0-theme="light"] .arc-ui {
 ${renderArcBridgeVars(themes.light, 'light')}
 }
+
+[data-hi0-scope="dark-obsidian"].arc-ui,
+[data-hi0-scope="dark-obsidian"] .arc-ui,
+:root[data-theme="light"] [data-hi0-scope="dark-obsidian"].arc-ui,
+:root[data-theme="light"] [data-hi0-scope="dark-obsidian"] .arc-ui,
+:root[data-theme="light"] [data-hi0-theme="dark"].arc-ui,
+:root[data-theme="light"] [data-hi0-theme="dark"] .arc-ui {
+${renderArcBridgeVars(themes.dark, 'dark')}
+}
 `;
 }
 

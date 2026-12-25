@@ -662,12 +662,8 @@
   gap: 8px;
   padding: 7px 2px 1px;
   margin-top: 2px;
-  background: #090b0f;
-  border-top: 1px solid var(--hi0-border-subtle, rgba(17, 19, 24, 0.06));
-}
-
-:root[data-theme='light'] .hi0-hier__footer {
-  background: #ffffff;
+  background: var(--hi0-card);
+  border-top: 1px solid var(--hi0-border-subtle);
 }
 
 .hi0-hier__footer-meta {

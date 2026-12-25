@@ -3,9 +3,79 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
+import { isScheduledTaskDue, ScheduledTaskStore } from '@hi0/managed-agent';
 import { createHubServer } from '../src/server.js';
 
 describe('/api/managed/schedules REST + SSE & timer_and_reminder integration', () => {
+  it('evaluates due times across all 6 Gemini cadences (`once`, `hourly`, `daily`, `weekly`, `monthly`, `yearly`), enforces `endDate`, and auto-disables `once` after running', () => {
+    const store = new ScheduledTaskStore({ now: () => new Date(2026, 11, 1, 7, 0, 0).getTime() });
+
+    const onceTask = store.upsert({
+      id: 's_once',
+      title: 'One-shot Christmas check',
+      prompt: 'Run once on 2026-12-25 08:30',
+      cadence: 'once',
+      runDate: '2026-12-25',
+      timeOfDay: '08:30',
+      scheduleText: '2026年12月25日 8:30 AM',
+    })!;
+    assert.equal(isScheduledTaskDue(onceTask, new Date(2026, 11, 25, 8, 29, 0).getTime()), false);
+    assert.equal(isScheduledTaskDue(onceTask, new Date(2026, 11, 25, 8, 30, 0).getTime()), true);
+    const ranOnce = store.markRun('s_once', new Date(2026, 11, 25, 8, 30, 5).getTime(), 'sess_once')!;
+    assert.equal(ranOnce.enabled, false, 'One-shot schedule must auto-disable after firing once');
+    assert.equal(isScheduledTaskDue(ranOnce, new Date(2026, 11, 25, 9, 0, 0).getTime()), false);
+
+    const hourlyTask = store.upsert({
+      id: 's_hourly',
+      title: 'Quarter-past check',
+      prompt: 'Run at :15 every hour',
+      cadence: 'hourly',
+      minuteOfHour: 15,
+      endDate: '2026-12-25',
+    })!;
+    assert.equal(isScheduledTaskDue(hourlyTask, new Date(2026, 11, 25, 10, 14, 0).getTime()), false);
+    assert.equal(isScheduledTaskDue(hourlyTask, new Date(2026, 11, 25, 10, 15, 0).getTime()), true);
+    assert.equal(
+      isScheduledTaskDue(hourlyTask, new Date(2026, 11, 26, 10, 15, 0).getTime()),
+      false,
+      'Must skip once local date passes endDate',
+    );
+
+    const weeklyTask = store.upsert({
+      id: 's_weekly',
+      title: 'MWF standup',
+      prompt: 'Run Mon/Wed/Fri 08:30',
+      cadence: 'weekly',
+      daysOfWeek: [1, 3, 5],
+      timeOfDay: '08:30',
+    })!;
+    // 2026-12-24 is Thursday (ISO 4), 2026-12-25 is Friday (ISO 5)
+    assert.equal(isScheduledTaskDue(weeklyTask, new Date(2026, 11, 24, 9, 0, 0).getTime()), false);
+    assert.equal(isScheduledTaskDue(weeklyTask, new Date(2026, 11, 25, 8, 30, 0).getTime()), true);
+
+    const monthlyTask = store.upsert({
+      id: 's_monthly',
+      title: 'Month-end clamped',
+      prompt: 'Run on day 31 (clamps to Feb 28 in non-leap year)',
+      cadence: 'monthly',
+      dayOfMonth: 31,
+      timeOfDay: '08:30',
+    })!;
+    assert.equal(isScheduledTaskDue(monthlyTask, new Date(2027, 1, 28, 8, 30, 0).getTime()), true);
+
+    const yearlyTask = store.upsert({
+      id: 's_yearly',
+      title: 'Annual Dec 25',
+      prompt: 'Run every Dec 25 at 08:30',
+      cadence: 'yearly',
+      monthOfYear: 12,
+      dayOfMonth: 25,
+      timeOfDay: '08:30',
+    })!;
+    assert.equal(isScheduledTaskDue(yearlyTask, new Date(2026, 10, 25, 8, 30, 0).getTime()), false);
+    assert.equal(isScheduledTaskDue(yearlyTask, new Date(2026, 11, 25, 8, 30, 0).getTime()), true);
+  });
+
   it('persists scheduled tasks via REST and agent tool, streams live schedules.updated SSE events, and executes run_now into a titled session', async () => {
     const rootDir = mkdtempSync(join(tmpdir(), 'hi0-hub-schedules-'));
     const workspaceDir = join(rootDir, 'workspace');
@@ -127,7 +197,44 @@ describe('/api/managed/schedules REST + SSE & timer_and_reminder integration', (
         'Expected live SSE schedules.updated event after agent tool execution',
       );
 
-      // 2. Pause & resume via PUT /api/managed/schedules
+      // 2. Update structured Gemini fields (`weekly` + `daysOfWeek` + `timeOfDay` + `endDate`, then clear `endDate: null`) & pause/resume via PUT /api/managed/schedules
+      const updateRes = await fetch(`${baseUrl}/api/managed/schedules`, {
+        method: 'PUT',
+        headers: authHeaders,
+        body: JSON.stringify({
+          id: 'sched_morning_brief',
+          title: '每日晨读：你大概还不知道的事',
+          prompt: '整理今日三条高价值冷门新知。',
+          cadence: 'weekly',
+          daysOfWeek: [1, 3, 5],
+          timeOfDay: '08:30',
+          endDate: '2027-01-25',
+          scheduleText: '每周 周一, 周三, 周五 8:30 AM · 至 2027年1月25日',
+        }),
+      });
+      assert.equal(updateRes.status, 200);
+      const updateBody = (await updateRes.json()) as {
+        task: { cadence: string; daysOfWeek?: number[]; timeOfDay?: string; endDate?: string };
+      };
+      assert.equal(updateBody.task.cadence, 'weekly');
+      assert.deepEqual(updateBody.task.daysOfWeek, [1, 3, 5]);
+      assert.equal(updateBody.task.timeOfDay, '08:30');
+      assert.equal(updateBody.task.endDate, '2027-01-25');
+
+      const clearEndRes = await fetch(`${baseUrl}/api/managed/schedules`, {
+        method: 'PUT',
+        headers: authHeaders,
+        body: JSON.stringify({
+          id: 'sched_morning_brief',
+          title: '每日晨读：你大概还不知道的事',
+          prompt: '整理今日三条高价值冷门新知。',
+          endDate: null,
+        }),
+      });
+      assert.equal(clearEndRes.status, 200);
+      const clearEndBody = (await clearEndRes.json()) as { task: { endDate?: string } };
+      assert.equal(clearEndBody.task.endDate, undefined);
+
       const pauseRes = await fetch(`${baseUrl}/api/managed/schedules`, {
         method: 'PUT',
         headers: authHeaders,

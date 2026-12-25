@@ -570,7 +570,7 @@ test('SpiritOrbDock wraps unrevealed satellite triggers in InertLayer and reveal
     /<div class="hi0-spirit-orb-satellites" inert="" aria-hidden="true">/,
   );
   assert.match(unrevealedOrbHtml, /class="hi0-spirit-orb-kbd-trigger"/);
-  assert.match(unrevealedOrbHtml, /class="hi0-spirit-orb-settings-trigger"/);
+  assert.doesNotMatch(unrevealedOrbHtml, /class="hi0-spirit-orb-settings-trigger"/);
 
   const restingConfiguredHtml = renderToStaticMarkup(
     React.createElement(SpiritOrbDock, {
@@ -588,10 +588,10 @@ test('SpiritOrbDock wraps unrevealed satellite triggers in InertLayer and reveal
       onOpenSystemSettings: () => undefined,
     }),
   );
-  assert.doesNotMatch(
+  assert.match(
     restingConfiguredHtml,
-    /class="hi0-spirit-orb-satellites"[^>]*\binert\b/,
-    'Resting configured satellites remain keyboard-accessible when visible at rest',
+    /<div class="hi0-spirit-orb-satellites" inert="" aria-hidden="true">/,
+    'Hover-only satellites stay inert while hidden at rest until orb hover or focus reveals them',
   );
 
   const stageCss = readFileSync(
@@ -599,7 +599,5 @@ test('SpiritOrbDock wraps unrevealed satellite triggers in InertLayer and reveal
     'utf8',
   );
   assert.match(stageCss, /\.hi0-spirit-orb-cluster:focus-within\s+\.hi0-spirit-orb-kbd-trigger/);
-  assert.match(stageCss, /\.hi0-spirit-orb-cluster:focus-within\s+\.hi0-spirit-orb-settings-trigger/);
   assert.match(stageCss, /\.hi0-spirit-orb-kbd-trigger:focus-visible/);
-  assert.match(stageCss, /\.hi0-spirit-orb-settings-trigger:focus-visible/);
 });

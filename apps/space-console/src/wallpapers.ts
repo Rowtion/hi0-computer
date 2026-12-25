@@ -1227,12 +1227,6 @@ export async function ensureScenicWallpaperLoaded(): Promise<void> {
   await rollRandom(true);
 }
 
-export function keepCurrentPhoto(): void {
-  const photo = state.shown?.photo;
-  if (!photo) return;
-  void selectWallpaper({ kind: 'photo', photo });
-}
-
 export async function loadMorePhotos(): Promise<void> {
   if (state.moreBusy) return;
   if (!isNavigatorOnline()) {

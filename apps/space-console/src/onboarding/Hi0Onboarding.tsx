@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useReducedMotion } from 'motion/react';
 import {
   ArrowLeft,
@@ -104,129 +104,11 @@ export interface Hi0OnboardingProps {
   onCancelVoiceBootstrapPrep?: () => void;
   onStartVoiceBootstrap?: (opts: { runtimeReady: boolean; silent?: boolean }) => void;
   onStartVoiceSession?: () => void;
+  onHeroOrbSlotChange?: (slot: { centerX: number; centerY: number } | null) => void;
   onClose?: () => void;
 }
 
-const WAVE_VS_SRC = `
-  attribute vec2 a_pos;
-  void main() {
-    gl_Position = vec4(a_pos, 0.0, 1.0);
-  }
-`;
-
-const WAVE_FS_SRC = `
-  precision highp float;
-  uniform vec2 u_res;
-  uniform float u_time;
-  uniform float u_prog;
-  uniform float u_lag;
-  uniform float u_vel;
-  uniform float u_energy;
-  uniform float u_dark;
-
-  float hash12(vec2 p) {
-    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
-    p3 += dot(p3, p3.yzx + 33.33);
-    return fract((p3.x + p3.y) * p3.z);
-  }
-
-  float waveFront(float y, float t, float prog, float amp, float vel) {
-    float yc = y - 0.5;
-    float bow = cos(yc * 3.14159) * 0.028 * amp;
-    float slosh = yc * (sin(t * 0.85) * 0.068 + vel * 0.45) * amp;
-    float sWave = sin(y * 3.35 - t * 1.15) * 0.032 * amp;
-    float harmonic = cos(y * 5.2 + t * 0.72) * 0.008 * amp;
-    return prog + bow + slosh + sWave + harmonic;
-  }
-
-  void main() {
-    vec2 uv = gl_FragCoord.xy / u_res;
-    float x = uv.x;
-    float y = uv.y;
-    float px = 1.4 / max(u_res.x, 1.0);
-
-    float edgeDamp = smoothstep(0.0, 0.08, u_prog) * (1.0 - smoothstep(0.98, 1.08, u_prog));
-    float amp = u_energy * (0.28 + 0.72 * edgeDamp);
-
-    float front = waveFront(y, u_time, u_prog, amp, u_vel);
-    float d = front - x;
-    float inside = smoothstep(-px, px, d);
-
-    vec3 bgCol = u_dark > 0.5
-      ? vec3(0.063, 0.071, 0.094)
-      : vec3(0.972, 0.980, 0.992);
-
-    if (inside <= 0.001) {
-      float n0 = (hash12(gl_FragCoord.xy) - 0.5) * 0.008;
-      gl_FragColor = vec4(bgCol + n0, 1.0);
-      return;
-    }
-
-    float dist = max(d, 0.0);
-    float yc = y - 0.5;
-
-    float echo1 = u_lag - 0.055
-      - yc * (0.095 + sin(u_time * 0.72 + 0.8) * 0.045) * amp
-      + sin(y * 3.8 + u_time * 0.95 + 1.1) * 0.036 * amp;
-    float f1Dist = abs(x - echo1);
-    float silk1 = exp(-f1Dist * 19.0) * (1.0 - smoothstep(0.02, 0.38, dist)) * (0.58 + 0.42 * sin(y * 3.14159));
-
-    float echo2 = u_lag - 0.125
-      + yc * (0.115 + cos(u_time * 0.63 + 2.1) * 0.04) * amp
-      + cos(y * 3.1 - u_time * 0.82 + 2.4) * 0.042 * amp;
-    float f2Dist = abs(x - echo2);
-    float silk2 = exp(-f2Dist * 14.0) * (1.0 - smoothstep(0.03, 0.50, dist)) * (0.45 + 0.55 * cos(yc * 2.6));
-
-    float causticPhase = (dist * 11.0 - y * 2.4) - u_time * 0.85 + sin(y * 4.2 + u_time * 0.6) * 0.65;
-    float caustic = pow(0.5 + 0.5 * sin(causticPhase), 3.0) * exp(-dist * 4.8) * 0.16;
-    float rimSpot = 0.74 + 0.34 * sin(y * 3.14159 + sin(u_time * 0.65) * 0.45);
-
-    vec3 fillCol;
-    if (u_dark > 0.5) {
-      vec3 abyss    = vec3(0.012, 0.024, 0.068);
-      vec3 deepBlue = vec3(0.035, 0.115, 0.390);
-      vec3 cobalt   = vec3(0.115, 0.325, 0.940);
-      vec3 electric = vec3(0.320, 0.620, 1.000);
-      vec3 iceRim   = vec3(0.840, 0.960, 1.000);
-
-      float bodyGlow = exp(-dist * 3.2);
-      float coreGlow = exp(-dist * 9.5);
-      float rimGlow  = exp(-dist * 26.0) * rimSpot;
-      float hotCrest = exp(-dist * 88.0) * (0.82 + 0.28 * rimSpot);
-      float leftFade = smoothstep(-0.05, 0.25, x);
-
-      fillCol = mix(vec3(0.010, 0.018, 0.048), abyss, leftFade);
-      fillCol += deepBlue * bodyGlow * 0.85;
-      fillCol += cobalt   * (coreGlow * 0.82 + silk1 * 0.48 + silk2 * 0.30 + caustic);
-      fillCol += electric * (rimGlow * 0.76 + silk1 * 0.22);
-      fillCol += iceRim   * hotCrest * 0.82;
-    } else {
-      vec3 waterFar  = vec3(0.895, 0.942, 0.998);
-      vec3 waterMid  = vec3(0.680, 0.835, 1.000);
-      vec3 azure     = vec3(0.280, 0.585, 0.990);
-      vec3 royalBlue = vec3(0.090, 0.365, 0.945);
-      vec3 specular  = vec3(0.880, 0.960, 1.000);
-
-      float bodyGlow = exp(-dist * 3.0);
-      float coreGlow = exp(-dist * 8.5);
-      float rimBand  = exp(-dist * 24.0) * rimSpot;
-      float hotCrest = exp(-dist * 75.0);
-      float edgeLine = exp(-dist * 140.0);
-
-      fillCol = mix(vec3(0.935, 0.962, 0.998), waterFar, smoothstep(-0.05, 0.25, x));
-      fillCol = mix(fillCol, waterMid,  clamp(bodyGlow * 0.78 + silk2 * 0.58, 0.0, 1.0));
-      fillCol = mix(fillCol, azure,     clamp(coreGlow * 0.72 + silk1 * 0.68 + caustic * 0.85, 0.0, 1.0));
-      fillCol = mix(fillCol, royalBlue, clamp(rimBand  * 0.76 + silk1 * 0.26, 0.0, 1.0));
-      fillCol = mix(fillCol, specular,  clamp(hotCrest * 0.62, 0.0, 1.0));
-      fillCol = mix(fillCol, vec3(0.08, 0.34, 0.92), clamp(edgeLine * 0.85, 0.0, 1.0));
-    }
-
-    vec3 col = mix(bgCol, fillCol, inside);
-    float grain = (hash12(gl_FragCoord.xy + fract(u_time * 17.0) * 64.0) - 0.5) * (u_dark > 0.5 ? 0.018 : 0.010);
-    col = clamp(col + grain, 0.0, 1.0);
-    gl_FragColor = vec4(col, 1.0);
-  }
-`;
+const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
 
 function formatDisplayPath(raw: string): string {
   if (!raw) return '~/Hi0-Computer';
@@ -333,26 +215,6 @@ export function computeDefaultSelectedClientIds(
     .map((c) => c.id);
 }
 
-export function resolveDownloadPercent(
-  snap: Pick<
-    RuntimeBootstrapSnapshot,
-    'phase' | 'ready' | 'downloadedBytes' | 'totalBytes' | 'percent'
-  > | null,
-  confirmed: boolean,
-): number | null {
-  if (!confirmed || !snap || snap.ready || snap.phase !== 'downloading') {
-    return null;
-  }
-  const hasRealBytes =
-    (Number.isFinite(snap.totalBytes) && snap.totalBytes > 0) ||
-    (Number.isFinite(snap.downloadedBytes) && snap.downloadedBytes > 0) ||
-    (Number.isFinite(snap.percent) && snap.percent > 0);
-  if (!hasRealBytes) {
-    return null;
-  }
-  return Math.max(0, Math.min(100, Math.round(snap.percent)));
-}
-
 export interface OnboardingEngineState {
   runtimeEngine: 'apple-container' | 'wsl2' | 'docker' | 'podman' | null;
   isAppleEngine: boolean;
@@ -418,50 +280,6 @@ export function shouldShowEngineRecheckAction(
   );
 }
 
-function resolveWaveStepRatio(snap: RuntimeBootstrapSnapshot | null, confirmed: boolean): number {
-  if (!confirmed) return 0;
-  if (!snap) return 0.04;
-  if (snap.ready || snap.phase === 'ready') return 1;
-  switch (snap.phase) {
-    case 'idle':
-    case 'checking':
-      return 0.06;
-    case 'need_container_cli':
-      return 0.12;
-    case 'starting_engine':
-      return 0.14;
-    case 'downloading': {
-      const p = resolveDownloadPercent(snap, confirmed) ?? 0;
-      return (14 + p * 0.7) / 100;
-    }
-    case 'verifying':
-      return 0.88;
-    case 'importing':
-      return 0.93;
-    case 'starting_vm':
-      return 0.97;
-    case 'error': {
-      switch (snap.errorCode) {
-        case 'VM_START_FAILED':
-          return 0.97;
-        case 'IMPORT_FAILED':
-          return 0.93;
-        case 'CHECKSUM_MISMATCH':
-          return 0.88;
-        case 'DOWNLOAD_FAILED':
-        case 'MANIFEST_FETCH_FAILED': {
-          const p = Math.max(0, Math.min(100, snap.percent || 0));
-          return Math.max(14, Math.min(84, Math.round(14 + p * 0.7))) / 100;
-        }
-        default:
-          return 0.12;
-      }
-    }
-    default:
-      return 0.08;
-  }
-}
-
 function GoogleAuthMark() {
   return (
     <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
@@ -491,228 +309,6 @@ function GithubAuthMark() {
       <path d="M12 .5A11.5 11.5 0 0 0 .5 12.3c0 5.23 3.3 9.66 7.88 11.23.58.11.79-.26.79-.57v-2.18c-3.2.71-3.88-1.42-3.88-1.42-.52-1.37-1.28-1.73-1.28-1.73-1.05-.73.08-.72.08-.72 1.16.08 1.77 1.22 1.77 1.22 1.03 1.81 2.7 1.29 3.36.98.1-.77.4-1.29.73-1.58-2.55-.3-5.24-1.31-5.24-5.84 0-1.29.45-2.35 1.19-3.18-.12-.3-.52-1.51.11-3.14 0 0 .97-.32 3.18 1.21a10.76 10.76 0 0 1 5.8 0c2.2-1.53 3.17-1.21 3.17-1.21.63 1.63.24 2.84.12 3.14.74.83 1.18 1.89 1.18 3.18 0 4.54-2.69 5.54-5.25 5.83.41.37.78 1.09.78 2.21v3.27c0 .31.21.69.8.57A11.51 11.51 0 0 0 23.5 12.3 11.5 11.5 0 0 0 12 .5Z" />
     </svg>
   );
-}
-
-function WaveBackgroundCanvas({
-  targetProgress,
-  energyMode,
-  isDark,
-  reducedMotion,
-}: {
-  targetProgress: number;
-  energyMode: 'running' | 'paused' | 'done';
-  isDark: boolean;
-  reducedMotion: boolean;
-}) {
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const [glFailed, setGlFailed] = useState(false);
-
-  const propsRef = useRef({ targetProgress, energyMode, isDark, reducedMotion });
-  propsRef.current = { targetProgress, energyMode, isDark, reducedMotion };
-  const drawStaticRef = useRef<(() => void) | null>(null);
-
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const gl = canvas.getContext('webgl', {
-      alpha: false,
-      antialias: false,
-      powerPreference: 'high-performance',
-    });
-    if (!gl) {
-      setGlFailed(true);
-      return;
-    }
-
-    const compileShader = (type: number, src: string) => {
-      const shader = gl.createShader(type);
-      if (!shader) return null;
-      gl.shaderSource(shader, src);
-      gl.compileShader(shader);
-      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
-        gl.deleteShader(shader);
-        return null;
-      }
-      return shader;
-    };
-
-    const vs = compileShader(gl.VERTEX_SHADER, WAVE_VS_SRC);
-    const fs = compileShader(gl.FRAGMENT_SHADER, WAVE_FS_SRC);
-    if (!vs || !fs) {
-      if (vs) gl.deleteShader(vs);
-      if (fs) gl.deleteShader(fs);
-      setGlFailed(true);
-      return;
-    }
-
-    const program = gl.createProgram();
-    if (!program) {
-      gl.deleteShader(vs);
-      gl.deleteShader(fs);
-      setGlFailed(true);
-      return;
-    }
-    gl.attachShader(program, vs);
-    gl.attachShader(program, fs);
-    gl.linkProgram(program);
-    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-      gl.deleteProgram(program);
-      gl.deleteShader(vs);
-      gl.deleteShader(fs);
-      setGlFailed(true);
-      return;
-    }
-
-    gl.useProgram(program);
-    const buffer = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
-    const posLoc = gl.getAttribLocation(program, 'a_pos');
-    gl.enableVertexAttribArray(posLoc);
-    gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, 0, 0);
-
-    const loc = {
-      res: gl.getUniformLocation(program, 'u_res'),
-      time: gl.getUniformLocation(program, 'u_time'),
-      prog: gl.getUniformLocation(program, 'u_prog'),
-      lag: gl.getUniformLocation(program, 'u_lag'),
-      vel: gl.getUniformLocation(program, 'u_vel'),
-      energy: gl.getUniformLocation(program, 'u_energy'),
-      dark: gl.getUniformLocation(program, 'u_dark'),
-    };
-
-    const state = {
-      display: propsRef.current.targetProgress,
-      lag: Math.max(0, propsRef.current.targetProgress - 0.03),
-      vel: 0,
-      energy: 1,
-      t: 1.6,
-      lastTs: 0,
-    };
-
-    const paintFrame = (
-      timeVal: number,
-      progVal: number,
-      lagVal: number,
-      velVal: number,
-      energyVal: number,
-      darkVal: boolean,
-    ) => {
-      const parent = canvas.parentElement;
-      const rect = parent?.getBoundingClientRect();
-      if (!rect || rect.width <= 1 || rect.height <= 1) return;
-      const dpr = Math.min(2, window.devicePixelRatio || 1);
-      const tw = Math.round(rect.width * dpr);
-      const th = Math.round(rect.height * dpr);
-      if (canvas.width !== tw || canvas.height !== th) {
-        canvas.width = tw;
-        canvas.height = th;
-        gl.viewport(0, 0, tw, th);
-      }
-      gl.uniform2f(loc.res, tw, th);
-      gl.uniform1f(loc.time, timeVal);
-      gl.uniform1f(loc.prog, progVal);
-      gl.uniform1f(loc.lag, lagVal);
-      gl.uniform1f(loc.vel, velVal);
-      gl.uniform1f(loc.energy, energyVal);
-      gl.uniform1f(loc.dark, darkVal ? 1.0 : 0.0);
-      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-    };
-
-    drawStaticRef.current = () => {
-      const { targetProgress: tgt, isDark: dark } = propsRef.current;
-      const clamped = Math.max(0, Math.min(1.07, tgt));
-      const lag = clamped > 0 ? Math.max(0, clamped - 0.03) : 0;
-      paintFrame(1.6, clamped, lag, 0, 0.72, dark);
-    };
-
-    let rafId = 0;
-    const stopLoop = () => {
-      if (rafId) {
-        window.cancelAnimationFrame(rafId);
-        rafId = 0;
-      }
-    };
-
-    const render = (ts: number) => {
-      if (propsRef.current.reducedMotion) {
-        stopLoop();
-        drawStaticRef.current?.();
-        return;
-      }
-      const dt = state.lastTs ? Math.min(0.05, (ts - state.lastTs) / 1000) : 0.016;
-      state.lastTs = ts;
-      state.t += dt;
-
-      const { targetProgress: tgt, energyMode: mode, isDark: dark } = propsRef.current;
-      const prevDisplay = state.display;
-      const rate = 1 - Math.exp(-dt * 4.2);
-      const lagRate = 1 - Math.exp(-dt * 2.2);
-      state.display += (tgt - state.display) * rate;
-      state.lag += (state.display - state.lag) * lagRate;
-
-      const instVel = dt > 0 ? (state.display - prevDisplay) / dt : 0;
-      state.vel += (instVel - state.vel) * (1 - Math.exp(-dt * 6.0));
-
-      const targetEnergy = mode === 'done' ? 0.25 : mode === 'paused' ? 0.55 : 1.0;
-      state.energy += (targetEnergy - state.energy) * (1 - Math.exp(-dt * 2.5));
-
-      paintFrame(
-        state.t,
-        state.display,
-        state.lag,
-        Math.max(-0.35, Math.min(0.35, state.vel)),
-        state.energy,
-        dark,
-      );
-      rafId = window.requestAnimationFrame(render);
-    };
-
-    let ro: ResizeObserver | null = null;
-    if (typeof ResizeObserver !== 'undefined' && canvas.parentElement) {
-      ro = new ResizeObserver(() => {
-        if (propsRef.current.reducedMotion) {
-          drawStaticRef.current?.();
-        }
-      });
-      ro.observe(canvas.parentElement);
-    }
-
-    if (propsRef.current.reducedMotion) {
-      drawStaticRef.current();
-    } else {
-      rafId = window.requestAnimationFrame(render);
-    }
-
-    return () => {
-      stopLoop();
-      drawStaticRef.current = null;
-      ro?.disconnect();
-      gl.deleteBuffer(buffer);
-      gl.deleteProgram(program);
-      gl.deleteShader(vs);
-      gl.deleteShader(fs);
-    };
-  }, [reducedMotion]);
-
-  useEffect(() => {
-    if (reducedMotion) {
-      drawStaticRef.current?.();
-    }
-  }, [targetProgress, energyMode, isDark, reducedMotion]);
-
-  if (glFailed) {
-    const clamped = Math.max(0, Math.min(1, targetProgress));
-    return (
-      <div
-        className="hi0-os-ob__reduced-bar"
-        style={{ transform: `scaleX(${clamped})` }}
-        aria-hidden="true"
-      />
-    );
-  }
-
-  return <canvas ref={canvasRef} className="hi0-os-ob__wave-canvas" aria-hidden="true" />;
 }
 
 function SpinnerIcon() {
@@ -747,24 +343,11 @@ export function Hi0Onboarding({
   onCancelVoiceBootstrapPrep,
   onStartVoiceBootstrap,
   onStartVoiceSession,
+  onHeroOrbSlotChange,
   onClose,
 }: Hi0OnboardingProps) {
   const { t, locale, setLocale } = useI18n();
   const reducedMotion = useReducedMotion() ?? false;
-
-  const [isDark, setIsDark] = useState<boolean>(() => {
-    if (typeof document === 'undefined') return true;
-    return document.documentElement.dataset.theme === 'dark';
-  });
-
-  useEffect(() => {
-    if (typeof document === 'undefined') return;
-    const sync = () => setIsDark(document.documentElement.dataset.theme === 'dark');
-    sync();
-    const obs = new MutationObserver(sync);
-    obs.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
-    return () => obs.disconnect();
-  }, []);
 
   const [langPortalContainer, setLangPortalContainer] = useState<HTMLDivElement | null>(null);
   const [langMenuOpen, setLangMenuOpen] = useState(false);
@@ -992,13 +575,20 @@ export function Hi0Onboarding({
     let cancelled = false;
     void (async () => {
       try {
-        const [bootData, statusData] = (await Promise.all([
-          hubFetch('/api/system/bootstrap').then((r) => (r.ok ? r.json() : null)),
+        const [bootRes, statusData] = (await Promise.all([
+          hubFetch('/api/system/bootstrap').catch(() => null),
           hubFetch('/api/status').then((r) => (r.ok ? r.json() : null)),
         ])) as [
-          { ok?: boolean; bootstrap?: RuntimeBootstrapSnapshot } | null,
+          Response | null,
           { ok?: boolean; vm?: { waylandReady?: boolean; vmRunning?: boolean } } | null,
         ];
+        const bootUnsupported = bootRes?.status === 501;
+        const bootData = bootRes?.ok
+          ? ((await bootRes.json().catch(() => null)) as {
+              ok?: boolean;
+              bootstrap?: RuntimeBootstrapSnapshot;
+            } | null)
+          : null;
         if (cancelled) return;
         const vmAlreadyLive = Boolean(
           statusData?.ok && (statusData.vm?.waylandReady || statusData.vm?.vmRunning),
@@ -1019,7 +609,7 @@ export function Hi0Onboarding({
             }
             setConfirmed(true);
           }
-        } else if (vmAlreadyLive) {
+        } else if (vmAlreadyLive || bootUnsupported) {
           setBootstrap({
             phase: 'ready',
             ready: true,
@@ -1325,6 +915,19 @@ export function Hi0Onboarding({
         }
         return result;
       }
+      if (/Bootstrap manager not configured/i.test(result.error)) {
+        const syntheticReady: RuntimeBootstrapSnapshot = {
+          phase: 'ready',
+          ready: true,
+          downloadedBytes: 0,
+          totalBytes: 0,
+          percent: 100,
+          speedBps: 0,
+          error: null,
+        };
+        setBootstrap(syntheticReady);
+        return { ok: true, bootstrap: syntheticReady };
+      }
       if (options?.recordStartError !== false) {
         setBootstrapStartError(result.error);
       }
@@ -1430,125 +1033,27 @@ export function Hi0Onboarding({
     }
   }, [isAppleEngine, isWslEngine, t, triggerBootstrapStart, wsl.startInstall]);
 
-  const downloadPct = useMemo(
-    () => resolveDownloadPercent(bootstrap, confirmed),
-    [bootstrap, confirmed],
-  );
-  const waveRatio = useMemo(() => resolveWaveStepRatio(bootstrap, confirmed), [bootstrap, confirmed]);
-  const waveTarget = isReady ? 1.07 : confirmed ? Math.max(0.04, waveRatio) : 0;
-
-  const phase = bootstrap?.phase ?? 'idle';
-  const errCode = phase === 'error' ? (bootstrap?.errorCode ?? null) : null;
-  const errRowIndex: 0 | 1 | 2 | 3 | null =
-    phase !== 'error'
-      ? null
-      : errCode === 'VM_START_FAILED' || bootstrap?.imagePresent === true
-        ? 3
-        : errCode === 'CHECKSUM_MISMATCH' || errCode === 'IMPORT_FAILED'
-          ? 2
-          : errCode === 'MANIFEST_FETCH_FAILED' || errCode === 'DOWNLOAD_FAILED'
-            ? 1
-            : 0;
-
   const needsEngineRecovery =
     isNeedEngine || (!reconfigureMode && Boolean(bootstrap?.needsReboot || wsl.needsReboot));
-
-  const row0State: 'active' | 'warn' | 'error' | 'done' =
-    isReady ||
-    phase === 'downloading' ||
-    phase === 'verifying' ||
-    phase === 'importing' ||
-    phase === 'starting_vm' ||
-    (errRowIndex !== null && errRowIndex > 0)
-      ? 'done'
-      : phase === 'need_container_cli' || Boolean(bootstrap?.needsReboot || wsl.needsReboot)
-        ? 'warn'
-        : errRowIndex === 0
-          ? 'error'
-          : 'active';
-
-  const row1Visible = confirmed && row0State === 'done';
-  const row1State: 'active' | 'error' | 'done' =
-    isReady ||
-    phase === 'verifying' ||
-    phase === 'importing' ||
-    phase === 'starting_vm' ||
-    (errRowIndex !== null && errRowIndex > 1)
-      ? 'done'
-      : errRowIndex === 1
-        ? 'error'
-        : 'active';
-
-  const row2Visible = confirmed && row1Visible && row1State === 'done';
-  const row2State: 'active' | 'error' | 'done' =
-    isReady || phase === 'starting_vm' || (errRowIndex !== null && errRowIndex > 2)
-      ? 'done'
-      : errRowIndex === 2
-        ? 'error'
-        : 'active';
-
-  const row3Visible = confirmed && row2Visible && row2State === 'done';
-  const row3State: 'active' | 'error' | 'done' = isReady
-    ? 'done'
-    : errRowIndex === 3
-      ? 'error'
-      : 'active';
 
   const wslInstaller = wsl.installer;
   const activeEngineSnap = isWslEngine ? wslInstaller : isAppleEngine ? appleInstaller : null;
   const activeEngineSpeed = formatSpeed(activeEngineSnap?.speedBps ?? 0);
-  const row0Sub =
-    row0State === 'warn'
-      ? isWslEngine
-        ? formatWslRowSub({
-            phase: wsl.phase,
-            percent: wsl.percent,
-            speedLabel: activeEngineSpeed,
-          })
-        : appleInstaller?.phase === 'downloading'
-          ? activeEngineSpeed
-            ? `${Math.round(appleInstaller.percent)}% · ${activeEngineSpeed}`
-            : `${Math.round(appleInstaller.percent)}%`
-          : appleInstaller?.phase === 'verifying'
-            ? t('onboarding.os.subVerifying')
-            : t('onboarding.os.subNeedInstall')
-      : row0State === 'active'
-        ? t('onboarding.os.subChecking')
-        : '';
-
-  const downloadSpeed = formatSpeed(bootstrap?.speedBps ?? 0);
-  const row1Sub =
-    row1State === 'active'
-      ? downloadPct !== null
-        ? downloadSpeed
-          ? `${downloadPct}% · ${downloadSpeed}`
-          : `${downloadPct}%`
-        : downloadSpeed
-      : '';
-
-  const phaseHeaderLabel =
-    phase === 'need_container_cli'
-      ? t('onboarding.os.subNeedInstall')
-      : phase === 'checking' || phase === 'starting_engine'
-        ? t('onboarding.os.subChecking')
-        : phase === 'downloading'
-          ? t('onboarding.os.taskDownload')
-          : phase === 'verifying'
-            ? t('onboarding.os.subVerifying')
-            : phase === 'importing'
-              ? t('onboarding.os.subImporting')
-              : phase === 'starting_vm'
-                ? t('onboarding.os.subBooting')
-                : '';
-
-  const row2Sub =
-    row2State === 'active'
-      ? phase === 'importing'
-        ? t('onboarding.os.subImporting')
-        : t('onboarding.os.subVerifying')
-      : '';
-
-  const row3Sub = row3State === 'active' ? t('onboarding.os.subBooting') : '';
+  const engineRecoverySub = needsEngineRecovery
+    ? isWslEngine
+      ? formatWslRowSub({
+          phase: wsl.phase,
+          percent: wsl.percent,
+          speedLabel: activeEngineSpeed,
+        })
+      : appleInstaller?.phase === 'downloading'
+        ? activeEngineSpeed
+          ? `${Math.round(appleInstaller.percent)}% · ${activeEngineSpeed}`
+          : `${Math.round(appleInstaller.percent)}%`
+        : appleInstaller?.phase === 'verifying'
+          ? t('onboarding.os.subVerifying')
+          : t('onboarding.os.subNeedInstall')
+    : '';
 
   const currentLocaleObj = SUPPORTED_LOCALES.find((l) => l.id === locale) ?? SUPPORTED_LOCALES[0]!;
 
@@ -1576,14 +1081,50 @@ export function Hi0Onboarding({
     bootstrap?.phase !== 'error' &&
     (setupStep === 'login' || setupStep === 'gemini-guide');
 
+  const showAct0HeroOrb =
+    open && !exiting && !wakingToAbyss && showAct0KeyGate && setupStep === 'login';
+  const [heroOrbSlotEl, setHeroOrbSlotEl] = useState<HTMLDivElement | null>(null);
+
+  useIsomorphicLayoutEffect(() => {
+    if (!onHeroOrbSlotChange) return;
+    if (!showAct0HeroOrb || !heroOrbSlotEl) {
+      onHeroOrbSlotChange(null);
+      return;
+    }
+    const sync = () => {
+      const rect = heroOrbSlotEl.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      onHeroOrbSlotChange({
+        centerX: Math.round(rect.left + rect.width / 2),
+        centerY: Math.round(rect.top + rect.height / 2),
+      });
+    };
+    sync();
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(sync) : null;
+    if (ro) {
+      ro.observe(heroOrbSlotEl);
+      if (heroOrbSlotEl.parentElement) ro.observe(heroOrbSlotEl.parentElement);
+    }
+    const scroller = heroOrbSlotEl.closest('.hi0-os-ob');
+    scroller?.addEventListener('scroll', sync, { passive: true });
+    window.addEventListener('resize', sync, { passive: true });
+    return () => {
+      ro?.disconnect();
+      scroller?.removeEventListener('scroll', sync);
+      window.removeEventListener('resize', sync);
+      onHeroOrbSlotChange(null);
+    };
+  }, [heroOrbSlotEl, onHeroOrbSlotChange, showAct0HeroOrb]);
+
   const headingText = showAct0KeyGate
     ? setupStep === 'gemini-guide'
       ? t('onboarding.os.geminiGuideTitle')
       : t('onboarding.os.geminiKeyGateTitle')
-    : !confirmed && !reconfigureMode
-      ? t('onboarding.os.hIdle')
-      : isReady
-        ? setupStep === 'login'
+    : !reconfigureMode && needsEngineRecovery
+      ? t('onboarding.os.hNeedEngine')
+      : !reconfigureMode && isError
+        ? t('onboarding.os.hError')
+        : setupStep === 'login'
           ? t('onboarding.os.loginTitle')
           : setupStep === 'choose'
             ? t('onboarding.os.chooseTitle')
@@ -1595,21 +1136,17 @@ export function Hi0Onboarding({
                   ? t('onboarding.os.brainTitle')
                   : setupStep === 'byok-models'
                     ? t('onboarding.os.modelSysTitle')
-                    : t('onboarding.os.voiceStepTitle')
-        : needsEngineRecovery
-          ? t('onboarding.os.hNeedEngine')
-          : isError
-            ? t('onboarding.os.hError')
-            : t('onboarding.os.hRun');
+                    : t('onboarding.os.voiceStepTitle');
 
   const subtitleText = showAct0KeyGate
     ? setupStep === 'gemini-guide'
       ? t('onboarding.os.geminiGuideSubtitle')
       : t('onboarding.os.geminiKeyGateSubtitle')
-    : !confirmed && !reconfigureMode
-      ? t('onboarding.os.sIdle')
-      : isReady
-        ? setupStep === 'login'
+    : !reconfigureMode && needsEngineRecovery
+      ? t('onboarding.os.sNeedEngine')
+      : !reconfigureMode && isError
+        ? t('onboarding.os.sError')
+        : setupStep === 'login'
           ? t('onboarding.os.loginSubtitle')
           : setupStep === 'choose'
             ? t('onboarding.os.chooseSubtitle')
@@ -1621,12 +1158,7 @@ export function Hi0Onboarding({
                   ? t('onboarding.os.brainSubtitle')
                   : setupStep === 'byok-models'
                     ? t('onboarding.os.modelSysSubtitle')
-                    : t('onboarding.os.voiceStepSubtitle')
-        : needsEngineRecovery
-          ? t('onboarding.os.sNeedEngine')
-          : isError
-            ? t('onboarding.os.sError')
-            : t('onboarding.os.sRun');
+                    : t('onboarding.os.voiceStepSubtitle');
 
   const appleBtnText =
     appleInstaller?.phase === 'downloading'
@@ -2185,18 +1717,23 @@ export function Hi0Onboarding({
               ? 'onboarding.os.voiceVaultBadgeWin'
               : 'onboarding.os.voiceVaultBadgeEncrypted';
 
-  const primaryCtaLabel = isReady
-    ? setupStep === 'byo-agent-handoff'
-      ? t('onboarding.os.handoffContinueDesktop')
-      : connectingClients
-        ? t('onboarding.os.ctaConnecting')
-        : pendingSelectedClients.length > 0
-          ? t('onboarding.os.ctaConnectEnter')
-          : reconfigureMode
-            ? t('onboarding.os.ctaFinishDone')
-            : t('onboarding.os.ctaEnter')
-    : isError
-      ? t('onboarding.os.ctaRetry')
+  const showWizardCta =
+    !needsEngineRecovery &&
+    !isError &&
+    (setupStep === 'byo-agent' || setupStep === 'byo-agent-handoff');
+
+  const primaryCtaLabel = isError
+    ? t('onboarding.os.ctaRetry')
+    : isReady || showWizardCta
+      ? setupStep === 'byo-agent-handoff'
+        ? t('onboarding.os.handoffContinueDesktop')
+        : connectingClients
+          ? t('onboarding.os.ctaConnecting')
+          : pendingSelectedClients.length > 0
+            ? t('onboarding.os.ctaConnectEnter')
+            : reconfigureMode
+              ? t('onboarding.os.ctaFinishDone')
+              : t('onboarding.os.ctaEnter')
       : t('onboarding.os.ctaStart');
 
   return (
@@ -2239,6 +1776,7 @@ export function Hi0Onboarding({
         className="hi0-os-ob"
         data-exiting={exiting ? 'true' : undefined}
         data-waking={wakingToAbyss ? 'true' : undefined}
+        data-awakening={showAct0KeyGate && setupStep === 'login' ? 'true' : undefined}
         data-ready={isReady ? 'true' : undefined}
         data-step={isReady ? setupStep : undefined}
         style={wakingToAbyss ? ({ '--hi0-wake-abyss-bg': '#05070B' } as React.CSSProperties) : undefined}
@@ -2347,6 +1885,13 @@ export function Hi0Onboarding({
 
       {/* Center Stage */}
       <main id="hi0-onboarding-main" className="hi0-os-ob__center" tabIndex={-1}>
+        {showAct0HeroOrb ? (
+          <div
+            ref={setHeroOrbSlotEl}
+            className="hi0-os-ob__hero-orb-slot"
+            aria-hidden="true"
+          />
+        ) : null}
         <h1 className="hi0-os-ob__title">{headingText}</h1>
         <p className="hi0-os-ob__subtitle">{subtitleText}</p>
 
@@ -2416,21 +1961,21 @@ export function Hi0Onboarding({
                 </div>
               </section>
             ) : showAct0KeyGate ? (
-              <div className="hi0-os-ob__login-stack">
+              <div className="hi0-os-ob__login-stack hi0-os-ob__login-stack--awakening">
                 <section
-                  className="hi0-os-ob__auth-card hi0-os-ob__key-gate-card"
+                  className="hi0-os-ob__awakening-gate"
                   aria-label={t('onboarding.os.geminiKeyGateTitle')}
                 >
                   {geminiVoiceAlreadyReady ? (
                     <div className="hi0-os-ob__wake-ready">
-                      <div className="hi0-os-ob__wake-verified-row">
+                      <div className="hi0-os-ob__wake-verified-bar">
                         <span className="hi0-os-ob__wake-verified-pill">
-                          <Check size={13} strokeWidth={2.6} aria-hidden="true" />
+                          <Check size={13.5} strokeWidth={2.6} aria-hidden="true" />
                           <span>{t('onboarding.os.geminiKeyAlreadyConfigured')}</span>
                         </span>
                         <ChromeButton
                           type="button"
-                          className="hi0-os-ob__key-link"
+                          className="hi0-os-ob__awakening-change-btn"
                           onClick={() => {
                             setEditingVoiceKey(true);
                             setVoiceKeyError(null);
@@ -2456,7 +2001,7 @@ export function Hi0Onboarding({
                       <div className="hi0-os-ob__wake-actions">
                         <ChromeButton
                           type="button"
-                          className="hi0-os-ob__email-submit hi0-os-ob__wake-primary"
+                          className="hi0-os-ob__wake-primary-pill"
                           data-action="wake-with-voice"
                           disabled={!directWakeAllowed}
                           onClick={() => handleDirectWakeClick(false)}
@@ -2466,7 +2011,7 @@ export function Hi0Onboarding({
                         </ChromeButton>
                         <ChromeButton
                           type="button"
-                          className="hi0-os-ob__wake-silent"
+                          className="hi0-os-ob__wake-silent-pill"
                           data-action="wake-silent"
                           disabled={!directWakeAllowed}
                           onClick={() => handleDirectWakeClick(true)}
@@ -2483,52 +2028,40 @@ export function Hi0Onboarding({
                         void handleVerifyGeminiKeyAndWake({ silent: false });
                       }}
                     >
-                      <div className="hi0-os-ob__field-stack">
-                        <div className="hi0-os-ob__field-head">
-                          <label htmlFor={geminiKeyInputId} className="hi0-os-ob__field-label">
-                            Gemini API Key
-                          </label>
+                      <div
+                        className="hi0-os-ob__awakening-capsule"
+                        data-invalid={voiceKeyError ? 'true' : undefined}
+                      >
+                        <Input
+                          ref={geminiKeyInputRef}
+                          id={geminiKeyInputId}
+                          name="gemini_api_key"
+                          label="Gemini API Key"
+                          hideLabel
+                          type={showVoiceKey ? 'text' : 'password'}
+                          className="hi0-os-ob__awakening-input"
+                          value={voiceKeyDraft}
+                          disabled={savingVoiceKey}
+                          autoComplete="off"
+                          autoCorrect="off"
+                          autoCapitalize="none"
+                          spellCheck={false}
+                          enterKeyHint="done"
+                          aria-invalid={voiceKeyError ? 'true' : undefined}
+                          aria-describedby={voiceKeyError ? geminiKeyErrorId : undefined}
+                          placeholder={t('onboarding.os.geminiKeyPlaceholder')}
+                          onChange={(ev) => {
+                            setVoiceKeyDraft(ev.target.value);
+                            if (voiceKeyError) {
+                              setVoiceKeyError(null);
+                              setVoiceKeyErrorCode(null);
+                            }
+                          }}
+                        />
+                        <div className="hi0-os-ob__awakening-trailing">
                           <ChromeButton
                             type="button"
-                            className="hi0-os-ob__key-link"
-                            data-action="open-gemini-guide"
-                            onClick={() => setSetupStep('gemini-guide')}
-                          >
-                            <span>{t('onboarding.os.voiceGetKey')}</span>
-                            <ChevronRight size={12.5} strokeWidth={2} aria-hidden="true" />
-                          </ChromeButton>
-                        </div>
-
-                        <div className="hi0-os-ob__key-row">
-                          <Input
-                            ref={geminiKeyInputRef}
-                            id={geminiKeyInputId}
-                            name="gemini_api_key"
-                            label="Gemini API Key"
-                            hideLabel
-                            type={showVoiceKey ? 'text' : 'password'}
-                            className="hi0-os-ob__key-input hi0-os-ob__key-input--hero"
-                            value={voiceKeyDraft}
-                            disabled={savingVoiceKey}
-                            autoComplete="off"
-                            autoCorrect="off"
-                            autoCapitalize="none"
-                            spellCheck={false}
-                            enterKeyHint="done"
-                            aria-invalid={voiceKeyError ? 'true' : undefined}
-                            aria-describedby={voiceKeyError ? geminiKeyErrorId : undefined}
-                            placeholder={t('onboarding.os.geminiKeyPlaceholder')}
-                            onChange={(ev) => {
-                              setVoiceKeyDraft(ev.target.value);
-                              if (voiceKeyError) {
-                                setVoiceKeyError(null);
-                                setVoiceKeyErrorCode(null);
-                              }
-                            }}
-                          />
-                          <ChromeButton
-                            type="button"
-                            className="hi0-os-ob__key-eye"
+                            className="hi0-os-ob__awakening-eye"
                             aria-label={
                               showVoiceKey
                                 ? t('onboarding.os.voiceHideKeyAria')
@@ -2542,6 +2075,15 @@ export function Hi0Onboarding({
                             ) : (
                               <Eye size={15} strokeWidth={1.9} aria-hidden="true" />
                             )}
+                          </ChromeButton>
+                          <span className="hi0-os-ob__awakening-sep" aria-hidden="true" />
+                          <ChromeButton
+                            type="button"
+                            className="hi0-os-ob__awakening-get-key"
+                            data-action="open-gemini-guide"
+                            onClick={() => setSetupStep('gemini-guide')}
+                          >
+                            <span>{t('onboarding.os.voiceGetKey')}</span>
                           </ChromeButton>
                         </div>
                       </div>
@@ -2572,7 +2114,7 @@ export function Hi0Onboarding({
                       <div className="hi0-os-ob__wake-actions">
                         <ChromeButton
                           type="submit"
-                          className="hi0-os-ob__email-submit hi0-os-ob__wake-primary"
+                          className="hi0-os-ob__wake-primary-pill"
                           data-action="verify-gemini-key"
                           disabled={savingVoiceKey || exiting || (!reconfigureMode && !directWakeAllowed)}
                         >
@@ -2585,7 +2127,7 @@ export function Hi0Onboarding({
                         </ChromeButton>
                         <ChromeButton
                           type="button"
-                          className="hi0-os-ob__wake-silent"
+                          className="hi0-os-ob__wake-silent-pill"
                           data-action="verify-gemini-key-silent"
                           disabled={savingVoiceKey || exiting || (!reconfigureMode && !directWakeAllowed)}
                           onClick={() => {
@@ -2599,168 +2141,85 @@ export function Hi0Onboarding({
                   )}
                 </section>
 
-                {reconfigureMode ? (
+                <div className="hi0-os-ob__awakening-links">
+                  {reconfigureMode ? (
+                    <ChromeButton
+                      type="button"
+                      className="hi0-os-ob__byo-entry hi0-os-ob__byo-entry--clean"
+                      data-action="open-byo-flow"
+                      onClick={() => setSetupStep('choose')}
+                    >
+                      <span>{t('onboarding.os.byoEntryLink')}</span>
+                      <ArrowRight size={12.5} strokeWidth={2} aria-hidden="true" />
+                    </ChromeButton>
+                  ) : null}
+
                   <ChromeButton
                     type="button"
                     className="hi0-os-ob__byo-entry hi0-os-ob__byo-entry--clean"
-                    data-action="open-byo-flow"
-                    onClick={() => setSetupStep('choose')}
+                    data-action="open-external-mcp-flow"
+                    onClick={() => setSetupStep(reconfigureMode ? 'byo-agent' : 'choose')}
                   >
-                    <span>{t('onboarding.os.byoEntryLink')}</span>
+                    <span>{t('onboarding.os.externalMcpOnlyLink')}</span>
                     <ArrowRight size={12.5} strokeWidth={2} aria-hidden="true" />
                   </ChromeButton>
-                ) : null}
-
-                <ChromeButton
-                  type="button"
-                  className="hi0-os-ob__byo-entry hi0-os-ob__byo-entry--clean"
-                  data-action="open-external-mcp-flow"
-                  onClick={() => setSetupStep('byo-agent')}
-                >
-                  <span>{t('onboarding.os.externalMcpOnlyLink')}</span>
-                  <ArrowRight size={12.5} strokeWidth={2} aria-hidden="true" />
-                </ChromeButton>
+                </div>
               </div>
-            ) : !isReady ? (
+            ) : !reconfigureMode && (needsEngineRecovery || isError) ? (
               <div className="hi0-os-ob__card">
-                {confirmed ? (
-                  <WaveBackgroundCanvas
-                    targetProgress={waveTarget}
-                    energyMode={isReady ? 'done' : needsEngineRecovery || isError ? 'paused' : 'running'}
-                    isDark={isDark}
-                    reducedMotion={reducedMotion}
-                  />
-                ) : null}
-
                 <div className="hi0-os-ob__content">
                   <div className="hi0-os-ob__header">
-                    <span className="hi0-os-ob__card-title">{t('onboarding.os.cardTitle')}</span>
+                    <span className="hi0-os-ob__card-title">
+                      {needsEngineRecovery
+                        ? t('onboarding.os.taskCheck')
+                        : t('onboarding.os.cardTitle')}
+                    </span>
                     <div className="hi0-os-ob__header-right">
-                      {downloadPct !== null ? (
-                        <span className="hi0-os-ob__pct">{downloadPct}%</span>
-                      ) : phaseHeaderLabel ? (
-                        <span className="hi0-os-ob__phase-label">{phaseHeaderLabel}</span>
+                      {needsEngineRecovery && engineRecoverySub ? (
+                        <span className="hi0-os-ob__phase-label">{engineRecoverySub}</span>
                       ) : null}
                     </div>
                   </div>
 
-                  <div className="hi0-os-ob__list">
-                    <div className="hi0-os-ob__row" data-visible={confirmed} data-state={row0State}>
-                      <div className="hi0-os-ob__row-inner">
-                        <div className="hi0-os-ob__row-main">
-                          <span className="hi0-os-ob__glyph">
-                            {row0State === 'done' ? (
-                              <CheckBadge />
-                            ) : row0State === 'warn' ? (
-                              <span className="hi0-os-ob__warn-dot" aria-hidden="true">!</span>
-                            ) : row0State === 'error' ? (
-                              <span className="hi0-os-ob__err-dot" aria-hidden="true">!</span>
-                            ) : (
-                              <SpinnerIcon />
-                            )}
-                          </span>
-                          <span className="hi0-os-ob__row-label">{t('onboarding.os.taskCheck')}</span>
-                          <span className="hi0-os-ob__row-sub">{row0Sub}</span>
-                        </div>
-
-                        <div className="hi0-os-ob__inline-wrap" data-open={needsEngineRecovery}>
-                          <div className="hi0-os-ob__inline-inner">
-                            <div className="hi0-os-ob__inline-box">
-                              <p className="hi0-os-ob__inline-desc">
-                                {inlineEngineDescText}
-                              </p>
-                              <div className="hi0-os-ob__inline-actions">
-                                {shouldShowEngineRecheckAction(engineState, {
-                                  appleInstallerPhase: appleInstaller?.phase,
-                                  wslNeedsReboot: wsl.needsReboot,
-                                }) ? (
-                                  <ChromeButton
-                                    type="button"
-                                    className="hi0-os-ob__sm-btn"
-                                    onClick={() => {
-                                      if (isWslEngine) wsl.clearError();
-                                      void triggerBootstrapStart();
-                                    }}
-                                  >
-                                    {t('onboarding.os.engineRecheck')}
-                                  </ChromeButton>
-                                ) : (
-                                  <ChromeButton
-                                    type="button"
-                                    className="hi0-os-ob__sm-btn"
-                                    disabled={
-                                      isWslEngine
-                                        ? wsl.busy
-                                        : engineBusy ||
-                                          appleInstaller?.phase === 'downloading' ||
-                                          appleInstaller?.phase === 'verifying'
-                                    }
-                                    onClick={() => void handleInstallEngine()}
-                                  >
-                                    {isWslEngine ? wslBtnText : appleBtnText}
-                                  </ChromeButton>
-                                )}
-                              </div>
-                            </div>
-                          </div>
+                  {needsEngineRecovery ? (
+                    <div className="hi0-os-ob__recovery-body">
+                      <div className="hi0-os-ob__inline-box">
+                        <p className="hi0-os-ob__inline-desc">{inlineEngineDescText}</p>
+                        <div className="hi0-os-ob__inline-actions">
+                          {shouldShowEngineRecheckAction(engineState, {
+                            appleInstallerPhase: appleInstaller?.phase,
+                            wslNeedsReboot: wsl.needsReboot,
+                          }) ? (
+                            <ChromeButton
+                              type="button"
+                              className="hi0-os-ob__sm-btn"
+                              onClick={() => {
+                                if (isWslEngine) wsl.clearError();
+                                void triggerBootstrapStart();
+                              }}
+                            >
+                              {t('onboarding.os.engineRecheck')}
+                            </ChromeButton>
+                          ) : (
+                            <ChromeButton
+                              type="button"
+                              className="hi0-os-ob__sm-btn"
+                              disabled={
+                                isWslEngine
+                                  ? wsl.busy
+                                  : engineBusy ||
+                                    appleInstaller?.phase === 'downloading' ||
+                                    appleInstaller?.phase === 'verifying'
+                              }
+                              onClick={() => void handleInstallEngine()}
+                            >
+                              {isWslEngine ? wslBtnText : appleBtnText}
+                            </ChromeButton>
+                          )}
                         </div>
                       </div>
                     </div>
-
-                    <div className="hi0-os-ob__row" data-visible={row1Visible} data-state={row1State}>
-                      <div className="hi0-os-ob__row-inner">
-                        <div className="hi0-os-ob__row-main">
-                          <span className="hi0-os-ob__glyph">
-                            {row1State === 'done' ? (
-                              <CheckBadge />
-                            ) : row1State === 'error' ? (
-                              <span className="hi0-os-ob__err-dot" aria-hidden="true">!</span>
-                            ) : (
-                              <SpinnerIcon />
-                            )}
-                          </span>
-                          <span className="hi0-os-ob__row-label">{t('onboarding.os.taskDownload')}</span>
-                          <span className="hi0-os-ob__row-sub">{row1Sub}</span>
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="hi0-os-ob__row" data-visible={row2Visible} data-state={row2State}>
-                      <div className="hi0-os-ob__row-inner">
-                        <div className="hi0-os-ob__row-main">
-                          <span className="hi0-os-ob__glyph">
-                            {row2State === 'done' ? (
-                              <CheckBadge />
-                            ) : row2State === 'error' ? (
-                              <span className="hi0-os-ob__err-dot" aria-hidden="true">!</span>
-                            ) : (
-                              <SpinnerIcon />
-                            )}
-                          </span>
-                          <span className="hi0-os-ob__row-label">{t('onboarding.os.taskVerify')}</span>
-                          <span className="hi0-os-ob__row-sub">{row2Sub}</span>
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="hi0-os-ob__row" data-visible={row3Visible} data-state={row3State}>
-                      <div className="hi0-os-ob__row-inner">
-                        <div className="hi0-os-ob__row-main">
-                          <span className="hi0-os-ob__glyph">
-                            {row3State === 'done' ? (
-                              <CheckBadge />
-                            ) : row3State === 'error' ? (
-                              <span className="hi0-os-ob__err-dot" aria-hidden="true">!</span>
-                            ) : (
-                              <SpinnerIcon />
-                            )}
-                          </span>
-                          <span className="hi0-os-ob__row-label">{t('onboarding.os.taskBoot')}</span>
-                          <span className="hi0-os-ob__row-sub">{row3Sub}</span>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
+                  ) : null}
 
                   {isError && errorBarMessage
                     ? (() => {
@@ -3466,17 +2925,17 @@ export function Hi0Onboarding({
         <ChromeButton
           type="button"
           className="hi0-os-ob__cta"
-          data-hidden={hidePrimaryFooterCta || showAct0KeyGate || undefined}
+          data-hidden={(hidePrimaryFooterCta && !showWizardCta) || showAct0KeyGate || undefined}
           disabled={startingAction || exiting || connectingClients}
           onClick={() => {
-            if (isReady) {
+            if (isError) {
+              void handleRetryBootstrap();
+            } else if (isReady || showWizardCta) {
               if (setupStep === 'byo-agent') {
                 void handleConnectAgentsContinue();
               } else if (setupStep === 'byo-agent-handoff') {
                 handleEnterDesktop();
               }
-            } else if (isError) {
-              void handleRetryBootstrap();
             } else {
               void handleStartConfirm();
             }
@@ -3496,7 +2955,7 @@ export function Hi0Onboarding({
               {t('onboarding.os.ctaSkipKey')}
             </ChromeButton>
           </div>
-        ) : isReady && setupStep === 'byo-agent' && pendingSelectedClients.length > 0 ? (
+        ) : (isReady || showWizardCta) && setupStep === 'byo-agent' && pendingSelectedClients.length > 0 ? (
           <div className="hi0-os-ob__skip-wrap">
             <ChromeButton
               type="button"

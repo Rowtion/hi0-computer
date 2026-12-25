@@ -8,7 +8,7 @@
  *   2. Generated runtime targets (space-console CSS tokens & Foot light/dark configs) exist and match build-tokens.mjs byte-for-byte.
  *   3. First-party icons in AppIcon.tsx follow borderless Switch 2 sculpted grammar (no Hi0IconPlate base plate).
  *   4. Foot light/dark configs remain Foot 1.21-safe.
- *   5. Cloud & Abyss v2.2 MUST rules: zero `backdrop-filter: blur(...)` (`glassBlur: 0px`), zero `Sparkles` / literal `✨`.
+ *   5. Material Design 3 Matte MUST rules: zero `backdrop-filter: blur(...)` (`glassBlur: 0px`), zero `Sparkles` / literal `✨`.
  *   6. Bilingual i18n MUST rules: strictly `zh-Hans` & `en` locale directories with 1:1 namespace key parity.
  *   7. Dark-capable CSS foreground declarations (`color`, `--badge-foreground`, `--badge-color`) use `--hi0-accent-text` (or `--hi0-accent-on`), never fill-only `--hi0-accent`.
  */

@@ -85,55 +85,11 @@ test('index.html defines CSP-safe early light/dark canvas styles without looseni
   assert.ok(html.includes('#05070A'), 'inline style must define canonical dark canvas #05070A');
 });
 
-test('Hi0Onboarding shows numeric % ONLY during downloading when real byte progress exists', async () => {
-  const obMod = (await import('../src/onboarding/Hi0Onboarding')) as Record<string, unknown>;
-  const resolveDownloadPercent = obMod.resolveDownloadPercent as
-    | ((
-        snap: {
-          phase: string;
-          ready: boolean;
-          downloadedBytes: number;
-          totalBytes: number;
-          percent: number;
-        } | null,
-        confirmed: boolean,
-      ) => number | null)
-    | undefined;
-  assert.equal(typeof resolveDownloadPercent, 'function', 'Hi0Onboarding must export resolveDownloadPercent');
-  assert.equal(resolveDownloadPercent!(null, true), null);
-  for (const phase of [
-    'idle',
-    'checking',
-    'need_container_cli',
-    'starting_engine',
-    'verifying',
-    'importing',
-    'starting_vm',
-  ]) {
-    assert.equal(
-      resolveDownloadPercent!(
-        { phase, ready: false, downloadedBytes: 0, totalBytes: 0, percent: 0 },
-        true,
-      ),
-      null,
-      `Phase ${phase} must not fabricate a numeric percentage`,
-    );
-  }
-  assert.equal(
-    resolveDownloadPercent!(
-      { phase: 'downloading', ready: false, downloadedBytes: 0, totalBytes: 0, percent: 0 },
-      true,
-    ),
-    null,
-    'Downloading with zero byte evidence must not show fake 0%',
-  );
-  assert.equal(
-    resolveDownloadPercent!(
-      { phase: 'downloading', ready: false, downloadedBytes: 512, totalBytes: 1024, percent: 50 },
-      true,
-    ),
-    50,
-  );
+test('Hi0Onboarding permanently removes legacy v0.3 4-row runtime image download card and wave shader', () => {
+  const src = readFileSync(resolve(consoleRoot, 'src/onboarding/Hi0Onboarding.tsx'), 'utf8');
+  assert.doesNotMatch(src, /WAVE_FS_SRC|WaveBackgroundCanvas|resolveDownloadPercent/);
+  assert.doesNotMatch(src, /onboarding\.os\.taskDownload|onboarding\.os\.taskVerify|onboarding\.os\.taskBoot/);
+  assert.doesNotMatch(src, /hi0-os-ob__row\b|hi0-os-ob__pct\b/);
 });
 
 test('Hi0Onboarding orders the 6 Tier-1 clients strictly and pre-checks unconnected Antigravity & ChatGPT · Codex', async () => {
@@ -283,8 +239,7 @@ test('Hi0Onboarding orders the 6 Tier-1 clients strictly and pre-checks unconnec
     readFileSync(resolve(consoleRoot, 'src/onboarding/OnboardingByokBrainForm.tsx'), 'utf8');
   assert.doesNotMatch(onboardingSrc, /MCP Apps/);
   assert.doesNotMatch(onboardingSrc, /disabled=\{client\.connected/);
-  assert.match(onboardingSrc, /WAVE_FS_SRC/);
-  assert.match(onboardingSrc, /WaveBackgroundCanvas/);
+  assert.doesNotMatch(onboardingSrc, /WAVE_FS_SRC|WaveBackgroundCanvas/);
   assert.match(onboardingSrc, /if \(!open \|\| !confirmed \|\| isReady\) return;/);
   assert.match(onboardingSrc, /role="checkbox"/);
   assert.match(onboardingSrc, /<RadioGroup\.Root\b/);
@@ -705,7 +660,7 @@ test('Quick Look Studio iframe CSP allows loopback/hi0.localhost origins and MCP
   );
 
   const { isMcpEmbedWindow, openQuickLookExternalUrl } = await import(
-    '../src/components/SpaceQuickLookOverlay'
+    '../src/components/quick-look-helpers'
   );
 
   assert.equal(isMcpEmbedWindow('?mcp=1&theme=light'), true);
@@ -874,13 +829,13 @@ test('UX P0-4, P0-5, and P1/P2 fixes: frameless shell chrome, settings <=720px m
   assert.match(errBoundarySrc, /<ShellWindowChrome\b/, 'AppErrorBoundary must include ShellWindowChrome');
   assert.match(errBoundarySrc, /useI18n\(\)/, 'AppErrorBoundary must subscribe to Hi0 locale via useI18n()');
 
-  // P0-5: Settings <= 720px media query sets width: auto on nav-item and symmetric margin on main
+  // P0-5: Settings <= 720px media query adapts single-column M3 sheet and grids without legacy dual-column sidebar remnants
   const settingsCss = readFileSync(resolve(consoleRoot, 'src/settings/settings-macos.css'), 'utf8');
   const narrowMedia = settingsCss.match(/@media\s*\(max-width:\s*720px\)\s*\{[\s\S]*?\n\}/);
   assert.ok(narrowMedia, 'settings-macos.css must define @media (max-width: 720px)');
-  assert.match(narrowMedia[0], /\.hi0-macset__account-card\s*\{[^}]*width:\s*auto;/s);
-  assert.match(narrowMedia[0], /\.hi0-macset__nav-item\s*\{[^}]*width:\s*auto;/s);
-  assert.match(narrowMedia[0], /\.hi0-macset__main\s*\{[^}]*margin:\s*0 8px 8px;/s);
+  assert.match(narrowMedia[0], /\.hi0-macset-shell\s*\{/s);
+  assert.match(narrowMedia[0], /\.hi0-macset__wp-grid\s*\{[^}]*repeat\(2,/s);
+  assert.doesNotMatch(settingsCss, /\.hi0-macset__sidebar\b|\.hi0-macset__account-card\b/);
 
   // Quick Look CSS defines :focus-visible and drops deleted Studio iframe rules
   const qlCss = readFileSync(resolve(consoleRoot, 'src/components/space-quick-look.css'), 'utf8');
@@ -925,10 +880,12 @@ test('UX P0-4, P0-5, and P1/P2 fixes: frameless shell chrome, settings <=720px m
     /<McpSettingsSection\b|settings\.section\.clients/,
     'Settings must replace per-brand external client switchboard with single-row External Agent Access toggle',
   );
-  assert.match(settingsModalSrc, /<ResourcesSettingsSection\b/);
-  assert.doesNotMatch(settingsModalSrc, /settings\.cat\.resources/, 'Separate Compute & Network sidebar item is retired in favor of automatic dynamic VM ceiling');
-  const resourcesSectionSrc = readFileSync(resolve(consoleRoot, 'src/settings/ResourcesSettingsSection.tsx'), 'utf8');
-  assert.doesNotMatch(resourcesSectionSrc, /resourceQuota|workspaceDisk|memoryUsage|containerVcpu/, 'Manual CPU/RAM/disk quota UI is retired');
+  assert.match(settingsModalSrc, /<NetworkSettingsSection\b/);
+  assert.doesNotMatch(
+    settingsModalSrc,
+    /<ResourcesSettingsSection\b|settings\.cat\.resources/,
+    'Pass-through ResourcesSettingsSection wrapper and manual CPU/RAM sliders are retired',
+  );
 
   const { shallowEqualApps } = await import('../src/stores/hub-status-store');
   const appA = [{ id: 'chromium', title: 'Chromium', kind: 'builtin' as const, installed: true, preinstalled: true, running: false, pid: null }];
@@ -2159,19 +2116,19 @@ test('SettingsModal exposes Network & Firewall route, inline Language switcher, 
     egressMode: 'allowlist' as const,
   };
 
-  // 1. Main Settings view has inline Language switcher, Network & Firewall + Maintenance drill-downs, and zero inline danger buttons
+  // 1. Main Settings view has streamlined M3 rows (Appearance & Language, Network & Firewall, Maintenance, About Hi0) and zero inline danger buttons
   const generalHtml = renderToStaticMarkup(
     React.createElement(SettingsModal, {
       ...baseSettingsProps,
       requestedRoute: null,
     }),
   );
-  assert.match(generalHtml, /data-setting-row="language"/);
-  assert.match(generalHtml, /简体中文/);
+  assert.match(generalHtml, /data-route-link="appearance"/);
   assert.match(generalHtml, /English/);
   assert.match(generalHtml, /data-route-link="network"/);
   assert.match(generalHtml, /data-route-link="general\/maintenance"/);
-  assert.doesNotMatch(generalHtml, /Clear Data|Factory Reset|Uninstall…/);
+  assert.match(generalHtml, /data-route-link="general\/about"/);
+  assert.doesNotMatch(generalHtml, /Clear Data|Factory Reset|Uninstall…|Software Update|Open Source Licenses/);
 
   // 2. Network & Firewall route renders NetworkSettingsSection with egress mode segmented control
   const networkHtml = renderToStaticMarkup(
@@ -2492,20 +2449,22 @@ test('Shared focus ring tokens, global/Arc :focus-visible, forced-colors fallbac
   assert.match(consoleCss, /\.hi0-launcher__spotlight-input:focus-visible\s*\{[^}]*--hi0-focus-ring/s);
 
   const settingsCss = readFileSync(resolve(consoleRoot, 'src/settings/settings-macos.css'), 'utf8');
-  assert.match(settingsCss, /\.hi0-macset__range:focus-visible\s*\{[^}]*--hi0-focus-ring/s);
-  assert.doesNotMatch(settingsCss, /\.hi0-macset__inline-input\s*\{[^}]*outline:\s*none/s);
   assert.doesNotMatch(
     settingsCss,
     /\.hi0-macset__wp-more-tile:focus-visible:not\(:disabled\)\s*\{[^}]*outline:\s*none/s,
   );
   assert.doesNotMatch(settingsCss, /\.hi0-macset__wp-credit-link:focus-visible\s*\{[^}]*outline:\s*none/s);
-  assert.doesNotMatch(settingsCss, /\.hi0-ai-tile\s*\{[^}]*outline:\s*none/s);
   assert.match(
     settingsCss,
     /\.hi0-macset__wp-card:focus-visible\s+\.hi0-macset__wp-thumb\s*\{[^}]*--hi0-focus-ring/s,
   );
 
   const managedStageCss = readFileSync(resolve(consoleRoot, 'src/managed-agent/managed-stage.css'), 'utf8');
+  assert.match(
+    managedStageCss,
+    /\.hi0-stmp__search:focus-within:has\(:focus-visible\)\s*\{[^}]*--md-sys-color-primary/s,
+    'StageModelPopover search pill must render an inset rounded focus ring without clipping outer popover corners',
+  );
   assert.doesNotMatch(
     managedStageCss,
     /\.hi0-spirit-bootstrap-mission-pill:focus-visible\s*\{[^}]*outline:\s*none/s,
@@ -2524,10 +2483,9 @@ test('Shared focus ring tokens, global/Arc :focus-visible, forced-colors fallbac
   assert.match(outputsGalleryCss, /\.hi0-og-search__input:focus-visible\s*\{[^}]*--hi0-focus-ring/s);
 
   const agentModelsCss = readFileSync(resolve(consoleRoot, 'src/settings/agent-models.css'), 'utf8');
-  assert.doesNotMatch(agentModelsCss, /\.hi0-agcat__search-input\s*\{[^}]*outline:\s*none/s);
   assert.match(
     agentModelsCss,
-    /\.hi0-agcat__search:focus-within:has\(:focus-visible\)\s*\{[^}]*--hi0-focus-ring/s,
+    /\.hi0-mpick__search-wrap:focus-within:has\(:focus-visible\)\s*\{[^}]*--md-sys-color-primary/s,
   );
 
   const onboardingCss = readFileSync(resolve(consoleRoot, 'src/onboarding/onboarding.css'), 'utf8');
@@ -2653,7 +2611,7 @@ test('SettingsModal exposes Personalization & Integrations drill-in rows (Appear
     egressMode: 'all' as const,
   };
 
-  // 1. Unified sheet shows Personalization & Integrations drill-in rows and About row
+  // 1. Unified M3 sheet shows Preferences & Connections drill-in rows and consolidated About Hi0 row (zero misleading "3 Available" badge when 0 connected)
   const unifiedHtml = renderToStaticMarkup(
     React.createElement(SettingsModal, { ...baseProps, requestedRoute: null }),
   );
@@ -2661,9 +2619,10 @@ test('SettingsModal exposes Personalization & Integrations drill-in rows (Appear
   assert.match(unifiedHtml, /data-route-link="voice"/);
   assert.match(unifiedHtml, /data-route-link="connectors"/);
   assert.match(unifiedHtml, /data-route-link="general\/about"/);
-  assert.match(unifiedHtml, /3 Available/);
+  assert.match(unifiedHtml, /Not Connected/);
+  assert.doesNotMatch(unifiedHtml, /3 Available/);
 
-  // 2. Appearance drill-in renders Light/Dark/Auto theme selector and Wallpaper controls with Back crumb
+  // 2. Appearance & Language drill-in renders Language switcher, Light/Dark/Auto theme selector, and Wallpaper controls with Back crumb
   const appearanceHtml = renderToStaticMarkup(
     React.createElement(SettingsModal, {
       ...baseProps,
@@ -2671,13 +2630,16 @@ test('SettingsModal exposes Personalization & Integrations drill-in rows (Appear
     }),
   );
   assert.match(appearanceHtml, /hi0-macset__back-crumb/);
+  assert.match(appearanceHtml, /data-setting-row="language"/);
+  assert.match(appearanceHtml, /简体中文/);
+  assert.match(appearanceHtml, /English/);
   assert.match(appearanceHtml, /hi0-macset__theme-grid/);
   assert.match(appearanceHtml, /Light/);
   assert.match(appearanceHtml, /Dark/);
   assert.match(appearanceHtml, /Auto/);
   assert.match(appearanceHtml, /System Wallpapers/);
 
-  // 3. Voice & Orb drill-in renders all 8 voice personas, orb click mode, and subtitle controls
+  // 3. Voice drill-in renders all 8 voice personas and clean M3 live subtitle toggle (zero obsolete orb-click-mode or rainbow color swatches)
   const voiceHtml = renderToStaticMarkup(
     React.createElement(SettingsModal, {
       ...baseProps,
@@ -2688,13 +2650,11 @@ test('SettingsModal exposes Personalization & Integrations drill-in rows (Appear
   for (const voiceId of CLIENT_LIVE_VOICE_IDS) {
     assert.match(voiceHtml, new RegExp(`data-voice-id="${voiceId}"`));
   }
-  assert.match(voiceHtml, /data-setting-row="orb-default-interaction"/);
   assert.match(voiceHtml, /data-setting-row="subtitles-visible"/);
-  assert.match(voiceHtml, /data-setting-row="subtitles-size"/);
-  assert.match(voiceHtml, /data-setting-row="subtitles-placement"/);
-  assert.match(voiceHtml, /data-setting-row="subtitles-color"/);
+  assert.doesNotMatch(voiceHtml, /data-setting-row="orb-default-interaction"/);
+  assert.doesNotMatch(voiceHtml, /data-setting-row="subtitles-color"/);
 
-  // 4. Connectors drill-in renders ConnectorsSettingsSection for GitHub, Slack, and Telegram
+  // 4. Connectors drill-in renders GitHub, Slack, and Telegram without write-policy bloat when 0 connectors are connected
   const connectorsHtml = renderToStaticMarkup(
     React.createElement(SettingsModal, {
       ...baseProps,
@@ -2704,8 +2664,9 @@ test('SettingsModal exposes Personalization & Integrations drill-in rows (Appear
   assert.match(connectorsHtml, /GitHub/);
   assert.match(connectorsHtml, /Slack/);
   assert.match(connectorsHtml, /Telegram/);
+  assert.doesNotMatch(connectorsHtml, /Safety Confirmations/);
 
-  // 5. About drill-in renders Hi0 Computer version hero
+  // 5. About Hi0 drill-in consolidates version hero, Software Update, Diagnostics, Open Source Licenses, and Support links
   const aboutHtml = renderToStaticMarkup(
     React.createElement(SettingsModal, {
       ...baseProps,
@@ -2714,6 +2675,11 @@ test('SettingsModal exposes Personalization & Integrations drill-in rows (Appear
   );
   assert.match(aboutHtml, /Hi0 Computer/);
   assert.match(aboutHtml, /hi0-macset__about-hero/);
+  assert.match(aboutHtml, /Software Update/);
+  assert.match(aboutHtml, /data-route-link="general\/diagnostics"/);
+  assert.match(aboutHtml, /data-route-link="general\/licenses"/);
+  assert.match(aboutHtml, /Documentation/);
+  assert.match(aboutHtml, /Report an Issue/);
 
   // 6. App.tsx ui.open_settings validates routes via shared isSettingsRouteId
   const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');

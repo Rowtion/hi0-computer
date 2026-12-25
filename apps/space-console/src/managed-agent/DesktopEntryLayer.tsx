@@ -538,9 +538,17 @@ export function DesktopEntryLayer({
       initial.apps.x === DEFAULT_DESKTOP_CARDS_LAYOUT.apps.x &&
       initial.apps.y === DEFAULT_DESKTOP_CARDS_LAYOUT.apps.y
     ) {
+      const vp =
+        typeof window !== 'undefined' && window.innerWidth > 0 && window.innerHeight > 0
+          ? { w: window.innerWidth, h: window.innerHeight }
+          : { w: 1280, h: 820 };
       return {
         ...initial,
-        apps: { ...DEFAULT_DESKTOP_CARDS_LAYOUT.tasks },
+        apps: computeDesktopCardPresetPosition(
+          'top-right',
+          { w: CARD_WIDTH, h: DEFAULT_CARD_HEIGHT.apps },
+          vp,
+        ),
       };
     }
     return initial;

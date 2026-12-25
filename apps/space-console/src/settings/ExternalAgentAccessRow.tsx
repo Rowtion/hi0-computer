@@ -1,4 +1,4 @@
-import { Check, Copy } from 'lucide-react';
+import { Check, Copy, Terminal } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { TechnicalDetailsDisclosure } from '../components/TechnicalDetailsDisclosure';
 import { useI18n } from '../i18n';
@@ -126,15 +126,20 @@ export function ExternalAgentAccessRow({
       data-setting="external-agent-access"
       data-enabled={enabled}
     >
-      <div className="hi0-macset__row-text">
-        <span className="hi0-macset__row-title">{t('settings.externalAgent.title')}</span>
-        <span className="hi0-macset__row-sub">{t('settings.externalAgent.desc')}</span>
-        {error ? (
-          <div className="hi0-macset__row-error" role="alert">
-            <span>{error.message}</span>
-            <TechnicalDetailsDisclosure compact details={error.technicalDetail} />
-          </div>
-        ) : null}
+      <div className="hi0-macset__row-left">
+        <span className="hi0-macset__row-icon" aria-hidden="true">
+          <Terminal size={17} strokeWidth={1.9} />
+        </span>
+        <div className="hi0-macset__row-text">
+          <span className="hi0-macset__row-title">{t('settings.externalAgent.title')}</span>
+          <span className="hi0-macset__row-sub">{t('settings.externalAgent.desc')}</span>
+          {error ? (
+            <div className="hi0-macset__row-error" role="alert">
+              <span>{error.message}</span>
+              <TechnicalDetailsDisclosure compact details={error.technicalDetail} />
+            </div>
+          ) : null}
+        </div>
       </div>
       <div className="hi0-macset__row-right hi0-macset__row-right--tight">
         {enabled && mcpStore.loaded ? (

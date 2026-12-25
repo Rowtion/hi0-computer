@@ -254,12 +254,12 @@ test('OnboardingByokBrainForm and OnboardingModelSystemStep use named Arc RadioG
   );
   assert.match(byokHtml, /role="radiogroup"[^>]*aria-label="[^"]+"/);
   assert.match(byokHtml, /role="radio"[^>]*aria-checked="true"/);
-  // Extract the radiogroup element content and confirm <select> is outside it
+  // Extract the radiogroup element content and confirm custom Select combobox trigger is outside it
   const rgStart = byokHtml.indexOf('role="radiogroup"');
-  const selectIdx = byokHtml.indexOf('<select');
-  assert.ok(rgStart > -1 && selectIdx > -1, 'Both radiogroup and select must be rendered');
+  const selectIdx = byokHtml.indexOf('role="combobox"');
+  assert.ok(rgStart > -1 && selectIdx > -1, 'Both radiogroup and Select combobox must be rendered');
   const betweenRgAndSelect = byokHtml.slice(rgStart, selectIdx);
-  assert.match(betweenRgAndSelect, /<\/div>/, '<select> must be rendered outside role="radiogroup"');
+  assert.match(betweenRgAndSelect, /<\/div>/, 'Select combobox must be rendered outside role="radiogroup"');
 });
 
 test('ModelPickerCombobox and StageModelPopover use shared Combobox and omit dangling aria-controls when closed', async () => {
@@ -692,11 +692,11 @@ createRoot(document.getElementById('root')).render(<CompositeHarness />);
       const rg = document.querySelector('#sec-byok [role="radiogroup"]');
       return {
         hasLabel: Boolean(rg?.getAttribute('aria-label')?.trim()),
-        selectInsideRadioGroup: Boolean(rg?.querySelector('select')),
+        selectInsideRadioGroup: Boolean(rg?.querySelector('select, [role="combobox"]')),
       };
     })()`);
     assert.equal(byokStructure.hasLabel, true, 'OnboardingByokBrainForm RadioGroup must have non-empty aria-label');
-    assert.equal(byokStructure.selectInsideRadioGroup, false, '<select> must not be inside role="radiogroup"');
+    assert.equal(byokStructure.selectInsideRadioGroup, false, 'Select must not be inside role="radiogroup"');
 
     await cdp.eval(`document.querySelector('#sec-byok [role="radio"][aria-checked="true"]').focus()`);
     const initialRadioText = await cdp.eval<string | null>(

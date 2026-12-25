@@ -1111,6 +1111,13 @@ export interface CoreSharedCapabilitiesDeps {
       prompt?: string;
       cadence?: ManagedScheduledCadence;
       scheduleText?: string;
+      timeOfDay?: string;
+      minuteOfHour?: number;
+      daysOfWeek?: number[];
+      dayOfMonth?: number;
+      monthOfYear?: number;
+      runDate?: string;
+      endDate?: string | null;
     },
     ctx: SharedCapabilityContext,
   ) => Promise<Record<string, unknown>> | Record<string, unknown>;
@@ -1348,13 +1355,42 @@ export function createCoreSharedCapabilities(
           },
           cadence: {
             type: 'string',
-            enum: ['hourly', 'daily', 'weekly', 'custom'],
+            enum: ['once', 'hourly', 'daily', 'weekly', 'monthly', 'yearly', 'custom'],
             description: 'Recurrence cadence for scheduled tasks.',
           },
           scheduleText: {
             type: 'string',
             description:
-              'Human-readable schedule rule, including local clock time when applicable (e.g. "每天08:30 左右执行", "每周一 09:00", "每小时自动执行", or custom condition).',
+              'Human-readable schedule rule, including local clock time when applicable (e.g. "每天 8:30 AM", "每周 周一, 周三, 周五 8:30 AM", "每小时 :00", or custom condition).',
+          },
+          timeOfDay: {
+            type: 'string',
+            description: 'Local 24-hour clock time "HH:MM" (e.g. "08:30").',
+          },
+          minuteOfHour: {
+            type: 'number',
+            description: 'Minute past the hour 0..59 for hourly cadence (e.g. 0, 15, 30, 45).',
+          },
+          daysOfWeek: {
+            type: 'array',
+            items: { type: 'number' },
+            description: 'ISO weekdays 1..7 (1=Mon .. 7=Sun) for weekly cadence.',
+          },
+          dayOfMonth: {
+            type: 'number',
+            description: 'Day of month 1..31 for monthly or yearly cadence.',
+          },
+          monthOfYear: {
+            type: 'number',
+            description: 'Month of year 1..12 for yearly cadence.',
+          },
+          runDate: {
+            type: 'string',
+            description: 'Plain date "YYYY-MM-DD" for once cadence.',
+          },
+          endDate: {
+            type: 'string',
+            description: 'Optional inclusive end date "YYYY-MM-DD" for repeating cadences (omit for never).',
           },
         },
         required: ['action'],
@@ -1410,9 +1446,12 @@ export function createCoreSharedCapabilities(
           }
           const rawCadence = typeof args.cadence === 'string' ? args.cadence.trim() : '';
           const cadence: ManagedScheduledCadence | undefined =
+            rawCadence === 'once' ||
             rawCadence === 'hourly' ||
             rawCadence === 'daily' ||
             rawCadence === 'weekly' ||
+            rawCadence === 'monthly' ||
+            rawCadence === 'yearly' ||
             rawCadence === 'custom'
               ? rawCadence
               : undefined;
@@ -1431,6 +1470,27 @@ export function createCoreSharedCapabilities(
               ...(cadence ? { cadence } : {}),
               ...(typeof args.scheduleText === 'string'
                 ? { scheduleText: args.scheduleText.trim() }
+                : {}),
+              ...(typeof args.timeOfDay === 'string' && args.timeOfDay.trim()
+                ? { timeOfDay: args.timeOfDay.trim() }
+                : {}),
+              ...(typeof args.minuteOfHour === 'number'
+                ? { minuteOfHour: args.minuteOfHour }
+                : {}),
+              ...(Array.isArray(args.daysOfWeek)
+                ? {
+                    daysOfWeek: args.daysOfWeek.filter(
+                      (v): v is number => typeof v === 'number' && Number.isInteger(v),
+                    ),
+                  }
+                : {}),
+              ...(typeof args.dayOfMonth === 'number' ? { dayOfMonth: args.dayOfMonth } : {}),
+              ...(typeof args.monthOfYear === 'number' ? { monthOfYear: args.monthOfYear } : {}),
+              ...(typeof args.runDate === 'string' && args.runDate.trim()
+                ? { runDate: args.runDate.trim() }
+                : {}),
+              ...(typeof args.endDate === 'string'
+                ? { endDate: args.endDate.trim() || null }
                 : {}),
             },
             ctx,

@@ -131,6 +131,46 @@ test('resolveOnboardingFromServer requires agentConfigured when present and pres
     }),
     'skip',
   );
+
+  // Already-completed workspace (`onboardingCompleted: true`) or Hub without BootstrapManager (`bootstrap: undefined`)
+  // skips onboarding immediately instead of hanging 19s on idle VM or reopening legacy runtime install UI
+  assert.equal(
+    resolveOnboardingFromServer({
+      status: {
+        ok: true,
+        spaceInitialized: true,
+        onboardingCompleted: true,
+        agentConfigured: true,
+        bootstrap: { phase: 'idle', ready: false },
+      },
+    }),
+    'skip',
+  );
+  assert.equal(
+    resolveOnboardingFromServer({
+      status: {
+        ok: true,
+        spaceInitialized: true,
+        agentConfigured: true,
+        vm: { waylandReady: false, vmRunning: false },
+      },
+    }),
+    'skip',
+  );
+
+  // Even when onboardingCompleted is true, active engine recovery or error still surfaces recovery UI
+  assert.equal(
+    resolveOnboardingFromServer({
+      status: {
+        ok: true,
+        spaceInitialized: true,
+        onboardingCompleted: true,
+        agentConfigured: true,
+        bootstrap: { phase: 'need_container_cli' },
+      },
+    }),
+    'open',
+  );
 });
 
 test('runOnboardingProbe returns open immediately when agentConfigured is false during silent prewarm', async () => {

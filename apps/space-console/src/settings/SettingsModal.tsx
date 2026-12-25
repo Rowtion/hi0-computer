@@ -1,14 +1,27 @@
 import {
+  Activity,
   AlertTriangle,
+  BookOpen,
+  Bug,
   Check,
   ChevronLeft,
   ChevronRight,
   ExternalLink,
+  FileText,
+  FolderOpen,
+  Globe,
+  Info,
+  Mic,
   Moon,
+  Palette,
+  Plug,
+  RefreshCw,
   RotateCcw,
+  Shield,
   Sun,
   SunMoon,
   Trash2,
+  Wrench,
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -31,8 +44,10 @@ import {
 import { Hi0ComputerMark } from '../components/Hi0BootLogo';
 import { OverlayDragStrip } from '../components/OverlayDragStrip';
 import { SurfaceErrorBoundary } from '../components/SurfaceErrorBoundary';
+import { TechnicalDetailsDisclosure } from '../components/TechnicalDetailsDisclosure';
 import { RollingNumber } from '../agent-island';
 import { useActionFeedback } from '../lib/action-feedback';
+import { formatUserError } from '../lib/error-format';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { hubFetch } from '../lib/hub-auth';
 import {
@@ -42,17 +57,14 @@ import {
   type Hi0UpdateInfo,
 } from '../lib/use-in-app-updater';
 import { useI18n, type LocaleId, type MessageKey } from '../i18n';
-import {
-  useOrbDefaultInteraction,
-  usePreferredLiveVoice,
-} from '../managed-agent/live-subtitle-style';
+import { usePreferredLiveVoice } from '../managed-agent/live-subtitle-style';
 import type { OnboardingSetupStep, ThemePreference } from '../onboarding/Hi0Onboarding';
 import { AgentModelsSettingsSection } from './AgentModelsSettingsSection';
 import { ConnectorsSettingsSection } from './ConnectorsSettingsSection';
 import { DiagnosticsSettingsSection } from './DiagnosticsSettingsSection';
 import { HI0_DOCS_URL, HI0_ISSUES_URL } from './diagnostics-helpers';
 import { ExternalAgentAccessRow } from './ExternalAgentAccessRow';
-import { ResourcesSettingsSection } from './ResourcesSettingsSection';
+import { NetworkSettingsSection } from './NetworkSettingsSection';
 import { VoiceAndOrbSettingsSection } from './VoiceAndOrbSettingsSection';
 import { WallpaperSettingsSection } from './WallpaperSettingsSection';
 import { UninstallSection } from './UninstallSection';
@@ -85,14 +97,14 @@ export interface RuntimeGpuInfo {
 
 const ROUTE_TITLE_KEYS: Record<SettingsRouteId, MessageKey> = {
   general: 'settings.route.general',
-  'general/about': 'settings.route.generalAbout',
+  'general/about': 'settings.about.rowTitleUnified',
   'general/diagnostics': 'settings.route.generalDiagnostics',
   'general/licenses': 'settings.route.generalLicenses',
   'general/maintenance': 'settings.route.generalMaintenance',
-  appearance: 'settings.route.appearance',
-  voice: 'settings.route.voice',
-  agent: 'settings.route.agent',
-  connectors: 'settings.route.connectors',
+  appearance: 'settings.appearance.rowTitleUnified',
+  voice: 'settings.voice.rowTitleShort',
+  agent: 'settings.section.models',
+  connectors: 'settings.connectors.rowTitle',
   mcp: 'settings.cat.mcp',
   network: 'settings.route.network',
 };
@@ -165,8 +177,6 @@ export function SettingsModal({
   egressMode = 'all',
   onAgentChanged,
   onOpenMcpConnect,
-  onOpenOnboarding,
-  onReplayVoiceBootstrap,
   onOpenSpaceFinder,
   onChangeSpaceDir,
   initialUpdateInfo = null,
@@ -177,7 +187,6 @@ export function SettingsModal({
   const { announce } = useLiveAnnouncer();
   const { notifyWarning } = useActionFeedback();
   const preferredVoice = usePreferredLiveVoice();
-  const orbDefaultInteraction = useOrbDefaultInteraction();
   const [route, setRoute] = useState<SettingsRouteId>(() =>
     resolveVisibleRoute(requestedRoute?.route),
   );
@@ -188,6 +197,7 @@ export function SettingsModal({
   const [browserClearStatus, setBrowserClearStatus] = useState<'idle' | 'done' | 'error'>('idle');
   const [updateInfo, setUpdateInfo] = useState<Hi0UpdateInfo | null>(initialUpdateInfo);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [connectedConnectorsCount, setConnectedConnectorsCount] = useState(0);
   const reducedMotion = useReducedMotion() ?? false;
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const clearBrowserTriggerRef = useRef<HTMLButtonElement | null>(null);
@@ -209,6 +219,32 @@ export function SettingsModal({
       setUpdateInfo((prev) => prev ?? initialUpdateInfo);
     }
   }, [initialUpdateInfo]);
+
+  const refreshConnectorsCount = useCallback(async () => {
+    try {
+      const res = await hubFetch('/api/connectors/status');
+      if (!res.ok) return;
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        github?: { connected?: boolean };
+        slack?: { connected?: boolean };
+        telegram?: { connected?: boolean };
+      } | null;
+      if (!data?.ok) return;
+      const count =
+        (data.github?.connected ? 1 : 0) +
+        (data.slack?.connected ? 1 : 0) +
+        (data.telegram?.connected ? 1 : 0);
+      setConnectedConnectorsCount(count);
+    } catch {
+      // Ignore offline/bootstrap transient status fetch errors
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    void refreshConnectorsCount();
+  }, [open, refreshConnectorsCount]);
 
   const {
     updater: inAppUpdater,
@@ -271,6 +307,14 @@ export function SettingsModal({
 
   const currentRoute = route;
   const isDetailRoute = isDetailSettingsRoute(currentRoute);
+  const backTargetRoute: SettingsRouteId =
+    currentRoute === 'general/diagnostics' || currentRoute === 'general/licenses'
+      ? 'general/about'
+      : 'general';
+  const backTargetLabel =
+    backTargetRoute === 'general/about'
+      ? t('settings.about.rowTitleUnified')
+      : t('settings.unifiedTitle');
 
   const navigate = useCallback((next: SettingsRouteId) => {
     setRoute(resolveVisibleRoute(next));
@@ -283,10 +327,9 @@ export function SettingsModal({
       : effectiveThemePref === 'dark'
         ? t('settings.appearance.dark')
         : t('settings.appearance.auto');
-  const orbModeLabel =
-    orbDefaultInteraction === 'text'
-      ? t('settings.voice.orbModeText')
-      : t('settings.voice.orbModeVoice');
+  const activeLanguageLabel =
+    locales.find((opt) => opt.id === locale)?.autonym ?? locale;
+
   const applyThemePref = (next: ThemePreference) => {
     if (onThemePreferenceChange) {
       onThemePreferenceChange(next);
@@ -310,12 +353,21 @@ export function SettingsModal({
         await setLocale(prevLocale, { persist: false });
         notifyWarning(
           t('feedback.languageSaveFailed'),
-          data?.error ?? t('desktop.error.serviceUnavailable'),
+          formatUserError(data?.error, {
+            fallbackMessage: t('desktop.error.serviceUnavailable'),
+            locale: prevLocale,
+          }).summary,
         );
       }
-    } catch {
+    } catch (err) {
       await setLocale(prevLocale, { persist: false });
-      notifyWarning(t('feedback.languageSaveFailed'), t('desktop.error.serviceUnavailable'));
+      notifyWarning(
+        t('feedback.languageSaveFailed'),
+        formatUserError(err, {
+          fallbackMessage: t('desktop.error.serviceUnavailable'),
+          locale: prevLocale,
+        }).summary,
+      );
     } finally {
       setSavingLang(false);
     }
@@ -344,6 +396,10 @@ export function SettingsModal({
       setClearingBrowserData(false);
     }
   };
+
+  const hasAvailableUpdate = Boolean(
+    updateInfo?.updateAvailable && updateInfo.latestVersion,
+  );
 
   if (!open) return null;
 
@@ -379,7 +435,7 @@ export function SettingsModal({
         }}
       >
         <div className="hi0-macset">
-          {/* Unified Single-Column Preferences Sheet */}
+          {/* Unified Single-Column Material Design 3 Preferences Sheet */}
           <div className="hi0-macset__main">
             <header className="hi0-macset__topbar">
               {isDetailRoute ? (
@@ -388,10 +444,10 @@ export function SettingsModal({
                   variant="ghost"
                   size="sm"
                   className="hi0-macset__back-crumb"
-                  onClick={() => setRoute('general')}
+                  onClick={() => setRoute(backTargetRoute)}
                 >
                   <ChevronLeft size={15} aria-hidden="true" />
-                  <span>{t('settings.unifiedTitle')}</span>
+                  <span>{backTargetLabel}</span>
                 </Button>
               ) : null}
               <h2 className="hi0-macset__title">
@@ -423,33 +479,29 @@ export function SettingsModal({
                 >
                   {!isDetailRoute ? (
                     <>
-                      {/* 1. Account & Built-in Models */}
+                      {/* 1. Models & Services */}
                       <section className="hi0-macset__section">
                         <h3 className="hi0-macset__section-label">
-                          {t('settings.section.account')}
+                          {t('settings.section.models')}
                         </h3>
                         <SurfaceErrorBoundary
-                          surfaceName={t('settings.section.account')}
+                          surfaceName={t('settings.section.models')}
                           resetKey={currentRoute}
                         >
                           <AgentModelsSettingsSection
                             active={open && !isDetailRoute}
                             onChanged={onAgentChanged}
-                            onOpenOnboarding={(step) => {
-                              onOpenChange(false);
-                              onOpenOnboarding?.(step);
-                            }}
                           />
                         </SurfaceErrorBoundary>
                       </section>
 
-                      {/* 2. Personalization & Integrations */}
+                      {/* 2. Preferences & Connections */}
                       <section className="hi0-macset__section">
                         <h3 className="hi0-macset__section-label">
-                          {t('settings.section.personalization')}
+                          {t('settings.section.preferences')}
                         </h3>
                         <SurfaceErrorBoundary
-                          surfaceName={t('settings.section.personalization')}
+                          surfaceName={t('settings.section.preferences')}
                           resetKey={currentRoute}
                         >
                           <div className="hi0-macset__group">
@@ -458,17 +510,24 @@ export function SettingsModal({
                               data-route-link="appearance"
                               onClick={() => navigate('appearance')}
                             >
-                              <span className="hi0-macset__row-text">
-                                <span className="hi0-macset__row-title">
-                                  {t('settings.cat.appearance')}
+                              <span className="hi0-macset__row-left">
+                                <span className="hi0-macset__row-icon" aria-hidden="true">
+                                  <Palette size={17} strokeWidth={1.9} />
                                 </span>
-                                <span className="hi0-macset__row-sub">
-                                  {t('settings.appearance.rowDesc')}
+                                <span className="hi0-macset__row-text">
+                                  <span className="hi0-macset__row-title">
+                                    {t('settings.appearance.rowTitleUnified')}
+                                  </span>
+                                  <span className="hi0-macset__row-sub">
+                                    {t('settings.appearance.rowDescUnified')}
+                                  </span>
                                 </span>
                               </span>
                               <span className="hi0-macset__row-right">
-                                <span>{themeLabel}</span>
-                                <ChevronRight size={14} aria-hidden="true" />
+                                <span>
+                                  {themeLabel} · {activeLanguageLabel}
+                                </span>
+                                <ChevronRight size={15} aria-hidden="true" />
                               </span>
                             </ChromeButton>
 
@@ -477,19 +536,22 @@ export function SettingsModal({
                               data-route-link="voice"
                               onClick={() => navigate('voice')}
                             >
-                              <span className="hi0-macset__row-text">
-                                <span className="hi0-macset__row-title">
-                                  {t('settings.voice.rowTitle')}
+                              <span className="hi0-macset__row-left">
+                                <span className="hi0-macset__row-icon" aria-hidden="true">
+                                  <Mic size={17} strokeWidth={1.9} />
                                 </span>
-                                <span className="hi0-macset__row-sub">
-                                  {t('settings.voice.rowDesc')}
+                                <span className="hi0-macset__row-text">
+                                  <span className="hi0-macset__row-title">
+                                    {t('settings.voice.rowTitleShort')}
+                                  </span>
+                                  <span className="hi0-macset__row-sub">
+                                    {t('settings.voice.rowDescShort')}
+                                  </span>
                                 </span>
                               </span>
                               <span className="hi0-macset__row-right">
-                                <span>
-                                  {preferredVoice} · {orbModeLabel}
-                                </span>
-                                <ChevronRight size={14} aria-hidden="true" />
+                                <span>{preferredVoice}</span>
+                                <ChevronRight size={15} aria-hidden="true" />
                               </span>
                             </ChromeButton>
 
@@ -498,26 +560,42 @@ export function SettingsModal({
                               data-route-link="connectors"
                               onClick={() => navigate('connectors')}
                             >
-                              <span className="hi0-macset__row-text">
-                                <span className="hi0-macset__row-title">
-                                  {t('settings.connectors.rowTitle')}
+                              <span className="hi0-macset__row-left">
+                                <span className="hi0-macset__row-icon" aria-hidden="true">
+                                  <Plug size={17} strokeWidth={1.9} />
                                 </span>
-                                <span className="hi0-macset__row-sub">
-                                  {t('settings.connectors.rowDesc')}
+                                <span className="hi0-macset__row-text">
+                                  <span className="hi0-macset__row-title">
+                                    {t('settings.connectors.rowTitle')}
+                                  </span>
+                                  <span className="hi0-macset__row-sub">
+                                    {t('settings.connectors.rowDesc')}
+                                  </span>
                                 </span>
                               </span>
                               <span className="hi0-macset__row-right">
-                                <Badge size="sm" tone="neutral">
-                                  {t('settings.connectors.availableBadge', { count: 3 })}
-                                </Badge>
-                                <ChevronRight size={14} aria-hidden="true" />
+                                {connectedConnectorsCount > 0 ? (
+                                  <Badge size="sm" tone="success">
+                                    {t('settings.connectors.connectedCountBadge', {
+                                      count: connectedConnectorsCount,
+                                    })}
+                                  </Badge>
+                                ) : (
+                                  <span>{t('settings.connectors.notConnected')}</span>
+                                )}
+                                <ChevronRight size={15} aria-hidden="true" />
                               </span>
                             </ChromeButton>
+
+                            <ExternalAgentAccessRow
+                              active={open && !isDetailRoute}
+                              onChanged={onAgentChanged}
+                            />
                           </div>
                         </SurfaceErrorBoundary>
                       </section>
 
-                      {/* 3. System (External Agent Access + Language + Network & Firewall + About + Workspace + Updates + Diagnostics + Licenses + Maintenance) */}
+                      {/* 3. System (4 crisp M3 rows: Workspace, Network & Firewall, Maintenance, About Hi0) */}
                       <section className="hi0-macset__section">
                         <h3 className="hi0-macset__section-label">
                           {t('settings.section.system')}
@@ -527,864 +605,929 @@ export function SettingsModal({
                           resetKey={currentRoute}
                         >
                           <div className="hi0-macset__group">
-                      <ExternalAgentAccessRow
-                        active={open && !isDetailRoute}
-                        onChanged={onAgentChanged}
-                      />
-
-                      <div className="hi0-macset__row" data-setting-row="language">
-                        <div className="hi0-macset__row-text">
-                          <span className="hi0-macset__row-title">
-                            {t('settings.general.language')}
-                          </span>
-                        </div>
-                        <div className="hi0-macset__row-right">
-                          {locales.length <= 3 ? (
-                            <SegmentedControl
-                              label={t('settings.general.language')}
-                              value={locale}
-                              options={locales.map((opt) => ({
-                                value: opt.id,
-                                label: opt.autonym,
-                              }))}
-                              onValueChange={(next) => {
-                                if (!savingLang && next !== locale) {
-                                  void handleSelectLanguage(next as LocaleId);
-                                }
-                              }}
-                            />
-                          ) : (
-                            <Select
-                              size="sm"
-                              hideLabel
-                              label={t('settings.general.language')}
-                              value={locale}
-                              disabled={savingLang}
-                              options={locales.map((opt) => ({
-                                value: opt.id,
-                                label: opt.autonym,
-                              }))}
-                              onValueChange={(next) =>
-                                void handleSelectLanguage(next as LocaleId)
-                              }
-                            />
-                          )}
-                        </div>
-                      </div>
-
-                      <button
-                        type="button"
-                        className="hi0-macset__row hi0-macset__row--drill"
-                        data-route-link="network"
-                        onClick={() => navigate('network')}
-                      >
-                        <span className="hi0-macset__row-text">
-                          <span className="hi0-macset__row-title">
-                            {t('settings.cat.network')}
-                          </span>
-                          <span className="hi0-macset__row-sub">
-                            {t('settings.network.desc')}
-                          </span>
-                        </span>
-                        <span className="hi0-macset__row-right">
-                          <Badge
-                            size="sm"
-                            tone={
-                              egressMode === 'none'
-                                ? 'warning'
-                                : egressMode === 'allowlist'
-                                  ? 'info'
-                                  : 'success'
-                            }
-                          >
-                            {egressMode === 'none'
-                              ? t('settings.network.modeNone')
-                              : egressMode === 'allowlist'
-                                ? t('settings.network.modeAllowlist')
-                                : t('settings.network.modeAll')}
-                          </Badge>
-                          <ChevronRight size={14} aria-hidden="true" />
-                        </span>
-                      </button>
-
-                      <ChromeButton
-                        className="hi0-macset__row hi0-macset__row--drill"
-                        data-route-link="general/about"
-                        onClick={() => navigate('general/about')}
-                      >
-                        <span className="hi0-macset__row-text">
-                          <span className="hi0-macset__row-title">
-                            {t('settings.general.about')}
-                          </span>
-                        </span>
-                        <span className="hi0-macset__row-right">
-                          <span className="hi0-macset__mono">Hi0 v{HI0_OS_VERSION}</span>
-                          <ChevronRight size={14} aria-hidden="true" />
-                        </span>
-                      </ChromeButton>
-
-                      {workspaceDir ? (
-                        <div className="hi0-macset__row">
-                          <div className="hi0-macset__row-text">
-                            <span className="hi0-macset__row-title">
-                              {t('settings.general.workspaceFolder')}
-                            </span>
-                            <span
-                              className="hi0-macset__row-sub hi0-macset__mono hi0-macset__workspace-path"
-                              title={workspaceDir}
-                            >
-                              {workspaceDir}
-                            </span>
-                          </div>
-                          <div className="hi0-macset__row-right">
-                            {onOpenSpaceFinder ? (
-                              <Button size="sm" variant="secondary" onClick={onOpenSpaceFinder}>
-                                {t('settings.general.openFolder')}
-                              </Button>
-                            ) : null}
-                            {onChangeSpaceDir &&
-                            typeof window !== 'undefined' &&
-                            typeof window.hi0Native?.pickFolder === 'function' ? (
-                              <Button size="sm" variant="secondary" onClick={onChangeSpaceDir}>
-                                {t('settings.general.changeFolder')}
-                              </Button>
-                            ) : null}
-                          </div>
-                        </div>
-                      ) : null}
-
-                      {(() => {
-                        const canSelf = Boolean(updateInfo?.canSelfUpdate || hubSelfUpdate);
-                        const upPhase = inAppUpdater?.phase ?? 'idle';
-                        const upBusy =
-                          upPhase === 'downloading' ||
-                          upPhase === 'verifying' ||
-                          upPhase === 'applying';
-                        const upSpeed = inAppUpdater ? formatUpdateSpeed(inAppUpdater.speedBps) : '';
-                        const statusText = checkingUpdate
-                          ? t('settings.update.checking')
-                          : upPhase === 'downloading'
-                            ? upSpeed
-                              ? t('settings.update.downloadingSpeed', {
-                                  percent: inAppUpdater?.percent ?? 0,
-                                  speed: upSpeed,
-                                })
-                              : t('settings.update.downloading', {
-                                  percent: inAppUpdater?.percent ?? 0,
-                                })
-                            : upPhase === 'verifying'
-                              ? t('settings.update.verifying')
-                              : upPhase === 'ready_to_restart'
-                                ? t('settings.update.readyVersion', {
-                                    version:
-                                      inAppUpdater?.targetVersion ?? updateInfo?.latestVersion ?? '',
-                                  })
-                                : upPhase === 'applying'
-                                  ? t('settings.update.restarting')
-                                  : upPhase === 'error'
-                                    ? inAppUpdater?.error || t('settings.update.failed')
-                                    : updateInfo?.updateAvailable && updateInfo.latestVersion
-                                      ? t('settings.update.availableVersion', {
-                                          version: updateInfo.latestVersion,
-                                        })
-                                      : updateInfo?.ok
-                                        ? t('settings.update.upToDateVersion', {
-                                            version: updateInfo.currentVersion,
-                                          })
-                                        : `v${updateInfo?.currentVersion ?? HI0_OS_VERSION}`;
-                        const hasAvail = Boolean(
-                          updateInfo?.updateAvailable && updateInfo.latestVersion,
-                        );
-                        return (
-                          <div className="hi0-macset__row hi0-macset__row--update">
-                            <div className="hi0-macset__update-main">
-                              <div className="hi0-macset__row-text">
-                                <span className="hi0-macset__row-title-line">
-                                  <span className="hi0-macset__row-title">
-                                    {t('settings.update.title')}
+                            {workspaceDir ? (
+                              <div className="hi0-macset__row">
+                                <div className="hi0-macset__row-left">
+                                  <span className="hi0-macset__row-icon" aria-hidden="true">
+                                    <FolderOpen size={17} strokeWidth={1.9} />
                                   </span>
-                                  {hasAvail ? (
-                                    <Badge size="sm" tone="danger">
-                                      1
-                                    </Badge>
-                                  ) : null}
-                                </span>
-                                <span className="hi0-macset__row-sub hi0-macset__mono">
-                                  {statusText}
-                                </span>
-                              </div>
-                              <div className="hi0-macset__row-right">
-                                {canSelf && upPhase === 'ready_to_restart' ? (
-                                  <Button
-                                    size="sm"
-                                    variant="primary"
-                                    onClick={() => void applyInAppUpdate()}
-                                  >
-                                    {t('settings.update.restartAction')}
-                                  </Button>
-                                ) : canSelf && upPhase === 'error' && inAppUpdater?.retryable ? (
-                                  <Button
-                                    size="sm"
-                                    variant="secondary"
-                                    onClick={() => {
-                                      if (inAppUpdater.stagedAppPath) {
-                                        void applyInAppUpdate();
-                                      } else if (updateInfo) {
-                                        void startInAppUpdate(updateInfo);
-                                      } else {
-                                        void handleCheckUpdate(true);
-                                      }
-                                    }}
-                                  >
-                                    {t('errorBoundary.retry')}
-                                  </Button>
-                                ) : hasAvail && updateInfo ? (
-                                  canSelf ? (
-                                    <button
-                                      type="button"
-                                      className="hi0-update-progress-btn"
-                                      data-busy={upBusy}
-                                      disabled={upBusy}
-                                      onClick={() => void startInAppUpdate(updateInfo)}
+                                  <div className="hi0-macset__row-text">
+                                    <span className="hi0-macset__row-title">
+                                      {t('settings.general.workspaceFolder')}
+                                    </span>
+                                    <span
+                                      className="hi0-macset__row-sub hi0-macset__mono hi0-macset__workspace-path"
+                                      title={workspaceDir}
                                     >
-                                      {upBusy ? (
-                                        <m.span
-                                          className="hi0-update-progress-btn__fill"
-                                          initial={false}
-                                          animate={{
-                                            scaleX:
-                                              upPhase === 'downloading'
-                                                ? Math.max(
-                                                    0.06,
-                                                    Math.min(1, (inAppUpdater?.percent ?? 0) / 100),
-                                                  )
-                                                : 1,
-                                          }}
-                                          transition={
-                                            reducedMotion
-                                              ? { duration: 0.08 }
-                                              : { type: 'spring', stiffness: 240, damping: 28 }
-                                          }
-                                          aria-hidden="true"
-                                        />
-                                      ) : null}
-                                      <span
-                                        className={
-                                          upBusy
-                                            ? 'hi0-update-progress-btn__label hi0-shimmer-text'
-                                            : 'hi0-update-progress-btn__label'
-                                        }
-                                      >
-                                        {upPhase === 'downloading' ? (
-                                          (() => {
-                                            const slot = '__HI0_PERCENT__';
-                                            const [prefix, suffix = ''] = t(
-                                              'settings.update.updatingProgress',
-                                              { percent: slot },
-                                            ).split(slot);
-                                            return (
-                                              <>
-                                                {prefix}
-                                                <RollingNumber
-                                                  value={`${inAppUpdater?.percent ?? 0}%`}
-                                                />
-                                                {suffix}
-                                              </>
-                                            );
-                                          })()
-                                        ) : upBusy ? (
-                                          t('settings.update.verifying')
-                                        ) : (
-                                          t('settings.update.updateNow')
-                                        )}
-                                      </span>
-                                    </button>
-                                  ) : (
+                                      {workspaceDir}
+                                    </span>
+                                  </div>
+                                </div>
+                                <div className="hi0-macset__row-right">
+                                  {onOpenSpaceFinder ? (
                                     <Button
                                       size="sm"
-                                      variant="primary"
-                                      onClick={() =>
-                                        void openUpdateExternalUrl(
-                                          updateInfo.downloadUrl || updateInfo.releaseUrl,
-                                        )
-                                      }
+                                      variant="secondary"
+                                      onClick={onOpenSpaceFinder}
                                     >
-                                      {t('settings.update.downloadAction')}
+                                      {t('settings.general.openFolder')}
                                     </Button>
-                                  )
-                                ) : (
-                                  <Button
-                                    size="sm"
-                                    variant="secondary"
-                                    disabled={checkingUpdate}
-                                    onClick={() => void handleCheckUpdate(true)}
-                                  >
-                                    {t('settings.update.checkAction')}
-                                  </Button>
-                                )}
+                                  ) : null}
+                                  {onChangeSpaceDir &&
+                                  typeof window !== 'undefined' &&
+                                  typeof window.hi0Native?.pickFolder === 'function' ? (
+                                    <Button
+                                      size="sm"
+                                      variant="secondary"
+                                      onClick={onChangeSpaceDir}
+                                    >
+                                      {t('settings.general.changeFolder')}
+                                    </Button>
+                                  ) : null}
+                                </div>
                               </div>
-                            </div>
-                            {upPhase === 'error' && inAppUpdater?.errorDetail ? (
-                              <details className="hi0-macset__error-details">
-                                <summary>{t('errorBoundary.detailsShow')}</summary>
-                                <pre>{inAppUpdater.errorDetail}</pre>
-                              </details>
                             ) : null}
-                            {hasAvail && updateInfo?.notes ? (
-                              <div className="hi0-macset__update-notes">{updateInfo.notes}</div>
-                            ) : null}
-                          </div>
-                        );
-                      })()}
 
-                      <button
-                        type="button"
-                        className="hi0-macset__row hi0-macset__row--drill"
-                        onClick={() => navigate('general/diagnostics')}
-                      >
-                        <span className="hi0-macset__row-text">
-                          <span className="hi0-macset__row-title">
-                            {t('settings.general.diagnostics')}
-                          </span>
-                          <span className="hi0-macset__row-sub">
-                            {t('settings.general.diagnosticsDesc')}
-                          </span>
-                        </span>
-                        <span className="hi0-macset__row-right">
-                          <ChevronRight size={14} aria-hidden="true" />
-                        </span>
-                      </button>
+                            <ChromeButton
+                              type="button"
+                              className="hi0-macset__row hi0-macset__row--drill"
+                              data-route-link="network"
+                              onClick={() => navigate('network')}
+                            >
+                              <span className="hi0-macset__row-left">
+                                <span className="hi0-macset__row-icon" aria-hidden="true">
+                                  <Shield size={17} strokeWidth={1.9} />
+                                </span>
+                                <span className="hi0-macset__row-text">
+                                  <span className="hi0-macset__row-title">
+                                    {t('settings.cat.network')}
+                                  </span>
+                                  <span className="hi0-macset__row-sub">
+                                    {t('settings.network.desc')}
+                                  </span>
+                                </span>
+                              </span>
+                              <span className="hi0-macset__row-right">
+                                <span>
+                                  {egressMode === 'none'
+                                    ? t('settings.network.modeNone')
+                                    : egressMode === 'allowlist'
+                                      ? t('settings.network.modeAllowlist')
+                                      : t('settings.network.modeAll')}
+                                </span>
+                                <ChevronRight size={15} aria-hidden="true" />
+                              </span>
+                            </ChromeButton>
 
-                      <button
-                        type="button"
-                        className="hi0-macset__row hi0-macset__row--drill"
-                        onClick={() => navigate('general/licenses')}
-                      >
-                        <span className="hi0-macset__row-text">
-                          <span className="hi0-macset__row-title">
-                            {t('settings.about.openSourceLicenses')}
-                          </span>
-                          <span className="hi0-macset__row-sub">
-                            {t('settings.about.openSourceLicensesDesc')}
-                          </span>
-                        </span>
-                        <span className="hi0-macset__row-right">
-                          <ChevronRight size={14} aria-hidden="true" />
-                        </span>
-                      </button>
+                            <ChromeButton
+                              type="button"
+                              className="hi0-macset__row hi0-macset__row--drill"
+                              data-route-link="general/maintenance"
+                              onClick={() => navigate('general/maintenance')}
+                            >
+                              <span className="hi0-macset__row-left">
+                                <span className="hi0-macset__row-icon" aria-hidden="true">
+                                  <Wrench size={17} strokeWidth={1.9} />
+                                </span>
+                                <span className="hi0-macset__row-text">
+                                  <span className="hi0-macset__row-title">
+                                    {t('settings.general.maintenanceTitle')}
+                                  </span>
+                                  <span className="hi0-macset__row-sub">
+                                    {t('settings.general.maintenanceDesc')}
+                                  </span>
+                                </span>
+                              </span>
+                              <span className="hi0-macset__row-right">
+                                <ChevronRight size={15} aria-hidden="true" />
+                              </span>
+                            </ChromeButton>
 
-                      <button
-                        type="button"
-                        className="hi0-macset__row hi0-macset__row--drill"
-                        data-route-link="general/maintenance"
-                        onClick={() => navigate('general/maintenance')}
-                      >
-                        <span className="hi0-macset__row-text">
-                          <span className="hi0-macset__row-title">
-                            {t('settings.general.maintenanceTitle')}
-                          </span>
-                          <span className="hi0-macset__row-sub">
-                            {t('settings.general.maintenanceDesc')}
-                          </span>
-                        </span>
-                        <span className="hi0-macset__row-right">
-                          <ChevronRight size={14} aria-hidden="true" />
-                        </span>
-                      </button>
+                            <ChromeButton
+                              className="hi0-macset__row hi0-macset__row--drill"
+                              data-route-link="general/about"
+                              onClick={() => navigate('general/about')}
+                            >
+                              <span className="hi0-macset__row-left">
+                                <span className="hi0-macset__row-icon" aria-hidden="true">
+                                  <Info size={17} strokeWidth={1.9} />
+                                </span>
+                                <span className="hi0-macset__row-text">
+                                  <span className="hi0-macset__row-title">
+                                    {t('settings.about.rowTitleUnified')}
+                                  </span>
+                                  <span className="hi0-macset__row-sub">
+                                    {t('settings.about.rowDescUnified')}
+                                  </span>
+                                </span>
+                              </span>
+                              <span className="hi0-macset__row-right">
+                                {hasAvailableUpdate && updateInfo?.latestVersion ? (
+                                  <Badge size="sm" tone="info">
+                                    {t('settings.update.availableVersion', {
+                                      version: updateInfo.latestVersion,
+                                    })}
+                                  </Badge>
+                                ) : (
+                                  <span className="hi0-macset__mono">v{HI0_OS_VERSION}</span>
+                                )}
+                                <ChevronRight size={15} aria-hidden="true" />
+                              </span>
+                            </ChromeButton>
                           </div>
                         </SurfaceErrorBoundary>
                       </section>
                     </>
                   ) : null}
 
-                {/* Network & Firewall */}
-                {currentRoute === 'network' ? (
-                  <ResourcesSettingsSection
-                    active={open && currentRoute === 'network'}
-                    restarting={restarting}
-                    onRestartVm={onRestartVm}
-                  />
-                ) : null}
+                  {/* Network & Firewall */}
+                  {currentRoute === 'network' ? (
+                    <NetworkSettingsSection
+                      active={open && currentRoute === 'network'}
+                      restarting={restarting}
+                      onRestartVm={onRestartVm}
+                    />
+                  ) : null}
 
-                {/* General -> Reset & Maintenance */}
-                {currentRoute === 'general/maintenance' ? (
-                  <section className="hi0-macset__section" data-section="general-maintenance">
-                    <div className="hi0-macset__group">
-                      {onReplayVoiceBootstrap ? (
+                  {/* Reset & Maintenance (4 aligned rows, zero developer voice-replay bloat) */}
+                  {currentRoute === 'general/maintenance' ? (
+                    <section className="hi0-macset__section" data-section="general-maintenance">
+                      <div className="hi0-macset__group">
                         <div className="hi0-macset__row">
-                          <div className="hi0-macset__row-text">
-                            <span className="hi0-macset__row-title">
-                              {t('settings.general.replayVoiceAwakening')}
+                          <div className="hi0-macset__row-left">
+                            <span className="hi0-macset__row-icon" aria-hidden="true">
+                              <Globe size={17} strokeWidth={1.9} />
                             </span>
-                            <span className="hi0-macset__row-sub">
-                              {t('settings.general.replayVoiceAwakeningDesc')}
-                            </span>
+                            <div className="hi0-macset__row-text">
+                              <span className="hi0-macset__row-title">
+                                {t('settings.general.browserData')}
+                              </span>
+                              <span className="hi0-macset__row-sub">
+                                {t('settings.general.browserDataDesc')}
+                              </span>
+                            </div>
                           </div>
                           <div className="hi0-macset__row-right">
                             <Button
+                              ref={clearBrowserTriggerRef}
                               size="sm"
-                              variant="secondary"
-                              data-action="replay-voice-awakening"
+                              variant={browserClearStatus === 'done' ? 'secondary' : 'danger'}
+                              disabled={clearingBrowserData || resetting || restarting}
+                              aria-haspopup="dialog"
+                              aria-expanded={clearBrowserConfirmOpen}
                               onClick={() => {
-                                void hubFetch('/api/space/voice-bootstrap/reset', {
-                                  method: 'POST',
-                                }).catch(() => null);
-                                onReplayVoiceBootstrap();
+                                setBrowserClearStatus('idle');
+                                setClearBrowserConfirmOpen((prev) => !prev);
                               }}
                             >
-                              <RotateCcw size={13} aria-hidden="true" />
-                              <span>{t('settings.general.replayVoiceAwakeningBtn')}</span>
+                              {browserClearStatus === 'done' ? (
+                                <Check size={13} aria-hidden="true" />
+                              ) : null}
+                              <span>
+                                {clearingBrowserData
+                                  ? t('settings.general.clearingBrowserData')
+                                  : browserClearStatus === 'done'
+                                    ? t('settings.general.browserDataCleared')
+                                    : browserClearStatus === 'error'
+                                      ? t('settings.general.browserDataClearError')
+                                      : t('settings.general.clearBrowserDataButton')}
+                              </span>
                             </Button>
                           </div>
                         </div>
-                      ) : null}
-                      <div className="hi0-macset__row">
-                        <div className="hi0-macset__row-text">
-                          <span className="hi0-macset__row-title">
-                            {t('settings.general.browserData')}
-                          </span>
-                          <span className="hi0-macset__row-sub">
-                            {t('settings.general.browserDataDesc')}
-                          </span>
-                        </div>
-                        <div className="hi0-macset__row-right">
-                          <Button
-                            ref={clearBrowserTriggerRef}
-                            size="sm"
-                            variant={browserClearStatus === 'done' ? 'secondary' : 'danger'}
-                            disabled={clearingBrowserData || resetting || restarting}
-                            aria-haspopup="dialog"
-                            aria-expanded={clearBrowserConfirmOpen}
-                            onClick={() => {
-                              setBrowserClearStatus('idle');
-                              setClearBrowserConfirmOpen((prev) => !prev);
+
+                        <OverlayDialog
+                          open={clearBrowserConfirmOpen}
+                          onOpenChange={(nextOpen) => {
+                            if (!clearingBrowserData) setClearBrowserConfirmOpen(nextOpen);
+                          }}
+                          role="alertdialog"
+                          aria-labelledby="hi0-clear-browser-confirm-title"
+                          aria-describedby="hi0-clear-browser-confirm-desc"
+                          returnFocusRef={clearBrowserTriggerRef}
+                          asChild
+                        >
+                          <m.div
+                            key="overlay-clear-browser-confirm"
+                            className="hi0-macset__confirm-overlay arc-ui"
+                            initial={{ opacity: 0 }}
+                            animate={{ opacity: 1 }}
+                            exit={{ opacity: 0 }}
+                            transition={{ duration: reducedMotion ? 0 : motionTokens.duration.fast }}
+                            onPointerDown={(ev) => {
+                              if (ev.target === ev.currentTarget && !clearingBrowserData) {
+                                setClearBrowserConfirmOpen(false);
+                              }
                             }}
                           >
-                            {browserClearStatus === 'done' ? (
-                              <Check size={13} aria-hidden="true" />
-                            ) : null}
-                            <span>
-                              {clearingBrowserData
-                                ? t('settings.general.clearingBrowserData')
-                                : browserClearStatus === 'done'
-                                  ? t('settings.general.browserDataCleared')
-                                  : browserClearStatus === 'error'
-                                    ? t('settings.general.browserDataClearError')
-                                    : t('settings.general.clearBrowserDataButton')}
-                            </span>
-                          </Button>
-                        </div>
-                      </div>
+                            <m.div
+                              className="hi0-macset__confirm-dialog hi0-macset__inline-confirm"
+                              initial={
+                                reducedMotion ? { opacity: 0 } : { opacity: 0, y: 8, scale: 0.97 }
+                              }
+                              animate={{ opacity: 1, y: 0, scale: 1 }}
+                              exit={
+                                reducedMotion ? { opacity: 0 } : { opacity: 0, y: 4, scale: 0.98 }
+                              }
+                              transition={
+                                reducedMotion
+                                  ? { duration: 0 }
+                                  : {
+                                      default: motionTokens.spring.smooth,
+                                      opacity: {
+                                        duration: motionTokens.duration.fast,
+                                        ease: [...motionTokens.ease.enter],
+                                      },
+                                    }
+                              }
+                            >
+                              <div className="hi0-macset__inline-confirm-head">
+                                <span className="hi0-macset__inline-confirm-ico" aria-hidden="true">
+                                  <AlertTriangle size={15} />
+                                </span>
+                                <div className="hi0-macset__inline-confirm-copy">
+                                  <strong
+                                    id="hi0-clear-browser-confirm-title"
+                                    className="hi0-macset__inline-confirm-title"
+                                  >
+                                    {t('settings.general.clearBrowserConfirmTitle')}
+                                  </strong>
+                                  <p
+                                    id="hi0-clear-browser-confirm-desc"
+                                    className="hi0-macset__inline-confirm-desc"
+                                  >
+                                    {t('settings.general.clearBrowserConfirmWarning')}
+                                  </p>
+                                </div>
+                              </div>
+                              <div className="hi0-macset__inline-confirm-actions">
+                                <Button
+                                  size="sm"
+                                  variant="secondary"
+                                  disabled={clearingBrowserData}
+                                  onClick={() => setClearBrowserConfirmOpen(false)}
+                                >
+                                  {t('common.cancel')}
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="danger"
+                                  loading={clearingBrowserData}
+                                  onClick={() => void handleClearBrowserData()}
+                                >
+                                  <Trash2 size={13} aria-hidden="true" />
+                                  <span>{t('settings.general.clearBrowserConfirmAction')}</span>
+                                </Button>
+                              </div>
+                            </m.div>
+                          </m.div>
+                        </OverlayDialog>
 
-                      <OverlayDialog
-                        open={clearBrowserConfirmOpen}
-                        onOpenChange={(nextOpen) => {
-                          if (!clearingBrowserData) setClearBrowserConfirmOpen(nextOpen);
-                        }}
-                        role="alertdialog"
-                        aria-labelledby="hi0-clear-browser-confirm-title"
-                        aria-describedby="hi0-clear-browser-confirm-desc"
-                        returnFocusRef={clearBrowserTriggerRef}
-                        asChild
-                      >
-                        <m.div
-                          key="overlay-clear-browser-confirm"
-                          className="hi0-macset__confirm-overlay arc-ui"
-                          initial={{ opacity: 0 }}
-                          animate={{ opacity: 1 }}
-                          exit={{ opacity: 0 }}
-                          transition={{ duration: reducedMotion ? 0 : motionTokens.duration.fast }}
-                          onPointerDown={(ev) => {
-                            if (ev.target === ev.currentTarget && !clearingBrowserData) {
-                              setClearBrowserConfirmOpen(false);
-                            }
-                          }}
-                        >
-                          <m.div
-                            className="hi0-macset__confirm-dialog hi0-macset__inline-confirm"
-                            initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 8, scale: 0.97 }}
-                            animate={{ opacity: 1, y: 0, scale: 1 }}
-                            exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 4, scale: 0.98 }}
-                            transition={
-                              reducedMotion
-                                ? { duration: 0 }
-                                : {
-                                    default: motionTokens.spring.smooth,
-                                    opacity: {
-                                      duration: motionTokens.duration.fast,
-                                      ease: [...motionTokens.ease.enter],
-                                    },
-                                  }
-                            }
-                          >
-                            <div className="hi0-macset__inline-confirm-head">
-                              <span className="hi0-macset__inline-confirm-ico" aria-hidden="true">
-                                <AlertTriangle size={15} />
+                        {onRestartVm ? (
+                          <div className="hi0-macset__row">
+                            <div className="hi0-macset__row-left">
+                              <span className="hi0-macset__row-icon" aria-hidden="true">
+                                <RefreshCw size={17} strokeWidth={1.9} />
                               </span>
-                              <div className="hi0-macset__inline-confirm-copy">
-                                <strong
-                                  id="hi0-clear-browser-confirm-title"
-                                  className="hi0-macset__inline-confirm-title"
-                                >
-                                  {t('settings.general.clearBrowserConfirmTitle')}
-                                </strong>
-                                <p
-                                  id="hi0-clear-browser-confirm-desc"
-                                  className="hi0-macset__inline-confirm-desc"
-                                >
-                                  {t('settings.general.clearBrowserConfirmWarning')}
-                                </p>
+                              <div className="hi0-macset__row-text">
+                                <span className="hi0-macset__row-title">
+                                  {t('settings.general.restartContainer')}
+                                </span>
+                                <span className="hi0-macset__row-sub">
+                                  {t('settings.general.restartContainerDesc')}
+                                </span>
                               </div>
                             </div>
-                            <div className="hi0-macset__inline-confirm-actions">
+                            <div className="hi0-macset__row-right">
                               <Button
                                 size="sm"
                                 variant="secondary"
-                                disabled={clearingBrowserData}
-                                onClick={() => setClearBrowserConfirmOpen(false)}
+                                loading={restarting}
+                                disabled={resetting || restarting}
+                                onClick={() => {
+                                  setResetConfirmOpen(false);
+                                  onRestartVm();
+                                }}
                               >
-                                {t('common.cancel')}
-                              </Button>
-                              <Button
-                                size="sm"
-                                variant="danger"
-                                loading={clearingBrowserData}
-                                onClick={() => void handleClearBrowserData()}
-                              >
-                                <Trash2 size={13} aria-hidden="true" />
-                                <span>{t('settings.general.clearBrowserConfirmAction')}</span>
+                                <span>
+                                  {restarting
+                                    ? t('settings.general.restarting')
+                                    : t('settings.general.restartButton')}
+                                </span>
                               </Button>
                             </div>
-                          </m.div>
-                        </m.div>
-                      </OverlayDialog>
+                          </div>
+                        ) : null}
 
-                      {onRestartVm ? (
                         <div className="hi0-macset__row">
-                          <div className="hi0-macset__row-text">
-                            <span className="hi0-macset__row-title">
-                              {t('settings.general.restartContainer')}
+                          <div className="hi0-macset__row-left">
+                            <span className="hi0-macset__row-icon" aria-hidden="true">
+                              <RotateCcw size={17} strokeWidth={1.9} />
                             </span>
-                            <span className="hi0-macset__row-sub">
-                              {t('settings.general.restartContainerDesc')}
-                            </span>
+                            <div className="hi0-macset__row-text">
+                              <span className="hi0-macset__row-title">
+                                {t('settings.general.resetContainer')}
+                              </span>
+                              <span className="hi0-macset__row-sub">
+                                {t('settings.general.resetContainerDesc')}
+                              </span>
+                            </div>
                           </div>
                           <div className="hi0-macset__row-right">
                             <Button
+                              ref={resetTriggerRef}
                               size="sm"
-                              variant="secondary"
-                              loading={restarting}
+                              variant="danger"
                               disabled={resetting || restarting}
-                              onClick={() => {
-                                setResetConfirmOpen(false);
-                                onRestartVm();
-                              }}
+                              aria-haspopup="dialog"
+                              aria-expanded={resetConfirmOpen}
+                              onClick={() => setResetConfirmOpen((prev) => !prev)}
                             >
                               <span>
-                                {restarting
-                                  ? t('settings.general.restarting')
-                                  : t('settings.general.restartButton')}
+                                {resetting
+                                  ? t('settings.general.resetting')
+                                  : t('settings.general.resetButton')}
                               </span>
                             </Button>
                           </div>
                         </div>
-                      ) : null}
 
-                      <div className="hi0-macset__row">
-                        <div className="hi0-macset__row-text">
-                          <span className="hi0-macset__row-title">
-                            {t('settings.general.resetContainer')}
-                          </span>
-                          <span className="hi0-macset__row-sub">
-                            {t('settings.general.resetContainerDesc')}
-                          </span>
-                        </div>
-                        <div className="hi0-macset__row-right">
-                          <Button
-                            ref={resetTriggerRef}
-                            size="sm"
-                            variant="danger"
-                            disabled={resetting || restarting}
-                            aria-haspopup="dialog"
-                            aria-expanded={resetConfirmOpen}
-                            onClick={() => setResetConfirmOpen((prev) => !prev)}
-                          >
-                            <span>
-                              {resetting
-                                ? t('settings.general.resetting')
-                                : t('settings.general.resetButton')}
-                            </span>
-                          </Button>
-                        </div>
-                      </div>
-
-                      <OverlayDialog
-                        open={resetConfirmOpen}
-                        onOpenChange={(nextOpen) => {
-                          if (!resetting) setResetConfirmOpen(nextOpen);
-                        }}
-                        role="alertdialog"
-                        aria-labelledby="hi0-reset-confirm-title"
-                        aria-describedby="hi0-reset-confirm-desc"
-                        returnFocusRef={resetTriggerRef}
-                        asChild
-                      >
-                        <m.div
-                          key="overlay-reset-confirm"
-                          className="hi0-macset__confirm-overlay arc-ui"
-                          initial={{ opacity: 0 }}
-                          animate={{ opacity: 1 }}
-                          exit={{ opacity: 0 }}
-                          transition={{ duration: reducedMotion ? 0 : motionTokens.duration.fast }}
-                          onPointerDown={(ev) => {
-                            if (ev.target === ev.currentTarget && !resetting) {
-                              setResetConfirmOpen(false);
-                            }
+                        <OverlayDialog
+                          open={resetConfirmOpen}
+                          onOpenChange={(nextOpen) => {
+                            if (!resetting) setResetConfirmOpen(nextOpen);
                           }}
+                          role="alertdialog"
+                          aria-labelledby="hi0-reset-confirm-title"
+                          aria-describedby="hi0-reset-confirm-desc"
+                          returnFocusRef={resetTriggerRef}
+                          asChild
                         >
                           <m.div
-                            className="hi0-macset__confirm-dialog hi0-macset__inline-confirm"
-                            initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 8, scale: 0.97 }}
-                            animate={{ opacity: 1, y: 0, scale: 1 }}
-                            exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 4, scale: 0.98 }}
-                            transition={
-                              reducedMotion
-                                ? { duration: 0 }
-                                : {
-                                    default: motionTokens.spring.smooth,
-                                    opacity: {
-                                      duration: motionTokens.duration.fast,
-                                      ease: [...motionTokens.ease.enter],
-                                    },
-                                  }
-                            }
+                            key="overlay-reset-confirm"
+                            className="hi0-macset__confirm-overlay arc-ui"
+                            initial={{ opacity: 0 }}
+                            animate={{ opacity: 1 }}
+                            exit={{ opacity: 0 }}
+                            transition={{ duration: reducedMotion ? 0 : motionTokens.duration.fast }}
+                            onPointerDown={(ev) => {
+                              if (ev.target === ev.currentTarget && !resetting) {
+                                setResetConfirmOpen(false);
+                              }
+                            }}
                           >
-                            <div className="hi0-macset__inline-confirm-head">
-                              <span className="hi0-macset__inline-confirm-ico" aria-hidden="true">
-                                <AlertTriangle size={15} />
+                            <m.div
+                              className="hi0-macset__confirm-dialog hi0-macset__inline-confirm"
+                              initial={
+                                reducedMotion ? { opacity: 0 } : { opacity: 0, y: 8, scale: 0.97 }
+                              }
+                              animate={{ opacity: 1, y: 0, scale: 1 }}
+                              exit={
+                                reducedMotion ? { opacity: 0 } : { opacity: 0, y: 4, scale: 0.98 }
+                              }
+                              transition={
+                                reducedMotion
+                                  ? { duration: 0 }
+                                  : {
+                                      default: motionTokens.spring.smooth,
+                                      opacity: {
+                                        duration: motionTokens.duration.fast,
+                                        ease: [...motionTokens.ease.enter],
+                                      },
+                                    }
+                              }
+                            >
+                              <div className="hi0-macset__inline-confirm-head">
+                                <span className="hi0-macset__inline-confirm-ico" aria-hidden="true">
+                                  <AlertTriangle size={15} />
+                                </span>
+                                <div className="hi0-macset__inline-confirm-copy">
+                                  <strong
+                                    id="hi0-reset-confirm-title"
+                                    className="hi0-macset__inline-confirm-title"
+                                  >
+                                    {t('settings.general.resetConfirmTitle')}
+                                  </strong>
+                                  <p
+                                    id="hi0-reset-confirm-desc"
+                                    className="hi0-macset__inline-confirm-desc"
+                                  >
+                                    {t('settings.general.resetConfirmWarning')}
+                                  </p>
+                                </div>
+                              </div>
+                              <div className="hi0-macset__inline-confirm-actions">
+                                <Button
+                                  size="sm"
+                                  variant="secondary"
+                                  disabled={resetting}
+                                  onClick={() => setResetConfirmOpen(false)}
+                                >
+                                  {t('common.cancel')}
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="danger"
+                                  loading={resetting}
+                                  onClick={() => {
+                                    setResetConfirmOpen(false);
+                                    onResetVm();
+                                  }}
+                                >
+                                  <RotateCcw size={13} aria-hidden="true" />
+                                  <span>{t('settings.general.resetConfirmAction')}</span>
+                                </Button>
+                              </div>
+                            </m.div>
+                          </m.div>
+                        </OverlayDialog>
+
+                        <UninstallSection
+                          disabled={resetting || restarting}
+                          onUninstalled={onUninstalled}
+                        />
+                      </div>
+                    </section>
+                  ) : null}
+
+                  {/* Diagnostics */}
+                  {currentRoute === 'general/diagnostics' ? (
+                    <DiagnosticsSettingsSection
+                      active={open && currentRoute === 'general/diagnostics'}
+                      onOpenMcpSettings={onOpenMcpConnect ?? (() => setRoute('general'))}
+                    />
+                  ) : null}
+
+                  {/* Unified About Hi0 (Software Update + Diagnostics + Licenses + Docs & Issue Feedback) */}
+                  {currentRoute === 'general/about' ? (
+                    <>
+                      <div className="hi0-macset__about-hero">
+                        <Hi0ComputerMark style={{ height: 56, width: 56 }} />
+                        <div className="hi0-macset__about-name">Hi0 Computer</div>
+                        <div className="hi0-macset__about-ver">
+                          <span className="hi0-macset__mono">v{HI0_OS_VERSION}</span>
+                          <Badge size="sm" tone="info">
+                            {t('settings.about.betaTag')}
+                          </Badge>
+                        </div>
+                      </div>
+
+                      <div className="hi0-macset__group">
+                        {(() => {
+                          const canSelf = Boolean(updateInfo?.canSelfUpdate || hubSelfUpdate);
+                          const upPhase = inAppUpdater?.phase ?? 'idle';
+                          const upBusy =
+                            upPhase === 'downloading' ||
+                            upPhase === 'verifying' ||
+                            upPhase === 'applying';
+                          const upSpeed = inAppUpdater
+                            ? formatUpdateSpeed(inAppUpdater.speedBps)
+                            : '';
+                          const statusText = checkingUpdate
+                            ? t('settings.update.checking')
+                            : upPhase === 'downloading'
+                              ? upSpeed
+                                ? t('settings.update.downloadingSpeed', {
+                                    percent: inAppUpdater?.percent ?? 0,
+                                    speed: upSpeed,
+                                  })
+                                : t('settings.update.downloading', {
+                                    percent: inAppUpdater?.percent ?? 0,
+                                  })
+                              : upPhase === 'verifying'
+                                ? t('settings.update.verifying')
+                                : upPhase === 'ready_to_restart'
+                                  ? t('settings.update.readyVersion', {
+                                      version:
+                                        inAppUpdater?.targetVersion ??
+                                        updateInfo?.latestVersion ??
+                                        '',
+                                    })
+                                  : upPhase === 'applying'
+                                    ? t('settings.update.restarting')
+                                    : upPhase === 'error'
+                                      ? formatUserError(inAppUpdater?.error, {
+                                          fallbackMessage: t('settings.update.failed'),
+                                          locale,
+                                        }).summary
+                                      : updateInfo?.updateAvailable && updateInfo.latestVersion
+                                        ? t('settings.update.availableVersion', {
+                                            version: updateInfo.latestVersion,
+                                          })
+                                        : updateInfo?.ok
+                                          ? t('settings.update.upToDateVersion', {
+                                              version: updateInfo.currentVersion,
+                                            })
+                                          : `v${updateInfo?.currentVersion ?? HI0_OS_VERSION}`;
+                          return (
+                            <div className="hi0-macset__row hi0-macset__row--update">
+                              <div className="hi0-macset__update-main">
+                                <div className="hi0-macset__row-left">
+                                  <span className="hi0-macset__row-icon" aria-hidden="true">
+                                    <RefreshCw size={17} strokeWidth={1.9} />
+                                  </span>
+                                  <div className="hi0-macset__row-text">
+                                    <span className="hi0-macset__row-title">
+                                      {t('settings.update.title')}
+                                    </span>
+                                    <span className="hi0-macset__row-sub hi0-macset__mono">
+                                      {statusText}
+                                    </span>
+                                  </div>
+                                </div>
+                                <div className="hi0-macset__row-right">
+                                  {canSelf && upPhase === 'ready_to_restart' ? (
+                                    <Button
+                                      size="sm"
+                                      variant="primary"
+                                      onClick={() => void applyInAppUpdate()}
+                                    >
+                                      {t('settings.update.restartAction')}
+                                    </Button>
+                                  ) : canSelf && upPhase === 'error' && inAppUpdater?.retryable ? (
+                                    <Button
+                                      size="sm"
+                                      variant="secondary"
+                                      onClick={() => {
+                                        if (inAppUpdater.stagedAppPath) {
+                                          void applyInAppUpdate();
+                                        } else if (updateInfo) {
+                                          void startInAppUpdate(updateInfo);
+                                        } else {
+                                          void handleCheckUpdate(true);
+                                        }
+                                      }}
+                                    >
+                                      {t('errorBoundary.retry')}
+                                    </Button>
+                                  ) : hasAvailableUpdate && updateInfo ? (
+                                    canSelf ? (
+                                      <ChromeButton
+                                        type="button"
+                                        className="hi0-update-progress-btn"
+                                        data-busy={upBusy}
+                                        disabled={upBusy}
+                                        onClick={() => void startInAppUpdate(updateInfo)}
+                                      >
+                                        {upBusy ? (
+                                          <m.span
+                                            className="hi0-update-progress-btn__fill"
+                                            initial={false}
+                                            animate={{
+                                              scaleX:
+                                                upPhase === 'downloading'
+                                                  ? Math.max(
+                                                      0.06,
+                                                      Math.min(
+                                                        1,
+                                                        (inAppUpdater?.percent ?? 0) / 100,
+                                                      ),
+                                                    )
+                                                  : 1,
+                                            }}
+                                            transition={
+                                              reducedMotion
+                                                ? { duration: 0.08 }
+                                                : { type: 'spring', stiffness: 240, damping: 28 }
+                                            }
+                                            aria-hidden="true"
+                                          />
+                                        ) : null}
+                                        <span
+                                          className={
+                                            upBusy
+                                              ? 'hi0-update-progress-btn__label hi0-shimmer-text'
+                                              : 'hi0-update-progress-btn__label'
+                                          }
+                                        >
+                                          {upPhase === 'downloading' ? (
+                                            (() => {
+                                              const slot = '__HI0_PERCENT__';
+                                              const [prefix, suffix = ''] = t(
+                                                'settings.update.updatingProgress',
+                                                { percent: slot },
+                                              ).split(slot);
+                                              return (
+                                                <>
+                                                  {prefix}
+                                                  <RollingNumber
+                                                    value={`${inAppUpdater?.percent ?? 0}%`}
+                                                  />
+                                                  {suffix}
+                                                </>
+                                              );
+                                            })()
+                                          ) : upBusy ? (
+                                            t('settings.update.verifying')
+                                          ) : (
+                                            t('settings.update.updateNow')
+                                          )}
+                                        </span>
+                                      </ChromeButton>
+                                    ) : (
+                                      <Button
+                                        size="sm"
+                                        variant="primary"
+                                        onClick={() =>
+                                          void openUpdateExternalUrl(
+                                            updateInfo.downloadUrl || updateInfo.releaseUrl,
+                                          )
+                                        }
+                                      >
+                                        {t('settings.update.downloadAction')}
+                                      </Button>
+                                    )
+                                  ) : (
+                                    <Button
+                                      size="sm"
+                                      variant="secondary"
+                                      disabled={checkingUpdate}
+                                      onClick={() => void handleCheckUpdate(true)}
+                                    >
+                                      {t('settings.update.checkAction')}
+                                    </Button>
+                                  )}
+                                </div>
+                              </div>
+                              {upPhase === 'error' && inAppUpdater?.errorDetail ? (
+                                <TechnicalDetailsDisclosure
+                                  compact
+                                  details={inAppUpdater.errorDetail}
+                                />
+                              ) : null}
+                              {hasAvailableUpdate && updateInfo?.notes ? (
+                                <div className="hi0-macset__update-notes">{updateInfo.notes}</div>
+                              ) : null}
+                            </div>
+                          );
+                        })()}
+
+                        <ChromeButton
+                          type="button"
+                          className="hi0-macset__row hi0-macset__row--drill"
+                          data-route-link="general/diagnostics"
+                          onClick={() => navigate('general/diagnostics')}
+                        >
+                          <span className="hi0-macset__row-left">
+                            <span className="hi0-macset__row-icon" aria-hidden="true">
+                              <Activity size={17} strokeWidth={1.9} />
+                            </span>
+                            <span className="hi0-macset__row-text">
+                              <span className="hi0-macset__row-title">
+                                {t('settings.general.diagnostics')}
                               </span>
-                              <div className="hi0-macset__inline-confirm-copy">
-                                <strong
-                                  id="hi0-reset-confirm-title"
-                                  className="hi0-macset__inline-confirm-title"
-                                >
-                                  {t('settings.general.resetConfirmTitle')}
-                                </strong>
-                                <p
-                                  id="hi0-reset-confirm-desc"
-                                  className="hi0-macset__inline-confirm-desc"
-                                >
-                                  {t('settings.general.resetConfirmWarning')}
-                                </p>
+                              <span className="hi0-macset__row-sub">
+                                {t('settings.general.diagnosticsDesc')}
+                              </span>
+                            </span>
+                          </span>
+                          <span className="hi0-macset__row-right">
+                            <ChevronRight size={15} aria-hidden="true" />
+                          </span>
+                        </ChromeButton>
+
+                        <ChromeButton
+                          type="button"
+                          className="hi0-macset__row hi0-macset__row--drill"
+                          data-route-link="general/licenses"
+                          onClick={() => navigate('general/licenses')}
+                        >
+                          <span className="hi0-macset__row-left">
+                            <span className="hi0-macset__row-icon" aria-hidden="true">
+                              <FileText size={17} strokeWidth={1.9} />
+                            </span>
+                            <span className="hi0-macset__row-text">
+                              <span className="hi0-macset__row-title">
+                                {t('settings.about.openSourceLicenses')}
+                              </span>
+                              <span className="hi0-macset__row-sub">
+                                {t('settings.about.openSourceLicensesDesc')}
+                              </span>
+                            </span>
+                          </span>
+                          <span className="hi0-macset__row-right">
+                            <ChevronRight size={15} aria-hidden="true" />
+                          </span>
+                        </ChromeButton>
+
+                        <ChromeButton
+                          type="button"
+                          className="hi0-macset__row hi0-macset__row--drill"
+                          onClick={() => void openUpdateExternalUrl(HI0_DOCS_URL)}
+                        >
+                          <span className="hi0-macset__row-left">
+                            <span className="hi0-macset__row-icon" aria-hidden="true">
+                              <BookOpen size={17} strokeWidth={1.9} />
+                            </span>
+                            <span className="hi0-macset__row-text">
+                              <span className="hi0-macset__row-title">
+                                {t('settings.support.documentation')}
+                              </span>
+                              <span className="hi0-macset__row-sub">
+                                {t('settings.support.documentationDesc')}
+                              </span>
+                            </span>
+                          </span>
+                          <span className="hi0-macset__row-right">
+                            <ExternalLink size={15} aria-hidden="true" />
+                          </span>
+                        </ChromeButton>
+
+                        <ChromeButton
+                          type="button"
+                          className="hi0-macset__row hi0-macset__row--drill"
+                          onClick={() => void openUpdateExternalUrl(HI0_ISSUES_URL)}
+                        >
+                          <span className="hi0-macset__row-left">
+                            <span className="hi0-macset__row-icon" aria-hidden="true">
+                              <Bug size={17} strokeWidth={1.9} />
+                            </span>
+                            <span className="hi0-macset__row-text">
+                              <span className="hi0-macset__row-title">
+                                {t('settings.support.reportIssue')}
+                              </span>
+                              <span className="hi0-macset__row-sub">
+                                {t('settings.support.reportIssueDesc')}
+                              </span>
+                            </span>
+                          </span>
+                          <span className="hi0-macset__row-right">
+                            <ExternalLink size={15} aria-hidden="true" />
+                          </span>
+                        </ChromeButton>
+                      </div>
+                    </>
+                  ) : null}
+
+                  {/* Open Source Licenses */}
+                  {currentRoute === 'general/licenses' ? (
+                    <div className="hi0-macset__group hi0-macset__notice-card">
+                      <pre className="hi0-macset__notice-pre">{thirdPartyNoticesRaw}</pre>
+                    </div>
+                  ) : null}
+
+                  {/* ==================== Appearance, Language & Wallpaper ==================== */}
+                  {currentRoute === 'appearance' ? (
+                    <>
+                      <section className="hi0-macset__section">
+                        <h3 className="hi0-macset__section-label">
+                          {t('settings.general.language')}
+                        </h3>
+                        <div className="hi0-macset__group">
+                          <div className="hi0-macset__row" data-setting-row="language">
+                            <div className="hi0-macset__row-left">
+                              <span className="hi0-macset__row-icon" aria-hidden="true">
+                                <Globe size={17} strokeWidth={1.9} />
+                              </span>
+                              <div className="hi0-macset__row-text">
+                                <span className="hi0-macset__row-title">
+                                  {t('settings.general.language')}
+                                </span>
                               </div>
                             </div>
-                            <div className="hi0-macset__inline-confirm-actions">
-                              <Button
-                                size="sm"
-                                variant="secondary"
-                                disabled={resetting}
-                                onClick={() => setResetConfirmOpen(false)}
-                              >
-                                {t('common.cancel')}
-                              </Button>
-                              <Button
-                                size="sm"
-                                variant="danger"
-                                loading={resetting}
-                                onClick={() => {
-                                  setResetConfirmOpen(false);
-                                  onResetVm();
-                                }}
-                              >
-                                <RotateCcw size={13} aria-hidden="true" />
-                                <span>{t('settings.general.resetConfirmAction')}</span>
-                              </Button>
+                            <div className="hi0-macset__row-right">
+                              {locales.length <= 3 ? (
+                                <SegmentedControl
+                                  label={t('settings.general.language')}
+                                  value={locale}
+                                  options={locales.map((opt) => ({
+                                    value: opt.id,
+                                    label: opt.autonym,
+                                  }))}
+                                  onValueChange={(next) => {
+                                    if (!savingLang && next !== locale) {
+                                      void handleSelectLanguage(next as LocaleId);
+                                    }
+                                  }}
+                                />
+                              ) : (
+                                <Select
+                                  size="sm"
+                                  hideLabel
+                                  label={t('settings.general.language')}
+                                  value={locale}
+                                  disabled={savingLang}
+                                  options={locales.map((opt) => ({
+                                    value: opt.id,
+                                    label: opt.autonym,
+                                  }))}
+                                  onValueChange={(next) =>
+                                    void handleSelectLanguage(next as LocaleId)
+                                  }
+                                />
+                              )}
                             </div>
-                          </m.div>
-                        </m.div>
-                      </OverlayDialog>
+                          </div>
+                        </div>
+                      </section>
 
-                      <UninstallSection disabled={resetting || restarting} onUninstalled={onUninstalled} />
-                    </div>
-                  </section>
-                ) : null}
-
-                {/* General -> Diagnostics & Support */}
-                {currentRoute === 'general/diagnostics' ? (
-                  <DiagnosticsSettingsSection
-                    active={open && currentRoute === 'general/diagnostics'}
-                    onOpenMcpSettings={onOpenMcpConnect ?? (() => navigate('mcp'))}
-                  />
-                ) : null}
-
-                {/* General -> About */}
-                {currentRoute === 'general/about' ? (
-                  <>
-                    <div className="hi0-macset__about-hero">
-                      <Hi0ComputerMark style={{ height: 56, width: 56 }} />
-                      <div className="hi0-macset__about-name">Hi0 Computer</div>
-                      <div className="hi0-macset__about-ver">
-                        <span className="hi0-macset__mono">v{HI0_OS_VERSION}</span>
-                        <Badge size="sm" tone="info">
-                          {t('settings.about.betaTag')}
-                        </Badge>
-                      </div>
-                    </div>
-                    <div className="hi0-macset__group">
-                      <button
-                        type="button"
-                        className="hi0-macset__row hi0-macset__row--drill"
-                        onClick={() => navigate('general/licenses')}
-                      >
-                        <span className="hi0-macset__row-title">
-                          {t('settings.about.openSourceLicenses')}
-                        </span>
-                        <span className="hi0-macset__row-right">
-                          <ChevronRight size={14} aria-hidden="true" />
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        className="hi0-macset__row hi0-macset__row--drill"
-                        onClick={() => void openUpdateExternalUrl(HI0_DOCS_URL)}
-                      >
-                        <span className="hi0-macset__row-title">
-                          {t('settings.support.documentation')}
-                        </span>
-                        <span className="hi0-macset__row-right">
-                          <ExternalLink size={14} aria-hidden="true" />
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        className="hi0-macset__row hi0-macset__row--drill"
-                        onClick={() => void openUpdateExternalUrl(HI0_ISSUES_URL)}
-                      >
-                        <span className="hi0-macset__row-title">
-                          {t('settings.support.reportIssue')}
-                        </span>
-                        <span className="hi0-macset__row-right">
-                          <ExternalLink size={14} aria-hidden="true" />
-                        </span>
-                      </button>
-                    </div>
-                  </>
-                ) : null}
-
-                {/* General -> About -> Open Source Licenses */}
-                {currentRoute === 'general/licenses' ? (
-                  <div className="hi0-macset__group hi0-macset__notice-card">
-                    <pre className="hi0-macset__notice-pre">{thirdPartyNoticesRaw}</pre>
-                  </div>
-                ) : null}
-
-                {/* ==================== Appearance & Wallpaper ==================== */}
-                {currentRoute === 'appearance' ? (
-                  <>
-                    <div>
-                      <h3 className="hi0-macset__section-label">
-                        {t('settings.appearance.mode')}
-                      </h3>
-                      <div className="hi0-macset__group">
-                        <RadioGroup.Root
-                          className="hi0-macset__theme-grid"
-                          aria-label={t('settings.appearance.mode')}
-                          value={effectiveThemePref}
-                          onValueChange={(next) => applyThemePref(next as ThemePreference)}
-                          orientation="horizontal"
-                        >
-                          {(
-                            [
-                              {
-                                value: 'light' as const,
-                                label: t('settings.appearance.light'),
-                                icon: <Sun size={14} aria-hidden="true" />,
-                              },
-                              {
-                                value: 'dark' as const,
-                                label: t('settings.appearance.dark'),
-                                icon: <Moon size={14} aria-hidden="true" />,
-                              },
-                              {
-                                value: 'system' as const,
-                                label: t('settings.appearance.auto'),
-                                icon: <SunMoon size={14} aria-hidden="true" />,
-                              },
-                            ] as const
-                          ).map((opt) => {
-                            const selected = effectiveThemePref === opt.value;
-                            return (
-                              <RadioGroup.Item
-                                key={opt.value}
-                                value={opt.value}
-                                className="hi0-macset__theme-card"
-                                data-selected={selected}
-                              >
-                                <span
-                                  className={`hi0-macset__theme-preview hi0-macset__theme-preview--${opt.value}`}
-                                  aria-hidden="true"
+                      <section className="hi0-macset__section">
+                        <h3 className="hi0-macset__section-label">
+                          {t('settings.appearance.mode')}
+                        </h3>
+                        <div className="hi0-macset__group">
+                          <RadioGroup.Root
+                            className="hi0-macset__theme-grid"
+                            aria-label={t('settings.appearance.mode')}
+                            value={effectiveThemePref}
+                            onValueChange={(next) => applyThemePref(next as ThemePreference)}
+                            orientation="horizontal"
+                          >
+                            {(
+                              [
+                                {
+                                  value: 'light' as const,
+                                  label: t('settings.appearance.light'),
+                                  icon: <Sun size={14} aria-hidden="true" />,
+                                },
+                                {
+                                  value: 'dark' as const,
+                                  label: t('settings.appearance.dark'),
+                                  icon: <Moon size={14} aria-hidden="true" />,
+                                },
+                                {
+                                  value: 'system' as const,
+                                  label: t('settings.appearance.auto'),
+                                  icon: <SunMoon size={14} aria-hidden="true" />,
+                                },
+                              ] as const
+                            ).map((opt) => {
+                              const selected = effectiveThemePref === opt.value;
+                              return (
+                                <RadioGroup.Item
+                                  key={opt.value}
+                                  value={opt.value}
+                                  className="hi0-macset__theme-card"
+                                  data-selected={selected}
                                 >
-                                  {opt.value === 'system' ? (
-                                    <>
-                                      <span className="hi0-macset__theme-half hi0-macset__theme-half--light">
-                                        <span className="hi0-macset__theme-win hi0-macset__theme-win--light">
-                                          <span className="hi0-macset__theme-dots" />
-                                          <span className="hi0-macset__theme-lines" />
+                                  <span
+                                    className={`hi0-macset__theme-preview hi0-macset__theme-preview--${opt.value}`}
+                                    aria-hidden="true"
+                                  >
+                                    {opt.value === 'system' ? (
+                                      <>
+                                        <span className="hi0-macset__theme-half hi0-macset__theme-half--light">
+                                          <span className="hi0-macset__theme-win hi0-macset__theme-win--light">
+                                            <span className="hi0-macset__theme-dots" />
+                                            <span className="hi0-macset__theme-lines" />
+                                          </span>
                                         </span>
-                                      </span>
-                                      <span className="hi0-macset__theme-half hi0-macset__theme-half--dark">
-                                        <span className="hi0-macset__theme-win hi0-macset__theme-win--dark">
-                                          <span className="hi0-macset__theme-dots" />
-                                          <span className="hi0-macset__theme-lines" />
+                                        <span className="hi0-macset__theme-half hi0-macset__theme-half--dark">
+                                          <span className="hi0-macset__theme-win hi0-macset__theme-win--dark">
+                                            <span className="hi0-macset__theme-dots" />
+                                            <span className="hi0-macset__theme-lines" />
+                                          </span>
                                         </span>
+                                        <span className="hi0-macset__theme-seam" />
+                                      </>
+                                    ) : (
+                                      <span className="hi0-macset__theme-win">
+                                        <span className="hi0-macset__theme-dots" />
+                                        <span className="hi0-macset__theme-lines" />
                                       </span>
-                                      <span className="hi0-macset__theme-seam" />
-                                    </>
-                                  ) : (
-                                    <span className="hi0-macset__theme-win">
-                                      <span className="hi0-macset__theme-dots" />
-                                      <span className="hi0-macset__theme-lines" />
-                                    </span>
-                                  )}
-                                  <span className="hi0-macset__theme-glyph">{opt.icon}</span>
-                                </span>
-                                <span className="hi0-macset__theme-label">
-                                  <span>{opt.label}</span>
-                                  {selected ? (
-                                    <span className="hi0-macset__theme-check" aria-hidden="true">
-                                      <Check size={10} strokeWidth={2.6} />
-                                    </span>
-                                  ) : null}
-                                </span>
-                              </RadioGroup.Item>
-                            );
-                          })}
-                        </RadioGroup.Root>
-                      </div>
-                    </div>
+                                    )}
+                                    <span className="hi0-macset__theme-glyph">{opt.icon}</span>
+                                  </span>
+                                  <span className="hi0-macset__theme-label">
+                                    <span>{opt.label}</span>
+                                    {selected ? (
+                                      <span className="hi0-macset__theme-check" aria-hidden="true">
+                                        <Check size={10} strokeWidth={2.6} />
+                                      </span>
+                                    ) : null}
+                                  </span>
+                                </RadioGroup.Item>
+                              );
+                            })}
+                          </RadioGroup.Root>
+                        </div>
+                      </section>
 
-                    <WallpaperSettingsSection
-                      active={open && currentRoute === 'appearance'}
-                      customWallpaperUrl={customWallpaperUrl}
-                      uploadingWallpaper={uploadingWallpaper}
-                      onUploadWallpaper={onUploadWallpaper}
-                      onRemoveCustomWallpaper={onRemoveCustomWallpaper}
+                      <WallpaperSettingsSection
+                        active={open && currentRoute === 'appearance'}
+                        customWallpaperUrl={customWallpaperUrl}
+                        uploadingWallpaper={uploadingWallpaper}
+                        onUploadWallpaper={onUploadWallpaper}
+                        onRemoveCustomWallpaper={onRemoveCustomWallpaper}
+                      />
+                    </>
+                  ) : null}
+
+                  {/* ==================== Voice ==================== */}
+                  {currentRoute === 'voice' ? (
+                    <VoiceAndOrbSettingsSection theme={theme} />
+                  ) : null}
+
+                  {/* ==================== Connectors ==================== */}
+                  {currentRoute === 'connectors' ? (
+                    <ConnectorsSettingsSection
+                      active={open && currentRoute === 'connectors'}
+                      onChanged={() => {
+                        void refreshConnectorsCount();
+                        onAgentChanged?.();
+                      }}
                     />
-                  </>
-                ) : null}
-
-                {/* ==================== Voice & Orb ==================== */}
-                {currentRoute === 'voice' ? (
-                  <VoiceAndOrbSettingsSection theme={theme} />
-                ) : null}
-
-                {/* ==================== Connectors ==================== */}
-                {currentRoute === 'connectors' ? (
-                  <ConnectorsSettingsSection
-                    active={open && currentRoute === 'connectors'}
-                    onChanged={onAgentChanged}
-                  />
-                ) : null}
+                  ) : null}
                 </div>
               </SurfaceErrorBoundary>
             </div>

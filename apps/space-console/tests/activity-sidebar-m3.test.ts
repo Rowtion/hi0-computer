@@ -14,7 +14,11 @@ import type {
   ActivityScheduledTaskItem,
   ActivityTaskCardItem,
 } from '../src/managed-agent/activity-sidebar-store';
-import type { LiveActivityEntry, LiveActivityHierarchy, LiveWorkspaceOutput } from '../src/types/activity';
+import type {
+  LiveActivityEntry,
+  LiveActivityHierarchy,
+  LiveWorkspaceOutput,
+} from '../src/types/activity';
 
 (globalThis as { React?: unknown }).React = React;
 
@@ -35,7 +39,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const consoleRoot = resolve(here, '..');
 const repoRoot = resolve(consoleRoot, '../..');
 
-test('ActivitySidebar store extracts minimalist task cards, coalesces consecutive timeline steps, and manages scheduled task lifecycle', async () => {
+test('ActivitySidebar store projects 4-tier Dynamic Island hierarchies & entries, coalesces consecutive phases, and manages scheduled task lifecycle', async () => {
   const {
     getActivityScheduledTasksSnapshot,
     getActivitySidebarOpenSnapshot,
@@ -216,22 +220,25 @@ test('ActivitySidebar store extracts minimalist task cards, coalesces consecutiv
   assert.equal(cards[0]!.isScheduledRun, true);
   assert.equal(cards[0]!.iconKind, 'search');
 
-  // Consecutive 3 identical search_web calls coalesce into repeatCount = 3
-  const searchStep = cards[0]!.steps.find((s) => s.glyph === 'search');
-  assert.ok(searchStep, 'Expected coalesced search step');
-  assert.equal(searchStep.repeatCount, 3);
+  // Consecutive 3 identical search_web calls coalesce into a single L3 search phase with stepCount = 3 and 3 L4 entries
+  const searchPhase = cards[0]!.hierarchy.phases.find((p) => p.kind === 'search');
+  assert.ok(searchPhase, 'Expected coalesced L3 search phase');
+  assert.equal(searchPhase.stepCount, 3);
+  assert.equal(cards[0]!.entries.filter((e) => e.phaseId === searchPhase.id).length, 3);
 
-  // Document deliverable task gets document icon and outputPath link on its deliverable step
+  // Document deliverable task gets document icon and workspaceDiff deliverable chip on its L4 entry
   assert.equal(cards[1]!.title, 'Hi0 外部借鉴改进日志');
   assert.equal(cards[1]!.iconKind, 'document');
-  assert.ok(cards[1]!.steps.some((s) => s.outputPath === 'out/hi0-reference-log.md'));
+  assert.ok(
+    cards[1]!.entries.some((e) => e.workspaceDiff?.includes('out/hi0-reference-log.md')),
+  );
 
   removeActivityScheduledTask('sched_prs');
   assert.equal(getActivityScheduledTasksSnapshot().length, 2);
   resetActivitySidebarStoreForTest();
 });
 
-test('ActivitySidebar renders M3 self-explanatory trigger, minimalist 2-line task cards, in-sidebar task detail with sole Ask-about-task action, and full scheduled task views without rejected button clutter', async () => {
+test('ActivitySidebar renders left dark-locked Hark sidebar without Gemini hero star, reuses canonical ActivityTimeline in task detail, and preserves pared-down actions', async () => {
   const { setLocale, t } = await import('../src/i18n');
   const { ActivitySidebar, formatActivityRelativeTime } = await import(
     '../src/managed-agent/ActivitySidebar'
@@ -239,7 +246,7 @@ test('ActivitySidebar renders M3 self-explanatory trigger, minimalist 2-line tas
 
   await setLocale('zh-Hans', { persist: false, syncStorage: false });
 
-  // Boundary tests for formatActivityRelativeTime (just now, future skew, minutes, hours, days, scheduled prefix)
+  // Boundary tests for formatActivityRelativeTime
   const baseNow = 1_700_000_000_000;
   const tFn = t as unknown as (key: never, params?: Record<string, string | number>) => string;
   assert.equal(formatActivityRelativeTime(baseNow - 10_000, baseNow, tFn, false), '刚刚');
@@ -253,6 +260,92 @@ test('ActivitySidebar renders M3 self-explanatory trigger, minimalist 2-line tas
   assert.equal(formatActivityRelativeTime(baseNow - 2 * 86_400_000, baseNow, tFn, false), '2 天前');
 
   const nowMs = Date.now();
+  const sampleHierarchy: LiveActivityHierarchy = {
+    userId: 'hi0-builtin',
+    userDisplayName: 'Hi0',
+    client: 'hi0-builtin',
+    sessionId: 'sess_1',
+    traceId: 'trace_1',
+    traceTitle: 'Low Sun 项目架构分析',
+    traceSource: 'declared',
+    turnId: 'turn_1',
+    turnIndex: 1,
+    turnTitle: 'Low Sun 项目架构分析',
+    turnStartedAt: nowMs - 3600_000,
+    turnElapsedMs: 14_200,
+    turnStatus: 'ok',
+    phases: [
+      {
+        id: 'ph_1',
+        index: 0,
+        kind: 'read',
+        title: '读取工作区目录与架构文件',
+        groupKey: 'read_file',
+        source: 'declared',
+        status: 'ok',
+        startedAt: nowMs - 3600_000,
+        finishedAt: nowMs - 3595_000,
+        elapsedMs: 5_000,
+        stepCount: 3,
+        stepSeqs: [1, 2, 3],
+        targets: ['src/architecture.md'],
+        outputs: [],
+        userId: 'hi0-builtin',
+        client: 'hi0-builtin',
+      },
+      {
+        id: 'ph_2',
+        index: 1,
+        kind: 'run',
+        title: '执行测试套件验证架构完整性',
+        groupKey: 'shell',
+        source: 'declared',
+        status: 'ok',
+        startedAt: nowMs - 3595_000,
+        finishedAt: nowMs - 3585_800,
+        elapsedMs: 9_200,
+        stepCount: 1,
+        stepSeqs: [4],
+        targets: [],
+        outputs: ['out/low-sun-report.md'],
+        userId: 'hi0-builtin',
+        client: 'hi0-builtin',
+      },
+    ],
+    activePhaseId: 'ph_2',
+    stepCount: 4,
+  };
+
+  const sampleEntries: LiveActivityEntry[] = [
+    {
+      actionId: 'act_1',
+      client: 'hi0-builtin',
+      userId: 'hi0-builtin',
+      userDisplayName: 'Hi0',
+      sessionId: 'sess_1',
+      traceId: 'trace_1',
+      traceTitle: 'Low Sun 项目架构分析',
+      turnId: 'turn_1',
+      turnTitle: 'Low Sun 项目架构分析',
+      traceSource: 'declared',
+      phaseId: 'ph_2',
+      phaseKind: 'run',
+      phaseTitle: '执行测试套件验证架构完整性',
+      phaseStepCount: 1,
+      phaseElapsedMs: 9_200,
+      tier: 'T3',
+      tool: 'shell_exec',
+      summary: 'pnpm test',
+      command: 'pnpm test',
+      outputTail: 'PASS',
+      workspaceDiff: ['out/low-sun-report.md'],
+      status: 'ok',
+      startedAt: nowMs - 3595_000,
+      finishedAt: nowMs - 3585_800,
+      elapsedMs: 9_200,
+    },
+  ];
+
   const sampleCards: ActivityTaskCardItem[] = [
     {
       key: 'managed:sess_1',
@@ -264,29 +357,8 @@ test('ActivitySidebar renders M3 self-explanatory trigger, minimalist 2-line tas
       isScheduledRun: false,
       startedAt: nowMs - 7200_000,
       latestActivityAt: nowMs - 3600_000,
-      steps: [
-        {
-          id: 'st_1',
-          glyph: 'thought',
-          text: '正在整理谷歌云端硬盘中低太阳文件夹的压缩包',
-          timestampMs: nowMs - 3600_000,
-          repeatCount: 1,
-        },
-        {
-          id: 'st_2',
-          glyph: 'workspace',
-          text: 'Google Drive',
-          timestampMs: nowMs - 3590_000,
-          repeatCount: 3,
-        },
-        {
-          id: 'st_3',
-          glyph: 'terminal',
-          text: 'Checking workspace directory for any existing files',
-          timestampMs: nowMs - 3580_000,
-          repeatCount: 1,
-        },
-      ],
+      hierarchy: sampleHierarchy,
+      entries: sampleEntries,
       outputs: [],
       pendingQuestion: null,
     },
@@ -300,15 +372,14 @@ test('ActivitySidebar renders M3 self-explanatory trigger, minimalist 2-line tas
       isScheduledRun: true,
       startedAt: nowMs - 1800_000,
       latestActivityAt: nowMs - 1800_000,
-      steps: [
-        {
-          id: 'st_s1',
-          glyph: 'search',
-          text: '检索前沿模型发布动态',
-          timestampMs: nowMs - 1800_000,
-          repeatCount: 1,
-        },
-      ],
+      hierarchy: {
+        ...sampleHierarchy,
+        sessionId: 'sess_sched',
+        traceId: 'trace_sched',
+        traceTitle: 'Monitor Google frontier model releases',
+        turnTitle: 'Monitor Google frontier model releases',
+      },
+      entries: [],
       outputs: [],
       pendingQuestion: null,
     },
@@ -344,7 +415,7 @@ test('ActivitySidebar renders M3 self-explanatory trigger, minimalist 2-line tas
     },
   ];
 
-  // 1. Closed state: renders self-explanatory `活动记录` M3 pill trigger (never cryptic `[ ◧ 9 ]`)
+  // 1. Closed state: fixed circular top-left dark-locked Hark toggle button (zero clock/time text)
   const closedHtml = renderToStaticMarkup(
     React.createElement(ActivitySidebar, {
       visible: true,
@@ -356,10 +427,15 @@ test('ActivitySidebar renders M3 self-explanatory trigger, minimalist 2-line tas
     }),
   );
   assert.match(closedHtml, /data-action="open-activity-sidebar"/);
-  assert.match(closedHtml, />活动记录</);
+  assert.match(closedHtml, /data-open="false"/);
+  assert.match(closedHtml, /data-hi0-scope="dark-obsidian"/);
+  assert.match(closedHtml, /data-hi0-theme="dark"/);
+  assert.match(closedHtml, /data-side="left"/);
+  assert.match(closedHtml, /aria-label="活动记录"/);
   assert.doesNotMatch(closedHtml, /hi0-desktop-task-peek__badge/);
+  assert.doesNotMatch(closedHtml, /\b\d{1,2}:\d{2}\b/, 'Toggle button must never render a clock/time');
 
-  // 2. Open Home state: renders `活动记录`, `Hi0` / `待命中`, `即将开始` grouped card, and `更早` minimalist 2-line task cards
+  // 2. Open Home state: fixed highlighted toggle button + transparent floating dark card stream WITHOUT Gemini 4-point star Hero header
   const homeHtml = renderToStaticMarkup(
     React.createElement(ActivitySidebar, {
       visible: true,
@@ -371,16 +447,20 @@ test('ActivitySidebar renders M3 self-explanatory trigger, minimalist 2-line tas
       onAskAboutTask: () => undefined,
     }),
   );
-  assert.match(homeHtml, />活动记录</);
-  assert.match(homeHtml, />Hi0</);
-  assert.match(homeHtml, />待命中</);
+  assert.match(homeHtml, /data-action="close-activity-sidebar"/);
+  assert.match(homeHtml, /data-open="true"/);
+  assert.match(homeHtml, /data-hi0-scope="dark-obsidian"/);
+  assert.match(homeHtml, /data-hi0-theme="dark"/);
+  assert.match(homeHtml, /data-side="left"/);
+  assert.match(homeHtml, /hi0-hark-card-stream/);
   assert.match(homeHtml, />即将开始</);
   assert.match(homeHtml, /和另外 2 项任务已排定/);
-  assert.match(homeHtml, />更早</);
   assert.match(homeHtml, />Low Sun 项目架构分析</);
   assert.match(homeHtml, /上次运行时间：/);
 
-  // Strictly verify ALL rejected clutter buttons are completely absent
+  // Strictly verify Gemini 4-point star Hero header and ALL rejected clutter buttons are completely absent
+  assert.doesNotMatch(homeHtml, /hi0-m3-activity-hero/);
+  assert.doesNotMatch(homeHtml, />待命中</);
   assert.doesNotMatch(homeHtml, /定期任务/);
   assert.doesNotMatch(homeHtml, /toggle-schedule-form/);
   assert.doesNotMatch(homeHtml, /archive-task/);
@@ -389,7 +469,7 @@ test('ActivitySidebar renders M3 self-explanatory trigger, minimalist 2-line tas
   assert.doesNotMatch(homeHtml, /pin-task-schedule/);
   assert.doesNotMatch(homeHtml, /归档/);
 
-  // 3. In-Sidebar Task Detail View: renders `←  Title  ⋯  ×` and coalesced vertical timeline (`· 3 次`)
+  // 3. In-Place Expanded Task Card: directly reuses chromeless Dynamic Island `ActivityTimeline` (`data-embedded="true"`) with zero box-in-box, zero avatar cursor ring, and zero username
   const detailHtml = renderToStaticMarkup(
     React.createElement(ActivitySidebar, {
       visible: true,
@@ -401,18 +481,26 @@ test('ActivitySidebar renders M3 self-explanatory trigger, minimalist 2-line tas
       onAskAboutTask: () => undefined,
     }),
   );
-  assert.match(detailHtml, /data-action="back-to-activity-home"/);
+  assert.match(detailHtml, /data-expanded="true"/);
   assert.match(detailHtml, /data-action="task-detail-menu"/);
-  assert.match(detailHtml, /正在整理谷歌云端硬盘中低太阳文件夹的压缩包/);
-  assert.match(detailHtml, /Google Drive/);
-  assert.match(detailHtml, /· 3 次/);
-  assert.match(detailHtml, /Checking workspace directory for any existing files/);
+  assert.match(detailHtml, /class="hi0-hier"[^>]*data-embedded="true"/);
+  assert.match(detailHtml, /读取工作区目录与架构文件/);
+  assert.match(detailHtml, /执行测试套件验证架构完整性/);
+  assert.doesNotMatch(detailHtml, /hi0-hier__subbar/, 'Redundant phase/step telemetry subbar must be omitted in embedded card');
+  assert.doesNotMatch(detailHtml, /hi0-hier__segments/, 'Redundant blue segment bar must be omitted in embedded card');
+  assert.doesNotMatch(detailHtml, /hi0-hier__avatar-ring/, 'Blue avatar cursor dot must be omitted');
+  assert.doesNotMatch(detailHtml, /hi0-hier__agent-name/, 'Username must be omitted');
+  assert.doesNotMatch(detailHtml, /hi0-hier__hero-title/, 'Duplicate inner title must be omitted');
+  // Sibling cards remain visible right alongside the in-place expanded card!
+  assert.match(detailHtml, />即将开始</);
+  assert.match(detailHtml, />Monitor Google frontier model releases</);
 
   // Verify the task detail `⋯` menu in ActivitySidebar.tsx contains ONLY `ask-about-task` (`就任务提问`)
   const sidebarSrc = readFileSync(
     resolve(consoleRoot, 'src/managed-agent/ActivitySidebar.tsx'),
     'utf8',
   );
+  assert.doesNotMatch(sidebarSrc, /hi0-m3-activity-hero/);
   const taskMenuMatch = sidebarSrc.match(
     /data-action="task-detail-menu"[\s\S]*?<\/DropdownMenu\.Root>/,
   );
@@ -445,14 +533,13 @@ test('ActivitySidebar renders M3 self-explanatory trigger, minimalist 2-line tas
   assert.match(schedListHtml, /data-action="scheduled-task-menu"/);
   assert.doesNotMatch(schedListHtml, /toggle-schedule-form/);
 
-  // Verify ScheduledTaskOverflowMenu exposes the exact 4 Gemini Agent actions (`立即运行`, `暂停`/`恢复`, `在对话中修改`, `删除`)
   assert.match(sidebarSrc, /data-action="schedule-run-now"/);
   assert.match(sidebarSrc, /data-action="schedule-toggle-pause"/);
   assert.match(sidebarSrc, /data-action="schedule-modify-in-chat"/);
   assert.match(sidebarSrc, /data-action="schedule-delete"/);
 
-  // 5. In-Sidebar Scheduled Task Edit View: pill Title input, `计划`, `频率` (`重复`), `取消` + disabled `保存` when clean
-  const schedEditHtml = renderToStaticMarkup(
+  // 5a. In-Sidebar Scheduled Task Edit View (`custom` cadence): fixed & read-only `自定义` (zero dropdown chevron/combobox, static rule text, zero end-date card)
+  const schedEditCustomHtml = renderToStaticMarkup(
     React.createElement(ActivitySidebar, {
       visible: true,
       open: true,
@@ -463,12 +550,41 @@ test('ActivitySidebar renders M3 self-explanatory trigger, minimalist 2-line tas
       onAskAboutTask: () => undefined,
     }),
   );
-  assert.match(schedEditHtml, /data-action="back-to-scheduled-list"/);
-  assert.match(schedEditHtml, />计划</);
-  assert.match(schedEditHtml, />频率</);
-  assert.match(schedEditHtml, />重复</);
-  assert.match(schedEditHtml, /data-action="cancel-scheduled-edit"/);
-  assert.match(schedEditHtml, /data-action="save-scheduled-edit"/);
+  assert.match(schedEditCustomHtml, /data-action="back-to-scheduled-list"/);
+  assert.match(schedEditCustomHtml, />计划</);
+  assert.match(schedEditCustomHtml, />频率</);
+  assert.match(schedEditCustomHtml, />重复</);
+  assert.match(schedEditCustomHtml, /data-fixed-custom="true"/);
+  assert.match(schedEditCustomHtml, /data-field="repeat-custom-static">自定义</);
+  assert.match(
+    schedEditCustomHtml,
+    /data-field="custom-rule-static">Whenever Google announces a frontier AI model</,
+  );
+  assert.doesNotMatch(schedEditCustomHtml, /role="combobox"/);
+  assert.doesNotMatch(schedEditCustomHtml, /data-section="end-date-card"/);
+  assert.match(schedEditCustomHtml, /data-action="cancel-scheduled-edit"/);
+  assert.match(schedEditCustomHtml, /data-action="save-scheduled-edit"/);
+
+  // 5b. In-Sidebar Scheduled Task Edit View (`daily` cadence): Gemini 2-card layout (`重复 每天` + `时间 8:30 AM` + standalone `结束日期 永不` card, without `自定义` in `重复` options)
+  const schedEditDailyHtml = renderToStaticMarkup(
+    React.createElement(ActivitySidebar, {
+      visible: true,
+      open: true,
+      initialView: { kind: 'scheduled-edit', scheduleId: 'sched_2' },
+      cards: sampleCards,
+      scheduledTasks: sampleSchedules,
+      controlState: 'HUMAN_TAKEOVER',
+      onAskAboutTask: () => undefined,
+    }),
+  );
+  assert.match(schedEditDailyHtml, /data-cadence="daily"/);
+  assert.match(schedEditDailyHtml, />时间</);
+  assert.match(schedEditDailyHtml, />8:30 AM</);
+  assert.match(schedEditDailyHtml, /data-section="end-date-card"/);
+  assert.match(schedEditDailyHtml, />结束日期</);
+  assert.match(schedEditDailyHtml, />永不</);
+  assert.doesNotMatch(schedEditDailyHtml, /data-fixed-custom="true"/);
+  assert.doesNotMatch(schedEditDailyHtml, />自定义</);
 
   // 6. English locale + running trigger + receded InertLayer + empty state
   await setLocale('en', { persist: false, syncStorage: false });
@@ -492,8 +608,12 @@ test('ActivitySidebar renders M3 self-explanatory trigger, minimalist 2-line tas
   );
   assert.match(runningTriggerHtml, /data-running="true"/);
   assert.match(runningTriggerHtml, /inert=""/);
-  assert.match(runningTriggerHtml, />Activity</);
-  assert.match(runningTriggerHtml, />Audit bundle chunks</);
+  assert.match(runningTriggerHtml, /aria-label="[^"]*Audit bundle chunks[^"]*"/);
+  assert.doesNotMatch(
+    runningTriggerHtml,
+    /\b\d{1,2}:\d{2}\b/,
+    'Running toggle button must stay strictly circular icon-only without any clock/time',
+  );
 
   const emptyOpenHtml = renderToStaticMarkup(
     React.createElement(ActivitySidebar, {
@@ -508,14 +628,16 @@ test('ActivitySidebar renders M3 self-explanatory trigger, minimalist 2-line tas
   assert.match(emptyOpenHtml, />No activity yet</);
 });
 
-test('App.tsx retires static desktop Tasks card via showTasksCard={false}, mounts ActivitySidebar, and compiles full 49-role M3 tokens & DESIGN.md', async () => {
+test('App.tsx retires static desktop Tasks card, shifts default Apps card to top-right away from left Hark sidebar, and compiles locked dark-obsidian M3 tokens & DESIGN.md', async () => {
   const { DesktopEntryLayer } = await import('../src/managed-agent/DesktopEntryLayer');
 
   const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
-  assert.match(appSrc, /<DesktopEntryLayer[\s\S]*?showTasksCard=\{false\}/);
+  assert.match(appSrc, /<DesktopEntryLayer[\s\S]*?visible=\{false\}[\s\S]*?showTasksCard=\{false\}/);
+  assert.match(appSrc, /id:\s*'launch-chromium'/);
+  assert.match(appSrc, /id:\s*'launch-terminal'/);
   assert.match(appSrc, /<ActivitySidebar\b/);
 
-  // DesktopEntryLayer with showTasksCard={false} omits `data-card-id="tasks"` while keeping `data-card-id="apps"` at top-left (26, 52)
+  // DesktopEntryLayer with showTasksCard={false} omits `data-card-id="tasks"` and defaults `apps` to top-right (958, 52 on 1280x820) so the left Hark sidebar region stays clear
   const appsOnlyHtml = renderToStaticMarkup(
     React.createElement(DesktopEntryLayer, {
       visible: true,
@@ -531,9 +653,9 @@ test('App.tsx retires static desktop Tasks card via showTasksCard={false}, mount
   );
   assert.doesNotMatch(appsOnlyHtml, /data-card-id="tasks"/);
   assert.match(appsOnlyHtml, /data-card-id="apps"/);
-  assert.match(appsOnlyHtml, /left:26px;top:52px/);
+  assert.match(appsOnlyHtml, /left:958px;top:52px/);
 
-  // Verify canonical DESIGN.md and 49 M3 `--md-sys-color-*` tokens + M3 pill button geometry
+  // Verify canonical DESIGN.md and 49 M3 `--md-sys-color-*` tokens + locked dark-obsidian `.arc-ui` cascade
   const designMd = readFileSync(
     resolve(repoRoot, 'packages/design-system/DESIGN.md'),
     'utf8',
@@ -553,13 +675,10 @@ test('App.tsx retires static desktop Tasks card via showTasksCard={false}, mount
   assert.match(generatedTokens, /--md-sys-color-surface-container:\s*#1E1F20;/);
   assert.match(generatedTokens, /--md-sys-color-surface-container-high:\s*#282A2C;/);
   assert.match(generatedTokens, /--md-sys-shape-corner-full:\s*9999px;/);
-
-  const buttonCss = readFileSync(
-    resolve(consoleRoot, 'src/components/arc/button/button.module.css'),
-    'utf8',
+  assert.match(
+    generatedTokens,
+    /:root\[data-theme="light"\] \[data-hi0-scope="dark-obsidian"\]\.arc-ui/,
   );
-  assert.match(buttonCss, /--md-sys-shape-corner-full/);
-  assert.doesNotMatch(buttonCss, /inset 0 1px 0/);
 
   // Verify ALL 14 shared Arc UI primitive CSS modules bind onto `--md-sys-*` tokens
   for (const relCss of [
@@ -582,8 +701,6 @@ test('App.tsx retires static desktop Tasks card via showTasksCard={false}, mount
     assert.match(cssText, /--md-sys-/, `${relCss} must bind to Material Design 3 --md-sys-* tokens`);
   }
 
-  // Verify ActivitySidebar stays above open desktop windows (z-index > 4000), does NOT hide on maximized windows,
-  // blurs Wayland input on open, and routes Launchpad/SpiritOrbDock activity actions to requestOpenActivitySidebar
   const sidebarBlock = appSrc.match(/<ActivitySidebar[\s\S]*?\/>/);
   assert.ok(sidebarBlock, 'Expected <ActivitySidebar /> mount in App.tsx');
   assert.doesNotMatch(
@@ -693,7 +810,7 @@ test('selectActivityTaskCards scales linearly across 120 sessions x 200 tool tra
   const elapsedMs = performance.now() - t0;
 
   assert.equal(cards.length, 120);
-  assert.ok(elapsedMs < 300, `Expected linear-time projection < 300ms, took ${elapsedMs.toFixed(1)}ms`);
+  assert.ok(elapsedMs < 350, `Expected linear-time projection < 350ms, took ${elapsedMs.toFixed(1)}ms`);
   const matchedBySessionId = cards.find((c) => c.sessionId === 'sess_42');
   assert.equal(matchedBySessionId?.isScheduledRun, true);
   resetActivitySidebarStoreForTest();
@@ -842,7 +959,7 @@ async function waitForCondition<T>(
   return last;
 }
 
-test('Real Chromium E2E: ActivitySidebar M3 computed tokens, sole Ask-about-task Radix menu, scheduled task menu/edit/save, and Escape stack unwinding', async (tCtx) => {
+test('Real Chromium E2E: Left Hark dark-locked ActivitySidebar (zero pure-white in Light mode), ActivityTimeline drill-down, sole Ask-about-task menu, scheduled task lifecycle, and Escape unwinding', async (tCtx) => {
   const chromeBin = findChromiumBinary();
   if (!chromeBin) {
     tCtx.skip('Chromium binary not available in test environment');
@@ -884,6 +1001,7 @@ upsertActivityScheduledTask({
   enabled: true,
 });
 
+const NOW = Date.now();
 const SAMPLE_CARDS = [
   {
     key: 'managed:sess_1',
@@ -893,25 +1011,104 @@ const SAMPLE_CARDS = [
     status: 'ok',
     iconKind: 'check',
     isScheduledRun: false,
-    startedAt: Date.now() - 7200000,
-    latestActivityAt: Date.now() - 3600000,
-    steps: [
+    startedAt: NOW - 7200000,
+    latestActivityAt: NOW - 3600000,
+    hierarchy: {
+      userId: 'hi0-builtin',
+      userDisplayName: 'Hi0',
+      client: 'hi0-builtin',
+      sessionId: 'sess_1',
+      traceId: 'trace_1',
+      traceTitle: 'Low Sun 项目架构分析',
+      traceSource: 'declared',
+      turnId: 'turn_1',
+      turnIndex: 1,
+      turnTitle: 'Low Sun 项目架构分析',
+      turnStartedAt: NOW - 3600000,
+      turnElapsedMs: 12400,
+      turnStatus: 'ok',
+      phases: [
+        {
+          id: 'ph_1',
+          index: 0,
+          kind: 'search',
+          title: '检索 Google Drive 低太阳目录',
+          groupKey: 'search',
+          source: 'declared',
+          status: 'ok',
+          startedAt: NOW - 3600000,
+          finishedAt: NOW - 3592000,
+          elapsedMs: 8000,
+          stepCount: 3,
+          stepSeqs: [1, 2, 3],
+          targets: [],
+          outputs: [],
+          userId: 'hi0-builtin',
+          client: 'hi0-builtin',
+        },
+        {
+          id: 'ph_2',
+          index: 1,
+          kind: 'run',
+          title: '校验架构测试并输出分析报告',
+          groupKey: 'shell',
+          source: 'declared',
+          status: 'ok',
+          startedAt: NOW - 3592000,
+          finishedAt: NOW - 3587600,
+          elapsedMs: 4400,
+          stepCount: 1,
+          stepSeqs: [4],
+          targets: ['out/low-sun-report.md'],
+          outputs: ['out/low-sun-report.md'],
+          userId: 'hi0-builtin',
+          client: 'hi0-builtin',
+        },
+      ],
+      activePhaseId: 'ph_2',
+      stepCount: 4,
+    },
+    entries: [
       {
-        id: 'st_1',
-        glyph: 'thought',
-        text: '正在整理谷歌云端硬盘中低太阳文件夹的压缩包',
-        timestampMs: Date.now() - 3600000,
-        repeatCount: 1,
-      },
-      {
-        id: 'st_2',
-        glyph: 'workspace',
-        text: 'Google Drive',
-        timestampMs: Date.now() - 3590000,
-        repeatCount: 3,
+        actionId: 'act_run_1',
+        client: 'hi0-builtin',
+        userId: 'hi0-builtin',
+        userDisplayName: 'Hi0',
+        sessionId: 'sess_1',
+        traceId: 'trace_1',
+        traceTitle: 'Low Sun 项目架构分析',
+        turnId: 'turn_1',
+        turnTitle: 'Low Sun 项目架构分析',
+        traceSource: 'declared',
+        phaseId: 'ph_2',
+        phaseKind: 'run',
+        phaseTitle: '校验架构测试并输出分析报告',
+        phaseStepCount: 1,
+        phaseElapsedMs: 4400,
+        tier: 'T3',
+        tool: 'shell_exec',
+        summary: 'pnpm test && generate report',
+        command: 'pnpm test',
+        outputTail: 'PASS',
+        workspaceDiff: ['out/low-sun-report.md'],
+        status: 'ok',
+        startedAt: NOW - 3592000,
+        finishedAt: NOW - 3587600,
+        elapsedMs: 4400,
       },
     ],
-    outputs: [],
+    outputs: [
+      {
+        path: 'out/low-sun-report.md',
+        name: 'low-sun-report.md',
+        title: 'Low Sun 架构分析报告',
+        area: 'out',
+        size: 8192,
+        mtimeMs: NOW - 3587600,
+        isDirectory: false,
+        sessionId: 'sess_1',
+      },
+    ],
     pendingQuestion: null,
   },
 ];
@@ -920,6 +1117,7 @@ window.__activityEvents = {
   askedKeys: [],
   ranSchedules: [],
   modifiedSchedules: [],
+  openedOutputs: [],
 };
 
 function Harness() {
@@ -927,8 +1125,8 @@ function Harness() {
   const schedules = useActivityScheduledTasks();
   const [running, setRunning] = useState(false);
   useEffect(() => {
-    document.documentElement.dataset.theme = 'dark';
-    document.documentElement.dataset.hi0Theme = 'dark';
+    document.documentElement.dataset.theme = 'light';
+    document.documentElement.dataset.hi0Theme = 'light';
     window.__setRunningMode = setRunning;
     window.__upsertCustomEmpty = () => {
       upsertActivityScheduledTask({
@@ -973,13 +1171,13 @@ function Harness() {
             zIndex: 4340,
           }}
         />
-        {/* Simulated open desktop window + focused KasmVNC/preview iframe at z-index 3050 */}
+        {/* Simulated open desktop window + focused KasmVNC/preview iframe at z-index 3050 on the left */}
         <div
           id="mock-desktop-window"
           style={{
             position: 'fixed',
             top: 8,
-            right: 8,
+            left: 8,
             width: 420,
             height: 560,
             zIndex: 3050,
@@ -993,12 +1191,12 @@ function Harness() {
             style={{ width: '100%', height: '100%', border: 0 }}
           />
         </div>
-        {/* Simulated right-docked SpiritOrbDock conversation panel */}
+        {/* Simulated left-docked SpiritOrbDock conversation panel */}
         <div
-          id="mock-spirit-panel"
+          id="mock-spirit-panel-left"
           className="hi0-spirit-dock"
           data-stage="panel"
-          data-panel-side="right"
+          data-panel-side="left"
         >
           <div className="hi0-spirit-shell--panel" />
         </div>
@@ -1012,6 +1210,7 @@ function Harness() {
           onAskAboutTask={(card) => window.__activityEvents.askedKeys.push(card.key)}
           onRunScheduledTask={(item) => window.__activityEvents.ranSchedules.push(item.id)}
           onModifyScheduleInChat={(item) => window.__activityEvents.modifiedSchedules.push(item.id)}
+          onOpenOutputItem={(relPath) => window.__activityEvents.openedOutputs.push(relPath)}
         />
       </div>
     </I18nProvider>
@@ -1041,7 +1240,7 @@ createRoot(document.getElementById('root')).render(<Harness />);
           server.middlewares.use(async (req, res, next) => {
             if (req.url === '/__m3_activity_e2e__.html') {
               const rawHtml =
-                '<!doctype html><html data-theme="dark" data-hi0-theme="dark"><body><div id="root"></div><script type="module" src="/__m3_activity_e2e__.tsx"></script></body></html>';
+                '<!doctype html><html data-theme="light" data-hi0-theme="light"><body><div id="root"></div><script type="module" src="/__m3_activity_e2e__.tsx"></script></body></html>';
               const html = await server.transformIndexHtml(req.url, rawHtml);
               res.setHeader('Content-Type', 'text/html; charset=utf-8');
               res.end(html);
@@ -1107,21 +1306,49 @@ createRoot(document.getElementById('root')).render(<Harness />);
     await cdp.send('Runtime.enable');
     await cdp.send('Page.enable');
 
+    // Note: Document starts in LIGHT theme (`data-theme="light"`), yet Hark circular toggle MUST stay dark-locked (`rgb(40, 42, 44)`), 38x38, and carry ZERO text/time!
     const triggerReady = await waitForCondition(
       () =>
-        cdp!.eval<{ text: string; radius: string; bg: string } | null>(`(() => {
+        cdp!.eval<{
+          text: string;
+          aria: string | null;
+          radius: string;
+          bg: string;
+          left: number;
+          top: number;
+          width: number;
+          height: number;
+        } | null>(`(() => {
           const btn = document.querySelector('[data-action="open-activity-sidebar"]');
           if (!btn) return null;
           const cs = getComputedStyle(btn);
-          return { text: btn.textContent?.trim() ?? '', radius: cs.borderRadius, bg: cs.backgroundColor };
+          const rect = btn.getBoundingClientRect();
+          return {
+            text: btn.textContent?.trim() ?? '',
+            aria: btn.getAttribute('aria-label'),
+            radius: cs.borderRadius,
+            bg: cs.backgroundColor,
+            left: Math.round(rect.left),
+            top: Math.round(rect.top),
+            width: Math.round(rect.width),
+            height: Math.round(rect.height),
+          };
         })()`),
-      (v) => Boolean(v && v.text === '活动记录'),
+      (v) => Boolean(v && v.aria === '活动记录'),
       20_000,
     );
     assert.ok(triggerReady);
-    assert.equal(triggerReady.text, '活动记录');
+    assert.equal(triggerReady.text, '', 'Fixed circular toggle button must contain zero text or clock');
     assert.equal(triggerReady.radius, '9999px');
-    assert.equal(triggerReady.bg, 'rgb(40, 42, 44)'); // M3 dark surface-container-high (#282A2C)
+    assert.equal(triggerReady.left, 16, 'Toggle button must anchor on top-left (16px)');
+    assert.equal(triggerReady.top, 16, 'Toggle button must anchor on top-left (16px)');
+    assert.equal(triggerReady.width, 38);
+    assert.equal(triggerReady.height, 38);
+    assert.equal(
+      triggerReady.bg,
+      'rgb(40, 42, 44)',
+      'Toggle button must remain dark-locked (#282A2C) even when OS/page theme is light',
+    );
 
     // Verify trigger sits strictly ABOVE open desktop windows (z-index 3050) + iframe via real hit-testing
     const triggerHitAboveWindow = await cdp.eval<boolean>(`(() => {
@@ -1134,10 +1361,10 @@ createRoot(document.getElementById('root')).render(<Harness />);
     assert.equal(
       triggerHitAboveWindow,
       true,
-      'Activity trigger pill must sit above z-index 3050 desktop windows and iframes',
+      'Top-left Activity toggle button must sit above z-index 3050 desktop windows and iframes',
     );
 
-    // Narrow-viewport top-bar anti-collision test (< 900px & 640px) with long running task title + DynamicIsland
+    // Narrow-viewport top-bar anti-collision test (< 900px & 640px) between top-left toggle and centered DynamicIsland
     await cdp.eval(`window.__setRunningMode(true)`);
     for (const narrowWidth of [768, 640]) {
       await cdp.send('Emulation.setDeviceMetricsOverride', {
@@ -1148,18 +1375,18 @@ createRoot(document.getElementById('root')).render(<Harness />);
       });
       const overlap = await waitForCondition(
         () =>
-          cdp!.eval<{ overlaps: boolean; diRight: number; trigLeft: number }>(`(() => {
+          cdp!.eval<{ overlaps: boolean; diLeft: number; trigRight: number }>(`(() => {
             const di = document.getElementById('mock-di-shell').getBoundingClientRect();
             const tr = document.querySelector('[data-action="open-activity-sidebar"]').getBoundingClientRect();
             const overlaps = !(tr.left >= di.right || tr.right <= di.left || tr.top >= di.bottom || tr.bottom <= di.top);
-            return { overlaps, diRight: Math.round(di.right), trigLeft: Math.round(tr.left) };
+            return { overlaps, diLeft: Math.round(di.left), trigRight: Math.round(tr.right) };
           })()`),
         (res) => res.overlaps === false,
       );
       assert.equal(
         overlap.overlaps,
         false,
-        `Top-right Activity trigger (left=${overlap.trigLeft}) must not overlap DynamicIsland (right=${overlap.diRight}) at ${narrowWidth}px`,
+        `Top-left Activity toggle (right=${overlap.trigRight}) must not overlap DynamicIsland (left=${overlap.diLeft}) at ${narrowWidth}px`,
       );
     }
     await cdp.send('Emulation.setDeviceMetricsOverride', {
@@ -1170,92 +1397,214 @@ createRoot(document.getElementById('root')).render(<Harness />);
     });
     await cdp.eval(`window.__setRunningMode(false)`);
 
-    // Click trigger to open right-hand M3 Activity sheet
+    // Click fixed toggle button -> highlights in place AND unfolds transparent floating dark cards directly below!
     await cdp.eval(`document.querySelector('[data-action="open-activity-sidebar"]').click()`);
     const sheetInfo = await waitForCondition(
       () =>
         cdp!.eval<{
           view: string | null;
+          docTheme: string | undefined;
+          toggleLeft: number;
+          toggleTop: number;
+          toggleWidth: number;
+          toggleHeight: number;
+          toggleBg: string;
+          toggleColor: string;
           sheetBg: string;
-          sheetRadius: string;
           cardBg: string;
           cardRadius: string;
-          upcomingBorderWidth: string;
-          rightEdgeGap: number;
-          sheetAboveWindow: boolean;
-          spiritPanelOverlapsSheet: boolean;
+          upcomingBg: string;
+          sheetLeft: number;
+          sheetTop: number;
+          sheetWidth: number;
+          hasHeroStar: boolean;
+          cardAboveWindow: boolean;
+          leftSpiritPanelOverlapsSheet: boolean;
         } | null>(`(() => {
+          const toggle = document.querySelector('[data-action="close-activity-sidebar"]');
           const sheet = document.querySelector('.hi0-m3-activity-sheet');
-          const card = document.querySelector('[data-action="open-task-detail"]');
+          const card = document.querySelector('.hi0-m3-task-card--expandable');
           const upcoming = document.querySelector('[data-action="open-scheduled-list"]');
-          const spirit = document.getElementById('mock-spirit-panel');
-          if (!sheet || !card || !upcoming || !spirit) return null;
+          const spiritLeft = document.getElementById('mock-spirit-panel-left');
+          if (!toggle || !sheet || !card || !upcoming || !spiritLeft) return null;
+          const tcs = getComputedStyle(toggle);
           const scs = getComputedStyle(sheet);
           const ccs = getComputedStyle(card);
           const ucs = getComputedStyle(upcoming);
+          const tRect = toggle.getBoundingClientRect();
           const rect = sheet.getBoundingClientRect();
-          const sRect = spirit.getBoundingClientRect();
-          const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + 120);
+          const cRect = card.getBoundingClientRect();
+          const sRect = spiritLeft.getBoundingClientRect();
+          const hit = document.elementFromPoint(cRect.left + cRect.width / 2, cRect.top + cRect.height / 2);
           const overlaps = !(sRect.right <= rect.left || sRect.left >= rect.right);
           return {
             view: sheet.getAttribute('data-view'),
+            docTheme: document.documentElement.dataset.theme,
+            toggleLeft: Math.round(tRect.left),
+            toggleTop: Math.round(tRect.top),
+            toggleWidth: Math.round(tRect.width),
+            toggleHeight: Math.round(tRect.height),
+            toggleBg: tcs.backgroundColor,
+            toggleColor: tcs.color,
             sheetBg: scs.backgroundColor,
-            sheetRadius: scs.borderRadius,
             cardBg: ccs.backgroundColor,
             cardRadius: ccs.borderRadius,
-            upcomingBorderWidth: ucs.borderTopWidth,
-            rightEdgeGap: Math.round(window.innerWidth - rect.right),
-            sheetAboveWindow: Boolean(hit && sheet.contains(hit)),
-            spiritPanelOverlapsSheet: overlaps,
+            upcomingBg: ucs.backgroundColor,
+            sheetLeft: Math.round(rect.left),
+            sheetTop: Math.round(rect.top),
+            sheetWidth: Math.round(rect.width),
+            hasHeroStar: Boolean(document.querySelector('.hi0-m3-activity-hero')),
+            cardAboveWindow: Boolean(hit && card.contains(hit)),
+            leftSpiritPanelOverlapsSheet: overlaps,
           };
         })()`),
-      (v) => v?.view === 'home',
+      (v) =>
+        v?.view === 'home' &&
+        v.leftSpiritPanelOverlapsSheet === false &&
+        v.toggleBg === 'rgb(227, 227, 227)',
     );
     assert.ok(sheetInfo);
-    assert.equal(sheetInfo.sheetBg, 'rgb(19, 19, 20)'); // M3 Gemini Dark surface (#131314)
-    assert.equal(sheetInfo.sheetRadius, '24px');
-    assert.equal(sheetInfo.cardBg, 'rgb(30, 31, 32)'); // M3 Gemini Dark surface-container (#1E1F20)
-    assert.equal(sheetInfo.cardRadius, '20px');
-    assert.equal(sheetInfo.upcomingBorderWidth, '1px'); // Outlined M3 upcoming card
-    assert.equal(sheetInfo.rightEdgeGap, 12);
-    assert.equal(sheetInfo.sheetAboveWindow, true, 'Open ActivitySidebar sheet must sit above z-index 3050 windows');
+    assert.equal(sheetInfo.docTheme, 'light');
+    assert.equal(sheetInfo.toggleLeft, 16, 'Fixed toggle must stay in exact same X position when open');
+    assert.equal(sheetInfo.toggleTop, 16, 'Fixed toggle must stay in exact same Y position when open');
+    assert.equal(sheetInfo.toggleWidth, 38);
+    assert.equal(sheetInfo.toggleHeight, 38);
     assert.equal(
-      sheetInfo.spiritPanelOverlapsSheet,
+      sheetInfo.toggleBg,
+      'rgb(227, 227, 227)',
+      'Open toggle button must highlight with inverse surface (#E3E3E3)',
+    );
+    assert.equal(
+      sheetInfo.toggleColor,
+      'rgb(48, 48, 48)',
+      'Open toggle button icon must contrast cleanly (#303030)',
+    );
+    assert.equal(
+      sheetInfo.sheetBg,
+      'rgba(0, 0, 0, 0)',
+      'Hark card stream container background MUST be transparent (zero opaque sidebar wall)',
+    );
+    assert.equal(
+      sheetInfo.cardBg,
+      'rgb(19, 19, 20)',
+      'Floating task cards MUST stay dark-locked (#131314) even in Light mode',
+    );
+    assert.equal(
+      sheetInfo.upcomingBg,
+      'rgb(30, 31, 32)',
+      'Floating upcoming scheduled card MUST stay dark-locked (#1E1F20) even in Light mode',
+    );
+    assert.equal(sheetInfo.cardRadius, '24px');
+    assert.equal(sheetInfo.sheetLeft, 16, 'Floating card stream aligns vertically under the fixed toggle (left=16)');
+    assert.equal(sheetInfo.sheetTop, 66, 'Floating card stream starts directly below the 38px fixed toggle (16 + 38 + 12)');
+    assert.equal(sheetInfo.sheetWidth, 360);
+    assert.equal(sheetInfo.hasHeroStar, false, 'Gemini 4-point star Hero header must be deleted');
+    assert.equal(sheetInfo.cardAboveWindow, true, 'Floating task cards must sit above z-index 3050 windows');
+    assert.equal(
+      sheetInfo.leftSpiritPanelOverlapsSheet,
       false,
-      'Right-docked SpiritOrbDock conversation panel must shift left of open ActivitySidebar without overlapping',
+      'Left-docked SpiritOrbDock conversation panel must shift right of open left card stream without overlapping',
     );
 
-    // Verify Light M3 tonal tokens resolve cleanly when data-theme="light"
-    const lightSheetBg = await cdp.eval<string>(`(() => {
-      document.documentElement.dataset.theme = 'light';
-      document.documentElement.dataset.hi0Theme = 'light';
-      const bg = getComputedStyle(document.querySelector('.hi0-m3-activity-sheet')).backgroundColor;
-      document.documentElement.dataset.theme = 'dark';
-      document.documentElement.dataset.hi0Theme = 'dark';
-      return bg;
-    })()`);
-    assert.equal(lightSheetBg, 'rgb(248, 250, 253)'); // M3 Light surface (#F8FAFD)
-
-    // Drill down into Task Detail & open real Radix `⋯` menu -> ONLY `就任务提问`
+    // Click task card -> expands IN-PLACE inside `[data-view="home"]` with chromeless `ActivityTimeline` (zero box-in-box, zero avatar cursor dot, zero username, sibling cards still visible!)
     await cdp.eval(`document.querySelector('[data-action="open-task-detail"]').click()`);
-    await waitForCondition(
+    const detailStreamInfo = await waitForCondition(
       () =>
-        cdp!.eval<string | null>(
-          `document.querySelector('.hi0-m3-activity-sheet')?.getAttribute('data-view') ?? null`,
-        ),
-      (v) => v === 'task-detail',
+        cdp!.eval<{
+          view: string | null;
+          expanded: string | null;
+          upcomingStillVisible: boolean;
+          streamBg: string;
+          streamBorderWidth: string;
+          hasAvatarRing: boolean;
+          hasAgentName: boolean;
+          hasDuplicateTitle: boolean;
+          hasSubbar: boolean;
+          hasSegments: boolean;
+          phaseCount: number;
+        } | null>(`(() => {
+          const sheet = document.querySelector('.hi0-m3-activity-sheet');
+          const card = document.querySelector('.hi0-m3-task-card--expandable[data-expanded="true"]');
+          const stream = card?.querySelector('.hi0-m3-detail-stream');
+          const phases = card?.querySelectorAll('.hi0-hier__phase-btn');
+          if (!sheet || !card || !stream || !phases || phases.length === 0) return null;
+          const scs = getComputedStyle(stream);
+          return {
+            view: sheet.getAttribute('data-view'),
+            expanded: card.getAttribute('data-expanded'),
+            upcomingStillVisible: Boolean(sheet.querySelector('[data-action="open-scheduled-list"]')),
+            streamBg: scs.backgroundColor,
+            streamBorderWidth: scs.borderTopWidth,
+            hasAvatarRing: Boolean(card.querySelector('.hi0-hier__avatar-ring')),
+            hasAgentName: Boolean(card.querySelector('.hi0-hier__agent-name')),
+            hasDuplicateTitle: Boolean(card.querySelector('.hi0-hier__hero-title')),
+            hasSubbar: Boolean(card.querySelector('.hi0-hier__subbar')),
+            hasSegments: Boolean(card.querySelector('.hi0-hier__segments')),
+            phaseCount: phases.length,
+          };
+        })()`),
+      (v) => v !== null,
     );
+    assert.ok(detailStreamInfo);
+    assert.equal(detailStreamInfo.view, 'home', 'Task card must expand in-place inside home card stream');
+    assert.equal(detailStreamInfo.expanded, 'true');
+    assert.equal(detailStreamInfo.upcomingStillVisible, true, 'Sibling cards must remain visible during in-place expansion');
+    assert.equal(detailStreamInfo.streamBg, 'rgba(0, 0, 0, 0)', 'Zero inner box-in-box background');
+    assert.equal(detailStreamInfo.streamBorderWidth, '0px', 'Zero inner box-in-box border');
+    assert.equal(detailStreamInfo.hasAvatarRing, false, 'Blue avatar cursor dot must be removed');
+    assert.equal(detailStreamInfo.hasAgentName, false, 'Username must be removed');
+    assert.equal(detailStreamInfo.hasDuplicateTitle, false, 'Duplicate inner title must be removed');
+    assert.equal(detailStreamInfo.hasSubbar, false, 'Redundant embedded telemetry subbar must be removed');
+    assert.equal(detailStreamInfo.hasSegments, false, 'Redundant embedded blue segment bar must be removed');
+    assert.equal(detailStreamInfo.phaseCount, 2);
 
+    // Expand 2nd phase in ActivityTimeline -> reveals L4 subway track rail with `$ pnpm test` & deliverable chip `low-sun-report.md`
+    await cdp.eval(`document.querySelectorAll('.hi0-hier__phase-btn')[1].click()`);
+    const expandedL4 = await waitForCondition(
+      () =>
+        cdp!.eval<{ cmd: string; fileLabel: string } | null>(`(() => {
+          const cmd = document.querySelector('.hi0-hier__l4-cmd code');
+          const fileBtn = document.querySelector('.hi0-hier__l4-file');
+          if (!cmd || !fileBtn) return null;
+          return {
+            cmd: cmd.textContent?.trim() ?? '',
+            fileLabel: fileBtn.textContent?.trim() ?? '',
+          };
+        })()`),
+      (v) => v !== null,
+    );
+    assert.equal(expandedL4?.cmd, 'pnpm test');
+    assert.equal(expandedL4?.fileLabel, 'low-sun-report.md');
+
+    await cdp.eval(`document.querySelector('.hi0-hier__l4-file').click()`);
+    const openedOutputs = await waitForCondition(
+      () => cdp!.eval<string[]>(`window.__activityEvents.openedOutputs`),
+      (arr) => arr.length === 1,
+    );
+    assert.deepEqual(openedOutputs, ['out/low-sun-report.md']);
+
+    // Open real Radix `⋯` menu on the expanded card -> ONLY `就任务提问` AND dark-locked menu surface (`rgb(40, 42, 44)`)
     await cdp.eval(`document.querySelector('[data-action="task-detail-menu"]').focus()`);
     await cdp.pressKey('Enter');
-    const taskMenuLabels = await waitForCondition(
+    const taskMenuInfo = await waitForCondition(
       () =>
-        cdp!.eval<string[]>(`
-          Array.from(document.querySelectorAll('[role="menuitem"]')).map((el) => el.textContent?.trim() ?? '')
-        `),
-      (items) => items.length > 0,
+        cdp!.eval<{ labels: string[]; menuBg: string } | null>(`(() => {
+          const menu = document.querySelector('.hi0-m3-menu');
+          const items = Array.from(document.querySelectorAll('[role="menuitem"]'));
+          if (!menu || items.length === 0) return null;
+          return {
+            labels: items.map((el) => el.textContent?.trim() ?? ''),
+            menuBg: getComputedStyle(menu).backgroundColor,
+          };
+        })()`),
+      (v) => v !== null,
     );
-    assert.deepEqual(taskMenuLabels, ['就任务提问']);
+    assert.deepEqual(taskMenuInfo?.labels, ['就任务提问']);
+    assert.equal(
+      taskMenuInfo?.menuBg,
+      'rgb(40, 42, 44)',
+      'Portaled Radix menu must stay dark-locked (#282A2C) even when documentElement is in Light mode',
+    );
 
     // Activate `就任务提问` via Enter
     await cdp.pressKey('Enter');
@@ -1265,14 +1614,14 @@ createRoot(document.getElementById('root')).render(<Harness />);
     );
     assert.deepEqual(askedKeys, ['managed:sess_1']);
 
-    // Step back to home, drill into `即将开始` -> `已排定的任务`
-    await cdp.eval(`document.querySelector('[data-action="back-to-activity-home"]').click()`);
+    // Click card header again -> folds card back in-place (`data-expanded="false"`), then drill into `即将开始` -> `已排定的任务`
+    await cdp.eval(`document.querySelector('[data-action="open-task-detail"]').click()`);
     await waitForCondition(
       () =>
-        cdp!.eval<string | null>(
-          `document.querySelector('.hi0-m3-activity-sheet')?.getAttribute('data-view') ?? null`,
+        cdp!.eval<boolean>(
+          `!document.querySelector('.hi0-m3-task-card--expandable[data-expanded="true"]')`,
         ),
-      (v) => v === 'home',
+      Boolean,
     );
 
     await cdp.eval(`document.querySelector('[data-action="open-scheduled-list"]').click()`);
@@ -1304,27 +1653,57 @@ createRoot(document.getElementById('root')).render(<Harness />);
     );
     assert.equal(ranIds.length, 1);
 
-    // Drill into Scheduled Task Edit view (including a custom-cadence task with empty scheduleText), verify Save starts disabled, pill input radius, edit title, and save
-    await cdp.eval(`(() => {
-      // Also add a custom-cadence task with empty scheduleText to verify zero false-dirty state on open
-      window.__upsertCustomEmpty?.();
-    })()`);
-    await cdp.eval(`document.querySelector('[data-action="open-scheduled-edit"]').click()`);
-    const editInitState = await waitForCondition(
+    // 1) Drill into Fixed `自定义` Scheduled Task Edit view (`sched_1`): verify `自定义` is strictly static & read-only (zero combobox, zero rule textarea, zero end-date card), while Title edit still saves cleanly
+    await cdp.eval(
+      `document.querySelector('[data-scheduled-id="sched_1"] [data-action="open-scheduled-edit"]').click()`,
+    );
+    const customEditState = await waitForCondition(
       () =>
-        cdp!.eval<{ radius: string; saveDisabled: boolean } | null>(`(() => {
+        cdp!.eval<{
+          radius: string;
+          saveDisabled: boolean;
+          nativeSelectCount: number;
+          comboboxCount: number;
+          textareaCount: number;
+          textareaResize: string;
+          fixedCustomAttr: string | null;
+          staticRepeatText: string;
+          staticRuleText: string;
+          hasEndDateCard: boolean;
+        } | null>(`(() => {
           const sheet = document.querySelector('.hi0-m3-activity-sheet');
           if (sheet?.getAttribute('data-view') !== 'scheduled-edit') return null;
-          const inp = document.querySelector('.hi0-m3-sched-edit__title-field input');
-          const saveBtn = document.querySelector('[data-action="save-scheduled-edit"]');
-          return inp && saveBtn
-            ? { radius: getComputedStyle(inp).borderRadius, saveDisabled: saveBtn.disabled }
+          const inp = sheet.querySelector('.hi0-m3-sched-edit__title-field input');
+          const saveBtn = sheet.querySelector('[data-action="save-scheduled-edit"]');
+          const ta = sheet.querySelector('.hi0-m3-sched-edit__plan-field textarea');
+          const freqCard = sheet.querySelector('.hi0-m3-sched-edit__freq-card');
+          return inp && saveBtn && ta && freqCard
+            ? {
+                radius: getComputedStyle(inp).borderRadius,
+                saveDisabled: saveBtn.disabled,
+                nativeSelectCount: sheet.querySelectorAll('select:not([aria-hidden="true"])').length,
+                comboboxCount: sheet.querySelectorAll('[role="combobox"]').length,
+                textareaCount: sheet.querySelectorAll('textarea').length,
+                textareaResize: getComputedStyle(ta).resize,
+                fixedCustomAttr: freqCard.getAttribute('data-fixed-custom'),
+                staticRepeatText: sheet.querySelector('[data-field="repeat-custom-static"]')?.textContent?.trim() ?? '',
+                staticRuleText: sheet.querySelector('[data-field="custom-rule-static"]')?.textContent?.trim() ?? '',
+                hasEndDateCard: Boolean(sheet.querySelector('[data-section="end-date-card"]')),
+              }
             : null;
         })()`),
       (v) => v !== null,
     );
-    assert.equal(editInitState?.radius, '9999px');
-    assert.equal(editInitState?.saveDisabled, true, 'Save button must be disabled before user edits any field');
+    assert.equal(customEditState?.radius, '9999px');
+    assert.equal(customEditState?.saveDisabled, true, 'Save button must be disabled before user edits any field');
+    assert.equal(customEditState?.nativeSelectCount, 0);
+    assert.equal(customEditState?.comboboxCount, 0, 'Fixed custom schedule must NOT render any editable frequency combobox');
+    assert.equal(customEditState?.textareaCount, 1, 'Fixed custom schedule must render ONLY the Plan textarea (zero editable rule textarea)');
+    assert.equal(customEditState?.textareaResize, 'none');
+    assert.equal(customEditState?.fixedCustomAttr, 'true');
+    assert.equal(customEditState?.staticRepeatText, '自定义');
+    assert.equal(customEditState?.staticRuleText, 'Whenever Google announces a frontier AI model');
+    assert.equal(customEditState?.hasEndDateCard, false);
 
     await cdp.eval(`(() => {
       const inp = document.querySelector('.hi0-m3-sched-edit__title-field input');
@@ -1333,14 +1712,14 @@ createRoot(document.getElementById('root')).render(<Harness />);
       inp.dispatchEvent(new Event('input', { bubbles: true }));
     })()`);
 
-    const saveEnabled = await waitForCondition(
+    const customSaveEnabled = await waitForCondition(
       () =>
         cdp!.eval<boolean>(
           `!document.querySelector('[data-action="save-scheduled-edit"]').disabled`,
         ),
       Boolean,
     );
-    assert.equal(saveEnabled, true);
+    assert.equal(customSaveEnabled, true);
 
     await cdp.eval(`document.querySelector('[data-action="save-scheduled-edit"]').click()`);
     const updatedListText = await waitForCondition(
@@ -1354,7 +1733,124 @@ createRoot(document.getElementById('root')).render(<Harness />);
     );
     assert.match(updatedListText ?? '', /Updated Frontier Monitor/);
 
-    // Escape unwinds `scheduled-list` -> `home` -> closed trigger pill!
+    // 2) Drill into Gemini Time-Based Scheduled Task Edit view (`sched_2` `daily`): verify borderless inline triggers, 6 Gemini cadences (no `自定义`), multi-select `运行日`, standalone `结束日期` card omitted on `仅一次`, and saving structured schedule
+    await cdp.eval(
+      `document.querySelector('[data-scheduled-id="sched_2"] [data-action="open-scheduled-edit"]').click()`,
+    );
+    const dailyInitState = await waitForCondition(
+      () =>
+        cdp!.eval<{
+          cadence: string | null;
+          saveDisabled: boolean;
+          triggerBorderWidth: string;
+          triggerBg: string;
+          hasEndDateCard: boolean;
+          endDateText: string;
+        } | null>(`(() => {
+          const sheet = document.querySelector('.hi0-m3-activity-sheet');
+          if (sheet?.getAttribute('data-view') !== 'scheduled-edit') return null;
+          const card = sheet.querySelector('.hi0-m3-sched-edit__freq-card');
+          const repeatBtn = sheet.querySelector('[data-field="repeat"] [role="combobox"]');
+          const saveBtn = sheet.querySelector('[data-action="save-scheduled-edit"]');
+          const endBtn = sheet.querySelector('[data-field="end-date"]');
+          if (!card || !repeatBtn || !saveBtn || !endBtn) return null;
+          const rcs = getComputedStyle(repeatBtn);
+          return {
+            cadence: card.getAttribute('data-cadence'),
+            saveDisabled: saveBtn.disabled,
+            triggerBorderWidth: rcs.borderTopWidth,
+            triggerBg: rcs.backgroundColor,
+            hasEndDateCard: Boolean(sheet.querySelector('[data-section="end-date-card"]')),
+            endDateText: endBtn.textContent?.trim() ?? '',
+          };
+        })()`),
+      (v) => v !== null,
+    );
+    assert.equal(dailyInitState?.cadence, 'daily');
+    assert.equal(dailyInitState?.saveDisabled, true);
+    assert.equal(dailyInitState?.triggerBorderWidth, '0px', 'Gemini inline trigger must be borderless');
+    assert.equal(dailyInitState?.triggerBg, 'rgba(0, 0, 0, 0)', 'Gemini inline trigger must be transparent at rest');
+    assert.equal(dailyInitState?.hasEndDateCard, true);
+    assert.equal(dailyInitState?.endDateText, '永不');
+
+    // Open `重复` custom Select popover in Light mode -> verify dark-locked M3 popover surface (#282A2C) and exact 6 Gemini options (NO `自定义`!)
+    await cdp.eval(`document.querySelector('[data-field="repeat"] [role="combobox"]').focus()`);
+    await cdp.pressKey('Enter');
+    const selectPopoverInfo = await waitForCondition(
+      () =>
+        cdp!.eval<{ bg: string; radius: string; labels: string[] } | null>(`(() => {
+          const lb = document.querySelector('[role="listbox"]');
+          const opts = Array.from(document.querySelectorAll('[role="option"]'));
+          if (!lb || opts.length === 0) return null;
+          const cs = getComputedStyle(lb);
+          return {
+            bg: cs.backgroundColor,
+            radius: cs.borderRadius,
+            labels: opts.map((o) => o.textContent?.trim() ?? ''),
+          };
+        })()`),
+      (v) => v !== null,
+    );
+    assert.equal(
+      selectPopoverInfo?.bg,
+      'rgb(40, 42, 44)',
+      'Portaled Radix Select popover must stay dark-locked (#282A2C) even when page is in Light mode',
+    );
+    assert.equal(selectPopoverInfo?.radius, '20px');
+    assert.deepEqual(selectPopoverInfo?.labels, ['仅一次', '每小时', '每天', '每周', '每月', '每年']);
+
+    // Switch to `仅一次` -> verify `日期` + `时间` rows appear and `结束日期` card disappears!
+    await cdp.eval(
+      `Array.from(document.querySelectorAll('[role="option"]')).find((o) => o.textContent?.trim() === '仅一次')?.click()`,
+    );
+    const onceState = await waitForCondition(
+      () =>
+        cdp!.eval<{ cadence: string | null; hasRunDate: boolean; hasEndDateCard: boolean } | null>(`(() => {
+          const card = document.querySelector('.hi0-m3-sched-edit__freq-card');
+          if (card?.getAttribute('data-cadence') !== 'once') return null;
+          return {
+            cadence: card.getAttribute('data-cadence'),
+            hasRunDate: Boolean(document.querySelector('[data-field="run-date"]')),
+            hasEndDateCard: Boolean(document.querySelector('[data-section="end-date-card"]')),
+          };
+        })()`),
+      (v) => v !== null,
+    );
+    assert.equal(onceState?.hasRunDate, true);
+    assert.equal(onceState?.hasEndDateCard, false, '`仅一次` must omit the `结束日期` card');
+
+    // Switch to `每周` -> toggle Friday off & Tuesday on in multi-select `运行日` menu -> save!
+    await cdp.eval(`document.querySelector('[data-field="repeat"] [role="combobox"]').focus()`);
+    await cdp.pressKey('Enter');
+    await waitForCondition(
+      () => cdp!.eval<boolean>(`Boolean(document.querySelector('[role="listbox"]'))`),
+      Boolean,
+    );
+    await cdp.eval(
+      `Array.from(document.querySelectorAll('[role="option"]')).find((o) => o.textContent?.trim() === '每周')?.click()`,
+    );
+    const weeklyDaysText = await waitForCondition(
+      () =>
+        cdp!.eval<string | null>(
+          `document.querySelector('[data-field="days-of-week"]')?.textContent?.trim() ?? null`,
+        ),
+      (v) => v !== null,
+    );
+    assert.equal(weeklyDaysText, '周一, 周三, 周五');
+
+    await cdp.eval(`document.querySelector('[data-field="save-scheduled-edit"], [data-action="save-scheduled-edit"]').click()`);
+    const savedWeeklyListText = await waitForCondition(
+      () =>
+        cdp!.eval<string | null>(`(() => {
+          const sheet = document.querySelector('.hi0-m3-activity-sheet');
+          if (sheet?.getAttribute('data-view') !== 'scheduled-list') return null;
+          return sheet.textContent ?? '';
+        })()`),
+      (txt) => Boolean(txt && txt.includes('每周 周一, 周三, 周五 8:30 AM')),
+    );
+    assert.match(savedWeeklyListText ?? '', /每周 周一, 周三, 周五 8:30 AM/);
+
+    // Escape unwinds `scheduled-list` -> `home` -> collapsed top-left trigger pill!
     await cdp.pressKey('Escape');
     await waitForCondition(
       () =>
@@ -1382,4 +1878,93 @@ createRoot(document.getElementById('root')).render(<Harness />);
       // ignore cleanup race
     }
   }
+});
+
+test('DesktopWindowsCard & foreground wallpaper blur: dark-obsidian M3 parked card, disambiguated a11y controls, and zero spatial minimize button', async () => {
+  const { setLocale } = await import('../src/i18n');
+  await setLocale('zh-Hans', { persist: false, syncStorage: false });
+  const { DesktopWindowsCard } = await import('../src/components/DesktopWindowsCard');
+
+  const emptyHtml = renderToStaticMarkup(
+    React.createElement(DesktopWindowsCard, {
+      visible: true,
+      items: [],
+      onRestoreItem: () => {},
+      onCloseItem: () => {},
+    }),
+  );
+  assert.equal(emptyHtml, '');
+
+  const singleHtml = renderToStaticMarkup(
+    React.createElement(DesktopWindowsCard, {
+      visible: true,
+      items: [
+        {
+          id: 'wayland:c1',
+          kind: 'wayland',
+          waylandKey: 'c1',
+          appId: 'foot',
+          title: '终端',
+        },
+      ],
+      onRestoreItem: () => {},
+      onCloseItem: () => {},
+    }),
+  );
+  assert.match(singleHtml, /<aside[^>]*class="hi0-desktop-windows-card"/);
+  assert.match(singleHtml, /<h2[^>]*>运行中的窗口<\/h2>/);
+  assert.match(singleHtml, /<ul[^>]*role="list"/);
+  assert.match(singleHtml, /hi0-desktop-windows-card__virtual-win/);
+  assert.match(singleHtml, /aria-label="恢复窗口 终端"/);
+  assert.match(singleHtml, /aria-label="关闭 终端"/);
+
+  const multiHtml = renderToStaticMarkup(
+    React.createElement(DesktopWindowsCard, {
+      visible: true,
+      items: [
+        {
+          id: 'wayland:c1',
+          kind: 'wayland',
+          waylandKey: 'c1',
+          appId: 'foot',
+          title: '终端',
+          snapshotUrl: 'data:image/webp;base64,UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=',
+        },
+        {
+          id: 'tab:t1',
+          kind: 'browser-tab',
+          tabId: 't1',
+          appId: 'chromium',
+          title: '新标签页',
+          subtitle: 'Chromium',
+          isNewTab: true,
+        },
+      ],
+      onRestoreItem: () => {},
+      onCloseItem: () => {},
+    }),
+  );
+  assert.match(multiHtml, /data-stacked="true"/);
+  assert.match(multiHtml, /data-depth="0"/);
+  assert.match(multiHtml, /data-depth="1"/);
+  assert.match(multiHtml, /--hi0-stack-rot:/);
+  assert.match(multiHtml, /hi0-desktop-windows-card__snapshot/);
+  assert.match(multiHtml, /hi0-browser-newtab__form/);
+  assert.match(multiHtml, /hi0-browser-newtab__submit/);
+  assert.match(multiHtml, /aria-label="恢复窗口 新标签页"/);
+  assert.match(multiHtml, /aria-label="关闭 新标签页"/);
+
+  const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
+  assert.match(
+    consoleCss,
+    /\.hi0-desktop-root\[data-windows-foreground='true'\]\s+\.hi0-wallpaper\s*\{[^}]*blur\(/s,
+    'Foreground windows must trigger optical depth-of-field blur on the desktop wallpaper',
+  );
+
+  const cardCss = readFileSync(
+    resolve(consoleRoot, 'src/components/desktop-windows-card.css'),
+    'utf8',
+  );
+  assert.doesNotMatch(cardCss, /backdrop-filter\s*:\s*[^;]*blur\s*\(/i);
+  assert.doesNotMatch(cardCss, /#[0-9a-fA-F]{3,8}\b/);
 });

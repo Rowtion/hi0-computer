@@ -640,6 +640,13 @@ export interface ManagedAgentHost {
     prompt?: string;
     cadence?: ManagedScheduledCadence;
     scheduleText?: string;
+    timeOfDay?: string;
+    minuteOfHour?: number;
+    daysOfWeek?: number[];
+    dayOfMonth?: number;
+    monthOfYear?: number;
+    runDate?: string;
+    endDate?: string | null;
   }): Promise<Record<string, unknown>>;
   subscribeScheduledTasks(listener: (tasks: ManagedScheduledTask[]) => void): () => void;
   resolveLiveVoiceCredentials(sessionId?: string): {
@@ -2917,6 +2924,13 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     prompt?: string;
     cadence?: ManagedScheduledCadence;
     scheduleText?: string;
+    timeOfDay?: string;
+    minuteOfHour?: number;
+    daysOfWeek?: number[];
+    dayOfMonth?: number;
+    monthOfYear?: number;
+    runDate?: string;
+    endDate?: string | null;
   }): Promise<Record<string, unknown>> => {
     if (input.action === 'list_schedules') {
       const tasks = scheduledStore.list();
@@ -2938,6 +2952,13 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
         prompt,
         cadence: input.cadence ?? 'daily',
         scheduleText: input.scheduleText ?? '',
+        ...(input.timeOfDay !== undefined ? { timeOfDay: input.timeOfDay } : {}),
+        ...(input.minuteOfHour !== undefined ? { minuteOfHour: input.minuteOfHour } : {}),
+        ...(input.daysOfWeek !== undefined ? { daysOfWeek: input.daysOfWeek } : {}),
+        ...(input.dayOfMonth !== undefined ? { dayOfMonth: input.dayOfMonth } : {}),
+        ...(input.monthOfYear !== undefined ? { monthOfYear: input.monthOfYear } : {}),
+        ...(input.runDate !== undefined ? { runDate: input.runDate } : {}),
+        ...(input.endDate !== undefined ? { endDate: input.endDate } : {}),
         enabled: true,
       });
       if (!created) {
@@ -2958,6 +2979,13 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
         cadence: input.cadence ?? existing.cadence,
         scheduleText:
           input.scheduleText !== undefined ? input.scheduleText : existing.scheduleText,
+        ...(input.timeOfDay !== undefined ? { timeOfDay: input.timeOfDay } : {}),
+        ...(input.minuteOfHour !== undefined ? { minuteOfHour: input.minuteOfHour } : {}),
+        ...(input.daysOfWeek !== undefined ? { daysOfWeek: input.daysOfWeek } : {}),
+        ...(input.dayOfMonth !== undefined ? { dayOfMonth: input.dayOfMonth } : {}),
+        ...(input.monthOfYear !== undefined ? { monthOfYear: input.monthOfYear } : {}),
+        ...(input.runDate !== undefined ? { runDate: input.runDate } : {}),
+        ...(input.endDate !== undefined ? { endDate: input.endDate } : {}),
         enabled: existing.enabled,
       });
       return { ok: true, action: 'update_schedule', task: updated, tasks: scheduledStore.list() };

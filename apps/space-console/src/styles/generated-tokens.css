@@ -1038,3 +1038,101 @@
   --md-sys-elevation-2: 0 1px 2px rgba(0, 0, 0, 0.10), 0 2px 6px 2px rgba(0, 0, 0, 0.08);
   --md-sys-elevation-3: 0 4px 8px 3px rgba(0, 0, 0, 0.08), 0 1px 3px rgba(0, 0, 0, 0.12);
 }
+
+[data-hi0-scope="dark-obsidian"].arc-ui,
+[data-hi0-scope="dark-obsidian"] .arc-ui,
+:root[data-theme="light"] [data-hi0-scope="dark-obsidian"].arc-ui,
+:root[data-theme="light"] [data-hi0-scope="dark-obsidian"] .arc-ui,
+:root[data-theme="light"] [data-hi0-theme="dark"].arc-ui,
+:root[data-theme="light"] [data-hi0-theme="dark"] .arc-ui {
+  color-scheme: dark;
+  --background: #05070A;
+  --surface: #0B0E13;
+  --surface-raised: #121720;
+  --surface-muted: #0E131B;
+  --foreground: #EAF0F7;
+  --text-secondary: #92A2B4;
+  --text-muted: #8596A9;
+  --border: rgba(196, 226, 248, 0.42);
+  --border-subtle: rgba(196, 226, 248, 0.045);
+  --border-strong: rgba(196, 226, 248, 0.62);
+  --focus-ring: var(--hi0-focus-ring, #2474DB);
+  --focus-outline: var(--hi0-focus-ring, #2474DB);
+  --font-display: var(--hi0-font-display);
+  --font-body: var(--font-ui);
+  --danger: #F06A6A;
+  --success: #2BC268;
+  --warning: #F2A63B;
+  --accent: #2474DB;
+  --accent-strong: #1E66C4;
+  --accent-subtle: rgba(120, 186, 248, 0.14);
+  --accent-foreground: #FFFFFF;
+  --control-on: #2474DB;
+  --control-thumb: #FFFFFF;
+  --control-thumb-on: #FFFFFF;
+  --control-glyph: #FFFFFF;
+  --control-track: #5E6B7E;
+  --control-track-hover: #718096;
+  --control-height-sm: 28px;
+  --control-height-md: 32px;
+  --control-height-lg: 36px;
+  --radius-control: 12px;
+  --radius-panel: 24px;
+  --radius-surface: 28px;
+  --shadow-resting: inset 0 1px 0 rgba(196, 226, 248, 0.11), 0 8px 24px rgba(0, 0, 0, 0.72), 0 20px 52px rgba(0, 0, 0, 0.82);
+  --shadow-raised: inset 0 1px 0 rgba(196, 226, 248, 0.14), 0 12px 34px rgba(0, 0, 0, 0.84), 0 36px 88px rgba(0, 0, 0, 0.92);
+  --shadow-floating: inset 0 1px 0 rgba(196, 226, 248, 0.18), 0 18px 46px rgba(0, 0, 0, 0.90), 0 44px 102px rgba(0, 0, 0, 0.96);
+  /* Material Design 3 Semantic Color Roles (dark, 49 canonical tokens) */
+  --md-sys-color-primary: #A8C7FA;
+  --md-sys-color-on-primary: #062E6F;
+  --md-sys-color-primary-container: #0842A0;
+  --md-sys-color-on-primary-container: #D3E3FD;
+  --md-sys-color-primary-fixed: #D3E3FD;
+  --md-sys-color-primary-fixed-dim: #A8C7FA;
+  --md-sys-color-on-primary-fixed: #041E49;
+  --md-sys-color-on-primary-fixed-variant: #0842A0;
+  --md-sys-color-secondary: #7FCFFF;
+  --md-sys-color-on-secondary: #003355;
+  --md-sys-color-secondary-container: #004A77;
+  --md-sys-color-on-secondary-container: #C2E7FF;
+  --md-sys-color-secondary-fixed: #C2E7FF;
+  --md-sys-color-secondary-fixed-dim: #7FCFFF;
+  --md-sys-color-on-secondary-fixed: #001D35;
+  --md-sys-color-on-secondary-fixed-variant: #004A77;
+  --md-sys-color-tertiary: #6DD58C;
+  --md-sys-color-on-tertiary: #0A3818;
+  --md-sys-color-tertiary-container: #0F5223;
+  --md-sys-color-on-tertiary-container: #C4EED0;
+  --md-sys-color-tertiary-fixed: #C4EED0;
+  --md-sys-color-tertiary-fixed-dim: #6DD58C;
+  --md-sys-color-on-tertiary-fixed: #072711;
+  --md-sys-color-on-tertiary-fixed-variant: #0F5223;
+  --md-sys-color-error: #F2B8B5;
+  --md-sys-color-on-error: #601410;
+  --md-sys-color-error-container: #8C1D18;
+  --md-sys-color-on-error-container: #F9DEDC;
+  --md-sys-color-background: #131314;
+  --md-sys-color-on-background: #E3E3E3;
+  --md-sys-color-surface: #131314;
+  --md-sys-color-on-surface: #E3E3E3;
+  --md-sys-color-surface-variant: #444746;
+  --md-sys-color-on-surface-variant: #C4C7C5;
+  --md-sys-color-surface-dim: #131314;
+  --md-sys-color-surface-bright: #37393B;
+  --md-sys-color-surface-container-lowest: #0E0E0F;
+  --md-sys-color-surface-container-low: #1B1B1D;
+  --md-sys-color-surface-container: #1E1F20;
+  --md-sys-color-surface-container-high: #282A2C;
+  --md-sys-color-surface-container-highest: #333537;
+  --md-sys-color-outline: #8E918F;
+  --md-sys-color-outline-variant: #444746;
+  --md-sys-color-inverse-surface: #E3E3E3;
+  --md-sys-color-inverse-on-surface: #303030;
+  --md-sys-color-inverse-primary: #0B57D0;
+  --md-sys-color-surface-tint: #A8C7FA;
+  --md-sys-color-shadow: #000000;
+  --md-sys-color-scrim: #000000;
+  --md-sys-elevation-1: 0 1px 3px 1px rgba(0, 0, 0, 0.32), 0 1px 2px rgba(0, 0, 0, 0.44);
+  --md-sys-elevation-2: 0 2px 6px 2px rgba(0, 0, 0, 0.36), 0 1px 2px rgba(0, 0, 0, 0.48);
+  --md-sys-elevation-3: 0 8px 24px 4px rgba(0, 0, 0, 0.44), 0 2px 6px rgba(0, 0, 0, 0.52);
+}

@@ -2971,6 +2971,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         authRequired: true,
         appVersion: process.env.HI0_APP_VERSION || '0.4.0',
         spaceInitialized: Boolean(currentSpaceState.initialized),
+        onboardingCompleted: Boolean(currentSpaceState.voiceBootstrapCompletedAt),
         agentConfigured,
         hostPlatform,
         hostArch: process.arch,

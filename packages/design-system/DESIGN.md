@@ -192,18 +192,24 @@ components:
     typography: "{typography.label-large}"
     rounded: "{rounded.full}"
     padding: "{spacing.sm} {spacing.lg}"
-  activity-trigger-pill:
+  activity-toggle-button:
     backgroundColor: "{colors.surface-container-high}"
     textColor: "{colors.on-surface}"
     typography: "{typography.label-large}"
     rounded: "{rounded.full}"
-    padding: "{spacing.sm} {spacing.lg}"
-  activity-side-sheet:
+    padding: "{spacing.sm}"
+  settings-sheet:
     backgroundColor: "{colors.surface}"
     textColor: "{colors.on-surface}"
     typography: "{typography.body-medium}"
-    rounded: "{rounded.xl}"
-    padding: "{spacing.lg}"
+    rounded: "{rounded.xl-increased}"
+    padding: "{spacing.2xl}"
+  settings-segmented-row:
+    backgroundColor: "{colors.surface-container}"
+    textColor: "{colors.on-surface}"
+    typography: "{typography.body-medium}"
+    rounded: "{rounded.xs}"
+    padding: "{spacing.md} {spacing.lg}"
   task-card-filled:
     backgroundColor: "{colors.surface-container}"
     textColor: "{colors.on-surface}"
@@ -312,9 +318,12 @@ Typography follows the 15-level Material Design 3 typescale paired with CJK-harm
 ## Layout
 
 - **4dp Base Spatial Grid**: All padding, gaps, and margins snap to `4px` increments (`4, 8, 12, 16, 20, 24, 32, 48`).
-- **Right-Docked Floating Activity Sheet (`活动记录`)**: Anchored `12px` from the top, right, and bottom viewport edges (`width: 368px`, clearing Windows caption controls on `data-hi0-shell="windows"` and macOS traffic lights on `data-hi0-shell="macos"`).
-- **In-Place Sidebar Drill-Down**: Clicking `即将开始`, any task card under `更早`, or any scheduled task transitions **inside** the same `368px` right sheet (`home` ↔ `task-detail` ↔ `scheduled-list` ↔ `scheduled-edit`) rather than spawning overlapping modal windows across the desktop stage.
-- **Minimum Hit Targets**: Every interactive button and icon trigger enforces at least `24×24 CSS px` (`--hi0-target-min: 24px`, WCAG 2.2 SC 2.5.8), with primary sheet icon buttons sized to `32px`–`36px` circles.
+- **Left Hark Floating Card Stream (`活动记录`)**: A fixed-position `38px × 38px` circular toggle button anchored at top-left (`left: 16px; top: 14px`, clearing macOS traffic lights on `data-hi0-shell="macos"`). When open (`data-open="true"`), the circular button highlights in place (`--md-sys-color-inverse-surface` with `--md-sys-color-inverse-on-surface` icon, strictly zero clock/time text), and a transparent `360px` card stream unfolds directly below it (`top: 62px`), rendering smoked-dark floating cards over the desktop wallpaper.
+- **In-Place Card Expansion & Schedule Drill-Down**: Clicking any task card expands its execution stream **in-place** directly inside that floating card (zero nested box-in-box, zero avatar cursor ring, zero duplicated title or username), while clicking `即将开始` transitions inside the same `360px` left floating card region (`home` ↔ `scheduled-list` ↔ `scheduled-edit`).
+- **Spatial Window Stage & Stacked Miniature Windows (`DesktopWindowsCard`)**: Foreground windows feature clean `×`-only spatial chrome (zero meaningless maximize/restore button and zero browser tab bar) over an optically blurred desktop wallpaper (`data-windows-foreground="true"`). Clicking blank canvas steps from Single-Window Exclusive (`单窗口独占`) to Tiled Canvas (`平铺画布`) and then back to the unblurred Desktop, where live windows park at top-right as a 1:1 optically scaled (`244×164`) stacked card deck that fans open on hover.
+- **Spirit Orb, Floating Chat Card, & Bottom-Right Quick Menu (`⋯`)**: The Spirit Orb sits cleanly at bottom-center without idle caption text; hovering reveals the right-side keyboard trigger (left reserved for video), opening a 2-row dark-obsidian M3 input card and scrollable chat panel. `Chromium`, `终端`, `换一张壁纸`, and `设置` live inside the bottom-right M3 `⋯` overflow menu.
+- **Single-Column M3 Expressive Settings (`SettingsModal`)**: Opens instantaneously (`0ms`, statically bundled) as a `680px × 680px` single-column M3 sheet organized into three concise sections (`模型与服务`, `偏好与连接`, `系统`) using borderless segmented tonal surface rows (`24px` group corners / `4px` inner joints) and consistent `38×38` circular tonal leading icons.
+- **Minimum Hit Targets**: Every interactive button and icon trigger enforces at least `24×24 CSS px` (`--hi0-target-min: 24px`, WCAG 2.2 SC 2.5.8), with primary sheet icon buttons sized to `32px`–`38px` circles.
 
 ## Elevation & Depth
 
@@ -329,8 +338,8 @@ Typography follows the 15-level Material Design 3 typescale paired with CJK-harm
 
 All components draw exclusively from the Material Design 3 corner radius scale:
 
-- **`full` (`9999px`)**: All `Button` variants (Filled, Tonal, Text, Danger), `IconButton` circles, `活动记录` desktop trigger pill, chips, switches, and scheduled-task Title input.
-- **`xl-increased` (`28px`) & `xl` (`24px`)**: Modal `DialogContent` (`28px`) and floating `活动记录` right side sheet (`24px`).
+- **`full` (`9999px`)**: All `Button` variants (Filled, Tonal, Text, Danger), `IconButton` circles, top-left `38×38` `活动记录` circular toggle, chips, switches, and scheduled-task Title input.
+- **`xl-increased` (`28px`) & `xl` (`24px`)**: Modal `DialogContent` / `SettingsModal` (`28px`), floating `活动记录` stream cards (`24px`), and M3 segmented card group outer corners (`24px`, paired with `4px` `xs` inner row joints).
 - **`lg-increased` (`20px`)**: Minimalist 2-line Task Cards, `即将开始` summary card, `已启用` Scheduled Task cards, `计划` multiline editor box, and `频率` card.
 - **`lg` (`16px`)**: Contextual M3 overflow menus (`⋯` task menu, `⋮` scheduled task menu).
 - **`md` (`12px`)**: Standard form inputs, selects, and compact code blocks.
@@ -345,7 +354,7 @@ All components draw exclusively from the Material Design 3 corner radius scale:
 
 ## Voice & Content Strategy
 
-- **Self-Explanatory Triggers**: Never use cryptic icon+number badges (such as `[ ◧ 9 ]`). The desktop trigger explicitly reads **`活动记录`** (`Activity`), pairing a clear history glyph with human-readable status.
+- **Quiet, Non-Redundant Controls**: Never clutter desktop triggers with live clocks, cryptic `[ ◧ 9 ]` counters, or always-on hint banners. The top-left `活动记录` toggle is a pure `38×38` icon circle (`aria-label="活动记录"`), and every control inside Settings appears **once**—never duplicating thinking-depth selectors, Gemini provider rows, version/update rows, or meaningless identical model capability badges.
 - **Zero Button Clutter**:
   - Task cards have **zero** inline action buttons (no archive button, no pin-as-schedule button, no `+ 定期任务` button, no `归档已完成` footer).
   - Inside Task Detail, the `⋯` menu exposes **only** **`↩ 就任务提问`** (`Ask about task`).
@@ -355,11 +364,11 @@ All components draw exclusively from the Material Design 3 corner radius scale:
 ## Components
 
 - **Buttons (`src/ui` `Button`, `IconButton`)**: Full-pill (`9999px`) M3 Filled, Filled Tonal, Text/Ghost, and Error Tonal variants. Zero glossy top bevels.
-- **Activity Trigger Pill (`ActivitySidebar`)**: Top-right M3 `surface-container-high` pill displaying `History` icon + `活动记录` (or live running task summary + elapsed pulse when active).
-- **Activity Side Sheet (`ActivitySidebar`)**: Right-hand M3 floating sheet (`surface`) housing the Agent status hero (`Hi0` / `待命中`), `即将开始` scheduled summary card, and `更早` minimalist 2-line task list.
-- **Minimalist Task Card**: `surface-container` `20px` card with monochrome leading icon (`✓` completed, `📄` document, `🔍` research/scheduled, spinner when running), 1-line title, and 1-line relative time (`35 分钟前` or `上次运行时间：31 分钟前`).
-- **Task Detail Timeline**: Header with circular `←` back button, truncated title, `⋯` menu (`↩ 就任务提问`), and `×` close button; body with vertical borderless step rows (monochrome outline glyphs `💡`, `>_`, `📄`, `🔍` + natural multi-line step description + `HH:mm` or coalesced `HH:mm · N 次`).
-- **Scheduled Tasks List & Editor**: Grouped under `已启用` / `已暂停` with `🕒` icon, schedule subtitle, `›` drill-down into the pill-title + `计划` + `频率` editor (`取消` / `保存`), and `⋮` M3 menu (`立即运行`, `暂停`, `在对话中修改`, divider, red `删除`).
+- **Activity Toggle Button (`ActivitySidebar`)**: Fixed-position top-left `38px × 38px` circular toggle (`data-hi0-scope="dark-obsidian"`, zero clock/time) displaying a `History` glyph (or live spinner when running) in `surface-container-high` when closed and highlighted `inverse-surface` when open.
+- **Activity Floating Card Stream (`ActivitySidebar`)**: Transparent container below the fixed toggle button (`data-hi0-scope="dark-obsidian"`, zero opaque sidebar wall and zero pure-white surfaces) presenting `即将开始` scheduled summary card, `正在进行` / `更早` minimalist 2-line floating task cards, and in-place drill-down surface cards (`task-detail`, `scheduled-list`, `scheduled-edit`).
+- **In-Place Expandable Task Card**: `surface` `24px` floating card with monochrome leading icon (`✓` completed, `📄` document, `🔍` research/scheduled, spinner when running), title, and relative time (`35 分钟前` or `上次运行时间：31 分钟前`). Clicking expands the card in-place to reveal the top-right `⋯` menu (solely `↩ 就任务提问`) and chromeless `ActivityTimeline` (`embedded`, preserving phase/step counts, elapsed clock, phase progress segments, expandable L3 phases, and L4 subway track rail with command copy & deliverable chips — without nested box-in-box, avatar cursor dot, or username).
+- **Scheduled Tasks List & Editor**: Grouped under `已启用` / `已暂停` with `🕒` icon, schedule subtitle, `›` drill-down into the pill-title + `计划` + `频率` editor (`取消` / `保存`, using Gemini's 6 canonical cadences while keeping agent-authored `自定义` schedules fixed and read-only), and `⋮` M3 menu (`立即运行`, `暂停`, `在对话中修改`, divider, red `删除`).
+- **Settings Sheet & Inline Provider Manager (`SettingsModal`, `AgentModelsSettingsSection`, `StageModelPopover`)**: Unified single-column M3 sheet where active model selection uses a clean dark-obsidian M3 combobox popover (inset search bar without clipped rectangular focus rings, themed scrollbar, zero duplicate thinking bar, and zero repetitive capability pill spam), and provider API keys expand inline for editing, testing (with localized `formatUserError` messages), and removal without ever kicking back to first-boot Onboarding.
 
 ## Do's and Don'ts
 

@@ -49,6 +49,23 @@ const ERROR_PATTERN_RULES: readonly ErrorPatternRule[] = [
   },
   {
     test: (raw) =>
+      /\b(?:api[\s_-]*key\s+(?:not\s+valid|is\s+invalid|invalid|expired)|invalid\s+(?:x-)?api[\s_-]*key|incorrect\s+api[\s_-]*key|api_key_invalid)\b/i.test(
+        raw,
+      ),
+    titleKey: 'error.invalidApiKey.title',
+    hintKey: 'error.invalidApiKey.hint',
+  },
+  {
+    test: (raw) =>
+      /\bHTTP\s*429\b/i.test(raw) ||
+      /\b(?:quota\s+exceeded|resource_exhausted|rate[\s_-]*limit(?:ed)?|too\s+many\s+requests|insufficient_quota)\b/i.test(
+        raw,
+      ),
+    titleKey: 'error.quotaExceeded.title',
+    hintKey: 'error.quotaExceeded.hint',
+  },
+  {
+    test: (raw) =>
       /\bHTTP\s*(?:401|403)\b/i.test(raw) ||
       /\b(?:unauthorized|forbidden|invalid token|auth(?:entication)? failed)\b/i.test(raw),
     titleKey: 'error.unauthorized.title',
@@ -82,7 +99,7 @@ const ERROR_PATTERN_RULES: readonly ErrorPatternRule[] = [
   },
   {
     test: (raw) =>
-      /\b(?:apple container|container\s+(?:engine|runtime|cli|daemon)|wsl\s*2?|vm\s+not\s+running|wayland|docker\s+daemon)\b/i.test(
+      /\b(?:apple container|container\s+(?:engine|runtime|cli|daemon)|wsl\s*2?|vm\s+(?:not\s+running|driver\s+not\s+configured)|wayland|docker\s+daemon)\b/i.test(
         raw,
       ),
     titleKey: 'error.runtimeUnavailable.title',

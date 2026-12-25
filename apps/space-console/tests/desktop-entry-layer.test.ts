@@ -292,7 +292,8 @@ test('App.tsx cuts SpaceOutputsBoard, keeps Quick Look + Historical Tasks panel,
     }),
   );
   assert.match(orbHtml, /hi0-spirit-orb-kbd-trigger[^>]*data-satellite="keyboard"[^>]*data-side="right"/);
-  assert.match(orbHtml, /hi0-spirit-orb-settings-trigger[^>]*data-satellite="settings"[^>]*data-side="left"/);
+  assert.doesNotMatch(orbHtml, /hi0-spirit-orb-settings-trigger/);
+  assert.match(appSrc, /id:\s*'open-settings'/);
 });
 
 function collectElementsByType<P>(
@@ -529,7 +530,7 @@ test('SpiritOrbDock keeps typing and settings satellites visible at rest on conf
     onOpenSystemSettings: () => undefined,
   };
 
-  // 1. Configured desktop at rest: both satellites are visible & clickable with subtle resting state
+  // 1. Configured desktop at rest: keyboard satellite stays hidden until hover/focus; settings moved to bottom-right `⋯` menu (left side reserved for video)
   const configuredHtml = renderToStaticMarkup(
     React.createElement(
       I18nProvider,
@@ -542,16 +543,13 @@ test('SpiritOrbDock keeps typing and settings satellites visible at rest on conf
   );
   assert.match(
     configuredHtml,
-    /hi0-spirit-orb-kbd-trigger"[^>]*data-satellite="keyboard"[^>]*data-side="right"[^>]*data-slot="0"[^>]*data-visible="true"[^>]*data-resting="true"/,
+    /hi0-spirit-orb-kbd-trigger"[^>]*data-satellite="keyboard"[^>]*data-side="right"[^>]*data-slot="0"[^>]*data-visible="false"/,
   );
-  assert.match(
-    configuredHtml,
-    /hi0-spirit-orb-settings-trigger"[^>]*data-satellite="settings"[^>]*data-side="left"[^>]*data-slot="0"[^>]*data-visible="true"[^>]*data-resting="true"/,
-  );
+  assert.doesNotMatch(configuredHtml, /data-resting="true"/);
+  assert.doesNotMatch(configuredHtml, /hi0-spirit-orb-settings-trigger/);
   assert.match(configuredHtml, /title="(?:Type a message|文字输入) \((?:⌘|Ctrl\+)K\)"/);
-  assert.match(configuredHtml, /title="(?:Settings|设置) \((?:⌘|Ctrl\+),\)"/);
 
-  // 2. Dormant (unconfigured) desktop: keyboard trigger omitted, settings trigger hidden at rest
+  // 2. Dormant (unconfigured) desktop: keyboard trigger omitted and zero settings trigger on orb
   const dormantHtml = renderToStaticMarkup(
     React.createElement(
       I18nProvider,
@@ -563,13 +561,9 @@ test('SpiritOrbDock keeps typing and settings satellites visible at rest on conf
     ),
   );
   assert.doesNotMatch(dormantHtml, /hi0-spirit-orb-kbd-trigger/);
-  assert.match(
-    dormantHtml,
-    /hi0-spirit-orb-settings-trigger"[^>]*data-visible="false"/,
-  );
-  assert.doesNotMatch(dormantHtml, /hi0-spirit-orb-settings-trigger"[^>]*data-resting="true"/);
+  assert.doesNotMatch(dormantHtml, /hi0-spirit-orb-settings-trigger/);
 
-  // 3. Active live voice: satellites hide at rest so visual focus stays on the orb
+  // 3. Active live voice: keyboard satellite remains hidden at rest
   const liveVoiceHtml = renderToStaticMarkup(
     React.createElement(
       I18nProvider,
@@ -586,35 +580,23 @@ test('SpiritOrbDock keeps typing and settings satellites visible at rest on conf
     liveVoiceHtml,
     /hi0-spirit-orb-kbd-trigger"[^>]*data-visible="false"/,
   );
-  assert.match(
-    liveVoiceHtml,
-    /hi0-spirit-orb-settings-trigger"[^>]*data-visible="false"/,
-  );
 
-  // 4. CSS maintains >=36px hit target and resting contrast via design tokens
+  // 4. CSS maintains >=36px hit target for hover-revealed satellite
   const stageCss = readFileSync(
     resolve(consoleRoot, 'src/managed-agent/managed-stage.css'),
     'utf8',
   );
   assert.match(
     stageCss,
-    /\.hi0-spirit-orb-kbd-trigger,\s*\.hi0-spirit-orb-settings-trigger\s*\{[^}]*width:\s*36px;[^}]*height:\s*36px;/,
-  );
-  assert.match(
-    stageCss,
-    /\.hi0-spirit-orb-kbd-trigger\[data-resting='true'\],\s*\.hi0-spirit-orb-settings-trigger\[data-resting='true'\]\s*\{[^}]*opacity:\s*0\.82;/,
+    /\.hi0-spirit-orb-kbd-trigger[\s\S]*?\{[^}]*width:\s*36px;[^}]*height:\s*36px;/,
   );
 
-  // 5. Configured hover tooltip uses managed.orb.hoverWakeHint and stays gated off during drag/error/reveal
+  // 5. Configured hover hint pill (`点击开启语音对话 · ⌘K 文字输入` / `managed.orb.hoverWakeHint`) is removed from SpiritOrbDock
   const dockSrc = readFileSync(
     resolve(consoleRoot, 'src/managed-agent/SpiritOrbDock.tsx'),
     'utf8',
   );
-  assert.match(dockSrc, /t\('managed\.orb\.hoverWakeHint'\)/);
-  assert.match(
-    dockSrc,
-    /orbHovered\s*&&\s*!dragOffset\s*&&\s*!visibleVoiceError\s*&&\s*!isAbyssOrRevealing/,
-  );
+  assert.doesNotMatch(dockSrc, /t\('managed\.orb\.hoverWakeHint'\)/);
 });
 
 

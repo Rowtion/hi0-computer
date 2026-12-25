@@ -1,37 +1,61 @@
-/* Hi0 Material Design 3 Activity Sidebar (Gemini Agent `活动记录`)
- * Strict zero hardcoded colors, zero pixel border-radius literals, zero backdrop-filter blur.
+/* Hi0 Hark-Style Top-Left Fixed Toggle Button & Transparent Floating Smoked-Dark Card Stream
+ * - Fixed top-left circular toggle button highlights in-place when active (`data-open="true"`).
+ * - Transparent container background (`background: transparent`), rendering items as floating dark cards.
+ * - Locked to dark-obsidian scope (`color-scheme: dark`, zero pure-white surfaces across Light & Dark OS themes).
+ * - Strict zero hardcoded colors, zero pixel border-radius literals, zero backdrop-filter blur.
  */
 
-/* ── Self-Explanatory M3 Desktop Trigger Pill (`活动记录`) ── */
+/* transitions-dev semantic motion tokens */
+:root {
+  --resize-dur: 280ms;
+  --resize-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --dropdown-open-dur: 260ms;
+  --dropdown-close-dur: 165ms;
+  --dropdown-pre-scale: 0.965;
+  --dropdown-closing-scale: 0.975;
+  --dropdown-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --page-slide-dur: 240ms;
+  --page-fade-dur: 210ms;
+  --page-slide-distance: 18px;
+  --page-slide-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --page-fade-ease: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* ── Fixed-Position Hark Top-Left Circular Toggle Button ── */
 
 .hi0-m3-activity-trigger {
+  color-scheme: dark;
   position: fixed;
-  top: calc(var(--space-3) + var(--hi0-win-caption-height, 0px));
-  right: var(--space-4);
+  top: calc(var(--space-4) + var(--hi0-win-caption-height, 0px));
+  left: var(--space-4);
   z-index: var(--z-activity-trigger, 4262);
-  height: var(--control-height-lg);
-  min-width: var(--hi0-target-min);
-  max-width: min(260px, calc(50vw - 180px));
-  padding: 0 var(--space-4) 0 var(--space-3);
+  width: 38px;
+  height: 38px;
+  min-width: 38px;
+  min-height: 38px;
+  padding: 0;
   border-radius: var(--md-sys-shape-corner-full);
   border: 1px solid var(--md-sys-color-outline-variant);
   background: var(--md-sys-color-surface-container-high);
   color: var(--md-sys-color-on-surface);
+  accent-color: var(--md-sys-color-primary);
   box-shadow: var(--md-sys-elevation-2);
-  font-family: var(--font-ui);
-  font-size: var(--text-control);
-  font-weight: 500;
-  letter-spacing: 0.1px;
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-2);
+  display: inline-grid;
+  place-items: center;
   cursor: pointer;
   pointer-events: auto;
   user-select: none;
   transition:
     background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
-    box-shadow var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    border-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    box-shadow var(--md-sys-motion-duration-medium) var(--dropdown-ease),
+    transform 220ms var(--ease-spring, cubic-bezier(0.22, 1, 0.36, 1)),
     opacity var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
+}
+
+:root[data-hi0-shell='macos']:not([data-hi0-fullscreen='true']) .hi0-m3-activity-trigger {
+  top: 44px;
 }
 
 .hi0-m3-activity-trigger[data-receded='true'] {
@@ -41,94 +65,81 @@
 
 .hi0-m3-activity-trigger:hover:not(:disabled) {
   background: var(--md-sys-color-surface-container-highest);
+  transform: translateY(-1px);
 }
 
 .hi0-m3-activity-trigger:active:not(:disabled) {
+  transform: scale(0.91);
+}
+
+/* Hark Highlighted Open State: crisp light inverse fill + dark glyph */
+.hi0-m3-activity-trigger[data-open='true'] {
+  background: var(--md-sys-color-inverse-surface);
+  border-color: transparent;
+  color: var(--md-sys-color-inverse-on-surface);
+  box-shadow: var(--md-sys-elevation-3);
+}
+
+.hi0-m3-activity-trigger[data-open='true']:hover:not(:disabled) {
   background: color-mix(
     in oklab,
-    var(--md-sys-color-surface-container-highest) 88%,
-    var(--md-sys-color-on-surface) 12%
+    var(--md-sys-color-inverse-surface) 92%,
+    var(--md-sys-color-inverse-on-surface) 8%
   );
+  transform: translateY(-1px);
+}
+
+.hi0-m3-activity-trigger[data-open='true']:active:not(:disabled) {
+  transform: scale(0.91);
 }
 
 .hi0-m3-activity-trigger__icon {
   flex-shrink: 0;
-  color: var(--md-sys-color-on-surface-variant);
+  color: currentColor;
+  transition: transform 240ms var(--dropdown-ease);
 }
 
-.hi0-m3-activity-trigger[data-running='true'] .hi0-m3-activity-trigger__icon {
+.hi0-m3-activity-trigger[data-open='true'] .hi0-m3-activity-trigger__icon:not(.hi0-m3-spin) {
+  transform: rotate(-16deg) scale(1.03);
+}
+
+.hi0-m3-activity-trigger[data-open='false'][data-running='true'] .hi0-m3-activity-trigger__icon {
   color: var(--md-sys-color-primary);
 }
 
-.hi0-m3-activity-trigger[data-needs-you='true'] .hi0-m3-activity-trigger__icon {
+.hi0-m3-activity-trigger[data-open='false'][data-needs-you='true'] {
+  border-color: var(--hi0-warning);
+}
+
+.hi0-m3-activity-trigger[data-open='false'][data-needs-you='true'] .hi0-m3-activity-trigger__icon {
   color: var(--hi0-warning);
 }
 
-.hi0-m3-activity-trigger__label {
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
-.hi0-m3-activity-trigger__sep {
-  width: 3px;
-  height: 3px;
-  border-radius: var(--radius-pill);
-  background: var(--md-sys-color-on-surface-variant);
-  flex-shrink: 0;
-}
-
-.hi0-m3-activity-trigger__summary {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-weight: 450;
-  color: var(--md-sys-color-on-surface-variant);
-}
-
-/* Prevent top-bar collision between top-right `活动记录` pill and centered `DynamicIsland` on narrow viewports */
-@media (max-width: 900px) {
-  .hi0-m3-activity-trigger {
-    max-width: none;
-  }
-  .hi0-m3-activity-trigger__sep,
-  .hi0-m3-activity-trigger__summary {
-    display: none;
-  }
-}
-
-@media (max-width: 560px) {
-  .hi0-m3-activity-trigger {
-    width: var(--control-height-lg);
-    padding: 0;
-    justify-content: center;
-    right: var(--space-3);
-  }
-  .hi0-m3-activity-trigger__label {
-    display: none;
-  }
-}
-
-/* ── Floating Right-Hand M3 Activity Sheet (`活动记录`) ── */
+/* ── Transparent Floating Card Region Below Fixed Hark Button ── */
 
 .hi0-m3-activity-sheet {
+  color-scheme: dark;
   position: fixed;
-  top: calc(var(--space-3) + var(--hi0-win-caption-height, 0px));
-  right: var(--space-3);
-  bottom: var(--space-3);
+  top: calc(var(--space-4) + 38px + var(--space-3) + var(--hi0-win-caption-height, 0px));
+  left: var(--space-4);
+  bottom: var(--space-4);
   z-index: var(--z-activity-sheet, 4265);
-  width: min(368px, calc(100vw - 24px));
-  border-radius: var(--md-sys-shape-corner-xl);
-  border: 1px solid var(--md-sys-color-outline-variant);
-  background: var(--md-sys-color-surface);
+  width: min(360px, calc(100vw - 32px));
+  background: transparent;
+  border: 0;
+  box-shadow: none;
   color: var(--md-sys-color-on-surface);
-  box-shadow: var(--md-sys-elevation-3);
+  accent-color: var(--md-sys-color-primary);
   font-family: var(--font-ui);
   display: flex;
   flex-direction: column;
-  overflow: hidden;
-  pointer-events: auto;
+  overflow: visible;
+  pointer-events: none;
   user-select: none;
+}
+
+:root[data-hi0-shell='macos']:not([data-hi0-fullscreen='true']) .hi0-m3-activity-sheet {
+  top: 94px;
 }
 
 .hi0-m3-activity-sheet[data-receded='true'] {
@@ -136,11 +147,156 @@
   pointer-events: none;
 }
 
-/* ── Sheet Header ── */
+.hi0-m3-activity-sheet[data-closing='true'],
+.hi0-m3-activity-sheet[data-closing='true'] .hi0-hark-card-stream,
+.hi0-m3-activity-sheet[data-closing='true'] .hi0-hark-surface-card {
+  pointer-events: none;
+}
+
+/* ── Hark Floating Card Stream Motion: Staggered Bloom, Origin Collapse & Shared-Axis Drill-In ── */
+
+@keyframes hi0-hark-card-cascade-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -12px, 0) scale(var(--dropdown-pre-scale));
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes hi0-hark-card-collapse-out {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(0, -10px, 0) scale(var(--dropdown-closing-scale));
+  }
+}
+
+@keyframes hi0-hark-nav-forward-in {
+  from {
+    opacity: 0;
+    transform: translate3d(var(--page-slide-distance), 0, 0) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes hi0-hark-nav-backward-in {
+  from {
+    opacity: 0;
+    transform: translate3d(calc(var(--page-slide-distance) * -1), 0, 0) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes hi0-hark-row-stagger-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+/* Initial toggle open: floating cards bloom downward in a staggered cascade from under the 38px circular button */
+.hi0-m3-activity-sheet[data-nav-dir='initial']:not([data-closing='true'])
+  .hi0-hark-card-stream
+  > :is(.hi0-m3-task-card, .hi0-hark-surface-card),
+.hi0-m3-activity-sheet[data-nav-dir='initial']:not([data-closing='true'])
+  > .hi0-hark-surface-card {
+  transform-origin: 19px 0;
+  animation: hi0-hark-card-cascade-in var(--dropdown-open-dur) var(--dropdown-ease) backwards;
+  animation-delay: calc(var(--hi0-card-idx, 0) * 38ms);
+}
+
+/* Forward drill-in (`home -> scheduled-list -> scheduled-edit`) */
+.hi0-m3-activity-sheet[data-nav-dir='forward']:not([data-closing='true'])
+  > .hi0-hark-surface-card {
+  animation: hi0-hark-nav-forward-in var(--page-slide-dur) var(--page-slide-ease) backwards;
+}
+
+.hi0-m3-activity-sheet[data-nav-dir='forward']:not([data-closing='true']) .hi0-m3-sched-card {
+  animation: hi0-hark-row-stagger-in 220ms var(--page-slide-ease) backwards;
+  animation-delay: calc(28ms + var(--hi0-card-idx, 0) * 32ms);
+}
+
+/* Backward return (`scheduled-edit -> scheduled-list -> home`) */
+.hi0-m3-activity-sheet[data-nav-dir='backward']:not([data-closing='true'])
+  > :is(.hi0-hark-surface-card, .hi0-hark-card-stream) {
+  animation: hi0-hark-nav-backward-in var(--page-slide-dur) var(--page-slide-ease) backwards;
+}
+
+/* Closing retract toward the fixed top-left Hark button */
+.hi0-m3-activity-sheet[data-closing='true']
+  .hi0-hark-card-stream
+  > :is(.hi0-m3-task-card, .hi0-hark-surface-card),
+.hi0-m3-activity-sheet[data-closing='true'] > .hi0-hark-surface-card {
+  transform-origin: 19px 0;
+  animation: hi0-hark-card-collapse-out var(--dropdown-close-dur)
+    var(--md-sys-motion-easing-emphasized-accelerate) forwards;
+}
+
+/* ── Transparent Scrollable Floating Card Stack (Home View) ── */
+
+.hi0-hark-card-stream {
+  width: 100%;
+  max-height: calc(100% + var(--space-8));
+  box-sizing: content-box;
+  padding: var(--space-4) var(--space-6) var(--space-8);
+  margin: calc(-1 * var(--space-4)) calc(-1 * var(--space-6)) calc(-1 * var(--space-6));
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: none;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  pointer-events: auto;
+}
+
+.hi0-hark-card-stream::-webkit-scrollbar {
+  display: none;
+}
+
+.hi0-hark-card-stream > .hi0-hark-surface-card {
+  box-shadow: var(--md-sys-elevation-2);
+}
+
+/* ── Contained Smoked-Dark Floating Card (Drill-Down Views & Containers) ── */
+
+.hi0-hark-surface-card {
+  max-height: 100%;
+  border-radius: var(--md-sys-shape-corner-xl);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  background: var(--md-sys-color-surface);
+  color: var(--md-sys-color-on-surface);
+  box-shadow: var(--md-sys-elevation-3);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  pointer-events: auto;
+}
+
+.hi0-hark-surface-card--padded {
+  padding: var(--space-3);
+}
+
+/* ── Subview Card Header ── */
 
 .hi0-m3-activity-header {
-  min-height: 56px;
-  padding: var(--space-3) var(--space-4) var(--space-2) var(--space-5);
+  min-height: 52px;
+  padding: var(--space-3) var(--space-3) var(--space-2) var(--space-3);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -148,26 +304,18 @@
   flex-shrink: 0;
 }
 
-.hi0-m3-activity-header--subview {
-  padding-left: var(--space-4);
-}
-
 .hi0-m3-activity-header__title {
   margin: 0;
   min-width: 0;
   flex: 1;
   font-family: var(--font-display);
-  font-size: var(--text-title);
+  font-size: 15.5px;
   font-weight: 500;
   line-height: 1.35;
   color: var(--md-sys-color-on-surface);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.hi0-m3-activity-header--subview .hi0-m3-activity-header__title {
-  font-size: 16px;
   margin-left: var(--space-1);
 }
 
@@ -181,10 +329,32 @@
 .hi0-m3-activity-tonal-icon {
   background: var(--md-sys-color-surface-container-high) !important;
   color: var(--md-sys-color-on-surface) !important;
+  transition:
+    background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    transform var(--md-sys-motion-duration-short) var(--dropdown-ease) !important;
 }
 
 .hi0-m3-activity-tonal-icon:hover:not(:disabled) {
   background: var(--md-sys-color-surface-container-highest) !important;
+}
+
+.hi0-m3-activity-tonal-icon:active:not(:disabled) {
+  transform: scale(0.92);
+}
+
+.hi0-m3-activity-overflow-icon {
+  animation: hi0-hark-overflow-pop 180ms var(--dropdown-ease) backwards;
+}
+
+@keyframes hi0-hark-overflow-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.84);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
 }
 
 .hi0-m3-activity-overflow-icon[data-state='open'] {
@@ -192,54 +362,20 @@
   color: var(--md-sys-color-on-surface) !important;
 }
 
-/* ── Scrollable Body ── */
+/* ── Subview Scrollable Body ── */
 
 .hi0-m3-activity-body {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 0 var(--space-4) var(--space-5);
+  padding: var(--space-1) var(--space-3) var(--space-4);
   display: flex;
   flex-direction: column;
-  gap: var(--space-4);
+  gap: var(--space-3);
 }
 
-/* ── Agent Status Hero (Gemini Agent Style) ── */
-
-.hi0-m3-activity-hero {
-  padding: var(--space-5) var(--space-3) var(--space-4);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  text-align: center;
-  gap: var(--space-2);
-}
-
-.hi0-m3-activity-hero__emblem {
-  width: 44px;
-  height: 44px;
-  display: grid;
-  place-items: center;
-  margin-bottom: var(--space-1);
-}
-
-.hi0-m3-activity-hero__name {
-  font-family: var(--font-display);
-  font-size: 17px;
-  font-weight: 500;
-  line-height: 1.3;
-  color: var(--md-sys-color-on-surface);
-}
-
-.hi0-m3-activity-hero__status {
-  font-size: var(--text-control);
-  font-weight: 400;
-  line-height: 1.35;
-  color: var(--md-sys-color-on-surface-variant);
-}
-
-/* ── Sections (`即将开始`, `正在进行`, `更早`, `已启用`) ── */
+/* ── Sections (`已启用`, `已暂停`) ── */
 
 .hi0-m3-activity-section {
   display: flex;
@@ -250,7 +386,7 @@
 .hi0-m3-activity-section__label {
   margin: 0;
   padding: 0 var(--space-1);
-  font-size: var(--text-control);
+  font-size: var(--text-caption);
   font-weight: 500;
   line-height: 1.35;
   color: var(--md-sys-color-on-surface-variant);
@@ -262,39 +398,122 @@
   gap: var(--space-2);
 }
 
-/* ── Minimalist 2-Line M3 Surface-Container Task Card ── */
+/* ── Floating Smoked-Dark Task Card (Hark Card Stream) ── */
 
 .hi0-m3-task-card {
   width: 100%;
-  min-height: 64px;
+  min-height: 68px;
   padding: var(--space-3) var(--space-4);
-  border: 0;
-  border-radius: var(--md-sys-shape-corner-lg-increased);
-  background: var(--md-sys-color-surface-container);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-xl);
+  background: var(--md-sys-color-surface);
   color: var(--md-sys-color-on-surface);
+  box-shadow: var(--md-sys-elevation-2);
   display: flex;
   align-items: center;
   gap: var(--space-3);
   text-align: left;
   cursor: pointer;
-  transition: background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
+  flex-shrink: 0;
+  transition:
+    background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    border-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    box-shadow var(--md-sys-motion-duration-medium) var(--resize-ease),
+    transform 190ms var(--resize-ease);
 }
 
-.hi0-m3-task-card:hover:not(:disabled) {
-  background: var(--md-sys-color-surface-container-high);
-}
-
-.hi0-m3-task-card:active:not(:disabled) {
-  background: var(--md-sys-color-surface-container-highest);
-}
-
-.hi0-m3-task-card--outlined {
-  border: 1px solid var(--md-sys-color-outline-variant);
-  background: transparent;
-}
-
-.hi0-m3-task-card--outlined:hover:not(:disabled) {
+.hi0-m3-task-card:hover:not(:disabled):not([data-expanded='true']) {
   background: var(--md-sys-color-surface-container);
+  border-color: color-mix(
+    in oklab,
+    var(--md-sys-color-outline) 44%,
+    var(--md-sys-color-outline-variant)
+  );
+  transform: translate3d(0, -1px, 0);
+  box-shadow: var(--md-sys-elevation-3);
+}
+
+.hi0-m3-task-card--upcoming:active:not(:disabled),
+.hi0-m3-task-card--expandable[data-expanded='false']:has(.hi0-m3-task-card__main:active) {
+  transform: scale(0.988);
+}
+
+.hi0-m3-task-card--expandable {
+  padding: 0;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0;
+  cursor: default;
+}
+
+.hi0-m3-task-card--expandable[data-expanded='true'] {
+  border-color: color-mix(
+    in oklab,
+    var(--md-sys-color-outline) 38%,
+    var(--md-sys-color-outline-variant)
+  );
+  box-shadow: var(--md-sys-elevation-3);
+}
+
+.hi0-m3-task-card--expandable[data-expanded='true']:hover {
+  background: var(--md-sys-color-surface);
+}
+
+.hi0-m3-task-card__head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding-right: var(--space-2);
+}
+
+.hi0-m3-task-card--expandable[data-expanded='false'] .hi0-m3-task-card__head {
+  padding-right: 0;
+}
+
+.hi0-m3-task-card__main {
+  flex: 1;
+  min-width: 0;
+  min-height: 68px;
+  padding: var(--space-3) var(--space-4);
+  border: 0;
+  border-radius: var(--md-sys-shape-corner-xl);
+  background: transparent;
+  color: inherit;
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  text-align: left;
+  cursor: pointer;
+}
+
+.hi0-m3-task-card--expandable[data-expanded='true'] .hi0-m3-task-card__title {
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.hi0-m3-task-card--upcoming {
+  background: var(--md-sys-color-surface-container);
+}
+
+.hi0-m3-task-card--upcoming:hover:not(:disabled) {
+  background: var(--md-sys-color-surface-container-high) !important;
+}
+
+.hi0-m3-task-card--upcoming:hover:not(:disabled) .hi0-m3-task-card__chev,
+.hi0-m3-sched-card__main:hover .hi0-m3-task-card__chev {
+  transform: translateX(2.5px);
+  color: var(--md-sys-color-on-surface);
+}
+
+.hi0-m3-task-card__eyebrow {
+  font-size: var(--text-eyebrow);
+  font-weight: 550;
+  letter-spacing: 0.02em;
+  color: var(--md-sys-color-primary);
+  line-height: 1.25;
 }
 
 .hi0-m3-task-card__icon {
@@ -346,31 +565,40 @@
 .hi0-m3-task-card__chev {
   flex-shrink: 0;
   color: var(--md-sys-color-on-surface-variant);
+  transition:
+    transform 180ms var(--resize-ease),
+    color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
 }
 
 /* ── Scheduled Task Row Card (`🕒 Title / Schedule  ›   ⋮`) ── */
 
 .hi0-m3-sched-card {
   width: 100%;
-  min-height: 64px;
+  min-height: 62px;
   padding: var(--space-1) var(--space-2) var(--space-1) 0;
   border-radius: var(--md-sys-shape-corner-lg-increased);
   background: var(--md-sys-color-surface-container);
   display: flex;
   align-items: center;
   gap: var(--space-1);
-  transition: background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
+  transition:
+    background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    transform 170ms var(--resize-ease);
 }
 
 .hi0-m3-sched-card:hover {
   background: var(--md-sys-color-surface-container-high);
 }
 
+.hi0-m3-sched-card:has(.hi0-m3-sched-card__main:active) {
+  transform: scale(0.988);
+}
+
 .hi0-m3-sched-card__main {
   flex: 1;
   min-width: 0;
-  min-height: 56px;
-  padding: var(--space-2) var(--space-2) var(--space-2) var(--space-4);
+  min-height: 54px;
+  padding: var(--space-2) var(--space-2) var(--space-2) var(--space-3);
   border: 0;
   border-radius: var(--md-sys-shape-corner-lg-increased);
   background: transparent;
@@ -389,87 +617,78 @@
 /* ── Empty State ── */
 
 .hi0-m3-activity-empty {
-  padding: var(--space-8) var(--space-4);
+  padding: var(--space-6) var(--space-4);
   text-align: center;
   font-size: var(--text-control);
   color: var(--md-sys-color-on-surface-variant);
 }
 
-/* ── In-Sidebar Task Detail Vertical Step Timeline ── */
+/* ── In-Place Expanded Task Stream (Smooth 0fr <-> 1fr Accordion + Zero Box-in-Box) ── */
 
-.hi0-m3-timeline {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-4);
-  padding: var(--space-2) var(--space-1) var(--space-4);
-  user-select: text;
+.hi0-m3-detail-collapse {
+  display: grid;
+  grid-template-rows: 1fr;
+  opacity: 1;
+  transition:
+    grid-template-rows var(--resize-dur) var(--resize-ease),
+    opacity 220ms var(--resize-ease);
+  will-change: grid-template-rows, opacity;
 }
 
-.hi0-m3-step {
-  display: flex;
-  align-items: flex-start;
-  gap: var(--space-3);
+@starting-style {
+  .hi0-m3-detail-collapse {
+    grid-template-rows: 0fr;
+    opacity: 0;
+  }
 }
 
-.hi0-m3-step--clickable {
-  width: 100%;
-  padding: var(--space-1);
-  margin: calc(var(--space-1) * -1);
+.hi0-m3-detail-collapse[data-collapsing='true'] {
+  grid-template-rows: 0fr;
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    grid-template-rows 210ms var(--md-sys-motion-easing-emphasized-accelerate),
+    opacity 160ms ease;
+}
+
+.hi0-m3-detail-collapse__inner {
+  min-height: 0;
+  overflow: hidden;
+}
+
+.hi0-m3-detail-stream {
+  padding: 0 var(--space-4) var(--space-3);
   border: 0;
-  border-radius: var(--md-sys-shape-corner-md);
   background: transparent;
-  color: inherit;
-  text-align: left;
-  cursor: pointer;
-  transition: background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
-}
-
-.hi0-m3-step--clickable:hover {
-  background: var(--md-sys-color-surface-container);
-}
-
-.hi0-m3-step__glyph {
-  width: 22px;
-  height: 22px;
-  margin-top: 1px;
-  display: inline-grid;
-  place-items: center;
-  flex-shrink: 0;
-  color: var(--md-sys-color-on-surface-variant);
-}
-
-.hi0-m3-step__body {
-  flex: 1;
-  min-width: 0;
+  color: var(--hi0-ink);
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: var(--space-2);
+  user-select: text;
+  transform: translate3d(0, 0, 0);
+  transition: transform var(--resize-dur) var(--resize-ease);
 }
 
-.hi0-m3-step__text {
-  font-size: var(--text-small);
-  font-weight: 400;
-  line-height: 1.48;
-  color: var(--md-sys-color-on-surface);
-  overflow-wrap: anywhere;
+@starting-style {
+  .hi0-m3-detail-stream {
+    transform: translate3d(0, -6px, 0);
+  }
 }
 
-.hi0-m3-step--clickable .hi0-m3-step__text {
-  color: var(--md-sys-color-primary);
-  font-weight: 500;
+.hi0-m3-detail-collapse[data-collapsing='true'] .hi0-m3-detail-stream {
+  transform: translate3d(0, -6px, 0);
+  transition: transform 210ms var(--md-sys-motion-easing-emphasized-accelerate);
 }
 
-.hi0-m3-step__time {
-  font-size: var(--text-caption);
-  font-weight: 400;
-  line-height: 1.35;
-  color: var(--md-sys-color-on-surface-variant);
-  font-variant-numeric: tabular-nums;
+.hi0-m3-detail-stream .hi0-hier {
+  padding: 0;
+  gap: var(--space-2);
 }
 
-/* ── Material Design 3 Overflow Menus (`⋯` Task Menu & `⋮` Schedule Menu) ── */
+/* ── Dark-Locked Overflow Menus (`⋯` Task Menu & `⋮` Schedule Menu) ── */
 
 .hi0-m3-menu {
+  color-scheme: dark;
   z-index: 5450;
   min-width: 196px;
   padding: var(--space-2);
@@ -477,11 +696,25 @@
   border: 1px solid var(--md-sys-color-outline-variant);
   background: var(--md-sys-color-surface-container-high);
   color: var(--md-sys-color-on-surface);
+  accent-color: var(--md-sys-color-primary);
   box-shadow: var(--md-sys-elevation-2);
   font-family: var(--font-ui);
   display: flex;
   flex-direction: column;
   gap: 2px;
+  transform-origin: var(--radix-dropdown-menu-content-transform-origin, top right);
+  animation: hi0-hark-popover-in 180ms var(--dropdown-ease) backwards;
+}
+
+@keyframes hi0-hark-popover-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -4px, 0) scale(0.95);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
 }
 
 .hi0-m3-menu__item {
@@ -529,7 +762,166 @@
   background: var(--md-sys-color-outline-variant);
 }
 
-/* ── In-Sidebar Scheduled Task Detail / Edit View ── */
+.hi0-m3-menu__item--check {
+  gap: var(--space-2);
+  padding-left: var(--space-2);
+}
+
+.hi0-m3-menu__item--check[data-state='checked'] {
+  font-weight: 550;
+  color: var(--md-sys-color-primary);
+  background: color-mix(in oklab, var(--md-sys-color-primary) 12%, transparent);
+}
+
+.hi0-m3-menu__item--check[data-disabled] {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.hi0-m3-menu__check-slot {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  display: inline-grid;
+  place-items: center;
+  color: var(--md-sys-color-primary);
+}
+
+/* ── Dark-Locked M3 Mini Calendar Date Picker Popover ── */
+
+.hi0-m3-cal {
+  color-scheme: dark;
+  z-index: 6100;
+  width: 264px;
+  padding: var(--space-3);
+  border-radius: var(--md-sys-shape-corner-lg-increased);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface);
+  accent-color: var(--md-sys-color-primary);
+  box-shadow: var(--md-sys-elevation-3);
+  font-family: var(--font-ui);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  transform-origin: var(--radix-popover-content-transform-origin, top right);
+  animation: hi0-hark-popover-in 180ms var(--dropdown-ease) backwards;
+}
+
+.hi0-m3-cal__never {
+  width: 100%;
+  min-height: 36px;
+  padding: 0 var(--space-3) 0 var(--space-2);
+  border: 0;
+  border-radius: var(--md-sys-shape-corner-full);
+  background: transparent;
+  color: var(--md-sys-color-on-surface);
+  font-family: inherit;
+  font-size: var(--text-control);
+  font-weight: 450;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  cursor: pointer;
+  text-align: left;
+}
+
+.hi0-m3-cal__never:hover {
+  background: color-mix(in oklab, var(--md-sys-color-on-surface) 8%, transparent);
+}
+
+.hi0-m3-cal__never[data-selected='true'] {
+  font-weight: 550;
+  color: var(--md-sys-color-primary);
+  background: color-mix(in oklab, var(--md-sys-color-primary) 12%, transparent);
+}
+
+.hi0-m3-cal__never-check {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  display: inline-grid;
+  place-items: center;
+  color: var(--md-sys-color-primary);
+}
+
+.hi0-m3-cal__nav {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: 0 var(--space-1);
+}
+
+.hi0-m3-cal__month-label {
+  font-size: var(--text-control);
+  font-weight: 550;
+  color: var(--md-sys-color-on-surface);
+}
+
+.hi0-m3-cal__nav-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.hi0-m3-cal__weekdays,
+.hi0-m3-cal__grid {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 2px;
+}
+
+.hi0-m3-cal__weekday {
+  height: 26px;
+  display: grid;
+  place-items: center;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.hi0-m3-cal__blank {
+  height: 32px;
+}
+
+.hi0-m3-cal__day {
+  width: 100%;
+  height: 32px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--md-sys-shape-corner-full);
+  background: transparent;
+  color: var(--md-sys-color-on-surface);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 450;
+  font-variant-numeric: tabular-nums;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.hi0-m3-cal__day:hover:not(:disabled) {
+  background: color-mix(in oklab, var(--md-sys-color-on-surface) 10%, transparent);
+}
+
+.hi0-m3-cal__day[data-today='true'] {
+  border-color: var(--md-sys-color-outline);
+}
+
+.hi0-m3-cal__day[data-selected='true'] {
+  border-color: transparent;
+  background: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
+  font-weight: 600;
+}
+
+.hi0-m3-cal__day[data-selected='true']:hover:not(:disabled) {
+  background: var(--md-sys-color-primary);
+}
+
+/* ── In-Card Scheduled Task Detail / Edit View (Zero Native Resize Grips) ── */
 
 .hi0-m3-sched-edit {
   flex: 1;
@@ -542,7 +934,7 @@
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: var(--space-2) var(--space-4) var(--space-4);
+  padding: var(--space-1) var(--space-3) var(--space-3);
   display: flex;
   flex-direction: column;
   gap: var(--space-4);
@@ -575,47 +967,135 @@
 }
 
 .hi0-m3-sched-edit__plan-field textarea {
-  min-height: 176px !important;
-  padding: var(--space-4) !important;
+  min-height: 132px !important;
+  max-height: 240px !important;
+  padding: var(--space-3) var(--space-4) !important;
   border-radius: var(--md-sys-shape-corner-lg-increased) !important;
   border-color: var(--md-sys-color-outline-variant) !important;
   background: transparent !important;
-  font-size: 14.5px !important;
+  font-size: 14px !important;
   line-height: 1.55 !important;
+  resize: none !important;
+  field-sizing: content;
 }
 
-.hi0-m3-sched-edit__freq-card {
-  border-radius: var(--md-sys-shape-corner-lg-increased);
-  background: var(--md-sys-color-surface-container);
-  padding: var(--space-3) var(--space-4);
+.hi0-m3-sched-edit__plan-field textarea::-webkit-resizer {
+  display: none !important;
+}
+
+/* ── Gemini-Identical `频率` Card Stack + Fixed Read-Only `自定义` ── */
+
+.hi0-m3-sched-edit__freq-stack {
   display: flex;
   flex-direction: column;
-  gap: var(--space-3);
+  gap: 10px;
 }
 
-.hi0-m3-sched-edit__freq-head {
+.hi0-m3-sched-edit__freq-card,
+.hi0-m3-sched-edit__end-card {
+  border-radius: var(--md-sys-shape-corner-xl);
+  background: var(--md-sys-color-surface-container);
+  padding: var(--space-1) var(--space-4);
+  display: flex;
+  flex-direction: column;
+}
+
+.hi0-m3-sched-edit__freq-row {
+  min-height: 48px;
+  padding: var(--space-1) 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-3);
+  animation: hi0-hark-row-stagger-in 180ms var(--resize-ease) backwards;
+}
+
+.hi0-m3-sched-edit__end-card {
+  animation: hi0-hark-row-stagger-in 210ms var(--resize-ease) backwards;
 }
 
 .hi0-m3-sched-edit__freq-title {
   font-size: 15px;
-  font-weight: 500;
+  font-weight: 450;
   color: var(--md-sys-color-on-surface);
-}
-
-.hi0-m3-sched-edit__freq-select {
-  width: 112px;
   flex-shrink: 0;
 }
 
-.hi0-m3-sched-edit__freq-select select {
-  border-color: transparent !important;
+.hi0-m3-sched-edit__freq-static {
+  font-size: 14.5px;
+  font-weight: 450;
+  color: var(--md-sys-color-on-surface-variant);
+  user-select: none;
+}
+
+.hi0-m3-sched-edit__inline-select {
+  min-width: 0;
+  flex-shrink: 0;
+  margin-right: calc(-1 * var(--space-2));
+}
+
+.hi0-m3-sched-edit__inline-select button {
+  width: auto !important;
+  min-height: 36px !important;
+  height: 36px !important;
+  padding: 0 var(--space-2) !important;
+  border: 0 !important;
+  border-radius: var(--md-sys-shape-corner-md) !important;
   background: transparent !important;
-  text-align: right;
   color: var(--md-sys-color-on-surface-variant) !important;
+  font-size: 14.5px !important;
+  font-weight: 450 !important;
+  justify-content: flex-end !important;
+  gap: var(--space-2) !important;
+}
+
+.hi0-m3-sched-edit__inline-select button > span:first-child {
+  flex: 0 1 auto !important;
+  text-align: right !important;
+}
+
+.hi0-m3-sched-edit__inline-select button:hover:not(:disabled),
+.hi0-m3-sched-edit__inline-select button[data-state='open'] {
+  background: color-mix(in oklab, var(--md-sys-color-on-surface) 8%, transparent) !important;
+  color: var(--md-sys-color-on-surface) !important;
+}
+
+.hi0-m3-sched-edit__inline-trigger {
+  min-width: 0;
+  max-width: 224px;
+  min-height: 36px;
+  height: 36px;
+  padding: 0 var(--space-2);
+  margin-right: calc(-1 * var(--space-2));
+  border: 0;
+  border-radius: var(--md-sys-shape-corner-md);
+  background: transparent;
+  color: var(--md-sys-color-on-surface-variant);
+  font-family: inherit;
+  font-size: 14.5px;
+  font-weight: 450;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  cursor: pointer;
+  user-select: none;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard);
+}
+
+.hi0-m3-sched-edit__inline-trigger:hover:not(:disabled),
+.hi0-m3-sched-edit__inline-trigger[data-state='open'] {
+  background: color-mix(in oklab, var(--md-sys-color-on-surface) 8%, transparent);
+  color: var(--md-sys-color-on-surface);
+}
+
+.hi0-m3-sched-edit__inline-trigger-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .hi0-m3-sched-edit__freq-divider {
@@ -623,20 +1103,19 @@
   background: var(--md-sys-color-outline-variant);
 }
 
-.hi0-m3-sched-edit__rule-field textarea {
-  min-height: 108px !important;
-  padding: 0 !important;
-  border: 0 !important;
-  border-radius: var(--radius-xs) !important;
-  background: transparent !important;
-  color: var(--md-sys-color-on-surface-variant) !important;
-  font-size: var(--text-small) !important;
-  line-height: 1.55 !important;
-  resize: vertical;
+.hi0-m3-sched-edit__custom-rule {
+  margin: 0;
+  padding: var(--space-3) 0 var(--space-3);
+  color: var(--md-sys-color-on-surface-variant);
+  font-size: 14px;
+  line-height: 1.55;
+  user-select: text;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .hi0-m3-sched-edit__footer {
-  padding: var(--space-3) var(--space-4) var(--space-4);
+  padding: var(--space-2) var(--space-3) var(--space-3);
   display: flex;
   align-items: center;
   justify-content: flex-end;
@@ -657,25 +1136,40 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .hi0-m3-spin {
-    animation: none;
+  .hi0-m3-spin,
+  .hi0-m3-activity-sheet .hi0-hark-card-stream > :is(.hi0-m3-task-card, .hi0-hark-surface-card),
+  .hi0-m3-activity-sheet > :is(.hi0-hark-surface-card, .hi0-hark-card-stream),
+  .hi0-m3-sched-card,
+  .hi0-m3-activity-overflow-icon,
+  .hi0-m3-menu,
+  .hi0-m3-cal,
+  .hi0-m3-sched-edit__freq-row,
+  .hi0-m3-sched-edit__end-card {
+    animation: none !important;
   }
   .hi0-m3-activity-trigger,
+  .hi0-m3-activity-trigger__icon,
+  .hi0-m3-activity-tonal-icon,
   .hi0-m3-task-card,
+  .hi0-m3-task-card__chev,
   .hi0-m3-sched-card,
-  .hi0-m3-step--clickable,
+  .hi0-m3-detail-collapse,
+  .hi0-m3-detail-stream,
   .hi0-m3-menu__item {
-    transition: none;
+    transition: none !important;
   }
 }
 
 @media (forced-colors: active) {
   .hi0-m3-activity-trigger,
-  .hi0-m3-activity-sheet,
+  .hi0-hark-surface-card,
   .hi0-m3-task-card,
   .hi0-m3-sched-card,
+  .hi0-m3-detail-stream,
   .hi0-m3-menu,
-  .hi0-m3-sched-edit__freq-card {
+  .hi0-m3-cal,
+  .hi0-m3-sched-edit__freq-card,
+  .hi0-m3-sched-edit__end-card {
     border: 1px solid CanvasText;
     background: Canvas;
     color: CanvasText;

@@ -2,7 +2,14 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { dirname, join, resolve } from 'node:path';
 import { redactSecrets } from './untrusted.js';
 
-export type ManagedScheduledCadence = 'hourly' | 'daily' | 'weekly' | 'custom';
+export type ManagedScheduledCadence =
+  | 'once'
+  | 'hourly'
+  | 'daily'
+  | 'weekly'
+  | 'monthly'
+  | 'yearly'
+  | 'custom';
 
 export interface ManagedScheduledTask {
   id: string;
@@ -10,6 +17,13 @@ export interface ManagedScheduledTask {
   prompt: string;
   cadence: ManagedScheduledCadence;
   scheduleText: string;
+  timeOfDay?: string;
+  minuteOfHour?: number;
+  daysOfWeek?: number[];
+  dayOfMonth?: number;
+  monthOfYear?: number;
+  runDate?: string;
+  endDate?: string;
   enabled: boolean;
   lastRunAt?: number;
   lastSessionId?: string;
@@ -23,6 +37,13 @@ export interface ManagedScheduledTaskUpsertInput {
   prompt: string;
   cadence?: ManagedScheduledCadence;
   scheduleText?: string;
+  timeOfDay?: string;
+  minuteOfHour?: number;
+  daysOfWeek?: number[];
+  dayOfMonth?: number;
+  monthOfYear?: number;
+  runDate?: string;
+  endDate?: string | null;
   enabled?: boolean;
   lastRunAt?: number;
   lastSessionId?: string;
@@ -31,12 +52,82 @@ export interface ManagedScheduledTaskUpsertInput {
 
 const MAX_SCHEDULED_TASKS = 32;
 const MIN_CUSTOM_INTERVAL_MS = 5 * 60_000;
+const PLAIN_TIME_RE = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
+const PLAIN_DATE_RE = /^\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])$/;
 
 function normalizeScheduledCadence(raw: unknown): ManagedScheduledCadence {
-  if (raw === 'hourly' || raw === 'daily' || raw === 'weekly' || raw === 'custom') {
+  if (
+    raw === 'once' ||
+    raw === 'hourly' ||
+    raw === 'daily' ||
+    raw === 'weekly' ||
+    raw === 'monthly' ||
+    raw === 'yearly' ||
+    raw === 'custom'
+  ) {
     return raw;
   }
   return 'daily';
+}
+
+function getDaysInMonth(year: number, month1: number): number {
+  return new Date(year, month1, 0).getDate();
+}
+
+function formatLocalPlainDate(date: Date): string {
+  const y = String(date.getFullYear()).padStart(4, '0');
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function normalizeTimeOfDay(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const clean = raw.trim();
+  if (!PLAIN_TIME_RE.test(clean)) return undefined;
+  return clean;
+}
+
+function normalizeMinuteOfHour(raw: unknown): number | undefined {
+  if (typeof raw !== 'number' || !Number.isInteger(raw)) return undefined;
+  if (raw < 0 || raw > 59) return undefined;
+  return raw;
+}
+
+function normalizeDaysOfWeek(raw: unknown): number[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const set = new Set<number>();
+  for (const v of raw) {
+    if (typeof v === 'number' && Number.isInteger(v) && v >= 1 && v <= 7) {
+      set.add(v);
+    }
+  }
+  if (set.size === 0) return undefined;
+  return [...set].sort((a, b) => a - b);
+}
+
+function normalizeDayOfMonth(raw: unknown): number | undefined {
+  if (typeof raw !== 'number' || !Number.isInteger(raw)) return undefined;
+  if (raw < 1 || raw > 31) return undefined;
+  return raw;
+}
+
+function normalizeMonthOfYear(raw: unknown): number | undefined {
+  if (typeof raw !== 'number' || !Number.isInteger(raw)) return undefined;
+  if (raw < 1 || raw > 12) return undefined;
+  return raw;
+}
+
+function normalizePlainDate(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const clean = raw.trim();
+  if (!PLAIN_DATE_RE.test(clean)) return undefined;
+  const [yStr, mStr, dStr] = clean.split('-');
+  const year = Number(yStr);
+  const month1 = Number(mStr);
+  const day = Number(dStr);
+  if (day > getDaysInMonth(year, month1)) return undefined;
+  return clean;
 }
 
 function sanitizeScheduleId(raw: unknown): string {
@@ -152,31 +243,111 @@ function parseScheduleWeekday(text: string): number | null {
   return null;
 }
 
+function resolveTaskClock(
+  task: ManagedScheduledTask,
+  fallbackHour = 8,
+  fallbackMinute = 30,
+): { hour: number; minute: number } {
+  if (task.timeOfDay && PLAIN_TIME_RE.test(task.timeOfDay)) {
+    const [hStr, mStr] = task.timeOfDay.split(':');
+    return { hour: Number(hStr), minute: Number(mStr) };
+  }
+  return parseScheduleClockTime(task.scheduleText) ?? { hour: fallbackHour, minute: fallbackMinute };
+}
+
 export function isScheduledTaskDue(task: ManagedScheduledTask, nowMs = Date.now()): boolean {
   if (!task.enabled) return false;
   const lastRun = task.lastRunAt ?? 0;
 
+  const nowDate = new Date(nowMs);
+  const year = nowDate.getFullYear();
+  const month = nowDate.getMonth();
+  const month1 = month + 1;
+  const day = nowDate.getDate();
+  const todayIso = formatLocalPlainDate(nowDate);
+
+  if (
+    task.cadence !== 'once' &&
+    task.cadence !== 'custom' &&
+    task.endDate &&
+    todayIso > task.endDate
+  ) {
+    return false;
+  }
+
+  if (task.cadence === 'once') {
+    if (lastRun > 0) return false;
+    const runIso = task.runDate && PLAIN_DATE_RE.test(task.runDate)
+      ? task.runDate
+      : formatLocalPlainDate(new Date(task.createdAt));
+    const [yStr, mStr, dStr] = runIso.split('-');
+    const clock = resolveTaskClock(task, 8, 30);
+    const targetMs = new Date(
+      Number(yStr),
+      Number(mStr) - 1,
+      Number(dStr),
+      clock.hour,
+      clock.minute,
+      0,
+      0,
+    ).getTime();
+    return nowMs >= targetMs;
+  }
+
   if (task.cadence === 'hourly') {
+    if (typeof task.minuteOfHour === 'number') {
+      const slotTargetMs = new Date(
+        year,
+        month,
+        day,
+        nowDate.getHours(),
+        task.minuteOfHour,
+        0,
+        0,
+      ).getTime();
+      return nowMs >= slotTargetMs && lastRun < slotTargetMs && task.createdAt <= slotTargetMs;
+    }
     const intervalMs = parseScheduleIntervalMs(task.scheduleText) ?? 60 * 60_000;
     const anchorMs = lastRun > 0 ? lastRun : task.createdAt;
     return nowMs - anchorMs >= intervalMs;
   }
 
-  const nowDate = new Date(nowMs);
-  const year = nowDate.getFullYear();
-  const month = nowDate.getMonth();
-  const day = nowDate.getDate();
-
   if (task.cadence === 'daily') {
-    const clock = parseScheduleClockTime(task.scheduleText) ?? { hour: 8, minute: 30 };
+    const clock = resolveTaskClock(task, 8, 30);
     const todayTargetMs = new Date(year, month, day, clock.hour, clock.minute, 0, 0).getTime();
     return nowMs >= todayTargetMs && lastRun < todayTargetMs && task.createdAt <= todayTargetMs;
   }
 
   if (task.cadence === 'weekly') {
-    const targetDow = parseScheduleWeekday(task.scheduleText) ?? 1;
-    if (nowDate.getDay() !== targetDow) return false;
-    const clock = parseScheduleClockTime(task.scheduleText) ?? { hour: 9, minute: 0 };
+    const isoDow = nowDate.getDay() === 0 ? 7 : nowDate.getDay();
+    if (task.daysOfWeek && task.daysOfWeek.length > 0) {
+      if (!task.daysOfWeek.includes(isoDow)) return false;
+    } else {
+      const parsedDow = parseScheduleWeekday(task.scheduleText);
+      const targetIsoDow = parsedDow === null ? 1 : parsedDow === 0 ? 7 : parsedDow;
+      if (isoDow !== targetIsoDow) return false;
+    }
+    const clock = resolveTaskClock(task, 8, 30);
+    const todayTargetMs = new Date(year, month, day, clock.hour, clock.minute, 0, 0).getTime();
+    return nowMs >= todayTargetMs && lastRun < todayTargetMs && task.createdAt <= todayTargetMs;
+  }
+
+  if (task.cadence === 'monthly') {
+    const maxDay = getDaysInMonth(year, month1);
+    const targetDay = Math.min(Math.max(1, task.dayOfMonth ?? 1), maxDay);
+    if (day !== targetDay) return false;
+    const clock = resolveTaskClock(task, 8, 30);
+    const todayTargetMs = new Date(year, month, day, clock.hour, clock.minute, 0, 0).getTime();
+    return nowMs >= todayTargetMs && lastRun < todayTargetMs && task.createdAt <= todayTargetMs;
+  }
+
+  if (task.cadence === 'yearly') {
+    const targetMonth = Math.min(Math.max(1, task.monthOfYear ?? 1), 12);
+    if (month1 !== targetMonth) return false;
+    const maxDay = getDaysInMonth(year, targetMonth);
+    const targetDay = Math.min(Math.max(1, task.dayOfMonth ?? 1), maxDay);
+    if (day !== targetDay) return false;
+    const clock = resolveTaskClock(task, 8, 30);
     const todayTargetMs = new Date(year, month, day, clock.hour, clock.minute, 0, 0).getTime();
     return nowMs >= todayTargetMs && lastRun < todayTargetMs && task.createdAt <= todayTargetMs;
   }
@@ -231,6 +402,26 @@ function normalizeTaskRecord(
     typeof raw.scheduleText === 'string'
       ? redactSecrets(raw.scheduleText).trim().slice(0, 600)
       : (existing?.scheduleText ?? '');
+  const timeOfDay =
+    raw.timeOfDay !== undefined ? normalizeTimeOfDay(raw.timeOfDay) : existing?.timeOfDay;
+  const minuteOfHour =
+    raw.minuteOfHour !== undefined
+      ? normalizeMinuteOfHour(raw.minuteOfHour)
+      : existing?.minuteOfHour;
+  const daysOfWeek =
+    raw.daysOfWeek !== undefined ? normalizeDaysOfWeek(raw.daysOfWeek) : existing?.daysOfWeek;
+  const dayOfMonth =
+    raw.dayOfMonth !== undefined ? normalizeDayOfMonth(raw.dayOfMonth) : existing?.dayOfMonth;
+  const monthOfYear =
+    raw.monthOfYear !== undefined ? normalizeMonthOfYear(raw.monthOfYear) : existing?.monthOfYear;
+  const runDate =
+    raw.runDate !== undefined ? normalizePlainDate(raw.runDate) : existing?.runDate;
+  const endDate =
+    raw.endDate === null || raw.endDate === ''
+      ? undefined
+      : raw.endDate !== undefined
+        ? normalizePlainDate(raw.endDate)
+        : existing?.endDate;
   const enabled =
     typeof raw.enabled === 'boolean' ? raw.enabled : (existing?.enabled ?? true);
   const lastRunAt =
@@ -251,6 +442,13 @@ function normalizeTaskRecord(
     prompt: cleanPrompt,
     cadence,
     scheduleText,
+    ...(timeOfDay !== undefined ? { timeOfDay } : {}),
+    ...(minuteOfHour !== undefined ? { minuteOfHour } : {}),
+    ...(daysOfWeek !== undefined ? { daysOfWeek } : {}),
+    ...(dayOfMonth !== undefined ? { dayOfMonth } : {}),
+    ...(monthOfYear !== undefined ? { monthOfYear } : {}),
+    ...(runDate !== undefined ? { runDate } : {}),
+    ...(endDate !== undefined ? { endDate } : {}),
     enabled,
     ...(lastRunAt !== undefined ? { lastRunAt } : {}),
     ...(lastSessionId ? { lastSessionId } : {}),
@@ -418,6 +616,7 @@ export class ScheduledTaskStore {
     const cur = this.tasks[idx]!;
     const updated: ManagedScheduledTask = {
       ...cur,
+      ...(cur.cadence === 'once' ? { enabled: false } : {}),
       lastRunAt: atMs,
       ...(sessionId ? { lastSessionId: sessionId } : {}),
       updatedAt: atMs,

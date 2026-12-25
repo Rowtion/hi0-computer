@@ -45,7 +45,7 @@ import {
   type DesktopWidgetSlot,
 } from '../managed-agent/useDesktopCustomization';
 import { type SpatialWindowPlacement } from './spatial-browser-canvas';
-import { isIsolatedPreviewOriginUrl } from './SpaceQuickLookOverlay';
+import { isIsolatedPreviewOriginUrl } from './quick-look-helpers';
 
 export type DeliverableCardSize = Hi0UiCardSize;
 

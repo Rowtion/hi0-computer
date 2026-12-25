@@ -89,7 +89,14 @@ export function useActivitySidebarOpen(): boolean {
   );
 }
 
-export type ActivityScheduledCadence = 'hourly' | 'daily' | 'weekly' | 'custom';
+export type ActivityScheduledCadence =
+  | 'once'
+  | 'hourly'
+  | 'daily'
+  | 'weekly'
+  | 'monthly'
+  | 'yearly'
+  | 'custom';
 
 export interface ActivityScheduledTaskItem {
   id: string;
@@ -97,6 +104,13 @@ export interface ActivityScheduledTaskItem {
   prompt: string;
   cadence: ActivityScheduledCadence;
   scheduleText: string;
+  timeOfDay?: string;
+  minuteOfHour?: number;
+  daysOfWeek?: number[];
+  dayOfMonth?: number;
+  monthOfYear?: number;
+  runDate?: string;
+  endDate?: string;
   enabled: boolean;
   lastRunAt?: number;
   lastSessionId?: string;
@@ -108,12 +122,66 @@ let scheduledSnapshot: readonly ActivityScheduledTaskItem[] = EMPTY_SCHEDULED;
 let scheduledHydrated = false;
 let serverSchedulesConnected = false;
 const scheduledListeners = new Set<() => void>();
+const PLAIN_TIME_RE = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
+const PLAIN_DATE_RE = /^\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])$/;
 
 function normalizeCadence(raw: unknown): ActivityScheduledCadence {
-  if (raw === 'hourly' || raw === 'daily' || raw === 'weekly' || raw === 'custom') {
+  if (
+    raw === 'once' ||
+    raw === 'hourly' ||
+    raw === 'daily' ||
+    raw === 'weekly' ||
+    raw === 'monthly' ||
+    raw === 'yearly' ||
+    raw === 'custom'
+  ) {
     return raw;
   }
   return 'daily';
+}
+
+function normalizeStoreTimeOfDay(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const clean = raw.trim();
+  return PLAIN_TIME_RE.test(clean) ? clean : undefined;
+}
+
+function normalizeStoreMinuteOfHour(raw: unknown): number | undefined {
+  return typeof raw === 'number' && Number.isInteger(raw) && raw >= 0 && raw <= 59
+    ? raw
+    : undefined;
+}
+
+function normalizeStoreDaysOfWeek(raw: unknown): number[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const set = new Set<number>();
+  for (const v of raw) {
+    if (typeof v === 'number' && Number.isInteger(v) && v >= 1 && v <= 7) {
+      set.add(v);
+    }
+  }
+  return set.size > 0 ? [...set].sort((a, b) => a - b) : undefined;
+}
+
+function normalizeStoreDayOfMonth(raw: unknown): number | undefined {
+  return typeof raw === 'number' && Number.isInteger(raw) && raw >= 1 && raw <= 31
+    ? raw
+    : undefined;
+}
+
+function normalizeStoreMonthOfYear(raw: unknown): number | undefined {
+  return typeof raw === 'number' && Number.isInteger(raw) && raw >= 1 && raw <= 12
+    ? raw
+    : undefined;
+}
+
+function normalizeStorePlainDate(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const clean = raw.trim();
+  if (!PLAIN_DATE_RE.test(clean)) return undefined;
+  const [yStr, mStr, dStr] = clean.split('-');
+  const maxDay = new Date(Number(yStr), Number(mStr), 0).getDate();
+  return Number(dStr) <= maxDay ? clean : undefined;
 }
 
 function parseScheduledTaskList(parsed: unknown): ActivityScheduledTaskItem[] | null {
@@ -131,12 +199,26 @@ function parseScheduledTaskList(parsed: unknown): ActivityScheduledTaskItem[] | 
     const cadence = normalizeCadence(rec.cadence);
     const scheduleText =
       typeof rec.scheduleText === 'string' ? rec.scheduleText.trim().slice(0, 600) : '';
+    const timeOfDay = normalizeStoreTimeOfDay(rec.timeOfDay);
+    const minuteOfHour = normalizeStoreMinuteOfHour(rec.minuteOfHour);
+    const daysOfWeek = normalizeStoreDaysOfWeek(rec.daysOfWeek);
+    const dayOfMonth = normalizeStoreDayOfMonth(rec.dayOfMonth);
+    const monthOfYear = normalizeStoreMonthOfYear(rec.monthOfYear);
+    const runDate = normalizeStorePlainDate(rec.runDate);
+    const endDate = normalizeStorePlainDate(rec.endDate);
     clean.push({
       id,
       title: title.slice(0, 120),
       prompt: prompt.slice(0, 2000),
       cadence,
       scheduleText,
+      ...(timeOfDay !== undefined ? { timeOfDay } : {}),
+      ...(minuteOfHour !== undefined ? { minuteOfHour } : {}),
+      ...(daysOfWeek !== undefined ? { daysOfWeek } : {}),
+      ...(dayOfMonth !== undefined ? { dayOfMonth } : {}),
+      ...(monthOfYear !== undefined ? { monthOfYear } : {}),
+      ...(runDate !== undefined ? { runDate } : {}),
+      ...(endDate !== undefined ? { endDate } : {}),
       enabled: rec.enabled !== false,
       ...(typeof rec.lastRunAt === 'number' && Number.isFinite(rec.lastRunAt)
         ? { lastRunAt: rec.lastRunAt }
@@ -184,6 +266,15 @@ function emitScheduledChange(): void {
   }
 }
 
+function shallowEqualDays(a?: readonly number[], b?: readonly number[]): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 function shallowEqualScheduledLists(
   a: readonly ActivityScheduledTaskItem[],
   b: readonly ActivityScheduledTaskItem[],
@@ -199,6 +290,13 @@ function shallowEqualScheduledLists(
       x.prompt !== y.prompt ||
       x.cadence !== y.cadence ||
       x.scheduleText !== y.scheduleText ||
+      x.timeOfDay !== y.timeOfDay ||
+      x.minuteOfHour !== y.minuteOfHour ||
+      !shallowEqualDays(x.daysOfWeek, y.daysOfWeek) ||
+      x.dayOfMonth !== y.dayOfMonth ||
+      x.monthOfYear !== y.monthOfYear ||
+      x.runDate !== y.runDate ||
+      x.endDate !== y.endDate ||
       x.enabled !== y.enabled ||
       x.lastRunAt !== y.lastRunAt ||
       x.lastSessionId !== y.lastSessionId
@@ -290,6 +388,13 @@ export function upsertActivityScheduledTask(input: {
   prompt: string;
   cadence?: ActivityScheduledCadence;
   scheduleText?: string;
+  timeOfDay?: string;
+  minuteOfHour?: number;
+  daysOfWeek?: number[];
+  dayOfMonth?: number;
+  monthOfYear?: number;
+  runDate?: string;
+  endDate?: string | null;
   enabled?: boolean;
   lastRunAt?: number;
 }): ActivityScheduledTaskItem | null {
@@ -302,6 +407,34 @@ export function upsertActivityScheduledTask(input: {
     `sched_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
   const existingIdx = scheduledSnapshot.findIndex((item) => item.id === id);
   const prev = existingIdx >= 0 ? scheduledSnapshot[existingIdx] : undefined;
+  const timeOfDay =
+    input.timeOfDay !== undefined
+      ? normalizeStoreTimeOfDay(input.timeOfDay)
+      : prev?.timeOfDay;
+  const minuteOfHour =
+    input.minuteOfHour !== undefined
+      ? normalizeStoreMinuteOfHour(input.minuteOfHour)
+      : prev?.minuteOfHour;
+  const daysOfWeek =
+    input.daysOfWeek !== undefined
+      ? normalizeStoreDaysOfWeek(input.daysOfWeek)
+      : prev?.daysOfWeek;
+  const dayOfMonth =
+    input.dayOfMonth !== undefined
+      ? normalizeStoreDayOfMonth(input.dayOfMonth)
+      : prev?.dayOfMonth;
+  const monthOfYear =
+    input.monthOfYear !== undefined
+      ? normalizeStoreMonthOfYear(input.monthOfYear)
+      : prev?.monthOfYear;
+  const runDate =
+    input.runDate !== undefined ? normalizeStorePlainDate(input.runDate) : prev?.runDate;
+  const endDate =
+    input.endDate === null || input.endDate === ''
+      ? undefined
+      : input.endDate !== undefined
+        ? normalizeStorePlainDate(input.endDate)
+        : prev?.endDate;
   const item: ActivityScheduledTaskItem = {
     id,
     title: cleanTitle,
@@ -311,12 +444,20 @@ export function upsertActivityScheduledTask(input: {
       input.scheduleText !== undefined
         ? input.scheduleText.trim().slice(0, 600)
         : (prev?.scheduleText ?? ''),
+    ...(timeOfDay !== undefined ? { timeOfDay } : {}),
+    ...(minuteOfHour !== undefined ? { minuteOfHour } : {}),
+    ...(daysOfWeek !== undefined ? { daysOfWeek } : {}),
+    ...(dayOfMonth !== undefined ? { dayOfMonth } : {}),
+    ...(monthOfYear !== undefined ? { monthOfYear } : {}),
+    ...(runDate !== undefined ? { runDate } : {}),
+    ...(endDate !== undefined ? { endDate } : {}),
     enabled: input.enabled ?? prev?.enabled ?? true,
     ...(input.lastRunAt !== undefined
       ? { lastRunAt: input.lastRunAt }
       : prev?.lastRunAt
         ? { lastRunAt: prev.lastRunAt }
         : {}),
+    ...(prev?.lastSessionId ? { lastSessionId: prev.lastSessionId } : {}),
     createdAt: prev?.createdAt ?? Date.now(),
   };
 
@@ -329,7 +470,10 @@ export function upsertActivityScheduledTask(input: {
   scheduledSnapshot = next.slice(0, 32);
   persistScheduledTasks(scheduledSnapshot);
   emitScheduledChange();
-  syncScheduleMutationToHub({ ...item });
+  syncScheduleMutationToHub({
+    ...item,
+    ...(input.endDate === null || input.endDate === '' ? { endDate: null } : {}),
+  });
   return item;
 }
 
@@ -394,23 +538,6 @@ export function resetActivitySidebarStoreForTest(): void {
 
 export type ActivityCardIconKind = 'running' | 'check' | 'document' | 'search' | 'error';
 
-export type ActivityStepGlyph =
-  | 'thought'
-  | 'terminal'
-  | 'document'
-  | 'search'
-  | 'workspace'
-  | 'memory';
-
-export interface ActivityDetailStepItem {
-  id: string;
-  glyph: ActivityStepGlyph;
-  text: string;
-  timestampMs: number;
-  repeatCount: number;
-  outputPath?: string;
-}
-
 export interface ActivityTaskCardItem {
   key: string;
   sessionId: string | null;
@@ -421,7 +548,8 @@ export interface ActivityTaskCardItem {
   isScheduledRun: boolean;
   startedAt: number;
   latestActivityAt: number;
-  steps: ActivityDetailStepItem[];
+  hierarchy: LiveActivityHierarchy;
+  entries: LiveActivityEntry[];
   outputs: LiveWorkspaceOutput[];
   pendingQuestion: ManagedQuestionRequest | null;
 }
@@ -437,6 +565,7 @@ export interface SelectActivityTaskCardsInput {
   scheduledTasks?: readonly ActivityScheduledTaskItem[];
   locale: 'zh-Hans' | 'en';
   fallbackUntitled: string;
+  defaultAgentLabel?: string;
   thinkingLabel: string;
   completedStepLabel: string;
   nowMs?: number;
@@ -472,42 +601,48 @@ function resolveLatestTurnTaskTitle(
   return resolveTaskDisplayTitle(detail, linkedOutputs, fallbackUntitled);
 }
 
-function inferStepGlyphFromTool(toolName: string): ActivityStepGlyph {
+function inferPhaseKindFromToolName(
+  toolName: string,
+): LiveActivityHierarchy['phases'][number]['kind'] {
   const low = toolName.trim().toLowerCase();
-  if (low.includes('memory') || low.includes('recall') || low.includes('profile')) {
-    return 'memory';
-  }
-  if (
-    low.includes('search') ||
-    low.includes('web_fetch') ||
-    low.includes('fetch') ||
-    low.includes('browser') ||
-    low.includes('navigate') ||
-    low.includes('open_url')
-  ) {
+  if (low.includes('search') || low.includes('web_fetch') || low.includes('fetch')) {
     return 'search';
+  }
+  if (low.includes('browser') || low.includes('open_url') || low.includes('navigate')) {
+    return 'browse';
+  }
+  if (low.includes('read') || low === 'cat' || low === 'ls') {
+    return 'read';
   }
   if (
     low.includes('write') ||
     low.includes('edit') ||
-    low.includes('read') ||
     low.includes('doc') ||
     low.includes('synthesize_intelligent_ui') ||
     low.includes('intelligent_ui') ||
+    low.includes('deliver') ||
+    low.includes('present') ||
     low.includes('declare_output')
   ) {
-    return 'document';
+    return 'edit';
+  }
+  if (low.includes('test') || low.includes('verify')) {
+    return 'test';
   }
   if (
-    low.includes('drive') ||
-    low.includes('connector') ||
-    low.includes('github') ||
-    low.includes('slack') ||
-    low.includes('telegram') ||
-    low.includes('files') ||
-    low.includes('space')
+    low.includes('screenshot') ||
+    low.includes('observe') ||
+    low.includes('desktop') ||
+    low.includes('pointer') ||
+    low.includes('ui_')
   ) {
-    return 'workspace';
+    return 'gui';
+  }
+  if (low.includes('wait') || low.includes('sleep')) {
+    return 'wait';
+  }
+  if (low.includes('takeover') || low.includes('question') || low.includes('ask')) {
+    return 'takeover';
   }
   if (
     low === 'shell' ||
@@ -516,60 +651,42 @@ function inferStepGlyphFromTool(toolName: string): ActivityStepGlyph {
     low === 'run_command' ||
     low === 'hi0_execute' ||
     low.includes('exec') ||
-    low.includes('terminal')
+    low.includes('dispatch') ||
+    low.includes('worker')
   ) {
-    return 'terminal';
+    return 'run';
   }
-  return 'thought';
+  return 'custom';
 }
 
-function extractThoughtMilestones(rawThought: string): string[] {
-  const lines = rawThought
-    .split(/\n+/)
-    .map((line) =>
-      line
-        .replace(/^(?:[-*•]|\d+\.)\s*/, '')
-        .replace(/\*\*([^*]+)\*\*/g, '$1')
-        .replace(/`([^`]+)`/g, '$1')
-        .replace(/\s+/g, ' ')
-        .trim(),
-    )
-    .filter((line) => line.length >= 6);
-  if (lines.length === 0) return [];
-  const picked: string[] = [];
-  for (const line of lines) {
-    const clean = line.length > 120 ? `${line.slice(0, 120).trim()}…` : line;
-    if (picked[picked.length - 1] !== clean) {
-      picked.push(clean);
-    }
-    if (picked.length >= 3) break;
-  }
-  return picked;
+function stripInlineMarkdown(raw: string): string {
+  return raw
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/__([^_]+)__/g, '$1')
+    .replace(/(?:^|\s)[#>*]+\s*/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
-function coalesceTimelineSteps(rawSteps: readonly ActivityDetailStepItem[]): ActivityDetailStepItem[] {
-  const out: ActivityDetailStepItem[] = [];
-  for (const step of rawSteps) {
-    const cleanText = step.text.trim();
-    if (!cleanText) continue;
-    const prev = out[out.length - 1];
-    if (
-      prev &&
-      prev.glyph === step.glyph &&
-      prev.text === cleanText &&
-      !prev.outputPath &&
-      !step.outputPath
-    ) {
-      out[out.length - 1] = {
-        ...prev,
-        repeatCount: prev.repeatCount + step.repeatCount,
-        timestampMs: Math.max(prev.timestampMs, step.timestampMs),
-      };
-    } else {
-      out.push({ ...step, text: cleanText });
-    }
+function resolveLiveStatusHint(
+  streaming: ManagedStreamingTurnState | null,
+  heartbeat: ManagedTurnHeartbeat | null,
+): string | null {
+  if (heartbeat?.activeToolName) {
+    return heartbeat.detail
+      ? `${heartbeat.activeToolName} · ${heartbeat.detail}`
+      : heartbeat.activeToolName;
   }
-  return out;
+  if (heartbeat?.detail?.trim()) {
+    return heartbeat.detail.trim();
+  }
+  const thought = streaming?.thought?.replace(/\s+/g, ' ').trim();
+  if (thought) {
+    return thought.length > 72 ? thought.slice(-72).trim() : thought;
+  }
+  return null;
 }
 
 function collectExternalOutputsForHierarchy(
@@ -637,199 +754,458 @@ function collectManagedTraces(
   return order.map((id) => byCallId.get(id)!);
 }
 
-function buildStepsForManagedSession(opts: {
+interface RawSynthesizedStep {
+  actionId: string;
+  kind: LiveActivityHierarchy['phases'][number]['kind'];
+  phaseTitle: string;
+  groupKey: string;
+  tool: string;
+  summary: string;
+  status: 'running' | 'ok' | 'error' | 'blocked';
+  startedAt: number;
+  finishedAt: number;
+  isRunning: boolean;
+  elapsedMs: number;
+  command?: string;
+  inputPreview?: string;
+  outputTail: string;
+  outputs: string[];
+  userId: string;
+  userDisplayName: string;
+  client: string;
+}
+
+function coalesceSynthesizedStepsToHierarchy(opts: {
+  traceId: string;
+  turnId: string;
+  sessionId?: string;
+  title: string;
+  turnTitle: string;
+  status: 'running' | 'ok' | 'error' | 'blocked';
+  turnStartedAt: number;
+  turnEndAt: number;
+  steps: readonly RawSynthesizedStep[];
+  userId: string;
+  userDisplayName: string;
+  client: string;
+}): { hierarchy: LiveActivityHierarchy; entries: LiveActivityEntry[] } {
+  const phases: LiveActivityHierarchy['phases'] = [];
+  const entries: LiveActivityEntry[] = [];
+
+  for (let i = 0; i < opts.steps.length; i += 1) {
+    const step = opts.steps[i]!;
+    const prevPhase = phases[phases.length - 1];
+    let targetPhase: LiveActivityHierarchy['phases'][number];
+
+    if (
+      prevPhase &&
+      prevPhase.kind === step.kind &&
+      prevPhase.title === step.phaseTitle &&
+      prevPhase.status !== 'error' &&
+      step.status !== 'error'
+    ) {
+      prevPhase.stepCount += 1;
+      prevPhase.stepSeqs.push(i + 1);
+      prevPhase.finishedAt = Math.max(prevPhase.finishedAt, step.finishedAt);
+      prevPhase.elapsedMs += step.elapsedMs;
+      if (step.status === 'running') {
+        prevPhase.status = 'running';
+      }
+      for (const outPath of step.outputs) {
+        if (!prevPhase.outputs.includes(outPath)) {
+          prevPhase.outputs.push(outPath);
+        }
+        if (!prevPhase.targets.includes(outPath)) {
+          prevPhase.targets.push(outPath);
+        }
+      }
+      targetPhase = prevPhase;
+    } else {
+      const phaseId = `${opts.traceId}:phase:${phases.length}`;
+      targetPhase = {
+        id: phaseId,
+        index: phases.length,
+        kind: step.kind,
+        title: step.phaseTitle,
+        groupKey: step.groupKey,
+        source: 'declared',
+        status: step.status,
+        startedAt: step.startedAt,
+        finishedAt: step.finishedAt,
+        elapsedMs: step.elapsedMs,
+        stepCount: 1,
+        stepSeqs: [i + 1],
+        targets: [...step.outputs],
+        outputs: [...step.outputs],
+        userId: step.userId,
+        client: step.client,
+      };
+      phases.push(targetPhase);
+    }
+
+    entries.push({
+      actionId: step.actionId,
+      client: step.client,
+      userId: step.userId,
+      userDisplayName: step.userDisplayName,
+      ...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
+      traceId: opts.traceId,
+      traceTitle: opts.title,
+      turnId: opts.turnId,
+      turnTitle: opts.turnTitle,
+      traceSource: 'declared',
+      phaseId: targetPhase.id,
+      phaseKind: targetPhase.kind,
+      phaseTitle: targetPhase.title,
+      phaseStepCount: targetPhase.stepCount,
+      phaseElapsedMs: targetPhase.elapsedMs,
+      tier: 'T3',
+      tool: step.tool,
+      summary: step.summary,
+      ...(step.command ? { command: step.command } : {}),
+      ...(step.inputPreview ? { inputPreview: step.inputPreview } : {}),
+      outputTail: step.outputTail,
+      ...(step.outputs.length > 0 ? { workspaceDiff: [...step.outputs] } : {}),
+      status: step.status,
+      startedAt: step.startedAt,
+      ...(step.isRunning ? {} : { finishedAt: step.finishedAt }),
+      elapsedMs: step.elapsedMs,
+    });
+  }
+
+  const activeRunningPhase =
+    phases.find((p) => p.status === 'running') ?? phases[phases.length - 1];
+
+  return {
+    hierarchy: {
+      userId: opts.userId,
+      userDisplayName: opts.userDisplayName,
+      client: opts.client,
+      ...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
+      traceId: opts.traceId,
+      traceTitle: opts.title,
+      traceSource: 'declared',
+      turnId: opts.turnId,
+      turnIndex: 1,
+      turnTitle: opts.turnTitle,
+      turnStartedAt: opts.turnStartedAt,
+      turnElapsedMs: Math.max(0, opts.turnEndAt - opts.turnStartedAt),
+      turnStatus: opts.status,
+      phases,
+      ...(activeRunningPhase ? { activePhaseId: activeRunningPhase.id } : {}),
+      stepCount: Math.max(entries.length, phases.length),
+    },
+    entries,
+  };
+}
+
+function synthesizeManagedHierarchyAndEntries(opts: {
   sessionId: string;
   detail: ManagedSessionSummary | ManagedSessionDetail;
+  traces: readonly ManagedToolTrace[];
+  maxTraceAt: number;
   streaming: ManagedStreamingTurnState | null;
-  heartbeat: ManagedTurnHeartbeat | null;
+  liveStatusHint: string | null;
   matchedEntries: readonly LiveActivityEntry[];
-  matchedHierarchy: LiveActivityHierarchy | null;
   linkedOutputs: readonly LiveWorkspaceOutput[];
   outputsByRel: ReadonlyMap<string, LiveWorkspaceOutput>;
   locale: 'zh-Hans' | 'en';
+  title: string;
+  status: ActivityTaskCardItem['status'];
   isRunning: boolean;
+  defaultAgentLabel: string;
   thinkingLabel: string;
   completedStepLabel: string;
-  fallbackAtMs: number;
-}): ActivityDetailStepItem[] {
+  latestActivityAt: number;
+  nowMs: number;
+}): { hierarchy: LiveActivityHierarchy; entries: LiveActivityEntry[] } {
   const {
     sessionId,
     detail,
+    traces,
+    maxTraceAt,
     streaming,
-    heartbeat,
+    liveStatusHint,
     matchedEntries,
-    matchedHierarchy,
     linkedOutputs,
     outputsByRel,
     locale,
+    title,
+    status,
     isRunning,
+    defaultAgentLabel,
     thinkingLabel,
     completedStepLabel,
-    fallbackAtMs,
+    latestActivityAt,
+    nowMs,
   } = opts;
 
-  const rawSteps: ActivityDetailStepItem[] = [];
+  const traceId = `managed-trace:${sessionId}`;
+  const turnId = `managed-turn:${sessionId}`;
+  const turnTitle = isRunning && liveStatusHint ? liveStatusHint : title;
+  const rawSteps: RawSynthesizedStep[] = [];
+  const coveredOutputRels = new Set<string>();
 
-  if ('messages' in detail && Array.isArray(detail.messages)) {
-    for (const msg of detail.messages) {
-      if (msg.role !== 'assistant') continue;
-      if (msg.thought?.trim()) {
-        const milestones = extractThoughtMilestones(msg.thought);
-        milestones.forEach((mText, mIdx) => {
-          rawSteps.push({
-            id: `${msg.id}:thought:${mIdx}`,
-            glyph: 'thought',
-            text: mText,
-            timestampMs: msg.createdAt || fallbackAtMs,
-            repeatCount: 1,
-          });
-        });
-      }
-      for (let tIdx = 0; tIdx < (msg.toolTraces?.length ?? 0); tIdx += 1) {
-        const tr = msg.toolTraces![tIdx]!;
-        const parsed = parseManagedToolTrace(tr, outputsByRel, locale);
-        const stepLabel = parsed.summary
-          ? `${parsed.actionLabel} · ${parsed.summary}`
-          : parsed.actionLabel || tr.toolName;
-        const firstOutput = parsed.producedOutputs[0];
-        rawSteps.push({
-          id: `${msg.id}:tool:${tr.callId || tIdx}`,
-          glyph: inferStepGlyphFromTool(tr.toolName),
-          text: stepLabel,
-          timestampMs: tr.endedAt || tr.startedAt || msg.createdAt || fallbackAtMs,
-          repeatCount: 1,
-          ...(firstOutput ? { outputPath: normalizeWorkspaceRel(firstOutput.path) } : {}),
-        });
-      }
-    }
-  }
-
-  if (streaming) {
-    if (streaming.thought.trim()) {
-      const milestones = extractThoughtMilestones(streaming.thought);
-      milestones.forEach((mText, mIdx) => {
-        rawSteps.push({
-          id: `${sessionId}:stream-thought:${mIdx}`,
-          glyph: 'thought',
-          text: mText,
-          timestampMs: streaming.startedAt || fallbackAtMs,
-          repeatCount: 1,
-        });
-      });
-    }
-    for (let tIdx = 0; tIdx < streaming.tools.length; tIdx += 1) {
-      const tr = streaming.tools[tIdx]!;
+  if (traces.length > 0) {
+    for (let i = 0; i < traces.length; i += 1) {
+      const tr = traces[i]!;
       const parsed = parseManagedToolTrace(tr, outputsByRel, locale);
-      const stepLabel = parsed.summary
+      const kind = inferPhaseKindFromToolName(tr.toolName);
+      const stepRunning = tr.status === 'running';
+      const stepStatus: RawSynthesizedStep['status'] = stepRunning
+        ? 'running'
+        : tr.status === 'failed' || tr.isError
+          ? 'error'
+          : 'ok';
+      const stepStart = tr.startedAt || detail.createdAt || nowMs;
+      const stepEnd = stepRunning ? nowMs : (tr.endedAt ?? tr.startedAt ?? stepStart);
+      const stepElapsed = Math.max(0, stepEnd - stepStart);
+      const phaseTitle = parsed.summary
         ? `${parsed.actionLabel} · ${parsed.summary}`
         : parsed.actionLabel || tr.toolName;
-      const firstOutput = parsed.producedOutputs[0];
+      const producedPaths = parsed.producedOutputs.map((o) => normalizeWorkspaceRel(o.path));
+      for (const rel of producedPaths) {
+        coveredOutputRels.add(rel);
+      }
+
       rawSteps.push({
-        id: `${sessionId}:stream-tool:${tr.callId || tIdx}`,
-        glyph: inferStepGlyphFromTool(tr.toolName),
-        text: stepLabel,
-        timestampMs: tr.endedAt || tr.startedAt || streaming.startedAt || fallbackAtMs,
-        repeatCount: 1,
-        ...(firstOutput ? { outputPath: normalizeWorkspaceRel(firstOutput.path) } : {}),
+        actionId: `${traceId}:step:${tr.callId || i}`,
+        kind,
+        phaseTitle,
+        groupKey: tr.toolName,
+        tool: tr.toolName,
+        summary: parsed.summary || parsed.actionLabel || tr.toolName,
+        status: stepStatus,
+        startedAt: stepStart,
+        finishedAt: stepEnd,
+        isRunning: stepRunning,
+        elapsedMs: stepElapsed,
+        command: parsed.inputBlock.startsWith('$ ')
+          ? parsed.inputBlock.slice(2).trim()
+          : undefined,
+        inputPreview: parsed.inputBlock || undefined,
+        outputTail: parsed.outputBlock || '',
+        outputs: producedPaths,
+        userId: 'hi0-builtin',
+        userDisplayName: defaultAgentLabel,
+        client: 'hi0-builtin',
+      });
+    }
+  } else if (matchedEntries.length > 0) {
+    const sorted = [...matchedEntries].sort((a, b) => a.startedAt - b.startedAt);
+    for (let i = 0; i < sorted.length; i += 1) {
+      const ent = sorted[i]!;
+      const kind = ent.phaseKind ?? inferPhaseKindFromToolName(ent.tool);
+      const stepRunning = ent.status === 'running';
+      const stepStart = ent.startedAt || detail.createdAt || nowMs;
+      const stepEnd = stepRunning ? nowMs : (ent.finishedAt ?? ent.startedAt ?? stepStart);
+      const stepElapsed =
+        typeof ent.elapsedMs === 'number' ? ent.elapsedMs : Math.max(0, stepEnd - stepStart);
+      const summary = formatActivitySummary(ent, locale);
+      const phaseTitle = ent.phaseTitle?.trim() || summary;
+      const outPaths: string[] = [];
+      if (ent.savedPath) {
+        const rel = normalizeWorkspaceRel(ent.savedPath);
+        outPaths.push(rel);
+        coveredOutputRels.add(rel);
+      }
+      for (const diff of ent.workspaceDiff ?? []) {
+        const clean = diff.replace(/^[+-~?]\s+/, '').trim();
+        if (clean) {
+          const rel = normalizeWorkspaceRel(clean);
+          if (!outPaths.includes(rel)) outPaths.push(rel);
+          coveredOutputRels.add(rel);
+        }
+      }
+
+      rawSteps.push({
+        actionId: ent.actionId || `${traceId}:ent:${i}`,
+        kind,
+        phaseTitle,
+        groupKey: ent.tool,
+        tool: ent.tool,
+        summary,
+        status: ent.status,
+        startedAt: stepStart,
+        finishedAt: stepEnd,
+        isRunning: stepRunning,
+        elapsedMs: stepElapsed,
+        command: ent.command,
+        inputPreview: ent.inputPreview,
+        outputTail: ent.outputTail || '',
+        outputs: outPaths,
+        userId: ent.userId || 'hi0-builtin',
+        userDisplayName: ent.userDisplayName || defaultAgentLabel,
+        client: ent.client || 'hi0-builtin',
       });
     }
   }
 
-  if (rawSteps.length === 0 && matchedEntries.length > 0) {
-    const sortedEntries = [...matchedEntries].sort((a, b) => a.startedAt - b.startedAt);
-    for (const ent of sortedEntries) {
-      rawSteps.push({
-        id: `ent:${ent.actionId}`,
-        glyph: inferStepGlyphFromTool(ent.tool),
-        text: ent.phaseTitle?.trim() || formatActivitySummary(ent, locale),
-        timestampMs: ent.finishedAt || ent.startedAt || fallbackAtMs,
-        repeatCount: 1,
-        ...(ent.savedPath ? { outputPath: normalizeWorkspaceRel(ent.savedPath) } : {}),
-      });
-    }
-  }
-
-  if (rawSteps.length === 0 && matchedHierarchy && matchedHierarchy.phases.length > 0) {
-    for (const phase of matchedHierarchy.phases) {
-      rawSteps.push({
-        id: `phase:${phase.id}`,
-        glyph:
-          phase.kind === 'search' || phase.kind === 'browse'
-            ? 'search'
-            : phase.kind === 'edit' || phase.kind === 'read'
-              ? 'document'
-              : phase.kind === 'run' || phase.kind === 'test'
-                ? 'terminal'
-                : 'thought',
-        text: phase.title,
-        timestampMs: phase.finishedAt || phase.startedAt || fallbackAtMs,
-        repeatCount: Math.max(1, phase.stepCount || 1),
-      });
-    }
-  }
-
-  const seenStepOutputRels = new Set<string>();
-  for (const step of rawSteps) {
-    if (step.outputPath) {
-      seenStepOutputRels.add(step.outputPath);
-    }
-  }
-  for (const outItem of linkedOutputs) {
+  for (let i = 0; i < linkedOutputs.length; i += 1) {
+    const outItem = linkedOutputs[i]!;
     const rel = normalizeWorkspaceRel(outItem.path);
-    if (!seenStepOutputRels.has(rel)) {
-      seenStepOutputRels.add(rel);
-      rawSteps.push({
-        id: `${sessionId}:out:${rel}`,
-        glyph: 'document',
-        text: cleanOutputTitle(outItem),
-        timestampMs: outItem.mtimeMs || fallbackAtMs,
-        repeatCount: 1,
-        outputPath: rel,
-      });
+    if (coveredOutputRels.has(rel)) continue;
+    coveredOutputRels.add(rel);
+    const outAt = outItem.mtimeMs || detail.updatedAt || detail.createdAt || latestActivityAt;
+    const outTitle = cleanOutputTitle(outItem);
+    rawSteps.push({
+      actionId: `${traceId}:out:${i}`,
+      kind: 'edit',
+      phaseTitle: outTitle,
+      groupKey: 'deliverable',
+      tool: 'declare_output',
+      summary: outTitle,
+      status: 'ok',
+      startedAt: outAt,
+      finishedAt: outAt,
+      isRunning: false,
+      elapsedMs: 0,
+      outputTail: '',
+      outputs: [rel],
+      userId: 'hi0-builtin',
+      userDisplayName: defaultAgentLabel,
+      client: 'hi0-builtin',
+    });
+  }
+
+  let lastUserAt = 0;
+  let lastAssistantAt = 0;
+  if ('messages' in detail && Array.isArray(detail.messages)) {
+    for (const msg of detail.messages) {
+      if (msg.role === 'user' && msg.createdAt > lastUserAt) {
+        lastUserAt = msg.createdAt;
+      } else if (msg.role === 'assistant' && msg.createdAt > lastAssistantAt) {
+        lastAssistantAt = msg.createdAt;
+      }
     }
   }
+
+  const firstStepAt = rawSteps[0]?.startedAt ?? traces[0]?.startedAt ?? 0;
+  const turnStartedAt =
+    streaming?.startedAt ||
+    (lastUserAt > 0 && firstStepAt > 0
+      ? Math.min(lastUserAt, firstStepAt)
+      : lastUserAt || firstStepAt || detail.createdAt || latestActivityAt);
+  const turnEndAt = isRunning
+    ? Math.max(nowMs, turnStartedAt)
+    : Math.max(
+        turnStartedAt,
+        maxTraceAt || lastAssistantAt || detail.updatedAt || turnStartedAt,
+      );
 
   if (rawSteps.length === 0) {
     if (isRunning) {
-      const hint =
-        heartbeat?.detail?.trim() ||
-        heartbeat?.activeToolName?.trim() ||
-        thinkingLabel;
-      rawSteps.push({
-        id: `${sessionId}:running`,
-        glyph: 'thought',
-        text: hint,
-        timestampMs: fallbackAtMs,
-        repeatCount: 1,
-      });
-    } else {
-      const preview = detail.lastMessagePreview
-        ?.replace(/[*_`#>]/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim();
-      rawSteps.push({
-        id: `${sessionId}:done`,
-        glyph: 'thought',
-        text:
-          preview && preview.length > 0
-            ? preview.length > 140
-              ? `${preview.slice(0, 140).trim()}…`
-              : preview
-            : completedStepLabel,
-        timestampMs: fallbackAtMs,
-        repeatCount: 1,
-      });
+      const startAt = streaming?.startedAt || detail.updatedAt || detail.createdAt || nowMs;
+      const activeLabel = liveStatusHint || thinkingLabel;
+      return {
+        hierarchy: {
+          userId: 'hi0-builtin',
+          userDisplayName: defaultAgentLabel,
+          client: 'hi0-builtin',
+          sessionId,
+          traceId,
+          traceTitle: title,
+          traceSource: 'declared',
+          turnId,
+          turnIndex: 1,
+          turnTitle: activeLabel,
+          turnStartedAt: startAt,
+          turnElapsedMs: Math.max(0, nowMs - startAt),
+          turnStatus: 'running',
+          phases: [
+            {
+              id: `${traceId}:phase:warming`,
+              index: 0,
+              kind: 'custom',
+              title: activeLabel,
+              groupKey: 'thinking',
+              source: 'coalesced',
+              status: 'running',
+              startedAt: startAt,
+              finishedAt: nowMs,
+              elapsedMs: Math.max(0, nowMs - startAt),
+              stepCount: 1,
+              stepSeqs: [1],
+              targets: [],
+              outputs: [],
+              userId: 'hi0-builtin',
+              client: 'hi0-builtin',
+            },
+          ],
+          activePhaseId: `${traceId}:phase:warming`,
+          stepCount: 1,
+        },
+        entries: [],
+      };
     }
+
+    const rawPreview = detail.lastMessagePreview ?? '';
+    const preview = stripInlineMarkdown(rawPreview) || completedStepLabel;
+    const cleanPreview = preview.length > 72 ? `${preview.slice(0, 72).trim()}…` : preview;
+    const doneAt = detail.updatedAt || detail.createdAt || latestActivityAt;
+    return {
+      hierarchy: {
+        userId: 'hi0-builtin',
+        userDisplayName: defaultAgentLabel,
+        client: 'hi0-builtin',
+        sessionId,
+        traceId,
+        traceTitle: title,
+        traceSource: 'declared',
+        turnId,
+        turnIndex: 1,
+        turnTitle: title,
+        turnStartedAt,
+        turnElapsedMs: Math.max(0, turnEndAt - turnStartedAt),
+        turnStatus: status,
+        phases: [
+          {
+            id: `${traceId}:phase:summary`,
+            index: 0,
+            kind: 'custom',
+            title: cleanPreview,
+            groupKey: 'summary',
+            source: 'coalesced',
+            status: status === 'error' ? 'error' : 'ok',
+            startedAt: turnStartedAt,
+            finishedAt: doneAt,
+            elapsedMs: Math.max(0, doneAt - turnStartedAt),
+            stepCount: 1,
+            stepSeqs: [1],
+            targets: [],
+            outputs: [],
+            userId: 'hi0-builtin',
+            client: 'hi0-builtin',
+          },
+        ],
+        activePhaseId: `${traceId}:phase:summary`,
+        stepCount: 1,
+      },
+      entries: [],
+    };
   }
 
-  return coalesceTimelineSteps(rawSteps);
+  return coalesceSynthesizedStepsToHierarchy({
+    traceId,
+    turnId,
+    sessionId,
+    title,
+    turnTitle,
+    status,
+    turnStartedAt,
+    turnEndAt,
+    steps: rawSteps,
+    userId: 'hi0-builtin',
+    userDisplayName: defaultAgentLabel,
+    client: 'hi0-builtin',
+  });
 }
 
 function resolveCardIconKind(opts: {
   status: ActivityTaskCardItem['status'];
   isScheduledRun: boolean;
   outputs: readonly LiveWorkspaceOutput[];
-  steps: readonly ActivityDetailStepItem[];
+  phases: readonly LiveActivityHierarchy['phases'][number][];
 }): ActivityCardIconKind {
   if (opts.status === 'running') return 'running';
   if (opts.status === 'error') return 'error';
@@ -846,7 +1222,7 @@ function resolveCardIconKind(opts: {
     }
   }
   if (opts.isScheduledRun) {
-    const hasSearch = opts.steps.some((s) => s.glyph === 'search');
+    const hasSearch = opts.phases.some((p) => p.kind === 'search' || p.kind === 'browse');
     return hasSearch ? 'search' : 'check';
   }
   return 'check';
@@ -866,6 +1242,7 @@ export function selectActivityTaskCards(
     scheduledTasks = [],
     locale,
     fallbackUntitled,
+    defaultAgentLabel = 'Hi0',
     thinkingLabel,
     completedStepLabel,
     nowMs = Date.now(),
@@ -985,14 +1362,16 @@ export function selectActivityTaskCards(
           ? 'blocked'
           : 'ok';
 
-    let matchedEntries: readonly LiveActivityEntry[];
+    const liveStatusHint = isRunning ? resolveLiveStatusHint(streaming, heartbeat) : null;
+
+    let matchedEntries: LiveActivityEntry[];
     if (matchedHierarchy?.traceId) {
       const byTrace = entriesByTraceId.get(matchedHierarchy.traceId) ?? [];
       const bySess = entriesBySessionId.get(sess.id) ?? [];
       if (byTrace.length === 0) {
-        matchedEntries = bySess;
+        matchedEntries = [...bySess];
       } else if (bySess.length === 0) {
-        matchedEntries = byTrace;
+        matchedEntries = [...byTrace];
       } else {
         const seenActionIds = new Set<string>();
         const merged: LiveActivityEntry[] = [];
@@ -1009,7 +1388,7 @@ export function selectActivityTaskCards(
         matchedEntries = merged;
       }
     } else {
-      matchedEntries = entriesBySessionId.get(sess.id) ?? [];
+      matchedEntries = [...(entriesBySessionId.get(sess.id) ?? [])];
     }
 
     let mergedOutputs = linkedOutputs;
@@ -1033,6 +1412,56 @@ export function selectActivityTaskCards(
       }
     }
 
+    let hierarchy: LiveActivityHierarchy;
+    let cardEntries: LiveActivityEntry[];
+
+    if (matchedHierarchy && matchedHierarchy.phases.length > 0) {
+      const isBuiltinIdentity =
+        matchedHierarchy.client === 'hi0-builtin' ||
+        matchedHierarchy.userId === 'hi0-builtin' ||
+        matchedHierarchy.userId === 'admin';
+      const cleanAgentName =
+        !isBuiltinIdentity && matchedHierarchy.userDisplayName
+          ? matchedHierarchy.userDisplayName
+          : defaultAgentLabel;
+      hierarchy = {
+        ...matchedHierarchy,
+        userId: matchedHierarchy.userId || 'hi0-builtin',
+        userDisplayName: cleanAgentName,
+        sessionId: sess.id,
+        traceTitle: title,
+        turnTitle:
+          isRunning && liveStatusHint
+            ? liveStatusHint
+            : matchedHierarchy.turnTitle || title,
+        turnStatus: status,
+      };
+      cardEntries = matchedEntries;
+    } else {
+      const synth = synthesizeManagedHierarchyAndEntries({
+        sessionId: sess.id,
+        detail,
+        traces,
+        maxTraceAt,
+        streaming,
+        liveStatusHint,
+        matchedEntries,
+        linkedOutputs: mergedOutputs,
+        outputsByRel,
+        locale,
+        title,
+        status,
+        isRunning,
+        defaultAgentLabel,
+        thinkingLabel,
+        completedStepLabel,
+        latestActivityAt,
+        nowMs,
+      });
+      hierarchy = synth.hierarchy;
+      cardEntries = synth.entries;
+    }
+
     const lowTitle = title.trim().toLowerCase();
     const lowRawTitle = sess.title.trim().toLowerCase();
     const isScheduledRun =
@@ -1041,38 +1470,23 @@ export function selectActivityTaskCards(
       scheduledTitleSet.has(lowRawTitle) ||
       scheduledPromptSet.has(lowRawTitle);
 
-    const steps = buildStepsForManagedSession({
-      sessionId: sess.id,
-      detail,
-      streaming,
-      heartbeat,
-      matchedEntries,
-      matchedHierarchy,
-      linkedOutputs: mergedOutputs,
-      outputsByRel,
-      locale,
-      isRunning,
-      thinkingLabel,
-      completedStepLabel,
-      fallbackAtMs: latestActivityAt || nowMs,
-    });
-
     cards.push({
       key: `managed:${sess.id}`,
       sessionId: sess.id,
-      traceId: matchedHierarchy?.traceId ?? `managed-trace:${sess.id}`,
+      traceId: hierarchy.traceId,
       title,
       status,
       iconKind: resolveCardIconKind({
         status,
         isScheduledRun,
         outputs: mergedOutputs,
-        steps,
+        phases: hierarchy.phases,
       }),
       isScheduledRun,
-      startedAt: matchedHierarchy?.turnStartedAt || sess.createdAt || latestActivityAt,
+      startedAt: hierarchy.turnStartedAt || sess.createdAt || latestActivityAt,
       latestActivityAt,
-      steps,
+      hierarchy,
+      entries: cardEntries,
       outputs: mergedOutputs,
       pendingQuestion: detail.pendingQuestion ?? sess.pendingQuestion ?? null,
     });
@@ -1081,6 +1495,14 @@ export function selectActivityTaskCards(
   const seenExternalTraceIds = new Set<string>();
   for (const h of liveHierarchies) {
     if (h.sessionId && knownSessionIds.has(h.sessionId)) continue;
+    // Built-in managed agent tool telemetry emits `client: "hi0-builtin"` (often with placeholder
+    // `sessionId: "managed"`), which is already represented by the real ManagedSession cards above.
+    if (
+      sessions.length > 0 &&
+      (h.client === 'hi0-builtin' || h.sessionId === 'managed')
+    ) {
+      continue;
+    }
     if (!h.traceId || seenExternalTraceIds.has(h.traceId)) continue;
     seenExternalTraceIds.add(h.traceId);
 
@@ -1110,37 +1532,18 @@ export function selectActivityTaskCards(
       h.phases[h.phases.length - 1]?.title ||
       fallbackUntitled;
 
-    const rawSteps: ActivityDetailStepItem[] =
-      matchedEntries.length > 0
-        ? matchedEntries.map((ent) => ({
-            id: `ext-ent:${ent.actionId}`,
-            glyph: inferStepGlyphFromTool(ent.tool),
-            text: ent.phaseTitle?.trim() || formatActivitySummary(ent, locale),
-            timestampMs: ent.finishedAt || ent.startedAt || latestActivityAt || nowMs,
-            repeatCount: 1,
-            ...(ent.savedPath ? { outputPath: normalizeWorkspaceRel(ent.savedPath) } : {}),
-          }))
-        : h.phases.map((phase) => ({
-            id: `ext-phase:${phase.id}`,
-            glyph:
-              phase.kind === 'search' || phase.kind === 'browse'
-                ? 'search'
-                : phase.kind === 'edit' || phase.kind === 'read'
-                  ? 'document'
-                  : phase.kind === 'run' || phase.kind === 'test'
-                    ? 'terminal'
-                    : 'thought',
-            text: phase.title,
-            timestampMs: phase.finishedAt || phase.startedAt || latestActivityAt || nowMs,
-            repeatCount: Math.max(1, phase.stepCount || 1),
-          }));
-
-    const steps = coalesceTimelineSteps(rawSteps);
+    const isBuiltinIdentity =
+      h.client === 'hi0-builtin' || h.userId === 'hi0-builtin' || h.userId === 'admin';
+    const normalizedHierarchy: LiveActivityHierarchy = {
+      ...h,
+      traceTitle: title,
+      ...(isBuiltinIdentity ? { userDisplayName: defaultAgentLabel } : {}),
+    };
     const isScheduledRun = scheduledTitleSet.has(title.trim().toLowerCase());
 
     cards.push({
       key: `trace:${h.traceId}`,
-      sessionId: h.sessionId ?? null,
+      sessionId: null,
       traceId: h.traceId,
       title,
       status: h.turnStatus,
@@ -1148,12 +1551,13 @@ export function selectActivityTaskCards(
         status: h.turnStatus,
         isScheduledRun,
         outputs: extOutputs,
-        steps,
+        phases: normalizedHierarchy.phases,
       }),
       isScheduledRun,
       startedAt: h.turnStartedAt || latestActivityAt,
       latestActivityAt,
-      steps,
+      hierarchy: normalizedHierarchy,
+      entries: matchedEntries,
       outputs: extOutputs,
       pendingQuestion: null,
     });

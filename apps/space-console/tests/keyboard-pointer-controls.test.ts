@@ -350,10 +350,13 @@ test('SpiritOrbDock exposes keyboard-accessible edge-anchor picker and resolves 
     }),
   );
 
-  assert.match(
+  assert.doesNotMatch(
     orbHtml,
-    /class="hi0-spirit-orb-position-trigger"[^>]*data-satellite="position"[^>]*aria-label="Move Spirit Orb position"[^>]*aria-haspopup="menu"/,
+    /hi0-spirit-orb-position-trigger|hi0-spirit-orb-anchor-menu/,
+    'Redundant 6-slot Spirit Orb position button and popup must be removed',
   );
+  assert.doesNotMatch(orbHtml, /data-satellite="settings"/);
+  assert.match(orbHtml, /data-satellite="keyboard"/);
 });
 
 test('DesktopEntryLayer exposes corner preset placement helpers and move buttons on both desktop cards', async () => {

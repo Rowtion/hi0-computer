@@ -568,5 +568,22 @@
   "settings.diagnostics.check.agentSkill.pass": "已安装并就绪",
   "settings.diagnostics.check.agentSkill.warnPartial": "部分 AI 应用已安装，其余仍缺失",
   "settings.diagnostics.check.agentSkill.warnMissing": "尚未安装",
-  "settings.diagnostics.check.agentSkill.advice": "前往「AI 应用与连接」连接 AI 应用时将自动安装技能包。"
+  "settings.diagnostics.check.agentSkill.advice": "前往「AI 应用与连接」连接 AI 应用时将自动安装技能包。",
+  "settings.section.models": "模型与服务",
+  "settings.section.preferences": "偏好与连接",
+  "settings.agent.defaultModelTitle": "默认模型",
+  "settings.agent.effortDesc": "自动平衡响应速度与复杂任务推理深度",
+  "settings.agent.providersSectionTitle": "模型服务商",
+  "settings.agent.providerSelectLabel": "服务商",
+  "settings.agent.voiceCapBadge": "实时语音",
+  "settings.agent.voiceInlineReady": "实时语音已就绪",
+  "settings.agent.geminiUnifiedHint": "配置一把 Gemini API 密钥，即可同时用于对话推理与灵球实时语音。",
+  "settings.agent.getKeyAction": "获取密钥",
+  "settings.appearance.rowTitleUnified": "外观与语言",
+  "settings.appearance.rowDescUnified": "主题模式、界面语言与桌面壁纸",
+  "settings.voice.rowTitleShort": "语音",
+  "settings.voice.rowDescShort": "语音音色与屏幕实时字幕",
+  "settings.connectors.connectedCountBadge": "已连接 {{count}} 项",
+  "settings.about.rowTitleUnified": "关于 Hi0",
+  "settings.about.rowDescUnified": "软件更新、环境诊断、开源许可与文档反馈"
 }

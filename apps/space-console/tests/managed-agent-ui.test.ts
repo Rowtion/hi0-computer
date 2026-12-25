@@ -793,6 +793,24 @@ test('Pure Stage First UI, ModelPickerCombobox, CC Switch Provider Cards, and St
   assert.match(popoverOpenHtml, /138 ms/);
   assert.match(popoverOpenHtml, />Auto</);
   assert.match(popoverOpenHtml, /Manage Providers…/);
+  assert.doesNotMatch(
+    popoverOpenHtml,
+    /hi0-stmp__item-caps|hi0-stmp__cap/,
+    'StageModelPopover must not spam identical 1M/Thinking/Vision pills on every model row',
+  );
+
+  const settingsScopedPopoverHtml = renderToStaticMarkup(
+    React.createElement(StageModelPopover, {
+      defaultOpen: true,
+      showEffort: false,
+      configOverride: multiProviderConfig,
+    }),
+  );
+  assert.doesNotMatch(
+    settingsScopedPopoverHtml,
+    /hi0-stmp__footer|hi0-stmp__effort-row/,
+    'StageModelPopover inside Settings must omit duplicate effort footer',
+  );
 
   // 4. Unified Searchable ModelPickerCombobox renders capability badges + Fetch Models button + live model list
   const comboboxOpenHtml = renderToStaticMarkup(
@@ -920,7 +938,7 @@ test('Pure Stage First UI, ModelPickerCombobox, CC Switch Provider Cards, and St
   );
   assert.match(runningOrbHtml, /data-visual="acting"/);
 
-  // 7. AgentModelsSettingsSection (unconfigured) renders a single minimal status row with zero marketing banners or Anthropic drawers,
+  // 7. AgentModelsSettingsSection (unconfigured) renders a single minimal M3 status row with inline setup toggle (zero kick-out to full-screen Onboarding),
   // while Hi0Onboarding renders the Account-first Login Hero ("Bring your own agent, bring your own key") & clean 3-step wizard
   const settingsUnconfHtml = renderToStaticMarkup(
     React.createElement(AgentModelsSettingsSection, {
@@ -934,11 +952,11 @@ test('Pure Stage First UI, ModelPickerCombobox, CC Switch Provider Cards, and St
   ]) {
     assert.ok(settingsUnconfHtml.includes(label), `AgentModelsSettingsSection missing "${label}"`);
   }
-  assert.match(settingsUnconfHtml, /data-action="open-onboarding-login"/);
+  assert.match(settingsUnconfHtml, /data-action="toggle-add-provider"/);
   assert.doesNotMatch(
     settingsUnconfHtml,
-    /Save &amp; Use|data-drawer-provider|Recommended Model|Model ID/,
-    'Settings Account & Models must not render inline configuration drawers or auto-expand Anthropic',
+    /open-onboarding-login|open-onboarding-byok|Save &amp; Use/,
+    'Collapsed unconfigured AgentModelsSettingsSection must stay clean and never kick out to full-screen Onboarding',
   );
 
   const { Hi0Onboarding } = await import('../src/onboarding/Hi0Onboarding');
@@ -1049,7 +1067,7 @@ test('Pure Stage First UI, ModelPickerCombobox, CC Switch Provider Cards, and St
   assert.match(obVoiceHtml, /Live Duplex Voice/);
   assert.match(obVoiceHtml, /Skip, text only/);
 
-  // 8. AgentModelsSettingsSection (multi-provider BYOK configured) renders clean Brain + Voice rows + Saved Credentials
+  // 8. AgentModelsSettingsSection (multi-provider BYOK configured) renders unified Default Model + Reasoning + single-row Provider cards (zero duplicate Gemini Voice block or Onboarding kick-out)
   await refreshManagedStatus(async () =>
     new Response(
       JSON.stringify({
@@ -1067,21 +1085,24 @@ test('Pure Stage First UI, ModelPickerCombobox, CC Switch Provider Cards, and St
       active: false,
     }),
   );
-  assert.match(settingsCardsHtml, /Live Duplex Voice/);
+  assert.match(settingsCardsHtml, /Default Model/);
+  assert.match(settingsCardsHtml, /Live Voice/);
   assert.match(settingsCardsHtml, /Active/);
   assert.match(settingsCardsHtml, /Add provider/);
   assert.match(settingsCardsHtml, /data-action="stage-model-trigger"/);
   assert.match(settingsCardsHtml, />Auto</);
   assert.match(settingsCardsHtml, />Standard</);
   assert.match(settingsCardsHtml, />Deep</);
-  assert.match(settingsCardsHtml, /data-action="open-onboarding-byok"/);
-  assert.doesNotMatch(settingsCardsHtml, /data-action="open-onboarding-models"/);
-  assert.match(settingsCardsHtml, /data-action="update-gemini-voice-key"/);
-  assert.match(settingsCardsHtml, /data-action="remove-gemini-voice-key"/);
+  assert.match(settingsCardsHtml, /data-action="toggle-add-provider"/);
+  assert.doesNotMatch(
+    settingsCardsHtml,
+    /open-onboarding-byok|open-onboarding-voice|remove-gemini-voice-key/,
+    'Settings must manage provider keys inline and never duplicate Gemini into separate Voice and Provider cards',
+  );
   assert.match(settingsCardsHtml, /data-action="use-provider"/);
+  assert.match(settingsCardsHtml, /data-action="edit-provider"/);
   assert.match(settingsCardsHtml, /data-action="test-provider"/);
   assert.match(settingsCardsHtml, /data-action="remove-provider"/);
-  assert.doesNotMatch(settingsCardsHtml, /data-action="configure-provider"/);
   assert.match(settingsCardsHtml, /138 ms/);
   assert.match(settingsCardsHtml, /620 ms/);
   assert.match(settingsCardsHtml, /1180 ms/);
@@ -2084,7 +2105,7 @@ test('Shell convergence: ambient top Dynamic Island hides during idle & built-in
   );
   assert.match(runningCapsuleHtml, /hi0-spirit-capsule__stop-btn/);
 
-  // Verify pure minimal typing capsule: only '+' attach button + unobstructed input (zero send button, orb avatar, or chat-history chevron)
+  // Verify unified single-layer typing capsule: '+' attach button + auto-growing input + M3 circular send button (zero inner pill box, mic button, or orb avatar)
   const idleCapsuleHtml = renderToStaticMarkup(
     React.createElement(SpiritOrbDock, {
       visible: true,
@@ -2116,7 +2137,9 @@ test('Shell convergence: ambient top Dynamic Island hides during idle & built-in
   );
   assert.match(idleCapsuleHtml, /hi0-spirit-capsule__add-btn/);
   assert.match(idleCapsuleHtml, /hi0-spirit-capsule__input/);
-  assert.doesNotMatch(idleCapsuleHtml, /hi0-spirit-capsule__send-btn/);
+  assert.match(idleCapsuleHtml, /hi0-spirit-capsule__send-btn/);
+  assert.doesNotMatch(idleCapsuleHtml, /hi0-spirit-voice-btn/);
+  assert.doesNotMatch(idleCapsuleHtml, /hi0-spirit-panel/);
   assert.doesNotMatch(idleCapsuleHtml, /hi0-spirit-capsule__orb/);
   assert.doesNotMatch(idleCapsuleHtml, /Old question/);
 
@@ -3100,7 +3123,7 @@ test('SpiritOrbDock mounts StageModelPopover in panel header, clamps popover wit
     ),
   );
 
-  // 3. SpiritOrbDock panel stage mounts StageModelPopover trigger when configured
+  // 3. SpiritOrbDock normalizes legacy 'panel' requests to unified single-layer 'capsule' and mounts StageModelPopover trigger when configured
   const panelConfiguredHtml = renderToStaticMarkup(
     React.createElement(SpiritOrbDock, {
       visible: true,
@@ -3117,7 +3140,8 @@ test('SpiritOrbDock mounts StageModelPopover in panel header, clamps popover wit
       onOpenAgentSettings: () => undefined,
     }),
   );
-  assert.match(panelConfiguredHtml, /hi0-spirit-panel__header/);
+  assert.doesNotMatch(panelConfiguredHtml, /hi0-spirit-panel__header/);
+  assert.match(panelConfiguredHtml, /hi0-spirit-shell--capsule/);
   assert.match(panelConfiguredHtml, /data-action="stage-model-trigger"/);
   assert.match(panelConfiguredHtml, /claude-sonnet-5-5/);
 
@@ -3140,7 +3164,7 @@ test('SpiritOrbDock mounts StageModelPopover in panel header, clamps popover wit
   );
   assert.doesNotMatch(panelUnconfiguredHtml, /data-action="stage-model-trigger"/);
 
-  // 5. AgentModelsSettingsSection renders single connected provider card with Test & Remove + inline model & effort controls
+  // 5. AgentModelsSettingsSection renders single connected provider card with inline Edit, Test & Remove + cleanly separated Default Model & Reasoning rows
   const singleSettingsHtml = renderToStaticMarkup(
     React.createElement(AgentModelsSettingsSection, {
       active: false,
@@ -3152,17 +3176,16 @@ test('SpiritOrbDock mounts StageModelPopover in panel header, clamps popover wit
   assert.match(singleSettingsHtml, />Standard</);
   assert.match(singleSettingsHtml, />Deep</);
   assert.match(singleSettingsHtml, /Add provider/);
-  assert.match(singleSettingsHtml, /data-action="open-onboarding-byok"/);
-  assert.doesNotMatch(singleSettingsHtml, /data-action="open-onboarding-models"/);
+  assert.match(singleSettingsHtml, /data-action="toggle-add-provider"/);
+  assert.doesNotMatch(singleSettingsHtml, /data-action="open-onboarding-byok"/);
   assert.match(singleSettingsHtml, /data-provider-id="anthropic"/);
   assert.match(singleSettingsHtml, /api\.anthropic\.com/);
   assert.match(singleSettingsHtml, /142 ms/);
+  assert.match(singleSettingsHtml, /data-action="edit-provider"/);
   assert.match(singleSettingsHtml, /data-action="test-provider"/);
   assert.match(singleSettingsHtml, /data-action="remove-provider"/);
-  assert.match(singleSettingsHtml, />Remove</);
-  assert.doesNotMatch(singleSettingsHtml, /data-action="update-gemini-voice-key"/);
 
-  // 6. AgentModelsSettingsSection with geminiVoiceReady renders Update key and Remove actions alongside Ready
+  // 6. AgentModelsSettingsSection with Gemini connected unifies Live Voice badge onto the single Gemini provider row (zero duplicate Gemini Voice card)
   await refreshManagedStatus(async () =>
     new Response(
       JSON.stringify({
@@ -3191,10 +3214,10 @@ test('SpiritOrbDock mounts StageModelPopover in panel header, clamps popover wit
       active: false,
     }),
   );
-  assert.match(voiceReadySettingsHtml, />Ready</);
-  assert.match(voiceReadySettingsHtml, /data-action="update-gemini-voice-key"/);
-  assert.match(voiceReadySettingsHtml, />Update key</);
-  assert.match(voiceReadySettingsHtml, /data-action="remove-gemini-voice-key"/);
+  assert.match(voiceReadySettingsHtml, /data-provider-id="gemini"/);
+  assert.match(voiceReadySettingsHtml, /Live Voice ready/);
+  assert.match(voiceReadySettingsHtml, />Live Voice</);
+  assert.doesNotMatch(voiceReadySettingsHtml, /data-action="remove-gemini-voice-key"/);
 
   resetManagedAgentStoreForTest();
 });

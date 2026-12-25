@@ -51,6 +51,7 @@ export {
 export { Tabs } from "../components/arc/tabs/tabs";
 export { RadioGroup } from "../components/arc/radio-group/radio-group";
 export { DropdownMenu } from "../components/arc/dropdown-menu/dropdown-menu";
+export { Popover } from "../components/arc/popover/popover";
 export type {
   ButtonProps,
   ExpandingSearchItem,

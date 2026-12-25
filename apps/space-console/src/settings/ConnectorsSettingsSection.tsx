@@ -22,6 +22,7 @@ import {
 } from '../ui';
 import { useI18n } from '../i18n';
 import { useCopyFeedback } from '../lib/clipboard';
+import { formatUserError } from '../lib/error-format';
 import { hubFetch } from '../lib/hub-auth';
 import { hubMutate } from '../lib/hub-mutation';
 import { openUpdateExternalUrl } from '../lib/use-in-app-updater';
@@ -175,7 +176,13 @@ export function ConnectorsSettingsSection({
   active,
   onChanged,
 }: ConnectorsSettingsSectionProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+
+  const localizeConnectorErr = useCallback(
+    (err: unknown, fallback: string) =>
+      formatUserError(err, { fallbackMessage: fallback, locale, context: 'connection' }).summary,
+    [locale],
+  );
 
   const [github, setGithub] = useState<GitHubConnectorStatus>(DEFAULT_GITHUB);
   const [slack, setSlack] = useState<SlackConnectorStatus>(DEFAULT_SLACK);
@@ -305,7 +312,7 @@ export function ConnectorsSettingsSection({
         error?: string;
       };
       if (!res.ok || !data.ok || !data.launchUrl) {
-        setErrorBanner(data.error || t('settings.connectors.saveError'));
+        setErrorBanner(localizeConnectorErr(data.error, t('settings.connectors.saveError')));
         return;
       }
       await openUpdateExternalUrl(data.launchUrl);
@@ -341,7 +348,7 @@ export function ConnectorsSettingsSection({
         error?: string;
       };
       if (!res.ok || !data.ok || !data.github) {
-        setErrorBanner(data.error || t('settings.connectors.saveError'));
+        setErrorBanner(localizeConnectorErr(data.error, t('settings.connectors.saveError')));
         return;
       }
       setGithub({ ...DEFAULT_GITHUB, ...data.github });
@@ -372,7 +379,7 @@ export function ConnectorsSettingsSection({
         error?: string;
       };
       if (!res.ok || !data.ok || !data.github) {
-        setErrorBanner(data.error || t('settings.connectors.saveError'));
+        setErrorBanner(localizeConnectorErr(data.error, t('settings.connectors.saveError')));
         return;
       }
       setGithub({ ...DEFAULT_GITHUB, ...data.github });
@@ -399,7 +406,7 @@ export function ConnectorsSettingsSection({
         error?: string;
       };
       if (!res.ok || !data.ok || !data.github) {
-        setErrorBanner(data.error || t('settings.connectors.saveError'));
+        setErrorBanner(localizeConnectorErr(data.error, t('settings.connectors.saveError')));
         return;
       }
       setGithub({ ...DEFAULT_GITHUB, ...data.github });
@@ -442,7 +449,9 @@ export function ConnectorsSettingsSection({
       setGhTestFeedback({
         ok: Boolean(res.ok && data.ok),
         ms: data.latencyMs ?? 0,
-        error: data.error,
+        error: data.error
+          ? localizeConnectorErr(data.error, t('settings.connectors.testFailed'))
+          : undefined,
       });
     } catch {
       setGhTestFeedback({ ok: false, ms: 0 });
@@ -523,7 +532,7 @@ export function ConnectorsSettingsSection({
         error?: string;
       };
       if (!res.ok || !data.ok || !data.slack) {
-        setErrorBanner(data.error || t('settings.connectors.saveError'));
+        setErrorBanner(localizeConnectorErr(data.error, t('settings.connectors.saveError')));
         return;
       }
       setSlack({ ...DEFAULT_SLACK, ...data.slack });
@@ -552,7 +561,9 @@ export function ConnectorsSettingsSection({
       setSlackTestFeedback({
         ok: Boolean(res.ok && data.ok),
         ms: data.latencyMs ?? 0,
-        error: data.error,
+        error: data.error
+          ? localizeConnectorErr(data.error, t('settings.connectors.testFailed'))
+          : undefined,
       });
     } catch {
       setSlackTestFeedback({ ok: false, ms: 0 });
@@ -604,7 +615,7 @@ export function ConnectorsSettingsSection({
         error?: string;
       };
       if (!res.ok || !data.ok || !data.telegram) {
-        setErrorBanner(data.error || t('settings.connectors.saveError'));
+        setErrorBanner(localizeConnectorErr(data.error, t('settings.connectors.saveError')));
         return;
       }
       setTelegram({ ...DEFAULT_TELEGRAM, ...data.telegram });
@@ -634,7 +645,7 @@ export function ConnectorsSettingsSection({
         error?: string;
       };
       if (!res.ok || !data.ok || !data.code || !data.expiresAt) {
-        setErrorBanner(data.error || t('settings.connectors.saveError'));
+        setErrorBanner(localizeConnectorErr(data.error, t('settings.connectors.saveError')));
         return;
       }
       if (data.telegram) {
@@ -667,7 +678,7 @@ export function ConnectorsSettingsSection({
         error?: string;
       };
       if (!res.ok || !data.ok || !data.telegram) {
-        setErrorBanner(data.error || t('settings.connectors.saveError'));
+        setErrorBanner(localizeConnectorErr(data.error, t('settings.connectors.saveError')));
         return;
       }
       setTelegram({ ...DEFAULT_TELEGRAM, ...data.telegram });
@@ -710,7 +721,9 @@ export function ConnectorsSettingsSection({
       setTgTestFeedback({
         ok: Boolean(res.ok && data.ok),
         ms: data.latencyMs ?? 0,
-        error: data.error,
+        error: data.error
+          ? localizeConnectorErr(data.error, t('settings.connectors.testFailed'))
+          : undefined,
       });
     } catch {
       setTgTestFeedback({ ok: false, ms: 0 });
@@ -1442,8 +1455,8 @@ export function ConnectorsSettingsSection({
               {telegram.connected ? (
                 <div className="hi0-macset__row">
                   <span className="hi0-macset__row-left">
-                    <span className="hi0-macset__cat-icon">
-                      <KeyRound size={13} aria-hidden="true" />
+                    <span className="hi0-macset__row-icon" aria-hidden="true">
+                      <KeyRound size={15} />
                     </span>
                     <span className="hi0-macset__row-text">
                       <span className="hi0-macset__row-title">
@@ -1582,66 +1595,62 @@ export function ConnectorsSettingsSection({
         </div>
       </div>
 
-      {/* ==================== 4. Argument-Hash Approval Policy & Ledger ==================== */}
-      <div>
-        <div className="hi0-macset__section-label">
-          {t('settings.connectors.policy.sectionTitle')}
+      {/* ==================== 4. Argument-Hash Approval Policy & Ledger (only when >=1 connector active) ==================== */}
+      {github.connected || slack.connected || telegram.connected || approvals.length > 0 ? (
+        <div>
+          <h3 className="hi0-macset__section-label">
+            {t('settings.connectors.policy.sectionTitle')}
+          </h3>
+          <div className="hi0-macset__group">
+            <div className="hi0-macset__row">
+              <span className="hi0-macset__row-title">
+                {t('settings.connectors.policy.mergePr')}
+              </span>
+              <Switch
+                checked={policy.requireApprovalForMergePr}
+                disabled={savingPolicy}
+                aria-label={t('settings.connectors.policy.mergePr')}
+                onCheckedChange={(checked) =>
+                  void handleTogglePolicy({ requireApprovalForMergePr: checked })
+                }
+              />
+            </div>
+            <div className="hi0-macset__row">
+              <span className="hi0-macset__row-title">
+                {t('settings.connectors.policy.uninvitedSlack')}
+              </span>
+              <Switch
+                checked={policy.requireApprovalForUninvitedChannel}
+                disabled={savingPolicy}
+                aria-label={t('settings.connectors.policy.uninvitedSlack')}
+                onCheckedChange={(checked) =>
+                  void handleTogglePolicy({ requireApprovalForUninvitedChannel: checked })
+                }
+              />
+            </div>
+            <div className="hi0-macset__row">
+              <span className="hi0-macset__row-title">
+                {t('settings.connectors.policy.allWrites')}
+              </span>
+              <Switch
+                checked={policy.requireApprovalForAllWrites}
+                disabled={savingPolicy}
+                aria-label={t('settings.connectors.policy.allWrites')}
+                onCheckedChange={(checked) =>
+                  void handleTogglePolicy({ requireApprovalForAllWrites: checked })
+                }
+              />
+            </div>
+          </div>
         </div>
-        <div className="hi0-macset__group">
-          <div className="hi0-macset__row">
-            <span className="hi0-macset__row-title">
-              {t('settings.connectors.policy.mergePr')}
-            </span>
-            <Switch
-              checked={policy.requireApprovalForMergePr}
-              disabled={savingPolicy}
-              aria-label={t('settings.connectors.policy.mergePr')}
-              onCheckedChange={(checked) =>
-                void handleTogglePolicy({ requireApprovalForMergePr: checked })
-              }
-            />
-          </div>
-          <div className="hi0-macset__row">
-            <span className="hi0-macset__row-title">
-              {t('settings.connectors.policy.uninvitedSlack')}
-            </span>
-            <Switch
-              checked={policy.requireApprovalForUninvitedChannel}
-              disabled={savingPolicy}
-              aria-label={t('settings.connectors.policy.uninvitedSlack')}
-              onCheckedChange={(checked) =>
-                void handleTogglePolicy({ requireApprovalForUninvitedChannel: checked })
-              }
-            />
-          </div>
-          <div className="hi0-macset__row">
-            <span className="hi0-macset__row-title">
-              {t('settings.connectors.policy.allWrites')}
-            </span>
-            <Switch
-              checked={policy.requireApprovalForAllWrites}
-              disabled={savingPolicy}
-              aria-label={t('settings.connectors.policy.allWrites')}
-              onCheckedChange={(checked) =>
-                void handleTogglePolicy({ requireApprovalForAllWrites: checked })
-              }
-            />
-          </div>
-        </div>
-      </div>
+      ) : null}
 
       {approvals.length > 0 ? (
         <div>
-          <div
-            className="hi0-macset__section-label"
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 8,
-            }}
-          >
-            <span>{t('settings.connectors.approvals.sectionTitle')}</span>
+          <div className="hi0-macset__section-head">
+            <h3 className="hi0-macset__section-label">
+              {t('settings.connectors.approvals.sectionTitle')}
+            </h3>
             {pendingApprovalsCount > 0 ? (
               <Badge size="sm" tone="warning">
                 {t('settings.connectors.approvals.pendingBadge', {

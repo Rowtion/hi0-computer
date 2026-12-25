@@ -318,6 +318,12 @@ export function parseManagedToolTrace(
     } else if (typeof rec.path === 'string' && rec.path.trim()) {
       summary = rec.path.trim();
       inputBlock = JSON.stringify(rec, null, 2);
+    } else if (typeof rec.pattern === 'string' && rec.pattern.trim()) {
+      summary = rec.pattern.trim();
+      inputBlock = JSON.stringify(rec, null, 2);
+    } else if (typeof rec.expression === 'string' && rec.expression.trim()) {
+      summary = firstMeaningfulLine(rec.expression);
+      inputBlock = rec.expression.trim();
     } else if (Array.isArray(rec.outputs) && rec.outputs.length > 0) {
       const firstOut = rec.outputs[0] as Record<string, unknown> | undefined;
       summary =
@@ -334,9 +340,20 @@ export function parseManagedToolTrace(
     } else if (typeof rec.prompt === 'string' && rec.prompt.trim()) {
       summary = firstMeaningfulLine(rec.prompt);
       inputBlock = rec.prompt.trim();
+    } else if (typeof rec.action === 'string' && rec.action.trim()) {
+      summary = rec.action.trim();
+      inputBlock = JSON.stringify(rec, null, 2);
+    } else if (Object.keys(rec).length === 0) {
+      summary = '';
+      inputBlock = '';
     } else {
+      const firstScalar = Object.values(rec).find(
+        (val): val is string | number =>
+          (typeof val === 'string' && val.trim().length > 0) || typeof val === 'number',
+      );
       const pretty = JSON.stringify(rec, null, 2);
-      summary = firstMeaningfulLine(pretty);
+      summary =
+        firstScalar !== undefined ? firstMeaningfulLine(String(firstScalar)) : '';
       inputBlock = pretty;
     }
   } else if (inputBlock) {

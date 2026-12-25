@@ -3,7 +3,6 @@ import {
   Image as ImageIcon,
   ImagePlus,
   LoaderCircle,
-  Pin,
   Plus,
   Shuffle,
   Trash2,
@@ -11,13 +10,12 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useI18n } from '../i18n';
-import { openQuickLookExternalUrl } from '../components/SpaceQuickLookOverlay';
+import { openQuickLookExternalUrl } from '../components/quick-look-helpers';
 import { Button, ToggleButton } from '../ui';
 import {
   CURATED_PHOTOS,
   WALLPAPER_PRESETS,
   getCachedPhotoBlob,
-  keepCurrentPhoto,
   loadMorePhotos,
   nextRandomWallpaper,
   photoCreditUrl,
@@ -185,7 +183,7 @@ export function WallpaperSettingsSection({
       {/* Block 1: System Wallpapers (Symmetrical 4x2 preset grid + header Custom Upload action) */}
       <div>
         <div className="hi0-macset__section-head">
-          <span className="hi0-macset__section-label">{t('settings.wallpaper.sectionTitle')}</span>
+          <h3 className="hi0-macset__section-label">{t('settings.wallpaper.sectionTitle')}</h3>
           <Button
             size="sm"
             variant="secondary"
@@ -290,7 +288,7 @@ export function WallpaperSettingsSection({
       {/* Block 2: Curated Wallpapers (Slot #1 = Random Wallpaper, Last = More Wallpapers) */}
       <div>
         <div className="hi0-macset__section-head">
-          <span className="hi0-macset__section-label">{t('settings.wallpaper.curatedSection')}</span>
+          <h3 className="hi0-macset__section-label">{t('settings.wallpaper.curatedSection')}</h3>
           {!online ? (
             <span className="hi0-macset__wp-offline-pill">
               <WifiOff size={11} aria-hidden="true" />
@@ -318,7 +316,11 @@ export function WallpaperSettingsSection({
                     ? t('settings.wallpaper.loadMoreOffline')
                     : t('settings.wallpaper.randomPhoto')
                 }
-                onClick={() => void selectWallpaper({ kind: 'random' })}
+                onClick={() =>
+                  void (activeKey === 'random'
+                    ? nextRandomWallpaper()
+                    : selectWallpaper({ kind: 'random' }))
+                }
               >
                 {randomPreviewUrl ? (
                   <img
@@ -401,33 +403,6 @@ export function WallpaperSettingsSection({
                   </>
                 )}
               </button>
-            </div>
-          ) : null}
-
-          {isRandom ? (
-            <div className="hi0-macset__row">
-              <span className="hi0-macset__row-title">{t('settings.wallpaper.randomSwitch')}</span>
-              <div className="hi0-macset__row-right">
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  loading={pending === 'random'}
-                  disabled={randomUnavailableOffline}
-                  onClick={() => void nextRandomWallpaper()}
-                >
-                  <Shuffle size={13} aria-hidden="true" />
-                  <span>{t('settings.wallpaper.nextPhoto')}</span>
-                </Button>
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  disabled={!activePhoto}
-                  onClick={keepCurrentPhoto}
-                >
-                  <Pin size={13} aria-hidden="true" />
-                  <span>{t('settings.wallpaper.keepPhoto')}</span>
-                </Button>
-              </div>
             </div>
           ) : null}
 

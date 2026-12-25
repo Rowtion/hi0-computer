@@ -24,11 +24,16 @@
   font: inherit;
   font-size: var(--text-control, 13px);
   line-height: 1.5;
-  resize: vertical;
+  resize: none;
+  field-sizing: content;
   outline: none;
   transition:
     border-color var(--duration-fast, 120ms) var(--ease-standard),
     background-color var(--duration-fast, 120ms) var(--ease-standard);
+}
+
+.textarea::-webkit-resizer {
+  display: none;
 }
 
 .compact {

@@ -187,7 +187,7 @@ test('Source wiring preserves scoped SurfaceErrorBoundary invariants across IUI,
     'SettingsModal header and navigation must stay outside the inner SurfaceErrorBoundary',
   );
   assert.match(settingsSrc, /resetKey=\{currentRoute\}/);
-  assert.match(settingsSrc, /surfaceName=\{t\('settings\.section\.account'\)\}/);
+  assert.match(settingsSrc, /surfaceName=\{t\('settings\.section\.models'\)\}/);
   assert.match(settingsSrc, /surfaceName=\{t\('settings\.section\.system'\)\}/);
 
   const widgetLayerSrc = readFileSync(
@@ -742,7 +742,7 @@ export function UninstallSection() {
           headerVisible: boolean;
         }>(`(() => {
           const outerAlert = document.querySelector('[data-surface-error-boundary="Settings"]');
-          const accountAlert = document.querySelector('[data-surface-error-boundary="Account & Models"]');
+          const accountAlert = document.querySelector('[data-surface-error-boundary="Models & Services"]');
           const networkBtn = document.querySelector('[data-route-link="network"]');
           const header = document.querySelector('.hi0-macset__topbar');
           return {

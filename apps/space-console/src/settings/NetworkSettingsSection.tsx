@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
-import { X } from 'lucide-react';
+import { Shield, X } from 'lucide-react';
 import { TechnicalDetailsDisclosure } from '../components/TechnicalDetailsDisclosure';
-import { Alert, Badge, Button, Input, SegmentedControl, useLiveAnnouncer } from '../ui';
+import { Alert, Button, Input, SegmentedControl, useLiveAnnouncer } from '../ui';
 import { useI18n, type LocaleId } from '../i18n';
 import { useActionFeedback } from '../lib/action-feedback';
 import { formatUserError, type FormattedUserError } from '../lib/error-format';
@@ -210,32 +210,16 @@ export function NetworkSettingsSection({
 
   return (
     <section className="hi0-macset__section" data-section="network-egress">
-      <h3
-        className="hi0-macset__section-label"
-        style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}
-      >
-        <span>{t('settings.network.section')}</span>
-        <Badge
-          size="sm"
-          tone={
-            egressMode === 'none'
-              ? 'warning'
-              : egressMode === 'allowlist'
-                ? 'info'
-                : 'success'
-          }
-        >
-          {egressMode === 'none'
-            ? t('settings.network.badgeOffline')
-            : egressMode === 'allowlist'
-              ? t('settings.network.badgeAllowlist', { count: allowedDomains.length })
-              : t('settings.network.badgeAll')}
-        </Badge>
-      </h3>
+      <h3 className="hi0-macset__section-label">{t('settings.network.section')}</h3>
 
       <div className="hi0-macset__group">
         <div className="hi0-macset__row">
-          <span className="hi0-macset__row-title">{t('settings.network.egressLabel')}</span>
+          <div className="hi0-macset__row-left">
+            <span className="hi0-macset__row-icon" aria-hidden="true">
+              <Shield size={17} strokeWidth={1.9} />
+            </span>
+            <span className="hi0-macset__row-title">{t('settings.network.egressLabel')}</span>
+          </div>
           <SegmentedControl
             label={t('settings.network.egressLabel')}
             value={egressMode}

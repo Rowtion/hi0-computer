@@ -24,6 +24,8 @@ export interface ContextMenuState {
   items: ContextMenuEntry[];
   triggerEl?: HTMLElement | null;
   ariaLabel?: string;
+  side?: 'top' | 'bottom';
+  align?: 'start' | 'end';
 }
 
 export interface SystemContextMenuProps {
@@ -125,10 +127,13 @@ export function SystemContextMenu({ menu, onClose }: SystemContextMenuProps) {
       ref={contentRef}
       forceMount
       className="hi0-ctx-menu arc-ui"
+      data-hi0-scope="dark-obsidian"
+      data-hi0-theme="dark"
       aria-label={menuLabel}
-      side="bottom"
-      align="start"
-      collisionPadding={10}
+      side={menu.side ?? 'bottom'}
+      align={menu.align ?? 'start'}
+      sideOffset={6}
+      collisionPadding={16}
       style={{ zIndex: 5400 }}
       onContextMenu={(ev) => ev.preventDefault()}
       onCloseAutoFocus={(ev) => {
