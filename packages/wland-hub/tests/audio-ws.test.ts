@@ -145,3 +145,77 @@ test('/ws/audio forwards binary Opus frames and disconnects upstream when all vi
     await new Promise<void>((resolve) => upstreamWss.close(() => resolve()));
   }
 });
+
+test('/ws/audio suppresses consecutive redundant FLAG_SILENCE frames and resumes on sound', async () => {
+  const upstreamWss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise<void>((resolve) => upstreamWss.once('listening', resolve));
+  const upstreamPort = (upstreamWss.address() as AddressInfo).port;
+
+  const makeFrame = (seq: number, flags: number, payload: number[]) => {
+    const buf = Buffer.alloc(16 + payload.length);
+    buf.write('HI0A', 0, 'ascii');
+    buf.writeUInt8(1, 4); // version
+    buf.writeUInt8(1, 5); // desktop channel
+    buf.writeUInt8(1, 6); // opus codec
+    buf.writeUInt8(flags, 7);
+    buf.writeUInt32BE(seq, 8);
+    buf.writeUInt32BE(seq * 20, 12);
+    Buffer.from(payload).copy(buf, 16);
+    return buf;
+  };
+
+  const f1Sound = makeFrame(1, 0x00, [0xaa, 0x01]);
+  const f2Silence = makeFrame(2, 0x01, []);
+  const f3SilenceDup = makeFrame(3, 0x01, []);
+  const f4SilenceDup = makeFrame(4, 0x01, [0x00]);
+  const f5SoundResume = makeFrame(5, 0x00, [0xbb, 0x02]);
+
+  upstreamWss.on('connection', (sock) => {
+    sock.send(f1Sound, { binary: true });
+    sock.send(f2Silence, { binary: true });
+    sock.send(f3SilenceDup, { binary: true });
+    sock.send(f4SilenceDup, { binary: true });
+    sock.send(f5SoundResume, { binary: true });
+  });
+
+  const hub = await createHubServer({
+    port: 0,
+    upstreamAudioWsUrl: `ws://127.0.0.1:${upstreamPort}/ws`,
+  });
+
+  try {
+    const wsUrl = `${hub.url.replace('http', 'ws')}/ws/audio?sessionToken=${encodeURIComponent(hub.sessionToken)}`;
+    const viewer = new WebSocket(wsUrl);
+    viewer.binaryType = 'nodebuffer';
+
+    const receivedSeqs: Array<{ seq: number; flags: number }> = [];
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Timed out waiting for filtered frames')), 3000);
+      viewer.on('message', (data, isBinary) => {
+        if (!isBinary) return;
+        const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
+        receivedSeqs.push({ seq: buf.readUInt32BE(8), flags: buf.readUInt8(7) });
+        if (receivedSeqs.length === 3) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      viewer.on('error', (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+
+    // Give a brief moment to verify no extra suppressed frames arrive
+    await new Promise((r) => setTimeout(r, 80));
+    assert.deepEqual(receivedSeqs, [
+      { seq: 1, flags: 0x00 },
+      { seq: 2, flags: 0x01 },
+      { seq: 5, flags: 0x00 },
+    ]);
+    viewer.close();
+  } finally {
+    await hub.close();
+    await new Promise<void>((resolve) => upstreamWss.close(() => resolve()));
+  }
+});

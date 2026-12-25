@@ -1,4 +1,5 @@
 import base64
+import ctypes
 import json
 import os
 import socket
@@ -8,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 CONTAINER_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if CONTAINER_DIR not in sys.path:
@@ -299,6 +301,251 @@ class AudioStreamerTests(unittest.TestCase):
                 sup.request_shutdown()
                 t.join(timeout=3.0)
             self.assertEqual(rc_box, [0])
+
+    def test_silence_hangover_stops_encoding_and_resumes_on_sound(self) -> None:
+        loud = b"\x01\x02" * 1920
+        quiet = b"\x00\x00" * 1920
+        script = [loud, loud] + [quiet] * 12 + [loud, loud]
+        done_feeding = threading.Event()
+        encoders: list[_FakeEncoder] = []
+
+        class _ScriptedCapture:
+            def __init__(self) -> None:
+                self._idx = 0
+                self._stop = threading.Event()
+
+            def read(self, _size: int) -> bytes:
+                if self._stop.is_set():
+                    return b""
+                if self._idx < len(script):
+                    chunk = script[self._idx]
+                    self._idx += 1
+                    time.sleep(0.005)
+                    return chunk
+                done_feeding.set()
+                self._stop.wait(timeout=2.0)
+                return b""
+
+            def close(self) -> None:
+                self._stop.set()
+
+        def _make_encoder() -> _FakeEncoder:
+            enc = _FakeEncoder()
+            encoders.append(enc)
+            return enc
+
+        streamer = audio_streamer.DesktopAudioStreamer(
+            host="127.0.0.1",
+            port=0,
+            silence_hangover_frames=3,
+            encoder_factory=_make_encoder,
+            capture_factory=_ScriptedCapture,
+        )
+        accept_thread = streamer.start_background()
+        try:
+            sock, ws_buf = _ws_connect(streamer.bound_port)
+            try:
+                sock.settimeout(3.0)
+                opcode, _cfg = _ws_read_frame(sock, ws_buf)
+                self.assertEqual(opcode, 0x01)
+
+                # Expect: 2 loud + 3 hangover + 1 silence marker + 2 resumed loud = 8 frames
+                received: list[tuple[int, bytes]] = []
+                for _ in range(8):
+                    op, payload = _ws_read_frame(sock, ws_buf)
+                    self.assertEqual(op, 0x02)
+                    _v, _ch, _c, flags, _seq, _ts, opus_bytes = (
+                        audio_streamer.unpack_audio_frame(payload)
+                    )
+                    received.append((flags, opus_bytes))
+
+                self.assertTrue(done_feeding.wait(timeout=2.0))
+                # Verify no extra frames were sent during sustained silence
+                sock.settimeout(0.15)
+                with self.assertRaises(TimeoutError):
+                    _ws_read_frame(sock, ws_buf)
+
+                self.assertEqual(len(received), 8)
+                # First 5 frames: 2 loud + 3 hangover (encoded, flags=0)
+                for idx in range(5):
+                    self.assertEqual(received[idx][0], 0)
+                    self.assertTrue(received[idx][1].startswith(b"opus-"))
+                # Frame 5 (6th): silence marker (FLAG_SILENCE, empty payload)
+                self.assertEqual(received[5][0], audio_streamer.FLAG_SILENCE)
+                self.assertEqual(received[5][1], b"")
+                # Frames 6..7: resumed sound (encoded, flags=0)
+                for idx in (6, 7):
+                    self.assertEqual(received[idx][0], 0)
+                    self.assertTrue(received[idx][1].startswith(b"opus-"))
+
+                # Encoder was called 7 times (2 loud + 3 hangover + 2 resumed), skipping 9 silent frames
+                self.assertEqual(len(encoders), 1)
+                self.assertEqual(encoders[0].encoded_frames, 7)
+            finally:
+                sock.close()
+        finally:
+            streamer.request_shutdown()
+            accept_thread.join(timeout=2.0)
+
+    def test_stalled_client_cannot_delay_healthy_client(self) -> None:
+        capture_started = threading.Event()
+        capture_closed = threading.Event()
+        unblock_stalled = threading.Event()
+        stalled_entered_send = threading.Event()
+
+        class _BlockingSocket:
+            def sendall(self, _data: bytes) -> None:
+                stalled_entered_send.set()
+                unblock_stalled.wait(timeout=2.0)
+                raise TimeoutError("stalled client send timeout")
+
+            def shutdown(self, _how: int) -> None:
+                unblock_stalled.set()
+
+            def close(self) -> None:
+                unblock_stalled.set()
+
+        class _FastCapture(_FakeCapture):
+            def read(self, size: int) -> bytes:
+                if self._stop.is_set():
+                    return b""
+                time.sleep(0.005)
+                if self._stop.is_set():
+                    return b""
+                return b"\x01\x02" * (size // 2)
+
+        streamer = audio_streamer.DesktopAudioStreamer(
+            host="127.0.0.1",
+            port=0,
+            client_queue_size=2,
+            client_max_consecutive_drops=3,
+            encoder_factory=_FakeEncoder,
+            capture_factory=lambda: _FastCapture(
+                frame_bytes=3840,
+                active_flag=capture_started,
+                closed_flag=capture_closed,
+            ),
+        )
+        accept_thread = streamer.start_background()
+        try:
+            # Attach a mock stalled client whose sendall blocks
+            stalled_client = audio_streamer._WsClient(
+                _BlockingSocket(),  # type: ignore[arg-type]
+                max_queue_size=2,
+                max_consecutive_drops=3,
+                on_close=streamer._remove_client,
+            )
+            stalled_client.start()
+            streamer._add_client(stalled_client)
+
+            # Connect a healthy WebSocket client
+            healthy_sock, healthy_buf = _ws_connect(streamer.bound_port)
+            try:
+                healthy_sock.settimeout(2.0)
+                op, _cfg = _ws_read_frame(healthy_sock, healthy_buf)
+                self.assertEqual(op, 0x01)
+                self.assertTrue(capture_started.wait(timeout=2.0))
+                self.assertTrue(stalled_entered_send.wait(timeout=2.0))
+
+                # Healthy client must keep receiving frames without being blocked by stalled_client
+                start_t = time.monotonic()
+                received_seqs: list[int] = []
+                for _ in range(10):
+                    bin_op, bin_payload = _ws_read_frame(healthy_sock, healthy_buf)
+                    self.assertEqual(bin_op, 0x02)
+                    _v, _ch, _c, _flags, seq, _ts, _opus = (
+                        audio_streamer.unpack_audio_frame(bin_payload)
+                    )
+                    received_seqs.append(seq)
+                elapsed = time.monotonic() - start_t
+
+                self.assertEqual(len(received_seqs), 10)
+                # 10 frames at ~5 ms each should complete well under the 0.5 s socket timeout
+                self.assertLess(elapsed, 0.35)
+                # Stalled client should have been closed and removed after exceeding drop budget
+                self.assertTrue(stalled_client.closed)
+                self.assertEqual(streamer.client_count, 1)
+            finally:
+                unblock_stalled.set()
+                healthy_sock.close()
+        finally:
+            unblock_stalled.set()
+            streamer.request_shutdown()
+            accept_thread.join(timeout=2.0)
+
+    def test_libopus_encoder_reuses_input_buffer(self) -> None:
+        class _FakeLib:
+            def __init__(self) -> None:
+                self.seen_in_ptrs: list[int] = []
+                self.seen_bytes: list[bytes] = []
+                self.opus_encoder_create = mock.Mock(return_value=0x1234)
+                self.opus_encoder_destroy = mock.Mock()
+                self.opus_encoder_ctl = mock.Mock(return_value=0)
+                self.opus_encode = mock.Mock(side_effect=self._encode)
+
+            def _encode(
+                self,
+                _state: int,
+                in_buf: ctypes.Array[ctypes.c_char],
+                frame_size: int,
+                out_buf: ctypes.Array[ctypes.c_ubyte],
+                _max_out: int,
+            ) -> int:
+                self.seen_in_ptrs.append(ctypes.addressof(in_buf))
+                self.seen_bytes.append(ctypes.string_at(in_buf, frame_size * 4))
+                out_buf[0] = 0xAA
+                out_buf[1] = 0xBB
+                return 2
+
+        fake_lib = _FakeLib()
+        with (
+            mock.patch.object(ctypes.util, "find_library", return_value="libopus.so.0"),
+            mock.patch.object(ctypes, "CDLL", return_value=fake_lib),
+            mock.patch.object(
+                ctypes,
+                "create_string_buffer",
+                wraps=ctypes.create_string_buffer,
+            ) as create_buf_spy,
+        ):
+            enc = audio_streamer.LibOpusEncoder(sample_rate=48000, channels=2)
+            try:
+                self.assertEqual(create_buf_spy.call_count, 1)
+                pcm_full = b"\x11\x22" * 1920
+                pcm_short = b"\x33\x44" * 10
+                out1 = enc.encode(pcm_full, 960)
+                out2 = enc.encode(pcm_short, 960)
+                self.assertEqual(out1, b"\xaa\xbb")
+                self.assertEqual(out2, b"\xaa\xbb")
+                # No new ctypes input buffer allocations during encode()
+                self.assertEqual(create_buf_spy.call_count, 1)
+                self.assertEqual(len(set(fake_lib.seen_in_ptrs)), 1)
+                # Short PCM was zero-padded in-place
+                self.assertEqual(
+                    fake_lib.seen_bytes[1],
+                    pcm_short + b"\x00" * (3840 - len(pcm_short)),
+                )
+            finally:
+                enc.close()
+
+    def test_pipewire_capture_stream_passes_latency_flag(self) -> None:
+        fake_proc = mock.Mock()
+        fake_proc.poll.return_value = 0
+        fake_proc.stdout = None
+        with mock.patch.object(
+            audio_streamer.subprocess, "Popen", return_value=fake_proc
+        ) as popen_mock:
+            stream = audio_streamer.PipeWireCaptureStream(
+                sink_name="hi0_virtual_sink",
+                sample_rate=48000,
+                channels=2,
+                latency_ms=20,
+            )
+            stream.close()
+        popen_mock.assert_called_once()
+        cmd = popen_mock.call_args.args[0]
+        self.assertIn("--latency", cmd)
+        latency_idx = cmd.index("--latency")
+        self.assertEqual(cmd[latency_idx + 1], "20ms")
 
 
 if __name__ == "__main__":

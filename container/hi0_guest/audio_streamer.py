@@ -25,6 +25,7 @@ import ctypes.util
 import hashlib
 import json
 import os
+import queue
 import selectors
 import shutil
 import signal
@@ -44,6 +45,9 @@ DEFAULT_SAMPLE_RATE = 48000
 DEFAULT_CHANNELS = 2
 DEFAULT_FRAME_DURATION_MS = 20
 DEFAULT_BITRATE_BPS = 96000
+DEFAULT_SILENCE_HANGOVER_FRAMES = 10
+DEFAULT_CLIENT_SEND_QUEUE_SIZE = 16
+DEFAULT_CLIENT_MAX_CONSECUTIVE_DROPS = 25
 
 FRAME_MAGIC = b"HI0A"
 FRAME_VERSION = 1
@@ -191,6 +195,10 @@ class LibOpusEncoder:
             raise RuntimeError(f"opus_encoder_create failed (err={err.value})")
         self._state: ctypes.c_void_p | None = state
         self._channels = channels
+        self._in_buf_size = (
+            ((sample_rate * DEFAULT_FRAME_DURATION_MS) // 1000) * channels * 2
+        )
+        self._in_buf = ctypes.create_string_buffer(self._in_buf_size)
         self._out_buf = (ctypes.c_ubyte * 4000)()
         with contextlib.suppress(Exception):
             self._lib.opus_encoder_ctl(
@@ -204,13 +212,24 @@ class LibOpusEncoder:
         if self._state is None:
             raise RuntimeError("Opus encoder is closed")
         expected = frame_size * self._channels * 2
-        if len(pcm) < expected:
-            pcm = pcm + b"\x00" * (expected - len(pcm))
-        pcm_buf = ctypes.create_string_buffer(pcm[:expected], expected)
+        if expected > self._in_buf_size:
+            self._in_buf = ctypes.create_string_buffer(expected)
+            self._in_buf_size = expected
+        pcm_len = len(pcm)
+        if pcm_len >= expected:
+            ctypes.memmove(self._in_buf, pcm, expected)
+        else:
+            if pcm_len > 0:
+                ctypes.memmove(self._in_buf, pcm, pcm_len)
+            ctypes.memset(
+                ctypes.addressof(self._in_buf) + pcm_len,
+                0,
+                expected - pcm_len,
+            )
         nbytes = int(
             self._lib.opus_encode(
                 self._state,
-                pcm_buf,
+                self._in_buf,
                 frame_size,
                 self._out_buf,
                 len(self._out_buf),
@@ -242,6 +261,7 @@ class PipeWireCaptureStream:
         sink_name: str = DEFAULT_SINK_NAME,
         sample_rate: int = DEFAULT_SAMPLE_RATE,
         channels: int = DEFAULT_CHANNELS,
+        latency_ms: int = DEFAULT_FRAME_DURATION_MS,
         pw_cat_bin: str = "pw-cat",
     ) -> None:
         cmd = [
@@ -254,12 +274,15 @@ class PipeWireCaptureStream:
             str(channels),
             "--format",
             "s16",
+            "--latency",
+            f"{latency_ms}ms",
             "-P",
             "{ stream.capture.sink=true }",
             "--target",
             sink_name,
             "-",
         ]
+        self.cmd = cmd
         self._proc = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
@@ -296,31 +319,82 @@ class PipeWireCaptureStream:
 
 
 class _WsClient:
-    """Tracks a single connected RFC 6455 WebSocket client."""
+    """Tracks a single connected RFC 6455 WebSocket client with a bounded send queue."""
 
-    def __init__(self, sock: socket.socket) -> None:
+    def __init__(
+        self,
+        sock: socket.socket,
+        *,
+        max_queue_size: int = DEFAULT_CLIENT_SEND_QUEUE_SIZE,
+        max_consecutive_drops: int = DEFAULT_CLIENT_MAX_CONSECUTIVE_DROPS,
+        on_close: Callable[[_WsClient], None] | None = None,
+    ) -> None:
         self.sock = sock
-        self.lock = threading.Lock()
+        self._close_lock = threading.Lock()
         self.closed = False
+        self._send_queue: queue.Queue[bytes | None] = queue.Queue(
+            maxsize=max(1, max_queue_size)
+        )
+        self._max_consecutive_drops = max(1, max_consecutive_drops)
+        self._consecutive_drops = 0
+        self._on_close = on_close
+        self._writer_thread: threading.Thread | None = None
 
-    def send_raw(self, frame: bytes) -> bool:
-        with self.lock:
-            if self.closed:
+    def start(self) -> None:
+        if self._writer_thread is not None or self.closed:
+            return
+        self._writer_thread = threading.Thread(
+            target=self._writer_loop,
+            name="hi0-audio-client-writer",
+            daemon=True,
+        )
+        self._writer_thread.start()
+
+    def enqueue(self, frame: bytes) -> bool:
+        """Non-blocking enqueue for the client writer thread.
+
+        Returns False if the client is already closed or has exceeded its
+        consecutive drop budget and been closed as stalled.
+        """
+        if self.closed:
+            return False
+        try:
+            self._send_queue.put_nowait(frame)
+            return True
+        except queue.Full:
+            self._consecutive_drops += 1
+            if self._consecutive_drops >= self._max_consecutive_drops:
+                self.close()
                 return False
-            try:
-                self.sock.sendall(frame)
-                return True
-            except OSError:
-                self.closed = True
-                return False
+            return True
+
+    def _writer_loop(self) -> None:
+        try:
+            while not self.closed:
+                try:
+                    frame = self._send_queue.get(timeout=0.25)
+                except queue.Empty:
+                    continue
+                if frame is None:
+                    break
+                try:
+                    self.sock.sendall(frame)
+                    self._consecutive_drops = 0
+                except OSError:
+                    break
+        finally:
+            self.close()
+            if self._on_close is not None:
+                with contextlib.suppress(Exception):
+                    self._on_close(self)
 
     def close(self) -> None:
-        with self.lock:
+        with self._close_lock:
             if self.closed:
                 return
             self.closed = True
-            with contextlib.suppress(OSError):
-                self.sock.sendall(build_ws_frame(b"", opcode=0x08))
+            with contextlib.suppress(queue.Full):
+                self._send_queue.put_nowait(None)
             with contextlib.suppress(OSError):
                 self.sock.shutdown(socket.SHUT_RDWR)
             with contextlib.suppress(OSError):
@@ -339,6 +413,9 @@ class DesktopAudioStreamer:
         sample_rate: int = DEFAULT_SAMPLE_RATE,
         channels: int = DEFAULT_CHANNELS,
         frame_duration_ms: int = DEFAULT_FRAME_DURATION_MS,
+        silence_hangover_frames: int = DEFAULT_SILENCE_HANGOVER_FRAMES,
+        client_queue_size: int = DEFAULT_CLIENT_SEND_QUEUE_SIZE,
+        client_max_consecutive_drops: int = DEFAULT_CLIENT_MAX_CONSECUTIVE_DROPS,
         encoder_factory: Callable[[], OpusEncoderProtocol] | None = None,
         capture_factory: Callable[[], CaptureStreamProtocol] | None = None,
     ) -> None:
@@ -348,6 +425,9 @@ class DesktopAudioStreamer:
         self.sample_rate = sample_rate
         self.channels = channels
         self.frame_duration_ms = frame_duration_ms
+        self.silence_hangover_frames = max(0, silence_hangover_frames)
+        self._client_queue_size = max(1, client_queue_size)
+        self._client_max_consecutive_drops = max(1, client_max_consecutive_drops)
         self.frame_samples = (sample_rate * frame_duration_ms) // 1000
         self.frame_bytes = self.frame_samples * channels * 2
         self._encoder_factory = encoder_factory or (
@@ -358,12 +438,14 @@ class DesktopAudioStreamer:
                 sink_name=sink_name,
                 sample_rate=sample_rate,
                 channels=channels,
+                latency_ms=frame_duration_ms,
             )
         )
 
         self._stop_event = threading.Event()
         self._clients_lock = threading.Lock()
         self._clients: set[_WsClient] = set()
+        self._clients_snapshot: tuple[_WsClient, ...] = ()
         self._has_clients_event = threading.Event()
         self._capture_active = threading.Event()
         self._server_sock: socket.socket | None = None
@@ -419,26 +501,28 @@ class DesktopAudioStreamer:
     def _add_client(self, client: _WsClient) -> None:
         with self._clients_lock:
             self._clients.add(client)
+            self._clients_snapshot = tuple(self._clients)
             self._has_clients_event.set()
 
     def _remove_client(self, client: _WsClient) -> None:
         should_stop_capture = False
         with self._clients_lock:
-            self._clients.discard(client)
-            if not self._clients:
-                self._has_clients_event.clear()
-                should_stop_capture = True
+            if client in self._clients:
+                self._clients.discard(client)
+                self._clients_snapshot = tuple(self._clients)
+                if not self._clients:
+                    self._has_clients_event.clear()
+                    should_stop_capture = True
         client.close()
         if should_stop_capture:
             self._close_active_capture()
 
     def _broadcast_binary(self, payload: bytes) -> None:
         frame = build_ws_frame(payload, opcode=0x02)
-        with self._clients_lock:
-            targets = list(self._clients)
+        targets = self._clients_snapshot
         dead: list[_WsClient] = []
         for client in targets:
-            if not client.send_raw(frame):
+            if not client.enqueue(frame):
                 dead.append(client)
         for client in dead:
             self._remove_client(client)
@@ -486,10 +570,16 @@ class DesktopAudioStreamer:
             return
 
         sock.settimeout(0.5)
-        client = _WsClient(sock)
-        if not client.send_raw(self._config_message()):
+        client = _WsClient(
+            sock,
+            max_queue_size=self._client_queue_size,
+            max_consecutive_drops=self._client_max_consecutive_drops,
+            on_close=self._remove_client,
+        )
+        if not client.enqueue(self._config_message()):
             client.close()
             return
+        client.start()
         self._add_client(client)
 
         try:
@@ -536,7 +626,7 @@ class DesktopAudioStreamer:
                 if opcode == 0x08:  # Close
                     break
                 if opcode == 0x09:  # Ping -> Pong
-                    client.send_raw(build_ws_frame(bytes(body), opcode=0x0A))
+                    client.enqueue(build_ws_frame(bytes(body), opcode=0x0A))
         finally:
             self._remove_client(client)
 
@@ -557,13 +647,39 @@ class DesktopAudioStreamer:
                     self._active_capture = capture
                 self._capture_active.set()
 
+                silent_frames = 0
+                dtx_suppressed = False
                 while not self._stop_event.is_set() and self.client_count > 0:
                     pcm = capture.read(self.frame_bytes)
                     if not pcm:
                         break
                     if len(pcm) < self.frame_bytes:
                         pcm = pcm + b"\x00" * (self.frame_bytes - len(pcm))
-                    flags = FLAG_SILENCE if is_pcm_silence(pcm) else 0
+                    if is_pcm_silence(pcm):
+                        silent_frames += 1
+                        if dtx_suppressed:
+                            continue
+                        if silent_frames > self.silence_hangover_frames:
+                            self._seq = (self._seq + 1) & 0xFFFFFFFF
+                            ts_ms = (
+                                int((time.monotonic() - start_monotonic) * 1000)
+                                & 0xFFFFFFFF
+                            )
+                            marker = pack_audio_frame(
+                                b"",
+                                seq=self._seq,
+                                timestamp_ms=ts_ms,
+                                channel=CHANNEL_DESKTOP,
+                                codec=CODEC_OPUS,
+                                flags=FLAG_SILENCE,
+                            )
+                            self._broadcast_binary(marker)
+                            dtx_suppressed = True
+                            continue
+                    else:
+                        silent_frames = 0
+                        dtx_suppressed = False
+
                     encoded = encoder.encode(pcm, self.frame_samples)
                     if not encoded:
                         continue
@@ -577,7 +693,7 @@ class DesktopAudioStreamer:
                         timestamp_ms=ts_ms,
                         channel=CHANNEL_DESKTOP,
                         codec=CODEC_OPUS,
-                        flags=flags,
+                        flags=0,
                     )
                     self._broadcast_binary(packet)
             except (
@@ -651,6 +767,7 @@ class DesktopAudioStreamer:
             with self._clients_lock:
                 remaining = list(self._clients)
                 self._clients.clear()
+                self._clients_snapshot = ()
                 self._has_clients_event.clear()
             for client in remaining:
                 client.close()

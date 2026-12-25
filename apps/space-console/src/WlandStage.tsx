@@ -68,6 +68,7 @@ import {
 } from './components/host-browser-helpers';
 import {
   DesktopAudioPlayer,
+  shouldRunDesktopAudioStream,
   type DesktopAudioState,
 } from './lib/desktop-audio-player';
 import { lazyWithReload } from './lib/lazy-with-reload';
@@ -1096,15 +1097,37 @@ export const WlandStage = memo(function WlandStage({
     };
   }, []);
 
+  const [documentVisibilityState, setDocumentVisibilityState] = useState<DocumentVisibilityState>(() =>
+    typeof document === 'undefined' ? 'visible' : document.visibilityState,
+  );
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const syncVisibility = () => {
+      setDocumentVisibilityState(document.visibilityState);
+    };
+    syncVisibility();
+    document.addEventListener('visibilitychange', syncVisibility);
+    return () => {
+      document.removeEventListener('visibilitychange', syncVisibility);
+    };
+  }, []);
+
   useEffect(() => {
     const player = desktopAudioRef.current;
     if (!player) return;
-    if (waylandReady) {
+    const shouldStream = shouldRunDesktopAudioStream({
+      waylandReady,
+      unlocked: desktopAudioState.unlocked,
+      muted: desktopAudioState.muted,
+      visibilityState: documentVisibilityState,
+    });
+    if (shouldStream) {
       player.start();
     } else {
       player.stop();
     }
-  }, [waylandReady]);
+  }, [waylandReady, desktopAudioState.unlocked, desktopAudioState.muted, documentVisibilityState]);
 
   useEffect(() => {
     desktopAudioRef.current?.setDucked(Boolean(spiritOrbVoiceActive));
