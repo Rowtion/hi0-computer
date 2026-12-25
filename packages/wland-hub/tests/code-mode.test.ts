@@ -14,7 +14,8 @@ import { DeclaredOutputsStore } from '../src/declared-outputs.js';
 import { convertMcpToolResponseToFxResult } from '../src/managed-agent-host.js';
 import { createMcpActionRunner } from '../src/mcp-action-runner.js';
 import { createMcpRuntime } from '../src/mcp-runtime.js';
-import { createHubServer } from '../src/server.js';
+import { RuntimeBootstrapManager, type RuntimeBootstrapDriver } from '../src/runtime-bootstrap.js';
+import { createHubServer, type VmController } from '../src/server.js';
 import { ShadowCompositor } from '../src/shadow-compositor.js';
 import { ShellRunRegistry } from '../src/shell-stream.js';
 import { spillJsonPayloadToWorkspace, type ToolResultSpillDescriptor } from '../src/tool-result-spill.js';
@@ -2655,6 +2656,339 @@ return { argv1: process.argv[1] };
     }
   } finally {
     dispatcher.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+function makeTestVmController(opts: {
+  localMode?: boolean;
+  isPaused?: () => boolean;
+  onBuildSpawnSpec: () => void;
+}): VmController {
+  return {
+    localMode: opts.localMode ?? false,
+    isPaused: opts.isPaused,
+    async status() {
+      return {
+        runtime: 'docker',
+        vmName: 'hi0-test',
+        image: 'hi0-runtime:v1',
+        guestArch: 'arm64',
+        vmRunning: false,
+        waylandReady: false,
+        firewallActive: false,
+        blockedCidrs: [],
+        workspaceDir: '/workspace',
+        apps: [],
+      };
+    },
+    async ensureRunning() {
+      return {
+        runtime: 'docker',
+        vmName: 'hi0-test',
+        image: 'hi0-runtime:v1',
+        guestArch: 'arm64',
+        vmRunning: true,
+        waylandReady: true,
+        firewallActive: false,
+        blockedCidrs: [],
+        workspaceDir: '/workspace',
+        apps: [],
+      };
+    },
+    async restart() {
+      return this.ensureRunning();
+    },
+    async reset() {
+      return this.ensureRunning();
+    },
+    async launchApp() {
+      return { ok: true };
+    },
+    async execShell() {
+      return { ok: true, exitCode: 0, stdout: '', stderr: '', cwd: '/workspace', user: 'guiuser' };
+    },
+    buildCodeModeSpawnSpec(runnerPyCode: string, cwd: string) {
+      opts.onBuildSpawnSpec();
+      return localPythonSpawnSpec(runnerPyCode, cwd);
+    },
+  };
+}
+
+function makeTestBootstrapManager(
+  cacheDir: string,
+  opts?: { failEnsureRunning?: () => boolean; isPaused?: () => boolean },
+): RuntimeBootstrapManager {
+  const driver: RuntimeBootstrapDriver = {
+    image: 'hi0-runtime:v1',
+    isPaused: opts?.isPaused,
+    async checkContainerCli() {
+      return true;
+    },
+    async ensureSystemStarted() {},
+    async hasImage() {
+      return true;
+    },
+    async loadImageArchive() {},
+    async ensureRunning() {
+      if (opts?.failEnsureRunning?.()) {
+        return { vmRunning: false, waylandReady: false };
+      }
+      return { vmRunning: true, waylandReady: true };
+    },
+  };
+  return new RuntimeBootstrapManager({ driver, cacheDir });
+}
+
+test('createHubServer defers Code Mode warmup on cold start until bootstrap becomes ready', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-gate-cold-'));
+  let spawnSpecCalls = 0;
+  const bootstrap = makeTestBootstrapManager(join(tmp, 'cache'));
+  const vm = makeTestVmController({
+    localMode: false,
+    onBuildSpawnSpec: () => {
+      spawnSpecCalls += 1;
+    },
+  });
+
+  const hub = await createHubServer({
+    port: 0,
+    workspaceDir: tmp,
+    hostBrowser: null,
+    vm,
+    initialVmRunning: false,
+    bootstrap,
+  });
+
+  try {
+    assert.equal(spawnSpecCalls, 0, 'Cold start must not call buildCodeModeSpawnSpec before guest is ready');
+
+    const snap = await bootstrap.start();
+    assert.equal(snap.phase, 'ready');
+    assert.equal(spawnSpecCalls, 1, 'Bootstrap transition to ready must trigger Code Mode warmup once');
+  } finally {
+    await hub.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('createHubServer warms Code Mode after POST /api/system/bootstrap/start completes', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-gate-api-'));
+  let spawnSpecCalls = 0;
+  const bootstrap = makeTestBootstrapManager(join(tmp, 'cache'));
+  const vm = makeTestVmController({
+    localMode: false,
+    onBuildSpawnSpec: () => {
+      spawnSpecCalls += 1;
+    },
+  });
+
+  const hub = await createHubServer({
+    port: 0,
+    workspaceDir: tmp,
+    hostBrowser: null,
+    vm,
+    initialVmRunning: false,
+    bootstrap,
+  });
+
+  try {
+    assert.equal(spawnSpecCalls, 0);
+    const res = await fetch(`${hub.url}/api/system/bootstrap/start`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Hi0-Session-Token': hub.sessionToken,
+      },
+      body: JSON.stringify({}),
+    });
+    assert.equal(res.status, 200);
+
+    for (let i = 0; i < 40 && bootstrap.getSnapshot().phase !== 'ready'; i += 1) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(bootstrap.getSnapshot().phase, 'ready');
+    assert.equal(spawnSpecCalls, 1, 'POST /api/system/bootstrap/start reaching ready must warm Code Mode once');
+  } finally {
+    await hub.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('createHubServer suppresses Code Mode warmup for paused VMs and warms for unpaused reconcileVmStatus', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-gate-paused-'));
+  let spawnSpecCalls = 0;
+  const bootstrap = makeTestBootstrapManager(join(tmp, 'cache'), {
+    failEnsureRunning: () => true,
+  });
+  // Put bootstrap into VM_START_FAILED error state before Hub starts
+  const errSnap = await bootstrap.start();
+  assert.equal(errSnap.phase, 'error');
+  assert.equal(errSnap.errorCode, 'VM_START_FAILED');
+
+  const vm = makeTestVmController({
+    localMode: false,
+    onBuildSpawnSpec: () => {
+      spawnSpecCalls += 1;
+    },
+  });
+
+  const hub = await createHubServer({
+    port: 0,
+    workspaceDir: tmp,
+    hostBrowser: null,
+    vm,
+    initialVmRunning: false,
+    bootstrap,
+  });
+
+  try {
+    assert.equal(spawnSpecCalls, 0);
+
+    // Paused VM reconciled as ready must NOT trigger warmup
+    bootstrap.reconcileVmStatus({ vmRunning: false, waylandReady: false, lifecycleState: 'paused' });
+    assert.equal(bootstrap.getSnapshot().phase, 'ready');
+    assert.equal(bootstrap.getSnapshot().vmPaused, true);
+    assert.equal(spawnSpecCalls, 0, 'Paused VM reconciled to ready must not spawn Code Mode');
+
+    // Direct resume from ready+vmPaused=true to ready+vmPaused=false -> MUST trigger warmup once
+    bootstrap.reconcileVmStatus({ vmRunning: true, waylandReady: true, lifecycleState: 'running' });
+    assert.equal(bootstrap.getSnapshot().phase, 'ready');
+    assert.equal(bootstrap.getSnapshot().vmPaused, false);
+    assert.equal(spawnSpecCalls, 1, 'Unpaused VM reconciled directly from paused ready must warm Code Mode once');
+
+    // Subsequent running reconciliations must NOT duplicate warmup
+    bootstrap.reconcileVmStatus({ vmRunning: true, waylandReady: true, lifecycleState: 'running' });
+    assert.equal(spawnSpecCalls, 1);
+  } finally {
+    await hub.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('createHubServer warms Code Mode immediately for initialVmRunning, localMode, ready bootstrap, and test spawnSpec without vm', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-gate-warm-'));
+  try {
+    // 1. initialVmRunning: true
+    let calls1 = 0;
+    const hub1 = await createHubServer({
+      port: 0,
+      workspaceDir: tmp,
+      hostBrowser: null,
+      vm: makeTestVmController({ localMode: false, onBuildSpawnSpec: () => { calls1 += 1; } }),
+      initialVmRunning: true,
+      bootstrap: makeTestBootstrapManager(join(tmp, 'c1')),
+    });
+    try {
+      assert.equal(calls1, 1, 'initialVmRunning=true should warm Code Mode immediately');
+    } finally {
+      await hub1.close();
+    }
+
+    // 2. localMode: true
+    let calls2 = 0;
+    const hub2 = await createHubServer({
+      port: 0,
+      workspaceDir: tmp,
+      hostBrowser: null,
+      vm: makeTestVmController({ localMode: true, onBuildSpawnSpec: () => { calls2 += 1; } }),
+      initialVmRunning: false,
+    });
+    try {
+      assert.equal(calls2, 1, 'localMode=true should warm Code Mode immediately');
+    } finally {
+      await hub2.close();
+    }
+
+    // 3. Test codeModeSpawnSpec without options.vm
+    let calls3 = 0;
+    const hub3 = await createHubServer({
+      port: 0,
+      workspaceDir: tmp,
+      hostBrowser: null,
+      codeModeSpawnSpec: (runnerPyCode, cwd) => {
+        calls3 += 1;
+        return localPythonSpawnSpec(runnerPyCode, cwd);
+      },
+    });
+    try {
+      assert.equal(calls3, 1, 'codeModeSpawnSpec without options.vm should warm Code Mode immediately');
+    } finally {
+      await hub3.close();
+    }
+
+    // 4. Already-ready unpaused bootstrap
+    let calls4 = 0;
+    const readyBootstrap = makeTestBootstrapManager(join(tmp, 'c4'));
+    await readyBootstrap.start();
+    const hub4 = await createHubServer({
+      port: 0,
+      workspaceDir: tmp,
+      hostBrowser: null,
+      vm: makeTestVmController({ localMode: false, onBuildSpawnSpec: () => { calls4 += 1; } }),
+      initialVmRunning: false,
+      bootstrap: readyBootstrap,
+    });
+    try {
+      assert.equal(calls4, 1, 'Already-ready unpaused bootstrap should warm Code Mode immediately');
+    } finally {
+      await hub4.close();
+    }
+
+    // 5. Already-ready but paused VM must NOT warm immediately
+    let calls5 = 0;
+    const pausedBootstrap = makeTestBootstrapManager(join(tmp, 'c5'), { isPaused: () => true });
+    await pausedBootstrap.start();
+    const hub5 = await createHubServer({
+      port: 0,
+      workspaceDir: tmp,
+      hostBrowser: null,
+      vm: makeTestVmController({
+        localMode: false,
+        isPaused: () => true,
+        onBuildSpawnSpec: () => { calls5 += 1; },
+      }),
+      initialVmRunning: false,
+      bootstrap: pausedBootstrap,
+    });
+    try {
+      assert.equal(calls5, 0, 'Paused VM must not warm Code Mode immediately');
+    } finally {
+      await hub5.close();
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('hub.close() unsubscribes bootstrap listener so later readiness events do not trigger warmup', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-gate-close-'));
+  let spawnSpecCalls = 0;
+  const bootstrap = makeTestBootstrapManager(join(tmp, 'cache'));
+  const vm = makeTestVmController({
+    localMode: false,
+    onBuildSpawnSpec: () => {
+      spawnSpecCalls += 1;
+    },
+  });
+
+  const hub = await createHubServer({
+    port: 0,
+    workspaceDir: tmp,
+    hostBrowser: null,
+    vm,
+    initialVmRunning: false,
+    bootstrap,
+  });
+
+  try {
+    assert.equal(spawnSpecCalls, 0);
+    await hub.close();
+
+    const snap = await bootstrap.start();
+    assert.equal(snap.phase, 'ready');
+    assert.equal(spawnSpecCalls, 0, 'Closed Hub must not warm Code Mode on subsequent bootstrap events');
+  } finally {
     rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
