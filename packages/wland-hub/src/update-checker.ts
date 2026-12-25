@@ -1,4 +1,5 @@
 import { createRequire } from 'node:module';
+import { proxyFetch } from './proxy-fetch.js';
 import { verifyReleaseManifestSignature } from './update-signature.js';
 
 const require = createRequire(import.meta.url);
@@ -185,7 +186,15 @@ export function selectReleaseDownloadAsset(
       valid.find((a) => /\.dmg$/i.test(a.name))
     );
   }
-  return valid.find((a) => /\.(appimage|deb|tar\.gz)$/i.test(a.name));
+  const isArm64 = arch === 'arm64';
+  const archRe = isArm64 ? /(arm64|aarch64)/i : /(x64|amd64|x86_64)/i;
+  return (
+    valid.find((a) => archRe.test(a.name) && /\.appimage$/i.test(a.name)) ??
+    valid.find((a) => archRe.test(a.name) && /\.tar\.gz$/i.test(a.name)) ??
+    valid.find((a) => /\.appimage$/i.test(a.name)) ??
+    valid.find((a) => /\.tar\.gz$/i.test(a.name)) ??
+    valid.find((a) => /\.(appimage|deb|tar\.gz)$/i.test(a.name))
+  );
 }
 
 function parseManifestUpdateResult(
@@ -303,8 +312,25 @@ export async function checkForHi0Update(options: {
     return cachedResult;
   }
 
-  const fetchFn = options.fetchImpl ?? fetch;
-  const manifestUrl = options.manifestUrl ?? (options.apiUrl ? null : DEFAULT_UPDATE_MANIFEST_URL);
+  const fetchFn = options.fetchImpl ?? proxyFetch;
+  const configuredMirrorManifestUrl = (() => {
+    const rawMirror = process.env.HI0_UPDATE_MIRROR_URL?.trim();
+    if (!rawMirror) return null;
+    try {
+      const parsed = new URL(rawMirror);
+      if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return null;
+      const basePath = parsed.pathname.replace(/\/+$/, '');
+      parsed.pathname = `${basePath}/releases/latest.json`;
+      parsed.search = '';
+      parsed.hash = '';
+      return parsed.toString();
+    } catch {
+      return null;
+    }
+  })();
+  const manifestUrl =
+    options.manifestUrl ??
+    (options.apiUrl ? null : (configuredMirrorManifestUrl ?? DEFAULT_UPDATE_MANIFEST_URL));
   const apiUrl = options.apiUrl ?? DEFAULT_RELEASES_API_URL;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 6000);

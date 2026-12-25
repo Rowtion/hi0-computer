@@ -1,0 +1,523 @@
+import http from 'node:http';
+import https from 'node:https';
+import net from 'node:net';
+import { Readable } from 'node:stream';
+import tls from 'node:tls';
+
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const MAX_FOLLOW_REDIRECTS = 20;
+
+function normalizeHostname(raw: string): string {
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
+
+/**
+ * Returns true if `hostname` (and optional `port`) matches a `NO_PROXY` / `no_proxy` rule list.
+ * Supports `*`, exact hostnames, leading-dot suffixes (`.example.com`), domain suffixes
+ * (`example.com` matching `sub.example.com`), and optional `:port` qualifiers.
+ */
+export function isNoProxyMatch(
+  hostname: string,
+  port: string,
+  noProxyRaw?: string | null,
+): boolean {
+  if (!noProxyRaw || !noProxyRaw.trim()) return false;
+  const targetHost = normalizeHostname(hostname);
+  if (!targetHost) return false;
+
+  for (const rawEntry of noProxyRaw.split(',')) {
+    const entry = rawEntry.trim();
+    if (!entry) continue;
+    if (entry === '*') return true;
+
+    let ruleHost = entry;
+    let rulePort: string | null = null;
+
+    if (entry.startsWith('[')) {
+      const closeIdx = entry.indexOf(']');
+      if (closeIdx > 0) {
+        ruleHost = entry.slice(1, closeIdx);
+        const rest = entry.slice(closeIdx + 1);
+        if (rest.startsWith(':') && rest.length > 1) {
+          rulePort = rest.slice(1);
+        }
+      }
+    } else {
+      const colonIdx = entry.lastIndexOf(':');
+      if (colonIdx > 0 && entry.indexOf(':') === colonIdx) {
+        const candidatePort = entry.slice(colonIdx + 1);
+        if (/^\d+$/.test(candidatePort)) {
+          ruleHost = entry.slice(0, colonIdx);
+          rulePort = candidatePort;
+        }
+      }
+    }
+
+    if (rulePort && port && rulePort !== port) {
+      continue;
+    }
+
+    const normalizedRule = normalizeHostname(ruleHost);
+    if (!normalizedRule) continue;
+
+    if (normalizedRule.startsWith('.')) {
+      const suffix = normalizedRule.slice(1);
+      if (targetHost === suffix || targetHost.endsWith(normalizedRule)) {
+        return true;
+      }
+    } else if (targetHost === normalizedRule || targetHost.endsWith(`.${normalizedRule}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Resolves the effective proxy URL for `targetUrl` from `HTTP_PROXY`, `HTTPS_PROXY`,
+ * and `NO_PROXY` (supporting both uppercase and lowercase variants).
+ * Returns `null` when no proxy is configured or when the target host is excluded by `NO_PROXY`.
+ */
+export function resolveProxyUrlForTarget(
+  targetUrl: string | URL,
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
+  let parsed: URL;
+  try {
+    parsed = targetUrl instanceof URL ? targetUrl : new URL(targetUrl);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return null;
+  }
+
+  const effectivePort = parsed.port || (parsed.protocol === 'https:' ? '443' : '80');
+  const noProxyRaw = env.NO_PROXY ?? env.no_proxy ?? '';
+  if (isNoProxyMatch(parsed.hostname, effectivePort, noProxyRaw)) {
+    return null;
+  }
+
+  const rawProxy =
+    parsed.protocol === 'https:'
+      ? (env.HTTPS_PROXY ?? env.https_proxy ?? '')
+      : (env.HTTP_PROXY ?? env.http_proxy ?? '');
+  const trimmedProxy = rawProxy.trim();
+  if (!trimmedProxy) return null;
+
+  let proxyParsed: URL;
+  try {
+    proxyParsed = new URL(trimmedProxy);
+  } catch {
+    return null;
+  }
+  if (proxyParsed.protocol !== 'http:' && proxyParsed.protocol !== 'https:') {
+    return null;
+  }
+  return proxyParsed.toString();
+}
+
+function buildProxyAuthHeader(proxyUrl: URL): string | null {
+  if (!proxyUrl.username && !proxyUrl.password) return null;
+  const user = decodeURIComponent(proxyUrl.username);
+  const pass = decodeURIComponent(proxyUrl.password);
+  return `Basic ${Buffer.from(`${user}:${pass}`, 'utf8').toString('base64')}`;
+}
+
+function collectRequestHeaders(
+  input: string | URL | Request,
+  init?: RequestInit,
+): Record<string, string> {
+  const merged = new Headers();
+  if (typeof Request !== 'undefined' && input instanceof Request) {
+    input.headers.forEach((value, key) => {
+      merged.set(key, value);
+    });
+  }
+  if (init?.headers) {
+    const initHeaders = new Headers(init.headers);
+    initHeaders.forEach((value, key) => {
+      merged.set(key, value);
+    });
+  }
+  const out: Record<string, string> = {};
+  merged.forEach((value, key) => {
+    out[key] = value;
+  });
+  return out;
+}
+
+function incomingHeadersToWebHeaders(rawHeaders: http.IncomingHttpHeaders): Headers {
+  const headers = new Headers();
+  for (const [key, value] of Object.entries(rawHeaders)) {
+    if (value === undefined) continue;
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        headers.append(key, item);
+      }
+    } else {
+      headers.set(key, value);
+    }
+  }
+  return headers;
+}
+
+function incomingMessageToResponse(
+  res: http.IncomingMessage,
+  method: string,
+): Response {
+  const status = res.statusCode ?? 200;
+  const headers = incomingHeadersToWebHeaders(res.headers);
+  const hasNoBody =
+    method.toUpperCase() === 'HEAD' || status === 204 || status === 205 || status === 304;
+  if (hasNoBody) {
+    res.resume();
+    return new Response(null, {
+      status,
+      statusText: res.statusMessage ?? '',
+      headers,
+    });
+  }
+  const body = Readable.toWeb(res) as unknown as ReadableStream<Uint8Array>;
+  return new Response(body, {
+    status,
+    statusText: res.statusMessage ?? '',
+    headers,
+  });
+}
+
+async function resolveBodyBuffer(
+  input: string | URL | Request,
+  init?: RequestInit,
+): Promise<Buffer | null> {
+  const body = init?.body ?? (typeof Request !== 'undefined' && input instanceof Request ? input.body : null);
+  if (body == null) return null;
+  if (typeof body === 'string') return Buffer.from(body, 'utf8');
+  if (body instanceof Uint8Array) return Buffer.from(body.buffer, body.byteOffset, body.byteLength);
+  if (body instanceof ArrayBuffer) return Buffer.from(body);
+  if (ArrayBuffer.isView(body)) {
+    return Buffer.from(body.buffer, body.byteOffset, body.byteLength);
+  }
+  const res = new Response(body as ConstructorParameters<typeof Response>[0]);
+  const ab = await res.arrayBuffer();
+  return Buffer.from(ab);
+}
+
+function createAbortError(signal?: AbortSignal | null): Error {
+  if (signal?.reason instanceof Error) return signal.reason;
+  const err = new Error(
+    typeof signal?.reason === 'string' && signal.reason ? signal.reason : 'The operation was aborted',
+  );
+  err.name = 'AbortError';
+  return err;
+}
+
+async function sendSingleProxiedRequest(params: {
+  targetUrl: URL;
+  proxyUrl: URL;
+  method: string;
+  headers: Record<string, string>;
+  body: Buffer | null;
+  signal?: AbortSignal | null;
+  tlsOptions?: tls.ConnectionOptions;
+}): Promise<Response> {
+  const { targetUrl, proxyUrl, method, headers, body, signal, tlsOptions } = params;
+  if (signal?.aborted) {
+    throw createAbortError(signal);
+  }
+
+  const proxyAuth = buildProxyAuthHeader(proxyUrl);
+  const proxyPort = proxyUrl.port
+    ? Number(proxyUrl.port)
+    : proxyUrl.protocol === 'https:'
+      ? 443
+      : 80;
+
+  // Direct HTTP proxy forwarding (RFC 7230 §5.3.2) for http:// targets
+  if (targetUrl.protocol === 'http:') {
+    return await new Promise<Response>((resolvePromise, rejectPromise) => {
+      const reqHeaders: Record<string, string> = {
+        ...headers,
+        host: targetUrl.host,
+      };
+      if (proxyAuth) {
+        reqHeaders['proxy-authorization'] = proxyAuth;
+      }
+      if (body && !('content-length' in reqHeaders)) {
+        reqHeaders['content-length'] = String(body.byteLength);
+      }
+
+      const transport = proxyUrl.protocol === 'https:' ? https : http;
+      const req = transport.request(
+        {
+          agent: false,
+          host: proxyUrl.hostname,
+          port: proxyPort,
+          method,
+          path: targetUrl.toString(),
+          headers: reqHeaders,
+          ...(proxyUrl.protocol === 'https:' ? tlsOptions : undefined),
+        },
+        (res) => {
+          cleanup();
+          resolvePromise(incomingMessageToResponse(res, method));
+        },
+      );
+
+      const onAbort = () => {
+        const err = createAbortError(signal);
+        req.destroy(err);
+        cleanup();
+        rejectPromise(err);
+      };
+      const cleanup = () => {
+        signal?.removeEventListener('abort', onAbort);
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+
+      req.on('error', (err) => {
+        cleanup();
+        rejectPromise(
+          new Error(
+            `Proxy request via ${proxyUrl.hostname}:${proxyPort} failed: ${err.message}. Check HTTP_PROXY / NO_PROXY settings.`,
+          ),
+        );
+      });
+
+      if (body) {
+        req.write(body);
+      }
+      req.end();
+    });
+  }
+
+  // HTTPS target: establish HTTP CONNECT tunnel through proxy, then TLS handshake
+  const targetPort = targetUrl.port ? Number(targetUrl.port) : 443;
+  const connectAuthority = `${targetUrl.hostname}:${targetPort}`;
+
+  const tunneledSocket = await new Promise<import('node:net').Socket>((resolveSocket, rejectSocket) => {
+    const connectHeaders: Record<string, string> = {
+      Host: connectAuthority,
+    };
+    if (proxyAuth) {
+      connectHeaders['Proxy-Authorization'] = proxyAuth;
+    }
+
+    const transport = proxyUrl.protocol === 'https:' ? https : http;
+    const connectReq = transport.request({
+      agent: false,
+      host: proxyUrl.hostname,
+      port: proxyPort,
+      method: 'CONNECT',
+      path: connectAuthority,
+      headers: connectHeaders,
+      ...(proxyUrl.protocol === 'https:' ? tlsOptions : undefined),
+    });
+
+    const onAbort = () => {
+      const err = createAbortError(signal);
+      connectReq.destroy(err);
+      cleanup();
+      rejectSocket(err);
+    };
+    const cleanup = () => {
+      signal?.removeEventListener('abort', onAbort);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    connectReq.on('connect', (connectRes, socket) => {
+      cleanup();
+      if (connectRes.statusCode !== 200) {
+        socket.destroy();
+        const hint =
+          connectRes.statusCode === 407
+            ? 'Proxy authentication required — check HTTPS_PROXY credentials.'
+            : 'Check HTTPS_PROXY and NO_PROXY settings.';
+        rejectSocket(
+          new Error(
+            `Proxy CONNECT to ${connectAuthority} via ${proxyUrl.hostname}:${proxyPort} failed (HTTP ${connectRes.statusCode ?? 0}). ${hint}`,
+          ),
+        );
+        return;
+      }
+      resolveSocket(socket);
+    });
+
+    connectReq.on('error', (err) => {
+      cleanup();
+      rejectSocket(
+        new Error(
+          `Proxy CONNECT via ${proxyUrl.hostname}:${proxyPort} failed: ${err.message}. Check HTTPS_PROXY / NO_PROXY settings.`,
+        ),
+      );
+    });
+
+    connectReq.end();
+  });
+
+  if (signal?.aborted) {
+    tunneledSocket.destroy();
+    throw createAbortError(signal);
+  }
+
+  return await new Promise<Response>((resolvePromise, rejectPromise) => {
+    const reqHeaders: Record<string, string> = {
+      ...headers,
+      host: targetUrl.host,
+      connection: 'close',
+    };
+    if (body && !('content-length' in reqHeaders)) {
+      reqHeaders['content-length'] = String(body.byteLength);
+    }
+
+    let createdTlsSocket: tls.TLSSocket | null = null;
+    const tunnelAgent = new http.Agent({ keepAlive: false });
+    tunnelAgent.createConnection = () => {
+      createdTlsSocket = tls.connect({
+        socket: tunneledSocket,
+        host: targetUrl.hostname,
+        ...(net.isIP(targetUrl.hostname) === 0 ? { servername: targetUrl.hostname } : undefined),
+        ...tlsOptions,
+      });
+      return createdTlsSocket;
+    };
+
+    const req = http.request(
+      {
+        agent: tunnelAgent,
+        host: targetUrl.hostname,
+        port: targetPort,
+        method,
+        path: `${targetUrl.pathname}${targetUrl.search}`,
+        headers: reqHeaders,
+      },
+      (res) => {
+        cleanup();
+        resolvePromise(incomingMessageToResponse(res, method));
+      },
+    );
+
+    const onAbort = () => {
+      const err = createAbortError(signal);
+      req.destroy(err);
+      createdTlsSocket?.destroy(err);
+      tunneledSocket.destroy(err);
+      cleanup();
+      rejectPromise(err);
+    };
+    const cleanup = () => {
+      signal?.removeEventListener('abort', onAbort);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    req.on('error', (err) => {
+      cleanup();
+      createdTlsSocket?.destroy();
+      tunneledSocket.destroy();
+      rejectPromise(err);
+    });
+
+    if (body) {
+      req.write(body);
+    }
+    req.end();
+  });
+}
+
+export interface CreateProxyAwareFetchOptions {
+  env?: NodeJS.ProcessEnv;
+  baseFetch?: typeof fetch;
+  /** Optional TLS options (e.g. custom CA) used when tunneling HTTPS requests through a proxy. */
+  tlsOptions?: tls.ConnectionOptions;
+}
+
+/**
+ * Creates a `fetch`-compatible function that honors `HTTP_PROXY`, `HTTPS_PROXY`,
+ * and `NO_PROXY` environment variables, falling back to `baseFetch` (default `globalThis.fetch`)
+ * for direct requests.
+ */
+export function createProxyAwareFetch(
+  options: CreateProxyAwareFetchOptions = {},
+): typeof fetch {
+  const baseFetch = options.baseFetch ?? fetch;
+
+  return (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const env = options.env ?? process.env;
+    const rawUrl =
+      typeof input === 'string'
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url;
+    const redirectMode = init?.redirect ?? (typeof Request !== 'undefined' && input instanceof Request ? input.redirect : 'follow');
+    const signal = init?.signal ?? (typeof Request !== 'undefined' && input instanceof Request ? input.signal : undefined);
+
+    const initialProxy = resolveProxyUrlForTarget(rawUrl, env);
+    if (!initialProxy) {
+      return baseFetch(input, init);
+    }
+
+    let currentUrl = new URL(rawUrl);
+    let currentMethod = (
+      init?.method ??
+      (typeof Request !== 'undefined' && input instanceof Request ? input.method : 'GET')
+    ).toUpperCase();
+    let currentHeaders = collectRequestHeaders(input, init);
+    let currentBody = await resolveBodyBuffer(input, init);
+
+    for (let hop = 0; hop <= MAX_FOLLOW_REDIRECTS; hop += 1) {
+      const proxyStr = resolveProxyUrlForTarget(currentUrl, env);
+      const response = proxyStr
+        ? await sendSingleProxiedRequest({
+            targetUrl: currentUrl,
+            proxyUrl: new URL(proxyStr),
+            method: currentMethod,
+            headers: currentHeaders,
+            body: currentBody,
+            signal,
+            tlsOptions: options.tlsOptions,
+          })
+        : await baseFetch(currentUrl.toString(), {
+            method: currentMethod,
+            headers: currentHeaders,
+            body: currentBody ? new Uint8Array(currentBody) : undefined,
+            redirect: 'manual',
+            signal,
+          });
+
+      if (redirectMode !== 'follow' || !REDIRECT_STATUSES.has(response.status)) {
+        return response;
+      }
+
+      const location = response.headers.get('location');
+      if (!location) {
+        return response;
+      }
+      await response.body?.cancel().catch(() => undefined);
+
+      const nextUrl = new URL(location, currentUrl);
+      if (nextUrl.origin !== currentUrl.origin) {
+        delete currentHeaders.authorization;
+        delete currentHeaders.cookie;
+      }
+      if (
+        response.status === 303 ||
+        ((response.status === 301 || response.status === 302) && currentMethod === 'POST')
+      ) {
+        currentMethod = 'GET';
+        currentBody = null;
+        delete currentHeaders['content-length'];
+        delete currentHeaders['content-type'];
+      }
+      currentUrl = nextUrl;
+    }
+
+    throw new Error('Too many redirects while fetching through proxy');
+  }) as typeof fetch;
+}
+
+/** Default proxy-aware fetch reading `process.env` dynamically on each request. */
+export const proxyFetch: typeof fetch = createProxyAwareFetch();

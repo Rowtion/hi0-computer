@@ -19,6 +19,7 @@ import {
   downloadParallelRanges,
   downloadSingleStream,
 } from './download-manager.js';
+import { proxyFetch } from './proxy-fetch.js';
 import {
   getDefaultGuestArch,
   getHostPlatform,
@@ -577,7 +578,7 @@ export class RuntimeBootstrapManager {
       options.directTarballSha256?.trim() ||
       process.env.HI0_RUNTIME_TARBALL_SHA256?.trim() ||
       undefined;
-    this.fetchFn = options.fetchFn ?? fetch;
+    this.fetchFn = options.fetchFn ?? proxyFetch;
     this.stallTimeoutMs =
       typeof options.stallTimeoutMs === 'number' && options.stallTimeoutMs > 0
         ? options.stallTimeoutMs

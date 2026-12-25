@@ -1,12 +1,15 @@
 import { execFile } from 'node:child_process';
 import {
+  accessSync,
   chmodSync,
   closeSync,
+  constants as fsConstants,
   copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   openSync,
+  readdirSync,
   readSync,
   renameSync,
   rmSync,
@@ -14,10 +17,11 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { computeFileSha256, downloadSingleStream } from './download-manager.js';
 import { spawnDetachedSafely } from './emitter-lifecycle.js';
+import { proxyFetch } from './proxy-fetch.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -66,6 +70,8 @@ export interface StartAppUpdateOptions {
   url: string;
   sha256?: string | null;
   sizeBytes?: number | null;
+  /** Whether the release manifest signature was verified (used to enforce signed manifests on Linux/mirrors). */
+  signatureVerified?: boolean;
 }
 
 export interface MacAppUpdaterOptions {
@@ -93,6 +99,8 @@ export interface MacAppUpdaterOptions {
   windowsUpdateHandoffFile?: string | null;
   /** Deprecated: Hub fallback timer is disabled when windowsUpdateHandoffFile is set so win-shell exclusively owns the handoff. */
   windowsUpdateHandoffFallbackMs?: number;
+  /** Require signed release manifest verification on Linux self-updates (default: true). */
+  requireLinuxManifestSignature?: boolean;
 }
 
 export interface WindowsUpdateHandoffManifest {
@@ -127,9 +135,91 @@ export function moveFileSyncWithCrossDeviceFallback(
   }
 }
 
+const LINUX_DISTRO_MANAGED_PREFIXES = [
+  '/usr',
+  '/lib',
+  '/lib64',
+  '/bin',
+  '/sbin',
+  '/snap',
+  '/var/lib/flatpak',
+];
+
+const LINUX_TARBALL_EXECUTABLE_CANDIDATES = [
+  'hi0',
+  'Hi0',
+  'hi0-computer',
+  'bin/hi0',
+  'bin/hi0-computer',
+];
+
+function isUnderLinuxDistroManagedPath(normalizedPath: string): boolean {
+  for (const prefix of LINUX_DISTRO_MANAGED_PREFIXES) {
+    if (normalizedPath === prefix || normalizedPath.startsWith(`${prefix}/`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isWritablePath(pathToCheck: string): boolean {
+  try {
+    accessSync(pathToCheck, fsConstants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function findLinuxTarballExecutable(dirPath: string): string | null {
+  for (const rel of LINUX_TARBALL_EXECUTABLE_CANDIDATES) {
+    const candidate = join(dirPath, rel);
+    try {
+      if (existsSync(candidate) && statSync(candidate).isFile()) {
+        return candidate;
+      }
+    } catch {
+      // Ignore inaccessible candidate
+    }
+  }
+  return null;
+}
+
+function parseConfiguredHttpsMirrorUrl(rawMirror?: string | null): URL | null {
+  const trimmed = (rawMirror ?? process.env.HI0_UPDATE_MIRROR_URL ?? '').trim();
+  if (!trimmed) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  // Require HTTPS and disallow embedded credentials for custom update mirrors
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+    return null;
+  }
+  return parsed;
+}
+
+function matchesMirrorUrl(candidate: URL, mirror: URL): boolean {
+  if (candidate.protocol !== 'https:') return false;
+  if (candidate.hostname.toLowerCase() !== mirror.hostname.toLowerCase()) return false;
+  const candidatePort = candidate.port || '443';
+  const mirrorPort = mirror.port || '443';
+  if (candidatePort !== mirrorPort) return false;
+  const normalizedPrefix = mirror.pathname.replace(/\/+$/, '');
+  if (!normalizedPrefix || normalizedPrefix === '/') {
+    return true;
+  }
+  return (
+    candidate.pathname === normalizedPrefix ||
+    candidate.pathname.startsWith(`${normalizedPrefix}/`)
+  );
+}
+
 export function isAllowedUpdateDownloadUrl(
   rawUrl: string,
-  options?: { allowRedirectHosts?: boolean },
+  options?: { allowRedirectHosts?: boolean; mirrorUrl?: string | null },
 ): boolean {
   let parsed: URL;
   try {
@@ -145,6 +235,12 @@ export function isAllowedUpdateDownloadUrl(
     host === 'github.com' &&
     /^\/rowtion\/hi0(?:-computer)?\/releases\/download\//i.test(parsed.pathname)
   ) {
+    return true;
+  }
+  const configuredMirror = parseConfiguredHttpsMirrorUrl(
+    options?.mirrorUrl !== undefined ? options.mirrorUrl : process.env.HI0_UPDATE_MIRROR_URL,
+  );
+  if (configuredMirror && matchesMirrorUrl(parsed, configuredMirror)) {
     return true;
   }
   return false;
@@ -167,7 +263,52 @@ export function isValidSelfUpdateTargetApp(
   if (platform === 'win32') {
     return existsSync(join(normalized, 'Hi0.exe')) && existsSync(join(normalized, 'runtime'));
   }
+  if (platform === 'linux') {
+    // Reject distribution-managed or system-owned locations rather than prompting for root elevation
+    if (isUnderLinuxDistroManagedPath(normalized)) {
+      return false;
+    }
+    let st: ReturnType<typeof statSync>;
+    try {
+      st = statSync(normalized);
+    } catch {
+      return false;
+    }
+    const parentDir = dirname(normalized);
+    if (!isWritablePath(normalized) || !isWritablePath(parentDir)) {
+      return false;
+    }
+    if (st.isFile()) {
+      return /\.appimage$/i.test(normalized);
+    }
+    if (st.isDirectory()) {
+      return findLinuxTarballExecutable(normalized) !== null;
+    }
+    return false;
+  }
   return false;
+}
+
+function verifyLinuxAppImageElf(filePath: string): void {
+  const size = statSync(filePath).size;
+  if (size < 4) {
+    throw new Error('Downloaded Linux AppImage is truncated');
+  }
+  const fd = openSync(filePath, 'r');
+  try {
+    const header = Buffer.alloc(4);
+    readSync(fd, header, 0, 4, 0);
+    if (
+      header[0] !== 0x7f ||
+      header[1] !== 0x45 ||
+      header[2] !== 0x4c ||
+      header[3] !== 0x46
+    ) {
+      throw new Error('Downloaded Linux AppImage is not a valid ELF executable');
+    }
+  } finally {
+    closeSync(fd);
+  }
 }
 
 export function verifyWindowsInstallerPe(exePath: string): void {
@@ -317,6 +458,93 @@ rm -f "$0" 2>/dev/null || true
 `;
 }
 
+export function buildLinuxAtomicSwapScript(params: {
+  stagedAppPath: string;
+  targetAppPath: string;
+  stagingRootDir: string;
+  shellPid: number | null;
+  targetKind: 'appimage' | 'directory';
+  launchRelPath?: string | null;
+}): string {
+  const staged = shellQuote(params.stagedAppPath);
+  const target = shellQuote(params.targetAppPath);
+  const backup = shellQuote(`${params.targetAppPath}.hi0-prev`);
+  const targetDir = shellQuote(dirname(params.targetAppPath));
+  const stagingRoot = shellQuote(params.stagingRootDir);
+  const launchTarget =
+    params.targetKind === 'appimage'
+      ? params.targetAppPath
+      : join(params.targetAppPath, params.launchRelPath || 'hi0');
+  const launchBin = shellQuote(launchTarget);
+  const targetKind = shellQuote(params.targetKind);
+  const pid =
+    typeof params.shellPid === 'number' && Number.isInteger(params.shellPid) && params.shellPid > 1
+      ? String(params.shellPid)
+      : '';
+
+  return `#!/bin/sh
+set -u
+SHELL_PID=${shellQuote(pid)}
+STAGED=${staged}
+TARGET=${target}
+BACKUP=${backup}
+TARGET_DIR=${targetDir}
+STAGING_ROOT=${stagingRoot}
+TARGET_KIND=${targetKind}
+LAUNCH_BIN=${launchBin}
+
+# Wait up to 15 seconds for the running Hi0 app to exit cleanly
+if [ -n "$SHELL_PID" ]; then
+  i=0
+  while [ "$i" -lt 150 ]; do
+    if ! kill -0 "$SHELL_PID" 2>/dev/null; then
+      break
+    fi
+    sleep 0.1
+    i=$((i + 1))
+  done
+fi
+
+if [ "$TARGET_KIND" = "directory" ]; then
+  if [ ! -d "$STAGED" ]; then
+    exit 1
+  fi
+else
+  if [ ! -f "$STAGED" ]; then
+    exit 1
+  fi
+fi
+
+# Never prompt for root elevation on Linux; require user-writable target and parent directory
+if [ ! -w "$TARGET_DIR" ] || [ ! -w "$TARGET" ]; then
+  exit 1
+fi
+
+rm -rf "$BACKUP"
+if mv "$TARGET" "$BACKUP"; then
+  if mv "$STAGED" "$TARGET"; then
+    rm -rf "$BACKUP"
+  else
+    rm -rf "$TARGET" 2>/dev/null || true
+    mv "$BACKUP" "$TARGET" 2>/dev/null || true
+    exit 1
+  fi
+else
+  exit 1
+fi
+
+if [ -f "$LAUNCH_BIN" ]; then
+  chmod +x "$LAUNCH_BIN" 2>/dev/null || true
+fi
+
+rm -rf "$STAGING_ROOT" 2>/dev/null || true
+if [ "\${HI0_SKIP_RELAUNCH:-0}" != "1" ] && [ -x "$LAUNCH_BIN" ]; then
+  nohup "$LAUNCH_BIN" --show-window >/dev/null 2>&1 &
+fi
+rm -f "$0" 2>/dev/null || true
+`;
+}
+
 async function defaultExecFile(
   file: string,
   args: string[],
@@ -364,16 +592,20 @@ export class MacAppUpdater {
   private readonly expectedWindowsSignerSubject: string | RegExp | null;
   private readonly expectedWindowsSignerThumbprint: string | null;
   private readonly windowsUpdateHandoffFile: string | null;
+  private readonly requireLinuxManifestSignature: boolean;
   private inFlight: Promise<AppUpdateSnapshot> | null = null;
   private stagingRootDir: string | null = null;
+  private stagedLinuxLaunchRelPath: string | null = null;
   private snapshot: AppUpdateSnapshot;
 
   constructor(options: MacAppUpdaterOptions) {
     this.cacheDir = options.cacheDir;
+    this.platform = options.platform ?? process.platform;
     this.targetAppPath =
       options.targetAppPath !== undefined
         ? options.targetAppPath
-        : process.env.HI0_APP_BUNDLE_PATH?.trim() || null;
+        : process.env.HI0_APP_BUNDLE_PATH?.trim() ||
+          (this.platform === 'linux' ? process.env.APPIMAGE?.trim() || null : null);
     const rawPid =
       options.shellPid !== undefined
         ? options.shellPid
@@ -382,10 +614,9 @@ export class MacAppUpdater {
           : null;
     this.shellPid =
       typeof rawPid === 'number' && Number.isInteger(rawPid) && rawPid > 1 ? rawPid : null;
-    this.platform = options.platform ?? process.platform;
     this.expectedTeamId = options.expectedTeamId ?? EXPECTED_APPLE_TEAM_ID;
     this.expectedBundleId = options.expectedBundleId ?? EXPECTED_BUNDLE_IDENTIFIER;
-    this.fetchFn = options.fetchFn ?? fetch;
+    this.fetchFn = options.fetchFn ?? proxyFetch;
     this.execFileFn = options.execFileFn ?? defaultExecFile;
     this.hasCustomExecFileFn = Boolean(options.execFileFn);
     this.hasCustomSpawnDetachedFn = Boolean(options.spawnDetachedFn);
@@ -407,6 +638,7 @@ export class MacAppUpdater {
         : this.platform === 'win32'
           ? process.env.HI0_WIN_UPDATE_HANDOFF_FILE?.trim() || null
           : null;
+    this.requireLinuxManifestSignature = options.requireLinuxManifestSignature ?? true;
     this.snapshot = {
       phase: 'idle',
       targetVersion: null,
@@ -623,6 +855,9 @@ export class MacAppUpdater {
 
     if (this.platform === 'win32') {
       return this.runWindowsDownloadAndVerify(opts);
+    }
+    if (this.platform === 'linux') {
+      return this.runLinuxDownloadAndVerify(opts);
     }
 
     const updatesDir = join(this.cacheDir, 'updates');
@@ -841,6 +1076,165 @@ export class MacAppUpdater {
     }
   }
 
+  private async runLinuxDownloadAndVerify(opts: StartAppUpdateOptions): Promise<AppUpdateSnapshot> {
+    if (this.requireLinuxManifestSignature && opts.signatureVerified !== true) {
+      this.update({
+        phase: 'error',
+        speedBps: 0,
+        stagedAppPath: null,
+        error:
+          'Linux self-update requires a verified signed release manifest. Automatic installation was blocked for security.',
+      });
+      return this.getSnapshot();
+    }
+
+    const expectedSha = opts.sha256?.trim().toLowerCase() ?? '';
+    if (!/^[a-f0-9]{64}$/.test(expectedSha)) {
+      this.update({
+        phase: 'error',
+        speedBps: 0,
+        stagedAppPath: null,
+        error: 'Linux self-update requires a verified SHA-256 digest in release manifest.',
+      });
+      return this.getSnapshot();
+    }
+
+    const normalizedTarget = resolve(this.targetAppPath!);
+    const targetIsAppImage = statSync(normalizedTarget).isFile() && /\.appimage$/i.test(normalizedTarget);
+
+    const updatesDir = join(this.cacheDir, 'updates');
+    mkdirSync(updatesDir, { recursive: true });
+    const safeVersion = opts.version.replace(/[^a-zA-Z0-9._-]+/g, '_') || 'latest';
+    const urlPathLower = (() => {
+      try {
+        return new URL(opts.url).pathname.toLowerCase();
+      } catch {
+        return opts.url.toLowerCase();
+      }
+    })();
+    const isTarGz = urlPathLower.endsWith('.tar.gz') || urlPathLower.endsWith('.tgz');
+    const isTar = isTarGz || urlPathLower.endsWith('.tar');
+    const cachedFilename = targetIsAppImage
+      ? `Hi0-${safeVersion}.AppImage`
+      : isTarGz
+        ? `Hi0-${safeVersion}-linux.tar.gz`
+        : `Hi0-${safeVersion}-linux.tar`;
+    const cachedPath = join(updatesDir, cachedFilename);
+    const partPath = `${cachedPath}.part`;
+    let stagingDir: string | null = null;
+
+    try {
+      let needDownload = true;
+      if (existsSync(cachedPath)) {
+        const existingSha = await computeFileSha256(cachedPath);
+        if (existingSha === expectedSha) {
+          needDownload = false;
+          const size = statSync(cachedPath).size;
+          this.update({
+            phase: 'verifying',
+            downloadedBytes: size,
+            totalBytes: size,
+            percent: 100,
+            speedBps: 0,
+          });
+        } else {
+          rmSync(cachedPath, { force: true });
+        }
+      }
+
+      if (needDownload) {
+        rmSync(partPath, { force: true });
+        await this.downloadFile(opts.url, partPath, opts.sizeBytes ?? 0);
+        const finalSize = statSync(partPath).size;
+        this.update({
+          phase: 'verifying',
+          downloadedBytes: finalSize,
+          totalBytes: finalSize,
+          percent: 100,
+          speedBps: 0,
+        });
+        const actualSha = await computeFileSha256(partPath);
+        if (actualSha !== expectedSha) {
+          rmSync(partPath, { force: true });
+          throw new Error(
+            `Update checksum mismatch (expected ${expectedSha.slice(0, 12)}, got ${actualSha.slice(0, 12)})`,
+          );
+        }
+        renameSync(partPath, cachedPath);
+      }
+
+      stagingDir = mkdtempSync(join(updatesDir, 'hi0-linux-update-stage-'));
+      let stagedPath: string;
+      let launchRelPath: string | null = null;
+
+      if (targetIsAppImage) {
+        verifyLinuxAppImageElf(cachedPath);
+        stagedPath = join(stagingDir, basename(normalizedTarget));
+        moveFileSyncWithCrossDeviceFallback(cachedPath, stagedPath);
+        chmodSync(stagedPath, 0o755);
+      } else {
+        if (!isTar) {
+          throw new Error(
+            'Linux directory self-update requires a .tar.gz, .tgz, or .tar release archive.',
+          );
+        }
+        const extractDir = join(stagingDir, 'extracted');
+        mkdirSync(extractDir, { recursive: true });
+        const tarArgs = isTarGz
+          ? ['-xzf', cachedPath, '-C', extractDir]
+          : ['-xf', cachedPath, '-C', extractDir];
+        await this.execFileFn('tar', tarArgs, { timeout: 60_000 });
+
+        let candidateRoot = extractDir;
+        if (!findLinuxTarballExecutable(candidateRoot)) {
+          const entries = readdirSync(extractDir);
+          if (entries.length === 1) {
+            const singleChild = join(extractDir, entries[0]!);
+            if (statSync(singleChild).isDirectory()) {
+              candidateRoot = singleChild;
+            }
+          }
+        }
+        const foundBin = findLinuxTarballExecutable(candidateRoot);
+        if (!foundBin) {
+          throw new Error('Extracted Linux update archive does not contain a Hi0 executable');
+        }
+        chmodSync(foundBin, 0o755);
+        launchRelPath = foundBin.slice(candidateRoot.length + 1);
+        stagedPath = candidateRoot;
+        rmSync(cachedPath, { force: true });
+      }
+
+      if (this.stagingRootDir && this.stagingRootDir !== stagingDir) {
+        rmSync(this.stagingRootDir, { recursive: true, force: true });
+      }
+      this.stagingRootDir = stagingDir;
+      this.stagedLinuxLaunchRelPath = launchRelPath;
+
+      this.update({
+        phase: 'ready_to_restart',
+        stagedAppPath: stagedPath,
+        percent: 100,
+        speedBps: 0,
+        error: null,
+      });
+      return this.getSnapshot();
+    } catch (err) {
+      rmSync(partPath, { force: true });
+      if (stagingDir) {
+        rmSync(stagingDir, { recursive: true, force: true });
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      this.update({
+        phase: 'error',
+        speedBps: 0,
+        stagedAppPath: null,
+        error: message,
+      });
+      return this.getSnapshot();
+    }
+  }
+
   applyUpdateAndRestart(): AppUpdateSnapshot {
     if (!this.canSelfUpdate() || !this.targetAppPath) {
       throw new Error('In-app self-update is not available for this runtime');
@@ -899,6 +1293,25 @@ export class MacAppUpdater {
           );
         }
       }
+    } else if (this.platform === 'linux') {
+      const normalizedTarget = resolve(this.targetAppPath);
+      const targetKind =
+        statSync(normalizedTarget).isFile() && /\.appimage$/i.test(normalizedTarget)
+          ? 'appimage'
+          : 'directory';
+      const scriptDir = mkdtempSync(join(tmpdir(), 'hi0-apply-'));
+      const scriptPath = join(scriptDir, 'apply-update.sh');
+      const script = buildLinuxAtomicSwapScript({
+        stagedAppPath: this.snapshot.stagedAppPath,
+        targetAppPath: normalizedTarget,
+        stagingRootDir: this.stagingRootDir,
+        shellPid: this.shellPid,
+        targetKind,
+        launchRelPath: this.stagedLinuxLaunchRelPath,
+      });
+      writeFileSync(scriptPath, script, 'utf8');
+      chmodSync(scriptPath, 0o700);
+      this.spawnDetachedFn(scriptPath);
     } else {
       const scriptDir = mkdtempSync(join(tmpdir(), 'hi0-apply-'));
       const scriptPath = join(scriptDir, 'apply-update.sh');

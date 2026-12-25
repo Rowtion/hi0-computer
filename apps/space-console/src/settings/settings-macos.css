@@ -376,6 +376,38 @@
   white-space: pre-line;
 }
 
+.hi0-macset__runtime-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--hi0-border);
+  background: var(--hi0-sunken);
+}
+
+.hi0-macset__runtime-banner-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.hi0-macset__runtime-banner-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--hi0-ink-strong);
+}
+
+.hi0-macset__runtime-banner-desc {
+  font-size: 12px;
+  color: var(--hi0-ink-secondary);
+}
+
 /* Clean Monochrome Category Icons (Aligned with Kites Motion Rail) */
 .hi0-macset__cat-icon {
   width: 18px;

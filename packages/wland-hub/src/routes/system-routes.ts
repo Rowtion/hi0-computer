@@ -817,7 +817,10 @@ export function createSystemRouteHandler(deps: {
         });
         return true;
       }
-      if (process.env.HI0_UPDATE_PUBLIC_KEY?.trim() && latest.signatureVerified !== true) {
+      if (
+        (process.env.HI0_UPDATE_PUBLIC_KEY?.trim() || process.env.HI0_UPDATE_MIRROR_URL?.trim()) &&
+        latest.signatureVerified !== true
+      ) {
         deps.sendJson(res, 400, {
           ok: false,
           error: 'Release manifest signature verification failed; automatic update blocked',
@@ -830,6 +833,7 @@ export function createSystemRouteHandler(deps: {
         url: latest.downloadUrl,
         sha256: latest.sha256 ?? null,
         sizeBytes: latest.sizeBytes ?? null,
+        signatureVerified: latest.signatureVerified === true,
       });
       deps.sendJson(res, 200, { ok: true, updater });
       return true;
