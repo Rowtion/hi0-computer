@@ -1,6 +1,8 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import {
+  createReadStream,
+  createWriteStream,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -12,6 +14,8 @@ import {
 } from 'node:fs';
 import { release, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
+import { pipeline } from 'node:stream/promises';
+import { createGunzip } from 'node:zlib';
 import {
   decodeWslOutput,
   execHostCommand,
@@ -84,6 +88,14 @@ function isAbortError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
   const e = err as { name?: unknown; code?: unknown };
   return e.name === 'AbortError' || e.code === 'ABORT_ERR';
+}
+
+function isVhdxGzipArchivePath(filePath: string): boolean {
+  return /\.vhdx\.gz(?:\.part)?$/i.test(filePath);
+}
+
+function isVhdxRawArchivePath(filePath: string): boolean {
+  return /\.vhdx(?:\.part)?$/i.test(filePath);
 }
 
 export async function defaultExecWsl(
@@ -721,7 +733,6 @@ interface ActiveWslDistroPointer {
 
 export class WslVmDriver extends BaseHttpGuestVmDriver {
   readonly runtime = 'wsl2' as const;
-  override readonly imageFormat = 'wsl-rootfs' as const;
   readonly supportsGzipArchive = true as const;
   readonly swapsInstanceOnImport = true as const;
   readonly wslBin: string;
@@ -731,6 +742,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
   private readonly hasExplicitInstallDir: boolean;
   private _activeDistroName: string;
   private _activeInstallDir: string;
+  private legacyWin10KernelOnly = false;
 
   private readonly execWslFn: WslExecFn;
   private readonly usesCustomExecWsl: boolean;
@@ -784,6 +796,14 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
           stdio: ['pipe', 'ignore', 'pipe'],
           windowsHide: true,
         }));
+  }
+
+  override get imageFormat(): 'wsl-vhdx' | 'wsl-rootfs' {
+    return this.legacyWin10KernelOnly ? 'wsl-rootfs' : 'wsl-vhdx';
+  }
+
+  supportsVhdxImport(): boolean {
+    return !this.legacyWin10KernelOnly;
   }
 
   get distroName(): string {
@@ -970,6 +990,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       if (precheck.modernWslExePath && this.wslBin === 'wsl.exe') {
         this.resolvedRuntimeWslBin = precheck.modernWslExePath;
       }
+      this.legacyWin10KernelOnly = !precheck.hasModernWsl && precheck.hasLegacyWin10Kernel;
       if (!precheck.hasModernWsl && !precheck.hasLegacyWin10Kernel) {
         return {
           available: false,
@@ -1326,6 +1347,27 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     }
   }
 
+  private async prepareStagedVhdx(
+    archivePath: string,
+    targetVhdxPath: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (isVhdxGzipArchivePath(archivePath)) {
+      await pipeline(
+        createReadStream(archivePath, { highWaterMark: 1024 * 1024 }),
+        createGunzip(),
+        createWriteStream(targetVhdxPath, { highWaterMark: 1024 * 1024 }),
+        { signal },
+      );
+      return;
+    }
+    await pipeline(
+      createReadStream(archivePath, { highWaterMark: 1024 * 1024 }),
+      createWriteStream(targetVhdxPath, { highWaterMark: 1024 * 1024 }),
+      { signal },
+    );
+  }
+
   private async stageImportImageArchive(
     archivePath: string,
     signal?: AbortSignal,
@@ -1364,30 +1406,65 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
 
     const existingDistrosLower = new Set(existingDistros.map((d) => d.toLowerCase()));
     let staged = this.allocateStagedSlot(existingDistrosLower);
+    const isVhdxImport = isVhdxGzipArchivePath(archivePath) || isVhdxRawArchivePath(archivePath);
 
-    try {
-      await this.execWslFn(
-        ['--import', staged.distroName, staged.installDir, archivePath, '--version', '2'],
-        300_000,
-        signal,
-      );
-    } catch (err) {
-      const msg = (err as Error)?.message ?? String(err);
-      await this.cleanupFailedStagedImport(staged.distroName, staged.installDir);
-      if (signal?.aborted || isAbortError(err)) {
-        throw err;
-      }
-      if (!/ERROR_FILE_EXISTS|install location is already in use/i.test(msg)) {
-        throw err;
-      }
-      existingDistrosLower.add(staged.distroName.toLowerCase());
-      staged = this.allocateStagedSlot(existingDistrosLower);
-      try {
+    const runImport = async (
+      slot: { distroName: string; installDir: string },
+      preStagedVhdxPath?: string,
+    ): Promise<void> => {
+      if (!isVhdxImport) {
         await this.execWslFn(
-          ['--import', staged.distroName, staged.installDir, archivePath, '--version', '2'],
+          ['--import', slot.distroName, slot.installDir, archivePath, '--version', '2'],
           300_000,
           signal,
         );
+        return;
+      }
+      const targetVhdxPath = join(slot.installDir, 'ext4.vhdx');
+      if (!preStagedVhdxPath || !existsSync(targetVhdxPath)) {
+        await this.prepareStagedVhdx(archivePath, targetVhdxPath, signal);
+      }
+      if (signal?.aborted) {
+        throw createAbortError(signal.reason);
+      }
+      await this.execWslFn(
+        ['--import-in-place', slot.distroName, targetVhdxPath],
+        300_000,
+        signal,
+      );
+    };
+
+    try {
+      await runImport(staged);
+    } catch (err) {
+      const msg = (err as Error)?.message ?? String(err);
+      if (signal?.aborted || isAbortError(err)) {
+        await this.cleanupFailedStagedImport(staged.distroName, staged.installDir);
+        throw err;
+      }
+      if (!/ERROR_FILE_EXISTS|install location is already in use/i.test(msg)) {
+        await this.cleanupFailedStagedImport(staged.distroName, staged.installDir);
+        throw err;
+      }
+      existingDistrosLower.add(staged.distroName.toLowerCase());
+      const failedStaged = staged;
+      staged = this.allocateStagedSlot(existingDistrosLower);
+      let movedVhdxPath: string | undefined;
+      if (isVhdxImport) {
+        const oldVhdx = join(failedStaged.installDir, 'ext4.vhdx');
+        const nextVhdx = join(staged.installDir, 'ext4.vhdx');
+        if (existsSync(oldVhdx)) {
+          try {
+            renameSync(oldVhdx, nextVhdx);
+            movedVhdxPath = nextVhdx;
+          } catch {
+            // Fall back to re-decompressing into the new slot
+          }
+        }
+      }
+      await this.cleanupFailedStagedImport(failedStaged.distroName, failedStaged.installDir);
+      try {
+        await runImport(staged, movedVhdxPath);
       } catch (retryErr) {
         await this.cleanupFailedStagedImport(staged.distroName, staged.installDir);
         throw retryErr;

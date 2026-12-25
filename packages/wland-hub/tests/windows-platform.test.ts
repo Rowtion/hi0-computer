@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { gzipSync } from 'node:zlib';
 import {
   isValidSelfUpdateTargetApp,
   MacAppUpdater,
@@ -214,7 +215,8 @@ test('WslVmDriver inspects distros, handles reboot diagnostics, imports rootfs, 
     });
 
     assert.equal(driver.runtime, 'wsl2');
-    assert.equal(driver.imageFormat, 'wsl-rootfs');
+    assert.equal(driver.imageFormat, 'wsl-vhdx');
+    assert.equal(driver.supportsVhdxImport(), true);
     assert.equal(driver.distroName, 'Hi0Computer');
     assert.equal(toWslDistroName('hi0-computer'), 'Hi0Computer');
     assert.equal(await driver.checkContainerCli(), true);
@@ -2144,6 +2146,317 @@ test('WslRuntimeInstaller rejects disallowed redirects and allows official GitHu
       'WslRuntimeInstaller must never follow redirects to loopback hosts',
     );
     assert.ok(requested.includes('https://release-assets.githubusercontent.com/microsoft/wsl.msi'));
+  } finally {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('WslVmDriver.loadImageArchive stream-decompresses .vhdx.gz into staged ext4.vhdx, registers via --import-in-place, retries on slot conflict, and cleans up on error/abort', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-wsl-vhdx-import-'));
+  try {
+    const rawVhdxContent = Buffer.from('vhdxfile-simulated-ext4-disk-image-'.repeat(256), 'utf8');
+    const gzVhdxPath = join(dir, 'hi0-runtime-v1-amd64.vhdx.gz');
+    writeFileSync(gzVhdxPath, gzipSync(rawVhdxContent));
+
+    const rawVhdxPath = join(dir, 'hi0-runtime-v1-amd64.vhdx');
+    writeFileSync(rawVhdxPath, rawVhdxContent);
+
+    const wslCalls: string[][] = [];
+    let conflictThrown = false;
+    let firstConflictDir = '';
+    let registeredVhdxPath = '';
+
+    const driver = new WslVmDriver({
+      baseDataDir: join(dir, 'data'),
+      workspaceDir: join(dir, 'space'),
+      execWsl: async (args) => {
+        wslCalls.push([...args]);
+        if (args[0] === '--list' && args[1] === '--quiet') {
+          return { stdout: 'Ubuntu\nHi0Computer\n', stderr: '' };
+        }
+        if (args[0] === '--import-in-place') {
+          const vhdxPath = args[2]!;
+          assert.equal(existsSync(vhdxPath), true, 'ext4.vhdx must exist before --import-in-place');
+          assert.deepEqual(readFileSync(vhdxPath), rawVhdxContent, 'decompressed ext4.vhdx bytes must match');
+          if (!conflictThrown) {
+            conflictThrown = true;
+            firstConflictDir = join(vhdxPath, '..');
+            throw new Error('Wsl/Service/RegisterDistro/ERROR_FILE_EXISTS');
+          }
+          registeredVhdxPath = vhdxPath;
+        }
+        return { stdout: '', stderr: '' };
+      },
+    });
+
+    await driver.loadImageArchive(gzVhdxPath);
+
+    const inPlaceCalls = wslCalls.filter((c) => c[0] === '--import-in-place');
+    assert.equal(inPlaceCalls.length, 2, 'should retry --import-in-place once on ERROR_FILE_EXISTS');
+    assert.equal(
+      wslCalls.some((c) => c[0] === '--import'),
+      false,
+      'must not call tar-based --import for .vhdx.gz',
+    );
+    assert.equal(existsSync(registeredVhdxPath), true, 'active staged ext4.vhdx must remain on disk');
+    assert.equal(existsSync(firstConflictDir), false, 'failed conflict slot directory must be cleaned up');
+    assert.equal(existsSync(driver.getActiveDistroPointerPath()), true, 'wsl-active-distro.json must be written');
+    const pointer = JSON.parse(readFileSync(driver.getActiveDistroPointerPath(), 'utf8')) as {
+      distroName: string;
+      installDir: string;
+    };
+    assert.equal(pointer.distroName, driver.distroName);
+    assert.equal(join(pointer.installDir, 'ext4.vhdx'), registeredVhdxPath);
+
+    // Uncompressed .vhdx input also registers in place without mutating source file
+    wslCalls.length = 0;
+    await driver.loadImageArchive(rawVhdxPath);
+    const rawInPlace = wslCalls.filter((c) => c[0] === '--import-in-place');
+    assert.equal(rawInPlace.length, 1);
+    assert.equal(existsSync(rawVhdxPath), true, 'source .vhdx must not be deleted');
+
+    // Legacy .tar snapshot still uses --import ... --version 2
+    const tarPath = join(dir, 'distro.tar');
+    writeFileSync(tarPath, Buffer.from('snapshot-tar-bytes'));
+    wslCalls.length = 0;
+    await driver.loadImageArchive(tarPath);
+    const tarImport = wslCalls.filter((c) => c[0] === '--import');
+    assert.equal(tarImport.length, 1);
+    assert.equal(tarImport[0]![3], tarPath);
+    assert.equal(tarImport[0]![4], '--version');
+    assert.equal(tarImport[0]![5], '2');
+
+    // Abort during --import-in-place cleans up staged directory and does not retry
+    const abortController = new AbortController();
+    let abortedStagedDir = '';
+    const abortDriver = new WslVmDriver({
+      baseDataDir: join(dir, 'abort-data'),
+      workspaceDir: join(dir, 'abort-space'),
+      execWsl: async (args, _timeout, signal) => {
+        if (args[0] === '--list') return { stdout: '', stderr: '' };
+        if (args[0] === '--import-in-place') {
+          abortedStagedDir = join(args[2]!, '..');
+          abortController.abort(new Error('user cancelled'));
+          if (signal?.aborted) {
+            throw Object.assign(new Error('The operation was aborted'), {
+              name: 'AbortError',
+              code: 'ABORT_ERR',
+            });
+          }
+        }
+        return { stdout: '', stderr: '' };
+      },
+    });
+    await assert.rejects(() => abortDriver.loadImageArchive(gzVhdxPath, abortController.signal), /abort/i);
+    assert.ok(abortedStagedDir.length > 0);
+    assert.equal(existsSync(abortedStagedDir), false, 'aborted VHDX staged dir must be removed');
+  } finally {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('RuntimeBootstrapManager prefers wsl-vhdx on modern WSL2, falls back to wsl-rootfs on legacy Win10 kernel or legacy manifest, and rejects tampered .vhdx.gz before decompression', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-vhdx-'));
+  try {
+    const rawVhdx = Buffer.from('vhdx-modern-payload-'.repeat(256), 'utf8');
+    const gzVhdx = gzipSync(rawVhdx);
+    const vhdxSha = createHash('sha256').update(gzVhdx).digest('hex');
+
+    const rootfsTar = Buffer.from('rootfs-fallback-payload-'.repeat(128), 'utf8');
+    const rootfsGz = gzipSync(rootfsTar);
+    const rootfsSha = createHash('sha256').update(rootfsGz).digest('hex');
+
+    const dualManifest = {
+      image: 'hi0-runtime:v1',
+      version: '1.2.0',
+      url: 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-arm64.tar.gz',
+      platforms: {
+        'linux/amd64:wsl-vhdx': {
+          arch: 'amd64',
+          format: 'wsl-vhdx',
+          url: 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-amd64.vhdx.gz',
+          sizeBytes: gzVhdx.length,
+          uncompressedSizeBytes: rawVhdx.length,
+          sha256: vhdxSha,
+          compression: 'gzip',
+        },
+        'linux/amd64:wsl-rootfs': {
+          arch: 'amd64',
+          format: 'wsl-rootfs',
+          url: 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-amd64-rootfs.tar.gz',
+          sizeBytes: rootfsGz.length,
+          sha256: rootfsSha,
+          compression: 'gzip',
+        },
+      },
+    };
+
+    // 1. Modern WSL2 prefers linux/amd64:wsl-vhdx and calls --import-in-place
+    const modernCalls: string[][] = [];
+    const modernDriver = new WslVmDriver({
+      baseDataDir: join(dir, 'modern-data'),
+      workspaceDir: join(dir, 'modern-space'),
+      guestArch: 'amd64',
+      precheckWslRuntime: async () => ({
+        hasModernWsl: true,
+        hasLegacyWin10Kernel: false,
+      }),
+      execWsl: async (args) => {
+        modernCalls.push([...args]);
+        if (args[0] === '--status') return { stdout: 'Default Version: 2\n', stderr: '' };
+        if (args[0] === '--list' && args[1] === '--quiet') return { stdout: '', stderr: '' };
+        return { stdout: '', stderr: '' };
+      },
+    });
+    modernDriver.ensureRunning = async () => ({
+      runtime: 'wsl2',
+      vmName: modernDriver.distroName,
+      image: modernDriver.image,
+      workspaceDir: join(dir, 'modern-space'),
+      vmRunning: true,
+      waylandReady: true,
+      apps: [],
+    });
+
+    const dualFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith('manifest.json')) {
+        return new Response(JSON.stringify(dualManifest), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.endsWith('.vhdx.gz')) {
+        return new Response(gzVhdx, {
+          status: 200,
+          headers: { 'Content-Length': String(gzVhdx.length) },
+        });
+      }
+      return new Response(rootfsGz, {
+        status: 200,
+        headers: { 'Content-Length': String(rootfsGz.length) },
+      });
+    };
+
+    const modernMgr = new RuntimeBootstrapManager({
+      driver: modernDriver,
+      cacheDir: join(dir, 'modern-cache'),
+      manifestUrl: 'https://dl.hi0.app/runtime/v1/manifest.json',
+      fetchFn: dualFetch,
+    });
+    const modernSnap = await modernMgr.start();
+    assert.equal(modernSnap.phase, 'ready');
+    assert.equal(modernSnap.sourceUrl, 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-amd64.vhdx.gz');
+    assert.ok(modernCalls.some((c) => c[0] === '--import-in-place'));
+    assert.equal(modernMgr.readInstalledImageState()?.format, 'wsl-vhdx');
+
+    // 2. Legacy Windows 10 kernel falls back to linux/amd64:wsl-rootfs
+    const legacyCalls: string[][] = [];
+    const legacyDriver = new WslVmDriver({
+      baseDataDir: join(dir, 'legacy-data'),
+      workspaceDir: join(dir, 'legacy-space'),
+      guestArch: 'amd64',
+      precheckWslRuntime: async () => ({
+        hasModernWsl: false,
+        hasLegacyWin10Kernel: true,
+      }),
+      execWsl: async (args) => {
+        legacyCalls.push([...args]);
+        if (args[0] === '--status') return { stdout: 'Default Version: 2\n', stderr: '' };
+        if (args[0] === '--list' && args[1] === '--quiet') return { stdout: '', stderr: '' };
+        return { stdout: '', stderr: '' };
+      },
+    });
+    legacyDriver.ensureRunning = async () => ({
+      runtime: 'wsl2',
+      vmName: legacyDriver.distroName,
+      image: legacyDriver.image,
+      workspaceDir: join(dir, 'legacy-space'),
+      vmRunning: true,
+      waylandReady: true,
+      apps: [],
+    });
+
+    const legacyMgr = new RuntimeBootstrapManager({
+      driver: legacyDriver,
+      cacheDir: join(dir, 'legacy-cache'),
+      manifestUrl: 'https://dl.hi0.app/runtime/v1/manifest.json',
+      fetchFn: dualFetch,
+    });
+    const legacySnap = await legacyMgr.start();
+    assert.equal(legacySnap.phase, 'ready');
+    assert.equal(legacyDriver.imageFormat, 'wsl-rootfs');
+    assert.equal(legacyDriver.supportsVhdxImport(), false);
+    assert.equal(legacySnap.runtimeImageFormat, 'wsl-rootfs');
+    assert.equal(legacySnap.sourceUrl, 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-amd64-rootfs.tar.gz');
+    assert.ok(legacyCalls.some((c) => c[0] === '--import'));
+    assert.equal(legacyCalls.some((c) => c[0] === '--import-in-place'), false);
+
+    // 3. Tampered .vhdx.gz is rejected with CHECKSUM_MISMATCH before driver.loadImageArchive
+    let tamperedLoadCalls = 0;
+    const tamperedDriver = new WslVmDriver({
+      baseDataDir: join(dir, 'tampered-data'),
+      workspaceDir: join(dir, 'tampered-space'),
+      guestArch: 'amd64',
+      execWsl: async (args) => {
+        if (args[0] === '--status') return { stdout: 'Default Version: 2\n', stderr: '' };
+        if (args[0] === '--list' && args[1] === '--quiet') return { stdout: '', stderr: '' };
+        return { stdout: '', stderr: '' };
+      },
+    });
+    const origLoad = tamperedDriver.loadImageArchive.bind(tamperedDriver);
+    tamperedDriver.loadImageArchive = async (p, s) => {
+      tamperedLoadCalls += 1;
+      return origLoad(p, s);
+    };
+    const tamperedBytes = Buffer.from('not-a-valid-vhdx-gz-tampered');
+    const tamperedFetch: typeof fetch = async (input) => {
+      if (String(input).endsWith('manifest.json')) {
+        return new Response(JSON.stringify(dualManifest), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(tamperedBytes, {
+        status: 200,
+        headers: { 'Content-Length': String(tamperedBytes.length) },
+      });
+    };
+    const tamperedCache = join(dir, 'tampered-cache');
+    const tamperedMgr = new RuntimeBootstrapManager({
+      driver: tamperedDriver,
+      cacheDir: tamperedCache,
+      manifestUrl: 'https://dl.hi0.app/runtime/v1/manifest.json',
+      fetchFn: tamperedFetch,
+    });
+    const tamperedSnap = await tamperedMgr.start();
+    assert.equal(tamperedSnap.phase, 'error');
+    assert.equal(tamperedSnap.errorCode, 'CHECKSUM_MISMATCH');
+    assert.equal(tamperedLoadCalls, 0, 'tampered .vhdx.gz must never reach loadImageArchive/decompression');
+
+    // 4. Disk preflight accounts for uncompressedSizeBytes on single-slot and side-by-side upgrades
+    const singleSlotBytes = computeRuntimeDiskPreflightBytes({
+      sizeBytes: 1_000_000_000,
+      uncompressedSizeBytes: 3_000_000_000,
+      format: 'wsl-vhdx',
+      isGzip: true,
+      supportsGzipArchive: true,
+      upgradingExistingImage: false,
+      runtimeEngine: 'wsl2',
+      existingPartBytes: 0,
+    });
+    const sideBySideBytes = computeRuntimeDiskPreflightBytes({
+      sizeBytes: 1_000_000_000,
+      uncompressedSizeBytes: 3_000_000_000,
+      format: 'wsl-vhdx',
+      isGzip: true,
+      supportsGzipArchive: true,
+      upgradingExistingImage: true,
+      runtimeEngine: 'wsl2',
+      existingPartBytes: 0,
+    });
+    assert.ok(singleSlotBytes > 4_000_000_000, 'single-slot preflight must cover compressed + uncompressed VHDX');
+    assert.ok(sideBySideBytes > singleSlotBytes, 'side-by-side upgrade preflight must exceed single-slot');
   } finally {
     rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
