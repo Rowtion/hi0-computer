@@ -11,7 +11,7 @@
   Skip Inno Setup installer build and only output dist\Hi0-win-<arch>\ + portable ZIP.
 
 .PARAMETER NodeVersion
-  Standalone Node.js version to embed (default: 22.14.0).
+  Standalone Node.js version to embed (default: 22.15.0).
 
 .PARAMETER SignFile
   Internal helper mode used by Inno Setup SignTool (/S) to Authenticode-sign a single file using
@@ -22,7 +22,7 @@ param(
   [ValidateSet('x64', 'arm64')]
   [string]$Arch = 'x64',
   [switch]$SkipInstaller,
-  [string]$NodeVersion = $(if ($env:HI0_NODE_VERSION) { $env:HI0_NODE_VERSION } else { '22.14.0' }),
+  [string]$NodeVersion = $(if ($env:HI0_NODE_VERSION) { $env:HI0_NODE_VERSION } else { '22.15.0' }),
   [string]$SignFile = ''
 )
 
@@ -33,6 +33,10 @@ if ($PSVersionTable.PSVersion.Major -ge 7) {
 }
 
 $PinnedNodeSha256 = @{
+  '22.15.0' = @{
+    'x64'   = '06067d4f0d463f90ed803d5eca5b039a05dec5d70fc7b7cc254803a59bd0e27c'
+    'arm64' = '737cd7046d96575c2d6cd36e0355afba54b79296b0f403ef4b3b1b5852b10ab6'
+  }
   '22.14.0' = @{
     'x64'   = '55b639295920b219bb2acbcfa00f90393a2789095b7323f79475c9f34795f217'
     'arm64' = '2d71f5f9b2fffa33baa108c07d74b0d24e0c3dd8f441d567772ae0e3dd4b1a22'
@@ -471,6 +475,9 @@ if ($BundledImgFile -and (Test-Path $BundledImgFile)) {
   $ResolvedWinArchive = $BundledImgFile
 } elseif (Test-Path $BundledImgSrcDir) {
   foreach ($candName in @(
+    "hi0-runtime-v1-$GuestArch.vhdx.gz",
+    "hi0-runtime-v1-$GuestArch.vhdx",
+    "hi0-runtime-v1-$GuestArch-rootfs.tar.zst",
     "hi0-runtime-v1-$GuestArch-rootfs.tar.gz",
     "hi0-runtime-v1-$GuestArch-rootfs.tar"
   )) {
@@ -495,7 +502,7 @@ if ($ResolvedWinArchive) {
   }
   Write-Information "Bundled offline WSL2 runtime image into $BundledImgOutDir\$ArchiveLeaf"
 } elseif ($env:HI0_REQUIRE_BUNDLED_IMAGE -eq '1') {
-  throw "HI0_REQUIRE_BUNDLED_IMAGE=1 but no WSL2 rootfs archive was found in $BundledImgSrcDir. Export hi0-runtime-v1-$GuestArch-rootfs.tar.gz first."
+  throw "HI0_REQUIRE_BUNDLED_IMAGE=1 but no WSL2 rootfs archive was found in $BundledImgSrcDir. Export hi0-runtime-v1-$GuestArch-rootfs.tar.zst (or .tar.gz) first."
 }
 
 # Prune any pnpm symlinks/junctions escaping runtime/ so portable ZIP & Inno Setup stay self-contained

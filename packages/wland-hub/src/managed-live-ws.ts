@@ -674,6 +674,7 @@ export function createManagedLiveWebSocketController(
     const snap = await withTimeoutOrNull(
       deps.host.getLiveExecutionSnapshot(sessionId, {
         includeStageFrame: true,
+        includeRecentMessages: false,
       }),
       stageVisionSnapshotTimeoutMs,
     );

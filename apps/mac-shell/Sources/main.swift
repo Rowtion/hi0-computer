@@ -624,7 +624,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         webView.allowsBackForwardNavigationGestures = false
         webView.autoresizingMask = [.width, .height]
         webView.wantsLayer = true
-        webView.setValue(false, forKey: "drawsBackground")
         webView.underPageBackgroundColor = AppDelegate.dynamicShellBgColor
 
         containerView = FullBleedContainerView(frame: initialRect)
@@ -1991,7 +1990,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 self.webViewLoadedHub = false
                 self.webViewLoadInFlight = false
                 self.hideUnloadWorkItem = nil
-                self.webView.load(URLRequest(url: URL(string: "about:blank")!))
+                self.webView.loadHTMLString(
+                    "<!doctype html><meta name=\"color-scheme\" content=\"light dark\"><style>html,body{margin:0;height:100%;background:#F9F9FA}@media(prefers-color-scheme:dark){html,body{background:#05070A}}</style>",
+                    baseURL: nil
+                )
                 self.logShell("unloaded hidden WebView after 60s grace window")
             }
             hideUnloadWorkItem = work

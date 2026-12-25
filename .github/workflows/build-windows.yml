@@ -263,11 +263,16 @@ jobs:
             /usr/local/bin/wlandr --version || true
           '
 
-      - name: Export WSL2 rootfs + OCI tarballs & merge multi-arch manifest
+      - name: Install ext4 and VHDX image tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends e2fsprogs qemu-utils
+
+      - name: Export WSL2 VHDX, WSL2 rootfs & OCI archives and merge multi-arch manifest
         env:
           HI0_RUNTIME_ARCH: amd64
           HI0_EXPORT_ENGINE: docker
-          HI0_EXPORT_FORMAT: both
+          HI0_EXPORT_FORMAT: all
           HI0_OCI_COMPRESSION: gzip
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -306,6 +311,7 @@ jobs:
           platforms = data.get("platforms") or {}
           assert "linux/amd64:oci" in platforms, "missing linux/amd64:oci"
           assert "linux/amd64:wsl-rootfs" in platforms, "missing linux/amd64:wsl-rootfs"
+          assert "linux/amd64:wsl-vhdx" in platforms, "missing linux/amd64:wsl-vhdx"
           if seeded_arm64:
               assert "linux/arm64:oci" in platforms, "merged manifest dropped existing linux/arm64:oci entry"
           print("Merged runtime manifest platforms:", sorted(platforms.keys()))
@@ -316,7 +322,7 @@ jobs:
         run: |
           (
             cd dist/release/runtime/v1
-            sha256sum -c hi0-runtime-v1-amd64.tar.gz.sha256 hi0-runtime-v1-amd64-rootfs.tar.gz.sha256
+            sha256sum -c hi0-runtime-v1-amd64.tar.gz.sha256 hi0-runtime-v1-amd64-rootfs.tar.gz.sha256 hi0-runtime-v1-amd64.vhdx.gz.sha256
           )
           python3 - <<'PY'
           import json
@@ -327,11 +333,12 @@ jobs:
           platforms = manifest.get("platforms") or {}
 
           expected = [
-              ("linux/amd64:oci", "hi0-runtime-v1-amd64.tar.gz", "gzip"),
-              ("linux/amd64:wsl-rootfs", "hi0-runtime-v1-amd64-rootfs.tar.gz", "gzip"),
+              ("linux/amd64:oci", "hi0-runtime-v1-amd64.tar.gz", "gzip", False),
+              ("linux/amd64:wsl-rootfs", "hi0-runtime-v1-amd64-rootfs.tar.gz", "gzip", False),
+              ("linux/amd64:wsl-vhdx", "hi0-runtime-v1-amd64.vhdx.gz", "gzip", True),
           ]
 
-          for platform_key, filename, expected_compression in expected:
+          for platform_key, filename, expected_compression, require_uncompressed_size in expected:
               sidecar_path = out_dir / f"{filename}.sha256"
               sidecar_line = sidecar_path.read_text(encoding="utf-8").strip()
               parts = sidecar_line.split()
@@ -355,6 +362,11 @@ jobs:
                   f"URL mismatch for {platform_key}: "
                   f"expected URL ending in '/{filename}', got {manifest_url!r}"
               )
+              if require_uncompressed_size:
+                  uncompressed_size = entry.get("uncompressedSizeBytes")
+                  assert isinstance(uncompressed_size, int) and uncompressed_size > 0, (
+                      f"Missing or invalid uncompressedSizeBytes for {platform_key}: {uncompressed_size!r}"
+                  )
               print(f"Verified {filename} ({platform_key}): {sidecar_sha}")
           PY
 
@@ -364,6 +376,8 @@ jobs:
         with:
           name: hi0-runtime-linux-amd64-release-assets
           path: |
+            dist/release/runtime/v1/hi0-runtime-v1-amd64.vhdx.gz
+            dist/release/runtime/v1/hi0-runtime-v1-amd64.vhdx.gz.sha256
             dist/release/runtime/v1/hi0-runtime-v1-amd64-rootfs.tar.gz
             dist/release/runtime/v1/hi0-runtime-v1-amd64-rootfs.tar.gz.sha256
             dist/release/runtime/v1/hi0-runtime-v1-amd64.tar.gz
@@ -410,6 +424,7 @@ jobs:
           expected_assets = {
               "linux/amd64:oci": "hi0-runtime-v1-amd64.tar.gz",
               "linux/amd64:wsl-rootfs": "hi0-runtime-v1-amd64-rootfs.tar.gz",
+              "linux/amd64:wsl-vhdx": "hi0-runtime-v1-amd64.vhdx.gz",
           }
 
           for platform_key, filename in expected_assets.items():
@@ -444,6 +459,7 @@ jobs:
           subject-path: |
             release-assets/hi0-runtime-v1-amd64.tar.gz
             release-assets/hi0-runtime-v1-amd64-rootfs.tar.gz
+            release-assets/hi0-runtime-v1-amd64.vhdx.gz
 
       - name: Publish amd64 runtime mirror to GitHub Release
         env:
@@ -451,6 +467,8 @@ jobs:
         run: |
           gh release upload runtime-v1-amd64 \
             --repo "${GITHUB_REPOSITORY}" \
+            release-assets/hi0-runtime-v1-amd64.vhdx.gz \
+            release-assets/hi0-runtime-v1-amd64.vhdx.gz.sha256 \
             release-assets/hi0-runtime-v1-amd64-rootfs.tar.gz \
             release-assets/hi0-runtime-v1-amd64-rootfs.tar.gz.sha256 \
             release-assets/hi0-runtime-v1-amd64.tar.gz \

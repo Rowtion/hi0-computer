@@ -16,6 +16,17 @@ const here = dirname(fileURLToPath(import.meta.url));
 const defaultStaticDir = resolve(here, '../../../apps/space-console/dist');
 
 async function main() {
+  let activeShutdown: ((code: number) => Promise<void>) | null = null;
+  registerProcessFaultHandlers(process, {
+    onFatalException: () => {
+      if (activeShutdown) {
+        void activeShutdown(1);
+      } else {
+        process.exit(1);
+      }
+    },
+  });
+
   const cloudLocal = process.env.HI0_CLOUD_LOCAL === '1';
   const preferredHubPort = Number(
     process.env.HI0_HUB_PORT ?? (cloudLocal ? 8080 : DEFAULT_HI0_HUB_PORT),
@@ -186,13 +197,9 @@ async function main() {
   const shutdown = createCliShutdownHandler({
     close: () => hub.close(),
   });
+  activeShutdown = shutdown;
   process.on('SIGINT', () => void shutdown(0));
   process.on('SIGTERM', () => void shutdown(0));
-  registerProcessFaultHandlers(process, {
-    onFatalException: () => {
-      void shutdown(1);
-    },
-  });
 
   // When launched by Hi0.app with a stdin watchdog pipe, exit automatically if the parent dies (e.g. SIGKILL)
   if (process.env.HI0_PARENT_STDIN_WATCH === '1') {

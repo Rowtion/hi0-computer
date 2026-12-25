@@ -11,6 +11,7 @@ import {
   isFatalLiveErrorCode,
   isNormalWebSocketCloseCode,
   LiveTransportSupervisor,
+  WebSocketReadinessTracker,
 } from '../src/managed-agent/live-transport-supervisor';
 
 function sleep(ms: number): Promise<void> {
@@ -566,6 +567,116 @@ test('dispatchWebRtcDataChannelSend detects false sendEvent return after DC drop
   assert.equal(failures.length, 1);
   assert.equal(failures[0]?.code, 'webrtc_dc_send_failed');
   assert.equal(GEMINI_LIVE_WEBRTC_DATA_CHANNEL_LABEL, 'events');
+
+  supervisor.dispose();
+});
+
+test('WebSocketReadinessTracker keeps startup waiters alive across transient retries and unblocks on retried open or terminal failure', async () => {
+  const tracker = new WebSocketReadinessTracker();
+  const attempt1 = tracker.beginAttempt();
+  assert.equal(attempt1, 1);
+  assert.equal(tracker.currentState, 'pending');
+
+  const readyPromise = tracker.waitUntilReady();
+
+  // Transient disconnect during retry must NOT settle readyPromise to false
+  assert.equal(tracker.markRetrying(attempt1), true);
+  assert.equal(tracker.currentState, 'pending');
+
+  // Retry starts attempt #2; stale events for attempt #1 are ignored
+  const attempt2 = tracker.beginAttempt();
+  assert.equal(attempt2, 2);
+  assert.equal(tracker.markOpened(attempt1), false);
+  assert.equal(tracker.markRetrying(attempt1), false);
+  assert.equal(tracker.currentState, 'pending');
+
+  // Attempt #2 opens -> resolves pending and future waiters to true
+  assert.equal(tracker.markOpened(attempt2), true);
+  assert.equal(tracker.currentState, 'open');
+  assert.equal(await readyPromise, true);
+  assert.equal(await tracker.waitUntilReady(), true);
+
+  // Terminal failure on a separate tracker unblocks waiters with false and blocks future opens
+  const failedTracker = new WebSocketReadinessTracker();
+  const failedAttempt = failedTracker.beginAttempt();
+  const failedWait = failedTracker.waitUntilReady();
+  failedTracker.markTerminalFailure();
+  assert.equal(failedTracker.currentState, 'failed');
+  assert.equal(await failedWait, false);
+  assert.equal(await failedTracker.waitUntilReady(), false);
+  assert.equal(failedTracker.markOpened(failedAttempt), false);
+  assert.equal(failedTracker.beginAttempt(), failedAttempt);
+});
+
+test('LiveTransportSupervisor + WebSocketReadinessTracker early retry transitions to websocket fallback, enables live.ready deadline, and fails readiness on exhaustion', async () => {
+  let transportMode: 'webrtc' | 'websocket' = 'webrtc';
+  const fallbackEvents: Array<{ reason: string; from: 'webrtc'; to: 'websocket' }> = [];
+  const timeouts: Array<{ phase: string; attempt: number }> = [];
+  const tracker = new WebSocketReadinessTracker();
+  let activeAttempt = tracker.beginAttempt();
+
+  const supervisor = new LiveTransportSupervisor({
+    epoch: 11,
+    wsOpenTimeoutMs: 50,
+    liveReadyTimeoutMs: 60,
+    maxRetries: 1,
+    retryBaseDelayMs: 20,
+    retryMaxDelayMs: 40,
+    retryJitterRatio: 0,
+    onFallbackTransition: (info) => fallbackEvents.push(info),
+    onHandshakeTimeout: (info) => {
+      timeouts.push({ phase: info.phase, attempt: info.attempt });
+      const outcome = supervisor.handleWebSocketDisconnect({
+        code: 4008,
+        reason: `timeout:${info.phase}`,
+        isTimeout: true,
+        errorCode: info.phase === 'ws_open' ? 'ws_open_timeout' : 'live_ready_timeout',
+      });
+      if (outcome === 'retrying') {
+        tracker.markRetrying(activeAttempt);
+      } else if (outcome !== 'ignored') {
+        tracker.markTerminalFailure();
+      }
+    },
+    onRetryDue: ({ attempt, maxRetries, reason }) => {
+      if (transportMode === 'webrtc') {
+        supervisor.beginFallbackToWebSocket(`ws_retry_${attempt}/${maxRetries}:${reason}`);
+        transportMode = 'websocket';
+      }
+      activeAttempt = tracker.beginAttempt();
+      supervisor.beginWsOpenDeadline(50);
+    },
+    onExhausted: () => {
+      tracker.markTerminalFailure();
+    },
+  });
+
+  const startupWait = tracker.waitUntilReady();
+
+  // Initial 'webrtc' WS closes abnormally before mic permission resolves -> retry #1 scheduled
+  assert.equal(
+    supervisor.handleWebSocketDisconnect({ code: 1006, reason: 'early_disconnect' }),
+    'retrying',
+  );
+  tracker.markRetrying(activeAttempt);
+
+  // Wait for retry #1 to fire and transition transportMode -> 'websocket'
+  await sleep(40);
+  assert.equal(transportMode, 'websocket');
+  assert.equal(supervisor.hasFallbackTriggered, true);
+  assert.equal(fallbackEvents.length, 1);
+
+  // Retried 'websocket' socket opens -> starts live.ready deadline and satisfies startupWait
+  tracker.markOpened(activeAttempt);
+  supervisor.markWsOpened({ startReadyDeadline: transportMode === 'websocket', readyTimeoutMs: 60 });
+  assert.equal(await startupWait, true);
+
+  // If live.ready never arrives on the retried websocket socket, live_ready deadline fires and exhausts
+  await sleep(90);
+  assert.equal(timeouts.length, 1);
+  assert.equal(timeouts[0]?.phase, 'live_ready');
+  assert.equal(tracker.currentState, 'failed');
+  assert.equal(await tracker.waitUntilReady(), false);
 
   supervisor.dispose();
 });

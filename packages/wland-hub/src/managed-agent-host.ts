@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdtempSync, statSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { extname, join, posix, resolve } from 'node:path';
@@ -88,6 +88,8 @@ import {
   ManagedTaskScheduler,
   type ManagedScheduleCreateInput,
   type ManagedScheduleDispatchInfo,
+  type ManagedSchedulePromoteInput,
+  type ManagedSchedulePromoteResult,
   type ManagedScheduleUpdatePatch,
   type ManagedTaskEnqueueInput,
   type ManagedTaskSchedulerBackend,
@@ -380,7 +382,7 @@ export interface ManagedAgentBackend {
   } | null;
   getLiveExecutionSnapshot?(
     sessionId: string,
-    options?: { includeStageFrame?: boolean },
+    options?: { includeStageFrame?: boolean; includeRecentMessages?: boolean },
   ): Promise<ManagedLiveExecutionSnapshot>;
   synthesizeIntelligentUi?(
     sessionId: string,
@@ -427,6 +429,10 @@ export interface ManagedAgentBackend {
     scheduleId: string,
     info: ManagedScheduleDispatchInfo,
   ): ManagedTaskSchedule | null;
+  promoteSchedule?(
+    scheduleId: string,
+    input: ManagedSchedulePromoteInput,
+  ): ManagedSchedulePromoteResult | null;
   deleteSchedule?(scheduleId: string): boolean;
   hasActiveTurn?(): boolean;
   getRunningSessionId?(): string | null;
@@ -692,7 +698,7 @@ export interface ManagedAgentHost {
   } | null;
   getLiveExecutionSnapshot(
     sessionId: string,
-    options?: { includeStageFrame?: boolean },
+    options?: { includeStageFrame?: boolean; includeRecentMessages?: boolean },
   ): Promise<ManagedLiveExecutionSnapshot>;
   synthesizeIntelligentUi(
     sessionId: string,
@@ -787,11 +793,11 @@ export interface ConvertMcpToolResponseOptions {
  * Enforces the 48 KiB (`TOOL_RESULT_INLINE_MAX_BYTES`) inline text ceiling by spilling oversized
  * payloads to `/workspace/.hi0/tool-results/<id>.json` and returning a valid JSON descriptor.
  */
-export function convertMcpToolResponseToFxResult(
+export async function convertMcpToolResponseToFxResult(
   toolName: string,
   rawResult: ToolResponse<unknown>,
   options?: ConvertMcpToolResponseOptions,
-): string | FxToolResult {
+): Promise<string | FxToolResult> {
   const formatted = formatToolCallJsonRpcResult(toolName, rawResult);
   const textParts: string[] = [];
   const images: SandboxImageAttachment[] = [];
@@ -824,7 +830,7 @@ export function convertMcpToolResponseToFxResult(
   if (Buffer.byteLength(text, 'utf8') > TOOL_RESULT_INLINE_MAX_BYTES) {
     const spillId =
       options?.spillId || `${toolName}_${Date.now().toString(36)}_${randomBytes(4).toString('hex')}`;
-    const descriptor = spillJsonPayloadToWorkspace(text, {
+    const descriptor = await spillJsonPayloadToWorkspace(text, {
       workspaceDir: options?.workspaceDir,
       runId: spillId,
     });
@@ -2507,7 +2513,8 @@ function createDefaultInMemoryBackend(
         sessionId,
         ...(rec?.title ? { sessionTitle: rec.title } : {}),
         isRunning,
-        recentMessages: rec ? rec.messages.slice(-6) : [],
+        recentMessages:
+          snapOpts?.includeRecentMessages !== false && rec ? rec.messages.slice(-6) : [],
         activeTurn: null,
         stageFrame,
       };
@@ -2820,6 +2827,20 @@ function createDefaultInMemoryBackend(
         schedule: { ...updated },
       });
       return { ...updated };
+    },
+    promoteSchedule(scheduleId, input) {
+      const existing = taskSchedules.get(scheduleId);
+      if (!existing) return null;
+      const task = this.enqueueTask!({
+        ...input.task,
+        scheduleId,
+      });
+      const schedule = this.markScheduleDispatched!(scheduleId, {
+        ...input.dispatch,
+        queuedTaskId: task.id,
+        sessionId: input.dispatch.sessionId ?? task.sessionId,
+      })!;
+      return { task, schedule };
     },
     deleteSchedule(scheduleId) {
       const existing = taskSchedules.get(scheduleId);
@@ -3292,7 +3313,7 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
             signal: context.signal,
           });
           const wsRoot = deps.getCurrentSpaceState().spaceDir || deps.workspaceDir;
-          const converted = convertMcpToolResponseToFxResult(name, rawRes, {
+          const converted = await convertMcpToolResponseToFxResult(name, rawRes, {
             workspaceDir: wsRoot,
             spillId: `${name}_${context.executionId || randomUUID()}`,
           });
@@ -3388,7 +3409,18 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
           try {
             const rel = item.path.replace(/^\/workspace\/?/, '').replace(/^\/+/, '');
             const abs = resolveSafeSpacePath(wsRoot, rel, extraRoots);
-            if (!existsSync(abs) || statSync(abs).isDirectory()) {
+            let itemStat: Awaited<ReturnType<typeof stat>> | null = null;
+            try {
+              itemStat = await stat(abs);
+            } catch (err) {
+              const code = (err as NodeJS.ErrnoException)?.code;
+              if (code === 'ENOENT' || code === 'ENOTDIR') {
+                itemStat = null;
+              } else {
+                throw err;
+              }
+            }
+            if (!itemStat || itemStat.isDirectory()) {
               return {
                 type: 'libfx.tool-result',
                 text: `[NOT_FOUND] Deliverable file does not exist or is a directory: ${item.path}`,
@@ -4077,7 +4109,8 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
         sessionId,
         ...(sess?.title ? { sessionTitle: sess.title } : {}),
         isRunning: sess?.status === 'running',
-        recentMessages: sess?.messages?.slice(-6) ?? [],
+        recentMessages:
+          snapOpts?.includeRecentMessages !== false ? (sess?.messages?.slice(-6) ?? []) : [],
         activeTurn: null,
         stageFrame,
       };
