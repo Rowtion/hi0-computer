@@ -1,6 +1,10 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import type { FxAgentHostTool } from 'libfx';
+import {
+  buildRecallHistoryParametersSchema,
+  buildRememberPreferenceParametersSchema,
+} from './tool-schemas.js';
 import { redactSecrets } from './untrusted.js';
 import type {
   ForgetUserProfileResult,
@@ -1520,24 +1524,7 @@ export function createCoreSharedCapabilities(
       name: 'recall_history',
       description:
         'Search past voice and text conversations by keyword or recent timeline when the user asks about something discussed earlier.',
-      parameters: {
-        type: 'object',
-        properties: {
-          query: {
-            type: 'string',
-            description: 'Optional search keywords (omit to list recent turns).',
-          },
-          days: {
-            type: 'number',
-            description: 'Optional lookback window in days (e.g. 1, 7, 30).',
-          },
-          limit: {
-            type: 'number',
-            description: 'Max results to return (1–15, default 6).',
-          },
-        },
-        additionalProperties: false,
-      },
+      parameters: buildRecallHistoryParametersSchema({ additionalProperties: false }),
       exposure: 'both',
       idempotent: true,
       writes: false,
@@ -1562,22 +1549,7 @@ export function createCoreSharedCapabilities(
       name: 'remember_preference',
       description:
         'Save or forget a lasting user preference, personal detail, or custom name/nickname (for the user or for Hi0 itself) in the private host profile. Call whenever the user asks to remember, forget, or change how to address each other.',
-      parameters: {
-        type: 'object',
-        properties: {
-          action: {
-            type: 'string',
-            enum: ['remember', 'forget'],
-            description: '"remember" to save a lasting preference, or "forget" to remove matching entries.',
-          },
-          fact: {
-            type: 'string',
-            description: 'Concise preference/fact to save or keyword to forget.',
-          },
-        },
-        required: ['action', 'fact'],
-        additionalProperties: false,
-      },
+      parameters: buildRememberPreferenceParametersSchema({ additionalProperties: false }),
       exposure: 'both',
       idempotent: false,
       writes: true,

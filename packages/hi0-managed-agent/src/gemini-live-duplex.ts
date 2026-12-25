@@ -1,5 +1,4 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { SETTINGS_OPEN_TARGETS } from '@hi0/protocol';
 import {
   formatLiveExecutionSnapshot,
   type ManagedDuplexAudioAttachOptions,
@@ -28,6 +27,12 @@ import {
   type LiveFunctionToolDeclaration,
   type SharedCapabilityRegistry,
 } from './shared-capabilities.js';
+import {
+  buildHi0SystemSettingsParametersSchema,
+  buildRecallHistoryParametersSchema,
+  buildRememberPreferenceParametersSchema,
+  buildSynthesizeIntelligentUiParametersSchema,
+} from './tool-schemas.js';
 import { redactSecrets } from './untrusted.js';
 
 export const GEMINI_LIVE_DUPLEX_DEFAULT_MODEL = 'gemini-live-duplex-1';
@@ -706,149 +711,13 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
     name: 'configure_system',
     description:
       'Inspect live Hi0 OS status (set inspect=true) or immediately change Hi0 preferences: voice, subtitles, theme, wallpaper, network mode, language, Spirit Orb appearance/color/eyes/ring (including white, black, or any custom color), or settings tab.',
-    parameters: {
-      type: 'object',
-      properties: {
-        inspect: {
-          type: 'boolean',
-          description:
-            'Set true to read live Hi0 OS telemetry (version, workspace path, VM CPU/RAM/disk, network mode, active models, connected MCP clients, theme, wallpaper, voice, subtitles).',
-        },
-        voice: {
-          type: 'string',
-          description:
-            'Voice ID ("Zephyr", "Aoede", "Kore", "Leda", "Puck", "Charon", "Orus", "Fenrir") or intent ("next", "female", "male", "warm", "calm", "deep", "bright"). Pass "next" if unspecified.',
-        },
-        subtitleAction: {
-          type: 'string',
-          enum: ['increase', 'decrease', 'reset', 'hide', 'show'],
-          description: 'Adjust subtitle size or visibility.',
-        },
-        fontSize: {
-          type: 'number',
-          description: 'Subtitle font size in pixels (16–64).',
-        },
-        subtitleScale: {
-          type: 'number',
-          description: 'Relative subtitle scale multiplier (e.g. 1.25 or 0.8).',
-        },
-        subtitleColor: {
-          type: 'string',
-          description: 'Subtitle color ("auto", "white", "amber", "cyan", "red", or "#RRGGBB").',
-        },
-        subtitlePlacement: {
-          type: 'string',
-          enum: ['top', 'bottom'],
-          description: 'Subtitle placement.',
-        },
-        subtitlesVisible: {
-          type: 'boolean',
-          description: 'Show or hide subtitles.',
-        },
-        theme: {
-          type: 'string',
-          enum: ['light', 'dark', 'system'],
-          description: 'Color theme.',
-        },
-        wallpaper: {
-          type: 'string',
-          description:
-            'Wallpaper preset ("alpine-mist", "abyss-sea", "amber-dusk", "forest-veil", "glacier-silk", "paper-morning", "solid-dark", "solid-light", "random") or a /workspace image path.',
-        },
-        wallpaperPath: {
-          type: 'string',
-          description:
-            'Path to a PNG/JPEG/WebP/AVIF/GIF image inside /workspace (e.g. "/workspace/out/wallpaper.png" or "input/photo.jpg") to set as custom desktop wallpaper.',
-        },
-        networkMode: {
-          type: 'string',
-          enum: ['all', 'allowlist', 'none'],
-          description: 'Outbound network access mode ("all" = open internet, "allowlist", "none" = offline).',
-        },
-        allowedDomains: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'Allowed outbound domains when networkMode is "allowlist".',
-        },
-        language: {
-          type: 'string',
-          enum: ['zh-Hans', 'en'],
-          description: 'UI language.',
-        },
-        orbPreset: {
-          type: 'string',
-          enum: ['ink', 'cloud', 'auto', 'nebula', 'slate', 'cobalt', 'jade', 'amber', 'custom'],
-          description:
-            'Spirit Orb style preset: "cloud" (pure white sphere), "ink" (black), "auto" (match theme), "nebula" (black with glowing ring), "slate" (gray), "cobalt" (deep blue), "jade" (pale green), "amber" (warm cream/gold), or "custom" with custom colors.',
-        },
-        orbBodyColor: {
-          type: 'string',
-          description:
-            'Custom Spirit Orb body color (hex "#RRGGBB" or color name like "white", "pink", "purple", "red", "blue", "green", "gold").',
-        },
-        orbAccentColor: {
-          type: 'string',
-          description: 'Custom Spirit Orb accent / rim / nebula-ring color (hex "#RRGGBB" or color name).',
-        },
-        orbEyeColor: {
-          type: 'string',
-          description: 'Custom Spirit Orb eye color (hex "#RRGGBB" or color name). Auto-contrasted if omitted.',
-        },
-        orbSilhouette: {
-          type: 'string',
-          enum: ['sphere', 'nebula'],
-          description: 'Spirit Orb shape ("sphere" or "nebula" with glowing ring).',
-        },
-        orbEyeStyle: {
-          type: 'string',
-          enum: ['capsule', 'dot', 'oval', 'happy', 'calm', 'spark'],
-          description: 'Spirit Orb eye expression.',
-        },
-        openSettings: {
-          type: 'string',
-          enum: [...SETTINGS_OPEN_TARGETS],
-          description: 'Open or close a Settings tab when requested.',
-        },
-      },
-    },
+    parameters: buildHi0SystemSettingsParametersSchema(),
   },
   {
     name: 'synthesize_intelligent_ui',
     description:
       'Generate, display, or refine a visual artifact on the Spatial Canvas. Use kind="dashboard" for fast Apple Editorial briefings, weather cards, comparisons, lists, timelines, charts, or calculators grounded in real fetched sources (include verified figures and dates in contextNotes); use kind="app" for freeform HTML5/SVG/Canvas creations such as playable games, interactive diagrams, posters, landing pages, 3D scenes, or custom visualizers. To update an existing canvas card in place (e.g. switch units or add a comparison), pass its `targetOutputId`. Returns ready:false while generating—do NOT claim it is ready until the completion notice arrives.',
-    parameters: {
-      type: 'object',
-      properties: {
-        goal: {
-          type: 'string',
-          description: 'What the interactive app or card should build or how to refine the target card, in the user’s language.',
-        },
-        kind: {
-          type: 'string',
-          enum: ['auto', 'app', 'dashboard'],
-          description:
-            '"dashboard" for fast declarative editorial cards (weather, metrics, charts, lists, timelines, tables, calculators); "app" for freeform HTML5/SVG/Canvas games, diagrams, landing pages, 3D, or bespoke visuals; "auto" (default) picks automatically.',
-        },
-        targetOutputId: {
-          type: 'string',
-          description:
-            'Optional existing canvas card `outputId` (e.g. `iui_abc12345`) to refine in place instead of spawning a new card.',
-        },
-        title: {
-          type: 'string',
-          description: 'Card or app title.',
-        },
-        contextNotes: {
-          type: 'string',
-          description: 'Key rules, features, facts, or constraints to include.',
-        },
-        saveToOutputs: {
-          type: 'boolean',
-          description: 'Archive to `/workspace/out/` (default true).',
-        },
-      },
-      required: ['goal'],
-    },
+    parameters: buildSynthesizeIntelligentUiParametersSchema(),
   },
   {
     name: 'get_current_time',
@@ -926,43 +795,13 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
     name: 'recall_history',
     description:
       'Search past voice and text conversations by keyword or recent timeline when the user asks about something discussed earlier.',
-    parameters: {
-      type: 'object',
-      properties: {
-        query: {
-          type: 'string',
-          description: 'Optional search keywords (omit to list recent turns).',
-        },
-        days: {
-          type: 'number',
-          description: 'Optional lookback window in days (e.g. 1, 7, 30).',
-        },
-        limit: {
-          type: 'number',
-          description: 'Max results to return (1–15, default 6).',
-        },
-      },
-    },
+    parameters: buildRecallHistoryParametersSchema(),
   },
   {
     name: 'remember_preference',
     description:
       'Save or forget a lasting user preference, personal detail, or custom name/nickname (for the user or for Hi0 itself) in `.hi0/USER_PROFILE.md`. Call whenever the user asks to remember, forget, or change how to address each other (including giving Hi0 a nickname/alias).',
-    parameters: {
-      type: 'object',
-      properties: {
-        action: {
-          type: 'string',
-          enum: ['remember', 'forget'],
-          description: '"remember" to save a lasting preference, or "forget" to remove matching entries.',
-        },
-        fact: {
-          type: 'string',
-          description: 'Concise preference/fact to save or keyword to forget.',
-        },
-      },
-      required: ['action', 'fact'],
-    },
+    parameters: buildRememberPreferenceParametersSchema(),
   },
 ];
 

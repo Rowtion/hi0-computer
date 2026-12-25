@@ -4,6 +4,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import {
+  buildHi0SystemSettingsParametersSchema,
+  buildSynthesizeIntelligentUiParametersSchema,
+} from '@hi0/managed-agent';
+import {
   createHubSharedCapabilities,
   createVerifiedLocationResolver,
   executeHostClipboard,
@@ -14,6 +18,7 @@ import {
   type FiredHi0Timer,
   type StageControlBroadcastPayload,
 } from '../src/shared-runtime-capabilities.js';
+import { createHi0SystemSettingsTool } from '../src/system-agent-control.js';
 
 describe('Hub shared runtime capabilities', () => {
   it('Hi0TimerManager sets, lists, cancels, persists, and fires timers cleanly', async () => {
@@ -467,6 +472,75 @@ describe('Hub shared runtime capabilities', () => {
       assert.equal(appFinal.kind, 'html');
       assert.match(String(appFinal.html ?? ''), /<style data-hi0-tokens>/);
       assert.match(String(appFinal.previewUrl ?? ''), /^http:\/\/127\.0\.0\.1:59001\/preview\//);
+    } finally {
+      bundle.timerManager.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps hi0_system_settings and synthesize_intelligent_ui schemas aligned with @hi0/managed-agent', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'hi0-schema-parity-'));
+    const bundle = createHubSharedCapabilities({
+      dataDir: dir,
+      getWorkspaceDir: () => dir,
+      resolveGeminiCredentials: () => null,
+      getPlaybackVolume: () => 1,
+      setPlaybackVolume: () => {},
+      enableOsNotification: false,
+      recallHistory: () => [],
+      rememberPreference: () => ({ ok: true }),
+      broadcastSpatialDeliverable: () => {},
+      synthesizeIntelligentUi: async () => ({
+        ok: true,
+        outputId: 'iui_test',
+        sessionId: 'sess_test',
+        mode: 'dashboard',
+        rawText: '{}',
+        durationMs: 1,
+        model: 'mock',
+      }),
+    });
+
+    try {
+      const systemSettingsTool = createHi0SystemSettingsTool({
+        getSystemPreferences: () => ({
+          language: 'en',
+          resourceQuota: { cpuCores: 4, memoryGb: 4 },
+          network: { mode: 'all', allowedDomains: [], followHostProxy: false, cnMirror: false },
+          scenes: [],
+        }),
+        saveSystemPreferences: () => {},
+        getCurrentTheme: () => 'dark',
+      });
+
+      const voiceSystemSchema = buildHi0SystemSettingsParametersSchema();
+      const workerSystemSchema = buildHi0SystemSettingsParametersSchema({
+        additionalProperties: true,
+      });
+      assert.deepEqual(systemSettingsTool.inputSchema, workerSystemSchema);
+      assert.deepEqual(
+        (systemSettingsTool.inputSchema as { properties?: Record<string, unknown> }).properties,
+        (voiceSystemSchema as { properties?: Record<string, unknown> }).properties,
+      );
+      const props = (systemSettingsTool.inputSchema as { properties: Record<string, unknown> })
+        .properties;
+      assert.ok('inspect' in props);
+      assert.ok('action' in props);
+      assert.ok('orbDefaultInteraction' in props);
+      assert.ok('subtitleScale' in props);
+
+      const synthSpec = bundle.registry.get('synthesize_intelligent_ui');
+      assert.ok(synthSpec);
+      assert.equal(synthSpec.exposure, 'worker_only');
+      assert.deepEqual(synthSpec.parameters, buildSynthesizeIntelligentUiParametersSchema());
+      assert.ok(
+        bundle.registry.toFxHostTools().some((tool) => tool.name === 'synthesize_intelligent_ui'),
+      );
+      assert.ok(
+        !bundle.registry
+          .toLiveFunctionSpecs()
+          .some((tool) => tool.name === 'synthesize_intelligent_ui'),
+      );
     } finally {
       bundle.timerManager.dispose();
       rmSync(dir, { recursive: true, force: true });
