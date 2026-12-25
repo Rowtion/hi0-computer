@@ -1001,14 +1001,69 @@ pub fn attach_hub_stdout_bridge<F>(
     });
 }
 
+/// Returns `true` when `node --version` output indicates a Node 20..24 runtime where V8 WebAssembly
+/// JSPI (`WebAssembly.Suspending`, required by `libfx` on `win32-x64`) is gated behind
+/// `--experimental-wasm-jspi`. Node 25+ enables JSPI unflagged and removes the CLI option.
+pub fn parse_node_version_needs_jspi_flag(version_stdout: &str) -> bool {
+    let trimmed = version_stdout.trim().trim_start_matches('v');
+    let Some(major_str) = trimmed.split('.').next() else {
+        return false;
+    };
+    matches!(major_str.parse::<u32>(), Ok(20..=24))
+}
+
+#[cfg(windows)]
+fn node_requires_experimental_wasm_jspi(node_path: &Path) -> bool {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, bool>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(&cached) = guard.get(node_path) {
+            return cached;
+        }
+    }
+    if !node_path.is_file() {
+        return false;
+    }
+
+    let mut probe = Command::new(node_path);
+    probe
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+
+    let needs_flag = probe
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            parse_node_version_needs_jspi_flag(&stdout)
+        })
+        .unwrap_or(false);
+
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(node_path.to_path_buf(), needs_flag);
+    }
+    needs_flag
+}
+
 pub fn build_hub_process_command(
     runtime: &ResolvedRuntime,
     hub_port: u16,
     session_token: &str,
 ) -> Command {
     let mut cmd = Command::new(&runtime.node_path);
-    cmd.current_dir(&runtime.root)
-        .arg(&runtime.cli_path)
+    cmd.current_dir(&runtime.root);
+    #[cfg(windows)]
+    if node_requires_experimental_wasm_jspi(&runtime.node_path) {
+        cmd.arg("--experimental-wasm-jspi");
+    }
+    cmd.arg(&runtime.cli_path)
         .env("HI0_HUB_PORT", hub_port.to_string())
         .env("HI0_HUB_PORT_STRICT", "1")
         .env("HI0_HUB_SESSION_TOKEN", session_token)
@@ -1281,5 +1336,15 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_node_versions_requiring_experimental_wasm_jspi_flag() {
+        assert!(super::parse_node_version_needs_jspi_flag("v22.14.0\r\n"));
+        assert!(super::parse_node_version_needs_jspi_flag("v22.15.0\n"));
+        assert!(super::parse_node_version_needs_jspi_flag("v24.1.0"));
+        assert!(!super::parse_node_version_needs_jspi_flag("v25.0.0"));
+        assert!(!super::parse_node_version_needs_jspi_flag("v26.15.0"));
+        assert!(!super::parse_node_version_needs_jspi_flag(""));
     }
 }

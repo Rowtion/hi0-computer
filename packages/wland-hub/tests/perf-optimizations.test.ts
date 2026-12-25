@@ -884,6 +884,216 @@ test('recordKernelToolActivity computes async workspaceDiff and emits it on acti
   }
 });
 
+test('getLiveToolActivity is zero-I/O sync by default and uses bounded async I/O when includeRecentFiles is opted in', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-live-recent-'));
+  const oldTime = new Date(Date.now() - 3_600_000);
+  // Populate 5,000 unmodified files across 10 directories at depth 1
+  for (let d = 0; d < 10; d += 1) {
+    const sub = join(tmp, `dir_${d}`);
+    mkdirSync(sub, { recursive: true });
+    for (let i = 0; i < 500; i += 1) {
+      const p = join(sub, `old_${i}.txt`);
+      writeFileSync(p, `old file ${i}`);
+      utimesSync(p, oldTime, oldTime);
+    }
+  }
+
+  let currentWsRoot: string | undefined = tmp;
+  const activityLog: ActivityEntry[] = [];
+  let capturedGetLiveToolActivity:
+    | ((
+        sessionId: string,
+        activeToolName?: string,
+        options?: { includeRecentFiles?: boolean },
+      ) => unknown)
+    | undefined;
+
+  const host = createManagedAgentHost({
+    baseDataDir: tmp,
+    workspaceDir: tmp,
+    arbiter: new InputArbiter({ initialState: 'AGENT_CONTROL' }),
+    osUsers: new OsUserManager(),
+    shellRuns: new ShellRunRegistry(),
+    declaredOutputs: new DeclaredOutputsStore({ getSpaceDir: () => currentWsRoot ?? tmp }),
+    activityLog,
+    vm: {
+      status: async () => ({
+        runtime: 'apple-container',
+        vmName: 'hi0-test-vm',
+        image: 'hi0-runtime:v1',
+        guestArch: 'arm64',
+        vmRunning: true,
+        waylandReady: false,
+        firewallActive: true,
+        blockedCidrs: [],
+        workspaceDir: tmp,
+        apps: [],
+      }),
+      execShell: async () => ({
+        exitCode: 0,
+        stdout: '',
+        stderr: '',
+        cwd: '/workspace',
+        user: 'guiuser' as const,
+      }),
+    },
+    getSessionTracker: () => null,
+    getCurrentSpaceState: () => ({
+      initialized: true,
+      spaceDir: currentWsRoot ?? '',
+      defaultSpaceDir: tmp,
+      linkedFolders: [],
+    }),
+    getEffectiveSpaceRoots: () => [],
+    listOutputsWithOwners: async () => [],
+    recordMcpClient: () => 'hi0-builtin',
+    getLastHumanClientId: () => 'human',
+    setLastHumanClientId: () => {},
+    settleExternalAgentIdle: () => false,
+    runMcpTool: async () => ({
+      ok: true,
+      data: {},
+      epoch: 0,
+      controlState: 'AGENT_CONTROL',
+      disposition: { delivery: 'confirmed', retry: 'safe' },
+    }),
+    nextSeq: () => 1,
+    makeStateEvent: () => ({
+      type: 'session.state',
+      seq: 1,
+      state: 'AGENT_CONTROL',
+      epoch: 0,
+      controllerClientId: null,
+      locked: false,
+    }),
+    broadcastControlEvent: () => {},
+    broadcastActivityEvent: () => {},
+    backend: (ctx) => {
+      capturedGetLiveToolActivity = ctx.getLiveToolActivity;
+      return {
+        isConfigured: () => false,
+        getPublicConfig: () => ({}) as never,
+        getActiveSession: () => null,
+        listSessions: () => [],
+        close: async () => {},
+      } as never;
+    },
+  });
+
+  try {
+    assert.ok(capturedGetLiveToolActivity, 'Expected factoryCtx.getLiveToolActivity');
+
+    // 1. Idle session with default / includeRecentFiles: false returns null synchronously
+    const idleDefault = capturedGetLiveToolActivity('sess_idle');
+    assert.equal(idleDefault, null);
+    const idleFalse = capturedGetLiveToolActivity('sess_idle', 'shell', {
+      includeRecentFiles: false,
+    });
+    assert.equal(idleFalse, null);
+
+    // 2. Running tool with includeRecentFiles: false returns synchronously with zero FS I/O
+    activityLog.push({
+      actionId: 'act_hb_1',
+      sessionId: 'sess_active',
+      client: 'hi0-builtin',
+      status: 'running',
+      tier: 'shell',
+      tool: 'shell',
+      summary: 'Running build',
+      startedAt: Date.now(),
+      phaseTitle: 'Compiling workspace',
+      outputTail: 'step 2/4 ok\n',
+    } as unknown as ActivityEntry);
+
+    const t0 = performance.now();
+    const hbSnap = capturedGetLiveToolActivity('sess_active', 'shell', {
+      includeRecentFiles: false,
+    }) as {
+      phaseTitle?: string;
+      stdoutBytes: number;
+      outputTail?: string;
+      recentFiles?: unknown;
+      then?: unknown;
+    } | null;
+    const hbElapsedMs = performance.now() - t0;
+
+    assert.ok(hbSnap && typeof hbSnap.then !== 'function', 'Heartbeat snapshot must be synchronous');
+    assert.equal(hbSnap.phaseTitle, 'Compiling workspace');
+    assert.ok(hbSnap.stdoutBytes > 0);
+    assert.equal(hbSnap.outputTail, 'step 2/4 ok\n');
+    assert.equal(hbSnap.recentFiles, undefined);
+    assert.ok(
+      hbElapsedMs < 5,
+      `Heartbeat getLiveToolActivity must not block event loop (took ${hbElapsedMs.toFixed(2)}ms)`,
+    );
+
+    // 3. Opt-in scan over 5,000 unmodified files returns a Promise, does not block synchronously, and caps scanned entries
+    const tAsyncStart = performance.now();
+    const optInPromise = capturedGetLiveToolActivity('sess_active', 'shell', {
+      includeRecentFiles: true,
+    }) as Promise<{
+      phaseTitle?: string;
+      stdoutBytes: number;
+      outputTail?: string;
+      recentFiles?: Array<{ path: string; preview: string }>;
+    } | null>;
+    const syncDispatchMs = performance.now() - tAsyncStart;
+    assert.equal(typeof optInPromise?.then, 'function', 'Opt-in scan must return a Promise');
+    assert.ok(
+      syncDispatchMs < 5,
+      `Opt-in async scan dispatch should not block event loop (took ${syncDispatchMs.toFixed(2)}ms)`,
+    );
+
+    const optInSnap = await optInPromise;
+    assert.ok(optInSnap);
+    assert.equal(optInSnap.phaseTitle, 'Compiling workspace');
+    assert.equal(optInSnap.recentFiles, undefined);
+
+    // 4. Idle session with 5,000 unmodified files and includeRecentFiles: true still resolves to null
+    activityLog.length = 0;
+    const idleOptIn = await (capturedGetLiveToolActivity('sess_idle', undefined, {
+      includeRecentFiles: true,
+    }) as Promise<unknown>);
+    assert.equal(idleOptIn, null);
+
+    // 5. Missing workspace root (ENOENT) is handled gracefully
+    currentWsRoot = join(tmp, 'does-not-exist');
+    const missingRootSnap = await (capturedGetLiveToolActivity('sess_idle', undefined, {
+      includeRecentFiles: true,
+    }) as Promise<unknown>);
+    assert.equal(missingRootSnap, null);
+
+    // 6. Small workspace with recent files preserves filtering (NUL-byte, dotfile, SKIP_DIRS, size) and secret redaction
+    const smallWs = mkdtempSync(join(tmpdir(), 'hi0-live-recent-small-'));
+    try {
+      currentWsRoot = smallWs;
+      mkdirSync(join(smallWs, 'out'), { recursive: true });
+      mkdirSync(join(smallWs, 'node_modules'), { recursive: true });
+      writeFileSync(join(smallWs, 'out', 'progress.txt'), 'STEP=3 token=sk-secret1234567890abcdef1234567890');
+      writeFileSync(join(smallWs, 'out', 'binary.bin'), Buffer.from([0x41, 0x00, 0x42]));
+      writeFileSync(join(smallWs, 'out', 'empty.txt'), '');
+      writeFileSync(join(smallWs, 'out', 'too-big.txt'), 'x'.repeat(20_000));
+      writeFileSync(join(smallWs, '.hidden.txt'), 'secret hidden');
+      writeFileSync(join(smallWs, 'node_modules', 'pkg.txt'), 'ignored dep');
+
+      const previewSnap = (await capturedGetLiveToolActivity('sess_preview', undefined, {
+        includeRecentFiles: true,
+      })) as { recentFiles?: Array<{ path: string; preview: string }> } | null;
+
+      assert.ok(previewSnap?.recentFiles, 'Expected recentFiles preview');
+      assert.equal(previewSnap.recentFiles.length, 1);
+      assert.equal(previewSnap.recentFiles[0].path, '/workspace/out/progress.txt');
+      assert.match(previewSnap.recentFiles[0].preview, /STEP=3/);
+      assert.doesNotMatch(previewSnap.recentFiles[0].preview, /sk-secret1234567890abcdef1234567890/);
+    } finally {
+      rmSync(smallWs, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  } finally {
+    await host.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
 test('pre-encode RGBA masking + single JPEG pass beats legacy PNG encode + redactPngRegionsAsync in payload bytes on 1440x900 frame', async () => {
   const width = 1440;
   const height = 900;

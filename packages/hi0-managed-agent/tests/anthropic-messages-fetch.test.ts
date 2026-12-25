@@ -750,4 +750,412 @@ describe('anthropic-messages-fetch fidelity bridge with real libfx@0.0.20', () =
     const body = (await res.json()) as { choices: Array<{ message: { content: string } }> };
     assert.equal(body.choices[0]?.message.content, 'recovered-anthropic');
   });
+
+  it('rejects the stream reader, omits data: [DONE], and emits stream_truncated on EOF before message_stop during text streaming', async () => {
+    const diagnostics: ResilientFetchDiagnosticEvent[] = [];
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+
+    const bridgeFetch = createAnthropicMessagesFetch({
+      baseUrl: 'https://user:secret-pass@api.anthropic.com/v1',
+      apiKey: 'sk-ant-secret-header',
+      resilientFetch: {
+        onDiagnostic: (ev) => diagnostics.push(ev),
+      },
+      upstreamFetch: async () => {
+        const truncatedBody = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                `event: message_start\ndata: ${JSON.stringify({
+                  type: 'message_start',
+                  message: {
+                    id: 'msg_trunc_text',
+                    type: 'message',
+                    role: 'assistant',
+                    model: 'claude-sonnet-5-5',
+                    content: [],
+                    stop_reason: null,
+                    usage: { input_tokens: 10, output_tokens: 1 },
+                  },
+                })}\n\n` +
+                  `event: content_block_start\ndata: ${JSON.stringify({
+                    type: 'content_block_start',
+                    index: 0,
+                    content_block: { type: 'text', text: '' },
+                  })}\n\n` +
+                  `event: content_block_delta\ndata: ${JSON.stringify({
+                    type: 'content_block_delta',
+                    index: 0,
+                    delta: { type: 'text_delta', text: 'Partial answer before drop' },
+                  })}\n\n`,
+              ),
+            );
+            // Close upstream prematurely without content_block_stop or message_stop.
+            controller.close();
+          },
+        });
+        return new Response(truncatedBody, {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+        });
+      },
+    });
+
+    const res = await bridgeFetch(
+      'https://user:secret-pass@api.anthropic.com/v1/chat/completions?api_key=sk-secret-query',
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          model: 'claude-sonnet-5-5',
+          stream: true,
+          messages: [{ role: 'user', content: 'hello' }],
+        }),
+      },
+    );
+
+    assert.equal(res.status, 200);
+    assert.ok(res.body);
+    const reader = res.body.getReader();
+    const receivedChunks: string[] = [];
+
+    await assert.rejects(async () => {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        receivedChunks.push(decoder.decode(value, { stream: true }));
+      }
+    }, /message_stop/i);
+
+    const emitted = receivedChunks.join('');
+    assert.equal(emitted.includes('Partial answer before drop'), true);
+    assert.equal(emitted.includes('data: [DONE]'), false);
+    assert.equal(emitted.includes('"finish_reason":"stop"'), false);
+
+    const truncDiag = diagnostics.find((d) => d.type === 'stream_truncated');
+    assert.ok(truncDiag, 'Expected stream_truncated diagnostic');
+    assert.equal(truncDiag.url, 'https://api.anthropic.com/v1/messages');
+    assert.equal(truncDiag.sawMessageStop, false);
+    assert.equal(truncDiag.openBlockCount, 1);
+    const serializedDiag = JSON.stringify(diagnostics);
+    assert.equal(serializedDiag.includes('secret-pass'), false);
+    assert.equal(serializedDiag.includes('sk-secret-query'), false);
+    assert.equal(serializedDiag.includes('sk-ant-secret-header'), false);
+  });
+
+  it('rejects the stream reader, omits data: [DONE], and does not cache thinking signatures on EOF mid-input_json_delta', async () => {
+    const diagnostics: ResilientFetchDiagnosticEvent[] = [];
+    const capturedBodies: Array<Record<string, unknown>> = [];
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+    let callCount = 0;
+
+    const bridgeFetch = createAnthropicMessagesFetch({
+      baseUrl: 'https://api.anthropic.com/v1',
+      apiKey: 'sk-ant-test',
+      resilientFetch: {
+        onDiagnostic: (ev) => diagnostics.push(ev),
+      },
+      upstreamFetch: async (_input: string | URL | Request, init?: RequestInit) => {
+        callCount += 1;
+        if (typeof init?.body === 'string') {
+          capturedBodies.push(JSON.parse(init.body) as Record<string, unknown>);
+        }
+        if (callCount === 1) {
+          const truncatedToolBody = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(
+                encoder.encode(
+                  `event: message_start\ndata: ${JSON.stringify({
+                    type: 'message_start',
+                    message: {
+                      id: 'msg_trunc_tool',
+                      type: 'message',
+                      role: 'assistant',
+                      model: 'claude-sonnet-5-5',
+                      content: [],
+                      stop_reason: null,
+                      usage: { input_tokens: 15, output_tokens: 2 },
+                    },
+                  })}\n\n` +
+                    `event: content_block_start\ndata: ${JSON.stringify({
+                      type: 'content_block_start',
+                      index: 0,
+                      content_block: { type: 'thinking', thinking: '' },
+                    })}\n\n` +
+                    `event: content_block_delta\ndata: ${JSON.stringify({
+                      type: 'content_block_delta',
+                      index: 0,
+                      delta: { type: 'thinking_delta', thinking: 'Planning tool call' },
+                    })}\n\n` +
+                    `event: content_block_delta\ndata: ${JSON.stringify({
+                      type: 'content_block_delta',
+                      index: 0,
+                      delta: { type: 'signature_delta', signature: 'sig_uncommitted_truncated' },
+                    })}\n\n` +
+                    `event: content_block_stop\ndata: ${JSON.stringify({
+                      type: 'content_block_stop',
+                      index: 0,
+                    })}\n\n` +
+                    `event: content_block_start\ndata: ${JSON.stringify({
+                      type: 'content_block_start',
+                      index: 1,
+                      content_block: {
+                        type: 'tool_use',
+                        id: 'toolu_trunc_1',
+                        name: 'run_cmd',
+                        input: {},
+                      },
+                    })}\n\n` +
+                    `event: content_block_delta\ndata: ${JSON.stringify({
+                      type: 'content_block_delta',
+                      index: 1,
+                      delta: { type: 'input_json_delta', partial_json: '{"cmd":"ls' },
+                    })}\n\n`,
+                ),
+              );
+              // Drop connection mid-input_json_delta!
+              controller.close();
+            },
+          });
+          return new Response(truncatedToolBody, {
+            status: 200,
+            headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+          });
+        }
+
+        // Second call verifies thinking signature was NOT cached from the truncated turn.
+        return new Response(
+          JSON.stringify({
+            id: 'msg_followup',
+            type: 'message',
+            role: 'assistant',
+            model: 'claude-sonnet-5-5',
+            content: [{ type: 'text', text: 'ok' }],
+            stop_reason: 'end_turn',
+            usage: { input_tokens: 5, output_tokens: 1 },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      },
+    });
+
+    const res = await bridgeFetch('https://api.anthropic.com/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'claude-sonnet-5-5',
+        stream: true,
+        messages: [{ role: 'user', content: 'run ls' }],
+      }),
+    });
+
+    assert.equal(res.status, 200);
+    assert.ok(res.body);
+    const reader = res.body.getReader();
+    const receivedChunks: string[] = [];
+
+    await assert.rejects(async () => {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        receivedChunks.push(decoder.decode(value, { stream: true }));
+      }
+    }, /message_stop/i);
+
+    const emitted = receivedChunks.join('');
+    assert.equal(emitted.includes('data: [DONE]'), false);
+    assert.equal(emitted.includes('"finish_reason":"tool_calls"'), false);
+
+    const truncDiag = diagnostics.find((d) => d.type === 'stream_truncated');
+    assert.ok(truncDiag, 'Expected stream_truncated diagnostic');
+    assert.equal(truncDiag.sawMessageStop, false);
+    assert.equal(truncDiag.openBlockCount, 1);
+
+    // Send a follow-up request referencing toolu_trunc_1 and verify sig_uncommitted_truncated is not replayed.
+    await bridgeFetch('https://api.anthropic.com/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'claude-sonnet-5-5',
+        stream: false,
+        messages: [
+          { role: 'user', content: 'run ls' },
+          {
+            role: 'assistant',
+            content: null,
+            tool_calls: [
+              {
+                id: 'toolu_trunc_1',
+                type: 'function',
+                function: { name: 'run_cmd', arguments: '{}' },
+              },
+            ],
+          },
+          { role: 'tool', tool_call_id: 'toolu_trunc_1', content: 'err' },
+        ],
+      }),
+    });
+    assert.equal(
+      JSON.stringify(capturedBodies[1] ?? {}).includes('sig_uncommitted_truncated'),
+      false,
+    );
+  });
+
+  it('emits json_parse_error diagnostic and rejects the stream reader on malformed JSON SSE data frame', async () => {
+    const diagnostics: ResilientFetchDiagnosticEvent[] = [];
+    let upstreamCancelled = false;
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+
+    const bridgeFetch = createAnthropicMessagesFetch({
+      baseUrl: 'https://api.anthropic.com/v1',
+      apiKey: 'sk-ant-test',
+      resilientFetch: {
+        onDiagnostic: (ev) => diagnostics.push(ev),
+      },
+      upstreamFetch: async () => {
+        const corruptBody = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                `event: message_start\ndata: ${JSON.stringify({
+                  type: 'message_start',
+                  message: {
+                    id: 'msg_corrupt_1',
+                    type: 'message',
+                    role: 'assistant',
+                    model: 'claude-sonnet-5-5',
+                    content: [],
+                    stop_reason: null,
+                    usage: { input_tokens: 5, output_tokens: 1 },
+                  },
+                })}\n\n` +
+                  `event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"text":"broken\n\n`,
+              ),
+            );
+          },
+          cancel() {
+            upstreamCancelled = true;
+          },
+        });
+        return new Response(corruptBody, {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+        });
+      },
+    });
+
+    const res = await bridgeFetch('https://api.anthropic.com/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'claude-sonnet-5-5',
+        stream: true,
+        messages: [{ role: 'user', content: 'hello' }],
+      }),
+    });
+
+    assert.equal(res.status, 200);
+    assert.ok(res.body);
+    const reader = res.body.getReader();
+    const receivedChunks: string[] = [];
+
+    await assert.rejects(async () => {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        receivedChunks.push(decoder.decode(value, { stream: true }));
+      }
+    }, /Invalid JSON/i);
+
+    assert.equal(receivedChunks.join('').includes('data: [DONE]'), false);
+    assert.equal(upstreamCancelled, true);
+    const parseDiag = diagnostics.find((d) => d.type === 'json_parse_error');
+    assert.ok(parseDiag, 'Expected json_parse_error diagnostic');
+    assert.equal(parseDiag.status, 200);
+    assert.equal(parseDiag.url, 'https://api.anthropic.com/v1/messages');
+  });
+
+  it('preserves valid SSE ping events, comments, empty keepalives, and [DONE] markers without errors', async () => {
+    const diagnostics: ResilientFetchDiagnosticEvent[] = [];
+    const encoder = new TextEncoder();
+
+    const bridgeFetch = createAnthropicMessagesFetch({
+      baseUrl: 'https://api.anthropic.com/v1',
+      apiKey: 'sk-ant-test',
+      resilientFetch: {
+        onDiagnostic: (ev) => diagnostics.push(ev),
+      },
+      upstreamFetch: async () => {
+        const healthyBody = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                `: keep-alive comment\n\n` +
+                  `event: ping\ndata: {"type":"ping"}\n\n` +
+                  `event: message_start\ndata: ${JSON.stringify({
+                    type: 'message_start',
+                    message: {
+                      id: 'msg_keepalive_ok',
+                      type: 'message',
+                      role: 'assistant',
+                      model: 'claude-sonnet-5-5',
+                      content: [],
+                      stop_reason: null,
+                      usage: { input_tokens: 5, output_tokens: 1 },
+                    },
+                  })}\n\n` +
+                  `\n` +
+                  `event: content_block_start\ndata: ${JSON.stringify({
+                    type: 'content_block_start',
+                    index: 0,
+                    content_block: { type: 'text', text: '' },
+                  })}\n\n` +
+                  `event: content_block_delta\ndata: ${JSON.stringify({
+                    type: 'content_block_delta',
+                    index: 0,
+                    delta: { type: 'text_delta', text: 'Healthy!' },
+                  })}\n\n` +
+                  `event: content_block_stop\ndata: ${JSON.stringify({
+                    type: 'content_block_stop',
+                    index: 0,
+                  })}\n\n` +
+                  `event: message_delta\ndata: ${JSON.stringify({
+                    type: 'message_delta',
+                    delta: { stop_reason: 'end_turn' },
+                    usage: { output_tokens: 2 },
+                  })}\n\n` +
+                  `event: message_stop\ndata: {"type":"message_stop"}\n\n` +
+                  `data: [DONE]\n\n`,
+              ),
+            );
+            controller.close();
+          },
+        });
+        return new Response(healthyBody, {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+        });
+      },
+    });
+
+    const res = await bridgeFetch('https://api.anthropic.com/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'claude-sonnet-5-5',
+        stream: true,
+        messages: [{ role: 'user', content: 'hi' }],
+      }),
+    });
+
+    assert.equal(res.status, 200);
+    const fullText = await res.text();
+    assert.equal(fullText.includes('Healthy!'), true);
+    assert.equal(fullText.includes('"finish_reason":"stop"'), true);
+    assert.equal(fullText.includes('data: [DONE]'), true);
+    assert.equal(diagnostics.length, 0);
+  });
 });
