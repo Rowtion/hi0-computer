@@ -1,12 +1,13 @@
 import { AlertTriangle, Loader2, RotateCw, Trash2 } from 'lucide-react';
-import { AnimatePresence, m, useReducedMotion } from 'motion/react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { m, useReducedMotion } from 'motion/react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   TechnicalDetailsDisclosure,
   type TechnicalDetailEntry,
 } from '../components/TechnicalDetailsDisclosure';
 import { useI18n } from '../i18n';
 import { formatUserError } from '../lib/error-format';
+import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { hubFetch } from '../lib/hub-auth';
 import {
   normalizeHubNetworkError,
@@ -14,7 +15,7 @@ import {
   resolveHubErrorMessage,
   type HubApiError,
 } from '../lib/hub-response';
-import { Button, Checkbox, useLiveAnnouncer } from '../ui';
+import { Button, Checkbox, motionTokens, OverlayDialog, useLiveAnnouncer } from '../ui';
 
 interface UninstallPlanResponse {
   ok: boolean;
@@ -69,6 +70,7 @@ export function UninstallSection({ disabled = false, onUninstalled }: UninstallS
   const reducedMotion = useReducedMotion();
 
   const [open, setOpen] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
   const [loadingPlan, setLoadingPlan] = useState(false);
   const [plan, setPlan] = useState<UninstallPlanResponse['plan'] | null>(null);
   const [planError, setPlanError] = useState<HubApiError | null>(null);
@@ -82,6 +84,10 @@ export function UninstallSection({ disabled = false, onUninstalled }: UninstallS
   const [submitting, setSubmitting] = useState(false);
   const [execError, setExecError] = useState<HubApiError | null>(null);
   const [doneMessage, setDoneMessage] = useState<string | null>(null);
+
+  useEscapeLayer(open, ESCAPE_LAYER_PRIORITY.SETTINGS_CONFIRM, () => {
+    if (!submitting) setOpen(false);
+  });
 
   const fetchPlan = useCallback(async () => {
     setLoadingPlan(true);
@@ -281,9 +287,12 @@ export function UninstallSection({ disabled = false, onUninstalled }: UninstallS
         </div>
         <div className="hi0-macset__row-right">
           <Button
+            ref={triggerRef}
             size="sm"
             variant="danger"
             disabled={disabled || submitting}
+            aria-haspopup="dialog"
+            aria-expanded={open}
             onClick={() => setOpen((prev) => !prev)}
           >
             <span>{t('settings.general.uninstallButton')}</span>
@@ -291,26 +300,46 @@ export function UninstallSection({ disabled = false, onUninstalled }: UninstallS
         </div>
       </div>
 
-      <AnimatePresence initial={false}>
-        {open ? (
+      <OverlayDialog
+        open={open}
+        onOpenChange={(nextOpen) => {
+          if (!submitting) setOpen(nextOpen);
+        }}
+        role="alertdialog"
+        aria-labelledby="hi0-uninstall-confirm-title"
+        returnFocusRef={triggerRef}
+        asChild
+      >
+        <m.div
+          key="overlay-uninstall-confirm"
+          className="hi0-macset__confirm-overlay arc-ui"
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+          transition={{ duration: reducedMotion ? 0 : motionTokens.duration.fast }}
+          onPointerDown={(ev) => {
+            if (ev.target === ev.currentTarget && !submitting) {
+              setOpen(false);
+            }
+          }}
+        >
           <m.div
-            key="inline-uninstall-confirm"
-            className="hi0-macset__inline-confirm-wrap"
-            role="alertdialog"
-            aria-labelledby="hi0-uninstall-confirm-title"
-            initial={reducedMotion ? { opacity: 0 } : { height: 0, opacity: 0 }}
-            animate={reducedMotion ? { opacity: 1 } : { height: 'auto', opacity: 1 }}
-            exit={reducedMotion ? { opacity: 0 } : { height: 0, opacity: 0 }}
+            className="hi0-macset__confirm-dialog hi0-macset__confirm-dialog--wide hi0-macset__inline-confirm"
+            initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 8, scale: 0.97 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 4, scale: 0.98 }}
             transition={
               reducedMotion
-                ? { duration: 0.1 }
+                ? { duration: 0 }
                 : {
-                    height: { type: 'spring', stiffness: 380, damping: 34, mass: 0.8 },
-                    opacity: { duration: 0.16, ease: [0.16, 1, 0.3, 1] },
+                    default: motionTokens.spring.smooth,
+                    opacity: {
+                      duration: motionTokens.duration.fast,
+                      ease: [...motionTokens.ease.enter],
+                    },
                   }
             }
           >
-            <div className="hi0-macset__inline-confirm">
               <div className="hi0-macset__inline-confirm-head">
                 <span className="hi0-macset__inline-confirm-ico" aria-hidden="true">
                   <AlertTriangle size={15} />
@@ -511,10 +540,9 @@ export function UninstallSection({ disabled = false, onUninstalled }: UninstallS
                   </span>
                 </Button>
               </div>
-            </div>
           </m.div>
-        ) : null}
-      </AnimatePresence>
+        </m.div>
+      </OverlayDialog>
     </>
   );
 }

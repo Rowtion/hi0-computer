@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Check,
   ChevronDown,
@@ -23,6 +23,7 @@ import {
 import { useI18n } from '../i18n';
 import { useCopyFeedback } from '../lib/clipboard';
 import { hubFetch } from '../lib/hub-auth';
+import { hubMutate } from '../lib/hub-mutation';
 import { openUpdateExternalUrl } from '../lib/use-in-app-updater';
 
 interface BotGitAuthor {
@@ -180,6 +181,8 @@ export function ConnectorsSettingsSection({
   const [slack, setSlack] = useState<SlackConnectorStatus>(DEFAULT_SLACK);
   const [telegram, setTelegram] = useState<TelegramConnectorStatus>(DEFAULT_TELEGRAM);
   const [policy, setPolicy] = useState<ConnectorApprovalPolicy>(DEFAULT_POLICY);
+  const [savingPolicy, setSavingPolicy] = useState(false);
+  const policyMutationSeqRef = useRef(0);
   const [approvals, setApprovals] = useState<ConnectorApprovalItem[]>([]);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
@@ -227,6 +230,7 @@ export function ConnectorsSettingsSection({
   const { copied: tgPairCopied, copy: copyTgPairCommand } = useCopyFeedback(1800);
 
   const [decidingId, setDecidingId] = useState<string | null>(null);
+  const [approvalErrors, setApprovalErrors] = useState<Record<string, string>>({});
   const [expandedConnector, setExpandedConnector] = useState<
     'github' | 'slack' | 'telegram' | null
   >(null);
@@ -450,13 +454,20 @@ export function ConnectorsSettingsSection({
   const handleDisconnectGitHub = async () => {
     setGhBusy(true);
     setGhTestFeedback(null);
+    setErrorBanner(null);
     try {
-      const res = await hubFetch('/api/connectors/github', { method: 'DELETE' });
-      const data = (await res.json().catch(() => ({}))) as {
-        ok?: boolean;
-        github?: GitHubConnectorStatus;
-      };
-      if (data.github) setGithub({ ...DEFAULT_GITHUB, ...data.github });
+      const result = await hubMutate<{ ok?: boolean; github?: GitHubConnectorStatus }>(
+        '/api/connectors/github',
+        {
+          init: { method: 'DELETE' },
+          fallbackError: t('settings.connectors.disconnectError'),
+        },
+      );
+      if (!result.ok) {
+        setErrorBanner(result.error);
+        return;
+      }
+      if (result.data.github) setGithub({ ...DEFAULT_GITHUB, ...result.data.github });
       onChanged?.();
     } finally {
       setGhBusy(false);
@@ -464,15 +475,26 @@ export function ConnectorsSettingsSection({
   };
 
   const handleOpenSlackManifest = async () => {
+    setErrorBanner(null);
+    const result = await hubMutate<{ ok?: boolean; manifestUrl?: string }>(
+      '/api/connectors/slack/manifest-url',
+      {
+        fallbackError: t('settings.connectors.loadError'),
+        validate: (data) =>
+          Boolean(
+            data &&
+              typeof data === 'object' &&
+              typeof (data as { manifestUrl?: unknown }).manifestUrl === 'string' &&
+              (data as { manifestUrl: string }).manifestUrl.trim().length > 0,
+          ),
+      },
+    );
+    if (!result.ok) {
+      setErrorBanner(result.error);
+      return;
+    }
     try {
-      const res = await hubFetch('/api/connectors/slack/manifest-url');
-      const data = (await res.json().catch(() => ({}))) as {
-        ok?: boolean;
-        manifestUrl?: string;
-      };
-      if (res.ok && data.ok && data.manifestUrl) {
-        await openUpdateExternalUrl(data.manifestUrl);
-      }
+      await openUpdateExternalUrl(result.data.manifestUrl!);
     } catch {
       setErrorBanner(t('settings.connectors.loadError'));
     }
@@ -542,13 +564,20 @@ export function ConnectorsSettingsSection({
   const handleDisconnectSlack = async () => {
     setSlackBusy(true);
     setSlackTestFeedback(null);
+    setErrorBanner(null);
     try {
-      const res = await hubFetch('/api/connectors/slack', { method: 'DELETE' });
-      const data = (await res.json().catch(() => ({}))) as {
-        ok?: boolean;
-        slack?: SlackConnectorStatus;
-      };
-      if (data.slack) setSlack({ ...DEFAULT_SLACK, ...data.slack });
+      const result = await hubMutate<{ ok?: boolean; slack?: SlackConnectorStatus }>(
+        '/api/connectors/slack',
+        {
+          init: { method: 'DELETE' },
+          fallbackError: t('settings.connectors.disconnectError'),
+        },
+      );
+      if (!result.ok) {
+        setErrorBanner(result.error);
+        return;
+      }
+      if (result.data.slack) setSlack({ ...DEFAULT_SLACK, ...result.data.slack });
       onChanged?.();
     } finally {
       setSlackBusy(false);
@@ -693,14 +722,21 @@ export function ConnectorsSettingsSection({
   const handleDisconnectTelegram = async () => {
     setTgBusy(true);
     setTgTestFeedback(null);
-    setTgPairingCode(null);
+    setErrorBanner(null);
     try {
-      const res = await hubFetch('/api/connectors/telegram/disconnect', { method: 'POST' });
-      const data = (await res.json().catch(() => ({}))) as {
-        ok?: boolean;
-        telegram?: TelegramConnectorStatus;
-      };
-      if (data.telegram) setTelegram({ ...DEFAULT_TELEGRAM, ...data.telegram });
+      const result = await hubMutate<{ ok?: boolean; telegram?: TelegramConnectorStatus }>(
+        '/api/connectors/telegram/disconnect',
+        {
+          init: { method: 'POST' },
+          fallbackError: t('settings.connectors.disconnectError'),
+        },
+      );
+      if (!result.ok) {
+        setErrorBanner(result.error);
+        return;
+      }
+      setTgPairingCode(null);
+      if (result.data.telegram) setTelegram({ ...DEFAULT_TELEGRAM, ...result.data.telegram });
       onChanged?.();
     } finally {
       setTgBusy(false);
@@ -708,37 +744,73 @@ export function ConnectorsSettingsSection({
   };
 
   const handleTogglePolicy = async (patch: Partial<ConnectorApprovalPolicy>) => {
-    const optimistic = { ...policy, ...patch };
+    if (savingPolicy) return;
+    const seq = ++policyMutationSeqRef.current;
+    const previousPolicy = policy;
+    const optimistic = { ...previousPolicy, ...patch };
+    setSavingPolicy(true);
+    setErrorBanner(null);
     setPolicy(optimistic);
     try {
-      const res = await hubFetch('/api/connectors/policy', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(patch),
-      });
-      const data = (await res.json().catch(() => ({}))) as {
-        ok?: boolean;
-        policy?: ConnectorApprovalPolicy;
-      };
-      if (res.ok && data.ok && data.policy) {
-        setPolicy(data.policy);
+      const result = await hubMutate<{ ok?: boolean; policy?: ConnectorApprovalPolicy }>(
+        '/api/connectors/policy',
+        {
+          init: {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(patch),
+          },
+          fallbackError: t('settings.connectors.saveError'),
+          validate: (data) =>
+            Boolean(
+              data &&
+                typeof data === 'object' &&
+                'policy' in data &&
+                (data as { policy?: unknown }).policy &&
+                typeof (data as { policy?: unknown }).policy === 'object',
+            ),
+        },
+      );
+      if (seq !== policyMutationSeqRef.current) return;
+      if (!result.ok) {
+        setPolicy(previousPolicy);
+        setErrorBanner(result.error);
+        return;
       }
-    } catch {
-      void loadStatus();
+      if (result.data.policy) {
+        setPolicy(result.data.policy);
+      }
+    } finally {
+      if (seq === policyMutationSeqRef.current) {
+        setSavingPolicy(false);
+      }
     }
   };
 
   const handleDecideApproval = async (id: string, decision: 'approve' | 'deny') => {
     setDecidingId(id);
+    setErrorBanner(null);
+    setApprovalErrors((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
     try {
-      const res = await hubFetch(`/api/connectors/approvals/${encodeURIComponent(id)}/decide`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ decision }),
+      const result = await hubMutate(`/api/connectors/approvals/${encodeURIComponent(id)}/decide`, {
+        init: {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ decision }),
+        },
+        fallbackError: t('settings.connectors.approvals.decideError'),
       });
-      if (res.ok) {
-        await loadStatus();
+      if (!result.ok) {
+        setErrorBanner(result.error);
+        setApprovalErrors((prev) => ({ ...prev, [id]: result.error }));
+        return;
       }
+      await loadStatus();
     } finally {
       setDecidingId(null);
     }
@@ -1522,6 +1594,7 @@ export function ConnectorsSettingsSection({
             </span>
             <Switch
               checked={policy.requireApprovalForMergePr}
+              disabled={savingPolicy}
               aria-label={t('settings.connectors.policy.mergePr')}
               onCheckedChange={(checked) =>
                 void handleTogglePolicy({ requireApprovalForMergePr: checked })
@@ -1534,6 +1607,7 @@ export function ConnectorsSettingsSection({
             </span>
             <Switch
               checked={policy.requireApprovalForUninvitedChannel}
+              disabled={savingPolicy}
               aria-label={t('settings.connectors.policy.uninvitedSlack')}
               onCheckedChange={(checked) =>
                 void handleTogglePolicy({ requireApprovalForUninvitedChannel: checked })
@@ -1546,6 +1620,7 @@ export function ConnectorsSettingsSection({
             </span>
             <Switch
               checked={policy.requireApprovalForAllWrites}
+              disabled={savingPolicy}
               aria-label={t('settings.connectors.policy.allWrites')}
               onCheckedChange={(checked) =>
                 void handleTogglePolicy({ requireApprovalForAllWrites: checked })
@@ -1578,51 +1653,82 @@ export function ConnectorsSettingsSection({
 
           <div className="hi0-macset__group">
             {approvals.slice(0, 12).map((item) => (
-              <div key={item.id} className="hi0-macset__row">
-                <span className="hi0-macset__row-text" style={{ flex: 1, minWidth: 0 }}>
-                  <span
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: 6,
-                      flexWrap: 'wrap',
-                    }}
-                  >
-                    <span className="hi0-macset__row-title">{item.summary}</span>
-                    <Badge size="sm" tone={approvalTone(item.status)}>
-                      {t(`settings.connectors.approvals.status.${item.status}`)}
-                    </Badge>
+              <div
+                key={item.id}
+                className="hi0-macset__row"
+                style={
+                  approvalErrors[item.id]
+                    ? { flexDirection: 'column', alignItems: 'stretch', gap: 8 }
+                    : undefined
+                }
+              >
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 12,
+                    width: '100%',
+                  }}
+                >
+                  <span className="hi0-macset__row-text" style={{ flex: 1, minWidth: 0 }}>
+                    <span
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 6,
+                        flexWrap: 'wrap',
+                      }}
+                    >
+                      <span className="hi0-macset__row-title">{item.summary}</span>
+                      <Badge size="sm" tone={approvalTone(item.status)}>
+                        {t(`settings.connectors.approvals.status.${item.status}`)}
+                      </Badge>
+                    </span>
+                    <span className="hi0-macset__row-sub">
+                      {item.connector} · {item.tool}
+                    </span>
                   </span>
-                  <span className="hi0-macset__row-sub">
-                    {item.connector} · {item.tool}
-                  </span>
-                </span>
 
-                {item.status === 'pending' ? (
-                  <span className="hi0-macset__row-right" style={{ gap: 6 }}>
-                    <Button
-                      size="sm"
-                      variant="primary"
-                      loading={decidingId === item.id}
-                      onClick={(ev) => {
-                        if (!isTrustedPhysicalEvent(ev)) return;
-                        void handleDecideApproval(item.id, 'approve');
-                      }}
-                    >
-                      {t('settings.connectors.approvals.approveAction')}
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="danger"
-                      disabled={decidingId === item.id}
-                      onClick={(ev) => {
-                        if (!isTrustedPhysicalEvent(ev)) return;
-                        void handleDecideApproval(item.id, 'deny');
-                      }}
-                    >
-                      {t('settings.connectors.approvals.denyAction')}
-                    </Button>
-                  </span>
+                  {item.status === 'pending' ? (
+                    <span className="hi0-macset__row-right" style={{ gap: 6 }}>
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        loading={decidingId === item.id}
+                        onClick={(ev) => {
+                          if (!isTrustedPhysicalEvent(ev)) return;
+                          void handleDecideApproval(item.id, 'approve');
+                        }}
+                      >
+                        {t('settings.connectors.approvals.approveAction')}
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="danger"
+                        disabled={decidingId === item.id}
+                        onClick={(ev) => {
+                          if (!isTrustedPhysicalEvent(ev)) return;
+                          void handleDecideApproval(item.id, 'deny');
+                        }}
+                      >
+                        {t('settings.connectors.approvals.denyAction')}
+                      </Button>
+                    </span>
+                  ) : null}
+                </div>
+                {approvalErrors[item.id] ? (
+                  <Alert
+                    tone="danger"
+                    title={approvalErrors[item.id]}
+                    onDismiss={() =>
+                      setApprovalErrors((prev) => {
+                        const next = { ...prev };
+                        delete next[item.id];
+                        return next;
+                      })
+                    }
+                  />
                 ) : null}
               </div>
             ))}

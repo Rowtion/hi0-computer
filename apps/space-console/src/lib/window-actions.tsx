@@ -18,6 +18,14 @@ import type { SnapSide, ViewportSize, WindowRect } from '../window-layout';
 export const WINDOW_NUDGE_STEP = 48;
 export const WINDOW_RESIZE_STEP = 64;
 
+type WindowSizePreset = 'compact' | 'medium' | 'large';
+
+const WINDOW_SIZE_PRESETS: Record<WindowSizePreset, { width: number; height: number }> = {
+  compact: { width: 640, height: 480 },
+  medium: { width: 960, height: 680 },
+  large: { width: 1280, height: 820 },
+};
+
 export interface WindowBoundsConstraints {
   minTop: number;
   minWidth: number;
@@ -62,6 +70,30 @@ export function computeResizedWindowRect(
   };
 }
 
+export function computePresetWindowRect(
+  rect: WindowRect,
+  preset: WindowSizePreset,
+  viewport: ViewportSize,
+  constraints: WindowBoundsConstraints,
+): WindowRect {
+  const target = WINDOW_SIZE_PRESETS[preset];
+  const sideInset = constraints.sideInset ?? 8;
+  const bottomInset = constraints.bottomInset ?? 96;
+  const minTop = Math.max(48, constraints.minTop);
+  const availWidth = Math.max(constraints.minWidth, viewport.width - sideInset * 2);
+  const availHeight = Math.max(constraints.minHeight, viewport.height - minTop - bottomInset);
+  const width = Math.round(Math.min(Math.max(target.width, constraints.minWidth), availWidth));
+  const height = Math.round(Math.min(Math.max(target.height, constraints.minHeight), availHeight));
+  const maxX = Math.max(sideInset, viewport.width - width - sideInset);
+  const maxY = Math.max(minTop, viewport.height - height - bottomInset);
+  return {
+    x: Math.round(Math.min(Math.max(rect.x, sideInset), maxX)),
+    y: Math.round(Math.min(Math.max(rect.y, minTop), maxY)),
+    width,
+    height,
+  };
+}
+
 export interface WindowActionMenuCallbacks {
   maximized: boolean;
   fullscreen?: boolean;
@@ -69,6 +101,7 @@ export interface WindowActionMenuCallbacks {
   onSnap: (side: SnapSide) => void;
   onNudge: (dx: number, dy: number) => void;
   onResize: (dw: number, dh: number) => void;
+  onResizePreset?: (preset: WindowSizePreset) => void;
   onToggleMaximize: () => void;
   onMinimize: () => void;
   onClose: () => void;
@@ -166,6 +199,35 @@ export function buildWindowActionMenuItems(callbacks: WindowActionMenuCallbacks)
       disabled: geometryLocked,
       onSelect: () => callbacks.onResize(0, -WINDOW_RESIZE_STEP),
     },
+    ...(callbacks.onResizePreset
+      ? ([
+          { type: 'separator', id: 'sep-resize-presets' },
+          {
+            type: 'item',
+            id: 'resize-preset-compact',
+            label: t('stage.window.sizeCompact'),
+            icon: <Square size={14} aria-hidden="true" />,
+            disabled: geometryLocked,
+            onSelect: () => callbacks.onResizePreset?.('compact'),
+          },
+          {
+            type: 'item',
+            id: 'resize-preset-medium',
+            label: t('stage.window.sizeMedium'),
+            icon: <Square size={14} aria-hidden="true" />,
+            disabled: geometryLocked,
+            onSelect: () => callbacks.onResizePreset?.('medium'),
+          },
+          {
+            type: 'item',
+            id: 'resize-preset-large',
+            label: t('stage.window.sizeLarge'),
+            icon: <Maximize2 size={14} aria-hidden="true" />,
+            disabled: geometryLocked,
+            onSelect: () => callbacks.onResizePreset?.('large'),
+          },
+        ] satisfies ContextMenuEntry[])
+      : []),
     { type: 'separator', id: 'sep-state' },
     {
       type: 'item',
