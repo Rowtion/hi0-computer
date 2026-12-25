@@ -336,7 +336,7 @@ test('HostBrowserManager enables Runtime/Network, auto-handles JS dialogs, and e
     assert.equal(consoleRes.status, 200);
     assert.equal((consoleRes.body.entries as unknown[]).length, 1);
 
-    const netRes = await invokeRoute('GET', '/api/host-browser/network?failedOnly=1');
+    const netRes = await invokeRoute('GET', '/api/browser/network?failedOnly=1');
     assert.equal(netRes.status, 200);
     assert.equal((netRes.body.entries as unknown[]).length, 1);
 
