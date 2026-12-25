@@ -260,7 +260,7 @@ test('DesktopCustomizationStore & desktop_customize validate, persist, and reloa
       },
       DUMMY_CTX,
     );
-    assert.equal(typeof badRes === 'object' && badRes.isError, true);
+    assert.equal(typeof badRes === 'object' && badRes !== null && 'isError' in badRes && badRes.isError, true);
 
     // Upsert valid intelligent-ui widget
     const goodResRaw = await deskTool.execute(

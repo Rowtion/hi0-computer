@@ -1822,4 +1822,105 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
     assert.equal(createAskJson.answer, 'Instant sidecar answer.');
     assert.ok(Array.isArray(createAskJson.session.messages));
   });
+
+  it('clears the Gemini key vault and public config on DELETE /api/managed/providers/gemini', async () => {
+    const baseDataDir = makeTempDir('gemini-delete-data');
+    const workspaceDir = makeTempDir('gemini-delete-ws');
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir,
+      workspaceDir,
+      hostBrowser: null,
+    });
+    closers.push(() => hub.close());
+
+    const authHeaders = {
+      'X-Hi0-Session-Token': hub.sessionToken,
+      'Content-Type': 'application/json',
+    };
+
+    // 1. Save Gemini API key via managed providers config -> DELETE clears both SQLite row and vault
+    const putRes = await fetch(`${hub.url}/api/managed/providers/config`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({
+        provider: 'gemini',
+        apiKey: 'AIza-inert-test-placeholder-000000',
+        setActive: true,
+      }),
+    });
+    assert.equal(putRes.status, 200);
+
+    const vaultBeforeRes = await fetch(`${hub.url}/api/gemini/key`, { headers: authHeaders });
+    assert.equal(vaultBeforeRes.status, 200);
+    const vaultBeforeJson = (await vaultBeforeRes.json()) as { configured: boolean };
+    assert.equal(vaultBeforeJson.configured, true);
+
+    const delRes = await fetch(`${hub.url}/api/managed/providers/gemini`, {
+      method: 'DELETE',
+      headers: authHeaders,
+    });
+    assert.equal(delRes.status, 200);
+    const delJson = (await delRes.json()) as {
+      ok: boolean;
+      deleted: boolean;
+      configured: boolean;
+      config: {
+        activeProvider: string;
+        configuredProviders: Record<string, { hasApiKey?: boolean } | undefined>;
+      };
+    };
+    assert.equal(delJson.ok, true);
+    assert.equal(delJson.deleted, true);
+    assert.equal(delJson.configured, false);
+    assert.equal(Boolean(delJson.config.configuredProviders.gemini?.hasApiKey), false);
+    assert.equal(delJson.config.configuredProviders.gemini, undefined);
+    assert.notEqual(delJson.config.activeProvider, 'gemini');
+
+    const vaultAfterRes = await fetch(`${hub.url}/api/gemini/key`, { headers: authHeaders });
+    assert.equal(vaultAfterRes.status, 200);
+    const vaultAfterJson = (await vaultAfterRes.json()) as { configured: boolean };
+    assert.equal(vaultAfterJson.configured, false);
+
+    // 2. Save Gemini API key via /api/gemini/key -> DELETE /api/managed/providers/gemini clears vault cleanly
+    const vaultPutRes = await fetch(`${hub.url}/api/gemini/key`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({
+        apiKey: 'AIza-inert-test-placeholder-000001',
+        validate: false,
+      }),
+    });
+    assert.equal(vaultPutRes.status, 200);
+
+    const delSecondRes = await fetch(`${hub.url}/api/managed/providers/gemini`, {
+      method: 'DELETE',
+      headers: authHeaders,
+    });
+    assert.equal(delSecondRes.status, 200);
+    const delSecondJson = (await delSecondRes.json()) as {
+      ok: boolean;
+      deleted: boolean;
+      config: {
+        configuredProviders: Record<string, { hasApiKey?: boolean } | undefined>;
+      };
+    };
+    assert.equal(delSecondJson.ok, true);
+    assert.equal(delSecondJson.deleted, true);
+    assert.equal(delSecondJson.config.configuredProviders.gemini, undefined);
+
+    const vaultFinalRes = await fetch(`${hub.url}/api/gemini/key`, { headers: authHeaders });
+    assert.equal(vaultFinalRes.status, 200);
+    const vaultFinalJson = (await vaultFinalRes.json()) as { configured: boolean };
+    assert.equal(vaultFinalJson.configured, false);
+
+    // 3. Deleting again when already cleared reports deleted: false
+    const delAbsentRes = await fetch(`${hub.url}/api/managed/providers/gemini`, {
+      method: 'DELETE',
+      headers: authHeaders,
+    });
+    assert.equal(delAbsentRes.status, 200);
+    const delAbsentJson = (await delAbsentRes.json()) as { deleted: boolean };
+    assert.equal(delAbsentJson.deleted, false);
+  });
 });

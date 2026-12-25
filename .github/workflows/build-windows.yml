@@ -28,12 +28,10 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: pnpm/action-setup@v4
-        with:
-          version: 10.29.3
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22.14.0
+          node-version-file: .node-version
           cache: pnpm
 
       - name: Install dependencies
@@ -61,17 +59,27 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: pnpm/action-setup@v4
-        with:
-          version: 10.29.3
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22.14.0
+          node-version-file: .node-version
           cache: pnpm
 
+      - name: Read pinned Rust toolchain version
+        id: rust-toolchain
+        shell: pwsh
+        run: |
+          $content = Get-Content -Raw apps/win-shell/rust-toolchain.toml
+          if ($content -match '(?m)^\s*channel\s*=\s*"([^"]+)"') {
+            "channel=$($Matches[1])" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          } else {
+            throw "Failed to parse channel from apps/win-shell/rust-toolchain.toml"
+          }
+
       - name: Install Rust MSVC toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
           targets: x86_64-pc-windows-msvc
           components: clippy, rustfmt
 
@@ -171,7 +179,7 @@ jobs:
       - name: Run container Python unit tests
         env:
           PYTHONDONTWRITEBYTECODE: '1'
-        run: PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s container/tests -v
+        run: PYTHONDONTWRITEBYTECODE=1 uv run --no-project --python 3.13 python -B -m unittest discover -s container/tests -v
 
   build-runtime-amd64:
     name: Build Linux amd64 Runtime Image (WSL2 rootfs + OCI)
@@ -215,6 +223,7 @@ jobs:
           HI0_RUNTIME_ARCH: amd64
           HI0_EXPORT_ENGINE: docker
           HI0_EXPORT_FORMAT: both
+          HI0_OCI_COMPRESSION: gzip
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p dist/release/runtime/v1
@@ -262,7 +271,7 @@ jobs:
         run: |
           (
             cd dist/release/runtime/v1
-            sha256sum -c hi0-runtime-v1-amd64.tar.sha256 hi0-runtime-v1-amd64-rootfs.tar.gz.sha256
+            sha256sum -c hi0-runtime-v1-amd64.tar.gz.sha256 hi0-runtime-v1-amd64-rootfs.tar.gz.sha256
           )
           python3 - <<'PY'
           import json
@@ -273,22 +282,33 @@ jobs:
           platforms = manifest.get("platforms") or {}
 
           expected = [
-              ("linux/amd64:oci", "hi0-runtime-v1-amd64.tar"),
-              ("linux/amd64:wsl-rootfs", "hi0-runtime-v1-amd64-rootfs.tar.gz"),
+              ("linux/amd64:oci", "hi0-runtime-v1-amd64.tar.gz", "gzip"),
+              ("linux/amd64:wsl-rootfs", "hi0-runtime-v1-amd64-rootfs.tar.gz", "gzip"),
           ]
 
-          for platform_key, filename in expected:
+          for platform_key, filename, expected_compression in expected:
               sidecar_path = out_dir / f"{filename}.sha256"
               sidecar_line = sidecar_path.read_text(encoding="utf-8").strip()
               parts = sidecar_line.split()
               assert len(parts) == 2, f"Unexpected sidecar format in {sidecar_path}: {sidecar_line!r}"
               sidecar_sha, sidecar_name = parts
               assert sidecar_name == filename, f"Sidecar filename mismatch in {sidecar_path}: {sidecar_name!r} != {filename!r}"
-              manifest_sha = (platforms.get(platform_key) or {}).get("sha256")
+              entry = platforms.get(platform_key) or {}
+              manifest_sha = entry.get("sha256")
               assert manifest_sha, f"Missing sha256 for {platform_key} in manifest.json"
               assert sidecar_sha == manifest_sha, (
                   f"Digest mismatch for {filename} ({platform_key}): "
                   f"sidecar={sidecar_sha} != manifest={manifest_sha}"
+              )
+              manifest_compression = entry.get("compression")
+              assert manifest_compression == expected_compression, (
+                  f"Compression mismatch for {platform_key}: "
+                  f"expected {expected_compression!r}, got {manifest_compression!r}"
+              )
+              manifest_url = entry.get("url") or ""
+              assert manifest_url.endswith(f"/{filename}"), (
+                  f"URL mismatch for {platform_key}: "
+                  f"expected URL ending in '/{filename}', got {manifest_url!r}"
               )
               print(f"Verified {filename} ({platform_key}): {sidecar_sha}")
           PY
@@ -301,8 +321,8 @@ jobs:
           path: |
             dist/release/runtime/v1/hi0-runtime-v1-amd64-rootfs.tar.gz
             dist/release/runtime/v1/hi0-runtime-v1-amd64-rootfs.tar.gz.sha256
-            dist/release/runtime/v1/hi0-runtime-v1-amd64.tar
-            dist/release/runtime/v1/hi0-runtime-v1-amd64.tar.sha256
+            dist/release/runtime/v1/hi0-runtime-v1-amd64.tar.gz
+            dist/release/runtime/v1/hi0-runtime-v1-amd64.tar.gz.sha256
             dist/release/runtime/v1/manifest.json
           retention-days: 1
           if-no-files-found: error
@@ -343,7 +363,7 @@ jobs:
 
           platforms = manifest.get("platforms") or {}
           expected_assets = {
-              "linux/amd64:oci": "hi0-runtime-v1-amd64.tar",
+              "linux/amd64:oci": "hi0-runtime-v1-amd64.tar.gz",
               "linux/amd64:wsl-rootfs": "hi0-runtime-v1-amd64-rootfs.tar.gz",
           }
 
@@ -377,7 +397,7 @@ jobs:
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: |
-            release-assets/hi0-runtime-v1-amd64.tar
+            release-assets/hi0-runtime-v1-amd64.tar.gz
             release-assets/hi0-runtime-v1-amd64-rootfs.tar.gz
 
       - name: Publish amd64 runtime mirror to GitHub Release
@@ -388,7 +408,7 @@ jobs:
             --repo "${GITHUB_REPOSITORY}" \
             release-assets/hi0-runtime-v1-amd64-rootfs.tar.gz \
             release-assets/hi0-runtime-v1-amd64-rootfs.tar.gz.sha256 \
-            release-assets/hi0-runtime-v1-amd64.tar \
-            release-assets/hi0-runtime-v1-amd64.tar.sha256 \
+            release-assets/hi0-runtime-v1-amd64.tar.gz \
+            release-assets/hi0-runtime-v1-amd64.tar.gz.sha256 \
             release-assets/manifest.json \
             --clobber
