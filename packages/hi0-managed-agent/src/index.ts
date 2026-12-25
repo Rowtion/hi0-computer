@@ -1,5 +1,6 @@
 export * from './sqlite-world.js';
 export * from './session-store.js';
+export * from './step-screenshots.js';
 export * from './secret-redaction.js';
 export * from './sandbox-kernel-tools.js';
 export * from './resilient-fetch.js';

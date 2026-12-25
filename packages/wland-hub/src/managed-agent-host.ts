@@ -1,8 +1,9 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import * as fsPromises from 'node:fs/promises';
-import { extname, join, posix } from 'node:path';
+import { tmpdir } from 'node:os';
+import { extname, join, posix, resolve } from 'node:path';
 import {
   classifyRunningInputIntent,
   createCoreSharedCapabilities,
@@ -19,6 +20,7 @@ import {
   isNativeGoogleGeminiUrl,
   isValidManagedProviderId as isValidManagedProviderIdCore,
   MANAGED_PROVIDER_PRESETS,
+  ManagedStepScreenshotStore,
   maskSecretToken,
   MAX_IMAGE_FILE_BYTES,
   mintCustomProfileId,
@@ -34,6 +36,7 @@ import {
   type ManagedLiveToolActivitySnapshot,
   type ManagedSidecarUiSynthesisResult,
   type ManagedStageFrame,
+  type ManagedStepScreenshotFile,
   type ProviderSecretStore,
   type RememberUserProfileResult,
   type SandboxExecutionBackend,
@@ -320,6 +323,7 @@ export interface ManagedAgentBackend {
   getSession(sessionId: string): ManagedSessionDetail | null;
   renameSession(sessionId: string, title: string): ManagedSessionSummary | null;
   deleteSession(sessionId: string): Promise<boolean>;
+  readStepScreenshot?(sessionId: string, filename: string): ManagedStepScreenshotFile | null;
   askSession(
     sessionId: string,
     question: string,
@@ -589,6 +593,7 @@ export interface ManagedAgentHost {
   getSession(sessionId: string): ManagedSessionDetail | null;
   renameSession(sessionId: string, title: string): ManagedSessionSummary | null;
   deleteSession(sessionId: string): Promise<boolean>;
+  readStepScreenshot(sessionId: string, filename: string): ManagedStepScreenshotFile | null;
   askSession(
     sessionId: string,
     question: string,
@@ -904,6 +909,21 @@ function createDefaultInMemoryBackend(
     scrubString: scrubInMemoryText,
   } as const;
 
+  let lazyScreenshotStore: ManagedStepScreenshotStore | null = factoryCtx.baseDataDir
+    ? new ManagedStepScreenshotStore({
+        rootDir: join(resolve(factoryCtx.baseDataDir), 'managed-agent', 'session-screenshots'),
+      })
+    : null;
+
+  const ensureScreenshotStore = (): ManagedStepScreenshotStore => {
+    if (!lazyScreenshotStore) {
+      lazyScreenshotStore = new ManagedStepScreenshotStore({
+        rootDir: mkdtempSync(join(tmpdir(), 'hi0-step-shots-')),
+      });
+    }
+    return lazyScreenshotStore;
+  };
+
   function resolvePresetSafe(id: ManagedProviderId): ManagedProviderPreset {
     return presetMap.get(id) ?? getManagedProviderPreset(id);
   }
@@ -1150,8 +1170,27 @@ function createDefaultInMemoryBackend(
                 : out && typeof out === 'object' && 'text' in out
                   ? String((out as FxToolResult).text).slice(0, 240)
                   : JSON.stringify(out).slice(0, 240);
+            const endedAt = Date.now();
+            const rawImages =
+              out &&
+              typeof out === 'object' &&
+              Array.isArray((out as FxToolResult).images) &&
+              (out as FxToolResult).images!.length > 0
+                ? (out as FxToolResult).images!
+                : null;
+            if (rawImages) {
+              const savedShots = ensureScreenshotStore().saveStepScreenshots(
+                rec.id,
+                callId,
+                rawImages,
+                endedAt,
+              );
+              if (savedShots.length > 0) {
+                trace.screenshots = savedShots;
+              }
+            }
             trace.status = isErr ? 'failed' : 'completed';
-            trace.endedAt = Date.now();
+            trace.endedAt = endedAt;
             trace.outputPreview = preview;
             trace.isError = isErr;
             emitEvent({
@@ -1714,6 +1753,7 @@ function createDefaultInMemoryBackend(
         activeTurns.delete(sessionId);
       }
       sessions.delete(sessionId);
+      lazyScreenshotStore?.deleteSessionScreenshots(sessionId);
       if (activeSessionId === sessionId) {
         const nextLatest = Array.from(sessions.values()).sort(
           (a, b) => b.updatedAt - a.updatedAt,
@@ -1721,6 +1761,9 @@ function createDefaultInMemoryBackend(
         activeSessionId = nextLatest?.id ?? null;
       }
       return true;
+    },
+    readStepScreenshot(sessionId, filename) {
+      return lazyScreenshotStore?.readStepScreenshot(sessionId, filename) ?? null;
     },
     async askSession(sessionId, question, askOptions) {
       const rec = sessions.get(sessionId);
@@ -3206,6 +3249,9 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     },
     async deleteSession(sessionId) {
       return await backend.deleteSession(sessionId);
+    },
+    readStepScreenshot(sessionId, filename) {
+      return backend.readStepScreenshot?.(sessionId, filename) ?? null;
     },
     async askSession(sessionId, question, options) {
       return await backend.askSession(sessionId, question, options);

@@ -570,6 +570,7 @@ export function App() {
   });
 
   const [orbObstacleRect, setOrbObstacleRect] = useState<ViewportObstacleBox | null>(null);
+  const [spiritOrbVoiceActive, setSpiritOrbVoiceActive] = useState(false);
   const [hoveredStageUrl, setHoveredStageUrl] = useState<string | null>(null);
   const handleOrbObstacleRectChange = useCallback((next: ViewportObstacleBox | null) => {
     setOrbObstacleRect((prev) => {
@@ -3911,6 +3912,7 @@ export function App() {
         spatialTaskWindow={spatialTaskWindowData}
         onFilesUploaded={handleSpaceFilesUploaded}
         onWindowsChange={handleStageWindowsChange}
+        spiritOrbVoiceActive={spiritOrbVoiceActive}
       />
 
       {/* Desktop toasts are now unified seamlessly beneath the Dynamic Island */}
@@ -4208,6 +4210,7 @@ export function App() {
         requestedStage={orbRequestedStage}
         autoStartVoiceSeq={autoStartVoiceSeq}
         onObstacleRectChange={handleOrbObstacleRectChange}
+        onLiveVoiceActiveChange={setSpiritOrbVoiceActive}
         onDismissSidecar={(queryId) => managedAgent.dismissSidecar(queryId)}
         lastError={managedAgent.lastError}
         liveActivityTail={managedLiveTail}

@@ -31,6 +31,7 @@ import {
   type ManagedSessionEventBase,
   type ManagedSessionStatus,
   type ManagedSessionSummary,
+  type ManagedToolScreenshot,
   type ManagedToolTrace,
   type ManagedTurnHeartbeatPhase,
 } from '@hi0/protocol';
@@ -69,6 +70,7 @@ export type {
   ManagedSessionEventBase,
   ManagedSessionStatus,
   ManagedSessionSummary,
+  ManagedToolScreenshot,
   ManagedToolTrace,
   ManagedTurnHeartbeatPhase,
 };

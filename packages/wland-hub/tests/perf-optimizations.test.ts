@@ -923,7 +923,7 @@ test('async I/O migration keeps event loop responsive during 8 MiB sandbox write
     const payload8MiB = 'a'.repeat(8 * 1024 * 1024 - 16);
     const writeStats = await measure(async () => {
       for (let i = 0; i < 3; i += 1) {
-        const res = await writeTool.execute(
+        const res: unknown = await writeTool.execute(
           { path: `/workspace/async-bench/file_${i}.txt`, content: payload8MiB },
           { sessionId: 'bench', executionId: `w_${i}`, signal: new AbortController().signal },
         );

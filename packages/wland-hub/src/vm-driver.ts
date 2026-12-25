@@ -405,6 +405,7 @@ export interface VmDriverOptions {
   guestArch?: GuestArch;
   displayPort?: number;
   launcherPort?: number;
+  audioPort?: number;
   memory?: string;
   shmSize?: string;
   cpus?: number;
@@ -589,6 +590,7 @@ export abstract class BaseHttpGuestVmDriver {
   readonly image: string;
   displayPort: number;
   launcherPort: number;
+  audioPort: number;
   memory: string;
   readonly shmSize: string;
   cpus: number;
@@ -640,6 +642,7 @@ export abstract class BaseHttpGuestVmDriver {
     this.guestArch = options.guestArch ?? getDefaultGuestArch();
     this.displayPort = options.displayPort ?? 18080;
     this.launcherPort = options.launcherPort ?? 18081;
+    this.audioPort = options.audioPort ?? (options.localMode ? 48082 : 18082);
     this.memory = options.memory ?? `${dynamicQuota.memoryGb}G`;
     this.shmSize = options.shmSize ?? '512M';
     this.cpus = options.cpus ?? dynamicQuota.cpuCores;
@@ -823,12 +826,15 @@ export abstract class BaseHttpGuestVmDriver {
     }
   }
 
-  setMappedPorts(displayPort: number, launcherPort: number): void {
+  setMappedPorts(displayPort: number, launcherPort: number, audioPort?: number): void {
     if (Number.isInteger(displayPort) && displayPort > 0) {
       this.displayPort = displayPort;
     }
     if (Number.isInteger(launcherPort) && launcherPort > 0) {
       this.launcherPort = launcherPort;
+    }
+    if (audioPort !== undefined && Number.isInteger(audioPort) && audioPort > 0) {
+      this.audioPort = audioPort;
     }
   }
 
@@ -874,7 +880,11 @@ export abstract class BaseHttpGuestVmDriver {
   abstract hasImage(imageRef?: string): Promise<boolean>;
   abstract loadImageArchive(tarPath: string, signal?: AbortSignal): Promise<void>;
   abstract isVmRunning(): Promise<boolean>;
-  abstract inspectRunningMappedPorts(): Promise<{ displayPort: number; launcherPort: number } | null>;
+  abstract inspectRunningMappedPorts(): Promise<{
+    displayPort: number;
+    launcherPort: number;
+    audioPort?: number;
+  } | null>;
   protected abstract ensureGuestStartedUnlocked(): Promise<{ recreated: boolean }>;
   protected abstract restartGuestUnlocked(): Promise<void>;
   protected abstract stopAndRemoveGuestUnlocked(): Promise<void>;
@@ -2425,7 +2435,7 @@ function isContainerNotFoundError(err: unknown): boolean {
 export interface OciContainerState {
   exists: boolean;
   running: boolean;
-  mappedPorts: { displayPort: number; launcherPort: number } | null;
+  mappedPorts: { displayPort: number; launcherPort: number; audioPort?: number } | null;
 }
 
 export interface OciContainerProbeResult {
@@ -2472,7 +2482,11 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
       return {
         exists: running,
         running,
-        mappedPorts: { displayPort: this.displayPort, launcherPort: this.launcherPort },
+        mappedPorts: {
+          displayPort: this.displayPort,
+          launcherPort: this.launcherPort,
+          audioPort: this.audioPort,
+        },
       };
     }
     if (
@@ -2513,9 +2527,17 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
     return state.running;
   }
 
-  async inspectRunningMappedPorts(): Promise<{ displayPort: number; launcherPort: number } | null> {
+  async inspectRunningMappedPorts(): Promise<{
+    displayPort: number;
+    launcherPort: number;
+    audioPort?: number;
+  } | null> {
     if (this.localMode) {
-      return { displayPort: this.displayPort, launcherPort: this.launcherPort };
+      return {
+        displayPort: this.displayPort,
+        launcherPort: this.launcherPort,
+        audioPort: this.audioPort,
+      };
     }
     const state = await this.inspectContainerState();
     return state.running ? state.mappedPorts : null;
@@ -2536,6 +2558,7 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
       shmSize: this.shmSize,
       displayPort: this.displayPort,
       launcherPort: this.launcherPort,
+      audioPort: this.audioPort,
       workspaceDir: this.workspaceDir,
       appsDir: this.appsDir,
       userStateDir: this.userStateDir,
@@ -3109,6 +3132,8 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
       `127.0.0.1:${this.displayPort}:48080`,
       '-p',
       `127.0.0.1:${this.launcherPort}:48081`,
+      '-p',
+      `127.0.0.1:${this.audioPort}:48082`,
       ...this.getContainerEnvArgs(),
       '--mount',
       `type=virtiofs,source=${this.workspaceDir},target=/workspace`,
@@ -3283,7 +3308,8 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
       }
       const stateStr = typeof entry.status === 'string' ? entry.status : entry.status?.state;
       const running = stateStr === 'running';
-      let mappedPorts: { displayPort: number; launcherPort: number } | null = null;
+      let mappedPorts: { displayPort: number; launcherPort: number; audioPort?: number } | null =
+        null;
       if (running) {
         const ports = entry.configuration?.publishedPorts;
         if (Array.isArray(ports)) {
@@ -3293,10 +3319,14 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
           const launcherEntry = ports.find(
             (p) => p.containerPort === 48081 && typeof p.hostPort === 'number' && p.hostPort > 0,
           );
+          const audioEntry = ports.find(
+            (p) => p.containerPort === 48082 && typeof p.hostPort === 'number' && p.hostPort > 0,
+          );
           if (displayEntry?.hostPort && launcherEntry?.hostPort) {
             mappedPorts = {
               displayPort: displayEntry.hostPort,
               launcherPort: launcherEntry.hostPort,
+              ...(audioEntry?.hostPort ? { audioPort: audioEntry.hostPort } : {}),
             };
           }
         }
