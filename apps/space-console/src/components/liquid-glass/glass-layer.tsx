@@ -316,6 +316,8 @@ ${TEMPO_CSS}
 @keyframes glass-fade{from{opacity:0}}
 @keyframes glass-breathe{50%{opacity:.35}}
 @media (prefers-reduced-motion:reduce){[data-glass-marquee],[data-glass-draw]{animation:none}[data-glass-in],[data-glass-letter]{animation:glass-fade .15s ease-out both}[data-glass-spin]{animation:glass-breathe 1.6s ease-in-out infinite}}
+@media (prefers-reduced-transparency:reduce){[data-glass-host] > canvas[data-glass-canvas]{display:none!important}}
+@media (forced-colors:active){[data-glass-host],[data-glass-host][data-glass-ready]{background:Canvas!important;color:CanvasText!important;border:1px solid CanvasText!important;box-shadow:none!important}[data-glass-host] > canvas[data-glass-canvas]{display:none!important}}
 `
 
 /**
@@ -508,6 +510,35 @@ export function GlassStyles() {
   )
 }
 
+function matchesGlassMediaQuery(query: string): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false
+  try {
+    return window.matchMedia(query).matches
+  } catch {
+    return false
+  }
+}
+
+function useGlassAccessibilityFallback(): boolean {
+  const [fallback, setFallback] = useState(
+    () => matchesGlassMediaQuery('(prefers-reduced-transparency: reduce)') || matchesGlassMediaQuery('(forced-colors: active)'),
+  )
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+    const reducedTransparency = window.matchMedia('(prefers-reduced-transparency: reduce)')
+    const forcedColors = window.matchMedia('(forced-colors: active)')
+    const sync = () => setFallback(reducedTransparency.matches || forcedColors.matches)
+    sync()
+    reducedTransparency.addEventListener('change', sync)
+    forcedColors.addEventListener('change', sync)
+    return () => {
+      reducedTransparency.removeEventListener('change', sync)
+      forcedColors.removeEventListener('change', sync)
+    }
+  }, [])
+  return fallback
+}
+
 export function GlassLayer({
   material = 'clear',
   droplet = 'none',
@@ -526,6 +557,8 @@ export function GlassLayer({
   restHeight,
   optics,
 }: GlassLayerProps) {
+  const accessibilityFallback = useGlassAccessibilityFallback()
+  const effectiveDisabled = disabled || accessibilityFallback
   const canvasRef = useRef<HTMLCanvasElement>(null)
   // The droplet mode changes without rebuilding the glass, so the change itself animates.
   const dropletRef = useRef(droplet)
@@ -562,7 +595,7 @@ export function GlassLayer({
     const canvas = canvasRef.current
     const host = canvas?.parentElement
     const ctx = canvas?.getContext('2d')
-    const engine = disabled ? null : getGlassEngine()
+    const engine = effectiveDisabled ? null : getGlassEngine()
     if (!canvas || !host || !ctx || !engine) return
 
     const clear = material === 'clear'
@@ -1323,7 +1356,7 @@ export function GlassLayer({
       nodRef.current = null
       unlit()
     }
-  }, [material, backdrop, live, roomX, roomY, fixedWidth, except, trigger, disabled, swell, pull])
+  }, [material, backdrop, live, roomX, roomY, fixedWidth, except, trigger, effectiveDisabled, swell, pull])
 
   return (
     <>
@@ -1331,6 +1364,7 @@ export function GlassLayer({
       <canvas
         ref={canvasRef}
         aria-hidden
+        data-glass-canvas=""
         style={{ position: 'absolute', zIndex: -1, maxWidth: 'none', pointerEvents: 'none', width: 0, height: 0 }}
       />
     </>

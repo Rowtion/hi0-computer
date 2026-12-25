@@ -47,7 +47,7 @@ export function deriveWslInstallerState(options: {
   const percent = Math.max(0, Math.min(100, Math.round(installer?.percent ?? 0)));
   const speedBps = installer?.speedBps ?? 0;
   const localTriggeredReboot = Boolean(
-    localNeedsReboot || installer?.needsReboot || phase === 'needs_reboot',
+    localNeedsReboot || (phase !== 'error' && (installer?.needsReboot || phase === 'needs_reboot')),
   );
   const needsReboot = Boolean(bootstrap?.needsReboot || localTriggeredReboot);
   const busy = Boolean(
@@ -122,12 +122,6 @@ export async function requestWslInstall(
     const data = (await res.json().catch(() => ({ ok: false }))) as WslInstallApiResponse;
     if (res.ok && data.ok && data.installer) {
       const inst = data.installer;
-      if (inst.phase === 'needs_reboot' || inst.needsReboot) {
-        return { ok: true, installer: inst, needsReboot: true, done: false, error: null };
-      }
-      if (inst.phase === 'done') {
-        return { ok: true, installer: inst, needsReboot: false, done: true, error: null };
-      }
       if (inst.phase === 'error') {
         return {
           ok: false,
@@ -136,6 +130,12 @@ export async function requestWslInstall(
           done: false,
           error: inst.error || t('onboarding.os.sError'),
         };
+      }
+      if (inst.phase === 'needs_reboot' || inst.needsReboot) {
+        return { ok: true, installer: inst, needsReboot: true, done: false, error: null };
+      }
+      if (inst.phase === 'done') {
+        return { ok: true, installer: inst, needsReboot: false, done: true, error: null };
       }
       return { ok: true, installer: inst, needsReboot: false, done: false, error: null };
     }

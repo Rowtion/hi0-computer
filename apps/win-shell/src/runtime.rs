@@ -995,6 +995,15 @@ fn pump_hub_stdout_reader<R, W, F>(
     }
 }
 
+fn open_hub_log_append(path: &Path) -> std::io::Result<fs::File> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    OpenOptions::new().create(true).append(true).open(path)
+}
+
 pub fn attach_hub_stdout_bridge<F>(
     stdout: ChildStdout,
     listening_signal: Arc<HubListeningSignal>,
@@ -1002,14 +1011,8 @@ pub fn attach_hub_stdout_bridge<F>(
 ) where
     F: Fn(ShellWakeCommand) + Send + 'static,
 {
-    let logs = log_dir();
-    let _ = fs::create_dir_all(&logs);
-    let hub_log_path = logs.join("hi0-hub.log");
-    let log_file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&hub_log_path)
-        .ok();
+    let hub_log_path = log_dir().join("hi0-hub.log");
+    let log_file = open_hub_log_append(&hub_log_path).ok();
     std::thread::spawn(move || {
         pump_hub_stdout_reader(stdout, log_file, &listening_signal, &on_command);
     });
@@ -1077,18 +1080,11 @@ pub fn spawn_hub_process(
     session_token: &str,
     job: &Option<JobObjectGuard>,
 ) -> std::io::Result<Child> {
-    let logs = log_dir();
-    let _ = fs::create_dir_all(&logs);
-    let hub_log_path = logs.join("hi0-hub.log");
+    let hub_log_path = log_dir().join("hi0-hub.log");
 
     let mut cmd = build_hub_process_command(runtime, hub_port, session_token);
 
-    if let Ok(stderr_file) = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&hub_log_path)
-    {
+    if let Ok(stderr_file) = open_hub_log_append(&hub_log_path) {
         cmd.stderr(Stdio::from(stderr_file));
     }
 
@@ -1145,15 +1141,31 @@ pub fn open_logs_folder() {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
+    use std::fs;
+    use std::io::{Cursor, Write};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
-    use std::time::{Duration, Instant};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use super::{
-        is_hub_listening_line, pump_hub_stdout_reader, HubListeningSignal, ShellWakeCommand,
-        HI0_SHELL_CMD_PREFIX,
+        is_hub_listening_line, open_hub_log_append, pump_hub_stdout_reader, HubListeningSignal,
+        ShellWakeCommand, HI0_SHELL_CMD_PREFIX,
     };
+
+    fn unique_test_dir(label: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(1);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "hi0-win-shell-{label}-{}-{nanos}-{seq}",
+            std::process::id()
+        ))
+    }
 
     #[test]
     fn detects_hub_listening_prefix_with_crlf_and_lf() {
@@ -1231,5 +1243,60 @@ mod tests {
         assert!(log_text.contains("[hi0-hub] listening on http://127.0.0.1:1108"));
         assert!(log_text.contains("[hi0-hub] ready"));
         assert!(!log_text.contains(HI0_SHELL_CMD_PREFIX));
+    }
+
+    #[test]
+    fn open_hub_log_append_preserves_prior_content_across_reopens() {
+        let dir = unique_test_dir("hub-log-reopen");
+        let log_path = dir.join("logs").join("hi0-hub.log");
+
+        {
+            let mut first = open_hub_log_append(&log_path).expect("open initial hub log");
+            writeln!(first, "[run-1] fatal startup crash").unwrap();
+            first.flush().unwrap();
+        }
+
+        {
+            let mut second = open_hub_log_append(&log_path).expect("reopen hub log");
+            writeln!(second, "[run-2] restart attempt").unwrap();
+            second.flush().unwrap();
+        }
+
+        let contents = fs::read_to_string(&log_path).expect("read hub log");
+        assert_eq!(
+            contents,
+            "[run-1] fatal startup crash\n[run-2] restart attempt\n"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_hub_log_append_two_handles_do_not_overwrite_offset_zero() {
+        let dir = unique_test_dir("hub-log-two-handles");
+        let log_path = dir.join("logs").join("hi0-hub.log");
+
+        let mut stdout_handle = open_hub_log_append(&log_path).expect("open stdout log handle");
+        let mut stderr_handle = open_hub_log_append(&log_path).expect("open stderr log handle");
+
+        writeln!(stdout_handle, "[stdout] hub booting").unwrap();
+        stdout_handle.flush().unwrap();
+
+        writeln!(stderr_handle, "[stderr] unhandled error").unwrap();
+        stderr_handle.flush().unwrap();
+
+        writeln!(stdout_handle, "[stdout] shutting down").unwrap();
+        stdout_handle.flush().unwrap();
+
+        drop(stdout_handle);
+        drop(stderr_handle);
+
+        let contents = fs::read_to_string(&log_path).expect("read hub log");
+        assert_eq!(
+            contents,
+            "[stdout] hub booting\n[stderr] unhandled error\n[stdout] shutting down\n"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
