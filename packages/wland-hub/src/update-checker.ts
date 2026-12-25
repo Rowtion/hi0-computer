@@ -13,6 +13,36 @@ export const DEFAULT_RELEASES_API_URL =
 export const DEFAULT_RELEASES_PAGE_URL =
   'https://github.com/Rowtion/hi0-computer/releases/latest';
 
+/**
+ * Pinned production Ed25519 release manifest public key(s) (base64 raw/SPKI or PEM).
+ * Supports multiple keys so clients can verify manifests across signing key rotations.
+ * Populate with the production public key matching `secrets.HI0_UPDATE_PUBLIC_KEY`.
+ * When empty and no explicit override is configured, `forAutoApply` checks fail closed.
+ */
+export const DEFAULT_UPDATE_PUBLIC_KEYS: readonly string[] = [];
+
+function normalizePublicKeyList(
+  input: string | readonly string[] | null | undefined,
+): string[] {
+  if (!input) return [];
+  const rawList = typeof input === 'string' ? [input] : input;
+  const out: string[] = [];
+  for (const entry of rawList) {
+    if (typeof entry !== 'string') continue;
+    const trimmed = entry.trim();
+    if (!trimmed) continue;
+    if (trimmed.includes('BEGIN PUBLIC KEY')) {
+      out.push(trimmed);
+    } else {
+      for (const part of trimmed.split(',')) {
+        const key = part.trim();
+        if (key) out.push(key);
+      }
+    }
+  }
+  return out;
+}
+
 const ALLOWED_EXTERNAL_EXACT_HOSTS = new Set([
   'auth.openai.com',
   'chatgpt.com',
@@ -255,45 +285,54 @@ export async function checkForHi0Update(options: {
   fetchImpl?: typeof fetch;
   platform?: NodeJS.Platform;
   arch?: string;
-  /** Optional Ed25519 public key (base64 raw/SPKI or PEM). Defaults to HI0_UPDATE_PUBLIC_KEY env when set. */
-  publicKey?: string | null;
   /**
-   * Reject unsigned manifests when a publicKey is configured.
+   * Optional Ed25519 public key or list of pinned keys (base64 raw/SPKI or PEM).
+   * Falls back to `HI0_UPDATE_PUBLIC_KEY` env override when set, otherwise `DEFAULT_UPDATE_PUBLIC_KEYS`.
+   */
+  publicKey?: string | readonly string[] | null;
+  /**
+   * Reject unsigned manifests when a publicKey is configured (always `true` when `forAutoApply` is `true`).
    * Defaults to `true` whenever a public key is configured (fail-closed against signature-stripping downgrades).
    */
   requireSignature?: boolean;
   /**
    * Allow fallback to the unsigned GitHub Releases API when the signed manifest is unavailable.
-   * Defaults to `false` when `requireSignature` is true (or `forAutoApply` is true).
+   * Always `false` when `forAutoApply` is `true`; otherwise defaults to `!requireSignature`.
    */
   allowUnsignedFallback?: boolean;
-  /** When true (auto-download/auto-apply), disallows unsigned GitHub API fallback. */
+  /** When true (auto-download/auto-apply), requires a valid Ed25519 signature and disallows unsigned fallback. */
   forAutoApply?: boolean;
 } = {}): Promise<UpdateCheckResult> {
   const currentVersion = (options.currentVersion ?? CURRENT_HI0_VERSION).trim().replace(/^v/i, '');
   const platform = options.platform ?? process.platform;
   const arch = options.arch ?? process.arch;
-  const configuredPublicKey =
+  const configuredPublicKeys: string[] =
     options.publicKey !== undefined
-      ? (options.publicKey?.trim() || null)
-      : (process.env.HI0_UPDATE_PUBLIC_KEY?.trim() || null);
+      ? normalizePublicKeyList(options.publicKey)
+      : (() => {
+          const envKeys = normalizePublicKeyList(process.env.HI0_UPDATE_PUBLIC_KEY);
+          return envKeys.length > 0 ? envKeys : normalizePublicKeyList(DEFAULT_UPDATE_PUBLIC_KEYS);
+        })();
+  const forAutoApply = Boolean(options.forAutoApply);
   const requireSignature =
-    options.requireSignature !== undefined
+    forAutoApply ||
+    (options.requireSignature !== undefined
       ? Boolean(options.requireSignature)
-      : Boolean(configuredPublicKey);
-  const allowUnsignedFallback =
-    options.allowUnsignedFallback !== undefined
+      : configuredPublicKeys.length > 0);
+  const allowUnsignedFallback = forAutoApply
+    ? false
+    : options.allowUnsignedFallback !== undefined
       ? Boolean(options.allowUnsignedFallback)
-      : !requireSignature && !options.forAutoApply;
+      : !requireSignature;
   const now = Date.now();
   if (
     !options.force &&
     !options.manifestUrl &&
     !options.apiUrl &&
     !options.fetchImpl &&
-    !options.publicKey &&
+    options.publicKey === undefined &&
     !options.requireSignature &&
-    !options.forAutoApply &&
+    !forAutoApply &&
     options.allowUnsignedFallback === undefined &&
     cachedResult &&
     cachedResult.ok &&
@@ -327,14 +366,24 @@ export async function checkForHi0Update(options: {
           if (mJson && typeof mJson === 'object' && !Array.isArray(mJson)) {
             const manifestObj = mJson as Hi0ReleaseManifest;
             let signatureVerified = false;
-            if (configuredPublicKey) {
-              const hasSig = typeof manifestObj.signature === 'string' && manifestObj.signature.trim().length > 0;
+            const hasSig = typeof manifestObj.signature === 'string' && manifestObj.signature.trim().length > 0;
+            if (configuredPublicKeys.length > 0) {
               if (hasSig || requireSignature) {
-                const verification = verifyReleaseManifestSignature(
-                  manifestObj as unknown as Record<string, unknown>,
-                  configuredPublicKey,
-                );
-                if (!verification.valid) {
+                let lastReason = 'verification failed';
+                for (const key of configuredPublicKeys) {
+                  const verification = verifyReleaseManifestSignature(
+                    manifestObj as unknown as Record<string, unknown>,
+                    key,
+                  );
+                  if (verification.valid) {
+                    signatureVerified = true;
+                    break;
+                  }
+                  if (verification.reason) {
+                    lastReason = verification.reason;
+                  }
+                }
+                if (!signatureVerified) {
                   return {
                     ok: false,
                     currentVersion,
@@ -350,11 +399,47 @@ export async function checkForHi0Update(options: {
                     publishedAt: null,
                     notes: null,
                     checkedAt: now,
-                    error: `Release manifest signature rejected: ${verification.reason || 'verification failed'}`,
+                    error: `Release manifest signature rejected: ${lastReason}`,
                   };
                 }
-                signatureVerified = true;
               }
+            } else if (requireSignature) {
+              return {
+                ok: false,
+                currentVersion,
+                latestVersion: null,
+                updateAvailable: false,
+                prerelease: false,
+                releaseName: null,
+                releaseUrl: DEFAULT_RELEASES_PAGE_URL,
+                downloadUrl: DEFAULT_RELEASES_PAGE_URL,
+                sha256: null,
+                sizeBytes: null,
+                signatureVerified: false,
+                publishedAt: null,
+                notes: null,
+                checkedAt: now,
+                error: 'Release manifest signature rejected: no pinned Ed25519 update public key is configured',
+              };
+            }
+            if (forAutoApply && !signatureVerified) {
+              return {
+                ok: false,
+                currentVersion,
+                latestVersion: null,
+                updateAvailable: false,
+                prerelease: false,
+                releaseName: null,
+                releaseUrl: DEFAULT_RELEASES_PAGE_URL,
+                downloadUrl: DEFAULT_RELEASES_PAGE_URL,
+                sha256: null,
+                sizeBytes: null,
+                signatureVerified: false,
+                publishedAt: null,
+                notes: null,
+                checkedAt: now,
+                error: 'Release manifest signature verification required for automatic update',
+              };
             }
             const parsed = parseManifestUpdateResult(
               manifestObj,
@@ -370,8 +455,8 @@ export async function checkForHi0Update(options: {
                 !options.manifestUrl &&
                 !options.apiUrl &&
                 !options.fetchImpl &&
-                !options.publicKey &&
-                !options.forAutoApply
+                options.publicKey === undefined &&
+                !forAutoApply
               ) {
                 cachedResult = parsed;
               }

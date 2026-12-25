@@ -817,7 +817,7 @@ export function createSystemRouteHandler(deps: {
         });
         return true;
       }
-      if (process.env.HI0_UPDATE_PUBLIC_KEY?.trim() && latest.signatureVerified !== true) {
+      if (latest.signatureVerified !== true) {
         deps.sendJson(res, 400, {
           ok: false,
           error: 'Release manifest signature verification failed; automatic update blocked',

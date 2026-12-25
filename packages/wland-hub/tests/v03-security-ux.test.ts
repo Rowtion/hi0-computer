@@ -38,7 +38,11 @@ import {
   safeReadFileNoFollow,
   safeWriteFileNoFollow,
 } from '../src/space-config.js';
-import { checkForHi0Update, clearUpdateCheckCache } from '../src/update-checker.js';
+import {
+  DEFAULT_UPDATE_PUBLIC_KEYS,
+  checkForHi0Update,
+  clearUpdateCheckCache,
+} from '../src/update-checker.js';
 import { generateUpdateSigningKeyPair, signReleaseManifest } from '../src/update-signature.js';
 import { OsUserManager } from '../src/users.js';
 import { AppleContainerVmDriver } from '../src/vm-driver.js';
@@ -772,6 +776,94 @@ test('P1-5: Update checker enforces pinned signature & blocks unsigned GitHub fa
   assert.equal(verified.ok, true);
   assert.equal(verified.signatureVerified, true);
   assert.equal(verified.downloadUrl, 'https://dl.hi0.app/releases/v0.4.0/Hi0-0.4.0-arm64.dmg');
+
+  // 1b. With HI0_UPDATE_PUBLIC_KEY unset, forAutoApply MUST fail closed on unsigned and forged manifests
+  const prevEnvKey = process.env.HI0_UPDATE_PUBLIC_KEY;
+  delete process.env.HI0_UPDATE_PUBLIC_KEY;
+  try {
+    assert.ok(Array.isArray(DEFAULT_UPDATE_PUBLIC_KEYS));
+    clearUpdateCheckCache();
+    const forgedManifest = {
+      ...unsignedManifest,
+      signatureAlg: 'ed25519',
+      signature: 'forged-invalid-sig',
+    };
+    const forgedAutoApply = await checkForHi0Update({
+      currentVersion: '0.3.0',
+      platform: 'darwin',
+      arch: 'arm64',
+      forAutoApply: true,
+      allowUnsignedFallback: false,
+      force: true,
+      fetchImpl: async () => new Response(JSON.stringify(forgedManifest), { status: 200 }),
+    });
+    assert.equal(forgedAutoApply.ok, false);
+    assert.equal(forgedAutoApply.updateAvailable, false);
+    assert.equal(forgedAutoApply.signatureVerified, false);
+    assert.match(forgedAutoApply.error ?? '', /signature/i);
+
+    const unsignedAutoApply = await checkForHi0Update({
+      currentVersion: '0.3.0',
+      platform: 'darwin',
+      arch: 'arm64',
+      forAutoApply: true,
+      force: true,
+      fetchImpl: async () => new Response(JSON.stringify(unsignedManifest), { status: 200 }),
+    });
+    assert.equal(unsignedAutoApply.ok, false);
+    assert.equal(unsignedAutoApply.updateAvailable, false);
+    assert.equal(unsignedAutoApply.signatureVerified, false);
+    assert.match(unsignedAutoApply.error ?? '', /signature/i);
+
+    // Key rotation: array of pinned public keys verifies manifests signed by either key, rejects unknown key
+    const kpNext = generateUpdateSigningKeyPair();
+    const kpRogue = generateUpdateSigningKeyPair();
+    const signedByNext = signReleaseManifest(unsignedManifest, kpNext.privateKeyPem);
+    const signedByRogue = signReleaseManifest(unsignedManifest, kpRogue.privateKeyPem);
+    const rotatedKeys = [kp.publicKeyBase64, kpNext.publicKeyBase64] as const;
+
+    const verifiedOldKey = await checkForHi0Update({
+      currentVersion: '0.3.0',
+      platform: 'darwin',
+      arch: 'arm64',
+      publicKey: rotatedKeys,
+      forAutoApply: true,
+      force: true,
+      fetchImpl: async () => new Response(JSON.stringify(signedManifest), { status: 200 }),
+    });
+    assert.equal(verifiedOldKey.ok, true);
+    assert.equal(verifiedOldKey.signatureVerified, true);
+
+    const verifiedNewKey = await checkForHi0Update({
+      currentVersion: '0.3.0',
+      platform: 'darwin',
+      arch: 'arm64',
+      publicKey: rotatedKeys,
+      forAutoApply: true,
+      force: true,
+      fetchImpl: async () => new Response(JSON.stringify(signedByNext), { status: 200 }),
+    });
+    assert.equal(verifiedNewKey.ok, true);
+    assert.equal(verifiedNewKey.signatureVerified, true);
+
+    const rejectedRogueKey = await checkForHi0Update({
+      currentVersion: '0.3.0',
+      platform: 'darwin',
+      arch: 'arm64',
+      publicKey: rotatedKeys,
+      forAutoApply: true,
+      force: true,
+      fetchImpl: async () => new Response(JSON.stringify(signedByRogue), { status: 200 }),
+    });
+    assert.equal(rejectedRogueKey.ok, false);
+    assert.equal(rejectedRogueKey.signatureVerified, false);
+  } finally {
+    if (prevEnvKey !== undefined) {
+      process.env.HI0_UPDATE_PUBLIC_KEY = prevEnvKey;
+    } else {
+      delete process.env.HI0_UPDATE_PUBLIC_KEY;
+    }
+  }
 
   // 2. Windows Authenticode rejects untrusted Subject / mismatched Thumbprint
   const tmpDir = mkdtempSync(join(tmpdir(), 'hi0-v03-updater-'));
