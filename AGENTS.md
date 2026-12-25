@@ -55,11 +55,16 @@ uvx ruff==0.17.6 format container
 
 ```bash
 pnpm build
-pnpm typecheck
+pnpm typecheck:only
+pnpm verify:release --offline
 pnpm test
 pnpm design:check
 pnpm deadcode:check
 ```
+
+Notes:
+- `pnpm typecheck:only` skips rebuilding core workspace packages when `pnpm build` has already run (matching CI); `pnpm typecheck` and `pnpm test` remain self-contained for standalone local runs.
+- `pnpm design:check` runs the design-system token and ratchet verification standalone (`pnpm test` only runs `@hi0/design-system` unit tests).
 
 ### Dead-Code Ratchet (`pnpm deadcode:check`)
 
