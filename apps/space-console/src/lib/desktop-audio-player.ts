@@ -12,6 +12,8 @@ const STORAGE_KEY_MUTED = 'hi0.stageAudio.muted';
 const DEFAULT_VOLUME = 0.85;
 const SAMPLE_RATE = 48000;
 const CHANNELS = 2;
+const DEFAULT_MAX_DECODER_RECOVERY_ATTEMPTS = 3;
+const DEFAULT_DECODER_RECOVERY_DELAYS_MS = [0, 250, 1000] as const;
 
 interface ParsedHi0AudioFrame {
   version: number;
@@ -130,12 +132,16 @@ interface DesktopAudioPlayerOptions {
   onStateChange?: (state: DesktopAudioState) => void;
   wasmDecoderFactory?: WasmOpusDecoderFactory;
   duckRatio?: number;
+  maxDecoderRecoveryAttempts?: number;
+  decoderRecoveryDelaysMs?: readonly number[];
 }
 
 export class DesktopAudioPlayer {
   private readonly onStateChange?: (state: DesktopAudioState) => void;
   private readonly wasmDecoderFactory?: WasmOpusDecoderFactory;
   private readonly duckRatio: number;
+  private readonly maxDecoderRecoveryAttempts: number;
+  private readonly decoderRecoveryDelaysMs: readonly number[];
 
   private ws: WebSocket | null = null;
   private reconnectTimer: number | undefined;
@@ -152,6 +158,10 @@ export class DesktopAudioPlayer {
   private webCodecsDecoder: AudioDecoder | null = null;
   private wasmDecoder: WasmOpusDecoderLike | null = null;
   private decoderInitPromise: Promise<void> | null = null;
+  private decoderInitToken = 0;
+  private decoderRecoveryTimer: ReturnType<typeof setTimeout> | undefined;
+  private decoderRecoveryAttempts = 0;
+  private webCodecsDisabled = false;
 
   private state: DesktopAudioState;
 
@@ -159,6 +169,12 @@ export class DesktopAudioPlayer {
     this.onStateChange = options.onStateChange;
     this.wasmDecoderFactory = options.wasmDecoderFactory;
     this.duckRatio = options.duckRatio ?? 0;
+    this.maxDecoderRecoveryAttempts = Math.max(
+      0,
+      options.maxDecoderRecoveryAttempts ?? DEFAULT_MAX_DECODER_RECOVERY_ATTEMPTS,
+    );
+    this.decoderRecoveryDelaysMs =
+      options.decoderRecoveryDelaysMs ?? DEFAULT_DECODER_RECOVERY_DELAYS_MS;
     const saved = loadDesktopAudioPrefs();
     this.state = {
       volume: saved.volume,
@@ -206,6 +222,9 @@ export class DesktopAudioPlayer {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.clearDecoderRecoveryTimer();
+    this.workletInitPromise = null;
+    this.decoderInitPromise = null;
     this.stop();
     if (this.webCodecsDecoder) {
       try {
@@ -312,8 +331,8 @@ export class DesktopAudioPlayer {
     } catch {
       return false;
     }
-    if (!this.audioCtx) return false;
-    const unlocked = this.audioCtx.state === 'running';
+    if (!this.audioCtx || this.disposed) return false;
+    const unlocked = this.audioCtx.state === 'running' && this.workletNode !== null;
     if (unlocked !== this.state.unlocked) {
       this.state.unlocked = unlocked;
       this.emitState();
@@ -322,6 +341,26 @@ export class DesktopAudioPlayer {
       await this.ensureDecoder();
     }
     return unlocked;
+  }
+
+  private async retryAudioGraphOnReconnect(): Promise<void> {
+    if (this.disposed || !this.audioCtx || this.audioCtx.state !== 'running' || this.workletNode) {
+      return;
+    }
+    try {
+      await this.ensureAudioGraph();
+    } catch {
+      return;
+    }
+    if (this.disposed || !this.audioCtx) return;
+    const unlocked = this.audioCtx.state === 'running' && this.workletNode !== null;
+    if (unlocked !== this.state.unlocked) {
+      this.state.unlocked = unlocked;
+      this.emitState();
+    }
+    if (unlocked) {
+      await this.ensureDecoder();
+    }
   }
 
   private applyGain(): void {
@@ -340,8 +379,9 @@ export class DesktopAudioPlayer {
   }
 
   private async ensureAudioGraph(): Promise<void> {
+    if (this.workletNode) return;
     if (this.workletInitPromise) return this.workletInitPromise;
-    this.workletInitPromise = (async () => {
+    const initPromise = (async () => {
       const ctx = this.ensureAudioContextSync();
       if (!ctx || !this.gainNode) return;
       const gain = this.gainNode;
@@ -357,18 +397,28 @@ export class DesktopAudioPlayer {
           node.connect(gain);
           this.workletNode = node;
         } catch {
-          // Worklet registration failed (e.g. restricted environment)
+          // Worklet registration failed (e.g. restricted environment or Hub restart)
         }
       }
-    })();
-    return this.workletInitPromise;
+    })().finally(() => {
+      if (!this.workletNode && this.workletInitPromise === initPromise) {
+        this.workletInitPromise = null;
+      }
+    });
+    this.workletInitPromise = initPromise;
+    return initPromise;
   }
 
   private async ensureDecoder(): Promise<void> {
     if (this.decoderInitPromise) return this.decoderInitPromise;
-    this.decoderInitPromise = (async () => {
+    const token = ++this.decoderInitToken;
+    const initPromise = (async () => {
       // 1. Primary path: WebCodecs AudioDecoder
-      if (typeof AudioDecoder !== 'undefined' && typeof EncodedAudioChunk !== 'undefined') {
+      if (
+        !this.webCodecsDisabled &&
+        typeof AudioDecoder !== 'undefined' &&
+        typeof EncodedAudioChunk !== 'undefined'
+      ) {
         try {
           const config: AudioDecoderConfig = {
             codec: 'opus',
@@ -376,16 +426,28 @@ export class DesktopAudioPlayer {
             numberOfChannels: CHANNELS,
           };
           const support = await AudioDecoder.isConfigSupported(config);
-          if (support.supported && !this.disposed) {
-            const decoder = new AudioDecoder({
+          if (this.disposed || this.decoderInitToken !== token) return;
+          if (support.supported) {
+            let decoder: AudioDecoder | null = null;
+            decoder = new AudioDecoder({
               output: (audioData) => {
                 this.handleDecodedAudioData(audioData);
               },
               error: () => {
-                // Transient packet decode errors should not tear down playback
+                this.handleWebCodecsDecoderFailure(decoder);
               },
             });
             decoder.configure(config);
+            if (this.disposed || this.decoderInitToken !== token) {
+              try {
+                if (decoder.state !== 'closed') {
+                  decoder.close();
+                }
+              } catch {
+                // Ignore
+              }
+              return;
+            }
             this.webCodecsDecoder = decoder;
             this.state.decoderMode = 'webcodecs';
             this.emitState();
@@ -401,10 +463,10 @@ export class DesktopAudioPlayer {
         globalThis as unknown as { __HI0_OPUS_WASM_DECODER__?: WasmOpusDecoderFactory }
       ).__HI0_OPUS_WASM_DECODER__;
       const factory = this.wasmDecoderFactory ?? globalFactory;
-      if (factory && !this.disposed) {
+      if (factory && !this.disposed && this.decoderInitToken === token) {
         try {
           const wasm = await factory({ sampleRate: SAMPLE_RATE, channels: CHANNELS });
-          if (wasm && !this.disposed) {
+          if (wasm && !this.disposed && this.decoderInitToken === token) {
             this.wasmDecoder = wasm;
             this.state.decoderMode = 'wasm';
             this.emitState();
@@ -415,10 +477,67 @@ export class DesktopAudioPlayer {
         }
       }
 
-      this.state.decoderMode = 'unavailable';
-      this.emitState();
+      if (!this.disposed && this.decoderInitToken === token) {
+        this.state.decoderMode = 'unavailable';
+        this.emitState();
+      }
     })();
-    return this.decoderInitPromise;
+    this.decoderInitPromise = initPromise;
+    return initPromise;
+  }
+
+  private handleWebCodecsDecoderFailure(failedDecoder: AudioDecoder | null): void {
+    if (this.disposed) return;
+    if (failedDecoder && this.webCodecsDecoder !== failedDecoder) return;
+
+    const toClose = failedDecoder ?? this.webCodecsDecoder;
+    this.webCodecsDecoder = null;
+    this.decoderInitPromise = null;
+
+    if (toClose) {
+      try {
+        if (toClose.state !== 'closed') {
+          toClose.close();
+        }
+      } catch {
+        // Ignore close errors on an already-closed decoder
+      }
+    }
+
+    this.workletNode?.port.postMessage({ type: 'reset' });
+
+    if (this.decoderRecoveryTimer !== undefined) return;
+
+    this.decoderRecoveryAttempts += 1;
+    if (this.decoderRecoveryAttempts > this.maxDecoderRecoveryAttempts) {
+      this.webCodecsDisabled = true;
+      void this.ensureDecoder();
+      return;
+    }
+
+    const fallbackDelay =
+      this.decoderRecoveryDelaysMs[this.decoderRecoveryDelaysMs.length - 1] ?? 1000;
+    const delayMs =
+      this.decoderRecoveryDelaysMs[this.decoderRecoveryAttempts - 1] ?? fallbackDelay;
+
+    if (delayMs <= 0) {
+      void this.ensureDecoder();
+      return;
+    }
+
+    this.decoderRecoveryTimer = globalThis.setTimeout(() => {
+      this.decoderRecoveryTimer = undefined;
+      if (!this.disposed) {
+        void this.ensureDecoder();
+      }
+    }, delayMs);
+  }
+
+  private clearDecoderRecoveryTimer(): void {
+    if (this.decoderRecoveryTimer !== undefined) {
+      globalThis.clearTimeout(this.decoderRecoveryTimer);
+      this.decoderRecoveryTimer = undefined;
+    }
   }
 
   private isDocumentHidden(): boolean {
@@ -459,6 +578,7 @@ export class DesktopAudioPlayer {
         }
       }
 
+      this.decoderRecoveryAttempts = 0;
       this.workletNode.port.postMessage({ type: 'pcm', left, right }, [left.buffer, right.buffer]);
     } catch {
       // Ignore transient copy errors
@@ -485,7 +605,11 @@ export class DesktopAudioPlayer {
     this.inSilence = false;
     if (frame.payload.byteLength === 0) return;
 
-    if (this.webCodecsDecoder && this.webCodecsDecoder.state === 'configured') {
+    if (this.webCodecsDecoder) {
+      if (this.webCodecsDecoder.state !== 'configured') {
+        this.handleWebCodecsDecoderFailure(this.webCodecsDecoder);
+        return;
+      }
       try {
         const chunk = new EncodedAudioChunk({
           type: 'key',
@@ -495,7 +619,7 @@ export class DesktopAudioPlayer {
         });
         this.webCodecsDecoder.decode(chunk);
       } catch {
-        // Ignore malformed frame
+        this.handleWebCodecsDecoderFailure(this.webCodecsDecoder);
       }
       return;
     }
@@ -540,6 +664,9 @@ export class DesktopAudioPlayer {
       this.reconnectAttempt = 0;
       this.state.connected = true;
       this.emitState();
+      if (this.audioCtx && this.audioCtx.state === 'running' && !this.workletNode) {
+        void this.retryAudioGraphOnReconnect();
+      }
     };
 
     ws.onmessage = (event) => {
