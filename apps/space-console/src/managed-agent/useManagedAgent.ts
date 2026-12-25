@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useSyncExternalStore } from 'react';
+import { t } from '../i18n';
 import {
   appendViewerTokenToUrl,
   hubFetch,
   onMcpViewerTokenChange,
   requestMcpViewerTokenRefresh,
 } from '../lib/hub-auth';
+import { hubMutate, type HubMutationResult } from '../lib/hub-mutation';
 import {
   DEFAULT_MANAGED_PROVIDER_PRESETS,
   DEFAULT_MANAGED_PUBLIC_CONFIG,
@@ -2594,62 +2596,86 @@ export async function cancelManagedSession(
   }
 }
 
+export async function answerManagedQuestionWithResult(
+  requestId: string,
+  answers: Record<string, string | string[]>,
+  action: 'answered' | 'declined' = 'answered',
+  opts?: { sessionId?: string | null; fetchImpl?: typeof fetch },
+): Promise<HubMutationResult<Record<string, unknown>>> {
+  const fallbackError = t('managed.question.submitError');
+  const targetId =
+    opts?.sessionId ??
+    snapshot.stageSessionId ??
+    snapshot.activeSession?.id ??
+    snapshot.selectedSessionId;
+  if (!requestId || !targetId) {
+    setSnapshot((prev) => ({ ...prev, lastError: fallbackError }));
+    return { ok: false, error: fallbackError, status: 0 };
+  }
+
+  setSnapshot((prev) => (prev.lastError ? { ...prev, lastError: null } : prev));
+
+  const result = await hubMutate<Record<string, unknown>>(
+    `/api/managed/sessions/${encodeURIComponent(targetId)}/answer`,
+    {
+      init: {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ requestId, action, answers }),
+      },
+      fallbackError,
+      fetchImpl: opts?.fetchImpl,
+    },
+  );
+
+  if (!result.ok) {
+    setSnapshot((prev) => ({
+      ...prev,
+      lastError: result.error,
+    }));
+    return result;
+  }
+
+  setSnapshot((prev) => {
+    const existing = prev.sessions.find((s) => s.id === targetId);
+    const updated = existing
+      ? {
+          ...existing,
+          status: 'running' as const,
+          pendingQuestion: null,
+          updatedAt: Date.now(),
+        }
+      : null;
+    const existingDetail = prev.sessionDetails[targetId];
+    return {
+      ...prev,
+      lastError: null,
+      sessions: updated ? upsertSessionSummary(prev.sessions, updated) : prev.sessions,
+      activeSession:
+        prev.activeSession?.id === targetId && updated ? updated : prev.activeSession,
+      sessionDetails:
+        existingDetail && updated
+          ? {
+              ...prev.sessionDetails,
+              [targetId]: {
+                ...existingDetail,
+                ...updated,
+              },
+            }
+          : prev.sessionDetails,
+    };
+  });
+  return result;
+}
+
 export async function answerManagedQuestion(
   requestId: string,
   answers: Record<string, string | string[]>,
   action: 'answered' | 'declined' = 'answered',
   opts?: { sessionId?: string | null; fetchImpl?: typeof fetch },
 ): Promise<boolean> {
-  const targetId =
-    opts?.sessionId ??
-    snapshot.stageSessionId ??
-    snapshot.activeSession?.id ??
-    snapshot.selectedSessionId;
-  if (!requestId || !targetId) return false;
-
-  try {
-    const res = await hubFetch(
-      `/api/managed/sessions/${encodeURIComponent(targetId)}/answer`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ requestId, action, answers }),
-      },
-      opts?.fetchImpl,
-    );
-    if (!res.ok) return false;
-    setSnapshot((prev) => {
-      const existing = prev.sessions.find((s) => s.id === targetId);
-      const updated = existing
-        ? {
-            ...existing,
-            status: 'running' as const,
-            pendingQuestion: null,
-            updatedAt: Date.now(),
-          }
-        : null;
-      const existingDetail = prev.sessionDetails[targetId];
-      return {
-        ...prev,
-        sessions: updated ? upsertSessionSummary(prev.sessions, updated) : prev.sessions,
-        activeSession:
-          prev.activeSession?.id === targetId && updated ? updated : prev.activeSession,
-        sessionDetails:
-          existingDetail && updated
-            ? {
-                ...prev.sessionDetails,
-                [targetId]: {
-                  ...existingDetail,
-                  ...updated,
-                },
-              }
-            : prev.sessionDetails,
-      };
-    });
-    return true;
-  } catch {
-    return false;
-  }
+  const result = await answerManagedQuestionWithResult(requestId, answers, action, opts);
+  return result.ok;
 }
 
 export function dismissManagedStageCapsule(): void {
@@ -3094,7 +3120,7 @@ export function useManagedAgent(enabled = true) {
       answers: Record<string, string | string[]>,
       action: 'answered' | 'declined' = 'answered',
       sessionId?: string | null,
-    ) => answerManagedQuestion(requestId, answers, action, { sessionId }),
+    ) => answerManagedQuestionWithResult(requestId, answers, action, { sessionId }),
     [],
   );
 

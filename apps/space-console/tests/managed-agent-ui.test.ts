@@ -1744,8 +1744,11 @@ test('v0.4 Spirit Orb E-v13 8-state machine, 1:1 sphere + nebula silhouettes, 3D
   assert.match(needsYouIslandHtml, /data-mode="needs-you"/);
   assert.match(needsYouIslandHtml, /Needs You/);
   assert.match(needsYouIslandHtml, /Which report format do you prefer\?/);
-  assert.match(needsYouIslandHtml, /github_merge_pr/);
-  assert.match(needsYouIslandHtml, /#9f86d081/);
+  assert.match(needsYouIslandHtml, /Merge a pull request on GitHub/);
+  assert.match(needsYouIslandHtml, /Merge PR #42 into main/);
+  assert.match(needsYouIslandHtml, /Technical details/);
+  assert.doesNotMatch(needsYouIslandHtml, /github_merge_pr/);
+  assert.doesNotMatch(needsYouIslandHtml, /#9f86d081/);
   assert.match(needsYouIslandHtml, /data-action="approve-connector"/);
 });
 

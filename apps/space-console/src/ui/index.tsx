@@ -64,6 +64,7 @@ export type {
 };
 export {
   ChromeButton,
+  Combobox,
   DisclosureButton,
   InertLayer,
   useInertSubtree,
@@ -71,6 +72,7 @@ export {
   StatusBadge,
   ToggleButton,
   ResourceMeter,
+  useRovingList,
   type ChromeButtonProps,
   type DisclosureButtonProps,
   type VisuallyHiddenProps,

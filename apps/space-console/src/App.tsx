@@ -74,6 +74,7 @@ import { extOfName, normalizeWorkspaceRel } from './native-apps/activity-helpers
 import { formatActivitySummary, type LocalizableActivitySummary } from './lib/activity-summary';
 import { ESCAPE_LAYER_PRIORITY, hasHigherEscapeLayer, useEscapeLayer } from './lib/escape-stack';
 import { isWindowsDesktopShell } from './lib/host-platform';
+import type { HubMutationResult } from './lib/hub-mutation';
 import { useDocumentTitle } from './lib/use-document-title';
 import type { SpaceUploadBatchResult } from './lib/space-upload';
 import {
@@ -183,7 +184,7 @@ import {
 } from './stores/activity-store';
 import {
   allowBlockedDomain,
-  decideApproval,
+  decideApprovalWithResult,
   dismissBlockedDomain,
   useApprovalsPollingLifecycle,
   useApprovalsStore,
@@ -3306,13 +3307,13 @@ export function App() {
   }, []);
 
   const handleDecideApproval = useCallback(
-    async (id: string, decision: 'approve' | 'deny') => {
-      const ok = await decideApproval(id, decision);
-      if (!ok) {
-        notifyWarning(t('desktop.error.serviceUnavailable'));
-      }
+    async (
+      id: string,
+      decision: 'approve' | 'deny',
+    ): Promise<HubMutationResult<Record<string, unknown>>> => {
+      return decideApprovalWithResult(id, decision, t('drawer.needsYou.approvalError'));
     },
-    [notifyWarning, t],
+    [t],
   );
 
   const spatialTaskWindowData = useMemo<SpatialTaskWindowData | null>(() => {
@@ -4787,6 +4788,10 @@ export function App() {
             onAgentChanged={() => {
               void refreshMcpClients();
               void managedAgent.refreshStatus();
+            }}
+            onOpenMcpConnect={() => {
+              setSettingsOpen(false);
+              openDynamicIslandConnect();
             }}
             onOpenOnboarding={openOnboardingSetup}
             onReplayVoiceBootstrap={handleReplayVoiceBootstrap}
