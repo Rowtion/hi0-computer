@@ -10,6 +10,7 @@ import {
   createAnthropicMessagesFetch,
   resolveAnthropicThinkingBudget,
   supportsAnthropicExtendedThinking,
+  translateOpenAIChatToAnthropicMessages,
 } from '../src/anthropic-messages-fetch.js';
 import {
   LlmFetchTimeoutError,
@@ -749,5 +750,223 @@ describe('anthropic-messages-fetch fidelity bridge with real libfx@0.0.20', () =
     assert.equal(attempts, 2);
     const body = (await res.json()) as { choices: Array<{ message: { content: string } }> };
     assert.equal(body.choices[0]?.message.content, 'recovered-anthropic');
+  });
+
+  it('bounds a 10-step visual turn to the configured inline tool-result screenshots while preserving tool_use_id, alternating roles, user images, and placeholders', () => {
+    const userImgData = `USERIMG_${'u'.repeat(120)}`;
+    const stepImageData = (step: number) => `STEP_${step}_${'x'.repeat(80)}`;
+
+    const messages: Array<Record<string, unknown>> = [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'Complete the 10-step desktop workflow.' },
+          { type: 'image_url', image_url: { url: `data:image/png;base64,${userImgData}` } },
+        ],
+      },
+    ];
+
+    for (let step = 1; step <= 10; step += 1) {
+      messages.push({
+        role: 'assistant',
+        content: '',
+        tool_calls: [
+          {
+            id: `toolu_step_${step}`,
+            type: 'function',
+            function: { name: 'hi0_screenshot', arguments: JSON.stringify({ step }) },
+          },
+        ],
+      });
+      // Include image-only tool results on odd steps to verify non-empty placeholder content.
+      messages.push({
+        role: 'tool',
+        tool_call_id: `toolu_step_${step}`,
+        content:
+          step % 2 === 1
+            ? [
+                {
+                  type: 'image_url',
+                  image_url: { url: `data:image/png;base64,${stepImageData(step)}` },
+                },
+              ]
+            : [
+                { type: 'text', text: `step ${step} ok` },
+                {
+                  type: 'image_url',
+                  image_url: { url: `data:image/png;base64,${stepImageData(step)}` },
+                },
+              ],
+      });
+    }
+
+    const translated = translateOpenAIChatToAnthropicMessages({
+      model: 'claude-sonnet-5-5',
+      messages,
+    });
+
+    const outMessages = translated.body.messages as Array<{
+      role: 'user' | 'assistant';
+      content: Array<Record<string, unknown>>;
+    }>;
+
+    // Roles must strictly alternate starting with 'user'.
+    assert.equal(outMessages[0]?.role, 'user');
+    for (let i = 1; i < outMessages.length; i += 1) {
+      assert.notEqual(outMessages[i]?.role, outMessages[i - 1]?.role);
+    }
+
+    // User-authored image attachment is preserved at full original resolution.
+    const initialUserImages = outMessages[0].content.filter((b) => b.type === 'image');
+    assert.equal(initialUserImages.length, 1);
+    assert.equal(
+      (initialUserImages[0]?.source as { data?: string })?.data,
+      userImgData,
+    );
+
+    // Collect all tool_result blocks in chronological order.
+    const toolResults = outMessages.flatMap((m) =>
+      m.content.filter((b) => b.type === 'tool_result'),
+    );
+    assert.equal(toolResults.length, 10);
+
+    const toolResultsWithImages = toolResults.filter(
+      (tr) =>
+        Array.isArray(tr.content) &&
+        tr.content.some((part) => (part as { type?: string }).type === 'image'),
+    );
+    // Default retention keeps the 2 newest tool-result image groups (steps 9 and 10).
+    assert.equal(toolResultsWithImages.length, 2);
+    assert.deepEqual(
+      toolResultsWithImages.map((tr) => tr.tool_use_id),
+      ['toolu_step_9', 'toolu_step_10'],
+    );
+
+    // Steps 1..8 preserve tool_use_id, non-empty content, and carry an omitted placeholder.
+    for (let step = 1; step <= 8; step += 1) {
+      const tr = toolResults[step - 1];
+      assert.equal(tr.tool_use_id, `toolu_step_${step}`);
+      assert.ok(Array.isArray(tr.content) && tr.content.length > 0);
+      const parts = tr.content as Array<{ type: string; text?: string }>;
+      assert.equal(
+        parts.some((p) => p.type === 'image'),
+        false,
+      );
+      assert.equal(
+        parts.some((p) => p.type === 'text' && /omitted/i.test(p.text ?? '')),
+        true,
+      );
+    }
+
+    // Latest screenshot (step 10) retains full original base64 data.
+    const latestParts = toolResults[9].content as Array<{
+      type: string;
+      source?: { data?: string };
+    }>;
+    const latestImg = latestParts.find((p) => p.type === 'image');
+    assert.equal(latestImg?.source?.data, stepImageData(10));
+  });
+
+  it('enforces the total inline base64 byte budget while never dropping the newest tool-result screenshot', () => {
+    const olderBase64 = 'A'.repeat(200);
+    const newerBase64 = 'B'.repeat(500);
+
+    const buildTwoStepPayload = (img1: string, img2: string) => ({
+      model: 'claude-sonnet-5-5',
+      messages: [
+        { role: 'user', content: 'Inspect the screen' },
+        {
+          role: 'assistant',
+          content: '',
+          tool_calls: [
+            { id: 'toolu_1', type: 'function', function: { name: 'hi0_screenshot', arguments: '{}' } },
+          ],
+        },
+        {
+          role: 'tool',
+          tool_call_id: 'toolu_1',
+          content: [{ type: 'image_url', image_url: { url: `data:image/png;base64,${img1}` } }],
+        },
+        {
+          role: 'assistant',
+          content: '',
+          tool_calls: [
+            { id: 'toolu_2', type: 'function', function: { name: 'hi0_screenshot', arguments: '{}' } },
+          ],
+        },
+        {
+          role: 'tool',
+          tool_call_id: 'toolu_2',
+          content: [{ type: 'image_url', image_url: { url: `data:image/png;base64,${img2}` } }],
+        },
+      ],
+    });
+
+    // Budget of 300 bytes is smaller than newerBase64 (500 bytes) alone:
+    // newest screenshot must STILL be retained, while older screenshot is pruned.
+    const translatedTight = translateOpenAIChatToAnthropicMessages(
+      buildTwoStepPayload(olderBase64, newerBase64),
+      {
+        screenshotRetention: {
+          maxInlineToolScreenshots: 2,
+          maxInlineToolScreenshotBase64Bytes: 300,
+        },
+      },
+    );
+    const tightToolResults = (
+      translatedTight.body.messages as Array<{ content: Array<Record<string, unknown>> }>
+    ).flatMap((m) => m.content.filter((b) => b.type === 'tool_result'));
+
+    assert.equal(tightToolResults.length, 2);
+    const firstParts = tightToolResults[0].content as Array<{ type: string; text?: string }>;
+    const secondParts = tightToolResults[1].content as Array<{
+      type: string;
+      source?: { data?: string };
+    }>;
+    assert.equal(
+      firstParts.some((p) => p.type === 'image'),
+      false,
+    );
+    assert.equal(
+      firstParts.some((p) => p.type === 'text' && /omitted/i.test(p.text ?? '')),
+      true,
+    );
+    assert.equal(secondParts.find((p) => p.type === 'image')?.source?.data, newerBase64);
+
+    // Single-step visual turn exceeding byte budget still retains the single screenshot.
+    const translatedSingle = translateOpenAIChatToAnthropicMessages(
+      {
+        model: 'claude-sonnet-5-5',
+        messages: [
+          { role: 'user', content: 'Take one screenshot' },
+          {
+            role: 'assistant',
+            content: '',
+            tool_calls: [
+              { id: 'toolu_only', type: 'function', function: { name: 'hi0_screenshot', arguments: '{}' } },
+            ],
+          },
+          {
+            role: 'tool',
+            tool_call_id: 'toolu_only',
+            content: [{ type: 'image', mimeType: 'image/png', data: newerBase64 }],
+          },
+        ],
+      },
+      {
+        screenshotRetention: {
+          maxInlineToolScreenshots: 1,
+          maxInlineToolScreenshotBase64Bytes: 100,
+        },
+      },
+    );
+    const singleToolResults = (
+      translatedSingle.body.messages as Array<{ content: Array<Record<string, unknown>> }>
+    ).flatMap((m) => m.content.filter((b) => b.type === 'tool_result'));
+    assert.equal(singleToolResults.length, 1);
+    const singleImg = (
+      singleToolResults[0].content as Array<{ type: string; source?: { data?: string } }>
+    ).find((p) => p.type === 'image');
+    assert.equal(singleImg?.source?.data, newerBase64);
   });
 });
