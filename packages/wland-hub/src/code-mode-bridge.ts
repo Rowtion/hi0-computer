@@ -193,6 +193,7 @@ interface DispatcherRunState {
   inFlightRpcs: number;
   scriptResult: unknown;
   hasResult: boolean;
+  pendingResultSpill?: Promise<void> | null;
   timedOut: boolean;
   aborted: boolean;
   abortedReason?: string;
@@ -457,7 +458,14 @@ export class CodeModeDispatcher {
         };
         const run = obj.runId ? this.runs.get(obj.runId) : undefined;
         if (run) {
-          run.finish(typeof obj.exitCode === 'number' ? obj.exitCode : null);
+          const exitCode = typeof obj.exitCode === 'number' ? obj.exitCode : null;
+          if (run.pendingResultSpill && !run.aborted && !run.timedOut) {
+            void run.pendingResultSpill.finally(() => {
+              run.finish(exitCode);
+            });
+          } else {
+            run.finish(exitCode);
+          }
         }
       } catch {
         // Ignore
@@ -493,17 +501,48 @@ export class CodeModeDispatcher {
 
         if (isToolResultSpillDescriptor(val) && byteLen <= TOOL_RESULT_INLINE_MAX_BYTES) {
           run.scriptResult = val;
+          run.hasResult = true;
           if (spillWorkspaceDir) {
-            pruneToolResultSpillDir(join(spillWorkspaceDir, TOOL_RESULTS_REL_DIR));
+            void pruneToolResultSpillDir(join(spillWorkspaceDir, TOOL_RESULTS_REL_DIR)).catch(
+              () => {},
+            );
           }
-        } else if (byteLen > TOOL_RESULT_INLINE_MAX_BYTES) {
-          run.scriptResult = spillJsonPayloadToWorkspace(serialized, {
+          sendReply({ id: req.id, ok: true, data: { recorded: true } });
+          return;
+        }
+        if (byteLen > TOOL_RESULT_INLINE_MAX_BYTES) {
+          const spillPromise = spillJsonPayloadToWorkspace(serialized, {
             workspaceDir: spillWorkspaceDir,
             runId: run.runId,
-          });
-        } else {
-          run.scriptResult = val;
+          })
+            .then((descriptor) => {
+              if (!run.settled) {
+                run.scriptResult = descriptor;
+                run.hasResult = true;
+                sendReply({ id: req.id, ok: true, data: { recorded: true } });
+              }
+            })
+            .catch((err) => {
+              if (!run.settled) {
+                sendReply({
+                  id: req.id,
+                  ok: false,
+                  error: {
+                    code: 'EXEC_FAILED',
+                    message: err instanceof Error ? err.message : String(err),
+                  },
+                });
+              }
+            })
+            .finally(() => {
+              if (run.pendingResultSpill === spillPromise) {
+                run.pendingResultSpill = null;
+              }
+            });
+          run.pendingResultSpill = spillPromise;
+          return;
         }
+        run.scriptResult = val;
         run.hasResult = true;
         sendReply({ id: req.id, ok: true, data: { recorded: true } });
         return;
