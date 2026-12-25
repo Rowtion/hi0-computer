@@ -246,7 +246,7 @@ test('downloadSingleStream, downloadParallelRanges, and checkForHi0Update route 
       chunkSizeBytes: 16 * 1024,
       concurrency: 2,
     });
-    assert.equal(usedParallel, true);
+    assert.equal(usedParallel.completed, true);
     assert.deepEqual(readFileSync(parallelDest), payload);
     assert.ok(
       proxy.httpRequests.some((r) => r.startsWith('HEAD ') && r.includes('/parallel.bin')),
@@ -293,7 +293,7 @@ test('downloadSingleStream, downloadParallelRanges, and checkForHi0Update route 
       chunkSizeBytes: 16 * 1024,
       concurrency: 2,
     });
-    assert.equal(directUsedParallel, true);
+    assert.equal(directUsedParallel.completed, true);
     assert.deepEqual(readFileSync(directParallel), payload);
 
     clearUpdateCheckCache();
@@ -370,7 +370,7 @@ test('downloadSingleStream, downloadParallelRanges, and checkForHi0Update tunnel
       concurrency: 2,
       fetchFn: fetchViaHttpsProxy,
     });
-    assert.equal(okParallel, true);
+    assert.equal(okParallel.completed, true);
     assert.deepEqual(readFileSync(parallelDest), payload);
     assert.ok(
       proxy.connectTargets.includes(`127.0.0.1:${httpsPort}`),

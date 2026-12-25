@@ -4092,7 +4092,7 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
     let pipeError: Error | null = null;
     try {
       await pipeline(
-        createReadStream(tarPath),
+        createReadStream(tarPath, { highWaterMark: 1024 * 1024 }),
         createGunzip(),
         child.stdin,
         ...(signal ? [{ signal }] : []),
