@@ -33,6 +33,7 @@ export interface ParsedPortlessHost {
 
 const PORTLESS_SUFFIX = '.hi0.localhost';
 const VALID_ALIAS_RE = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
+const DEFAULT_PORTLESS_HTTP_TIMEOUT_MS = 30_000;
 
 export function isValidDevPort(port: number): boolean {
   return (
@@ -199,6 +200,8 @@ export interface DevPortProxyManagerOptions {
   getLauncherAuthHeaders?: () => Record<string, string>;
   getHubPort: () => number;
   configFilePath?: string;
+  /** Optional timeout in ms for proxied portless HTTP requests (default 30000ms). */
+  httpRequestTimeoutMs?: number;
   /** Optional override for unit tests. */
   fetchGuestPorts?: () => Promise<DiscoveredGuestPort[]>;
   /** Optional tunnel opener override for unit tests. */
@@ -217,6 +220,7 @@ export class DevPortProxyManager {
   private readonly getLauncherAuthHeaders?: () => Record<string, string>;
   private readonly getHubPort: () => number;
   private readonly configFilePath?: string;
+  private readonly httpRequestTimeoutMs: number;
   private readonly fetchGuestPortsOverride?: () => Promise<DiscoveredGuestPort[]>;
   private readonly openTunnelOverride?: (
     guestPort: number,
@@ -232,6 +236,12 @@ export class DevPortProxyManager {
     this.getLauncherAuthHeaders = options.getLauncherAuthHeaders;
     this.getHubPort = options.getHubPort;
     this.configFilePath = options.configFilePath;
+    this.httpRequestTimeoutMs =
+      typeof options.httpRequestTimeoutMs === 'number' &&
+      Number.isFinite(options.httpRequestTimeoutMs) &&
+      options.httpRequestTimeoutMs > 0
+        ? Math.round(options.httpRequestTimeoutMs)
+        : DEFAULT_PORTLESS_HTTP_TIMEOUT_MS;
     this.fetchGuestPortsOverride = options.fetchGuestPorts;
     this.openTunnelOverride = options.openTunnel;
     this.loadPersistedAliases();
@@ -590,9 +600,14 @@ export class DevPortProxyManager {
 
     await new Promise<void>((resolveProxy) => {
       let settled = false;
+      let timedOut = false;
+      let reqErrored = false;
+      let cleanupReqError: (() => void) | null = null;
       const done = () => {
         if (settled) return;
         settled = true;
+        cleanupReqError?.();
+        cleanupReqError = null;
         resolveProxy();
       };
 
@@ -603,6 +618,7 @@ export class DevPortProxyManager {
           method: req.method ?? 'GET',
           path: req.url ?? '/',
           headers: fwdHeaders,
+          timeout: this.httpRequestTimeoutMs,
           // NOTE: Do NOT set `agent: false` alongside `createConnection`!
           // In Node.js, `agent: false` constructs a fresh default http.Agent that ignores
           // `options.createConnection` and dials host localhost:<guestPort> directly instead of
@@ -642,7 +658,37 @@ export class DevPortProxyManager {
         },
       );
 
+      // Arm the socket timeout explicitly because `createConnection` returns a pre-connected
+      // tunnel socket synchronously before Node.js applies `options.timeout` to the socket.
+      proxyReq.setTimeout(this.httpRequestTimeoutMs);
+
+      proxyReq.on('timeout', () => {
+        timedOut = true;
+        if (!res.headersSent) {
+          const body = JSON.stringify({
+            ok: false,
+            error: `Upstream dev server timed out on port ${guestPort} after ${this.httpRequestTimeoutMs}ms`,
+          });
+          res.writeHead(504, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Content-Length': Buffer.byteLength(body),
+            Connection: 'close',
+          });
+          res.end(body);
+        } else if (!res.writableEnded) {
+          res.end();
+        }
+        proxyReq.destroy();
+        upstream.destroy();
+        done();
+      });
+
       proxyReq.on('error', (err) => {
+        if (timedOut || reqErrored) {
+          upstream.destroy();
+          done();
+          return;
+        }
         if (!res.headersSent) {
           const body = JSON.stringify({
             ok: false,
@@ -672,6 +718,17 @@ export class DevPortProxyManager {
         req.resume();
         proxyReq.end();
       } else {
+        const onReqError = () => {
+          reqErrored = true;
+          if (!res.writableEnded) {
+            res.end();
+          }
+          proxyReq.destroy();
+          upstream.destroy();
+          done();
+        };
+        req.on('error', onReqError);
+        cleanupReqError = () => req.removeListener('error', onReqError);
         req.pipe(proxyReq);
         req.resume();
       }

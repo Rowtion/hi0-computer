@@ -2081,16 +2081,506 @@ interface JsonContainerFrame {
 
 function stripFenceWrapper(raw: string): string {
   let text = raw.trimStart();
+  let hadOpeningFence = false;
   if (text.startsWith('```')) {
     const nl = text.indexOf('\n');
     if (nl === -1) return '';
     text = text.slice(nl + 1);
+    hadOpeningFence = true;
   }
   const trimmedEnd = text.trimEnd();
   if (trimmedEnd.endsWith('```')) {
-    text = trimmedEnd.slice(0, -3);
+    return trimmedEnd.slice(0, -3).trim();
   }
-  return text.trim();
+  return hadOpeningFence ? trimmedEnd.trimStart() : trimmedEnd;
+}
+
+const VALID_JSON_NUMBER_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
+const TRAILING_UNICODE_ESCAPE_RE = /\\u[0-9a-fA-F]{0,3}$/;
+
+type FenceCacheTag = '1' | '0' | 'u';
+
+/**
+ * Stateful incremental O(N) stack-driven partial JSON scanner.
+ * Preserves container stack, string/escape state, primitive offsets, and emitted output chunks
+ * across growing streaming prefixes while keeping `snapshot()` non-destructive.
+ */
+class IncrementalHi0UiJsonScanner {
+  firstBrace = -1;
+  stack: JsonContainerFrame[] = [];
+  outStr = '';
+  outLen = 0;
+  inString = false;
+  escaped = false;
+  primitiveStartOutLen = -1;
+  primitiveStartSrcIdx = -1;
+  i = 0;
+  stopped = false;
+  rootClosed = false;
+  hadSanitization = false;
+  lastClean = '';
+  lastFenceTag: FenceCacheTag | '' = '';
+  lastRepaired: string | null = null;
+  lastResult: Hi0UiCompileResult | null = null;
+
+  reset(): void {
+    this.firstBrace = -1;
+    this.stack.length = 0;
+    this.outStr = '';
+    this.outLen = 0;
+    this.inString = false;
+    this.escaped = false;
+    this.primitiveStartOutLen = -1;
+    this.primitiveStartSrcIdx = -1;
+    this.i = 0;
+    this.stopped = false;
+    this.rootClosed = false;
+    this.hadSanitization = false;
+    this.lastClean = '';
+    this.lastFenceTag = '';
+    this.lastRepaired = null;
+    this.lastResult = null;
+  }
+
+  canExtend(clean: string): boolean {
+    const prev = this.lastClean;
+    const prevLen = prev.length;
+    if (prevLen === 0 || clean.length < prevLen) return false;
+    if (clean.length === prevLen) return clean === prev;
+    return (
+      clean.charCodeAt(prevLen - 1) === prev.charCodeAt(prevLen - 1) &&
+      clean.startsWith(prev)
+    );
+  }
+
+  advance(clean: string, knownPrefixMatch = false): void {
+    if (!knownPrefixMatch && !this.canExtend(clean)) {
+      this.reset();
+    }
+
+    if (this.stopped) {
+      this.lastClean = clean;
+      return;
+    }
+
+    if (this.firstBrace === -1) {
+      const searchFrom = this.lastClean.length;
+      const found = clean.indexOf('{', searchFrom);
+      this.lastClean = clean;
+      if (found === -1) return;
+      this.firstBrace = found;
+      this.i = found;
+    } else {
+      this.lastClean = clean;
+    }
+
+    const src = clean;
+    const stack = this.stack;
+    let outStr = this.outStr;
+    let outLen = this.outLen;
+    let sliceStart = -1;
+    let inString = this.inString;
+    let escaped = this.escaped;
+    let primitiveStartOutLen = this.primitiveStartOutLen;
+    let primitiveStartSrcIdx = this.primitiveStartSrcIdx;
+    let i = this.i;
+    let stopped = false;
+    let rootClosed = false;
+    let hadSanitization = this.hadSanitization;
+
+    const flushSlice = (endIdx: number): void => {
+      if (sliceStart !== -1) {
+        if (endIdx > sliceStart) {
+          outStr += src.slice(sliceStart, endIdx);
+          outLen += endIdx - sliceStart;
+        }
+        sliceStart = -1;
+      }
+    };
+
+    const emitCharAt = (idx: number): void => {
+      if (sliceStart === -1) {
+        sliceStart = idx;
+      }
+    };
+
+    const emitLiteral = (endIdx: number, lit: string): void => {
+      flushSlice(endIdx);
+      outStr += lit;
+      outLen += lit.length;
+    };
+
+    const currentOutLen = (idx: number): number =>
+      sliceStart === -1 ? outLen : outLen + (idx - sliceStart);
+
+    const truncateTo = (idx: number, targetLen: number): void => {
+      flushSlice(idx);
+      if (targetLen >= outLen) return;
+      outStr = outStr.slice(0, targetLen);
+      outLen = targetLen;
+    };
+
+    const finishPrimitiveIfOpen = (endIdx: number): boolean => {
+      if (primitiveStartOutLen === -1) return true;
+      const tok = src.slice(primitiveStartSrcIdx, endIdx);
+      primitiveStartOutLen = -1;
+      primitiveStartSrcIdx = -1;
+      if (tok === 'true' || tok === 'false' || tok === 'null') {
+        return true;
+      }
+      if (VALID_JSON_NUMBER_RE.test(tok)) {
+        return true;
+      }
+      return false;
+    };
+
+    while (i < src.length) {
+      const code = src.charCodeAt(i);
+
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+          emitCharAt(i);
+          i += 1;
+          continue;
+        }
+        if (code === 0x5c /* \\ */) {
+          escaped = true;
+          emitCharAt(i);
+          i += 1;
+          continue;
+        }
+        if (code === 0x22 /* " */) {
+          inString = false;
+          emitCharAt(i);
+          const top = stack[stack.length - 1];
+          if (top) {
+            if (top.kind === 'object' && top.phase === 'in_key') {
+              top.phase = 'expect_colon';
+            } else {
+              top.phase = 'after_value';
+            }
+          }
+          i += 1;
+          continue;
+        }
+        // Escape raw control characters inside open LLM strings so JSON.parse never fails
+        if (code < 0x20) {
+          hadSanitization = true;
+          if (code === 0x0a /* \n */) emitLiteral(i, '\\n');
+          else if (code === 0x0d /* \r */) emitLiteral(i, '\\r');
+          else if (code === 0x09 /* \t */) emitLiteral(i, '\\t');
+          else emitLiteral(i, `\\u${code.toString(16).padStart(4, '0')}`);
+        } else {
+          emitCharAt(i);
+        }
+        i += 1;
+        continue;
+      }
+
+      // Outside string
+      if (
+        code === 0x20 /* ' ' */ ||
+        code === 0x09 /* \t */ ||
+        code === 0x0a /* \n */ ||
+        code === 0x0d /* \r */
+      ) {
+        if (primitiveStartOutLen !== -1) {
+          if (!finishPrimitiveIfOpen(i)) {
+            stopped = true;
+            break;
+          }
+          const top = stack[stack.length - 1];
+          if (top) top.phase = 'after_value';
+        }
+        flushSlice(i);
+        i += 1;
+        continue;
+      }
+
+      if (
+        primitiveStartOutLen !== -1 &&
+        (code === 0x2c /* , */ || code === 0x7d /* } */ || code === 0x5d /* ] */)
+      ) {
+        if (!finishPrimitiveIfOpen(i)) {
+          stopped = true;
+          break;
+        }
+        const top = stack[stack.length - 1];
+        if (top) top.phase = 'after_value';
+      }
+
+      if (code === 0x7b /* { */) {
+        const parent = stack[stack.length - 1];
+        if (parent && parent.kind === 'array' && parent.phase === 'expect_value_or_end') {
+          parent.beforeEntryLen = currentOutLen(i);
+        }
+        emitCharAt(i);
+        stack.push({
+          kind: 'object',
+          phase: 'expect_key_or_end',
+          beforeEntryLen: currentOutLen(i + 1),
+        });
+        i += 1;
+        continue;
+      }
+
+      if (code === 0x5b /* [ */) {
+        const parent = stack[stack.length - 1];
+        if (parent && parent.kind === 'array' && parent.phase === 'expect_value_or_end') {
+          parent.beforeEntryLen = currentOutLen(i);
+        }
+        emitCharAt(i);
+        stack.push({
+          kind: 'array',
+          phase: 'expect_value_or_end',
+          beforeEntryLen: currentOutLen(i + 1),
+        });
+        i += 1;
+        continue;
+      }
+
+      if (code === 0x7d /* } */) {
+        const top = stack[stack.length - 1];
+        if (!top || top.kind !== 'object') {
+          stopped = true;
+          break;
+        }
+        if (top.phase === 'after_comma') {
+          hadSanitization = true;
+          truncateTo(i, top.beforeEntryLen);
+        }
+        emitCharAt(i);
+        stack.pop();
+        const parent = stack[stack.length - 1];
+        if (parent) parent.phase = 'after_value';
+        i += 1;
+        if (stack.length === 0) {
+          flushSlice(i);
+          stopped = true;
+          rootClosed = true;
+          break;
+        }
+        continue;
+      }
+
+      if (code === 0x5d /* ] */) {
+        const top = stack[stack.length - 1];
+        if (!top || top.kind !== 'array') {
+          stopped = true;
+          break;
+        }
+        if (top.phase === 'after_comma') {
+          hadSanitization = true;
+          truncateTo(i, top.beforeEntryLen);
+        }
+        emitCharAt(i);
+        stack.pop();
+        const parent = stack[stack.length - 1];
+        if (parent) parent.phase = 'after_value';
+        i += 1;
+        if (stack.length === 0) {
+          flushSlice(i);
+          stopped = true;
+          rootClosed = true;
+          break;
+        }
+        continue;
+      }
+
+      if (code === 0x22 /* " */) {
+        const top = stack[stack.length - 1];
+        if (!top) {
+          stopped = true;
+          break;
+        }
+        if (
+          top.kind === 'object' &&
+          (top.phase === 'expect_key_or_end' || top.phase === 'after_comma')
+        ) {
+          if (top.phase === 'expect_key_or_end') {
+            top.beforeEntryLen = currentOutLen(i);
+          }
+          top.phase = 'in_key';
+        } else if (
+          (top.kind === 'object' && top.phase === 'expect_value') ||
+          (top.kind === 'array' &&
+            (top.phase === 'expect_value_or_end' ||
+              top.phase === 'expect_value' ||
+              top.phase === 'after_comma'))
+        ) {
+          if (top.kind === 'array' && top.phase === 'expect_value_or_end') {
+            top.beforeEntryLen = currentOutLen(i);
+          }
+          top.phase = 'expect_value';
+        } else {
+          stopped = true;
+          break;
+        }
+        inString = true;
+        emitCharAt(i);
+        i += 1;
+        continue;
+      }
+
+      if (code === 0x3a /* : */) {
+        const top = stack[stack.length - 1];
+        if (!top || top.kind !== 'object' || top.phase !== 'expect_colon') {
+          stopped = true;
+          break;
+        }
+        emitCharAt(i);
+        top.phase = 'expect_value';
+        i += 1;
+        continue;
+      }
+
+      if (code === 0x2c /* , */) {
+        const top = stack[stack.length - 1];
+        if (!top || top.phase !== 'after_value') {
+          stopped = true;
+          break;
+        }
+        top.beforeEntryLen = currentOutLen(i);
+        emitCharAt(i);
+        top.phase = 'after_comma';
+        i += 1;
+        continue;
+      }
+
+      // Primitive character (number, true, false, null)
+      const top = stack[stack.length - 1];
+      if (!top) {
+        stopped = true;
+        break;
+      }
+      if (primitiveStartOutLen === -1) {
+        if (top.kind === 'object' && top.phase !== 'expect_value') {
+          stopped = true;
+          break;
+        }
+        if (
+          top.kind === 'array' &&
+          top.phase !== 'expect_value_or_end' &&
+          top.phase !== 'expect_value' &&
+          top.phase !== 'after_comma'
+        ) {
+          stopped = true;
+          break;
+        }
+        if (top.kind === 'array' && top.phase === 'expect_value_or_end') {
+          top.beforeEntryLen = currentOutLen(i);
+        }
+        top.phase = 'expect_value';
+        primitiveStartOutLen = currentOutLen(i);
+        primitiveStartSrcIdx = i;
+      }
+      emitCharAt(i);
+      i += 1;
+    }
+
+    flushSlice(i);
+
+    this.outStr = outStr;
+    this.outLen = outLen;
+    this.inString = inString;
+    this.escaped = escaped;
+    this.primitiveStartOutLen = primitiveStartOutLen;
+    this.primitiveStartSrcIdx = primitiveStartSrcIdx;
+    this.i = i;
+    this.stopped = stopped;
+    this.rootClosed = rootClosed;
+    this.hadSanitization = hadSanitization;
+  }
+
+  private buildClosers(): string {
+    const stack = this.stack;
+    if (stack.length === 0) return '';
+    let closers = '';
+    for (let k = stack.length - 1; k >= 0; k -= 1) {
+      closers += stack[k]!.kind === 'object' ? '}' : ']';
+    }
+    return closers;
+  }
+
+  snapshot(): string | null {
+    if (this.firstBrace === -1) return null;
+    const base = this.outStr;
+    if (this.stack.length === 0) {
+      return base || null;
+    }
+
+    const top = this.stack[this.stack.length - 1]!;
+    const closers = this.buildClosers();
+
+    // 1. Truncated inside a string
+    if (this.inString) {
+      if (top.kind === 'object' && top.phase === 'in_key') {
+        // Drop incomplete key (and any preceding comma)
+        return `${base.slice(0, top.beforeEntryLen)}${closers}`;
+      }
+      // Complete open string value (stripping any dangling trailing `\` or incomplete `\uXXXX`)
+      let cleanOut = base;
+      const tailStart = Math.max(0, cleanOut.length - 5);
+      const trailingUnicode = TRAILING_UNICODE_ESCAPE_RE.exec(cleanOut.slice(tailStart));
+      if (trailingUnicode) {
+        const matchIdx = tailStart + trailingUnicode.index;
+        // Count preceding backslashes to make sure the `\u` isn't an escaped `\\u`
+        let bs = 0;
+        for (let idx = matchIdx - 1; idx >= 0 && cleanOut.charCodeAt(idx) === 0x5c; idx -= 1) {
+          bs += 1;
+        }
+        if (bs % 2 === 0) {
+          cleanOut = cleanOut.slice(0, matchIdx);
+        }
+      } else if (this.escaped) {
+        cleanOut = cleanOut.slice(0, -1);
+      }
+      return `${cleanOut}"${closers}`;
+    }
+
+    // 2. Truncated inside a primitive token (`tru`, `fals`, `nul`, `12.`, `1e-`, `-`, `42`)
+    if (this.primitiveStartOutLen !== -1) {
+      const tok = this.lastClean.slice(this.primitiveStartSrcIdx, this.i);
+
+      if ('true'.startsWith(tok)) {
+        return `${base.slice(0, this.primitiveStartOutLen)}true${closers}`;
+      }
+      if ('false'.startsWith(tok)) {
+        return `${base.slice(0, this.primitiveStartOutLen)}false${closers}`;
+      }
+      if ('null'.startsWith(tok)) {
+        return `${base.slice(0, this.primitiveStartOutLen)}null${closers}`;
+      }
+
+      const numTok = tok.replace(/[eE][+-]?$/, '').replace(/\.$/, '');
+      if (VALID_JSON_NUMBER_RE.test(numTok)) {
+        return `${base.slice(0, this.primitiveStartOutLen)}${numTok}${closers}`;
+      }
+
+      // Incomplete `-` or invalid token -> roll back current entry
+      return `${base.slice(0, top.beforeEntryLen)}${closers}`;
+    }
+
+    // 3. Truncated at structural dangling point (`expect_colon`, `expect_value` with no value, or `after_comma`)
+    if (
+      top.phase === 'in_key' ||
+      top.phase === 'expect_colon' ||
+      top.phase === 'expect_value' ||
+      top.phase === 'after_comma'
+    ) {
+      return `${base.slice(0, top.beforeEntryLen)}${closers}`;
+    }
+
+    return `${base}${closers}`;
+  }
+}
+
+function repairPreStrippedHi0UiJson(cleanInput: string): string | null {
+  if (!cleanInput) return null;
+  const scanner = new IncrementalHi0UiJsonScanner();
+  scanner.advance(cleanInput);
+  return scanner.snapshot();
 }
 
 /**
@@ -2100,389 +2590,13 @@ function stripFenceWrapper(raw: string): string {
  */
 export function repairPartialHi0UiJson(rawInput: string): string | null {
   const input = stripFenceWrapper(rawInput);
-  if (!input) return null;
-  const firstBrace = input.indexOf('{');
-  if (firstBrace === -1) return null;
-  const src = input.slice(firstBrace);
-
-  const stack: JsonContainerFrame[] = [];
-  const chunks: string[] = [];
-  let outLen = 0;
-  let sliceStart = -1;
-  let inString = false;
-  let escaped = false;
-  let primitiveStartOutLen = -1;
-  let primitiveStartSrcIdx = -1;
-  let i = 0;
-
-  const flushSlice = (endIdx: number): void => {
-    if (sliceStart !== -1) {
-      if (endIdx > sliceStart) {
-        chunks.push(src.slice(sliceStart, endIdx));
-        outLen += endIdx - sliceStart;
-      }
-      sliceStart = -1;
-    }
-  };
-
-  const emitCharAt = (idx: number): void => {
-    if (sliceStart === -1) {
-      sliceStart = idx;
-    }
-  };
-
-  const emitLiteral = (endIdx: number, lit: string): void => {
-    flushSlice(endIdx);
-    chunks.push(lit);
-    outLen += lit.length;
-  };
-
-  const currentOutLen = (idx: number): number =>
-    sliceStart === -1 ? outLen : outLen + (idx - sliceStart);
-
-  const truncateTo = (idx: number, targetLen: number): void => {
-    flushSlice(idx);
-    if (targetLen >= outLen) return;
-    while (chunks.length > 0 && outLen > targetLen) {
-      const last = chunks[chunks.length - 1]!;
-      const excess = outLen - targetLen;
-      if (last.length <= excess) {
-        chunks.pop();
-        outLen -= last.length;
-      } else {
-        chunks[chunks.length - 1] = last.slice(0, last.length - excess);
-        outLen = targetLen;
-      }
-    }
-  };
-
-  const appendClosers = (depthLimit = stack.length): void => {
-    for (let k = depthLimit - 1; k >= 0; k -= 1) {
-      chunks.push(stack[k]!.kind === 'object' ? '}' : ']');
-    }
-  };
-
-  const closeStackFrom = (prefix: string, depthLimit = stack.length): string => {
-    if (depthLimit <= 0) return prefix;
-    const closers: string[] = [prefix];
-    for (let k = depthLimit - 1; k >= 0; k -= 1) {
-      closers.push(stack[k]!.kind === 'object' ? '}' : ']');
-    }
-    return closers.join('');
-  };
-
-  const finishPrimitiveIfOpen = (endIdx: number): boolean => {
-    if (primitiveStartOutLen === -1) return true;
-    const tok = src.slice(primitiveStartSrcIdx, endIdx);
-    primitiveStartOutLen = -1;
-    primitiveStartSrcIdx = -1;
-    if (tok === 'true' || tok === 'false' || tok === 'null') {
-      return true;
-    }
-    if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(tok)) {
-      return true;
-    }
-    return false;
-  };
-
-  while (i < src.length) {
-    const code = src.charCodeAt(i);
-
-    if (inString) {
-      if (escaped) {
-        escaped = false;
-        emitCharAt(i);
-        i += 1;
-        continue;
-      }
-      if (code === 0x5c /* \\ */) {
-        escaped = true;
-        emitCharAt(i);
-        i += 1;
-        continue;
-      }
-      if (code === 0x22 /* " */) {
-        inString = false;
-        emitCharAt(i);
-        const top = stack[stack.length - 1];
-        if (top) {
-          if (top.kind === 'object' && top.phase === 'in_key') {
-            top.phase = 'expect_colon';
-          } else {
-            top.phase = 'after_value';
-          }
-        }
-        i += 1;
-        continue;
-      }
-      // Escape raw control characters inside open LLM strings so JSON.parse never fails
-      if (code < 0x20) {
-        if (code === 0x0a /* \n */) emitLiteral(i, '\\n');
-        else if (code === 0x0d /* \r */) emitLiteral(i, '\\r');
-        else if (code === 0x09 /* \t */) emitLiteral(i, '\\t');
-        else emitLiteral(i, `\\u${code.toString(16).padStart(4, '0')}`);
-      } else {
-        emitCharAt(i);
-      }
-      i += 1;
-      continue;
-    }
-
-    // Outside string
-    if (code === 0x20 /* ' ' */ || code === 0x09 /* \t */ || code === 0x0a /* \n */ || code === 0x0d /* \r */) {
-      if (primitiveStartOutLen !== -1) {
-        if (!finishPrimitiveIfOpen(i)) break;
-        const top = stack[stack.length - 1];
-        if (top) top.phase = 'after_value';
-      }
-      flushSlice(i);
-      i += 1;
-      continue;
-    }
-
-    if (
-      primitiveStartOutLen !== -1 &&
-      (code === 0x2c /* , */ || code === 0x7d /* } */ || code === 0x5d /* ] */)
-    ) {
-      if (!finishPrimitiveIfOpen(i)) break;
-      const top = stack[stack.length - 1];
-      if (top) top.phase = 'after_value';
-    }
-
-    if (code === 0x7b /* { */) {
-      const parent = stack[stack.length - 1];
-      if (parent && parent.kind === 'array' && parent.phase === 'expect_value_or_end') {
-        parent.beforeEntryLen = currentOutLen(i);
-      }
-      emitCharAt(i);
-      stack.push({
-        kind: 'object',
-        phase: 'expect_key_or_end',
-        beforeEntryLen: currentOutLen(i + 1),
-      });
-      i += 1;
-      continue;
-    }
-
-    if (code === 0x5b /* [ */) {
-      const parent = stack[stack.length - 1];
-      if (parent && parent.kind === 'array' && parent.phase === 'expect_value_or_end') {
-        parent.beforeEntryLen = currentOutLen(i);
-      }
-      emitCharAt(i);
-      stack.push({
-        kind: 'array',
-        phase: 'expect_value_or_end',
-        beforeEntryLen: currentOutLen(i + 1),
-      });
-      i += 1;
-      continue;
-    }
-
-    if (code === 0x7d /* } */) {
-      const top = stack[stack.length - 1];
-      if (!top || top.kind !== 'object') break;
-      if (top.phase === 'after_comma') {
-        truncateTo(i, top.beforeEntryLen);
-      }
-      emitCharAt(i);
-      stack.pop();
-      const parent = stack[stack.length - 1];
-      if (parent) parent.phase = 'after_value';
-      i += 1;
-      if (stack.length === 0) {
-        flushSlice(i);
-        return chunks.join('');
-      }
-      continue;
-    }
-
-    if (code === 0x5d /* ] */) {
-      const top = stack[stack.length - 1];
-      if (!top || top.kind !== 'array') break;
-      if (top.phase === 'after_comma') {
-        truncateTo(i, top.beforeEntryLen);
-      }
-      emitCharAt(i);
-      stack.pop();
-      const parent = stack[stack.length - 1];
-      if (parent) parent.phase = 'after_value';
-      i += 1;
-      if (stack.length === 0) {
-        flushSlice(i);
-        return chunks.join('');
-      }
-      continue;
-    }
-
-    if (code === 0x22 /* " */) {
-      const top = stack[stack.length - 1];
-      if (!top) break;
-      if (top.kind === 'object' && (top.phase === 'expect_key_or_end' || top.phase === 'after_comma')) {
-        if (top.phase === 'expect_key_or_end') {
-          top.beforeEntryLen = currentOutLen(i);
-        }
-        top.phase = 'in_key';
-      } else if (
-        (top.kind === 'object' && top.phase === 'expect_value') ||
-        (top.kind === 'array' &&
-          (top.phase === 'expect_value_or_end' ||
-            top.phase === 'expect_value' ||
-            top.phase === 'after_comma'))
-      ) {
-        if (top.kind === 'array' && top.phase === 'expect_value_or_end') {
-          top.beforeEntryLen = currentOutLen(i);
-        }
-        top.phase = 'expect_value';
-      } else {
-        break;
-      }
-      inString = true;
-      emitCharAt(i);
-      i += 1;
-      continue;
-    }
-
-    if (code === 0x3a /* : */) {
-      const top = stack[stack.length - 1];
-      if (!top || top.kind !== 'object' || top.phase !== 'expect_colon') break;
-      emitCharAt(i);
-      top.phase = 'expect_value';
-      i += 1;
-      continue;
-    }
-
-    if (code === 0x2c /* , */) {
-      const top = stack[stack.length - 1];
-      if (!top || top.phase !== 'after_value') break;
-      top.beforeEntryLen = currentOutLen(i);
-      emitCharAt(i);
-      top.phase = 'after_comma';
-      i += 1;
-      continue;
-    }
-
-    // Primitive character (number, true, false, null)
-    const top = stack[stack.length - 1];
-    if (!top) break;
-    if (primitiveStartOutLen === -1) {
-      if (
-        top.kind === 'object' &&
-        top.phase !== 'expect_value'
-      ) {
-        break;
-      }
-      if (
-        top.kind === 'array' &&
-        top.phase !== 'expect_value_or_end' &&
-        top.phase !== 'expect_value' &&
-        top.phase !== 'after_comma'
-      ) {
-        break;
-      }
-      if (top.kind === 'array' && top.phase === 'expect_value_or_end') {
-        top.beforeEntryLen = currentOutLen(i);
-      }
-      top.phase = 'expect_value';
-      primitiveStartOutLen = currentOutLen(i);
-      primitiveStartSrcIdx = i;
-    }
-    emitCharAt(i);
-    i += 1;
-  }
-
-  if (stack.length === 0) {
-    flushSlice(i);
-    return chunks.join('') || null;
-  }
-
-  const top = stack[stack.length - 1]!;
-
-  // 1. Truncated inside a string
-  if (inString) {
-    if (top.kind === 'object' && top.phase === 'in_key') {
-      // Drop incomplete key (and any preceding comma)
-      truncateTo(i, top.beforeEntryLen);
-      appendClosers();
-      return chunks.join('');
-    }
-    // Complete open string value (stripping any dangling trailing `\` or incomplete `\uXXXX`)
-    flushSlice(i);
-    let cleanOut = chunks.join('');
-    const trailingUnicode = /\\u[0-9a-fA-F]{0,3}$/.exec(cleanOut);
-    if (trailingUnicode) {
-      // Count preceding backslashes to make sure the `\u` isn't an escaped `\\u`
-      let bs = 0;
-      for (let idx = trailingUnicode.index - 1; idx >= 0 && cleanOut[idx] === '\\'; idx -= 1) {
-        bs += 1;
-      }
-      if (bs % 2 === 0) {
-        cleanOut = cleanOut.slice(0, trailingUnicode.index);
-      }
-    } else if (escaped) {
-      cleanOut = cleanOut.slice(0, -1);
-    }
-    return closeStackFrom(`${cleanOut}"`);
-  }
-
-  // 2. Truncated inside a primitive token (`tru`, `fals`, `nul`, `12.`, `1e-`, `-`, `42`)
-  if (primitiveStartOutLen !== -1) {
-    const tok = src.slice(primitiveStartSrcIdx, i);
-
-    if ('true'.startsWith(tok)) {
-      truncateTo(i, primitiveStartOutLen);
-      chunks.push('true');
-      appendClosers();
-      return chunks.join('');
-    }
-    if ('false'.startsWith(tok)) {
-      truncateTo(i, primitiveStartOutLen);
-      chunks.push('false');
-      appendClosers();
-      return chunks.join('');
-    }
-    if ('null'.startsWith(tok)) {
-      truncateTo(i, primitiveStartOutLen);
-      chunks.push('null');
-      appendClosers();
-      return chunks.join('');
-    }
-
-    const numTok = tok.replace(/[eE][+-]?$/, '').replace(/\.$/, '');
-    if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(numTok)) {
-      truncateTo(i, primitiveStartOutLen);
-      chunks.push(numTok);
-      appendClosers();
-      return chunks.join('');
-    }
-
-    // Incomplete `-` or invalid token -> roll back current entry
-    truncateTo(i, top.beforeEntryLen);
-    appendClosers();
-    return chunks.join('');
-  }
-
-  // 3. Truncated at structural dangling point (`expect_colon`, `expect_value` with no value, or `after_comma`)
-  if (
-    top.phase === 'in_key' ||
-    top.phase === 'expect_colon' ||
-    top.phase === 'expect_value' ||
-    top.phase === 'after_comma'
-  ) {
-    truncateTo(i, top.beforeEntryLen);
-    appendClosers();
-    return chunks.join('');
-  }
-
-  flushSlice(i);
-  appendClosers();
-  return chunks.join('');
+  return repairPreStrippedHi0UiJson(input);
 }
 
 const STREAMING_COMPILE_CACHE_LIMIT = 24;
 const streamingCompileCache = new Map<string, Hi0UiCompileResult>();
 
-function cacheStreamingCompileResult(
+function cacheFinalizedCompileResult(
   key: string,
   result: Hi0UiCompileResult,
 ): Hi0UiCompileResult {
@@ -2494,6 +2608,277 @@ function cacheStreamingCompileResult(
   }
   streamingCompileCache.set(key, result);
   return result;
+}
+
+const STREAMING_SCANNER_SESSION_LIMIT = 8;
+const streamingScannerSessions: IncrementalHi0UiJsonScanner[] = [];
+
+function promoteScannerSession(idx: number): IncrementalHi0UiJsonScanner {
+  const session = streamingScannerSessions[idx]!;
+  if (idx > 0) {
+    streamingScannerSessions.splice(idx, 1);
+    streamingScannerSessions.unshift(session);
+  }
+  return session;
+}
+
+function acquireScannerSessionForClean(clean: string): {
+  scanner: IncrementalHi0UiJsonScanner;
+  knownPrefixMatch: boolean;
+} {
+  let bestPrefixIdx = -1;
+  let bestPrefixLen = 0;
+
+  for (let idx = 0; idx < streamingScannerSessions.length; idx += 1) {
+    const session = streamingScannerSessions[idx]!;
+    const prevLen = session.lastClean.length;
+    if (prevLen === 0 || clean.length < prevLen) continue;
+    if (clean.length === prevLen) {
+      if (clean === session.lastClean) {
+        return { scanner: promoteScannerSession(idx), knownPrefixMatch: true };
+      }
+      continue;
+    }
+    if (
+      prevLen > bestPrefixLen &&
+      clean.charCodeAt(prevLen - 1) === session.lastClean.charCodeAt(prevLen - 1) &&
+      clean.startsWith(session.lastClean)
+    ) {
+      bestPrefixLen = prevLen;
+      bestPrefixIdx = idx;
+    }
+  }
+
+  if (bestPrefixIdx !== -1) {
+    return { scanner: promoteScannerSession(bestPrefixIdx), knownPrefixMatch: true };
+  }
+
+  if (streamingScannerSessions.length >= STREAMING_SCANNER_SESSION_LIMIT) {
+    const recycled = streamingScannerSessions.pop()!;
+    recycled.reset();
+    streamingScannerSessions.unshift(recycled);
+    return { scanner: recycled, knownPrefixMatch: true };
+  }
+
+  const created = new IncrementalHi0UiJsonScanner();
+  streamingScannerSessions.unshift(created);
+  return { scanner: created, knownPrefixMatch: true };
+}
+
+function compileClosedCleanHi0Ui(clean: string): Hi0UiCompileResult {
+  const cached = streamingCompileCache.get(clean);
+  if (cached !== undefined) {
+    // Refresh LRU order for hot finalized payloads
+    streamingCompileCache.delete(clean);
+    streamingCompileCache.set(clean, cached);
+    return cached;
+  }
+
+  // Fast path: complete valid JSON when fence is closed
+  try {
+    const parsed = JSON.parse(clean) as unknown;
+    const doc = normalizeHi0UiDocument(parsed, {
+      allowEmptyStreamingShell: false,
+    });
+    if (doc) {
+      return cacheFinalizedCompileResult(clean, {
+        ok: true,
+        document: doc,
+        streaming: false,
+      });
+    }
+    return cacheFinalizedCompileResult(clean, {
+      ok: false,
+      document: null,
+      streaming: false,
+      error: 'Valid JSON did not match Hi0UiDocument schema',
+    });
+  } catch {
+    // Fall through to pre-stripped auto-closing repair
+  }
+
+  const repaired = repairPreStrippedHi0UiJson(clean);
+  if (!repaired) {
+    return cacheFinalizedCompileResult(clean, {
+      ok: false,
+      document: null,
+      streaming: false,
+      error: 'Unable to locate JSON object start',
+    });
+  }
+
+  try {
+    const parsed = JSON.parse(repaired) as unknown;
+    const doc = normalizeHi0UiDocument(parsed, {
+      allowEmptyStreamingShell: false,
+    });
+    if (doc) {
+      return cacheFinalizedCompileResult(clean, {
+        ok: true,
+        document: doc,
+        streaming: true,
+      });
+    }
+    return cacheFinalizedCompileResult(clean, {
+      ok: false,
+      document: null,
+      streaming: false,
+      error: 'Partial JSON shell awaiting initial UI fields',
+    });
+  } catch (err) {
+    return cacheFinalizedCompileResult(clean, {
+      ok: false,
+      document: null,
+      streaming: false,
+      error: err instanceof Error ? err.message : 'Partial JSON repair failed',
+    });
+  }
+}
+
+function compileOpenCleanWithScanner(
+  scanner: IncrementalHi0UiJsonScanner,
+  clean: string,
+  options: { fenceClosed?: boolean },
+  knownPrefixMatch = false,
+): Hi0UiCompileResult {
+  const fenceTag: FenceCacheTag = options.fenceClosed === false ? '0' : 'u';
+
+  if (
+    scanner.lastClean === clean &&
+    scanner.lastFenceTag === fenceTag &&
+    scanner.lastResult !== null
+  ) {
+    return scanner.lastResult;
+  }
+
+  const prevRepaired = scanner.lastRepaired;
+  const prevFenceTag = scanner.lastFenceTag;
+  const prevResult = scanner.lastResult;
+
+  scanner.advance(clean, knownPrefixMatch);
+
+  // Fast path: root container is balanced with no trailing garbage or sanitization fixups
+  if (
+    scanner.rootClosed &&
+    scanner.firstBrace === 0 &&
+    scanner.i === clean.length &&
+    !scanner.hadSanitization
+  ) {
+    try {
+      const parsed = JSON.parse(clean) as unknown;
+      const doc = normalizeHi0UiDocument(parsed, {
+        allowEmptyStreamingShell: options.fenceClosed === false,
+      });
+      const result: Hi0UiCompileResult = doc
+        ? {
+            ok: true,
+            document: doc,
+            streaming: options.fenceClosed === false,
+          }
+        : {
+            ok: false,
+            document: null,
+            streaming: options.fenceClosed === false,
+            error: 'Valid JSON did not match Hi0UiDocument schema',
+          };
+      scanner.lastFenceTag = fenceTag;
+      scanner.lastRepaired = clean;
+      scanner.lastResult = result;
+      return result;
+    } catch {
+      // Fall through to repaired snapshot
+    }
+  }
+
+  const repaired = scanner.snapshot();
+  if (!repaired) {
+    const result: Hi0UiCompileResult = {
+      ok: false,
+      document: null,
+      streaming: true,
+      error: 'Unable to locate JSON object start',
+    };
+    scanner.lastFenceTag = fenceTag;
+    scanner.lastRepaired = null;
+    scanner.lastResult = result;
+    return result;
+  }
+
+  if (repaired === prevRepaired && prevFenceTag === fenceTag && prevResult !== null) {
+    scanner.lastFenceTag = fenceTag;
+    scanner.lastRepaired = repaired;
+    scanner.lastResult = prevResult;
+    return prevResult;
+  }
+
+  try {
+    const parsed = JSON.parse(repaired) as unknown;
+    const doc = normalizeHi0UiDocument(parsed, {
+      allowEmptyStreamingShell: true,
+    });
+    const result: Hi0UiCompileResult = doc
+      ? {
+          ok: true,
+          document: doc,
+          streaming: true,
+        }
+      : {
+          ok: false,
+          document: null,
+          streaming: true,
+          error: 'Partial JSON shell awaiting initial UI fields',
+        };
+    scanner.lastFenceTag = fenceTag;
+    scanner.lastRepaired = repaired;
+    scanner.lastResult = result;
+    return result;
+  } catch (err) {
+    const result: Hi0UiCompileResult = {
+      ok: false,
+      document: null,
+      streaming: true,
+      error: err instanceof Error ? err.message : 'Partial JSON repair failed',
+    };
+    scanner.lastFenceTag = fenceTag;
+    scanner.lastRepaired = repaired;
+    scanner.lastResult = result;
+    return result;
+  }
+}
+
+export interface StreamingHi0UiCompiler {
+  compile(rawPartialText: string, options?: { fenceClosed?: boolean }): Hi0UiCompileResult;
+  reset(): void;
+}
+
+/**
+ * Creates a dedicated stateful incremental compiler session for a single streaming `hi0-ui`
+ * card so callers avoid global prefix-pool lookup overhead across chunks.
+ */
+export function createStreamingHi0UiCompiler(): StreamingHi0UiCompiler {
+  const scanner = new IncrementalHi0UiJsonScanner();
+  return {
+    compile(
+      rawPartialText: string,
+      options: { fenceClosed?: boolean } = {},
+    ): Hi0UiCompileResult {
+      const clean = stripFenceWrapper(rawPartialText);
+      if (!clean) {
+        return {
+          ok: false,
+          document: null,
+          streaming: options.fenceClosed !== true,
+        };
+      }
+      if (options.fenceClosed === true) {
+        return compileClosedCleanHi0Ui(clean);
+      }
+      return compileOpenCleanWithScanner(scanner, clean, options);
+    },
+    reset(): void {
+      scanner.reset();
+    },
+  };
 }
 
 /**
@@ -2514,75 +2899,10 @@ export function compileStreamingHi0Ui(
     };
   }
 
-  const fenceTag = options.fenceClosed === true ? '1' : options.fenceClosed === false ? '0' : 'u';
-  const cacheKey = `${fenceTag}:${clean}`;
-  const cached = streamingCompileCache.get(cacheKey);
-  if (cached !== undefined) {
-    // Refresh LRU order for hot streaming payloads
-    streamingCompileCache.delete(cacheKey);
-    streamingCompileCache.set(cacheKey, cached);
-    return cached;
+  if (options.fenceClosed === true) {
+    return compileClosedCleanHi0Ui(clean);
   }
 
-  // Fast path: complete valid JSON
-  if (options.fenceClosed !== false || clean.endsWith('}')) {
-    try {
-      const parsed = JSON.parse(clean) as unknown;
-      const doc = normalizeHi0UiDocument(parsed, {
-        allowEmptyStreamingShell: options.fenceClosed === false,
-      });
-      if (doc) {
-        return cacheStreamingCompileResult(cacheKey, {
-          ok: true,
-          document: doc,
-          streaming: options.fenceClosed === false,
-        });
-      }
-      return cacheStreamingCompileResult(cacheKey, {
-        ok: false,
-        document: null,
-        streaming: options.fenceClosed === false,
-        error: 'Valid JSON did not match Hi0UiDocument schema',
-      });
-    } catch {
-      // Fall through to streaming auto-closing repair
-    }
-  }
-
-  const repaired = repairPartialHi0UiJson(clean);
-  if (!repaired) {
-    return cacheStreamingCompileResult(cacheKey, {
-      ok: false,
-      document: null,
-      streaming: options.fenceClosed !== true,
-      error: 'Unable to locate JSON object start',
-    });
-  }
-
-  try {
-    const parsed = JSON.parse(repaired) as unknown;
-    const doc = normalizeHi0UiDocument(parsed, {
-      allowEmptyStreamingShell: options.fenceClosed !== true,
-    });
-    if (doc) {
-      return cacheStreamingCompileResult(cacheKey, {
-        ok: true,
-        document: doc,
-        streaming: true,
-      });
-    }
-    return cacheStreamingCompileResult(cacheKey, {
-      ok: false,
-      document: null,
-      streaming: options.fenceClosed !== true,
-      error: 'Partial JSON shell awaiting initial UI fields',
-    });
-  } catch (err) {
-    return cacheStreamingCompileResult(cacheKey, {
-      ok: false,
-      document: null,
-      streaming: options.fenceClosed !== true,
-      error: err instanceof Error ? err.message : 'Partial JSON repair failed',
-    });
-  }
+  const { scanner, knownPrefixMatch } = acquireScannerSessionForClean(clean);
+  return compileOpenCleanWithScanner(scanner, clean, options, knownPrefixMatch);
 }

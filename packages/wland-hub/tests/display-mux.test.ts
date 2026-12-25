@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import * as net from 'node:net';
 import test from 'node:test';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
@@ -1317,6 +1319,299 @@ test('DisplayMux disables perMessageDeflate on default upstream WebSocket connec
     );
   } finally {
     viewer.close();
+    mux.close();
+    await new Promise<void>((r) => frontWss.close(() => r()));
+    await new Promise<void>((r) => mockUpstream.close(() => r()));
+  }
+});
+
+test('DisplayMux enforces handshakeTimeout against a stalled upstream TCP server', async () => {
+  const acceptedSockets: net.Socket[] = [];
+  const stalledServer = net.createServer((socket) => {
+    acceptedSockets.push(socket);
+    // Accept TCP connection and intentionally never send an HTTP 101 upgrade response
+    socket.resume();
+  });
+  await new Promise<void>((r) => stalledServer.listen(0, '127.0.0.1', r));
+  const stalledPort = (stalledServer.address() as net.AddressInfo).port;
+
+  const mux = new DisplayMux({
+    upstreamWsUrl: `ws://127.0.0.1:${stalledPort}/ws`,
+    canForwardInput: () => true,
+    handshakeTimeoutMs: 80,
+  });
+
+  const frontWss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise<void>((r) => frontWss.once('listening', r));
+  const frontPort = (frontWss.address() as net.AddressInfo).port;
+  frontWss.on('connection', (ws) => mux.attachViewer(ws, 'local-console'));
+
+  const viewer = new WebSocket(`ws://127.0.0.1:${frontPort}`);
+  try {
+    const t0 = Date.now();
+    const closeCode = await new Promise<number>((resolve, reject) => {
+      const guard = setTimeout(() => reject(new Error('Viewer did not close after handshakeTimeout')), 2000);
+      viewer.once('close', (code) => {
+        clearTimeout(guard);
+        resolve(code);
+      });
+      viewer.once('error', (err) => {
+        clearTimeout(guard);
+        reject(err);
+      });
+    });
+    const elapsedMs = Date.now() - t0;
+    assert.equal(closeCode, 1001, 'Viewer should close with 1001 when stalled upstream times out');
+    assert.ok(elapsedMs < 1500, `Handshake timeout should abort promptly, took ${elapsedMs}ms`);
+    assert.equal(mux.hasUpstream(), false, 'Stalled upstream reference must be cleared after timeout');
+    assert.equal(mux.viewerCount(), 0, 'Viewer map must be cleared after upstream timeout');
+  } finally {
+    viewer.terminate();
+    mux.close();
+    for (const s of acceptedSockets) s.destroy();
+    await new Promise<void>((r) => frontWss.close(() => r()));
+    await new Promise<void>((r) => stalledServer.close(() => r()));
+  }
+});
+
+test('DisplayMux aborts stalled CONNECTING upstream when pendingUpstream exceeds frame or byte cap', async () => {
+  const createFakeConnectingUpstream = () => {
+    const emitter = new EventEmitter() as EventEmitter & {
+      readyState: number;
+      terminateCalls: number;
+      closeCalls: number;
+      send: (data: Buffer) => void;
+      terminate: () => void;
+      close: () => void;
+    };
+    emitter.readyState = WebSocket.CONNECTING;
+    emitter.terminateCalls = 0;
+    emitter.closeCalls = 0;
+    emitter.send = () => {};
+    emitter.terminate = () => {
+      emitter.terminateCalls += 1;
+      emitter.readyState = WebSocket.CLOSED;
+    };
+    emitter.close = () => {
+      emitter.closeCalls += 1;
+      emitter.readyState = WebSocket.CLOSED;
+    };
+    return emitter;
+  };
+
+  // 1. Frame count cap
+  {
+    const fakeUp = createFakeConnectingUpstream();
+    const mux = new DisplayMux({
+      upstreamWsUrl: 'ws://127.0.0.1:1/ws',
+      canForwardInput: () => true,
+      createUpstream: () => fakeUp as unknown as WebSocket,
+      maxPendingUpstreamFrames: 3,
+      maxPendingUpstreamBytes: 1024 * 1024,
+    });
+
+    const frontWss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+    await new Promise<void>((r) => frontWss.once('listening', r));
+    const frontPort = (frontWss.address() as net.AddressInfo).port;
+    frontWss.on('connection', (ws) => mux.attachViewer(ws, 'local-console'));
+
+    const viewer = new WebSocket(`ws://127.0.0.1:${frontPort}`);
+    try {
+      await new Promise<void>((resolve) => viewer.once('open', resolve));
+      const closeCodePromise = new Promise<number>((resolve) => viewer.once('close', (code) => resolve(code)));
+
+      // Send 3 frames (within cap), then a 4th frame that exceeds maxPendingUpstreamFrames=3
+      for (let i = 0; i < 4; i++) {
+        viewer.send(encodeCall(33, Buffer.alloc(4)), { binary: true });
+      }
+
+      const closeCode = await Promise.race([
+        closeCodePromise,
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Viewer did not close on frame cap')), 2000)),
+      ]);
+      assert.equal(closeCode, 1001);
+      assert.equal(fakeUp.terminateCalls, 1, 'Stalled upstream must be terminated on frame cap overflow');
+      assert.equal(mux.hasUpstream(), false);
+      assert.equal(mux.viewerCount(), 0);
+    } finally {
+      viewer.terminate();
+      mux.close();
+      await new Promise<void>((r) => frontWss.close(() => r()));
+    }
+  }
+
+  // 2. Byte cap
+  {
+    const fakeUp = createFakeConnectingUpstream();
+    const mux = new DisplayMux({
+      upstreamWsUrl: 'ws://127.0.0.1:1/ws',
+      canForwardInput: () => true,
+      createUpstream: () => fakeUp as unknown as WebSocket,
+      maxPendingUpstreamFrames: 256,
+      maxPendingUpstreamBytes: 64,
+    });
+
+    const frontWss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+    await new Promise<void>((r) => frontWss.once('listening', r));
+    const frontPort = (frontWss.address() as net.AddressInfo).port;
+    frontWss.on('connection', (ws) => mux.attachViewer(ws, 'local-console'));
+
+    const viewer = new WebSocket(`ws://127.0.0.1:${frontPort}`);
+    try {
+      await new Promise<void>((resolve) => viewer.once('open', resolve));
+      const closeCodePromise = new Promise<number>((resolve) => viewer.once('close', (code) => resolve(code)));
+
+      // Single 80-byte payload exceeds maxPendingUpstreamBytes=64
+      viewer.send(encodeCall(33, Buffer.alloc(80)), { binary: true });
+
+      const closeCode = await Promise.race([
+        closeCodePromise,
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Viewer did not close on byte cap')), 2000)),
+      ]);
+      assert.equal(closeCode, 1001);
+      assert.equal(fakeUp.terminateCalls, 1, 'Stalled upstream must be terminated on byte cap overflow');
+      assert.equal(mux.hasUpstream(), false);
+      assert.equal(mux.viewerCount(), 0);
+    } finally {
+      viewer.terminate();
+      mux.close();
+      await new Promise<void>((r) => frontWss.close(() => r()));
+    }
+  }
+});
+
+test('DisplayMux calls up.terminate() instead of up.close() on upstream error', async () => {
+  const fakeUp = new EventEmitter() as EventEmitter & {
+    readyState: number;
+    terminateCalls: number;
+    closeCalls: number;
+    send: (data: Buffer) => void;
+    terminate: () => void;
+    close: () => void;
+  };
+  fakeUp.readyState = WebSocket.CONNECTING;
+  fakeUp.terminateCalls = 0;
+  fakeUp.closeCalls = 0;
+  fakeUp.send = () => {};
+  fakeUp.terminate = () => {
+    fakeUp.terminateCalls += 1;
+    fakeUp.readyState = WebSocket.CLOSED;
+  };
+  fakeUp.close = () => {
+    fakeUp.closeCalls += 1;
+    fakeUp.readyState = WebSocket.CLOSED;
+  };
+
+  const mux = new DisplayMux({
+    upstreamWsUrl: 'ws://127.0.0.1:1/ws',
+    canForwardInput: () => true,
+    createUpstream: () => fakeUp as unknown as WebSocket,
+  });
+
+  const frontWss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise<void>((r) => frontWss.once('listening', r));
+  const frontPort = (frontWss.address() as net.AddressInfo).port;
+  frontWss.on('connection', (ws) => mux.attachViewer(ws, 'local-console'));
+
+  const viewer = new WebSocket(`ws://127.0.0.1:${frontPort}`);
+  try {
+    await new Promise<void>((resolve) => viewer.once('open', resolve));
+    await waitForCondition(() => mux.hasUpstream());
+
+    fakeUp.emit('error', new Error('simulated stalled handshake error'));
+    assert.equal(fakeUp.terminateCalls, 1, 'up.on("error") must call up.terminate()');
+    assert.equal(fakeUp.closeCalls, 0, 'up.on("error") must not call up.close()');
+  } finally {
+    viewer.terminate();
+    mux.close();
+    await new Promise<void>((r) => frontWss.close(() => r()));
+  }
+});
+
+test('DisplayMux clears all deferred shadow ACK and backpressure timers on upstream close', async () => {
+  let upstreamServerSocket: WebSocket | null = null;
+  const mockUpstream = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise<void>((r) => mockUpstream.once('listening', r));
+  const upPort = (mockUpstream.address() as { port: number }).port;
+
+  mockUpstream.on('connection', (ws) => {
+    upstreamServerSocket = ws;
+    ws.on('message', (data) => {
+      const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
+      for (const f of splitStreamV2Frames(buf)) {
+        if (f[0] === FRAME_CALL && f.readUInt16LE(1) === 1) {
+          ws.send(encodeEvent(13), { binary: true });
+        }
+      }
+    });
+  });
+
+  const mux = new DisplayMux({
+    upstreamWsUrl: `ws://127.0.0.1:${upPort}/ws`,
+    canForwardInput: () => true,
+    deferredShadowAckDeadlineMs: 10_000,
+  });
+
+  const frontWss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise<void>((r) => frontWss.once('listening', r));
+  const frontPort = (frontWss.address() as { port: number }).port;
+  frontWss.on('connection', (ws, req) => {
+    const u = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const clientId = u.searchParams.get('clientId') ?? 'local-console';
+    if (clientId === 'local-console') {
+      // Simulate a backed-up viewer outbound buffer (>4 MiB) so FRAME_ACK schedules a backpressure timer
+      Object.defineProperty(ws, 'bufferedAmount', {
+        configurable: true,
+        get: () => 5 * 1024 * 1024,
+      });
+    }
+    mux.attachViewer(ws, clientId);
+  });
+
+  const connectAndSync = (clientId: string) =>
+    new Promise<WebSocket>((resolve) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${frontPort}/ws/display?clientId=${clientId}`);
+      ws.on('open', () => ws.send(encodeCall(1, Buffer.alloc(12)), { binary: true }));
+      ws.on('message', (d) => {
+        const b = Buffer.isBuffer(d) ? d : Buffer.from(d as ArrayBuffer);
+        if (splitStreamV2Frames(b).some((f) => f[0] === FRAME_EVENT && f.readUInt16LE(1) === 13)) {
+          resolve(ws);
+        }
+      });
+    });
+
+  let humanWs: WebSocket | null = null;
+  let shadowWs: WebSocket | null = null;
+  try {
+    humanWs = await connectAndSync('local-console');
+    shadowWs = await connectAndSync('__hi0_shadow__');
+
+    // Trigger a deferred shadow ACK timer and a backpressured real-viewer ACK timer
+    shadowWs.send(encodeAck(7, 501), { binary: true });
+    humanWs.send(encodeAck(7, 502), { binary: true });
+
+    const internals = mux as unknown as {
+      deferredShadowAckTimers: Map<string, ReturnType<typeof setTimeout>>;
+      deferredShadowAcks: Map<string, Buffer>;
+      pendingBackpressureAcks: Array<{ timer: ReturnType<typeof setTimeout>; viewerId: number }>;
+      ackedSerials: Set<string>;
+    };
+
+    await waitForCondition(
+      () => internals.deferredShadowAckTimers.size === 1 && internals.pendingBackpressureAcks.length === 1,
+    );
+
+    // Close upstream abruptly -> up.on('close') must clear both timer collections via resetUpstreamState
+    upstreamServerSocket!.close(1011, 'upstream crashed');
+    await waitForCondition(() => !mux.hasUpstream());
+
+    assert.equal(internals.deferredShadowAckTimers.size, 0, 'deferredShadowAckTimers must be empty after upstream close');
+    assert.equal(internals.deferredShadowAcks.size, 0, 'deferredShadowAcks must be empty after upstream close');
+    assert.equal(internals.pendingBackpressureAcks.length, 0, 'pendingBackpressureAcks must be empty after upstream close');
+    assert.equal(internals.ackedSerials.size, 0, 'ackedSerials must be empty after upstream close');
+  } finally {
+    humanWs?.terminate();
+    shadowWs?.terminate();
     mux.close();
     await new Promise<void>((r) => frontWss.close(() => r()));
     await new Promise<void>((r) => mockUpstream.close(() => r()));

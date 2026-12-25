@@ -199,6 +199,7 @@ interface GithubReleaseItem {
 }
 
 const CACHE_TTL_MS = 30 * 60_000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 6000;
 let cachedResult: UpdateCheckResult | null = null;
 
 export function clearUpdateCheckCache() {
@@ -366,6 +367,8 @@ export async function checkForHi0Update(options: {
   allowUnsignedFallback?: boolean;
   /** When true (auto-download/auto-apply), requires a valid Ed25519 signature and disallows unsigned fallback. */
   forAutoApply?: boolean;
+  /** Per-request timeout in milliseconds for each outbound fetch (defaults to 6000 ms). */
+  requestTimeoutMs?: number;
 } = {}): Promise<UpdateCheckResult> {
   const currentVersion = (options.currentVersion ?? CURRENT_HI0_VERSION).trim().replace(/^v/i, '');
   const platform = options.platform ?? process.platform;
@@ -422,156 +425,188 @@ export async function checkForHi0Update(options: {
       return null;
     }
   })();
-  const manifestUrl =
-    options.manifestUrl ??
-    (options.apiUrl ? null : (configuredMirrorManifestUrl ?? DEFAULT_UPDATE_MANIFEST_URL));
+  const manifestUrls: string[] = options.manifestUrl
+    ? [options.manifestUrl]
+    : options.apiUrl
+      ? []
+      : configuredMirrorManifestUrl && configuredMirrorManifestUrl !== DEFAULT_UPDATE_MANIFEST_URL
+        ? [configuredMirrorManifestUrl, DEFAULT_UPDATE_MANIFEST_URL]
+        : [DEFAULT_UPDATE_MANIFEST_URL];
   const apiUrl = options.apiUrl ?? DEFAULT_RELEASES_API_URL;
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 6000);
+  const requestTimeoutMs =
+    typeof options.requestTimeoutMs === 'number' &&
+    Number.isFinite(options.requestTimeoutMs) &&
+    options.requestTimeoutMs > 0
+      ? options.requestTimeoutMs
+      : DEFAULT_REQUEST_TIMEOUT_MS;
+
+  const withRequestTimeout = async <T>(run: (signal: AbortSignal) => Promise<T>): Promise<T> => {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), requestTimeoutMs);
+    try {
+      return await run(controller.signal);
+    } finally {
+      clearTimeout(timeout);
+    }
+  };
 
   try {
     let raw: unknown = null;
     let lastHttpStatus: number | null = null;
+    let lastManifestAborted = false;
 
-    if (manifestUrl) {
+    for (const manifestUrl of manifestUrls) {
       try {
-        const mRes = await fetchFn(manifestUrl, {
-          headers: {
-            Accept: 'application/json',
-            'User-Agent': `Hi0-Computer/${currentVersion}`,
-          },
-          signal: controller.signal,
-        });
-        if (mRes.ok) {
-          const mJson = (await mRes.json()) as unknown;
-          if (mJson && typeof mJson === 'object' && !Array.isArray(mJson)) {
-            const manifestObj = mJson as Hi0ReleaseManifest;
-            let signatureVerified = false;
-            const hasSig = typeof manifestObj.signature === 'string' && manifestObj.signature.trim().length > 0;
-            if (configuredPublicKeys.length > 0) {
-              if (hasSig || requireSignature) {
-                let lastReason = 'verification failed';
-                for (const key of configuredPublicKeys) {
-                  const verification = verifyReleaseManifestSignature(
-                    manifestObj as unknown as Record<string, unknown>,
-                    key,
-                  );
-                  if (verification.valid) {
-                    signatureVerified = true;
-                    break;
-                  }
-                  if (verification.reason) {
-                    lastReason = verification.reason;
-                  }
-                }
-                if (!signatureVerified) {
-                  return {
-                    ok: false,
-                    currentVersion,
-                    latestVersion: null,
-                    updateAvailable: false,
-                    prerelease: false,
-                    releaseName: null,
-                    releaseUrl: DEFAULT_RELEASES_PAGE_URL,
-                    downloadUrl: DEFAULT_RELEASES_PAGE_URL,
-                    sha256: null,
-                    sizeBytes: null,
-                    signatureVerified: false,
-                    publishedAt: null,
-                    notes: null,
-                    checkedAt: now,
-                    error: `Release manifest signature rejected: ${lastReason}`,
-                  };
-                }
-              }
-            } else if (requireSignature) {
-              return {
-                ok: false,
-                currentVersion,
-                latestVersion: null,
-                updateAvailable: false,
-                prerelease: false,
-                releaseName: null,
-                releaseUrl: DEFAULT_RELEASES_PAGE_URL,
-                downloadUrl: DEFAULT_RELEASES_PAGE_URL,
-                sha256: null,
-                sizeBytes: null,
-                signatureVerified: false,
-                publishedAt: null,
-                notes: null,
-                checkedAt: now,
-                error: 'Release manifest signature rejected: no pinned Ed25519 update public key is configured',
-              };
-            }
-            if (forAutoApply && configuredPublicKeys.length > 0 && !signatureVerified) {
-              return {
-                ok: false,
-                currentVersion,
-                latestVersion: null,
-                updateAvailable: false,
-                prerelease: false,
-                releaseName: null,
-                releaseUrl: DEFAULT_RELEASES_PAGE_URL,
-                downloadUrl: DEFAULT_RELEASES_PAGE_URL,
-                sha256: null,
-                sizeBytes: null,
-                signatureVerified: false,
-                publishedAt: null,
-                notes: null,
-                checkedAt: now,
-                error: 'Release manifest signature verification required for automatic update',
-              };
-            }
-            const parsed = parseManifestUpdateResult(
-              manifestObj,
-              currentVersion,
-              now,
-              platform,
-              arch,
-              options.linuxPackageFormat,
-            );
-            if (parsed) {
-              parsed.signatureVerified = signatureVerified;
-              parsed.source = 'manifest';
-              if (
-                !options.manifestUrl &&
-                !options.apiUrl &&
-                !options.fetchImpl &&
-                !options.linuxPackageFormat &&
-                options.publicKey === undefined &&
-                !forAutoApply
-              ) {
-                cachedResult = parsed;
-              }
-              return parsed;
-            }
-          } else if (Array.isArray(mJson)) {
-            if (!allowUnsignedFallback) {
-              return {
-                ok: false,
-                currentVersion,
-                latestVersion: null,
-                updateAvailable: false,
-                prerelease: false,
-                releaseName: null,
-                releaseUrl: DEFAULT_RELEASES_PAGE_URL,
-                downloadUrl: DEFAULT_RELEASES_PAGE_URL,
-                sha256: null,
-                sizeBytes: null,
-                signatureVerified: false,
-                publishedAt: null,
-                notes: null,
-                checkedAt: now,
-                error: 'Signed release manifest required; unsigned GitHub API payload rejected',
-              };
-            }
-            raw = mJson;
+        const manifestAttempt = await withRequestTimeout(async (signal) => {
+          const mRes = await fetchFn(manifestUrl, {
+            headers: {
+              Accept: 'application/json',
+              'User-Agent': `Hi0-Computer/${currentVersion}`,
+            },
+            signal,
+          });
+          if (!mRes.ok) {
+            return { ok: false as const, status: mRes.status };
           }
-        } else {
-          lastHttpStatus = mRes.status;
+          const mJson = (await mRes.json()) as unknown;
+          return { ok: true as const, json: mJson };
+        });
+
+        if (!manifestAttempt.ok) {
+          lastHttpStatus = manifestAttempt.status;
+          lastManifestAborted = false;
+          continue;
         }
-      } catch {
-        // Fall through to GitHub Releases API fallback (when allowed)
+
+        lastManifestAborted = false;
+        const mJson = manifestAttempt.json;
+        if (mJson && typeof mJson === 'object' && !Array.isArray(mJson)) {
+          const manifestObj = mJson as Hi0ReleaseManifest;
+          let signatureVerified = false;
+          const hasSig = typeof manifestObj.signature === 'string' && manifestObj.signature.trim().length > 0;
+          if (configuredPublicKeys.length > 0) {
+            if (hasSig || requireSignature) {
+              let lastReason = 'verification failed';
+              for (const key of configuredPublicKeys) {
+                const verification = verifyReleaseManifestSignature(
+                  manifestObj as unknown as Record<string, unknown>,
+                  key,
+                );
+                if (verification.valid) {
+                  signatureVerified = true;
+                  break;
+                }
+                if (verification.reason) {
+                  lastReason = verification.reason;
+                }
+              }
+              if (!signatureVerified) {
+                return {
+                  ok: false,
+                  currentVersion,
+                  latestVersion: null,
+                  updateAvailable: false,
+                  prerelease: false,
+                  releaseName: null,
+                  releaseUrl: DEFAULT_RELEASES_PAGE_URL,
+                  downloadUrl: DEFAULT_RELEASES_PAGE_URL,
+                  sha256: null,
+                  sizeBytes: null,
+                  signatureVerified: false,
+                  publishedAt: null,
+                  notes: null,
+                  checkedAt: now,
+                  error: `Release manifest signature rejected: ${lastReason}`,
+                };
+              }
+            }
+          } else if (requireSignature) {
+            return {
+              ok: false,
+              currentVersion,
+              latestVersion: null,
+              updateAvailable: false,
+              prerelease: false,
+              releaseName: null,
+              releaseUrl: DEFAULT_RELEASES_PAGE_URL,
+              downloadUrl: DEFAULT_RELEASES_PAGE_URL,
+              sha256: null,
+              sizeBytes: null,
+              signatureVerified: false,
+              publishedAt: null,
+              notes: null,
+              checkedAt: now,
+              error: 'Release manifest signature rejected: no pinned Ed25519 update public key is configured',
+            };
+          }
+          if (forAutoApply && configuredPublicKeys.length > 0 && !signatureVerified) {
+            return {
+              ok: false,
+              currentVersion,
+              latestVersion: null,
+              updateAvailable: false,
+              prerelease: false,
+              releaseName: null,
+              releaseUrl: DEFAULT_RELEASES_PAGE_URL,
+              downloadUrl: DEFAULT_RELEASES_PAGE_URL,
+              sha256: null,
+              sizeBytes: null,
+              signatureVerified: false,
+              publishedAt: null,
+              notes: null,
+              checkedAt: now,
+              error: 'Release manifest signature verification required for automatic update',
+            };
+          }
+          const parsed = parseManifestUpdateResult(
+            manifestObj,
+            currentVersion,
+            now,
+            platform,
+            arch,
+            options.linuxPackageFormat,
+          );
+          if (parsed) {
+            parsed.signatureVerified = signatureVerified;
+            parsed.source = 'manifest';
+            if (
+              !options.manifestUrl &&
+              !options.apiUrl &&
+              !options.fetchImpl &&
+              !options.linuxPackageFormat &&
+              options.publicKey === undefined &&
+              !forAutoApply
+            ) {
+              cachedResult = parsed;
+            }
+            return parsed;
+          }
+        } else if (Array.isArray(mJson)) {
+          if (!allowUnsignedFallback) {
+            return {
+              ok: false,
+              currentVersion,
+              latestVersion: null,
+              updateAvailable: false,
+              prerelease: false,
+              releaseName: null,
+              releaseUrl: DEFAULT_RELEASES_PAGE_URL,
+              downloadUrl: DEFAULT_RELEASES_PAGE_URL,
+              sha256: null,
+              sizeBytes: null,
+              signatureVerified: false,
+              publishedAt: null,
+              notes: null,
+              checkedAt: now,
+              error: 'Signed release manifest required; unsigned GitHub API payload rejected',
+            };
+          }
+          raw = mJson;
+          break;
+        }
+      } catch (err) {
+        lastManifestAborted = (err as Error)?.name === 'AbortError';
+        // Move to next manifest candidate or GitHub Releases API fallback (when allowed)
       }
     }
 
@@ -592,17 +627,26 @@ export async function checkForHi0Update(options: {
           publishedAt: null,
           notes: null,
           checkedAt: now,
-          error: `Release manifest unavailable${lastHttpStatus ? ` (HTTP ${lastHttpStatus})` : ''}; unsigned GitHub Releases API fallback is disallowed`,
+          error: lastManifestAborted
+            ? 'Timeout'
+            : `Release manifest unavailable${lastHttpStatus ? ` (HTTP ${lastHttpStatus})` : ''}; unsigned GitHub Releases API fallback is disallowed`,
         };
       }
-      const res = await fetchFn(apiUrl, {
-        headers: {
-          Accept: 'application/vnd.github+json',
-          'User-Agent': `Hi0-Computer/${currentVersion}`,
-        },
-        signal: controller.signal,
+      const apiAttempt = await withRequestTimeout(async (signal) => {
+        const res = await fetchFn(apiUrl, {
+          headers: {
+            Accept: 'application/vnd.github+json',
+            'User-Agent': `Hi0-Computer/${currentVersion}`,
+          },
+          signal,
+        });
+        if (!res.ok) {
+          return { ok: false as const, status: res.status };
+        }
+        const json = (await res.json()) as unknown;
+        return { ok: true as const, json };
       });
-      if (!res.ok) {
+      if (!apiAttempt.ok) {
         return {
           ok: false,
           currentVersion,
@@ -617,10 +661,10 @@ export async function checkForHi0Update(options: {
           publishedAt: null,
           notes: null,
           checkedAt: now,
-          error: `GitHub API HTTP ${res.status}${lastHttpStatus ? ` (manifest HTTP ${lastHttpStatus})` : ''}`,
+          error: `GitHub API HTTP ${apiAttempt.status}${lastHttpStatus ? ` (manifest HTTP ${lastHttpStatus})` : ''}`,
         };
       }
-      raw = (await res.json()) as unknown;
+      raw = apiAttempt.json;
     }
 
     const list: GithubReleaseItem[] = Array.isArray(raw) ? raw : [];
@@ -708,7 +752,5 @@ export async function checkForHi0Update(options: {
       checkedAt: now,
       error: (err as Error)?.name === 'AbortError' ? 'Timeout' : (err as Error)?.message || 'Network error',
     };
-  } finally {
-    clearTimeout(timeout);
   }
 }
