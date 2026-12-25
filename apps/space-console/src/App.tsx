@@ -4780,7 +4780,7 @@ export function App() {
               }}
               onAgentChanged={() => {
                 void refreshMcpClients();
-                void managedAgent.refreshStatus();
+                return managedAgent.refreshStatus();
               }}
               onComplete={() => {
                 try {

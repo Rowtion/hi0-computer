@@ -15,6 +15,7 @@
   "scripts": {
     "build": "pnpm -r build",
     "typecheck": "pnpm --filter @hi0/protocol build && pnpm --filter @hi0/managed-agent build && pnpm --filter @hi0/wland-hub build && pnpm -r typecheck",
+    "typecheck:only": "pnpm -r typecheck",
     "test": "pnpm --filter @hi0/protocol build && pnpm --filter @hi0/managed-agent build && pnpm --filter @hi0/wland-hub build && pnpm -r test",
     "design:build": "node packages/design-system/scripts/build-tokens.mjs",
     "design:check": "node packages/design-system/scripts/check-design-system.mjs",
@@ -29,7 +30,7 @@
     "hi0:init": "node packages/wland-hub/dist/hi0-cli.js init",
     "hi0:uninstall": "node packages/wland-hub/dist/hi0-cli.js uninstall",
     "verify:release": "node scripts/verify-release.mjs",
-    "release:manifest": "node scripts/generate-release-manifest.mjs",
+    "release:manifest": "node --import tsx scripts/generate-release-manifest.mjs",
     "verify:fx": "node scripts/verify-fx.mjs",
     "verify:managed": "node scripts/verify-fx.mjs --mode managed",
     "mac:build": "bash apps/mac-shell/build.sh",
