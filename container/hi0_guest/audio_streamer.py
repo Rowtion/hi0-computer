@@ -17,16 +17,12 @@ Design highlights:
 
 from __future__ import annotations
 
-import argparse
 import base64
 import contextlib
-import ctypes
-import ctypes.util
 import hashlib
 import json
 import os
 import selectors
-import shutil
 import signal
 import socket
 import struct
@@ -34,8 +30,12 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
+
+if TYPE_CHECKING:
+    import ctypes
 
 DEFAULT_AUDIO_HOST = "0.0.0.0"
 DEFAULT_AUDIO_PORT = 48082
@@ -44,6 +44,9 @@ DEFAULT_SAMPLE_RATE = 48000
 DEFAULT_CHANNELS = 2
 DEFAULT_FRAME_DURATION_MS = 20
 DEFAULT_BITRATE_BPS = 96000
+DEFAULT_CLIENT_SEND_QUEUE_SIZE = 12
+DEFAULT_WS_FRAME_TIMEOUT_S = 5.0
+DEFAULT_CAPTURE_READ_TIMEOUT_S = 2.0
 
 FRAME_MAGIC = b"HI0A"
 FRAME_VERSION = 1
@@ -65,6 +68,24 @@ OPUS_SIGNAL_MUSIC = 3002
 def _log(msg: str) -> None:
     sys.stderr.write(f"[hi0-audio] {msg}\n")
     sys.stderr.flush()
+
+
+def _which(name: str) -> str | None:
+    """Lightweight POSIX PATH lookup avoiding eager shutil import."""
+    if not name:
+        return None
+    if os.sep in name:
+        return name if os.path.isfile(name) and os.access(name, os.X_OK) else None
+    path_env = os.environ.get("PATH")
+    if path_env is None:
+        path_env = os.defpath
+    if not path_env:
+        return None
+    for directory in path_env.split(os.pathsep):
+        candidate = os.path.join(directory or ".", name)
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
 
 
 def pack_audio_frame(
@@ -154,8 +175,19 @@ class LibOpusEncoder:
         channels: int = DEFAULT_CHANNELS,
         bitrate: int = DEFAULT_BITRATE_BPS,
     ) -> None:
-        lib_name = ctypes.util.find_library("opus") or "libopus.so.0"
-        self._lib = ctypes.CDLL(lib_name)
+        import ctypes
+
+        try:
+            self._lib = ctypes.CDLL("libopus.so.0")
+        except OSError:
+            import ctypes.util
+
+            lib_name = ctypes.util.find_library("opus")
+            if not lib_name:
+                raise
+            self._lib = ctypes.CDLL(lib_name)
+
+        self._create_string_buffer = ctypes.create_string_buffer
         self._lib.opus_encoder_create.argtypes = [
             ctypes.c_int32,
             ctypes.c_int,
@@ -206,7 +238,7 @@ class LibOpusEncoder:
         expected = frame_size * self._channels * 2
         if len(pcm) < expected:
             pcm = pcm + b"\x00" * (expected - len(pcm))
-        pcm_buf = ctypes.create_string_buffer(pcm[:expected], expected)
+        pcm_buf = self._create_string_buffer(pcm[:expected], expected)
         nbytes = int(
             self._lib.opus_encode(
                 self._state,
@@ -243,7 +275,9 @@ class PipeWireCaptureStream:
         sample_rate: int = DEFAULT_SAMPLE_RATE,
         channels: int = DEFAULT_CHANNELS,
         pw_cat_bin: str = "pw-cat",
+        read_timeout: float = DEFAULT_CAPTURE_READ_TIMEOUT_S,
     ) -> None:
+        self._read_timeout = max(0.05, read_timeout)
         cmd = [
             pw_cat_bin,
             "--record",
@@ -264,18 +298,41 @@ class PipeWireCaptureStream:
             cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
+            bufsize=0,
         )
 
     def read(self, size: int) -> bytes:
         stdout = self._proc.stdout
         if stdout is None:
             return b""
+        try:
+            fd = stdout.fileno()
+        except (OSError, ValueError):
+            return b""
         buf = bytearray()
-        while len(buf) < size:
-            chunk = stdout.read(size - len(buf))
-            if not chunk:
-                break
-            buf.extend(chunk)
+        deadline = time.monotonic() + self._read_timeout
+        sel = selectors.DefaultSelector()
+        try:
+            sel.register(fd, selectors.EVENT_READ)
+            while len(buf) < size:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        f"PipeWire capture read timed out after {self._read_timeout:.2f}s"
+                    )
+                events = sel.select(timeout=remaining)
+                if not events:
+                    raise TimeoutError(
+                        f"PipeWire capture read timed out after {self._read_timeout:.2f}s"
+                    )
+                chunk = os.read(fd, size - len(buf))
+                if not chunk:
+                    break
+                buf.extend(chunk)
+        except ValueError:
+            return b""
+        finally:
+            sel.close()
         return bytes(buf)
 
     def close(self) -> None:
@@ -296,35 +353,107 @@ class PipeWireCaptureStream:
 
 
 class _WsClient:
-    """Tracks a single connected RFC 6455 WebSocket client."""
+    """Tracks a single connected RFC 6455 WebSocket client with a bounded async send queue."""
 
-    def __init__(self, sock: socket.socket) -> None:
+    def __init__(
+        self,
+        sock: socket.socket,
+        *,
+        max_queue_size: int = DEFAULT_CLIENT_SEND_QUEUE_SIZE,
+        on_disconnect: Callable[[_WsClient], None] | None = None,
+    ) -> None:
         self.sock = sock
-        self.lock = threading.Lock()
+        self._send_lock = threading.Lock()
+        self._queue_cond = threading.Condition()
+        self._queue: deque[bytes] = deque()
+        self._control_queue: deque[bytes] = deque()
+        self._max_queue_size = max(1, max_queue_size)
+        self._on_disconnect = on_disconnect
+        self._writer_thread: threading.Thread | None = None
+        self._send_failed = False
         self.closed = False
 
-    def send_raw(self, frame: bytes) -> bool:
-        with self.lock:
+    def start(self) -> None:
+        if self._writer_thread is not None or self.closed:
+            return
+        thread = threading.Thread(
+            target=self._writer_loop,
+            name="hi0-audio-client-tx",
+            daemon=True,
+        )
+        self._writer_thread = thread
+        thread.start()
+
+    def enqueue(self, frame: bytes) -> bool:
+        with self._queue_cond:
             if self.closed:
+                return False
+            while len(self._queue) >= self._max_queue_size:
+                self._queue.popleft()
+            self._queue.append(frame)
+            self._queue_cond.notify()
+            return True
+
+    def enqueue_control(self, frame: bytes) -> bool:
+        with self._queue_cond:
+            if self.closed:
+                return False
+            if len(self._control_queue) >= self._max_queue_size:
+                self._control_queue.popleft()
+            self._control_queue.append(frame)
+            self._queue_cond.notify()
+            return True
+
+    def _writer_loop(self) -> None:
+        try:
+            while True:
+                with self._queue_cond:
+                    while (
+                        not self._control_queue and not self._queue and not self.closed
+                    ):
+                        self._queue_cond.wait(timeout=0.5)
+                    if self.closed:
+                        return
+                    if self._control_queue:
+                        frame = self._control_queue.popleft()
+                    else:
+                        frame = self._queue.popleft()
+                if not self.send_raw(frame):
+                    return
+        finally:
+            if self._on_disconnect is not None:
+                self._on_disconnect(self)
+
+    def send_raw(self, frame: bytes) -> bool:
+        with self._send_lock:
+            if self.closed or self._send_failed:
                 return False
             try:
                 self.sock.sendall(frame)
                 return True
             except OSError:
-                self.closed = True
+                self._send_failed = True
                 return False
 
     def close(self) -> None:
-        with self.lock:
+        with self._queue_cond:
             if self.closed:
                 return
             self.closed = True
-            with contextlib.suppress(OSError):
-                self.sock.sendall(build_ws_frame(b"", opcode=0x08))
-            with contextlib.suppress(OSError):
-                self.sock.shutdown(socket.SHUT_RDWR)
-            with contextlib.suppress(OSError):
-                self.sock.close()
+            self._queue.clear()
+            self._control_queue.clear()
+            self._queue_cond.notify_all()
+        if not self._send_failed and self._send_lock.acquire(blocking=False):
+            try:
+                if not self._send_failed:
+                    with contextlib.suppress(OSError):
+                        self.sock.sendall(build_ws_frame(b"", opcode=0x08))
+            finally:
+                self._send_lock.release()
+        with contextlib.suppress(OSError):
+            self.sock.shutdown(socket.SHUT_RDWR)
+        with contextlib.suppress(OSError):
+            self.sock.close()
 
 
 class DesktopAudioStreamer:
@@ -341,6 +470,11 @@ class DesktopAudioStreamer:
         frame_duration_ms: int = DEFAULT_FRAME_DURATION_MS,
         encoder_factory: Callable[[], OpusEncoderProtocol] | None = None,
         capture_factory: Callable[[], CaptureStreamProtocol] | None = None,
+        client_send_queue_size: int = DEFAULT_CLIENT_SEND_QUEUE_SIZE,
+        ws_frame_timeout: float = DEFAULT_WS_FRAME_TIMEOUT_S,
+        capture_read_timeout: float = DEFAULT_CAPTURE_READ_TIMEOUT_S,
+        sink_setup_max_wait_sec: float = 10.0,
+        sink_setup_retry_sec: float = 0.25,
     ) -> None:
         self.host = host
         self.port = port
@@ -350,6 +484,11 @@ class DesktopAudioStreamer:
         self.frame_duration_ms = frame_duration_ms
         self.frame_samples = (sample_rate * frame_duration_ms) // 1000
         self.frame_bytes = self.frame_samples * channels * 2
+        self._client_send_queue_size = max(1, client_send_queue_size)
+        self._ws_frame_timeout_s = max(0.1, ws_frame_timeout)
+        self._capture_read_timeout_s = max(0.05, capture_read_timeout)
+        self._sink_setup_max_wait_sec = sink_setup_max_wait_sec
+        self._sink_setup_retry_sec = sink_setup_retry_sec
         self._encoder_factory = encoder_factory or (
             lambda: LibOpusEncoder(sample_rate=sample_rate, channels=channels)
         )
@@ -358,6 +497,7 @@ class DesktopAudioStreamer:
                 sink_name=sink_name,
                 sample_rate=sample_rate,
                 channels=channels,
+                read_timeout=self._capture_read_timeout_s,
             )
         )
 
@@ -366,6 +506,9 @@ class DesktopAudioStreamer:
         self._clients: set[_WsClient] = set()
         self._has_clients_event = threading.Event()
         self._capture_active = threading.Event()
+        self._default_sink_ensured = threading.Event()
+        self._sink_lock = threading.Lock()
+        self._sink_init_thread: threading.Thread | None = None
         self._server_sock: socket.socket | None = None
         self._bound_port: int = port
         self._capture_thread: threading.Thread | None = None
@@ -438,10 +581,39 @@ class DesktopAudioStreamer:
             targets = list(self._clients)
         dead: list[_WsClient] = []
         for client in targets:
-            if not client.send_raw(frame):
+            if not client.enqueue(frame):
                 dead.append(client)
         for client in dead:
             self._remove_client(client)
+
+    def _recv_exact(
+        self,
+        sock: socket.socket,
+        client: _WsClient,
+        count: int,
+        *,
+        deadline: float | None = None,
+    ) -> bytes | None:
+        if count == 0:
+            return b""
+        buf = bytearray()
+        while len(buf) < count:
+            if self._stop_event.is_set() or client.closed:
+                return None
+            if deadline is not None and time.monotonic() >= deadline:
+                return None
+            try:
+                chunk = sock.recv(min(4096, count - len(buf)))
+            except TimeoutError:
+                continue
+            except OSError:
+                return None
+            if not chunk:
+                return None
+            buf.extend(chunk)
+            if deadline is None:
+                deadline = time.monotonic() + self._ws_frame_timeout_s
+        return bytes(buf)
 
     def _handle_client(self, sock: socket.socket) -> None:
         sock.settimeout(5.0)
@@ -486,59 +658,95 @@ class DesktopAudioStreamer:
             return
 
         sock.settimeout(0.5)
-        client = _WsClient(sock)
+        client = _WsClient(
+            sock,
+            max_queue_size=self._client_send_queue_size,
+            on_disconnect=self._remove_client,
+        )
         if not client.send_raw(self._config_message()):
             client.close()
             return
+        client.start()
         self._add_client(client)
 
         try:
             while not self._stop_event.is_set() and not client.closed:
-                try:
-                    header = sock.recv(2)
-                except TimeoutError:
-                    continue
-                except OSError:
+                header = self._recv_exact(sock, client, 2)
+                if header is None:
                     break
-                if len(header) < 2:
-                    break
+                frame_deadline = time.monotonic() + self._ws_frame_timeout_s
                 opcode = header[0] & 0x0F
                 masked = (header[1] & 0x80) != 0
                 length = header[1] & 0x7F
                 if length == 126:
-                    ext = sock.recv(2)
-                    if len(ext) < 2:
+                    ext = self._recv_exact(sock, client, 2, deadline=frame_deadline)
+                    if ext is None:
                         break
                     length = struct.unpack("!H", ext)[0]
                 elif length == 127:
-                    ext = sock.recv(8)
-                    if len(ext) < 8:
+                    ext = self._recv_exact(sock, client, 8, deadline=frame_deadline)
+                    if ext is None:
                         break
                     length = struct.unpack("!Q", ext)[0]
                 if length > 4096:
                     break
                 mask_key = b""
                 if masked:
-                    mask_key = sock.recv(4)
-                    if len(mask_key) < 4:
+                    mask_bytes = self._recv_exact(
+                        sock, client, 4, deadline=frame_deadline
+                    )
+                    if mask_bytes is None:
                         break
-                body = bytearray()
-                while len(body) < length:
-                    part = sock.recv(min(4096, length - len(body)))
-                    if not part:
-                        break
-                    body.extend(part)
-                if len(body) < length:
+                    mask_key = mask_bytes
+                raw_body = self._recv_exact(
+                    sock, client, length, deadline=frame_deadline
+                )
+                if raw_body is None:
                     break
+                body = bytearray(raw_body)
                 if masked and mask_key:
                     for idx in range(len(body)):
                         body[idx] ^= mask_key[idx & 3]
                 if opcode == 0x08:  # Close
                     break
-                if opcode == 0x09:  # Ping -> Pong
-                    client.send_raw(build_ws_frame(bytes(body), opcode=0x0A))
+                if opcode == 0x09 and not client.enqueue_control(
+                    build_ws_frame(bytes(body), opcode=0x0A)
+                ):  # Ping -> Pong
+                    break
         finally:
             self._remove_client(client)
+
+    def _ensure_default_sink_once(self) -> bool:
+        if self._default_sink_ensured.is_set():
+            return True
+        with self._sink_lock:
+            if self._default_sink_ensured.is_set():
+                return True
+            if ensure_default_virtual_sink(self.sink_name):
+                self._default_sink_ensured.set()
+                return True
+            return False
+
+    def _start_sink_setup(self) -> threading.Thread:
+        def _worker() -> None:
+            deadline = time.monotonic() + self._sink_setup_max_wait_sec
+            while not self._stop_event.is_set():
+                if self._ensure_default_sink_once():
+                    return
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return
+                step = min(self._sink_setup_retry_sec, remaining)
+                if self._stop_event.wait(step):
+                    return
+
+        thread = threading.Thread(
+            target=_worker,
+            name="hi0-audio-sink-init",
+            daemon=True,
+        )
+        thread.start()
+        return thread
 
     def _capture_loop(self) -> None:
         start_monotonic = time.monotonic()
@@ -548,8 +756,12 @@ class DesktopAudioStreamer:
             if self._stop_event.is_set() or self.client_count == 0:
                 continue
 
+            if not self._default_sink_ensured.is_set():
+                self._ensure_default_sink_once()
+
             encoder: OpusEncoderProtocol | None = None
             capture: CaptureStreamProtocol | None = None
+            should_retry_backoff = False
             try:
                 encoder = self._encoder_factory()
                 capture = self._capture_factory()
@@ -588,13 +800,19 @@ class DesktopAudioStreamer:
             ) as exc:
                 if not self._stop_event.is_set() and self.client_count > 0:
                     _log(f"capture/encode error: {exc}; retrying")
-                    self._stop_event.wait(0.5)
+                    should_retry_backoff = True
             finally:
                 self._capture_active.clear()
                 self._close_active_capture()
                 if encoder is not None:
                     with contextlib.suppress(Exception):
                         encoder.close()
+            if (
+                should_retry_backoff
+                and not self._stop_event.is_set()
+                and self.client_count > 0
+            ):
+                self._stop_event.wait(0.5)
 
     def start_background(self) -> threading.Thread:
         """Bind socket and start server + capture threads in background (useful for tests)."""
@@ -605,6 +823,8 @@ class DesktopAudioStreamer:
         srv.setblocking(False)
         self._server_sock = srv
         self._bound_port = int(srv.getsockname()[1])
+
+        self._sink_init_thread = self._start_sink_setup()
 
         self._capture_thread = threading.Thread(
             target=self._capture_loop,
@@ -670,12 +890,14 @@ class DesktopAudioStreamer:
             accept_thread.join(timeout=2.0)
             if self._capture_thread is not None:
                 self._capture_thread.join(timeout=2.0)
+            if self._sink_init_thread is not None:
+                self._sink_init_thread.join(timeout=1.0)
         return 0
 
 
 def ensure_default_virtual_sink(sink_name: str = DEFAULT_SINK_NAME) -> bool:
     """Best-effort ensure the virtual sink is marked default in WirePlumber/PipeWire."""
-    wpctl = shutil.which("wpctl")
+    wpctl = _which("wpctl")
     if not wpctl:
         return False
     try:
@@ -706,29 +928,71 @@ def ensure_default_virtual_sink(sink_name: str = DEFAULT_SINK_NAME) -> bool:
     return False
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        description="Hi0 guest PipeWire Opus audio WebSocket streamer"
-    )
-    parser.add_argument(
-        "--host",
-        default=os.environ.get("HI0_AUDIO_HOST", DEFAULT_AUDIO_HOST),
-        help="Bind host address (default: 0.0.0.0)",
-    )
-    parser.add_argument(
-        "--port",
-        type=int,
-        default=int(os.environ.get("HI0_AUDIO_PORT", str(DEFAULT_AUDIO_PORT))),
-        help="TCP port for audio WebSocket server (default: 48082)",
-    )
-    parser.add_argument(
-        "--sink",
-        default=os.environ.get("HI0_AUDIO_SINK", DEFAULT_SINK_NAME),
-        help="PipeWire virtual sink name (default: hi0_virtual_sink)",
-    )
-    args = parser.parse_args(argv)
+class _AudioStreamerArgs:
+    __slots__ = ("host", "port", "sink")
 
-    ensure_default_virtual_sink(args.sink)
+    def __init__(self) -> None:
+        self.host: str = os.environ.get("HI0_AUDIO_HOST", DEFAULT_AUDIO_HOST)
+        self.port: int = int(os.environ.get("HI0_AUDIO_PORT", str(DEFAULT_AUDIO_PORT)))
+        self.sink: str = os.environ.get("HI0_AUDIO_SINK", DEFAULT_SINK_NAME)
+
+
+_HELP_TEXT = """usage: audio_streamer.py [-h] [--host HOST] [--port PORT] [--sink SINK]
+
+Hi0 guest PipeWire Opus audio WebSocket streamer
+
+options:
+  -h, --help   show this help message and exit
+  --host HOST  Bind host address (default: 0.0.0.0)
+  --port PORT  TCP port for audio WebSocket server (default: 48082)
+  --sink SINK  PipeWire virtual sink name (default: hi0_virtual_sink)
+"""
+
+
+def _parse_args(argv: list[str] | None = None) -> _AudioStreamerArgs:
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    args = _AudioStreamerArgs()
+    idx = 0
+    total = len(tokens)
+    while idx < total:
+        token = tokens[idx]
+        if token in ("-h", "--help"):
+            sys.stdout.write(_HELP_TEXT)
+            raise SystemExit(0)
+        if "=" in token and token.startswith("--"):
+            flag, value = token.split("=", 1)
+            idx += 1
+        elif token.startswith("--"):
+            flag = token
+            if idx + 1 >= total:
+                sys.stderr.write(f"error: argument {flag}: expected one argument\n")
+                raise SystemExit(2)
+            value = tokens[idx + 1]
+            idx += 2
+        else:
+            sys.stderr.write(f"error: unrecognized arguments: {token}\n")
+            raise SystemExit(2)
+
+        if flag == "--host":
+            args.host = value
+        elif flag == "--port":
+            try:
+                args.port = int(value)
+            except ValueError:
+                sys.stderr.write(
+                    f"error: argument {flag}: invalid int value: {value!r}\n"
+                )
+                raise SystemExit(2) from None
+        elif flag == "--sink":
+            args.sink = value
+        else:
+            sys.stderr.write(f"error: unrecognized arguments: {flag}\n")
+            raise SystemExit(2)
+    return args
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_args(argv)
     streamer = DesktopAudioStreamer(host=args.host, port=args.port, sink_name=args.sink)
 
     def _handle_signal(_signum: int, _frame: object) -> None:

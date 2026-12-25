@@ -646,6 +646,7 @@ export function createManagedLiveWebSocketController(
     const snap = await withTimeoutOrNull(
       deps.host.getLiveExecutionSnapshot(sessionId, {
         includeStageFrame: true,
+        includeRecentMessages: false,
       }),
       stageVisionSnapshotTimeoutMs,
     );
@@ -1155,7 +1156,7 @@ export function createManagedLiveWebSocketController(
       if (isExplicitPrivacyTakeoverActive(deps.arbiter)) return false;
       const targets = deps.hostBrowser?.isRunning()
         ? await deps.hostBrowser.cdpTargets().catch(() => null)
-        : deps.vm?.cdpTargets
+        : deps.vm?.cdpTargets && !deps.vm.isCdpTargetsKnownUnsupported?.()
           ? await deps.vm.cdpTargets().catch(() => null)
           : null;
       if (!targets) return false;
@@ -1320,7 +1321,7 @@ export function createManagedLiveWebSocketController(
                   )
                   .catch(() => null),
             }
-          : deps.vm?.cdpTargets && deps.vm?.cdpCommand
+          : deps.vm?.cdpTargets && deps.vm?.cdpCommand && !deps.vm.isCdpTargetsKnownUnsupported?.()
             ? {
                 targets: () => deps.vm!.cdpTargets!().catch(() => []),
                 evalTarget: (targetId: string) =>
@@ -1764,6 +1765,7 @@ export function createManagedLiveWebSocketController(
               'Live Voice';
             const created = deps.host.createSession({ title: freshTitle });
             activeSessionId = created.id;
+            transport.setSessionId(activeSessionId);
             void bindBridgeToSession(clientBridge, activeSessionId);
             sendClientJson({
               type: 'session.switched',
@@ -2506,6 +2508,7 @@ export function createManagedLiveWebSocketController(
           title: cleanInstruction.slice(0, 48) || 'Live Voice',
         });
         activeSessionId = currentSession.id;
+        transport.setSessionId(activeSessionId);
         void bindBridgeToSession(clientBridge, activeSessionId);
         sendClientJson({
           type: 'session.switched',
@@ -2558,6 +2561,7 @@ export function createManagedLiveWebSocketController(
                 return;
               }
               activeSessionId = fresh.id;
+              transport.setSessionId(activeSessionId);
               void bindBridgeToSession(clientBridge, activeSessionId);
               sendClientJson({
                 type: 'session.switched',
@@ -3505,12 +3509,16 @@ export function createManagedLiveWebSocketController(
             }
           }
           recordRollingMicChunk(bytes);
-          transport.sendAudioFrame({
-            pcm16: bytes,
-            sampleRateHz: GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ,
-            channels: 1,
-            timestamp: Date.now(),
-          });
+          try {
+            transport.sendAudioFrame({
+              pcm16: bytes,
+              sampleRateHz: GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ,
+              channels: 1,
+              timestamp: Date.now(),
+            });
+          } catch {
+            // Ignore transient send errors; upstream close handler drives reconnect and cleanup
+          }
         }
         return;
       }
@@ -3754,12 +3762,16 @@ export function createManagedLiveWebSocketController(
         if (rate === GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ) {
           recordRollingMicChunk(parsed.data);
         }
-        transport.sendAudioFrame({
-          pcm16: parsed.data,
-          sampleRateHz: rate,
-          channels: 1,
-          timestamp: Date.now(),
-        });
+        try {
+          transport.sendAudioFrame({
+            pcm16: parsed.data,
+            sampleRateHz: rate,
+            channels: 1,
+            timestamp: Date.now(),
+          });
+        } catch {
+          // Ignore transient send errors; upstream close handler drives reconnect and cleanup
+        }
       } else if (msgType === 'live.capabilities') {
         if (typeof parsed.deltaTranscript === 'boolean') {
           clientSupportsDeltaTranscript = parsed.deltaTranscript;
@@ -3902,6 +3914,7 @@ export function createManagedLiveWebSocketController(
             resetSessionState();
           }
           activeSessionId = candidateId;
+          transport.setSessionId(activeSessionId);
           void bindBridgeToSession(clientBridge, activeSessionId);
           sendClientJson({
             type: 'session.switched',

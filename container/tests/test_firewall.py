@@ -224,6 +224,8 @@ class TestFirewallHardening(unittest.TestCase):
             src = f.read()
         self.assertNotIn("getaddrinfo", src)
         self.assertNotIn("HI0_EGRESS_CACHE_FILE", src)
+        self.assertNotIn("concurrent.futures", src)
+        self.assertIn("threading.Thread(", src)
 
     def test_is_allowed_global_ip_rejects_private_fakeip_and_special_ranges(
         self,
@@ -1051,6 +1053,117 @@ class TestFirewallHardening(unittest.TestCase):
             self.assertFalse(st4["ipv6Active"])
             self.assertEqual(st4["blockedCidrs"], [])
             self.assertIn("iptables failed", st4.get("error", ""))
+
+    def test_no_proxy_clears_stale_proxy_files_and_supports_refresh_fast_path(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = os.path.join(tmp, "bin")
+            os.makedirs(bin_dir)
+            log_path, state_path = (
+                os.path.join(tmp, "ipt.log"),
+                os.path.join(tmp, "ipt.state"),
+            )
+            status_file = os.path.join(tmp, "fw.json")
+            run_policy = os.path.join(tmp, "run-policy.json")
+            lock_file = os.path.join(tmp, "fw.lock")
+            proxy_env_file = os.path.join(tmp, "hi0-proxy.env")
+            etc_env_file = os.path.join(tmp, "environment")
+            apt_proxy_file = os.path.join(tmp, "99hi0-proxy")
+
+            with open(etc_env_file, "w", encoding="utf-8") as f:
+                f.write(
+                    "GDK_BACKEND=wayland\n"
+                    "HTTP_PROXY=http://192.168.64.1:52218\n"
+                    "https_proxy=http://192.168.64.1:52218\n"
+                    "NO_PROXY=localhost\n"
+                )
+            with open(proxy_env_file, "w", encoding="utf-8") as f:
+                f.write("export HTTP_PROXY=http://192.168.64.1:52218\n")
+            with open(apt_proxy_file, "w", encoding="utf-8") as f:
+                f.write('Acquire::http::Proxy "http://192.168.64.1:52218";\n')
+
+            _write_fake_iptables_bin(
+                bin_dir,
+                include_ip6tables=False,
+                log_path=log_path,
+                state_path=state_path,
+            )
+            env = {
+                **os.environ,
+                "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+                "HI0_FIREWALL_STATUS_FILE": status_file,
+                "HI0_EGRESS_RUN_POLICY_FILE": run_policy,
+                "HI0_EGRESS_LOCK_FILE": lock_file,
+                "HI0_PROXY_ENV_FILE": proxy_env_file,
+                "HI0_ETC_ENVIRONMENT_FILE": etc_env_file,
+                "HI0_APT_PROXY_CONF_FILE": apt_proxy_file,
+                "HI0_WSL_MODE": "0",
+            }
+            for k in (
+                "HI0_EGRESS_PROXY_URL",
+                "HI0_EGRESS_PROXY_HOST",
+                "HI0_EGRESS_PROXY_PORT",
+                "HI0_HOST_GATEWAY_IP",
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "ALL_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "all_proxy",
+            ):
+                env.pop(k, None)
+
+            # 1. Boot with --refresh-if-changed and no proxy clears all stale proxy files & entries
+            p1 = subprocess.run(
+                [FIREWALL_SH, "--refresh-if-changed"],
+                check=False,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(p1.returncode, 0, p1.stderr)
+            st1 = json.loads(p1.stdout.strip().splitlines()[-1])
+            self.assertTrue(st1["ok"])
+            self.assertFalse(st1["unchanged"])
+            self.assertFalse(os.path.exists(proxy_env_file))
+            self.assertFalse(os.path.exists(apt_proxy_file))
+            with open(etc_env_file, encoding="utf-8") as f:
+                etc_text = f.read()
+            self.assertEqual(etc_text, "GDK_BACKEND=wayland\n")
+
+            # 2. Second --refresh-if-changed run takes unchanged fast path
+            p2 = subprocess.run(
+                [FIREWALL_SH, "--refresh-if-changed"],
+                check=False,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(p2.returncode, 0, p2.stderr)
+            st2 = json.loads(p2.stdout.strip().splitlines()[-1])
+            self.assertEqual(st2["applyMethod"], "unchanged")
+            self.assertTrue(st2["unchanged"])
+
+            # 3. Re-introducing a stale proxy entry in /etc/environment invalidates fast path and cleans it
+            with open(etc_env_file, "a", encoding="utf-8") as f:
+                f.write("HTTP_PROXY=http://192.168.64.1:9999\n")
+            p3 = subprocess.run(
+                [FIREWALL_SH, "--refresh-if-changed"],
+                check=False,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(p3.returncode, 0, p3.stderr)
+            st3 = json.loads(p3.stdout.strip().splitlines()[-1])
+            self.assertEqual(st3["applyMethod"], "restore")
+            self.assertFalse(st3["unchanged"])
+            with open(etc_env_file, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "GDK_BACKEND=wayland\n")
 
 
 if __name__ == "__main__":

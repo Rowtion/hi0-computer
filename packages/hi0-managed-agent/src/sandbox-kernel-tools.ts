@@ -1,15 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import {
-  closeSync,
   constants as fsConstants,
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  openSync,
-  realpathSync,
-  renameSync,
-  rmSync,
-  writeSync,
   type Dirent,
   type Stats,
 } from 'node:fs';
@@ -199,17 +190,6 @@ function isHostPathEqualOrInside(candidatePath: string, rootRealPath: string): b
   if (normCandidate === normRoot) return true;
   const rel = relative(normRoot, normCandidate);
   return Boolean(rel) && !rel.startsWith('..') && !rel.startsWith(sep) && !/^[A-Za-z]:/.test(rel);
-}
-
-function lstatOrNullSync(targetPath: string): Stats | null {
-  try {
-    return lstatSync(targetPath);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
-      return null;
-    }
-    throw err;
-  }
 }
 
 async function lstatOrNull(targetPath: string): Promise<Stats | null> {
@@ -729,23 +709,38 @@ async function readRegularFileBytes(
   }
 }
 
-function ensureConfinedParentDirectory(
+async function ensureConfinedParentDirectory(
   targetHostPath: string,
   allowedRoots: readonly AllowedSandboxRoot[],
-): string {
+): Promise<string> {
   const parentDir = dirname(targetHostPath);
   const missing: string[] = [];
   let cur = parentDir;
 
-  while (!existsSync(cur)) {
+  let existingLst = await lstatOrNull(cur);
+  while (!existingLst) {
     const nextParent = dirname(cur);
     if (nextParent === cur) break;
     missing.unshift(basename(cur));
     cur = nextParent;
+    existingLst = await lstatOrNull(cur);
   }
 
-  const existingLst = lstatSync(cur);
-  let curReal = existingLst.isSymbolicLink() ? realpathSync(cur) : realpathSync(cur);
+  if (!existingLst) {
+    existingLst = await fsPromises.lstat(cur);
+  }
+  let curReal: string;
+  try {
+    curReal = await fsPromises.realpath(cur);
+  } catch (err) {
+    if (existingLst.isSymbolicLink() && (err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      throw new SandboxJailError(
+        'SANDBOX_SYMLINK_ESCAPED',
+        `Broken symlink parent directory rejected: ${basename(cur)}`,
+      );
+    }
+    throw err;
+  }
   if (!isInsideAllowedRoots(curReal, allowedRoots, true)) {
     throw new SandboxJailError(
       'SANDBOX_PATH_ESCAPED',
@@ -756,13 +751,13 @@ function ensureConfinedParentDirectory(
   for (const part of missing) {
     curReal = join(curReal, part);
     try {
-      mkdirSync(curReal, { mode: 0o755 });
+      await fsPromises.mkdir(curReal, { mode: 0o755 });
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') {
         throw err;
       }
     }
-    const createdLst = lstatSync(curReal);
+    const createdLst = await fsPromises.lstat(curReal);
     if (createdLst.isSymbolicLink()) {
       throw new SandboxJailError(
         'SANDBOX_SYMLINK_ESCAPED',
@@ -774,7 +769,7 @@ function ensureConfinedParentDirectory(
     }
   }
 
-  const finalParentReal = realpathSync(parentDir);
+  const finalParentReal = await fsPromises.realpath(parentDir);
   if (!isInsideAllowedRoots(finalParentReal, allowedRoots, true)) {
     throw new SandboxJailError(
       'SANDBOX_PATH_ESCAPED',
@@ -784,10 +779,10 @@ function ensureConfinedParentDirectory(
   return finalParentReal;
 }
 
-function atomicWriteSandboxFile(
+async function atomicWriteSandboxFile(
   resolved: ResolvedSandboxTarget,
   content: string,
-): { bytes: number; lines: number } {
+): Promise<{ bytes: number; lines: number }> {
   const buf = Buffer.from(content, 'utf8');
   if (buf.length > MAX_WRITE_FILE_BYTES) {
     throw new SandboxJailError(
@@ -796,12 +791,12 @@ function atomicWriteSandboxFile(
     );
   }
 
-  const parentReal = ensureConfinedParentDirectory(resolved.hostPath, resolved.allRoots);
+  const parentReal = await ensureConfinedParentDirectory(resolved.hostPath, resolved.allRoots);
   const leafName = basename(resolved.hostPath);
   const finalTarget = join(parentReal, leafName);
 
   let mode = 0o644;
-  const existing = lstatOrNullSync(finalTarget);
+  const existing = await lstatOrNull(finalTarget);
   if (existing) {
     if (existing.isSymbolicLink()) {
       throw new SandboxJailError(
@@ -828,17 +823,18 @@ function atomicWriteSandboxFile(
     fsConstants.O_EXCL |
     (fsConstants.O_NOFOLLOW ?? 0);
 
-  const fd = openSync(tmpPath, openFlags, mode);
+  const handle = await fsPromises.open(tmpPath, openFlags, mode);
   let closed = false;
   try {
     let offset = 0;
     while (offset < buf.length) {
-      offset += writeSync(fd, buf, offset, buf.length - offset);
+      const { bytesWritten } = await handle.write(buf, offset, buf.length - offset);
+      offset += bytesWritten;
     }
-    closeSync(fd);
+    await handle.close();
     closed = true;
 
-    const recheck = lstatOrNullSync(finalTarget);
+    const recheck = await lstatOrNull(finalTarget);
     if (recheck) {
       if (recheck.isSymbolicLink()) {
         throw new SandboxJailError(
@@ -854,17 +850,33 @@ function atomicWriteSandboxFile(
       }
     }
 
-    renameSync(tmpPath, finalTarget);
+    let recheckParentReal: string;
+    try {
+      recheckParentReal = await fsPromises.realpath(dirname(resolved.hostPath));
+    } catch {
+      throw new SandboxJailError(
+        'SANDBOX_SYMLINK_ESCAPED',
+        `Parent directory changed during write: ${resolved.virtualPath}`,
+      );
+    }
+    if (recheckParentReal !== parentReal) {
+      throw new SandboxJailError(
+        'SANDBOX_SYMLINK_ESCAPED',
+        `Parent directory replaced during write: ${resolved.virtualPath}`,
+      );
+    }
+
+    await fsPromises.rename(tmpPath, finalTarget);
   } catch (err) {
     if (!closed) {
       try {
-        closeSync(fd);
+        await handle.close();
       } catch {
         // Ignore close failure
       }
     }
     try {
-      rmSync(tmpPath, { force: true });
+      await fsPromises.rm(tmpPath, { force: true });
     } catch {
       // Ignore temp cleanup failure
     }
@@ -2174,7 +2186,7 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
             original.slice(first + input.old_string.length);
         }
 
-        const { bytes } = atomicWriteSandboxFile(resolved, updated);
+        const { bytes } = await atomicWriteSandboxFile(resolved, updated);
         return `Edited ${resolved.virtualPath} (${matchOffsets.length} replacement${matchOffsets.length === 1 ? '' : 's'}, ${bytes} bytes).`;
       },
     ),
@@ -2223,7 +2235,7 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
           rejectLeafSymlink: true,
         });
 
-        const { bytes, lines } = atomicWriteSandboxFile(resolved, input.content);
+        const { bytes, lines } = await atomicWriteSandboxFile(resolved, input.content);
         return `Wrote ${resolved.virtualPath} (${bytes} bytes, ${lines} lines).`;
       },
     ),

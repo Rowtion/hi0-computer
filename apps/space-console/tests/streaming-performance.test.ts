@@ -408,3 +408,74 @@ test('ManagedMarkdown and CodeFenceBlock are wrapped in React.memo and preserve 
   assert.ok(html.includes('href="https://hi0.app"'));
   assert.ok(!html.includes('javascript:alert(1)'));
 });
+
+test('renderManagedMarkdownBlocks incremental cache matches full renderToStaticMarkup across 1-byte, 7-byte, and 50-byte chunks and reuses completed block nodes', async () => {
+  const { renderManagedMarkdownBlocks } = await import('../src/managed-agent/ManagedMarkdown');
+  const { createIncrementalMarkdownBlockCache } = await import('../src/lib/markdown-blocks');
+
+  const fixture = [
+    '# Streaming Heading',
+    '',
+    'Paragraph with **bold**, *italic*, `inline()`, and [Hi0](https://hi0.app).',
+    '',
+    '| Col A | Col B |',
+    '| --- | ---: |',
+    '| alpha | **10** |',
+    '| beta | `20` |',
+    '',
+    '- [x] Parent task',
+    '  - Nested bullet',
+    '',
+    '- [ ] Continued task after blank line',
+    '',
+    '```ts',
+    'export const x: number = 1;',
+    'const y = x + 2;',
+    '```',
+    '',
+    '```hi0-ui',
+    '{"id":"demo","title":"Demo","root":{"type":"text","text":"hello"}}',
+    '```',
+    '',
+    '```python',
+    'def open_fence():',
+    '    return 42',
+  ].join('\n');
+
+  for (const chunkSize of [1, 7, 50]) {
+    const cache = createIncrementalMarkdownBlockCache();
+    for (let pos = chunkSize; pos <= fixture.length; pos += chunkSize) {
+      const slice = fixture.slice(0, pos).trim();
+      if (!slice) continue;
+      const incNodes = renderManagedMarkdownBlocks(slice, cache);
+      const fullNodes = renderManagedMarkdownBlocks(slice);
+      const incHtml = renderToStaticMarkup(React.createElement('div', { className: 'hi0-mmd' }, incNodes));
+      const fullHtml = renderToStaticMarkup(React.createElement('div', { className: 'hi0-mmd' }, fullNodes));
+      assert.equal(
+        incHtml,
+        fullHtml,
+        `Rendered HTML diverged at chunkSize=${chunkSize}, pos=${pos}`,
+      );
+    }
+  }
+
+  // Verify completed block ReactNodes keep exact object identity on subsequent append deltas
+  const cache = createIncrementalMarkdownBlockCache();
+  const s1 = '# Title\n\nCompleted **paragraph**.\n\n```hi0-ui\n{"id":"u1","title":"U1","root":{"type":"text","text":"a"}}\n```\n\nTrailing';
+  const nodes1 = renderManagedMarkdownBlocks(s1, cache);
+  const nodes2 = renderManagedMarkdownBlocks(`${s1} more words`, cache);
+
+  assert.equal(nodes2.length, nodes1.length);
+  assert.equal(nodes2[0], nodes1[0], 'Completed heading ReactNode must be reused');
+  assert.equal(nodes2[1], nodes1[1], 'Completed paragraph ReactNode must be reused');
+  assert.equal(nodes2[2], nodes1[2], 'Completed hi0-ui ReactNode must be reused');
+  assert.notEqual(nodes2[3], nodes1[3], 'Active trailing paragraph must update');
+
+  // Verify non-monotonic switch resets cache and matches full render
+  const switched = '## New Session\n\nSwitched content.';
+  const switchedNodes = renderManagedMarkdownBlocks(switched, cache);
+  assert.equal(
+    renderToStaticMarkup(React.createElement('div', null, switchedNodes)),
+    renderToStaticMarkup(React.createElement('div', null, renderManagedMarkdownBlocks(switched))),
+  );
+});

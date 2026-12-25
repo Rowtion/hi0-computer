@@ -29,6 +29,8 @@ import {
   computeSnapRect,
   computeWaylandDragFrame,
   createRafCoalescer,
+  createStageBoundsGuard,
+  resolveNextViewportSize,
   type AgentStageWindowInput,
   type DragSnapZone,
   type SnapSide,
@@ -70,6 +72,11 @@ import {
   DesktopAudioPlayer,
   type DesktopAudioState,
 } from './lib/desktop-audio-player';
+import {
+  isWaylandDisplayPaused,
+  shouldConnectWaylandDisplay,
+} from './lib/display-lifecycle';
+import type { VmLifecycleState } from './stores/hub-status-store';
 import { lazyWithReload } from './lib/lazy-with-reload';
 
 const Hi0BrowserWindow = lazyWithReload(() =>
@@ -140,6 +147,7 @@ export interface ActiveBrowserCanvasSummary {
 
 export interface WlandStageProps {
   waylandReady: boolean;
+  vmLifecycleState?: VmLifecycleState;
   systemWaking?: boolean;
   controlState: ControlState;
   clientId?: string;
@@ -232,6 +240,8 @@ function scheduleShadowViewportSync(width: number, decoratedWorkH: number): void
   }, 180);
 }
 
+const applyStageEngineBounds = createStageBoundsGuard<Wland>();
+
 function syncStageBounds(wl: Wland, host: HTMLElement | null): void {
   const vp = getStageViewport(host);
   const w = Math.max(320, Math.round(vp.width));
@@ -241,7 +251,7 @@ function syncStageBounds(wl: Wland, host: HTMLElement | null): void {
   const decoratedWorkH = Math.max(200, workH - TITLEBAR_HEIGHT);
   // Hi0 wraps EVERY non-fullscreen window (both SSD and GTK/Electron CSD) with a 34px server titlebar,
   // so both client-side and decorated bounds must use decoratedWorkH to stay cleanly above the bottom Dock.
-  wl.engine.setBounds(workW, decoratedWorkH, workW, decoratedWorkH);
+  applyStageEngineBounds(wl, workW, decoratedWorkH);
   scheduleShadowViewportSync(w, decoratedWorkH);
 }
 
@@ -1043,6 +1053,7 @@ function syncAllWindows(
 
 export const WlandStage = memo(function WlandStage({
   waylandReady,
+  vmLifecycleState = 'running',
   systemWaking = false,
   controlState,
   clientId = 'local-console',
@@ -1504,6 +1515,9 @@ export const WlandStage = memo(function WlandStage({
   });
 
   const [hasEverBeenReady, setHasEverBeenReady] = useState(waylandReady);
+  const [awaitingResumeReady, setAwaitingResumeReady] = useState(
+    () => vmLifecycleState === 'paused',
+  );
   const [linkStatus, setLinkStatus] = useState<'connecting' | 'synced' | 'reconnecting' | 'error'>(
     'connecting',
   );
@@ -2455,6 +2469,14 @@ export const WlandStage = memo(function WlandStage({
   }, [waylandReady]);
 
   useEffect(() => {
+    if (vmLifecycleState === 'paused') {
+      setAwaitingResumeReady(true);
+    } else if (waylandReady) {
+      setAwaitingResumeReady(false);
+    }
+  }, [vmLifecycleState, waylandReady]);
+
+  useEffect(() => {
     publishCurrent();
   }, [apps, controlState, locale]);
 
@@ -2472,17 +2494,25 @@ export const WlandStage = memo(function WlandStage({
 
   useEffect(() => {
     const updateSize = () => {
-      setStageViewport(getStageViewport(stageRef.current));
+      const next = getStageViewport(stageRef.current);
+      setStageViewport((prev) => resolveNextViewportSize(prev, next));
+    };
+    const resizeCoalescer = createRafCoalescer<void>(() => {
+      updateSize();
+    });
+    const scheduleUpdateSize = () => {
+      resizeCoalescer.schedule(undefined);
     };
     updateSize();
-    window.addEventListener('resize', updateSize);
+    window.addEventListener('resize', scheduleUpdateSize);
     let ro: ResizeObserver | null = null;
     if (typeof ResizeObserver !== 'undefined' && stageRef.current) {
-      ro = new ResizeObserver(updateSize);
+      ro = new ResizeObserver(scheduleUpdateSize);
       ro.observe(stageRef.current);
     }
     return () => {
-      window.removeEventListener('resize', updateSize);
+      resizeCoalescer.cancel();
+      window.removeEventListener('resize', scheduleUpdateSize);
       ro?.disconnect();
     };
   }, []);
@@ -2780,9 +2810,30 @@ export const WlandStage = memo(function WlandStage({
     };
   }, []);
 
+  const displayPaused = isWaylandDisplayPaused({
+    vmLifecycleState,
+    waylandReady,
+    awaitingResumeReady,
+  });
+  const shouldConnectDisplay = shouldConnectWaylandDisplay({
+    hasEverBeenReady,
+    displaySleeping,
+    vmLifecycleState,
+    waylandReady,
+    awaitingResumeReady,
+  });
+
+  useEffect(() => {
+    if (!displayPaused) return;
+    retryCountRef.current = 0;
+    setTakenOver(false);
+    setLinkStatus((prev) => (prev === 'connecting' ? prev : 'connecting'));
+    syncWaylandSummaryFromList([]);
+  }, [displayPaused]);
+
   useEffect(() => {
     const el = containerRef.current;
-    if (!el || !hasEverBeenReady || displaySleeping) return;
+    if (!el || !shouldConnectDisplay) return;
 
     let cancelled = false;
     let instance: Wland | null = null;
@@ -2800,6 +2851,9 @@ export const WlandStage = memo(function WlandStage({
       if (isAgentControlRef.current) return;
       syncStageBounds(wl, el);
     };
+    const boundsResizeCoalescer = createRafCoalescer<void>(() => {
+      if (!cancelled && instance) syncBounds(instance);
+    });
 
     type HubManualWindowLayout = {
       key: string;
@@ -3053,7 +3107,7 @@ export const WlandStage = memo(function WlandStage({
         syncBounds(wl);
         if (typeof ResizeObserver !== 'undefined') {
           resizeObserver = new ResizeObserver(() => {
-            if (!cancelled && instance) syncBounds(instance);
+            boundsResizeCoalescer.schedule(undefined);
           });
           resizeObserver.observe(el);
         }
@@ -3259,6 +3313,7 @@ export const WlandStage = memo(function WlandStage({
         windowReportTimerRef.current = null;
       }
       lastReportedWindowsJsonRef.current = '';
+      boundsResizeCoalescer.cancel();
       resizeObserver?.disconnect();
       initializedKnownKeysRef.current = false;
       knownKeysRef.current.clear();
@@ -3269,7 +3324,7 @@ export const WlandStage = memo(function WlandStage({
       onWindowsChangeRef.current?.(withHostBrowserWindowEntry([]), { webgl: 0, canvas2d: 0 });
       instance?.dispose();
     };
-  }, [hasEverBeenReady, reconnectTick, clientId, displaySleeping]);
+  }, [shouldConnectDisplay, reconnectTick, clientId]);
 
   const snapPreviewRect = (() => {
     if (!dragSnapZone) return null;
@@ -3860,7 +3915,7 @@ export const WlandStage = memo(function WlandStage({
   });
 
   const { announce } = useLiveAnnouncer();
-  const stageStatusNotice = bootstrapIssue || hideWaylandDisplayPill
+  const stageStatusNotice = bootstrapIssue || hideWaylandDisplayPill || displayPaused
     ? null
     : systemWaking && !hasEverBeenReady && !(hostBrowser.isHostBrowserMode && hasBrowserWindow && !browserMinimized)
       ? { key: 'waking', text: t('stage.status.waking') }
@@ -4206,7 +4261,7 @@ export const WlandStage = memo(function WlandStage({
             <span className="hi0-pill-dot" />
             <span>{t('stage.status.waking')}</span>
           </div>
-      ) : linkStatus === 'error' && !hideWaylandDisplayPill ? (
+      ) : linkStatus === 'error' && !hideWaylandDisplayPill && !displayPaused ? (
         <div className="hi0-stage-pill hi0-stage-pill--action">
           <span>{takenOver ? t('stage.status.takenOver') : t('stage.status.disconnected')}</span>
           <button
@@ -4221,7 +4276,7 @@ export const WlandStage = memo(function WlandStage({
             {t('stage.status.reconnect')}
           </button>
         </div>
-      ) : linkStatus === 'reconnecting' && !hideWaylandDisplayPill ? (
+      ) : linkStatus === 'reconnecting' && !hideWaylandDisplayPill && !displayPaused ? (
         <div className="hi0-stage-pill">
           <span className="hi0-pill-dot" />
           <span>{t('stage.status.reconnecting')}</span>
