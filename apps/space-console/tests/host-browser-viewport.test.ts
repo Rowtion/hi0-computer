@@ -1796,12 +1796,41 @@ test('Spatial Overview Canvas multi-window 1280x800 Fit-All tiling + obstacle av
   assert.doesNotMatch(focusedSingleFromMultiHtml, /data-layout-mode="strip"/);
 
   const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
+  const wallpaperRuleMatch = consoleCss.match(/(?:^|\n)\.hi0-wallpaper\s*\{([^}]*)\}/);
+  assert.ok(wallpaperRuleMatch, '.hi0-wallpaper base rule must exist in console.css');
+  assert.doesNotMatch(
+    wallpaperRuleMatch[1],
+    /\bwill-change\s*:/,
+    '.hi0-wallpaper must not permanently promote a GPU layer with will-change at rest',
+  );
+  assert.doesNotMatch(
+    wallpaperRuleMatch[1],
+    /\bfilter\b/,
+    '.hi0-wallpaper must not set or transition filter on the base wallpaper layer',
+  );
   assert.match(
     consoleCss,
-    /\.hi0-desktop-root\[data-spatial-overview='true'\]\s+\.hi0-wallpaper\s*\{[^}]*blur\(/s,
-    'Wallpaper backdrop must apply Niri-style scenic optical depth-of-field blur during Spatial Overview',
+    /\.hi0-wallpaper__blur\s*\{[^}]*filter:\s*blur\(24px\)[^}]*transition:\s*opacity\s+440ms/s,
+    'Static blurred wallpaper layer must apply dark-mode Niri-style depth-of-field blur and cross-fade opacity',
+  );
+  assert.match(
+    consoleCss,
+    /:root\[data-theme='light'\]\s+\.hi0-wallpaper__blur\s*\{[^}]*filter:\s*blur\(22px\)/s,
+    'Static blurred wallpaper layer must apply light-mode depth-of-field blur',
+  );
+  assert.match(
+    consoleCss,
+    /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?\.hi0-wallpaper__blur\s*\{[^}]*transition:\s*opacity\s+180ms\s+ease/s,
+    'Reduced-motion media query must transition .hi0-wallpaper__blur opacity over 180ms instead of filter',
   );
   assert.doesNotMatch(consoleCss, /(?:-webkit-)?backdrop-filter\s*:\s*[^;]*blur\s*\(/i);
+
+  const appTsx = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
+  assert.match(
+    appTsx,
+    /<WallpaperLayer\s+theme=\{theme\}\s+overviewActive=\{browserCanvasSummary\.overviewActive\}\s*\/>/,
+    'App must pass browserCanvasSummary.overviewActive to WallpaperLayer so the blurred layer mounts on demand',
+  );
 
   // 9. CSS matte compliance (zero backdrop-filter blur, zero hardcoded hex colors, overscroll containment)
   const browserCss = readFileSync(resolve(consoleRoot, 'src/components/hi0-browser.css'), 'utf8');
