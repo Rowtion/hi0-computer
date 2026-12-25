@@ -1764,6 +1764,7 @@ export function createManagedLiveWebSocketController(
               'Live Voice';
             const created = deps.host.createSession({ title: freshTitle });
             activeSessionId = created.id;
+            transport.setSessionId(activeSessionId);
             void bindBridgeToSession(clientBridge, activeSessionId);
             sendClientJson({
               type: 'session.switched',
@@ -2506,6 +2507,7 @@ export function createManagedLiveWebSocketController(
           title: cleanInstruction.slice(0, 48) || 'Live Voice',
         });
         activeSessionId = currentSession.id;
+        transport.setSessionId(activeSessionId);
         void bindBridgeToSession(clientBridge, activeSessionId);
         sendClientJson({
           type: 'session.switched',
@@ -2558,6 +2560,7 @@ export function createManagedLiveWebSocketController(
                 return;
               }
               activeSessionId = fresh.id;
+              transport.setSessionId(activeSessionId);
               void bindBridgeToSession(clientBridge, activeSessionId);
               sendClientJson({
                 type: 'session.switched',
@@ -3910,6 +3913,7 @@ export function createManagedLiveWebSocketController(
             resetSessionState();
           }
           activeSessionId = candidateId;
+          transport.setSessionId(activeSessionId);
           void bindBridgeToSession(clientBridge, activeSessionId);
           sendClientJson({
             type: 'session.switched',
