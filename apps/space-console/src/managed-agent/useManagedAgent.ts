@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useMemo, useSyncExternalStore } from 'react';
 import { t } from '../i18n';
 import {
   appendViewerTokenToUrl,
@@ -67,6 +67,115 @@ export interface ConnectedManagedProviderCard {
   lastLatencyMs?: number;
   lastTestedAt?: number;
   models: ManagedModelInfo[];
+}
+
+export interface ManagedAgentShellSnapshot {
+  loaded: boolean;
+  available: boolean;
+  configured: boolean;
+  config: ManagedProviderPublicConfig;
+  presets: readonly ManagedProviderPreset[];
+  discoveredModelsByProvider: Readonly<Record<string, readonly ManagedModelInfo[]>>;
+  latencyByProvider: Readonly<Record<string, number>>;
+  sessions: readonly ManagedSessionSummary[];
+  selectedSessionId: string | null;
+  stageSessionId: string | null;
+  stageDismissedUpdatedAt: number | null;
+  activeSession: ManagedSessionSummary | null;
+  sessionDetails: Readonly<Record<string, ManagedSessionDetail>>;
+  heartbeatsBySession: Readonly<Record<string, ManagedTurnHeartbeat>>;
+  queuedTasks: readonly ManagedQueuedTask[];
+  schedules: readonly ManagedTaskSchedule[];
+  queueBlockedByHumanLock: boolean;
+  sending: boolean;
+  lastError: string | null;
+  selectedSession: ManagedSessionDetail | ManagedSessionSummary | null;
+  stageSession: ManagedSessionDetail | ManagedSessionSummary | null;
+  stageHeartbeat: ManagedTurnHeartbeat | null;
+  stageVisible: boolean;
+}
+
+export interface ManagedAgentStreamingSnapshot {
+  streamingBySession: Readonly<Record<string, ManagedStreamingTurnState>>;
+  sidecarBySession: Readonly<Record<string, readonly ManagedSidecarStreamEntry[]>>;
+}
+
+export interface ManagedAgentActions {
+  sendPrompt: (
+    text: string,
+    mode?: ManagedInputMode,
+    opts?: {
+      sessionId?: string | null;
+      forceNewSession?: boolean;
+      images?: readonly ManagedPromptImageAttachment[];
+    },
+  ) => Promise<ManagedSessionDetail | null>;
+  steer: (text: string, sessionId?: string | null) => Promise<boolean>;
+  cancel: (sessionId?: string | null) => Promise<boolean>;
+  answerQuestion: (
+    requestId: string,
+    answers: Record<string, string | string[]>,
+    action?: 'answered' | 'declined',
+    sessionId?: string | null,
+  ) => Promise<HubMutationResult<Record<string, unknown>>>;
+  selectSession: (id: string | null, openOnStage?: boolean) => void;
+  createNewSession: (title?: string) => Promise<ManagedSessionSummary | null>;
+  renameSession: (id: string, title: string) => Promise<ManagedSessionSummary | null>;
+  updateSessionBudget: (
+    id: string,
+    budget: ManagedSessionBudget | null,
+  ) => Promise<ManagedSessionSummary | null>;
+  deleteSession: (id: string) => Promise<boolean>;
+  refreshStatus: () => Promise<void>;
+  refreshQueue: () => Promise<void>;
+  enqueueTask: (input: {
+    title?: string;
+    prompt: string;
+    priority?: ManagedTaskPriority;
+    sessionId?: string | null;
+    scheduledFor?: number | null;
+    status?: 'queued' | 'paused';
+  }) => Promise<ManagedQueuedTask | null>;
+  updateQueuedTask: (
+    taskId: string,
+    patch: {
+      title?: string;
+      prompt?: string;
+      priority?: ManagedTaskPriority;
+      status?: 'queued' | 'paused' | 'cancelled';
+      scheduledFor?: number | null;
+    },
+  ) => Promise<ManagedQueuedTask | null>;
+  deleteQueuedTask: (taskId: string) => Promise<boolean>;
+  createSchedule: (input: {
+    title?: string;
+    prompt: string;
+    priority?: ManagedTaskPriority;
+    scheduleType: ManagedTaskScheduleType;
+    scheduledFor?: number | null;
+    cronExpression?: string | null;
+    timezone?: string;
+    misfirePolicy?: ManagedScheduleMisfirePolicy;
+    status?: 'active' | 'paused';
+  }) => Promise<ManagedTaskSchedule | null>;
+  updateSchedule: (
+    scheduleId: string,
+    patch: {
+      title?: string;
+      prompt?: string;
+      priority?: ManagedTaskPriority;
+      scheduleType?: ManagedTaskScheduleType;
+      scheduledFor?: number | null;
+      cronExpression?: string | null;
+      timezone?: string;
+      misfirePolicy?: ManagedScheduleMisfirePolicy;
+      status?: 'active' | 'paused' | 'cancelled';
+    },
+  ) => Promise<ManagedTaskSchedule | null>;
+  deleteSchedule: (scheduleId: string) => Promise<boolean>;
+  dismissSidecar: (queryId?: string, sessionId?: string | null) => void;
+  dismissStageCapsule: () => void;
+  reopenStageSession: (sessionId?: string | null) => void;
 }
 
 export interface ManagedAgentSnapshot {
@@ -642,13 +751,17 @@ export function applyManagedEventToSnapshot(
           ...streamingBySession,
           [sid]: { ...cur, text: nextText },
         };
-        patchSummary(
-          {
-            status: baseSummary.status === 'waiting_question' ? 'waiting_question' : 'running',
-            lastMessagePreview: nextText.slice(-160),
-          },
-          { skipDetailClone: true },
-        );
+        if (
+          !existingSummary ||
+          (existingSummary.status !== 'running' && existingSummary.status !== 'waiting_question')
+        ) {
+          patchSummary(
+            {
+              status: 'running',
+            },
+            { skipDetailClone: true },
+          );
+        }
       }
       break;
     }
@@ -1069,8 +1182,99 @@ export function applyManagedEventToSnapshot(
 // Shared External Store (Single SSE Stream + Instant Cross-Component Sync)
 // ============================================================================
 
+function buildShellSnapshot(snap: ManagedAgentSnapshot): ManagedAgentShellSnapshot {
+  const selectedSession =
+    (snap.selectedSessionId
+      ? snap.sessionDetails[snap.selectedSessionId] ??
+        snap.sessions.find((s) => s.id === snap.selectedSessionId)
+      : null) ?? null;
+
+  const stageSession =
+    (snap.stageSessionId
+      ? snap.sessionDetails[snap.stageSessionId] ??
+        snap.sessions.find((s) => s.id === snap.stageSessionId)
+      : null) ?? null;
+
+  const stageHeartbeat = snap.stageSessionId
+    ? snap.heartbeatsBySession[snap.stageSessionId] ?? null
+    : null;
+
+  const stageVisible = Boolean(
+    stageSession &&
+      (stageSession.status === 'running' ||
+        stageSession.status === 'waiting_question' ||
+        stageSession.status === 'waiting_human' ||
+        snap.stageDismissedUpdatedAt === null ||
+        stageSession.updatedAt > snap.stageDismissedUpdatedAt),
+  );
+
+  return {
+    loaded: snap.loaded,
+    available: snap.available,
+    configured: snap.configured,
+    config: snap.config,
+    presets: snap.presets,
+    discoveredModelsByProvider: snap.discoveredModelsByProvider,
+    latencyByProvider: snap.latencyByProvider,
+    sessions: snap.sessions,
+    selectedSessionId: snap.selectedSessionId,
+    stageSessionId: snap.stageSessionId,
+    stageDismissedUpdatedAt: snap.stageDismissedUpdatedAt,
+    activeSession: snap.activeSession,
+    sessionDetails: snap.sessionDetails,
+    heartbeatsBySession: snap.heartbeatsBySession,
+    queuedTasks: snap.queuedTasks,
+    schedules: snap.schedules,
+    queueBlockedByHumanLock: snap.queueBlockedByHumanLock,
+    sending: snap.sending,
+    lastError: snap.lastError,
+    selectedSession,
+    stageSession,
+    stageHeartbeat,
+    stageVisible,
+  };
+}
+
+function buildStreamingSnapshot(snap: ManagedAgentSnapshot): ManagedAgentStreamingSnapshot {
+  return {
+    streamingBySession: snap.streamingBySession,
+    sidecarBySession: snap.sidecarBySession,
+  };
+}
+
+function hasShellSnapshotChanged(
+  prev: ManagedAgentSnapshot,
+  next: ManagedAgentSnapshot,
+): boolean {
+  return (
+    prev.loaded !== next.loaded ||
+    prev.available !== next.available ||
+    prev.configured !== next.configured ||
+    prev.config !== next.config ||
+    prev.presets !== next.presets ||
+    prev.discoveredModelsByProvider !== next.discoveredModelsByProvider ||
+    prev.latencyByProvider !== next.latencyByProvider ||
+    prev.sessions !== next.sessions ||
+    prev.selectedSessionId !== next.selectedSessionId ||
+    prev.stageSessionId !== next.stageSessionId ||
+    prev.stageDismissedUpdatedAt !== next.stageDismissedUpdatedAt ||
+    prev.activeSession !== next.activeSession ||
+    prev.sessionDetails !== next.sessionDetails ||
+    prev.heartbeatsBySession !== next.heartbeatsBySession ||
+    prev.queuedTasks !== next.queuedTasks ||
+    prev.schedules !== next.schedules ||
+    prev.queueBlockedByHumanLock !== next.queueBlockedByHumanLock ||
+    prev.sending !== next.sending ||
+    prev.lastError !== next.lastError
+  );
+}
+
 let snapshot: ManagedAgentSnapshot = INITIAL_SNAPSHOT;
+let shellSnapshot: ManagedAgentShellSnapshot = buildShellSnapshot(INITIAL_SNAPSHOT);
+let streamingSnapshot: ManagedAgentStreamingSnapshot = buildStreamingSnapshot(INITIAL_SNAPSHOT);
 const listeners = new Set<() => void>();
+const shellListeners = new Set<() => void>();
+const streamingListeners = new Set<() => void>();
 let activeLeases = 0;
 let sseAbortController: AbortController | null = null;
 let activeSseEventBatcher: ManagedSseEventBatcher | null = null;
@@ -1210,21 +1414,60 @@ function ensureRunningTurnPoll(sessionId: string, fetchImpl?: typeof fetch): voi
   scheduleNext(delayMs);
 }
 
-function emitChange(): void {
-  for (const listener of Array.from(listeners)) {
+function emitListeners(target: Set<() => void>): void {
+  for (const listener of Array.from(target)) {
     listener();
   }
 }
 
 function setSnapshot(updater: (prev: ManagedAgentSnapshot) => ManagedAgentSnapshot): void {
-  const next = updater(snapshot);
-  if (next === snapshot) return;
+  const prev = snapshot;
+  const next = updater(prev);
+  if (next === prev) return;
   snapshot = next;
-  emitChange();
+
+  const shellChanged = hasShellSnapshotChanged(prev, next);
+  const streamingChanged =
+    prev.streamingBySession !== next.streamingBySession ||
+    prev.sidecarBySession !== next.sidecarBySession;
+
+  if (shellChanged) {
+    shellSnapshot = buildShellSnapshot(next);
+  }
+  if (streamingChanged) {
+    streamingSnapshot = buildStreamingSnapshot(next);
+  }
+
+  emitListeners(listeners);
+  if (shellChanged) {
+    emitListeners(shellListeners);
+  }
+  if (streamingChanged) {
+    emitListeners(streamingListeners);
+  }
 }
 
 export function getManagedAgentSnapshot(): ManagedAgentSnapshot {
   return snapshot;
+}
+
+export function getManagedAgentShellSnapshot(): ManagedAgentShellSnapshot {
+  return shellSnapshot;
+}
+
+export function getManagedAgentStreamingSnapshot(): ManagedAgentStreamingSnapshot {
+  return streamingSnapshot;
+}
+
+export function applyManagedEventsToStoreForTest(events: readonly ManagedSessionEvent[]): void {
+  if (events.length === 0) return;
+  setSnapshot((prev) => {
+    let cur = prev;
+    for (const ev of events) {
+      cur = applyManagedEventToSnapshot(cur, ev);
+    }
+    return cur;
+  });
 }
 
 export function resetManagedAgentStoreForTest(): void {
@@ -1237,7 +1480,11 @@ export function resetManagedAgentStoreForTest(): void {
   seqGapSessionIds.clear();
   inflightSeqResyncIds.clear();
   snapshot = INITIAL_SNAPSHOT;
-  emitChange();
+  shellSnapshot = buildShellSnapshot(INITIAL_SNAPSHOT);
+  streamingSnapshot = buildStreamingSnapshot(INITIAL_SNAPSHOT);
+  emitListeners(listeners);
+  emitListeners(shellListeners);
+  emitListeners(streamingListeners);
 }
 
 function subscribe(listener: () => void): () => void {
@@ -1245,6 +1492,24 @@ function subscribe(listener: () => void): () => void {
   return () => {
     listeners.delete(listener);
   };
+}
+
+export function subscribeManagedAgentShell(listener: () => void): () => void {
+  shellListeners.add(listener);
+  return () => {
+    shellListeners.delete(listener);
+  };
+}
+
+export function subscribeManagedAgentStreaming(listener: () => void): () => void {
+  streamingListeners.add(listener);
+  return () => {
+    streamingListeners.delete(listener);
+  };
+}
+
+function noopSubscribe(): () => void {
+  return () => {};
 }
 
 export async function refreshManagedProviders(
@@ -2917,7 +3182,7 @@ export interface ManagedSseEventBatcher {
 }
 
 function isCoalesceableSseDelta(ev: ManagedSessionEvent): boolean {
-  return ev.type === 'text.delta' || ev.type === 'thought.delta';
+  return ev.type === 'text.delta' || ev.type === 'thought.delta' || ev.type === 'sidecar.delta';
 }
 
 export function createManagedSseEventBatcher(
@@ -3523,6 +3788,113 @@ export function acquireManagedAgentLeaseForTest(): () => void {
   return acquireLease();
 }
 
+export const MANAGED_AGENT_ACTIONS: ManagedAgentActions = Object.freeze<ManagedAgentActions>({
+  sendPrompt: (text, mode = 'auto', opts) => sendManagedPrompt(text, mode, opts),
+  steer: (text, sessionId) => steerManagedSession(text, { sessionId }),
+  cancel: (sessionId) => cancelManagedSession({ sessionId }),
+  answerQuestion: (requestId, answers, action = 'answered', sessionId) =>
+    answerManagedQuestionWithResult(requestId, answers, action, { sessionId }),
+  selectSession: (id, openOnStage = false) => selectManagedSession(id, { openOnStage }),
+  createNewSession: (title) => createManagedSession(title),
+  renameSession: (id, title) => renameManagedSession(id, title),
+  updateSessionBudget: (id, budget) => updateManagedSessionBudget(id, budget),
+  deleteSession: (id) => deleteManagedSession(id),
+  refreshStatus: () => refreshManagedStatus(),
+  refreshQueue: () => refreshManagedQueue(),
+  enqueueTask: (input) => enqueueManagedTask(input),
+  updateQueuedTask: (taskId, patch) => updateManagedQueuedTask(taskId, patch),
+  deleteQueuedTask: (taskId) => deleteManagedQueuedTask(taskId),
+  createSchedule: (input) => createManagedSchedule(input),
+  updateSchedule: (scheduleId, patch) => updateManagedSchedule(scheduleId, patch),
+  deleteSchedule: (scheduleId) => deleteManagedSchedule(scheduleId),
+  dismissSidecar: (queryId, sessionId) => dismissManagedSidecar(queryId, sessionId),
+  dismissStageCapsule: dismissManagedStageCapsule,
+  reopenStageSession: reopenManagedStageSession,
+});
+
+export function useManagedAgentActions(): ManagedAgentActions {
+  return MANAGED_AGENT_ACTIONS;
+}
+
+/**
+ * Subscribe ONLY to low-frequency shell metadata (configured, loaded, config, sessions,
+ * stageSession, stageHeartbeat, sending, lastError, etc.). High-frequency `text.delta`,
+ * `thought.delta`, and `sidecar.delta` flushes do not notify shell subscribers.
+ */
+export function useManagedAgentShell(enabled = true): ManagedAgentShellSnapshot {
+  const snap = useSyncExternalStore(
+    subscribeManagedAgentShell,
+    getManagedAgentShellSnapshot,
+    getManagedAgentShellSnapshot,
+  );
+
+  useEffect(() => {
+    if (!enabled) return;
+    return acquireLease();
+  }, [enabled]);
+
+  return snap;
+}
+
+const EMPTY_STREAMING_TOOLS: readonly ManagedToolTrace[] = Object.freeze([]);
+
+export function useManagedSessionStreaming(
+  sessionId: string | null,
+): ManagedStreamingTurnState | null {
+  const getSnapshot = useCallback(
+    () => (sessionId ? streamingSnapshot.streamingBySession[sessionId] ?? null : null),
+    [sessionId],
+  );
+  return useSyncExternalStore(
+    sessionId ? subscribeManagedAgentStreaming : noopSubscribe,
+    getSnapshot,
+    getSnapshot,
+  );
+}
+
+export function useManagedSessionThought(sessionId: string | null): string | null {
+  const getSnapshot = useCallback(
+    () => (sessionId ? streamingSnapshot.streamingBySession[sessionId]?.thought ?? null : null),
+    [sessionId],
+  );
+  return useSyncExternalStore(
+    sessionId ? subscribeManagedAgentStreaming : noopSubscribe,
+    getSnapshot,
+    getSnapshot,
+  );
+}
+
+export function useManagedSessionTools(
+  sessionId: string | null,
+): readonly ManagedToolTrace[] {
+  const getSnapshot = useCallback(
+    () =>
+      sessionId
+        ? streamingSnapshot.streamingBySession[sessionId]?.tools ?? EMPTY_STREAMING_TOOLS
+        : EMPTY_STREAMING_TOOLS,
+    [sessionId],
+  );
+  return useSyncExternalStore(
+    sessionId ? subscribeManagedAgentStreaming : noopSubscribe,
+    getSnapshot,
+    getSnapshot,
+  );
+}
+
+export function useManagedSessionSidecar(
+  sessionId: string | null,
+): readonly ManagedSidecarStreamEntry[] | null {
+  const getSnapshot = useCallback(
+    () => (sessionId ? streamingSnapshot.sidecarBySession[sessionId] ?? null : null),
+    [sessionId],
+  );
+  return useSyncExternalStore(
+    sessionId ? subscribeManagedAgentStreaming : noopSubscribe,
+    getSnapshot,
+    getSnapshot,
+  );
+}
+
 export function useManagedAgent(enabled = true) {
   const snap = useSyncExternalStore(subscribe, getManagedAgentSnapshot, getManagedAgentSnapshot);
 
@@ -3531,191 +3903,49 @@ export function useManagedAgent(enabled = true) {
     return acquireLease();
   }, [enabled]);
 
-  const sendPrompt = useCallback(
-    (
-      text: string,
-      mode: ManagedInputMode = 'auto',
-      opts?: {
-        sessionId?: string | null;
-        forceNewSession?: boolean;
-        images?: readonly ManagedPromptImageAttachment[];
-      },
-    ) => sendManagedPrompt(text, mode, opts),
-    [],
-  );
+  return useMemo(() => {
+    const selectedSession =
+      (snap.selectedSessionId
+        ? snap.sessionDetails[snap.selectedSessionId] ??
+          snap.sessions.find((s) => s.id === snap.selectedSessionId)
+        : null) ?? null;
 
-  const steer = useCallback(
-    (text: string, sessionId?: string | null) => steerManagedSession(text, { sessionId }),
-    [],
-  );
+    const stageSession =
+      (snap.stageSessionId
+        ? snap.sessionDetails[snap.stageSessionId] ??
+          snap.sessions.find((s) => s.id === snap.stageSessionId)
+        : null) ?? null;
 
-  const cancel = useCallback(
-    (sessionId?: string | null) => cancelManagedSession({ sessionId }),
-    [],
-  );
+    const stageStreaming = snap.stageSessionId
+      ? snap.streamingBySession[snap.stageSessionId] ?? null
+      : null;
 
-  const answerQuestion = useCallback(
-    (
-      requestId: string,
-      answers: Record<string, string | string[]>,
-      action: 'answered' | 'declined' = 'answered',
-      sessionId?: string | null,
-    ) => answerManagedQuestionWithResult(requestId, answers, action, { sessionId }),
-    [],
-  );
+    const stageHeartbeat = snap.stageSessionId
+      ? snap.heartbeatsBySession[snap.stageSessionId] ?? null
+      : null;
 
-  const selectSession = useCallback(
-    (id: string | null, openOnStage = false) => selectManagedSession(id, { openOnStage }),
-    [],
-  );
+    const stageSidecar = snap.stageSessionId
+      ? snap.sidecarBySession[snap.stageSessionId] ?? null
+      : null;
 
-  const createNewSession = useCallback((title?: string) => createManagedSession(title), []);
+    const stageVisible = Boolean(
+      stageSession &&
+        (stageSession.status === 'running' ||
+          stageSession.status === 'waiting_question' ||
+          stageSession.status === 'waiting_human' ||
+          snap.stageDismissedUpdatedAt === null ||
+          stageSession.updatedAt > snap.stageDismissedUpdatedAt),
+    );
 
-  const renameSession = useCallback(
-    (id: string, title: string) => renameManagedSession(id, title),
-    [],
-  );
-
-  const updateSessionBudget = useCallback(
-    (id: string, budget: ManagedSessionBudget | null) => updateManagedSessionBudget(id, budget),
-    [],
-  );
-
-  const deleteSession = useCallback((id: string) => deleteManagedSession(id), []);
-
-  const refreshStatus = useCallback(() => refreshManagedStatus(), []);
-
-  const refreshQueue = useCallback(() => refreshManagedQueue(), []);
-
-  const enqueueTask = useCallback(
-    (input: {
-      title?: string;
-      prompt: string;
-      priority?: ManagedTaskPriority;
-      sessionId?: string | null;
-      scheduledFor?: number | null;
-      status?: 'queued' | 'paused';
-    }) => enqueueManagedTask(input),
-    [],
-  );
-
-  const updateQueuedTask = useCallback(
-    (
-      taskId: string,
-      patch: {
-        title?: string;
-        prompt?: string;
-        priority?: ManagedTaskPriority;
-        status?: 'queued' | 'paused' | 'cancelled';
-        scheduledFor?: number | null;
-      },
-    ) => updateManagedQueuedTask(taskId, patch),
-    [],
-  );
-
-  const deleteQueuedTask = useCallback((taskId: string) => deleteManagedQueuedTask(taskId), []);
-
-  const createSchedule = useCallback(
-    (input: {
-      title?: string;
-      prompt: string;
-      priority?: ManagedTaskPriority;
-      scheduleType: ManagedTaskScheduleType;
-      scheduledFor?: number | null;
-      cronExpression?: string | null;
-      timezone?: string;
-      misfirePolicy?: ManagedScheduleMisfirePolicy;
-      status?: 'active' | 'paused';
-    }) => createManagedSchedule(input),
-    [],
-  );
-
-  const updateSchedule = useCallback(
-    (
-      scheduleId: string,
-      patch: {
-        title?: string;
-        prompt?: string;
-        priority?: ManagedTaskPriority;
-        scheduleType?: ManagedTaskScheduleType;
-        scheduledFor?: number | null;
-        cronExpression?: string | null;
-        timezone?: string;
-        misfirePolicy?: ManagedScheduleMisfirePolicy;
-        status?: 'active' | 'paused' | 'cancelled';
-      },
-    ) => updateManagedSchedule(scheduleId, patch),
-    [],
-  );
-
-  const deleteSchedule = useCallback((scheduleId: string) => deleteManagedSchedule(scheduleId), []);
-
-  const dismissSidecar = useCallback(
-    (queryId?: string, sessionId?: string | null) =>
-      dismissManagedSidecar(queryId, sessionId),
-    [],
-  );
-
-  const selectedSession =
-    (snap.selectedSessionId
-      ? snap.sessionDetails[snap.selectedSessionId] ??
-        snap.sessions.find((s) => s.id === snap.selectedSessionId)
-      : null) ?? null;
-
-  const stageSession =
-    (snap.stageSessionId
-      ? snap.sessionDetails[snap.stageSessionId] ??
-        snap.sessions.find((s) => s.id === snap.stageSessionId)
-      : null) ?? null;
-
-  const stageStreaming = snap.stageSessionId
-    ? snap.streamingBySession[snap.stageSessionId] ?? null
-    : null;
-
-  const stageHeartbeat = snap.stageSessionId
-    ? snap.heartbeatsBySession[snap.stageSessionId] ?? null
-    : null;
-
-  const stageSidecar = snap.stageSessionId
-    ? snap.sidecarBySession[snap.stageSessionId] ?? null
-    : null;
-
-  const stageVisible = Boolean(
-    stageSession &&
-      (stageSession.status === 'running' ||
-        stageSession.status === 'waiting_question' ||
-        stageSession.status === 'waiting_human' ||
-        snap.stageDismissedUpdatedAt === null ||
-        stageSession.updatedAt > snap.stageDismissedUpdatedAt),
-  );
-
-  return {
-    ...snap,
-    selectedSession,
-    stageSession,
-    stageStreaming,
-    stageHeartbeat,
-    stageSidecar,
-    stageVisible,
-    sendPrompt,
-    steer,
-    cancel,
-    answerQuestion,
-    selectSession,
-    createNewSession,
-    renameSession,
-    updateSessionBudget,
-    deleteSession,
-    refreshStatus,
-    refreshQueue,
-    enqueueTask,
-    updateQueuedTask,
-    deleteQueuedTask,
-    createSchedule,
-    updateSchedule,
-    deleteSchedule,
-    dismissSidecar,
-    dismissStageCapsule: dismissManagedStageCapsule,
-    reopenStageSession: reopenManagedStageSession,
-  };
+    return {
+      ...snap,
+      selectedSession,
+      stageSession,
+      stageStreaming,
+      stageHeartbeat,
+      stageSidecar,
+      stageVisible,
+      ...MANAGED_AGENT_ACTIONS,
+    };
+  }, [snap]);
 }
