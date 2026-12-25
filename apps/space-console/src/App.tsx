@@ -74,6 +74,7 @@ import { extOfName, normalizeWorkspaceRel } from './native-apps/activity-helpers
 import { formatActivitySummary, type LocalizableActivitySummary } from './lib/activity-summary';
 import { ESCAPE_LAYER_PRIORITY, hasHigherEscapeLayer, useEscapeLayer } from './lib/escape-stack';
 import { isWindowsDesktopShell } from './lib/host-platform';
+import type { HubMutationResult } from './lib/hub-mutation';
 import { useDocumentTitle } from './lib/use-document-title';
 import type { SpaceUploadBatchResult } from './lib/space-upload';
 import {
@@ -90,6 +91,7 @@ import {
 import {
   AgentActivityDrawer,
   DesktopToastLayer,
+  countNeedsYouDecisions,
   shouldShowFullscreenExitZone,
   type DesktopToastOffset,
 } from './agent-island';
@@ -180,6 +182,13 @@ import {
   useActivitySummaryMeta,
   useLiveHierarchies,
 } from './stores/activity-store';
+import {
+  allowBlockedDomain,
+  decideApprovalWithResult,
+  dismissBlockedDomain,
+  useApprovalsPollingLifecycle,
+  useApprovalsStore,
+} from './stores/approvals-store';
 import {
   getHubStatusSnapshot,
   isWaylandSystemWaking,
@@ -492,6 +501,14 @@ export function App() {
   const apps = hubStatus.apps;
   const needsOnboardingReset = hubStatus.needsOnboardingReset;
   const recentLaunchIssues = hubStatus.recentLaunchIssues;
+  const egressMode = hubStatus.egressMode;
+
+  useApprovalsPollingLifecycle({
+    enabled: !embedMode,
+    pollEgress: !embedMode && egressMode !== 'all',
+    pollApprovals: !embedMode,
+  });
+  const approvalsState = useApprovalsStore();
 
   const [hubOffline, setHubOffline] = useState(false);
   const [retryingOffline, setRetryingOffline] = useState(false);
@@ -3271,6 +3288,34 @@ export function App() {
     return null;
   }, [managedAgent.stageSession?.messages]);
 
+  const handleDrawerOpenNetworkSettings = useCallback(() => {
+    openSettingsAt('network');
+  }, [openSettingsAt]);
+
+  const handleAllowBlockedDomain = useCallback(
+    async (domain: string) => {
+      const ok = await allowBlockedDomain(domain, locale);
+      if (!ok) {
+        notifyWarning(t('feedback.allowDomainFailed'), domain);
+      }
+    },
+    [locale, notifyWarning, t],
+  );
+
+  const handleDismissBlockedDomain = useCallback((domain: string) => {
+    dismissBlockedDomain(domain);
+  }, []);
+
+  const handleDecideApproval = useCallback(
+    async (
+      id: string,
+      decision: 'approve' | 'deny',
+    ): Promise<HubMutationResult<Record<string, unknown>>> => {
+      return decideApprovalWithResult(id, decision, t('drawer.needsYou.approvalError'));
+    },
+    [t],
+  );
+
   const spatialTaskWindowData = useMemo<SpatialTaskWindowData | null>(() => {
     if (embedMode || setupModalOpen || !taskWindowState || !taskWindowState.visible) {
       return null;
@@ -3298,7 +3343,15 @@ export function App() {
           managedPendingQuestion?.sessionId,
         ),
       takeoverReason,
+      pendingApprovals: approvalsState.pendingApprovals,
+      decidingApprovalId: approvalsState.decidingApprovalId,
+      onDecideApproval: handleDecideApproval,
       blockedNotice,
+      blockedEgressDomain: approvalsState.activeBlockedDomain,
+      allowingDomain: approvalsState.allowingDomain,
+      onAllowDomain: (domain) => void handleAllowBlockedDomain(domain),
+      onDismissDomain: handleDismissBlockedDomain,
+      onOpenNetworkSettings: handleDrawerOpenNetworkSettings,
       onDismissBlocked: () => setBlockedNotice(null),
       onHandback: handleHandback,
       onUnlockHuman: handleUnlockHuman,
@@ -3314,10 +3367,18 @@ export function App() {
     };
   }, [
     activityEntries,
+    approvalsState.activeBlockedDomain,
+    approvalsState.allowingDomain,
+    approvalsState.decidingApprovalId,
+    approvalsState.pendingApprovals,
     blockedNotice,
     controlLocked,
     controlState,
     embedMode,
+    handleAllowBlockedDomain,
+    handleDecideApproval,
+    handleDismissBlockedDomain,
+    handleDrawerOpenNetworkSettings,
     handleHandback,
     handleOpenWorkspaceOutput,
     handleUnlockHuman,
@@ -3332,10 +3393,13 @@ export function App() {
     takeoverReason,
     taskWindowState,
   ]);
-  const fallbackNeedsYouCount =
-    (managedPendingQuestion ? 1 : 0) +
-    (controlState === 'AWAITING_HUMAN' ? 1 : 0) +
-    (blockedNotice && controlState === 'HUMAN_TAKEOVER' ? 1 : 0);
+  const fallbackNeedsYouCount = countNeedsYouDecisions({
+    pendingQuestion: managedPendingQuestion,
+    awaitingHuman: controlState === 'AWAITING_HUMAN',
+    blockedNotice: controlState === 'HUMAN_TAKEOVER' ? blockedNotice : null,
+    blockedEgressDomain: approvalsState.activeBlockedDomain,
+    pendingApprovals: approvalsState.pendingApprovals,
+  });
   const stageNeedsYouCount = islandNeedsYouCount ?? fallbackNeedsYouCount;
 
   const [, setMcpPresenceExpiryTick] = useState(0);
@@ -3576,10 +3640,6 @@ export function App() {
   const handleDrawerAgentChanged = useCallback(() => {
     void refreshMcpClients();
   }, []);
-
-  const handleDrawerOpenNetworkSettings = useCallback(() => {
-    openSettingsAt('network');
-  }, [openSettingsAt]);
 
   const handleDrawerDismissBlocked = useCallback(() => {
     setBlockedNotice(null);
@@ -3984,7 +4044,14 @@ export function App() {
             }
             onNeedsYouCountChange={setIslandNeedsYouCount}
             takeoverReason={takeoverReason}
+            pendingApprovals={approvalsState.pendingApprovals}
+            decidingApprovalId={approvalsState.decidingApprovalId}
+            onDecideApproval={handleDecideApproval}
             blockedNotice={blockedNotice}
+            blockedEgressDomain={approvalsState.activeBlockedDomain}
+            allowingDomain={approvalsState.allowingDomain}
+            onQuickAllowDomain={handleAllowBlockedDomain}
+            onDismissDomain={handleDismissBlockedDomain}
             onOpenNetworkSettings={handleDrawerOpenNetworkSettings}
             onDismissBlocked={handleDrawerDismissBlocked}
             onHandback={handleHandback}
@@ -4721,6 +4788,10 @@ export function App() {
             onAgentChanged={() => {
               void refreshMcpClients();
               void managedAgent.refreshStatus();
+            }}
+            onOpenMcpConnect={() => {
+              setSettingsOpen(false);
+              openDynamicIslandConnect();
             }}
             onOpenOnboarding={openOnboardingSetup}
             onReplayVoiceBootstrap={handleReplayVoiceBootstrap}

@@ -1,10 +1,19 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronUp, Hand, ShieldAlert, Wrench, X } from 'lucide-react';
+import { TechnicalDetailsDisclosure } from '../components/TechnicalDetailsDisclosure';
 import { useI18n } from '../i18n';
 import { formatActivitySummary } from '../lib/activity-summary';
+import { normalizeMutationOutcome } from '../lib/hub-mutation';
+import {
+  buildApprovalTechnicalDetails,
+  formatApprovalPreview,
+  formatApprovalPreviewLines,
+  formatConnectorActionTitle,
+  formatConnectorName,
+} from '../lib/human-copy';
 import type { ManagedQuestionItem, ManagedQuestionRequest } from '../managed-agent/types';
 import type { BlockedAgentNotice } from '../types/activity';
-import { Badge, Button, Input, useLiveAnnouncer } from '../ui';
+import { Alert, Badge, Button, Input, useLiveAnnouncer } from '../ui';
 import { RollingNumber } from './MotionPrimitives';
 
 export interface NeedsYouApprovalItem {
@@ -57,21 +66,6 @@ export function isTrustedPhysicalEvent(ev: {
 
 function questionNeedsFreeform(item: ManagedQuestionItem): boolean {
   return Boolean(item.allowFreeForm) || !item.options || item.options.length === 0;
-}
-
-function formatApprovalPreview(item: NeedsYouApprovalItem): string {
-  if (item.summary && item.summary.trim()) return item.summary.trim();
-  if (item.description && item.description.trim()) return item.description.trim();
-  if (item.argsPreview && item.argsPreview.trim()) return item.argsPreview.trim();
-  if (item.args && typeof item.args === 'object') {
-    try {
-      const raw = JSON.stringify(item.args);
-      return raw.length > 120 ? `${raw.slice(0, 117)}…` : raw;
-    } catch {
-      return '';
-    }
-  }
-  return '';
 }
 
 export interface NeedsYouTrayProps {
@@ -127,6 +121,13 @@ export function NeedsYouTray({
   const [selectedByQ, setSelectedByQ] = useState<Record<string, string[]>>({});
   const [freeformByQ, setFreeformByQ] = useState<Record<string, string>>({});
   const [submittingQuestion, setSubmittingQuestion] = useState(false);
+  const [questionError, setQuestionError] = useState<string | null>(null);
+  const [localDecidingApprovalId, setLocalDecidingApprovalId] = useState<string | null>(null);
+  const [approvalErrors, setApprovalErrors] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    setQuestionError(null);
+  }, [pendingQuestion?.requestId]);
 
   const announcedQuestionIdRef = useRef<string | null>(null);
   const announcedApprovalIdsRef = useRef<Set<string>>(new Set());
@@ -163,19 +164,19 @@ export function NeedsYouTray({
     for (const item of pendingApprovals) {
       if (announcedApprovalIdsRef.current.has(item.id)) continue;
       announcedApprovalIdsRef.current.add(item.id);
-      const toolLabel = item.toolName || item.tool || 'connector_call';
-      const connectorLabel = (item.connector || 'connector').toUpperCase();
-      const preview = formatApprovalPreview(item);
+      const actionTitle = formatConnectorActionTitle(item, locale);
+      const connectorLabel = formatConnectorName(item.connector, locale);
+      const preview = formatApprovalPreview(item, locale);
       const summary = preview
-        ? `${connectorLabel} ${toolLabel}: ${preview}`
-        : `${connectorLabel} ${toolLabel}`;
+        ? `${connectorLabel} ${actionTitle}: ${preview}`
+        : `${connectorLabel} ${actionTitle}`;
       announce(`${t('drawer.needsYou.title')}: ${summary}`, {
         politeness: 'assertive',
         dedupeKey: `needs-you:approval:${item.id}`,
         throttleMs: 2000,
       });
     }
-  }, [announce, pendingApprovals, t]);
+  }, [announce, locale, pendingApprovals, t]);
 
   useEffect(() => {
     if (awaitingHuman && !prevAwaitingHumanRef.current) {
@@ -275,18 +276,60 @@ export function NeedsYouTray({
     }
     if (action === 'answered' && !canSubmitQuestion) return;
     setSubmittingQuestion(true);
+    setQuestionError(null);
+    const fallbackError = t('managed.question.submitError');
     try {
-      await Promise.resolve(
+      const result = await Promise.resolve(
         onAnswerQuestion(
           pendingQuestion.requestId,
           action === 'answered' ? resolvedAnswers : {},
           action,
         ),
       );
+      const outcome = normalizeMutationOutcome(result, fallbackError);
+      if (!outcome.ok) {
+        setQuestionError(outcome.error);
+        return;
+      }
       setSelectedByQ({});
       setFreeformByQ({});
+    } catch (err) {
+      const msg = err instanceof Error && err.message.trim().length > 0 ? err.message.trim() : '';
+      setQuestionError(msg || fallbackError);
     } finally {
       setSubmittingQuestion(false);
+    }
+  };
+
+  const effectiveDecidingApprovalId = decidingApprovalId ?? localDecidingApprovalId;
+
+  const decideApprovalTrusted = async (
+    ev: React.MouseEvent,
+    id: string,
+    decision: 'approve' | 'deny',
+  ) => {
+    if (!isTrustedPhysicalEvent(ev) || !onDecideApproval || effectiveDecidingApprovalId) {
+      return;
+    }
+    setLocalDecidingApprovalId(id);
+    setApprovalErrors((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+    const fallbackError = t('drawer.needsYou.approvalError');
+    try {
+      const result = await Promise.resolve(onDecideApproval(id, decision));
+      const outcome = normalizeMutationOutcome(result, fallbackError);
+      if (!outcome.ok) {
+        setApprovalErrors((prev) => ({ ...prev, [id]: outcome.error }));
+      }
+    } catch (err) {
+      const msg = err instanceof Error && err.message.trim().length > 0 ? err.message.trim() : '';
+      setApprovalErrors((prev) => ({ ...prev, [id]: msg || fallbackError }));
+    } finally {
+      setLocalDecidingApprovalId(null);
     }
   };
 
@@ -394,6 +437,14 @@ export function NeedsYouTray({
                 );
               })}
             </div>
+
+            {questionError ? (
+              <Alert
+                tone="danger"
+                title={questionError}
+                onDismiss={() => setQuestionError(null)}
+              />
+            ) : null}
 
             <div className="hi0-di-decision-card__actions">
               <Button
@@ -556,11 +607,12 @@ export function NeedsYouTray({
 
         {/* 5. SHA-256 Argument-Hash Connector Action Approvals */}
         {pendingApprovals.map((item) => {
-          const toolLabel = item.toolName || item.tool || 'connector_call';
-          const connectorLabel = (item.connector || 'connector').toUpperCase();
-          const preview = formatApprovalPreview(item);
-          const hashTag = (item.argHash || item.argumentHash || '').slice(0, 8);
-          const busy = decidingApprovalId === item.id;
+          const actionTitle = formatConnectorActionTitle(item, locale);
+          const connectorLabel = formatConnectorName(item.connector, locale);
+          const previewLines = formatApprovalPreviewLines(item, locale);
+          const technicalDetails = buildApprovalTechnicalDetails(item, locale);
+          const busy = effectiveDecidingApprovalId === item.id;
+          const cardError = approvalErrors[item.id];
           return (
             <section
               key={item.id}
@@ -574,22 +626,38 @@ export function NeedsYouTray({
                 <Badge size="sm" tone="warning">
                   {connectorLabel}
                 </Badge>
-                <strong className="hi0-di-decision-card__tool">{toolLabel}</strong>
-                {hashTag ? (
-                  <span className="hi0-di-decision-card__hash">#{hashTag}</span>
-                ) : null}
+                <strong className="hi0-di-decision-card__tool">{actionTitle}</strong>
               </div>
-              {preview ? <p className="hi0-di-decision-card__preview">{preview}</p> : null}
+              {previewLines.length > 0 ? (
+                <div className="hi0-di-decision-card__preview-lines">
+                  {previewLines.map((line, idx) => (
+                    <p key={`${item.id}-line-${idx}`} className="hi0-di-decision-card__preview">
+                      {line}
+                    </p>
+                  ))}
+                </div>
+              ) : null}
+              <TechnicalDetailsDisclosure compact details={technicalDetails} />
+              {cardError ? (
+                <Alert
+                  tone="danger"
+                  title={cardError}
+                  onDismiss={() =>
+                    setApprovalErrors((prev) => {
+                      const next = { ...prev };
+                      delete next[item.id];
+                      return next;
+                    })
+                  }
+                />
+              ) : null}
               <div className="hi0-di-decision-card__actions">
                 <Button
                   size="sm"
                   variant="ghost"
                   disabled={busy}
                   data-action="deny-connector"
-                  onClick={(ev) => {
-                    if (!isTrustedPhysicalEvent(ev)) return;
-                    void onDecideApproval?.(item.id, 'deny');
-                  }}
+                  onClick={(ev) => void decideApprovalTrusted(ev, item.id, 'deny')}
                 >
                   <span>{t('security.approval.deny')}</span>
                 </Button>
@@ -598,10 +666,7 @@ export function NeedsYouTray({
                   variant="primary"
                   loading={busy}
                   data-action="approve-connector"
-                  onClick={(ev) => {
-                    if (!isTrustedPhysicalEvent(ev)) return;
-                    void onDecideApproval?.(item.id, 'approve');
-                  }}
+                  onClick={(ev) => void decideApprovalTrusted(ev, item.id, 'approve')}
                 >
                   <Check size={12} aria-hidden="true" />
                   <span>{t('drawer.needsYou.approve')}</span>
