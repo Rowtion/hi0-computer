@@ -27,7 +27,7 @@ import {
   type HostPlatform,
   type VmRuntimeKind,
 } from './platform.js';
-import type { EngineDiagnostics } from './vm-driver.js';
+import type { EngineDiagnostics, RuntimeImageFormat } from './vm-driver.js';
 
 export type RuntimeBootstrapPhase =
   | 'idle'
@@ -53,13 +53,15 @@ export type RuntimeBootstrapErrorCode =
 export interface RuntimeImageManifest {
   image: string;
   arch?: string;
-  format?: 'oci' | 'wsl-rootfs';
+  format?: RuntimeImageFormat;
   version?: string;
   url: string;
   /** Optional relative local archive filename when loaded from a bundled offline directory. */
   file?: string;
   mirrors?: string[];
   sizeBytes?: number;
+  /** Uncompressed VHDX/image size in bytes (used for disk preflight on wsl-vhdx imports). */
+  uncompressedSizeBytes?: number;
   sha256?: string;
   compression?: 'none' | 'gzip';
   createdAt?: string;
@@ -88,7 +90,7 @@ export interface RuntimeBootstrapSnapshot {
   hostPlatform: HostPlatform;
   hostArch: string;
   runtimeEngine: VmRuntimeKind;
-  runtimeImageFormat: 'oci' | 'wsl-rootfs';
+  runtimeImageFormat: RuntimeImageFormat;
   guestArch: GuestArch;
   needsReboot: boolean;
   containerCliInstalled: boolean | null;
@@ -117,7 +119,7 @@ export interface RuntimeBootstrapSnapshot {
 export interface InstalledRuntimeImageState {
   image: string;
   arch: string;
-  format: 'oci' | 'wsl-rootfs';
+  format: RuntimeImageFormat;
   version: string | null;
   sha256: string | null;
   importedAt: string;
@@ -126,11 +128,12 @@ export interface InstalledRuntimeImageState {
 export interface StagedRuntimeUpdateState {
   image: string;
   arch: string;
-  format: 'oci' | 'wsl-rootfs';
+  format: RuntimeImageFormat;
   version: string | null;
   sha256: string;
   archiveFilename: string;
   sizeBytes: number | null;
+  uncompressedSizeBytes?: number | null;
   compression: 'none' | 'gzip';
   stagedAt: string;
 }
@@ -145,8 +148,10 @@ export interface RuntimeBootstrapDriver {
   readonly image: string;
   readonly runtime?: VmRuntimeKind;
   readonly guestArch?: GuestArch;
-  readonly imageFormat?: 'oci' | 'wsl-rootfs';
-  /** When true, `loadImageArchive` accepts `.tar.gz` directly without pre-extracting to `.tar`. */
+  readonly imageFormat?: RuntimeImageFormat;
+  /** Optional runtime check for whether direct VHDX in-place import is supported (false on legacy Win10 WSL kernels). */
+  supportsVhdxImport?(): boolean;
+  /** When true, `loadImageArchive` accepts `.tar.gz` and `.vhdx.gz` directly without pre-extracting in cacheDir. */
   readonly supportsGzipArchive?: boolean;
   /** When true, `loadImageArchive` already swaps to a fresh instance atomically so post-upgrade `reset()` is unnecessary. */
   readonly swapsInstanceOnImport?: boolean;
@@ -267,24 +272,38 @@ function readSidecarSha256(archivePath: string): string | undefined {
   }
 }
 
+function isValidRuntimeImageFormat(value: unknown): value is RuntimeImageFormat {
+  return value === 'oci' || value === 'wsl-rootfs' || value === 'wsl-vhdx';
+}
+
+function isWslImageFormat(format: RuntimeImageFormat): boolean {
+  return format === 'wsl-vhdx' || format === 'wsl-rootfs';
+}
+
+function getPreferredFormats(targetFormat: RuntimeImageFormat): RuntimeImageFormat[] {
+  if (targetFormat === 'wsl-vhdx') {
+    return ['wsl-vhdx', 'wsl-rootfs'];
+  }
+  return [targetFormat];
+}
+
 function isArchiveGzip(filePath: string, compression?: string): boolean {
   if (compression === 'gzip') return true;
   if (compression === 'none') return false;
-  return /\.(?:tar\.gz|tgz)$/i.test(filePath);
+  return /\.(?:tar\.gz|tgz|vhdx\.gz)(?:\.part)?$/i.test(filePath);
 }
 
 function selectManifestPlatformEntry(
   parsed: Partial<RuntimeImageManifest>,
   targetArch: GuestArch,
-  targetFormat: 'oci' | 'wsl-rootfs',
+  targetFormat: RuntimeImageFormat,
 ): Partial<RuntimeImageManifest> {
   if (parsed?.platforms && typeof parsed.platforms === 'object') {
-    const candidates = [
-      `linux/${targetArch}:${targetFormat}`,
-      `${targetArch}:${targetFormat}`,
-      `linux/${targetArch}`,
-      targetArch,
-    ];
+    const candidates: string[] = [];
+    for (const fmt of getPreferredFormats(targetFormat)) {
+      candidates.push(`linux/${targetArch}:${fmt}`, `${targetArch}:${fmt}`);
+    }
+    candidates.push(`linux/${targetArch}`, targetArch);
     for (const key of candidates) {
       const entry = parsed.platforms[key];
       if (entry && typeof entry === 'object') {
@@ -320,7 +339,7 @@ function defaultBundledImageSearchDirs(): string[] {
 export function discoverBundledRuntimeImage(opts: {
   image: string;
   arch: GuestArch;
-  format: 'oci' | 'wsl-rootfs';
+  format: RuntimeImageFormat;
   bundledImageDir?: string;
   bundledImagePath?: string;
   searchDefaultDirs?: boolean;
@@ -339,17 +358,29 @@ export function discoverBundledRuntimeImage(opts: {
         (typeof manifestHint?.sha256 === 'string' && manifestHint.sha256.trim()) ||
         readSidecarSha256(full);
       const fileName = basename(full);
+      const inferredFormat: RuntimeImageFormat =
+        manifestHint?.format ??
+        (/\.vhdx(?:\.gz)?$/i.test(fileName)
+          ? 'wsl-vhdx'
+          : opts.format === 'wsl-vhdx' && /-rootfs\.(?:tar(?:\.gz)?|tgz)$/i.test(fileName)
+            ? 'wsl-rootfs'
+            : opts.format);
+      const uncompressedSizeBytes =
+        typeof manifestHint?.uncompressedSizeBytes === 'number' && manifestHint.uncompressedSizeBytes > 0
+          ? manifestHint.uncompressedSizeBytes
+          : undefined;
       return {
         archivePath: full,
         isGzip,
         manifest: {
           image: manifestHint?.image || opts.image,
           arch: manifestHint?.arch || opts.arch,
-          format: manifestHint?.format ?? opts.format,
+          format: inferredFormat,
           version: manifestHint?.version,
           url: `bundled://${fileName}`,
           file: fileName,
           sizeBytes: st.size,
+          ...(uncompressedSizeBytes ? { uncompressedSizeBytes } : {}),
           ...(sha256 ? { sha256 } : {}),
           compression: isGzip ? 'gzip' : 'none',
           createdAt: manifestHint?.createdAt,
@@ -424,7 +455,15 @@ export function discoverBundledRuntimeImage(opts: {
     // 2. Fallback to conventional bundled filenames
     const names: string[] = [];
     for (const stem of stems) {
-      if (opts.format === 'wsl-rootfs') {
+      if (opts.format === 'wsl-vhdx') {
+        names.push(
+          `${stem}-${opts.arch}.vhdx.gz`,
+          `${stem}-${opts.arch}.vhdx`,
+          `${stem}-${opts.arch}-rootfs.tar.gz`,
+          `${stem}-${opts.arch}-rootfs.tgz`,
+          `${stem}-${opts.arch}-rootfs.tar`,
+        );
+      } else if (opts.format === 'wsl-rootfs') {
         names.push(
           `${stem}-${opts.arch}-rootfs.tar.gz`,
           `${stem}-${opts.arch}-rootfs.tgz`,
@@ -471,6 +510,8 @@ function formatErrorMessage(err: unknown): string {
 
 export function computeRuntimeDiskPreflightBytes(params: {
   sizeBytes: number;
+  uncompressedSizeBytes?: number;
+  format?: RuntimeImageFormat;
   isGzip: boolean;
   supportsGzipArchive: boolean;
   upgradingExistingImage: boolean;
@@ -479,6 +520,8 @@ export function computeRuntimeDiskPreflightBytes(params: {
 }): number {
   const {
     sizeBytes,
+    uncompressedSizeBytes,
+    format,
     isGzip,
     supportsGzipArchive,
     upgradingExistingImage,
@@ -487,6 +530,19 @@ export function computeRuntimeDiskPreflightBytes(params: {
   } = params;
   const remainingDownloadBytes = Math.max(0, sizeBytes - existingPartBytes);
   const isSideBySideWslUpgrade = upgradingExistingImage && runtimeEngine === 'wsl2';
+
+  if (format === 'wsl-vhdx' || (typeof uncompressedSizeBytes === 'number' && uncompressedSizeBytes > 0)) {
+    // Verified `.vhdx.gz` is stream-decompressed directly into `<staged>/ext4.vhdx` and registered in place.
+    // Side-by-side upgrades keep the existing active VHDX on disk while writing the new staged VHDX.
+    const rawVhdxBytes =
+      typeof uncompressedSizeBytes === 'number' && uncompressedSizeBytes > 0
+        ? uncompressedSizeBytes
+        : isGzip
+          ? Math.round(sizeBytes * 2.5)
+          : sizeBytes;
+    const vhdxHeadroomMultiplier = isSideBySideWslUpgrade ? 1.3 : 1.15;
+    return remainingDownloadBytes + Math.round(rawVhdxBytes * vhdxHeadroomMultiplier);
+  }
 
   if (isGzip && supportsGzipArchive) {
     // Direct `.tar.gz` import avoids writing an uncompressed `.tar` file to disk.
@@ -525,30 +581,38 @@ export function compareRuntimeVersions(a: string, b: string): number {
 export function isRuntimeImageOutdated(
   installed: InstalledRuntimeImageState | null,
   remote: RuntimeImageManifest,
-  expected: { image: string; arch: string; format: 'oci' | 'wsl-rootfs' },
+  expected: { image: string; arch: string; format: RuntimeImageFormat },
   minVersionWithoutMarker: string = MIN_RECOMMENDED_RUNTIME_VERSION,
 ): boolean {
   const remoteVer = remote.version?.trim() || '';
   const remoteSha = remote.sha256?.trim().toLowerCase() || '';
+  const effectiveRemoteFormat = remote.format ?? expected.format;
 
   if (
     installed &&
     installed.image === expected.image &&
     installed.arch === expected.arch &&
-    installed.format === expected.format
+    (installed.format === effectiveRemoteFormat ||
+      (isWslImageFormat(installed.format) && isWslImageFormat(effectiveRemoteFormat)))
   ) {
     const installedVer = installed.version?.trim() || '';
     const installedSha = installed.sha256?.trim().toLowerCase() || '';
     if (remoteVer && installedVer && compareRuntimeVersions(remoteVer, installedVer) < 0) {
       return false;
     }
-    if (remoteSha && installedSha) {
+    if (installed.format === effectiveRemoteFormat && remoteSha && installedSha) {
       return remoteSha !== installedSha;
     }
     if (remoteVer && installedVer) {
       return compareRuntimeVersions(remoteVer, installedVer) > 0;
     }
-    if (remoteSha && !installedSha && remoteVer && compareRuntimeVersions(remoteVer, minVersionWithoutMarker) >= 0) {
+    if (
+      installed.format === effectiveRemoteFormat &&
+      remoteSha &&
+      !installedSha &&
+      remoteVer &&
+      compareRuntimeVersions(remoteVer, minVersionWithoutMarker) >= 0
+    ) {
       return true;
     }
     return false;
@@ -684,8 +748,8 @@ export class RuntimeBootstrapManager {
         : hostPlatform === 'darwin'
           ? 'apple-container'
           : 'docker');
-    const runtimeImageFormat: 'oci' | 'wsl-rootfs' =
-      this.driver.imageFormat ?? (runtimeEngine === 'wsl2' ? 'wsl-rootfs' : 'oci');
+    const runtimeImageFormat: RuntimeImageFormat =
+      this.driver.imageFormat ?? (runtimeEngine === 'wsl2' ? 'wsl-vhdx' : 'oci');
     const guestArch: GuestArch = this.driver.guestArch ?? getDefaultGuestArch();
     const persistedImageState = this.readInstalledImageState();
     const persistedStagedUpdate = this.readMatchingStagedUpdateState(
@@ -783,7 +847,7 @@ export class RuntimeBootstrapManager {
       if (
         typeof parsed.image !== 'string' ||
         typeof parsed.arch !== 'string' ||
-        (parsed.format !== 'oci' && parsed.format !== 'wsl-rootfs') ||
+        !isValidRuntimeImageFormat(parsed.format) ||
         !sha256 ||
         !isSafeFilename
       ) {
@@ -801,6 +865,9 @@ export class RuntimeBootstrapManager {
         archiveFilename,
         sizeBytes:
           typeof parsed.sizeBytes === 'number' && parsed.sizeBytes > 0 ? parsed.sizeBytes : null,
+        ...(typeof parsed.uncompressedSizeBytes === 'number' && parsed.uncompressedSizeBytes > 0
+          ? { uncompressedSizeBytes: parsed.uncompressedSizeBytes }
+          : {}),
         compression: parsed.compression === 'gzip' ? 'gzip' : 'none',
         stagedAt:
           typeof parsed.stagedAt === 'string' ? parsed.stagedAt : new Date(0).toISOString(),
@@ -810,14 +877,19 @@ export class RuntimeBootstrapManager {
     }
   }
 
+  private isCompatibleFormat(stagedFormat: RuntimeImageFormat, targetFormat: RuntimeImageFormat): boolean {
+    if (stagedFormat === targetFormat) return true;
+    return targetFormat === 'wsl-vhdx' && stagedFormat === 'wsl-rootfs';
+  }
+
   private readMatchingStagedUpdateState(
     image: string,
     arch: string,
-    format: 'oci' | 'wsl-rootfs',
+    format: RuntimeImageFormat,
   ): StagedRuntimeUpdateState | null {
     const staged = this.readStagedUpdateState();
     if (!staged) return null;
-    if (staged.image !== image || staged.arch !== arch || staged.format !== format) {
+    if (staged.image !== image || staged.arch !== arch || !this.isCompatibleFormat(staged.format, format)) {
       return null;
     }
     const archivePath = join(this.cacheDir, staged.archiveFilename);
@@ -864,7 +936,7 @@ export class RuntimeBootstrapManager {
       if (
         typeof parsed.image !== 'string' ||
         typeof parsed.arch !== 'string' ||
-        (parsed.format !== 'oci' && parsed.format !== 'wsl-rootfs')
+        !isValidRuntimeImageFormat(parsed.format)
       ) {
         return null;
       }
@@ -1110,7 +1182,18 @@ export class RuntimeBootstrapManager {
       }
       const hasCli = diag.available;
       if (isStale()) return this.getSnapshot();
-      this.patch({ containerCliInstalled: hasCli, needsReboot: Boolean(diag.needsReboot) });
+      const syncedFormat: RuntimeImageFormat =
+        this.driver.imageFormat ??
+        (this.state.runtimeEngine === 'wsl2'
+          ? this.driver.supportsVhdxImport?.() === false
+            ? 'wsl-rootfs'
+            : this.state.runtimeImageFormat
+          : this.state.runtimeImageFormat);
+      this.patch({
+        containerCliInstalled: hasCli,
+        needsReboot: Boolean(diag.needsReboot),
+        ...(syncedFormat !== this.state.runtimeImageFormat ? { runtimeImageFormat: syncedFormat } : {}),
+      });
       if (!hasCli) {
         this.patch({
           phase: 'need_container_cli',
@@ -1241,7 +1324,7 @@ export class RuntimeBootstrapManager {
         staged !== null &&
         staged.image === this.driver.image &&
         staged.arch === this.state.guestArch &&
-        staged.format === this.state.runtimeImageFormat;
+        this.isCompatibleFormat(staged.format, this.state.runtimeImageFormat);
       const stagedArchivePath = staged ? join(this.cacheDir, staged.archiveFilename) : '';
 
       if (!staged || !matchesTarget || !existsSync(stagedArchivePath)) {
@@ -1293,20 +1376,23 @@ export class RuntimeBootstrapManager {
           this.patch({ phase: 'importing', speedBps: 0, etaSec: null, percent: 100 });
           const supportsGzipArchive = Boolean(this.driver.supportsGzipArchive);
           const stem = sanitizeFileStem(`${staged.image}-${staged.arch}`);
-          const tarPath = join(this.cacheDir, `${stem}.staged.tar`);
+          const decompressedPath = join(
+            this.cacheDir,
+            `${stem}.staged.${staged.format === 'wsl-vhdx' ? 'vhdx' : 'tar'}`,
+          );
           let importInputPath = stagedArchivePath;
-          let createdDecompressedTar = false;
+          let createdDecompressedFile = false;
           let importSucceeded = false;
           try {
             if (staged.compression === 'gzip' && !supportsGzipArchive) {
-              createdDecompressedTar = true;
+              createdDecompressedFile = true;
               await pipeline(
                 createReadStream(stagedArchivePath),
                 createGunzip(),
-                createWriteStream(tarPath),
+                createWriteStream(decompressedPath),
                 { signal },
               );
-              importInputPath = tarPath;
+              importInputPath = decompressedPath;
             }
             await this.driver.loadImageArchive(importInputPath, signal);
             importSucceeded = true;
@@ -1319,6 +1405,9 @@ export class RuntimeBootstrapManager {
               url: stagedArchivePath,
               compression: staged.compression,
               sizeBytes: staged.sizeBytes ?? undefined,
+              ...(staged.uncompressedSizeBytes
+                ? { uncompressedSizeBytes: staged.uncompressedSizeBytes }
+                : {}),
             });
             upgradingExistingImage = true;
             appliedStagedUpdate = true;
@@ -1344,9 +1433,9 @@ export class RuntimeBootstrapManager {
             });
             return this.getSnapshot();
           } finally {
-            if (createdDecompressedTar) {
+            if (createdDecompressedFile) {
               try {
-                rmSync(tarPath, { force: true });
+                rmSync(decompressedPath, { force: true });
               } catch {
                 // Ignore
               }
@@ -1397,20 +1486,23 @@ export class RuntimeBootstrapManager {
       const stem = sanitizeFileStem(
         `${manifest.image || this.driver.image}-${manifest.arch || this.state.guestArch}`,
       );
-      const tarPath = join(this.cacheDir, `${stem}.bundled.tar`);
+      const decompressedPath = join(
+        this.cacheDir,
+        `${stem}.bundled.${manifest.format === 'wsl-vhdx' ? 'vhdx' : 'tar'}`,
+      );
       const supportsGzipArchive = Boolean(this.driver.supportsGzipArchive);
       let importInputPath = bundledImage.archivePath;
-      let createdDecompressedTar = false;
+      let createdDecompressedFile = false;
       try {
         if (bundledImage.isGzip && !supportsGzipArchive) {
-          createdDecompressedTar = true;
+          createdDecompressedFile = true;
           await pipeline(
             createReadStream(bundledImage.archivePath),
             createGunzip(),
-            createWriteStream(tarPath),
+            createWriteStream(decompressedPath),
             { signal },
           );
-          importInputPath = tarPath;
+          importInputPath = decompressedPath;
         }
         await this.driver.loadImageArchive(importInputPath, signal);
         const persisted = this.writeInstalledImageState(manifest);
@@ -1432,9 +1524,9 @@ export class RuntimeBootstrapManager {
         });
         return this.getSnapshot();
       } finally {
-        if (createdDecompressedTar) {
+        if (createdDecompressedFile) {
           try {
-            rmSync(tarPath, { force: true });
+            rmSync(decompressedPath, { force: true });
           } catch {
             // Ignore cleanup failure
           }
@@ -1495,13 +1587,16 @@ export class RuntimeBootstrapManager {
         return this.getSnapshot();
       }
       const stem = sanitizeFileStem(`${manifest.image || this.driver.image}-${manifest.arch || 'arm64'}`);
+      const isVhdx = manifest.format === 'wsl-vhdx' || /\.vhdx(?:\.gz)?($|\?)/i.test(manifest.url);
       const isGzip =
         manifest.compression === 'gzip' ||
+        /\.vhdx\.gz($|\?)/i.test(manifest.url) ||
         /\.tar\.gz($|\?)/i.test(manifest.url) ||
         /\.tgz($|\?)/i.test(manifest.url);
-      const partPath = join(this.cacheDir, `${stem}.${isGzip ? 'tar.gz' : 'tar'}.part`);
+      const archiveExt = isVhdx ? (isGzip ? 'vhdx.gz' : 'vhdx') : isGzip ? 'tar.gz' : 'tar';
+      const partPath = join(this.cacheDir, `${stem}.${archiveExt}.part`);
       const chunksMetaPath = `${partPath}.chunks.json`;
-      const tarPath = join(this.cacheDir, `${stem}.tar`);
+      const decompressedPath = join(this.cacheDir, `${stem}.${isVhdx ? 'vhdx' : 'tar'}`);
       const supportsGzipArchive = Boolean(this.driver.supportsGzipArchive);
 
       // Disk space preflight before downloading a multi-hundred-MB archive
@@ -1512,6 +1607,8 @@ export class RuntimeBootstrapManager {
           const existingPartBytes = existsSync(partPath) ? statSync(partPath).size : 0;
           const requiredBytes = computeRuntimeDiskPreflightBytes({
             sizeBytes: manifest.sizeBytes,
+            uncompressedSizeBytes: manifest.uncompressedSizeBytes,
+            format: manifest.format,
             isGzip,
             supportsGzipArchive,
             upgradingExistingImage,
@@ -1702,15 +1799,18 @@ export class RuntimeBootstrapManager {
       // 6. Decompress (if gzip and driver does not accept gzip directly) & import into container/VM store
       this.patch({ phase: 'importing', speedBps: 0, etaSec: null, percent: 100 });
       let importInputPath = partPath;
-      let createdDecompressedTar = false;
+      let createdDecompressedFile = false;
       let importSucceeded = false;
       try {
         if (isGzip && !supportsGzipArchive) {
-          createdDecompressedTar = true;
-          await pipeline(createReadStream(partPath), createGunzip(), createWriteStream(tarPath), {
-            signal,
-          });
-          importInputPath = tarPath;
+          createdDecompressedFile = true;
+          await pipeline(
+            createReadStream(partPath),
+            createGunzip(),
+            createWriteStream(decompressedPath),
+            { signal },
+          );
+          importInputPath = decompressedPath;
         }
         await this.driver.loadImageArchive(importInputPath, signal);
         importSucceeded = true;
@@ -1733,9 +1833,9 @@ export class RuntimeBootstrapManager {
         });
         return this.getSnapshot();
       } finally {
-        if (createdDecompressedTar) {
+        if (createdDecompressedFile) {
           try {
-            rmSync(tarPath, { force: true });
+            rmSync(decompressedPath, { force: true });
           } catch {
             // Ignore
           }
@@ -1844,12 +1944,22 @@ export class RuntimeBootstrapManager {
     timeoutMs = 15_000,
   ): Promise<RuntimeImageManifest> {
     const targetArch = this.state.guestArch;
-    const targetFormat = this.state.runtimeImageFormat;
+    const rawTargetFormat = this.state.runtimeImageFormat;
+    const targetFormat: RuntimeImageFormat =
+      rawTargetFormat === 'wsl-vhdx' && this.driver.supportsVhdxImport?.() === false
+        ? 'wsl-rootfs'
+        : rawTargetFormat;
     if (this.directTarballUrl) {
+      const inferredDirectFormat: RuntimeImageFormat =
+        /\.vhdx(?:\.gz)?($|\?)/i.test(this.directTarballUrl)
+          ? 'wsl-vhdx'
+          : targetFormat === 'wsl-vhdx' && /\.(?:tar(?:\.gz)?|tgz)($|\?)/i.test(this.directTarballUrl)
+            ? 'wsl-rootfs'
+            : targetFormat;
       return {
         image: this.driver.image,
         arch: targetArch,
-        format: targetFormat,
+        format: inferredDirectFormat,
         url: this.directTarballUrl,
         ...(this.directTarballSha256 ? { sha256: this.directTarballSha256 } : {}),
       };
@@ -1869,12 +1979,11 @@ export class RuntimeBootstrapManager {
     const parsed = (await res.json()) as Partial<RuntimeImageManifest>;
     let chosen: Partial<RuntimeImageManifest> = parsed;
     if (parsed?.platforms && typeof parsed.platforms === 'object') {
-      const candidates = [
-        `linux/${targetArch}:${targetFormat}`,
-        `${targetArch}:${targetFormat}`,
-        `linux/${targetArch}`,
-        targetArch,
-      ];
+      const candidates: string[] = [];
+      for (const fmt of getPreferredFormats(targetFormat)) {
+        candidates.push(`linux/${targetArch}:${fmt}`, `${targetArch}:${fmt}`);
+      }
+      candidates.push(`linux/${targetArch}`, targetArch);
       for (const key of candidates) {
         const entry = parsed.platforms[key];
         if (entry && typeof entry.url === 'string' && entry.url.trim().length > 0) {
@@ -1896,14 +2005,25 @@ export class RuntimeBootstrapManager {
           .map((m) => m.trim())
           .filter((m) => this.validateDownloadUrl(m))
       : [];
+    const resolvedFormat: RuntimeImageFormat = isValidRuntimeImageFormat(chosen.format)
+      ? chosen.format
+      : /\.vhdx(?:\.gz)?($|\?)/i.test(resolvedPrimaryUrl)
+        ? 'wsl-vhdx'
+        : targetFormat === 'wsl-vhdx' && /\.(?:tar(?:\.gz)?|tgz)($|\?)/i.test(resolvedPrimaryUrl)
+          ? 'wsl-rootfs'
+          : targetFormat;
     return {
       image: chosen.image || this.driver.image,
       arch: chosen.arch || targetArch,
-      format: chosen.format ?? targetFormat,
+      format: resolvedFormat,
       version: chosen.version,
       url: resolvedPrimaryUrl,
       mirrors: allowedMirrors,
       sizeBytes: typeof chosen.sizeBytes === 'number' && chosen.sizeBytes > 0 ? chosen.sizeBytes : undefined,
+      uncompressedSizeBytes:
+        typeof chosen.uncompressedSizeBytes === 'number' && chosen.uncompressedSizeBytes > 0
+          ? chosen.uncompressedSizeBytes
+          : undefined,
       sha256: typeof chosen.sha256 === 'string' ? chosen.sha256.trim() : undefined,
       compression: chosen.compression === 'gzip' ? 'gzip' : 'none',
       createdAt: chosen.createdAt,
@@ -2112,11 +2232,13 @@ export class RuntimeBootstrapManager {
       const targetArch = remoteManifest.arch || this.state.guestArch;
       const targetFormat = remoteManifest.format ?? this.state.runtimeImageFormat;
       const stem = sanitizeFileStem(`${remoteManifest.image || this.driver.image}-${targetArch}`);
+      const isVhdx = targetFormat === 'wsl-vhdx' || /\.vhdx(?:\.gz)?($|\?)/i.test(remoteManifest.url);
       const isGzip =
         remoteManifest.compression === 'gzip' ||
+        /\.vhdx\.gz($|\?)/i.test(remoteManifest.url) ||
         /\.tar\.gz($|\?)/i.test(remoteManifest.url) ||
         /\.tgz($|\?)/i.test(remoteManifest.url);
-      const ext = isGzip ? 'tar.gz' : 'tar';
+      const ext = isVhdx ? (isGzip ? 'vhdx.gz' : 'vhdx') : isGzip ? 'tar.gz' : 'tar';
       const stagedFilename = `${stem}.staged.${ext}`;
       const stagedPath = join(this.cacheDir, stagedFilename);
       const partPath = `${stagedPath}.part`;
@@ -2131,6 +2253,8 @@ export class RuntimeBootstrapManager {
           const existingPartBytes = existsSync(partPath) ? statSync(partPath).size : 0;
           const requiredBytes = computeRuntimeDiskPreflightBytes({
             sizeBytes: remoteManifest.sizeBytes,
+            uncompressedSizeBytes: remoteManifest.uncompressedSizeBytes,
+            format: targetFormat,
             isGzip,
             supportsGzipArchive,
             upgradingExistingImage: true,
@@ -2250,6 +2374,9 @@ export class RuntimeBootstrapManager {
         sha256: expectedSha,
         archiveFilename: stagedFilename,
         sizeBytes: remoteManifest.sizeBytes ?? statSync(stagedPath).size,
+        ...(remoteManifest.uncompressedSizeBytes
+          ? { uncompressedSizeBytes: remoteManifest.uncompressedSizeBytes }
+          : {}),
         compression: isGzip ? 'gzip' : 'none',
         stagedAt: new Date().toISOString(),
       };

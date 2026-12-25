@@ -863,9 +863,13 @@ export function resolveAllowedShellCwd(requestedCwd?: string): string {
 
 const DEFAULT_STATUS_CACHE_TTL_MS = 15_000;
 
+export type RuntimeImageFormat = 'oci' | 'wsl-rootfs' | 'wsl-vhdx';
+
 export abstract class BaseHttpGuestVmDriver {
   abstract readonly runtime: VmRuntimeKind;
-  readonly imageFormat: 'oci' | 'wsl-rootfs' = 'oci';
+  get imageFormat(): RuntimeImageFormat {
+    return 'oci';
+  }
   readonly guestArch: GuestArch;
   readonly vmName: string;
   readonly image: string;
