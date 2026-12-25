@@ -2826,3 +2826,125 @@ test('SpiritOrbDock renders one-click audio unlock CTA when live playback is blo
   assert.doesNotMatch(unblockedHtml, /hi0-spirit-dock__voice-alert--audio-unlock/);
   assert.doesNotMatch(unblockedHtml, /Enable Audio/);
 });
+
+test('shouldSendBootstrapAudioReady defers bootstrap.audio_ready on WebRTC until both live.ready and onReadyToListen occur', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { dirname, resolve } = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const { shouldSendBootstrapAudioReady } = await import('../src/managed-agent/useLiveDuplexVoice');
+
+  // WebRTC: must wait for BOTH liveReady AND webrtcReadyToListen
+  assert.equal(
+    shouldSendBootstrapAudioReady({
+      bootstrapActive: true,
+      transport: 'webrtc',
+      liveReady: false,
+      webrtcReadyToListen: false,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldSendBootstrapAudioReady({
+      bootstrapActive: true,
+      transport: 'webrtc',
+      liveReady: true,
+      webrtcReadyToListen: false,
+    }),
+    false,
+    'WebRTC must NOT emit bootstrap.audio_ready on live.ready before interaction.connected',
+  );
+  assert.equal(
+    shouldSendBootstrapAudioReady({
+      bootstrapActive: true,
+      transport: 'webrtc',
+      liveReady: false,
+      webrtcReadyToListen: true,
+    }),
+    false,
+    'WebRTC must NOT emit bootstrap.audio_ready on interaction.connected before live.ready',
+  );
+  assert.equal(
+    shouldSendBootstrapAudioReady({
+      bootstrapActive: true,
+      transport: 'webrtc',
+      liveReady: true,
+      webrtcReadyToListen: true,
+    }),
+    true,
+    'WebRTC emits bootstrap.audio_ready once both live.ready and onReadyToListen have occurred',
+  );
+  assert.equal(
+    shouldSendBootstrapAudioReady({
+      bootstrapActive: true,
+      transport: 'webrtc',
+      liveReady: true,
+      webrtcReadyToListen: true,
+      renegotiated: true,
+    }),
+    false,
+    'WebRTC renegotiation must NOT re-emit bootstrap.audio_ready',
+  );
+  assert.equal(
+    shouldSendBootstrapAudioReady({
+      bootstrapActive: false,
+      transport: 'webrtc',
+      liveReady: true,
+      webrtcReadyToListen: true,
+    }),
+    false,
+    'Non-bootstrap sessions must never emit bootstrap.audio_ready',
+  );
+
+  // WebSocket: emits once live.ready arrives without waiting for webrtcReadyToListen
+  assert.equal(
+    shouldSendBootstrapAudioReady({
+      bootstrapActive: true,
+      transport: 'websocket',
+      liveReady: true,
+      webrtcReadyToListen: false,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldSendBootstrapAudioReady({
+      bootstrapActive: true,
+      transport: 'websocket',
+      liveReady: false,
+      webrtcReadyToListen: false,
+    }),
+    false,
+  );
+
+  // Verify hook wiring in useLiveDuplexVoice.ts:
+  // - nextWs.onopen skips bootstrap.audio_ready on WebRTC
+  // - live.ready and onReadyToListen both gate bootstrap.audio_ready via shouldSendBootstrapAudioReady
+  const here = dirname(fileURLToPath(import.meta.url));
+  const voiceSrc = readFileSync(
+    resolve(here, '../src/managed-agent/useLiveDuplexVoice.ts'),
+    'utf8',
+  );
+  assert.ok(
+    voiceSrc.includes("if (bootstrapActiveRef.current && transportModeRef.current !== 'webrtc')"),
+    'ws.onopen must not send bootstrap.audio_ready on WebRTC',
+  );
+  const liveReadyIdx = voiceSrc.indexOf("case 'live.ready':");
+  const audioOutputIdx = voiceSrc.indexOf("case 'audio.output':", liveReadyIdx);
+  assert.ok(liveReadyIdx >= 0 && audioOutputIdx > liveReadyIdx);
+  const liveReadyBlock = voiceSrc.slice(liveReadyIdx, audioOutputIdx);
+  assert.ok(
+    liveReadyBlock.includes('shouldSendBootstrapAudioReady('),
+    'live.ready must gate bootstrap.audio_ready through shouldSendBootstrapAudioReady',
+  );
+  const readyToListenIdx = voiceSrc.indexOf('onReadyToListen:');
+  const fallbackNeededIdx = voiceSrc.indexOf('onFallbackNeeded:', readyToListenIdx);
+  assert.ok(readyToListenIdx >= 0 && fallbackNeededIdx > readyToListenIdx);
+  const readyToListenBlock = voiceSrc.slice(readyToListenIdx, fallbackNeededIdx);
+  assert.ok(
+    readyToListenBlock.includes('shouldSendBootstrapAudioReady('),
+    'onReadyToListen must emit deferred bootstrap.audio_ready through shouldSendBootstrapAudioReady',
+  );
+  assert.ok(
+    readyToListenBlock.includes("sendJsonSafe({ type: 'bootstrap.audio_ready' })"),
+    'onReadyToListen must send bootstrap.audio_ready when both live.ready and interaction.connected are true',
+  );
+});

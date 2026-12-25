@@ -424,6 +424,7 @@
   "managed.voice.configureKey": "配置 Gemini 密钥",
   "managed.voice.audioBlockedHint": "音频播放已被浏览器拦截",
   "managed.voice.enableAudio": "开启声音",
+  "managed.voice.retry": "重试语音",
   "managed.voice.modelDuplex1": "Duplex 1",
   "managed.voice.modelLive1": "Live 1",
   "managed.voice.switchModelAria": "切换实时语音模型（Duplex 1 / Live 1）",

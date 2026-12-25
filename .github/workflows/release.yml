@@ -30,6 +30,7 @@ jobs:
   validate:
     name: Validate Release Tag & Version
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
@@ -115,16 +116,15 @@ jobs:
     name: Package macOS DMG (arm64)
     needs: [validate]
     runs-on: macos-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
       - uses: pnpm/action-setup@v4
-        with:
-          version: 10.29.3
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22.14.0
+          node-version-file: .node-version
           cache: pnpm
 
       - name: Install dependencies
@@ -211,6 +211,7 @@ jobs:
     name: Package Windows Installer (${{ matrix.arch }})
     needs: [validate]
     runs-on: windows-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -221,34 +222,53 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: pnpm/action-setup@v4
-        with:
-          version: 10.29.3
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22.14.0
+          node-version-file: .node-version
           cache: pnpm
 
+      - name: Read pinned Rust toolchain version
+        id: rust-toolchain
+        shell: pwsh
+        run: |
+          $content = Get-Content -Raw apps/win-shell/rust-toolchain.toml
+          if ($content -match '(?m)^\s*channel\s*=\s*"([^"]+)"') {
+            "channel=$($Matches[1])" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          } else {
+            throw "Failed to parse channel from apps/win-shell/rust-toolchain.toml"
+          }
+
       - name: Install Rust MSVC toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
           targets: ${{ matrix.rust_target }}
+          components: clippy, rustfmt
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/win-shell
+          key: ${{ matrix.rust_target }}
 
       - name: Install JS dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Check Rust win-shell formatting
+        shell: pwsh
+        working-directory: apps/win-shell
+        run: cargo fmt --all -- --check
+
+      - name: Lint Rust win-shell with clippy
+        shell: pwsh
+        working-directory: apps/win-shell
+        run: cargo clippy --all-targets --target ${{ matrix.rust_target }} --locked -- -D warnings
+
       - name: Test Rust win-shell unit tests
         shell: pwsh
-        env:
-          RUST_TARGET: ${{ matrix.rust_target }}
-        run: |
-          Push-Location apps/win-shell
-          try {
-            cargo test --target $env:RUST_TARGET
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } finally {
-            Pop-Location
-          }
+        working-directory: apps/win-shell
+        run: cargo test --locked --target ${{ matrix.rust_target }}
 
       - name: Ensure Inno Setup 6 compiler (ISCC) is available
         shell: pwsh
@@ -288,24 +308,19 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-  publish:
-    name: Generate Manifest, Attest & Publish Release
+  prepare-manifest:
+    name: Prepare Release Manifest & Checksums
     needs: [validate, package-macos, package-windows]
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      id-token: write
-      attestations: write
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
       - uses: pnpm/action-setup@v4
-        with:
-          version: 10.29.3
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22.14.0
+          node-version-file: .node-version
           cache: pnpm
 
       - name: Install dependencies
@@ -364,6 +379,32 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
+  publish-release:
+    name: Attest & Publish GitHub Release
+    needs: [validate, prepare-manifest]
+    if: needs.validate.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download combined release bundle artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: hi0-release-bundle
+          path: release-assets
+
+      - name: Re-verify release asset checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -lh release-assets
+          test -f release-assets/SHA256SUMS.txt
+          test -f release-assets/latest.json
+          (cd release-assets && sha256sum -c SHA256SUMS.txt)
+
       - name: Generate GitHub build provenance attestations
         uses: actions/attest-build-provenance@v2
         with:
@@ -373,10 +414,10 @@ jobs:
             release-assets/Hi0-*.zip
 
       - name: Create or update GitHub Release and upload assets
-        if: needs.validate.outputs.should_publish == 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.validate.outputs.tag }}
           RELEASE_VERSION: ${{ needs.validate.outputs.version }}
           IS_PRERELEASE: ${{ needs.validate.outputs.prerelease }}
@@ -392,9 +433,9 @@ jobs:
             "release-assets/latest.json"
           )
 
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+          if gh release view "$RELEASE_TAG" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             echo "Updating existing GitHub Release $RELEASE_TAG..."
-            gh release upload "$RELEASE_TAG" "${ASSETS[@]}" --clobber
+            gh release upload "$RELEASE_TAG" --repo "${GITHUB_REPOSITORY}" "${ASSETS[@]}" --clobber
             EDIT_ARGS=(--title "Hi0 ${RELEASE_TAG}")
             if [[ "$IS_PRERELEASE" == "true" ]]; then
               EDIT_ARGS+=(--prerelease)
@@ -406,7 +447,7 @@ jobs:
             else
               EDIT_ARGS+=(--draft=false)
             fi
-            gh release edit "$RELEASE_TAG" "${EDIT_ARGS[@]}"
+            gh release edit "$RELEASE_TAG" --repo "${GITHUB_REPOSITORY}" "${EDIT_ARGS[@]}"
           else
             echo "Creating GitHub Release $RELEASE_TAG..."
             CREATE_ARGS=(
@@ -419,5 +460,5 @@ jobs:
             if [[ "$IS_DRAFT" == "true" ]]; then
               CREATE_ARGS+=(--draft)
             fi
-            gh release create "$RELEASE_TAG" "${ASSETS[@]}" "${CREATE_ARGS[@]}"
+            gh release create "$RELEASE_TAG" --repo "${GITHUB_REPOSITORY}" "${ASSETS[@]}" "${CREATE_ARGS[@]}"
           fi

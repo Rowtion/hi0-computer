@@ -1987,8 +1987,10 @@ fn try_handle_vault_cli(cli_args: &[String]) -> Option<i32> {
 
     match action {
         "get" => {
-            let Ok(ciphertext) = fs::read(&blob_path) else {
-                return Some(2);
+            let ciphertext = match fs::read(&blob_path) {
+                Ok(bytes) => bytes,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Some(2),
+                Err(_) => return Some(1),
             };
             let Ok(plaintext) = win32::dpapi_unprotect(&ciphertext) else {
                 return Some(1);

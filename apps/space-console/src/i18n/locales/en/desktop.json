@@ -424,6 +424,7 @@
   "managed.voice.configureKey": "Configure Gemini Key",
   "managed.voice.audioBlockedHint": "Audio playback blocked",
   "managed.voice.enableAudio": "Enable Audio",
+  "managed.voice.retry": "Retry Voice",
   "managed.voice.modelDuplex1": "Duplex 1",
   "managed.voice.modelLive1": "Live 1",
   "managed.voice.switchModelAria": "Switch live voice model (Duplex 1 / Live 1)",
