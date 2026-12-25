@@ -32,7 +32,6 @@ import type { ViewportObstacleBox } from '../components/spatial-browser-canvas';
 import { useI18n, type MessageKey } from '../i18n';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { formatTraceToolLabel } from '../lib/human-copy';
-import { hubFetch } from '../lib/hub-auth';
 import { ChromeButton, InertLayer, Textarea, useLiveAnnouncer } from '../ui';
 import {
   BOOTSTRAP_TRY_MISSIONS,
@@ -80,6 +79,7 @@ import type {
   ManagedTurnHeartbeat,
 } from './types';
 import type { ManagedPromptImageAttachment } from './useManagedAgent';
+import { uploadSingleWorkspaceInputFile } from './workspace-attachments';
 import {
   useLiveDuplexVoice,
   type LiveVoiceCaption,
@@ -1892,27 +1892,6 @@ export function SpiritOrbDock({
     return () => window.removeEventListener('pointerdown', onPointerDown, true);
   }, [setStage, stage]);
 
-  const uploadSingleWorkspaceInputFile = useCallback(async (file: File): Promise<string | null> => {
-    try {
-      const buf = await file.arrayBuffer();
-      const res = await hubFetch(
-        `/api/workspace/input?name=${encodeURIComponent(file.name || 'file')}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/octet-stream' },
-          body: buf,
-        },
-      );
-      const data = (await res.json().catch(() => null)) as {
-        ok?: boolean;
-        file?: { path?: string };
-      } | null;
-      return res.ok && data?.ok && typeof data.file?.path === 'string' ? data.file.path : null;
-    } catch {
-      return null;
-    }
-  }, []);
-
   const ingestIncomingFiles = useCallback(
     (files: FileList | File[], opts?: { expandIfRestingOrb?: boolean }) => {
       const all = Array.from(files).slice(0, 6);
@@ -1968,7 +1947,7 @@ export function SpiritOrbDock({
         setStage('capsule');
       }
     },
-    [effectiveLiveVoiceActive, setStage, stage, uploadSingleWorkspaceInputFile],
+    [effectiveLiveVoiceActive, setStage, stage],
   );
 
   useEffect(() => {
