@@ -247,11 +247,11 @@ const DOM_IDENTITY_HELPERS_SNIPPET = `
 export const OBSERVE_EXPRESSION = `(snapId, maxNodes, rawQuery, includeTextSample = true) => {
   const limit = Math.max(1, Math.min(Number(maxNodes) || 60, 120));
   const queryNeedle = typeof rawQuery === 'string' ? rawQuery.trim().toLowerCase() : '';
+  const queryTokens = queryNeedle ? queryNeedle.split(/\\s+/).filter(Boolean) : [];
   const selector = 'a[href],button,input,textarea,select,option,[role="button"],[role="link"],[role="textbox"],[role="checkbox"],[role="radio"],[role="option"],[role="tab"],[role="menuitem"],[role="menubar"],[role="treeitem"],[role="row"],[role="listitem"],[role="combobox"],[role="switch"],[role="gridcell"],[role="status"],[role="alert"],[role="heading"],[role="dialog"],[aria-live],h1,h2,h3,canvas,svg';
 ${DOM_DEEP_TRAVERSAL_SNIPPET}
   const { entries, scopes } = deepQueryAllWithScopes(document, selector);
   if (queryNeedle) {
-    const queryTokens = queryNeedle.split(/\\s+/).filter(Boolean);
     const seenEls = new Set(entries.map((entry) => entry.el));
     let extraMatches = 0;
     for (const scope of scopes) {
@@ -289,6 +289,11 @@ ${DOM_IDENTITY_HELPERS_SNIPPET}
 
   const nodes = [];
   const chartRectIndexByKey = new Map();
+  const queryMatchesRedacted = queryNeedle
+    ? '[redacted]'.includes(queryNeedle) || queryNeedle.includes('redacted')
+    : false;
+  const sensitiveNameRe =
+    /(^|[\\s_\\-./:])(pass(word|wd|code|phrase)?|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|client[_-]?secret|cvv|cvc|otp|totp|pin)($|[\\s_\\-./:])/i;
   for (const entry of entries) {
     if (nodes.length >= limit) break;
     const el = entry.el;
@@ -296,6 +301,42 @@ ${DOM_IDENTITY_HELPERS_SNIPPET}
     const oy = entry.offsetY;
     const tag = el.tagName.toLowerCase();
     if (tag === 'option') continue;
+    let inputType;
+    let role;
+    if (queryNeedle) {
+      inputType = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : undefined;
+      role = resolveDomRole(el, tag, inputType);
+      const bypassPreFilter =
+        tag === 'canvas' ||
+        tag === 'svg' ||
+        queryMatchesRedacted ||
+        Boolean(el.getAttribute('aria-labelledby')) ||
+        ('labels' in el && Boolean(el.labels && el.labels.length > 0)) ||
+        (typeof el.closest === 'function' && Boolean(el.closest('label'))) ||
+        (typeof el.querySelector === 'function' && Boolean(el.querySelector('slot'))) ||
+        (Boolean(el.shadowRoot) &&
+          typeof el.shadowRoot.querySelector === 'function' &&
+          Boolean(el.shadowRoot.querySelector('slot')));
+      if (!bypassPreFilter) {
+        const quickHay = [
+          role,
+          el.getAttribute('aria-label'),
+          el.getAttribute('placeholder'),
+          el.getAttribute('title'),
+          el.getAttribute('alt'),
+          el.getAttribute('name'),
+          el.id,
+          tag === 'a' && typeof el.href === 'string' && el.href ? el.href : '',
+          tag === 'a' ? el.getAttribute('href') : '',
+          'value' in el && typeof el.value === 'string' ? el.value : '',
+          el.textContent,
+        ]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase();
+        if (!queryTokens.every((tok) => quickHay.includes(tok))) continue;
+      }
+    }
     const rawRect = el.getBoundingClientRect();
     let rect = {
       left: rawRect.left + ox,
@@ -315,7 +356,9 @@ ${DOM_IDENTITY_HELPERS_SNIPPET}
     const elWin = (el.ownerDocument && el.ownerDocument.defaultView) || window;
     const style = elWin.getComputedStyle(el);
     if (style.visibility === 'hidden' || style.display === 'none') continue;
-    const inputType = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : undefined;
+    if (inputType === undefined && tag === 'input') {
+      inputType = (el.getAttribute('type') || 'text').toLowerCase();
+    }
     if (tag === 'input' && (inputType === 'radio' || inputType === 'checkbox')) {
       const scope = resolveRootQueryScope(el);
       const lbl =
@@ -352,7 +395,9 @@ ${DOM_IDENTITY_HELPERS_SNIPPET}
     const existingChartIdx = chartKey ? chartRectIndexByKey.get(chartKey) : undefined;
     const nodeId = existingChartIdx !== undefined ? 'n' + (existingChartIdx + 1) : 'n' + (nodes.length + 1);
     snapMap[nodeId] = el;
-    const role = resolveDomRole(el, tag, inputType);
+    if (role === undefined) {
+      role = resolveDomRole(el, tag, inputType);
+    }
     const cx = Math.round(rect.left + rect.width / 2);
     const cy = Math.round(rect.top + rect.height / 2);
     const inViewport = cx >= 0 && cy >= 0 && cx <= vw && cy <= vh;
@@ -377,8 +422,6 @@ ${DOM_IDENTITY_HELPERS_SNIPPET}
     const dataSecret =
       el.hasAttribute('data-hi0-secret') ||
       (el.getAttribute('data-secret') || '').toLowerCase() === 'true';
-    const sensitiveNameRe =
-      /(^|[\\s_\\-./:])(pass(word|wd|code|phrase)?|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|client[_-]?secret|cvv|cvc|otp|totp|pin)($|[\\s_\\-./:])/i;
     const isEditableField =
       (tag === 'input' &&
         inputType !== 'button' &&
@@ -1149,24 +1192,89 @@ export const SENSITIVE_RECTS_PROBE_EXPRESSION = `(fullPage) => {
   const useFullPage = Boolean(fullPage);
   const sx = useFullPage ? (window.scrollX || 0) : 0;
   const sy = useFullPage ? (window.scrollY || 0) : 0;
-${DOM_DEEP_TRAVERSAL_SNIPPET}
-  for (const entry of deepQueryAllWithOffsets(document, 'input,textarea,[data-hi0-secret],[data-secret="true"]')) {
-    const el = entry.el;
-    const elWin = (el.ownerDocument && el.ownerDocument.defaultView) || window;
-    const style = elWin.getComputedStyle(el);
-    if (style.display === 'none' || style.visibility === 'hidden') continue;
-    const r = el.getBoundingClientRect();
-    if (r.width <= 0 || r.height <= 0) continue;
-    const tag = el.tagName.toLowerCase();
+  const MAX_TRAVERSE_DEPTH = 8;
+  const MAX_SCANNED = 6000;
+  const SELECTOR = 'input:not([type="button" i]):not([type="submit" i]):not([type="reset" i]):not([type="checkbox" i]):not([type="radio" i]):not([type="file" i]):not([type="hidden" i]),textarea,[data-hi0-secret],[data-secret="true" i]';
+  const seenEls = new Set();
+  const seenRoots = new Set();
+  let scanned = 0;
+  const showElement = typeof NodeFilter !== 'undefined' ? NodeFilter.SHOW_ELEMENT : 1;
+  const isSensitive = (el) => {
+    const tag = el.tagName ? el.tagName.toLowerCase() : '';
     const t = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : '';
-    if (tag === 'input' && (t === 'button' || t === 'submit' || t === 'reset' || t === 'checkbox' || t === 'radio' || t === 'file' || t === 'hidden')) continue;
-    const ac = (el.getAttribute('autocomplete') || '').toLowerCase().split(/\\s+/);
-    const dataSecret = el.hasAttribute('data-hi0-secret') || (el.getAttribute('data-secret') || '').toLowerCase() === 'true';
-    const hit = dataSecret || t === 'password' || ac.some((x) => acSet.has(x)) || [el.getAttribute('name'), el.id, el.getAttribute('aria-label'), el.getAttribute('placeholder')].filter(Boolean).some((s) => re.test(String(s)));
-    if (hit) {
-      rects.push({ x: (r.left + entry.offsetX + sx) * dpr, y: (r.top + entry.offsetY + sy) * dpr, width: r.width * dpr, height: r.height * dpr });
+    if (tag === 'input' && (t === 'button' || t === 'submit' || t === 'reset' || t === 'checkbox' || t === 'radio' || t === 'file' || t === 'hidden')) return false;
+    if (t === 'password' || el.hasAttribute('data-hi0-secret') || (el.getAttribute('data-secret') || '').toLowerCase() === 'true') return true;
+    const acAttr = el.getAttribute('autocomplete');
+    if (acAttr) {
+      const acTokens = acAttr.toLowerCase().split(/\\s+/);
+      for (let i = 0; i < acTokens.length; i++) {
+        if (acSet.has(acTokens[i])) return true;
+      }
     }
-  }
+    const nameAttr = el.getAttribute('name');
+    if (nameAttr && re.test(String(nameAttr))) return true;
+    const idAttr = el.id;
+    if (idAttr && re.test(String(idAttr))) return true;
+    const ariaLabel = el.getAttribute('aria-label');
+    if (ariaLabel && re.test(String(ariaLabel))) return true;
+    const placeholder = el.getAttribute('placeholder');
+    if (placeholder && re.test(String(placeholder))) return true;
+    return false;
+  };
+  const visit = (root, ox, oy, depth) => {
+    if (!root || depth > MAX_TRAVERSE_DEPTH || seenRoots.has(root) || scanned >= MAX_SCANNED) return;
+    seenRoots.add(root);
+    try {
+      const matched = root.querySelectorAll(SELECTOR);
+      for (const el of matched) {
+        if (seenEls.has(el)) continue;
+        seenEls.add(el);
+        if (!isSensitive(el)) continue;
+        const elWin = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+        const style = elWin.getComputedStyle(el);
+        if (style.display === 'none' || style.visibility === 'hidden') continue;
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) continue;
+        rects.push({ x: (r.left + ox + sx) * dpr, y: (r.top + oy + sy) * dpr, width: r.width * dpr, height: r.height * dpr });
+      }
+    } catch {}
+    if (depth >= MAX_TRAVERSE_DEPTH) return;
+    const ownerDoc = root.ownerDocument || root;
+    if (!ownerDoc || typeof ownerDoc.createTreeWalker !== 'function') return;
+    let walker = null;
+    try {
+      walker = ownerDoc.createTreeWalker(root, showElement);
+    } catch {
+      return;
+    }
+    let node = walker.nextNode();
+    while (node) {
+      scanned += 1;
+      if (scanned >= MAX_SCANNED) break;
+      if (node.shadowRoot) {
+        visit(node.shadowRoot, ox, oy, depth + 1);
+      }
+      const tagName = node.tagName ? node.tagName.toUpperCase() : '';
+      if (tagName === 'IFRAME' || tagName === 'FRAME') {
+        try {
+          const fdoc = node.contentDocument;
+          if (fdoc) {
+            const r = node.getBoundingClientRect();
+            if (r.width > 0 && r.height > 0) {
+              const win = (node.ownerDocument && node.ownerDocument.defaultView) || window;
+              const cs = win.getComputedStyle(node);
+              const fx = r.left + (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.paddingLeft) || 0);
+              const fy = r.top + (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.paddingTop) || 0);
+              visit(fdoc, ox + fx, oy + fy, depth + 1);
+            }
+          }
+        } catch {}
+      }
+      if (scanned >= MAX_SCANNED) break;
+      node = walker.nextNode();
+    }
+  };
+  visit(document, 0, 0, 0);
   return { width: window.innerWidth || 0, height: window.innerHeight || 0, dpr, sensitiveRects: rects };
 }`;
 

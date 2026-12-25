@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createServer, type IncomingMessage } from 'node:http';
 import type { AddressInfo, Socket } from 'node:net';
@@ -17,6 +18,7 @@ import {
   composeIntelligentUiSynthesisInstructions,
   composeInteractiveHtmlAppInstructions,
   DEFAULT_LIVE_SUBTITLE_STYLE,
+  disposeSmokeTestWorkerPool,
   extractInteractiveHtmlFromStream,
   extractRawHi0UiJsonFromStream,
   GEMINI_BIDI_FALLBACK_MODELS,
@@ -42,6 +44,7 @@ import {
   sanitizeLiveTranscriptText,
   smokeTestInteractiveHtmlApp,
   splitProgressiveOutputDeltas,
+  warmSmokeTestWorkerPool,
   DEFAULT_HI0_LIVE_VOICE,
   HI0_LIVE_VOICE_CATALOG,
   LIVE_VOICE_SYSTEM_INSTRUCTION,
@@ -2381,6 +2384,85 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       );
     } finally {
       clearTimeout(abortTimer);
+    }
+  });
+
+  it('smokeTestInteractiveHtmlApp isolates consecutive single-use workers, falls back to cold spawn when empty, and leaves zero processes after disposeSmokeTestWorkerPool', async () => {
+    try {
+      // 1. Pre-warm standby pool and verify strict single-use isolation across consecutive calls
+      warmSmokeTestWorkerPool(2);
+      await new Promise((resolve) => setTimeout(resolve, 150));
+
+      const mutatorHtml = [
+        '<!DOCTYPE html><html><head><title>Mutator</title></head><body>',
+        '<script>',
+        'globalThis.__hi0LeakProbe = "leaked";',
+        'Object.prototype.__hi0ProtoLeak = "leaked";',
+        'localStorage.setItem("hi0_isolation_key", "leaked");',
+        'document.title = "MutatedTitle";',
+        '</script></body></html>',
+      ].join('\n');
+      const mutatorCheck = await smokeTestInteractiveHtmlApp(mutatorHtml);
+      assert.equal(mutatorCheck.ok, true);
+
+      const verifierHtml = [
+        '<!DOCTYPE html><html><head><title>Fresh</title></head><body>',
+        '<script>',
+        'if (typeof globalThis.__hi0LeakProbe !== "undefined") throw new Error("global leak");',
+        'if (typeof ({}).__hi0ProtoLeak !== "undefined") throw new Error("prototype leak");',
+        'if (localStorage.getItem("hi0_isolation_key") !== null) throw new Error("storage leak");',
+        'if (document.title !== "Fresh") throw new Error("title leak: " + document.title);',
+        '</script></body></html>',
+      ].join('\n');
+      const verifierCheck = await smokeTestInteractiveHtmlApp(verifierHtml);
+      assert.equal(verifierCheck.ok, true, verifierCheck.error);
+
+      // 2. Cold-spawn fallback when pool is empty and under concurrent burst
+      disposeSmokeTestWorkerPool();
+      const burstOkHtml =
+        '<!DOCTYPE html><html><body><canvas id="c"></canvas><script>const ctx = document.getElementById("c").getContext("2d"); ctx.fillRect(0, 0, 10, 10);</script></body></html>';
+      const burstFailHtml =
+        '<!DOCTYPE html><html><body><script>const x = null;\nx.boom();</script></body></html>';
+
+      const [r1, r2, r3] = await Promise.all([
+        smokeTestInteractiveHtmlApp(burstOkHtml),
+        smokeTestInteractiveHtmlApp(burstFailHtml),
+        smokeTestInteractiveHtmlApp(burstOkHtml),
+      ]);
+      assert.equal(r1.ok, true);
+      assert.equal(r2.ok, false);
+      assert.match(r2.error ?? '', /TypeError/);
+      assert.match(r2.error ?? '', /script line 2/);
+      assert.equal(r3.ok, true);
+
+      // 3. Zero leftover standby worker processes after disposeSmokeTestWorkerPool()
+      warmSmokeTestWorkerPool(2);
+      disposeSmokeTestWorkerPool();
+      await new Promise((resolve) => setTimeout(resolve, 100));
+
+      if (process.platform !== 'win32') {
+        const psOutput = await new Promise<string>((resolve) => {
+          execFile('ps', ['-o', 'pid=,ppid=,args=', '-A'], { encoding: 'utf8' }, (_err, stdout) => {
+            resolve(stdout ?? '');
+          });
+        });
+        const leftoverWorkers = psOutput
+          .split(/\r?\n/)
+          .filter((line) => {
+            const trimmed = line.trim();
+            if (!trimmed) return false;
+            const parts = trimmed.split(/\s+/);
+            const ppid = Number(parts[1]);
+            return ppid === process.pid && trimmed.includes('hi0-smoke-bootstrap.js');
+          });
+        assert.equal(
+          leftoverWorkers.length,
+          0,
+          `Expected zero leftover smoke-test workers after disposeSmokeTestWorkerPool(), found: ${leftoverWorkers.join('; ')}`,
+        );
+      }
+    } finally {
+      disposeSmokeTestWorkerPool();
     }
   });
 
