@@ -1476,7 +1476,17 @@
 .hi0-spirit-panel__tools {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
+  gap: 3px;
+  min-width: 0;
+  flex-shrink: 0;
+}
+
+.hi0-spirit-panel__header .hi0-stmp--compact {
+  margin-right: 2px;
+}
+
+.hi0-spirit-panel__header .hi0-stmp--compact .hi0-stmp__pill {
+  max-width: 142px;
 }
 
 .hi0-spirit-panel__tool-btn {
@@ -2585,18 +2595,35 @@
   animation: hi0-stmp-in-bottom 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
-.hi0-stmp__popover[data-halign='right'] {
+.hi0-stmp__popover--portal {
+  position: fixed;
+  top: auto;
+  right: auto;
+  bottom: auto;
+  z-index: var(--z-overlay-popover-portal, 6100);
+}
+
+.hi0-stmp__popover[data-halign='right']:not(.hi0-stmp__popover--portal) {
   left: auto;
   right: 0;
   transform-origin: top right;
 }
 
-.hi0-stmp__popover[data-placement='bottom'] {
+.hi0-stmp__popover--portal[data-halign='right'] {
+  transform-origin: top right;
+}
+
+.hi0-stmp__popover[data-placement='bottom']:not(.hi0-stmp__popover--portal) {
   top: calc(100% + 7px);
 }
 
-.hi0-stmp__popover[data-placement='top'] {
+.hi0-stmp__popover[data-placement='top']:not(.hi0-stmp__popover--portal) {
   bottom: calc(100% + 8px);
+  transform-origin: bottom left;
+  animation-name: hi0-stmp-in-top;
+}
+
+.hi0-stmp__popover--portal[data-placement='top'] {
   transform-origin: bottom left;
   animation-name: hi0-stmp-in-top;
 }

@@ -52,6 +52,7 @@ import { LiveSubtitleOverlay } from './LiveSubtitleOverlay';
 import { LiveVoiceAmbientOverlay } from './LiveVoiceAmbientOverlay';
 import { ManagedMarkdown } from './ManagedMarkdown';
 import { ManagedQuestionCard } from './ManagedQuestionCard';
+import { StageModelPopover } from './StageModelPopover';
 import {
   DEFAULT_ORB_STYLE,
   perceivedLuma,
@@ -3434,6 +3435,13 @@ export function SpiritOrbDock({
                   </div>
 
                   <div className="hi0-spirit-panel__tools">
+                    {configured ? (
+                      <StageModelPopover
+                        compact
+                        placement="bottom"
+                        onManageProviders={onOpenAgentSettings}
+                      />
+                    ) : null}
                     <button
                       type="button"
                       className="hi0-spirit-panel__tool-btn hi0-spirit-voice-btn"
