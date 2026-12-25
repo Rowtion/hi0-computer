@@ -969,3 +969,170 @@ test('hub /api/status reports boolean agentConfigured for managed BYOK and exter
   }
 });
 
+test('hub GET /api/clipboard returns guest clipboard text, rejects read-only viewers, and handles missing/failing VM drivers', async () => {
+  assert.equal(isAllowedViewerApiRoute('GET', '/api/clipboard', true), true);
+  assert.equal(isAllowedViewerApiRoute('GET', '/api/clipboard', false), false);
+  assert.equal(isAllowedViewerApiRoute('POST', '/api/clipboard', true), false);
+  assert.equal(isAllowedViewerApiRoute('POST', '/api/clipboard', false), false);
+
+  // 1. Missing VM driver returns 503 with Cache-Control: no-store
+  {
+    const hubNoVm = await createHubServer({ port: 0 });
+    try {
+      const res = await fetch(`${hubNoVm.url}/api/clipboard`, {
+        headers: { 'X-Hi0-Session-Token': hubNoVm.sessionToken },
+      });
+      assert.equal(res.status, 503);
+      assert.equal(res.headers.get('cache-control'), 'no-store');
+      const body = (await res.json()) as { ok: boolean; error?: string };
+      assert.equal(body.ok, false);
+      assert.ok(body.error && body.error.length > 0);
+    } finally {
+      await hubNoVm.close();
+    }
+  }
+
+  // 2. Active VM driver returns guest clipboard text, enforces viewer control scope, and handles errors
+  {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'hi0-clipboard-route-'));
+    const wsDir = join(tmpDir, 'space');
+    mkdirSync(wsDir, { recursive: true });
+    let nextClipboardResult: string | Error = 'copied from guest';
+    const stubVm = {
+      async status() {
+        return {
+          runtime: 'apple-container' as const,
+          vmName: 'hi0-test',
+          image: 'hi0-runtime:v1',
+          vmRunning: true,
+          waylandReady: true,
+          firewallActive: true,
+          blockedCidrs: ['10.0.0.0/8'],
+          workspaceDir: wsDir,
+          apps: [],
+        };
+      },
+      async ensureRunning() {
+        return this.status();
+      },
+      async launchApp() {
+        return { ok: true, pid: 1 };
+      },
+      async reset() {
+        return this.status();
+      },
+      async getGuestClipboard() {
+        if (nextClipboardResult instanceof Error) {
+          throw nextClipboardResult;
+        }
+        return nextClipboardResult;
+      },
+    };
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: join(tmpDir, 'data'),
+      workspaceDir: wsDir,
+      usersStorePath: join(tmpDir, 'users.json'),
+      vm: stubVm,
+    });
+    try {
+      const adminHeaders = {
+        'Content-Type': 'application/json',
+        'X-Hi0-Session-Token': hub.sessionToken,
+      };
+
+      // Unauthenticated request is rejected with 401
+      const unauthRes = await fetch(`${hub.url}/api/clipboard`);
+      assert.equal(unauthRes.status, 401);
+
+      // Full session token succeeds with Cache-Control: no-store
+      const okRes = await fetch(`${hub.url}/api/clipboard`, {
+        headers: { 'X-Hi0-Session-Token': hub.sessionToken },
+      });
+      assert.equal(okRes.status, 200);
+      assert.equal(okRes.headers.get('cache-control'), 'no-store');
+      const okBody = (await okRes.json()) as { ok: boolean; text: string };
+      assert.deepEqual(okBody, { ok: true, text: 'copied from guest' });
+
+      // Mint collaborator (canControl=true) and readonly (canControl=false) viewer tokens
+      const mintViewerToken = async (id: string, trustLevel: 'collaborator' | 'readonly'): Promise<string> => {
+        const uRes = await fetch(`${hub.url}/api/users`, {
+          method: 'POST',
+          headers: adminHeaders,
+          body: JSON.stringify({ id, displayName: id, trustLevel }),
+        });
+        const { token } = (await uRes.json()) as { token: string };
+        const initRes = await fetch(`${hub.url}/mcp?user=${encodeURIComponent(id)}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'initialize',
+            params: {
+              protocolVersion: '2025-03-26',
+              clientInfo: { name: 'antigravity' },
+              capabilities: {
+                extensions: { 'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] } },
+              },
+            },
+          }),
+        });
+        const sid = initRes.headers.get('mcp-session-id')!;
+        const callRes = await fetch(`${hub.url}/mcp?user=${encodeURIComponent(id)}`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+            'Mcp-Session-Id': sid,
+          },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 2,
+            method: 'tools/call',
+            params: { name: 'hi0_execute', arguments: {} },
+          }),
+        });
+        const callJson = (await callRes.json()) as {
+          result: { _meta?: { 'hi0/viewer'?: { token: string } } };
+        };
+        const vt = callJson.result._meta?.['hi0/viewer']?.token;
+        assert.ok(vt, `Expected viewer token for ${id}`);
+        return vt;
+      };
+
+      const rwToken = await mintViewerToken('clip-rw-viewer', 'collaborator');
+      const roToken = await mintViewerToken('clip-ro-viewer', 'readonly');
+
+      const rwRes = await fetch(`${hub.url}/api/clipboard`, {
+        headers: { 'X-Hi0-Viewer-Token': rwToken },
+      });
+      assert.equal(rwRes.status, 200);
+      assert.equal(rwRes.headers.get('cache-control'), 'no-store');
+      assert.deepEqual(await rwRes.json(), { ok: true, text: 'copied from guest' });
+
+      const roRes = await fetch(`${hub.url}/api/clipboard`, {
+        headers: { 'X-Hi0-Viewer-Token': roToken },
+      });
+      assert.equal(roRes.status, 403);
+      const roBody = (await roRes.json()) as { ok: boolean; code?: string };
+      assert.equal(roBody.ok, false);
+      assert.equal(roBody.code, 'FORBIDDEN');
+
+      // VM read failure returns 503 with error message
+      nextClipboardResult = new Error('wl-paste failed');
+      const errRes = await fetch(`${hub.url}/api/clipboard`, {
+        headers: { 'X-Hi0-Session-Token': hub.sessionToken },
+      });
+      assert.equal(errRes.status, 503);
+      assert.equal(errRes.headers.get('cache-control'), 'no-store');
+      const errBody = (await errRes.json()) as { ok: boolean; error?: string };
+      assert.deepEqual(errBody, { ok: false, error: 'wl-paste failed' });
+    } finally {
+      await hub.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+});
+

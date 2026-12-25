@@ -278,6 +278,9 @@ export function isAllowedViewerApiRoute(
   if (m === 'POST' && pathname === '/api/workspace/input') {
     return canControl;
   }
+  if (m === 'GET' && pathname === '/api/clipboard') {
+    return canControl;
+  }
   if (isRead && (pathname === '/api/wallpaper' || pathname.startsWith('/api/wallpaper/'))) {
     return true;
   }
@@ -4023,6 +4026,32 @@ export async function createHubServer(options: HubServerOptions = {}) {
         shellRuns: shellRuns.listRuns(),
       });
       sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/clipboard') {
+      const sendClipboardJson = (status: number, payload: unknown): void => {
+        const body = JSON.stringify(payload);
+        res.writeHead(status, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Length': Buffer.byteLength(body),
+          'Cache-Control': 'no-store',
+        });
+        res.end(body);
+      };
+      if (typeof options.vm?.getGuestClipboard !== 'function') {
+        sendClipboardJson(503, { ok: false, error: 'Guest clipboard is unavailable' });
+        return;
+      }
+      try {
+        const text = await options.vm.getGuestClipboard();
+        sendClipboardJson(200, { ok: true, text: typeof text === 'string' ? text : '' });
+      } catch (err) {
+        sendClipboardJson(503, {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Failed to read guest clipboard',
+        });
+      }
       return;
     }
 

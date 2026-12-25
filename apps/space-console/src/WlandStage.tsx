@@ -78,6 +78,7 @@ import {
   hubFetch,
   requestMcpViewerTokenRefresh,
 } from './lib/hub-auth';
+import { copyTextToClipboard } from './lib/clipboard';
 import { useWslInstaller } from './lib/use-wsl-installer';
 import {
   hasDraggedFiles,
@@ -2988,6 +2989,87 @@ export const WlandStage = memo(function WlandStage({
     };
     el.addEventListener('paste', onExplicitPaste, true);
 
+    // Bridge guest-to-host plain-text copy on explicit user copy/cut gestures
+    // without re-enabling focus-triggered navigator.clipboard.readText() polling.
+    const GUEST_CLIPBOARD_SYNC_DELAY_MS = 100;
+    const GUEST_CLIPBOARD_RETRY_DELAY_MS = 150;
+    let clipboardSyncTimer: number | undefined;
+    let clipboardSyncSeq = 0;
+    let lastSyncedGuestClipboard = '';
+    let isSyncingHostClipboard = false;
+
+    const runGuestClipboardSync = async (seq: number, attempt: number): Promise<void> => {
+      if (cancelled || !instance || isAgentControlRef.current || seq !== clipboardSyncSeq) {
+        return;
+      }
+      try {
+        const res = await hubFetch('/api/clipboard', { cache: 'no-store' });
+        if (cancelled || !instance || isAgentControlRef.current || seq !== clipboardSyncSeq) {
+          return;
+        }
+        if (!res.ok) return;
+        const body = (await res.json()) as { ok?: boolean; text?: unknown };
+        if (cancelled || !instance || isAgentControlRef.current || seq !== clipboardSyncSeq) {
+          return;
+        }
+        const text = typeof body?.text === 'string' ? body.text : '';
+        if (attempt === 0 && (!text || text === lastSyncedGuestClipboard)) {
+          clipboardSyncTimer = window.setTimeout(() => {
+            clipboardSyncTimer = undefined;
+            void runGuestClipboardSync(seq, 1);
+          }, GUEST_CLIPBOARD_RETRY_DELAY_MS);
+          return;
+        }
+        if (!text) return;
+        isSyncingHostClipboard = true;
+        try {
+          const ok = await copyTextToClipboard(text);
+          if (ok) {
+            lastSyncedGuestClipboard = text;
+          }
+        } finally {
+          isSyncingHostClipboard = false;
+        }
+      } catch {
+        // Fail silently when guest clipboard is unavailable or host denies clipboard write.
+      }
+    };
+
+    const scheduleGuestClipboardSync = () => {
+      if (cancelled || !instance || isAgentControlRef.current || isSyncingHostClipboard) return;
+      if (clipboardSyncTimer !== undefined) {
+        window.clearTimeout(clipboardSyncTimer);
+        clipboardSyncTimer = undefined;
+      }
+      clipboardSyncSeq += 1;
+      const seq = clipboardSyncSeq;
+      clipboardSyncTimer = window.setTimeout(() => {
+        clipboardSyncTimer = undefined;
+        void runGuestClipboardSync(seq, 0);
+      }, GUEST_CLIPBOARD_SYNC_DELAY_MS);
+    };
+
+    const onExplicitCopyOrCut = () => {
+      if (cancelled || !instance || isAgentControlRef.current || isSyncingHostClipboard) return;
+      scheduleGuestClipboardSync();
+    };
+
+    const onCopyShortcutKeyDown = (ev: KeyboardEvent) => {
+      if (cancelled || !instance || isAgentControlRef.current || isSyncingHostClipboard) return;
+      if (ev.repeat || ev.isComposing || ev.keyCode === 229 || ev.altKey) return;
+      const key = typeof ev.key === 'string' ? ev.key.toLowerCase() : '';
+      const isCtrlCopyOrCut = ev.ctrlKey && !ev.metaKey && !ev.shiftKey && (key === 'c' || key === 'x');
+      const isMetaCopyOrCut = ev.metaKey && !ev.ctrlKey && !ev.shiftKey && (key === 'c' || key === 'x');
+      const isCtrlShiftCopy = ev.ctrlKey && !ev.metaKey && ev.shiftKey && key === 'c';
+      if (isCtrlCopyOrCut || isMetaCopyOrCut || isCtrlShiftCopy) {
+        scheduleGuestClipboardSync();
+      }
+    };
+
+    el.addEventListener('copy', onExplicitCopyOrCut, true);
+    el.addEventListener('cut', onExplicitCopyOrCut, true);
+    el.addEventListener('keydown', onCopyShortcutKeyDown, true);
+
     // Guard wland's hidden contentEditable IME sink against duplicate `keydown` + `beforeinput(insertText)`
     // character insertion (e.g. CDP/WebView synthetic char dispatch or non-composing text events firing
     // right after a printable `keydown` that wland already forwarded via wl_keyboard.key).
@@ -3046,7 +3128,15 @@ export const WlandStage = memo(function WlandStage({
 
     return () => {
       cancelled = true;
+      clipboardSyncSeq += 1;
+      if (clipboardSyncTimer !== undefined) {
+        window.clearTimeout(clipboardSyncTimer);
+        clipboardSyncTimer = undefined;
+      }
       el.removeEventListener('paste', onExplicitPaste, true);
+      el.removeEventListener('copy', onExplicitCopyOrCut, true);
+      el.removeEventListener('cut', onExplicitCopyOrCut, true);
+      el.removeEventListener('keydown', onCopyShortcutKeyDown, true);
       el.removeEventListener('keydown', onSinkKeyDownCapture, true);
       el.removeEventListener('beforeinput', onSinkBeforeInputCapture, true);
       window.removeEventListener('online', onWakeOrVisible);
