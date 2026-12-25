@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, type ReactNode } from 'react';
 import { useI18n } from './i18n';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from './lib/escape-stack';
 import { DropdownMenu } from './ui';
@@ -68,7 +68,30 @@ export function SystemContextMenu({ menu, onClose }: SystemContextMenuProps) {
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const selectedRef = useRef(false);
 
-  useEscapeLayer(Boolean(menu), ESCAPE_LAYER_PRIORITY.SYSTEM_CONTEXT_MENU, onClose);
+  const restoreTriggerFocus = useCallback(() => {
+    const preferred =
+      (menu?.triggerEl && menu.triggerEl.isConnected ? menu.triggerEl : null) ??
+      (previousFocusRef.current && previousFocusRef.current.isConnected
+        ? previousFocusRef.current
+        : null);
+    if (!preferred) return;
+    const focusNow = () => {
+      if (preferred.isConnected) {
+        preferred.focus({ preventScroll: true });
+      }
+    };
+    focusNow();
+    if (typeof window !== 'undefined') {
+      window.requestAnimationFrame(focusNow);
+    }
+  }, [menu]);
+
+  const handleEscapeDismiss = useCallback(() => {
+    onClose();
+    restoreTriggerFocus();
+  }, [onClose, restoreTriggerFocus]);
+
+  useEscapeLayer(Boolean(menu), ESCAPE_LAYER_PRIORITY.SYSTEM_CONTEXT_MENU, handleEscapeDismiss);
 
   useEffect(() => {
     if (!menu) return;
