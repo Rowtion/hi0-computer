@@ -255,10 +255,13 @@ export function Hi0ActivityApp({
       autoSelectedOnceRef.current = true;
       setGalleryViewActive(true);
     } else if (prevInitialGalleryViewRef.current) {
+      if (!managedViewId && !selectedUserId) {
+        autoSelectedOnceRef.current = false;
+      }
       setGalleryViewActive(false);
     }
     prevInitialGalleryViewRef.current = next;
-  }, [initialGalleryView]);
+  }, [initialGalleryView, managedViewId, selectedUserId]);
 
   useEffect(() => {
     if (!galleryFocusSignal) return;
@@ -266,14 +269,17 @@ export function Hi0ActivityApp({
     setGalleryViewActive(true);
   }, [galleryFocusSignal]);
 
+  const prevSearchFocusSignalRef = useRef(searchFocusSignal ?? 0);
   useEffect(() => {
-    if (!searchFocusSignal) return;
+    if (!searchFocusSignal || searchFocusSignal === prevSearchFocusSignalRef.current) return;
+    prevSearchFocusSignalRef.current = searchFocusSignal;
+    if (galleryViewActive) return;
     if (railCollapsed) setManualCollapsed(false);
     window.requestAnimationFrame(() => {
       searchInputRef.current?.focus();
       searchInputRef.current?.select();
     });
-  }, [searchFocusSignal, railCollapsed]);
+  }, [galleryViewActive, railCollapsed, searchFocusSignal]);
 
   useEffect(() => {
     const el = shellRef.current;
