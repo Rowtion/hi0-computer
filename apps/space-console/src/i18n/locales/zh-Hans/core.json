@@ -239,6 +239,7 @@
   "onboarding.voice.missionPromptHn": "快速检索今天 Hacker News 首页最热门的技术项目，提炼核心亮点与链接，直接以交互式 ```hi0-ui``` 可视化简报卡片呈现。",
   "onboarding.voice.missionPromptBriefing": "快速检索今天的本地天气与最值得关注的科技头条，直接以交互式 ```hi0-ui``` 可视化早报卡片呈现。",
   "onboarding.voice.dismissMissionsAria": "关闭任务建议",
+  "onboarding.voice.continueToDesktop": "进入桌面",
   "errorBoundary.surfaceTitle": "{{surface}}遇到意外错误",
   "errorBoundary.surfaceHint": "当前桌面会话未受影响，你可以重试或关闭此面板。",
   "errorBoundary.surfaceHintNoClose": "当前桌面会话未受影响，可以尝试重新加载此面板。",
