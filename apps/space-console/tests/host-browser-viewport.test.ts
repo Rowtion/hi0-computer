@@ -1820,6 +1820,50 @@ test('Spatial Overview Canvas multi-window 1280x800 Fit-All tiling + obstacle av
     /\.hi0-browser-stage-track\s*\{[^}]*overscroll-behavior:\s*contain/s,
   );
 
+  // 9b. Compositor-only opacity aura pulse (no box-shadow keyframes, no box-shadow/filter card transitions, reduced-motion safe)
+  const auraKeyframesMatch = browserCss.match(
+    /@keyframes\s+hi0CardAuraPulse\s*\{[\s\S]*?\n\}/,
+  );
+  assert.ok(auraKeyframesMatch, '@keyframes hi0CardAuraPulse must exist in hi0-browser.css');
+  assert.match(auraKeyframesMatch[0], /opacity\s*:\s*0\.38\b/);
+  assert.match(auraKeyframesMatch[0], /opacity\s*:\s*1\b/);
+  assert.doesNotMatch(
+    auraKeyframesMatch[0],
+    /box-shadow\s*:/i,
+    '@keyframes hi0CardAuraPulse must animate opacity only, never box-shadow',
+  );
+
+  const spatialCardBaseMatch = browserCss.match(/\.hi0-browser-spatial-card\s*\{[^}]*\}/s);
+  assert.ok(spatialCardBaseMatch, '.hi0-browser-spatial-card base rule must exist');
+  const spatialCardTransitionMatch = spatialCardBaseMatch[0].match(/transition\s*:[^;]+;/s);
+  assert.ok(spatialCardTransitionMatch, '.hi0-browser-spatial-card must declare transition');
+  assert.match(spatialCardTransitionMatch[0], /\btransform\b/);
+  assert.match(spatialCardTransitionMatch[0], /\bopacity\b/);
+  assert.match(spatialCardTransitionMatch[0], /\bborder-color\b/);
+  assert.doesNotMatch(spatialCardTransitionMatch[0], /\bbox-shadow\b/);
+  assert.doesNotMatch(spatialCardTransitionMatch[0], /\bfilter\b/);
+
+  assert.match(
+    browserCss,
+    /\.hi0-browser-spatial-card\[data-ai-active='true'\]::after\s*\{[^}]*position:\s*absolute[^}]*inset:\s*0[^}]*border-radius:\s*inherit[^}]*pointer-events:\s*none[^}]*will-change:\s*opacity[^}]*box-shadow:\s*inset/s,
+  );
+  assert.match(
+    browserCss,
+    /\.hi0-spatial-deliverable\[data-streaming='true'\]::after\s*\{[^}]*position:\s*absolute[^}]*inset:\s*0[^}]*border-radius:\s*inherit[^}]*pointer-events:\s*none[^}]*will-change:\s*opacity[^}]*box-shadow:\s*inset/s,
+  );
+  assert.match(
+    browserCss,
+    /@media\s*\(prefers-reduced-motion:\s*no-preference\)\s*\{\s*\.hi0-browser-spatial-card\[data-ai-active='true'\]::after\s*\{[^}]*animation:\s*hi0CardAuraPulse/s,
+  );
+  assert.match(
+    browserCss,
+    /@media\s*\(prefers-reduced-motion:\s*no-preference\)\s*\{\s*\.hi0-spatial-deliverable\[data-streaming='true'\]::after\s*\{[^}]*animation:\s*hi0CardAuraPulse/s,
+  );
+  assert.match(
+    browserCss,
+    /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?\.hi0-browser-spatial-card\[data-ai-active='true'\]::after[\s\S]*?\.hi0-spatial-deliverable\[data-streaming='true'\]::after[\s\S]*?animation:\s*none\s*;/s,
+  );
+
   // 10. Zero-overlap obstacle avoidance across tall center outputs + 12 simultaneous tabs across all 6 magnetic anchors
   const twelveIds = Array.from({ length: 12 }, (_, i) => `tab-${i + 1}`);
   const fullCanvasBounds = { left: 29, top: 138, right: 1411, bottom: 876 };
