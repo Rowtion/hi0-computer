@@ -18,6 +18,7 @@ import type { CdpCommandResult, CdpTarget, LaunchAppResult } from './vm-driver.j
 export interface LiveReflexVmLike {
   launchApp(app: string, args?: string[]): Promise<LaunchAppResult>;
   cdpTargets?(cdpPort?: number): Promise<CdpTarget[]>;
+  isCdpTargetsKnownUnsupported?(): boolean;
   cdpCommand?<T = unknown>(
     method: string,
     params?: Record<string, unknown>,
@@ -962,7 +963,10 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
           await vm.cdpCommand!('Target.activateTarget', { targetId }).catch(() => undefined);
           await vm.cdpCommand!('Page.bringToFront', {}, targetId).catch(() => undefined);
         },
-        cdpTargets: () => (vm.cdpTargets ? vm.cdpTargets().catch(() => []) : Promise.resolve([])),
+        cdpTargets: () =>
+          vm.cdpTargets && !vm.isCdpTargetsKnownUnsupported?.()
+            ? vm.cdpTargets().catch(() => [])
+            : Promise.resolve([]),
         cdpCommand: <T = unknown>(
           method: string,
           params?: Record<string, unknown>,
