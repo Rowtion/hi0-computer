@@ -18,6 +18,7 @@ import {
   computeFileSha256,
   downloadParallelRanges,
   downloadSingleStream,
+  type DownloadParallelRangesResult,
 } from './download-manager.js';
 import { proxyFetch } from './proxy-fetch.js';
 import {
@@ -1387,7 +1388,7 @@ export class RuntimeBootstrapManager {
             if (staged.compression === 'gzip' && !supportsGzipArchive) {
               createdDecompressedFile = true;
               await pipeline(
-                createReadStream(stagedArchivePath),
+                createReadStream(stagedArchivePath, { highWaterMark: 1024 * 1024 }),
                 createGunzip(),
                 createWriteStream(decompressedPath),
                 { signal },
@@ -1497,7 +1498,7 @@ export class RuntimeBootstrapManager {
         if (bundledImage.isGzip && !supportsGzipArchive) {
           createdDecompressedFile = true;
           await pipeline(
-            createReadStream(bundledImage.archivePath),
+            createReadStream(bundledImage.archivePath, { highWaterMark: 1024 * 1024 }),
             createGunzip(),
             createWriteStream(decompressedPath),
             { signal },
@@ -1712,8 +1713,11 @@ export class RuntimeBootstrapManager {
             try {
               inlineSha256 = undefined;
               inlineDownloadedBytes = 0;
-              const usedParallel = await this.tryDownloadParallel(url, partPath, manifest.sizeBytes ?? 0, signal);
-              if (!usedParallel) {
+              const parallelRes = await this.tryDownloadParallel(url, partPath, manifest.sizeBytes ?? 0, signal);
+              if (parallelRes.completed) {
+                inlineSha256 = parallelRes.sha256;
+                inlineDownloadedBytes = parallelRes.downloadedBytes;
+              } else {
                 const streamRes = await this.downloadWithResume(url, partPath, manifest.sizeBytes ?? 0, signal);
                 inlineSha256 = streamRes.sha256;
                 inlineDownloadedBytes = streamRes.downloadedBytes;
@@ -1805,7 +1809,7 @@ export class RuntimeBootstrapManager {
         if (isGzip && !supportsGzipArchive) {
           createdDecompressedFile = true;
           await pipeline(
-            createReadStream(partPath),
+            createReadStream(partPath, { highWaterMark: 1024 * 1024 }),
             createGunzip(),
             createWriteStream(decompressedPath),
             { signal },
@@ -2035,7 +2039,7 @@ export class RuntimeBootstrapManager {
     partPath: string,
     manifestSizeBytes: number,
     outerSignal: AbortSignal,
-  ): Promise<boolean> {
+  ): Promise<DownloadParallelRangesResult> {
     return downloadParallelRanges({
       url,
       destPath: partPath,
@@ -2274,6 +2278,8 @@ export class RuntimeBootstrapManager {
       this.patch({ backgroundUpdateStatus: 'downloading' });
 
       let downloaded = false;
+      let inlineSha256: string | undefined;
+      let inlineDownloadedBytes = 0;
       const MAX_URL_AUTO_RESUMES = 4;
       for (const url of candidateUrls) {
         if (isBgStale()) return;
@@ -2281,7 +2287,9 @@ export class RuntimeBootstrapManager {
           if (isBgStale()) return;
           const beforeBytes = existsSync(partPath) ? statSync(partPath).size : 0;
           try {
-            const usedParallel = await downloadParallelRanges({
+            inlineSha256 = undefined;
+            inlineDownloadedBytes = 0;
+            const parallelRes = await downloadParallelRanges({
               url,
               destPath: partPath,
               fetchFn: this.fetchFn,
@@ -2296,7 +2304,10 @@ export class RuntimeBootstrapManager {
               validateRedirectUrl: this.validateDownloadUrl,
               maxRedirects: 5,
             });
-            if (!usedParallel) {
+            if (parallelRes.completed) {
+              inlineSha256 = parallelRes.sha256;
+              inlineDownloadedBytes = parallelRes.downloadedBytes;
+            } else {
               const res = await downloadSingleStream({
                 url,
                 destPath: partPath,
@@ -2311,6 +2322,8 @@ export class RuntimeBootstrapManager {
               if (res.totalBytes > 0 && res.downloadedBytes < res.totalBytes) {
                 throw new Error(`Incomplete background download (${res.downloadedBytes}/${res.totalBytes})`);
               }
+              inlineSha256 = res.sha256;
+              inlineDownloadedBytes = res.downloadedBytes;
             }
             downloaded = true;
             break;
@@ -2340,7 +2353,11 @@ export class RuntimeBootstrapManager {
       this.patch({ backgroundUpdateStatus: 'verifying' });
       let actualSha = '';
       try {
-        actualSha = (await computeFileSha256(partPath)).toLowerCase();
+        if (inlineSha256 && statSync(partPath).size === inlineDownloadedBytes) {
+          actualSha = inlineSha256;
+        } else {
+          actualSha = (await computeFileSha256(partPath)).toLowerCase();
+        }
       } catch {
         actualSha = '';
       }

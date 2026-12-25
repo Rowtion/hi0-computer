@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -867,7 +867,7 @@ test('downloadParallelRanges preserves completed .chunks.json so retries do not 
       });
     };
 
-    const ok1 = await downloadParallelRanges({
+    const res1 = await downloadParallelRanges({
       url: 'https://dl.hi0.app/runtime.tar.gz',
       destPath,
       fetchFn: fakeFetch,
@@ -876,13 +876,15 @@ test('downloadParallelRanges preserves completed .chunks.json so retries do not 
       chunkSizeBytes: 1024,
       concurrency: 2,
     });
-    assert.equal(ok1, true);
+    assert.equal(res1.completed, true);
+    assert.equal(res1.downloadedBytes, payload.length);
+    assert.equal(res1.sha256, createHash('sha256').update(payload).digest('hex'));
     assert.equal(rangeGets, 4);
     assert.equal(existsSync(`${destPath}.chunks.json`), true, '.chunks.json must be preserved with completed marker');
     assert.equal(Buffer.compare(readFileSync(destPath), payload), 0);
 
-    // Retry should see completed metadata and perform 0 Range GETs without truncating destPath
-    const ok2 = await downloadParallelRanges({
+    // Retry should see completed metadata and perform 0 Range GETs without truncating destPath (and omit inline sha256)
+    const res2 = await downloadParallelRanges({
       url: 'https://dl.hi0.app/runtime.tar.gz',
       destPath,
       fetchFn: fakeFetch,
@@ -891,7 +893,9 @@ test('downloadParallelRanges preserves completed .chunks.json so retries do not 
       chunkSizeBytes: 1024,
       concurrency: 2,
     });
-    assert.equal(ok2, true);
+    assert.equal(res2.completed, true);
+    assert.equal(res2.downloadedBytes, payload.length);
+    assert.equal(res2.sha256, undefined);
     assert.equal(rangeGets, 4, 'retry must not re-fetch or truncate completed parallel download');
     assert.equal(Buffer.compare(readFileSync(destPath), payload), 0);
   } finally {
@@ -2641,4 +2645,203 @@ test('RuntimeBootstrapManager rejects untrusted manifest URLs and blocks 302 red
     await new Promise<void>((resolveClose) => probeServer.close(() => resolveClose()));
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('RuntimeBootstrapManager skips computeFileSha256 on fresh foreground and background downloads while rejecting tampered bytes', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-inline-sha-'));
+  try {
+    const payloadV1 = Buffer.from('runtime-image-v1-inline-sha-payload', 'utf8');
+    const shaV1 = createHash('sha256').update(payloadV1).digest('hex');
+    const payloadV2 = Buffer.from('runtime-image-v2-bg-inline-sha-payload', 'utf8');
+    const shaV2 = createHash('sha256').update(payloadV2).digest('hex');
+
+    const readStreamPaths: string[] = [];
+    const realCreateReadStream = fs.createReadStream.bind(fs);
+    t.mock.method(fs, 'createReadStream', (p: Parameters<typeof fs.createReadStream>[0], opts?: Parameters<typeof fs.createReadStream>[1]) => {
+      readStreamPaths.push(String(p));
+      return realCreateReadStream(p, opts);
+    });
+
+    // 1. Fresh foreground download skips computeFileSha256 and imports successfully
+    let loadedCount = 0;
+    const driver1: RuntimeBootstrapDriver = {
+      image: 'hi0-runtime:v1',
+      runtime: 'docker',
+      supportsGzipArchive: true,
+      async checkContainerCli() {
+        return true;
+      },
+      async ensureSystemStarted() {},
+      async hasImage() {
+        return loadedCount > 0;
+      },
+      async loadImageArchive() {
+        loadedCount += 1;
+      },
+      async ensureRunning() {
+        return { vmRunning: true, waylandReady: true };
+      },
+    };
+
+    const mgr1 = new RuntimeBootstrapManager({
+      driver: driver1,
+      cacheDir: join(dir, 'fg-ok'),
+      manifestUrl: 'https://dl.hi0.app/runtime/v1/manifest.json',
+      fetchFn: async (input) => {
+        const url = String(input);
+        if (url.endsWith('/manifest.json')) {
+          return new Response(
+            JSON.stringify({
+              image: 'hi0-runtime:v1',
+              arch: 'arm64',
+              version: '1.0.0',
+              url: 'https://dl.hi0.app/runtime/v1/image.tar',
+              sizeBytes: payloadV1.length,
+              sha256: shaV1,
+              compression: 'none',
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return new Response(payloadV1, {
+          status: 200,
+          headers: { 'content-length': String(payloadV1.length) },
+        });
+      },
+    });
+    const snap1 = await mgr1.start();
+    assert.equal(snap1.phase, 'ready');
+    assert.equal(loadedCount, 1);
+    assert.equal(readStreamPaths.length, 0, 'Foreground fresh download must skip computeFileSha256');
+
+    // 2. Background update skips computeFileSha256 on fresh download and stages the archive
+    const bgCacheDir = join(dir, 'bg-ok');
+    mkdirSync(bgCacheDir, { recursive: true });
+    writeFileSync(
+      join(bgCacheDir, RUNTIME_IMAGE_STATE_FILENAME),
+      JSON.stringify({
+        image: 'hi0-runtime:v1',
+        arch: 'arm64',
+        version: '1.0.0',
+        sha256: shaV1,
+        installedAt: new Date().toISOString(),
+      }),
+    );
+
+    const driver2: RuntimeBootstrapDriver = {
+      image: 'hi0-runtime:v1',
+      runtime: 'docker',
+      supportsGzipArchive: true,
+      async checkContainerCli() {
+        return true;
+      },
+      async ensureSystemStarted() {},
+      async hasImage() {
+        return true;
+      },
+      async loadImageArchive() {},
+      async ensureRunning() {
+        return { vmRunning: true, waylandReady: true };
+      },
+    };
+
+    const mgr2 = new RuntimeBootstrapManager({
+      driver: driver2,
+      cacheDir: bgCacheDir,
+      manifestUrl: 'https://dl.hi0.app/runtime/v1/manifest.json',
+      fetchFn: async (input) => {
+        const url = String(input);
+        if (url.endsWith('/manifest.json')) {
+          return new Response(
+            JSON.stringify({
+              image: 'hi0-runtime:v1',
+              arch: 'arm64',
+              version: '2.0.0',
+              url: 'https://dl.hi0.app/runtime/v2/image.tar',
+              sizeBytes: payloadV2.length,
+              sha256: shaV2,
+              compression: 'none',
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return new Response(payloadV2, {
+          status: 200,
+          headers: { 'content-length': String(payloadV2.length) },
+        });
+      },
+    });
+    const snap2 = await mgr2.start();
+    assert.equal(snap2.phase, 'ready');
+    // Wait for background update to finish staging
+    for (let i = 0; i < 50; i += 1) {
+      if (mgr2.getSnapshot().stagedUpdateReady) break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(mgr2.getSnapshot().stagedUpdateReady, true);
+    assert.equal(mgr2.getSnapshot().stagedUpdateVersion, '2.0.0');
+    assert.equal(readStreamPaths.length, 0, 'Background fresh download must skip computeFileSha256');
+
+    // 3. Tampered foreground download must still fail with CHECKSUM_MISMATCH before loadImageArchive
+    let loadedTampered = false;
+    const mgr3 = new RuntimeBootstrapManager({
+      driver: {
+        ...driver1,
+        async hasImage() {
+          return false;
+        },
+        async loadImageArchive() {
+          loadedTampered = true;
+        },
+      },
+      cacheDir: join(dir, 'fg-tampered'),
+      manifestUrl: 'https://dl.hi0.app/runtime/v1/manifest.json',
+      fetchFn: async (input) => {
+        const url = String(input);
+        if (url.endsWith('/manifest.json')) {
+          return new Response(
+            JSON.stringify({
+              image: 'hi0-runtime:v1',
+              arch: 'arm64',
+              version: '1.0.0',
+              url: 'https://dl.hi0.app/runtime/v1/tampered.tar',
+              sizeBytes: payloadV1.length,
+              sha256: shaV1,
+              compression: 'none',
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        const tampered = Buffer.from(payloadV1);
+        tampered[0] ^= 0xff;
+        return new Response(tampered, {
+          status: 200,
+          headers: { 'content-length': String(tampered.length) },
+        });
+      },
+    });
+    const snap3 = await mgr3.start();
+    assert.equal(snap3.phase, 'error');
+    assert.equal(snap3.errorCode, 'CHECKSUM_MISMATCH');
+    assert.equal(loadedTampered, false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('runtime-bootstrap.ts and vm-driver.ts configure 1 MB highWaterMark on archive read streams', () => {
+  const bootstrapSrc = readFileSync(resolve(import.meta.dirname, '../src/runtime-bootstrap.ts'), 'utf8');
+  const vmDriverSrc = readFileSync(resolve(import.meta.dirname, '../src/vm-driver.ts'), 'utf8');
+
+  const bootstrapMatches = bootstrapSrc.match(/createReadStream\([^)]+highWaterMark:\s*1024\s*\*\s*1024/g) ?? [];
+  assert.equal(
+    bootstrapMatches.length,
+    3,
+    `Expected all 3 gzip decompression createReadStream calls in runtime-bootstrap.ts to set 1 MB highWaterMark, found ${bootstrapMatches.length}`,
+  );
+  assert.match(
+    vmDriverSrc,
+    /createReadStream\(tarPath,\s*\{\s*highWaterMark:\s*1024\s*\*\s*1024\s*\}\)/,
+    'Expected AppleContainerVmDriver.loadImageArchive to set 1 MB highWaterMark',
+  );
 });

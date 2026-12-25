@@ -4,22 +4,20 @@ import { createHash, randomBytes } from 'node:crypto';
 import {
   chmodSync,
   closeSync,
-  copyFileSync,
+  constants as fsConstants,
   createReadStream,
   existsSync,
-  lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
   readFileSync,
-  readlinkSync,
   readSync,
   renameSync,
   rmSync,
   statSync,
-  symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import * as fsp from 'node:fs/promises';
 import { cpus as osCpus, totalmem as osTotalmem } from 'node:os';
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { pipeline } from 'node:stream/promises';
@@ -483,36 +481,89 @@ function isPathInsideOrEqual(candidate: string, root: string): boolean {
   return rel !== '' && !rel.startsWith('..') && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
-function copyDirectoryTreeSafe(
+const REFLINK_FALLBACK_ERROR_CODES = new Set(['ENOTSUP', 'EXDEV', 'ENOSYS', 'EPERM', 'EINVAL']);
+const DEFAULT_COPY_CONCURRENCY = 16;
+
+async function copyFileWithReflink(
+  srcPath: string,
+  destPath: string,
+  copyFileImpl: typeof fsp.copyFile = fsp.copyFile,
+): Promise<void> {
+  try {
+    await copyFileImpl(srcPath, destPath, fsConstants.COPYFILE_FICLONE);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code && REFLINK_FALLBACK_ERROR_CODES.has(code)) {
+      await copyFileImpl(srcPath, destPath);
+      return;
+    }
+    throw err;
+  }
+}
+
+export async function copyDirectoryTreeSafe(
   srcDir: string,
   destDir: string,
   options: {
     skipPaths?: readonly string[];
     maxBytes?: number;
     usedBytesRef?: { total: number };
+    concurrency?: number;
+    copyFile?: typeof fsp.copyFile;
   } = {},
-): void {
-  mkdirSync(destDir, { recursive: true });
-  if (!existsSync(srcDir)) return;
+): Promise<void> {
+  await fsp.mkdir(destDir, { recursive: true });
+  try {
+    await fsp.lstat(srcDir);
+  } catch {
+    return;
+  }
   const resolvedSrcRoot = resolve(srcDir);
   const skipResolved = (options.skipPaths ?? []).map((p) => resolve(p));
   const usedBytesRef = options.usedBytesRef ?? { total: 0 };
-  const walk = (currentSrc: string, currentDest: string): void => {
+  const concurrency = Math.max(1, Math.floor(options.concurrency ?? DEFAULT_COPY_CONCURRENCY));
+  const copyFileImpl = options.copyFile ?? fsp.copyFile;
+  const inFlight = new Set<Promise<void>>();
+  let firstError: unknown = null;
+
+  const scheduleFileCopy = async (srcPath: string, destPath: string): Promise<void> => {
+    while (inFlight.size >= concurrency && !firstError) {
+      await Promise.race(inFlight);
+    }
+    if (firstError) return;
+    const task = (async () => {
+      await fsp.mkdir(dirname(destPath), { recursive: true });
+      await copyFileWithReflink(srcPath, destPath, copyFileImpl);
+    })()
+      .catch((err) => {
+        if (!firstError) {
+          firstError = err;
+        }
+      })
+      .finally(() => {
+        inFlight.delete(task);
+      });
+    inFlight.add(task);
+  };
+
+  const walk = async (currentSrc: string, currentDest: string): Promise<void> => {
+    if (firstError) return;
     let entries: string[];
     try {
-      entries = readdirSync(currentSrc);
+      entries = await fsp.readdir(currentSrc);
     } catch {
       return;
     }
     for (const entry of entries) {
+      if (firstError) return;
       const srcPath = join(currentSrc, entry);
       const resolvedSrc = resolve(srcPath);
       if (skipResolved.some((skip) => resolvedSrc === skip || isPathInsideOrEqual(resolvedSrc, skip))) {
         continue;
       }
-      let lst: ReturnType<typeof lstatSync>;
+      let lst: Awaited<ReturnType<typeof fsp.lstat>>;
       try {
-        lst = lstatSync(srcPath);
+        lst = await fsp.lstat(srcPath);
       } catch {
         continue;
       }
@@ -523,7 +574,7 @@ function copyDirectoryTreeSafe(
         // absolute or outside-root symlinks to prevent host path exfiltration / loops.
         let linkTarget: string;
         try {
-          linkTarget = readlinkSync(srcPath);
+          linkTarget = await fsp.readlink(srcPath);
         } catch {
           continue;
         }
@@ -534,17 +585,17 @@ function copyDirectoryTreeSafe(
         if (!isPathInsideOrEqual(resolvedTarget, resolvedSrcRoot)) {
           continue;
         }
-        mkdirSync(dirname(destPath), { recursive: true });
+        await fsp.mkdir(dirname(destPath), { recursive: true });
         try {
-          symlinkSync(linkTarget, destPath);
+          await fsp.symlink(linkTarget, destPath);
         } catch {
           // Best-effort symlink copy on filesystems without symlink permissions
         }
         continue;
       }
       if (lst.isDirectory()) {
-        mkdirSync(destPath, { recursive: true });
-        walk(srcPath, destPath);
+        await fsp.mkdir(destPath, { recursive: true });
+        await walk(srcPath, destPath);
       } else if (lst.isFile()) {
         usedBytesRef.total += lst.size;
         if (options.maxBytes !== undefined && usedBytesRef.total > options.maxBytes) {
@@ -554,51 +605,43 @@ function copyDirectoryTreeSafe(
             400,
           );
         }
-        mkdirSync(dirname(destPath), { recursive: true });
-        copyFileSync(srcPath, destPath);
+        await scheduleFileCopy(srcPath, destPath);
       }
     }
   };
-  walk(srcDir, destDir);
+
+  try {
+    await walk(srcDir, destDir);
+  } catch (err) {
+    if (!firstError) {
+      firstError = err;
+    }
+  } finally {
+    if (inFlight.size > 0) {
+      await Promise.allSettled(inFlight);
+    }
+  }
+  if (firstError) {
+    throw firstError;
+  }
 }
 
-function computeDirectorySizeBytes(dirPath: string): number {
-  if (!existsSync(dirPath)) return 0;
-  let total = 0;
-  const walk = (current: string): void => {
-    let entries: string[];
-    try {
-      entries = readdirSync(current);
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      const fullPath = join(current, entry);
-      let lst: ReturnType<typeof lstatSync>;
-      try {
-        lst = lstatSync(fullPath);
-      } catch {
-        continue;
-      }
-      if (lst.isSymbolicLink()) continue;
-      if (lst.isDirectory()) {
-        walk(fullPath);
-      } else if (lst.isFile()) {
-        total += lst.size;
-      }
-    }
-  };
-  walk(dirPath);
-  return total;
+interface StagedDirectoryRestore {
+  commit: () => Promise<void>;
+  rollback: () => Promise<void>;
 }
 
-function restoreDirectoryTreeStaged(
+export async function restoreDirectoryTreeStaged(
   snapshotSourceDir: string,
   targetDir: string,
-): { commit: () => void; rollback: () => void } {
+  options?: {
+    concurrency?: number;
+    copyFile?: typeof fsp.copyFile;
+  },
+): Promise<StagedDirectoryRestore> {
   const resolvedTarget = resolve(targetDir);
   const parent = dirname(resolvedTarget);
-  mkdirSync(parent, { recursive: true });
+  await fsp.mkdir(parent, { recursive: true });
   const token = `${Date.now()}-${randomBytes(3).toString('hex')}`;
   const stagedDir = join(parent, `.hi0-restore-stage-${token}`);
   const backupDir = join(parent, `.hi0-restore-backup-${token}`);
@@ -606,7 +649,7 @@ function restoreDirectoryTreeStaged(
   let hadExisting = false;
 
   try {
-    copyDirectoryTreeSafe(snapshotSourceDir, stagedDir);
+    await copyDirectoryTreeSafe(snapshotSourceDir, stagedDir, options);
     if (existsSync(resolvedTarget)) {
       hadExisting = true;
       renameSync(resolvedTarget, backupDir);
@@ -615,7 +658,7 @@ function restoreDirectoryTreeStaged(
     swapped = true;
   } catch (err) {
     try {
-      rmSync(stagedDir, { recursive: true, force: true });
+      await fsp.rm(stagedDir, { recursive: true, force: true });
     } catch {
       // Ignore cleanup errors
     }
@@ -630,19 +673,19 @@ function restoreDirectoryTreeStaged(
   }
 
   return {
-    commit: () => {
+    commit: async () => {
       if (existsSync(backupDir)) {
         try {
-          rmSync(backupDir, { recursive: true, force: true });
+          await fsp.rm(backupDir, { recursive: true, force: true });
         } catch {
           // Best-effort cleanup
         }
       }
     },
-    rollback: () => {
+    rollback: async () => {
       if (!swapped) return;
       try {
-        rmSync(resolvedTarget, { recursive: true, force: true });
+        await fsp.rm(resolvedTarget, { recursive: true, force: true });
       } catch {
         // Ignore
       }
@@ -896,6 +939,8 @@ export abstract class BaseHttpGuestVmDriver {
   private systemStartedCache: { expiresAt: number } | null = null;
   private pendingSystemStarted: Promise<void> | null = null;
   private vmRunningCache: { value: boolean; expiresAt: number } | null = null;
+  private cdpTargetsUnsupported = false;
+  private cdpTargetsCacheGeneration = 0;
 
   protected appliedCpus: number;
   protected appliedMemory: string;
@@ -1167,8 +1212,14 @@ export abstract class BaseHttpGuestVmDriver {
     return Boolean(this.systemStartedCache && this.isProbeCacheFresh(this.systemStartedCache.expiresAt));
   }
 
+  isCdpTargetsKnownUnsupported(): boolean {
+    return this.cdpTargetsUnsupported;
+  }
+
   invalidateProbeCache(opts?: { keepEngine?: boolean }): void {
     this.vmRunningCache = null;
+    this.cdpTargetsUnsupported = false;
+    this.cdpTargetsCacheGeneration += 1;
     if (!opts?.keepEngine) {
       this.engineDiagnosticsCache = null;
       this.pendingEngineDiagnostics = null;
@@ -1977,12 +2028,22 @@ export abstract class BaseHttpGuestVmDriver {
 
   async cdpTargets(cdpPort?: number): Promise<CdpTarget[]> {
     const validPort = this.validateOptionalCdpPort(cdpPort);
+    if (this.cdpTargetsUnsupported) {
+      return [];
+    }
+    const generation = this.cdpTargetsCacheGeneration;
     const query = validPort !== undefined ? `?port=${encodeURIComponent(String(validPort))}` : '';
     const res = await fetch(`http://127.0.0.1:${this.launcherPort}/cdp/targets${query}`, {
       headers: this.launcherHeaders(),
       signal: AbortSignal.timeout(5_000),
     });
     if (!res.ok) {
+      if (
+        (res.status === 404 || res.status === 405 || res.status === 501) &&
+        generation === this.cdpTargetsCacheGeneration
+      ) {
+        this.cdpTargetsUnsupported = true;
+      }
       return [];
     }
     const body = (await res.json()) as { ok?: boolean; targets?: CdpTarget[] };
@@ -2972,7 +3033,7 @@ export abstract class BaseHttpGuestVmDriver {
 
       // Snapshot userStateDir
       const stateRelDir = 'user-state';
-      copyDirectoryTreeSafe(this.userStateDir, join(snapshotDir, stateRelDir), {
+      await copyDirectoryTreeSafe(this.userStateDir, join(snapshotDir, stateRelDir), {
         skipPaths: [snapshotsRoot],
         maxBytes: remainingHostBudgetBytes,
         usedBytesRef,
@@ -2982,18 +3043,14 @@ export abstract class BaseHttpGuestVmDriver {
       let workspaceRelDir: string | undefined;
       if (includeWorkspace) {
         workspaceRelDir = 'workspace';
-        copyDirectoryTreeSafe(this.workspaceDir, join(snapshotDir, workspaceRelDir), {
+        await copyDirectoryTreeSafe(this.workspaceDir, join(snapshotDir, workspaceRelDir), {
           skipPaths: [snapshotsRoot],
           maxBytes: remainingHostBudgetBytes,
           usedBytesRef,
         });
       }
 
-      const dirBytes = computeDirectorySizeBytes(snapshotDir);
-      const sizeBytes =
-        runtimeSnap.artifactType === 'oci-image'
-          ? dirBytes + Math.max(0, runtimeSnap.runtimeBytes)
-          : Math.max(dirBytes, runtimeSnap.runtimeBytes);
+      const sizeBytes = usedBytesRef.total + Math.max(0, runtimeSnap.runtimeBytes);
 
       const manifest: VmSnapshotInfo = {
         id,
@@ -3019,7 +3076,7 @@ export abstract class BaseHttpGuestVmDriver {
       return manifest;
     } catch (err) {
       try {
-        rmSync(snapshotDir, { recursive: true, force: true });
+        await fsp.rm(snapshotDir, { recursive: true, force: true });
       } catch {
         // Ignore cleanup errors
       }
@@ -3057,19 +3114,19 @@ export abstract class BaseHttpGuestVmDriver {
     this.invalidateProbeCache({ keepEngine: true });
     await this.ensureSystemStarted();
 
-    const rollbacks: Array<{ commit: () => void; rollback: () => void }> = [];
+    const rollbacks: StagedDirectoryRestore[] = [];
     try {
       // Stage host state and optional workspace directories with rollback backups first
       if (manifest.stateDir) {
         const srcState = join(snapshotDir, manifest.stateDir);
         if (existsSync(srcState)) {
-          rollbacks.push(restoreDirectoryTreeStaged(srcState, this.userStateDir));
+          rollbacks.push(await restoreDirectoryTreeStaged(srcState, this.userStateDir));
         }
       }
       if (manifest.includesWorkspace && manifest.workspaceDir) {
         const srcWorkspace = join(snapshotDir, manifest.workspaceDir);
         if (existsSync(srcWorkspace)) {
-          rollbacks.push(restoreDirectoryTreeStaged(srcWorkspace, this.workspaceDir));
+          rollbacks.push(await restoreDirectoryTreeStaged(srcWorkspace, this.workspaceDir));
         }
       }
 
@@ -3077,7 +3134,7 @@ export abstract class BaseHttpGuestVmDriver {
       await this.restoreRuntimeSnapshotUnlocked(manifest, snapshotDir);
 
       for (const tx of rollbacks) {
-        tx.commit();
+        await tx.commit();
       }
       this.setPausedState(false);
       this.shellPromptApplied = false;
@@ -3086,7 +3143,7 @@ export abstract class BaseHttpGuestVmDriver {
       return await this.waitForGuestReadyUnlocked();
     } catch (err) {
       for (const tx of rollbacks.reverse()) {
-        tx.rollback();
+        await tx.rollback();
       }
       this.invalidateStatusCache();
       this.resetShellDispatcher();
@@ -3117,7 +3174,7 @@ export abstract class BaseHttpGuestVmDriver {
     try {
       await this.deleteRuntimeSnapshotUnlocked(manifest, snapshotDir);
     } finally {
-      rmSync(snapshotDir, { recursive: true, force: true });
+      await fsp.rm(snapshotDir, { recursive: true, force: true });
     }
     return { deleted: true, id };
   }
@@ -3927,24 +3984,65 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
     return `hi0-snapshot:${snapshotId.toLowerCase()}`;
   }
 
+  private parseInspectedImageSizeBytes(raw: string): number {
+    const trimmed = raw.trim();
+    if (!trimmed) return 0;
+    if (/^\d+$/.test(trimmed)) {
+      const parsed = Number.parseInt(trimmed, 10);
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+    }
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      const entry = (Array.isArray(parsed) ? parsed[0] : parsed) as Record<string, unknown> | undefined;
+      if (!entry || typeof entry !== 'object') return 0;
+      const directSize =
+        typeof entry.size === 'number'
+          ? entry.size
+          : typeof entry.Size === 'number'
+            ? entry.Size
+            : undefined;
+      if (directSize !== undefined && Number.isFinite(directSize) && directSize > 0) {
+        return directSize;
+      }
+      const indexObj = entry.index as Record<string, unknown> | undefined;
+      if (indexObj && typeof indexObj.size === 'number' && Number.isFinite(indexObj.size) && indexObj.size > 0) {
+        return indexObj.size;
+      }
+      if (Array.isArray(entry.variants)) {
+        let variantTotal = 0;
+        for (const variant of entry.variants) {
+          if (variant && typeof variant === 'object') {
+            const v = variant as Record<string, unknown>;
+            const vSize = typeof v.size === 'number' ? v.size : typeof v.Size === 'number' ? v.Size : 0;
+            if (Number.isFinite(vSize) && vSize > 0) {
+              variantTotal += vSize;
+            }
+          }
+        }
+        if (variantTotal > 0) return variantTotal;
+      }
+    } catch {
+      return 0;
+    }
+    return 0;
+  }
+
   protected async createRuntimeSnapshotUnlocked(
     snapshotId: string,
-    snapshotDir: string,
+    _snapshotDir: string,
   ): Promise<{ artifactType: VmSnapshotArtifactType; artifactRef: string; runtimeBytes: number }> {
     const imageRef = this.getSnapshotImageRef(snapshotId);
-    const archiveFilename = 'image.oci.tar';
-    const archivePath = join(snapshotDir, archiveFilename);
     await this.execContainerCli(['commit', this.vmName, imageRef], 180_000);
-    await this.execContainerCli(['image', 'save', '-o', archivePath, imageRef], 300_000);
     let runtimeBytes = 0;
     try {
-      runtimeBytes = statSync(archivePath).size;
+      const inspectOut = await this.execContainerCli(['image', 'inspect', imageRef], 10_000);
+      runtimeBytes = this.parseInspectedImageSizeBytes(inspectOut);
     } catch {
       runtimeBytes = 0;
     }
     return {
       artifactType: 'oci-image',
-      artifactRef: archiveFilename,
+      artifactRef: imageRef,
       runtimeBytes,
     };
   }
@@ -3953,21 +4051,34 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
     manifest: VmSnapshotInfo,
     snapshotDir: string,
   ): Promise<void> {
-    const imageRef =
-      manifest.artifactType === 'oci-image' && manifest.artifactRef.startsWith('hi0-snapshot:')
-        ? manifest.artifactRef
-        : this.getSnapshotImageRef(manifest.id);
-    const archivePath = join(snapshotDir, manifest.artifactRef);
-    if (!existsSync(archivePath)) {
-      throw new VmLifecycleError(
-        `Checkpoint archive missing for "${manifest.name}"`,
-        'SNAPSHOT_ARCHIVE_MISSING',
-        404,
-      );
-    }
+    const isLocalImageRef =
+      manifest.artifactType === 'oci-image' && manifest.artifactRef.startsWith('hi0-snapshot:');
+    const imageRef = isLocalImageRef
+      ? manifest.artifactRef
+      : this.getSnapshotImageRef(manifest.id);
 
-    // Stage: load the OCI snapshot archive before modifying the active container so a failed load leaves the current VM intact.
-    await this.loadImageArchive(archivePath);
+    const imagePresent = await this.hasImage(imageRef);
+    if (!imagePresent) {
+      const archivePath = isLocalImageRef
+        ? join(snapshotDir, 'image.oci.tar')
+        : join(snapshotDir, manifest.artifactRef);
+      if (existsSync(archivePath)) {
+        // Legacy fallback: load the OCI snapshot archive before modifying the active container so a failed load leaves the current VM intact.
+        await this.loadImageArchive(archivePath);
+      } else if (isLocalImageRef) {
+        throw new VmLifecycleError(
+          `Checkpoint image "${imageRef}" not found`,
+          'SNAPSHOT_IMAGE_MISSING',
+          404,
+        );
+      } else {
+        throw new VmLifecycleError(
+          `Checkpoint archive missing for "${manifest.name}"`,
+          'SNAPSHOT_ARCHIVE_MISSING',
+          404,
+        );
+      }
+    }
 
     const prevOverride = this.activeImageOverride;
     await this.stopAndRemoveGuestUnlocked();
@@ -3992,15 +4103,18 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
     manifest: VmSnapshotInfo,
     snapshotDir: string,
   ): Promise<void> {
-    const imageRef =
-      manifest.artifactType === 'oci-image' && manifest.artifactRef.startsWith('hi0-snapshot:')
-        ? manifest.artifactRef
-        : this.getSnapshotImageRef(manifest.id);
-    const archivePath = join(snapshotDir, manifest.artifactRef);
-    try {
-      rmSync(archivePath, { force: true });
-    } catch {
-      // Ignore cleanup errors
+    const isLocalImageRef =
+      manifest.artifactType === 'oci-image' && manifest.artifactRef.startsWith('hi0-snapshot:');
+    const imageRef = isLocalImageRef
+      ? manifest.artifactRef
+      : this.getSnapshotImageRef(manifest.id);
+    if (!isLocalImageRef) {
+      const archivePath = join(snapshotDir, manifest.artifactRef);
+      try {
+        await fsp.rm(archivePath, { force: true });
+      } catch {
+        // Ignore cleanup errors
+      }
     }
     if (this.activeImageOverride !== imageRef) {
       try {
@@ -4096,7 +4210,7 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
     let pipeError: Error | null = null;
     try {
       await pipeline(
-        createReadStream(tarPath),
+        createReadStream(tarPath, { highWaterMark: 1024 * 1024 }),
         createGunzip(),
         child.stdin,
         ...(signal ? [{ signal }] : []),
