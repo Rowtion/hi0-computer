@@ -1409,6 +1409,14 @@ function IntelligentUiRendererInner({
                     typeof row.__sourceUrl === 'string' && isValidHi0UiActionUrl(row.__sourceUrl)
                       ? row.__sourceUrl
                       : null;
+                  const openRowSource = (url: string) => {
+                    handlers.onHoverUrl?.(null);
+                    if (handlers.onOpenUrl) {
+                      handlers.onOpenUrl(url);
+                    } else if (typeof window !== 'undefined') {
+                      window.open(url, '_blank', 'noopener,noreferrer');
+                    }
+                  };
                   return (
                     <tr
                       key={rIdx}
@@ -1421,13 +1429,10 @@ function IntelligentUiRendererInner({
                       }
                       onClick={
                         rowSourceUrl
-                          ? () => {
-                              handlers.onHoverUrl?.(null);
-                              if (handlers.onOpenUrl) {
-                                handlers.onOpenUrl(rowSourceUrl);
-                              } else if (typeof window !== 'undefined') {
-                                window.open(rowSourceUrl, '_blank', 'noopener,noreferrer');
-                              }
+                          ? (ev) => {
+                              const target = ev.target as HTMLElement | null;
+                              if (target?.closest('a, button')) return;
+                              openRowSource(rowSourceUrl);
                             }
                           : undefined
                       }
@@ -1435,6 +1440,7 @@ function IntelligentUiRendererInner({
                       {node.columns.map((col, colIdx) => {
                         const rawCell = row[col.key];
                         const isNumeric = col.numeric || typeof rawCell === 'number';
+                        const isFirstCol = colIdx === 0;
                         const isLastCol = colIdx === node.columns.length - 1;
                         const text =
                           typeof rawCell === 'number'
@@ -1450,7 +1456,31 @@ function IntelligentUiRendererInner({
                             className={isNumeric ? 'tabular-nums' : undefined}
                             style={{ textAlign: col.align ?? (isNumeric ? 'right' : 'left') }}
                           >
-                            {text}
+                            {rowSourceUrl && isFirstCol ? (
+                              <a
+                                href={rowSourceUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="hi0-iui__table-row-link"
+                                aria-label={t('managed.iui.openRowSourceAria', {
+                                  label: text === '—' ? rowSourceUrl : text,
+                                })}
+                                onFocus={() => handlers.onHoverUrl?.(rowSourceUrl)}
+                                onBlur={() => handlers.onHoverUrl?.(null)}
+                                onClick={(ev) => {
+                                  ev.stopPropagation();
+                                  handlers.onHoverUrl?.(null);
+                                  if (handlers.onOpenUrl) {
+                                    ev.preventDefault();
+                                    handlers.onOpenUrl(rowSourceUrl);
+                                  }
+                                }}
+                              >
+                                {text}
+                              </a>
+                            ) : (
+                              text
+                            )}
                             {rowSourceUrl && isLastCol ? (
                               <ArrowUpRight
                                 size={11.5}

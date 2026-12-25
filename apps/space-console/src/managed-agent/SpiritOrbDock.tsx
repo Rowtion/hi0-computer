@@ -5,6 +5,7 @@ import {
   ExternalLink,
   FileText,
   Keyboard,
+  LayoutGrid,
   Mic,
   MicOff,
   Minus,
@@ -28,11 +29,11 @@ import React, {
   useState,
 } from 'react';
 import type { ViewportObstacleBox } from '../components/spatial-browser-canvas';
-import { useI18n } from '../i18n';
+import { useI18n, type MessageKey } from '../i18n';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { formatTraceToolLabel } from '../lib/human-copy';
 import { hubFetch } from '../lib/hub-auth';
-import { ChromeButton, InertLayer, useLiveAnnouncer } from '../ui';
+import { ChromeButton, InertLayer, Textarea, useLiveAnnouncer } from '../ui';
 import {
   BOOTSTRAP_TRY_MISSIONS,
   DAWN_ABYSS_GREETING_BEAT_MS,
@@ -55,6 +56,7 @@ import { LiveSubtitleOverlay } from './LiveSubtitleOverlay';
 import { LiveVoiceAmbientOverlay } from './LiveVoiceAmbientOverlay';
 import { ManagedMarkdown } from './ManagedMarkdown';
 import { ManagedQuestionCard } from './ManagedQuestionCard';
+import { PlacementMenu } from './PlacementMenu';
 import { StageModelPopover } from './StageModelPopover';
 import {
   DEFAULT_ORB_STYLE,
@@ -109,6 +111,15 @@ export const SPIRIT_ORB_MAGNETIC_ANCHORS: readonly SpiritOrbAnchor[] = [
   'bottom-center',
   'bottom-right',
 ] as const;
+
+const ORB_ANCHOR_LABEL_KEY: Record<SpiritOrbAnchor, MessageKey> = {
+  'top-left': 'managed.orb.anchor.topLeft',
+  'top-center': 'managed.orb.anchor.topCenter',
+  'top-right': 'managed.orb.anchor.topRight',
+  'bottom-left': 'managed.orb.anchor.bottomLeft',
+  'bottom-center': 'managed.orb.anchor.bottomCenter',
+  'bottom-right': 'managed.orb.anchor.bottomRight',
+};
 
 export interface SpiritOrbRailPosition {
   edge: SpiritOrbEdge;
@@ -348,6 +359,19 @@ export function resolveMagneticAnchorPoints(
       y: pt.y,
     };
   });
+}
+
+export function resolveRailForMagneticAnchor(
+  anchor: SpiritOrbAnchor,
+  viewport: ViewportSize,
+  opts?: { topIslandVisible?: boolean },
+): MagneticAnchorTarget {
+  const targets = resolveMagneticAnchorPoints(viewport, opts);
+  return (
+    targets.find((t) => t.anchor === anchor) ??
+    targets.find((t) => t.anchor === 'bottom-center') ??
+    targets[0]!
+  );
 }
 
 export function snapPointToMagneticAnchor(
@@ -1271,6 +1295,10 @@ export function SpiritOrbDock({
   const seenErroredToolIdsRef = useRef<Set<string>>(new Set());
   const transientErrTimerRef = useRef<number | null>(null);
   const hoverLeaveTimerRef = useRef<number | null>(null);
+  const [anchorPickerOpen, setAnchorPickerOpen] = useState(false);
+  const anchorPickerOpenRef = useRef(false);
+  anchorPickerOpenRef.current = anchorPickerOpen;
+  const positionTriggerRef = useRef<HTMLButtonElement | null>(null);
   const orbClusterRef = useRef<HTMLDivElement | null>(null);
   const orbBtnRef = useRef<HTMLButtonElement | null>(null);
 
@@ -1283,6 +1311,7 @@ export function SpiritOrbDock({
   }, []);
 
   const scheduleHoverClose = useCallback(() => {
+    if (anchorPickerOpenRef.current) return;
     if (hoverLeaveTimerRef.current !== null && typeof window !== 'undefined') {
       window.clearTimeout(hoverLeaveTimerRef.current);
     }
@@ -1292,6 +1321,9 @@ export function SpiritOrbDock({
     }
     hoverLeaveTimerRef.current = window.setTimeout(() => {
       hoverLeaveTimerRef.current = null;
+      if (anchorPickerOpenRef.current) {
+        return;
+      }
       if (
         typeof document !== 'undefined' &&
         orbClusterRef.current?.contains(document.activeElement)
@@ -2340,6 +2372,20 @@ export function SpiritOrbDock({
     setDragOffset(null);
   };
 
+  const handleSelectMagneticAnchor = useCallback(
+    (anchor: SpiritOrbAnchor) => {
+      const currentVp = getViewportSize();
+      setViewport(currentVp);
+      const target = resolveRailForMagneticAnchor(anchor, currentVp, {
+        topIslandVisible: topBannerVisible,
+      });
+      setRail(target.rail);
+      writePersistedRail(target.rail, target.anchor);
+      setDragOffset(null);
+    },
+    [topBannerVisible],
+  );
+
   const handleOrbPointerCancel = () => {
     liveVoice.cancelPrewarmMic();
     dragStateRef.current = null;
@@ -2508,7 +2554,7 @@ export function SpiritOrbDock({
                 ? t('managed.voice.connecting')
                 : t('managed.voice.listening')}
           </span>
-          <button
+          <ChromeButton
             type="button"
             className="hi0-voice-overlay-pill__btn hi0-voice-overlay-pill__btn--end"
             onClick={() => {
@@ -2518,7 +2564,7 @@ export function SpiritOrbDock({
             title={t('managed.voice.stopAria')}
           >
             <Square size={11} aria-hidden="true" />
-          </button>
+          </ChromeButton>
         </div>
       </>
     );
@@ -2593,6 +2639,16 @@ export function SpiritOrbDock({
     safePoint.horizontalAlign === 'center' ? 'left' : microKeyboardSide;
   const settingsSatelliteSlot: '0' | '1' =
     safePoint.horizontalAlign === 'center' || !configured ? '0' : '1';
+  const positionSatelliteSide: 'left' | 'right' =
+    safePoint.horizontalAlign === 'center' ? 'right' : microKeyboardSide;
+  const positionSatelliteSlot: '0' | '1' | '2' =
+    safePoint.horizontalAlign === 'center'
+      ? configured
+        ? '1'
+        : '0'
+      : configured
+        ? '2'
+        : '1';
 
   const showBootstrapProgressRing =
     bootstrapPhase === 'abyss' && !bootstrapRuntimeReady && bootstrapFirstTurnDone;
@@ -2615,7 +2671,7 @@ export function SpiritOrbDock({
       transition={{ duration: 0.16 }}
     >
       {configured ? (
-        <button
+        <ChromeButton
           type="button"
           className="hi0-spirit-capsule__add-btn"
           onClick={() => fileInputRef.current?.click()}
@@ -2623,7 +2679,7 @@ export function SpiritOrbDock({
           title={t('managed.orb.attachFile')}
         >
           <Plus size={16} strokeWidth={2} aria-hidden="true" />
-        </button>
+        </ChromeButton>
       ) : null}
 
       {configured ? (
@@ -2648,18 +2704,18 @@ export function SpiritOrbDock({
           aria-label={t('managed.orb.askPlaceholder')}
         />
       ) : (
-        <button
+        <ChromeButton
           type="button"
           className="hi0-spirit-capsule__unconfigured"
           onClick={onOpenAgentSettings}
         >
           <Settings size={14} aria-hidden="true" />
           <span>{t('managed.stage.connectModelHint')}</span>
-        </button>
+        </ChromeButton>
       )}
 
       {configured && isRunning ? (
-        <button
+        <ChromeButton
           type="button"
           className="hi0-spirit-capsule__stop-btn"
           onClick={() => void onCancel()}
@@ -2667,7 +2723,7 @@ export function SpiritOrbDock({
           title={t('managed.stage.stop')}
         >
           <Square size={10.5} fill="currentColor" aria-hidden="true" />
-        </button>
+        </ChromeButton>
       ) : null}
     </m.form>
   );
@@ -2825,7 +2881,7 @@ export function SpiritOrbDock({
                 count: pendingFiles.length + pendingImages.length,
               })}
             </span>
-            <button
+            <ChromeButton
               type="button"
               className="hi0-spirit-drop-banner__clear"
               aria-label={t('common.close')}
@@ -2835,7 +2891,7 @@ export function SpiritOrbDock({
               }}
             >
               <X size={11} aria-hidden="true" />
-            </button>
+            </ChromeButton>
           </div>
         ) : null}
 
@@ -2885,13 +2941,13 @@ export function SpiritOrbDock({
           >
             <span className="hi0-spirit-dock__voice-alert-text">{visibleVoiceError}</span>
             {liveVoice.errorCode === 'gemini_api_key_required' ? (
-              <button
+              <ChromeButton
                 type="button"
                 className="hi0-spirit-live-caption__cta"
                 onClick={onOpenAgentSettings}
               >
                 {t('managed.voice.configureKey')}
-              </button>
+              </ChromeButton>
             ) : (
               <>
                 <ChromeButton
@@ -2910,14 +2966,14 @@ export function SpiritOrbDock({
                     {t('onboarding.voice.continueToDesktop')}
                   </ChromeButton>
                 ) : null}
-                <button
+                <ChromeButton
                   type="button"
                   className="hi0-spirit-live-caption__mute"
                   aria-label={t('common.close')}
                   onClick={() => setDismissedVoiceError(visibleVoiceError)}
                 >
                   <X size={12} aria-hidden="true" />
-                </button>
+                </ChromeButton>
               </>
             )}
           </div>
@@ -2939,7 +2995,7 @@ export function SpiritOrbDock({
                 <div className="hi0-spirit-sidecar__head">
                   <span className="hi0-spirit-sidecar__badge">{t('managed.duplex.sidecarBadge')}</span>
                   <span className="hi0-spirit-sidecar__q">{latestSidecar.question}</span>
-                  <button
+                  <ChromeButton
                     type="button"
                     className="hi0-spirit-sidecar__close"
                     aria-label={t('common.close')}
@@ -2949,7 +3005,7 @@ export function SpiritOrbDock({
                     }}
                   >
                     <X size={12} aria-hidden="true" />
-                  </button>
+                  </ChromeButton>
                 </div>
                 <div className="hi0-spirit-sidecar__body">
                   {latestSidecar.status === 'failed' ? (
@@ -2988,14 +3044,14 @@ export function SpiritOrbDock({
                   }
                   transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
                 >
-                  <button
+                  <ChromeButton
                     type="button"
                     className="hi0-spirit-ephemeral-reply__close"
                     aria-label={t('common.close')}
                     onClick={() => setDismissedReplyKey(ephemeralReply.key)}
                   >
                     <X size={12} aria-hidden="true" />
-                  </button>
+                  </ChromeButton>
                   <div className="hi0-spirit-ephemeral-reply__body">
                     {ephemeralReply.error ? (
                       <span className="hi0-spirit-ephemeral-reply__err">{ephemeralReply.text}</span>
@@ -3039,7 +3095,7 @@ export function SpiritOrbDock({
                 {pendingImages.map((img, idx) => (
                   <span key={`${img.name}-${idx}`} className="hi0-spirit-capsule__img-chip">
                     <img src={img.previewUrl} alt="" />
-                    <button
+                    <ChromeButton
                       type="button"
                       onClick={() =>
                         setPendingImages((prev) => prev.filter((_, i) => i !== idx))
@@ -3047,7 +3103,7 @@ export function SpiritOrbDock({
                       aria-label={t('common.close')}
                     >
                       <X size={10} />
-                    </button>
+                    </ChromeButton>
                   </span>
                 ))}
                 {pendingSnippets.map((snippet) => (
@@ -3062,7 +3118,7 @@ export function SpiritOrbDock({
                         count: formatNumber(snippet.charCount),
                       })}
                     </span>
-                    <button
+                    <ChromeButton
                       type="button"
                       onClick={() =>
                         setPendingSnippets((prev) => prev.filter((item) => item.id !== snippet.id))
@@ -3070,7 +3126,7 @@ export function SpiritOrbDock({
                       aria-label={t('common.close')}
                     >
                       <X size={10} />
-                    </button>
+                    </ChromeButton>
                   </span>
                 ))}
                 {pendingFiles.map((file) => (
@@ -3082,7 +3138,7 @@ export function SpiritOrbDock({
                   >
                     <FileText size={11.5} aria-hidden="true" />
                     <span className="hi0-spirit-file-chip__name">{file.name}</span>
-                    <button
+                    <ChromeButton
                       type="button"
                       onClick={() =>
                         setPendingFiles((prev) => prev.filter((item) => item.id !== file.id))
@@ -3090,7 +3146,7 @@ export function SpiritOrbDock({
                       aria-label={t('common.close')}
                     >
                       <X size={10} />
-                    </button>
+                    </ChromeButton>
                   </span>
                 ))}
               </div>
@@ -3333,7 +3389,7 @@ export function SpiritOrbDock({
                   </svg>
                 ) : null}
 
-                <button
+                <ChromeButton
                   ref={orbBtnRef}
                   type="button"
                   className="hi0-spirit-orb-btn"
@@ -3369,24 +3425,32 @@ export function SpiritOrbDock({
                     renderScale={isAbyssOrRevealing ? 2.5 : 1}
                     darkSurface={isAbyssOrRevealing}
                   />
-                </button>
+                </ChromeButton>
 
-                {/* Resting / hover-revealed micro-satellite controls: Keyboard (`⌘K`) + System Settings (`⌘,`) */}
+                {/* Resting / hover-revealed micro-satellite controls: Keyboard (`⌘K`), System Settings (`⌘,`), Position */}
                 {!dragOffset && !isBootstrapActive ? (
                   <InertLayer
-                    active={!((configured && !effectiveLiveVoiceActive) || orbHovered)}
+                    active={
+                      !((configured && !effectiveLiveVoiceActive) || orbHovered || anchorPickerOpen)
+                    }
                     fallbackFocusRef={orbBtnRef}
                     className="hi0-spirit-orb-satellites"
                   >
                     {configured ? (
-                      <button
+                      <ChromeButton
                         type="button"
                         className="hi0-spirit-orb-kbd-trigger"
                         data-satellite="keyboard"
                         data-side={microKeyboardSide}
                         data-slot="0"
-                        data-visible={String(!effectiveLiveVoiceActive || orbHovered)}
-                        data-resting={!effectiveLiveVoiceActive && !orbHovered ? 'true' : undefined}
+                        data-visible={String(
+                          !effectiveLiveVoiceActive || orbHovered || anchorPickerOpen,
+                        )}
+                        data-resting={
+                          !effectiveLiveVoiceActive && !orbHovered && !anchorPickerOpen
+                            ? 'true'
+                            : undefined
+                        }
                         aria-label={t('managed.orb.typeTriggerAria')}
                         title={t('managed.orb.typeTriggerAria')}
                         onFocus={scheduleHoverOpen}
@@ -3394,22 +3458,27 @@ export function SpiritOrbDock({
                         onPointerDown={(ev) => ev.stopPropagation()}
                         onClick={(ev) => {
                           ev.stopPropagation();
+                          setAnchorPickerOpen(false);
                           setStage('capsule');
                         }}
                       >
                         <Keyboard size={15} strokeWidth={1.8} aria-hidden="true" />
-                      </button>
+                      </ChromeButton>
                     ) : null}
 
-                    <button
+                    <ChromeButton
                       type="button"
                       className="hi0-spirit-orb-settings-trigger"
                       data-satellite="settings"
                       data-side={settingsSatelliteSide}
                       data-slot={settingsSatelliteSlot}
-                      data-visible={String((configured && !effectiveLiveVoiceActive) || orbHovered)}
+                      data-visible={String(
+                        (configured && !effectiveLiveVoiceActive) || orbHovered || anchorPickerOpen,
+                      )}
                       data-resting={
-                        configured && !effectiveLiveVoiceActive && !orbHovered ? 'true' : undefined
+                        configured && !effectiveLiveVoiceActive && !orbHovered && !anchorPickerOpen
+                          ? 'true'
+                          : undefined
                       }
                       aria-label={t('managed.orb.settingsTriggerAria')}
                       title={t('managed.orb.settingsTriggerAria')}
@@ -3418,6 +3487,7 @@ export function SpiritOrbDock({
                       onPointerDown={(ev) => ev.stopPropagation()}
                       onClick={(ev) => {
                         ev.stopPropagation();
+                        setAnchorPickerOpen(false);
                         if (onOpenSystemSettings) {
                           onOpenSystemSettings();
                         } else {
@@ -3426,8 +3496,60 @@ export function SpiritOrbDock({
                       }}
                     >
                       <Settings size={15} strokeWidth={1.8} aria-hidden="true" />
-                    </button>
+                    </ChromeButton>
+
+                    <ChromeButton
+                      ref={positionTriggerRef}
+                      type="button"
+                      className="hi0-spirit-orb-position-trigger"
+                      data-satellite="position"
+                      data-side={positionSatelliteSide}
+                      data-slot={positionSatelliteSlot}
+                      data-visible={String(orbHovered || anchorPickerOpen)}
+                      data-open={anchorPickerOpen || undefined}
+                      aria-label={t('managed.orb.movePositionAria')}
+                      aria-haspopup="menu"
+                      aria-expanded={anchorPickerOpen}
+                      aria-controls={anchorPickerOpen ? 'hi0-spirit-orb-anchor-menu' : undefined}
+                      title={t('managed.orb.movePositionAria')}
+                      onFocus={scheduleHoverOpen}
+                      onBlur={scheduleHoverClose}
+                      onPointerDown={(ev) => ev.stopPropagation()}
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        setAnchorPickerOpen((prev) => !prev);
+                      }}
+                    >
+                      <LayoutGrid size={12.5} strokeWidth={1.9} aria-hidden="true" />
+                    </ChromeButton>
                   </InertLayer>
+                ) : null}
+
+                {!dragOffset && !isBootstrapActive ? (
+                  <PlacementMenu
+                    id="hi0-spirit-orb-anchor-menu"
+                    open={anchorPickerOpen}
+                    onOpenChange={(nextOpen) => {
+                      setAnchorPickerOpen(nextOpen);
+                      if (!nextOpen) {
+                        scheduleHoverClose();
+                      }
+                    }}
+                    triggerRef={positionTriggerRef}
+                    ariaLabel={t('managed.orb.movePositionAria')}
+                    columns={3}
+                    className="hi0-spirit-orb-anchor-picker"
+                    itemClassName="hi0-dwidget__slot-cell hi0-spirit-orb-anchor-cell"
+                    dataPlacement={safePoint.verticalZone === 'top' ? 'bottom' : 'top'}
+                    dataAlign={safePoint.horizontalAlign}
+                    items={SPIRIT_ORB_MAGNETIC_ANCHORS.map((candidateAnchor) => ({
+                      id: candidateAnchor,
+                      label: t(ORB_ANCHOR_LABEL_KEY[candidateAnchor]),
+                      checked: safePoint.anchor === candidateAnchor,
+                      dataSlot: candidateAnchor,
+                      onSelect: () => handleSelectMagneticAnchor(candidateAnchor),
+                    }))}
+                  />
                 ) : null}
               </m.div>
             ) : stage === 'capsule' ? (
@@ -3465,7 +3587,7 @@ export function SpiritOrbDock({
                         onManageProviders={onOpenAgentSettings}
                       />
                     ) : null}
-                    <button
+                    <ChromeButton
                       type="button"
                       className="hi0-spirit-panel__tool-btn hi0-spirit-voice-btn"
                       data-active={effectiveLiveVoiceActive}
@@ -3487,8 +3609,8 @@ export function SpiritOrbDock({
                       ) : (
                         <Mic size={14} aria-hidden="true" />
                       )}
-                    </button>
-                    <button
+                    </ChromeButton>
+                    <ChromeButton
                       type="button"
                       className="hi0-spirit-panel__tool-btn"
                       onClick={() => void onCreateNewSession()}
@@ -3496,9 +3618,9 @@ export function SpiritOrbDock({
                       title={t('managed.orb.newSession')}
                     >
                       <Plus size={15} aria-hidden="true" />
-                    </button>
+                    </ChromeButton>
                     {session ? (
-                      <button
+                      <ChromeButton
                         type="button"
                         className="hi0-spirit-panel__tool-btn"
                         onClick={() => onOpenFullActivitySession(session.id)}
@@ -3506,9 +3628,9 @@ export function SpiritOrbDock({
                         title={t('managed.stage.fullSession')}
                       >
                         <ExternalLink size={14} aria-hidden="true" />
-                      </button>
+                      </ChromeButton>
                     ) : null}
-                    <button
+                    <ChromeButton
                       type="button"
                       className="hi0-spirit-panel__tool-btn"
                       onClick={() => setStage('orb')}
@@ -3516,7 +3638,7 @@ export function SpiritOrbDock({
                       title={t('managed.orb.collapseAria')}
                     >
                       <Minus size={16} aria-hidden="true" />
-                    </button>
+                    </ChromeButton>
                   </div>
                 </header>
 
@@ -3614,7 +3736,7 @@ export function SpiritOrbDock({
                       {pendingImages.map((img, idx) => (
                         <span key={`${img.name}-${idx}`} className="hi0-spirit-capsule__img-chip">
                           <img src={img.previewUrl} alt="" />
-                          <button
+                          <ChromeButton
                             type="button"
                             onClick={() =>
                               setPendingImages((prev) => prev.filter((_, i) => i !== idx))
@@ -3622,7 +3744,7 @@ export function SpiritOrbDock({
                             aria-label={t('common.close')}
                           >
                             <X size={10} />
-                          </button>
+                          </ChromeButton>
                         </span>
                       ))}
                       {pendingSnippets.map((snippet) => (
@@ -3637,7 +3759,7 @@ export function SpiritOrbDock({
                               count: formatNumber(snippet.charCount),
                             })}
                           </span>
-                          <button
+                          <ChromeButton
                             type="button"
                             onClick={() =>
                               setPendingSnippets((prev) =>
@@ -3647,7 +3769,7 @@ export function SpiritOrbDock({
                             aria-label={t('common.close')}
                           >
                             <X size={10} />
-                          </button>
+                          </ChromeButton>
                         </span>
                       ))}
                       {pendingFiles.map((file) => (
@@ -3659,7 +3781,7 @@ export function SpiritOrbDock({
                         >
                           <FileText size={11.5} aria-hidden="true" />
                           <span className="hi0-spirit-file-chip__name">{file.name}</span>
-                          <button
+                          <ChromeButton
                             type="button"
                             onClick={() =>
                               setPendingFiles((prev) => prev.filter((item) => item.id !== file.id))
@@ -3667,7 +3789,7 @@ export function SpiritOrbDock({
                             aria-label={t('common.close')}
                           >
                             <X size={10} />
-                          </button>
+                          </ChromeButton>
                         </span>
                       ))}
                     </div>
@@ -3680,7 +3802,7 @@ export function SpiritOrbDock({
                         role="group"
                         aria-label={t('managed.duplex.modeAria')}
                       >
-                        <button
+                        <ChromeButton
                           type="button"
                           className="hi0-spirit-duplex-switch__btn"
                           data-mode-option="ask"
@@ -3689,8 +3811,8 @@ export function SpiritOrbDock({
                           onClick={() => setRunningMode('ask')}
                         >
                           {t('managed.duplex.ask')}
-                        </button>
-                        <button
+                        </ChromeButton>
+                        <ChromeButton
                           type="button"
                           className="hi0-spirit-duplex-switch__btn"
                           data-mode-option="steer"
@@ -3699,7 +3821,7 @@ export function SpiritOrbDock({
                           onClick={() => setRunningMode('steer')}
                         >
                           {t('managed.duplex.steer')}
-                        </button>
+                        </ChromeButton>
                       </div>
                       <span className="hi0-spirit-panel__duplex-hint">
                         {runningMode === 'ask'
@@ -3710,7 +3832,7 @@ export function SpiritOrbDock({
                   ) : null}
 
                   <form className="hi0-spirit-panel__composer" onSubmit={handleSubmit}>
-                    <button
+                    <ChromeButton
                       type="button"
                       className="hi0-spirit-panel__attach-btn"
                       onClick={() => fileInputRef.current?.click()}
@@ -3718,9 +3840,11 @@ export function SpiritOrbDock({
                       title={t('managed.orb.attachFile')}
                     >
                       <Plus size={15.5} strokeWidth={2} aria-hidden="true" />
-                    </button>
-                    <textarea
+                    </ChromeButton>
+                    <Textarea
                       ref={panelInputRef}
+                      label={t('managed.orb.askPlaceholder')}
+                      hideLabel
                       rows={1}
                       className="hi0-spirit-panel__textarea"
                       value={draft}
@@ -3749,7 +3873,7 @@ export function SpiritOrbDock({
                     />
                     {isRunning ? (
                       <div className="hi0-spirit-panel__composer-btns">
-                        <button
+                        <ChromeButton
                           type="button"
                           className="hi0-spirit-panel__stop-btn"
                           onClick={() => void onCancel()}
@@ -3757,7 +3881,7 @@ export function SpiritOrbDock({
                           title={t('managed.stage.stop')}
                         >
                           <Square size={11} fill="currentColor" aria-hidden="true" />
-                        </button>
+                        </ChromeButton>
                       </div>
                     ) : null}
                   </form>
