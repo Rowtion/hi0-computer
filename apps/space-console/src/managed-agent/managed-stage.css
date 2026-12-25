@@ -5409,7 +5409,7 @@
   left: 50%;
   bottom: 18px;
   transform: translateX(-50%);
-  z-index: 4560;
+  z-index: var(--z-overlay-voice-pill, 4560);
   height: 36px;
   padding: 0 8px 0 12px;
   border-radius: 999px;

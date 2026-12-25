@@ -804,7 +804,7 @@
   position: fixed;
   top: auto;
   right: auto;
-  z-index: 6500;
+  z-index: var(--z-overlay-popover-portal, 6100);
 }
 
 .hi0-mpick__popover[data-placement='top'] {
