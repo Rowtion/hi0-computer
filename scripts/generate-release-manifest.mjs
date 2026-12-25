@@ -58,6 +58,15 @@ function normalizePrivateKeyInput(raw) {
   return trimmed;
 }
 
+function normalizePublicKeyInput(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  if (trimmed.includes('BEGIN PUBLIC KEY') && trimmed.includes('\\n')) {
+    return trimmed.replace(/\\n/g, '\n');
+  }
+  return trimmed;
+}
+
 function derivePublicKeyPem(privateKeyInput) {
   const trimmed = normalizePrivateKeyInput(privateKeyInput);
   const keyObj = trimmed.includes('BEGIN PRIVATE KEY')
@@ -160,8 +169,9 @@ export async function generateReleaseArtifacts(options) {
     platforms: sortedPlatforms,
   };
 
+  const requireSignature = Boolean(options.requireSignature);
   const privateKey = normalizePrivateKeyInput(options.privateKey);
-  const configuredPublicKey = String(options.publicKey || '').trim();
+  const configuredPublicKey = normalizePublicKeyInput(options.publicKey);
   let signed = false;
 
   if (privateKey) {
@@ -175,6 +185,23 @@ export async function generateReleaseArtifacts(options) {
       );
     }
     signed = true;
+  } else if (requireSignature) {
+    throw new Error(
+      'Release manifest signature is required (--require-signature), but HI0_UPDATE_PRIVATE_KEY is missing or empty.',
+    );
+  }
+
+  if (
+    requireSignature &&
+    (!signed ||
+      typeof manifest.signature !== 'string' ||
+      !manifest.signature.trim() ||
+      typeof manifest.signatureAlg !== 'string' ||
+      !manifest.signatureAlg.trim())
+  ) {
+    throw new Error(
+      'Release manifest signature is required (--require-signature), but generated latest.json is unsigned.',
+    );
   }
 
   mkdirSync(outDir, { recursive: true });
@@ -199,12 +226,19 @@ function parseCliArgs(argv) {
   const opts = {};
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
+    if (arg === '--') {
+      continue;
+    }
     if (arg === '--prerelease') {
       opts.prerelease = true;
       continue;
     }
     if (arg === '--no-prerelease') {
       opts.prerelease = false;
+      continue;
+    }
+    if (arg === '--require-signature') {
+      opts.requireSignature = true;
       continue;
     }
     const next = argv[i + 1];
@@ -270,6 +304,7 @@ if (isDirectRun) {
           '  --release-name <name>       Release display name (default: Hi0 v<version>)',
           '  --notes <text>              Optional release notes (also read from HI0_RELEASE_NOTES)',
           '  --prerelease                Force prerelease=true (default: auto from hyphen in version)',
+          '  --require-signature         Fail if HI0_UPDATE_PRIVATE_KEY is missing or latest.json is unsigned',
           '',
           'Environment:',
           '  HI0_UPDATE_PRIVATE_KEY      Optional Ed25519 PKCS#8 private key (PEM or base64 DER) to sign latest.json',
@@ -296,6 +331,7 @@ if (isDirectRun) {
       releaseName: cli.releaseName,
       notes: cli.notes ?? process.env.HI0_RELEASE_NOTES,
       prerelease: cli.prerelease,
+      requireSignature: cli.requireSignature,
       privateKey: process.env.HI0_UPDATE_PRIVATE_KEY,
       publicKey: process.env.HI0_UPDATE_PUBLIC_KEY,
     });

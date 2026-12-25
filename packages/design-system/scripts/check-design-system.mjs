@@ -345,6 +345,194 @@ export function findAccentForegroundViolations(css) {
   return violations;
 }
 
+export function findAccessibleNameViolations(src) {
+  const violations = [];
+  const tagRe = /<(IconButton|Button|button)(?=[\s/>])/g;
+
+  const findTagEnd = (text, start) => {
+    let braceDepth = 0;
+    let quote = null;
+    for (let i = start; i < text.length; i++) {
+      const ch = text[i];
+      if (quote) {
+        if (ch === '\\' && i + 1 < text.length) {
+          i++;
+        } else if (ch === quote) {
+          quote = null;
+        }
+        continue;
+      }
+      if (ch === '"' || ch === "'" || ch === '`') {
+        quote = ch;
+      } else if (ch === '{') {
+        braceDepth++;
+      } else if (ch === '}') {
+        braceDepth = Math.max(0, braceDepth - 1);
+      } else if (ch === '>' && braceDepth === 0) {
+        return i;
+      }
+    }
+    return -1;
+  };
+
+  const findClosingTag = (text, tagName, afterOpen) => {
+    const nestedRe = new RegExp(`<(\\/)?${tagName}(?=[\\s/>])`, 'g');
+    nestedRe.lastIndex = afterOpen;
+    let depth = 1;
+    let m;
+    while ((m = nestedRe.exec(text)) !== null) {
+      const isClose = Boolean(m[1]);
+      if (isClose) {
+        depth--;
+        if (depth === 0) return m.index;
+      } else {
+        const end = findTagEnd(text, m.index + m[0].length);
+        if (end !== -1 && text[end - 1] !== '/') {
+          depth++;
+        }
+      }
+    }
+    return -1;
+  };
+
+  const extractAriaLabelValue = (attrs) => {
+    const strMatch = attrs.match(/\baria-label\s*=\s*(?:"([^"]*)"|'([^']*)')/);
+    if (strMatch) {
+      return { kind: 'literal', value: strMatch[1] ?? strMatch[2] ?? '' };
+    }
+    const exprLiteralMatch = attrs.match(
+      /\baria-label\s*=\s*\{\s*(?:"([^"]*)"|'([^']*)')\s*\}/,
+    );
+    if (exprLiteralMatch) {
+      return { kind: 'literal', value: exprLiteralMatch[1] ?? exprLiteralMatch[2] ?? '' };
+    }
+    const identMatch = attrs.match(/\baria-label\s*=\s*\{\s*([A-Za-z_$][\w$]*)\s*\}/);
+    if (identMatch) {
+      return { kind: 'ident', value: identMatch[1] };
+    }
+    if (/\baria-label\s*=/.test(attrs)) {
+      return { kind: 'expr', value: '' };
+    }
+    return null;
+  };
+
+  const stripHiddenElements = (inner) => {
+    // Remove self-closing tags with aria-hidden="true" or aria-hidden={true} or aria-hidden
+    let out = inner.replace(/<[A-Za-z][\w.]*(?:[^>"'{}]|"[^"]*"|'[^']*'|\{[^{}]*\})*\baria-hidden(?:\s*=\s*(?:"true"|'true'|\{\s*true\s*\}))?(?:[^>"'{}]|"[^"]*"|'[^']*'|\{[^{}]*\})*\/>/g, '');
+    // Remove JSX comments
+    out = out.replace(/\{\/\*[\s\S]*?\*\/\}/g, '');
+    return out;
+  };
+
+  const isOnlyAriaHiddenIcons = (inner) => {
+    if (!/\baria-hidden(?:\s*=\s*(?:"true"|'true'|\{\s*true\s*\}))?/.test(inner)) {
+      return false;
+    }
+    const stripped = stripHiddenElements(inner)
+      // Remove simple ternary punctuation wrapping icon-only branches: `{cond ? : }`
+      .replace(/\{[^{}]*\?[^{}]*:[^{}]*\}/g, (expr) => {
+        const cleaned = stripHiddenElements(expr);
+        // If after stripping aria-hidden self-closing icons the ternary branches are empty, treat as icon-only
+        return /^\{[^?]+\?\s*:\s*\}$/.test(cleaned.trim()) ? '' : cleaned;
+      })
+      .trim();
+    return stripped === '';
+  };
+
+  let match;
+  while ((match = tagRe.exec(src)) !== null) {
+    const tagName = match[1];
+    const openEnd = findTagEnd(src, match.index + match[0].length);
+    if (openEnd === -1) continue;
+    const selfClosing = src[openEnd - 1] === '/';
+    const attrs = src.slice(match.index + match[0].length, selfClosing ? openEnd - 1 : openEnd);
+    const line = src.slice(0, match.index).split('\n').length;
+
+    const hasSpread = /\{\.\.\./.test(attrs);
+    const hasAriaLabelledBy = /\baria-labelledby\s*=/.test(attrs);
+    const ariaLabel = extractAriaLabelValue(attrs);
+    const hasAccessibleName =
+      hasAriaLabelledBy ||
+      (ariaLabel !== null && (ariaLabel.kind !== 'literal' || ariaLabel.value.trim().length > 0));
+
+    const isExplicitIconOnly =
+      tagName === 'IconButton' ||
+      /\biconOnly(?:\s*=\s*\{\s*true\s*\}|(?=\s|$|\/|>))/.test(attrs) ||
+      /\bsize\s*=\s*(?:"icon"|'icon'|\{\s*["']icon["']\s*\})/.test(attrs);
+
+    let inner = '';
+    if (!selfClosing) {
+      const closeIdx = findClosingTag(src, tagName, openEnd + 1);
+      if (closeIdx !== -1) {
+        inner = src.slice(openEnd + 1, closeIdx);
+      }
+    }
+
+    if (!hasSpread && !hasAccessibleName) {
+      if (isExplicitIconOnly) {
+        violations.push({
+          code: 'A11Y ICON BUTTON',
+          line,
+          message: `<${tagName}> is marked icon-only but omits aria-label or aria-labelledby.`,
+        });
+      } else if (inner && isOnlyAriaHiddenIcons(inner)) {
+        violations.push({
+          code: 'A11Y ICON BUTTON',
+          line,
+          message: `<${tagName}> renders only aria-hidden icon(s) without visible text, aria-label, or aria-labelledby.`,
+        });
+      }
+    }
+
+    // Check WCAG 2.5.3 Label in Name: aria-label must not hide/mismatch visible button text
+    if (ariaLabel && inner && !isExplicitIconOnly && !/\bVisuallyHidden\b/.test(inner)) {
+      const visibleMarkup = stripHiddenElements(inner);
+      if (ariaLabel.kind === 'literal' && ariaLabel.value.trim()) {
+        // Only check when visible markup contains plain text and no dynamic `{...}` expressions
+        if (!/\{/.test(visibleMarkup)) {
+          const visibleText = visibleMarkup
+            .replace(/<[^>]+>/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim();
+          if (
+            visibleText.length >= 2 &&
+            !ariaLabel.value.toLowerCase().includes(visibleText.toLowerCase())
+          ) {
+            violations.push({
+              code: 'A11Y LABEL IN NAME',
+              line,
+              message: `<${tagName}> aria-label="${ariaLabel.value}" hides visible button text "${visibleText}" (WCAG 2.5.3).`,
+            });
+          }
+        }
+      } else if (ariaLabel.kind === 'ident') {
+        const textOnly = visibleMarkup.replace(/<[^>]+>/g, ' ').trim();
+        const visibleIdentMatch = textOnly.match(/^\{\s*([A-Za-z_$][\w$]*)\s*\}$/);
+        if (visibleIdentMatch) {
+          const visIdent = visibleIdentMatch[1];
+          const aLow = ariaLabel.value.toLowerCase();
+          const vLow = visIdent.toLowerCase();
+          if (
+            ariaLabel.value !== visIdent &&
+            !aLow.includes(vLow) &&
+            !vLow.includes(aLow) &&
+            !aLow.endsWith('aria') &&
+            !aLow.endsWith('arialabel')
+          ) {
+            violations.push({
+              code: 'A11Y LABEL IN NAME',
+              line,
+              message: `<${tagName}> aria-label={${ariaLabel.value}} may hide visible label {${visIdent}} (WCAG 2.5.3).`,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  return violations;
+}
+
 export function runDesignSystemChecks(opts = {}) {
   const pkgRoot = opts.pkgRoot ?? defaultPkgRoot;
   const repoRoot = opts.repoRoot ?? defaultRepoRoot;
@@ -538,11 +726,14 @@ export function runDesignSystemChecks(opts = {}) {
   const uiEntryPath = resolve(consoleSrcRoot, 'ui/index.tsx');
   const requiredOfficialExports = [
     'Button',
+    'IconButton',
+    'DisclosureButton',
     'Badge',
     'Alert',
     'Input',
     'Select',
     'Textarea',
+    'PasswordField',
     'Switch',
     'Checkbox',
     'SegmentedControl',
@@ -600,6 +791,12 @@ export function runDesignSystemChecks(opts = {}) {
 
     if (/import\s*\{[^}]*\bSparkles\b|<Sparkles\b/.test(src)) {
       failures.push(`[ICON POLICY] ${relPath} uses banned AI cliché icon "Sparkles"`);
+    }
+
+    if (!isUiInternal && relPath.endsWith('.tsx')) {
+      for (const v of findAccessibleNameViolations(src)) {
+        failures.push(`[${v.code}] ${relPath}:${v.line} ${v.message}`);
+      }
     }
   }
 

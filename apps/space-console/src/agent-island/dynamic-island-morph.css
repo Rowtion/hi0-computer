@@ -15,7 +15,7 @@
 }
 
 .hi0-di-anchor[data-open='true'] {
-  z-index: 4380;
+  z-index: var(--z-island-open, 4380);
 }
 
 .hi0-di-anchor[data-handoff-active='true'],

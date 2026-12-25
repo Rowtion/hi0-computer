@@ -7,7 +7,7 @@ import {
   SlidersHorizontal,
   X,
 } from 'lucide-react';
-import { Badge, Button, ChromeButton, OverlayDialog, SegmentedControl } from '../ui';
+import { Badge, Button, ChromeButton, DisclosureButton, OverlayDialog, SegmentedControl } from '../ui';
 import { useI18n, type MessageKey } from '../i18n';
 import { ProviderBrandIcon } from './ProviderBrandIcon';
 import {
@@ -427,15 +427,19 @@ export function StageModelPopover({
 
                       <span className="hi0-stmp__group-actions">
                         {hiddenCount > 0 ? (
-                          <ChromeButton
-                            type="button"
+                          <DisclosureButton
+                            expanded={false}
                             className="hi0-stmp__more hi0-stmp__tabular"
+                            aria-label={t('managed.modelPopover.showMoreModelsAria', {
+                              count: hiddenCount,
+                              provider: providerTitle,
+                            })}
                             onClick={() =>
                               setExpandedGroups((prev) => ({ ...prev, [card.id]: true }))
                             }
                           >
                             +{hiddenCount}
-                          </ChromeButton>
+                          </DisclosureButton>
                         ) : null}
 
                         {card.authKind !== 'oauth' ? (

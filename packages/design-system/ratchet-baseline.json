@@ -121,7 +121,7 @@
       "rawButtons": 1
     },
     "apps/space-console/src/managed-agent/ManagedSessionDetailView.tsx": {
-      "rawButtons": 4
+      "rawButtons": 2
     },
     "apps/space-console/src/managed-agent/SpiritOrbDock.tsx": {
       "rawInputs": 2
@@ -165,16 +165,14 @@
       "pixelRadii": 12
     },
     "apps/space-console/src/onboarding/Hi0Onboarding.tsx": {
-      "rawInputs": 2,
+      "rawInputs": 1,
       "tsxColors": 5
     },
     "apps/space-console/src/onboarding/OnboardingByokBrainForm.tsx": {
-      "rawButtons": 5,
-      "rawInputs": 1
+      "rawButtons": 4
     },
     "apps/space-console/src/onboarding/OnboardingModelSystemStep.tsx": {
-      "rawButtons": 7,
-      "rawInputs": 1
+      "rawButtons": 6
     },
     "apps/space-console/src/onboarding/onboarding.css": {
       "hardcodedColors": 149,

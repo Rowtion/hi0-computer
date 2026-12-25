@@ -29,7 +29,7 @@ import {
   type OutputTimeRange,
 } from '../lib/outputs-model';
 import type { LiveWorkspaceOutput } from '../types/activity';
-import { Button, Dialog, DialogContent, EmptyState, Select } from '../ui';
+import { Button, Dialog, DialogContent, EmptyState, Select, useLiveAnnouncer } from '../ui';
 import { formatByteSize, formatFullTimestamp } from './activity-helpers';
 import './outputs-gallery.css';
 
@@ -78,6 +78,7 @@ export function OutputsGalleryView({
   onOpenOutput,
 }: OutputsGalleryViewProps) {
   const { t, tp } = useI18n();
+  const { announce } = useLiveAnnouncer();
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   const [filters, setFilters] = useState<OutputsGalleryFilterState>(() => ({
@@ -146,6 +147,38 @@ export function OutputsGalleryView({
   );
 
   const filtersActive = hasActiveGalleryFilters(filters);
+  const isEmptyFilter = totalNonDir > 0 && items.length === 0;
+
+  const prevSelectionRef = useRef<{ selectionMode: boolean; count: number }>({
+    selectionMode,
+    count: activeSelectedRels.length,
+  });
+  const prevEmptyFilterRef = useRef(isEmptyFilter);
+
+  useEffect(() => {
+    const prev = prevSelectionRef.current;
+    const nextCount = activeSelectedRels.length;
+    if (
+      selectionMode &&
+      (nextCount !== prev.count || (!prev.selectionMode && nextCount > 0))
+    ) {
+      announce(tp('outputs.gallery.selectedCount', nextCount), {
+        politeness: 'polite',
+        dedupeKey: 'outputs-gallery:selection',
+      });
+    }
+    prevSelectionRef.current = { selectionMode, count: nextCount };
+  }, [activeSelectedRels.length, announce, selectionMode, tp]);
+
+  useEffect(() => {
+    if (isEmptyFilter && !prevEmptyFilterRef.current) {
+      announce(t('outputs.gallery.noFilterMatch'), {
+        politeness: 'polite',
+        dedupeKey: 'outputs-gallery:empty-filter',
+      });
+    }
+    prevEmptyFilterRef.current = isEmptyFilter;
+  }, [announce, isEmptyFilter, t]);
 
   const categoryLabel = (cat: OutputCategoryFilter): string => {
     switch (cat) {
@@ -261,7 +294,7 @@ export function OutputsGalleryView({
               {filters.query ? (
                 <button
                   type="button"
-                  className="hi0-og-search__clear"
+                  className="hi0-og-search__clear hi0-icon-hit-24"
                   aria-label={t('desktop.launcher.clearSearchAria')}
                   onClick={() => setFilters((prev) => ({ ...prev, query: '' }))}
                 >
