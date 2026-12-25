@@ -5361,7 +5361,42 @@ export async function createHubServer(options: HubServerOptions = {}) {
     }
   }
 
-  void getOrCreateCodeModeDispatcher()?.warmup();
+  const initialBootstrapSnapshot = options.bootstrap?.getSnapshot?.() ?? null;
+  const isVmPausedForWarmup = (snapshot?: RuntimeBootstrapSnapshot | null): boolean =>
+    Boolean(snapshot?.vmPaused) || Boolean(options.vm?.isPaused?.());
+
+  const shouldWarmupCodeModeImmediately =
+    !options.vm ||
+    options.vm.localMode === true ||
+    (!isVmPausedForWarmup(initialBootstrapSnapshot) &&
+      (startupVmKnownRunning ||
+        (initialBootstrapSnapshot?.phase === 'ready' && initialBootstrapSnapshot.ready === true)));
+
+  if (shouldWarmupCodeModeImmediately) {
+    void getOrCreateCodeModeDispatcher()?.warmup();
+  }
+
+  let unsubscribeBootstrapWarmup: (() => void) | null = null;
+  if (options.bootstrap && typeof options.bootstrap.subscribe === 'function') {
+    let lastReadyAndUnpaused = Boolean(
+      initialBootstrapSnapshot?.phase === 'ready' &&
+        initialBootstrapSnapshot.ready === true &&
+        !isVmPausedForWarmup(initialBootstrapSnapshot),
+    );
+    unsubscribeBootstrapWarmup = options.bootstrap.subscribe((snapshot) => {
+      const wasReadyAndUnpaused = lastReadyAndUnpaused;
+      const nowReadyAndUnpaused =
+        snapshot.phase === 'ready' &&
+        snapshot.ready === true &&
+        !isVmPausedForWarmup(snapshot);
+      lastReadyAndUnpaused = nowReadyAndUnpaused;
+      if (!wasReadyAndUnpaused && nowReadyAndUnpaused) {
+        void getOrCreateCodeModeDispatcher()?.warmup();
+        void options.vm?.warmupShellDispatcher?.();
+      }
+    });
+  }
+
   if (startupVmKnownRunning) {
     void options.vm?.warmupShellDispatcher?.();
   }
@@ -5396,6 +5431,13 @@ export async function createHubServer(options: HubServerOptions = {}) {
             { name: 'hostBrowserRoutes.close', run: () => hostBrowserRoutes.close() },
             { name: 'workspacePreview.close', run: () => workspacePreview.close() },
             { name: 'egressProxy.stop', run: () => egressProxy.stop() },
+            {
+              name: 'bootstrapWarmup.unsubscribe',
+              run: () => {
+                unsubscribeBootstrapWarmup?.();
+                unsubscribeBootstrapWarmup = null;
+              },
+            },
             { name: 'abortActiveCodeModeRuns', run: () => abortActiveCodeModeRuns() },
             { name: 'codeModeDispatcher.close', run: () => codeModeDispatcher?.close() },
             { name: 'vm.closeShellDispatcher', run: () => options.vm?.closeShellDispatcher?.() },

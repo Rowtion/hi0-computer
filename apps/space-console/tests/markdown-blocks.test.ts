@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  createIncrementalMarkdownBlockCache,
   isSafeHref,
   parseCodeLang,
   parseMarkdownBlocks,
+  parseMarkdownBlocksIncremental,
   splitTableRow,
   type MarkdownBlockToken,
 } from '../src/lib/markdown-blocks';
@@ -146,4 +148,102 @@ test('parseMarkdownBlocks tokenizes horizontal rules, blockquotes, GFM tables, n
       },
     },
   ] satisfies MarkdownBlockToken[]);
+});
+
+test('parseMarkdownBlocksIncremental matches full parseMarkdownBlocks across 1-byte, 7-byte, and 50-byte chunks', () => {
+  const fixture = [
+    '# Streaming Report',
+    '',
+    'Intro paragraph with **bold**, *italic*, `code`, and [Hi0](https://hi0.app).',
+    'Second line before horizontal rule.',
+    '---',
+    '',
+    '| Service | Latency | Status |',
+    '| --- | ---: | --- |',
+    '| parser | 0.2ms | ok |',
+    '| highlighter | 0.1ms | ok |',
+    '',
+    '- [x] Top item one',
+    '  - Nested child A',
+    '    1. Deep ordered item',
+    '',
+    '- [ ] Continued after single blank line',
+    '  - Nested child B',
+    '',
+    'Paragraph after list.',
+    '',
+    '> Quote line 1',
+    '> Quote line 2',
+    '',
+    '```typescript',
+    'export const value: number = 42;',
+    'console.log(value);',
+    '```',
+    '',
+    '```hi0-ui',
+    '{"id":"card-1","title":"Live","root":{"type":"text","text":"ok"}}',
+    '```',
+    '',
+    '```python',
+    'def trailing_unclosed():',
+    '    return 1',
+  ].join('\n');
+
+  for (const chunkSize of [1, 7, 50]) {
+    const cache = createIncrementalMarkdownBlockCache();
+    for (let pos = chunkSize; pos <= fixture.length; pos += chunkSize) {
+      const slice = fixture.slice(0, pos);
+      const inc = parseMarkdownBlocksIncremental(cache, slice);
+      const incTokens = [
+        ...inc.finalizedSegments.map((s) => s.token),
+        ...inc.activeSegments.map((s) => s.token),
+      ];
+      const fullTokens = parseMarkdownBlocks(slice);
+      assert.deepEqual(
+        incTokens,
+        fullTokens,
+        `Incremental parse diverged at chunkSize=${chunkSize}, pos=${pos}`,
+      );
+    }
+    // Also check exact final length if not a multiple of chunkSize
+    const incFinal = parseMarkdownBlocksIncremental(cache, fixture);
+    assert.deepEqual(
+      [
+        ...incFinal.finalizedSegments.map((s) => s.token),
+        ...incFinal.activeSegments.map((s) => s.token),
+      ],
+      parseMarkdownBlocks(fixture),
+      `Final incremental parse diverged for chunkSize=${chunkSize}`,
+    );
+  }
+});
+
+test('parseMarkdownBlocksIncremental reuses finalized segments on append and resets cleanly on non-monotonic edits', () => {
+  const cache = createIncrementalMarkdownBlockCache();
+
+  const step1 = '# Title\n\nFirst paragraph.\n\nSecond paragraph';
+  const r1 = parseMarkdownBlocksIncremental(cache, step1);
+  assert.equal(r1.reset, true);
+  assert.equal(r1.finalizedSegments.length, 2, 'Heading and first paragraph should be finalized');
+  const finalizedHeading = r1.finalizedSegments[0];
+  const finalizedPara = r1.finalizedSegments[1];
+  const reparseOffsetAfterStep1 = cache.reparseOffset;
+  assert.ok(reparseOffsetAfterStep1 > 0);
+
+  const step2 = `${step1} with more text`;
+  const r2 = parseMarkdownBlocksIncremental(cache, step2);
+  assert.equal(r2.reset, false);
+  assert.equal(r2.finalizedSegments[0], finalizedHeading, 'Finalized heading must be reused');
+  assert.equal(r2.finalizedSegments[1], finalizedPara, 'Finalized paragraph must be reused');
+  assert.equal(r2.newlyFinalizedStart, 2, 'No new segments finalized on same-line append');
+  assert.equal(cache.reparseOffset, reparseOffsetAfterStep1);
+
+  // Non-monotonic edit (session switch / earlier edit) triggers clean reset
+  const edited = '# Different Session\n\nFresh content';
+  const r3 = parseMarkdownBlocksIncremental(cache, edited);
+  assert.equal(r3.reset, true);
+  assert.deepEqual(
+    [...r3.finalizedSegments.map((s) => s.token), ...r3.activeSegments.map((s) => s.token)],
+    parseMarkdownBlocks(edited),
+  );
 });
