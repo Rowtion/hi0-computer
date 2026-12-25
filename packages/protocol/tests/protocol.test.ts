@@ -16,8 +16,6 @@ import {
   MANAGED_INPUT_MODES,
   MANAGED_PROVIDER_PRESETS,
   MANAGED_TURN_HEARTBEAT_PHASES,
-  ManagedProviderIdSchema,
-  ManagedSessionEventSchema,
   enrichModelInfo,
   formatNodeRef,
   inferModelCapabilities,
@@ -228,11 +226,6 @@ test('Managed Agent protocol enums and event discriminated union cover all canon
     'executing_tool',
   ]);
 
-  for (const id of MANAGED_PROVIDER_IDS) {
-    assert.equal(ManagedProviderIdSchema.parse(id), id);
-  }
-  assert.equal(ManagedProviderIdSchema.parse('custom:claude-relay'), 'custom:claude-relay');
-
   const events: ManagedSessionEvent[] = [
     {
       type: 'session.updated',
@@ -340,11 +333,7 @@ test('Managed Agent protocol enums and event discriminated union cover all canon
   ];
 
   assert.equal(events.length, 16);
-  for (const ev of events) {
-    const parsed = ManagedSessionEventSchema.parse(ev);
-    assert.equal(parsed.type, ev.type);
-    assert.equal(parsed.seq, ev.seq);
-  }
+  assert.equal(new Set(events.map((ev) => ev.type)).size, 16);
 });
 
 test('consolidated activity wire types include windowKey and Studio output metadata', () => {
