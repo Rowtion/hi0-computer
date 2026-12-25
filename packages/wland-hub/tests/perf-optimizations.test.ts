@@ -25,6 +25,7 @@ import { createMcpRuntime, type McpVmController } from '../src/mcp-runtime.js';
 import {
   decodePngToRgba,
   encodeRgbaToPng,
+  maskRgbaRegions,
   redactAndCropPngAsync,
   redactPngRegions,
   redactPngRegionsAsync,
@@ -1254,5 +1255,56 @@ test('ShadowCompositor.typeText preserves single-line ASCII typing, pressEnter, 
     assert.equal(res.method, 'wland_type');
     assert.deepEqual(typed, ['alpha', 'beta', 'gamma']);
     assert.deepEqual(pressed, [['Enter'], ['Enter'], ['Enter']]);
+  }
+});
+
+test('pre-encode RGBA masking + single JPEG pass beats legacy PNG encode + redactPngRegionsAsync in payload bytes on 1440x900 frame', async () => {
+  const width = 1440;
+  const height = 900;
+  const baseData = new Uint8Array(new ArrayBuffer(width * height * 4));
+  // Rich gradient + deterministic detail pattern (realistic desktop content)
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const idx = (y * width + x) * 4;
+      baseData[idx] = ((x * 3 + y) ^ ((x >> 3) * 17)) & 0xff;
+      baseData[idx + 1] = ((y * 5 + (x >> 1)) ^ ((y >> 3) * 29)) & 0xff;
+      baseData[idx + 2] = ((x + y * 2) ^ ((x + y) >> 4) * 13) & 0xff;
+      baseData[idx + 3] = 255;
+    }
+  }
+  const sensitiveRects = [
+    { x: 420, y: 280, width: 320, height: 36 },
+    { x: 420, y: 340, width: 320, height: 36 },
+  ];
+
+  try {
+    // Legacy two-pass path: encode full RGBA to PNG, then inflate + mask + deflate via redactPngRegionsAsync
+    const legacyStart = performance.now();
+    const rawPng = encodeRgbaToPng({ width, height, data: baseData });
+    const legacyRedacted = await redactPngRegionsAsync(rawPng, sensitiveRects);
+    const legacyMs = performance.now() - legacyStart;
+
+    // New single-pass path: mask raw RGBA in place on a copy, then encode once to JPEG quality 82
+    const singlePassStart = performance.now();
+    const rgbaCopy = new Uint8Array(baseData);
+    const maskedCount = maskRgbaRegions({ width, height, data: rgbaCopy }, sensitiveRects);
+    const singlePassJpeg = await encodeJPEGAsync({ width, height, data: rgbaCopy }, 82);
+    const singlePassMs = performance.now() - singlePassStart;
+
+    assert.equal(maskedCount, sensitiveRects.length);
+    assert.equal(legacyRedacted.redactedCount, sensitiveRects.length);
+    assert.equal(singlePassJpeg[0], 0xff);
+    assert.equal(singlePassJpeg[1], 0xd8);
+    assert.equal(singlePassJpeg[singlePassJpeg.length - 2], 0xff);
+    assert.equal(singlePassJpeg[singlePassJpeg.length - 1], 0xd9);
+
+    // JPEG payload must be dramatically smaller than legacy PNG payload (>50% savings)
+    assert.ok(
+      singlePassJpeg.length < legacyRedacted.png.length * 0.5,
+      `Expected masked JPEG (${singlePassJpeg.length} B) to be < 50% of legacy redacted PNG (${legacyRedacted.png.length} B); legacy=${legacyMs.toFixed(1)}ms singlePass=${singlePassMs.toFixed(1)}ms`,
+    );
+  } finally {
+    shutdownJpegWorker();
+    shutdownPngWorker();
   }
 });
