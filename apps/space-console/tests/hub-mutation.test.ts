@@ -303,7 +303,7 @@ test('ConnectorsSettingsSection, AgentActivityDrawer, NeedsYouTray, ManagedQuest
     resolve(consoleRoot, 'src/agent-island/AgentActivityDrawer.tsx'),
     'utf8',
   );
-  assert.match(drawerSrc, /hubMutate/);
+  assert.match(drawerSrc, /decideApprovalWithResult/);
   assert.match(drawerSrc, /normalizeMutationOutcome/);
   assert.match(drawerSrc, /return result;/);
 
@@ -325,8 +325,9 @@ test('ConnectorsSettingsSection, AgentActivityDrawer, NeedsYouTray, ManagedQuest
   assert.match(qCardSrc, /<Alert[\s\S]*?title=\{errorMessage\}/);
 
   const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
-  assert.match(appSrc, /pendingApprovals:\s*pendingConnectorApprovals/);
-  assert.match(appSrc, /onDecideApproval:\s*handleDecideConnectorApproval/);
+  assert.match(appSrc, /pendingApprovals:\s*approvalsState\.pendingApprovals/);
+  assert.match(appSrc, /onDecideApproval:\s*handleDecideApproval/);
+  assert.match(appSrc, /decideApprovalWithResult\(/);
 
   const spatialSrc = readFileSync(
     resolve(consoleRoot, 'src/components/SpatialTaskWindowCard.tsx'),

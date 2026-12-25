@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Check,
   ChevronDown,
@@ -181,6 +181,8 @@ export function ConnectorsSettingsSection({
   const [slack, setSlack] = useState<SlackConnectorStatus>(DEFAULT_SLACK);
   const [telegram, setTelegram] = useState<TelegramConnectorStatus>(DEFAULT_TELEGRAM);
   const [policy, setPolicy] = useState<ConnectorApprovalPolicy>(DEFAULT_POLICY);
+  const [savingPolicy, setSavingPolicy] = useState(false);
+  const policyMutationSeqRef = useRef(0);
   const [approvals, setApprovals] = useState<ConnectorApprovalItem[]>([]);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
@@ -742,36 +744,46 @@ export function ConnectorsSettingsSection({
   };
 
   const handleTogglePolicy = async (patch: Partial<ConnectorApprovalPolicy>) => {
+    if (savingPolicy) return;
+    const seq = ++policyMutationSeqRef.current;
     const previousPolicy = policy;
     const optimistic = { ...previousPolicy, ...patch };
+    setSavingPolicy(true);
     setErrorBanner(null);
     setPolicy(optimistic);
-    const result = await hubMutate<{ ok?: boolean; policy?: ConnectorApprovalPolicy }>(
-      '/api/connectors/policy',
-      {
-        init: {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(patch),
+    try {
+      const result = await hubMutate<{ ok?: boolean; policy?: ConnectorApprovalPolicy }>(
+        '/api/connectors/policy',
+        {
+          init: {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(patch),
+          },
+          fallbackError: t('settings.connectors.saveError'),
+          validate: (data) =>
+            Boolean(
+              data &&
+                typeof data === 'object' &&
+                'policy' in data &&
+                (data as { policy?: unknown }).policy &&
+                typeof (data as { policy?: unknown }).policy === 'object',
+            ),
         },
-        fallbackError: t('settings.connectors.saveError'),
-        validate: (data) =>
-          Boolean(
-            data &&
-              typeof data === 'object' &&
-              'policy' in data &&
-              (data as { policy?: unknown }).policy &&
-              typeof (data as { policy?: unknown }).policy === 'object',
-          ),
-      },
-    );
-    if (!result.ok) {
-      setPolicy(previousPolicy);
-      setErrorBanner(result.error);
-      return;
-    }
-    if (result.data.policy) {
-      setPolicy(result.data.policy);
+      );
+      if (seq !== policyMutationSeqRef.current) return;
+      if (!result.ok) {
+        setPolicy(previousPolicy);
+        setErrorBanner(result.error);
+        return;
+      }
+      if (result.data.policy) {
+        setPolicy(result.data.policy);
+      }
+    } finally {
+      if (seq === policyMutationSeqRef.current) {
+        setSavingPolicy(false);
+      }
     }
   };
 
@@ -1582,6 +1594,7 @@ export function ConnectorsSettingsSection({
             </span>
             <Switch
               checked={policy.requireApprovalForMergePr}
+              disabled={savingPolicy}
               aria-label={t('settings.connectors.policy.mergePr')}
               onCheckedChange={(checked) =>
                 void handleTogglePolicy({ requireApprovalForMergePr: checked })
@@ -1594,6 +1607,7 @@ export function ConnectorsSettingsSection({
             </span>
             <Switch
               checked={policy.requireApprovalForUninvitedChannel}
+              disabled={savingPolicy}
               aria-label={t('settings.connectors.policy.uninvitedSlack')}
               onCheckedChange={(checked) =>
                 void handleTogglePolicy({ requireApprovalForUninvitedChannel: checked })
@@ -1606,6 +1620,7 @@ export function ConnectorsSettingsSection({
             </span>
             <Switch
               checked={policy.requireApprovalForAllWrites}
+              disabled={savingPolicy}
               aria-label={t('settings.connectors.policy.allWrites')}
               onCheckedChange={(checked) =>
                 void handleTogglePolicy({ requireApprovalForAllWrites: checked })

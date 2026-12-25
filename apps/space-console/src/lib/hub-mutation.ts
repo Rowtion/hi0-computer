@@ -4,7 +4,7 @@ export type HubMutationResult<T = Record<string, unknown>> =
   | { ok: true; data: T; status: number }
   | { ok: false; error: string; status: number };
 
-export interface HubMutationOptions {
+interface HubMutationOptions {
   init?: HubFetchInit;
   fallbackError: string;
   fetchImpl?: typeof fetch;
