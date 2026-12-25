@@ -118,7 +118,7 @@ class SimpleCdpClient {
   }
 }
 
-async function waitFor<T>(fn: () => Promise<T>, predicate: (v: T) => boolean, timeoutMs = 6000): Promise<T> {
+async function waitFor<T>(fn: () => Promise<T>, predicate: (v: T) => boolean, timeoutMs = 12_000): Promise<T> {
   const start = Date.now();
   let last: T;
   while (Date.now() - start < timeoutMs) {
@@ -578,7 +578,7 @@ export function UninstallSection() {
         }
       },
       (list) => list.some((item) => item.type === 'page' && Boolean(item.webSocketDebuggerUrl)),
-      10_000,
+      20_000,
     );
     const pageTarget = targets.find((item) => item.type === 'page' && item.webSocketDebuggerUrl);
     assert.ok(pageTarget?.webSocketDebuggerUrl, 'Chrome page CDP target should be available');

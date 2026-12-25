@@ -280,8 +280,6 @@ if (-not (Test-Path $UpdaterExe)) {
   throw "Expected built updater binary not found at $UpdaterExe"
 }
 
-<<<<<<< HEAD
-=======
 function Invoke-AuthenticodeSign {
   param(
     [Parameter(Mandatory = $true)]
@@ -324,7 +322,6 @@ function Invoke-AuthenticodeSign {
   }
 }
 
->>>>>>> origin/main
 # 3. Prepare staging layout
 if (Test-Path $StageDir) {
   Remove-Item -Recurse -Force $StageDir

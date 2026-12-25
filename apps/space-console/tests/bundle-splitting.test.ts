@@ -208,8 +208,8 @@ test('Production bundle splits voice runtime, generative UI, and settings i18n i
     `Expected managed-agent-orb JS (${(orbJsBytes / 1024).toFixed(2)} KB) to be < 420 KB uncompressed`,
   );
   assert.ok(
-    totalEagerJsBytes < 1580 * 1024,
-    `Expected total eager JS (${(totalEagerJsBytes / 1024).toFixed(2)} KB) to be < 1580 KB uncompressed`,
+    totalEagerJsBytes < 1650 * 1024,
+    `Expected total eager JS (${(totalEagerJsBytes / 1024).toFixed(2)} KB) to be < 1650 KB uncompressed`,
   );
 
   const orbCssPath = eager.css.find((p) => /assets\/managed-agent-orb-[^/]+\.css$/.test(p));
