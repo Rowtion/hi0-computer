@@ -799,9 +799,11 @@ export function createDurableManagedAgentBackend(
 
   const buildLiveSnapshotMetadata = async (
     sessionId: string,
+    snapOpts?: { includeRecentMessages?: boolean },
   ): Promise<ManagedLiveExecutionSnapshot> => {
     const sess = store.getSession(sessionId);
-    const recentMessages = store.listMessages(sessionId).slice(-6);
+    const recentMessages =
+      snapOpts?.includeRecentMessages !== false ? store.listRecentMessages(sessionId, 6) : [];
     const isRunning = fxDriver.isSessionRunning(sessionId);
     const activeTurn = await fxDriver.getActiveTurnTelemetry(sessionId);
     return {
@@ -824,9 +826,9 @@ export function createDurableManagedAgentBackend(
 
   const buildLiveSnapshot = async (
     sessionId: string,
-    snapOpts?: { includeStageFrame?: boolean },
+    snapOpts?: { includeStageFrame?: boolean; includeRecentMessages?: boolean },
   ): Promise<ManagedLiveExecutionSnapshot> => {
-    const metadata = await buildLiveSnapshotMetadata(sessionId);
+    const metadata = await buildLiveSnapshotMetadata(sessionId, snapOpts);
     if (snapOpts?.includeStageFrame === false) {
       return metadata;
     }

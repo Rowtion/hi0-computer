@@ -33,21 +33,28 @@ import {
   type RedactRect,
 } from './redaction.js';
 import {
-  buildCheckSecretAndClearActiveFieldExpr,
-  buildDetectDomSecretFieldExpr,
+  CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_EXPRESSION,
+  CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_HELPER_KEY,
   classifyIrreversibleControlCommitment,
+  DETECT_DOM_SECRET_FIELD_EXPRESSION,
+  DETECT_DOM_SECRET_FIELD_HELPER_KEY,
   isProtectedSecretControlNode,
 } from './ui-commitment-guard.js';
 import {
-  buildSensitiveRectsProbeExpression,
   CDP_NAVIGATE_SETTLE_EXPRESSION,
+  CDP_NAVIGATE_SETTLE_HELPER_KEY,
   CDP_POST_ACTION_SETTLE_EXPRESSION,
+  CDP_POST_ACTION_SETTLE_HELPER_KEY,
   CDP_WAIT_CONDITION_EXPRESSION,
+  CDP_WAIT_CONDITION_HELPER_KEY,
   KEY_CODE_MAP,
   OBSERVE_EXPRESSION,
   OBSERVE_HELPER_KEY,
   PAGE_SUMMARY_EXPRESSION,
   SCROLL_REF_INTO_VIEW_EXPRESSION,
+  SCROLL_REF_INTO_VIEW_HELPER_KEY,
+  SENSITIVE_RECTS_PROBE_EXPRESSION,
+  SENSITIVE_RECTS_PROBE_HELPER_KEY,
   validateWaitSelector,
 } from './runtime/cdp-dom-engine.js';
 export { validateWaitSelector };
@@ -869,8 +876,10 @@ export function createMcpRuntime(options: {
     maxWaitMs = 250,
   ): Promise<{ targetId?: string | null; value: { url: string; title: string } }> {
     try {
-      return await evalPage<{ url: string; title: string }>(
-        `(${CDP_NAVIGATE_SETTLE_EXPRESSION})(${Math.round(maxWaitMs)})`,
+      return await evalPageHelper<{ url: string; title: string }>(
+        CDP_NAVIGATE_SETTLE_HELPER_KEY,
+        CDP_NAVIGATE_SETTLE_EXPRESSION,
+        [Math.round(maxWaitMs)],
         targetId,
         cdpPort,
       );
@@ -1535,12 +1544,18 @@ export function createMcpRuntime(options: {
       }
       try {
         const tid = await resolveCdpTargetId(undefined, route, { win: w });
-        const vpEval = await evalPage<{
+        const vpEval = await evalPageHelper<{
           width?: number;
           height?: number;
           dpr?: number;
           sensitiveRects?: RedactRect[];
-        }>(buildSensitiveRectsProbeExpression(false), tid, route.cdpPort);
+        }>(
+          SENSITIVE_RECTS_PROBE_HELPER_KEY,
+          SENSITIVE_RECTS_PROBE_EXPRESSION,
+          [false],
+          tid,
+          route.cdpPort,
+        );
         const rawRects = Array.isArray(vpEval?.value?.sensitiveRects)
           ? vpEval.value.sensitiveRects
           : [];
@@ -1695,6 +1710,8 @@ export function createMcpRuntime(options: {
       format?: 'jpeg' | 'png';
       quality?: number;
       region?: CropRegion;
+      redactRects?: readonly RedactRect[];
+      redactPad?: number;
     },
   ): Promise<{
     data: Buffer;
@@ -1704,6 +1721,7 @@ export function createMcpRuntime(options: {
     fullWidth: number;
     fullHeight: number;
     croppedRegion?: CropRegion;
+    redactedCount: number;
   }> {
     if (!shadow) {
       throw new Error('Shadow compositor is unavailable');
@@ -1712,13 +1730,34 @@ export function createMcpRuntime(options: {
       screenshotEncoded?: ShadowCompositor['screenshotEncoded'];
     };
     if (typeof shadowWithEncoded.screenshotEncoded === 'function') {
-      return await shadowWithEncoded.screenshotEncoded(winRef, {
+      const shot = await shadowWithEncoded.screenshotEncoded(winRef, {
         format: opts?.format ?? 'jpeg',
         quality: opts?.quality,
         region: opts?.region,
+        ...(opts?.redactRects && opts.redactRects.length > 0
+          ? { redactRects: opts.redactRects, redactPad: opts.redactPad }
+          : {}),
       });
+      return {
+        ...shot,
+        redactedCount: shot.redactedCount ?? 0,
+      };
     }
     const { png, width, height } = await shadow.screenshotPng(winRef);
+    if (opts?.redactRects && opts.redactRects.length > 0) {
+      const redacted = await redactPngRegionsAsync(png, opts.redactRects, {
+        pad: opts.redactPad,
+      });
+      return {
+        data: redacted.png,
+        mimeType: 'image/png',
+        width,
+        height,
+        fullWidth: width,
+        fullHeight: height,
+        redactedCount: redacted.redactedCount,
+      };
+    }
     return {
       data: png,
       mimeType: 'image/png',
@@ -1726,6 +1765,7 @@ export function createMcpRuntime(options: {
       height,
       fullWidth: width,
       fullHeight: height,
+      redactedCount: 0,
     };
   }
 
@@ -1830,26 +1870,16 @@ export function createMcpRuntime(options: {
       }
       await ensureShadowSensitiveRectsInspected(actualScope, winRef);
       const maskRects = collectShadowSensitiveRects(actualScope, winRef, winBounds);
-      let shotData: Buffer;
-      let shotMime: 'image/jpeg' | 'image/png';
-      let shotWidth: number;
-      let shotHeight: number;
-      let redactedCount = 0;
-      if (maskRects.length > 0) {
-        const raw = await shadow.screenshotPng(winRef);
-        const redacted = await redactPngRegionsAsync(raw.png, maskRects);
-        shotData = redacted.png;
-        shotMime = 'image/png';
-        shotWidth = raw.width;
-        shotHeight = raw.height;
-        redactedCount = redacted.redactedCount;
-      } else {
-        const shot = await captureShadowImage(winRef, { format: 'jpeg', quality: 82 });
-        shotData = shot.data;
-        shotMime = shot.mimeType;
-        shotWidth = shot.width;
-        shotHeight = shot.height;
-      }
+      const shot = await captureShadowImage(winRef, {
+        format: 'jpeg',
+        quality: 82,
+        redactRects: maskRects,
+      });
+      const shotData = shot.data;
+      const shotMime = shot.mimeType;
+      const shotWidth = shot.width;
+      const shotHeight = shot.height;
+      const redactedCount = shot.redactedCount;
       return {
         ...res,
         data: {
@@ -3277,7 +3307,7 @@ export function createMcpRuntime(options: {
             resolvedNode.channel === 'cdp' &&
             (action === 'click' || action === 'dblclick' || action === 'hover' || action === 'fill')
           ) {
-            const scrolled = await evalPage<{
+            const scrolled = await evalPageHelper<{
               x?: number;
               y?: number;
               inViewport?: boolean;
@@ -3293,7 +3323,9 @@ export function createMcpRuntime(options: {
               url?: string;
               title?: string;
             } | null>(
-              `(${SCROLL_REF_INTO_VIEW_EXPRESSION})(${JSON.stringify(parsed.snapId)}, ${JSON.stringify(parsed.nodeId)}, ${JSON.stringify(resolvedNode.role || '')}, ${JSON.stringify(resolvedNode.name || '')})`,
+              SCROLL_REF_INTO_VIEW_HELPER_KEY,
+              SCROLL_REF_INTO_VIEW_EXPRESSION,
+              [parsed.snapId, parsed.nodeId, resolvedNode.role || '', resolvedNode.name || ''],
               targetId,
               cdpPort,
             ).catch(() => null);
@@ -3581,8 +3613,10 @@ export function createMcpRuntime(options: {
                 ? scrolledRefMeta.hitProtected
                 : Boolean(
                     (
-                      await evalPage<{ protected?: boolean }>(
-                        buildDetectDomSecretFieldExpr({ x: cx, y: cy }),
+                      await evalPageHelper<{ protected?: boolean }>(
+                        DETECT_DOM_SECRET_FIELD_HELPER_KEY,
+                        DETECT_DOM_SECRET_FIELD_EXPRESSION,
+                        [Number.isFinite(cx) && Number.isFinite(cy) ? { x: Math.round(cx), y: Math.round(cy) } : null],
                         targetId,
                         cdpPort,
                       ).catch(() => null)
@@ -3596,8 +3630,10 @@ export function createMcpRuntime(options: {
             }
             await dispatchCdpClick(cx, cy, 'left', 1, targetId, cdpPort);
           }
-          const activeCheck = await evalPage<{ protected?: boolean }>(
-            buildCheckSecretAndClearActiveFieldExpr(),
+          const activeCheck = await evalPageHelper<{ protected?: boolean }>(
+            CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_HELPER_KEY,
+            CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_EXPRESSION,
+            [],
             targetId,
             cdpPort,
           );
@@ -3615,8 +3651,10 @@ export function createMcpRuntime(options: {
             await dispatchCdpKey('Enter', targetId, cdpPort);
           }
         } else if (action === 'type') {
-          const activeSecret = await evalPage<{ protected?: boolean }>(
-            buildDetectDomSecretFieldExpr(),
+          const activeSecret = await evalPageHelper<{ protected?: boolean }>(
+            DETECT_DOM_SECRET_FIELD_HELPER_KEY,
+            DETECT_DOM_SECRET_FIELD_EXPRESSION,
+            [null],
             targetId,
             cdpPort,
           ).catch(() => null);
@@ -3658,8 +3696,10 @@ export function createMcpRuntime(options: {
             (typeof scrolledRefMeta?.isCombobox === 'boolean'
               ? scrolledRefMeta.isCombobox
               : resolvedNode?.role === 'combobox');
-          const after = await evalPage<{ url: string; title: string }>(
-            `(${CDP_POST_ACTION_SETTLE_EXPRESSION})(${JSON.stringify(isComboboxFill)})`,
+          const after = await evalPageHelper<{ url: string; title: string }>(
+            CDP_POST_ACTION_SETTLE_HELPER_KEY,
+            CDP_POST_ACTION_SETTLE_EXPRESSION,
+            [isComboboxFill],
             targetId,
             cdpPort,
           ).catch(() => null);
@@ -4274,8 +4314,10 @@ export function createMcpRuntime(options: {
           win: activeWin,
         });
         await requireCdp();
-        const typeSecret = await evalPage<{ protected?: boolean }>(
-          buildDetectDomSecretFieldExpr(),
+        const typeSecret = await evalPageHelper<{ protected?: boolean }>(
+          DETECT_DOM_SECRET_FIELD_HELPER_KEY,
+          DETECT_DOM_SECRET_FIELD_EXPRESSION,
+          [null],
           targetId,
           typeCdpPort,
         ).catch(() => null);
@@ -4379,57 +4421,26 @@ export function createMcpRuntime(options: {
             await ensureShadowSensitiveRectsInspected(scope, winRef);
             const shadowMaskRects = collectShadowSensitiveRects(scope, winRef, winBounds);
             const wantsPng =
-              shadowMaskRects.length > 0 ||
-              explicitFormat === 'png' ||
-              rawSaveAs.toLowerCase().endsWith('.png');
+              explicitFormat === 'png' || rawSaveAs.toLowerCase().endsWith('.png');
             const quality =
               typeof input.quality === 'number' && Number.isFinite(input.quality)
                 ? Math.max(40, Math.min(95, Math.round(input.quality)))
                 : 82;
             const region = parseRegionInput(input.region);
-            let finalData: Buffer;
-            let finalMime: 'image/jpeg' | 'image/png';
-            let finalWidth: number;
-            let finalHeight: number;
-            let croppedRegion: CropRegion | undefined;
-            let fullWidth: number | undefined;
-            let fullHeight: number | undefined;
-            let redactedCount = 0;
-            if (shadowMaskRects.length > 0 && !region) {
-              const raw = await shadow.screenshotPng(winRef);
-              const redacted = await redactPngRegionsAsync(raw.png, shadowMaskRects);
-              finalData = redacted.png;
-              finalMime = 'image/png';
-              finalWidth = raw.width;
-              finalHeight = raw.height;
-              redactedCount = redacted.redactedCount;
-            } else {
-              const shot = await captureShadowImage(winRef, {
-                format: wantsPng ? 'png' : 'jpeg',
-                quality,
-                region,
-              });
-              finalData = shot.data;
-              finalMime = shot.mimeType;
-              finalWidth = shot.width;
-              finalHeight = shot.height;
-              croppedRegion = shot.croppedRegion;
-              fullWidth = shot.fullWidth;
-              fullHeight = shot.fullHeight;
-              if (shadowMaskRects.length > 0 && finalMime === 'image/png') {
-                const adjRects = croppedRegion
-                  ? shadowMaskRects.map((r) => ({
-                      x: r.x - croppedRegion!.x,
-                      y: r.y - croppedRegion!.y,
-                      width: r.width,
-                      height: r.height,
-                    }))
-                  : shadowMaskRects;
-                const redacted = await redactPngRegionsAsync(finalData, adjRects);
-                finalData = redacted.png;
-                redactedCount = redacted.redactedCount;
-              }
-            }
+            const shot = await captureShadowImage(winRef, {
+              format: wantsPng ? 'png' : 'jpeg',
+              quality,
+              region,
+              redactRects: shadowMaskRects,
+            });
+            const finalData = shot.data;
+            const finalMime = shot.mimeType;
+            const finalWidth = shot.width;
+            const finalHeight = shot.height;
+            const croppedRegion = shot.croppedRegion;
+            const fullWidth = shot.fullWidth;
+            const fullHeight = shot.fullHeight;
+            const redactedCount = shot.redactedCount;
             const dataBase64 = finalData.toString('base64');
             const savedPath = rawSaveAs ? await saveOutPng(finalData, rawSaveAs) : undefined;
             const regionHint = croppedRegion
@@ -4518,8 +4529,10 @@ export function createMcpRuntime(options: {
           // Probe sensitive inputs before capturing so pages with secrets perform a single
           // lossless PNG capture instead of a wasted speculative JPEG + PNG recapture.
           try {
-            vpEval = await evalPage<SensitiveProbeValue>(
-              buildSensitiveRectsProbeExpression(Boolean(input.fullPage)),
+            vpEval = await evalPageHelper<SensitiveProbeValue>(
+              SENSITIVE_RECTS_PROBE_HELPER_KEY,
+              SENSITIVE_RECTS_PROBE_EXPRESSION,
+              [Boolean(input.fullPage)],
               targetId,
               shotCdpPort,
             );
@@ -4545,8 +4558,10 @@ export function createMcpRuntime(options: {
           // run the DOM probe and full-viewport PNG capture in parallel.
           [shot, vpEval] = await Promise.all([
             captureCdpScreenshot('png'),
-            evalPage<SensitiveProbeValue>(
-              buildSensitiveRectsProbeExpression(Boolean(input.fullPage)),
+            evalPageHelper<SensitiveProbeValue>(
+              SENSITIVE_RECTS_PROBE_HELPER_KEY,
+              SENSITIVE_RECTS_PROBE_EXPRESSION,
+              [Boolean(input.fullPage)],
               targetId,
               shotCdpPort,
             ).catch(() => null),
@@ -4697,8 +4712,10 @@ export function createMcpRuntime(options: {
             };
           };
           try {
-            check = await evalPage(
-              `(${CDP_WAIT_CONDITION_EXPRESSION})(${JSON.stringify(waitText)}, ${JSON.stringify(waitSelector)}, ${JSON.stringify(waitUrlContains)}, ${Math.round(remainingMs)})`,
+            check = await evalPageHelper(
+              CDP_WAIT_CONDITION_HELPER_KEY,
+              CDP_WAIT_CONDITION_EXPRESSION,
+              [waitText, waitSelector, waitUrlContains, Math.round(remainingMs)],
               targetId,
               waitCdpPort,
             );

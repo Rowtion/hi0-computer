@@ -4123,6 +4123,543 @@ print(json.dumps({{
             with guest_launcher.PROC_LOCK:
                 self.assertNotIn("async-x11-crash", guest_launcher.PROCESSES)
 
+    def test_atspi_glib_error_boundary_never_drops_http_connections(self) -> None:
+        """Fake GLib.Error (inheriting directly from Exception) at every D-Bus site returns valid JSON."""
+
+        class FakeGLibError(Exception):
+            pass
+
+        FakeAcc: Any
+        FakeAcc, make_atspi = self._make_atspi_stubs()
+
+        def _http_json(
+            port: int,
+            path: str,
+            *,
+            method: str = "GET",
+            payload: dict | None = None,
+        ) -> tuple[int, dict]:
+            headers = {"X-Hi0-Launcher-Token": "glib-tok"}
+            data = None
+            if payload is not None:
+                data = json.dumps(payload).encode("utf-8")
+                headers["Content-Type"] = "application/json"
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}{path}",
+                data=data,
+                headers=headers,
+                method=method,
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    return resp.status, json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as err:
+                body = err.read().decode("utf-8")
+                return err.code, json.loads(body)
+
+        bridge = guest_launcher.AtspiBridge()
+        server = guest_launcher.ThreadingHTTPServer(
+            ("127.0.0.1", 0), guest_launcher.Handler
+        )
+        port = server.server_address[1]
+        srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        srv_thread.start()
+        try:
+            with (
+                mock.patch.object(guest_launcher, "_LAUNCHER_TOKEN", "glib-tok"),
+                mock.patch.object(guest_launcher, "ATSPI_BRIDGE", bridge),
+                mock.patch.object(
+                    atspi_bridge,
+                    "_ATSPI_ERRORS",
+                    (*atspi_bridge._ATSPI_ERRORS, FakeGLibError),
+                ),
+            ):
+                # 1. Atspi.get_desktop(0) raises FakeGLibError across all 3 endpoints -> 502 JSON
+                class BrokenDesktopAtspi:
+                    @staticmethod
+                    def get_desktop(_idx):
+                        raise FakeGLibError("D-Bus desktop unreachable")
+
+                bridge._atspi = BrokenDesktopAtspi
+                st_apps, body_apps = _http_json(port, "/atspi/apps")
+                self.assertEqual(st_apps, 502)
+                self.assertFalse(body_apps["ok"])
+                self.assertEqual(body_apps["apps"], [])
+                self.assertIn("desktop", body_apps["error"].lower())
+
+                st_obs, body_obs = _http_json(
+                    port, "/atspi/observe", method="POST", payload={}
+                )
+                self.assertEqual(st_obs, 502)
+                self.assertFalse(body_obs["ok"])
+
+                st_act, body_act = _http_json(
+                    port,
+                    "/atspi/act",
+                    method="POST",
+                    payload={"path": [0, 0], "action": "click"},
+                )
+                self.assertEqual(st_act, 502)
+                self.assertFalse(body_act["ok"])
+
+                # 2. acc.get_description() raises FakeGLibError in walk_bfs() -> 200 JSON with node preserved
+                class FailingDescAcc(FakeAcc):
+                    def get_description(self) -> str:
+                        raise FakeGLibError("defunct description")
+
+                btn_desc_err = FailingDescAcc(
+                    "push button",
+                    "Save",
+                    bounds=(10, 10, 80, 30),
+                    actions=["click"],
+                )
+                win = FakeAcc(
+                    "frame", "Editor", bounds=(0, 0, 400, 300), children=[btn_desc_err]
+                )
+                app = FakeAcc("application", "demo-app", children=[win])
+                desktop = FakeAcc("desktop frame", "main", children=[app])
+                bridge._atspi = make_atspi(desktop)
+
+                st_obs2, body_obs2 = _http_json(
+                    port,
+                    "/atspi/observe",
+                    method="POST",
+                    payload={"app": "demo-app"},
+                )
+                self.assertEqual(st_obs2, 200)
+                self.assertTrue(body_obs2["ok"])
+                names = [n["name"] for n in body_obs2["nodes"]]
+                self.assertIn("Save", names)
+
+                # 3. Every D-Bus call site in act() raising FakeGLibError returns valid JSON
+                class FaultyAcc(FakeAcc):
+                    def __init__(self, *args, fail_on: str = "", **kwargs) -> None:
+                        super().__init__(*args, **kwargs)
+                        self._fail_on = fail_on
+
+                    def get_child_count(self) -> int:
+                        if self._fail_on == "get_child_count":
+                            raise FakeGLibError("child count vanished")
+                        return super().get_child_count()
+
+                    def get_child_at_index(self, i: int):
+                        if self._fail_on == "get_child_at_index":
+                            raise FakeGLibError("child vanished")
+                        return super().get_child_at_index(i)
+
+                    def get_component_iface(self):
+                        if self._fail_on == "get_component_iface":
+                            raise FakeGLibError("component iface gone")
+                        return super().get_component_iface()
+
+                    def get_value_iface(self):
+                        if self._fail_on == "get_value_iface":
+                            raise FakeGLibError("value iface gone")
+                        return super().get_value_iface()
+
+                    def get_editable_text_iface(self):
+                        if self._fail_on == "get_editable_text_iface":
+                            raise FakeGLibError("editable text iface gone")
+
+                    def get_action_iface(self):
+                        if self._fail_on == "get_action_iface":
+                            raise FakeGLibError("action iface gone")
+                        return super().get_action_iface()
+
+                    def get_parent(self):
+                        return None
+
+                # 3a. Path resolution: get_child_count & get_child_at_index -> NODE_VANISHED
+                for fail_site in ("get_child_count", "get_child_at_index"):
+                    faulty_win = FaultyAcc(
+                        "frame",
+                        "Win",
+                        fail_on=fail_site,
+                        children=[FakeAcc("push button", "Go", actions=["click"])],
+                    )
+                    faulty_desktop = FakeAcc(
+                        "desktop frame",
+                        "main",
+                        children=[FakeAcc("application", "app", children=[faulty_win])],
+                    )
+                    bridge._atspi = make_atspi(faulty_desktop)
+                    st, body = _http_json(
+                        port,
+                        "/atspi/act",
+                        method="POST",
+                        payload={"path": [0, 0, 0], "action": "click"},
+                    )
+                    self.assertEqual(st, 200, f"fail_site={fail_site}")
+                    self.assertFalse(body["ok"], f"fail_site={fail_site}")
+                    self.assertTrue(body.get("stale"), f"fail_site={fail_site}")
+                    self.assertEqual(
+                        body.get("errorCode"), "NODE_VANISHED", f"fail_site={fail_site}"
+                    )
+
+                # 3b. focus: get_component_iface & Component.grab_focus -> fallbackNeeded
+                for fail_site in ("get_component_iface", "grab_focus"):
+                    target = FaultyAcc(
+                        "push button",
+                        "FocusMe",
+                        fail_on=fail_site,
+                        bounds=(10, 10, 80, 24),
+                    )
+                    d = FakeAcc(
+                        "desktop frame",
+                        "main",
+                        children=[
+                            FakeAcc(
+                                "application",
+                                "app",
+                                children=[FakeAcc("frame", "Win", children=[target])],
+                            )
+                        ],
+                    )
+                    atspi_cls = make_atspi(d)
+                    if fail_site == "grab_focus":
+
+                        def _fail_grab_focus(_comp):
+                            raise FakeGLibError("grab_focus failed")
+
+                        atspi_cls.Component.grab_focus = staticmethod(_fail_grab_focus)
+                    else:
+                        atspi_cls.Component.grab_focus = staticmethod(lambda _c: True)
+                    bridge._atspi = atspi_cls
+                    st, body = _http_json(
+                        port,
+                        "/atspi/act",
+                        method="POST",
+                        payload={"path": [0, 0, 0], "action": "focus"},
+                    )
+                    self.assertEqual(st, 200, f"fail_site={fail_site}")
+                    self.assertFalse(body["ok"], f"fail_site={fail_site}")
+                    self.assertTrue(
+                        body.get("fallbackNeeded"), f"fail_site={fail_site}"
+                    )
+
+                # 3c. set_text: get_value_iface & get_editable_text_iface -> fallbackNeeded
+                for fail_site in ("get_value_iface", "get_editable_text_iface"):
+                    target = FaultyAcc(
+                        "entry",
+                        "Amount",
+                        fail_on=fail_site,
+                        bounds=(10, 10, 120, 24),
+                    )
+                    d = FakeAcc(
+                        "desktop frame",
+                        "main",
+                        children=[
+                            FakeAcc(
+                                "application",
+                                "app",
+                                children=[FakeAcc("frame", "Win", children=[target])],
+                            )
+                        ],
+                    )
+                    bridge._atspi = make_atspi(d)
+                    st, body = _http_json(
+                        port,
+                        "/atspi/act",
+                        method="POST",
+                        payload={"path": [0, 0, 0], "action": "set_text", "text": "42"},
+                    )
+                    self.assertEqual(st, 200, f"fail_site={fail_site}")
+                    self.assertFalse(body["ok"], f"fail_site={fail_site}")
+                    self.assertTrue(
+                        body.get("fallbackNeeded"), f"fail_site={fail_site}"
+                    )
+
+                # 3d. click: get_action_iface, get_action_name, do_action -> fallbackNeeded
+                for fail_site in ("get_action_iface", "get_action_name", "do_action"):
+                    target = FaultyAcc(
+                        "push button",
+                        "Run",
+                        fail_on=fail_site,
+                        bounds=(10, 10, 80, 24),
+                        actions=["click"],
+                    )
+                    d = FakeAcc(
+                        "desktop frame",
+                        "main",
+                        children=[
+                            FakeAcc(
+                                "application",
+                                "app",
+                                children=[FakeAcc("frame", "Win", children=[target])],
+                            )
+                        ],
+                    )
+                    atspi_cls = make_atspi(d)
+                    if fail_site == "get_action_name":
+
+                        def _fail_action_name(_ai, _i):
+                            raise FakeGLibError("action name gone")
+
+                        atspi_cls.Action.get_action_name = staticmethod(
+                            _fail_action_name
+                        )
+                    elif fail_site == "do_action":
+
+                        def _fail_do_action(_ai, _i):
+                            raise FakeGLibError("do_action failed")
+
+                        atspi_cls.Action.do_action = staticmethod(_fail_do_action)
+                    bridge._atspi = atspi_cls
+                    st, body = _http_json(
+                        port,
+                        "/atspi/act",
+                        method="POST",
+                        payload={"path": [0, 0, 0], "action": "click"},
+                    )
+                    self.assertEqual(st, 200, f"fail_site={fail_site}")
+                    self.assertFalse(body["ok"], f"fail_site={fail_site}")
+                    self.assertTrue(
+                        body.get("fallbackNeeded"), f"fail_site={fail_site}"
+                    )
+
+                # 4. Raw escaping FakeGLibError from a bridge implementation -> 502 JSON
+                class RawGLibErrorBridge:
+                    def list_apps(self):
+                        raise FakeGLibError("raw list_apps glib error")
+
+                    def observe(self, *args, **kwargs):
+                        raise FakeGLibError("raw observe glib error")
+
+                    def act(self, *args, **kwargs):
+                        raise FakeGLibError("raw act glib error")
+
+                with mock.patch.object(
+                    guest_launcher, "ATSPI_BRIDGE", RawGLibErrorBridge()
+                ):
+                    st1, b1 = _http_json(port, "/atspi/apps")
+                    self.assertEqual(st1, 502)
+                    self.assertFalse(b1["ok"])
+                    self.assertIn("raw list_apps", b1["error"])
+
+                    st2, b2 = _http_json(
+                        port, "/atspi/observe", method="POST", payload={}
+                    )
+                    self.assertEqual(st2, 502)
+                    self.assertFalse(b2["ok"])
+                    self.assertIn("raw observe", b2["error"])
+
+                    st3, b3 = _http_json(
+                        port,
+                        "/atspi/act",
+                        method="POST",
+                        payload={"path": [0], "action": "click"},
+                    )
+                    self.assertEqual(st3, 502)
+                    self.assertFalse(b3["ok"])
+                    self.assertIn("raw act", b3["error"])
+        finally:
+            server.shutdown()
+            server.server_close()
+            srv_thread.join(timeout=2)
+
+    def test_atspi_act_enforces_monotonic_deadline_and_releases_lock(self) -> None:
+        """AtspiBridge.act() aborts with TimeoutError within timeout_sec and releases _lock."""
+        import time
+
+        FakeAcc: Any
+        FakeAcc, make_atspi = self._make_atspi_stubs()
+
+        class SlowPathAcc(FakeAcc):
+            def __init__(self, *args, delay_sec: float = 0.0, **kwargs) -> None:
+                super().__init__(*args, **kwargs)
+                self._delay_sec = delay_sec
+                self.child_lookups = 0
+
+            def get_child_at_index(self, i: int):
+                self.child_lookups += 1
+                if self._delay_sec > 0:
+                    time.sleep(self._delay_sec)
+                return super().get_child_at_index(i)
+
+            def get_editable_text_iface(self):
+                if self._delay_sec > 0:
+                    time.sleep(self._delay_sec)
+
+        # 1. Slow path hops abort well before traversing the full deep chain
+        leaf = SlowPathAcc("push button", "Deep", actions=["click"], delay_sec=0.04)
+        cur = leaf
+        for lvl in range(8):
+            cur = SlowPathAcc("panel", f"P{lvl}", children=[cur], delay_sec=0.04)
+        app = SlowPathAcc("application", "slow-path-app", children=[cur])
+        desktop = FakeAcc("desktop frame", "main", children=[app])
+
+        bridge = guest_launcher.AtspiBridge()
+        bridge._atspi = make_atspi(desktop)
+
+        t0 = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            bridge.act([0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "click", timeout_sec=0.09)
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 0.35)
+        # _lock must be released immediately on TimeoutError
+        self.assertTrue(bridge._lock.acquire(blocking=False))
+        bridge._lock.release()
+
+        # 2. Slow set_text child probe loop aborts once deadline elapses
+        slow_children = [
+            SlowPathAcc("panel", f"Child{i}", delay_sec=0.04) for i in range(6)
+        ]
+        parent_entry = SlowPathAcc(
+            "entry", "SlowEntry", children=slow_children, delay_sec=0.0
+        )
+        set_text_desktop = FakeAcc(
+            "desktop frame",
+            "main",
+            children=[
+                FakeAcc(
+                    "application",
+                    "slow-text-app",
+                    children=[FakeAcc("frame", "Win", children=[parent_entry])],
+                )
+            ],
+        )
+        bridge2 = guest_launcher.AtspiBridge()
+        bridge2._atspi = make_atspi(set_text_desktop)
+
+        t1 = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            bridge2.act([0, 0, 0], "set_text", text="hello", timeout_sec=0.08)
+        elapsed2 = time.monotonic() - t1
+        self.assertLess(elapsed2, 0.30)
+        self.assertLess(parent_entry.child_lookups, 6)
+        self.assertTrue(bridge2._lock.acquire(blocking=False))
+        bridge2._lock.release()
+
+        # 3. Lock wait time is subtracted from act() execution budget
+        bridge3 = guest_launcher.AtspiBridge()
+        fast_btn = FakeAcc("push button", "Fast", actions=["click"])
+        bridge3._atspi = make_atspi(
+            FakeAcc(
+                "desktop frame",
+                "main",
+                children=[
+                    FakeAcc(
+                        "application",
+                        "lock-wait-app",
+                        children=[FakeAcc("frame", "Win", children=[fast_btn])],
+                    )
+                ],
+            )
+        )
+        bridge3._lock.acquire()
+
+        def _release_soon() -> None:
+            time.sleep(0.08)
+            bridge3._lock.release()
+
+        holder = threading.Thread(target=_release_soon, daemon=True)
+        holder.start()
+        try:
+            with self.assertRaises(TimeoutError):
+                bridge3.act([0, 0, 0], "click", timeout_sec=0.07)
+        finally:
+            holder.join(timeout=2.0)
+        self.assertTrue(bridge3._lock.acquire(blocking=False))
+        bridge3._lock.release()
+
+    def test_atspi_per_app_cooldown_isolates_hung_app_from_healthy_apps(self) -> None:
+        """A hung app placed in cooldown is skipped so healthy apps complete quickly."""
+        import time
+
+        FakeAcc: Any
+        FakeAcc, make_atspi = self._make_atspi_stubs()
+
+        hung_window_probes = 0
+
+        class HungAppAcc(FakeAcc):
+            def get_child_at_index(self, i: int):
+                nonlocal hung_window_probes
+                hung_window_probes += 1
+                time.sleep(0.06)
+                return super().get_child_at_index(i)
+
+        hung_wins = [
+            FakeAcc(
+                "frame",
+                f"Hung Win {i}",
+                children=[
+                    FakeAcc(
+                        "push button",
+                        f"Hung Btn {i}",
+                        bounds=(10, 10, 80, 24),
+                        actions=["click"],
+                    )
+                ],
+            )
+            for i in range(4)
+        ]
+        hung_app = HungAppAcc("application", "hung-app", pid=101, children=hung_wins)
+
+        healthy_btn = FakeAcc(
+            "push button",
+            "Healthy Submit",
+            bounds=(20, 20, 100, 30),
+            actions=["click"],
+        )
+        healthy_win = FakeAcc(
+            "frame",
+            "Healthy Window",
+            bounds=(0, 0, 500, 400),
+            children=[healthy_btn],
+        )
+        healthy_app = FakeAcc(
+            "application", "healthy-app", pid=202, children=[healthy_win]
+        )
+
+        desktop = FakeAcc("desktop frame", "main", children=[hung_app, healthy_app])
+        bridge = guest_launcher.AtspiBridge()
+        bridge._atspi = make_atspi(desktop)
+
+        # Trigger consecutive deadline overruns on hung-app to enter cooldown
+        for _ in range(bridge.APP_COOLDOWN_FAILURE_THRESHOLD):
+            bridge.list_apps(timeout_sec=0.05)
+
+        probes_before_cooldown = hung_window_probes
+        self.assertGreater(probes_before_cooldown, 0)
+
+        # Subsequent list_apps() skips hung-app and returns healthy-app rapidly
+        t0 = time.monotonic()
+        apps = bridge.list_apps(timeout_sec=0.5)
+        elapsed_list = time.monotonic() - t0
+        self.assertLess(elapsed_list, 0.15)
+        self.assertEqual([a["name"] for a in apps], ["healthy-app"])
+        self.assertEqual(hung_window_probes, probes_before_cooldown)
+
+        # Subsequent observe() targeting healthy-app (and unfiltered) succeeds without probing hung-app
+        t1 = time.monotonic()
+        obs_healthy = bridge.observe(app_filter="healthy-app", timeout_sec=0.5)
+        elapsed_obs = time.monotonic() - t1
+        self.assertLess(elapsed_obs, 0.15)
+        self.assertEqual(obs_healthy["appName"], "healthy-app")
+        self.assertIn("Healthy Submit", [n["name"] for n in obs_healthy["nodes"]])
+        self.assertEqual(hung_window_probes, probes_before_cooldown)
+
+        # observe() targeting the cooled-down hung-app fails fast with app_cooldown reason
+        obs_hung = bridge.observe(app_filter="hung-app", timeout_sec=0.5)
+        self.assertTrue(obs_hung.get("truncated"))
+        self.assertIn("app_cooldown", obs_hung.get("truncatedReasons", []))
+        self.assertEqual(obs_hung["nodes"], [])
+        self.assertEqual(hung_window_probes, probes_before_cooldown)
+
+        # act() targeting hung-app fails fast with TimeoutError and releases _lock
+        with self.assertRaises(TimeoutError):
+            bridge.act([0, 0, 0], "click", timeout_sec=0.5)
+        self.assertTrue(bridge._lock.acquire(blocking=False))
+        bridge._lock.release()
+        self.assertEqual(hung_window_probes, probes_before_cooldown)
+
+        # Expiring the cooldown allows hung-app to be probed again
+        for key in list(bridge._app_cooldowns):
+            bridge._app_cooldowns[key] = time.monotonic() - 1.0
+        apps_after = bridge.list_apps(timeout_sec=1.0)
+        self.assertIn("hung-app", [a["name"] for a in apps_after])
+        self.assertGreater(hung_window_probes, probes_before_cooldown)
+
     def test_binary_availability_ttl_cache_and_invalidation(self) -> None:
         now = [100.0]
         which_results = iter(["/usr/bin/demo-bin", None, "/usr/bin/demo-bin"])
