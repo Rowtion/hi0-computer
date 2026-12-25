@@ -101,6 +101,13 @@ export function buildSandboxedHtmlDoc(rawHtml: string, isDarkTone: boolean): str
   </style></head><body>${safeBody}</body></html>`;
 }
 
+function readDocumentTheme(): 'light' | 'dark' {
+  return typeof document !== 'undefined' &&
+    document.documentElement.getAttribute('data-theme') === 'dark'
+    ? 'dark'
+    : 'light';
+}
+
 export function DesktopWidgetLayer({
   widgets,
   receded = false,
@@ -123,6 +130,19 @@ export function DesktopWidgetLayer({
   const { t, locale } = useI18n();
   const [now, setNow] = useState(() => new Date());
   const [slotPickerWidgetId, setSlotPickerWidgetId] = useState<string | null>(null);
+  const [docTheme, setDocTheme] = useState<'light' | 'dark'>(() => readDocumentTheme());
+
+  useEffect(() => {
+    if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return;
+    const sync = () => setDocTheme(readDocumentTheme());
+    sync();
+    const obs = new MutationObserver(sync);
+    obs.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-theme'],
+    });
+    return () => obs.disconnect();
+  }, []);
 
   const hasClock = useMemo(() => widgets.some((w) => w.kind === 'clock-card'), [widgets]);
 
@@ -236,9 +256,7 @@ export function DesktopWidgetLayer({
   };
 
   const renderWidgetBody = (w: DesktopWidgetItem) => {
-    const systemDark =
-      typeof document !== 'undefined' &&
-      document.documentElement.getAttribute('data-theme') === 'dark';
+    const systemDark = docTheme === 'dark';
     const isDarkTone = w.tone === 'dark' || (w.tone === 'auto' && systemDark);
 
     switch (w.kind) {
