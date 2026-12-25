@@ -381,9 +381,9 @@ test('SpatialTaskWindowCard forwards egress and connector approval controls to e
   assert.match(html, /data-action="manage-firewall"/);
   assert.match(html, /data-action="allow-domain"[^>]*disabled/);
   assert.match(html, /data-decision-kind="connector-approval"/);
-  assert.match(html, /GITHUB/);
-  assert.match(html, /create_pull_request/);
-  assert.match(html, /#9f4c2a1e/);
+  assert.match(html, /GitHub/);
+  assert.match(html, /Create pull request/);
+  assert.match(html, /Technical details/);
   assert.match(html, /disabled=""[^>]*data-action="deny-connector"/);
   assert.match(html, /aria-busy="true"[^>]*data-action="approve-connector"[^>]*aria-disabled="true"/);
 });
