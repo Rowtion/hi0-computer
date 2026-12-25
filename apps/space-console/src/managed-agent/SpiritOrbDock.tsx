@@ -20,6 +20,7 @@ import React, {
   memo,
   useCallback,
   useEffect,
+  useId,
   useImperativeHandle,
   useLayoutEffect,
   useMemo,
@@ -703,6 +704,7 @@ export function SpiritOrbDock({
   onOpenSystemSettings,
 }: SpiritOrbDockProps) {
   const { t, locale } = useI18n();
+  const dormantTipId = useId();
   const reducedMotion = useReducedMotion();
   const spatialDeliverables = useSpatialDeliverables();
   const orbDefaultInteraction = useOrbDefaultInteraction();
@@ -2934,6 +2936,7 @@ export function SpiritOrbDock({
               >
                 {!configured && orbHovered && !dragOffset && !visibleVoiceError ? (
                   <div
+                    id={dormantTipId}
                     className="hi0-spirit-dock__hover-tip"
                     role="tooltip"
                     data-placement={safePoint.tooltipPlacement}
@@ -2983,6 +2986,11 @@ export function SpiritOrbDock({
                   type="button"
                   className="hi0-spirit-orb-btn"
                   aria-pressed={configured ? effectiveLiveVoiceActive : undefined}
+                  aria-describedby={
+                    !configured && orbHovered && !dragOffset && !visibleVoiceError
+                      ? dormantTipId
+                      : undefined
+                  }
                   aria-label={
                     !configured
                       ? t('managed.orb.dormantWakeAria')
