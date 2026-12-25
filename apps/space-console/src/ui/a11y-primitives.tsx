@@ -323,7 +323,7 @@ export function syncInertSubtree(
   }
 }
 
-export interface UseInertSubtreeOptions {
+interface UseInertSubtreeOptions {
   /** Optional element to focus when focus is trapped inside the subtree as it becomes inert. */
   fallbackFocusRef?: RefObject<HTMLElement | null>;
 }
@@ -346,7 +346,7 @@ export function useInertSubtree(
 
 type InertLayerElement = 'div' | 'nav' | 'section' | 'aside';
 
-export interface InertLayerProps extends HTMLAttributes<HTMLElement> {
+interface InertLayerProps extends HTMLAttributes<HTMLElement> {
   /** When true, marks the subtree `inert` and `aria-hidden="true"` and ejects trapped focus. */
   active: boolean;
   /** Host element tag (default: `'div'`). */
@@ -373,12 +373,14 @@ export const InertLayer = forwardRef<HTMLElement, InertLayerProps>(function Iner
     assignMergedRef(forwardedRef, node);
   };
 
+  const isSsr = typeof window === 'undefined' || typeof document === 'undefined';
+
   return (
     <Component
       {...props}
       ref={setRef as Ref<never>}
-      inert={active ? true : undefined}
-      aria-hidden={active ? true : undefined}
+      inert={isSsr && active ? true : undefined}
+      aria-hidden={isSsr && active ? true : undefined}
     >
       {children}
     </Component>

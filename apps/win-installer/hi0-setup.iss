@@ -67,6 +67,12 @@ ArchitecturesInstallIn64BitMode=x64compatible
 ArchitecturesAllowed=x64
 ArchitecturesInstallIn64BitMode=x64
 #endif
+#ifdef MySignTool
+  #if MySignTool != ""
+SignTool={#MySignTool}
+SignedUninstaller=yes
+  #endif
+#endif
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"

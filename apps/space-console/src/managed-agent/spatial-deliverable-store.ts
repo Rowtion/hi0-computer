@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from 'react';
+import { t } from '../i18n';
 import {
   compileStreamingHi0Ui,
   resolveInlineHi0UiScopeKey,
@@ -210,7 +211,7 @@ export function publishSpatialAppEvent(event: Omit<SpatialAppEvent, 'timestamp'>
   if (!cleanSummary) return;
   const payload: SpatialAppEvent = {
     outputId: event.outputId,
-    title: event.title.trim().slice(0, 80) || 'Interactive App',
+    title: event.title.trim().slice(0, 80) || t('managed.deliverable.fallbackAppTitle'),
     summary: cleanSummary,
     ...(event.important ? { important: true } : {}),
     timestamp: Date.now(),

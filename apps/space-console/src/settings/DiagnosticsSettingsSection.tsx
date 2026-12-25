@@ -12,12 +12,13 @@ import { useI18n } from '../i18n';
 import { useKeyedCopyFeedback } from '../lib/clipboard';
 import { hubFetch } from '../lib/hub-auth';
 import { openUpdateExternalUrl } from '../lib/use-in-app-updater';
-import { Badge, Button } from '../ui';
+import { Badge, Button, useLiveAnnouncer } from '../ui';
 import {
   extractAdviceCommands,
   formatDoctorReportText,
   HI0_DOCS_URL,
   HI0_ISSUES_URL,
+  localizeDoctorCheck,
   resolvePlatformLogPath,
   type DoctorCheckStatus,
   type DoctorReport,
@@ -35,11 +36,14 @@ function badgeToneForStatus(status: DoctorCheckStatus): 'success' | 'warning' | 
 
 export function DiagnosticsSettingsSection({ active }: DiagnosticsSettingsSectionProps) {
   const { t } = useI18n();
+  const { announce } = useLiveAnnouncer();
   const [report, setReport] = useState<DoctorReport | null>(null);
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<{ message?: string } | null>(null);
   const { copiedKeys, copyKey } = useKeyedCopyFeedback(2000);
   const seqRef = useRef(0);
+  const prevErrorRef = useRef<string | null>(null);
+  const prevLoadingRef = useRef(false);
 
   const runDiagnostics = useCallback(async () => {
     const seq = ++seqRef.current;
@@ -52,24 +56,47 @@ export function DiagnosticsSettingsSection({ active }: DiagnosticsSettingsSectio
         | null;
       if (seq !== seqRef.current) return;
       if (!res.ok || !data || !Array.isArray(data.checks)) {
-        setError(data?.error || t('settings.diagnostics.loadError'));
+        setError({ message: data?.error || undefined });
         return;
       }
       setReport(data);
     } catch {
       if (seq !== seqRef.current) return;
-      setError(t('settings.diagnostics.loadError'));
+      setError({});
     } finally {
       if (seq === seqRef.current) {
         setLoading(false);
       }
     }
-  }, [t]);
+  }, []);
 
   useEffect(() => {
     if (!active) return;
     void runDiagnostics();
   }, [active, runDiagnostics]);
+
+  useEffect(() => {
+    const loadErrorLabel = t('settings.diagnostics.loadError');
+    const errorText = error ? error.message?.trim() || loadErrorLabel : null;
+    if (errorText && errorText !== prevErrorRef.current) {
+      const message = errorText === loadErrorLabel ? errorText : `${loadErrorLabel} ${errorText}`;
+      announce(message, {
+        politeness: 'assertive',
+        dedupeKey: 'diagnostics:error',
+      });
+    }
+    prevErrorRef.current = errorText;
+  }, [announce, error, t]);
+
+  useEffect(() => {
+    if (loading && !prevLoadingRef.current) {
+      announce(t('settings.diagnostics.running'), {
+        politeness: 'polite',
+        dedupeKey: 'diagnostics:running',
+      });
+    }
+    prevLoadingRef.current = loading;
+  }, [announce, loading, t]);
 
   const handleCopyText = useCallback(
     async (key: string, text: string) => {
@@ -157,7 +184,9 @@ export function DiagnosticsSettingsSection({ active }: DiagnosticsSettingsSectio
             <div className="hi0-macset__row">
               <div className="hi0-macset__row-text">
                 <span className="hi0-macset__row-title">{t('settings.diagnostics.loadError')}</span>
-                <span className="hi0-macset__row-sub">{error}</span>
+                <span className="hi0-macset__row-sub">
+                  {error.message || t('settings.diagnostics.loadError')}
+                </span>
               </div>
             </div>
           ) : null}
@@ -171,19 +200,20 @@ export function DiagnosticsSettingsSection({ active }: DiagnosticsSettingsSectio
           ) : null}
 
           {report?.checks.map((item) => {
-            const commands = extractAdviceCommands(item.advice);
+            const localized = localizeDoctorCheck(item, t);
+            const commands = extractAdviceCommands(localized.advice);
             return (
               <div key={item.id} className="hi0-macset__diag-item">
                 <div className="hi0-macset__diag-item-top">
-                  <span className="hi0-macset__row-title">{item.label}</span>
+                  <span className="hi0-macset__row-title">{localized.label}</span>
                   <Badge size="sm" tone={badgeToneForStatus(item.status)}>
                     {statusLabel(item.status)}
                   </Badge>
                 </div>
-                <p className="hi0-macset__diag-detail">{item.detail}</p>
-                {item.advice ? (
+                <p className="hi0-macset__diag-detail">{localized.detail}</p>
+                {localized.advice ? (
                   <div className="hi0-macset__diag-advice">
-                    <p className="hi0-macset__diag-advice-text">{item.advice}</p>
+                    <p className="hi0-macset__diag-advice-text">{localized.advice}</p>
                     {commands.length > 0 ? (
                       <div className="hi0-macset__diag-cmd-list">
                         {commands.map((cmd, idx) => {

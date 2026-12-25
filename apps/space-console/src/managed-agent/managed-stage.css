@@ -1132,6 +1132,11 @@
   white-space: nowrap;
 }
 
+.hi0-spirit-dock__voice-alert--audio-unlock {
+  border-color: var(--hi0-border-strong);
+  color: var(--hi0-ink-strong);
+}
+
 .hi0-spirit-dock__orb-question[data-placement='top'],
 .hi0-spirit-dock__voice-alert[data-placement='top'] {
   left: 50%;
@@ -1926,13 +1931,15 @@
   z-index: 3;
   display: inline-flex;
   align-items: center;
-  gap: 2px;
+  gap: 4px;
 }
 
 .hi0-dwidget__slot-btn,
 .hi0-dwidget__remove {
-  width: 20px;
-  height: 20px;
+  width: var(--hi0-target-min, 24px);
+  min-width: var(--hi0-target-min, 24px);
+  height: var(--hi0-target-min, 24px);
+  min-height: var(--hi0-target-min, 24px);
   padding: 0;
   border: 0;
   border-radius: 6px;

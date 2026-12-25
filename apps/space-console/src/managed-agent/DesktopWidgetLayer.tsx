@@ -458,7 +458,7 @@ export function DesktopWidgetLayer({
                   <div className="hi0-dwidget__actions">
                     <button
                       type="button"
-                      className="hi0-dwidget__slot-btn"
+                      className="hi0-dwidget__slot-btn hi0-icon-hit-24"
                       data-action="move-widget-slot"
                       data-open={slotPickerOpen || undefined}
                       onClick={() =>
@@ -472,7 +472,7 @@ export function DesktopWidgetLayer({
                     </button>
                     <button
                       type="button"
-                      className="hi0-dwidget__remove"
+                      className="hi0-dwidget__remove hi0-icon-hit-24"
                       onClick={() => onRemoveWidget(w.id)}
                       aria-label={t('managed.widgets.removeAria')}
                       title={t('managed.widgets.removeAria')}
