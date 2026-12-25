@@ -990,7 +990,7 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     const { composeManagedAgentInstructions } = await import('../src/prompts.js');
     const managedPrompt = composeManagedAgentInstructions({
       workspaceRoot: '/workspace',
-      hasComputerRuntime: true,
+      containerOnline: true,
     });
 
     // Capture the live wire setup payload sent to Gemini Interactions Live
@@ -1040,7 +1040,7 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
           action: 'dispatched',
           status: 'running',
         }),
-        stopWorker: async (sessionId) => ({ stopped: true, sessionId }),
+        stopWorker: async (sessionId) => ({ stopped: true, sessionId, status: 'cancelled' }),
       },
     });
     cleanups.push(() => transport.detach());
@@ -1227,7 +1227,7 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
           action: 'dispatched',
           status: 'running',
         }),
-        stopWorker: async (sessionId) => ({ stopped: true, sessionId }),
+        stopWorker: async (sessionId) => ({ stopped: true, sessionId, status: 'cancelled' }),
       },
     });
     cleanups.push(() => transport.detach());
@@ -1539,6 +1539,11 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
         baseUrl: `http://127.0.0.1:${ssePort}/v1`,
         effortMode: 'low',
       }),
+      buildSnapshot: () => ({
+        sessionId: 'msess_synth_unit',
+        isRunning: false,
+        recentMessages: [],
+      }),
     });
     cleanups.push(() => sidecar.close());
 
@@ -1623,7 +1628,7 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
           action: 'dispatched',
           status: 'running',
         }),
-        stopWorker: async (sessionId) => ({ stopped: true, sessionId }),
+        stopWorker: async (sessionId) => ({ stopped: true, sessionId, status: 'cancelled' }),
       },
     });
     cleanups.push(() => transport.detach());
@@ -1658,8 +1663,9 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       [...SETTINGS_OPEN_TARGETS],
       'configure_system.openSettings enum must match shared SETTINGS_OPEN_TARGETS registry',
     );
+    const openSettingsEnum: readonly unknown[] | undefined = openSettingsProp?.enum;
     assert.equal(
-      openSettingsProp?.enum?.includes('resources'),
+      openSettingsEnum?.includes('resources'),
       false,
       'configure_system.openSettings must not advertise retired resources route',
     );
@@ -2280,7 +2286,6 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
         model: 'gemini-4-neon',
         baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
         apiKey: 'AIzaSyFakeRepairKey_01',
-        protocol: 'google-interactions',
         effortMode: 'auto_fast',
       }),
       buildSnapshot: () => ({
@@ -3055,12 +3060,19 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
         isRunning: true,
         recentMessages: [],
         activeTurn: {
+          sessionId: 'msess_overlap',
           turnId: 't_1',
-          phase: 'executing',
+          messageId: 'm_1',
+          promptText: 'test',
+          phase: 'executing_tool',
           startedAt: Date.now() - 1_000,
-          activeTool: { toolName: 'shell', startedAt: Date.now() - 500 },
+          elapsedMs: 1_000,
+          accumulatedThought: '',
+          accumulatedText: '',
+          activeTool: { callId: 'call_1', toolName: 'shell', startedAt: Date.now() - 500, elapsedMs: 500 },
+          completedTools: [],
         },
-      } as ManagedLiveExecutionSnapshot;
+      } satisfies ManagedLiveExecutionSnapshot;
     };
 
     // 1. Cold attach: WS dial overlaps metadata, zero screenshot captures, full grounding preserved
@@ -3658,10 +3670,11 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       { sessionId: 'sess_bidi_cancel', inputSampleRateHz: 16000, outputSampleRateHz: 24000 },
       () => ({ sessionId: 'sess_bidi_cancel', isRunning: false, recentMessages: [] }),
     );
-    assert.ok(peerRef);
+    const activePeer = peerRef as MockWsPeer | null;
+    assert.ok(activePeer);
 
     // Send 3 tool calls: call_cancel_camel, call_cancel_snake, and call_keep
-    peerRef!.sendJson({
+    activePeer.sendJson({
       toolCall: {
         functionCalls: [
           { id: 'call_cancel_camel', name: 'dispatch_or_steer_worker', args: { instruction: 'slow-cancel-1' } },
@@ -3675,8 +3688,8 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     await new Promise((r) => setTimeout(r, 30));
 
     // Cancel via camelCase and snake_case cancellation frames
-    peerRef!.sendJson({ toolCallCancellation: { ids: ['call_cancel_camel'] } });
-    peerRef!.sendJson({ tool_call_cancellation: { ids: ['call_cancel_snake'] } });
+    activePeer.sendJson({ toolCallCancellation: { ids: ['call_cancel_camel'] } });
+    activePeer.sendJson({ tool_call_cancellation: { ids: ['call_cancel_snake'] } });
     await new Promise((r) => setTimeout(r, 20));
 
     // Now let the cancelled tools finish — their toolResponses must be suppressed!
@@ -3724,32 +3737,33 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       { sessionId: 'sess_bidi_tr', inputSampleRateHz: 16000, outputSampleRateHz: 24000 },
       () => ({ sessionId: 'sess_bidi_tr', isRunning: false, recentMessages: [] }),
     );
-    assert.ok(peerRef);
+    const activePeer = peerRef as MockWsPeer | null;
+    assert.ok(activePeer);
 
     // 1. Non-prefix revision (word corrected mid-utterance) + exact duplicate + final revision
-    peerRef!.sendJson({
+    activePeer.sendJson({
       serverContent: { inputTranscription: { text: 'show me beat coin' } },
     });
-    peerRef!.sendJson({
+    activePeer.sendJson({
       serverContent: { inputTranscription: { text: 'show me beat coin' } },
     });
-    peerRef!.sendJson({
+    activePeer.sendJson({
       serverContent: { inputTranscription: { text: 'show me bitcoin price', finished: true } },
     });
 
     // 2. Suffix-prefix overlap revision on a new turn
-    peerRef!.sendJson({
+    activePeer.sendJson({
       serverContent: { inputTranscription: { text: 'open the weather' } },
     });
-    peerRef!.sendJson({
+    activePeer.sendJson({
       serverContent: { inputTranscription: { text: 'weather app', finished: true } },
     });
 
     // 3. Disjoint incremental chunks still concatenate cleanly
-    peerRef!.sendJson({
+    activePeer.sendJson({
       serverContent: { inputTranscription: { text: 'Hello ' } },
     });
-    peerRef!.sendJson({
+    activePeer.sendJson({
       serverContent: { inputTranscription: { text: 'world', finished: true } },
     });
 
@@ -3824,7 +3838,8 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     );
 
     await new Promise((r) => setTimeout(r, 20));
-    assert.ok(resolveLateFetch, 'prepareWebRtcInteraction fetch should be in flight');
+    const triggerLateFetchResolve = resolveLateFetch as ((res: Response) => void) | null;
+    assert.ok(triggerLateFetchResolve, 'prepareWebRtcInteraction fetch should be in flight');
 
     // Simulate fallback: abort setup, advance epoch, reset WebRTC bridge, and attach WebSocket (bidi mode)
     activeEpoch = 2;
@@ -3841,7 +3856,7 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     const interactionBeforeLateResolve = transport.currentInteractionId;
 
     // Even if the underlying fetch resolves late after abort, it must reject and NEVER overwrite transport state
-    resolveLateFetch!(
+    triggerLateFetchResolve(
       new Response(JSON.stringify({ id: 'int_late_overwrite_attempt' }), {
         status: 200,
         headers: { 'content-type': 'application/json' },
@@ -3853,6 +3868,69 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     assert.equal(transport.protocolMode, 'bidi');
     assert.equal(transport.modelId, modelBeforeLateResolve);
     assert.equal(transport.currentInteractionId, interactionBeforeLateResolve);
+    await transport.detach();
+  });
+
+  it('queueWebRtcAnnouncePrompt holds [BOOTSTRAP_WAKE] until interaction.connected and flushes after 2,800ms fallback if interaction.connected never arrives', async (t) => {
+    const transport = new GeminiLiveDuplexTransport({
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyFakeBootstrapWebRtcKey',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      }),
+    });
+    cleanups.push(() => transport.detach());
+
+    // Part 1: queued [BOOTSTRAP_WAKE] waits for interaction.connected and flushes immediately on arrival
+    const sentImmediate: Array<Record<string, unknown>> = [];
+    transport.attachWebRtcDataChannelBridge(
+      (payload) => {
+        sentImmediate.push(payload);
+        return true;
+      },
+      { emitReady: false },
+    );
+
+    const wakePrompt = '[BOOTSTRAP_WAKE] You have just awakened for the first time.';
+    assert.equal(transport.queueWebRtcAnnouncePrompt(wakePrompt), true);
+    assert.equal(
+      sentImmediate.length,
+      0,
+      '[BOOTSTRAP_WAKE] must be buffered before interaction.connected arrives',
+    );
+
+    transport.handleExternalUpstreamEvent({ event_type: 'interaction.connected' });
+    assert.equal(sentImmediate.length, 1);
+    assert.equal(sentImmediate[0]?.event_type, 'input');
+    const content = sentImmediate[0]?.content as Array<{ type?: string; text?: string }> | undefined;
+    assert.equal(content?.[0]?.text, wakePrompt);
+
+    // Part 2: if interaction.connected never arrives, bounded 2,800ms fallback flushes once
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    try {
+      const sentFallback: Array<Record<string, unknown>> = [];
+      transport.attachWebRtcDataChannelBridge(
+        (payload) => {
+          sentFallback.push(payload);
+          return true;
+        },
+        { emitReady: false },
+      );
+
+      assert.equal(transport.queueWebRtcAnnouncePrompt(wakePrompt), true);
+      t.mock.timers.tick(2_799);
+      assert.equal(sentFallback.length, 0, 'Must not flush before 2,800ms fallback elapses');
+
+      t.mock.timers.tick(1);
+      assert.equal(sentFallback.length, 1, 'Must flush queued prompt at 2,800ms bounded fallback');
+      assert.equal(sentFallback[0]?.event_type, 'input');
+
+      // Late interaction.connected must NOT duplicate the already-flushed prompt
+      transport.handleExternalUpstreamEvent({ event_type: 'interaction.connected' });
+      assert.equal(sentFallback.length, 1);
+    } finally {
+      t.mock.timers.reset();
+    }
+
     await transport.detach();
   });
 });

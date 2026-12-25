@@ -87,7 +87,7 @@
       "pixelRadii": 2
     },
     "apps/space-console/src/console.css": {
-      "hardcodedColors": 221,
+      "hardcodedColors": 219,
       "pixelRadii": 48
     },
     "apps/space-console/src/managed-agent/DesktopEntryLayer.tsx": {

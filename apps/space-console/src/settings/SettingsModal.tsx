@@ -18,6 +18,7 @@ import { isSettingsRouteId, type SettingsRouteId } from '@hi0/protocol';
 import { Badge, Button, ChromeButton, Dialog, DialogContent, RadioGroup, SegmentedControl, useLiveAnnouncer } from '../ui';
 import { Hi0ComputerMark } from '../components/Hi0BootLogo';
 import { OverlayDragStrip } from '../components/OverlayDragStrip';
+import { SurfaceErrorBoundary } from '../components/SurfaceErrorBoundary';
 import { RollingNumber } from '../agent-island';
 import { useActionFeedback } from '../lib/action-feedback';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
@@ -381,102 +382,122 @@ export function SettingsModal({
             </header>
 
             <div className="hi0-macset__scroll" ref={scrollRef}>
-              <div
-                key={isDetailRoute ? currentRoute : 'unified'}
-                className="hi0-macset__stack hi0-macset__stack--enter"
+              <SurfaceErrorBoundary
+                surfaceName={
+                  isDetailRoute ? t(ROUTE_TITLE_KEYS[currentRoute]) : t('settings.unifiedTitle')
+                }
+                resetKey={currentRoute}
               >
-                {!isDetailRoute ? (
-                  <>
-                    {/* 1. Account & Built-in Models */}
-                    <section className="hi0-macset__section">
-                      <h3 className="hi0-macset__section-label">
-                        {t('settings.section.account')}
-                      </h3>
-                      <AgentModelsSettingsSection
-                        active={open && !isDetailRoute}
-                        onChanged={onAgentChanged}
-                        onOpenOnboarding={(step) => {
-                          onOpenChange(false);
-                          onOpenOnboarding?.(step);
-                        }}
-                      />
-                    </section>
-
-                    {/* 2. Personalization & Integrations */}
-                    <section className="hi0-macset__section">
-                      <h3 className="hi0-macset__section-label">
-                        {t('settings.section.personalization')}
-                      </h3>
-                      <div className="hi0-macset__group">
-                        <ChromeButton
-                          className="hi0-macset__row hi0-macset__row--drill"
-                          data-route-link="appearance"
-                          onClick={() => navigate('appearance')}
+                <div
+                  key={isDetailRoute ? currentRoute : 'unified'}
+                  className="hi0-macset__stack hi0-macset__stack--enter"
+                >
+                  {!isDetailRoute ? (
+                    <>
+                      {/* 1. Account & Built-in Models */}
+                      <section className="hi0-macset__section">
+                        <h3 className="hi0-macset__section-label">
+                          {t('settings.section.account')}
+                        </h3>
+                        <SurfaceErrorBoundary
+                          surfaceName={t('settings.section.account')}
+                          resetKey={currentRoute}
                         >
-                          <span className="hi0-macset__row-text">
-                            <span className="hi0-macset__row-title">
-                              {t('settings.cat.appearance')}
-                            </span>
-                            <span className="hi0-macset__row-sub">
-                              {t('settings.appearance.rowDesc')}
-                            </span>
-                          </span>
-                          <span className="hi0-macset__row-right">
-                            <span>{themeLabel}</span>
-                            <ChevronRight size={14} aria-hidden="true" />
-                          </span>
-                        </ChromeButton>
+                          <AgentModelsSettingsSection
+                            active={open && !isDetailRoute}
+                            onChanged={onAgentChanged}
+                            onOpenOnboarding={(step) => {
+                              onOpenChange(false);
+                              onOpenOnboarding?.(step);
+                            }}
+                          />
+                        </SurfaceErrorBoundary>
+                      </section>
 
-                        <ChromeButton
-                          className="hi0-macset__row hi0-macset__row--drill"
-                          data-route-link="voice"
-                          onClick={() => navigate('voice')}
+                      {/* 2. Personalization & Integrations */}
+                      <section className="hi0-macset__section">
+                        <h3 className="hi0-macset__section-label">
+                          {t('settings.section.personalization')}
+                        </h3>
+                        <SurfaceErrorBoundary
+                          surfaceName={t('settings.section.personalization')}
+                          resetKey={currentRoute}
                         >
-                          <span className="hi0-macset__row-text">
-                            <span className="hi0-macset__row-title">
-                              {t('settings.voice.rowTitle')}
-                            </span>
-                            <span className="hi0-macset__row-sub">
-                              {t('settings.voice.rowDesc')}
-                            </span>
-                          </span>
-                          <span className="hi0-macset__row-right">
-                            <span>
-                              {preferredVoice} · {orbModeLabel}
-                            </span>
-                            <ChevronRight size={14} aria-hidden="true" />
-                          </span>
-                        </ChromeButton>
+                          <div className="hi0-macset__group">
+                            <ChromeButton
+                              className="hi0-macset__row hi0-macset__row--drill"
+                              data-route-link="appearance"
+                              onClick={() => navigate('appearance')}
+                            >
+                              <span className="hi0-macset__row-text">
+                                <span className="hi0-macset__row-title">
+                                  {t('settings.cat.appearance')}
+                                </span>
+                                <span className="hi0-macset__row-sub">
+                                  {t('settings.appearance.rowDesc')}
+                                </span>
+                              </span>
+                              <span className="hi0-macset__row-right">
+                                <span>{themeLabel}</span>
+                                <ChevronRight size={14} aria-hidden="true" />
+                              </span>
+                            </ChromeButton>
 
-                        <ChromeButton
-                          className="hi0-macset__row hi0-macset__row--drill"
-                          data-route-link="connectors"
-                          onClick={() => navigate('connectors')}
+                            <ChromeButton
+                              className="hi0-macset__row hi0-macset__row--drill"
+                              data-route-link="voice"
+                              onClick={() => navigate('voice')}
+                            >
+                              <span className="hi0-macset__row-text">
+                                <span className="hi0-macset__row-title">
+                                  {t('settings.voice.rowTitle')}
+                                </span>
+                                <span className="hi0-macset__row-sub">
+                                  {t('settings.voice.rowDesc')}
+                                </span>
+                              </span>
+                              <span className="hi0-macset__row-right">
+                                <span>
+                                  {preferredVoice} · {orbModeLabel}
+                                </span>
+                                <ChevronRight size={14} aria-hidden="true" />
+                              </span>
+                            </ChromeButton>
+
+                            <ChromeButton
+                              className="hi0-macset__row hi0-macset__row--drill"
+                              data-route-link="connectors"
+                              onClick={() => navigate('connectors')}
+                            >
+                              <span className="hi0-macset__row-text">
+                                <span className="hi0-macset__row-title">
+                                  {t('settings.connectors.rowTitle')}
+                                </span>
+                                <span className="hi0-macset__row-sub">
+                                  {t('settings.connectors.rowDesc')}
+                                </span>
+                              </span>
+                              <span className="hi0-macset__row-right">
+                                <Badge size="sm" tone="neutral">
+                                  {t('settings.connectors.availableBadge', { count: 3 })}
+                                </Badge>
+                                <ChevronRight size={14} aria-hidden="true" />
+                              </span>
+                            </ChromeButton>
+                          </div>
+                        </SurfaceErrorBoundary>
+                      </section>
+
+                      {/* 3. System (External Agent Access + Language + Network & Firewall + About + Workspace + Updates + Diagnostics + Licenses + Maintenance) */}
+                      <section className="hi0-macset__section">
+                        <h3 className="hi0-macset__section-label">
+                          {t('settings.section.system')}
+                        </h3>
+                        <SurfaceErrorBoundary
+                          surfaceName={t('settings.section.system')}
+                          resetKey={currentRoute}
                         >
-                          <span className="hi0-macset__row-text">
-                            <span className="hi0-macset__row-title">
-                              {t('settings.connectors.rowTitle')}
-                            </span>
-                            <span className="hi0-macset__row-sub">
-                              {t('settings.connectors.rowDesc')}
-                            </span>
-                          </span>
-                          <span className="hi0-macset__row-right">
-                            <Badge size="sm" tone="neutral">
-                              {t('settings.connectors.availableBadge', { count: 3 })}
-                            </Badge>
-                            <ChevronRight size={14} aria-hidden="true" />
-                          </span>
-                        </ChromeButton>
-                      </div>
-                    </section>
-
-                    {/* 3. System (External Agent Access + Language + Network & Firewall + About + Workspace + Updates + Diagnostics + Licenses + Maintenance) */}
-                    <section className="hi0-macset__section">
-                      <h3 className="hi0-macset__section-label">
-                        {t('settings.section.system')}
-                      </h3>
-                      <div className="hi0-macset__group">
+                          <div className="hi0-macset__group">
                       <ExternalAgentAccessRow
                         active={open && !isDetailRoute}
                         onChanged={onAgentChanged}
@@ -841,10 +862,11 @@ export function SettingsModal({
                           <ChevronRight size={14} aria-hidden="true" />
                         </span>
                       </button>
-                      </div>
-                    </section>
-                  </>
-                ) : null}
+                          </div>
+                        </SurfaceErrorBoundary>
+                      </section>
+                    </>
+                  ) : null}
 
                 {/* Network & Firewall */}
                 {currentRoute === 'network' ? (
@@ -1289,7 +1311,8 @@ export function SettingsModal({
                     onChanged={onAgentChanged}
                   />
                 ) : null}
-              </div>
+                </div>
+              </SurfaceErrorBoundary>
             </div>
           </div>
         </div>

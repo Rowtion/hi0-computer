@@ -25,7 +25,7 @@ describe('GoogleToolImageRegistry + createGoogleInteractionsFetch bridge', () =>
     const googleFetch = createGoogleInteractionsFetch({
       registry,
       maxInlineToolResults: 3,
-      upstreamFetch: async (_url, init) => {
+      upstreamFetch: async (_url: string | URL | Request, init?: RequestInit) => {
         capturedHeaders = new Headers(init?.headers);
         const text =
           typeof init?.body === 'string'
@@ -70,10 +70,12 @@ describe('GoogleToolImageRegistry + createGoogleInteractionsFetch bridge', () =>
       body: wasmBodySlice,
     });
 
-    assert.ok(capturedBody);
-    assert.ok(capturedHeaders);
-    assert.equal(capturedHeaders.has('content-length'), false);
-    const items = capturedBody.input as Array<Record<string, unknown>>;
+    const body = capturedBody as Record<string, unknown> | null;
+    const headers = capturedHeaders as Headers | null;
+    assert.ok(body);
+    assert.ok(headers);
+    assert.equal(headers.has('content-length'), false);
+    const items = body.input as Array<Record<string, unknown>>;
     const injectedBlocks = items.filter(
       (item) =>
         item.type === 'user_input' &&
@@ -100,7 +102,7 @@ describe('GoogleToolImageRegistry + createGoogleInteractionsFetch bridge', () =>
     const googleFetch = createGoogleInteractionsFetch({
       registry,
       resolveRequestedModel: () => 'gemini-3.1-pro-preview',
-      upstreamFetch: async (_url, init) => {
+      upstreamFetch: async (_url: string | URL | Request, init?: RequestInit) => {
         const text =
           typeof init?.body === 'string'
             ? init.body
@@ -136,8 +138,9 @@ describe('GoogleToolImageRegistry + createGoogleInteractionsFetch bridge', () =>
       await agent.close();
     }
 
-    assert.ok(capturedWirePayload, 'libfx WASM should send request without rejecting vision prompt');
-    assert.equal(capturedWirePayload.model, 'gemini-3.1-pro-preview');
+    const wirePayload = capturedWirePayload as Record<string, unknown> | null;
+    assert.ok(wirePayload, 'libfx WASM should send request without rejecting vision prompt');
+    assert.equal(wirePayload.model, 'gemini-3.1-pro-preview');
   });
 
   it('does not duplicate images if a future libfx version already attaches an image after function_result', async () => {
@@ -147,7 +150,7 @@ describe('GoogleToolImageRegistry + createGoogleInteractionsFetch bridge', () =>
     let capturedBody: Record<string, unknown> | null = null;
     const googleFetch = createGoogleInteractionsFetch({
       registry,
-      upstreamFetch: async (_url, init) => {
+      upstreamFetch: async (_url: string | URL | Request, init?: RequestInit) => {
         capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
         return new Response('{}', { status: 200 });
       },
@@ -172,8 +175,9 @@ describe('GoogleToolImageRegistry + createGoogleInteractionsFetch bridge', () =>
       }),
     });
 
-    assert.ok(capturedBody);
-    assert.equal((capturedBody.input as unknown[]).length, 2);
+    const body = capturedBody as Record<string, unknown> | null;
+    assert.ok(body);
+    assert.equal((body.input as unknown[]).length, 2);
   });
 
   it('uses the resilient wrapper to retry transient 429/503 responses and avoids double-wrapping pre-wrapped upstreamFetch', async () => {
