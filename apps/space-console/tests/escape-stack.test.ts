@@ -82,21 +82,28 @@ function dispatchKey(
   return { defaultPrevented: prevented };
 }
 
-test('ESCAPE_LAYER_PRIORITY matches visual z-index stacking order', () => {
+test('ESCAPE_LAYER_PRIORITY matches visual z-index stacking order and tokens.css bands', () => {
+  const tokensCss = readFileSync(resolve(consoleRoot, 'src/styles/tokens.css'), 'utf8');
+  const readTokenNum = (name: string): number => {
+    const match = tokensCss.match(new RegExp(`${name}:\\s*(\\d+)\\s*;`));
+    assert.ok(match, `tokens.css must define ${name}`);
+    return Number(match[1]);
+  };
+
   assert.equal(ESCAPE_LAYER_PRIORITY.SYSTEM_CONTEXT_MENU, 5400);
-  assert.equal(ESCAPE_LAYER_PRIORITY.LAUNCHER, 4500);
+  assert.equal(ESCAPE_LAYER_PRIORITY.LAUNCHER, readTokenNum('--z-overlay-launcher'));
   assert.equal(ESCAPE_LAYER_PRIORITY.SETTINGS_CONFIRM, 4460);
-  assert.equal(ESCAPE_LAYER_PRIORITY.SETTINGS_MODAL, 4450);
-  assert.equal(ESCAPE_LAYER_PRIORITY.QUICK_LOOK, 4320);
-  assert.equal(ESCAPE_LAYER_PRIORITY.ACTIVITY, 4285);
-  assert.equal(ESCAPE_LAYER_PRIORITY.AGENT_ACTIVITY_DRAWER, 4250);
+  assert.equal(ESCAPE_LAYER_PRIORITY.SETTINGS_MODAL, readTokenNum('--z-overlay-settings'));
+  assert.equal(ESCAPE_LAYER_PRIORITY.AGENT_ACTIVITY_DRAWER, readTokenNum('--z-island-open'));
+  assert.equal(ESCAPE_LAYER_PRIORITY.QUICK_LOOK, readTokenNum('--z-overlay-quicklook'));
+  assert.equal(ESCAPE_LAYER_PRIORITY.ACTIVITY, readTokenNum('--z-overlay-activity'));
 
   assert.ok(ESCAPE_LAYER_PRIORITY.SYSTEM_CONTEXT_MENU > ESCAPE_LAYER_PRIORITY.LAUNCHER);
   assert.ok(ESCAPE_LAYER_PRIORITY.LAUNCHER > ESCAPE_LAYER_PRIORITY.SETTINGS_CONFIRM);
   assert.ok(ESCAPE_LAYER_PRIORITY.SETTINGS_CONFIRM > ESCAPE_LAYER_PRIORITY.SETTINGS_MODAL);
-  assert.ok(ESCAPE_LAYER_PRIORITY.SETTINGS_MODAL > ESCAPE_LAYER_PRIORITY.QUICK_LOOK);
+  assert.ok(ESCAPE_LAYER_PRIORITY.SETTINGS_MODAL > ESCAPE_LAYER_PRIORITY.AGENT_ACTIVITY_DRAWER);
+  assert.ok(ESCAPE_LAYER_PRIORITY.AGENT_ACTIVITY_DRAWER > ESCAPE_LAYER_PRIORITY.QUICK_LOOK);
   assert.ok(ESCAPE_LAYER_PRIORITY.QUICK_LOOK > ESCAPE_LAYER_PRIORITY.ACTIVITY);
-  assert.ok(ESCAPE_LAYER_PRIORITY.ACTIVITY > ESCAPE_LAYER_PRIORITY.AGENT_ACTIVITY_DRAWER);
 });
 
 test('createEscapeStack attaches one bubble-phase listener lazily and detaches when empty', () => {
@@ -221,10 +228,59 @@ test('Full overlay stack unwinds strictly from highest to lowest priority', () =
     'context-menu',
     'launcher',
     'settings',
+    'drawer',
     'quick-look',
     'activity',
-    'drawer',
   ]);
+});
+
+test('Dynamic Island drawer over Quick Look and Activity dismisses drawer first on Escape', () => {
+  const target = new FakeEventTarget();
+  const stack = createEscapeStack(target);
+  const dismissed: string[] = [];
+
+  const unsubActivity = stack.register(ESCAPE_LAYER_PRIORITY.ACTIVITY, () => {
+    dismissed.push('activity');
+    unsubActivity();
+  });
+  const unsubQuickLook = stack.register(ESCAPE_LAYER_PRIORITY.QUICK_LOOK, () => {
+    dismissed.push('quick-look');
+    unsubQuickLook();
+  });
+  const unsubDrawer = stack.register(ESCAPE_LAYER_PRIORITY.AGENT_ACTIVITY_DRAWER, () => {
+    dismissed.push('drawer');
+    unsubDrawer();
+  });
+
+  dispatchKey(target, 'Escape');
+  assert.deepEqual(dismissed, ['drawer']);
+
+  dispatchKey(target, 'Escape');
+  assert.deepEqual(dismissed, ['drawer', 'quick-look']);
+
+  dispatchKey(target, 'Escape');
+  assert.deepEqual(dismissed, ['drawer', 'quick-look', 'activity']);
+});
+
+test('Launcher over Settings dismisses Launcher first and Settings on the next Escape', () => {
+  const target = new FakeEventTarget();
+  const stack = createEscapeStack(target);
+  const dismissed: string[] = [];
+
+  const unsubSettings = stack.register(ESCAPE_LAYER_PRIORITY.SETTINGS_MODAL, () => {
+    dismissed.push('settings');
+    unsubSettings();
+  });
+  const unsubLauncher = stack.register(ESCAPE_LAYER_PRIORITY.LAUNCHER, () => {
+    dismissed.push('launcher');
+    unsubLauncher();
+  });
+
+  dispatchKey(target, 'Escape');
+  assert.deepEqual(dismissed, ['launcher']);
+
+  dispatchKey(target, 'Escape');
+  assert.deepEqual(dismissed, ['launcher', 'settings']);
 });
 
 test('Coordinator ignores defaultPrevented Escape, IME composing Escape, and non-Escape keys', () => {

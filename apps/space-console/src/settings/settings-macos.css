@@ -3,7 +3,8 @@
 .hi0-macset-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 5000;
+  --dialog-z-overlay: var(--z-overlay-settings, 4450);
+  z-index: var(--dialog-z-overlay);
   background: rgb(15 26 38 / 0.24);
 }
 
@@ -18,6 +19,8 @@
 }
 
 .hi0-macset-shell {
+  --dialog-z-content: calc(var(--z-overlay-settings, 4450) + 1);
+  z-index: var(--dialog-z-content);
   width: min(588px, calc(100vw - 28px));
   height: auto;
   max-height: min(740px, calc(100vh - 64px));

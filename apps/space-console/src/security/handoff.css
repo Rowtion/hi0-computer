@@ -7,7 +7,7 @@
   margin-inline: auto;
   width: fit-content;
   max-width: calc(100vw - 24px);
-  z-index: 4550;
+  z-index: var(--z-overlay-handoff, 4550);
   display: inline-flex;
   align-items: center;
   justify-content: center;

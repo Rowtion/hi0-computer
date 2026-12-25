@@ -1444,6 +1444,7 @@ test('Desktop toasts mount in a dedicated top-level layer above overlays and .hi
     return Number(m[1]);
   };
   const zIsland = readTokenNum('--z-island');
+  const zIslandOpen = readTokenNum('--z-island-open');
   const zFsExit = readTokenNum('--z-fullscreen-exit');
   const zActivity = readTokenNum('--z-overlay-activity');
   const zMoodboard = readTokenNum('--z-overlay-moodboard');
@@ -1451,25 +1452,41 @@ test('Desktop toasts mount in a dedicated top-level layer above overlays and .hi
   const zSettings = readTokenNum('--z-overlay-settings');
   const zLauncher = readTokenNum('--z-overlay-launcher');
   const zHandoff = readTokenNum('--z-overlay-handoff');
+  const zVoicePill = readTokenNum('--z-overlay-voice-pill');
   const zDialog = readTokenNum('--z-dialog');
+  const zErrorRecovery = readTokenNum('--z-overlay-error-recovery');
   const zToast = readTokenNum('--z-toast');
+  const zOnboarding = readTokenNum('--z-overlay-onboarding');
+  const zPopoverPortal = readTokenNum('--z-overlay-popover-portal');
+  const zWinCaptionControls = readTokenNum('--z-win-caption-controls');
 
   assert.equal(zIsland, 4340);
+  assert.equal(zIslandOpen, 4380);
   assert.equal(zFsExit, 4270);
+  assert.equal(zVoicePill, 4560);
   assert.equal(zDialog, 5000);
+  assert.equal(zErrorRecovery, 5200);
   assert.equal(zToast, 5500);
+  assert.equal(zOnboarding, 6000);
+  assert.equal(zPopoverPortal, 6100);
+  assert.equal(zWinCaptionControls, 6200);
   assert.ok(
     zFsExit < zActivity &&
       zActivity < zMoodboard &&
       zMoodboard < zQuickLook &&
       zQuickLook < zIsland &&
-      zIsland < zSettings &&
+      zIsland < zIslandOpen &&
+      zIslandOpen < zSettings &&
       zSettings < zLauncher &&
       zLauncher < zHandoff &&
-      zHandoff < zDialog &&
-      zDialog < zToast &&
-      zToast < 6000,
-    'z-index token scale must strictly order fullscreen-exit < fullscreen overlays < island < settings/launcher/handoff < dialog < toast < onboarding (6000)',
+      zHandoff < zVoicePill &&
+      zVoicePill < zDialog &&
+      zDialog < zErrorRecovery &&
+      zErrorRecovery < zToast &&
+      zToast < zOnboarding &&
+      zOnboarding < zPopoverPortal &&
+      zPopoverPortal < zWinCaptionControls,
+    'z-index token scale must strictly order fullscreen-exit < fullscreen overlays < island < open island < settings < launcher < handoff < voice pill < dialog < error recovery < toast < onboarding < portal popovers < Windows caption controls',
   );
 
   // 2. DesktopToastLayer renders independently, and AgentActivityDrawer no longer renders .hi0-di-toast-tray
@@ -1530,6 +1547,54 @@ test('Desktop toasts mount in a dedicated top-level layer above overlays and .hi
     diCss,
     /\.hi0-di-anchor\s*\{[^}]*z-index:\s*var\(--hi0-z-dynamic-island,\s*var\(--z-island,\s*4340\)\);/s,
   );
+  assert.match(
+    diCss,
+    /\.hi0-di-anchor\[data-open='true'\]\s*\{[^}]*z-index:\s*var\(--z-island-open,\s*4380\);/s,
+  );
+  const dialogCss = readFileSync(
+    resolve(consoleRoot, 'src/components/arc/dialog/dialog.module.css'),
+    'utf8',
+  );
+  assert.match(
+    dialogCss,
+    /\.overlay\s*\{[^}]*z-index:\s*var\(--dialog-z-overlay,\s*var\(--z-dialog,\s*5000\)\);/s,
+  );
+  assert.match(
+    dialogCss,
+    /\.content\s*\{[^}]*z-index:\s*var\(--dialog-z-content,\s*calc\(var\(--z-dialog,\s*5000\)\s*\+\s*1\)\);/s,
+  );
+  const settingsCss = readFileSync(resolve(consoleRoot, 'src/settings/settings-macos.css'), 'utf8');
+  assert.match(
+    settingsCss,
+    /\.hi0-macset-backdrop\s*\{[^}]*--dialog-z-overlay:\s*var\(--z-overlay-settings,\s*4450\);/s,
+  );
+  assert.match(
+    settingsCss,
+    /\.hi0-macset-shell\s*\{[^}]*--dialog-z-content:\s*calc\(var\(--z-overlay-settings,\s*4450\)\s*\+\s*1\);/s,
+  );
+  const managedStageCss = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/managed-stage.css'),
+    'utf8',
+  );
+  assert.match(
+    managedStageCss,
+    /\.hi0-voice-overlay-pill\s*\{[^}]*z-index:\s*var\(--z-overlay-voice-pill,\s*4560\);/s,
+  );
+  const handoffCss = readFileSync(resolve(consoleRoot, 'src/security/handoff.css'), 'utf8');
+  assert.match(
+    handoffCss,
+    /\.hi0-handoff-cluster\s*\{[^}]*z-index:\s*var\(--z-overlay-handoff,\s*4550\);/s,
+  );
+  const agentModelsCss = readFileSync(resolve(consoleRoot, 'src/settings/agent-models.css'), 'utf8');
+  assert.match(
+    agentModelsCss,
+    /\.hi0-mpick__popover--portal\s*\{[^}]*z-index:\s*var\(--z-overlay-popover-portal,\s*6100\);/s,
+  );
+  const errorBoundaryTsx = readFileSync(
+    resolve(consoleRoot, 'src/components/SurfaceErrorBoundary.tsx'),
+    'utf8',
+  );
+  assert.match(errorBoundaryTsx, /zIndex:\s*'var\(--z-overlay-error-recovery,\s*5200\)'/);
   assert.match(
     diCss,
     /\.hi0-di-toast-tray\s*\{[^}]*position:\s*fixed;[^}]*z-index:\s*var\(--z-toast,\s*5500\);[^}]*pointer-events:\s*none;/s,
@@ -2085,9 +2150,12 @@ test('Centralized z-index tokens keep Dynamic Island above fullscreen overlays a
   const zOutputs = readToken('--hi0-z-fullscreen-outputs');
   const zQuickLook = readToken('--hi0-z-fullscreen-quicklook');
   const zIsland = readToken('--hi0-z-dynamic-island');
-  const handoffMatch = handoffCss.match(/z-index\s*:\s*(\d+)\s*;/);
-  assert.ok(handoffMatch, 'handoff.css must keep its security handoff z-index');
-  const zHandoff = Number(handoffMatch[1]);
+  const zHandoff = readToken('--z-overlay-handoff');
+  assert.match(
+    handoffCss,
+    /z-index\s*:\s*var\(--z-overlay-handoff,\s*4550\)\s*;/,
+    'handoff.css must reference --z-overlay-handoff token',
+  );
 
   assert.ok(zDock < zDockPeek, 'dock peek must stack above dock');
   assert.ok(zDockPeek < zActivity, 'Activity fullscreen must stack above dock peek');

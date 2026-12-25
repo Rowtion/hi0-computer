@@ -405,9 +405,9 @@ export function SettingsModal({
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       {typeof document !== 'undefined' ? (
-        createPortal(<OverlayDragStrip zIndex={5002} />, document.body)
+        createPortal(<OverlayDragStrip zIndex={4452} />, document.body)
       ) : (
-        <OverlayDragStrip zIndex={5002} />
+        <OverlayDragStrip zIndex={4452} />
       )}
       <DialogContent
         layout="sheet"
