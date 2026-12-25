@@ -903,4 +903,169 @@ describe('ManagedFxDriver real libfx@0.0.20 execution, steering, followup, adapt
     await runFailureCase('instructions');
     await runFailureCase('agent');
   });
+
+  it('enforces soft step and spend caps via question.asked: approving raises cap and resumes with full context, declining stops cleanly', async () => {
+    let openAiCallCount = 0;
+    const openAiServer = createServer(async (req, res) => {
+      if (req.url?.includes('/chat/completions')) {
+        await readJsonBody(req);
+        openAiCallCount += 1;
+        if (openAiCallCount === 1) {
+          sendOpenAiSse(res, {
+            toolCalls: [{ id: 'tc_step_1', name: 'echo_tool', arguments: { step: 1 } }],
+          });
+          return;
+        }
+        if (openAiCallCount === 2) {
+          sendOpenAiSse(res, {
+            toolCalls: [{ id: 'tc_step_2', name: 'echo_tool', arguments: { step: 2 } }],
+          });
+          return;
+        }
+        sendOpenAiSse(res, {
+          content: 'Completed all steps cleanly after cap raise.',
+        });
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    await new Promise<void>((resolve) => openAiServer.listen(0, '127.0.0.1', resolve));
+    const port = (openAiServer.address() as AddressInfo).port;
+    cleanups.push(
+      () => new Promise<void>((resolve) => openAiServer.close(() => resolve())),
+    );
+
+    // Scenario A: maxSteps = 1 -> step 1 runs, step 2 pauses via question.asked -> user raises cap -> finishes cleanly
+    let budgetState: { maxSteps?: number | null; maxSpendUsd?: number | null } = { maxSteps: 1 };
+    let currentSteps = 0;
+    const executedTools: number[] = [];
+    const eventsA: ManagedDriverEvent[] = [];
+
+    const driverA = new ManagedFxDriver({
+      resolveProviderConfig: async (): Promise<ManagedResolvedProviderConfig> => ({
+        providerId: 'openai',
+        model: 'gpt-6.3-astra',
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        apiKey: 'sk-test-budget-cap',
+        effortMode: 'auto_fast',
+      }),
+      instructions: () => 'Execute echo_tool as requested.',
+      tools: () => [
+        {
+          name: 'echo_tool',
+          description: 'Echoes a step number',
+          idempotent: true,
+          inputSchema: {
+            type: 'object',
+            properties: { step: { type: 'number' } },
+          },
+          execute: async (args) => {
+            const step = Number((args as { step?: number }).step ?? 0);
+            executedTools.push(step);
+            return { output: `ran step ${step}` };
+          },
+        },
+      ],
+      getSessionBudgetState: () => ({
+        currentSteps,
+        currentSpendUsd: 0.01,
+        maxSteps: budgetState.maxSteps,
+        maxSpendUsd: budgetState.maxSpendUsd,
+      }),
+      onSessionBudgetUpdated: (_sessionId, updated) => {
+        budgetState = { ...updated };
+      },
+      onEvent: (ev) => {
+        eventsA.push(ev);
+        if (ev.type === 'question.asked') {
+          // Approve raising step cap by +5
+          driverA.answerQuestion('sess_cap_approve', ev.request.requestId, {
+            budget_cap_action: 'raise_5',
+          });
+        }
+      },
+    });
+    cleanups.push(() => driverA.close());
+
+    const outcomeA = await (await driverA.submitInput('sess_cap_approve', 'Run two steps')).completion;
+    assert.equal(outcomeA.stopReason, 'end_turn');
+    assert.equal(outcomeA.text, 'Completed all steps cleanly after cap raise.');
+    assert.deepEqual(executedTools, [1, 2]);
+    assert.equal(budgetState.maxSteps, 6);
+    assert.equal(
+      eventsA.some((e) => e.type === 'question.asked' && e.request.requestId.startsWith('qreq_budget_')),
+      true,
+      'Expected budget cap pause via question.asked',
+    );
+    assert.equal(
+      eventsA.some((e) => e.type === 'session.updated' && e.status === 'waiting_question'),
+      true,
+    );
+
+    // Scenario B: Spend cap reached before turn starts -> user declines -> clean cancelled stop without calling LLM
+    const callsBeforeB = openAiCallCount;
+    const eventsB: ManagedDriverEvent[] = [];
+    const driverB = new ManagedFxDriver({
+      resolveProviderConfig: async (): Promise<ManagedResolvedProviderConfig> => ({
+        providerId: 'openai',
+        model: 'gpt-6.3-astra',
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        apiKey: 'sk-test-budget-cap',
+        effortMode: 'auto_fast',
+      }),
+      instructions: () => 'Test spend cap.',
+      getSessionBudgetState: () => ({
+        currentSteps: 2,
+        currentSpendUsd: 1.25,
+        maxSpendUsd: 1.0,
+      }),
+      onEvent: (ev) => {
+        eventsB.push(ev);
+        if (ev.type === 'question.asked') {
+          driverB.answerQuestion('sess_cap_decline', ev.request.requestId, {
+            budget_cap_action: 'stop',
+          });
+        }
+      },
+    });
+    cleanups.push(() => driverB.close());
+
+    const outcomeB = await (await driverB.submitInput('sess_cap_decline', 'Continue work')).completion;
+    assert.equal(outcomeB.stopReason, 'cancelled');
+    assert.equal(openAiCallCount, callsBeforeB, 'Declining pre-turn spend cap must not invoke LLM');
+    assert.equal(
+      eventsB.some((e) => e.type === 'question.asked' && /estimated spend cap/i.test(e.request.questions[0]?.question ?? '')),
+      true,
+    );
+
+    // Scenario C: Unpriced model (currentSpendUsd === null) skips spend cap cleanly
+    openAiCallCount = 2; // Next call returns final completion immediately
+    const eventsC: ManagedDriverEvent[] = [];
+    const driverC = new ManagedFxDriver({
+      resolveProviderConfig: async (): Promise<ManagedResolvedProviderConfig> => ({
+        providerId: 'custom:relay',
+        model: 'custom-unpriced',
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        apiKey: 'sk-test-budget-cap',
+        effortMode: 'auto_fast',
+      }),
+      instructions: () => 'Test unpriced spend cap bypass.',
+      getSessionBudgetState: () => ({
+        currentSteps: 0,
+        currentSpendUsd: null,
+        maxSpendUsd: 0.01,
+      }),
+      onEvent: (ev) => eventsC.push(ev),
+    });
+    cleanups.push(() => driverC.close());
+
+    const outcomeC = await (await driverC.submitInput('sess_cap_unpriced', 'Hello')).completion;
+    assert.equal(outcomeC.stopReason, 'end_turn');
+    assert.equal(
+      eventsC.some((e) => e.type === 'question.asked'),
+      false,
+      'Spend cap must not fire when model pricing is unavailable',
+    );
+  });
 });

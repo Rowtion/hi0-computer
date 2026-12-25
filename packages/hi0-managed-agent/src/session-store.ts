@@ -5,6 +5,7 @@ import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import {
   MANAGED_EFFORT_MODES,
   MANAGED_SESSION_STATUSES,
+  MANAGED_TASK_PRIORITIES,
   type ManagedAgentStatusResponse,
   type ManagedAuthKind,
   type ManagedConfiguredProviderSummary,
@@ -18,20 +19,31 @@ import {
   type ManagedProviderId,
   type ManagedProviderPreset,
   type ManagedProviderPublicConfig,
+  type ManagedQueuedTask,
+  type ManagedQueuedTaskStatus,
   type ManagedQuestionRequest,
   type ManagedRelayProtocol,
+  type ManagedScheduleMisfirePolicy,
+  type ManagedSessionBudget,
   type ManagedSessionDetail,
   type ManagedSessionEvent,
   type ManagedSessionEventInput,
   type ManagedSessionStatus,
   type ManagedSessionSummary,
+  type ManagedTaskPriority,
+  type ManagedTaskSchedule,
+  type ManagedTaskScheduleStatus,
+  type ManagedTaskScheduleType,
   type ManagedToolTrace,
+  type ManagedTurnUsage,
 } from '@hi0/protocol';
+import { computeNextCronRunAt, normalizeTimezone } from './cron.js';
 import {
   hydrateExternalCatalogCache,
   inferModelCapabilities,
   type ExternalCatalogCachePayload,
 } from './model-catalog.js';
+import { normalizeTurnUsage } from './pricing.js';
 import {
   MANAGED_PROVIDER_PRESETS,
   getManagedProviderPreset,
@@ -82,6 +94,108 @@ export const BUILTIN_DEFAULT_OPERATOR_BLUEPRINT: Omit<
 
 const VALID_EFFORT_MODES = new Set<string>(MANAGED_EFFORT_MODES);
 const VALID_SESSION_STATUSES = new Set<string>(MANAGED_SESSION_STATUSES);
+const VALID_TASK_PRIORITIES = new Set<string>(MANAGED_TASK_PRIORITIES);
+
+const PRIORITY_ORDER_SQL =
+  "CASE priority WHEN 'URGENT' THEN 0 WHEN 'HIGH' THEN 1 WHEN 'MEDIUM' THEN 2 ELSE 3 END";
+
+function normalizeTaskPriority(value: unknown): ManagedTaskPriority {
+  if (typeof value === 'string') {
+    const upper = value.trim().toUpperCase();
+    if (VALID_TASK_PRIORITIES.has(upper)) {
+      return upper as ManagedTaskPriority;
+    }
+  }
+  return 'MEDIUM';
+}
+
+function deriveTaskTitle(title: string | undefined, prompt: string): string {
+  const explicit = typeof title === 'string' ? title.replace(/\s+/g, ' ').trim() : '';
+  if (explicit) return explicit.slice(0, 120);
+  const fromPrompt = prompt.replace(/\s+/g, ' ').trim();
+  if (!fromPrompt) return 'Queued Task';
+  return fromPrompt.length > 72 ? `${fromPrompt.slice(0, 71)}…` : fromPrompt;
+}
+
+interface RawQueuedTaskRow {
+  id: string;
+  session_id: string | null;
+  schedule_id: string | null;
+  title: string;
+  prompt: string;
+  priority: string;
+  status: string;
+  queued_at: number;
+  scheduled_for: number | null;
+  started_at: number | null;
+  completed_at: number | null;
+  error: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+interface RawScheduleRow {
+  id: string;
+  session_id: string | null;
+  title: string;
+  prompt: string;
+  priority: string;
+  schedule_type: string;
+  scheduled_for: number | null;
+  cron_expression: string | null;
+  timezone: string;
+  misfire_policy: string;
+  status: string;
+  next_run_at: number | null;
+  last_run_at: number | null;
+  last_queued_task_id: string | null;
+  last_session_id: string | null;
+  run_count: number;
+  created_at: number;
+  updated_at: number;
+}
+
+function rowToQueuedTask(row: RawQueuedTaskRow): ManagedQueuedTask {
+  return {
+    id: row.id,
+    sessionId: row.session_id ?? null,
+    scheduleId: row.schedule_id ?? null,
+    title: row.title,
+    prompt: row.prompt,
+    priority: normalizeTaskPriority(row.priority),
+    status: row.status as ManagedQueuedTaskStatus,
+    queuedAt: Number(row.queued_at),
+    scheduledFor: row.scheduled_for !== null ? Number(row.scheduled_for) : null,
+    startedAt: row.started_at !== null ? Number(row.started_at) : null,
+    completedAt: row.completed_at !== null ? Number(row.completed_at) : null,
+    error: row.error ?? null,
+    createdAt: Number(row.created_at),
+    updatedAt: Number(row.updated_at),
+  };
+}
+
+function rowToSchedule(row: RawScheduleRow): ManagedTaskSchedule {
+  return {
+    id: row.id,
+    sessionId: row.session_id ?? null,
+    title: row.title,
+    prompt: row.prompt,
+    priority: normalizeTaskPriority(row.priority),
+    scheduleType: row.schedule_type === 'cron' ? 'cron' : 'once',
+    scheduledFor: row.scheduled_for !== null ? Number(row.scheduled_for) : null,
+    cronExpression: row.cron_expression ?? null,
+    timezone: row.timezone || 'UTC',
+    misfirePolicy: row.misfire_policy === 'skip' ? 'skip' : 'coalesce',
+    status: row.status as ManagedTaskScheduleStatus,
+    nextRunAt: row.next_run_at !== null ? Number(row.next_run_at) : null,
+    lastRunAt: row.last_run_at !== null ? Number(row.last_run_at) : null,
+    lastQueuedTaskId: row.last_queued_task_id ?? null,
+    lastSessionId: row.last_session_id ?? null,
+    runCount: Number(row.run_count ?? 0),
+    createdAt: Number(row.created_at),
+    updatedAt: Number(row.updated_at),
+  };
+}
 
 const STRUCTURAL_UNSCRUBBED_KEYS = new Set<string>([
   'id',
@@ -224,6 +338,15 @@ interface SessionRow {
   model: string;
   last_message_preview: string | null;
   pending_question_json: string | null;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  cache_read_tokens: number | null;
+  cache_write_tokens: number | null;
+  reasoning_tokens: number | null;
+  estimated_cost_usd: number | null;
+  step_count: number | null;
+  max_steps: number | null;
+  max_spend_usd: number | null;
   created_at: number;
   updated_at: number;
 }
@@ -239,9 +362,20 @@ interface MessageRow {
   is_sidecar: number | null;
   query_id: string | null;
   tool_traces_json: string | null;
+  usage_json: string | null;
+  estimated_cost_usd: number | null;
   stop_reason: string | null;
   created_at: number;
 }
+
+const SESSION_SELECT_COLUMNS = `id, agent_id, title, status, provider, model,
+  last_message_preview, pending_question_json,
+  input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens,
+  estimated_cost_usd, step_count, max_steps, max_spend_usd,
+  created_at, updated_at`;
+
+const MESSAGE_SELECT_COLUMNS = `seq, id, session_id, role, text, thought, mode, is_sidecar,
+  query_id, tool_traces_json, usage_json, estimated_cost_usd, stop_reason, created_at`;
 
 interface EventRow {
   seq: number;
@@ -318,8 +452,7 @@ export class ManagedSessionStore {
     this.emitter.setMaxListeners(0);
     this.initSchema();
     this.stmtGetSession = this.db.prepare(
-      `SELECT id, agent_id, title, status, provider, model,
-              last_message_preview, pending_question_json, created_at, updated_at
+      `SELECT ${SESSION_SELECT_COLUMNS}
        FROM managed_sessions
        WHERE id = ?`,
     );
@@ -392,6 +525,15 @@ export class ManagedSessionStore {
         model TEXT NOT NULL,
         last_message_preview TEXT,
         pending_question_json TEXT,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+        reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+        estimated_cost_usd REAL,
+        step_count INTEGER NOT NULL DEFAULT 0,
+        max_steps INTEGER,
+        max_spend_usd REAL,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
@@ -410,6 +552,8 @@ export class ManagedSessionStore {
         is_sidecar INTEGER NOT NULL DEFAULT 0,
         query_id TEXT,
         tool_traces_json TEXT,
+        usage_json TEXT,
+        estimated_cost_usd REAL,
         stop_reason TEXT,
         created_at INTEGER NOT NULL
       );
@@ -427,6 +571,53 @@ export class ManagedSessionStore {
 
       CREATE INDEX IF NOT EXISTS idx_managed_events_session_seq
         ON managed_events (session_id, seq ASC);
+
+      CREATE TABLE IF NOT EXISTS managed_task_schedules (
+        id TEXT PRIMARY KEY,
+        session_id TEXT REFERENCES managed_sessions(id) ON DELETE SET NULL,
+        title TEXT NOT NULL,
+        prompt TEXT NOT NULL,
+        priority TEXT NOT NULL DEFAULT 'MEDIUM',
+        schedule_type TEXT NOT NULL,
+        scheduled_for INTEGER,
+        cron_expression TEXT,
+        timezone TEXT NOT NULL DEFAULT 'UTC',
+        misfire_policy TEXT NOT NULL DEFAULT 'coalesce',
+        status TEXT NOT NULL DEFAULT 'active',
+        next_run_at INTEGER,
+        last_run_at INTEGER,
+        last_queued_task_id TEXT,
+        last_session_id TEXT,
+        run_count INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_managed_task_schedules_due
+        ON managed_task_schedules (status, next_run_at ASC);
+
+      CREATE TABLE IF NOT EXISTS managed_task_queue (
+        id TEXT PRIMARY KEY,
+        session_id TEXT REFERENCES managed_sessions(id) ON DELETE SET NULL,
+        schedule_id TEXT REFERENCES managed_task_schedules(id) ON DELETE SET NULL,
+        title TEXT NOT NULL,
+        prompt TEXT NOT NULL,
+        priority TEXT NOT NULL DEFAULT 'MEDIUM',
+        status TEXT NOT NULL DEFAULT 'queued',
+        queued_at INTEGER NOT NULL,
+        scheduled_for INTEGER,
+        started_at INTEGER,
+        completed_at INTEGER,
+        error TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_managed_task_queue_dispatch
+        ON managed_task_queue (status, scheduled_for ASC, queued_at ASC);
+
+      CREATE INDEX IF NOT EXISTS idx_managed_task_queue_schedule
+        ON managed_task_queue (schedule_id, status);
     `);
 
     // Official standalone Node 22.14 binaries compile node:sqlite without SQLITE_ENABLE_FTS5;
@@ -471,6 +662,32 @@ export class ManagedSessionStore {
       }
     }
 
+    const existingSessCols = new Set(
+      (
+        this.db.prepare('PRAGMA table_info(managed_sessions)').all() as Array<{
+          name?: string;
+        }>
+      )
+        .map((c) => c.name)
+        .filter((n): n is string => typeof n === 'string'),
+    );
+    const addSessCols: Array<[string, string]> = [
+      ['input_tokens', 'INTEGER NOT NULL DEFAULT 0'],
+      ['output_tokens', 'INTEGER NOT NULL DEFAULT 0'],
+      ['cache_read_tokens', 'INTEGER NOT NULL DEFAULT 0'],
+      ['cache_write_tokens', 'INTEGER NOT NULL DEFAULT 0'],
+      ['reasoning_tokens', 'INTEGER NOT NULL DEFAULT 0'],
+      ['estimated_cost_usd', 'REAL'],
+      ['step_count', 'INTEGER NOT NULL DEFAULT 0'],
+      ['max_steps', 'INTEGER'],
+      ['max_spend_usd', 'REAL'],
+    ];
+    for (const [colName, colType] of addSessCols) {
+      if (!existingSessCols.has(colName)) {
+        this.db.exec(`ALTER TABLE managed_sessions ADD COLUMN ${colName} ${colType}`);
+      }
+    }
+
     const existingMsgCols = new Set(
       (
         this.db.prepare('PRAGMA table_info(managed_messages)').all() as Array<{
@@ -483,6 +700,8 @@ export class ManagedSessionStore {
     const addMsgCols: Array<[string, string]> = [
       ['is_sidecar', 'INTEGER NOT NULL DEFAULT 0'],
       ['query_id', 'TEXT'],
+      ['usage_json', 'TEXT'],
+      ['estimated_cost_usd', 'REAL'],
     ];
     for (const [colName, colType] of addMsgCols) {
       if (!existingMsgCols.has(colName)) {
@@ -1767,6 +1986,51 @@ export class ManagedSessionStore {
       }
     }
 
+    const inputTokens = Math.max(0, row.input_tokens ?? 0);
+    const outputTokens = Math.max(0, row.output_tokens ?? 0);
+    const cacheReadTokens = Math.max(0, row.cache_read_tokens ?? 0);
+    const cacheWriteTokens = Math.max(0, row.cache_write_tokens ?? 0);
+    const reasoningTokens = Math.max(0, row.reasoning_tokens ?? 0);
+    const hasUsage =
+      inputTokens > 0 ||
+      outputTokens > 0 ||
+      cacheReadTokens > 0 ||
+      cacheWriteTokens > 0 ||
+      reasoningTokens > 0;
+    const usage: ManagedTurnUsage | undefined = hasUsage
+      ? {
+          inputTokens,
+          outputTokens,
+          ...(cacheReadTokens > 0 ? { cacheReadTokens } : {}),
+          ...(cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
+          ...(reasoningTokens > 0 ? { reasoningTokens } : {}),
+        }
+      : undefined;
+    const estimatedCostUsd =
+      typeof row.estimated_cost_usd === 'number' &&
+      Number.isFinite(row.estimated_cost_usd) &&
+      row.estimated_cost_usd >= 0
+        ? row.estimated_cost_usd
+        : undefined;
+    const stepCount = Math.max(0, row.step_count ?? 0);
+    const maxSteps =
+      typeof row.max_steps === 'number' && Number.isFinite(row.max_steps) && row.max_steps > 0
+        ? Math.floor(row.max_steps)
+        : undefined;
+    const maxSpendUsd =
+      typeof row.max_spend_usd === 'number' &&
+      Number.isFinite(row.max_spend_usd) &&
+      row.max_spend_usd > 0
+        ? row.max_spend_usd
+        : undefined;
+    const budget: ManagedSessionBudget | undefined =
+      maxSteps !== undefined || maxSpendUsd !== undefined
+        ? {
+            ...(maxSteps !== undefined ? { maxSteps } : {}),
+            ...(maxSpendUsd !== undefined ? { maxSpendUsd } : {}),
+          }
+        : undefined;
+
     const summary: ManagedSessionSummary = {
       id: row.id,
       agentId: row.agent_id,
@@ -1782,6 +2046,10 @@ export class ManagedSessionStore {
         ? { lastMessagePreview: this.scrubString(row.last_message_preview) }
         : {}),
       ...(pendingQuestion !== undefined ? { pendingQuestion } : {}),
+      ...(usage ? { usage } : {}),
+      ...(estimatedCostUsd !== undefined ? { estimatedCostUsd } : {}),
+      ...(stepCount > 0 ? { stepCount } : {}),
+      ...(budget ? { budget } : {}),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
@@ -1800,6 +2068,21 @@ export class ManagedSessionStore {
         toolTraces = undefined;
       }
     }
+
+    let usage: ManagedTurnUsage | undefined;
+    if (row.usage_json) {
+      try {
+        usage = normalizeTurnUsage(JSON.parse(row.usage_json) as ManagedTurnUsage);
+      } catch {
+        usage = undefined;
+      }
+    }
+    const estimatedCostUsd =
+      typeof row.estimated_cost_usd === 'number' &&
+      Number.isFinite(row.estimated_cost_usd) &&
+      row.estimated_cost_usd >= 0
+        ? row.estimated_cost_usd
+        : undefined;
 
     const isSidecar = row.is_sidecar === 1 || row.mode === 'ask' || row.stop_reason === 'sidecar';
     const msg: ManagedMessage = {
@@ -1820,6 +2103,8 @@ export class ManagedSessionStore {
       ...(isSidecar ? { sidecar: true } : {}),
       ...(row.query_id ? { queryId: row.query_id } : {}),
       ...(toolTraces ? { toolTraces } : {}),
+      ...(usage ? { usage } : {}),
+      ...(estimatedCostUsd !== undefined ? { estimatedCostUsd } : {}),
       createdAt: row.created_at,
       ...(row.stop_reason ? { stopReason: row.stop_reason } : {}),
     };
@@ -1833,6 +2118,7 @@ export class ManagedSessionStore {
     provider?: ManagedProviderId;
     model?: string;
     status?: ManagedSessionStatus;
+    budget?: ManagedSessionBudget;
     emitEvent?: boolean;
   }): ManagedSessionSummary {
     const publicCfg = this.getPublicConfig();
@@ -1847,6 +2133,18 @@ export class ManagedSessionStore {
     const scrubbedRawTitle = input?.title ? this.scrubString(input.title.trim()) : '';
     const title = scrubbedRawTitle || 'New Session';
     const status = input?.status ?? 'idle';
+    const maxSteps =
+      typeof input?.budget?.maxSteps === 'number' &&
+      Number.isFinite(input.budget.maxSteps) &&
+      input.budget.maxSteps > 0
+        ? Math.floor(input.budget.maxSteps)
+        : null;
+    const maxSpendUsd =
+      typeof input?.budget?.maxSpendUsd === 'number' &&
+      Number.isFinite(input.budget.maxSpendUsd) &&
+      input.budget.maxSpendUsd > 0
+        ? input.budget.maxSpendUsd
+        : null;
     const now = Date.now();
 
     if (!this.getAgent(agentId)) {
@@ -1858,10 +2156,11 @@ export class ManagedSessionStore {
         .prepare(
           `INSERT INTO managed_sessions (
             id, agent_id, title, status, provider, model,
-            last_message_preview, pending_question_json, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)`,
+            last_message_preview, pending_question_json,
+            max_steps, max_spend_usd, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?)`,
         )
-        .run(id, agentId, title, status, provider, model, now, now);
+        .run(id, agentId, title, status, provider, model, maxSteps, maxSpendUsd, now, now);
       this.setSetting('active_session_id', id);
     });
 
@@ -1897,8 +2196,7 @@ export class ManagedSessionStore {
     const rows = options?.agentId
       ? (this.db
           .prepare(
-            `SELECT id, agent_id, title, status, provider, model,
-                    last_message_preview, pending_question_json, created_at, updated_at
+            `SELECT ${SESSION_SELECT_COLUMNS}
              FROM managed_sessions
              WHERE agent_id = ?
              ORDER BY updated_at DESC, created_at DESC
@@ -1907,8 +2205,7 @@ export class ManagedSessionStore {
           .all(options.agentId, limit) as unknown as SessionRow[])
       : (this.db
           .prepare(
-            `SELECT id, agent_id, title, status, provider, model,
-                    last_message_preview, pending_question_json, created_at, updated_at
+            `SELECT ${SESSION_SELECT_COLUMNS}
              FROM managed_sessions
              ORDER BY updated_at DESC, created_at DESC
              LIMIT ?`,
@@ -1926,8 +2223,7 @@ export class ManagedSessionStore {
     // 1. Any currently active/in-progress session takes priority
     const liveRow = this.db
       .prepare(
-        `SELECT id, agent_id, title, status, provider, model,
-                last_message_preview, pending_question_json, created_at, updated_at
+        `SELECT ${SESSION_SELECT_COLUMNS}
          FROM managed_sessions
          WHERE status IN ('running', 'waiting_question', 'waiting_human')
          ORDER BY updated_at DESC
@@ -1959,13 +2255,13 @@ export class ManagedSessionStore {
       model?: string;
       lastMessagePreview?: string | null;
       pendingQuestion?: ManagedQuestionRequest | null;
+      budget?: ManagedSessionBudget | null;
       emitEvent?: boolean;
     },
   ): ManagedSessionSummary | null {
     const existing = this.db
       .prepare(
-        `SELECT id, agent_id, title, status, provider, model,
-                last_message_preview, pending_question_json, created_at, updated_at
+        `SELECT ${SESSION_SELECT_COLUMNS}
          FROM managed_sessions
          WHERE id = ?`,
       )
@@ -1992,6 +2288,30 @@ export class ManagedSessionStore {
           ? null
           : JSON.stringify(this.scrubStructured(patch.pendingQuestion));
 
+    let nextMaxSteps = existing.max_steps;
+    let nextMaxSpendUsd = existing.max_spend_usd;
+    if (patch.budget === null) {
+      nextMaxSteps = null;
+      nextMaxSpendUsd = null;
+    } else if (patch.budget !== undefined) {
+      if (patch.budget.maxSteps !== undefined) {
+        nextMaxSteps =
+          typeof patch.budget.maxSteps === 'number' &&
+          Number.isFinite(patch.budget.maxSteps) &&
+          patch.budget.maxSteps > 0
+            ? Math.floor(patch.budget.maxSteps)
+            : null;
+      }
+      if (patch.budget.maxSpendUsd !== undefined) {
+        nextMaxSpendUsd =
+          typeof patch.budget.maxSpendUsd === 'number' &&
+          Number.isFinite(patch.budget.maxSpendUsd) &&
+          patch.budget.maxSpendUsd > 0
+            ? patch.budget.maxSpendUsd
+            : null;
+      }
+    }
+
     this.db
       .prepare(
         `UPDATE managed_sessions
@@ -2001,6 +2321,8 @@ export class ManagedSessionStore {
              model = ?,
              last_message_preview = ?,
              pending_question_json = ?,
+             max_steps = ?,
+             max_spend_usd = ?,
              updated_at = ?
          WHERE id = ?`,
       )
@@ -2011,6 +2333,8 @@ export class ManagedSessionStore {
         nextModel,
         nextPreview,
         nextPendingQuestionJson,
+        nextMaxSteps,
+        nextMaxSpendUsd,
         now,
         sessionId,
       );
@@ -2025,6 +2349,100 @@ export class ManagedSessionStore {
       });
     }
     return updated;
+  }
+
+  recordSessionUsage(
+    sessionId: string,
+    delta: {
+      usage?: ManagedTurnUsage | null;
+      estimatedCostUsd?: number | null;
+      stepsDelta?: number;
+      emitEvent?: boolean;
+    },
+  ): ManagedSessionSummary | null {
+    const existing = this.db
+      .prepare(
+        `SELECT ${SESSION_SELECT_COLUMNS}
+         FROM managed_sessions
+         WHERE id = ?`,
+      )
+      .get(sessionId) as SessionRow | undefined;
+    if (!existing) return null;
+
+    const normalized = normalizeTurnUsage(delta.usage);
+    const stepsDelta =
+      typeof delta.stepsDelta === 'number' && Number.isFinite(delta.stepsDelta) && delta.stepsDelta > 0
+        ? Math.floor(delta.stepsDelta)
+        : 0;
+    const costDelta =
+      typeof delta.estimatedCostUsd === 'number' &&
+      Number.isFinite(delta.estimatedCostUsd) &&
+      delta.estimatedCostUsd >= 0
+        ? delta.estimatedCostUsd
+        : null;
+
+    if (!normalized && stepsDelta === 0 && costDelta === null) {
+      return this.hydrateSessionRow(existing);
+    }
+
+    const nextInput = Math.max(0, existing.input_tokens ?? 0) + (normalized?.inputTokens ?? 0);
+    const nextOutput = Math.max(0, existing.output_tokens ?? 0) + (normalized?.outputTokens ?? 0);
+    const nextCacheRead =
+      Math.max(0, existing.cache_read_tokens ?? 0) + (normalized?.cacheReadTokens ?? 0);
+    const nextCacheWrite =
+      Math.max(0, existing.cache_write_tokens ?? 0) + (normalized?.cacheWriteTokens ?? 0);
+    const nextReasoning =
+      Math.max(0, existing.reasoning_tokens ?? 0) + (normalized?.reasoningTokens ?? 0);
+    const nextSteps = Math.max(0, existing.step_count ?? 0) + stepsDelta;
+    const nextCost =
+      costDelta !== null
+        ? Math.round(((existing.estimated_cost_usd ?? 0) + costDelta) * 1_000_000) / 1_000_000
+        : existing.estimated_cost_usd;
+    const now = Date.now();
+
+    this.db
+      .prepare(
+        `UPDATE managed_sessions
+         SET input_tokens = ?,
+             output_tokens = ?,
+             cache_read_tokens = ?,
+             cache_write_tokens = ?,
+             reasoning_tokens = ?,
+             estimated_cost_usd = ?,
+             step_count = ?,
+             updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        nextInput,
+        nextOutput,
+        nextCacheRead,
+        nextCacheWrite,
+        nextReasoning,
+        nextCost,
+        nextSteps,
+        now,
+        sessionId,
+      );
+
+    const updated = this.getSession(sessionId)!;
+    if (delta.emitEvent === true) {
+      this.appendEvent({
+        type: 'session.updated',
+        sessionId,
+        session: updated,
+        timestamp: now,
+      });
+    }
+    return updated;
+  }
+
+  updateSessionBudget(
+    sessionId: string,
+    budget: ManagedSessionBudget | null,
+    emitEvent = true,
+  ): ManagedSessionSummary | null {
+    return this.updateSession(sessionId, { budget, emitEvent });
   }
 
   renameSession(sessionId: string, title: string): ManagedSessionSummary | null {
@@ -2046,7 +2464,58 @@ export class ManagedSessionStore {
 
   deleteSession(sessionId: string): boolean {
     this.discardPendingDeltas(sessionId);
+    const pendingDeletedTaskIds: string[] = [];
+    const cancelledSchedules: ManagedTaskSchedule[] = [];
+    const now = Date.now();
     const deleted = this.runInSavepoint(() => {
+      const pendingRows = this.db
+        .prepare(
+          `SELECT id FROM managed_task_queue
+           WHERE session_id = ? AND status IN ('queued', 'paused')`,
+        )
+        .all(sessionId) as Array<{ id: string }>;
+      for (const row of pendingRows) {
+        pendingDeletedTaskIds.push(row.id);
+      }
+      if (pendingDeletedTaskIds.length > 0) {
+        this.db
+          .prepare(
+            `DELETE FROM managed_task_queue
+             WHERE session_id = ? AND status IN ('queued', 'paused')`,
+          )
+          .run(sessionId);
+      }
+      this.db
+        .prepare(
+          `UPDATE managed_task_queue
+           SET status = 'cancelled',
+               completed_at = COALESCE(completed_at, ?),
+               updated_at = ?
+           WHERE session_id = ? AND status = 'running'`,
+        )
+        .run(now, now, sessionId);
+      const activeSchedRows = this.db
+        .prepare(
+          `SELECT id FROM managed_task_schedules
+           WHERE session_id = ? AND status IN ('active', 'paused')`,
+        )
+        .all(sessionId) as Array<{ id: string }>;
+      if (activeSchedRows.length > 0) {
+        this.db
+          .prepare(
+            `UPDATE managed_task_schedules
+             SET status = 'cancelled',
+                 next_run_at = NULL,
+                 session_id = NULL,
+                 updated_at = ?
+             WHERE session_id = ? AND status IN ('active', 'paused')`,
+          )
+          .run(now, sessionId);
+        for (const sRow of activeSchedRows) {
+          const s = this.getSchedule(sRow.id);
+          if (s) cancelledSchedules.push(s);
+        }
+      }
       this.db.prepare('DELETE FROM managed_events WHERE session_id = ?').run(sessionId);
       if (this.fts5Enabled) {
         this.db.prepare('DELETE FROM managed_messages_fts WHERE session_id = ?').run(sessionId);
@@ -2057,6 +2526,24 @@ export class ManagedSessionStore {
       }
       return res.changes > 0;
     });
+    if (deleted) {
+      for (const tid of pendingDeletedTaskIds) {
+        this.appendEvent({
+          type: 'queue.updated',
+          sessionId: '__queue__',
+          deletedTaskId: tid,
+          timestamp: now,
+        });
+      }
+      for (const sched of cancelledSchedules) {
+        this.appendEvent({
+          type: 'schedule.updated',
+          sessionId: '__schedule__',
+          schedule: sched,
+          timestamp: now,
+        });
+      }
+    }
     deleteSessionScreenshotsDir(this.screenshotsDir, sessionId);
     return deleted;
   }
@@ -2072,6 +2559,18 @@ export class ManagedSessionStore {
          WHERE status IN ('running', 'waiting_question', 'waiting_human')`,
       )
       .run(now);
+    // Mark interrupted active queue executions as failed while preserving all queued/paused tasks
+    // and active/paused schedules across hub restarts.
+    this.db
+      .prepare(
+        `UPDATE managed_task_queue
+         SET status = 'failed',
+             error = COALESCE(error, 'Interrupted by hub restart'),
+             completed_at = COALESCE(completed_at, ?),
+             updated_at = ?
+         WHERE status = 'running'`,
+      )
+      .run(now, now);
     return Number(res.changes);
   }
 
@@ -2085,6 +2584,8 @@ export class ManagedSessionStore {
     sidecar?: boolean;
     queryId?: string;
     toolTraces?: ManagedToolTrace[];
+    usage?: ManagedTurnUsage;
+    estimatedCostUsd?: number | null;
     stopReason?: string;
     createdAt?: number;
     updateSessionPreview?: boolean;
@@ -2098,6 +2599,14 @@ export class ManagedSessionStore {
     const toolTracesJson = input.toolTraces
       ? JSON.stringify(this.scrubStructured(input.toolTraces))
       : null;
+    const normalizedUsage = normalizeTurnUsage(input.usage);
+    const usageJson = normalizedUsage ? JSON.stringify(normalizedUsage) : null;
+    const estimatedCostUsd =
+      typeof input.estimatedCostUsd === 'number' &&
+      Number.isFinite(input.estimatedCostUsd) &&
+      input.estimatedCostUsd >= 0
+        ? input.estimatedCostUsd
+        : null;
 
     this.runInSavepoint(() => {
       const session = this.db
@@ -2111,8 +2620,9 @@ export class ManagedSessionStore {
       const insertRes = this.db
         .prepare(
           `INSERT INTO managed_messages (
-            id, session_id, role, text, thought, mode, is_sidecar, query_id, tool_traces_json, stop_reason, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            id, session_id, role, text, thought, mode, is_sidecar, query_id, tool_traces_json,
+            usage_json, estimated_cost_usd, stop_reason, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           id,
@@ -2124,6 +2634,8 @@ export class ManagedSessionStore {
           isSidecar ? 1 : 0,
           queryId,
           toolTracesJson,
+          usageJson,
+          estimatedCostUsd,
           input.stopReason ?? null,
           now,
         );
@@ -2165,7 +2677,7 @@ export class ManagedSessionStore {
 
     const row = this.db
       .prepare(
-        `SELECT seq, id, session_id, role, text, thought, mode, is_sidecar, query_id, tool_traces_json, stop_reason, created_at
+        `SELECT ${MESSAGE_SELECT_COLUMNS}
          FROM managed_messages
          WHERE id = ?`,
       )
@@ -2180,12 +2692,14 @@ export class ManagedSessionStore {
       text?: string;
       thought?: string | null;
       toolTraces?: ManagedToolTrace[] | null;
+      usage?: ManagedTurnUsage | null;
+      estimatedCostUsd?: number | null;
       stopReason?: string | null;
     },
   ): ManagedMessage | null {
     const existing = this.db
       .prepare(
-        `SELECT seq, id, session_id, role, text, thought, mode, is_sidecar, query_id, tool_traces_json, stop_reason, created_at
+        `SELECT ${MESSAGE_SELECT_COLUMNS}
          FROM managed_messages
          WHERE id = ?`,
       )
@@ -2206,6 +2720,23 @@ export class ManagedSessionStore {
         : patch.toolTraces === null
           ? null
           : JSON.stringify(this.scrubStructured(patch.toolTraces));
+    const nextUsageJson =
+      patch.usage === undefined
+        ? existing.usage_json
+        : patch.usage === null
+          ? null
+          : (() => {
+              const norm = normalizeTurnUsage(patch.usage);
+              return norm ? JSON.stringify(norm) : null;
+            })();
+    const nextEstimatedCostUsd =
+      patch.estimatedCostUsd === undefined
+        ? existing.estimated_cost_usd
+        : patch.estimatedCostUsd === null
+          ? null
+          : Number.isFinite(patch.estimatedCostUsd) && patch.estimatedCostUsd >= 0
+            ? patch.estimatedCostUsd
+            : null;
     const nextStopReason =
       patch.stopReason === undefined ? existing.stop_reason : patch.stopReason;
     const now = Date.now();
@@ -2214,10 +2745,18 @@ export class ManagedSessionStore {
       this.db
         .prepare(
           `UPDATE managed_messages
-           SET text = ?, thought = ?, tool_traces_json = ?, stop_reason = ?
+           SET text = ?, thought = ?, tool_traces_json = ?, usage_json = ?, estimated_cost_usd = ?, stop_reason = ?
            WHERE id = ?`,
         )
-        .run(nextText, nextThought, nextToolTracesJson, nextStopReason, messageId);
+        .run(
+          nextText,
+          nextThought,
+          nextToolTracesJson,
+          nextUsageJson,
+          nextEstimatedCostUsd,
+          nextStopReason,
+          messageId,
+        );
 
       if (patch.text !== undefined && !existing.is_sidecar && this.fts5Enabled) {
         this.db.prepare('DELETE FROM managed_messages_fts WHERE message_seq = ?').run(existing.seq);
@@ -2246,7 +2785,7 @@ export class ManagedSessionStore {
 
     const updatedRow = this.db
       .prepare(
-        `SELECT seq, id, session_id, role, text, thought, mode, is_sidecar, query_id, tool_traces_json, stop_reason, created_at
+        `SELECT ${MESSAGE_SELECT_COLUMNS}
          FROM managed_messages
          WHERE id = ?`,
       )
@@ -2258,7 +2797,7 @@ export class ManagedSessionStore {
   listMessages(sessionId: string): ManagedMessage[] {
     const rows = this.db
       .prepare(
-        `SELECT seq, id, session_id, role, text, thought, mode, is_sidecar, query_id, tool_traces_json, stop_reason, created_at
+        `SELECT ${MESSAGE_SELECT_COLUMNS}
          FROM managed_messages
          WHERE session_id = ?
          ORDER BY seq ASC`,
@@ -2287,6 +2826,20 @@ export class ManagedSessionStore {
     const payloadJson = JSON.stringify(restPayload);
     const res = this.stmtInsertEvent.run(sessionId, type, payloadJson, timestamp);
     const seq = Number(res.lastInsertRowid);
+    if ((sessionId === '__queue__' || sessionId === '__schedule__') && seq % 100 === 0) {
+      this.db
+        .prepare(
+          `DELETE FROM managed_events
+           WHERE session_id IN ('__queue__', '__schedule__')
+             AND seq NOT IN (
+               SELECT seq FROM managed_events
+               WHERE session_id IN ('__queue__', '__schedule__')
+               ORDER BY seq DESC
+               LIMIT 1000
+             )`,
+        )
+        .run();
+    }
     return {
       ...restPayload,
       type,
@@ -2662,6 +3215,620 @@ export class ManagedSessionStore {
       }
     }
     return hydrate(rows);
+  }
+
+  // -------------------------------------------------------------------------
+  // Persistent Priority Queue & Recurring Cron Schedules
+  // -------------------------------------------------------------------------
+
+  enqueueTask(input: {
+    id?: string;
+    sessionId?: string | null;
+    scheduleId?: string | null;
+    title?: string;
+    prompt: string;
+    priority?: ManagedTaskPriority;
+    scheduledFor?: number | null;
+    queuedAt?: number;
+    status?: 'queued' | 'paused';
+  }): ManagedQueuedTask {
+    const prompt = this.scrubString(input.prompt).trim();
+    if (!prompt) {
+      const err = new Error('Task prompt must not be empty.') as Error & { statusCode?: number };
+      err.statusCode = 400;
+      throw err;
+    }
+    const now = Date.now();
+    const id = input.id ?? `qtask_${randomUUID().replaceAll('-', '')}`;
+    const priority = normalizeTaskPriority(input.priority);
+    const title = this.scrubString(deriveTaskTitle(input.title, prompt));
+    const status: ManagedQueuedTaskStatus = input.status === 'paused' ? 'paused' : 'queued';
+    const queuedAt =
+      typeof input.queuedAt === 'number' && Number.isFinite(input.queuedAt)
+        ? Math.floor(input.queuedAt)
+        : now;
+    const scheduledFor =
+      typeof input.scheduledFor === 'number' && Number.isFinite(input.scheduledFor)
+        ? Math.floor(input.scheduledFor)
+        : null;
+    const sessionId =
+      typeof input.sessionId === 'string' && input.sessionId.trim()
+        ? input.sessionId.trim()
+        : null;
+    const scheduleId =
+      typeof input.scheduleId === 'string' && input.scheduleId.trim()
+        ? input.scheduleId.trim()
+        : null;
+
+    this.db
+      .prepare(
+        `INSERT INTO managed_task_queue (
+           id, session_id, schedule_id, title, prompt, priority, status,
+           queued_at, scheduled_for, started_at, completed_at, error, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?)`,
+      )
+      .run(id, sessionId, scheduleId, title, prompt, priority, status, queuedAt, scheduledFor, now, now);
+
+    const task = this.getQueuedTask(id)!;
+    this.appendEvent({
+      type: 'queue.updated',
+      sessionId: task.sessionId ?? '__queue__',
+      task,
+      timestamp: now,
+    });
+    return task;
+  }
+
+  getQueuedTask(taskId: string): ManagedQueuedTask | null {
+    const row = this.db
+      .prepare(`SELECT * FROM managed_task_queue WHERE id = ?`)
+      .get(taskId) as RawQueuedTaskRow | undefined;
+    return row ? rowToQueuedTask(row) : null;
+  }
+
+  listQueuedTasks(options?: {
+    statuses?: readonly ManagedQueuedTaskStatus[];
+    limit?: number;
+  }): ManagedQueuedTask[] {
+    const limit = Math.max(1, Math.min(500, Math.floor(options?.limit ?? 200)));
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+    if (options?.statuses && options.statuses.length > 0) {
+      clauses.push(`status IN (${options.statuses.map(() => '?').join(', ')})`);
+      params.push(...options.statuses);
+    }
+    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    params.push(limit);
+    const rows = this.db
+      .prepare(
+        `SELECT *
+         FROM managed_task_queue
+         ${whereSql}
+         ORDER BY
+           CASE status
+             WHEN 'running' THEN 0
+             WHEN 'queued' THEN 1
+             WHEN 'paused' THEN 2
+             ELSE 3
+           END ASC,
+           ${PRIORITY_ORDER_SQL} ASC,
+           queued_at ASC,
+           created_at ASC
+         LIMIT ?`,
+      )
+      .all(...params) as unknown as RawQueuedTaskRow[];
+    return rows.map(rowToQueuedTask);
+  }
+
+  peekNextReadyTask(now: number = Date.now()): ManagedQueuedTask | null {
+    const row = this.db
+      .prepare(
+        `SELECT *
+         FROM managed_task_queue
+         WHERE status = 'queued'
+           AND (scheduled_for IS NULL OR scheduled_for <= ?)
+         ORDER BY ${PRIORITY_ORDER_SQL} ASC, queued_at ASC, created_at ASC
+         LIMIT 1`,
+      )
+      .get(now) as RawQueuedTaskRow | undefined;
+    return row ? rowToQueuedTask(row) : null;
+  }
+
+  claimNextReadyTask(now: number = Date.now()): ManagedQueuedTask | null {
+    return this.runInSavepoint(() => {
+      const next = this.peekNextReadyTask(now);
+      if (!next) return null;
+      const res = this.db
+        .prepare(
+          `UPDATE managed_task_queue
+           SET status = 'running',
+               started_at = ?,
+               updated_at = ?
+           WHERE id = ? AND status = 'queued'`,
+        )
+        .run(now, now, next.id);
+      if (Number(res.changes) === 0) return null;
+      const claimed = this.getQueuedTask(next.id)!;
+      this.appendEvent({
+        type: 'queue.updated',
+        sessionId: claimed.sessionId ?? '__queue__',
+        task: claimed,
+        timestamp: now,
+      });
+      return claimed;
+    });
+  }
+
+  updateQueuedTask(
+    taskId: string,
+    patch: {
+      title?: string;
+      prompt?: string;
+      priority?: ManagedTaskPriority;
+      status?: ManagedQueuedTaskStatus;
+      scheduledFor?: number | null;
+      sessionId?: string | null;
+      error?: string | null;
+      startedAt?: number | null;
+      completedAt?: number | null;
+    },
+  ): ManagedQueuedTask | null {
+    const existing = this.getQueuedTask(taskId);
+    if (!existing) return null;
+    const now = Date.now();
+    const nextPrompt =
+      patch.prompt !== undefined ? this.scrubString(patch.prompt).trim() : existing.prompt;
+    if (!nextPrompt) {
+      const err = new Error('Task prompt must not be empty.') as Error & { statusCode?: number };
+      err.statusCode = 400;
+      throw err;
+    }
+    const nextTitle =
+      patch.title !== undefined
+        ? this.scrubString(deriveTaskTitle(patch.title, nextPrompt))
+        : existing.title;
+    const nextPriority =
+      patch.priority !== undefined ? normalizeTaskPriority(patch.priority) : existing.priority;
+    const nextStatus = patch.status ?? existing.status;
+    const nextScheduledFor =
+      patch.scheduledFor !== undefined ? patch.scheduledFor : existing.scheduledFor;
+    const nextSessionId = patch.sessionId !== undefined ? patch.sessionId : existing.sessionId;
+    const nextError =
+      patch.error !== undefined
+        ? patch.error === null
+          ? null
+          : this.scrubString(patch.error)
+        : existing.error;
+    const nextStartedAt = patch.startedAt !== undefined ? patch.startedAt : existing.startedAt;
+    const nextCompletedAt =
+      patch.completedAt !== undefined
+        ? patch.completedAt
+        : nextStatus === 'completed' || nextStatus === 'failed' || nextStatus === 'cancelled'
+          ? (existing.completedAt ?? now)
+          : existing.completedAt;
+
+    this.db
+      .prepare(
+        `UPDATE managed_task_queue
+         SET title = ?, prompt = ?, priority = ?, status = ?, scheduled_for = ?,
+             session_id = ?, error = ?, started_at = ?, completed_at = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        nextTitle,
+        nextPrompt,
+        nextPriority,
+        nextStatus,
+        nextScheduledFor,
+        nextSessionId,
+        nextError,
+        nextStartedAt,
+        nextCompletedAt,
+        now,
+        taskId,
+      );
+
+    const updated = this.getQueuedTask(taskId)!;
+    if (
+      updated.status === 'completed' ||
+      updated.status === 'failed' ||
+      updated.status === 'cancelled'
+    ) {
+      this.db
+        .prepare(
+          `DELETE FROM managed_task_queue
+           WHERE status IN ('completed', 'failed', 'cancelled')
+             AND id NOT IN (
+               SELECT id FROM managed_task_queue
+               WHERE status IN ('completed', 'failed', 'cancelled')
+               ORDER BY COALESCE(completed_at, updated_at) DESC
+               LIMIT 500
+             )`,
+        )
+        .run();
+    }
+    this.appendEvent({
+      type: 'queue.updated',
+      sessionId: updated.sessionId ?? '__queue__',
+      task: updated,
+      timestamp: now,
+    });
+    return updated;
+  }
+
+  deleteQueuedTask(taskId: string): boolean {
+    const existing = this.getQueuedTask(taskId);
+    if (!existing) return false;
+    const res = this.db.prepare(`DELETE FROM managed_task_queue WHERE id = ?`).run(taskId);
+    if (Number(res.changes) > 0) {
+      this.appendEvent({
+        type: 'queue.updated',
+        sessionId: existing.sessionId ?? '__queue__',
+        deletedTaskId: taskId,
+        timestamp: Date.now(),
+      });
+      return true;
+    }
+    return false;
+  }
+
+  hasPendingTaskForSchedule(scheduleId: string): boolean {
+    const row = this.db
+      .prepare(
+        `SELECT 1 AS hit
+         FROM managed_task_queue
+         WHERE schedule_id = ? AND status IN ('queued', 'running')
+         LIMIT 1`,
+      )
+      .get(scheduleId) as { hit?: number } | undefined;
+    return Boolean(row?.hit);
+  }
+
+  createSchedule(input: {
+    id?: string;
+    sessionId?: string | null;
+    title?: string;
+    prompt: string;
+    priority?: ManagedTaskPriority;
+    scheduleType: ManagedTaskScheduleType;
+    scheduledFor?: number | null;
+    cronExpression?: string | null;
+    timezone?: string;
+    misfirePolicy?: ManagedScheduleMisfirePolicy;
+    status?: 'active' | 'paused';
+    nextRunAt?: number | null;
+  }): ManagedTaskSchedule {
+    const prompt = this.scrubString(input.prompt).trim();
+    if (!prompt) {
+      const err = new Error('Schedule prompt must not be empty.') as Error & { statusCode?: number };
+      err.statusCode = 400;
+      throw err;
+    }
+    const now = Date.now();
+    const id = input.id ?? `sched_${randomUUID().replaceAll('-', '')}`;
+    const priority = normalizeTaskPriority(input.priority);
+    const title = this.scrubString(deriveTaskTitle(input.title, prompt));
+    const scheduleType: ManagedTaskScheduleType = input.scheduleType === 'cron' ? 'cron' : 'once';
+    const timezone = normalizeTimezone(input.timezone);
+    const misfirePolicy: ManagedScheduleMisfirePolicy =
+      input.misfirePolicy === 'skip' ? 'skip' : 'coalesce';
+    const status: ManagedTaskScheduleStatus = input.status === 'paused' ? 'paused' : 'active';
+    const sessionId =
+      typeof input.sessionId === 'string' && input.sessionId.trim()
+        ? input.sessionId.trim()
+        : null;
+
+    let scheduledFor: number | null = null;
+    let cronExpression: string | null = null;
+    let nextRunAt: number | null = null;
+
+    if (scheduleType === 'once') {
+      if (typeof input.scheduledFor !== 'number' || !Number.isFinite(input.scheduledFor)) {
+        const err = new Error('One-shot schedules require a valid scheduledFor timestamp.') as Error & {
+          statusCode?: number;
+        };
+        err.statusCode = 400;
+        throw err;
+      }
+      scheduledFor = Math.floor(input.scheduledFor);
+      nextRunAt = status === 'active' ? scheduledFor : null;
+    } else {
+      const expr = typeof input.cronExpression === 'string' ? input.cronExpression.trim() : '';
+      if (!expr) {
+        const err = new Error('Recurring schedules require a cronExpression.') as Error & {
+          statusCode?: number;
+        };
+        err.statusCode = 400;
+        throw err;
+      }
+      try {
+        // Always validate the cron expression even if an explicit nextRunAt is provided
+        const computedNext = computeNextCronRunAt(expr, timezone, now);
+        nextRunAt =
+          typeof input.nextRunAt === 'number' && Number.isFinite(input.nextRunAt)
+            ? Math.floor(input.nextRunAt)
+            : computedNext;
+      } catch (e) {
+        const err = new Error(e instanceof Error ? e.message : String(e)) as Error & {
+          statusCode?: number;
+        };
+        err.statusCode = 400;
+        throw err;
+      }
+      cronExpression = expr;
+    }
+
+    this.db
+      .prepare(
+        `INSERT INTO managed_task_schedules (
+           id, session_id, title, prompt, priority, schedule_type, scheduled_for,
+           cron_expression, timezone, misfire_policy, status, next_run_at,
+           last_run_at, last_queued_task_id, last_session_id, run_count, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 0, ?, ?)`,
+      )
+      .run(
+        id,
+        sessionId,
+        title,
+        prompt,
+        priority,
+        scheduleType,
+        scheduledFor,
+        cronExpression,
+        timezone,
+        misfirePolicy,
+        status,
+        nextRunAt,
+        now,
+        now,
+      );
+
+    const schedule = this.getSchedule(id)!;
+    this.appendEvent({
+      type: 'schedule.updated',
+      sessionId: schedule.sessionId ?? '__schedule__',
+      schedule,
+      timestamp: now,
+    });
+    return schedule;
+  }
+
+  getSchedule(scheduleId: string): ManagedTaskSchedule | null {
+    const row = this.db
+      .prepare(`SELECT * FROM managed_task_schedules WHERE id = ?`)
+      .get(scheduleId) as RawScheduleRow | undefined;
+    return row ? rowToSchedule(row) : null;
+  }
+
+  listSchedules(options?: { limit?: number }): ManagedTaskSchedule[] {
+    const limit = Math.max(1, Math.min(500, Math.floor(options?.limit ?? 200)));
+    const rows = this.db
+      .prepare(
+        `SELECT *
+         FROM managed_task_schedules
+         ORDER BY
+           CASE status
+             WHEN 'active' THEN 0
+             WHEN 'paused' THEN 1
+             ELSE 2
+           END ASC,
+           CASE WHEN next_run_at IS NULL THEN 1 ELSE 0 END ASC,
+           next_run_at ASC,
+           created_at DESC
+         LIMIT ?`,
+      )
+      .all(limit) as unknown as RawScheduleRow[];
+    return rows.map(rowToSchedule);
+  }
+
+  listDueSchedules(now: number = Date.now()): ManagedTaskSchedule[] {
+    const rows = this.db
+      .prepare(
+        `SELECT *
+         FROM managed_task_schedules
+         WHERE status = 'active'
+           AND next_run_at IS NOT NULL
+           AND next_run_at <= ?
+         ORDER BY next_run_at ASC, ${PRIORITY_ORDER_SQL} ASC`,
+      )
+      .all(now) as unknown as RawScheduleRow[];
+    return rows.map(rowToSchedule);
+  }
+
+  updateSchedule(
+    scheduleId: string,
+    patch: {
+      title?: string;
+      prompt?: string;
+      priority?: ManagedTaskPriority;
+      scheduleType?: ManagedTaskScheduleType;
+      scheduledFor?: number | null;
+      cronExpression?: string | null;
+      timezone?: string;
+      misfirePolicy?: ManagedScheduleMisfirePolicy;
+      status?: ManagedTaskScheduleStatus;
+      nextRunAt?: number | null;
+    },
+  ): ManagedTaskSchedule | null {
+    const existing = this.getSchedule(scheduleId);
+    if (!existing) return null;
+    const now = Date.now();
+
+    const nextPrompt =
+      patch.prompt !== undefined ? this.scrubString(patch.prompt).trim() : existing.prompt;
+    if (!nextPrompt) {
+      const err = new Error('Schedule prompt must not be empty.') as Error & { statusCode?: number };
+      err.statusCode = 400;
+      throw err;
+    }
+    const nextTitle =
+      patch.title !== undefined
+        ? this.scrubString(deriveTaskTitle(patch.title, nextPrompt))
+        : existing.title;
+    const nextPriority =
+      patch.priority !== undefined ? normalizeTaskPriority(patch.priority) : existing.priority;
+    const nextType = patch.scheduleType ?? existing.scheduleType;
+    let nextTimezone = existing.timezone;
+    if (patch.timezone !== undefined) {
+      try {
+        nextTimezone = normalizeTimezone(patch.timezone);
+      } catch (e) {
+        const err = new Error(e instanceof Error ? e.message : String(e)) as Error & {
+          statusCode?: number;
+        };
+        err.statusCode = 400;
+        throw err;
+      }
+    }
+    const nextMisfirePolicy: ManagedScheduleMisfirePolicy =
+      patch.misfirePolicy ?? existing.misfirePolicy;
+    const nextStatus: ManagedTaskScheduleStatus = patch.status ?? existing.status;
+
+    let nextScheduledFor =
+      patch.scheduledFor !== undefined ? patch.scheduledFor : existing.scheduledFor;
+    let nextCron =
+      patch.cronExpression !== undefined
+        ? patch.cronExpression?.trim() || null
+        : existing.cronExpression;
+    let nextRunAt = patch.nextRunAt !== undefined ? patch.nextRunAt : existing.nextRunAt;
+
+    const timingChanged =
+      patch.scheduleType !== undefined ||
+      patch.scheduledFor !== undefined ||
+      patch.cronExpression !== undefined ||
+      patch.timezone !== undefined ||
+      (patch.status === 'active' && existing.status !== 'active');
+
+    if (nextStatus === 'cancelled' || nextStatus === 'completed') {
+      nextRunAt = null;
+    } else if (timingChanged && patch.nextRunAt === undefined) {
+      if (nextType === 'once') {
+        if (typeof nextScheduledFor !== 'number' || !Number.isFinite(nextScheduledFor)) {
+          const err = new Error('One-shot schedules require a valid scheduledFor timestamp.') as Error & {
+            statusCode?: number;
+          };
+          err.statusCode = 400;
+          throw err;
+        }
+        nextScheduledFor = Math.floor(nextScheduledFor);
+        nextCron = null;
+        nextRunAt = nextScheduledFor;
+      } else {
+        if (!nextCron) {
+          const err = new Error('Recurring schedules require a cronExpression.') as Error & {
+            statusCode?: number;
+          };
+          err.statusCode = 400;
+          throw err;
+        }
+        try {
+          nextRunAt = computeNextCronRunAt(nextCron, nextTimezone, now);
+        } catch (e) {
+          const err = new Error(e instanceof Error ? e.message : String(e)) as Error & {
+            statusCode?: number;
+          };
+          err.statusCode = 400;
+          throw err;
+        }
+      }
+    }
+
+    this.db
+      .prepare(
+        `UPDATE managed_task_schedules
+         SET title = ?, prompt = ?, priority = ?, schedule_type = ?, scheduled_for = ?,
+             cron_expression = ?, timezone = ?, misfire_policy = ?, status = ?,
+             next_run_at = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        nextTitle,
+        nextPrompt,
+        nextPriority,
+        nextType,
+        nextScheduledFor,
+        nextCron,
+        nextTimezone,
+        nextMisfirePolicy,
+        nextStatus,
+        nextRunAt,
+        now,
+        scheduleId,
+      );
+
+    const updated = this.getSchedule(scheduleId)!;
+    this.appendEvent({
+      type: 'schedule.updated',
+      sessionId: updated.sessionId ?? '__schedule__',
+      schedule: updated,
+      timestamp: now,
+    });
+    return updated;
+  }
+
+  markScheduleDispatched(
+    scheduleId: string,
+    info: {
+      dispatchedAt: number;
+      nextRunAt: number | null;
+      status: ManagedTaskScheduleStatus;
+      queuedTaskId?: string | null;
+      sessionId?: string | null;
+      incrementRunCount?: boolean;
+    },
+  ): ManagedTaskSchedule | null {
+    const existing = this.getSchedule(scheduleId);
+    if (!existing) return null;
+    const now = info.dispatchedAt;
+    const nextRunCount =
+      info.incrementRunCount === false ? existing.runCount : existing.runCount + 1;
+    this.db
+      .prepare(
+        `UPDATE managed_task_schedules
+         SET status = ?,
+             next_run_at = ?,
+             last_run_at = ?,
+             last_queued_task_id = COALESCE(?, last_queued_task_id),
+             last_session_id = COALESCE(?, last_session_id),
+             run_count = ?,
+             updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        info.status,
+        info.nextRunAt,
+        info.incrementRunCount === false ? existing.lastRunAt : now,
+        info.queuedTaskId ?? null,
+        info.sessionId ?? null,
+        nextRunCount,
+        now,
+        scheduleId,
+      );
+
+    const updated = this.getSchedule(scheduleId)!;
+    this.appendEvent({
+      type: 'schedule.updated',
+      sessionId: updated.sessionId ?? '__schedule__',
+      schedule: updated,
+      timestamp: now,
+    });
+    return updated;
+  }
+
+  deleteSchedule(scheduleId: string): boolean {
+    const existing = this.getSchedule(scheduleId);
+    if (!existing) return false;
+    const res = this.db.prepare(`DELETE FROM managed_task_schedules WHERE id = ?`).run(scheduleId);
+    if (Number(res.changes) > 0) {
+      this.appendEvent({
+        type: 'schedule.updated',
+        sessionId: existing.sessionId ?? '__schedule__',
+        deletedScheduleId: scheduleId,
+        timestamp: Date.now(),
+      });
+      return true;
+    }
+    return false;
   }
 
   getStatusResponse(recentLimit = 20): ManagedAgentStatusResponse {
