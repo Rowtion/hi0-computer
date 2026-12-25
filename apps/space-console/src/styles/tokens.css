@@ -33,13 +33,13 @@
   --z-island-open: 4380;
   --z-overlay-settings: 4450;
   --z-overlay-launcher: 4500;
-  --z-overlay-handoff: 4550;
   --z-overlay-voice-pill: 4560;
   --z-dialog: 5000;
-  --z-overlay-error-recovery: 5200;
   --z-toast: 5500;
   --z-overlay-onboarding: 6000;
+  --z-overlay-error-recovery: 6050;
   --z-overlay-popover-portal: 6100;
+  --z-overlay-handoff: 6150;
   --z-win-caption-controls: 6200;
 }
 

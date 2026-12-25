@@ -1556,10 +1556,11 @@ test('Desktop toasts mount in a dedicated top-level layer above overlays and .hi
   assert.equal(zFsExit, 4270);
   assert.equal(zVoicePill, 4560);
   assert.equal(zDialog, 5000);
-  assert.equal(zErrorRecovery, 5200);
   assert.equal(zToast, 5500);
   assert.equal(zOnboarding, 6000);
+  assert.equal(zErrorRecovery, 6050);
   assert.equal(zPopoverPortal, 6100);
+  assert.equal(zHandoff, 6150);
   assert.equal(zWinCaptionControls, 6200);
   assert.ok(
     zFsExit < zActivity &&
@@ -1569,15 +1570,15 @@ test('Desktop toasts mount in a dedicated top-level layer above overlays and .hi
       zIsland < zIslandOpen &&
       zIslandOpen < zSettings &&
       zSettings < zLauncher &&
-      zLauncher < zHandoff &&
-      zHandoff < zVoicePill &&
+      zLauncher < zVoicePill &&
       zVoicePill < zDialog &&
-      zDialog < zErrorRecovery &&
-      zErrorRecovery < zToast &&
+      zDialog < zToast &&
       zToast < zOnboarding &&
-      zOnboarding < zPopoverPortal &&
-      zPopoverPortal < zWinCaptionControls,
-    'z-index token scale must strictly order fullscreen-exit < fullscreen overlays < island < open island < settings < launcher < handoff < voice pill < dialog < error recovery < toast < onboarding < portal popovers < Windows caption controls',
+      zOnboarding < zErrorRecovery &&
+      zErrorRecovery < zPopoverPortal &&
+      zPopoverPortal < zHandoff &&
+      zHandoff < zWinCaptionControls,
+    'z-index token scale must strictly order fullscreen-exit < fullscreen overlays < island < open island < settings < launcher < voice pill < dialog < toast < onboarding < error recovery < portal popovers < security handoff < Windows caption controls',
   );
 
   // 2. DesktopToastLayer renders independently, and AgentActivityDrawer no longer renders .hi0-di-toast-tray
@@ -1674,7 +1675,7 @@ test('Desktop toasts mount in a dedicated top-level layer above overlays and .hi
   const handoffCss = readFileSync(resolve(consoleRoot, 'src/security/handoff.css'), 'utf8');
   assert.match(
     handoffCss,
-    /\.hi0-handoff-cluster\s*\{[^}]*z-index:\s*var\(--z-overlay-handoff,\s*4550\);/s,
+    /\.hi0-handoff-cluster\s*\{[^}]*z-index:\s*var\(--z-overlay-handoff,\s*6150\);/s,
   );
   const agentModelsCss = readFileSync(resolve(consoleRoot, 'src/settings/agent-models.css'), 'utf8');
   assert.match(
@@ -1685,7 +1686,7 @@ test('Desktop toasts mount in a dedicated top-level layer above overlays and .hi
     resolve(consoleRoot, 'src/components/SurfaceErrorBoundary.tsx'),
     'utf8',
   );
-  assert.match(errorBoundaryTsx, /zIndex:\s*'var\(--z-overlay-error-recovery,\s*5200\)'/);
+  assert.match(errorBoundaryTsx, /zIndex:\s*'var\(--z-overlay-error-recovery,\s*6050\)'/);
   assert.match(
     diCss,
     /\.hi0-di-toast-tray\s*\{[^}]*position:\s*fixed;[^}]*z-index:\s*var\(--z-toast,\s*5500\);[^}]*pointer-events:\s*none;/s,
@@ -2244,7 +2245,7 @@ test('Centralized z-index tokens keep Dynamic Island above fullscreen overlays a
   const zHandoff = readToken('--z-overlay-handoff');
   assert.match(
     handoffCss,
-    /z-index\s*:\s*var\(--z-overlay-handoff,\s*4550\)\s*;/,
+    /z-index\s*:\s*var\(--z-overlay-handoff,\s*6150\)\s*;/,
     'handoff.css must reference --z-overlay-handoff token',
   );
 
