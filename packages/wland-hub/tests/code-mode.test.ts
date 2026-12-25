@@ -1783,13 +1783,13 @@ hi0.result({"results": results, "elapsedMs": elapsed_ms})
   }
 });
 
-test('convertMcpToolResponseToFxResult enforces 48 KiB ceiling with valid JSON spill descriptor, preserves images/isError, and prunes old spill files', () => {
+test('convertMcpToolResponseToFxResult enforces 48 KiB ceiling with valid JSON spill descriptor, preserves images/isError, and prunes old spill files', async () => {
   const wsDir = mkdtempSync(join(tmpdir(), 'hi0-fx-spill-'));
   try {
     const bigRows = Array.from({ length: 600 }, (_, i) => ({ idx: i, body: 'z'.repeat(220) }));
 
     // 1. Oversized plain text ToolResponse spills to workspace and stays <= 48 KiB valid JSON
-    const plainRes = convertMcpToolResponseToFxResult(
+    const plainRes = await convertMcpToolResponseToFxResult(
       'hi0_execute',
       {
         ok: true,
@@ -1815,7 +1815,7 @@ test('convertMcpToolResponseToFxResult enforces 48 KiB ceiling with valid JSON s
     // 2. Oversized multimodal image ToolResponse preserves image block while capping text <= 48 KiB
     const tinyPngBase64 =
       'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aK3cAAAAASUVORK5CYII=';
-    const imgRes = convertMcpToolResponseToFxResult(
+    const imgRes = (await convertMcpToolResponseToFxResult(
       'hi0_execute',
       {
         ok: true,
@@ -1829,7 +1829,7 @@ test('convertMcpToolResponseToFxResult enforces 48 KiB ceiling with valid JSON s
         disposition: { delivery: 'confirmed', retry: 'safe' },
       },
       { workspaceDir: wsDir, spillId: 'fx_img_1' },
-    ) as FxToolResult;
+    )) as FxToolResult;
     assert.equal(imgRes.type, 'libfx.tool-result');
     assert.equal(imgRes.images.length, 1);
     assert.equal((imgRes.images[0] as { data?: string }).data, tinyPngBase64);
@@ -1839,7 +1839,7 @@ test('convertMcpToolResponseToFxResult enforces 48 KiB ceiling with valid JSON s
 
     // 3. Rotation/pruning caps spill file count per space
     for (let i = 0; i < 6; i += 1) {
-      spillJsonPayloadToWorkspace(JSON.stringify({ run: i, pad: 'k'.repeat(1024) }), {
+      await spillJsonPayloadToWorkspace(JSON.stringify({ run: i, pad: 'k'.repeat(1024) }), {
         workspaceDir: wsDir,
         runId: `rot_${i}`,
         maxFiles: 3,

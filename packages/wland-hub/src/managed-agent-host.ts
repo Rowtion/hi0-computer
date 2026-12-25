@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import * as fsPromises from 'node:fs/promises';
 import { extname, join, posix } from 'node:path';
 import {
   classifyRunningInputIntent,
@@ -695,11 +696,11 @@ export interface ConvertMcpToolResponseOptions {
  * Enforces the 48 KiB (`TOOL_RESULT_INLINE_MAX_BYTES`) inline text ceiling by spilling oversized
  * payloads to `/workspace/.hi0/tool-results/<id>.json` and returning a valid JSON descriptor.
  */
-export function convertMcpToolResponseToFxResult(
+export async function convertMcpToolResponseToFxResult(
   toolName: string,
   rawResult: ToolResponse<unknown>,
   options?: ConvertMcpToolResponseOptions,
-): string | FxToolResult {
+): Promise<string | FxToolResult> {
   const formatted = formatToolCallJsonRpcResult(toolName, rawResult);
   const textParts: string[] = [];
   const images: SandboxImageAttachment[] = [];
@@ -732,7 +733,7 @@ export function convertMcpToolResponseToFxResult(
   if (Buffer.byteLength(text, 'utf8') > TOOL_RESULT_INLINE_MAX_BYTES) {
     const spillId =
       options?.spillId || `${toolName}_${Date.now().toString(36)}_${randomBytes(4).toString('hex')}`;
-    const descriptor = spillJsonPayloadToWorkspace(text, {
+    const descriptor = await spillJsonPayloadToWorkspace(text, {
       workspaceDir: options?.workspaceDir,
       runId: spillId,
     });
@@ -2551,7 +2552,7 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
             signal: context.signal,
           });
           const wsRoot = deps.getCurrentSpaceState().spaceDir || deps.workspaceDir;
-          const converted = convertMcpToolResponseToFxResult(name, rawRes, {
+          const converted = await convertMcpToolResponseToFxResult(name, rawRes, {
             workspaceDir: wsRoot,
             spillId: `${name}_${context.executionId || randomUUID()}`,
           });
@@ -2647,7 +2648,18 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
           try {
             const rel = item.path.replace(/^\/workspace\/?/, '').replace(/^\/+/, '');
             const abs = resolveSafeSpacePath(wsRoot, rel, extraRoots);
-            if (!existsSync(abs) || statSync(abs).isDirectory()) {
+            let itemStat: Awaited<ReturnType<typeof fsPromises.stat>> | null = null;
+            try {
+              itemStat = await fsPromises.stat(abs);
+            } catch (err) {
+              const code = (err as NodeJS.ErrnoException)?.code;
+              if (code === 'ENOENT' || code === 'ENOTDIR') {
+                itemStat = null;
+              } else {
+                throw err;
+              }
+            }
+            if (!itemStat || itemStat.isDirectory()) {
               return {
                 type: 'libfx.tool-result',
                 text: `[NOT_FOUND] Deliverable file does not exist or is a directory: ${item.path}`,
