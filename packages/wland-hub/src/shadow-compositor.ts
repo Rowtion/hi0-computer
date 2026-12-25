@@ -762,6 +762,7 @@ export class ShadowCompositor {
       const data = await encodeJPEGAsync(
         { width: prep.cw, height: prep.ch, data: pixelCopy },
         prep.clampedQ,
+        { transferBuffer: true },
       );
       return this.storeActiveWindowJpegCache(prep.cacheKey, prep.seqAtCapture, {
         data,

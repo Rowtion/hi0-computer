@@ -186,17 +186,30 @@ const RGB_YUV = new Int32Array(2048);
   for (let i = 0; i < 256; i += 1) {
     RGB_YUV[i] = 19595 * i;
     RGB_YUV[i + 256] = 38470 * i;
-    RGB_YUV[i + 512] = 7471 * i + 0x8000;
+    RGB_YUV[i + 512] = 7471 * i + 0x8000 - 0x800000;
     RGB_YUV[i + 768] = -11059 * i;
     RGB_YUV[i + 1024] = -21709 * i;
-    RGB_YUV[i + 1280] = 32768 * i + 0x807fff;
+    RGB_YUV[i + 1280] = 32768 * i + 0x7fff;
     RGB_YUV[i + 1536] = -27439 * i;
     RGB_YUV[i + 1792] = -5329 * i;
   }
 }
 
-function buildQuantTables(quality: number) {
-  const q = Math.max(1, Math.min(100, Math.round(quality)));
+export interface QuantTables {
+  yTable: Uint8Array;
+  uvTable: Uint8Array;
+  fdtblY: Float64Array;
+  fdtblUV: Float64Array;
+}
+
+const quantTablesCache = new Map<number, QuantTables>();
+
+export function buildQuantTables(quality: number): QuantTables {
+  const q = Number.isFinite(quality) ? Math.max(1, Math.min(100, Math.round(quality))) : 82;
+  const cached = quantTablesCache.get(q);
+  if (cached) {
+    return cached;
+  }
   const sf = q < 50 ? Math.floor(5000 / q) : 200 - q * 2;
   const yTable = new Uint8Array(64);
   const uvTable = new Uint8Array(64);
@@ -216,7 +229,9 @@ function buildQuantTables(quality: number) {
       k += 1;
     }
   }
-  return { yTable, uvTable, fdtblY, fdtblUV };
+  const tables: QuantTables = { yTable, uvTable, fdtblY, fdtblUV };
+  quantTablesCache.set(q, tables);
+  return tables;
 }
 
 function fdctQuant(data: Float64Array, fdtbl: Float64Array, out: Int32Array): void {
@@ -304,12 +319,12 @@ function fdctQuant(data: Float64Array, fdtbl: Float64Array, out: Int32Array): vo
 
   for (let i = 0; i < 64; i += 1) {
     const f = data[i] * fdtbl[i];
-    out[ZIGZAG[i]] = f > 0 ? Math.floor(f + 0.5) : Math.ceil(f - 0.5);
+    out[ZIGZAG[i]] = f > 0 ? (f + 0.5) | 0 : (f - 0.5) | 0;
   }
 }
 
 /**
- * Encode an 8-bit RGBA image buffer into a standard Baseline JPEG (YCbCr 4:4:4).
+ * Encode an 8-bit RGBA image buffer into a standard Baseline JPEG (YCbCr 4:2:0).
  */
 export function encodeJPEG(image: RgbaBufferImage, quality = 82): Buffer {
   const { width, height, data } = image;
@@ -334,25 +349,17 @@ export function encodeJPEG(image: RgbaBufferImage, quality = 82): Buffer {
     buf[pos++] = w & 0xff;
   };
 
-  let bytenew = 0;
-  let bytepos = 7;
+  let bitBuf = 0;
+  let bitCount = 0;
   const writeBits = (val: number, len: number) => {
-    let posval = len - 1;
-    while (posval >= 0) {
-      if (val & (1 << posval)) {
-        bytenew |= 1 << bytepos;
-      }
-      posval -= 1;
-      bytepos -= 1;
-      if (bytepos < 0) {
-        if (bytenew === 0xff) {
-          writeByte(0xff);
-          writeByte(0x00);
-        } else {
-          writeByte(bytenew);
-        }
-        bytepos = 7;
-        bytenew = 0;
+    bitBuf = (bitBuf << len) | val;
+    bitCount += len;
+    while (bitCount >= 8) {
+      bitCount -= 8;
+      const b = (bitBuf >>> bitCount) & 0xff;
+      buf[pos++] = b;
+      if (b === 0xff) {
+        buf[pos++] = 0x00;
       }
     }
   };
@@ -373,14 +380,14 @@ export function encodeJPEG(image: RgbaBufferImage, quality = 82): Buffer {
   writeByte(1);
   for (let i = 0; i < 64; i += 1) writeByte(uvTable[i]);
 
-  // SOF0 (Baseline DCT, 4:4:4)
+  // SOF0 (Baseline DCT, 4:2:0)
   writeWord(0xffc0);
   writeWord(17);
   writeByte(8);
   writeWord(height);
   writeWord(width);
   writeByte(3);
-  writeByte(1); writeByte(0x11); writeByte(0);
+  writeByte(1); writeByte(0x22); writeByte(0);
   writeByte(2); writeByte(0x11); writeByte(1);
   writeByte(3); writeByte(0x11); writeByte(1);
 
@@ -406,7 +413,10 @@ export function encodeJPEG(image: RgbaBufferImage, quality = 82): Buffer {
   writeByte(3); writeByte(0x11);
   writeByte(0); writeByte(0x3f); writeByte(0);
 
-  const ydu = new Float64Array(64);
+  const ydu0 = new Float64Array(64);
+  const ydu1 = new Float64Array(64);
+  const ydu2 = new Float64Array(64);
+  const ydu3 = new Float64Array(64);
   const udu = new Float64Array(64);
   const vdu = new Float64Array(64);
   const du = new Int32Array(64);
@@ -418,6 +428,10 @@ export function encodeJPEG(image: RgbaBufferImage, quality = 82): Buffer {
     htdc: { code: Uint16Array; len: Uint8Array },
     htac: { code: Uint16Array; len: Uint8Array },
   ): number => {
+    // Worst-case 8x8 block (1 DC + 63 AC symbols) with 0xff byte stuffing is <= 418 bytes.
+    if (pos + 512 > buf.length) {
+      ensureCap(512);
+    }
     fdctQuant(cdu, fdtbl, du);
     const diff = du[0] - dc;
     const nextDc = du[0];
@@ -462,44 +476,220 @@ export function encodeJPEG(image: RgbaBufferImage, quality = 82): Buffer {
     return nextDc;
   };
 
+  const processUniformDU = (
+    val: number,
+    fdtbl0: number,
+    dc: number,
+    htdc: { code: Uint16Array; len: Uint8Array },
+    htac: { code: Uint16Array; len: Uint8Array },
+  ): number => {
+    if (pos + 16 > buf.length) {
+      ensureCap(16);
+    }
+    const f = val * 64 * fdtbl0;
+    const nextDc = f > 0 ? (f + 0.5) | 0 : (f - 0.5) | 0;
+    const diff = nextDc - dc;
+    if (diff === 0) {
+      writeBits(htdc.code[0], htdc.len[0]);
+    } else {
+      const idx = 32767 + diff;
+      const cat = CATEGORY[idx];
+      writeBits(htdc.code[cat], htdc.len[cat]);
+      writeBits(BITCODE[idx], cat);
+    }
+    writeBits(htac.code[0x00], htac.len[0x00]);
+    return nextDc;
+  };
+
   let dcy = 0;
   let dcu = 0;
   let dcv = 0;
   const maxX = width - 1;
   const maxY = height - 1;
+  const rowStride = width << 2;
 
-  for (let y = 0; y < height; y += 8) {
-    for (let x = 0; x < width; x += 8) {
-      let p = 0;
-      for (let row = 0; row < 8; row += 1) {
-        const sy = y + row > maxY ? maxY : y + row;
-        const rowOff = sy * width;
-        for (let col = 0; col < 8; col += 1) {
-          const sx = x + col > maxX ? maxX : x + col;
-          const idx = (rowOff + sx) << 2;
-          const r = data[idx];
-          const g = data[idx + 1];
-          const b = data[idx + 2];
-          ydu[p] = ((RGB_YUV[r] + RGB_YUV[g + 256] + RGB_YUV[b + 512]) >> 16) - 128;
-          udu[p] = ((RGB_YUV[r + 768] + RGB_YUV[g + 1024] + RGB_YUV[b + 1280]) >> 16) - 128;
-          vdu[p] = ((RGB_YUV[r + 1280] + RGB_YUV[g + 1536] + RGB_YUV[b + 1792]) >> 16) - 128;
-          p += 1;
+  for (let y = 0; y < height; y += 16) {
+    const fullY = y + 16 <= height;
+    for (let x = 0; x < width; x += 16) {
+      if (fullY && x + 16 <= width) {
+        // Fast path for solid-color 16x16 MCUs (common on desktop UI backgrounds/windows):
+        // produces bit-exact identical output while skipping 255 RGB->YUV ops and 6 2D DCTs.
+        const baseOff = (y * width + x) << 2;
+        const sr = data[baseOff];
+        const sg = data[baseOff + 1];
+        const sb = data[baseOff + 2];
+        let isSolid = true;
+        for (let row = 0; row < 16; row += 1) {
+          const rOff = baseOff + row * rowStride;
+          for (let col = 0; col < 64; col += 4) {
+            if (
+              data[rOff + col] !== sr ||
+              data[rOff + col + 1] !== sg ||
+              data[rOff + col + 2] !== sb
+            ) {
+              isSolid = false;
+              break;
+            }
+          }
+          if (!isSolid) break;
+        }
+        if (isSolid) {
+          const yVal = (RGB_YUV[sr] + RGB_YUV[sg + 256] + RGB_YUV[sb + 512]) >> 16;
+          const uVal = (RGB_YUV[sr + 768] + RGB_YUV[sg + 1024] + RGB_YUV[sb + 1280]) >> 16;
+          const vVal = (RGB_YUV[sr + 1280] + RGB_YUV[sg + 1536] + RGB_YUV[sb + 1792]) >> 16;
+          dcy = processUniformDU(yVal, fdtblY[0], dcy, YDC_HT, YAC_HT);
+          dcy = processUniformDU(yVal, fdtblY[0], dcy, YDC_HT, YAC_HT);
+          dcy = processUniformDU(yVal, fdtblY[0], dcy, YDC_HT, YAC_HT);
+          dcy = processUniformDU(yVal, fdtblY[0], dcy, YDC_HT, YAC_HT);
+          dcu = processUniformDU(uVal, fdtblUV[0], dcu, UVDC_HT, UVAC_HT);
+          dcv = processUniformDU(vVal, fdtblUV[0], dcv, UVDC_HT, UVAC_HT);
+          continue;
+        }
+
+        // Fast path for interior 16x16 MCUs without bounds clamping
+        for (let qRow = 0; qRow < 2; qRow += 1) {
+          const yLeft = qRow === 0 ? ydu0 : ydu2;
+          const yRight = qRow === 0 ? ydu1 : ydu3;
+          const baseY = y + (qRow << 3);
+          const uvRowOff = qRow << 5;
+          for (let halfRow = 0; halfRow < 4; halfRow += 1) {
+            const r0Off = ((baseY + (halfRow << 1)) * width + x) << 2;
+            const r1Off = r0Off + rowStride;
+            const yOff0 = halfRow << 4;
+            const yOff1 = yOff0 + 8;
+            const uvBase = uvRowOff + (halfRow << 3);
+
+            for (let bx = 0; bx < 4; bx += 1) {
+              const c0 = r0Off + (bx << 3);
+              const c1 = r1Off + (bx << 3);
+              const r00 = data[c0];
+              const g00 = data[c0 + 1];
+              const b00 = data[c0 + 2];
+              const r01 = data[c0 + 4];
+              const g01 = data[c0 + 5];
+              const b01 = data[c0 + 6];
+              const r10 = data[c1];
+              const g10 = data[c1 + 1];
+              const b10 = data[c1 + 2];
+              const r11 = data[c1 + 4];
+              const g11 = data[c1 + 5];
+              const b11 = data[c1 + 6];
+
+              const lx = bx << 1;
+              yLeft[yOff0 + lx] = (RGB_YUV[r00] + RGB_YUV[g00 + 256] + RGB_YUV[b00 + 512]) >> 16;
+              yLeft[yOff0 + lx + 1] = (RGB_YUV[r01] + RGB_YUV[g01 + 256] + RGB_YUV[b01 + 512]) >> 16;
+              yLeft[yOff1 + lx] = (RGB_YUV[r10] + RGB_YUV[g10 + 256] + RGB_YUV[b10 + 512]) >> 16;
+              yLeft[yOff1 + lx + 1] = (RGB_YUV[r11] + RGB_YUV[g11 + 256] + RGB_YUV[b11 + 512]) >> 16;
+
+              const rAvg = (r00 + r01 + r10 + r11 + 2) >> 2;
+              const gAvg = (g00 + g01 + g10 + g11 + 2) >> 2;
+              const bAvg = (b00 + b01 + b10 + b11 + 2) >> 2;
+              udu[uvBase + bx] = (RGB_YUV[rAvg + 768] + RGB_YUV[gAvg + 1024] + RGB_YUV[bAvg + 1280]) >> 16;
+              vdu[uvBase + bx] = (RGB_YUV[rAvg + 1280] + RGB_YUV[gAvg + 1536] + RGB_YUV[bAvg + 1792]) >> 16;
+            }
+
+            for (let bx = 0; bx < 4; bx += 1) {
+              const c0 = r0Off + 32 + (bx << 3);
+              const c1 = r1Off + 32 + (bx << 3);
+              const r00 = data[c0];
+              const g00 = data[c0 + 1];
+              const b00 = data[c0 + 2];
+              const r01 = data[c0 + 4];
+              const g01 = data[c0 + 5];
+              const b01 = data[c0 + 6];
+              const r10 = data[c1];
+              const g10 = data[c1 + 1];
+              const b10 = data[c1 + 2];
+              const r11 = data[c1 + 4];
+              const g11 = data[c1 + 5];
+              const b11 = data[c1 + 6];
+
+              const lx = bx << 1;
+              yRight[yOff0 + lx] = (RGB_YUV[r00] + RGB_YUV[g00 + 256] + RGB_YUV[b00 + 512]) >> 16;
+              yRight[yOff0 + lx + 1] = (RGB_YUV[r01] + RGB_YUV[g01 + 256] + RGB_YUV[b01 + 512]) >> 16;
+              yRight[yOff1 + lx] = (RGB_YUV[r10] + RGB_YUV[g10 + 256] + RGB_YUV[b10 + 512]) >> 16;
+              yRight[yOff1 + lx + 1] = (RGB_YUV[r11] + RGB_YUV[g11 + 256] + RGB_YUV[b11 + 512]) >> 16;
+
+              const rAvg = (r00 + r01 + r10 + r11 + 2) >> 2;
+              const gAvg = (g00 + g01 + g10 + g11 + 2) >> 2;
+              const bAvg = (b00 + b01 + b10 + b11 + 2) >> 2;
+              udu[uvBase + 4 + bx] = (RGB_YUV[rAvg + 768] + RGB_YUV[gAvg + 1024] + RGB_YUV[bAvg + 1280]) >> 16;
+              vdu[uvBase + 4 + bx] = (RGB_YUV[rAvg + 1280] + RGB_YUV[gAvg + 1536] + RGB_YUV[bAvg + 1792]) >> 16;
+            }
+          }
+        }
+      } else {
+        // Edge-clamped path for partial MCUs (non-multiples of 16)
+        for (let by = 0; by < 8; by += 1) {
+          const sy0Raw = y + (by << 1);
+          const sy0 = sy0Raw > maxY ? maxY : sy0Raw;
+          const sy1 = sy0Raw + 1 > maxY ? maxY : sy0Raw + 1;
+          const row0 = sy0 * width;
+          const row1 = sy1 * width;
+          const isBottom = by >= 4;
+          const yOff0 = (isBottom ? by - 4 : by) << 4;
+          const yOff1 = yOff0 + 8;
+          const uvBase = by << 3;
+
+          for (let bx = 0; bx < 8; bx += 1) {
+            const sx0Raw = x + (bx << 1);
+            const sx0 = sx0Raw > maxX ? maxX : sx0Raw;
+            const sx1 = sx0Raw + 1 > maxX ? maxX : sx0Raw + 1;
+            const i00 = (row0 + sx0) << 2;
+            const i01 = (row0 + sx1) << 2;
+            const i10 = (row1 + sx0) << 2;
+            const i11 = (row1 + sx1) << 2;
+
+            const r00 = data[i00];
+            const g00 = data[i00 + 1];
+            const b00 = data[i00 + 2];
+            const r01 = data[i01];
+            const g01 = data[i01 + 1];
+            const b01 = data[i01 + 2];
+            const r10 = data[i10];
+            const g10 = data[i10 + 1];
+            const b10 = data[i10 + 2];
+            const r11 = data[i11];
+            const g11 = data[i11 + 1];
+            const b11 = data[i11 + 2];
+
+            const isRight = bx >= 4;
+            const yTarget = isBottom ? (isRight ? ydu3 : ydu2) : isRight ? ydu1 : ydu0;
+            const lx = (isRight ? bx - 4 : bx) << 1;
+            yTarget[yOff0 + lx] = (RGB_YUV[r00] + RGB_YUV[g00 + 256] + RGB_YUV[b00 + 512]) >> 16;
+            yTarget[yOff0 + lx + 1] = (RGB_YUV[r01] + RGB_YUV[g01 + 256] + RGB_YUV[b01 + 512]) >> 16;
+            yTarget[yOff1 + lx] = (RGB_YUV[r10] + RGB_YUV[g10 + 256] + RGB_YUV[b10 + 512]) >> 16;
+            yTarget[yOff1 + lx + 1] = (RGB_YUV[r11] + RGB_YUV[g11 + 256] + RGB_YUV[b11 + 512]) >> 16;
+
+            const rAvg = (r00 + r01 + r10 + r11 + 2) >> 2;
+            const gAvg = (g00 + g01 + g10 + g11 + 2) >> 2;
+            const bAvg = (b00 + b01 + b10 + b11 + 2) >> 2;
+            udu[uvBase + bx] = (RGB_YUV[rAvg + 768] + RGB_YUV[gAvg + 1024] + RGB_YUV[bAvg + 1280]) >> 16;
+            vdu[uvBase + bx] = (RGB_YUV[rAvg + 1280] + RGB_YUV[gAvg + 1536] + RGB_YUV[bAvg + 1792]) >> 16;
+          }
         }
       }
-      dcy = processDU(ydu, fdtblY, dcy, YDC_HT, YAC_HT);
+
+      dcy = processDU(ydu0, fdtblY, dcy, YDC_HT, YAC_HT);
+      dcy = processDU(ydu1, fdtblY, dcy, YDC_HT, YAC_HT);
+      dcy = processDU(ydu2, fdtblY, dcy, YDC_HT, YAC_HT);
+      dcy = processDU(ydu3, fdtblY, dcy, YDC_HT, YAC_HT);
       dcu = processDU(udu, fdtblUV, dcu, UVDC_HT, UVAC_HT);
       dcv = processDU(vdu, fdtblUV, dcv, UVDC_HT, UVAC_HT);
     }
   }
 
   // Pad remaining bits to byte boundary with 1s
-  if (bytepos < 7) {
-    writeBits((1 << (bytepos + 1)) - 1, bytepos + 1);
+  if (bitCount > 0) {
+    ensureCap(2);
+    const padBits = 8 - bitCount;
+    writeBits((1 << padBits) - 1, padBits);
   }
 
   // EOI
   writeWord(0xffd9);
-  return Buffer.from(buf.subarray(0, pos));
+  const exact = buf.slice(0, pos);
+  return Buffer.from(exact.buffer, 0, pos);
 }
 
 interface JpegWorkerReply {
@@ -519,19 +709,38 @@ export function shutdownJpegWorker(): void {
   jpegWorkerPool.shutdown();
 }
 
+export interface EncodeJpegAsyncOptions {
+  /**
+   * When true, transfers `image.data.buffer` directly to the worker thread without copying
+   * whenever `image.data` spans the entire underlying `ArrayBuffer`. This detaches
+   * `image.data.buffer` on the caller side.
+   */
+  transferBuffer?: boolean;
+}
+
 /**
  * Off-main-thread JPEG encoding via a lazily-spawned Node `worker_threads` worker so
- * 30-80ms RGBA->JPEG compression never stalls the 120 FPS Wayland DisplayMux event loop.
+ * RGBA->JPEG compression never stalls the 120 FPS Wayland DisplayMux event loop.
  * Transparently falls back to synchronous `encodeJPEG` if the compiled worker script is unavailable.
  */
-export async function encodeJPEGAsync(image: RgbaBufferImage, quality = 82): Promise<Buffer> {
+export async function encodeJPEGAsync(
+  image: RgbaBufferImage,
+  quality = 82,
+  options?: EncodeJpegAsyncOptions,
+): Promise<Buffer> {
   // Very small crops (< 64x64) finish in < 1ms synchronously; skip thread hop overhead.
   if (image.width * image.height < 4096) {
     return encodeJPEG(image, quality);
   }
+  const canTransferDirect =
+    options?.transferBuffer === true &&
+    image.data.byteOffset === 0 &&
+    image.data.byteLength === image.data.buffer.byteLength;
   try {
     return await jpegWorkerPool.run((id) => {
-      const buffer = copyToTransferableBuffer(image.data);
+      const buffer = canTransferDirect
+        ? image.data.buffer
+        : copyToTransferableBuffer(image.data);
       return {
         message: {
           id,
@@ -543,7 +752,10 @@ export async function encodeJPEGAsync(image: RgbaBufferImage, quality = 82): Pro
         transferList: [buffer],
       };
     });
-  } catch {
+  } catch (err) {
+    if (image.data.byteLength < image.width * image.height * 4) {
+      throw err;
+    }
     return encodeJPEG(image, quality);
   }
 }
