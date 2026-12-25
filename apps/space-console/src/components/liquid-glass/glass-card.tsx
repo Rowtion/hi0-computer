@@ -69,6 +69,9 @@ const SHADOW = '0 16.5px 36px rgba(0, 0, 0, 0.08), 0 26.4px 55.9px rgba(0, 0, 0,
 const TINT = 0.85
 /** Dark glass: its own tint colour and cover, a white line just inside the rim and a faint black outline on the very edge. */
 const DARK = { tintColor: '#282828', tint: 0.62, borderColor: '#ffffff', borderAlpha: 0.45, outlineColor: '#000000', outlineAlpha: 0.17 }
+/** Minimum contrast-safe tint floors so body text on GlassCard stays >= 4.5:1 over worst-case wallpapers. */
+const MIN_LIGHT_TINT = 0.72
+const MIN_DARK_TINT = DARK.tint
 const BLUR = 3
 
 // The look before the glass draws (first paint, and the permanent look without WebGL2):
@@ -84,9 +87,11 @@ export function GlassCard({ children, material = 'clear', tint, blur = BLUR, liv
   // Rounded unless you bring your own corners: any `rounded-*` class replaces the default
   // (the stylesheet's order, not the class order, would otherwise decide which one wins).
   const corners = /(^|\s)!?rounded-/.test(className) ? '' : 'rounded-[28px]'
+  const safeLightTint = Math.min(1, Math.max(MIN_LIGHT_TINT, tint ?? TINT))
+  const safeDarkTint = Math.min(1, Math.max(MIN_DARK_TINT, optics?.dark?.tint ?? tint ?? DARK.tint))
   const look = {
-    '--glass-card-tint': `${Math.min(1, Math.max(0, tint ?? TINT)) * 100}%`,
-    '--glass-card-tint-dark': `${Math.min(1, Math.max(0, tint ?? DARK.tint)) * 100}%`,
+    '--glass-card-tint': `${safeLightTint * 100}%`,
+    '--glass-card-tint-dark': `${safeDarkTint * 100}%`,
     '--glass-card-blur': `${Math.max(0, blur)}px`,
   } as CSSProperties
   // Yours over the card's own. Dark glass has its own tint, line and outline; a `tint`, a line or
@@ -97,20 +102,20 @@ export function GlassCard({ children, material = 'clear', tint, blur = BLUR, liv
       ...optics,
       dark: {
         tintColor: DARK.tintColor,
-        tint: tint ?? DARK.tint,
         borderColor: optics?.borderColor ?? DARK.borderColor,
         borderAlpha: optics?.borderAlpha ?? DARK.borderAlpha,
         outlineColor: optics?.outlineColor ?? DARK.outlineColor,
         outlineAlpha: optics?.outlineAlpha ?? DARK.outlineAlpha,
         ...optics?.dark,
+        tint: safeDarkTint,
       },
     }),
-    [optics, tint],
+    [optics, safeDarkTint],
   )
   return (
     <div data-glass-host="" className={`${corners} ${fallback[material]} ${className}`} style={{ ...look, ...style }} {...rest}>
       {/* The glass layer must be the host's first child. */}
-      <GlassLayer material={material} tint={tint ?? TINT} blur={blur} live={live} disabled={disabled} swell={false} optics={glass} />
+      <GlassLayer material={material} tint={safeLightTint} blur={blur} live={live} disabled={disabled} swell={false} optics={glass} />
       {/* The drop shadow, under the glass: an outer box-shadow never paints inside its own box. */}
       <span aria-hidden className="pointer-events-none absolute inset-0 rounded-[inherit]" style={{ zIndex: -2, boxShadow: SHADOW }} />
       {children}

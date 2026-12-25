@@ -1,6 +1,9 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
+  type GeminiKeyPublicStatus,
   type GeminiKeyVault,
+  GeminiVaultError,
+  type GeminiVaultErrorCode,
   validateGeminiApiKey,
 } from '../gemini-key-vault.js';
 import type { ManagedAgentHost } from '../managed-agent-host.js';
@@ -97,13 +100,22 @@ export function createGeminiKeyRouteController(
       }
 
       const verifiedAt = verified ? Date.now() : undefined;
-      let status;
+      let status: GeminiKeyPublicStatus;
       try {
         status = vault.setKey(rawKey, { verifiedAt });
-      } catch {
+      } catch (err) {
+        if (err instanceof GeminiVaultError) {
+          sendJson(res, err.status, {
+            ok: false,
+            code: err.code,
+            error: err.message,
+          });
+          return true;
+        }
+        const fallbackCode: GeminiVaultErrorCode = 'VAULT_WRITE_FAILED';
         sendJson(res, 500, {
           ok: false,
-          code: 'VAULT_WRITE_FAILED',
+          code: fallbackCode,
           error:
             'Unable to save your Gemini API key to secure storage. Check disk space and permissions for the Hi0 data directory, then try again.',
         });

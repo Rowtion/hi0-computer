@@ -8,12 +8,11 @@ import { saveOnboardingGeminiKey } from '../src/onboarding/gemini-key-save';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ONBOARDING_SRC_PATH = resolve(__dirname, '../src/onboarding/Hi0Onboarding.tsx');
 
-test('saveOnboardingGeminiKey submits only one PUT /api/managed/providers/config request with the Gemini key', async () => {
+test('saveOnboardingGeminiKey submits only one PUT /api/managed/providers/config request without re-writing apiKey', async () => {
   const calls: Array<{ url: string; method: string; body: Record<string, unknown> }> = [];
-  const sampleKey = 'AIzaSyOnboardingSingleWriteKey123456';
 
   const result = await saveOnboardingGeminiKey(
-    sampleKey,
+    'gemini-2.5-pro',
     async (url, init) => {
       calls.push({
         url,
@@ -29,20 +28,20 @@ test('saveOnboardingGeminiKey submits only one PUT /api/managed/providers/config
   );
 
   assert.deepEqual(result, { ok: true });
-  assert.equal(calls.length, 1, 'Act 0 onboarding key save must issue exactly one HTTP save request');
+  assert.equal(calls.length, 1, 'Act 0 onboarding model activation must issue exactly one HTTP request');
   assert.equal(calls[0].url, '/api/managed/providers/config');
   assert.equal(calls[0].method, 'PUT');
   assert.equal(calls[0].body.provider, 'gemini');
   assert.equal(calls[0].body.activeProvider, 'gemini');
-  assert.equal(calls[0].body.model, 'auto');
+  assert.equal(calls[0].body.model, 'gemini-2.5-pro');
   assert.equal(calls[0].body.effortMode, 'auto_fast');
   assert.equal(calls[0].body.setActive, true);
-  assert.equal(calls[0].body.apiKey, sampleKey);
+  assert.equal('apiKey' in calls[0].body, false, 'PUT /api/managed/providers/config must omit apiKey to avoid a duplicate vault write');
 });
 
 test('saveOnboardingGeminiKey surfaces structured server error messages and fallback errors', async () => {
   const serverErr = await saveOnboardingGeminiKey(
-    'AIzaSyKey1',
+    'gemini-2.5-pro',
     async () => ({
       ok: false,
       json: async () => ({ ok: false, error: 'Unable to save to secure storage.' }),
@@ -55,7 +54,7 @@ test('saveOnboardingGeminiKey surfaces structured server error messages and fall
   });
 
   const malformedErr = await saveOnboardingGeminiKey(
-    'AIzaSyKey2',
+    'gemini-2.5-flash',
     async () => ({
       ok: false,
       json: async () => {
@@ -70,7 +69,7 @@ test('saveOnboardingGeminiKey surfaces structured server error messages and fall
   });
 });
 
-test('Hi0Onboarding Act 0 handleVerifyGeminiKeyAndWake uses saveOnboardingGeminiKey without duplicate POST /api/gemini/key', () => {
+test('Hi0Onboarding Act 0 handleVerifyGeminiKeyAndWake uses saveOnboardingGeminiKey after single Hub validation write', () => {
   const src = readFileSync(ONBOARDING_SRC_PATH, 'utf8');
   const startIdx = src.indexOf('const handleVerifyGeminiKeyAndWake');
   assert.ok(startIdx >= 0, 'handleVerifyGeminiKeyAndWake must exist');
@@ -80,11 +79,17 @@ test('Hi0Onboarding Act 0 handleVerifyGeminiKeyAndWake uses saveOnboardingGemini
 
   assert.ok(
     fnBody.includes('saveOnboardingGeminiKey('),
-    'handleVerifyGeminiKeyAndWake must delegate to saveOnboardingGeminiKey',
+    'handleVerifyGeminiKeyAndWake must delegate provider activation to saveOnboardingGeminiKey',
   );
   assert.equal(
-    fnBody.includes("'/api/gemini/key'"),
+    fnBody.includes("'/api/managed/providers/config'"),
     false,
-    'handleVerifyGeminiKeyAndWake must not issue a redundant POST /api/gemini/key write',
+    'handleVerifyGeminiKeyAndWake must not inline a duplicate PUT /api/managed/providers/config with apiKey',
+  );
+  const geminiKeyPostMatches = fnBody.match(/\/api\/gemini\/key/g) ?? [];
+  assert.equal(
+    geminiKeyPostMatches.length,
+    1,
+    'handleVerifyGeminiKeyAndWake must call /api/gemini/key at most once',
   );
 });

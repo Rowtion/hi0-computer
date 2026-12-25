@@ -17,12 +17,12 @@ type OnboardingGeminiKeySaveResult =
   | { ok: false; error: string };
 
 /**
- * Persists a validated Gemini API key during Act 0 onboarding using a single
- * `/api/managed/providers/config` request (which routes the Gemini secret through
- * `GeminiKeyVault` exactly once without a duplicate `POST /api/gemini/key` write).
+ * Activates Gemini with the resolved model during Act 0 onboarding via a single
+ * `/api/managed/providers/config` request without re-sending `apiKey` (the secret
+ * is already persisted once by the preceding `POST /api/gemini/key` validation call).
  */
 export async function saveOnboardingGeminiKey(
-  apiKey: string,
+  model: string,
   fetchFn: OnboardingGeminiKeyFetch,
   fallbackError: string,
 ): Promise<OnboardingGeminiKeySaveResult> {
@@ -33,10 +33,9 @@ export async function saveOnboardingGeminiKey(
       activeProvider: 'gemini',
       provider: 'gemini',
       providerId: 'gemini',
-      model: 'auto',
+      model,
       effortMode: 'auto_fast',
       setActive: true,
-      apiKey,
     }),
   });
   const saveData = (await saveRes.json().catch(() => ({ ok: false }))) as {

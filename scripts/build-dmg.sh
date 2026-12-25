@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_DIR="${HI0_APP_DIR:-$ROOT_DIR/dist/Hi0.app}"
-VERSION="${HI0_VERSION:-$(node -p "require('$ROOT_DIR/package.json').version")}"
+VERSION="${HI0_VERSION:-$(node -p 'JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).version' "$ROOT_DIR/package.json")}"
 DMG_NAME="${HI0_DMG_NAME:-Hi0-${VERSION}.dmg}"
 DMG_OUT="$ROOT_DIR/dist/$DMG_NAME"
 VOLUME_NAME="${HI0_VOLUME_NAME:-Hi0 Computer}"
