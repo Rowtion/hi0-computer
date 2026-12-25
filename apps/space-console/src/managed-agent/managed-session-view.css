@@ -302,6 +302,27 @@
   gap: 6px;
 }
 
+.hi0-msess__thought-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: var(--control-height-sm, 28px);
+  padding: 0 var(--space-2, 8px);
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--hi0-ink-secondary);
+  font: inherit;
+  font-size: var(--text-control, 13px);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.hi0-msess__thought-toggle:hover {
+  color: var(--hi0-ink-strong);
+  background: var(--hi0-control-hover);
+}
+
 .hi0-msess__thought-pre {
   margin: 0;
   padding: 8px 10px;

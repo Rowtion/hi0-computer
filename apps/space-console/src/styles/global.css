@@ -88,9 +88,15 @@ html[data-os="windows"] body {
 
 /* Visible focus everywhere; the baseline keeps navigation minimal, so keyboard
    reachability is the main way to move without a pointer. */
+.hi0-focus-ring:focus-visible,
+.hi0-focus-ring-within:focus-within:has(:focus-visible),
 :focus-visible {
   outline: var(--hi0-focus-ring-width, 2px) solid var(--hi0-focus-ring, var(--hi0-accent));
   outline-offset: var(--hi0-focus-ring-offset, 2px);
+}
+
+.hi0-focus-ring-within:focus-within:has(:focus-visible) :is(input, textarea):focus-visible {
+  outline: none;
 }
 
 @media (forced-colors: active) {
@@ -98,6 +104,8 @@ html[data-os="windows"] body {
     --hi0-focus-ring: Highlight;
   }
 
+  .hi0-focus-ring:focus-visible,
+  .hi0-focus-ring-within:focus-within:has(:focus-visible),
   :focus-visible {
     outline: var(--hi0-focus-ring-width, 2px) solid Highlight;
     outline-offset: var(--hi0-focus-ring-offset, 2px);

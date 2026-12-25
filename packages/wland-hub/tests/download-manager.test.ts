@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import fsPromises from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -403,6 +404,327 @@ test('downloadParallelRanges persists throttled async chunk metadata on failure 
     };
     assert.equal(finalMeta.completed, true);
     assert.equal(Buffer.compare(readFileSync(destPath), payload), 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('downloadSingleStream waits for write stream close before running failure cleanup', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-dm-stream-close-'));
+  try {
+    const destPath = join(dir, 'failing.bin.part');
+    const realCreateWriteStream = fs.createWriteStream.bind(fs);
+    const realRm = fsPromises.rm.bind(fsPromises);
+
+    const captured: { stream: fs.WriteStream | null } = { stream: null };
+    let streamClosedBeforeRm: boolean | null = null;
+    const events: string[] = [];
+
+    t.mock.method(fs, 'createWriteStream', (...args: Parameters<typeof fs.createWriteStream>) => {
+      const ws = realCreateWriteStream(...args);
+      captured.stream = ws;
+      ws.once('close', () => {
+        events.push('stream:close');
+      });
+      return ws;
+    });
+
+    t.mock.method(fsPromises, 'rm', async (targetPath: Parameters<typeof fsPromises.rm>[0], opts?: Parameters<typeof fsPromises.rm>[1]) => {
+      if (String(targetPath) === destPath) {
+        events.push('rm:called');
+        streamClosedBeforeRm = captured.stream?.closed ?? false;
+      }
+      return realRm(targetPath, opts);
+    });
+
+    const failingStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(Buffer.from('partial-chunk')));
+        setTimeout(() => {
+          controller.error(new Error('mid-stream reset'));
+        }, 15);
+      },
+    });
+
+    await assert.rejects(
+      () =>
+        downloadSingleStream({
+          url: 'https://mirror.example/failing.bin',
+          destPath,
+          fetchFn: async () =>
+            new Response(failingStream, {
+              status: 200,
+              headers: { 'content-length': '1024' },
+            }),
+        }),
+      /mid-stream reset/,
+    );
+
+    assert.equal(captured.stream?.closed, true, 'WriteStream must be closed before downloadSingleStream rejects');
+    assert.equal(streamClosedBeforeRm, true, 'WriteStream must close before cleanup rm runs');
+    assert.deepEqual(events, ['stream:close', 'rm:called']);
+    assert.equal(existsSync(destPath), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('downloadVerifiedFile tolerates EBUSY during .part cleanup and succeeds on mirror failover', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-dm-ebusy-failover-'));
+  try {
+    const destPath = join(dir, 'wsl.msi');
+    const partPath = `${destPath}.part`;
+    const goodPayload = Buffer.from('verified-wsl-msi-upstream-payload');
+    const realRm = fsPromises.rm.bind(fsPromises);
+
+    let ebusyCount = 0;
+    let mirror1Failed = false;
+    t.mock.method(fsPromises, 'rm', async (targetPath: Parameters<typeof fsPromises.rm>[0], opts?: Parameters<typeof fsPromises.rm>[1]) => {
+      if (mirror1Failed && String(targetPath) === partPath && ebusyCount < 10) {
+        ebusyCount += 1;
+        const err = Object.assign(new Error(`EBUSY: resource busy or locked, unlink '${partPath}'`), {
+          code: 'EBUSY',
+        });
+        throw err;
+      }
+      return realRm(targetPath, opts);
+    });
+
+    const fetched: string[] = [];
+    const result = await downloadVerifiedFile({
+      urls: ['https://mirror.example/wsl.msi', 'https://upstream.example/wsl.msi'],
+      destPath,
+      expectedSha256: sha256Hex(goodPayload),
+      expectedSizeBytes: goodPayload.byteLength,
+      fetchFn: async (input) => {
+        const url = String(input);
+        fetched.push(url);
+        if (url.includes('mirror.example')) {
+          const brokenStream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new Uint8Array(Buffer.from('corrupt-partial')));
+              setTimeout(() => {
+                mirror1Failed = true;
+                controller.error(new Error('mirror connection dropped'));
+              }, 10);
+            },
+          });
+          return new Response(brokenStream, {
+            status: 200,
+            headers: { 'content-length': String(goodPayload.byteLength) },
+          });
+        }
+        return makeByteResponse(goodPayload);
+      },
+    });
+
+    assert.ok(ebusyCount >= 5, `Expected cleanup retries on EBUSY, saw ${ebusyCount}`);
+    assert.deepEqual(fetched, [
+      'https://mirror.example/wsl.msi',
+      'https://upstream.example/wsl.msi',
+    ]);
+    assert.equal(result.fromCache, false);
+    assert.equal(result.sourceUrl, 'https://upstream.example/wsl.msi');
+    assert.equal(Buffer.compare(readFileSync(destPath), goodPayload), 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('downloadParallelRanges rejects on external abort between chunks without marking completed and resumes cleanly', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-dm-parallel-abort-'));
+  try {
+    const payload = Buffer.alloc(4096);
+    for (let i = 0; i < payload.length; i += 1) payload[i] = (i * 13 + 3) & 0xff;
+    const destPath = join(dir, 'rootfs.tar.gz.part');
+    const metaPath = `${destPath}.chunks.json`;
+    const abortController = new AbortController();
+    const fetchedRangesFirstRun: string[] = [];
+    const fetchedRangesRetry: string[] = [];
+
+    const makeRangeFetch = (log: string[], abortAfterFirstChunk: boolean): typeof fetch => async (_input, init) => {
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'HEAD') {
+        return new Response(null, {
+          status: 200,
+          headers: { 'accept-ranges': 'bytes', 'content-length': String(payload.length) },
+        });
+      }
+      const range = (init?.headers as Record<string, string>)?.Range ?? '';
+      log.push(range);
+      const m = range.match(/^bytes=(\d+)-(\d+)$/);
+      assert.ok(m);
+      const start = Number(m[1]);
+      const end = Number(m[2]);
+      const slice = payload.subarray(start, end + 1);
+
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new Uint8Array(slice));
+          controller.close();
+          if (abortAfterFirstChunk && start === 0) {
+            // Abort after chunk 0 finishes so the worker exits cleanly between chunks
+            setTimeout(() => abortController.abort(new Error('User cancelled download')), 0);
+          }
+        },
+      });
+      return new Response(stream, {
+        status: 206,
+        headers: {
+          'content-length': String(slice.length),
+          'content-range': `bytes ${start}-${end}/${payload.length}`,
+        },
+      });
+    };
+
+    await assert.rejects(
+      () =>
+        downloadParallelRanges({
+          url: 'https://dl.hi0.app/rootfs.tar.gz',
+          destPath,
+          signal: abortController.signal,
+          fetchFn: makeRangeFetch(fetchedRangesFirstRun, true),
+          expectedSizeBytes: payload.length,
+          minParallelBytes: 1024,
+          chunkSizeBytes: 1024,
+          concurrency: 1,
+          maxChunkRetries: 1,
+        }),
+      /User cancelled download|Download aborted/i,
+    );
+
+    assert.equal(existsSync(metaPath), true);
+    const abortedMeta = JSON.parse(readFileSync(metaPath, 'utf8')) as {
+      done?: number[];
+      completed?: boolean;
+    };
+    assert.equal(abortedMeta.completed, undefined, 'Aborted download must not write completed: true');
+    assert.ok(Array.isArray(abortedMeta.done) && abortedMeta.done.includes(0));
+    assert.ok(abortedMeta.done.length < 4, 'Not all chunks should be marked done after abort');
+
+    // Retry should fetch only missing chunks and produce exact target payload
+    const ok = await downloadParallelRanges({
+      url: 'https://dl.hi0.app/rootfs.tar.gz',
+      destPath,
+      fetchFn: makeRangeFetch(fetchedRangesRetry, false),
+      expectedSizeBytes: payload.length,
+      minParallelBytes: 1024,
+      chunkSizeBytes: 1024,
+      concurrency: 2,
+      maxChunkRetries: 1,
+    });
+    assert.equal(ok, true);
+    assert.equal(
+      fetchedRangesRetry.includes('bytes=0-1023'),
+      false,
+      'Retry should skip chunk 0 that was already completed before abort',
+    );
+    assert.ok(fetchedRangesRetry.length >= 1, 'Retry must fetch remaining missing chunks');
+
+    const finalMeta = JSON.parse(readFileSync(metaPath, 'utf8')) as {
+      done?: number[];
+      completed?: boolean;
+    };
+    assert.equal(finalMeta.completed, true);
+    assert.equal(finalMeta.done?.length, 4);
+    assert.equal(Buffer.compare(readFileSync(destPath), payload), 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('corrupt .chunks.json with completed: true and incomplete done list does not skip missing chunks', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-dm-corrupt-chunks-meta-'));
+  try {
+    const payload = Buffer.alloc(4096);
+    for (let i = 0; i < payload.length; i += 1) payload[i] = (i * 17 + 5) & 0xff;
+
+    // 1. downloadParallelRanges ignores completed: true when done is incomplete and fetches missing chunks
+    const parallelDest = join(dir, 'parallel.bin.part');
+    const partialFile = Buffer.alloc(payload.length, 0);
+    payload.subarray(0, 1024).copy(partialFile, 0);
+    writeFileSync(parallelDest, partialFile);
+    writeFileSync(
+      `${parallelDest}.chunks.json`,
+      JSON.stringify({
+        url: 'https://dl.hi0.app/parallel.bin',
+        totalBytes: payload.length,
+        chunkSize: 1024,
+        done: [0],
+        completed: true,
+      }),
+    );
+
+    const parallelFetchedRanges: string[] = [];
+    const ok = await downloadParallelRanges({
+      url: 'https://dl.hi0.app/parallel.bin',
+      destPath: parallelDest,
+      expectedSizeBytes: payload.length,
+      minParallelBytes: 1024,
+      chunkSizeBytes: 1024,
+      concurrency: 2,
+      fetchFn: async (_input, init) => {
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (method === 'HEAD') {
+          return new Response(null, {
+            status: 200,
+            headers: { 'accept-ranges': 'bytes', 'content-length': String(payload.length) },
+          });
+        }
+        const range = (init?.headers as Record<string, string>)?.Range ?? '';
+        parallelFetchedRanges.push(range);
+        const m = range.match(/^bytes=(\d+)-(\d+)$/);
+        assert.ok(m);
+        const start = Number(m[1]);
+        const end = Number(m[2]);
+        const slice = payload.subarray(start, end + 1);
+        return new Response(slice, {
+          status: 206,
+          headers: {
+            'content-length': String(slice.length),
+            'content-range': `bytes ${start}-${end}/${payload.length}`,
+          },
+        });
+      },
+    });
+
+    assert.equal(ok, true);
+    assert.deepEqual(
+      parallelFetchedRanges.sort(),
+      ['bytes=1024-2047', 'bytes=2048-3071', 'bytes=3072-4095'],
+      'downloadParallelRanges must fetch all chunks missing from done',
+    );
+    assert.equal(Buffer.compare(readFileSync(parallelDest), payload), 0);
+
+    // 2. downloadSingleStream(resume: true) rejects corrupt completed: true metadata with incomplete done
+    const singleDest = join(dir, 'single.bin.part');
+    writeFileSync(singleDest, Buffer.alloc(payload.length, 0));
+    writeFileSync(
+      `${singleDest}.chunks.json`,
+      JSON.stringify({
+        url: 'https://dl.hi0.app/single.bin',
+        totalBytes: payload.length,
+        chunkSize: 1024,
+        done: [0, 1],
+        completed: true,
+      }),
+    );
+
+    let singleFetchCount = 0;
+    const singleRes = await downloadSingleStream({
+      url: 'https://dl.hi0.app/single.bin',
+      destPath: singleDest,
+      expectedSizeBytes: payload.length,
+      resume: true,
+      fetchFn: async () => {
+        singleFetchCount += 1;
+        return makeByteResponse(payload);
+      },
+    });
+
+    assert.equal(singleFetchCount, 1, 'downloadSingleStream must re-download when completed metadata has incomplete done');
+    assert.equal(singleRes.downloadedBytes, payload.length);
+    assert.equal(Buffer.compare(readFileSync(singleDest), payload), 0);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

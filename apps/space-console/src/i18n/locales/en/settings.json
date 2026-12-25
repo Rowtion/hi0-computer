@@ -439,5 +439,7 @@
   "settings.network.desc": "Control outbound internet access and allowed domains",
   "settings.route.generalMaintenance": "Reset & Maintenance",
   "settings.general.maintenanceTitle": "Reset & Maintenance",
-  "settings.general.maintenanceDesc": "Clear browser data, reset container, or uninstall Hi0"
+  "settings.general.maintenanceDesc": "Clear browser data, reset container, or uninstall Hi0",
+  "settings.agent.oauthDisconnectAria": "Disconnect subscription account",
+  "settings.agent.removeProviderAria": "Remove {{name}}"
 }
