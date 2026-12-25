@@ -580,7 +580,7 @@ export async function runDoctor(deps: Hi0CliDeps = {}): Promise<DoctorReport> {
       label: 'MCP Clients',
       status: 'warn',
       detail: `${detectedClients.length} detected (${detectedClients.map((c) => c.name).join(', ')}), 0 connected`,
-      advice: 'Run `pnpm hi0 init` (or open Settings -> AI Users & Connections in Hi0 Computer) to connect them.',
+      advice: 'Run `pnpm hi0 init` (or open Settings -> AI Apps & Connections in Hi0 Computer) to connect them.',
     });
   } else if (disconnectedDetected.length > 0) {
     checks.push({

@@ -1934,18 +1934,16 @@
 }
 
 .hi0-di-decision-card__tool {
-  font-family: var(--font-mono, ui-monospace, monospace);
-  font-size: 12px;
-  font-weight: 580;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.35;
   color: var(--hi0-ink-strong);
 }
 
-.hi0-di-decision-card__hash {
-  margin-left: auto;
-  font-family: var(--font-mono, ui-monospace, monospace);
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-  color: var(--hi0-ink-tertiary);
+.hi0-di-decision-card__preview-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 
 .hi0-di-decision-card__preview {

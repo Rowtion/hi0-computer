@@ -1165,6 +1165,7 @@ export function SettingsModal({
                 {currentRoute === 'general/diagnostics' ? (
                   <DiagnosticsSettingsSection
                     active={open && currentRoute === 'general/diagnostics'}
+                    onOpenMcpSettings={() => navigate('mcp')}
                   />
                 ) : null}
 

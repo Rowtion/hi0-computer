@@ -1,7 +1,15 @@
 import React, { useMemo, useState } from 'react';
 import { Check, ChevronUp, Hand, ShieldAlert, Wrench, X } from 'lucide-react';
+import { TechnicalDetailsDisclosure } from '../components/TechnicalDetailsDisclosure';
 import { useI18n } from '../i18n';
 import { formatActivitySummary } from '../lib/activity-summary';
+import {
+  buildApprovalTechnicalDetails,
+  formatApprovalPreview as formatApprovalPreviewCopy,
+  formatApprovalPreviewLines,
+  formatConnectorActionTitle,
+  formatConnectorName,
+} from '../lib/human-copy';
 import type { ManagedQuestionItem, ManagedQuestionRequest } from '../managed-agent/types';
 import type { BlockedAgentNotice } from '../types/activity';
 import { Badge, Button, Input } from '../ui';
@@ -59,19 +67,11 @@ function questionNeedsFreeform(item: ManagedQuestionItem): boolean {
   return Boolean(item.allowFreeForm) || !item.options || item.options.length === 0;
 }
 
-function formatApprovalPreview(item: NeedsYouApprovalItem): string {
-  if (item.summary && item.summary.trim()) return item.summary.trim();
-  if (item.description && item.description.trim()) return item.description.trim();
-  if (item.argsPreview && item.argsPreview.trim()) return item.argsPreview.trim();
-  if (item.args && typeof item.args === 'object') {
-    try {
-      const raw = JSON.stringify(item.args);
-      return raw.length > 120 ? `${raw.slice(0, 117)}…` : raw;
-    } catch {
-      return '';
-    }
-  }
-  return '';
+export function formatApprovalPreview(
+  item: NeedsYouApprovalItem,
+  locale?: Parameters<typeof formatApprovalPreviewCopy>[1],
+): string {
+  return formatApprovalPreviewCopy(item, locale);
 }
 
 export interface NeedsYouTrayProps {
@@ -465,10 +465,10 @@ export function NeedsYouTray({
 
         {/* 5. SHA-256 Argument-Hash Connector Action Approvals */}
         {pendingApprovals.map((item) => {
-          const toolLabel = item.toolName || item.tool || 'connector_call';
-          const connectorLabel = (item.connector || 'connector').toUpperCase();
-          const preview = formatApprovalPreview(item);
-          const hashTag = (item.argHash || item.argumentHash || '').slice(0, 8);
+          const actionTitle = formatConnectorActionTitle(item, locale);
+          const connectorLabel = formatConnectorName(item.connector, locale);
+          const previewLines = formatApprovalPreviewLines(item, locale);
+          const technicalDetails = buildApprovalTechnicalDetails(item, locale);
           const busy = decidingApprovalId === item.id;
           return (
             <section
@@ -483,12 +483,18 @@ export function NeedsYouTray({
                 <Badge size="sm" tone="warning">
                   {connectorLabel}
                 </Badge>
-                <strong className="hi0-di-decision-card__tool">{toolLabel}</strong>
-                {hashTag ? (
-                  <span className="hi0-di-decision-card__hash">#{hashTag}</span>
-                ) : null}
+                <strong className="hi0-di-decision-card__tool">{actionTitle}</strong>
               </div>
-              {preview ? <p className="hi0-di-decision-card__preview">{preview}</p> : null}
+              {previewLines.length > 0 ? (
+                <div className="hi0-di-decision-card__preview-lines">
+                  {previewLines.map((line, idx) => (
+                    <p key={`${item.id}-line-${idx}`} className="hi0-di-decision-card__preview">
+                      {line}
+                    </p>
+                  ))}
+                </div>
+              ) : null}
+              <TechnicalDetailsDisclosure compact details={technicalDetails} />
               <div className="hi0-di-decision-card__actions">
                 <Button
                   size="sm"

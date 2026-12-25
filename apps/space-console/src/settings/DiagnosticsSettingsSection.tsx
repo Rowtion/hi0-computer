@@ -8,13 +8,14 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { TechnicalDetailsDisclosure } from '../components/TechnicalDetailsDisclosure';
 import { useI18n } from '../i18n';
 import { useKeyedCopyFeedback } from '../lib/clipboard';
+import { formatRuntimeEnvironmentSummary, presentDoctorCheck } from '../lib/human-copy';
 import { hubFetch } from '../lib/hub-auth';
 import { openUpdateExternalUrl } from '../lib/use-in-app-updater';
 import { Badge, Button } from '../ui';
 import {
-  extractAdviceCommands,
   formatDoctorReportText,
   HI0_DOCS_URL,
   HI0_ISSUES_URL,
@@ -25,6 +26,7 @@ import {
 
 interface DiagnosticsSettingsSectionProps {
   active: boolean;
+  onOpenMcpSettings?: () => void;
 }
 
 function badgeToneForStatus(status: DoctorCheckStatus): 'success' | 'warning' | 'danger' {
@@ -33,8 +35,11 @@ function badgeToneForStatus(status: DoctorCheckStatus): 'success' | 'warning' | 
   return 'danger';
 }
 
-export function DiagnosticsSettingsSection({ active }: DiagnosticsSettingsSectionProps) {
-  const { t } = useI18n();
+export function DiagnosticsSettingsSection({
+  active,
+  onOpenMcpSettings,
+}: DiagnosticsSettingsSectionProps) {
+  const { t, locale } = useI18n();
   const [report, setReport] = useState<DoctorReport | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -139,8 +144,8 @@ export function DiagnosticsSettingsSection({ active }: DiagnosticsSettingsSectio
                 <span className="hi0-macset__row-title">
                   {t('settings.diagnostics.envSummary')}
                 </span>
-                <span className="hi0-macset__row-sub hi0-macset__mono">
-                  {`v${report.version} · ${report.platform}/${report.arch} · ${report.runtimeKind}`}
+                <span className="hi0-macset__row-sub">
+                  {formatRuntimeEnvironmentSummary(report, locale)}
                 </span>
               </div>
               <div className="hi0-macset__row-right">
@@ -171,49 +176,32 @@ export function DiagnosticsSettingsSection({ active }: DiagnosticsSettingsSectio
           ) : null}
 
           {report?.checks.map((item) => {
-            const commands = extractAdviceCommands(item.advice);
+            const presented = presentDoctorCheck(item, locale);
             return (
               <div key={item.id} className="hi0-macset__diag-item">
-                <div className="hi0-macset__diag-item-top">
-                  <span className="hi0-macset__row-title">{item.label}</span>
-                  <Badge size="sm" tone={badgeToneForStatus(item.status)}>
-                    {statusLabel(item.status)}
-                  </Badge>
-                </div>
-                <p className="hi0-macset__diag-detail">{item.detail}</p>
-                {item.advice ? (
-                  <div className="hi0-macset__diag-advice">
-                    <p className="hi0-macset__diag-advice-text">{item.advice}</p>
-                    {commands.length > 0 ? (
-                      <div className="hi0-macset__diag-cmd-list">
-                        {commands.map((cmd, idx) => {
-                          const key = `cmd:${item.id}:${idx}`;
-                          const isCopied = Boolean(copiedKeys[key]);
-                          return (
-                            <div key={key} className="hi0-macset__diag-cmd">
-                              <code className="hi0-macset__diag-cmd-code">{cmd}</code>
-                              <Button
-                                size="sm"
-                                variant="secondary"
-                                onClick={() => void handleCopyText(key, cmd)}
-                              >
-                                {isCopied ? (
-                                  <Check size={12} aria-hidden="true" />
-                                ) : (
-                                  <Copy size={12} aria-hidden="true" />
-                                )}
-                                <span>
-                                  {isCopied
-                                    ? t('settings.diagnostics.copied')
-                                    : t('settings.diagnostics.copyCommand')}
-                                </span>
-                              </Button>
-                            </div>
-                          );
-                        })}
-                      </div>
+                <div className="hi0-macset__diag-item-row">
+                  <div className="hi0-macset__diag-item-main">
+                    <div className="hi0-macset__diag-item-top">
+                      <span className="hi0-macset__row-title">{presented.title}</span>
+                      <Badge size="sm" tone={badgeToneForStatus(item.status)}>
+                        {statusLabel(item.status)}
+                      </Badge>
+                    </div>
+                    <p className="hi0-macset__diag-detail">{presented.summary}</p>
+                    {presented.guidance ? (
+                      <p className="hi0-macset__diag-guidance">{presented.guidance}</p>
                     ) : null}
                   </div>
+                  {presented.action === 'openMcpSettings' && onOpenMcpSettings ? (
+                    <div className="hi0-macset__diag-item-cta">
+                      <Button size="sm" variant="secondary" onClick={onOpenMcpSettings}>
+                        <span>{t('settings.diagnostics.openMcpSettings')}</span>
+                      </Button>
+                    </div>
+                  ) : null}
+                </div>
+                {presented.technicalDetails.length > 0 ? (
+                  <TechnicalDetailsDisclosure compact details={presented.technicalDetails} />
                 ) : null}
               </div>
             );
