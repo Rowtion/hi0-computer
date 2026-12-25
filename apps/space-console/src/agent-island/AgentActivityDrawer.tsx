@@ -34,6 +34,11 @@ import {
   useApprovalsStore,
 } from '../stores/approvals-store';
 import { useHubStatusSelector } from '../stores/hub-status-store';
+import type { ManagedTurnHeartbeat } from '../managed-agent/types';
+import {
+  useManagedSessionThought,
+  useManagedSessionTools,
+} from '../managed-agent/useManagedAgent';
 import {
   BUILTIN_AGENT_META,
   type BuiltinClientId,
@@ -93,6 +98,9 @@ export interface AgentActivityDrawerProps {
   onAgentChanged?: () => void;
   /** Single-source Built-in Managed Agent live execution state */
   managedRunning?: boolean;
+  managedSessionId?: string | null;
+  managedHeartbeat?: ManagedTurnHeartbeat | null;
+  managedLiveTail?: readonly string[];
   managedStatusSummary?: string | null;
   managedPhaseKind?: LiveActivityEntry['phaseKind'] | null;
   managedStepBadge?: string | null;
@@ -221,7 +229,10 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
   customAgentUsers = [],
   onAgentChanged,
   managedRunning = false,
-  managedStatusSummary = null,
+  managedSessionId = null,
+  managedHeartbeat = null,
+  managedLiveTail,
+  managedStatusSummary: managedStatusSummaryProp,
   managedPhaseKind = null,
   managedStepBadge = null,
   onStopManaged,
@@ -640,9 +651,53 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
   const latestPhaseTitle =
     liveHierarchies[0]?.phases[liveHierarchies[0].phases.length - 1]?.title;
 
+  const subscribeManagedStreaming =
+    managedRunning && managedStatusSummaryProp === undefined ? managedSessionId : null;
+  const managedStreamingTools = useManagedSessionTools(subscribeManagedStreaming);
+  const managedStreamingThought = useManagedSessionThought(subscribeManagedStreaming);
+
+  const derivedManagedStatusSummary = useMemo(() => {
+    if (managedStatusSummaryProp !== undefined) return managedStatusSummaryProp;
+    if (!managedRunning) return null;
+    let runningTool = null;
+    for (let i = managedStreamingTools.length - 1; i >= 0; i -= 1) {
+      if (managedStreamingTools[i]?.status === 'running') {
+        runningTool = managedStreamingTools[i]!;
+        break;
+      }
+    }
+    if (runningTool) {
+      const hbDetail =
+        managedHeartbeat?.phase === 'executing_tool' && managedHeartbeat.detail
+          ? managedHeartbeat.detail
+          : null;
+      const tail = managedLiveTail?.[0] || hbDetail;
+      return `${runningTool.toolName}${tail ? ` · ${tail}` : ''}`;
+    }
+    if (managedHeartbeat) {
+      if (managedHeartbeat.activeToolName) {
+        return `${managedHeartbeat.activeToolName}${managedHeartbeat.detail ? ` · ${managedHeartbeat.detail}` : ''}`;
+      }
+      if (managedHeartbeat.detail) {
+        return managedHeartbeat.detail;
+      }
+    }
+    const thought = managedStreamingThought?.replace(/\s+/g, ' ').trim();
+    if (thought) return thought.slice(-64);
+    return t('managed.stage.thinking');
+  }, [
+    managedHeartbeat,
+    managedLiveTail,
+    managedRunning,
+    managedStatusSummaryProp,
+    managedStreamingThought,
+    managedStreamingTools,
+    t,
+  ]);
+
   const rawCompactTitle =
-    managedRunning && managedStatusSummary
-      ? managedStatusSummary
+    managedRunning && derivedManagedStatusSummary
+      ? derivedManagedStatusSummary
       : runningCodeModeEntry
         ? runningCodeModeEntry.phaseTitle ||
           latestPhaseTitle ||
