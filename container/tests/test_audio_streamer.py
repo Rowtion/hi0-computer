@@ -303,6 +303,236 @@ class AudioStreamerTests(unittest.TestCase):
                 t.join(timeout=3.0)
             self.assertEqual(rc_box, [0])
 
+    def test_stalled_client_does_not_block_healthy_client_delivery(self) -> None:
+        class _LargeFrameEncoder:
+            def __init__(self) -> None:
+                self._count = 0
+
+            def encode(self, _pcm: bytes, _frame_size: int) -> bytes:
+                self._count += 1
+                # Emit 8 KiB frames so a non-reading socket fills its TCP buffer quickly
+                prefix = f"f-{self._count:04d}-".encode("ascii")
+                return prefix + (b"x" * 8192)
+
+            def close(self) -> None:
+                return None
+
+        class _FastCapture:
+            def __init__(self) -> None:
+                self._stop = threading.Event()
+
+            def read(self, size: int) -> bytes:
+                if self._stop.is_set():
+                    return b""
+                time.sleep(0.01)
+                if self._stop.is_set():
+                    return b""
+                return b"\x01\x02" * (size // 2)
+
+            def close(self) -> None:
+                self._stop.set()
+
+        streamer = audio_streamer.DesktopAudioStreamer(
+            host="127.0.0.1",
+            port=0,
+            encoder_factory=_LargeFrameEncoder,
+            capture_factory=_FastCapture,
+            client_send_queue_size=10,
+        )
+        accept_thread = streamer.start_background()
+        stalled_sock: socket.socket | None = None
+        healthy_sock: socket.socket | None = None
+        try:
+            stalled_sock, stalled_buf = _ws_connect(streamer.bound_port)
+            stalled_sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            stalled_sock.settimeout(3.0)
+            opcode, _ = _ws_read_frame(stalled_sock, stalled_buf)
+            self.assertEqual(opcode, 0x01)
+            # Never read from stalled_sock again so its TCP receive window fills up
+
+            healthy_sock, healthy_buf = _ws_connect(streamer.bound_port)
+            healthy_sock.settimeout(3.0)
+            opcode, _ = _ws_read_frame(healthy_sock, healthy_buf)
+            self.assertEqual(opcode, 0x01)
+
+            max_gap = 0.0
+            last_ts = time.monotonic()
+            received_seqs: list[int] = []
+            for _ in range(40):
+                op, payload = _ws_read_frame(healthy_sock, healthy_buf)
+                now = time.monotonic()
+                gap = now - last_ts
+                last_ts = now
+                max_gap = max(max_gap, gap)
+                self.assertEqual(op, 0x02)
+                _ver, _ch, _codec, _flags, seq, _ts, _opus = (
+                    audio_streamer.unpack_audio_frame(payload)
+                )
+                received_seqs.append(seq)
+
+            self.assertEqual(len(received_seqs), 40)
+            self.assertLess(
+                max_gap,
+                0.4,
+                f"Healthy client experienced a {max_gap:.3f}s pause due to stalled peer",
+            )
+        finally:
+            if healthy_sock is not None:
+                healthy_sock.close()
+            if stalled_sock is not None:
+                stalled_sock.close()
+            streamer.request_shutdown()
+            accept_thread.join(timeout=2.0)
+
+    def test_split_tcp_masked_ping_frame_returns_pong_and_keeps_client_connected(
+        self,
+    ) -> None:
+        capture_started = threading.Event()
+        capture_closed = threading.Event()
+        streamer = audio_streamer.DesktopAudioStreamer(
+            host="127.0.0.1",
+            port=0,
+            encoder_factory=_FakeEncoder,
+            capture_factory=lambda: _FakeCapture(
+                frame_bytes=3840,
+                active_flag=capture_started,
+                closed_flag=capture_closed,
+            ),
+        )
+        accept_thread = streamer.start_background()
+        try:
+            sock, ws_buf = _ws_connect(streamer.bound_port)
+            try:
+                sock.settimeout(3.0)
+                opcode, _ = _ws_read_frame(sock, ws_buf)
+                self.assertEqual(opcode, 0x01)
+
+                # Build a masked RFC 6455 Ping frame and split it across >0.5s
+                ping_payload = b"hi0-split-ping"
+                mask_key = b"\x12\x34\x56\x78"
+                masked_body = bytes(
+                    b ^ mask_key[i & 3] for i, b in enumerate(ping_payload)
+                )
+                header = struct.pack("!BB", 0x89, 0x80 | len(ping_payload))
+
+                sock.sendall(header)
+                time.sleep(0.65)
+                sock.sendall(mask_key + masked_body)
+
+                pong_payload: bytes | None = None
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    op, payload = _ws_read_frame(sock, ws_buf)
+                    if op == 0x0A:
+                        pong_payload = payload
+                        break
+
+                self.assertEqual(pong_payload, ping_payload)
+                self.assertEqual(streamer.client_count, 1)
+
+                # Confirm binary audio frames continue flowing after the split ping
+                bin_op, _bin_payload = _ws_read_frame(sock, ws_buf)
+                self.assertEqual(bin_op, 0x02)
+            finally:
+                sock.close()
+        finally:
+            streamer.request_shutdown()
+            accept_thread.join(timeout=2.0)
+
+    def test_wedged_capture_stream_is_closed_and_restarted_while_client_stays_connected(
+        self,
+    ) -> None:
+        capture_starts = 0
+        first_capture_closed = threading.Event()
+        second_capture_started = threading.Event()
+
+        class _WedgingCapture:
+            def __init__(self, *, should_wedge: bool) -> None:
+                self._should_wedge = should_wedge
+                self._reads = 0
+                self._stop = threading.Event()
+
+            def read(self, size: int) -> bytes:
+                if self._stop.is_set():
+                    return b""
+                self._reads += 1
+                if self._should_wedge and self._reads > 2:
+                    raise TimeoutError("simulated wedged PipeWire capture read")
+                time.sleep(0.015)
+                if self._stop.is_set():
+                    return b""
+                return b"\x01\x02" * (size // 2)
+
+            def close(self) -> None:
+                self._stop.set()
+                if self._should_wedge:
+                    first_capture_closed.set()
+
+        def _make_capture() -> _WedgingCapture:
+            nonlocal capture_starts
+            capture_starts += 1
+            if capture_starts == 1:
+                return _WedgingCapture(should_wedge=True)
+            second_capture_started.set()
+            return _WedgingCapture(should_wedge=False)
+
+        streamer = audio_streamer.DesktopAudioStreamer(
+            host="127.0.0.1",
+            port=0,
+            encoder_factory=_FakeEncoder,
+            capture_factory=_make_capture,
+        )
+        accept_thread = streamer.start_background()
+        try:
+            sock, ws_buf = _ws_connect(streamer.bound_port)
+            try:
+                sock.settimeout(4.0)
+                opcode, _ = _ws_read_frame(sock, ws_buf)
+                self.assertEqual(opcode, 0x01)
+
+                # Read frames from capture #1, wait for wedge + restart, then read from capture #2
+                self.assertTrue(first_capture_closed.wait(timeout=3.0))
+                self.assertTrue(second_capture_started.wait(timeout=3.0))
+                self.assertEqual(streamer.client_count, 1)
+
+                # Drain frames until we see a frame produced after restart (seq >= 3)
+                latest_seq = 0
+                deadline = time.monotonic() + 3.0
+                while latest_seq < 4 and time.monotonic() < deadline:
+                    op, payload = _ws_read_frame(sock, ws_buf)
+                    if op == 0x02:
+                        _ver, _ch, _codec, _flags, seq, _ts, _opus = (
+                            audio_streamer.unpack_audio_frame(payload)
+                        )
+                        latest_seq = seq
+                self.assertGreaterEqual(latest_seq, 4)
+                self.assertGreaterEqual(capture_starts, 2)
+            finally:
+                sock.close()
+        finally:
+            streamer.request_shutdown()
+            accept_thread.join(timeout=2.0)
+
+    def test_pipewire_capture_stream_times_out_on_wedged_stdout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fake_pw_cat = os.path.join(tmpdir, "fake-pw-cat")
+            with open(fake_pw_cat, "w", encoding="utf-8") as f:
+                f.write(f"#!{sys.executable}\nimport time\ntime.sleep(10)\n")
+            os.chmod(fake_pw_cat, 0o755)
+
+            stream = audio_streamer.PipeWireCaptureStream(
+                pw_cat_bin=fake_pw_cat,
+                read_timeout=0.15,
+            )
+            try:
+                t0 = time.monotonic()
+                with self.assertRaises(TimeoutError):
+                    stream.read(3840)
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 1.5)
+            finally:
+                stream.close()
+
     def test_start_background_is_non_blocking_and_retries_sink_setup_async(
         self,
     ) -> None:
