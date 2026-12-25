@@ -327,7 +327,7 @@ export function ModelPickerCombobox({
           {query ? (
             <button
               type="button"
-              className="hi0-mpick__clear"
+              className="hi0-mpick__clear hi0-icon-hit-24"
               aria-label={t('desktop.launcher.clearSearchAria')}
               onClick={() => {
                 setQuery('');

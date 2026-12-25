@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { SETTINGS_OPEN_TARGETS } from '@hi0/protocol';
 import {
   buildHi0SystemSettingsParametersSchema,
   buildRecallHistoryParametersSchema,
@@ -43,6 +44,7 @@ describe('centralized tool schemas', () => {
     ]);
     assert.deepEqual(voiceProps.orbSilhouette?.enum, [...ORB_SILHOUETTES]);
     assert.deepEqual(voiceProps.orbEyeStyle?.enum, [...ORB_EYE_STYLES]);
+    assert.deepEqual(voiceProps.openSettings?.enum, [...SETTINGS_OPEN_TARGETS]);
 
     // Verify normalizeHi0SystemControlPatch accepts the reconciled parameters
     const normalized = normalizeHi0SystemControlPatch({

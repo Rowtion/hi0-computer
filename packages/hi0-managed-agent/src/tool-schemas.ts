@@ -1,3 +1,4 @@
+import { SETTINGS_OPEN_TARGETS } from '@hi0/protocol';
 import {
   ORB_EYE_STYLES,
   ORB_PRESET_DEFINITIONS,
@@ -149,7 +150,7 @@ export function buildHi0SystemSettingsParametersSchema(
         },
         openSettings: {
           type: 'string',
-          enum: ['general', 'appearance', 'agent', 'connectors', 'mcp', 'resources', 'close'],
+          enum: [...SETTINGS_OPEN_TARGETS],
           description: 'Open or close a Settings tab when requested.',
         },
       },

@@ -4,22 +4,18 @@ import {
   ChevronLeft,
   ChevronRight,
   ExternalLink,
-  Link2,
   Moon,
-  Palette,
-  PlugZap,
   RotateCcw,
-  Settings,
-  Shield,
   Sun,
   SunMoon,
   Trash2,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { AnimatePresence, m, useReducedMotion } from 'motion/react';
-import { Badge, Button, Dialog, DialogContent, RadioGroup, SegmentedControl, useLiveAnnouncer } from '../ui';
+import { isSettingsRouteId, type SettingsRouteId } from '@hi0/protocol';
+import { Badge, Button, ChromeButton, Dialog, DialogContent, RadioGroup, SegmentedControl, useLiveAnnouncer } from '../ui';
 import { Hi0ComputerMark } from '../components/Hi0BootLogo';
 import { OverlayDragStrip } from '../components/OverlayDragStrip';
 import { SurfaceErrorBoundary } from '../components/SurfaceErrorBoundary';
@@ -34,14 +30,18 @@ import {
   type Hi0UpdateInfo,
 } from '../lib/use-in-app-updater';
 import { useI18n, type LocaleId, type MessageKey } from '../i18n';
+import {
+  useOrbDefaultInteraction,
+  usePreferredLiveVoice,
+} from '../managed-agent/live-subtitle-style';
 import type { OnboardingSetupStep, ThemePreference } from '../onboarding/Hi0Onboarding';
 import { AgentModelsSettingsSection } from './AgentModelsSettingsSection';
 import { ConnectorsSettingsSection } from './ConnectorsSettingsSection';
 import { DiagnosticsSettingsSection } from './DiagnosticsSettingsSection';
 import { HI0_DOCS_URL, HI0_ISSUES_URL } from './diagnostics-helpers';
 import { ExternalAgentAccessRow } from './ExternalAgentAccessRow';
-import { NetworkSettingsSection } from './NetworkSettingsSection';
 import { ResourcesSettingsSection } from './ResourcesSettingsSection';
+import { VoiceAndOrbSettingsSection } from './VoiceAndOrbSettingsSection';
 import { WallpaperSettingsSection } from './WallpaperSettingsSection';
 import { UninstallSection } from './UninstallSection';
 import thirdPartyNoticesRaw from '../../../../THIRD_PARTY_NOTICES.md?raw';
@@ -49,28 +49,7 @@ import './settings-macos.css';
 
 const HI0_OS_VERSION = '0.4.0';
 
-export type SettingsCategoryId =
-  | 'general'
-  | 'appearance'
-  | 'agent'
-  | 'connectors'
-  | 'mcp'
-  | 'resources'
-  | 'network';
-
-export type SettingsRouteId =
-  | 'general'
-  | 'general/about'
-  | 'general/diagnostics'
-  | 'general/licenses'
-  | 'general/language'
-  | 'general/maintenance'
-  | 'appearance'
-  | 'agent'
-  | 'connectors'
-  | 'mcp'
-  | 'resources'
-  | 'network';
+export type { SettingsRouteId };
 
 export interface RuntimeResourcesInfo {
   cpuCores: number;
@@ -92,101 +71,35 @@ export interface RuntimeGpuInfo {
   reason?: string;
 }
 
-/**
- * v0.4.0 AI-Native Settings Philosophy:
- * All appearance, wallpaper, language, and network personalization is driven directly
- * through the Agent (`configure_system` / `hi0_system_settings`), leaving Settings
- * strictly to the 3 irreducible pillars: Account & Models, External Clients, and System Maintenance.
- */
-const ENABLE_CONNECTORS_SETTINGS_TAB = false;
-const ENABLE_LEGACY_GUI_PREFS = false;
-
-interface NavCategoryItem {
-  id: Exclude<SettingsCategoryId, 'resources'>;
-  labelKey: MessageKey;
-  subKey: MessageKey;
-  icon: ReactNode;
-  dividerBefore?: boolean;
-}
-
-const NAV_CATEGORIES: readonly NavCategoryItem[] = [
-  {
-    id: 'agent',
-    labelKey: 'settings.cat.agent',
-    subKey: 'settings.sidebar.agentSub',
-    icon: <Hi0ComputerMark style={{ width: 20, height: 20 }} />,
-  },
-  ...(ENABLE_LEGACY_GUI_PREFS
-    ? ([
-        {
-          id: 'appearance' as const,
-          labelKey: 'settings.cat.appearance' as const,
-          subKey: 'settings.appearance.mode' as const,
-          icon: <Palette size={16} aria-hidden="true" />,
-        },
-      ] satisfies readonly NavCategoryItem[])
-    : []),
-  ...(ENABLE_CONNECTORS_SETTINGS_TAB
-    ? ([
-        {
-          id: 'connectors' as const,
-          labelKey: 'settings.cat.connectors' as const,
-          subKey: 'settings.navGroup.ai' as const,
-          icon: <Link2 size={16} aria-hidden="true" />,
-        },
-      ] satisfies readonly NavCategoryItem[])
-    : []),
-  {
-    id: 'mcp',
-    labelKey: 'settings.cat.mcp',
-    subKey: 'settings.sidebar.mcpSub',
-    icon: <PlugZap size={16} aria-hidden="true" />,
-  },
-  {
-    id: 'general',
-    labelKey: 'settings.cat.general',
-    subKey: 'settings.sidebar.systemSub',
-    icon: <Settings size={16} aria-hidden="true" />,
-  },
-  {
-    id: 'network',
-    labelKey: 'settings.cat.network',
-    subKey: 'settings.sidebar.networkSub',
-    icon: <Shield size={16} aria-hidden="true" />,
-  },
-];
-
-const ROUTE_TITLE_KEYS: Record<Exclude<SettingsRouteId, 'resources'>, MessageKey> = {
+const ROUTE_TITLE_KEYS: Record<SettingsRouteId, MessageKey> = {
   general: 'settings.route.general',
   'general/about': 'settings.route.generalAbout',
   'general/diagnostics': 'settings.route.generalDiagnostics',
   'general/licenses': 'settings.route.generalLicenses',
-  'general/language': 'settings.route.generalLanguage',
   'general/maintenance': 'settings.route.generalMaintenance',
   appearance: 'settings.route.appearance',
+  voice: 'settings.route.voice',
   agent: 'settings.route.agent',
   connectors: 'settings.route.connectors',
   mcp: 'settings.cat.mcp',
   network: 'settings.route.network',
 };
 
-function resolveVisibleRoute(
-  target: SettingsRouteId | undefined,
-): Exclude<SettingsRouteId, 'resources'> {
-  if (
-    !target ||
-    target === 'resources' ||
-    (!ENABLE_CONNECTORS_SETTINGS_TAB && target === 'connectors') ||
-    (!ENABLE_LEGACY_GUI_PREFS &&
-      (target === 'appearance' || target === 'general/about' || target === 'general/language'))
-  ) {
-    return 'general';
+export function resolveVisibleRoute(target: SettingsRouteId | string | undefined): SettingsRouteId {
+  if (isSettingsRouteId(target)) {
+    return target;
   }
-  return target;
+  return 'general';
 }
 
-function categoryOfRoute(route: SettingsRouteId): SettingsCategoryId {
-  return route.split('/')[0] as SettingsCategoryId;
+function isDetailSettingsRoute(route: SettingsRouteId): boolean {
+  return (
+    route.includes('/') ||
+    route === 'appearance' ||
+    route === 'voice' ||
+    route === 'connectors' ||
+    route === 'network'
+  );
 }
 
 export interface SettingsModalProps {
@@ -249,7 +162,9 @@ export function SettingsModal({
   const { t, locale, setLocale, locales } = useI18n();
   const { announce } = useLiveAnnouncer();
   const { notifyWarning } = useActionFeedback();
-  const [route, setRoute] = useState<Exclude<SettingsRouteId, 'resources'>>(() =>
+  const preferredVoice = usePreferredLiveVoice();
+  const orbDefaultInteraction = useOrbDefaultInteraction();
+  const [route, setRoute] = useState<SettingsRouteId>(() =>
     resolveVisibleRoute(requestedRoute?.route),
   );
   const [savingLang, setSavingLang] = useState(false);
@@ -335,14 +250,23 @@ export function SettingsModal({
   }, [open]);
 
   const currentRoute = route;
-  const activeCategory = categoryOfRoute(currentRoute);
-  const isDetailRoute = currentRoute.includes('/') || currentRoute === 'network';
+  const isDetailRoute = isDetailSettingsRoute(currentRoute);
 
   const navigate = useCallback((next: SettingsRouteId) => {
     setRoute(resolveVisibleRoute(next));
   }, []);
 
   const effectiveThemePref: ThemePreference = themePreference ?? theme;
+  const themeLabel =
+    effectiveThemePref === 'light'
+      ? t('settings.appearance.light')
+      : effectiveThemePref === 'dark'
+        ? t('settings.appearance.dark')
+        : t('settings.appearance.auto');
+  const orbModeLabel =
+    orbDefaultInteraction === 'text'
+      ? t('settings.voice.orbModeText')
+      : t('settings.voice.orbModeVoice');
   const applyThemePref = (next: ThemePreference) => {
     if (onThemePreferenceChange) {
       onThemePreferenceChange(next);
@@ -406,9 +330,9 @@ export function SettingsModal({
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       {typeof document !== 'undefined' ? (
-        createPortal(<OverlayDragStrip zIndex={5002} />, document.body)
+        createPortal(<OverlayDragStrip zIndex={4452} />, document.body)
       ) : (
-        <OverlayDragStrip zIndex={5002} />
+        <OverlayDragStrip zIndex={4452} />
       )}
       <DialogContent
         layout="sheet"
@@ -420,42 +344,21 @@ export function SettingsModal({
         onEscapeKeyDown={(ev) => ev.preventDefault()}
         onPointerDownOutside={(ev) => {
           const target = (ev.detail?.originalEvent?.target ?? ev.target) as HTMLElement | null;
-          if (target?.closest?.('.hi0-overlay-drag-strip')) {
+          if (
+            target?.closest?.('.hi0-overlay-drag-strip') ||
+            target?.closest?.('.hi0-stmp__popover')
+          ) {
+            ev.preventDefault();
+          }
+        }}
+        onInteractOutside={(ev) => {
+          const target = (ev.detail?.originalEvent?.target ?? ev.target) as HTMLElement | null;
+          if (target?.closest?.('.hi0-stmp__popover')) {
             ev.preventDefault();
           }
         }}
       >
         <div className="hi0-macset">
-          {ENABLE_LEGACY_GUI_PREFS ? (
-            <aside className="hi0-macset__sidebar" aria-label={t('settings.sidebarAria')}>
-              <nav className="hi0-macset__nav" aria-label={t('settings.categoriesAria')}>
-                <div className="hi0-macset__nav-group-items">
-                  {NAV_CATEGORIES.map((cat) => {
-                    const selected = activeCategory === cat.id;
-                    return (
-                      <div key={cat.id} className="hi0-macset__nav-entry">
-                        <button
-                          type="button"
-                          className="hi0-macset__account-card"
-                          data-active={selected}
-                          onClick={() => navigate(cat.id)}
-                        >
-                          <span className="hi0-macset__account-mark" aria-hidden="true">
-                            {cat.icon}
-                          </span>
-                          <span className="hi0-macset__account-copy">
-                            <span className="hi0-macset__account-name">{t(cat.labelKey)}</span>
-                            <span className="hi0-macset__account-meta">{t(cat.subKey)}</span>
-                          </span>
-                        </button>
-                      </div>
-                    );
-                  })}
-                </div>
-              </nav>
-            </aside>
-          ) : null}
-
           {/* Unified Single-Column Preferences Sheet */}
           <div className="hi0-macset__main">
             <header className="hi0-macset__topbar">
@@ -520,7 +423,81 @@ export function SettingsModal({
                         </SurfaceErrorBoundary>
                       </section>
 
-                      {/* 2. System (External Agent Access + Language + Network & Firewall + Workspace + Updates + Licenses + Maintenance) */}
+                      {/* 2. Personalization & Integrations */}
+                      <section className="hi0-macset__section">
+                        <h3 className="hi0-macset__section-label">
+                          {t('settings.section.personalization')}
+                        </h3>
+                        <SurfaceErrorBoundary
+                          surfaceName={t('settings.section.personalization')}
+                          resetKey={currentRoute}
+                        >
+                          <div className="hi0-macset__group">
+                            <ChromeButton
+                              className="hi0-macset__row hi0-macset__row--drill"
+                              data-route-link="appearance"
+                              onClick={() => navigate('appearance')}
+                            >
+                              <span className="hi0-macset__row-text">
+                                <span className="hi0-macset__row-title">
+                                  {t('settings.cat.appearance')}
+                                </span>
+                                <span className="hi0-macset__row-sub">
+                                  {t('settings.appearance.rowDesc')}
+                                </span>
+                              </span>
+                              <span className="hi0-macset__row-right">
+                                <span>{themeLabel}</span>
+                                <ChevronRight size={14} aria-hidden="true" />
+                              </span>
+                            </ChromeButton>
+
+                            <ChromeButton
+                              className="hi0-macset__row hi0-macset__row--drill"
+                              data-route-link="voice"
+                              onClick={() => navigate('voice')}
+                            >
+                              <span className="hi0-macset__row-text">
+                                <span className="hi0-macset__row-title">
+                                  {t('settings.voice.rowTitle')}
+                                </span>
+                                <span className="hi0-macset__row-sub">
+                                  {t('settings.voice.rowDesc')}
+                                </span>
+                              </span>
+                              <span className="hi0-macset__row-right">
+                                <span>
+                                  {preferredVoice} · {orbModeLabel}
+                                </span>
+                                <ChevronRight size={14} aria-hidden="true" />
+                              </span>
+                            </ChromeButton>
+
+                            <ChromeButton
+                              className="hi0-macset__row hi0-macset__row--drill"
+                              data-route-link="connectors"
+                              onClick={() => navigate('connectors')}
+                            >
+                              <span className="hi0-macset__row-text">
+                                <span className="hi0-macset__row-title">
+                                  {t('settings.connectors.rowTitle')}
+                                </span>
+                                <span className="hi0-macset__row-sub">
+                                  {t('settings.connectors.rowDesc')}
+                                </span>
+                              </span>
+                              <span className="hi0-macset__row-right">
+                                <Badge size="sm" tone="neutral">
+                                  {t('settings.connectors.availableBadge', { count: 3 })}
+                                </Badge>
+                                <ChevronRight size={14} aria-hidden="true" />
+                              </span>
+                            </ChromeButton>
+                          </div>
+                        </SurfaceErrorBoundary>
+                      </section>
+
+                      {/* 3. System (External Agent Access + Language + Network & Firewall + About + Workspace + Updates + Diagnostics + Licenses + Maintenance) */}
                       <section className="hi0-macset__section">
                         <h3 className="hi0-macset__section-label">
                           {t('settings.section.system')}
@@ -610,23 +587,21 @@ export function SettingsModal({
                         </span>
                       </button>
 
-                      {ENABLE_LEGACY_GUI_PREFS ? (
-                        <button
-                          type="button"
-                          className="hi0-macset__row hi0-macset__row--drill"
-                          onClick={() => navigate('general/about')}
-                        >
-                          <span className="hi0-macset__row-text">
-                            <span className="hi0-macset__row-title">
-                              {t('settings.general.about')}
-                            </span>
+                      <ChromeButton
+                        className="hi0-macset__row hi0-macset__row--drill"
+                        data-route-link="general/about"
+                        onClick={() => navigate('general/about')}
+                      >
+                        <span className="hi0-macset__row-text">
+                          <span className="hi0-macset__row-title">
+                            {t('settings.general.about')}
                           </span>
-                          <span className="hi0-macset__row-right">
-                            <span>Hi0</span>
-                            <ChevronRight size={14} aria-hidden="true" />
-                          </span>
-                        </button>
-                      ) : null}
+                        </span>
+                        <span className="hi0-macset__row-right">
+                          <span className="hi0-macset__mono">Hi0 v{HI0_OS_VERSION}</span>
+                          <ChevronRight size={14} aria-hidden="true" />
+                        </span>
+                      </ChromeButton>
 
                       {workspaceDir ? (
                         <div className="hi0-macset__row">
@@ -899,25 +874,12 @@ export function SettingsModal({
                           </div>
                         </SurfaceErrorBoundary>
                       </section>
-
-                      {ENABLE_LEGACY_GUI_PREFS ? (
-                        <SurfaceErrorBoundary
-                          surfaceName={t('settings.route.general')}
-                          resetKey={currentRoute}
-                        >
-                          <ResourcesSettingsSection
-                            active={open && currentRoute === 'general'}
-                            restarting={restarting}
-                            onRestartVm={onRestartVm}
-                          />
-                        </SurfaceErrorBoundary>
-                      ) : null}
                     </>
                   ) : null}
 
                 {/* Network & Firewall */}
                 {currentRoute === 'network' ? (
-                  <NetworkSettingsSection
+                  <ResourcesSettingsSection
                     active={open && currentRoute === 'network'}
                     restarting={restarting}
                     onRestartVm={onRestartVm}
@@ -1251,8 +1213,8 @@ export function SettingsModal({
                   </div>
                 ) : null}
 
-                {/* ==================== Appearance & Wallpaper (retired to Agent control in v0.4.0) ==================== */}
-                {ENABLE_LEGACY_GUI_PREFS && currentRoute === 'appearance' ? (
+                {/* ==================== Appearance & Wallpaper ==================== */}
+                {currentRoute === 'appearance' ? (
                   <>
                     <div>
                       <h3 className="hi0-macset__section-label">
@@ -1346,8 +1308,13 @@ export function SettingsModal({
                   </>
                 ) : null}
 
-                {/* ==================== Legacy Hidden Sections ==================== */}
-                {ENABLE_CONNECTORS_SETTINGS_TAB && currentRoute === 'connectors' ? (
+                {/* ==================== Voice & Orb ==================== */}
+                {currentRoute === 'voice' ? (
+                  <VoiceAndOrbSettingsSection theme={theme} />
+                ) : null}
+
+                {/* ==================== Connectors ==================== */}
+                {currentRoute === 'connectors' ? (
                   <ConnectorsSettingsSection
                     active={open && currentRoute === 'connectors'}
                     onChanged={onAgentChanged}

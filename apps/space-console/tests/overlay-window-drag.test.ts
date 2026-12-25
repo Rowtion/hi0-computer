@@ -155,8 +155,8 @@ test('Quick Look, Settings, Launcher, and Agent Control shield mount OverlayDrag
   );
   assert.match(
     settingsSrc,
-    /<Dialog[\s\S]*?createPortal\(<OverlayDragStrip\s+zIndex=\{5002\}\s*\/>,\s*document\.body\)[\s\S]*?overlayClassName="hi0-macset-backdrop"/,
-    'SettingsModal must portal OverlayDragStrip to document.body above the Radix Dialog backdrop (5000) and sheet (5001)',
+    /<Dialog[\s\S]*?createPortal\(<OverlayDragStrip\s+zIndex=\{4452\}\s*\/>,\s*document\.body\)[\s\S]*?overlayClassName="hi0-macset-backdrop"/,
+    'SettingsModal must portal OverlayDragStrip to document.body above the Settings backdrop (4450) and sheet (4451)',
   );
   assert.match(
     settingsSrc,
