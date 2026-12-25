@@ -4,18 +4,22 @@ import { createHash, randomBytes } from 'node:crypto';
 import {
   chmodSync,
   closeSync,
+  constants as fsConstants,
   createReadStream,
   existsSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   readSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
+import * as fsp from 'node:fs/promises';
 import { cpus as osCpus, totalmem as osTotalmem } from 'node:os';
-import { join, posix, resolve } from 'node:path';
+import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { createGunzip } from 'node:zlib';
 import {
@@ -382,6 +386,321 @@ export interface GuestRootSpawnOptions {
   interactive?: boolean;
 }
 
+export type VmLifecycleState = 'running' | 'paused' | 'stopped';
+
+export type VmSnapshotArtifactType = 'oci-image' | 'oci-rootfs' | 'wsl-tar';
+
+export interface VmSnapshotInfo {
+  id: string;
+  name: string;
+  runtime: VmRuntimeKind;
+  vmName: string;
+  createdAt: string;
+  sizeBytes: number;
+  includesWorkspace: boolean;
+  artifactType: VmSnapshotArtifactType;
+  artifactRef: string;
+  stateDir?: string;
+  workspaceDir?: string;
+}
+
+export interface VmSnapshotLimits {
+  count: number;
+  maxCount: number;
+  totalBytes: number;
+  maxTotalBytes: number;
+  localMode: boolean;
+}
+
+export interface CreateVmSnapshotOptions {
+  name: string;
+  includeWorkspace?: boolean;
+}
+
+const DEFAULT_MAX_VM_SNAPSHOTS = 10;
+const DEFAULT_MAX_VM_SNAPSHOT_TOTAL_BYTES = 10 * 1024 * 1024 * 1024;
+const SAFE_SNAPSHOT_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}$/;
+const VM_PAUSED_MARKER_FILENAME = '.vm-paused';
+
+export class VmLifecycleError extends Error {
+  readonly code: string;
+  readonly statusCode: number;
+
+  constructor(message: string, code: string, statusCode = 400) {
+    super(message);
+    this.name = 'VmLifecycleError';
+    this.code = code;
+    this.statusCode = statusCode;
+  }
+}
+
+export function sanitizeSnapshotName(rawName: string): string {
+  const cleaned = rawName
+    .replace(/[\x00-\x1f\x7f]/g, ' ')
+    .replace(/[\\/]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 80);
+  return cleaned || 'Checkpoint';
+}
+
+function buildSnapshotId(name: string): string {
+  const slug = sanitizeSnapshotName(name)
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 32) || 'checkpoint';
+  const ts = new Date()
+    .toISOString()
+    .replace(/[-:]/g, '')
+    .replace(/\.\d+Z$/, 'Z');
+  const suffix = randomBytes(3).toString('hex');
+  return `snap-${ts}-${slug}-${suffix}`;
+}
+
+export function assertSafeSnapshotId(rawId: string): string {
+  const id = rawId.trim();
+  if (
+    !id ||
+    id === '.' ||
+    id === '..' ||
+    id.includes('..') ||
+    id.includes('/') ||
+    id.includes('\\') ||
+    !SAFE_SNAPSHOT_ID_RE.test(id)
+  ) {
+    throw new VmLifecycleError('Invalid snapshot identifier', 'INVALID_SNAPSHOT_ID', 400);
+  }
+  return id;
+}
+
+function isPathInsideOrEqual(candidate: string, root: string): boolean {
+  const normCandidate = resolve(candidate);
+  const normRoot = resolve(root);
+  if (normCandidate === normRoot) return true;
+  const rel = relative(normRoot, normCandidate);
+  return rel !== '' && !rel.startsWith('..') && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+const REFLINK_FALLBACK_ERROR_CODES = new Set(['ENOTSUP', 'EXDEV', 'ENOSYS', 'EPERM', 'EINVAL']);
+const DEFAULT_COPY_CONCURRENCY = 16;
+
+async function copyFileWithReflink(
+  srcPath: string,
+  destPath: string,
+  copyFileImpl: typeof fsp.copyFile = fsp.copyFile,
+): Promise<void> {
+  try {
+    await copyFileImpl(srcPath, destPath, fsConstants.COPYFILE_FICLONE);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code && REFLINK_FALLBACK_ERROR_CODES.has(code)) {
+      await copyFileImpl(srcPath, destPath);
+      return;
+    }
+    throw err;
+  }
+}
+
+export async function copyDirectoryTreeSafe(
+  srcDir: string,
+  destDir: string,
+  options: {
+    skipPaths?: readonly string[];
+    maxBytes?: number;
+    usedBytesRef?: { total: number };
+    concurrency?: number;
+    copyFile?: typeof fsp.copyFile;
+  } = {},
+): Promise<void> {
+  await fsp.mkdir(destDir, { recursive: true });
+  try {
+    await fsp.lstat(srcDir);
+  } catch {
+    return;
+  }
+  const resolvedSrcRoot = resolve(srcDir);
+  const skipResolved = (options.skipPaths ?? []).map((p) => resolve(p));
+  const usedBytesRef = options.usedBytesRef ?? { total: 0 };
+  const concurrency = Math.max(1, Math.floor(options.concurrency ?? DEFAULT_COPY_CONCURRENCY));
+  const copyFileImpl = options.copyFile ?? fsp.copyFile;
+  const inFlight = new Set<Promise<void>>();
+  let firstError: unknown = null;
+
+  const scheduleFileCopy = async (srcPath: string, destPath: string): Promise<void> => {
+    while (inFlight.size >= concurrency && !firstError) {
+      await Promise.race(inFlight);
+    }
+    if (firstError) return;
+    const task = (async () => {
+      await fsp.mkdir(dirname(destPath), { recursive: true });
+      await copyFileWithReflink(srcPath, destPath, copyFileImpl);
+    })()
+      .catch((err) => {
+        if (!firstError) {
+          firstError = err;
+        }
+      })
+      .finally(() => {
+        inFlight.delete(task);
+      });
+    inFlight.add(task);
+  };
+
+  const walk = async (currentSrc: string, currentDest: string): Promise<void> => {
+    if (firstError) return;
+    let entries: string[];
+    try {
+      entries = await fsp.readdir(currentSrc);
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (firstError) return;
+      const srcPath = join(currentSrc, entry);
+      const resolvedSrc = resolve(srcPath);
+      if (skipResolved.some((skip) => resolvedSrc === skip || isPathInsideOrEqual(resolvedSrc, skip))) {
+        continue;
+      }
+      let lst: Awaited<ReturnType<typeof fsp.lstat>>;
+      try {
+        lst = await fsp.lstat(srcPath);
+      } catch {
+        continue;
+      }
+      const destPath = join(currentDest, entry);
+      if (lst.isSymbolicLink()) {
+        // Preserve relative symlinks whose target remains strictly within `srcDir`
+        // (e.g. `node_modules/.bin/*`, `pnpm`, Python `venv`), while stripping any
+        // absolute or outside-root symlinks to prevent host path exfiltration / loops.
+        let linkTarget: string;
+        try {
+          linkTarget = await fsp.readlink(srcPath);
+        } catch {
+          continue;
+        }
+        if (!linkTarget || isAbsolute(linkTarget)) {
+          continue;
+        }
+        const resolvedTarget = resolve(dirname(srcPath), linkTarget);
+        if (!isPathInsideOrEqual(resolvedTarget, resolvedSrcRoot)) {
+          continue;
+        }
+        await fsp.mkdir(dirname(destPath), { recursive: true });
+        try {
+          await fsp.symlink(linkTarget, destPath);
+        } catch {
+          // Best-effort symlink copy on filesystems without symlink permissions
+        }
+        continue;
+      }
+      if (lst.isDirectory()) {
+        await fsp.mkdir(destPath, { recursive: true });
+        await walk(srcPath, destPath);
+      } else if (lst.isFile()) {
+        usedBytesRef.total += lst.size;
+        if (options.maxBytes !== undefined && usedBytesRef.total > options.maxBytes) {
+          throw new VmLifecycleError(
+            'Checkpoint storage budget reached while copying host directories. Delete older checkpoints or exclude workspace files.',
+            'SNAPSHOT_STORAGE_LIMIT_REACHED',
+            400,
+          );
+        }
+        await scheduleFileCopy(srcPath, destPath);
+      }
+    }
+  };
+
+  try {
+    await walk(srcDir, destDir);
+  } catch (err) {
+    if (!firstError) {
+      firstError = err;
+    }
+  } finally {
+    if (inFlight.size > 0) {
+      await Promise.allSettled(inFlight);
+    }
+  }
+  if (firstError) {
+    throw firstError;
+  }
+}
+
+interface StagedDirectoryRestore {
+  commit: () => Promise<void>;
+  rollback: () => Promise<void>;
+}
+
+export async function restoreDirectoryTreeStaged(
+  snapshotSourceDir: string,
+  targetDir: string,
+  options?: {
+    concurrency?: number;
+    copyFile?: typeof fsp.copyFile;
+  },
+): Promise<StagedDirectoryRestore> {
+  const resolvedTarget = resolve(targetDir);
+  const parent = dirname(resolvedTarget);
+  await fsp.mkdir(parent, { recursive: true });
+  const token = `${Date.now()}-${randomBytes(3).toString('hex')}`;
+  const stagedDir = join(parent, `.hi0-restore-stage-${token}`);
+  const backupDir = join(parent, `.hi0-restore-backup-${token}`);
+  let swapped = false;
+  let hadExisting = false;
+
+  try {
+    await copyDirectoryTreeSafe(snapshotSourceDir, stagedDir, options);
+    if (existsSync(resolvedTarget)) {
+      hadExisting = true;
+      renameSync(resolvedTarget, backupDir);
+    }
+    renameSync(stagedDir, resolvedTarget);
+    swapped = true;
+  } catch (err) {
+    try {
+      await fsp.rm(stagedDir, { recursive: true, force: true });
+    } catch {
+      // Ignore cleanup errors
+    }
+    if (hadExisting && !existsSync(resolvedTarget) && existsSync(backupDir)) {
+      try {
+        renameSync(backupDir, resolvedTarget);
+      } catch {
+        // Ignore rollback failure
+      }
+    }
+    throw err;
+  }
+
+  return {
+    commit: async () => {
+      if (existsSync(backupDir)) {
+        try {
+          await fsp.rm(backupDir, { recursive: true, force: true });
+        } catch {
+          // Best-effort cleanup
+        }
+      }
+    },
+    rollback: async () => {
+      if (!swapped) return;
+      try {
+        await fsp.rm(resolvedTarget, { recursive: true, force: true });
+      } catch {
+        // Ignore
+      }
+      if (hadExisting && existsSync(backupDir)) {
+        try {
+          renameSync(backupDir, resolvedTarget);
+        } catch {
+          // Ignore
+        }
+      }
+    },
+  };
+}
+
 export interface VmStatus {
   runtime: VmRuntimeKind;
   vmName: string;
@@ -389,6 +708,7 @@ export interface VmStatus {
   guestArch?: GuestArch;
   vmRunning: boolean;
   waylandReady: boolean;
+  lifecycleState?: VmLifecycleState;
   firewallActive?: boolean;
   blockedCidrs?: string[];
   resources?: RuntimeResources;
@@ -406,6 +726,7 @@ export interface VmDriverOptions {
   guestArch?: GuestArch;
   displayPort?: number;
   launcherPort?: number;
+  audioPort?: number;
   memory?: string;
   shmSize?: string;
   cpus?: number;
@@ -442,6 +763,10 @@ export interface VmDriverOptions {
   shellDispatcherProxyEnvPath?: string;
   /** Short-lived TTL (ms) for per-boot readiness and running-state probe caching (default: 5000ms). */
   probeCacheTtlMs?: number;
+  /** Maximum number of retained VM checkpoints (default: 10). */
+  maxSnapshots?: number;
+  /** Maximum total bytes allowed across all retained VM checkpoints (default: 10 GiB). */
+  maxSnapshotTotalBytes?: number;
 }
 
 export const DEFAULT_APPS: GuestAppInfo[] = [
@@ -590,6 +915,7 @@ export abstract class BaseHttpGuestVmDriver {
   readonly image: string;
   displayPort: number;
   launcherPort: number;
+  audioPort: number;
   memory: string;
   readonly shmSize: string;
   cpus: number;
@@ -610,6 +936,8 @@ export abstract class BaseHttpGuestVmDriver {
   private systemStartedCache: { expiresAt: number } | null = null;
   private pendingSystemStarted: Promise<void> | null = null;
   private vmRunningCache: { value: boolean; expiresAt: number } | null = null;
+  private cdpTargetsUnsupported = false;
+  private cdpTargetsCacheGeneration = 0;
 
   protected appliedCpus: number;
   protected appliedMemory: string;
@@ -626,6 +954,10 @@ export abstract class BaseHttpGuestVmDriver {
   private cachedStatusAt = 0;
   private shellDispatcher: ShellDispatcher | null = null;
   private lifecycleTail: Promise<unknown> = Promise.resolve();
+  protected paused = false;
+  protected activeImageOverride: string | null = null;
+  readonly maxSnapshots: number;
+  readonly maxSnapshotTotalBytes: number;
 
   constructor(options: VmDriverOptions = {}) {
     const dynamicQuota = computeDynamicResourceQuota(
@@ -641,6 +973,7 @@ export abstract class BaseHttpGuestVmDriver {
     this.guestArch = options.guestArch ?? getDefaultGuestArch();
     this.displayPort = options.displayPort ?? 18080;
     this.launcherPort = options.launcherPort ?? 18081;
+    this.audioPort = options.audioPort ?? (options.localMode ? 48082 : 18082);
     this.memory = options.memory ?? `${dynamicQuota.memoryGb}G`;
     this.shmSize = options.shmSize ?? '512M';
     this.cpus = options.cpus ?? dynamicQuota.cpuCores;
@@ -667,6 +1000,19 @@ export abstract class BaseHttpGuestVmDriver {
         ? Math.max(0, options.shellDispatcherIdleTimeoutMs)
         : 5 * 60_000;
     this.shellDispatcherProxyEnvPath = options.shellDispatcherProxyEnvPath;
+    this.maxSnapshots =
+      typeof options.maxSnapshots === 'number' &&
+      Number.isInteger(options.maxSnapshots) &&
+      options.maxSnapshots > 0
+        ? options.maxSnapshots
+        : DEFAULT_MAX_VM_SNAPSHOTS;
+    this.maxSnapshotTotalBytes =
+      typeof options.maxSnapshotTotalBytes === 'number' &&
+      Number.isFinite(options.maxSnapshotTotalBytes) &&
+      options.maxSnapshotTotalBytes > 0
+        ? Math.floor(options.maxSnapshotTotalBytes)
+        : DEFAULT_MAX_VM_SNAPSHOT_TOTAL_BYTES;
+    this.paused = this.readPausedMarker();
     this.appliedCpus = this.cpus;
     this.appliedMemory = this.memory;
     if (options.launcherToken !== undefined) {
@@ -824,12 +1170,15 @@ export abstract class BaseHttpGuestVmDriver {
     }
   }
 
-  setMappedPorts(displayPort: number, launcherPort: number): void {
+  setMappedPorts(displayPort: number, launcherPort: number, audioPort?: number): void {
     if (Number.isInteger(displayPort) && displayPort > 0) {
       this.displayPort = displayPort;
     }
     if (Number.isInteger(launcherPort) && launcherPort > 0) {
       this.launcherPort = launcherPort;
+    }
+    if (audioPort !== undefined && Number.isInteger(audioPort) && audioPort > 0) {
+      this.audioPort = audioPort;
     }
   }
 
@@ -860,8 +1209,14 @@ export abstract class BaseHttpGuestVmDriver {
     return Boolean(this.systemStartedCache && this.isProbeCacheFresh(this.systemStartedCache.expiresAt));
   }
 
+  isCdpTargetsKnownUnsupported(): boolean {
+    return this.cdpTargetsUnsupported;
+  }
+
   invalidateProbeCache(opts?: { keepEngine?: boolean }): void {
     this.vmRunningCache = null;
+    this.cdpTargetsUnsupported = false;
+    this.cdpTargetsCacheGeneration += 1;
     if (!opts?.keepEngine) {
       this.engineDiagnosticsCache = null;
       this.pendingEngineDiagnostics = null;
@@ -875,11 +1230,29 @@ export abstract class BaseHttpGuestVmDriver {
   abstract hasImage(imageRef?: string): Promise<boolean>;
   abstract loadImageArchive(tarPath: string, signal?: AbortSignal): Promise<void>;
   abstract isVmRunning(): Promise<boolean>;
-  abstract inspectRunningMappedPorts(): Promise<{ displayPort: number; launcherPort: number } | null>;
+  abstract inspectRunningMappedPorts(): Promise<{
+    displayPort: number;
+    launcherPort: number;
+    audioPort?: number;
+  } | null>;
   protected abstract ensureGuestStartedUnlocked(): Promise<{ recreated: boolean }>;
   protected abstract restartGuestUnlocked(): Promise<void>;
   protected abstract stopAndRemoveGuestUnlocked(): Promise<void>;
   protected abstract removeStoppedGuestUnlocked(): Promise<void>;
+  protected abstract pauseGuestUnlocked(): Promise<void>;
+  protected abstract resumeGuestUnlocked(): Promise<void>;
+  protected abstract createRuntimeSnapshotUnlocked(
+    snapshotId: string,
+    snapshotDir: string,
+  ): Promise<{ artifactType: VmSnapshotArtifactType; artifactRef: string; runtimeBytes: number }>;
+  protected abstract restoreRuntimeSnapshotUnlocked(
+    manifest: VmSnapshotInfo,
+    snapshotDir: string,
+  ): Promise<void>;
+  protected abstract deleteRuntimeSnapshotUnlocked(
+    manifest: VmSnapshotInfo,
+    snapshotDir: string,
+  ): Promise<void>;
   protected abstract buildShellExecSpec(
     command: string,
     resolvedCwd: string,
@@ -1390,6 +1763,7 @@ export abstract class BaseHttpGuestVmDriver {
               }
             }
           }
+          this.setPausedState(false);
           return this.recordCachedStatus({
             runtime: this.runtime,
             vmName: this.vmName,
@@ -1397,6 +1771,7 @@ export abstract class BaseHttpGuestVmDriver {
             guestArch: this.guestArch,
             vmRunning: true,
             waylandReady: true,
+            lifecycleState: 'running',
             firewallActive,
             blockedCidrs,
             ...(health.resources ? { resources: health.resources } : {}),
@@ -1475,6 +1850,7 @@ export abstract class BaseHttpGuestVmDriver {
     const job = (async (): Promise<VmStatus> => {
       const health = await this.fetchGuestHealth();
       if (health !== null) {
+        this.setPausedState(false);
         const healthyStatus: VmStatus = {
           runtime: this.runtime,
           vmName: this.vmName,
@@ -1482,6 +1858,7 @@ export abstract class BaseHttpGuestVmDriver {
           guestArch: this.guestArch,
           vmRunning: true,
           waylandReady: Boolean(health.waylandReady),
+          lifecycleState: 'running',
           firewallActive: health.firewallActive,
           blockedCidrs: health.blockedCidrs,
           ...(health.resources ? { resources: health.resources } : {}),
@@ -1509,6 +1886,14 @@ export abstract class BaseHttpGuestVmDriver {
         this.cachedHealthyStatus = null;
       }
       const running = await this.isVmRunning();
+      if (running) {
+        this.setPausedState(false);
+      }
+      const lifecycleState: VmLifecycleState = running
+        ? 'running'
+        : this.paused
+          ? 'paused'
+          : 'stopped';
       const result: VmStatus = {
         runtime: this.runtime,
         vmName: this.vmName,
@@ -1516,6 +1901,7 @@ export abstract class BaseHttpGuestVmDriver {
         guestArch: this.guestArch,
         vmRunning: running,
         waylandReady: false,
+        lifecycleState,
         firewallActive: false,
         blockedCidrs: [],
         workspaceDir: this.workspaceDir,
@@ -1639,12 +2025,22 @@ export abstract class BaseHttpGuestVmDriver {
 
   async cdpTargets(cdpPort?: number): Promise<CdpTarget[]> {
     const validPort = this.validateOptionalCdpPort(cdpPort);
+    if (this.cdpTargetsUnsupported) {
+      return [];
+    }
+    const generation = this.cdpTargetsCacheGeneration;
     const query = validPort !== undefined ? `?port=${encodeURIComponent(String(validPort))}` : '';
     const res = await fetch(`http://127.0.0.1:${this.launcherPort}/cdp/targets${query}`, {
       headers: this.launcherHeaders(),
       signal: AbortSignal.timeout(5_000),
     });
     if (!res.ok) {
+      if (
+        (res.status === 404 || res.status === 405 || res.status === 501) &&
+        generation === this.cdpTargetsCacheGeneration
+      ) {
+        this.cdpTargetsUnsupported = true;
+      }
       return [];
     }
     const body = (await res.json()) as { ok?: boolean; targets?: CdpTarget[] };
@@ -2350,6 +2746,7 @@ export abstract class BaseHttpGuestVmDriver {
     this.resetShellDispatcher();
     this.invalidateProbeCache();
     try {
+      this.setPausedState(false);
       this.shellPromptApplied = false;
       this.ensureHostDirs();
       await this.ensureSystemStarted();
@@ -2377,6 +2774,8 @@ export abstract class BaseHttpGuestVmDriver {
     this.resetShellDispatcher();
     this.invalidateProbeCache();
     try {
+      this.setPausedState(false);
+      this.activeImageOverride = null;
       await this.stopAndRemoveGuestUnlocked();
       return await this.ensureRunningUnlocked();
     } catch (err) {
@@ -2385,6 +2784,396 @@ export abstract class BaseHttpGuestVmDriver {
       this.invalidateProbeCache();
       throw err;
     }
+  }
+
+  protected getPausedMarkerPath(): string {
+    return join(this.baseDataDir, VM_PAUSED_MARKER_FILENAME);
+  }
+
+  protected readPausedMarker(): boolean {
+    if (this.localMode) return false;
+    try {
+      return existsSync(this.getPausedMarkerPath());
+    } catch {
+      return false;
+    }
+  }
+
+  isPaused(): boolean {
+    return this.paused && !this.localMode;
+  }
+
+  protected setPausedState(paused: boolean): void {
+    this.paused = paused;
+    if (this.localMode) return;
+    const markerPath = this.getPausedMarkerPath();
+    try {
+      if (paused) {
+        mkdirSync(this.baseDataDir, { recursive: true });
+        writeFileSync(
+          markerPath,
+          `${JSON.stringify({ pausedAt: new Date().toISOString(), vmName: this.vmName })}\n`,
+          { encoding: 'utf8', mode: 0o600 },
+        );
+      } else {
+        rmSync(markerPath, { force: true });
+      }
+    } catch {
+      // Non-fatal in ephemeral or read-only test dirs
+    }
+  }
+
+  getSnapshotsRootDir(): string {
+    return resolve(join(this.baseDataDir, 'snapshots'));
+  }
+
+  protected resolveSnapshotDir(rawId: string): { id: string; dir: string } {
+    const id = assertSafeSnapshotId(rawId);
+    const root = this.getSnapshotsRootDir();
+    const dir = resolve(join(root, id));
+    const rel = relative(root, dir);
+    if (!rel || rel.startsWith('..') || rel.includes('/') || rel.includes('\\')) {
+      throw new VmLifecycleError('Snapshot path escapes snapshot storage directory', 'INVALID_SNAPSHOT_ID', 400);
+    }
+    return { id, dir };
+  }
+
+  protected readSnapshotManifest(snapshotDir: string): VmSnapshotInfo | null {
+    const manifestPath = join(snapshotDir, 'manifest.json');
+    if (!existsSync(manifestPath)) return null;
+    try {
+      const parsed = JSON.parse(readFileSync(manifestPath, 'utf8')) as Partial<VmSnapshotInfo>;
+      if (
+        !parsed ||
+        typeof parsed.id !== 'string' ||
+        typeof parsed.name !== 'string' ||
+        typeof parsed.runtime !== 'string' ||
+        typeof parsed.createdAt !== 'string' ||
+        typeof parsed.artifactType !== 'string' ||
+        typeof parsed.artifactRef !== 'string'
+      ) {
+        return null;
+      }
+      assertSafeSnapshotId(parsed.id);
+      return {
+        id: parsed.id,
+        name: parsed.name,
+        runtime: parsed.runtime as VmRuntimeKind,
+        vmName: typeof parsed.vmName === 'string' ? parsed.vmName : this.vmName,
+        createdAt: parsed.createdAt,
+        sizeBytes: typeof parsed.sizeBytes === 'number' && Number.isFinite(parsed.sizeBytes) ? parsed.sizeBytes : 0,
+        includesWorkspace: Boolean(parsed.includesWorkspace),
+        artifactType: parsed.artifactType as VmSnapshotArtifactType,
+        artifactRef: parsed.artifactRef,
+        ...(typeof parsed.stateDir === 'string' ? { stateDir: parsed.stateDir } : {}),
+        ...(typeof parsed.workspaceDir === 'string' ? { workspaceDir: parsed.workspaceDir } : {}),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async pause(): Promise<VmStatus> {
+    return this.runSerializedLifecycle(() => this.pauseUnlocked());
+  }
+
+  protected async pauseUnlocked(): Promise<VmStatus> {
+    if (this.localMode) {
+      throw new VmLifecycleError(
+        'VM pause is disabled in cloud local mode',
+        'LOCAL_MODE_UNSUPPORTED',
+        400,
+      );
+    }
+    this.invalidateStatusCache();
+    this.resetShellDispatcher();
+    this.invalidateProbeCache({ keepEngine: true });
+    try {
+      await this.ensureSystemStarted();
+      await this.pauseGuestUnlocked();
+      this.setPausedState(true);
+      this.setCachedVmRunning(false);
+      const pausedStatus: VmStatus = {
+        runtime: this.runtime,
+        vmName: this.vmName,
+        image: this.image,
+        guestArch: this.guestArch,
+        vmRunning: false,
+        waylandReady: false,
+        lifecycleState: 'paused',
+        firewallActive: false,
+        blockedCidrs: [],
+        workspaceDir: this.workspaceDir,
+        linkedFolders: this.linkedFolders,
+        apps: DEFAULT_APPS,
+      };
+      return this.recordCachedStatus(pausedStatus);
+    } catch (err) {
+      this.invalidateStatusCache();
+      this.resetShellDispatcher();
+      this.invalidateProbeCache({ keepEngine: true });
+      throw err;
+    }
+  }
+
+  async resume(): Promise<VmStatus> {
+    return this.runSerializedLifecycle(() => this.resumeUnlocked());
+  }
+
+  protected async resumeUnlocked(): Promise<VmStatus> {
+    if (this.localMode) {
+      throw new VmLifecycleError(
+        'VM resume is disabled in cloud local mode',
+        'LOCAL_MODE_UNSUPPORTED',
+        400,
+      );
+    }
+    this.invalidateStatusCache();
+    this.resetShellDispatcher();
+    this.invalidateProbeCache({ keepEngine: true });
+    try {
+      this.shellPromptApplied = false;
+      this.ensureHostDirs();
+      await this.ensureSystemStarted();
+      await this.resumeGuestUnlocked();
+      this.setPausedState(false);
+      return await this.waitForGuestReadyUnlocked();
+    } catch (err) {
+      this.invalidateStatusCache();
+      this.resetShellDispatcher();
+      this.invalidateProbeCache({ keepEngine: true });
+      throw err;
+    }
+  }
+
+  async listSnapshots(): Promise<VmSnapshotInfo[]> {
+    const root = this.getSnapshotsRootDir();
+    if (!existsSync(root)) return [];
+    let entries: string[];
+    try {
+      entries = readdirSync(root);
+    } catch {
+      return [];
+    }
+    const items: VmSnapshotInfo[] = [];
+    for (const entry of entries) {
+      if (!SAFE_SNAPSHOT_ID_RE.test(entry)) continue;
+      const snapDir = join(root, entry);
+      const manifest = this.readSnapshotManifest(snapDir);
+      if (manifest) {
+        items.push(manifest);
+      }
+    }
+    items.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    return items;
+  }
+
+  async getSnapshotLimits(): Promise<VmSnapshotLimits> {
+    const snapshots = await this.listSnapshots();
+    const totalBytes = snapshots.reduce((sum, item) => sum + Math.max(0, item.sizeBytes), 0);
+    return {
+      count: snapshots.length,
+      maxCount: this.maxSnapshots,
+      totalBytes,
+      maxTotalBytes: this.maxSnapshotTotalBytes,
+      localMode: this.localMode,
+    };
+  }
+
+  async createSnapshot(options: CreateVmSnapshotOptions): Promise<VmSnapshotInfo> {
+    return this.runSerializedLifecycle(() => this.createSnapshotUnlocked(options));
+  }
+
+  protected async createSnapshotUnlocked(
+    options: CreateVmSnapshotOptions,
+  ): Promise<VmSnapshotInfo> {
+    if (this.localMode) {
+      throw new VmLifecycleError(
+        'Checkpoints are disabled in cloud local mode',
+        'LOCAL_MODE_UNSUPPORTED',
+        400,
+      );
+    }
+    const limits = await this.getSnapshotLimits();
+    if (limits.count >= limits.maxCount) {
+      throw new VmLifecycleError(
+        `Checkpoint limit reached (${limits.count}/${limits.maxCount}). Delete an older checkpoint before creating a new one.`,
+        'SNAPSHOT_LIMIT_REACHED',
+        400,
+      );
+    }
+    if (limits.totalBytes >= limits.maxTotalBytes) {
+      throw new VmLifecycleError(
+        'Checkpoint storage budget reached. Delete older checkpoints before creating a new one.',
+        'SNAPSHOT_STORAGE_LIMIT_REACHED',
+        400,
+      );
+    }
+
+    const name = sanitizeSnapshotName(options.name ?? '');
+    const includeWorkspace = Boolean(options.includeWorkspace);
+    const id = buildSnapshotId(name);
+    const { dir: snapshotDir } = this.resolveSnapshotDir(id);
+    const snapshotsRoot = this.getSnapshotsRootDir();
+
+    this.ensureHostDirs();
+    await this.ensureSystemStarted();
+    mkdirSync(snapshotDir, { recursive: true });
+
+    try {
+      const runtimeSnap = await this.createRuntimeSnapshotUnlocked(id, snapshotDir);
+      const remainingHostBudgetBytes = Math.max(
+        0,
+        limits.maxTotalBytes - limits.totalBytes - Math.max(0, runtimeSnap.runtimeBytes),
+      );
+      const usedBytesRef = { total: 0 };
+
+      // Snapshot userStateDir
+      const stateRelDir = 'user-state';
+      await copyDirectoryTreeSafe(this.userStateDir, join(snapshotDir, stateRelDir), {
+        skipPaths: [snapshotsRoot],
+        maxBytes: remainingHostBudgetBytes,
+        usedBytesRef,
+      });
+
+      // Optionally snapshot workspaceDir
+      let workspaceRelDir: string | undefined;
+      if (includeWorkspace) {
+        workspaceRelDir = 'workspace';
+        await copyDirectoryTreeSafe(this.workspaceDir, join(snapshotDir, workspaceRelDir), {
+          skipPaths: [snapshotsRoot],
+          maxBytes: remainingHostBudgetBytes,
+          usedBytesRef,
+        });
+      }
+
+      const sizeBytes = usedBytesRef.total + Math.max(0, runtimeSnap.runtimeBytes);
+
+      const manifest: VmSnapshotInfo = {
+        id,
+        name,
+        runtime: this.runtime,
+        vmName: this.vmName,
+        createdAt: new Date().toISOString(),
+        sizeBytes,
+        includesWorkspace: includeWorkspace,
+        artifactType: runtimeSnap.artifactType,
+        artifactRef: runtimeSnap.artifactRef,
+        stateDir: stateRelDir,
+        ...(workspaceRelDir ? { workspaceDir: workspaceRelDir } : {}),
+      };
+
+      const tmpManifest = join(snapshotDir, 'manifest.json.tmp');
+      const finalManifest = join(snapshotDir, 'manifest.json');
+      writeFileSync(tmpManifest, `${JSON.stringify(manifest, null, 2)}\n`, {
+        encoding: 'utf8',
+        mode: 0o600,
+      });
+      renameSync(tmpManifest, finalManifest);
+      return manifest;
+    } catch (err) {
+      try {
+        await fsp.rm(snapshotDir, { recursive: true, force: true });
+      } catch {
+        // Ignore cleanup errors
+      }
+      throw err;
+    }
+  }
+
+  async restoreSnapshot(snapshotId: string): Promise<VmStatus> {
+    return this.runSerializedLifecycle(() => this.restoreSnapshotUnlocked(snapshotId));
+  }
+
+  protected async restoreSnapshotUnlocked(snapshotId: string): Promise<VmStatus> {
+    if (this.localMode) {
+      throw new VmLifecycleError(
+        'Checkpoint restore is disabled in cloud local mode',
+        'LOCAL_MODE_UNSUPPORTED',
+        400,
+      );
+    }
+    const { dir: snapshotDir } = this.resolveSnapshotDir(snapshotId);
+    const manifest = this.readSnapshotManifest(snapshotDir);
+    if (!manifest) {
+      throw new VmLifecycleError(`Checkpoint "${snapshotId}" not found`, 'SNAPSHOT_NOT_FOUND', 404);
+    }
+    if (manifest.runtime !== this.runtime) {
+      throw new VmLifecycleError(
+        `Checkpoint "${manifest.name}" was created for ${manifest.runtime} and cannot be restored on ${this.runtime}`,
+        'SNAPSHOT_RUNTIME_MISMATCH',
+        400,
+      );
+    }
+
+    this.invalidateStatusCache();
+    this.resetShellDispatcher();
+    this.invalidateProbeCache({ keepEngine: true });
+    await this.ensureSystemStarted();
+
+    const rollbacks: StagedDirectoryRestore[] = [];
+    try {
+      // Stage host state and optional workspace directories with rollback backups first
+      if (manifest.stateDir) {
+        const srcState = join(snapshotDir, manifest.stateDir);
+        if (existsSync(srcState)) {
+          rollbacks.push(await restoreDirectoryTreeStaged(srcState, this.userStateDir));
+        }
+      }
+      if (manifest.includesWorkspace && manifest.workspaceDir) {
+        const srcWorkspace = join(snapshotDir, manifest.workspaceDir);
+        if (existsSync(srcWorkspace)) {
+          rollbacks.push(await restoreDirectoryTreeStaged(srcWorkspace, this.workspaceDir));
+        }
+      }
+
+      this.ensureHostDirs();
+      await this.restoreRuntimeSnapshotUnlocked(manifest, snapshotDir);
+
+      for (const tx of rollbacks) {
+        await tx.commit();
+      }
+      this.setPausedState(false);
+      this.shellPromptApplied = false;
+      this.appliedCpus = this.cpus;
+      this.appliedMemory = this.memory;
+      return await this.waitForGuestReadyUnlocked();
+    } catch (err) {
+      for (const tx of rollbacks.reverse()) {
+        await tx.rollback();
+      }
+      this.invalidateStatusCache();
+      this.resetShellDispatcher();
+      this.invalidateProbeCache({ keepEngine: true });
+      throw err;
+    }
+  }
+
+  async deleteSnapshot(snapshotId: string): Promise<{ deleted: boolean; id: string }> {
+    return this.runSerializedLifecycle(() => this.deleteSnapshotUnlocked(snapshotId));
+  }
+
+  protected async deleteSnapshotUnlocked(
+    snapshotId: string,
+  ): Promise<{ deleted: boolean; id: string }> {
+    if (this.localMode) {
+      throw new VmLifecycleError(
+        'Checkpoint deletion is disabled in cloud local mode',
+        'LOCAL_MODE_UNSUPPORTED',
+        400,
+      );
+    }
+    const { id, dir: snapshotDir } = this.resolveSnapshotDir(snapshotId);
+    const manifest = this.readSnapshotManifest(snapshotDir);
+    if (!manifest) {
+      throw new VmLifecycleError(`Checkpoint "${id}" not found`, 'SNAPSHOT_NOT_FOUND', 404);
+    }
+    try {
+      await this.deleteRuntimeSnapshotUnlocked(manifest, snapshotDir);
+    } finally {
+      await fsp.rm(snapshotDir, { recursive: true, force: true });
+    }
+    return { deleted: true, id };
   }
 }
 
@@ -2426,7 +3215,7 @@ function isContainerNotFoundError(err: unknown): boolean {
 export interface OciContainerState {
   exists: boolean;
   running: boolean;
-  mappedPorts: { displayPort: number; launcherPort: number } | null;
+  mappedPorts: { displayPort: number; launcherPort: number; audioPort?: number } | null;
 }
 
 export interface OciContainerProbeResult {
@@ -2455,7 +3244,7 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
     hostPath: string;
     readOnly: boolean;
   }>;
-  abstract buildContainerRunArgs(): string[];
+  abstract buildContainerRunArgs(imageOverride?: string): string[];
 
   override invalidateProbeCache(opts?: { keepEngine?: boolean }): void {
     super.invalidateProbeCache(opts);
@@ -2473,7 +3262,11 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
       return {
         exists: running,
         running,
-        mappedPorts: { displayPort: this.displayPort, launcherPort: this.launcherPort },
+        mappedPorts: {
+          displayPort: this.displayPort,
+          launcherPort: this.launcherPort,
+          audioPort: this.audioPort,
+        },
       };
     }
     if (
@@ -2514,9 +3307,17 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
     return state.running;
   }
 
-  async inspectRunningMappedPorts(): Promise<{ displayPort: number; launcherPort: number } | null> {
+  async inspectRunningMappedPorts(): Promise<{
+    displayPort: number;
+    launcherPort: number;
+    audioPort?: number;
+  } | null> {
     if (this.localMode) {
-      return { displayPort: this.displayPort, launcherPort: this.launcherPort };
+      return {
+        displayPort: this.displayPort,
+        launcherPort: this.launcherPort,
+        audioPort: this.audioPort,
+      };
     }
     const state = await this.inspectContainerState();
     return state.running ? state.mappedPorts : null;
@@ -2537,6 +3338,7 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
       shmSize: this.shmSize,
       displayPort: this.displayPort,
       launcherPort: this.launcherPort,
+      audioPort: this.audioPort,
       workspaceDir: this.workspaceDir,
       appsDir: this.appsDir,
       userStateDir: this.userStateDir,
@@ -2804,6 +3606,45 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
     await this.execContainerCli(['start', this.vmName], 60_000);
     this.invalidateContainerStateCache();
     return true;
+  }
+
+  protected async pauseGuestUnlocked(): Promise<void> {
+    this.clearCachedStatus();
+    this.resetShellDispatcher();
+    this.cleanupLauncherSecretFile();
+    this.invalidateContainerStateCache();
+    try {
+      await this.execContainerCli([...this.stopCommandArgs, this.vmName], 20_000);
+    } catch (err) {
+      if (!isContainerNotFoundError(err)) {
+        throw err;
+      }
+    }
+    this.invalidateContainerStateCache();
+  }
+
+  protected async resumeGuestUnlocked(): Promise<void> {
+    this.clearCachedStatus();
+    const state = await this.inspectContainerState({ bypassCache: true });
+    if (state.running) {
+      return;
+    }
+    if (state.exists && !this.hasPendingQuotaChange()) {
+      this.rotateLauncherToken();
+      this.writeLauncherSecretFile();
+      try {
+        await this.execContainerCli(['start', this.vmName], 60_000);
+        this.appliedCpus = this.cpus;
+        this.appliedMemory = this.memory;
+        this.invalidateContainerStateCache();
+        return;
+      } catch (err) {
+        this.cleanupLauncherSecretFile();
+        this.invalidateContainerStateCache();
+        throw err;
+      }
+    }
+    await this.ensureGuestStartedUnlocked();
   }
 
   protected async restartGuestUnlocked(): Promise<void> {
@@ -3075,7 +3916,7 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
     return result;
   }
 
-  buildContainerRunArgs(): string[] {
+  buildContainerRunArgs(imageOverride?: string): string[] {
     const launcherSecretDir = this.launcherToken ? this.getLauncherSecretDirPath() : null;
     const coreMountPaths: Array<[string, string]> = [
       ['workspaceDir', this.workspaceDir],
@@ -3110,6 +3951,8 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
       `127.0.0.1:${this.displayPort}:48080`,
       '-p',
       `127.0.0.1:${this.launcherPort}:48081`,
+      '-p',
+      `127.0.0.1:${this.audioPort}:48082`,
       ...this.getContainerEnvArgs(),
       '--mount',
       `type=virtiofs,source=${this.workspaceDir},target=/workspace`,
@@ -3130,8 +3973,153 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
         `type=virtiofs,source=${folder.hostPath},target=/projects/${folder.mountName}${folder.readOnly ? ',readonly' : ''}`,
       );
     }
-    args.push(this.image);
+    args.push(imageOverride ?? this.activeImageOverride ?? this.image);
     return args;
+  }
+
+  private getSnapshotImageRef(snapshotId: string): string {
+    return `hi0-snapshot:${snapshotId.toLowerCase()}`;
+  }
+
+  private parseInspectedImageSizeBytes(raw: string): number {
+    const trimmed = raw.trim();
+    if (!trimmed) return 0;
+    if (/^\d+$/.test(trimmed)) {
+      const parsed = Number.parseInt(trimmed, 10);
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+    }
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      const entry = (Array.isArray(parsed) ? parsed[0] : parsed) as Record<string, unknown> | undefined;
+      if (!entry || typeof entry !== 'object') return 0;
+      const directSize =
+        typeof entry.size === 'number'
+          ? entry.size
+          : typeof entry.Size === 'number'
+            ? entry.Size
+            : undefined;
+      if (directSize !== undefined && Number.isFinite(directSize) && directSize > 0) {
+        return directSize;
+      }
+      const indexObj = entry.index as Record<string, unknown> | undefined;
+      if (indexObj && typeof indexObj.size === 'number' && Number.isFinite(indexObj.size) && indexObj.size > 0) {
+        return indexObj.size;
+      }
+      if (Array.isArray(entry.variants)) {
+        let variantTotal = 0;
+        for (const variant of entry.variants) {
+          if (variant && typeof variant === 'object') {
+            const v = variant as Record<string, unknown>;
+            const vSize = typeof v.size === 'number' ? v.size : typeof v.Size === 'number' ? v.Size : 0;
+            if (Number.isFinite(vSize) && vSize > 0) {
+              variantTotal += vSize;
+            }
+          }
+        }
+        if (variantTotal > 0) return variantTotal;
+      }
+    } catch {
+      return 0;
+    }
+    return 0;
+  }
+
+  protected async createRuntimeSnapshotUnlocked(
+    snapshotId: string,
+    _snapshotDir: string,
+  ): Promise<{ artifactType: VmSnapshotArtifactType; artifactRef: string; runtimeBytes: number }> {
+    const imageRef = this.getSnapshotImageRef(snapshotId);
+    await this.execContainerCli(['commit', this.vmName, imageRef], 180_000);
+    let runtimeBytes = 0;
+    try {
+      const inspectOut = await this.execContainerCli(['image', 'inspect', imageRef], 10_000);
+      runtimeBytes = this.parseInspectedImageSizeBytes(inspectOut);
+    } catch {
+      runtimeBytes = 0;
+    }
+    return {
+      artifactType: 'oci-image',
+      artifactRef: imageRef,
+      runtimeBytes,
+    };
+  }
+
+  protected async restoreRuntimeSnapshotUnlocked(
+    manifest: VmSnapshotInfo,
+    snapshotDir: string,
+  ): Promise<void> {
+    const isLocalImageRef =
+      manifest.artifactType === 'oci-image' && manifest.artifactRef.startsWith('hi0-snapshot:');
+    const imageRef = isLocalImageRef
+      ? manifest.artifactRef
+      : this.getSnapshotImageRef(manifest.id);
+
+    const imagePresent = await this.hasImage(imageRef);
+    if (!imagePresent) {
+      const archivePath = isLocalImageRef
+        ? join(snapshotDir, 'image.oci.tar')
+        : join(snapshotDir, manifest.artifactRef);
+      if (existsSync(archivePath)) {
+        // Legacy fallback: load the OCI snapshot archive before modifying the active container so a failed load leaves the current VM intact.
+        await this.loadImageArchive(archivePath);
+      } else if (isLocalImageRef) {
+        throw new VmLifecycleError(
+          `Checkpoint image "${imageRef}" not found`,
+          'SNAPSHOT_IMAGE_MISSING',
+          404,
+        );
+      } else {
+        throw new VmLifecycleError(
+          `Checkpoint archive missing for "${manifest.name}"`,
+          'SNAPSHOT_ARCHIVE_MISSING',
+          404,
+        );
+      }
+    }
+
+    const prevOverride = this.activeImageOverride;
+    await this.stopAndRemoveGuestUnlocked();
+    this.rotateLauncherToken();
+    this.writeLauncherSecretFile();
+    this.activeImageOverride = imageRef;
+    const createdFingerprint = this.computeContainerConfigFingerprint();
+    try {
+      await this.execContainerCli(this.buildContainerRunArgs(imageRef), 60_000);
+      this.writePersistedContainerConfigFingerprint(createdFingerprint);
+      this.invalidateContainerStateCache();
+    } catch (err) {
+      this.activeImageOverride = prevOverride;
+      this.cleanupLauncherSecretFile();
+      this.clearPersistedContainerConfigFingerprint();
+      this.invalidateProbeCache();
+      throw err;
+    }
+  }
+
+  protected async deleteRuntimeSnapshotUnlocked(
+    manifest: VmSnapshotInfo,
+    snapshotDir: string,
+  ): Promise<void> {
+    const isLocalImageRef =
+      manifest.artifactType === 'oci-image' && manifest.artifactRef.startsWith('hi0-snapshot:');
+    const imageRef = isLocalImageRef
+      ? manifest.artifactRef
+      : this.getSnapshotImageRef(manifest.id);
+    if (!isLocalImageRef) {
+      const archivePath = join(snapshotDir, manifest.artifactRef);
+      try {
+        await fsp.rm(archivePath, { force: true });
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+    if (this.activeImageOverride !== imageRef) {
+      try {
+        await this.execContainerCli(['image', 'rm', '--force', imageRef], 30_000);
+      } catch {
+        // Ignore if committed image tag was already pruned
+      }
+    }
   }
 
   protected async ensureSystemStartedUncached(signal?: AbortSignal): Promise<void> {
@@ -3219,7 +4207,7 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
     let pipeError: Error | null = null;
     try {
       await pipeline(
-        createReadStream(tarPath),
+        createReadStream(tarPath, { highWaterMark: 1024 * 1024 }),
         createGunzip(),
         child.stdin,
         ...(signal ? [{ signal }] : []),
@@ -3284,7 +4272,8 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
       }
       const stateStr = typeof entry.status === 'string' ? entry.status : entry.status?.state;
       const running = stateStr === 'running';
-      let mappedPorts: { displayPort: number; launcherPort: number } | null = null;
+      let mappedPorts: { displayPort: number; launcherPort: number; audioPort?: number } | null =
+        null;
       if (running) {
         const ports = entry.configuration?.publishedPorts;
         if (Array.isArray(ports)) {
@@ -3294,10 +4283,14 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
           const launcherEntry = ports.find(
             (p) => p.containerPort === 48081 && typeof p.hostPort === 'number' && p.hostPort > 0,
           );
+          const audioEntry = ports.find(
+            (p) => p.containerPort === 48082 && typeof p.hostPort === 'number' && p.hostPort > 0,
+          );
           if (displayEntry?.hostPort && launcherEntry?.hostPort) {
             mappedPorts = {
               displayPort: displayEntry.hostPort,
               launcherPort: launcherEntry.hostPort,
+              ...(audioEntry?.hostPort ? { audioPort: audioEntry.hostPort } : {}),
             };
           }
         }

@@ -2,8 +2,11 @@ import { existsSync } from 'node:fs';
 import { execHostCommand, getDefaultGuestArch } from './platform.js';
 import {
   BaseOciContainerVmDriver,
+  VmLifecycleError,
   type OciContainerProbeResult,
   type VmDriverOptions,
+  type VmSnapshotArtifactType,
+  type VmSnapshotInfo,
 } from './vm-driver.js';
 
 export type DockerExecFn = (args: string[], timeoutMs?: number) => Promise<string>;
@@ -77,7 +80,7 @@ export class DockerVmDriver extends BaseOciContainerVmDriver {
     return result;
   }
 
-  buildContainerRunArgs(): string[] {
+  buildContainerRunArgs(imageOverride?: string): string[] {
     const args = [
       'run',
       '-d',
@@ -95,6 +98,8 @@ export class DockerVmDriver extends BaseOciContainerVmDriver {
       `127.0.0.1:${this.displayPort}:48080`,
       '-p',
       `127.0.0.1:${this.launcherPort}:48081`,
+      '-p',
+      `127.0.0.1:${this.audioPort}:48082`,
       '-v',
       `${this.workspaceDir}:/workspace`,
       '-v',
@@ -114,8 +119,120 @@ export class DockerVmDriver extends BaseOciContainerVmDriver {
       );
     }
 
-    args.push(this.image);
+    args.push(imageOverride ?? this.activeImageOverride ?? this.image);
     return args;
+  }
+
+  protected async createRuntimeSnapshotUnlocked(
+    snapshotId: string,
+    _snapshotDir: string,
+  ): Promise<{ artifactType: VmSnapshotArtifactType; artifactRef: string; runtimeBytes: number }> {
+    const imageRef = `hi0-snapshot:${snapshotId.toLowerCase()}`;
+    await this.execCliFn(['commit', this.vmName, imageRef], 180_000);
+    let runtimeBytes = 0;
+    try {
+      const sizeOut = await this.execCliFn(
+        ['image', 'inspect', '--format', '{{.Size}}', imageRef],
+        10_000,
+      );
+      const parsed = Number.parseInt(sizeOut.trim(), 10);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        runtimeBytes = parsed;
+      }
+    } catch {
+      runtimeBytes = 0;
+    }
+    return {
+      artifactType: 'oci-image',
+      artifactRef: imageRef,
+      runtimeBytes,
+    };
+  }
+
+  protected async restoreRuntimeSnapshotUnlocked(
+    manifest: VmSnapshotInfo,
+    _snapshotDir: string,
+  ): Promise<void> {
+    const imagePresent = await this.hasImage(manifest.artifactRef);
+    if (!imagePresent) {
+      throw new VmLifecycleError(
+        `Checkpoint image "${manifest.artifactRef}" not found`,
+        'SNAPSHOT_IMAGE_MISSING',
+        404,
+      );
+    }
+
+    const currentState = await this.inspectContainerState({ bypassCache: true });
+    const rollbackName = `${this.vmName}-rollback-${Date.now()}`;
+    let renamedForRollback = false;
+
+    if (currentState.exists) {
+      try {
+        await this.execCliFn([...this.stopCommandArgs, this.vmName], 20_000);
+      } catch {
+        // Ignore if already stopped
+      }
+      await this.execCliFn(['rename', this.vmName, rollbackName], 15_000);
+      renamedForRollback = true;
+    }
+
+    this.invalidateContainerStateCache();
+    this.rotateLauncherToken();
+    this.writeLauncherSecretFile();
+    const createdFingerprint = this.computeContainerConfigFingerprint();
+
+    const prevOverride = this.activeImageOverride;
+    this.activeImageOverride = manifest.artifactRef;
+    try {
+      await this.execCliFn(this.buildContainerRunArgs(manifest.artifactRef), 60_000);
+      this.writePersistedContainerConfigFingerprint(createdFingerprint);
+      this.invalidateContainerStateCache();
+    } catch (err) {
+      this.activeImageOverride = prevOverride;
+      this.cleanupLauncherSecretFile();
+      this.clearPersistedContainerConfigFingerprint();
+      this.invalidateContainerStateCache();
+      try {
+        await this.execCliFn([...this.removeCommandArgs, this.vmName], 15_000);
+      } catch {
+        // Ignore cleanup of partial container
+      }
+      if (renamedForRollback) {
+        try {
+          await this.execCliFn(['rename', rollbackName, this.vmName], 15_000);
+        } catch {
+          // Best-effort rollback rename
+        }
+      }
+      throw err;
+    }
+
+    if (renamedForRollback) {
+      try {
+        await this.execCliFn([...this.removeCommandArgs, rollbackName], 15_000);
+      } catch {
+        // Best-effort cleanup of retired rollback container
+      }
+    }
+  }
+
+  protected async deleteRuntimeSnapshotUnlocked(
+    manifest: VmSnapshotInfo,
+    _snapshotDir: string,
+  ): Promise<void> {
+    if (this.activeImageOverride === manifest.artifactRef && this.cliBin === 'podman') {
+      // Never pass `podman image rm -f` against the active container's image (Podman force-removes running containers).
+      return;
+    }
+    const rmArgs =
+      this.cliBin === 'podman' || this.activeImageOverride === manifest.artifactRef
+        ? ['image', 'rm', manifest.artifactRef]
+        : ['image', 'rm', '-f', manifest.artifactRef];
+    try {
+      await this.execCliFn(rmArgs, 30_000);
+    } catch {
+      // Ignore if snapshot image was already deleted or is still referenced by active container
+    }
   }
 
   protected async ensureSystemStartedUncached(): Promise<void> {
@@ -164,13 +281,19 @@ export class DockerVmDriver extends BaseOciContainerVmDriver {
         };
       };
       const running = Boolean(entry?.State?.Running);
-      let mappedPorts: { displayPort: number; launcherPort: number } | null = null;
+      let mappedPorts: { displayPort: number; launcherPort: number; audioPort?: number } | null =
+        null;
       if (running) {
         const ports = entry?.NetworkSettings?.Ports;
         const displayPort = Number(ports?.['48080/tcp']?.[0]?.HostPort ?? 0);
         const launcherPort = Number(ports?.['48081/tcp']?.[0]?.HostPort ?? 0);
+        const audioPort = Number(ports?.['48082/tcp']?.[0]?.HostPort ?? 0);
         if (displayPort > 0 && launcherPort > 0) {
-          mappedPorts = { displayPort, launcherPort };
+          mappedPorts = {
+            displayPort,
+            launcherPort,
+            ...(audioPort > 0 ? { audioPort } : {}),
+          };
         }
       }
       return {

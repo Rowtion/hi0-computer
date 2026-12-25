@@ -2434,33 +2434,39 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     }
   }
 
-  private sendEncodedPcmBase64(base64: string, sampleRateHz: number): void {
+  private sendEncodedPcmBase64(base64: string, sampleRateHz: number): boolean {
     if (!this.isConnectedState() || !this.ws || this.ws.readyState !== WS_OPEN_STATE || !base64) {
-      return;
+      return false;
     }
     this.lastAudioInputAt = Date.now();
-    if (this.activeMode === 'interactions_live') {
+    try {
+      if (this.activeMode === 'interactions_live') {
+        this.ws.send(
+          JSON.stringify({
+            event_type: 'input.audio.append',
+            data: base64,
+          }),
+        );
+        return true;
+      }
+      const rate = sampleRateHz || GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ;
       this.ws.send(
         JSON.stringify({
-          event_type: 'input.audio.append',
-          data: base64,
+          realtimeInput: {
+            mediaChunks: [
+              {
+                mimeType: `audio/pcm;rate=${rate}`,
+                data: base64,
+              },
+            ],
+          },
         }),
       );
-      return;
+      return true;
+    } catch {
+      // Socket close handler will transition state cleanly
+      return false;
     }
-    const rate = sampleRateHz || GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ;
-    this.ws.send(
-      JSON.stringify({
-        realtimeInput: {
-          mediaChunks: [
-            {
-              mimeType: `audio/pcm;rate=${rate}`,
-              data: base64,
-            },
-          ],
-        },
-      }),
-    );
   }
 
   private drainOnePreConnectChunk(): boolean {
@@ -2502,12 +2508,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
 
     if (gathered <= 0) return false;
     const merged = parts.length === 1 ? parts[0]! : Buffer.concat(parts, gathered);
-    try {
-      this.sendEncodedPcmBase64(merged.toString('base64'), targetRate);
-      return true;
-    } catch {
-      return false;
-    }
+    return this.sendEncodedPcmBase64(merged.toString('base64'), targetRate);
   }
 
   /**
@@ -2560,8 +2561,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       this.preConnectAudioBytes > PRECONNECT_PACED_THRESHOLD_BYTES
     ) {
       if (this.preConnectFlushTimer) return;
-      this.drainOnePreConnectChunk();
-      if (this.preConnectAudioQueue.length === 0) return;
+      if (!this.drainOnePreConnectChunk() || this.preConnectAudioQueue.length === 0) return;
       this.preConnectFlushTimer = setInterval(() => {
         if (
           this.isTearingDown() ||
@@ -2632,41 +2632,46 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     this.lastVideoInputAt = now;
 
     const mimeType = frame.mimeType?.trim() || 'image/jpeg';
-    if (this.activeTransportKind === 'webrtc') {
-      if (!this.externalEventSender) return false;
-      return this.externalEventSender({
-        event_type: 'input.video.append',
-        mime_type: mimeType,
-        data: cleanBase64,
-      });
-    }
-    if (!this.ws || this.ws.readyState !== WS_OPEN_STATE) {
-      return false;
-    }
-    if (this.activeMode === 'interactions_live') {
-      this.ws.send(
-        JSON.stringify({
+    try {
+      if (this.activeTransportKind === 'webrtc') {
+        if (!this.externalEventSender) return false;
+        return this.externalEventSender({
           event_type: 'input.video.append',
           mime_type: mimeType,
           data: cleanBase64,
+        });
+      }
+      if (!this.ws || this.ws.readyState !== WS_OPEN_STATE) {
+        return false;
+      }
+      if (this.activeMode === 'interactions_live') {
+        this.ws.send(
+          JSON.stringify({
+            event_type: 'input.video.append',
+            mime_type: mimeType,
+            data: cleanBase64,
+          }),
+        );
+        return true;
+      }
+
+      this.ws.send(
+        JSON.stringify({
+          realtimeInput: {
+            mediaChunks: [
+              {
+                mimeType,
+                data: cleanBase64,
+              },
+            ],
+          },
         }),
       );
       return true;
+    } catch {
+      // Socket close handler will transition state cleanly
+      return false;
     }
-
-    this.ws.send(
-      JSON.stringify({
-        realtimeInput: {
-          mediaChunks: [
-            {
-              mimeType,
-              data: cleanBase64,
-            },
-          ],
-        },
-      }),
-    );
-    return true;
   }
 
   /**

@@ -44,6 +44,11 @@ RUN set -euo pipefail; \
     python3-gi \
     gir1.2-atspi-2.0 \
     wl-clipboard \
+    pipewire \
+    pipewire-pulse \
+    pipewire-bin \
+    wireplumber \
+    libopus0 \
     procps \
     iproute2 \
     iptables \
@@ -162,6 +167,7 @@ RUN chmod 0644 /etc/wsl.conf \
 
 COPY configs/fonts-local.conf \
      configs/hi0-profile.sh \
+     configs/pipewire-virtual-sink.conf \
      configs/foot-dark.ini \
      configs/foot-light.ini \
      configs/gtk-settings.ini \
@@ -173,6 +179,7 @@ COPY configs/fonts-local.conf \
      /tmp/hi0-configs/
 RUN install -D -m 0644 /tmp/hi0-configs/fonts-local.conf /etc/fonts/local.conf \
  && install -D -m 0644 /tmp/hi0-configs/hi0-profile.sh /etc/profile.d/hi0-tools.sh \
+ && install -D -m 0644 /tmp/hi0-configs/pipewire-virtual-sink.conf /etc/pipewire/pipewire.conf.d/99-hi0-virtual-sink.conf \
  && install -D -m 0644 /tmp/hi0-configs/foot-dark.ini /etc/xdg/foot/foot.ini \
  && install -D -m 0644 /tmp/hi0-configs/foot-dark.ini /home/guiuser/.config/foot/foot.ini \
  && install -D -m 0644 /tmp/hi0-configs/gtk-settings.ini /etc/gtk-3.0/settings.ini \
@@ -213,6 +220,6 @@ RUN chmod 0755 /usr/local/bin/hi0-entrypoint.sh /usr/local/bin/hi0-firewall.sh /
  && ln -sfn /usr/local/lib/hi0/hi0_app.py /usr/local/bin/hi0-app \
  && python3 -m compileall -q /usr/local/lib/hi0
 
-EXPOSE 48080 48081
+EXPOSE 48080 48081 48082
 
 ENTRYPOINT ["/usr/local/bin/hi0-entrypoint.sh"]

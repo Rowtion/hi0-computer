@@ -22,17 +22,28 @@ import {
   type ManagedProviderPreset,
   type ManagedProviderPublicConfig,
   type ManagedProviderTestStage,
+  type ManagedQueuedTask,
+  type ManagedQueuedTaskStatus,
+  type ManagedQueueSnapshot,
   type ManagedQuestionItem,
   type ManagedQuestionOption,
   type ManagedQuestionRequest,
   type ManagedRelayProtocol,
+  type ManagedScheduleMisfirePolicy,
+  type ManagedSessionBudget,
   type ManagedSessionDetail,
   type ManagedSessionEvent,
   type ManagedSessionEventBase,
   type ManagedSessionStatus,
   type ManagedSessionSummary,
+  type ManagedTaskPriority,
+  type ManagedTaskSchedule,
+  type ManagedTaskScheduleStatus,
+  type ManagedTaskScheduleType,
+  type ManagedToolScreenshot,
   type ManagedToolTrace,
   type ManagedTurnHeartbeatPhase,
+  type ManagedTurnUsage,
 } from '@hi0/protocol';
 
 export {
@@ -60,17 +71,28 @@ export type {
   ManagedProviderPreset,
   ManagedProviderPublicConfig,
   ManagedProviderTestStage,
+  ManagedQueuedTask,
+  ManagedQueuedTaskStatus,
+  ManagedQueueSnapshot,
   ManagedQuestionItem,
   ManagedQuestionOption,
   ManagedQuestionRequest,
   ManagedRelayProtocol,
+  ManagedScheduleMisfirePolicy,
+  ManagedSessionBudget,
   ManagedSessionDetail,
   ManagedSessionEvent,
   ManagedSessionEventBase,
   ManagedSessionStatus,
   ManagedSessionSummary,
+  ManagedTaskPriority,
+  ManagedTaskSchedule,
+  ManagedTaskScheduleStatus,
+  ManagedTaskScheduleType,
+  ManagedToolScreenshot,
   ManagedToolTrace,
   ManagedTurnHeartbeatPhase,
+  ManagedTurnUsage,
 };
 
 export type ManagedProviderEntrySummary = ManagedConfiguredProviderSummary;
@@ -400,3 +422,33 @@ export const DEFAULT_MANAGED_PUBLIC_CONFIG: ManagedProviderPublicConfig = {
   oauthConnected: false,
   configuredProviders: {},
 };
+
+export function sumTurnTokens(usage?: ManagedTurnUsage | null): number {
+  if (!usage) return 0;
+  return (
+    Math.max(0, usage.inputTokens ?? 0) +
+    Math.max(0, usage.outputTokens ?? 0) +
+    Math.max(0, usage.cacheReadTokens ?? 0) +
+    Math.max(0, usage.cacheWriteTokens ?? 0) +
+    Math.max(0, usage.reasoningTokens ?? 0)
+  );
+}
+
+export function formatTokenCount(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens <= 0) return '0';
+  if (tokens >= 1_000_000) {
+    return `${(tokens / 1_000_000).toFixed(tokens >= 10_000_000 ? 1 : 2)}M`;
+  }
+  if (tokens >= 1_000) {
+    return `${(tokens / 1_000).toFixed(tokens >= 100_000 ? 0 : 1)}k`;
+  }
+  return String(Math.round(tokens));
+}
+
+export function formatEstimatedUsd(usd: number): string {
+  if (!Number.isFinite(usd) || usd < 0) return '$0.00';
+  if (usd > 0 && usd < 0.0001) return '<$0.0001';
+  if (usd < 0.01) return `$${usd.toFixed(4)}`;
+  if (usd < 1) return `$${usd.toFixed(3)}`;
+  return `$${usd.toFixed(2)}`;
+}
