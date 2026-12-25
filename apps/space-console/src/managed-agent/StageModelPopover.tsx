@@ -1,4 +1,5 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Check,
   ChevronDown,
@@ -9,6 +10,7 @@ import {
 } from 'lucide-react';
 import { Badge, Button, Combobox, DisclosureButton, SegmentedControl } from '../ui';
 import { useI18n, type MessageKey } from '../i18n';
+import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { ProviderBrandIcon } from './ProviderBrandIcon';
 import {
   classifyLatencyTone,
@@ -46,6 +48,87 @@ const STAGE_PROVIDER_KEYS: Partial<Record<ManagedBuiltinProviderId, MessageKey>>
   grok: 'settings.agent.provider.grok',
 };
 
+interface StagePopoverRect {
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+}
+
+export interface StagePopoverPosition {
+  left: number;
+  width: number;
+  top?: number;
+  bottom?: number;
+  placement: 'bottom' | 'top';
+  hAlign: 'left' | 'right';
+  groupsMaxHeight: number;
+}
+
+export function computeStagePopoverPosition(opts: {
+  triggerRect: StagePopoverRect;
+  viewportWidth: number;
+  viewportHeight: number;
+  preferredPlacement?: 'bottom' | 'top';
+  preferredWidth?: number;
+  edgePad?: number;
+  gap?: number;
+}): StagePopoverPosition {
+  const pad = opts.edgePad ?? 12;
+  const gap = opts.gap ?? 7;
+  const vw = Math.max(240, opts.viewportWidth);
+  const vh = Math.max(240, opts.viewportHeight);
+  const width = Math.min(opts.preferredWidth ?? 364, Math.max(220, vw - pad * 2));
+  const preferredPlacement = opts.preferredPlacement ?? 'bottom';
+
+  const alignRight = opts.triggerRect.left + width > vw - pad;
+  const rawLeft = alignRight ? opts.triggerRect.right - width : opts.triggerRect.left;
+  const left = Math.max(pad, Math.min(rawLeft, vw - width - pad));
+
+  const spaceBelow = vh - opts.triggerRect.bottom - pad - gap;
+  const spaceAbove = opts.triggerRect.top - pad - gap;
+  const minComfortHeight = 320;
+
+  let placement: 'bottom' | 'top' = preferredPlacement;
+  if (preferredPlacement === 'bottom' && spaceBelow < minComfortHeight && spaceAbove > spaceBelow) {
+    placement = 'top';
+  } else if (
+    preferredPlacement === 'top' &&
+    spaceAbove < minComfortHeight &&
+    spaceBelow > spaceAbove
+  ) {
+    placement = 'bottom';
+  }
+
+  const availableVertical = Math.max(180, placement === 'top' ? spaceAbove : spaceBelow);
+  // Reserve space for search input (~38px) + effort/manage footer (~84px)
+  const groupsMaxHeight = Math.max(110, Math.min(248, availableVertical - 126));
+
+  if (placement === 'top') {
+    const rawBottom = vh - opts.triggerRect.top + gap;
+    const maxBottom = Math.max(pad, vh - pad - 180);
+    return {
+      left,
+      width,
+      bottom: Math.max(pad, Math.min(rawBottom, maxBottom)),
+      placement: 'top',
+      hAlign: alignRight ? 'right' : 'left',
+      groupsMaxHeight,
+    };
+  }
+
+  const rawTop = opts.triggerRect.bottom + gap;
+  const maxTop = Math.max(pad, vh - pad - 180);
+  return {
+    left,
+    width,
+    top: Math.max(pad, Math.min(rawTop, maxTop)),
+    placement: 'bottom',
+    hAlign: alignRight ? 'right' : 'left',
+    groupsMaxHeight,
+  };
+}
+
 export interface StageModelPopoverProps {
   modelLabel?: string;
   placement?: 'bottom' | 'top';
@@ -54,6 +137,7 @@ export interface StageModelPopoverProps {
   configOverride?: ManagedProviderPublicConfig;
   presetsOverride?: readonly ManagedProviderPreset[];
   onManageProviders?: () => void;
+  onChanged?: () => void;
 }
 
 export function StageModelPopover({
@@ -64,6 +148,7 @@ export function StageModelPopover({
   configOverride,
   presetsOverride,
   onManageProviders,
+  onChanged,
 }: StageModelPopoverProps) {
   const { t } = useI18n();
   const managed = useManagedAgent(false);
@@ -87,14 +172,17 @@ export function StageModelPopover({
 
   const rootRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
   const groupsRef = useRef<HTMLDivElement | null>(null);
   const searchRef = useRef<HTMLInputElement | null>(null);
   const [open, setOpen] = useState(defaultOpen);
   const [query, setQuery] = useState('');
-  const [resolvedPlacement, setResolvedPlacement] = useState<'bottom' | 'top'>(placement);
-  const [hAlign, setHAlign] = useState<'left' | 'right'>('left');
+  const [portalPos, setPortalPos] = useState<StagePopoverPosition | null>(null);
   const [refreshingProviderId, setRefreshingProviderId] = useState<string | null>(null);
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
+
+  const resolvedPlacement = portalPos?.placement ?? placement;
+  const hAlign = portalPos?.hAlign ?? 'left';
 
   const effortValue: 'auto_fast' | 'medium' | 'high' =
     config.effortMode === 'medium' || config.effortMode === 'high'
@@ -110,51 +198,69 @@ export function StageModelPopover({
     [t],
   );
 
+  const updatePortalPosition = useCallback(() => {
+    if (typeof window === 'undefined' || !triggerRef.current) return;
+    const rect = triggerRef.current.getBoundingClientRect();
+    setPortalPos(
+      computeStagePopoverPosition({
+        triggerRect: {
+          left: rect.left,
+          right: rect.right,
+          top: rect.top,
+          bottom: rect.bottom,
+        },
+        viewportWidth: window.innerWidth,
+        viewportHeight: window.innerHeight,
+        preferredPlacement: placement,
+      }),
+    );
+  }, [placement]);
+
   useLayoutEffect(() => {
-    if (!open || typeof window === 'undefined' || !rootRef.current) {
-      setResolvedPlacement(placement);
-      setHAlign('left');
+    if (!open || typeof window === 'undefined') {
+      setPortalPos(null);
       return;
     }
-    const rect = rootRef.current.getBoundingClientRect();
-    const estHeight = 360;
-    const estWidth = Math.min(364, window.innerWidth - 36);
-    const spaceBelow = window.innerHeight - rect.bottom - 16;
-    const spaceAbove = rect.top - 16;
+    updatePortalPosition();
+  }, [open, updatePortalPosition]);
 
-    if (placement === 'bottom' && spaceBelow < estHeight && spaceAbove > spaceBelow) {
-      setResolvedPlacement('top');
-    } else if (placement === 'top' && spaceAbove < estHeight && spaceBelow > spaceAbove) {
-      setResolvedPlacement('bottom');
-    } else {
-      setResolvedPlacement(placement);
-    }
-
-    setHAlign(rect.left + estWidth > window.innerWidth - 16 ? 'right' : 'left');
-  }, [open, placement]);
+  useEscapeLayer(open, ESCAPE_LAYER_PRIORITY.SETTINGS_CONFIRM + 20, () => {
+    setOpen(false);
+    triggerRef.current?.focus({ preventScroll: true });
+  });
 
   useEffect(() => {
     if (!open) return;
     const raf =
       typeof window !== 'undefined'
         ? window.requestAnimationFrame(() => {
+            updatePortalPosition();
             searchRef.current?.focus({ preventScroll: true });
           })
         : 0;
     const onPointerDown = (ev: MouseEvent) => {
-      if (rootRef.current && !rootRef.current.contains(ev.target as Node)) {
-        setOpen(false);
+      const target = ev.target as Node;
+      if (rootRef.current?.contains(target) || popoverRef.current?.contains(target)) {
+        return;
       }
+      setOpen(false);
     };
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') {
-        setOpen(false);
-        triggerRef.current?.focus({ preventScroll: true });
+    const onScrollOrResize = (ev: Event) => {
+      if (
+        popoverRef.current &&
+        ev.target instanceof Node &&
+        popoverRef.current.contains(ev.target)
+      ) {
+        return;
       }
+      updatePortalPosition();
     };
     if (typeof document !== 'undefined') {
       document.addEventListener('mousedown', onPointerDown);
-      document.addEventListener('keydown', onKeyDown);
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('scroll', onScrollOrResize, true);
+      window.addEventListener('resize', onScrollOrResize);
     }
     return () => {
       if (typeof window !== 'undefined' && raf) {
@@ -162,10 +268,13 @@ export function StageModelPopover({
       }
       if (typeof document !== 'undefined') {
         document.removeEventListener('mousedown', onPointerDown);
-        document.removeEventListener('keydown', onKeyDown);
+      }
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('scroll', onScrollOrResize, true);
+        window.removeEventListener('resize', onScrollOrResize);
       }
     };
-  }, [open]);
+  }, [open, updatePortalPosition]);
 
   const resolveCardTitle = (card: ConnectedManagedProviderCard): string => {
     if (card.isCustomRelay && card.label.trim()) return card.label.trim();
@@ -230,6 +339,8 @@ export function StageModelPopover({
       model: nextModel,
       baseUrl: card.baseUrl,
       ...(isCustomRelayProviderId(card.id) ? { protocol: card.protocol } : {}),
+    }).then((res) => {
+      if (res.ok) onChanged?.();
     });
   };
 
@@ -248,6 +359,227 @@ export function StageModelPopover({
   };
 
   let runningItemIndex = 0;
+  const canPortal = typeof document !== 'undefined';
+
+  const popoverNode = open ? (
+    <div
+      ref={popoverRef}
+      className={
+        canPortal ? 'hi0-stmp__popover hi0-stmp__popover--portal arc-ui' : 'hi0-stmp__popover'
+      }
+      data-placement={resolvedPlacement}
+      data-halign={hAlign}
+      role="dialog"
+      aria-label={t('managed.switcher.dialogAria')}
+      style={
+        canPortal && portalPos
+          ? {
+              left: `${portalPos.left}px`,
+              width: `${portalPos.width}px`,
+              ...(portalPos.top !== undefined ? { top: `${portalPos.top}px` } : {}),
+              ...(portalPos.bottom !== undefined ? { bottom: `${portalPos.bottom}px` } : {}),
+            }
+          : canPortal
+            ? { visibility: 'hidden' }
+            : undefined
+      }
+    >
+      <div className="hi0-stmp__search">
+        <Search size={13.5} className="hi0-stmp__search-ico" aria-hidden="true" />
+        <Combobox.Input
+          ref={searchRef}
+          className="hi0-stmp__search-input"
+          value={query}
+          placeholder={t('managed.switcher.searchPlaceholder')}
+          aria-label={t('managed.switcher.searchPlaceholder')}
+          spellCheck={false}
+          autoComplete="off"
+          onChange={(ev) => setQuery(ev.target.value)}
+        />
+        {query ? (
+          <button
+            type="button"
+            className="hi0-stmp__clear"
+            aria-label={t('desktop.launcher.clearSearchAria')}
+            onClick={() => {
+              setQuery('');
+              searchRef.current?.focus({ preventScroll: true });
+            }}
+          >
+            <X size={12} aria-hidden="true" />
+          </button>
+        ) : null}
+      </div>
+
+      <Combobox.List
+        className="hi0-stmp__groups"
+        ref={groupsRef}
+        label={t('managed.switcher.dialogAria')}
+        style={portalPos ? { maxHeight: `${portalPos.groupsMaxHeight}px` } : undefined}
+      >
+        {filteredGroups.length === 0 ? (
+          <div className="hi0-stmp__empty">{t('managed.switcher.noMatch')}</div>
+        ) : (
+          filteredGroups.map(({ card, providerTitle, models }) => {
+            const shouldCompactGroup =
+              connectedCards.length > 1 &&
+              !query.trim() &&
+              !expandedGroups[card.id] &&
+              models.length > 3;
+            const visibleModels = shouldCompactGroup ? models.slice(0, 3) : models;
+            const hiddenCount = models.length - visibleModels.length;
+
+            return (
+              <div
+                key={card.id}
+                role="group"
+                aria-label={providerTitle}
+                className="hi0-stmp__group"
+                data-provider-group={card.id as ManagedProviderId}
+              >
+                <div className="hi0-stmp__group-head">
+                  <span className="hi0-stmp__group-title">
+                    <span className="hi0-stmp__mono" aria-hidden="true">
+                      <ProviderBrandIcon
+                        providerId={card.id}
+                        protocol={card.protocol}
+                        size={12.5}
+                      />
+                    </span>
+                    <span>{providerTitle}</span>
+                    {typeof card.lastLatencyMs === 'number' ? (
+                      <Badge
+                        size="sm"
+                        tone={classifyLatencyTone(card.lastLatencyMs)}
+                        className="hi0-stmp__tabular"
+                      >
+                        {t('settings.agent.latencyPill', { ms: card.lastLatencyMs })}
+                      </Badge>
+                    ) : null}
+                  </span>
+
+                  <span className="hi0-stmp__group-actions">
+                    {hiddenCount > 0 ? (
+                      <DisclosureButton
+                        expanded={false}
+                        className="hi0-stmp__more hi0-stmp__tabular"
+                        aria-label={t('managed.modelPopover.showMoreModelsAria', {
+                          count: hiddenCount,
+                          provider: providerTitle,
+                        })}
+                        onClick={() =>
+                          setExpandedGroups((prev) => ({ ...prev, [card.id]: true }))
+                        }
+                      >
+                        +{hiddenCount}
+                      </DisclosureButton>
+                    ) : null}
+
+                    {card.authKind !== 'oauth' ? (
+                      <button
+                        type="button"
+                        className="hi0-stmp__refresh"
+                        data-action="refresh-provider-models"
+                        disabled={refreshingProviderId === card.id}
+                        aria-label={t('settings.agent.fetchModels')}
+                        title={t('settings.agent.fetchModels')}
+                        onClick={() => void handleRefreshGroupModels(card)}
+                      >
+                        <RefreshCw
+                          size={11.5}
+                          className={
+                            refreshingProviderId === card.id ? 'hi0-stmp__spin' : undefined
+                          }
+                          aria-hidden="true"
+                        />
+                      </button>
+                    ) : null}
+                  </span>
+                </div>
+
+                <div className="hi0-stmp__items">
+                  {visibleModels.map((m) => {
+                    const itemIdx = runningItemIndex++;
+                    const isSelected = card.isActive && m.id === config.model;
+                    const ctxTag = formatContextWindowTag(m.contextWindow);
+
+                    return (
+                      <Combobox.Option
+                        key={`${card.id}:${m.id}`}
+                        index={itemIdx}
+                        selected={isSelected}
+                        className="hi0-stmp__item"
+                        data-selected={isSelected ? 'true' : 'false'}
+                        data-model-id={m.id}
+                        onClick={() => handleSelectModel(card, m.id)}
+                      >
+                        <span className="hi0-stmp__item-left">
+                          <span className="hi0-stmp__check" aria-hidden="true">
+                            {isSelected ? <Check size={12.5} strokeWidth={2.4} /> : null}
+                          </span>
+                          <span className="hi0-stmp__model-id">{m.id}</span>
+                        </span>
+
+                        <span className="hi0-stmp__item-caps">
+                          {ctxTag ? (
+                            <span className="hi0-stmp__cap hi0-stmp__tabular">{ctxTag}</span>
+                          ) : null}
+                          {m.reasoning ? (
+                            <span className="hi0-stmp__cap">
+                              {t('settings.agent.capThinking')}
+                            </span>
+                          ) : null}
+                          {m.vision ? (
+                            <span className="hi0-stmp__cap">
+                              {t('settings.agent.capVision')}
+                            </span>
+                          ) : null}
+                        </span>
+                      </Combobox.Option>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })
+        )}
+      </Combobox.List>
+
+      <div className="hi0-stmp__footer">
+        <div className="hi0-stmp__effort-row">
+          <span className="hi0-stmp__effort-label">{t('settings.agent.effortLabel')}</span>
+          <SegmentedControl
+            label={t('settings.agent.effortLabel')}
+            options={effortOptions}
+            value={effortValue}
+            onValueChange={(val) =>
+              void quickSwitchManagedModel({
+                effortMode: val as 'auto_fast' | 'medium' | 'high',
+              }).then((res) => {
+                if (res.ok) onChanged?.();
+              })
+            }
+          />
+        </div>
+
+        {onManageProviders ? (
+          <Button
+            size="sm"
+            variant="ghost"
+            className="hi0-stmp__manage-btn"
+            data-action="manage-providers"
+            onClick={() => {
+              setOpen(false);
+              onManageProviders();
+            }}
+          >
+            <SlidersHorizontal size={12.5} aria-hidden="true" />
+            <span>{t('managed.switcher.manageProviders')}</span>
+          </Button>
+        ) : null}
+      </div>
+    </div>
+  ) : null;
 
   return (
     <Combobox.Root
@@ -288,207 +620,7 @@ export function StageModelPopover({
           <ChevronDown size={12} strokeWidth={2} aria-hidden="true" className="hi0-stmp__pill-chev" />
         </Combobox.Trigger>
 
-        {open ? (
-          <div
-            className="hi0-stmp__popover"
-            data-placement={resolvedPlacement}
-            data-halign={hAlign}
-            role="dialog"
-            aria-label={t('managed.switcher.dialogAria')}
-          >
-            <div className="hi0-stmp__search">
-              <Search size={13.5} className="hi0-stmp__search-ico" aria-hidden="true" />
-              <Combobox.Input
-                ref={searchRef}
-                className="hi0-stmp__search-input"
-                value={query}
-                placeholder={t('managed.switcher.searchPlaceholder')}
-                aria-label={t('managed.switcher.searchPlaceholder')}
-                spellCheck={false}
-                autoComplete="off"
-                onChange={(ev) => setQuery(ev.target.value)}
-              />
-            {query ? (
-              <button
-                type="button"
-                className="hi0-stmp__clear"
-                aria-label={t('desktop.launcher.clearSearchAria')}
-                onClick={() => {
-                  setQuery('');
-                  searchRef.current?.focus({ preventScroll: true });
-                }}
-              >
-                <X size={12} aria-hidden="true" />
-              </button>
-            ) : null}
-          </div>
-
-            <Combobox.List
-              className="hi0-stmp__groups"
-              ref={groupsRef}
-              label={t('managed.switcher.dialogAria')}
-            >
-              {filteredGroups.length === 0 ? (
-                <div className="hi0-stmp__empty">{t('managed.switcher.noMatch')}</div>
-              ) : (
-                filteredGroups.map(({ card, providerTitle, models }) => {
-                  const shouldCompactGroup =
-                    connectedCards.length > 1 &&
-                    !query.trim() &&
-                    !expandedGroups[card.id] &&
-                    models.length > 3;
-                  const visibleModels = shouldCompactGroup ? models.slice(0, 3) : models;
-                  const hiddenCount = models.length - visibleModels.length;
-
-                  return (
-                    <div
-                      key={card.id}
-                      role="group"
-                      aria-label={providerTitle}
-                      className="hi0-stmp__group"
-                      data-provider-group={card.id as ManagedProviderId}
-                    >
-                    <div className="hi0-stmp__group-head">
-                      <span className="hi0-stmp__group-title">
-                        <span className="hi0-stmp__mono" aria-hidden="true">
-                          <ProviderBrandIcon
-                            providerId={card.id}
-                            protocol={card.protocol}
-                            size={12.5}
-                          />
-                        </span>
-                        <span>{providerTitle}</span>
-                        {typeof card.lastLatencyMs === 'number' ? (
-                          <Badge
-                            size="sm"
-                            tone={classifyLatencyTone(card.lastLatencyMs)}
-                            className="hi0-stmp__tabular"
-                          >
-                            {t('settings.agent.latencyPill', { ms: card.lastLatencyMs })}
-                          </Badge>
-                        ) : null}
-                      </span>
-
-                      <span className="hi0-stmp__group-actions">
-                        {hiddenCount > 0 ? (
-                          <DisclosureButton
-                            expanded={false}
-                            className="hi0-stmp__more hi0-stmp__tabular"
-                            aria-label={t('managed.modelPopover.showMoreModelsAria', {
-                              count: hiddenCount,
-                              provider: providerTitle,
-                            })}
-                            onClick={() =>
-                              setExpandedGroups((prev) => ({ ...prev, [card.id]: true }))
-                            }
-                          >
-                            +{hiddenCount}
-                          </DisclosureButton>
-                        ) : null}
-
-                        {card.authKind !== 'oauth' ? (
-                          <button
-                            type="button"
-                            className="hi0-stmp__refresh"
-                            data-action="refresh-provider-models"
-                            disabled={refreshingProviderId === card.id}
-                            aria-label={t('settings.agent.fetchModels')}
-                            title={t('settings.agent.fetchModels')}
-                            onClick={() => void handleRefreshGroupModels(card)}
-                          >
-                            <RefreshCw
-                              size={11.5}
-                              className={
-                                refreshingProviderId === card.id ? 'hi0-stmp__spin' : undefined
-                              }
-                              aria-hidden="true"
-                            />
-                          </button>
-                        ) : null}
-                      </span>
-                    </div>
-
-                      <div className="hi0-stmp__items">
-                        {visibleModels.map((m) => {
-                          const itemIdx = runningItemIndex++;
-                          const isSelected = card.isActive && m.id === config.model;
-                          const ctxTag = formatContextWindowTag(m.contextWindow);
-
-                          return (
-                            <Combobox.Option
-                              key={`${card.id}:${m.id}`}
-                              index={itemIdx}
-                              selected={isSelected}
-                              className="hi0-stmp__item"
-                              data-selected={isSelected ? 'true' : 'false'}
-                              data-model-id={m.id}
-                              onClick={() => handleSelectModel(card, m.id)}
-                            >
-                              <span className="hi0-stmp__item-left">
-                                <span className="hi0-stmp__check" aria-hidden="true">
-                                  {isSelected ? <Check size={12.5} strokeWidth={2.4} /> : null}
-                                </span>
-                                <span className="hi0-stmp__model-id">{m.id}</span>
-                              </span>
-
-                              <span className="hi0-stmp__item-caps">
-                                {ctxTag ? (
-                                  <span className="hi0-stmp__cap hi0-stmp__tabular">{ctxTag}</span>
-                                ) : null}
-                                {m.reasoning ? (
-                                  <span className="hi0-stmp__cap">
-                                    {t('settings.agent.capThinking')}
-                                  </span>
-                                ) : null}
-                                {m.vision ? (
-                                  <span className="hi0-stmp__cap">
-                                    {t('settings.agent.capVision')}
-                                  </span>
-                                ) : null}
-                              </span>
-                            </Combobox.Option>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  );
-                })
-              )}
-            </Combobox.List>
-
-          <div className="hi0-stmp__footer">
-            <div className="hi0-stmp__effort-row">
-              <span className="hi0-stmp__effort-label">{t('settings.agent.effortLabel')}</span>
-              <SegmentedControl
-                label={t('settings.agent.effortLabel')}
-                options={effortOptions}
-                value={effortValue}
-                onValueChange={(val) =>
-                  void quickSwitchManagedModel({
-                    effortMode: val as 'auto_fast' | 'medium' | 'high',
-                  })
-                }
-              />
-            </div>
-
-            {onManageProviders ? (
-              <Button
-                size="sm"
-                variant="ghost"
-                className="hi0-stmp__manage-btn"
-                data-action="manage-providers"
-                onClick={() => {
-                  setOpen(false);
-                  onManageProviders();
-                }}
-              >
-                <SlidersHorizontal size={12.5} aria-hidden="true" />
-                <span>{t('managed.switcher.manageProviders')}</span>
-              </Button>
-            ) : null}
-          </div>
-        </div>
-      ) : null}
+        {popoverNode ? (canPortal ? createPortal(popoverNode, document.body) : popoverNode) : null}
     </div>
     </Combobox.Root>
   );

@@ -778,8 +778,8 @@ createRoot(document.getElementById('root')).render(<CompositeHarness />);
     const stageOpened = await waitFor(
       () =>
         cdp!.eval<{ hasListbox: boolean; inputControls: string | null; listboxId: string | null }>(`(() => {
-          const inp = document.querySelector('#sec-stage-popover input[role="combobox"]');
-          const lb = document.querySelector('#sec-stage-popover [role="listbox"]');
+          const inp = document.querySelector('.hi0-stmp__popover input[role="combobox"]');
+          const lb = document.querySelector('.hi0-stmp__popover [role="listbox"]');
           return {
             hasListbox: Boolean(lb),
             inputControls: inp?.getAttribute('aria-controls') ?? null,
@@ -794,7 +794,7 @@ createRoot(document.getElementById('root')).render(<CompositeHarness />);
     const afterStageEsc = await waitFor(
       () =>
         cdp!.eval<{ listboxOpen: boolean; activeAction: string | null }>(`({
-          listboxOpen: Boolean(document.querySelector('#sec-stage-popover [role="listbox"]')),
+          listboxOpen: Boolean(document.querySelector('.hi0-stmp__popover [role="listbox"]')),
           activeAction: document.activeElement?.getAttribute('data-action') ?? null,
         })`),
       (s) => !s.listboxOpen && s.activeAction === 'stage-model-trigger',

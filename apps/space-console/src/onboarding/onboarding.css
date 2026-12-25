@@ -2679,10 +2679,24 @@
   color: var(--ob-done-ink, var(--hi0-success));
 }
 
+.hi0-os-ob__wake-checking {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ob-ink-muted);
+}
+
 .hi0-os-ob__wake-actions {
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+.hi0-os-ob__wake-primary:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .hi0-os-ob__wake-silent {
@@ -2700,6 +2714,12 @@
 
 .hi0-os-ob__wake-silent:hover {
   color: var(--ob-ink-strong);
+}
+
+.hi0-os-ob__wake-silent:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+  color: var(--ob-ink-muted);
 }
 
 .hi0-os-ob__byo-entry--clean {

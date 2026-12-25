@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -12,6 +12,8 @@ import {
   maskApiKey,
   openManagedSqliteDb,
   redactSecrets,
+  type ProviderOAuthSecretPair,
+  type ProviderSecretStore,
   wrapExternalMcpOutput,
   wrapUntrustedContent,
 } from '../src/index.ts';
@@ -676,6 +678,235 @@ test('ManagedSessionStore coalesces deltas in exact causal order, scrubs split s
   }
 });
 
+test('ManagedSessionStore vaults all BYOK keys, custom relay keys, and OAuth tokens without plaintext in SQLite and migrates legacy rows', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-session-store-vault-all-'));
+  const dbPath = join(dir, 'managed-agent.sqlite');
+
+  const apiKeys = new Map<string, string>();
+  const oauthPairs = new Map<string, ProviderOAuthSecretPair>();
+  const allProviderSecretStore: ProviderSecretStore = {
+    handles: () => true,
+    get: (pid) => apiKeys.get(pid) ?? null,
+    set: (pid, secret) => {
+      apiKeys.set(pid, secret);
+    },
+    delete: (pid) => {
+      apiKeys.delete(pid);
+    },
+    getOAuth: (pid) => oauthPairs.get(pid) ?? null,
+    setOAuth: (pid, pair) => {
+      oauthPairs.set(pid, { ...pair });
+    },
+    deleteOAuth: (pid) => {
+      oauthPairs.delete(pid);
+    },
+    listSecrets: () => {
+      const out: string[] = [];
+      for (const v of apiKeys.values()) out.push(v);
+      for (const pair of oauthPairs.values()) {
+        out.push(pair.accessToken);
+        if (pair.refreshToken) out.push(pair.refreshToken);
+      }
+      return out;
+    },
+  };
+
+  const openaiKey = 'sk-openai-vault-regression-0001';
+  const anthropicKey = 'sk-ant-vault-regression-0002';
+  const relayKey = 'sk-relay-vault-regression-0003';
+  const codexAccess = 'codex_oauth_access_regression_0004';
+  const codexRefresh = 'codex_oauth_refresh_regression_0005';
+  const grokAccess = 'grok_oauth_access_regression_0006';
+  const grokRefresh = 'grok_oauth_refresh_regression_0007';
+
+  try {
+    // Phase 1: Write all provider types through a vault-backed ManagedSessionStore
+    const store = new ManagedSessionStore({ dbPath, secretStore: allProviderSecretStore });
+    try {
+      store.updateProviderConfig({ provider: 'openai', apiKey: openaiKey, setActive: false });
+      store.updateProviderConfig({ provider: 'anthropic', apiKey: anthropicKey, setActive: false });
+      const { profile } = store.upsertCustomProfile({
+        label: 'Vaulted Relay',
+        protocol: 'openai-chat-completions',
+        baseUrl: 'https://relay.invalid/v1',
+        model: 'relay-model',
+        apiKey: relayKey,
+        setActive: false,
+      });
+      store.setOAuthCredentials('codex', {
+        accessToken: codexAccess,
+        refreshToken: codexRefresh,
+        accountLabel: 'codex-user@example.com',
+        expiresAt: Date.now() + 3600_000,
+        setActive: false,
+      });
+      store.setOAuthCredentials('grok', {
+        accessToken: grokAccess,
+        refreshToken: grokRefresh,
+        accountLabel: 'grok-user@example.com',
+        setActive: false,
+      });
+
+      // Assert SQLite columns are strictly NULL for all rows
+      const rawRows = store.db
+        .prepare(
+          'SELECT provider_id, api_key, oauth_access_token, oauth_refresh_token FROM provider_credentials',
+        )
+        .all() as Array<{
+        provider_id: string;
+        api_key: string | null;
+        oauth_access_token: string | null;
+        oauth_refresh_token: string | null;
+      }>;
+      assert.ok(rawRows.length >= 5);
+      for (const row of rawRows) {
+        assert.equal(row.api_key, null, `api_key must be NULL in SQLite for ${row.provider_id}`);
+        assert.equal(
+          row.oauth_access_token,
+          null,
+          `oauth_access_token must be NULL in SQLite for ${row.provider_id}`,
+        );
+        assert.equal(
+          row.oauth_refresh_token,
+          null,
+          `oauth_refresh_token must be NULL in SQLite for ${row.provider_id}`,
+        );
+      }
+
+      // Round-trip reads resolve from vault
+      assert.equal(store.getProviderCredentials('openai').apiKey, openaiKey);
+      assert.equal(store.getProviderCredentials('anthropic').apiKey, anthropicKey);
+      assert.equal(store.getProviderCredentials(profile.id).apiKey, relayKey);
+      assert.equal(store.getProviderCredentials('codex').oauth?.accessToken, codexAccess);
+      assert.equal(store.getProviderCredentials('codex').oauth?.refreshToken, codexRefresh);
+      assert.equal(store.getProviderCredentials('grok').oauth?.accessToken, grokAccess);
+      assert.equal(store.getProviderCredentials('grok').oauth?.refreshToken, grokRefresh);
+      assert.equal(store.isProviderConfigured('codex'), true);
+      assert.equal(store.isProviderConfigured('grok'), true);
+
+      const pub = store.getPublicConfig();
+      assert.equal(pub.configuredProviders.openai?.hasApiKey, true);
+      assert.equal(pub.configuredProviders.anthropic?.hasApiKey, true);
+      assert.equal(pub.configuredProviders[profile.id]?.hasApiKey, true);
+      assert.equal(pub.configuredProviders.codex?.oauthConnected, true);
+      assert.equal(pub.configuredProviders.grok?.oauthConnected, true);
+
+      // collectRawSecrets redacts every vaulted secret in events
+      const session = store.createSession({ title: 'Redaction check' });
+      const ev = store.appendEvent({
+        type: 'text.delta',
+        sessionId: session.id,
+        delta: `${openaiKey} ${anthropicKey} ${relayKey} ${codexAccess} ${codexRefresh} ${grokAccess} ${grokRefresh}`,
+      });
+      assert.equal(ev.type, 'text.delta');
+      for (const secret of [
+        openaiKey,
+        anthropicKey,
+        relayKey,
+        codexAccess,
+        codexRefresh,
+        grokAccess,
+        grokRefresh,
+      ]) {
+        assert.equal(ev.delta.includes(secret), false, `Secret must be redacted from events: ${secret}`);
+      }
+
+      // clearOAuthCredentials removes vaulted OAuth tokens
+      store.clearOAuthCredentials('grok');
+      assert.equal(oauthPairs.has('grok'), false);
+      assert.equal(store.getProviderCredentials('grok').oauth, undefined);
+      assert.equal(store.getPublicConfig().configuredProviders.grok?.oauthConnected, false);
+
+      // deleteProvider removes both vaulted API key and vaulted OAuth tokens
+      store.deleteProvider('openai');
+      assert.equal(apiKeys.has('openai'), false);
+      store.deleteProvider('codex');
+      assert.equal(oauthPairs.has('codex'), false);
+      store.deleteProvider(profile.id);
+      assert.equal(apiKeys.has(profile.id), false);
+    } finally {
+      store.close();
+    }
+
+    // Phase 2: Legacy plaintext SQLite rows are migrated to vault and scrubbed on open
+    const legacyDbPath = join(dir, 'legacy.sqlite');
+    const legacyApiKey = 'sk-legacy-plaintext-openai-8888';
+    const legacyRelayKey = 'sk-legacy-plaintext-relay-9999';
+    const legacyOAuthAccess = 'legacy_plaintext_oauth_access_7777';
+    const legacyOAuthRefresh = 'legacy_plaintext_oauth_refresh_6666';
+
+    const unvaultedStore = new ManagedSessionStore({ dbPath: legacyDbPath });
+    try {
+      unvaultedStore.updateProviderConfig({ provider: 'openai', apiKey: legacyApiKey, setActive: false });
+      unvaultedStore.upsertCustomProfile({
+        id: 'custom:legacy-relay',
+        label: 'Legacy Relay',
+        protocol: 'openai-chat-completions',
+        baseUrl: 'https://legacy.invalid/v1',
+        model: 'legacy-model',
+        apiKey: legacyRelayKey,
+        setActive: false,
+      });
+      unvaultedStore.setOAuthCredentials('codex', {
+        accessToken: legacyOAuthAccess,
+        refreshToken: legacyOAuthRefresh,
+        accountLabel: 'legacy@example.com',
+        setActive: false,
+      });
+    } finally {
+      unvaultedStore.close();
+    }
+
+    // Reopen with vault attached -> eager migration + scrub + VACUUM + WAL checkpoint
+    apiKeys.clear();
+    oauthPairs.clear();
+    const migratedStore = new ManagedSessionStore({
+      dbPath: legacyDbPath,
+      secretStore: allProviderSecretStore,
+    });
+    try {
+      assert.equal(migratedStore.getProviderCredentials('openai').apiKey, legacyApiKey);
+      assert.equal(migratedStore.getProviderCredentials('custom:legacy-relay').apiKey, legacyRelayKey);
+      assert.equal(migratedStore.getProviderCredentials('codex').oauth?.accessToken, legacyOAuthAccess);
+      assert.equal(migratedStore.getProviderCredentials('codex').oauth?.refreshToken, legacyOAuthRefresh);
+
+      const rows = migratedStore.db
+        .prepare(
+          'SELECT provider_id, api_key, oauth_access_token, oauth_refresh_token FROM provider_credentials',
+        )
+        .all() as Array<{
+        provider_id: string;
+        api_key: string | null;
+        oauth_access_token: string | null;
+        oauth_refresh_token: string | null;
+      }>;
+      for (const row of rows) {
+        assert.equal(row.api_key, null);
+        assert.equal(row.oauth_access_token, null);
+        assert.equal(row.oauth_refresh_token, null);
+      }
+    } finally {
+      migratedStore.close();
+    }
+
+    // Verify raw SQLite & WAL files on disk contain zero legacy plaintext secrets
+    for (const suffix of ['', '-wal', '-shm']) {
+      const candidate = `${legacyDbPath}${suffix}`;
+      if (!existsSync(candidate)) continue;
+      const bytes = readFileSync(candidate);
+      for (const secret of [legacyApiKey, legacyRelayKey, legacyOAuthAccess, legacyOAuthRefresh]) {
+        assert.equal(
+          bytes.includes(Buffer.from(secret, 'utf8')),
+          false,
+          `Legacy plaintext secret must be scrubbed from ${candidate}`,
+        );
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('ManagedSessionStore.deleteProvider clears external secretStore with or without a SQLite credential row', () => {
   const vaultedSecrets = new Map<string, string>();
   const secretStore = {
@@ -756,3 +987,61 @@ test('ManagedSessionStore.deleteProvider clears external secretStore with or wit
   }
 });
 
+test('ManagedSessionStore survives transient vault failure during startup legacy migration and completes scrub after recovery', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-session-store-locked-boot-'));
+  const dbPath = join(dir, 'legacy-locked.sqlite');
+  const legacyOpenaiKey = 'sk-legacy-locked-boot-key-1234';
+
+  try {
+    const seedStore = new ManagedSessionStore({ dbPath });
+    try {
+      seedStore.updateProviderConfig({
+        provider: 'openai',
+        apiKey: legacyOpenaiKey,
+        setActive: true,
+      });
+    } finally {
+      seedStore.close();
+    }
+
+    let locked = true;
+    const vaulted = new Map<string, string>();
+    const flakySecretStore: ProviderSecretStore = {
+      isPersistent: true,
+      handles: () => true,
+      get: (pid) => (locked ? null : (vaulted.get(pid) ?? null)),
+      set: (pid, secret) => {
+        if (locked) {
+          throw new Error('Keychain locked');
+        }
+        vaulted.set(pid, secret);
+      },
+      delete: (pid) => {
+        vaulted.delete(pid);
+      },
+    };
+
+    // 1. Opening store while vault is locked must NOT throw, and must keep legacy SQLite key intact
+    const bootWhileLocked = new ManagedSessionStore({ dbPath, secretStore: flakySecretStore });
+    try {
+      assert.equal(bootWhileLocked.getProviderCredentials('openai').apiKey, legacyOpenaiKey);
+      const rawBefore = bootWhileLocked.db
+        .prepare('SELECT api_key FROM provider_credentials WHERE provider_id = ?')
+        .get('openai') as { api_key: string | null } | undefined;
+      assert.equal(rawBefore?.api_key, legacyOpenaiKey);
+
+      // 2. Once unlocked, reading migrates into vault and scrubs SQLite to NULL
+      locked = false;
+      assert.equal(bootWhileLocked.getProviderCredentials('openai').apiKey, legacyOpenaiKey);
+      assert.equal(vaulted.get('openai'), legacyOpenaiKey);
+      const rawAfter = bootWhileLocked.db
+        .prepare('SELECT api_key FROM provider_credentials WHERE provider_id = ?')
+        .get('openai') as { api_key: string | null } | undefined;
+      assert.equal(rawAfter?.api_key, null);
+    } finally {
+      bootWhileLocked.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
