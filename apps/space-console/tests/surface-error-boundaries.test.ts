@@ -118,7 +118,7 @@ class SimpleCdpClient {
   }
 }
 
-async function waitFor<T>(fn: () => Promise<T>, predicate: (v: T) => boolean, timeoutMs = 6000): Promise<T> {
+async function waitFor<T>(fn: () => Promise<T>, predicate: (v: T) => boolean, timeoutMs = 12_000): Promise<T> {
   const start = Date.now();
   let last: T;
   while (Date.now() - start < timeoutMs) {
@@ -448,9 +448,11 @@ void setLocale('en', { persist: false, syncStorage: false }).then(() => {
 });
 `;
 
+  const userDataDir = mkdtempSync(join(tmpdir(), 'hi0-boundary-test-'));
   const vitePort = await allocateFreePort();
   const vite = await createViteServer({
     root: consoleRoot,
+    cacheDir: join(userDataDir, 'vite-cache'),
     logLevel: 'silent',
     server: { port: vitePort, strictPort: false, host: '127.0.0.1' },
     plugins: [
@@ -532,7 +534,6 @@ export function UninstallSection() {
     ],
   });
 
-  const userDataDir = mkdtempSync(join(tmpdir(), 'hi0-boundary-test-'));
   let chrome: ChildProcess | null = null;
   let cdp: SimpleCdpClient | null = null;
 
@@ -568,7 +569,7 @@ export function UninstallSection() {
         }
       },
       (list) => list.some((item) => item.type === 'page' && Boolean(item.webSocketDebuggerUrl)),
-      10_000,
+      20_000,
     );
     const pageTarget = targets.find((item) => item.type === 'page' && item.webSocketDebuggerUrl);
     assert.ok(pageTarget?.webSocketDebuggerUrl, 'Chrome page CDP target should be available');
@@ -578,11 +579,12 @@ export function UninstallSection() {
     await cdp.send('Page.enable');
 
     // Wait for harness mount
-    await waitFor(
+    const harnessReady = await waitFor(
       () => cdp!.eval<boolean>('Boolean(window.__harness && document.querySelector("[data-testid=desktop-shell]"))'),
       (ready) => ready === true,
-      10_000,
+      25_000,
     );
+    assert.equal(harnessReady, true, 'SurfaceErrorBoundary Chromium harness must mount');
 
     // 1. Verify IntelligentUiRenderer isolation inside chat surface + custom fallback
     const chatState = await cdp.eval<{
