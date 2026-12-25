@@ -10,6 +10,7 @@ import {
   loadDesktopAudioPrefs,
   parseHi0AudioFrame,
   saveDesktopAudioPrefs,
+  shouldRunDesktopAudioStream,
 } from '../src/lib/desktop-audio-player';
 
 test('parseHi0AudioFrame decodes valid HI0A v1 Opus packets and rejects malformed input', () => {
@@ -124,6 +125,56 @@ test('DesktopAudioPlayer toggles mute, adjusts volume, and ducks/restores on Spi
   }
 });
 
+test('shouldRunDesktopAudioStream gates streaming on waylandReady, unlocked, and muted while keeping background tabs active', () => {
+  assert.equal(
+    shouldRunDesktopAudioStream({
+      waylandReady: false,
+      unlocked: true,
+      muted: false,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldRunDesktopAudioStream({
+      waylandReady: true,
+      unlocked: false,
+      muted: false,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldRunDesktopAudioStream({
+      waylandReady: true,
+      unlocked: true,
+      muted: true,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldRunDesktopAudioStream({
+      waylandReady: true,
+      unlocked: true,
+      muted: false,
+    }),
+    true,
+  );
+});
+
+function buildHi0AudioPacket(opts: { flags?: number; seq?: number; payload?: number[] }): ArrayBuffer {
+  const payload = opts.payload ?? [0x11, 0x22, 0x33, 0x44];
+  const buf = new ArrayBuffer(16 + payload.length);
+  const view = new DataView(buf);
+  view.setUint32(0, 0x48493041, false); // HI0A
+  view.setUint8(4, 1); // version
+  view.setUint8(5, HI0_AUDIO_CHANNEL_DESKTOP);
+  view.setUint8(6, HI0_AUDIO_CODEC_OPUS);
+  view.setUint8(7, opts.flags ?? 0);
+  view.setUint32(8, opts.seq ?? 1, false);
+  view.setUint32(12, (opts.seq ?? 1) * 20, false);
+  new Uint8Array(buf, 16).set(payload);
+  return buf;
+}
+
 function makeHi0OpusFrame(seq: number, timestampMs: number, payload: number[]): ArrayBuffer {
   const buf = new ArrayBuffer(16 + payload.length);
   const view = new DataView(buf);
@@ -137,6 +188,139 @@ function makeHi0OpusFrame(seq: number, timestampMs: number, payload: number[]): 
   new Uint8Array(buf, 16).set(payload);
   return buf;
 }
+
+test('DesktopAudioPlayer.handleBinaryFrame skips decoding and allocates zero Float32Arrays on silence or muted while preserving tail drain and background playback', () => {
+  const postedMessages: Array<{ type: string }> = [];
+  let webCodecsDecodeCalls = 0;
+  let wasmDecodeCalls = 0;
+
+  const OriginalFloat32Array = globalThis.Float32Array;
+  const OriginalEncodedAudioChunk = (globalThis as Record<string, unknown>).EncodedAudioChunk;
+  const OriginalDocument = (globalThis as Record<string, unknown>).document;
+
+  let float32Allocations = 0;
+  const TrackedFloat32Array = new Proxy(OriginalFloat32Array, {
+    construct(target, args, newTarget) {
+      float32Allocations += 1;
+      return Reflect.construct(target, args, newTarget);
+    },
+  });
+
+  const player = new DesktopAudioPlayer();
+  try {
+    // Wire unlocked state, mock worklet, and mock WebCodecs + WASM decoders
+    const internal = player as unknown as {
+      state: { unlocked: boolean; muted: boolean };
+      workletNode: { port: { postMessage: (msg: { type: string }) => void } };
+      webCodecsDecoder: { state: string; decode: (chunk: unknown) => void } | null;
+      wasmDecoder: { decode: (packet: Uint8Array) => { left: Float32Array; right: Float32Array } } | null;
+      handleDecodedAudioData: (audioData: unknown) => void;
+    };
+    internal.state.unlocked = true;
+    internal.state.muted = false;
+    internal.workletNode = {
+      port: {
+        postMessage: (msg) => {
+          postedMessages.push(msg);
+        },
+      },
+    };
+    internal.webCodecsDecoder = {
+      state: 'configured',
+      decode: () => {
+        webCodecsDecodeCalls += 1;
+      },
+    };
+    internal.wasmDecoder = {
+      decode: () => {
+        wasmDecodeCalls += 1;
+        return { left: new Float32Array(960), right: new Float32Array(960) };
+      },
+    };
+
+    (globalThis as Record<string, unknown>).EncodedAudioChunk = class MockEncodedAudioChunk {
+      constructor(_init: unknown) {}
+    };
+    (globalThis as Record<string, unknown>).document = { visibilityState: 'visible' };
+    globalThis.Float32Array = TrackedFloat32Array;
+
+    // 1. Silence frame (empty payload or non-empty payload): skips both decoders, 0 Float32Array allocs, does not wipe worklet tail buffer
+    float32Allocations = 0;
+    player.handleBinaryFrame(buildHi0AudioPacket({ flags: HI0_AUDIO_FLAG_SILENCE, seq: 1, payload: [] }));
+    player.handleBinaryFrame(buildHi0AudioPacket({ flags: HI0_AUDIO_FLAG_SILENCE, seq: 2, payload: [0x01, 0x02] }));
+    assert.equal(webCodecsDecodeCalls, 0);
+    assert.equal(wasmDecodeCalls, 0);
+    assert.equal(float32Allocations, 0);
+    assert.equal(postedMessages.length, 0);
+
+    // In-flight decoded WebCodecs AudioData after silence marker still drains into worklet without clipping tail
+    let closedTailAudioData = false;
+    internal.handleDecodedAudioData({
+      numberOfFrames: 128,
+      numberOfChannels: 2,
+      format: 'f32-planar',
+      copyTo: () => {},
+      close: () => {
+        closedTailAudioData = true;
+      },
+    });
+    assert.equal(closedTailAudioData, true);
+    assert.equal(postedMessages[0]?.type, 'pcm');
+    postedMessages.length = 0;
+
+    // 2. Active frame resumes decoding (WebCodecs path)
+    player.handleBinaryFrame(buildHi0AudioPacket({ flags: 0, seq: 3 }));
+    assert.equal(webCodecsDecodeCalls, 1);
+    assert.equal(wasmDecodeCalls, 0);
+
+    // 3. Muted state skips WebCodecs and WASM decoding, resets worklet, and allocates 0 Float32Arrays
+    postedMessages.length = 0;
+    float32Allocations = 0;
+    player.setMuted(true);
+    assert.deepEqual(postedMessages, [{ type: 'reset' }]);
+    player.handleBinaryFrame(buildHi0AudioPacket({ flags: 0, seq: 4 }));
+    internal.webCodecsDecoder = null;
+    player.handleBinaryFrame(buildHi0AudioPacket({ flags: 0, seq: 5 }));
+    assert.equal(webCodecsDecodeCalls, 1);
+    assert.equal(wasmDecodeCalls, 0);
+    assert.equal(float32Allocations, 0);
+
+    // 4. In-flight decoded WebCodecs AudioData while muted allocates 0 Float32Arrays and still closes AudioData
+    let closedAudioData = false;
+    internal.handleDecodedAudioData({
+      numberOfFrames: 960,
+      numberOfChannels: 2,
+      format: 'f32-planar',
+      copyTo: () => {
+        throw new Error('Should not copy when muted');
+      },
+      close: () => {
+        closedAudioData = true;
+      },
+    });
+    assert.equal(float32Allocations, 0);
+    assert.equal(closedAudioData, true);
+
+    // 5. Hidden document + unmuted keeps playing background desktop audio via WASM
+    player.setMuted(false);
+    (globalThis as Record<string, unknown>).document = { visibilityState: 'hidden' };
+    player.handleBinaryFrame(buildHi0AudioPacket({ flags: 0, seq: 6 }));
+    assert.equal(wasmDecodeCalls, 1);
+  } finally {
+    globalThis.Float32Array = OriginalFloat32Array;
+    if (OriginalEncodedAudioChunk === undefined) {
+      delete (globalThis as Record<string, unknown>).EncodedAudioChunk;
+    } else {
+      (globalThis as Record<string, unknown>).EncodedAudioChunk = OriginalEncodedAudioChunk;
+    }
+    if (OriginalDocument === undefined) {
+      delete (globalThis as Record<string, unknown>).document;
+    } else {
+      (globalThis as Record<string, unknown>).document = OriginalDocument;
+    }
+    player.dispose();
+  }
+});
 
 interface MockAudioEnv {
   restore: () => void;
