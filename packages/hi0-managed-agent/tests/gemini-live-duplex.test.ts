@@ -4169,6 +4169,72 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     await transport.detach();
   });
 
+  it('bounds hung getStageExtras in loadConnectMetadata so voice handshake completes well within 3,800ms window', async () => {
+    const receivedFrames: Array<Record<string, unknown>> = [];
+    const server = await startMockWsServer((peer, hooks) => {
+      hooks.onJson((parsed) => {
+        receivedFrames.push(parsed);
+        if (parsed.event_type === 'interaction.create') {
+          peer.sendJson({ event_type: 'interaction.created', interaction_id: 'int_meta_timeout' });
+        }
+      });
+    });
+    cleanups.push(() => server.close());
+
+    const transport = new GeminiLiveDuplexTransport({
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyFakeMetadataTimeoutKey00001',
+        baseUrl: server.baseUrl,
+      }),
+      preferredMode: 'interactions_live',
+      model: 'gemini-live-1',
+      connectMetadataTimeoutMs: 80,
+      workerBridge: {
+        dispatchOrSteer: async ({ sessionId }) => ({
+          accepted: true,
+          sessionId,
+          action: 'dispatched',
+          status: 'running',
+        }),
+        stopWorker: async () => ({
+          stopped: false,
+          sessionId: 'sess-meta-timeout',
+          status: 'idle',
+        }),
+        getStageExtras: () => new Promise(() => {}),
+      },
+    });
+    cleanups.push(() => transport.detach());
+
+    const events: ManagedDuplexAudioEvent[] = [];
+    transport.subscribe((ev) => events.push(ev));
+    const startedAt = Date.now();
+    await transport.attach(
+      { sessionId: 'sess-meta-timeout' },
+      async () => ({
+        sessionId: 'sess-meta-timeout',
+        isRunning: false,
+        recentMessages: [],
+      }),
+    );
+    const elapsedMs = Date.now() - startedAt;
+
+    assert.ok(
+      elapsedMs < 1_500,
+      `expected handshake to complete well below 3,800ms when getStageExtras hangs, took ${elapsedMs}ms`,
+    );
+    assert.ok(
+      events.some((ev) => ev.type === 'audio.ready'),
+      'expected audio.ready after bounded metadata timeout',
+    );
+    assert.ok(
+      receivedFrames.some((f) => f.event_type === 'interaction.create'),
+      'expected interaction.create to be sent with fallback metadata',
+    );
+
+    await transport.detach();
+  });
+
   it('queues switchVoice during WebSocket connecting without aborting attach() and drains after audio.ready', async () => {
     const receivedVoices: string[] = [];
     let releaseFirstHandshake: (() => void) | null = null;

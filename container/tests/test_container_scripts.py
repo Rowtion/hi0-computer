@@ -426,7 +426,18 @@ class TestContainerScriptsHardening(unittest.TestCase):
         self.assertIn("/usr/local/lib/hi0/hi0_guest/session_supervisor.py", text)
         self.assertIn("HI0_AUTH_PROXY_SHUTDOWN_FD=5", text)
         self.assertIn("export HI0_AUTH_PROXY_WATCH_FD=4", text)
-        self.assertNotIn("--no-new-privs", text)
+        # UID 1000 PID 1 exec setpriv lines MUST NOT set --no-new-privs (so sudo works)
+        for line in text.splitlines():
+            if "exec setpriv --reuid=1000" in line:
+                self.assertNotIn("--no-new-privs", line)
+        # UID 1001 auth proxy MUST enforce --no-new-privs and launch standalone auth_proxy.py
+        self.assertIn(
+            "setpriv --reuid=1001 --regid=1001 --clear-groups --no-new-privs "
+            "--inh-caps=-all --bounding-set=-all -- env "
+            "HI0_LAUNCHER_TOKEN_FILE=/run/hi0-launcher.token HI0_LAUNCHER_TOKEN_UNLINK=1",
+            text,
+        )
+        self.assertIn("python3 /usr/local/lib/hi0/hi0_guest/auth_proxy.py", text)
 
         # Root-on-reboot symlink hardening preserved in boot_setup.py
         self.assertIn("def path_has_no_symlinks(", boot_text)
@@ -464,18 +475,18 @@ class TestContainerScriptsHardening(unittest.TestCase):
         # HI0_LAUNCHER_TOKEN MUST be unset BEFORE launching auth proxy and BEFORE exec setpriv --reuid=1000 tini
         unset_idx = ep_text.index("unset HI0_LAUNCHER_TOKEN")
         auth_proxy_idx = ep_text.index(
-            "setpriv --reuid=1001 --regid=1001 --clear-groups"
+            "setpriv --reuid=1001 --regid=1001 --clear-groups --no-new-privs"
         )
         tini_idx = ep_text.index("exec setpriv --reuid=1000")
         self.assertLess(unset_idx, auth_proxy_idx)
         self.assertLess(unset_idx, tini_idx)
 
-        # Auth proxy drops all caps, loads token from file with unlink, and backend enforces SO_PEERCRED UID 1001
+        # Auth proxy drops all caps, sets --no-new-privs, loads token from file with unlink, and backend enforces SO_PEERCRED UID 1001
         self.assertIn(
-            "--inh-caps=-all --bounding-set=-all -- env HI0_LAUNCHER_TOKEN_FILE=/run/hi0-launcher.token HI0_LAUNCHER_TOKEN_UNLINK=1",
+            "--no-new-privs --inh-caps=-all --bounding-set=-all -- env HI0_LAUNCHER_TOKEN_FILE=/run/hi0-launcher.token HI0_LAUNCHER_TOKEN_UNLINK=1",
             ep_text,
         )
-        self.assertIn("--auth-proxy", ep_text)
+        self.assertIn("/usr/local/lib/hi0/hi0_guest/auth_proxy.py", ep_text)
         self.assertIn(
             "--unix-socket /run/hi0-launcher/backend.sock --allowed-peer-uid 1001",
             ep_text,

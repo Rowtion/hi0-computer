@@ -21,7 +21,7 @@ import * as fsp from 'node:fs/promises';
 import { cpus as osCpus, totalmem as osTotalmem } from 'node:os';
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { pipeline } from 'node:stream/promises';
-import { createGunzip } from 'node:zlib';
+import * as zlib from 'node:zlib';
 import {
   buildHostToolEnv,
   execHostCommand,
@@ -176,6 +176,10 @@ export interface GuestRootExecOptions {
   timeoutMs?: number;
   stdin?: string;
   maxBufferBytes?: number;
+}
+
+export interface CdpCallOptions {
+  timeoutMs?: number;
 }
 
 export interface CdpTarget {
@@ -920,9 +924,13 @@ export function resolveAllowedShellCwd(requestedCwd?: string): string {
 
 const DEFAULT_STATUS_CACHE_TTL_MS = 15_000;
 
+export type RuntimeImageFormat = 'oci' | 'wsl-rootfs' | 'wsl-vhdx';
+
 export abstract class BaseHttpGuestVmDriver {
   abstract readonly runtime: VmRuntimeKind;
-  readonly imageFormat: 'oci' | 'wsl-rootfs' = 'oci';
+  get imageFormat(): RuntimeImageFormat {
+    return 'oci';
+  }
   readonly guestArch: GuestArch;
   readonly vmName: string;
   readonly image: string;
@@ -2080,16 +2088,24 @@ export abstract class BaseHttpGuestVmDriver {
     return cdpPort;
   }
 
-  async cdpTargets(cdpPort?: number): Promise<CdpTarget[]> {
+  private resolveCdpTimeoutMs(timeoutMs: number | undefined, fallbackMs: number): number {
+    if (typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      return Math.max(1, Math.floor(timeoutMs));
+    }
+    return fallbackMs;
+  }
+
+  async cdpTargets(cdpPort?: number, options?: CdpCallOptions): Promise<CdpTarget[]> {
     const validPort = this.validateOptionalCdpPort(cdpPort);
     if (this.cdpTargetsUnsupported) {
       return [];
     }
     const generation = this.cdpTargetsCacheGeneration;
+    const timeoutMs = this.resolveCdpTimeoutMs(options?.timeoutMs, 5_000);
     const query = validPort !== undefined ? `?port=${encodeURIComponent(String(validPort))}` : '';
     const res = await fetch(`http://127.0.0.1:${this.launcherPort}/cdp/targets${query}`, {
       headers: this.launcherHeaders(),
-      signal: AbortSignal.timeout(5_000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     if (!res.ok) {
       if (
@@ -2109,8 +2125,10 @@ export abstract class BaseHttpGuestVmDriver {
     params?: Record<string, unknown>,
     targetId?: string,
     cdpPort?: number,
+    options?: CdpCallOptions,
   ): Promise<CdpCommandResult<T>> {
     const validPort = this.validateOptionalCdpPort(cdpPort);
+    const timeoutMs = this.resolveCdpTimeoutMs(options?.timeoutMs, 20_000);
     const res = await fetch(`http://127.0.0.1:${this.launcherPort}/cdp/command`, {
       method: 'POST',
       headers: this.launcherHeaders({ 'Content-Type': 'application/json' }),
@@ -2120,7 +2138,7 @@ export abstract class BaseHttpGuestVmDriver {
         targetId,
         ...(validPort !== undefined ? { cdpPort: validPort } : {}),
       }),
-      signal: AbortSignal.timeout(20_000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     return (await res.json()) as CdpCommandResult<T>;
   }
@@ -2129,8 +2147,10 @@ export abstract class BaseHttpGuestVmDriver {
     commands: readonly CdpBatchCommand[],
     targetId?: string,
     cdpPort?: number,
+    options?: CdpCallOptions,
   ): Promise<CdpBatchResult> {
     const validPort = this.validateOptionalCdpPort(cdpPort);
+    const timeoutMs = this.resolveCdpTimeoutMs(options?.timeoutMs, 20_000);
     const res = await fetch(`http://127.0.0.1:${this.launcherPort}/cdp/batch`, {
       method: 'POST',
       headers: this.launcherHeaders({ 'Content-Type': 'application/json' }),
@@ -2139,7 +2159,7 @@ export abstract class BaseHttpGuestVmDriver {
         targetId,
         ...(validPort !== undefined ? { cdpPort: validPort } : {}),
       }),
-      signal: AbortSignal.timeout(20_000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     return (await res.json()) as CdpBatchResult;
   }
@@ -4017,17 +4037,35 @@ export interface AppleContainerVmDriverOptions extends VmDriverOptions {
   spawnContainer?: AppleContainerSpawnFn;
 }
 
-function isGzipArchiveFile(filePath: string): boolean {
+export function createZstdDecompressorStream(): NodeJS.ReadWriteStream {
+  const fn = (zlib as unknown as { createZstdDecompress?: () => NodeJS.ReadWriteStream })
+    .createZstdDecompress;
+  if (typeof fn !== 'function') {
+    throw new Error('Native zstd streaming requires Node.js >= 22.15.0');
+  }
+  return fn();
+}
+
+export function detectArchiveCompression(filePath: string): 'gzip' | 'zstd' | 'none' {
   if (existsSync(filePath)) {
     let fd: number | null = null;
     try {
       fd = openSync(filePath, 'r');
-      const header = Buffer.alloc(2);
-      const bytesRead = readSync(fd, header, 0, 2, 0);
-      if (bytesRead === 2) {
-        return header[0] === 0x1f && header[1] === 0x8b;
+      const header = Buffer.alloc(4);
+      const bytesRead = readSync(fd, header, 0, 4, 0);
+      if (bytesRead >= 2 && header[0] === 0x1f && header[1] === 0x8b) {
+        return 'gzip';
       }
-      return false;
+      if (
+        bytesRead >= 4 &&
+        header[0] === 0x28 &&
+        header[1] === 0xb5 &&
+        header[2] === 0x2f &&
+        header[3] === 0xfd
+      ) {
+        return 'zstd';
+      }
+      return 'none';
     } catch {
       // Fall back to filename heuristic below
     } finally {
@@ -4040,12 +4078,19 @@ function isGzipArchiveFile(filePath: string): boolean {
       }
     }
   }
-  return /\.(tar\.gz|tgz)(\.part)?$/i.test(filePath);
+  if (/\.(?:tar\.zst|tzst|vhdx\.zst)(?:\.part)?$/i.test(filePath)) {
+    return 'zstd';
+  }
+  if (/\.(?:tar\.gz|tgz|vhdx\.gz)(?:\.part)?$/i.test(filePath)) {
+    return 'gzip';
+  }
+  return 'none';
 }
 
 export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
   readonly runtime = 'apple-container' as const;
   readonly supportsGzipArchive = true as const;
+  readonly supportsZstdArchive = true as const;
   protected readonly stopCommandArgs = ['stop', '-t', '5'] as const;
   protected readonly removeCommandArgs = ['delete', '--force'] as const;
   private readonly execContainerFn: AppleContainerExecFn;
@@ -4466,13 +4511,14 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
     if (signal?.aborted) {
       throw toAbortError(signal.reason);
     }
-    if (!isGzipArchiveFile(tarPath)) {
+    const compression = detectArchiveCompression(tarPath);
+    if (compression === 'none') {
       await this.execContainerCli(['image', 'load', '-i', tarPath], 300_000, signal);
       return;
     }
 
     // Stream decompressed OCI tar bytes directly into `container image load` stdin
-    // so compressed `.tar.gz` archives never write a second uncompressed `.tar` file to disk.
+    // so compressed `.tar.gz` and `.tar.zst` archives never write a second uncompressed `.tar` file to disk.
     const timeoutMs = 300_000;
     const child = this.spawnContainerFn(['image', 'load'], this.env());
     if (!child.stdin) {
@@ -4513,7 +4559,7 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
     try {
       await pipeline(
         createReadStream(tarPath, { highWaterMark: 1024 * 1024 }),
-        createGunzip(),
+        compression === 'zstd' ? createZstdDecompressorStream() : zlib.createGunzip(),
         child.stdin,
         ...(signal ? [{ signal }] : []),
       );

@@ -151,6 +151,7 @@ export function createMcpActionRunner(deps: {
   makeStateEvent: () => HubServerEvent;
   broadcastControlEvent: (ev: HubServerEvent) => void;
   broadcastActivityEvent: (ev: ActivityStreamEvent) => void;
+  hasActivitySubscribers?: () => boolean;
   onAgentCursor?: (cursor: {
     x: number;
     y: number;
@@ -174,6 +175,8 @@ export function createMcpActionRunner(deps: {
   snapshotWorkspaceTree?: typeof snapshotWorkspaceTree;
 }) {
   let actionSeq = 0;
+  let pendingPostActionJobs = 0;
+  let postActionEmitChain: Promise<void> = Promise.resolve();
   const takeWorkspaceSnapshot = deps.snapshotWorkspaceTree ?? snapshotWorkspaceTree;
 
   const BROWSER_OBSERVE_RPC_METHODS = new Set<string>([
@@ -429,8 +432,10 @@ export function createMcpActionRunner(deps: {
         tool === 'hi0_execute' ||
         isMutatingWorkspaceFiles ||
         hasScreenshotSaveAs);
-    const wsBefore = shouldDiffWorkspace
-      ? await takeWorkspaceSnapshot(currentSpaceState.spaceDir || deps.workspaceDir)
+    const wsBeforePromise = shouldDiffWorkspace
+      ? takeWorkspaceSnapshot(currentSpaceState.spaceDir || deps.workspaceDir).catch(
+          () => new Map<string, { mtimeMs: number; size: number }>(),
+        )
       : null;
 
     deps.broadcastControlEvent({
@@ -2535,11 +2540,8 @@ export function createMcpActionRunner(deps: {
     const resAt = Date.now();
     const elapsedMs = resAt - startedAt;
     const wsRoot = deps.getCurrentSpaceState().spaceDir || deps.workspaceDir;
-    const workspaceDiff = wsBefore
-      ? diffWorkspaceTree(wsBefore, await takeWorkspaceSnapshot(wsRoot))
-      : [];
 
-    entry.finishedAt = Date.now();
+    entry.finishedAt = resAt;
     entry.elapsedMs = elapsedMs;
     const ownerInfo: OutputOwnerInfo = {
       userId: osUser.id,
@@ -2670,25 +2672,6 @@ export function createMcpActionRunner(deps: {
         });
       }
     }
-    if (workspaceDiff.length > 0) {
-      entry.workspaceDiff = workspaceDiff;
-      for (const p of workspaceDiff) {
-        deps.outputOwners.set(p, ownerInfo);
-      }
-    }
-
-    deps.broadcastControlEvent({
-      type: 'action.result',
-      seq: deps.nextSeq(),
-      epoch: result!.epoch,
-      actionId,
-      ok: result!.ok,
-      elapsedMs,
-      disposition: result!.disposition,
-      ...(result!.error ? { errorCode: result!.error.code } : {}),
-      ...(workspaceDiff.length > 0 ? { workspaceDiff } : {}),
-    });
-
     if (result!.error?.code === 'HUMAN_IN_CONTROL') {
       deps.broadcastActivityEvent({
         type: 'activity.blocked',
@@ -2779,20 +2762,92 @@ export function createMcpActionRunner(deps: {
       }
     }
 
-    const shouldBroadcastOutputs =
-      declaredDeliverables.length > 0 || codeModeDeliveredCount > 0 || workspaceDiff.length > 0;
-    const recentOutputs = shouldBroadcastOutputs
-      ? await deps.listOutputsWithOwners(wsRoot)
-      : undefined;
+    const finalResult = result!;
+    const emitActionResultAndDone = async (workspaceDiff: string[]): Promise<void> => {
+      deps.broadcastControlEvent({
+        type: 'action.result',
+        seq: deps.nextSeq(),
+        epoch: finalResult.epoch,
+        actionId,
+        ok: finalResult.ok,
+        elapsedMs,
+        disposition: finalResult.disposition,
+        ...(finalResult.error ? { errorCode: finalResult.error.code } : {}),
+        ...(workspaceDiff.length > 0 ? { workspaceDiff } : {}),
+      });
 
-    deps.broadcastActivityEvent({
-      type: 'activity.done',
-      entry: { ...entry },
-      ...(recordedMeta?.liveHierarchy ? { liveHierarchy: recordedMeta.liveHierarchy } : {}),
-      ...(recentOutputs ? { recentOutputs } : {}),
-    });
+      const emitDone = (
+        recentOutputs?: Awaited<ReturnType<typeof deps.listOutputsWithOwners>>,
+      ) => {
+        deps.broadcastActivityEvent({
+          type: 'activity.done',
+          entry: { ...entry },
+          ...(recordedMeta?.liveHierarchy ? { liveHierarchy: recordedMeta.liveHierarchy } : {}),
+          ...(recentOutputs ? { recentOutputs } : {}),
+        });
+      };
 
-    return result!;
+      const shouldBroadcastOutputs =
+        declaredDeliverables.length > 0 || codeModeDeliveredCount > 0 || workspaceDiff.length > 0;
+      const hasSubscribers = deps.hasActivitySubscribers ? deps.hasActivitySubscribers() : true;
+      if (shouldBroadcastOutputs && hasSubscribers) {
+        let recentOutputs: Awaited<ReturnType<typeof deps.listOutputsWithOwners>> | undefined;
+        try {
+          recentOutputs = await deps.listOutputsWithOwners(wsRoot);
+        } catch {
+          // Never drop activity.done on output listing errors
+        } finally {
+          emitDone(recentOutputs);
+        }
+      } else {
+        emitDone();
+      }
+    };
+
+    const enqueuePostActionJob = (job: () => Promise<void>): void => {
+      pendingPostActionJobs += 1;
+      postActionEmitChain = postActionEmitChain
+        .then(job)
+        .catch(() => {})
+        .finally(() => {
+          pendingPostActionJobs = Math.max(0, pendingPostActionJobs - 1);
+        });
+    };
+
+    if (wsBeforePromise) {
+      enqueuePostActionJob(async () => {
+        let workspaceDiff: string[] = [];
+        try {
+          const wsBefore = await wsBeforePromise;
+          const wsAfter = await takeWorkspaceSnapshot(wsRoot).catch(
+            () => new Map<string, { mtimeMs: number; size: number }>(),
+          );
+          workspaceDiff = diffWorkspaceTree(wsBefore, wsAfter);
+          if (workspaceDiff.length > 0) {
+            entry.workspaceDiff = workspaceDiff;
+            for (const p of workspaceDiff) {
+              deps.outputOwners.set(p, ownerInfo);
+            }
+          }
+        } catch {
+          // Never drop action.result or activity.done on filesystem errors
+        }
+        await emitActionResultAndDone(workspaceDiff);
+      });
+    } else if (pendingPostActionJobs > 0) {
+      enqueuePostActionJob(() => emitActionResultAndDone([]));
+    } else {
+      const shouldBroadcastOutputs =
+        declaredDeliverables.length > 0 || codeModeDeliveredCount > 0;
+      const hasSubscribers = deps.hasActivitySubscribers ? deps.hasActivitySubscribers() : true;
+      if (shouldBroadcastOutputs && hasSubscribers) {
+        enqueuePostActionJob(() => emitActionResultAndDone([]));
+      } else {
+        void emitActionResultAndDone([]);
+      }
+    }
+
+    return finalResult;
     } finally {
       if (meta?.signal && onCallerAbortShell) {
         meta.signal.removeEventListener('abort', onCallerAbortShell);

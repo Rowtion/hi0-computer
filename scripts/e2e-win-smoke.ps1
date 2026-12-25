@@ -18,6 +18,7 @@ param(
   [string]$SetupExe = '',
   [string]$PortableZip = '',
   [string]$ChecksumsFile = '',
+  [string]$VhdxArchive = '',
   [int]$TestPort = 17742,
   [switch]$RequireSigned
 )
@@ -299,10 +300,70 @@ try {
   }
   $bootResp = Invoke-RestMethod -Uri "http://127.0.0.1:$TestPort/api/system/bootstrap" -Headers $sessionHeaders -TimeoutSec 5
   $boot = if ($bootResp.bootstrap) { $bootResp.bootstrap } else { $bootResp }
-  if ($bootResp.ok -ne $true -or $boot.runtimeEngine -ne 'wsl2' -or $boot.guestArch -ne 'amd64' -or $boot.runtimeImageFormat -ne 'wsl-rootfs') {
+  if ($bootResp.ok -ne $true -or $boot.runtimeEngine -ne 'wsl2' -or $boot.guestArch -ne 'amd64' -or ($boot.runtimeImageFormat -notin @('wsl-vhdx', 'wsl-rootfs'))) {
     throw "Unexpected bootstrap payload: $($bootResp | ConvertTo-Json -Compress)"
   }
   Write-Information "  OK: Console HTML (200) + /api/system/bootstrap auth & payload (engine=$($boot.runtimeEngine), format=$($boot.runtimeImageFormat), phase=$($boot.phase))"
+
+  # Optional WSL2 VHDX in-place registration & /etc/wsl.conf hardening smoke test
+  $resolvedVhdxArchive = if ($VhdxArchive) { $VhdxArchive } elseif ($env:HI0_E2E_VHDX_ARCHIVE) { $env:HI0_E2E_VHDX_ARCHIVE } else { '' }
+  if ($resolvedVhdxArchive) {
+    if (-not (Test-Path $resolvedVhdxArchive)) {
+      throw "Specified VHDX archive not found: $resolvedVhdxArchive"
+    }
+    Write-Information "  Verifying WSL2 VHDX in-place import & /etc/wsl.conf hardening using $resolvedVhdxArchive..."
+    $vhdxTempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("hi0-vhdx-smoke-" + [guid]::NewGuid().ToString('N'))
+    $vhdxDistroName = "Hi0VhdxSmoke-" + [guid]::NewGuid().ToString('N').Substring(0, 8)
+    New-Item -ItemType Directory -Force -Path $vhdxTempDir | Out-Null
+    try {
+      $stagedVhdxPath = Join-Path $vhdxTempDir 'ext4.vhdx'
+      if ($resolvedVhdxArchive -imatch '\.vhdx\.gz$') {
+        $gunzipScript = @"
+const fs = require('node:fs');
+const zlib = require('node:zlib');
+const { pipeline } = require('node:stream/promises');
+pipeline(
+  fs.createReadStream(process.argv[1]),
+  zlib.createGunzip(),
+  fs.createWriteStream(process.argv[2]),
+).catch((err) => { console.error(err); process.exit(1); });
+"@
+        & $BundledNode -e $gunzipScript $resolvedVhdxArchive $stagedVhdxPath
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path $stagedVhdxPath)) {
+          throw "Failed to decompress VHDX archive $resolvedVhdxArchive"
+        }
+      } else {
+        Copy-Item -LiteralPath $resolvedVhdxArchive -Destination $stagedVhdxPath -Force
+      }
+
+      & wsl.exe --import-in-place $vhdxDistroName $stagedVhdxPath
+      if ($LASTEXITCODE -ne 0) {
+        throw "wsl.exe --import-in-place failed for $vhdxDistroName (exit code $LASTEXITCODE)"
+      }
+
+      $wslConfLines = & wsl.exe -d $vhdxDistroName -u root -- cat /etc/wsl.conf
+      if ($LASTEXITCODE -ne 0) {
+        throw "Failed to read /etc/wsl.conf from VHDX-registered distro $vhdxDistroName"
+      }
+      $wslConfText = ($wslConfLines -join "`n")
+      if ($wslConfText -notmatch '(?ms)\[automount\][^\[]*enabled\s*=\s*false') {
+        throw "/etc/wsl.conf inside $vhdxDistroName does not disable automount:`n$wslConfText"
+      }
+      if ($wslConfText -notmatch '(?ms)\[interop\][^\[]*enabled\s*=\s*false') {
+        throw "/etc/wsl.conf inside $vhdxDistroName does not disable interop:`n$wslConfText"
+      }
+      if ($wslConfText -notmatch '(?ms)\[interop\][^\[]*appendWindowsPath\s*=\s*false') {
+        throw "/etc/wsl.conf inside $vhdxDistroName does not disable appendWindowsPath:`n$wslConfText"
+      }
+      Write-Information "  OK: Booted VHDX-registered distro $vhdxDistroName and verified /etc/wsl.conf disables automount and interop"
+    } finally {
+      & wsl.exe --terminate $vhdxDistroName 2>$null | Out-Null
+      & wsl.exe --unregister $vhdxDistroName 2>$null | Out-Null
+      Remove-Item -LiteralPath $vhdxTempDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+  } else {
+    Write-Information '  SKIP: WSL2 VHDX in-place import smoke (no -VhdxArchive / HI0_E2E_VHDX_ARCHIVE provided)'
+  }
 
   $updResp = Invoke-RestMethod -Uri "http://127.0.0.1:$TestPort/api/system/update-status" -Headers $sessionHeaders -TimeoutSec 5
   $hasWinSignerPin = [bool]($env:HI0_WINDOWS_SIGNER_SUBJECT -or $env:HI0_WINDOWS_SIGNER_THUMBPRINT)

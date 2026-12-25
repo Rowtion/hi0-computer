@@ -1538,27 +1538,83 @@ export class ShadowCompositor {
   /**
    * Event-driven window change probe: wakes immediately when Wayland reports
    * a window map/unmap/focus change instead of polling on a fixed timer.
+   * When `sinceCommitSeq` is provided, advancing `commitSeq` shortens the
+   * remaining wait to `commitGraceMs` so in-window repaints do not stall for
+   * the full `maxMs` timeout.
    */
-  async waitForWindowChange(maxMs = 150): Promise<boolean> {
+  async waitForWindowChange(
+    maxMs = 150,
+    opts?: { sinceCommitSeq?: number; commitGraceMs?: number },
+  ): Promise<boolean> {
     if (!this.headless || !this.synced || maxMs <= 0) return false;
+    const hasBaseline =
+      typeof opts?.sinceCommitSeq === 'number' && Number.isFinite(opts.sinceCommitSeq);
+    const sinceCommitSeq = hasBaseline ? opts.sinceCommitSeq! : undefined;
+    const commitGraceMs =
+      typeof opts?.commitGraceMs === 'number' && Number.isFinite(opts.commitGraceMs)
+        ? Math.max(0, opts.commitGraceMs)
+        : 35;
+
+    const alreadyCommitted = sinceCommitSeq !== undefined && this.commitSeq > sinceCommitSeq;
+    const initialDelay = alreadyCommitted ? Math.min(maxMs, commitGraceMs) : maxMs;
+    if (initialDelay <= 0) return false;
+
     return await new Promise<boolean>((resolve) => {
       let done = false;
-      const onChange = () => {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const deadline = Date.now() + maxMs;
+
+      const finish = (changed: boolean) => {
         if (done) return;
         done = true;
-        clearTimeout(timer);
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
         this.windowChangeWaiters.delete(onChange);
+        if (onCommit) {
+          this.commitWaiters.delete(onCommit);
+        }
         this.syncTickTimer();
-        resolve(true);
+        resolve(changed);
       };
-      const timer = setTimeout(() => {
-        if (done) return;
-        done = true;
-        this.windowChangeWaiters.delete(onChange);
-        this.syncTickTimer();
-        resolve(false);
-      }, maxMs);
+
+      const onChange = () => {
+        finish(true);
+      };
+
+      const onTimeout = () => {
+        finish(false);
+      };
+
+      const onCommit =
+        sinceCommitSeq !== undefined && !alreadyCommitted
+          ? () => {
+              if (done) return;
+              if (this.commitSeq <= sinceCommitSeq) {
+                this.commitWaiters.add(onCommit!);
+                this.syncTickTimer();
+                return;
+              }
+              const remaining = Math.max(0, deadline - Date.now());
+              const nextDelay = Math.min(remaining, commitGraceMs);
+              if (timer) {
+                clearTimeout(timer);
+                timer = null;
+              }
+              if (nextDelay <= 0) {
+                finish(false);
+                return;
+              }
+              timer = setTimeout(onTimeout, nextDelay);
+            }
+          : null;
+
+      timer = setTimeout(onTimeout, initialDelay);
       this.windowChangeWaiters.add(onChange);
+      if (onCommit) {
+        this.commitWaiters.add(onCommit);
+      }
       this.syncTickTimer();
     });
   }
@@ -1872,7 +1928,7 @@ export class ShadowCompositor {
   ): Promise<{ method: 'wland_type' | 'clipboard_paste' }> {
     const run = async (): Promise<{ method: 'wland_type' | 'clipboard_paste' }> => {
       const hl = await this.ensureConnected();
-      const lines = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+      const normalized = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
       const hasNonAsciiOrEmoji = (s: string) => /[^\x20-\x7E]/.test(s);
       const hasNonBmp = (s: string) => /[\uD800-\uDFFF]/.test(s);
       let method: 'wland_type' | 'clipboard_paste' = 'wland_type';
@@ -1890,11 +1946,11 @@ export class ShadowCompositor {
         }
       };
 
-      const pasteLine = async (line: string) => {
+      const pasteText = async (value: string) => {
         if (!options.clipboardCopy) {
           throw new Error('Focused app rejected unicode key typing and clipboard copy unavailable');
         }
-        await options.clipboardCopy(line);
+        await options.clipboardCopy(Buffer.from(value, 'utf8').toString('utf8'));
         await new Promise((r) => setTimeout(r, 60));
         ensureTargetFocused();
         if (options.terminalPaste) {
@@ -1908,28 +1964,41 @@ export class ShadowCompositor {
       };
 
       ensureTargetFocused();
-      for (let i = 0; i < lines.length; i += 1) {
-        const line = lines[i];
-        if (line.length > 0) {
-          // Non-BMP emoji or Unicode lines use lossless UTF-8 clipboard paste when available
-          if ((hasNonBmp(line) || hasNonAsciiOrEmoji(line)) && options.clipboardCopy) {
-            await pasteLine(line);
-          } else {
-            ensureTargetFocused();
-            try {
-              hl.type(line);
+      if (normalized.length > 0) {
+        // Multi-line, non-BMP emoji, or Unicode text uses a single lossless UTF-8 clipboard paste when available
+        if (
+          options.clipboardCopy &&
+          (normalized.includes('\n') || hasNonBmp(normalized) || hasNonAsciiOrEmoji(normalized))
+        ) {
+          await pasteText(normalized);
+        } else if (!normalized.includes('\n')) {
+          try {
+            hl.type(normalized);
+            hl.tick();
+          } catch {
+            await pasteText(normalized);
+          }
+        } else {
+          const lines = normalized.split('\n');
+          for (let i = 0; i < lines.length; i += 1) {
+            const line = lines[i];
+            if (line.length > 0) {
+              ensureTargetFocused();
+              try {
+                hl.type(line);
+                hl.tick();
+              } catch {
+                await pasteText(line);
+              }
+            }
+            if (i < lines.length - 1) {
+              await new Promise((r) => setTimeout(r, 30));
+              ensureTargetFocused();
+              hl.press('Enter');
               hl.tick();
-            } catch {
-              await pasteLine(line);
+              await new Promise((r) => setTimeout(r, 30));
             }
           }
-        }
-        if (i < lines.length - 1) {
-          await new Promise((r) => setTimeout(r, 30));
-          ensureTargetFocused();
-          hl.press('Enter');
-          hl.tick();
-          await new Promise((r) => setTimeout(r, 30));
         }
       }
 

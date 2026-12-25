@@ -122,6 +122,7 @@ const MAX_SURFACE_BUFFER_FRAMES = 32;
 const MAX_SURFACE_BUFFER_PATCHES = MAX_SURFACE_BUFFER_FRAMES - 1;
 const SHADOW_VIEWER_CLIENT_ID = '__hi0_shadow__';
 const MAX_VIEWER_ACK_BUFFERED_BYTES = 4 * 1024 * 1024;
+const MAX_BACKPRESSURE_ACK_RETRIES = 10;
 const DEFAULT_UPSTREAM_HANDSHAKE_TIMEOUT_MS = 5_000;
 const DEFAULT_MAX_PENDING_UPSTREAM_FRAMES = 256;
 const DEFAULT_MAX_PENDING_UPSTREAM_BYTES = 4 * 1024 * 1024;
@@ -305,6 +306,18 @@ export class DisplayProtocolLedger {
     }
   }
 
+  buildSurfaceBufferFrames(): Buffer[] {
+    const out: Buffer[] = [];
+    for (const log of this.surfaceBuffers.values()) {
+      if (log.base) out.push(log.base);
+      for (let i = 0; i < log.count; i++) {
+        const patch = log.patches[(log.head + i) % MAX_SURFACE_BUFFER_PATCHES];
+        if (patch) out.push(patch);
+      }
+    }
+    return out;
+  }
+
   buildSnapshotFrames(): Buffer[] {
     const out: Buffer[] = [];
     for (const f of this.features) out.push(f);
@@ -318,12 +331,8 @@ export class DisplayProtocolLedger {
       }
     }
 
-    for (const log of this.surfaceBuffers.values()) {
-      if (log.base) out.push(log.base);
-      for (let i = 0; i < log.count; i++) {
-        const patch = log.patches[(log.head + i) % MAX_SURFACE_BUFFER_PATCHES];
-        if (patch) out.push(patch);
-      }
+    for (const f of this.buildSurfaceBufferFrames()) {
+      out.push(f);
     }
 
     if (this.syncedFrame) {
@@ -542,6 +551,21 @@ export class DisplayMux {
     return false;
   }
 
+  private hasBackpressuredRealViewer(): boolean {
+    for (const v of this.viewers.values()) {
+      if (
+        !this.isShadowViewer(v.clientId) &&
+        v.syncedSent &&
+        !v.suspended &&
+        v.ws.readyState === WebSocket.OPEN &&
+        v.ws.bufferedAmount > MAX_VIEWER_ACK_BUFFERED_BYTES
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   private clearDeferredShadowAckTimers(): void {
     for (const timer of this.deferredShadowAckTimers.values()) {
       clearTimeout(timer);
@@ -577,13 +601,17 @@ export class DisplayMux {
     }
   }
 
-  private scheduleDeferredShadowAckFallback(key: string): void {
+  private scheduleDeferredShadowAckFallback(key: string, attempt = 0): void {
     if (this.deferredShadowAckDeadlineMs <= 0 || this.deferredShadowAckTimers.has(key)) return;
     const timer = setTimeout(() => {
       this.deferredShadowAckTimers.delete(key);
       if (this.closing || !this.upstream || this.ackedSerials.has(key)) return;
       const frame = this.deferredShadowAcks.get(key);
       if (!frame) return;
+      if (this.hasBackpressuredRealViewer() && attempt < MAX_BACKPRESSURE_ACK_RETRIES) {
+        this.scheduleDeferredShadowAckFallback(key, attempt + 1);
+        return;
+      }
       this.markAcked(key);
       this.sendToUpstream(frame);
     }, this.deferredShadowAckDeadlineMs);
@@ -616,7 +644,7 @@ export class DisplayMux {
           }
           return;
         }
-        if (stillAlive.ws.bufferedAmount > MAX_VIEWER_ACK_BUFFERED_BYTES && attempt < 10) {
+        if (stillAlive.ws.bufferedAmount > MAX_VIEWER_ACK_BUFFERED_BYTES && attempt < MAX_BACKPRESSURE_ACK_RETRIES) {
           this.scheduleBackpressuredAck(stillAlive, key, frame, attempt + 1);
           return;
         }
@@ -651,6 +679,17 @@ export class DisplayMux {
       }
     }
     this.viewers.clear();
+  }
+
+  private replaySurfaceBuffersTo(viewer: ViewerRecord): void {
+    if (viewer.ws.readyState !== WebSocket.OPEN) return;
+    if (!this.checkViewerBufferLimit(viewer)) return;
+    const frames = this.ledger.buildSurfaceBufferFrames();
+    for (const frame of frames) {
+      if (viewer.ws.readyState !== WebSocket.OPEN) return;
+      if (!this.checkViewerBufferLimit(viewer)) return;
+      viewer.ws.send(frame, { binary: true });
+    }
   }
 
   private replayLedgerTo(viewer: ViewerRecord): void {
@@ -719,13 +758,43 @@ export class DisplayMux {
       this.ledger.ingest(buf, { immutable: true });
       const nowSynced = this.ledger.isSynced();
 
+      let suspendedPayload: Buffer | null | undefined;
+      const getSuspendedPayload = (): Buffer | null => {
+        if (suspendedPayload !== undefined) return suspendedPayload;
+        const kept: Buffer[] = [];
+        let droppedAny = false;
+        for (const frame of splitStreamV2Frames(buf)) {
+          if (frame.length === 0) continue;
+          const t = frame[0];
+          if (t === FRAME_BUFFER || t === FRAME_BUFFER_LZ || t === FRAME_COMMIT) {
+            droppedAny = true;
+            continue;
+          }
+          kept.push(frame);
+        }
+        if (kept.length === 0) {
+          suspendedPayload = null;
+        } else if (!droppedAny) {
+          suspendedPayload = buf;
+        } else {
+          suspendedPayload = kept.length === 1 ? kept[0] : Buffer.concat(kept);
+        }
+        return suspendedPayload;
+      };
+
       for (const viewer of this.viewers.values()) {
         if (viewer.ws.readyState !== WebSocket.OPEN) continue;
         if (!this.checkViewerBufferLimit(viewer)) continue;
         if (viewer.syncedSent) {
-          viewer.ws.send(buf, { binary: true });
+          const payload = viewer.suspended ? getSuspendedPayload() : buf;
+          if (payload !== null) {
+            viewer.ws.send(payload, { binary: true });
+          }
         } else if (viewer.receivesInitialStream) {
-          viewer.ws.send(buf, { binary: true });
+          const payload = viewer.suspended ? getSuspendedPayload() : buf;
+          if (payload !== null) {
+            viewer.ws.send(payload, { binary: true });
+          }
           if (nowSynced) {
             viewer.syncedSent = true;
           }
@@ -838,14 +907,11 @@ export class DisplayMux {
             this.deferredShadowAcks.set(key, Buffer.from(frame));
             this.scheduleDeferredShadowAckFallback(key);
             if (this.deferredShadowAcks.size > MAX_DEFERRED_SHADOW_ACKS) {
-              const oldest = this.deferredShadowAcks.keys().next().value;
-              if (oldest) {
-                this.deferredShadowAcks.delete(oldest);
-                const t = this.deferredShadowAckTimers.get(oldest);
-                if (t) {
-                  clearTimeout(t);
-                  this.deferredShadowAckTimers.delete(oldest);
-                }
+              const oldestEntry = this.deferredShadowAcks.entries().next().value;
+              if (oldestEntry) {
+                const [oldestKey, oldestFrame] = oldestEntry;
+                this.markAcked(oldestKey);
+                outFrames.push(oldestFrame);
               }
             }
           }
@@ -884,6 +950,7 @@ export class DisplayMux {
         // the shared upstream or holding ShadowCompositor ACKs hostage while other viewers are open.
         if (op === 5 && frame.length >= 11) {
           const isSuspended = frame.readUInt32LE(7) !== 0;
+          const wasSuspended = viewer.suspended;
           viewer.suspended = isSuspended;
           if (isSuspended && !this.hasSyncedRealViewer() && this.deferredShadowAcks.size > 0) {
             this.flushDeferredShadowAcks();
@@ -894,6 +961,12 @@ export class DisplayMux {
             }
             this.upstreamSuspended = true;
           } else {
+            if (wasSuspended && viewer.syncedSent) {
+              this.replaySurfaceBuffersTo(viewer);
+              if (!this.viewers.has(viewer.id)) {
+                continue;
+              }
+            }
             this.upstreamSuspended = false;
           }
         }
