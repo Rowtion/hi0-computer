@@ -556,16 +556,17 @@ test('downloadParallelRanges rejects on external abort between chunks without ma
       assert.ok(m);
       const start = Number(m[1]);
       const end = Number(m[2]);
+      if (abortAfterFirstChunk && start > 0) {
+        // Chunk 0 has already flushed to disk and persisted metaPath; abort deterministically before chunk 1.
+        abortController.abort(new Error('User cancelled download'));
+        throw abortController.signal.reason;
+      }
       const slice = payload.subarray(start, end + 1);
 
       const stream = new ReadableStream<Uint8Array>({
         start(controller) {
           controller.enqueue(new Uint8Array(slice));
           controller.close();
-          if (abortAfterFirstChunk && start === 0) {
-            // Abort after chunk 0 finishes so the worker exits cleanly between chunks
-            setTimeout(() => abortController.abort(new Error('User cancelled download')), 0);
-          }
         },
       });
       return new Response(stream, {
