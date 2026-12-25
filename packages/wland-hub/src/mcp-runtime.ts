@@ -247,12 +247,20 @@ function isDirectLaunchTarget(app: string): boolean {
   );
 }
 
-async function waitForLaunchedWindow(
+export async function waitForLaunchedWindow(
   shadow: ShadowCompositor,
   app: string,
   info?: GuestAppInfo,
   timeoutMs = 3500,
-  options?: { beforeKeys?: Set<string>; args?: string[]; resolvedApp?: string },
+  options?: {
+    beforeKeys?: Set<string>;
+    args?: string[];
+    resolvedApp?: string;
+    alreadyRunning?: boolean;
+    forwardedArgs?: string[];
+    checkAbort?: () => Promise<boolean>;
+    abortCheckIntervalMs?: number;
+  },
 ) {
   const needles = buildAppWindowNeedles(app, info, options?.resolvedApp);
   const directTarget = isDirectLaunchTarget(app);
@@ -266,21 +274,33 @@ async function waitForLaunchedWindow(
     }
   }
   const beforeKeys = options?.beforeKeys;
-  const preferNewUntil = Date.now() + Math.min(1100, Math.floor(timeoutMs / 2));
+  const hasForwardedArgs = Boolean(
+    (options?.forwardedArgs && options.forwardedArgs.length > 0) ||
+      (options?.args && options.args.some((a) => a.trim().length > 0)),
+  );
+  const skipPreferNew = Boolean(options?.alreadyRunning) && !hasForwardedArgs;
+  const preferNewUntil = skipPreferNew
+    ? 0
+    : Date.now() + Math.min(1100, Math.floor(timeoutMs / 2));
 
   await shadow.ensureConnected();
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  const abortCheckIntervalMs = Math.max(50, options?.abortCheckIntervalMs ?? 250);
+  let nextAbortCheckAt = options?.checkAbort
+    ? Date.now() + abortCheckIntervalMs
+    : Number.POSITIVE_INFINITY;
+
+  const matchesApp = (w: { appId: string; title: string }) => {
+    const appId = w.appId.toLowerCase();
+    const title = w.title.toLowerCase();
+    return needles.some((n) => appId.includes(n) || title.includes(n));
+  };
+  const matchesArg = (w: { title: string }) => {
+    const title = w.title.toLowerCase();
+    return argNeedles.length > 0 && argNeedles.some((n) => title.includes(n));
+  };
+  const findMatching = () => {
     const wins = shadow.windows();
-    const matchesApp = (w: { appId: string; title: string }) => {
-      const appId = w.appId.toLowerCase();
-      const title = w.title.toLowerCase();
-      return needles.some((n) => appId.includes(n) || title.includes(n));
-    };
-    const matchesArg = (w: { title: string }) => {
-      const title = w.title.toLowerCase();
-      return argNeedles.length > 0 && argNeedles.some((n) => title.includes(n));
-    };
 
     // 1. Prefer a brand-new window matching arg or app (or any newly mapped window for browser/direct launches)
     if (beforeKeys && beforeKeys.size > 0) {
@@ -298,15 +318,53 @@ async function waitForLaunchedWindow(
     const byArg = wins.find((w) => matchesArg(w));
     if (byArg) return byArg;
 
-    // 3. Fall back to existing app window once brief new-window grace period passes
+    // 3. Fall back to existing app window once brief new-window grace period passes (or immediately for reused-window launches)
     if (!beforeKeys || beforeKeys.size === 0 || Date.now() >= preferNewUntil) {
       const existing = wins.find((w) => matchesApp(w));
       if (existing) return existing;
     }
+    return undefined;
+  };
 
-    await new Promise((r) => setTimeout(r, 120));
+  while (true) {
+    const matched = findMatching();
+    if (matched) return matched;
+
+    const now = Date.now();
+    if (options?.checkAbort && now >= nextAbortCheckAt) {
+      if (await options.checkAbort()) {
+        return undefined;
+      }
+      nextAbortCheckAt = Date.now() + abortCheckIntervalMs;
+    }
+
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+
+    let nextWakeAt = deadline;
+    if (beforeKeys && beforeKeys.size > 0 && !skipPreferNew && preferNewUntil > Date.now()) {
+      nextWakeAt = Math.min(nextWakeAt, preferNewUntil);
+    }
+    if (nextAbortCheckAt < nextWakeAt) {
+      nextWakeAt = nextAbortCheckAt;
+    }
+    const waitMs = Math.max(1, nextWakeAt - Date.now());
+
+    const shadowWithWait = shadow as ShadowCompositor & {
+      waitForWindowChange?: ShadowCompositor['waitForWindowChange'];
+    };
+    if (typeof shadowWithWait.waitForWindowChange === 'function') {
+      const beforeWait = Date.now();
+      const changed = await shadowWithWait.waitForWindowChange(waitMs);
+      if (!changed && Date.now() - beforeWait < Math.min(waitMs, 10) && waitMs >= 10) {
+        // Compositor disconnected or stubbed waitForWindowChange returned immediately; avoid busy spin
+        await new Promise((r) => setTimeout(r, Math.min(waitMs, 120)));
+      }
+    } else {
+      await new Promise((r) => setTimeout(r, Math.min(waitMs, 120)));
+    }
   }
-  return undefined;
+  return findMatching();
 }
 
 function computeWindowVisibility(w: { x: number; y: number; width: number; height: number }): {
@@ -2253,10 +2311,25 @@ export function createMcpRuntime(options: {
         let windowInfo: Record<string, unknown> | undefined;
         if (shadow) {
           const resApp = typeof res.app === 'string' ? res.app : undefined;
+          let detectedIncompat: LaunchCompatibilityIssue | undefined;
+          const checkIncompat = vm.getLaunchIssues
+            ? async () => {
+                const issues = await vm.getLaunchIssues!(resApp ?? app).catch(() => []);
+                const incompat = issues.find((i) => i.code === 'WAYLAND_INCOMPATIBLE');
+                if (incompat) {
+                  detectedIncompat = incompat;
+                  return true;
+                }
+                return false;
+              }
+            : undefined;
           const win = await waitForLaunchedWindow(shadow, app, appInfo, 3500, {
             beforeKeys,
             args,
             resolvedApp: resApp,
+            alreadyRunning: Boolean(res.alreadyRunning),
+            forwardedArgs: res.forwardedArgs,
+            checkAbort: checkIncompat,
           }).catch(() => undefined);
           if (win) {
             const reqLayout =
@@ -2295,9 +2368,12 @@ export function createMcpRuntime(options: {
               width: settledWin.width,
               height: settledWin.height,
             };
-          } else if (vm.getLaunchIssues) {
-            const issues = await vm.getLaunchIssues(res.app ?? app).catch(() => []);
-            const incompat = issues.find((i) => i.code === 'WAYLAND_INCOMPATIBLE');
+          } else if (detectedIncompat || vm.getLaunchIssues) {
+            const incompat =
+              detectedIncompat ??
+              (await vm.getLaunchIssues?.(res.app ?? app).catch(() => []))?.find(
+                (i) => i.code === 'WAYLAND_INCOMPATIBLE',
+              );
             if (incompat) {
               return makeFail(
                 'ACTION_BLOCKED',
