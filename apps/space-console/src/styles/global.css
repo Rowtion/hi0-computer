@@ -151,6 +151,10 @@ textarea {
   place-items: center;
 }
 
+.hi0-icon-hit-24[hidden] {
+  display: none;
+}
+
 /* Optional modifier that keeps a compact visual icon box while expanding the
    interactive pointer target to at least 24x24 CSS px via a centered ::after. */
 .hi0-icon-hit-24--pseudo {

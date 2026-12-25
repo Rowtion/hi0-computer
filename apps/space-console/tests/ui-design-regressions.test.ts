@@ -1452,7 +1452,7 @@ test('WCAG 2.2 SC 2.5.8: shared .hi0-icon-hit-24 utility and 24px hit targets co
     consoleCss,
     /\.hi0-dock__item-menu\s*\{[^}]*width:\s*var\(--hi0-target-min,\s*24px\);[^}]*min-width:\s*var\(--hi0-target-min,\s*24px\);[^}]*height:\s*var\(--hi0-target-min,\s*24px\);[^}]*min-height:\s*var\(--hi0-target-min,\s*24px\);/s,
   );
-  assert.match(consoleCss, /\.hi0-dock__item-menu\s*\{[^}]*right:\s*-4px;/s);
+  assert.match(consoleCss, /\.hi0-dock__item-menu\s*\{[^}]*top:\s*-16px;[^}]*left:\s*-4px;/s);
   const appTsx = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
   const dockMenuMatches = appTsx.match(/className="hi0-dock__item-menu hi0-icon-hit-24"/g) ?? [];
   assert.equal(dockMenuMatches.length, 2, 'Both pinned and dynamic dock menu buttons must apply hi0-icon-hit-24');
