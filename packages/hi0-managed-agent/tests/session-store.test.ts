@@ -1389,3 +1389,105 @@ test('ManagedSessionStore survives transient vault failure during startup legacy
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('ManagedSessionStore.promoteSchedule atomically commits task + schedule metadata and rolls back both on write failure', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-session-store-promote-'));
+  const dbPath = join(dir, 'managed-agent.sqlite');
+  const store = new ManagedSessionStore({ dbPath });
+  try {
+    const now = Date.UTC(2026, 2, 1, 10, 0, 0);
+    const nextRun = now + 3_600_000;
+
+    // Missing schedule -> returns null without inserting any task
+    const missing = store.promoteSchedule('sched_nonexistent', {
+      task: { prompt: 'Should not insert', priority: 'HIGH', queuedAt: now },
+      dispatch: { dispatchedAt: now, nextRunAt: null, status: 'completed', incrementRunCount: true },
+    });
+    assert.equal(missing, null);
+    assert.equal(store.listQueuedTasks().length, 0);
+
+    // Create recurring cron schedule
+    const sched = store.createSchedule({
+      title: 'Atomic Hourly',
+      prompt: 'Run hourly audit',
+      priority: 'HIGH',
+      scheduleType: 'cron',
+      cronExpression: '0 * * * *',
+      timezone: 'UTC',
+      nextRunAt: now - 1_000,
+    });
+
+    // Inject a SQLite write failure on managed_task_schedules UPDATE
+    store.db.exec(`
+      CREATE TRIGGER fail_schedule_update
+      BEFORE UPDATE ON managed_task_schedules
+      BEGIN
+        SELECT RAISE(ABORT, 'injected schedule update failure');
+      END;
+    `);
+
+    const observedEvents: ManagedSessionEvent[] = [];
+    const unsubscribe = store.subscribe((ev) => observedEvents.push(ev));
+    try {
+      assert.throws(
+        () =>
+          store.promoteSchedule(sched.id, {
+            task: {
+              title: sched.title,
+              prompt: sched.prompt,
+              priority: sched.priority,
+              scheduledFor: sched.nextRunAt,
+              queuedAt: now,
+            },
+            dispatch: {
+              dispatchedAt: now,
+              nextRunAt: nextRun,
+              status: 'active',
+              incrementRunCount: true,
+            },
+          }),
+        /injected schedule update failure/,
+      );
+
+      // Verify full rollback: zero orphaned queued tasks, unchanged schedule row, zero phantom events
+      assert.equal(store.listQueuedTasks().length, 0);
+      const afterFail = store.getSchedule(sched.id);
+      assert.ok(afterFail);
+      assert.equal(afterFail.runCount, 0);
+      assert.equal(afterFail.nextRunAt, now - 1_000);
+      assert.equal(afterFail.lastQueuedTaskId, null);
+      assert.equal(observedEvents.length, 0);
+
+      // Remove failing trigger and verify atomic commit succeeds cleanly
+      store.db.exec('DROP TRIGGER fail_schedule_update;');
+      const promoted = store.promoteSchedule(sched.id, {
+        task: {
+          title: sched.title,
+          prompt: sched.prompt,
+          priority: sched.priority,
+          scheduledFor: sched.nextRunAt,
+          queuedAt: now,
+        },
+        dispatch: {
+          dispatchedAt: now,
+          nextRunAt: nextRun,
+          status: 'active',
+          incrementRunCount: true,
+        },
+      });
+      assert.ok(promoted);
+      assert.equal(promoted.task.scheduleId, sched.id);
+      assert.equal(promoted.schedule.runCount, 1);
+      assert.equal(promoted.schedule.nextRunAt, nextRun);
+      assert.equal(promoted.schedule.lastQueuedTaskId, promoted.task.id);
+      assert.equal(store.listQueuedTasks().length, 1);
+      assert.equal(observedEvents.filter((e) => e.type === 'queue.updated').length, 1);
+      assert.equal(observedEvents.filter((e) => e.type === 'schedule.updated').length, 1);
+    } finally {
+      unsubscribe();
+    }
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
