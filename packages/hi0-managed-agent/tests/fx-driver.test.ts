@@ -842,7 +842,9 @@ describe('ManagedFxDriver real libfx@0.0.20 execution, steering, followup, adapt
     cleanups.push(() => driver.close());
 
     const startTurn = Date.now();
-    const completion = await (await driver.submitInput('sess_par', 'Hi there')).completion;
+    const completion = await (
+      await driver.submitInput('sess_par', 'Check these service logs and summarize any anomalies')
+    ).completion;
     const totalMs = Date.now() - startTurn;
 
     assert.equal(completion.stopReason, 'end_turn');
@@ -926,7 +928,12 @@ describe('ManagedFxDriver real libfx@0.0.20 execution, steering, followup, adapt
       });
       cleanups.push(() => driver.close());
 
-      const completion = await (await driver.submitInput(`sess_fail_${failingStep}`, 'Hello')).completion;
+      const completion = await (
+        await driver.submitInput(
+          `sess_fail_${failingStep}`,
+          'Check these service logs and summarize any anomalies',
+        )
+      ).completion;
       assert.equal(completion.stopReason, 'error');
       assert.match(
         completion.error ?? '',
