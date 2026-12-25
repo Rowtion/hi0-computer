@@ -913,6 +913,12 @@
   );
 }
 
+.hi0-spirit-orb-satellites {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
 .hi0-spirit-orb-kbd-trigger,
 .hi0-spirit-orb-settings-trigger {
   position: absolute;
@@ -968,13 +974,24 @@
   right: calc(100% + 41px);
 }
 
+.hi0-spirit-orb-cluster:focus-within .hi0-spirit-orb-kbd-trigger,
+.hi0-spirit-orb-cluster:focus-within .hi0-spirit-orb-settings-trigger,
 .hi0-spirit-orb-kbd-trigger[data-visible='true'],
+.hi0-spirit-orb-kbd-trigger:focus,
 .hi0-spirit-orb-kbd-trigger:focus-visible,
 .hi0-spirit-orb-settings-trigger[data-visible='true'],
+.hi0-spirit-orb-settings-trigger:focus,
 .hi0-spirit-orb-settings-trigger:focus-visible {
   opacity: 1;
   pointer-events: auto;
   transform: translateY(-50%) scale(1);
+}
+
+.hi0-spirit-orb-kbd-trigger:focus,
+.hi0-spirit-orb-kbd-trigger:focus-visible,
+.hi0-spirit-orb-settings-trigger:focus,
+.hi0-spirit-orb-settings-trigger:focus-visible {
+  transition-duration: 0ms;
 }
 
 .hi0-spirit-orb-kbd-trigger:hover,

@@ -57,6 +57,8 @@ export type {
 };
 export {
   ChromeButton,
+  InertLayer,
+  useInertSubtree,
   VisuallyHidden,
   StatusBadge,
   ToggleButton,
