@@ -7,6 +7,12 @@ import {
   type ResilientFetchDiagnosticEvent,
   type ResilientFetchOptions,
 } from './resilient-fetch.js';
+import {
+  formatOmittedToolScreenshotsPlaceholder,
+  selectRetainedToolScreenshotGroups,
+  type ScreenshotRetentionPolicy,
+  type ToolScreenshotGroup,
+} from './screenshot-retention.js';
 
 export const ANTHROPIC_API_VERSION = '2023-06-01';
 export const DEFAULT_ANTHROPIC_MAX_TOKENS = 16384;
@@ -31,6 +37,8 @@ export interface AnthropicMessagesFetchOptions {
   streamIdleTimeoutMs?: number;
   /** Optional resilient fetch overrides (applied when `upstreamFetch` is omitted or not already resilient). */
   resilientFetch?: ResilientFetchOptions;
+  /** Optional inline tool-result screenshot retention budget (defaults to 2 newest groups / 4 MiB base64). */
+  screenshotRetention?: ScreenshotRetentionPolicy;
 }
 
 interface CacheControlEphemeral {
@@ -242,6 +250,71 @@ function parseImageUrlToAnthropicBlock(rawUrl: string): AnthropicImageBlock | nu
   return null;
 }
 
+function measureImagePartBase64Bytes(part: unknown): { isImage: boolean; base64Bytes: number } {
+  if (!part || typeof part !== 'object') return { isImage: false, base64Bytes: 0 };
+  const rec = part as Record<string, unknown>;
+  if (rec.type === 'image_url' || rec.type === 'input_image') {
+    const imageUrlField = rec.image_url;
+    const url =
+      typeof imageUrlField === 'string'
+        ? imageUrlField
+        : imageUrlField &&
+            typeof imageUrlField === 'object' &&
+            typeof (imageUrlField as Record<string, unknown>).url === 'string'
+          ? ((imageUrlField as Record<string, unknown>).url as string)
+          : '';
+    const trimmed = url.trim();
+    if (!trimmed) return { isImage: false, base64Bytes: 0 };
+    const dataPrefix = /^data:[^;,]+;base64,/i.exec(trimmed);
+    if (dataPrefix) {
+      const payloadLen = trimmed.length - dataPrefix[0].length;
+      return payloadLen > 0
+        ? { isImage: true, base64Bytes: payloadLen }
+        : { isImage: false, base64Bytes: 0 };
+    }
+    if (/^https?:\/\//i.test(trimmed)) {
+      return { isImage: true, base64Bytes: 0 };
+    }
+    return { isImage: false, base64Bytes: 0 };
+  }
+  if (rec.type === 'image' && typeof rec.data === 'string') {
+    return { isImage: true, base64Bytes: rec.data.trim().length };
+  }
+  return { isImage: false, base64Bytes: 0 };
+}
+
+function parseToolContentPartsOmittingImages(rawContent: readonly unknown[]): AnthropicTextBlock[] {
+  const blocks: AnthropicTextBlock[] = [];
+  let omittedImageCount = 0;
+
+  for (const part of rawContent) {
+    if (typeof part === 'string') {
+      if (part.length > 0) blocks.push({ type: 'text', text: part });
+      continue;
+    }
+    if (!part || typeof part !== 'object') continue;
+    const rec = part as Record<string, unknown>;
+    if (rec.type === 'text' && typeof rec.text === 'string') {
+      if (rec.text.length > 0) {
+        blocks.push({ type: 'text', text: rec.text });
+      }
+      continue;
+    }
+    if (measureImagePartBase64Bytes(part).isImage) {
+      omittedImageCount += 1;
+    }
+  }
+
+  if (omittedImageCount > 0) {
+    blocks.push({
+      type: 'text',
+      text: formatOmittedToolScreenshotsPlaceholder(omittedImageCount),
+    });
+  }
+
+  return blocks;
+}
+
 function parseContentParts(rawContent: unknown): Array<AnthropicTextBlock | AnthropicImageBlock> {
   if (typeof rawContent === 'string') {
     return rawContent.length > 0 ? [{ type: 'text', text: rawContent }] : [];
@@ -361,11 +434,38 @@ export function translateOpenAIChatToAnthropicMessages(
   options: {
     signatureCache?: ThinkingSignatureCache;
     isOfficialAnthropic?: boolean;
+    screenshotRetention?: ScreenshotRetentionPolicy;
   } = {},
 ): TranslatedAnthropicRequest {
   const model = typeof openAiPayload.model === 'string' ? openAiPayload.model.trim() : '';
   const stream = openAiPayload.stream !== false;
   const rawMessages = Array.isArray(openAiPayload.messages) ? openAiPayload.messages : [];
+
+  const toolImageGroups: ToolScreenshotGroup[] = [];
+  for (let idx = 0; idx < rawMessages.length; idx += 1) {
+    const rawMsg = rawMessages[idx];
+    if (!rawMsg || typeof rawMsg !== 'object') continue;
+    const msg = rawMsg as Record<string, unknown>;
+    if (msg.role !== 'tool' || !Array.isArray(msg.content)) continue;
+
+    let imageCount = 0;
+    let base64Bytes = 0;
+    for (const part of msg.content) {
+      const measured = measureImagePartBase64Bytes(part);
+      if (measured.isImage) {
+        imageCount += 1;
+        base64Bytes += measured.base64Bytes;
+      }
+    }
+    if (imageCount > 0) {
+      toolImageGroups.push({ id: idx, base64Bytes });
+    }
+  }
+  const toolImageGroupIndices = new Set<number>(toolImageGroups.map((group) => group.id));
+  const retainedToolImageIndices = selectRetainedToolScreenshotGroups(
+    toolImageGroups,
+    options.screenshotRetention,
+  );
 
   const systemTexts: string[] = [];
   const anthropicMessages: AnthropicMessage[] = [];
@@ -443,7 +543,10 @@ export function translateOpenAIChatToAnthropicMessages(
       if (typeof msg.content === 'string') {
         toolContent = msg.content;
       } else if (Array.isArray(msg.content)) {
-        const parsedParts = parseContentParts(msg.content);
+        const parsedParts =
+          toolImageGroupIndices.has(idx) && !retainedToolImageIndices.has(idx)
+            ? parseToolContentPartsOmittingImages(msg.content)
+            : parseContentParts(msg.content);
         toolContent = parsedParts.length > 0 ? parsedParts : '';
       } else if (msg.content == null) {
         toolContent = '';
@@ -1366,6 +1469,7 @@ export function createAnthropicMessagesFetch(options: AnthropicMessagesFetchOpti
     const translated = translateOpenAIChatToAnthropicMessages(openAiPayload, {
       signatureCache,
       isOfficialAnthropic,
+      screenshotRetention: options.screenshotRetention,
     });
 
     const outHeaders = new Headers();
