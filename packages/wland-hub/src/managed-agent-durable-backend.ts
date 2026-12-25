@@ -165,6 +165,7 @@ export function createDurableManagedAgentBackend(
   const persistedUserMessages = new Map<string, ManagedMessage>();
   const inflightTurns = new Map<string, InflightTurnAccumulator>();
   const activeTurnIds = new Set<string>();
+  const activeTurnSessions = new Set<string>();
   const existingSessionIds = new Set<string>();
 
   const sessionExists = (sessionId: string): boolean => {
@@ -208,6 +209,7 @@ export function createDurableManagedAgentBackend(
 
       case 'turn.started': {
         activeTurnIds.add(payload.turnId);
+        activeTurnSessions.add(sessionId);
         const assistantMsgId = `asst_${payload.turnId}`;
         inflightTurns.set(payload.turnId, {
           assistantMsgId,
@@ -373,6 +375,7 @@ export function createDurableManagedAgentBackend(
 
       case 'turn.completed': {
         activeTurnIds.delete(payload.turnId);
+        activeTurnSessions.delete(sessionId);
         const acc = inflightTurns.get(payload.turnId);
         inflightTurns.delete(payload.turnId);
 
@@ -434,6 +437,7 @@ export function createDurableManagedAgentBackend(
           activeTurnIds.delete(payload.turnId);
           inflightTurns.delete(payload.turnId);
         }
+        activeTurnSessions.delete(sessionId);
         store.updateSession(sessionId, {
           status: 'error',
           pendingQuestion: null,
@@ -1022,12 +1026,31 @@ export function createDurableManagedAgentBackend(
 
       store.setActiveSessionId(sessionId);
 
-      if (isRunning && requestedMode === 'prompt') {
-        const err = new Error(
-          'A turn is already running on this session; use mode="steer" or mode="followup".',
-        ) as Error & { statusCode?: number };
-        err.statusCode = 409;
-        throw err;
+      const anyRunning = activeTurnIds.size > 0 || activeTurnSessions.size > 0 || isRunning;
+      const isFutureScheduled =
+        typeof submitOptions?.scheduledFor === 'number' &&
+        Number.isFinite(submitOptions.scheduledFor) &&
+        submitOptions.scheduledFor > Date.now();
+
+      const shouldEnqueue =
+        isFutureScheduled ||
+        (anyRunning && requestedMode === 'prompt') ||
+        (anyRunning && !isRunning && requestedMode === 'auto');
+
+      if (shouldEnqueue) {
+        const task = store.enqueueTask({
+          sessionId,
+          prompt: text,
+          priority: submitOptions?.priority,
+          scheduledFor: submitOptions?.scheduledFor ?? null,
+        });
+        return {
+          accepted: true,
+          mode: 'queued',
+          queued: true,
+          task,
+          session: store.getSessionDetail(sessionId) ?? store.getSession(sessionId) ?? existing,
+        };
       }
 
       const driverImages: ManagedInputImage[] | undefined = submitOptions?.images?.map((img) => ({
@@ -1037,6 +1060,7 @@ export function createDurableManagedAgentBackend(
       const messageId = `mmsg_${randomBytes(12).toString('hex')}`;
 
       if (!isRunning) {
+        activeTurnSessions.add(sessionId);
         const userMsg = store.appendMessage({
           id: messageId,
           sessionId,
@@ -1056,11 +1080,24 @@ export function createDurableManagedAgentBackend(
         });
       }
 
-      const submitted = await fxDriver.submitInput(sessionId, text, {
-        mode: requestedMode,
-        ...(driverImages ? { images: driverImages } : {}),
-        messageId,
-      });
+      let submitted;
+      try {
+        submitted = await fxDriver.submitInput(sessionId, text, {
+          mode: requestedMode,
+          ...(driverImages ? { images: driverImages } : {}),
+          messageId,
+        });
+      } catch (err) {
+        if (!isRunning) {
+          activeTurnSessions.delete(sessionId);
+          store.updateSession(sessionId, {
+            status: 'error',
+            pendingQuestion: null,
+            emitEvent: true,
+          });
+        }
+        throw err;
+      }
 
       if (submitted.action === 'steered') {
         store.appendMessage({
@@ -1290,9 +1327,117 @@ export function createDurableManagedAgentBackend(
         : rememberUserProfileFact(profileDir, input.fact);
     },
 
+    listQueuedTasks(listOpts) {
+      return store.listQueuedTasks(listOpts);
+    },
+
+    getQueuedTask(taskId) {
+      return store.getQueuedTask(taskId);
+    },
+
+    enqueueTask(input) {
+      return store.enqueueTask(input);
+    },
+
+    updateQueuedTask(taskId, patch) {
+      return store.updateQueuedTask(taskId, patch);
+    },
+
+    deleteQueuedTask(taskId) {
+      return store.deleteQueuedTask(taskId);
+    },
+
+    claimNextReadyTask(now) {
+      return store.claimNextReadyTask(now);
+    },
+
+    hasPendingTaskForSchedule(scheduleId) {
+      return store.hasPendingTaskForSchedule(scheduleId);
+    },
+
+    listSchedules(listOpts) {
+      return store.listSchedules(listOpts);
+    },
+
+    getSchedule(scheduleId) {
+      return store.getSchedule(scheduleId);
+    },
+
+    listDueSchedules(now) {
+      return store.listDueSchedules(now);
+    },
+
+    createSchedule(input) {
+      return store.createSchedule(input);
+    },
+
+    updateSchedule(scheduleId, patch) {
+      return store.updateSchedule(scheduleId, patch);
+    },
+
+    markScheduleDispatched(scheduleId, info) {
+      return store.markScheduleDispatched(scheduleId, info);
+    },
+
+    deleteSchedule(scheduleId) {
+      return store.deleteSchedule(scheduleId);
+    },
+
+    hasActiveTurn() {
+      return activeTurnIds.size > 0 || activeTurnSessions.size > 0;
+    },
+
+    getRunningSessionId() {
+      for (const sid of activeTurnSessions) {
+        return sid;
+      }
+      return null;
+    },
+
+    async startQueuedTaskTurn(sessionId, prompt) {
+      const existing = store.getSession(sessionId);
+      if (!existing) {
+        throw new Error(`Session not found: ${sessionId}`);
+      }
+      store.setActiveSessionId(sessionId);
+      const messageId = `mmsg_${randomBytes(12).toString('hex')}`;
+      activeTurnSessions.add(sessionId);
+      const userMsg = store.appendMessage({
+        id: messageId,
+        sessionId,
+        role: 'user',
+        text: prompt,
+        mode: 'prompt',
+      });
+      persistedUserMessages.set(messageId, userMsg);
+      const activeCreds = store.getProviderCredentials();
+      store.updateSession(sessionId, {
+        status: 'running',
+        provider: activeCreds.provider,
+        model: activeCreds.model,
+        pendingQuestion: null,
+        emitEvent: false,
+      });
+      try {
+        await fxDriver.submitInput(sessionId, prompt, {
+          mode: 'prompt',
+          messageId,
+        });
+      } catch (err) {
+        activeTurnSessions.delete(sessionId);
+        store.updateSession(sessionId, {
+          status: 'error',
+          pendingQuestion: null,
+          emitEvent: true,
+        });
+        throw err;
+      }
+    },
+
     async close() {
       if (closed) return;
       closed = true;
+      activeTurnSessions.clear();
       existingSessionIds.clear();
       await duplexSidecar.close();
       await fxDriver.close();

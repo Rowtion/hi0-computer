@@ -26,7 +26,11 @@ import {
 import { AppIconStore, isValidAppIconId } from './app-icons.js';
 import { MacAppUpdater } from './app-updater.js';
 import { AppleContainerInstaller } from './apple-container-installer.js';
-import { describeControlContext, InputArbiter } from './arbiter.js';
+import {
+  describeControlContext,
+  InputArbiter,
+  isExplicitPrivacyTakeoverActive,
+} from './arbiter.js';
 import { CodeModeDispatcher } from './code-mode-bridge.js';
 import { CODE_MODE_MCP_TOOL_DEFINITIONS } from './code-mode-mcp.js';
 import type { CftInstallerLike } from './cft-installer.js';
@@ -797,6 +801,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
       if (client.readyState === WebSocket.OPEN) {
         client.send(payload);
       }
+    }
+    if (event.type === 'session.state' && !isExplicitPrivacyTakeoverActive(arbiter)) {
+      managedAgentHostRef?.nudgeScheduler();
     }
   }
 

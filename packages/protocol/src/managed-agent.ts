@@ -91,6 +91,106 @@ export const MANAGED_INPUT_MODES = ['auto', 'prompt', 'steer', 'followup', 'ask'
 export const ManagedInputModeSchema = z.enum(MANAGED_INPUT_MODES);
 export type ManagedInputMode = z.infer<typeof ManagedInputModeSchema>;
 
+export const MANAGED_TASK_PRIORITIES = ['URGENT', 'HIGH', 'MEDIUM', 'LOW'] as const;
+const ManagedTaskPrioritySchema = z.enum(MANAGED_TASK_PRIORITIES);
+export type ManagedTaskPriority = z.infer<typeof ManagedTaskPrioritySchema>;
+
+export type ManagedQueuedTaskStatus =
+  | 'queued'
+  | 'paused'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
+
+export interface ManagedQueuedTask {
+  id: string;
+  sessionId: string | null;
+  scheduleId: string | null;
+  title: string;
+  prompt: string;
+  priority: ManagedTaskPriority;
+  status: ManagedQueuedTaskStatus;
+  queuedAt: number;
+  scheduledFor: number | null;
+  startedAt: number | null;
+  completedAt: number | null;
+  error: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type ManagedTaskScheduleType = 'once' | 'cron';
+export type ManagedScheduleMisfirePolicy = 'coalesce' | 'skip';
+export type ManagedTaskScheduleStatus = 'active' | 'paused' | 'completed' | 'cancelled';
+
+export interface ManagedTaskSchedule {
+  id: string;
+  sessionId: string | null;
+  title: string;
+  prompt: string;
+  priority: ManagedTaskPriority;
+  scheduleType: ManagedTaskScheduleType;
+  scheduledFor: number | null;
+  cronExpression: string | null;
+  timezone: string;
+  misfirePolicy: ManagedScheduleMisfirePolicy;
+  status: ManagedTaskScheduleStatus;
+  nextRunAt: number | null;
+  lastRunAt: number | null;
+  lastQueuedTaskId: string | null;
+  lastSessionId: string | null;
+  runCount: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ManagedQueueSnapshot {
+  ok: true;
+  tasks: ManagedQueuedTask[];
+  schedules: ManagedTaskSchedule[];
+  runningSessionId: string | null;
+  blockedByHumanLock: boolean;
+}
+
+const ManagedQueuedTaskSchema = z.object({
+  id: z.string().min(1),
+  sessionId: z.string().nullable(),
+  scheduleId: z.string().nullable(),
+  title: z.string(),
+  prompt: z.string(),
+  priority: ManagedTaskPrioritySchema,
+  status: z.enum(['queued', 'paused', 'running', 'completed', 'failed', 'cancelled']),
+  queuedAt: z.number(),
+  scheduledFor: z.number().nullable(),
+  startedAt: z.number().nullable(),
+  completedAt: z.number().nullable(),
+  error: z.string().nullable(),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+});
+
+const ManagedTaskScheduleSchema = z.object({
+  id: z.string().min(1),
+  sessionId: z.string().nullable(),
+  title: z.string(),
+  prompt: z.string(),
+  priority: ManagedTaskPrioritySchema,
+  scheduleType: z.enum(['once', 'cron']),
+  scheduledFor: z.number().nullable(),
+  cronExpression: z.string().nullable(),
+  timezone: z.string(),
+  misfirePolicy: z.enum(['coalesce', 'skip']),
+  status: z.enum(['active', 'paused', 'completed', 'cancelled']),
+  nextRunAt: z.number().nullable(),
+  lastRunAt: z.number().nullable(),
+  lastQueuedTaskId: z.string().nullable(),
+  lastSessionId: z.string().nullable(),
+  runCount: z.number(),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+});
+
 export const MANAGED_TURN_HEARTBEAT_PHASES = [
   'thinking',
   'generating_tool',
@@ -396,6 +496,16 @@ export type ManagedSessionEvent =
       type: 'sidecar.failed';
       queryId: string;
       error: string;
+    })
+  | (ManagedSessionEventBase & {
+      type: 'queue.updated';
+      task?: ManagedQueuedTask;
+      deletedTaskId?: string;
+    })
+  | (ManagedSessionEventBase & {
+      type: 'schedule.updated';
+      schedule?: ManagedTaskSchedule;
+      deletedScheduleId?: string;
     });
 
 export type ManagedSessionEventType = ManagedSessionEvent['type'];
@@ -508,6 +618,16 @@ export const ManagedSessionEventSchema = z.discriminatedUnion('type', [
     type: z.literal('sidecar.failed'),
     queryId: z.string().min(1),
     error: z.string(),
+  }),
+  ManagedSessionEventBaseSchema.extend({
+    type: z.literal('queue.updated'),
+    task: ManagedQueuedTaskSchema.optional(),
+    deletedTaskId: z.string().optional(),
+  }),
+  ManagedSessionEventBaseSchema.extend({
+    type: z.literal('schedule.updated'),
+    schedule: ManagedTaskScheduleSchema.optional(),
+    deletedScheduleId: z.string().optional(),
   }),
 ]);
 
