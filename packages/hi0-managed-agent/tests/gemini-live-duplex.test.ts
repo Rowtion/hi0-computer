@@ -3952,4 +3952,872 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
 
     await transport.detach();
   });
+
+  it('queues switchVoice during WebSocket connecting without aborting attach() and drains after audio.ready', async () => {
+    const receivedVoices: string[] = [];
+    let releaseFirstHandshake: (() => void) | null = null;
+    let connectCount = 0;
+
+    const server = await startMockWsServer((peer, hooks) => {
+      connectCount += 1;
+      const myConn = connectCount;
+      hooks.onJson((msg) => {
+        if (msg.event_type === 'interaction.create') {
+          const genCfg = msg.generation_config as
+            | { speech_config?: Array<{ voice?: string }> }
+            | undefined;
+          const voice = genCfg?.speech_config?.[0]?.voice ?? '';
+          receivedVoices.push(voice);
+          if (myConn === 1) {
+            releaseFirstHandshake = () => {
+              peer.sendJson({
+                event_type: 'interaction.created',
+                interaction: { id: 'int_ws_mid_connect_1' },
+              });
+            };
+          } else {
+            peer.sendJson({
+              event_type: 'interaction.created',
+              interaction: { id: `int_ws_mid_connect_${myConn}` },
+            });
+          }
+        }
+      });
+    });
+    cleanups.push(() => server.close());
+
+    const events: ManagedDuplexAudioEvent[] = [];
+    const transport = new GeminiLiveDuplexTransport({
+      preferredMode: 'interactions_live',
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyFakeMidConnectWsKey',
+        baseUrl: server.baseUrl,
+      }),
+    });
+    cleanups.push(() => transport.detach());
+    transport.subscribe((ev) => events.push(ev));
+
+    const attachPromise = transport.attach(
+      {
+        sessionId: 'sess_mid_connect_ws',
+        voiceName: 'Aoede',
+      },
+      () => ({
+        sessionId: 'sess_mid_connect_ws',
+        sessionTitle: 'Mid Connect WS',
+        isRunning: false,
+        recentMessages: [],
+      }),
+    );
+
+    await waitForCondition(
+      () => releaseFirstHandshake !== null,
+      2_000,
+      'first WebSocket handshake in flight',
+    );
+    assert.equal(transport.state, 'connecting');
+
+    // Queue a voice switch while attach() is still connecting
+    const queuedOk = await transport.switchVoice('Kore', { announce: false });
+    assert.equal(queuedOk, true, 'mid-connect switchVoice must queue and return true');
+    assert.equal(
+      transport.state,
+      'connecting',
+      'mid-connect switchVoice must not overwrite connecting state',
+    );
+
+    // Release the initial handshake: attach() must resolve and then drain the queued voice switch
+    releaseFirstHandshake!();
+    await attachPromise;
+
+    assert.ok(
+      events.some((ev) => ev.type === 'audio.ready' && ev.sessionId === 'sess_mid_connect_ws'),
+      'attach() must emit audio.ready',
+    );
+    assert.equal(
+      events.some((ev) => ev.type === 'audio.error' || ev.type === 'audio.closed'),
+      false,
+      'mid-connect switchVoice must not emit audio.error or close transport',
+    );
+
+    await waitForCondition(
+      () => transport.currentVoiceName === 'Kore' && transport.state === 'connected',
+      2_000,
+      'queued voice switch drained after attach()',
+    );
+    assert.deepEqual(receivedVoices, ['Aoede', 'Kore']);
+    await transport.detach();
+  });
+
+  it('queues switchVoice during WebRTC connecting and preserves newer pendingVoiceSwitch across WebRTC renegotiation finally', async () => {
+    const requestedVoices: string[] = [];
+    const renegotiations: Array<{
+      interactionId: string;
+      model: string;
+      voice: string;
+      announcePrompt?: string;
+    }> = [];
+    let pendingFetchResolvers: Array<(res: Response) => void> = [];
+    let reqCounter = 0;
+
+    const transport = new GeminiLiveDuplexTransport({
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyFakeRapidWebRtcKey',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      }),
+      onWebRtcRenegotiate: (payload) => {
+        renegotiations.push(payload);
+      },
+      fetchImpl: (async (_url, init) => {
+        reqCounter += 1;
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          generation_config?: {
+            speech_config?: Array<{ voice?: string }>;
+          };
+        };
+        const voice = body.generation_config?.speech_config?.[0]?.voice ?? '';
+        requestedVoices.push(voice);
+        const myId = `int_rtc_voice_${reqCounter}`;
+        return await new Promise<Response>((resolve) => {
+          pendingFetchResolvers.push(resolve);
+          if (reqCounter === 1 || reqCounter === 2 || reqCounter === 4) {
+            resolve(
+              new Response(JSON.stringify({ id: myId }), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              }),
+            );
+          }
+        });
+      }) as typeof fetch,
+    });
+    cleanups.push(() => transport.detach());
+
+    const getSnap = (): ManagedLiveExecutionSnapshot => ({
+      sessionId: 'sess_webrtc_rapid_voice',
+      sessionTitle: 'Rapid WebRTC Voice',
+      isRunning: false,
+      recentMessages: [],
+    });
+
+    // Part A: Initial prepareWebRtcInteraction leaves transport in 'connecting' until bridge attaches.
+    // Calling switchVoice('Kore') during 'connecting' queues it and drains on attachWebRtcDataChannelBridge().
+    await transport.prepareWebRtcInteraction(
+      { sessionId: 'sess_webrtc_rapid_voice', voiceName: 'Aoede' },
+      getSnap,
+    );
+    assert.equal(transport.state, 'connecting');
+    assert.equal(await transport.switchVoice('Kore', { announce: true }), true);
+    assert.equal(renegotiations.length, 0, 'Must wait for bridge attach before renegotiating');
+
+    transport.attachWebRtcDataChannelBridge(() => true, { emitReady: true });
+    await waitForCondition(
+      () => renegotiations.length === 1,
+      2_000,
+      'queued mid-connect WebRTC voice switch applied after attachWebRtcDataChannelBridge',
+    );
+    assert.equal(renegotiations[0]?.voice, 'Kore');
+
+    // Complete renegotiation for 'Kore'
+    transport.attachWebRtcDataChannelBridge(() => true, { emitReady: false });
+    assert.equal(transport.state, 'connected');
+    assert.equal(transport.currentVoiceName, 'Kore');
+
+    // Part B: Issue switchVoice('Puck') (deferred fetch #3) and while in flight issue switchVoice('Fenrir').
+    // pendingVoiceSwitch ('Fenrir') must survive finally and drain after Puck's renegotiation completes.
+    const puckPromise = transport.switchVoice('Puck', { announce: true });
+    await waitForCondition(
+      () => requestedVoices.length === 3,
+      2_000,
+      'prepareWebRtcInteraction for Puck in flight',
+    );
+    assert.equal(transport.state, 'reconnecting');
+
+    const fenrirQueued = await transport.switchVoice('Fenrir', { announce: true });
+    assert.equal(fenrirQueued, true);
+
+    // Resolve deferred fetch #3 for Puck
+    pendingFetchResolvers[2]!(
+      new Response(JSON.stringify({ id: 'int_rtc_voice_3' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+    assert.equal(await puckPromise, true);
+    assert.equal(renegotiations.length, 2);
+    assert.equal(renegotiations[1]?.voice, 'Puck');
+    assert.equal(
+      renegotiations[1]?.announcePrompt,
+      undefined,
+      'Superseded intermediate WebRTC voice should omit announcePrompt',
+    );
+    assert.equal(transport.state, 'connecting');
+
+    // Browser finishes renegotiating Puck -> attachWebRtcDataChannelBridge drains queued Fenrir!
+    transport.attachWebRtcDataChannelBridge(() => true, { emitReady: false });
+    await waitForCondition(
+      () => renegotiations.length === 3,
+      2_000,
+      'queued Fenrir voice switch applied after Puck renegotiation completed',
+    );
+    assert.equal(renegotiations[2]?.voice, 'Fenrir');
+    assert.ok(renegotiations[2]?.announcePrompt, 'Final voice switch should include announcePrompt');
+    assert.deepEqual(requestedVoices, ['Aoede', 'Kore', 'Puck', 'Fenrir']);
+    await transport.detach();
+  });
+
+  it('rebinds attachedOptions.sessionId via setSessionId for tools and lifecycle events on WebSocket and WebRTC while ignoring teardown states', async () => {
+    const executedCapabilities: Array<{ name: string; sessionId: string }> = [];
+    const toolTelemetry: GeminiLiveToolCallTelemetry[] = [];
+    const sharedCapabilities = {
+      toLiveFunctionSpecs: () => [
+        {
+          name: 'probe_session_tool',
+          description: 'Test tool verifying active sessionId',
+          parameters: { type: 'object', properties: {} },
+        },
+      ],
+      get: (name: string) =>
+        name === 'probe_session_tool' ? { name, exposure: 'both' as const } : undefined,
+      execute: async (name: string, _args: Record<string, unknown>, ctx: { sessionId: string }) => {
+        executedCapabilities.push({ name, sessionId: ctx.sessionId });
+        return { ok: true, sessionId: ctx.sessionId };
+      },
+    };
+
+    // Part A: WebSocket path
+    let wsPeer: MockWsPeer | null = null;
+    const server = await startMockWsServer((peer, hooks) => {
+      wsPeer = peer;
+      hooks.onJson((msg) => {
+        if (msg.event_type === 'interaction.create') {
+          peer.sendJson({
+            event_type: 'interaction.created',
+            interaction: { id: 'int_rebind_ws_1' },
+          });
+        }
+      });
+    });
+    cleanups.push(() => server.close());
+
+    const wsEvents: ManagedDuplexAudioEvent[] = [];
+    const wsTransport = new GeminiLiveDuplexTransport({
+      preferredMode: 'interactions_live',
+      sharedCapabilities: sharedCapabilities as never,
+      onToolCall: (t) => toolTelemetry.push(t),
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyFakeRebindWsKey',
+        baseUrl: server.baseUrl,
+      }),
+    });
+    cleanups.push(() => wsTransport.detach());
+    wsTransport.subscribe((ev) => wsEvents.push(ev));
+
+    await wsTransport.attach(
+      { sessionId: 'sess_ws_a', voiceName: 'Aoede' },
+      () => ({
+        sessionId: 'sess_ws_a',
+        sessionTitle: 'WS A',
+        isRunning: false,
+        recentMessages: [],
+      }),
+    );
+
+    assert.equal(wsTransport.setSessionId('sess_ws_b'), true);
+    wsPeer!.sendJson({
+      event_type: 'function_call',
+      call_id: 'call_ws_1',
+      name: 'probe_session_tool',
+      arguments: {},
+    });
+    await waitForCondition(
+      () => executedCapabilities.length === 1,
+      2_000,
+      'WS tool call executed with rebound sessionId',
+    );
+    assert.equal(executedCapabilities[0]?.sessionId, 'sess_ws_b');
+    assert.ok(
+      toolTelemetry.some((t) => t.callId === 'call_ws_1' && t.sessionId === 'sess_ws_b'),
+      'onToolCall telemetry must carry rebound sessionId',
+    );
+
+    await wsTransport.detach();
+    assert.ok(
+      wsEvents.some((ev) => ev.type === 'audio.closed' && ev.sessionId === 'sess_ws_b'),
+      'audio.closed must carry rebound sessionId',
+    );
+    assert.equal(
+      wsTransport.setSessionId('sess_ws_after_close'),
+      false,
+      'setSessionId must be ignored when transport is closed',
+    );
+
+    // Part B: WebRTC path
+    const rtcTransport = new GeminiLiveDuplexTransport({
+      sharedCapabilities: sharedCapabilities as never,
+      onToolCall: (t) => toolTelemetry.push(t),
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyFakeRebindRtcKey',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      }),
+      fetchImpl: (async () =>
+        new Response(JSON.stringify({ id: 'int_rebind_rtc_1' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })) as typeof fetch,
+    });
+    cleanups.push(() => rtcTransport.detach());
+
+    await rtcTransport.prepareWebRtcInteraction(
+      { sessionId: 'sess_rtc_a', voiceName: 'Aoede' },
+      () => ({
+        sessionId: 'sess_rtc_a',
+        sessionTitle: 'RTC A',
+        isRunning: false,
+        recentMessages: [],
+      }),
+    );
+    rtcTransport.attachWebRtcDataChannelBridge(() => true, { emitReady: false });
+    assert.equal(rtcTransport.setSessionId('sess_rtc_b'), true);
+
+    rtcTransport.handleExternalUpstreamEvent({
+      event_type: 'function_call',
+      call_id: 'call_rtc_1',
+      name: 'probe_session_tool',
+      arguments: {},
+    });
+    await waitForCondition(
+      () => executedCapabilities.length === 2,
+      2_000,
+      'WebRTC tool call executed with rebound sessionId',
+    );
+    assert.equal(executedCapabilities[1]?.sessionId, 'sess_rtc_b');
+    assert.ok(
+      toolTelemetry.some((t) => t.callId === 'call_rtc_1' && t.sessionId === 'sess_rtc_b'),
+      'WebRTC onToolCall telemetry must carry rebound sessionId',
+    );
+    await rtcTransport.detach();
+  });
+
+  it('runBoundedReconnect refreshes credentials via resolveCredentials, scrubs refreshed keys, and caps per-candidate timeouts to maxReconnectElapsedMs', async () => {
+    const initialKey = 'AIzaSyInitialReconnectKey111';
+    const refreshedKey = 'AIzaSyRefreshedReconnectSecret999';
+    const resolveCalls: string[] = [];
+    const seenKeysOnConnect: string[] = [];
+    let firstPeer: MockWsPeer | null = null;
+    let connCount = 0;
+
+    // Scenario A: Hanging reconnect candidates stay within maxReconnectElapsedMs and scrub refreshed API key
+    const hangServer = await startMockWsServer((peer, hooks) => {
+      connCount += 1;
+      const myConn = connCount;
+      const urlKey = new URL(peer.url, 'http://localhost').searchParams.get('key') ?? '';
+      seenKeysOnConnect.push(urlKey);
+      if (myConn === 1) {
+        firstPeer = peer;
+        hooks.onJson((msg) => {
+          if (msg.event_type === 'interaction.create') {
+            peer.sendJson({
+              event_type: 'interaction.created',
+              interaction: { id: 'int_budget_1' },
+            });
+          }
+        });
+      }
+      // Subsequent connections intentionally hang (never reply to interaction.create / setup)
+    });
+    cleanups.push(() => hangServer.close());
+
+    const eventsA: ManagedDuplexAudioEvent[] = [];
+    const transportA = new GeminiLiveDuplexTransport({
+      preferredMode: 'auto',
+      handshakeTimeoutMs: 1_500,
+      maxReconnectAttempts: 3,
+      maxReconnectElapsedMs: 550,
+      reconnectBaseDelayMs: 20,
+      reconnectJitterRatio: 0,
+      resolveCredentials: (sid) => {
+        resolveCalls.push(sid);
+        return {
+          apiKey: resolveCalls.length === 1 ? initialKey : refreshedKey,
+          baseUrl: hangServer.baseUrl,
+        };
+      },
+    });
+    cleanups.push(() => transportA.detach());
+    transportA.subscribe((ev) => eventsA.push(ev));
+
+    await transportA.attach(
+      { sessionId: 'sess_budget_initial', voiceName: 'Aoede' },
+      () => ({
+        sessionId: 'sess_budget_initial',
+        sessionTitle: 'Budget Test',
+        isRunning: false,
+        recentMessages: [],
+      }),
+    );
+    transportA.setSessionId('sess_budget_rebound');
+
+    const dropAt = Date.now();
+    firstPeer!.close(1011, `upstream dropped key=${refreshedKey}`);
+
+    await waitForCondition(
+      () => eventsA.some((ev) => ev.type === 'audio.closed'),
+      2_500,
+      'bounded reconnect terminated within budget',
+    );
+    const elapsedMs = Date.now() - dropAt;
+    assert.ok(
+      elapsedMs < 1_000,
+      `runBoundedReconnect must stay near maxReconnectElapsedMs (550ms), took ${elapsedMs}ms`,
+    );
+    assert.ok(
+      resolveCalls.length >= 2,
+      `runBoundedReconnect must call resolveCredentials before reconnecting (calls=${resolveCalls.length})`,
+    );
+    assert.equal(
+      resolveCalls[1],
+      'sess_budget_rebound',
+      'resolveCredentials must be invoked with the active rebound sessionId',
+    );
+    assert.ok(
+      seenKeysOnConnect.includes(refreshedKey),
+      'Reconnect candidates must use the refreshed API key',
+    );
+    for (const ev of eventsA) {
+      const serialized = JSON.stringify(ev);
+      assert.equal(
+        serialized.includes(refreshedKey),
+        false,
+        'Refreshed API key must be scrubbed from emitted reconnect events',
+      );
+    }
+    await transportA.detach();
+
+    // Scenario B: Reconnect succeeds using refreshed credentials after rotation
+    const rotatedKey = 'AIzaSyRotatedReconnectKey222';
+    let successConn = 0;
+    let firstSuccessPeer: MockWsPeer | null = null;
+    const rotatedSeenKeys: string[] = [];
+    const okServer = await startMockWsServer((peer, hooks) => {
+      successConn += 1;
+      const myConn = successConn;
+      rotatedSeenKeys.push(new URL(peer.url, 'http://localhost').searchParams.get('key') ?? '');
+      if (myConn === 1) {
+        firstSuccessPeer = peer;
+      }
+      hooks.onJson((msg) => {
+        if (msg.event_type === 'interaction.create') {
+          peer.sendJson({
+            event_type: 'interaction.created',
+            interaction: { id: `int_rotated_${myConn}` },
+          });
+        }
+      });
+    });
+    cleanups.push(() => okServer.close());
+
+    let credCallsB = 0;
+    const eventsB: ManagedDuplexAudioEvent[] = [];
+    const transportB = new GeminiLiveDuplexTransport({
+      preferredMode: 'interactions_live',
+      maxReconnectAttempts: 2,
+      maxReconnectElapsedMs: 2_000,
+      reconnectBaseDelayMs: 20,
+      reconnectJitterRatio: 0,
+      resolveCredentials: () => {
+        credCallsB += 1;
+        return {
+          apiKey: credCallsB === 1 ? initialKey : rotatedKey,
+          baseUrl: okServer.baseUrl,
+        };
+      },
+    });
+    cleanups.push(() => transportB.detach());
+    transportB.subscribe((ev) => eventsB.push(ev));
+
+    await transportB.attach(
+      { sessionId: 'sess_rotated_creds', voiceName: 'Aoede' },
+      () => ({
+        sessionId: 'sess_rotated_creds',
+        sessionTitle: 'Rotated Creds',
+        isRunning: false,
+        recentMessages: [],
+      }),
+    );
+
+    firstSuccessPeer!.close(1011, 'credential rotated');
+    await waitForCondition(
+      () => eventsB.filter((ev) => ev.type === 'audio.ready').length === 2,
+      2_000,
+      'reconnected with rotated credentials',
+    );
+    assert.deepEqual(rotatedSeenKeys, [initialKey, rotatedKey]);
+    assert.equal(transportB.state, 'connected');
+    await transportB.detach();
+  });
+
+  it('guards synchronous ws.send errors in sendAudioFrame and sendVideoFrame across interactions_live, bidi, and webrtc modes', async () => {
+    const tinyJpegB64 = Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString('base64');
+    const pcmFrame = {
+      pcm16: new Uint8Array(Buffer.alloc(640, 0x1a)),
+      sampleRateHz: 16_000,
+      channels: 1 as const,
+      timestamp: Date.now(),
+    };
+
+    const createThrowingSocketFactory = (mode: 'interactions_live' | 'bidi') => {
+      let shouldThrow = false;
+      let throwCount = 0;
+      const factory = () => {
+        const listeners = new Map<string, Set<(ev: unknown) => void>>();
+        const emit = (type: string, ev: unknown) => {
+          for (const fn of [...(listeners.get(type) ?? [])]) {
+            fn(ev);
+          }
+        };
+        const sock = {
+          readyState: 0,
+          binaryType: 'arraybuffer',
+          addEventListener(type: 'open' | 'message' | 'close' | 'error', fn: (ev: unknown) => void) {
+            if (!listeners.has(type)) listeners.set(type, new Set());
+            listeners.get(type)!.add(fn);
+          },
+          removeEventListener(type: 'open' | 'message' | 'close' | 'error', fn: (ev: unknown) => void) {
+            listeners.get(type)?.delete(fn);
+          },
+          send(data: string | Uint8Array | ArrayBuffer) {
+            if (shouldThrow) {
+              throwCount += 1;
+              throw new Error('WebSocket is not open: readyState 2 (CLOSING)');
+            }
+            const parsed = JSON.parse(String(data)) as Record<string, unknown>;
+            if (mode === 'interactions_live' && parsed.event_type === 'interaction.create') {
+              queueMicrotask(() => {
+                if (sock.readyState === 1) {
+                  emit('message', {
+                    data: JSON.stringify({
+                      interaction_id: 'int_close_race_test',
+                      event_type: 'interaction.created',
+                    }),
+                  });
+                }
+              });
+            } else if (mode === 'bidi' && 'setup' in parsed) {
+              queueMicrotask(() => {
+                if (sock.readyState === 1) {
+                  emit('message', { data: JSON.stringify({ setupComplete: {} }) });
+                }
+              });
+            }
+          },
+          close() {
+            sock.readyState = 3;
+          },
+        };
+        queueMicrotask(() => {
+          if (sock.readyState === 0) {
+            sock.readyState = 1;
+            emit('open', {});
+          }
+        });
+        return sock;
+      };
+      return {
+        factory,
+        enableThrow: () => {
+          shouldThrow = true;
+        },
+        getThrowCount: () => throwCount,
+      };
+    };
+
+    // 1. interactions_live mode
+    const ilMock = createThrowingSocketFactory('interactions_live');
+    const ilTransport = new GeminiLiveDuplexTransport({
+      preferredMode: 'interactions_live',
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyCloseRaceTestIL_01',
+        baseUrl: 'https://mock.local/v1beta',
+      }),
+      createWebSocket: ilMock.factory,
+    });
+    cleanups.push(() => ilTransport.detach());
+    await ilTransport.attach({ sessionId: 'msess_close_race_il' }, () => ({
+      sessionId: 'msess_close_race_il',
+      isRunning: false,
+      recentMessages: [],
+    }));
+    ilMock.enableThrow();
+    assert.doesNotThrow(() => ilTransport.sendAudioFrame(pcmFrame));
+    assert.equal(
+      ilTransport.sendVideoFrame({ mimeType: 'image/jpeg', data: tinyJpegB64 }, { force: true }),
+      false,
+    );
+    assert.equal(ilTransport.notifySystemEvent('close race check'), false);
+    assert.equal(ilMock.getThrowCount(), 3);
+    await ilTransport.detach();
+
+    // 2. bidi mode
+    const bidiMock = createThrowingSocketFactory('bidi');
+    const bidiTransport = new GeminiLiveDuplexTransport({
+      preferredMode: 'bidi',
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyCloseRaceTestBidi_01',
+        baseUrl: 'https://mock.local/v1beta',
+      }),
+      createWebSocket: bidiMock.factory,
+    });
+    cleanups.push(() => bidiTransport.detach());
+    await bidiTransport.attach({ sessionId: 'msess_close_race_bidi' }, () => ({
+      sessionId: 'msess_close_race_bidi',
+      isRunning: false,
+      recentMessages: [],
+    }));
+    bidiMock.enableThrow();
+    assert.doesNotThrow(() => bidiTransport.sendAudioFrame(pcmFrame));
+    assert.equal(
+      bidiTransport.sendVideoFrame({ mimeType: 'image/jpeg', data: tinyJpegB64 }, { force: true }),
+      false,
+    );
+    assert.equal(bidiTransport.notifySystemEvent('close race check'), false);
+    assert.equal(bidiMock.getThrowCount(), 3);
+    await bidiTransport.detach();
+
+    // 3. webrtc mode externalEventSender throw
+    const webrtcTransport = new GeminiLiveDuplexTransport({
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyCloseRaceTestWebRtc_01',
+        baseUrl: 'https://mock.local/v1beta',
+      }),
+    });
+    cleanups.push(() => webrtcTransport.detach());
+    webrtcTransport.attachWebRtcDataChannelBridge(
+      () => {
+        throw new Error('RTCDataChannel is closing');
+      },
+      { emitReady: false },
+    );
+    assert.equal(
+      webrtcTransport.sendVideoFrame({ mimeType: 'image/jpeg', data: tinyJpegB64 }, { force: true }),
+      false,
+    );
+    await webrtcTransport.detach();
+  });
+
+  it('stops flushing pre-connect audio queue immediately when ws.send throws without discarding remaining queued chunks', async () => {
+    let failNextPreConnectChunk = true;
+    let preConnectSendAttempts = 0;
+    const deliveredAudioBase64: string[] = [];
+
+    const transport = new GeminiLiveDuplexTransport({
+      preferredMode: 'interactions_live',
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyPreConnectThrowTest_01',
+        baseUrl: 'https://mock.local/v1beta',
+      }),
+      createWebSocket: () => {
+        const listeners = new Map<string, Set<(ev: unknown) => void>>();
+        const emit = (type: string, ev: unknown) => {
+          for (const fn of [...(listeners.get(type) ?? [])]) {
+            fn(ev);
+          }
+        };
+        const sock = {
+          readyState: 0,
+          binaryType: 'arraybuffer',
+          addEventListener(type: 'open' | 'message' | 'close' | 'error', fn: (ev: unknown) => void) {
+            if (!listeners.has(type)) listeners.set(type, new Set());
+            listeners.get(type)!.add(fn);
+          },
+          removeEventListener(type: 'open' | 'message' | 'close' | 'error', fn: (ev: unknown) => void) {
+            listeners.get(type)?.delete(fn);
+          },
+          send(data: string | Uint8Array | ArrayBuffer) {
+            const parsed = JSON.parse(String(data)) as Record<string, unknown>;
+            if (parsed.event_type === 'interaction.create') {
+              queueMicrotask(() => {
+                if (sock.readyState === 1) {
+                  emit('message', {
+                    data: JSON.stringify({
+                      interaction_id: 'int_preconnect_throw',
+                      event_type: 'interaction.created',
+                    }),
+                  });
+                }
+              });
+              return;
+            }
+            if (
+              parsed.event_type === 'input.audio.append' &&
+              typeof parsed.data === 'string' &&
+              parsed.data !== GEMINI_LIVE_VAD_PRIME_40MS_BASE64
+            ) {
+              preConnectSendAttempts += 1;
+              if (failNextPreConnectChunk) {
+                throw new Error('WebSocket is not open: readyState 2 (CLOSING)');
+              }
+              deliveredAudioBase64.push(parsed.data);
+            }
+          },
+          close() {
+            sock.readyState = 3;
+          },
+        };
+        queueMicrotask(() => {
+          if (sock.readyState === 0) {
+            sock.readyState = 1;
+            emit('open', {});
+          }
+        });
+        return sock;
+      },
+    });
+    cleanups.push(() => transport.detach());
+
+    // Enqueue 3 chunks worth of pre-connect audio (6 * 640B = 3,840B; chunk size is 1,280B)
+    const preConnectFrames = [
+      Buffer.alloc(640, 0x11),
+      Buffer.alloc(640, 0x12),
+      Buffer.alloc(640, 0x21),
+      Buffer.alloc(640, 0x22),
+      Buffer.alloc(640, 0x31),
+      Buffer.alloc(640, 0x32),
+    ];
+    for (let i = 0; i < preConnectFrames.length; i += 1) {
+      transport.sendAudioFrame({
+        pcm16: new Uint8Array(preConnectFrames[i]!),
+        sampleRateHz: 16_000,
+        channels: 1,
+        timestamp: Date.now() + i * 20,
+      });
+    }
+
+    await transport.attach({ sessionId: 'msess_preconnect_throw' }, () => ({
+      sessionId: 'msess_preconnect_throw',
+      isRunning: false,
+      recentMessages: [],
+    }));
+
+    // Flushing must stop immediately after the first failed chunk rather than draining chunks 2 and 3
+    assert.equal(preConnectSendAttempts, 1);
+    assert.equal(deliveredAudioBase64.length, 0);
+
+    // Once sends succeed again, the remaining 2 queued chunks (plus the new live frame) flush intact
+    failNextPreConnectChunk = false;
+    const liveTail = Buffer.alloc(640, 0x41);
+    transport.sendAudioFrame({
+      pcm16: new Uint8Array(liveTail),
+      sampleRateHz: 16_000,
+      channels: 1,
+      timestamp: Date.now() + 200,
+    });
+
+    const flushedBytes = Buffer.concat(
+      deliveredAudioBase64.map((b64) => Buffer.from(b64, 'base64')),
+    );
+    const expectedRemaining = Buffer.concat([
+      preConnectFrames[2]!,
+      preConnectFrames[3]!,
+      preConnectFrames[4]!,
+      preConnectFrames[5]!,
+      liveTail,
+    ]);
+    assert.equal(
+      Buffer.compare(flushedBytes, expectedRemaining),
+      0,
+      'Remaining pre-connect chunks must not be discarded when an earlier chunk fails to send',
+    );
+    await transport.detach();
+  });
+
+  it('deliverInitialStageFrameAsync completes quietly without uncaught exception when ws.send throws in microtask', async () => {
+    const tinyJpegB64 = Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString('base64');
+    let videoSendAttempts = 0;
+    const uncaughtErrors: unknown[] = [];
+    const onUncaught = (err: unknown) => {
+      uncaughtErrors.push(err);
+    };
+    process.on('uncaughtException', onUncaught);
+
+    try {
+      const transport = new GeminiLiveDuplexTransport({
+        preferredMode: 'interactions_live',
+        resolveCredentials: () => ({
+          apiKey: 'AIzaSyStageMicrotaskThrow_01',
+          baseUrl: 'https://mock.local/v1beta',
+        }),
+        createWebSocket: () => {
+          const listeners = new Map<string, Set<(ev: unknown) => void>>();
+          const emit = (type: string, ev: unknown) => {
+            for (const fn of [...(listeners.get(type) ?? [])]) {
+              fn(ev);
+            }
+          };
+          const sock = {
+            readyState: 0,
+            binaryType: 'arraybuffer',
+            addEventListener(type: 'open' | 'message' | 'close' | 'error', fn: (ev: unknown) => void) {
+              if (!listeners.has(type)) listeners.set(type, new Set());
+              listeners.get(type)!.add(fn);
+            },
+            removeEventListener(type: 'open' | 'message' | 'close' | 'error', fn: (ev: unknown) => void) {
+              listeners.get(type)?.delete(fn);
+            },
+            send(data: string | Uint8Array | ArrayBuffer) {
+              const parsed = JSON.parse(String(data)) as Record<string, unknown>;
+              if (parsed.event_type === 'interaction.create') {
+                queueMicrotask(() => {
+                  if (sock.readyState === 1) {
+                    emit('message', {
+                      data: JSON.stringify({
+                        interaction_id: 'int_stage_microtask_throw',
+                        event_type: 'interaction.created',
+                      }),
+                    });
+                  }
+                });
+                return;
+              }
+              if (parsed.event_type === 'input.video.append') {
+                videoSendAttempts += 1;
+                throw new Error('WebSocket is not open: readyState 2 (CLOSING)');
+              }
+            },
+            close() {
+              sock.readyState = 3;
+            },
+          };
+          queueMicrotask(() => {
+            if (sock.readyState === 0) {
+              sock.readyState = 1;
+              emit('open', {});
+            }
+          });
+          return sock;
+        },
+      });
+      cleanups.push(() => transport.detach());
+
+      await transport.attach({ sessionId: 'msess_stage_microtask_throw' }, () => ({
+        sessionId: 'msess_stage_microtask_throw',
+        isRunning: false,
+        recentMessages: [],
+        stageFrame: { mimeType: 'image/jpeg', data: tinyJpegB64 },
+      }));
+
+      await waitForCondition(
+        () => videoSendAttempts >= 1,
+        500,
+        'deliverInitialStageFrameAsync microtask attempted sendVideoFrame',
+      );
+      await new Promise((r) => setTimeout(r, 30));
+
+      assert.equal(videoSendAttempts, 1);
+      assert.equal(uncaughtErrors.length, 0);
+      await transport.detach();
+    } finally {
+      process.off('uncaughtException', onUncaught);
+    }
+  });
 });
