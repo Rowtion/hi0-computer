@@ -2211,6 +2211,7 @@ def set_clipboard(text: str) -> dict:
 
 _LAZY_HI0_GUEST_EXPORTS: dict[str, tuple[str, str]] = {
     "AtspiBridge": ("hi0_guest.atspi_bridge", "AtspiBridge"),
+    "AtspiBridgeError": ("hi0_guest.atspi_bridge", "AtspiBridgeError"),
     "_is_allowed_dev_port": ("hi0_guest.dev_ports", "_is_allowed_dev_port"),
     "_map_inodes_to_processes": ("hi0_guest.dev_ports", "_map_inodes_to_processes"),
     "_parse_proc_net_listen_inodes": (
@@ -2247,6 +2248,23 @@ def _load_hi0_guest_symbol(name: str):
         return value
 
 
+def _atspi_http_errors() -> tuple[type[BaseException], ...]:
+    base: tuple[type[BaseException], ...] = (
+        ImportError,
+        OSError,
+        RuntimeError,
+        ValueError,
+        TypeError,
+        AttributeError,
+    )
+    mod = sys.modules.get("hi0_guest.atspi_bridge")
+    if mod is not None:
+        bridge_errors = getattr(mod, "_ATSPI_ERRORS", ())
+        if isinstance(bridge_errors, tuple):
+            return (*base, *bridge_errors)
+    return base
+
+
 def _get_atspi_bridge():
     cached = globals().get("ATSPI_BRIDGE")
     if cached is not None:
@@ -2275,6 +2293,7 @@ def __dir__() -> list[str]:
 
 __all__ = [
     "AtspiBridge",  # noqa: F822
+    "AtspiBridgeError",  # noqa: F822
     "_is_allowed_dev_port",  # noqa: F822
     "_map_inodes_to_processes",  # noqa: F822
     "_parse_proc_net_listen_inodes",  # noqa: F822
@@ -2575,14 +2594,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": True, "apps": apps})
             except TimeoutError as err:
                 self._send_json(504, {"ok": False, "error": str(err), "apps": []})
-            except (
-                ImportError,
-                OSError,
-                RuntimeError,
-                ValueError,
-                TypeError,
-                AttributeError,
-            ) as err:
+            except _atspi_http_errors() as err:
                 self._send_json(502, {"ok": False, "error": str(err), "apps": []})
             return
         if path == "/clipboard":
@@ -2737,14 +2749,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": True, **out})
             except TimeoutError as err:
                 self._send_json(504, {"ok": False, "error": str(err)})
-            except (
-                ImportError,
-                OSError,
-                RuntimeError,
-                ValueError,
-                TypeError,
-                AttributeError,
-            ) as err:
+            except _atspi_http_errors() as err:
                 self._send_json(502, {"ok": False, "error": str(err)})
             return
         if path == "/atspi/act":
@@ -2781,14 +2786,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(200, out)
             except TimeoutError as err:
                 self._send_json(504, {"ok": False, "error": str(err)})
-            except (
-                ImportError,
-                OSError,
-                RuntimeError,
-                ValueError,
-                TypeError,
-                AttributeError,
-            ) as err:
+            except _atspi_http_errors() as err:
                 self._send_json(502, {"ok": False, "error": str(err)})
             return
         if path == "/clipboard":
