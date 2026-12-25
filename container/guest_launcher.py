@@ -418,16 +418,42 @@ def _clean_exec_command(exec_raw: str) -> list[str]:
     return cleaned
 
 
-def _is_binary_available(bin_name: str) -> bool:
-    if not bin_name:
-        return False
-    if os.path.isabs(bin_name):
-        return os.path.isfile(bin_name) and os.access(bin_name, os.X_OK)
-    search_path = (
+BINARY_AVAILABILITY_CACHE_TTL_SEC = 10.0
+_BINARY_AVAILABILITY_CACHE_LOCK = threading.Lock()
+_BINARY_AVAILABILITY_CACHE: dict[tuple[str, str], tuple[float, bool]] = {}
+
+
+def _binary_search_path() -> str:
+    return (
         f"{USER_APPS_DIR}/bin:{USER_APPS_DIR}/npm-global/bin:{USER_APPS_DIR}/bun/bin:"
         f"/home/guiuser/.local/bin:{os.environ.get('PATH', '/usr/local/bin:/usr/bin:/bin')}"
     )
-    return shutil.which(bin_name, path=search_path) is not None
+
+
+def _is_binary_available(bin_name: str) -> bool:
+    if not bin_name:
+        return False
+    search_path = _binary_search_path()
+    cache_key = (bin_name, search_path)
+    now = time.monotonic()
+    with _BINARY_AVAILABILITY_CACHE_LOCK:
+        cached = _BINARY_AVAILABILITY_CACHE.get(cache_key)
+        if cached is not None and (now - cached[0]) < BINARY_AVAILABILITY_CACHE_TTL_SEC:
+            return cached[1]
+        if os.path.isabs(bin_name):
+            available = os.path.isfile(bin_name) and os.access(bin_name, os.X_OK)
+        else:
+            available = shutil.which(bin_name, path=search_path) is not None
+        if len(_BINARY_AVAILABILITY_CACHE) > 256:
+            expired = [
+                k
+                for k, (ts, _) in _BINARY_AVAILABILITY_CACHE.items()
+                if (now - ts) >= BINARY_AVAILABILITY_CACHE_TTL_SEC
+            ]
+            for k in expired:
+                _BINARY_AVAILABILITY_CACHE.pop(k, None)
+        _BINARY_AVAILABILITY_CACHE[cache_key] = (now, available)
+        return available
 
 
 DESKTOP_CATEGORY_TO_UNIFIED: dict[str, str] = {
@@ -610,12 +636,16 @@ def parse_desktop_file(path: str) -> dict | None:
     return entry
 
 
-def discover_desktop_apps(
-    exclude_ids: set[str] | None = None,
-    exclude_bins: set[str] | None = None,
-) -> list[dict]:
-    """Scan DESKTOP_APP_DIRS for GUI .desktop apps, deduplicating against builtins."""
-    seen_ids = set(exclude_ids or ()) | {
+DESKTOP_APPS_CACHE_TTL_SEC = 10.0
+_DESKTOP_APPS_CACHE_LOCK = threading.Lock()
+_DESKTOP_APPS_CACHE_KEY: (
+    tuple[tuple[str, ...], tuple[tuple[bool, int, int, int], ...], str] | None
+) = None
+_DESKTOP_APPS_CACHE_TS: float = 0.0
+_DESKTOP_APPS_CACHE_ENTRIES: tuple[dict, ...] = ()
+
+_DEFAULT_EXCLUDED_DESKTOP_IDS: frozenset[str] = frozenset(
+    {
         "footclient",
         "foot-server",
         "hi0-app-installer",
@@ -628,7 +658,9 @@ def discover_desktop_apps(
         "python3.13",
         "org-gnome-papers-previewer",
     }
-    seen_bins = set(exclude_bins or ()) | {
+)
+_DEFAULT_EXCLUDED_DESKTOP_BINS: frozenset[str] = frozenset(
+    {
         "footclient",
         "texdoctk",
         "xdvi",
@@ -636,28 +668,99 @@ def discover_desktop_apps(
         "xfig",
         "papers-previewer",
     }
-    discovered: dict[str, dict] = {}
-    for directory in DESKTOP_APP_DIRS:
-        if not os.path.isdir(directory):
+)
+
+
+def invalidate_app_discovery_caches() -> None:
+    """Clear cached binary availability lookups and parsed .desktop entries."""
+    global _DESKTOP_APPS_CACHE_KEY, _DESKTOP_APPS_CACHE_TS, _DESKTOP_APPS_CACHE_ENTRIES
+    with _BINARY_AVAILABILITY_CACHE_LOCK:
+        _BINARY_AVAILABILITY_CACHE.clear()
+    with _DESKTOP_APPS_CACHE_LOCK:
+        _DESKTOP_APPS_CACHE_KEY = None
+        _DESKTOP_APPS_CACHE_TS = 0.0
+        _DESKTOP_APPS_CACHE_ENTRIES = ()
+
+
+def _clone_desktop_entry(entry: dict) -> dict:
+    cloned = dict(entry)
+    if isinstance(entry.get("execCmd"), list):
+        cloned["execCmd"] = list(entry["execCmd"])
+    if isinstance(entry.get("wmAppIds"), list):
+        cloned["wmAppIds"] = list(entry["wmAppIds"])
+    return cloned
+
+
+def _snapshot_desktop_dirs(
+    dirs: tuple[str, ...],
+) -> tuple[tuple[tuple[bool, int, int, int], ...], list[tuple[str, list[str]]]]:
+    sig: list[tuple[bool, int, int, int]] = []
+    dir_entries: list[tuple[str, list[str]]] = []
+    for directory in dirs:
+        try:
+            st = os.stat(directory)
+        except OSError:
+            sig.append((False, 0, 0, 0))
+            continue
+        if not stat.S_ISDIR(st.st_mode):
+            sig.append((False, 0, 0, 0))
             continue
         try:
-            names = sorted(os.listdir(directory))
+            names = os.listdir(directory)
         except OSError:
+            sig.append((True, st.st_mtime_ns, st.st_ctime_ns, -1))
             continue
-        for fname in names:
-            if not fname.endswith(".desktop"):
-                continue
-            fpath = os.path.join(directory, fname)
-            if not os.path.isfile(fpath):
-                continue
-            entry = parse_desktop_file(fpath)
-            if not entry:
-                continue
-            app_id = entry["id"]
-            app_bin = entry["bin"]
-            if app_id in seen_ids or app_bin in seen_bins:
-                continue
-            discovered[app_id] = entry
+        sig.append((True, st.st_mtime_ns, st.st_ctime_ns, len(names)))
+        dir_entries.append((directory, names))
+    return tuple(sig), dir_entries
+
+
+def discover_desktop_apps(
+    exclude_ids: set[str] | None = None,
+    exclude_bins: set[str] | None = None,
+) -> list[dict]:
+    """Scan DESKTOP_APP_DIRS for GUI .desktop apps, deduplicating against builtins."""
+    global _DESKTOP_APPS_CACHE_KEY, _DESKTOP_APPS_CACHE_TS, _DESKTOP_APPS_CACHE_ENTRIES
+    seen_ids = set(exclude_ids or ()) | _DEFAULT_EXCLUDED_DESKTOP_IDS
+    seen_bins = set(exclude_bins or ()) | _DEFAULT_EXCLUDED_DESKTOP_BINS
+
+    dirs_tuple = tuple(DESKTOP_APP_DIRS)
+    dir_stat_signature, dir_entries = _snapshot_desktop_dirs(dirs_tuple)
+    search_path = _binary_search_path()
+    cache_key = (dirs_tuple, dir_stat_signature, search_path)
+    now = time.monotonic()
+
+    with _DESKTOP_APPS_CACHE_LOCK:
+        if (
+            _DESKTOP_APPS_CACHE_KEY == cache_key
+            and (now - _DESKTOP_APPS_CACHE_TS) < DESKTOP_APPS_CACHE_TTL_SEC
+        ):
+            cached_entries = _DESKTOP_APPS_CACHE_ENTRIES
+        else:
+            parsed: list[dict] = []
+            for directory, names in dir_entries:
+                for fname in sorted(names):
+                    if not fname.endswith(".desktop"):
+                        continue
+                    fpath = os.path.join(directory, fname)
+                    if not os.path.isfile(fpath):
+                        continue
+                    entry = parse_desktop_file(fpath)
+                    if not entry:
+                        continue
+                    parsed.append(entry)
+            cached_entries = tuple(parsed)
+            _DESKTOP_APPS_CACHE_KEY = cache_key
+            _DESKTOP_APPS_CACHE_TS = now
+            _DESKTOP_APPS_CACHE_ENTRIES = cached_entries
+
+    discovered: dict[str, dict] = {}
+    for entry in cached_entries:
+        app_id = entry["id"]
+        app_bin = entry["bin"]
+        if app_id in seen_ids or app_bin in seen_bins:
+            continue
+        discovered[app_id] = _clone_desktop_entry(entry)
     return list(discovered.values())
 
 
@@ -819,7 +922,7 @@ def _reap_confirmed_orphan_zombies() -> int:
         return reaped
 
 
-def reap_retired_procs() -> None:
+def reap_retired_procs(scan_orphans: bool = True) -> None:
     """Poll retired child processes so exited Popen objects are reaped without affecting subprocess.run."""
     with PROC_LOCK:
         for app_id in list(PROCESSES.keys()):
@@ -832,7 +935,8 @@ def reap_retired_procs() -> None:
                 if proc.poll() is None:
                     still_running.append(proc)
         RETIRED_PROCS[:] = still_running
-    _reap_confirmed_orphan_zombies()
+    if scan_orphans:
+        _reap_confirmed_orphan_zombies()
 
 
 # Zero-custody password policy: browser password capture and /vault/* endpoints have been permanently removed.
@@ -1573,6 +1677,8 @@ def uninstall_app(app_id: str) -> dict:
         if os.path.isdir(cache_dir):
             shutil.rmtree(cache_dir, ignore_errors=True)
 
+        invalidate_app_discovery_caches()
+
     payload = status_payload()
     return {
         "ok": True,
@@ -2021,7 +2127,7 @@ def inspect_environment() -> dict:
 
 
 def status_payload() -> dict:
-    reap_retired_procs()
+    reap_retired_procs(scan_orphans=False)
     entries, _ = _resolve_all_apps()
     use_shared_scan = is_running is _DEFAULT_IS_RUNNING_FN
     shared_comms = _scan_running_gui_comms() if use_shared_scan else None
