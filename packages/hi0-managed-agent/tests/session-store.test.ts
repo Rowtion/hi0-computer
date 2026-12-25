@@ -490,6 +490,7 @@ test('ManagedSessionStore coalesces deltas in exact causal order, scrubs split s
   const store = new ManagedSessionStore({
     dbPath,
     deltaCoalesceWindowMs: 5_000,
+    liveDeltaCoalesceWindowMs: 5_000,
     deltaCoalesceMaxBytes: 2048,
   });
 
@@ -924,6 +925,7 @@ test('ManagedSessionStore flushes idle first deltas immediately, defers split-se
     store.deleteSession(burstSession.id);
   } finally {
     store.close();
+    t.mock.timers.reset();
     rmSync(dir, { recursive: true, force: true });
   }
 });
