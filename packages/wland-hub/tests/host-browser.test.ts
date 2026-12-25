@@ -3009,3 +3009,268 @@ test('HostBrowserManager: notifyFrameSubscriberReady wakes deferred CDP ACKs imm
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('HostBrowserManager: gates background load snapshots and settle timers on active UI subscribers while preserving on-demand getTabSnapshot', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-bg-snapshot-gate-'));
+  const profileDir = join(root, 'profile');
+  const downloadsDir = join(root, 'space', 'downloads');
+  mkdirSync(profileDir, { recursive: true });
+  mkdirSync(downloadsDir, { recursive: true });
+
+  const sampleJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0xff, 0xd9]);
+  const sampleJpegB64 = sampleJpeg.toString('base64');
+  const captureCalls: Array<{ sessionId?: string; params?: Record<string, unknown> }> = [];
+
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise<void>((r) => wss.once('listening', () => r()));
+  const cdpPort = (wss.address() as { port: number }).port;
+  let activeCdpSocket: import('ws').WebSocket | null = null;
+  let targetCounter = 0;
+  const targetUrls = new Map<string, string>();
+  const targetSessions = new Map<string, string>();
+
+  wss.on('connection', (ws) => {
+    activeCdpSocket = ws;
+    ws.on('message', (raw) => {
+      const msg = JSON.parse(String(raw)) as {
+        id: number;
+        method: string;
+        params?: Record<string, unknown>;
+        sessionId?: string;
+      };
+      if (msg.method === 'Page.captureScreenshot') {
+        captureCalls.push({ sessionId: msg.sessionId, params: msg.params });
+        ws.send(JSON.stringify({ id: msg.id, result: { data: sampleJpegB64 } }));
+        return;
+      }
+      if (msg.method === 'Target.getTargets') {
+        const infos = [];
+        for (let i = 1; i <= Math.max(1, targetCounter); i += 1) {
+          const tid = `T${i}`;
+          infos.push({
+            targetId: tid,
+            type: 'page',
+            title: `Tab ${i}`,
+            url: targetUrls.get(tid) ?? 'about:blank',
+          });
+        }
+        ws.send(JSON.stringify({ id: msg.id, result: { targetInfos: infos } }));
+        return;
+      }
+      if (msg.method === 'Target.createTarget') {
+        targetCounter += 1;
+        const tid = `T${targetCounter}`;
+        const sid = `S${targetCounter}`;
+        const url = typeof msg.params?.url === 'string' ? msg.params.url : 'about:blank';
+        targetUrls.set(tid, url);
+        targetSessions.set(tid, sid);
+        ws.send(JSON.stringify({ id: msg.id, result: { targetId: tid } }));
+        ws.send(
+          JSON.stringify({
+            method: 'Target.attachedToTarget',
+            params: {
+              sessionId: sid,
+              targetInfo: { targetId: tid, type: 'page', title: `Tab ${targetCounter}`, url },
+              waitingForDebugger: false,
+            },
+          }),
+        );
+        return;
+      }
+      if (msg.method === 'Target.attachToTarget') {
+        const tid = String(msg.params?.targetId ?? 'T1');
+        const sid = targetSessions.get(tid) ?? `S-${tid}`;
+        targetSessions.set(tid, sid);
+        ws.send(JSON.stringify({ id: msg.id, result: { sessionId: sid } }));
+        return;
+      }
+      if (msg.method === 'Page.navigate') {
+        const url = typeof msg.params?.url === 'string' ? msg.params.url : 'about:blank';
+        for (const [tid, sid] of targetSessions.entries()) {
+          if (sid === msg.sessionId) {
+            targetUrls.set(tid, url);
+            break;
+          }
+        }
+        ws.send(JSON.stringify({ id: msg.id, result: { frameId: 'F-main' } }));
+        return;
+      }
+      if (msg.method === 'Page.getNavigationHistory') {
+        ws.send(
+          JSON.stringify({
+            id: msg.id,
+            result: { currentIndex: 0, entries: [{ id: 1, url: 'https://example.com/', title: 'Example' }] },
+          }),
+        );
+        return;
+      }
+      ws.send(JSON.stringify({ id: msg.id, result: {} }));
+    });
+  });
+
+  const emitLoadEvents = (tid: string, url: string) => {
+    const sid = targetSessions.get(tid);
+    assert.ok(sid && activeCdpSocket, `Expected session for ${tid}`);
+    targetUrls.set(tid, url);
+    activeCdpSocket.send(
+      JSON.stringify({
+        method: 'Page.frameStartedLoading',
+        sessionId: sid,
+        params: { frameId: `F-${tid}` },
+      }),
+    );
+    activeCdpSocket.send(
+      JSON.stringify({
+        method: 'Page.frameNavigated',
+        sessionId: sid,
+        params: { frame: { id: `F-${tid}`, url } },
+      }),
+    );
+    activeCdpSocket.send(
+      JSON.stringify({
+        method: 'Page.loadEventFired',
+        sessionId: sid,
+        params: { timestamp: Date.now() / 1000 },
+      }),
+    );
+    activeCdpSocket.send(
+      JSON.stringify({
+        method: 'Page.frameStoppedLoading',
+        sessionId: sid,
+        params: { frameId: `F-${tid}` },
+      }),
+    );
+  };
+
+  let fakeAlive = true;
+  const mgr = new HostBrowserManager({
+    profileDir,
+    downloadsDir,
+    spaceDir: join(root, 'space'),
+    egressBrowserPort: 19999,
+    binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+    viewport: { width: 1280, height: 800, dpr: 1 },
+    launchImpl: async (opts) => {
+      targetCounter = 1;
+      targetUrls.set('T1', 'about:blank');
+      targetSessions.set('T1', 'S1');
+      fakeAlive = true;
+      return {
+        binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+        pid: 33446,
+        wsUrl: `ws://127.0.0.1:${cdpPort}`,
+        debugPort: cdpPort,
+        profileDir: opts.profileDir,
+        process: {} as unknown as import('node:child_process').ChildProcess,
+        isAlive: () => fakeAlive,
+        stop: async () => {
+          fakeAlive = false;
+        },
+        onExit: () => () => undefined,
+      };
+    },
+  });
+
+  const internals = mgr as unknown as {
+    tabSnapshotSettleTimers: Map<string, ReturnType<typeof setTimeout>>;
+    tabSnapshots: Map<string, { buffer: Buffer; seq: number }>;
+    tabs: Map<string, { loading?: boolean; snapshotSeq?: number }>;
+  };
+
+  try {
+    // 1. Headless session (0 stateSubscribers, 0 frameSubscribers): zero Page.captureScreenshot calls
+    const tab1Res = await mgr.newTab('https://example.com');
+    const tab1Id = tab1Res.tab!.id;
+    emitLoadEvents(tab1Id, 'https://example.com/');
+    await new Promise((r) => setTimeout(r, 60));
+
+    assert.equal(internals.tabs.get(tab1Id)?.loading, false, 'Tab loading state must still clear in headless mode');
+    assert.equal(captureCalls.length, 0, 'Headless load must not trigger immediate Page.captureScreenshot');
+    assert.equal(internals.tabSnapshotSettleTimers.size, 0, 'Headless load must not schedule settle timers');
+    assert.equal(internals.tabSnapshots.has(tab1Id), false, 'Headless load must not populate tabSnapshots');
+
+    // Wait past both +750ms and +2,200ms settle windows
+    await new Promise((r) => setTimeout(r, 2_350));
+    assert.equal(captureCalls.length, 0, 'Headless load must emit zero Page.captureScreenshot calls across 0-2.2s window');
+
+    // 2. Explicit on-demand getTabSnapshot still works while headless
+    const onDemand = await mgr.getTabSnapshot(tab1Id);
+    assert.ok(onDemand, 'Explicit on-demand getTabSnapshot must still succeed when headless');
+    assert.deepEqual(onDemand.buffer, sampleJpeg);
+    assert.equal(captureCalls.length, 1, 'On-demand getTabSnapshot must invoke Page.captureScreenshot once');
+
+    // 3. Connected UI session (stateSubscribers > 0): runs immediate, +750ms, and +2,200ms passes
+    const unsubState = mgr.subscribeState(() => undefined);
+    const tab2Res = await mgr.newTab('https://example.org', { background: true });
+    const tab2Id = tab2Res.tab!.id;
+    const beforeTab2 = captureCalls.length;
+    emitLoadEvents(tab2Id, 'https://example.org/');
+
+    // Immediate pass
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(captureCalls.length, beforeTab2 + 1, 'Active UI subscriber must trigger immediate background capture');
+    assert.equal(internals.tabSnapshots.has(tab2Id), true, 'tabSnapshots must be populated for active UI session');
+    assert.ok((internals.tabs.get(tab2Id)?.snapshotSeq ?? 0) > 0, 'snapshotSeq must increment for active UI session');
+    assert.equal(internals.tabSnapshotSettleTimers.has(tab2Id), true, '750ms settle timer must be scheduled');
+
+    // +750ms pass
+    await new Promise((r) => setTimeout(r, 800));
+    assert.equal(captureCalls.length, beforeTab2 + 2, 'Active UI subscriber must run +750ms settle pass');
+    assert.equal(internals.tabSnapshotSettleTimers.has(tab2Id), true, 'Late +2,200ms settle timer must be scheduled');
+
+    // +2,200ms pass (+1,450ms after the 750ms timer)
+    await new Promise((r) => setTimeout(r, 1_550));
+    assert.equal(captureCalls.length, beforeTab2 + 3, 'Active UI subscriber must run +2,200ms late settle pass');
+    assert.equal(internals.tabSnapshotSettleTimers.has(tab2Id), false, 'Settle timer must clear after late pass');
+
+    // 4. Unsubscribing the last UI subscriber during 0-2.2s cancels pending settle timers
+    const unsubFrames = mgr.subscribeFrames(() => undefined);
+    await new Promise((r) => setTimeout(r, 30));
+    const tab3Res = await mgr.newTab('https://example.net', { background: true });
+    const tab3Id = tab3Res.tab!.id;
+    const beforeTab3 = captureCalls.length;
+    emitLoadEvents(tab3Id, 'https://example.net/');
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(captureCalls.length, beforeTab3 + 1, 'Immediate capture should fire while UI subscribers are attached');
+    assert.equal(internals.tabSnapshotSettleTimers.has(tab3Id), true, 'Settle timer must be pending');
+
+    // Unsubscribing state while frame subscriber remains active must NOT cancel pending settle timers
+    unsubState();
+    assert.equal(
+      internals.tabSnapshotSettleTimers.has(tab3Id),
+      true,
+      'Settle timers must remain active while frameSubscribers is non-empty',
+    );
+
+    // Unsubscribing the last frame subscriber must immediately cancel all pending settle timers
+    unsubFrames();
+    assert.equal(
+      internals.tabSnapshotSettleTimers.size,
+      0,
+      'Disconnecting last UI subscriber must immediately cancel all pending settle timers',
+    );
+    const countAfterLastUnsub = captureCalls.length;
+    await new Promise((r) => setTimeout(r, 900));
+    assert.equal(
+      captureCalls.length,
+      countAfterLastUnsub,
+      'No trailing background captures may fire after the last UI subscriber disconnects',
+    );
+
+    // 5. Reverse disconnect order: state-only subscriber disconnect also clears pending settle timers
+    const unsubStateOnly = mgr.subscribeState(() => undefined);
+    emitLoadEvents(tab3Id, 'https://example.net/page-2');
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(internals.tabSnapshotSettleTimers.has(tab3Id), true, 'Settle timer must be pending for state-only subscriber');
+    unsubStateOnly();
+    assert.equal(
+      internals.tabSnapshotSettleTimers.size,
+      0,
+      'Disconnecting last state subscriber must immediately cancel all pending settle timers',
+    );
+  } finally {
+    await mgr.stop();
+    await new Promise<void>((r) => wss.close(() => r()));
+    rmSync(root, { recursive: true, force: true });
+  }
+});
