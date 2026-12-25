@@ -2833,6 +2833,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
     geminiKeyVault,
     ...options.geminiKeyVaultOptions,
   });
+  void geminiKeyVault.warmupAsync();
+  void providerSecretVault.warmupAsync();
 
   const managedAgentHost = createManagedAgentHost({
     baseDataDir: options.baseDataDir, workspaceDir: options.workspaceDir, autoYieldOnAgentTask,

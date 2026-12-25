@@ -260,6 +260,7 @@ export interface ProviderOAuthSecretPair {
 
 export interface ProviderSecretStore {
   readonly isPersistent?: boolean;
+  isReady?(): boolean;
   handles(providerId: ManagedProviderId): boolean;
   get(providerId: ManagedProviderId): string | null;
   set(providerId: ManagedProviderId, secret: string): void;
@@ -1012,6 +1013,7 @@ export class ManagedSessionStore {
   private migrateLegacyPlaintextSecrets(): void {
     if (!this.secretStore) return;
     if (this.dbPath && this.secretStore.isPersistent === false) return;
+    if (this.secretStore.isReady?.() === false) return;
     let scrubbedAny = false;
     for (const row of this.listRawCredentialRows()) {
       if (!isValidManagedProviderId(row.provider_id)) continue;
@@ -1245,7 +1247,9 @@ export class ManagedSessionStore {
       }
     }
     const secrets = [...uniqueSecrets].sort((a, b) => b.length - a.length);
-    this.rawSecretsCache = secrets;
+    if (!this.secretStore || this.secretStore.isReady?.() !== false) {
+      this.rawSecretsCache = secrets;
+    }
     return secrets;
   }
 
@@ -1456,11 +1460,16 @@ export class ManagedSessionStore {
 
     const activeRow = rowById.get(activeProvider);
     const activeSummary = configuredProviders[activeProvider];
-    const activeResolvedKey = this.resolveStoredApiKey(activeProvider, activeRow);
-    const hasApiKey = Boolean(activeResolvedKey);
-    const maskedApiKey = hasApiKey ? maskApiKey(activeResolvedKey) : undefined;
-    const activeResolvedOAuth = this.resolveStoredOAuthTokens(activeProvider, activeRow);
-    const oauthConnected = Boolean(activeResolvedOAuth?.accessToken);
+    let hasApiKey = activeSummary?.hasApiKey ?? false;
+    let maskedApiKey = activeSummary?.maskedApiKey;
+    let oauthConnected = activeSummary?.oauthConnected ?? false;
+    if (!activeSummary && activeProvider !== 'gemini') {
+      const activeResolvedKey = this.resolveStoredApiKey(activeProvider, activeRow);
+      hasApiKey = Boolean(activeResolvedKey);
+      maskedApiKey = hasApiKey ? maskApiKey(activeResolvedKey) : undefined;
+      const activeResolvedOAuth = this.resolveStoredOAuthTokens(activeProvider, activeRow);
+      oauthConnected = Boolean(activeResolvedOAuth?.accessToken);
+    }
     const activeProtocol = activeRow?.protocol
       ? normalizeRelayProtocol(activeRow.protocol, activeProvider)
       : activePreset.protocol;
