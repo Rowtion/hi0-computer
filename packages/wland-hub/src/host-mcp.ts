@@ -1208,6 +1208,14 @@ export class HostMcpRegistry {
     return out;
   }
 
+  private detectPathsFor(def: HostMcpClientDef): readonly string[] {
+    const raw = def.detectPaths(this.home, this.platform);
+    if (this.platform !== 'win32') {
+      return raw;
+    }
+    return raw.filter((p) => !/^\/(?:Applications|opt\/homebrew|usr|snap)\//.test(p));
+  }
+
   private async isDetectedAsync(
     id: HostMcpClientId,
     primaryConfigPath: string,
@@ -1235,7 +1243,7 @@ export class HostMcpRegistry {
       detected = true;
     } else {
       const def = this.defFor(id);
-      const detectPaths = def.detectPaths(this.home, this.platform);
+      const detectPaths = this.detectPathsFor(def);
       const pathChecks = await Promise.all(detectPaths.map((p) => this.pathExistsAsync(p)));
       if (pathChecks.some(Boolean)) {
         detected = true;
@@ -1460,7 +1468,7 @@ export class HostMcpRegistry {
     const cfg = this.configPathFor(id);
     if (this.checkExists(cfg)) return true;
     const def = this.defFor(id);
-    if (def.detectPaths(this.home, this.platform).some((p) => this.checkExists(p))) return true;
+    if (this.detectPathsFor(def).some((p) => this.checkExists(p))) return true;
     if (def.winStorePackagePrefixes && def.winStorePackagePrefixes.length > 0) {
       return Boolean(
         findWinStorePackageFamilyName(this.home, def.winStorePackagePrefixes, this.checkExists),
