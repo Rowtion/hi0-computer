@@ -3185,6 +3185,7 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       if (!deps.vm?.execShell) return false;
       const st = await deps.vm.status().catch(() => null);
       if (st?.vmRunning) return true;
+      if (st?.lifecycleState === 'paused') return false;
       if (deps.vm.ensureRunning) {
         const started = await deps.vm.ensureRunning().catch(() => null);
         return Boolean(started?.vmRunning);
