@@ -1149,24 +1149,89 @@ export const SENSITIVE_RECTS_PROBE_EXPRESSION = `(fullPage) => {
   const useFullPage = Boolean(fullPage);
   const sx = useFullPage ? (window.scrollX || 0) : 0;
   const sy = useFullPage ? (window.scrollY || 0) : 0;
-${DOM_DEEP_TRAVERSAL_SNIPPET}
-  for (const entry of deepQueryAllWithOffsets(document, 'input,textarea,[data-hi0-secret],[data-secret="true"]')) {
-    const el = entry.el;
-    const elWin = (el.ownerDocument && el.ownerDocument.defaultView) || window;
-    const style = elWin.getComputedStyle(el);
-    if (style.display === 'none' || style.visibility === 'hidden') continue;
-    const r = el.getBoundingClientRect();
-    if (r.width <= 0 || r.height <= 0) continue;
-    const tag = el.tagName.toLowerCase();
+  const MAX_TRAVERSE_DEPTH = 8;
+  const MAX_SCANNED = 6000;
+  const SELECTOR = 'input:not([type="button" i]):not([type="submit" i]):not([type="reset" i]):not([type="checkbox" i]):not([type="radio" i]):not([type="file" i]):not([type="hidden" i]),textarea,[data-hi0-secret],[data-secret="true" i]';
+  const seenEls = new Set();
+  const seenRoots = new Set();
+  let scanned = 0;
+  const showElement = typeof NodeFilter !== 'undefined' ? NodeFilter.SHOW_ELEMENT : 1;
+  const isSensitive = (el) => {
+    const tag = el.tagName ? el.tagName.toLowerCase() : '';
     const t = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : '';
-    if (tag === 'input' && (t === 'button' || t === 'submit' || t === 'reset' || t === 'checkbox' || t === 'radio' || t === 'file' || t === 'hidden')) continue;
-    const ac = (el.getAttribute('autocomplete') || '').toLowerCase().split(/\\s+/);
-    const dataSecret = el.hasAttribute('data-hi0-secret') || (el.getAttribute('data-secret') || '').toLowerCase() === 'true';
-    const hit = dataSecret || t === 'password' || ac.some((x) => acSet.has(x)) || [el.getAttribute('name'), el.id, el.getAttribute('aria-label'), el.getAttribute('placeholder')].filter(Boolean).some((s) => re.test(String(s)));
-    if (hit) {
-      rects.push({ x: (r.left + entry.offsetX + sx) * dpr, y: (r.top + entry.offsetY + sy) * dpr, width: r.width * dpr, height: r.height * dpr });
+    if (tag === 'input' && (t === 'button' || t === 'submit' || t === 'reset' || t === 'checkbox' || t === 'radio' || t === 'file' || t === 'hidden')) return false;
+    if (t === 'password' || el.hasAttribute('data-hi0-secret') || (el.getAttribute('data-secret') || '').toLowerCase() === 'true') return true;
+    const acAttr = el.getAttribute('autocomplete');
+    if (acAttr) {
+      const acTokens = acAttr.toLowerCase().split(/\\s+/);
+      for (let i = 0; i < acTokens.length; i++) {
+        if (acSet.has(acTokens[i])) return true;
+      }
     }
-  }
+    const nameAttr = el.getAttribute('name');
+    if (nameAttr && re.test(String(nameAttr))) return true;
+    const idAttr = el.id;
+    if (idAttr && re.test(String(idAttr))) return true;
+    const ariaLabel = el.getAttribute('aria-label');
+    if (ariaLabel && re.test(String(ariaLabel))) return true;
+    const placeholder = el.getAttribute('placeholder');
+    if (placeholder && re.test(String(placeholder))) return true;
+    return false;
+  };
+  const visit = (root, ox, oy, depth) => {
+    if (!root || depth > MAX_TRAVERSE_DEPTH || seenRoots.has(root) || scanned >= MAX_SCANNED) return;
+    seenRoots.add(root);
+    try {
+      const matched = root.querySelectorAll(SELECTOR);
+      for (const el of matched) {
+        if (seenEls.has(el)) continue;
+        seenEls.add(el);
+        if (!isSensitive(el)) continue;
+        const elWin = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+        const style = elWin.getComputedStyle(el);
+        if (style.display === 'none' || style.visibility === 'hidden') continue;
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) continue;
+        rects.push({ x: (r.left + ox + sx) * dpr, y: (r.top + oy + sy) * dpr, width: r.width * dpr, height: r.height * dpr });
+      }
+    } catch {}
+    if (depth >= MAX_TRAVERSE_DEPTH) return;
+    const ownerDoc = root.ownerDocument || root;
+    if (!ownerDoc || typeof ownerDoc.createTreeWalker !== 'function') return;
+    let walker = null;
+    try {
+      walker = ownerDoc.createTreeWalker(root, showElement);
+    } catch {
+      return;
+    }
+    let node = walker.nextNode();
+    while (node) {
+      scanned += 1;
+      if (scanned >= MAX_SCANNED) break;
+      if (node.shadowRoot) {
+        visit(node.shadowRoot, ox, oy, depth + 1);
+      }
+      const tagName = node.tagName ? node.tagName.toUpperCase() : '';
+      if (tagName === 'IFRAME' || tagName === 'FRAME') {
+        try {
+          const fdoc = node.contentDocument;
+          if (fdoc) {
+            const r = node.getBoundingClientRect();
+            if (r.width > 0 && r.height > 0) {
+              const win = (node.ownerDocument && node.ownerDocument.defaultView) || window;
+              const cs = win.getComputedStyle(node);
+              const fx = r.left + (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.paddingLeft) || 0);
+              const fy = r.top + (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.paddingTop) || 0);
+              visit(fdoc, ox + fx, oy + fy, depth + 1);
+            }
+          }
+        } catch {}
+      }
+      if (scanned >= MAX_SCANNED) break;
+      node = walker.nextNode();
+    }
+  };
+  visit(document, 0, 0, 0);
   return { width: window.innerWidth || 0, height: window.innerHeight || 0, dpr, sensitiveRects: rects };
 }`;
 
