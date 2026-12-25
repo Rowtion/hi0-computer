@@ -19,6 +19,7 @@ import {
   downloadParallelRanges,
   downloadSingleStream,
 } from './download-manager.js';
+import { proxyFetch } from './proxy-fetch.js';
 import {
   getDefaultGuestArch,
   getHostPlatform,
@@ -156,6 +157,7 @@ export interface RuntimeBootstrapDriver {
   ensureSystemStarted(signal?: AbortSignal): Promise<void>;
   hasImage(imageRef?: string): Promise<boolean>;
   loadImageArchive(tarPath: string, signal?: AbortSignal): Promise<void>;
+  isPaused?: () => boolean;
   ensureRunning(): Promise<{ vmRunning: boolean; waylandReady: boolean }>;
   /** Optional reset hook used after upgrading an existing local runtime image so the running container is recreated. */
   reset?(): Promise<{ vmRunning: boolean; waylandReady: boolean }>;
@@ -606,9 +608,13 @@ export class RuntimeBootstrapManager {
       options.directTarballSha256?.trim() ||
       process.env.HI0_RUNTIME_TARBALL_SHA256?.trim() ||
       undefined;
-    this.fetchFn = options.fetchFn ?? fetch;
+    this.fetchFn = options.fetchFn ?? proxyFetch;
     const configuredAllowedOrigins = new Set<string>();
-    for (const candidate of [this.directTarballUrl, this.defaultManifestUrl]) {
+    for (const candidate of [
+      this.directTarballUrl,
+      this.defaultManifestUrl,
+      process.env.HI0_UPDATE_MIRROR_URL?.trim(),
+    ]) {
       if (!candidate) continue;
       try {
         const parsed = new URL(candidate);
@@ -972,8 +978,29 @@ export class RuntimeBootstrapManager {
     return this.getSnapshot();
   }
 
-  reconcileVmStatus(vmStatus: { vmRunning: boolean; waylandReady: boolean }): void {
+  reconcileVmStatus(vmStatus: {
+    vmRunning: boolean;
+    waylandReady: boolean;
+    lifecycleState?: string;
+  }): void {
     if (this.inflight || this.vmReconfiguring) return;
+    if (vmStatus.lifecycleState === 'paused') {
+      if (
+        this.state.phase === 'starting_vm' ||
+        (this.state.phase === 'error' && this.state.errorCode === 'VM_START_FAILED')
+      ) {
+        this.patch({
+          phase: 'ready',
+          ready: true,
+          imagePresent: true,
+          percent: 100,
+          error: null,
+          errorCode: null,
+          canRetry: false,
+        });
+      }
+      return;
+    }
     if (
       vmStatus.vmRunning &&
       vmStatus.waylandReady &&
@@ -1731,6 +1758,18 @@ export class RuntimeBootstrapManager {
     //    unless the driver already swaps instances atomically during loadImageArchive().
     this.patch({ phase: 'starting_vm', speedBps: 0, etaSec: null });
     try {
+      if (!opts.forceRetry && !upgradingExistingImage && this.driver.isPaused?.()) {
+        this.patch({
+          phase: 'ready',
+          ready: true,
+          imagePresent: true,
+          percent: 100,
+          error: null,
+          errorCode: null,
+          canRetry: false,
+        });
+        return this.getSnapshot();
+      }
       const vmStatus =
         upgradingExistingImage && this.driver.reset && !this.driver.swapsInstanceOnImport
           ? await this.driver.reset()

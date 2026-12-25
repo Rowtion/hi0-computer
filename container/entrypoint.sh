@@ -1005,6 +1005,9 @@ export UV_CACHE_DIR=/opt/hi0-apps/user/uv/cache
 export MISE_DATA_DIR=/opt/hi0-apps/user/mise
 export XDG_CONFIG_HOME=/home/guiuser/.config
 export XDG_RUNTIME_DIR=/run/hi0-gui
+export PIPEWIRE_RUNTIME_DIR=/run/hi0-gui
+export PULSE_RUNTIME_PATH=/run/hi0-gui/pulse
+export PULSE_SERVER=unix:/run/hi0-gui/pulse/native
 export XDG_SESSION_TYPE=wayland
 export XDG_CURRENT_DESKTOP=GNOME
 export XDG_SESSION_DESKTOP=gnome
@@ -1033,7 +1036,7 @@ if [ -z "$(ls -A /usr/lib/*/dri 2>/dev/null || true)" ]; then
   export GSK_RENDERER=cairo
 fi
 
-exec dbus-run-session -- env HI0_GUEST_LAUNCHER_PORT="${HI0_LAUNCHER_PORT:-48081}" HI0_LAUNCHER_URL="http://127.0.0.1:${HI0_LAUNCHER_PORT:-48081}" HI0_GPU="${HI0_GPU:-auto}" python3 /usr/local/lib/hi0/hi0_guest/session_supervisor.py --wayland-socket /run/hi0-gui/wayland-0 --display-port "${HI0_DISPLAY_PORT:-48080}" --unix-socket /run/hi0-launcher/backend.sock --allowed-peer-uid 1001
+exec dbus-run-session -- env HI0_GUEST_LAUNCHER_PORT="${HI0_LAUNCHER_PORT:-48081}" HI0_LAUNCHER_URL="http://127.0.0.1:${HI0_LAUNCHER_PORT:-48081}" HI0_AUDIO_PORT="${HI0_AUDIO_PORT:-48082}" HI0_GPU="${HI0_GPU:-auto}" python3 /usr/local/lib/hi0/hi0_guest/session_supervisor.py --wayland-socket /run/hi0-gui/wayland-0 --display-port "${HI0_DISPLAY_PORT:-48080}" --audio-port "${HI0_AUDIO_PORT:-48082}" --unix-socket /run/hi0-launcher/backend.sock --allowed-peer-uid 1001
 HI0_GUI_SESSION_EOF
 chmod 0755 /run/hi0-gui-session.sh
 

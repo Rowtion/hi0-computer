@@ -4,6 +4,7 @@ export interface OnboardingStatusProbe {
   ok?: boolean;
   spaceInitialized?: boolean;
   agentConfigured?: boolean;
+  onboardingCompleted?: boolean;
   vm?: { waylandReady?: boolean; vmRunning?: boolean };
   bootstrap?: {
     phase?: string;
@@ -58,7 +59,7 @@ export function resolveOnboardingFromServer(probe: OnboardingServerProbe): Onboa
   if (!spaceInitialized) {
     return 'open';
   }
-  if (status.agentConfigured === false) {
+  if (status.agentConfigured === false && !status.onboardingCompleted) {
     return 'open';
   }
   const vmReady = Boolean(status.vm?.waylandReady || status.vm?.vmRunning);
