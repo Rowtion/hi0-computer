@@ -30,6 +30,7 @@ import {
   resolveLibfxGoogleModelId,
 } from './google-interactions-fetch.js';
 import { buildLibfxAgentOptionsAndSignature } from './libfx-provider-builder.js';
+import type { ManagedOAuthRefreshCoordinator } from './oauth.js';
 import { estimateUsageCostUsd } from './pricing.js';
 import type { ResilientFetchOptions } from './resilient-fetch.js';
 import { composeManagedAgentInstructions } from './prompts.js';
@@ -193,6 +194,8 @@ export interface ManagedFxDriverOptions {
     providerId: 'codex' | 'grok',
     credentials: ManagedOAuthCredentials,
   ) => void | Promise<void>;
+  /** Optional shared per-provider OAuth refresh coordinator. */
+  oauthCoordinator?: ManagedOAuthRefreshCoordinator;
   /** Host tools (6 sandbox kernel primitives + 5 Hi0 Whole-Computer primitives). `ask_user_questions` is added automatically. */
   tools?:
     | readonly FxAgentHostTool[]
@@ -438,6 +441,7 @@ export class ManagedFxDriver {
     { model: string; startedAt: number }
   >();
   private readonly listeners = new Set<(event: ManagedDriverEvent) => void>();
+  private readonly unsubscribeOAuth?: () => void;
   private localSeq = 0;
 
   constructor(options: ManagedFxDriverOptions) {
@@ -448,6 +452,11 @@ export class ManagedFxDriver {
     this.decisionRouter =
       options.decisionRouter ?? new GeminiDecisionRouter({ fetchImpl: options.fetchImpl });
     this.createAgentFn = options.createAgent ?? ((opts) => createFxAgent(opts));
+    this.unsubscribeOAuth = options.oauthCoordinator?.subscribe((providerId, creds) => {
+      if (this.latestConfig?.providerId === providerId) {
+        this.latestConfig = { ...this.latestConfig, oauth: creds };
+      }
+    });
   }
 
   getDecisionRouter(): GeminiDecisionRouter {
@@ -1128,6 +1137,7 @@ export class ManagedFxDriver {
       fetchImpl: this.options.fetchImpl,
       resilientFetch: this.options.resilientFetch,
       getLatestConfig: () => this.latestConfig,
+      oauthCoordinator: this.options.oauthCoordinator,
       onOAuthCredentialsRefreshed: async (providerId, refreshed) => {
         if (this.latestConfig?.providerId === providerId) {
           this.latestConfig = { ...this.latestConfig, oauth: refreshed };
@@ -1148,7 +1158,18 @@ export class ManagedFxDriver {
     tools: readonly FxAgentHostTool[],
     requestingSessionId?: string,
   ): Promise<FxAgent> {
-    this.latestConfig = config;
+    if (
+      this.options.oauthCoordinator &&
+      (config.providerId === 'codex' || config.providerId === 'grok')
+    ) {
+      const preferred = this.options.oauthCoordinator.getPreferredCredentials(
+        config.providerId,
+        config.oauth,
+      );
+      this.latestConfig = preferred ? { ...config, oauth: preferred } : config;
+    } else {
+      this.latestConfig = config;
+    }
 
     let releaseLock!: () => void;
     const prevLock = this.agentSwitchLock;
@@ -2164,6 +2185,7 @@ export class ManagedFxDriver {
   }
 
   async close(): Promise<void> {
+    this.unsubscribeOAuth?.();
     for (const sessionId of [...this.activeRuns.keys()]) {
       await this.cancelSession(sessionId);
     }

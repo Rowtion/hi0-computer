@@ -23,6 +23,7 @@ import {
   resolveLibfxGoogleModelId,
 } from './google-interactions-fetch.js';
 import { buildLibfxAgentOptionsAndSignature } from './libfx-provider-builder.js';
+import type { ManagedOAuthRefreshCoordinator } from './oauth.js';
 import type { ResilientFetchOptions } from './resilient-fetch.js';
 import { inferModelCapabilities } from './model-catalog.js';
 import {
@@ -222,6 +223,8 @@ export interface ManagedDuplexSidecarOptions {
     providerId: 'codex' | 'grok',
     credentials: ManagedOAuthCredentials,
   ) => void | Promise<void>;
+  /** Optional shared per-provider OAuth refresh coordinator. */
+  oauthCoordinator?: ManagedOAuthRefreshCoordinator;
   /** Emits monotonic SSE events (`sidecar.started`, `sidecar.delta`, `sidecar.completed`, `sidecar.failed`). */
   emitEvent?: (
     sessionId: string,
@@ -522,6 +525,7 @@ export class ManagedDuplexSidecar {
   private agentLock: Promise<void> = Promise.resolve();
   private closed = false;
   private audioTransport: ManagedDuplexAudioTransport | null;
+  private readonly unsubscribeOAuth?: () => void;
 
   constructor(options: ManagedDuplexSidecarOptions) {
     this.options = options;
@@ -551,6 +555,11 @@ export class ManagedDuplexSidecar {
         : DEFAULT_IDLE_RECLAIM_MS;
     this.nowFn = options.now ?? (() => Date.now());
     this.audioTransport = options.audioTransport ?? null;
+    this.unsubscribeOAuth = options.oauthCoordinator?.subscribe((providerId, creds) => {
+      if (this.latestConfig?.providerId === providerId) {
+        this.latestConfig = { ...this.latestConfig, oauth: creds };
+      }
+    });
   }
 
   get activeQueryCount(): number {
@@ -591,6 +600,7 @@ export class ManagedDuplexSidecar {
       fetchImpl: this.options.fetchImpl,
       resilientFetch: this.options.resilientFetch,
       getLatestConfig: () => this.latestConfig,
+      oauthCoordinator: this.options.oauthCoordinator,
       onOAuthCredentialsRefreshed: async (providerId, refreshed) => {
         if (this.latestConfig?.providerId === providerId) {
           this.latestConfig = { ...this.latestConfig, oauth: refreshed };
@@ -800,7 +810,18 @@ export class ManagedDuplexSidecar {
       if (this.closed) {
         throw new Error('ManagedDuplexSidecar is closed.');
       }
-      this.latestConfig = config;
+      if (
+        this.options.oauthCoordinator &&
+        (config.providerId === 'codex' || config.providerId === 'grok')
+      ) {
+        const preferred = this.options.oauthCoordinator.getPreferredCredentials(
+          config.providerId,
+          config.oauth,
+        );
+        this.latestConfig = preferred ? { ...config, oauth: preferred } : config;
+      } else {
+        this.latestConfig = config;
+      }
       this.clearIdleReclaimTimer();
 
       const { signature, agentOptions } = this.buildSidecarAgentOptions(config, memory());
@@ -1401,6 +1422,7 @@ export class ManagedDuplexSidecar {
   async close(): Promise<void> {
     this.closed = true;
     this.clearIdleReclaimTimer();
+    this.unsubscribeOAuth?.();
     disposeSmokeTestWorkerPool();
     for (const ctrl of this.activeQueries.values()) {
       ctrl.abort();
