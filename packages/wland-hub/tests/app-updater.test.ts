@@ -451,16 +451,13 @@ test('POST /api/system/update-download fails closed with HTTP 400 when an update
       return {
         phase: 'downloading',
         targetVersion: opts.version,
-        downloadUrl: opts.downloadUrl,
         downloadedBytes: 0,
         totalBytes: opts.sizeBytes ?? 0,
         percent: 0,
         speedBps: 0,
-        etaSec: null,
         stagedAppPath: null,
         error: null,
-        canSelfUpdate: true,
-        unsupportedReason: null,
+        updatedAt: Date.now(),
       };
     };
 
