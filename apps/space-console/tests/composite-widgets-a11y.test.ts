@@ -435,7 +435,7 @@ class CompositeCdpClient {
       windowsVirtualKeyCode: info.keyCode,
       nativeVirtualKeyCode: info.keyCode,
     });
-    await new Promise((r) => setTimeout(r, 20));
+    await new Promise((r) => setTimeout(r, 60));
     await this.send('Input.dispatchKeyEvent', {
       type: 'keyUp',
       key,

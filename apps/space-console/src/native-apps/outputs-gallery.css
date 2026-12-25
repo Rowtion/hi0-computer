@@ -105,11 +105,15 @@
   color: var(--hi0-ink, #1c1f26);
   font-family: inherit;
   font-size: 12px;
-  outline: none;
 }
 
 .hi0-og-search__input:focus {
   border-color: var(--hi0-accent, #1868c4);
+}
+
+.hi0-og-search__input:focus-visible {
+  outline: var(--hi0-focus-ring-width, 2px) solid var(--hi0-focus-ring, var(--hi0-accent));
+  outline-offset: var(--hi0-focus-ring-offset, 2px);
 }
 
 .hi0-og-search__clear {

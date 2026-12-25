@@ -4,12 +4,10 @@ import {
   ChevronDown,
   Copy,
   ExternalLink,
-  Eye,
-  EyeOff,
   LogOut,
   PlugZap,
 } from 'lucide-react';
-import { Alert, Badge, Button, Input, RadioGroup, SegmentedControl } from '../ui';
+import { Alert, Badge, Button, IconButton, Input, PasswordField, RadioGroup, SegmentedControl } from '../ui';
 import { useI18n, type MessageKey } from '../i18n';
 import { useCopyFeedback } from '../lib/clipboard';
 import { hubFetch } from '../lib/hub-auth';
@@ -204,7 +202,6 @@ export function OnboardingByokBrainForm({
   const [baseUrlDraft, setBaseUrlDraft] = useState('');
   const [showCustomBaseUrl, setShowCustomBaseUrl] = useState(false);
   const [apiKeyDraft, setApiKeyDraft] = useState('');
-  const [showApiKey, setShowApiKey] = useState(false);
 
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -297,7 +294,6 @@ export function OnboardingByokBrainForm({
         ),
       );
       setApiKeyDraft('');
-      setShowApiKey(false);
       autoFetchedDraftSigRef.current = '';
       setSaveError(null);
       setOauthFlow(null);
@@ -787,14 +783,15 @@ export function OnboardingByokBrainForm({
               </Button>
 
               {savedOauthConnected ? (
-                <Button
+                <IconButton
                   size="sm"
                   variant="ghost"
                   disabled={oauthBusy}
+                  aria-label={t('settings.agent.oauthDisconnectAria')}
                   onClick={() => void handleDisconnectOAuth()}
                 >
                   <LogOut size={13} aria-hidden="true" />
-                </Button>
+                </IconButton>
               ) : null}
             </div>
           </div>
@@ -866,56 +863,38 @@ export function OnboardingByokBrainForm({
         <div className="hi0-os-ob__field-stack">
           {currentPreset.authKind !== 'optional_key' ? (
             <div className="hi0-os-ob__field-group">
-              <div className="hi0-os-ob__field-head">
-                <span className="hi0-agset__field-label">{t('settings.agent.apiKeyLabel')}</span>
-                {keyPortalUrl ? (
-                  <button
-                    type="button"
-                    className="hi0-os-ob__key-link"
-                    onClick={() => void openUpdateExternalUrl(keyPortalUrl)}
-                  >
-                    <span>{t('onboarding.os.voiceGetKey')}</span>
-                    <ExternalLink size={11.5} strokeWidth={2} aria-hidden="true" />
-                  </button>
-                ) : null}
-              </div>
-              <div className="hi0-os-ob__key-row">
-                <input
-                  type={showApiKey ? 'text' : 'password'}
-                  className="hi0-os-ob__key-input"
-                  value={apiKeyDraft}
-                  disabled={saving}
-                  autoComplete="off"
-                  spellCheck={false}
-                  aria-label={t('settings.agent.apiKeyLabel')}
-                  placeholder={
-                    savedHasApiKey
-                      ? t('settings.agent.apiKeySavedPlaceholder', { masked: savedMaskedKey })
-                      : t('settings.agent.apiKeyPlaceholder')
-                  }
-                  onChange={(ev) => {
-                    setApiKeyDraft(ev.target.value);
-                    if (saveError) setSaveError(null);
-                  }}
-                />
-                <button
-                  type="button"
-                  className="hi0-os-ob__key-eye"
-                  aria-label={
-                    showApiKey
-                      ? t('onboarding.os.voiceHideKeyAria')
-                      : t('onboarding.os.voiceShowKeyAria')
-                  }
-                  aria-pressed={showApiKey}
-                  onClick={() => setShowApiKey((v) => !v)}
-                >
-                  {showApiKey ? (
-                    <EyeOff size={15} strokeWidth={1.9} aria-hidden="true" />
-                  ) : (
-                    <Eye size={15} strokeWidth={1.9} aria-hidden="true" />
-                  )}
-                </button>
-              </div>
+              <PasswordField
+                key={selectedProviderId}
+                label={t('settings.agent.apiKeyLabel')}
+                labelAccessory={
+                  keyPortalUrl ? (
+                    <button
+                      type="button"
+                      className="hi0-os-ob__key-link"
+                      onClick={() => void openUpdateExternalUrl(keyPortalUrl)}
+                    >
+                      <span>{t('onboarding.os.voiceGetKey')}</span>
+                      <ExternalLink size={11.5} strokeWidth={2} aria-hidden="true" />
+                    </button>
+                  ) : undefined
+                }
+                className="hi0-os-ob__key-input"
+                value={apiKeyDraft}
+                disabled={saving}
+                autoComplete="off"
+                placeholder={
+                  savedHasApiKey
+                    ? t('settings.agent.apiKeySavedPlaceholder', { masked: savedMaskedKey })
+                    : t('settings.agent.apiKeyPlaceholder')
+                }
+                revealAriaLabel={t('onboarding.os.voiceShowKeyAria')}
+                concealAriaLabel={t('onboarding.os.voiceHideKeyAria')}
+                error={saveError ?? undefined}
+                onChange={(ev) => {
+                  setApiKeyDraft(ev.target.value);
+                  if (saveError) setSaveError(null);
+                }}
+              />
             </div>
           ) : null}
 
@@ -946,7 +925,9 @@ export function OnboardingByokBrainForm({
         </div>
       )}
 
-      {saveError ? <Alert tone="danger" title={saveError} /> : null}
+      {saveError && (currentPreset.authKind === 'oauth' && !isRelay || currentPreset.authKind === 'optional_key') ? (
+        <Alert tone="danger" title={saveError} />
+      ) : null}
 
       {/* 4. Primary Verify & Continue Action */}
       <button

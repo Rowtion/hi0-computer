@@ -228,13 +228,25 @@ export function LiveSubtitleOverlay({
     backdropOccluded,
   });
 
+  const topOccludedCompact =
+    backdropOccluded &&
+    style.placement === 'top' &&
+    !topBannerVisible &&
+    orbAnchor !== 'top-center';
+
+  const effectiveFontSizePx = topOccludedCompact
+    ? Math.min(style.fontSizePx, 20)
+    : style.fontSizePx;
+
   const topOffsetPx =
     style.placement === 'top'
       ? orbAnchor === 'top-center'
         ? 132
         : topBannerVisible
           ? 70
-          : 54
+          : topOccludedCompact
+            ? 16
+            : 54
       : undefined;
 
   const bottomOffsetPx =
@@ -257,6 +269,7 @@ export function LiveSubtitleOverlay({
       <div
         className="hi0-live-subtitles"
         data-placement={style.placement}
+        data-occluded={topOccludedCompact ? 'true' : undefined}
         data-scrim={palette.scrimTone}
         data-custom-color={style.color !== 'auto' ? 'true' : undefined}
         role="region"
@@ -271,14 +284,14 @@ export function LiveSubtitleOverlay({
           ref={viewportRef}
           className="hi0-live-subtitles__viewport"
           data-scrolled={scrolledTopMask ? 'true' : undefined}
-          style={{ fontSize: `${style.fontSizePx}px` }}
+          style={{ fontSize: `${effectiveFontSizePx}px` }}
         >
           <p
             className="hi0-live-subtitles__line hi0-live-subtitles__line--primary"
             data-speaker={aiTrack.speaker}
             data-final={aiTrack.final ? 'true' : undefined}
             style={{
-              fontSize: `${style.fontSizePx}px`,
+              fontSize: `${effectiveFontSizePx}px`,
               color: palette.primaryColor,
               textShadow: palette.textShadow,
             }}

@@ -1123,6 +1123,7 @@ export function SpatialDeliverableCard({
                       hidePinAction
                       hideDocumentHeader
                       hideVoicePromptButtons
+                      titleOverride={resolvedTitle}
                       onAction={{
                         onHoverUrl: handleHoverUrl,
                         onOpenUrl: handleOpenUrl,
