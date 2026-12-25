@@ -67,6 +67,12 @@ ArchitecturesInstallIn64BitMode=x64compatible
 ArchitecturesAllowed=x64
 ArchitecturesInstallIn64BitMode=x64
 #endif
+#ifdef MySignTool
+  #if MySignTool != ""
+SignTool={#MySignTool}
+SignedUninstaller=yes
+  #endif
+#endif
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -493,9 +499,14 @@ procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssInstall then
   begin
-    if WizardSilent and CheckForMutexes(Hi0SingleInstanceMutex) then
-      StopRunningHi0Processes;
     WaitForHi0MutexRelease(5000);
+    if CheckForMutexes(Hi0SingleInstanceMutex) then
+    begin
+      Log('Hi0 single-instance mutex is still held after waiting for graceful shutdown; forcing process teardown.');
+      StopRunningHi0Processes;
+      if not WaitForHi0MutexRelease(5000) then
+        Log('Warning: Hi0 single-instance mutex is still held after forced teardown; continuing installation.');
+    end;
     StopBundledRuntimeNodeProcesses;
   end;
 end;
@@ -514,9 +525,14 @@ procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usUninstall then
   begin
-    if UninstallSilent and CheckForMutexes(Hi0SingleInstanceMutex) then
+    StopRunningHi0Processes;
+    if not WaitForHi0MutexRelease(5000) then
+    begin
+      Log('Hi0 single-instance mutex was still held after initial stop during uninstall; retrying process teardown.');
       StopRunningHi0Processes;
-    WaitForHi0MutexRelease(5000);
+      if not WaitForHi0MutexRelease(5000) then
+        Log('Warning: Hi0 single-instance mutex is still held after retry; continuing uninstall cleanup.');
+    end;
     StopBundledRuntimeNodeProcesses;
     RunUnifiedUninstallCleanup;
   end;

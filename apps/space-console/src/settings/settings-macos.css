@@ -949,7 +949,6 @@
   color: var(--hi0-ink);
   font-family: var(--font-ui);
   font-size: 13px;
-  outline: none;
 }
 
 .hi0-macset__inline-input:focus {
@@ -1091,8 +1090,8 @@
 }
 
 .hi0-macset__wp-card:focus-visible .hi0-macset__wp-thumb {
-  outline: 2px solid var(--hi0-accent);
-  outline-offset: 2px;
+  outline: var(--hi0-focus-ring-width, 2px) solid var(--hi0-focus-ring, var(--hi0-accent));
+  outline-offset: var(--hi0-focus-ring-offset, 2px);
 }
 
 .hi0-macset__wp-card[data-selected='true'] .hi0-macset__wp-thumb {
@@ -1189,7 +1188,6 @@
   border-color: var(--hi0-accent);
   color: var(--hi0-ink-strong);
   background: var(--hi0-accent-soft);
-  outline: none;
 }
 
 .hi0-macset__wp-more-tile:disabled {
@@ -1248,7 +1246,6 @@
   color: var(--hi0-ink-strong);
   text-decoration: underline;
   text-underline-offset: 2px;
-  outline: none;
 }
 
 .hi0-macset__notice {
@@ -2235,7 +2232,6 @@
   border-radius: 14px;
   background: transparent;
   cursor: pointer;
-  outline: none;
   text-align: center;
   transition: background-color 130ms ease, opacity 140ms ease;
 }

@@ -32,12 +32,10 @@ if [[ "$ENGINE" == "auto" ]]; then
   fi
 fi
 
-for req_cmd in python3; do
-  if ! command -v "$req_cmd" >/dev/null 2>&1; then
-    echo "Error: required command '$req_cmd' not found in PATH." >&2
-    exit 1
-  fi
-done
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "Error: required command 'python3' not found in PATH." >&2
+  exit 1
+fi
 
 if [[ "$FORMAT" == "oci" || "$FORMAT" == "both" ]]; then
   if [[ "$OCI_COMPRESSION" == "gzip" ]] && ! command -v gzip >/dev/null 2>&1; then
@@ -68,6 +66,26 @@ SAFE_STEM="$(printf '%s' "$IMAGE_REF" | tr ':/' '--')"
 MANIFEST_PATH="$OUT_DIR/manifest.json"
 mkdir -p "$OUT_DIR"
 
+CLEANUP_TMP_TAR=""
+CLEANUP_RAW_TMP_TAR=""
+CLEANUP_CONTAINER_ID=""
+
+cleanup_exports() {
+  if [[ -n "$CLEANUP_CONTAINER_ID" ]]; then
+    docker rm -f "$CLEANUP_CONTAINER_ID" >/dev/null 2>&1 || true
+    CLEANUP_CONTAINER_ID=""
+  fi
+  if [[ -n "$CLEANUP_TMP_TAR" ]]; then
+    rm -f "$CLEANUP_TMP_TAR"
+    CLEANUP_TMP_TAR=""
+  fi
+  if [[ -n "$CLEANUP_RAW_TMP_TAR" ]]; then
+    rm -f "$CLEANUP_RAW_TMP_TAR"
+    CLEANUP_RAW_TMP_TAR=""
+  fi
+}
+trap cleanup_exports EXIT
+
 export_oci() {
   local ext="tar.gz"
   if [[ "$OCI_COMPRESSION" == "zstd" ]]; then
@@ -82,7 +100,8 @@ export_oci() {
   local tmp_tar="$OUT_DIR/.${tar_name}.tmp.$$"
   local raw_tmp_tar="$OUT_DIR/.${SAFE_STEM}-${ARCH}.raw.tmp.$$"
 
-  trap 'rm -f "$tmp_tar" "$raw_tmp_tar"' EXIT
+  CLEANUP_TMP_TAR="$tmp_tar"
+  CLEANUP_RAW_TMP_TAR="$raw_tmp_tar"
 
   echo "==> Exporting OCI archive ($ENGINE, compression=$OCI_COMPRESSION): $IMAGE_REF (linux/$ARCH)"
   if [[ "$ENGINE" == "apple-container" ]]; then
@@ -96,6 +115,7 @@ export_oci() {
         zstd -T0 -6 -c "$raw_tmp_tar" > "$tmp_tar"
       fi
       rm -f "$raw_tmp_tar"
+      CLEANUP_RAW_TMP_TAR=""
     fi
   else
     if [[ "$OCI_COMPRESSION" == "gzip" ]]; then
@@ -113,7 +133,8 @@ export_oci() {
   created_at="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
   printf '%s  %s\n' "$sha256" "$tar_name" > "$sha_path"
   mv -f "$tmp_tar" "$tar_path"
-  trap - EXIT
+  CLEANUP_TMP_TAR=""
+  CLEANUP_RAW_TMP_TAR=""
 
   update_manifest "linux/${ARCH}:oci" "$ARCH" "oci" "$OCI_COMPRESSION" "${BASE_URL%/}/${tar_name}" "$size_bytes" "$sha256" "$created_at"
   echo "  OCI Archive : $tar_path ($(awk "BEGIN { printf \"%.1f MB\", $size_bytes / 1048576 }"))"
@@ -131,13 +152,15 @@ export_wsl_rootfs() {
   local tmp_tar="$OUT_DIR/.${tar_name}.tmp.$$"
   local cid=""
 
+  CLEANUP_TMP_TAR="$tmp_tar"
+
   echo "==> Exporting flat WSL2 rootfs archive (docker export): $IMAGE_REF (linux/$ARCH)"
   cid="$(docker create --platform "linux/$ARCH" "$IMAGE_REF" /bin/true)"
-  trap 'if [[ -n "${cid:-}" ]]; then docker rm -f "$cid" >/dev/null 2>&1 || true; fi; rm -f "$tmp_tar"' EXIT
+  CLEANUP_CONTAINER_ID="$cid"
   docker export "$cid" | gzip -6 > "$tmp_tar"
   docker rm -f "$cid" >/dev/null 2>&1 || true
+  CLEANUP_CONTAINER_ID=""
   cid=""
-  trap - EXIT
 
   local size_bytes sha256 created_at
   size_bytes="$(file_size_bytes "$tmp_tar")"
@@ -145,6 +168,7 @@ export_wsl_rootfs() {
   created_at="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
   printf '%s  %s\n' "$sha256" "$tar_name" > "$sha_path"
   mv -f "$tmp_tar" "$tar_path"
+  CLEANUP_TMP_TAR=""
 
   update_manifest "linux/${ARCH}:wsl-rootfs" "$ARCH" "wsl-rootfs" "gzip" "${BASE_URL%/}/${tar_name}" "$size_bytes" "$sha256" "$created_at"
   echo "  WSL2 Rootfs : $tar_path ($(awk "BEGIN { printf \"%.1f MB\", $size_bytes / 1048576 }"))"
