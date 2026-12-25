@@ -1424,6 +1424,49 @@ exit 1
   }
 });
 
+test('.github/workflows/build-windows.yml aligns runtime-amd64 jobs with gzip OCI archive filenames', () => {
+  const workflowPath = resolve(import.meta.dirname, '../../../.github/workflows/build-windows.yml');
+  const workflow = readFileSync(workflowPath, 'utf8').replace(/\r\n/g, '\n');
+
+  const extractJobSection = (jobName: string): string => {
+    const startMatch = new RegExp(`^  ${jobName}:\\n`, 'm').exec(workflow);
+    assert.ok(startMatch, `expected job '${jobName}' in build-windows.yml`);
+    const afterStart = workflow.slice(startMatch.index + startMatch[0].length);
+    const nextJobMatch = /^  [a-zA-Z0-9_-]+:\n/m.exec(afterStart);
+    return nextJobMatch ? afterStart.slice(0, nextJobMatch.index) : afterStart;
+  };
+
+  const buildJob = extractJobSection('build-runtime-amd64');
+  const publishJob = extractJobSection('publish-runtime-amd64');
+
+  // Pin gzip OCI compression explicitly in the export step
+  assert.match(buildJob, /^\s+HI0_OCI_COMPRESSION:\s*gzip$/m);
+
+  // build-runtime-amd64 verifies and uploads .tar.gz and .tar.gz.sha256
+  assert.match(buildJob, /sha256sum -c hi0-runtime-v1-amd64\.tar\.gz\.sha256\b/);
+  assert.match(buildJob, /"linux\/amd64:oci",\s*"hi0-runtime-v1-amd64\.tar\.gz"/);
+  assert.match(buildJob, /dist\/release\/runtime\/v1\/hi0-runtime-v1-amd64\.tar\.gz\n/);
+  assert.match(buildJob, /dist\/release\/runtime\/v1\/hi0-runtime-v1-amd64\.tar\.gz\.sha256\n/);
+
+  // publish-runtime-amd64 verifies, attests, and publishes .tar.gz and .tar.gz.sha256
+  assert.match(publishJob, /"linux\/amd64:oci":\s*"hi0-runtime-v1-amd64\.tar\.gz"/);
+  assert.match(publishJob, /release-assets\/hi0-runtime-v1-amd64\.tar\.gz\n/);
+  assert.match(publishJob, /release-assets\/hi0-runtime-v1-amd64\.tar\.gz \\/);
+  assert.match(publishJob, /release-assets\/hi0-runtime-v1-amd64\.tar\.gz\.sha256 \\/);
+
+  // Neither job may reference uncompressed hi0-runtime-v1-amd64.tar or .tar.sha256
+  assert.doesNotMatch(
+    buildJob,
+    /hi0-runtime-v1-amd64\.tar(?!\.gz)/,
+    'build-runtime-amd64 must not reference uncompressed hi0-runtime-v1-amd64.tar',
+  );
+  assert.doesNotMatch(
+    publishJob,
+    /hi0-runtime-v1-amd64\.tar(?!\.gz)/,
+    'publish-runtime-amd64 must not reference uncompressed hi0-runtime-v1-amd64.tar',
+  );
+});
+
 test('RuntimeBootstrapManager cold boot with existing local image reaches ready immediately without waiting for stalled remote manifest', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-stalled-manifest-'));
   let ensureRunningCalledAt = 0;

@@ -30,10 +30,10 @@ jobs:
       - name: Setup pnpm
         uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
 
-      - name: Setup Node.js 22
+      - name: Setup Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: 22
+          node-version-file: .node-version
           cache: pnpm
 
       - name: Install dependencies
@@ -103,4 +103,4 @@ jobs:
       - name: Run container launcher tests
         env:
           PYTHONDONTWRITEBYTECODE: '1'
-        run: PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s container/tests -v
+        run: PYTHONDONTWRITEBYTECODE=1 uv run --no-project --python 3.13 python -B -m unittest discover -s container/tests -v
