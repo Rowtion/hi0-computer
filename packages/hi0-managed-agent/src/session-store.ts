@@ -3377,7 +3377,7 @@ export class ManagedSessionStore {
   // Persistent Priority Queue & Recurring Cron Schedules
   // -------------------------------------------------------------------------
 
-  enqueueTask(input: {
+  private insertQueuedTaskRow(input: {
     id?: string;
     sessionId?: string | null;
     scheduleId?: string | null;
@@ -3387,7 +3387,7 @@ export class ManagedSessionStore {
     scheduledFor?: number | null;
     queuedAt?: number;
     status?: 'queued' | 'paused';
-  }): ManagedQueuedTask {
+  }): { task: ManagedQueuedTask; now: number } {
     const prompt = this.scrubString(input.prompt).trim();
     if (!prompt) {
       const err = new Error('Task prompt must not be empty.') as Error & { statusCode?: number };
@@ -3425,7 +3425,21 @@ export class ManagedSessionStore {
       )
       .run(id, sessionId, scheduleId, title, prompt, priority, status, queuedAt, scheduledFor, now, now);
 
-    const task = this.getQueuedTask(id)!;
+    return { task: this.getQueuedTask(id)!, now };
+  }
+
+  enqueueTask(input: {
+    id?: string;
+    sessionId?: string | null;
+    scheduleId?: string | null;
+    title?: string;
+    prompt: string;
+    priority?: ManagedTaskPriority;
+    scheduledFor?: number | null;
+    queuedAt?: number;
+    status?: 'queued' | 'paused';
+  }): ManagedQueuedTask {
+    const { task, now } = this.insertQueuedTaskRow(input);
     this.appendEvent({
       type: 'queue.updated',
       sessionId: task.sessionId ?? '__queue__',
@@ -3922,8 +3936,8 @@ export class ManagedSessionStore {
     return updated;
   }
 
-  markScheduleDispatched(
-    scheduleId: string,
+  private applyScheduleDispatchedRow(
+    existing: ManagedTaskSchedule,
     info: {
       dispatchedAt: number;
       nextRunAt: number | null;
@@ -3932,9 +3946,7 @@ export class ManagedSessionStore {
       sessionId?: string | null;
       incrementRunCount?: boolean;
     },
-  ): ManagedTaskSchedule | null {
-    const existing = this.getSchedule(scheduleId);
-    if (!existing) return null;
+  ): ManagedTaskSchedule {
     const now = info.dispatchedAt;
     const nextRunCount =
       info.incrementRunCount === false ? existing.runCount : existing.runCount + 1;
@@ -3958,17 +3970,103 @@ export class ManagedSessionStore {
         info.sessionId ?? null,
         nextRunCount,
         now,
-        scheduleId,
+        existing.id,
       );
 
-    const updated = this.getSchedule(scheduleId)!;
+    return this.getSchedule(existing.id)!;
+  }
+
+  markScheduleDispatched(
+    scheduleId: string,
+    info: {
+      dispatchedAt: number;
+      nextRunAt: number | null;
+      status: ManagedTaskScheduleStatus;
+      queuedTaskId?: string | null;
+      sessionId?: string | null;
+      incrementRunCount?: boolean;
+    },
+  ): ManagedTaskSchedule | null {
+    const existing = this.getSchedule(scheduleId);
+    if (!existing) return null;
+    const updated = this.applyScheduleDispatchedRow(existing, info);
     this.appendEvent({
       type: 'schedule.updated',
       sessionId: updated.sessionId ?? '__schedule__',
       schedule: updated,
-      timestamp: now,
+      timestamp: info.dispatchedAt,
     });
     return updated;
+  }
+
+  /**
+   * Atomically inserts a queued task for `scheduleId` and updates the schedule's
+   * dispatch metadata within a single SQLite savepoint. Rolls back both writes
+   * and suppresses pub-sub event emission if any step fails.
+   */
+  promoteSchedule(
+    scheduleId: string,
+    input: {
+      task: {
+        id?: string;
+        sessionId?: string | null;
+        title?: string;
+        prompt: string;
+        priority?: ManagedTaskPriority;
+        scheduledFor?: number | null;
+        queuedAt?: number;
+        status?: 'queued' | 'paused';
+      };
+      dispatch: {
+        dispatchedAt: number;
+        nextRunAt: number | null;
+        status: ManagedTaskScheduleStatus;
+        sessionId?: string | null;
+        incrementRunCount?: boolean;
+      };
+    },
+  ): { task: ManagedQueuedTask; schedule: ManagedTaskSchedule } | null {
+    const committed = this.runInSavepoint(() => {
+      const existing = this.getSchedule(scheduleId);
+      if (!existing) return null;
+
+      const { task, now } = this.insertQueuedTaskRow({
+        ...input.task,
+        scheduleId,
+      });
+      const schedule = this.applyScheduleDispatchedRow(existing, {
+        ...input.dispatch,
+        queuedTaskId: task.id,
+        sessionId: input.dispatch.sessionId ?? task.sessionId,
+      });
+
+      const queueEventSessionId = task.sessionId ?? '__queue__';
+      const scheduleEventSessionId = schedule.sessionId ?? '__schedule__';
+      this.flushPendingDeltas(queueEventSessionId);
+      if (scheduleEventSessionId !== queueEventSessionId) {
+        this.flushPendingDeltas(scheduleEventSessionId);
+      }
+
+      const queueEvent = this.persistEventRow({
+        type: 'queue.updated',
+        sessionId: queueEventSessionId,
+        task,
+        timestamp: now,
+      });
+      const scheduleEvent = this.persistEventRow({
+        type: 'schedule.updated',
+        sessionId: scheduleEventSessionId,
+        schedule,
+        timestamp: input.dispatch.dispatchedAt,
+      });
+
+      return { task, schedule, queueEvent, scheduleEvent };
+    });
+
+    if (!committed) return null;
+    this.emitPersistedEvent(committed.queueEvent);
+    this.emitPersistedEvent(committed.scheduleEvent);
+    return { task: committed.task, schedule: committed.schedule };
   }
 
   deleteSchedule(scheduleId: string): boolean {
