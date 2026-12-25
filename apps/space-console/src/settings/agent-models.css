@@ -12,6 +12,36 @@
   gap: 10px;
 }
 
+.hi0-agset-compact__model-row {
+  display: inline-flex;
+  align-items: center;
+  margin-top: 2px;
+  min-width: 0;
+}
+
+.hi0-agset-compact__voice-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0 16px 12px;
+}
+
+.hi0-agset-compact__voice-editor-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.hi0-agset-compact__voice-input {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.hi0-agset-compact__remove-btn:hover {
+  color: var(--hi0-danger);
+}
+
 /* ── Hi0 Account & Voice Plan Dual-Mode Hero (Zero Hardcoded Hex, Matte Surface) ─ */
 
 .hi0-aghero {
@@ -804,7 +834,7 @@
   position: fixed;
   top: auto;
   right: auto;
-  z-index: 6500;
+  z-index: var(--z-overlay-popover-portal, 6100);
 }
 
 .hi0-mpick__popover[data-placement='top'] {

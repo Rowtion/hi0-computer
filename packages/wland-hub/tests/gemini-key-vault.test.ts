@@ -321,6 +321,80 @@ test('isAllowedViewerApiRoute denies GET, POST, and DELETE /api/gemini/key regar
   }
 });
 
+test('GeminiKeyVault leaves loaded unlatched on helper timeout or exit code 1 and recovers on subsequent read', () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-vault-transient-read-'));
+  const helperPath = join(root, 'flaky-helper.mjs');
+  const statePath = join(root, 'state.json');
+  const secret = 'AIzaSyRecoveredAfterTransientFailure9876';
+
+  writeFileSync(
+    statePath,
+    JSON.stringify({ mode: 'timeout', calls: 0, secret }),
+    'utf8',
+  );
+  writeFileSync(
+    helperPath,
+    `#!/usr/bin/env node
+import { readFileSync, writeFileSync } from 'node:fs';
+const statePath = ${JSON.stringify(statePath)};
+const state = JSON.parse(readFileSync(statePath, 'utf8'));
+state.calls += 1;
+writeFileSync(statePath, JSON.stringify(state));
+if (state.mode === 'timeout') {
+  setTimeout(() => process.exit(0), 5000);
+} else if (state.mode === 'exit1') {
+  process.exit(1);
+} else if (state.mode === 'ok') {
+  process.stdout.write(state.secret);
+  process.exit(0);
+} else {
+  process.exit(2);
+}
+`,
+    'utf8',
+  );
+  chmodSync(helperPath, 0o755);
+
+  try {
+    const vault = new GeminiKeyVault({
+      baseDataDir: join(root, 'data'),
+      nativeHelperPath: helperPath,
+      nativeBackend: 'windows-dpapi',
+      nativeHelperTimeoutMs: 500,
+    });
+
+    // 1. Timeout on first read returns null without latching loaded = true
+    assert.equal(vault.getKey(), null);
+
+    // 2. Exit code 1 on second read also returns null without latching loaded = true
+    writeFileSync(
+      statePath,
+      JSON.stringify({ mode: 'exit1', calls: 1, secret }),
+      'utf8',
+    );
+    assert.equal(vault.getKey(), null);
+
+    // 3. Once helper recovers, subsequent read succeeds and latches the saved key
+    writeFileSync(
+      statePath,
+      JSON.stringify({ mode: 'ok', calls: 2, secret }),
+      'utf8',
+    );
+    assert.equal(vault.getKey(), secret);
+    assert.equal(vault.getStorageBackend(), 'windows-dpapi');
+
+    // 4. Subsequent read uses latched cache without re-invoking helper
+    const callsAfterSuccess = (JSON.parse(readFileSync(statePath, 'utf8')) as { calls: number }).calls;
+    assert.equal(vault.getKey(), secret);
+    assert.equal(
+      (JSON.parse(readFileSync(statePath, 'utf8')) as { calls: number }).calls,
+      callsAfterSuccess,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('GeminiKeyVault retries after transient native helper read failures (exit code 1 and timeout) and caches definitive not-found (exit code 2)', () => {
   const root = mkdtempSync(join(tmpdir(), 'hi0-vault-retry-test-'));
   const helperPath = join(root, 'mock-retry-helper.mjs');
@@ -441,6 +515,290 @@ if (action === 'get') {
     assert.equal(vault4.getKey(), replacementKey);
     assert.equal(readGetCount(), 1, 'setKey() must not fail on prior read errors and must latch loaded');
   } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('GeminiKeyVault latches loaded = true on exit code 2 and reads fallback envelopePath if present', () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-vault-exit2-fallback-'));
+  const dataDir = join(root, 'data');
+  const helperPath = join(root, 'missing-helper.mjs');
+  const callsPath = join(root, 'calls.log');
+  const fallbackSecret = 'AIzaSyEncryptedEnvelopeFallbackSecret5555';
+
+  writeFileSync(
+    helperPath,
+    `#!/usr/bin/env node
+import { appendFileSync } from 'node:fs';
+appendFileSync(${JSON.stringify(callsPath)}, process.argv.slice(2).join(' ') + '\\n');
+process.exit(2);
+`,
+    'utf8',
+  );
+  chmodSync(helperPath, 0o755);
+
+  try {
+    // Seed an encrypted fallback envelope on disk (no native helper)
+    const seedVault = new GeminiKeyVault({ baseDataDir: dataDir });
+    seedVault.setKey(fallbackSecret, { verifiedAt: 1700000000000 });
+
+    // Vault with native helper returning exit code 2 falls back to envelopePath and latches loaded = true
+    const vaultWithFallback = new GeminiKeyVault({
+      baseDataDir: dataDir,
+      nativeHelperPath: helperPath,
+      nativeBackend: 'windows-dpapi',
+    });
+    assert.equal(vaultWithFallback.getKey(), fallbackSecret);
+    assert.equal(vaultWithFallback.getStorageBackend(), 'encrypted-vault');
+    assert.equal(vaultWithFallback.getStatus().storageBackend, 'encrypted-vault');
+
+    // Second read must NOT re-invoke native helper because exit code 2 latched loaded = true
+    assert.equal(vaultWithFallback.getKey(), fallbackSecret);
+    const callLines = readFileSync(callsPath, 'utf8').trim().split('\n').filter(Boolean);
+    assert.equal(callLines.length, 1, 'exit code 2 must latch loaded = true');
+
+    // When neither native nor envelope has a key, exit code 2 still latches loaded = true
+    const emptyDataDir = join(root, 'empty-data');
+    const emptyVault = new GeminiKeyVault({
+      baseDataDir: emptyDataDir,
+      nativeHelperPath: helperPath,
+      nativeBackend: 'windows-dpapi',
+    });
+    assert.equal(emptyVault.getKey(), null);
+    assert.equal(emptyVault.getKey(), null);
+    const allCallLines = readFileSync(callsPath, 'utf8').trim().split('\n').filter(Boolean);
+    assert.equal(allCallLines.length, 2, 'empty exit code 2 must also latch loaded = true');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('GeminiKeyVault fails closed on failing native set without downgrading to envelopePath, cleans up legacy envelope on native write, skips redundant writes, and clears both stores', () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-vault-set-hardening-'));
+  const dataDir = join(root, 'data');
+  const envelopePath = join(dataDir, 'vault', 'gemini-key.enc.json');
+  const masterKeyPath = join(dataDir, 'vault', 'gemini-key.master.key');
+  const helperPath = join(root, 'switchable-helper.mjs');
+  const statePath = join(root, 'state.json');
+  const legacySecret = 'AIzaSyLegacyEnvelopeSecret1111111111';
+  const recoveredSecret = 'AIzaSyRecoveredDpapiSecret2222222222';
+
+  writeFileSync(
+    statePath,
+    JSON.stringify({ failSet: true, failGet: false, setCalls: 0, deleteCalls: 0, stored: null }),
+    'utf8',
+  );
+  writeFileSync(
+    helperPath,
+    `#!/usr/bin/env node
+import { readFileSync, writeFileSync } from 'node:fs';
+const statePath = ${JSON.stringify(statePath)};
+const state = JSON.parse(readFileSync(statePath, 'utf8'));
+const action = process.argv[3];
+if (action === 'get') {
+  if (state.failGet) process.exit(1);
+  if (!state.stored) process.exit(2);
+  process.stdout.write(state.stored);
+  process.exit(0);
+}
+if (action === 'set') {
+  state.setCalls += 1;
+  if (state.failSet) {
+    writeFileSync(statePath, JSON.stringify(state));
+    process.exit(1);
+  }
+  state.stored = readFileSync(0, 'utf8').trim();
+  writeFileSync(statePath, JSON.stringify(state));
+  process.exit(0);
+}
+if (action === 'delete') {
+  state.deleteCalls += 1;
+  state.stored = null;
+  writeFileSync(statePath, JSON.stringify(state));
+  process.exit(0);
+}
+process.exit(1);
+`,
+    'utf8',
+  );
+  chmodSync(helperPath, 0o755);
+
+  try {
+    const vault = new GeminiKeyVault({
+      baseDataDir: dataDir,
+      nativeHelperPath: helperPath,
+      nativeBackend: 'windows-dpapi',
+    });
+
+    // 1. Failing native set fails closed with GeminiVaultError without creating envelopePath or masterKeyPath
+    assert.throws(
+      () => vault.setKey(recoveredSecret),
+      (err: unknown) =>
+        err instanceof Error &&
+        err.name === 'GeminiVaultError' &&
+        (err as { code?: string }).code === 'VAULT_WRITE_FAILED' &&
+        (err as { statusCode?: number }).statusCode === 500,
+    );
+    assert.throws(() => statSync(envelopePath), 'native set failure must never downgrade to envelopePath');
+    assert.throws(() => statSync(masterKeyPath), 'native set failure must never write plaintext master key');
+
+    // 2. Pre-existing CLI envelope (when DPAPI has no entry yet) is cleaned up once DPAPI write succeeds
+    const cliVault = new GeminiKeyVault({ baseDataDir: dataDir });
+    cliVault.setKey(legacySecret);
+    assert.equal(statSync(envelopePath).isFile(), true);
+
+    const migratingVault = new GeminiKeyVault({
+      baseDataDir: dataDir,
+      nativeHelperPath: helperPath,
+      nativeBackend: 'windows-dpapi',
+    });
+    assert.equal(migratingVault.getKey(), legacySecret);
+    assert.equal(migratingVault.getStorageBackend(), 'encrypted-vault');
+
+    const stateBeforeRecovery = JSON.parse(readFileSync(statePath, 'utf8')) as {
+      failSet: boolean;
+      failGet: boolean;
+      setCalls: number;
+      deleteCalls: number;
+      stored: string | null;
+    };
+    stateBeforeRecovery.failSet = false;
+    writeFileSync(statePath, JSON.stringify(stateBeforeRecovery), 'utf8');
+
+    const recoveredStatus = migratingVault.setKey(recoveredSecret);
+    assert.equal(recoveredStatus.configured, true);
+    assert.equal(recoveredStatus.storageBackend, 'windows-dpapi');
+    assert.throws(() => statSync(envelopePath), 'legacy envelopePath must be removed after DPAPI write succeeds');
+
+    // 3. Redundant setKey with the same secret skips native helper write
+    const setCallsBeforeDuplicate = (JSON.parse(readFileSync(statePath, 'utf8')) as { setCalls: number }).setCalls;
+    migratingVault.setKey(recoveredSecret);
+    const setCallsAfterDuplicate = (JSON.parse(readFileSync(statePath, 'utf8')) as { setCalls: number }).setCalls;
+    assert.equal(
+      setCallsAfterDuplicate,
+      setCallsBeforeDuplicate,
+      'redundant setKey with identical secret must skip native helper write',
+    );
+
+    // 4. clearKey removes both native and envelope copies
+    const cleared = migratingVault.clearKey();
+    assert.equal(cleared.configured, false);
+    assert.throws(() => statSync(envelopePath), 'clearKey must delete fallback envelopePath');
+    const stateAfterClear = JSON.parse(readFileSync(statePath, 'utf8')) as {
+      deleteCalls: number;
+      stored: string | null;
+    };
+    assert.equal(stateAfterClear.deleteCalls, 1, 'clearKey must also delete from native helper');
+    assert.equal(stateAfterClear.stored, null);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('POST /api/gemini/key performs only one native vault write and returns structured JSON error when native vault write fails', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-gemini-route-hardening-'));
+  const dataDir = join(root, 'data');
+  const workspaceDir = join(root, 'workspace');
+  const helperPath = join(root, 'counting-helper.mjs');
+  const statePath = join(root, 'helper-state.json');
+  const sampleKey = 'AIzaSyRouteSingleWriteKey1234567890';
+
+  writeFileSync(statePath, JSON.stringify({ failSet: false, setCalls: 0, stored: null }), 'utf8');
+  writeFileSync(
+    helperPath,
+    `#!/usr/bin/env node
+import { readFileSync, writeFileSync } from 'node:fs';
+const statePath = ${JSON.stringify(statePath)};
+const state = JSON.parse(readFileSync(statePath, 'utf8'));
+const action = process.argv[3];
+if (action === 'get') {
+  if (!state.stored) process.exit(2);
+  process.stdout.write(state.stored);
+  process.exit(0);
+}
+if (action === 'set') {
+  state.setCalls += 1;
+  if (state.failSet) {
+    writeFileSync(statePath, JSON.stringify(state));
+    process.exit(1);
+  }
+  state.stored = readFileSync(0, 'utf8').trim();
+  writeFileSync(statePath, JSON.stringify(state));
+  process.exit(0);
+}
+if (action === 'delete') {
+  state.stored = null;
+  writeFileSync(statePath, JSON.stringify(state));
+  process.exit(0);
+}
+process.exit(1);
+`,
+    'utf8',
+  );
+  chmodSync(helperPath, 0o755);
+
+  const prevHelper = process.env.HI0_SECRET_VAULT_HELPER;
+  const prevBackend = process.env.HI0_SECRET_VAULT_BACKEND;
+  process.env.HI0_SECRET_VAULT_HELPER = helperPath;
+  process.env.HI0_SECRET_VAULT_BACKEND = 'windows-dpapi';
+
+  const mockFetch = (async () =>
+    new Response(JSON.stringify({ models: [{ name: 'models/gemini-2.5-flash' }] }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    })) as typeof fetch;
+
+  const hub = await createHubServer({
+    port: 0,
+    baseDataDir: dataDir,
+    workspaceDir,
+    sessionToken: 'b'.repeat(48),
+    geminiFetchImpl: mockFetch,
+  });
+
+  const authHeaders = {
+    'x-hi0-session-token': 'b'.repeat(48),
+    'Content-Type': 'application/json',
+  };
+
+  try {
+    // 1. POST /api/gemini/key must perform exactly ONE native helper write (deduplicating updateProviderConfig)
+    const saveRes = await fetch(`${hub.url}/api/gemini/key`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ apiKey: sampleKey, validate: true, setActive: true }),
+    });
+    assert.equal(saveRes.status, 200);
+    const stateAfterPost = JSON.parse(readFileSync(statePath, 'utf8')) as { setCalls: number };
+    assert.equal(stateAfterPost.setCalls, 1, 'POST /api/gemini/key must trigger only one vault write');
+
+    // 2. When native helper fails on Windows DPAPI, POST /api/gemini/key fails closed with HTTP 500 JSON (no silent downgrade)
+    const brokenKey = 'AIzaSyAllBackendsFailKey9999999999';
+    writeFileSync(statePath, JSON.stringify({ failSet: true, setCalls: 1, stored: sampleKey }), 'utf8');
+
+    const failRes = await fetch(`${hub.url}/api/gemini/key`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ apiKey: brokenKey, validate: false, setActive: true }),
+    });
+    assert.equal(failRes.status, 500);
+    const failText = await failRes.text();
+    assert.equal(failText.includes(brokenKey), false, 'Error response must never leak raw API key');
+    const failJson = JSON.parse(failText) as Record<string, unknown>;
+    assert.equal(failJson.ok, false);
+    assert.equal(failJson.code, 'VAULT_WRITE_FAILED');
+    assert.equal(typeof failJson.error, 'string');
+    assert.ok((failJson.error as string).length > 10);
+    assert.throws(
+      () => statSync(join(dataDir, 'vault', 'gemini-key.enc.json')),
+      'failed native write must not create fallback envelope',
+    );
+  } finally {
+    await hub.close();
+    if (prevHelper === undefined) delete process.env.HI0_SECRET_VAULT_HELPER;
+    else process.env.HI0_SECRET_VAULT_HELPER = prevHelper;
+    if (prevBackend === undefined) delete process.env.HI0_SECRET_VAULT_BACKEND;
+    else process.env.HI0_SECRET_VAULT_BACKEND = prevBackend;
     rmSync(root, { recursive: true, force: true });
   }
 });
