@@ -31,6 +31,7 @@ import {
   type GuestExecSpec,
   type GuestPythonSpawnOptions,
   type GuestRootSpawnOptions,
+  type RuntimeSnapshotRestoreTransaction,
   type VmDriverOptions,
   type VmSnapshotArtifactType,
   type VmSnapshotInfo,
@@ -1361,8 +1362,17 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     await pipeline(createReadStream(archivePath), createWriteStream(targetVhdxPath), { signal });
   }
 
-  async loadImageArchive(archivePath: string, signal?: AbortSignal): Promise<void> {
-    if (this.localMode) return;
+  private async stageImportImageArchive(
+    archivePath: string,
+    signal?: AbortSignal,
+  ): Promise<{
+    previousDistro: string;
+    previousInstallDir: string;
+    stagedDistro: string;
+    stagedInstallDir: string;
+    existingDistros: string[];
+    listSucceeded: boolean;
+  }> {
     if (signal?.aborted) {
       throw createAbortError(signal.reason);
     }
@@ -1466,12 +1476,30 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     this._activeInstallDir = staged.installDir;
     this.invalidateProbeCache({ keepEngine: true });
 
+    return {
+      previousDistro,
+      previousInstallDir,
+      stagedDistro: staged.distroName,
+      stagedInstallDir: staged.installDir,
+      existingDistros,
+      listSucceeded,
+    };
+  }
+
+  private async retireOldDistrosAfterSwap(staged: {
+    previousDistro: string;
+    previousInstallDir: string;
+    stagedDistro: string;
+    stagedInstallDir: string;
+    existingDistros: string[];
+    listSucceeded: boolean;
+  }): Promise<void> {
     // Best-effort retire old managed distros and orphaned timestamped directories
     const toRetireMap = new Map<string, string>();
-    for (const d of existingDistros) {
+    for (const d of staged.existingDistros) {
       const lower = d.toLowerCase();
       if (
-        lower !== staged.distroName.toLowerCase() &&
+        lower !== staged.stagedDistro.toLowerCase() &&
         this.isManagedDistroName(d) &&
         !toRetireMap.has(lower)
       ) {
@@ -1479,19 +1507,25 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       }
     }
     if (
-      !listSucceeded &&
-      previousDistro.toLowerCase() !== staged.distroName.toLowerCase() &&
-      this.isManagedDistroName(previousDistro) &&
-      !toRetireMap.has(previousDistro.toLowerCase())
+      !staged.listSucceeded &&
+      staged.previousDistro.toLowerCase() !== staged.stagedDistro.toLowerCase() &&
+      this.isManagedDistroName(staged.previousDistro) &&
+      !toRetireMap.has(staged.previousDistro.toLowerCase())
     ) {
-      toRetireMap.set(previousDistro.toLowerCase(), previousDistro);
+      toRetireMap.set(staged.previousDistro.toLowerCase(), staged.previousDistro);
     }
 
     for (const distro of toRetireMap.values()) {
       await this.terminateAndUnregisterDistro(distro);
     }
 
-    this.cleanupOrphanedInstallDirs(staged.installDir, previousInstallDir);
+    this.cleanupOrphanedInstallDirs(staged.stagedInstallDir, staged.previousInstallDir);
+  }
+
+  async loadImageArchive(archivePath: string, signal?: AbortSignal): Promise<void> {
+    if (this.localMode) return;
+    const staged = await this.stageImportImageArchive(archivePath, signal);
+    await this.retireOldDistrosAfterSwap(staged);
   }
 
   async isVmRunning(): Promise<boolean> {
@@ -1703,7 +1737,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
   protected async restoreRuntimeSnapshotUnlocked(
     manifest: VmSnapshotInfo,
     snapshotDir: string,
-  ): Promise<void> {
+  ): Promise<RuntimeSnapshotRestoreTransaction> {
     const archivePath = join(snapshotDir, manifest.artifactRef);
     if (!existsSync(archivePath)) {
       throw new VmLifecycleError(
@@ -1712,9 +1746,61 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
         404,
       );
     }
-    // Stage import into a fresh WSL2 distro slot before atomically swapping the active distro pointer.
-    await this.loadImageArchive(archivePath);
-    await this.ensureGuestStartedUnlocked();
+    const wasRunning = await this.isVmRunning();
+    // Stage import into a fresh WSL2 distro slot without unregistering the previous distro until commit().
+    const staged = await this.stageImportImageArchive(archivePath);
+
+    let finalized = false;
+    const performRollback = async (): Promise<void> => {
+      if (finalized) return;
+      finalized = true;
+      try {
+        await this.stopAndRemoveGuestUnlocked();
+      } catch {
+        // Ignore
+      }
+      await this.cleanupFailedStagedImport(staged.stagedDistro, staged.stagedInstallDir);
+      this.writeActiveDistroPointer(staged.previousDistro, staged.previousInstallDir);
+      this._activeDistroName = staged.previousDistro;
+      this._activeInstallDir = staged.previousInstallDir;
+      this.invalidateProbeCache({ keepEngine: true });
+      if (wasRunning) {
+        try {
+          await this.ensureGuestStartedUnlocked();
+        } catch {
+          // Best-effort restart of previous distro
+        }
+      }
+    };
+
+    try {
+      // Stop (do not unregister) the previous distro so the restored distro binds launcher ports cleanly.
+      if (this.guestEntryProc && this.guestEntryProc.exitCode === null) {
+        killProcessTree(this.guestEntryProc);
+        this.guestEntryProc = null;
+      }
+      this.activeMappedPorts = null;
+      try {
+        await this.execWslFn(['--terminate', staged.previousDistro], 20_000);
+      } catch {
+        // Ignore if previous distro was already stopped
+      }
+      await this.ensureGuestStartedUnlocked();
+    } catch (err) {
+      await performRollback();
+      throw err;
+    }
+
+    return {
+      commit: async () => {
+        if (finalized) return;
+        finalized = true;
+        await this.retireOldDistrosAfterSwap(staged);
+      },
+      rollback: async () => {
+        await performRollback();
+      },
+    };
   }
 
   protected async deleteRuntimeSnapshotUnlocked(
