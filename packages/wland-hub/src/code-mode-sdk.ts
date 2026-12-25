@@ -976,9 +976,11 @@ export { hi0 };
 export const CODE_MODE_DISPATCHER_PY = String.raw`
 import array
 import codecs
+from collections import deque
 import glob
 import json
 import os
+import select
 import shutil
 import signal
 import socket
@@ -987,6 +989,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 RPC_PREFIX = "${CODE_MODE_RPC_PREFIX}"
 STDOUT_PREFIX = "${CODE_MODE_STDOUT_PREFIX}"
@@ -1303,6 +1306,7 @@ process.stdin.on('end', () => {
     void runDescriptor(line);
   }
 });
+process.stdout.write('__HI0_STANDBY_READY__\\n');
 """
 
 
@@ -1651,31 +1655,155 @@ class _ZygoteManager:
             _kill_proc(proc)
 
 
+_NODE_STANDBY_READY_SENTINEL = "__HI0_STANDBY_READY__"
+_NODE_STANDBY_READY_TIMEOUT_SEC = 5.0
+_NODE_STANDBY_DEFAULT_POOL_SIZE = 3
+_NODE_STANDBY_MAX_POOL_SIZE = 4
+
+
+def _parse_node_standby_pool_size(base_env):
+    raw = base_env.get("HI0_NODE_STANDBY_POOL_SIZE")
+    if raw is None or str(raw).strip() == "":
+        return _NODE_STANDBY_DEFAULT_POOL_SIZE
+    try:
+        parsed = int(str(raw).strip())
+    except (ValueError, TypeError):
+        return _NODE_STANDBY_DEFAULT_POOL_SIZE
+    return max(0, min(_NODE_STANDBY_MAX_POOL_SIZE, parsed))
+
+
 class _NodeStandbyManager:
     def __init__(self, tpl_dir, base_env):
         self.tpl_dir = tpl_dir
         self.base_env = base_env
+        self._target_size = _parse_node_standby_pool_size(base_env)
+        self._ready_timeout_sec = _NODE_STANDBY_READY_TIMEOUT_SEC
         self._lock = threading.Lock()
-        self._proc = None
-        self._spawning = False
+        self._ready = deque()
+        self._inflight = set()
+        self._spawning_count = 0
+        self._closed = False
 
     def start(self):
         self._schedule_replenish()
 
-    def _schedule_replenish(self):
-        if global_shutdown.is_set():
+    def _cleanup_proc(self, proc, close_output=True):
+        if proc is None:
             return
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+        except Exception:
+            pass
+        _kill_proc(proc)
+        if close_output:
+            try:
+                proc.wait(timeout=0.5)
+            except Exception:
+                pass
+            for stream in (proc.stdout, proc.stderr):
+                try:
+                    if stream is not None:
+                        stream.close()
+                except Exception:
+                    pass
+
+    def _wait_for_ready(self, proc):
+        if proc.stdout is None:
+            return False
+        expected = (_NODE_STANDBY_READY_SENTINEL + "\n").encode("utf-8")
+        buf = bytearray()
+        if os.name != "nt":
+            deadline = time.monotonic() + self._ready_timeout_sec
+            try:
+                fd = proc.stdout.fileno()
+            except Exception:
+                return False
+            while True:
+                if global_shutdown.is_set() or self._closed:
+                    return False
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                try:
+                    ready_r, _, _ = select.select([fd], [], [], min(0.1, remaining))
+                except (OSError, ValueError):
+                    return False
+                if not ready_r:
+                    if proc.poll() is not None:
+                        return False
+                    continue
+                try:
+                    ch = os.read(fd, 1)
+                except OSError:
+                    return False
+                if not ch:
+                    return False
+                buf.extend(ch)
+                if ch == b"\n":
+                    return bytes(buf) == expected
+                if len(buf) > len(expected):
+                    return False
+        else:
+            timed_out = threading.Event()
+
+            def _on_timeout():
+                timed_out.set()
+                _kill_proc(proc)
+
+            timer = threading.Timer(self._ready_timeout_sec, _on_timeout)
+            timer.daemon = True
+            timer.start()
+            try:
+                fd = proc.stdout.fileno()
+                while True:
+                    if global_shutdown.is_set() or self._closed or timed_out.is_set():
+                        return False
+                    try:
+                        ch = os.read(fd, 1)
+                    except OSError:
+                        return False
+                    if not ch:
+                        return False
+                    buf.extend(ch)
+                    if ch == b"\n":
+                        return bytes(buf) == expected
+                    if len(buf) > len(expected):
+                        return False
+            finally:
+                timer.cancel()
+
+    def _schedule_replenish(self):
+        if global_shutdown.is_set() or self._target_size <= 0:
+            return
+        dead = []
+        to_spawn = 0
         with self._lock:
-            if self._spawning or (self._proc is not None and self._proc.poll() is None):
+            if self._closed or global_shutdown.is_set():
                 return
-            self._spawning = True
-        threading.Thread(target=self._replenish_bg, daemon=True).start()
+            live = deque()
+            while self._ready:
+                candidate = self._ready.popleft()
+                if candidate.poll() is None:
+                    live.append(candidate)
+                else:
+                    dead.append(candidate)
+            self._ready = live
+            deficit = self._target_size - (len(self._ready) + self._spawning_count)
+            if deficit > 0:
+                self._spawning_count += deficit
+                to_spawn = deficit
+        for p in dead:
+            self._cleanup_proc(p)
+        for _ in range(to_spawn):
+            threading.Thread(target=self._replenish_bg, daemon=True).start()
 
     def _replenish_bg(self):
         proc = None
         try:
-            if global_shutdown.is_set():
-                return
+            with self._lock:
+                if self._closed or global_shutdown.is_set():
+                    return
             proc = subprocess.Popen(
                 ["node", os.path.join(self.tpl_dir, "standby_node.mjs")],
                 cwd=self.tpl_dir,
@@ -1686,43 +1814,64 @@ class _NodeStandbyManager:
                 start_new_session=(os.name != "nt"),
             )
             with self._lock:
-                if global_shutdown.is_set() or self._proc is not None:
-                    _kill_proc(proc)
-                    proc = None
+                if self._closed or global_shutdown.is_set():
+                    should_abort = True
                 else:
-                    self._proc = proc
+                    self._inflight.add(proc)
+                    should_abort = False
+            if should_abort:
+                return
+
+            ready = self._wait_for_ready(proc)
+            with self._lock:
+                self._inflight.discard(proc)
+                if (
+                    ready
+                    and not self._closed
+                    and not global_shutdown.is_set()
+                    and proc.poll() is None
+                    and len(self._ready) < self._target_size
+                ):
+                    self._ready.append(proc)
                     proc = None
         except Exception:
-            if proc is not None:
-                _kill_proc(proc)
+            pass
         finally:
+            if proc is not None:
+                with self._lock:
+                    self._inflight.discard(proc)
+                self._cleanup_proc(proc)
             with self._lock:
-                self._spawning = False
+                self._spawning_count = max(0, self._spawning_count - 1)
 
     def take(self):
         proc = None
+        dead = []
         with self._lock:
-            candidate = self._proc
-            self._proc = None
-        if candidate is not None:
-            if candidate.poll() is None:
-                proc = candidate
-            else:
-                _kill_proc(candidate)
+            while self._ready:
+                candidate = self._ready.popleft()
+                if candidate.poll() is None:
+                    proc = candidate
+                    break
+                dead.append(candidate)
+        for p in dead:
+            self._cleanup_proc(p)
         self._schedule_replenish()
         return proc
 
     def close(self):
+        ready_procs = []
+        inflight_procs = []
         with self._lock:
-            proc = self._proc
-            self._proc = None
-        if proc is not None:
-            try:
-                if proc.stdin:
-                    proc.stdin.close()
-            except Exception:
-                pass
-            _kill_proc(proc)
+            self._closed = True
+            while self._ready:
+                ready_procs.append(self._ready.popleft())
+            inflight_procs = list(self._inflight)
+            self._inflight.clear()
+        for proc in ready_procs:
+            self._cleanup_proc(proc, close_output=True)
+        for proc in inflight_procs:
+            self._cleanup_proc(proc, close_output=False)
 
 
 def emit(prefix, obj):
