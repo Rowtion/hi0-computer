@@ -412,8 +412,11 @@ begin
     else if WaitRes = WAIT_OBJECT_0 then
     begin
       ExitCode := 0;
-      if GetExitCodeProcess(ProcInfo.hProcess, ExitCode) and (ExitCode <> 0) then
-        Log('Hi0 unified uninstall exited with non-zero code under interactive user context: ' + IntToStr(ExitCode));
+      if GetExitCodeProcess(ProcInfo.hProcess, ExitCode) then
+      begin
+        if ExitCode <> 0 then
+          Log('Hi0 unified uninstall exited with non-zero code under interactive user context: ' + IntToStr(ExitCode));
+      end;
     end
     else
     begin
