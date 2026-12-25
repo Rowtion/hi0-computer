@@ -2423,3 +2423,70 @@ test('prefers-reduced-motion caps CSS animation iterations, stops infinite spinn
   const dialogSrc = readFileSync(resolve(consoleRoot, 'src/components/arc/dialog/dialog.tsx'), 'utf8');
   assert.match(dialogSrc, /transition=\{reduced\s*\?\s*\{\s*duration:\s*0\s*\}\s*:/);
 });
+
+test('Act 1 abyss stage scopes dark surface tokens and orb Fresnel lighting without mutating root theme', async () => {
+  const dockSrc = readFileSync(resolve(consoleRoot, 'src/managed-agent/SpiritOrbDock.tsx'), 'utf8');
+  const orbSrc = readFileSync(resolve(consoleRoot, 'src/managed-agent/ZeroSpiritOrb.tsx'), 'utf8');
+  const tokensCss = readFileSync(resolve(consoleRoot, 'src/styles/generated-tokens.css'), 'utf8');
+  const arcFoundationCss = readFileSync(resolve(consoleRoot, 'src/components/arc/foundation.css'), 'utf8');
+
+  // 1. SpiritOrbDock scopes data-hi0-theme="dark" to bootstrap capsule during abyss
+  assert.match(
+    dockSrc,
+    /bootstrapPhase === 'abyss'\s*\?\s*\(\s*<div className="hi0-spirit-bootstrap-capsule" data-hi0-theme="dark">/,
+    'Bootstrap capsule must scope data-hi0-theme="dark" during abyss phase',
+  );
+
+  // 2. SpiritOrbDock scopes data-hi0-theme="dark" to orb stage transform while isAbyssOrRevealing is true
+  assert.match(
+    dockSrc,
+    /className="hi0-spirit-orb-stage-transform"[\s\S]*?data-hi0-theme=\{isAbyssOrRevealing \? 'dark' : undefined\}/,
+    'Orb stage transform must scope data-hi0-theme="dark" only while isAbyssOrRevealing is true',
+  );
+
+  // 3. SpiritOrbDock passes darkSurface={isAbyssOrRevealing} to ZeroSpiritOrb
+  assert.match(
+    dockSrc,
+    /<ZeroSpiritOrb[\s\S]*?darkSurface=\{isAbyssOrRevealing\}[\s\S]*?\/>/,
+    'SpiritOrbDock must pass darkSurface={isAbyssOrRevealing} into ZeroSpiritOrb',
+  );
+
+  // 4. ZeroSpiritOrb exposes darkSurface and applies it to both resolveThemeAwareOrbStyle and uDark uniform
+  assert.match(orbSrc, /\bdarkSurface\?:\s*boolean;/);
+  assert.match(orbSrc, /const effectiveTheme:\s*'light' \| 'dark'\s*=\s*darkSurface \? 'dark' : docTheme;/);
+  assert.match(orbSrc, /resolveThemeAwareOrbStyle\(orbStyle \?\? DEFAULT_ORB_STYLE,\s*effectiveTheme\)/);
+  assert.match(orbSrc, /const isDark = darkSurfaceRef\.current \|\| docThemeRef\.current === 'dark' \? 1\.0 : 0\.0;/);
+
+  // 5. SSR render check: ZeroSpiritOrb with preset 'auto' switches to dark tone when darkSurface is true
+  const { ZeroSpiritOrb } = await import('../src/managed-agent/ZeroSpiritOrb');
+  const { DEFAULT_ORB_STYLE } = await import('@hi0/protocol');
+  const autoOrbStyle = { ...DEFAULT_ORB_STYLE, preset: 'auto' as const };
+  const lightMarkup = renderToStaticMarkup(
+    React.createElement(ZeroSpiritOrb, {
+      state: 'idle',
+      orbStyle: autoOrbStyle,
+      darkSurface: false,
+    }),
+  );
+  const darkMarkup = renderToStaticMarkup(
+    React.createElement(ZeroSpiritOrb, {
+      state: 'idle',
+      orbStyle: autoOrbStyle,
+      darkSurface: true,
+    }),
+  );
+  assert.match(lightMarkup, /data-tone="light"/, 'Auto orb in light mode with darkSurface=false should render light tone');
+  assert.match(darkMarkup, /data-tone="dark"/, 'Auto orb in light mode with darkSurface=true should render dark tone');
+
+  // 6. generated-tokens.css and arc/foundation.css expose [data-hi0-theme="dark"] dark tokens and .arc-ui scope
+  const darkScopeBlock = tokensCss.match(/:root\[data-theme="dark"\],\s*\[data-hi0-theme="dark"\]\s*\{([\s\S]*?)\n\}/);
+  assert.ok(darkScopeBlock, 'generated-tokens.css must define [data-hi0-theme="dark"] token scope');
+  assert.match(darkScopeBlock[1], /--hi0-card:\s*#0B0E13;/);
+  assert.match(darkScopeBlock[1], /--hi0-ink-strong:\s*#FFFFFF;/);
+  assert.match(darkScopeBlock[1], /--hi0-ink-secondary:\s*#92A2B4;/);
+  assert.match(darkScopeBlock[1], /--hi0-rim:\s*rgba\(196, 226, 248, 0\.14\);/);
+  assert.match(darkScopeBlock[1], /--hi0-accent-on:\s*#FFFFFF;/);
+  assert.ok(tokensCss.includes('[data-hi0-theme="dark"] .arc-ui'), 'generated-tokens.css must scope dark .arc-ui tokens');
+  assert.ok(arcFoundationCss.includes('[data-hi0-theme="dark"] .arc-ui'), 'arc/foundation.css must scope dark .arc-ui rules');
+});
+

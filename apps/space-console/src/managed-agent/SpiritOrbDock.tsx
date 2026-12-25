@@ -2464,7 +2464,7 @@ export function SpiritOrbDock({
 
       {/* Native Bottom Capsule Input during Act 1 (`abyss`) for silent / typed replies without unmounting the Orb */}
       {bootstrapPhase === 'abyss' ? (
-        <div className="hi0-spirit-bootstrap-capsule">
+        <div className="hi0-spirit-bootstrap-capsule" data-hi0-theme="dark">
           {showBootstrapProgressRing ? (
             <div className="hi0-spirit-bootstrap-status" role="status" aria-live="polite">
               {t('onboarding.voice.runtimePreparing', { percent: clampedBootstrapPercent })}
@@ -2893,6 +2893,7 @@ export function SpiritOrbDock({
         <div
           className="hi0-spirit-orb-stage-transform"
           data-bootstrap-phase={bootstrapPhase !== 'inactive' ? bootstrapPhase : undefined}
+          data-hi0-theme={isAbyssOrRevealing ? 'dark' : undefined}
         >
         <m.section
           layout={!reducedMotion && !dragOffset && stage !== 'orb' && !isBootstrapActive}
@@ -3007,6 +3008,7 @@ export function SpiritOrbDock({
                     voiceWakePulse={voiceWakePulseSeq}
                     backdropOccluded={effectiveBackdropOccluded}
                     renderScale={isAbyssOrRevealing ? 2.5 : 1}
+                    darkSurface={isAbyssOrRevealing}
                   />
                 </button>
 

@@ -120,6 +120,8 @@ export interface ZeroSpiritOrbProps {
   backdropOccluded?: boolean;
   /** External CSS transform scale multiplier (e.g. 2.5 in abyss awakening) so backing canvas stays Retina-sharp. */
   renderScale?: number;
+  /** Force dark-surface orb styling and Fresnel rim lighting (e.g. Act 1 abyss veil on light-mode systems). */
+  darkSurface?: boolean;
 }
 
 const DEFAULT_SLEEP_MS = 18_000;
@@ -779,6 +781,7 @@ export function ZeroSpiritOrb({
   interactive = true,
   backdropOccluded = false,
   renderScale = 1,
+  darkSurface = false,
 }: ZeroSpiritOrbProps) {
   const rawUid = useId();
   const filterId = `hi0-orb-fblur-${rawUid.replace(/[^a-zA-Z0-9_-]/g, '')}`;
@@ -786,6 +789,8 @@ export function ZeroSpiritOrb({
   const [docTheme, setDocTheme] = useState<'light' | 'dark'>(() => readDocumentTheme());
   const docThemeRef = useRef<'light' | 'dark'>(docTheme);
   docThemeRef.current = docTheme;
+  const darkSurfaceRef = useRef(darkSurface);
+  darkSurfaceRef.current = darkSurface;
   useEffect(() => {
     if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return;
     const sync = () => {
@@ -802,7 +807,8 @@ export function ZeroSpiritOrb({
     return () => obs.disconnect();
   }, []);
 
-  const style = resolveThemeAwareOrbStyle(orbStyle ?? DEFAULT_ORB_STYLE, docTheme);
+  const effectiveTheme: 'light' | 'dark' = darkSurface ? 'dark' : docTheme;
+  const style = resolveThemeAwareOrbStyle(orbStyle ?? DEFAULT_ORB_STYLE, effectiveTheme);
 
   const rootRef = useRef<HTMLSpanElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -1385,7 +1391,7 @@ export function ZeroSpiritOrb({
         simTime += dt * (0.72 + energy * 0.66);
       }
 
-      const isDark = docThemeRef.current === 'dark' ? 1.0 : 0.0;
+      const isDark = darkSurfaceRef.current || docThemeRef.current === 'dark' ? 1.0 : 0.0;
 
       if (glReady && gl && !contextLost && !gl.isContextLost() && sceneProg && blurProg && fbo && fboTex && quadBuf && sU && bU) {
         gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
@@ -1699,7 +1705,7 @@ export function ZeroSpiritOrb({
     liveVoiceActive,
     voiceWakePulse,
     backdropOccluded,
-    docTheme,
+    effectiveTheme,
     style.silhouette,
     style.bodyColor,
     style.accentColor,
