@@ -851,3 +851,439 @@ test('ui_screenshot default JPEG fails closed when sensitive-field probe fails o
   }
 });
 
+function paethPredictorRef(a: number, b: number, c: number): number {
+  const p = a + b - c;
+  const pa = Math.abs(p - a);
+  const pb = Math.abs(p - b);
+  const pc = Math.abs(p - c);
+  if (pa <= pb && pa <= pc) return a;
+  if (pb <= pc) return b;
+  return c;
+}
+
+function makeIhdr(
+  width: number,
+  height: number,
+  options: { bitDepth?: number; colorType?: number; compression?: number; filterMethod?: number; interlace?: number } = {},
+): Buffer {
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = options.bitDepth ?? 8;
+  ihdr[9] = options.colorType ?? 6;
+  ihdr[10] = options.compression ?? 0;
+  ihdr[11] = options.filterMethod ?? 0;
+  ihdr[12] = options.interlace ?? 0;
+  return ihdr;
+}
+
+function encodeFilteredPng(options: {
+  width: number;
+  height: number;
+  colorType: 0 | 2 | 4 | 6;
+  pixels: Uint8Array;
+  filterTypes: readonly number[];
+  splitIdat?: boolean;
+}): Buffer {
+  const { width, height, colorType, pixels, filterTypes, splitIdat } = options;
+  const bpp = colorType === 0 ? 1 : colorType === 2 ? 3 : colorType === 4 ? 2 : 4;
+  const stride = width * bpp;
+  const raw = Buffer.alloc(height * (1 + stride));
+
+  for (let y = 0; y < height; y += 1) {
+    const filterType = filterTypes[y % filterTypes.length]!;
+    const dstRow = y * (1 + stride);
+    const srcRow = y * stride;
+    raw[dstRow] = filterType;
+    for (let i = 0; i < stride; i += 1) {
+      const cur = pixels[srcRow + i]!;
+      const left = i >= bpp ? pixels[srcRow + i - bpp]! : 0;
+      const up = y > 0 ? pixels[srcRow - stride + i]! : 0;
+      const upLeft = y > 0 && i >= bpp ? pixels[srcRow - stride + i - bpp]! : 0;
+      let filtered = cur;
+      switch (filterType) {
+        case 0:
+          filtered = cur;
+          break;
+        case 1:
+          filtered = (cur - left) & 0xff;
+          break;
+        case 2:
+          filtered = (cur - up) & 0xff;
+          break;
+        case 3:
+          filtered = (cur - ((left + up) >>> 1)) & 0xff;
+          break;
+        case 4:
+          filtered = (cur - paethPredictorRef(left, up, upLeft)) & 0xff;
+          break;
+        default:
+          filtered = cur;
+          break;
+      }
+      raw[dstRow + 1 + i] = filtered;
+    }
+  }
+
+  const compressed = deflateSync(raw);
+  const idatChunks =
+    splitIdat && compressed.length > 4
+      ? [
+          makeChunk('IDAT', compressed.subarray(0, Math.floor(compressed.length / 2))),
+          makeChunk('IDAT', compressed.subarray(Math.floor(compressed.length / 2))),
+        ]
+      : [makeChunk('IDAT', compressed)];
+
+  return Buffer.concat([
+    PNG_SIG,
+    makeChunk('IHDR', makeIhdr(width, height, { colorType })),
+    ...idatChunks,
+    makeChunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+test('decodePngToRgba and redactPngRegions support all five PNG scanline filter types (0 through 4)', () => {
+  const width = 20;
+  const height = 15;
+  const pixels = new Uint8Array(width * height * 4);
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const idx = (y * width + x) * 4;
+      pixels[idx] = (x * 13 + y * 29 + 17) & 0xff;
+      pixels[idx + 1] = (x * 37 + y * 7 + 83) & 0xff;
+      pixels[idx + 2] = (x * 5 + y * 53 + 211) & 0xff;
+      pixels[idx + 3] = 255;
+    }
+  }
+
+  // Test each individual filter type (0..4) as well as mixed per-row filters across split IDAT chunks
+  const filterSchedules: Array<readonly number[]> = [[0], [1], [2], [3], [4], [0, 1, 2, 3, 4]];
+  for (const filterTypes of filterSchedules) {
+    const png = encodeFilteredPng({
+      width,
+      height,
+      colorType: 6,
+      pixels,
+      filterTypes,
+      splitIdat: filterTypes.length > 1,
+    });
+
+    const decoded = decodePngToRgba(png);
+    assert.ok(decoded, `decodePngToRgba should succeed for filters ${filterTypes.join(',')}`);
+    assert.equal(decoded.width, width);
+    assert.equal(decoded.height, height);
+    assert.deepEqual(decoded.data, pixels);
+
+    const { png: masked, redactedCount } = redactPngRegions(
+      png,
+      [{ x: 4, y: 3, width: 10, height: 8 }],
+      { pad: 0 },
+    );
+    assert.equal(redactedCount, 1);
+
+    const decodedMasked = decodePngToRgba(masked);
+    assert.ok(decodedMasked);
+    // Unmasked pixel (1, 1) must match original unfiltered pixel exactly
+    const outsideIdx = (1 * width + 1) * 4;
+    assert.deepEqual(
+      [
+        decodedMasked.data[outsideIdx],
+        decodedMasked.data[outsideIdx + 1],
+        decodedMasked.data[outsideIdx + 2],
+        decodedMasked.data[outsideIdx + 3],
+      ],
+      [pixels[outsideIdx], pixels[outsideIdx + 1], pixels[outsideIdx + 2], pixels[outsideIdx + 3]],
+    );
+    // Masked border pixel (4, 3) -> #334155
+    const borderIdx = (3 * width + 4) * 4;
+    assert.deepEqual(
+      [
+        decodedMasked.data[borderIdx],
+        decodedMasked.data[borderIdx + 1],
+        decodedMasked.data[borderIdx + 2],
+        decodedMasked.data[borderIdx + 3],
+      ],
+      [51, 65, 85, 255],
+    );
+    // Masked interior pixel (6, 5) -> #111827
+    const fillIdx = (5 * width + 6) * 4;
+    assert.deepEqual(
+      [
+        decodedMasked.data[fillIdx],
+        decodedMasked.data[fillIdx + 1],
+        decodedMasked.data[fillIdx + 2],
+        decodedMasked.data[fillIdx + 3],
+      ],
+      [17, 24, 39, 255],
+    );
+  }
+});
+
+test('decodePngToRgba and redactPngRegions support grayscale, grayscale+alpha, and RGB color types', () => {
+  const width = 16;
+  const height = 12;
+
+  // Grayscale (colorType = 0, bpp = 1) with Paeth filter
+  {
+    const grayPixels = new Uint8Array(width * height);
+    for (let y = 0; y < height; y += 1) {
+      for (let x = 0; x < width; x += 1) {
+        grayPixels[y * width + x] = (x * 11 + y * 19 + 40) & 0xff;
+      }
+    }
+    const png = encodeFilteredPng({ width, height, colorType: 0, pixels: grayPixels, filterTypes: [4] });
+    const decoded = decodePngToRgba(png);
+    assert.ok(decoded);
+    const sampleVal = grayPixels[2 * width + 3]!;
+    const sampleIdx = (2 * width + 3) * 4;
+    assert.deepEqual(
+      [decoded.data[sampleIdx], decoded.data[sampleIdx + 1], decoded.data[sampleIdx + 2], decoded.data[sampleIdx + 3]],
+      [sampleVal, sampleVal, sampleVal, 255],
+    );
+
+    const { png: masked, redactedCount } = redactPngRegions(
+      png,
+      [{ x: 4, y: 3, width: 8, height: 6 }],
+      { pad: 0 },
+    );
+    assert.equal(redactedCount, 1);
+    // Preserves colorType = 0 in IHDR
+    assert.equal(masked[8 + 8 + 9], 0);
+    const decodedMasked = decodePngToRgba(masked);
+    assert.ok(decodedMasked);
+    const borderIdx = (3 * width + 4) * 4;
+    assert.deepEqual(
+      [
+        decodedMasked.data[borderIdx],
+        decodedMasked.data[borderIdx + 1],
+        decodedMasked.data[borderIdx + 2],
+        decodedMasked.data[borderIdx + 3],
+      ],
+      [51, 51, 51, 255],
+    );
+    const fillIdx = (5 * width + 6) * 4;
+    assert.deepEqual(
+      [
+        decodedMasked.data[fillIdx],
+        decodedMasked.data[fillIdx + 1],
+        decodedMasked.data[fillIdx + 2],
+        decodedMasked.data[fillIdx + 3],
+      ],
+      [17, 17, 17, 255],
+    );
+  }
+
+  // RGB (colorType = 2, bpp = 3) with Sub/Up/Average filters
+  {
+    const rgbPixels = new Uint8Array(width * height * 3);
+    for (let y = 0; y < height; y += 1) {
+      for (let x = 0; x < width; x += 1) {
+        const idx = (y * width + x) * 3;
+        rgbPixels[idx] = (x * 15 + 10) & 0xff;
+        rgbPixels[idx + 1] = (y * 20 + 30) & 0xff;
+        rgbPixels[idx + 2] = (x * 7 + y * 13 + 90) & 0xff;
+      }
+    }
+    const png = encodeFilteredPng({ width, height, colorType: 2, pixels: rgbPixels, filterTypes: [1, 2, 3] });
+    const decoded = decodePngToRgba(png);
+    assert.ok(decoded);
+    const sampleSrc = (2 * width + 3) * 3;
+    const sampleDst = (2 * width + 3) * 4;
+    assert.deepEqual(
+      [decoded.data[sampleDst], decoded.data[sampleDst + 1], decoded.data[sampleDst + 2], decoded.data[sampleDst + 3]],
+      [rgbPixels[sampleSrc], rgbPixels[sampleSrc + 1], rgbPixels[sampleSrc + 2], 255],
+    );
+
+    const { png: masked, redactedCount } = redactPngRegions(
+      png,
+      [{ x: 4, y: 3, width: 8, height: 6 }],
+      { pad: 0 },
+    );
+    assert.equal(redactedCount, 1);
+    // Preserves colorType = 2 in IHDR
+    assert.equal(masked[8 + 8 + 9], 2);
+    const decodedMasked = decodePngToRgba(masked);
+    assert.ok(decodedMasked);
+    const borderIdx = (3 * width + 4) * 4;
+    assert.deepEqual(
+      [
+        decodedMasked.data[borderIdx],
+        decodedMasked.data[borderIdx + 1],
+        decodedMasked.data[borderIdx + 2],
+        decodedMasked.data[borderIdx + 3],
+      ],
+      [51, 65, 85, 255],
+    );
+    const fillIdx = (5 * width + 6) * 4;
+    assert.deepEqual(
+      [
+        decodedMasked.data[fillIdx],
+        decodedMasked.data[fillIdx + 1],
+        decodedMasked.data[fillIdx + 2],
+        decodedMasked.data[fillIdx + 3],
+      ],
+      [17, 24, 39, 255],
+    );
+  }
+
+  // Grayscale + Alpha (colorType = 4, bpp = 2)
+  {
+    const gaPixels = new Uint8Array(width * height * 2);
+    for (let y = 0; y < height; y += 1) {
+      for (let x = 0; x < width; x += 1) {
+        const idx = (y * width + x) * 2;
+        gaPixels[idx] = (x * 9 + y * 5) & 0xff;
+        gaPixels[idx + 1] = 180;
+      }
+    }
+    const png = encodeFilteredPng({ width, height, colorType: 4, pixels: gaPixels, filterTypes: [3] });
+    const decoded = decodePngToRgba(png);
+    assert.ok(decoded);
+    const sampleSrc = (1 * width + 2) * 2;
+    const sampleDst = (1 * width + 2) * 4;
+    assert.deepEqual(
+      [decoded.data[sampleDst], decoded.data[sampleDst + 1], decoded.data[sampleDst + 2], decoded.data[sampleDst + 3]],
+      [gaPixels[sampleSrc], gaPixels[sampleSrc], gaPixels[sampleSrc], 180],
+    );
+
+    const { png: masked, redactedCount } = redactPngRegions(
+      png,
+      [{ x: 4, y: 3, width: 8, height: 6 }],
+      { pad: 0 },
+    );
+    assert.equal(redactedCount, 1);
+    assert.equal(masked[8 + 8 + 9], 4);
+    const decodedMasked = decodePngToRgba(masked);
+    assert.ok(decodedMasked);
+    const fillIdx = (5 * width + 6) * 4;
+    assert.deepEqual(
+      [
+        decodedMasked.data[fillIdx],
+        decodedMasked.data[fillIdx + 1],
+        decodedMasked.data[fillIdx + 2],
+        decodedMasked.data[fillIdx + 3],
+      ],
+      [17, 17, 17, 255],
+    );
+  }
+});
+
+test('redactPngRegions exits early before inflateSync for non-overlapping or degenerate regions', () => {
+  const validPng = makeSolidRgbaPng(32, 24, 200, 200, 200, 255);
+  const nonOverlapping = [
+    { x: 100, y: 100, width: 10, height: 10 },
+    { x: -30, y: -30, width: 10, height: 10 },
+    { x: 5, y: 5, width: 0, height: 10 },
+    { x: Number.NaN, y: 5, width: 10, height: 10 },
+  ];
+  const validRes = redactPngRegions(validPng, nonOverlapping, { pad: 2 });
+  assert.equal(validRes.redactedCount, 0);
+  assert.equal(validRes.png, validPng);
+
+  // Valid IHDR + corrupt IDAT still returns early when no region overlaps the image bounds
+  const corruptIdatPng = Buffer.concat([
+    PNG_SIG,
+    makeChunk('IHDR', makeIhdr(32, 24, { colorType: 6 })),
+    makeChunk('IDAT', Buffer.from([0xde, 0xad, 0xbe, 0xef])),
+    makeChunk('IEND', Buffer.alloc(0)),
+  ]);
+  const corruptRes = redactPngRegions(corruptIdatPng, nonOverlapping, { pad: 2 });
+  assert.equal(corruptRes.redactedCount, 0);
+  assert.equal(corruptRes.png, corruptIdatPng);
+});
+
+test('decodePngToRgba and redactPngRegions handle truncated chunks, corrupt zlib payloads, and invalid headers/filters', () => {
+  const overlapping = [{ x: 1, y: 1, width: 4, height: 4 }];
+  const validPng = makeSolidRgbaPng(8, 8, 255, 255, 255, 255);
+
+  const cases: Array<{ name: string; buf: Buffer }> = [
+    {
+      name: 'invalid signature',
+      buf: Buffer.from('not-a-valid-png-file-at-all-1234567890'),
+    },
+    {
+      name: 'missing IHDR',
+      buf: Buffer.concat([
+        PNG_SIG,
+        makeChunk('IDAT', deflateSync(Buffer.alloc(16))),
+        makeChunk('IEND', Buffer.alloc(0)),
+      ]),
+    },
+    {
+      name: 'missing IDAT',
+      buf: Buffer.concat([
+        PNG_SIG,
+        makeChunk('IHDR', makeIhdr(8, 8, { colorType: 6 })),
+        makeChunk('IEND', Buffer.alloc(0)),
+      ]),
+    },
+    {
+      name: 'truncated IDAT chunk',
+      buf: validPng.subarray(0, validPng.length - 14),
+    },
+    {
+      name: 'unsupported bit depth (16)',
+      buf: Buffer.concat([
+        PNG_SIG,
+        makeChunk('IHDR', makeIhdr(8, 8, { bitDepth: 16, colorType: 6 })),
+        makeChunk('IDAT', deflateSync(Buffer.alloc(8 * (1 + 8 * 4)))),
+        makeChunk('IEND', Buffer.alloc(0)),
+      ]),
+    },
+    {
+      name: 'unsupported color type (indexed 3)',
+      buf: Buffer.concat([
+        PNG_SIG,
+        makeChunk('IHDR', makeIhdr(8, 8, { colorType: 3 })),
+        makeChunk('IDAT', deflateSync(Buffer.alloc(8 * (1 + 8)))),
+        makeChunk('IEND', Buffer.alloc(0)),
+      ]),
+    },
+    {
+      name: 'interlaced PNG (interlace = 1)',
+      buf: Buffer.concat([
+        PNG_SIG,
+        makeChunk('IHDR', makeIhdr(8, 8, { colorType: 6, interlace: 1 })),
+        makeChunk('IDAT', deflateSync(Buffer.alloc(8 * (1 + 8 * 4)))),
+        makeChunk('IEND', Buffer.alloc(0)),
+      ]),
+    },
+    {
+      name: 'corrupt zlib payload',
+      buf: Buffer.concat([
+        PNG_SIG,
+        makeChunk('IHDR', makeIhdr(8, 8, { colorType: 6 })),
+        makeChunk('IDAT', Buffer.from([0x78, 0x9c, 0xff, 0x00, 0xde, 0xad, 0xbe, 0xef])),
+        makeChunk('IEND', Buffer.alloc(0)),
+      ]),
+    },
+    {
+      name: 'short inflated buffer',
+      buf: Buffer.concat([
+        PNG_SIG,
+        makeChunk('IHDR', makeIhdr(8, 8, { colorType: 6 })),
+        makeChunk('IDAT', deflateSync(Buffer.alloc(10))),
+        makeChunk('IEND', Buffer.alloc(0)),
+      ]),
+    },
+    {
+      name: 'invalid scanline filter byte (5)',
+      buf: encodeFilteredPng({
+        width: 8,
+        height: 8,
+        colorType: 6,
+        pixels: new Uint8Array(8 * 8 * 4),
+        filterTypes: [5],
+      }),
+    },
+  ];
+
+  for (const { name, buf } of cases) {
+    assert.equal(decodePngToRgba(buf), null, `decodePngToRgba should return null for ${name}`);
+    const res = redactPngRegions(buf, overlapping, { pad: 0 });
+    assert.equal(res.redactedCount, 0, `redactPngRegions redactedCount should be 0 for ${name}`);
+    assert.equal(res.png, buf, `redactPngRegions should return original buffer for ${name}`);
+  }
+});
+
+
