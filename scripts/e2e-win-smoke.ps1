@@ -160,7 +160,7 @@ function Wait-PortClosed {
   return $false
 }
 
-function Stop-RuntimeNodeUnderDir {
+function Invoke-RuntimeNodeCleanup {
   param(
     [Parameter(Mandatory = $true)]
     [string]$RootPath
@@ -507,7 +507,7 @@ const rpc = (id, method, params) => new Promise((resolve, reject) => {
     $portableProc.WaitForExit(5000) | Out-Null
   }
   if ($PortableExtractDir -and (Test-Path $PortableExtractDir)) {
-    Stop-RuntimeNodeUnderDir -RootPath $PortableExtractDir
+    Invoke-RuntimeNodeCleanup -RootPath $PortableExtractDir
     for ($attempt = 0; $attempt -lt 5; $attempt++) {
       try {
         Remove-Item -Recurse -Force $PortableExtractDir -ErrorAction Stop

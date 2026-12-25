@@ -231,6 +231,18 @@ export function redactSecretText(text: string, options?: RedactSecretTextOptions
 }
 
 /**
+ * Redacts common secret shapes (PEM keys, env assignments, CLI flags, URL credentials,
+ * Bearer headers, and well-known API/JWT/cloud/chat token formats) before text enters
+ * live context snapshots, previews, or untrusted tool outputs.
+ */
+export function redactSecrets(text: string): string {
+  return redactSecretText(text, {
+    placeholder: '[REDACTED]',
+    privateKeyPlaceholder: '[REDACTED]',
+  });
+}
+
+/**
  * Recursively scrubs secrets from arbitrary structured values (strings, arrays, plain objects)
  * with configurable depth limits, overflow behavior, collection caps, string truncation,
  * sensitive key-name masking, structural key skipping, and custom string scrubbing.

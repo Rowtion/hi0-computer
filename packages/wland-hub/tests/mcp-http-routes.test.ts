@@ -717,6 +717,275 @@ test('POST /mcp notifications/cancelled requires auth, enforces session ownershi
   }
 });
 
+test('POST /mcp initialize always generates a fresh server-side Mcp-Session-Id and prevents cross-user session takeover', async () => {
+  const victimUser: OsUser = {
+    id: 'victim',
+    name: 'Victim Agent',
+    displayName: 'Victim Agent',
+    role: 'agent',
+    source: 'mcp-host',
+    enabled: true,
+    readonly: false,
+    color: '#10b981',
+    token: 'victim-tok',
+    tokenPreview: 'victim-tok',
+    createdAt: 1,
+    lastSeenAt: 1,
+    actionCount: 0,
+    permissions: { desktopControl: true, shellExec: true, systemAdmin: false },
+    trustLevel: 'collaborator',
+  };
+  const attackerUser: OsUser = {
+    ...victimUser,
+    id: 'attacker',
+    name: 'Attacker Agent',
+    displayName: 'Attacker Agent',
+    token: 'attacker-tok',
+    tokenPreview: 'attacker-tok',
+  };
+  const usersById = new Map<string, OsUser>([
+    [victimUser.id, victimUser],
+    [attackerUser.id, attackerUser],
+  ]);
+  const usersByToken = new Map<string, OsUser>([
+    [victimUser.token, victimUser],
+    [attackerUser.token, attackerUser],
+  ]);
+
+  const revokedSessions: string[] = [];
+  const inFlightSignals = new Map<string, AbortSignal>();
+  const resolvers = new Map<string, () => void>();
+  const startedResolvers = new Map<string, () => void>();
+  const waitCallStarted = (tag: string) =>
+    new Promise<void>((resolve) => {
+      if (inFlightSignals.has(tag)) {
+        resolve();
+      } else {
+        startedResolvers.set(tag, resolve);
+      }
+    });
+
+  const { handler, endedSessions } = createHarness({
+    maxSessions: 10,
+    mcpApp: {
+      buildViewerMeta: () => {
+        throw new Error('not used');
+      },
+      buildResourceDescriptors: () => [],
+      readAppResource: () => null,
+      handleEntrypointLaunch: async () => {
+        throw new Error('not used');
+      },
+      revokeSession: (sid) => {
+        revokedSessions.push(sid);
+      },
+    },
+    osUsers: {
+      resolveByToken: (tok) => usersByToken.get(tok) ?? null,
+      resolveExisting: (id) => usersById.get(id) ?? null,
+      touch: () => null,
+      get: (id) => usersById.get(id) ?? null,
+    },
+    runMcpTool: async (_tool, args, ctx) => {
+      const tag = String(args.tag ?? 'default');
+      if (ctx.signal) {
+        inFlightSignals.set(tag, ctx.signal);
+      }
+      startedResolvers.get(tag)?.();
+      startedResolvers.delete(tag);
+      await new Promise<void>((resolve) => {
+        resolvers.set(tag, resolve);
+        ctx.signal?.addEventListener('abort', () => resolve(), { once: true });
+      });
+      return {
+        ok: true,
+        epoch: 1,
+        controlState: 'AGENT_CONTROL',
+        disposition: { delivery: 'confirmed', retry: 'safe' },
+        data: { tag },
+      } satisfies ToolResponse<unknown>;
+    },
+  });
+
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const handled = await handler.handleRequest(req, res, url);
+    if (!handled) {
+      res.writeHead(404);
+      res.end('not handled');
+    }
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. Victim initializes a session and starts an in-flight tool call
+    const victimInit = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer victim-tok' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: { protocolVersion: '2025-03-26', clientInfo: { name: 'victim-client' } },
+      }),
+    });
+    assert.equal(victimInit.status, 200);
+    const victimSid = victimInit.headers.get('mcp-session-id')!;
+    assert.ok(victimSid);
+    assert.equal(handler.sessionCount(), 1);
+
+    const victimCallPromise = fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Mcp-Session-Id': victimSid,
+        Authorization: 'Bearer victim-tok',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 10,
+        method: 'tools/call',
+        params: { name: 'hi0_search', arguments: { tag: 'victim-call' } },
+      }),
+    });
+    await waitCallStarted('victim-call');
+    const victimSignal = inFlightSignals.get('victim-call')!;
+    assert.equal(victimSignal.aborted, false);
+
+    // 2. Attacker calls initialize supplying victim's active Mcp-Session-Id -> receives fresh UUID, does not hijack victim's session
+    const hijackActive = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Mcp-Session-Id': victimSid,
+        Authorization: 'Bearer attacker-tok',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'initialize',
+        params: { protocolVersion: '2025-03-26', clientInfo: { name: 'attacker-client' } },
+      }),
+    });
+    assert.equal(hijackActive.status, 200);
+    const attackerSid1 = hijackActive.headers.get('mcp-session-id')!;
+    assert.ok(attackerSid1);
+    assert.notEqual(attackerSid1, victimSid);
+    assert.equal(handler.sessionCount(), 2);
+
+    // Attacker still cannot cancel victim's in-flight call or delete victim's session
+    const attackerCancel = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Mcp-Session-Id': victimSid,
+        Authorization: 'Bearer attacker-tok',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'notifications/cancelled',
+        params: { requestId: 10 },
+      }),
+    });
+    assert.equal(attackerCancel.status, 403);
+    assert.equal(victimSignal.aborted, false);
+
+    const attackerDelActive = await fetch(`${baseUrl}/mcp`, {
+      method: 'DELETE',
+      headers: { 'Mcp-Session-Id': victimSid, Authorization: 'Bearer attacker-tok' },
+    });
+    assert.equal(attackerDelActive.status, 403);
+    assert.equal(handler.sessionCount(), 2);
+    assert.deepEqual<string[]>(revokedSessions, []);
+    assert.deepEqual<string[]>(endedSessions, []);
+
+    // Victim is NOT locked out of cancelling their own in-flight request
+    const victimCancel = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Mcp-Session-Id': victimSid,
+        Authorization: 'Bearer victim-tok',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'notifications/cancelled',
+        params: { requestId: 10 },
+      }),
+    });
+    assert.equal(victimCancel.status, 202);
+    assert.equal(victimSignal.aborted, true);
+    const victimCallRes = await victimCallPromise;
+    assert.equal(victimCallRes.status, 202);
+
+    // 3. Attacker calls initialize supplying victim's userId -> receives fresh UUID, cannot claim userId key
+    const hijackUserId = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Mcp-Session-Id': victimUser.id,
+        Authorization: 'Bearer attacker-tok',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'initialize',
+        params: { protocolVersion: '2025-03-26', clientInfo: { name: 'attacker-client' } },
+      }),
+    });
+    assert.equal(hijackUserId.status, 200);
+    const attackerSid2 = hijackUserId.headers.get('mcp-session-id')!;
+    assert.ok(attackerSid2);
+    assert.notEqual(attackerSid2, victimUser.id);
+    assert.notEqual(attackerSid2, attackerSid1);
+
+    const attackerDelUserId = await fetch(`${baseUrl}/mcp`, {
+      method: 'DELETE',
+      headers: { 'Mcp-Session-Id': victimUser.id, Authorization: 'Bearer attacker-tok' },
+    });
+    assert.equal(attackerDelUserId.status, 403);
+    assert.deepEqual<string[]>(revokedSessions, []);
+    assert.deepEqual<string[]>(endedSessions, []);
+
+    // 4. Same-user initialize with a stale Mcp-Session-Id header also receives a fresh server-assigned UUID
+    const victimReinit = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Mcp-Session-Id': victimSid,
+        Authorization: 'Bearer victim-tok',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'initialize',
+        params: { protocolVersion: '2025-03-26', clientInfo: { name: 'victim-client' } },
+      }),
+    });
+    assert.equal(victimReinit.status, 200);
+    const victimSid2 = victimReinit.headers.get('mcp-session-id')!;
+    assert.ok(victimSid2);
+    assert.notEqual(victimSid2, victimSid);
+
+    // Victim can still delete their original active session
+    const victimDel = await fetch(`${baseUrl}/mcp`, {
+      method: 'DELETE',
+      headers: { 'Mcp-Session-Id': victimSid, Authorization: 'Bearer victim-tok' },
+    });
+    assert.equal(victimDel.status, 204);
+    assert.deepEqual(revokedSessions, [victimSid]);
+    assert.deepEqual(endedSessions, [victimSid]);
+  } finally {
+    for (const resolve of resolvers.values()) resolve();
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
 test('MCP HTTP initialize and static resource discovery never block on vm.status(), use cached status hints when warm, and keep live vm.status() for resources/read', async () => {
   let liveStatusCalls = 0;
   let cachedStatus: VmStatus | null = null;

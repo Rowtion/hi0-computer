@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import fs, { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import fsPromises from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -556,16 +557,17 @@ test('downloadParallelRanges rejects on external abort between chunks without ma
       assert.ok(m);
       const start = Number(m[1]);
       const end = Number(m[2]);
+      if (abortAfterFirstChunk && start > 0) {
+        // Chunk 0 has already flushed to disk and persisted metaPath; abort deterministically before chunk 1.
+        abortController.abort(new Error('User cancelled download'));
+        throw abortController.signal.reason;
+      }
       const slice = payload.subarray(start, end + 1);
 
       const stream = new ReadableStream<Uint8Array>({
         start(controller) {
           controller.enqueue(new Uint8Array(slice));
           controller.close();
-          if (abortAfterFirstChunk && start === 0) {
-            // Abort after chunk 0 finishes so the worker exits cleanly between chunks
-            setTimeout(() => abortController.abort(new Error('User cancelled download')), 0);
-          }
         },
       });
       return new Response(stream, {
@@ -725,6 +727,205 @@ test('corrupt .chunks.json with completed: true and incomplete done list does no
     assert.equal(singleFetchCount, 1, 'downloadSingleStream must re-download when completed metadata has incomplete done');
     assert.equal(singleRes.downloadedBytes, payload.length);
     assert.equal(Buffer.compare(readFileSync(singleDest), payload), 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('downloadParallelRanges, downloadSingleStream, and downloadVerifiedFile reject 302 redirects to loopback probe server with zero probe hits', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-dm-ssrf-probe-'));
+  const probeHits: string[] = [];
+
+  const probeServer = createServer((req, res) => {
+    probeHits.push(`${req.method ?? 'GET'} ${req.url ?? '/'}`);
+    res.writeHead(200, { 'Content-Length': '64', 'Accept-Ranges': 'bytes' });
+    res.end(Buffer.alloc(64, 0x41));
+  });
+  await new Promise<void>((resolve) => probeServer.listen(0, '127.0.0.1', () => resolve()));
+  const probeAddr = probeServer.address();
+  const probePort = typeof probeAddr === 'object' && probeAddr ? probeAddr.port : 0;
+
+  const originServer = createServer((_req, res) => {
+    res.writeHead(302, { Location: `http://127.0.0.1:${probePort}/internal-probe-canary` });
+    res.end();
+  });
+  await new Promise<void>((resolve) => originServer.listen(0, '127.0.0.1', () => resolve()));
+  const originAddr = originServer.address();
+  const originPort = typeof originAddr === 'object' && originAddr ? originAddr.port : 0;
+
+  try {
+    const originUrl = `http://127.0.0.1:${originPort}/runtime-image.tar`;
+
+    await assert.rejects(
+      () =>
+        downloadParallelRanges({
+          url: originUrl,
+          destPath: join(dir, 'parallel.tar'),
+          expectedSizeBytes: 64,
+          minParallelBytes: 16,
+          chunkSizeBytes: 32,
+          concurrency: 2,
+          maxChunkRetries: 1,
+        }),
+      /disallowed host/i,
+    );
+
+    await assert.rejects(
+      () =>
+        downloadSingleStream({
+          url: originUrl,
+          destPath: join(dir, 'single.tar'),
+          expectedSizeBytes: 64,
+          resume: true,
+        }),
+      /disallowed host/i,
+    );
+
+    await assert.rejects(
+      () =>
+        downloadVerifiedFile({
+          urls: [originUrl],
+          destPath: join(dir, 'verified.tar'),
+          expectedSha256: '0'.repeat(64),
+          expectedSizeBytes: 64,
+          parallel: {
+            minParallelBytes: 16,
+            chunkSizeBytes: 32,
+            concurrency: 2,
+            maxChunkRetries: 1,
+          },
+        }),
+      /disallowed host/i,
+    );
+
+    assert.equal(probeHits.length, 0, `Expected 0 requests to loopback probe server, saw: ${probeHits.join(', ')}`);
+  } finally {
+    await new Promise<void>((resolve) => originServer.close(() => resolve()));
+    await new Promise<void>((resolve) => probeServer.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('download manager default redirect policy blocks http, loopback, private, link-local, and IPv6-mapped targets while allowing HTTPS CDN redirects', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-dm-redirect-policy-'));
+  try {
+    const disallowedTargets = [
+      'http://dl.hi0.app/insecure.bin',
+      'https://127.0.0.1/loopback',
+      'https://10.0.0.5/private',
+      'https://172.16.0.1/private',
+      'https://192.168.1.1/private',
+      'https://169.254.169.254/latest/meta-data/',
+      'https://[::1]/loopback6',
+      'https://[::ffff:127.0.0.1]/mapped-loopback',
+      'https://localhost/local',
+      'https://metadata.google.internal/computeMetadata/v1/',
+    ];
+
+    for (const target of disallowedTargets) {
+      const requested: string[] = [];
+      await assert.rejects(
+        () =>
+          downloadSingleStream({
+            url: 'https://dl.hi0.app/start.bin',
+            destPath: join(dir, 'blocked.bin'),
+            fetchFn: async (input, init) => {
+              assert.equal(init?.redirect, 'manual');
+              const url = String(input);
+              requested.push(url);
+              if (url === 'https://dl.hi0.app/start.bin') {
+                return new Response(null, { status: 302, headers: { location: target } });
+              }
+              throw new Error(`Should never fetch disallowed redirect target ${url}`);
+            },
+          }),
+        /disallowed host/i,
+        `Expected default policy to reject redirect target ${target}`,
+      );
+      assert.deepEqual(requested, ['https://dl.hi0.app/start.bin']);
+    }
+
+    // Legitimate HTTPS redirect in parallel mode (HEAD + Range GET chunks)
+    const payload = Buffer.alloc(128);
+    for (let i = 0; i < payload.length; i += 1) payload[i] = i & 0xff;
+    const cdnUrl = 'https://objects.githubusercontent.com/assets/runtime.tar';
+    const parallelRequested: string[] = [];
+
+    const parallelOk = await downloadParallelRanges({
+      url: 'https://github.com/Rowtion/hi0-computer/releases/download/v1.0.0/runtime.tar',
+      destPath: join(dir, 'cdn-parallel.tar'),
+      expectedSizeBytes: payload.length,
+      minParallelBytes: 32,
+      chunkSizeBytes: 64,
+      concurrency: 2,
+      maxChunkRetries: 1,
+      validateRedirectUrl: (nextUrl) => new URL(nextUrl).hostname === 'objects.githubusercontent.com',
+      fetchFn: async (input, init) => {
+        assert.equal(init?.redirect, 'manual');
+        const url = String(input);
+        parallelRequested.push(`${(init?.method ?? 'GET').toUpperCase()} ${url}`);
+        if (url.startsWith('https://github.com/')) {
+          return new Response(null, { status: 302, headers: { location: cdnUrl } });
+        }
+        assert.equal(url, cdnUrl);
+        if ((init?.method ?? 'GET').toUpperCase() === 'HEAD') {
+          return new Response(null, {
+            status: 200,
+            headers: { 'accept-ranges': 'bytes', 'content-length': String(payload.length) },
+          });
+        }
+        const range = (init?.headers as Record<string, string>)?.Range ?? '';
+        const m = range.match(/^bytes=(\d+)-(\d+)$/);
+        assert.ok(m);
+        const start = Number(m[1]);
+        const end = Number(m[2]);
+        const slice = payload.subarray(start, end + 1);
+        return new Response(slice, {
+          status: 206,
+          headers: {
+            'content-length': String(slice.length),
+            'content-range': `bytes ${start}-${end}/${payload.length}`,
+          },
+        });
+      },
+    });
+
+    assert.equal(parallelOk, true);
+    assert.equal(Buffer.compare(readFileSync(join(dir, 'cdn-parallel.tar')), payload), 0);
+    assert.ok(parallelRequested.some((entry) => entry === `HEAD ${cdnUrl}`));
+    assert.ok(parallelRequested.some((entry) => entry === `GET ${cdnUrl}`));
+
+    // Disallowed redirect on a Range GET chunk fails fast without retrying maxChunkRetries times
+    let chunkGetCount = 0;
+    await assert.rejects(
+      () =>
+        downloadParallelRanges({
+          url: 'https://dl.hi0.app/chunk-redirect.tar',
+          destPath: join(dir, 'chunk-failfast.tar'),
+          expectedSizeBytes: payload.length,
+          minParallelBytes: 32,
+          chunkSizeBytes: 64,
+          concurrency: 1,
+          maxChunkRetries: 4,
+          validateRedirectUrl: (nextUrl) => new URL(nextUrl).hostname === 'dl.hi0.app',
+          fetchFn: async (_input, init) => {
+            const method = (init?.method ?? 'GET').toUpperCase();
+            if (method === 'HEAD') {
+              return new Response(null, {
+                status: 200,
+                headers: { 'accept-ranges': 'bytes', 'content-length': String(payload.length) },
+              });
+            }
+            chunkGetCount += 1;
+            return new Response(null, {
+              status: 302,
+              headers: { location: 'https://evil.example/hijack.tar' },
+            });
+          },
+        }),
+      /disallowed host: evil\.example/i,
+    );
+    assert.equal(chunkGetCount, 1, 'Disallowed redirect on chunk GET must fail fast without retrying');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -189,6 +189,7 @@ test('RuntimeBootstrapManager resumes partial downloads via HTTP Range, verifies
       driver,
       cacheDir: dir,
       manifestUrl: `${fixture.baseUrl}/manifest.json`,
+      validateDownloadUrl: (u) => u.startsWith(`${fixture.baseUrl}/`),
     });
     const snap = await mgr.start();
     assert.equal(snap.phase, 'ready');
@@ -235,6 +236,7 @@ test('RuntimeBootstrapManager rejects tampered archive on SHA-256 mismatch and r
       driver,
       cacheDir: dir,
       manifestUrl: `${fixture.baseUrl}/manifest.json`,
+      validateDownloadUrl: (u) => u.startsWith(`${fixture.baseUrl}/`),
     });
     const snap = await mgr.start();
     assert.equal(snap.phase, 'error');
@@ -461,6 +463,7 @@ test('RuntimeBootstrapManager transitions to error phase when mkdirSync fails fo
       driver,
       cacheDir: blockedCacheDir,
       manifestUrl: `${fixture.baseUrl}/manifest.json`,
+      validateDownloadUrl: (u) => u.startsWith(`${fixture.baseUrl}/`),
     });
     const failed = await mgr.start();
     assert.equal(failed.phase, 'error');
@@ -503,6 +506,7 @@ test('RuntimeBootstrapManager transitions to error phase when computeFileSha256 
       driver,
       cacheDir: dir,
       manifestUrl: `${fixture.baseUrl}/manifest.json`,
+      validateDownloadUrl: (u) => u.startsWith(`${fixture.baseUrl}/`),
       onChange(snap) {
         if (snap.phase === 'verifying' && !sabotaged) {
           sabotaged = true;
@@ -1004,6 +1008,7 @@ test('RuntimeBootstrapManager deletes partial .tar file when gunzip fails mid-st
       driver,
       cacheDir: dir,
       manifestUrl: `http://127.0.0.1:${port}/manifest.json`,
+      validateDownloadUrl: (u) => u.startsWith(`http://127.0.0.1:${port}/`),
     });
     const snap = await mgr.start();
     assert.equal(snap.phase, 'error');
@@ -1100,6 +1105,7 @@ test('RuntimeBootstrapManager aborts AbortSignal passed to ensureSystemStarted a
       driver: importDriver,
       cacheDir: dir,
       manifestUrl: `${fixture.baseUrl}/manifest.json`,
+      validateDownloadUrl: (u) => u.startsWith(`${fixture.baseUrl}/`),
     });
     const firstRun = mgr2.start();
     await loadEnteredPromise;
@@ -1332,6 +1338,7 @@ test('RuntimeBootstrapManager rejects corrupted resumed download with CHECKSUM_M
       driver,
       cacheDir: dir,
       manifestUrl: `${fixture.baseUrl}/manifest.json`,
+      validateDownloadUrl: (u) => u.startsWith(`${fixture.baseUrl}/`),
     });
     const snap = await mgr.start();
     assert.equal(snap.phase, 'error');
@@ -2347,6 +2354,153 @@ test('Hub persists voiceBootstrapCompletedAt via /api/space/voice-bootstrap/comp
     assert.equal(afterReset.voiceBootstrapCompletedAt, null);
   } finally {
     await hub.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RuntimeBootstrapManager rejects untrusted manifest URLs and blocks 302 redirects to loopback probe server or disallowed hosts', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-ssrf-guard-'));
+  const probeHits: string[] = [];
+  const probeServer = createServer((req, res) => {
+    probeHits.push(`${req.method ?? 'GET'} ${req.url ?? '/'}`);
+    res.writeHead(200, { 'Content-Length': '32', 'Accept-Ranges': 'bytes' });
+    res.end(Buffer.alloc(32, 0x55));
+  });
+  await new Promise<void>((resolveListen) => probeServer.listen(0, '127.0.0.1', () => resolveListen()));
+  const probeAddr = probeServer.address();
+  const probePort = typeof probeAddr === 'object' && probeAddr ? probeAddr.port : 0;
+
+  const makeDriver = (): RuntimeBootstrapDriver => ({
+    image: 'hi0-runtime:v1',
+    async checkContainerCli() {
+      return true;
+    },
+    async ensureSystemStarted() {},
+    async hasImage() {
+      return false;
+    },
+    async loadImageArchive() {},
+    async ensureRunning() {
+      return { vmRunning: true, waylandReady: true };
+    },
+  });
+
+  try {
+    // 1. Untrusted initial URL in remote manifest is rejected before any archive fetch
+    const requestedForUntrustedManifest: string[] = [];
+    const mgr1 = new RuntimeBootstrapManager({
+      driver: makeDriver(),
+      cacheDir: join(dir, 'case1'),
+      manifestUrl: 'https://dl.hi0.app/runtime/v1/manifest.json',
+      fetchFn: async (input) => {
+        const url = String(input);
+        requestedForUntrustedManifest.push(url);
+        if (url === 'https://dl.hi0.app/runtime/v1/manifest.json') {
+          return new Response(
+            JSON.stringify({
+              image: 'hi0-runtime:v1',
+              arch: 'arm64',
+              version: '1.2.0',
+              url: `http://127.0.0.1:${probePort}/internal-probe-canary`,
+              sizeBytes: 32,
+              sha256: '0'.repeat(64),
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        throw new Error(`Should not fetch untrusted manifest archive URL ${url}`);
+      },
+    });
+    const snap1 = await mgr1.start();
+    assert.equal(snap1.phase, 'error');
+    assert.equal(snap1.errorCode, 'MANIFEST_FETCH_FAILED');
+    assert.deepEqual(requestedForUntrustedManifest, ['https://dl.hi0.app/runtime/v1/manifest.json']);
+
+    // 2. 302 redirect from official archive URL to loopback probe server is blocked with 0 probe hits
+    const requestedForRedirect: string[] = [];
+    const mgr2 = new RuntimeBootstrapManager({
+      driver: makeDriver(),
+      cacheDir: join(dir, 'case2'),
+      manifestUrl: 'https://dl.hi0.app/runtime/v1/manifest.json',
+      fetchFn: async (input, init) => {
+        const url = String(input);
+        requestedForRedirect.push(url);
+        if (url === 'https://dl.hi0.app/runtime/v1/manifest.json') {
+          return new Response(
+            JSON.stringify({
+              image: 'hi0-runtime:v1',
+              arch: 'arm64',
+              version: '1.2.0',
+              url: 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-arm64.tar',
+              sizeBytes: 32 * 1024 * 1024,
+              sha256: '0'.repeat(64),
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        assert.equal(init?.redirect, 'manual');
+        if (url === 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-arm64.tar') {
+          return new Response(null, {
+            status: 302,
+            headers: { location: `http://127.0.0.1:${probePort}/internal-probe-canary` },
+          });
+        }
+        throw new Error(`Should never request redirected target ${url}`);
+      },
+    });
+    const snap2 = await mgr2.start();
+    assert.equal(snap2.phase, 'error');
+    assert.equal(snap2.errorCode, 'DOWNLOAD_FAILED');
+    assert.equal(
+      requestedForRedirect.some((u) => u.includes('127.0.0.1')),
+      false,
+      'Must never follow redirect to loopback probe server',
+    );
+    assert.equal(probeHits.length, 0, 'Zero requests may reach the loopback probe server');
+
+    // 3. Legitimate GitHub Releases -> objects.githubusercontent.com HTTPS redirect succeeds
+    const validPayload = Buffer.from('verified-cdn-runtime-image-payload', 'utf8');
+    const validSha = createHash('sha256').update(validPayload).digest('hex');
+    const cdnRequested: string[] = [];
+    const mgr3 = new RuntimeBootstrapManager({
+      driver: makeDriver(),
+      cacheDir: join(dir, 'case3'),
+      manifestUrl: 'https://dl.hi0.app/runtime/v1/manifest.json',
+      fetchFn: async (input, init) => {
+        const url = String(input);
+        cdnRequested.push(url);
+        if (url === 'https://dl.hi0.app/runtime/v1/manifest.json') {
+          return new Response(
+            JSON.stringify({
+              image: 'hi0-runtime:v1',
+              arch: 'arm64',
+              version: '1.2.0',
+              url: 'https://github.com/Rowtion/hi0-computer/releases/download/v1.2.0/hi0-runtime-v1-arm64.tar',
+              sizeBytes: validPayload.byteLength,
+              sha256: validSha,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        assert.equal(init?.redirect, 'manual');
+        if (url.startsWith('https://github.com/')) {
+          return new Response(null, {
+            status: 302,
+            headers: { location: 'https://objects.githubusercontent.com/hi0/runtime.tar' },
+          });
+        }
+        assert.equal(url, 'https://objects.githubusercontent.com/hi0/runtime.tar');
+        return new Response(validPayload, {
+          status: 200,
+          headers: { 'Content-Length': String(validPayload.byteLength) },
+        });
+      },
+    });
+    const snap3 = await mgr3.start();
+    assert.equal(snap3.phase, 'ready');
+    assert.ok(cdnRequested.includes('https://objects.githubusercontent.com/hi0/runtime.tar'));
+  } finally {
+    await new Promise<void>((resolveClose) => probeServer.close(() => resolveClose()));
     rmSync(dir, { recursive: true, force: true });
   }
 });

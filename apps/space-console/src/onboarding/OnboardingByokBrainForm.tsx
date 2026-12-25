@@ -7,7 +7,17 @@ import {
   LogOut,
   PlugZap,
 } from 'lucide-react';
-import { Alert, Badge, Button, IconButton, Input, PasswordField, SegmentedControl } from '../ui';
+import {
+  Alert,
+  Badge,
+  Button,
+  IconButton,
+  Input,
+  PasswordField,
+  RadioGroup,
+  SegmentedControl,
+  Select,
+} from '../ui';
 import { useI18n, type MessageKey } from '../i18n';
 import { useCopyFeedback } from '../lib/clipboard';
 import { hubFetch } from '../lib/hub-auth';
@@ -659,28 +669,31 @@ export function OnboardingByokBrainForm({
       }}
     >
       {/* 1. Compact Single-Row Provider Bar */}
-      <div
-        className="hi0-os-ob__prov-bar"
-        role="radiogroup"
-        aria-label={t('onboarding.os.brainCardTitle')}
-      >
-        {PRIMARY_PROVIDERS.map((id) => {
-          const isSelected = selectedProviderId === id;
-          return (
-            <button
-              key={id}
-              type="button"
-              role="radio"
-              aria-checked={isSelected}
-              className="hi0-os-ob__prov-chip"
-              data-active={isSelected || undefined}
-              onClick={() => selectProvider(id)}
-            >
-              <ProviderBrandIcon providerId={id} size={14} />
-              <span>{resolveProviderLabel(id)}</span>
-            </button>
-          );
-        })}
+      <div className="hi0-os-ob__prov-bar">
+        <RadioGroup.Root
+          className="hi0-os-ob__prov-radiogroup"
+          aria-label={t('onboarding.os.brainCardTitle')}
+          orientation="horizontal"
+          value={isMoreSelected ? '' : selectedProviderId}
+          onValueChange={(val) => {
+            if (val) selectProvider(val as ManagedProviderId);
+          }}
+        >
+          {PRIMARY_PROVIDERS.map((id) => {
+            const isSelected = selectedProviderId === id;
+            return (
+              <RadioGroup.Item
+                key={id}
+                value={id}
+                className="hi0-os-ob__prov-chip"
+                data-active={isSelected || undefined}
+              >
+                <ProviderBrandIcon providerId={id} size={14} />
+                <span>{resolveProviderLabel(id)}</span>
+              </RadioGroup.Item>
+            );
+          })}
+        </RadioGroup.Root>
 
         <div className="hi0-os-ob__more-wrap" data-active={isMoreSelected || undefined}>
           {isMoreSelected ? (
@@ -696,24 +709,20 @@ export function OnboardingByokBrainForm({
               : t('onboarding.os.moreProviders')}
           </span>
           <ChevronDown size={12} className="hi0-os-ob__more-chev" aria-hidden="true" />
-          <select
+          <Select
+            hideLabel
+            label={t('onboarding.os.moreProviders')}
             className="hi0-os-ob__more-select"
-            aria-label={t('onboarding.os.moreProviders')}
             value={isMoreSelected ? selectedProviderId : ''}
-            onChange={(ev) => {
-              const val = ev.target.value as ManagedProviderId;
+            options={[
+              { value: '', label: t('onboarding.os.moreProviders'), disabled: true },
+              ...moreOptions.map((opt) => ({ value: opt.id, label: opt.label })),
+            ]}
+            onValueChange={(value) => {
+              const val = value as ManagedProviderId;
               if (val) selectProvider(val);
             }}
-          >
-            <option value="" disabled>
-              {t('onboarding.os.moreProviders')}
-            </option>
-            {moreOptions.map((opt) => (
-              <option key={opt.id} value={opt.id}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
+          />
         </div>
       </div>
 

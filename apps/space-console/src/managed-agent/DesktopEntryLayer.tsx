@@ -12,7 +12,7 @@ import { formatAppTitle, isDesktopGuiApp, type GuestAppInfo } from '../app-catal
 import type { QuickLookOriginRect } from '../components/SpaceQuickLookOverlay';
 import { GlassCard } from '../components/liquid-glass/glass-card';
 import type { GlassOptics } from '../components/liquid-glass/glass-layer';
-import { useI18n } from '../i18n';
+import { useI18n, type MessageKey } from '../i18n';
 import {
   buildOutputThumbUrl,
   isImageOutputItem,
@@ -27,7 +27,8 @@ import {
 } from '../lib/task-history-model';
 import { formatClockTime } from '../native-apps/activity-helpers';
 import type { LiveActivityHierarchy, LiveWorkspaceOutput } from '../types/activity';
-import { InertLayer } from '../ui';
+import { ChromeButton, InertLayer } from '../ui';
+import { PlacementMenu } from './PlacementMenu';
 import type { ManagedSessionSummary } from './types';
 import './desktop-entries.css';
 
@@ -54,11 +55,26 @@ export interface DesktopEntryLayerProps {
 }
 
 export type DesktopCardId = 'tasks' | 'apps';
+type DesktopCardPresetSlot = 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right';
 export interface CardPoint {
   x: number;
   y: number;
 }
 export type DesktopCardsLayout = Record<DesktopCardId, CardPoint>;
+
+const DESKTOP_CARD_PRESET_ORDER: readonly DesktopCardPresetSlot[] = [
+  'top-left',
+  'top-right',
+  'bottom-left',
+  'bottom-right',
+];
+
+const DESKTOP_CARD_PRESET_LABEL_KEY: Record<DesktopCardPresetSlot, MessageKey> = {
+  'top-left': 'managed.widgets.slot.topLeft',
+  'top-right': 'managed.widgets.slot.topRight',
+  'bottom-left': 'managed.widgets.slot.bottomLeft',
+  'bottom-right': 'managed.widgets.slot.bottomRight',
+};
 
 export const DESKTOP_CARDS_LAYOUT_KEY = 'hi0.desktopCards.layout.v1';
 
@@ -399,6 +415,39 @@ export function resolveDesktopCardOverlap(
   };
 }
 
+export function computeDesktopCardPresetPosition(
+  preset: DesktopCardPresetSlot,
+  size: { w: number; h: number },
+  viewport: { w: number; h: number },
+): CardPoint {
+  const insetX = EDGE_MARGIN_X + 10;
+  const topY = TOP_SAFE_Y + 4;
+  const raw: CardPoint =
+    preset === 'top-left'
+      ? { x: insetX, y: topY }
+      : preset === 'top-right'
+        ? { x: viewport.w - size.w - insetX, y: topY }
+        : preset === 'bottom-left'
+          ? { x: insetX, y: viewport.h - size.h - BOTTOM_SAFE_Y }
+          : { x: viewport.w - size.w - insetX, y: viewport.h - size.h - BOTTOM_SAFE_Y };
+  return clampDesktopCardPosition(raw, size, viewport);
+}
+
+export function resolveDesktopCardPresetLayout(
+  layout: DesktopCardsLayout,
+  cardId: DesktopCardId,
+  preset: DesktopCardPresetSlot,
+  sizes: Record<DesktopCardId, { w: number; h: number }>,
+  viewport: { w: number; h: number },
+): DesktopCardsLayout {
+  const nextPoint = computeDesktopCardPresetPosition(preset, sizes[cardId], viewport);
+  const candidate: DesktopCardsLayout = {
+    ...layout,
+    [cardId]: nextPoint,
+  };
+  return resolveDesktopCardOverlap(candidate, sizes, viewport, cardId);
+}
+
 function readPersistedLayout(): DesktopCardsLayout {
   if (typeof window === 'undefined') return DEFAULT_DESKTOP_CARDS_LAYOUT;
   try {
@@ -484,7 +533,19 @@ export function DesktopEntryLayer({
   layoutRef.current = layout;
 
   const [draggingId, setDraggingId] = useState<DesktopCardId | null>(null);
+  const [placementMenuCardId, setPlacementMenuCardId] = useState<DesktopCardId | null>(null);
   const [failedThumbs, setFailedThumbs] = useState<Record<string, boolean>>({});
+  const placementTriggerRefs = useRef<Record<DesktopCardId, HTMLButtonElement | null>>({
+    tasks: null,
+    apps: null,
+  });
+  const activePlacementTriggerRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    if (receded && placementMenuCardId !== null) {
+      setPlacementMenuCardId(null);
+    }
+  }, [receded, placementMenuCardId]);
 
   const suppressClickUntilRef = useRef(0);
   const dragSessionRef = useRef<{
@@ -744,6 +805,75 @@ export function DesktopEntryLayer({
   const isClickSuppressed = () =>
     typeof performance !== 'undefined' && performance.now() < suppressClickUntilRef.current;
 
+  const getCurrentCardSizes = useCallback((): Record<DesktopCardId, { w: number; h: number }> => {
+    const measure = (id: DesktopCardId) => {
+      const el = cardSlotRefs.current[id];
+      return {
+        w: el?.offsetWidth || CARD_WIDTH,
+        h: el?.offsetHeight || DEFAULT_CARD_HEIGHT[id],
+      };
+    };
+    return { tasks: measure('tasks'), apps: measure('apps') };
+  }, []);
+
+  const handleSelectCardPreset = useCallback(
+    (cardId: DesktopCardId, preset: DesktopCardPresetSlot) => {
+      const vp =
+        typeof window !== 'undefined'
+          ? { w: window.innerWidth, h: window.innerHeight }
+          : { w: 1440, h: 900 };
+      const nextLayout = resolveDesktopCardPresetLayout(
+        layoutRef.current,
+        cardId,
+        preset,
+        getCurrentCardSizes(),
+        vp,
+      );
+      setLayout(nextLayout);
+      persistLayout(nextLayout);
+      if (typeof window !== 'undefined') {
+        window.requestAnimationFrame(() => pingCardGlass());
+        window.setTimeout(() => pingCardGlass(), 140);
+      }
+    },
+    [getCurrentCardSizes, pingCardGlass],
+  );
+
+  const handleResetCardPositions = useCallback(() => {
+    const vp =
+      typeof window !== 'undefined'
+        ? { w: window.innerWidth, h: window.innerHeight }
+        : { w: 1440, h: 900 };
+    const nextLayout = resolveDesktopCardOverlap(
+      DEFAULT_DESKTOP_CARDS_LAYOUT,
+      getCurrentCardSizes(),
+      vp,
+      'tasks',
+    );
+    setLayout(nextLayout);
+    persistLayout(nextLayout);
+    if (typeof window !== 'undefined') {
+      window.requestAnimationFrame(() => pingCardGlass());
+      window.setTimeout(() => pingCardGlass(), 140);
+    }
+  }, [getCurrentCardSizes, pingCardGlass]);
+
+  const resolveActiveCardPreset = (cardId: DesktopCardId): DesktopCardPresetSlot | null => {
+    const vp =
+      typeof window !== 'undefined'
+        ? { w: window.innerWidth, h: window.innerHeight }
+        : { w: 1440, h: 900 };
+    const size = getCurrentCardSizes()[cardId];
+    const pt = layout[cardId];
+    for (const preset of DESKTOP_CARD_PRESET_ORDER) {
+      const target = computeDesktopCardPresetPosition(preset, size, vp);
+      if (Math.abs(pt.x - target.x) <= 24 && Math.abs(pt.y - target.y) <= 24) {
+        return preset;
+      }
+    }
+    return null;
+  };
+
   if (!visible) return null;
 
   const historyTitle = t('activity.historyPanel.title');
@@ -790,31 +920,91 @@ export function DesktopEntryLayer({
           data-has-tasks={recentTasks.length > 0 ? 'true' : 'false'}
           data-unseen={unseenOutputsCount > 0 ? 'true' : undefined}
         >
-          <button
-            type="button"
-            className="hi0-dcard__head"
-            data-action="open-tasks"
-            aria-label={historyTitle}
-            onClick={() => {
-              if (isClickSuppressed()) return;
-              onOpenTaskHistory(null);
+          <div className="hi0-dcard__head-row">
+            <button
+              type="button"
+              className="hi0-dcard__head"
+              data-action="open-tasks"
+              aria-label={historyTitle}
+              onClick={() => {
+                if (isClickSuppressed()) return;
+                onOpenTaskHistory(null);
+              }}
+            >
+              <span className="hi0-dcard__title-group">
+                <span className="hi0-dcard__title">{historyTitle}</span>
+                {unseenOutputsCount > 0 ? (
+                  <span className="hi0-dcard__count tabular-nums" data-unseen="true">
+                    {unseenOutputsCount > 99 ? '99+' : unseenOutputsCount}
+                  </span>
+                ) : null}
+              </span>
+              <ChevronRight
+                size={14}
+                strokeWidth={2}
+                className="hi0-dcard__chev"
+                aria-hidden="true"
+              />
+            </button>
+            <ChromeButton
+              ref={(el) => {
+                placementTriggerRefs.current.tasks = el;
+                if (placementMenuCardId === 'tasks') {
+                  activePlacementTriggerRef.current = el;
+                }
+              }}
+              type="button"
+              className="hi0-dcard__move-btn"
+              data-action="move-card-position"
+              data-card-id="tasks"
+              data-open={placementMenuCardId === 'tasks' || undefined}
+              aria-label={t('managed.desktopEntries.moveCardAria', { card: historyTitle })}
+              aria-haspopup="menu"
+              aria-expanded={placementMenuCardId === 'tasks'}
+              aria-controls={
+                placementMenuCardId === 'tasks' ? 'hi0-dcard-placement-tasks' : undefined
+              }
+              title={t('managed.desktopEntries.moveCardAria', { card: historyTitle })}
+              onPointerDown={(ev) => ev.stopPropagation()}
+              onClick={(ev) => {
+                ev.stopPropagation();
+                if (isClickSuppressed()) return;
+                activePlacementTriggerRef.current = placementTriggerRefs.current.tasks;
+                setPlacementMenuCardId((prev) => (prev === 'tasks' ? null : 'tasks'));
+              }}
+            >
+              <LayoutGrid size={12} strokeWidth={1.9} aria-hidden="true" />
+            </ChromeButton>
+          </div>
+
+          <PlacementMenu
+            id="hi0-dcard-placement-tasks"
+            open={placementMenuCardId === 'tasks'}
+            onOpenChange={(nextOpen) => {
+              if (!nextOpen) setPlacementMenuCardId(null);
             }}
-          >
-            <span className="hi0-dcard__title-group">
-              <span className="hi0-dcard__title">{historyTitle}</span>
-              {unseenOutputsCount > 0 ? (
-                <span className="hi0-dcard__count tabular-nums" data-unseen="true">
-                  {unseenOutputsCount > 99 ? '99+' : unseenOutputsCount}
-                </span>
-              ) : null}
-            </span>
-            <ChevronRight
-              size={14}
-              strokeWidth={2}
-              className="hi0-dcard__chev"
-              aria-hidden="true"
-            />
-          </button>
+            triggerRef={activePlacementTriggerRef}
+            ariaLabel={t('managed.desktopEntries.moveCardAria', { card: historyTitle })}
+            columns={2}
+            className="hi0-dcard__placement-menu"
+            itemClassName="hi0-dcard__placement-item"
+            items={[
+              ...DESKTOP_CARD_PRESET_ORDER.map((preset) => ({
+                id: preset,
+                label: t(DESKTOP_CARD_PRESET_LABEL_KEY[preset]),
+                checked: resolveActiveCardPreset('tasks') === preset,
+                dataSlot: preset,
+                onSelect: () => handleSelectCardPreset('tasks', preset),
+              })),
+              {
+                id: 'reset',
+                label: t('managed.desktopEntries.resetPosition'),
+                fullWidth: true,
+                dataAction: 'reset-card-position',
+                onSelect: handleResetCardPositions,
+              },
+            ]}
+          />
 
           {recentTasks.length > 0 ? (
             <div className="hi0-dcard__tasks" role="list" aria-label={historyTitle}>
@@ -949,29 +1139,89 @@ export function DesktopEntryLayer({
           className="hi0-dcard hi0-dcard--apps"
           data-entry="apps"
         >
-          <button
-            type="button"
-            className="hi0-dcard__head"
-            data-action="open-launchpad"
-            aria-label={t('managed.desktopCard.openAppsAria', {
-              apps: appsLabel,
-              launchpad: launchpadLabel,
-            })}
-            onClick={() => {
-              if (isClickSuppressed()) return;
-              onOpenLaunchpad();
+          <div className="hi0-dcard__head-row">
+            <button
+              type="button"
+              className="hi0-dcard__head"
+              data-action="open-launchpad"
+              aria-label={t('managed.desktopCard.openAppsAria', {
+                apps: appsLabel,
+                launchpad: launchpadLabel,
+              })}
+              onClick={() => {
+                if (isClickSuppressed()) return;
+                onOpenLaunchpad();
+              }}
+            >
+              <span className="hi0-dcard__title-group">
+                <span className="hi0-dcard__title">{appsLabel}</span>
+              </span>
+              <ChevronRight
+                size={14}
+                strokeWidth={2}
+                className="hi0-dcard__chev"
+                aria-hidden="true"
+              />
+            </button>
+            <ChromeButton
+              ref={(el) => {
+                placementTriggerRefs.current.apps = el;
+                if (placementMenuCardId === 'apps') {
+                  activePlacementTriggerRef.current = el;
+                }
+              }}
+              type="button"
+              className="hi0-dcard__move-btn"
+              data-action="move-card-position"
+              data-card-id="apps"
+              data-open={placementMenuCardId === 'apps' || undefined}
+              aria-label={t('managed.desktopEntries.moveCardAria', { card: appsLabel })}
+              aria-haspopup="menu"
+              aria-expanded={placementMenuCardId === 'apps'}
+              aria-controls={
+                placementMenuCardId === 'apps' ? 'hi0-dcard-placement-apps' : undefined
+              }
+              title={t('managed.desktopEntries.moveCardAria', { card: appsLabel })}
+              onPointerDown={(ev) => ev.stopPropagation()}
+              onClick={(ev) => {
+                ev.stopPropagation();
+                if (isClickSuppressed()) return;
+                activePlacementTriggerRef.current = placementTriggerRefs.current.apps;
+                setPlacementMenuCardId((prev) => (prev === 'apps' ? null : 'apps'));
+              }}
+            >
+              <LayoutGrid size={12} strokeWidth={1.9} aria-hidden="true" />
+            </ChromeButton>
+          </div>
+
+          <PlacementMenu
+            id="hi0-dcard-placement-apps"
+            open={placementMenuCardId === 'apps'}
+            onOpenChange={(nextOpen) => {
+              if (!nextOpen) setPlacementMenuCardId(null);
             }}
-          >
-            <span className="hi0-dcard__title-group">
-              <span className="hi0-dcard__title">{appsLabel}</span>
-            </span>
-            <ChevronRight
-              size={14}
-              strokeWidth={2}
-              className="hi0-dcard__chev"
-              aria-hidden="true"
-            />
-          </button>
+            triggerRef={activePlacementTriggerRef}
+            ariaLabel={t('managed.desktopEntries.moveCardAria', { card: appsLabel })}
+            columns={2}
+            className="hi0-dcard__placement-menu"
+            itemClassName="hi0-dcard__placement-item"
+            items={[
+              ...DESKTOP_CARD_PRESET_ORDER.map((preset) => ({
+                id: preset,
+                label: t(DESKTOP_CARD_PRESET_LABEL_KEY[preset]),
+                checked: resolveActiveCardPreset('apps') === preset,
+                dataSlot: preset,
+                onSelect: () => handleSelectCardPreset('apps', preset),
+              })),
+              {
+                id: 'reset',
+                label: t('managed.desktopEntries.resetPosition'),
+                fullWidth: true,
+                dataAction: 'reset-card-position',
+                onSelect: handleResetCardPositions,
+              },
+            ]}
+          />
 
           <div className="hi0-dcard__apps-grid">
             {visibleApps.map((app) => {

@@ -177,6 +177,8 @@ export interface RuntimeBootstrapManagerOptions {
   directTarballSha256?: string;
   /** Optional custom fetch implementation for unit tests. */
   fetchFn?: typeof fetch;
+  /** Optional download & redirect URL allowlist validator (defaults to official Hi0 HTTPS release/CDN hosts; override only in tests using local mock servers). */
+  validateDownloadUrl?: (url: string) => boolean;
   /** Optional download idle-stall timeout in ms (defaults to 30000ms). */
   stallTimeoutMs?: number;
   /** Whether to check remote manifest freshness when a local image already exists (offline-safe). */
@@ -188,6 +190,32 @@ export interface RuntimeBootstrapManagerOptions {
 }
 
 export const DEFAULT_RUNTIME_MANIFEST_URL = 'https://dl.hi0.app/runtime/v1/manifest.json';
+
+const ALLOWED_RUNTIME_DOWNLOAD_HOSTS = new Set([
+  'dl.hi0.app',
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+]);
+
+function isAllowedRuntimeDownloadUrl(rawUrl: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'https:') return false;
+  if (parsed.username || parsed.password) return false;
+  const host = parsed.hostname.toLowerCase();
+  if (ALLOWED_RUNTIME_DOWNLOAD_HOSTS.has(host)) return true;
+  if (
+    host === 'github.com' &&
+    /^\/rowtion\/hi0(?:-computer)?\/releases\/download\//i.test(parsed.pathname)
+  ) {
+    return true;
+  }
+  return false;
+}
 export const RUNTIME_IMAGE_STATE_FILENAME = 'runtime-image-state.json';
 export const STAGED_RUNTIME_UPDATE_FILENAME = 'runtime-staged-update.json';
 export const MIN_RECOMMENDED_RUNTIME_VERSION = '1.1.0';
@@ -543,6 +571,7 @@ export class RuntimeBootstrapManager {
   private readonly directTarballUrl?: string;
   private readonly directTarballSha256?: string;
   private readonly fetchFn: typeof fetch;
+  private readonly validateDownloadUrl: (url: string) => boolean;
   private readonly stallTimeoutMs: number;
   private readonly checkRemoteFreshness: boolean;
   private readonly freshnessCheckTimeoutMs: number;
@@ -579,6 +608,42 @@ export class RuntimeBootstrapManager {
       process.env.HI0_RUNTIME_TARBALL_SHA256?.trim() ||
       undefined;
     this.fetchFn = options.fetchFn ?? proxyFetch;
+    const configuredAllowedOrigins = new Set<string>();
+    for (const candidate of [this.directTarballUrl, this.defaultManifestUrl]) {
+      if (!candidate) continue;
+      try {
+        const parsed = new URL(candidate);
+        if (
+          parsed.protocol === 'https:' &&
+          !parsed.username &&
+          !parsed.password &&
+          parsed.hostname.toLowerCase() !== '127.0.0.1' &&
+          parsed.hostname.toLowerCase() !== 'localhost' &&
+          parsed.hostname.toLowerCase() !== '[::1]'
+        ) {
+          configuredAllowedOrigins.add(parsed.origin.toLowerCase());
+        }
+      } catch {
+        // Ignore malformed URL here; start() surfaces validation error normally
+      }
+    }
+    this.validateDownloadUrl =
+      options.validateDownloadUrl ??
+      ((rawUrl: string) => {
+        if (isAllowedRuntimeDownloadUrl(rawUrl)) return true;
+        if (configuredAllowedOrigins.size === 0) return false;
+        try {
+          const parsed = new URL(rawUrl.trim());
+          return (
+            parsed.protocol === 'https:' &&
+            !parsed.username &&
+            !parsed.password &&
+            configuredAllowedOrigins.has(parsed.origin.toLowerCase())
+          );
+        } catch {
+          return false;
+        }
+      });
     this.stallTimeoutMs =
       typeof options.stallTimeoutMs === 'number' && options.stallTimeoutMs > 0
         ? options.stallTimeoutMs
@@ -1370,12 +1435,14 @@ export class RuntimeBootstrapManager {
       }
       if (isStale()) return this.getSnapshot();
 
-      const mirrors = (manifest.mirrors ?? []).filter(
-        (u): u is string => typeof u === 'string' && u.trim().length > 0,
-      );
+      const mirrors = (manifest.mirrors ?? [])
+        .filter((u): u is string => typeof u === 'string' && u.trim().length > 0)
+        .map((u) => u.trim());
       const primary = manifest.url?.trim() || '';
       const rawUrls = opts.cnMirror && mirrors.length > 0 ? [...mirrors, primary] : [primary, ...mirrors];
-      const candidateUrls = Array.from(new Set(rawUrls.filter((u) => u.length > 0)));
+      const candidateUrls = Array.from(
+        new Set(rawUrls.filter((u) => u.length > 0 && this.validateDownloadUrl(u))),
+      );
       if (candidateUrls.length === 0) {
         this.patch({
           phase: 'error',
@@ -1781,13 +1848,23 @@ export class RuntimeBootstrapManager {
     if (!chosen || typeof chosen.url !== 'string' || chosen.url.trim().length === 0) {
       throw new Error(`清单格式无效，缺少 ${targetArch} (${targetFormat}) 对应 url 字段`);
     }
+    const resolvedPrimaryUrl = chosen.url.trim();
+    if (!this.validateDownloadUrl(resolvedPrimaryUrl)) {
+      throw new Error(`清单中的下载地址不受信任：${resolvedPrimaryUrl}`);
+    }
+    const allowedMirrors = Array.isArray(chosen.mirrors)
+      ? chosen.mirrors
+          .filter((m): m is string => typeof m === 'string' && m.trim().length > 0)
+          .map((m) => m.trim())
+          .filter((m) => this.validateDownloadUrl(m))
+      : [];
     return {
       image: chosen.image || this.driver.image,
       arch: chosen.arch || targetArch,
       format: chosen.format ?? targetFormat,
       version: chosen.version,
-      url: chosen.url.trim(),
-      mirrors: Array.isArray(chosen.mirrors) ? chosen.mirrors : [],
+      url: resolvedPrimaryUrl,
+      mirrors: allowedMirrors,
       sizeBytes: typeof chosen.sizeBytes === 'number' && chosen.sizeBytes > 0 ? chosen.sizeBytes : undefined,
       sha256: typeof chosen.sha256 === 'string' ? chosen.sha256.trim() : undefined,
       compression: chosen.compression === 'gzip' ? 'gzip' : 'none',
@@ -1813,6 +1890,8 @@ export class RuntimeBootstrapManager {
       concurrency: 6,
       maxChunkRetries: 6,
       matchUrlInMeta: false,
+      validateRedirectUrl: this.validateDownloadUrl,
+      maxRedirects: 5,
       onProgress: ({ downloadedBytes, totalBytes, speedBps, etaSec }) => {
         const percent = totalBytes > 0 ? Math.min(100, Math.round((downloadedBytes / totalBytes) * 100)) : 0;
         this.patch({
@@ -1842,6 +1921,8 @@ export class RuntimeBootstrapManager {
       signal: outerSignal,
       expectedSizeBytes: manifestSizeBytes,
       resume: true,
+      validateRedirectUrl: this.validateDownloadUrl,
+      maxRedirects: 5,
       onProgress: ({ downloadedBytes, totalBytes, speedBps, etaSec }) => {
         const percent = totalBytes > 0 ? Math.min(100, Math.round((downloadedBytes / totalBytes) * 100)) : 0;
         this.patch({
@@ -1969,13 +2050,15 @@ export class RuntimeBootstrapManager {
         return;
       }
 
-      const mirrors = (remoteManifest.mirrors ?? []).filter(
-        (u): u is string => typeof u === 'string' && u.trim().length > 0,
-      );
+      const mirrors = (remoteManifest.mirrors ?? [])
+        .filter((u): u is string => typeof u === 'string' && u.trim().length > 0)
+        .map((u) => u.trim());
       const primary = remoteManifest.url?.trim() || '';
       const rawUrls =
         opts.cnMirror && mirrors.length > 0 ? [...mirrors, primary] : [primary, ...mirrors];
-      const candidateUrls = Array.from(new Set(rawUrls.filter((u) => u.length > 0)));
+      const candidateUrls = Array.from(
+        new Set(rawUrls.filter((u) => u.length > 0 && this.validateDownloadUrl(u))),
+      );
       if (candidateUrls.length === 0) {
         restoreOrIdle('idle');
         return;
@@ -2048,6 +2131,8 @@ export class RuntimeBootstrapManager {
               concurrency: 6,
               maxChunkRetries: 6,
               matchUrlInMeta: false,
+              validateRedirectUrl: this.validateDownloadUrl,
+              maxRedirects: 5,
             });
             if (!usedParallel) {
               const res = await downloadSingleStream({
@@ -2058,6 +2143,8 @@ export class RuntimeBootstrapManager {
                 signal,
                 expectedSizeBytes: remoteManifest.sizeBytes ?? 0,
                 resume: true,
+                validateRedirectUrl: this.validateDownloadUrl,
+                maxRedirects: 5,
               });
               if (res.totalBytes > 0 && res.downloadedBytes < res.totalBytes) {
                 throw new Error(`Incomplete background download (${res.downloadedBytes}/${res.totalBytes})`);

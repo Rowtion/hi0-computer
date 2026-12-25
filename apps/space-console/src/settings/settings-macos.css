@@ -747,6 +747,93 @@
   outline-offset: 2px;
 }
 
+.hi0-macset__copy-trigger {
+  width: auto;
+  min-width: 36px;
+  padding: 0 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+}
+
+.hi0-macset__copy-menu {
+  min-width: 248px;
+  max-width: 300px;
+  padding: 5px;
+  border-radius: var(--radius-md);
+  background: var(--hi0-card);
+  border: 1px solid var(--hi0-border-strong);
+  box-shadow: var(--hi0-shadow-float);
+  font-family: var(--font-ui);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.hi0-macset__copy-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  border: 0;
+  background: transparent;
+  color: var(--hi0-ink-strong);
+  text-align: left;
+  cursor: pointer;
+  outline: none;
+  user-select: none;
+  transition: background-color 110ms ease;
+}
+
+.hi0-macset__copy-item[data-highlighted],
+.hi0-macset__copy-item:hover {
+  background: var(--hi0-control-hover);
+}
+
+.hi0-macset__copy-item[data-disabled] {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.hi0-macset__copy-item-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-top: 1px;
+  color: var(--hi0-ink-secondary);
+  flex-shrink: 0;
+}
+
+.hi0-macset__copy-item-body {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.hi0-macset__copy-item-title {
+  font-size: 12.5px;
+  font-weight: 520;
+  line-height: 1.3;
+  color: var(--hi0-ink-strong);
+}
+
+.hi0-macset__copy-item-sub {
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--hi0-ink-tertiary);
+  word-break: break-all;
+}
+
+.hi0-macset__copy-sep {
+  height: 1px;
+  margin: 3px 6px;
+  background: var(--hi0-border-subtle);
+}
+
 .hi0-macset__inline-pill {
   display: inline-flex;
   align-items: center;
@@ -1495,9 +1582,31 @@
   font-size: 13px;
 }
 
-/* ── Destructive Reset Container Confirmation Overlay ── */
+/* ── Destructive Confirmation OverlayDialog ── */
 
-/* In-Place Expanding Confirmation Card (DESIGN.md: prefer inline morph over modal backdrop) */
+.hi0-macset__confirm-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 4460;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: var(--hi0-overlay-scrim, rgb(8 11 16 / 0.45));
+}
+
+.hi0-macset__confirm-dialog {
+  width: min(440px, calc(100vw - 32px));
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--hi0-border-strong);
+  box-shadow: var(--hi0-shadow-float);
+}
+
+.hi0-macset__confirm-dialog--wide {
+  width: min(500px, calc(100vw - 32px));
+}
+
 .hi0-macset__inline-confirm-wrap {
   overflow: hidden;
   border-top: 1px solid var(--hi0-border-subtle);
@@ -2635,11 +2744,33 @@
   border-top: none;
 }
 
+.hi0-macset__diag-item-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.hi0-macset__diag-item-main {
+  flex: 1 1 220px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.hi0-macset__diag-item-cta {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+}
+
 .hi0-macset__diag-item-top {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .hi0-macset__diag-detail {
@@ -2647,6 +2778,14 @@
   font-size: 12px;
   line-height: 1.48;
   color: var(--hi0-ink-secondary);
+  overflow-wrap: anywhere;
+}
+
+.hi0-macset__diag-guidance {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--hi0-ink);
   overflow-wrap: anywhere;
 }
 

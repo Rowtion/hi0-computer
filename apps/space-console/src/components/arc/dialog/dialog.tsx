@@ -7,6 +7,7 @@ import { AnimatePresence, m, useReducedMotion } from "motion/react";
 import type { Transition } from "motion/react";
 import { X } from "lucide-react";
 import { motionTokens } from "../motion-tokens";
+import { OverlayDragStrip } from "../../OverlayDragStrip";
 import styles from "./dialog.module.css";
 
 /** Mirrors the open state so the content can stay mounted while it animates out, and retarget mid-flight if it is reopened or closed early. */
@@ -34,6 +35,8 @@ export interface DialogContentProps extends ComponentPropsWithoutRef<typeof Dial
   overlayClassName?: string;
   /** Set false to omit the backdrop overlay (e.g. opaque fullscreen views). */
   showOverlay?: boolean;
+  /** Optional z-index override for the top native-shell OverlayDragStrip (defaults to 5002). */
+  dragStripZIndex?: number;
   children: ReactNode;
   /** Localized accessible name for the close control. */
   closeLabel?: string;
@@ -58,6 +61,7 @@ export function DialogContent({
   layout = "modal",
   overlayClassName,
   showOverlay = true,
+  dragStripZIndex = 5002,
   children,
   className,
   closeLabel = "Close dialog",
@@ -71,6 +75,11 @@ export function DialogContent({
   const change = useRef({ open, at: 0 });
   useLayoutEffect(() => { change.current = { open, at: performance.now() }; }, [open]);
   const pressOutside: DialogContentProps["onPointerDownOutside"] = event => {
+    const target = (event.detail?.originalEvent?.target ?? event.target) as Element | null;
+    if (target?.closest?.(".hi0-overlay-drag-strip")) {
+      event.preventDefault();
+      return;
+    }
     onPointerDownOutside?.(event);
     if (open !== null && (!change.current.open || event.detail.originalEvent.timeStamp < change.current.at)) event.preventDefault();
   };
@@ -110,6 +119,7 @@ export function DialogContent({
   if (open === null) return wrapPortal(
     <>
       {showOverlay ? <DialogPrimitive.Overlay className={`${overlayClasses} ${styles.keyframes}`}/> : null}
+      {showOverlay ? <OverlayDragStrip zIndex={dragStripZIndex} /> : null}
       <DialogPrimitive.Content {...props} onPointerDownOutside={pressOutside} className={`${classes} ${styles.keyframes}`}>{inner}</DialogPrimitive.Content>
     </>,
   );
@@ -119,6 +129,7 @@ export function DialogContent({
     {open && wrapPortal(
       <>
         {showOverlay ? <DialogPrimitive.Overlay asChild forceMount><m.div className={overlayClasses} initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0, transition: reduced ? fade : leave }} transition={reduced ? fade : { duration: motionTokens.duration.standard, ease: [...motionTokens.ease.enter] }}/></DialogPrimitive.Overlay> : null}
+        {showOverlay ? <OverlayDragStrip zIndex={dragStripZIndex} /> : null}
         <DialogPrimitive.Content {...props} onPointerDownOutside={pressOutside} asChild forceMount>
           <m.div
             className={classes}
@@ -179,9 +190,12 @@ export function OverlayDialog({
   useLayoutEffect(() => {
     change.current = { open, at: performance.now() };
     if (open && !wasOpenRef.current) {
+      const active = typeof document !== "undefined" ? document.activeElement : null;
       previousFocusRef.current =
-        typeof document !== "undefined" && document.activeElement instanceof HTMLElement
-          ? document.activeElement
+        active instanceof HTMLElement &&
+        active !== document.body &&
+        active !== document.documentElement
+          ? active
           : null;
     }
     wasOpenRef.current = open;

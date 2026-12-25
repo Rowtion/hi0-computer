@@ -200,3 +200,60 @@ test('ExternalAgentAccessRow displays 3-state live handshake status in Settings'
   assert.match(extRowSrc, /settings\.mcp\.status\.awaitingHandshake/);
   assert.match(extRowSrc, /settings\.mcp\.status\.notConnected/);
 });
+
+test('Settings MCP snippet copy builds authenticated standard and VS Code JSON and wires token provisioning popover', async () => {
+  const { buildAuthenticatedMcpSnippet } = await import('../src/settings/mcp-snippet');
+
+  const standardRaw = buildAuthenticatedMcpSnippet(
+    'standard',
+    'http://127.0.0.1:1108/mcp',
+    'hi0_u_test_token_123',
+  );
+  const standardJson = JSON.parse(standardRaw) as {
+    mcpServers: { hi0: { type: string; url: string; headers: { Authorization: string } } };
+  };
+  assert.deepEqual(standardJson, {
+    mcpServers: {
+      hi0: {
+        type: 'http',
+        url: 'http://127.0.0.1:1108/mcp',
+        headers: {
+          Authorization: 'Bearer hi0_u_test_token_123',
+        },
+      },
+    },
+  });
+
+  const vscodeRaw = buildAuthenticatedMcpSnippet(
+    'vscode',
+    'http://127.0.0.1:1108/mcp',
+    'hi0_u_test_token_456',
+  );
+  const vscodeJson = JSON.parse(vscodeRaw) as {
+    servers: { hi0: { type: string; url: string; headers: { Authorization: string } } };
+  };
+  assert.deepEqual(vscodeJson, {
+    servers: {
+      hi0: {
+        type: 'http',
+        url: 'http://127.0.0.1:1108/mcp',
+        headers: {
+          Authorization: 'Bearer hi0_u_test_token_456',
+        },
+      },
+    },
+  });
+
+  const extRowSrc = readFileSync(
+    resolve(consoleRoot, 'src/settings/ExternalAgentAccessRow.tsx'),
+    'utf8',
+  );
+  assert.match(extRowSrc, /buildAuthenticatedMcpSnippet/);
+  assert.match(extRowSrc, /\/api\/users/);
+  assert.match(extRowSrc, /\/rotate-token/);
+  assert.match(extRowSrc, /data-action="copy-mcp-standard"/);
+  assert.match(extRowSrc, /data-action="copy-mcp-vscode"/);
+  assert.match(extRowSrc, /data-action="copy-mcp-bare-url"/);
+  assert.match(extRowSrc, /data-action="open-connect-ai-apps"/);
+  assert.doesNotMatch(extRowSrc, /console\.log|console\.info|console\.debug/);
+});

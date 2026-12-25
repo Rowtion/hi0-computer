@@ -25,7 +25,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Lint PowerShell scripts (PSScriptAnalyzer)
         shell: pwsh
@@ -45,9 +45,9 @@ jobs:
             exit 1
           }
 
-      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version
           cache: pnpm
@@ -74,11 +74,11 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version
           cache: pnpm
@@ -127,15 +127,42 @@ jobs:
 
       - name: Ensure Inno Setup 6 compiler (ISCC) is available
         shell: pwsh
+        env:
+          INNO_SETUP_VERSION: '6.7.4'
+          INNO_SETUP_URL: 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe'
+          INNO_SETUP_SHA256: 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c'
         run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
           $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue
           if (-not $iscc) {
             $defaultIscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
             if (Test-Path $defaultIscc) {
               Write-Host "Using preinstalled Inno Setup 6: $defaultIscc"
             } else {
-              Write-Host "Installing Inno Setup 6 via Chocolatey..."
-              choco install innosetup -y --no-progress
+              Write-Host "Installing Inno Setup $($env:INNO_SETUP_VERSION) from official release with SHA-256 verification..."
+              $installerPath = Join-Path $env:RUNNER_TEMP "innosetup-$($env:INNO_SETUP_VERSION).exe"
+              try {
+                Invoke-WebRequest -Uri $env:INNO_SETUP_URL -OutFile $installerPath -MaximumRetryCount 3 -RetryIntervalSec 5
+                $actualSha256 = (Get-FileHash -Path $installerPath -Algorithm SHA256).Hash.ToLowerInvariant()
+                $expectedSha256 = $env:INNO_SETUP_SHA256.ToLowerInvariant()
+                if ($actualSha256 -ne $expectedSha256) {
+                  throw "Inno Setup installer SHA-256 mismatch: expected $expectedSha256, got $actualSha256"
+                }
+                Write-Host "Verified Inno Setup $($env:INNO_SETUP_VERSION) SHA-256: $actualSha256"
+                $proc = Start-Process -FilePath $installerPath -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/ALLUSERS') -Wait -PassThru
+                if ($proc.ExitCode -ne 0) {
+                  throw "Inno Setup installer exited with code $($proc.ExitCode)"
+                }
+                if (-not (Test-Path $defaultIscc)) {
+                  throw "Expected Inno Setup 6 compiler not found after installation: $defaultIscc"
+                }
+                Write-Host "Installed Inno Setup $($env:INNO_SETUP_VERSION): $defaultIscc"
+              } finally {
+                if (Test-Path $installerPath) {
+                  Remove-Item -Force -Path $installerPath -ErrorAction SilentlyContinue
+                }
+              }
             }
           } else {
             Write-Host "Using Inno Setup compiler on PATH: $($iscc.Source)"
@@ -153,14 +180,14 @@ jobs:
         if: >-
           github.event_name == 'workflow_dispatch' ||
           (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')))
-        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
             dist/Hi0-*-win-x64-setup.exe
             dist/Hi0-*-win-x64-portable.zip
 
       - name: Upload Windows artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: hi0-windows-x64
           path: |
@@ -176,10 +203,10 @@ jobs:
     timeout-minutes: 10
     if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.build_runtime_image)
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup uv
-        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.13.15"
           enable-cache: true
@@ -206,13 +233,13 @@ jobs:
     needs: [test-container]
     if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.build_runtime_image)
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Build hi0-runtime:v1 (linux/amd64)
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: container
           file: container/Containerfile
@@ -333,7 +360,7 @@ jobs:
 
       - name: Upload linux/amd64 runtime release assets artifact
         if: github.event_name == 'workflow_dispatch' && inputs.build_runtime_image
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: hi0-runtime-linux-amd64-release-assets
           path: |
@@ -346,7 +373,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload linux/amd64 runtime manifest artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: hi0-runtime-linux-amd64-manifest
           path: dist/release/runtime/v1/manifest.json
@@ -364,7 +391,7 @@ jobs:
       attestations: write
     steps:
       - name: Download linux/amd64 runtime release assets
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: hi0-runtime-linux-amd64-release-assets
           path: release-assets
@@ -412,7 +439,7 @@ jobs:
           PY
 
       - name: Attest Linux amd64 runtime build provenance
-        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
             release-assets/hi0-runtime-v1-amd64.tar.gz
