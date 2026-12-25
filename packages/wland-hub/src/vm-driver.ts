@@ -935,6 +935,8 @@ export abstract class BaseHttpGuestVmDriver {
   private systemStartedCache: { expiresAt: number } | null = null;
   private pendingSystemStarted: Promise<void> | null = null;
   private vmRunningCache: { value: boolean; expiresAt: number } | null = null;
+  private cdpTargetsUnsupported = false;
+  private cdpTargetsCacheGeneration = 0;
 
   protected appliedCpus: number;
   protected appliedMemory: string;
@@ -1206,8 +1208,14 @@ export abstract class BaseHttpGuestVmDriver {
     return Boolean(this.systemStartedCache && this.isProbeCacheFresh(this.systemStartedCache.expiresAt));
   }
 
+  isCdpTargetsKnownUnsupported(): boolean {
+    return this.cdpTargetsUnsupported;
+  }
+
   invalidateProbeCache(opts?: { keepEngine?: boolean }): void {
     this.vmRunningCache = null;
+    this.cdpTargetsUnsupported = false;
+    this.cdpTargetsCacheGeneration += 1;
     if (!opts?.keepEngine) {
       this.engineDiagnosticsCache = null;
       this.pendingEngineDiagnostics = null;
@@ -2016,12 +2024,22 @@ export abstract class BaseHttpGuestVmDriver {
 
   async cdpTargets(cdpPort?: number): Promise<CdpTarget[]> {
     const validPort = this.validateOptionalCdpPort(cdpPort);
+    if (this.cdpTargetsUnsupported) {
+      return [];
+    }
+    const generation = this.cdpTargetsCacheGeneration;
     const query = validPort !== undefined ? `?port=${encodeURIComponent(String(validPort))}` : '';
     const res = await fetch(`http://127.0.0.1:${this.launcherPort}/cdp/targets${query}`, {
       headers: this.launcherHeaders(),
       signal: AbortSignal.timeout(5_000),
     });
     if (!res.ok) {
+      if (
+        (res.status === 404 || res.status === 405 || res.status === 501) &&
+        generation === this.cdpTargetsCacheGeneration
+      ) {
+        this.cdpTargetsUnsupported = true;
+      }
       return [];
     }
     const body = (await res.json()) as { ok?: boolean; targets?: CdpTarget[] };
