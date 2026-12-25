@@ -275,19 +275,25 @@ test('Desktop shell exposes a single top-level main landmark with dock nav outsi
   const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
   assert.doesNotMatch(
     appSrc,
-    /className="hi0-desktop-root"[\s\S]{0,120}role="main"/,
-    '.hi0-desktop-root must not declare role="main" around <main id="hi0-main-content">',
+    /className="hi0-desktop-root"[\s\S]{0,120}(?:role="main"|aria-label=)/,
+    '.hi0-desktop-root must not declare role="main" or aria-label around the main landmark',
   );
   assert.match(
     appSrc,
-    /<DesktopWorkspaceTag[\s\S]{0,160}id=\{setupModalOpen \? undefined : 'hi0-main-content'\}/,
-    'DesktopWorkspaceTag must carry id="hi0-main-content" when setupModalOpen is false',
+    /<div\s+id=\{setupModalOpen \? undefined : 'hi0-main-content'\}\s+role=\{setupModalOpen \? undefined : 'main'\}\s+className="hi0-desktop-main"\s+aria-label=\{setupModalOpen \? undefined : 'Hi0 Computer workspace'\}/,
+    '.hi0-desktop-main must carry id="hi0-main-content", role="main", and aria-label when setupModalOpen is false',
   );
-  const closeMainIdx = appSrc.indexOf('</DesktopWorkspaceTag>');
+  const mainStartIdx = appSrc.indexOf('className="hi0-desktop-main"');
   const dockNavIdx = appSrc.indexOf('className="hi0-dock"');
   assert.ok(
-    closeMainIdx !== -1 && dockNavIdx > closeMainIdx,
-    'dock <nav> must render outside </DesktopWorkspaceTag> as a sibling landmark',
+    mainStartIdx !== -1 && dockNavIdx > mainStartIdx,
+    'dock <nav> must render after .hi0-desktop-main as a sibling landmark',
+  );
+  const betweenMainAndDock = appSrc.slice(mainStartIdx, dockNavIdx);
+  assert.match(
+    betweenMainAndDock,
+    /<\/div>\s*\n\s*\{!agentStageMode && !fullscreenWindow && !setupModalOpen \?/,
+    'dock <nav> must render outside the closing </div> of .hi0-desktop-main',
   );
 
   const activitySrc = readFileSync(resolve(consoleRoot, 'src/native-apps/Hi0ActivityApp.tsx'), 'utf8');

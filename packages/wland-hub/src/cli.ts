@@ -46,6 +46,8 @@ async function main() {
   const preferredDisplayPort = Number(process.env.HI0_VM_DISPLAY_PORT ?? (cloudLocal ? 48080 : 18080));
   const preferredLauncherPort = Number(process.env.HI0_VM_LAUNCHER_PORT ?? (cloudLocal ? 48081 : 18081));
 
+  const envVmMemory = process.env.HI0_VM_MEMORY?.trim();
+  const envVmCpus = Number(process.env.HI0_VM_CPUS);
   const vm = createVmDriver({
     vmName,
     image: process.env.HI0_VM_IMAGE ?? 'hi0-runtime:v1',
@@ -55,6 +57,8 @@ async function main() {
     workspaceDir: initialSpace.spaceDir,
     linkedFolders: initialSpace.linkedFolders,
     localMode: cloudLocal,
+    ...(envVmMemory ? { memory: envVmMemory } : {}),
+    ...(Number.isFinite(envVmCpus) && envVmCpus >= 1 ? { cpus: Math.round(envVmCpus) } : {}),
   });
 
   let initialVmRunning: boolean | undefined;
