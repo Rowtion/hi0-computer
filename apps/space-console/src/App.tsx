@@ -3959,6 +3959,7 @@ export function App() {
       {/* Layer 1: Live Transparent Rootless Wayland Workspace */}
       <WlandStage
         waylandReady={waylandReady}
+        vmLifecycleState={hubStatus.vmLifecycleState}
         systemWaking={
           !setupModalOpen &&
           isWaylandSystemWaking({
