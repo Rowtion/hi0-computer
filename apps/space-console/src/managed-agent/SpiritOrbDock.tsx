@@ -30,6 +30,7 @@ import React, {
 import type { ViewportObstacleBox } from '../components/spatial-browser-canvas';
 import { useI18n } from '../i18n';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
+import { formatTraceToolLabel } from '../lib/human-copy';
 import { hubFetch } from '../lib/hub-auth';
 import { ChromeButton, InertLayer, useLiveAnnouncer } from '../ui';
 import {
@@ -542,6 +543,7 @@ const SpiritHistoryMessageItem = memo(function SpiritHistoryMessageItem({
 }: {
   msg: ManagedMessage;
 }) {
+  const { locale } = useI18n();
   return (
     <article className={`hi0-spirit-msg hi0-spirit-msg--${msg.role}`}>
       {msg.role === 'user' ? (
@@ -561,7 +563,7 @@ const SpiritHistoryMessageItem = memo(function SpiritHistoryMessageItem({
                   ) : (
                     <Wrench size={11} aria-hidden="true" />
                   )}
-                  <span>{tr.toolName}</span>
+                  <span>{formatTraceToolLabel(tr.toolName, locale)}</span>
                 </span>
               ))}
             </div>
@@ -3545,7 +3547,7 @@ export function SpiritOrbDock({
                                 ) : (
                                   <Wrench size={11} aria-hidden="true" />
                                 )}
-                                <span>{tr.toolName}</span>
+                                <span>{formatTraceToolLabel(tr.toolName, locale)}</span>
                               </span>
                             ))}
                           </div>
