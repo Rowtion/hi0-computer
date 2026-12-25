@@ -4002,6 +4002,126 @@ print(json.dumps({{
                 proc.kill()
                 proc.wait(timeout=2.0)
 
+    def test_launch_app_returns_asynchronously_without_synchronous_sleep(self) -> None:
+        import time
+
+        sleep_cmd = [sys.executable, "-c", "import time; time.sleep(5)"]
+        builtin_entry = {
+            "id": "fast-builtin",
+            "title": "Fast Builtin",
+            "kind": "builtin",
+            "preinstalled": True,
+            "installed": True,
+            "cmd": sleep_cmd,
+        }
+        user_entry = {
+            "id": "fast-user-app",
+            "title": "Fast User App",
+            "kind": "user",
+            "preinstalled": False,
+            "installed": True,
+            "cmd": sleep_cmd,
+        }
+        by_id = {"fast-builtin": builtin_entry, "fast-user-app": user_entry}
+        procs_to_clean: list[guest_launcher.subprocess.Popen] = []
+
+        with (
+            mock.patch.object(
+                guest_launcher,
+                "_resolve_all_apps",
+                return_value=([builtin_entry, user_entry], by_id),
+            ),
+            mock.patch.object(guest_launcher, "is_entry_installed", return_value=True),
+            mock.patch.object(
+                guest_launcher,
+                "build_app_cmd",
+                side_effect=lambda _app_id, _args=None, entry=None: list(sleep_cmd),
+            ),
+            mock.patch.object(
+                guest_launcher, "_gui_env", return_value=os.environ.copy()
+            ),
+            mock.patch.object(guest_launcher, "_apply_gpu_env"),
+            mock.patch.object(guest_launcher, "ensure_workspace_subdirs"),
+        ):
+            try:
+                for app_id in ("fast-builtin", "fast-user-app"):
+                    t0 = time.monotonic()
+                    res = guest_launcher.launch_app(app_id)
+                    elapsed_ms = (time.monotonic() - t0) * 1000.0
+                    self.assertTrue(res["ok"], f"{app_id} failed: {res}")
+                    self.assertEqual(res["app"], app_id)
+                    self.assertFalse(res["alreadyRunning"])
+                    self.assertLess(
+                        elapsed_ms,
+                        100.0,
+                        f"Expected async launch for {app_id} without 150ms/850ms sleep, took {elapsed_ms:.1f}ms",
+                    )
+                    with guest_launcher.PROC_LOCK:
+                        proc = guest_launcher.PROCESSES.get(app_id)
+                    if proc is not None:
+                        procs_to_clean.append(proc)
+            finally:
+                with guest_launcher.PROC_LOCK:
+                    guest_launcher.PROCESSES.pop("fast-builtin", None)
+                    guest_launcher.PROCESSES.pop("fast-user-app", None)
+                for proc in procs_to_clean:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=2.0)
+
+    def test_launch_app_async_watcher_records_x11_incompatible_crash(self) -> None:
+        import time
+
+        x11_cmd = [
+            sys.executable,
+            "-c",
+            "import sys; sys.stderr.write('QXcbConnection: Could not connect to display\\n'); sys.exit(1)",
+        ]
+        x11_entry = {
+            "id": "async-x11-crash",
+            "title": "Async X11 App",
+            "kind": "user",
+            "preinstalled": False,
+            "installed": True,
+            "cmd": x11_cmd,
+        }
+        by_id = {"async-x11-crash": x11_entry}
+
+        with (
+            mock.patch.object(
+                guest_launcher, "_resolve_all_apps", return_value=([x11_entry], by_id)
+            ),
+            mock.patch.object(guest_launcher, "is_entry_installed", return_value=True),
+            mock.patch.object(
+                guest_launcher, "build_app_cmd", return_value=list(x11_cmd)
+            ),
+            mock.patch.object(
+                guest_launcher, "_gui_env", return_value=os.environ.copy()
+            ),
+            mock.patch.object(guest_launcher, "_apply_gpu_env"),
+            mock.patch.object(guest_launcher, "ensure_workspace_subdirs"),
+        ):
+            t0 = time.monotonic()
+            res = guest_launcher.launch_app("async-x11-crash")
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["app"], "async-x11-crash")
+            self.assertLess(elapsed_ms, 100.0)
+
+            # Background _watch_startup_crash thread should record WAYLAND_INCOMPATIBLE quickly
+            deadline = time.monotonic() + 3.0
+            issues: list[dict] = []
+            while time.monotonic() < deadline:
+                issues = guest_launcher.get_recent_launch_issues("async-x11-crash")
+                if issues:
+                    break
+                time.sleep(0.02)
+            self.assertEqual(len(issues), 1)
+            self.assertEqual(issues[0]["code"], "WAYLAND_INCOMPATIBLE")
+            self.assertIn("Async X11 App", issues[0]["error"])
+            with guest_launcher.PROC_LOCK:
+                self.assertNotIn("async-x11-crash", guest_launcher.PROCESSES)
+
 
 if __name__ == "__main__":
     unittest.main()

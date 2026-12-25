@@ -344,6 +344,7 @@ export interface LaunchAppResult {
   app?: string;
   pid?: number | null;
   alreadyRunning?: boolean;
+  forwardedArgs?: string[];
   openedUrl?: string;
   targetId?: string;
   tabId?: string;
