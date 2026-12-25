@@ -4,10 +4,10 @@ import type { MessageKey } from '../i18n';
 export type { VoiceBootstrapPhase };
 
 /** Duration of the abyss veil opacity fade and orb dock return transition (ms). */
-export const DAWN_REVEAL_DURATION_MS = 900;
+export const DAWN_REVEAL_DURATION_MS = 1_050;
 
-/** Silence wait after the opening greeting finishes before unveiling automatically (ms). */
-export const DAWN_POST_FIRST_TURN_SILENCE_MS = 5_000;
+/** Brief opening-speech beat in the dark abyss before unveiling smoothly mid-greeting once runtime is ready (ms). */
+export const DAWN_ABYSS_GREETING_BEAT_MS = 3_200;
 
 /** Quiet pause in `docked_missions` before gently hinting at the try-me mission capsules (ms). */
 export const DOCKED_QUIET_PAUSE_MS = 6_500;
@@ -15,28 +15,26 @@ export const DOCKED_QUIET_PAUSE_MS = 6_500;
 interface DawnReadinessInput {
   phase: VoiceBootstrapPhase;
   runtimeReady: boolean;
+  greetingBeatElapsed: boolean;
   firstTurnCompleted: boolean;
-  userInteractionCount: number;
   identitySaved: boolean;
   dawnApplied: boolean;
-  silenceAfterFirstTurnElapsed: boolean;
 }
 
 /**
  * Pure gate controlling the Act 1 (`abyss`) -> Act 2 (`revealing`) dawn transition.
- * Strictly forbids blind timer unveils mid-greeting: requires BOTH `runtimeReady`
- * AND `firstTurnCompleted`, plus either user engagement (`userInteractionCount > 0` /
- * `identitySaved` / `dawnApplied`) or 5s of post-greeting silence.
+ * Once `runtimeReady` is true and the opening greeting has played for its initial abyss beat
+ * (or finished / triggered `dawn_applied` / `identity_saved`), smoothly lifts the black veil
+ * and docks the orb to the bottom bar without interrupting ongoing speech.
  */
 export function shouldTriggerDawnReveal(input: DawnReadinessInput): boolean {
   if (input.phase !== 'abyss') return false;
   if (!input.runtimeReady) return false;
-  if (!input.firstTurnCompleted) return false;
   return (
-    input.userInteractionCount > 0 ||
+    input.greetingBeatElapsed ||
+    input.firstTurnCompleted ||
     input.identitySaved ||
-    input.dawnApplied ||
-    input.silenceAfterFirstTurnElapsed
+    input.dawnApplied
   );
 }
 

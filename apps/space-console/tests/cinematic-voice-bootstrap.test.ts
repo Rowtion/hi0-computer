@@ -5,7 +5,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   BOOTSTRAP_TRY_MISSIONS,
-  DAWN_POST_FIRST_TURN_SILENCE_MS,
+  DAWN_ABYSS_GREETING_BEAT_MS,
   DAWN_REVEAL_DURATION_MS,
   canStartDirectWake,
   evaluateAbyssBootstrapPoll,
@@ -18,101 +18,77 @@ import {
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SRC = resolve(HERE, '../src');
 
-test('shouldTriggerDawnReveal strictly gates Act 1 -> Act 2 on runtimeReady AND firstTurnCompleted', () => {
-  // Never unveil during opening greeting even if runtime is ready and user spoke
+test('shouldTriggerDawnReveal smoothly unveils mid-greeting once runtimeReady and initial abyss speech beat complete', () => {
+  // Never unveil before opening speech beat has played if turn/tools have not fired yet
   assert.equal(
     shouldTriggerDawnReveal({
       phase: 'abyss',
       runtimeReady: true,
+      greetingBeatElapsed: false,
       firstTurnCompleted: false,
-      userInteractionCount: 1,
-      identitySaved: true,
-      dawnApplied: true,
-      silenceAfterFirstTurnElapsed: true,
+      identitySaved: false,
+      dawnApplied: false,
     }),
     false,
   );
 
-  // Never unveil while runtime is not ready even after first turn & user interaction
+  // Never unveil while runtime is not ready even after greeting beat & tools
   assert.equal(
     shouldTriggerDawnReveal({
       phase: 'abyss',
       runtimeReady: false,
+      greetingBeatElapsed: true,
       firstTurnCompleted: true,
-      userInteractionCount: 2,
       identitySaved: true,
       dawnApplied: true,
-      silenceAfterFirstTurnElapsed: true,
     }),
     false,
   );
 
-  // Never unveil immediately after first turn if user has neither interacted nor paused 5s
+  // Smoothly unveil mid-greeting once runtimeReady + greetingBeatElapsed (without waiting for sentence end)
   assert.equal(
     shouldTriggerDawnReveal({
       phase: 'abyss',
       runtimeReady: true,
-      firstTurnCompleted: true,
-      userInteractionCount: 0,
+      greetingBeatElapsed: true,
+      firstTurnCompleted: false,
       identitySaved: false,
       dawnApplied: false,
-      silenceAfterFirstTurnElapsed: false,
-    }),
-    false,
-  );
-
-  // Unveil once runtimeReady + firstTurnCompleted + user interaction
-  assert.equal(
-    shouldTriggerDawnReveal({
-      phase: 'abyss',
-      runtimeReady: true,
-      firstTurnCompleted: true,
-      userInteractionCount: 1,
-      identitySaved: false,
-      dawnApplied: false,
-      silenceAfterFirstTurnElapsed: false,
     }),
     true,
   );
 
-  // Unveil once runtimeReady + firstTurnCompleted + identity_saved tool
+  // Also unveil if firstTurnCompleted, identitySaved, or dawnApplied finishes early with runtimeReady
   assert.equal(
     shouldTriggerDawnReveal({
       phase: 'abyss',
       runtimeReady: true,
+      greetingBeatElapsed: false,
       firstTurnCompleted: true,
-      userInteractionCount: 0,
+      identitySaved: false,
+      dawnApplied: false,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldTriggerDawnReveal({
+      phase: 'abyss',
+      runtimeReady: true,
+      greetingBeatElapsed: false,
+      firstTurnCompleted: false,
       identitySaved: true,
       dawnApplied: false,
-      silenceAfterFirstTurnElapsed: false,
     }),
     true,
   );
-
-  // Unveil once runtimeReady + firstTurnCompleted + dawn_applied tool
   assert.equal(
     shouldTriggerDawnReveal({
       phase: 'abyss',
       runtimeReady: true,
-      firstTurnCompleted: true,
-      userInteractionCount: 0,
+      greetingBeatElapsed: false,
+      firstTurnCompleted: false,
       identitySaved: false,
       dawnApplied: true,
-      silenceAfterFirstTurnElapsed: false,
-    }),
-    true,
-  );
-
-  // Unveil once runtimeReady + firstTurnCompleted + 5s post-turn silence
-  assert.equal(
-    shouldTriggerDawnReveal({
-      phase: 'abyss',
-      runtimeReady: true,
-      firstTurnCompleted: true,
-      userInteractionCount: 0,
-      identitySaved: false,
-      dawnApplied: false,
-      silenceAfterFirstTurnElapsed: true,
     }),
     true,
   );
@@ -122,17 +98,16 @@ test('shouldTriggerDawnReveal strictly gates Act 1 -> Act 2 on runtimeReady AND 
     shouldTriggerDawnReveal({
       phase: 'revealing',
       runtimeReady: true,
+      greetingBeatElapsed: true,
       firstTurnCompleted: true,
-      userInteractionCount: 1,
       identitySaved: true,
       dawnApplied: true,
-      silenceAfterFirstTurnElapsed: true,
     }),
     false,
   );
 
-  assert.equal(DAWN_REVEAL_DURATION_MS, 900);
-  assert.equal(DAWN_POST_FIRST_TURN_SILENCE_MS, 5_000);
+  assert.equal(DAWN_REVEAL_DURATION_MS, 1_050);
+  assert.equal(DAWN_ABYSS_GREETING_BEAT_MS, 3_200);
   assert.equal(BOOTSTRAP_TRY_MISSIONS.length, 3);
 });
 
@@ -178,7 +153,7 @@ test('Single-Orb / Single-Voice-Hook architecture invariants hold across App, Sp
   assert.equal(abyssSection.includes('backdrop-filter'), false);
   assert.ok(stageCss.includes('translate3d(0, calc(-44vh + 50%), 0) scale(2.5)'));
 
-  // Hi0Onboarding Act 0 never redirects to gemini-models pricing table, and exempts error/needsReboot states
+  // Hi0Onboarding Act 0 never redirects to gemini-models pricing table or legacy 4-row download card, and exempts needsReboot
   assert.equal(onboardingSrc.includes("setSetupStep('gemini-models')"), false);
   assert.ok(onboardingSrc.includes('handleVerifyGeminiKeyAndWake'));
   assert.ok(onboardingSrc.includes('data-action="wake-with-voice"'));
@@ -186,7 +161,7 @@ test('Single-Orb / Single-Voice-Hook architecture invariants hold across App, Sp
   const act0GateIdx = onboardingSrc.indexOf('const showAct0KeyGate');
   assert.ok(act0GateIdx >= 0);
   const act0GateSlice = onboardingSrc.slice(act0GateIdx, act0GateIdx + 240);
-  assert.ok(act0GateSlice.includes('!isError'));
+  assert.equal(act0GateSlice.includes('!isError'), false);
   assert.ok(act0GateSlice.includes('!bootstrap?.needsReboot'));
 
   // Fix 2: Deterministic single-command mission launch (no dual text.input + mission_running race)
@@ -223,6 +198,18 @@ test('Single-Orb / Single-Voice-Hook architecture invariants hold across App, Sp
   // Completion strips ?onboarding=1 via stripOnboardingQueryParam & history.replaceState
   assert.ok(appSrc.includes('stripOnboardingQueryParam'));
   assert.ok(appSrc.includes('history.replaceState'));
+
+  // Video audit polish: styled & abyss-hidden wallpaper credit, mid-greeting dawn beat, speaking-only anti-false-barge-in gate, and 100% shared native renderNativeCapsuleForm
+  const consoleCss = readFileSync(resolve(SRC, 'console.css'), 'utf8');
+  assert.ok(consoleCss.includes('.hi0-wallpaper-credit'));
+  assert.ok(appSrc.includes("voiceBootstrapPhase !== 'abyss' ? <WallpaperCredit /> : null"));
+  assert.ok(dockSrc.includes('DAWN_ABYSS_GREETING_BEAT_MS'));
+  assert.ok(dockSrc.includes('const renderNativeCapsuleForm = () => ('));
+  assert.equal(dockSrc.includes('hi0-spirit-bootstrap-capsule'), false);
+  assert.equal(stageCss.includes('hi0-spirit-bootstrap-capsule'), false);
+  assert.ok(voiceSrc.includes('const inSpeakerGuardWindow ='));
+  assert.ok(voiceSrc.includes('if (!inSpeakerGuardWindow)'));
+  assert.ok(voiceSrc.includes('dispatchGatedMicPcm'));
 });
 
 test('isAct0EngineCheckPending and canStartDirectWake gate Act 0 wake on verified engine readiness', () => {

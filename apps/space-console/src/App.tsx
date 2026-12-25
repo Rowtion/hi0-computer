@@ -399,6 +399,16 @@ export function App() {
   }>({ ready: false, percent: 0 });
   const spiritOrbDockRef = useRef<SpiritOrbDockHandle | null>(null);
   const silentBackgroundMissionRef = useRef<boolean>(false);
+  const onboardingWakeExitTimerRef = useRef<number | null>(null);
+
+  useEffect(
+    () => () => {
+      if (onboardingWakeExitTimerRef.current !== null) {
+        window.clearTimeout(onboardingWakeExitTimerRef.current);
+      }
+    },
+    [],
+  );
 
   const openOnboardingSetup = useCallback(
     (step: OnboardingSetupStep = 'login') => {
@@ -2894,12 +2904,15 @@ export function App() {
   }, [refreshStatus, setOsOnboardingOpen]);
 
   // Poll real runtime readiness while in Act 1 (`abyss`) so SpiritOrbDock can render the 1px SVG
-  // progress arc, strictly gate Act 2 dawn reveal on real `runtimeReady === true`, and route late
-  // WSL2/runtime failures back to Hi0Onboarding recovery UI.
+  // progress arc, strictly gate Act 2 dawn reveal on real `runtimeReady === true` (with zero
+  // redundant App re-renders when state is unchanged), and route late WSL2/runtime failures back
+  // to Hi0Onboarding recovery UI.
   useEffect(() => {
     if (voiceBootstrapPhase !== 'abyss') return;
     if (waylandReady || voiceBootstrapRuntime.ready) {
-      setVoiceBootstrapRuntime({ ready: true, percent: 100 });
+      setVoiceBootstrapRuntime((prev) =>
+        prev.ready && prev.percent === 100 ? prev : { ready: true, percent: 100 },
+      );
       return;
     }
     let cancelled = false;
@@ -2924,7 +2937,11 @@ export function App() {
           handleAbortVoiceBootstrapToOnboarding();
           return;
         }
-        setVoiceBootstrapRuntime({ ready: outcome.ready, percent: outcome.percent });
+        setVoiceBootstrapRuntime((prev) =>
+          prev.ready === outcome.ready && prev.percent === outcome.percent
+            ? prev
+            : { ready: outcome.ready, percent: outcome.percent },
+        );
       } catch {
         // Retry next interval
       }
@@ -2932,7 +2949,7 @@ export function App() {
     void poll();
     const timer = window.setInterval(() => {
       void poll();
-    }, 600);
+    }, 900);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
@@ -2976,11 +2993,26 @@ export function App() {
       const readyNow = Boolean(opts.runtimeReady || waylandReady);
       setVoiceBootstrapRuntime({ ready: readyNow, percent: readyNow ? 100 : 12 });
       setOnboardingStepReq((prev) => ({ ...prev, reconfigure: false }));
-      setOsOnboardingOpen(false);
-      setOnboardingDefaultDir(null);
       setVoiceBootstrapPhase('abyss');
       // Synchronously start single-orb live voice inside the originating user click stack
       spiritOrbDockRef.current?.startBootstrapVoice({ silent: Boolean(opts.silent) });
+      // Allow Hi0Onboarding's `data-waking="true"` theater-dim dissolve (560ms) to crossfade
+      // smoothly into `#05070B` before unmounting, avoiding an abrupt 0ms white-to-black flash.
+      if (onboardingWakeExitTimerRef.current !== null) {
+        window.clearTimeout(onboardingWakeExitTimerRef.current);
+      }
+      const prefersReduce =
+        typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      onboardingWakeExitTimerRef.current = window.setTimeout(
+        () => {
+          onboardingWakeExitTimerRef.current = null;
+          setOsOnboardingOpen(false);
+          setOnboardingDefaultDir(null);
+        },
+        prefersReduce ? 150 : 560,
+      );
       void refreshMcpClients();
       void refreshStatus();
       void managedAgent.refreshStatus();
@@ -3608,13 +3640,10 @@ export function App() {
     );
   }
 
-  const DesktopWorkspaceTag = setupModalOpen ? 'div' : 'main';
-
   return (
     <IntelligentUiActionProvider handlers={intelligentUiActions}>
     <div
       className="hi0-desktop-root"
-      role="main"
       aria-label="Hi0 Computer workspace"
       data-agent-active={agentActive}
       data-agent-stage={agentStageMode}
@@ -3644,8 +3673,9 @@ export function App() {
       <WallpaperLayer theme={theme} />
       <div className="hi0-wallpaper-scrim" aria-hidden="true" />
 
-      <DesktopWorkspaceTag
+      <div
         id={setupModalOpen ? undefined : 'hi0-main-content'}
+        role={setupModalOpen ? undefined : 'main'}
         className="hi0-desktop-main"
         tabIndex={setupModalOpen ? undefined : -1}
         aria-hidden={setupModalOpen || undefined}
@@ -3654,14 +3684,15 @@ export function App() {
         {!setupModalOpen ? (
           <VisuallyHidden as="h1">{t('shell.desktopHeading')}</VisuallyHidden>
         ) : null}
-        <WallpaperCredit />
+        {!setupModalOpen && voiceBootstrapPhase !== 'abyss' ? <WallpaperCredit /> : null}
 
         {/* Layer 0.5: Native Draggable Liquid Glass Desktop Cards (Historical Tasks + Apps) & Wallpaper Widgets */}
         {!embedMode ? (
           <>
             <DesktopEntryLayer
-              visible={managedStageBarVisible && voiceBootstrapPhase !== 'abyss'}
+              visible={managedStageBarVisible || voiceBootstrapPhase !== 'inactive'}
               receded={
+                voiceBootstrapPhase === 'abyss' ||
                 browserCanvasSummary.overviewActive ||
                 activityFullscreenOpen ||
                 launcherOpen ||
@@ -4161,7 +4192,7 @@ export function App() {
           />
         </>
       ) : null}
-      </DesktopWorkspaceTag>
+      </div>
 
       {!agentStageMode && !fullscreenWindow && !setupModalOpen ? (
         <ChromeButton
@@ -4755,6 +4786,12 @@ export function App() {
               void refreshMcpClients();
               void refreshStatus();
               void managedAgent.refreshStatus();
+            }}
+            onPrepareVoiceBootstrap={(opts) => {
+              spiritOrbDockRef.current?.prepareBootstrapAudio(opts);
+            }}
+            onCancelVoiceBootstrapPrep={() => {
+              spiritOrbDockRef.current?.cancelBootstrapAudioPrep();
             }}
             onStartVoiceBootstrap={handleStartVoiceBootstrap}
             onStartVoiceSession={() => {
