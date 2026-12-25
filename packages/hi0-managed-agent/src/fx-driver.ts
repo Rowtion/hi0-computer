@@ -65,6 +65,8 @@ export interface ManagedSessionBudgetSnapshot {
 
 export const ASK_USER_QUESTIONS_TOOL_NAME = 'ask_user_questions';
 export const DEFAULT_TURN_HEARTBEAT_INTERVAL_MS = 2_500;
+const DEFAULT_USER_QUESTION_TIMEOUT_MS = 30 * 60 * 1_000;
+const DEFAULT_BUDGET_PROMPT_TIMEOUT_MS = 30 * 60 * 1_000;
 
 export interface ManagedLiveToolActivitySnapshot {
   phaseTitle?: string;
@@ -170,7 +172,20 @@ interface ActiveSessionRun {
   liveState: LiveTurnMutableState;
 }
 
+type PendingQuestionKind = 'user_question' | 'budget_cap';
+
+type PromptWaitOutcome =
+  | {
+      status: 'resolved';
+      action: 'answered' | 'declined';
+      answers: Record<string, ManagedQuestionAnswerValue>;
+    }
+  | { status: 'aborted' }
+  | { status: 'timed_out' }
+  | { status: 'emit_error'; error: unknown; emittedWaitingStatus: boolean };
+
 interface PendingQuestionState {
+  kind: PendingQuestionKind;
   request: ManagedQuestionRequest;
   sessionId: string;
   turnId: string;
@@ -257,6 +272,16 @@ export interface ManagedFxDriverOptions {
     sessionId: string,
     budget: ManagedSessionBudget,
   ) => void | Promise<void>;
+  /**
+   * Maximum time in ms to wait for a user answer to `ask_user_questions` before timing out
+   * and releasing session locks (defaults to 30 minutes). Set `0` to disable timeout.
+   */
+  questionTimeoutMs?: number;
+  /**
+   * Maximum time in ms to wait for a user response to a budget-cap prompt before timing out
+   * and cancelling the turn cleanly (defaults to 30 minutes). Set `0` to disable timeout.
+   */
+  budgetPromptTimeoutMs?: number;
   /** Optional factory override for unit testing. */
   createAgent?: (options: FxNodeAgentOptions) => FxAgent;
 }
@@ -711,58 +736,164 @@ export class ManagedFxDriver {
           createdAt: Date.now(),
         };
 
-        return await new Promise<Record<string, unknown>>((resolve) => {
-          let settled = false;
-          const onAbort = () => {
-            if (settled) return;
-            settled = true;
-            this.pendingQuestions.delete(request.requestId);
-            resolve({
-              ok: false,
-              requestId: request.requestId,
-              cancelled: true,
-              error: 'Session turn was cancelled while waiting for user answer.',
-            });
+        const outcome = await this.waitForPromptResponse({
+          kind: 'user_question',
+          sessionId: hi0SessionId,
+          turnId,
+          request,
+          signal: toolCtx.signal,
+          timeoutMs: this.resolvePromptTimeoutMs(
+            this.options.questionTimeoutMs,
+            DEFAULT_USER_QUESTION_TIMEOUT_MS,
+          ),
+        });
+
+        if (outcome.status === 'aborted') {
+          return {
+            ok: false,
+            requestId: request.requestId,
+            cancelled: true,
+            error: 'Session turn was cancelled while waiting for user answer.',
           };
+        }
 
-          if (toolCtx.signal.aborted) {
-            onAbort();
-            return;
-          }
-          toolCtx.signal.addEventListener('abort', onAbort, { once: true });
+        if (outcome.status === 'timed_out') {
+          await this.emit(hi0SessionId, {
+            type: 'session.updated',
+            status: this.activeRuns.has(hi0SessionId) ? 'running' : 'idle',
+          }).catch(() => {});
+          return {
+            ok: false,
+            requestId: request.requestId,
+            timedOut: true,
+            error: 'Timed out waiting for user answer.',
+          };
+        }
 
-          this.pendingQuestions.set(request.requestId, {
-            request,
-            sessionId: hi0SessionId,
-            turnId,
-            resolve: (outcome) => {
-              if (settled) return;
-              settled = true;
-              toolCtx.signal.removeEventListener('abort', onAbort);
-              this.pendingQuestions.delete(request.requestId);
-              resolve({
-                ok: true,
-                requestId: request.requestId,
-                action: outcome.action,
-                answers: outcome.answers,
-              });
-            },
-          });
-
-          void (async () => {
+        if (outcome.status === 'emit_error') {
+          if (outcome.emittedWaitingStatus) {
             await this.emit(hi0SessionId, {
               type: 'session.updated',
-              status: 'waiting_question',
-            });
-            await this.emit(hi0SessionId, {
-              type: 'question.asked',
-              turnId,
-              request,
-            });
-          })();
-        });
+              status: this.activeRuns.has(hi0SessionId) ? 'running' : 'idle',
+            }).catch(() => {});
+          }
+          const errorMsg =
+            outcome.error instanceof Error ? outcome.error.message : String(outcome.error);
+          return {
+            ok: false,
+            requestId: request.requestId,
+            error: `Failed to emit user question prompt: ${errorMsg}`,
+          };
+        }
+
+        return {
+          ok: true,
+          requestId: request.requestId,
+          action: outcome.action,
+          answers: outcome.answers,
+        };
       },
     };
+  }
+
+  private resolvePromptTimeoutMs(configured: number | undefined, fallbackMs: number): number {
+    if (configured === undefined) {
+      return fallbackMs;
+    }
+    if (!Number.isFinite(configured) || configured <= 0) {
+      return 0;
+    }
+    return Math.floor(configured);
+  }
+
+  private hasPendingQuestionOfKind(sessionId: string, kind: PendingQuestionKind): boolean {
+    for (const entry of this.pendingQuestions.values()) {
+      if (entry.sessionId === sessionId && entry.kind === kind) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private async waitForPromptResponse(params: {
+    kind: PendingQuestionKind;
+    sessionId: string;
+    turnId: string;
+    request: ManagedQuestionRequest;
+    signal: AbortSignal;
+    timeoutMs: number;
+  }): Promise<PromptWaitOutcome> {
+    const { kind, sessionId, turnId, request, signal, timeoutMs } = params;
+    if (signal.aborted) {
+      return { status: 'aborted' };
+    }
+
+    return await new Promise<PromptWaitOutcome>((resolve) => {
+      let settled = false;
+      let emittedWaitingStatus = false;
+      let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+
+      const cleanup = () => {
+        if (timeoutHandle) {
+          clearTimeout(timeoutHandle);
+          timeoutHandle = null;
+        }
+        signal.removeEventListener('abort', onAbort);
+        this.pendingQuestions.delete(request.requestId);
+      };
+
+      const finish = (outcome: PromptWaitOutcome) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(outcome);
+      };
+
+      const onAbort = () => {
+        finish({ status: 'aborted' });
+      };
+
+      signal.addEventListener('abort', onAbort, { once: true });
+
+      if (timeoutMs > 0) {
+        timeoutHandle = setTimeout(() => {
+          finish({ status: 'timed_out' });
+        }, timeoutMs);
+        timeoutHandle.unref?.();
+      }
+
+      this.pendingQuestions.set(request.requestId, {
+        kind,
+        request,
+        sessionId,
+        turnId,
+        resolve: (payload) => {
+          finish({
+            status: 'resolved',
+            action: payload.action,
+            answers: payload.answers,
+          });
+        },
+      });
+
+      void (async () => {
+        try {
+          await this.emit(sessionId, {
+            type: 'session.updated',
+            status: 'waiting_question',
+          });
+          emittedWaitingStatus = true;
+          if (settled) return;
+          await this.emit(sessionId, {
+            type: 'question.asked',
+            turnId,
+            request,
+          });
+        } catch (error) {
+          finish({ status: 'emit_error', error, emittedWaitingStatus });
+        }
+      })();
+    });
   }
 
   private dismissPendingQuestionsForSession(
@@ -771,6 +902,7 @@ export class ManagedFxDriver {
   ): void {
     for (const [reqId, pending] of this.pendingQuestions.entries()) {
       if (pending.sessionId !== sessionId) continue;
+      if (reason === 'steered' && pending.kind !== 'user_question') continue;
       this.pendingQuestions.delete(reqId);
       pending.resolve({
         action: 'declined',
@@ -983,66 +1115,55 @@ export class ManagedFxDriver {
       createdAt: Date.now(),
     };
 
-    const outcome = await new Promise<{
-      action: 'answered' | 'declined';
-      answers: Record<string, ManagedQuestionAnswerValue>;
-      aborted?: boolean;
-    }>((resolve) => {
-      let settled = false;
-      const onAbort = () => {
-        if (settled) return;
-        settled = true;
-        this.pendingQuestions.delete(request.requestId);
-        resolve({ action: 'declined', answers: {}, aborted: true });
-      };
-
-      if (signal.aborted) {
-        onAbort();
-        return;
-      }
-      signal.addEventListener('abort', onAbort, { once: true });
-
-      this.pendingQuestions.set(request.requestId, {
-        request,
-        sessionId,
-        turnId,
-        resolve: (payload) => {
-          if (settled) return;
-          settled = true;
-          signal.removeEventListener('abort', onAbort);
-          this.pendingQuestions.delete(request.requestId);
-          resolve(payload);
-        },
-      });
-
-      void (async () => {
-        await this.emit(sessionId, {
-          type: 'session.updated',
-          status: 'waiting_question',
-        });
-        await this.emit(sessionId, {
-          type: 'question.asked',
-          turnId,
-          request,
-        });
-      })();
+    const outcome = await this.waitForPromptResponse({
+      kind: 'budget_cap',
+      sessionId,
+      turnId,
+      request,
+      signal,
+      timeoutMs: this.resolvePromptTimeoutMs(
+        this.options.budgetPromptTimeoutMs,
+        DEFAULT_BUDGET_PROMPT_TIMEOUT_MS,
+      ),
     });
 
-    const rawAnswer = outcome.answers?.budget_cap_action;
+    if (outcome.status === 'emit_error') {
+      if (outcome.emittedWaitingStatus) {
+        await this.emit(sessionId, {
+          type: 'session.updated',
+          status: this.activeRuns.has(sessionId) ? 'running' : 'idle',
+        }).catch(() => {});
+      }
+      throw outcome.error;
+    }
+
+    const rawAnswer = outcome.status === 'resolved' ? outcome.answers?.budget_cap_action : undefined;
     const selected = Array.isArray(rawAnswer) ? rawAnswer[0] : rawAnswer;
 
-    if (outcome.aborted || outcome.action === 'declined' || !selected || selected === 'stop') {
+    if (
+      outcome.status === 'aborted' ||
+      outcome.status === 'timed_out' ||
+      outcome.action === 'declined' ||
+      !selected ||
+      selected === 'stop'
+    ) {
       if (activeRun) {
         activeRun.cancelled = true;
         if (!activeRun.abortController.signal.aborted) {
           activeRun.abortController.abort();
         }
       }
+      const reason =
+        outcome.status === 'timed_out'
+          ? hitStepCap
+            ? 'Timed out waiting for step cap approval.'
+            : 'Timed out waiting for spend cap approval.'
+          : hitStepCap
+            ? 'Session stopped because the step cap was reached.'
+            : 'Session stopped because the estimated spend cap was reached.';
       return {
         allowed: false,
-        reason: hitStepCap
-          ? 'Session stopped because the step cap was reached.'
-          : 'Session stopped because the estimated spend cap was reached.',
+        reason,
       };
     }
 
@@ -1299,8 +1420,9 @@ export class ManagedFxDriver {
     const activeRun = this.activeRuns.get(sessionId);
 
     if (activeRun && !activeRun.cancelled) {
-      // Live mid-turn steering (`'steer'`, or `'auto'` without images)
-      if (mode === 'steer' || (mode === 'auto' && !hasImages)) {
+      const hasBudgetCapPrompt = this.hasPendingQuestionOfKind(sessionId, 'budget_cap');
+      // Live mid-turn steering (`'steer'`, or `'auto'` without images), unless paused on a budget-cap prompt
+      if (!hasBudgetCapPrompt && (mode === 'steer' || (mode === 'auto' && !hasImages))) {
         const steered = await activeRun.fxSession.steer(
           text,
           options.messageId ? { messageId: options.messageId } : undefined,
@@ -1323,7 +1445,7 @@ export class ManagedFxDriver {
         };
       }
 
-      // Queue behind active turn (`'followup'`, `'prompt'` while busy, or `'auto'` with images)
+      // Queue behind active turn (`'followup'`, `'prompt'` while busy, `'auto'` with images, or while paused on a budget-cap prompt)
       const queuedMessageId = options.messageId?.trim() || `msg_${randomUUID().replace(/-/g, '')}`;
       const queueMode: 'followup' | 'prompt' = mode === 'prompt' ? 'prompt' : 'followup';
       let resolveCompletion!: (res: ManagedTurnCompletion) => void;
@@ -1476,23 +1598,27 @@ export class ManagedFxDriver {
         this.activeRuns.delete(params.sessionId);
       }
 
-      // Drain next queued follow-up automatically unless the session was cancelled.
-      const queue = this.followupQueues.get(params.sessionId);
-      if (queue && queue.length > 0 && !runRecord.cancelled) {
-        const next = queue.shift()!;
-        if (queue.length === 0) {
-          this.followupQueues.delete(params.sessionId);
+      if (runRecord.cancelled) {
+        this.cancelQueuedFollowups(params.sessionId);
+      } else {
+        // Drain next queued follow-up automatically unless the session was cancelled.
+        const queue = this.followupQueues.get(params.sessionId);
+        if (queue && queue.length > 0) {
+          const next = queue.shift()!;
+          if (queue.length === 0) {
+            this.followupQueues.delete(params.sessionId);
+          }
+          const nextTurnId = `turn_${randomUUID().replace(/-/g, '')}`;
+          this.executeTurnAndDrainQueue({
+            sessionId: params.sessionId,
+            turnId: nextTurnId,
+            messageId: next.messageId,
+            text: next.text,
+            images: next.images,
+            mode: next.mode,
+            background: next.background,
+          }).then(next.resolve, next.reject);
         }
-        const nextTurnId = `turn_${randomUUID().replace(/-/g, '')}`;
-        this.executeTurnAndDrainQueue({
-          sessionId: params.sessionId,
-          turnId: nextTurnId,
-          messageId: next.messageId,
-          text: next.text,
-          images: next.images,
-          mode: next.mode,
-          background: next.background,
-        }).then(next.resolve, next.reject);
       }
     }
   }
@@ -1741,73 +1867,73 @@ export class ManagedFxDriver {
       runRecord.liveState.inTurnSpendUsd = 0;
       runRecord.liveState.lastStreamActivityAt = Date.now();
 
-      const preTurnGate = await this.checkAndEnforceBudgetCap(
-        sessionId,
-        runRecord.abortController.signal,
-      );
-      if (!preTurnGate.allowed) {
-        await this.emit(sessionId, {
-          type: 'turn.completed',
-          turnId,
-          messageId: currentMessageId,
-          text: accumulatedText,
-          stopReason: 'cancelled',
-        });
-        await this.emit(sessionId, {
-          type: 'session.updated',
-          status: 'cancelled',
-        });
-        return {
-          sessionId,
-          turnId,
-          messageId: currentMessageId,
-          text: accumulatedText,
-          thought: accumulatedThought,
-          stopReason: 'cancelled',
-        };
-      }
-
       let attemptActive = true;
       let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
-      if (heartbeatIntervalMs > 0) {
-        const silenceThresholdMs = Math.max(10, heartbeatIntervalMs - 25);
-        heartbeatTimer = setInterval(() => {
-          if (
-            !attemptActive ||
-            runRecord.cancelled ||
-            runRecord.abortController.signal.aborted
-          ) {
-            return;
-          }
-          if (this.getPendingQuestion(sessionId)) {
-            return;
-          }
-          const now = Date.now();
-          if (now - runRecord.liveState.lastStreamActivityAt < silenceThresholdMs) {
-            return;
-          }
-          const activeList = [...runRecord.liveState.activeTools.values()];
-          const latestTool =
-            activeList.length > 0 ? activeList[activeList.length - 1] : undefined;
-          const phase: ManagedTurnHeartbeatPhase = latestTool
-            ? 'executing_tool'
-            : runRecord.liveState.hadTextSinceBoundary
-              ? 'generating_tool'
-              : 'thinking';
-          const detail = formatHeartbeatDetail(phase, now, latestTool);
-          void this.emit(sessionId, {
-            type: 'turn.heartbeat',
-            turnId,
-            phase,
-            elapsedMs: Math.max(0, now - turnStartedAt),
-            ...(latestTool ? { activeToolName: latestTool.toolName } : {}),
-            ...(detail ? { detail } : {}),
-          }).catch(() => {});
-        }, heartbeatIntervalMs);
-        heartbeatTimer.unref?.();
-      }
 
       try {
+        const preTurnGate = await this.checkAndEnforceBudgetCap(
+          sessionId,
+          runRecord.abortController.signal,
+        );
+        if (!preTurnGate.allowed) {
+          await this.emit(sessionId, {
+            type: 'turn.completed',
+            turnId,
+            messageId: currentMessageId,
+            text: accumulatedText,
+            stopReason: 'cancelled',
+          });
+          await this.emit(sessionId, {
+            type: 'session.updated',
+            status: 'cancelled',
+          });
+          return {
+            sessionId,
+            turnId,
+            messageId: currentMessageId,
+            text: accumulatedText,
+            thought: accumulatedThought,
+            stopReason: 'cancelled',
+          };
+        }
+
+        if (heartbeatIntervalMs > 0) {
+          const silenceThresholdMs = Math.max(10, heartbeatIntervalMs - 25);
+          heartbeatTimer = setInterval(() => {
+            if (
+              !attemptActive ||
+              runRecord.cancelled ||
+              runRecord.abortController.signal.aborted
+            ) {
+              return;
+            }
+            if (this.getPendingQuestion(sessionId)) {
+              return;
+            }
+            const now = Date.now();
+            if (now - runRecord.liveState.lastStreamActivityAt < silenceThresholdMs) {
+              return;
+            }
+            const activeList = [...runRecord.liveState.activeTools.values()];
+            const latestTool =
+              activeList.length > 0 ? activeList[activeList.length - 1] : undefined;
+            const phase: ManagedTurnHeartbeatPhase = latestTool
+              ? 'executing_tool'
+              : runRecord.liveState.hadTextSinceBoundary
+                ? 'generating_tool'
+                : 'thinking';
+            const detail = formatHeartbeatDetail(phase, now, latestTool);
+            void this.emit(sessionId, {
+              type: 'turn.heartbeat',
+              turnId,
+              phase,
+              elapsedMs: Math.max(0, now - turnStartedAt),
+              ...(latestTool ? { activeToolName: latestTool.toolName } : {}),
+              ...(detail ? { detail } : {}),
+            }).catch(() => {});
+          }, heartbeatIntervalMs);
+          heartbeatTimer.unref?.();
+        }
         if (isNativeGoogle) {
           this.activeGoogleWireModels.set(turnId, {
             model: activeModel,
@@ -2188,23 +2314,27 @@ export class ManagedFxDriver {
     };
   }
 
+  private cancelQueuedFollowups(sessionId: string): void {
+    const queued = this.followupQueues.get(sessionId);
+    if (!queued) {
+      return;
+    }
+    this.followupQueues.delete(sessionId);
+    for (const item of queued) {
+      item.resolve({
+        sessionId,
+        turnId: `turn_cancelled_${randomUUID().slice(0, 8)}`,
+        messageId: item.messageId,
+        text: '',
+        thought: '',
+        stopReason: 'cancelled',
+      });
+    }
+  }
+
   async cancelSession(sessionId: string): Promise<boolean> {
     this.dismissPendingQuestionsForSession(sessionId, 'cancelled');
-
-    const queued = this.followupQueues.get(sessionId);
-    if (queued && queued.length > 0) {
-      this.followupQueues.delete(sessionId);
-      for (const item of queued) {
-        item.resolve({
-          sessionId,
-          turnId: `turn_cancelled_${randomUUID().slice(0, 8)}`,
-          messageId: item.messageId,
-          text: '',
-          thought: '',
-          stopReason: 'cancelled',
-        });
-      }
-    }
+    this.cancelQueuedFollowups(sessionId);
 
     const active = this.activeRuns.get(sessionId);
     if (!active) {
