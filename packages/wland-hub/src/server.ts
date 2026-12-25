@@ -1328,10 +1328,16 @@ export async function createHubServer(options: HubServerOptions = {}) {
     allowedDomains: systemPreferences.network.allowedDomains,
   });
 
+  let hostMcpRegistry: HostMcpRegistry | null = null;
+  let hostMcpRegistryHubUrl: string | null = null;
+
   function getHostMcpRegistry(): HostMcpRegistry {
     const hubBase = `http://${host}:${actualPort ?? port}`;
+    if (hostMcpRegistry && hostMcpRegistryHubUrl === hubBase) {
+      return hostMcpRegistry;
+    }
     const stdioScript = resolveStdioScriptPath();
-    return new HostMcpRegistry({
+    hostMcpRegistry = new HostMcpRegistry({
       homeDir: options.hostHomeDir,
       hubUrl: hubBase,
       stdioCommand: process.execPath,
@@ -1339,10 +1345,12 @@ export async function createHubServer(options: HubServerOptions = {}) {
       getClientToken: (id) => osUsers.get(id)?.token,
       getClientLastSeenAt: (id) => osUsers.get(id)?.lastSeenAt ?? null,
     });
+    hostMcpRegistryHubUrl = hubBase;
+    return hostMcpRegistry;
   }
 
-  function syncOsUsersWithHostMcpClients(): ReturnType<HostMcpRegistry['listClients']> {
-    const clients = getHostMcpRegistry().listClients();
+  async function syncOsUsersWithHostMcpClients(): Promise<ReturnType<HostMcpRegistry['listClients']>> {
+    const clients = await getHostMcpRegistry().listClientsAsync();
     for (const c of clients) {
       if (c.configured || c.needsUpgrade) {
         if (!osUsers.get(c.userId)) {
@@ -2992,7 +3000,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       })();
       const degradedSubsystems = getDegradedSubsystems();
       const agentConfigured = Boolean(
-        managedAgentHostRef?.getStatus()?.configured ||
+        managedAgentHostRef?.isConfigured() ||
           osUsers.list().some((u) => u.role === 'agent' && u.enabled) ||
           recentMcpClients.size > 0,
       );
@@ -3773,7 +3781,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     }
 
     if (req.method === 'GET' && url.pathname === '/api/mcp/clients') {
-      const clients = syncOsUsersWithHostMcpClients();
+      const clients = await syncOsUsersWithHostMcpClients();
       sendJson(res, 200, {
         ok: true,
         clients,
@@ -3793,6 +3801,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         const user = osUsers.resolveOrCreate(clientId, 'mcp-host');
         const registry = getHostMcpRegistry();
         const installed = registry.install(clientId as HostMcpClientId, { token: user.token });
+        registry.invalidateCache(clientId as HostMcpClientId);
         let skillsInstalled: string[] = [];
         try {
           const skillRes = installHi0Skill({
@@ -3812,7 +3821,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
           client: installed.client,
           user: toPublicOsUser(user),
           skillsInstalled,
-          clients: registry.listClients(),
+          clients: await registry.listClientsAsync(),
           users: osUsers.list(),
         });
       } catch (err) {
@@ -4046,6 +4055,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       try {
         const registry = getHostMcpRegistry();
         const removed = registry.uninstall(clientId as HostMcpClientId);
+        registry.invalidateCache(clientId as HostMcpClientId);
         const existingUser = osUsers.get(clientId);
         if (existingUser && existingUser.role === 'agent') {
           osUsers.remove(clientId);
@@ -4053,7 +4063,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         sendJson(res, 200, {
           ok: true,
           client: removed.client,
-          clients: registry.listClients(),
+          clients: await registry.listClientsAsync(),
           users: osUsers.list(),
         });
       } catch (err) {
@@ -4162,15 +4172,16 @@ export async function createHubServer(options: HubServerOptions = {}) {
         try {
           syncedClientConfig = registry.syncClientTokenIfLocal(targetId, rotated.token);
         } catch {
-          // Non-fatal if client config file is read-only; listClients() will flag needsUpgrade
+          // Non-fatal if client config file is read-only; listClientsAsync() will flag needsUpgrade
         }
+        registry.invalidateCache(targetId);
       }
       sendJson(res, 200, {
         ok: true,
         user: rotated.user,
         token: rotated.token,
         syncedClientConfig,
-        clients: registry.listClients(),
+        clients: await registry.listClientsAsync(),
         users: osUsers.list(),
       });
       return;
@@ -5113,7 +5124,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
 
   if (options.hostHomeDir || (port !== 0 && options.vm)) {
     try {
-      syncOsUsersWithHostMcpClients();
+      await syncOsUsersWithHostMcpClients();
     } catch {
       // Non-fatal if host home config cannot be inspected during startup
     }

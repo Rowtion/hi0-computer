@@ -2948,3 +2948,467 @@ test('shouldSendBootstrapAudioReady defers bootstrap.audio_ready on WebRTC until
     'onReadyToListen must send bootstrap.audio_ready when both live.ready and interaction.connected are true',
   );
 });
+
+test('WebRtcPreRollAudioBridge.replaceRawMicStream supports pre-commit, mid-replay, and post-commit hot-swaps safely', async () => {
+  const { WebRtcPreRollAudioBridge } = await import('../src/managed-agent/live-audio-output');
+
+  type MockAudioTrack = { kind: 'audio'; id: string; readyState: 'live' | 'ended' };
+  type MockStreamWithLevel = MediaStream & { __level: number };
+  type FakeCaptureCb = (ev: {
+    inputBuffer: { sampleRate: number; getChannelData: () => Float32Array };
+  }) => void;
+
+  const makeStream = (tracks: MockAudioTrack[], level = 0): MockStreamWithLevel =>
+    ({
+      __level: level,
+      getAudioTracks: () => tracks,
+      getTracks: () => tracks,
+    }) as unknown as MockStreamWithLevel;
+
+  const createHarness = (initialState: AudioContextState = 'running') => {
+    let ctxState: AudioContextState = initialState;
+    let createSourceCalls = 0;
+    let analyserConnectedSource: { stream: MockStreamWithLevel } | null = null;
+    const sources: Array<{
+      stream: MockStreamWithLevel;
+      connectedTo: unknown[];
+      disconnectedFrom: Array<unknown | 'all'>;
+    }> = [];
+    const captureHolder: { fn: FakeCaptureCb | null; node: unknown } = { fn: null, node: null };
+    const replaySourceHolder: {
+      current: { onended: (() => void) | null; stopped: boolean } | null;
+    } = { current: null };
+    let analyserObj: unknown = null;
+
+    const ctx = {
+      get state() {
+        return ctxState;
+      },
+      setState(next: AudioContextState) {
+        ctxState = next;
+      },
+      resume: async () => undefined,
+      createMediaStreamSource: (stream: MockStreamWithLevel) => {
+        createSourceCalls += 1;
+        const record = {
+          stream,
+          connectedTo: [] as unknown[],
+          disconnectedFrom: [] as Array<unknown | 'all'>,
+        };
+        sources.push(record);
+        return {
+          connect: (dest: unknown) => {
+            record.connectedTo.push(dest);
+            if (dest === analyserObj) {
+              analyserConnectedSource = { stream };
+            }
+          },
+          disconnect: (dest?: unknown) => {
+            record.disconnectedFrom.push(dest ?? 'all');
+            if ((dest === undefined || dest === analyserObj) && analyserConnectedSource?.stream === stream) {
+              analyserConnectedSource = null;
+            }
+          },
+        };
+      },
+      createAnalyser: () => {
+        const analyser = {
+          fftSize: 256,
+          smoothingTimeConstant: 0.5,
+          disconnect: () => undefined,
+          getFloatTimeDomainData: (buf: Float32Array) => {
+            const amp = analyserConnectedSource?.stream.__level ?? 0;
+            buf.fill(amp);
+          },
+        };
+        analyserObj = analyser;
+        return analyser;
+      },
+      createGain: () => ({
+        gain: { value: 1 },
+        connect: () => undefined,
+        disconnect: () => undefined,
+      }),
+      createConstantSource: () => ({
+        offset: { value: 0 },
+        connect: () => undefined,
+        start: () => undefined,
+        stop: () => undefined,
+        disconnect: () => undefined,
+      }),
+      createMediaStreamDestination: () => ({
+        stream: {
+          getAudioTracks: () => [{ kind: 'audio', id: 'tx_dest_track', readyState: 'live' }],
+          getTracks: () => [{ kind: 'audio', id: 'tx_dest_track', readyState: 'live', stop: () => undefined }],
+        },
+      }),
+      createBuffer: (_ch: number, len: number) => {
+        const data = new Float32Array(len);
+        return { getChannelData: () => data };
+      },
+      createBufferSource: () => {
+        const src = {
+          buffer: null as unknown,
+          onended: null as (() => void) | null,
+          stopped: false,
+          connect: () => undefined,
+          start: () => undefined,
+          stop: () => {
+            src.stopped = true;
+          },
+          disconnect: () => undefined,
+        };
+        replaySourceHolder.current = src;
+        return src;
+      },
+      createScriptProcessor: () => {
+        const node = {
+          onaudioprocess: null as FakeCaptureCb | null,
+          connect: () => {
+            captureHolder.fn = node.onaudioprocess;
+            captureHolder.node = node;
+          },
+          disconnect: () => undefined,
+        };
+        return node;
+      },
+    } as unknown as AudioContext & { setState: (next: AudioContextState) => void };
+
+    return {
+      ctx,
+      sources,
+      captureHolder,
+      replaySourceHolder,
+      getCreateSourceCalls: () => createSourceCalls,
+    };
+  };
+
+  // 1. Pre-commit hot-swap -> commitForFastTranscribe passes replacement live track & rewires micCapture
+  {
+    const h = createHarness();
+    const t1: MockAudioTrack = { kind: 'audio', id: 'mic_1', readyState: 'live' };
+    const t2: MockAudioTrack = { kind: 'audio', id: 'mic_2', readyState: 'live' };
+    const s1 = makeStream([t1], 0.12);
+    const s2 = makeStream([t2], 0.25);
+
+    const bridge = new WebRtcPreRollAudioBridge({
+      audioCtx: h.ctx,
+      rawMicStream: s1,
+    });
+    assert.equal(bridge.isPreRollOutboundActive, true);
+    assert.equal(h.sources.length, 1);
+
+    bridge.replaceRawMicStream(s2);
+    t1.readyState = 'ended';
+
+    assert.equal(h.sources.length, 2, 'replaceRawMicStream must create a new MediaStreamAudioSourceNode');
+    assert.ok(
+      h.sources[0]?.disconnectedFrom.includes('all'),
+      'previous micSource must be disconnected on hot-swap',
+    );
+    assert.ok(
+      h.sources[1]?.connectedTo.includes(h.captureHolder.node),
+      'active micCapture must be rewired to the replacement micSource',
+    );
+
+    const replacedTracks: unknown[] = [];
+    const sender = {
+      replaceTrack: async (trk: unknown) => {
+        replacedTracks.push(trk);
+      },
+    } as unknown as RTCRtpSender;
+
+    bridge.commitForFastTranscribe(sender);
+    assert.deepEqual(
+      replacedTracks,
+      [t2],
+      'commitForFastTranscribe must pass the replacement live track to sender.replaceTrack',
+    );
+    assert.equal(bridge.isPreRollOutboundActive, false);
+    bridge.dispose();
+  }
+
+  // 2. commitForFastTranscribe skips sender.replaceTrack when candidate track is ended or missing
+  {
+    const h = createHarness();
+    const endedTrack: MockAudioTrack = { kind: 'audio', id: 'mic_ended', readyState: 'ended' };
+    const bridge = new WebRtcPreRollAudioBridge({
+      audioCtx: h.ctx,
+      rawMicStream: makeStream([endedTrack], 0),
+    });
+    const replacedTracks: unknown[] = [];
+    bridge.commitForFastTranscribe({
+      replaceTrack: async (trk: unknown) => {
+        replacedTracks.push(trk);
+      },
+    } as unknown as RTCRtpSender);
+    assert.deepEqual(
+      replacedTracks,
+      [],
+      'commitForFastTranscribe must skip replaceTrack when track readyState is ended',
+    );
+    bridge.dispose();
+  }
+
+  // 3. Mid-replay hot-swap during commitToSender swaps to the replacement live track on replay completion
+  {
+    const h = createHarness();
+    const t1: MockAudioTrack = { kind: 'audio', id: 'duplex_mic_1', readyState: 'live' };
+    const t2: MockAudioTrack = { kind: 'audio', id: 'duplex_mic_2', readyState: 'live' };
+    const s1 = makeStream([t1], 0.15);
+    const s2 = makeStream([t2], 0.3);
+
+    const bridge = new WebRtcPreRollAudioBridge({
+      audioCtx: h.ctx,
+      rawMicStream: s1,
+      replaySafetyTimeoutMs: 500,
+    });
+
+    const voicedFloat = new Float32Array(320).fill(0.2);
+    for (let i = 0; i < 8; i += 1) {
+      h.captureHolder.fn?.({ inputBuffer: { sampleRate: 16_000, getChannelData: () => voicedFloat } });
+    }
+
+    const replacedTracks: unknown[] = [];
+    const sender = {
+      replaceTrack: async (trk: unknown) => {
+        replacedTracks.push(trk);
+      },
+    } as unknown as RTCRtpSender;
+
+    const res = bridge.commitToSender(sender);
+    assert.equal(res.replayedSpeech, true);
+    assert.equal(bridge.isPreRollOutboundActive, true, 'txDest remains active while replay is running');
+    assert.equal(replacedTracks.length, 0);
+
+    // Hot-swap occurs mid-replay and initial track is stopped
+    bridge.replaceRawMicStream(s2);
+    t1.readyState = 'ended';
+
+    // Replay completes -> swapToRawMic must resolve the replacement track, not the ended initial track
+    h.replaySourceHolder.current?.onended?.();
+    assert.deepEqual(
+      replacedTracks,
+      [t2],
+      'mid-replay hot-swap must transition sender.replaceTrack to replacement live track',
+    );
+    assert.equal(bridge.isPreRollOutboundActive, false);
+    bridge.dispose();
+  }
+
+  // 4. Pre-commit hot-swap during commitToSender with ended replacement track skips replaceTrack
+  {
+    const h = createHarness();
+    const t1: MockAudioTrack = { kind: 'audio', id: 'duplex_pre_1', readyState: 'live' };
+    const t2: MockAudioTrack = { kind: 'audio', id: 'duplex_pre_2', readyState: 'live' };
+    const bridge = new WebRtcPreRollAudioBridge({
+      audioCtx: h.ctx,
+      rawMicStream: makeStream([t1], 0.1),
+      replaySafetyTimeoutMs: 500,
+    });
+    const voicedFloat = new Float32Array(320).fill(0.2);
+    for (let i = 0; i < 8; i += 1) {
+      h.captureHolder.fn?.({ inputBuffer: { sampleRate: 16_000, getChannelData: () => voicedFloat } });
+    }
+    bridge.replaceRawMicStream(makeStream([t2], 0.2));
+    t1.readyState = 'ended';
+    t2.readyState = 'ended';
+
+    const replacedTracks: unknown[] = [];
+    bridge.commitToSender({
+      replaceTrack: async (trk: unknown) => {
+        replacedTracks.push(trk);
+      },
+    } as unknown as RTCRtpSender);
+    h.replaySourceHolder.current?.onended?.();
+    assert.deepEqual(
+      replacedTracks,
+      [],
+      'commitToSender must skip replaceTrack when replacement track has ended before swap',
+    );
+    bridge.dispose();
+  }
+
+  // 5. Post-commit hot-swap keeps sampleMicRms() responsive to replacement stream energy
+  {
+    const h = createHarness();
+    const t1: MockAudioTrack = { kind: 'audio', id: 'rms_mic_1', readyState: 'live' };
+    const t2: MockAudioTrack = { kind: 'audio', id: 'rms_mic_2', readyState: 'live' };
+    const s1 = makeStream([t1], 0.1);
+    const s2 = makeStream([t2], 0.42);
+
+    const bridge = new WebRtcPreRollAudioBridge({
+      audioCtx: h.ctx,
+      rawMicStream: s1,
+    });
+    bridge.commitForFastTranscribe({
+      replaceTrack: async () => undefined,
+    } as unknown as RTCRtpSender);
+
+    assert.ok(Math.abs(bridge.sampleMicRms() - 0.1) < 1e-3);
+
+    // Simulate old stream stopped (0 energy) and hot-swap to s2
+    s1.__level = 0;
+    t1.readyState = 'ended';
+    assert.equal(bridge.sampleMicRms(), 0);
+
+    bridge.replaceRawMicStream(s2);
+    assert.ok(
+      Math.abs(bridge.sampleMicRms() - 0.42) < 1e-3,
+      'sampleMicRms() must read live speech energy from the replacement stream after post-commit hot-swap',
+    );
+    bridge.dispose();
+  }
+
+  // 6. replaceRawMicStream is a safe no-op after dispose() or when AudioContext.state === 'closed'
+  {
+    const h1 = createHarness('running');
+    const bridge1 = new WebRtcPreRollAudioBridge({
+      audioCtx: h1.ctx,
+      rawMicStream: makeStream([{ kind: 'audio', id: 'd1', readyState: 'live' }], 0.1),
+    });
+    const beforeDisposeCalls = h1.getCreateSourceCalls();
+    bridge1.dispose();
+    assert.doesNotThrow(() =>
+      bridge1.replaceRawMicStream(
+        makeStream([{ kind: 'audio', id: 'd2', readyState: 'live' }], 0.3),
+      ),
+    );
+    assert.equal(
+      h1.getCreateSourceCalls(),
+      beforeDisposeCalls,
+      'replaceRawMicStream must be a no-op after dispose()',
+    );
+
+    const h2 = createHarness('running');
+    const bridge2 = new WebRtcPreRollAudioBridge({
+      audioCtx: h2.ctx,
+      rawMicStream: makeStream([{ kind: 'audio', id: 'c1', readyState: 'live' }], 0.1),
+    });
+    const beforeCloseCalls = h2.getCreateSourceCalls();
+    h2.ctx.setState('closed');
+    assert.doesNotThrow(() =>
+      bridge2.replaceRawMicStream(
+        makeStream([{ kind: 'audio', id: 'c2', readyState: 'live' }], 0.3),
+      ),
+    );
+    assert.equal(
+      h2.getCreateSourceCalls(),
+      beforeCloseCalls,
+      'replaceRawMicStream must be a no-op when AudioContext.state === closed',
+    );
+    bridge2.dispose();
+  }
+});
+
+test('GeminiLiveWebRtcClient.replaceLocalMediaStream defers sender.replaceTrack during pre-roll and updates localMediaStream for renegotiation', async () => {
+  const { GeminiLiveWebRtcClient } = await import('../src/managed-agent/gemini-live-webrtc-client');
+  const { WebRtcAudioPlaybackSink } = await import('../src/managed-agent/live-audio-output');
+
+  const makeTrack = (id: string, readyState: 'live' | 'ended' = 'live') =>
+    ({ kind: 'audio', id, readyState }) as unknown as MediaStreamTrack;
+  const makeStream = (track: MediaStreamTrack) =>
+    ({
+      getAudioTracks: () => [track],
+      getTracks: () => [track],
+    }) as unknown as MediaStream;
+
+  const initialRawTrack = makeTrack('raw_initial');
+  const preRollTxTrack = makeTrack('preroll_tx_track');
+  const replacementTrack = makeTrack('raw_replacement');
+  const postCommitTrack = makeTrack('raw_post_commit');
+
+  const addedTracks: MediaStreamTrack[] = [];
+  const replacedTracks: MediaStreamTrack[] = [];
+  let senderTrack: MediaStreamTrack = preRollTxTrack;
+
+  const client = new GeminiLiveWebRtcClient({
+    mediaStream: makeStream(initialRawTrack),
+    initialOutboundStream: makeStream(preRollTxTrack),
+    audioSink: new WebRtcAudioPlaybackSink(1.0),
+    sendSignaling: () => true,
+    peerConnectionFactory: () =>
+      ({
+        connectionState: 'connected',
+        iceConnectionState: 'connected',
+        localDescription: null,
+        sctp: { maxMessageSize: 65_536 },
+        ontrack: null,
+        ondatachannel: null,
+        onconnectionstatechange: null,
+        oniceconnectionstatechange: null,
+        addTrack: (track: MediaStreamTrack) => {
+          addedTracks.push(track);
+          senderTrack = track;
+          return {
+            get track() {
+              return senderTrack;
+            },
+            replaceTrack: async (next: MediaStreamTrack) => {
+              senderTrack = next;
+              replacedTracks.push(next);
+            },
+          };
+        },
+        addTransceiver: () => ({}),
+        createDataChannel: (label: string) => ({
+          label,
+          readyState: 'open',
+          onopen: null,
+          onmessage: null,
+          onerror: null,
+          onclose: null,
+          send: () => undefined,
+          close: () => undefined,
+        }),
+        createOffer: async () => ({ type: 'offer', sdp: 'v=0\r\nm=audio 9\r\n' }),
+        setLocalDescription: async () => undefined,
+        setRemoteDescription: async () => undefined,
+        close: () => undefined,
+      }) as unknown as RTCPeerConnection,
+  });
+
+  await client.start();
+  assert.deepEqual(addedTracks, [preRollTxTrack]);
+
+  // Pre-commit recovery with deferTrackSwap: true must NOT disrupt active pre-roll txDest track
+  const deferredSwap = await client.replaceLocalMediaStream(makeStream(replacementTrack), {
+    deferTrackSwap: true,
+  });
+  assert.equal(deferredSwap, false);
+  assert.deepEqual(replacedTracks, []);
+
+  // Even without explicit option, active initialOutboundStream track on audioSender must not be disrupted
+  const autoDeferredSwap = await client.replaceLocalMediaStream(makeStream(replacementTrack));
+  assert.equal(autoDeferredSwap, false);
+  assert.deepEqual(replacedTracks, []);
+
+  // Subsequent renegotiation must attach the updated localMediaStream (replacementTrack), not initialRawTrack
+  await client.renegotiate({ interactionId: 'int_1' });
+  assert.deepEqual(addedTracks, [preRollTxTrack, replacementTrack]);
+
+  // Post-commit recovery (sender now holds live mic track) immediately swaps sender.replaceTrack
+  const postCommitSwap = await client.replaceLocalMediaStream(makeStream(postCommitTrack), {
+    deferTrackSwap: false,
+  });
+  assert.equal(postCommitSwap, true);
+  assert.deepEqual(replacedTracks, [postCommitTrack]);
+
+  // Dead passiveMic refs must be removed from useLiveDuplexVoice.ts and bridge hot-swap wired
+  const { readFileSync } = await import('node:fs');
+  const { dirname, resolve } = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const here = dirname(fileURLToPath(import.meta.url));
+  const voiceSrc = readFileSync(
+    resolve(here, '../src/managed-agent/useLiveDuplexVoice.ts'),
+    'utf8',
+  );
+  assert.equal(voiceSrc.includes('passiveMicSourceRef'), false);
+  assert.equal(voiceSrc.includes('passiveMicAnalyserRef'), false);
+  assert.equal(voiceSrc.includes('passiveMicBufRef'), false);
+  assert.ok(voiceSrc.includes('replaceRawMicStream(nextStream)'));
+  assert.ok(voiceSrc.includes('deferTrackSwap: bridge?.isPreRollOutboundActive ?? false'));
+
+  client.close();
+});
+

@@ -3,9 +3,11 @@ import { WebSocket } from 'ws';
 const MAX_CLIENT_BUFFERED_BYTES = 64 * 1024;
 const INITIAL_RECONNECT_DELAY_MS = 400;
 const MAX_RECONNECT_DELAY_MS = 4000;
+const DEFAULT_UPSTREAM_HANDSHAKE_TIMEOUT_MS = 5_000;
 
 interface AudioMuxOptions {
   upstreamWsUrl: string;
+  handshakeTimeoutMs?: number;
 }
 
 /**
@@ -18,6 +20,7 @@ interface AudioMuxOptions {
  */
 export class AudioMux {
   private upstreamWsUrl: string;
+  private readonly handshakeTimeoutMs: number;
   private readonly viewers = new Set<WebSocket>();
   private upstream: WebSocket | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -27,6 +30,12 @@ export class AudioMux {
 
   constructor(options: AudioMuxOptions) {
     this.upstreamWsUrl = options.upstreamWsUrl;
+    this.handshakeTimeoutMs =
+      typeof options.handshakeTimeoutMs === 'number' &&
+      Number.isFinite(options.handshakeTimeoutMs) &&
+      options.handshakeTimeoutMs > 0
+        ? Math.round(options.handshakeTimeoutMs)
+        : DEFAULT_UPSTREAM_HANDSHAKE_TIMEOUT_MS;
   }
 
   get viewerCount(): number {
@@ -40,11 +49,9 @@ export class AudioMux {
   setUpstreamWsUrl(url: string): void {
     if (!url || url === this.upstreamWsUrl) return;
     this.upstreamWsUrl = url;
-    if (this.upstream) {
-      this.disconnectUpstream();
-      if (this.viewers.size > 0 && !this.closed) {
-        this.connectUpstream();
-      }
+    this.disconnectUpstream();
+    if (this.viewers.size > 0 && !this.closed) {
+      this.connectUpstream();
     }
   }
 
@@ -85,7 +92,9 @@ export class AudioMux {
 
     let upstream: WebSocket;
     try {
-      upstream = new WebSocket(this.upstreamWsUrl);
+      upstream = new WebSocket(this.upstreamWsUrl, {
+        handshakeTimeout: this.handshakeTimeoutMs,
+      });
     } catch {
       this.scheduleReconnect();
       return;
@@ -131,6 +140,7 @@ export class AudioMux {
     const onUpstreamDown = () => {
       if (this.upstream !== upstream) return;
       this.upstream = null;
+      this.lastConfigText = null;
       if (!this.closed && this.viewers.size > 0) {
         this.scheduleReconnect();
       }
@@ -173,6 +183,7 @@ export class AudioMux {
     this.clearReconnectTimer();
     const upstream = this.upstream;
     this.upstream = null;
+    this.lastConfigText = null;
     this.reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
     if (upstream) {
       try {
