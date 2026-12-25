@@ -361,7 +361,20 @@ export function SettingsModal({
       if (!resetting) setResetConfirmOpen(false);
     },
   );
-  useEscapeLayer(open, ESCAPE_LAYER_PRIORITY.SETTINGS_MODAL, () => onOpenChange(false));
+  useEscapeLayer(open, ESCAPE_LAYER_PRIORITY.SETTINGS_MODAL, () => {
+    const activeEl =
+      typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+    if (
+      activeEl?.closest(
+        '.hi0-mpick__popover, [role="listbox"], [data-open="true"].hi0-mpick__trigger, [data-expanded="true"] [role="combobox"], [aria-expanded="true"][aria-haspopup], .hi0-agset-compact__voice-input',
+      )
+    ) {
+      return false;
+    }
+    onOpenChange(false);
+  });
 
   useEffect(() => {
     if (!open) {
