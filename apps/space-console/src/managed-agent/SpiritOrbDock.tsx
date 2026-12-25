@@ -35,6 +35,7 @@ import {
   DAWN_POST_FIRST_TURN_SILENCE_MS,
   DAWN_REVEAL_DURATION_MS,
   DOCKED_QUIET_PAUSE_MS,
+  resolveBootstrapEscapeAction,
   shouldTriggerDawnReveal,
   type VoiceBootstrapPhase,
 } from '../onboarding/voice-bootstrap-state';
@@ -573,6 +574,8 @@ export interface SpiritOrbDockHandle {
   launchBootstrapMission: (instruction: string, label?: string) => boolean;
   /** Marks first-boot awakening complete on the active Live Voice hook & WS so reconnects never re-enter bootstrap. */
   completeBootstrap: () => void;
+  /** Stops active bootstrap voice and clears bootstrap mode when returning to Hi0Onboarding for recovery. */
+  stopBootstrapVoice: () => void;
 }
 
 export interface SpiritOrbDockProps {
@@ -590,6 +593,8 @@ export interface SpiritOrbDockProps {
   onBootstrapPhaseChange?: (phase: VoiceBootstrapPhase) => void;
   /** Called when bootstrap finishes or is dismissed (persists completion & strips ?onboarding=1 while keeping live voice alive). */
   onCompleteVoiceBootstrap?: () => void;
+  /** Called when Escape is pressed during `abyss` before the runtime is ready, returning to Hi0Onboarding without marking setup done. */
+  onAbortVoiceBootstrapToOnboarding?: () => void;
   /** Called when a user clicks one of the 3 docked try-me mission capsules. */
   onLaunchBootstrapMission?: (prompt: string, label: string) => void;
   /** Imperative handle ref allowing Hi0Onboarding to start voice synchronously in its click handler. */
@@ -664,6 +669,7 @@ export function SpiritOrbDock({
   bootstrapRuntimePercent = 100,
   onBootstrapPhaseChange,
   onCompleteVoiceBootstrap,
+  onAbortVoiceBootstrapToOnboarding,
   onLaunchBootstrapMission,
   dockHandleRef,
   topBannerVisible = false,
@@ -899,6 +905,10 @@ export function SpiritOrbDock({
       launchBootstrapMission: (instruction: string, label?: string) =>
         liveVoice.launchBootstrapMission(instruction, label),
       completeBootstrap: () => liveVoice.completeBootstrap(),
+      stopBootstrapVoice: () => {
+        liveVoice.completeBootstrap();
+        liveVoice.stop();
+      },
     }),
     [liveVoice, locale, setStage],
   );
@@ -1031,18 +1041,33 @@ export function SpiritOrbDock({
     return () => window.clearTimeout(timer);
   }, [bootstrapPhase, liveVoice]);
 
-  // Escape key exits bootstrap cleanly while keeping live voice online
+  // Escape key returns to Hi0Onboarding if pressed during `abyss` before runtime readiness,
+  // or exits bootstrap cleanly while keeping live voice online once ready.
   useEffect(() => {
     if (!isBootstrapActive) return;
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === 'Escape') {
         ev.preventDefault();
+        const action = resolveBootstrapEscapeAction({
+          bootstrapPhase,
+          bootstrapRuntimeReady,
+        });
+        if (action === 'return_to_onboarding' && onAbortVoiceBootstrapToOnboarding) {
+          onAbortVoiceBootstrapToOnboarding();
+          return;
+        }
         onCompleteVoiceBootstrap?.();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isBootstrapActive, onCompleteVoiceBootstrap]);
+  }, [
+    bootstrapPhase,
+    bootstrapRuntimeReady,
+    isBootstrapActive,
+    onAbortVoiceBootstrapToOnboarding,
+    onCompleteVoiceBootstrap,
+  ]);
 
   // Focus the native bottom capsule input when entering silent abyss mode
   useEffect(() => {

@@ -7,6 +7,10 @@ import {
   BOOTSTRAP_TRY_MISSIONS,
   DAWN_POST_FIRST_TURN_SILENCE_MS,
   DAWN_REVEAL_DURATION_MS,
+  canStartDirectWake,
+  evaluateAbyssBootstrapPoll,
+  isAct0EngineCheckPending,
+  resolveBootstrapEscapeAction,
   shouldTriggerDawnReveal,
   stripOnboardingQueryParam,
 } from '../src/onboarding/voice-bootstrap-state';
@@ -219,4 +223,211 @@ test('Single-Orb / Single-Voice-Hook architecture invariants hold across App, Sp
   // Completion strips ?onboarding=1 via stripOnboardingQueryParam & history.replaceState
   assert.ok(appSrc.includes('stripOnboardingQueryParam'));
   assert.ok(appSrc.includes('history.replaceState'));
+});
+
+test('isAct0EngineCheckPending and canStartDirectWake gate Act 0 wake on verified engine readiness', () => {
+  // Pending during null, idle, or checking on non-ready first-boot runtime
+  assert.equal(
+    isAct0EngineCheckPending({ reconfigureMode: false, isReady: false, bootstrap: null }),
+    true,
+  );
+  assert.equal(
+    isAct0EngineCheckPending({
+      reconfigureMode: false,
+      isReady: false,
+      bootstrap: { phase: 'idle', ready: false },
+    }),
+    true,
+  );
+  assert.equal(
+    isAct0EngineCheckPending({
+      reconfigureMode: false,
+      isReady: false,
+      bootstrap: { phase: 'checking', ready: false },
+    }),
+    true,
+  );
+
+  // Resolved once engine check passes into downloading / importing / starting_vm / ready
+  for (const phase of ['starting_engine', 'downloading', 'verifying', 'importing', 'starting_vm', 'ready']) {
+    assert.equal(
+      isAct0EngineCheckPending({
+        reconfigureMode: false,
+        isReady: phase === 'ready',
+        bootstrap: { phase, ready: phase === 'ready' },
+      }),
+      false,
+      `expected engine check not pending during ${phase}`,
+    );
+    assert.equal(
+      canStartDirectWake({
+        reconfigureMode: false,
+        exiting: false,
+        isReady: phase === 'ready',
+        isNeedEngine: false,
+        isError: false,
+        bootstrap: { phase, ready: phase === 'ready', needsReboot: false },
+      }),
+      true,
+      `expected wake allowed during ${phase}`,
+    );
+  }
+
+  // Blocked while idle, checking, need_container_cli, error, needsReboot, or exiting
+  assert.equal(
+    canStartDirectWake({
+      reconfigureMode: false,
+      exiting: false,
+      isReady: false,
+      isNeedEngine: false,
+      isError: false,
+      bootstrap: { phase: 'checking', ready: false },
+    }),
+    false,
+  );
+  assert.equal(
+    canStartDirectWake({
+      reconfigureMode: false,
+      exiting: false,
+      isReady: false,
+      isNeedEngine: true,
+      isError: false,
+      bootstrap: { phase: 'need_container_cli', ready: false },
+    }),
+    false,
+  );
+  assert.equal(
+    canStartDirectWake({
+      reconfigureMode: false,
+      exiting: false,
+      isReady: false,
+      isNeedEngine: false,
+      isError: true,
+      bootstrap: { phase: 'error', ready: false },
+    }),
+    false,
+  );
+  assert.equal(
+    canStartDirectWake({
+      reconfigureMode: false,
+      exiting: false,
+      isReady: false,
+      isNeedEngine: false,
+      isError: false,
+      bootstrap: { phase: 'downloading', ready: false, needsReboot: true },
+    }),
+    false,
+  );
+  assert.equal(
+    canStartDirectWake({
+      reconfigureMode: false,
+      exiting: false,
+      isReady: false,
+      isNeedEngine: false,
+      isError: false,
+      bootstrap: { phase: 'downloading', ready: false, needsReboot: false },
+      wslNeedsReboot: true,
+    }),
+    false,
+  );
+  assert.equal(
+    canStartDirectWake({
+      reconfigureMode: false,
+      exiting: true,
+      isReady: true,
+      isNeedEngine: false,
+      isError: false,
+      bootstrap: { phase: 'ready', ready: true },
+    }),
+    false,
+  );
+});
+
+test('evaluateAbyssBootstrapPoll detects late need_container_cli, needsReboot, and error failures while preserving progress updates', () => {
+  assert.deepEqual(
+    evaluateAbyssBootstrapPoll({ phase: 'downloading', ready: false, percent: 42 }),
+    { kind: 'progress', ready: false, percent: 42 },
+  );
+  assert.deepEqual(
+    evaluateAbyssBootstrapPoll({ phase: 'starting_vm', ready: false, percent: 90 }),
+    { kind: 'progress', ready: false, percent: 90 },
+  );
+  assert.deepEqual(
+    evaluateAbyssBootstrapPoll({ phase: 'ready', ready: true, percent: 100 }),
+    { kind: 'progress', ready: true, percent: 100 },
+  );
+
+  assert.deepEqual(
+    evaluateAbyssBootstrapPoll({ phase: 'need_container_cli', ready: false, percent: 0 }),
+    { kind: 'recover', reason: 'need_container_cli' },
+  );
+  assert.deepEqual(
+    evaluateAbyssBootstrapPoll({ phase: 'starting_vm', ready: false, needsReboot: true }),
+    { kind: 'recover', reason: 'needs_reboot' },
+  );
+  assert.deepEqual(
+    evaluateAbyssBootstrapPoll({ phase: 'error', ready: false, error: 'WSL2 failed to start' }),
+    { kind: 'recover', reason: 'error' },
+  );
+  assert.deepEqual(
+    evaluateAbyssBootstrapPoll({ phase: 'idle', ready: false, error: 'WSL2 diagnostic error' }),
+    { kind: 'recover', reason: 'error' },
+  );
+});
+
+test('resolveBootstrapEscapeAction returns to Hi0Onboarding during unready abyss and completes once ready', () => {
+  assert.equal(
+    resolveBootstrapEscapeAction({ bootstrapPhase: 'abyss', bootstrapRuntimeReady: false }),
+    'return_to_onboarding',
+  );
+  assert.equal(
+    resolveBootstrapEscapeAction({ bootstrapPhase: 'abyss', bootstrapRuntimeReady: true }),
+    'complete',
+  );
+  assert.equal(
+    resolveBootstrapEscapeAction({ bootstrapPhase: 'revealing', bootstrapRuntimeReady: true }),
+    'complete',
+  );
+  assert.equal(
+    resolveBootstrapEscapeAction({ bootstrapPhase: 'docked_missions', bootstrapRuntimeReady: true }),
+    'complete',
+  );
+});
+
+test('WSL2 readiness gating wiring holds across Hi0Onboarding, App, and SpiritOrbDock', () => {
+  const appSrc = readFileSync(resolve(SRC, 'App.tsx'), 'utf8');
+  const dockSrc = readFileSync(resolve(SRC, 'managed-agent/SpiritOrbDock.tsx'), 'utf8');
+  const onboardingSrc = readFileSync(resolve(SRC, 'onboarding/Hi0Onboarding.tsx'), 'utf8');
+
+  // Hi0Onboarding disables wake buttons while engine check is pending and guards handleDirectWakeClick
+  assert.ok(onboardingSrc.includes('isAct0EngineCheckPending'));
+  assert.ok(onboardingSrc.includes('canStartDirectWake'));
+  assert.ok(onboardingSrc.includes('data-status="engine-checking"'));
+  const wakeClickIdx = onboardingSrc.indexOf('const handleDirectWakeClick');
+  assert.ok(wakeClickIdx >= 0);
+  assert.ok(onboardingSrc.slice(wakeClickIdx, wakeClickIdx + 180).includes('if (!directWakeAllowed) return;'));
+
+  // handleStartVoiceBootstrap must NOT write hi0.onboarding.v1.done early
+  const startIdx = appSrc.indexOf('const handleStartVoiceBootstrap = useCallback(');
+  assert.ok(startIdx >= 0);
+  const startSlice = appSrc.slice(startIdx, startIdx + 700);
+  assert.equal(startSlice.includes("localStorage.setItem('hi0.onboarding.v1.done'"), false);
+
+  // handleCompleteVoiceBootstrap persists hi0.onboarding.v1.done ONLY when runtime is ready
+  const completeIdx = appSrc.indexOf('const handleCompleteVoiceBootstrap = useCallback(');
+  assert.ok(completeIdx >= 0);
+  const completeSlice = appSrc.slice(completeIdx, completeIdx + 420);
+  assert.ok(completeSlice.includes('if (waylandReady || voiceBootstrapRuntime.ready)'));
+  assert.ok(completeSlice.includes("localStorage.setItem('hi0.onboarding.v1.done', 'true')"));
+
+  // App abyss poll routes late failures back to Hi0Onboarding and stops bootstrap voice
+  assert.ok(appSrc.includes('evaluateAbyssBootstrapPoll(data.bootstrap)'));
+  assert.ok(appSrc.includes('handleAbortVoiceBootstrapToOnboarding'));
+  assert.ok(appSrc.includes('spiritOrbDockRef.current?.stopBootstrapVoice()'));
+  assert.ok(appSrc.includes('onAbortVoiceBootstrapToOnboarding={handleAbortVoiceBootstrapToOnboarding}'));
+
+  // SpiritOrbDock Escape handler routes unready abyss back to onboarding
+  assert.ok(dockSrc.includes('resolveBootstrapEscapeAction'));
+  assert.ok(dockSrc.includes('onAbortVoiceBootstrapToOnboarding'));
+  assert.ok(dockSrc.includes('stopBootstrapVoice:'));
 });
