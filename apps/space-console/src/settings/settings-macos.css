@@ -2585,6 +2585,7 @@
 .hi0-macset__diag-actions {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
 }
 

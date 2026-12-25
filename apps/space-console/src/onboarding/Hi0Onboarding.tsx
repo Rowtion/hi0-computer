@@ -3,12 +3,15 @@ import { useReducedMotion } from 'motion/react';
 import {
   ArrowLeft,
   ArrowRight,
+  Bug,
   Check,
   ChevronDown,
   ChevronRight,
+  Copy,
   ExternalLink,
   Eye,
   EyeOff,
+  FolderOpen,
   Globe,
   KeyRound,
   LoaderCircle,
@@ -18,12 +21,20 @@ import {
   ShieldCheck,
   X,
 } from 'lucide-react';
+import {
+  buildPrefilledIssueUrl,
+  formatSetupErrorDiagnostics,
+  resolvePlatformLogPath,
+  type DoctorReport,
+} from '../settings/diagnostics-helpers';
 import { selectSpaceDir } from '../settings/space-types';
 import { Hi0Wordmark } from '../components/Hi0BootLogo';
 import { TechnicalDetailsDisclosure } from '../components/TechnicalDetailsDisclosure';
 import { SUPPORTED_LOCALES, useI18n, type LocaleId, type MessageKey } from '../i18n';
+import { useKeyedCopyFeedback } from '../lib/clipboard';
 import { formatUserError } from '../lib/error-format';
 import { hubFetch } from '../lib/hub-auth';
+import { openUpdateExternalUrl } from '../lib/use-in-app-updater';
 import { formatWslRowSub, useWslInstaller } from '../lib/use-wsl-installer';
 import {
   fetchManagedProviderModels,
@@ -38,6 +49,7 @@ import {
 } from '../stores/mcp-clients-store';
 import {
   Badge,
+  Button,
   ChromeButton,
   Input,
   OverlayDialog,
@@ -952,6 +964,73 @@ export function Hi0Onboarding({
       wsError,
       setupStep,
     });
+
+  const { copiedKeys: errorCopiedKeys, copyKey: copyErrorKey } = useKeyedCopyFeedback(2000);
+  const [errorActionBusy, setErrorActionBusy] = useState<'copy' | 'report' | null>(null);
+
+  const fetchOnboardingDoctorReport = useCallback(async (): Promise<DoctorReport | null> => {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer =
+      controller && typeof window !== 'undefined'
+        ? window.setTimeout(() => controller.abort(), 4000)
+        : null;
+    try {
+      const res = await hubFetch(
+        '/api/system/doctor',
+        controller ? { signal: controller.signal } : undefined,
+      );
+      if (!res.ok) return null;
+      const data = (await res.json().catch(() => null)) as DoctorReport | null;
+      if (!data || !Array.isArray(data.checks)) return null;
+      return data;
+    } catch {
+      return null;
+    } finally {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+      }
+    }
+  }, []);
+
+  const handleCopyOnboardingDiagnostics = useCallback(
+    async (message: string, technicalDetail?: string | null) => {
+      setErrorActionBusy('copy');
+      try {
+        const report = await fetchOnboardingDoctorReport();
+        const text = formatSetupErrorDiagnostics({
+          errorMessage: message,
+          technicalDetail,
+          report,
+        });
+        await copyErrorKey('ob-diag', text);
+      } finally {
+        setErrorActionBusy(null);
+      }
+    },
+    [copyErrorKey, fetchOnboardingDoctorReport],
+  );
+
+  const handleOpenOnboardingLogs = useCallback(async () => {
+    if (typeof window !== 'undefined' && typeof window.hi0Native?.openLogsFolder === 'function') {
+      window.hi0Native.openLogsFolder();
+      return;
+    }
+    await copyErrorKey('ob-logs', resolvePlatformLogPath());
+  }, [copyErrorKey]);
+
+  const handleReportOnboardingIssue = useCallback(
+    async (setupError: string) => {
+      setErrorActionBusy('report');
+      try {
+        const report = await fetchOnboardingDoctorReport();
+        const url = buildPrefilledIssueUrl(report, { setupError });
+        await openUpdateExternalUrl(url);
+      } finally {
+        setErrorActionBusy(null);
+      }
+    },
+    [fetchOnboardingDoctorReport],
+  );
 
   const handleCloseToDesktop = useCallback(() => {
     if (exiting) return;
@@ -2732,6 +2811,8 @@ export function Hi0Onboarding({
                           locale,
                           context: 'setup',
                         });
+                        const setupErrorForIssue =
+                          formattedError.technicalDetail || formattedError.message;
                         return (
                           <div className="hi0-os-ob__error-bar" role="alert">
                             <div>{formattedError.message}</div>
@@ -2739,6 +2820,60 @@ export function Hi0Onboarding({
                               compact
                               details={formattedError.technicalDetail}
                             />
+                            <div className="hi0-os-ob__error-actions">
+                              <Button
+                                size="sm"
+                                variant="secondary"
+                                className="hi0-os-ob__error-action-btn"
+                                disabled={errorActionBusy === 'copy'}
+                                onClick={() =>
+                                  void handleCopyOnboardingDiagnostics(
+                                    formattedError.message,
+                                    formattedError.technicalDetail,
+                                  )
+                                }
+                              >
+                                {errorCopiedKeys['ob-diag'] ? (
+                                  <Check size={12} aria-hidden="true" />
+                                ) : (
+                                  <Copy size={12} aria-hidden="true" />
+                                )}
+                                <span>
+                                  {errorCopiedKeys['ob-diag']
+                                    ? t('settings.diagnostics.copied')
+                                    : t('settings.diagnostics.copyDiagnostics')}
+                                </span>
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="secondary"
+                                className="hi0-os-ob__error-action-btn"
+                                onClick={() => void handleOpenOnboardingLogs()}
+                              >
+                                {errorCopiedKeys['ob-logs'] ? (
+                                  <Check size={12} aria-hidden="true" />
+                                ) : (
+                                  <FolderOpen size={12} aria-hidden="true" />
+                                )}
+                                <span>
+                                  {errorCopiedKeys['ob-logs']
+                                    ? t('settings.diagnostics.copied')
+                                    : t('settings.diagnostics.openLogs')}
+                                </span>
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="secondary"
+                                className="hi0-os-ob__error-action-btn"
+                                disabled={errorActionBusy === 'report'}
+                                onClick={() =>
+                                  void handleReportOnboardingIssue(setupErrorForIssue)
+                                }
+                              >
+                                <Bug size={12} aria-hidden="true" />
+                                <span>{t('settings.diagnostics.reportIssue')}</span>
+                              </Button>
+                            </div>
                           </div>
                         );
                       })()
