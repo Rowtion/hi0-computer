@@ -1166,6 +1166,12 @@ export function Hi0ActivityApp({
                   lastError={managed.lastError}
                   onOpenOutput={onOpenOutput}
                   onCreateSession={handleCreateManagedSession}
+                  onRerunSession={async (promptText) => {
+                    const created = await managed.createNewSession();
+                    if (!created) return;
+                    setManagedViewId(created.id);
+                    void managed.sendPrompt(promptText, 'prompt', { sessionId: created.id });
+                  }}
                   onDeleteSession={async (id) => {
                     const ok = await managed.deleteSession(id);
                     if (ok) {
@@ -1176,8 +1182,11 @@ export function Hi0ActivityApp({
                       }
                     }
                   }}
-                  onSendPrompt={(text, mode, sid) =>
-                    managed.sendPrompt(text, mode, { sessionId: sid })
+                  onSendPrompt={(text, mode, sid, images) =>
+                    managed.sendPrompt(text, mode, {
+                      sessionId: sid,
+                      ...(images && images.length > 0 ? { images } : {}),
+                    })
                   }
                   onSteer={(text, sid) => managed.steer(text, sid)}
                   onCancel={(sid) => managed.cancel(sid)}

@@ -212,6 +212,22 @@ export interface ManagedQuestionRequest {
   createdAt: number;
 }
 
+export const ManagedToolScreenshotSchema = z.object({
+  id: z.string().min(1),
+  filename: z.string().min(1),
+  mimeType: z.string().min(1),
+  bytes: z.number().int().nonnegative(),
+  capturedAt: z.number(),
+});
+
+export interface ManagedToolScreenshot {
+  id: string;
+  filename: string;
+  mimeType: string;
+  bytes: number;
+  capturedAt: number;
+}
+
 export const ManagedToolTraceSchema = z.object({
   callId: z.string().min(1),
   toolName: z.string().min(1),
@@ -221,6 +237,7 @@ export const ManagedToolTraceSchema = z.object({
   inputPreview: z.string().optional(),
   outputPreview: z.string().optional(),
   isError: z.boolean().optional(),
+  screenshots: z.array(ManagedToolScreenshotSchema).optional(),
 });
 
 export interface ManagedToolTrace {
@@ -232,6 +249,7 @@ export interface ManagedToolTrace {
   inputPreview?: string;
   outputPreview?: string;
   isError?: boolean;
+  screenshots?: ManagedToolScreenshot[];
 }
 
 export const ManagedMessageSchema = z.object({
