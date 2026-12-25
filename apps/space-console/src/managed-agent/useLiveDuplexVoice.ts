@@ -4,6 +4,7 @@ import { appendViewerTokenToUrl } from '../lib/hub-auth';
 import { GeminiLiveWebRtcClient } from './gemini-live-webrtc-client';
 import {
   LoopbackWebRtcPcmSink,
+  probeStalledAudioContext,
   resumeBlockedVoicePlayback,
   WebRtcAudioPlaybackSink,
   WebRtcPreRollAudioBridge,
@@ -797,6 +798,7 @@ export function useLiveDuplexVoice(
   const [error, setError] = useState<string | null>(null);
   const [errorCode, setErrorCode] = useState<string | null>(null);
   const [playbackBlocked, setPlaybackBlocked] = useState(false);
+  const playbackBlockedRef = useRef(false);
   const [activeModel, setActiveModel] = useState<string | null>(null);
   const [activeTransport, setActiveTransport] = useState<LiveVoiceTransportMode | null>(null);
   const [preferredModel, setPreferredModelState] = useState<PreferredLiveVoiceModel>(() =>
@@ -1289,6 +1291,7 @@ export function useLiveDuplexVoice(
       if (mountedRef.current) {
         setRecentToolCall(null);
         setLiveActivityPhase('idle');
+        playbackBlockedRef.current = false;
         setPlaybackBlocked(false);
       }
       preOpenMicBufferRef.current.clear();
@@ -1411,15 +1414,18 @@ export function useLiveDuplexVoice(
     setRecentToolCall(null);
     setActiveModel(null);
     setActiveTransport(null);
+    playbackBlockedRef.current = false;
     setPlaybackBlocked(false);
   }, [releaseAllResources]);
 
   const resumeBlockedAudio = useCallback(async (): Promise<boolean> => {
     const played = await resumeBlockedVoicePlayback({
       webrtcSink: webrtcSinkRef.current,
+      fallbackSink: fallbackSinkRef.current,
       audioContexts: [fallbackCtxRef.current, passiveMicCtxRef.current],
     });
     if (played && mountedRef.current) {
+      playbackBlockedRef.current = false;
       setPlaybackBlocked(false);
     }
     return played;
@@ -1466,7 +1472,24 @@ export function useLiveDuplexVoice(
           const dt = liveCtx.currentTime - t0;
           const stalled = liveCtx.state !== 'running' || dt <= 0.002;
           if (stalled && liveCtx.state !== 'closed') {
-            void liveCtx.resume().catch(() => undefined);
+            void probeStalledAudioContext(liveCtx).then((blocked) => {
+              if (
+                blocked &&
+                fallbackCtxRef.current === liveCtx &&
+                mountedRef.current &&
+                liveCtx.state !== 'closed'
+              ) {
+                playbackBlockedRef.current = true;
+                setPlaybackBlocked(true);
+                console.warn(
+                  `[hi0:live-voice] AudioContext remained ${liveCtx.state} after resume; waiting for user gesture unlock.`,
+                );
+                sendClientAudioDiag(
+                  'audio_playback_blocked',
+                  `audiocontext_stalled state=${liveCtx.state}`,
+                );
+              }
+            });
           }
           sendClientAudioDiag('tick_after_audio', `dt=${dt.toFixed(3)} stalled=${stalled}`);
         }, 700);
@@ -1970,8 +1993,17 @@ export function useLiveDuplexVoice(
             startEpochRef.current === myEpoch &&
             mountedRef.current &&
             fallbackCtxRef.current === ctx,
-          onStateChange: () => {
+          onStateChange: (state) => {
             sendClientAudioDiag('ctx_state');
+            if (
+              state === 'running' &&
+              !fallbackSinkRef.current?.isPlaybackBlocked &&
+              playbackBlockedRef.current
+            ) {
+              playbackBlockedRef.current = false;
+              setPlaybackBlocked(false);
+              sendClientAudioDiag('audio_playback_resumed');
+            }
           },
         });
 
@@ -1985,6 +2017,21 @@ export function useLiveDuplexVoice(
           audioCtx: ctx,
           initialVolume: readPersistedLiveVoiceVolume(),
           onPlaybackActiveChange: handlePlaybackActiveTransition,
+          onPlaybackBlockedChange: (blocked, err) => {
+            if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
+            playbackBlockedRef.current = blocked;
+            setPlaybackBlocked(blocked);
+            if (blocked) {
+              const detail = err instanceof Error ? err.message : 'NotAllowedError';
+              console.warn(
+                '[hi0:live-voice] Loopback audio playback blocked by browser autoplay policy; waiting for user gesture unlock.',
+                err,
+              );
+              sendClientAudioDiag('audio_playback_blocked', detail);
+            } else {
+              sendClientAudioDiag('audio_playback_resumed');
+            }
+          },
         });
         const route = await sink.init();
         if (startEpochRef.current !== myEpoch || !mountedRef.current) {
@@ -2848,6 +2895,7 @@ export function useLiveDuplexVoice(
         const webrtcSink = new WebRtcAudioPlaybackSink(readPersistedLiveVoiceVolume(), {
           onPlaybackBlockedChange: (blocked, err) => {
             if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
+            playbackBlockedRef.current = blocked;
             setPlaybackBlocked(blocked);
             if (blocked) {
               const detail = err instanceof Error ? err.message : 'NotAllowedError';
