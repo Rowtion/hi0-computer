@@ -52,6 +52,9 @@ function resolveManualChunk(id: string, meta: { getModuleInfo: GetModuleInfo }):
     ) {
       return 'space-stage';
     }
+    if (normalized.includes('/src/managed-agent/useManagedAgent.ts')) {
+      return 'managed-agent-store';
+    }
     if (
       /\/src\/managed-agent\/(SpiritOrbDock|ZeroSpiritOrb|orb-style|live-subtitle-style)\.(ts|tsx)$/.test(
         normalized,
