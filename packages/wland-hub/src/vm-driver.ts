@@ -1873,6 +1873,11 @@ export abstract class BaseHttpGuestVmDriver {
     return this.refreshStatus();
   }
 
+  protected async probeVmLifecycleState(): Promise<{ running: boolean; paused: boolean }> {
+    const running = await this.isVmRunning();
+    return { running, paused: false };
+  }
+
   private async refreshStatus(): Promise<VmStatus> {
     if (this.pendingStatus) {
       return this.pendingStatus;
@@ -1917,13 +1922,15 @@ export abstract class BaseHttpGuestVmDriver {
       if (this.statusCacheGeneration === cacheGen) {
         this.cachedHealthyStatus = null;
       }
-      const running = await this.isVmRunning();
+      const { running, paused: runtimePaused } = await this.probeVmLifecycleState();
       if (running) {
         this.setPausedState(false);
+      } else if (runtimePaused && !this.paused) {
+        this.setPausedState(true);
       }
       const lifecycleState: VmLifecycleState = running
         ? 'running'
-        : this.paused
+        : runtimePaused || this.paused
           ? 'paused'
           : 'stopped';
       const result: VmStatus = {
@@ -3211,7 +3218,7 @@ export abstract class BaseHttpGuestVmDriver {
   }
 }
 
-function extractContainerCliErrorText(err: unknown): string {
+export function extractContainerCliErrorText(err: unknown): string {
   if (!err || typeof err !== 'object') {
     return String(err ?? '');
   }
@@ -3233,7 +3240,7 @@ function extractContainerCliErrorText(err: unknown): string {
   return parts.join('\n') || String(err);
 }
 
-function isContainerNotFoundError(err: unknown): boolean {
+export function isContainerNotFoundError(err: unknown): boolean {
   if (err && typeof err === 'object' && (err as { code?: unknown }).code === 'ENOENT') {
     return false;
   }
@@ -3249,6 +3256,7 @@ function isContainerNotFoundError(err: unknown): boolean {
 export interface OciContainerState {
   exists: boolean;
   running: boolean;
+  paused: boolean;
   mappedPorts: { displayPort: number; launcherPort: number; audioPort?: number } | null;
 }
 
@@ -3296,6 +3304,7 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
       return {
         exists: running,
         running,
+        paused: false,
         mappedPorts: {
           displayPort: this.displayPort,
           launcherPort: this.launcherPort,
@@ -3339,6 +3348,19 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
   async isVmRunning(): Promise<boolean> {
     const state = await this.inspectContainerState();
     return state.running;
+  }
+
+  protected override async probeVmLifecycleState(): Promise<{ running: boolean; paused: boolean }> {
+    if (this.isVmRunning !== BaseOciContainerVmDriver.prototype.isVmRunning) {
+      const running = await this.isVmRunning();
+      return { running, paused: false };
+    }
+    const state = await this.inspectContainerState();
+    return { running: state.running, paused: state.paused };
+  }
+
+  protected async unpauseIfPausedUnlocked(): Promise<void> {
+    // Overridden by drivers that support native cgroup freezer pause (e.g. DockerVmDriver).
   }
 
   async inspectRunningMappedPorts(): Promise<{
@@ -3559,21 +3581,41 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
       if (
         !wasRunning &&
         containerState.exists &&
+        !this.hasPendingQuotaChange() &&
         persistedFingerprint !== null &&
         persistedFingerprint === currentFingerprint
       ) {
-        this.rotateLauncherToken();
-        this.writeLauncherSecretFile();
-        try {
-          await this.execContainerCli(['start', this.vmName], 60_000);
-          this.appliedCpus = this.cpus;
-          this.appliedMemory = this.memory;
-          this.invalidateContainerStateCache();
-          return { recreated: false };
-        } catch {
-          this.cleanupLauncherSecretFile();
-          this.clearPersistedContainerConfigFingerprint();
-          this.invalidateContainerStateCache();
+        if (containerState.paused) {
+          const portsMatch =
+            containerState.mappedPorts !== null &&
+            containerState.mappedPorts.displayPort === this.displayPort &&
+            containerState.mappedPorts.launcherPort === this.launcherPort;
+          if (portsMatch) {
+            try {
+              await this.execContainerCli(['unpause', this.vmName], 15_000);
+              this.appliedCpus = this.cpus;
+              this.appliedMemory = this.memory;
+              this.invalidateContainerStateCache();
+              return { recreated: false };
+            } catch {
+              this.clearPersistedContainerConfigFingerprint();
+              this.invalidateContainerStateCache();
+            }
+          }
+        } else {
+          this.rotateLauncherToken();
+          this.writeLauncherSecretFile();
+          try {
+            await this.execContainerCli(['start', this.vmName], 60_000);
+            this.appliedCpus = this.cpus;
+            this.appliedMemory = this.memory;
+            this.invalidateContainerStateCache();
+            return { recreated: false };
+          } catch {
+            this.cleanupLauncherSecretFile();
+            this.clearPersistedContainerConfigFingerprint();
+            this.invalidateContainerStateCache();
+          }
         }
       }
 
@@ -3663,7 +3705,12 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
     if (state.running) {
       return;
     }
-    if (state.exists && !this.hasPendingQuotaChange()) {
+    await this.refreshEgressProxyEndpoint();
+    const persistedFingerprint = this.readPersistedContainerConfigFingerprint();
+    const fingerprintMatches =
+      persistedFingerprint === null ||
+      persistedFingerprint === this.computeContainerConfigFingerprint();
+    if (state.exists && !state.paused && !this.hasPendingQuotaChange() && fingerprintMatches) {
       this.rotateLauncherToken();
       this.writeLauncherSecretFile();
       try {
@@ -3679,6 +3726,8 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
       }
     }
     await this.ensureGuestStartedUnlocked();
+    this.appliedCpus = this.cpus;
+    this.appliedMemory = this.memory;
   }
 
   protected async restartGuestUnlocked(): Promise<void> {
@@ -3688,6 +3737,7 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
       await this.ensureGuestStartedUnlocked();
       return;
     }
+    await this.unpauseIfPausedUnlocked();
     try {
       await this.execContainerCli([...this.stopCommandArgs, this.vmName], 20_000);
     } catch {
@@ -4292,14 +4342,14 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
       }>;
       if (!Array.isArray(parsed)) {
         return {
-          state: { exists: false, running: false, mappedPorts: null },
+          state: { exists: false, running: false, paused: false, mappedPorts: null },
           cacheable: false,
         };
       }
       const entry = parsed.find((item) => (item.id ?? item.configuration?.id) === this.vmName);
       if (!entry) {
         return {
-          state: { exists: false, running: false, mappedPorts: null },
+          state: { exists: false, running: false, paused: false, mappedPorts: null },
           cacheable: true,
           engineActive: true,
         };
@@ -4330,13 +4380,13 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
         }
       }
       return {
-        state: { exists: true, running, mappedPorts },
+        state: { exists: true, running, paused: false, mappedPorts },
         cacheable: true,
         engineActive: true,
       };
     } catch {
       return {
-        state: { exists: false, running: false, mappedPorts: null },
+        state: { exists: false, running: false, paused: false, mappedPorts: null },
         cacheable: false,
       };
     }
