@@ -6614,9 +6614,13 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     );
 
     await waitForCondition(
-      () => hub.managedAgentHost.listSessions(20).sessions.length === 1,
+      () =>
+        hub.managedAgentHost.listSessions(20).sessions.length === 1 &&
+        clientMsgs.some(
+          (m) => m.type === 'live.output' && m.status === 'synthesizing' && m.kind === 'hi0-ui',
+        ),
       3_000,
-      'bootstrap.launch_mission deterministically creates and dispatches a real session',
+      'bootstrap.launch_mission deterministically creates a real session and emits instant center-stage synthesizing card',
     );
     await waitForCondition(
       () =>
@@ -6625,11 +6629,12 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
           return content.some(
             (part) =>
               typeof (part as { text?: unknown }).text === 'string' &&
-              ((part as { text: string }).text).includes('[BOOTSTRAP_MISSION_RUNNING]'),
+              (((part as { text: string }).text).includes('不用干等') ||
+                ((part as { text: string }).text).includes("don't need to wait")),
           );
         }),
       3_000,
-      '[BOOTSTRAP_MISSION_RUNNING] system event sent AFTER worker dispatch',
+      '[BOOTSTRAP_MISSION_RUNNING] system event sent AFTER deterministic synthesis launch',
     );
 
     // Explicit `bootstrap.complete` exits bootstrap mode cleanly
