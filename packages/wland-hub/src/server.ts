@@ -125,6 +125,7 @@ import {
   isPathEqualOrInside,
   normalizeComparablePath,
   openPathInHostFileManager,
+  resolvePlatformLogsDir,
   type GuestArch,
   type VmRuntimeKind,
 } from './platform.js';
@@ -393,6 +394,7 @@ export interface HubServerOptions {
   agentDir?: string;
   workspaceDir?: string;
   hostHomeDir?: string;
+  logsDir?: string;
   usersStorePath?: string;
   upstreamDisplayWsUrl?: string;
   initialControlState?: ControlState;
@@ -2312,6 +2314,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       hubUrl: `http://${host}:${actualPort ?? port}`,
       homeDir: options.hostHomeDir,
     }),
+    logsDir: options.logsDir ?? resolvePlatformLogsDir({ homeDir: options.hostHomeDir }),
     egressProxy,
     spaceConfig,
     bootstrap: options.bootstrap,
