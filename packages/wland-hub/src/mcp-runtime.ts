@@ -1582,6 +1582,8 @@ export function createMcpRuntime(options: {
       format?: 'jpeg' | 'png';
       quality?: number;
       region?: CropRegion;
+      redactRects?: readonly RedactRect[];
+      redactPad?: number;
     },
   ): Promise<{
     data: Buffer;
@@ -1591,6 +1593,7 @@ export function createMcpRuntime(options: {
     fullWidth: number;
     fullHeight: number;
     croppedRegion?: CropRegion;
+    redactedCount: number;
   }> {
     if (!shadow) {
       throw new Error('Shadow compositor is unavailable');
@@ -1599,13 +1602,34 @@ export function createMcpRuntime(options: {
       screenshotEncoded?: ShadowCompositor['screenshotEncoded'];
     };
     if (typeof shadowWithEncoded.screenshotEncoded === 'function') {
-      return await shadowWithEncoded.screenshotEncoded(winRef, {
+      const shot = await shadowWithEncoded.screenshotEncoded(winRef, {
         format: opts?.format ?? 'jpeg',
         quality: opts?.quality,
         region: opts?.region,
+        ...(opts?.redactRects && opts.redactRects.length > 0
+          ? { redactRects: opts.redactRects, redactPad: opts.redactPad }
+          : {}),
       });
+      return {
+        ...shot,
+        redactedCount: shot.redactedCount ?? 0,
+      };
     }
     const { png, width, height } = await shadow.screenshotPng(winRef);
+    if (opts?.redactRects && opts.redactRects.length > 0) {
+      const redacted = await redactPngRegionsAsync(png, opts.redactRects, {
+        pad: opts.redactPad,
+      });
+      return {
+        data: redacted.png,
+        mimeType: 'image/png',
+        width,
+        height,
+        fullWidth: width,
+        fullHeight: height,
+        redactedCount: redacted.redactedCount,
+      };
+    }
     return {
       data: png,
       mimeType: 'image/png',
@@ -1613,6 +1637,7 @@ export function createMcpRuntime(options: {
       height,
       fullWidth: width,
       fullHeight: height,
+      redactedCount: 0,
     };
   }
 
@@ -1717,26 +1742,16 @@ export function createMcpRuntime(options: {
       }
       await ensureShadowSensitiveRectsInspected(actualScope, winRef);
       const maskRects = collectShadowSensitiveRects(actualScope, winRef, winBounds);
-      let shotData: Buffer;
-      let shotMime: 'image/jpeg' | 'image/png';
-      let shotWidth: number;
-      let shotHeight: number;
-      let redactedCount = 0;
-      if (maskRects.length > 0) {
-        const raw = await shadow.screenshotPng(winRef);
-        const redacted = await redactPngRegionsAsync(raw.png, maskRects);
-        shotData = redacted.png;
-        shotMime = 'image/png';
-        shotWidth = raw.width;
-        shotHeight = raw.height;
-        redactedCount = redacted.redactedCount;
-      } else {
-        const shot = await captureShadowImage(winRef, { format: 'jpeg', quality: 82 });
-        shotData = shot.data;
-        shotMime = shot.mimeType;
-        shotWidth = shot.width;
-        shotHeight = shot.height;
-      }
+      const shot = await captureShadowImage(winRef, {
+        format: 'jpeg',
+        quality: 82,
+        redactRects: maskRects,
+      });
+      const shotData = shot.data;
+      const shotMime = shot.mimeType;
+      const shotWidth = shot.width;
+      const shotHeight = shot.height;
+      const redactedCount = shot.redactedCount;
       return {
         ...res,
         data: {
@@ -4247,57 +4262,26 @@ export function createMcpRuntime(options: {
             await ensureShadowSensitiveRectsInspected(scope, winRef);
             const shadowMaskRects = collectShadowSensitiveRects(scope, winRef, winBounds);
             const wantsPng =
-              shadowMaskRects.length > 0 ||
-              explicitFormat === 'png' ||
-              rawSaveAs.toLowerCase().endsWith('.png');
+              explicitFormat === 'png' || rawSaveAs.toLowerCase().endsWith('.png');
             const quality =
               typeof input.quality === 'number' && Number.isFinite(input.quality)
                 ? Math.max(40, Math.min(95, Math.round(input.quality)))
                 : 82;
             const region = parseRegionInput(input.region);
-            let finalData: Buffer;
-            let finalMime: 'image/jpeg' | 'image/png';
-            let finalWidth: number;
-            let finalHeight: number;
-            let croppedRegion: CropRegion | undefined;
-            let fullWidth: number | undefined;
-            let fullHeight: number | undefined;
-            let redactedCount = 0;
-            if (shadowMaskRects.length > 0 && !region) {
-              const raw = await shadow.screenshotPng(winRef);
-              const redacted = await redactPngRegionsAsync(raw.png, shadowMaskRects);
-              finalData = redacted.png;
-              finalMime = 'image/png';
-              finalWidth = raw.width;
-              finalHeight = raw.height;
-              redactedCount = redacted.redactedCount;
-            } else {
-              const shot = await captureShadowImage(winRef, {
-                format: wantsPng ? 'png' : 'jpeg',
-                quality,
-                region,
-              });
-              finalData = shot.data;
-              finalMime = shot.mimeType;
-              finalWidth = shot.width;
-              finalHeight = shot.height;
-              croppedRegion = shot.croppedRegion;
-              fullWidth = shot.fullWidth;
-              fullHeight = shot.fullHeight;
-              if (shadowMaskRects.length > 0 && finalMime === 'image/png') {
-                const adjRects = croppedRegion
-                  ? shadowMaskRects.map((r) => ({
-                      x: r.x - croppedRegion!.x,
-                      y: r.y - croppedRegion!.y,
-                      width: r.width,
-                      height: r.height,
-                    }))
-                  : shadowMaskRects;
-                const redacted = await redactPngRegionsAsync(finalData, adjRects);
-                finalData = redacted.png;
-                redactedCount = redacted.redactedCount;
-              }
-            }
+            const shot = await captureShadowImage(winRef, {
+              format: wantsPng ? 'png' : 'jpeg',
+              quality,
+              region,
+              redactRects: shadowMaskRects,
+            });
+            const finalData = shot.data;
+            const finalMime = shot.mimeType;
+            const finalWidth = shot.width;
+            const finalHeight = shot.height;
+            const croppedRegion = shot.croppedRegion;
+            const fullWidth = shot.fullWidth;
+            const fullHeight = shot.fullHeight;
+            const redactedCount = shot.redactedCount;
             const dataBase64 = finalData.toString('base64');
             const savedPath = rawSaveAs ? await saveOutPng(finalData, rawSaveAs) : undefined;
             const regionHint = croppedRegion

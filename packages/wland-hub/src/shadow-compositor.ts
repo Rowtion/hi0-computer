@@ -9,6 +9,7 @@ import {
   type WindowRef,
 } from 'wland/headless';
 import { cropRgbaImage, encodeJPEG, encodeJPEGAsync, type CropRegion } from './image-codec.js';
+import { maskRgbaRegions, type RedactRect } from './redaction.js';
 
 const KEY_ALIASES: Record<string, string> = {
   ctrl: 'ControlLeft',
@@ -389,6 +390,7 @@ export class ShadowCompositor {
       fullWidth: number;
       fullHeight: number;
       croppedRegion?: CropRegion;
+      redactedCount: number;
     }
   >();
   private stripOrder: string[] = [];
@@ -1803,6 +1805,8 @@ export class ShadowCompositor {
       format?: 'jpeg' | 'png';
       quality?: number;
       region?: CropRegion;
+      redactRects?: readonly RedactRect[];
+      redactPad?: number;
     },
   ): Promise<{
     data: Buffer;
@@ -1812,6 +1816,7 @@ export class ShadowCompositor {
     fullWidth: number;
     fullHeight: number;
     croppedRegion?: CropRegion;
+    redactedCount: number;
   }> {
     const hl = await this.ensureConnected();
     hl.tick();
@@ -1824,7 +1829,28 @@ export class ShadowCompositor {
     const regionKey = opts?.region
       ? `${Math.round(opts.region.x)},${Math.round(opts.region.y)},${Math.round(opts.region.width)},${Math.round(opts.region.height)}`
       : '';
-    const cacheKey = `${windowRef ? String(windowRef) : 'desktop'}:${scale}:${format}:${quality}:${regionKey}`;
+    const validRedactRects = (opts?.redactRects ?? []).filter(
+      (r) =>
+        Number.isFinite(r.x) &&
+        Number.isFinite(r.y) &&
+        Number.isFinite(r.width) &&
+        Number.isFinite(r.height) &&
+        r.width > 0 &&
+        r.height > 0,
+    );
+    const redactPad =
+      typeof opts?.redactPad === 'number' && Number.isFinite(opts.redactPad)
+        ? Math.max(0, Math.round(opts.redactPad))
+        : 2;
+    const maskKey =
+      validRedactRects.length > 0
+        ? `p${redactPad}:${validRedactRects
+            .map((r) => [r.x, r.y, r.width, r.height] as const)
+            .sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2] || a[3] - b[3])
+            .map((r) => `${r[0]},${r[1]},${r[2]},${r[3]}`)
+            .join(';')}`
+        : '';
+    const cacheKey = `${windowRef ? String(windowRef) : 'desktop'}:${scale}:${format}:${quality}:${regionKey}:${maskKey}`;
     const cached = this.encodedShotCache.get(cacheKey);
     if (cached && cached.seq === this.commitSeq && this.commitSeq > 0) {
       return {
@@ -1835,6 +1861,7 @@ export class ShadowCompositor {
         fullWidth: cached.fullWidth,
         fullHeight: cached.fullHeight,
         ...(cached.croppedRegion ? { croppedRegion: cached.croppedRegion } : {}),
+        redactedCount: cached.redactedCount,
       };
     }
 
@@ -1849,6 +1876,25 @@ export class ShadowCompositor {
       targetImg = cropped.image;
       croppedRegion = cropped.applied;
     }
+    let redactedCount = 0;
+    if (validRedactRects.length > 0) {
+      if (targetImg === raw) {
+        targetImg = {
+          width: raw.width,
+          height: raw.height,
+          data: new Uint8Array(raw.data),
+        };
+      }
+      const translatedRects = validRedactRects.map((r) => ({
+        x: r.x * scale - (croppedRegion?.x ?? 0),
+        y: r.y * scale - (croppedRegion?.y ?? 0),
+        width: r.width * scale,
+        height: r.height * scale,
+      }));
+      redactedCount = maskRgbaRegions(targetImg, translatedRects, {
+        pad: scale !== 1 ? Math.round(redactPad * scale) : redactPad,
+      });
+    }
     const storeCache = (res: {
       data: Buffer;
       mimeType: 'image/jpeg' | 'image/png';
@@ -1857,6 +1903,7 @@ export class ShadowCompositor {
       fullWidth: number;
       fullHeight: number;
       croppedRegion?: CropRegion;
+      redactedCount: number;
     }) => {
       if (seqAtCapture > 0 && seqAtCapture === this.commitSeq) {
         if (this.encodedShotCache.size >= 4) {
@@ -1878,6 +1925,7 @@ export class ShadowCompositor {
         fullWidth,
         fullHeight,
         ...(croppedRegion ? { croppedRegion } : {}),
+        redactedCount,
       });
     }
     const jpeg = await encodeJPEGAsync(targetImg, quality);
@@ -1889,6 +1937,7 @@ export class ShadowCompositor {
       fullWidth,
       fullHeight,
       ...(croppedRegion ? { croppedRegion } : {}),
+      redactedCount,
     });
   }
 }
