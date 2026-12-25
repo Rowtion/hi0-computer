@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { SettingsOpenTarget } from './settings-routes.js';
 
 export const DEFAULT_HI0_HUB_PORT = 1108;
 export const DEFAULT_HI0_HUB_URL = `http://127.0.0.1:${DEFAULT_HI0_HUB_PORT}`;
@@ -330,7 +331,7 @@ export type HubServerEvent =
   | {
       type: 'ui.open_settings';
       seq: number;
-      route: 'general' | 'appearance' | 'agent' | 'connectors' | 'mcp' | 'resources' | 'close';
+      route: SettingsOpenTarget;
       source?: string;
     }
   | {
@@ -497,4 +498,5 @@ export function parseNodeRef(ref: string): ParsedNodeRef | null {
 export * from './managed-agent.js';
 export * from './managed-agent-presets.js';
 export * from './desktop-customization.js';
+export * from './settings-routes.js';
 export * from './subtitle-style.js';
