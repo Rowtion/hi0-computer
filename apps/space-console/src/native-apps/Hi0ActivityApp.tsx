@@ -3,6 +3,7 @@ import { AnimatePresence, LayoutGroup, m, useReducedMotion } from 'motion/react'
 import {
   Activity,
   ArrowUpRight,
+  CalendarClock,
   ChevronRight,
   FolderOutput,
   PlugZap,
@@ -15,6 +16,7 @@ import { Button, Tooltip } from '../ui';
 import type { QuickLookOriginRect } from '../components/quick-look-helpers';
 import { ManagedSessionDetailView } from '../managed-agent/ManagedSessionDetailView';
 import { useManagedAgent } from '../managed-agent/useManagedAgent';
+import { ManagedQueueScheduleView } from './ManagedQueueScheduleView';
 import { OutputsGalleryView } from './OutputsGalleryView';
 import type {
   LiveActivityEntry,
@@ -227,6 +229,7 @@ export function Hi0ActivityApp({
   const [selectedUserId, setSelectedUserId] = useState<string | null>(null);
   const [managedViewId, setManagedViewId] = useState<string | null>(() => initialManagedSessionId);
   const [galleryViewActive, setGalleryViewActive] = useState(() => Boolean(initialGalleryView));
+  const [queueViewActive, setQueueViewActive] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [taskFilter, setTaskFilter] = useState<'tasks' | 'all'>('tasks');
   const [manualCollapsed, setManualCollapsed] = useState<boolean | null>(null);
@@ -243,6 +246,7 @@ export function Hi0ActivityApp({
     if (!initialManagedSessionId) return;
     autoSelectedOnceRef.current = true;
     setGalleryViewActive(false);
+    setQueueViewActive(false);
     setManagedViewId(initialManagedSessionId);
     if (initialManagedSessionId !== '__empty__') {
       void managed.selectSession(initialManagedSessionId);
@@ -254,6 +258,7 @@ export function Hi0ActivityApp({
     if (next) {
       autoSelectedOnceRef.current = true;
       setGalleryViewActive(true);
+      setQueueViewActive(false);
     } else if (prevInitialGalleryViewRef.current) {
       if (!managedViewId && !selectedUserId) {
         autoSelectedOnceRef.current = false;
@@ -267,6 +272,7 @@ export function Hi0ActivityApp({
     if (!galleryFocusSignal) return;
     autoSelectedOnceRef.current = true;
     setGalleryViewActive(true);
+    setQueueViewActive(false);
   }, [galleryFocusSignal]);
 
   const prevSearchFocusSignalRef = useRef(searchFocusSignal ?? 0);
@@ -881,6 +887,7 @@ export function Hi0ActivityApp({
 
   const handleCreateManagedSession = async () => {
     setGalleryViewActive(false);
+    setQueueViewActive(false);
     const created = await managed.createNewSession();
     if (created) {
       setManagedViewId(created.id);
@@ -888,6 +895,16 @@ export function Hi0ActivityApp({
       setManagedViewId('__empty__');
     }
   };
+
+  const activeQueueAndScheduleCount = useMemo(() => {
+    const qCount = managed.queuedTasks.filter(
+      (item) => item.status === 'queued' || item.status === 'paused' || item.status === 'running',
+    ).length;
+    const sCount = managed.schedules.filter(
+      (item) => item.status === 'active' || item.status === 'paused',
+    ).length;
+    return qCount + sCount;
+  }, [managed.queuedTasks, managed.schedules]);
 
   const renderRailButton = (opts: {
     key: string;
@@ -1039,7 +1056,21 @@ export function Hi0ActivityApp({
               icon: <FolderOutput size={15} strokeWidth={1.9} aria-hidden="true" />,
               label: `${t('apps.files')}${outputByRel.size > 0 ? ` (${outputByRel.size})` : ''}`,
               onClick: () => {
+                setQueueViewActive(false);
                 setGalleryViewActive(true);
+              },
+            })}
+
+            {renderRailButton({
+              key: 'queue-schedules',
+              active: queueViewActive,
+              icon: <CalendarClock size={15} strokeWidth={1.9} aria-hidden="true" />,
+              label: `${t('activity.queue.railLabel')}${activeQueueAndScheduleCount > 0 ? ` (${activeQueueAndScheduleCount})` : ''}`,
+              live: managed.queuedTasks.some((item) => item.status === 'running'),
+              onClick: () => {
+                setGalleryViewActive(false);
+                setQueueViewActive(true);
+                void managed.refreshQueue();
               },
             })}
 
@@ -1057,7 +1088,7 @@ export function Hi0ActivityApp({
                       sess.status === 'running' ||
                       sess.status === 'waiting_question' ||
                       sess.status === 'waiting_human';
-                    const isActive = !galleryViewActive && managedViewId === sess.id;
+                    const isActive = !galleryViewActive && !queueViewActive && managedViewId === sess.id;
                     const clock = formatClockTime(sess.updatedAt || sess.createdAt, false);
                     const statusKey = isLive
                       ? 'running'
@@ -1077,6 +1108,7 @@ export function Hi0ActivityApp({
                         aria-current={isActive ? 'page' : undefined}
                         onClick={() => {
                           setGalleryViewActive(false);
+                          setQueueViewActive(false);
                           setManagedViewId(sess.id);
                           void managed.selectSession(sess.id);
                         }}
@@ -1132,12 +1164,13 @@ export function Hi0ActivityApp({
 
                 {renderRailButton({
                   key: 'all-activity',
-                  active: !galleryViewActive && managedViewId === null && selectedUserId === null,
+                  active: !galleryViewActive && !queueViewActive && managedViewId === null && selectedUserId === null,
                   icon: <Activity size={15} strokeWidth={1.9} aria-hidden="true" />,
                   label: t('activity.stream.allActivity'),
-                  live: anyRunning && (galleryViewActive || managedViewId !== null || selectedUserId !== null),
+                  live: anyRunning && (galleryViewActive || queueViewActive || managedViewId !== null || selectedUserId !== null),
                   onClick: () => {
                     setGalleryViewActive(false);
+                    setQueueViewActive(false);
                     setManagedViewId(null);
                     setSelectedUserId(null);
                   },
@@ -1146,12 +1179,13 @@ export function Hi0ActivityApp({
                 {agents.map((agent) =>
                   renderRailButton({
                     key: `agent-${agent.id}`,
-                    active: !galleryViewActive && managedViewId === null && selectedUserId === agent.id,
+                    active: !galleryViewActive && !queueViewActive && managedViewId === null && selectedUserId === agent.id,
                     icon: <AgentBrandMark id={agent.id} color={agent.color} size={15} colored />,
                     label: agent.name,
                     live: agent.working,
                     onClick: () => {
                       setGalleryViewActive(false);
+                      setQueueViewActive(false);
                       setManagedViewId(null);
                       setSelectedUserId((cur) =>
                         managedViewId === null && cur === agent.id ? null : agent.id,
@@ -1167,7 +1201,13 @@ export function Hi0ActivityApp({
 
       <section
         className="hi0-act-sheet"
-        aria-label={galleryViewActive ? t('apps.files') : t('apps.activity')}
+        aria-label={
+          galleryViewActive
+            ? t('apps.files')
+            : queueViewActive
+              ? t('activity.queue.title')
+              : t('apps.activity')
+        }
         style={{ '--hi0-sheet-pad': railCollapsed ? '28px' : '34px' } as CSSProperties}
       >
         {galleryViewActive ? (
@@ -1177,6 +1217,28 @@ export function Hi0ActivityApp({
             onOpenOutput={onOpenOutput}
             onCreateSession={() => void handleCreateManagedSession()}
           />
+        ) : queueViewActive ? (
+          <div className="hi0-act-sheet__scroll">
+            <ManagedQueueScheduleView
+              queuedTasks={managed.queuedTasks}
+              schedules={managed.schedules}
+              blockedByHumanLock={managed.queueBlockedByHumanLock}
+              lastError={managed.lastError}
+              onRefresh={managed.refreshQueue}
+              onEnqueueTask={managed.enqueueTask}
+              onUpdateQueuedTask={managed.updateQueuedTask}
+              onDeleteQueuedTask={managed.deleteQueuedTask}
+              onCreateSchedule={managed.createSchedule}
+              onUpdateSchedule={managed.updateSchedule}
+              onDeleteSchedule={managed.deleteSchedule}
+              onOpenSession={(sessionId) => {
+                setQueueViewActive(false);
+                setGalleryViewActive(false);
+                setManagedViewId(sessionId);
+                void managed.selectSession(sessionId);
+              }}
+            />
+          </div>
         ) : (
         <div className="hi0-act-sheet__scroll">
           <AnimatePresence mode="wait" initial={false}>
@@ -1203,6 +1265,12 @@ export function Hi0ActivityApp({
                   lastError={managed.lastError}
                   onOpenOutput={onOpenOutput}
                   onCreateSession={handleCreateManagedSession}
+                  onRerunSession={async (promptText) => {
+                    const created = await managed.createNewSession();
+                    if (!created) return;
+                    setManagedViewId(created.id);
+                    void managed.sendPrompt(promptText, 'prompt', { sessionId: created.id });
+                  }}
                   onDeleteSession={async (id) => {
                     const ok = await managed.deleteSession(id);
                     if (ok) {
@@ -1213,14 +1281,18 @@ export function Hi0ActivityApp({
                       }
                     }
                   }}
-                  onSendPrompt={(text, mode, sid) =>
-                    managed.sendPrompt(text, mode, { sessionId: sid })
+                  onSendPrompt={(text, mode, sid, images) =>
+                    managed.sendPrompt(text, mode, {
+                      sessionId: sid,
+                      ...(images && images.length > 0 ? { images } : {}),
+                    })
                   }
                   onSteer={(text, sid) => managed.steer(text, sid)}
                   onCancel={(sid) => managed.cancel(sid)}
                   onAnswerQuestion={(reqId, answers, action, sid) =>
                     managed.answerQuestion(reqId, answers, action, sid)
                   }
+                  onUpdateBudget={(sid, budget) => managed.updateSessionBudget(sid, budget)}
                   onOpenAgentSettings={onOpenAgentSettings}
                 />
               ) : primaryStory ? (
