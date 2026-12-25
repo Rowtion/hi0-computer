@@ -3846,7 +3846,7 @@ export function App() {
       ) : null}
 
       {/* Layer 0: Local Atmospheric Wallpaper */}
-      <WallpaperLayer theme={theme} />
+      <WallpaperLayer theme={theme} overviewActive={browserCanvasSummary.overviewActive} />
       <div className="hi0-wallpaper-scrim" aria-hidden="true" />
 
       <div
