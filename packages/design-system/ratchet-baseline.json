@@ -5,7 +5,7 @@
     "apps/space-console/src/App.tsx": {
       "rawButtons": 10,
       "rawInputs": 1,
-      "tsxColors": 3
+      "tsxColors": 4
     },
     "apps/space-console/src/WlandStage.tsx": {
       "rawButtons": 6
@@ -166,7 +166,7 @@
     },
     "apps/space-console/src/onboarding/Hi0Onboarding.tsx": {
       "rawInputs": 2,
-      "tsxColors": 4
+      "tsxColors": 5
     },
     "apps/space-console/src/onboarding/OnboardingByokBrainForm.tsx": {
       "rawButtons": 5,
