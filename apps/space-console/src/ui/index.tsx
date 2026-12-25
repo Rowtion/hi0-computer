@@ -1,7 +1,12 @@
 // Hi0 Design System v2 — Official UI Primitives Entry
 // All product views MUST import UI primitives and motionTokens from `src/ui`.
 import type { ComponentProps } from "react";
-import { Button as BaseButton } from "../components/arc/button/button";
+import {
+  Button as BaseButton,
+  IconButton as BaseIconButton,
+  type ButtonProps,
+  type IconButtonProps,
+} from "../components/arc/button/button";
 import { Input as BaseInput } from "../components/arc/input/input";
 import {
   Textarea as BaseTextarea,
@@ -47,8 +52,10 @@ export { Tabs } from "../components/arc/tabs/tabs";
 export { RadioGroup } from "../components/arc/radio-group/radio-group";
 export { DropdownMenu } from "../components/arc/dropdown-menu/dropdown-menu";
 export type {
+  ButtonProps,
   ExpandingSearchItem,
   ExpandingSearchProps,
+  IconButtonProps,
   OverlayDialogProps,
   PasswordFieldProps,
   SelectOption,
@@ -57,19 +64,29 @@ export type {
 };
 export {
   ChromeButton,
+  DisclosureButton,
+  InertLayer,
+  useInertSubtree,
   VisuallyHidden,
   StatusBadge,
   ToggleButton,
   ResourceMeter,
   type ChromeButtonProps,
+  type DisclosureButtonProps,
   type VisuallyHiddenProps,
   type StatusBadgeProps,
   type ToggleButtonProps,
   type ResourceMeterProps,
 } from "./a11y-primitives";
 
-export function Button({ className, ...props }: ComponentProps<typeof BaseButton>) {
-  return <BaseButton {...props} className={["arc-ui", className].filter(Boolean).join(" ")} />;
+export function Button(props: ButtonProps) {
+  return <BaseButton {...props} className={["arc-ui", props.className].filter(Boolean).join(" ")} />;
+}
+
+export function IconButton(props: IconButtonProps) {
+  return (
+    <BaseIconButton {...props} className={["arc-ui", props.className].filter(Boolean).join(" ")} />
+  );
 }
 
 export function Badge({ className, ...props }: ComponentProps<typeof BaseBadge>) {

@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { t, useI18n, type LocaleId, type MessageKey } from '../i18n';
 import { appendViewerTokenToUrl } from '../lib/hub-auth';
 import { GeminiLiveWebRtcClient } from './gemini-live-webrtc-client';
 import {
   LoopbackWebRtcPcmSink,
+  resumeBlockedVoicePlayback,
   WebRtcAudioPlaybackSink,
   WebRtcPreRollAudioBridge,
 } from './live-audio-output';
@@ -221,6 +223,7 @@ interface LiveVoiceBootstrapSignal {
   dawnAppliedAt: number | null;
   userInteractionCount: number;
   assistantTurnCompletedCount: number;
+  micDeniedAt: number | null;
 }
 
 export interface UseLiveDuplexVoiceOptions {
@@ -245,6 +248,8 @@ export interface UseLiveDuplexVoiceResult {
   liveActivityPhase?: 'idle' | 'browsing' | 'synthesizing';
   error: string | null;
   errorCode: string | null;
+  playbackBlocked: boolean;
+  resumeBlockedAudio: () => Promise<boolean>;
   activeModel: string | null;
   activeTransport: LiveVoiceTransportMode | null;
   preferredVoice: Hi0ClientVoiceId;
@@ -258,8 +263,10 @@ export interface UseLiveDuplexVoiceResult {
   ) => Promise<void>;
   stop: () => void;
   toggle: () => void;
-  prewarmMic: () => void;
+  prewarmMic: (opts?: { force?: boolean; ttlMs?: number }) => void;
   cancelPrewarmMic: () => void;
+  prepareBootstrapAudio: (opts?: { silent?: boolean }) => void;
+  cancelBootstrapAudioPrep: () => void;
   sendTextTurn: (text: string, opts?: { muteReplyAudio?: boolean }) => boolean;
   setOutputMuted: (muted: boolean) => void;
   sendBootstrapProgress: (ready: boolean) => boolean;
@@ -278,6 +285,27 @@ const DEFAULT_OUTPUT_SAMPLE_RATE_HZ = 24_000;
 const MAX_WS_BUFFERED_BYTES = 256 * 1024;
 const WEBRTC_REMOTE_SPEECH_RMS_THRESHOLD = 0.012;
 const WEBRTC_REMOTE_SPEECH_HANGOVER_MS = 360;
+
+/**
+ * Pure gate controlling when the browser sends `bootstrap.audio_ready` to the hub.
+ * On WebRTC, defers emission until BOTH `live.ready` and `onReadyToListen` (`interaction.connected`)
+ * have fired (and skips renegotiation). On WebSocket, emits once `live.ready` arrives.
+ */
+export function shouldSendBootstrapAudioReady(input: {
+  bootstrapActive: boolean;
+  transport: LiveVoiceTransportMode;
+  liveReady: boolean;
+  webrtcReadyToListen: boolean;
+  renegotiated?: boolean;
+}): boolean {
+  if (!input.bootstrapActive || !input.liveReady || input.renegotiated) {
+    return false;
+  }
+  if (input.transport === 'webrtc') {
+    return input.webrtcReadyToListen;
+  }
+  return true;
+}
 
 /**
  * Standard browser WebRTC AEC3 microphone constraints matching Google Gemini Live API,
@@ -800,10 +828,30 @@ export function attachMicDisconnectRecovery(
   return cleanup;
 }
 
+const VOICE_ERROR_CODE_TO_KEY: Record<string, MessageKey> = {
+  mic_unavailable: 'managed.voice.error.micUnavailable',
+  audiocontext_failed: 'managed.voice.error.audioContextFailed',
+  mic_permission_denied: 'managed.voice.error.micPermissionDenied',
+};
+
+/**
+ * Resolve a structured Live Voice error code to a localized user-facing message.
+ */
+export function resolveLiveVoiceErrorMessage(
+  code: string,
+  fallback?: string,
+  localeOverride?: LocaleId,
+): string {
+  const mappedKey = VOICE_ERROR_CODE_TO_KEY[code];
+  if (mappedKey) return t(mappedKey, undefined, localeOverride);
+  return fallback ?? code;
+}
+
 export function useLiveDuplexVoice(
   options: UseLiveDuplexVoiceOptions,
 ): UseLiveDuplexVoiceResult {
   const { sessionId, configured, onOpenAgentSettings } = options;
+  const { locale } = useI18n();
 
   const [status, setStatus] = useState<LiveVoiceStatus>('idle');
   const [voiceLevel, setVoiceLevel] = useState(0);
@@ -817,6 +865,7 @@ export function useLiveDuplexVoice(
   const [liveActivityPhase, setLiveActivityPhase] = useState<'idle' | 'browsing' | 'synthesizing'>('idle');
   const [error, setError] = useState<string | null>(null);
   const [errorCode, setErrorCode] = useState<string | null>(null);
+  const [playbackBlocked, setPlaybackBlocked] = useState(false);
   const [activeModel, setActiveModel] = useState<string | null>(null);
   const [activeTransport, setActiveTransport] = useState<LiveVoiceTransportMode | null>(null);
   const [preferredModel, setPreferredModelState] = useState<PreferredLiveVoiceModel>(() =>
@@ -868,6 +917,7 @@ export function useLiveDuplexVoice(
     cancelled: boolean;
     expiryTimer: ReturnType<typeof setTimeout> | null;
   } | null>(null);
+  const preUnlockedAudioCtxRef = useRef<AudioContext | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const micDisconnectCleanupRef = useRef<(() => void) | null>(null);
 
@@ -892,6 +942,7 @@ export function useLiveDuplexVoice(
   const micRmsRef = useRef<number>(0);
   const smoothedLevelRef = useRef<number>(0);
   const lastReportedLevelRef = useRef<number>(0);
+  const lastReportedLevelAtRef = useRef<number>(0);
   const meterRafRef = useRef<number>(0);
   const startEpochRef = useRef<number>(0);
   const mountedRef = useRef<boolean>(true);
@@ -910,6 +961,7 @@ export function useLiveDuplexVoice(
     dawnAppliedAt: null,
     userInteractionCount: 0,
     assistantTurnCompletedCount: 0,
+    micDeniedAt: null,
   });
 
   const isOutputCurrentlyActive = useCallback((): boolean => {
@@ -1133,9 +1185,11 @@ export function useLiveDuplexVoice(
     closingAudioCtxPromiseRef.current = p;
   }, []);
 
-  const prewarmMic = useCallback(() => {
+  const prewarmMic = useCallback((opts?: { force?: boolean; ttlMs?: number }) => {
+    const force = Boolean(opts?.force);
+    const ttlMs = typeof opts?.ttlMs === 'number' && opts.ttlMs > 0 ? opts.ttlMs : 1_800;
     if (
-      !configured ||
+      (!configured && !force) ||
       status === 'connecting' ||
       status === 'listening' ||
       status === 'speaking' ||
@@ -1179,9 +1233,44 @@ export function useLiveDuplexVoice(
       if (prewarmedMicRef.current === entry) {
         cancelPrewarmMic();
       }
-    }, 1_800);
+    }, ttlMs);
     prewarmedMicRef.current = entry;
   }, [cancelPrewarmMic, configured, status]);
+
+  const prepareBootstrapAudio = useCallback(
+    (opts?: { silent?: boolean }) => {
+      const silent = Boolean(opts?.silent);
+      if (silent || typeof window === 'undefined') return;
+      const AudioCtxCtor =
+        window.AudioContext ??
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (AudioCtxCtor) {
+        try {
+          let ctx = preUnlockedAudioCtxRef.current;
+          if (!ctx || ctx.state === 'closed') {
+            ctx = new AudioCtxCtor();
+            preUnlockedAudioCtxRef.current = ctx;
+          }
+          if (ctx.state === 'suspended') {
+            void ctx.resume().catch(() => undefined);
+          }
+        } catch {
+          // Non-fatal
+        }
+      }
+      prewarmMic({ force: true, ttlMs: 12_000 });
+    },
+    [prewarmMic],
+  );
+
+  const cancelBootstrapAudioPrep = useCallback(() => {
+    cancelPrewarmMic();
+    const ctx = preUnlockedAudioCtxRef.current;
+    preUnlockedAudioCtxRef.current = null;
+    if (ctx && ctx.state !== 'closed') {
+      closeAudioContextTracked(ctx);
+    }
+  }, [cancelPrewarmMic, closeAudioContextTracked]);
 
   const teardownPassiveMicMeter = useCallback(() => {
     if (webrtcPreRollBridgeRef.current) {
@@ -1272,6 +1361,7 @@ export function useLiveDuplexVoice(
       if (mountedRef.current) {
         setRecentToolCall(null);
         setLiveActivityPhase('idle');
+        setPlaybackBlocked(false);
       }
       preOpenMicBufferRef.current.clear();
       preSinkOutputQueueRef.current.length = 0;
@@ -1418,7 +1508,19 @@ export function useLiveDuplexVoice(
     setRecentToolCall(null);
     setActiveModel(null);
     setActiveTransport(null);
+    setPlaybackBlocked(false);
   }, [releaseAllResources]);
+
+  const resumeBlockedAudio = useCallback(async (): Promise<boolean> => {
+    const played = await resumeBlockedVoicePlayback({
+      webrtcSink: webrtcSinkRef.current,
+      audioContexts: [fallbackCtxRef.current, passiveMicCtxRef.current],
+    });
+    if (played && mountedRef.current) {
+      setPlaybackBlocked(false);
+    }
+    return played;
+  }, []);
 
   stopVoiceRef.current = stop;
 
@@ -1493,7 +1595,15 @@ export function useLiveDuplexVoice(
           claimedPrewarm.expiryTimer = null;
         }
       }
+      const claimedUnlockedCtx = isSilentStart ? null : preUnlockedAudioCtxRef.current;
+      preUnlockedAudioCtxRef.current = null;
+      if (isSilentStart && preUnlockedAudioCtxRef.current) {
+        closeAudioContextTracked(preUnlockedAudioCtxRef.current);
+      }
       releaseAllResources();
+      if (claimedUnlockedCtx && claimedUnlockedCtx.state !== 'closed') {
+        fallbackCtxRef.current = claimedUnlockedCtx;
+      }
       const myEpoch = startEpochRef.current;
       upstreamReadyRef.current = false;
       bootstrapActiveRef.current = isBootstrapStart;
@@ -1505,6 +1615,7 @@ export function useLiveDuplexVoice(
           dawnAppliedAt: null,
           userInteractionCount: 0,
           assistantTurnCompletedCount: 0,
+          micDeniedAt: null,
         });
       }
       setError(null);
@@ -1527,7 +1638,7 @@ export function useLiveDuplexVoice(
       ) {
         setStatus('error');
         setErrorCode('mic_unavailable');
-        setError('Microphone capture is not available in this environment.');
+        setError(resolveLiveVoiceErrorMessage('mic_unavailable'));
         return;
       }
 
@@ -1555,8 +1666,11 @@ export function useLiveDuplexVoice(
         }
       }
 
+      // First-boot awakening (`isBootstrapStart`) uses direct TCP/TLS WebSocket + unlocked WebAudio
+      // playback so TUN/Fake-IP proxies never stall 4s on UDP STUN/ICE and greeting audio plays immediately.
       const useWebRtcPrimary =
         !isSilentStart &&
+        !isBootstrapStart &&
         resolvePreferredLiveTransport() === 'webrtc' &&
         typeof RTCPeerConnection === 'function';
       transportModeRef.current = useWebRtcPrimary ? 'webrtc' : 'websocket';
@@ -1614,11 +1728,11 @@ export function useLiveDuplexVoice(
             active: true,
             outputId: cur.outputId,
             kind: cur.kind,
-            title: cur.title || cur.document?.title || 'Interactive App',
+            title: cur.title || cur.document?.title || t('managed.deliverable.fallbackAppTitle'),
             cards: ready.map((d) => ({
               outputId: d.outputId,
               kind: d.kind,
-              title: d.title || d.document?.title || 'Interactive Card',
+              title: d.title || d.document?.title || t('managed.deliverable.fallbackCardTitle'),
             })),
           });
         } else {
@@ -1655,7 +1769,244 @@ export function useLiveDuplexVoice(
       };
 
       let fallbackActivated = false;
+      let meterLoopStarted = false;
       let openLiveWebSocket!: (transportForAttempt: LiveVoiceTransportMode) => WebSocket;
+
+      const attachFallbackMicStream = (ctx: AudioContext, micStream: MediaStream) => {
+        if (micSourceRef.current || ctx.state === 'closed') return;
+        const micSource = ctx.createMediaStreamSource(micStream);
+        micSourceRef.current = micSource;
+        const muteMonitor = ctx.createGain();
+        muteMonitor.gain.value = 0;
+        muteMonitor.connect(ctx.destination);
+        muteMonitorGainRef.current = muteMonitor;
+
+        // Speaking-only anti-false-barge-in gate for WebSocket PCM capture:
+        // - Whenever the AI is NOT speaking (`!outputActive` and past the 320ms speaker-reverb tail),
+        //   stream 100% raw un-gated microphone PCM so `gemini-live-1` proactive_audio ("自己说话")
+        //   and soft human speech work completely naturally.
+        // - ONLY while AI audio is actively playing out of the speakers (+ 320ms reverb tail), block
+        //   low ambient noise / sighs / laptop speaker bleed (`rms < max(0.052, speakerRms * 0.34)`)
+        //   so background noise or speaker echo never cuts off the AI's sentence mid-word (`barge_in`),
+        //   while flushing a 3-frame (~96ms) pre-roll losslessly on genuine human barge-in (>= 2 frames).
+        const MIC_GATE_PRE_ROLL_FRAMES = 3;
+        const MIC_BARGE_IN_HANGOVER_MS = 450;
+        const MIC_SPEAKER_REVERB_TAIL_MS = 320;
+        const MIC_BARGE_IN_MIN_RMS = 0.052;
+        const MIC_BARGE_IN_SPEAKER_RATIO = 0.34;
+        const MIC_BARGE_IN_CONFIRM_FRAMES = 2;
+        const micGatePreRoll: ArrayBuffer[] = [];
+        let bargeInGateOpenUntilMs = 0;
+        let lastOutputActiveAtMs = -1_000;
+        let consecutiveLoudFrames = 0;
+        let cachedSilenceBuf: ArrayBuffer | null = null;
+
+        const dispatchGatedMicPcm = (pcmBuffer: ArrayBuffer, rms: number) => {
+          const nowMs = performance.now();
+          const outputActive = isOutputCurrentlyActive();
+          if (outputActive) {
+            lastOutputActiveAtMs = nowMs;
+          }
+          const inSpeakerGuardWindow =
+            outputActive || nowMs - lastOutputActiveAtMs <= MIC_SPEAKER_REVERB_TAIL_MS;
+
+          if (!inSpeakerGuardWindow) {
+            consecutiveLoudFrames = 0;
+            micGatePreRoll.length = 0;
+            if (rms > 0) {
+              micRmsRef.current = Math.max(micRmsRef.current, rms);
+            }
+            sendFallbackMicPcmBuffer(pcmBuffer);
+            return;
+          }
+
+          const speakerRms = sampleCurrentSpeakerRms();
+          const bargeInThreshold = Math.max(
+            MIC_BARGE_IN_MIN_RMS,
+            speakerRms * MIC_BARGE_IN_SPEAKER_RATIO,
+          );
+          const wasOpen = nowMs <= bargeInGateOpenUntilMs;
+
+          if (rms >= bargeInThreshold) {
+            consecutiveLoudFrames += 1;
+          } else if (!wasOpen) {
+            consecutiveLoudFrames = 0;
+          }
+
+          if (wasOpen || consecutiveLoudFrames >= MIC_BARGE_IN_CONFIRM_FRAMES) {
+            if (rms > 0) {
+              micRmsRef.current = Math.max(micRmsRef.current, rms);
+            }
+            if (!wasOpen && micGatePreRoll.length > 0) {
+              for (const preFrame of micGatePreRoll) {
+                sendFallbackMicPcmBuffer(preFrame);
+              }
+              micGatePreRoll.length = 0;
+            }
+            if (rms >= bargeInThreshold * 0.45) {
+              bargeInGateOpenUntilMs = nowMs + MIC_BARGE_IN_HANGOVER_MS;
+            }
+            sendFallbackMicPcmBuffer(pcmBuffer);
+            return;
+          }
+
+          micGatePreRoll.push(pcmBuffer.slice(0));
+          if (micGatePreRoll.length > MIC_GATE_PRE_ROLL_FRAMES) {
+            micGatePreRoll.shift();
+          }
+          if (!cachedSilenceBuf || cachedSilenceBuf.byteLength !== pcmBuffer.byteLength) {
+            cachedSilenceBuf = new ArrayBuffer(pcmBuffer.byteLength);
+          }
+          sendFallbackMicPcmBuffer(cachedSilenceBuf);
+        };
+
+        let workletActive = false;
+        const attachMicWorklet = () => {
+          const workletNode = new AudioWorkletNode(ctx, 'hi0-live-mic-capture');
+          workletNode.port.onmessage = (
+            ev: MessageEvent<{ pcmBuffer?: ArrayBuffer; rms?: number }>,
+          ) => {
+            if (!workletActive) {
+              workletActive = true;
+              if (legacyProcessorRef.current) {
+                try {
+                  legacyProcessorRef.current.onaudioprocess = null;
+                  legacyProcessorRef.current.disconnect();
+                } catch {
+                  // Ignore
+                }
+                legacyProcessorRef.current = null;
+              }
+            }
+            const rms = typeof ev.data?.rms === 'number' ? ev.data.rms : 0;
+            if (ev.data?.pcmBuffer) {
+              dispatchGatedMicPcm(ev.data.pcmBuffer, rms);
+            }
+          };
+          micSource.connect(workletNode);
+          workletNode.connect(muteMonitor);
+          workletNodeRef.current = workletNode;
+        };
+
+        const attachFallbackMicProcessor = () => {
+          if (
+            legacyProcessorRef.current ||
+            workletActive ||
+            typeof ctx.createScriptProcessor !== 'function'
+          ) {
+            return;
+          }
+          try {
+            const processor = ctx.createScriptProcessor(512, 1, 1);
+            processor.onaudioprocess = (ev: AudioProcessingEvent) => {
+              if (workletActive) return;
+              const channel = ev.inputBuffer.getChannelData(0);
+              const rms = computeRmsEnergy(channel);
+              const pcm16 = downsampleFloat32ToInt16Pcm(
+                channel,
+                ev.inputBuffer.sampleRate,
+                TARGET_INPUT_SAMPLE_RATE_HZ,
+              );
+              if (pcm16.byteLength > 0) {
+                dispatchGatedMicPcm(pcm16.buffer as ArrayBuffer, rms);
+              }
+            };
+            micSource.connect(processor);
+            processor.connect(muteMonitor);
+            legacyProcessorRef.current = processor;
+          } catch {
+            // Ignore if ScriptProcessorNode is unavailable
+          }
+        };
+
+        if (workletLoadedCtxRef.current === ctx && typeof AudioWorkletNode !== 'undefined') {
+          try {
+            workletActive = true;
+            attachMicWorklet();
+          } catch {
+            workletActive = false;
+            attachFallbackMicProcessor();
+          }
+        } else {
+          attachFallbackMicProcessor();
+          if (ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
+            void (async () => {
+              try {
+                await ctx.audioWorklet.addModule(LIVE_MIC_WORKLET_URL);
+                workletLoadedCtxRef.current = ctx;
+                if (
+                  startEpochRef.current !== myEpoch ||
+                  !mountedRef.current ||
+                  fallbackCtxRef.current !== ctx
+                ) {
+                  return;
+                }
+                attachMicWorklet();
+              } catch {
+                // Keep ScriptProcessorNode running seamlessly
+              }
+            })();
+          }
+        }
+      };
+
+      const ensureVocalMeterStarted = () => {
+        if (meterLoopStarted || startEpochRef.current !== myEpoch || !mountedRef.current) return;
+        meterLoopStarted = true;
+        const tickMeter = () => {
+          if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
+          const speakerRms = sampleCurrentSpeakerRms();
+
+          if (transportModeRef.current === 'webrtc') {
+            if (webrtcPreRollBridgeRef.current) {
+              micRmsRef.current = webrtcPreRollBridgeRef.current.sampleMicRms();
+            } else {
+              const pAnalyser = passiveMicAnalyserRef.current;
+              const pBuf = passiveMicBufRef.current;
+              if (pAnalyser && pBuf) {
+                pAnalyser.getFloatTimeDomainData(pBuf as Float32Array<ArrayBuffer>);
+                micRmsRef.current = computeRmsEnergy(pBuf);
+              }
+            }
+            const now = Date.now();
+            if (speakerRms >= WEBRTC_REMOTE_SPEECH_RMS_THRESHOLD) {
+              lastRemoteSpeechAtRef.current = now;
+              if (!remoteSpeakingRef.current) {
+                remoteSpeakingRef.current = true;
+                handlePlaybackActiveTransition(true);
+              }
+            } else if (
+              remoteSpeakingRef.current &&
+              now - lastRemoteSpeechAtRef.current >= WEBRTC_REMOTE_SPEECH_HANGOVER_MS
+            ) {
+              remoteSpeakingRef.current = false;
+              handlePlaybackActiveTransition(false);
+            }
+          }
+
+          const combinedRms = Math.max(micRmsRef.current, speakerRms);
+          if (transportModeRef.current === 'websocket') {
+            micRmsRef.current *= 0.84;
+          }
+
+          const smoothed = mapAndSmoothVocalLevel(smoothedLevelRef.current, combinedRms);
+          smoothedLevelRef.current = smoothed;
+          const quantized = Math.round(smoothed * 100) / 100;
+          const nowMs = performance.now();
+          const droppedToZero = quantized === 0 && lastReportedLevelRef.current !== 0;
+          if (
+            droppedToZero ||
+            (nowMs - lastReportedLevelAtRef.current >= 46 &&
+              Math.abs(quantized - lastReportedLevelRef.current) >= 0.025)
+          ) {
+            lastReportedLevelRef.current = quantized;
+            lastReportedLevelAtRef.current = nowMs;
+            setVoiceLevel(quantized);
+          }
+          meterRafRef.current = window.requestAnimationFrame(tickMeter);
+        };
+        meterRafRef.current = window.requestAnimationFrame(tickMeter);
+      };
 
       const supervisor = new LiveTransportSupervisor({
         epoch: myEpoch,
@@ -1779,7 +2130,7 @@ export function useLiveDuplexVoice(
           if (!mountedRef.current) return;
           setStatus('error');
           setErrorCode('audiocontext_failed');
-          setError(err instanceof Error ? err.message : 'Failed to initialize AudioContext.');
+          setError(resolveLiveVoiceErrorMessage('audiocontext_failed'));
           return;
         }
 
@@ -1801,109 +2152,9 @@ export function useLiveDuplexVoice(
         });
 
         // Attach 16 kHz mic capture when a mic stream is available; in bootstrap mic-denied
-        // degradation (`stream === null`), keep WebSocket audio playback & subtitles alive.
-        if (stream) {
-          const micSource = ctx.createMediaStreamSource(stream);
-          micSourceRef.current = micSource;
-          const muteMonitor = ctx.createGain();
-          muteMonitor.gain.value = 0;
-          muteMonitor.connect(ctx.destination);
-          muteMonitorGainRef.current = muteMonitor;
-
-          let workletActive = false;
-          const attachMicWorklet = () => {
-            const workletNode = new AudioWorkletNode(ctx, 'hi0-live-mic-capture');
-            workletNode.port.onmessage = (
-              ev: MessageEvent<{ pcmBuffer?: ArrayBuffer; rms?: number }>,
-            ) => {
-              if (!workletActive) {
-                workletActive = true;
-                if (legacyProcessorRef.current) {
-                  try {
-                    legacyProcessorRef.current.onaudioprocess = null;
-                    legacyProcessorRef.current.disconnect();
-                  } catch {
-                    // Ignore
-                  }
-                  legacyProcessorRef.current = null;
-                }
-              }
-              const rms = typeof ev.data?.rms === 'number' ? ev.data.rms : 0;
-              if (rms > 0) {
-                micRmsRef.current = Math.max(micRmsRef.current, rms);
-              }
-              if (ev.data?.pcmBuffer) {
-                sendFallbackMicPcmBuffer(ev.data.pcmBuffer);
-              }
-            };
-            micSource.connect(workletNode);
-            workletNode.connect(muteMonitor);
-            workletNodeRef.current = workletNode;
-          };
-
-          const attachFallbackMicProcessor = () => {
-            if (
-              legacyProcessorRef.current ||
-              workletActive ||
-              typeof ctx.createScriptProcessor !== 'function'
-            ) {
-              return;
-            }
-            try {
-              const processor = ctx.createScriptProcessor(512, 1, 1);
-              processor.onaudioprocess = (ev: AudioProcessingEvent) => {
-                if (workletActive) return;
-                const channel = ev.inputBuffer.getChannelData(0);
-                const rms = computeRmsEnergy(channel);
-                if (rms > 0) {
-                  micRmsRef.current = Math.max(micRmsRef.current, rms);
-                }
-                const pcm16 = downsampleFloat32ToInt16Pcm(
-                  channel,
-                  ev.inputBuffer.sampleRate,
-                  TARGET_INPUT_SAMPLE_RATE_HZ,
-                );
-                if (pcm16.byteLength > 0) {
-                  sendFallbackMicPcmBuffer(pcm16.buffer as ArrayBuffer);
-                }
-              };
-              micSource.connect(processor);
-              processor.connect(muteMonitor);
-              legacyProcessorRef.current = processor;
-            } catch {
-              // Ignore if ScriptProcessorNode is unavailable
-            }
-          };
-
-          if (workletLoadedCtxRef.current === ctx && typeof AudioWorkletNode !== 'undefined') {
-            try {
-              workletActive = true;
-              attachMicWorklet();
-            } catch {
-              workletActive = false;
-              attachFallbackMicProcessor();
-            }
-          } else {
-            attachFallbackMicProcessor();
-            if (ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
-              void (async () => {
-                try {
-                  await ctx.audioWorklet.addModule(LIVE_MIC_WORKLET_URL);
-                  workletLoadedCtxRef.current = ctx;
-                  if (
-                    startEpochRef.current !== myEpoch ||
-                    !mountedRef.current ||
-                    fallbackCtxRef.current !== ctx
-                  ) {
-                    return;
-                  }
-                  attachMicWorklet();
-                } catch {
-                  // Keep ScriptProcessorNode running seamlessly
-                }
-              })();
-            }
-          }
+        // or pre-permission-grant mode (`stream === null`), keep WebSocket audio playback & subtitles alive.
+        if (stream && !micSourceRef.current) {
+          attachFallbackMicStream(ctx, stream);
         }
 
         const sink = new LoopbackWebRtcPcmSink({
@@ -1981,7 +2232,7 @@ export function useLiveDuplexVoice(
           if (silentModeRef.current) {
             sendJsonSafe({ type: 'audio.mute_output', muted: true });
           }
-          if (bootstrapActiveRef.current) {
+          if (bootstrapActiveRef.current && transportModeRef.current !== 'webrtc') {
             sendJsonSafe({ type: 'bootstrap.audio_ready' });
           }
           if (transportModeRef.current === 'websocket') {
@@ -2133,7 +2384,14 @@ export function useLiveDuplexVoice(
               setPreferredLiveVoice(msg.voice.trim());
             }
             sendClientAudioDiag('live_ready', `transport=${confirmedTransport}`);
-            if (bootstrapActiveRef.current) {
+            if (
+              shouldSendBootstrapAudioReady({
+                bootstrapActive: bootstrapActiveRef.current,
+                transport: confirmedTransport,
+                liveReady: upstreamReadyRef.current,
+                webrtcReadyToListen: webrtcReadyToListenRef.current,
+              })
+            ) {
               sendJsonSafe({ type: 'bootstrap.audio_ready' });
             }
             return;
@@ -2204,10 +2462,17 @@ export function useLiveDuplexVoice(
               updateUserCaption(text, isFinal);
             }
             if (isFinal && cleanFull && bootstrapActiveRef.current) {
-              setBootstrapSignal((prev) => ({
-                ...prev,
-                userInteractionCount: prev.userInteractionCount + 1,
-              }));
+              const stripped = cleanFull.replace(/[\s\p{P}]/gu, '');
+              if (stripped.length >= 2) {
+                setBootstrapSignal((prev) =>
+                  prev.assistantTurnCompletedCount >= 1
+                    ? {
+                        ...prev,
+                        userInteractionCount: prev.userInteractionCount + 1,
+                      }
+                    : prev,
+                );
+              }
             }
             return;
           }
@@ -2353,6 +2618,15 @@ export function useLiveDuplexVoice(
               outputSources.push({ label, url, domain });
             }
             const isFinal = Boolean(msg.final);
+            if (
+              isFinal ||
+              outputStatus === 'completed' ||
+              outputStatus === 'cancelled' ||
+              outputStatus === 'error'
+            ) {
+              setLiveActivityPhase((prev) => (prev === 'synthesizing' ? 'idle' : prev));
+              setLiveCanvasActivity({ phase: 'idle' });
+            }
             const now = Date.now();
             upsertSpatialDeliverableFromLiveOutput({
               outputId,
@@ -2572,6 +2846,14 @@ export function useLiveDuplexVoice(
         return;
       }
 
+      // In first-boot awakening (`isBootstrapStart`), initialize speaker playback + vocal RMS meter
+      // immediately at t=0ms BEFORE awaiting `getUserMedia` so the greeting plays out loud and the
+      // Spirit Orb pulses with voice energy even while a browser mic permission prompt is open.
+      if (isBootstrapStart && !useWebRtcPrimary) {
+        ensureVocalMeterStarted();
+        void activateWebSocketFallback('bootstrap_immediate_output', false);
+      }
+
       // Wait briefly for any previous AudioContext.close() to settle before calling getUserMedia()
       if (!claimedPrewarm && closingAudioCtxPromiseRef.current) {
         await Promise.race([
@@ -2582,12 +2864,14 @@ export function useLiveDuplexVoice(
       }
 
       let stream: MediaStream;
+      let micUnavailable = false;
       try {
         if (
           typeof navigator === 'undefined' ||
           !navigator.mediaDevices?.getUserMedia
         ) {
-          throw new Error('Microphone capture is not available in this environment.');
+          micUnavailable = true;
+          throw new Error('mic_unavailable');
         }
         if (claimedPrewarm && !claimedPrewarm.cancelled) {
           stream = claimedPrewarm.stream ?? (await claimedPrewarm.promise);
@@ -2596,20 +2880,26 @@ export function useLiveDuplexVoice(
             audio: { ...LIVE_MIC_AUDIO_CONSTRAINTS },
           });
         }
-      } catch (err) {
+      } catch (_err) {
         if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
         if (isBootstrapStart) {
           // Graceful degradation when mic permission is denied or unavailable during first-boot:
           // preserve the open Live WebSocket, speaker audio output, and subtitles so the user
           // hears the greeting and can reply via the bottom capsule composer without getting stuck.
           sendClientAudioDiag('mic_denied_bootstrap_fallback');
-          void activateWebSocketFallback('bootstrap_mic_denied', useWebRtcPrimary);
+          setBootstrapSignal((prev) => ({
+            ...prev,
+            micDeniedAt: Date.now(),
+          }));
+          ensureVocalMeterStarted();
+          await activateWebSocketFallback('bootstrap_mic_denied', useWebRtcPrimary);
           return;
         }
         releaseAllResources();
         setStatus('error');
-        setErrorCode('mic_permission_denied');
-        setError(err instanceof Error ? err.message : 'Microphone permission was denied.');
+        const nextCode = micUnavailable ? 'mic_unavailable' : 'mic_permission_denied';
+        setErrorCode(nextCode);
+        setError(resolveLiveVoiceErrorMessage(nextCode));
         return;
       }
 
@@ -2736,7 +3026,22 @@ export function useLiveDuplexVoice(
           ws.readyState === WebSocket.OPEN ? true : await wsOpenPromise;
         if (!wsReady || startEpochRef.current !== myEpoch || !mountedRef.current) return;
 
-        const webrtcSink = new WebRtcAudioPlaybackSink(readPersistedLiveVoiceVolume());
+        const webrtcSink = new WebRtcAudioPlaybackSink(readPersistedLiveVoiceVolume(), {
+          onPlaybackBlockedChange: (blocked, err) => {
+            if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
+            setPlaybackBlocked(blocked);
+            if (blocked) {
+              const detail = err instanceof Error ? err.message : 'NotAllowedError';
+              console.warn(
+                '[hi0:live-voice] Remote audio playback blocked by browser autoplay policy; waiting for user gesture unlock.',
+                err,
+              );
+              sendClientAudioDiag('audio_playback_blocked', detail);
+            } else {
+              sendClientAudioDiag('audio_playback_resumed');
+            }
+          },
+        });
         webrtcSinkRef.current = webrtcSink;
 
         const webrtcClient = new GeminiLiveWebRtcClient({
@@ -2780,6 +3085,17 @@ export function useLiveDuplexVoice(
               isOutputCurrentlyActive() ? 'speaking' : prev === 'error' ? prev : 'listening',
             );
             if (renegotiated) return;
+            if (
+              shouldSendBootstrapAudioReady({
+                bootstrapActive: bootstrapActiveRef.current,
+                transport: transportModeRef.current,
+                liveReady: upstreamReadyRef.current,
+                webrtcReadyToListen: webrtcReadyToListenRef.current,
+                renegotiated,
+              })
+            ) {
+              sendJsonSafe({ type: 'bootstrap.audio_ready' });
+            }
             const bridge = webrtcPreRollBridgeRef.current;
             if (!bridge) return;
             const sender = webrtcClientRef.current?.getAudioSender() ?? null;
@@ -2829,60 +3145,14 @@ export function useLiveDuplexVoice(
             : 'webrtc_unsupported',
           false,
         );
+        if (fallbackCtxRef.current && fallbackCtxRef.current.state !== 'closed') {
+          attachFallbackMicStream(fallbackCtxRef.current, stream);
+        }
       }
 
       if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
 
-      // Real-time smoothed vocal RMS meter (drives Spirit Orb fluid voice pulse & WebRTC speaking state)
-      const tickMeter = () => {
-        if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
-        const speakerRms = sampleCurrentSpeakerRms();
-
-        if (transportModeRef.current === 'webrtc') {
-          if (webrtcPreRollBridgeRef.current) {
-            micRmsRef.current = webrtcPreRollBridgeRef.current.sampleMicRms();
-          } else {
-            const pAnalyser = passiveMicAnalyserRef.current;
-            const pBuf = passiveMicBufRef.current;
-            if (pAnalyser && pBuf) {
-              pAnalyser.getFloatTimeDomainData(pBuf as Float32Array<ArrayBuffer>);
-              micRmsRef.current = computeRmsEnergy(pBuf);
-            }
-          }
-          const now = Date.now();
-          if (speakerRms >= WEBRTC_REMOTE_SPEECH_RMS_THRESHOLD) {
-            lastRemoteSpeechAtRef.current = now;
-            if (!remoteSpeakingRef.current) {
-              remoteSpeakingRef.current = true;
-              handlePlaybackActiveTransition(true);
-            }
-          } else if (
-            remoteSpeakingRef.current &&
-            now - lastRemoteSpeechAtRef.current >= WEBRTC_REMOTE_SPEECH_HANGOVER_MS
-          ) {
-            remoteSpeakingRef.current = false;
-            handlePlaybackActiveTransition(false);
-          }
-        }
-
-        const combinedRms = Math.max(micRmsRef.current, speakerRms);
-        if (transportModeRef.current === 'websocket') {
-          micRmsRef.current *= 0.84;
-        }
-
-        const smoothed = mapAndSmoothVocalLevel(smoothedLevelRef.current, combinedRms);
-        smoothedLevelRef.current = smoothed;
-        const quantized = Math.round(smoothed * 100) / 100;
-        if (
-          Math.abs(quantized - lastReportedLevelRef.current) >= 0.015 ||
-          (quantized === 0 && lastReportedLevelRef.current !== 0)
-        ) {
-          lastReportedLevelRef.current = quantized;
-          setVoiceLevel(quantized);
-        }
-        meterRafRef.current = window.requestAnimationFrame(tickMeter);
-      };
-      meterRafRef.current = window.requestAnimationFrame(tickMeter);
+      ensureVocalMeterStarted();
     },
     [
       configured,
@@ -2920,11 +3190,11 @@ export function useLiveDuplexVoice(
               active: true,
               outputId: cur.outputId,
               kind: cur.kind,
-              title: cur.title || cur.document?.title || 'Interactive App',
+              title: cur.title || cur.document?.title || t('managed.deliverable.fallbackAppTitle'),
               cards: ready.map((d) => ({
                 outputId: d.outputId,
                 kind: d.kind,
-                title: d.title || d.document?.title || 'Interactive Card',
+                title: d.title || d.document?.title || t('managed.deliverable.fallbackCardTitle'),
               })),
             }),
           );
@@ -3139,41 +3409,92 @@ export function useLiveDuplexVoice(
   const active =
     status === 'connecting' || status === 'listening' || status === 'speaking';
 
-  return {
-    status,
-    active,
-    voiceLevel,
-    caption,
-    userCaption,
-    assistantCaption,
-    turnTranscript,
-    liveOutput,
-    liveSources,
-    subtitleStyle,
-    clearLiveOutput,
-    recentToolCall,
-    liveActivityPhase,
-    error,
-    errorCode,
-    activeModel,
-    activeTransport,
-    preferredVoice,
-    setPreferredVoice: setPreferredLiveVoice,
-    preferredModel,
-    setPreferredModel,
-    togglePreferredModel,
-    start,
-    stop,
-    toggle,
-    prewarmMic,
-    cancelPrewarmMic,
-    sendTextTurn,
-    setOutputMuted,
-    sendBootstrapProgress,
-    sendBootstrapStageCue,
-    launchBootstrapMission,
-    completeBootstrap,
-    bootstrapSignal,
-    silentMode,
-  };
+  const localizedError =
+    errorCode && VOICE_ERROR_CODE_TO_KEY[errorCode]
+      ? resolveLiveVoiceErrorMessage(errorCode, error ?? undefined, locale)
+      : error;
+
+  return useMemo(
+    () => ({
+      status,
+      active,
+      voiceLevel,
+      caption,
+      userCaption,
+      assistantCaption,
+      turnTranscript,
+      liveOutput,
+      liveSources,
+      subtitleStyle,
+      clearLiveOutput,
+      recentToolCall,
+      liveActivityPhase,
+      error: localizedError,
+      errorCode,
+      playbackBlocked,
+      resumeBlockedAudio,
+      activeModel,
+      activeTransport,
+      preferredVoice,
+      setPreferredVoice: setPreferredLiveVoice,
+      preferredModel,
+      setPreferredModel,
+      togglePreferredModel,
+      start,
+      stop,
+      toggle,
+      prewarmMic,
+      cancelPrewarmMic,
+      prepareBootstrapAudio,
+      cancelBootstrapAudioPrep,
+      sendTextTurn,
+      setOutputMuted,
+      sendBootstrapProgress,
+      sendBootstrapStageCue,
+      launchBootstrapMission,
+      completeBootstrap,
+      bootstrapSignal,
+      silentMode,
+    }),
+    [
+      active,
+      activeModel,
+      activeTransport,
+      assistantCaption,
+      bootstrapSignal,
+      cancelBootstrapAudioPrep,
+      cancelPrewarmMic,
+      caption,
+      clearLiveOutput,
+      completeBootstrap,
+      errorCode,
+      launchBootstrapMission,
+      liveActivityPhase,
+      liveOutput,
+      liveSources,
+      localizedError,
+      playbackBlocked,
+      preferredModel,
+      preferredVoice,
+      prepareBootstrapAudio,
+      prewarmMic,
+      recentToolCall,
+      resumeBlockedAudio,
+      sendBootstrapProgress,
+      sendBootstrapStageCue,
+      sendTextTurn,
+      setOutputMuted,
+      setPreferredModel,
+      silentMode,
+      start,
+      status,
+      stop,
+      subtitleStyle,
+      toggle,
+      togglePreferredModel,
+      turnTranscript,
+      userCaption,
+      voiceLevel,
+    ],
+  );
 }

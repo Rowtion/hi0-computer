@@ -1158,8 +1158,9 @@ export function Hi0ActivityApp({
         </LayoutGroup>
       </m.aside>
 
-      <main
+      <section
         className="hi0-act-sheet"
+        aria-label={galleryViewActive ? t('apps.files') : t('apps.activity')}
         style={{ '--hi0-sheet-pad': railCollapsed ? '28px' : '34px' } as CSSProperties}
       >
         {galleryViewActive ? (
@@ -1261,7 +1262,7 @@ export function Hi0ActivityApp({
           </AnimatePresence>
         </div>
         )}
-      </main>
+      </section>
     </div>
   );
 }

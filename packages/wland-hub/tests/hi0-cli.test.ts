@@ -167,7 +167,7 @@ test('runDoctor reports pass when runtime, hub, clients, and skill are healthy',
   const home = makeTempHome();
   try {
     mkdirSync(join(home, '.codex'), { recursive: true });
-    runInit({ clients: ['codex'] }, { homeDir: home, hubUrl: 'http://127.0.0.1:1108' });
+    runInit({}, { homeDir: home, hubUrl: 'http://127.0.0.1:1108' });
 
     const mockExec = async (file: string, args: string[]): Promise<ExecResult> => {
       if (file === 'container' && args[0] === '--version') {
@@ -203,6 +203,18 @@ test('runDoctor reports pass when runtime, hub, clients, and skill are healthy',
     assert.equal(report.ok, true);
     assert.equal(report.runtimeKind, 'apple-container');
     assert.ok(report.checks.every((c) => c.status === 'pass'));
+    assert.deepEqual(
+      report.checks.map((c) => [c.id, c.code]),
+      [
+        ['node-version', 'node_ok'],
+        ['vm-runtime', 'vm_apple_ready'],
+        ['hub-health', 'hub_ready'],
+        ['mcp-clients', 'mcp_all_connected'],
+        ['agent-skill', 'skill_installed'],
+      ],
+    );
+    assert.equal(report.checks[0]?.params?.version, 'v22.14.0');
+    assert.equal(report.checks[1]?.params?.runtime, 'Apple container');
 
     const cliJson = await runCli(['doctor', '--json', '--strict'], {
       platform: 'darwin',
@@ -313,7 +325,7 @@ test('hi0 uninstall previews without --yes and executes cleanup when --yes is pa
   const home = makeTempHome();
   try {
     mkdirSync(join(home, '.codex'), { recursive: true });
-    runInit({ clients: ['codex'] }, { homeDir: home, hubUrl: 'http://127.0.0.1:1108' });
+    runInit({}, { homeDir: home, hubUrl: 'http://127.0.0.1:1108' });
 
     const baseDataDir = join(home, 'Library', 'Application Support', 'Hi0');
     mkdirSync(baseDataDir, { recursive: true });
