@@ -13,6 +13,8 @@ import {
   type ControlState,
   type HubClientCommand,
   type HubServerEvent,
+  type RuntimeBootstrapReadiness,
+  type RuntimeVmReadiness,
 } from '@hi0/protocol';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
@@ -393,6 +395,8 @@ export type VmController = McpVmController & {
   ) => { command: string; args: string[]; env?: NodeJS.ProcessEnv };
   buildCodeModeSpawnSpec?: (runnerPyCode: string, cwd: string) => { command: string; args: string[]; env?: NodeJS.ProcessEnv };
   invalidateStatusCache?: () => void;
+  onStatusChange?: (listener: (status: VmStatus) => void) => () => void;
+  peekCachedStatus?: () => VmStatus | null;
   resetShellDispatcher?: () => void;
   closeShellDispatcher?: () => void;
   pause?: () => Promise<VmStatus>;
@@ -868,6 +872,112 @@ export async function createHubServer(options: HubServerOptions = {}) {
     };
   }
 
+  function extractVmReadiness(status: VmStatus): RuntimeVmReadiness {
+    const vmRunning = Boolean(status.vmRunning);
+    const waylandReady = Boolean(status.waylandReady);
+    const lifecycleState: RuntimeVmReadiness['lifecycleState'] =
+      status.lifecycleState === 'running' ||
+      status.lifecycleState === 'paused' ||
+      status.lifecycleState === 'stopped'
+        ? status.lifecycleState
+        : vmRunning
+          ? 'running'
+          : 'stopped';
+    return { vmRunning, waylandReady, lifecycleState };
+  }
+
+  function extractBootstrapReadiness(snap: RuntimeBootstrapSnapshot): RuntimeBootstrapReadiness {
+    return {
+      phase: snap.phase,
+      ready: Boolean(snap.ready),
+      percent: typeof snap.percent === 'number' && Number.isFinite(snap.percent) ? snap.percent : 0,
+      needsReboot: Boolean(snap.needsReboot),
+      error: snap.error ?? null,
+      errorCode: snap.errorCode ?? null,
+    };
+  }
+
+  function sameVmReadiness(a: RuntimeVmReadiness | null, b: RuntimeVmReadiness | null): boolean {
+    if (a === b) return true;
+    if (!a || !b) return false;
+    return (
+      a.vmRunning === b.vmRunning &&
+      a.waylandReady === b.waylandReady &&
+      a.lifecycleState === b.lifecycleState
+    );
+  }
+
+  function sameBootstrapReadiness(
+    a: RuntimeBootstrapReadiness | null,
+    b: RuntimeBootstrapReadiness | null,
+  ): boolean {
+    if (a === b) return true;
+    if (!a || !b) return false;
+    return (
+      a.phase === b.phase &&
+      a.ready === b.ready &&
+      a.percent === b.percent &&
+      a.needsReboot === b.needsReboot &&
+      a.error === b.error &&
+      a.errorCode === b.errorCode
+    );
+  }
+
+  const initialCachedVmStatus = options.vm?.peekCachedStatus?.() ?? null;
+  let lastVmReadiness: RuntimeVmReadiness | null = initialCachedVmStatus
+    ? extractVmReadiness(initialCachedVmStatus)
+    : null;
+  let lastBootstrapReadiness: RuntimeBootstrapReadiness | null = options.bootstrap
+    ? extractBootstrapReadiness(options.bootstrap.getSnapshot())
+    : null;
+
+  function makeReadinessEvent(): Extract<HubServerEvent, { type: 'runtime.readiness' }> | null {
+    if (!lastVmReadiness) {
+      const cached = options.vm?.peekCachedStatus?.() ?? null;
+      if (cached) {
+        lastVmReadiness = extractVmReadiness(cached);
+      }
+    }
+    if (!lastBootstrapReadiness && options.bootstrap) {
+      lastBootstrapReadiness = extractBootstrapReadiness(options.bootstrap.getSnapshot());
+    }
+    if (!lastVmReadiness && !lastBootstrapReadiness) return null;
+    seq += 1;
+    return {
+      type: 'runtime.readiness',
+      seq,
+      ...(lastVmReadiness ? { vm: { ...lastVmReadiness } } : {}),
+      ...(lastBootstrapReadiness ? { bootstrap: { ...lastBootstrapReadiness } } : {}),
+    };
+  }
+
+  function pushVmReadiness(status: VmStatus): void {
+    const next = extractVmReadiness(status);
+    if (sameVmReadiness(lastVmReadiness, next)) return;
+    lastVmReadiness = next;
+    const event = makeReadinessEvent();
+    if (event) {
+      broadcastControlEvent(event);
+    }
+  }
+
+  function pushBootstrapReadiness(snap: RuntimeBootstrapSnapshot): void {
+    const next = extractBootstrapReadiness(snap);
+    if (sameBootstrapReadiness(lastBootstrapReadiness, next)) return;
+    lastBootstrapReadiness = next;
+    const event = makeReadinessEvent();
+    if (event) {
+      broadcastControlEvent(event);
+    }
+  }
+
+  const unsubVmStatus = options.vm?.onStatusChange?.((status) => {
+    pushVmReadiness(status);
+  });
+  const unsubBootstrap = options.bootstrap?.subscribe?.((snap) => {
+    pushBootstrapReadiness(snap);
+  });
+
   const shellRuns = new ShellRunRegistry({
     onEvent: (ev) => {
       broadcastActivityEvent(ev);
@@ -1326,10 +1436,16 @@ export async function createHubServer(options: HubServerOptions = {}) {
     allowedDomains: systemPreferences.network.allowedDomains,
   });
 
+  let hostMcpRegistry: HostMcpRegistry | null = null;
+  let hostMcpRegistryHubUrl: string | null = null;
+
   function getHostMcpRegistry(): HostMcpRegistry {
     const hubBase = `http://${host}:${actualPort ?? port}`;
+    if (hostMcpRegistry && hostMcpRegistryHubUrl === hubBase) {
+      return hostMcpRegistry;
+    }
     const stdioScript = resolveStdioScriptPath();
-    return new HostMcpRegistry({
+    hostMcpRegistry = new HostMcpRegistry({
       homeDir: options.hostHomeDir,
       hubUrl: hubBase,
       stdioCommand: process.execPath,
@@ -1337,10 +1453,12 @@ export async function createHubServer(options: HubServerOptions = {}) {
       getClientToken: (id) => osUsers.get(id)?.token,
       getClientLastSeenAt: (id) => osUsers.get(id)?.lastSeenAt ?? null,
     });
+    hostMcpRegistryHubUrl = hubBase;
+    return hostMcpRegistry;
   }
 
-  function syncOsUsersWithHostMcpClients(): ReturnType<HostMcpRegistry['listClients']> {
-    const clients = getHostMcpRegistry().listClients();
+  async function syncOsUsersWithHostMcpClients(): Promise<ReturnType<HostMcpRegistry['listClients']>> {
+    const clients = await getHostMcpRegistry().listClientsAsync();
     for (const c of clients) {
       if (c.configured || c.needsUpgrade) {
         if (!osUsers.get(c.userId)) {
@@ -2946,6 +3064,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
       if (options.bootstrap && options.vm) {
         options.bootstrap.reconcileVmStatus?.(vm);
       }
+      if (options.vm) {
+        pushVmReadiness(vm);
+      }
       const hbEnabled = hostBrowserRoutes.isEnabled();
       const hbStatus = hostBrowserInstance?.getStatus() ?? null;
       const hbRunning = hbEnabled && Boolean(hbStatus?.running);
@@ -2990,7 +3111,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       })();
       const degradedSubsystems = getDegradedSubsystems();
       const agentConfigured = Boolean(
-        managedAgentHostRef?.getStatus()?.configured ||
+        managedAgentHostRef?.isConfigured() ||
           osUsers.list().some((u) => u.role === 'agent' && u.enabled) ||
           recentMcpClients.size > 0,
       );
@@ -3771,7 +3892,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     }
 
     if (req.method === 'GET' && url.pathname === '/api/mcp/clients') {
-      const clients = syncOsUsersWithHostMcpClients();
+      const clients = await syncOsUsersWithHostMcpClients();
       sendJson(res, 200, {
         ok: true,
         clients,
@@ -3791,6 +3912,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         const user = osUsers.resolveOrCreate(clientId, 'mcp-host');
         const registry = getHostMcpRegistry();
         const installed = registry.install(clientId as HostMcpClientId, { token: user.token });
+        registry.invalidateCache(clientId as HostMcpClientId);
         let skillsInstalled: string[] = [];
         try {
           const skillRes = installHi0Skill({
@@ -3810,7 +3932,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
           client: installed.client,
           user: toPublicOsUser(user),
           skillsInstalled,
-          clients: registry.listClients(),
+          clients: await registry.listClientsAsync(),
           users: osUsers.list(),
         });
       } catch (err) {
@@ -4044,6 +4166,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       try {
         const registry = getHostMcpRegistry();
         const removed = registry.uninstall(clientId as HostMcpClientId);
+        registry.invalidateCache(clientId as HostMcpClientId);
         const existingUser = osUsers.get(clientId);
         if (existingUser && existingUser.role === 'agent') {
           osUsers.remove(clientId);
@@ -4051,7 +4174,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         sendJson(res, 200, {
           ok: true,
           client: removed.client,
-          clients: registry.listClients(),
+          clients: await registry.listClientsAsync(),
           users: osUsers.list(),
         });
       } catch (err) {
@@ -4160,15 +4283,16 @@ export async function createHubServer(options: HubServerOptions = {}) {
         try {
           syncedClientConfig = registry.syncClientTokenIfLocal(targetId, rotated.token);
         } catch {
-          // Non-fatal if client config file is read-only; listClients() will flag needsUpgrade
+          // Non-fatal if client config file is read-only; listClientsAsync() will flag needsUpgrade
         }
+        registry.invalidateCache(targetId);
       }
       sendJson(res, 200, {
         ok: true,
         user: rotated.user,
         token: rotated.token,
         syncedClientConfig,
-        clients: registry.listClients(),
+        clients: await registry.listClientsAsync(),
         users: osUsers.list(),
       });
       return;
@@ -4773,6 +4897,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
       ? { ...makeStateEvent(), consoleBuildId }
       : makeStateEvent();
     ws.send(JSON.stringify(initialControlState));
+    const initialReadiness = makeReadinessEvent();
+    if (initialReadiness && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(initialReadiness));
+    }
 
     ws.on('message', async (raw) => {
       let rawObj: unknown;
@@ -5111,7 +5239,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
 
   if (options.hostHomeDir || (port !== 0 && options.vm)) {
     try {
-      syncOsUsersWithHostMcpClients();
+      await syncOsUsersWithHostMcpClients();
     } catch {
       // Non-fatal if host home config cannot be inspected during startup
     }
@@ -5242,6 +5370,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       if (!closePromise) {
         closePromise = runIsolatedTeardown(
           [
+            { name: 'readinessSubscriptions.dispose', run: () => { unsubVmStatus?.(); unsubBootstrap?.(); } },
             { name: 'timerManager.dispose', run: () => hubSharedCapabilities.timerManager.dispose() },
             { name: 'managedLiveWs.close', run: () => managedLiveWs.close() },
             { name: 'connectorSubsystem.close', run: () => connectorSubsystem.close() },
