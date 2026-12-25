@@ -819,9 +819,6 @@ export function useLiveDuplexVoice(
   const webrtcReadyToListenRef = useRef<boolean>(false);
   const pendingEarlyPreRollWavRef = useRef<string | null>(null);
   const passiveMicCtxRef = useRef<AudioContext | null>(null);
-  const passiveMicSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
-  const passiveMicAnalyserRef = useRef<AnalyserNode | null>(null);
-  const passiveMicBufRef = useRef<Float32Array | null>(null);
   const remoteSpeakingRef = useRef<boolean>(false);
   const lastRemoteSpeechAtRef = useRef<number>(0);
   const lastBargeInAppliedAtRef = useRef<number>(0);
@@ -1211,23 +1208,6 @@ export function useLiveDuplexVoice(
       }
       webrtcPreRollBridgeRef.current = null;
     }
-    if (passiveMicSourceRef.current) {
-      try {
-        passiveMicSourceRef.current.disconnect();
-      } catch {
-        // Ignore
-      }
-      passiveMicSourceRef.current = null;
-    }
-    if (passiveMicAnalyserRef.current) {
-      try {
-        passiveMicAnalyserRef.current.disconnect();
-      } catch {
-        // Ignore
-      }
-      passiveMicAnalyserRef.current = null;
-    }
-    passiveMicBufRef.current = null;
     if (passiveMicCtxRef.current) {
       const ctx = passiveMicCtxRef.current;
       passiveMicCtxRef.current = null;
@@ -1783,13 +1763,6 @@ export function useLiveDuplexVoice(
           if (transportModeRef.current === 'webrtc') {
             if (webrtcPreRollBridgeRef.current) {
               micRmsRef.current = webrtcPreRollBridgeRef.current.sampleMicRms();
-            } else {
-              const pAnalyser = passiveMicAnalyserRef.current;
-              const pBuf = passiveMicBufRef.current;
-              if (pAnalyser && pBuf) {
-                pAnalyser.getFloatTimeDomainData(pBuf as Float32Array<ArrayBuffer>);
-                micRmsRef.current = computeRmsEnergy(pBuf);
-              }
             }
             const now = Date.now();
             if (speakerRms >= WEBRTC_REMOTE_SPEECH_RMS_THRESHOLD) {
@@ -2768,22 +2741,12 @@ export function useLiveDuplexVoice(
         onStreamReplaced: async (nextStream, _prevStream, reason) => {
           mediaStreamRef.current = nextStream;
           if (transportModeRef.current === 'webrtc') {
+            const bridge = webrtcPreRollBridgeRef.current;
+            bridge?.replaceRawMicStream(nextStream);
             if (webrtcClientRef.current) {
-              await webrtcClientRef.current.replaceLocalMediaStream(nextStream);
-            }
-            const pCtx = passiveMicCtxRef.current;
-            const pAnalyser = passiveMicAnalyserRef.current;
-            if (pCtx && pCtx.state !== 'closed' && pAnalyser) {
-              if (passiveMicSourceRef.current) {
-                try {
-                  passiveMicSourceRef.current.disconnect();
-                } catch {
-                  // Ignore
-                }
-              }
-              const nextPassiveSource = pCtx.createMediaStreamSource(nextStream);
-              nextPassiveSource.connect(pAnalyser);
-              passiveMicSourceRef.current = nextPassiveSource;
+              await webrtcClientRef.current.replaceLocalMediaStream(nextStream, {
+                deferTrackSwap: bridge?.isPreRollOutboundActive ?? false,
+              });
             }
           } else {
             const fCtx = fallbackCtxRef.current;
@@ -2917,7 +2880,7 @@ export function useLiveDuplexVoice(
         webrtcSinkRef.current = webrtcSink;
 
         const webrtcClient = new GeminiLiveWebRtcClient({
-          mediaStream: stream,
+          mediaStream: mediaStreamRef.current ?? stream,
           ...(preRollBridge ? { initialOutboundStream: preRollBridge.outboundStream } : {}),
           audioSink: webrtcSink,
           sendSignaling: sendJsonSafe,
