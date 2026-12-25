@@ -53,6 +53,7 @@ import {
   type BootstrapStartResult,
   type RuntimeBootstrapSnapshot,
 } from './bootstrap-start';
+import { saveOnboardingGeminiKey } from './gemini-key-save';
 import { OnboardingByokBrainForm, type SavedBrainSummary } from './OnboardingByokBrainForm';
 import { OnboardingModelSystemStep } from './OnboardingModelSystemStep';
 import '../settings/agent-models.css';
@@ -1696,37 +1697,15 @@ export function Hi0Onboarding({
         return;
       }
 
-      const saveRes = await hubFetch('/api/managed/providers/config', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          activeProvider: 'gemini',
-          provider: 'gemini',
-          providerId: 'gemini',
-          model: 'auto',
-          effortMode: 'auto_fast',
-          setActive: true,
-          apiKey: trimmedKey,
-        }),
-      });
-      const saveData = (await saveRes.json().catch(() => ({ ok: false }))) as {
-        ok?: boolean;
-        error?: string;
-      };
-      if (!saveRes.ok || saveData.ok === false) {
-        setVoiceKeyError(saveData.error || t('onboarding.os.voiceSaveError'));
+      const saveResult = await saveOnboardingGeminiKey(
+        trimmedKey,
+        hubFetch,
+        t('onboarding.os.voiceSaveError'),
+      );
+      if (!saveResult.ok) {
+        setVoiceKeyError(saveResult.error);
         return;
       }
-
-      await hubFetch('/api/gemini/key', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          apiKey: trimmedKey,
-          validate: false,
-          setActive: true,
-        }),
-      }).catch(() => null);
 
       setGeminiVaultStatus((prev) => ({
         configured: true,

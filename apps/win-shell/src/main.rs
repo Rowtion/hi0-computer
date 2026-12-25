@@ -1963,6 +1963,90 @@ fn resolve_vault_blob_path(account: &str, data_dir_override: Option<&str>) -> Op
     Some(base.join("vault").join(format!("{account}.dpapi")))
 }
 
+fn write_vault_blob_atomic(blob_path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::AtomicU64;
+
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let parent = blob_path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "vault blob path has no parent directory",
+        )
+    })?;
+    fs::create_dir_all(parent)?;
+
+    let file_name = blob_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("vault.dpapi");
+    let pid = std::process::id();
+
+    let (tmp_path, mut tmp_file) = loop {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{file_name}.{pid}.{seq}.tmp"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    };
+
+    if let Err(err) = tmp_file
+        .write_all(data)
+        .and_then(|()| tmp_file.flush())
+        .and_then(|()| tmp_file.sync_all())
+    {
+        drop(tmp_file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    drop(tmp_file);
+
+    if let Err(err) = fs::rename(&tmp_path, blob_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn handle_vault_get<F>(blob_path: &std::path::Path, unprotect: F) -> (i32, Option<Vec<u8>>)
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, String>,
+{
+    let ciphertext = match fs::read(blob_path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return (2, None),
+        Err(_) => return (1, None),
+    };
+    match unprotect(&ciphertext) {
+        Ok(plaintext) => (0, Some(plaintext)),
+        Err(_) => (1, None),
+    }
+}
+
+fn handle_vault_set<F>(blob_path: &std::path::Path, raw_secret: &str, protect: F) -> i32
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, String>,
+{
+    let secret = raw_secret.trim();
+    if secret.is_empty() {
+        return 1;
+    }
+    let Ok(protected) = protect(secret.as_bytes()) else {
+        return 1;
+    };
+    if write_vault_blob_atomic(blob_path, &protected).is_err() {
+        return 1;
+    }
+    0
+}
+
 /// Handles `--hi0-vault get|set|delete <account> [--data-dir <dir>]` invoked by `wland-hub`.
 /// Secrets are read strictly from stdin for `set` and protected via Windows DPAPI (`CryptProtectData`).
 fn try_handle_vault_cli(cli_args: &[String]) -> Option<i32> {
@@ -1987,15 +2071,14 @@ fn try_handle_vault_cli(cli_args: &[String]) -> Option<i32> {
 
     match action {
         "get" => {
-            let Ok(ciphertext) = fs::read(&blob_path) else {
-                return Some(2);
-            };
-            let Ok(plaintext) = win32::dpapi_unprotect(&ciphertext) else {
-                return Some(1);
-            };
-            use std::io::Write;
-            let _ = std::io::stdout().write_all(&plaintext);
-            Some(0)
+            let (code, plaintext) = handle_vault_get(&blob_path, win32::dpapi_unprotect);
+            if let Some(bytes) = plaintext {
+                use std::io::Write;
+                if std::io::stdout().write_all(&bytes).is_err() {
+                    return Some(1);
+                }
+            }
+            Some(code)
         }
         "set" => {
             use std::io::Read;
@@ -2003,22 +2086,7 @@ fn try_handle_vault_cli(cli_args: &[String]) -> Option<i32> {
             if std::io::stdin().read_to_string(&mut raw).is_err() {
                 return Some(1);
             }
-            let secret = raw.trim();
-            if secret.is_empty() {
-                return Some(1);
-            }
-            let Ok(protected) = win32::dpapi_protect(secret.as_bytes()) else {
-                return Some(1);
-            };
-            if let Some(parent) = blob_path.parent() {
-                if fs::create_dir_all(parent).is_err() {
-                    return Some(1);
-                }
-            }
-            if fs::write(&blob_path, protected).is_err() {
-                return Some(1);
-            }
-            Some(0)
+            Some(handle_vault_set(&blob_path, &raw, win32::dpapi_protect))
         }
         "delete" => {
             if blob_path.exists() {
@@ -4908,5 +4976,95 @@ mod tests {
             "probe should time out promptly, took {elapsed:?}"
         );
         let _ = accept_thread.join();
+    }
+
+    #[test]
+    fn vault_set_replaces_dpapi_blob_atomically_without_leaving_temp_files() {
+        use super::{handle_vault_set, write_vault_blob_atomic};
+
+        let unique = format!(
+            "hi0-win-vault-atomic-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let vault_dir = root.join("vault");
+        let blob_path = vault_dir.join("gemini-api-key.dpapi");
+
+        // Initial atomic write creates parent dir and target blob
+        let code1 = handle_vault_set(&blob_path, "first-secret", |bytes| {
+            let mut out = b"dpapi:".to_vec();
+            out.extend_from_slice(bytes);
+            Ok(out)
+        });
+        assert_eq!(code1, 0);
+        assert_eq!(std::fs::read(&blob_path).unwrap(), b"dpapi:first-secret");
+
+        // Atomic replacement overwrites target cleanly
+        write_vault_blob_atomic(&blob_path, b"dpapi:second-secret").unwrap();
+        assert_eq!(std::fs::read(&blob_path).unwrap(), b"dpapi:second-secret");
+
+        // Failed protect must leave existing blob intact
+        let code_fail = handle_vault_set(&blob_path, "third-secret", |_| {
+            Err("simulated DPAPI protect failure".to_string())
+        });
+        assert_eq!(code_fail, 1);
+        assert_eq!(std::fs::read(&blob_path).unwrap(), b"dpapi:second-secret");
+
+        // Ensure no temporary files remain in vault directory
+        let entries: Vec<String> = std::fs::read_dir(&vault_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["gemini-api-key.dpapi".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn vault_get_returns_exit_code_2_only_for_missing_file_and_1_for_io_or_dpapi_errors() {
+        use super::handle_vault_get;
+
+        let unique = format!(
+            "hi0-win-vault-exitcodes-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let vault_dir = root.join("vault");
+        std::fs::create_dir_all(&vault_dir).unwrap();
+
+        // 1. Missing file -> exit code 2
+        let missing_path = vault_dir.join("gemini-api-key.dpapi");
+        let (code_missing, data_missing) = handle_vault_get(&missing_path, |b| Ok(b.to_vec()));
+        assert_eq!(code_missing, 2);
+        assert!(data_missing.is_none());
+
+        // 2. I/O error (directory at blob path) -> exit code 1 (NOT 2)
+        let dir_as_blob = vault_dir.join("dir-as-blob.dpapi");
+        std::fs::create_dir_all(&dir_as_blob).unwrap();
+        let (code_io, data_io) = handle_vault_get(&dir_as_blob, |b| Ok(b.to_vec()));
+        assert_eq!(code_io, 1);
+        assert!(data_io.is_none());
+
+        // 3. DPAPI decryption error -> exit code 1
+        std::fs::write(&missing_path, b"corrupt-dpapi-blob").unwrap();
+        let (code_dpapi_err, data_dpapi_err) = handle_vault_get(&missing_path, |_| {
+            Err("CryptUnprotectData failed".to_string())
+        });
+        assert_eq!(code_dpapi_err, 1);
+        assert!(data_dpapi_err.is_none());
+
+        // 4. Successful read + decrypt -> exit code 0 with plaintext
+        let (code_ok, data_ok) = handle_vault_get(&missing_path, |_| Ok(b"AIzaSyValid".to_vec()));
+        assert_eq!(code_ok, 0);
+        assert_eq!(data_ok.as_deref(), Some(b"AIzaSyValid".as_slice()));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -68,6 +68,8 @@ export interface GeminiKeyVaultOptions {
   nativeHelperPath?: string;
   /** Optional explicit backend label (`macos-keychain` | `windows-dpapi`). Defaults to `HI0_SECRET_VAULT_BACKEND` or platform inference. */
   nativeBackend?: 'macos-keychain' | 'windows-dpapi';
+  /** Optional timeout override in milliseconds for native OS vault helper invocations. */
+  nativeHelperTimeoutMs?: number;
   /** Optional 32-byte master key override for deterministic testing of the encrypted vault fallback. */
   masterKey?: Buffer;
 }
@@ -75,6 +77,19 @@ export interface GeminiKeyVaultOptions {
 const VAULT_ACCOUNT_NAME = 'gemini-api-key';
 const DEFAULT_GEMINI_API_BASE = 'https://generativelanguage.googleapis.com';
 const VALIDATION_TIMEOUT_MS = 12_000;
+const DEFAULT_NATIVE_HELPER_TIMEOUT_MS = 5_000;
+const WINDOWS_DPAPI_HELPER_TIMEOUT_MS = 15_000;
+
+type NativeHelperReadResult =
+  | { status: 'found'; secret: string }
+  | { status: 'missing' }
+  | { status: 'error'; error: unknown };
+
+interface EnvelopeReadResult {
+  found: boolean;
+  secret: string | null;
+  verifiedAt?: number;
+}
 
 function writeAtomicSecure(filePath: string, data: string | Buffer): void {
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
@@ -262,7 +277,9 @@ export class GeminiKeyVault {
   private readonly envelopePath: string | null;
   private readonly masterKeyPath: string | null;
   private readonly nativeHelperPath: string | null;
-  private readonly storageBackend: GeminiSecretStorageBackend;
+  private readonly nativeBackend: 'macos-keychain' | 'windows-dpapi' | null;
+  private readonly nativeHelperTimeoutMs: number;
+  private storageBackend: GeminiSecretStorageBackend;
   private masterKeyOverride?: Buffer;
   private cachedMasterKey?: Buffer;
   private cachedSecret: string | null = null;
@@ -279,11 +296,22 @@ export class GeminiKeyVault {
     const envHelper = options.nativeHelperPath ?? process.env.HI0_SECRET_VAULT_HELPER?.trim() ?? '';
     if (envHelper && existsSync(envHelper)) {
       this.nativeHelperPath = envHelper;
-      this.storageBackend = resolveNativeBackend(options.nativeBackend);
+      this.nativeBackend = resolveNativeBackend(options.nativeBackend);
+      this.storageBackend = this.nativeBackend;
     } else {
       this.nativeHelperPath = null;
+      this.nativeBackend = null;
       this.storageBackend = this.envelopePath ? 'encrypted-vault' : 'memory';
     }
+
+    const defaultTimeoutMs =
+      this.nativeBackend === 'windows-dpapi'
+        ? WINDOWS_DPAPI_HELPER_TIMEOUT_MS
+        : DEFAULT_NATIVE_HELPER_TIMEOUT_MS;
+    this.nativeHelperTimeoutMs =
+      typeof options.nativeHelperTimeoutMs === 'number' && options.nativeHelperTimeoutMs > 0
+        ? options.nativeHelperTimeoutMs
+        : defaultTimeoutMs;
   }
 
   getStorageBackend(): GeminiSecretStorageBackend {
@@ -328,18 +356,22 @@ export class GeminiKeyVault {
     return args;
   }
 
-  private readFromNativeHelper(): string | null {
-    if (!this.nativeHelperPath) return null;
+  private readFromNativeHelper(): NativeHelperReadResult {
+    if (!this.nativeHelperPath) return { status: 'missing' };
     try {
       const out = execFileSync(this.nativeHelperPath, this.buildHelperArgs('get'), {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
-        timeout: 5_000,
+        timeout: this.nativeHelperTimeoutMs,
       });
       const trimmed = out.trim();
-      return trimmed.length > 0 ? trimmed : null;
-    } catch {
-      return null;
+      return trimmed.length > 0 ? { status: 'found', secret: trimmed } : { status: 'missing' };
+    } catch (err) {
+      const execErr = err as { status?: number | null; code?: string; signal?: string | null };
+      if (execErr.status === 2 && !execErr.signal && execErr.code !== 'ETIMEDOUT') {
+        return { status: 'missing' };
+      }
+      return { status: 'error', error: err };
     }
   }
 
@@ -349,7 +381,7 @@ export class GeminiKeyVault {
       input: secret,
       encoding: 'utf8',
       stdio: ['pipe', 'pipe', 'pipe'],
-      timeout: 5_000,
+      timeout: this.nativeHelperTimeoutMs,
     });
   }
 
@@ -359,36 +391,107 @@ export class GeminiKeyVault {
       execFileSync(this.nativeHelperPath, this.buildHelperArgs('delete'), {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
-        timeout: 5_000,
+        timeout: this.nativeHelperTimeoutMs,
       });
     } catch {
-      // Treat already-deleted as success
+      // Treat already-deleted or unavailable helper as best-effort cleanup
+    }
+  }
+
+  private readFromEnvelope(): EnvelopeReadResult {
+    if (!this.envelopePath || !existsSync(this.envelopePath)) {
+      return { found: false, secret: null };
+    }
+    try {
+      const parsed = JSON.parse(
+        readFileSync(this.envelopePath, 'utf8'),
+      ) as EncryptedGeminiKeyEnvelope;
+      if (parsed?.version === 1 && parsed.sealed?.alg === 'aes-256-gcm') {
+        const decrypted = unsealSecret(parsed.sealed, this.getOrCreateMasterKey()).trim();
+        if (decrypted.length > 0) {
+          return {
+            found: true,
+            secret: decrypted,
+            verifiedAt: typeof parsed.verifiedAt === 'number' ? parsed.verifiedAt : undefined,
+          };
+        }
+      }
+    } catch {
+      // Corrupt or unreadable envelope; treat as missing
+    }
+    return { found: false, secret: null };
+  }
+
+  private writeToEnvelope(secret: string, verifiedAt: number): void {
+    if (!this.envelopePath || !this.vaultDir) {
+      throw new Error('Encrypted file vault path is not configured.');
+    }
+    mkdirSync(this.vaultDir, { recursive: true, mode: 0o700 });
+    const envelope: EncryptedGeminiKeyEnvelope = {
+      version: 1,
+      updatedAt: Date.now(),
+      verifiedAt,
+      sealed: sealSecret(secret, this.getOrCreateMasterKey()),
+    };
+    writeAtomicSecure(this.envelopePath, JSON.stringify(envelope, null, 2));
+  }
+
+  private removeEnvelopeFile(): void {
+    if (this.envelopePath && existsSync(this.envelopePath)) {
+      try {
+        rmSync(this.envelopePath, { force: true });
+      } catch {
+        // Ignore cleanup errors
+      }
     }
   }
 
   private ensureLoaded(): void {
     if (this.loaded) return;
-    this.loaded = true;
 
     if (this.nativeHelperPath) {
-      this.cachedSecret = this.readFromNativeHelper();
+      const nativeResult = this.readFromNativeHelper();
+      if (nativeResult.status === 'found') {
+        this.cachedSecret = nativeResult.secret;
+        this.storageBackend = this.nativeBackend ?? 'windows-dpapi';
+        this.loaded = true;
+        return;
+      }
+
+      const envelope = this.readFromEnvelope();
+      if (nativeResult.status === 'missing') {
+        if (envelope.found && envelope.secret) {
+          this.cachedSecret = envelope.secret;
+          this.verifiedAt = envelope.verifiedAt;
+          this.storageBackend = 'encrypted-vault';
+        } else {
+          this.cachedSecret = null;
+          this.storageBackend = this.nativeBackend ?? 'windows-dpapi';
+        }
+        this.loaded = true;
+        return;
+      }
+
+      // Transient error / timeout / non-2 exit code: leave `loaded = false` so subsequent reads retry.
+      // Still serve any existing encrypted-vault fallback secret if present.
+      if (envelope.found && envelope.secret) {
+        this.cachedSecret = envelope.secret;
+        this.verifiedAt = envelope.verifiedAt;
+        this.storageBackend = 'encrypted-vault';
+      } else {
+        this.cachedSecret = null;
+      }
       return;
     }
 
-    if (this.envelopePath && existsSync(this.envelopePath)) {
-      try {
-        const parsed = JSON.parse(
-          readFileSync(this.envelopePath, 'utf8'),
-        ) as EncryptedGeminiKeyEnvelope;
-        if (parsed?.version === 1 && parsed.sealed?.alg === 'aes-256-gcm') {
-          const decrypted = unsealSecret(parsed.sealed, this.getOrCreateMasterKey()).trim();
-          this.cachedSecret = decrypted.length > 0 ? decrypted : null;
-          this.verifiedAt = typeof parsed.verifiedAt === 'number' ? parsed.verifiedAt : undefined;
-        }
-      } catch {
-        this.cachedSecret = null;
-      }
+    const envelope = this.readFromEnvelope();
+    if (envelope.found && envelope.secret) {
+      this.cachedSecret = envelope.secret;
+      this.verifiedAt = envelope.verifiedAt;
+    } else {
+      this.cachedSecret = null;
     }
+    this.loaded = true;
   }
 
   /**
@@ -404,43 +507,64 @@ export class GeminiKeyVault {
     if (!secret) {
       return this.clearKey();
     }
-    this.ensureLoaded();
     const verifiedAt = options.verifiedAt ?? Date.now();
 
+    // Skip redundant write when the exact same secret is already stored in the active backend.
+    if (
+      this.loaded &&
+      this.cachedSecret === secret &&
+      (!this.nativeHelperPath || this.storageBackend === this.nativeBackend)
+    ) {
+      if (options.verifiedAt !== undefined) {
+        this.verifiedAt = verifiedAt;
+      }
+      return this.getStatus();
+    }
+
     if (this.nativeHelperPath) {
-      this.writeToNativeHelper(secret);
+      let nativeError: unknown = null;
+      let wroteNative = false;
+      try {
+        this.writeToNativeHelper(secret);
+        wroteNative = true;
+      } catch (err) {
+        nativeError = err;
+      }
+
+      if (wroteNative) {
+        this.storageBackend = this.nativeBackend ?? 'windows-dpapi';
+        this.removeEnvelopeFile();
+      } else if (this.envelopePath && this.vaultDir) {
+        this.writeToEnvelope(secret, verifiedAt);
+        this.storageBackend = 'encrypted-vault';
+      } else {
+        throw nativeError instanceof Error
+          ? nativeError
+          : new Error('Failed to write secret to native OS vault helper.');
+      }
     } else if (this.envelopePath && this.vaultDir) {
-      mkdirSync(this.vaultDir, { recursive: true, mode: 0o700 });
-      const envelope: EncryptedGeminiKeyEnvelope = {
-        version: 1,
-        updatedAt: Date.now(),
-        verifiedAt,
-        sealed: sealSecret(secret, this.getOrCreateMasterKey()),
-      };
-      writeAtomicSecure(this.envelopePath, JSON.stringify(envelope, null, 2));
+      this.writeToEnvelope(secret, verifiedAt);
+      this.storageBackend = 'encrypted-vault';
+    } else {
+      this.storageBackend = 'memory';
     }
 
     this.cachedSecret = secret;
     this.verifiedAt = verifiedAt;
+    this.loaded = true;
     return this.getStatus();
   }
 
   clearKey(): GeminiKeyPublicStatus {
-    this.ensureLoaded();
-
     if (this.nativeHelperPath) {
       this.deleteFromNativeHelper();
     }
-    if (this.envelopePath && existsSync(this.envelopePath)) {
-      try {
-        rmSync(this.envelopePath, { force: true });
-      } catch {
-        // Ignore cleanup errors
-      }
-    }
+    this.removeEnvelopeFile();
 
     this.cachedSecret = null;
     this.verifiedAt = undefined;
+    this.loaded = true;
+    this.storageBackend = this.nativeBackend ?? (this.envelopePath ? 'encrypted-vault' : 'memory');
     return this.getStatus();
   }
 

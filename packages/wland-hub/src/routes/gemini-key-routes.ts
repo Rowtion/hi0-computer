@@ -97,13 +97,24 @@ export function createGeminiKeyRouteController(
       }
 
       const verifiedAt = verified ? Date.now() : undefined;
-      const status = vault.setKey(rawKey, { verifiedAt });
+      let status;
+      try {
+        status = vault.setKey(rawKey, { verifiedAt });
+      } catch {
+        sendJson(res, 500, {
+          ok: false,
+          code: 'VAULT_WRITE_FAILED',
+          error:
+            'Unable to save your Gemini API key to secure storage. Check disk space and permissions for the Hi0 data directory, then try again.',
+        });
+        return true;
+      }
 
-      // Synchronize managed agent provider metadata (session-store routes gemini key through vault, never plaintext SQLite)
+      // Synchronize managed agent provider metadata without re-writing the secret to the vault
+      // (session-store resolves the Gemini key directly from GeminiKeyVault).
       try {
         await host.updateProviderConfig({
           provider: 'gemini',
-          apiKey: rawKey,
           setActive,
         });
       } catch {
