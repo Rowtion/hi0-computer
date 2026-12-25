@@ -21,7 +21,6 @@ import {
   MAX_IMAGE_FILE_BYTES,
   MAX_READ_FILE_BYTES,
   MAX_TOOL_RESULT_BYTES,
-  type SandboxExecutionBackend,
   type SandboxLinkedRoot,
   type SandboxShellExecOptions,
   type SandboxShellExecResult,

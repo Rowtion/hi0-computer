@@ -28,18 +28,28 @@ jobs:
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
-        with:
-          version: 10.29.3
 
-      - name: Setup Node.js 22
+      - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 22.14.0
+          node-version-file: .node-version
           cache: pnpm
 
+      - name: Read pinned Rust toolchain version
+        id: rust-toolchain
+        shell: pwsh
+        run: |
+          $content = Get-Content -Raw apps/win-shell/rust-toolchain.toml
+          if ($content -match '(?m)^\s*channel\s*=\s*"([^"]+)"') {
+            "channel=$($Matches[1])" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          } else {
+            throw "Failed to parse channel from apps/win-shell/rust-toolchain.toml"
+          }
+
       - name: Setup Rust MSVC toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
           targets: x86_64-pc-windows-msvc
           components: clippy, rustfmt
 
@@ -51,7 +61,7 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             apps/win-shell/target
-          key: win-smoke-cargo-${{ hashFiles('apps/win-shell/Cargo.toml', 'apps/win-shell/Cargo.lock') }}
+          key: win-smoke-cargo-${{ hashFiles('apps/win-shell/rust-toolchain.toml', 'apps/win-shell/Cargo.toml', 'apps/win-shell/Cargo.lock') }}
           restore-keys: |
             win-smoke-cargo-
 

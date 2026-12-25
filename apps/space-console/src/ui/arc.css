@@ -13,7 +13,7 @@
 
 :where(.arc-ui):focus-visible,
 :where(.arc-ui) :focus-visible:where(:not([role="option"], [role="menuitem"], [role="switch"], [tabindex="-1"])) {
-  outline: var(--hi0-focus-ring-width, 2px) solid var(--hi0-focus-ring, var(--focus-ring));
+  outline: var(--hi0-focus-ring-width, 2px) solid var(--hi0-focus-ring, var(--hi0-accent));
   outline-offset: var(--hi0-focus-ring-offset, 2px);
 }
 

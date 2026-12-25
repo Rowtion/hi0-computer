@@ -213,6 +213,20 @@ test('runDesignSystemChecks fails CI with exact pair and ratio on synthetic fail
     ),
     `Expected light signal.dangerSoft failure, got: ${softResult.failures.join('; ')}`,
   );
+
+  // 4. Synthetic failing darkObsidian border token (< 3.0:1 against shellSurface #0B0E13)
+  const failingObsidianTokens = structuredClone(baseTokens);
+  failingObsidianTokens.scopes.darkObsidian.border = 'rgba(196, 226, 248, 0.11)';
+  const obsidianResult = runDesignSystemChecks({ tokens: failingObsidianTokens });
+  assert.ok(
+    obsidianResult.failures.some(
+      (f) =>
+        f.includes('[WCAG dark-obsidian]') &&
+        f.includes('scopes.darkObsidian.border on shellSurface') &&
+        f.includes('< 3:1'),
+    ),
+    `Expected darkObsidian border failure, got: ${obsidianResult.failures.join('; ')}`,
+  );
 });
 
 test('check-design-system.mjs flags dark-capable foreground --hi0-accent misuse and allows fills and light-only selectors', async () => {
