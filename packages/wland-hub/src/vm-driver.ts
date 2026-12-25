@@ -2737,6 +2737,10 @@ export abstract class BaseHttpGuestVmDriver {
     }
   }
 
+  isPaused(): boolean {
+    return this.paused && !this.localMode;
+  }
+
   protected setPausedState(paused: boolean): void {
     this.paused = paused;
     if (this.localMode) return;
