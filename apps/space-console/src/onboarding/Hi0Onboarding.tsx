@@ -923,6 +923,7 @@ export function Hi0Onboarding({
   useEffect(() => {
     if (!open) return;
     setSetupStep(initialStep);
+    setWakingToAbyss(false);
     setCloudSoonNotice(false);
     if (reconfigureMode) {
       setConfirmed(true);
@@ -1721,6 +1722,7 @@ export function Hi0Onboarding({
   const handleVerifyGeminiKeyAndWake = useCallback(
     async (opts?: { silent?: boolean }) => {
       if (exiting || savingVoiceKey) return;
+      if (!reconfigureMode && !directWakeAllowed) return;
       const silent = Boolean(opts?.silent);
       const trimmedKey = voiceKeyDraft.trim();
       if (!trimmedKey) {
@@ -2555,12 +2557,24 @@ export function Hi0Onboarding({
                         </div>
                       ) : null}
 
+                      {engineCheckPending ? (
+                        <div
+                          className="hi0-os-ob__wake-checking"
+                          data-status="engine-checking"
+                          role="status"
+                          aria-live="polite"
+                        >
+                          <SpinnerIcon />
+                          <span>{t('onboarding.os.subChecking')}</span>
+                        </div>
+                      ) : null}
+
                       <div className="hi0-os-ob__wake-actions">
                         <ChromeButton
                           type="submit"
                           className="hi0-os-ob__email-submit hi0-os-ob__wake-primary"
                           data-action="verify-gemini-key"
-                          disabled={savingVoiceKey || exiting}
+                          disabled={savingVoiceKey || exiting || (!reconfigureMode && !directWakeAllowed)}
                         >
                           <Mic size={15} strokeWidth={2.1} aria-hidden="true" />
                           <span>
@@ -2573,7 +2587,7 @@ export function Hi0Onboarding({
                           type="button"
                           className="hi0-os-ob__wake-silent"
                           data-action="verify-gemini-key-silent"
-                          disabled={savingVoiceKey || exiting}
+                          disabled={savingVoiceKey || exiting || (!reconfigureMode && !directWakeAllowed)}
                           onClick={() => {
                             void handleVerifyGeminiKeyAndWake({ silent: true });
                           }}

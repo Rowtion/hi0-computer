@@ -2898,18 +2898,22 @@ export function App() {
   );
 
   const handleAbortVoiceBootstrapToOnboarding = useCallback(() => {
+    if (onboardingWakeExitTimerRef.current !== null) {
+      window.clearTimeout(onboardingWakeExitTimerRef.current);
+      onboardingWakeExitTimerRef.current = null;
+    }
     spiritOrbDockRef.current?.stopBootstrapVoice();
     setVoiceBootstrapPhase('inactive');
     setVoiceBootstrapRuntime({ ready: false, percent: 0 });
-    setOnboardingStepReq((prev) => ({ ...prev, reconfigure: false }));
+    setOnboardingStepReq((prev) => ({ ...prev, seq: prev.seq + 1, reconfigure: false }));
     setOsOnboardingOpen(true);
     void refreshStatus();
   }, [refreshStatus, setOsOnboardingOpen]);
 
   // Poll real runtime readiness while in Act 1 (`abyss`) so SpiritOrbDock can render the 1px SVG
-  // progress arc, strictly gate Act 2 dawn reveal on real `runtimeReady === true` (with zero
-  // redundant App re-renders when state is unchanged), and route late WSL2/runtime failures back
-  // to Hi0Onboarding recovery UI.
+  // progress arc, strictly gate Act 2 dawn reveal on real `runtimeReady === true` (with 1 auto-retry
+  // on transient VM error and zero redundant App re-renders when state is unchanged), and route late
+  // WSL2/runtime failures back to Hi0Onboarding recovery UI.
   useEffect(() => {
     if (voiceBootstrapPhase !== 'abyss') return;
     if (waylandReady || voiceBootstrapRuntime.ready) {
@@ -2919,6 +2923,7 @@ export function App() {
       return;
     }
     let cancelled = false;
+    let retriedErrorOnce = false;
     const poll = async () => {
       try {
         const res = await hubFetch('/api/system/bootstrap');
@@ -2934,6 +2939,19 @@ export function App() {
           };
         } | null;
         if (cancelled || !data?.ok || !data.bootstrap) return;
+        if (
+          data.bootstrap.phase === 'error' &&
+          !data.bootstrap.needsReboot &&
+          !retriedErrorOnce
+        ) {
+          retriedErrorOnce = true;
+          void hubFetch('/api/system/bootstrap/start', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ forceRetry: true }),
+          }).catch(() => null);
+          return;
+        }
         const outcome = evaluateAbyssBootstrapPoll(data.bootstrap);
         if (outcome.kind === 'recover') {
           cancelled = true;

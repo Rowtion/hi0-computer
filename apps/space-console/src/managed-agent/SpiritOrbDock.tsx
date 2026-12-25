@@ -2748,11 +2748,21 @@ export function SpiritOrbDock({
           >
             {renderNativeCapsuleForm()}
           </section>
-          {onCompleteVoiceBootstrap ? (
+          {onCompleteVoiceBootstrap || onAbortVoiceBootstrapToOnboarding ? (
             <ChromeButton
               type="button"
               className="hi0-spirit-bootstrap-exit"
-              onClick={onCompleteVoiceBootstrap}
+              onClick={() => {
+                const action = resolveBootstrapEscapeAction({
+                  bootstrapPhase,
+                  bootstrapRuntimeReady,
+                });
+                if (action === 'return_to_onboarding' && onAbortVoiceBootstrapToOnboarding) {
+                  onAbortVoiceBootstrapToOnboarding();
+                  return;
+                }
+                onCompleteVoiceBootstrap?.();
+              }}
             >
               {t('onboarding.voice.continueToDesktop')}
             </ChromeButton>

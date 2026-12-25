@@ -131,7 +131,7 @@ export function canStartDirectWake(input: {
   return true;
 }
 
-export type AbyssBootstrapPollOutcome =
+type AbyssBootstrapPollOutcome =
   | { kind: 'recover'; reason: 'need_container_cli' | 'needs_reboot' | 'error' }
   | { kind: 'progress'; ready: boolean; percent: number };
 
