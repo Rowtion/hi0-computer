@@ -22,6 +22,7 @@ export interface LaunchCompatibilityIssue {
 export interface HubStatusPayload {
   ok?: boolean;
   spaceInitialized?: boolean;
+  agentConfigured?: boolean;
   control?: {
     state: ControlState;
     epoch: number;

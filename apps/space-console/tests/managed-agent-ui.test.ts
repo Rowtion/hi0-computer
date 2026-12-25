@@ -955,16 +955,20 @@ test('Pure Stage First UI, ModelPickerCombobox, CC Switch Provider Cards, and St
     }),
   );
   for (const label of [
-    'Sign in to Hi0',
-    'Continue with Google',
-    'Continue with GitHub',
-    'Bring your own agent, bring your own key',
+    'Gemini API Key',
     'Back to Desktop',
   ]) {
     assert.ok(obLoginHtml.includes(label), `Hi0Onboarding login step missing "${label}"`);
   }
-  assert.match(obLoginHtml, /data-action="open-byo-flow"/);
+  assert.match(obLoginHtml, /data-action="verify-gemini-key"/);
+  assert.match(obLoginHtml, /data-action="open-gemini-guide"/);
+  assert.match(obLoginHtml, /data-action="open-external-mcp-flow"/);
   assert.match(obLoginHtml, /data-action="close-onboarding"/);
+  assert.doesNotMatch(
+    obLoginHtml,
+    /Continue with Google|Continue with GitHub/,
+    'Hi0Onboarding login step in reconfigureMode must render the working Gemini key gate instead of placeholder OAuth buttons',
+  );
 
   const obChooseHtml = renderToStaticMarkup(
     React.createElement(Hi0Onboarding, {

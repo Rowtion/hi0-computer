@@ -2948,6 +2948,11 @@ export async function createHubServer(options: HubServerOptions = {}) {
         return vm;
       })();
       const degradedSubsystems = getDegradedSubsystems();
+      const agentConfigured = Boolean(
+        managedAgentHostRef?.getStatus()?.configured ||
+          osUsers.list().some((u) => u.role === 'agent' && u.enabled) ||
+          recentMcpClients.size > 0,
+      );
       sendJson(res, 200, {
         ok: true,
         degraded: degradedSubsystems.length > 0,
@@ -2955,6 +2960,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         authRequired: true,
         appVersion: process.env.HI0_APP_VERSION || '0.4.0',
         spaceInitialized: Boolean(currentSpaceState.initialized),
+        agentConfigured,
         hostPlatform,
         hostArch: process.arch,
         previewOrigin: workspacePreview.getOrigin(),
