@@ -348,6 +348,7 @@ export interface LaunchAppResult {
   app?: string;
   pid?: number | null;
   alreadyRunning?: boolean;
+  forwardedArgs?: string[];
   openedUrl?: string;
   targetId?: string;
   tabId?: string;
@@ -753,7 +754,7 @@ export interface VmDriverOptions {
    */
   statusCacheTtlMs?: number;
   /**
-   * Idle timeout in ms before reaping the persistent guest shell dispatcher (default: 5 minutes).
+   * Idle timeout in ms before reaping the persistent guest shell dispatcher (default: 30 minutes).
    */
   shellDispatcherIdleTimeoutMs?: number;
   /**
@@ -998,7 +999,7 @@ export abstract class BaseHttpGuestVmDriver {
       typeof options.shellDispatcherIdleTimeoutMs === 'number' &&
       Number.isFinite(options.shellDispatcherIdleTimeoutMs)
         ? Math.max(0, options.shellDispatcherIdleTimeoutMs)
-        : 5 * 60_000;
+        : 30 * 60_000;
     this.shellDispatcherProxyEnvPath = options.shellDispatcherProxyEnvPath;
     this.maxSnapshots =
       typeof options.maxSnapshots === 'number' &&
@@ -1655,6 +1656,18 @@ export abstract class BaseHttpGuestVmDriver {
     this.shellDispatcher?.reset();
   }
 
+  async warmupShellDispatcher(): Promise<void> {
+    if (
+      this.localMode ||
+      !this.canUsePersistentShellDispatcher() ||
+      this.isPaused() ||
+      this.getCachedVmRunning() === false
+    ) {
+      return;
+    }
+    await this.getOrCreateShellDispatcher().warmup();
+  }
+
   closeShellDispatcher(): void {
     this.shellDispatcher?.close();
     this.shellDispatcher = null;
@@ -1764,6 +1777,7 @@ export abstract class BaseHttpGuestVmDriver {
             }
           }
           this.setPausedState(false);
+          void this.warmupShellDispatcher();
           return this.recordCachedStatus({
             runtime: this.runtime,
             vmName: this.vmName,
@@ -1988,7 +2002,9 @@ export abstract class BaseHttpGuestVmDriver {
       body: JSON.stringify({ app, ...(args && args.length > 0 ? { args } : {}) }),
       signal: AbortSignal.timeout(10_000),
     });
-    return (await res.json()) as LaunchAppResult;
+    const out = (await res.json()) as LaunchAppResult;
+    this.invalidateStatusCache();
+    return out;
   }
 
   async getLaunchIssues(app?: string): Promise<LaunchCompatibilityIssue[]> {

@@ -951,6 +951,8 @@ interface TrackedTab {
   url: string;
   canGoBack: boolean;
   canGoForward: boolean;
+  historyDirty: boolean;
+  historyRevision?: number;
   loading?: boolean;
   mainFrameId?: string;
   loadingTimer?: ReturnType<typeof setTimeout>;
@@ -1067,6 +1069,7 @@ export class HostBrowserManager {
     string,
     Promise<{ buffer: Buffer; seq: number } | null>
   >();
+  private readonly tabHistoryRefreshInFlight = new Map<string, Promise<void>>();
   private readonly tabSnapshotSettleTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private nextSnapshotSeq = 1;
   private activeTabId: string | null = null;
@@ -1802,14 +1805,22 @@ export class HostBrowserManager {
         const isOffscreenProbe =
           this.offscreenProbeTargets.has(info.targetId) ||
           Boolean(info.url?.includes('__hi0_offscreen_probe=1'));
-        if (!isOffscreenProbe && !this.tabs.has(info.targetId)) {
-          this.tabs.set(info.targetId, {
-            targetId: info.targetId,
-            title: info.title ?? '',
-            url: info.url ?? 'about:blank',
-            canGoBack: false,
-            canGoForward: false,
-          });
+        if (!isOffscreenProbe) {
+          const existing = this.tabs.get(info.targetId);
+          if (!existing) {
+            this.tabs.set(info.targetId, {
+              targetId: info.targetId,
+              title: info.title ?? '',
+              url: info.url ?? 'about:blank',
+              canGoBack: false,
+              canGoForward: false,
+              historyDirty: true,
+              historyRevision: 1,
+            });
+          } else if (info.url !== undefined && info.url !== existing.url) {
+            existing.url = info.url;
+            this.markTabHistoryDirty(existing);
+          }
         }
         if (!this.targetToSession.has(info.targetId)) {
           try {
@@ -1857,6 +1868,7 @@ export class HostBrowserManager {
     this.tabViewportSig.clear();
     this.tabSnapshots.clear();
     this.tabSnapshotInFlight.clear();
+    this.tabHistoryRefreshInFlight.clear();
     this.clearAllTabSnapshotSettleTimers();
     this.neutralizingTargets.clear();
     this.closingTargets.clear();
@@ -2271,17 +2283,24 @@ export class HostBrowserManager {
             this.neutralizeForbiddenTarget(info.targetId);
             return;
           }
-          if (!this.tabs.has(info.targetId)) {
+          const existing = this.tabs.get(info.targetId);
+          if (!existing) {
             this.tabs.set(info.targetId, {
               targetId: info.targetId,
               title: info.title ?? '',
               url: info.url ?? 'about:blank',
               canGoBack: false,
               canGoForward: false,
+              historyDirty: true,
+              historyRevision: 1,
             });
             if (!this.activeTabId) {
               this.activeTabId = info.targetId;
             }
+            this.emitState();
+          } else if (info.url !== undefined && info.url !== existing.url) {
+            existing.url = info.url;
+            this.markTabHistoryDirty(existing);
             this.emitState();
           }
         }
@@ -2306,11 +2325,15 @@ export class HostBrowserManager {
           }
           const existing = this.tabs.get(info.targetId);
           if (existing) {
-            const changed =
-              existing.title !== (info.title ?? existing.title) ||
-              existing.url !== (info.url ?? existing.url);
-            existing.title = info.title ?? existing.title;
-            existing.url = info.url ?? existing.url;
+            const nextTitle = info.title ?? existing.title;
+            const nextUrl = info.url ?? existing.url;
+            const urlChanged = existing.url !== nextUrl;
+            const changed = existing.title !== nextTitle || urlChanged;
+            existing.title = nextTitle;
+            existing.url = nextUrl;
+            if (urlChanged) {
+              this.markTabHistoryDirty(existing);
+            }
             if (changed) this.emitState();
           } else {
             this.tabs.set(info.targetId, {
@@ -2319,6 +2342,8 @@ export class HostBrowserManager {
               url: info.url ?? 'about:blank',
               canGoBack: false,
               canGoForward: false,
+              historyDirty: true,
+              historyRevision: 1,
             });
             this.emitState();
           }
@@ -2341,6 +2366,7 @@ export class HostBrowserManager {
           this.tabViewportSig.delete(tid);
           this.tabSnapshots.delete(tid);
           this.tabSnapshotInFlight.delete(tid);
+          this.tabHistoryRefreshInFlight.delete(tid);
           this.clearTabSnapshotSettleTimer(tid);
           this.diagnostics.deleteTarget(tid);
           const sid = this.targetToSession.get(tid);
@@ -2441,6 +2467,7 @@ export class HostBrowserManager {
               tab.mainFrameId = frame.id;
             }
             tab.url = frame.url;
+            this.markTabHistoryDirty(tab);
             this.diagnostics.onTopFrameNavigated(tid);
             this.emitNavigationInvalidation({
               targetId: tid,
@@ -2461,6 +2488,7 @@ export class HostBrowserManager {
           const tab = this.tabs.get(tid);
           if (tab) {
             tab.url = url;
+            this.markTabHistoryDirty(tab);
             void this.refreshTabHistoryFlags(tid).finally(() => this.emitState());
           }
         }
@@ -2574,6 +2602,7 @@ export class HostBrowserManager {
       if (tab) {
         tab.url = 'about:blank';
         tab.title = '';
+        this.markTabHistoryDirty(tab);
         this.emitState();
       }
     })();
@@ -2610,14 +2639,20 @@ export class HostBrowserManager {
     if (info.type === 'page' && !info.url?.startsWith('devtools://')) {
       this.targetToSession.set(targetId, sessionId);
       if (!isOffscreenProbe) {
-        if (!this.tabs.has(targetId)) {
+        const existing = this.tabs.get(targetId);
+        if (!existing) {
           this.tabs.set(targetId, {
             targetId,
             title: info.title ?? '',
             url: info.url ?? 'about:blank',
             canGoBack: false,
             canGoForward: false,
+            historyDirty: true,
+            historyRevision: 1,
           });
+        } else if (info.url !== undefined && info.url !== existing.url) {
+          existing.url = info.url;
+          this.markTabHistoryDirty(existing);
         }
         if (!this.activeTabId) {
           this.activeTabId = targetId;
@@ -2805,35 +2840,73 @@ export class HostBrowserManager {
     return { targetId: tid, sessionId };
   }
 
-  private async refreshTabHistoryFlags(targetId: string): Promise<void> {
+  private markTabHistoryDirty(tab: TrackedTab): void {
+    tab.historyDirty = true;
+    tab.historyRevision = (tab.historyRevision ?? 0) + 1;
+  }
+
+  private refreshTabHistoryFlags(targetId: string): Promise<void> {
+    const existing = this.tabHistoryRefreshInFlight.get(targetId);
+    if (existing) {
+      return existing;
+    }
     const sid = this.targetToSession.get(targetId);
     const tab = this.tabs.get(targetId);
-    if (!sid || !tab || !this.isRunning()) return;
-    try {
-      const hist = (await this.sendRaw('Page.getNavigationHistory', {}, sid, 3_000)) as {
-        currentIndex?: number;
-        entries?: Array<{ id: number; url?: string; title?: string }>;
-      };
-      const idx = typeof hist.currentIndex === 'number' ? hist.currentIndex : 0;
-      const entries = Array.isArray(hist.entries) ? hist.entries : [];
-      const current = entries[idx];
-      const currentUrl = (current?.url ?? tab.url ?? '').trim().toLowerCase();
-      const isCurrentBlankOrNewTab =
-        !currentUrl || currentUrl === 'about:blank' || currentUrl.includes('/new-tab');
-      tab.canGoBack =
-        idx > 0 &&
-        entries.slice(0, idx).some((entry) => {
-          const u = (entry?.url ?? '').trim().toLowerCase();
-          if (!u || u === 'about:blank') return false;
-          if (isCurrentBlankOrNewTab && u.includes('/new-tab')) return false;
-          return true;
-        });
-      tab.canGoForward = idx >= 0 && idx < entries.length - 1;
-      if (current?.url && !tab.url) tab.url = current.url;
-      if (current?.title && !tab.title) tab.title = current.title;
-    } catch {
-      // Ignore transient navigation/close errors
+    if (!sid || !tab || !this.isRunning()) {
+      return Promise.resolve();
     }
+
+    const task = (async () => {
+      for (let pass = 0; pass < 3; pass += 1) {
+        const currentSid = this.targetToSession.get(targetId);
+        const currentTab = this.tabs.get(targetId);
+        if (!currentSid || !currentTab || !this.isRunning()) {
+          return;
+        }
+        const startRevision = currentTab.historyRevision ?? 0;
+        try {
+          const hist = (await this.sendRaw('Page.getNavigationHistory', {}, currentSid, 3_000)) as {
+            currentIndex?: number;
+            entries?: Array<{ id: number; url?: string; title?: string }>;
+          };
+          if (this.tabs.get(targetId) !== currentTab) {
+            return;
+          }
+          const idx = typeof hist.currentIndex === 'number' ? hist.currentIndex : 0;
+          const entries = Array.isArray(hist.entries) ? hist.entries : [];
+          const current = entries[idx];
+          const currentUrl = (current?.url ?? currentTab.url ?? '').trim().toLowerCase();
+          const isCurrentBlankOrNewTab =
+            !currentUrl || currentUrl === 'about:blank' || currentUrl.includes('/new-tab');
+          currentTab.canGoBack =
+            idx > 0 &&
+            entries.slice(0, idx).some((entry) => {
+              const u = (entry?.url ?? '').trim().toLowerCase();
+              if (!u || u === 'about:blank') return false;
+              if (isCurrentBlankOrNewTab && u.includes('/new-tab')) return false;
+              return true;
+            });
+          currentTab.canGoForward = idx >= 0 && idx < entries.length - 1;
+          if (current?.url && !currentTab.url) currentTab.url = current.url;
+          if (current?.title && !currentTab.title) currentTab.title = current.title;
+
+          if ((currentTab.historyRevision ?? 0) === startRevision) {
+            currentTab.historyDirty = false;
+            return;
+          }
+        } catch {
+          // Ignore transient navigation/close errors; keep historyDirty=true so next listTabs retries.
+          return;
+        }
+      }
+    })().finally(() => {
+      if (this.tabHistoryRefreshInFlight.get(targetId) === task) {
+        this.tabHistoryRefreshInFlight.delete(targetId);
+      }
+    });
+
+    this.tabHistoryRefreshInFlight.set(targetId, task);
+    return task;
   }
 
   // ---------------------------------------------------------------------------
@@ -2861,8 +2934,12 @@ export class HostBrowserManager {
         }
         const tab = this.tabs.get(info.targetId);
         if (tab) {
+          const nextUrl = info.url ?? tab.url;
+          if (nextUrl !== tab.url) {
+            this.markTabHistoryDirty(tab);
+          }
           tab.title = info.title ?? tab.title;
-          tab.url = info.url ?? tab.url;
+          tab.url = nextUrl;
         }
         out.push({
           targetId: info.targetId,
@@ -3036,6 +3113,12 @@ export class HostBrowserManager {
    * Return current tabs without forcing a browser launch when idle.
    */
   async listTabs(): Promise<HostBrowserTabsResponse> {
+    return this.reconcileAndListTabs();
+  }
+
+  private async reconcileAndListTabs(
+    prefetchedTargets?: CdpTarget[],
+  ): Promise<HostBrowserTabsResponse> {
     if (!this.isRunning()) {
       return {
         ok: true,
@@ -3045,20 +3128,24 @@ export class HostBrowserManager {
       };
     }
 
-    // Reconcile metadata & history flags against live targets
+    // Reconcile metadata & dirty history flags against live targets
     try {
-      const liveTargets = (await this.fetchLiveCdpTargets()).filter(
+      const liveTargets = (prefetchedTargets ?? (await this.fetchLiveCdpTargets())).filter(
         (t) => !this.closingTargets.has(t.targetId),
       );
       const liveIds = new Set(liveTargets.map((t) => t.targetId));
       for (const tid of [...this.tabs.keys()]) {
         if (!liveIds.has(tid)) {
           this.tabs.delete(tid);
+          this.tabHistoryRefreshInFlight.delete(tid);
         }
       }
       for (const target of liveTargets) {
         const existing = this.tabs.get(target.targetId);
         if (existing) {
+          if (target.url !== existing.url) {
+            this.markTabHistoryDirty(existing);
+          }
           existing.title = target.title;
           existing.url = target.url;
         } else {
@@ -3068,13 +3155,20 @@ export class HostBrowserManager {
             url: target.url,
             canGoBack: false,
             canGoForward: false,
+            historyDirty: true,
+            historyRevision: 1,
           });
         }
       }
       if (this.activeTabId && !this.tabs.has(this.activeTabId)) {
         this.activeTabId = (this.tabs.keys().next().value as string | undefined) ?? null;
       }
-      await Promise.all([...this.tabs.keys()].map((tid) => this.refreshTabHistoryFlags(tid)));
+      const tabsToRefresh = [...this.tabs.entries()]
+        .filter(([tid, tab]) => tab.historyDirty || this.tabHistoryRefreshInFlight.has(tid))
+        .map(([tid]) => tid);
+      if (tabsToRefresh.length > 0) {
+        await Promise.all(tabsToRefresh.map((tid) => this.refreshTabHistoryFlags(tid)));
+      }
     } catch {
       // Use cached state if reconciling races with close
     }
@@ -3150,7 +3244,10 @@ export class HostBrowserManager {
       if (targetUrl !== 'about:blank') {
         await this.sendRaw('Page.navigate', { url: targetUrl }, sessionId);
         const tab = this.tabs.get(targetId);
-        if (tab) tab.url = targetUrl;
+        if (tab) {
+          tab.url = targetUrl;
+          this.markTabHistoryDirty(tab);
+        }
       }
     } else {
       // Always spawn new tabs at about:blank first so installTargetSecurityFence attaches and
@@ -3174,13 +3271,18 @@ export class HostBrowserManager {
           url: targetUrl,
           canGoBack: false,
           canGoForward: false,
+          historyDirty: true,
+          historyRevision: 1,
         });
       }
       const sessionId = await this.waitForTargetSession(targetId);
       if (targetUrl !== 'about:blank') {
         await this.sendRaw('Page.navigate', { url: targetUrl }, sessionId);
         const tab = this.tabs.get(targetId);
-        if (tab) tab.url = targetUrl;
+        if (tab) {
+          tab.url = targetUrl;
+          this.markTabHistoryDirty(tab);
+        }
       }
     }
 
@@ -3291,10 +3393,11 @@ export class HostBrowserManager {
     const prevIndex = [...this.tabs.keys()].indexOf(targetId);
     this.closingTargets.add(targetId);
     await this.sendRaw('Target.closeTarget', { targetId }).catch(() => undefined);
-    this.tabs.delete(targetId);
+    const hadTab = this.tabs.delete(targetId);
     this.tabViewportSig.delete(targetId);
     this.tabSnapshots.delete(targetId);
     this.tabSnapshotInFlight.delete(targetId);
+    this.tabHistoryRefreshInFlight.delete(targetId);
     this.clearTabSnapshotSettleTimer(targetId);
 
     const closedSid = this.targetToSession.get(targetId);
@@ -3302,6 +3405,13 @@ export class HostBrowserManager {
       this.targetToSession.delete(targetId);
       this.sessionToTarget.delete(closedSid);
       this.sessionReady.delete(closedSid);
+    }
+    if (hadTab || closedSid) {
+      this.emitNavigationInvalidation({
+        targetId,
+        ...(closedSid ? { sessionId: closedSid } : {}),
+        reason: 'target-destroyed',
+      });
     }
     if (this.screencastTargetId === targetId) {
       this.screencastSessionId = null;
@@ -3323,16 +3433,18 @@ export class HostBrowserManager {
     // Wait briefly for Chromium to finish destroying the closed target so subsequent
     // Target.getTargets reconciliations do not briefly see a dying target.
     const destroyDeadline = Date.now() + 600;
+    let finalTargets: CdpTarget[] | null = null;
     while (this.closingTargets.has(targetId) && Date.now() < destroyDeadline) {
       const currentTargets = await this.fetchLiveCdpTargets().catch(() => null);
       if (!currentTargets || !currentTargets.some((t) => t.targetId === targetId)) {
+        finalTargets = currentTargets;
         this.closingTargets.delete(targetId);
         break;
       }
       await new Promise((r) => setTimeout(r, 40));
     }
 
-    const list = await this.listTabs();
+    const list = await this.reconcileAndListTabs(finalTargets ?? undefined);
     this.emitState();
     return list;
   }
@@ -3386,6 +3498,7 @@ export class HostBrowserManager {
           tab.mainFrameId = navRes.frameId;
         }
         this.setTabLoading(tab, !navRes.errorText);
+        this.markTabHistoryDirty(tab);
       }
       this.emitNavigationInvalidation({
         targetId: resolvedTid,
@@ -3502,6 +3615,12 @@ export class HostBrowserManager {
           { entryId: entry.id },
           sessionId,
         );
+        if (tab) {
+          if (entry.url) {
+            tab.url = entry.url;
+          }
+          this.markTabHistoryDirty(tab);
+        }
         await this.refreshTabHistoryFlags(resolvedTid);
         this.emitState();
         return { ok: true, backend: 'host-cdp', action };

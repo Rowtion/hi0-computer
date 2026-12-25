@@ -9,6 +9,7 @@ import {
   type WindowRef,
 } from 'wland/headless';
 import { cropRgbaImage, encodeJPEG, encodeJPEGAsync, type CropRegion } from './image-codec.js';
+import { maskRgbaRegions, type RedactRect } from './redaction.js';
 
 const KEY_ALIASES: Record<string, string> = {
   ctrl: 'ControlLeft',
@@ -389,6 +390,7 @@ export class ShadowCompositor {
       fullWidth: number;
       fullHeight: number;
       croppedRegion?: CropRegion;
+      redactedCount: number;
     }
   >();
   private stripOrder: string[] = [];
@@ -762,6 +764,7 @@ export class ShadowCompositor {
       const data = await encodeJPEGAsync(
         { width: prep.cw, height: prep.ch, data: pixelCopy },
         prep.clampedQ,
+        { transferBuffer: true },
       );
       return this.storeActiveWindowJpegCache(prep.cacheKey, prep.seqAtCapture, {
         data,
@@ -948,6 +951,16 @@ export class ShadowCompositor {
     this.windowPreviewCache.clear();
     this.desktopFrameDigestCache = null;
     this.encodedShotCache.clear();
+    if (this.windowChangeWaiters.size > 0) {
+      const list = Array.from(this.windowChangeWaiters);
+      this.windowChangeWaiters.clear();
+      for (const wake of list) wake();
+    }
+    if (this.commitWaiters.size > 0) {
+      const list = Array.from(this.commitWaiters);
+      this.commitWaiters.clear();
+      for (const wake of list) wake();
+    }
     if (this.headless) {
       try {
         this.headless.dispose();
@@ -1292,37 +1305,76 @@ export class ShadowCompositor {
     return this.headless.focused() ?? list.find((w) => !w.minimized && !w.hidden) ?? list[0];
   }
 
+  private waitForCommitOrTimeout(ms: number): Promise<void> {
+    return new Promise<void>((resolve) => {
+      if (ms <= 0) {
+        resolve();
+        return;
+      }
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        this.commitWaiters.delete(finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, ms);
+      this.commitWaiters.add(finish);
+    });
+  }
+
   async waitForWindow(appOrTitle: string, timeoutMs = 4000): Promise<HeadlessWindow | undefined> {
     const hl = await this.ensureConnected();
-    const deadline = Date.now() + timeoutMs;
+    const deadline = Date.now() + Math.max(0, timeoutMs);
     const needles = expandWindowAppNeedles(appOrTitle);
-    while (Date.now() < deadline) {
-      const found = hl.windows().find((w) => {
+    const findMatch = () =>
+      hl.windows().find((w) => {
         const id = w.appId.toLowerCase();
         const title = w.title.toLowerCase();
         return needles.some((n) => id.includes(n) || title.includes(n));
       });
+
+    const immediate = findMatch();
+    if (immediate) return immediate;
+
+    while (true) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      const changed = await this.waitForWindowChange(remaining);
+      const found = findMatch();
       if (found) return found;
-      await new Promise((r) => setTimeout(r, 120));
+      if (!changed) break;
     }
     return undefined;
   }
 
   async waitForSettle(quietMs = 200, timeoutMs = 5000): Promise<boolean> {
     await this.ensureConnected();
-    const deadline = Date.now() + timeoutMs;
+    const startedAt = Date.now();
+    const deadline = startedAt + Math.max(0, timeoutMs);
     const startedSeq = this.commitSeq;
-    while (Date.now() < deadline) {
-      const elapsedSinceCommit = Date.now() - this.lastCommitAt;
-      if (this.commitSeq > startedSeq && elapsedSinceCommit >= quietMs) {
+    const minQuiet = Math.max(0, quietMs);
+    while (true) {
+      const now = Date.now();
+      const elapsedSinceCommit = now - this.lastCommitAt;
+      if (this.commitSeq > startedSeq && elapsedSinceCommit >= minQuiet) {
         return true;
       }
-      if (elapsedSinceCommit >= quietMs && Date.now() - (deadline - timeoutMs) >= quietMs) {
+      const elapsedSinceStart = now - startedAt;
+      if (elapsedSinceCommit >= minQuiet && elapsedSinceStart >= minQuiet) {
         return true;
       }
-      await new Promise((r) => setTimeout(r, 60));
+      const remaining = deadline - now;
+      if (remaining <= 0) {
+        return false;
+      }
+      const waitUntilQuiet =
+        this.commitSeq > startedSeq
+          ? minQuiet - elapsedSinceCommit
+          : Math.max(minQuiet - elapsedSinceCommit, minQuiet - elapsedSinceStart);
+      await this.waitForCommitOrTimeout(Math.min(remaining, Math.max(1, waitUntilQuiet)));
     }
-    return false;
   }
 
   /**
@@ -1336,32 +1388,15 @@ export class ShadowCompositor {
     }
     const startSeq = this.commitSeq;
     const deadline = Date.now() + Math.max(0, maxMs);
-    const waitCommit = (ms: number) =>
-      new Promise<void>((resolve) => {
-        if (ms <= 0) {
-          resolve();
-          return;
-        }
-        let done = false;
-        const finish = () => {
-          if (done) return;
-          done = true;
-          clearTimeout(timer);
-          this.commitWaiters.delete(finish);
-          resolve();
-        };
-        const timer = setTimeout(finish, ms);
-        this.commitWaiters.add(finish);
-      });
 
     while (Date.now() < deadline) {
       const rem = deadline - Date.now();
       if (this.commitSeq > startSeq) {
         const sinceLast = Date.now() - this.lastCommitAt;
         if (sinceLast >= quietMs) return true;
-        await waitCommit(Math.min(rem, quietMs - sinceLast));
+        await this.waitForCommitOrTimeout(Math.min(rem, quietMs - sinceLast));
       } else {
-        await waitCommit(rem);
+        await this.waitForCommitOrTimeout(rem);
       }
     }
     return this.commitSeq > startSeq;
@@ -1803,6 +1838,8 @@ export class ShadowCompositor {
       format?: 'jpeg' | 'png';
       quality?: number;
       region?: CropRegion;
+      redactRects?: readonly RedactRect[];
+      redactPad?: number;
     },
   ): Promise<{
     data: Buffer;
@@ -1812,6 +1849,7 @@ export class ShadowCompositor {
     fullWidth: number;
     fullHeight: number;
     croppedRegion?: CropRegion;
+    redactedCount: number;
   }> {
     const hl = await this.ensureConnected();
     hl.tick();
@@ -1824,7 +1862,33 @@ export class ShadowCompositor {
     const regionKey = opts?.region
       ? `${Math.round(opts.region.x)},${Math.round(opts.region.y)},${Math.round(opts.region.width)},${Math.round(opts.region.height)}`
       : '';
-    const cacheKey = `${windowRef ? String(windowRef) : 'desktop'}:${scale}:${format}:${quality}:${regionKey}`;
+    const validRedactRects = (opts?.redactRects ?? []).filter(
+      (r) =>
+        Number.isFinite(r.x) &&
+        Number.isFinite(r.y) &&
+        Number.isFinite(r.width) &&
+        Number.isFinite(r.height) &&
+        r.width > 0 &&
+        r.height > 0,
+    );
+    const redactPad =
+      typeof opts?.redactPad === 'number' && Number.isFinite(opts.redactPad)
+        ? Math.max(0, Math.round(opts.redactPad))
+        : 2;
+    const maskKey =
+      validRedactRects.length > 0
+        ? `p${redactPad}:${validRedactRects
+            .map((r) => [r.x, r.y, r.width, r.height] as const)
+            .sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2] || a[3] - b[3])
+            .map((r) => `${r[0]},${r[1]},${r[2]},${r[3]}`)
+            .join(';')}`
+        : '';
+    const winKey = !windowRef
+      ? 'desktop'
+      : typeof windowRef === 'string'
+        ? windowRef
+        : `c${windowRef.conn}s${windowRef.surface}`;
+    const cacheKey = `${winKey}:${scale}:${format}:${format === 'png' ? '' : quality}:${regionKey}:${maskKey}`;
     const cached = this.encodedShotCache.get(cacheKey);
     if (cached && cached.seq === this.commitSeq && this.commitSeq > 0) {
       return {
@@ -1835,6 +1899,7 @@ export class ShadowCompositor {
         fullWidth: cached.fullWidth,
         fullHeight: cached.fullHeight,
         ...(cached.croppedRegion ? { croppedRegion: cached.croppedRegion } : {}),
+        redactedCount: cached.redactedCount,
       };
     }
 
@@ -1849,6 +1914,25 @@ export class ShadowCompositor {
       targetImg = cropped.image;
       croppedRegion = cropped.applied;
     }
+    let redactedCount = 0;
+    if (validRedactRects.length > 0) {
+      if (targetImg === raw) {
+        targetImg = {
+          width: raw.width,
+          height: raw.height,
+          data: new Uint8Array(raw.data),
+        };
+      }
+      const translatedRects = validRedactRects.map((r) => ({
+        x: r.x * scale - (croppedRegion?.x ?? 0),
+        y: r.y * scale - (croppedRegion?.y ?? 0),
+        width: r.width * scale,
+        height: r.height * scale,
+      }));
+      redactedCount = maskRgbaRegions(targetImg, translatedRects, {
+        pad: scale !== 1 ? Math.round(redactPad * scale) : redactPad,
+      });
+    }
     const storeCache = (res: {
       data: Buffer;
       mimeType: 'image/jpeg' | 'image/png';
@@ -1857,6 +1941,7 @@ export class ShadowCompositor {
       fullWidth: number;
       fullHeight: number;
       croppedRegion?: CropRegion;
+      redactedCount: number;
     }) => {
       if (seqAtCapture > 0 && seqAtCapture === this.commitSeq) {
         if (this.encodedShotCache.size >= 4) {
@@ -1878,6 +1963,7 @@ export class ShadowCompositor {
         fullWidth,
         fullHeight,
         ...(croppedRegion ? { croppedRegion } : {}),
+        redactedCount,
       });
     }
     const jpeg = await encodeJPEGAsync(targetImg, quality);
@@ -1889,6 +1975,7 @@ export class ShadowCompositor {
       fullWidth,
       fullHeight,
       ...(croppedRegion ? { croppedRegion } : {}),
+      redactedCount,
     });
   }
 }
