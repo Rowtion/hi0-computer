@@ -268,9 +268,8 @@ export function SettingsModal({
   const maintenanceBusy = resetting || restarting || pausing || resuming || snapshotBusy;
 
   useEscapeLayer(
-    'settings-restore-confirm',
-    ESCAPE_LAYER_PRIORITY.SETTINGS_CONFIRM,
     open && restoreConfirmSnapshotId !== null,
+    ESCAPE_LAYER_PRIORITY.SETTINGS_CONFIRM,
     () => {
       if (maintenanceBusy) return true;
       setRestoreConfirmSnapshotId(null);
