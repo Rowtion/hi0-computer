@@ -4789,6 +4789,10 @@ export function App() {
               void refreshMcpClients();
               void managedAgent.refreshStatus();
             }}
+            onOpenMcpConnect={() => {
+              setSettingsOpen(false);
+              openDynamicIslandConnect();
+            }}
             onOpenOnboarding={openOnboardingSetup}
             onReplayVoiceBootstrap={handleReplayVoiceBootstrap}
             onOpenSpaceFinder={() => void handleOpenSpaceFinder()}
