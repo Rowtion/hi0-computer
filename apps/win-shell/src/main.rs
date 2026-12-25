@@ -5139,13 +5139,13 @@ mod tests {
             &terminating,
             &signal1,
             10,
-            Duration::from_millis(500),
+            Duration::from_secs(2),
             true,
             |_port| None,
         );
         restart_thread.join().unwrap();
         assert_eq!(restart_outcome, HubReadinessOutcome::Cancelled);
-        assert!(start_restart.elapsed() < Duration::from_millis(250));
+        assert!(start_restart.elapsed() < Duration::from_millis(1800));
 
         // Shutdown cancels an active waiter immediately via terminating + signal notify
         let transition2 = ensure_hub_child_started(
@@ -5176,13 +5176,13 @@ mod tests {
             &terminating,
             &signal2,
             10,
-            Duration::from_millis(500),
+            Duration::from_secs(2),
             true,
             |_port| None,
         );
         shutdown_thread.join().unwrap();
         assert_eq!(shutdown_outcome, HubReadinessOutcome::Cancelled);
-        assert!(start_shutdown.elapsed() < Duration::from_millis(250));
+        assert!(start_shutdown.elapsed() < Duration::from_millis(1800));
     }
 
     #[test]

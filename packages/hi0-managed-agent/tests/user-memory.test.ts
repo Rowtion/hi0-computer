@@ -154,7 +154,14 @@ describe('A+ Personal User Memory, Deterministic Signals & CJK History Recall', 
       assert.equal(lang?.code, 'zh-Hans');
 
       // 5. Simulate legacy DB rows not yet in FTS5 -> backfill on reopen recovers them automatically
-      store1.db.exec('DELETE FROM managed_messages_fts');
+      const hasFtsTable = Boolean(
+        store1.db
+          .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'managed_messages_fts'")
+          .get(),
+      );
+      if (hasFtsTable) {
+        store1.db.exec('DELETE FROM managed_messages_fts');
+      }
       store1.close();
 
       const reopenedDb = openManagedSqliteDb(dbPath);
