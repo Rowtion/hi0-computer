@@ -577,6 +577,7 @@ export class RuntimeBootstrapManager {
   private readonly checkRemoteFreshness: boolean;
   private readonly freshnessCheckTimeoutMs: number;
   private readonly onChange?: (snapshot: RuntimeBootstrapSnapshot) => void;
+  private readonly listeners = new Set<(snapshot: RuntimeBootstrapSnapshot) => void>();
 
   private state: RuntimeBootstrapSnapshot;
   private inflight: Promise<RuntimeBootstrapSnapshot> | null = null;
@@ -902,13 +903,28 @@ export class RuntimeBootstrapManager {
     return record;
   }
 
+  subscribe(listener: (snapshot: RuntimeBootstrapSnapshot) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
   private patch(updates: Partial<RuntimeBootstrapSnapshot>): void {
     this.state = {
       ...this.state,
       ...updates,
       updatedAt: Date.now(),
     };
-    this.onChange?.(this.getSnapshot());
+    const snapshot = this.getSnapshot();
+    this.onChange?.(snapshot);
+    for (const listener of this.listeners) {
+      try {
+        listener(snapshot);
+      } catch {
+        // Isolate subscriber errors from bootstrap state transitions
+      }
+    }
   }
 
   private cancelBackgroundUpdate(): void {
