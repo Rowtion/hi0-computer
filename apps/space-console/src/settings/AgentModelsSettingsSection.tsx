@@ -642,7 +642,7 @@ export function AgentModelsSettingsSection({
                       variant="ghost"
                       className="hi0-agset-compact__remove-btn"
                       data-action="remove-provider"
-                      aria-label={`${t('settings.agent.removeAction')} ${displayName}`}
+                      aria-label={t('settings.agent.removeProviderAria', { name: displayName })}
                       loading={removingId === card.id}
                       onClick={() => handleRequestRemoveCard(card)}
                     >

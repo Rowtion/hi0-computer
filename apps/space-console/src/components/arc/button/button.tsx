@@ -10,14 +10,38 @@ import styles from "./button.module.css";
 export type ButtonVariant = "primary" | "secondary" | "ghost" | "danger" | "chip";
 export type ButtonSize = "sm" | "md" | "lg" | "icon";
 
-export interface ButtonProps extends Omit<ButtonHTMLAttributes<HTMLButtonElement>, "onDrag" | "onDragEnd" | "onDragStart" | "onAnimationStart"> {
+type AccessibleNameProps =
+  | { "aria-label": string; "aria-labelledby"?: string }
+  | { "aria-label"?: string; "aria-labelledby": string };
+
+type BaseButtonProps = Omit<
+  ButtonHTMLAttributes<HTMLButtonElement>,
+  "onDrag" | "onDragEnd" | "onDragStart" | "onAnimationStart"
+> & {
   variant?: ButtonVariant;
-  size?: ButtonSize;
-  iconOnly?: boolean;
   active?: boolean;
   loading?: boolean;
   ref?: Ref<HTMLButtonElement>;
-}
+};
+
+type IconOnlyButtonProps = BaseButtonProps &
+  AccessibleNameProps &
+  (
+    | { iconOnly: true; size?: ButtonSize }
+    | { iconOnly?: boolean; size: "icon" }
+  );
+
+type StandardButtonProps = BaseButtonProps & {
+  iconOnly?: false;
+  size?: Exclude<ButtonSize, "icon">;
+};
+
+export type ButtonProps = StandardButtonProps | IconOnlyButtonProps;
+
+export type IconButtonProps = BaseButtonProps &
+  AccessibleNameProps & {
+    size?: ButtonSize;
+  };
 
 /** Icon buttons press a little deeper, wide buttons a little less, so every size reads as the same push. */
 const pressVariants: Variants = {
@@ -139,3 +163,8 @@ export function Button({
     </m.button>
   );
 }
+
+export function IconButton(props: IconButtonProps) {
+  return <Button {...props} iconOnly />;
+}
+
