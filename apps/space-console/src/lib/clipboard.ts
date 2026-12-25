@@ -20,6 +20,11 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
   if (typeof document === 'undefined' || !document.body) {
     return false;
   }
+  const rawActive = document.activeElement as {
+    isConnected?: boolean;
+    focus?: (options?: { preventScroll?: boolean }) => void;
+  } | null;
+  const prevActive = typeof rawActive?.focus === 'function' ? rawActive : null;
   let ta: HTMLTextAreaElement | null = null;
   try {
     ta = document.createElement('textarea');
@@ -38,6 +43,13 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
         ta.parentNode.removeChild(ta);
       } catch {
         // Ignore cleanup errors
+      }
+    }
+    if (prevActive && prevActive.isConnected !== false) {
+      try {
+        prevActive.focus?.({ preventScroll: true });
+      } catch {
+        // Ignore focus restoration errors
       }
     }
   }
