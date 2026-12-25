@@ -7,7 +7,7 @@ import {
   LogOut,
   PlugZap,
 } from 'lucide-react';
-import { Alert, Badge, Button, IconButton, Input, PasswordField, SegmentedControl } from '../ui';
+import { Alert, Badge, Button, IconButton, Input, PasswordField, RadioGroup, SegmentedControl } from '../ui';
 import { useI18n, type MessageKey } from '../i18n';
 import { useCopyFeedback } from '../lib/clipboard';
 import { hubFetch } from '../lib/hub-auth';
@@ -655,28 +655,31 @@ export function OnboardingByokBrainForm({
   const useCustomGeminiPanel = selectedProviderId === 'gemini' && Boolean(renderGeminiPanel);
 
   const providerBar = (
-    <div
-      className="hi0-os-ob__prov-bar"
-      role="radiogroup"
-      aria-label={t('onboarding.os.brainCardTitle')}
-    >
-      {PRIMARY_PROVIDERS.map((id) => {
-        const isSelected = selectedProviderId === id;
-        return (
-          <button
-            key={id}
-            type="button"
-            role="radio"
-            aria-checked={isSelected}
-            className="hi0-os-ob__prov-chip"
-            data-active={isSelected || undefined}
-            onClick={() => selectProvider(id)}
-          >
-            <ProviderBrandIcon providerId={id} size={14} />
-            <span>{resolveProviderLabel(id)}</span>
-          </button>
-        );
-      })}
+    <div className="hi0-os-ob__prov-bar">
+      <RadioGroup.Root
+        className="hi0-os-ob__prov-radiogroup"
+        aria-label={t('onboarding.os.brainCardTitle')}
+        orientation="horizontal"
+        value={isMoreSelected ? '' : selectedProviderId}
+        onValueChange={(val) => {
+          if (val) selectProvider(val as ManagedProviderId);
+        }}
+      >
+        {PRIMARY_PROVIDERS.map((id) => {
+          const isSelected = selectedProviderId === id;
+          return (
+            <RadioGroup.Item
+              key={id}
+              value={id}
+              className="hi0-os-ob__prov-chip"
+              data-active={isSelected || undefined}
+            >
+              <ProviderBrandIcon providerId={id} size={14} />
+              <span>{resolveProviderLabel(id)}</span>
+            </RadioGroup.Item>
+          );
+        })}
+      </RadioGroup.Root>
 
       <div className="hi0-os-ob__more-wrap" data-active={isMoreSelected || undefined}>
         {isMoreSelected ? (
