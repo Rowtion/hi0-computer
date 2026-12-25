@@ -3,12 +3,21 @@ import os
 import re
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
+from unittest import mock
 
 CONTAINER_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if CONTAINER_DIR not in sys.path:
+    sys.path.insert(0, CONTAINER_DIR)
+
+from hi0_guest import boot_setup
+
 CONTAINERFILE = os.path.join(CONTAINER_DIR, "Containerfile")
 ENTRYPOINT_SH = os.path.join(CONTAINER_DIR, "entrypoint.sh")
+BOOT_SETUP_PY = os.path.join(CONTAINER_DIR, "hi0_guest", "boot_setup.py")
+FIREWALL_SH = os.path.join(CONTAINER_DIR, "firewall.sh")
 PROFILE_SH = os.path.join(CONTAINER_DIR, "configs", "hi0-profile.sh")
 GTK3_INI = os.path.join(CONTAINER_DIR, "configs", "gtk-settings.ini")
 GTK4_INI = os.path.join(CONTAINER_DIR, "configs", "gtk-4.0-settings.ini")
@@ -187,7 +196,8 @@ class TestContainerScriptsHardening(unittest.TestCase):
             layer_count, 15, f"Expected < 15 RUN/COPY layers, got {layer_count}"
         )
 
-        # Required runtime files still copied, hi0-app linked, and bytecode precompiled
+        # Required runtime files still copied, hi0-app linked, bookmarks seeded, and bytecode precompiled
+        self.assertIn("'file:///host Host Workspace'", content)
         copy_scripts = "COPY guest_launcher.py hi0_app.py /usr/local/lib/hi0/"
         copy_pkg = "COPY hi0_guest /usr/local/lib/hi0/hi0_guest"
         compile_cmd = "python3 -m compileall -q /usr/local/lib/hi0"
@@ -322,6 +332,10 @@ class TestContainerScriptsHardening(unittest.TestCase):
 
         with open(ENTRYPOINT_SH, encoding="utf-8") as f:
             text = f.read()
+        with open(BOOT_SETUP_PY, encoding="utf-8") as f:
+            boot_text = f.read()
+        with open(FIREWALL_SH, encoding="utf-8") as f:
+            fw_text = f.read()
 
         # Removed dead items
         for dead in (
@@ -337,29 +351,42 @@ class TestContainerScriptsHardening(unittest.TestCase):
                 dead, text, f"Dead reference still in entrypoint.sh: {dead}"
             )
 
-        # Persistent host-backed user state bound via symlink-safe helpers
-        self.assertIn("/var/lib/hi0-state", text)
+        # Thin entrypoint wrapper: one python3 -I boot_setup call, --refresh-if-changed firewall call,
+        # zero su calls, zero per-path shell fork helpers, and no duplicate proxy env Python block
+        self.assertEqual(text.count("python3 -I"), 1)
+        self.assertIn("import boot_setup; boot_setup.main()", text)
+        self.assertIn("/usr/local/bin/hi0-firewall.sh --refresh-if-changed", text)
+        self.assertNotIn("su -s /bin/sh", text)
+        self.assertNotIn("safe_mkdir()", text)
+        self.assertNotIn("safe_chown()", text)
+        self.assertNotIn("safe_chmod()", text)
+        self.assertNotIn("ensure_host_group()", text)
+        self.assertNotIn("/etc/environment", text)
+
+        # Persistent host-backed user state bound via symlink-safe helpers in boot_setup.py
+        self.assertIn("/var/lib/hi0-state", boot_text)
         self.assertIn(
-            "seed_and_link_persist_dir /var/lib/hi0-state/browser-profile /var/lib/hi0-browser-profile",
-            text,
+            '("/var/lib/hi0-state/browser-profile", "/var/lib/hi0-browser-profile")',
+            boot_text,
         )
         self.assertIn(
-            "seed_and_link_persist_dir /var/lib/hi0-state/config/chromium /home/guiuser/.config/chromium",
-            text,
+            '("/var/lib/hi0-state/config/chromium", "/home/guiuser/.config/chromium")',
+            boot_text,
         )
         self.assertIn(
-            "seed_and_link_persist_dir /var/lib/hi0-state/config/foot /home/guiuser/.config/foot",
-            text,
+            '("/var/lib/hi0-state/config/foot", "/home/guiuser/.config/foot")',
+            boot_text,
         )
 
         # Unified PYTHONUSERBASE=/opt/hi0-apps/user/python
         self.assertIn("export PYTHONUSERBASE=/opt/hi0-apps/user/python", text)
         self.assertIn("/opt/hi0-apps/user/python/bin", text)
 
-        # Proxy propagation into /etc/environment, /run/hi0-proxy.env, and /run/hi0-gui-session.sh
-        self.assertIn("HI0_EGRESS_PROXY_URL", text)
-        self.assertIn("/etc/environment", text)
+        # Proxy propagation owned by firewall.sh and sourced in /run/hi0-gui-session.sh
         self.assertIn("/run/hi0-proxy.env", text)
+        self.assertIn("HI0_EGRESS_PROXY_URL", fw_text)
+        self.assertIn("/etc/environment", fw_text)
+        self.assertIn("/run/hi0-proxy.env", fw_text)
         for pvar in (
             "HTTP_PROXY",
             "HTTPS_PROXY",
@@ -370,7 +397,7 @@ class TestContainerScriptsHardening(unittest.TestCase):
             "all_proxy",
             "no_proxy",
         ):
-            self.assertIn(pvar, text)
+            self.assertIn(pvar, fw_text)
 
         # WSL2 cgroupv2 confinement BEFORE exec setpriv
         self.assertIn("/sys/fs/cgroup/cgroup.controllers", text)
@@ -378,7 +405,7 @@ class TestContainerScriptsHardening(unittest.TestCase):
             'HI0_WSL_CGROUP_PATH="${HI0_WSL_CGROUP_PATH:-/hi0-computer}"', text
         )
         cg_write_idx = text.index("cgroup.procs")
-        fw_idx = text.index("/usr/local/bin/hi0-firewall.sh")
+        fw_idx = text.index("/usr/local/bin/hi0-firewall.sh --refresh-if-changed")
         setpriv_idx = text.index("exec setpriv --reuid=1000")
         self.assertLess(fw_idx, cg_write_idx)
         self.assertLess(cg_write_idx, setpriv_idx)
@@ -401,10 +428,10 @@ class TestContainerScriptsHardening(unittest.TestCase):
         self.assertIn("export HI0_AUTH_PROXY_WATCH_FD=4", text)
         self.assertNotIn("--no-new-privs", text)
 
-        # Root-on-reboot symlink hardening preserved
-        self.assertIn("path_has_no_symlinks()", text)
-        self.assertIn("safe_ensure_user_file 0600", text)
-        self.assertIn("os.replace(tmp_path, gpu_json)", text)
+        # Root-on-reboot symlink hardening preserved in boot_setup.py
+        self.assertIn("def path_has_no_symlinks(", boot_text)
+        self.assertIn("safe_ensure_user_file(0o600", boot_text)
+        self.assertIn("os.replace(tmp_path, gpu_json)", boot_text)
 
     def test_launcher_token_isolated_under_hi0launcher_and_unset_before_tini(
         self,
@@ -422,13 +449,17 @@ class TestContainerScriptsHardening(unittest.TestCase):
 
         with open(ENTRYPOINT_SH, encoding="utf-8") as f:
             ep_text = f.read()
+        with open(BOOT_SETUP_PY, encoding="utf-8") as f:
+            boot_text = f.read()
 
         # Token ingested from read-only host secret file, WSL stdin, or fallback env into 0600 UID 1001 file
         self.assertIn("/run/hi0-launcher-secrets/token", ep_text)
+        self.assertIn("/run/hi0-launcher-secrets/token", boot_text)
         self.assertIn("HI0_LAUNCHER_TOKEN_STDIN", ep_text)
         self.assertIn("/run/hi0-launcher.token", ep_text)
-        self.assertIn("os.fchown(fd, 1001, 1001)", ep_text)
-        self.assertIn("os.fchmod(fd, 0o600)", ep_text)
+        self.assertIn("/run/hi0-launcher.token", boot_text)
+        self.assertIn("os.fchown(fd, LAUNCHER_UID, LAUNCHER_GID)", boot_text)
+        self.assertIn("os.fchmod(fd, 0o600)", boot_text)
 
         # HI0_LAUNCHER_TOKEN MUST be unset BEFORE launching auth proxy and BEFORE exec setpriv --reuid=1000 tini
         unset_idx = ep_text.index("unset HI0_LAUNCHER_TOKEN")
@@ -450,17 +481,45 @@ class TestContainerScriptsHardening(unittest.TestCase):
             ep_text,
         )
 
+        # Live behavioral test of stage_launcher_token: refuses symlink secret, unlinks symlink dest, atomic 0600 write
+        with tempfile.TemporaryDirectory() as tmp:
+            secret_target = os.path.join(tmp, "real-secret")
+            with open(secret_target, "w", encoding="utf-8") as sf:
+                sf.write("evil-symlink-secret\n")
+            secret_link = os.path.join(tmp, "secret-link")
+            os.symlink(secret_target, secret_link)
+
+            victim = os.path.join(tmp, "victim")
+            with open(victim, "w", encoding="utf-8") as vf:
+                vf.write("UNTOUCHED")
+            dest_token = os.path.join(tmp, "hi0-launcher.token")
+            os.symlink(victim, dest_token)
+
+            launcher_dir = os.path.join(tmp, "hi0-launcher")
+            with (
+                mock.patch.object(os, "geteuid", return_value=0),
+                mock.patch.object(os, "fchown") as mock_fchown,
+                mock.patch.object(os, "lchown"),
+            ):
+                written = boot_setup.stage_launcher_token(
+                    secret_file=secret_link,
+                    stdin_token="stdin-secret-token",
+                    dest=dest_token,
+                    env_token="env-fallback-token",
+                    launcher_dir=launcher_dir,
+                    ensure_user=False,
+                )
+            self.assertTrue(written)
+            self.assertFalse(os.path.islink(dest_token))
+            self.assertEqual(stat.S_IMODE(os.lstat(dest_token).st_mode), 0o600)
+            with open(dest_token, encoding="utf-8") as tf:
+                self.assertEqual(tf.read(), "stdin-secret-token\n")
+            with open(victim, encoding="utf-8") as vf:
+                self.assertEqual(vf.read(), "UNTOUCHED")
+            mock_fchown.assert_called_once()
+            self.assertEqual(mock_fchown.call_args[0][1:], (1001, 1001))
+
     def test_entrypoint_symlink_helpers_refuse_leaf_and_parent_symlinks(self) -> None:
-        with open(ENTRYPOINT_SH, encoding="utf-8") as f:
-            text = f.read()
-        start_idx = text.index("# Symlink-safe helpers for root boot operations")
-        end_idx = text.index("# WSL2 mode:")
-        helpers_src = text[start_idx:end_idx]
-
-        persist_start_idx = text.index("link_persist_dir() {")
-        persist_end_idx = text.index("link_persist_dir /workspace/downloads")
-        persist_helpers_src = text[persist_start_idx:persist_end_idx]
-
         with tempfile.TemporaryDirectory() as tmp:
             base = os.path.realpath(tmp)
             outside = os.path.join(base, "outside")
@@ -485,46 +544,66 @@ class TestContainerScriptsHardening(unittest.TestCase):
             normal_file = os.path.join(dotfiles_dir, "npmrc")
             valid_link_dst = os.path.join(user_root, "linked-python-bin")
 
-            script = (
-                "set -eu\n"
-                + helpers_src
-                + "\n"
-                + persist_helpers_src
-                + f'\nsafe_mkdir "{symlinked_parent}/newdir" "{symlinked_parent}/trailing_dir/" "{normal_dir}"\n'
-                + f'safe_chmod 0755 "{symlinked_parent}/bin" "{normal_dir}"\n'
-                + f'safe_ensure_user_file 0600 "{symlinked_file}" "{normal_file}"\n'
-                + f'safe_chmod 0600 "{symlinked_file}"\n'
-                # Trailing and repeated slashes must not bypass symlink detection
-                + f'if path_has_no_symlinks "{symlinked_parent}/"; then exit 11; fi\n'
-                + f'if path_has_no_symlinks "{symlinked_parent}///"; then exit 12; fi\n'
-                + f'if path_has_no_symlinks "{symlinked_parent}//newdir/"; then exit 13; fi\n'
-                + f'path_has_no_symlinks "{normal_dir}/"\n'
-                # Root-level paths resolve parent to "/" and terminate cleanly
-                + 'path_has_no_symlinks "/"\n'
-                + 'path_has_no_symlinks "///"\n'
-                + 'path_has_no_symlinks "/hi0_nonexistent_root_probe"\n'
-                + '_resolve_parent_dir "/foo"; [ "$_parent_dir" = "/" ]\n'
-                + '_resolve_parent_dir "/foo/"; [ "$_parent_dir" = "/" ]\n'
-                + '_resolve_parent_dir "/"; [ "$_parent_dir" = "/" ]\n'
-                # Relative paths without slashes must terminate cleanly and still reject symlinks
-                + f'cd "{user_root}"\n'
-                + 'if path_has_no_symlinks "npm-global"; then exit 14; fi\n'
-                + 'if path_has_no_symlinks "npm-global/"; then exit 15; fi\n'
-                + 'path_has_no_symlinks "dotfiles"\n'
-                + 'path_has_no_symlinks "."\n'
-                + '_resolve_parent_dir "dotfiles"; [ "$_parent_dir" = "." ]\n'
-                # link_persist_dir must refuse symlinked parent dirs and allow valid parent dirs
-                + f'link_persist_dir "{normal_dir}" "{symlinked_parent}/persisted_escape"\n'
-                + f'link_persist_dir "{normal_dir}" "{valid_link_dst}"\n'
+            boot_setup.safe_mkdir(
+                f"{symlinked_parent}/newdir",
+                f"{symlinked_parent}/trailing_dir/",
+                normal_dir,
             )
-            res = subprocess.run(
-                ["sh", "-c", script],
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=10,
+            boot_setup.safe_chmod(0o755, f"{symlinked_parent}/bin", normal_dir)
+            boot_setup.safe_ensure_user_file(0o600, symlinked_file, normal_file)
+            boot_setup.safe_chmod(0o600, symlinked_file)
+
+            # Trailing and repeated slashes must not bypass symlink detection
+            self.assertFalse(boot_setup.path_has_no_symlinks(f"{symlinked_parent}/"))
+            self.assertFalse(boot_setup.path_has_no_symlinks(f"{symlinked_parent}///"))
+            self.assertFalse(
+                boot_setup.path_has_no_symlinks(f"{symlinked_parent}//newdir/")
             )
-            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertTrue(boot_setup.path_has_no_symlinks(f"{normal_dir}/"))
+
+            # Root-level paths resolve parent to "/" and terminate cleanly
+            self.assertTrue(boot_setup.path_has_no_symlinks("/"))
+            self.assertTrue(boot_setup.path_has_no_symlinks("///"))
+            self.assertTrue(
+                boot_setup.path_has_no_symlinks("/hi0_nonexistent_root_probe")
+            )
+            self.assertEqual(boot_setup.resolve_parent_dir("/foo"), "/")
+            self.assertEqual(boot_setup.resolve_parent_dir("/foo/"), "/")
+            self.assertEqual(boot_setup.resolve_parent_dir("/"), "/")
+
+            # Relative paths without slashes must terminate cleanly and still reject symlinks
+            prev_cwd = os.getcwd()
+            try:
+                os.chdir(user_root)
+                self.assertFalse(boot_setup.path_has_no_symlinks("npm-global"))
+                self.assertFalse(boot_setup.path_has_no_symlinks("npm-global/"))
+                self.assertTrue(boot_setup.path_has_no_symlinks("dotfiles"))
+                self.assertTrue(boot_setup.path_has_no_symlinks("."))
+                self.assertEqual(boot_setup.resolve_parent_dir("dotfiles"), ".")
+            finally:
+                os.chdir(prev_cwd)
+
+            # link_persist_dir must refuse symlinked parent dirs and allow valid parent dirs
+            boot_setup.link_persist_dir(
+                normal_dir, f"{symlinked_parent}/persisted_escape"
+            )
+            boot_setup.link_persist_dir(normal_dir, valid_link_dst)
+
+            # ensure_gtk_bookmark must refuse symlinks and append missing bookmark safely
+            symlink_bm = os.path.join(dotfiles_dir, "bookmarks-link")
+            os.symlink(victim, symlink_bm)
+            self.assertFalse(boot_setup.ensure_gtk_bookmark(symlink_bm))
+            real_bm = os.path.join(dotfiles_dir, "bookmarks")
+            with open(real_bm, "w", encoding="utf-8") as bf:
+                bf.write("file:///workspace Workspace\n")
+            self.assertTrue(boot_setup.ensure_gtk_bookmark(real_bm))
+            self.assertFalse(boot_setup.ensure_gtk_bookmark(real_bm))
+            with open(real_bm, encoding="utf-8") as bf:
+                bm_lines = bf.read().splitlines()
+            self.assertEqual(
+                bm_lines,
+                ["file:///workspace Workspace", "file:///host Host Workspace"],
+            )
 
             with open(victim, encoding="utf-8") as f:
                 self.assertEqual(f.read(), "DO_NOT_TOUCH")
@@ -560,74 +639,58 @@ class TestContainerScriptsHardening(unittest.TestCase):
 
         with open(ENTRYPOINT_SH, encoding="utf-8") as f:
             text = f.read()
+        with open(BOOT_SETUP_PY, encoding="utf-8") as f:
+            boot_text = f.read()
 
         # 1. Workspace permission checks & /dev/dxg probe use setpriv instead of PAM su
-        ws_start = text.index("run_as_user_check()")
-        ws_end = text.index("# Keep /dev/shm generous")
-        ws_block = text[ws_start:ws_end]
-        self.assertIn("setpriv --reuid=1000 --regid=1000 --init-groups --", ws_block)
-        self.assertIn("runuser -u", ws_block)
-        self.assertIn("can_rw_dir()", ws_block)
-        self.assertIn("can_rx_dir()", ws_block)
-        self.assertIn("_ws_fast_ok=", ws_block)
-        self.assertNotIn("su -s /bin/sh", ws_block)
+        self.assertNotIn('"su"', boot_text)
+        self.assertNotIn("su -s /bin/sh", boot_text)
+        self.assertIn('"setpriv"', boot_text)
+        self.assertIn('f"--reuid={GUI_UID}"', boot_text)
+        self.assertIn('f"--regid={GUI_GID}"', boot_text)
+        self.assertIn('"--init-groups"', boot_text)
+        self.assertIn('"runuser"', boot_text)
 
-        gpu_start = text.index("# WSL2 DirectX 12 vGPU")
-        gpu_end = text.index("# Propagate Host Egress Proxy env")
-        gpu_block = text[gpu_start:gpu_end]
-        self.assertNotIn('"su"', gpu_block)
-        self.assertNotIn("su -s /bin/sh", gpu_block)
-        self.assertIn('"setpriv"', gpu_block)
-        self.assertIn('"--reuid=1000"', gpu_block)
-        self.assertIn('"--regid=1000"', gpu_block)
-        self.assertIn('"--init-groups"', gpu_block)
+        # 2. ensure_host_groups skips primary GID 1000, invalid/0 GIDs, and duplicate GIDs
+        with (
+            mock.patch.object(os, "getgrouplist", return_value=[1000, 44]),
+            mock.patch.object(boot_setup.grp, "getgrgid") as mock_getgrgid,
+            mock.patch.object(boot_setup.subprocess, "run") as mock_sub_run,
+        ):
+            mock_sub_run.return_value = subprocess.CompletedProcess([], 0)
+            mock_getgrgid.return_value = mock.Mock(gr_name="hi0host_2000")
+            added = boot_setup.ensure_host_groups(
+                ["", None, "0", "-5", "abc", 1000, "1000", 44, "2000", 2000]
+            )
+            self.assertEqual(added, [2000])
+            self.assertEqual(mock_sub_run.call_count, 1)
+            self.assertEqual(
+                mock_sub_run.call_args[0][0],
+                ["usermod", "-aG", "hi0host_2000", "guiuser"],
+            )
 
-        # 2. ldconfig is guarded by config change, cache presence/non-emptiness, and mtime checks
-        self.assertIn("_wsl_ldconf_changed=0", gpu_block)
-        self.assertIn("_wsl_ldconf_changed=1", gpu_block)
-        self.assertIn("[ ! -s /etc/ld.so.cache ]", gpu_block)
-        self.assertIn(
-            '[ -n "$(find /etc/ld.so.conf.d/hi0-wsl-gpu.conf -prune -newer /etc/ld.so.cache 2>/dev/null)" ]',
-            gpu_block,
-        )
-        self.assertIn(
-            '[ -n "$(find /usr/lib/wsl/lib -prune -newer /etc/ld.so.cache 2>/dev/null)" ]',
-            gpu_block,
-        )
-
-        # Live behavioral test of the guarded ldconfig snippet
-        ld_start = gpu_block.index("if [ -d /usr/lib/wsl/lib ]; then")
-        ld_end = gpu_block.index("if [ -c /dev/dxg ]; then")
-        ld_snippet = gpu_block[ld_start:ld_end]
-
+        # 3. Live behavioral test of guarded ldconfig in boot_setup.ensure_wsl_ldconfig
         with tempfile.TemporaryDirectory() as tmp:
             wsl_lib = os.path.join(tmp, "wsl-lib")
             conf_file = os.path.join(tmp, "hi0-wsl-gpu.conf")
             cache_file = os.path.join(tmp, "ld.so.cache")
             marker_file = os.path.join(tmp, "ldconfig.calls")
             os.makedirs(wsl_lib, exist_ok=True)
-
-            rewritten = (
-                ld_snippet.replace("/usr/lib/wsl/lib", wsl_lib)
-                .replace("/etc/ld.so.conf.d/hi0-wsl-gpu.conf", conf_file)
-                .replace("/etc/ld.so.cache", cache_file)
-            )
-            stub_ldconfig = (
-                f'ldconfig() {{ printf "1\\n" >> "{marker_file}"; '
-                f'printf "cache" > "{cache_file}"; }}\n'
-            )
+            stub_cmd = [
+                "/bin/sh",
+                "-c",
+                f'printf "1\\n" >> "{marker_file}"; printf "cache" > "{cache_file}"',
+            ]
 
             def _run_ld_guard() -> int:
                 if os.path.exists(marker_file):
                     os.unlink(marker_file)
-                proc = subprocess.run(
-                    ["sh", "-eu", "-c", stub_ldconfig + rewritten],
-                    check=False,
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
+                boot_setup.ensure_wsl_ldconfig(
+                    wsl_lib=wsl_lib,
+                    conf_file=conf_file,
+                    cache_file=cache_file,
+                    ldconfig_cmd=stub_cmd,
                 )
-                self.assertEqual(proc.returncode, 0, proc.stderr)
                 if not os.path.exists(marker_file):
                     return 0
                 with open(marker_file, encoding="utf-8") as mf:
@@ -652,32 +715,37 @@ class TestContainerScriptsHardening(unittest.TestCase):
             os.utime(cache_file, (1_700_000_300, 1_700_000_300))
             self.assertEqual(_run_ld_guard(), 1)
 
-        # 3. nvidia-smi runs asynchronously in a detached capability-dropped helper with atomic replace
-        probe_py_end = gpu_block.index("\nPY\n")
-        probe_py = gpu_block[:probe_py_end]
-        async_block = gpu_block[probe_py_end:]
+        # 4. detect_gpu_and_write_json writes software fallback atomically without calling nvidia-smi
+        self.assertNotIn("nvidia-smi", boot_text)
+        with tempfile.TemporaryDirectory() as tmp:
+            payload = boot_setup.detect_gpu_and_write_json(
+                "auto",
+                gpu_dir=tmp,
+                dxg_path=os.path.join(tmp, "no-dxg"),
+                wsl_lib_dir=os.path.join(tmp, "no-wsl-lib"),
+            )
+            self.assertEqual(payload["backend"], "software")
+            self.assertFalse(payload["active"])
+            self.assertIsNone(payload["adapter"])
+            with open(os.path.join(tmp, "gpu.json"), encoding="utf-8") as gf:
+                self.assertEqual(json.load(gf), payload)
 
-        self.assertNotIn("nvidia-smi", probe_py)
-        self.assertIn("adapter = None", probe_py)
-        self.assertIn("os.replace(tmp_path, gpu_json)", probe_py)
-
+        # 5. nvidia-smi runs asynchronously in a detached capability-dropped helper with atomic replace
         self.assertIn(
             "setpriv --reuid=1000 --regid=1000 --init-groups --inh-caps=-all --bounding-set=-all --",
-            async_block,
+            text,
         )
-        self.assertIn(
-            "env -u HI0_LAUNCHER_TOKEN -u _HI0_STDIN_LAUNCHER_TOKEN", async_block
-        )
-        self.assertIn('"--query-gpu=name"', async_block)
-        self.assertIn('"--format=csv,noheader"', async_block)
-        self.assertIn("timeout=2.0", async_block)
-        self.assertIn("os.replace(tmp_path, gpu_json)", async_block)
-        self.assertIn("</dev/null >/dev/null 2>&1 &", async_block)
+        self.assertIn("env -u HI0_LAUNCHER_TOKEN -u _HI0_STDIN_LAUNCHER_TOKEN", text)
+        self.assertIn('"--query-gpu=name"', text)
+        self.assertIn('"--format=csv,noheader"', text)
+        self.assertIn("timeout=2.0", text)
+        self.assertIn("os.replace(tmp_path, gpu_json)", text)
+        self.assertIn("</dev/null >/dev/null 2>&1 &", text)
 
         # Live behavioral test of the async nvidia-smi helper Python body
         helper_match = re.search(
             r"python3 -c '\n(.*?)\n' /usr/lib/wsl/lib/nvidia-smi",
-            async_block,
+            text,
             re.DOTALL,
         )
         self.assertIsNotNone(helper_match)
