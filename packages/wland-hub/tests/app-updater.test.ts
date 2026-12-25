@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer as createHttpServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -334,6 +336,8 @@ test('Hub HTTP endpoints expose update-status, update-download, and update-apply
       downloadUrl: 'https://dl.hi0.app/Hi0-0.1.3.dmg',
       sha256: sha256Hex(dmgBytes),
       sizeBytes: dmgBytes.byteLength,
+      signatureVerified: true,
+      source: 'manifest',
       publishedAt: null,
       notes: '',
       checkedAt: Date.now(),
@@ -391,6 +395,185 @@ test('Hub HTTP endpoints expose update-status, update-download, and update-apply
     }
   } finally {
     await hub.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('POST /api/system/update-download fails closed with HTTP 400 when an update public key is configured and manifest is unverified or forged, while staying compatible when unconfigured', async () => {
+  const prevEnvKey = process.env.HI0_UPDATE_PUBLIC_KEY;
+  const root = mkdtempSync(join(tmpdir(), 'hi0-hub-updater-failclosed-'));
+  const targetApp = createFakeAppBundle(root, 'Hi0.app');
+  let startDownloadCalls = 0;
+
+  const manifestServer = createHttpServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        version: '0.5.0',
+        releaseName: 'Hi0 v0.5.0',
+        releaseUrl: 'https://github.com/Rowtion/hi0-computer/releases/tag/v0.5.0',
+        platforms: {
+          'darwin-arm64': {
+            url: 'https://dl.hi0.app/Hi0-0.5.0.dmg',
+            sha256: 'b'.repeat(64),
+            sizeBytes: 60000000,
+          },
+        },
+        signatureAlg: 'ed25519',
+        signature: 'forged-invalid-sig',
+      }),
+    );
+  });
+
+  try {
+    await new Promise<void>((resolve) => manifestServer.listen(0, '127.0.0.1', resolve));
+    const manifestPort = (manifestServer.address() as AddressInfo).port;
+    const manifestUrl = `http://127.0.0.1:${manifestPort}/latest.json`;
+
+    const updater = new MacAppUpdater({
+      cacheDir: join(root, 'cache'),
+      targetAppPath: targetApp,
+      shellPid: 42424,
+      platform: 'darwin',
+    });
+    updater.startDownload = (opts) => {
+      startDownloadCalls += 1;
+      return {
+        phase: 'downloading',
+        targetVersion: opts.version,
+        downloadUrl: opts.downloadUrl,
+        downloadedBytes: 0,
+        totalBytes: opts.sizeBytes ?? 0,
+        percent: 0,
+        speedBps: 0,
+        etaSec: null,
+        stagedAppPath: null,
+        error: null,
+        canSelfUpdate: true,
+        unsupportedReason: null,
+      };
+    };
+
+    // Case 0: While no public key is configured in env or DEFAULT_UPDATE_PUBLIC_KEYS, remain compatible
+    delete process.env.HI0_UPDATE_PUBLIC_KEY;
+    const hubUnconfigured = await createHubServer({
+      port: 0,
+      appUpdater: updater,
+      checkForUpdate: async () => ({
+        ok: true,
+        currentVersion: '0.4.0',
+        latestVersion: '0.5.0',
+        updateAvailable: true,
+        prerelease: false,
+        releaseName: 'Hi0 v0.5.0',
+        releaseUrl: 'https://github.com/Rowtion/hi0-computer/releases/tag/v0.5.0',
+        downloadUrl: 'https://dl.hi0.app/Hi0-0.5.0.dmg',
+        sha256: 'b'.repeat(64),
+        sizeBytes: 60000000,
+        signatureVerified: false,
+        source: 'manifest',
+        publishedAt: null,
+        notes: '',
+        checkedAt: Date.now(),
+      }),
+    });
+    try {
+      const res = await fetch(`http://127.0.0.1:${hubUnconfigured.port}/api/system/update-download`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Hi0-Session-Token': hubUnconfigured.sessionToken,
+        },
+        body: JSON.stringify({}),
+      });
+      assert.equal(res.status, 200);
+      assert.equal(startDownloadCalls, 1);
+    } finally {
+      await hubUnconfigured.close();
+    }
+
+    // Configure an Ed25519 public key so fail-closed enforcement is active
+    startDownloadCalls = 0;
+    process.env.HI0_UPDATE_PUBLIC_KEY = 'MCowBQYDK2VwAyEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=';
+
+    // Case 1: checkForUpdate stub omits signatureVerified (or returns false)
+    const hubStub = await createHubServer({
+      port: 0,
+      appUpdater: updater,
+      checkForUpdate: async () => ({
+        ok: true,
+        currentVersion: '0.4.0',
+        latestVersion: '0.5.0',
+        updateAvailable: true,
+        prerelease: false,
+        releaseName: 'Hi0 v0.5.0',
+        releaseUrl: 'https://github.com/Rowtion/hi0-computer/releases/tag/v0.5.0',
+        downloadUrl: 'https://dl.hi0.app/Hi0-0.5.0.dmg',
+        sha256: 'b'.repeat(64),
+        sizeBytes: 60000000,
+        signatureVerified: false,
+        source: 'manifest',
+        publishedAt: null,
+        notes: '',
+        checkedAt: Date.now(),
+      }),
+    });
+    try {
+      const res = await fetch(`http://127.0.0.1:${hubStub.port}/api/system/update-download`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Hi0-Session-Token': hubStub.sessionToken,
+        },
+        body: JSON.stringify({}),
+      });
+      assert.equal(res.status, 400);
+      const body = (await res.json()) as { ok: boolean; error?: string };
+      assert.equal(body.ok, false);
+      assert.match(body.error ?? '', /signature verification failed/i);
+      assert.equal(startDownloadCalls, 0);
+    } finally {
+      await hubStub.close();
+    }
+
+    // Case 2: real checkForHi0Update against loopback server serving forged signature
+    clearUpdateCheckCache();
+    const hubLive = await createHubServer({
+      port: 0,
+      appUpdater: updater,
+      checkForUpdate: (opts) =>
+        checkForHi0Update({
+          ...opts,
+          currentVersion: '0.4.0',
+          manifestUrl,
+          platform: 'darwin',
+          arch: 'arm64',
+        }),
+    });
+    try {
+      const res = await fetch(`http://127.0.0.1:${hubLive.port}/api/system/update-download`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Hi0-Session-Token': hubLive.sessionToken,
+        },
+        body: JSON.stringify({}),
+      });
+      assert.equal(res.status, 400);
+      const body = (await res.json()) as { ok: boolean; error?: string };
+      assert.equal(body.ok, false);
+      assert.match(body.error ?? '', /signature/i);
+      assert.equal(startDownloadCalls, 0);
+    } finally {
+      await hubLive.close();
+    }
+  } finally {
+    await new Promise<void>((resolve) => manifestServer.close(() => resolve()));
+    if (prevEnvKey !== undefined) {
+      process.env.HI0_UPDATE_PUBLIC_KEY = prevEnvKey;
+    } else {
+      delete process.env.HI0_UPDATE_PUBLIC_KEY;
+    }
     rmSync(root, { recursive: true, force: true });
   }
 });
