@@ -2745,6 +2745,13 @@ export class ManagedSessionStore {
     return this.hydrateMessageRow(row);
   }
 
+  appendMessages(
+    inputs: ReadonlyArray<Parameters<ManagedSessionStore['appendMessage']>[0]>,
+  ): ManagedMessage[] {
+    if (inputs.length === 0) return [];
+    return this.runInSavepoint(() => inputs.map((input) => this.appendMessage(input)));
+  }
+
   updateMessage(
     messageId: string,
     patch: {
