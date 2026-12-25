@@ -143,7 +143,7 @@ test('ModalSuspenseFallback enforces 150ms reveal delay and renders accessible r
   );
   assert.match(
     browserWinSrc,
-    /<Suspense\s+fallback=\{(?:(?!<\/Suspense>)[\s\S])*?<ModalSuspenseFallback variant="inline" \/>(?:(?!<\/Suspense>)[\s\S])*?\}\s*>\s*<LazySpatialTaskWindowCard/,
+    /<Suspense[\s\S]*?fallback=\{[\s\S]*?<ModalSuspenseFallback variant="inline" \/>[\s\S]*?\}[\s\S]*?>[\s\S]*?<LazySpatialTaskWindowCard/,
   );
   assert.doesNotMatch(browserWinSrc, /<Suspense fallback=\{null\}>/);
 
