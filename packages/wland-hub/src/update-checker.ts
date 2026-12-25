@@ -1,4 +1,5 @@
 import { createRequire } from 'node:module';
+import { proxyFetch } from './proxy-fetch.js';
 import { verifyReleaseManifestSignature } from './update-signature.js';
 
 const require = createRequire(import.meta.url);
@@ -208,6 +209,7 @@ export function selectReleaseDownloadAsset(
   assets: readonly GithubReleaseAsset[] | undefined,
   platform: NodeJS.Platform = process.platform,
   arch: string = process.arch,
+  linuxPackageFormat?: 'appimage' | 'tarball',
 ): GithubReleaseAsset | undefined {
   if (!Array.isArray(assets) || assets.length === 0) return undefined;
   const valid = assets.filter(
@@ -232,7 +234,37 @@ export function selectReleaseDownloadAsset(
       valid.find((a) => /\.dmg$/i.test(a.name))
     );
   }
-  return valid.find((a) => /\.(appimage|deb|tar\.gz)$/i.test(a.name));
+  const isArm64 = arch === 'arm64';
+  const archRe = isArm64 ? /(arm64|aarch64)/i : /(x64|amd64|x86_64)/i;
+  if (linuxPackageFormat === 'appimage') {
+    return (
+      valid.find((a) => archRe.test(a.name) && /\.appimage$/i.test(a.name)) ??
+      valid.find((a) => /\.appimage$/i.test(a.name) && !(!isArm64 && /(arm64|aarch64)/i.test(a.name)))
+    );
+  }
+  if (linuxPackageFormat === 'tarball') {
+    return (
+      valid.find((a) => archRe.test(a.name) && /\.(tar\.gz|tgz|tar)$/i.test(a.name)) ??
+      valid.find((a) => /\.(tar\.gz|tgz|tar)$/i.test(a.name) && !(!isArm64 && /(arm64|aarch64)/i.test(a.name)))
+    );
+  }
+  return (
+    valid.find((a) => archRe.test(a.name) && /\.appimage$/i.test(a.name)) ??
+    valid.find((a) => archRe.test(a.name) && /\.(tar\.gz|tgz|tar)$/i.test(a.name)) ??
+    valid.find((a) => /\.appimage$/i.test(a.name)) ??
+    valid.find((a) => /\.(tar\.gz|tgz|tar)$/i.test(a.name))
+  );
+}
+
+function isUrlMatchingLinuxFormat(urlStr: string, format: 'appimage' | 'tarball'): boolean {
+  let pathname = urlStr.toLowerCase();
+  try {
+    pathname = new URL(urlStr).pathname.toLowerCase();
+  } catch {
+    // Use raw string fallback
+  }
+  if (format === 'appimage') return pathname.endsWith('.appimage');
+  return pathname.endsWith('.tar.gz') || pathname.endsWith('.tgz') || pathname.endsWith('.tar');
 }
 
 function parseManifestUpdateResult(
@@ -241,6 +273,7 @@ function parseManifestUpdateResult(
   now: number,
   platform: NodeJS.Platform,
   arch: string,
+  linuxPackageFormat?: 'appimage' | 'tarball',
 ): UpdateCheckResult | null {
   if (!manifest || typeof manifest.version !== 'string' || !parseSemver(manifest.version)) {
     return null;
@@ -252,13 +285,25 @@ function parseManifestUpdateResult(
       ? manifest.releaseUrl.trim()
       : DEFAULT_RELEASES_PAGE_URL;
   const platformKey = `${platform}-${arch}`;
+  const formatSpecificArtifact =
+    platform === 'linux' && linuxPackageFormat
+      ? (manifest.platforms?.[`${platformKey}-${linuxPackageFormat}`] ??
+        (linuxPackageFormat === 'tarball'
+          ? manifest.platforms?.[`${platformKey}-tar`]
+          : undefined))
+      : undefined;
   const artifact =
+    formatSpecificArtifact ??
     manifest.platforms?.[platformKey] ??
     (platform === 'darwin' ? manifest.platforms?.['darwin-arm64'] : undefined);
   const downloadUrl =
     typeof artifact?.url === 'string' && artifact.url.startsWith('https://')
       ? artifact.url.trim()
       : releaseUrl;
+  const isMismatchedLinuxFormat =
+    platform === 'linux' &&
+    Boolean(linuxPackageFormat) &&
+    (downloadUrl === releaseUrl || !isUrlMatchingLinuxFormat(downloadUrl, linuxPackageFormat!));
   const sha256 =
     typeof artifact?.sha256 === 'string' && /^[a-f0-9]{64}$/i.test(artifact.sha256.trim())
       ? artifact.sha256.trim().toLowerCase()
@@ -278,7 +323,7 @@ function parseManifestUpdateResult(
     currentVersion,
     latestVersion,
     updateAvailable,
-    ...(isUnsignedWindows ? { canSelfUpdate: false } : {}),
+    ...(isUnsignedWindows || isMismatchedLinuxFormat ? { canSelfUpdate: false } : {}),
     prerelease: Boolean(manifest.prerelease),
     releaseName:
       typeof manifest.releaseName === 'string' && manifest.releaseName.trim()
@@ -302,6 +347,8 @@ export async function checkForHi0Update(options: {
   fetchImpl?: typeof fetch;
   platform?: NodeJS.Platform;
   arch?: string;
+  /** Target Linux installation format (`appimage` or `tarball`) when resolving in-app update assets. */
+  linuxPackageFormat?: 'appimage' | 'tarball';
   /**
    * Optional Ed25519 public key or list of pinned keys (base64 raw/SPKI or PEM).
    * Falls back to `HI0_UPDATE_PUBLIC_KEY` env override when set, otherwise `DEFAULT_UPDATE_PUBLIC_KEYS`.
@@ -346,6 +393,7 @@ export async function checkForHi0Update(options: {
     !options.manifestUrl &&
     !options.apiUrl &&
     !options.fetchImpl &&
+    !options.linuxPackageFormat &&
     options.publicKey === undefined &&
     !options.requireSignature &&
     !forAutoApply &&
@@ -358,8 +406,25 @@ export async function checkForHi0Update(options: {
     return cachedResult;
   }
 
-  const fetchFn = options.fetchImpl ?? fetch;
-  const manifestUrl = options.manifestUrl ?? (options.apiUrl ? null : DEFAULT_UPDATE_MANIFEST_URL);
+  const fetchFn = options.fetchImpl ?? proxyFetch;
+  const configuredMirrorManifestUrl = (() => {
+    const rawMirror = process.env.HI0_UPDATE_MIRROR_URL?.trim();
+    if (!rawMirror) return null;
+    try {
+      const parsed = new URL(rawMirror);
+      if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return null;
+      const basePath = parsed.pathname.replace(/\/+$/, '');
+      parsed.pathname = `${basePath}/releases/latest.json`;
+      parsed.search = '';
+      parsed.hash = '';
+      return parsed.toString();
+    } catch {
+      return null;
+    }
+  })();
+  const manifestUrl =
+    options.manifestUrl ??
+    (options.apiUrl ? null : (configuredMirrorManifestUrl ?? DEFAULT_UPDATE_MANIFEST_URL));
   const apiUrl = options.apiUrl ?? DEFAULT_RELEASES_API_URL;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 6000);
@@ -463,6 +528,7 @@ export async function checkForHi0Update(options: {
               now,
               platform,
               arch,
+              options.linuxPackageFormat,
             );
             if (parsed) {
               parsed.signatureVerified = signatureVerified;
@@ -471,6 +537,7 @@ export async function checkForHi0Update(options: {
                 !options.manifestUrl &&
                 !options.apiUrl &&
                 !options.fetchImpl &&
+                !options.linuxPackageFormat &&
                 options.publicKey === undefined &&
                 !forAutoApply
               ) {
@@ -588,8 +655,15 @@ export async function checkForHi0Update(options: {
       typeof latest.html_url === 'string' && latest.html_url.trim()
         ? latest.html_url.trim()
         : DEFAULT_RELEASES_PAGE_URL;
-    const matchedAsset = selectReleaseDownloadAsset(latest.assets, platform, arch);
+    const matchedAsset = selectReleaseDownloadAsset(
+      latest.assets,
+      platform,
+      arch,
+      options.linuxPackageFormat,
+    );
     const downloadUrl = matchedAsset?.browser_download_url ?? releaseUrl;
+    const isMismatchedLinuxAsset =
+      platform === 'linux' && Boolean(options.linuxPackageFormat) && !matchedAsset;
     const notesRaw = typeof latest.body === 'string' ? latest.body.trim() : '';
     const notes = notesRaw ? (notesRaw.length > 600 ? `${notesRaw.slice(0, 597)}...` : notesRaw) : null;
 
@@ -602,7 +676,7 @@ export async function checkForHi0Update(options: {
       currentVersion,
       latestVersion,
       updateAvailable,
-      ...(isUnsignedWindows ? { canSelfUpdate: false } : {}),
+      ...(isUnsignedWindows || isMismatchedLinuxAsset ? { canSelfUpdate: false } : {}),
       prerelease: Boolean(latest.prerelease),
       releaseName: typeof latest.name === 'string' && latest.name.trim() ? latest.name.trim() : `v${latestVersion}`,
       releaseUrl,

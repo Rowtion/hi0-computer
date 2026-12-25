@@ -29,6 +29,7 @@ import {
   type ManagedProviderPreset,
   type ManagedProviderPublicConfig,
   type ManagedRelayProtocol,
+  type ManagedSessionBudget,
   type ManagedSessionDetail,
   type ManagedSessionEvent,
   type ManagedSessionStatus,
@@ -37,6 +38,7 @@ import {
   type ManagedStreamingTurnState,
   type ManagedToolTrace,
   type ManagedTurnHeartbeat,
+  type ManagedTurnUsage,
 } from './types';
 
 export interface ConnectedManagedProviderCard {
@@ -664,9 +666,20 @@ export function applyManagedEventToSnapshot(
     case 'turn.completed': {
       const curStream = streamingBySession[sid];
       const finalText = ev.message?.text ?? curStream?.text ?? '';
-      const assistantMsg: ManagedMessage | null =
-        ev.message ??
-        (finalText || (curStream && curStream.tools.length > 0)
+      const turnUsage = ev.usage ?? ev.message?.usage;
+      const turnCostUsd =
+        ev.estimatedCostUsd !== undefined
+          ? ev.estimatedCostUsd
+          : ev.message?.estimatedCostUsd;
+      const assistantMsg: ManagedMessage | null = ev.message
+        ? {
+            ...ev.message,
+            ...(turnUsage && !ev.message.usage ? { usage: turnUsage } : {}),
+            ...(turnCostUsd !== undefined && ev.message.estimatedCostUsd === undefined
+              ? { estimatedCostUsd: turnCostUsd }
+              : {}),
+          }
+        : finalText || (curStream && curStream.tools.length > 0) || turnUsage
           ? {
               id: `asst_${nextSeq || ts}`,
               sessionId: sid,
@@ -674,10 +687,12 @@ export function applyManagedEventToSnapshot(
               text: finalText,
               thought: curStream?.thought || undefined,
               toolTraces: curStream && curStream.tools.length > 0 ? curStream.tools : undefined,
+              ...(turnUsage ? { usage: turnUsage } : {}),
+              ...(turnCostUsd !== undefined ? { estimatedCostUsd: turnCostUsd } : {}),
               createdAt: ts,
               stopReason: ev.stopReason,
             }
-          : null);
+          : null;
       if (assistantMsg) {
         appendMessageToDetail(assistantMsg);
       }
@@ -686,10 +701,45 @@ export function applyManagedEventToSnapshot(
       streamingBySession = nextStreaming;
       clearSessionHeartbeat();
 
+      const mergedUsage: ManagedTurnUsage | undefined = turnUsage
+        ? {
+            inputTokens: (baseSummary.usage?.inputTokens ?? 0) + (turnUsage.inputTokens ?? 0),
+            outputTokens: (baseSummary.usage?.outputTokens ?? 0) + (turnUsage.outputTokens ?? 0),
+            ...((baseSummary.usage?.cacheReadTokens ?? 0) + (turnUsage.cacheReadTokens ?? 0) > 0
+              ? {
+                  cacheReadTokens:
+                    (baseSummary.usage?.cacheReadTokens ?? 0) + (turnUsage.cacheReadTokens ?? 0),
+                }
+              : {}),
+            ...((baseSummary.usage?.cacheWriteTokens ?? 0) + (turnUsage.cacheWriteTokens ?? 0) > 0
+              ? {
+                  cacheWriteTokens:
+                    (baseSummary.usage?.cacheWriteTokens ?? 0) + (turnUsage.cacheWriteTokens ?? 0),
+                }
+              : {}),
+            ...((baseSummary.usage?.reasoningTokens ?? 0) + (turnUsage.reasoningTokens ?? 0) > 0
+              ? {
+                  reasoningTokens:
+                    (baseSummary.usage?.reasoningTokens ?? 0) + (turnUsage.reasoningTokens ?? 0),
+                }
+              : {}),
+          }
+        : undefined;
+      const mergedCostUsd =
+        typeof turnCostUsd === 'number' && Number.isFinite(turnCostUsd)
+          ? Math.round(((baseSummary.estimatedCostUsd ?? 0) + turnCostUsd) * 1_000_000) / 1_000_000
+          : undefined;
+      const stepsDelta = assistantMsg?.toolTraces
+        ? assistantMsg.toolTraces.filter((t) => t.toolName !== 'ask_user_questions').length
+        : 0;
+
       patchSummary({
         status: ev.status ?? 'idle',
         pendingQuestion: null,
         ...(finalText ? { lastMessagePreview: finalText.slice(0, 180) } : {}),
+        ...(mergedUsage ? { usage: mergedUsage } : {}),
+        ...(mergedCostUsd !== undefined ? { estimatedCostUsd: mergedCostUsd } : {}),
+        ...(stepsDelta > 0 ? { stepCount: (baseSummary.stepCount ?? 0) + stepsDelta } : {}),
       });
       stageSessionId = stageSessionId ?? sid;
       break;
@@ -699,16 +749,79 @@ export function applyManagedEventToSnapshot(
       const errMsg = ev.error || 'Turn failed';
       const isCancelled = Boolean(ev.cancelled) || /cancel|abort/i.test(errMsg);
       const nextStatus: ManagedSessionStatus = isCancelled ? 'cancelled' : 'error';
+      const curStream = streamingBySession[sid];
+
+      const partialUsage = ev.usage;
+      const partialCostUsd = ev.estimatedCostUsd;
+      const partialAssistantMsg: ManagedMessage | null =
+        curStream && (curStream.text || curStream.thought || curStream.tools.length > 0 || partialUsage)
+          ? {
+              id: `asst_${nextSeq || ts}`,
+              sessionId: sid,
+              role: 'assistant',
+              text: curStream.text,
+              thought: curStream.thought || undefined,
+              toolTraces: curStream.tools.length > 0 ? curStream.tools : undefined,
+              ...(partialUsage ? { usage: partialUsage } : {}),
+              ...(partialCostUsd !== undefined ? { estimatedCostUsd: partialCostUsd } : {}),
+              createdAt: ts,
+              stopReason: isCancelled ? 'cancelled' : 'error',
+            }
+          : null;
+      if (partialAssistantMsg) {
+        appendMessageToDetail(partialAssistantMsg);
+      }
 
       const nextStreaming = { ...streamingBySession };
       delete nextStreaming[sid];
       streamingBySession = nextStreaming;
       clearSessionHeartbeat();
+      const mergedUsage: ManagedTurnUsage | undefined = partialUsage
+        ? {
+            inputTokens: (baseSummary.usage?.inputTokens ?? 0) + (partialUsage.inputTokens ?? 0),
+            outputTokens: (baseSummary.usage?.outputTokens ?? 0) + (partialUsage.outputTokens ?? 0),
+            ...((baseSummary.usage?.cacheReadTokens ?? 0) + (partialUsage.cacheReadTokens ?? 0) > 0
+              ? {
+                  cacheReadTokens:
+                    (baseSummary.usage?.cacheReadTokens ?? 0) + (partialUsage.cacheReadTokens ?? 0),
+                }
+              : {}),
+            ...((baseSummary.usage?.cacheWriteTokens ?? 0) + (partialUsage.cacheWriteTokens ?? 0) > 0
+              ? {
+                  cacheWriteTokens:
+                    (baseSummary.usage?.cacheWriteTokens ?? 0) +
+                    (partialUsage.cacheWriteTokens ?? 0),
+                }
+              : {}),
+            ...((baseSummary.usage?.reasoningTokens ?? 0) + (partialUsage.reasoningTokens ?? 0) > 0
+              ? {
+                  reasoningTokens:
+                    (baseSummary.usage?.reasoningTokens ?? 0) + (partialUsage.reasoningTokens ?? 0),
+                }
+              : {}),
+          }
+        : undefined;
+      const mergedCostUsd =
+        typeof partialCostUsd === 'number' && Number.isFinite(partialCostUsd)
+          ? Math.round(((baseSummary.estimatedCostUsd ?? 0) + partialCostUsd) * 1_000_000) /
+            1_000_000
+          : undefined;
+
+      const stepsDelta = partialAssistantMsg?.toolTraces
+        ? partialAssistantMsg.toolTraces.filter((t) => t.toolName !== 'ask_user_questions').length
+        : 0;
 
       patchSummary({
         status: nextStatus,
         pendingQuestion: null,
-        ...(!isCancelled ? { lastMessagePreview: errMsg.slice(0, 180) } : {}),
+        ...(!isCancelled
+          ? { lastMessagePreview: errMsg.slice(0, 180) }
+          : partialAssistantMsg?.text
+            ? { lastMessagePreview: partialAssistantMsg.text.slice(0, 180) }
+            : {}),
+        ...(mergedUsage ? { usage: mergedUsage } : {}),
+        ...(mergedCostUsd !== undefined ? { estimatedCostUsd: mergedCostUsd } : {}),
+        ...(stepsDelta > 0 ? { stepCount: (baseSummary.stepCount ?? 0) + stepsDelta } : {}),
       });
       if (!isCancelled) {
         lastError = errMsg;
@@ -1574,6 +1687,79 @@ export async function renameManagedSession(
               [id]: {
                 ...existingDetail,
                 ...updated,
+                messages: existingDetail.messages,
+              },
+            }
+          : prev.sessionDetails,
+      };
+    });
+
+    return resolved;
+  } catch {
+    return null;
+  }
+}
+
+async function updateManagedSessionBudget(
+  id: string,
+  budget: ManagedSessionBudget | null,
+  fetchImpl?: typeof fetch,
+): Promise<ManagedSessionSummary | null> {
+  if (!id) return null;
+  try {
+    const res = await hubFetch(
+      `/api/managed/sessions/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ budget }),
+      },
+      fetchImpl,
+    );
+    if (res.status === 401) {
+      requestMcpViewerTokenRefresh();
+      return null;
+    }
+    if (!res.ok) return null;
+    const data = (await res.json().catch(() => ({ ok: true }))) as
+      | { ok?: boolean; session?: ManagedSessionSummary | ManagedSessionDetail }
+      | ManagedSessionSummary;
+    if ('ok' in data && data.ok === false) return null;
+
+    const serverSession =
+      'session' in data && data.session
+        ? data.session
+        : 'id' in data && typeof data.id === 'string'
+          ? (data as ManagedSessionSummary)
+          : null;
+
+    let resolved: ManagedSessionSummary | null = serverSession;
+
+    setSnapshot((prev) => {
+      const existing =
+        prev.sessions.find((s) => s.id === id) ??
+        (prev.activeSession?.id === id ? prev.activeSession : null);
+      const updated: ManagedSessionSummary | null = serverSession
+        ? existing
+          ? { ...existing, ...serverSession, budget: serverSession.budget }
+          : serverSession
+        : existing
+          ? { ...existing, budget: budget ?? undefined }
+          : null;
+      if (!updated) return prev;
+      resolved = updated;
+      const existingDetail = prev.sessionDetails[id];
+      return {
+        ...prev,
+        sessions: upsertSessionSummary(prev.sessions, updated),
+        activeSession: prev.activeSession?.id === id ? updated : prev.activeSession,
+        sessionDetails: existingDetail
+          ? {
+              ...prev.sessionDetails,
+              [id]: {
+                ...existingDetail,
+                ...updated,
+                budget: updated.budget,
                 messages: existingDetail.messages,
               },
             }
@@ -2978,6 +3164,11 @@ export function useManagedAgent(enabled = true) {
     [],
   );
 
+  const updateSessionBudget = useCallback(
+    (id: string, budget: ManagedSessionBudget | null) => updateManagedSessionBudget(id, budget),
+    [],
+  );
+
   const deleteSession = useCallback((id: string) => deleteManagedSession(id), []);
 
   const refreshStatus = useCallback(() => refreshManagedStatus(), []);
@@ -3036,6 +3227,7 @@ export function useManagedAgent(enabled = true) {
     selectSession,
     createNewSession,
     renameSession,
+    updateSessionBudget,
     deleteSession,
     refreshStatus,
     dismissSidecar,

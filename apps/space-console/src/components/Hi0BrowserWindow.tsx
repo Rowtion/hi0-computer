@@ -31,6 +31,7 @@ import { t, useI18n } from '../i18n';
 import { createRafCoalescer } from '../window-layout';
 import { useActionFeedback } from '../lib/action-feedback';
 import { copyTextToClipboard } from '../lib/clipboard';
+import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { appendViewerTokenToUrl } from '../lib/hub-auth';
 import {
   buildWindowActionMenuItems,
@@ -1480,7 +1481,12 @@ export function Hi0BrowserWindow({
     totalCanvasCards,
   ]);
 
-  // Close web context menu on window blur (Radix DropdownMenu handles outside pointerdown, Escape, and Arrow-key navigation)
+  // Close web context menu on Escape via capture-phase escape-stack and on window blur
+  // (Radix DropdownMenu handles outside pointerdown and Arrow-key navigation)
+  useEscapeLayer(Boolean(contextMenu), ESCAPE_LAYER_PRIORITY.BROWSER_CONTEXT_MENU, () => {
+    onDismissContextMenu?.();
+  });
+
   useEffect(() => {
     if (!contextMenu) return;
     if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
@@ -1573,64 +1579,52 @@ export function Hi0BrowserWindow({
     stepStripFocus,
     totalCanvasCards,
   ]);
+  // Escape stops active page loading when no local overlay/editor is open,
+  // or returns from 1:1 Focus view back to the multi-window Spatial Overview Canvas (`Fit All`).
+  useEscapeLayer(
+    focused && !agentControlActive && !showInstallGuide && !isWaylandSpotlight && !editingUrl && !contextMenu,
+    ESCAPE_LAYER_PRIORITY.BROWSER_WINDOW,
+    () => {
+      const activeEl =
+        typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null;
+      if (activeEl?.closest('.hi0-spirit-dock')) {
+        return false;
+      }
+      if (
+        activeEl?.closest('.hi0-spatial-deliverable') &&
+        activeEl.matches('input, textarea, select, [role="combobox"], [role="listbox"]')
+      ) {
+        activeEl.blur();
+        return true;
+      }
+      if (focusedDeliverable) {
+        setFocusedDeliverableId(null);
+        return true;
+      }
+      if (activeTab?.loading && effectiveLayout === 'single') {
+        onHistory(activeTab.id, 'stop');
+        return true;
+      }
+      if (totalCanvasCards >= 2 && effectiveLayout === 'single') {
+        setManualCamera(null);
+        setPreferredLayout('overview');
+        return true;
+      }
+      if (effectiveLayout === 'overview' && !atFitAll) {
+        setManualCamera(null);
+        return true;
+      }
+      return false;
+    },
+  );
+
   // Desktop browser keyboard shortcuts — strictly gated on focused && !agentControlActive && !isWaylandSpotlight
   useEffect(() => {
     if (!focused || agentControlActive || showInstallGuide || isWaylandSpotlight) return;
     const onKey = (ev: KeyboardEvent) => {
       if (document.querySelector('[role="dialog"], .hi0-launcher')) return;
-
-      // Escape stops active page loading when no local overlay/editor is open,
-      // or returns from 1:1 Focus view back to the multi-window Spatial Overview Canvas (`Fit All`).
-      if (
-        ev.key === 'Escape' &&
-        !editingUrl &&
-        !contextMenu &&
-        !(
-          document.activeElement instanceof HTMLElement &&
-          document.activeElement.closest('.hi0-spirit-dock')
-        )
-      ) {
-        if (
-          document.activeElement instanceof HTMLElement &&
-          document.activeElement.closest('.hi0-spatial-deliverable') &&
-          document.activeElement.matches(
-            'input, textarea, select, [role="combobox"], [role="listbox"]',
-          )
-        ) {
-          ev.preventDefault();
-          ev.stopPropagation();
-          document.activeElement.blur();
-          return;
-        }
-        if (focusedDeliverable) {
-          ev.preventDefault();
-          ev.stopPropagation();
-          ev.stopImmediatePropagation();
-          setFocusedDeliverableId(null);
-          return;
-        }
-        if (activeTab?.loading && effectiveLayout === 'single') {
-          ev.preventDefault();
-          ev.stopPropagation();
-          onHistory(activeTab.id, 'stop');
-          return;
-        }
-        if (totalCanvasCards >= 2 && effectiveLayout === 'single') {
-          ev.preventDefault();
-          ev.stopPropagation();
-          ev.stopImmediatePropagation();
-          setManualCamera(null);
-          setPreferredLayout('overview');
-          return;
-        }
-        if (effectiveLayout === 'overview' && !atFitAll) {
-          ev.preventDefault();
-          ev.stopPropagation();
-          ev.stopImmediatePropagation();
-          setManualCamera(null);
-          return;
-        }
-      }
 
       // Ctrl+Tab / Ctrl+Shift+Tab cycles tabs
       if (ev.ctrlKey && !ev.metaKey && !ev.altKey && ev.key === 'Tab' && tabs.length > 1) {
@@ -1689,8 +1683,6 @@ export function Hi0BrowserWindow({
     focused,
     agentControlActive,
     showInstallGuide,
-    editingUrl,
-    contextMenu,
     activeTab,
     tabs,
     onNewTab,
@@ -1699,12 +1691,8 @@ export function Hi0BrowserWindow({
     onSelectTab,
     onHistory,
     onDismissNavigationError,
-    effectiveLayout,
     isFullscreenOverview,
-    atFitAll,
-    focusedDeliverable,
     isWaylandSpotlight,
-    totalCanvasCards,
     setPreferredLayout,
     onFocus,
   ]);

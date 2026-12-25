@@ -5,6 +5,7 @@ import {
   classifyRunningInputIntent,
   composeManagedAgentInstructions,
   createSqliteDurability,
+  estimateUsageCostUsd,
   EXTERNAL_CATALOG_CACHE_TTL_MS,
   forgetUserProfileFact,
   formatUserMemoryContextBlock,
@@ -18,13 +19,18 @@ import {
   ManagedFxDriver,
   ManagedOAuthSessionManager,
   ManagedSessionStore,
+  ManagedStepScreenshotStore,
   mintCustomProfileId,
   normalizeRelayProtocol,
+  normalizeTurnUsage,
   openManagedSqliteDb,
   readUserProfileEntries,
   rememberUserProfileFact,
   SqliteDurableWorld,
   syncExternalModelCatalog,
+  type FxAgentHostTool,
+  type FxToolContext,
+  type FxToolResult,
   type ForgetUserProfileResult,
   type ManagedHistoryRecallItem,
   type ManagedInputImage,
@@ -41,6 +47,7 @@ import type {
   ManagedMessage,
   ManagedProviderId,
   ManagedSessionStatus,
+  ManagedToolScreenshot,
   ManagedToolTrace,
 } from '@hi0/protocol';
 import {
@@ -75,6 +82,8 @@ export interface DurableManagedAgentBackendOptions {
 
 interface InflightTurnAccumulator {
   assistantMsgId: string;
+  provider?: ManagedProviderId;
+  model?: string;
   text: string;
   thought: string;
   toolTraces: ManagedToolTrace[];
@@ -166,6 +175,21 @@ export function createDurableManagedAgentBackend(
   const inflightTurns = new Map<string, InflightTurnAccumulator>();
   const activeTurnIds = new Set<string>();
   const existingSessionIds = new Set<string>();
+  const screenshotStore = store.screenshotsDir
+    ? new ManagedStepScreenshotStore({ rootDir: store.screenshotsDir })
+    : null;
+  const pendingScreenshotsByCallId = new Map<
+    string,
+    { sessionId: string; screenshots: ManagedToolScreenshot[] }
+  >();
+
+  const clearPendingScreenshotsForSession = (sessionId: string): void => {
+    for (const [key, entry] of pendingScreenshotsByCallId.entries()) {
+      if (entry.sessionId === sessionId) {
+        pendingScreenshotsByCallId.delete(key);
+      }
+    }
+  };
 
   const sessionExists = (sessionId: string): boolean => {
     if (existingSessionIds.has(sessionId)) {
@@ -211,6 +235,8 @@ export function createDurableManagedAgentBackend(
         const assistantMsgId = `asst_${payload.turnId}`;
         inflightTurns.set(payload.turnId, {
           assistantMsgId,
+          provider: payload.provider,
+          model: payload.model,
           text: '',
           thought: '',
           toolTraces: [],
@@ -316,6 +342,13 @@ export function createDurableManagedAgentBackend(
         if (payload.outputPreview !== undefined) {
           trace.outputPreview = payload.outputPreview;
         }
+        const savedShots = pendingScreenshotsByCallId.get(payload.callId);
+        if (savedShots && savedShots.sessionId === sessionId) {
+          pendingScreenshotsByCallId.delete(payload.callId);
+          if (savedShots.screenshots.length > 0) {
+            trace.screenshots = savedShots.screenshots;
+          }
+        }
         if (!existing && acc) {
           acc.toolTraces.push(trace);
           acc.toolByCallId.set(payload.callId, trace);
@@ -382,8 +415,16 @@ export function createDurableManagedAgentBackend(
           acc && acc.toolTraces.length > 0 ? acc.toolTraces.map((t) => ({ ...t })) : undefined;
         const isCancelled = payload.stopReason === 'cancelled';
 
+        const currentSession = store.getSession(sessionId);
+        const turnProvider = acc?.provider ?? currentSession?.provider ?? 'anthropic';
+        const turnModel = acc?.model ?? currentSession?.model ?? '';
+        const turnUsage = normalizeTurnUsage(payload.usage);
+        const estimatedCostUsd = turnUsage
+          ? estimateUsageCostUsd(turnProvider, turnModel, turnUsage)
+          : null;
+
         const assistantMsg =
-          finalText || finalThought || toolTraces
+          finalText || finalThought || toolTraces || turnUsage
             ? store.appendMessage({
                 id: acc?.assistantMsgId ?? `asst_${payload.turnId}`,
                 sessionId,
@@ -391,9 +432,22 @@ export function createDurableManagedAgentBackend(
                 text: finalText,
                 ...(finalThought ? { thought: finalThought } : {}),
                 ...(toolTraces ? { toolTraces } : {}),
+                ...(turnUsage ? { usage: turnUsage } : {}),
+                ...(estimatedCostUsd !== null ? { estimatedCostUsd } : {}),
                 stopReason: payload.stopReason,
               })
             : undefined;
+
+        const stepsDelta = toolTraces
+          ? toolTraces.filter((t) => t.toolName !== 'ask_user_questions').length
+          : 0;
+        if (turnUsage || stepsDelta > 0 || estimatedCostUsd !== null) {
+          store.recordSessionUsage(sessionId, {
+            usage: turnUsage,
+            estimatedCostUsd,
+            stepsDelta,
+          });
+        }
 
         const nextStatus: ManagedSessionStatus = isCancelled ? 'cancelled' : 'idle';
         store.updateSession(sessionId, {
@@ -410,6 +464,8 @@ export function createDurableManagedAgentBackend(
             error: 'Turn cancelled by user.',
             code: 'CANCELLED',
             cancelled: true,
+            ...(turnUsage ? { usage: turnUsage } : {}),
+            ...(estimatedCostUsd !== null ? { estimatedCostUsd } : {}),
           });
         } else {
           store.appendEvent({
@@ -418,6 +474,8 @@ export function createDurableManagedAgentBackend(
             turnId: payload.turnId,
             stopReason: payload.stopReason,
             ...(assistantMsg ? { message: assistantMsg } : {}),
+            ...(turnUsage ? { usage: turnUsage } : {}),
+            ...(estimatedCostUsd !== null ? { estimatedCostUsd } : {}),
             status: 'idle',
           });
         }
@@ -430,9 +488,27 @@ export function createDurableManagedAgentBackend(
       }
 
       case 'turn.failed': {
+        const acc = payload.turnId ? inflightTurns.get(payload.turnId) : undefined;
         if (payload.turnId) {
           activeTurnIds.delete(payload.turnId);
           inflightTurns.delete(payload.turnId);
+        }
+        const currentSession = store.getSession(sessionId);
+        const turnProvider = acc?.provider ?? currentSession?.provider ?? 'anthropic';
+        const turnModel = acc?.model ?? currentSession?.model ?? '';
+        const turnUsage = normalizeTurnUsage(payload.usage);
+        const estimatedCostUsd = turnUsage
+          ? estimateUsageCostUsd(turnProvider, turnModel, turnUsage)
+          : null;
+        const stepsDelta = acc
+          ? acc.toolTraces.filter((t) => t.toolName !== 'ask_user_questions').length
+          : 0;
+        if (turnUsage || stepsDelta > 0 || estimatedCostUsd !== null) {
+          store.recordSessionUsage(sessionId, {
+            usage: turnUsage,
+            estimatedCostUsd,
+            stepsDelta,
+          });
         }
         store.updateSession(sessionId, {
           status: 'error',
@@ -446,6 +522,8 @@ export function createDurableManagedAgentBackend(
           ...(payload.turnId ? { turnId: payload.turnId } : {}),
           error: payload.error,
           ...(payload.code ? { code: payload.code } : {}),
+          ...(turnUsage ? { usage: turnUsage } : {}),
+          ...(estimatedCostUsd !== null ? { estimatedCostUsd } : {}),
         });
         factoryCtx.onTurnFinished({
           sessionId,
@@ -627,10 +705,48 @@ export function createDurableManagedAgentBackend(
     });
   };
 
+  const wrappedDriverTools: FxAgentHostTool[] = factoryCtx.tools.map((tool) => ({
+    ...tool,
+    execute: async (toolInput: unknown, toolCtx: FxToolContext) => {
+      const out = await tool.execute(toolInput, toolCtx);
+      if (
+        screenshotStore &&
+        out &&
+        typeof out === 'object' &&
+        Array.isArray((out as FxToolResult).images) &&
+        (out as FxToolResult).images!.length > 0
+      ) {
+        const ctxSessionId =
+          toolCtx?.context &&
+          typeof toolCtx.context === 'object' &&
+          !Array.isArray(toolCtx.context) &&
+          typeof (toolCtx.context as Record<string, unknown>).hi0SessionId === 'string'
+            ? ((toolCtx.context as Record<string, unknown>).hi0SessionId as string)
+            : toolCtx?.sessionId;
+        const callId = toolCtx?.executionId;
+        if (ctxSessionId && callId) {
+          const saved = screenshotStore.saveStepScreenshots(
+            ctxSessionId,
+            callId,
+            (out as FxToolResult).images!,
+            Date.now(),
+          );
+          if (saved.length > 0) {
+            pendingScreenshotsByCallId.set(callId, {
+              sessionId: ctxSessionId,
+              screenshots: saved,
+            });
+          }
+        }
+      }
+      return out;
+    },
+  }));
+
   fxDriver = new ManagedFxDriver({
     durability,
     agentName: 'hi0-managed',
-    tools: factoryCtx.tools,
+    tools: wrappedDriverTools,
     effortPolicy,
     fetchImpl: options.fetchImpl,
     ...(options.heartbeatIntervalMs !== undefined
@@ -638,6 +754,19 @@ export function createDurableManagedAgentBackend(
       : {}),
     getLiveToolActivity: (sessionId, activeToolName, activityOptions) =>
       factoryCtx.getLiveToolActivity?.(sessionId, activeToolName, activityOptions) ?? null,
+    getSessionBudgetState: (sessionId) => {
+      const sess = store.getSession(sessionId);
+      if (!sess) return null;
+      return {
+        maxSteps: sess.budget?.maxSteps ?? null,
+        maxSpendUsd: sess.budget?.maxSpendUsd ?? null,
+        currentSteps: sess.stepCount ?? 0,
+        currentSpendUsd: sess.estimatedCostUsd ?? null,
+      };
+    },
+    onSessionBudgetUpdated: (sessionId, budget) => {
+      store.updateSessionBudget(sessionId, budget, true);
+    },
     resolveProviderConfig: resolveSessionProviderConfig,
     onOAuthCredentialsRefreshed: persistRefreshedOAuth,
     instructions: ({ sessionId }) => {
@@ -913,6 +1042,7 @@ export function createDurableManagedAgentBackend(
         ...(input?.agentId ? { agentId: input.agentId } : {}),
         ...(provider ? { provider } : {}),
         ...(input?.model ? { model: input.model } : {}),
+        ...(input?.budget ? { budget: input.budget } : {}),
       });
       existingSessionIds.add(created.id);
       return store.getSessionDetail(created.id)!;
@@ -926,17 +1056,27 @@ export function createDurableManagedAgentBackend(
       return store.renameSession(sessionId, title);
     },
 
+    updateSessionBudget(sessionId, budget) {
+      return store.updateSessionBudget(sessionId, budget, true);
+    },
+
     async deleteSession(sessionId) {
       if (!store.getSession(sessionId)) {
         existingSessionIds.delete(sessionId);
+        clearPendingScreenshotsForSession(sessionId);
         return false;
       }
       existingSessionIds.delete(sessionId);
       pinnedUserContextBySession.delete(sessionId);
+      clearPendingScreenshotsForSession(sessionId);
       await fxDriver.cancelSession(sessionId);
       const deleted = store.deleteSession(sessionId);
       existingSessionIds.delete(sessionId);
       return deleted;
+    },
+
+    readStepScreenshot(sessionId, filename) {
+      return screenshotStore?.readStepScreenshot(sessionId, filename) ?? null;
     },
 
     async askSession(sessionId, question, askOptions): Promise<ManagedAskResponse> {

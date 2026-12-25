@@ -19,6 +19,7 @@ import {
   downloadParallelRanges,
   downloadSingleStream,
 } from './download-manager.js';
+import { proxyFetch } from './proxy-fetch.js';
 import {
   getDefaultGuestArch,
   getHostPlatform,
@@ -606,9 +607,13 @@ export class RuntimeBootstrapManager {
       options.directTarballSha256?.trim() ||
       process.env.HI0_RUNTIME_TARBALL_SHA256?.trim() ||
       undefined;
-    this.fetchFn = options.fetchFn ?? fetch;
+    this.fetchFn = options.fetchFn ?? proxyFetch;
     const configuredAllowedOrigins = new Set<string>();
-    for (const candidate of [this.directTarballUrl, this.defaultManifestUrl]) {
+    for (const candidate of [
+      this.directTarballUrl,
+      this.defaultManifestUrl,
+      process.env.HI0_UPDATE_MIRROR_URL?.trim(),
+    ]) {
       if (!candidate) continue;
       try {
         const parsed = new URL(candidate);

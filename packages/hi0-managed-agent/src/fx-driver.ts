@@ -30,6 +30,7 @@ import {
   resolveLibfxGoogleModelId,
 } from './google-interactions-fetch.js';
 import { buildLibfxAgentOptionsAndSignature } from './libfx-provider-builder.js';
+import { estimateUsageCostUsd } from './pricing.js';
 import type { ResilientFetchOptions } from './resilient-fetch.js';
 import { composeManagedAgentInstructions } from './prompts.js';
 import {
@@ -48,10 +49,18 @@ import type {
   ManagedQuestionOption,
   ManagedQuestionRequest,
   ManagedResolvedProviderConfig,
+  ManagedSessionBudget,
   ManagedSessionEventPayload,
   ManagedTurnHeartbeatPhase,
   ManagedTurnUsage,
 } from './types.js';
+
+export interface ManagedSessionBudgetSnapshot {
+  maxSteps?: number | null;
+  maxSpendUsd?: number | null;
+  currentSteps?: number;
+  currentSpendUsd?: number | null;
+}
 
 export const ASK_USER_QUESTIONS_TOOL_NAME = 'ask_user_questions';
 export const DEFAULT_TURN_HEARTBEAT_INTERVAL_MS = 2_500;
@@ -144,6 +153,8 @@ interface LiveTurnMutableState {
     { callId: string; toolName: string; inputPreview?: string; startedAt: number }
   >;
   completedTools: ManagedCompletedToolTelemetry[];
+  executedToolSteps: number;
+  inTurnSpendUsd: number;
 }
 
 interface ActiveSessionRun {
@@ -234,6 +245,15 @@ export interface ManagedFxDriverOptions {
     | null
     | undefined
     | Promise<ManagedLiveToolActivitySnapshot | null | undefined>;
+  /** Optional lookup for per-session budget caps and cumulative step/spend totals. */
+  getSessionBudgetState?: (
+    sessionId: string,
+  ) => ManagedSessionBudgetSnapshot | null | undefined;
+  /** Optional callback invoked when the user approves raising or removing a budget cap mid-run. */
+  onSessionBudgetUpdated?: (
+    sessionId: string,
+    budget: ManagedSessionBudget,
+  ) => void | Promise<void>;
   /** Optional factory override for unit testing. */
   createAgent?: (options: FxNodeAgentOptions) => FxAgent;
 }
@@ -358,6 +378,39 @@ function isWrappedAnswerPayload(
   return false;
 }
 
+/**
+ * Converts `libfx` `FxUsage` (where `inputTokens` is total prompt tokens including cached tokens,
+ * and `outputTokens` is total completion tokens including reasoning tokens) into Hi0's disjoint
+ * 5-bucket `ManagedTurnUsage` (`inputTokens` = uncached input, `outputTokens` = non-reasoning output).
+ */
+function normalizeFxUsageToManagedUsage(
+  raw?: ManagedTurnUsage | null,
+): ManagedTurnUsage | undefined {
+  if (!raw) return undefined;
+  const cacheRead = Math.max(0, Math.floor(raw.cacheReadTokens ?? 0));
+  const cacheWrite = Math.max(0, Math.floor(raw.cacheWriteTokens ?? 0));
+  const reasoning = Math.max(0, Math.floor(raw.reasoningTokens ?? 0));
+  const rawInput =
+    typeof raw.inputTokens === 'number' && Number.isFinite(raw.inputTokens)
+      ? Math.max(0, Math.floor(raw.inputTokens))
+      : undefined;
+  const rawOutput =
+    typeof raw.outputTokens === 'number' && Number.isFinite(raw.outputTokens)
+      ? Math.max(0, Math.floor(raw.outputTokens))
+      : undefined;
+  const uncachedInput =
+    rawInput !== undefined ? Math.max(0, rawInput - cacheRead - cacheWrite) : undefined;
+  const nonReasoningOutput =
+    rawOutput !== undefined ? Math.max(0, rawOutput - reasoning) : undefined;
+  const out: ManagedTurnUsage = {};
+  if (uncachedInput !== undefined) out.inputTokens = uncachedInput;
+  if (nonReasoningOutput !== undefined) out.outputTokens = nonReasoningOutput;
+  if (cacheRead > 0 || raw.cacheReadTokens !== undefined) out.cacheReadTokens = cacheRead;
+  if (cacheWrite > 0 || raw.cacheWriteTokens !== undefined) out.cacheWriteTokens = cacheWrite;
+  if (reasoning > 0 || raw.reasoningTokens !== undefined) out.reasoningTokens = reasoning;
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 export class ManagedFxDriver {
   private readonly durability: Durability;
   private readonly baseAgentName: string;
@@ -377,6 +430,7 @@ export class ManagedFxDriver {
   private readonly followupQueues = new Map<string, QueuedFollowupEntry[]>();
   private readonly pendingQuestions = new Map<string, PendingQuestionState>();
   private readonly activeTurnIds = new Map<string, string>();
+  private readonly budgetGateLocks = new Map<string, Promise<void>>();
   private readonly googleToolImages = new GoogleToolImageRegistry();
   private readonly googleWireModelStorage = new AsyncLocalStorage<string>();
   private readonly activeGoogleWireModels = new Map<
@@ -730,6 +784,260 @@ export class ManagedFxDriver {
     return { ok: true };
   }
 
+  private roundUsdOption(value: number): number {
+    return Math.round(value * 100) / 100;
+  }
+
+  private async withSessionBudgetLock<T>(
+    sessionId: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const prev = this.budgetGateLocks.get(sessionId) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = prev.then(() => next, () => next);
+    this.budgetGateLocks.set(sessionId, tail);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.budgetGateLocks.get(sessionId) === tail) {
+        this.budgetGateLocks.delete(sessionId);
+      }
+    }
+  }
+
+  private async checkAndEnforceBudgetCap(
+    sessionId: string,
+    signal: AbortSignal,
+  ): Promise<{ allowed: boolean; reason?: string }> {
+    const activeRun = this.activeRuns.get(sessionId);
+    if (signal.aborted || activeRun?.cancelled) {
+      return { allowed: false, reason: 'Session stopped because budget cap was reached.' };
+    }
+    const budgetState = this.options.getSessionBudgetState?.(sessionId);
+    if (!budgetState) {
+      return { allowed: true };
+    }
+
+    const inTurnSteps = activeRun?.liveState.executedToolSteps ?? 0;
+    const inTurnSpendUsd = activeRun?.liveState.inTurnSpendUsd ?? 0;
+    const effectiveSteps = Math.max(0, budgetState.currentSteps ?? 0) + inTurnSteps;
+    const maxSteps =
+      typeof budgetState.maxSteps === 'number' &&
+      Number.isFinite(budgetState.maxSteps) &&
+      budgetState.maxSteps > 0
+        ? Math.floor(budgetState.maxSteps)
+        : null;
+    const maxSpendUsd =
+      typeof budgetState.maxSpendUsd === 'number' &&
+      Number.isFinite(budgetState.maxSpendUsd) &&
+      budgetState.maxSpendUsd > 0
+        ? budgetState.maxSpendUsd
+        : null;
+    const baseSpendUsd =
+      typeof budgetState.currentSpendUsd === 'number' &&
+      Number.isFinite(budgetState.currentSpendUsd) &&
+      budgetState.currentSpendUsd >= 0
+        ? budgetState.currentSpendUsd
+        : null;
+    const currentSpendUsd =
+      baseSpendUsd !== null
+        ? baseSpendUsd + inTurnSpendUsd
+        : inTurnSpendUsd > 0
+          ? inTurnSpendUsd
+          : null;
+
+    const hitStepCap = maxSteps !== null && effectiveSteps >= maxSteps;
+    const hitSpendCap =
+      !hitStepCap &&
+      maxSpendUsd !== null &&
+      currentSpendUsd !== null &&
+      currentSpendUsd >= maxSpendUsd;
+
+    if (!hitStepCap && !hitSpendCap) {
+      return { allowed: true };
+    }
+
+    const turnId = this.activeTurnIds.get(sessionId) ?? `turn_${randomUUID()}`;
+    this.dismissPendingQuestionsForSession(sessionId, 'superseded');
+
+    let questionItem: ManagedQuestionItem;
+    let nextSmallSpend = 0;
+    let nextLargeSpend = 0;
+
+    if (hitStepCap && maxSteps !== null) {
+      const plus5 = effectiveSteps + 5;
+      const plus20 = effectiveSteps + 20;
+      questionItem = {
+        id: 'budget_cap_action',
+        header: 'Step cap reached',
+        question: `This session has reached its step cap (${effectiveSteps}/${maxSteps} steps). Raise the limit to continue, or stop now to keep all completed work.`,
+        options: [
+          {
+            id: 'raise_5',
+            label: `Allow +5 steps (cap: ${plus5})`,
+            description: `Raise the step cap to ${plus5} and continue this run`,
+          },
+          {
+            id: 'raise_20',
+            label: `Allow +20 steps (cap: ${plus20})`,
+            description: `Raise the step cap to ${plus20} and continue this run`,
+          },
+          {
+            id: 'remove_cap',
+            label: 'Remove step cap',
+            description: 'Continue without a step limit for this session',
+          },
+          {
+            id: 'stop',
+            label: 'Stop session',
+            description: 'Stop cleanly now and keep all completed messages and usage totals',
+          },
+        ],
+      };
+    } else {
+      const capUsd = maxSpendUsd ?? 1;
+      const spentUsd = currentSpendUsd ?? capUsd;
+      const base = Math.max(spentUsd, capUsd);
+      nextSmallSpend = this.roundUsdOption(base + Math.max(0.5, capUsd * 0.5));
+      nextLargeSpend = this.roundUsdOption(base + Math.max(2, capUsd * 2));
+      questionItem = {
+        id: 'budget_cap_action',
+        header: 'Spend cap reached',
+        question: `This session has reached its estimated spend cap (Est. $${spentUsd.toFixed(4)} / $${capUsd.toFixed(2)}). Raise the limit to continue, or stop now to keep all completed work.`,
+        options: [
+          {
+            id: 'raise_small',
+            label: `Raise cap to $${nextSmallSpend.toFixed(2)}`,
+            description: `Increase the estimated spend cap to $${nextSmallSpend.toFixed(2)} and continue`,
+          },
+          {
+            id: 'raise_large',
+            label: `Raise cap to $${nextLargeSpend.toFixed(2)}`,
+            description: `Increase the estimated spend cap to $${nextLargeSpend.toFixed(2)} and continue`,
+          },
+          {
+            id: 'remove_cap',
+            label: 'Remove spend cap',
+            description: 'Continue without a spend limit for this session',
+          },
+          {
+            id: 'stop',
+            label: 'Stop session',
+            description: 'Stop cleanly now and keep all completed messages and usage totals',
+          },
+        ],
+      };
+    }
+
+    const request: ManagedQuestionRequest = {
+      requestId: `qreq_budget_${randomUUID()}`,
+      sessionId,
+      questions: [questionItem],
+      createdAt: Date.now(),
+    };
+
+    const outcome = await new Promise<{
+      action: 'answered' | 'declined';
+      answers: Record<string, ManagedQuestionAnswerValue>;
+      aborted?: boolean;
+    }>((resolve) => {
+      let settled = false;
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        this.pendingQuestions.delete(request.requestId);
+        resolve({ action: 'declined', answers: {}, aborted: true });
+      };
+
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+
+      this.pendingQuestions.set(request.requestId, {
+        request,
+        sessionId,
+        turnId,
+        resolve: (payload) => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener('abort', onAbort);
+          this.pendingQuestions.delete(request.requestId);
+          resolve(payload);
+        },
+      });
+
+      void (async () => {
+        await this.emit(sessionId, {
+          type: 'session.updated',
+          status: 'waiting_question',
+        });
+        await this.emit(sessionId, {
+          type: 'question.asked',
+          turnId,
+          request,
+        });
+      })();
+    });
+
+    const rawAnswer = outcome.answers?.budget_cap_action;
+    const selected = Array.isArray(rawAnswer) ? rawAnswer[0] : rawAnswer;
+
+    if (outcome.aborted || outcome.action === 'declined' || !selected || selected === 'stop') {
+      if (activeRun) {
+        activeRun.cancelled = true;
+        if (!activeRun.abortController.signal.aborted) {
+          activeRun.abortController.abort();
+        }
+      }
+      return {
+        allowed: false,
+        reason: hitStepCap
+          ? 'Session stopped because the step cap was reached.'
+          : 'Session stopped because the estimated spend cap was reached.',
+      };
+    }
+
+    const nextBudget: ManagedSessionBudget = {
+      maxSteps,
+      maxSpendUsd,
+    };
+
+    if (hitStepCap) {
+      if (selected === 'raise_5') {
+        nextBudget.maxSteps = effectiveSteps + 5;
+      } else if (selected === 'raise_20') {
+        nextBudget.maxSteps = effectiveSteps + 20;
+      } else if (selected === 'remove_cap') {
+        nextBudget.maxSteps = null;
+      } else {
+        const parsed = Number.parseInt(selected, 10);
+        nextBudget.maxSteps = Number.isFinite(parsed) && parsed > effectiveSteps ? parsed : effectiveSteps + 5;
+      }
+    } else {
+      if (selected === 'raise_small') {
+        nextBudget.maxSpendUsd = nextSmallSpend;
+      } else if (selected === 'raise_large') {
+        nextBudget.maxSpendUsd = nextLargeSpend;
+      } else if (selected === 'remove_cap') {
+        nextBudget.maxSpendUsd = null;
+      } else {
+        const parsed = Number.parseFloat(selected.replace(/[^0-9.]/g, ''));
+        nextBudget.maxSpendUsd =
+          Number.isFinite(parsed) && parsed > (currentSpendUsd ?? 0) ? parsed : nextSmallSpend;
+      }
+    }
+
+    await this.options.onSessionBudgetUpdated?.(sessionId, nextBudget);
+    return { allowed: true };
+  }
+
   private async resolveTools(): Promise<FxAgentHostTool[]> {
     const supplied =
       typeof this.options.tools === 'function'
@@ -742,6 +1050,35 @@ export class ManagedFxDriver {
     return list.map((tool) => ({
       ...tool,
       execute: async (input: unknown, ctx: FxToolContext) => {
+        if (tool.name !== ASK_USER_QUESTIONS_TOOL_NAME) {
+          const hi0SessionId =
+            ctx?.context &&
+            typeof ctx.context === 'object' &&
+            !Array.isArray(ctx.context) &&
+            typeof (ctx.context as Record<string, unknown>).hi0SessionId === 'string'
+              ? ((ctx.context as Record<string, unknown>).hi0SessionId as string)
+              : ctx?.sessionId;
+          if (hi0SessionId) {
+            const gate = await this.withSessionBudgetLock(hi0SessionId, async () => {
+              const check = await this.checkAndEnforceBudgetCap(hi0SessionId, ctx.signal);
+              if (!check.allowed) {
+                return check;
+              }
+              const activeRun = this.activeRuns.get(hi0SessionId);
+              if (activeRun) {
+                activeRun.liveState.executedToolSteps += 1;
+              }
+              return check;
+            });
+            if (!gate.allowed) {
+              return {
+                ok: false,
+                cancelled: true,
+                error: gate.reason ?? 'Session stopped because budget cap was reached.',
+              };
+            }
+          }
+        }
         const res = await tool.execute(input, ctx);
         if (
           ctx?.executionId &&
@@ -1057,6 +1394,8 @@ export class ManagedFxDriver {
         accumulatedThought: '',
         activeTools: new Map(),
         completedTools: [],
+        executedToolSteps: 0,
+        inTurnSpendUsd: 0,
       },
     };
     this.activeRuns.set(params.sessionId, runRecord);
@@ -1343,7 +1682,35 @@ export class ManagedFxDriver {
       runRecord.liveState.hadTextSinceBoundary = false;
       runRecord.liveState.activeTools.clear();
       runRecord.liveState.completedTools = [];
+      runRecord.liveState.executedToolSteps = 0;
+      runRecord.liveState.inTurnSpendUsd = 0;
       runRecord.liveState.lastStreamActivityAt = Date.now();
+
+      const preTurnGate = await this.checkAndEnforceBudgetCap(
+        sessionId,
+        runRecord.abortController.signal,
+      );
+      if (!preTurnGate.allowed) {
+        await this.emit(sessionId, {
+          type: 'turn.completed',
+          turnId,
+          messageId: currentMessageId,
+          text: accumulatedText,
+          stopReason: 'cancelled',
+        });
+        await this.emit(sessionId, {
+          type: 'session.updated',
+          status: 'cancelled',
+        });
+        return {
+          sessionId,
+          turnId,
+          messageId: currentMessageId,
+          text: accumulatedText,
+          thought: accumulatedThought,
+          stopReason: 'cancelled',
+        };
+      }
 
       let attemptActive = true;
       let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
@@ -1529,6 +1896,17 @@ export class ManagedFxDriver {
                 ...(outputPreview ? { outputPreview } : {}),
                 durationMs,
               });
+            } else {
+              const maybeUsage = (ev as { usage?: ManagedTurnUsage }).usage;
+              if (maybeUsage) {
+                const stepUsage = normalizeFxUsageToManagedUsage(maybeUsage);
+                const stepUsd = stepUsage
+                  ? estimateUsageCostUsd(config.providerId, activeModel, stepUsage)
+                  : null;
+                if (typeof stepUsd === 'number' && Number.isFinite(stepUsd) && stepUsd > 0) {
+                  runRecord.liveState.inTurnSpendUsd += stepUsd;
+                }
+              }
             }
           }
 
@@ -1600,6 +1978,8 @@ export class ManagedFxDriver {
           });
         }
 
+        const normalizedTurnUsage = normalizeFxUsageToManagedUsage(result.usage);
+
         if (result.stopReason === 'error') {
           const errMessage = result.error?.message || 'Agent turn failed.';
           const errCode = result.error?.code !== undefined ? String(result.error.code) : undefined;
@@ -1609,6 +1989,7 @@ export class ManagedFxDriver {
             messageId: currentMessageId,
             error: errMessage,
             ...(errCode ? { code: errCode } : {}),
+            ...(normalizedTurnUsage ? { usage: normalizedTurnUsage } : {}),
           });
           await this.emit(sessionId, {
             type: 'session.updated',
@@ -1621,7 +2002,7 @@ export class ManagedFxDriver {
             text: accumulatedText,
             thought: accumulatedThought,
             stopReason: 'error',
-            usage: result.usage,
+            usage: normalizedTurnUsage,
             error: errMessage,
             ...(errCode ? { errorCode: errCode } : {}),
           };
@@ -1640,7 +2021,7 @@ export class ManagedFxDriver {
           text: accumulatedText,
           ...(accumulatedThought ? { thought: accumulatedThought } : {}),
           stopReason: finalStopReason,
-          ...(result.usage ? { usage: result.usage } : {}),
+          ...(normalizedTurnUsage ? { usage: normalizedTurnUsage } : {}),
         });
         await this.emit(sessionId, {
           type: 'session.updated',
@@ -1654,7 +2035,7 @@ export class ManagedFxDriver {
           text: accumulatedText,
           thought: accumulatedThought,
           stopReason: finalStopReason,
-          usage: result.usage,
+          usage: normalizedTurnUsage,
         };
       } catch (err) {
         const errCode =
