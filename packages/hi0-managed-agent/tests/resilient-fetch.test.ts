@@ -352,4 +352,172 @@ describe('resilient-fetch wrapper + stream idle watchdog', () => {
     assert.equal(parseRetryAfterMs('30', 1_000, 10_000), 10_000);
     assert.equal(parseRetryAfterMs('invalid-date', 1_000, 10_000), null);
   });
+
+  it('enforces stream idle watchdog on stalled HTTP 400 error bodies and cancels the upstream reader', async () => {
+    const diagnostics: ResilientFetchDiagnosticEvent[] = [];
+    let attempts = 0;
+    let upstreamCancelled = false;
+
+    const resilient = createResilientFetch(
+      async () => {
+        attempts += 1;
+        const stalledErrorBody = new ReadableStream<Uint8Array>({
+          start() {
+            // Headers sent with HTTP 400, then upstream stalls forever before sending body.
+          },
+          cancel() {
+            upstreamCancelled = true;
+          },
+        });
+        return new Response(stalledErrorBody, {
+          status: 400,
+          headers: { 'content-type': 'application/json' },
+        });
+      },
+      {
+        maxRetries: 3,
+        streamIdleTimeoutMs: 40,
+        onDiagnostic: (ev) => diagnostics.push(ev),
+      },
+    );
+
+    const res = await resilient('https://api.example.com/v1/messages?key=secret', {
+      method: 'POST',
+      body: '{}',
+    });
+    assert.equal(res.status, 400);
+
+    await withKeepAlive(() =>
+      assert.rejects(
+        () => res.text(),
+        (err: unknown) => {
+          assert.ok(err instanceof LlmFetchTimeoutError);
+          assert.equal(err.kind, 'stream_idle');
+          assert.equal(err.code, 'LLM_FETCH_STREAM_IDLE_TIMEOUT');
+          assert.equal(err.timeoutMs, 40);
+          return true;
+        },
+      ),
+    );
+
+    assert.equal(attempts, 1);
+    assert.equal(upstreamCancelled, true);
+    assert.equal(
+      diagnostics.some(
+        (d) =>
+          d.type === 'stream_idle_timeout' &&
+          d.url === 'https://api.example.com/v1/messages',
+      ),
+      true,
+    );
+  });
+
+  it('enforces stream idle watchdog on stalled exhausted HTTP 503 error bodies and cancels the upstream reader', async () => {
+    const diagnostics: ResilientFetchDiagnosticEvent[] = [];
+    let attempts = 0;
+    let finalUpstreamCancelled = false;
+
+    const resilient = createResilientFetch(
+      async () => {
+        attempts += 1;
+        const isFinalAttempt = attempts === 3;
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            if (!isFinalAttempt) {
+              controller.enqueue(new TextEncoder().encode('overloaded'));
+              controller.close();
+            }
+            // Final attempt stalls indefinitely after sending HTTP 503 headers.
+          },
+          cancel() {
+            if (isFinalAttempt) {
+              finalUpstreamCancelled = true;
+            }
+          },
+        });
+        return new Response(body, {
+          status: 503,
+          headers: { 'content-type': 'text/plain' },
+        });
+      },
+      {
+        maxRetries: 2,
+        streamIdleTimeoutMs: 40,
+        sleep: async () => {},
+        onDiagnostic: (ev) => diagnostics.push(ev),
+      },
+    );
+
+    const res = await resilient('https://api.example.com/v1/messages', {
+      method: 'POST',
+      body: '{}',
+    });
+    assert.equal(res.status, 503);
+    assert.equal(attempts, 3);
+
+    await withKeepAlive(() =>
+      assert.rejects(
+        () => res.text(),
+        (err: unknown) => {
+          assert.ok(err instanceof LlmFetchTimeoutError);
+          assert.equal(err.kind, 'stream_idle');
+          assert.equal(err.code, 'LLM_FETCH_STREAM_IDLE_TIMEOUT');
+          return true;
+        },
+      ),
+    );
+
+    assert.equal(finalUpstreamCancelled, true);
+    assert.equal(
+      diagnostics.some((d) => d.type === 'stream_idle_timeout'),
+      true,
+    );
+  });
+
+  it('forwards caller AbortSignal while reading a non-200 error response body and cancels upstream', async () => {
+    const controller = new AbortController();
+    let upstreamCancelled = false;
+    let upstreamAborted = false;
+
+    const resilient = createResilientFetch(
+      async (_input: string | URL | Request, init?: RequestInit) => {
+        init?.signal?.addEventListener(
+          'abort',
+          () => {
+            upstreamAborted = true;
+          },
+          { once: true },
+        );
+        const body = new ReadableStream<Uint8Array>({
+          start(streamController) {
+            streamController.enqueue(new TextEncoder().encode('{"error":'));
+            // Stall waiting for remainder of error body.
+          },
+          cancel() {
+            upstreamCancelled = true;
+          },
+        });
+        return new Response(body, {
+          status: 422,
+          headers: { 'content-type': 'application/json' },
+        });
+      },
+      {
+        streamIdleTimeoutMs: 5_000,
+      },
+    );
+
+    const res = await resilient('https://api.example.com/v1/messages', {
+      method: 'POST',
+      body: '{}',
+      signal: controller.signal,
+    });
+    assert.equal(res.status, 422);
+
+    setTimeout(() => controller.abort(new Error('caller_cancelled_error_body')), 20);
+
+    await assert.rejects(() => res.text(), /caller_cancelled_error_body/);
+    assert.equal(upstreamCancelled, true);
+    assert.equal(upstreamAborted, true);
+  });
 });
