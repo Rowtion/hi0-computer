@@ -76,9 +76,18 @@ export function isNoProxyMatch(
   return false;
 }
 
+function firstNonEmptyEnv(...values: Array<string | undefined>): string {
+  for (const value of values) {
+    if (value && value.trim()) {
+      return value.trim();
+    }
+  }
+  return '';
+}
+
 /**
  * Resolves the effective proxy URL for `targetUrl` from `HTTP_PROXY`, `HTTPS_PROXY`,
- * and `NO_PROXY` (supporting both uppercase and lowercase variants).
+ * `ALL_PROXY`, and `NO_PROXY` (supporting both uppercase and lowercase variants).
  * Returns `null` when no proxy is configured or when the target host is excluded by `NO_PROXY`.
  */
 export function resolveProxyUrlForTarget(
@@ -101,11 +110,10 @@ export function resolveProxyUrlForTarget(
     return null;
   }
 
-  const rawProxy =
+  const trimmedProxy =
     parsed.protocol === 'https:'
-      ? (env.HTTPS_PROXY ?? env.https_proxy ?? '')
-      : (env.HTTP_PROXY ?? env.http_proxy ?? '');
-  const trimmedProxy = rawProxy.trim();
+      ? firstNonEmptyEnv(env.HTTPS_PROXY, env.https_proxy, env.ALL_PROXY, env.all_proxy)
+      : firstNonEmptyEnv(env.HTTP_PROXY, env.http_proxy, env.ALL_PROXY, env.all_proxy);
   if (!trimmedProxy) return null;
 
   let proxyParsed: URL;
@@ -169,6 +177,8 @@ function incomingMessageToResponse(
   res: http.IncomingMessage,
   method: string,
   responseUrl: string,
+  signal?: AbortSignal | null,
+  onAbortCleanup?: (err: Error) => void,
 ): Response {
   const status = res.statusCode ?? 200;
   const headers = incomingHeadersToWebHeaders(res.headers);
@@ -184,6 +194,28 @@ function incomingMessageToResponse(
     });
   } else {
     const body = Readable.toWeb(res) as unknown as ReadableStream<Uint8Array>;
+    if (signal) {
+      const detachAbort = () => {
+        signal.removeEventListener('abort', onStreamAbort);
+        res.off('end', detachAbort);
+        res.off('close', detachAbort);
+        res.off('error', detachAbort);
+      };
+      const onStreamAbort = () => {
+        detachAbort();
+        const err = createAbortError(signal);
+        res.destroy(err);
+        onAbortCleanup?.(err);
+      };
+      if (signal.aborted) {
+        onStreamAbort();
+      } else if (!res.destroyed && !res.readableEnded) {
+        signal.addEventListener('abort', onStreamAbort, { once: true });
+        res.once('end', detachAbort);
+        res.once('close', detachAbort);
+        res.once('error', detachAbort);
+      }
+    }
     webRes = new Response(body, {
       status,
       statusText: res.statusMessage ?? '',
@@ -264,6 +296,7 @@ async function sendSingleProxiedRequest(params: {
       }
 
       const transport = proxyUrl.protocol === 'https:' ? https : http;
+      let settled = false;
       const req = transport.request(
         {
           agent: false,
@@ -275,12 +308,23 @@ async function sendSingleProxiedRequest(params: {
           ...(proxyUrl.protocol === 'https:' ? tlsOptions : undefined),
         },
         (res) => {
+          if (settled) {
+            res.destroy();
+            return;
+          }
+          settled = true;
           cleanup();
-          resolvePromise(incomingMessageToResponse(res, method, targetUrl.toString()));
+          resolvePromise(
+            incomingMessageToResponse(res, method, targetUrl.toString(), signal, (err) => {
+              req.destroy(err);
+            }),
+          );
         },
       );
 
       const onAbort = () => {
+        if (settled) return;
+        settled = true;
         const err = createAbortError(signal);
         req.destroy(err);
         cleanup();
@@ -292,6 +336,8 @@ async function sendSingleProxiedRequest(params: {
       signal?.addEventListener('abort', onAbort, { once: true });
 
       req.on('error', (err) => {
+        if (settled) return;
+        settled = true;
         cleanup();
         rejectPromise(
           new Error(
@@ -310,6 +356,12 @@ async function sendSingleProxiedRequest(params: {
   // HTTPS target: establish HTTP CONNECT tunnel through proxy, then TLS handshake
   const targetPort = targetUrl.port ? Number(targetUrl.port) : 443;
   const connectAuthority = `${targetUrl.hostname}:${targetPort}`;
+  const tunnelState: { error: Error | null } = { error: null };
+  const onTunnelSocketError = (err: Error) => {
+    if (!tunnelState.error) {
+      tunnelState.error = err;
+    }
+  };
 
   const tunneledSocket = await new Promise<import('node:net').Socket>((resolveSocket, rejectSocket) => {
     const connectHeaders: Record<string, string> = {
@@ -320,6 +372,7 @@ async function sendSingleProxiedRequest(params: {
     }
 
     const transport = proxyUrl.protocol === 'https:' ? https : http;
+    let connectSettled = false;
     const connectReq = transport.request({
       agent: false,
       host: cleanProxyHost,
@@ -331,6 +384,8 @@ async function sendSingleProxiedRequest(params: {
     });
 
     const onAbort = () => {
+      if (connectSettled) return;
+      connectSettled = true;
       const err = createAbortError(signal);
       connectReq.destroy(err);
       cleanup();
@@ -341,9 +396,16 @@ async function sendSingleProxiedRequest(params: {
     };
     signal?.addEventListener('abort', onAbort, { once: true });
 
-    connectReq.on('connect', (connectRes, socket) => {
+    connectReq.on('connect', (connectRes, socket, head) => {
+      if (connectSettled) {
+        socket.on('error', () => {});
+        socket.destroy();
+        return;
+      }
+      connectSettled = true;
       cleanup();
       if (connectRes.statusCode !== 200) {
+        socket.on('error', () => {});
         socket.destroy();
         const hint =
           connectRes.statusCode === 407
@@ -356,10 +418,16 @@ async function sendSingleProxiedRequest(params: {
         );
         return;
       }
+      socket.on('error', onTunnelSocketError);
+      if (head && head.length > 0) {
+        socket.unshift(head);
+      }
       resolveSocket(socket);
     });
 
     connectReq.on('error', (err) => {
+      if (connectSettled) return;
+      connectSettled = true;
       cleanup();
       rejectSocket(
         new Error(
@@ -374,6 +442,17 @@ async function sendSingleProxiedRequest(params: {
   if (signal?.aborted) {
     tunneledSocket.destroy();
     throw createAbortError(signal);
+  }
+  if (tunnelState.error) {
+    tunneledSocket.destroy();
+    throw new Error(
+      `Proxy CONNECT tunnel to ${connectAuthority} via ${proxyUrl.hostname}:${proxyPort} failed: ${tunnelState.error.message}. Check HTTPS_PROXY / NO_PROXY settings.`,
+    );
+  }
+  if (tunneledSocket.destroyed) {
+    throw new Error(
+      `Proxy CONNECT tunnel to ${connectAuthority} via ${proxyUrl.hostname}:${proxyPort} closed before TLS handshake. Check HTTPS_PROXY / NO_PROXY settings.`,
+    );
   }
 
   return await new Promise<Response>((resolvePromise, rejectPromise) => {
@@ -395,9 +474,11 @@ async function sendSingleProxiedRequest(params: {
         ...(net.isIP(cleanTargetHost) === 0 ? { servername: cleanTargetHost } : undefined),
         ...tlsOptions,
       });
+      createdTlsSocket.on('error', () => {});
       return createdTlsSocket;
     };
 
+    let settled = false;
     const req = http.request(
       {
         agent: tunnelAgent,
@@ -408,12 +489,25 @@ async function sendSingleProxiedRequest(params: {
         headers: reqHeaders,
       },
       (res) => {
+        if (settled) {
+          res.destroy();
+          return;
+        }
+        settled = true;
         cleanup();
-        resolvePromise(incomingMessageToResponse(res, method, targetUrl.toString()));
+        resolvePromise(
+          incomingMessageToResponse(res, method, targetUrl.toString(), signal, (err) => {
+            req.destroy(err);
+            createdTlsSocket?.destroy(err);
+            tunneledSocket.destroy(err);
+          }),
+        );
       },
     );
 
     const onAbort = () => {
+      if (settled) return;
+      settled = true;
       const err = createAbortError(signal);
       req.destroy(err);
       createdTlsSocket?.destroy(err);
@@ -427,6 +521,8 @@ async function sendSingleProxiedRequest(params: {
     signal?.addEventListener('abort', onAbort, { once: true });
 
     req.on('error', (err) => {
+      if (settled) return;
+      settled = true;
       cleanup();
       createdTlsSocket?.destroy();
       tunneledSocket.destroy();
@@ -449,7 +545,7 @@ interface CreateProxyAwareFetchOptions {
 
 /**
  * Creates a `fetch`-compatible function that honors `HTTP_PROXY`, `HTTPS_PROXY`,
- * and `NO_PROXY` environment variables, falling back to `baseFetch` (default `globalThis.fetch`)
+ * `ALL_PROXY`, and `NO_PROXY` environment variables, falling back to `baseFetch` (default `globalThis.fetch`)
  * for direct requests.
  */
 export function createProxyAwareFetch(
@@ -469,7 +565,14 @@ export function createProxyAwareFetch(
     const signal = init?.signal ?? (typeof Request !== 'undefined' && input instanceof Request ? input.signal : undefined);
 
     const hasAnyProxyEnv = Boolean(
-      (env.HTTPS_PROXY ?? env.https_proxy ?? env.HTTP_PROXY ?? env.http_proxy ?? env.ALL_PROXY ?? env.all_proxy)?.trim(),
+      firstNonEmptyEnv(
+        env.HTTPS_PROXY,
+        env.https_proxy,
+        env.HTTP_PROXY,
+        env.http_proxy,
+        env.ALL_PROXY,
+        env.all_proxy,
+      ),
     );
     if (!hasAnyProxyEnv) {
       return baseFetch(input, init);

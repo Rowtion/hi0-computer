@@ -1198,7 +1198,7 @@ export function createManagedLiveWebSocketController(
               .catch(() => null),
             stagePruneTargetsTimeoutMs + 50,
           )
-        : deps.vm?.cdpTargets
+        : deps.vm?.cdpTargets && !deps.vm.isCdpTargetsKnownUnsupported?.()
           ? await withTimeoutOrNull(
               deps.vm
                 .cdpTargets(undefined, { timeoutMs: stagePruneTargetsTimeoutMs })
@@ -1377,7 +1377,7 @@ export function createManagedLiveWebSocketController(
                   stageHydrationEvalTimeoutMs + 50,
                 ),
             }
-          : deps.vm?.cdpTargets && deps.vm?.cdpCommand
+          : deps.vm?.cdpTargets && deps.vm?.cdpCommand && !deps.vm.isCdpTargetsKnownUnsupported?.()
             ? {
                 targets: () =>
                   withTimeoutOrNull(
@@ -3586,12 +3586,16 @@ export function createManagedLiveWebSocketController(
             }
           }
           recordRollingMicChunk(bytes);
-          transport.sendAudioFrame({
-            pcm16: bytes,
-            sampleRateHz: GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ,
-            channels: 1,
-            timestamp: Date.now(),
-          });
+          try {
+            transport.sendAudioFrame({
+              pcm16: bytes,
+              sampleRateHz: GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ,
+              channels: 1,
+              timestamp: Date.now(),
+            });
+          } catch {
+            // Ignore transient send errors; upstream close handler drives reconnect and cleanup
+          }
         }
         return;
       }
@@ -3835,12 +3839,16 @@ export function createManagedLiveWebSocketController(
         if (rate === GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ) {
           recordRollingMicChunk(parsed.data);
         }
-        transport.sendAudioFrame({
-          pcm16: parsed.data,
-          sampleRateHz: rate,
-          channels: 1,
-          timestamp: Date.now(),
-        });
+        try {
+          transport.sendAudioFrame({
+            pcm16: parsed.data,
+            sampleRateHz: rate,
+            channels: 1,
+            timestamp: Date.now(),
+          });
+        } catch {
+          // Ignore transient send errors; upstream close handler drives reconnect and cleanup
+        }
       } else if (msgType === 'live.capabilities') {
         if (typeof parsed.deltaTranscript === 'boolean') {
           clientSupportsDeltaTranscript = parsed.deltaTranscript;

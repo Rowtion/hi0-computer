@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import * as http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -406,9 +406,11 @@ test('CftInstaller prefers official Google upstream, falls back to SHA-256-verif
   const goodSha = sha256Buf(goodZip);
 
   const requestedUrls: string[] = [];
-  const fakeFetchFallbackSuccess: typeof fetch = async (input) => {
+  const fakeFetchFallbackSuccess: typeof fetch = async (input, init) => {
     const url = String(input);
-    requestedUrls.push(url);
+    if ((init?.method ?? 'GET').toUpperCase() === 'GET') {
+      requestedUrls.push(url);
+    }
     if (url.startsWith(CFT_UPSTREAM_BASE_URL)) {
       // Simulate Google official storage unreachable (e.g., Mainland China without proxy)
       return new Response('unavailable', { status: 503 });
@@ -485,8 +487,9 @@ test('CftInstaller prefers official Google upstream, falls back to SHA-256-verif
       });
       const unpinnedSnap = await unpinnedInstaller.ensureInstalled();
       assert.equal(unpinnedSnap.phase, 'error');
-      assert.equal(unpinnedReqs.length, 1, 'Must never hit unverified public fallback mirror without SHA-256');
-      assert.ok(unpinnedReqs[0]?.startsWith(CFT_UPSTREAM_BASE_URL));
+      const uniqueUnpinnedUrls = Array.from(new Set(unpinnedReqs));
+      assert.equal(uniqueUnpinnedUrls.length, 1, 'Must never hit unverified public fallback mirror without SHA-256');
+      assert.ok(uniqueUnpinnedUrls[0]?.startsWith(CFT_UPSTREAM_BASE_URL));
     } finally {
       rmSync(unpinnedCache, { recursive: true, force: true });
     }
@@ -835,3 +838,168 @@ test(
     }
   },
 );
+
+test('CftInstaller uses parallel range downloads when supported, falls back to single-stream otherwise, skips computeFileSha256 on fresh downloads, and rejects tampered archives', async (t) => {
+  const parallelCache = makeTempDir('hi0-cft-parallel-');
+  const fallbackCache = makeTempDir('hi0-cft-fallback-single-');
+  const tamperCache = makeTempDir('hi0-cft-parallel-tamper-');
+  try {
+    const payload = Buffer.alloc(4096);
+    for (let i = 0; i < payload.length; i += 1) payload[i] = (i * 29 + 1) & 0xff;
+    const expectedSha = sha256Buf(payload);
+
+    const readStreamPaths: string[] = [];
+    const realCreateReadStream = fs.createReadStream.bind(fs);
+    t.mock.method(fs, 'createReadStream', (p: Parameters<typeof fs.createReadStream>[0], opts?: Parameters<typeof fs.createReadStream>[1]) => {
+      readStreamPaths.push(String(p));
+      return realCreateReadStream(p, opts);
+    });
+
+    const extractStub = async (_zipPath: string, destDir: string) => {
+      const rel = resolveCftRelativeBinaryPath('mac-arm64');
+      const target = join(destDir, ...rel);
+      mkdirSync(join(target, '..'), { recursive: true });
+      writeFileSync(target, '#!/bin/sh\necho cft\n', { mode: 0o755 });
+    };
+
+    // 1. Server supports Accept-Ranges: bytes -> parallel range download + inline SHA-256 (0 computeFileSha256 reads)
+    const rangeHeaders: string[] = [];
+    let headCalls = 0;
+    const parallelInstaller = new CftInstaller({
+      cacheDir: parallelCache,
+      version: CFT_PINNED_VERSION,
+      platform: 'darwin',
+      arch: 'arm64',
+      fallbackMirrorBaseUrl: null,
+      expectedSha256ByPlatform: { 'mac-arm64': expectedSha },
+      minParallelBytes: 1024,
+      chunkSizeBytes: 1024,
+      parallelConcurrency: 3,
+      fetchFn: async (_input, init) => {
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (method === 'HEAD') {
+          headCalls += 1;
+          return new Response(null, {
+            status: 200,
+            headers: { 'accept-ranges': 'bytes', 'content-length': String(payload.length) },
+          });
+        }
+        const range = (init?.headers as Record<string, string>)?.Range ?? '';
+        rangeHeaders.push(range);
+        const m = range.match(/^bytes=(\d+)-(\d+)$/);
+        assert.ok(m, `Expected Range header, got: ${range}`);
+        const start = Number(m[1]);
+        const end = Number(m[2]);
+        const slice = payload.subarray(start, end + 1);
+        return new Response(slice, {
+          status: 206,
+          headers: {
+            'content-length': String(slice.length),
+            'content-range': `bytes ${start}-${end}/${payload.length}`,
+          },
+        });
+      },
+      extractZipFn: extractStub,
+    });
+
+    const snap = await parallelInstaller.ensureInstalled();
+    assert.equal(snap.phase, 'ready');
+    assert.equal(headCalls, 1);
+    assert.equal(rangeHeaders.length, 4);
+    assert.equal(readStreamPaths.length, 0, 'Fresh parallel CfT download must skip computeFileSha256');
+    assert.equal(
+      existsSync(join(parallelCache, CFT_PINNED_VERSION, 'chrome-mac-arm64.zip.chunks.json')),
+      false,
+      'Chunk metadata must be cleaned up after verification',
+    );
+
+    // 2. Server does NOT support Accept-Ranges: bytes -> falls back cleanly to single-stream + inline SHA-256
+    let fallbackHeadCalls = 0;
+    let fallbackGetCalls = 0;
+    const fallbackInstaller = new CftInstaller({
+      cacheDir: fallbackCache,
+      version: CFT_PINNED_VERSION,
+      platform: 'darwin',
+      arch: 'arm64',
+      fallbackMirrorBaseUrl: null,
+      expectedSha256ByPlatform: { 'mac-arm64': expectedSha },
+      minParallelBytes: 1024,
+      chunkSizeBytes: 1024,
+      parallelConcurrency: 3,
+      fetchFn: async (_input, init) => {
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (method === 'HEAD') {
+          fallbackHeadCalls += 1;
+          return new Response(null, {
+            status: 200,
+            headers: { 'content-length': String(payload.length) },
+          });
+        }
+        fallbackGetCalls += 1;
+        return new Response(payload, {
+          status: 200,
+          headers: { 'content-length': String(payload.length) },
+        });
+      },
+      extractZipFn: extractStub,
+    });
+
+    const snap2 = await fallbackInstaller.ensureInstalled();
+    assert.equal(snap2.phase, 'ready');
+    assert.equal(fallbackHeadCalls, 1);
+    assert.equal(fallbackGetCalls, 1);
+    assert.equal(readStreamPaths.length, 0, 'Fresh single-stream fallback CfT download must skip computeFileSha256');
+
+    // 3. Tampered parallel payload must be rejected before extraction and clean up zip + chunks metadata
+    const tampered = Buffer.from(payload);
+    tampered[2048] ^= 0xff;
+    let extractedTampered = false;
+    const tamperInstaller = new CftInstaller({
+      cacheDir: tamperCache,
+      version: CFT_PINNED_VERSION,
+      platform: 'darwin',
+      arch: 'arm64',
+      fallbackMirrorBaseUrl: null,
+      expectedSha256ByPlatform: { 'mac-arm64': expectedSha },
+      minParallelBytes: 1024,
+      chunkSizeBytes: 1024,
+      parallelConcurrency: 3,
+      fetchFn: async (_input, init) => {
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (method === 'HEAD') {
+          return new Response(null, {
+            status: 200,
+            headers: { 'accept-ranges': 'bytes', 'content-length': String(tampered.length) },
+          });
+        }
+        const range = (init?.headers as Record<string, string>)?.Range ?? '';
+        const m = range.match(/^bytes=(\d+)-(\d+)$/);
+        assert.ok(m);
+        const start = Number(m[1]);
+        const end = Number(m[2]);
+        const slice = tampered.subarray(start, end + 1);
+        return new Response(slice, {
+          status: 206,
+          headers: {
+            'content-length': String(slice.length),
+            'content-range': `bytes ${start}-${end}/${tampered.length}`,
+          },
+        });
+      },
+      extractZipFn: async () => {
+        extractedTampered = true;
+      },
+    });
+
+    const snap3 = await tamperInstaller.ensureInstalled();
+    assert.equal(snap3.phase, 'error');
+    assert.match(snap3.error ?? '', /SHA-256 mismatch/i);
+    assert.equal(extractedTampered, false);
+    assert.equal(existsSync(join(tamperCache, CFT_PINNED_VERSION, 'chrome-mac-arm64.zip')), false);
+    assert.equal(existsSync(join(tamperCache, CFT_PINNED_VERSION, 'chrome-mac-arm64.zip.chunks.json')), false);
+  } finally {
+    rmSync(parallelCache, { recursive: true, force: true });
+    rmSync(fallbackCache, { recursive: true, force: true });
+    rmSync(tamperCache, { recursive: true, force: true });
+  }
+});
