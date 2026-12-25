@@ -3498,16 +3498,20 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
 
     await waitForCondition(
       () =>
-        browserMsgs.some((m) => m.type === 'live.output' && m.final === true) &&
+        browserMsgs.some((m) => m.type === 'live.output' && m.final === true && typeof m.html === 'string') &&
+        browserMsgs.some((m) => m.type === 'live.output' && m.final === true && typeof m.savedOutputPath === 'string') &&
         upstreamWsMessages.some((m) => m.event_type === 'input'),
       3_000,
-      'final kind="html" live.output + completion system event',
+      'final kind="html" live.output + async saved metadata + completion system event',
     );
 
     const outFrames = browserMsgs.filter((m) => m.type === 'live.output');
     assert.equal(outFrames[0]?.kind, 'html');
     assert.equal(outFrames[0]?.status, 'synthesizing');
-    const finalFrame = outFrames[outFrames.length - 1]!;
+    const finalFrame = outFrames.find(
+      (m) => m.status === 'completed' && m.final === true && typeof m.html === 'string' && m.html.length > 0,
+    )!;
+    assert.ok(finalFrame);
     assert.equal(finalFrame.kind, 'html');
     assert.equal(finalFrame.status, 'completed');
     const renderedHtml = String(finalFrame.html ?? '');
@@ -3518,14 +3522,18 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     assert.doesNotMatch(renderedHtml, /evil\.invalid/);
     assert.match(renderedHtml, /id="chess-board"/);
 
-    const savedPath = String(finalFrame.savedOutputPath ?? '');
+    const metadataFrame = outFrames.find(
+      (m) => m.status === 'completed' && m.final === true && typeof m.savedOutputPath === 'string',
+    )!;
+    assert.ok(metadataFrame, 'Async persistence must emit lightweight metadata update with savedOutputPath');
+    const savedPath = String(metadataFrame.savedOutputPath ?? '');
     assert.match(savedPath, /^\/workspace\/out\/.*\.html$/);
     const savedOnDisk = readFileSync(join(workspaceDir, savedPath.replace(/^\/workspace\//, '')), 'utf8');
     assert.match(savedOnDisk, /id="chess-board"/);
 
     // Must return an isolated separate-origin previewUrl so inline <script> executes cleanly
     // without inheriting the console index.html strict `script-src 'self'` CSP!
-    const previewUrl = String(finalFrame.previewUrl ?? '');
+    const previewUrl = String(metadataFrame.previewUrl ?? '');
     assert.match(previewUrl, /^http:\/\/127\.0\.0\.1:\d+\/preview\/[a-f0-9]+\/out\/.*\.html$/);
     assert.notEqual(new URL(previewUrl).port, String(hub.port));
     const previewRes = await fetch(previewUrl);
@@ -3610,7 +3618,12 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     await waitForCondition(
       () =>
         browserMsgs.filter(
-          (m) => m.type === 'live.output' && m.outputId === refineTargetId && m.final === true,
+          (m) =>
+            m.type === 'live.output' &&
+            m.outputId === refineTargetId &&
+            m.final === true &&
+            typeof m.html === 'string' &&
+            m.html.length > 0,
         ).length >= 2,
       3_000,
       'in-place targetOutputId refinement completion on same outputId',
@@ -7400,5 +7413,196 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       process.off('uncaughtException', onUncaught);
     }
     clientWs.close();
+  });
+
+  it('delivers completed HTML live.output before saveLiveOutput and appendLiveMessage finish, then attaches savedOutputPath asynchronously', async () => {
+    const baseDir = makeTempDir('early-html-data');
+    const workspaceDir = makeTempDir('early-html-ws');
+
+    let upstreamClient: WebSocket | null = null;
+    const upstreamServer = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamServer });
+    upstreamWss.on('connection', (ws) => {
+      upstreamClient = ws;
+      ws.on('message', (raw) => {
+        const parsed = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (parsed.event_type === 'interaction.create') {
+          ws.send(
+            Buffer.from(
+              JSON.stringify({
+                interaction_id: 'v1_early_html_01',
+                event_type: 'interaction.created',
+              }),
+              'utf8',
+            ),
+          );
+        }
+      });
+    });
+    await new Promise<void>((resolve) => upstreamServer.listen(0, '127.0.0.1', () => resolve()));
+    const upstreamPort = (upstreamServer.address() as AddressInfo).port;
+    closers.push(async () => {
+      upstreamClient?.close();
+      await new Promise<void>((resolve) => upstreamWss.close(() => resolve()));
+      await new Promise<void>((resolve) => upstreamServer.close(() => resolve()));
+    });
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyFakeEarlyHtmlKey_01',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    let saveResolved = false;
+    let appendMessageCalled = false;
+    let releaseSave!: () => void;
+    const saveGate = new Promise<void>((resolve) => {
+      releaseSave = resolve;
+    });
+
+    const preSanitized =
+      '<!DOCTYPE html><html><head><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\';" /><style data-hi0-tokens></style></head><body><div id="early-app"></div><script>const ok=true;</script></body></html>';
+
+    const wrappedHost = Object.create(hub.managedAgentHost) as typeof hub.managedAgentHost;
+    wrappedHost.appendLiveMessage = (sid, input) => {
+      appendMessageCalled = true;
+      hub.managedAgentHost.appendLiveMessage?.(sid, input);
+    };
+    wrappedHost.synthesizeIntelligentUi = async (sid, opts) => {
+      await opts.onProgress?.({
+        phase: 'generating',
+        milestone: 'markup',
+        charsReceived: 64,
+        attempt: 1,
+        elapsedMs: 5,
+      });
+      await opts.onProgress?.({
+        phase: 'validating',
+        charsReceived: 256,
+        attempt: 1,
+        elapsedMs: 25,
+      });
+      return {
+        ok: true,
+        outputId: opts.outputId ?? 'iui_early_ws',
+        sessionId: sid,
+        mode: 'app',
+        rawText: 'RAW_NEVER_RESANITIZED',
+        safeHtml: preSanitized,
+        durationMs: 30,
+        model: 'mock-frontier',
+      };
+    };
+
+    const testHttp = createServer();
+    await new Promise<void>((resolve) => testHttp.listen(0, '127.0.0.1', () => resolve()));
+    const livePort = (testHttp.address() as AddressInfo).port;
+    const liveCtrl = createManagedLiveWebSocketController({
+      host: wrappedHost,
+      getServerPort: () => livePort,
+      authenticateRequest: () => ({ kind: 'session', canControl: true }),
+      arbiter: hub.arbiter,
+      saveLiveOutput: async ({ title, filename }) => {
+        await saveGate;
+        saveResolved = true;
+        return {
+          path: `/workspace/out/${filename || 'early.html'}`,
+          relPath: `out/${filename || 'early.html'}`,
+          title: title || 'Early App',
+          previewUrl: `http://127.0.0.1:59011/preview/earlytok/out/${filename || 'early.html'}`,
+        };
+      },
+    });
+    testHttp.on('upgrade', (req, socket, head) => {
+      const u = new URL(req.url ?? '/', `http://127.0.0.1:${livePort}`);
+      liveCtrl.handleUpgrade(req, socket, head, u);
+    });
+    closers.push(async () => {
+      await liveCtrl.close();
+      await new Promise<void>((resolve) => testHttp.close(() => resolve()));
+    });
+
+    const browserMsgs: Array<Record<string, unknown>> = [];
+    const clientWs = new WebSocket(`ws://127.0.0.1:${livePort}/api/managed/live`, {
+      headers: { Origin: `http://127.0.0.1:${livePort}` },
+    });
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+    clientWs.on('message', (d, isBinary) => {
+      if (isBinary) return;
+      browserMsgs.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>);
+    });
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.ready') && Boolean(upstreamClient),
+      2_000,
+      'live.ready',
+    );
+
+    upstreamClient!.send(
+      JSON.stringify({
+        event_type: 'function_call',
+        call_id: 'fc_early_html',
+        name: 'synthesize_intelligent_ui',
+        arguments: {
+          goal: 'Build an interactive pendulum simulator',
+          kind: 'app',
+          title: 'Pendulum Lab',
+        },
+      }),
+    );
+
+    // Wait for completed HTML frame while saveLiveOutput is still blocked on saveGate!
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.output' && m.status === 'completed' && typeof m.html === 'string'),
+      2_000,
+      'completed HTML live.output before saveLiveOutput resolves',
+    );
+
+    assert.equal(saveResolved, false, 'Completed HTML must reach client before saveLiveOutput finishes');
+    assert.equal(appendMessageCalled, false, 'Completed HTML must reach client before appendLiveMessage runs');
+
+    const streamingFrames = browserMsgs.filter((m) => m.type === 'live.output' && m.status === 'streaming');
+    assert.deepEqual(
+      streamingFrames.map((f) => f.phase),
+      ['generating', 'validating'],
+    );
+    for (const frame of streamingFrames) {
+      assert.equal('html' in frame, false, 'Streaming progress frame must never include partial html');
+    }
+    const completedFrame = browserMsgs.find(
+      (m) => m.type === 'live.output' && m.status === 'completed' && typeof m.html === 'string',
+    )!;
+    assert.equal(completedFrame.html, preSanitized);
+    assert.equal(completedFrame.savedOutputPath, undefined);
+
+    // Release disk save and verify lightweight metadata update + appendLiveMessage complete cleanly
+    releaseSave();
+    await waitForCondition(
+      () =>
+        browserMsgs.some(
+          (m) => m.type === 'live.output' && m.status === 'completed' && typeof m.savedOutputPath === 'string',
+        ),
+      2_000,
+      'async metadata update with savedOutputPath and previewUrl',
+    );
+    assert.equal(saveResolved, true);
+    assert.equal(appendMessageCalled, true);
+
+    const metaFrame = browserMsgs.find(
+      (m) => m.type === 'live.output' && m.status === 'completed' && typeof m.savedOutputPath === 'string',
+    )!;
+    assert.match(String(metaFrame.savedOutputPath), /^\/workspace\/out\/.*\.html$/);
+    assert.match(String(metaFrame.previewUrl), /^http:\/\/127\.0\.0\.1:59011\/preview\/earlytok\/out\/.*\.html$/);
+    assert.equal('html' in metaFrame, false, 'Lightweight metadata update must omit duplicate html');
   });
 });

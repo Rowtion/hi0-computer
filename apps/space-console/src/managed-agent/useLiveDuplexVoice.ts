@@ -2650,6 +2650,22 @@ export function useLiveDuplexVoice(
               typeof msg.status === 'string' && msg.status.trim()
                 ? msg.status.trim()
                 : undefined;
+            const outputPhase =
+              msg.phase === 'generating' ||
+              msg.phase === 'validating' ||
+              msg.phase === 'repairing' ||
+              msg.phase === 'revalidating'
+                ? msg.phase
+                : undefined;
+            const outputMilestone =
+              msg.milestone === 'markup' ||
+              msg.milestone === 'styles' ||
+              msg.milestone === 'logic'
+                ? msg.milestone
+                : undefined;
+            const outputCharsReceived =
+              typeof msg.charsReceived === 'number' ? msg.charsReceived : undefined;
+            const outputAttempt = typeof msg.attempt === 'number' ? msg.attempt : undefined;
             const title =
               typeof msg.title === 'string' && msg.title.trim() ? msg.title.trim() : undefined;
             const savedOutputPath =
@@ -2697,6 +2713,10 @@ export function useLiveDuplexVoice(
               ...(htmlDoc ? { html: htmlDoc } : {}),
               ...(previewUrl ? { previewUrl } : {}),
               ...(outputStatus ? { status: outputStatus } : {}),
+              ...(outputPhase ? { phase: outputPhase } : {}),
+              ...(outputMilestone ? { milestone: outputMilestone } : {}),
+              ...(outputCharsReceived !== undefined ? { charsReceived: outputCharsReceived } : {}),
+              ...(outputAttempt !== undefined ? { attempt: outputAttempt } : {}),
               ...(outputSources.length > 0 ? { sources: outputSources } : {}),
               final: isFinal,
               sessionId,

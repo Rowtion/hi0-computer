@@ -179,6 +179,62 @@ function formatElapsedClock(totalSeconds: number): string {
   return `${mins}:${secs}`;
 }
 
+type SynthesisPhaseI18nKey =
+  | 'managed.deliverable.phaseGeneratingMarkup'
+  | 'managed.deliverable.phaseGeneratingStyles'
+  | 'managed.deliverable.phaseGeneratingLogic'
+  | 'managed.deliverable.phaseValidating'
+  | 'managed.deliverable.phaseRepairing'
+  | 'managed.deliverable.phaseRevalidating';
+
+function resolveSynthesisPhaseKey(
+  deliverable: Pick<SpatialDeliverableItem, 'synthesisPhase' | 'synthesisMilestone'>,
+): SynthesisPhaseI18nKey | null {
+  switch (deliverable.synthesisPhase) {
+    case 'repairing':
+      return 'managed.deliverable.phaseRepairing';
+    case 'revalidating':
+      return 'managed.deliverable.phaseRevalidating';
+    case 'validating':
+      return 'managed.deliverable.phaseValidating';
+    case 'generating':
+      if (deliverable.synthesisMilestone === 'logic') {
+        return 'managed.deliverable.phaseGeneratingLogic';
+      }
+      if (deliverable.synthesisMilestone === 'styles') {
+        return 'managed.deliverable.phaseGeneratingStyles';
+      }
+      return 'managed.deliverable.phaseGeneratingMarkup';
+    default:
+      return null;
+  }
+}
+
+function resolveSynthesisProgressPercent(
+  deliverable: Pick<SpatialDeliverableItem, 'synthesisPhase' | 'synthesisMilestone' | 'synthesisChars'>,
+): number | null {
+  const chars = deliverable.synthesisChars ?? 0;
+  const charBoost = Math.min(18, Math.floor(chars / 350));
+  switch (deliverable.synthesisPhase) {
+    case 'generating':
+      if (deliverable.synthesisMilestone === 'logic') {
+        return Math.min(82, 58 + charBoost);
+      }
+      if (deliverable.synthesisMilestone === 'styles') {
+        return Math.min(56, 36 + Math.floor(charBoost * 0.8));
+      }
+      return Math.min(34, 16 + Math.floor(charBoost * 0.6));
+    case 'validating':
+      return 88;
+    case 'repairing':
+      return Math.min(92, 74 + Math.floor(charBoost * 0.6));
+    case 'revalidating':
+      return 96;
+    default:
+      return null;
+  }
+}
+
 function mapDocBadgeTone(
   tone?: string,
 ): 'neutral' | 'info' | 'success' | 'warning' | 'danger' {
@@ -246,18 +302,50 @@ export function SpatialDeliverableCard({
     return deliverable.previewUrl || null;
   }, [deliverable.previewUrl, deliverable.savedOutputPath, isImageCard]);
   const resolvedIsolatedPreviewUrl = directIsolatedPreviewUrl ?? fetchedPreviewUrl;
+  // Only render inline `srcDoc` for script-free HTML/SVG documents; documents with `<script>` must
+  // load from Hub's dedicated isolated preview origin (`http://127.0.0.1:<previewPort>`) because
+  // `about:srcdoc` inherits the console's strict `script-src 'self'` CSP and blocks inline scripts.
+  const canRenderInlineSrcDoc = Boolean(
+    isHtmlApp && deliverable.html && !/<script\b/i.test(deliverable.html),
+  );
+  // Preserve mounted srcDoc rendering when script-free inline HTML arrives before async persistence finishes,
+  // so arriving `savedOutputPath` / `previewUrl` metadata does not reload the iframe and drop active user state.
+  const lockedSrcDocRef = useRef<{ outputId: string; html: string } | null>(null);
+  if (
+    !canRenderInlineSrcDoc ||
+    !deliverable.html ||
+    (lockedSrcDocRef.current &&
+      (lockedSrcDocRef.current.outputId !== deliverable.outputId ||
+        lockedSrcDocRef.current.html !== deliverable.html))
+  ) {
+    lockedSrcDocRef.current = null;
+  }
+  if (canRenderInlineSrcDoc && deliverable.html && !resolvedIsolatedPreviewUrl && !lockedSrcDocRef.current) {
+    lockedSrcDocRef.current = { outputId: deliverable.outputId, html: deliverable.html };
+  }
+  const keepMountedSrcDoc = Boolean(
+    lockedSrcDocRef.current &&
+      lockedSrcDocRef.current.outputId === deliverable.outputId &&
+      lockedSrcDocRef.current.html === deliverable.html,
+  );
+  const effectiveIsolatedPreviewUrl = keepMountedSrcDoc ? null : resolvedIsolatedPreviewUrl;
   const hasReadyContent = isImageCard
     ? Boolean(resolvedImageSrc)
     : isHtmlApp
-      ? Boolean(resolvedIsolatedPreviewUrl || deliverable.html)
+      ? Boolean(effectiveIsolatedPreviewUrl || canRenderInlineSrcDoc)
       : Boolean(deliverable.document);
   const hasExportableContent = hasReadyContent || Boolean(deliverable.rawText.trim());
 
   // Always load interactive HTML apps from Hub's dedicated isolated preview origin (`http://127.0.0.1:<previewPort>`)
-  // instead of `about:srcdoc`, because `srcDoc` inherits the console's strict `script-src 'self'` CSP and blocks inline `<script>`.
+  // when already saved before mount, while avoiding reloading an already-mounted inline `srcDoc` iframe.
   useEffect(() => {
     setFetchedPreviewUrl(null);
-    if (!isHtmlApp || directIsolatedPreviewUrl || !deliverable.savedOutputPath) {
+    if (
+      !isHtmlApp ||
+      directIsolatedPreviewUrl ||
+      keepMountedSrcDoc ||
+      !deliverable.savedOutputPath
+    ) {
       return;
     }
     let cancelled = false;
@@ -287,7 +375,7 @@ export function SpatialDeliverableCard({
     return () => {
       cancelled = true;
     };
-  }, [deliverable.outputId, deliverable.savedOutputPath, directIsolatedPreviewUrl, isHtmlApp, isImageCard]);
+  }, [deliverable.outputId, deliverable.savedOutputPath, directIsolatedPreviewUrl, isHtmlApp, isImageCard, keepMountedSrcDoc]);
 
   const resolvedTitle =
     deliverable.document?.title ||
@@ -627,6 +715,14 @@ export function SpatialDeliverableCard({
   }, [deliverable.sources, isHtmlApp, liveKeySet]);
 
   const elapsedLabel = formatElapsedClock(synthElapsedSec);
+  const livePhaseKey = resolveSynthesisPhaseKey(deliverable);
+  const livePhaseLabel = livePhaseKey ? t(livePhaseKey) : null;
+  const liveProgressPercent = resolveSynthesisProgressPercent(deliverable);
+  const livePillLabel = livePhaseLabel
+    ? `${livePhaseLabel}${synthElapsedSec > 0 ? ` ${synthElapsedSec}s` : ''}`
+    : isSynthesizingUnfinished
+      ? `${t('managed.deliverable.synthesizing')}${synthElapsedSec > 0 ? ` ${synthElapsedSec}s` : ''}`
+      : t('managed.iui.streaming');
 
   const overflowMenuContentNode = (
     <DropdownMenu.Content
@@ -756,13 +852,13 @@ export function SpatialDeliverableCard({
       <span className="hi0-browser-niri-col__spacer" />
 
       {deliverable.synthesizing || deliverable.streaming ? (
-        <span className="hi0-spatial-deliverable__live-pill" data-streaming="true">
+        <span
+          className="hi0-spatial-deliverable__live-pill"
+          data-streaming="true"
+          data-phase={deliverable.synthesisPhase}
+        >
           <span className="hi0-spatial-deliverable__live-dot" aria-hidden="true" />
-          <span className="tabular-nums">
-            {isSynthesizingUnfinished
-              ? `${t('managed.deliverable.synthesizing')}${synthElapsedSec > 0 ? ` ${synthElapsedSec}s` : ''}`
-              : t('managed.iui.streaming')}
-          </span>
+          <span className="tabular-nums">{livePillLabel}</span>
         </span>
       ) : null}
 
@@ -884,13 +980,13 @@ export function SpatialDeliverableCard({
           <span className="hi0-spatial-deliverable__bar-title">{resolvedTitle}</span>
           <span className="hi0-browser-niri-col__spacer" />
           {deliverable.synthesizing || deliverable.streaming ? (
-            <span className="hi0-spatial-deliverable__live-pill" data-streaming="true">
+            <span
+              className="hi0-spatial-deliverable__live-pill"
+              data-streaming="true"
+              data-phase={deliverable.synthesisPhase}
+            >
               <span className="hi0-spatial-deliverable__live-dot" aria-hidden="true" />
-              <span className="tabular-nums">
-                {isSynthesizingUnfinished
-                  ? `${t('managed.deliverable.synthesizing')}${synthElapsedSec > 0 ? ` ${synthElapsedSec}s` : ''}`
-                  : t('managed.iui.streaming')}
-              </span>
+              <span className="tabular-nums">{livePillLabel}</span>
             </span>
           ) : null}
           {copiedFeedback || pinnedFeedback ? (
@@ -1024,7 +1120,7 @@ export function SpatialDeliverableCard({
               />
             ) : null}
           </div>
-        ) : isHtmlApp && (resolvedIsolatedPreviewUrl || (deliverable.html && !deliverable.savedOutputPath)) ? (
+        ) : isHtmlApp && (effectiveIsolatedPreviewUrl || canRenderInlineSrcDoc) ? (
           <div className="hi0-spatial-deliverable__app-stage">
             <InertLayer
               active={isTile && !isDirectInteractiveInStrip}
@@ -1037,8 +1133,8 @@ export function SpatialDeliverableCard({
                 title={resolvedTitle}
                 sandbox="allow-scripts"
                 referrerPolicy="no-referrer"
-                {...(resolvedIsolatedPreviewUrl
-                  ? { src: resolvedIsolatedPreviewUrl }
+                {...(effectiveIsolatedPreviewUrl
+                  ? { src: effectiveIsolatedPreviewUrl }
                   : { srcDoc: deliverable.html })}
               />
             </InertLayer>
@@ -1146,14 +1242,39 @@ export function SpatialDeliverableCard({
                     />
                   </>
                 ) : (
-                  <div className="hi0-spatial-deliverable__building" aria-busy="true">
+                  <div
+                    className="hi0-spatial-deliverable__building"
+                    aria-busy="true"
+                    data-phase={deliverable.synthesisPhase}
+                  >
                     <div className="hi0-spatial-deliverable__building-title">{resolvedTitle}</div>
                     <div className="hi0-spatial-deliverable__building-center">
                       <div className="hi0-spatial-deliverable__building-status tabular-nums">
-                        {t('managed.deliverable.startingTimer', { time: elapsedLabel })}
+                        {livePhaseLabel
+                          ? `${livePhaseLabel} · ${elapsedLabel}`
+                          : t('managed.deliverable.startingTimer', { time: elapsedLabel })}
                       </div>
-                      <div className="hi0-spatial-deliverable__building-track" aria-hidden="true">
-                        <span className="hi0-spatial-deliverable__building-bar" />
+                      <div
+                        className="hi0-spatial-deliverable__building-track"
+                        role={liveProgressPercent !== null ? 'progressbar' : undefined}
+                        aria-valuemin={liveProgressPercent !== null ? 0 : undefined}
+                        aria-valuemax={liveProgressPercent !== null ? 100 : undefined}
+                        aria-valuenow={liveProgressPercent !== null ? liveProgressPercent : undefined}
+                        aria-label={livePhaseLabel ?? undefined}
+                        aria-hidden={liveProgressPercent === null ? 'true' : undefined}
+                      >
+                        <span
+                          className={
+                            liveProgressPercent !== null
+                              ? 'hi0-spatial-deliverable__building-bar hi0-spatial-deliverable__building-bar--determinate'
+                              : 'hi0-spatial-deliverable__building-bar'
+                          }
+                          style={
+                            liveProgressPercent !== null
+                              ? { width: `${liveProgressPercent}%` }
+                              : undefined
+                          }
+                        />
                       </div>
                       <p className="hi0-spatial-deliverable__building-hint">
                         {t('managed.deliverable.keepTalkingHint')}

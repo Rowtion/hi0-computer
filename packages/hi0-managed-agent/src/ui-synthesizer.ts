@@ -18,6 +18,24 @@ export interface SynthesizableStageSource {
 
 export type IntelligentUiSynthesisMode = 'dashboard' | 'app';
 
+export type UiSynthesisPhase = 'generating' | 'validating' | 'repairing' | 'revalidating';
+
+export type UiSynthesisMilestone = 'markup' | 'styles' | 'logic';
+
+export interface UiSynthesisProgressEvent {
+  phase: UiSynthesisPhase;
+  milestone?: UiSynthesisMilestone;
+  charsReceived?: number;
+  attempt?: number;
+  elapsedMs: number;
+}
+
+export function detectInteractiveHtmlMilestone(rawText: string): UiSynthesisMilestone {
+  if (/<script\b/i.test(rawText)) return 'logic';
+  if (/<style\b/i.test(rawText)) return 'styles';
+  return 'markup';
+}
+
 export interface IntelligentUiSynthesisRequest {
   goal: string;
   kind?: 'auto' | IntelligentUiSynthesisMode;
