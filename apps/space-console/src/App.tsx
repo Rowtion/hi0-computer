@@ -1,5 +1,11 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { ActivitySummaryI18n, ControlState, HubServerEvent } from '@hi0/protocol';
+import {
+  isSettingsRouteId,
+  type ActivitySummaryI18n,
+  type ControlState,
+  type HubServerEvent,
+  type SettingsRouteId,
+} from '@hi0/protocol';
 import type { WindowEntry, Wland } from 'wland/client';
 import {
   ExternalLink,
@@ -102,8 +108,8 @@ import {
 } from './SystemContextMenu';
 import { HostFolderApprovalBanner } from './security/HostFolderApprovalBanner';
 import { HandoffBanner } from './security/HandoffBanner';
-import type { SettingsRouteId } from './settings/SettingsModal';
 import {
+  ACTIVITY_OUTPUTS_TARGET,
   mapRuntimeIdToNativeApp,
   NativeAppManager,
   type NativeAppId,
@@ -600,7 +606,7 @@ export function App() {
   );
 
   const openNativeApp = useCallback(
-    (id: NativeAppId, targetPath?: string | null) => {
+    (id: NativeAppId, targetPath: string | null = null) => {
       wlandRef.current?.input.blur();
       const z = allocateWindowZ();
       setFocusedNativeApp(id);
@@ -611,7 +617,7 @@ export function App() {
           open: true,
           minimized: false,
           zIndex: z,
-          ...(targetPath !== undefined ? { targetPath } : {}),
+          targetPath,
         },
       }));
     },
@@ -649,7 +655,7 @@ export function App() {
   const closeNativeApp = useCallback((id: NativeAppId) => {
     setNativeApps((prev) => ({
       ...prev,
-      [id]: { ...prev[id], open: false, minimized: false },
+      [id]: { ...prev[id], open: false, minimized: false, targetPath: null },
     }));
     setFocusedNativeApp((curr) => (curr === id ? null : curr));
   }, []);
@@ -990,6 +996,7 @@ export function App() {
             liveVoice?: {
               voice?: string;
               model?: string;
+              orbDefaultInteraction?: string;
               subtitles?: Record<string, unknown>;
             };
           };
@@ -1001,6 +1008,9 @@ export function App() {
         }
         if (lv.model === 'gemini-live-duplex-1' || lv.model === 'gemini-live-1') {
           writePersistedLiveVoiceModel(lv.model);
+        }
+        if (lv.orbDefaultInteraction === 'voice' || lv.orbDefaultInteraction === 'text') {
+          setOrbDefaultInteraction(lv.orbDefaultInteraction);
         }
         if (lv.subtitles && typeof lv.subtitles === 'object' && !Array.isArray(lv.subtitles)) {
           patchLiveSubtitleStyle(lv.subtitles);
@@ -1225,14 +1235,7 @@ export function App() {
             } else if (ext.type === 'ui.open_settings' && !mcpEmbedMode) {
               if (ext.route === 'close') {
                 setSettingsOpen(false);
-              } else if (
-                ext.route === 'general' ||
-                ext.route === 'appearance' ||
-                ext.route === 'agent' ||
-                ext.route === 'connectors' ||
-                ext.route === 'mcp' ||
-                ext.route === 'resources'
-              ) {
+              } else if (isSettingsRouteId(ext.route)) {
                 openSettingsAt(ext.route);
               }
             } else if (ext.type === 'ui.stage_control') {
@@ -1954,7 +1957,7 @@ export function App() {
     if (id === 'files') {
       setLauncherOpen(false);
       setActivityDrawerOpen(false);
-      openNativeApp('activity');
+      openNativeApp('activity', ACTIVITY_OUTPUTS_TARGET);
       return;
     }
     const nativeId = mapRuntimeIdToNativeApp(id);
@@ -2811,7 +2814,7 @@ export function App() {
       onOpenOutputs: () => {
         setActivityDrawerOpen(false);
         setLauncherOpen(false);
-        openNativeApp('activity');
+        openNativeApp('activity', ACTIVITY_OUTPUTS_TARGET);
       },
       onOpenWallpapers: () => openSettingsAt('appearance'),
       onOpenSettings: () => setSettingsOpen(true),
@@ -2826,7 +2829,7 @@ export function App() {
         setHoveredStageUrl(url);
       },
     }),
-    [apps, handleDockAppClick, handleOpenExternalUrl, launchApp, managedAgent, openSettingsAt, requestOrbStage],
+    [apps, handleDockAppClick, handleOpenExternalUrl, launchApp, managedAgent, openNativeApp, openSettingsAt, requestOrbStage],
   );
 
   const filteredLauncherApps = useMemo(() => {
@@ -3757,7 +3760,7 @@ export function App() {
               onOpenOutputs={() => {
                 setActivityDrawerOpen(false);
                 setLauncherOpen(false);
-                openNativeApp('activity');
+                openNativeApp('activity', ACTIVITY_OUTPUTS_TARGET);
               }}
               onOpenWallpapers={() => openSettingsAt('appearance')}
               onOpenSettings={() => setSettingsOpen(true)}
@@ -4302,7 +4305,7 @@ export function App() {
                 </button>
               </Tooltip>
               <ChromeButton
-                className="hi0-dock__item-menu"
+                className="hi0-dock__item-menu hi0-icon-hit-24"
                 aria-label={t('dock.itemMenuAria', { title })}
                 aria-haspopup="menu"
                 title={t('dock.itemMenuAria', { title })}
@@ -4421,7 +4424,7 @@ export function App() {
               </Tooltip>
               {!exiting ? (
                 <ChromeButton
-                  className="hi0-dock__item-menu"
+                  className="hi0-dock__item-menu hi0-icon-hit-24"
                   aria-label={t('dock.itemMenuAria', { title })}
                   aria-haspopup="menu"
                   title={t('dock.itemMenuAria', { title })}
@@ -4457,7 +4460,7 @@ export function App() {
             if (activityFullscreenOpen) {
               closeNativeApp('activity');
             } else {
-              openNativeApp('activity', null);
+              openNativeApp('activity', ACTIVITY_OUTPUTS_TARGET);
             }
           }}
         />
@@ -4657,7 +4660,7 @@ export function App() {
         onClose={handleQuickLookClose}
       >
         {quickLookMounted || Boolean(quickLookPath) ? (
-          <Suspense fallback={null}>
+          <Suspense fallback={<ModalSuspenseFallback />}>
             <SpaceQuickLookOverlay
               filePath={quickLookPath}
               recentOutputs={quickLookSiblings ?? recentOutputs}

@@ -15,6 +15,7 @@ import wasmUrl from 'wland/wland.wasm?url';
 import type { ControlState } from '@hi0/protocol';
 import type { LiveActivityHighlight } from './types/activity';
 import { AgentPointerOverlay } from './components/AgentPointerOverlay';
+import { ModalSuspenseFallback } from './components/ModalSuspenseFallback';
 import { StageAudioControl } from './components/StageAudioControl';
 import { SurfaceErrorBoundary } from './components/SurfaceErrorBoundary';
 import { renderFirstPartyTitlebarIconSvg } from './AppIcon';
@@ -3702,7 +3703,7 @@ export const WlandStage = memo(function WlandStage({
 
   const hostBrowserViewportSlot =
     hostBrowser.isHostBrowserMode && hasBrowserWindow && !browserMinimized ? (
-      <Suspense fallback={null}>
+      <Suspense fallback={<ModalSuspenseFallback variant="inline" />}>
         <HostBrowserViewport
           interactive={!isAgentControl}
           clientId={clientId}
@@ -3839,7 +3840,7 @@ export const WlandStage = memo(function WlandStage({
               resetKey={browserActiveTabId ?? ''}
               onClose={() => closeHostBrowser()}
             >
-              <Suspense fallback={null}>
+              <Suspense fallback={<ModalSuspenseFallback />}>
                 <Hi0BrowserWindow
                   tabs={hasBrowserWindow && !browserMinimized ? apiBrowserTabs : []}
                   activeTabId={hasBrowserWindow && !browserMinimized ? browserActiveTabId : null}
