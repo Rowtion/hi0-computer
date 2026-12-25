@@ -16,13 +16,18 @@
  *    without fragile JS RMS echo gates or macOS CoreAudio `AudioContext.destination` muting.
  */
 
+import {
+  computeRmsEnergy,
+  startLiveMicCapture,
+  type LiveMicCaptureController,
+} from './live-mic-capture';
+
 export type LiveAudioOutputRoute =
   | 'webrtc_remote'
   | 'webrtc_loopback'
   | 'direct_destination';
 
 const LIVE_PCM_PLAYER_WORKLET_URL = '/worklets/live-pcm-player.js';
-const LIVE_MIC_CAPTURE_WORKLET_URL = '/worklets/live-mic-capture.js';
 const PRE_ROLL_TARGET_RATE_HZ = 16_000;
 const PRE_ROLL_MAX_FRAMES = 500; // 10s @ 20ms (16kHz mono Int16LE = 320 KB cap)
 const PRE_ROLL_SPEECH_RMS_THRESHOLD = 0.012;
@@ -32,16 +37,6 @@ const PRE_ROLL_MAX_EARLY_EMITS = 2;
 
 function clampVolume(volume: number): number {
   return Math.max(0, Math.min(1, Number.isFinite(volume) ? volume : 1.0));
-}
-
-function computeFloatRms(buf: Float32Array): number {
-  if (buf.length === 0) return 0;
-  let sumSq = 0;
-  for (let i = 0; i < buf.length; i += 1) {
-    const v = buf[i] ?? 0;
-    sumSq += v * v;
-  }
-  return Math.sqrt(sumSq / buf.length);
 }
 
 /**
@@ -395,7 +390,7 @@ export class WebRtcAudioPlaybackSink {
       this.analyserBuf = buf;
     }
     this.analyser.getFloatTimeDomainData(buf as Float32Array<ArrayBuffer>);
-    return computeFloatRms(buf);
+    return computeRmsEnergy(buf);
   }
 
   /** True when the remote WebRTC stream is actively outputting audible speech right now. */
@@ -899,7 +894,7 @@ export class LoopbackWebRtcPcmSink {
   sampleSpeakerRms(): number {
     if (this.disposed || !this.isOutputActive()) return 0;
     this.analyser.getFloatTimeDomainData(this.analyserBuf as Float32Array<ArrayBuffer>);
-    return computeFloatRms(this.analyserBuf);
+    return computeRmsEnergy(this.analyserBuf);
   }
 
   dispose(): void {
@@ -1039,40 +1034,6 @@ export function encodePcm16FramesToWavBase64(
   return typeof btoa === 'function' ? btoa(binary) : Buffer.from(wav).toString('base64');
 }
 
-function downsamplePreRollToInt16(
-  input: Float32Array,
-  inputRateHz: number,
-  targetRateHz = PRE_ROLL_TARGET_RATE_HZ,
-): Int16Array {
-  if (input.length === 0) return new Int16Array(0);
-  if (inputRateHz <= 0 || inputRateHz === targetRateHz) {
-    const out = new Int16Array(input.length);
-    for (let i = 0; i < input.length; i += 1) {
-      const c = Math.max(-1, Math.min(1, input[i] ?? 0));
-      out[i] = c < 0 ? Math.round(c * 32768) : Math.round(c * 32767);
-    }
-    return out;
-  }
-  const ratio = inputRateHz / targetRateHz;
-  const outLen = Math.max(1, Math.floor(input.length / ratio));
-  const out = new Int16Array(outLen);
-  let offsetBuf = 0;
-  for (let i = 0; i < outLen; i += 1) {
-    const nextBuf = Math.min(input.length, Math.round((i + 1) * ratio));
-    let sum = 0;
-    let count = 0;
-    for (let j = offsetBuf; j < nextBuf; j += 1) {
-      sum += input[j] ?? 0;
-      count += 1;
-    }
-    const sample = count > 0 ? sum / count : (input[offsetBuf] ?? 0);
-    const c = Math.max(-1, Math.min(1, sample));
-    out[i] = c < 0 ? Math.round(c * 32768) : Math.round(c * 32767);
-    offsetBuf = nextBuf;
-  }
-  return out;
-}
-
 /**
  * Captures speech spoken immediately after clicking the Spirit Orb (`t = 0ms`) during the
  * WebRTC signaling + ICE/DTLS + `interaction.connected` cold-start window:
@@ -1099,9 +1060,7 @@ export class WebRtcPreRollAudioBridge {
   private txDest: MediaStreamAudioDestinationNode | null = null;
   private keepaliveOsc: OscillatorNode | null = null;
   private keepaliveGain: GainNode | null = null;
-  private captureWorklet: AudioWorkletNode | null = null;
-  private captureLegacy: ScriptProcessorNode | null = null;
-  private captureMuteGain: GainNode | null = null;
+  private micCapture: LiveMicCaptureController | null = null;
   private replaySource: AudioBufferSourceNode | null = null;
   private replaySafetyTimer: ReturnType<typeof setTimeout> | null = null;
   private earlyEmitCount = 0;
@@ -1234,94 +1193,22 @@ export class WebRtcPreRollAudioBridge {
   private startPreRollCapture(): void {
     if (this.disposed || this.committed || this.ctx.state === 'closed') return;
 
-    const muteGain = this.ctx.createGain();
-    muteGain.gain.value = 0;
-    muteGain.connect(this.ctx.destination);
-    this.captureMuteGain = muteGain;
-
-    let workletActive = false;
-
-    // Immediate ScriptProcessor capture at t=0ms so the first 20ms isn't missed while AudioWorklet loads
-    if (typeof this.ctx.createScriptProcessor === 'function') {
-      try {
-        const proc = this.ctx.createScriptProcessor(1024, 1, 1);
-        proc.onaudioprocess = (ev: AudioProcessingEvent) => {
-          if (workletActive || this.committed || this.disposed) return;
-          const ch = ev.inputBuffer.getChannelData(0);
-          const rms = computeFloatRms(ch);
-          const pcm = downsamplePreRollToInt16(ch, ev.inputBuffer.sampleRate);
-          this.pushCapturedFrame(pcm, rms);
-        };
-        this.micSource.connect(proc);
-        proc.connect(muteGain);
-        this.captureLegacy = proc;
-      } catch {
-        // Ignore if ScriptProcessorNode is unavailable
-      }
-    }
-
-    if (this.ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
-      void (async () => {
-        try {
-          await this.ctx.audioWorklet.addModule(LIVE_MIC_CAPTURE_WORKLET_URL);
-          if (this.disposed || this.committed || this.ctx.state === 'closed') return;
-          const node = new AudioWorkletNode(this.ctx, 'hi0-live-mic-capture');
-          node.port.onmessage = (ev: MessageEvent<{ pcmBuffer?: ArrayBuffer; rms?: number }>) => {
-            if (this.disposed || this.committed) return;
-            if (!workletActive) {
-              workletActive = true;
-              if (this.captureLegacy) {
-                try {
-                  this.captureLegacy.onaudioprocess = null;
-                  this.captureLegacy.disconnect();
-                } catch {
-                  // Ignore
-                }
-                this.captureLegacy = null;
-              }
-            }
-            if (ev.data?.pcmBuffer) {
-              const pcm = new Int16Array(ev.data.pcmBuffer);
-              const rms = typeof ev.data.rms === 'number' ? ev.data.rms : 0;
-              this.pushCapturedFrame(pcm, rms);
-            }
-          };
-          this.micSource.connect(node);
-          node.connect(muteGain);
-          this.captureWorklet = node;
-        } catch {
-          // Keep ScriptProcessor capture running seamlessly
-        }
-      })();
-    }
+    this.micCapture = startLiveMicCapture({
+      audioCtx: this.ctx,
+      source: this.micSource,
+      legacyBufferSize: 1024,
+      targetSampleRateHz: PRE_ROLL_TARGET_RATE_HZ,
+      isActive: () => !this.disposed && !this.committed && this.ctx.state !== 'closed',
+      onFrame: (pcm, rms) => {
+        this.pushCapturedFrame(pcm, rms);
+      },
+    });
   }
 
   private stopPreRollCapture(): void {
-    if (this.captureWorklet) {
-      try {
-        this.captureWorklet.port.onmessage = null;
-        this.captureWorklet.disconnect();
-      } catch {
-        // Ignore
-      }
-      this.captureWorklet = null;
-    }
-    if (this.captureLegacy) {
-      try {
-        this.captureLegacy.onaudioprocess = null;
-        this.captureLegacy.disconnect();
-      } catch {
-        // Ignore
-      }
-      this.captureLegacy = null;
-    }
-    if (this.captureMuteGain) {
-      try {
-        this.captureMuteGain.disconnect();
-      } catch {
-        // Ignore
-      }
-      this.captureMuteGain = null;
+    if (this.micCapture) {
+      this.micCapture.dispose();
+      this.micCapture = null;
     }
   }
 
@@ -1525,7 +1412,7 @@ export class WebRtcPreRollAudioBridge {
   sampleMicRms(): number {
     if (this.disposed) return 0;
     this.analyser.getFloatTimeDomainData(this.analyserBuf as Float32Array<ArrayBuffer>);
-    return computeFloatRms(this.analyserBuf);
+    return computeRmsEnergy(this.analyserBuf);
   }
 
   dispose(): void {

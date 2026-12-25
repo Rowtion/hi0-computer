@@ -14,6 +14,12 @@ import {
   resolveVisibleDualTrackCaptions,
 } from './live-duplex-timeline';
 import {
+  computeRmsEnergy,
+  downsampleFloat32ToInt16Pcm,
+  startLiveMicCapture,
+  type LiveMicCaptureController,
+} from './live-mic-capture';
+import {
   dispatchWebRtcDataChannelSend,
   isFatalLiveErrorCode,
   LiveTransportSupervisor,
@@ -42,6 +48,8 @@ import {
 } from './spatial-deliverable-store';
 
 export {
+  computeRmsEnergy,
+  downsampleFloat32ToInt16Pcm,
   formatRollingLiveCaption,
   LIVE_CAPTION_COMPLETED_TTL_MS,
   resolveVisibleDualTrackCaptions,
@@ -467,72 +475,6 @@ export function accumulateAssistantTranscriptOutput(
 }
 
 /**
- * Anti-aliased box-averaging downsampler from arbitrary hardware WebAudio sample rate
- * (e.g. 48000 Hz or 44100 Hz) to 16000 Hz mono signed 16-bit little-endian PCM.
- */
-export function downsampleFloat32ToInt16Pcm(
-  input: Float32Array,
-  inputSampleRateHz: number,
-  targetSampleRateHz = TARGET_INPUT_SAMPLE_RATE_HZ,
-): Int16Array {
-  if (input.length === 0) {
-    return new Int16Array(0);
-  }
-  if (
-    inputSampleRateHz <= 0 ||
-    targetSampleRateHz <= 0 ||
-    inputSampleRateHz === targetSampleRateHz
-  ) {
-    const direct = new Int16Array(input.length);
-    for (let i = 0; i < input.length; i += 1) {
-      const clamped = Math.max(-1, Math.min(1, input[i] ?? 0));
-      direct[i] = clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
-    }
-    return direct;
-  }
-
-  const ratio = inputSampleRateHz / targetSampleRateHz;
-  const outLength = Math.max(1, Math.floor(input.length / ratio));
-  const out = new Int16Array(outLength);
-
-  if (ratio > 1) {
-    let offsetResult = 0;
-    let offsetBuffer = 0;
-    while (offsetResult < outLength) {
-      const nextOffsetBuffer = Math.min(
-        input.length,
-        Math.round((offsetResult + 1) * ratio),
-      );
-      let accum = 0;
-      let count = 0;
-      for (let i = offsetBuffer; i < nextOffsetBuffer; i += 1) {
-        accum += input[i] ?? 0;
-        count += 1;
-      }
-      const sample = count > 0 ? accum / count : (input[offsetBuffer] ?? 0);
-      const clamped = Math.max(-1, Math.min(1, sample));
-      out[offsetResult] =
-        clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
-      offsetResult += 1;
-      offsetBuffer = nextOffsetBuffer;
-    }
-    return out;
-  }
-
-  for (let i = 0; i < outLength; i += 1) {
-    const pos = i * ratio;
-    const idx = Math.floor(pos);
-    const frac = pos - idx;
-    const s0 = input[Math.min(idx, input.length - 1)] ?? 0;
-    const s1 = input[Math.min(idx + 1, input.length - 1)] ?? s0;
-    const sample = s0 + (s1 - s0) * frac;
-    const clamped = Math.max(-1, Math.min(1, sample));
-    out[i] = clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
-  }
-  return out;
-}
-
-/**
  * Decodes incoming 24 kHz signed 16-bit little-endian PCM (base64 string or binary bytes)
  * into normalized WebAudio Float32 samples in [-1, 1].
  */
@@ -571,16 +513,6 @@ export function decodePcm16ToFloat32(raw: string | ArrayBuffer | Uint8Array): Fl
   return floatSamples;
 }
 
-export function computeRmsEnergy(samples: Float32Array): number {
-  if (samples.length === 0) return 0;
-  let sumSq = 0;
-  for (let i = 0; i < samples.length; i += 1) {
-    const v = samples[i] ?? 0;
-    sumSq += v * v;
-  }
-  return Math.sqrt(sumSq / samples.length);
-}
-
 export function mapAndSmoothVocalLevel(prevLevel: number, rawRms: number): number {
   const gated = rawRms < 0.0045 ? 0 : rawRms;
   const perceptual = gated <= 0 ? 0 : Math.min(1, Math.pow(gated * 4.4, 0.72));
@@ -604,7 +536,6 @@ export function normalizeLiveSpeechTranscript(raw: string): string {
     .trim();
 }
 
-const LIVE_MIC_WORKLET_URL = '/worklets/live-mic-capture.js';
 const MIC_DEVICE_CHANGE_DEBOUNCE_MS = 250;
 
 export function isResumableAudioContextState(state: string | undefined): boolean {
@@ -901,11 +832,8 @@ export function useLiveDuplexVoice(
     timer: ReturnType<typeof setTimeout>;
   } | null>(null);
   const closingAudioCtxPromiseRef = useRef<Promise<void> | null>(null);
-  const workletLoadedCtxRef = useRef<AudioContext | null>(null);
   const micSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
-  const workletNodeRef = useRef<AudioWorkletNode | null>(null);
-  const legacyProcessorRef = useRef<ScriptProcessorNode | null>(null);
-  const muteMonitorGainRef = useRef<GainNode | null>(null);
+  const micCaptureRef = useRef<LiveMicCaptureController | null>(null);
   const preOpenMicBufferRef = useRef<PreOpenMicAudioBuffer>(new PreOpenMicAudioBuffer());
   const preSinkOutputQueueRef = useRef<
     Array<{ rawPcm: string | ArrayBuffer; sampleRateHz: number }>
@@ -1370,31 +1298,9 @@ export function useLiveDuplexVoice(
 
       teardownWebRtcPrimaryOnly();
 
-      if (workletNodeRef.current) {
-        try {
-          workletNodeRef.current.port.onmessage = null;
-          workletNodeRef.current.disconnect();
-        } catch {
-          // Ignore
-        }
-        workletNodeRef.current = null;
-      }
-      if (legacyProcessorRef.current) {
-        try {
-          legacyProcessorRef.current.onaudioprocess = null;
-          legacyProcessorRef.current.disconnect();
-        } catch {
-          // Ignore
-        }
-        legacyProcessorRef.current = null;
-      }
-      if (muteMonitorGainRef.current) {
-        try {
-          muteMonitorGainRef.current.disconnect();
-        } catch {
-          // Ignore
-        }
-        muteMonitorGainRef.current = null;
+      if (micCaptureRef.current) {
+        micCaptureRef.current.dispose();
+        micCaptureRef.current = null;
       }
       if (micSourceRef.current) {
         try {
@@ -1460,9 +1366,6 @@ export function useLiveDuplexVoice(
       if (fallbackCtxRef.current) {
         const ctx = fallbackCtxRef.current;
         fallbackCtxRef.current = null;
-        if (workletLoadedCtxRef.current === ctx) {
-          workletLoadedCtxRef.current = null;
-        }
         try {
           ctx.onstatechange = null;
         } catch {
@@ -1776,10 +1679,6 @@ export function useLiveDuplexVoice(
         if (micSourceRef.current || ctx.state === 'closed') return;
         const micSource = ctx.createMediaStreamSource(micStream);
         micSourceRef.current = micSource;
-        const muteMonitor = ctx.createGain();
-        muteMonitor.gain.value = 0;
-        muteMonitor.connect(ctx.destination);
-        muteMonitorGainRef.current = muteMonitor;
 
         // Speaking-only anti-false-barge-in gate for WebSocket PCM capture:
         // - Whenever the AI is NOT speaking (`!outputActive` and past the 320ms speaker-reverb tail),
@@ -1860,94 +1759,19 @@ export function useLiveDuplexVoice(
           sendFallbackMicPcmBuffer(cachedSilenceBuf);
         };
 
-        let workletActive = false;
-        const attachMicWorklet = () => {
-          const workletNode = new AudioWorkletNode(ctx, 'hi0-live-mic-capture');
-          workletNode.port.onmessage = (
-            ev: MessageEvent<{ pcmBuffer?: ArrayBuffer; rms?: number }>,
-          ) => {
-            if (!workletActive) {
-              workletActive = true;
-              if (legacyProcessorRef.current) {
-                try {
-                  legacyProcessorRef.current.onaudioprocess = null;
-                  legacyProcessorRef.current.disconnect();
-                } catch {
-                  // Ignore
-                }
-                legacyProcessorRef.current = null;
-              }
-            }
-            const rms = typeof ev.data?.rms === 'number' ? ev.data.rms : 0;
-            if (ev.data?.pcmBuffer) {
-              dispatchGatedMicPcm(ev.data.pcmBuffer, rms);
-            }
-          };
-          micSource.connect(workletNode);
-          workletNode.connect(muteMonitor);
-          workletNodeRef.current = workletNode;
-        };
-
-        const attachFallbackMicProcessor = () => {
-          if (
-            legacyProcessorRef.current ||
-            workletActive ||
-            typeof ctx.createScriptProcessor !== 'function'
-          ) {
-            return;
-          }
-          try {
-            const processor = ctx.createScriptProcessor(512, 1, 1);
-            processor.onaudioprocess = (ev: AudioProcessingEvent) => {
-              if (workletActive) return;
-              const channel = ev.inputBuffer.getChannelData(0);
-              const rms = computeRmsEnergy(channel);
-              const pcm16 = downsampleFloat32ToInt16Pcm(
-                channel,
-                ev.inputBuffer.sampleRate,
-                TARGET_INPUT_SAMPLE_RATE_HZ,
-              );
-              if (pcm16.byteLength > 0) {
-                dispatchGatedMicPcm(pcm16.buffer as ArrayBuffer, rms);
-              }
-            };
-            micSource.connect(processor);
-            processor.connect(muteMonitor);
-            legacyProcessorRef.current = processor;
-          } catch {
-            // Ignore if ScriptProcessorNode is unavailable
-          }
-        };
-
-        if (workletLoadedCtxRef.current === ctx && typeof AudioWorkletNode !== 'undefined') {
-          try {
-            workletActive = true;
-            attachMicWorklet();
-          } catch {
-            workletActive = false;
-            attachFallbackMicProcessor();
-          }
-        } else {
-          attachFallbackMicProcessor();
-          if (ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
-            void (async () => {
-              try {
-                await ctx.audioWorklet.addModule(LIVE_MIC_WORKLET_URL);
-                workletLoadedCtxRef.current = ctx;
-                if (
-                  startEpochRef.current !== myEpoch ||
-                  !mountedRef.current ||
-                  fallbackCtxRef.current !== ctx
-                ) {
-                  return;
-                }
-                attachMicWorklet();
-              } catch {
-                // Keep ScriptProcessorNode running seamlessly
-              }
-            })();
-          }
-        }
+        micCaptureRef.current = startLiveMicCapture({
+          audioCtx: ctx,
+          source: micSource,
+          legacyBufferSize: 512,
+          targetSampleRateHz: TARGET_INPUT_SAMPLE_RATE_HZ,
+          isActive: () =>
+            startEpochRef.current === myEpoch &&
+            mountedRef.current &&
+            fallbackCtxRef.current === ctx,
+          onFrame: (pcm, rms) => {
+            dispatchGatedMicPcm(pcm.buffer as ArrayBuffer, rms);
+          },
+        });
       };
 
       const ensureVocalMeterStarted = () => {
@@ -2943,12 +2767,7 @@ export function useLiveDuplexVoice(
                 }
               }
               const nextMicSource = fCtx.createMediaStreamSource(nextStream);
-              if (workletNodeRef.current) {
-                nextMicSource.connect(workletNodeRef.current);
-              }
-              if (legacyProcessorRef.current) {
-                nextMicSource.connect(legacyProcessorRef.current);
-              }
+              micCaptureRef.current?.replaceSource(nextMicSource);
               micSourceRef.current = nextMicSource;
             }
           }
