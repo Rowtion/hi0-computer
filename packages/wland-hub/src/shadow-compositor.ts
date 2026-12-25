@@ -1370,25 +1370,81 @@ export class ShadowCompositor {
   /**
    * Event-driven window change probe: wakes immediately when Wayland reports
    * a window map/unmap/focus change instead of polling on a fixed timer.
+   * When `sinceCommitSeq` is provided, advancing `commitSeq` shortens the
+   * remaining wait to `commitGraceMs` so in-window repaints do not stall for
+   * the full `maxMs` timeout.
    */
-  async waitForWindowChange(maxMs = 150): Promise<boolean> {
+  async waitForWindowChange(
+    maxMs = 150,
+    opts?: { sinceCommitSeq?: number; commitGraceMs?: number },
+  ): Promise<boolean> {
     if (!this.headless || !this.synced || maxMs <= 0) return false;
+    const hasBaseline =
+      typeof opts?.sinceCommitSeq === 'number' && Number.isFinite(opts.sinceCommitSeq);
+    const sinceCommitSeq = hasBaseline ? opts.sinceCommitSeq! : undefined;
+    const commitGraceMs =
+      typeof opts?.commitGraceMs === 'number' && Number.isFinite(opts.commitGraceMs)
+        ? Math.max(0, opts.commitGraceMs)
+        : 15;
+
+    const alreadyCommitted = sinceCommitSeq !== undefined && this.commitSeq > sinceCommitSeq;
+    const initialDelay = alreadyCommitted ? Math.min(maxMs, commitGraceMs) : maxMs;
+    if (initialDelay <= 0) return false;
+
     return await new Promise<boolean>((resolve) => {
       let done = false;
-      const onChange = () => {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const deadline = Date.now() + maxMs;
+
+      const finish = (changed: boolean) => {
         if (done) return;
         done = true;
-        clearTimeout(timer);
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
         this.windowChangeWaiters.delete(onChange);
-        resolve(true);
+        if (onCommit) {
+          this.commitWaiters.delete(onCommit);
+        }
+        resolve(changed);
       };
-      const timer = setTimeout(() => {
-        if (done) return;
-        done = true;
-        this.windowChangeWaiters.delete(onChange);
-        resolve(false);
-      }, maxMs);
+
+      const onChange = () => {
+        finish(true);
+      };
+
+      const onTimeout = () => {
+        finish(false);
+      };
+
+      const onCommit =
+        sinceCommitSeq !== undefined && !alreadyCommitted
+          ? () => {
+              if (done) return;
+              if (this.commitSeq <= sinceCommitSeq) {
+                this.commitWaiters.add(onCommit!);
+                return;
+              }
+              const remaining = Math.max(0, deadline - Date.now());
+              const nextDelay = Math.min(remaining, commitGraceMs);
+              if (timer) {
+                clearTimeout(timer);
+                timer = null;
+              }
+              if (nextDelay <= 0) {
+                finish(false);
+                return;
+              }
+              timer = setTimeout(onTimeout, nextDelay);
+            }
+          : null;
+
+      timer = setTimeout(onTimeout, initialDelay);
       this.windowChangeWaiters.add(onChange);
+      if (onCommit) {
+        this.commitWaiters.add(onCommit);
+      }
     });
   }
 

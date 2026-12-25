@@ -1616,9 +1616,21 @@ export function createMcpRuntime(options: {
     };
   }
 
+  const IN_WINDOW_CONTROL_ROLES = new Set([
+    'check box',
+    'radio button',
+    'toggle button',
+    'text',
+    'entry',
+    'spin button',
+    'slider',
+    'page tab',
+  ]);
+
   async function waitForWindowDelta(
     before: ReturnType<ShadowCompositor['windows']>,
     maxMs = 150,
+    commitSeqBefore?: number,
   ): Promise<{
     opened?: Array<{
       windowId: string;
@@ -1638,12 +1650,15 @@ export function createMcpRuntime(options: {
       (list.find((w) => w.focused)?.key ?? null) !== beforeFocused;
 
     let windowsAfter = shadow.windows();
-    if (!hasChanged(windowsAfter)) {
+    if (!hasChanged(windowsAfter) && maxMs > 0) {
       const shadowWithWait = shadow as ShadowCompositor & {
         waitForWindowChange?: ShadowCompositor['waitForWindowChange'];
       };
       if (typeof shadowWithWait.waitForWindowChange === 'function') {
-        await shadowWithWait.waitForWindowChange(maxMs);
+        await shadowWithWait.waitForWindowChange(
+          maxMs,
+          commitSeqBefore !== undefined ? { sinceCommitSeq: commitSeqBefore } : undefined,
+        );
         windowsAfter = shadow.windows();
       } else {
         const deadline = Date.now() + maxMs;
@@ -3049,6 +3064,7 @@ export function createMcpRuntime(options: {
                 : null;
             if ((action === 'click' || action === 'hover') && atspiPath && vm?.atspiAct) {
               const atspiWindowsBefore = shadow ? shadow.windows() : [];
+              const atspiCommitSeqBefore = shadow?.getCommitSeq?.();
               const res = await vm.atspiAct({
                 path: atspiPath,
                 action: action === 'hover' ? 'focus' : 'click',
@@ -3056,9 +3072,11 @@ export function createMcpRuntime(options: {
                 ...(resolvedNode.name ? { expectedName: resolvedNode.name } : {}),
               });
               if (res.ok) {
+                const normalizedAtspiRole = resolvedNode.role?.trim().toLowerCase() ?? '';
+                const atspiWaitMs = IN_WINDOW_CONTROL_ROLES.has(normalizedAtspiRole) ? 0 : 120;
                 const atspiWindowDelta =
                   shadow && action === 'click'
-                    ? await waitForWindowDelta(atspiWindowsBefore, 120)
+                    ? await waitForWindowDelta(atspiWindowsBefore, atspiWaitMs, atspiCommitSeqBefore)
                     : undefined;
                 return makeOk(
                   {
@@ -3289,6 +3307,7 @@ export function createMcpRuntime(options: {
                 : undefined,
           });
           const windowsBefore = shadow.windows();
+          const commitSeqBefore = shadow.getCommitSeq?.();
 
           if (action === 'click' || action === 'dblclick') {
             if (cx === undefined || cy === undefined) {
@@ -3339,7 +3358,7 @@ export function createMcpRuntime(options: {
 
           const windowDelta =
             action === 'press' || action === 'click' || action === 'dblclick'
-              ? await waitForWindowDelta(windowsBefore, 140)
+              ? await waitForWindowDelta(windowsBefore, 140, commitSeqBefore)
               : undefined;
 
           return makeOk(
@@ -3934,6 +3953,7 @@ export function createMcpRuntime(options: {
           emitPointerHighlight({ windowKey: focused.win?.key });
           const trackDelta = action === 'click' || action === 'dblclick' || action === 'key';
           const ptrWindowsBefore = trackDelta ? shadow.windows() : [];
+          const ptrCommitSeqBefore = trackDelta ? shadow.getCommitSeq?.() : undefined;
 
           await shadow.pointerAction({
             action: action as 'move' | 'click' | 'dblclick' | 'down' | 'up' | 'wheel' | 'drag' | 'key',
@@ -3948,7 +3968,7 @@ export function createMcpRuntime(options: {
           });
 
           const ptrWindowDelta = trackDelta
-            ? await waitForWindowDelta(ptrWindowsBefore, 140)
+            ? await waitForWindowDelta(ptrWindowsBefore, 140, ptrCommitSeqBefore)
             : undefined;
 
           return makeOk({
