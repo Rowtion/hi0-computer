@@ -12,12 +12,10 @@ import {
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
 import { AnimatePresence, m, useReducedMotion } from 'motion/react';
 import { isSettingsRouteId, type SettingsRouteId } from '@hi0/protocol';
 import { Badge, Button, ChromeButton, Dialog, DialogContent, RadioGroup, SegmentedControl, useLiveAnnouncer } from '../ui';
 import { Hi0ComputerMark } from '../components/Hi0BootLogo';
-import { OverlayDragStrip } from '../components/OverlayDragStrip';
 import { SurfaceErrorBoundary } from '../components/SurfaceErrorBoundary';
 import { RollingNumber } from '../agent-island';
 import { useActionFeedback } from '../lib/action-feedback';
@@ -329,25 +327,18 @@ export function SettingsModal({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      {typeof document !== 'undefined' ? (
-        createPortal(<OverlayDragStrip zIndex={4452} />, document.body)
-      ) : (
-        <OverlayDragStrip zIndex={4452} />
-      )}
       <DialogContent
         layout="sheet"
         hideHeader
         title={t('settings.dialogAria')}
         aria-label={t('settings.dialogAria')}
         overlayClassName="hi0-macset-backdrop"
+        dragStripZIndex={4452}
         className="hi0-macset-shell"
         onEscapeKeyDown={(ev) => ev.preventDefault()}
         onPointerDownOutside={(ev) => {
           const target = (ev.detail?.originalEvent?.target ?? ev.target) as HTMLElement | null;
-          if (
-            target?.closest?.('.hi0-overlay-drag-strip') ||
-            target?.closest?.('.hi0-stmp__popover')
-          ) {
+          if (target?.closest?.('.hi0-stmp__popover')) {
             ev.preventDefault();
           }
         }}
