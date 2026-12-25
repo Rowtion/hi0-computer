@@ -5,6 +5,7 @@ import {
   computeOnboardingErrorVisibility,
   parseBootstrapStartResponse,
   requestBootstrapStart,
+  runOnboardingPrewarm,
   shouldClearBootstrapStartError,
   type RuntimeBootstrapSnapshot,
 } from '../src/onboarding/bootstrap-start';
@@ -303,4 +304,137 @@ test('awaitAgentChangedRefresh handles missing, sync, and failing refreshStatus 
     unlockedAfterThrow = true;
   }
   assert.equal(unlockedAfterThrow, true);
+});
+
+test('runOnboardingPrewarm fires POST /api/system/bootstrap/start before slow GET /api/status resolves', async () => {
+  const events: string[] = [];
+  let resolveStatus!: (res: { ok: boolean; json: () => Promise<unknown> }) => void;
+  const statusPromise = new Promise<{ ok: boolean; json: () => Promise<unknown> }>((resolve) => {
+    resolveStatus = resolve;
+  });
+
+  let prewarmStarted = false;
+  let confirmed = false;
+  let latestBootstrap: RuntimeBootstrapSnapshot | null = null;
+  let selectedDir = '';
+  let vmAlreadyLiveCalls = 0;
+
+  await runOnboardingPrewarm({
+    fetchFn: async (input, init) => {
+      events.push(`${init?.method ?? 'GET'} ${input}`);
+      if (input === '/api/status') {
+        return statusPromise;
+      }
+      if (input === '/api/system/bootstrap') {
+        return {
+          ok: true,
+          json: async () => ({ ok: true, bootstrap: makeSnapshot({ phase: 'idle', ready: false }) }),
+        };
+      }
+      if (input === '/api/system/bootstrap/start') {
+        assert.equal(init?.method, 'POST');
+        assert.equal(init?.body, JSON.stringify({ forceRetry: false }));
+        return {
+          ok: true,
+          json: async () => ({
+            ok: true,
+            bootstrap: makeSnapshot({ phase: 'checking', ready: false }),
+          }),
+        };
+      }
+      throw new Error(`Unexpected fetch: ${input}`);
+    },
+    isCancelled: () => false,
+    hasStartedPrewarm: () => prewarmStarted,
+    markPrewarmStarted: () => {
+      prewarmStarted = true;
+    },
+    spaceInitialized: false,
+    targetDir: '/Users/alice/Hi0',
+    selectSpaceDir: async (dir) => {
+      events.push(`selectSpaceDir ${dir}`);
+      return { ok: true, spaceDir: dir };
+    },
+    onSpaceSelected: (dir) => {
+      selectedDir = dir;
+    },
+    onBootstrap: (snap) => {
+      latestBootstrap = snap;
+    },
+    onClearWsError: () => {},
+    onClearBootstrapStartError: () => {},
+    onConfirmed: () => {
+      confirmed = true;
+    },
+    onVmAlreadyLive: () => {
+      vmAlreadyLiveCalls += 1;
+    },
+  });
+
+  // POST /api/system/bootstrap/start MUST have already fired while GET /api/status is still pending
+  assert.ok(events.includes('POST /api/system/bootstrap/start'));
+  assert.equal(selectedDir, '/Users/alice/Hi0');
+  assert.equal(confirmed, true);
+  assert.equal((latestBootstrap as RuntimeBootstrapSnapshot | null)?.phase, 'checking');
+  assert.equal(vmAlreadyLiveCalls, 0);
+
+  // When slow GET /api/status later resolves reporting a live VM, onboarding transitions directly to ready
+  resolveStatus({
+    ok: true,
+    json: async () => ({ ok: true, vm: { waylandReady: true, vmRunning: true } }),
+  });
+  await new Promise((r) => setTimeout(r, 0));
+
+  assert.equal(vmAlreadyLiveCalls, 1);
+  assert.equal(
+    events.filter((e) => e === 'POST /api/system/bootstrap/start').length,
+    1,
+    'must never duplicate POST /api/system/bootstrap/start',
+  );
+});
+
+test('runOnboardingPrewarm skips POST /api/system/bootstrap/start when blocked for recovery or already started', async () => {
+  const startCalls: string[] = [];
+  let prewarmStarted = false;
+
+  await runOnboardingPrewarm({
+    fetchFn: async (input, init) => {
+      if (input === '/api/system/bootstrap/start') {
+        startCalls.push(`${init?.method ?? 'GET'} ${input}`);
+        return { ok: true, json: async () => ({ ok: true }) };
+      }
+      if (input === '/api/system/bootstrap') {
+        return {
+          ok: true,
+          json: async () => ({
+            ok: true,
+            bootstrap: makeSnapshot({ phase: 'need_container_cli', ready: false }),
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({ ok: true, vm: { waylandReady: false, vmRunning: false } }),
+      };
+    },
+    isCancelled: () => false,
+    hasStartedPrewarm: () => prewarmStarted,
+    markPrewarmStarted: () => {
+      prewarmStarted = true;
+    },
+    spaceInitialized: true,
+    targetDir: '/Users/alice/Hi0',
+    selectSpaceDir: async (dir) => ({ ok: true, spaceDir: dir }),
+    onSpaceSelected: () => {},
+    onBootstrap: () => {},
+    onClearWsError: () => {},
+    onClearBootstrapStartError: () => {},
+    onConfirmed: () => {},
+    onVmAlreadyLive: () => {
+      throw new Error('should not transition to ready when blocked for recovery');
+    },
+  });
+
+  assert.equal(startCalls.length, 0);
+  assert.equal(prewarmStarted, true);
 });

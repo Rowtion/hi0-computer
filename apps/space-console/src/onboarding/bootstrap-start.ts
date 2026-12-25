@@ -189,3 +189,168 @@ export async function awaitAgentChangedRefresh(
     // Non-fatal: key verification already succeeded; still unlock wake controls
   }
 }
+
+/**
+ * Coordinates Act 0 onboarding startup so `selectSpaceDir` and
+ * `POST /api/system/bootstrap/start` fire immediately after reading the fast
+ * in-memory `GET /api/system/bootstrap` snapshot instead of blocking behind
+ * `GET /api/status` (which triggers cold VM probes on Windows WSL2).
+ *
+ * `GET /api/status` runs in parallel and reconciles asynchronously: if it
+ * reports an already-live VM, onboarding transitions directly to `ready`
+ * without duplicating `POST /api/system/bootstrap/start` calls.
+ */
+export async function runOnboardingPrewarm(options: {
+  fetchFn: BootstrapStartFetch;
+  isCancelled: () => boolean;
+  hasStartedPrewarm: () => boolean;
+  markPrewarmStarted: () => void;
+  spaceInitialized: boolean;
+  targetDir: string;
+  selectSpaceDir: (dir: string) => Promise<{ ok: boolean; spaceDir?: string }>;
+  onSpaceSelected: (resolvedDir: string) => void;
+  onBootstrap: (snapshot: RuntimeBootstrapSnapshot) => void;
+  onClearWsError: () => void;
+  onClearBootstrapStartError: () => void;
+  onConfirmed: () => void;
+  onVmAlreadyLive: (existingBootstrap: RuntimeBootstrapSnapshot | null) => void;
+}): Promise<void> {
+  const {
+    fetchFn,
+    isCancelled,
+    hasStartedPrewarm,
+    markPrewarmStarted,
+    spaceInitialized,
+    targetDir,
+    selectSpaceDir,
+    onSpaceSelected,
+    onBootstrap,
+    onClearWsError,
+    onClearBootstrapStartError,
+    onConfirmed,
+    onVmAlreadyLive,
+  } = options;
+
+  let vmAlreadyLive = false;
+  let bootData: { ok?: boolean; bootstrap?: RuntimeBootstrapSnapshot } | null = null;
+  let bootResolved = false;
+
+  const isBlockedForRecovery = (snapshot: RuntimeBootstrapSnapshot | undefined): boolean =>
+    snapshot?.phase === 'error' ||
+    snapshot?.phase === 'need_container_cli' ||
+    Boolean(snapshot?.needsReboot);
+
+  const reconcileLiveVm = (): void => {
+    if (isCancelled() || !vmAlreadyLive) return;
+    if (isBlockedForRecovery(bootData?.bootstrap)) return;
+    if (bootData?.ok && bootData.bootstrap) {
+      if (!bootData.bootstrap.ready) {
+        onVmAlreadyLive(bootData.bootstrap);
+      }
+      return;
+    }
+    onVmAlreadyLive(null);
+  };
+
+  // Start GET /api/status in parallel without blocking bootstrap prewarm.
+  const statusPromise = Promise.resolve()
+    .then(() => fetchFn('/api/status'))
+    .then((r) =>
+      r.ok
+        ? (r.json().catch(() => null) as Promise<{
+            ok?: boolean;
+            vm?: { waylandReady?: boolean; vmRunning?: boolean };
+          } | null>)
+        : null,
+    )
+    .catch(() => null)
+    .then((statusData) => {
+      if (statusData?.ok && (statusData.vm?.waylandReady || statusData.vm?.vmRunning)) {
+        vmAlreadyLive = true;
+        if (bootResolved) {
+          reconcileLiveVm();
+        }
+      }
+    });
+
+  // Read the fast in-memory bootstrap state first.
+  bootData = await Promise.resolve()
+    .then(() => fetchFn('/api/system/bootstrap'))
+    .then((r) =>
+      r.ok
+        ? (r.json().catch(() => null) as Promise<{
+            ok?: boolean;
+            bootstrap?: RuntimeBootstrapSnapshot;
+          } | null>)
+        : null,
+    )
+    .catch(() => null);
+  bootResolved = true;
+
+  if (isCancelled()) return;
+
+  if (vmAlreadyLive) {
+    if (!isBlockedForRecovery(bootData?.bootstrap)) {
+      reconcileLiveVm();
+      return;
+    }
+  }
+
+  if (bootData?.ok && bootData.bootstrap) {
+    onBootstrap(bootData.bootstrap);
+    if (bootData.bootstrap.phase !== 'idle' || bootData.bootstrap.needsReboot) {
+      onClearWsError();
+      if (shouldClearBootstrapStartError(bootData.bootstrap)) {
+        onClearBootstrapStartError();
+      }
+      onConfirmed();
+    }
+  }
+
+  // Silent prewarm: auto-initialize default visible space dir and start container bootstrap
+  // immediately when bootstrap is idle (or absent) and not blocked for recovery.
+  if (!hasStartedPrewarm()) {
+    markPrewarmStarted();
+    const trimmedTargetDir = targetDir.trim();
+    if (!spaceInitialized && trimmedTargetDir) {
+      const selRes = await selectSpaceDir(trimmedTargetDir).catch(() => ({ ok: false as const }));
+      if (!isCancelled() && selRes.ok) {
+        onSpaceSelected(selRes.spaceDir || trimmedTargetDir);
+      }
+    }
+    if (!isCancelled()) {
+      onConfirmed();
+      const initialPhase = bootData?.bootstrap?.phase;
+      const alreadyBlockedForRecovery = isBlockedForRecovery(bootData?.bootstrap);
+      const shouldStartBootstrap =
+        !vmAlreadyLive &&
+        !bootData?.bootstrap?.ready &&
+        !alreadyBlockedForRecovery &&
+        (initialPhase === undefined || initialPhase === 'idle');
+      if (shouldStartBootstrap) {
+        const startRes = await fetchFn('/api/system/bootstrap/start', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ forceRetry: false }),
+        }).catch(() => null);
+        const started = startRes
+          ? ((await startRes.json().catch(() => null)) as {
+              ok?: boolean;
+              bootstrap?: RuntimeBootstrapSnapshot;
+            } | null)
+          : null;
+        if (
+          !isCancelled() &&
+          started?.ok &&
+          started.bootstrap &&
+          (!vmAlreadyLive || started.bootstrap.ready)
+        ) {
+          onBootstrap(started.bootstrap);
+        }
+      }
+    }
+  }
+
+  // Keep statusPromise observed (never rejects) without delaying prewarm above.
+  void statusPromise;
+}
