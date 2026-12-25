@@ -555,9 +555,12 @@ export function DesktopEntryLayer({
     startClientY: number;
     originX: number;
     originY: number;
+    sizes: Record<DesktopCardId, { w: number; h: number }>;
+    viewport: { w: number; h: number };
     moved: boolean;
     rafId: number;
     pending: CardPoint | null;
+    lastPoint: CardPoint | null;
   } | null>(null);
 
   const pingCardGlass = useCallback((id?: DesktopCardId) => {
@@ -690,17 +693,20 @@ export function DesktopEntryLayer({
 
   const allDesktopApps = useMemo(() => selectDesktopClusterApps(apps), [apps]);
 
-  // Global window pointer listeners while a drag session is active
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-
-    const getCardSize = (id: DesktopCardId) => {
+  const getCurrentCardSizes = useCallback((): Record<DesktopCardId, { w: number; h: number }> => {
+    const measure = (id: DesktopCardId) => {
       const el = cardSlotRefs.current[id];
       return {
         w: el?.offsetWidth || CARD_WIDTH,
         h: el?.offsetHeight || DEFAULT_CARD_HEIGHT[id],
       };
     };
+    return { tasks: measure('tasks'), apps: measure('apps') };
+  }, []);
+
+  // Global window pointer listeners while a drag session is active
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
 
     const flushMove = () => {
       const sess = dragSessionRef.current;
@@ -708,12 +714,16 @@ export function DesktopEntryLayer({
       sess.rafId = 0;
       const nextPoint = sess.pending;
       sess.pending = null;
-      const id = sess.id;
-      setLayout((prev) => {
-        if (prev[id].x === nextPoint.x && prev[id].y === nextPoint.y) return prev;
-        return { ...prev, [id]: nextPoint };
-      });
-      window.requestAnimationFrame(() => pingCardGlass(id));
+      if (sess.lastPoint && sess.lastPoint.x === nextPoint.x && sess.lastPoint.y === nextPoint.y) {
+        return;
+      }
+      sess.lastPoint = nextPoint;
+      const slotEl = cardSlotRefs.current[sess.id];
+      if (slotEl) {
+        const tx = nextPoint.x - sess.originX;
+        const ty = nextPoint.y - sess.originY;
+        slotEl.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(1.018)`;
+      }
     };
 
     const onPointerMove = (ev: PointerEvent) => {
@@ -726,14 +736,13 @@ export function DesktopEntryLayer({
         sess.moved = true;
         setDraggingId(sess.id);
       }
-      const vp = { w: window.innerWidth, h: window.innerHeight };
       const siblingId: DesktopCardId = sess.id === 'tasks' ? 'apps' : 'tasks';
       const snapped = snapDesktopCardPosition(
         { x: sess.originX + dx, y: sess.originY + dy },
-        getCardSize(sess.id),
+        sess.sizes[sess.id],
         layoutRef.current[siblingId],
-        getCardSize(siblingId),
-        vp,
+        sess.sizes[siblingId],
+        sess.viewport,
       );
       sess.pending = snapped;
       if (!sess.rafId) {
@@ -750,21 +759,26 @@ export function DesktopEntryLayer({
       }
       const finalId = sess.id;
       const didMove = sess.moved;
-      const pending = sess.pending;
+      const finalPoint = sess.pending ?? sess.lastPoint;
+      const cachedSizes = sess.sizes;
+      const cachedViewport = sess.viewport;
+      const slotEl = cardSlotRefs.current[finalId];
+      if (slotEl) {
+        slotEl.style.transform = '';
+      }
       dragSessionRef.current = null;
       setDraggingId(null);
 
       if (didMove) {
         suppressClickUntilRef.current = performance.now() + 220;
-        const baseLayout = pending
-          ? { ...layoutRef.current, [finalId]: pending }
+        const baseLayout = finalPoint
+          ? { ...layoutRef.current, [finalId]: finalPoint }
           : layoutRef.current;
-        const vp = { w: window.innerWidth, h: window.innerHeight };
         const siblingId: DesktopCardId = finalId === 'tasks' ? 'apps' : 'tasks';
         const nextLayout = resolveDesktopCardOverlap(
           baseLayout,
-          { tasks: getCardSize('tasks'), apps: getCardSize('apps') },
-          vp,
+          cachedSizes,
+          cachedViewport,
           siblingId,
         );
         setLayout(nextLayout);
@@ -778,6 +792,17 @@ export function DesktopEntryLayer({
     window.addEventListener('pointerup', finishDrag);
     window.addEventListener('pointercancel', finishDrag);
     return () => {
+      const sess = dragSessionRef.current;
+      if (sess) {
+        if (sess.rafId) {
+          window.cancelAnimationFrame(sess.rafId);
+        }
+        const slotEl = cardSlotRefs.current[sess.id];
+        if (slotEl) {
+          slotEl.style.transform = '';
+        }
+        dragSessionRef.current = null;
+      }
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', finishDrag);
       window.removeEventListener('pointercancel', finishDrag);
@@ -794,27 +819,22 @@ export function DesktopEntryLayer({
         startClientY: ev.clientY,
         originX: layoutRef.current[id].x,
         originY: layoutRef.current[id].y,
+        sizes: getCurrentCardSizes(),
+        viewport:
+          typeof window !== 'undefined'
+            ? { w: window.innerWidth, h: window.innerHeight }
+            : { w: 1440, h: 900 },
         moved: false,
         rafId: 0,
         pending: null,
+        lastPoint: null,
       };
     },
-    [receded],
+    [receded, getCurrentCardSizes],
   );
 
   const isClickSuppressed = () =>
     typeof performance !== 'undefined' && performance.now() < suppressClickUntilRef.current;
-
-  const getCurrentCardSizes = useCallback((): Record<DesktopCardId, { w: number; h: number }> => {
-    const measure = (id: DesktopCardId) => {
-      const el = cardSlotRefs.current[id];
-      return {
-        w: el?.offsetWidth || CARD_WIDTH,
-        h: el?.offsetHeight || DEFAULT_CARD_HEIGHT[id],
-      };
-    };
-    return { tasks: measure('tasks'), apps: measure('apps') };
-  }, []);
 
   const handleSelectCardPreset = useCallback(
     (cardId: DesktopCardId, preset: DesktopCardPresetSlot) => {
@@ -883,6 +903,11 @@ export function DesktopEntryLayer({
   const visibleApps = hasMoreApps ? allDesktopApps.slice(0, 3) : allDesktopApps.slice(0, 4);
   const glassTint = wallpaperTone === 'light' ? 0.85 : 0.72;
   const glassOptics = wallpaperTone === 'light' ? LIQUID_CARD_OPTICS_LIGHT : LIQUID_CARD_OPTICS_DARK;
+
+  const activeTasksPreset =
+    placementMenuCardId === 'tasks' ? resolveActiveCardPreset('tasks') : null;
+  const activeAppsPreset =
+    placementMenuCardId === 'apps' ? resolveActiveCardPreset('apps') : null;
 
   const markThumbFailed = (relPath: string) => {
     setFailedThumbs((prev) => (prev[relPath] ? prev : { ...prev, [relPath]: true }));
@@ -992,7 +1017,7 @@ export function DesktopEntryLayer({
               ...DESKTOP_CARD_PRESET_ORDER.map((preset) => ({
                 id: preset,
                 label: t(DESKTOP_CARD_PRESET_LABEL_KEY[preset]),
-                checked: resolveActiveCardPreset('tasks') === preset,
+                checked: activeTasksPreset === preset,
                 dataSlot: preset,
                 onSelect: () => handleSelectCardPreset('tasks', preset),
               })),
@@ -1209,7 +1234,7 @@ export function DesktopEntryLayer({
               ...DESKTOP_CARD_PRESET_ORDER.map((preset) => ({
                 id: preset,
                 label: t(DESKTOP_CARD_PRESET_LABEL_KEY[preset]),
-                checked: resolveActiveCardPreset('apps') === preset,
+                checked: activeAppsPreset === preset,
                 dataSlot: preset,
                 onSelect: () => handleSelectCardPreset('apps', preset),
               })),
