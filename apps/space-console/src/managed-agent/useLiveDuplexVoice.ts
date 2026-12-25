@@ -221,6 +221,7 @@ interface LiveVoiceBootstrapSignal {
   dawnAppliedAt: number | null;
   userInteractionCount: number;
   assistantTurnCompletedCount: number;
+  micDeniedAt: number | null;
 }
 
 export interface UseLiveDuplexVoiceOptions {
@@ -914,6 +915,7 @@ export function useLiveDuplexVoice(
     dawnAppliedAt: null,
     userInteractionCount: 0,
     assistantTurnCompletedCount: 0,
+    micDeniedAt: null,
   });
 
   const isOutputCurrentlyActive = useCallback((): boolean => {
@@ -1554,6 +1556,7 @@ export function useLiveDuplexVoice(
           dawnAppliedAt: null,
           userInteractionCount: 0,
           assistantTurnCompletedCount: 0,
+          micDeniedAt: null,
         });
       }
       setError(null);
@@ -2816,8 +2819,12 @@ export function useLiveDuplexVoice(
           // preserve the open Live WebSocket, speaker audio output, and subtitles so the user
           // hears the greeting and can reply via the bottom capsule composer without getting stuck.
           sendClientAudioDiag('mic_denied_bootstrap_fallback');
+          setBootstrapSignal((prev) => ({
+            ...prev,
+            micDeniedAt: Date.now(),
+          }));
           ensureVocalMeterStarted();
-          void activateWebSocketFallback('bootstrap_mic_denied', useWebRtcPrimary);
+          await activateWebSocketFallback('bootstrap_mic_denied', useWebRtcPrimary);
           return;
         }
         releaseAllResources();

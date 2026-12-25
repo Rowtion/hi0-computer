@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { register } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -7,9 +8,33 @@ import {
   BOOTSTRAP_TRY_MISSIONS,
   DAWN_ABYSS_GREETING_BEAT_MS,
   DAWN_REVEAL_DURATION_MS,
+  hasCompletedBootstrapFirstTurn,
+  resolveBootstrapCapsuleSubmitAction,
   shouldTriggerDawnReveal,
   stripOnboardingQueryParam,
 } from '../src/onboarding/voice-bootstrap-state';
+
+const assetLoaderSource = `
+export async function load(url, context, nextLoad) {
+  if (/\\.(svg|png|webp|jpg|jpeg|ico)(\\?.*)?$/i.test(url)) {
+    return {
+      format: 'module',
+      shortCircuit: true,
+      source: 'export default ' + JSON.stringify(url) + ';',
+    };
+  }
+  if (/\\.css(\\?.*)?$/i.test(url)) {
+    return {
+      format: 'module',
+      shortCircuit: true,
+      source: 'export default {};',
+    };
+  }
+  return nextLoad(url, context);
+}
+`;
+
+register(`data:text/javascript,${encodeURIComponent(assetLoaderSource)}`);
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SRC = resolve(HERE, '../src');
@@ -206,4 +231,169 @@ test('Single-Orb / Single-Voice-Hook architecture invariants hold across App, Sp
   assert.ok(voiceSrc.includes('const inSpeakerGuardWindow ='));
   assert.ok(voiceSrc.includes('if (!inSpeakerGuardWindow)'));
   assert.ok(voiceSrc.includes('dispatchGatedMicPcm'));
+});
+
+test('Spirit Orb mouse/trackpad clicks activate voice during abyss without enabling drag gestures', async () => {
+  const { shouldOrbClickToggleVoice } = await import('../src/managed-agent/SpiritOrbDock.js');
+  const dockSrc = readFileSync(resolve(SRC, 'managed-agent/SpiritOrbDock.tsx'), 'utf8');
+
+  // Mouse/trackpad click (`detail > 0`) during abyss (`allowPointerClick: true`) toggles/retries Live Voice
+  assert.equal(
+    shouldOrbClickToggleVoice({
+      detail: 1,
+      handledByPointer: false,
+      nowMs: 5_000,
+      guardUntilMs: 0,
+      documentHidden: false,
+      liveVoiceActive: false,
+      allowPointerClick: true,
+    }),
+    true,
+  );
+
+  // Outside abyss (`allowPointerClick` omitted/false), stray mouse clicks without pointerdown remain blocked
+  assert.equal(
+    shouldOrbClickToggleVoice({
+      detail: 1,
+      handledByPointer: false,
+      nowMs: 5_000,
+      guardUntilMs: 0,
+      documentHidden: false,
+      liveVoiceActive: false,
+    }),
+    false,
+  );
+
+  // Guard cooldown and hidden-tab checks still apply during abyss
+  assert.equal(
+    shouldOrbClickToggleVoice({
+      detail: 1,
+      handledByPointer: false,
+      nowMs: 1_200,
+      guardUntilMs: 1_500,
+      documentHidden: false,
+      liveVoiceActive: false,
+      allowPointerClick: true,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldOrbClickToggleVoice({
+      detail: 1,
+      handledByPointer: false,
+      nowMs: 5_000,
+      guardUntilMs: 0,
+      documentHidden: true,
+      liveVoiceActive: false,
+      allowPointerClick: true,
+    }),
+    false,
+  );
+
+  // Dragging remains disabled during abyss/revealing while pointer & click handlers toggle voice cleanly
+  const pointerMoveIdx = dockSrc.indexOf('const handleOrbPointerMove =');
+  assert.ok(pointerMoveIdx >= 0);
+  assert.ok(dockSrc.slice(pointerMoveIdx, pointerMoveIdx + 120).includes('if (isAbyssOrRevealing) return;'));
+  assert.ok(dockSrc.includes('allowPointerClick: isAbyssOrRevealing'));
+});
+
+test('Finalized assistant transcript completes bootstrap first turn even when silentMode is false or playback stalls', () => {
+  // Never complete mid-greeting while speaking with zero finalized assistant turns
+  assert.equal(
+    hasCompletedBootstrapFirstTurn({
+      phase: 'abyss',
+      status: 'speaking',
+      hasSpoken: true,
+      assistantTurnCompletedCount: 0,
+    }),
+    false,
+  );
+
+  // Finalized assistant transcript completes first turn even if playback stalled in speaking state
+  const firstTurnCompleted = hasCompletedBootstrapFirstTurn({
+    phase: 'abyss',
+    status: 'speaking',
+    hasSpoken: true,
+    assistantTurnCompletedCount: 1,
+  });
+  assert.equal(firstTurnCompleted, true);
+
+  // Combined with runtimeReady, dawn reveal runs cleanly
+  assert.equal(
+    shouldTriggerDawnReveal({
+      phase: 'abyss',
+      runtimeReady: true,
+      greetingBeatElapsed: false,
+      firstTurnCompleted,
+      identitySaved: false,
+      dawnApplied: false,
+    }),
+    true,
+  );
+
+  // Healthy voice transition (speaking -> listening/idle) also completes first turn
+  assert.equal(
+    hasCompletedBootstrapFirstTurn({
+      phase: 'abyss',
+      status: 'listening',
+      hasSpoken: true,
+      assistantTurnCompletedCount: 0,
+    }),
+    true,
+  );
+
+  // Outside abyss phase, first-turn detector stays false
+  assert.equal(
+    hasCompletedBootstrapFirstTurn({
+      phase: 'docked_missions',
+      status: 'idle',
+      hasSpoken: true,
+      assistantTurnCompletedCount: 1,
+    }),
+    false,
+  );
+
+  const dockSrc = readFileSync(resolve(SRC, 'managed-agent/SpiritOrbDock.tsx'), 'utf8');
+  assert.ok(dockSrc.includes('hasCompletedBootstrapFirstTurn('));
+  assert.equal(
+    dockSrc.includes('assistantTurnCompletedCount >= 1 && liveVoice.silentMode'),
+    false,
+  );
+});
+
+test('Inactive-voice bottom capsule submit exits abyss, and recovery controls & mic-denied speaker meter are wired', () => {
+  assert.equal(resolveBootstrapCapsuleSubmitAction({ liveVoiceActive: true }), 'live_text_turn');
+  assert.equal(
+    resolveBootstrapCapsuleSubmitAction({ liveVoiceActive: false }),
+    'prompt_and_exit_abyss',
+  );
+
+  const dockSrc = readFileSync(resolve(SRC, 'managed-agent/SpiritOrbDock.tsx'), 'utf8');
+  const voiceSrc = readFileSync(resolve(SRC, 'managed-agent/useLiveDuplexVoice.ts'), 'utf8');
+
+  // Inactive-voice bottom capsule submit dispatches prompt AND exits abyss
+  const submitIdx = dockSrc.indexOf('const submitWithMode = useCallback(');
+  const handleSubmitIdx = dockSrc.indexOf('const handleSubmit = useCallback(');
+  assert.ok(submitIdx >= 0 && handleSubmitIdx > submitIdx);
+  const submitSlice = dockSrc.slice(submitIdx, handleSubmitIdx);
+  assert.ok(submitSlice.includes('resolveBootstrapCapsuleSubmitAction'));
+  assert.ok(submitSlice.includes('onSendPrompt(finalPromptText, resolvedMode'));
+  assert.ok(submitSlice.includes('onCompleteVoiceBootstrap?.()'));
+
+  // Visible Continue to desktop control during abyss + Retry Voice and Continue to desktop in non-API-key voice error alert
+  assert.ok(dockSrc.includes('className="hi0-spirit-bootstrap-exit"'));
+  const alertIdx = dockSrc.indexOf('className="hi0-spirit-dock__voice-alert"');
+  assert.ok(alertIdx >= 0);
+  const alertSlice = dockSrc.slice(alertIdx, alertIdx + 1800);
+  assert.ok(alertSlice.includes("t('managed.voice.retry')"));
+  assert.ok(alertSlice.includes("t('onboarding.voice.continueToDesktop')"));
+
+  // Mic denial during bootstrap starts vocal meter speaker RMS loop and records micDeniedAt to focus bottom capsule
+  const micDeniedIdx = voiceSrc.indexOf("sendClientAudioDiag('mic_denied_bootstrap_fallback')");
+  assert.ok(micDeniedIdx >= 0);
+  const micDeniedSlice = voiceSrc.slice(micDeniedIdx, micDeniedIdx + 420);
+  assert.ok(micDeniedSlice.includes('micDeniedAt: Date.now()'));
+  assert.ok(micDeniedSlice.includes('ensureVocalMeterStarted()'));
+  assert.ok(micDeniedSlice.includes("await activateWebSocketFallback('bootstrap_mic_denied', useWebRtcPrimary)"));
+  assert.ok(dockSrc.includes('liveVoice.bootstrapSignal.micDeniedAt !== null'));
 });
