@@ -632,6 +632,11 @@ interface StagedDirectoryRestore {
   rollback: () => Promise<void>;
 }
 
+export interface RuntimeSnapshotRestoreTransaction {
+  commit: () => Promise<void>;
+  rollback: () => Promise<void>;
+}
+
 export async function restoreDirectoryTreeStaged(
   snapshotSourceDir: string,
   targetDir: string,
@@ -648,6 +653,8 @@ export async function restoreDirectoryTreeStaged(
   const backupDir = join(parent, `.hi0-restore-backup-${token}`);
   let swapped = false;
   let hadExisting = false;
+  let committed = false;
+  let rolledBack = false;
 
   try {
     await copyDirectoryTreeSafe(snapshotSourceDir, stagedDir, options);
@@ -675,6 +682,8 @@ export async function restoreDirectoryTreeStaged(
 
   return {
     commit: async () => {
+      if (!swapped || committed || rolledBack) return;
+      committed = true;
       if (existsSync(backupDir)) {
         try {
           await fsp.rm(backupDir, { recursive: true, force: true });
@@ -684,7 +693,11 @@ export async function restoreDirectoryTreeStaged(
       }
     },
     rollback: async () => {
-      if (!swapped) return;
+      if (!swapped || committed || rolledBack) return;
+      if (hadExisting && !existsSync(backupDir)) {
+        return;
+      }
+      rolledBack = true;
       try {
         await fsp.rm(resolvedTarget, { recursive: true, force: true });
       } catch {
@@ -1249,11 +1262,14 @@ export abstract class BaseHttpGuestVmDriver {
   protected abstract restoreRuntimeSnapshotUnlocked(
     manifest: VmSnapshotInfo,
     snapshotDir: string,
-  ): Promise<void>;
+  ): Promise<RuntimeSnapshotRestoreTransaction>;
   protected abstract deleteRuntimeSnapshotUnlocked(
     manifest: VmSnapshotInfo,
     snapshotDir: string,
   ): Promise<void>;
+  protected async pruneOrphanSnapshotImagesUnlocked(): Promise<string[]> {
+    return [];
+  }
   protected abstract buildShellExecSpec(
     command: string,
     resolvedCwd: string,
@@ -3059,10 +3075,21 @@ export abstract class BaseHttpGuestVmDriver {
 
     this.ensureHostDirs();
     await this.ensureSystemStarted();
+    try {
+      await this.pruneOrphanSnapshotImagesUnlocked();
+    } catch {
+      // Best-effort orphan image sweep
+    }
     mkdirSync(snapshotDir, { recursive: true });
 
+    let createdRuntimeSnap: {
+      artifactType: VmSnapshotArtifactType;
+      artifactRef: string;
+      runtimeBytes: number;
+    } | null = null;
     try {
       const runtimeSnap = await this.createRuntimeSnapshotUnlocked(id, snapshotDir);
+      createdRuntimeSnap = runtimeSnap;
       const remainingHostBudgetBytes = Math.max(
         0,
         limits.maxTotalBytes - limits.totalBytes - Math.max(0, runtimeSnap.runtimeBytes),
@@ -3113,6 +3140,24 @@ export abstract class BaseHttpGuestVmDriver {
       renameSync(tmpManifest, finalManifest);
       return manifest;
     } catch (err) {
+      if (createdRuntimeSnap) {
+        const partialManifest: VmSnapshotInfo = {
+          id,
+          name,
+          runtime: this.runtime,
+          vmName: this.vmName,
+          createdAt: new Date().toISOString(),
+          sizeBytes: Math.max(0, createdRuntimeSnap.runtimeBytes),
+          includesWorkspace: includeWorkspace,
+          artifactType: createdRuntimeSnap.artifactType,
+          artifactRef: createdRuntimeSnap.artifactRef,
+        };
+        try {
+          await this.deleteRuntimeSnapshotUnlocked(partialManifest, snapshotDir);
+        } catch {
+          // Best-effort cleanup of created runtime artifact; never mask primary error
+        }
+      }
       try {
         await fsp.rm(snapshotDir, { recursive: true, force: true });
       } catch {
@@ -3120,6 +3165,10 @@ export abstract class BaseHttpGuestVmDriver {
       }
       throw err;
     }
+  }
+
+  async pruneOrphanSnapshotImages(): Promise<string[]> {
+    return this.runSerializedLifecycle(() => this.pruneOrphanSnapshotImagesUnlocked());
   }
 
   async restoreSnapshot(snapshotId: string): Promise<VmStatus> {
@@ -3152,7 +3201,9 @@ export abstract class BaseHttpGuestVmDriver {
     this.invalidateProbeCache({ keepEngine: true });
     await this.ensureSystemStarted();
 
+    const prevPaused = this.paused;
     const rollbacks: StagedDirectoryRestore[] = [];
+    let runtimeTx: RuntimeSnapshotRestoreTransaction | null = null;
     try {
       // Stage host state and optional workspace directories with rollback backups first
       if (manifest.stateDir) {
@@ -3169,20 +3220,51 @@ export abstract class BaseHttpGuestVmDriver {
       }
 
       this.ensureHostDirs();
-      await this.restoreRuntimeSnapshotUnlocked(manifest, snapshotDir);
+      runtimeTx = await this.restoreRuntimeSnapshotUnlocked(manifest, snapshotDir);
 
-      for (const tx of rollbacks) {
-        await tx.commit();
-      }
       this.setPausedState(false);
       this.shellPromptApplied = false;
       this.appliedCpus = this.cpus;
       this.appliedMemory = this.memory;
-      return await this.waitForGuestReadyUnlocked();
-    } catch (err) {
-      for (const tx of rollbacks.reverse()) {
-        await tx.rollback();
+      const status = await this.waitForGuestReadyUnlocked();
+      if (!status.vmRunning || !status.waylandReady) {
+        throw new VmLifecycleError(
+          `Restored checkpoint "${manifest.name}" failed to reach Wayland readiness`,
+          'SNAPSHOT_RESTORE_UNHEALTHY',
+          500,
+        );
       }
+
+      // Commit two-phase runtime and host directory transactions only after guest readiness succeeds.
+      try {
+        await runtimeTx.commit();
+      } catch {
+        // Best-effort runtime commit cleanup
+      }
+      for (const tx of rollbacks) {
+        try {
+          await tx.commit();
+        } catch {
+          // Best-effort directory backup cleanup
+        }
+      }
+      return status;
+    } catch (err) {
+      if (runtimeTx) {
+        try {
+          await runtimeTx.rollback();
+        } catch {
+          // Best-effort runtime rollback; never mask primary error
+        }
+      }
+      for (const tx of [...rollbacks].reverse()) {
+        try {
+          await tx.rollback();
+        } catch {
+          // Best-effort directory rollback; never mask primary error
+        }
+      }
+      this.setPausedState(prevPaused);
       this.invalidateStatusCache();
       this.resetShellDispatcher();
       this.invalidateProbeCache({ keepEngine: true });
@@ -3286,7 +3368,54 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
     hostPath: string;
     readOnly: boolean;
   }>;
+  protected abstract listManagedSnapshotImagesUnlocked(): Promise<string[]>;
+  protected abstract removeSnapshotImageUnlocked(imageRef: string): Promise<void>;
   abstract buildContainerRunArgs(imageOverride?: string): string[];
+
+  protected override async pruneOrphanSnapshotImagesUnlocked(): Promise<string[]> {
+    if (this.localMode) return [];
+    let candidates: string[];
+    try {
+      candidates = await this.listManagedSnapshotImagesUnlocked();
+    } catch {
+      return [];
+    }
+    if (candidates.length === 0) return [];
+
+    const normalizeRef = (ref: string): string =>
+      ref.trim().replace(/^localhost\//i, '').toLowerCase();
+
+    const keepNormalized = new Set<string>();
+    if (this.activeImageOverride) {
+      keepNormalized.add(normalizeRef(this.activeImageOverride));
+    }
+    const snapshots = await this.listSnapshots();
+    for (const manifest of snapshots) {
+      if (manifest.artifactType !== 'oci-image') continue;
+      if (manifest.artifactRef.startsWith('hi0-snapshot:')) {
+        keepNormalized.add(normalizeRef(manifest.artifactRef));
+      }
+      keepNormalized.add(`hi0-snapshot:${manifest.id.toLowerCase()}`);
+    }
+
+    const removed: string[] = [];
+    for (const ref of candidates) {
+      const normalized = normalizeRef(ref);
+      if (!normalized.startsWith('hi0-snapshot:') && !normalized.startsWith('hi0-rollback:')) {
+        continue;
+      }
+      if (keepNormalized.has(normalized)) {
+        continue;
+      }
+      try {
+        await this.removeSnapshotImageUnlocked(ref);
+        removed.push(ref);
+      } catch {
+        // Best-effort cleanup of orphaned OCI snapshot/rollback images
+      }
+    }
+    return removed;
+  }
 
   override invalidateProbeCache(opts?: { keepEngine?: boolean }): void {
     super.invalidateProbeCache(opts);
@@ -4131,7 +4260,7 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
   protected async restoreRuntimeSnapshotUnlocked(
     manifest: VmSnapshotInfo,
     snapshotDir: string,
-  ): Promise<void> {
+  ): Promise<RuntimeSnapshotRestoreTransaction> {
     const isLocalImageRef =
       manifest.artifactType === 'oci-image' && manifest.artifactRef.startsWith('hi0-snapshot:');
     const imageRef = isLocalImageRef
@@ -4161,23 +4290,115 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
       }
     }
 
+    const currentState = await this.inspectContainerState({ bypassCache: true });
+    const wasRunning = currentState.running;
+    let rollbackImageRef: string | null = null;
+    if (currentState.exists) {
+      const token = `${Date.now()}-${randomBytes(3).toString('hex')}`;
+      rollbackImageRef = `hi0-rollback:${token}`;
+      await this.execContainerCli(['commit', this.vmName, rollbackImageRef], 180_000);
+    }
+
+    let rollbackImageCleaned = false;
+    const removeRollbackImage = async (): Promise<void> => {
+      if (!rollbackImageRef || rollbackImageCleaned) return;
+      rollbackImageCleaned = true;
+      try {
+        await this.execContainerCli(['image', 'rm', '--force', rollbackImageRef], 30_000);
+      } catch {
+        // Best-effort cleanup of temporary rollback tag
+      }
+    };
+
     const prevOverride = this.activeImageOverride;
-    await this.stopAndRemoveGuestUnlocked();
-    this.rotateLauncherToken();
-    this.writeLauncherSecretFile();
-    this.activeImageOverride = imageRef;
-    const createdFingerprint = this.computeContainerConfigFingerprint();
+    let finalized = false;
+    const performRollback = async (): Promise<void> => {
+      if (finalized) return;
+      finalized = true;
+      this.activeImageOverride = prevOverride;
+      this.cleanupLauncherSecretFile();
+      this.clearPersistedContainerConfigFingerprint();
+      this.invalidateContainerStateCache();
+      try {
+        await this.stopAndRemoveGuestUnlocked();
+      } catch {
+        // Best-effort removal of partial restored container
+      }
+      if (rollbackImageRef) {
+        if (wasRunning) {
+          this.rotateLauncherToken();
+          this.writeLauncherSecretFile();
+          const rollbackFingerprint = this.computeContainerConfigFingerprint();
+          try {
+            await this.execContainerCli(this.buildContainerRunArgs(rollbackImageRef), 60_000);
+            this.writePersistedContainerConfigFingerprint(rollbackFingerprint);
+            this.invalidateContainerStateCache();
+          } catch {
+            this.cleanupLauncherSecretFile();
+            this.clearPersistedContainerConfigFingerprint();
+            this.invalidateProbeCache();
+          } finally {
+            await removeRollbackImage();
+          }
+        } else {
+          await removeRollbackImage();
+        }
+      }
+    };
+
     try {
+      await this.stopAndRemoveGuestUnlocked();
+      this.rotateLauncherToken();
+      this.writeLauncherSecretFile();
+      this.activeImageOverride = imageRef;
+      const createdFingerprint = this.computeContainerConfigFingerprint();
       await this.execContainerCli(this.buildContainerRunArgs(imageRef), 60_000);
       this.writePersistedContainerConfigFingerprint(createdFingerprint);
       this.invalidateContainerStateCache();
     } catch (err) {
-      this.activeImageOverride = prevOverride;
-      this.cleanupLauncherSecretFile();
-      this.clearPersistedContainerConfigFingerprint();
-      this.invalidateProbeCache();
+      await performRollback();
       throw err;
     }
+
+    return {
+      commit: async () => {
+        if (finalized) return;
+        finalized = true;
+        await removeRollbackImage();
+      },
+      rollback: async () => {
+        await performRollback();
+      },
+    };
+  }
+
+  protected async listManagedSnapshotImagesUnlocked(): Promise<string[]> {
+    const out = await this.execContainerCli(['image', 'ls'], 10_000);
+    const refs = new Set<string>();
+    for (const line of out.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || /^NAME\s+/i.test(trimmed)) continue;
+      const cols = trimmed.split(/\s+/);
+      const name = cols[0] ?? '';
+      const tag = cols[1] ?? '';
+      const ref = name.includes(':')
+        ? name
+        : tag && tag !== '<none>'
+          ? `${name}:${tag}`
+          : name;
+      const lower = ref.toLowerCase();
+      if (lower.startsWith('hi0-snapshot:') || lower.startsWith('hi0-rollback:')) {
+        refs.add(ref);
+      }
+    }
+    return Array.from(refs);
+  }
+
+  protected async removeSnapshotImageUnlocked(imageRef: string): Promise<void> {
+    if (this.activeImageOverride?.toLowerCase() === imageRef.toLowerCase()) {
+      return;
+    }
+    await this.execContainerCli(['image', 'rm', '--force', imageRef], 30_000);
   }
 
   protected async deleteRuntimeSnapshotUnlocked(
