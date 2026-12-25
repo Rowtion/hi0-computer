@@ -3873,6 +3873,509 @@ test('GeminiLiveWebRtcClient.replaceLocalMediaStream defers sender.replaceTrack 
   client.close();
 });
 
+test('LoopbackWebRtcPcmSink retains webrtc_loopback on NotAllowedError, recovers on resumePlayback/statechange/dispose, and falls back on non-autoplay errors', async () => {
+  const { LoopbackWebRtcPcmSink } = await import('../src/managed-agent/live-audio-output');
+
+  const notAllowedErr = Object.assign(new Error('play() blocked by autoplay policy'), {
+    name: 'NotAllowedError',
+  });
+  const abortErr = Object.assign(new Error('play() aborted'), {
+    name: 'AbortError',
+  });
+
+  const prevDocument = (globalThis as { document?: unknown }).document;
+  const prevNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const prevRTCPeerConnection = (globalThis as { RTCPeerConnection?: unknown }).RTCPeerConnection;
+  const prevMediaStream = (globalThis as { MediaStream?: unknown }).MediaStream;
+
+  let playOutcome: 'resolve' | 'not_allowed' | 'abort' = 'not_allowed';
+  let iceOutcome: 'connected' | 'failed' = 'connected';
+  let playCalls = 0;
+  let audioPaused = true;
+  const audioListeners = new Map<string, Set<() => void>>();
+
+  const makeFakeAudioEl = () => ({
+    autoplay: false,
+    playsInline: false,
+    muted: false,
+    volume: 1,
+    srcObject: null as unknown,
+    style: {} as Record<string, string>,
+    get paused() {
+      return audioPaused;
+    },
+    setAttribute: () => undefined,
+    addEventListener: (ev: string, fn: () => void) => {
+      if (!audioListeners.has(ev)) audioListeners.set(ev, new Set());
+      audioListeners.get(ev)!.add(fn);
+    },
+    removeEventListener: (ev: string, fn: () => void) => {
+      audioListeners.get(ev)?.delete(fn);
+    },
+    play: () => {
+      playCalls += 1;
+      if (playOutcome === 'not_allowed') {
+        audioPaused = true;
+        return Promise.reject(notAllowedErr);
+      }
+      if (playOutcome === 'abort') {
+        audioPaused = true;
+        return Promise.reject(abortErr);
+      }
+      audioPaused = false;
+      return Promise.resolve();
+    },
+    pause: () => {
+      audioPaused = true;
+    },
+    remove: () => undefined,
+  });
+
+  const peers: FakeLoopbackPeerConnection[] = [];
+  class FakeLoopbackPeerConnection {
+    signalingState = 'stable';
+    iceConnectionState = 'new';
+    connectionState = 'new';
+    onicecandidate: ((ev: { candidate: unknown }) => void) | null = null;
+    oniceconnectionstatechange: (() => void) | null = null;
+    ontrack: ((ev: { track: unknown; streams?: unknown[] }) => void) | null = null;
+    closed = false;
+
+    constructor() {
+      peers.push(this);
+    }
+
+    addTrack() {
+      // Track registered on pc1
+    }
+
+    async createOffer() {
+      return { type: 'offer', sdp: 'v=0' };
+    }
+
+    async createAnswer() {
+      return { type: 'answer', sdp: 'v=0' };
+    }
+
+    async setLocalDescription() {}
+
+    async setRemoteDescription(desc: { type: string }) {
+      if (desc.type === 'offer') {
+        // Trigger ontrack on pc2
+        queueMicrotask(() => {
+          this.ontrack?.({ track: { stop: () => undefined }, streams: [{}] });
+        });
+      }
+      if (desc.type === 'answer') {
+        queueMicrotask(() => {
+          for (const peer of peers) {
+            peer.iceConnectionState = iceOutcome;
+            peer.connectionState = iceOutcome;
+            peer.oniceconnectionstatechange?.();
+          }
+        });
+      }
+    }
+
+    async addIceCandidate() {}
+
+    close() {
+      this.closed = true;
+      this.signalingState = 'closed';
+    }
+  }
+
+  class FakeMediaStream {
+    constructor(private readonly tracks: unknown[] = []) {}
+    getTracks() {
+      return this.tracks;
+    }
+    getAudioTracks() {
+      return this.tracks;
+    }
+  }
+
+  const createFakeAudioContext = (initialState: AudioContextState = 'running') => {
+    let ctxState: AudioContextState = initialState;
+    let resumeCalls = 0;
+    const listeners = new Map<string, Set<() => void>>();
+    let destinationConnected = false;
+    const ctx = {
+      get state(): AudioContextState {
+        return ctxState;
+      },
+      setState(next: AudioContextState) {
+        ctxState = next;
+        for (const fn of listeners.get('statechange') ?? []) {
+          fn();
+        }
+      },
+      get resumeCalls() {
+        return resumeCalls;
+      },
+      get destinationConnected() {
+        return destinationConnected;
+      },
+      currentTime: 0,
+      destination: { __dest: true },
+      addEventListener(ev: string, fn: () => void) {
+        if (!listeners.has(ev)) listeners.set(ev, new Set());
+        listeners.get(ev)!.add(fn);
+      },
+      removeEventListener(ev: string, fn: () => void) {
+        listeners.get(ev)?.delete(fn);
+      },
+      resume() {
+        resumeCalls += 1;
+        ctxState = 'running';
+        return Promise.resolve();
+      },
+      createGain() {
+        return {
+          gain: { value: 1, setTargetAtTime: () => undefined },
+          connect: () => undefined,
+          disconnect: () => undefined,
+        };
+      },
+      createAnalyser() {
+        return {
+          fftSize: 256,
+          smoothingTimeConstant: 0.5,
+          connect: (target: unknown) => {
+            if (target === ctx.destination) {
+              destinationConnected = true;
+            }
+          },
+          disconnect: () => undefined,
+          getFloatTimeDomainData: () => undefined,
+        };
+      },
+      createMediaStreamDestination() {
+        return {
+          stream: {
+            getAudioTracks: () => [{ stop: () => undefined }],
+            getTracks: () => [{ stop: () => undefined }],
+          },
+        };
+      },
+    };
+    return ctx;
+  };
+
+  (globalThis as { document?: unknown }).document = {
+    body: { appendChild: () => undefined },
+    createElement: (tag: string) => {
+      assert.equal(tag, 'audio');
+      return makeFakeAudioEl();
+    },
+  };
+  Object.defineProperty(globalThis, 'navigator', {
+    value: {
+      userAgent:
+        'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36',
+    },
+    configurable: true,
+  });
+  (globalThis as { window?: unknown }).window = {};
+  (globalThis as { RTCPeerConnection?: unknown }).RTCPeerConnection = FakeLoopbackPeerConnection;
+  (globalThis as { MediaStream?: unknown }).MediaStream = FakeMediaStream;
+
+  try {
+    // 1. NotAllowedError keeps webrtc_loopback route and emits playbackBlocked(true, err)
+    peers.length = 0;
+    playCalls = 0;
+    playOutcome = 'not_allowed';
+    iceOutcome = 'connected';
+    const ctx1 = createFakeAudioContext('suspended');
+    const blockedEvents1: Array<{ blocked: boolean; errName?: string }> = [];
+    const sink1 = new LoopbackWebRtcPcmSink({
+      audioCtx: ctx1 as unknown as AudioContext,
+      initialVolume: 0.9,
+      onPlaybackBlockedChange: (blocked, err) => {
+        blockedEvents1.push({
+          blocked,
+          errName:
+            err && typeof err === 'object' ? String((err as { name?: unknown }).name) : undefined,
+        });
+      },
+    });
+    const route1 = await sink1.init();
+    assert.equal(route1, 'webrtc_loopback', 'NotAllowedError must retain webrtc_loopback route');
+    assert.equal(ctx1.destinationConnected, false, 'must NOT fall back to direct_destination');
+    assert.ok(sink1.audioElement, 'loopback <audio> element must stay attached');
+    assert.equal(sink1.isPlaybackBlocked, true);
+    assert.deepEqual(blockedEvents1, [{ blocked: true, errName: 'NotAllowedError' }]);
+
+    // 2. resumePlayback() invokes ctx.resume() + audioEl.play() synchronously and clears blocked state
+    playOutcome = 'resolve';
+    const playCallsBefore = playCalls;
+    const resumePromise = sink1.resumePlayback();
+    assert.equal(
+      ctx1.resumeCalls,
+      1,
+      'resumePlayback() must invoke ctx.resume() synchronously inside user gesture',
+    );
+    assert.equal(
+      playCalls,
+      playCallsBefore + 1,
+      'resumePlayback() must invoke audioEl.play() synchronously inside user gesture',
+    );
+    const recovered = await resumePromise;
+    assert.equal(recovered, true);
+    assert.equal(sink1.route, 'webrtc_loopback');
+    assert.equal(sink1.isPlaybackBlocked, false);
+    assert.deepEqual(blockedEvents1, [
+      { blocked: true, errName: 'NotAllowedError' },
+      { blocked: false, errName: undefined },
+    ]);
+    sink1.dispose();
+
+    // 3. Clearing blocked state when ctx transitions to running and audioEl plays, and on dispose()
+    peers.length = 0;
+    playOutcome = 'not_allowed';
+    iceOutcome = 'connected';
+    const ctx2 = createFakeAudioContext('suspended');
+    const blockedEvents2: boolean[] = [];
+    const sink2 = new LoopbackWebRtcPcmSink({
+      audioCtx: ctx2 as unknown as AudioContext,
+      initialVolume: 0.9,
+      onPlaybackBlockedChange: (blocked) => blockedEvents2.push(blocked),
+    });
+    assert.equal(await sink2.init(), 'webrtc_loopback');
+    assert.equal(sink2.isPlaybackBlocked, true);
+    playOutcome = 'resolve';
+    ctx2.setState('running');
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(
+      sink2.isPlaybackBlocked,
+      false,
+      'blocked state must clear when ctx transitions to running and audioEl plays',
+    );
+    assert.deepEqual(blockedEvents2, [true, false]);
+    sink2.dispose();
+
+    // dispose() clears blocked state automatically
+    peers.length = 0;
+    playOutcome = 'not_allowed';
+    const ctx3 = createFakeAudioContext('running');
+    const blockedEvents3: boolean[] = [];
+    const sink3 = new LoopbackWebRtcPcmSink({
+      audioCtx: ctx3 as unknown as AudioContext,
+      initialVolume: 0.9,
+      onPlaybackBlockedChange: (blocked) => blockedEvents3.push(blocked),
+    });
+    assert.equal(await sink3.init(), 'webrtc_loopback');
+    assert.equal(sink3.isPlaybackBlocked, true);
+    sink3.dispose();
+    assert.equal(sink3.isPlaybackBlocked, false);
+    assert.deepEqual(blockedEvents3, [true, false]);
+
+    // 4. Non-NotAllowedError (AbortError) falls back to direct_destination without emitting blocked
+    peers.length = 0;
+    playOutcome = 'abort';
+    iceOutcome = 'connected';
+    const ctx4 = createFakeAudioContext('running');
+    const blockedEvents4: boolean[] = [];
+    const sink4 = new LoopbackWebRtcPcmSink({
+      audioCtx: ctx4 as unknown as AudioContext,
+      initialVolume: 0.9,
+      onPlaybackBlockedChange: (blocked) => blockedEvents4.push(blocked),
+    });
+    assert.equal(await sink4.init(), 'direct_destination');
+    assert.equal(ctx4.destinationConnected, true);
+    assert.equal(sink4.isPlaybackBlocked, false);
+    assert.deepEqual(blockedEvents4, []);
+    sink4.dispose();
+
+    // 5. ICE failure falls back to direct_destination without falsely showing unlock prompt
+    peers.length = 0;
+    playOutcome = 'not_allowed';
+    iceOutcome = 'failed';
+    const ctx5 = createFakeAudioContext('running');
+    const blockedEvents5: boolean[] = [];
+    const sink5 = new LoopbackWebRtcPcmSink({
+      audioCtx: ctx5 as unknown as AudioContext,
+      initialVolume: 0.9,
+      onPlaybackBlockedChange: (blocked) => blockedEvents5.push(blocked),
+    });
+    assert.equal(await sink5.init(), 'direct_destination');
+    assert.equal(ctx5.destinationConnected, true);
+    assert.equal(sink5.isPlaybackBlocked, false);
+    assert.deepEqual(blockedEvents5, []);
+    sink5.dispose();
+  } finally {
+    (globalThis as { document?: unknown }).document = prevDocument;
+    if (prevNavigatorDesc) {
+      Object.defineProperty(globalThis, 'navigator', prevNavigatorDesc);
+    } else {
+      delete (globalThis as { navigator?: unknown }).navigator;
+    }
+    (globalThis as { window?: unknown }).window = prevWindow;
+    (globalThis as { RTCPeerConnection?: unknown }).RTCPeerConnection = prevRTCPeerConnection;
+    (globalThis as { MediaStream?: unknown }).MediaStream = prevMediaStream;
+  }
+});
+
+test('resumeBlockedVoicePlayback invokes fallbackSink and AudioContext.resume synchronously and requires running state', async () => {
+  const { resumeBlockedVoicePlayback } = await import('../src/managed-agent/live-audio-output');
+
+  // 1. Calls fallbackSink.resumePlayback() and ctx.resume() synchronously before awaiting
+  const callOrder: string[] = [];
+  let resolveFallback!: (ok: boolean) => void;
+  let resolveCtx!: () => void;
+  const ctx1 = {
+    state: 'suspended' as AudioContextState,
+    resume: () => {
+      callOrder.push('ctx.resume');
+      return new Promise<void>((r) => {
+        resolveCtx = () => {
+          ctx1.state = 'running';
+          r();
+        };
+      });
+    },
+  };
+  const fallbackSink1 = {
+    resumePlayback: () => {
+      callOrder.push('fallbackSink.resumePlayback');
+      return new Promise<boolean>((r) => {
+        resolveFallback = r;
+      });
+    },
+  };
+
+  const pending = resumeBlockedVoicePlayback({
+    webrtcSink: null,
+    fallbackSink: fallbackSink1,
+    audioContexts: [ctx1],
+  });
+  assert.deepEqual(
+    callOrder,
+    ['ctx.resume', 'fallbackSink.resumePlayback'],
+    'both ctx.resume and fallbackSink.resumePlayback must run synchronously inside the user gesture',
+  );
+  resolveCtx();
+  resolveFallback(true);
+  assert.equal(await pending, true);
+
+  // 2. Returns false when resumed AudioContext remains suspended
+  const stuckCtx = {
+    state: 'suspended' as AudioContextState,
+    resume: () => Promise.resolve(),
+  };
+  const stuckResult = await resumeBlockedVoicePlayback({
+    webrtcSink: null,
+    fallbackSink: { resumePlayback: async () => true },
+    audioContexts: [stuckCtx],
+  });
+  assert.equal(stuckResult, false, 'must return false when AudioContext does not reach running');
+
+  // 3. Returns false when fallbackSink.resumePlayback() fails even if AudioContext reaches running
+  const runningCtx = {
+    state: 'suspended' as AudioContextState,
+    resume: () => {
+      runningCtx.state = 'running';
+      return Promise.resolve();
+    },
+  };
+  const sinkFailResult = await resumeBlockedVoicePlayback({
+    webrtcSink: null,
+    fallbackSink: { resumePlayback: async () => false },
+    audioContexts: [runningCtx],
+  });
+  assert.equal(sinkFailResult, false, 'must return false when fallbackSink playback stays blocked');
+});
+
+test('AudioContext stall recovery detects stalled suspended contexts and clears on running state', async () => {
+  const { probeStalledAudioContext } = await import('../src/managed-agent/live-audio-output');
+  const { attachAudioContextResumeGuard } = await import('../src/managed-agent/useLiveDuplexVoice');
+  const { readFileSync } = await import('node:fs');
+  const { dirname, resolve } = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+
+  // 1. Stays suspended after resume() resolves -> reports blocked (true)
+  const suspendedCtx = {
+    state: 'suspended' as AudioContextState,
+    resume: () => Promise.resolve(),
+  };
+  assert.equal(await probeStalledAudioContext(suspendedCtx, 30), true);
+
+  // 2. resume() stays pending indefinitely while suspended -> times out and reports blocked (true)
+  const pendingCtx = {
+    state: 'suspended' as AudioContextState,
+    resume: () => new Promise<void>(() => undefined),
+  };
+  assert.equal(await probeStalledAudioContext(pendingCtx, 25), true);
+
+  // 3. resume() transitions to running -> reports not blocked (false)
+  const recoveringCtx = {
+    state: 'suspended' as AudioContextState,
+    resume: () => {
+      recoveringCtx.state = 'running';
+      return Promise.resolve();
+    },
+  };
+  assert.equal(await probeStalledAudioContext(recoveringCtx, 30), false);
+
+  // 4. closed context -> reports not blocked (false)
+  const closedCtx = {
+    state: 'closed' as AudioContextState,
+    resume: () => Promise.resolve(),
+  };
+  assert.equal(await probeStalledAudioContext(closedCtx, 30), false);
+
+  // 5. attachAudioContextResumeGuard notifies onStateChange('running') to clear blocked state
+  let blocked = true;
+  const fakeCtx = {
+    state: 'suspended' as AudioContextState,
+    onstatechange: null as (() => void) | null,
+    resume: () => Promise.resolve(),
+  };
+  const detach = attachAudioContextResumeGuard(fakeCtx as unknown as AudioContext, {
+    isActive: () => true,
+    onStateChange: (state) => {
+      if (state === 'running') {
+        blocked = false;
+      }
+    },
+  });
+  fakeCtx.state = 'running';
+  fakeCtx.onstatechange?.();
+  assert.equal(blocked, false);
+  detach();
+
+  // 6. Verify useLiveDuplexVoice.ts wires LoopbackWebRtcPcmSink, fallbackSink, and stall probe
+  const here = dirname(fileURLToPath(import.meta.url));
+  const voiceSrc = readFileSync(
+    resolve(here, '../src/managed-agent/useLiveDuplexVoice.ts'),
+    'utf8',
+  );
+  assert.ok(
+    voiceSrc.includes('fallbackSink: fallbackSinkRef.current,'),
+    'resumeBlockedAudio must pass fallbackSinkRef.current to resumeBlockedVoicePlayback',
+  );
+  assert.ok(
+    voiceSrc.includes('probeStalledAudioContext(liveCtx)'),
+    'tick_after_audio must probe stalled AudioContext and set playbackBlocked when still suspended',
+  );
+  const loopbackCtorIdx = voiceSrc.indexOf('const sink = new LoopbackWebRtcPcmSink(');
+  const loopbackInitIdx = voiceSrc.indexOf('const route = await sink.init();', loopbackCtorIdx);
+  assert.ok(loopbackCtorIdx >= 0 && loopbackInitIdx > loopbackCtorIdx);
+  const loopbackCtorBlock = voiceSrc.slice(loopbackCtorIdx, loopbackInitIdx);
+  assert.ok(
+    loopbackCtorBlock.includes('onPlaybackBlockedChange:'),
+    'activateWebSocketFallback must wire LoopbackWebRtcPcmSink.onPlaybackBlockedChange',
+  );
+  assert.ok(
+    loopbackCtorBlock.includes("sendClientAudioDiag('audio_playback_blocked'"),
+    'LoopbackWebRtcPcmSink.onPlaybackBlockedChange must emit audio_playback_blocked diagnostic',
+  );
+  assert.ok(
+    loopbackCtorBlock.includes("sendClientAudioDiag('audio_playback_resumed')"),
+    'LoopbackWebRtcPcmSink.onPlaybackBlockedChange must emit audio_playback_resumed diagnostic',
+  );
+});
 
 test('useLiveDuplexVoice early retry before getUserMedia synchronizes websocket mode, retains binary PCM, skips WebRTC/pre-roll, and cleans up on retry exhaustion', async () => {
   const { I18nProvider } = await import('../src/i18n');

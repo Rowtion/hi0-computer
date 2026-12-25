@@ -14,9 +14,10 @@ if (parentPort) {
     try {
       const data = new Uint8Array(msg.buffer);
       const jpeg = encodeJPEG({ width: msg.width, height: msg.height, data }, msg.quality);
-      const outBytes = new Uint8Array(jpeg.byteLength);
-      outBytes.set(jpeg);
-      const outBuf: ArrayBuffer = outBytes.buffer;
+      const outBuf: ArrayBuffer =
+        jpeg.byteOffset === 0 && jpeg.byteLength === jpeg.buffer.byteLength
+          ? (jpeg.buffer as ArrayBuffer)
+          : (jpeg.buffer.slice(jpeg.byteOffset, jpeg.byteOffset + jpeg.byteLength) as ArrayBuffer);
       parentPort?.postMessage({ id: msg.id, ok: true, buffer: outBuf }, [outBuf]);
     } catch (err) {
       parentPort?.postMessage({
