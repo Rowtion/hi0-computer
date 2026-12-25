@@ -83,6 +83,13 @@ export type ResilientFetchDiagnosticEvent =
       status: number;
       error: string;
       bodyLength: number;
+    }
+  | {
+      type: 'stream_truncated';
+      url: string;
+      reason: string;
+      openBlockCount: number;
+      sawMessageStop: boolean;
     };
 
 export interface ResilientFetchOptions {
@@ -651,10 +658,9 @@ export function createResilientFetch(
         continue;
       }
 
-      // Hand response to caller. For successful responses with a body, attach the
+      // Hand response to caller. For any response with a body, attach the
       // per-chunk idle watchdog and keep caller abort forwarding active until stream ends.
       if (
-        res.status === 200 &&
         res.body &&
         streamIdleTimeoutMs > 0 &&
         Number.isFinite(streamIdleTimeoutMs)

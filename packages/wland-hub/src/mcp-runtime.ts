@@ -127,6 +127,7 @@ export interface McpVmController {
   restart?(): Promise<VmStatus>;
   reset(): Promise<VmStatus>;
   cdpTargets?(cdpPort?: number): Promise<CdpTarget[]>;
+  isCdpTargetsKnownUnsupported?(): boolean;
   cdpCommand?<T = unknown>(
     method: string,
     params?: Record<string, unknown>,
@@ -683,6 +684,10 @@ export function createMcpRuntime(options: {
   const { arbiter, vm, shadow, hostBrowser } = options;
   const MAX_CDP_BATCH_SLICE = 32;
 
+  function canProbeVmCdpTargets(): boolean {
+    return Boolean(vm?.cdpTargets && !vm.isCdpTargetsKnownUnsupported?.());
+  }
+
   async function resolveUseHostBrowserForCdp(
     cdpPort?: number,
     targetId?: string,
@@ -690,13 +695,13 @@ export function createMcpRuntime(options: {
     if (cdpPort !== undefined) return false;
     if (!hostBrowser?.shouldRouteDefaultCdp()) return false;
     if (hostBrowser.isRunning()) {
-      if (targetId && vm?.cdpTargets) {
+      if (targetId && canProbeVmCdpTargets()) {
         if (hostBrowser.hasTrackedTarget?.(targetId)) {
           return true;
         }
         const hostTargets = await hostBrowser.cdpTargets().catch(() => []);
         if (!hostTargets.some((t) => t.targetId === targetId)) {
-          const vmTargets = await vm.cdpTargets().catch(() => []);
+          const vmTargets = await vm!.cdpTargets!().catch(() => []);
           if (vmTargets.some((t) => t.targetId === targetId)) {
             return false;
           }
@@ -704,8 +709,8 @@ export function createMcpRuntime(options: {
       }
       return true;
     }
-    if (vm?.cdpTargets) {
-      const vmTargets = await vm.cdpTargets().catch(() => []);
+    if (canProbeVmCdpTargets()) {
+      const vmTargets = await vm!.cdpTargets!().catch(() => []);
       if (vmTargets.length > 0) {
         return false;
       }
@@ -731,17 +736,21 @@ export function createMcpRuntime(options: {
 
   async function listCdpTargets(cdpPort?: number): Promise<CdpTarget[]> {
     if (cdpPort !== undefined) {
-      return vm?.cdpTargets ? vm.cdpTargets(cdpPort) : [];
+      return canProbeVmCdpTargets() ? vm!.cdpTargets!(cdpPort) : [];
     }
     if (hostBrowser?.shouldRouteDefaultCdp() && hostBrowser.isRunning()) {
-      const hostTargets = await hostBrowser.cdpTargets().catch(() => []);
-      if (!vm?.cdpTargets) return hostTargets;
-      const vmTargets = await vm.cdpTargets().catch(() => []);
+      if (!canProbeVmCdpTargets()) {
+        return hostBrowser.cdpTargets().catch(() => []);
+      }
+      const [hostTargets, vmTargets] = await Promise.all([
+        hostBrowser.cdpTargets().catch(() => []),
+        vm!.cdpTargets!().catch(() => []),
+      ]);
       if (vmTargets.length === 0) return hostTargets;
       const seen = new Set(hostTargets.map((t) => t.targetId));
       return [...hostTargets, ...vmTargets.filter((t) => !seen.has(t.targetId))];
     }
-    return vm?.cdpTargets ? vm.cdpTargets() : [];
+    return canProbeVmCdpTargets() ? vm!.cdpTargets!() : [];
   }
 
   const snapshotStore = createGuiSnapshotStore({
@@ -764,6 +773,11 @@ export function createMcpRuntime(options: {
     invalidateIsolatedWorlds,
     invalidateCdpSnapshots,
   } = snapshotStore;
+
+  let unsubscribeHostBrowserNavigation: (() => void) | undefined =
+    hostBrowser?.subscribeNavigation?.((event) => {
+      invalidateCdpSnapshots(event.targetId);
+    });
 
   let atspiAppsCache: { commitSeq: number; fetchedAt: number; apps: AtspiAppInfo[] } | null = null;
   const ATSPI_APPS_CACHE_TTL_MS = 500;
@@ -1037,24 +1051,65 @@ export function createMcpRuntime(options: {
       isolatedWorlds.delete(initialKey);
     }
     const cdp = await requireCdp();
-    const ft = await cdp<{ frameTree?: { frame?: { id?: string } } }>(
-      'Page.getFrameTree',
-      {},
-      targetId,
-      cdpPort,
-    ).catch(() => null);
-    const frameId = ft?.ok ? ft.result?.frameTree?.frame?.id : undefined;
+    let frameId: string | undefined;
+    let resolvedTid: string | null | undefined = targetId;
+    let usedTrackedFrameId = false;
+    if (cdpPort === undefined && hostBrowser?.getMainFrameId) {
+      const useHostBrowser = await resolveUseHostBrowserForCdp(cdpPort, targetId);
+      if (useHostBrowser) {
+        const trackedFrameId = hostBrowser.getMainFrameId(targetId);
+        if (trackedFrameId) {
+          frameId = trackedFrameId;
+          usedTrackedFrameId = true;
+          if (!resolvedTid) {
+            resolvedTid = hostBrowser.getActiveTabId?.() ?? undefined;
+          }
+        }
+      }
+    }
+    if (!frameId) {
+      const ft = await cdp<{ frameTree?: { frame?: { id?: string } } }>(
+        'Page.getFrameTree',
+        {},
+        targetId,
+        cdpPort,
+      ).catch(() => null);
+      frameId = ft?.ok ? ft.result?.frameTree?.frame?.id : undefined;
+      resolvedTid = ft?.targetId ?? targetId;
+    }
     if (!frameId || typeof frameId !== 'string') {
       return null;
     }
-    const resolvedTid = ft?.targetId ?? targetId;
-    const iw = await cdp<{ executionContextId?: number }>(
+    let iw = await cdp<{ executionContextId?: number }>(
       'Page.createIsolatedWorld',
       { frameId, worldName: 'hi0_isolated' },
       resolvedTid ?? undefined,
       cdpPort,
     ).catch(() => null);
-    const contextId = iw?.ok ? iw.result?.executionContextId : undefined;
+    let contextId = iw?.ok ? iw.result?.executionContextId : undefined;
+    if (
+      usedTrackedFrameId &&
+      (typeof contextId !== 'number' || !Number.isFinite(contextId) || contextId <= 0)
+    ) {
+      const ft = await cdp<{ frameTree?: { frame?: { id?: string } } }>(
+        'Page.getFrameTree',
+        {},
+        targetId,
+        cdpPort,
+      ).catch(() => null);
+      const fallbackFrameId = ft?.ok ? ft.result?.frameTree?.frame?.id : undefined;
+      if (!fallbackFrameId || typeof fallbackFrameId !== 'string') {
+        return null;
+      }
+      resolvedTid = ft?.targetId ?? targetId;
+      iw = await cdp<{ executionContextId?: number }>(
+        'Page.createIsolatedWorld',
+        { frameId: fallbackFrameId, worldName: 'hi0_isolated' },
+        resolvedTid ?? undefined,
+        cdpPort,
+      ).catch(() => null);
+      contextId = iw?.ok ? iw.result?.executionContextId : undefined;
+    }
     if (typeof contextId !== 'number' || !Number.isFinite(contextId) || contextId <= 0) {
       return null;
     }
@@ -1243,7 +1298,7 @@ export function createMcpRuntime(options: {
     ctx: { app?: string; win?: { appId: string; title: string } },
   ): Promise<string | undefined> {
     if (explicitTargetId) return explicitTargetId;
-    if (!hostBrowser?.shouldRouteDefaultCdp() && !vm?.cdpTargets) return undefined;
+    if (!hostBrowser?.shouldRouteDefaultCdp() && !canProbeVmCdpTargets()) return undefined;
     const shouldResolve =
       Boolean(cdpRoute.isBrowserUrl) ||
       Boolean(cdpRoute.cdpPort) ||
@@ -1273,8 +1328,8 @@ export function createMcpRuntime(options: {
     if (hint?.windowId) {
       win = shadow.findWindow({ windowId: hint.windowId });
     }
-    if (!win && vm?.cdpTargets) {
-      const targets = await vm.cdpTargets(cdpPort).catch(() => []);
+    if (!win && canProbeVmCdpTargets()) {
+      const targets = await vm!.cdpTargets!(cdpPort).catch(() => []);
       const target = resolvedTargetId
         ? targets.find((t) => t.targetId === resolvedTargetId)
         : selectCdpTargetForApp(targets, {
@@ -1473,44 +1528,44 @@ export function createMcpRuntime(options: {
     return `/workspace/${segments.join('/')}`;
   }
 
+  function buildCdpKeyCommands(keyName: string): CdpBatchCommand[] {
+    const info = parseCdpKeyCombo(keyName);
+    const modField = info.modifiers > 0 ? { modifiers: info.modifiers } : {};
+    const editCommands = resolveCdpEditCommands(info.key, info.modifiers);
+    return [
+      {
+        method: 'Input.dispatchKeyEvent',
+        params: {
+          type: 'keyDown',
+          key: info.key,
+          code: info.code,
+          windowsVirtualKeyCode: info.keyCode,
+          nativeVirtualKeyCode: info.keyCode,
+          ...modField,
+          ...(editCommands ? { commands: editCommands } : {}),
+          ...(!info.modifiers && (info.key === '\r' || info.key === 'Enter') ? { text: '\r' } : {}),
+        },
+      },
+      {
+        method: 'Input.dispatchKeyEvent',
+        params: {
+          type: 'keyUp',
+          key: info.key,
+          code: info.code,
+          windowsVirtualKeyCode: info.keyCode,
+          nativeVirtualKeyCode: info.keyCode,
+          ...modField,
+        },
+      },
+    ];
+  }
+
   async function dispatchCdpKey(
     keyName: string,
     targetId?: string,
     cdpPort?: number,
   ): Promise<void> {
-    const info = parseCdpKeyCombo(keyName);
-    const modField = info.modifiers > 0 ? { modifiers: info.modifiers } : {};
-    const editCommands = resolveCdpEditCommands(info.key, info.modifiers);
-    await cdpBatchOrSequential(
-      [
-        {
-          method: 'Input.dispatchKeyEvent',
-          params: {
-            type: 'keyDown',
-            key: info.key,
-            code: info.code,
-            windowsVirtualKeyCode: info.keyCode,
-            nativeVirtualKeyCode: info.keyCode,
-            ...modField,
-            ...(editCommands ? { commands: editCommands } : {}),
-            ...(!info.modifiers && (info.key === '\r' || info.key === 'Enter') ? { text: '\r' } : {}),
-          },
-        },
-        {
-          method: 'Input.dispatchKeyEvent',
-          params: {
-            type: 'keyUp',
-            key: info.key,
-            code: info.code,
-            windowsVirtualKeyCode: info.keyCode,
-            nativeVirtualKeyCode: info.keyCode,
-            ...modField,
-          },
-        },
-      ],
-      targetId,
-      cdpPort,
-    );
+    await cdpBatchOrSequential(buildCdpKeyCommands(keyName), targetId, cdpPort);
   }
 
   async function dispatchCdpClick(
@@ -2010,10 +2065,10 @@ export function createMcpRuntime(options: {
           }
         }
         const portTargetsMap = new Map<number, CdpTarget[]>();
-        if (activePorts.size > 0 && vm?.cdpTargets) {
+        if (activePorts.size > 0 && canProbeVmCdpTargets()) {
           await Promise.all(
             Array.from(activePorts).map(async (p) => {
-              const list = await vm.cdpTargets!(p).catch(() => []);
+              const list = await vm!.cdpTargets!(p).catch(() => []);
               portTargetsMap.set(p, list);
             }),
           );
@@ -4142,7 +4197,7 @@ export function createMcpRuntime(options: {
           app,
           win: activeWin,
         });
-        const cdp = await requireCdp();
+        await requireCdp();
         const typeSecret = await evalPage<{ protected?: boolean }>(
           buildDetectDomSecretFieldExpr(),
           targetId,
@@ -4154,27 +4209,28 @@ export function createMcpRuntime(options: {
             'Password and payment card fields are physically protected from AI input. Call human_takeover so the user can enter credentials directly.',
           );
         }
+        const batchCmds: CdpBatchCommand[] = [];
         if (input.clear === true) {
           await evalPage(
             `(() => { const el = document.activeElement; if (el && 'value' in el) { el.value = ''; el.dispatchEvent(new Event('input', { bubbles: true })); } })()`,
             targetId,
             typeCdpPort,
           ).catch(() => null);
-          await dispatchCdpKey('Control+A', targetId, typeCdpPort);
-          await dispatchCdpKey('Backspace', targetId, typeCdpPort);
+          batchCmds.push(...buildCdpKeyCommands('Control+A'), ...buildCdpKeyCommands('Backspace'));
         }
         const cdpLines = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
         for (let i = 0; i < cdpLines.length; i += 1) {
           if (cdpLines[i].length > 0) {
-            await cdp('Input.insertText', { text: cdpLines[i] }, targetId, typeCdpPort);
+            batchCmds.push({ method: 'Input.insertText', params: { text: cdpLines[i] } });
           }
           if (i < cdpLines.length - 1) {
-            await dispatchCdpKey('Enter', targetId, typeCdpPort);
+            batchCmds.push(...buildCdpKeyCommands('Enter'));
           }
         }
         if (shouldPressEnter) {
-          await dispatchCdpKey('Enter', targetId, typeCdpPort);
+          batchCmds.push(...buildCdpKeyCommands('Enter'));
         }
+        await cdpBatchOrSequential(batchCmds, targetId, typeCdpPort);
         return makeOk({
           channel: 'cdp',
           ...(typeCdpPort !== undefined ? { cdpPort: typeCdpPort } : {}),
@@ -4760,6 +4816,13 @@ export function createMcpRuntime(options: {
   }
 
   function close(): void {
+    const unsub = unsubscribeHostBrowserNavigation;
+    unsubscribeHostBrowserNavigation = undefined;
+    try {
+      unsub?.();
+    } catch {
+      // Ignore cleanup errors
+    }
     shellJobManager.close();
   }
 

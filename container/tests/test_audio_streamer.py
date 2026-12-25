@@ -1,9 +1,11 @@
 import base64
 import ctypes
+import io
 import json
 import os
 import socket
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -499,7 +501,6 @@ class AudioStreamerTests(unittest.TestCase):
 
         fake_lib = _FakeLib()
         with (
-            mock.patch.object(ctypes.util, "find_library", return_value="libopus.so.0"),
             mock.patch.object(ctypes, "CDLL", return_value=fake_lib),
             mock.patch.object(
                 ctypes,
@@ -546,6 +547,178 @@ class AudioStreamerTests(unittest.TestCase):
         self.assertIn("--latency", cmd)
         latency_idx = cmd.index("--latency")
         self.assertEqual(cmd[latency_idx + 1], "20ms")
+
+    def test_start_background_is_non_blocking_and_retries_sink_setup_async(
+        self,
+    ) -> None:
+        calls = 0
+        succeeded = threading.Event()
+
+        def flaky_sink(sink_name: str) -> bool:
+            nonlocal calls
+            self.assertEqual(sink_name, "test_sink")
+            calls += 1
+            if calls == 1:
+                time.sleep(0.15)
+                return False
+            if calls >= 3:
+                succeeded.set()
+                return True
+            return False
+
+        with mock.patch.object(
+            audio_streamer, "ensure_default_virtual_sink", side_effect=flaky_sink
+        ):
+            streamer = audio_streamer.DesktopAudioStreamer(
+                host="127.0.0.1",
+                port=0,
+                sink_name="test_sink",
+                sink_setup_max_wait_sec=2.0,
+                sink_setup_retry_sec=0.02,
+            )
+            t0 = time.monotonic()
+            accept_thread = streamer.start_background()
+            bind_elapsed = time.monotonic() - t0
+            try:
+                self.assertGreater(streamer.bound_port, 0)
+                self.assertLess(bind_elapsed, 0.1)
+                self.assertTrue(succeeded.wait(timeout=2.0))
+                self.assertTrue(streamer._default_sink_ensured.is_set())
+                self.assertEqual(calls, 3)
+            finally:
+                streamer.request_shutdown()
+                accept_thread.join(timeout=2.0)
+
+        # Shutdown aborts async sink setup retry loop promptly
+        with mock.patch.object(
+            audio_streamer, "ensure_default_virtual_sink", return_value=False
+        ):
+            streamer2 = audio_streamer.DesktopAudioStreamer(
+                host="127.0.0.1",
+                port=0,
+                sink_setup_max_wait_sec=5.0,
+                sink_setup_retry_sec=0.02,
+            )
+            t1 = time.monotonic()
+            accept_thread2 = streamer2.start_background()
+            time.sleep(0.04)
+            streamer2.request_shutdown()
+            accept_thread2.join(timeout=2.0)
+            assert streamer2._sink_init_thread is not None
+            streamer2._sink_init_thread.join(timeout=1.0)
+            self.assertFalse(streamer2._sink_init_thread.is_alive())
+            self.assertLess(time.monotonic() - t1, 1.0)
+
+    def test_capture_start_ensures_default_sink_if_still_unset(self) -> None:
+        capture_started = threading.Event()
+        capture_closed = threading.Event()
+        sink_calls = 0
+
+        def sink_ready_on_second_call(_sink_name: str) -> bool:
+            nonlocal sink_calls
+            sink_calls += 1
+            return sink_calls >= 2
+
+        with mock.patch.object(
+            audio_streamer,
+            "ensure_default_virtual_sink",
+            side_effect=sink_ready_on_second_call,
+        ):
+            streamer = audio_streamer.DesktopAudioStreamer(
+                host="127.0.0.1",
+                port=0,
+                encoder_factory=_FakeEncoder,
+                capture_factory=lambda: _FakeCapture(
+                    frame_bytes=3840,
+                    active_flag=capture_started,
+                    closed_flag=capture_closed,
+                ),
+                sink_setup_max_wait_sec=0.0,
+                sink_setup_retry_sec=0.01,
+            )
+            accept_thread = streamer.start_background()
+            try:
+                assert streamer._sink_init_thread is not None
+                streamer._sink_init_thread.join(timeout=1.0)
+                self.assertEqual(sink_calls, 1)
+                self.assertFalse(streamer._default_sink_ensured.is_set())
+
+                sock, _ws_buf = _ws_connect(streamer.bound_port)
+                try:
+                    self.assertTrue(capture_started.wait(timeout=2.0))
+                    self.assertTrue(streamer._default_sink_ensured.is_set())
+                    self.assertEqual(sink_calls, 2)
+                finally:
+                    sock.close()
+            finally:
+                streamer.request_shutdown()
+                accept_thread.join(timeout=2.0)
+
+    def test_parse_args_flags_defaults_help_and_errors(self) -> None:
+        with mock.patch.dict(
+            os.environ,
+            {
+                "HI0_AUDIO_HOST": "127.0.0.1",
+                "HI0_AUDIO_PORT": "49123",
+                "HI0_AUDIO_SINK": "custom_env_sink",
+            },
+            clear=False,
+        ):
+            defaults = audio_streamer._parse_args([])
+            self.assertEqual(defaults.host, "127.0.0.1")
+            self.assertEqual(defaults.port, 49123)
+            self.assertEqual(defaults.sink, "custom_env_sink")
+
+        parsed = audio_streamer._parse_args(
+            ["--host", "0.0.0.0", "--port=48999", "--sink", "my_sink"]
+        )
+        self.assertEqual(parsed.host, "0.0.0.0")
+        self.assertEqual(parsed.port, 48999)
+        self.assertEqual(parsed.sink, "my_sink")
+
+        for help_flag in ("-h", "--help"):
+            buf = io.StringIO()
+            with (
+                mock.patch.object(sys, "stdout", buf),
+                self.assertRaises(SystemExit) as ctx,
+            ):
+                audio_streamer._parse_args([help_flag])
+            self.assertEqual(ctx.exception.code, 0)
+            self.assertIn("--host", buf.getvalue())
+            self.assertIn("--port", buf.getvalue())
+            self.assertIn("--sink", buf.getvalue())
+
+        for bad_argv in (
+            ["--unknown", "1"],
+            ["--port"],
+            ["--port", "not-an-int"],
+            ["extra"],
+        ):
+            err_buf = io.StringIO()
+            with (
+                mock.patch.object(sys, "stderr", err_buf),
+                self.assertRaises(SystemExit) as ctx,
+            ):
+                audio_streamer._parse_args(bad_argv)
+            self.assertEqual(ctx.exception.code, 2)
+
+    def test_no_heavy_eager_imports(self) -> None:
+        code = (
+            "import json, sys\n"
+            f"sys.path.insert(0, {CONTAINER_DIR!r})\n"
+            "import hi0_guest.audio_streamer\n"
+            "heavy = ['argparse', 'ctypes', 'ctypes.util', 'shutil']\n"
+            "loaded = [m for m in heavy if m in sys.modules]\n"
+            "print(json.dumps(loaded))\n"
+        )
+        res = subprocess.run(
+            [sys.executable, "-c", code],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+        )
+        self.assertEqual(res.stdout.strip(), "[]")
 
 
 if __name__ == "__main__":

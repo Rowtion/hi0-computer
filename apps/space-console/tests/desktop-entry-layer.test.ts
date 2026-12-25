@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { register } from 'node:module';
-import { dirname, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { createServer as createViteServer } from 'vite';
 import type { GuestAppInfo } from '../src/app-catalog';
 import type { ManagedSessionSummary } from '../src/managed-agent/types';
 import type { LiveWorkspaceOutput } from '../src/types/activity';
@@ -727,6 +730,520 @@ test('SpiritOrbDock keeps typing and settings satellites visible at rest on conf
     dockSrc,
     /orbHovered\s*&&\s*!dragOffset\s*&&\s*!visibleVoiceError\s*&&\s*!isAbyssOrRevealing/,
   );
+});
+
+test('DesktopEntryLayer caches drag dimensions, drags via CSS transforms without per-frame setLayout or glass-measure, and disables drag transitions', () => {
+  const layerSrc = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/DesktopEntryLayer.tsx'),
+    'utf8',
+  );
+  const css = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/desktop-entries.css'),
+    'utf8',
+  );
+
+  // CSS: active drag disables 180ms transform transition and hints will-change: transform
+  const draggingRule = css.match(/\.hi0-dcard-slot\[data-dragging='true'\]\s*\{([^}]*)\}/);
+  assert.ok(draggingRule, '.hi0-dcard-slot[data-dragging="true"] rule must exist');
+  assert.match(draggingRule[1], /transition:\s*none;/);
+  assert.match(draggingRule[1], /will-change:\s*transform;/);
+
+  // beginCardDrag caches both card sizes and viewport once at drag start
+  const beginDragBlock = layerSrc.match(/const beginCardDrag = useCallback\(([\s\S]*?)\n  \);/);
+  assert.ok(beginDragBlock, 'beginCardDrag callback must exist');
+  assert.match(beginDragBlock[1], /sizes:\s*getCurrentCardSizes\(\)/);
+  assert.match(beginDragBlock[1], /viewport:/);
+  assert.match(beginDragBlock[1], /lastPoint:\s*null/);
+
+  // flushMove applies translate3d(..., 0) scale(1.018), records lastPoint, and avoids setLayout / pingCardGlass
+  const flushMoveBlock = layerSrc.match(/const flushMove = \(\) => \{([\s\S]*?)\n    \};/);
+  assert.ok(flushMoveBlock, 'flushMove handler must exist');
+  assert.match(flushMoveBlock[1], /sess\.lastPoint\s*=\s*nextPoint/);
+  assert.match(flushMoveBlock[1], /slotEl\.style\.transform\s*=\s*`translate3d\(\$\{tx\}px,\s*\$\{ty\}px,\s*0\)\s*scale\(1\.018\)`/);
+  assert.doesNotMatch(flushMoveBlock[1], /\bsetLayout\s*\(/);
+  assert.doesNotMatch(flushMoveBlock[1], /\bpingCardGlass\s*\(/);
+
+  // onPointerMove uses cached sizes/viewport instead of reading offsetWidth/offsetHeight per move
+  const pointerMoveBlock = layerSrc.match(/const onPointerMove = \(ev: PointerEvent\) => \{([\s\S]*?)\n    \};/);
+  assert.ok(pointerMoveBlock, 'onPointerMove handler must exist');
+  assert.match(pointerMoveBlock[1], /sess\.sizes\[sess\.id\]/);
+  assert.match(pointerMoveBlock[1], /sess\.sizes\[siblingId\]/);
+  assert.match(pointerMoveBlock[1], /sess\.viewport/);
+  assert.doesNotMatch(pointerMoveBlock[1], /offsetWidth|offsetHeight|getCardSize|getCurrentCardSizes/);
+
+  // finishDrag clears inline transform, uses pending ?? lastPoint, commits once, and refreshes glass on drop
+  const finishDragBlock = layerSrc.match(/const finishDrag = \(ev: PointerEvent\) => \{([\s\S]*?)\n    \};/);
+  assert.ok(finishDragBlock, 'finishDrag handler must exist');
+  assert.match(finishDragBlock[1], /const finalPoint = sess\.pending \?\? sess\.lastPoint/);
+  assert.match(finishDragBlock[1], /slotEl\.style\.transform = ''/);
+  assert.match(finishDragBlock[1], /setLayout\(nextLayout\)/);
+  assert.match(finishDragBlock[1], /persistLayout\(nextLayout\)/);
+  assert.match(finishDragBlock[1], /pingCardGlass\(\)/);
+});
+
+function findChromeBinary(): string | null {
+  const candidates = [
+    process.env.CHROME_BIN,
+    '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  ].filter((p): p is string => Boolean(p));
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+class SimpleCdpClient {
+  private ws: WebSocket;
+  private nextId = 1;
+  private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+
+  private constructor(ws: WebSocket) {
+    this.ws = ws;
+    ws.addEventListener('message', (ev) => {
+      const msg = JSON.parse(String(ev.data)) as {
+        id?: number;
+        result?: unknown;
+        error?: { message?: string };
+      };
+      if (typeof msg.id === 'number') {
+        const entry = this.pending.get(msg.id);
+        if (entry) {
+          this.pending.delete(msg.id);
+          if (msg.error) {
+            entry.reject(new Error(msg.error.message || 'CDP error'));
+          } else {
+            entry.resolve(msg.result);
+          }
+        }
+      }
+    });
+  }
+
+  static async connect(wsUrl: string): Promise<SimpleCdpClient> {
+    const ws = new WebSocket(wsUrl);
+    await new Promise<void>((res, rej) => {
+      const timer = setTimeout(() => rej(new Error('CDP WebSocket connect timeout')), 10_000);
+      ws.addEventListener('open', () => {
+        clearTimeout(timer);
+        res();
+      });
+      ws.addEventListener('error', (err) => {
+        clearTimeout(timer);
+        rej(new Error(`CDP WebSocket error: ${String(err)}`));
+      });
+    });
+    return new SimpleCdpClient(ws);
+  }
+
+  send<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T> {
+    const id = this.nextId++;
+    return new Promise<T>((res, rej) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        rej(new Error(`CDP command timed out: ${method}`));
+      }, 15_000);
+      this.pending.set(id, {
+        resolve: (v) => {
+          clearTimeout(timer);
+          res(v as T);
+        },
+        reject: (e) => {
+          clearTimeout(timer);
+          rej(e);
+        },
+      });
+      this.ws.send(JSON.stringify({ id, method, params: params ?? {} }));
+    });
+  }
+
+  async eval<T = unknown>(expression: string): Promise<T> {
+    const res = await this.send<{
+      result?: { value?: T };
+      exceptionDetails?: { text?: string; exception?: { description?: string } };
+    }>('Runtime.evaluate', {
+      expression,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    if (res.exceptionDetails) {
+      throw new Error(
+        res.exceptionDetails.exception?.description || res.exceptionDetails.text || 'CDP eval error',
+      );
+    }
+    return res.result?.value as T;
+  }
+
+  close() {
+    this.ws.close();
+  }
+}
+
+async function waitFor<T>(
+  fn: () => Promise<T>,
+  predicate: (v: T) => boolean,
+  timeoutMs = 10_000,
+  intervalMs = 40,
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  let last!: T;
+  while (Date.now() < deadline) {
+    last = await fn();
+    if (predicate(last)) return last;
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  return last;
+}
+
+test('DesktopEntryLayer drag session caches card sizes, moves via translate3d without per-frame glass-measure, and commits on drop in Chromium', async (t) => {
+  const chromeBin = findChromeBinary();
+  if (!chromeBin) {
+    t.skip('No Chrome/Chromium binary available on this host');
+    return;
+  }
+
+  const harnessCode = `
+import React, { useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import { I18nProvider } from '/src/i18n';
+import { DesktopEntryLayer } from '/src/managed-agent/DesktopEntryLayer';
+
+function DragHarness() {
+  const [mounted, setMounted] = useState(true);
+  (window).__unmountDesktopLayer = () => setMounted(false);
+  return (
+    <I18nProvider>
+      <div style={{ position: 'relative', width: '100vw', height: '100vh', background: '#0f172a' }}>
+        {mounted ? (
+          <DesktopEntryLayer
+            visible={true}
+            wallpaperTone="dark"
+            sessions={[]}
+            outputs={[]}
+            unseenOutputsCount={0}
+            apps={[]}
+            onOpenTaskHistory={() => undefined}
+            onOpenLaunchpad={() => undefined}
+          />
+        ) : null}
+      </div>
+    </I18nProvider>
+  );
+}
+
+localStorage.removeItem('hi0.desktopCards.layout.v1');
+createRoot(document.getElementById('root')).render(<DragHarness />);
+`;
+
+  const userDataDir = mkdtempSync(join(tmpdir(), 'hi0-dcard-drag-test-'));
+  const vite = await createViteServer({
+    root: consoleRoot,
+    cacheDir: resolve(consoleRoot, 'node_modules/.vite-test-dcard-drag'),
+    logLevel: 'silent',
+    server: {
+      port: 42000 + Math.floor(Math.random() * 5000),
+      strictPort: false,
+      host: '127.0.0.1',
+    },
+    plugins: [
+      {
+        name: 'dcard-drag-test-harness',
+        configureServer(server) {
+          server.middlewares.use(async (req, res, next) => {
+            if (req.url === '/__dcard_drag_test__.html') {
+              const rawHtml =
+                '<!doctype html><html><body style="margin:0"><div id="root"></div><script type="module" src="/__dcard_drag_test__.tsx"></script></body></html>';
+              const html = await server.transformIndexHtml(req.url, rawHtml);
+              res.setHeader('Content-Type', 'text/html; charset=utf-8');
+              res.end(html);
+              return;
+            }
+            next();
+          });
+        },
+        resolveId(id) {
+          if (id === '/__dcard_drag_test__.tsx') return '/__dcard_drag_test__.tsx';
+          return null;
+        },
+        load(id) {
+          if (id === '/__dcard_drag_test__.tsx') return harnessCode;
+          return null;
+        },
+      },
+    ],
+  });
+
+  let chrome: ChildProcess | null = null;
+  let cdp: SimpleCdpClient | null = null;
+
+  try {
+    await vite.listen();
+    const addr = vite.httpServer?.address();
+    assert.ok(addr && typeof addr === 'object');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const cdpPort = 40200 + Math.floor(Math.random() * 1000);
+    chrome = spawn(
+      chromeBin,
+      [
+        '--headless=new',
+        '--no-sandbox',
+        '--disable-gpu',
+        '--disable-dev-shm-usage',
+        '--window-size=1440,900',
+        `--remote-debugging-port=${cdpPort}`,
+        `--user-data-dir=${userDataDir}`,
+        `${baseUrl}/__dcard_drag_test__.html`,
+      ],
+      { stdio: 'ignore' },
+    );
+
+    const targets = await waitFor(
+      async () => {
+        try {
+          const r = await fetch(`http://127.0.0.1:${cdpPort}/json`);
+          if (!r.ok) return [];
+          return (await r.json()) as Array<{ type: string; webSocketDebuggerUrl?: string }>;
+        } catch {
+          return [];
+        }
+      },
+      (list) => list.some((item) => item.type === 'page' && Boolean(item.webSocketDebuggerUrl)),
+      15_000,
+    );
+    const pageTarget = targets.find((item) => item.type === 'page' && item.webSocketDebuggerUrl);
+    assert.ok(pageTarget?.webSocketDebuggerUrl, 'Chrome page CDP target should be available');
+
+    cdp = await SimpleCdpClient.connect(pageTarget.webSocketDebuggerUrl);
+    await cdp.send('Runtime.enable');
+    await cdp.send('Page.enable');
+
+    const mounted = await waitFor(
+      () =>
+        cdp!.eval<boolean>(
+          `Boolean(document.querySelector('[data-card-id="tasks"]') && document.querySelector('[data-card-id="apps"]'))`,
+        ),
+      Boolean,
+      25_000,
+    );
+    assert.equal(mounted, true, 'DesktopEntryLayer cards should mount');
+
+    // Wait for initial mount effects/timers (720ms wallpaper glass ping) to settle inside the page
+    const result = await cdp.eval<{
+      readsAtPointerDown: number;
+      readsDuringMove: number;
+      glassMeasuresDuringMove: number;
+      leftDuringMove: string;
+      topDuringMove: string;
+      initialLeft: string;
+      initialTop: string;
+      transformDuringMove: string;
+      draggingAttrDuringMove: string | null;
+      computedTransitionDuringMove: string;
+      computedWillChangeDuringMove: string;
+      transformAfterDrop: string;
+      draggingAttrAfterDrop: string | null;
+      leftAfterDrop: string;
+      topAfterDrop: string;
+      persistedTasks: { x: number; y: number } | null;
+      glassMeasuresAfterDrop: number;
+      transformAfterCancel: string;
+      draggingAttrAfterCancel: string | null;
+    }>(`(async () => {
+      await new Promise((r) => setTimeout(r, 950));
+      const waitFrames = (n = 2) => new Promise((resolve) => {
+        let left = n;
+        const step = () => {
+          left -= 1;
+          if (left <= 0) resolve();
+          else requestAnimationFrame(step);
+        };
+        requestAnimationFrame(step);
+      });
+
+      const tasksEl = document.querySelector('[data-card-id="tasks"]');
+      const appsEl = document.querySelector('[data-card-id="apps"]');
+      const owDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetWidth');
+      const ohDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetHeight');
+
+      let sizeReads = 0;
+      for (const el of [tasksEl, appsEl]) {
+        Object.defineProperty(el, 'offsetWidth', {
+          configurable: true,
+          get() {
+            sizeReads += 1;
+            return owDesc.get.call(this);
+          },
+        });
+        Object.defineProperty(el, 'offsetHeight', {
+          configurable: true,
+          get() {
+            sizeReads += 1;
+            return ohDesc.get.call(this);
+          },
+        });
+      }
+
+      let glassMeasureCount = 0;
+      for (const host of document.querySelectorAll('[data-glass-host]')) {
+        host.addEventListener('glass-measure', () => {
+          glassMeasureCount += 1;
+        });
+      }
+
+      const initialLeft = tasksEl.style.left;
+      const initialTop = tasksEl.style.top;
+      const startX = 120;
+      const startY = 100;
+
+      // 1. Start drag
+      tasksEl.dispatchEvent(new PointerEvent('pointerdown', {
+        bubbles: true,
+        button: 0,
+        pointerId: 1,
+        clientX: startX,
+        clientY: startY,
+      }));
+      const readsAtPointerDown = sizeReads;
+      const glassBeforeMove = glassMeasureCount;
+
+      // 2. Move pointer across several frames
+      for (let i = 1; i <= 5; i += 1) {
+        window.dispatchEvent(new PointerEvent('pointermove', {
+          bubbles: true,
+          pointerId: 1,
+          clientX: startX + i * 40,
+          clientY: startY + i * 20,
+        }));
+        await waitFrames(2);
+      }
+
+      const readsDuringMove = sizeReads - readsAtPointerDown;
+      const glassMeasuresDuringMove = glassMeasureCount - glassBeforeMove;
+      const leftDuringMove = tasksEl.style.left;
+      const topDuringMove = tasksEl.style.top;
+      const transformDuringMove = tasksEl.style.transform;
+      const draggingAttrDuringMove = tasksEl.getAttribute('data-dragging');
+      const cs = getComputedStyle(tasksEl);
+      const computedTransitionDuringMove = cs.transitionDuration;
+      const computedWillChangeDuringMove = cs.willChange;
+
+      // 3. Drop
+      window.dispatchEvent(new PointerEvent('pointerup', {
+        bubbles: true,
+        pointerId: 1,
+        clientX: startX + 200,
+        clientY: startY + 100,
+      }));
+      await waitFrames(3);
+      await new Promise((r) => setTimeout(r, 180));
+
+      const transformAfterDrop = tasksEl.style.transform;
+      const draggingAttrAfterDrop = tasksEl.getAttribute('data-dragging');
+      const leftAfterDrop = tasksEl.style.left;
+      const topAfterDrop = tasksEl.style.top;
+      const persisted = JSON.parse(localStorage.getItem('hi0.desktopCards.layout.v1') || 'null');
+      const glassMeasuresAfterDrop = glassMeasureCount - glassBeforeMove;
+
+      // 4. Verify pointercancel clears inline transform
+      tasksEl.dispatchEvent(new PointerEvent('pointerdown', {
+        bubbles: true,
+        button: 0,
+        pointerId: 2,
+        clientX: 300,
+        clientY: 200,
+      }));
+      window.dispatchEvent(new PointerEvent('pointermove', {
+        bubbles: true,
+        pointerId: 2,
+        clientX: 380,
+        clientY: 240,
+      }));
+      await waitFrames(2);
+      window.dispatchEvent(new PointerEvent('pointercancel', {
+        bubbles: true,
+        pointerId: 2,
+        clientX: 380,
+        clientY: 240,
+      }));
+      await waitFrames(2);
+
+      return {
+        readsAtPointerDown,
+        readsDuringMove,
+        glassMeasuresDuringMove,
+        leftDuringMove,
+        topDuringMove,
+        initialLeft,
+        initialTop,
+        transformDuringMove,
+        draggingAttrDuringMove,
+        computedTransitionDuringMove,
+        computedWillChangeDuringMove,
+        transformAfterDrop,
+        draggingAttrAfterDrop,
+        leftAfterDrop,
+        topAfterDrop,
+        persistedTasks: persisted?.tasks ?? null,
+        glassMeasuresAfterDrop,
+        transformAfterCancel: tasksEl.style.transform,
+        draggingAttrAfterCancel: tasksEl.getAttribute('data-dragging'),
+      };
+    })()`);
+
+    assert.equal(result.readsAtPointerDown, 4, 'pointerdown should read offsetWidth/offsetHeight once for each card (4 reads total)');
+    assert.equal(result.readsDuringMove, 0, 'pointermove must not read offsetWidth/offsetHeight');
+    assert.equal(result.glassMeasuresDuringMove, 0, 'drag frames must not dispatch glass-measure events');
+    assert.equal(result.leftDuringMove, result.initialLeft, 'inline left must not mutate during drag');
+    assert.equal(result.topDuringMove, result.initialTop, 'inline top must not mutate during drag');
+    assert.equal(result.draggingAttrDuringMove, 'true');
+    const transformMatch = result.transformDuringMove.match(
+      /^translate3d\((-?\d+)px, (-?\d+)px, 0px\) scale\(1\.018\)$/,
+    );
+    assert.ok(
+      transformMatch,
+      `expected translate3d(tx, ty, 0px) scale(1.018) during drag, got ${result.transformDuringMove}`,
+    );
+    const expectedX = Number.parseInt(result.initialLeft, 10) + Number.parseInt(transformMatch[1], 10);
+    const expectedY = Number.parseInt(result.initialTop, 10) + Number.parseInt(transformMatch[2], 10);
+    assert.equal(result.computedTransitionDuringMove, '0s');
+    assert.equal(result.computedWillChangeDuringMove, 'transform');
+
+    assert.equal(result.transformAfterDrop, '', 'inline transform must clear on drop');
+    assert.equal(result.draggingAttrAfterDrop, null, 'data-dragging must clear on drop');
+    assert.equal(result.leftAfterDrop, `${expectedX}px`, 'final left must commit once on drop');
+    assert.equal(result.topAfterDrop, `${expectedY}px`, 'final top must commit once on drop');
+    assert.deepEqual(
+      result.persistedTasks,
+      { x: expectedX, y: expectedY },
+      'localStorage must persist final coordinates on drop',
+    );
+    assert.ok(result.glassMeasuresAfterDrop >= 2, `glass-measure must refresh on drop, got ${result.glassMeasuresAfterDrop}`);
+
+    assert.equal(result.transformAfterCancel, '', 'inline transform must clear on pointercancel');
+    assert.equal(result.draggingAttrAfterCancel, null, 'data-dragging must clear on pointercancel');
+  } finally {
+    cdp?.close();
+    if (chrome && chrome.exitCode === null) {
+      await new Promise<void>((resolveExit) => {
+        chrome!.once('exit', () => resolveExit());
+        chrome!.kill('SIGTERM');
+        setTimeout(() => {
+          if (chrome && chrome.exitCode === null) chrome.kill('SIGKILL');
+          resolveExit();
+        }, 3000);
+      });
+    }
+    await vite.close();
+    try {
+      rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    } catch {
+      // Ignore transient Chrome helper cleanup race on temp profile dir
+    }
+  }
 });
 
 
