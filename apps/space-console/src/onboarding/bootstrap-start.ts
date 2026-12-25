@@ -172,3 +172,20 @@ export function computeOnboardingErrorVisibility(input: {
     showWorkspaceError,
   };
 }
+
+/**
+ * Awaits an optional `onAgentChanged` status refresh callback so downstream
+ * consumers (such as `liveVoice.prewarmMic()`) observe updated `configured`
+ * state before wake controls unlock, while swallowing refresh errors so the
+ * verification form never remains stuck.
+ */
+export async function awaitAgentChangedRefresh(
+  onAgentChanged?: () => Promise<unknown> | void,
+): Promise<void> {
+  if (!onAgentChanged) return;
+  try {
+    await onAgentChanged();
+  } catch {
+    // Non-fatal: key verification already succeeded; still unlock wake controls
+  }
+}

@@ -377,7 +377,7 @@ export class SurfaceErrorBoundary extends Component<
           style={{
             position: 'fixed',
             inset: 0,
-            zIndex: 4200,
+            zIndex: 'var(--z-overlay-error-recovery, 6050)' as unknown as number,
             display: 'grid',
             placeItems: 'center',
             padding: '24px',
