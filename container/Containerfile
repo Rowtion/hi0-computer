@@ -205,6 +205,7 @@ RUN install -D -m 0644 /tmp/hi0-configs/fonts-local.conf /etc/fonts/local.conf \
     'file:///workspace Workspace' \
     'file:///workspace/downloads Downloads' \
     'file:///workspace/out Outputs' \
+    'file:///host Host Workspace' \
     > /home/guiuser/.config/gtk-3.0/bookmarks \
  && chmod 0644 /home/guiuser/.config/gtk-3.0/bookmarks \
  && chown -R guiuser:guiuser /home/guiuser/.config \

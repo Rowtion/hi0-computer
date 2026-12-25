@@ -1846,6 +1846,467 @@ test('LoopbackWebRtcPcmSink routes post-failure PCM to fallback BufferSource whe
   }
 });
 
+test('LoopbackWebRtcPcmSink parallelizes WebRTC loopback and AudioWorklet setup, defers PCM drain until routed, and cleans up on mid-init dispose/close', async () => {
+  const { LoopbackWebRtcPcmSink } = await import('../src/managed-agent/live-audio-output');
+
+  const g = globalThis as unknown as {
+    AudioWorkletNode?: unknown;
+    RTCPeerConnection?: unknown;
+    document?: unknown;
+    MediaStream?: unknown;
+  };
+  const prevAudioWorkletNode = g.AudioWorkletNode;
+  const prevRtcPeerConnection = g.RTCPeerConnection;
+  const prevDocument = g.document;
+  const prevMediaStream = g.MediaStream;
+
+  interface MockAudioEl {
+    autoplay: boolean;
+    playsInline?: boolean;
+    muted: boolean;
+    volume: number;
+    srcObject: unknown;
+    style: Record<string, string>;
+    paused: boolean;
+    removed: boolean;
+    setAttribute: (k: string, v: string) => void;
+    play: () => Promise<void>;
+    pause: () => void;
+    remove: () => void;
+  }
+
+  interface MockPcInstance {
+    signalingState: string;
+    iceConnectionState: string;
+    connectionState: string;
+    closed: boolean;
+    onicecandidate: ((ev: { candidate: unknown }) => void) | null;
+    oniceconnectionstatechange: (() => void) | null;
+    ontrack: ((ev: { track: unknown; streams?: unknown[] }) => void) | null;
+    addTrack: (track: unknown, stream: unknown) => void;
+    createOffer: () => Promise<{ type: string; sdp: string }>;
+    createAnswer: () => Promise<{ type: string; sdp: string }>;
+    setLocalDescription: (desc: unknown) => Promise<void>;
+    setRemoteDescription: (desc: { type?: string }) => Promise<void>;
+    addIceCandidate: (cand: unknown) => Promise<void>;
+    close: () => void;
+  }
+
+  interface MockWorkletInstance {
+    connectedTo: unknown[];
+    disconnected: boolean;
+    postedMessages: Array<{ type: string; samples?: Float32Array; sampleRateHz?: number }>;
+    port: {
+      onmessage: ((ev: MessageEvent) => void) | null;
+      postMessage: (msg: { type: string; samples?: Float32Array; sampleRateHz?: number }) => void;
+    };
+    connect: (dest: unknown) => void;
+    disconnect: () => void;
+  }
+
+  const createHarness = () => {
+    const events: string[] = [];
+    const createdPcs: MockPcInstance[] = [];
+    const createdAudioEls: MockAudioEl[] = [];
+    const createdWorklets: MockWorkletInstance[] = [];
+    const analyserConnections: unknown[] = [];
+    const startedSources: Array<{ firstSample: number }> = [];
+    let stoppedTracks = 0;
+
+    let resolveAddModuleCalled!: () => void;
+    const addModuleCalled = new Promise<void>((resolve) => {
+      resolveAddModuleCalled = resolve;
+    });
+    let resolveAddModule!: () => void;
+    let rejectAddModule!: (err: Error) => void;
+    const addModulePromise = new Promise<void>((resolve, reject) => {
+      resolveAddModule = resolve;
+      rejectAddModule = reject;
+    });
+
+    let resolveSdpReady!: () => void;
+    const sdpReady = new Promise<void>((resolve) => {
+      resolveSdpReady = resolve;
+    });
+
+    const destination = { kind: 'ctx.destination' };
+    const mediaTrack = {
+      kind: 'audio',
+      stopped: false,
+      stop: () => {
+        if (!mediaTrack.stopped) {
+          mediaTrack.stopped = true;
+          stoppedTracks += 1;
+        }
+      },
+    };
+    const mediaDest = {
+      kind: 'mediaDest',
+      stream: {
+        getAudioTracks: () => [mediaTrack],
+        getTracks: () => [mediaTrack],
+      },
+    };
+
+    const rawCtx = {
+      state: 'running' as AudioContextState,
+      currentTime: 1.0,
+      destination,
+      audioWorklet: {
+        addModule: () => {
+          events.push('addModule:start');
+          resolveAddModuleCalled();
+          return addModulePromise;
+        },
+      },
+      resume: async () => undefined,
+      createMediaStreamDestination: () => mediaDest,
+      createGain: () => ({
+        gain: { value: 1.0, setTargetAtTime: () => undefined },
+        connect: () => undefined,
+        disconnect: () => undefined,
+      }),
+      createAnalyser: () => ({
+        fftSize: 256,
+        smoothingTimeConstant: 0.5,
+        connect: (target: unknown) => {
+          analyserConnections.push(target);
+          events.push(
+            target === mediaDest
+              ? 'analyser:connect:mediaDest'
+              : target === destination
+                ? 'analyser:connect:destination'
+                : 'analyser:connect:other',
+          );
+        },
+        disconnect: () => undefined,
+        getFloatTimeDomainData: (arr: Float32Array) => arr.fill(0),
+      }),
+      createBuffer: (_ch: number, len: number, rate: number) => {
+        const data = new Float32Array(len);
+        return { duration: len / rate, getChannelData: () => data };
+      },
+      createBufferSource: () => {
+        const src = {
+          buffer: null as { duration: number; getChannelData: () => Float32Array } | null,
+          onended: null as (() => void) | null,
+          connect: () => undefined,
+          disconnect: () => undefined,
+          start: () => {
+            events.push('bufferSource:start');
+            startedSources.push({ firstSample: src.buffer?.getChannelData()[0] ?? 0 });
+          },
+          stop: () => undefined,
+        };
+        return src;
+      },
+    };
+
+    g.document = {
+      body: {
+        appendChild: (el: MockAudioEl) => el,
+      },
+      createElement: () => {
+        const el: MockAudioEl = {
+          autoplay: false,
+          muted: false,
+          volume: 1,
+          srcObject: null,
+          style: {},
+          paused: false,
+          removed: false,
+          setAttribute: () => undefined,
+          play: async () => undefined,
+          pause: () => {
+            el.paused = true;
+          },
+          remove: () => {
+            el.removed = true;
+          },
+        };
+        createdAudioEls.push(el);
+        return el;
+      },
+    };
+
+    g.MediaStream = class MockMediaStream {
+      tracks: unknown[];
+      constructor(tracks: unknown[] = []) {
+        this.tracks = tracks;
+      }
+    };
+
+    g.RTCPeerConnection = class MockRTCPeerConnection implements MockPcInstance {
+      signalingState = 'stable';
+      iceConnectionState = 'new';
+      connectionState = 'new';
+      closed = false;
+      onicecandidate: ((ev: { candidate: unknown }) => void) | null = null;
+      oniceconnectionstatechange: (() => void) | null = null;
+      ontrack: ((ev: { track: unknown; streams?: unknown[] }) => void) | null = null;
+
+      constructor() {
+        createdPcs.push(this);
+      }
+      addTrack() {}
+      async createOffer() {
+        return { type: 'offer', sdp: 'v=0' };
+      }
+      async createAnswer() {
+        return { type: 'answer', sdp: 'v=0' };
+      }
+      async setLocalDescription() {}
+      async setRemoteDescription(desc: { type?: string }) {
+        if (desc?.type === 'answer') {
+          events.push('loopback:sdpReady');
+          resolveSdpReady();
+        }
+      }
+      async addIceCandidate() {}
+      close() {
+        this.closed = true;
+        this.signalingState = 'closed';
+        this.iceConnectionState = 'closed';
+      }
+    };
+
+    g.AudioWorkletNode = class MockAudioWorkletNode implements MockWorkletInstance {
+      connectedTo: unknown[] = [];
+      disconnected = false;
+      postedMessages: Array<{ type: string; samples?: Float32Array; sampleRateHz?: number }> = [];
+      port = {
+        onmessage: null as ((ev: MessageEvent) => void) | null,
+        postMessage: (msg: { type: string; samples?: Float32Array; sampleRateHz?: number }) => {
+          events.push(`worklet:post:${msg.type}`);
+          this.postedMessages.push(msg);
+        },
+      };
+      constructor() {
+        createdWorklets.push(this);
+      }
+      connect(dest: unknown) {
+        this.connectedTo.push(dest);
+      }
+      disconnect() {
+        this.disconnected = true;
+      }
+    };
+
+    return {
+      ctx: rawCtx as unknown as AudioContext,
+      rawCtx,
+      events,
+      createdPcs,
+      createdAudioEls,
+      createdWorklets,
+      analyserConnections,
+      startedSources,
+      mediaDest,
+      destination,
+      getStoppedTracks: () => stoppedTracks,
+      addModuleCalled,
+      sdpReady,
+      resolveAddModule,
+      rejectAddModule,
+      completeLoopback: () => {
+        const [pc1, pc2] = createdPcs;
+        assert.ok(pc1 && pc2, 'both loopback RTCPeerConnections must exist');
+        pc2.ontrack?.({ track: mediaTrack, streams: [mediaDest.stream] });
+        pc1.iceConnectionState = 'connected';
+        pc2.iceConnectionState = 'connected';
+        pc1.oniceconnectionstatechange?.();
+      },
+      failLoopback: () => {
+        const [pc1] = createdPcs;
+        assert.ok(pc1, 'pc1 must exist');
+        pc1.iceConnectionState = 'failed';
+        pc1.oniceconnectionstatechange?.();
+      },
+    };
+  };
+
+  try {
+    // 1. audioWorklet.addModule starts before WebRTC loopback resolves; early PCM drains only after analyser connects to mediaDest
+    {
+      const h = createHarness();
+      const sink = new LoopbackWebRtcPcmSink({ audioCtx: h.ctx, initialVolume: 0.8 });
+      const initPromise = sink.init();
+
+      await h.addModuleCalled;
+      await h.sdpReady;
+      assert.equal(h.analyserConnections.length, 0, 'addModule must start before loopback completes');
+
+      // Worklet finishes first while loopback is still negotiating
+      h.resolveAddModule();
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.equal(h.createdWorklets.length, 1, 'worklet node should be created while loopback is still pending');
+
+      // Enqueue early PCM while worklet is ready but output routing is not yet connected
+      sink.enqueuePcm(new Float32Array(240).fill(0.15), 24_000);
+      sink.enqueuePcm(new Float32Array(240).fill(0.25), 24_000);
+      assert.equal(
+        h.createdWorklets[0]!.postedMessages.length,
+        0,
+        'early PCM must wait until analyser connects to mediaDest',
+      );
+
+      // Now complete WebRTC loopback
+      h.completeLoopback();
+      const route = await initPromise;
+      assert.equal(route, 'webrtc_loopback');
+      assert.deepEqual(h.analyserConnections, [h.mediaDest]);
+      assert.equal(h.createdWorklets[0]!.postedMessages.length, 2);
+      assert.ok(Math.abs((h.createdWorklets[0]!.postedMessages[0]!.samples?.[0] ?? 0) - 0.15) < 1e-6);
+      assert.ok(Math.abs((h.createdWorklets[0]!.postedMessages[1]!.samples?.[0] ?? 0) - 0.25) < 1e-6);
+      assert.ok(
+        h.events.indexOf('analyser:connect:mediaDest') < h.events.indexOf('worklet:post:pcm'),
+        'analyser must connect to mediaDest before draining queued PCM to worklet',
+      );
+
+      // Subsequent PCM posts immediately
+      sink.enqueuePcm(new Float32Array(240).fill(0.35), 24_000);
+      assert.equal(h.createdWorklets[0]!.postedMessages.length, 3);
+
+      sink.dispose();
+      assert.equal(h.createdWorklets[0]!.disconnected, true);
+      assert.equal(h.createdPcs.every((pc) => pc.closed), true);
+      assert.equal(h.createdAudioEls[0]!.removed, true);
+      assert.equal(h.getStoppedTracks(), 1);
+    }
+
+    // 2. direct_destination fallback when WebRTC loopback fails while worklet succeeds
+    {
+      const h = createHarness();
+      const sink = new LoopbackWebRtcPcmSink({ audioCtx: h.ctx, initialVolume: 0.75 });
+      const initPromise = sink.init();
+
+      await h.addModuleCalled;
+      await h.sdpReady;
+      h.resolveAddModule();
+      await Promise.resolve();
+      await Promise.resolve();
+
+      sink.enqueuePcm(new Float32Array(240).fill(0.42), 24_000);
+      assert.equal(h.createdWorklets[0]!.postedMessages.length, 0);
+
+      h.failLoopback();
+      const route = await initPromise;
+      assert.equal(route, 'direct_destination');
+      assert.deepEqual(h.analyserConnections, [h.destination]);
+      assert.equal(h.createdPcs.every((pc) => pc.closed), true);
+      assert.equal(h.createdAudioEls[0]!.removed, true);
+      assert.equal(h.getStoppedTracks(), 1);
+      assert.equal(h.createdWorklets[0]!.postedMessages.length, 1);
+      assert.ok(
+        h.events.indexOf('analyser:connect:destination') < h.events.indexOf('worklet:post:pcm'),
+        'analyser must connect to ctx.destination before draining queued PCM',
+      );
+      sink.dispose();
+    }
+
+    // 3. audioWorklet.addModule rejects while WebRTC loopback succeeds -> AudioBufferSourceNode plays over webrtc_loopback
+    {
+      const h = createHarness();
+      const sink = new LoopbackWebRtcPcmSink({ audioCtx: h.ctx, initialVolume: 0.75 });
+      const initPromise = sink.init();
+
+      await h.addModuleCalled;
+      await h.sdpReady;
+      h.rejectAddModule(new Error('worklet blocked'));
+      await Promise.resolve();
+      await Promise.resolve();
+
+      sink.enqueuePcm(new Float32Array(240).fill(0.51), 24_000);
+      assert.equal(
+        h.startedSources.length,
+        0,
+        'fallback BufferSource must wait until analyser connects to mediaDest',
+      );
+
+      h.completeLoopback();
+      const route = await initPromise;
+      assert.equal(route, 'webrtc_loopback');
+      assert.deepEqual(h.analyserConnections, [h.mediaDest]);
+      assert.equal(h.startedSources.length, 1);
+      assert.ok(Math.abs(h.startedSources[0]!.firstSample - 0.51) < 1e-6);
+
+      sink.enqueuePcm(new Float32Array(240).fill(0.61), 24_000);
+      assert.equal(h.startedSources.length, 2);
+      sink.dispose();
+    }
+
+    // 4. dispose() during parallel init leaks no audio nodes, peer connections, media tracks, or audio elements
+    {
+      const h = createHarness();
+      const sink = new LoopbackWebRtcPcmSink({ audioCtx: h.ctx, initialVolume: 0.8 });
+      const initPromise = sink.init();
+
+      await h.addModuleCalled;
+      await h.sdpReady;
+      sink.enqueuePcm(new Float32Array(240).fill(0.77), 24_000);
+      sink.dispose();
+
+      // Resolving addModule after dispose must not create/connect a worklet node or drain PCM
+      h.resolveAddModule();
+      await initPromise;
+      assert.equal(h.createdWorklets.length, 0, 'disposed sink must not instantiate AudioWorkletNode');
+      assert.equal(h.analyserConnections.length, 0, 'disposed sink must not connect analyser');
+      assert.equal(h.startedSources.length, 0, 'disposed sink must not start fallback sources');
+      assert.equal(h.createdPcs.every((pc) => pc.closed), true, 'both RTCPeerConnections must be closed');
+      assert.equal(h.createdAudioEls[0]!.removed, true, 'attached audio element must be removed');
+      assert.equal(h.getStoppedTracks(), 1, 'mediaDest audio track must be stopped');
+    }
+
+    // 5. AudioContext close while worklet already created and loopback still pending cleans up all resources
+    {
+      const h = createHarness();
+      const sink = new LoopbackWebRtcPcmSink({ audioCtx: h.ctx, initialVolume: 0.8 });
+      const initPromise = sink.init();
+
+      await h.addModuleCalled;
+      await h.sdpReady;
+      h.resolveAddModule();
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.equal(h.createdWorklets.length, 1);
+
+      sink.enqueuePcm(new Float32Array(240).fill(0.88), 24_000);
+      h.rawCtx.state = 'closed';
+      h.completeLoopback();
+      await initPromise;
+
+      assert.equal(h.createdWorklets[0]!.disconnected, true, 'worklet node must be disconnected when ctx closes mid-init');
+      assert.equal(h.createdWorklets[0]!.postedMessages.length, 0, 'closed ctx must not drain PCM to worklet');
+      assert.equal(h.analyserConnections.length, 0, 'closed ctx must not connect analyser');
+      assert.equal(h.createdPcs.every((pc) => pc.closed), true, 'both RTCPeerConnections must be closed');
+      assert.equal(h.createdAudioEls[0]!.removed, true, 'attached audio element must be removed');
+      assert.equal(h.getStoppedTracks(), 1, 'mediaDest audio track must be stopped');
+    }
+  } finally {
+    if (prevAudioWorkletNode === undefined) {
+      delete g.AudioWorkletNode;
+    } else {
+      g.AudioWorkletNode = prevAudioWorkletNode;
+    }
+    if (prevRtcPeerConnection === undefined) {
+      delete g.RTCPeerConnection;
+    } else {
+      g.RTCPeerConnection = prevRtcPeerConnection;
+    }
+    if (prevDocument === undefined) {
+      delete g.document;
+    } else {
+      g.document = prevDocument;
+    }
+    if (prevMediaStream === undefined) {
+      delete g.MediaStream;
+    } else {
+      g.MediaStream = prevMediaStream;
+    }
+  }
+});
+
 test('useLiveDuplexVoice assigns fallbackSinkRef after sink.init() and clears preSinkOutputQueueRef on audio.barge_in', async () => {
   const { readFileSync } = await import('node:fs');
   const { resolve } = await import('node:path');

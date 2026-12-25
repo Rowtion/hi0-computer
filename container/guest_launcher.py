@@ -1231,7 +1231,6 @@ def _launch_direct_target(target: str, clean_args: list[str]) -> dict | None:
             log_path,
             log_offset,
             title=os.path.basename(real_path),
-            quick_probe_sec=0.85,
         )
         if early_err is not None:
             early_err["directTarget"] = real_path
@@ -1514,28 +1513,29 @@ def _probe_or_watch_launch(
     log_offset: int,
     *,
     title: str | None = None,
-    quick_probe_sec: float = 0.85,
+    quick_probe_sec: float = 0.0,
 ) -> dict | None:
-    """Detect fast X11/Wayland startup crashes synchronously and watch slower crashes asynchronously."""
-    deadline = time.monotonic() + max(0.0, quick_probe_sec)
-    while time.monotonic() < deadline:
-        rc = proc.poll()
-        if rc is not None:
-            if rc != 0:
-                new_log = _read_log_tail_since(log_path, log_offset)
-                diag = diagnose_wayland_incompatibility(
-                    app_id, new_log, exit_code=rc, title=title
-                )
-                if diag:
-                    _record_launch_issue(diag)
-                    with PROC_LOCK:
-                        if PROCESSES.get(app_id) is proc:
-                            PROCESSES.pop(app_id, None)
-                    return {"ok": False, **diag}
-            return None
-        time.sleep(0.05)
+    """Optionally probe fast X11/Wayland startup crashes synchronously and always watch asynchronously."""
+    if quick_probe_sec > 0:
+        deadline = time.monotonic() + quick_probe_sec
+        while time.monotonic() < deadline:
+            rc = proc.poll()
+            if rc is not None:
+                if rc != 0:
+                    new_log = _read_log_tail_since(log_path, log_offset)
+                    diag = diagnose_wayland_incompatibility(
+                        app_id, new_log, exit_code=rc, title=title
+                    )
+                    if diag:
+                        _record_launch_issue(diag)
+                        with PROC_LOCK:
+                            if PROCESSES.get(app_id) is proc:
+                                PROCESSES.pop(app_id, None)
+                        return {"ok": False, **diag}
+                return None
+            time.sleep(0.05)
 
-    # Still running after quick probe: watch asynchronously up to 6s for slower X11 startup failures.
+    # Watch asynchronously up to 6s for X11/Wayland startup failures.
     t = threading.Thread(
         target=_watch_startup_crash,
         args=(app_id, proc, log_path, log_offset, title, 6.0),
@@ -1626,16 +1626,12 @@ def launch_app(app: str, args: list[str] | None = None) -> dict:
         if old is not None and old is not proc:
             RETIRED_PROCS.append(old)
         PROCESSES[app] = proc
-    is_verified_builtin = (
-        bool(entry.get("preinstalled")) or entry.get("kind") == "builtin"
-    )
     early_err = _probe_or_watch_launch(
         app,
         proc,
         log_path,
         log_offset,
         title=str(entry.get("title") or app),
-        quick_probe_sec=0.15 if is_verified_builtin else 0.85,
     )
     if early_err is not None:
         return early_err
@@ -2215,6 +2211,7 @@ def set_clipboard(text: str) -> dict:
 
 _LAZY_HI0_GUEST_EXPORTS: dict[str, tuple[str, str]] = {
     "AtspiBridge": ("hi0_guest.atspi_bridge", "AtspiBridge"),
+    "AtspiBridgeError": ("hi0_guest.atspi_bridge", "AtspiBridgeError"),
     "_is_allowed_dev_port": ("hi0_guest.dev_ports", "_is_allowed_dev_port"),
     "_map_inodes_to_processes": ("hi0_guest.dev_ports", "_map_inodes_to_processes"),
     "_parse_proc_net_listen_inodes": (
@@ -2251,6 +2248,23 @@ def _load_hi0_guest_symbol(name: str):
         return value
 
 
+def _atspi_http_errors() -> tuple[type[BaseException], ...]:
+    base: tuple[type[BaseException], ...] = (
+        ImportError,
+        OSError,
+        RuntimeError,
+        ValueError,
+        TypeError,
+        AttributeError,
+    )
+    mod = sys.modules.get("hi0_guest.atspi_bridge")
+    if mod is not None:
+        bridge_errors = getattr(mod, "_ATSPI_ERRORS", ())
+        if isinstance(bridge_errors, tuple):
+            return (*base, *bridge_errors)
+    return base
+
+
 def _get_atspi_bridge():
     cached = globals().get("ATSPI_BRIDGE")
     if cached is not None:
@@ -2279,6 +2293,7 @@ def __dir__() -> list[str]:
 
 __all__ = [
     "AtspiBridge",  # noqa: F822
+    "AtspiBridgeError",  # noqa: F822
     "_is_allowed_dev_port",  # noqa: F822
     "_map_inodes_to_processes",  # noqa: F822
     "_parse_proc_net_listen_inodes",  # noqa: F822
@@ -2579,14 +2594,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": True, "apps": apps})
             except TimeoutError as err:
                 self._send_json(504, {"ok": False, "error": str(err), "apps": []})
-            except (
-                ImportError,
-                OSError,
-                RuntimeError,
-                ValueError,
-                TypeError,
-                AttributeError,
-            ) as err:
+            except _atspi_http_errors() as err:
                 self._send_json(502, {"ok": False, "error": str(err), "apps": []})
             return
         if path == "/clipboard":
@@ -2741,14 +2749,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": True, **out})
             except TimeoutError as err:
                 self._send_json(504, {"ok": False, "error": str(err)})
-            except (
-                ImportError,
-                OSError,
-                RuntimeError,
-                ValueError,
-                TypeError,
-                AttributeError,
-            ) as err:
+            except _atspi_http_errors() as err:
                 self._send_json(502, {"ok": False, "error": str(err)})
             return
         if path == "/atspi/act":
@@ -2785,14 +2786,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(200, out)
             except TimeoutError as err:
                 self._send_json(504, {"ok": False, "error": str(err)})
-            except (
-                ImportError,
-                OSError,
-                RuntimeError,
-                ValueError,
-                TypeError,
-                AttributeError,
-            ) as err:
+            except _atspi_http_errors() as err:
                 self._send_json(502, {"ok": False, "error": str(err)})
             return
         if path == "/clipboard":

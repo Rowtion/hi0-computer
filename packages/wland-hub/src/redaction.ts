@@ -738,7 +738,7 @@ function clampRedactRects(
  * Masks sensitive rectangles directly in-place on an RGBA image buffer.
  * Returns the number of overlapping rectangles masked.
  */
-function maskRgbaRegions(
+export function maskRgbaRegions(
   image: RgbaBufferImage,
   regions: readonly RedactRect[],
   options: { pad?: number } = {},
