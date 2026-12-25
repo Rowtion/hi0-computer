@@ -707,3 +707,130 @@ test('WslVmDriver: cold boot via RuntimeBootstrapManager runs wsl --status once 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('WslVmDriver.isVmRunning(): caches within probeCacheTtlMs, deduplicates inflight calls, respects bypassCache and probeCacheTtlMs=0, and invalidates on lifecycle transitions', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-wsl-isvmrunning-cache-'));
+  let running = true;
+  let runningListCalls = 0;
+  let releaseFirstProbe: () => void = () => undefined;
+  let gateNextProbe = false;
+
+  try {
+    const driver: WslVmDriver = new WslVmDriver({
+      baseDataDir: dir,
+      probeCacheTtlMs: 5_000,
+      execWsl: async (args): Promise<{ stdout: string; stderr: string }> => {
+        if (args[0] === '--list' && args[1] === '--running') {
+          runningListCalls += 1;
+          const observedRunning = running;
+          if (gateNextProbe) {
+            gateNextProbe = false;
+            await new Promise<void>((resolve) => {
+              releaseFirstProbe = resolve;
+            });
+          }
+          return { stdout: observedRunning ? `${driver.distroName}\n` : '', stderr: '' };
+        }
+        if (args[0] === '--terminate') {
+          running = false;
+          return { stdout: '', stderr: '' };
+        }
+        if (args[0] === '--unregister') {
+          running = false;
+          return { stdout: '', stderr: '' };
+        }
+        if (args[0] === '--list' && args[1] === '--quiet') {
+          return { stdout: `${driver.distroName}\n`, stderr: '' };
+        }
+        return { stdout: '', stderr: '' };
+      },
+      spawnWsl: () => {
+        running = true;
+        const fakeProc = Object.assign(new EventEmitter(), {
+          exitCode: null,
+          pid: 65432,
+          stdin: Object.assign(new EventEmitter(), { end: () => undefined }),
+          stderr: new EventEmitter(),
+          kill: () => true,
+        });
+        return fakeProc as unknown as ReturnType<
+          NonNullable<NonNullable<ConstructorParameters<typeof WslVmDriver>[0]>['spawnWsl']>
+        >;
+      },
+    });
+
+    // 1. Concurrent calls share a single inflight wsl.exe --list --running --quiet execution
+    gateNextProbe = true;
+    const p1 = driver.isVmRunning();
+    const p2 = driver.isVmRunning();
+    const p3 = driver.isVmRunning();
+    assert.equal(runningListCalls, 1, 'concurrent isVmRunning() calls must share one inflight wsl.exe call');
+    releaseFirstProbe();
+    const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+    assert.deepEqual([r1, r2, r3], [true, true, true]);
+    assert.equal(runningListCalls, 1);
+
+    // 2. Repeated calls within probeCacheTtlMs return cached boolean without spawning wsl.exe
+    running = false; // mutate underlying state; cache should still return true within TTL
+    assert.equal(await driver.isVmRunning(), true);
+    assert.equal(runningListCalls, 1, 'repeated call within TTL must hit cache');
+
+    // 3. bypassCache: true forces a fresh wsl.exe probe and updates cache
+    assert.equal(await driver.isVmRunning({ bypassCache: true }), false);
+    assert.equal(runningListCalls, 2, 'bypassCache: true must spawn a fresh wsl.exe probe');
+    assert.equal(await driver.isVmRunning(), false);
+    assert.equal(runningListCalls, 2, 'fresh bypassCache result must populate cache');
+
+    // 4. Lifecycle invalidation (invalidateProbeCache / pause / unregisterDistro) clears cache and pending promise
+    running = true;
+    driver.invalidateProbeCache({ keepEngine: true });
+    assert.equal(await driver.isVmRunning(), true);
+    assert.equal(runningListCalls, 3, 'invalidateProbeCache must force a fresh probe');
+
+    // Inflight probe invalidated mid-flight must not poison cache with stale true result
+    gateNextProbe = true;
+    const staleInflight = driver.isVmRunning({ bypassCache: true });
+    assert.equal(runningListCalls, 4);
+    driver.invalidateProbeCache({ keepEngine: true });
+    releaseFirstProbe();
+    assert.equal(await staleInflight, true);
+    assert.equal(driver.getCachedVmRunning(), undefined, 'invalidated inflight probe must not repopulate cache');
+
+    // pause() terminates distro and invalidates cache so subsequent probes observe stopped state
+    gateNextProbe = true;
+    const prePauseInflight = driver.isVmRunning();
+    assert.equal(runningListCalls, 5);
+    await driver.pause();
+    releaseFirstProbe();
+    assert.equal(await prePauseInflight, true);
+    assert.equal(await driver.isVmRunning(), false, 'post-pause probe must observe stopped distro, not stale inflight true');
+
+    // Distro retirement via unregisterDistro() invalidates cache
+    running = true;
+    const callsBeforeUnreg = runningListCalls;
+    await driver.unregisterDistro();
+    assert.equal(driver.getCachedVmRunning(), undefined, 'unregisterDistro must invalidate probe cache');
+    assert.equal(await driver.isVmRunning(), false);
+    assert.equal(runningListCalls, callsBeforeUnreg + 1);
+
+    // 5. probeCacheTtlMs: 0 disables caching cleanly
+    let uncachedCalls = 0;
+    const uncachedDriver: WslVmDriver = new WslVmDriver({
+      baseDataDir: dir,
+      probeCacheTtlMs: 0,
+      execWsl: async (args): Promise<{ stdout: string; stderr: string }> => {
+        if (args[0] === '--list' && args[1] === '--running') {
+          uncachedCalls += 1;
+          return { stdout: `${uncachedDriver.distroName}\n`, stderr: '' };
+        }
+        return { stdout: '', stderr: '' };
+      },
+    });
+    assert.equal(await uncachedDriver.isVmRunning(), true);
+    assert.equal(await uncachedDriver.isVmRunning(), true);
+    assert.equal(uncachedCalls, 2, 'probeCacheTtlMs: 0 must disable caching cleanly');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+

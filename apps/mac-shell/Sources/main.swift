@@ -3276,9 +3276,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func checkStatus(timeout: TimeInterval = 1.0, _ completion: @escaping (HubStatusProbeResult) -> Void) {
-        let statusURL = hubURL.appendingPathComponent("api/status")
+        let healthURL = hubURL.appendingPathComponent("api/health")
         let expectedVersion = isExternalHubMode ? nil : expectedAppVersion
-        var req = URLRequest(url: statusURL)
+        var req = URLRequest(url: healthURL)
         req.timeoutInterval = timeout
         req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         URLSession.shared.dataTask(with: req) { [weak self] data, response, _ in
@@ -3302,7 +3302,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                         spaceUninitialized = self?.isFirstRunUninitialized() ?? false
                     }
                     let vmObj = json["vm"] as? [String: Any]
-                    let vmWaylandReady = (vmObj?["waylandReady"] as? Bool) ?? false
+                    let vmWaylandReady = (json["vmWaylandReady"] as? Bool)
+                        ?? (vmObj?["waylandReady"] as? Bool)
+                        ?? false
                     if spaceUninitialized {
                         needsOnboarding = true
                     } else if !vmWaylandReady,
