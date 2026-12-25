@@ -440,6 +440,8 @@
   "settings.route.generalMaintenance": "Reset & Maintenance",
   "settings.general.maintenanceTitle": "Reset & Maintenance",
   "settings.general.maintenanceDesc": "Clear browser data, reset container, or uninstall Hi0",
+  "settings.agent.oauthDisconnectAria": "Disconnect subscription account",
+  "settings.agent.removeProviderAria": "Remove {{name}}",
   "settings.diagnostics.envSummaryValue": "Hi0 Computer {{version}} · {{platform}} · {{runtime}}",
   "settings.diagnostics.platform.macosAppleSilicon": "macOS (Apple Silicon)",
   "settings.diagnostics.platform.macosIntel": "macOS (Intel)",
