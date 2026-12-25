@@ -27,7 +27,7 @@ import {
 } from '../lib/task-history-model';
 import { formatClockTime } from '../native-apps/activity-helpers';
 import type { LiveActivityHierarchy, LiveWorkspaceOutput } from '../types/activity';
-import { ChromeButton } from '../ui';
+import { ChromeButton, InertLayer } from '../ui';
 import { PlacementMenu } from './PlacementMenu';
 import type { ManagedSessionSummary } from './types';
 import './desktop-entries.css';
@@ -889,7 +889,9 @@ export function DesktopEntryLayer({
   };
 
   return (
-    <nav
+    <InertLayer
+      as="nav"
+      active={Boolean(receded)}
       ref={navRef}
       className="hi0-dentry-layer"
       aria-label={t('managed.desktopEntries.aria')}
@@ -1269,6 +1271,6 @@ export function DesktopEntryLayer({
           </div>
         </GlassCard>
       </div>
-    </nav>
+    </InertLayer>
   );
 }

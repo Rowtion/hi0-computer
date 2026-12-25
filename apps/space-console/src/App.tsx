@@ -104,6 +104,7 @@ import { HostFolderApprovalBanner } from './security/HostFolderApprovalBanner';
 import { HandoffBanner } from './security/HandoffBanner';
 import type { SettingsRouteId } from './settings/SettingsModal';
 import {
+  ACTIVITY_OUTPUTS_TARGET,
   mapRuntimeIdToNativeApp,
   NativeAppManager,
   type NativeAppId,
@@ -599,7 +600,7 @@ export function App() {
   );
 
   const openNativeApp = useCallback(
-    (id: NativeAppId, targetPath?: string | null) => {
+    (id: NativeAppId, targetPath: string | null = null) => {
       wlandRef.current?.input.blur();
       const z = allocateWindowZ();
       setFocusedNativeApp(id);
@@ -610,7 +611,7 @@ export function App() {
           open: true,
           minimized: false,
           zIndex: z,
-          ...(targetPath !== undefined ? { targetPath } : {}),
+          targetPath,
         },
       }));
     },
@@ -648,7 +649,7 @@ export function App() {
   const closeNativeApp = useCallback((id: NativeAppId) => {
     setNativeApps((prev) => ({
       ...prev,
-      [id]: { ...prev[id], open: false, minimized: false },
+      [id]: { ...prev[id], open: false, minimized: false, targetPath: null },
     }));
     setFocusedNativeApp((curr) => (curr === id ? null : curr));
   }, []);
@@ -1953,7 +1954,7 @@ export function App() {
     if (id === 'files') {
       setLauncherOpen(false);
       setActivityDrawerOpen(false);
-      openNativeApp('activity');
+      openNativeApp('activity', ACTIVITY_OUTPUTS_TARGET);
       return;
     }
     const nativeId = mapRuntimeIdToNativeApp(id);
@@ -2810,7 +2811,7 @@ export function App() {
       onOpenOutputs: () => {
         setActivityDrawerOpen(false);
         setLauncherOpen(false);
-        openNativeApp('activity');
+        openNativeApp('activity', ACTIVITY_OUTPUTS_TARGET);
       },
       onOpenWallpapers: () => openSettingsAt('appearance'),
       onOpenSettings: () => setSettingsOpen(true),
@@ -2825,7 +2826,7 @@ export function App() {
         setHoveredStageUrl(url);
       },
     }),
-    [apps, handleDockAppClick, handleOpenExternalUrl, launchApp, managedAgent, openSettingsAt, requestOrbStage],
+    [apps, handleDockAppClick, handleOpenExternalUrl, launchApp, managedAgent, openNativeApp, openSettingsAt, requestOrbStage],
   );
 
   const filteredLauncherApps = useMemo(() => {
@@ -3642,7 +3643,6 @@ export function App() {
     <IntelligentUiActionProvider handlers={intelligentUiActions}>
     <div
       className="hi0-desktop-root"
-      aria-label="Hi0 Computer workspace"
       data-agent-active={agentActive}
       data-agent-stage={agentStageMode}
       data-agent-working={agentWorking}
@@ -3675,6 +3675,7 @@ export function App() {
         id={setupModalOpen ? undefined : 'hi0-main-content'}
         role={setupModalOpen ? undefined : 'main'}
         className="hi0-desktop-main"
+        aria-label={setupModalOpen ? undefined : 'Hi0 Computer workspace'}
         tabIndex={setupModalOpen ? undefined : -1}
         aria-hidden={setupModalOpen || undefined}
         inert={setupModalOpen ? true : undefined}
@@ -3756,7 +3757,7 @@ export function App() {
               onOpenOutputs={() => {
                 setActivityDrawerOpen(false);
                 setLauncherOpen(false);
-                openNativeApp('activity');
+                openNativeApp('activity', ACTIVITY_OUTPUTS_TARGET);
               }}
               onOpenWallpapers={() => openSettingsAt('appearance')}
               onOpenSettings={() => setSettingsOpen(true)}
@@ -4299,7 +4300,7 @@ export function App() {
                 </button>
               </Tooltip>
               <ChromeButton
-                className="hi0-dock__item-menu"
+                className="hi0-dock__item-menu hi0-icon-hit-24"
                 aria-label={t('dock.itemMenuAria', { title })}
                 aria-haspopup="menu"
                 title={t('dock.itemMenuAria', { title })}
@@ -4418,7 +4419,7 @@ export function App() {
               </Tooltip>
               {!exiting ? (
                 <ChromeButton
-                  className="hi0-dock__item-menu"
+                  className="hi0-dock__item-menu hi0-icon-hit-24"
                   aria-label={t('dock.itemMenuAria', { title })}
                   aria-haspopup="menu"
                   title={t('dock.itemMenuAria', { title })}
@@ -4454,7 +4455,7 @@ export function App() {
             if (activityFullscreenOpen) {
               closeNativeApp('activity');
             } else {
-              openNativeApp('activity', null);
+              openNativeApp('activity', ACTIVITY_OUTPUTS_TARGET);
             }
           }}
         />
@@ -4654,7 +4655,7 @@ export function App() {
         onClose={handleQuickLookClose}
       >
         {quickLookMounted || Boolean(quickLookPath) ? (
-          <Suspense fallback={null}>
+          <Suspense fallback={<ModalSuspenseFallback />}>
             <SpaceQuickLookOverlay
               filePath={quickLookPath}
               recentOutputs={quickLookSiblings ?? recentOutputs}
@@ -4780,7 +4781,7 @@ export function App() {
               }}
               onAgentChanged={() => {
                 void refreshMcpClients();
-                void managedAgent.refreshStatus();
+                return managedAgent.refreshStatus();
               }}
               onComplete={() => {
                 try {

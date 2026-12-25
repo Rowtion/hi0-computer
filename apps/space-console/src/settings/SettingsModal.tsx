@@ -406,9 +406,9 @@ export function SettingsModal({
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       {typeof document !== 'undefined' ? (
-        createPortal(<OverlayDragStrip zIndex={5002} />, document.body)
+        createPortal(<OverlayDragStrip zIndex={4452} />, document.body)
       ) : (
-        <OverlayDragStrip zIndex={5002} />
+        <OverlayDragStrip zIndex={4452} />
       )}
       <DialogContent
         layout="sheet"
@@ -1255,9 +1255,9 @@ export function SettingsModal({
                 {ENABLE_LEGACY_GUI_PREFS && currentRoute === 'appearance' ? (
                   <>
                     <div>
-                      <div className="hi0-macset__section-label">
+                      <h3 className="hi0-macset__section-label">
                         {t('settings.appearance.mode')}
-                      </div>
+                      </h3>
                       <div className="hi0-macset__group">
                         <RadioGroup.Root
                           className="hi0-macset__theme-grid"
