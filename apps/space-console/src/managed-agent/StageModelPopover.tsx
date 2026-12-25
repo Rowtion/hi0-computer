@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
 import {
   Check,
   ChevronDown,
@@ -8,7 +7,15 @@ import {
   SlidersHorizontal,
   X,
 } from 'lucide-react';
-import { Badge, Button, Combobox, DisclosureButton, SegmentedControl } from '../ui';
+import {
+  Badge,
+  Button,
+  ChromeButton,
+  Combobox,
+  DisclosureButton,
+  OverlayDialog,
+  SegmentedControl,
+} from '../ui';
 import { useI18n, type MessageKey } from '../i18n';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { ProviderBrandIcon } from './ProviderBrandIcon';
@@ -224,7 +231,7 @@ export function StageModelPopover({
     updatePortalPosition();
   }, [open, updatePortalPosition]);
 
-  useEscapeLayer(open, ESCAPE_LAYER_PRIORITY.SETTINGS_CONFIRM + 20, () => {
+  useEscapeLayer(open, ESCAPE_LAYER_PRIORITY.LAUNCHER + 20, () => {
     setOpen(false);
     triggerRef.current?.focus({ preventScroll: true });
   });
@@ -235,16 +242,8 @@ export function StageModelPopover({
       typeof window !== 'undefined'
         ? window.requestAnimationFrame(() => {
             updatePortalPosition();
-            searchRef.current?.focus({ preventScroll: true });
           })
         : 0;
-    const onPointerDown = (ev: MouseEvent) => {
-      const target = ev.target as Node;
-      if (rootRef.current?.contains(target) || popoverRef.current?.contains(target)) {
-        return;
-      }
-      setOpen(false);
-    };
     const onScrollOrResize = (ev: Event) => {
       if (
         popoverRef.current &&
@@ -255,9 +254,6 @@ export function StageModelPopover({
       }
       updatePortalPosition();
     };
-    if (typeof document !== 'undefined') {
-      document.addEventListener('mousedown', onPointerDown);
-    }
     if (typeof window !== 'undefined') {
       window.addEventListener('scroll', onScrollOrResize, true);
       window.addEventListener('resize', onScrollOrResize);
@@ -265,9 +261,6 @@ export function StageModelPopover({
     return () => {
       if (typeof window !== 'undefined' && raf) {
         window.cancelAnimationFrame(raf);
-      }
-      if (typeof document !== 'undefined') {
-        document.removeEventListener('mousedown', onPointerDown);
       }
       if (typeof window !== 'undefined') {
         window.removeEventListener('scroll', onScrollOrResize, true);
@@ -361,29 +354,48 @@ export function StageModelPopover({
   let runningItemIndex = 0;
   const canPortal = typeof document !== 'undefined';
 
-  const popoverNode = open ? (
-    <div
-      ref={popoverRef}
-      className={
-        canPortal ? 'hi0-stmp__popover hi0-stmp__popover--portal arc-ui' : 'hi0-stmp__popover'
-      }
-      data-placement={resolvedPlacement}
-      data-halign={hAlign}
-      role="dialog"
+  const popoverNode = (
+    <OverlayDialog
+      open={open}
+      onOpenChange={setOpen}
+      modal={false}
+      returnFocusRef={triggerRef}
+      asChild
       aria-label={t('managed.switcher.dialogAria')}
-      style={
-        canPortal && portalPos
-          ? {
-              left: `${portalPos.left}px`,
-              width: `${portalPos.width}px`,
-              ...(portalPos.top !== undefined ? { top: `${portalPos.top}px` } : {}),
-              ...(portalPos.bottom !== undefined ? { bottom: `${portalPos.bottom}px` } : {}),
-            }
-          : canPortal
-            ? { visibility: 'hidden' }
-            : undefined
-      }
+      onOpenAutoFocus={(ev) => {
+        ev.preventDefault();
+        searchRef.current?.focus({ preventScroll: true });
+      }}
+      onCloseAutoFocus={(ev) => {
+        ev.preventDefault();
+        triggerRef.current?.focus({ preventScroll: true });
+      }}
+      onPointerDownOutside={(ev) => {
+        if (triggerRef.current?.contains(ev.target as Node)) {
+          ev.preventDefault();
+        }
+      }}
     >
+      <div
+        ref={popoverRef}
+        className={
+          canPortal ? 'hi0-stmp__popover hi0-stmp__popover--portal arc-ui' : 'hi0-stmp__popover'
+        }
+        data-placement={resolvedPlacement}
+        data-halign={hAlign}
+        style={
+          canPortal && portalPos
+            ? {
+                left: `${portalPos.left}px`,
+                width: `${portalPos.width}px`,
+                ...(portalPos.top !== undefined ? { top: `${portalPos.top}px` } : {}),
+                ...(portalPos.bottom !== undefined ? { bottom: `${portalPos.bottom}px` } : {}),
+              }
+            : canPortal
+              ? { visibility: 'hidden' }
+              : undefined
+        }
+      >
       <div className="hi0-stmp__search">
         <Search size={13.5} className="hi0-stmp__search-ico" aria-hidden="true" />
         <Combobox.Input
@@ -397,7 +409,7 @@ export function StageModelPopover({
           onChange={(ev) => setQuery(ev.target.value)}
         />
         {query ? (
-          <button
+          <ChromeButton
             type="button"
             className="hi0-stmp__clear"
             aria-label={t('desktop.launcher.clearSearchAria')}
@@ -407,7 +419,7 @@ export function StageModelPopover({
             }}
           >
             <X size={12} aria-hidden="true" />
-          </button>
+          </ChromeButton>
         ) : null}
       </div>
 
@@ -476,7 +488,7 @@ export function StageModelPopover({
                     ) : null}
 
                     {card.authKind !== 'oauth' ? (
-                      <button
+                      <ChromeButton
                         type="button"
                         className="hi0-stmp__refresh"
                         data-action="refresh-provider-models"
@@ -492,7 +504,7 @@ export function StageModelPopover({
                           }
                           aria-hidden="true"
                         />
-                      </button>
+                      </ChromeButton>
                     ) : null}
                   </span>
                 </div>
@@ -578,8 +590,9 @@ export function StageModelPopover({
           </Button>
         ) : null}
       </div>
-    </div>
-  ) : null;
+      </div>
+    </OverlayDialog>
+  );
 
   return (
     <Combobox.Root
@@ -620,8 +633,8 @@ export function StageModelPopover({
           <ChevronDown size={12} strokeWidth={2} aria-hidden="true" className="hi0-stmp__pill-chev" />
         </Combobox.Trigger>
 
-        {popoverNode ? (canPortal ? createPortal(popoverNode, document.body) : popoverNode) : null}
-    </div>
+        {popoverNode}
+      </div>
     </Combobox.Root>
   );
 }

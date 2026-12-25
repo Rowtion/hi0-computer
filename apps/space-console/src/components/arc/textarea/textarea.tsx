@@ -76,14 +76,14 @@ export function Textarea({
         {label}
       </label>
       <textarea
-        {...props}
         id={controlId}
         ref={setRefs}
-        value={value}
-        onChange={handleChange}
         className={[styles.textarea, autoGrow ? styles.compact : "", className]
           .filter(Boolean)
           .join(" ")}
+        {...props}
+        value={value}
+        onChange={handleChange}
         aria-invalid={error ? true : props["aria-invalid"]}
         aria-describedby={describedBy}
       />

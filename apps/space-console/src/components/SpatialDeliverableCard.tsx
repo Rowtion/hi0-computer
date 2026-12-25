@@ -12,7 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { DropdownMenu } from '../ui';
+import { ChromeButton, DropdownMenu, InertLayer } from '../ui';
 import { useI18n } from '../i18n';
 import { useActionFeedback } from '../lib/action-feedback';
 import { useCopyFeedback } from '../lib/clipboard';
@@ -46,7 +46,6 @@ import {
 } from '../managed-agent/useDesktopCustomization';
 import { type SpatialWindowPlacement } from './spatial-browser-canvas';
 import { isIsolatedPreviewOriginUrl } from './SpaceQuickLookOverlay';
-import { InertLayer } from '../ui';
 
 export type DeliverableCardSize = Hi0UiCardSize;
 
@@ -710,7 +709,7 @@ export function SpatialDeliverableCard({
     <div className="hi0-spatial-deliverable__menu-wrap">
       <DropdownMenu.Root open={menuOpen} onOpenChange={setMenuOpen} modal={false}>
         <DropdownMenu.Trigger asChild>
-          <button
+          <ChromeButton
             ref={menuTriggerRef}
             type="button"
             className="hi0-spatial-deliverable__head-btn hi0-spatial-deliverable__head-btn--icon"
@@ -720,7 +719,7 @@ export function SpatialDeliverableCard({
             onClick={(ev) => ev.stopPropagation()}
           >
             <MoreHorizontal size={14} strokeWidth={2} aria-hidden="true" />
-          </button>
+          </ChromeButton>
         </DropdownMenu.Trigger>
         {typeof document === 'undefined' ? (
           overflowMenuContentNode
@@ -733,7 +732,7 @@ export function SpatialDeliverableCard({
 
   const focusedHeaderContent = (
     <>
-      <button
+      <ChromeButton
         type="button"
         className="hi0-spatial-deliverable__back-btn"
         onPointerDown={(ev) => ev.stopPropagation()}
@@ -746,7 +745,7 @@ export function SpatialDeliverableCard({
       >
         <ArrowLeft size={13.5} strokeWidth={2} aria-hidden="true" />
         <span>{t('managed.deliverable.backShort')}</span>
-      </button>
+      </ChromeButton>
 
       <span className="hi0-spatial-deliverable__bar-sep" aria-hidden="true" />
 
@@ -776,7 +775,7 @@ export function SpatialDeliverableCard({
 
       {hasExportableContent ? renderOverflowMenu() : null}
 
-      <button
+      <ChromeButton
         type="button"
         className="hi0-browser-niri-col__close"
         aria-label={
@@ -793,7 +792,7 @@ export function SpatialDeliverableCard({
         onClick={handleStashToOutputs}
       >
         <X size={13} strokeWidth={2} />
-      </button>
+      </ChromeButton>
     </>
   );
 
@@ -809,7 +808,7 @@ export function SpatialDeliverableCard({
         </span>
         <div className="hi0-spatial-deliverable__source-list">
           {visibleSources.map((src, idx) => (
-            <button
+            <ChromeButton
               key={src.url}
               type="button"
               className="hi0-spatial-deliverable__source-pill"
@@ -835,7 +834,7 @@ export function SpatialDeliverableCard({
               </span>
               <span className="hi0-spatial-deliverable__source-host">{src.displayHost}</span>
               <ArrowUpRight size={11.5} strokeWidth={2} aria-hidden="true" />
-            </button>
+            </ChromeButton>
           ))}
         </div>
       </div>
@@ -902,7 +901,7 @@ export function SpatialDeliverableCard({
           ) : null}
           {hasExportableContent ? renderOverflowMenu() : null}
           {onToggleWide ? (
-            <button
+            <ChromeButton
               type="button"
               className="hi0-spatial-deliverable__head-btn hi0-spatial-deliverable__head-btn--icon"
               aria-label={t('managed.deliverable.focusCard')}
@@ -915,9 +914,9 @@ export function SpatialDeliverableCard({
               }}
             >
               <Maximize2 size={13} strokeWidth={2} aria-hidden="true" />
-            </button>
+            </ChromeButton>
           ) : null}
-          <button
+          <ChromeButton
             type="button"
             className="hi0-browser-niri-col__close"
             aria-label={
@@ -934,7 +933,7 @@ export function SpatialDeliverableCard({
             onClick={handleStashToOutputs}
           >
             <X size={13} strokeWidth={2} />
-          </button>
+          </ChromeButton>
         </header>
       ) : (
         /* Windowless editorial tile: whisper-quiet floating top-right expand & close actions (Thinking Machines style) */
@@ -951,7 +950,7 @@ export function SpatialDeliverableCard({
             </span>
           ) : null}
           {!isSynthesizingUnfinished ? (
-            <button
+            <ChromeButton
               type="button"
               className="hi0-spatial-deliverable__corner-btn"
               aria-label={t('managed.deliverable.focusCard')}
@@ -963,9 +962,9 @@ export function SpatialDeliverableCard({
               }}
             >
               <Maximize2 size={13} strokeWidth={2} aria-hidden="true" />
-            </button>
+            </ChromeButton>
           ) : null}
-          <button
+          <ChromeButton
             type="button"
             className="hi0-spatial-deliverable__corner-btn"
             aria-label={
@@ -982,7 +981,7 @@ export function SpatialDeliverableCard({
             onClick={handleStashToOutputs}
           >
             <X size={13.5} strokeWidth={2} aria-hidden="true" />
-          </button>
+          </ChromeButton>
         </div>
       )}
 
@@ -1011,7 +1010,7 @@ export function SpatialDeliverableCard({
               }}
             />
             {isTile && !isDirectInteractiveInStrip ? (
-              <button
+              <ChromeButton
                 type="button"
                 className="hi0-wayland-spatial-card__activate"
                 aria-label={t('managed.deliverable.focusCard')}
@@ -1043,7 +1042,7 @@ export function SpatialDeliverableCard({
             </InertLayer>
             {isTile && !isDirectInteractiveInStrip ? (
               isStripWindowedTile ? (
-                <button
+                <ChromeButton
                   ref={activateCoverRef}
                   type="button"
                   className="hi0-wayland-spatial-card__activate"
@@ -1063,7 +1062,7 @@ export function SpatialDeliverableCard({
                   >
                     {resolvedTitle}
                   </span>
-                  <button
+                  <ChromeButton
                     ref={activateCoverRef}
                     type="button"
                     className="hi0-spatial-deliverable__tile-focus-cover"
@@ -1082,7 +1081,7 @@ export function SpatialDeliverableCard({
                       <Maximize2 size={13} strokeWidth={2} />
                       <span>{t('managed.deliverable.openToRead')}</span>
                     </span>
-                  </button>
+                  </ChromeButton>
                 </>
               )
             ) : null}
@@ -1165,7 +1164,7 @@ export function SpatialDeliverableCard({
 
             {isTile && !isDirectInteractiveInStrip ? (
               isStripWindowedTile ? (
-                <button
+                <ChromeButton
                   ref={activateCoverRef}
                   type="button"
                   className="hi0-wayland-spatial-card__activate"
@@ -1177,7 +1176,7 @@ export function SpatialDeliverableCard({
                   }}
                 />
               ) : (
-                <button
+                <ChromeButton
                   ref={activateCoverRef}
                   type="button"
                   className="hi0-spatial-deliverable__tile-focus-cover"
@@ -1198,7 +1197,7 @@ export function SpatialDeliverableCard({
                       <span>{t('managed.deliverable.openToRead')}</span>
                     </span>
                   ) : null}
-                </button>
+                </ChromeButton>
               )
             ) : null}
           </div>

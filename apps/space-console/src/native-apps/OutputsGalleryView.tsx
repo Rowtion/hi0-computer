@@ -36,6 +36,7 @@ import {
   Dialog,
   DialogContent,
   EmptyState,
+  Select,
   Tabs,
   ToggleButton,
   useLiveAnnouncer,
@@ -314,60 +315,68 @@ export function OutputsGalleryView({
               ) : null}
             </div>
 
-            <select
+            <Select
+              size="sm"
+              hideLabel
+              label={t('outputs.gallery.agentFilterAria')}
               className="hi0-og-select"
               data-filter="agent"
-              aria-label={t('outputs.gallery.agentFilterAria')}
               value={filters.agentId ?? ''}
-              onChange={(ev) =>
+              options={[
+                { value: '', label: t('outputs.gallery.allAgents') },
+                ...agentOptions.map((agent) => ({
+                  value: agent.id,
+                  label: `${agent.label} (${agent.count})`,
+                })),
+              ]}
+              onValueChange={(value) =>
                 setFilters((prev) => ({
                   ...prev,
-                  agentId: ev.target.value ? ev.target.value : null,
+                  agentId: value ? value : null,
                 }))
               }
-            >
-              <option value="">{t('outputs.gallery.allAgents')}</option>
-              {agentOptions.map((agent) => (
-                <option key={agent.id} value={agent.id}>
-                  {`${agent.label} (${agent.count})`}
-                </option>
-              ))}
-            </select>
+            />
 
-            <select
+            <Select
+              size="sm"
+              hideLabel
+              label={t('outputs.gallery.timeFilterAria')}
               className="hi0-og-select"
               data-filter="time"
-              aria-label={t('outputs.gallery.timeFilterAria')}
               value={filters.timeRange}
-              onChange={(ev) =>
+              options={[
+                { value: 'all', label: t('outputs.gallery.timeAll') },
+                { value: 'today', label: t('outputs.time.today') },
+                { value: 'yesterday', label: t('outputs.time.yesterday') },
+                { value: 'earlier', label: t('outputs.time.earlier') },
+              ]}
+              onValueChange={(value) =>
                 setFilters((prev) => ({
                   ...prev,
-                  timeRange: ev.target.value as OutputTimeRange,
+                  timeRange: value as OutputTimeRange,
                 }))
               }
-            >
-              <option value="all">{t('outputs.gallery.timeAll')}</option>
-              <option value="today">{t('outputs.time.today')}</option>
-              <option value="yesterday">{t('outputs.time.yesterday')}</option>
-              <option value="earlier">{t('outputs.time.earlier')}</option>
-            </select>
+            />
 
-            <select
+            <Select
+              size="sm"
+              hideLabel
+              label={t('outputs.gallery.sortAria')}
               className="hi0-og-select"
               data-filter="sort"
-              aria-label={t('outputs.gallery.sortAria')}
               value={filters.sort}
-              onChange={(ev) =>
+              options={[
+                { value: 'modified_desc', label: t('outputs.gallery.sortModifiedDesc') },
+                { value: 'modified_asc', label: t('outputs.gallery.sortModifiedAsc') },
+                { value: 'created_desc', label: t('outputs.gallery.sortCreatedDesc') },
+              ]}
+              onValueChange={(value) =>
                 setFilters((prev) => ({
                   ...prev,
-                  sort: ev.target.value as OutputGallerySort,
+                  sort: value as OutputGallerySort,
                 }))
               }
-            >
-              <option value="modified_desc">{t('outputs.gallery.sortModifiedDesc')}</option>
-              <option value="modified_asc">{t('outputs.gallery.sortModifiedAsc')}</option>
-              <option value="created_desc">{t('outputs.gallery.sortCreatedDesc')}</option>
-            </select>
+            />
 
             {filtersActive ? (
               <button

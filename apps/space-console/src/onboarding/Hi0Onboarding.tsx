@@ -2350,7 +2350,7 @@ export function Hi0Onboarding({
           </div>
 
           {reconfigureMode && onClose ? (
-            <button
+            <ChromeButton
               type="button"
               className="hi0-os-ob__close-btn"
               data-action="close-onboarding"
@@ -2358,7 +2358,7 @@ export function Hi0Onboarding({
             >
               <X size={14} strokeWidth={2} aria-hidden="true" />
               <span>{t('onboarding.os.closeToDesktop')}</span>
-            </button>
+            </ChromeButton>
           ) : null}
         </div>
       </header>
@@ -2702,7 +2702,7 @@ export function Hi0Onboarding({
                                   appleInstallerPhase: appleInstaller?.phase,
                                   wslNeedsReboot: wsl.needsReboot,
                                 }) ? (
-                                  <button
+                                  <ChromeButton
                                     type="button"
                                     className="hi0-os-ob__sm-btn"
                                     onClick={() => {
@@ -2711,9 +2711,9 @@ export function Hi0Onboarding({
                                     }}
                                   >
                                     {t('onboarding.os.engineRecheck')}
-                                  </button>
+                                  </ChromeButton>
                                 ) : (
-                                  <button
+                                  <ChromeButton
                                     type="button"
                                     className="hi0-os-ob__sm-btn"
                                     disabled={
@@ -2726,7 +2726,7 @@ export function Hi0Onboarding({
                                     onClick={() => void handleInstallEngine()}
                                   >
                                     {isWslEngine ? wslBtnText : appleBtnText}
-                                  </button>
+                                  </ChromeButton>
                                 )}
                               </div>
                             </div>
@@ -2818,22 +2818,22 @@ export function Hi0Onboarding({
                   aria-label={t('onboarding.os.loginTitle')}
                 >
                   <div className="hi0-os-ob__oauth-stack">
-                    <button
+                    <ChromeButton
                       type="button"
                       className="hi0-os-ob__oauth-btn"
                       onClick={() => setCloudSoonNotice(true)}
                     >
                       <GoogleAuthMark />
                       <span>{t('onboarding.os.loginGoogle')}</span>
-                    </button>
-                    <button
+                    </ChromeButton>
+                    <ChromeButton
                       type="button"
                       className="hi0-os-ob__oauth-btn"
                       onClick={() => setCloudSoonNotice(true)}
                     >
                       <GithubAuthMark />
                       <span>{t('onboarding.os.loginGithub')}</span>
-                    </button>
+                    </ChromeButton>
                   </div>
 
                   <div className="hi0-os-ob__divider">{t('onboarding.os.loginOrEmail')}</div>
@@ -2854,9 +2854,9 @@ export function Hi0Onboarding({
                       autoComplete="email"
                       onChange={(ev) => setEmailDraft(ev.target.value)}
                     />
-                    <button type="submit" className="hi0-os-ob__email-submit">
+                    <ChromeButton type="submit" className="hi0-os-ob__email-submit">
                       {t('onboarding.os.loginEmailCta')}
-                    </button>
+                    </ChromeButton>
                   </form>
 
                   {cloudSoonNotice ? (
@@ -2867,7 +2867,7 @@ export function Hi0Onboarding({
                   ) : null}
                 </section>
 
-                <button
+                <ChromeButton
                   type="button"
                   className="hi0-os-ob__byo-entry"
                   data-action="open-byo-flow"
@@ -2875,7 +2875,7 @@ export function Hi0Onboarding({
                 >
                   <span>{t('onboarding.os.byoEntryLink')}</span>
                   <ArrowRight size={12.5} strokeWidth={2} aria-hidden="true" />
-                </button>
+                </ChromeButton>
               </div>
             ) : setupStep === 'choose' ? (
               /* Step 1: Clean 2-Row Divided Card (Zero Nested Box-in-Box) */
@@ -2884,19 +2884,19 @@ export function Hi0Onboarding({
                 aria-label={t('onboarding.os.chooseTitle')}
               >
                 <div className="hi0-os-ob__wizard-nav">
-                  <button
+                  <ChromeButton
                     type="button"
                     className="hi0-os-ob__nav-link"
                     onClick={() => setSetupStep('login')}
                   >
                     <ArrowLeft size={13} strokeWidth={2} aria-hidden="true" />
                     <span>{t('onboarding.os.backToLogin')}</span>
-                  </button>
+                  </ChromeButton>
                   <span className="hi0-os-ob__step-num">{t('onboarding.os.stepBadge1')}</span>
                 </div>
 
                 <div className="hi0-os-ob__choice-group">
-                  <button
+                  <ChromeButton
                     type="button"
                     className="hi0-os-ob__choice-row"
                     data-choice="byo-agent"
@@ -2913,9 +2913,9 @@ export function Hi0Onboarding({
                       </span>
                     </span>
                     <ChevronRight size={15} className="hi0-os-ob__choice-arrow" aria-hidden="true" />
-                  </button>
+                  </ChromeButton>
 
-                  <button
+                  <ChromeButton
                     type="button"
                     className="hi0-os-ob__choice-row"
                     data-choice="byok-brain"
@@ -2931,7 +2931,7 @@ export function Hi0Onboarding({
                       </span>
                     </span>
                     <ChevronRight size={15} className="hi0-os-ob__choice-arrow" aria-hidden="true" />
-                  </button>
+                  </ChromeButton>
                 </div>
               </section>
             ) : setupStep === 'byo-agent' ? (
@@ -2942,14 +2942,14 @@ export function Hi0Onboarding({
               >
                 <div className="hi0-os-ob__connect-head">
                   <div className="hi0-os-ob__connect-head-left">
-                    <button
+                    <ChromeButton
                       type="button"
                       className="hi0-os-ob__back-chip"
                       onClick={() => setSetupStep('choose')}
                     >
                       <ArrowLeft size={13} strokeWidth={2} aria-hidden="true" />
                       <span>{t('onboarding.os.backPrev')}</span>
-                    </button>
+                    </ChromeButton>
                     <span className="hi0-os-ob__card-title">{t('onboarding.os.connectTitle')}</span>
                   </div>
                   <Badge size="sm" tone={pendingSelectedClients.length > 0 ? 'info' : 'neutral'}>
@@ -2984,7 +2984,7 @@ export function Hi0Onboarding({
                             ? t('onboarding.os.connectStatusSelected')
                             : t('onboarding.os.connectStatusAvailable');
                         return (
-                          <button
+                          <ChromeButton
                             key={client.id}
                             type="button"
                             role="checkbox"
@@ -3018,7 +3018,7 @@ export function Hi0Onboarding({
                             <span className="hi0-os-ob__orb-status" data-tone={statusTone}>
                               {statusLabel}
                             </span>
-                          </button>
+                          </ChromeButton>
                         );
                       })}
                     </div>
@@ -3027,13 +3027,13 @@ export function Hi0Onboarding({
                   ) : null}
 
                   {hiddenConnectCount > 0 ? (
-                    <button
+                    <ChromeButton
                       type="button"
                       className="hi0-os-ob__orb-more"
                       onClick={() => setShowAllConnectClients(true)}
                     >
                       {t('onboarding.os.connectMore', { count: hiddenConnectCount })}
-                    </button>
+                    </ChromeButton>
                   ) : null}
 
                   {connectError ? (
@@ -3074,14 +3074,14 @@ export function Hi0Onboarding({
               >
                 <div className="hi0-os-ob__connect-head">
                   <div className="hi0-os-ob__connect-head-left">
-                    <button
+                    <ChromeButton
                       type="button"
                       className="hi0-os-ob__back-chip"
                       onClick={() => setSetupStep('byo-agent')}
                     >
                       <ArrowLeft size={13} strokeWidth={2} aria-hidden="true" />
                       <span>{t('onboarding.os.backPrev')}</span>
-                    </button>
+                    </ChromeButton>
                     <span className="hi0-os-ob__card-title">
                       {t('onboarding.os.handoffTitle')}
                     </span>
@@ -3160,7 +3160,7 @@ export function Hi0Onboarding({
                             </p>
                           </div>
                         </div>
-                        <button
+                        <ChromeButton
                           type="button"
                           className="hi0-os-ob__handoff-open-btn"
                           data-action="open-handoff-client"
@@ -3173,7 +3173,7 @@ export function Hi0Onboarding({
                               ? t('onboarding.os.handoffOpeningClient')
                               : t('onboarding.os.handoffOpenClient')}
                           </span>
-                        </button>
+                        </ChromeButton>
                       </div>
                     );
                   })}
@@ -3186,14 +3186,14 @@ export function Hi0Onboarding({
                 aria-label={t('onboarding.os.brainTitle')}
               >
                 <div className="hi0-os-ob__wizard-nav">
-                  <button
+                  <ChromeButton
                     type="button"
                     className="hi0-os-ob__nav-link"
                     onClick={() => setSetupStep('choose')}
                   >
                     <ArrowLeft size={13} strokeWidth={2} aria-hidden="true" />
                     <span>{t('onboarding.os.backPrev')}</span>
-                  </button>
+                  </ChromeButton>
                   <span className="hi0-os-ob__step-num">{t('onboarding.os.stepBadge1')}</span>
                 </div>
 
@@ -3211,14 +3211,14 @@ export function Hi0Onboarding({
                 aria-label={t('onboarding.os.modelSysTitle')}
               >
                 <div className="hi0-os-ob__wizard-nav">
-                  <button
+                  <ChromeButton
                     type="button"
                     className="hi0-os-ob__nav-link"
                     onClick={() => setSetupStep('byok-brain')}
                   >
                     <ArrowLeft size={13} strokeWidth={2} aria-hidden="true" />
                     <span>{t('onboarding.os.backPrev')}</span>
-                  </button>
+                  </ChromeButton>
                   <span className="hi0-os-ob__step-num">
                     {savedBrain?.providerLabel
                       ? t('onboarding.os.modelSysVerifiedBadge', {
@@ -3245,14 +3245,14 @@ export function Hi0Onboarding({
                 aria-label={t('onboarding.os.voiceStepCardTitle')}
               >
                 <div className="hi0-os-ob__wizard-nav">
-                  <button
+                  <ChromeButton
                     type="button"
                     className="hi0-os-ob__nav-link"
                     onClick={() => setSetupStep('byok-brain')}
                   >
                     <ArrowLeft size={13} strokeWidth={2} aria-hidden="true" />
                     <span>{t('onboarding.os.backPrev')}</span>
-                  </button>
+                  </ChromeButton>
                   <span className="hi0-os-ob__step-num">{t('onboarding.os.stepBadge3of3')}</span>
                 </div>
 
@@ -3283,7 +3283,7 @@ export function Hi0Onboarding({
                           <span>{t('onboarding.os.voiceAlreadyActive')}</span>
                         </span>
                         <div className="hi0-os-ob__voice-key-actions">
-                          <button
+                          <ChromeButton
                             type="button"
                             className="hi0-os-ob__quiet-link"
                             disabled={clearingVoiceKey}
@@ -3294,8 +3294,8 @@ export function Hi0Onboarding({
                             }}
                           >
                             {t('onboarding.os.voiceChangeKey')}
-                          </button>
-                          <button
+                          </ChromeButton>
+                          <ChromeButton
                             type="button"
                             className="hi0-os-ob__quiet-link"
                             disabled={clearingVoiceKey}
@@ -3304,7 +3304,7 @@ export function Hi0Onboarding({
                             {clearingVoiceKey
                               ? t('onboarding.os.voiceClearingKey')
                               : t('onboarding.os.voiceClearKey')}
-                          </button>
+                          </ChromeButton>
                         </div>
                       </div>
 
@@ -3330,20 +3330,20 @@ export function Hi0Onboarding({
                             {micDeniedInstructions}
                           </span>
                           <div className="hi0-os-ob__mic-denied-actions">
-                            <button
+                            <ChromeButton
                               type="button"
                               className="hi0-os-ob__quiet-link"
                               onClick={() => void startMicCheck()}
                             >
                               {t('onboarding.os.voiceMicRetry')}
-                            </button>
-                            <button
+                            </ChromeButton>
+                            <ChromeButton
                               type="button"
                               className="hi0-os-ob__quiet-link"
                               onClick={handleEnterDesktop}
                             >
                               {t('onboarding.os.voiceFallbackText')}
-                            </button>
+                            </ChromeButton>
                           </div>
                         </div>
                       ) : (
@@ -3353,7 +3353,7 @@ export function Hi0Onboarding({
                               <Mic size={14} strokeWidth={2} aria-hidden="true" />
                               <span>{t('onboarding.os.voiceMicCheckTitle')}</span>
                             </span>
-                            <button
+                            <ChromeButton
                               type="button"
                               className="hi0-os-ob__quiet-link"
                               disabled={micCheckState === 'checking'}
@@ -3369,7 +3369,7 @@ export function Hi0Onboarding({
                               {micCheckState === 'ready'
                                 ? t('onboarding.os.voiceMicStopBtn')
                                 : t('onboarding.os.voiceMicTestBtn')}
-                            </button>
+                            </ChromeButton>
                           </div>
                           <div
                             className="hi0-os-ob__mic-meter-track"
@@ -3393,22 +3393,22 @@ export function Hi0Onboarding({
                       )}
 
                       <div className="hi0-os-ob__voice-cta-stack">
-                        <button
+                        <ChromeButton
                           type="button"
                           className="hi0-os-ob__email-submit"
                           disabled={exiting || micCheckState === 'checking'}
                           onClick={() => void handleStartVoiceFromOnboarding()}
                         >
                           {t('onboarding.os.voiceStartSession')}
-                        </button>
-                        <button
+                        </ChromeButton>
+                        <ChromeButton
                           type="button"
                           className="hi0-os-ob__quiet-skip"
                           disabled={exiting}
                           onClick={handleEnterDesktop}
                         >
                           {t('onboarding.os.voiceFallbackText')}
-                        </button>
+                        </ChromeButton>
                       </div>
                     </div>
                   ) : (
@@ -3423,7 +3423,7 @@ export function Hi0Onboarding({
                         <PasswordField
                           label={t('onboarding.os.voiceKeyLabel', { provider: 'Gemini' })}
                           labelAccessory={
-                            <button
+                            <ChromeButton
                               type="button"
                               className="hi0-os-ob__key-link"
                               onClick={() =>
@@ -3432,7 +3432,7 @@ export function Hi0Onboarding({
                             >
                               <span>{t('onboarding.os.voiceGetKey')}</span>
                               <ExternalLink size={11.5} strokeWidth={2} aria-hidden="true" />
-                            </button>
+                            </ChromeButton>
                           }
                           className="hi0-os-ob__key-input"
                           value={voiceKeyDraft}
@@ -3458,7 +3458,7 @@ export function Hi0Onboarding({
                         </span>
                       </div>
 
-                      <button
+                      <ChromeButton
                         type="submit"
                         className="hi0-os-ob__email-submit"
                         disabled={savingVoiceKey || exiting}
@@ -3468,17 +3468,17 @@ export function Hi0Onboarding({
                           : hasVoiceDraft
                             ? t('onboarding.os.voiceValidateBtn')
                             : t('onboarding.os.voiceSkipFinish')}
-                      </button>
+                      </ChromeButton>
 
                       {hasVoiceDraft ? (
-                        <button
+                        <ChromeButton
                           type="button"
                           className="hi0-os-ob__quiet-skip"
                           disabled={savingVoiceKey || exiting}
                           onClick={handleEnterDesktop}
                         >
                           {t('onboarding.os.voiceSkipFinish')}
-                        </button>
+                        </ChromeButton>
                       ) : null}
                     </form>
                   )}
@@ -3491,7 +3491,7 @@ export function Hi0Onboarding({
 
       {/* Bottom Anchored Primary Action + Quiet Secondary Line */}
       <footer className="hi0-os-ob__bottom">
-        <button
+        <ChromeButton
           type="button"
           className="hi0-os-ob__cta"
           data-hidden={hidePrimaryFooterCta || showAct0KeyGate || undefined}
@@ -3511,11 +3511,11 @@ export function Hi0Onboarding({
           }}
         >
           {primaryCtaLabel}
-        </button>
+        </ChromeButton>
 
         {(showAct0KeyGate || isReady) && setupStep === 'login' && !reconfigureMode ? (
           <div className="hi0-os-ob__skip-wrap">
-            <button
+            <ChromeButton
               type="button"
               className="hi0-os-ob__skip-btn"
               data-action="skip-onboarding"
@@ -3523,18 +3523,18 @@ export function Hi0Onboarding({
               onClick={handleEnterDesktop}
             >
               {t('onboarding.os.ctaSkipKey')}
-            </button>
+            </ChromeButton>
           </div>
         ) : showAct0KeyGate ? null : isReady && setupStep === 'byo-agent' && pendingSelectedClients.length > 0 ? (
           <div className="hi0-os-ob__skip-wrap">
-            <button
+            <ChromeButton
               type="button"
               className="hi0-os-ob__skip-btn"
               disabled={connectingClients || exiting}
               onClick={handleEnterDesktop}
             >
               {t('onboarding.os.ctaSkipConnect')}
-            </button>
+            </ChromeButton>
           </div>
         ) : !isReady ? (
           <div className="hi0-os-ob__ws" data-hidden={confirmed}>
@@ -3557,7 +3557,7 @@ export function Hi0Onboarding({
                   }}
                   autoFocus
                 />
-                <button
+                <ChromeButton
                   type="button"
                   className="hi0-os-ob__ws-link"
                   onClick={() => {
@@ -3566,20 +3566,20 @@ export function Hi0Onboarding({
                   }}
                 >
                   {t('common.save')}
-                </button>
+                </ChromeButton>
               </div>
             ) : (
               <>
                 <span>{t('onboarding.os.wsPrefix')}</span>
                 <code>{formatDisplayPath(chosenDir)}</code>
                 <span>·</span>
-                <button
+                <ChromeButton
                   type="button"
                   className="hi0-os-ob__ws-link"
                   onClick={() => void handleChangeWorkspace()}
                 >
                   {t('onboarding.os.wsChange')}
-                </button>
+                </ChromeButton>
               </>
             )}
             {wsError ? <div className="hi0-os-ob__ws-err">{wsError}</div> : null}

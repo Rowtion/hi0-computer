@@ -25,6 +25,7 @@ import {
   OverlayDialog,
   RadioGroup,
   SegmentedControl,
+  Select,
   useLiveAnnouncer,
 } from '../ui';
 import { Hi0ComputerMark } from '../components/Hi0BootLogo';
@@ -553,20 +554,20 @@ export function SettingsModal({
                               }}
                             />
                           ) : (
-                            <select
-                              aria-label={t('settings.general.language')}
+                            <Select
+                              size="sm"
+                              hideLabel
+                              label={t('settings.general.language')}
                               value={locale}
                               disabled={savingLang}
-                              onChange={(ev) =>
-                                void handleSelectLanguage(ev.currentTarget.value as LocaleId)
+                              options={locales.map((opt) => ({
+                                value: opt.id,
+                                label: opt.autonym,
+                              }))}
+                              onValueChange={(next) =>
+                                void handleSelectLanguage(next as LocaleId)
                               }
-                            >
-                              {locales.map((opt) => (
-                                <option key={opt.id} value={opt.id}>
-                                  {opt.autonym}
-                                </option>
-                              ))}
-                            </select>
+                            />
                           )}
                         </div>
                       </div>
