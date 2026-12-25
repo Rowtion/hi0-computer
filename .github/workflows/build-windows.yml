@@ -127,15 +127,42 @@ jobs:
 
       - name: Ensure Inno Setup 6 compiler (ISCC) is available
         shell: pwsh
+        env:
+          INNO_SETUP_VERSION: '6.7.4'
+          INNO_SETUP_URL: 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe'
+          INNO_SETUP_SHA256: 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c'
         run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
           $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue
           if (-not $iscc) {
             $defaultIscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
             if (Test-Path $defaultIscc) {
               Write-Host "Using preinstalled Inno Setup 6: $defaultIscc"
             } else {
-              Write-Host "Installing Inno Setup 6 via Chocolatey..."
-              choco install innosetup -y --no-progress
+              Write-Host "Installing Inno Setup $($env:INNO_SETUP_VERSION) from official release with SHA-256 verification..."
+              $installerPath = Join-Path $env:RUNNER_TEMP "innosetup-$($env:INNO_SETUP_VERSION).exe"
+              try {
+                Invoke-WebRequest -Uri $env:INNO_SETUP_URL -OutFile $installerPath -MaximumRetryCount 3 -RetryIntervalSec 5
+                $actualSha256 = (Get-FileHash -Path $installerPath -Algorithm SHA256).Hash.ToLowerInvariant()
+                $expectedSha256 = $env:INNO_SETUP_SHA256.ToLowerInvariant()
+                if ($actualSha256 -ne $expectedSha256) {
+                  throw "Inno Setup installer SHA-256 mismatch: expected $expectedSha256, got $actualSha256"
+                }
+                Write-Host "Verified Inno Setup $($env:INNO_SETUP_VERSION) SHA-256: $actualSha256"
+                $proc = Start-Process -FilePath $installerPath -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/ALLUSERS') -Wait -PassThru
+                if ($proc.ExitCode -ne 0) {
+                  throw "Inno Setup installer exited with code $($proc.ExitCode)"
+                }
+                if (-not (Test-Path $defaultIscc)) {
+                  throw "Expected Inno Setup 6 compiler not found after installation: $defaultIscc"
+                }
+                Write-Host "Installed Inno Setup $($env:INNO_SETUP_VERSION): $defaultIscc"
+              } finally {
+                if (Test-Path $installerPath) {
+                  Remove-Item -Force -Path $installerPath -ErrorAction SilentlyContinue
+                }
+              }
             }
           } else {
             Write-Host "Using Inno Setup compiler on PATH: $($iscc.Source)"
