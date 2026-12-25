@@ -24,6 +24,7 @@ import {
   dispatchWebRtcDataChannelSend,
   isFatalLiveErrorCode,
   LiveTransportSupervisor,
+  WebSocketReadinessTracker,
 } from './live-transport-supervisor';
 import {
   getPreferredLiveVoice,
@@ -809,6 +810,7 @@ export function useLiveDuplexVoice(
 
   const wsRef = useRef<WebSocket | null>(null);
   const transportSupervisorRef = useRef<LiveTransportSupervisor | null>(null);
+  const wsReadinessRef = useRef<WebSocketReadinessTracker | null>(null);
   const upstreamReadyRef = useRef<boolean>(false);
   const transportModeRef = useRef<LiveVoiceTransportMode>('webrtc');
 
@@ -1250,6 +1252,10 @@ export function useLiveDuplexVoice(
         transportSupervisorRef.current.dispose();
         transportSupervisorRef.current = null;
       }
+      if (wsReadinessRef.current) {
+        wsReadinessRef.current.markTerminalFailure();
+        wsReadinessRef.current = null;
+      }
       cancelPrewarmMic();
       if (closingAudioCtxRef.current) {
         clearTimeout(closingAudioCtxRef.current.timer);
@@ -1646,16 +1652,9 @@ export function useLiveDuplexVoice(
         }
       };
 
-      let wsOpenResolved = false;
-      let resolveWsOpen: ((opened: boolean) => void) | null = null;
-      const wsOpenPromise = new Promise<boolean>((resolve) => {
-        resolveWsOpen = resolve;
-      });
-      const finishWsOpen = (opened: boolean) => {
-        if (wsOpenResolved) return;
-        wsOpenResolved = true;
-        resolveWsOpen?.(opened);
-      };
+      const wsReadiness = new WebSocketReadinessTracker();
+      wsReadinessRef.current = wsReadiness;
+      let activeWsAttempt = 0;
 
       const sendFallbackMicPcmBuffer = (pcmBuffer: ArrayBuffer) => {
         if (transportModeRef.current !== 'websocket') return;
@@ -1833,6 +1832,7 @@ export function useLiveDuplexVoice(
         onHandshakeTimeout: ({ phase, timeoutMs }) => {
           if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
           const stalledSock = wsRef.current;
+          const stalledAttempt = activeWsAttempt;
           if (stalledSock) {
             wsRef.current = null;
             try {
@@ -1850,18 +1850,22 @@ export function useLiveDuplexVoice(
               // Ignore close race
             }
           }
-          finishWsOpen(false);
           const errCode = phase === 'ws_open' ? 'ws_open_timeout' : 'live_ready_timeout';
           const reason =
             phase === 'ws_open'
               ? `Live voice WebSocket open timed out after ${timeoutMs}ms.`
               : `Live voice handshake timed out waiting for live.ready after ${timeoutMs}ms.`;
-          supervisor.handleWebSocketDisconnect({
+          const outcome = supervisor.handleWebSocketDisconnect({
             code: 4008,
             reason,
             isTimeout: true,
             errorCode: errCode,
           });
+          if (outcome === 'retrying') {
+            wsReadiness.markRetrying(stalledAttempt);
+          } else if (outcome !== 'ignored') {
+            wsReadiness.markTerminalFailure();
+          }
         },
         onScheduleRetry: () => {
           if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
@@ -1873,18 +1877,20 @@ export function useLiveDuplexVoice(
         onRetryDue: ({ attempt, maxRetries, reason }) => {
           if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
           if (transportModeRef.current === 'webrtc') {
+            const retryReason = `ws_retry_${attempt}/${maxRetries}:${reason}`;
+            supervisor.beginFallbackToWebSocket(retryReason);
+            transportModeRef.current = 'websocket';
+            setActiveTransport('websocket');
             openLiveWebSocket('websocket');
             if (!fallbackActivated && mediaStreamRef.current) {
-              void activateWebSocketFallback(
-                `ws_retry_${attempt}/${maxRetries}:${reason}`,
-                false,
-              );
+              void activateWebSocketFallback(retryReason, false);
             }
             return;
           }
           openLiveWebSocket('websocket');
         },
         onExhausted: ({ reason, code }) => {
+          wsReadiness.markTerminalFailure();
           reportTerminalTransportError(code ?? 'ws_reconnect_exhausted', reason);
         },
       });
@@ -1892,9 +1898,16 @@ export function useLiveDuplexVoice(
 
       // Starts WebSocket + AudioWorklet + Local WebRTC Loopback (<audio> AEC3) fallback cleanly
       // reusing the already-acquired MediaStream & open Hub WebSocket.
-      const activateWebSocketFallback = async (reason: string, notifyServer: boolean) => {
-        if (fallbackActivated || startEpochRef.current !== myEpoch || !mountedRef.current) return;
+      let fallbackActivationPromise: Promise<void> | null = null;
+      const activateWebSocketFallback = (reason: string, notifyServer: boolean): Promise<void> => {
+        if (fallbackActivationPromise) {
+          return fallbackActivationPromise;
+        }
+        if (fallbackActivated || startEpochRef.current !== myEpoch || !mountedRef.current) {
+          return Promise.resolve();
+        }
         fallbackActivated = true;
+        fallbackActivationPromise = (async () => {
         if (notifyServer) {
           supervisor.beginFallbackToWebSocket(reason);
         }
@@ -2030,6 +2043,8 @@ export function useLiveDuplexVoice(
           'fallback_init',
           `reason=${reason.slice(0, 64)} route=${route} prewarm=${Boolean(claimedPrewarm)}`,
         );
+        })();
+        return fallbackActivationPromise;
       };
 
       openLiveWebSocket = (transportForAttempt: LiveVoiceTransportMode): WebSocket => {
@@ -2066,13 +2081,15 @@ export function useLiveDuplexVoice(
         const nextWs = new WebSocket(wsUrl);
         nextWs.binaryType = 'arraybuffer';
         wsRef.current = nextWs;
+        const attempt = wsReadiness.beginAttempt();
+        activeWsAttempt = attempt;
         supervisor.beginWsOpenDeadline();
 
         nextWs.onopen = () => {
           if (startEpochRef.current !== myEpoch || !mountedRef.current || wsRef.current !== nextWs) {
             return;
           }
-          finishWsOpen(true);
+          wsReadiness.markOpened(attempt);
           supervisor.markWsOpened({
             startReadyDeadline: transportModeRef.current === 'websocket',
           });
@@ -2653,11 +2670,10 @@ export function useLiveDuplexVoice(
           if (startEpochRef.current !== myEpoch || !mountedRef.current || wsRef.current !== nextWs) {
             return;
           }
-          finishWsOpen(false);
+          // Transient socket errors are followed by onclose, which coordinates retry vs terminal failure.
         };
 
         nextWs.onclose = (ev: CloseEvent) => {
-          finishWsOpen(false);
           if (startEpochRef.current !== myEpoch || !mountedRef.current || wsRef.current !== nextWs) {
             return;
           }
@@ -2667,7 +2683,15 @@ export function useLiveDuplexVoice(
             code: ev.code,
             reason: closeReason,
           });
-          if (outcome === 'retrying' || outcome === 'ignored' || outcome === 'exhausted') {
+          if (outcome === 'retrying') {
+            wsReadiness.markRetrying(attempt);
+            return;
+          }
+          if (outcome === 'ignored') {
+            return;
+          }
+          wsReadiness.markTerminalFailure();
+          if (outcome === 'exhausted') {
             return;
           }
           if (outcome === 'fatal') {
@@ -2685,7 +2709,7 @@ export function useLiveDuplexVoice(
         return nextWs;
       };
 
-      const ws = openLiveWebSocket(useWebRtcPrimary ? 'webrtc' : 'websocket');
+      openLiveWebSocket(useWebRtcPrimary ? 'webrtc' : 'websocket');
 
       if (isSilentStart) {
         // Silent subtitle-only awakening: stay connected over WebSocket with zero mic prompt
@@ -2728,7 +2752,17 @@ export function useLiveDuplexVoice(
           });
         }
       } catch (_err) {
-        if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
+        if (
+          startEpochRef.current !== myEpoch ||
+          !mountedRef.current ||
+          supervisor.isDisposed ||
+          wsReadiness.currentState === 'failed'
+        ) {
+          if (startEpochRef.current === myEpoch) {
+            releaseAllResources({ closeAudioContext: true });
+          }
+          return;
+        }
         if (isBootstrapStart) {
           // Graceful degradation when mic permission is denied or unavailable during first-boot:
           // preserve the open Live WebSocket, speaker audio output, and subtitles so the user
@@ -2739,7 +2773,10 @@ export function useLiveDuplexVoice(
             micDeniedAt: Date.now(),
           }));
           ensureVocalMeterStarted();
-          await activateWebSocketFallback('bootstrap_mic_denied', useWebRtcPrimary);
+          await activateWebSocketFallback(
+            'bootstrap_mic_denied',
+            transportModeRef.current === 'webrtc',
+          );
           return;
         }
         releaseAllResources();
@@ -2750,8 +2787,22 @@ export function useLiveDuplexVoice(
         return;
       }
 
-      if (startEpochRef.current !== myEpoch || !mountedRef.current) {
-        for (const track of stream.getTracks()) track.stop();
+      if (
+        startEpochRef.current !== myEpoch ||
+        !mountedRef.current ||
+        supervisor.isDisposed ||
+        wsReadiness.currentState === 'failed'
+      ) {
+        for (const track of stream.getTracks()) {
+          try {
+            track.stop();
+          } catch {
+            // Ignore
+          }
+        }
+        if (startEpochRef.current === myEpoch) {
+          releaseAllResources({ closeAudioContext: true });
+        }
         return;
       }
       mediaStreamRef.current = stream;
@@ -2802,7 +2853,19 @@ export function useLiveDuplexVoice(
         },
       });
 
-      if (useWebRtcPrimary) {
+      const finishWebSocketStartup = async (fallbackReason: string) => {
+        await activateWebSocketFallback(fallbackReason, false);
+        if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
+        if (
+          fallbackCtxRef.current &&
+          fallbackCtxRef.current.state !== 'closed' &&
+          !micSourceRef.current
+        ) {
+          attachFallbackMicStream(fallbackCtxRef.current, stream);
+        }
+      };
+
+      if (transportModeRef.current === 'webrtc') {
         webrtcReadyToListenRef.current = false;
         pendingEarlyPreRollWavRef.current = null;
         const supportsFastPreRollTextTurn = targetModel !== 'gemini-live-duplex-1';
@@ -2854,9 +2917,23 @@ export function useLiveDuplexVoice(
         }
 
         // Wait for local loopback control WS to open (typically <5ms) before sending SDP offer
+        const activeWs = wsRef.current;
         const wsReady =
-          ws.readyState === WebSocket.OPEN ? true : await wsOpenPromise;
-        if (!wsReady || startEpochRef.current !== myEpoch || !mountedRef.current) return;
+          activeWs && activeWs.readyState === WebSocket.OPEN
+            ? true
+            : await wsReadiness.waitUntilReady();
+        if (!wsReady || startEpochRef.current !== myEpoch || !mountedRef.current) {
+          if (startEpochRef.current === myEpoch) {
+            releaseAllResources({ closeAudioContext: true });
+          }
+          return;
+        }
+        if (transportModeRef.current !== 'webrtc') {
+          await finishWebSocketStartup('ws_retry_during_startup_wait');
+          if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
+          ensureVocalMeterStarted();
+          return;
+        }
 
         const webrtcSink = new WebRtcAudioPlaybackSink(readPersistedLiveVoiceVolume(), {
           onPlaybackBlockedChange: (blocked, err) => {
@@ -2979,15 +3056,13 @@ export function useLiveDuplexVoice(
         webrtcClientRef.current = webrtcClient;
         void webrtcClient.start();
       } else {
-        await activateWebSocketFallback(
-          resolvePreferredLiveTransport() === 'websocket'
-            ? 'preferred_websocket'
-            : 'webrtc_unsupported',
-          false,
+        await finishWebSocketStartup(
+          useWebRtcPrimary
+            ? 'early_ws_retry_fallback'
+            : resolvePreferredLiveTransport() === 'websocket'
+              ? 'preferred_websocket'
+              : 'webrtc_unsupported',
         );
-        if (fallbackCtxRef.current && fallbackCtxRef.current.state !== 'closed') {
-          attachFallbackMicStream(fallbackCtxRef.current, stream);
-        }
       }
 
       if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
