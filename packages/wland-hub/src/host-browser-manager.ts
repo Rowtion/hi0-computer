@@ -659,6 +659,20 @@ export interface HostBrowserStateEvent {
   hasDesktopViewer?: boolean;
 }
 
+export interface HostBrowserNavigationEvent {
+  type: 'navigation';
+  /** Target ID whose execution context/frame was invalidated, or omitted when all targets were invalidated (e.g. browser stop/restart). */
+  targetId?: string;
+  reason:
+    | 'frame-navigated'
+    | 'navigate'
+    | 'target-destroyed'
+    | 'execution-contexts-cleared'
+    | 'browser-stopped';
+  frameId?: string;
+  url?: string;
+}
+
 export type HostBrowserMouseButton = 'none' | 'left' | 'middle' | 'right' | 'back' | 'forward';
 
 export type HostBrowserInputEvent =
@@ -1062,6 +1076,7 @@ export class HostBrowserManager {
     HostBrowserFrameSubscribeOptions
   >();
   private readonly stateSubscribers = new Set<(state: HostBrowserStateEvent) => void>();
+  private readonly navigationSubscribers = new Set<(event: HostBrowserNavigationEvent) => void>();
   private readonly neutralizingTargets = new Set<string>();
   private readonly closingTargets = new Set<string>();
   private readonly offscreenProbeTargets = new Set<string>();
@@ -1419,6 +1434,10 @@ export class HostBrowserManager {
     return out;
   }
 
+  private hasActiveUiSubscribers(): boolean {
+    return this.stateSubscribers.size > 0 || this.frameSubscribers.size > 0;
+  }
+
   private clearTabSnapshotSettleTimer(targetId: string): void {
     const existing = this.tabSnapshotSettleTimers.get(targetId);
     if (existing !== undefined) {
@@ -1427,7 +1446,18 @@ export class HostBrowserManager {
     }
   }
 
+  private clearAllTabSnapshotSettleTimers(): void {
+    for (const timer of this.tabSnapshotSettleTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.tabSnapshotSettleTimers.clear();
+  }
+
   private scheduleBackgroundLoadSnapshot(targetId: string): void {
+    if (!this.hasActiveUiSubscribers()) {
+      this.clearTabSnapshotSettleTimer(targetId);
+      return;
+    }
     void this.getTabSnapshot(targetId, {
       forceRefresh: !this.tabSnapshots.has(targetId),
       maxAgeMs: 450,
@@ -1437,7 +1467,13 @@ export class HostBrowserManager {
     this.clearTabSnapshotSettleTimer(targetId);
     const timer = setTimeout(() => {
       this.tabSnapshotSettleTimers.delete(targetId);
-      if (!this.isRunning() || targetId === this.screencastTargetId) return;
+      if (
+        !this.isRunning() ||
+        !this.hasActiveUiSubscribers() ||
+        targetId === this.screencastTargetId
+      ) {
+        return;
+      }
       const cur = this.tabs.get(targetId);
       if (!cur || !cur.url || cur.url === 'about:blank') return;
       void this.getTabSnapshot(targetId, { forceRefresh: true }).catch(() => undefined);
@@ -1446,7 +1482,13 @@ export class HostBrowserManager {
         if (this.tabSnapshotSettleTimers.get(targetId) === lateTimer) {
           this.tabSnapshotSettleTimers.delete(targetId);
         }
-        if (!this.isRunning() || targetId === this.screencastTargetId) return;
+        if (
+          !this.isRunning() ||
+          !this.hasActiveUiSubscribers() ||
+          targetId === this.screencastTargetId
+        ) {
+          return;
+        }
         const latest = this.tabs.get(targetId);
         if (!latest || !latest.url || latest.url === 'about:blank') return;
         void this.getTabSnapshot(targetId, { forceRefresh: true }).catch(() => undefined);
@@ -1553,7 +1595,31 @@ export class HostBrowserManager {
   subscribeState(cb: (state: HostBrowserStateEvent) => void): () => void {
     this.stateSubscribers.add(cb);
     return () => {
-      this.stateSubscribers.delete(cb);
+      if (this.stateSubscribers.delete(cb) && !this.hasActiveUiSubscribers()) {
+        this.clearAllTabSnapshotSettleTimers();
+      }
+    };
+  }
+
+  private emitNavigationInvalidation(event: Omit<HostBrowserNavigationEvent, 'type'>): void {
+    if (this.navigationSubscribers.size === 0) return;
+    const payload: HostBrowserNavigationEvent = {
+      type: 'navigation',
+      ...event,
+    };
+    for (const cb of this.navigationSubscribers) {
+      try {
+        cb(payload);
+      } catch {
+        // Ignore subscriber errors
+      }
+    }
+  }
+
+  subscribeNavigation(cb: (event: HostBrowserNavigationEvent) => void): () => void {
+    this.navigationSubscribers.add(cb);
+    return () => {
+      this.navigationSubscribers.delete(cb);
     };
   }
 
@@ -1791,10 +1857,7 @@ export class HostBrowserManager {
     this.tabViewportSig.clear();
     this.tabSnapshots.clear();
     this.tabSnapshotInFlight.clear();
-    for (const timer of this.tabSnapshotSettleTimers.values()) {
-      clearTimeout(timer);
-    }
-    this.tabSnapshotSettleTimers.clear();
+    this.clearAllTabSnapshotSettleTimers();
     this.neutralizingTargets.clear();
     this.closingTargets.clear();
     this.offscreenProbeTargets.clear();
@@ -1806,6 +1869,7 @@ export class HostBrowserManager {
       req.reject(new Error(`CDP connection closed while awaiting ${req.method}`));
     }
     this.pending.clear();
+    this.emitNavigationInvalidation({ reason: 'browser-stopped' });
     this.emitState();
   }
 
@@ -2296,6 +2360,10 @@ export class HostBrowserManager {
               void this.syncScreencast();
             }
           }
+          this.emitNavigationInvalidation({
+            targetId: tid,
+            reason: 'target-destroyed',
+          });
           this.emitState();
         }
         return;
@@ -2342,6 +2410,7 @@ export class HostBrowserManager {
             this.emitState();
           }
           if (
+            this.hasActiveUiSubscribers() &&
             tab.url &&
             tab.url !== 'about:blank' &&
             (tid !== this.screencastTargetId || !this.tabSnapshots.has(tid))
@@ -2357,6 +2426,12 @@ export class HostBrowserManager {
         const frame = params.frame as { id?: string; parentId?: string; url?: string } | undefined;
         if (tid && frame && !frame.parentId && typeof frame.url === 'string') {
           if (isForbiddenHostBrowserTargetUrl(frame.url)) {
+            this.emitNavigationInvalidation({
+              targetId: tid,
+              reason: 'frame-navigated',
+              ...(typeof frame.id === 'string' && frame.id ? { frameId: frame.id } : {}),
+              url: frame.url,
+            });
             this.neutralizeForbiddenTarget(tid, sessionId);
             return;
           }
@@ -2367,6 +2442,12 @@ export class HostBrowserManager {
             }
             tab.url = frame.url;
             this.diagnostics.onTopFrameNavigated(tid);
+            this.emitNavigationInvalidation({
+              targetId: tid,
+              reason: 'frame-navigated',
+              ...(tab.mainFrameId ? { frameId: tab.mainFrameId } : {}),
+              url: frame.url,
+            });
             void this.refreshTabHistoryFlags(tid).finally(() => this.emitState());
           }
         }
@@ -2387,6 +2468,17 @@ export class HostBrowserManager {
       }
       case 'Page.screencastFrame': {
         this.handleScreencastFrame(params, sessionId);
+        return;
+      }
+      case 'Runtime.executionContextsCleared': {
+        if (!sessionId) return;
+        const tid = this.sessionToTarget.get(sessionId);
+        if (tid && this.tabs.has(tid)) {
+          this.emitNavigationInvalidation({
+            targetId: tid,
+            reason: 'execution-contexts-cleared',
+          });
+        }
         return;
       }
       case 'Runtime.consoleAPICalled': {
@@ -2808,6 +2900,27 @@ export class HostBrowserManager {
       return false;
     }
     return this.tabs.has(targetId) || this.targetToSession.has(targetId);
+  }
+
+  /**
+   * Synchronously read the tracked top-level frame ID for a tab (or the active tab when omitted).
+   * Returns `null` when the browser is not running, the tab is untracked/closing, or no mainFrameId
+   * has been observed yet.
+   */
+  getMainFrameId(targetId?: string): string | null {
+    if (!this.isRunning()) {
+      return null;
+    }
+    const cleanId = typeof targetId === 'string' ? targetId.trim() : '';
+    const resolvedTid = cleanId || this.activeTabId;
+    if (!resolvedTid) {
+      return null;
+    }
+    if (this.closingTargets.has(resolvedTid) || this.offscreenProbeTargets.has(resolvedTid)) {
+      return null;
+    }
+    const frameId = this.tabs.get(resolvedTid)?.mainFrameId;
+    return typeof frameId === 'string' && frameId.length > 0 ? frameId : null;
   }
 
   /**
@@ -3274,6 +3387,12 @@ export class HostBrowserManager {
         }
         this.setTabLoading(tab, !navRes.errorText);
       }
+      this.emitNavigationInvalidation({
+        targetId: resolvedTid,
+        reason: 'navigate',
+        ...(navRes.frameId ? { frameId: navRes.frameId } : {}),
+        url: checked.url,
+      });
       await this.refreshTabHistoryFlags(resolvedTid);
       this.emitState();
       return {
@@ -3602,6 +3721,9 @@ export class HostBrowserManager {
       unsubscribed = true;
       this.frameSubscribers.delete(cb);
       if (this.frameSubscribers.size === 0) {
+        if (!this.hasActiveUiSubscribers()) {
+          this.clearAllTabSnapshotSettleTimers();
+        }
         void this.syncScreencast();
         if (this.isRunning()) {
           this.touchActivity();

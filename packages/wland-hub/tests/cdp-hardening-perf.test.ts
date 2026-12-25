@@ -1740,3 +1740,181 @@ test('ui_observe caches versioned helper lazily per isolated world, recovers on 
   assert.equal(evalLog[evalLog.length - 1].contextId, undefined);
   assert.equal(mainWorldSandbox[OBSERVE_HELPER_KEY], undefined);
 });
+
+test('ui_type batches clear, multi-line text, and submit into one cdpBatch call and slices above MAX_CDP_BATCH_SLICE', async () => {
+  const arbiter = new InputArbiter();
+  const batchCalls: Array<{ commands: readonly CdpBatchCommand[]; targetId?: string; cdpPort?: number }> = [];
+  const singleInputCalls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+  const evalExprs: string[] = [];
+
+  const summarize = (cmd: CdpBatchCommand): string => {
+    if (cmd.method === 'Input.insertText') {
+      return `insertText:${String(cmd.params?.text ?? '')}`;
+    }
+    if (cmd.method === 'Input.dispatchKeyEvent') {
+      const mod = typeof cmd.params?.modifiers === 'number' ? `+m${cmd.params.modifiers}` : '';
+      return `key:${String(cmd.params?.type ?? '')}:${String(cmd.params?.key ?? '')}${mod}`;
+    }
+    return cmd.method;
+  };
+
+  const vm = makeBaseVm({
+    cdpTargets: async () => [
+      { targetId: 'tab-type', type: 'page', title: 'Editor', url: 'https://example.com', attached: true },
+    ],
+    cdpCommand: async <T>(method: string, params?: Record<string, unknown>, targetId?: string) => {
+      if (method === 'Input.insertText' || method === 'Input.dispatchKeyEvent') {
+        singleInputCalls.push({ method, params });
+      }
+      if (method === 'Runtime.evaluate') {
+        evalExprs.push(String(params?.expression ?? ''));
+        return {
+          ok: true,
+          targetId: targetId ?? 'tab-type',
+          result: { result: { value: { protected: false } } } as T,
+        };
+      }
+      return { ok: true, targetId: targetId ?? 'tab-type', result: {} as T };
+    },
+    cdpBatch: async (commands, targetId, cdpPort) => {
+      batchCalls.push({ commands, targetId, cdpPort });
+      return {
+        ok: true,
+        targetId: targetId ?? 'tab-type',
+        results: commands.map(() => ({})),
+      };
+    },
+  });
+
+  const runtime = createMcpRuntime({ arbiter, vm });
+
+  // 1. clear + multi-line (with CRLF + blank line) + submit pipelines into 1 cdpBatch call
+  const multiRes = await runtime.executeTool('ui_type', {
+    channel: 'cdp',
+    targetId: 'tab-type',
+    clear: true,
+    text: 'hello\r\nworld\n\nlast',
+    submit: true,
+  });
+  assert.equal(multiRes.ok, true);
+  assert.equal(batchCalls.length, 1);
+  assert.equal(batchCalls[0].targetId, 'tab-type');
+  assert.equal(singleInputCalls.length, 0);
+  assert.equal(evalExprs.length, 2); // secret-field check + DOM clear evalPage
+  assert.deepEqual(batchCalls[0].commands.map(summarize), [
+    'key:keyDown:a+m2',
+    'key:keyUp:a+m2',
+    'key:keyDown:Backspace',
+    'key:keyUp:Backspace',
+    'insertText:hello',
+    'key:keyDown:Enter',
+    'key:keyUp:Enter',
+    'insertText:world',
+    'key:keyDown:Enter',
+    'key:keyUp:Enter',
+    'key:keyDown:Enter',
+    'key:keyUp:Enter',
+    'insertText:last',
+    'key:keyDown:Enter',
+    'key:keyUp:Enter',
+  ]);
+  assert.deepEqual(batchCalls[0].commands[0].params?.commands, ['SelectAll']);
+
+  // 2. Large multi-line input (> 32 commands) slices at MAX_CDP_BATCH_SLICE while preserving FIFO order
+  const prevBatchCount = batchCalls.length;
+  const manyLines = Array.from({ length: 15 }, (_, idx) => `line-${idx + 1}`);
+  const largeRes = await runtime.executeTool('ui_type', {
+    channel: 'cdp',
+    targetId: 'tab-type',
+    clear: true,
+    text: manyLines.join('\n'),
+    submit: true,
+  });
+  assert.equal(largeRes.ok, true);
+  assert.equal(singleInputCalls.length, 0);
+
+  const largeSlices = batchCalls.slice(prevBatchCount);
+  // 4 (clear) + 15 (insertText) + 14*2 (line-break Enter) + 2 (submit Enter) = 49 commands -> [32, 17]
+  assert.deepEqual(
+    largeSlices.map((s) => s.commands.length),
+    [32, 17],
+  );
+  const expectedLargeOrder: string[] = [
+    'key:keyDown:a+m2',
+    'key:keyUp:a+m2',
+    'key:keyDown:Backspace',
+    'key:keyUp:Backspace',
+  ];
+  for (let i = 0; i < manyLines.length; i += 1) {
+    expectedLargeOrder.push(`insertText:${manyLines[i]}`);
+    if (i < manyLines.length - 1) {
+      expectedLargeOrder.push('key:keyDown:Enter', 'key:keyUp:Enter');
+    }
+  }
+  expectedLargeOrder.push('key:keyDown:Enter', 'key:keyUp:Enter');
+  assert.deepEqual(
+    largeSlices.flatMap((s) => s.commands.map(summarize)),
+    expectedLargeOrder,
+  );
+
+  // 3. Empty text with clear=false and submit=false skips cdpBatch completely
+  const countBeforeEmpty = batchCalls.length;
+  const emptyRes = await runtime.executeTool('ui_type', {
+    channel: 'cdp',
+    targetId: 'tab-type',
+    clear: false,
+    text: '',
+    submit: false,
+  });
+  assert.equal(emptyRes.ok, true);
+  assert.equal(batchCalls.length, countBeforeEmpty);
+  assert.equal(singleInputCalls.length, 0);
+});
+
+test('ui_type falls back to sequential cdpCommand dispatch in exact order when cdpBatch is absent', async () => {
+  const arbiter = new InputArbiter();
+  const inputCalls: string[] = [];
+
+  const vm = makeBaseVm({
+    cdpTargets: async () => [
+      { targetId: 'tab-seq', type: 'page', title: 'Editor', url: 'https://example.com', attached: true },
+    ],
+    cdpCommand: async <T>(method: string, params?: Record<string, unknown>, targetId?: string) => {
+      if (method === 'Input.insertText') {
+        inputCalls.push(`insertText:${String(params?.text ?? '')}`);
+      } else if (method === 'Input.dispatchKeyEvent') {
+        const mod = typeof params?.modifiers === 'number' ? `+m${params.modifiers}` : '';
+        inputCalls.push(`key:${String(params?.type ?? '')}:${String(params?.key ?? '')}${mod}`);
+      } else if (method === 'Runtime.evaluate') {
+        return {
+          ok: true,
+          targetId: targetId ?? 'tab-seq',
+          result: { result: { value: { protected: false } } } as T,
+        };
+      }
+      return { ok: true, targetId: targetId ?? 'tab-seq', result: {} as T };
+    },
+  });
+
+  const runtime = createMcpRuntime({ arbiter, vm });
+  const res = await runtime.executeTool('ui_type', {
+    channel: 'cdp',
+    targetId: 'tab-seq',
+    clear: true,
+    text: 'first\nsecond',
+    submit: true,
+  });
+  assert.equal(res.ok, true);
+  assert.deepEqual(inputCalls, [
+    'key:keyDown:a+m2',
+    'key:keyUp:a+m2',
+    'key:keyDown:Backspace',
+    'key:keyUp:Backspace',
+    'insertText:first',
+    'key:keyDown:Enter',
+    'key:keyUp:Enter',
+    'insertText:second',
+    'key:keyDown:Enter',
+    'key:keyUp:Enter',
+  ]);
+});
