@@ -1,4 +1,4 @@
-import { memo, useCallback, useMemo, useState } from 'react';
+import { memo, useCallback, useId, useMemo, useState } from 'react';
 import {
   ArrowUpRight,
   Bot,
@@ -17,7 +17,9 @@ import {
   Alert,
   Badge,
   Button,
+  DisclosureButton,
   EmptyState,
+  IconButton,
   Input,
   SegmentedControl,
   Textarea,
@@ -266,9 +268,15 @@ const ToolTracesList = memo(function ToolTracesList({
                       <span className="hi0-msess__io-label">
                         {t('activity.historyPanel.stepInput')}
                       </span>
-                      <button
-                        type="button"
+                      <IconButton
+                        size="sm"
+                        variant="ghost"
                         className="hi0-msess__io-copy"
+                        aria-label={
+                          copiedKeys[`in:${tr.callId}`]
+                            ? t('common.copied')
+                            : t('activity.historyPanel.copyStepInputAria')
+                        }
                         onClick={() => handleCopy(`in:${tr.callId}`, parsed.inputBlock)}
                       >
                         {copiedKeys[`in:${tr.callId}`] ? (
@@ -276,7 +284,7 @@ const ToolTracesList = memo(function ToolTracesList({
                         ) : (
                           <Copy size={11.5} aria-hidden="true" />
                         )}
-                      </button>
+                      </IconButton>
                     </div>
                     <pre className="hi0-msess__io-pre">{parsed.inputBlock}</pre>
                   </div>
@@ -288,9 +296,15 @@ const ToolTracesList = memo(function ToolTracesList({
                       <span className="hi0-msess__io-label">
                         {t('activity.historyPanel.stepOutput')}
                       </span>
-                      <button
-                        type="button"
+                      <IconButton
+                        size="sm"
+                        variant="ghost"
                         className="hi0-msess__io-copy"
+                        aria-label={
+                          copiedKeys[`out:${tr.callId}`]
+                            ? t('common.copied')
+                            : t('activity.historyPanel.copyStepOutputAria')
+                        }
                         onClick={() => handleCopy(`out:${tr.callId}`, parsed.outputBlock)}
                       >
                         {copiedKeys[`out:${tr.callId}`] ? (
@@ -298,7 +312,7 @@ const ToolTracesList = memo(function ToolTracesList({
                         ) : (
                           <Copy size={11.5} aria-hidden="true" />
                         )}
-                      </button>
+                      </IconButton>
                     </div>
                     <pre className="hi0-msess__io-pre">{parsed.outputBlock}</pre>
                   </div>
@@ -354,6 +368,7 @@ const ManagedHistoryTurnItem = memo(function ManagedHistoryTurnItem({
   ) => void;
 }) {
   const { t, tp } = useI18n();
+  const thoughtPanelId = useId();
   const roleLabel =
     msg.role === 'user'
       ? t('activity.managed.roleUser')
@@ -384,9 +399,15 @@ const ManagedHistoryTurnItem = memo(function ManagedHistoryTurnItem({
       {msg.thought?.trim() ? (
         <div className="hi0-msess__thought-box">
           <div>
-            <Button
-              size="sm"
-              variant="ghost"
+            <DisclosureButton
+              expanded={thoughtOpen}
+              controlsId={thoughtPanelId}
+              className="hi0-msess__thought-toggle"
+              aria-label={
+                thoughtOpen
+                  ? t('activity.managed.hideThoughtAria')
+                  : t('activity.managed.showThoughtAria')
+              }
               onClick={() => onToggleThought(msg.id)}
             >
               {thoughtOpen ? (
@@ -395,10 +416,12 @@ const ManagedHistoryTurnItem = memo(function ManagedHistoryTurnItem({
                 <ChevronRight size={12.5} aria-hidden="true" />
               )}
               <span>{t('activity.managed.thoughtLabel')}</span>
-            </Button>
+            </DisclosureButton>
           </div>
           {thoughtOpen ? (
-            <pre className="hi0-msess__thought-pre">{msg.thought.trim()}</pre>
+            <pre id={thoughtPanelId} className="hi0-msess__thought-pre">
+              {msg.thought.trim()}
+            </pre>
           ) : null}
         </div>
       ) : null}
@@ -708,9 +731,18 @@ export function ManagedSessionDetailView({
               />
             </div>
             {draft.trim() ? (
-              <Button size="sm" variant="primary" onClick={handleSubmit}>
+              <IconButton
+                size="sm"
+                variant="primary"
+                aria-label={
+                  liveMode === 'steer'
+                    ? t('managed.sendSteerAria')
+                    : t('managed.sendFollowupAria')
+                }
+                onClick={handleSubmit}
+              >
                 <CornerDownLeft size={13} aria-hidden="true" />
-              </Button>
+              </IconButton>
             ) : null}
             <Button size="sm" variant="danger" onClick={() => void onCancel(session.id)}>
               <Square size={11.5} aria-hidden="true" />

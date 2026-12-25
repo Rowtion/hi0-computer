@@ -138,9 +138,18 @@ test('hubMutate parses success, HTTP errors, ok:false payloads, non-JSON bodies,
       fallbackError: 'Timed out',
       fetchImpl: (_input, init) =>
         new Promise<Response>((_resolve, reject) => {
-          init?.signal?.addEventListener('abort', () => {
-            reject(init.signal?.reason ?? new Error('Aborted'));
-          });
+          // Node's AbortSignal.timeout uses an unref'd timer; keep the event loop alive until abort fires.
+          const keepAlive = setTimeout(() => {
+            reject(new Error('Expected hubFetch AbortSignal.timeout to fire'));
+          }, 5_000);
+          init?.signal?.addEventListener(
+            'abort',
+            () => {
+              clearTimeout(keepAlive);
+              reject(init.signal?.reason ?? new Error('Aborted'));
+            },
+            { once: true },
+          );
         }),
     });
     assert.equal(timeoutErr.ok, false);

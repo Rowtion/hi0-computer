@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash, createPrivateKey, createPublicKey } from 'node:crypto';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { checkForHi0Update, clearUpdateCheckCache } from '../src/update-checker.js';
-import { generateUpdateSigningKeyPair } from '../src/update-signature.js';
+import {
+  generateUpdateSigningKeyPair,
+  verifyReleaseManifestSignature,
+} from '../src/update-signature.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, '../../..');
@@ -188,4 +191,152 @@ test('generate-release-manifest.mjs CLI runs end-to-end with HI0_UPDATE_PRIVATE_
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('generateReleaseArtifacts and CLI fail when --require-signature is set without HI0_UPDATE_PRIVATE_KEY', async () => {
+  const mod = await import(pathToFileURL(SCRIPT_PATH).href);
+  const tmpDir = mkdtempSync(join(tmpdir(), 'hi0-release-manifest-reqsig-'));
+
+  try {
+    writeFileSync(join(tmpDir, 'Hi0-0.4.0.dmg'), Buffer.from('reqsig-dmg'));
+    writeFileSync(join(tmpDir, 'Hi0-0.4.0-win-x64-setup.exe'), Buffer.from('reqsig-exe'));
+    writeFileSync(join(tmpDir, 'Hi0-0.4.0-win-x64-portable.zip'), Buffer.from('reqsig-zip'));
+
+    await assert.rejects(
+      () =>
+        mod.generateReleaseArtifacts({
+          assetsDir: tmpDir,
+          outDir: tmpDir,
+          version: '0.4.0',
+          tag: 'v0.4.0',
+          requireSignature: true,
+          privateKey: '   ',
+        }),
+      /require-signature|HI0_UPDATE_PRIVATE_KEY/i,
+    );
+    assert.equal(existsSync(join(tmpDir, 'latest.json')), false);
+
+    const cliRes = spawnSync(
+      process.execPath,
+      [
+        '--import',
+        'tsx',
+        SCRIPT_PATH,
+        '--assets-dir',
+        tmpDir,
+        '--version',
+        '0.4.0',
+        '--tag',
+        'v0.4.0',
+        '--require-signature',
+      ],
+      {
+        cwd: ROOT,
+        env: {
+          ...process.env,
+          HI0_UPDATE_PRIVATE_KEY: '',
+          HI0_UPDATE_PUBLIC_KEY: '',
+        },
+        encoding: 'utf8',
+      },
+    );
+
+    assert.notEqual(cliRes.status, 0);
+    assert.match(cliRes.stderr, /require-signature|HI0_UPDATE_PRIVATE_KEY/i);
+    assert.equal(existsSync(join(tmpDir, 'latest.json')), false);
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('generateReleaseArtifacts and verifyReleaseManifestSignature accept escaped newline PEM public keys', async () => {
+  const mod = await import(pathToFileURL(SCRIPT_PATH).href);
+  const tmpDir = mkdtempSync(join(tmpdir(), 'hi0-release-manifest-pem-'));
+
+  try {
+    writeFileSync(join(tmpDir, 'Hi0-0.4.0.dmg'), Buffer.from('pem-dmg'));
+    writeFileSync(join(tmpDir, 'Hi0-0.4.0-win-x64-setup.exe'), Buffer.from('pem-exe'));
+    writeFileSync(join(tmpDir, 'Hi0-0.4.0-win-x64-portable.zip'), Buffer.from('pem-zip'));
+
+    const kp = generateUpdateSigningKeyPair();
+    const publicKeyPem = createPublicKey(
+      createPrivateKey({ key: kp.privateKeyPem, format: 'pem', type: 'pkcs8' }),
+    )
+      .export({ format: 'pem', type: 'spki' })
+      .toString();
+    const escapedPublicKeyPem = publicKeyPem.trim().replace(/\n/g, '\\n');
+    const escapedPrivateKeyPem = kp.privateKeyPem.trim().replace(/\n/g, '\\n');
+
+    const res = await mod.generateReleaseArtifacts({
+      assetsDir: tmpDir,
+      outDir: tmpDir,
+      version: '0.4.0',
+      tag: 'v0.4.0',
+      requireSignature: true,
+      privateKey: escapedPrivateKeyPem,
+      publicKey: escapedPublicKeyPem,
+    });
+
+    assert.equal(res.signed, true);
+    assert.equal(res.manifest.signatureAlg, 'ed25519');
+    assert.equal(typeof res.manifest.signature, 'string');
+
+    const directVerification = verifyReleaseManifestSignature(res.manifest, escapedPublicKeyPem);
+    assert.deepEqual(directVerification, { valid: true });
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('pnpm release:manifest executes end-to-end with signing key and --require-signature', () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'hi0-release-manifest-pnpm-'));
+  try {
+    const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
+    const version = String(pkg.version).trim();
+    writeFileSync(join(tmpDir, `Hi0-${version}.dmg`), Buffer.from('pnpm-dmg'));
+    writeFileSync(join(tmpDir, `Hi0-${version}-win-x64-setup.exe`), Buffer.from('pnpm-exe'));
+    writeFileSync(join(tmpDir, `Hi0-${version}-win-x64-portable.zip`), Buffer.from('pnpm-zip'));
+
+    const kp = generateUpdateSigningKeyPair();
+    const publicKeyPem = createPublicKey(
+      createPrivateKey({ key: kp.privateKeyPem, format: 'pem', type: 'pkcs8' }),
+    )
+      .export({ format: 'pem', type: 'spki' })
+      .toString();
+    const escapedPublicKeyPem = publicKeyPem.trim().replace(/\n/g, '\\n');
+
+    const pnpmBin = process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm';
+    execFileSync(
+      pnpmBin,
+      ['release:manifest', '--', '--assets-dir', tmpDir, '--require-signature'],
+      {
+        cwd: ROOT,
+        env: {
+          ...process.env,
+          HI0_UPDATE_PRIVATE_KEY: kp.privateKeyPem,
+          HI0_UPDATE_PUBLIC_KEY: escapedPublicKeyPem,
+        },
+        stdio: 'pipe',
+      },
+    );
+
+    const manifest = JSON.parse(readFileSync(join(tmpDir, 'latest.json'), 'utf8'));
+    assert.equal(manifest.version, version);
+    assert.equal(manifest.signatureAlg, 'ed25519');
+    assert.equal(typeof manifest.signature, 'string');
+    assert.ok(manifest.signature.length > 0);
+    assert.deepEqual(verifyReleaseManifestSignature(manifest, escapedPublicKeyPem), { valid: true });
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('release workflow enforces --require-signature and verifies latest.json before publishing', () => {
+  const workflow = readFileSync(join(ROOT, '.github/workflows/release.yml'), 'utf8');
+  assert.match(workflow, /SHOULD_PUBLISH:\s*\$\{\{\s*needs\.validate\.outputs\.should_publish\s*\}\}/);
+  assert.match(workflow, /MANIFEST_ARGS\+=\(--require-signature\)/);
+  assert.match(workflow, /Verify latest\.json signature before publishing/);
+  const verifyIdx = workflow.indexOf('Verify latest.json signature before publishing');
+  const publishIdx = workflow.indexOf('Create or update GitHub Release and upload assets');
+  assert.ok(verifyIdx > 0 && publishIdx > verifyIdx);
 });

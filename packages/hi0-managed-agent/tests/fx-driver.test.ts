@@ -770,7 +770,7 @@ describe('ManagedFxDriver real libfx@0.0.20 execution, steering, followup, adapt
         markEnd('instructions');
         return 'You are a concise assistant.';
       },
-      fetchImpl: async (input) => {
+      fetchImpl: async (input: string | URL | Request) => {
         const url = typeof input === 'string' ? input : input.toString();
         if (url.endsWith('/v1beta/decisions')) {
           markStart('router');
@@ -854,7 +854,7 @@ describe('ManagedFxDriver real libfx@0.0.20 execution, steering, followup, adapt
             }
           : {}),
         onEvent: (ev) => events.push(ev),
-        fetchImpl: async (input, init) => {
+        fetchImpl: async (input: string | URL | Request, init?: RequestInit) => {
           const url = typeof input === 'string' ? input : input.toString();
           if (url.endsWith('/v1beta/decisions')) {
             decisionStartedResolve();

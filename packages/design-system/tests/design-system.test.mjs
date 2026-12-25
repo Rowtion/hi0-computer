@@ -120,7 +120,7 @@ test('check-design-system.mjs enforces byte-drift, backdrop-filter ban, literal 
     mkdirSync(join(cssDir, 'vendor/arc'), { recursive: true });
     writeFileSync(
       join(cssDir, 'ui/index.tsx'),
-      'export { Button, Badge, Alert, Input, Switch, Checkbox, SegmentedControl, Tooltip, Dialog, DialogContent, EmptyState, motionTokens } from "./x";',
+      'export { Button, IconButton, DisclosureButton, Badge, Alert, Input, PasswordField, Switch, Checkbox, SegmentedControl, Tooltip, Dialog, DialogContent, EmptyState, motionTokens } from "./x";',
       'utf8',
     );
     writeFileSync(join(cssDir, 'vendor/arc/LICENSE'), 'MIT', 'utf8');
@@ -213,6 +213,20 @@ test('runDesignSystemChecks fails CI with exact pair and ratio on synthetic fail
     ),
     `Expected light signal.dangerSoft failure, got: ${softResult.failures.join('; ')}`,
   );
+
+  // 4. Synthetic failing darkObsidian border token (< 3.0:1 against shellSurface #0B0E13)
+  const failingObsidianTokens = structuredClone(baseTokens);
+  failingObsidianTokens.scopes.darkObsidian.border = 'rgba(196, 226, 248, 0.11)';
+  const obsidianResult = runDesignSystemChecks({ tokens: failingObsidianTokens });
+  assert.ok(
+    obsidianResult.failures.some(
+      (f) =>
+        f.includes('[WCAG dark-obsidian]') &&
+        f.includes('scopes.darkObsidian.border on shellSurface') &&
+        f.includes('< 3:1'),
+    ),
+    `Expected darkObsidian border failure, got: ${obsidianResult.failures.join('; ')}`,
+  );
 });
 
 test('check-design-system.mjs flags dark-capable foreground --hi0-accent misuse and allows fills and light-only selectors', async () => {
@@ -235,7 +249,7 @@ test('check-design-system.mjs flags dark-capable foreground --hi0-accent misuse 
     mkdirSync(join(srcDir, 'vendor/arc'), { recursive: true });
     writeFileSync(
       join(srcDir, 'ui/index.tsx'),
-      'export { Button, Badge, Alert, Input, Switch, Checkbox, SegmentedControl, Tooltip, Dialog, DialogContent, EmptyState, motionTokens } from "./x";',
+      'export { Button, IconButton, DisclosureButton, Badge, Alert, Input, PasswordField, Switch, Checkbox, SegmentedControl, Tooltip, Dialog, DialogContent, EmptyState, motionTokens } from "./x";',
       'utf8',
     );
     writeFileSync(join(srcDir, 'vendor/arc/LICENSE'), 'MIT', 'utf8');
@@ -316,7 +330,7 @@ test('check-design-system.mjs enforces Checkbox export, handoff/darkObsidian con
     mkdirSync(join(cssDir, 'feature'), { recursive: true });
     writeFileSync(
       join(cssDir, 'ui/index.tsx'),
-      'export { Button, Badge, Alert, Input, Switch, SegmentedControl, Tooltip, Dialog, DialogContent, EmptyState, motionTokens } from "./x";',
+      'export { Button, IconButton, DisclosureButton, Badge, Alert, Input, PasswordField, Switch, SegmentedControl, Tooltip, Dialog, DialogContent, EmptyState, motionTokens } from "./x";',
       'utf8',
     );
     writeFileSync(join(cssDir, 'vendor/arc/LICENSE'), 'MIT', 'utf8');
@@ -367,4 +381,41 @@ test('check-design-system.mjs enforces Checkbox export, handoff/darkObsidian con
   } finally {
     rmSync(tmpRepo, { recursive: true, force: true });
   }
+});
+
+test('check-design-system.mjs flags unlabeled icon-only buttons and aria-label hiding visible button text', async () => {
+  const { findAccessibleNameViolations } = await import('../scripts/check-design-system.mjs');
+
+  const sample = `
+export function Demo({ appsLabel, launchpadLabel }: { appsLabel: string; launchpadLabel: string }) {
+  return (
+    <div>
+      <IconButton variant="ghost"><Trash2 aria-hidden="true" /></IconButton>
+      <Button iconOnly size="sm"><LogOut aria-hidden="true" /></Button>
+      <Button size="icon"><Copy aria-hidden="true" /></Button>
+      <Button variant="ghost"><Trash2 size={12} aria-hidden="true" /></Button>
+      <button type="button" aria-label="Launchpad"><span>Apps</span></button>
+      <button type="button" aria-label={launchpadLabel}><span>{appsLabel}</span></button>
+      <IconButton aria-label="Remove item"><Trash2 aria-hidden="true" /></IconButton>
+      <Button iconOnly aria-label="Disconnect"><LogOut aria-hidden="true" /></Button>
+      <button type="button" aria-label="Apps — Open Launchpad"><span>Apps</span></button>
+    </div>
+  );
+}
+`;
+
+  const violations = findAccessibleNameViolations(sample);
+  const iconViolations = violations.filter((v) => v.code === 'A11Y ICON BUTTON');
+  const labelViolations = violations.filter((v) => v.code === 'A11Y LABEL IN NAME');
+
+  assert.equal(
+    iconViolations.length,
+    4,
+    `Expected 4 A11Y ICON BUTTON violations, got ${iconViolations.length}: ${JSON.stringify(iconViolations)}`,
+  );
+  assert.equal(
+    labelViolations.length,
+    2,
+    `Expected 2 A11Y LABEL IN NAME violations, got ${labelViolations.length}: ${JSON.stringify(labelViolations)}`,
+  );
 });
