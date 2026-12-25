@@ -624,7 +624,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         webView.allowsBackForwardNavigationGestures = false
         webView.autoresizingMask = [.width, .height]
         webView.wantsLayer = true
-        webView.setValue(false, forKey: "drawsBackground")
         webView.underPageBackgroundColor = AppDelegate.dynamicShellBgColor
 
         containerView = FullBleedContainerView(frame: initialRect)
