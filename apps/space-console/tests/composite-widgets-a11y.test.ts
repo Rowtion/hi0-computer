@@ -546,9 +546,20 @@ function CompositeHarness() {
 createRoot(document.getElementById('root')).render(<CompositeHarness />);
 `;
 
+  const userDataDir = mkdtempSync(join(tmpdir(), 'hi0-composite-test-'));
   const vite = await createViteServer({
     root: consoleRoot,
+    cacheDir: resolve(consoleRoot, 'node_modules/.vite-test-composite'),
     logLevel: 'silent',
+    optimizeDeps: {
+      entries: [
+        'index.html',
+        'src/native-apps/OutputsGalleryView.tsx',
+        'src/onboarding/OnboardingByokBrainForm.tsx',
+        'src/settings/ModelPickerCombobox.tsx',
+        'src/managed-agent/StageModelPopover.tsx',
+      ],
+    },
     server: {
       port: 41000 + Math.floor(Math.random() * 5000),
       strictPort: false,
@@ -582,7 +593,6 @@ createRoot(document.getElementById('root')).render(<CompositeHarness />);
     ],
   });
 
-  const userDataDir = mkdtempSync(join(tmpdir(), 'hi0-composite-test-'));
   let chrome: ChildProcess | null = null;
   let cdp: CompositeCdpClient | null = null;
 
@@ -630,7 +640,7 @@ createRoot(document.getElementById('root')).render(<CompositeHarness />);
     const mounted = await waitFor(
       () => cdp!.eval<boolean>(`Boolean(document.getElementById('composite-harness'))`),
       Boolean,
-      10_000,
+      25_000,
     );
     assert.equal(mounted, true, 'Composite widget test harness should mount');
 

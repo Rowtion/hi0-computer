@@ -247,12 +247,16 @@ export function SettingsModal({
   useEscapeLayer(
     open && clearBrowserConfirmOpen,
     ESCAPE_LAYER_PRIORITY.SETTINGS_CONFIRM,
-    () => setClearBrowserConfirmOpen(false),
+    () => {
+      if (!clearingBrowserData) setClearBrowserConfirmOpen(false);
+    },
   );
   useEscapeLayer(
     open && resetConfirmOpen,
     ESCAPE_LAYER_PRIORITY.SETTINGS_CONFIRM,
-    () => setResetConfirmOpen(false),
+    () => {
+      if (!resetting) setResetConfirmOpen(false);
+    },
   );
   useEscapeLayer(open, ESCAPE_LAYER_PRIORITY.SETTINGS_MODAL, () => onOpenChange(false));
 

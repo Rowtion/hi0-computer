@@ -457,20 +457,18 @@ const ComboboxList = forwardRef<HTMLDivElement, ComboboxListProps>(function Comb
   ref,
 ) {
   const { listboxId, open, activeIndex } = useComboboxContext('Combobox.List');
-  const innerRef = { current: null as HTMLDivElement | null };
   const [listEl, setListEl] = useState<HTMLDivElement | null>(null);
-  const assignRef = useCallback(
-    (node: HTMLDivElement | null) => {
-      innerRef.current = node;
-      setListEl(node);
-      if (typeof ref === 'function') {
-        ref(node);
-      } else if (ref) {
-        ref.current = node;
-      }
-    },
-    [ref],
-  );
+  const forwardedRef = useRef(ref);
+  forwardedRef.current = ref;
+  const assignRef = useCallback((node: HTMLDivElement | null) => {
+    setListEl((prev) => (prev === node ? prev : node));
+    const currentRef = forwardedRef.current;
+    if (typeof currentRef === 'function') {
+      currentRef(node);
+    } else if (currentRef) {
+      (currentRef as MutableRefObject<HTMLDivElement | null>).current = node;
+    }
+  }, []);
 
   useEffect(() => {
     if (!open || !listEl) return;

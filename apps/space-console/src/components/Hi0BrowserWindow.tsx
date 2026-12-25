@@ -1,4 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   AlertCircle,
   ArrowRight,
@@ -674,6 +675,7 @@ export function Hi0BrowserWindow({
   const inputRef = useRef<HTMLInputElement>(null);
   const newTabInputRef = useRef<HTMLInputElement>(null);
   const contextMenuRef = useRef<HTMLDivElement>(null);
+  const contextMenuPriorFocusRef = useRef<HTMLElement | null>(null);
   const stageTrackRef = useRef<HTMLDivElement>(null);
   const canvasWorldRef = useRef<HTMLDivElement>(null);
   const prevTabCountRef = useRef<number>(tabs.length);
@@ -1481,6 +1483,9 @@ export function Hi0BrowserWindow({
   // Close web context menu on window blur (Radix DropdownMenu handles outside pointerdown, Escape, and Arrow-key navigation)
   useEffect(() => {
     if (!contextMenu) return;
+    if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
+      contextMenuPriorFocusRef.current = document.activeElement;
+    }
     const raf =
       typeof window !== 'undefined'
         ? window.requestAnimationFrame(() => {
@@ -2609,6 +2614,10 @@ export function Hi0BrowserWindow({
             align="start"
             collisionPadding={10}
             style={{ zIndex: 5300 }}
+            onCloseAutoFocus={(ev) => {
+              ev.preventDefault();
+              contextMenuPriorFocusRef.current?.focus?.({ preventScroll: true });
+            }}
             onContextMenu={(ev) => ev.preventDefault()}
             onPointerDown={(ev) => ev.stopPropagation()}
           >
@@ -2708,7 +2717,7 @@ export function Hi0BrowserWindow({
             </DropdownMenu.Item>
           </DropdownMenu.Content>
         );
-        return (
+        const contextMenuTree = (
           <DropdownMenu.Root
             open
             modal={false}
@@ -2718,7 +2727,7 @@ export function Hi0BrowserWindow({
           >
             <DropdownMenu.Trigger asChild>
               <span
-                aria-hidden="true"
+                tabIndex={-1}
                 style={{
                   position: 'fixed',
                   left: `${contextMenu.clientX}px`,
@@ -2736,6 +2745,9 @@ export function Hi0BrowserWindow({
             )}
           </DropdownMenu.Root>
         );
+        return typeof document !== 'undefined'
+          ? createPortal(contextMenuTree, document.body)
+          : contextMenuTree;
       })() : null}
 
       {/* Inline Omnibar Error Feedback (outer bar in legacy floating window mode) */}

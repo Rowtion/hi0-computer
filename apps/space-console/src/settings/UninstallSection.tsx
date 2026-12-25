@@ -7,6 +7,7 @@ import {
 } from '../components/TechnicalDetailsDisclosure';
 import { useI18n } from '../i18n';
 import { formatUserError } from '../lib/error-format';
+import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { hubFetch } from '../lib/hub-auth';
 import {
   normalizeHubNetworkError,
@@ -83,6 +84,10 @@ export function UninstallSection({ disabled = false, onUninstalled }: UninstallS
   const [submitting, setSubmitting] = useState(false);
   const [execError, setExecError] = useState<HubApiError | null>(null);
   const [doneMessage, setDoneMessage] = useState<string | null>(null);
+
+  useEscapeLayer(open, ESCAPE_LAYER_PRIORITY.SETTINGS_CONFIRM, () => {
+    if (!submitting) setOpen(false);
+  });
 
   const fetchPlan = useCallback(async () => {
     setLoadingPlan(true);

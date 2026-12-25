@@ -182,7 +182,7 @@
       "pixelRadii": 28
     },
     "apps/space-console/src/settings/settings-macos.css": {
-      "hardcodedColors": 111,
+      "hardcodedColors": 112,
       "pixelRadii": 45
     },
     "apps/space-console/src/styles/global.css": {

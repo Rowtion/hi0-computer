@@ -397,10 +397,19 @@ function TestHarness() {
 createRoot(document.getElementById('root')).render(<TestHarness />);
 `;
 
+  const userDataDir = mkdtempSync(join(tmpdir(), 'hi0-overlay-test-'));
   const vite = await createViteServer({
     root: consoleRoot,
+    cacheDir: resolve(consoleRoot, 'node_modules/.vite-test-overlay'),
     logLevel: 'silent',
-    server: { port: 0, host: '127.0.0.1' },
+    optimizeDeps: {
+      entries: ['index.html', 'src/ui/index.tsx'],
+    },
+    server: {
+      port: 41000 + Math.floor(Math.random() * 5000),
+      strictPort: false,
+      host: '127.0.0.1',
+    },
     plugins: [
       {
         name: 'overlay-dialog-test-harness',
@@ -429,7 +438,6 @@ createRoot(document.getElementById('root')).render(<TestHarness />);
     ],
   });
 
-  const userDataDir = mkdtempSync(join(tmpdir(), 'hi0-overlay-test-'));
   let chrome: ChildProcess | null = null;
   let cdp: SimpleCdpClient | null = null;
 
@@ -474,11 +482,11 @@ createRoot(document.getElementById('root')).render(<TestHarness />);
     await cdp.send('Runtime.enable');
     await cdp.send('Page.enable');
 
-    // Wait for React harness mount
+    // Wait for React harness mount (allow cold Vite dep pre-bundling under parallel test load)
     const mounted = await waitFor(
       () => cdp!.eval<boolean>(`Boolean(document.getElementById('open-launchpad'))`),
       Boolean,
-      10_000,
+      25_000,
     );
     assert.equal(mounted, true, 'Test harness should mount');
 

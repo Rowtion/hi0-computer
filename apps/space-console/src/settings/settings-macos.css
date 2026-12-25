@@ -1472,14 +1472,14 @@
   display: grid;
   place-items: center;
   padding: 20px;
-  background: var(--hi0-scrim);
+  background: var(--hi0-overlay-scrim, rgb(8 11 16 / 0.45));
 }
 
 .hi0-macset__confirm-dialog {
   width: min(440px, calc(100vw - 32px));
   max-height: calc(100vh - 48px);
   overflow-y: auto;
-  border-radius: var(--hi0-radius-lg);
+  border-radius: var(--radius-lg);
   border: 1px solid var(--hi0-border-strong);
   box-shadow: var(--hi0-shadow-float);
 }
