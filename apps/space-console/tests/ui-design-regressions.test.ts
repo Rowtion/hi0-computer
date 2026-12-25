@@ -287,7 +287,7 @@ test('Hi0Onboarding orders the 6 Tier-1 clients strictly and pre-checks unconnec
   assert.match(onboardingSrc, /WaveBackgroundCanvas/);
   assert.match(onboardingSrc, /if \(!open \|\| !confirmed \|\| isReady\) return;/);
   assert.match(onboardingSrc, /role="checkbox"/);
-  assert.match(onboardingSrc, /role="radiogroup"/);
+  assert.match(onboardingSrc, /<RadioGroup\.Root\b/);
   assert.match(onboardingSrc, /connectConnectedSummary/);
   assert.match(onboardingSrc, /\/api\/managed\/providers\/config/);
 
@@ -2622,6 +2622,105 @@ test('prefers-reduced-motion caps CSS animation iterations, stops infinite spinn
   assert.match(dialogSrc, /transition=\{reduced\s*\?\s*\{\s*duration:\s*0\s*\}\s*:/);
 });
 
+test('SettingsModal exposes Personalization & Integrations drill-in rows (Appearance, Voice & Orb, Connectors, About) and shares SETTINGS_ROUTES with App.tsx', async () => {
+  const { SETTINGS_ROUTES, isSettingsRouteId } = await import('@hi0/protocol');
+  const { SettingsModal, resolveVisibleRoute } = await import('../src/settings/SettingsModal');
+  const { CLIENT_LIVE_VOICE_IDS } = await import('../src/managed-agent/live-subtitle-style');
+
+  // Every route in SETTINGS_ROUTES resolves to itself without redirecting to general
+  for (const route of SETTINGS_ROUTES) {
+    assert.equal(resolveVisibleRoute(route), route);
+  }
+  assert.equal(resolveVisibleRoute('resources'), 'general');
+  assert.equal(isSettingsRouteId('network'), true);
+  assert.equal(isSettingsRouteId('voice'), true);
+  assert.equal(isSettingsRouteId('resources'), false);
+
+  const baseProps = {
+    open: true,
+    onOpenChange: () => undefined,
+    theme: 'light' as const,
+    themePreference: 'system' as const,
+    onThemeChange: () => undefined,
+    onThemePreferenceChange: () => undefined,
+    customWallpaperUrl: null,
+    uploadingWallpaper: false,
+    onUploadWallpaper: () => undefined,
+    onRemoveCustomWallpaper: () => undefined,
+    resetting: false,
+    onResetVm: () => undefined,
+    workspaceDir: '/Users/demo/Hi0',
+    egressMode: 'all' as const,
+  };
+
+  // 1. Unified sheet shows Personalization & Integrations drill-in rows and About row
+  const unifiedHtml = renderToStaticMarkup(
+    React.createElement(SettingsModal, { ...baseProps, requestedRoute: null }),
+  );
+  assert.match(unifiedHtml, /data-route-link="appearance"/);
+  assert.match(unifiedHtml, /data-route-link="voice"/);
+  assert.match(unifiedHtml, /data-route-link="connectors"/);
+  assert.match(unifiedHtml, /data-route-link="general\/about"/);
+  assert.match(unifiedHtml, /3 Available/);
+
+  // 2. Appearance drill-in renders Light/Dark/Auto theme selector and Wallpaper controls with Back crumb
+  const appearanceHtml = renderToStaticMarkup(
+    React.createElement(SettingsModal, {
+      ...baseProps,
+      requestedRoute: { route: 'appearance', seq: 1 },
+    }),
+  );
+  assert.match(appearanceHtml, /hi0-macset__back-crumb/);
+  assert.match(appearanceHtml, /hi0-macset__theme-grid/);
+  assert.match(appearanceHtml, /Light/);
+  assert.match(appearanceHtml, /Dark/);
+  assert.match(appearanceHtml, /Auto/);
+  assert.match(appearanceHtml, /System Wallpapers/);
+
+  // 3. Voice & Orb drill-in renders all 8 voice personas, orb click mode, and subtitle controls
+  const voiceHtml = renderToStaticMarkup(
+    React.createElement(SettingsModal, {
+      ...baseProps,
+      requestedRoute: { route: 'voice', seq: 2 },
+    }),
+  );
+  assert.match(voiceHtml, /data-section="voice-orb"/);
+  for (const voiceId of CLIENT_LIVE_VOICE_IDS) {
+    assert.match(voiceHtml, new RegExp(`data-voice-id="${voiceId}"`));
+  }
+  assert.match(voiceHtml, /data-setting-row="orb-default-interaction"/);
+  assert.match(voiceHtml, /data-setting-row="subtitles-visible"/);
+  assert.match(voiceHtml, /data-setting-row="subtitles-size"/);
+  assert.match(voiceHtml, /data-setting-row="subtitles-placement"/);
+  assert.match(voiceHtml, /data-setting-row="subtitles-color"/);
+
+  // 4. Connectors drill-in renders ConnectorsSettingsSection for GitHub, Slack, and Telegram
+  const connectorsHtml = renderToStaticMarkup(
+    React.createElement(SettingsModal, {
+      ...baseProps,
+      requestedRoute: { route: 'connectors', seq: 3 },
+    }),
+  );
+  assert.match(connectorsHtml, /GitHub/);
+  assert.match(connectorsHtml, /Slack/);
+  assert.match(connectorsHtml, /Telegram/);
+
+  // 5. About drill-in renders Hi0 Computer version hero
+  const aboutHtml = renderToStaticMarkup(
+    React.createElement(SettingsModal, {
+      ...baseProps,
+      requestedRoute: { route: 'general/about', seq: 4 },
+    }),
+  );
+  assert.match(aboutHtml, /Hi0 Computer/);
+  assert.match(aboutHtml, /hi0-macset__about-hero/);
+
+  // 6. App.tsx ui.open_settings validates routes via shared isSettingsRouteId
+  const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
+  assert.match(appSrc, /isSettingsRouteId\(ext\.route\)/);
+  assert.doesNotMatch(appSrc, /ext\.route === 'resources'/);
+});
+
 test('Act 1 abyss stage scopes dark surface tokens and orb Fresnel lighting without mutating root theme', async () => {
   const dockSrc = readFileSync(resolve(consoleRoot, 'src/managed-agent/SpiritOrbDock.tsx'), 'utf8');
   const orbSrc = readFileSync(resolve(consoleRoot, 'src/managed-agent/ZeroSpiritOrb.tsx'), 'utf8');
@@ -2687,4 +2786,3 @@ test('Act 1 abyss stage scopes dark surface tokens and orb Fresnel lighting with
   assert.ok(tokensCss.includes('[data-hi0-theme="dark"] .arc-ui'), 'generated-tokens.css must scope dark .arc-ui tokens');
   assert.ok(arcFoundationCss.includes('[data-hi0-theme="dark"] .arc-ui'), 'arc/foundation.css must scope dark .arc-ui rules');
 });
-

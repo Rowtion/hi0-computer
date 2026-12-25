@@ -23,11 +23,23 @@ function DropdownMenuSeparator(props: ComponentProps<typeof DropdownMenuPrimitiv
 }
 DropdownMenuSeparator.displayName = "DropdownMenu.Separator";
 
+function DropdownMenuRadioGroup(props: ComponentProps<typeof DropdownMenuPrimitive.RadioGroup>) {
+  return <DropdownMenuPrimitive.RadioGroup {...props} />;
+}
+DropdownMenuRadioGroup.displayName = "DropdownMenu.RadioGroup";
+
+function DropdownMenuRadioItem(props: ComponentProps<typeof DropdownMenuPrimitive.RadioItem>) {
+  return <DropdownMenuPrimitive.RadioItem {...props} />;
+}
+DropdownMenuRadioItem.displayName = "DropdownMenu.RadioItem";
+
 export const DropdownMenu = {
   Root: DropdownMenuPrimitive.Root,
   Trigger: DropdownMenuTrigger,
   Portal: DropdownMenuPrimitive.Portal,
   Content: DropdownMenuContent,
   Item: DropdownMenuItem,
+  RadioGroup: DropdownMenuRadioGroup,
+  RadioItem: DropdownMenuRadioItem,
   Separator: DropdownMenuSeparator,
 };

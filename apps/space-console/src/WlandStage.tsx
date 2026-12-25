@@ -89,6 +89,7 @@ import {
 import {
   buildWindowActionMenuItems,
   computeNudgedWindowRect,
+  computePresetWindowRect,
   computeResizedWindowRect,
 } from './lib/window-actions';
 import type { ContextMenuState } from './SystemContextMenu';
@@ -1242,6 +1243,26 @@ export const WlandStage = memo(function WlandStage({
             bottomInset: DOCK_CLEARANCE,
             sideInset: MAXIMIZE_SIDE_INSET,
           });
+          wl.engine.requestResize(vw.conn, vw.surface, next.width, next.height);
+        },
+        onResizePreset: (preset) => {
+          const cur = wl.windows().find((w) => w.key === key);
+          const vw = wl.view.windows().find((w) => w.key === key);
+          if (!cur || !vw || cur.maximized || cur.fullscreen) return;
+          cur.raise();
+          const curRect = currentRect();
+          const next = computePresetWindowRect(curRect, preset, viewport, {
+            minTop: minContentTop,
+            minWidth: 320,
+            minHeight: 220,
+            bottomInset: DOCK_CLEARANCE,
+            sideInset: MAXIMIZE_SIDE_INSET,
+          });
+          if (next.x !== curRect.x || next.y !== curRect.y) {
+            vw.element.style.left = `${next.x}px`;
+            vw.element.style.top = `${next.y}px`;
+            wl.engine.setWindowPosition(vw.conn, vw.surface, next.x, next.y);
+          }
           wl.engine.requestResize(vw.conn, vw.surface, next.width, next.height);
         },
         onToggleMaximize: () => {
