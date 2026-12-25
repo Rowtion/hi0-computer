@@ -4655,7 +4655,7 @@ export function App() {
         onClose={handleQuickLookClose}
       >
         {quickLookMounted || Boolean(quickLookPath) ? (
-          <Suspense fallback={null}>
+          <Suspense fallback={<ModalSuspenseFallback />}>
             <SpaceQuickLookOverlay
               filePath={quickLookPath}
               recentOutputs={quickLookSiblings ?? recentOutputs}

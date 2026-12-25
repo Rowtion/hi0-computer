@@ -240,6 +240,45 @@ test('OutputsGalleryView renders filters, sort controls, empty-filter reset, and
   assert.match(html, /Newest created/);
   assert.match(html, /data-action="toggle-selection-mode"/);
   assert.match(html, /Q4 Market Brief/);
+  assert.match(html, /class="hi0-output-thumb"/);
+  assert.match(html, /hi0-output-thumb__placeholder/);
+  assert.match(html, new RegExp(`t=${TODAY_EARLY_MS}`));
+
+  const zeroWithActionHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(OutputsGalleryView, {
+        outputs: [],
+        onOpenOutput: () => undefined,
+        onCreateSession: () => undefined,
+      }),
+    ),
+  );
+  assert.match(zeroWithActionHtml, /Final deliverables declared by agents appear here/);
+  assert.match(
+    zeroWithActionHtml,
+    /Start a new task or run an agent to generate reports, charts, and workspace files\./,
+  );
+  assert.match(zeroWithActionHtml, /data-action="create-session-empty"/);
+  assert.match(zeroWithActionHtml, /New Session/);
+
+  const zeroWithoutActionHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(OutputsGalleryView, {
+        outputs: [],
+        onOpenOutput: () => undefined,
+      }),
+    ),
+  );
+  assert.match(zeroWithoutActionHtml, /Final deliverables declared by agents appear here/);
+  assert.match(
+    zeroWithoutActionHtml,
+    /Start a new task or run an agent to generate reports, charts, and workspace files\./,
+  );
+  assert.doesNotMatch(zeroWithoutActionHtml, /data-action="create-session-empty"/);
 
   const emptyHtml = renderToStaticMarkup(
     React.createElement(
