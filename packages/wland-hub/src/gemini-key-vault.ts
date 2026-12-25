@@ -478,6 +478,10 @@ export class GeminiKeyVault {
           this.clearKey();
         }
       },
+      listSecrets: () => {
+        const key = this.getKey();
+        return key ? [key] : [];
+      },
     };
   }
 }
