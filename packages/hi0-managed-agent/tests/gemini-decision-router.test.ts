@@ -96,7 +96,7 @@ describe('Context-aware, Prefix-Cache-clean GeminiDecisionRouter', () => {
     }> = [];
 
     const router = new GeminiDecisionRouter({
-      fetchImpl: async (input, init) => {
+      fetchImpl: async (input: string | URL | Request, init?: RequestInit) => {
         const url = typeof input === 'string' ? input : input.toString();
         const headers = new Headers(init?.headers);
         const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
@@ -206,7 +206,7 @@ describe('Context-aware, Prefix-Cache-clean GeminiDecisionRouter', () => {
     const decisionInputs: string[] = [];
 
     const router = new GeminiDecisionRouter({
-      fetchImpl: async (_url, init) => {
+      fetchImpl: async (_url: string | URL | Request, init?: RequestInit) => {
         const body = JSON.parse(String(init?.body ?? '{}')) as { input?: string };
         const text = String(body.input ?? '');
         decisionInputs.push(text);
@@ -355,7 +355,7 @@ describe('Context-aware, Prefix-Cache-clean GeminiDecisionRouter', () => {
   it('supports cascading tool-error escalation, gemini-decision-1 fallback, and context-aware offline fallback', async () => {
     const triedDecisionModels: string[] = [];
     const fallbackRouter = new GeminiDecisionRouter({
-      fetchImpl: async (_url, init) => {
+      fetchImpl: async (_url: string | URL | Request, init?: RequestInit) => {
         const body = JSON.parse(String(init?.body ?? '{}')) as { model?: string };
         triedDecisionModels.push(String(body.model));
         if (body.model === GEMINI_DECISION_PRIMARY_MODEL) {
@@ -431,7 +431,7 @@ describe('Context-aware, Prefix-Cache-clean GeminiDecisionRouter', () => {
     const driver = new ManagedFxDriver({
       resolveProviderConfig: () => activeConfig,
       onEvent: (ev) => events.push(ev),
-      fetchImpl: async (input, init) => {
+      fetchImpl: async (input: string | URL | Request, init?: RequestInit) => {
         const url = typeof input === 'string' ? input : input.toString();
         const rawText =
           typeof init?.body === 'string'
@@ -558,7 +558,7 @@ describe('Context-aware, Prefix-Cache-clean GeminiDecisionRouter', () => {
       providerId: 'gemini',
       model: 'auto',
       apiKey: 'test-probe-key',
-      fetchImpl: async (input) => {
+      fetchImpl: async (input: string | URL | Request) => {
         const u = typeof input === 'string' ? input : input.toString();
         probedUrls.push(u);
         if (u.endsWith('/v1beta/models')) {
@@ -624,7 +624,7 @@ describe('Context-aware, Prefix-Cache-clean GeminiDecisionRouter', () => {
     const attemptedModels1: string[] = [];
     const router1 = new GeminiDecisionRouter({
       timeoutMs: 300,
-      fetchImpl: async (_url, init) => {
+      fetchImpl: async (_url: string | URL | Request, init?: RequestInit) => {
         const body = JSON.parse(String(init?.body ?? '{}')) as { model?: string };
         attemptedModels1.push(String(body.model));
         if (body.model === GEMINI_DECISION_PRIMARY_MODEL) {
@@ -661,7 +661,7 @@ describe('Context-aware, Prefix-Cache-clean GeminiDecisionRouter', () => {
     const attemptedModels2: string[] = [];
     const router2 = new GeminiDecisionRouter({
       timeoutMs: 300,
-      fetchImpl: async (_url, init) => {
+      fetchImpl: async (_url: string | URL | Request, init?: RequestInit) => {
         const body = JSON.parse(String(init?.body ?? '{}')) as { model?: string };
         attemptedModels2.push(String(body.model));
         await waitAbortable(220, init?.signal);
@@ -688,7 +688,7 @@ describe('Context-aware, Prefix-Cache-clean GeminiDecisionRouter', () => {
     const router = new GeminiDecisionRouter({
       timeoutMs: 250,
       now: () => fakeNow,
-      fetchImpl: async (_url, init) => {
+      fetchImpl: async (_url: string | URL | Request, init?: RequestInit) => {
         fetchCalls += 1;
         if (shouldStall) {
           await new Promise<void>((resolve, reject) => {

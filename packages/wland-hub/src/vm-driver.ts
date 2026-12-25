@@ -614,6 +614,7 @@ export abstract class BaseHttpGuestVmDriver {
   protected appliedMemory: string;
   protected launcherToken: string;
   protected hasPersistedLauncherToken = false;
+  protected legacyLauncherTokenMissing = false;
   private readonly statusCacheTtlMs: number;
   private readonly shellDispatcherIdleTimeoutMs: number;
   private readonly shellDispatcherProxyEnvPath?: string;
@@ -1211,7 +1212,16 @@ export abstract class BaseHttpGuestVmDriver {
         headers: this.launcherHeaders(),
         signal: AbortSignal.timeout(4_000),
       });
-      if (!res.ok) return null;
+      if (!res.ok) {
+        if (res.status === 403 && !this.localMode && this.launcherToken) {
+          const errText = await res.text().catch(() => '');
+          if (errText.includes('HI0_LAUNCHER_TOKEN is not configured')) {
+            this.legacyLauncherTokenMissing = true;
+          }
+        }
+        return null;
+      }
+      this.legacyLauncherTokenMissing = false;
       const body = (await res.json()) as {
         ok?: boolean;
         waylandReady?: boolean;
@@ -1328,12 +1338,32 @@ export abstract class BaseHttpGuestVmDriver {
     return new Promise((r) => setTimeout(r, ms));
   }
 
+  protected async upgradeAndRestartLegacyGuestRuntime(): Promise<boolean> {
+    return false;
+  }
+
   protected async waitForGuestReadyUnlocked(): Promise<VmStatus> {
     const deadline = Date.now() + 30_000;
     let pollDelayMs = 50;
+    let attemptedLegacyUpgrade = false;
+    this.legacyLauncherTokenMissing = false;
     try {
       while (Date.now() < deadline) {
         const health = await this.fetchGuestHealth();
+        if (
+          !health &&
+          this.legacyLauncherTokenMissing &&
+          !attemptedLegacyUpgrade &&
+          !this.localMode
+        ) {
+          attemptedLegacyUpgrade = true;
+          this.legacyLauncherTokenMissing = false;
+          const upgraded = await this.upgradeAndRestartLegacyGuestRuntime().catch(() => false);
+          if (upgraded) {
+            pollDelayMs = 100;
+            continue;
+          }
+        }
         if (health?.waylandReady) {
           if (!this.localMode) {
             this.cleanupLauncherSecretFile();
@@ -2728,6 +2758,51 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
       return { recreated: true };
     }
     return { recreated: false };
+  }
+
+  protected override async upgradeAndRestartLegacyGuestRuntime(): Promise<boolean> {
+    if (this.localMode) return false;
+    console.log(
+      `[hi0-vm] patching legacy v1.1.0 entrypoint in ${this.vmName} for /run/hi0-launcher-secrets/token support`,
+    );
+    const patchScript = [
+      'set -eu',
+      'EP="/usr/local/bin/hi0-entrypoint.sh"',
+      '[ -f "$EP" ] || exit 1',
+      'if ! grep -q "/run/hi0-launcher-secrets/token" "$EP"; then',
+      '  TMP="/usr/local/bin/.hi0-entrypoint.patched"',
+      '  {',
+      '    echo "#!/bin/sh"',
+      '    echo "if [ -z \\"\\${HI0_LAUNCHER_TOKEN:-}\\" ] && [ -r /run/hi0-launcher-secrets/token ]; then"',
+      '    echo "  IFS= read -r HI0_LAUNCHER_TOKEN < /run/hi0-launcher-secrets/token || true"',
+      '    echo "  export HI0_LAUNCHER_TOKEN"',
+      '    echo "fi"',
+      '    tail -n +2 "$EP"',
+      '  } > "$TMP"',
+      '  chmod 0755 "$TMP"',
+      '  mv "$TMP" "$EP"',
+      'fi',
+    ].join('\n');
+
+    const epRes = await this.execGuestRootCommand(['/bin/sh', '-s'], {
+      timeoutMs: 10_000,
+      stdin: patchScript,
+      maxBufferBytes: 64 * 1024,
+    });
+    if (!epRes.ok) return false;
+
+    // Restart in-place (preserving the patched rootfs overlay) with fresh secret file staged
+    this.clearCachedStatus();
+    try {
+      await this.execContainerCli([...this.stopCommandArgs, this.vmName], 20_000);
+    } catch {
+      // Ignore if already stopped
+    }
+    this.invalidateContainerStateCache();
+    this.writeLauncherSecretFile();
+    await this.execContainerCli(['start', this.vmName], 60_000);
+    this.invalidateContainerStateCache();
+    return true;
   }
 
   protected async restartGuestUnlocked(): Promise<void> {

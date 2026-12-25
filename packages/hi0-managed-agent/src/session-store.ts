@@ -1374,7 +1374,12 @@ export class ManagedSessionStore {
       const res = this.db
         .prepare('DELETE FROM provider_credentials WHERE provider_id = ?')
         .run(providerId);
-      deleted = Number(res.changes) > 0;
+      let hadVaultedSecret = false;
+      if (this.secretStore?.handles(providerId)) {
+        hadVaultedSecret = Boolean(this.secretStore.get(providerId)?.trim());
+        this.secretStore.delete(providerId);
+      }
+      deleted = Number(res.changes) > 0 || hadVaultedSecret;
       this.invalidateRawSecretsCache();
 
       if (this.getActiveProviderId() === providerId) {
