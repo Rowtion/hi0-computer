@@ -16,6 +16,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { sanitizeCustomWidgetHtml } from '@hi0/protocol';
 import { SurfaceErrorBoundary } from '../components/SurfaceErrorBoundary';
 import { useI18n, type MessageKey } from '../i18n';
+import { InertLayer } from '../ui';
 import {
   IntelligentUiRenderer,
   type Hi0UiHostActionHandlers,
@@ -422,7 +423,8 @@ export function DesktopWidgetLayer({
   };
 
   return (
-    <div
+    <InertLayer
+      active={Boolean(receded)}
       className="hi0-dwidget-layer"
       data-receded={receded ? 'true' : undefined}
       role="region"
@@ -456,7 +458,7 @@ export function DesktopWidgetLayer({
                   <div className="hi0-dwidget__actions">
                     <button
                       type="button"
-                      className="hi0-dwidget__slot-btn"
+                      className="hi0-dwidget__slot-btn hi0-icon-hit-24"
                       data-action="move-widget-slot"
                       data-open={slotPickerOpen || undefined}
                       onClick={() =>
@@ -470,7 +472,7 @@ export function DesktopWidgetLayer({
                     </button>
                     <button
                       type="button"
-                      className="hi0-dwidget__remove"
+                      className="hi0-dwidget__remove hi0-icon-hit-24"
                       onClick={() => onRemoveWidget(w.id)}
                       aria-label={t('managed.widgets.removeAria')}
                       title={t('managed.widgets.removeAria')}
@@ -526,6 +528,6 @@ export function DesktopWidgetLayer({
           <span>{t('managed.widgets.resetPureDesktop')}</span>
         </button>
       ) : null}
-    </div>
+    </InertLayer>
   );
 }

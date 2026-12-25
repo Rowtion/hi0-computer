@@ -231,5 +231,9 @@
   "outputs.upload.toastSavedTitle": "Uploaded to /workspace/input",
   "outputs.upload.toastSavedManyTitle": "Uploaded {{count}} files",
   "outputs.upload.toastFailedTitle": "File upload failed",
-  "outputs.upload.toastPartialTitle": "Uploaded {{uploaded}} of {{total}} files"
+  "outputs.upload.toastPartialTitle": "Uploaded {{uploaded}} of {{total}} files",
+  "activity.historyPanel.copyStepInputAria": "Copy step input",
+  "activity.historyPanel.copyStepOutputAria": "Copy step output",
+  "activity.managed.showThoughtAria": "Show reasoning",
+  "activity.managed.hideThoughtAria": "Hide reasoning"
 }

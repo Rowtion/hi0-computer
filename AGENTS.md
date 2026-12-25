@@ -15,6 +15,7 @@ cargo check --release --locked --target x86_64-pc-windows-msvc
 ```
 
 Notes:
+- The Rust toolchain version, components (`clippy`, `rustfmt`), and target (`x86_64-pc-windows-msvc`) are pinned in `apps/win-shell/rust-toolchain.toml` (matching `rust-version` in `apps/win-shell/Cargo.toml`); `rustup` automatically selects this pinned toolchain inside `apps/win-shell`, and Windows CI installs the same channel from that file.
 - `apps/win-shell/Cargo.lock` is committed and enforced with `--locked` in CI and `scripts/build-win.ps1`. Whenever you update dependencies in `apps/win-shell/Cargo.toml`, regenerate and commit `apps/win-shell/Cargo.lock`.
 - Format code with `cargo fmt --all` inside `apps/win-shell` so `cargo fmt --all -- --check` exits with code 0.
 - Do not suppress `clippy` warnings globally; fix reported lints directly.
@@ -41,8 +42,8 @@ uvx ruff==0.17.6 format --check container
 # Type check (mypy)
 uvx mypy==2.4.1 container
 
-# Unit tests
-PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s container/tests -v
+# Unit tests (Python 3.13 via uv)
+PYTHONDONTWRITEBYTECODE=1 uv run --no-project --python 3.13 python -B -m unittest discover -s container/tests -v
 ```
 
 To auto-format Python files under `container/`:
@@ -51,15 +52,68 @@ To auto-format Python files under `container/`:
 uvx ruff==0.17.6 format container
 ```
 
+## Infrastructure Checks (Shell, Containerfile, Workflows & PowerShell)
+
+Run the exact CI infrastructure linters before committing changes to shell scripts, `container/Containerfile`, `.github/workflows/`, or PowerShell scripts.
+
+### Shell Scripts (`shellcheck` v0.10.0)
+
+```bash
+shellcheck \
+  apps/mac-shell/build.sh \
+  container/configs/hi0-profile.sh \
+  container/entrypoint.sh \
+  container/firewall.sh \
+  scripts/build-dmg.sh \
+  scripts/build-preview-mac-app.sh \
+  scripts/e2e-mac-smoke.sh \
+  scripts/export-runtime-image.sh
+```
+
+### Containerfile (`hadolint` v2.12.0)
+
+```bash
+hadolint container/Containerfile
+```
+
+### GitHub Actions Workflows (`actionlint` v1.7.7)
+
+```bash
+actionlint -shellcheck "$(command -v shellcheck)" .github/workflows/*.yml
+```
+
+### PowerShell Scripts (`PSScriptAnalyzer` 1.23.0)
+
+```powershell
+if (-not (Get-Module -ListAvailable -Name PSScriptAnalyzer | Where-Object { $_.Version -eq [version]'1.23.0' })) {
+  Install-Module -Name PSScriptAnalyzer -RequiredVersion 1.23.0 -Scope CurrentUser -Force -SkipPublisherCheck
+}
+Import-Module PSScriptAnalyzer -RequiredVersion 1.23.0
+$results = @(
+  foreach ($script in @('scripts/build-win.ps1', 'scripts/e2e-win-smoke.ps1')) {
+    Invoke-ScriptAnalyzer -Path $script -Severity Error,Warning
+  }
+)
+if ($results.Count -gt 0) {
+  $results | Format-Table ScriptName, Line, Severity, RuleName, Message -AutoSize -Wrap
+  exit 1
+}
+```
+
 ## Workspace Checks
 
 ```bash
 pnpm build
-pnpm typecheck
+pnpm typecheck:only
+pnpm verify:release --offline
 pnpm test
 pnpm design:check
 pnpm deadcode:check
 ```
+
+Notes:
+- `pnpm typecheck:only` skips rebuilding core workspace packages when `pnpm build` has already run (matching CI); `pnpm typecheck` and `pnpm test` remain self-contained for standalone local runs.
+- `pnpm design:check` runs the design-system token and ratchet verification standalone (`pnpm test` only runs `@hi0/design-system` unit tests).
 
 ### Dead-Code Ratchet (`pnpm deadcode:check`)
 

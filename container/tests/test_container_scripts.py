@@ -57,6 +57,28 @@ class TestContainerScriptsHardening(unittest.TestCase):
         )
         self.assertGreater(rm_idx, copy_idx)
 
+        # Base image pinned to an immutable multi-arch SHA-256 digest
+        self.assertRegex(
+            content,
+            r"(?m)^FROM docker\.io/library/debian:trixie-slim@sha256:[0-9a-f]{64}$",
+        )
+
+        # Preinstalled multi-arch wlandr with per-arch SHA-256 verification before extraction
+        wlandr_start = content.index("pithings/wland")
+        uv_start = content.index("astral-sh/uv")
+        wlandr_block = content[wlandr_start:uv_start]
+        self.assertRegex(wlandr_block, r'wlandr_sha256="[0-9a-f]{64}"')
+        self.assertEqual(
+            len(re.findall(r'wlandr_sha256="[0-9a-f]{64}"', wlandr_block)), 2
+        )
+        wlandr_sha_idx = wlandr_block.index(
+            "printf '%s  %s\\n' \"$wlandr_sha256\" /tmp/wlandr-dl/wlandr.tar.gz | sha256sum -c -"
+        )
+        wlandr_tar_idx = wlandr_block.index(
+            "tar -xzf /tmp/wlandr-dl/wlandr.tar.gz -C /tmp/wlandr-dl"
+        )
+        self.assertLess(wlandr_sha_idx, wlandr_tar_idx)
+
         # Preinstalled multi-arch uv & uvx with SHA-256 verification
         self.assertIn("astral-sh/uv/releases/download/", content)
         self.assertIn("aarch64-unknown-linux-gnu", content)
@@ -565,9 +587,13 @@ class TestContainerScriptsHardening(unittest.TestCase):
         self.assertIn("_wsl_ldconf_changed=1", gpu_block)
         self.assertIn("[ ! -s /etc/ld.so.cache ]", gpu_block)
         self.assertIn(
-            "[ /etc/ld.so.conf.d/hi0-wsl-gpu.conf -nt /etc/ld.so.cache ]", gpu_block
+            '[ -n "$(find /etc/ld.so.conf.d/hi0-wsl-gpu.conf -prune -newer /etc/ld.so.cache 2>/dev/null)" ]',
+            gpu_block,
         )
-        self.assertIn("[ /usr/lib/wsl/lib -nt /etc/ld.so.cache ]", gpu_block)
+        self.assertIn(
+            '[ -n "$(find /usr/lib/wsl/lib -prune -newer /etc/ld.so.cache 2>/dev/null)" ]',
+            gpu_block,
+        )
 
         # Live behavioral test of the guarded ldconfig snippet
         ld_start = gpu_block.index("if [ -d /usr/lib/wsl/lib ]; then")
