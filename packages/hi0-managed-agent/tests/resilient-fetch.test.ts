@@ -153,7 +153,7 @@ describe('resilient-fetch wrapper + stream idle watchdog', () => {
     let abortedSignals = 0;
 
     const resilient = createResilientFetch(
-      async (_input, init) => {
+      async (_input: string | URL | Request, init?: RequestInit) => {
         attempts += 1;
         return new Promise<Response>((_resolve, reject) => {
           init?.signal?.addEventListener(
@@ -202,7 +202,7 @@ describe('resilient-fetch wrapper + stream idle watchdog', () => {
     let observedAbort = false;
 
     const resilient = createResilientFetch(
-      async (_input, init) => {
+      async (_input: string | URL | Request, init?: RequestInit) => {
         attempts += 1;
         return new Promise<Response>((_resolve, reject) => {
           init?.signal?.addEventListener(

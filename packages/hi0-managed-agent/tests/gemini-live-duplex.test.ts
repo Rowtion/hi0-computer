@@ -989,7 +989,7 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     const { composeManagedAgentInstructions } = await import('../src/prompts.js');
     const managedPrompt = composeManagedAgentInstructions({
       workspaceRoot: '/workspace',
-      hasComputerRuntime: true,
+      containerOnline: true,
     });
 
     // Capture the live wire setup payload sent to Gemini Interactions Live
@@ -1039,7 +1039,7 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
           action: 'dispatched',
           status: 'running',
         }),
-        stopWorker: async (sessionId) => ({ stopped: true, sessionId }),
+        stopWorker: async (sessionId) => ({ stopped: true, sessionId, status: 'cancelled' }),
       },
     });
     cleanups.push(() => transport.detach());
@@ -1226,7 +1226,7 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
           action: 'dispatched',
           status: 'running',
         }),
-        stopWorker: async (sessionId) => ({ stopped: true, sessionId }),
+        stopWorker: async (sessionId) => ({ stopped: true, sessionId, status: 'cancelled' }),
       },
     });
     cleanups.push(() => transport.detach());
@@ -1538,6 +1538,11 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
         baseUrl: `http://127.0.0.1:${ssePort}/v1`,
         effortMode: 'low',
       }),
+      buildSnapshot: () => ({
+        sessionId: 'msess_synth_unit',
+        isRunning: false,
+        recentMessages: [],
+      }),
     });
     cleanups.push(() => sidecar.close());
 
@@ -1622,7 +1627,7 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
           action: 'dispatched',
           status: 'running',
         }),
-        stopWorker: async (sessionId) => ({ stopped: true, sessionId }),
+        stopWorker: async (sessionId) => ({ stopped: true, sessionId, status: 'cancelled' }),
       },
     });
     cleanups.push(() => transport.detach());
@@ -2266,7 +2271,6 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
         model: 'gemini-4-neon',
         baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
         apiKey: 'AIzaSyFakeRepairKey_01',
-        protocol: 'google-interactions',
         effortMode: 'auto_fast',
       }),
       buildSnapshot: () => ({
@@ -3041,12 +3045,19 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
         isRunning: true,
         recentMessages: [],
         activeTurn: {
+          sessionId: 'msess_overlap',
           turnId: 't_1',
-          phase: 'executing',
+          messageId: 'm_1',
+          promptText: 'test',
+          phase: 'executing_tool',
           startedAt: Date.now() - 1_000,
-          activeTool: { toolName: 'shell', startedAt: Date.now() - 500 },
+          elapsedMs: 1_000,
+          accumulatedThought: '',
+          accumulatedText: '',
+          activeTool: { callId: 'call_1', toolName: 'shell', startedAt: Date.now() - 500, elapsedMs: 500 },
+          completedTools: [],
         },
-      } as ManagedLiveExecutionSnapshot;
+      } satisfies ManagedLiveExecutionSnapshot;
     };
 
     // 1. Cold attach: WS dial overlaps metadata, zero screenshot captures, full grounding preserved
@@ -3644,10 +3655,11 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       { sessionId: 'sess_bidi_cancel', inputSampleRateHz: 16000, outputSampleRateHz: 24000 },
       () => ({ sessionId: 'sess_bidi_cancel', isRunning: false, recentMessages: [] }),
     );
-    assert.ok(peerRef);
+    const activePeer = peerRef as MockWsPeer | null;
+    assert.ok(activePeer);
 
     // Send 3 tool calls: call_cancel_camel, call_cancel_snake, and call_keep
-    peerRef!.sendJson({
+    activePeer.sendJson({
       toolCall: {
         functionCalls: [
           { id: 'call_cancel_camel', name: 'dispatch_or_steer_worker', args: { instruction: 'slow-cancel-1' } },
@@ -3661,8 +3673,8 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     await new Promise((r) => setTimeout(r, 30));
 
     // Cancel via camelCase and snake_case cancellation frames
-    peerRef!.sendJson({ toolCallCancellation: { ids: ['call_cancel_camel'] } });
-    peerRef!.sendJson({ tool_call_cancellation: { ids: ['call_cancel_snake'] } });
+    activePeer.sendJson({ toolCallCancellation: { ids: ['call_cancel_camel'] } });
+    activePeer.sendJson({ tool_call_cancellation: { ids: ['call_cancel_snake'] } });
     await new Promise((r) => setTimeout(r, 20));
 
     // Now let the cancelled tools finish — their toolResponses must be suppressed!
@@ -3710,32 +3722,33 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       { sessionId: 'sess_bidi_tr', inputSampleRateHz: 16000, outputSampleRateHz: 24000 },
       () => ({ sessionId: 'sess_bidi_tr', isRunning: false, recentMessages: [] }),
     );
-    assert.ok(peerRef);
+    const activePeer = peerRef as MockWsPeer | null;
+    assert.ok(activePeer);
 
     // 1. Non-prefix revision (word corrected mid-utterance) + exact duplicate + final revision
-    peerRef!.sendJson({
+    activePeer.sendJson({
       serverContent: { inputTranscription: { text: 'show me beat coin' } },
     });
-    peerRef!.sendJson({
+    activePeer.sendJson({
       serverContent: { inputTranscription: { text: 'show me beat coin' } },
     });
-    peerRef!.sendJson({
+    activePeer.sendJson({
       serverContent: { inputTranscription: { text: 'show me bitcoin price', finished: true } },
     });
 
     // 2. Suffix-prefix overlap revision on a new turn
-    peerRef!.sendJson({
+    activePeer.sendJson({
       serverContent: { inputTranscription: { text: 'open the weather' } },
     });
-    peerRef!.sendJson({
+    activePeer.sendJson({
       serverContent: { inputTranscription: { text: 'weather app', finished: true } },
     });
 
     // 3. Disjoint incremental chunks still concatenate cleanly
-    peerRef!.sendJson({
+    activePeer.sendJson({
       serverContent: { inputTranscription: { text: 'Hello ' } },
     });
-    peerRef!.sendJson({
+    activePeer.sendJson({
       serverContent: { inputTranscription: { text: 'world', finished: true } },
     });
 
@@ -3810,7 +3823,8 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     );
 
     await new Promise((r) => setTimeout(r, 20));
-    assert.ok(resolveLateFetch, 'prepareWebRtcInteraction fetch should be in flight');
+    const triggerLateFetchResolve = resolveLateFetch as ((res: Response) => void) | null;
+    assert.ok(triggerLateFetchResolve, 'prepareWebRtcInteraction fetch should be in flight');
 
     // Simulate fallback: abort setup, advance epoch, reset WebRTC bridge, and attach WebSocket (bidi mode)
     activeEpoch = 2;
@@ -3827,7 +3841,7 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     const interactionBeforeLateResolve = transport.currentInteractionId;
 
     // Even if the underlying fetch resolves late after abort, it must reject and NEVER overwrite transport state
-    resolveLateFetch!(
+    triggerLateFetchResolve(
       new Response(JSON.stringify({ id: 'int_late_overwrite_attempt' }), {
         status: 200,
         headers: { 'content-type': 'application/json' },

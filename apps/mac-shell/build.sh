@@ -110,20 +110,146 @@ if [[ "${HI0_BUNDLE_RUNTIME:-0}" == "1" ]]; then
     fi
   fi
 
+  trim_ws() {
+    local s="$1"
+    s="${s#"${s%%[![:space:]]*}"}"
+    s="${s%"${s##*[![:space:]]}"}"
+    printf '%s' "$s"
+  }
+
+  resolve_expected_node_sha256() {
+    local version="$1"
+    local tarball="$2"
+    local node_url="$3"
+
+    local raw_override="${HI0_NODE_SHA256:-}"
+    local trimmed_override
+    trimmed_override="$(trim_ws "$raw_override")"
+    if [[ -n "$trimmed_override" ]]; then
+      local normalized_override
+      normalized_override="$(printf '%s' "$trimmed_override" | tr '[:upper:]' '[:lower:]')"
+      if [[ ${#normalized_override} -ne 64 || ! "$normalized_override" =~ ^[0-9a-f]+$ ]]; then
+        echo "Error: Invalid HI0_NODE_SHA256 value '${raw_override}': expected a 64-character hexadecimal SHA-256 digest." >&2
+        return 1
+      fi
+      printf '%s\n' "$normalized_override"
+      return 0
+    fi
+
+    case "$version" in
+      22.14.0)
+        printf '%s\n' "e9404633bc02a5162c5c573b1e2490f5fb44648345d64a958b17e325729a5e42"
+        return 0
+        ;;
+    esac
+
+    local shasums_candidates=()
+    local url_re='^(https?://.+)/[^/]+$'
+    if [[ -n "${HI0_NODE_URL:-}" && "$node_url" =~ $url_re ]]; then
+      shasums_candidates+=("${BASH_REMATCH[1]}/SHASUMS256.txt")
+    fi
+    local official_shasums="https://nodejs.org/dist/v${version}/SHASUMS256.txt"
+    if [[ ${#shasums_candidates[@]} -eq 0 || "${shasums_candidates[0]}" != "$official_shasums" ]]; then
+      shasums_candidates+=("$official_shasums")
+    fi
+
+    local last_error=""
+    local shasums_url
+    for shasums_url in "${shasums_candidates[@]}"; do
+      echo "Fetching Node.js SHA-256 checksums from ${shasums_url}..." >&2
+      local shasums_content=""
+      if ! shasums_content="$(curl -fsSL --retry 3 --connect-timeout 15 "$shasums_url")"; then
+        last_error="Failed to fetch ${shasums_url}"
+        continue
+      fi
+      local resolved_hash=""
+      resolved_hash="$(printf '%s\n' "$shasums_content" | awk -v file="$tarball" '
+        {
+          sub(/\r$/, "")
+          if (NF == 2) {
+            h = tolower($1)
+            f = $2
+            sub(/^\*/, "", f)
+            if (f == file && length(h) == 64 && h ~ /^[0-9a-f]+$/) {
+              print h
+              exit 0
+            }
+          }
+        }
+      ')"
+      if [[ -n "$resolved_hash" ]]; then
+        printf '%s\n' "$resolved_hash"
+        return 0
+      fi
+      last_error="No SHA-256 entry found for ${tarball} in ${shasums_url}"
+    done
+
+    echo "Error: Unable to determine expected SHA-256 for ${tarball}. ${last_error}. Set HI0_NODE_SHA256 to provide an explicit digest." >&2
+    return 1
+  }
+
   if [[ -z "$NODE_SRC" ]]; then
     CACHE_DIR="${HI0_BUILD_CACHE_DIR:-$HOME/.cache/hi0-build}"
-    CACHED_NODE="$CACHE_DIR/node-v${NODE_VERSION}-darwin-arm64/bin/node"
-    if ! is_standalone_node "$CACHED_NODE"; then
+    NODE_FOLDER="node-v${NODE_VERSION}-darwin-arm64"
+    TARBALL="${NODE_FOLDER}.tar.gz"
+    NODE_URL="${HI0_NODE_URL:-https://nodejs.org/dist/v${NODE_VERSION}/${TARBALL}}"
+    EXPECTED_NODE_SHA256="$(resolve_expected_node_sha256 "$NODE_VERSION" "$TARBALL" "$NODE_URL")"
+
+    NODE_CACHE_DIR="$CACHE_DIR/$NODE_FOLDER"
+    CACHED_NODE="$NODE_CACHE_DIR/bin/node"
+    DIGEST_MARKER="$NODE_CACHE_DIR/.sha256"
+
+    CACHE_VALID=0
+    if is_standalone_node "$CACHED_NODE" && [[ -f "$DIGEST_MARKER" ]]; then
+      CACHED_NODE_SHA256="$(trim_ws "$(cat "$DIGEST_MARKER" 2>/dev/null || true)" | tr '[:upper:]' '[:lower:]')"
+      if [[ "$CACHED_NODE_SHA256" == "$EXPECTED_NODE_SHA256" ]]; then
+        CACHE_VALID=1
+      fi
+    fi
+
+    if [[ "$CACHE_VALID" -ne 1 ]]; then
+      if [[ -d "$NODE_CACHE_DIR" ]]; then
+        echo "Cached Node.js at $NODE_CACHE_DIR is missing or has a mismatched SHA-256 marker; re-downloading..."
+      fi
       mkdir -p "$CACHE_DIR"
-      TARBALL="node-v${NODE_VERSION}-darwin-arm64.tar.gz"
-      TARBALL_PATH="$CACHE_DIR/$TARBALL"
-      NODE_URL="${HI0_NODE_URL:-https://nodejs.org/dist/v${NODE_VERSION}/${TARBALL}}"
+      TARBALL_TMP="$CACHE_DIR/${TARBALL}.tmp.$$"
       echo "Fetching official standalone Node.js v${NODE_VERSION} (darwin-arm64)..."
-      curl -fL --retry 3 --connect-timeout 15 -o "$TARBALL_PATH.tmp" "$NODE_URL"
-      mv "$TARBALL_PATH.tmp" "$TARBALL_PATH"
-      rm -rf "$CACHE_DIR/node-v${NODE_VERSION}-darwin-arm64"
-      tar -xzf "$TARBALL_PATH" -C "$CACHE_DIR" "node-v${NODE_VERSION}-darwin-arm64/bin/node"
-      rm -f "$TARBALL_PATH"
+      if ! curl -fL --retry 3 --connect-timeout 15 -o "$TARBALL_TMP" "$NODE_URL"; then
+        rm -f "$TARBALL_TMP"
+        exit 1
+      fi
+      ACTUAL_NODE_SHA256="$(shasum -a 256 "$TARBALL_TMP" | awk '{print tolower($1)}')"
+      if [[ "$ACTUAL_NODE_SHA256" != "$EXPECTED_NODE_SHA256" ]]; then
+        rm -f "$TARBALL_TMP"
+        echo "Error: SHA-256 verification failed for ${TARBALL} from ${NODE_URL} (expected ${EXPECTED_NODE_SHA256}, got ${ACTUAL_NODE_SHA256})." >&2
+        exit 1
+      fi
+      echo "Verified Node.js SHA-256 (${ACTUAL_NODE_SHA256})"
+
+      EXTRACT_TMP_DIR="$(mktemp -d "$CACHE_DIR/${NODE_FOLDER}.tmp.XXXXXX")"
+      if ! tar -xzf "$TARBALL_TMP" -C "$EXTRACT_TMP_DIR" "${NODE_FOLDER}/bin/node"; then
+        rm -rf "$TARBALL_TMP" "$EXTRACT_TMP_DIR"
+        exit 1
+      fi
+      rm -f "$TARBALL_TMP"
+      if [[ ! -x "$EXTRACT_TMP_DIR/${NODE_FOLDER}/bin/node" ]]; then
+        rm -rf "$EXTRACT_TMP_DIR"
+        echo "Error: Extracted Node.js archive did not contain expected binary at ${NODE_FOLDER}/bin/node." >&2
+        exit 1
+      fi
+      printf '%s\n' "$EXPECTED_NODE_SHA256" > "$EXTRACT_TMP_DIR/${NODE_FOLDER}/.sha256"
+
+      BACKUP_DIR=""
+      if [[ -e "$NODE_CACHE_DIR" ]]; then
+        BACKUP_DIR="$CACHE_DIR/${NODE_FOLDER}.old.$$"
+        rm -rf "$BACKUP_DIR"
+        mv "$NODE_CACHE_DIR" "$BACKUP_DIR"
+      fi
+      mv "$EXTRACT_TMP_DIR/${NODE_FOLDER}" "$NODE_CACHE_DIR"
+      rm -rf "$EXTRACT_TMP_DIR"
+      if [[ -n "$BACKUP_DIR" ]]; then
+        rm -rf "$BACKUP_DIR"
+      fi
     fi
     NODE_SRC="$CACHED_NODE"
   fi
