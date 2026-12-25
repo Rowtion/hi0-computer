@@ -185,10 +185,17 @@ export interface SqliteDurableWorldOptions {
 const DEFAULT_STREAM_FLUSH_WINDOW_MS = 30;
 const DEFAULT_STREAM_FLUSH_MAX_BYTES = 2048;
 
+interface PendingStreamChunk {
+  index: number;
+  isText: 0 | 1;
+  data: Uint8Array;
+}
+
 interface PendingStreamBatch {
   runId: string;
   name: string;
-  chunks: Array<string | Uint8Array>;
+  startIndex: number;
+  chunks: PendingStreamChunk[];
   bytes: number;
   timer: ReturnType<typeof setTimeout> | null;
 }
@@ -204,6 +211,21 @@ interface EventRow {
   input_blob: Uint8Array | null;
   event_data_json: string | null;
   created_at: number;
+}
+
+interface EventListRow {
+  next_slot: number;
+  seq_in_band: number;
+  run_id: string | null;
+  slot: number | null;
+  event_id: string | null;
+  event_type: string | null;
+  correlation_id: string | null;
+  spec_version: number | null;
+  step_name: string | null;
+  input_blob: Uint8Array | null;
+  event_data_json: string | null;
+  created_at: number | null;
 }
 
 interface QueueRow {
@@ -280,6 +302,12 @@ export class SqliteDurableWorld implements World {
   private readonly stmtSelectStreamMeta: StatementSync;
   private readonly stmtInsertStreamChunk: StatementSync;
   private readonly stmtUpsertStreamMeta: StatementSync;
+  private readonly stmtSelectStreamChunks: StatementSync;
+  private readonly stmtCloseStream: StatementSync;
+  private readonly stmtListEventsDescWithCursor: StatementSync;
+  private readonly stmtListEventsDesc: StatementSync;
+  private readonly stmtListEventsAscWithCursor: StatementSync;
+  private readonly stmtListEventsAsc: StatementSync;
   private closed = false;
   private txCounter = 0;
   private drainErrorStreak = 0;
@@ -338,6 +366,64 @@ export class SqliteDurableWorld implements World {
        ON CONFLICT(run_id, stream_name) DO UPDATE SET
          next_index = excluded.next_index,
          updated_at = excluded.updated_at`,
+    );
+    this.stmtSelectStreamChunks = this.db.prepare(
+      `SELECT chunk_index, data
+       FROM fx_world_stream_chunks
+       WHERE run_id = ? AND stream_name = ? AND chunk_index >= ?
+       ORDER BY chunk_index ASC
+       LIMIT ?`,
+    );
+    this.stmtCloseStream = this.db.prepare(
+      `INSERT INTO fx_world_streams (run_id, stream_name, next_index, closed, updated_at)
+       VALUES (?, ?, 0, 1, ?)
+       ON CONFLICT(run_id, stream_name) DO UPDATE SET
+         closed = 1,
+         updated_at = excluded.updated_at`,
+    );
+    this.stmtListEventsDescWithCursor = this.db.prepare(
+      `SELECT r.next_slot, r.seq_in_band,
+              e.run_id, e.slot, e.event_id, e.event_type, e.correlation_id, e.spec_version,
+              e.step_name, e.input_blob, e.event_data_json, e.created_at
+       FROM fx_world_runs r
+       LEFT JOIN fx_world_events e
+         ON e.run_id = r.run_id AND e.slot < ?
+       WHERE r.run_id = ?
+       ORDER BY e.slot DESC
+       LIMIT ?`,
+    );
+    this.stmtListEventsDesc = this.db.prepare(
+      `SELECT r.next_slot, r.seq_in_band,
+              e.run_id, e.slot, e.event_id, e.event_type, e.correlation_id, e.spec_version,
+              e.step_name, e.input_blob, e.event_data_json, e.created_at
+       FROM fx_world_runs r
+       LEFT JOIN fx_world_events e
+         ON e.run_id = r.run_id
+       WHERE r.run_id = ?
+       ORDER BY e.slot DESC
+       LIMIT ?`,
+    );
+    this.stmtListEventsAscWithCursor = this.db.prepare(
+      `SELECT r.next_slot, r.seq_in_band,
+              e.run_id, e.slot, e.event_id, e.event_type, e.correlation_id, e.spec_version,
+              e.step_name, e.input_blob, e.event_data_json, e.created_at
+       FROM fx_world_runs r
+       LEFT JOIN fx_world_events e
+         ON e.run_id = r.run_id AND e.slot > ?
+       WHERE r.run_id = ?
+       ORDER BY e.slot ASC
+       LIMIT ?`,
+    );
+    this.stmtListEventsAsc = this.db.prepare(
+      `SELECT r.next_slot, r.seq_in_band,
+              e.run_id, e.slot, e.event_id, e.event_type, e.correlation_id, e.spec_version,
+              e.step_name, e.input_blob, e.event_data_json, e.created_at
+       FROM fx_world_runs r
+       LEFT JOIN fx_world_events e
+         ON e.run_id = r.run_id
+       WHERE r.run_id = ?
+       ORDER BY e.slot ASC
+       LIMIT ?`,
     );
     this.recoverOrphanedQueueDeliveries();
 
@@ -543,7 +629,7 @@ export class SqliteDurableWorld implements World {
 
     const resolveData = params?.resolveData ?? 'all';
 
-    return this.runInSavepoint(() => {
+    const result = this.runInSavepoint(() => {
       const now = Date.now();
       const existingRun = this.db
         .prepare(
@@ -726,6 +812,16 @@ export class SqliteDurableWorld implements World {
         ...(allocated !== undefined ? { allocated } : {}),
       };
     });
+
+    if (
+      input.eventType === 'run_completed' ||
+      input.eventType === 'run_failed' ||
+      input.eventType === 'run_cancelled'
+    ) {
+      this.flushPendingStreamChunksForRun(runId);
+    }
+
+    return result;
   }
 
   private listEvents(params: WorldEventsListParams): {
@@ -739,86 +835,55 @@ export class SqliteDurableWorld implements World {
       throw new WorldHttpError('runId is required', 400);
     }
 
-    return this.runInSavepoint(() => {
-      const runRow = this.db
-        .prepare('SELECT next_slot, seq_in_band FROM fx_world_runs WHERE run_id = ?')
-        .get(runId) as { next_slot: number; seq_in_band: number } | undefined;
+    const sortOrder = params.pagination?.sortOrder === 'desc' ? 'desc' : 'asc';
+    const limit = Math.max(1, Math.min(1000, params.pagination?.limit ?? 100));
+    const rawCursor = params.pagination?.cursor;
+    const cursorSlot =
+      rawCursor !== undefined && rawCursor !== '' ? Number(rawCursor) : undefined;
+    const hasCursor = cursorSlot !== undefined && Number.isFinite(cursorSlot);
+    const resolveData = params.resolveData ?? 'all';
 
-      if (!runRow) {
-        throw new WorldHttpError(`Workflow run "${runId}" not found`, 404);
-      }
+    let rows: EventListRow[];
+    if (sortOrder === 'desc') {
+      rows = hasCursor
+        ? (this.stmtListEventsDescWithCursor.all(cursorSlot, runId, limit + 1) as unknown as EventListRow[])
+        : (this.stmtListEventsDesc.all(runId, limit + 1) as unknown as EventListRow[]);
+    } else {
+      rows = hasCursor
+        ? (this.stmtListEventsAscWithCursor.all(cursorSlot, runId, limit + 1) as unknown as EventListRow[])
+        : (this.stmtListEventsAsc.all(runId, limit + 1) as unknown as EventListRow[]);
+    }
 
-      const sortOrder = params.pagination?.sortOrder === 'desc' ? 'desc' : 'asc';
-      const limit = Math.max(1, Math.min(1000, params.pagination?.limit ?? 100));
-      const rawCursor = params.pagination?.cursor;
-      const cursorSlot =
-        rawCursor !== undefined && rawCursor !== '' ? Number(rawCursor) : undefined;
-      const resolveData = params.resolveData ?? 'all';
+    if (rows.length === 0) {
+      throw new WorldHttpError(`Workflow run "${runId}" not found`, 404);
+    }
 
-      let rows: EventRow[];
-      if (sortOrder === 'desc') {
-        if (cursorSlot !== undefined && Number.isFinite(cursorSlot)) {
-          rows = this.db
-            .prepare(
-              `SELECT run_id, slot, event_id, event_type, correlation_id, spec_version,
-                      step_name, input_blob, event_data_json, created_at
-               FROM fx_world_events
-               WHERE run_id = ? AND slot < ?
-               ORDER BY slot DESC
-               LIMIT ?`,
-            )
-            .all(runId, cursorSlot, limit + 1) as unknown as EventRow[];
-        } else {
-          rows = this.db
-            .prepare(
-              `SELECT run_id, slot, event_id, event_type, correlation_id, spec_version,
-                      step_name, input_blob, event_data_json, created_at
-               FROM fx_world_events
-               WHERE run_id = ?
-               ORDER BY slot DESC
-               LIMIT ?`,
-            )
-            .all(runId, limit + 1) as unknown as EventRow[];
-        }
-      } else if (cursorSlot !== undefined && Number.isFinite(cursorSlot)) {
-        rows = this.db
-          .prepare(
-            `SELECT run_id, slot, event_id, event_type, correlation_id, spec_version,
-                    step_name, input_blob, event_data_json, created_at
-             FROM fx_world_events
-             WHERE run_id = ? AND slot > ?
-             ORDER BY slot ASC
-             LIMIT ?`,
-          )
-          .all(runId, cursorSlot, limit + 1) as unknown as EventRow[];
-      } else {
-        rows = this.db
-          .prepare(
-            `SELECT run_id, slot, event_id, event_type, correlation_id, spec_version,
-                    step_name, input_blob, event_data_json, created_at
-             FROM fx_world_events
-             WHERE run_id = ?
-             ORDER BY slot ASC
-             LIMIT ?`,
-          )
-          .all(runId, limit + 1) as unknown as EventRow[];
-      }
+    const firstRow = rows[0]!;
+    const snapshot = {
+      seq: Math.max(0, firstRow.next_slot - 1),
+      seqInBand: firstRow.seq_in_band,
+    };
 
-      const hasMore = rows.length > limit;
-      const pageRows = hasMore ? rows.slice(0, limit) : rows;
-      const nextCursor =
-        hasMore && pageRows.length > 0 ? String(pageRows[pageRows.length - 1]!.slot) : null;
-
+    if (firstRow.slot === null) {
       return {
-        data: pageRows.map((row) => this.hydrateEventRow(row, resolveData)),
-        cursor: nextCursor,
-        hasMore,
-        snapshot: {
-          seq: Math.max(0, runRow.next_slot - 1),
-          seqInBand: runRow.seq_in_band,
-        },
+        data: [],
+        cursor: null,
+        hasMore: false,
+        snapshot,
       };
-    });
+    }
+
+    const hasMore = rows.length > limit;
+    const pageRows = (hasMore ? rows.slice(0, limit) : rows) as unknown as EventRow[];
+    const nextCursor =
+      hasMore && pageRows.length > 0 ? String(pageRows[pageRows.length - 1]!.slot) : null;
+
+    return {
+      data: pageRows.map((row) => this.hydrateEventRow(row, resolveData)),
+      cursor: nextCursor,
+      hasMore,
+      snapshot,
+    };
   }
 
   private streamChannel(runId: string, name: string): string {
@@ -853,9 +918,7 @@ export class SqliteDurableWorld implements World {
 
       let nextIndex = meta?.next_index ?? 0;
       for (const chunk of batch.chunks) {
-        const isText = typeof chunk === 'string' ? 1 : 0;
-        const bytes = typeof chunk === 'string' ? encoder.encode(chunk) : chunk;
-        this.stmtInsertStreamChunk.run(runId, name, nextIndex, isText, bytes, now);
+        this.stmtInsertStreamChunk.run(runId, name, nextIndex, chunk.isText, chunk.data, now);
         nextIndex += 1;
       }
 
@@ -863,6 +926,14 @@ export class SqliteDurableWorld implements World {
     });
 
     this.streamBus.emit(this.streamChannel(runId, name));
+  }
+
+  private flushPendingStreamChunksForRun(runId: string): void {
+    for (const batch of [...this.pendingStreamBatches.values()]) {
+      if (batch.runId === runId) {
+        this.flushStreamChunksSync(batch.runId, batch.name);
+      }
+    }
   }
 
   private flushAllPendingStreamChunks(): void {
@@ -888,21 +959,33 @@ export class SqliteDurableWorld implements World {
 
     let batch = this.pendingStreamBatches.get(key);
     if (!batch) {
-      batch = { runId, name, chunks: [], bytes: 0, timer: null };
+      const meta = this.stmtSelectStreamMeta.get(runId, name) as
+        | { next_index: number; closed: number }
+        | undefined;
+      if (meta?.closed === 1) {
+        this.closedStreams.add(key);
+        throw new WorldHttpError(`Stream "${name}" on run "${runId}" is already closed`, 409);
+      }
+      batch = {
+        runId,
+        name,
+        startIndex: meta?.next_index ?? 0,
+        chunks: [],
+        bytes: 0,
+        timer: null,
+      };
       this.pendingStreamBatches.set(key, batch);
     }
 
     for (const chunk of chunks) {
-      batch.chunks.push(chunk);
-      batch.bytes +=
-        typeof chunk === 'string' ? Buffer.byteLength(chunk, 'utf8') : chunk.byteLength;
+      const isText: 0 | 1 = typeof chunk === 'string' ? 1 : 0;
+      const data = typeof chunk === 'string' ? encoder.encode(chunk) : new Uint8Array(chunk);
+      const index = batch.startIndex + batch.chunks.length;
+      batch.chunks.push({ index, isText, data });
+      batch.bytes += data.byteLength;
     }
 
-    if (
-      this.streamFlushWindowMs <= 0 ||
-      batch.bytes >= this.streamFlushMaxBytes ||
-      this.streamBus.listenerCount(this.streamChannel(runId, name)) > 0
-    ) {
+    if (this.streamFlushWindowMs <= 0 || batch.bytes >= this.streamFlushMaxBytes) {
       this.flushStreamChunksSync(runId, name);
       return;
     }
@@ -918,20 +1001,14 @@ export class SqliteDurableWorld implements World {
       }, this.streamFlushWindowMs);
       batch.timer.unref?.();
     }
+
+    this.streamBus.emit(this.streamChannel(runId, name));
   }
 
   private async closeStream(runId: string, name: string): Promise<void> {
     this.flushStreamChunksSync(runId, name);
     const now = Date.now();
-    this.db
-      .prepare(
-        `INSERT INTO fx_world_streams (run_id, stream_name, next_index, closed, updated_at)
-         VALUES (?, ?, 0, 1, ?)
-         ON CONFLICT(run_id, stream_name) DO UPDATE SET
-           closed = 1,
-           updated_at = excluded.updated_at`,
-      )
-      .run(runId, name, now);
+    this.stmtCloseStream.run(runId, name, now);
     this.closedStreams.add(this.streamBatchKey(runId, name));
     this.streamBus.emit(this.streamChannel(runId, name));
   }
@@ -979,15 +1056,12 @@ export class SqliteDurableWorld implements World {
       return { data: [], cursor: null, hasMore: false, done: false };
     }
 
-    const rows = this.db
-      .prepare(
-        `SELECT chunk_index, data
-         FROM fx_world_stream_chunks
-         WHERE run_id = ? AND stream_name = ? AND chunk_index >= ?
-         ORDER BY chunk_index ASC
-         LIMIT ?`,
-      )
-      .all(runId, name, startIndex, limit + 1) as unknown as Array<{
+    const rows = this.stmtSelectStreamChunks.all(
+      runId,
+      name,
+      startIndex,
+      limit + 1,
+    ) as unknown as Array<{
       chunk_index: number;
       data: Uint8Array;
     }>;
@@ -1012,6 +1086,7 @@ export class SqliteDurableWorld implements World {
 
   private getStream(runId: string, name: string, startIndex = 0): ReadableStream<Uint8Array> {
     const channel = this.streamChannel(runId, name);
+    const key = this.streamBatchKey(runId, name);
     let cursor: number | null = startIndex >= 0 ? startIndex : null;
     let cancelled = false;
     let wakeWaiter: (() => void) | null = null;
@@ -1038,34 +1113,50 @@ export class SqliteDurableWorld implements World {
       },
       pull: async (controller) => {
         while (!cancelled && !this.closed) {
-          this.flushStreamChunksSync(runId, name);
           const meta = this.stmtSelectStreamMeta.get(runId, name) as
             | { next_index: number; closed: number }
             | undefined;
+          const durableNextIndex = meta?.next_index ?? 0;
+          const batch = this.pendingStreamBatches.get(key);
+          const pendingEnd =
+            batch && batch.chunks.length > 0
+              ? batch.startIndex + batch.chunks.length
+              : durableNextIndex;
 
           if (cursor === null) {
-            const total = meta?.next_index ?? 0;
+            const total = Math.max(durableNextIndex, pendingEnd);
             cursor = Math.max(0, total + startIndex);
           }
 
-          const rows = this.db
-            .prepare(
-              `SELECT chunk_index, data
-               FROM fx_world_stream_chunks
-               WHERE run_id = ? AND stream_name = ? AND chunk_index >= ?
-               ORDER BY chunk_index ASC
-               LIMIT 64`,
-            )
-            .all(runId, name, cursor) as unknown as Array<{
-            chunk_index: number;
-            data: Uint8Array;
-          }>;
+          if (cursor < durableNextIndex) {
+            const rows = this.stmtSelectStreamChunks.all(
+              runId,
+              name,
+              cursor,
+              64,
+            ) as unknown as Array<{
+              chunk_index: number;
+              data: Uint8Array;
+            }>;
 
-          if (rows.length > 0) {
-            for (const row of rows) {
+            if (rows.length > 0) {
+              for (const row of rows) {
+                if (cancelled) return;
+                controller.enqueue(new Uint8Array(row.data));
+                cursor = row.chunk_index + 1;
+              }
+              return;
+            }
+          }
+
+          if (batch && batch.chunks.length > 0 && cursor < batch.startIndex + batch.chunks.length) {
+            const offset = Math.max(0, cursor - batch.startIndex);
+            const end = Math.min(batch.chunks.length, offset + 64);
+            for (let i = offset; i < end; i += 1) {
               if (cancelled) return;
-              controller.enqueue(new Uint8Array(row.data));
-              cursor = row.chunk_index + 1;
+              const entry = batch.chunks[i]!;
+              controller.enqueue(new Uint8Array(entry.data));
+              cursor = entry.index + 1;
             }
             return;
           }
