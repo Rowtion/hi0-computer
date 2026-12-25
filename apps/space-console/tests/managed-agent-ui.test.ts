@@ -962,6 +962,7 @@ test('Pure Stage First UI, ModelPickerCombobox, CC Switch Provider Cards, and St
   }
   assert.match(obLoginHtml, /data-action="verify-gemini-key"/);
   assert.match(obLoginHtml, /data-action="open-gemini-guide"/);
+  assert.match(obLoginHtml, /data-action="open-byo-flow"/);
   assert.match(obLoginHtml, /data-action="open-external-mcp-flow"/);
   assert.match(obLoginHtml, /data-action="close-onboarding"/);
   assert.doesNotMatch(
