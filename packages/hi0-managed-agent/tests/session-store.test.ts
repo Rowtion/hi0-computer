@@ -1008,3 +1008,130 @@ test('ManagedSessionStore survives transient vault failure during startup legacy
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('ManagedSessionStore.listRecentMessages matches listMessages().slice(-6) with secret redaction and uses idx_managed_messages_session_seq without temp B-tree', () => {
+  const store = new ManagedSessionStore();
+  try {
+    const rawAnthropicKey = 'sk-ant-recent-tail-fixture-secret-9876543210';
+    const rawOAuthAccess = 'oauth_access_recent_tail_fixture_xyz123456';
+    store.updateProviderConfig({
+      activeProvider: 'anthropic',
+      model: 'claude-sonnet-5-5',
+      apiKey: rawAnthropicKey,
+    });
+    store.setOAuthCredentials('codex', {
+      accessToken: rawOAuthAccess,
+      refreshToken: 'oauth_refresh_recent_tail_fixture_abc987654',
+      accountLabel: 'tail@example.invalid',
+      expiresAt: Date.now() + 3600_000,
+      setActive: false,
+    });
+
+    const session = store.createSession({ title: 'Tail Query Parity Session' });
+    const otherSession = store.createSession({ title: 'Isolated Other Session' });
+    store.appendMessage({
+      sessionId: otherSession.id,
+      role: 'user',
+      text: 'message in another session must not bleed into tail query',
+    });
+
+    // 0 messages
+    assert.deepEqual(store.listRecentMessages(session.id, 6), store.listMessages(session.id).slice(-6));
+    assert.deepEqual(store.listRecentMessages(session.id, 6), []);
+
+    // Non-positive and non-finite limits return [] without scanning
+    assert.deepEqual(store.listRecentMessages(session.id, 0), []);
+    assert.deepEqual(store.listRecentMessages(session.id, -5), []);
+    assert.deepEqual(store.listRecentMessages(session.id, Number.NaN), []);
+
+    const appendIndexedMessage = (idx: number) => {
+      const isAssistant = idx % 2 === 1;
+      store.appendMessage({
+        sessionId: session.id,
+        role: isAssistant ? 'assistant' : 'user',
+        text: `Turn ${idx} payload key=${rawAnthropicKey} token=${rawOAuthAccess}`,
+        ...(isAssistant ? { thought: `Thinking about ${rawAnthropicKey} step ${idx}` } : {}),
+        mode: isAssistant ? undefined : 'prompt',
+        ...(isAssistant
+          ? {
+              toolTraces: [
+                {
+                  callId: `tc_${idx}`,
+                  toolName: 'shell',
+                  status: 'completed',
+                  startedAt: 1000 + idx,
+                  endedAt: 1010 + idx,
+                  inputPreview: `echo ${rawAnthropicKey}`,
+                  outputPreview: `Bearer ${rawOAuthAccess}`,
+                },
+              ],
+            }
+          : {}),
+      });
+    };
+
+    // 3 messages (< limit)
+    for (let i = 0; i < 3; i += 1) {
+      appendIndexedMessage(i);
+    }
+    const recent3 = store.listRecentMessages(session.id, 6);
+    assert.equal(recent3.length, 3);
+    assert.deepEqual(recent3, store.listMessages(session.id).slice(-6));
+
+    // 6 messages (== limit)
+    for (let i = 3; i < 6; i += 1) {
+      appendIndexedMessage(i);
+    }
+    const recent6 = store.listRecentMessages(session.id, 6);
+    assert.equal(recent6.length, 6);
+    assert.deepEqual(recent6, store.listMessages(session.id).slice(-6));
+
+    // 500 messages (> limit)
+    for (let i = 6; i < 500; i += 1) {
+      appendIndexedMessage(i);
+    }
+    const recent500 = store.listRecentMessages(session.id, 6);
+    const fullTail500 = store.listMessages(session.id).slice(-6);
+    assert.equal(recent500.length, 6);
+    assert.deepEqual(recent500, fullTail500);
+
+    // Verify chronological ascending order and secret redaction parity
+    for (let i = 0; i < recent500.length; i += 1) {
+      const expectedIdx = 494 + i;
+      assert.ok(
+        recent500[i]!.text.startsWith(`Turn ${expectedIdx} `),
+        `Expected ascending turn ${expectedIdx}, got ${recent500[i]!.text}`,
+      );
+      const serialized = JSON.stringify(recent500[i]);
+      assert.equal(serialized.includes(rawAnthropicKey), false);
+      assert.equal(serialized.includes(rawOAuthAccess), false);
+      assert.ok(serialized.includes('[REDACTED]'));
+    }
+
+    // Verify EXPLAIN QUERY PLAN uses idx_managed_messages_session_seq with no temporary B-tree sort
+    const planRows = store.db
+      .prepare(
+        `EXPLAIN QUERY PLAN
+         SELECT seq, id, session_id, role, text, thought, mode, is_sidecar, query_id, tool_traces_json, stop_reason, created_at
+         FROM managed_messages
+         WHERE session_id = ?
+         ORDER BY seq DESC
+         LIMIT ?`,
+      )
+      .all(session.id, 6) as Array<{ detail?: string }>;
+    const planText = planRows.map((row) => String(row.detail ?? '')).join('\n');
+    assert.match(
+      planText,
+      /USING INDEX idx_managed_messages_session_seq/i,
+      `Expected idx_managed_messages_session_seq in query plan, got: ${planText}`,
+    );
+    assert.doesNotMatch(
+      planText,
+      /USE TEMP B-TREE/i,
+      `Expected no temporary B-tree sort in query plan, got: ${planText}`,
+    );
+  } finally {
+    store.close();
+  }
+});
+

@@ -275,6 +275,7 @@ export class ManagedSessionStore {
   private readonly deltaCoalesceMaxBytes: number;
   private readonly stmtGetSession: StatementSync;
   private readonly stmtInsertEvent: StatementSync;
+  private readonly stmtListRecentMessages: StatementSync;
   private rawSecretsCache: string[] | null = null;
   private txCounter = 0;
   private fts5Enabled = false;
@@ -320,6 +321,13 @@ export class ManagedSessionStore {
     this.stmtInsertEvent = this.db.prepare(
       `INSERT INTO managed_events (session_id, type, payload_json, timestamp)
        VALUES (?, ?, ?, ?)`,
+    );
+    this.stmtListRecentMessages = this.db.prepare(
+      `SELECT seq, id, session_id, role, text, thought, mode, is_sidecar, query_id, tool_traces_json, stop_reason, created_at
+       FROM managed_messages
+       WHERE session_id = ?
+       ORDER BY seq DESC
+       LIMIT ?`,
     );
     this.backfillMessageSearchIndex();
     this.seedDefaultAgentBlueprint();
@@ -2251,6 +2259,18 @@ export class ManagedSessionStore {
       )
       .all(sessionId) as unknown as MessageRow[];
 
+    return rows.map((row) => this.hydrateMessageRow(row));
+  }
+
+  listRecentMessages(sessionId: string, limit: number): ManagedMessage[] {
+    if (!Number.isFinite(limit) || limit <= 0) {
+      return [];
+    }
+    const rows = this.stmtListRecentMessages.all(
+      sessionId,
+      Math.floor(limit),
+    ) as unknown as MessageRow[];
+    rows.reverse();
     return rows.map((row) => this.hydrateMessageRow(row));
   }
 
