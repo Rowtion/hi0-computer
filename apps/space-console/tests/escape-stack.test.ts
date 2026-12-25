@@ -12,10 +12,14 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const consoleRoot = resolve(__dirname, '..');
 
 class FakeEventTarget implements EventTarget {
-  private listeners = new Map<string, Set<EventListenerOrEventListenerObject>>();
+  private listeners = new Map<
+    string,
+    Array<{ listener: EventListenerOrEventListenerObject; capture: boolean }>
+  >();
   public addCalls = 0;
   public removeCalls = 0;
   public lastCaptureFlag: boolean | undefined;
+  public lastRemoveCaptureFlag: boolean | undefined;
 
   addEventListener(
     type: string,
@@ -23,29 +27,46 @@ class FakeEventTarget implements EventTarget {
     options?: boolean | AddEventListenerOptions,
   ): void {
     if (!listener) return;
+    const capture = Boolean(typeof options === 'boolean' ? options : options?.capture);
     this.addCalls += 1;
-    this.lastCaptureFlag = typeof options === 'boolean' ? options : options?.capture;
-    let set = this.listeners.get(type);
-    if (!set) {
-      set = new Set();
-      this.listeners.set(type, set);
+    this.lastCaptureFlag = capture;
+    let list = this.listeners.get(type);
+    if (!list) {
+      list = [];
+      this.listeners.set(type, list);
     }
-    set.add(listener);
+    if (!list.some((item) => item.listener === listener && item.capture === capture)) {
+      list.push({ listener, capture });
+    }
   }
 
   removeEventListener(
     type: string,
     listener: EventListenerOrEventListenerObject | null,
+    options?: boolean | EventListenerOptions,
   ): void {
     if (!listener) return;
+    const capture = Boolean(typeof options === 'boolean' ? options : options?.capture);
     this.removeCalls += 1;
-    this.listeners.get(type)?.delete(listener);
+    this.lastRemoveCaptureFlag = capture;
+    const list = this.listeners.get(type);
+    if (!list) return;
+    const idx = list.findIndex((item) => item.listener === listener && item.capture === capture);
+    if (idx >= 0) {
+      list.splice(idx, 1);
+    }
   }
 
   dispatchEvent(event: Event): boolean {
-    const set = this.listeners.get(event.type);
-    if (set) {
-      for (const listener of Array.from(set)) {
+    const list = this.listeners.get(event.type);
+    if (list) {
+      // Capture-phase listeners run before bubble-phase listeners
+      const ordered = [
+        ...list.filter((item) => item.capture),
+        ...list.filter((item) => !item.capture),
+      ];
+      for (const { listener } of ordered) {
+        if ((event as { __immediateStopped?: boolean }).__immediateStopped) break;
         if (typeof listener === 'function') {
           listener(event);
         } else {
@@ -57,7 +78,7 @@ class FakeEventTarget implements EventTarget {
   }
 
   listenerCount(type: string): number {
-    return this.listeners.get(type)?.size ?? 0;
+    return this.listeners.get(type)?.length ?? 0;
   }
 }
 
@@ -65,8 +86,9 @@ function dispatchKey(
   target: FakeEventTarget,
   key: string,
   opts: { defaultPrevented?: boolean; isComposing?: boolean } = {},
-): { defaultPrevented: boolean } {
+): { defaultPrevented: boolean; immediatePropagationStopped: boolean } {
   let prevented = Boolean(opts.defaultPrevented);
+  let immediateStopped = false;
   const event = {
     type: 'keydown',
     key,
@@ -74,12 +96,21 @@ function dispatchKey(
     get defaultPrevented() {
       return prevented;
     },
+    get __immediateStopped() {
+      return immediateStopped;
+    },
     preventDefault() {
       prevented = true;
     },
+    stopImmediatePropagation() {
+      immediateStopped = true;
+    },
   } as unknown as Event;
   target.dispatchEvent(event);
-  return { defaultPrevented: prevented };
+  return {
+    defaultPrevented: prevented,
+    immediatePropagationStopped: immediateStopped,
+  };
 }
 
 test('ESCAPE_LAYER_PRIORITY matches visual z-index stacking order and tokens.css bands', () => {
@@ -91,6 +122,7 @@ test('ESCAPE_LAYER_PRIORITY matches visual z-index stacking order and tokens.css
   };
 
   assert.equal(ESCAPE_LAYER_PRIORITY.SYSTEM_CONTEXT_MENU, 5400);
+  assert.equal(ESCAPE_LAYER_PRIORITY.ONBOARDING, readTokenNum('--z-dialog'));
   assert.equal(ESCAPE_LAYER_PRIORITY.LAUNCHER, readTokenNum('--z-overlay-launcher'));
   assert.equal(ESCAPE_LAYER_PRIORITY.SETTINGS_CONFIRM, 4460);
   assert.equal(ESCAPE_LAYER_PRIORITY.SETTINGS_MODAL, readTokenNum('--z-overlay-settings'));
@@ -98,15 +130,23 @@ test('ESCAPE_LAYER_PRIORITY matches visual z-index stacking order and tokens.css
   assert.equal(ESCAPE_LAYER_PRIORITY.QUICK_LOOK, readTokenNum('--z-overlay-quicklook'));
   assert.equal(ESCAPE_LAYER_PRIORITY.ACTIVITY, readTokenNum('--z-overlay-activity'));
 
-  assert.ok(ESCAPE_LAYER_PRIORITY.SYSTEM_CONTEXT_MENU > ESCAPE_LAYER_PRIORITY.LAUNCHER);
+  assert.ok(ESCAPE_LAYER_PRIORITY.SYSTEM_CONTEXT_MENU > ESCAPE_LAYER_PRIORITY.ONBOARDING);
+  assert.ok(ESCAPE_LAYER_PRIORITY.ONBOARDING > ESCAPE_LAYER_PRIORITY.LAUNCHER);
   assert.ok(ESCAPE_LAYER_PRIORITY.LAUNCHER > ESCAPE_LAYER_PRIORITY.SETTINGS_CONFIRM);
   assert.ok(ESCAPE_LAYER_PRIORITY.SETTINGS_CONFIRM > ESCAPE_LAYER_PRIORITY.SETTINGS_MODAL);
   assert.ok(ESCAPE_LAYER_PRIORITY.SETTINGS_MODAL > ESCAPE_LAYER_PRIORITY.AGENT_ACTIVITY_DRAWER);
   assert.ok(ESCAPE_LAYER_PRIORITY.AGENT_ACTIVITY_DRAWER > ESCAPE_LAYER_PRIORITY.QUICK_LOOK);
   assert.ok(ESCAPE_LAYER_PRIORITY.QUICK_LOOK > ESCAPE_LAYER_PRIORITY.ACTIVITY);
+  assert.ok(ESCAPE_LAYER_PRIORITY.ACTIVITY > ESCAPE_LAYER_PRIORITY.VOICE_BOOTSTRAP);
+  assert.ok(ESCAPE_LAYER_PRIORITY.VOICE_BOOTSTRAP > ESCAPE_LAYER_PRIORITY.SPIRIT_ORB_DOCK);
+  assert.ok(ESCAPE_LAYER_PRIORITY.SPIRIT_ORB_DOCK > ESCAPE_LAYER_PRIORITY.BROWSER_CONTEXT_MENU);
+  assert.ok(ESCAPE_LAYER_PRIORITY.BROWSER_CONTEXT_MENU > ESCAPE_LAYER_PRIORITY.DELIVERABLE_MENU);
+  assert.ok(ESCAPE_LAYER_PRIORITY.DELIVERABLE_MENU > ESCAPE_LAYER_PRIORITY.DELIVERABLE_FOCUS);
+  assert.ok(ESCAPE_LAYER_PRIORITY.DELIVERABLE_FOCUS > ESCAPE_LAYER_PRIORITY.WIDGET_SLOT_PICKER);
+  assert.ok(ESCAPE_LAYER_PRIORITY.WIDGET_SLOT_PICKER > ESCAPE_LAYER_PRIORITY.BROWSER_WINDOW);
 });
 
-test('createEscapeStack attaches one bubble-phase listener lazily and detaches when empty', () => {
+test('createEscapeStack attaches one capture-phase listener lazily and detaches with capture=true when empty', () => {
   const target = new FakeEventTarget();
   const stack = createEscapeStack(target);
 
@@ -117,7 +157,7 @@ test('createEscapeStack attaches one bubble-phase listener lazily and detaches w
   const unsubB = stack.register(ESCAPE_LAYER_PRIORITY.LAUNCHER, () => {});
   assert.equal(target.listenerCount('keydown'), 1);
   assert.equal(target.addCalls, 1);
-  assert.equal(Boolean(target.lastCaptureFlag), false, 'listener must attach in bubble phase');
+  assert.equal(target.lastCaptureFlag, true, 'listener must attach in capture phase');
   assert.equal(stack.size(), 2);
 
   unsubA();
@@ -131,7 +171,56 @@ test('createEscapeStack attaches one bubble-phase listener lazily and detaches w
   unsubB();
   assert.equal(target.listenerCount('keydown'), 0);
   assert.equal(target.removeCalls, 1);
+  assert.equal(target.lastRemoveCaptureFlag, true, 'listener must detach with capture=true');
   assert.equal(stack.size(), 0);
+});
+
+test('Capture-phase dispatch stops immediate propagation ahead of bubble-phase listeners', () => {
+  const target = new FakeEventTarget();
+  const stack = createEscapeStack(target);
+  const fired: string[] = [];
+
+  // Simulate an already-mounted bubble-phase listener (e.g. Radix or third-party listener)
+  target.addEventListener('keydown', () => {
+    fired.push('bubble-listener');
+  });
+
+  const unsubMenu = stack.register(ESCAPE_LAYER_PRIORITY.SYSTEM_CONTEXT_MENU, () => {
+    fired.push('context-menu');
+    unsubMenu();
+  });
+
+  const res = dispatchKey(target, 'Escape');
+  assert.equal(res.defaultPrevented, true);
+  assert.equal(res.immediatePropagationStopped, true);
+  assert.deepEqual(fired, ['context-menu']);
+});
+
+test('Top layer returning false yields to inner controls without consuming Escape or falling through to lower layers', () => {
+  const target = new FakeEventTarget();
+  const stack = createEscapeStack(target);
+  const fired: string[] = [];
+
+  // Simulate an inner control / popover handler listening in bubble phase
+  target.addEventListener('keydown', () => {
+    fired.push('inner-control');
+  });
+
+  const unsubBrowser = stack.register(ESCAPE_LAYER_PRIORITY.BROWSER_WINDOW, () => {
+    fired.push('browser-window');
+  });
+  const unsubCard = stack.register(ESCAPE_LAYER_PRIORITY.DELIVERABLE_FOCUS, (ev) => {
+    fired.push(`card-yield:${ev.key}`);
+    return false;
+  });
+
+  const res = dispatchKey(target, 'Escape');
+  assert.equal(res.defaultPrevented, false);
+  assert.equal(res.immediatePropagationStopped, false);
+  assert.deepEqual(fired, ['card-yield:Escape', 'inner-control']);
+
+  unsubCard();
+  unsubBrowser();
 });
 
 test('Launcher over Activity dismisses only Launcher on first Escape and Activity on second', () => {
@@ -358,4 +447,114 @@ test('Desktop overlay components route Escape exclusively through useEscapeLayer
   assert.match(quickLookSrc, /ev\.key === 'ArrowLeft'/);
   assert.match(nativeMgrSrc, /ev\.key\.toLowerCase\(\) === 'f'/);
   assert.match(ctxMenuSrc, /<DropdownMenu\.Root/);
+});
+
+test('Migrated desktop surfaces unwind strictly from SystemContextMenu down to BrowserWindow', () => {
+  const target = new FakeEventTarget();
+  const stack = createEscapeStack(target);
+  const dismissed: string[] = [];
+
+  const entries: Array<[string, number]> = [
+    ['browser-window', ESCAPE_LAYER_PRIORITY.BROWSER_WINDOW],
+    ['widget-slot-picker', ESCAPE_LAYER_PRIORITY.WIDGET_SLOT_PICKER],
+    ['deliverable-focus', ESCAPE_LAYER_PRIORITY.DELIVERABLE_FOCUS],
+    ['deliverable-menu', ESCAPE_LAYER_PRIORITY.DELIVERABLE_MENU],
+    ['browser-context-menu', ESCAPE_LAYER_PRIORITY.BROWSER_CONTEXT_MENU],
+    ['spirit-orb-dock', ESCAPE_LAYER_PRIORITY.SPIRIT_ORB_DOCK],
+    ['voice-bootstrap', ESCAPE_LAYER_PRIORITY.VOICE_BOOTSTRAP],
+    ['activity', ESCAPE_LAYER_PRIORITY.ACTIVITY],
+    ['quick-look', ESCAPE_LAYER_PRIORITY.QUICK_LOOK],
+    ['drawer', ESCAPE_LAYER_PRIORITY.AGENT_ACTIVITY_DRAWER],
+    ['settings', ESCAPE_LAYER_PRIORITY.SETTINGS_MODAL],
+    ['settings-confirm', ESCAPE_LAYER_PRIORITY.SETTINGS_CONFIRM],
+    ['launcher', ESCAPE_LAYER_PRIORITY.LAUNCHER],
+    ['onboarding', ESCAPE_LAYER_PRIORITY.ONBOARDING],
+    ['system-context-menu', ESCAPE_LAYER_PRIORITY.SYSTEM_CONTEXT_MENU],
+  ];
+
+  // Register in reverse order to prove unwind order is purely priority-driven
+  for (const [label, priority] of entries) {
+    const unsub = stack.register(priority, () => {
+      dismissed.push(label);
+      unsub();
+    });
+  }
+
+  for (let i = 0; i < entries.length; i += 1) {
+    const res = dispatchKey(target, 'Escape');
+    assert.equal(res.defaultPrevented, true);
+    assert.equal(res.immediatePropagationStopped, true);
+  }
+
+  assert.deepEqual(dismissed, [
+    'system-context-menu',
+    'onboarding',
+    'launcher',
+    'settings-confirm',
+    'settings',
+    'drawer',
+    'quick-look',
+    'activity',
+    'voice-bootstrap',
+    'spirit-orb-dock',
+    'browser-context-menu',
+    'deliverable-menu',
+    'deliverable-focus',
+    'widget-slot-picker',
+    'browser-window',
+  ]);
+});
+
+test('All five newly migrated components use useEscapeLayer with zero raw window Escape listeners', () => {
+  const browserSrc = readFileSync(resolve(consoleRoot, 'src/components/Hi0BrowserWindow.tsx'), 'utf8');
+  const cardSrc = readFileSync(resolve(consoleRoot, 'src/components/SpatialDeliverableCard.tsx'), 'utf8');
+  const dockSrc = readFileSync(resolve(consoleRoot, 'src/managed-agent/SpiritOrbDock.tsx'), 'utf8');
+  const widgetSrc = readFileSync(resolve(consoleRoot, 'src/managed-agent/DesktopWidgetLayer.tsx'), 'utf8');
+  const onboardingSrc = readFileSync(resolve(consoleRoot, 'src/onboarding/Hi0Onboarding.tsx'), 'utf8');
+
+  // Every migrated surface registers via useEscapeLayer with its priority band
+  assert.match(browserSrc, /useEscapeLayer\(\s*Boolean\(contextMenu\),\s*ESCAPE_LAYER_PRIORITY\.BROWSER_CONTEXT_MENU/);
+  assert.match(browserSrc, /useEscapeLayer\([\s\S]*?ESCAPE_LAYER_PRIORITY\.BROWSER_WINDOW/);
+  assert.match(cardSrc, /useEscapeLayer\(\s*!isTile && menuOpen,\s*ESCAPE_LAYER_PRIORITY\.DELIVERABLE_MENU/);
+  assert.match(cardSrc, /useEscapeLayer\(\s*!isTile && !menuOpen,\s*ESCAPE_LAYER_PRIORITY\.DELIVERABLE_FOCUS/);
+  assert.match(dockSrc, /useEscapeLayer\(\s*isBootstrapActive,\s*ESCAPE_LAYER_PRIORITY\.VOICE_BOOTSTRAP/);
+  assert.match(dockSrc, /useEscapeLayer\([\s\S]*?ESCAPE_LAYER_PRIORITY\.SPIRIT_ORB_DOCK/);
+  assert.match(widgetSrc, /useEscapeLayer\(\s*Boolean\(slotPickerWidgetId\),\s*ESCAPE_LAYER_PRIORITY\.WIDGET_SLOT_PICKER/);
+  assert.match(onboardingSrc, /useEscapeLayer\(\s*open,\s*ESCAPE_LAYER_PRIORITY\.ONBOARDING/);
+  assert.match(onboardingSrc, /hasHigherEscapeLayer\(ESCAPE_LAYER_PRIORITY\.ONBOARDING\)/);
+
+  // None of the five components register a raw window keydown listener handling Escape
+  const rawWindowEscapeRe = /const\s+on\w*Key\w*\s*=\s*\([^)]*\)\s*=>\s*\{[\s\S]*?['"]Escape['"][\s\S]*?window\.addEventListener\(\s*['"]keydown['"]/m;
+  for (const [name, src] of [
+    ['Hi0BrowserWindow.tsx', browserSrc],
+    ['SpatialDeliverableCard.tsx', cardSrc],
+    ['SpiritOrbDock.tsx', dockSrc],
+    ['DesktopWidgetLayer.tsx', widgetSrc],
+    ['Hi0Onboarding.tsx', onboardingSrc],
+  ] as const) {
+    assert.doesNotMatch(
+      src,
+      rawWindowEscapeRe,
+      `${name} must not register a raw window keydown listener for Escape`,
+    );
+  }
+
+  // SpatialDeliverableCard, SpiritOrbDock, and DesktopWidgetLayer have zero raw Escape checks
+  for (const [name, src] of [
+    ['SpatialDeliverableCard.tsx', cardSrc],
+    ['SpiritOrbDock.tsx', dockSrc],
+    ['DesktopWidgetLayer.tsx', widgetSrc],
+  ] as const) {
+    assert.doesNotMatch(
+      src,
+      /ev\.key\s*[!=]==\s*['"]Escape['"]/,
+      `${name} must not retain an independent Escape keydown check`,
+    );
+  }
+
+  // Non-Escape keyboard shortcuts remain intact in Hi0BrowserWindow and SpiritOrbDock
+  assert.match(browserSrc, /ev\.key === 'Tab'/);
+  assert.match(browserSrc, /if \(k === 'l'\)/);
+  assert.match(browserSrc, /ev\.code === 'ArrowLeft'/);
+  assert.match(dockSrc, /keyLower === 'k' \|\| keyLower === 'j'/);
 });

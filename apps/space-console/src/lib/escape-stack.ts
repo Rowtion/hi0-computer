@@ -6,16 +6,24 @@ import { useEffect, useRef } from 'react';
  */
 export const ESCAPE_LAYER_PRIORITY = {
   SYSTEM_CONTEXT_MENU: 5400,
+  ONBOARDING: 5000,
   LAUNCHER: 4500,
   SETTINGS_CONFIRM: 4460,
   SETTINGS_MODAL: 4450,
   AGENT_ACTIVITY_DRAWER: 4380,
   QUICK_LOOK: 4320,
   ACTIVITY: 4285,
+  VOICE_BOOTSTRAP: 4265,
+  SPIRIT_ORB_DOCK: 4260,
+  BROWSER_CONTEXT_MENU: 4240,
+  DELIVERABLE_MENU: 4220,
+  DELIVERABLE_FOCUS: 4210,
+  WIDGET_SLOT_PICKER: 4200,
+  BROWSER_WINDOW: 4100,
 } as const;
 
 export interface EscapeStack {
-  register: (priority: number, onDismiss: () => void) => () => void;
+  register: (priority: number, onDismiss: (ev: KeyboardEvent) => boolean | void) => () => void;
   hasHigherLayer: (priority: number) => boolean;
   size: () => number;
 }
@@ -24,16 +32,18 @@ interface EscapeLayerEntry {
   id: number;
   priority: number;
   seq: number;
-  onDismiss: () => void;
+  onDismiss: (ev: KeyboardEvent) => boolean | void;
 }
 
 /**
  * Creates a priority-ordered Escape dismissal coordinator attached to a single
- * bubble-phase `keydown` listener on `target` (defaults to `window` in browsers).
+ * capture-phase `keydown` listener on `target` (defaults to `window` in browsers).
  *
  * - Ignores Escape events already handled (`ev.defaultPrevented`) or during IME composition.
  * - Invokes only the highest-priority active layer (breaking ties by most recently registered).
- * - Calls `ev.preventDefault()` before invoking the top layer's dismiss callback.
+ * - If the top layer returns `false`, yields without consuming the event so inner editable
+ *   controls or local popovers can handle Escape instead.
+ * - Otherwise calls `ev.preventDefault()` and `ev.stopImmediatePropagation()`.
  */
 export function createEscapeStack(
   target: EventTarget | null = typeof window !== 'undefined' ? window : null,
@@ -59,24 +69,26 @@ export function createEscapeStack(
     }
 
     if (!top) return;
+    const handled = top.onDismiss(ev);
+    if (handled === false) return;
     ev.preventDefault();
-    top.onDismiss();
+    ev.stopImmediatePropagation?.();
   };
 
   const attachIfNeeded = () => {
     if (attached || !target || layers.size === 0) return;
-    target.addEventListener('keydown', handleKeyDown);
+    target.addEventListener('keydown', handleKeyDown, true);
     attached = true;
   };
 
   const detachIfEmpty = () => {
     if (!attached || !target || layers.size > 0) return;
-    target.removeEventListener('keydown', handleKeyDown);
+    target.removeEventListener('keydown', handleKeyDown, true);
     attached = false;
   };
 
   return {
-    register(priority: number, onDismiss: () => void) {
+    register(priority: number, onDismiss: (ev: KeyboardEvent) => boolean | void) {
       const id = ++nextId;
       const seq = ++nextSeq;
       layers.set(id, { id, priority, seq, onDismiss });
@@ -115,14 +127,16 @@ export function hasHigherEscapeLayer(priority: number): boolean {
  * Registers an active desktop overlay layer with the shared Escape coordinator.
  * Updating `onDismiss` does not re-register the layer or alter tie-breaking order.
  */
-export function useEscapeLayer(active: boolean, priority: number, onDismiss: () => void): void {
+export function useEscapeLayer(
+  active: boolean,
+  priority: number,
+  onDismiss: (ev: KeyboardEvent) => boolean | void,
+): void {
   const onDismissRef = useRef(onDismiss);
   onDismissRef.current = onDismiss;
 
   useEffect(() => {
     if (!active) return;
-    return defaultEscapeStack.register(priority, () => {
-      onDismissRef.current();
-    });
+    return defaultEscapeStack.register(priority, (ev) => onDismissRef.current(ev));
   }, [active, priority]);
 }

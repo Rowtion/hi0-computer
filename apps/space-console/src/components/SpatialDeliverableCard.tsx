@@ -15,6 +15,7 @@ import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 
 import { useI18n } from '../i18n';
 import { useActionFeedback } from '../lib/action-feedback';
 import { useCopyFeedback } from '../lib/clipboard';
+import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { appendViewerTokenToUrl, hubFetch } from '../lib/hub-auth';
 import { normalizeWorkspaceRel } from '../lib/outputs-model';
 import { openInFinder } from '../settings/space-types';
@@ -348,26 +349,22 @@ export function SpatialDeliverableCard({
     }
   }, []);
 
-  // Dismiss overflow menu on outside click / focus loss / Escape; Escape when menu is closed exits focused view
-  useEffect(() => {
-    if (isTile || typeof window === 'undefined') return;
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key !== 'Escape') return;
-      if (menuOpen) {
-        ev.preventDefault();
-        ev.stopPropagation();
-        closeOverflowMenu(true);
-        return;
-      }
-      // Avoid hijacking Escape if user is typing in a table filter input
-      const activeTag = (document.activeElement?.tagName ?? '').toLowerCase();
-      if (activeTag === 'input' || activeTag === 'textarea' || activeTag === 'select') return;
-      ev.preventDefault();
-      onToggleFocus();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [closeOverflowMenu, isTile, menuOpen, onToggleFocus]);
+  // Dismiss overflow menu before exiting focused view; yield when typing in form controls
+  useEscapeLayer(!isTile && menuOpen, ESCAPE_LAYER_PRIORITY.DELIVERABLE_MENU, () => {
+    closeOverflowMenu(true);
+  });
+
+  useEscapeLayer(!isTile && !menuOpen, ESCAPE_LAYER_PRIORITY.DELIVERABLE_FOCUS, () => {
+    const activeEl =
+      typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+    if (activeEl?.matches('input, textarea, select, [role="combobox"], [role="listbox"]')) {
+      return false;
+    }
+    onToggleFocus();
+    return true;
+  });
 
   useEffect(() => {
     if (!menuOpen || typeof document === 'undefined') return;

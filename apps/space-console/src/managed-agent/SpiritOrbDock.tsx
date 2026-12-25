@@ -29,6 +29,7 @@ import React, {
 } from 'react';
 import type { ViewportObstacleBox } from '../components/spatial-browser-canvas';
 import { useI18n } from '../i18n';
+import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { hubFetch } from '../lib/hub-auth';
 import { ChromeButton, InertLayer, useLiveAnnouncer } from '../ui';
 import {
@@ -1108,31 +1109,17 @@ export function SpiritOrbDock({
 
   // Escape key returns to Hi0Onboarding if pressed during `abyss` before runtime readiness,
   // or exits bootstrap cleanly while keeping live voice online once ready.
-  useEffect(() => {
-    if (!isBootstrapActive) return;
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') {
-        ev.preventDefault();
-        const action = resolveBootstrapEscapeAction({
-          bootstrapPhase,
-          bootstrapRuntimeReady,
-        });
-        if (action === 'return_to_onboarding' && onAbortVoiceBootstrapToOnboarding) {
-          onAbortVoiceBootstrapToOnboarding();
-          return;
-        }
-        onCompleteVoiceBootstrap?.();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [
-    bootstrapPhase,
-    bootstrapRuntimeReady,
-    isBootstrapActive,
-    onAbortVoiceBootstrapToOnboarding,
-    onCompleteVoiceBootstrap,
-  ]);
+  useEscapeLayer(isBootstrapActive, ESCAPE_LAYER_PRIORITY.VOICE_BOOTSTRAP, () => {
+    const action = resolveBootstrapEscapeAction({
+      bootstrapPhase,
+      bootstrapRuntimeReady,
+    });
+    if (action === 'return_to_onboarding' && onAbortVoiceBootstrapToOnboarding) {
+      onAbortVoiceBootstrapToOnboarding();
+      return;
+    }
+    onCompleteVoiceBootstrap?.();
+  });
 
   // Focus the native bottom capsule input when entering silent abyss mode or when mic is denied
   useEffect(() => {
@@ -1797,6 +1784,22 @@ export function SpiritOrbDock({
     sidecarEntries.length,
   ]);
 
+  useEscapeLayer(
+    visible && (stage === 'capsule' || stage === 'panel' || Boolean(ephemeralReply) || orbHovered),
+    ESCAPE_LAYER_PRIORITY.SPIRIT_ORB_DOCK,
+    () => {
+      if (orbHovered) {
+        setOrbHovered(false);
+      }
+      if (ephemeralReply) {
+        setDismissedReplyKey(ephemeralReply.key);
+      }
+      if (stage === 'capsule' || stage === 'panel') {
+        setStage('orb');
+      }
+    },
+  );
+
   // Global Cmd+K / Ctrl+K (and Cmd+J / Ctrl+J) toggle for minimal text composer (`Q2 = Option A`)
   useEffect(() => {
     if (!visible) return;
@@ -1826,29 +1829,11 @@ export function SpiritOrbDock({
           if (prev === 'capsule' && !draft.trim() && pendingSnippets.length === 0) return 'orb';
           return 'capsule';
         });
-        return;
-      }
-      if (
-        ev.key === 'Escape' &&
-        !ev.defaultPrevented &&
-        (stage === 'capsule' || stage === 'panel' || Boolean(ephemeralReply) || orbHovered)
-      ) {
-        if (document.querySelector('[role="dialog"]')) return;
-        ev.preventDefault();
-        if (orbHovered) {
-          setOrbHovered(false);
-        }
-        if (ephemeralReply) {
-          setDismissedReplyKey(ephemeralReply.key);
-        }
-        if (stage === 'capsule' || stage === 'panel') {
-          setStage('orb');
-        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [configured, draft, ephemeralReply, onOpenAgentSettings, orbHovered, pendingSnippets.length, setStage, stage, visible]);
+  }, [bootstrapPhase, configured, draft, onOpenAgentSettings, pendingSnippets.length, setStage, visible]);
 
   // Click outside on desktop collapses `capsule` -> `orb` cleanly (blurs input & arms voice cooldown guard)
   useEffect(() => {

@@ -16,6 +16,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { sanitizeCustomWidgetHtml } from '@hi0/protocol';
 import { SurfaceErrorBoundary } from '../components/SurfaceErrorBoundary';
 import { useI18n, type MessageKey } from '../i18n';
+import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { InertLayer } from '../ui';
 import {
   IntelligentUiRenderer,
@@ -132,16 +133,9 @@ export function DesktopWidgetLayer({
     return () => window.clearInterval(timer);
   }, [hasClock]);
 
-  useEffect(() => {
-    if (!slotPickerWidgetId || typeof window === 'undefined') return;
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') {
-        setSlotPickerWidgetId(null);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [slotPickerWidgetId]);
+  useEscapeLayer(Boolean(slotPickerWidgetId), ESCAPE_LAYER_PRIORITY.WIDGET_SLOT_PICKER, () => {
+    setSlotPickerWidgetId(null);
+  });
 
   const triggerQuickAction = useCallback(
     (rawId: string) => {

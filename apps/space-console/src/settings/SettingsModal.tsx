@@ -239,7 +239,20 @@ export function SettingsModal({
     ESCAPE_LAYER_PRIORITY.SETTINGS_CONFIRM,
     () => setResetConfirmOpen(false),
   );
-  useEscapeLayer(open, ESCAPE_LAYER_PRIORITY.SETTINGS_MODAL, () => onOpenChange(false));
+  useEscapeLayer(open, ESCAPE_LAYER_PRIORITY.SETTINGS_MODAL, () => {
+    const activeEl =
+      typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+    if (
+      activeEl?.closest(
+        '.hi0-mpick__popover, [role="listbox"], [data-expanded="true"] [role="combobox"]',
+      )
+    ) {
+      return false;
+    }
+    onOpenChange(false);
+  });
 
   useEffect(() => {
     if (!open) {

@@ -23,6 +23,7 @@ import { Hi0Wordmark } from '../components/Hi0BootLogo';
 import { TechnicalDetailsDisclosure } from '../components/TechnicalDetailsDisclosure';
 import { SUPPORTED_LOCALES, useI18n, type LocaleId, type MessageKey } from '../i18n';
 import { formatUserError } from '../lib/error-format';
+import { ESCAPE_LAYER_PRIORITY, hasHigherEscapeLayer, useEscapeLayer } from '../lib/escape-stack';
 import { hubFetch } from '../lib/hub-auth';
 import { formatWslRowSub, useWslInstaller } from '../lib/use-wsl-installer';
 import {
@@ -970,19 +971,32 @@ export function Hi0Onboarding({
     }, delayMs);
   }, [exiting, onClose, onComplete, reducedMotion]);
 
-  useEffect(() => {
-    if (!open || !reconfigureMode || langMenuOpen) return;
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') {
-        const activeEl = document.activeElement as HTMLElement | null;
-        if (activeEl?.closest('.hi0-mpick__popover')) return;
-        ev.preventDefault();
-        handleCloseToDesktop();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, reconfigureMode, langMenuOpen, handleCloseToDesktop]);
+  useEscapeLayer(open, ESCAPE_LAYER_PRIORITY.ONBOARDING, () => {
+    const activeEl =
+      typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+    if (
+      activeEl?.closest(
+        '.hi0-mpick__popover, [data-expanded="true"] [role="combobox"]',
+      )
+    ) {
+      return false;
+    }
+    if (langMenuOpen) {
+      setLangMenuOpen(false);
+      return true;
+    }
+    if (editingDir) {
+      setEditingDir(false);
+      return true;
+    }
+    if ((!reconfigureMode && (!spaceInitialized || !isReady)) || !onClose) {
+      return false;
+    }
+    handleCloseToDesktop();
+    return true;
+  });
 
   // On mount in first-boot mode, inspect bootstrap status AND silently prewarm the default
   // visible workspace directory + `POST /api/system/bootstrap/start` in the background while
@@ -2217,6 +2231,10 @@ export function Hi0Onboarding({
       }}
       aria-label={headingText}
       onEscapeKeyDown={(ev) => {
+        if (hasHigherEscapeLayer(ESCAPE_LAYER_PRIORITY.ONBOARDING)) {
+          ev.preventDefault();
+          return;
+        }
         if (langMenuOpen) {
           ev.preventDefault();
           setLangMenuOpen(false);
