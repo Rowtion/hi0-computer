@@ -448,7 +448,7 @@ jobs:
               console.error("Error: release-assets/latest.json is missing required non-empty signature or signatureAlg fields.");
               process.exit(1);
             }
-            console.log(`Verified latest.json signature metadata (signatureAlg=${signatureAlg}, signatureLength=${signature.length})`);
+            console.log("Verified latest.json signature metadata (signatureAlg=" + signatureAlg + ", signatureLength=" + signature.length + ")");
           '
 
       - name: Create or update GitHub Release and upload assets
