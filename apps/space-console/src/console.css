@@ -653,9 +653,7 @@
   padding: 8px 14px;
   border-radius: 999px;
   pointer-events: auto;
-  background:
-    radial-gradient(72% 85% at 50% -18%, rgb(196 226 248 / 4%), transparent 68%),
-    linear-gradient(180deg, #0c1016 0%, #080a0e 100%);
+  background: var(--hi0-card, #0b0e13);
   border: 0;
   box-shadow:
     inset 0 1px 0 rgb(196 226 248 / 13%),
