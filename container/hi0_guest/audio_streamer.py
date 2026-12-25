@@ -34,6 +34,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from typing import Protocol
 
@@ -44,6 +45,9 @@ DEFAULT_SAMPLE_RATE = 48000
 DEFAULT_CHANNELS = 2
 DEFAULT_FRAME_DURATION_MS = 20
 DEFAULT_BITRATE_BPS = 96000
+DEFAULT_CLIENT_SEND_QUEUE_SIZE = 12
+DEFAULT_WS_FRAME_TIMEOUT_S = 5.0
+DEFAULT_CAPTURE_READ_TIMEOUT_S = 2.0
 
 FRAME_MAGIC = b"HI0A"
 FRAME_VERSION = 1
@@ -243,7 +247,9 @@ class PipeWireCaptureStream:
         sample_rate: int = DEFAULT_SAMPLE_RATE,
         channels: int = DEFAULT_CHANNELS,
         pw_cat_bin: str = "pw-cat",
+        read_timeout: float = DEFAULT_CAPTURE_READ_TIMEOUT_S,
     ) -> None:
+        self._read_timeout = max(0.05, read_timeout)
         cmd = [
             pw_cat_bin,
             "--record",
@@ -264,18 +270,41 @@ class PipeWireCaptureStream:
             cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
+            bufsize=0,
         )
 
     def read(self, size: int) -> bytes:
         stdout = self._proc.stdout
         if stdout is None:
             return b""
+        try:
+            fd = stdout.fileno()
+        except (OSError, ValueError):
+            return b""
         buf = bytearray()
-        while len(buf) < size:
-            chunk = stdout.read(size - len(buf))
-            if not chunk:
-                break
-            buf.extend(chunk)
+        deadline = time.monotonic() + self._read_timeout
+        sel = selectors.DefaultSelector()
+        try:
+            sel.register(fd, selectors.EVENT_READ)
+            while len(buf) < size:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        f"PipeWire capture read timed out after {self._read_timeout:.2f}s"
+                    )
+                events = sel.select(timeout=remaining)
+                if not events:
+                    raise TimeoutError(
+                        f"PipeWire capture read timed out after {self._read_timeout:.2f}s"
+                    )
+                chunk = os.read(fd, size - len(buf))
+                if not chunk:
+                    break
+                buf.extend(chunk)
+        except ValueError:
+            return b""
+        finally:
+            sel.close()
         return bytes(buf)
 
     def close(self) -> None:
@@ -296,35 +325,104 @@ class PipeWireCaptureStream:
 
 
 class _WsClient:
-    """Tracks a single connected RFC 6455 WebSocket client."""
+    """Tracks a single connected RFC 6455 WebSocket client with a bounded async send queue."""
 
-    def __init__(self, sock: socket.socket) -> None:
+    def __init__(
+        self,
+        sock: socket.socket,
+        *,
+        max_queue_size: int = DEFAULT_CLIENT_SEND_QUEUE_SIZE,
+        on_disconnect: Callable[[_WsClient], None] | None = None,
+    ) -> None:
         self.sock = sock
-        self.lock = threading.Lock()
+        self._send_lock = threading.Lock()
+        self._queue_cond = threading.Condition()
+        self._queue: deque[bytes] = deque()
+        self._control_queue: deque[bytes] = deque()
+        self._max_queue_size = max(1, max_queue_size)
+        self._on_disconnect = on_disconnect
+        self._writer_thread: threading.Thread | None = None
         self.closed = False
 
+    def start(self) -> None:
+        if self._writer_thread is not None or self.closed:
+            return
+        thread = threading.Thread(
+            target=self._writer_loop,
+            name="hi0-audio-client-tx",
+            daemon=True,
+        )
+        self._writer_thread = thread
+        thread.start()
+
+    def enqueue(self, frame: bytes) -> bool:
+        with self._queue_cond:
+            if self.closed:
+                return False
+            while len(self._queue) >= self._max_queue_size:
+                self._queue.popleft()
+            self._queue.append(frame)
+            self._queue_cond.notify()
+            return True
+
+    def enqueue_control(self, frame: bytes) -> bool:
+        with self._queue_cond:
+            if self.closed:
+                return False
+            if len(self._control_queue) >= self._max_queue_size:
+                self._control_queue.popleft()
+            self._control_queue.append(frame)
+            self._queue_cond.notify()
+            return True
+
+    def _writer_loop(self) -> None:
+        try:
+            while True:
+                with self._queue_cond:
+                    while (
+                        not self._control_queue and not self._queue and not self.closed
+                    ):
+                        self._queue_cond.wait(timeout=0.5)
+                    if self.closed:
+                        return
+                    if self._control_queue:
+                        frame = self._control_queue.popleft()
+                    else:
+                        frame = self._queue.popleft()
+                if not self.send_raw(frame):
+                    return
+        finally:
+            if self._on_disconnect is not None:
+                self._on_disconnect(self)
+
     def send_raw(self, frame: bytes) -> bool:
-        with self.lock:
+        with self._send_lock:
             if self.closed:
                 return False
             try:
                 self.sock.sendall(frame)
                 return True
             except OSError:
-                self.closed = True
                 return False
 
     def close(self) -> None:
-        with self.lock:
+        with self._queue_cond:
             if self.closed:
                 return
             self.closed = True
-            with contextlib.suppress(OSError):
-                self.sock.sendall(build_ws_frame(b"", opcode=0x08))
-            with contextlib.suppress(OSError):
-                self.sock.shutdown(socket.SHUT_RDWR)
-            with contextlib.suppress(OSError):
-                self.sock.close()
+            self._queue.clear()
+            self._control_queue.clear()
+            self._queue_cond.notify_all()
+        if self._send_lock.acquire(blocking=False):
+            try:
+                with contextlib.suppress(OSError):
+                    self.sock.sendall(build_ws_frame(b"", opcode=0x08))
+            finally:
+                self._send_lock.release()
+        with contextlib.suppress(OSError):
+            self.sock.shutdown(socket.SHUT_RDWR)
+        with contextlib.suppress(OSError):
+            self.sock.close()
 
 
 class DesktopAudioStreamer:
@@ -341,6 +439,9 @@ class DesktopAudioStreamer:
         frame_duration_ms: int = DEFAULT_FRAME_DURATION_MS,
         encoder_factory: Callable[[], OpusEncoderProtocol] | None = None,
         capture_factory: Callable[[], CaptureStreamProtocol] | None = None,
+        client_send_queue_size: int = DEFAULT_CLIENT_SEND_QUEUE_SIZE,
+        ws_frame_timeout: float = DEFAULT_WS_FRAME_TIMEOUT_S,
+        capture_read_timeout: float = DEFAULT_CAPTURE_READ_TIMEOUT_S,
     ) -> None:
         self.host = host
         self.port = port
@@ -350,6 +451,9 @@ class DesktopAudioStreamer:
         self.frame_duration_ms = frame_duration_ms
         self.frame_samples = (sample_rate * frame_duration_ms) // 1000
         self.frame_bytes = self.frame_samples * channels * 2
+        self._client_send_queue_size = max(1, client_send_queue_size)
+        self._ws_frame_timeout_s = max(0.1, ws_frame_timeout)
+        self._capture_read_timeout_s = max(0.05, capture_read_timeout)
         self._encoder_factory = encoder_factory or (
             lambda: LibOpusEncoder(sample_rate=sample_rate, channels=channels)
         )
@@ -358,6 +462,7 @@ class DesktopAudioStreamer:
                 sink_name=sink_name,
                 sample_rate=sample_rate,
                 channels=channels,
+                read_timeout=self._capture_read_timeout_s,
             )
         )
 
@@ -438,10 +543,39 @@ class DesktopAudioStreamer:
             targets = list(self._clients)
         dead: list[_WsClient] = []
         for client in targets:
-            if not client.send_raw(frame):
+            if not client.enqueue(frame):
                 dead.append(client)
         for client in dead:
             self._remove_client(client)
+
+    def _recv_exact(
+        self,
+        sock: socket.socket,
+        client: _WsClient,
+        count: int,
+        *,
+        deadline: float | None = None,
+    ) -> bytes | None:
+        if count == 0:
+            return b""
+        buf = bytearray()
+        while len(buf) < count:
+            if self._stop_event.is_set() or client.closed:
+                return None
+            if deadline is not None and time.monotonic() >= deadline:
+                return None
+            try:
+                chunk = sock.recv(min(4096, count - len(buf)))
+            except TimeoutError:
+                continue
+            except OSError:
+                return None
+            if not chunk:
+                return None
+            buf.extend(chunk)
+            if deadline is None:
+                deadline = time.monotonic() + self._ws_frame_timeout_s
+        return bytes(buf)
 
     def _handle_client(self, sock: socket.socket) -> None:
         sock.settimeout(5.0)
@@ -486,57 +620,61 @@ class DesktopAudioStreamer:
             return
 
         sock.settimeout(0.5)
-        client = _WsClient(sock)
+        client = _WsClient(
+            sock,
+            max_queue_size=self._client_send_queue_size,
+            on_disconnect=self._remove_client,
+        )
         if not client.send_raw(self._config_message()):
             client.close()
             return
+        client.start()
         self._add_client(client)
 
         try:
             while not self._stop_event.is_set() and not client.closed:
-                try:
-                    header = sock.recv(2)
-                except TimeoutError:
-                    continue
-                except OSError:
+                header = self._recv_exact(sock, client, 2)
+                if header is None:
                     break
-                if len(header) < 2:
-                    break
+                frame_deadline = time.monotonic() + self._ws_frame_timeout_s
                 opcode = header[0] & 0x0F
                 masked = (header[1] & 0x80) != 0
                 length = header[1] & 0x7F
                 if length == 126:
-                    ext = sock.recv(2)
-                    if len(ext) < 2:
+                    ext = self._recv_exact(sock, client, 2, deadline=frame_deadline)
+                    if ext is None:
                         break
                     length = struct.unpack("!H", ext)[0]
                 elif length == 127:
-                    ext = sock.recv(8)
-                    if len(ext) < 8:
+                    ext = self._recv_exact(sock, client, 8, deadline=frame_deadline)
+                    if ext is None:
                         break
                     length = struct.unpack("!Q", ext)[0]
                 if length > 4096:
                     break
                 mask_key = b""
                 if masked:
-                    mask_key = sock.recv(4)
-                    if len(mask_key) < 4:
+                    mask_bytes = self._recv_exact(
+                        sock, client, 4, deadline=frame_deadline
+                    )
+                    if mask_bytes is None:
                         break
-                body = bytearray()
-                while len(body) < length:
-                    part = sock.recv(min(4096, length - len(body)))
-                    if not part:
-                        break
-                    body.extend(part)
-                if len(body) < length:
+                    mask_key = mask_bytes
+                raw_body = self._recv_exact(
+                    sock, client, length, deadline=frame_deadline
+                )
+                if raw_body is None:
                     break
+                body = bytearray(raw_body)
                 if masked and mask_key:
                     for idx in range(len(body)):
                         body[idx] ^= mask_key[idx & 3]
                 if opcode == 0x08:  # Close
                     break
-                if opcode == 0x09:  # Ping -> Pong
-                    client.send_raw(build_ws_frame(bytes(body), opcode=0x0A))
+                if opcode == 0x09 and not client.enqueue_control(
+                    build_ws_frame(bytes(body), opcode=0x0A)
+                ):  # Ping -> Pong
+                    break
         finally:
             self._remove_client(client)
 
@@ -550,6 +688,7 @@ class DesktopAudioStreamer:
 
             encoder: OpusEncoderProtocol | None = None
             capture: CaptureStreamProtocol | None = None
+            should_retry_backoff = False
             try:
                 encoder = self._encoder_factory()
                 capture = self._capture_factory()
@@ -588,13 +727,19 @@ class DesktopAudioStreamer:
             ) as exc:
                 if not self._stop_event.is_set() and self.client_count > 0:
                     _log(f"capture/encode error: {exc}; retrying")
-                    self._stop_event.wait(0.5)
+                    should_retry_backoff = True
             finally:
                 self._capture_active.clear()
                 self._close_active_capture()
                 if encoder is not None:
                     with contextlib.suppress(Exception):
                         encoder.close()
+            if (
+                should_retry_backoff
+                and not self._stop_event.is_set()
+                and self.client_count > 0
+            ):
+                self._stop_event.wait(0.5)
 
     def start_background(self) -> threading.Thread:
         """Bind socket and start server + capture threads in background (useful for tests)."""
