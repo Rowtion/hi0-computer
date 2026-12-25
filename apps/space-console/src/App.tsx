@@ -4115,7 +4115,9 @@ export function App() {
           setLauncherOpen(false);
           openNativeApp('activity', `managed:${sessionId}`);
         }}
-        onOpenAgentSettings={() => openSettingsAt('agent')}
+        onOpenAgentSettings={() =>
+          managedAgent.configured ? openSettingsAt('agent') : openOnboardingSetup('login')
+        }
         onOpenSystemSettings={() => setSettingsOpen(true)}
       />
       </SurfaceErrorBoundary>
@@ -4787,6 +4789,16 @@ export function App() {
                   localStorage.setItem('hi0.onboarding.v1.done', 'true');
                 } catch {
                   // Ignore
+                }
+                if (typeof window !== 'undefined') {
+                  const cleaned = stripOnboardingQueryParam(window.location.href);
+                  if (cleaned) {
+                    try {
+                      window.history.replaceState(window.history.state, '', cleaned);
+                    } catch {
+                      // Ignore history API restrictions
+                    }
+                  }
                 }
                 setDesktopRevealing(true);
                 window.setTimeout(() => setDesktopRevealing(false), 640);

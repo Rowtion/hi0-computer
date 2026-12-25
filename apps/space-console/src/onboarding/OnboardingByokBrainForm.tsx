@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   ChevronDown,
@@ -96,6 +96,8 @@ export interface SavedBrainSummary {
 export interface OnboardingByokBrainFormProps {
   active: boolean;
   onSavedBrain: (summary: SavedBrainSummary) => void;
+  /** Optional custom panel rendered in place of the default auth fields when Gemini is selected. */
+  renderGeminiPanel?: () => ReactNode;
 }
 
 function chooseAutoRecommendedModel(params: {
@@ -148,6 +150,7 @@ function chooseAutoRecommendedModel(params: {
 export function OnboardingByokBrainForm({
   active,
   onSavedBrain,
+  renderGeminiPanel,
 }: OnboardingByokBrainFormProps) {
   const { t } = useI18n();
   const managed = useManagedAgent(active);
@@ -649,6 +652,76 @@ export function OnboardingByokBrainForm({
   const isDeviceOAuthFlow = oauthFlow?.mode === 'device' || Boolean(oauthFlow?.userCode);
   const keyPortalUrl = PROVIDER_KEY_URLS[selectedProviderId];
   const alwaysShowBaseUrl = isRelay || isLocal;
+  const useCustomGeminiPanel = selectedProviderId === 'gemini' && Boolean(renderGeminiPanel);
+
+  const providerBar = (
+    <div
+      className="hi0-os-ob__prov-bar"
+      role="radiogroup"
+      aria-label={t('onboarding.os.brainCardTitle')}
+    >
+      {PRIMARY_PROVIDERS.map((id) => {
+        const isSelected = selectedProviderId === id;
+        return (
+          <button
+            key={id}
+            type="button"
+            role="radio"
+            aria-checked={isSelected}
+            className="hi0-os-ob__prov-chip"
+            data-active={isSelected || undefined}
+            onClick={() => selectProvider(id)}
+          >
+            <ProviderBrandIcon providerId={id} size={14} />
+            <span>{resolveProviderLabel(id)}</span>
+          </button>
+        );
+      })}
+
+      <div className="hi0-os-ob__more-wrap" data-active={isMoreSelected || undefined}>
+        {isMoreSelected ? (
+          <ProviderBrandIcon
+            providerId={selectedProviderId}
+            protocol={protocolDraft}
+            size={13.5}
+          />
+        ) : null}
+        <span className="hi0-os-ob__more-label">
+          {isMoreSelected
+            ? resolveProviderLabel(selectedProviderId, relayLabelDraft)
+            : t('onboarding.os.moreProviders')}
+        </span>
+        <ChevronDown size={12} className="hi0-os-ob__more-chev" aria-hidden="true" />
+        <select
+          className="hi0-os-ob__more-select"
+          aria-label={t('onboarding.os.moreProviders')}
+          value={isMoreSelected ? selectedProviderId : ''}
+          onChange={(ev) => {
+            const val = ev.target.value as ManagedProviderId;
+            if (val) selectProvider(val);
+          }}
+        >
+          <option value="" disabled>
+            {t('onboarding.os.moreProviders')}
+          </option>
+          {moreOptions.map((opt) => (
+            <option key={opt.id} value={opt.id}>
+              {opt.label}
+            </option>
+          ))}
+        </select>
+      </div>
+    </div>
+  );
+
+  if (useCustomGeminiPanel && renderGeminiPanel) {
+    return (
+      <div className="hi0-os-ob__brain-form">
+        {providerBar}
+        {renderGeminiPanel()}
+      </div>
+    );
+  }
 
   return (
     <form
@@ -659,63 +732,7 @@ export function OnboardingByokBrainForm({
       }}
     >
       {/* 1. Compact Single-Row Provider Bar */}
-      <div
-        className="hi0-os-ob__prov-bar"
-        role="radiogroup"
-        aria-label={t('onboarding.os.brainCardTitle')}
-      >
-        {PRIMARY_PROVIDERS.map((id) => {
-          const isSelected = selectedProviderId === id;
-          return (
-            <button
-              key={id}
-              type="button"
-              role="radio"
-              aria-checked={isSelected}
-              className="hi0-os-ob__prov-chip"
-              data-active={isSelected || undefined}
-              onClick={() => selectProvider(id)}
-            >
-              <ProviderBrandIcon providerId={id} size={14} />
-              <span>{resolveProviderLabel(id)}</span>
-            </button>
-          );
-        })}
-
-        <div className="hi0-os-ob__more-wrap" data-active={isMoreSelected || undefined}>
-          {isMoreSelected ? (
-            <ProviderBrandIcon
-              providerId={selectedProviderId}
-              protocol={protocolDraft}
-              size={13.5}
-            />
-          ) : null}
-          <span className="hi0-os-ob__more-label">
-            {isMoreSelected
-              ? resolveProviderLabel(selectedProviderId, relayLabelDraft)
-              : t('onboarding.os.moreProviders')}
-          </span>
-          <ChevronDown size={12} className="hi0-os-ob__more-chev" aria-hidden="true" />
-          <select
-            className="hi0-os-ob__more-select"
-            aria-label={t('onboarding.os.moreProviders')}
-            value={isMoreSelected ? selectedProviderId : ''}
-            onChange={(ev) => {
-              const val = ev.target.value as ManagedProviderId;
-              if (val) selectProvider(val);
-            }}
-          >
-            <option value="" disabled>
-              {t('onboarding.os.moreProviders')}
-            </option>
-            {moreOptions.map((opt) => (
-              <option key={opt.id} value={opt.id}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
-        </div>
-      </div>
+      {providerBar}
 
       {/* 2. Custom Relay Name & Protocol */}
       {isRelay ? (
