@@ -7,6 +7,7 @@ import {
   classifyRunningInputIntent,
   createSqliteDurability,
   formatLiveExecutionSnapshot,
+  inferModelCapabilities,
   ManagedDuplexSidecar,
   ManagedFxDriver,
   ManagedSessionStore,
@@ -930,5 +931,369 @@ describe('ManagedDuplexSidecar (Inkling/Skydive Text Duplex), turn.heartbeat, In
       await sidecar.close();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+
+  it('emits sidecar.started before captureStageFrame resolves, overlaps ensureSidecarAgent with capture, and broadcasts sidecar.completed before onCompleted', async () => {
+    const timeline: string[] = [];
+    let captureResolved = false;
+    let releaseCapture!: () => void;
+    const captureGate = new Promise<void>((r) => {
+      releaseCapture = r;
+    });
+    let releaseOnCompleted!: () => void;
+    const onCompletedGate = new Promise<void>((r) => {
+      releaseOnCompleted = r;
+    });
+    let agentCreatedWhileCapturePending = false;
+    let capturedPromptPayload: unknown = null;
+
+    const sidecar = new ManagedDuplexSidecar({
+      resolveProviderConfig: () => ({
+        providerId: 'openai',
+        model: 'gpt-5.4',
+        baseUrl: 'http://127.0.0.1:1/v1',
+        effortMode: 'low',
+        apiKey: 'sk-test-parallel',
+      }),
+      buildSnapshot: (sessionId, opts) => {
+        assert.equal(
+          opts?.includeStageFrame,
+          false,
+          'askWhileRunning must request lightweight metadata snapshot without stage frame',
+        );
+        timeline.push('snapshot:meta');
+        return {
+          sessionId,
+          isRunning: true,
+          recentMessages: [],
+          activeTurn: {
+            turnId: 'turn_parallel_1',
+            sessionId,
+            messageId: 'mmsg_parallel_1',
+            startedAt: Date.now() - 1200,
+            promptText: 'Run benchmark',
+            phase: 'executing_tool',
+            elapsedMs: 1200,
+            accumulatedText: '',
+            accumulatedThought: '',
+            completedTools: [],
+          },
+        };
+      },
+      captureStageFrame: async () => {
+        timeline.push('capture:start');
+        await captureGate;
+        captureResolved = true;
+        timeline.push('capture:end');
+        return {
+          mimeType: 'image/png',
+          data: TINY_STAGE_PNG_BASE64,
+        };
+      },
+      emitEvent: (_sessionId, payload) => {
+        timeline.push(`event:${payload.type}`);
+        if (payload.type === 'sidecar.started') {
+          assert.equal(
+            captureResolved,
+            false,
+            'sidecar.started must emit before captureStageFrame resolves',
+          );
+          assert.equal(payload.activeTurnId, 'turn_parallel_1');
+        }
+        if (payload.type === 'sidecar.completed') {
+          assert.equal(
+            timeline.includes('onCompleted:start'),
+            false,
+            'sidecar.completed must emit before onCompleted runs',
+          );
+        }
+      },
+      onCompleted: async () => {
+        timeline.push('onCompleted:start');
+        await onCompletedGate;
+        timeline.push('onCompleted:end');
+      },
+      createAgent: () => {
+        timeline.push('agent:create');
+        if (timeline.includes('capture:start') && !captureResolved) {
+          agentCreatedWhileCapturePending = true;
+        }
+        return {
+          newSessionId: async () => 'eph_parallel_1',
+          session: () => ({
+            prompt: (payload: unknown) => {
+              capturedPromptPayload = payload;
+              const iter = (async function* () {
+                yield { type: 'text_delta', delta: 'Parallel ok' };
+              })();
+              return Object.assign(iter, {
+                result: Promise.resolve({ stopReason: 'end_turn' as const }),
+              });
+            },
+          }),
+          close: async () => {},
+        } as never;
+      },
+    });
+    cleanups.push(() => sidecar.close());
+
+    const askPromise = sidecar.askWhileRunning({
+      sessionId: 'sess_parallel',
+      question: 'What is on screen?',
+    });
+
+    // Wait until both captureStageFrame and createAgent have started concurrently
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(
+      timeline.includes('event:sidecar.started'),
+      'sidecar.started should already be emitted while capture is pending',
+    );
+    assert.equal(
+      agentCreatedWhileCapturePending,
+      true,
+      'ensureSidecarAgent and captureStageFrame must execute concurrently',
+    );
+
+    releaseCapture();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(
+      timeline.includes('event:sidecar.completed'),
+      'sidecar.completed should emit before onCompleted finishes',
+    );
+    assert.ok(
+      timeline.includes('onCompleted:start'),
+      'onCompleted should start after sidecar.completed',
+    );
+    assert.equal(
+      timeline.includes('onCompleted:end'),
+      false,
+      'onCompleted should still be awaiting its gate',
+    );
+
+    releaseOnCompleted();
+    const res = await askPromise;
+    assert.equal(res.ok, true);
+    assert.equal(res.answer, 'Parallel ok');
+    assert.ok(Array.isArray(capturedPromptPayload), 'Vision model prompt should include image block');
+    assert.equal(
+      (capturedPromptPayload as Array<{ type: string }>).some((b) => b.type === 'image'),
+      true,
+    );
+
+    const startedIdx = timeline.indexOf('event:sidecar.started');
+    const captureStartIdx = timeline.indexOf('capture:start');
+    const deltaIdx = timeline.indexOf('event:sidecar.delta');
+    const completedIdx = timeline.indexOf('event:sidecar.completed');
+    const onCompletedIdx = timeline.indexOf('onCompleted:start');
+    assert.ok(startedIdx >= 0 && startedIdx < captureStartIdx);
+    assert.ok(deltaIdx > startedIdx && completedIdx > deltaIdx);
+    assert.ok(onCompletedIdx > completedIdx);
+  });
+
+  it('skips captureStageFrame when inferModelCapabilities returns vision: false or includeStageFrame is false', async () => {
+    const nonVisionCaps = inferModelCapabilities('deepseek-v4-pro', 'deepseek');
+    assert.equal(nonVisionCaps.vision, false);
+
+    let captureCalls = 0;
+    let activeModel = 'deepseek-v4-pro';
+    let activeProvider: ManagedResolvedProviderConfig['providerId'] = 'deepseek';
+    let lastPromptPayload: unknown = null;
+
+    const sidecar = new ManagedDuplexSidecar({
+      resolveProviderConfig: () => ({
+        providerId: activeProvider,
+        model: activeModel,
+        baseUrl: 'http://127.0.0.1:1/v1',
+        effortMode: 'low',
+        apiKey: 'sk-test-nonvision',
+      }),
+      buildSnapshot: (sessionId, opts) => {
+        assert.equal(opts?.includeStageFrame, false);
+        return {
+          sessionId,
+          isRunning: true,
+          recentMessages: [],
+        };
+      },
+      captureStageFrame: async () => {
+        captureCalls += 1;
+        return {
+          mimeType: 'image/png',
+          data: TINY_STAGE_PNG_BASE64,
+        };
+      },
+      createAgent: () =>
+        ({
+          newSessionId: async () => `eph_nv_${Date.now()}`,
+          session: () => ({
+            prompt: (payload: unknown) => {
+              lastPromptPayload = payload;
+              const iter = (async function* () {
+                yield { type: 'text_delta', delta: 'Text only reply' };
+              })();
+              return Object.assign(iter, {
+                result: Promise.resolve({ stopReason: 'end_turn' as const }),
+              });
+            },
+          }),
+          close: async () => {},
+        }) as never,
+    });
+    cleanups.push(() => sidecar.close());
+
+    // 1. Non-vision model with default includeStageFrame (true) -> 0 capture calls
+    const res1 = await sidecar.askWhileRunning({
+      sessionId: 'sess_nv',
+      question: 'Status?',
+    });
+    assert.equal(res1.ok, true);
+    assert.equal(captureCalls, 0, 'Non-vision model must never invoke captureStageFrame');
+    assert.equal(typeof lastPromptPayload, 'string', 'Non-vision prompt must be text-only');
+
+    // 2. Vision-capable model with explicit includeStageFrame: false -> 0 capture calls
+    activeProvider = 'openai';
+    activeModel = 'gpt-5.4';
+    const res2 = await sidecar.askWhileRunning({
+      sessionId: 'sess_nv',
+      question: 'Status without frame?',
+      includeStageFrame: false,
+    });
+    assert.equal(res2.ok, true);
+    assert.equal(captureCalls, 0, 'includeStageFrame: false must skip captureStageFrame');
+    assert.equal(typeof lastPromptPayload, 'string');
+  });
+
+  it('degrades cleanly to text-only snapshot when captureStageFrame times out, rejects, or throws', async () => {
+    let mode: 'hang' | 'reject' | 'throw' = 'hang';
+    let lastPromptPayload: unknown = null;
+    const emittedTypes: string[] = [];
+
+    const sidecar = new ManagedDuplexSidecar({
+      stageFrameCaptureTimeoutMs: 40,
+      resolveProviderConfig: () => ({
+        providerId: 'openai',
+        model: 'gpt-5.4',
+        baseUrl: 'http://127.0.0.1:1/v1',
+        effortMode: 'low',
+        apiKey: 'sk-test-timeout',
+      }),
+      buildSnapshot: (sessionId) => ({
+        sessionId,
+        isRunning: true,
+        recentMessages: [],
+      }),
+      captureStageFrame: () => {
+        if (mode === 'hang') {
+          return new Promise(() => {
+            // Intentionally never resolves
+          });
+        }
+        if (mode === 'reject') {
+          return Promise.reject(new Error('capture IPC failed'));
+        }
+        throw new Error('synchronous capture crash');
+      },
+      emitEvent: (_sessionId, payload) => {
+        emittedTypes.push(payload.type);
+      },
+      createAgent: () =>
+        ({
+          newSessionId: async () => `eph_to_${Date.now()}`,
+          session: () => ({
+            prompt: (payload: unknown) => {
+              lastPromptPayload = payload;
+              const iter = (async function* () {
+                yield { type: 'text_delta', delta: 'Degraded cleanly' };
+              })();
+              return Object.assign(iter, {
+                result: Promise.resolve({ stopReason: 'end_turn' as const }),
+              });
+            },
+          }),
+          close: async () => {},
+        }) as never,
+    });
+    cleanups.push(() => sidecar.close());
+
+    for (const nextMode of ['hang', 'reject', 'throw'] as const) {
+      mode = nextMode;
+      emittedTypes.length = 0;
+      lastPromptPayload = null;
+      const t0 = Date.now();
+      const res = await sidecar.askWhileRunning({
+        sessionId: `sess_${nextMode}`,
+        question: 'Are you still running?',
+      });
+      const elapsed = Date.now() - t0;
+      assert.equal(res.ok, true, `Expected ok: true for capture mode=${nextMode}`);
+      assert.equal(res.answer, 'Degraded cleanly');
+      assert.ok(elapsed < 500, `Expected bounded completion for mode=${nextMode}, took ${elapsed}ms`);
+      assert.equal(typeof lastPromptPayload, 'string', `Expected text-only prompt for mode=${nextMode}`);
+      assert.deepEqual(emittedTypes, ['sidecar.started', 'sidecar.delta', 'sidecar.completed']);
+    }
+  });
+
+  it('persists batched messages atomically via ManagedSessionStore.appendMessages', () => {
+    const store = new ManagedSessionStore();
+    const session = store.createSession({ title: 'Batch Persistence Test' });
+
+    const persisted = store.appendMessages([
+      {
+        id: 'mmsg_ask_u_q1',
+        sessionId: session.id,
+        role: 'user',
+        text: 'Question 1',
+        mode: 'ask',
+        sidecar: true,
+        queryId: 'q1',
+        updateSessionPreview: false,
+      },
+      {
+        id: 'mmsg_ask_a_q1',
+        sessionId: session.id,
+        role: 'assistant',
+        text: 'Answer 1',
+        mode: 'ask',
+        sidecar: true,
+        queryId: 'q1',
+        stopReason: 'sidecar',
+        updateSessionPreview: false,
+      },
+    ]);
+    assert.equal(persisted.length, 2);
+    assert.equal(persisted[0]?.role, 'user');
+    assert.equal(persisted[1]?.role, 'assistant');
+
+    const listed = store.listMessages(session.id);
+    assert.equal(listed.length, 2);
+    assert.equal(listed[0]?.id, 'mmsg_ask_u_q1');
+    assert.equal(listed[1]?.id, 'mmsg_ask_a_q1');
+
+    // Verify rollback on failure: duplicate ID in second element rolls back the first too
+    assert.throws(() => {
+      store.appendMessages([
+        {
+          id: 'mmsg_ask_u_q2',
+          sessionId: session.id,
+          role: 'user',
+          text: 'Question 2',
+          mode: 'ask',
+          sidecar: true,
+          queryId: 'q2',
+        },
+        {
+          id: 'mmsg_ask_a_q1', // duplicate primary key
+          sessionId: session.id,
+          role: 'assistant',
+          text: 'Duplicate',
+          mode: 'ask',
+          sidecar: true,
+          queryId: 'q2',
+        },
+      ]);
+    });
+    assert.equal(store.listMessages(session.id).length, 2);
+
+    store.close();
   });
 });

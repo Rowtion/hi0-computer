@@ -797,28 +797,65 @@ export function createDurableManagedAgentBackend(
     },
   });
 
-  const buildLiveSnapshot = async (
-    sessionId: string,
-    snapOpts?: { includeStageFrame?: boolean },
-  ): Promise<ManagedLiveExecutionSnapshot> => {
+  const buildLiveSnapshotMetadata = (sessionId: string): ManagedLiveExecutionSnapshot => {
     const sess = store.getSession(sessionId);
     const recentMessages = store.listMessages(sessionId).slice(-6);
     const isRunning = fxDriver.isSessionRunning(sessionId);
     const activeTurn = fxDriver.getActiveTurnTelemetry(sessionId);
-    const stageFrame =
-      snapOpts?.includeStageFrame !== false
-        ? ((await hooks?.captureStageFrame?.(sessionId)) ??
-            (await factoryCtx.captureStageFrame?.(sessionId)) ??
-            null)
-        : null;
     return {
       sessionId,
       ...(sess?.title ? { sessionTitle: sess.title } : {}),
       isRunning,
       recentMessages,
       activeTurn,
+      stageFrame: null,
+    };
+  };
+
+  const captureStageFrame = async (sessionId: string) => {
+    return (
+      (await hooks?.captureStageFrame?.(sessionId)) ??
+      (await factoryCtx.captureStageFrame?.(sessionId)) ??
+      null
+    );
+  };
+
+  const buildLiveSnapshot = async (
+    sessionId: string,
+    snapOpts?: { includeStageFrame?: boolean },
+  ): Promise<ManagedLiveExecutionSnapshot> => {
+    const metadata = buildLiveSnapshotMetadata(sessionId);
+    if (snapOpts?.includeStageFrame === false) {
+      return metadata;
+    }
+    const stageFrame = await captureStageFrame(sessionId);
+    return {
+      ...metadata,
       stageFrame,
     };
+  };
+
+  let storeClosed = false;
+  const sidecarPersistQueues = new Map<string, Promise<void>>();
+
+  const enqueueSidecarPersistence = (
+    sessionId: string,
+    task: () => void,
+  ): Promise<void> => {
+    const prev = sidecarPersistQueues.get(sessionId) ?? Promise.resolve();
+    const next = prev
+      .catch(() => undefined)
+      .then(() => {
+        if (storeClosed) return;
+        task();
+      });
+    sidecarPersistQueues.set(sessionId, next);
+    void next.finally(() => {
+      if (sidecarPersistQueues.get(sessionId) === next) {
+        sidecarPersistQueues.delete(sessionId);
+      }
+    });
+    return next;
   };
 
   const duplexSidecar = new ManagedDuplexSidecar({
@@ -826,34 +863,38 @@ export function createDurableManagedAgentBackend(
     resolveProviderConfig: resolveSessionProviderConfig,
     onOAuthCredentialsRefreshed: persistRefreshedOAuth,
     buildSnapshot: buildLiveSnapshot,
+    captureStageFrame,
     emitEvent: (sessionId, payload) => {
       handleDriverEvent(sessionId, payload);
     },
-    onCompleted: (outcome) => {
-      if (!store.getSession(outcome.sessionId)) return;
-      const workerBusy = fxDriver.isSessionRunning(outcome.sessionId);
-      store.appendMessage({
-        id: `mmsg_ask_u_${outcome.queryId}`,
-        sessionId: outcome.sessionId,
-        role: 'user',
-        text: outcome.question,
-        mode: 'ask',
-        sidecar: true,
-        queryId: outcome.queryId,
-        updateSessionPreview: !workerBusy,
-      });
-      store.appendMessage({
-        id: `mmsg_ask_a_${outcome.queryId}`,
-        sessionId: outcome.sessionId,
-        role: 'assistant',
-        text: outcome.answer,
-        mode: 'ask',
-        sidecar: true,
-        queryId: outcome.queryId,
-        stopReason: 'sidecar',
-        updateSessionPreview: !workerBusy,
-      });
-    },
+    onCompleted: (outcome) =>
+      enqueueSidecarPersistence(outcome.sessionId, () => {
+        if (!store.getSession(outcome.sessionId)) return;
+        const workerBusy = fxDriver.isSessionRunning(outcome.sessionId);
+        store.appendMessages([
+          {
+            id: `mmsg_ask_u_${outcome.queryId}`,
+            sessionId: outcome.sessionId,
+            role: 'user',
+            text: outcome.question,
+            mode: 'ask',
+            sidecar: true,
+            queryId: outcome.queryId,
+            updateSessionPreview: !workerBusy,
+          },
+          {
+            id: `mmsg_ask_a_${outcome.queryId}`,
+            sessionId: outcome.sessionId,
+            role: 'assistant',
+            text: outcome.answer,
+            mode: 'ask',
+            sidecar: true,
+            queryId: outcome.queryId,
+            stopReason: 'sidecar',
+            updateSessionPreview: !workerBusy,
+          },
+        ]);
+      }),
   });
 
   let closed = false;
@@ -1593,8 +1634,11 @@ export function createDurableManagedAgentBackend(
       activeTurnSessions.clear();
       existingSessionIds.clear();
       await duplexSidecar.close();
+      await Promise.allSettled(Array.from(sidecarPersistQueues.values()));
+      sidecarPersistQueues.clear();
       await fxDriver.close();
       await worldInstance.close();
+      storeClosed = true;
       store.close();
       try {
         db.close();
