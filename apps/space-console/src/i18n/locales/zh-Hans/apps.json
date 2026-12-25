@@ -86,6 +86,7 @@
   "outputs.search.noResults": "未找到与「{{query}}」匹配的产出",
   "outputs.search.emptyHint": "试试更短的关键词、拓展名或 Agent 名称",
   "outputs.empty.declared": "外部 Agent 声明的最终产出物会呈现在这里",
+  "outputs.empty.declaredHint": "新建任务或运行 Agent 以生成报告、图表和工作区文件。",
   "outputs.gallery.allCategories": "全部",
   "outputs.gallery.allAgents": "全部 Agent",
   "outputs.gallery.agentFilterAria": "按 Agent 筛选",

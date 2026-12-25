@@ -845,6 +845,7 @@ export function Hi0ActivityApp({
       : null;
 
   const handleCreateManagedSession = async () => {
+    setGalleryViewActive(false);
     const created = await managed.createNewSession();
     if (created) {
       setManagedViewId(created.id);
@@ -1138,6 +1139,7 @@ export function Hi0ActivityApp({
             outputs={recentOutputs}
             searchFocusSignal={searchFocusSignal}
             onOpenOutput={onOpenOutput}
+            onCreateSession={() => void handleCreateManagedSession()}
           />
         ) : (
         <div className="hi0-act-sheet__scroll">
