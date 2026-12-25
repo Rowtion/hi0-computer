@@ -236,6 +236,31 @@
   );
 }
 
+.hi0-wallpaper-credit {
+  position: fixed;
+  left: 14px;
+  bottom: 10px;
+  z-index: 4;
+  padding: 2px 7px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--hi0-card) 54%, transparent);
+  font-size: 11px;
+  line-height: 1.25;
+  color: var(--hi0-ink-secondary);
+  opacity: 0.74;
+  text-decoration: none;
+  transition:
+    opacity 140ms ease,
+    background-color 140ms ease;
+}
+
+.hi0-wallpaper-credit:hover,
+.hi0-wallpaper-credit:focus-visible {
+  opacity: 0.96;
+  background: color-mix(in srgb, var(--hi0-card) 82%, transparent);
+  text-decoration: underline;
+}
+
 .hi0-live-stage {
   position: absolute;
   inset: 0;
@@ -653,9 +678,7 @@
   padding: 8px 14px;
   border-radius: 999px;
   pointer-events: auto;
-  background:
-    radial-gradient(72% 85% at 50% -18%, rgb(196 226 248 / 4%), transparent 68%),
-    linear-gradient(180deg, #0c1016 0%, #080a0e 100%);
+  background: var(--hi0-card, #0b0e13);
   border: 0;
   box-shadow:
     inset 0 1px 0 rgb(196 226 248 / 13%),
@@ -876,13 +899,13 @@
 
 .hi0-dock__item-menu {
   position: absolute;
-  top: -6px;
-  right: -6px;
+  top: -16px;
+  left: -4px;
   z-index: 2;
-  width: 18px;
-  min-width: 18px;
-  height: 18px;
-  min-height: 18px;
+  width: var(--hi0-target-min, 24px);
+  min-width: var(--hi0-target-min, 24px);
+  height: var(--hi0-target-min, 24px);
+  min-height: var(--hi0-target-min, 24px);
   padding: 0;
   border-radius: var(--radius-pill);
   border: 1px solid var(--hi0-border);

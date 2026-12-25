@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { type ChildProcess, execFileSync, type spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -23,9 +24,11 @@ import {
 import {
   decodeWslOutput,
   getDefaultBaseDataDir,
+  type HostCommandError,
   isPathEqualOrInside,
   isUnsafeDirectOpenFile,
   isWindowsDriveRoot,
+  killProcessTree,
   normalizeWindowsDrivePath,
   openExternalUrlOnHost,
   openPathInHostFileManager,
@@ -44,6 +47,7 @@ import { createHubServer } from '../src/server.js';
 import { WslRuntimeInstaller } from '../src/wsl-runtime-installer.js';
 import {
   buildWslInstallPowerShellScript,
+  defaultExecWsl,
   evaluateWslInstallOutcome,
   parseWslInstallScriptResult,
   toWslDistroName,
@@ -639,6 +643,19 @@ test('buildWslInstallPowerShellScript quotes spaced/apostrophe MSI paths, allows
   assert.ok(!script.includes('$preMsiHandled'));
   assert.match(script, /if \(-not \$kernelOk\) \{\r?\n\s+foreach \(\$url in \$modernMsiUrls\)/);
 
+  // Pre-downloaded MSI sets $preMsiVerified only after SHA-256 verification and skips redundant $modernMsiUrls downloads
+  assert.match(script, /\$preMsiVerified = \$false/);
+  assert.match(script, /\$preMsiVerified = \$true/);
+  assert.match(
+    script,
+    /foreach \(\$url in \$modernMsiUrls\) \{\r?\n\s+if \(\$preMsiVerified\) \{[\s\S]*?break\r?\n\s+\}/,
+  );
+
+  // Bounded retry with backoff on transient msiexec exit code 1618 (ERROR_INSTALL_ALREADY_RUNNING)
+  assert.match(script, /\$msiRetryDelays = @\(5, 10, 20, 30\)/);
+  assert.match(script, /if \(\$mCode -ne 1618 -or \$msiAttempt -eq \$msiRetryDelays\.Length\) \{ break \}/);
+  assert.match(script, /Start-Sleep -Seconds \$waitSec/);
+
   // Legacy Windows 10 kernel fallback is gated on OS build < 22000
   assert.ok(script.includes('[int][System.Environment]::OSVersion.Version.Build'));
   assert.match(script, /if \(-not \$kernelOk -and \$osBuild -gt 0 -and \$osBuild -lt 22000\)/);
@@ -671,21 +688,48 @@ test('evaluateWslInstallOutcome separates ready, reboot, BIOS virtualization err
   assert.equal(reportReboot.needsReboot, true);
   assert.match(reportReboot.output, /重启/);
 
-  // 3. Reboot required via postDiag.needsReboot
+  // 3. Reboot required via postDiag.needsReboot when report.ok is true
   const diagReboot = evaluateWslInstallOutcome(
-    { ok: false, needsReboot: false, exitCode: 1 },
+    { ok: true, needsReboot: false, method: 'pre-downloaded-wsl-msi', exitCode: 0 },
     { available: false, needsReboot: true, message: 'WSL2 已安装，请重启 Windows 后重新打开 Hi0。' },
   );
   assert.equal(diagReboot.ok, true);
   assert.equal(diagReboot.needsReboot, true);
 
-  // 4. Reboot required via 3010 / reboot text in output
+  // 4. Reboot required via 3010 / reboot text in output when report.ok is true
   const textReboot = evaluateWslInstallOutcome(
-    { ok: false, needsReboot: false, exitCode: 3010, output: 'DISM returned 3010' },
+    { ok: true, needsReboot: false, exitCode: 0, output: 'DISM returned 3010' },
     { available: false },
   );
   assert.equal(textReboot.ok, true);
   assert.equal(textReboot.needsReboot, true);
+
+  // 4b. Partial failure: report.ok is false even when report.needsReboot, postDiag.needsReboot, and 3010 text are present
+  const partialFail = evaluateWslInstallOutcome(
+    {
+      ok: false,
+      needsReboot: true,
+      method: '',
+      exitCode: 1618,
+      output: 'DISM returned 3010\npre-downloaded WSL msiexec exit code: 1618 (attempt 5)',
+    },
+    { available: false, needsReboot: true, message: '未检测到 WSL2 运行组件' },
+  );
+  assert.equal(partialFail.ok, false);
+  assert.equal(partialFail.needsReboot, false);
+  assert.match(partialFail.output, /未检测到 WSL2 运行组件/);
+  assert.match(partialFail.output, /exitCode=1618/);
+  assert.match(partialFail.output, /msiexec exit code: 1618/);
+
+  // 4c. report.ok is false with postDiag.needsReboot and no postDiag.message
+  const partialFailNoDiagMsg = evaluateWslInstallOutcome(
+    { ok: false, needsReboot: false, exitCode: 1603, output: 'Fatal error during installation' },
+    { available: false, needsReboot: true },
+  );
+  assert.equal(partialFailNoDiagMsg.ok, false);
+  assert.equal(partialFailNoDiagMsg.needsReboot, false);
+  assert.match(partialFailNoDiagMsg.output, /exitCode=1603/);
+  assert.match(partialFailNoDiagMsg.output, /Fatal error during installation/);
 
   // 5. BIOS virtualization error (0x80370102) takes precedence over reboot text in postDiag.message
   const bios0x8037 = evaluateWslInstallOutcome(
@@ -732,6 +776,8 @@ test('evaluateWslInstallOutcome separates ready, reboot, BIOS virtualization err
   assert.equal(genericFail.ok, false);
   assert.equal(genericFail.needsReboot, false);
   assert.match(genericFail.output, /自动配置未完成/);
+  assert.match(genericFail.output, /exitCode=1/);
+  assert.match(genericFail.output, /msiexec failed with \/norestart/);
 });
 
 test('MacAppUpdater supports Windows in-app self-update with SHA-256, PE verification, unsigned gating, and JSON handoff manifest', async () => {
@@ -881,15 +927,18 @@ test('WslRuntimeInstaller downloads via parallel HTTP Range, verifies SHA-256, r
         installedPaths.push(msiPath);
         if (failFirstInstall) {
           failFirstInstall = false;
-          return { ok: false, needsReboot: false, output: 'UAC cancelled by user' };
+          return { ok: false, needsReboot: true, output: 'msiexec failed (exitCode=1618)' };
         }
         return { ok: true, needsReboot: false, output: 'installed' };
       },
     });
 
-    // First attempt: parallel Range download -> SHA-256 verified -> UAC fails -> cached MSI preserved
+    // First attempt: parallel Range download -> SHA-256 verified -> install fails -> cached MSI preserved on disk & needsReboot is false
     const snap1 = await installer.installAndWait();
     assert.equal(snap1.phase, 'error');
+    assert.equal(snap1.needsReboot, false);
+    assert.equal(snap1.msiPath, installedPaths[0]);
+    assert.equal(existsSync(installedPaths[0]), true);
     assert.ok(downloadCalls > 1, 'Expected multi-chunk parallel Range requests');
     assert.equal(installedPaths.length, 1);
 
@@ -900,6 +949,7 @@ test('WslRuntimeInstaller downloads via parallel HTTP Range, verifies SHA-256, r
     assert.equal(downloadCalls, callsBeforeRetry);
     assert.equal(installedPaths.length, 2);
     assert.equal(snap2.msiPath, null);
+    assert.equal(existsSync(installedPaths[0]), false);
   } finally {
     rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
@@ -1409,6 +1459,40 @@ test('Windows Inno Setup script coordinates Restart Manager shutdown, scoped run
     /procedure\s+CurUninstallStepChanged\(CurUninstallStep:\s*TUninstallStep\)[\s\S]*WaitForHi0MutexRelease[\s\S]*StopBundledRuntimeNodeProcesses[\s\S]*RunUnifiedUninstallCleanup/,
   );
 
+  // Interactive uninstall must stop Hi0.exe unconditionally in usUninstall (with retry + warning),
+  // while InitializeUninstall stays guarded by UninstallSilent so canceling leaves Hi0.exe running.
+  const initUninstallMatch = iss.match(/function\s+InitializeUninstall:\s*Boolean;([\s\S]*?)\r?\nend;/);
+  assert.ok(initUninstallMatch, 'expected InitializeUninstall function');
+  assert.match(initUninstallMatch[1], /if\s+UninstallSilent\s+then[\s\S]*StopRunningHi0Processes/);
+
+  const curUninstallMatch = iss.match(
+    /procedure\s+CurUninstallStepChanged\(CurUninstallStep:\s*TUninstallStep\);([\s\S]*?)\r?\nend;/,
+  );
+  assert.ok(curUninstallMatch, 'expected CurUninstallStepChanged procedure');
+  const curUninstallBody = curUninstallMatch[1];
+  assert.doesNotMatch(curUninstallBody, /\bUninstallSilent\b/);
+  assert.doesNotMatch(curUninstallBody, /CheckForMutexes\(Hi0SingleInstanceMutex\)/);
+  assert.match(
+    curUninstallBody,
+    /StopRunningHi0Processes;[\s\S]*if\s+not\s+WaitForHi0MutexRelease\(5000\)\s+then[\s\S]*StopRunningHi0Processes;[\s\S]*Log\([\s\S]*StopBundledRuntimeNodeProcesses;[\s\S]*RunUnifiedUninstallCleanup;/,
+  );
+
+  // Interactive upgrades wait for Restart Manager graceful shutdown first, then enforce fallback teardown regardless of WizardSilent
+  const curStepMatch = iss.match(/procedure\s+CurStepChanged\(CurStep:\s*TSetupStep\);([\s\S]*?)\r?\nend;/);
+  assert.ok(curStepMatch, 'expected CurStepChanged procedure');
+  const curStepBody = curStepMatch[1];
+  assert.doesNotMatch(curStepBody, /\bWizardSilent\b/);
+  assert.match(
+    curStepBody,
+    /WaitForHi0MutexRelease\(5000\);[\s\S]*if\s+CheckForMutexes\(Hi0SingleInstanceMutex\)\s+then[\s\S]*StopRunningHi0Processes;[\s\S]*WaitForHi0MutexRelease\(5000\)[\s\S]*StopBundledRuntimeNodeProcesses;/,
+  );
+
+  // Windows E2E smoke test verifies live-process uninstall and checks CurUninstallStepChanged contract
+  const smokeScript = readFileSync(join(repoRoot, 'scripts', 'e2e-win-smoke.ps1'), 'utf8');
+  assert.match(smokeScript, /Relaunching Hi0\.exe/);
+  assert.match(smokeScript, /CurUninstallStepChanged/);
+  assert.match(smokeScript, /UninstallSilent/);
+
   // README documents Restart Manager shutdown, scoped runtime\node.exe teardown, and {app}\runtime cleanup
   assert.match(readme, /Restart Manager/i);
   assert.match(readme, /WM_QUERYENDSESSION/);
@@ -1416,6 +1500,586 @@ test('Windows Inno Setup script coordinates Restart Manager shutdown, scoped run
   assert.match(readme, /\{app\}\\runtime/);
 });
 
+test('Windows release pipeline signs installer, uninstaller, and binaries with optional CI PFX secrets and signer pins', () => {
+  const repoRoot = join(import.meta.dirname, '..', '..', '..');
+  const iss = readFileSync(join(repoRoot, 'apps', 'win-installer', 'hi0-setup.iss'), 'utf8');
+  const buildWin = readFileSync(join(repoRoot, 'scripts', 'build-win.ps1'), 'utf8');
+  const smokeWin = readFileSync(join(repoRoot, 'scripts', 'e2e-win-smoke.ps1'), 'utf8');
+  const releaseYml = readFileSync(join(repoRoot, '.github', 'workflows', 'release.yml'), 'utf8');
+  const winRuntimeRs = readFileSync(join(repoRoot, 'apps', 'win-shell', 'src', 'runtime.rs'), 'utf8');
+
+  // 1. hi0-setup.iss conditionally enables SignTool and SignedUninstaller=yes inside [Setup]
+  const setupSectionMatch = iss.match(/\[Setup\]([\s\S]*?)\n\[/);
+  assert.ok(setupSectionMatch, 'expected [Setup] section in hi0-setup.iss');
+  assert.match(
+    setupSectionMatch[1],
+    /#ifdef\s+MySignTool[\s\S]*SignTool=\{#MySignTool\}[\s\S]*SignedUninstaller=yes[\s\S]*#endif/,
+  );
+
+  // 2. build-win.ps1 passes /S and /DMySignTool to ISCC via -SignFile without leaking PFX credentials
+  assert.match(buildWin, /\[string\]\$SignFile\s*=\s*''/);
+  assert.match(buildWin, /'\/fd',\s*'SHA256',\s*'\/tr',\s*\$timestampUrl,\s*'\/td',\s*'SHA256'/);
+  assert.match(buildWin, /Windows Kits\\10\\bin/);
+  assert.match(buildWin, /\/Shi0sign=\$signToolCmd/);
+  assert.match(buildWin, /'\/DMySignTool=hi0sign'/);
+  assert.match(buildWin, /-SignFile `\$f/);
+  // Must not put PFX password or /p directly in the ISCC SignTool command line
+  assert.doesNotMatch(buildWin, /\$signToolCmd\s*=.*HI0_WIN_SIGN_PFX_PASSWORD/);
+  assert.doesNotMatch(buildWin, /\$signToolCmd\s*=.*\/p\b/);
+  // Must not sign the portable ZIP archive itself
+  assert.doesNotMatch(buildWin, /Invoke-AuthenticodeSign\s+-FilePath\s+\$PortableZip/);
+
+  // 3. release.yml package-windows configures optional PFX signing, exports signer pins, and always cleans up PFX
+  const pkgWinMatch = releaseYml.match(/^  package-windows:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m);
+  assert.ok(pkgWinMatch, 'expected package-windows job in release.yml');
+  const pkgWin = pkgWinMatch[1];
+  assert.match(pkgWin, /WINDOWS_SIGN_PFX_BASE64:\s*\$\{\{\s*secrets\.WINDOWS_SIGN_PFX_BASE64\s*\}\}/);
+  assert.match(pkgWin, /WINDOWS_SIGN_PFX_PASSWORD:\s*\$\{\{\s*secrets\.WINDOWS_SIGN_PFX_PASSWORD\s*\}\}/);
+  assert.match(pkgWin, /HI0_WINDOWS_SIGNER_SUBJECT:\s*\$\{\{\s*secrets\.HI0_WINDOWS_SIGNER_SUBJECT\s*\}\}/);
+  assert.match(pkgWin, /HI0_WINDOWS_SIGNER_THUMBPRINT:\s*\$\{\{\s*secrets\.HI0_WINDOWS_SIGNER_THUMBPRINT\s*\}\}/);
+  assert.match(pkgWin, /HI0_WIN_SIGN_PFX=\$pfxPath/);
+  assert.match(pkgWin, /HI0_WIN_SIGN_PFX_PASSWORD<<\$delim/);
+  assert.match(pkgWin, /if:\s*always\(\)[\s\S]*Remove-Item\s+-Force\s+-Path\s+\$path/);
+
+  // 4. e2e-win-smoke.ps1 verifies Get-AuthenticodeSignature on setup, Hi0.exe, hi0-updater.exe, and unins000.exe when signed
+  assert.match(smokeWin, /function\s+Assert-AuthenticodeSignature/);
+  assert.match(smokeWin, /Get-AuthenticodeSignature\s+-FilePath\s+\$FilePath/);
+  assert.match(smokeWin, /\$sig\.Status\s*-ne\s*'Valid'/);
+  assert.match(smokeWin, /\$sig\.TimeStamperCertificate/);
+  assert.match(smokeWin, /foreach\s*\(\$signedBinary\s+in\s+@\(\$SetupExe,\s*\$Hi0Exe,\s*\$UpdaterExe,\s*\$UninstallExe\)\)/);
+
+  // 5. win-shell forwards compile-time signer pins to wland-hub when not overridden at runtime
+  assert.match(winRuntimeRs, /option_env!\("HI0_WINDOWS_SIGNER_SUBJECT"\)/);
+  assert.match(winRuntimeRs, /option_env!\("HI0_WINDOWS_SIGNER_THUMBPRINT"\)/);
+});
+
 function dirOr(p: string): string {
   return p;
 }
+
+function createFakeChildProcess(pid: number): {
+  proc: ChildProcess;
+  emitter: EventEmitter;
+  killCalls: Array<NodeJS.Signals | number | undefined>;
+  unrefCalls: number;
+  setExitCode: (code: number | null) => void;
+} {
+  const emitter = new EventEmitter();
+  const state = {
+    pid,
+    exitCode: null as number | null,
+    signalCode: null as NodeJS.Signals | null,
+    killCalls: [] as Array<NodeJS.Signals | number | undefined>,
+    unrefCalls: 0,
+  };
+  const proc = Object.defineProperties(emitter, {
+    pid: { get: () => state.pid, enumerable: true },
+    exitCode: { get: () => state.exitCode, enumerable: true },
+    signalCode: { get: () => state.signalCode, enumerable: true },
+    kill: {
+      value(signal?: NodeJS.Signals | number) {
+        state.killCalls.push(signal);
+        return true;
+      },
+      enumerable: true,
+    },
+    unref: {
+      value() {
+        state.unrefCalls += 1;
+        return proc;
+      },
+      enumerable: true,
+    },
+  }) as unknown as ChildProcess;
+  return {
+    proc,
+    emitter,
+    killCalls: state.killCalls,
+    get unrefCalls() {
+      return state.unrefCalls;
+    },
+    setExitCode(code: number | null) {
+      state.exitCode = code;
+    },
+  };
+}
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code !== 'ESRCH';
+  }
+}
+
+async function waitForPidExit(pid: number, maxWaitMs = 3_000): Promise<boolean> {
+  const deadline = Date.now() + maxWaitMs;
+  while (Date.now() < deadline) {
+    if (!isPidAlive(pid)) return true;
+    await new Promise((r) => setTimeout(r, 30));
+  }
+  return !isPidAlive(pid);
+}
+
+test('killProcessTree on win32 runs %SystemRoot%\\System32\\taskkill.exe first and only falls back to child.kill() on error, non-zero exit with live child, or timeout', async () => {
+  // 1. Happy path: taskkill.exe runs with /PID <pid> /T /F and exits 0 -> child.kill() is NEVER called
+  {
+    const target = createFakeChildProcess(4242);
+    const taskkill = createFakeChildProcess(9001);
+    const spawned: Array<{ cmd: string; args: readonly string[] }> = [];
+    const fakeSpawn = ((cmd: string, args: readonly string[]) => {
+      spawned.push({ cmd, args: [...args] });
+      return taskkill.proc;
+    }) as unknown as typeof spawn;
+
+    killProcessTree(target.proc, 'win32', {
+      graceMs: 80,
+      env: { SystemRoot: 'D:\\WinOS' },
+      spawnFn: fakeSpawn,
+      logger: () => {},
+    });
+
+    assert.equal(spawned.length, 1);
+    assert.equal(spawned[0]!.cmd, 'D:\\WinOS\\System32\\taskkill.exe');
+    assert.deepEqual(spawned[0]!.args, ['/PID', '4242', '/T', '/F']);
+    assert.equal(target.killCalls.length, 0, 'child.kill() must NOT run immediately after spawning taskkill');
+
+    taskkill.setExitCode(0);
+    taskkill.emitter.emit('exit', 0, null);
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(target.killCalls.length, 0, 'child.kill() must NOT run after taskkill exits 0');
+  }
+
+  // 2. Async spawn error on taskkill.exe -> triggers fallback child.kill()
+  {
+    const target = createFakeChildProcess(4243);
+    const taskkill = createFakeChildProcess(9002);
+    const logged: string[] = [];
+    const fakeSpawn = (() => taskkill.proc) as unknown as typeof spawn;
+
+    killProcessTree(target.proc, 'win32', {
+      graceMs: 200,
+      env: { SystemRoot: 'C:\\Windows' },
+      spawnFn: fakeSpawn,
+      logger: (msg) => logged.push(msg),
+    });
+
+    assert.equal(target.killCalls.length, 0);
+    taskkill.emitter.emit('error', Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
+    assert.equal(target.killCalls.length, 1, 'child.kill() must run when taskkill emits error');
+    assert.equal(logged.length, 1);
+  }
+
+  // 3. Synchronous spawn throw -> triggers fallback child.kill()
+  {
+    const target = createFakeChildProcess(4244);
+    const fakeSpawn = (() => {
+      throw new Error('spawn EACCES');
+    }) as unknown as typeof spawn;
+
+    killProcessTree(target.proc, 'win32', {
+      graceMs: 200,
+      env: {},
+      spawnFn: fakeSpawn,
+      logger: () => {},
+    });
+
+    assert.equal(target.killCalls.length, 1, 'child.kill() must run when taskkill throws synchronously');
+  }
+
+  // 4. Non-zero taskkill exit while child is still alive -> triggers fallback child.kill()
+  {
+    const target = createFakeChildProcess(4245);
+    const taskkill = createFakeChildProcess(9003);
+    const fakeSpawn = (() => taskkill.proc) as unknown as typeof spawn;
+
+    killProcessTree(target.proc, 'win32', {
+      graceMs: 200,
+      env: { SystemRoot: 'C:\\Windows' },
+      spawnFn: fakeSpawn,
+      logger: () => {},
+    });
+
+    assert.equal(target.killCalls.length, 0);
+    taskkill.setExitCode(1);
+    taskkill.emitter.emit('exit', 1, null);
+    assert.equal(target.killCalls.length, 1, 'child.kill() must run when taskkill exits non-zero while child is alive');
+  }
+
+  // 5. Non-zero taskkill exit after child has already exited -> does NOT call child.kill()
+  {
+    const target = createFakeChildProcess(4246);
+    const taskkill = createFakeChildProcess(9004);
+    const fakeSpawn = (() => taskkill.proc) as unknown as typeof spawn;
+
+    killProcessTree(target.proc, 'win32', {
+      graceMs: 200,
+      env: { SystemRoot: 'C:\\Windows' },
+      spawnFn: fakeSpawn,
+      logger: () => {},
+    });
+
+    target.setExitCode(0);
+    target.emitter.emit('exit', 0, null);
+    taskkill.setExitCode(128);
+    taskkill.emitter.emit('exit', 128, null);
+    assert.equal(target.killCalls.length, 0, 'child.kill() must NOT run when child already exited');
+  }
+
+  // 6. Hanging taskkill exceeds bounded grace period while child stays alive -> triggers fallback child.kill()
+  {
+    const target = createFakeChildProcess(4247);
+    const taskkill = createFakeChildProcess(9005);
+    const fakeSpawn = (() => taskkill.proc) as unknown as typeof spawn;
+
+    killProcessTree(target.proc, 'win32', {
+      graceMs: 40,
+      env: { SystemRoot: 'C:\\Windows' },
+      spawnFn: fakeSpawn,
+      logger: () => {},
+    });
+
+    assert.equal(target.killCalls.length, 0);
+    await new Promise((r) => setTimeout(r, 90));
+    assert.equal(target.killCalls.length, 1, 'child.kill() must run after bounded grace period when taskkill hangs');
+  }
+});
+
+test('defaultExecWsl preserves WSL_UTF8=1, decodes UTF-16LE output, and aborts/times out cleanly with process-tree cleanup', async () => {
+  // 1. Preserves WSL_UTF8=1 and decodes UTF-16LE stdout
+  const okRes = await defaultExecWsl(
+    process.execPath,
+    [
+      '-e',
+      "process.stdout.write(Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('WSL_UTF8=' + process.env.WSL_UTF8 + '\\r\\n', 'utf16le')]));",
+    ],
+    5_000,
+  );
+  assert.equal(okRes.stdout, 'WSL_UTF8=1\n');
+
+  // 2. Decodes UTF-16LE stderr on non-zero exit
+  await assert.rejects(
+    () =>
+      defaultExecWsl(
+        process.execPath,
+        [
+          '-e',
+          "process.stderr.write(Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('ERROR_FILE_EXISTS\\r\\n', 'utf16le')])); process.exit(1);",
+        ],
+        5_000,
+      ),
+    (err: unknown) => {
+      const e = err as Error & { stderr?: string; code?: number };
+      assert.match(e.message, /ERROR_FILE_EXISTS/);
+      assert.equal(e.stderr, 'ERROR_FILE_EXISTS\n');
+      assert.equal(e.code, 1);
+      return true;
+    },
+  );
+
+  // 3. Pre-aborted AbortSignal rejects immediately without spawning
+  const preAborted = new AbortController();
+  preAborted.abort();
+  await assert.rejects(
+    () => defaultExecWsl(process.execPath, ['-e', 'setInterval(() => {}, 10000)'], 30_000, preAborted.signal),
+    (err: unknown) => {
+      const e = err as { name?: string; code?: string };
+      return e.name === 'AbortError' || e.code === 'ABORT_ERR';
+    },
+  );
+
+  // 4. In-flight AbortSignal rejects immediately and terminates child + grandchild process tree
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-exec-wsl-abort-'));
+  const pidFile = join(dir, 'pids.json');
+  try {
+    const hangScript = `
+      const fs = require('node:fs');
+      const { spawn } = require('node:child_process');
+      const grand = spawn(process.execPath, ['-e', 'setInterval(() => {}, 10000);'], {
+        stdio: ['ignore', 'inherit', 'inherit'],
+      });
+      fs.writeFileSync(${JSON.stringify(pidFile)}, JSON.stringify({ childPid: process.pid, grandPid: grand.pid }));
+      setInterval(() => {}, 10000);
+    `;
+    const ac = new AbortController();
+    const promise = defaultExecWsl(process.execPath, ['-e', hangScript], 30_000, ac.signal);
+
+    // Wait until the child writes its PIDs
+    const waitDeadline = Date.now() + 3_000;
+    while (!existsSync(pidFile) && Date.now() < waitDeadline) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(existsSync(pidFile), true, 'child should have written pidFile before abort');
+
+    const abortAt = Date.now();
+    ac.abort();
+    await assert.rejects(
+      () => promise,
+      (err: unknown) => {
+        const e = err as { name?: string; code?: string };
+        return e.name === 'AbortError' || e.code === 'ABORT_ERR';
+      },
+    );
+    const abortLatencyMs = Date.now() - abortAt;
+    assert.ok(abortLatencyMs < 1_000, `abort should reject immediately, took ${abortLatencyMs}ms`);
+
+    const { childPid, grandPid } = JSON.parse(readFileSync(pidFile, 'utf8')) as {
+      childPid: number;
+      grandPid: number;
+    };
+    assert.equal(await waitForPidExit(childPid, 3_000), true, 'aborted child must exit');
+    assert.equal(await waitForPidExit(grandPid, 3_000), true, 'aborted grandchild must exit');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  // 5. Timeout rejects with ETIMEDOUT and terminates spawned process
+  await assert.rejects(
+    () => defaultExecWsl(process.execPath, ['-e', 'setInterval(() => {}, 10000);'], 150),
+    (err: unknown) => {
+      const e = err as HostCommandError;
+      assert.equal(e.timedOut, true);
+      assert.equal(e.killed, true);
+      assert.equal(e.code, 'ETIMEDOUT');
+      assert.match(e.message, /wsl\.exe timed out after 150ms/);
+      return true;
+    },
+  );
+});
+
+test('WslVmDriver.ensureSystemStarted and loadImageArchive forward AbortSignal, clean up staged import, and skip retry on abort', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-wsl-abort-driver-'));
+  try {
+    // 1. ensureSystemStarted forwards AbortSignal to --set-default-version 2 and rejects on abort
+    let seenStartSignal: AbortSignal | undefined;
+    const startController = new AbortController();
+    const startDriver = new WslVmDriver({
+      baseDataDir: dir,
+      execWsl: async (args, _timeoutMs, signal) => {
+        if (args[0] === '--status') {
+          return { stdout: 'Default Version: 2\n', stderr: '' };
+        }
+        if (args[0] === '--set-default-version') {
+          seenStartSignal = signal;
+          return new Promise((_resolve, reject) => {
+            signal?.addEventListener(
+              'abort',
+              () => {
+                reject(
+                  Object.assign(new Error('The operation was aborted'), {
+                    name: 'AbortError',
+                    code: 'ABORT_ERR',
+                  }),
+                );
+              },
+              { once: true },
+            );
+          });
+        }
+        return { stdout: '', stderr: '' };
+      },
+    });
+
+    const startPromise = startDriver.ensureSystemStarted(startController.signal);
+    const startWaitDeadline = Date.now() + 2_000;
+    while (!seenStartSignal && Date.now() < startWaitDeadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(seenStartSignal, startController.signal);
+    startController.abort();
+    await assert.rejects(
+      () => startPromise,
+      (err: unknown) => {
+        const e = err as { name?: string; code?: string };
+        return e.name === 'AbortError' || e.code === 'ABORT_ERR';
+      },
+    );
+
+    // 2. loadImageArchive forwards AbortSignal, skips ERROR_FILE_EXISTS retry on abort, and cleans up staged distro
+    const calls: Array<{ args: string[]; signal?: AbortSignal }> = [];
+    let stagedDistro = '';
+    let stagedDir = '';
+    const importController = new AbortController();
+    const importDriver = new WslVmDriver({
+      baseDataDir: dir,
+      execWsl: async (args, _timeoutMs, signal) => {
+        calls.push({ args: [...args], signal });
+        if (args[0] === '--list' && args[1] === '--quiet') {
+          return { stdout: 'Ubuntu\n', stderr: '' };
+        }
+        if (args[0] === '--import') {
+          stagedDistro = args[1]!;
+          stagedDir = args[2]!;
+          return new Promise((_resolve, reject) => {
+            signal?.addEventListener(
+              'abort',
+              () => {
+                // Intentionally include ERROR_FILE_EXISTS in message to prove retry branch is skipped when signal.aborted is true
+                reject(
+                  Object.assign(new Error('Aborted during ERROR_FILE_EXISTS'), {
+                    name: 'AbortError',
+                    code: 'ABORT_ERR',
+                  }),
+                );
+              },
+              { once: true },
+            );
+          });
+        }
+        return { stdout: '', stderr: '' };
+      },
+    });
+
+    const importPromise = importDriver.loadImageArchive(join(dir, 'rootfs.tar.gz'), importController.signal);
+    const importWaitDeadline = Date.now() + 2_000;
+    while (!stagedDistro && Date.now() < importWaitDeadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.ok(stagedDistro, 'expected staged distro import to start');
+    assert.equal(existsSync(stagedDir), true);
+
+    importController.abort();
+    await assert.rejects(
+      () => importPromise,
+      (err: unknown) => {
+        const e = err as { name?: string; code?: string };
+        return e.name === 'AbortError' || e.code === 'ABORT_ERR';
+      },
+    );
+
+    const importCalls = calls.filter((c) => c.args[0] === '--import');
+    assert.equal(importCalls.length, 1, 'must NOT trigger a second --import attempt after abort');
+    assert.equal(importCalls[0]!.signal, importController.signal);
+    assert.ok(calls.some((c) => c.args[0] === '--terminate' && c.args[1] === stagedDistro));
+    assert.ok(calls.some((c) => c.args[0] === '--unregister' && c.args[1] === stagedDistro));
+    assert.equal(existsSync(stagedDir), false, 'aborted staged directory must be cleaned up');
+  } finally {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('RuntimeBootstrapManager.start with forceRetry aborts an in-flight WSL2 import immediately and completes replacement run', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-wsl-force-retry-'));
+  try {
+    const payload = Buffer.from('fake-wsl-rootfs-archive-bytes');
+    const sha256 = createHash('sha256').update(payload).digest('hex');
+    let importAttempts = 0;
+    let firstImportStarted = false;
+    let firstImportAborted = false;
+    let firstStagedDistro = '';
+    const wslCalls: string[][] = [];
+
+    const driver = new WslVmDriver({
+      baseDataDir: join(dir, 'data'),
+      workspaceDir: join(dir, 'space'),
+      execWsl: async (args, _timeoutMs, signal) => {
+        wslCalls.push([...args]);
+        if (args[0] === '--status') {
+          return { stdout: 'Default Version: 2\n', stderr: '' };
+        }
+        if (args[0] === '--list' && args[1] === '--quiet') {
+          return { stdout: 'Ubuntu\n', stderr: '' };
+        }
+        if (args[0] === '--import') {
+          importAttempts += 1;
+          if (importAttempts === 1) {
+            firstImportStarted = true;
+            firstStagedDistro = args[1]!;
+            // Simulate a 300-second stalled wsl.exe --import that respects AbortSignal
+            return new Promise((_resolve, reject) => {
+              const timer = setTimeout(() => {
+                reject(new Error('wsl.exe timed out after 300000ms'));
+              }, 300_000);
+              timer.unref();
+              signal?.addEventListener(
+                'abort',
+                () => {
+                  clearTimeout(timer);
+                  firstImportAborted = true;
+                  reject(
+                    Object.assign(new Error('The operation was aborted'), {
+                      name: 'AbortError',
+                      code: 'ABORT_ERR',
+                    }),
+                  );
+                },
+                { once: true },
+              );
+            });
+          }
+          return { stdout: '', stderr: '' };
+        }
+        return { stdout: '', stderr: '' };
+      },
+    });
+    driver.ensureRunning = async () => ({
+      runtime: 'wsl2',
+      vmName: driver.distroName,
+      image: driver.image,
+      workspaceDir: join(dir, 'space'),
+      vmRunning: true,
+      waylandReady: true,
+      apps: [],
+    });
+
+    const fakeFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith('manifest.json')) {
+        return new Response(
+          JSON.stringify({
+            image: 'hi0-runtime:v1',
+            version: '1.0.0',
+            url: 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-amd64-rootfs.tar.gz',
+            platforms: {
+              [`linux/${driver.guestArch}:wsl-rootfs`]: {
+                arch: driver.guestArch,
+                format: 'wsl-rootfs',
+                url: 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-amd64-rootfs.tar.gz',
+                sizeBytes: payload.length,
+                sha256,
+                compression: 'gzip',
+              },
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(payload, {
+        status: 200,
+        headers: { 'Content-Length': String(payload.length) },
+      });
+    };
+
+    const mgr = new RuntimeBootstrapManager({
+      driver,
+      cacheDir: join(dir, 'cache'),
+      manifestUrl: 'https://dl.hi0.app/runtime/v1/manifest.json',
+      fetchFn: fakeFetch,
+    });
+
+    const firstRunPromise = mgr.start();
+    const waitDeadline = Date.now() + 3_000;
+    while (!firstImportStarted && Date.now() < waitDeadline) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(firstImportStarted, true, 'first WSL2 import should be in-flight');
+
+    const retryStartedAt = Date.now();
+    const retrySnap = await mgr.start({ forceRetry: true });
+    const retryElapsedMs = Date.now() - retryStartedAt;
+
+    await firstRunPromise;
+    assert.equal(firstImportAborted, true, 'forceRetry must abort the in-flight WSL2 import');
+    assert.ok(retryElapsedMs < 5_000, `forceRetry must complete promptly, took ${retryElapsedMs}ms`);
+    assert.equal(importAttempts, 2, 'replacement run should execute a fresh import');
+    assert.equal(retrySnap.phase, 'ready');
+    assert.equal(retrySnap.ready, true);
+    assert.ok(
+      wslCalls.some((c) => c[0] === '--unregister' && c[1] === firstStagedDistro),
+      'aborted first staged distro must be cleaned up',
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});

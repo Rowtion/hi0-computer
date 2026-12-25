@@ -2030,8 +2030,10 @@ fn try_handle_vault_cli(cli_args: &[String]) -> Option<i32> {
 
     match action {
         "get" => {
-            let Ok(ciphertext) = fs::read(&blob_path) else {
-                return Some(2);
+            let ciphertext = match fs::read(&blob_path) {
+                Ok(bytes) => bytes,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Some(2),
+                Err(_) => return Some(1),
             };
             let Ok(plaintext) = win32::dpapi_unprotect(&ciphertext) else {
                 return Some(1);
@@ -2119,6 +2121,7 @@ impl WebViewFactory {
         let popup_hub_state = Arc::clone(&self.hub_state);
 
         let mut builder = WebViewBuilder::with_web_context(&mut self.web_context)
+            .with_autoplay(true)
             .with_background_color(ThemePreference::webview_background_rgba(is_dark))
             .with_initialization_script_for_main_only(NATIVE_BRIDGE_INIT_SCRIPT, true)
             .with_devtools(cfg!(debug_assertions))

@@ -86,6 +86,7 @@
   "outputs.search.noResults": "No outputs matching “{{query}}”",
   "outputs.search.emptyHint": "Try a shorter keyword, file extension, or agent name",
   "outputs.empty.declared": "Final deliverables declared by agents appear here",
+  "outputs.empty.declaredHint": "Start a new task or run an agent to generate reports, charts, and workspace files.",
   "outputs.gallery.allCategories": "All",
   "outputs.gallery.allAgents": "All Agents",
   "outputs.gallery.agentFilterAria": "Filter by agent",
@@ -230,5 +231,9 @@
   "outputs.upload.toastSavedTitle": "Uploaded to /workspace/input",
   "outputs.upload.toastSavedManyTitle": "Uploaded {{count}} files",
   "outputs.upload.toastFailedTitle": "File upload failed",
-  "outputs.upload.toastPartialTitle": "Uploaded {{uploaded}} of {{total}} files"
+  "outputs.upload.toastPartialTitle": "Uploaded {{uploaded}} of {{total}} files",
+  "activity.historyPanel.copyStepInputAria": "Copy step input",
+  "activity.historyPanel.copyStepOutputAria": "Copy step output",
+  "activity.managed.showThoughtAria": "Show reasoning",
+  "activity.managed.hideThoughtAria": "Hide reasoning"
 }

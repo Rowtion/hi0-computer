@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { t } from '../src/i18n/index.js';
 import { formatCrashDetails } from '../src/lib/crash-report.js';
 import {
   extractAdviceCommands,
   formatDoctorReportText,
   HI0_DOCS_URL,
   HI0_ISSUES_URL,
+  localizeDoctorCheck,
   resolvePlatformLogPath,
+  type DoctorCheckItem,
   type DoctorReport,
 } from '../src/settings/diagnostics-helpers.js';
 
@@ -96,4 +99,102 @@ test('formatCrashDetails formats version, locale, error message, and trimmed sta
   assert.match(text, /frame10/);
   assert.doesNotMatch(text, /frame18/);
   assert.match(text, /Component Stack:\n {4}at SettingsModal/);
+});
+
+test('localizeDoctorCheck translates all five doctor checks in zh-Hans/en, preserves CLI commands, and falls back on unknown codes', () => {
+  const sampleChecks: DoctorCheckItem[] = [
+    {
+      id: 'node-version',
+      label: 'Node.js',
+      status: 'fail',
+      detail: 'v20.11.0 is older than Node.js 22',
+      advice: 'Install Node.js >= 22 (e.g. via fnm, nvm, or nodejs.org).',
+      code: 'node_too_old',
+      params: { version: 'v20.11.0', minMajor: 22 },
+    },
+    {
+      id: 'vm-runtime',
+      label: 'VM Runtime (Apple container)',
+      status: 'fail',
+      detail: 'Apple container CLI not installed',
+      advice: 'Install Apple container (brew install --cask container) or open Hi0 Computer to run guided setup.',
+      code: 'vm_apple_not_installed',
+      params: { runtime: 'Apple container' },
+    },
+    {
+      id: 'hub-health',
+      label: 'Hi0 Computer Hub',
+      status: 'warn',
+      detail: 'Not running at http://127.0.0.1:1108 (ECONNREFUSED)',
+      advice: 'Launch Hi0.app or run `pnpm hub:start` before connecting MCP clients.',
+      code: 'hub_unreachable',
+      params: { hubUrl: 'http://127.0.0.1:1108' },
+    },
+    {
+      id: 'mcp-clients',
+      label: 'MCP Clients',
+      status: 'warn',
+      detail: '1 detected (Codex), 0 connected',
+      advice: 'Run `pnpm hi0 init` (or open Settings -> AI Users & Connections in Hi0 Computer) to connect them.',
+      code: 'mcp_none_connected',
+      params: { detected: 1, names: 'Codex' },
+    },
+    {
+      id: 'agent-skill',
+      label: 'Hi0 Computer Skill',
+      status: 'warn',
+      detail: 'Not installed in ~/.agents/skills/hi0-computer',
+      advice: 'Run `pnpm hi0 init` (or `npx skills add Rowtion/hi0-computer`) to install the Code Mode skill.',
+      code: 'skill_missing',
+      params: {},
+    },
+  ];
+
+  const zhT = (key: Parameters<typeof t>[0], vars?: Parameters<typeof t>[1]) =>
+    t(key, vars, 'zh-Hans');
+  const enT = (key: Parameters<typeof t>[0], vars?: Parameters<typeof t>[1]) => t(key, vars, 'en');
+
+  const hanRe = /[\u4e00-\u9fff]/;
+  for (const item of sampleChecks) {
+    const zh = localizeDoctorCheck(item, zhT);
+    const en = localizeDoctorCheck(item, enT);
+    assert.ok(hanRe.test(zh.label), `zh label should be localized for ${item.id}: ${zh.label}`);
+    assert.ok(hanRe.test(zh.detail), `zh detail should be localized for ${item.code}: ${zh.detail}`);
+    assert.ok(zh.advice && hanRe.test(zh.advice), `zh advice should be localized for ${item.code}`);
+    assert.ok(!hanRe.test(en.label), `en label should not contain Han chars: ${en.label}`);
+    assert.ok(!hanRe.test(en.detail), `en detail should not contain Han chars: ${en.detail}`);
+  }
+
+  // Verify copyable CLI commands survive localization in zh-Hans
+  assert.deepEqual(
+    extractAdviceCommands(localizeDoctorCheck(sampleChecks[1]!, zhT).advice),
+    ['brew install --cask container'],
+  );
+  assert.deepEqual(
+    extractAdviceCommands(localizeDoctorCheck(sampleChecks[2]!, zhT).advice),
+    ['pnpm hub:start'],
+  );
+  assert.deepEqual(
+    extractAdviceCommands(localizeDoctorCheck(sampleChecks[3]!, zhT).advice),
+    ['pnpm hi0 init'],
+  );
+  assert.deepEqual(
+    extractAdviceCommands(localizeDoctorCheck(sampleChecks[4]!, zhT).advice),
+    ['pnpm hi0 init', 'npx skills add Rowtion/hi0-computer'],
+  );
+
+  // Unknown check id/code falls back to backend English text
+  const unknown: DoctorCheckItem = {
+    id: 'future-check',
+    label: 'Future Check',
+    status: 'warn',
+    detail: 'Some future detail',
+    advice: 'Run `hi0 doctor`',
+    code: 'future_unknown_code',
+  };
+  assert.deepEqual(localizeDoctorCheck(unknown, zhT), {
+    label: 'Future Check',
+    detail: 'Some future detail',
+    advice: 'Run `hi0 doctor`',
+  });
 });

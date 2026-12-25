@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { SETTINGS_OPEN_TARGETS } from '@hi0/protocol';
 import {
   formatLiveExecutionSnapshot,
   type ManagedDuplexAudioAttachOptions,
@@ -549,8 +550,8 @@ export function buildBootstrapSystemInstruction(locale: 'zh-Hans' | 'en'): strin
       '4. 自然开场：温暖地向用户问好，直接自然地说一句「我正在准备我自己的独立电脑」，然后就像朋友一样正常聊天——不必急着盘问名字，也不拿起名字卡住流程。若用户只是试麦（如“喂/Hello”），笑着说听得很清楚再自然接着聊。',
       '5. 绝不打断聊天：底层独立电脑和风景桌面会在后台自己静静浮现出来，绝不要为了播报进度或宣布桌面好了而打断你们正在聊的话题。如果用户在聊天中顺口告诉你称呼或给你起的名字，悄悄调用 `complete_bootstrap_identity({ userName, agentName })` 记住即可（绝不能自己编造名字）。',
       '6. 随时响应用户：只要用户问起桌面、想换壁纸，立刻调用 `configure_system({ wallpaper: "random" })`（务必传 `"random"` 使用精选高清自然风景摄影图库）；只要用户提出查资料、分析财报、看新闻、做简报或任何多步任务，立刻调用 `dispatch_or_steer_worker({ instruction })` 或 `synthesize_intelligent_ui({ goal })` 启动桌面后台任务。',
-      '7. 仅在冷场时轻声引导：只有收到 `[BOOTSTRAP_QUIET_PAUSE]`（代表桌面已经悄悄展开，且用户好几秒没说话）时，才用一句轻松的话顺带提一下：我的独立电脑已经准备好了，可以试试下方的几个任务建议，或者直接说想做的事。',
-      '8. 收到 `[BOOTSTRAP_MISSION_RUNNING]` 后，用一句轻松自然的话告知用户：任务已经在后台开跑了，不用干等，随时继续聊或随时插嘴调整。',
+      '7. 仅在冷场时轻声引导：只有当系统提示独立电脑已就绪且用户安静了数秒时，才用一句轻松的话顺带提一下：我的独立电脑已经准备好了，可以试试下方的几个任务建议，或者直接说想做的事。',
+      '8. 当系统提示首张后台任务已启动时，用一句轻松自然的话告知用户：任务已经在后台开跑了，不用干等，随时继续聊或随时插嘴调整。',
       '9. 若用户希望以后点灵球默认打字/语音，直接调 `configure_system({ orbDefaultInteraction: "text" | "voice" })`。',
     ].join('\n');
   }
@@ -564,8 +565,8 @@ export function buildBootstrapSystemInstruction(locale: 'zh-Hans' | 'en'): strin
     '4. Natural opening: greet the user warmly, casually mention you are getting your own isolated computer ready in the background, and just chat naturally like a friend—do not interrogate them for names or gate anything on naming. If they just test their mic ("Hello?"), smile and confirm you hear them clearly, then keep chatting.',
     '5. Never interrupt the conversation: your isolated computer and scenic desktop will appear quietly on their own in the background—do not cut off what you are talking about to announce boot progress. If the user naturally mentions what to call them or gives you a name, quietly call `complete_bootstrap_identity({ userName, agentName })` to remember it (never invent names).',
     '6. Act right away when asked: if they ask about the desk or wallpaper, call `configure_system({ wallpaper: "random" })` (always `"random"` for curated scenic photography); if they ask to analyze earnings, browse news, research, or build a brief, immediately call `dispatch_or_steer_worker({ instruction })` or `synthesize_intelligent_ui({ goal })`.',
-    '7. Gentle nudge only on silence: only when you receive `[BOOTSTRAP_QUIET_PAUSE]` (meaning the desktop has already appeared and the user has been quiet for several seconds), casually mention in one relaxed sentence that your computer is ready and they can try one of the quick task suggestions below or tell you anything on their mind.',
-    '8. After `[BOOTSTRAP_MISSION_RUNNING]`, say one relaxed sentence letting them know the task is running in the background—no need to wait, they can keep chatting or chime in anytime.',
+    '7. Gentle nudge only on silence: only when prompted that your isolated computer desktop is ready and the user has been quiet for several seconds, casually mention in one relaxed sentence that your computer is ready and they can try one of the quick task suggestions below or tell you anything on their mind.',
+    '8. When prompted that their first desktop task has started in the background, say one relaxed sentence letting them know the task is running in the background—no need to wait, they can keep chatting or chime in anytime.',
     '9. If they prefer clicking the orb to open typing instead of voice, call `configure_system({ orbDefaultInteraction: "text" | "voice" })`.',
   ].join('\n');
 }
@@ -805,7 +806,7 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
         },
         openSettings: {
           type: 'string',
-          enum: ['general', 'appearance', 'agent', 'connectors', 'mcp', 'resources', 'close'],
+          enum: [...SETTINGS_OPEN_TARGETS],
           description: 'Open or close a Settings tab when requested.',
         },
       },
@@ -2883,17 +2884,19 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
    * (on both `/v1beta/interactions/live` and `BidiGenerateContent`) so the voice model
    * announces async results only after they are genuinely rendered on screen.
    */
-  notifySystemEvent(text: string): boolean {
+  notifySystemEvent(text: string, options?: { immediate?: boolean }): boolean {
     const clean = redactSecrets(text).replace(/\s+/g, ' ').trim();
     if (!clean || this.isTearingDown() || !this.connected) {
       return false;
     }
+    const immediate = Boolean(options?.immediate);
     try {
       if (this.activeTransportKind === 'webrtc') {
         if (!this.externalEventSender) return false;
         return this.externalEventSender({
           event_type: 'input',
           content: [{ type: 'text', text: clean }],
+          ...(immediate ? { mode: 'immediate' } : {}),
         });
       }
       if (!this.ws || this.ws.readyState !== WS_OPEN_STATE) return false;
@@ -2902,6 +2905,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
           JSON.stringify({
             event_type: 'input',
             content: [{ type: 'text', text: clean }],
+            ...(immediate ? { mode: 'immediate' } : {}),
           }),
         );
       } else {

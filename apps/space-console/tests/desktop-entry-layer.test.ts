@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { register } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { GuestAppInfo } from '../src/app-catalog';
@@ -400,4 +400,221 @@ test('GlassCard forwards disabled to GlassLayer and DesktopEntryLayer disables b
   assert.match(recededHtml, /data-entry="tasks"/);
   assert.match(recededHtml, /data-entry="apps"/);
 });
+
+test('GLASS_CSS and GlassLayer enforce forced-colors and prefers-reduced-transparency fallbacks', async () => {
+  const { GLASS_CSS, GlassLayer } = await import('../src/components/liquid-glass/glass-layer');
+
+  assert.match(
+    GLASS_CSS,
+    /@media\s*\(\s*forced-colors\s*:\s*active\s*\)/,
+    'GLASS_CSS must include @media (forced-colors: active) fallback rules',
+  );
+  assert.match(GLASS_CSS, /background\s*:\s*Canvas\s*!important/);
+  assert.match(GLASS_CSS, /color\s*:\s*CanvasText\s*!important/);
+  assert.match(GLASS_CSS, /border\s*:\s*1px solid CanvasText\s*!important/);
+  assert.match(GLASS_CSS, /canvas\[data-glass-canvas\]\s*\{\s*display\s*:\s*none\s*!important\s*\}/);
+
+  const layerSrc = readFileSync(
+    resolve(consoleRoot, 'src/components/liquid-glass/glass-layer.tsx'),
+    'utf8',
+  );
+  assert.match(layerSrc, /matchMedia\(\s*['"]\(prefers-reduced-transparency:\s*reduce\)['"]\s*\)/);
+  assert.match(layerSrc, /matchMedia\(\s*['"]\(forced-colors:\s*active\)['"]\s*\)/);
+  assert.match(layerSrc, /addEventListener\(\s*['"]change['"]/);
+
+  const html = renderToStaticMarkup(React.createElement(GlassLayer, { material: 'clear' }));
+  assert.match(html, /data-glass-canvas=""/);
+});
+
+test('GlassCard enforces minimum contrast tint floors and DesktopEntryLayer avoids 0.08 tint', async () => {
+  const { GlassCard } = await import('../src/components/liquid-glass/glass-card');
+  const { GlassLayer } = await import('../src/components/liquid-glass/glass-layer');
+  const { DesktopEntryLayer } = await import('../src/managed-agent/DesktopEntryLayer');
+
+  // Default GlassCard preserves 0.85 light and 0.62 dark tints
+  const defaultTree = captureElementTree(GlassCard, { children: 'Default card' });
+  const defaultLayer = collectElementsByType(defaultTree, GlassLayer)[0];
+  assert.equal(defaultLayer.props.tint, 0.85);
+  assert.equal(defaultLayer.props.optics?.dark?.tint, 0.62);
+
+  // Low tint values like 0.08 are clamped up to contrast-safe floors
+  const clampedTree = captureElementTree(GlassCard, {
+    tint: 0.08,
+    optics: { dark: { tint: 0.08 } },
+    children: 'Clamped card',
+  });
+  const clampedLayer = collectElementsByType(clampedTree, GlassLayer)[0];
+  assert.ok((clampedLayer.props.tint ?? 0) >= 0.72, `expected light tint >= 0.72, got ${clampedLayer.props.tint}`);
+  assert.ok(
+    (clampedLayer.props.optics?.dark?.tint ?? 0) >= 0.62,
+    `expected dark tint >= 0.62, got ${clampedLayer.props.optics?.dark?.tint}`,
+  );
+
+  // DesktopEntryLayer passes readable tint values (>= 0.62) in both dark and light tones
+  for (const wallpaperTone of ['dark', 'light'] as const) {
+    const tree = captureElementTree(DesktopEntryLayer, {
+      visible: true,
+      wallpaperTone,
+      sessions: [],
+      outputs: [],
+      unseenOutputsCount: 0,
+      apps: [],
+      onOpenTaskHistory: () => undefined,
+      onOpenLaunchpad: () => undefined,
+    });
+    const cards = collectElementsByType(tree, GlassCard);
+    assert.equal(cards.length, 2);
+    for (const card of cards) {
+      assert.ok(
+        (card.props.tint ?? 0) >= 0.62,
+        `DesktopEntryLayer (${wallpaperTone}) glassTint must be >= 0.62, got ${card.props.tint}`,
+      );
+    }
+  }
+});
+
+test('desktop-entries.css and managed-stage.css meet WCAG reduced-transparency and widget border contrast', async () => {
+  const checkScriptUrl = pathToFileURL(
+    resolve(consoleRoot, '../../packages/design-system/scripts/check-design-system.mjs'),
+  ).href;
+  const { contrastRatio } = (await import(checkScriptUrl)) as {
+    contrastRatio: (a: string, b: string, backdrop?: string | null) => number;
+  };
+
+  const entriesCss = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/desktop-entries.css'),
+    'utf8',
+  );
+  assert.match(entriesCss, /@media\s*\(\s*prefers-reduced-transparency\s*:\s*reduce\s*\)/);
+  assert.match(entriesCss, /background:\s*var\(--hi0-card\)/);
+  assert.match(entriesCss, /border-color:\s*var\(--hi0-border\)/);
+
+  const stageCss = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/managed-stage.css'),
+    'utf8',
+  );
+  const darkWidgetBorder = stageCss.match(
+    /\.hi0-dwidget\[data-tone='dark'\][\s\S]*?border-color:\s*(rgb\([^)]+\))/,
+  );
+  const lightWidgetBorder = stageCss.match(
+    /\.hi0-dwidget\[data-tone='light'\][\s\S]*?border-color:\s*(rgb\([^)]+\))/,
+  );
+  assert.ok(darkWidgetBorder, 'Dark widget border-color rule must exist');
+  assert.ok(lightWidgetBorder, 'Light widget border-color rule must exist');
+  assert.ok(
+    contrastRatio(darkWidgetBorder[1], 'rgb(13, 20, 30)') >= 3.0,
+    `Dark widget border ${darkWidgetBorder[1]} must be >= 3.0:1`,
+  );
+  assert.ok(
+    contrastRatio(lightWidgetBorder[1], '#FFFFFF') >= 3.0,
+    `Light widget border ${lightWidgetBorder[1]} must be >= 3.0:1`,
+  );
+});
+
+test('SpiritOrbDock keeps typing and settings satellites visible at rest on configured desktops and wires configured hover tooltip', async () => {
+  const { I18nProvider } = await import('../src/i18n');
+  const { SpiritOrbDock } = await import('../src/managed-agent/SpiritOrbDock');
+
+  const baseProps = {
+    visible: true,
+    session: null,
+    streaming: null,
+    lastError: null,
+    onSendPrompt: () => undefined,
+    onCancel: () => undefined,
+    onAnswerQuestion: () => undefined,
+    onCreateNewSession: () => undefined,
+    onOpenFullActivitySession: () => undefined,
+    onOpenAgentSettings: () => undefined,
+    onOpenSystemSettings: () => undefined,
+  };
+
+  // 1. Configured desktop at rest: both satellites are visible & clickable with subtle resting state
+  const configuredHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(SpiritOrbDock, {
+        ...baseProps,
+        configured: true,
+      }),
+    ),
+  );
+  assert.match(
+    configuredHtml,
+    /hi0-spirit-orb-kbd-trigger"[^>]*data-satellite="keyboard"[^>]*data-side="right"[^>]*data-slot="0"[^>]*data-visible="true"[^>]*data-resting="true"/,
+  );
+  assert.match(
+    configuredHtml,
+    /hi0-spirit-orb-settings-trigger"[^>]*data-satellite="settings"[^>]*data-side="left"[^>]*data-slot="0"[^>]*data-visible="true"[^>]*data-resting="true"/,
+  );
+  assert.match(configuredHtml, /title="(?:Type a message|文字输入) \((?:⌘|Ctrl\+)K\)"/);
+  assert.match(configuredHtml, /title="(?:Settings|设置) \((?:⌘|Ctrl\+),\)"/);
+
+  // 2. Dormant (unconfigured) desktop: keyboard trigger omitted, settings trigger hidden at rest
+  const dormantHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(SpiritOrbDock, {
+        ...baseProps,
+        configured: false,
+      }),
+    ),
+  );
+  assert.doesNotMatch(dormantHtml, /hi0-spirit-orb-kbd-trigger/);
+  assert.match(
+    dormantHtml,
+    /hi0-spirit-orb-settings-trigger"[^>]*data-visible="false"/,
+  );
+  assert.doesNotMatch(dormantHtml, /hi0-spirit-orb-settings-trigger"[^>]*data-resting="true"/);
+
+  // 3. Active live voice: satellites hide at rest so visual focus stays on the orb
+  const liveVoiceHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(SpiritOrbDock, {
+        ...baseProps,
+        configured: true,
+        liveVoiceActive: true,
+        liveVoiceStatus: 'listening',
+      }),
+    ),
+  );
+  assert.match(
+    liveVoiceHtml,
+    /hi0-spirit-orb-kbd-trigger"[^>]*data-visible="false"/,
+  );
+  assert.match(
+    liveVoiceHtml,
+    /hi0-spirit-orb-settings-trigger"[^>]*data-visible="false"/,
+  );
+
+  // 4. CSS maintains >=36px hit target and resting contrast via design tokens
+  const stageCss = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/managed-stage.css'),
+    'utf8',
+  );
+  assert.match(
+    stageCss,
+    /\.hi0-spirit-orb-kbd-trigger,\s*\.hi0-spirit-orb-settings-trigger\s*\{[^}]*width:\s*36px;[^}]*height:\s*36px;/,
+  );
+  assert.match(
+    stageCss,
+    /\.hi0-spirit-orb-kbd-trigger\[data-resting='true'\],\s*\.hi0-spirit-orb-settings-trigger\[data-resting='true'\]\s*\{[^}]*opacity:\s*0\.82;/,
+  );
+
+  // 5. Configured hover tooltip uses managed.orb.hoverWakeHint and stays gated off during drag/error/reveal
+  const dockSrc = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/SpiritOrbDock.tsx'),
+    'utf8',
+  );
+  assert.match(dockSrc, /t\('managed\.orb\.hoverWakeHint'\)/);
+  assert.match(
+    dockSrc,
+    /orbHovered\s*&&\s*!dragOffset\s*&&\s*!visibleVoiceError\s*&&\s*!isAbyssOrRevealing/,
+  );
+});
+
 

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useI18n } from '../i18n';
+import { useLiveAnnouncer } from '../ui';
 import {
   computeStreamingRevealDelayMs,
   countCommonPrefixTokens,
@@ -43,6 +44,21 @@ function prefersReducedMotion(): boolean {
   return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 }
 
+const SUBTITLE_SENTENCE_BOUNDARY_RE = /[.!?。！？…]["'”’)\]]*$/;
+const SUBTITLE_SENTENCE_DEBOUNCE_MS = 350;
+const SUBTITLE_SENTENCE_THROTTLE_MS = 800;
+const SUBTITLE_FINAL_THROTTLE_MS = 250;
+
+function extractUnannouncedSubtitleDelta(previousText: string, nextText: string): string {
+  const prev = previousText.trim();
+  const next = nextText.trim();
+  if (!next || prev === next) return '';
+  if (prev && next.startsWith(prev)) {
+    return next.slice(prev.length).trim();
+  }
+  return next;
+}
+
 export function LiveSubtitleOverlay({
   active,
   style,
@@ -58,6 +74,7 @@ export function LiveSubtitleOverlay({
   usePortal = true,
 }: LiveSubtitleOverlayProps) {
   const { t } = useI18n();
+  const { announce } = useLiveAnnouncer();
 
   const tracks = resolveVisibleDualTrackCaptions({
     userCaption,
@@ -81,6 +98,8 @@ export function LiveSubtitleOverlay({
   const revealedRef = useRef(0);
   const lastStepAtRef = useRef(0);
   const rafIdRef = useRef(0);
+  const lastAnnouncedSubtitleRef = useRef('');
+  const subtitleDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const [scrolledTopMask, setScrolledTopMask] = useState(false);
   const [revealState, setRevealState] = useState<{
@@ -99,8 +118,78 @@ export function LiveSubtitleOverlay({
         window.cancelAnimationFrame(rafIdRef.current);
         rafIdRef.current = 0;
       }
+      if (subtitleDebounceRef.current !== null) {
+        clearTimeout(subtitleDebounceRef.current);
+        subtitleDebounceRef.current = null;
+      }
     };
   }, []);
+
+  useEffect(() => {
+    if (subtitleDebounceRef.current !== null) {
+      clearTimeout(subtitleDebounceRef.current);
+      subtitleDebounceRef.current = null;
+    }
+
+    const normalized = displayText.trim();
+    if (!normalized) {
+      lastAnnouncedSubtitleRef.current = '';
+      return;
+    }
+
+    if (isFinal) {
+      const flushFinal = () => {
+        const delta = extractUnannouncedSubtitleDelta(lastAnnouncedSubtitleRef.current, normalized);
+        if (!delta) return;
+        const accepted = announce(delta, {
+          politeness: 'polite',
+          dedupeKey: 'live-subtitle:final',
+          throttleMs: SUBTITLE_FINAL_THROTTLE_MS,
+        });
+        if (accepted !== false) {
+          lastAnnouncedSubtitleRef.current = normalized;
+        } else {
+          subtitleDebounceRef.current = setTimeout(() => {
+            subtitleDebounceRef.current = null;
+            flushFinal();
+          }, SUBTITLE_FINAL_THROTTLE_MS + 10);
+        }
+      };
+      flushFinal();
+      return;
+    }
+
+    if (!SUBTITLE_SENTENCE_BOUNDARY_RE.test(normalized)) {
+      return;
+    }
+
+    const delta = extractUnannouncedSubtitleDelta(lastAnnouncedSubtitleRef.current, normalized);
+    if (!delta) {
+      return;
+    }
+
+    const scheduleSentenceFlush = (delayMs: number) => {
+      subtitleDebounceRef.current = setTimeout(() => {
+        subtitleDebounceRef.current = null;
+        const pendingDelta = extractUnannouncedSubtitleDelta(
+          lastAnnouncedSubtitleRef.current,
+          normalized,
+        );
+        if (!pendingDelta) return;
+        const accepted = announce(pendingDelta, {
+          politeness: 'polite',
+          dedupeKey: 'live-subtitle:sentence',
+          throttleMs: SUBTITLE_SENTENCE_THROTTLE_MS,
+        });
+        if (accepted !== false) {
+          lastAnnouncedSubtitleRef.current = normalized;
+        } else {
+          scheduleSentenceFlush(SUBTITLE_SENTENCE_THROTTLE_MS);
+        }
+      }, delayMs);
+    };
+    scheduleSentenceFlush(SUBTITLE_SENTENCE_DEBOUNCE_MS);
+  }, [announce, displayText, isFinal]);
 
   useEffect(() => {
     targetTokensRef.current = tokens;
@@ -228,13 +317,25 @@ export function LiveSubtitleOverlay({
     backdropOccluded,
   });
 
+  const topOccludedCompact =
+    backdropOccluded &&
+    style.placement === 'top' &&
+    !topBannerVisible &&
+    orbAnchor !== 'top-center';
+
+  const effectiveFontSizePx = topOccludedCompact
+    ? Math.min(style.fontSizePx, 20)
+    : style.fontSizePx;
+
   const topOffsetPx =
     style.placement === 'top'
       ? orbAnchor === 'top-center'
         ? 132
         : topBannerVisible
           ? 70
-          : 54
+          : topOccludedCompact
+            ? 16
+            : 54
       : undefined;
 
   const bottomOffsetPx =
@@ -257,11 +358,11 @@ export function LiveSubtitleOverlay({
       <div
         className="hi0-live-subtitles"
         data-placement={style.placement}
+        data-occluded={topOccludedCompact ? 'true' : undefined}
         data-scrim={palette.scrimTone}
         data-custom-color={style.color !== 'auto' ? 'true' : undefined}
         role="region"
         aria-label={t('managed.subtitles.regionAria')}
-        aria-live="polite"
         style={{
           ...(topOffsetPx !== undefined ? { top: `${topOffsetPx}px` } : {}),
           ...(bottomOffsetPx !== undefined ? { bottom: `${bottomOffsetPx}px` } : {}),
@@ -271,14 +372,14 @@ export function LiveSubtitleOverlay({
           ref={viewportRef}
           className="hi0-live-subtitles__viewport"
           data-scrolled={scrolledTopMask ? 'true' : undefined}
-          style={{ fontSize: `${style.fontSizePx}px` }}
+          style={{ fontSize: `${effectiveFontSizePx}px` }}
         >
           <p
             className="hi0-live-subtitles__line hi0-live-subtitles__line--primary"
             data-speaker={aiTrack.speaker}
             data-final={aiTrack.final ? 'true' : undefined}
             style={{
-              fontSize: `${style.fontSizePx}px`,
+              fontSize: `${effectiveFontSizePx}px`,
               color: palette.primaryColor,
               textShadow: palette.textShadow,
             }}
