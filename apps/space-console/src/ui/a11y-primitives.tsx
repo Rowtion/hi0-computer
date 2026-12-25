@@ -61,6 +61,39 @@ export function ToggleButton({
   return <button type={type} aria-pressed={pressed} {...props} />;
 }
 
+export type DisclosureButtonProps = Omit<
+  ButtonHTMLAttributes<HTMLButtonElement>,
+  'aria-expanded'
+> &
+  (
+    | { 'aria-label': string; 'aria-labelledby'?: string }
+    | { 'aria-label'?: string; 'aria-labelledby': string }
+  ) & {
+    expanded: boolean;
+    controlsId?: string;
+  };
+
+/**
+ * Semantic disclosure button that always exposes its expanded state via `aria-expanded`
+ * and requires an explicit accessible name (`aria-label` or `aria-labelledby`).
+ */
+export const DisclosureButton = forwardRef<HTMLButtonElement, DisclosureButtonProps>(
+  function DisclosureButton(
+    { expanded, controlsId, type = 'button', 'aria-controls': ariaControls, ...props },
+    ref,
+  ) {
+    return (
+      <button
+        type={type}
+        ref={ref}
+        aria-expanded={expanded}
+        aria-controls={controlsId ?? ariaControls}
+        {...props}
+      />
+    );
+  },
+);
+
 export type ChromeButtonProps = ButtonHTMLAttributes<HTMLButtonElement>;
 
 /**
