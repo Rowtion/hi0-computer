@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AnimatePresence,
   LayoutGroup,
@@ -51,11 +51,18 @@ import type {
   LiveWorkspaceOutput,
 } from '../types/activity';
 import { Button, OverlayDialog, Tabs, ToggleButton, Tooltip, useLiveAnnouncer } from '../ui';
+import { lazyWithReload } from '../lib/lazy-with-reload';
+import { loadI18nNamespace } from '../i18n';
 import { ActivityTimeline } from './ActivityTimeline';
-import {
-  DynamicIslandConnectView,
-  type IslandCustomAgentUser,
-} from './DynamicIslandConnectView';
+import { getRegisteredDynamicIslandConnectView } from './connect-view-registry';
+import type { IslandCustomAgentUser } from './DynamicIslandConnectView';
+
+const LazyDynamicIslandConnectView = lazyWithReload(() =>
+  Promise.all([
+    import('./DynamicIslandConnectView'),
+    loadI18nNamespace('settings'),
+  ]).then(([m]) => ({ default: m.DynamicIslandConnectView })),
+);
 import {
   MorphingLabel,
   PixelStatusMatrix,
@@ -1304,14 +1311,25 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                   </div>
 
                   <Tabs.Content value="connect">
-                    <DynamicIslandConnectView
-                      clients={hostMcpClients}
-                      customUsers={customAgentUsers}
-                      onClose={() => onOpenChange(false)}
-                      onManageInSettings={onOpenMcpSettings}
-                      onAgentChanged={onAgentChanged}
-                      hideHeaderBar
-                    />
+                    {(() => {
+                      const RegisteredConnectView = getRegisteredDynamicIslandConnectView();
+                      const ConnectView = RegisteredConnectView ?? LazyDynamicIslandConnectView;
+                      const connectEl = (
+                        <ConnectView
+                          clients={hostMcpClients}
+                          customUsers={customAgentUsers}
+                          onClose={() => onOpenChange(false)}
+                          onManageInSettings={onOpenMcpSettings}
+                          onAgentChanged={onAgentChanged}
+                          hideHeaderBar
+                        />
+                      );
+                      return RegisteredConnectView ? (
+                        connectEl
+                      ) : (
+                        <Suspense fallback={null}>{connectEl}</Suspense>
+                      );
+                    })()}
                   </Tabs.Content>
 
                   <Tabs.Content value="activity">

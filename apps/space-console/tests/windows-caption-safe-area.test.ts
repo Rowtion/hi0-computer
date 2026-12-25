@@ -197,12 +197,16 @@ function buildFixtureHtml(): string {
   const islandCss = readFileSync(resolve(consoleRoot, 'src/agent-island/dynamic-island-morph.css'), 'utf8');
   const handoffCss = readFileSync(resolve(consoleRoot, 'src/security/handoff.css'), 'utf8');
   const managedStageCss = readFileSync(resolve(consoleRoot, 'src/managed-agent/managed-stage.css'), 'utf8');
+  const liveVoiceOverlaysCss = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/live-voice-overlays.css'),
+    'utf8',
+  );
 
   return `<!doctype html>
 <html lang="en" data-theme="dark" data-hi0-shell="windows">
   <head>
     <meta charset="utf-8" />
-    <style>${generatedTokens}\n${tokensCss}\n${globalCss}\n${consoleCss}\n${islandCss}\n${handoffCss}\n${managedStageCss}</style>
+    <style>${generatedTokens}\n${tokensCss}\n${globalCss}\n${consoleCss}\n${islandCss}\n${handoffCss}\n${managedStageCss}\n${liveVoiceOverlaysCss}</style>
   </head>
   <body>
     <div class="hi0-shell-drag-strip" aria-hidden="true"></div>

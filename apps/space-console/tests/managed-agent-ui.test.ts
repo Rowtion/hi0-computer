@@ -674,7 +674,11 @@ test('Managed Agent REST store actions (including live model fetch, 1-click quic
 });
 
 test('Pure Stage First UI, ModelPickerCombobox, CC Switch Provider Cards, and StageModelPopover render cleanly across zh-Hans/en and strictly obey Cloud & Abyss v2.2 matte CSS rules', async () => {
-  const { setLocale } = await import('../src/i18n');
+  const { loadI18nNamespace, setLocale } = await import('../src/i18n');
+  await Promise.all([
+    loadI18nNamespace('settings', 'en'),
+    loadI18nNamespace('settings', 'zh-Hans'),
+  ]);
   const { SpaceIdleHome } = await import('../src/components/SpaceIdleHome');
   const { SpiritOrbDock } = await import('../src/managed-agent/SpiritOrbDock');
   const { ManagedSessionDetailView } = await import('../src/managed-agent/ManagedSessionDetailView');
@@ -1154,6 +1158,8 @@ test('Pure Stage First UI, ModelPickerCombobox, CC Switch Provider Cards, and St
   for (const relCss of [
     'src/settings/agent-models.css',
     'src/managed-agent/managed-stage.css',
+    'src/managed-agent/intelligent-ui.css',
+    'src/managed-agent/live-voice-overlays.css',
     'src/managed-agent/managed-session-view.css',
   ]) {
     const css = readFileSync(resolve(consoleRoot, relCss), 'utf8');
@@ -2295,6 +2301,7 @@ test('Live Voice activation chime synthesizer and full-viewport ambient wake ove
   const { LiveVoiceAmbientOverlay } = await import(
     '../src/managed-agent/LiveVoiceAmbientOverlay.js'
   );
+  await import('../src/managed-agent/LiveVoiceRuntimeBridge.js');
   const { SpiritOrbDock } = await import('../src/managed-agent/SpiritOrbDock.js');
 
   // 1. Acoustic envelope invariants: ultra-brief tactile micro-tap on start (<= 65ms, <= 0.036 gain
@@ -3174,7 +3181,11 @@ test('useManagedAgent accumulates usage and estimated cost on turn.completed and
 });
 
 test('SpiritOrbDock mounts StageModelPopover in panel header, clamps popover within viewport, and Settings exposes single-provider and Gemini Voice controls inline', async () => {
-  const { setLocale } = await import('../src/i18n');
+  const { loadI18nNamespace, setLocale } = await import('../src/i18n');
+  await Promise.all([
+    loadI18nNamespace('settings', 'en'),
+    loadI18nNamespace('settings', 'zh-Hans'),
+  ]);
   const { SpiritOrbDock } = await import('../src/managed-agent/SpiritOrbDock');
   const { computeStagePopoverPosition } = await import('../src/managed-agent/StageModelPopover');
   const { AgentModelsSettingsSection } = await import('../src/settings/AgentModelsSettingsSection');

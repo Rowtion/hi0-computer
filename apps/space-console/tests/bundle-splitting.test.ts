@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 const consoleRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const distDir = resolve(consoleRoot, 'dist');
+const distIndexHtml = resolve(distDir, 'index.html');
+const distAssetsDir = resolve(distDir, 'assets');
 
 function collectSourceFiles(dir: string): string[] {
   const out: string[] = [];
@@ -17,6 +21,34 @@ function collectSourceFiles(dir: string): string[] {
     }
   }
   return out;
+}
+
+function ensureBuiltDist(): void {
+  if (existsSync(distIndexHtml) && existsSync(distAssetsDir)) return;
+  execFileSync('pnpm', ['build'], {
+    cwd: consoleRoot,
+    stdio: 'pipe',
+  });
+}
+
+function extractEagerAssetPaths(indexHtml: string): { js: string[]; css: string[] } {
+  const js: string[] = [];
+  const css: string[] = [];
+
+  for (const m of indexHtml.matchAll(/<script\b[^>]*\bsrc="([^"]+\.js)"/g)) {
+    if (m[1]) js.push(m[1].replace(/^\//, ''));
+  }
+  for (const m of indexHtml.matchAll(/<link\b[^>]*rel="modulepreload"[^>]*\bhref="([^"]+\.js)"/g)) {
+    if (m[1]) js.push(m[1].replace(/^\//, ''));
+  }
+  for (const m of indexHtml.matchAll(/<link\b[^>]*rel="stylesheet"[^>]*\bhref="([^"]+\.css)"/g)) {
+    if (m[1]) css.push(m[1].replace(/^\//, ''));
+  }
+
+  return {
+    js: [...new Set(js)],
+    css: [...new Set(css)],
+  };
 }
 
 test('vite.config.ts splits vendor chunks while preserving wland optimizeDeps and assetsInlineLimit', () => {
@@ -103,14 +135,12 @@ test('App.tsx and WlandStage.tsx lazy-load overlays and browser views without st
 });
 
 test('production dist bundle keeps entry chunk under 500 kB and defers lazy chunks', () => {
-  const distHtmlPath = resolve(consoleRoot, 'dist/index.html');
-  const distAssetsDir = resolve(consoleRoot, 'dist/assets');
-  if (!existsSync(distHtmlPath) || !existsSync(distAssetsDir)) {
+  if (!existsSync(distIndexHtml) || !existsSync(distAssetsDir)) {
     // Allow running unit tests standalone before a production build.
     return;
   }
 
-  const indexHtml = readFileSync(distHtmlPath, 'utf8');
+  const indexHtml = readFileSync(distIndexHtml, 'utf8');
   const assets = readdirSync(distAssetsDir);
 
   const entryMatch = indexHtml.match(/<script[^>]+src="\/assets\/(index-[^"]+\.js)"/);
@@ -139,6 +169,168 @@ test('production dist bundle keeps entry chunk under 500 kB and defers lazy chun
       assert.ok(
         !indexHtml.includes(chunkName),
         `Lazy chunk ${chunkName} must not be eagerly preloaded in dist/index.html`,
+      );
+    }
+  }
+});
+
+test('Production bundle splits voice runtime, generative UI, and settings i18n into lazy async chunks within eager budgets', () => {
+  ensureBuiltDist();
+
+  const indexHtml = readFileSync(distIndexHtml, 'utf8');
+  const eager = extractEagerAssetPaths(indexHtml);
+  const allAssets = readdirSync(distAssetsDir);
+
+  assert.ok(eager.js.length > 0, 'dist/index.html must reference eager JS chunks');
+  assert.ok(eager.css.length > 0, 'dist/index.html must reference eager CSS files');
+
+  // 1. Eager JS & CSS budgets
+  let totalEagerJsBytes = 0;
+  let orbJsPath: string | null = null;
+  let orbJsBytes = 0;
+  const eagerJsContents = new Map<string, string>();
+
+  for (const relPath of eager.js) {
+    const absPath = resolve(distDir, relPath);
+    assert.ok(existsSync(absPath), `Expected eager JS asset to exist: ${relPath}`);
+    const bytes = statSync(absPath).size;
+    totalEagerJsBytes += bytes;
+    eagerJsContents.set(relPath, readFileSync(absPath, 'utf8'));
+    if (/assets\/managed-agent-orb-[^/]+\.js$/.test(relPath)) {
+      orbJsPath = relPath;
+      orbJsBytes = bytes;
+    }
+  }
+
+  assert.ok(orbJsPath, 'Expected managed-agent-orb chunk in eager JS preloads');
+  assert.ok(
+    orbJsBytes < 420 * 1024,
+    `Expected managed-agent-orb JS (${(orbJsBytes / 1024).toFixed(2)} KB) to be < 420 KB uncompressed`,
+  );
+  assert.ok(
+    totalEagerJsBytes < 1650 * 1024,
+    `Expected total eager JS (${(totalEagerJsBytes / 1024).toFixed(2)} KB) to be < 1650 KB uncompressed`,
+  );
+
+  const orbCssPath = eager.css.find((p) => /assets\/managed-agent-orb-[^/]+\.css$/.test(p));
+  assert.ok(orbCssPath, 'Expected managed-agent-orb CSS in dist/index.html');
+  const orbCssBytes = statSync(resolve(distDir, orbCssPath)).size;
+  assert.ok(
+    orbCssBytes < 150 * 1024,
+    `Expected managed-agent-orb CSS (${(orbCssBytes / 1024).toFixed(2)} KB) to drop below 150 KB after extracting voice/IUI CSS`,
+  );
+
+  // 2. Lazy modules & settings.json payloads must NOT appear in managed-agent-orb or any eager chunk
+  const forbiddenEagerMarkers: Array<{ label: string; marker: string; lazyChunkPrefix: string }> = [
+    {
+      label: 'gemini-live-webrtc-client.ts',
+      marker: 'webrtc.connected',
+      lazyChunkPrefix: 'LiveVoiceRuntimeBridge-',
+    },
+    {
+      label: 'live-audio-output.ts',
+      marker: 'createMediaStreamDestination',
+      lazyChunkPrefix: 'LiveVoiceRuntimeBridge-',
+    },
+    {
+      label: 'LiveVoiceAmbientOverlay.tsx',
+      marker: 'hi0-voice-ambient__canvas',
+      lazyChunkPrefix: 'LiveVoiceRuntimeBridge-',
+    },
+    {
+      label: 'LiveSubtitleOverlay.tsx',
+      marker: 'hi0-live-subtitles__scrim',
+      lazyChunkPrefix: 'LiveVoiceRuntimeBridge-',
+    },
+    {
+      label: 'IntelligentUiRenderer.tsx',
+      marker: 'hi0-iui__rangelist-row',
+      lazyChunkPrefix: 'IntelligentUiRenderer-',
+    },
+    {
+      label: '@hi0/protocol/intelligent-ui compiler',
+      marker: 'range-list',
+      lazyChunkPrefix: 'intelligent-ui-compiler-',
+    },
+    {
+      label: 'en/settings.json',
+      marker: 'App Token (xapp-)',
+      lazyChunkPrefix: 'settings-',
+    },
+    {
+      label: 'zh-Hans/settings.json',
+      marker: '应用令牌（xapp-）',
+      lazyChunkPrefix: 'settings-',
+    },
+  ];
+
+  for (const [relPath, content] of eagerJsContents) {
+    for (const { label, marker } of forbiddenEagerMarkers) {
+      assert.equal(
+        content.includes(marker),
+        false,
+        `Eager chunk ${relPath} must not contain lazy ${label} marker "${marker}"`,
+      );
+    }
+  }
+
+  // Confirm each marker actually exists in its target lazy JS chunk (guards against vacuous minification checks)
+  for (const { label, marker, lazyChunkPrefix } of forbiddenEagerMarkers) {
+    const candidateFiles = allAssets.filter(
+      (f) => f.startsWith(lazyChunkPrefix) && f.endsWith('.js'),
+    );
+    const foundInLazy = candidateFiles.some((f) =>
+      readFileSync(resolve(distAssetsDir, f), 'utf8').includes(marker),
+    );
+    assert.equal(
+      foundInLazy,
+      true,
+      `Expected lazy chunk (${lazyChunkPrefix}*.js) to contain ${label} marker "${marker}"`,
+    );
+  }
+
+  // Eager CSS must not contain extracted voice overlay or generative UI stylesheet rules
+  for (const relPath of eager.css) {
+    const css = readFileSync(resolve(distDir, relPath), 'utf8');
+    assert.equal(
+      css.includes('.hi0-voice-ambient'),
+      false,
+      `Eager CSS ${relPath} must not contain extracted .hi0-voice-ambient rules`,
+    );
+    assert.equal(
+      css.includes('.hi0-live-subtitles'),
+      false,
+      `Eager CSS ${relPath} must not contain extracted .hi0-live-subtitles rules`,
+    );
+    assert.equal(
+      css.includes('.hi0-iui__rangelist-row'),
+      false,
+      `Eager CSS ${relPath} must not contain extracted .hi0-iui rules`,
+    );
+  }
+
+  // 3. Expected lazy async chunks must be emitted and NOT preloaded in dist/index.html
+  const eagerSet = new Set([...eager.js, ...eager.css]);
+  const expectedLazyPatterns: Array<{ label: string; re: RegExp; minCount?: number }> = [
+    { label: 'LiveVoiceRuntimeBridge JS', re: /^LiveVoiceRuntimeBridge-[^.]+\.js$/ },
+    { label: 'LiveVoiceRuntimeBridge CSS', re: /^LiveVoiceRuntimeBridge-[^.]+\.css$/ },
+    { label: 'IntelligentUiRenderer JS', re: /^IntelligentUiRenderer-[^.]+\.js$/ },
+    { label: 'IntelligentUiRenderer CSS', re: /^IntelligentUiRenderer-[^.]+\.css$/ },
+    { label: 'intelligent-ui-compiler JS', re: /^intelligent-ui-compiler-[^.]+\.js$/ },
+    { label: 'settings locale JS chunks (en & zh-Hans)', re: /^settings-[^.]+\.js$/, minCount: 2 },
+  ];
+
+  for (const { label, re, minCount = 1 } of expectedLazyPatterns) {
+    const matches = allAssets.filter((f) => re.test(f));
+    assert.ok(
+      matches.length >= minCount,
+      `Expected at least ${minCount} lazy chunk(s) for ${label}, found: ${matches.join(', ') || 'none'}`,
+    );
+    for (const file of matches) {
+      assert.equal(
+        eagerSet.has(`assets/${file}`),
+        false,
+        `Lazy chunk assets/${file} must not be preloaded in dist/index.html`,
       );
     }
   }

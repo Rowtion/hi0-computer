@@ -1,7 +1,8 @@
-import { memo, useCallback, useMemo, useRef, type ReactNode } from 'react';
+import { memo, Suspense, useCallback, useMemo, useRef, type ReactNode } from 'react';
 import { Check, Copy } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { useCopyFeedback } from '../lib/clipboard';
+import { lazyWithReload } from '../lib/lazy-with-reload';
 import {
   createIncrementalMarkdownBlockCache,
   isSafeHref,
@@ -16,10 +17,12 @@ import {
   renderHighlightedCodeIncremental,
   type IncrementalCodeHighlightCache,
 } from '../native-apps/editor-render';
-import {
-  IntelligentUiMarkdownBlock,
-  useIntelligentUiActions,
-} from './IntelligentUiRenderer';
+import { getRegisteredHi0UiRenderers } from './hi0-ui-compiler-registry';
+import { useIntelligentUiActions } from './intelligent-ui-actions';
+
+const LazyIntelligentUiMarkdownBlock = lazyWithReload(() =>
+  import('./IntelligentUiRenderer').then((m) => ({ default: m.IntelligentUiMarkdownBlock })),
+);
 
 export interface ManagedMarkdownProps {
   text: string;
@@ -181,13 +184,28 @@ const Hi0UiMarkdownBlock = memo(function Hi0UiMarkdownBlock({
     [langTag, rawCode],
   );
 
+  const registered = getRegisteredHi0UiRenderers();
+  if (registered) {
+    const SyncBlock = registered.IntelligentUiMarkdownBlock;
+    return (
+      <SyncBlock
+        blockKey={blockKey}
+        rawCode={rawCode}
+        fenceClosed={fenceClosed}
+        fallback={fallback}
+      />
+    );
+  }
+
   return (
-    <IntelligentUiMarkdownBlock
-      blockKey={blockKey}
-      rawCode={rawCode}
-      fenceClosed={fenceClosed}
-      fallback={fallback}
-    />
+    <Suspense fallback={fallback}>
+      <LazyIntelligentUiMarkdownBlock
+        blockKey={blockKey}
+        rawCode={rawCode}
+        fenceClosed={fenceClosed}
+        fallback={fallback}
+      />
+    </Suspense>
   );
 });
 

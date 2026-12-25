@@ -12,7 +12,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { TechnicalDetailsDisclosure } from '../components/TechnicalDetailsDisclosure';
 import { useI18n } from '../i18n';
 import { useKeyedCopyFeedback } from '../lib/clipboard';
-import { formatRuntimeEnvironmentSummary, presentDoctorCheck } from '../lib/human-copy';
+import { formatRuntimeEnvironmentSummary, presentDoctorCheck } from '../lib/diagnostics-copy';
 import { hubFetch } from '../lib/hub-auth';
 import { openUpdateExternalUrl } from '../lib/use-in-app-updater';
 import { Badge, Button, useLiveAnnouncer } from '../ui';

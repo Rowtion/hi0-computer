@@ -1,8 +1,9 @@
+import './live-voice-overlays.css';
 import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useReducedMotion } from 'motion/react';
 import type { SpiritOrbAnchor } from './SpiritOrbDock';
-import type { LiveVoiceLevelChannel, LiveVoiceStatus } from './useLiveDuplexVoice';
+import type { LiveVoiceLevelChannel, LiveVoiceStatus } from './live-voice-preferences';
 
 export interface LiveVoiceAmbientOverlayProps {
   active: boolean;

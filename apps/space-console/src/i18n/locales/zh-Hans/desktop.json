@@ -612,5 +612,14 @@
   "humanCopy.trace.checkingTime": "正在查看时间",
   "humanCopy.trace.updatingWorkspace": "正在更新工作区",
   "humanCopy.trace.checkingMemory": "正在检索记忆",
-  "humanCopy.trace.runningCode": "正在运行代码"
+  "humanCopy.trace.runningCode": "正在运行代码",
+  "settings.dialogAria": "系统设置",
+  "settings.general.restartSuccess": "桌面环境已重启，工作区、已装应用与用户配置均已保留",
+  "settings.general.restartFailed": "重启桌面环境失败",
+  "settings.general.resetSuccess": "桌面环境已重置为全新状态",
+  "settings.general.resetFailed": "重置桌面环境失败",
+  "settings.general.pauseSuccess": "虚拟机已暂停，已释放宿主机内存",
+  "settings.general.pauseFailed": "暂停虚拟机失败",
+  "settings.general.resumeSuccess": "虚拟机已恢复运行",
+  "settings.general.resumeFailed": "恢复虚拟机失败"
 }

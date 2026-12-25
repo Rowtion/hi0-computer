@@ -507,6 +507,7 @@ test('ZeroSpiritOrb & SpiritOrbDock render single-track and concurrent 2-track o
   assert.equal(afterFade.userTrack?.text, '停一下，换成往上滚动页面');
 
   // 2. Verify ZeroSpiritOrb + legacy single-track SpiritOrbDock backward compatibility
+  await import('../src/managed-agent/LiveVoiceRuntimeBridge');
   const orbHtml = renderToStaticMarkup(
     React.createElement(ZeroSpiritOrb, {
       state: 'idle',
@@ -631,6 +632,10 @@ test('Independent Skydive-style LiveSubtitleOverlay voice styling, Q2 minimal ca
     resetLiveSubtitleStyle,
   } = await import('../src/managed-agent/live-subtitle-style');
   const { LiveSubtitleOverlay } = await import('../src/managed-agent/LiveSubtitleOverlay');
+  await Promise.all([
+    import('../src/managed-agent/intelligent-ui-compiler'),
+    import('../src/managed-agent/IntelligentUiRenderer'),
+  ]);
   const {
     dismissSpatialDeliverable,
     getSpatialDeliverable,

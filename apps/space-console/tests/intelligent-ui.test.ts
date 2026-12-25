@@ -270,8 +270,8 @@ test('IntelligentUiRenderer & managed-stage.css obey Cloud & Abyss Matte craft (
     resolve(consoleRoot, '../../packages/protocol/src/intelligent-ui.ts'),
     'utf8',
   );
-  const stageCss = readFileSync(
-    resolve(consoleRoot, 'src/managed-agent/managed-stage.css'),
+  const iuiCss = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/intelligent-ui.css'),
     'utf8',
   );
 
@@ -281,9 +281,9 @@ test('IntelligentUiRenderer & managed-stage.css obey Cloud & Abyss Matte craft (
   assert.doesNotMatch(compilerSrc, /\beval\s*\(|new\s+Function\b/);
   assert.doesNotMatch(protocolCompilerSrc, /\beval\s*\(|new\s+Function\b/);
 
-  const iuiCssIdx = stageCss.indexOf('/* ── OpenAI-Style Intelligent UI');
-  assert.ok(iuiCssIdx > 0, 'Expected .hi0-iui section in managed-stage.css');
-  const iuiCssSlice = stageCss.slice(iuiCssIdx);
+  const iuiCssIdx = iuiCss.indexOf('/* ── OpenAI-Style Intelligent UI');
+  assert.ok(iuiCssIdx >= 0, 'Expected .hi0-iui section in intelligent-ui.css');
+  const iuiCssSlice = iuiCss.slice(iuiCssIdx);
   const forbiddenBlurRe = new RegExp(
     ['backdrop', 'filter'].join('-') + '\\s*:\\s*[^;]*' + 'blur\\s*\\(',
     'i',
@@ -569,12 +569,12 @@ test('Apple Editorial built-in primitives (hero-stat, range-list, donut, callout
   assert.equal(classifyHi0UiDocumentSize(editorialMultiCard.document), 'editorial');
 
   // Verify range-list subgrid layout CSS prevents column crushing on Chinese labels & bounds
-  const stageCss = readFileSync(
-    resolve(consoleRoot, 'src/managed-agent/managed-stage.css'),
+  const iuiCss = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/intelligent-ui.css'),
     'utf8',
   );
-  assert.match(stageCss, /\.hi0-iui__rangelist-row\s*\{[\s\S]*?grid-template-columns:\s*subgrid/);
-  assert.match(stageCss, /\.hi0-iui__rangelist-bound\s*\{[\s\S]*?white-space:\s*nowrap/);
+  assert.match(iuiCss, /\.hi0-iui__rangelist-row\s*\{[\s\S]*?grid-template-columns:\s*subgrid/);
+  assert.match(iuiCss, /\.hi0-iui__rangelist-bound\s*\{[\s\S]*?white-space:\s*nowrap/);
 });
 
 test('repairPartialHi0UiJson handles escapes, control chars, trailing commas, and partial primitives identically', async () => {

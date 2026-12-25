@@ -11,15 +11,18 @@ import {
   Pin,
   X,
 } from 'lucide-react';
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ChromeButton, DropdownMenu, InertLayer } from '../ui';
 import { useI18n } from '../i18n';
 import { useActionFeedback } from '../lib/action-feedback';
 import { useCopyFeedback } from '../lib/clipboard';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { appendViewerTokenToUrl, hubFetch } from '../lib/hub-auth';
+import { lazyWithReload } from '../lib/lazy-with-reload';
 import { normalizeWorkspaceRel } from '../lib/outputs-model';
 import { openInFinder } from '../settings/space-types';
+import { getRegisteredHi0UiRenderers } from '../managed-agent/hi0-ui-compiler-registry';
+import { useIntelligentUiActions } from '../managed-agent/intelligent-ui-actions';
 import {
   classifyHi0UiDocumentSize,
   collectDefaultHi0UiState,
@@ -29,10 +32,12 @@ import {
   type Hi0UiCardSize,
   type Hi0UiDocument,
 } from '../managed-agent/intelligent-ui-compiler';
-import {
-  IntelligentUiRenderer,
-  useIntelligentUiActions,
-} from '../managed-agent/IntelligentUiRenderer';
+
+const LazyIntelligentUiRenderer = lazyWithReload(() =>
+  import('../managed-agent/IntelligentUiRenderer').then((m) => ({
+    default: m.IntelligentUiRenderer,
+  })),
+);
 import {
   abortUnfinishedSpatialDeliverable,
   markSpatialDeliverableSaved,
@@ -1226,20 +1231,46 @@ export function SpatialDeliverableCard({
                       {!isTile || isDirectInteractiveInStrip ? sourceProvenanceStrip : null}
                     </div>
 
-                    <IntelligentUiRenderer
-                      document={deliverable.document}
-                      scopeKey={deliverable.scopeKey}
-                      surface="canvas"
-                      streaming={deliverable.streaming}
-                      hidePinAction
-                      hideDocumentHeader
-                      hideVoicePromptButtons
-                      titleOverride={resolvedTitle}
-                      onAction={{
-                        onHoverUrl: handleHoverUrl,
-                        onOpenUrl: handleOpenUrl,
-                      }}
-                    />
+                    {(() => {
+                      const registered = getRegisteredHi0UiRenderers();
+                      const IntelligentUiRenderer =
+                        registered?.IntelligentUiRenderer ?? LazyIntelligentUiRenderer;
+                      const rendererEl = (
+                        <IntelligentUiRenderer
+                          document={deliverable.document}
+                          scopeKey={deliverable.scopeKey}
+                          surface="canvas"
+                          streaming={deliverable.streaming}
+                          hidePinAction
+                          hideDocumentHeader
+                          hideVoicePromptButtons
+                          titleOverride={resolvedTitle}
+                          onAction={{
+                            onHoverUrl: handleHoverUrl,
+                            onOpenUrl: handleOpenUrl,
+                          }}
+                        />
+                      );
+                      if (registered) return rendererEl;
+                      return (
+                        <Suspense
+                          fallback={
+                            <div className="hi0-spatial-deliverable__building" aria-busy="true">
+                              <div className="hi0-spatial-deliverable__building-title">
+                                {resolvedTitle}
+                              </div>
+                              <div className="hi0-spatial-deliverable__building-center">
+                                <div className="hi0-spatial-deliverable__building-track" aria-hidden="true">
+                                  <span className="hi0-spatial-deliverable__building-bar" />
+                                </div>
+                              </div>
+                            </div>
+                          }
+                        >
+                          {rendererEl}
+                        </Suspense>
+                      );
+                    })()}
                   </>
                 ) : (
                   <div

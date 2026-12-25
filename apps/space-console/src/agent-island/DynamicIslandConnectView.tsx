@@ -17,6 +17,7 @@ import { useI18n } from '../i18n';
 import { useCopyFeedback } from '../lib/clipboard';
 import { hubFetch } from '../lib/hub-auth';
 import { Button, useLiveAnnouncer } from '../ui';
+import { registerDynamicIslandConnectView } from './connect-view-registry';
 import {
   applyMcpClientsPayload,
   cachePendingCustomToken,
@@ -741,3 +742,5 @@ export function DynamicIslandConnectView({
     </div>
   );
 }
+
+registerDynamicIslandConnectView(DynamicIslandConnectView);

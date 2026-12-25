@@ -47,7 +47,7 @@ import { DesktopWidgetLayer } from './managed-agent/DesktopWidgetLayer';
 import {
   IntelligentUiActionProvider,
   type Hi0UiHostActionHandlers,
-} from './managed-agent/IntelligentUiRenderer';
+} from './managed-agent/intelligent-ui-actions';
 import {
   SpiritOrbDock,
   type SpiritOrbDockHandle,
@@ -61,7 +61,7 @@ import {
 import {
   writePersistedLiveVoiceModel,
   writePersistedLiveVoiceVolume,
-} from './managed-agent/useLiveDuplexVoice';
+} from './managed-agent/live-voice-preferences';
 import {
   dismissSpatialDeliverable,
   subscribeSpatialDeliverableCancel,
@@ -144,10 +144,16 @@ import { lazyWithReload, requestAppReload, shouldReloadForBuildId } from './lib/
 import { ReconnectingWebSocket } from './lib/reconnecting-ws';
 
 const SettingsModal = lazyWithReload(() =>
-  import('./settings/SettingsModal').then((m) => ({ default: m.SettingsModal })),
+  Promise.all([
+    import('./settings/SettingsModal'),
+    loadI18nNamespace('settings'),
+  ]).then(([m]) => ({ default: m.SettingsModal })),
 );
 const Hi0Onboarding = lazyWithReload(() =>
-  import('./onboarding/Hi0Onboarding').then((m) => ({ default: m.Hi0Onboarding })),
+  Promise.all([
+    import('./onboarding/Hi0Onboarding'),
+    loadI18nNamespace('settings'),
+  ]).then(([m]) => ({ default: m.Hi0Onboarding })),
 );
 const SpaceQuickLookOverlay = lazyWithReload(() =>
   import('./components/SpaceQuickLookOverlay').then((m) => ({ default: m.SpaceQuickLookOverlay })),
@@ -168,7 +174,7 @@ import {
   isPinnedDockApp,
   type GuestAppInfo,
 } from './app-catalog';
-import { applyHostSuggestedLocale, formatTime, setLocale, t as i18nT, useI18n } from './i18n';
+import { applyHostSuggestedLocale, formatTime, loadI18nNamespace, setLocale, t as i18nT, useI18n } from './i18n';
 import { useActionFeedback, type DesktopToastInput } from './lib/action-feedback';
 import {
   appendViewerTokenToUrl,
