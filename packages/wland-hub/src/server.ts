@@ -389,6 +389,7 @@ export type VmController = McpVmController & {
   guestArch?: GuestArch;
   isVmRunning?: () => Promise<boolean>;
   getCachedVmRunning?: () => boolean | undefined;
+  getCachedStatus?: (maxAgeMs?: number) => VmStatus | null;
   buildGuestPythonSpawnSpec?: (
     pythonArgs: readonly string[],
     options?: GuestPythonSpawnOptions,
@@ -3032,7 +3033,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       return;
     }
 
-    // Public unauthenticated readiness/health probes (zero secrets)
+    // Public unauthenticated readiness/health probes (zero secrets, zero subprocess/network I/O)
     if (req.method === 'GET' && url.pathname === '/api/health') {
       const degradedSubsystems = getDegradedSubsystems();
       sendJson(res, 200, {
@@ -3041,6 +3042,13 @@ export async function createHubServer(options: HubServerOptions = {}) {
         degradedSubsystems,
         authRequired: true,
         appVersion: process.env.HI0_APP_VERSION || '0.4.0',
+        spaceInitialized: Boolean(currentSpaceState.initialized),
+        control: arbiter.getSnapshot(),
+        vmWaylandReady:
+          (options.vm?.peekCachedStatus
+            ? options.vm.peekCachedStatus()
+            : options.vm?.getCachedStatus?.())?.waylandReady ?? false,
+        ...(options.bootstrap ? { bootstrap: options.bootstrap.getSnapshot() } : {}),
       });
       return;
     }
