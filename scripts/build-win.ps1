@@ -27,6 +27,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$InformationPreference = 'Continue'
 if ($PSVersionTable.PSVersion.Major -ge 7) {
   $PSNativeCommandUseErrorActionPreference = $true
 }
@@ -147,17 +148,28 @@ function Invoke-AuthenticodeSign {
 
   $maxAttempts = 3
   for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
-    Write-Host "Authenticode signing $FilePath..."
+    Write-Information "Authenticode signing $FilePath..."
     $global:LASTEXITCODE = 0
-    & $signtool @signArgs
-    if ($LASTEXITCODE -eq 0) {
+    $prevNativeErr = if ($PSVersionTable.PSVersion.Major -ge 7) { $PSNativeCommandUseErrorActionPreference } else { $false }
+    try {
+      if ($PSVersionTable.PSVersion.Major -ge 7) {
+        $PSNativeCommandUseErrorActionPreference = $false
+      }
+      & $signtool @signArgs
+      $signExit = $LASTEXITCODE
+    } finally {
+      if ($PSVersionTable.PSVersion.Major -ge 7) {
+        $PSNativeCommandUseErrorActionPreference = $prevNativeErr
+      }
+    }
+    if ($signExit -eq 0) {
       return
     }
     if ($attempt -lt $maxAttempts) {
-      Write-Warning "signtool.exe exited with code $LASTEXITCODE for $FilePath (attempt $attempt/$maxAttempts); retrying..."
+      Write-Warning "signtool.exe exited with code $signExit for $FilePath (attempt $attempt/$maxAttempts); retrying..."
       Start-Sleep -Seconds 3
     } else {
-      throw "signtool.exe failed for $FilePath with exit code $LASTEXITCODE"
+      throw "signtool.exe failed for $FilePath with exit code $signExit"
     }
   }
 }
@@ -207,7 +219,7 @@ function Resolve-ExpectedNodeSha256 {
   $lastError = $null
   foreach ($shasumsUrl in $shasumsCandidates) {
     try {
-      Write-Host "Fetching Node.js SHA-256 checksums from $shasumsUrl..."
+      Write-Information "Fetching Node.js SHA-256 checksums from $shasumsUrl..."
       $resp = Invoke-WebRequest -Uri $shasumsUrl -UseBasicParsing
       $content = if ($resp.Content -is [byte[]]) {
         [System.Text.Encoding]::UTF8.GetString($resp.Content)
@@ -236,7 +248,7 @@ $RustTarget = if ($Arch -eq 'arm64') { 'aarch64-pc-windows-msvc' } else { 'x86_6
 $StageDir = Join-Path $RootDir "dist\Hi0-win-$Arch"
 $RuntimeDir = Join-Path $StageDir 'runtime'
 
-Write-Host "==> Building Hi0 for Windows ($Arch) v$Version"
+Write-Information "==> Building Hi0 for Windows ($Arch) v$Version"
 
 # 0. Verify cross-manifest version parity before building
 $VersionParityScript = Join-Path $RootDir 'scripts\check-version-parity.mjs'
@@ -268,6 +280,51 @@ if (-not (Test-Path $UpdaterExe)) {
   throw "Expected built updater binary not found at $UpdaterExe"
 }
 
+<<<<<<< HEAD
+=======
+function Invoke-AuthenticodeSign {
+  param(
+    [Parameter(Mandatory = $true)]
+    [string]$FilePath
+  )
+
+  $pfxPath = $env:HI0_WIN_SIGN_PFX
+  $certSha1 = $env:HI0_WIN_SIGN_CERT_SHA1
+  if (-not $pfxPath -and -not $certSha1) {
+    return
+  }
+
+  $signtool = $env:HI0_SIGNTOOL_BIN
+  if (-not $signtool) {
+    $cmd = Get-Command signtool.exe -ErrorAction SilentlyContinue
+    if ($cmd -and $cmd.Source) {
+      $signtool = $cmd.Source
+    }
+  }
+  if (-not $signtool -or -not (Test-Path $signtool)) {
+    throw "Authenticode signing requested but signtool.exe was not found. Set HI0_SIGNTOOL_BIN or add Windows SDK bin directory to PATH."
+  }
+
+  $timestampUrl = if ($env:HI0_WIN_SIGN_TIMESTAMP_URL) { $env:HI0_WIN_SIGN_TIMESTAMP_URL } else { 'http://timestamp.digicert.com' }
+  $signArgs = @('sign', '/fd', 'SHA256', '/tr', $timestampUrl, '/td', 'SHA256')
+  if ($pfxPath) {
+    $signArgs += @('/f', $pfxPath)
+    if ($env:HI0_WIN_SIGN_PFX_PASSWORD) {
+      $signArgs += @('/p', $env:HI0_WIN_SIGN_PFX_PASSWORD)
+    }
+  } else {
+    $signArgs += @('/sha1', $certSha1)
+  }
+  $signArgs += $FilePath
+
+  Write-Information "Authenticode signing $FilePath..."
+  & $signtool @signArgs
+  if ($LASTEXITCODE -ne 0) {
+    throw "signtool.exe failed for $FilePath with exit code $LASTEXITCODE"
+  }
+}
+
+>>>>>>> origin/main
 # 3. Prepare staging layout
 if (Test-Path $StageDir) {
   Remove-Item -Recurse -Force $StageDir
@@ -307,20 +364,20 @@ if ((Test-Path $CachedNodeExe) -and (Test-Path $DigestMarkerPath)) {
 
 if (-not $CacheValid) {
   if (Test-Path $NodeCacheDir) {
-    Write-Host "Cached Node.js at $NodeCacheDir is missing or has a mismatched SHA-256 marker; re-downloading..."
+    Write-Information "Cached Node.js at $NodeCacheDir is missing or has a mismatched SHA-256 marker; re-downloading..."
   }
   $RunId = [guid]::NewGuid().ToString('N')
   $ZipPath = Join-Path $CacheDir "$NodeFolder.$RunId.tmp.zip"
   $ExtractTempDir = Join-Path $CacheDir "$NodeFolder.tmp.$RunId"
   $BackupDir = Join-Path $CacheDir "$NodeFolder.old.$RunId"
   try {
-    Write-Host "Fetching official standalone Node.js v$NodeVersion (win-$Arch)..."
+    Write-Information "Fetching official standalone Node.js v$NodeVersion (win-$Arch)..."
     Invoke-WebRequest -Uri $NodeUrl -OutFile $ZipPath -UseBasicParsing
     $ActualNodeSha256 = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($ActualNodeSha256 -ne $ExpectedNodeSha256) {
       throw "SHA-256 verification failed for $ZipName from $NodeUrl (expected $ExpectedNodeSha256, got $ActualNodeSha256)"
     }
-    Write-Host "Verified Node.js SHA-256 ($ActualNodeSha256)"
+    Write-Information "Verified Node.js SHA-256 ($ActualNodeSha256)"
 
     New-Item -ItemType Directory -Force -Path $ExtractTempDir | Out-Null
     Expand-Archive -Path $ZipPath -DestinationPath $ExtractTempDir -Force
@@ -439,7 +496,7 @@ if ($ResolvedWinArchive) {
   if (Test-Path $ManifestSrc) {
     Copy-Item -Force $ManifestSrc (Join-Path $BundledImgOutDir 'manifest.json')
   }
-  Write-Host "Bundled offline WSL2 runtime image into $BundledImgOutDir\$ArchiveLeaf"
+  Write-Information "Bundled offline WSL2 runtime image into $BundledImgOutDir\$ArchiveLeaf"
 } elseif ($env:HI0_REQUIRE_BUNDLED_IMAGE -eq '1') {
   throw "HI0_REQUIRE_BUNDLED_IMAGE=1 but no WSL2 rootfs archive was found in $BundledImgSrcDir. Export hi0-runtime-v1-$GuestArch-rootfs.tar.gz first."
 }
@@ -481,7 +538,7 @@ Invoke-NativeCommand -FilePath $RuntimeNode -ArgumentList @('--check', (Join-Pat
 Invoke-NativeCommand -FilePath $RuntimeNode -ArgumentList @('--check', (Join-Path $McpDest 'dist\stdio.js')) -Description 'Syntax check mcp-server/dist/stdio.js'
 $EsmVerifyScript = "const fs = require('node:fs'); const os = require('node:os'); const path = require('node:path'); const { pathToFileURL } = require('node:url'); (async () => { const [srv, , managed] = await Promise.all([import(pathToFileURL(process.argv[1]).href), import(pathToFileURL(process.argv[2]).href), import(pathToFileURL(process.argv[3]).href)]); const ok = await managed.smokeTestInteractiveHtmlApp('<!doctype html><html><body><canvas></canvas><script>1+1</script></body></html>'); if (!ok || !ok.ok) throw new Error('bundled smoke test failed'); const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'hi0-bundle-boot-')); try { const hub = await srv.createHubServer({ port: 0, workspaceDir: path.join(tmpRoot, 'workspace'), baseDataDir: path.join(tmpRoot, 'data'), consoleDistDir: process.argv[4] }); try { const res = await fetch(hub.url + '/api/health'); if (!res.ok) throw new Error('bundled Hub health ' + res.status); } finally { await hub.close(); } } finally { fs.rmSync(tmpRoot, { recursive: true, force: true }); } console.log('Runtime ESM imports, sandbox smoke & real Hub boot verified'); })().catch((e) => { console.error(e); process.exit(1); });"
 Invoke-NativeCommand -FilePath $RuntimeNode -ArgumentList @('-e', $EsmVerifyScript, (Join-Path $HubDest 'dist\server.js'), (Join-Path $McpDest 'dist\index.js'), (Join-Path $HubDest 'node_modules\@hi0\managed-agent\dist\index.js'), (Join-Path $ConsoleParent 'dist')) -Description 'Bundled runtime ESM dependency verification'
-Write-Host "Bundled self-contained runtime ($NodeVerOut) into $StageDir"
+Write-Information "Bundled self-contained runtime ($NodeVerOut) into $StageDir"
 
 # 6. Build Portable ZIP archive (prefer Windows built-in bsdtar for fast, junction-safe zipping)
 $DistDir = Join-Path $RootDir 'dist'
@@ -495,7 +552,7 @@ if ($TarExe -and $TarExe.Source) {
 } else {
   Compress-Archive -Path (Join-Path $StageDir '*') -DestinationPath $PortableZip -CompressionLevel Optimal
 }
-Write-Host "Built portable archive: $PortableZip"
+Write-Information "Built portable archive: $PortableZip"
 $ProducedArtifacts = @($PortableZip)
 
 # 7. Build standard bilingual Inno Setup 6 installer (Hi0-<ver>-win-<arch>-setup.exe)
@@ -574,14 +631,14 @@ if (-not $SkipInstaller) {
   }
   $isccArgs += $IssFile
 
-  Write-Host "Compiling Inno Setup 6 installer via $IsccExe..."
+  Write-Information "Compiling Inno Setup 6 installer via $IsccExe..."
   Invoke-NativeCommand -FilePath $IsccExe -ArgumentList $isccArgs -Description 'Inno Setup compilation'
   if (-not (Test-Path $SetupOut)) {
     throw "Expected Inno Setup output not found at $SetupOut"
   }
 
   $setupMb = [math]::Round((Get-Item $SetupOut).Length / 1MB, 1)
-  Write-Host "Built Inno Setup installer: $SetupOut (${setupMb} MB)"
+  Write-Information "Built Inno Setup installer: $SetupOut (${setupMb} MB)"
   $ProducedArtifacts += $SetupOut
 }
 
@@ -594,4 +651,4 @@ $ChecksumLines = foreach ($artifact in $ProducedArtifacts) {
 }
 $ChecksumContent = ($ChecksumLines -join "`n") + "`n"
 [System.IO.File]::WriteAllText($ChecksumPath, $ChecksumContent, (New-Object System.Text.UTF8Encoding($false)))
-Write-Host "Wrote SHA-256 checksums: $ChecksumPath"
+Write-Information "Wrote SHA-256 checksums: $ChecksumPath"

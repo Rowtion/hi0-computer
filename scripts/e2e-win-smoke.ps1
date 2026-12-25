@@ -23,6 +23,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$InformationPreference = 'Continue'
 
 $RootDir = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $DistDir = Join-Path $RootDir 'dist'
@@ -60,9 +61,9 @@ if (-not (Test-Path $ChecksumsFile)) {
   throw "Checksum manifest not found: $ChecksumsFile"
 }
 
-Write-Host "E2E Smoke Test using installer: $SetupExe"
-Write-Host "E2E Smoke Test using portable ZIP: $PortableZip"
-Write-Host "E2E Smoke Test using checksums: $ChecksumsFile"
+Write-Information "E2E Smoke Test using installer: $SetupExe"
+Write-Information "E2E Smoke Test using portable ZIP: $PortableZip"
+Write-Information "E2E Smoke Test using checksums: $ChecksumsFile"
 
 $InstallDir = Join-Path $env:ProgramFiles 'Hi0'
 $RegKey = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Hi0Computer_is1'
@@ -77,11 +78,11 @@ $BundledMcp = Join-Path $InstallDir 'runtime\packages\mcp-server\dist\stdio.js'
 $BundledConsole = Join-Path $InstallDir 'runtime\apps\space-console\dist\index.html'
 $LogsDir = Join-Path $env:LOCALAPPDATA 'Hi0\logs'
 
-function Dump-Hi0Logs {
+function Show-Hi0Log {
   foreach ($name in @('hi0-shell.log', 'hi0-hub.log')) {
     $p = Join-Path $LogsDir $name
     if (Test-Path $p) {
-      Write-Host "=== $name ==="
+      Write-Information "=== $name ==="
       Get-Content -Path $p -Tail 80 | Out-Host
     }
   }
@@ -108,7 +109,7 @@ function Assert-AuthenticodeSignature {
   if ($expectedThumbprint -and ($sig.SignerCertificate.Thumbprint.Trim().ToUpperInvariant() -ne $expectedThumbprint)) {
     throw "Authenticode signer thumbprint mismatch on ${FilePath}: expected '$expectedThumbprint', got '$($sig.SignerCertificate.Thumbprint)'"
   }
-  Write-Host "  OK: Valid timestamped Authenticode signature on $(Split-Path -Leaf $FilePath) (Subject=$($sig.SignerCertificate.Subject))"
+  Write-Information "  OK: Valid timestamped Authenticode signature on $(Split-Path -Leaf $FilePath) (Subject=$($sig.SignerCertificate.Subject))"
 }
 
 function Wait-Hi0HubStatus {
@@ -124,7 +125,7 @@ function Wait-Hi0HubStatus {
   $deadline = (Get-Date).AddSeconds($TimeoutSec)
   while ((Get-Date) -lt $deadline) {
     if ($Process.HasExited) {
-      Dump-Hi0Logs
+      Show-Hi0Log
       throw "Hi0.exe exited prematurely with code $($Process.ExitCode)"
     }
     try {
@@ -136,7 +137,7 @@ function Wait-Hi0HubStatus {
       Start-Sleep -Milliseconds 300
     }
   }
-  Dump-Hi0Logs
+  Show-Hi0Log
   throw "Timed out waiting for Hi0 Hub at $statusUrl"
 }
 
@@ -177,7 +178,7 @@ function Stop-RuntimeNodeUnderDir {
 }
 
 # 1. Verify dist/SHA256SUMS.txt against setup.exe and portable.zip
-Write-Host '[1/9] Verifying SHA256SUMS.txt checksums...'
+Write-Information '[1/9] Verifying SHA256SUMS.txt checksums...'
 $checksumMap = @{}
 foreach ($rawLine in (Get-Content -Path $ChecksumsFile)) {
   $line = $rawLine.Trim()
@@ -201,11 +202,11 @@ foreach ($artifact in @($SetupExe, $PortableZip)) {
   if ($actualHash -ne $checksumMap[$leaf]) {
     throw "SHA-256 mismatch for $leaf`: expected $($checksumMap[$leaf]), actual $actualHash"
   }
-  Write-Host "  OK: $leaf ($actualHash)"
+  Write-Information "  OK: $leaf ($actualHash)"
 }
 
 # 2. Silent Inno Setup Install
-Write-Host '[2/9] Running silent Inno Setup install...'
+Write-Information '[2/9] Running silent Inno Setup install...'
 $installProc = Start-Process -FilePath $SetupExe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-' -Wait -PassThru
 if ($installProc.ExitCode -ne 0) {
   throw "Inno Setup silent install failed with exit code $($installProc.ExitCode)"
@@ -233,7 +234,7 @@ $installReg = Get-ItemProperty -Path $InstallDirRegKey -ErrorAction Stop
 if (-not $installReg.InstallDir) {
   throw "Expected InstallDir value missing in $InstallDirRegKey"
 }
-Write-Host "  OK: Installed to $InstallDir (version $($reg.DisplayVersion))"
+Write-Information "  OK: Installed to $InstallDir (version $($reg.DisplayVersion))"
 
 $signingExpected = [bool](
   $RequireSigned -or
@@ -247,11 +248,11 @@ if ($signingExpected) {
     Assert-AuthenticodeSignature -FilePath $signedBinary
   }
 } else {
-  Write-Host '  SKIP: Authenticode signature verification (unsigned build)'
+  Write-Information '  SKIP: Authenticode signature verification (unsigned build)'
 }
 
 # 3. Launch installed Hi0.exe on isolated port & wait for Hub readiness
-Write-Host "[3/9] Launching installed Hi0.exe on port $TestPort..."
+Write-Information "[3/9] Launching installed Hi0.exe on port $TestPort..."
 $prevPort = $env:HI0_HUB_PORT
 $prevSessionToken = $env:HI0_HUB_SESSION_TOKEN
 $prevVault = $env:HI0_VAULT_KEYFILE_ONLY
@@ -277,7 +278,7 @@ try {
   if ($reg.DisplayVersion -and $status.appVersion -ne $reg.DisplayVersion) {
     throw "Expected /api/status appVersion='$($reg.DisplayVersion)', got '$($status.appVersion)'"
   }
-  Write-Host "  OK: /api/status healthy (version=$($status.appVersion), runtime=$($status.vm.runtime), guestArch=$($status.vm.guestArch), control=$($status.control.state))"
+  Write-Information "  OK: /api/status healthy (version=$($status.appVersion), runtime=$($status.vm.runtime), guestArch=$($status.vm.guestArch), control=$($status.control.state))"
 
   # Verify Console static HTML & bootstrap snapshot
   $htmlResp = Invoke-WebRequest -Uri "http://127.0.0.1:$TestPort/" -UseBasicParsing -TimeoutSec 5
@@ -301,17 +302,17 @@ try {
   if ($bootResp.ok -ne $true -or $boot.runtimeEngine -ne 'wsl2' -or $boot.guestArch -ne 'amd64' -or $boot.runtimeImageFormat -ne 'wsl-rootfs') {
     throw "Unexpected bootstrap payload: $($bootResp | ConvertTo-Json -Compress)"
   }
-  Write-Host "  OK: Console HTML (200) + /api/system/bootstrap auth & payload (engine=$($boot.runtimeEngine), format=$($boot.runtimeImageFormat), phase=$($boot.phase))"
+  Write-Information "  OK: Console HTML (200) + /api/system/bootstrap auth & payload (engine=$($boot.runtimeEngine), format=$($boot.runtimeImageFormat), phase=$($boot.phase))"
 
   $updResp = Invoke-RestMethod -Uri "http://127.0.0.1:$TestPort/api/system/update-status" -Headers $sessionHeaders -TimeoutSec 5
   $hasWinSignerPin = [bool]($env:HI0_WINDOWS_SIGNER_SUBJECT -or $env:HI0_WINDOWS_SIGNER_THUMBPRINT)
   if ($updResp.ok -ne $true -or $updResp.canSelfUpdate -ne $hasWinSignerPin) {
     throw "Unexpected Windows update-status (expected canSelfUpdate=$hasWinSignerPin): $($updResp | ConvertTo-Json -Compress)"
   }
-  Write-Host "  OK: /api/system/update-status reports canSelfUpdate=$($updResp.canSelfUpdate) (signerPin=$hasWinSignerPin)"
+  Write-Information "  OK: /api/system/update-status reports canSelfUpdate=$($updResp.canSelfUpdate) (signerPin=$hasWinSignerPin)"
 
   # 4. Single-instance Named Mutex verification
-  Write-Host '[4/9] Verifying single-instance Named Mutex...'
+  Write-Information '[4/9] Verifying single-instance Named Mutex...'
   $second = Start-Process -FilePath $Hi0Exe -PassThru
   $exited = $second.WaitForExit(8000)
   if (-not $exited) {
@@ -321,10 +322,10 @@ try {
   if ($hi0Proc.HasExited) {
     throw 'First Hi0.exe instance died while testing second instance'
   }
-  Write-Host '  OK: Second instance exited cleanly; primary instance stayed alive'
+  Write-Information '  OK: Second instance exited cleanly; primary instance stayed alive'
 
   # 5. Bundled MCP stdio JSON-RPC verification against live Hub
-  Write-Host '[5/9] Verifying bundled MCP stdio server (initialize + tools/list)...'
+  Write-Information '[5/9] Verifying bundled MCP stdio server (initialize + tools/list)...'
   $mcpCheckJs = @"
 const { spawn } = require('node:child_process');
 const { createInterface } = require('node:readline');
@@ -365,10 +366,10 @@ const rpc = (id, method, params) => new Promise((resolve, reject) => {
   if ($LASTEXITCODE -ne 0 -or ($mcpOut -join "`n") -notmatch 'MCP_E2E_OK tools=4') {
     throw "Bundled MCP stdio smoke test failed: $mcpOut"
   }
-  Write-Host "  OK: $($mcpOut -join ' ')"
+  Write-Information "  OK: $($mcpOut -join ' ')"
 
   # 6. Silent in-place upgrade over running Hi0.exe with runtime sentinel file
-  Write-Host '[6/9] Verifying silent in-place upgrade over running Hi0.exe...'
+  Write-Information '[6/9] Verifying silent in-place upgrade over running Hi0.exe...'
   $SentinelFile = Join-Path $InstallDir 'runtime\stale-upgrade-sentinel.txt'
   Set-Content -Path $SentinelFile -Value 'stale-runtime-sentinel' -Encoding ASCII
   if (-not (Test-Path $SentinelFile)) {
@@ -400,10 +401,10 @@ const rpc = (id, method, params) => new Promise((resolve, reject) => {
   if ($reg.DisplayVersion -and $upgradedStatus.appVersion -ne $reg.DisplayVersion) {
     throw "Expected upgraded /api/status appVersion='$($reg.DisplayVersion)', got '$($upgradedStatus.appVersion)'"
   }
-  Write-Host "  OK: Silent in-place upgrade closed live Hi0.exe, purged stale runtime sentinel, and booted upgraded Hub (v$($upgradedStatus.appVersion))"
+  Write-Information "  OK: Silent in-place upgrade closed live Hi0.exe, purged stale runtime sentinel, and booted upgraded Hub (v$($upgradedStatus.appVersion))"
 
   # 7. Win32 Job Object hard-kill teardown check
-  Write-Host '[7/9] Verifying Win32 Job Object kills child node.exe on Hi0.exe termination...'
+  Write-Information '[7/9] Verifying Win32 Job Object kills child node.exe on Hi0.exe termination...'
   Stop-Process -Id $hi0Proc.Id -Force
   $hi0Proc.WaitForExit(5000) | Out-Null
   $hi0Proc = $null
@@ -411,10 +412,10 @@ const rpc = (id, method, params) => new Promise((resolve, reject) => {
   if (-not (Wait-PortClosed -Port $TestPort -Attempts 20)) {
     throw "Child Hub on port $TestPort survived after Hi0.exe was terminated!"
   }
-  Write-Host '  OK: Child node.exe Hub terminated automatically via Job Object'
+  Write-Information '  OK: Child node.exe Hub terminated automatically via Job Object'
 
   # 8. Portable ZIP extraction & Hub startup verification
-  Write-Host '[8/9] Verifying portable ZIP extraction and Hi0.exe Hub startup...'
+  Write-Information '[8/9] Verifying portable ZIP extraction and Hi0.exe Hub startup...'
   $PortableExtractDir = Join-Path ([System.IO.Path]::GetTempPath()) ("hi0-portable-smoke-" + [guid]::NewGuid().ToString('N'))
   New-Item -ItemType Directory -Force -Path $PortableExtractDir | Out-Null
   $tarExe = Get-Command tar.exe -ErrorAction SilentlyContinue
@@ -457,10 +458,10 @@ const rpc = (id, method, params) => new Promise((resolve, reject) => {
   if (-not (Wait-PortClosed -Port $PortablePort -Attempts 20)) {
     throw "Portable Hub on port $PortablePort survived after portable Hi0.exe was terminated!"
   }
-  Write-Host "  OK: Portable ZIP extracted and booted Hub cleanly on port $PortablePort (v$($portableStatus.appVersion))"
+  Write-Information "  OK: Portable ZIP extracted and booted Hub cleanly on port $PortablePort (v$($portableStatus.appVersion))"
 
   # 9. Relaunch Hi0.exe and verify live-process Inno Setup Uninstall
-  Write-Host '[9/9] Relaunching Hi0.exe and verifying live-process Inno Setup uninstall...'
+  Write-Information '[9/9] Relaunching Hi0.exe and verifying live-process Inno Setup uninstall...'
   $issPath = Join-Path $RootDir 'apps\win-installer\hi0-setup.iss'
   if (-not (Test-Path $issPath)) {
     throw "Expected Inno Setup script missing: $issPath"
@@ -480,12 +481,12 @@ const rpc = (id, method, params) => new Promise((resolve, reject) => {
   if ($uninstallStepBody -match '\bUninstallSilent\b') {
     throw "CurUninstallStepChanged in $issPath must not gate StopRunningHi0Processes on UninstallSilent"
   }
-  Write-Host '  OK: Verified hi0-setup.iss calls StopRunningHi0Processes unconditionally in CurUninstallStepChanged'
+  Write-Information '  OK: Verified hi0-setup.iss calls StopRunningHi0Processes unconditionally in CurUninstallStepChanged'
 
   $env:HI0_HUB_PORT = "$TestPort"
   $hi0Proc = Start-Process -FilePath $Hi0Exe -PassThru
   $liveStatus = Wait-Hi0HubStatus -Process $hi0Proc -Port $TestPort -TimeoutSec 35
-  Write-Host "  OK: Relaunched Hi0.exe (PID $($hi0Proc.Id)) is live and healthy before uninstall (v$($liveStatus.appVersion))"
+  Write-Information "  OK: Relaunched Hi0.exe (PID $($hi0Proc.Id)) is live and healthy before uninstall (v$($liveStatus.appVersion))"
 
   $uninstProc = Start-Process -FilePath $UninstallExe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
   if ($uninstProc.ExitCode -ne 0) {
@@ -495,7 +496,7 @@ const rpc = (id, method, params) => new Promise((resolve, reject) => {
     throw "Live Hi0.exe (PID $($hi0Proc.Id)) was not stopped by unins000.exe"
   }
   $hi0Proc = $null
-  Write-Host '  OK: unins000.exe stopped live Hi0.exe process cleanly'
+  Write-Information '  OK: unins000.exe stopped live Hi0.exe process cleanly'
 } finally {
   if ($hi0Proc -and -not $hi0Proc.HasExited) {
     Stop-Process -Id $hi0Proc.Id -Force -ErrorAction SilentlyContinue
@@ -552,5 +553,5 @@ if (Test-Path $ProgramDataHi0) {
 if (Test-Path $LocalAppDataHi0) {
   throw "LocalAppData Hi0 directory still exists after uninstall: $LocalAppDataHi0"
 }
-Write-Host '  OK: Cleanly uninstalled files, LocalAppData, ProgramData, and registry metadata'
-Write-Host 'ALL WINDOWS E2E SMOKE CHECKS PASSED!'
+Write-Information '  OK: Cleanly uninstalled files, LocalAppData, ProgramData, and registry metadata'
+Write-Information 'ALL WINDOWS E2E SMOKE CHECKS PASSED!'
