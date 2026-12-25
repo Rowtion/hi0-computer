@@ -44,6 +44,7 @@ import { Button, Dialog, DialogContent, OverlayDialog, Tabs, useLiveAnnouncer } 
 import { OverlayDragStrip } from './OverlayDragStrip';
 import {
   isIsolatedPreviewOriginUrl,
+  shouldIgnoreQuickLookArrowKey,
   type QuickLookOriginRect,
 } from './quick-look-helpers';
 import './space-quick-look.css';
@@ -643,12 +644,8 @@ const SpaceQuickLookOverlayBody = forwardRef<HTMLDivElement, SpaceQuickLookOverl
     if (!activeMeta) return;
     const onKeyDown = (ev: KeyboardEvent) => {
       if (deleteConfirmOpen) return;
-      const target = ev.target as HTMLElement | null;
-      const inTablist = Boolean(
-        target?.closest('[role="tablist"]') ||
-          document.activeElement?.closest('[role="tablist"]'),
-      );
-      if (inTablist) return;
+      if (ev.key !== 'ArrowLeft' && ev.key !== 'ArrowRight') return;
+      if (shouldIgnoreQuickLookArrowKey(ev, document.activeElement)) return;
       if (ev.key === 'ArrowLeft' && canStepPrev && onSelectPath) {
         ev.preventDefault();
         onSelectPath(browsableList[currentIdx - 1].rel);

@@ -495,7 +495,12 @@
   z-index: 4325;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
   gap: 6px;
+  width: max-content;
+  max-width: calc(100vw - 32px);
+  box-sizing: border-box;
   padding: 6px 8px;
   border-radius: 999px;
   background: var(--hi0-card, #ffffff);
@@ -503,6 +508,17 @@
   box-shadow:
     0 12px 32px rgba(0, 0, 0, 0.18),
     0 2px 6px rgba(0, 0, 0, 0.08);
+}
+
+@media (max-width: 760px) {
+  .hi0-ql-backdrop {
+    padding-bottom: 122px;
+  }
+
+  .hi0-ql-toolbar {
+    bottom: 16px;
+    border-radius: var(--radius-xl);
+  }
 }
 
 :root[data-theme='dark'] .hi0-ql-toolbar {

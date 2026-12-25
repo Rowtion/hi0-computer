@@ -151,14 +151,190 @@ test('Hi0Onboarding language picker includes visible autonym in trigger accessib
   assert.match(html, /role="combobox"/);
 });
 
-test('SpaceQuickLookOverlay guards capture-phase arrow keys inside tablist and uses Arc Tabs for sheets', () => {
+test('SpaceQuickLookOverlay guards arrow keys for interactive widgets/tables, uses Arc Tabs, and wraps toolbar', async () => {
   const src = readFileSync(
     resolve(consoleRoot, 'src/components/SpaceQuickLookOverlay.tsx'),
     'utf8',
   );
-  assert.match(src, /closest\('\[role="tablist"\]'\)/);
+  assert.match(src, /shouldIgnoreQuickLookArrowKey\(/);
   assert.match(src, /<Tabs\.List[\s\S]*?hi0-ql-sheet-tabs/);
   assert.match(src, /<Tabs\.Content[\s\S]*?hi0-ql-sheet-panel/);
+
+  const css = readFileSync(
+    resolve(consoleRoot, 'src/components/space-quick-look.css'),
+    'utf8',
+  );
+  const toolbarMatch = css.match(/\.hi0-ql-toolbar\s*\{[\s\S]*?\}/);
+  assert.ok(toolbarMatch, 'Expected .hi0-ql-toolbar rule in space-quick-look.css');
+  assert.match(toolbarMatch[0], /max-width\s*:/);
+  assert.match(toolbarMatch[0], /flex-wrap\s*:\s*wrap/);
+
+  const { shouldIgnoreQuickLookArrowKey } = await import('../src/components/quick-look-helpers');
+
+  const makeMockElement = (opts: {
+    tagName?: string;
+    isContentEditable?: boolean;
+    scrollWidth?: number;
+    clientWidth?: number;
+    matchedSelectors?: string[];
+  }) => {
+    const matched = new Set(opts.matchedSelectors ?? []);
+    const self = {
+      tagName: opts.tagName,
+      isContentEditable: opts.isContentEditable,
+      scrollWidth: opts.scrollWidth,
+      clientWidth: opts.clientWidth,
+      matches(selector: string) {
+        return selector
+          .split(',')
+          .map((part) => part.trim())
+          .some((part) => matched.has(part));
+      },
+      closest(selector: string) {
+        return this.matches(selector) ? self : null;
+      },
+    };
+    return self;
+  };
+
+  // Tablists, radiogroups, and other composite ARIA widgets
+  for (const role of [
+    'tablist',
+    'radiogroup',
+    'slider',
+    'spinbutton',
+    'combobox',
+    'listbox',
+    'menu',
+    'menubar',
+    'grid',
+    'tree',
+    'textbox',
+  ]) {
+    const el = makeMockElement({ tagName: 'DIV', matchedSelectors: [`[role="${role}"]`] });
+    assert.equal(
+      shouldIgnoreQuickLookArrowKey({ target: el }, null),
+      true,
+      `Expected role="${role}" to ignore Quick Look arrow navigation`,
+    );
+  }
+
+  // Range sliders, search inputs, textareas, selects, contenteditable
+  assert.equal(
+    shouldIgnoreQuickLookArrowKey(
+      { target: makeMockElement({ tagName: 'INPUT', matchedSelectors: ['input'] }) },
+      null,
+    ),
+    true,
+  );
+  assert.equal(
+    shouldIgnoreQuickLookArrowKey(
+      { target: makeMockElement({ tagName: 'TEXTAREA', matchedSelectors: ['textarea'] }) },
+      null,
+    ),
+    true,
+  );
+  assert.equal(
+    shouldIgnoreQuickLookArrowKey(
+      { target: makeMockElement({ tagName: 'SELECT', matchedSelectors: ['select'] }) },
+      null,
+    ),
+    true,
+  );
+  assert.equal(
+    shouldIgnoreQuickLookArrowKey(
+      { target: makeMockElement({ tagName: 'DIV', isContentEditable: true }) },
+      null,
+    ),
+    true,
+  );
+
+  // Modifier keys, defaultPrevented, and IME composition
+  const plainSurface = makeMockElement({ tagName: 'ARTICLE' });
+  for (const flags of [
+    { defaultPrevented: true },
+    { isComposing: true },
+    { altKey: true },
+    { ctrlKey: true },
+    { metaKey: true },
+    { shiftKey: true },
+  ]) {
+    assert.equal(
+      shouldIgnoreQuickLookArrowKey({ target: plainSurface, ...flags }, plainSurface),
+      true,
+      `Expected ${JSON.stringify(flags)} to ignore Quick Look arrow navigation`,
+    );
+  }
+
+  // Scrollable table regions (.hi0-ql-table-wrap, .hi0-iui__table-wrap, overflowing [role="region"])
+  assert.equal(
+    shouldIgnoreQuickLookArrowKey(
+      {
+        target: makeMockElement({
+          tagName: 'DIV',
+          scrollWidth: 400,
+          clientWidth: 400,
+          matchedSelectors: ['.hi0-ql-table-wrap', '[role="region"]'],
+        }),
+      },
+      null,
+    ),
+    true,
+  );
+  assert.equal(
+    shouldIgnoreQuickLookArrowKey(
+      {
+        target: makeMockElement({
+          tagName: 'DIV',
+          scrollWidth: 400,
+          clientWidth: 400,
+          matchedSelectors: ['.hi0-iui__table-wrap', '[role="region"]'],
+        }),
+      },
+      null,
+    ),
+    true,
+  );
+  assert.equal(
+    shouldIgnoreQuickLookArrowKey(
+      {
+        target: makeMockElement({
+          tagName: 'DIV',
+          scrollWidth: 960,
+          clientWidth: 480,
+          matchedSelectors: ['[role="region"]'],
+        }),
+      },
+      null,
+    ),
+    true,
+  );
+
+  // Guard also checks activeElement when event target is a plain surface
+  assert.equal(
+    shouldIgnoreQuickLookArrowKey(
+      { target: plainSurface },
+      makeMockElement({ tagName: 'DIV', matchedSelectors: ['[role="radiogroup"]'] }),
+    ),
+    true,
+  );
+
+  // Plain preview surfaces and non-overflowing generic regions keep sibling navigation active
+  assert.equal(shouldIgnoreQuickLookArrowKey({ target: plainSurface }, plainSurface), false);
+  assert.equal(
+    shouldIgnoreQuickLookArrowKey(
+      {
+        target: makeMockElement({
+          tagName: 'DIV',
+          scrollWidth: 480,
+          clientWidth: 480,
+          matchedSelectors: ['[role="region"]'],
+        }),
+      },
+      null,
+    ),
+    false,
+  );
 });
 
 test('SystemContextMenu uses Radix DropdownMenu with accessible menu label and focus management', () => {
