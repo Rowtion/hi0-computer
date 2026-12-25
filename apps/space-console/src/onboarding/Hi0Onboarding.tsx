@@ -55,6 +55,7 @@ import {
   type HostMcpClientStatus,
 } from './ai-agents';
 import {
+  awaitAgentChangedRefresh,
   computeOnboardingErrorVisibility,
   requestBootstrapStart,
   shouldClearBootstrapStartError,
@@ -94,7 +95,7 @@ export interface Hi0OnboardingProps {
   initialStep?: OnboardingSetupStep;
   stepSeq?: number;
   onSpaceInitialized: (spaceDir: string) => void;
-  onAgentChanged?: () => void;
+  onAgentChanged?: () => Promise<unknown> | void;
   onComplete: () => void;
   onPrepareVoiceBootstrap?: (opts?: { silent?: boolean }) => void;
   onCancelVoiceBootstrapPrep?: () => void;
@@ -1767,7 +1768,7 @@ export function Hi0Onboarding({
         void refreshManagedProviders();
         void refreshManagedStatus();
         void refreshGeminiVaultStatus();
-        onAgentChanged?.();
+        await awaitAgentChangedRefresh(onAgentChanged);
 
         if (isError) {
           void triggerBootstrapStart({ recordStartError: false });

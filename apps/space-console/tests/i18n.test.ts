@@ -10,6 +10,7 @@ import {
   SUPPORTED_LOCALES,
   applyHostSuggestedLocale,
   formatDuration,
+  formatNumber,
   getLocale,
   normalizeLocale,
   preloadLocale,
@@ -27,6 +28,60 @@ const FLAG_EMOJI_RE = /[\u{1F1E6}-\u{1F1FF}]{2}/u;
 const HAN_CHAR_RE = /[\u4e00-\u9fff]/;
 const NON_HAN_LOCALES = new Set<LocaleId>(['en']);
 const PLURAL_SUFFIX_RE = /_(zero|one|two|few|many|other)$/;
+
+// Explicit allowlist of keys whose zh-Hans value is intentionally identical to en
+// (brand names, model identifiers, numeric/format placeholders, or protocol tokens).
+const IDENTICAL_ZH_EN_ALLOWLIST = new Set<string>([
+  // core: step counters, brand badges, and intentionally English choice subtitles
+  'onboarding.os.stepBadge1',
+  'onboarding.os.stepBadge2of2',
+  'onboarding.os.stepBadge2of3',
+  'onboarding.os.stepBadge3of3',
+  'onboarding.os.choiceAgentEn',
+  'onboarding.os.choiceKeyEn',
+  'onboarding.os.geminiGuideBadge',
+  // desktop: pure variable templates, brand/app/model names
+  'activity.tool.pointerCoords',
+  'activity.tool.pointerAction',
+  'managed.voice.agentBadge',
+  'managed.voice.modelDuplex1',
+  'managed.voice.modelLive1',
+  'managed.sidebar.duplicateCount',
+  'catalog.app.browser',
+  // settings: provider brands, protocol placeholders, and unit templates
+  'settings.network.domainPlaceholder',
+  'settings.agent.provider.anthropic',
+  'settings.agent.provider.openai',
+  'settings.agent.provider.gemini',
+  'settings.agent.provider.gateway',
+  'settings.agent.provider.openrouter',
+  'settings.agent.provider.deepseek',
+  'settings.agent.provider.zai',
+  'settings.agent.provider.moonshot',
+  'settings.agent.provider.qwen',
+  'settings.agent.provider.ollama',
+  'settings.agent.provider.lmstudio',
+  'settings.agent.latencyPill',
+  'settings.agent.baseUrlPlaceholder',
+  'settings.connectors.github.sectionTitle',
+  'settings.connectors.github.appNamePlaceholder',
+  'settings.connectors.github.appIdLabel',
+  'settings.connectors.github.appSlugLabel',
+  'settings.connectors.github.pemPlaceholder',
+  'settings.connectors.github.allowlistPlaceholder',
+  'settings.connectors.slack.sectionTitle',
+  'settings.connectors.slack.xappPlaceholder',
+  'settings.connectors.slack.xoxbPlaceholder',
+  'settings.connectors.slack.channelsPlaceholder',
+  'settings.connectors.telegram.sectionTitle',
+  'settings.connectors.telegram.tokenPlaceholder',
+  'settings.connectors.telegram.allowlistPlaceholder',
+  'settings.sidebar.accountTitle',
+  'settings.sidebar.mcpSub',
+  'settings.agent.voiceReadyName',
+  // apps: brand role name
+  'activity.managed.roleAssistant',
+]);
 
 function readNamespace(locale: LocaleId, ns: (typeof NAMESPACES)[number]): Record<string, string> {
   const filePath = join(LOCALES_DIR, locale, `${ns}.json`);
@@ -354,6 +409,7 @@ test('static i18n bypass guardrails: zero inline getLocale()/startsWith(zh) bran
 
   const getLocaleViolations: string[] = [];
   const startsWithZhViolations: string[] = [];
+  const bareToLocaleStringViolations: string[] = [];
   let formatDateCallers = 0;
   let formatTimeCallers = 0;
 
@@ -367,6 +423,9 @@ test('static i18n bypass guardrails: zero inline getLocale()/startsWith(zh) bran
     }
     if (/\.startsWith\(\s*['"]zh['"]\s*\)/.test(content)) {
       startsWithZhViolations.push(rel);
+    }
+    if (/\.toLocaleString\s*\(/.test(content)) {
+      bareToLocaleStringViolations.push(rel);
     }
     if (/\bformatDate\s*\(/.test(content)) {
       formatDateCallers += 1;
@@ -386,12 +445,26 @@ test('static i18n bypass guardrails: zero inline getLocale()/startsWith(zh) bran
     [],
     `startsWith('zh') branches are forbidden outside src/i18n/: ${startsWithZhViolations.join(', ')}`,
   );
+  assert.deepEqual(
+    bareToLocaleStringViolations,
+    [],
+    `Bare .toLocaleString() calls are forbidden outside src/i18n/ (use formatNumber/formatDate/formatTime from useI18n): ${bareToLocaleStringViolations.join(', ')}`,
+  );
   assert.ok(formatDateCallers > 0, 'formatDate export in src/i18n/index.tsx must have active callers in src/');
   assert.ok(formatTimeCallers > 0, 'formatTime export in src/i18n/index.tsx must have active callers in src/');
 
   // Forbid trailing whitespace in locale dictionary values (e.g. prefix concatenation keys).
+  // Also flag zh-Hans entries identical to en unless explicitly allowlisted as brand/protocol tokens.
   const trailingSpaceKeys: string[] = [];
+  const untranslatedZhKeys: string[] = [];
   for (const ns of NAMESPACES) {
+    const zhDict = readNamespace('zh-Hans', ns);
+    const enDict = readNamespace('en', ns);
+    for (const [key, zhVal] of Object.entries(zhDict)) {
+      if (enDict[key] === zhVal && !IDENTICAL_ZH_EN_ALLOWLIST.has(key)) {
+        untranslatedZhKeys.push(`${ns}.json[${key}] = ${JSON.stringify(zhVal)}`);
+      }
+    }
     for (const { id: locale } of SUPPORTED_LOCALES) {
       const dict = readNamespace(locale, ns);
       for (const [key, val] of Object.entries(dict)) {
@@ -406,6 +479,58 @@ test('static i18n bypass guardrails: zero inline getLocale()/startsWith(zh) bran
     [],
     `Locale values must not end with trailing whitespace (use {{placeholder}} templates instead): ${trailingSpaceKeys.join(', ')}`,
   );
+  assert.deepEqual(
+    untranslatedZhKeys,
+    [],
+    `zh-Hans entries identical to en must be translated or explicitly allowlisted: ${untranslatedZhKeys.join(', ')}`,
+  );
+});
+
+test('voice error codes, deliverable fallback titles, onboarding/picker/orb labels, and formatNumber localize cleanly across en and zh-Hans', async () => {
+  const originalLocale = getLocale();
+  try {
+    const { resolveLiveVoiceErrorMessage } = await import('../src/managed-agent/useLiveDuplexVoice');
+    for (const code of ['mic_unavailable', 'mic_permission_denied', 'audiocontext_failed']) {
+      const zhMsg = resolveLiveVoiceErrorMessage(code, undefined, 'zh-Hans');
+      const enMsg = resolveLiveVoiceErrorMessage(code, undefined, 'en');
+      assert.ok(HAN_CHAR_RE.test(zhMsg), `expected Chinese voice error for ${code}, got: ${zhMsg}`);
+      assert.ok(!HAN_CHAR_RE.test(enMsg), `expected English voice error for ${code}, got: ${enMsg}`);
+      assert.notEqual(zhMsg, code);
+      assert.notEqual(enMsg, code);
+    }
+
+    // Deliverable fallback titles localize on publishSpatialAppEvent
+    const { publishSpatialAppEvent, subscribeSpatialAppEvents } = await import(
+      '../src/managed-agent/spatial-deliverable-store'
+    );
+    const receivedTitles: string[] = [];
+    const unsub = subscribeSpatialAppEvents((ev) => receivedTitles.push(ev.title));
+    try {
+      await setLocale('zh-Hans', { persist: false });
+      publishSpatialAppEvent({ outputId: 'out_1', title: '   ', summary: 'clicked' });
+      await setLocale('en', { persist: false });
+      publishSpatialAppEvent({ outputId: 'out_2', title: '', summary: 'clicked' });
+    } finally {
+      unsub();
+    }
+    assert.deepEqual(receivedTitles, ['交互应用', 'Interactive App']);
+
+    // Newly localized UI labels differ between zh-Hans and en
+    assert.ok(HAN_CHAR_RE.test(t('onboarding.os.byoEntryLink', undefined, 'zh-Hans')));
+    assert.ok(HAN_CHAR_RE.test(t('onboarding.os.voiceKeyLabel', { provider: 'Gemini' }, 'zh-Hans')));
+    assert.ok(HAN_CHAR_RE.test(t('settings.connectors.slack.xappLabel', undefined, 'zh-Hans')));
+    assert.ok(HAN_CHAR_RE.test(t('settings.connectors.slack.xoxbLabel', undefined, 'zh-Hans')));
+    assert.ok(HAN_CHAR_RE.test(t('settings.agent.modelSourceLive', undefined, 'zh-Hans')));
+    assert.ok(HAN_CHAR_RE.test(t('managed.orb.agentAria', undefined, 'zh-Hans')));
+    assert.equal(t('settings.agent.modelSourceLive', undefined, 'en'), 'Live');
+    assert.equal(t('managed.orb.agentAria', undefined, 'en'), 'Hi0 Agent');
+
+    // formatNumber respects explicit locale
+    assert.equal(formatNumber(12345, undefined, 'en'), '12,345');
+    assert.equal(formatNumber(12345, undefined, 'zh-Hans'), '12,345');
+  } finally {
+    await setLocale(originalLocale || DEFAULT_LOCALE, { persist: false });
+  }
 });
 
 test('formatDuration, custom-agent-prompt, AppErrorBoundaryFallback, and catalog/wallpaper labels localize cleanly across en and zh-Hans', async () => {
