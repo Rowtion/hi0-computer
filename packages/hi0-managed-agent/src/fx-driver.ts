@@ -442,6 +442,7 @@ export class ManagedFxDriver {
   >();
   private readonly listeners = new Set<(event: ManagedDriverEvent) => void>();
   private readonly unsubscribeOAuth?: () => void;
+  private readonly sessionEmitChains = new Map<string, Promise<void>>();
   private localSeq = 0;
 
   constructor(options: ManagedFxDriverOptions) {
@@ -567,7 +568,7 @@ export class ManagedFxDriver {
     return null;
   }
 
-  private async emit(
+  private async emitNow(
     sessionId: string,
     payload: ManagedSessionEventPayload,
   ): Promise<ManagedDriverEvent> {
@@ -600,6 +601,38 @@ export class ManagedFxDriver {
       }
     }
     return fullEvent;
+  }
+
+  private enqueueEmit(
+    sessionId: string,
+    payload: ManagedSessionEventPayload,
+  ): Promise<ManagedDriverEvent> {
+    const prev = this.sessionEmitChains.get(sessionId);
+    const current = prev
+      ? prev.then(() => this.emitNow(sessionId, payload))
+      : this.emitNow(sessionId, payload);
+    const settled = current.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.sessionEmitChains.set(sessionId, settled);
+    void settled.finally(() => {
+      if (this.sessionEmitChains.get(sessionId) === settled) {
+        this.sessionEmitChains.delete(sessionId);
+      }
+    });
+    return current;
+  }
+
+  private emitQueued(sessionId: string, payload: ManagedSessionEventPayload): void {
+    void this.enqueueEmit(sessionId, payload).catch(() => {});
+  }
+
+  private emit(
+    sessionId: string,
+    payload: ManagedSessionEventPayload,
+  ): Promise<ManagedDriverEvent> {
+    return this.enqueueEmit(sessionId, payload);
   }
 
   private buildAskUserQuestionsTool(): FxAgentHostTool {
@@ -1593,13 +1626,14 @@ export class ManagedFxDriver {
       effortMode: effectiveEffortMode,
       promptText: params.text,
       background: params.background,
+      imageCount: params.images?.length ?? 0,
     });
 
-    await this.emit(sessionId, {
+    this.emitQueued(sessionId, {
       type: 'session.updated',
       status: 'running',
     });
-    await this.emit(sessionId, {
+    this.emitQueued(sessionId, {
       type: 'turn.started',
       turnId,
       messageId: currentMessageId,
@@ -1831,12 +1865,11 @@ export class ManagedFxDriver {
               }
               accumulatedText += effectiveDelta;
               runRecord.liveState.accumulatedText = accumulatedText;
-              await this.emit(sessionId, {
+              this.emitQueued(sessionId, {
                 type: 'text.delta',
                 turnId,
                 messageId: currentMessageId,
                 delta: effectiveDelta,
-                text: accumulatedText,
               });
             } else if (ev.type === 'reasoning_delta' && typeof ev.delta === 'string') {
               emittedStreamActivity = true;
@@ -1858,12 +1891,11 @@ export class ManagedFxDriver {
               }
               accumulatedThought += effectiveThoughtDelta;
               runRecord.liveState.accumulatedThought = accumulatedThought;
-              await this.emit(sessionId, {
+              this.emitQueued(sessionId, {
                 type: 'thought.delta',
                 turnId,
                 messageId: currentMessageId,
                 delta: effectiveThoughtDelta,
-                thought: accumulatedThought,
               });
             } else if (ev.type === 'tool_start') {
               emittedStreamActivity = true;
@@ -1977,6 +2009,7 @@ export class ManagedFxDriver {
               effortMode: activeModel === GOOGLE_ROUTED_DEEP_MODEL ? 'high' : 'medium',
               promptText: params.text,
               background: params.background,
+              imageCount: params.images?.length ?? 0,
             });
             currentMessageId = `msg_${randomUUID().replace(/-/g, '')}`;
             runRecord.messageId = currentMessageId;
@@ -2188,6 +2221,9 @@ export class ManagedFxDriver {
     this.unsubscribeOAuth?.();
     for (const sessionId of [...this.activeRuns.keys()]) {
       await this.cancelSession(sessionId);
+    }
+    if (this.sessionEmitChains.size > 0) {
+      await Promise.allSettled([...this.sessionEmitChains.values()]);
     }
     if (this.fxAgent) {
       const agent = this.fxAgent;
