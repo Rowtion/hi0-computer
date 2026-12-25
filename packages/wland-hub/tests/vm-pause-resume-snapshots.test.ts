@@ -2113,7 +2113,7 @@ test('DockerVmDriver: pending quota change while paused recreates container on r
     // Config drift (egress proxy endpoint / port change) while still paused recreates container on resume instead of unpause
     await vm.pause();
     vm.setEgressProxyEndpointResolver(async () => ({
-      host: 'host.docker.internal',
+      hostGatewayIp: '172.17.0.1',
       port: 59123,
       url: 'http://host.docker.internal:59123',
     }));
@@ -2132,7 +2132,15 @@ test('DockerVmDriver: pending quota change while paused recreates container on r
     await vm.pause();
     const linkedDir = join(dir, 'extra-share');
     mkdirSync(linkedDir, { recursive: true });
-    await vm.setLinkedFolders([{ mountName: 'extra', hostPath: linkedDir }]);
+    await vm.setLinkedFolders([
+      {
+        id: 'extra',
+        name: 'extra',
+        mountName: 'extra',
+        hostPath: linkedDir,
+        addedAt: new Date().toISOString(),
+      },
+    ]);
     calls.length = 0;
     const resumedAfterMountChange = await vm.resume();
     assert.equal(resumedAfterMountChange.lifecycleState, 'running');
