@@ -1928,7 +1928,7 @@ export class ShadowCompositor {
   ): Promise<{ method: 'wland_type' | 'clipboard_paste' }> {
     const run = async (): Promise<{ method: 'wland_type' | 'clipboard_paste' }> => {
       const hl = await this.ensureConnected();
-      const lines = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+      const normalized = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
       const hasNonAsciiOrEmoji = (s: string) => /[^\x20-\x7E]/.test(s);
       const hasNonBmp = (s: string) => /[\uD800-\uDFFF]/.test(s);
       let method: 'wland_type' | 'clipboard_paste' = 'wland_type';
@@ -1946,11 +1946,11 @@ export class ShadowCompositor {
         }
       };
 
-      const pasteLine = async (line: string) => {
+      const pasteText = async (value: string) => {
         if (!options.clipboardCopy) {
           throw new Error('Focused app rejected unicode key typing and clipboard copy unavailable');
         }
-        await options.clipboardCopy(line);
+        await options.clipboardCopy(Buffer.from(value, 'utf8').toString('utf8'));
         await new Promise((r) => setTimeout(r, 60));
         ensureTargetFocused();
         if (options.terminalPaste) {
@@ -1964,28 +1964,41 @@ export class ShadowCompositor {
       };
 
       ensureTargetFocused();
-      for (let i = 0; i < lines.length; i += 1) {
-        const line = lines[i];
-        if (line.length > 0) {
-          // Non-BMP emoji or Unicode lines use lossless UTF-8 clipboard paste when available
-          if ((hasNonBmp(line) || hasNonAsciiOrEmoji(line)) && options.clipboardCopy) {
-            await pasteLine(line);
-          } else {
-            ensureTargetFocused();
-            try {
-              hl.type(line);
+      if (normalized.length > 0) {
+        // Multi-line, non-BMP emoji, or Unicode text uses a single lossless UTF-8 clipboard paste when available
+        if (
+          options.clipboardCopy &&
+          (normalized.includes('\n') || hasNonBmp(normalized) || hasNonAsciiOrEmoji(normalized))
+        ) {
+          await pasteText(normalized);
+        } else if (!normalized.includes('\n')) {
+          try {
+            hl.type(normalized);
+            hl.tick();
+          } catch {
+            await pasteText(normalized);
+          }
+        } else {
+          const lines = normalized.split('\n');
+          for (let i = 0; i < lines.length; i += 1) {
+            const line = lines[i];
+            if (line.length > 0) {
+              ensureTargetFocused();
+              try {
+                hl.type(line);
+                hl.tick();
+              } catch {
+                await pasteText(line);
+              }
+            }
+            if (i < lines.length - 1) {
+              await new Promise((r) => setTimeout(r, 30));
+              ensureTargetFocused();
+              hl.press('Enter');
               hl.tick();
-            } catch {
-              await pasteLine(line);
+              await new Promise((r) => setTimeout(r, 30));
             }
           }
-        }
-        if (i < lines.length - 1) {
-          await new Promise((r) => setTimeout(r, 30));
-          ensureTargetFocused();
-          hl.press('Enter');
-          hl.tick();
-          await new Promise((r) => setTimeout(r, 30));
         }
       }
 

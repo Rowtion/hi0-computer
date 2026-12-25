@@ -2025,6 +2025,170 @@ test('getLiveToolActivity is zero-I/O sync by default and uses bounded async I/O
   }
 });
 
+function createStubbedShadowCompositor(options: { throwOnType?: boolean } = {}) {
+  const typed: string[] = [];
+  const pressed: string[][] = [];
+  let ticks = 0;
+
+  const mockHeadless = {
+    focused: () => ({ key: '1:10' }),
+    window: (key: string) => ({ key, hidden: false, minimized: false }),
+    restore: () => {},
+    raise: () => {},
+    type: (s: string) => {
+      if (options.throwOnType) {
+        throw new Error('type failed');
+      }
+      typed.push(s);
+    },
+    press: (...keys: string[]) => {
+      pressed.push(keys);
+    },
+    tick: () => {
+      ticks += 1;
+    },
+  };
+
+  const shadow = new ShadowCompositor({
+    upstreamWsUrl: 'ws://127.0.0.1:0/test',
+    idleDisconnectMs: 0,
+  });
+  (shadow as unknown as { ensureConnected: () => Promise<typeof mockHeadless> }).ensureConnected =
+    async () => mockHeadless;
+
+  return {
+    shadow,
+    typed,
+    pressed,
+    getTicks: () => ticks,
+  };
+}
+
+test('ShadowCompositor.typeText pastes 20-line ASCII and 20-line Unicode blocks in one clipboard transfer with O(1) latency', async () => {
+  const { shadow, typed, pressed } = createStubbedShadowCompositor();
+  const clipboardCopies: string[] = [];
+  const clipboardCopy = async (txt: string) => {
+    clipboardCopies.push(txt);
+  };
+
+  // 1. 20-line ASCII with mixed \r\n, \r, and \n line endings -> single clipboard transfer, normalized to \n
+  const asciiLines = Array.from({ length: 20 }, (_, i) => `line-${i + 1}: hello world`);
+  const rawAscii = asciiLines
+    .map((line, i) => (i === asciiLines.length - 1 ? line : `${line}${i % 3 === 0 ? '\r\n' : i % 3 === 1 ? '\r' : '\n'}`))
+    .join('');
+  const expectedAscii = asciiLines.join('\n');
+
+  const asciiStart = performance.now();
+  const asciiRes = await shadow.typeText(rawAscii, { clipboardCopy, windowKey: '1:10' });
+  const asciiElapsedMs = performance.now() - asciiStart;
+
+  assert.equal(asciiRes.method, 'clipboard_paste');
+  assert.deepEqual(clipboardCopies, [expectedAscii]);
+  assert.deepEqual(typed, []);
+  assert.deepEqual(pressed, [['ControlLeft', 'KeyV']]);
+  assert.ok(
+    asciiElapsedMs < 400,
+    `Expected O(1) single-shot paste (~95ms, <400ms) for 20-line ASCII, got ${asciiElapsedMs.toFixed(1)}ms`,
+  );
+
+  // 2. 20-line Unicode + non-BMP emoji block -> single clipboard transfer, O(1) latency
+  clipboardCopies.length = 0;
+  pressed.length = 0;
+  const unicodeLines = Array.from({ length: 20 }, (_, i) => `行-${i + 1}: 你好世界 🚀`);
+  const rawUnicode = unicodeLines.join('\r\n');
+  const expectedUnicode = unicodeLines.join('\n');
+
+  const unicodeStart = performance.now();
+  const unicodeRes = await shadow.typeText(rawUnicode, { clipboardCopy, windowKey: '1:10' });
+  const unicodeElapsedMs = performance.now() - unicodeStart;
+
+  assert.equal(unicodeRes.method, 'clipboard_paste');
+  assert.deepEqual(clipboardCopies, [expectedUnicode]);
+  assert.deepEqual(typed, []);
+  assert.deepEqual(pressed, [['ControlLeft', 'KeyV']]);
+  assert.ok(
+    unicodeElapsedMs < 400,
+    `Expected O(1) single-shot paste (~95ms, <400ms) for 20-line Unicode, got ${unicodeElapsedMs.toFixed(1)}ms`,
+  );
+});
+
+test('ShadowCompositor.typeText preserves single-line ASCII typing, pressEnter, terminalPaste, empty input, and no-clipboard fallback', async () => {
+  // 1. Single-line ASCII stays on direct wland_type without touching clipboard
+  {
+    const { shadow, typed, pressed } = createStubbedShadowCompositor();
+    const clipboardCopies: string[] = [];
+    const res = await shadow.typeText('hello ascii 123', {
+      clipboardCopy: async (txt) => {
+        clipboardCopies.push(txt);
+      },
+    });
+    assert.equal(res.method, 'wland_type');
+    assert.deepEqual(typed, ['hello ascii 123']);
+    assert.deepEqual(clipboardCopies, []);
+    assert.deepEqual(pressed, []);
+  }
+
+  // 2. Single-line ASCII falls back to clipboard paste if hl.type throws
+  {
+    const { shadow, typed, pressed } = createStubbedShadowCompositor({ throwOnType: true });
+    const clipboardCopies: string[] = [];
+    const res = await shadow.typeText('fallback ascii', {
+      clipboardCopy: async (txt) => {
+        clipboardCopies.push(txt);
+      },
+    });
+    assert.equal(res.method, 'clipboard_paste');
+    assert.deepEqual(typed, []);
+    assert.deepEqual(clipboardCopies, ['fallback ascii']);
+    assert.deepEqual(pressed, [['ControlLeft', 'KeyV']]);
+  }
+
+  // 3. Empty input with pressEnter: true skips clipboardCopy and still presses Enter
+  {
+    const { shadow, typed, pressed } = createStubbedShadowCompositor();
+    const clipboardCopies: string[] = [];
+    const res = await shadow.typeText('', {
+      pressEnter: true,
+      clipboardCopy: async (txt) => {
+        clipboardCopies.push(txt);
+      },
+    });
+    assert.equal(res.method, 'wland_type');
+    assert.deepEqual(typed, []);
+    assert.deepEqual(clipboardCopies, []);
+    assert.deepEqual(pressed, [['Enter']]);
+  }
+
+  // 4. terminalPaste: true + pressEnter: true uses ControlLeft+ShiftLeft+KeyV once, then Enter
+  {
+    const { shadow, typed, pressed } = createStubbedShadowCompositor();
+    const clipboardCopies: string[] = [];
+    const res = await shadow.typeText('echo one\r\necho two', {
+      terminalPaste: true,
+      pressEnter: true,
+      clipboardCopy: async (txt) => {
+        clipboardCopies.push(txt);
+      },
+    });
+    assert.equal(res.method, 'clipboard_paste');
+    assert.deepEqual(typed, []);
+    assert.deepEqual(clipboardCopies, ['echo one\necho two']);
+    assert.deepEqual(pressed, [
+      ['ControlLeft', 'ShiftLeft', 'KeyV'],
+      ['Enter'],
+    ]);
+  }
+
+  // 5. Multi-line text without clipboardCopy falls back to line-by-line hl.type + Enter
+  {
+    const { shadow, typed, pressed } = createStubbedShadowCompositor();
+    const res = await shadow.typeText('alpha\r\nbeta\rgamma', { pressEnter: true });
+    assert.equal(res.method, 'wland_type');
+    assert.deepEqual(typed, ['alpha', 'beta', 'gamma']);
+    assert.deepEqual(pressed, [['Enter'], ['Enter'], ['Enter']]);
+  }
+});
+
 test('multi-URL __hi0_browser_open_sources__ loop reuses tab state and drops Page.getNavigationHistory RPCs from O(K*N) to O(K)', async () => {
   const root = mkdtempSync(join(tmpdir(), 'hi0-multi-url-loop-'));
   const profileDir = join(root, 'profile');
