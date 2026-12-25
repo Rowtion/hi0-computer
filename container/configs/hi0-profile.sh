@@ -1,3 +1,4 @@
+# shellcheck shell=sh
 # Persistent Second-OS CLI tools, dev toolchains & package ecosystems (/opt/hi0-apps/user)
 export HI0_USER_APPS_DIR="/opt/hi0-apps/user"
 export NPM_CONFIG_PREFIX="$HI0_USER_APPS_DIR/npm-global"
@@ -28,6 +29,7 @@ umask 0022
 
 # Propagate Host Egress Proxy settings (upper & lower case) for L7 allowlisting
 if [ -f /run/hi0-proxy.env ] && [ ! -L /run/hi0-proxy.env ]; then
+  # shellcheck source=/dev/null
   . /run/hi0-proxy.env
 fi
 _hi0_proxy_base="${HI0_EGRESS_PROXY_URL:-${HTTP_PROXY:-${http_proxy:-}}}"

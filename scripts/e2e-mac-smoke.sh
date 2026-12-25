@@ -157,6 +157,8 @@ if [[ -z "$STATUS_JSON" ]]; then
   exit 1
 fi
 
+# Intentional: JavaScript template literal passed to node -e
+# shellcheck disable=SC2016
 "$BUNDLED_NODE" -e '
   const status = JSON.parse(process.argv[1]);
   if (status.vm?.runtime !== "apple-container") {
@@ -194,6 +196,8 @@ if [[ "$BOOT_STATUS" != "200" ]]; then
   exit 1
 fi
 
+# Intentional: JavaScript template literal passed to node -e
+# shellcheck disable=SC2016
 "$BUNDLED_NODE" -e '
   const fs = require("node:fs");
   const bootResp = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
