@@ -7,7 +7,15 @@ import {
   SlidersHorizontal,
   X,
 } from 'lucide-react';
-import { Badge, Button, ChromeButton, DisclosureButton, OverlayDialog, SegmentedControl } from '../ui';
+import {
+  Badge,
+  Button,
+  ChromeButton,
+  Combobox,
+  DisclosureButton,
+  OverlayDialog,
+  SegmentedControl,
+} from '../ui';
 import { useI18n, type MessageKey } from '../i18n';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { ProviderBrandIcon } from './ProviderBrandIcon';
@@ -176,7 +184,6 @@ export function StageModelPopover({
   const searchRef = useRef<HTMLInputElement | null>(null);
   const [open, setOpen] = useState(defaultOpen);
   const [query, setQuery] = useState('');
-  const [highlightIdx, setHighlightIdx] = useState(0);
   const [portalPos, setPortalPos] = useState<StagePopoverPosition | null>(null);
   const [refreshingProviderId, setRefreshingProviderId] = useState<string | null>(null);
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
@@ -224,7 +231,7 @@ export function StageModelPopover({
     updatePortalPosition();
   }, [open, updatePortalPosition]);
 
-  useEscapeLayer(open, ESCAPE_LAYER_PRIORITY.SETTINGS_CONFIRM + 20, () => {
+  useEscapeLayer(open, ESCAPE_LAYER_PRIORITY.LAUNCHER + 20, () => {
     setOpen(false);
     triggerRef.current?.focus({ preventScroll: true });
   });
@@ -235,16 +242,8 @@ export function StageModelPopover({
       typeof window !== 'undefined'
         ? window.requestAnimationFrame(() => {
             updatePortalPosition();
-            searchRef.current?.focus({ preventScroll: true });
           })
         : 0;
-    const onPointerDown = (ev: MouseEvent) => {
-      const target = ev.target as Node;
-      if (rootRef.current?.contains(target) || popoverRef.current?.contains(target)) {
-        return;
-      }
-      setOpen(false);
-    };
     const onScrollOrResize = (ev: Event) => {
       if (
         popoverRef.current &&
@@ -255,9 +254,6 @@ export function StageModelPopover({
       }
       updatePortalPosition();
     };
-    if (typeof document !== 'undefined') {
-      document.addEventListener('mousedown', onPointerDown);
-    }
     if (typeof window !== 'undefined') {
       window.addEventListener('scroll', onScrollOrResize, true);
       window.addEventListener('resize', onScrollOrResize);
@@ -265,9 +261,6 @@ export function StageModelPopover({
     return () => {
       if (typeof window !== 'undefined' && raf) {
         window.cancelAnimationFrame(raf);
-      }
-      if (typeof document !== 'undefined') {
-        document.removeEventListener('mousedown', onPointerDown);
       }
       if (typeof window !== 'undefined') {
         window.removeEventListener('scroll', onScrollOrResize, true);
@@ -318,16 +311,6 @@ export function StageModelPopover({
     }
     return items;
   }, [filteredGroups, connectedCards.length, query, expandedGroups]);
-
-  useEffect(() => {
-    setHighlightIdx(0);
-  }, [query, open]);
-
-  useEffect(() => {
-    if (!open || !groupsRef.current) return;
-    const el = groupsRef.current.querySelector<HTMLElement>('[data-highlighted="true"]');
-    el?.scrollIntoView({ block: 'nearest' });
-  }, [highlightIdx, open]);
 
   const activeCard = useMemo(
     () => connectedCards.find((c) => c.isActive) ?? connectedCards[0],
@@ -383,6 +366,10 @@ export function StageModelPopover({
         ev.preventDefault();
         searchRef.current?.focus({ preventScroll: true });
       }}
+      onCloseAutoFocus={(ev) => {
+        ev.preventDefault();
+        triggerRef.current?.focus({ preventScroll: true });
+      }}
       onPointerDownOutside={(ev) => {
         if (triggerRef.current?.contains(ev.target as Node)) {
           ev.preventDefault();
@@ -411,9 +398,8 @@ export function StageModelPopover({
       >
       <div className="hi0-stmp__search">
         <Search size={13.5} className="hi0-stmp__search-ico" aria-hidden="true" />
-        <input
+        <Combobox.Input
           ref={searchRef}
-          type="text"
           className="hi0-stmp__search-input"
           value={query}
           placeholder={t('managed.switcher.searchPlaceholder')}
@@ -421,50 +407,6 @@ export function StageModelPopover({
           spellCheck={false}
           autoComplete="off"
           onChange={(ev) => setQuery(ev.target.value)}
-          onKeyDown={(ev) => {
-            if (ev.key === 'Escape') {
-              ev.preventDefault();
-              ev.stopPropagation();
-              setOpen(false);
-              triggerRef.current?.focus({ preventScroll: true });
-              return;
-            }
-            if (ev.key === 'ArrowDown') {
-              ev.preventDefault();
-              if (flatVisibleItems.length > 0) {
-                setHighlightIdx((idx) => (idx + 1) % flatVisibleItems.length);
-              }
-              return;
-            }
-            if (ev.key === 'ArrowUp') {
-              ev.preventDefault();
-              if (flatVisibleItems.length > 0) {
-                setHighlightIdx(
-                  (idx) => (idx - 1 + flatVisibleItems.length) % flatVisibleItems.length,
-                );
-              }
-              return;
-            }
-            if (ev.key === 'Home') {
-              ev.preventDefault();
-              setHighlightIdx(0);
-              return;
-            }
-            if (ev.key === 'End') {
-              ev.preventDefault();
-              if (flatVisibleItems.length > 0) {
-                setHighlightIdx(flatVisibleItems.length - 1);
-              }
-              return;
-            }
-            if (ev.key === 'Enter' && !ev.nativeEvent.isComposing) {
-              const picked = flatVisibleItems[highlightIdx] ?? flatVisibleItems[0];
-              if (picked) {
-                ev.preventDefault();
-                handleSelectModel(picked.card, picked.modelId);
-              }
-            }
-          }}
         />
         {query ? (
           <ChromeButton
@@ -481,9 +423,10 @@ export function StageModelPopover({
         ) : null}
       </div>
 
-      <div
+      <Combobox.List
         className="hi0-stmp__groups"
         ref={groupsRef}
+        label={t('managed.switcher.dialogAria')}
         style={portalPos ? { maxHeight: `${portalPos.groupsMaxHeight}px` } : undefined}
       >
         {filteredGroups.length === 0 ? (
@@ -501,6 +444,8 @@ export function StageModelPopover({
             return (
               <div
                 key={card.id}
+                role="group"
+                aria-label={providerTitle}
                 className="hi0-stmp__group"
                 data-provider-group={card.id as ManagedProviderId}
               >
@@ -568,18 +513,16 @@ export function StageModelPopover({
                   {visibleModels.map((m) => {
                     const itemIdx = runningItemIndex++;
                     const isSelected = card.isActive && m.id === config.model;
-                    const isHighlighted = itemIdx === highlightIdx;
                     const ctxTag = formatContextWindowTag(m.contextWindow);
 
                     return (
-                      <ChromeButton
+                      <Combobox.Option
                         key={`${card.id}:${m.id}`}
-                        type="button"
+                        index={itemIdx}
+                        selected={isSelected}
                         className="hi0-stmp__item"
                         data-selected={isSelected ? 'true' : 'false'}
-                        data-highlighted={isHighlighted ? 'true' : 'false'}
                         data-model-id={m.id}
-                        onMouseEnter={() => setHighlightIdx(itemIdx)}
                         onClick={() => handleSelectModel(card, m.id)}
                       >
                         <span className="hi0-stmp__item-left">
@@ -604,7 +547,7 @@ export function StageModelPopover({
                             </span>
                           ) : null}
                         </span>
-                      </ChromeButton>
+                      </Combobox.Option>
                     );
                   })}
                 </div>
@@ -612,7 +555,7 @@ export function StageModelPopover({
             );
           })
         )}
-      </div>
+      </Combobox.List>
 
       <div className="hi0-stmp__footer">
         <div className="hi0-stmp__effort-row">
@@ -652,32 +595,46 @@ export function StageModelPopover({
   );
 
   return (
-    <div
-      className={compact ? 'hi0-stmp hi0-stmp--compact' : 'hi0-stmp'}
-      ref={rootRef}
+    <Combobox.Root
+      open={open}
+      itemCount={flatVisibleItems.length}
+      resetKey={query}
+      onSelectIndex={(idx) => {
+        const picked = flatVisibleItems[idx] ?? flatVisibleItems[0];
+        if (picked) {
+          handleSelectModel(picked.card, picked.modelId);
+        }
+      }}
+      onDismiss={() => {
+        setOpen(false);
+        triggerRef.current?.focus({ preventScroll: true });
+      }}
     >
-      <ChromeButton
-        ref={triggerRef}
-        type="button"
-        className="hi0-stmp__pill"
-        data-action="stage-model-trigger"
-        data-open={open ? 'true' : 'false'}
-        aria-haspopup="dialog"
-        aria-expanded={open}
-        aria-label={t('managed.switcher.triggerAria', { model: activeDisplayModel })}
-        onClick={() => setOpen((prev) => !prev)}
+      <div
+        className={compact ? 'hi0-stmp hi0-stmp--compact' : 'hi0-stmp'}
+        ref={rootRef}
       >
-        <ProviderBrandIcon
-          providerId={activeProviderId}
-          protocol={activeCard?.protocol}
-          size={13}
-          className="hi0-stmp__pill-ico"
-        />
-        <span className="hi0-stmp__pill-label">{activeDisplayModel}</span>
-        <ChevronDown size={12} strokeWidth={2} aria-hidden="true" className="hi0-stmp__pill-chev" />
-      </ChromeButton>
+        <Combobox.Trigger
+          ref={triggerRef}
+          ariaHasPopup="dialog"
+          className="hi0-stmp__pill"
+          data-action="stage-model-trigger"
+          data-open={open ? 'true' : 'false'}
+          aria-label={t('managed.switcher.triggerAria', { model: activeDisplayModel })}
+          onClick={() => setOpen((prev) => !prev)}
+        >
+          <ProviderBrandIcon
+            providerId={activeProviderId}
+            protocol={activeCard?.protocol}
+            size={13}
+            className="hi0-stmp__pill-ico"
+          />
+          <span className="hi0-stmp__pill-label">{activeDisplayModel}</span>
+          <ChevronDown size={12} strokeWidth={2} aria-hidden="true" className="hi0-stmp__pill-chev" />
+        </Combobox.Trigger>
 
-      {popoverNode}
-    </div>
+        {popoverNode}
+      </div>
+    </Combobox.Root>
   );
 }

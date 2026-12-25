@@ -1855,11 +1855,10 @@ export function HostBrowserViewport({
       />
       <Textarea
         ref={imeInputRef}
-        label={t('browser.viewportAria')}
+        label={`${t('browser.viewportAria')} IME`}
         hideLabel
         className="hi0-host-browser-ime-input"
         tabIndex={-1}
-        aria-label={t('browser.viewportAria')}
         aria-describedby={interactive ? keyboardHintId : undefined}
         data-ime-sink="true"
         autoCapitalize="off"

@@ -110,7 +110,7 @@
       "tsxColors": 9
     },
     "apps/space-console/src/managed-agent/DesktopWidgetLayer.tsx": {
-      "rawButtons": 6,
+      "rawButtons": 5,
       "tsxColors": 4
     },
     "apps/space-console/src/managed-agent/IntelligentUiRenderer.tsx": {
@@ -125,9 +125,6 @@
     },
     "apps/space-console/src/managed-agent/SpiritOrbDock.tsx": {
       "rawInputs": 2
-    },
-    "apps/space-console/src/managed-agent/StageModelPopover.tsx": {
-      "rawInputs": 1
     },
     "apps/space-console/src/managed-agent/ZeroSpiritOrb.tsx": {
       "tsxColors": 2
@@ -152,7 +149,7 @@
       "rawInputs": 1
     },
     "apps/space-console/src/native-apps/OutputsGalleryView.tsx": {
-      "rawButtons": 7,
+      "rawButtons": 6,
       "rawInputs": 1,
       "tsxColors": 1
     },
@@ -169,10 +166,10 @@
       "tsxColors": 5
     },
     "apps/space-console/src/onboarding/OnboardingByokBrainForm.tsx": {
-      "rawButtons": 4
+      "rawButtons": 3
     },
     "apps/space-console/src/onboarding/OnboardingModelSystemStep.tsx": {
-      "rawButtons": 6
+      "rawButtons": 4
     },
     "apps/space-console/src/onboarding/onboarding.css": {
       "hardcodedColors": 149,
@@ -185,8 +182,7 @@
       "rawButtons": 2
     },
     "apps/space-console/src/settings/ModelPickerCombobox.tsx": {
-      "rawButtons": 3,
-      "rawInputs": 1
+      "rawButtons": 1
     },
     "apps/space-console/src/settings/NetworkSettingsSection.tsx": {
       "rawButtons": 1
@@ -205,7 +201,7 @@
       "pixelRadii": 28
     },
     "apps/space-console/src/settings/settings-macos.css": {
-      "hardcodedColors": 111,
+      "hardcodedColors": 112,
       "pixelRadii": 45
     },
     "apps/space-console/src/styles/global.css": {
