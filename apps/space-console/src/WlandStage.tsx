@@ -29,6 +29,8 @@ import {
   computeSnapRect,
   computeWaylandDragFrame,
   createRafCoalescer,
+  createStageBoundsGuard,
+  resolveNextViewportSize,
   type AgentStageWindowInput,
   type DragSnapZone,
   type SnapSide,
@@ -232,6 +234,8 @@ function scheduleShadowViewportSync(width: number, decoratedWorkH: number): void
   }, 180);
 }
 
+const applyStageEngineBounds = createStageBoundsGuard<Wland>();
+
 function syncStageBounds(wl: Wland, host: HTMLElement | null): void {
   const vp = getStageViewport(host);
   const w = Math.max(320, Math.round(vp.width));
@@ -241,7 +245,7 @@ function syncStageBounds(wl: Wland, host: HTMLElement | null): void {
   const decoratedWorkH = Math.max(200, workH - TITLEBAR_HEIGHT);
   // Hi0 wraps EVERY non-fullscreen window (both SSD and GTK/Electron CSD) with a 34px server titlebar,
   // so both client-side and decorated bounds must use decoratedWorkH to stay cleanly above the bottom Dock.
-  wl.engine.setBounds(workW, decoratedWorkH, workW, decoratedWorkH);
+  applyStageEngineBounds(wl, workW, decoratedWorkH);
   scheduleShadowViewportSync(w, decoratedWorkH);
 }
 
@@ -2472,17 +2476,25 @@ export const WlandStage = memo(function WlandStage({
 
   useEffect(() => {
     const updateSize = () => {
-      setStageViewport(getStageViewport(stageRef.current));
+      const next = getStageViewport(stageRef.current);
+      setStageViewport((prev) => resolveNextViewportSize(prev, next));
+    };
+    const resizeCoalescer = createRafCoalescer<void>(() => {
+      updateSize();
+    });
+    const scheduleUpdateSize = () => {
+      resizeCoalescer.schedule(undefined);
     };
     updateSize();
-    window.addEventListener('resize', updateSize);
+    window.addEventListener('resize', scheduleUpdateSize);
     let ro: ResizeObserver | null = null;
     if (typeof ResizeObserver !== 'undefined' && stageRef.current) {
-      ro = new ResizeObserver(updateSize);
+      ro = new ResizeObserver(scheduleUpdateSize);
       ro.observe(stageRef.current);
     }
     return () => {
-      window.removeEventListener('resize', updateSize);
+      resizeCoalescer.cancel();
+      window.removeEventListener('resize', scheduleUpdateSize);
       ro?.disconnect();
     };
   }, []);
@@ -2800,6 +2812,9 @@ export const WlandStage = memo(function WlandStage({
       if (isAgentControlRef.current) return;
       syncStageBounds(wl, el);
     };
+    const boundsResizeCoalescer = createRafCoalescer<void>(() => {
+      if (!cancelled && instance) syncBounds(instance);
+    });
 
     type HubManualWindowLayout = {
       key: string;
@@ -3053,7 +3068,7 @@ export const WlandStage = memo(function WlandStage({
         syncBounds(wl);
         if (typeof ResizeObserver !== 'undefined') {
           resizeObserver = new ResizeObserver(() => {
-            if (!cancelled && instance) syncBounds(instance);
+            boundsResizeCoalescer.schedule(undefined);
           });
           resizeObserver.observe(el);
         }
@@ -3259,6 +3274,7 @@ export const WlandStage = memo(function WlandStage({
         windowReportTimerRef.current = null;
       }
       lastReportedWindowsJsonRef.current = '';
+      boundsResizeCoalescer.cancel();
       resizeObserver?.disconnect();
       initializedKnownKeysRef.current = false;
       knownKeysRef.current.clear();

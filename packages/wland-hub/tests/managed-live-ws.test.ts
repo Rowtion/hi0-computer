@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 import { performance } from 'node:perf_hooks';
 import {
+  GeminiLiveDuplexTransport,
   StreamingHi0UiFenceExtractor,
   StreamingLiveTranscriptSanitizer,
 } from '@hi0/managed-agent';
@@ -7082,5 +7083,130 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     );
     assert.equal(executedTools[1]?.sessionId, sessionB.id);
     rtcClient.close();
+  });
+
+  it('guards binary PCM and JSON audio.input message handlers when transport.sendAudioFrame throws synchronously', async (t) => {
+    const baseDir = makeTempDir('hub-audio-send-throw');
+    const workspaceDir = makeTempDir('ws-audio-send-throw');
+
+    const upstreamAudioPayloads: string[] = [];
+    const upstreamHttp = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamHttp });
+    upstreamWss.on('connection', (sock) => {
+      sock.on('message', (raw) => {
+        const parsed = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (parsed.event_type === 'interaction.create') {
+          sock.send(
+            Buffer.from(
+              JSON.stringify({
+                interaction_id: 'v1_hub_send_throw_01',
+                event_type: 'interaction.created',
+              }),
+              'utf8',
+            ),
+          );
+        } else if (parsed.event_type === 'input.audio.append' && typeof parsed.data === 'string') {
+          upstreamAudioPayloads.push(parsed.data);
+        }
+      });
+    });
+
+    await new Promise<void>((r) => upstreamHttp.listen(0, '127.0.0.1', r));
+    const upstreamPort = (upstreamHttp.address() as AddressInfo).port;
+    closers.push(
+      () =>
+        new Promise<void>((r) => {
+          upstreamWss.close(() => upstreamHttp.close(() => r()));
+        }),
+    );
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyHubAudioSendThrowKey_01',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const receivedBrowserMessages: Record<string, unknown>[] = [];
+    const clientWs = new WebSocket(`ws://127.0.0.1:${hub.port}/api/managed/live`, {
+      headers: {
+        Origin: `http://127.0.0.1:${hub.port}`,
+        Authorization: `Bearer ${hub.sessionToken}`,
+      },
+    });
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) {
+        clientWs.close();
+      }
+    });
+    clientWs.on('message', (data, isBinary) => {
+      if (isBinary) return;
+      receivedBrowserMessages.push(JSON.parse(data.toString('utf8')) as Record<string, unknown>);
+    });
+
+    await waitForCondition(
+      () => receivedBrowserMessages.some((m) => m.type === 'live.ready'),
+      2_500,
+      'live.ready frame for sendAudioFrame throw guard test',
+    );
+
+    const uncaughtErrors: unknown[] = [];
+    const onUncaught = (err: unknown) => {
+      uncaughtErrors.push(err);
+    };
+    process.on('uncaughtException', onUncaught);
+
+    const originalSendAudioFrame = GeminiLiveDuplexTransport.prototype.sendAudioFrame;
+    let sendAudioCalls = 0;
+    t.mock.method(
+      GeminiLiveDuplexTransport.prototype,
+      'sendAudioFrame',
+      function (this: GeminiLiveDuplexTransport, frame: Parameters<typeof originalSendAudioFrame>[0]) {
+        sendAudioCalls += 1;
+        if (sendAudioCalls <= 2) {
+          throw new Error('WebSocket is not open: readyState 2 (CLOSING)');
+        }
+        return originalSendAudioFrame.call(this, frame);
+      },
+    );
+
+    try {
+      // 1. Binary PCM frame triggers throwing sendAudioFrame (must be caught by hub)
+      clientWs.send(Buffer.alloc(640, 0x22), { binary: true });
+
+      // 2. JSON audio.input frame triggers throwing sendAudioFrame (must be caught by hub)
+      clientWs.send(
+        JSON.stringify({
+          type: 'audio.input',
+          data: Buffer.alloc(640, 0x33).toString('base64'),
+          sampleRateHz: 16_000,
+        }),
+      );
+
+      // 3. Subsequent binary PCM frame still flows through cleanly once sendAudioFrame stops throwing
+      const recoveryPcm = Buffer.alloc(640, 0x44);
+      const recoveryBase64 = recoveryPcm.toString('base64');
+      clientWs.send(recoveryPcm, { binary: true });
+
+      await waitForCondition(
+        () => upstreamAudioPayloads.includes(recoveryBase64),
+        2_000,
+        'subsequent PCM frame forwarded after guarded sendAudioFrame errors',
+      );
+
+      assert.equal(sendAudioCalls, 3);
+      assert.equal(uncaughtErrors.length, 0);
+      assert.equal(clientWs.readyState, WebSocket.OPEN);
+    } finally {
+      process.off('uncaughtException', onUncaught);
+    }
+    clientWs.close();
   });
 });
