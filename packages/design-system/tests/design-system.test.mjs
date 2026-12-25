@@ -120,7 +120,7 @@ test('check-design-system.mjs enforces byte-drift, backdrop-filter ban, literal 
     mkdirSync(join(cssDir, 'vendor/arc'), { recursive: true });
     writeFileSync(
       join(cssDir, 'ui/index.tsx'),
-      'export { Button, Badge, Alert, Input, Switch, Checkbox, SegmentedControl, Tooltip, Dialog, DialogContent, EmptyState, motionTokens } from "./x";',
+      'export { Button, Badge, Alert, Input, Select, Textarea, Switch, Checkbox, SegmentedControl, Tooltip, Dialog, DialogContent, EmptyState, motionTokens } from "./x";',
       'utf8',
     );
     writeFileSync(join(cssDir, 'vendor/arc/LICENSE'), 'MIT', 'utf8');
@@ -235,7 +235,7 @@ test('check-design-system.mjs flags dark-capable foreground --hi0-accent misuse 
     mkdirSync(join(srcDir, 'vendor/arc'), { recursive: true });
     writeFileSync(
       join(srcDir, 'ui/index.tsx'),
-      'export { Button, Badge, Alert, Input, Switch, Checkbox, SegmentedControl, Tooltip, Dialog, DialogContent, EmptyState, motionTokens } from "./x";',
+      'export { Button, Badge, Alert, Input, Select, Textarea, Switch, Checkbox, SegmentedControl, Tooltip, Dialog, DialogContent, EmptyState, motionTokens } from "./x";',
       'utf8',
     );
     writeFileSync(join(srcDir, 'vendor/arc/LICENSE'), 'MIT', 'utf8');
@@ -349,7 +349,7 @@ test('check-design-system.mjs enforces Checkbox export, handoff/darkObsidian con
       pixelRadii: 1,
     });
 
-    // Missing Checkbox + exceedances on all 5 ratchet metrics + stale baseline entry
+    // Missing Checkbox, Select, Textarea + exceedances on all ratchet metrics + stale baseline entry
     const { failures } = runDesignSystemChecks({
       repoRoot: tmpRepo,
       pkgRoot,
@@ -358,12 +358,101 @@ test('check-design-system.mjs enforces Checkbox export, handoff/darkObsidian con
       },
     });
     assert.ok(failures.some((f) => f.includes('[UI ENTRY]') && f.includes('Checkbox')));
+    assert.ok(failures.some((f) => f.includes('[UI ENTRY]') && f.includes('Select')));
+    assert.ok(failures.some((f) => f.includes('[UI ENTRY]') && f.includes('Textarea')));
     assert.ok(failures.some((f) => f.includes('[RATCHET EXCEEDED]') && f.includes('(rawButtons)')));
     assert.ok(failures.some((f) => f.includes('[RATCHET EXCEEDED]') && f.includes('(rawInputs)')));
     assert.ok(failures.some((f) => f.includes('[RATCHET EXCEEDED]') && f.includes('(rawDialogs)')));
     assert.ok(failures.some((f) => f.includes('[RATCHET EXCEEDED]') && f.includes('(hardcodedColors)')));
     assert.ok(failures.some((f) => f.includes('[RATCHET EXCEEDED]') && f.includes('(pixelRadii)')));
     assert.ok(failures.some((f) => f.includes('[RATCHET STALE]') && f.includes('Legacy.tsx')));
+  } finally {
+    rmSync(tmpRepo, { recursive: true, force: true });
+  }
+});
+
+test('check-design-system.mjs audits rawSelects, rawTextareas, tsxColors, and exempts AppIcon and ProviderBrandIcon from tsxColors', async () => {
+  const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { compileTokensTargets } = await import('../scripts/build-tokens.mjs');
+  const { auditConsoleRatchet, runDesignSystemChecks } = await import(
+    '../scripts/check-design-system.mjs'
+  );
+
+  const compiled = compileTokensTargets();
+  const tmpRepo = mkdtempSync(join(tmpdir(), 'hi0-design-ratchet-ext-'));
+  try {
+    for (const [rel, content] of Object.entries(compiled)) {
+      const full = join(tmpRepo, rel);
+      mkdirSync(dirname(full), { recursive: true });
+      writeFileSync(full, content, 'utf8');
+    }
+    const srcDir = join(tmpRepo, 'apps/space-console/src');
+    mkdirSync(join(srcDir, 'ui'), { recursive: true });
+    mkdirSync(join(srcDir, 'vendor/arc'), { recursive: true });
+    mkdirSync(join(srcDir, 'feature'), { recursive: true });
+    mkdirSync(join(srcDir, 'managed-agent'), { recursive: true });
+    writeFileSync(
+      join(srcDir, 'ui/index.tsx'),
+      'export { Button, Badge, Alert, Input, Select, Textarea, Switch, Checkbox, SegmentedControl, Tooltip, Dialog, DialogContent, EmptyState, motionTokens } from "./x";',
+      'utf8',
+    );
+    writeFileSync(join(srcDir, 'vendor/arc/LICENSE'), 'MIT', 'utf8');
+    for (const ns of ['core', 'desktop', 'settings', 'apps']) {
+      mkdirSync(join(srcDir, 'i18n/locales/zh-Hans'), { recursive: true });
+      mkdirSync(join(srcDir, 'i18n/locales/en'), { recursive: true });
+      writeFileSync(join(srcDir, `i18n/locales/zh-Hans/${ns}.json`), JSON.stringify({ a: '一' }), 'utf8');
+      writeFileSync(join(srcDir, `i18n/locales/en/${ns}.json`), JSON.stringify({ a: 'One' }), 'utf8');
+    }
+
+    // Non-exempt UI component with raw select, raw textarea, and inline hex/rgba/hsl color literals
+    writeFileSync(
+      join(srcDir, 'feature/FormPanel.tsx'),
+      [
+        'export function FormPanel() {',
+        '  return (',
+        '    <div style={{ color: "#1868c4", background: "rgba(17, 19, 24, 0.5)", borderColor: "hsl(210 50% 40%)" }}>',
+        '      <select><option value="a">A</option></select>',
+        '      <textarea rows={2} />',
+        '    </div>',
+        '  );',
+        '}',
+      ].join('\n'),
+      'utf8',
+    );
+
+    // Exempt icon registries with brand palettes (must NOT be flagged for tsxColors)
+    writeFileSync(
+      join(srcDir, 'AppIcon.tsx'),
+      'export function AppIcon() { return <svg><path fill="#1868c4" stroke="rgba(0, 0, 0, 0.5)" /></svg>; }\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(srcDir, 'managed-agent/ProviderBrandIcon.tsx'),
+      'export function ProviderBrandIcon() { return <svg><circle fill="#d97706" stroke="hsla(30, 80%, 50%, 0.8)" /></svg>; }\n',
+      'utf8',
+    );
+
+    const audited = auditConsoleRatchet(tmpRepo);
+    assert.deepEqual(audited['apps/space-console/src/feature/FormPanel.tsx'], {
+      rawSelects: 1,
+      rawTextareas: 1,
+      tsxColors: 3,
+    });
+    assert.equal(audited['apps/space-console/src/AppIcon.tsx'], undefined);
+    assert.equal(audited['apps/space-console/src/managed-agent/ProviderBrandIcon.tsx'], undefined);
+
+    const { failures } = runDesignSystemChecks({
+      repoRoot: tmpRepo,
+      pkgRoot,
+      ratchetBaseline: {},
+    });
+    assert.ok(failures.some((f) => f.includes('[RATCHET EXCEEDED]') && f.includes('FormPanel.tsx (rawSelects)')));
+    assert.ok(failures.some((f) => f.includes('[RATCHET EXCEEDED]') && f.includes('FormPanel.tsx (rawTextareas)')));
+    assert.ok(failures.some((f) => f.includes('[RATCHET EXCEEDED]') && f.includes('FormPanel.tsx (tsxColors)')));
+    assert.ok(!failures.some((f) => f.includes('AppIcon.tsx')));
+    assert.ok(!failures.some((f) => f.includes('ProviderBrandIcon.tsx')));
   } finally {
     rmSync(tmpRepo, { recursive: true, force: true });
   }

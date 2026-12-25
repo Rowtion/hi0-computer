@@ -7,7 +7,7 @@ import {
   SlidersHorizontal,
   X,
 } from 'lucide-react';
-import { Badge, Button, SegmentedControl } from '../ui';
+import { Badge, Button, ChromeButton, OverlayDialog, SegmentedControl } from '../ui';
 import { useI18n, type MessageKey } from '../i18n';
 import { ProviderBrandIcon } from './ProviderBrandIcon';
 import {
@@ -86,6 +86,7 @@ export function StageModelPopover({
   );
 
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const [portalContainer, setPortalContainer] = useState<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const groupsRef = useRef<HTMLDivElement | null>(null);
   const searchRef = useRef<HTMLInputElement | null>(null);
@@ -263,9 +264,12 @@ export function StageModelPopover({
   return (
     <div
       className={compact ? 'hi0-stmp hi0-stmp--compact' : 'hi0-stmp'}
-      ref={rootRef}
+      ref={(node) => {
+        rootRef.current = node;
+        setPortalContainer((prev) => (prev === node ? prev : node));
+      }}
     >
-      <button
+      <ChromeButton
         ref={triggerRef}
         type="button"
         className="hi0-stmp__pill"
@@ -284,15 +288,30 @@ export function StageModelPopover({
         />
         <span className="hi0-stmp__pill-label">{activeDisplayModel}</span>
         <ChevronDown size={12} strokeWidth={2} aria-hidden="true" className="hi0-stmp__pill-chev" />
-      </button>
+      </ChromeButton>
 
-      {open ? (
+      <OverlayDialog
+        open={open}
+        onOpenChange={setOpen}
+        modal={false}
+        container={portalContainer}
+        returnFocusRef={triggerRef}
+        asChild
+        aria-label={t('managed.switcher.dialogAria')}
+        onOpenAutoFocus={(ev) => {
+          ev.preventDefault();
+          searchRef.current?.focus({ preventScroll: true });
+        }}
+        onPointerDownOutside={(ev) => {
+          if (triggerRef.current?.contains(ev.target as Node)) {
+            ev.preventDefault();
+          }
+        }}
+      >
         <div
           className="hi0-stmp__popover"
           data-placement={resolvedPlacement}
           data-halign={hAlign}
-          role="dialog"
-          aria-label={t('managed.switcher.dialogAria')}
         >
           <div className="hi0-stmp__search">
             <Search size={13.5} className="hi0-stmp__search-ico" aria-hidden="true" />
@@ -352,7 +371,7 @@ export function StageModelPopover({
               }}
             />
             {query ? (
-              <button
+              <ChromeButton
                 type="button"
                 className="hi0-stmp__clear"
                 aria-label={t('desktop.launcher.clearSearchAria')}
@@ -362,7 +381,7 @@ export function StageModelPopover({
                 }}
               >
                 <X size={12} aria-hidden="true" />
-              </button>
+              </ChromeButton>
             ) : null}
           </div>
 
@@ -408,7 +427,7 @@ export function StageModelPopover({
 
                       <span className="hi0-stmp__group-actions">
                         {hiddenCount > 0 ? (
-                          <button
+                          <ChromeButton
                             type="button"
                             className="hi0-stmp__more hi0-stmp__tabular"
                             onClick={() =>
@@ -416,11 +435,11 @@ export function StageModelPopover({
                             }
                           >
                             +{hiddenCount}
-                          </button>
+                          </ChromeButton>
                         ) : null}
 
                         {card.authKind !== 'oauth' ? (
-                          <button
+                          <ChromeButton
                             type="button"
                             className="hi0-stmp__refresh"
                             data-action="refresh-provider-models"
@@ -436,7 +455,7 @@ export function StageModelPopover({
                               }
                               aria-hidden="true"
                             />
-                          </button>
+                          </ChromeButton>
                         ) : null}
                       </span>
                     </div>
@@ -449,7 +468,7 @@ export function StageModelPopover({
                         const ctxTag = formatContextWindowTag(m.contextWindow);
 
                         return (
-                          <button
+                          <ChromeButton
                             key={`${card.id}:${m.id}`}
                             type="button"
                             className="hi0-stmp__item"
@@ -481,7 +500,7 @@ export function StageModelPopover({
                                 </span>
                               ) : null}
                             </span>
-                          </button>
+                          </ChromeButton>
                         );
                       })}
                     </div>
@@ -523,7 +542,7 @@ export function StageModelPopover({
             ) : null}
           </div>
         </div>
-      ) : null}
+      </OverlayDialog>
     </div>
   );
 }

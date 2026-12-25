@@ -2264,12 +2264,17 @@
   text-overflow: ellipsis;
 }
 
-.hi0-os-ob__more-select {
+.hi0-os-ob__more-wrap > .arc-ui {
   position: absolute;
   inset: 0;
   width: 100%;
   height: 100%;
   opacity: 0;
+}
+
+.hi0-os-ob__more-select {
+  width: 100%;
+  height: 100%;
   cursor: pointer;
 }
 

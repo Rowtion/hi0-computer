@@ -120,16 +120,32 @@ function walkFiles(dir, exts, out = []) {
 const PLURAL_SUFFIX_RE = /_(zero|one|two|few|many|other)$/;
 const LOCALE_NAMESPACES = ['core', 'desktop', 'settings', 'apps'];
 const RATCHET_BASELINE_REL = 'packages/design-system/ratchet-baseline.json';
-const RATCHET_METRICS = ['rawButtons', 'rawInputs', 'rawDialogs', 'hardcodedColors', 'pixelRadii'];
+const RATCHET_METRICS = [
+  'rawButtons',
+  'rawInputs',
+  'rawSelects',
+  'rawTextareas',
+  'rawDialogs',
+  'tsxColors',
+  'hardcodedColors',
+  'pixelRadii',
+];
 
 const RAW_BUTTON_RE = /<button\b/g;
 const RAW_INPUT_RE = /<input\b/g;
+const RAW_SELECT_RE = /<select\b/g;
+const RAW_TEXTAREA_RE = /<textarea\b/g;
 const RAW_DIALOG_RE = /(?<!\[)\brole\s*=\s*(?:["']dialog["']|\{\s*["']dialog["']\s*\})/g;
 const CSS_COMMENT_RE = /\/\*[\s\S]*?\*\//g;
 const CSS_HEX_COLOR_RE = /#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})\b/g;
 const CSS_FUNC_COLOR_RE = /\b(?:rgba?|hsla?)\s*\(/gi;
 const CSS_PIXEL_RADIUS_RE =
   /\bborder-(?:(?:top|bottom)-(?:left|right)-)?radius\s*:[^;{}]*\b[1-9]\d*(?:\.\d+)?px\b/gi;
+
+const TSX_COLOR_EXEMPT_PATHS = new Set([
+  'apps/space-console/src/AppIcon.tsx',
+  'apps/space-console/src/managed-agent/ProviderBrandIcon.tsx',
+]);
 
 function isRatchetExemptPath(relPath) {
   return (
@@ -139,6 +155,10 @@ function isRatchetExemptPath(relPath) {
     relPath.startsWith('apps/space-console/src/vendor/arc/') ||
     relPath.startsWith('apps/space-console/src/components/liquid-glass/')
   );
+}
+
+function isTsxColorExemptPath(relPath) {
+  return TSX_COLOR_EXEMPT_PATHS.has(relPath);
 }
 
 export function auditConsoleRatchet(repoRoot = defaultRepoRoot) {
@@ -153,11 +173,19 @@ export function auditConsoleRatchet(repoRoot = defaultRepoRoot) {
     const src = readFileSync(full, 'utf8');
     const rawButtons = (src.match(RAW_BUTTON_RE) || []).length;
     const rawInputs = (src.match(RAW_INPUT_RE) || []).length;
+    const rawSelects = (src.match(RAW_SELECT_RE) || []).length;
+    const rawTextareas = (src.match(RAW_TEXTAREA_RE) || []).length;
     const rawDialogs = (src.match(RAW_DIALOG_RE) || []).length;
+    const tsxColors = isTsxColorExemptPath(relPath)
+      ? 0
+      : (src.match(CSS_HEX_COLOR_RE) || []).length + (src.match(CSS_FUNC_COLOR_RE) || []).length;
     const entry = {};
     if (rawButtons > 0) entry.rawButtons = rawButtons;
     if (rawInputs > 0) entry.rawInputs = rawInputs;
+    if (rawSelects > 0) entry.rawSelects = rawSelects;
+    if (rawTextareas > 0) entry.rawTextareas = rawTextareas;
     if (rawDialogs > 0) entry.rawDialogs = rawDialogs;
+    if (tsxColors > 0) entry.tsxColors = tsxColors;
     if (Object.keys(entry).length > 0) {
       files[relPath] = entry;
     }
@@ -511,6 +539,8 @@ export function runDesignSystemChecks(opts = {}) {
     'Badge',
     'Alert',
     'Input',
+    'Select',
+    'Textarea',
     'Switch',
     'Checkbox',
     'SegmentedControl',
