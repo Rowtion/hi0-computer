@@ -185,6 +185,10 @@ jobs:
           HI0_DMG_HEADLESS: '1'
         run: bash scripts/build-dmg.sh
 
+      - name: Typecheck workspace
+        shell: bash
+        run: pnpm typecheck:only
+
       - name: Verify macOS app bundle & DMG freshness
         shell: bash
         run: node scripts/verify-release.mjs --require-dmg --offline

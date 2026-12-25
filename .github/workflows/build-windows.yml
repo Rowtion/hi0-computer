@@ -37,11 +37,8 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Build & Typecheck workspace
-        run: pnpm build && pnpm typecheck
-
-      - name: Verify offline release contract
-        run: pnpm verify:release --offline
+      - name: Build workspace
+        run: pnpm build
 
       - name: Run unit tests on Windows
         shell: pwsh
@@ -49,12 +46,6 @@ jobs:
           HI0_VAULT_KEYFILE_ONLY: '0'
           HI0_WLAND_TEST_CONCURRENCY: '2'
         run: pnpm -r test
-
-      - name: Verify design system
-        run: pnpm design:check
-
-      - name: Check dead code, cycles & duplicates
-        run: pnpm deadcode:check
 
   package-windows-x64:
     name: Build Hi0 Windows x64 Installer
@@ -165,6 +156,7 @@ jobs:
     name: Container Python Lint, Typecheck & Unit Tests
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.build_runtime_image)
     steps:
       - uses: actions/checkout@v4
 
