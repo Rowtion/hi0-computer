@@ -66,7 +66,10 @@ test('App.tsx and WlandStage.tsx lazy-load overlays and browser views without st
     appSrc,
     /const\s+SpaceQuickLookOverlay\s*=\s*lazyWithReload\([\s\S]*?import\(['"]\.\/components\/SpaceQuickLookOverlay['"]\)/,
   );
-  assert.match(appSrc, /<Suspense\s+fallback=\{null\}>\s*<SpaceQuickLookOverlay\b/);
+  assert.match(
+    appSrc,
+    /<Suspense\s+fallback=\{<ModalSuspenseFallback\s*\/>\}>\s*<SpaceQuickLookOverlay\b/,
+  );
 
   const stageSrc = readFileSync(resolve(consoleRoot, 'src/WlandStage.tsx'), 'utf8');
   assert.doesNotMatch(
@@ -89,8 +92,14 @@ test('App.tsx and WlandStage.tsx lazy-load overlays and browser views without st
     stageSrc,
     /const\s+HostBrowserViewport\s*=\s*lazyWithReload\([\s\S]*?import\(['"]\.\/components\/HostBrowserViewport['"]\)/,
   );
-  assert.match(stageSrc, /<Suspense\s+fallback=\{null\}>\s*<HostBrowserViewport\b/);
-  assert.match(stageSrc, /<Suspense\s+fallback=\{null\}>\s*<Hi0BrowserWindow\b/);
+  assert.match(
+    stageSrc,
+    /<Suspense\s+fallback=\{<ModalSuspenseFallback\s+variant="inline"\s*\/>\}>\s*<HostBrowserViewport\b/,
+  );
+  assert.match(
+    stageSrc,
+    /<Suspense\s+fallback=\{<ModalSuspenseFallback\s*\/>\}>\s*<Hi0BrowserWindow\b/,
+  );
 });
 
 test('production dist bundle keeps entry chunk under 500 kB and defers lazy chunks', () => {
