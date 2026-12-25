@@ -12,7 +12,7 @@ import {
   Terminal,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { sanitizeCustomWidgetHtml } from '@hi0/protocol';
 import { SurfaceErrorBoundary } from '../components/SurfaceErrorBoundary';
 import { useI18n, type MessageKey } from '../i18n';
@@ -20,6 +20,7 @@ import {
   IntelligentUiRenderer,
   type Hi0UiHostActionHandlers,
 } from './IntelligentUiRenderer';
+import { PlacementMenu } from './PlacementMenu';
 import { normalizeHi0UiDocument } from './intelligent-ui-compiler';
 import {
   patchDesktopCustomization,
@@ -122,6 +123,8 @@ export function DesktopWidgetLayer({
   const { t, locale } = useI18n();
   const [now, setNow] = useState(() => new Date());
   const [slotPickerWidgetId, setSlotPickerWidgetId] = useState<string | null>(null);
+  const slotTriggerRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const activeSlotTriggerRef = useRef<HTMLButtonElement | null>(null);
 
   const hasClock = useMemo(() => widgets.some((w) => w.kind === 'clock-card'), [widgets]);
 
@@ -130,17 +133,6 @@ export function DesktopWidgetLayer({
     const timer = window.setInterval(() => setNow(new Date()), 15_000);
     return () => window.clearInterval(timer);
   }, [hasClock]);
-
-  useEffect(() => {
-    if (!slotPickerWidgetId || typeof window === 'undefined') return;
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') {
-        setSlotPickerWidgetId(null);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [slotPickerWidgetId]);
 
   const triggerQuickAction = useCallback(
     (rawId: string) => {
@@ -455,15 +447,24 @@ export function DesktopWidgetLayer({
                 >
                   <div className="hi0-dwidget__actions">
                     <button
+                      ref={(el) => {
+                        slotTriggerRefs.current[w.id] = el;
+                        if (slotPickerOpen) {
+                          activeSlotTriggerRef.current = el;
+                        }
+                      }}
                       type="button"
                       className="hi0-dwidget__slot-btn"
                       data-action="move-widget-slot"
                       data-open={slotPickerOpen || undefined}
-                      onClick={() =>
-                        setSlotPickerWidgetId((prev) => (prev === w.id ? null : w.id))
-                      }
+                      onClick={() => {
+                        activeSlotTriggerRef.current = slotTriggerRefs.current[w.id] ?? null;
+                        setSlotPickerWidgetId((prev) => (prev === w.id ? null : w.id));
+                      }}
                       aria-label={t('managed.widgets.moveSlotAria')}
+                      aria-haspopup="menu"
                       aria-expanded={slotPickerOpen}
+                      aria-controls={slotPickerOpen ? `hi0-dwidget-slot-menu-${w.id}` : undefined}
                       title={t('managed.widgets.moveSlotAria')}
                     >
                       <LayoutGrid size={11.5} aria-hidden="true" />
@@ -479,28 +480,25 @@ export function DesktopWidgetLayer({
                     </button>
                   </div>
 
-                  {slotPickerOpen ? (
-                    <div
-                      className="hi0-dwidget__slot-picker"
-                      role="menu"
-                      aria-label={t('managed.widgets.moveSlotAria')}
-                    >
-                      {SLOT_MATRIX_ORDER.map((candidateSlot) => (
-                        <button
-                          key={candidateSlot}
-                          type="button"
-                          role="menuitemradio"
-                          aria-checked={w.slot === candidateSlot}
-                          className="hi0-dwidget__slot-cell"
-                          data-slot={candidateSlot}
-                          data-active={w.slot === candidateSlot || undefined}
-                          onClick={() => handleSelectSlot(w.id, candidateSlot)}
-                        >
-                          {t(SLOT_LABEL_KEY[candidateSlot])}
-                        </button>
-                      ))}
-                    </div>
-                  ) : null}
+                  <PlacementMenu
+                    id={`hi0-dwidget-slot-menu-${w.id}`}
+                    open={slotPickerOpen}
+                    onOpenChange={(nextOpen) => {
+                      if (!nextOpen) setSlotPickerWidgetId(null);
+                    }}
+                    triggerRef={activeSlotTriggerRef}
+                    ariaLabel={t('managed.widgets.moveSlotAria')}
+                    columns={2}
+                    className="hi0-dwidget__slot-picker"
+                    itemClassName="hi0-dwidget__slot-cell"
+                    items={SLOT_MATRIX_ORDER.map((candidateSlot) => ({
+                      id: candidateSlot,
+                      label: t(SLOT_LABEL_KEY[candidateSlot]),
+                      checked: w.slot === candidateSlot,
+                      dataSlot: candidateSlot,
+                      onSelect: () => handleSelectSlot(w.id, candidateSlot),
+                    }))}
+                  />
 
                   <SurfaceErrorBoundary
                     surfaceName={w.title || w.kind}

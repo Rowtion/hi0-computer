@@ -94,7 +94,7 @@
       "rawButtons": 7
     },
     "apps/space-console/src/managed-agent/DesktopWidgetLayer.tsx": {
-      "rawButtons": 6
+      "rawButtons": 5
     },
     "apps/space-console/src/managed-agent/IntelligentUiRenderer.tsx": {
       "rawButtons": 3,

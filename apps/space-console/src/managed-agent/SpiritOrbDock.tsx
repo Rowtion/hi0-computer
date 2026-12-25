@@ -5,6 +5,7 @@ import {
   ExternalLink,
   FileText,
   Keyboard,
+  LayoutGrid,
   Mic,
   MicOff,
   Minus,
@@ -27,7 +28,7 @@ import React, {
   useState,
 } from 'react';
 import type { ViewportObstacleBox } from '../components/spatial-browser-canvas';
-import { useI18n } from '../i18n';
+import { useI18n, type MessageKey } from '../i18n';
 import { hubFetch } from '../lib/hub-auth';
 import { ChromeButton, Input } from '../ui';
 import {
@@ -49,6 +50,7 @@ import { LiveSubtitleOverlay } from './LiveSubtitleOverlay';
 import { LiveVoiceAmbientOverlay } from './LiveVoiceAmbientOverlay';
 import { ManagedMarkdown } from './ManagedMarkdown';
 import { ManagedQuestionCard } from './ManagedQuestionCard';
+import { PlacementMenu } from './PlacementMenu';
 import {
   DEFAULT_ORB_STYLE,
   perceivedLuma,
@@ -102,6 +104,15 @@ export const SPIRIT_ORB_MAGNETIC_ANCHORS: readonly SpiritOrbAnchor[] = [
   'bottom-center',
   'bottom-right',
 ] as const;
+
+const ORB_ANCHOR_LABEL_KEY: Record<SpiritOrbAnchor, MessageKey> = {
+  'top-left': 'managed.orb.anchor.topLeft',
+  'top-center': 'managed.orb.anchor.topCenter',
+  'top-right': 'managed.orb.anchor.topRight',
+  'bottom-left': 'managed.orb.anchor.bottomLeft',
+  'bottom-center': 'managed.orb.anchor.bottomCenter',
+  'bottom-right': 'managed.orb.anchor.bottomRight',
+};
 
 export interface SpiritOrbRailPosition {
   edge: SpiritOrbEdge;
@@ -340,6 +351,19 @@ export function resolveMagneticAnchorPoints(
       y: pt.y,
     };
   });
+}
+
+export function resolveRailForMagneticAnchor(
+  anchor: SpiritOrbAnchor,
+  viewport: ViewportSize,
+  opts?: { topIslandVisible?: boolean },
+): MagneticAnchorTarget {
+  const targets = resolveMagneticAnchorPoints(viewport, opts);
+  return (
+    targets.find((t) => t.anchor === anchor) ??
+    targets.find((t) => t.anchor === 'bottom-center') ??
+    targets[0]!
+  );
 }
 
 export function snapPointToMagneticAnchor(
@@ -1162,6 +1186,10 @@ export function SpiritOrbDock({
   const seenErroredToolIdsRef = useRef<Set<string>>(new Set());
   const transientErrTimerRef = useRef<number | null>(null);
   const hoverLeaveTimerRef = useRef<number | null>(null);
+  const [anchorPickerOpen, setAnchorPickerOpen] = useState(false);
+  const anchorPickerOpenRef = useRef(false);
+  anchorPickerOpenRef.current = anchorPickerOpen;
+  const positionTriggerRef = useRef<HTMLButtonElement | null>(null);
 
   const scheduleHoverOpen = useCallback(() => {
     if (hoverLeaveTimerRef.current !== null && typeof window !== 'undefined') {
@@ -1172,6 +1200,7 @@ export function SpiritOrbDock({
   }, []);
 
   const scheduleHoverClose = useCallback(() => {
+    if (anchorPickerOpenRef.current) return;
     if (hoverLeaveTimerRef.current !== null && typeof window !== 'undefined') {
       window.clearTimeout(hoverLeaveTimerRef.current);
     }
@@ -1181,7 +1210,9 @@ export function SpiritOrbDock({
     }
     hoverLeaveTimerRef.current = window.setTimeout(() => {
       hoverLeaveTimerRef.current = null;
-      setOrbHovered(false);
+      if (!anchorPickerOpenRef.current) {
+        setOrbHovered(false);
+      }
     }, 160);
   }, []);
 
@@ -2190,6 +2221,20 @@ export function SpiritOrbDock({
     setDragOffset(null);
   };
 
+  const handleSelectMagneticAnchor = useCallback(
+    (anchor: SpiritOrbAnchor) => {
+      const currentVp = getViewportSize();
+      setViewport(currentVp);
+      const target = resolveRailForMagneticAnchor(anchor, currentVp, {
+        topIslandVisible: topBannerVisible,
+      });
+      setRail(target.rail);
+      writePersistedRail(target.rail, target.anchor);
+      setDragOffset(null);
+    },
+    [topBannerVisible],
+  );
+
   const handleOrbPointerCancel = () => {
     liveVoice.cancelPrewarmMic();
     dragStateRef.current = null;
@@ -2400,6 +2445,16 @@ export function SpiritOrbDock({
     safePoint.horizontalAlign === 'center' ? 'left' : microKeyboardSide;
   const settingsSatelliteSlot: '0' | '1' =
     safePoint.horizontalAlign === 'center' || !configured ? '0' : '1';
+  const positionSatelliteSide: 'left' | 'right' =
+    safePoint.horizontalAlign === 'center' ? 'right' : microKeyboardSide;
+  const positionSatelliteSlot: '0' | '1' | '2' =
+    safePoint.horizontalAlign === 'center'
+      ? configured
+        ? '1'
+        : '0'
+      : configured
+        ? '2'
+        : '1';
 
   const showBootstrapProgressRing =
     bootstrapPhase === 'abyss' && !bootstrapRuntimeReady && bootstrapFirstTurnDone;
@@ -3010,7 +3065,7 @@ export function SpiritOrbDock({
                   />
                 </button>
 
-                {/* Hover-only micro-satellite controls: Keyboard (`⌘K`) + System Settings (`⌘,`) */}
+                {/* Hover-only micro-satellite controls: Keyboard (`⌘K`), System Settings (`⌘,`), Position */}
                 {configured && !dragOffset && !isAbyssOrRevealing ? (
                   <button
                     type="button"
@@ -3018,7 +3073,7 @@ export function SpiritOrbDock({
                     data-satellite="keyboard"
                     data-side={microKeyboardSide}
                     data-slot="0"
-                    data-visible={String(orbHovered)}
+                    data-visible={String(orbHovered || anchorPickerOpen)}
                     aria-label={t('managed.orb.typeTriggerAria')}
                     title={t('managed.orb.typeTriggerAria')}
                     onFocus={scheduleHoverOpen}
@@ -3026,6 +3081,7 @@ export function SpiritOrbDock({
                     onPointerDown={(ev) => ev.stopPropagation()}
                     onClick={(ev) => {
                       ev.stopPropagation();
+                      setAnchorPickerOpen(false);
                       setStage('capsule');
                     }}
                   >
@@ -3040,7 +3096,7 @@ export function SpiritOrbDock({
                     data-satellite="settings"
                     data-side={settingsSatelliteSide}
                     data-slot={settingsSatelliteSlot}
-                    data-visible={String(orbHovered)}
+                    data-visible={String(orbHovered || anchorPickerOpen)}
                     aria-label={t('managed.orb.settingsTriggerAria')}
                     title={t('managed.orb.settingsTriggerAria')}
                     onFocus={scheduleHoverOpen}
@@ -3048,6 +3104,7 @@ export function SpiritOrbDock({
                     onPointerDown={(ev) => ev.stopPropagation()}
                     onClick={(ev) => {
                       ev.stopPropagation();
+                      setAnchorPickerOpen(false);
                       if (onOpenSystemSettings) {
                         onOpenSystemSettings();
                       } else {
@@ -3057,6 +3114,60 @@ export function SpiritOrbDock({
                   >
                     <Settings size={13} strokeWidth={1.9} aria-hidden="true" />
                   </button>
+                ) : null}
+
+                {!dragOffset && !isAbyssOrRevealing ? (
+                  <ChromeButton
+                    ref={positionTriggerRef}
+                    type="button"
+                    className="hi0-spirit-orb-position-trigger"
+                    data-satellite="position"
+                    data-side={positionSatelliteSide}
+                    data-slot={positionSatelliteSlot}
+                    data-visible={String(orbHovered || anchorPickerOpen)}
+                    data-open={anchorPickerOpen || undefined}
+                    aria-label={t('managed.orb.movePositionAria')}
+                    aria-haspopup="menu"
+                    aria-expanded={anchorPickerOpen}
+                    aria-controls={anchorPickerOpen ? 'hi0-spirit-orb-anchor-menu' : undefined}
+                    title={t('managed.orb.movePositionAria')}
+                    onFocus={scheduleHoverOpen}
+                    onBlur={scheduleHoverClose}
+                    onPointerDown={(ev) => ev.stopPropagation()}
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      setAnchorPickerOpen((prev) => !prev);
+                    }}
+                  >
+                    <LayoutGrid size={12.5} strokeWidth={1.9} aria-hidden="true" />
+                  </ChromeButton>
+                ) : null}
+
+                {!dragOffset && !isAbyssOrRevealing ? (
+                  <PlacementMenu
+                    id="hi0-spirit-orb-anchor-menu"
+                    open={anchorPickerOpen}
+                    onOpenChange={(nextOpen) => {
+                      setAnchorPickerOpen(nextOpen);
+                      if (!nextOpen) {
+                        scheduleHoverClose();
+                      }
+                    }}
+                    triggerRef={positionTriggerRef}
+                    ariaLabel={t('managed.orb.movePositionAria')}
+                    columns={3}
+                    className="hi0-spirit-orb-anchor-picker"
+                    itemClassName="hi0-dwidget__slot-cell hi0-spirit-orb-anchor-cell"
+                    dataPlacement={safePoint.verticalZone === 'top' ? 'bottom' : 'top'}
+                    dataAlign={safePoint.horizontalAlign}
+                    items={SPIRIT_ORB_MAGNETIC_ANCHORS.map((candidateAnchor) => ({
+                      id: candidateAnchor,
+                      label: t(ORB_ANCHOR_LABEL_KEY[candidateAnchor]),
+                      checked: safePoint.anchor === candidateAnchor,
+                      dataSlot: candidateAnchor,
+                      onSelect: () => handleSelectMagneticAnchor(candidateAnchor),
+                    }))}
+                  />
                 ) : null}
               </m.div>
             ) : stage === 'capsule' ? (
