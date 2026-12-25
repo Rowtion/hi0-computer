@@ -247,7 +247,7 @@ export function isAllowedViewerApiRoute(
   if (isRead && /^\/api\/apps\/[^/]+\/icon$/.test(pathname)) {
     return true;
   }
-  if (pathname === '/api/browser/clear-data' || pathname === '/api/host-browser/clear-data') {
+  if (pathname === '/api/browser/clear-data') {
     return false;
   }
   if (pathname === '/api/browser' || pathname.startsWith('/api/browser/')) {
