@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { SETTINGS_OPEN_TARGETS } from '@hi0/protocol';
 import {
   formatLiveExecutionSnapshot,
   type ManagedDuplexAudioAttachOptions,
@@ -805,7 +806,7 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
         },
         openSettings: {
           type: 'string',
-          enum: ['general', 'appearance', 'agent', 'connectors', 'mcp', 'resources', 'close'],
+          enum: [...SETTINGS_OPEN_TARGETS],
           description: 'Open or close a Settings tab when requested.',
         },
       },
