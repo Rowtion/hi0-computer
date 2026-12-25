@@ -2735,7 +2735,7 @@
   height: 18px;
   border-radius: var(--radius-pill);
   background: var(--hi0-accent);
-  color: var(--hi0-on-accent, var(--hi0-card));
+  color: var(--hi0-accent-on);
   display: grid;
   place-items: center;
   flex-shrink: 0;
@@ -2756,9 +2756,13 @@
   display: grid;
   place-items: center;
   cursor: pointer;
-  color: var(--hi0-ink-strong);
+  color: var(--hi0-accent-on);
   padding: 0;
   transition: transform 120ms var(--ease-standard), box-shadow 120ms var(--ease-standard);
+}
+
+.hi0-macset__color-swatch[data-light-swatch='true'] {
+  color: rgb(11 14 19);
 }
 
 .hi0-macset__color-swatch--auto {

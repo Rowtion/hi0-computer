@@ -995,6 +995,7 @@ export function App() {
             liveVoice?: {
               voice?: string;
               model?: string;
+              orbDefaultInteraction?: string;
               subtitles?: Record<string, unknown>;
             };
           };
@@ -1006,6 +1007,9 @@ export function App() {
         }
         if (lv.model === 'gemini-live-duplex-1' || lv.model === 'gemini-live-1') {
           writePersistedLiveVoiceModel(lv.model);
+        }
+        if (lv.orbDefaultInteraction === 'voice' || lv.orbDefaultInteraction === 'text') {
+          setOrbDefaultInteraction(lv.orbDefaultInteraction);
         }
         if (lv.subtitles && typeof lv.subtitles === 'object' && !Array.isArray(lv.subtitles)) {
           patchLiveSubtitleStyle(lv.subtitles);

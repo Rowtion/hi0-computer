@@ -1,6 +1,8 @@
 import { Check, RotateCcw } from 'lucide-react';
 import { Button, RadioGroup, SegmentedControl, Switch } from '../ui';
 import { useI18n, type MessageKey } from '../i18n';
+import { hubFetch } from '../lib/hub-auth';
+import { perceivedLuma } from '../managed-agent/orb-style';
 import {
   CLIENT_LIVE_VOICE_IDS,
   DEFAULT_LIVE_SUBTITLE_STYLE,
@@ -14,6 +16,14 @@ import {
   usePreferredLiveVoice,
   type Hi0ClientVoiceId,
 } from '../managed-agent/live-subtitle-style';
+
+function persistLiveVoicePreferences(liveVoice: Record<string, unknown>): void {
+  void hubFetch('/api/system/preferences', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ liveVoice }),
+  }).catch(() => null);
+}
 
 const VOICE_LABEL_KEYS: Record<Hi0ClientVoiceId, MessageKey> = {
   Zephyr: 'settings.appearance.voice.Zephyr',
@@ -56,7 +66,7 @@ function closestSizePresetValue(fontSizePx: number): string {
   return best.value;
 }
 
-export interface VoiceAndOrbSettingsSectionProps {
+interface VoiceAndOrbSettingsSectionProps {
   theme: 'light' | 'dark';
 }
 
@@ -86,7 +96,10 @@ export function VoiceAndOrbSettingsSection({ theme }: VoiceAndOrbSettingsSection
             className="hi0-macset__voice-grid"
             aria-label={t('settings.appearance.voiceLabel')}
             value={preferredVoice}
-            onValueChange={(next) => setPreferredLiveVoice(next)}
+            onValueChange={(next) => {
+              const applied = setPreferredLiveVoice(next);
+              persistLiveVoicePreferences({ voice: applied });
+            }}
           >
             {CLIENT_LIVE_VOICE_IDS.map((voiceId) => {
               const selected = preferredVoice === voiceId;
@@ -137,7 +150,10 @@ export function VoiceAndOrbSettingsSection({ theme }: VoiceAndOrbSettingsSection
                   { value: 'voice', label: t('settings.voice.orbModeVoice') },
                   { value: 'text', label: t('settings.voice.orbModeText') },
                 ]}
-                onValueChange={(next) => setOrbDefaultInteraction(next)}
+                onValueChange={(next) => {
+                  const applied = setOrbDefaultInteraction(next);
+                  persistLiveVoicePreferences({ orbDefaultInteraction: applied });
+                }}
               />
             </div>
           </div>
@@ -152,7 +168,10 @@ export function VoiceAndOrbSettingsSection({ theme }: VoiceAndOrbSettingsSection
             <Button
               size="sm"
               variant="ghost"
-              onClick={() => resetLiveSubtitleStyle()}
+              onClick={() => {
+                const applied = resetLiveSubtitleStyle();
+                persistLiveVoicePreferences({ subtitles: applied });
+              }}
               data-action="reset-subtitles"
             >
               <RotateCcw size={12} aria-hidden="true" />
@@ -174,7 +193,10 @@ export function VoiceAndOrbSettingsSection({ theme }: VoiceAndOrbSettingsSection
               <Switch
                 aria-label={t('settings.appearance.subtitlesVisible')}
                 checked={subtitleStyle.visible}
-                onCheckedChange={(visible) => patchLiveSubtitleStyle({ visible })}
+                onCheckedChange={(visible) => {
+                  const applied = patchLiveSubtitleStyle({ visible });
+                  persistLiveVoicePreferences({ subtitles: applied });
+                }}
               />
             </div>
           </div>
@@ -193,9 +215,10 @@ export function VoiceAndOrbSettingsSection({ theme }: VoiceAndOrbSettingsSection
                   value: opt.value,
                   label: t(opt.labelKey),
                 }))}
-                onValueChange={(next) =>
-                  patchLiveSubtitleStyle({ fontSizePx: Number(next) })
-                }
+                onValueChange={(next) => {
+                  const applied = patchLiveSubtitleStyle({ fontSizePx: Number(next) });
+                  persistLiveVoicePreferences({ subtitles: applied });
+                }}
               />
             </div>
           </div>
@@ -214,11 +237,12 @@ export function VoiceAndOrbSettingsSection({ theme }: VoiceAndOrbSettingsSection
                   { value: 'top', label: t('settings.appearance.subtitlesTop') },
                   { value: 'bottom', label: t('settings.appearance.subtitlesBottom') },
                 ]}
-                onValueChange={(next) =>
-                  patchLiveSubtitleStyle({
+                onValueChange={(next) => {
+                  const applied = patchLiveSubtitleStyle({
                     placement: next === 'bottom' ? 'bottom' : 'top',
-                  })
-                }
+                  });
+                  persistLiveVoicePreferences({ subtitles: applied });
+                }}
               />
             </div>
           </div>
@@ -234,12 +258,16 @@ export function VoiceAndOrbSettingsSection({ theme }: VoiceAndOrbSettingsSection
                 className="hi0-macset__color-swatches"
                 aria-label={t('settings.voice.subtitlesColor')}
                 value={subtitleStyle.color}
-                onValueChange={(color) => patchLiveSubtitleStyle({ color })}
+                onValueChange={(color) => {
+                  const applied = patchLiveSubtitleStyle({ color });
+                  persistLiveVoicePreferences({ subtitles: applied });
+                }}
                 orientation="horizontal"
               >
                 {SUBTITLE_COLOR_PRESETS.map((preset) => {
                   const selected = subtitleStyle.color === preset.value;
                   const isAuto = preset.value === 'auto';
+                  const isLightSwatch = !isAuto && perceivedLuma(preset.value) > 0.55;
                   return (
                     <RadioGroup.Item
                       key={preset.value}
@@ -250,6 +278,7 @@ export function VoiceAndOrbSettingsSection({ theme }: VoiceAndOrbSettingsSection
                           : 'hi0-macset__color-swatch'
                       }
                       data-selected={selected}
+                      data-light-swatch={isAuto ? undefined : isLightSwatch}
                       aria-label={
                         isAuto ? t('settings.voice.subtitlesColorAuto') : preset.label
                       }
