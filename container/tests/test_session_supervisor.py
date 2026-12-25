@@ -66,13 +66,13 @@ def _wait_for_lines(path: str, count: int, timeout: float = 5.0) -> list[str]:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if os.path.exists(path):
-            with open(path, "r", encoding="utf-8") as f:
+            with open(path, encoding="utf-8") as f:
                 lines = [ln.strip() for ln in f if ln.strip()]
             if len(lines) >= count:
                 return lines
         time.sleep(0.05)
     if os.path.exists(path):
-        with open(path, "r", encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             return [ln.strip() for ln in f if ln.strip()]
     return []
 

@@ -20,7 +20,7 @@ class TestContainerScriptsHardening(unittest.TestCase):
     def test_containerfile_plan_a_tini_slimming_uv_sudo_and_dead_files_removed(
         self,
     ) -> None:
-        with open(CONTAINERFILE, "r", encoding="utf-8") as f:
+        with open(CONTAINERFILE, encoding="utf-8") as f:
             content = f.read()
 
         # Plan A: passwordless sudo for guiuser with proxy env_keep, validated with visudo -cf
@@ -227,7 +227,7 @@ class TestContainerScriptsHardening(unittest.TestCase):
 
         # GTK settings must not reference removed Adwaita icon theme and must disable animations & cursor blink
         for ini_path in (GTK3_INI, GTK4_INI):
-            with open(ini_path, "r", encoding="utf-8") as f:
+            with open(ini_path, encoding="utf-8") as f:
                 ini_text = f.read()
             self.assertIn("gtk-icon-theme-name=hicolor", ini_text)
             self.assertNotIn("gtk-icon-theme-name=Adwaita", ini_text)
@@ -237,7 +237,7 @@ class TestContainerScriptsHardening(unittest.TestCase):
 
         # GTK4 CSS themes must omit button transitions and CPU-blurred popover box-shadows
         for css_path in (GTK4_DARK_CSS, GTK4_LIGHT_CSS):
-            with open(css_path, "r", encoding="utf-8") as f:
+            with open(css_path, encoding="utf-8") as f:
                 css_text = f.read()
             button_match = re.search(r"(?m)^button\s*\{([^}]*)\}", css_text)
             self.assertIsNotNone(button_match, f"Missing button rule in {css_path}")
@@ -267,7 +267,7 @@ class TestContainerScriptsHardening(unittest.TestCase):
             res.returncode, 0, f"hi0-profile.sh syntax check failed: {res.stderr}"
         )
 
-        with open(PROFILE_SH, "r", encoding="utf-8") as f:
+        with open(PROFILE_SH, encoding="utf-8") as f:
             profile_text = f.read()
         self.assertIn("umask 0022", profile_text)
         self.assertNotIn("DOCKER_HOST", profile_text)
@@ -320,7 +320,7 @@ class TestContainerScriptsHardening(unittest.TestCase):
             res.returncode, 0, f"entrypoint.sh syntax check failed: {res.stderr}"
         )
 
-        with open(ENTRYPOINT_SH, "r", encoding="utf-8") as f:
+        with open(ENTRYPOINT_SH, encoding="utf-8") as f:
             text = f.read()
 
         # Removed dead items
@@ -409,7 +409,7 @@ class TestContainerScriptsHardening(unittest.TestCase):
     def test_launcher_token_isolated_under_hi0launcher_and_unset_before_tini(
         self,
     ) -> None:
-        with open(CONTAINERFILE, "r", encoding="utf-8") as f:
+        with open(CONTAINERFILE, encoding="utf-8") as f:
             cf_text = f.read()
         self.assertIn("groupadd --gid 1001 hi0launcher", cf_text)
         self.assertIn(
@@ -420,7 +420,7 @@ class TestContainerScriptsHardening(unittest.TestCase):
         self.assertIn("chown guiuser:hi0launcher /run/hi0-launcher", cf_text)
         self.assertIn("chmod 2750 /run/hi0-launcher", cf_text)
 
-        with open(ENTRYPOINT_SH, "r", encoding="utf-8") as f:
+        with open(ENTRYPOINT_SH, encoding="utf-8") as f:
             ep_text = f.read()
 
         # Token ingested from read-only host secret file, WSL stdin, or fallback env into 0600 UID 1001 file
@@ -451,7 +451,7 @@ class TestContainerScriptsHardening(unittest.TestCase):
         )
 
     def test_entrypoint_symlink_helpers_refuse_leaf_and_parent_symlinks(self) -> None:
-        with open(ENTRYPOINT_SH, "r", encoding="utf-8") as f:
+        with open(ENTRYPOINT_SH, encoding="utf-8") as f:
             text = f.read()
         start_idx = text.index("# Symlink-safe helpers for root boot operations")
         end_idx = text.index("# WSL2 mode:")
@@ -526,7 +526,7 @@ class TestContainerScriptsHardening(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, res.stderr)
 
-            with open(victim, "r", encoding="utf-8") as f:
+            with open(victim, encoding="utf-8") as f:
                 self.assertEqual(f.read(), "DO_NOT_TOUCH")
             self.assertEqual(stat.S_IMODE(os.lstat(victim).st_mode), 0o700)
             self.assertEqual(stat.S_IMODE(os.lstat(outside_bin).st_mode), 0o700)
@@ -558,7 +558,7 @@ class TestContainerScriptsHardening(unittest.TestCase):
             res.returncode, 0, f"entrypoint.sh syntax check failed: {res.stderr}"
         )
 
-        with open(ENTRYPOINT_SH, "r", encoding="utf-8") as f:
+        with open(ENTRYPOINT_SH, encoding="utf-8") as f:
             text = f.read()
 
         # 1. Workspace permission checks & /dev/dxg probe use setpriv instead of PAM su
@@ -630,7 +630,7 @@ class TestContainerScriptsHardening(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 if not os.path.exists(marker_file):
                     return 0
-                with open(marker_file, "r", encoding="utf-8") as mf:
+                with open(marker_file, encoding="utf-8") as mf:
                     return len(mf.readlines())
 
             # First run: conf and cache missing -> ldconfig must run
@@ -715,7 +715,7 @@ class TestContainerScriptsHardening(unittest.TestCase):
                 timeout=10,
             )
             self.assertEqual(run_ok.returncode, 0, run_ok.stderr)
-            with open(gpu_json, "r", encoding="utf-8") as gf:
+            with open(gpu_json, encoding="utf-8") as gf:
                 updated = json.load(gf)
             self.assertEqual(updated["adapter"], long_name[:120])
             self.assertEqual(len(updated["adapter"]), 120)
@@ -746,7 +746,7 @@ class TestContainerScriptsHardening(unittest.TestCase):
                 timeout=10,
             )
             self.assertEqual(run_fail.returncode, 0, run_fail.stderr)
-            with open(gpu_json, "r", encoding="utf-8") as gf:
+            with open(gpu_json, encoding="utf-8") as gf:
                 unchanged = json.load(gf)
             self.assertIsNone(unchanged["adapter"])
             self.assertEqual(unchanged, base_payload)

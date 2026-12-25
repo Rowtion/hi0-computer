@@ -66,7 +66,7 @@ def _parse_proc_net_listen_inodes(include_all: bool = False) -> list[dict]:
         if not os.path.isfile(proto_path):
             continue
         try:
-            with open(proto_path, "r", encoding="utf-8", errors="ignore") as f:
+            with open(proto_path, encoding="utf-8", errors="ignore") as f:
                 lines = f.readlines()[1:]
         except OSError:
             continue
@@ -133,7 +133,6 @@ def _map_inodes_to_processes(target_inodes: set[int]) -> dict[int, dict]:
         try:
             with open(
                 os.path.join(proc_root, pid_str, "comm"),
-                "r",
                 encoding="utf-8",
                 errors="ignore",
             ) as f:
