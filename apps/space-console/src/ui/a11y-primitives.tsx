@@ -1,4 +1,4 @@
-import { forwardRef, type ButtonHTMLAttributes, type HTMLAttributes, type ReactNode } from 'react';
+import type { ButtonHTMLAttributes, HTMLAttributes, ReactNode, Ref } from 'react';
 
 type VisuallyHiddenElement = 'span' | 'div' | 'h1' | 'h2' | 'p';
 
@@ -71,40 +71,43 @@ export type DisclosureButtonProps = Omit<
   ) & {
     expanded: boolean;
     controlsId?: string;
+    ref?: Ref<HTMLButtonElement>;
   };
 
 /**
  * Semantic disclosure button that always exposes its expanded state via `aria-expanded`
  * and requires an explicit accessible name (`aria-label` or `aria-labelledby`).
  */
-export const DisclosureButton = forwardRef<HTMLButtonElement, DisclosureButtonProps>(
-  function DisclosureButton(
-    { expanded, controlsId, type = 'button', 'aria-controls': ariaControls, ...props },
-    ref,
-  ) {
-    return (
-      <button
-        type={type}
-        ref={ref}
-        aria-expanded={expanded}
-        aria-controls={controlsId ?? ariaControls}
-        {...props}
-      />
-    );
-  },
-);
+export function DisclosureButton({
+  expanded,
+  controlsId,
+  type = 'button',
+  'aria-controls': ariaControls,
+  ref,
+  ...props
+}: DisclosureButtonProps) {
+  return (
+    <button
+      type={type}
+      ref={ref}
+      aria-expanded={expanded}
+      aria-controls={controlsId ?? ariaControls}
+      {...props}
+    />
+  );
+}
 
-export type ChromeButtonProps = ButtonHTMLAttributes<HTMLButtonElement>;
+export type ChromeButtonProps = ButtonHTMLAttributes<HTMLButtonElement> & {
+  ref?: Ref<HTMLButtonElement>;
+};
 
 /**
  * Minimal unstyled native button primitive for custom shell chrome controls
  * (window action menus, dock item menus, host zoom trigger) with forwarded ref.
  */
-export const ChromeButton = forwardRef<HTMLButtonElement, ChromeButtonProps>(
-  function ChromeButton({ type = 'button', ...props }, ref) {
-    return <button type={type} ref={ref} {...props} />;
-  },
-);
+export function ChromeButton({ type = 'button', ref, ...props }: ChromeButtonProps) {
+  return <button type={type} ref={ref} {...props} />;
+}
 
 export interface ResourceMeterProps {
   /** Accessible name for the resource meter (e.g., "Memory Usage"). */
