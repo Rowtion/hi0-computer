@@ -2,12 +2,34 @@ import { existsSync } from 'node:fs';
 import { execHostCommand, getDefaultGuestArch } from './platform.js';
 import {
   BaseOciContainerVmDriver,
+  extractContainerCliErrorText,
+  isContainerNotFoundError,
   VmLifecycleError,
   type OciContainerProbeResult,
   type VmDriverOptions,
   type VmSnapshotArtifactType,
   type VmSnapshotInfo,
 } from './vm-driver.js';
+
+function isContainerAlreadyPausedError(err: unknown): boolean {
+  const text = extractContainerCliErrorText(err);
+  return /\balready paused\b/i.test(text);
+}
+
+function isContainerNotRunningError(err: unknown): boolean {
+  const text = extractContainerCliErrorText(err);
+  return /\b(?:is not running|not running|can only pause running containers)\b/i.test(text);
+}
+
+function isPauseUnsupportedError(err: unknown): boolean {
+  const text = extractContainerCliErrorText(err);
+  return (
+    /\b(?:freezer|cgroup\.freeze|cgroups?\s*v1|cgroups?\s*v2)\b/i.test(text) ||
+    /\b(?:not supported|unsupported|cannot pause|unable to (?:pause|freeze)|freeze.*(?:failed|denied|permitted)|pause.*not supported)\b/i.test(
+      text,
+    )
+  );
+}
 
 export type DockerExecFn = (args: string[], timeoutMs?: number) => Promise<string>;
 
@@ -30,6 +52,7 @@ export class DockerVmDriver extends BaseOciContainerVmDriver {
   protected readonly stopCommandArgs = ['stop', '-t', '5'] as const;
   protected readonly removeCommandArgs = ['rm', '-f'] as const;
   private readonly execCliFn: DockerExecFn;
+  private nativePauseUnsupported = false;
 
   constructor(options: DockerVmDriverOptions = {}) {
     super({
@@ -167,6 +190,13 @@ export class DockerVmDriver extends BaseOciContainerVmDriver {
     let renamedForRollback = false;
 
     if (currentState.exists) {
+      if (currentState.paused) {
+        try {
+          await this.execCliFn(['unpause', this.vmName], 15_000);
+        } catch {
+          // Best-effort unpause before stopping for rollback rename
+        }
+      }
       try {
         await this.execCliFn([...this.stopCommandArgs, this.vmName], 20_000);
       } catch {
@@ -251,36 +281,122 @@ export class DockerVmDriver extends BaseOciContainerVmDriver {
     await this.execCliFn(['load', '-i', tarPath], 300_000);
   }
 
+  protected override async pauseGuestUnlocked(): Promise<void> {
+    if (this.nativePauseUnsupported) {
+      await super.pauseGuestUnlocked();
+      return;
+    }
+    this.clearCachedStatus();
+    this.resetShellDispatcher();
+    this.invalidateContainerStateCache();
+    try {
+      await this.execCliFn(['pause', this.vmName], 15_000);
+      this.invalidateContainerStateCache();
+    } catch (err) {
+      if (
+        isContainerNotFoundError(err) ||
+        isContainerAlreadyPausedError(err) ||
+        isContainerNotRunningError(err)
+      ) {
+        this.invalidateContainerStateCache();
+        return;
+      }
+      if (isPauseUnsupportedError(err)) {
+        this.nativePauseUnsupported = true;
+        console.warn(
+          `[hi0-vm] ${this.cliBin} pause unsupported on this host, falling back to stop: ${extractContainerCliErrorText(err)}`,
+        );
+        await super.pauseGuestUnlocked();
+        return;
+      }
+      this.invalidateContainerStateCache();
+      throw err;
+    }
+  }
+
+  protected override async resumeGuestUnlocked(): Promise<void> {
+    this.clearCachedStatus();
+    const state = await this.inspectContainerState({ bypassCache: true });
+    if (state.running) {
+      return;
+    }
+    if (state.paused && !this.hasPendingQuotaChange()) {
+      try {
+        await this.execCliFn(['unpause', this.vmName], 15_000);
+        this.appliedCpus = this.cpus;
+        this.appliedMemory = this.memory;
+        this.invalidateContainerStateCache();
+        return;
+      } catch (err) {
+        this.invalidateContainerStateCache();
+        throw err;
+      }
+    }
+    await super.resumeGuestUnlocked();
+  }
+
+  protected override async unpauseIfPausedUnlocked(): Promise<void> {
+    const state = await this.inspectContainerState({ bypassCache: true });
+    if (!state.paused) return;
+    try {
+      await this.execCliFn(['unpause', this.vmName], 15_000);
+    } catch {
+      // Best-effort unpause before stop
+    }
+    this.invalidateContainerStateCache();
+  }
+
+  protected override async stopAndRemoveGuestUnlocked(): Promise<void> {
+    this.invalidateStatusCache();
+    this.resetShellDispatcher();
+    this.cleanupLauncherSecretFile();
+    this.clearPersistedContainerConfigFingerprint();
+    const state = await this.inspectContainerState({ bypassCache: true });
+    this.invalidateContainerStateCache();
+    if (!state.paused) {
+      try {
+        await this.execCliFn([...this.stopCommandArgs, this.vmName], 20_000);
+      } catch {
+        // Proceed to forced remove even if stop fails on a wedged or already-stopped container
+      }
+    }
+    await this.removeContainerUnlocked();
+  }
+
   protected async inspectContainerStateUncached(): Promise<OciContainerProbeResult> {
     try {
       const out = await this.execCliFn(['inspect', this.vmName], 10_000);
       const trimmed = out.trim().toLowerCase();
       if (trimmed === 'true') {
         return {
-          state: { exists: true, running: true, mappedPorts: null },
+          state: { exists: true, running: true, paused: false, mappedPorts: null },
           cacheable: false,
         };
       }
       if (trimmed === 'false') {
         return {
-          state: { exists: false, running: false, mappedPorts: null },
+          state: { exists: false, running: false, paused: false, mappedPorts: null },
           cacheable: false,
         };
       }
       const parsed = JSON.parse(out) as unknown;
       if (!Array.isArray(parsed) || parsed.length === 0) {
         return {
-          state: { exists: false, running: false, mappedPorts: null },
+          state: { exists: false, running: false, paused: false, mappedPorts: null },
           cacheable: false,
         };
       }
       const entry = parsed[0] as {
-        State?: { Running?: boolean };
+        State?: { Running?: boolean; Paused?: boolean; Status?: string };
         NetworkSettings?: {
           Ports?: Record<string, Array<{ HostPort?: string }> | null>;
         };
       };
-      const running = Boolean(entry?.State?.Running);
+      const paused =
+        Boolean(entry?.State?.Paused) ||
+        (typeof entry?.State?.Status === 'string' &&
+          entry.State.Status.toLowerCase() === 'paused');
+      const running = !paused && Boolean(entry?.State?.Running);
       let mappedPorts: { displayPort: number; launcherPort: number; audioPort?: number } | null =
         null;
       if (running) {
@@ -297,7 +413,7 @@ export class DockerVmDriver extends BaseOciContainerVmDriver {
         }
       }
       return {
-        state: { exists: true, running, mappedPorts },
+        state: { exists: true, running, paused, mappedPorts },
         cacheable: true,
         engineActive: true,
       };
@@ -306,13 +422,13 @@ export class DockerVmDriver extends BaseOciContainerVmDriver {
       const combined = `${e?.stderr ?? ''}\n${e?.message ?? ''}`;
       if (/no such (?:object|container)/i.test(combined)) {
         return {
-          state: { exists: false, running: false, mappedPorts: null },
+          state: { exists: false, running: false, paused: false, mappedPorts: null },
           cacheable: true,
           engineActive: true,
         };
       }
       return {
-        state: { exists: false, running: false, mappedPorts: null },
+        state: { exists: false, running: false, paused: false, mappedPorts: null },
         cacheable: false,
       };
     }
