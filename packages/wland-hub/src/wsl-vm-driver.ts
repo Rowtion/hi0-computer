@@ -7,6 +7,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { release, tmpdir } from 'node:os';
@@ -21,11 +22,14 @@ import {
 } from './platform.js';
 import {
   BaseHttpGuestVmDriver,
+  VmLifecycleError,
   type EngineDiagnostics,
   type GuestExecSpec,
   type GuestPythonSpawnOptions,
   type GuestRootSpawnOptions,
   type VmDriverOptions,
+  type VmSnapshotArtifactType,
+  type VmSnapshotInfo,
   type VmStatus,
 } from './vm-driver.js';
 import {
@@ -737,7 +741,11 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
   ) => ChildProcess;
   private resolvedRuntimeWslBin: string | null = null;
   private guestEntryProc: ChildProcess | null = null;
-  private activeMappedPorts: { displayPort: number; launcherPort: number } | null = null;
+  private activeMappedPorts: {
+    displayPort: number;
+    launcherPort: number;
+    audioPort?: number;
+  } | null = null;
   private lastEntryStderr = '';
   private lastImportedArchivePath: string | null = null;
 
@@ -868,17 +876,33 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     return join(this.baseDataDir, `wsl-ports-${this.distroName}.json`);
   }
 
-  private readPersistedPorts(): { displayPort: number; launcherPort: number } | null {
+  private readPersistedPorts(): {
+    displayPort: number;
+    launcherPort: number;
+    audioPort?: number;
+  } | null {
     try {
       const raw = readFileSync(this.portStateFilePath(), 'utf8');
-      const parsed = JSON.parse(raw) as { displayPort?: unknown; launcherPort?: unknown };
+      const parsed = JSON.parse(raw) as {
+        displayPort?: unknown;
+        launcherPort?: unknown;
+        audioPort?: unknown;
+      };
       if (
         typeof parsed.displayPort === 'number' &&
         typeof parsed.launcherPort === 'number' &&
         parsed.displayPort > 1024 &&
         parsed.launcherPort > 1024
       ) {
-        return { displayPort: parsed.displayPort, launcherPort: parsed.launcherPort };
+        const audioPort =
+          typeof parsed.audioPort === 'number' && parsed.audioPort > 1024
+            ? parsed.audioPort
+            : undefined;
+        return {
+          displayPort: parsed.displayPort,
+          launcherPort: parsed.launcherPort,
+          ...(audioPort !== undefined ? { audioPort } : {}),
+        };
       }
     } catch {
       // Ignore missing or unreadable cache
@@ -886,12 +910,17 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     return null;
   }
 
-  private writePersistedPorts(displayPort: number, launcherPort: number): void {
+  private writePersistedPorts(displayPort: number, launcherPort: number, audioPort?: number): void {
     try {
       mkdirSync(this.baseDataDir, { recursive: true });
       writeFileSync(
         this.portStateFilePath(),
-        `${JSON.stringify({ displayPort, launcherPort, updatedAt: Date.now() })}\n`,
+        `${JSON.stringify({
+          displayPort,
+          launcherPort,
+          ...(audioPort !== undefined ? { audioPort } : {}),
+          updatedAt: Date.now(),
+        })}\n`,
         'utf8',
       );
     } catch {
@@ -1407,9 +1436,17 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     }
   }
 
-  async inspectRunningMappedPorts(): Promise<{ displayPort: number; launcherPort: number } | null> {
+  async inspectRunningMappedPorts(): Promise<{
+    displayPort: number;
+    launcherPort: number;
+    audioPort?: number;
+  } | null> {
     if (this.localMode) {
-      return { displayPort: this.displayPort, launcherPort: this.launcherPort };
+      return {
+        displayPort: this.displayPort,
+        launcherPort: this.launcherPort,
+        audioPort: this.audioPort,
+      };
     }
     if (this.activeMappedPorts) {
       const health = await this.fetchGuestHealth();
@@ -1421,7 +1458,11 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     }
     const health = await this.fetchGuestHealth();
     if (health !== null) {
-      return { displayPort: this.displayPort, launcherPort: this.launcherPort };
+      return {
+        displayPort: this.displayPort,
+        launcherPort: this.launcherPort,
+        audioPort: this.audioPort,
+      };
     }
     return null;
   }
@@ -1460,6 +1501,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       `HI0_CHROMIUM_LODPI=${chromiumLodpi}`,
       `HI0_DISPLAY_PORT=${this.displayPort}`,
       `HI0_LAUNCHER_PORT=${this.launcherPort}`,
+      `HI0_AUDIO_PORT=${this.audioPort}`,
       ...(this.launcherToken ? ['HI0_LAUNCHER_TOKEN_STDIN=1'] : []),
       `HI0_SHM_SIZE=${this.shmSize}`,
       ...(this.egressPolicy
@@ -1479,8 +1521,12 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
   protected async ensureGuestStartedUnlocked(): Promise<{ recreated: boolean }> {
     const health = await this.fetchGuestHealth();
     if (health?.waylandReady) {
-      this.activeMappedPorts = { displayPort: this.displayPort, launcherPort: this.launcherPort };
-      this.writePersistedPorts(this.displayPort, this.launcherPort);
+      this.activeMappedPorts = {
+        displayPort: this.displayPort,
+        launcherPort: this.launcherPort,
+        audioPort: this.audioPort,
+      };
+      this.writePersistedPorts(this.displayPort, this.launcherPort, this.audioPort);
       return { recreated: false };
     }
 
@@ -1510,8 +1556,12 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       proc.stdin.end(`${this.launcherToken}\n`);
     }
     this.guestEntryProc = proc;
-    this.activeMappedPorts = { displayPort: this.displayPort, launcherPort: this.launcherPort };
-    this.writePersistedPorts(this.displayPort, this.launcherPort);
+    this.activeMappedPorts = {
+      displayPort: this.displayPort,
+      launcherPort: this.launcherPort,
+      audioPort: this.audioPort,
+    };
+    this.writePersistedPorts(this.displayPort, this.launcherPort, this.audioPort);
 
     // Continuously drain stderr so the 64 KB Windows OS pipe can never backpressure/deadlock the guest entrypoint.
     proc.stderr?.on('data', (chunk: Buffer | string) => {
@@ -1533,6 +1583,77 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       }
     });
     return { recreated: true };
+  }
+
+  protected async pauseGuestUnlocked(): Promise<void> {
+    await this.stopAndRemoveGuestUnlocked();
+  }
+
+  protected async resumeGuestUnlocked(): Promise<void> {
+    await this.ensureGuestStartedUnlocked();
+  }
+
+  protected async createRuntimeSnapshotUnlocked(
+    _snapshotId: string,
+    snapshotDir: string,
+  ): Promise<{ artifactType: VmSnapshotArtifactType; artifactRef: string; runtimeBytes: number }> {
+    const archiveFilename = 'distro.tar';
+    const archivePath = join(snapshotDir, archiveFilename);
+    const wasRunning = await this.isVmRunning();
+    if (wasRunning) {
+      await this.pauseGuestUnlocked();
+    }
+    try {
+      await this.execWslFn(['--export', this.distroName, archivePath], 300_000);
+    } finally {
+      if (wasRunning) {
+        try {
+          await this.ensureGuestStartedUnlocked();
+        } catch {
+          // Best-effort restart if export failed or finished
+        }
+      }
+    }
+    let runtimeBytes = 0;
+    try {
+      runtimeBytes = statSync(archivePath).size;
+    } catch {
+      runtimeBytes = 0;
+    }
+    return {
+      artifactType: 'wsl-tar',
+      artifactRef: archiveFilename,
+      runtimeBytes,
+    };
+  }
+
+  protected async restoreRuntimeSnapshotUnlocked(
+    manifest: VmSnapshotInfo,
+    snapshotDir: string,
+  ): Promise<void> {
+    const archivePath = join(snapshotDir, manifest.artifactRef);
+    if (!existsSync(archivePath)) {
+      throw new VmLifecycleError(
+        `Checkpoint archive missing for "${manifest.name}"`,
+        'SNAPSHOT_ARCHIVE_MISSING',
+        404,
+      );
+    }
+    // Stage import into a fresh WSL2 distro slot before atomically swapping the active distro pointer.
+    await this.loadImageArchive(archivePath);
+    await this.ensureGuestStartedUnlocked();
+  }
+
+  protected async deleteRuntimeSnapshotUnlocked(
+    manifest: VmSnapshotInfo,
+    snapshotDir: string,
+  ): Promise<void> {
+    const archivePath = join(snapshotDir, manifest.artifactRef);
+    try {
+      rmSync(archivePath, { force: true });
+    } catch {
+      // Ignore cleanup errors
+    }
   }
 
   protected async restartGuestUnlocked(): Promise<void> {

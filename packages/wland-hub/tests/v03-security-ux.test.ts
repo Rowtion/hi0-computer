@@ -38,7 +38,11 @@ import {
   safeReadFileNoFollow,
   safeWriteFileNoFollow,
 } from '../src/space-config.js';
-import { checkForHi0Update, clearUpdateCheckCache } from '../src/update-checker.js';
+import {
+  DEFAULT_UPDATE_PUBLIC_KEYS,
+  checkForHi0Update,
+  clearUpdateCheckCache,
+} from '../src/update-checker.js';
 import { generateUpdateSigningKeyPair, signReleaseManifest } from '../src/update-signature.js';
 import { OsUserManager } from '../src/users.js';
 import { AppleContainerVmDriver } from '../src/vm-driver.js';
@@ -772,6 +776,122 @@ test('P1-5: Update checker enforces pinned signature & blocks unsigned GitHub fa
   assert.equal(verified.ok, true);
   assert.equal(verified.signatureVerified, true);
   assert.equal(verified.downloadUrl, 'https://dl.hi0.app/releases/v0.4.0/Hi0-0.4.0-arm64.dmg');
+
+  // 1b. When unconfigured, forAutoApply still blocks unsigned GitHub API fallback while remaining compatible with manifest;
+  // when requireSignature=true or keys are configured, it fails closed on unsigned and forged manifests.
+  const prevEnvKey = process.env.HI0_UPDATE_PUBLIC_KEY;
+  delete process.env.HI0_UPDATE_PUBLIC_KEY;
+  try {
+    assert.ok(Array.isArray(DEFAULT_UPDATE_PUBLIC_KEYS));
+    clearUpdateCheckCache();
+    const forgedManifest = {
+      ...unsignedManifest,
+      signatureAlg: 'ed25519',
+      signature: 'forged-invalid-sig',
+    };
+    const compatAutoApply = await checkForHi0Update({
+      currentVersion: '0.3.0',
+      platform: 'darwin',
+      arch: 'arm64',
+      forAutoApply: true,
+      force: true,
+      fetchImpl: async () => new Response(JSON.stringify(unsignedManifest), { status: 200 }),
+    });
+    assert.equal(compatAutoApply.ok, true);
+    assert.equal(compatAutoApply.signatureVerified, false);
+
+    const explicitRequireNoKey = await checkForHi0Update({
+      currentVersion: '0.3.0',
+      platform: 'darwin',
+      arch: 'arm64',
+      forAutoApply: true,
+      requireSignature: true,
+      force: true,
+      fetchImpl: async () => new Response(JSON.stringify(forgedManifest), { status: 200 }),
+    });
+    assert.equal(explicitRequireNoKey.ok, false);
+    assert.equal(explicitRequireNoKey.updateAvailable, false);
+    assert.equal(explicitRequireNoKey.signatureVerified, false);
+    assert.match(explicitRequireNoKey.error ?? '', /signature/i);
+
+    const unsignedWithKeyAutoApply = await checkForHi0Update({
+      currentVersion: '0.3.0',
+      platform: 'darwin',
+      arch: 'arm64',
+      publicKey: kp.publicKeyBase64,
+      forAutoApply: true,
+      force: true,
+      fetchImpl: async () => new Response(JSON.stringify(unsignedManifest), { status: 200 }),
+    });
+    assert.equal(unsignedWithKeyAutoApply.ok, false);
+    assert.equal(unsignedWithKeyAutoApply.updateAvailable, false);
+    assert.equal(unsignedWithKeyAutoApply.signatureVerified, false);
+    assert.match(unsignedWithKeyAutoApply.error ?? '', /signature/i);
+
+    // Key rotation: array and comma-separated PEM public keys verify manifests signed by either key, reject unknown key
+    const kpNext = generateUpdateSigningKeyPair();
+    const kpRogue = generateUpdateSigningKeyPair();
+    const signedByNext = signReleaseManifest(unsignedManifest, kpNext.privateKeyPem);
+    const signedByRogue = signReleaseManifest(unsignedManifest, kpRogue.privateKeyPem);
+    const rotatedKeys = [kp.publicKeyBase64, kpNext.publicKeyBase64] as const;
+
+    const verifiedOldKey = await checkForHi0Update({
+      currentVersion: '0.3.0',
+      platform: 'darwin',
+      arch: 'arm64',
+      publicKey: rotatedKeys,
+      forAutoApply: true,
+      force: true,
+      fetchImpl: async () => new Response(JSON.stringify(signedManifest), { status: 200 }),
+    });
+    assert.equal(verifiedOldKey.ok, true);
+    assert.equal(verifiedOldKey.signatureVerified, true);
+
+    const { createPublicKey: toPubKey } = await import('node:crypto');
+    const pem1 = toPubKey(kp.privateKeyPem).export({ type: 'spki', format: 'pem' }).toString();
+    const pem2 = toPubKey(kpNext.privateKeyPem).export({ type: 'spki', format: 'pem' }).toString();
+    const verifiedCommaPem = await checkForHi0Update({
+      currentVersion: '0.3.0',
+      platform: 'darwin',
+      arch: 'arm64',
+      publicKey: `${pem1},${pem2}`,
+      forAutoApply: true,
+      force: true,
+      fetchImpl: async () => new Response(JSON.stringify(signedByNext), { status: 200 }),
+    });
+    assert.equal(verifiedCommaPem.ok, true);
+    assert.equal(verifiedCommaPem.signatureVerified, true);
+
+    const verifiedNewKey = await checkForHi0Update({
+      currentVersion: '0.3.0',
+      platform: 'darwin',
+      arch: 'arm64',
+      publicKey: rotatedKeys,
+      forAutoApply: true,
+      force: true,
+      fetchImpl: async () => new Response(JSON.stringify(signedByNext), { status: 200 }),
+    });
+    assert.equal(verifiedNewKey.ok, true);
+    assert.equal(verifiedNewKey.signatureVerified, true);
+
+    const rejectedRogueKey = await checkForHi0Update({
+      currentVersion: '0.3.0',
+      platform: 'darwin',
+      arch: 'arm64',
+      publicKey: rotatedKeys,
+      forAutoApply: true,
+      force: true,
+      fetchImpl: async () => new Response(JSON.stringify(signedByRogue), { status: 200 }),
+    });
+    assert.equal(rejectedRogueKey.ok, false);
+    assert.equal(rejectedRogueKey.signatureVerified, false);
+  } finally {
+    if (prevEnvKey !== undefined) {
+      process.env.HI0_UPDATE_PUBLIC_KEY = prevEnvKey;
+    } else {
+      delete process.env.HI0_UPDATE_PUBLIC_KEY;
+    }
+  }
 
   // 2. Windows Authenticode rejects untrusted Subject / mismatched Thumbprint
   const tmpDir = mkdtempSync(join(tmpdir(), 'hi0-v03-updater-'));
