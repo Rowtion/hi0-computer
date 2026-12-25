@@ -2250,6 +2250,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     makeStateEvent,
     broadcastControlEvent,
     broadcastActivityEvent,
+    hasActivitySubscribers: () => activityClients.size > 0,
     onAgentCursor: (cursor) => {
       if (
         hostBrowserRoutes.isEnabled() &&
