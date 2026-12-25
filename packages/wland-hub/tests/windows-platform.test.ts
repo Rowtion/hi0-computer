@@ -639,6 +639,19 @@ test('buildWslInstallPowerShellScript quotes spaced/apostrophe MSI paths, allows
   assert.ok(!script.includes('$preMsiHandled'));
   assert.match(script, /if \(-not \$kernelOk\) \{\r?\n\s+foreach \(\$url in \$modernMsiUrls\)/);
 
+  // Pre-downloaded MSI sets $preMsiVerified only after SHA-256 verification and skips redundant $modernMsiUrls downloads
+  assert.match(script, /\$preMsiVerified = \$false/);
+  assert.match(script, /\$preMsiVerified = \$true/);
+  assert.match(
+    script,
+    /foreach \(\$url in \$modernMsiUrls\) \{\r?\n\s+if \(\$preMsiVerified\) \{[\s\S]*?break\r?\n\s+\}/,
+  );
+
+  // Bounded retry with backoff on transient msiexec exit code 1618 (ERROR_INSTALL_ALREADY_RUNNING)
+  assert.match(script, /\$msiRetryDelays = @\(5, 10, 20, 30\)/);
+  assert.match(script, /if \(\$mCode -ne 1618 -or \$msiAttempt -eq \$msiRetryDelays\.Length\) \{ break \}/);
+  assert.match(script, /Start-Sleep -Seconds \$waitSec/);
+
   // Legacy Windows 10 kernel fallback is gated on OS build < 22000
   assert.ok(script.includes('[int][System.Environment]::OSVersion.Version.Build'));
   assert.match(script, /if \(-not \$kernelOk -and \$osBuild -gt 0 -and \$osBuild -lt 22000\)/);
@@ -671,21 +684,48 @@ test('evaluateWslInstallOutcome separates ready, reboot, BIOS virtualization err
   assert.equal(reportReboot.needsReboot, true);
   assert.match(reportReboot.output, /重启/);
 
-  // 3. Reboot required via postDiag.needsReboot
+  // 3. Reboot required via postDiag.needsReboot when report.ok is true
   const diagReboot = evaluateWslInstallOutcome(
-    { ok: false, needsReboot: false, exitCode: 1 },
+    { ok: true, needsReboot: false, method: 'pre-downloaded-wsl-msi', exitCode: 0 },
     { available: false, needsReboot: true, message: 'WSL2 已安装，请重启 Windows 后重新打开 Hi0。' },
   );
   assert.equal(diagReboot.ok, true);
   assert.equal(diagReboot.needsReboot, true);
 
-  // 4. Reboot required via 3010 / reboot text in output
+  // 4. Reboot required via 3010 / reboot text in output when report.ok is true
   const textReboot = evaluateWslInstallOutcome(
-    { ok: false, needsReboot: false, exitCode: 3010, output: 'DISM returned 3010' },
+    { ok: true, needsReboot: false, exitCode: 0, output: 'DISM returned 3010' },
     { available: false },
   );
   assert.equal(textReboot.ok, true);
   assert.equal(textReboot.needsReboot, true);
+
+  // 4b. Partial failure: report.ok is false even when report.needsReboot, postDiag.needsReboot, and 3010 text are present
+  const partialFail = evaluateWslInstallOutcome(
+    {
+      ok: false,
+      needsReboot: true,
+      method: '',
+      exitCode: 1618,
+      output: 'DISM returned 3010\npre-downloaded WSL msiexec exit code: 1618 (attempt 5)',
+    },
+    { available: false, needsReboot: true, message: '未检测到 WSL2 运行组件' },
+  );
+  assert.equal(partialFail.ok, false);
+  assert.equal(partialFail.needsReboot, false);
+  assert.match(partialFail.output, /未检测到 WSL2 运行组件/);
+  assert.match(partialFail.output, /exitCode=1618/);
+  assert.match(partialFail.output, /msiexec exit code: 1618/);
+
+  // 4c. report.ok is false with postDiag.needsReboot and no postDiag.message
+  const partialFailNoDiagMsg = evaluateWslInstallOutcome(
+    { ok: false, needsReboot: false, exitCode: 1603, output: 'Fatal error during installation' },
+    { available: false, needsReboot: true },
+  );
+  assert.equal(partialFailNoDiagMsg.ok, false);
+  assert.equal(partialFailNoDiagMsg.needsReboot, false);
+  assert.match(partialFailNoDiagMsg.output, /exitCode=1603/);
+  assert.match(partialFailNoDiagMsg.output, /Fatal error during installation/);
 
   // 5. BIOS virtualization error (0x80370102) takes precedence over reboot text in postDiag.message
   const bios0x8037 = evaluateWslInstallOutcome(
@@ -732,6 +772,8 @@ test('evaluateWslInstallOutcome separates ready, reboot, BIOS virtualization err
   assert.equal(genericFail.ok, false);
   assert.equal(genericFail.needsReboot, false);
   assert.match(genericFail.output, /自动配置未完成/);
+  assert.match(genericFail.output, /exitCode=1/);
+  assert.match(genericFail.output, /msiexec failed with \/norestart/);
 });
 
 test('MacAppUpdater supports Windows in-app self-update with SHA-256, PE verification, unsigned gating, and JSON handoff manifest', async () => {
@@ -881,15 +923,18 @@ test('WslRuntimeInstaller downloads via parallel HTTP Range, verifies SHA-256, r
         installedPaths.push(msiPath);
         if (failFirstInstall) {
           failFirstInstall = false;
-          return { ok: false, needsReboot: false, output: 'UAC cancelled by user' };
+          return { ok: false, needsReboot: true, output: 'msiexec failed (exitCode=1618)' };
         }
         return { ok: true, needsReboot: false, output: 'installed' };
       },
     });
 
-    // First attempt: parallel Range download -> SHA-256 verified -> UAC fails -> cached MSI preserved
+    // First attempt: parallel Range download -> SHA-256 verified -> install fails -> cached MSI preserved on disk & needsReboot is false
     const snap1 = await installer.installAndWait();
     assert.equal(snap1.phase, 'error');
+    assert.equal(snap1.needsReboot, false);
+    assert.equal(snap1.msiPath, installedPaths[0]);
+    assert.equal(existsSync(installedPaths[0]), true);
     assert.ok(downloadCalls > 1, 'Expected multi-chunk parallel Range requests');
     assert.equal(installedPaths.length, 1);
 
@@ -900,6 +945,7 @@ test('WslRuntimeInstaller downloads via parallel HTTP Range, verifies SHA-256, r
     assert.equal(downloadCalls, callsBeforeRetry);
     assert.equal(installedPaths.length, 2);
     assert.equal(snap2.msiPath, null);
+    assert.equal(existsSync(installedPaths[0]), false);
   } finally {
     rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
