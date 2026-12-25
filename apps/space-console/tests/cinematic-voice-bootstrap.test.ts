@@ -217,7 +217,10 @@ test('Single-Orb / Single-Voice-Hook architecture invariants hold across App, Sp
 
   // Fix 4: Mic denial during bootstrap degrades smoothly to output-only WS playback + subtitles
   assert.ok(voiceSrc.includes("sendClientAudioDiag('mic_denied_bootstrap_fallback')"));
-  assert.ok(voiceSrc.includes("activateWebSocketFallback('bootstrap_mic_denied', useWebRtcPrimary)"));
+  assert.match(
+    voiceSrc,
+    /activateWebSocketFallback\(\s*'bootstrap_mic_denied',\s*transportModeRef\.current === 'webrtc',?\s*\)/,
+  );
   assert.ok(voiceSrc.includes('(!stream && !bootstrapActiveRef.current)'));
 
   // Fix 5: Bootstrap completion clears bootstrapActiveRef & notifies WS so reconnects never replay greeting
@@ -611,6 +614,9 @@ test('Inactive-voice bottom capsule submit exits abyss, and recovery controls & 
   const micDeniedSlice = voiceSrc.slice(micDeniedIdx, micDeniedIdx + 420);
   assert.ok(micDeniedSlice.includes('micDeniedAt: Date.now()'));
   assert.ok(micDeniedSlice.includes('ensureVocalMeterStarted()'));
-  assert.ok(micDeniedSlice.includes("await activateWebSocketFallback('bootstrap_mic_denied', useWebRtcPrimary)"));
+  assert.match(
+    micDeniedSlice,
+    /await activateWebSocketFallback\(\s*'bootstrap_mic_denied',\s*transportModeRef\.current === 'webrtc',?\s*\)/,
+  );
   assert.ok(dockSrc.includes('liveVoice.bootstrapSignal.micDeniedAt !== null'));
 });
