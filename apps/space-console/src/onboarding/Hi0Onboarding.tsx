@@ -71,6 +71,7 @@ import {
   awaitAgentChangedRefresh,
   computeOnboardingErrorVisibility,
   requestBootstrapStart,
+  runOnboardingPrewarm,
   shouldClearBootstrapStartError,
   type BootstrapStartResult,
   type RuntimeBootstrapSnapshot,
@@ -1083,37 +1084,42 @@ export function Hi0Onboarding({
   useEffect(() => {
     if (!open || reconfigureMode) return;
     let cancelled = false;
-    void (async () => {
-      try {
-        const [bootData, statusData] = (await Promise.all([
-          hubFetch('/api/system/bootstrap').then((r) => (r.ok ? r.json() : null)),
-          hubFetch('/api/status').then((r) => (r.ok ? r.json() : null)),
-        ])) as [
-          { ok?: boolean; bootstrap?: RuntimeBootstrapSnapshot } | null,
-          { ok?: boolean; vm?: { waylandReady?: boolean; vmRunning?: boolean } } | null,
-        ];
-        if (cancelled) return;
-        const vmAlreadyLive = Boolean(
-          statusData?.ok && (statusData.vm?.waylandReady || statusData.vm?.vmRunning),
-        );
-        if (bootData?.ok && bootData.bootstrap) {
-          if (vmAlreadyLive && bootData.bootstrap.phase === 'idle' && !bootData.bootstrap.ready) {
-            setBootstrap({ ...bootData.bootstrap, phase: 'ready', ready: true });
-            setWsError(null);
-            setBootstrapStartError(null);
-            setConfirmed(true);
-            return;
+    void runOnboardingPrewarm({
+      fetchFn: hubFetch,
+      isCancelled: () => cancelled,
+      hasStartedPrewarm: () => silentPrewarmStartedRef.current,
+      markPrewarmStarted: () => {
+        silentPrewarmStartedRef.current = true;
+      },
+      spaceInitialized,
+      targetDir: chosenDir || defaultSpaceDir || '',
+      selectSpaceDir,
+      onSpaceSelected: (resolvedDir) => {
+        setChosenDir(resolvedDir);
+        setDraftDir(resolvedDir);
+        onSpaceInitialized(resolvedDir);
+      },
+      onBootstrap: (snapshot) => {
+        setBootstrap(snapshot);
+      },
+      onClearWsError: () => {
+        setWsError(null);
+      },
+      onClearBootstrapStartError: () => {
+        setBootstrapStartError(null);
+      },
+      onConfirmed: () => {
+        setConfirmed(true);
+      },
+      onVmAlreadyLive: (existingBootstrap) => {
+        setBootstrap((prev) => {
+          const base = existingBootstrap ?? prev;
+          if (base) {
+            return base.ready && base.phase === 'ready'
+              ? base
+              : { ...base, phase: 'ready', ready: true };
           }
-          setBootstrap(bootData.bootstrap);
-          if (bootData.bootstrap.phase !== 'idle' || bootData.bootstrap.needsReboot) {
-            setWsError(null);
-            if (shouldClearBootstrapStartError(bootData.bootstrap)) {
-              setBootstrapStartError(null);
-            }
-            setConfirmed(true);
-          }
-        } else if (vmAlreadyLive) {
-          setBootstrap({
+          return {
             phase: 'ready',
             ready: true,
             downloadedBytes: 0,
@@ -1121,55 +1127,15 @@ export function Hi0Onboarding({
             percent: 100,
             speedBps: 0,
             error: null,
-          });
-          setWsError(null);
-          setBootstrapStartError(null);
-          setConfirmed(true);
-          return;
-        }
-
-        // Silent prewarm: auto-initialize default visible space dir and start container bootstrap
-        if (!silentPrewarmStartedRef.current) {
-          silentPrewarmStartedRef.current = true;
-          const targetDir = (chosenDir || defaultSpaceDir || '').trim();
-          if (!spaceInitialized && targetDir) {
-            const selRes = await selectSpaceDir(targetDir).catch(() => ({ ok: false as const }));
-            if (!cancelled && selRes.ok) {
-              const resolvedDir = selRes.spaceDir || targetDir;
-              setChosenDir(resolvedDir);
-              setDraftDir(resolvedDir);
-              onSpaceInitialized(resolvedDir);
-            }
-          }
-          if (!cancelled) {
-            setConfirmed(true);
-            const initialPhase = bootData?.bootstrap?.phase;
-            const alreadyBlockedForRecovery =
-              initialPhase === 'error' ||
-              initialPhase === 'need_container_cli' ||
-              Boolean(bootData?.bootstrap?.needsReboot);
-            if (!vmAlreadyLive && !bootData?.bootstrap?.ready && !alreadyBlockedForRecovery) {
-              const startRes = await hubFetch('/api/system/bootstrap/start', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ forceRetry: false }),
-              }).catch(() => null);
-              const started = startRes
-                ? ((await startRes.json().catch(() => null)) as {
-                    ok?: boolean;
-                    bootstrap?: RuntimeBootstrapSnapshot;
-                  } | null)
-                : null;
-              if (!cancelled && started?.ok && started.bootstrap) {
-                setBootstrap(started.bootstrap);
-              }
-            }
-          }
-        }
-      } catch {
-        // Non-fatal: polling will continue retrying
-      }
-    })();
+          };
+        });
+        setWsError(null);
+        setBootstrapStartError(null);
+        setConfirmed(true);
+      },
+    }).catch(() => {
+      // Non-fatal: polling will continue retrying
+    });
     return () => {
       cancelled = true;
     };
