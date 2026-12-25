@@ -13,7 +13,7 @@ import {
 import { basename, dirname, join, resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
-import { createGunzip } from 'node:zlib';
+import { createGunzip, createZstdDecompress } from 'node:zlib';
 import {
   computeFileSha256,
   downloadParallelRanges,
@@ -50,6 +50,8 @@ export type RuntimeBootstrapErrorCode =
   | 'IMPORT_FAILED'
   | 'VM_START_FAILED';
 
+type RuntimeArchiveCompression = 'none' | 'gzip' | 'zstd';
+
 export interface RuntimeImageManifest {
   image: string;
   arch?: string;
@@ -61,7 +63,7 @@ export interface RuntimeImageManifest {
   mirrors?: string[];
   sizeBytes?: number;
   sha256?: string;
-  compression?: 'none' | 'gzip';
+  compression?: RuntimeArchiveCompression;
   createdAt?: string;
   platforms?: Record<string, Partial<RuntimeImageManifest>>;
 }
@@ -69,6 +71,7 @@ export interface RuntimeImageManifest {
 interface BundledRuntimeImageSpec {
   archivePath: string;
   manifest: RuntimeImageManifest;
+  compression: RuntimeArchiveCompression;
   isGzip: boolean;
 }
 
@@ -131,7 +134,7 @@ export interface StagedRuntimeUpdateState {
   sha256: string;
   archiveFilename: string;
   sizeBytes: number | null;
-  compression: 'none' | 'gzip';
+  compression: RuntimeArchiveCompression;
   stagedAt: string;
 }
 
@@ -148,6 +151,8 @@ export interface RuntimeBootstrapDriver {
   readonly imageFormat?: 'oci' | 'wsl-rootfs';
   /** When true, `loadImageArchive` accepts `.tar.gz` directly without pre-extracting to `.tar`. */
   readonly supportsGzipArchive?: boolean;
+  /** When true, `loadImageArchive` accepts `.tar.zst` directly without pre-extracting to `.tar`. */
+  readonly supportsZstdArchive?: boolean;
   /** When true, `loadImageArchive` already swaps to a fresh instance atomically so post-upgrade `reset()` is unnecessary. */
   readonly swapsInstanceOnImport?: boolean;
   checkContainerCli(): Promise<boolean>;
@@ -267,10 +272,26 @@ function readSidecarSha256(archivePath: string): string | undefined {
   }
 }
 
-function isArchiveGzip(filePath: string, compression?: string): boolean {
-  if (compression === 'gzip') return true;
-  if (compression === 'none') return false;
-  return /\.(?:tar\.gz|tgz)$/i.test(filePath);
+function resolveArchiveCompression(
+  filePathOrUrl: string,
+  compression?: string,
+): RuntimeArchiveCompression {
+  if (compression === 'zstd') return 'zstd';
+  if (compression === 'gzip') return 'gzip';
+  if (compression === 'none') return 'none';
+  if (/\.(?:tar\.zst|tzst)(?:$|\?)/i.test(filePathOrUrl)) return 'zstd';
+  if (/\.(?:tar\.gz|tgz)(?:$|\?)/i.test(filePathOrUrl)) return 'gzip';
+  return 'none';
+}
+
+function archiveExtensionForCompression(compression: RuntimeArchiveCompression): string {
+  if (compression === 'zstd') return 'tar.zst';
+  if (compression === 'gzip') return 'tar.gz';
+  return 'tar';
+}
+
+function createArchiveDecompressor(compression: 'gzip' | 'zstd') {
+  return compression === 'zstd' ? createZstdDecompress() : createGunzip();
 }
 
 function selectManifestPlatformEntry(
@@ -334,13 +355,15 @@ export function discoverBundledRuntimeImage(opts: {
     try {
       const st = statSync(full);
       if (!st.isFile() || st.size <= 0) return null;
-      const isGzip = isArchiveGzip(full, manifestHint?.compression);
+      const compression = resolveArchiveCompression(full, manifestHint?.compression);
+      const isGzip = compression === 'gzip';
       const sha256 =
         (typeof manifestHint?.sha256 === 'string' && manifestHint.sha256.trim()) ||
         readSidecarSha256(full);
       const fileName = basename(full);
       return {
         archivePath: full,
+        compression,
         isGzip,
         manifest: {
           image: manifestHint?.image || opts.image,
@@ -351,7 +374,7 @@ export function discoverBundledRuntimeImage(opts: {
           file: fileName,
           sizeBytes: st.size,
           ...(sha256 ? { sha256 } : {}),
-          compression: isGzip ? 'gzip' : 'none',
+          compression,
           createdAt: manifestHint?.createdAt,
         },
       };
@@ -426,12 +449,14 @@ export function discoverBundledRuntimeImage(opts: {
     for (const stem of stems) {
       if (opts.format === 'wsl-rootfs') {
         names.push(
+          `${stem}-${opts.arch}-rootfs.tar.zst`,
           `${stem}-${opts.arch}-rootfs.tar.gz`,
           `${stem}-${opts.arch}-rootfs.tgz`,
           `${stem}-${opts.arch}-rootfs.tar`,
         );
       } else {
         names.push(
+          `${stem}-${opts.arch}.tar.zst`,
           `${stem}-${opts.arch}.tar.gz`,
           `${stem}-${opts.arch}.tgz`,
           `${stem}-${opts.arch}.tar`,
@@ -471,8 +496,10 @@ function formatErrorMessage(err: unknown): string {
 
 export function computeRuntimeDiskPreflightBytes(params: {
   sizeBytes: number;
-  isGzip: boolean;
-  supportsGzipArchive: boolean;
+  isGzip?: boolean;
+  compression?: RuntimeArchiveCompression;
+  supportsGzipArchive?: boolean;
+  supportsZstdArchive?: boolean;
   upgradingExistingImage: boolean;
   runtimeEngine: VmRuntimeKind;
   existingPartBytes: number;
@@ -480,24 +507,37 @@ export function computeRuntimeDiskPreflightBytes(params: {
   const {
     sizeBytes,
     isGzip,
+    compression,
     supportsGzipArchive,
+    supportsZstdArchive,
     upgradingExistingImage,
     runtimeEngine,
     existingPartBytes,
   } = params;
+  const effectiveCompression: RuntimeArchiveCompression =
+    compression ?? (isGzip ? 'gzip' : 'none');
+  const isCompressed = effectiveCompression !== 'none';
+  const supportsDirectImport =
+    effectiveCompression === 'gzip'
+      ? Boolean(supportsGzipArchive)
+      : effectiveCompression === 'zstd'
+        ? Boolean(supportsZstdArchive)
+        : true;
   const remainingDownloadBytes = Math.max(0, sizeBytes - existingPartBytes);
   const isSideBySideWslUpgrade = upgradingExistingImage && runtimeEngine === 'wsl2';
 
-  if (isGzip && supportsGzipArchive) {
-    // Direct `.tar.gz` import avoids writing an uncompressed `.tar` file to disk.
+  if (isCompressed && supportsDirectImport) {
+    // Direct/streaming compressed archive import avoids writing an uncompressed `.tar` file to disk.
     // Side-by-side WSL2 upgrades keep the active VHDX while staging the new VHDX concurrently.
     const importHeadroomMultiplier = isSideBySideWslUpgrade ? 3.0 : 1.2;
     return remainingDownloadBytes + Math.round(sizeBytes * importHeadroomMultiplier);
   }
-  if (!isGzip && isSideBySideWslUpgrade) {
+  if (!isCompressed && isSideBySideWslUpgrade) {
     return remainingDownloadBytes + Math.round(sizeBytes * 1.3);
   }
-  return Math.max(0, Math.round(sizeBytes * (isGzip ? 2.5 : 1.3)) - existingPartBytes);
+  const expandMultiplier =
+    effectiveCompression === 'zstd' ? 3.0 : effectiveCompression === 'gzip' ? 2.5 : 1.3;
+  return Math.max(0, Math.round(sizeBytes * expandMultiplier) - existingPartBytes);
 }
 
 export function compareRuntimeVersions(a: string, b: string): number {
@@ -801,7 +841,10 @@ export class RuntimeBootstrapManager {
         archiveFilename,
         sizeBytes:
           typeof parsed.sizeBytes === 'number' && parsed.sizeBytes > 0 ? parsed.sizeBytes : null,
-        compression: parsed.compression === 'gzip' ? 'gzip' : 'none',
+        compression:
+          parsed.compression === 'gzip' || parsed.compression === 'zstd'
+            ? parsed.compression
+            : 'none',
         stagedAt:
           typeof parsed.stagedAt === 'string' ? parsed.stagedAt : new Date(0).toISOString(),
       };
@@ -1292,17 +1335,21 @@ export class RuntimeBootstrapManager {
         } else {
           this.patch({ phase: 'importing', speedBps: 0, etaSec: null, percent: 100 });
           const supportsGzipArchive = Boolean(this.driver.supportsGzipArchive);
+          const supportsZstdArchive = Boolean(this.driver.supportsZstdArchive);
           const stem = sanitizeFileStem(`${staged.image}-${staged.arch}`);
           const tarPath = join(this.cacheDir, `${stem}.staged.tar`);
           let importInputPath = stagedArchivePath;
           let createdDecompressedTar = false;
           let importSucceeded = false;
           try {
-            if (staged.compression === 'gzip' && !supportsGzipArchive) {
+            if (
+              (staged.compression === 'gzip' && !supportsGzipArchive) ||
+              (staged.compression === 'zstd' && !supportsZstdArchive)
+            ) {
               createdDecompressedTar = true;
               await pipeline(
                 createReadStream(stagedArchivePath),
-                createGunzip(),
+                createArchiveDecompressor(staged.compression),
                 createWriteStream(tarPath),
                 { signal },
               );
@@ -1399,14 +1446,18 @@ export class RuntimeBootstrapManager {
       );
       const tarPath = join(this.cacheDir, `${stem}.bundled.tar`);
       const supportsGzipArchive = Boolean(this.driver.supportsGzipArchive);
+      const supportsZstdArchive = Boolean(this.driver.supportsZstdArchive);
       let importInputPath = bundledImage.archivePath;
       let createdDecompressedTar = false;
       try {
-        if (bundledImage.isGzip && !supportsGzipArchive) {
+        if (
+          (bundledImage.compression === 'gzip' && !supportsGzipArchive) ||
+          (bundledImage.compression === 'zstd' && !supportsZstdArchive)
+        ) {
           createdDecompressedTar = true;
           await pipeline(
             createReadStream(bundledImage.archivePath),
-            createGunzip(),
+            createArchiveDecompressor(bundledImage.compression),
             createWriteStream(tarPath),
             { signal },
           );
@@ -1495,14 +1546,15 @@ export class RuntimeBootstrapManager {
         return this.getSnapshot();
       }
       const stem = sanitizeFileStem(`${manifest.image || this.driver.image}-${manifest.arch || 'arm64'}`);
-      const isGzip =
-        manifest.compression === 'gzip' ||
-        /\.tar\.gz($|\?)/i.test(manifest.url) ||
-        /\.tgz($|\?)/i.test(manifest.url);
-      const partPath = join(this.cacheDir, `${stem}.${isGzip ? 'tar.gz' : 'tar'}.part`);
+      const compression = resolveArchiveCompression(manifest.url, manifest.compression);
+      const partPath = join(
+        this.cacheDir,
+        `${stem}.${archiveExtensionForCompression(compression)}.part`,
+      );
       const chunksMetaPath = `${partPath}.chunks.json`;
       const tarPath = join(this.cacheDir, `${stem}.tar`);
       const supportsGzipArchive = Boolean(this.driver.supportsGzipArchive);
+      const supportsZstdArchive = Boolean(this.driver.supportsZstdArchive);
 
       // Disk space preflight before downloading a multi-hundred-MB archive
       if (manifest.sizeBytes && manifest.sizeBytes > 0) {
@@ -1512,8 +1564,9 @@ export class RuntimeBootstrapManager {
           const existingPartBytes = existsSync(partPath) ? statSync(partPath).size : 0;
           const requiredBytes = computeRuntimeDiskPreflightBytes({
             sizeBytes: manifest.sizeBytes,
-            isGzip,
+            compression,
             supportsGzipArchive,
+            supportsZstdArchive,
             upgradingExistingImage,
             runtimeEngine: this.state.runtimeEngine,
             existingPartBytes,
@@ -1699,17 +1752,23 @@ export class RuntimeBootstrapManager {
         }
       }
 
-      // 6. Decompress (if gzip and driver does not accept gzip directly) & import into container/VM store
+      // 6. Decompress (if compressed and driver does not accept that format directly) & import into container/VM store
       this.patch({ phase: 'importing', speedBps: 0, etaSec: null, percent: 100 });
       let importInputPath = partPath;
       let createdDecompressedTar = false;
       let importSucceeded = false;
       try {
-        if (isGzip && !supportsGzipArchive) {
+        if (
+          (compression === 'gzip' && !supportsGzipArchive) ||
+          (compression === 'zstd' && !supportsZstdArchive)
+        ) {
           createdDecompressedTar = true;
-          await pipeline(createReadStream(partPath), createGunzip(), createWriteStream(tarPath), {
-            signal,
-          });
+          await pipeline(
+            createReadStream(partPath),
+            createArchiveDecompressor(compression),
+            createWriteStream(tarPath),
+            { signal },
+          );
           importInputPath = tarPath;
         }
         await this.driver.loadImageArchive(importInputPath, signal);
@@ -1851,6 +1910,7 @@ export class RuntimeBootstrapManager {
         arch: targetArch,
         format: targetFormat,
         url: this.directTarballUrl,
+        compression: resolveArchiveCompression(this.directTarballUrl),
         ...(this.directTarballSha256 ? { sha256: this.directTarballSha256 } : {}),
       };
     }
@@ -1905,7 +1965,7 @@ export class RuntimeBootstrapManager {
       mirrors: allowedMirrors,
       sizeBytes: typeof chosen.sizeBytes === 'number' && chosen.sizeBytes > 0 ? chosen.sizeBytes : undefined,
       sha256: typeof chosen.sha256 === 'string' ? chosen.sha256.trim() : undefined,
-      compression: chosen.compression === 'gzip' ? 'gzip' : 'none',
+      compression: resolveArchiveCompression(resolvedPrimaryUrl, chosen.compression),
       createdAt: chosen.createdAt,
     };
   }
@@ -2112,16 +2172,14 @@ export class RuntimeBootstrapManager {
       const targetArch = remoteManifest.arch || this.state.guestArch;
       const targetFormat = remoteManifest.format ?? this.state.runtimeImageFormat;
       const stem = sanitizeFileStem(`${remoteManifest.image || this.driver.image}-${targetArch}`);
-      const isGzip =
-        remoteManifest.compression === 'gzip' ||
-        /\.tar\.gz($|\?)/i.test(remoteManifest.url) ||
-        /\.tgz($|\?)/i.test(remoteManifest.url);
-      const ext = isGzip ? 'tar.gz' : 'tar';
+      const compression = resolveArchiveCompression(remoteManifest.url, remoteManifest.compression);
+      const ext = archiveExtensionForCompression(compression);
       const stagedFilename = `${stem}.staged.${ext}`;
       const stagedPath = join(this.cacheDir, stagedFilename);
       const partPath = `${stagedPath}.part`;
       const chunksMetaPath = `${partPath}.chunks.json`;
       const supportsGzipArchive = Boolean(this.driver.supportsGzipArchive);
+      const supportsZstdArchive = Boolean(this.driver.supportsZstdArchive);
 
       // Disk space preflight before downloading a background update
       if (remoteManifest.sizeBytes && remoteManifest.sizeBytes > 0) {
@@ -2131,8 +2189,9 @@ export class RuntimeBootstrapManager {
           const existingPartBytes = existsSync(partPath) ? statSync(partPath).size : 0;
           const requiredBytes = computeRuntimeDiskPreflightBytes({
             sizeBytes: remoteManifest.sizeBytes,
-            isGzip,
+            compression,
             supportsGzipArchive,
+            supportsZstdArchive,
             upgradingExistingImage: true,
             runtimeEngine: this.state.runtimeEngine,
             existingPartBytes,
@@ -2250,7 +2309,7 @@ export class RuntimeBootstrapManager {
         sha256: expectedSha,
         archiveFilename: stagedFilename,
         sizeBytes: remoteManifest.sizeBytes ?? statSync(stagedPath).size,
-        compression: isGzip ? 'gzip' : 'none',
+        compression,
         stagedAt: new Date().toISOString(),
       };
       this.writeStagedUpdateState(stagedRecord);

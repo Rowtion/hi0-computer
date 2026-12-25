@@ -7,8 +7,8 @@ ARCH="${HI0_RUNTIME_ARCH:-arm64}"
 # Format: oci | wsl-rootfs | both (default: oci on macOS Apple container, both on Docker)
 ENGINE="${HI0_EXPORT_ENGINE:-auto}"
 FORMAT="${HI0_EXPORT_FORMAT:-oci}"
-# OCI archive compression: gzip (default) | zstd | none
-OCI_COMPRESSION="${HI0_OCI_COMPRESSION:-gzip}"
+# Archive compression: zstd (default) | gzip | none
+OCI_COMPRESSION="${HI0_OCI_COMPRESSION:-zstd}"
 VERSION="${HI0_RUNTIME_VERSION:-1.1.0}"
 BASE_URL="${HI0_RELEASE_BASE_URL:-https://dl.hi0.app/runtime/v1}"
 OUT_DIR="${HI0_RELEASE_OUT_DIR:-$ROOT_DIR/dist/release/runtime/v1}"
@@ -37,15 +37,13 @@ if ! command -v python3 >/dev/null 2>&1; then
   exit 1
 fi
 
-if [[ "$FORMAT" == "oci" || "$FORMAT" == "both" ]]; then
-  if [[ "$OCI_COMPRESSION" == "gzip" ]] && ! command -v gzip >/dev/null 2>&1; then
-    echo "Error: required command 'gzip' not found in PATH." >&2
-    exit 1
-  fi
-  if [[ "$OCI_COMPRESSION" == "zstd" ]] && ! command -v zstd >/dev/null 2>&1; then
-    echo "Error: required command 'zstd' not found in PATH." >&2
-    exit 1
-  fi
+if [[ "$OCI_COMPRESSION" == "gzip" ]] && ! command -v gzip >/dev/null 2>&1; then
+  echo "Error: required command 'gzip' not found in PATH." >&2
+  exit 1
+fi
+if [[ "$OCI_COMPRESSION" == "zstd" ]] && ! command -v zstd >/dev/null 2>&1; then
+  echo "Error: required command 'zstd' not found in PATH." >&2
+  exit 1
 fi
 
 compute_sha256() {
@@ -146,7 +144,13 @@ export_wsl_rootfs() {
     echo "Error: wsl-rootfs export requires HI0_EXPORT_ENGINE=docker (docker create + docker export)." >&2
     exit 1
   fi
-  local tar_name="${SAFE_STEM}-${ARCH}-rootfs.tar.gz"
+  local ext="tar.zst"
+  if [[ "$OCI_COMPRESSION" == "gzip" ]]; then
+    ext="tar.gz"
+  elif [[ "$OCI_COMPRESSION" == "none" ]]; then
+    ext="tar"
+  fi
+  local tar_name="${SAFE_STEM}-${ARCH}-rootfs.${ext}"
   local tar_path="$OUT_DIR/$tar_name"
   local sha_path="$OUT_DIR/${tar_name}.sha256"
   local tmp_tar="$OUT_DIR/.${tar_name}.tmp.$$"
@@ -154,10 +158,16 @@ export_wsl_rootfs() {
 
   CLEANUP_TMP_TAR="$tmp_tar"
 
-  echo "==> Exporting flat WSL2 rootfs archive (docker export): $IMAGE_REF (linux/$ARCH)"
+  echo "==> Exporting flat WSL2 rootfs archive (docker export, compression=$OCI_COMPRESSION): $IMAGE_REF (linux/$ARCH)"
   cid="$(docker create --platform "linux/$ARCH" "$IMAGE_REF" /bin/true)"
   CLEANUP_CONTAINER_ID="$cid"
-  docker export "$cid" | gzip -6 > "$tmp_tar"
+  if [[ "$OCI_COMPRESSION" == "zstd" ]]; then
+    docker export "$cid" | zstd -T0 -6 -c > "$tmp_tar"
+  elif [[ "$OCI_COMPRESSION" == "gzip" ]]; then
+    docker export "$cid" | gzip -6 > "$tmp_tar"
+  else
+    docker export -o "$tmp_tar" "$cid"
+  fi
   docker rm -f "$cid" >/dev/null 2>&1 || true
   CLEANUP_CONTAINER_ID=""
   cid=""
@@ -170,7 +180,7 @@ export_wsl_rootfs() {
   mv -f "$tmp_tar" "$tar_path"
   CLEANUP_TMP_TAR=""
 
-  update_manifest "linux/${ARCH}:wsl-rootfs" "$ARCH" "wsl-rootfs" "gzip" "${BASE_URL%/}/${tar_name}" "$size_bytes" "$sha256" "$created_at"
+  update_manifest "linux/${ARCH}:wsl-rootfs" "$ARCH" "wsl-rootfs" "$OCI_COMPRESSION" "${BASE_URL%/}/${tar_name}" "$size_bytes" "$sha256" "$created_at"
   echo "  WSL2 Rootfs : $tar_path ($(awk "BEGIN { printf \"%.1f MB\", $size_bytes / 1048576 }"))"
   echo "  WSL2 SHA-256: $sha256"
 }

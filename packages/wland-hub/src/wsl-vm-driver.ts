@@ -1,6 +1,7 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import {
+  createReadStream,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -12,6 +13,8 @@ import {
 } from 'node:fs';
 import { release, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
+import { pipeline } from 'node:stream/promises';
+import { createZstdDecompress } from 'node:zlib';
 import {
   decodeWslOutput,
   execHostCommand,
@@ -22,6 +25,7 @@ import {
 } from './platform.js';
 import {
   BaseHttpGuestVmDriver,
+  detectArchiveCompression,
   VmLifecycleError,
   type EngineDiagnostics,
   type GuestExecSpec,
@@ -722,6 +726,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
   readonly runtime = 'wsl2' as const;
   override readonly imageFormat = 'wsl-rootfs' as const;
   readonly supportsGzipArchive = true as const;
+  readonly supportsZstdArchive = true as const;
   readonly swapsInstanceOnImport = true as const;
   readonly wslBin: string;
 
@@ -1323,6 +1328,107 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     }
   }
 
+  private async importStagedArchive(
+    distroName: string,
+    installDir: string,
+    archivePath: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (detectArchiveCompression(archivePath) !== 'zstd') {
+      await this.execWslFn(
+        ['--import', distroName, installDir, archivePath, '--version', '2'],
+        300_000,
+        signal,
+      );
+      return;
+    }
+
+    // Stream decompressed rootfs tar bytes directly into `wsl.exe --import <distro> <dir> - --version 2` stdin
+    // so `.tar.zst` archives never write an intermediate uncompressed `.tar` file to disk.
+    const timeoutMs = 300_000;
+    const child = this.spawnWslFn(
+      this.activeWslBin(),
+      ['--import', distroName, installDir, '-', '--version', '2'],
+      this.wslEnv(),
+    );
+    if (!child.stdin) {
+      child.kill('SIGKILL');
+      throw new Error('wsl.exe --import process missing writable stdin');
+    }
+
+    const stderrChunks: Buffer[] = [];
+    let stderrBytes = 0;
+    child.stderr?.on('data', (chunk: Buffer | string) => {
+      if (stderrBytes < 32_768) {
+        const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
+        stderrChunks.push(buf);
+        stderrBytes += buf.byteLength;
+      }
+    });
+    child.stdout?.resume();
+
+    let timedOut = false;
+    let aborted = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killProcessTree(child, process.platform, { graceMs: 200 });
+    }, timeoutMs);
+
+    const onAbort = () => {
+      aborted = true;
+      killProcessTree(child, process.platform, { graceMs: 200 });
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    const exitPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+      (resolveExit, rejectExit) => {
+        child.once('error', rejectExit);
+        child.once('close', (code, exitSignal) => resolveExit({ code, signal: exitSignal }));
+      },
+    );
+
+    let pipeError: Error | null = null;
+    try {
+      await pipeline(
+        createReadStream(archivePath),
+        createZstdDecompress(),
+        child.stdin,
+        ...(signal ? [{ signal }] : []),
+      );
+    } catch (err) {
+      pipeError = err instanceof Error ? err : new Error(String(err));
+      if (child.exitCode === null && !child.killed) {
+        killProcessTree(child, process.platform, { graceMs: 200 });
+      }
+    }
+
+    let exitResult: { code: number | null; signal: NodeJS.Signals | null };
+    try {
+      exitResult = await exitPromise;
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    }
+
+    if (aborted || signal?.aborted) {
+      throw createAbortError(signal?.reason);
+    }
+    if (timedOut) {
+      throw new Error(`wsl.exe --import timed out after ${timeoutMs}ms`);
+    }
+    if (exitResult.code !== 0) {
+      const stderr = decodeWslOutput(Buffer.concat(stderrChunks)).trim();
+      const detail =
+        stderr ||
+        pipeError?.message ||
+        `exit code ${exitResult.code ?? exitResult.signal ?? 'unknown'}`;
+      throw new Error(`wsl.exe --import failed: ${detail}`);
+    }
+    if (pipeError) {
+      throw pipeError;
+    }
+  }
+
   async loadImageArchive(archivePath: string, signal?: AbortSignal): Promise<void> {
     if (this.localMode) return;
     if (signal?.aborted) {
@@ -1354,11 +1460,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     let staged = this.allocateStagedSlot(existingDistrosLower);
 
     try {
-      await this.execWslFn(
-        ['--import', staged.distroName, staged.installDir, archivePath, '--version', '2'],
-        300_000,
-        signal,
-      );
+      await this.importStagedArchive(staged.distroName, staged.installDir, archivePath, signal);
     } catch (err) {
       const msg = (err as Error)?.message ?? String(err);
       await this.cleanupFailedStagedImport(staged.distroName, staged.installDir);
@@ -1371,11 +1473,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       existingDistrosLower.add(staged.distroName.toLowerCase());
       staged = this.allocateStagedSlot(existingDistrosLower);
       try {
-        await this.execWslFn(
-          ['--import', staged.distroName, staged.installDir, archivePath, '--version', '2'],
-          300_000,
-          signal,
-        );
+        await this.importStagedArchive(staged.distroName, staged.installDir, archivePath, signal);
       } catch (retryErr) {
         await this.cleanupFailedStagedImport(staged.distroName, staged.installDir);
         throw retryErr;

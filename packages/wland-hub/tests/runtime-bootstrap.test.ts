@@ -6,7 +6,7 @@ import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
-import { gunzipSync, gzipSync } from 'node:zlib';
+import { gunzipSync, gzipSync, zstdCompressSync, zstdDecompressSync } from 'node:zlib';
 import { DockerVmDriver } from '../src/docker-vm-driver.js';
 import { downloadParallelRanges } from '../src/download-manager.js';
 import {
@@ -1351,87 +1351,168 @@ test('RuntimeBootstrapManager rejects corrupted resumed download with CHECKSUM_M
   }
 });
 
-test('scripts/export-runtime-image.sh produces gzip-compressed OCI archive and manifest by default', () => {
+test('scripts/export-runtime-image.sh produces zstd-compressed OCI & WSL2 rootfs archives by default and supports HI0_OCI_COMPRESSION=gzip override', () => {
   if (process.platform === 'win32') return;
   const dir = mkdtempSync(join(tmpdir(), 'hi0-export-oci-test-'));
   try {
     const fakeBin = join(dir, 'bin');
-    const outDir = join(dir, 'out');
+    const outDirZstd = join(dir, 'out-zstd');
+    const outDirGzip = join(dir, 'out-gzip');
     mkdirSync(fakeBin, { recursive: true });
-    mkdirSync(outDir, { recursive: true });
+    mkdirSync(outDirZstd, { recursive: true });
+    mkdirSync(outDirGzip, { recursive: true });
 
     const stubDocker = join(fakeBin, 'docker');
     writeFileSync(
       stubDocker,
       `#!/usr/bin/env bash
 set -euo pipefail
-if [[ "\${1:-}" == "save" ]]; then
-  shift
-  out=""
-  if [[ "\${1:-}" == "-o" ]]; then
-    out="$2"
-    shift 2
-  fi
-  if [[ -n "$out" ]]; then
-    printf 'fake-oci-tar-stream-payload-1234567890' > "$out"
-  else
-    printf 'fake-oci-tar-stream-payload-1234567890'
-  fi
-  exit 0
-fi
+case "\${1:-}" in
+  save)
+    shift
+    out=""
+    if [[ "\${1:-}" == "-o" ]]; then
+      out="$2"
+      shift 2
+    fi
+    if [[ -n "$out" ]]; then
+      printf 'fake-oci-tar-stream-payload-1234567890' > "$out"
+    else
+      printf 'fake-oci-tar-stream-payload-1234567890'
+    fi
+    exit 0
+    ;;
+  create)
+    printf 'fake-container-id-123\n'
+    exit 0
+    ;;
+  export)
+    shift
+    if [[ "\${1:-}" == "-o" ]]; then
+      printf 'fake-wsl-rootfs-tar-payload-1234567890' > "$2"
+    else
+      printf 'fake-wsl-rootfs-tar-payload-1234567890'
+    fi
+    exit 0
+    ;;
+  rm)
+    exit 0
+    ;;
+esac
 exit 1
 `,
       'utf8',
     );
     chmodSync(stubDocker, 0o755);
 
+    const stubZstd = join(fakeBin, 'zstd');
+    writeFileSync(
+      stubZstd,
+      `#!${process.execPath}
+const fs = require('node:fs');
+const zlib = require('node:zlib');
+const args = process.argv.slice(2).filter((a) => !a.startsWith('-'));
+const input = args.length > 0 ? fs.createReadStream(args[0]) : process.stdin;
+input.pipe(zlib.createZstdCompress()).pipe(process.stdout);
+`,
+      'utf8',
+    );
+    chmodSync(stubZstd, 0o755);
+
     const scriptPath = resolve(import.meta.dirname, '../../../scripts/export-runtime-image.sh');
+
+    // 1. Default compression (zstd) for both OCI and WSL2 rootfs
     execFileSync('bash', [scriptPath], {
       env: {
         ...process.env,
         PATH: `${fakeBin}:${process.env.PATH ?? '/usr/bin:/bin'}`,
         HI0_EXPORT_ENGINE: 'docker',
-        HI0_EXPORT_FORMAT: 'oci',
-        HI0_RUNTIME_ARCH: 'arm64',
+        HI0_EXPORT_FORMAT: 'both',
+        HI0_RUNTIME_ARCH: 'amd64',
         HI0_VM_IMAGE: 'hi0-runtime:v1',
-        HI0_RELEASE_OUT_DIR: outDir,
+        HI0_RELEASE_OUT_DIR: outDirZstd,
       },
       stdio: 'pipe',
     });
 
-    const gzPath = join(outDir, 'hi0-runtime-v1-arm64.tar.gz');
-    const shaPath = `${gzPath}.sha256`;
-    const manifestPath = join(outDir, 'manifest.json');
-    assert.equal(existsSync(gzPath), true, 'expected .tar.gz archive');
-    assert.equal(existsSync(shaPath), true, 'expected .sha256 sidecar');
-    assert.equal(existsSync(manifestPath), true, 'expected manifest.json');
+    const zstOciPath = join(outDirZstd, 'hi0-runtime-v1-amd64.tar.zst');
+    const zstWslPath = join(outDirZstd, 'hi0-runtime-v1-amd64-rootfs.tar.zst');
+    const zstManifestPath = join(outDirZstd, 'manifest.json');
+    assert.equal(existsSync(zstOciPath), true, 'expected .tar.zst OCI archive');
+    assert.equal(existsSync(`${zstOciPath}.sha256`), true, 'expected OCI .sha256 sidecar');
+    assert.equal(existsSync(zstWslPath), true, 'expected .tar.zst WSL2 rootfs archive');
+    assert.equal(existsSync(`${zstWslPath}.sha256`), true, 'expected WSL2 .sha256 sidecar');
+    assert.equal(existsSync(zstManifestPath), true, 'expected manifest.json');
 
-    const gzBytes = readFileSync(gzPath);
-    assert.equal(gunzipSync(gzBytes).toString('utf8'), 'fake-oci-tar-stream-payload-1234567890');
+    const zstOciBytes = readFileSync(zstOciPath);
+    const zstWslBytes = readFileSync(zstWslPath);
+    assert.equal(zstdDecompressSync(zstOciBytes).toString('utf8'), 'fake-oci-tar-stream-payload-1234567890');
+    assert.equal(zstdDecompressSync(zstWslBytes).toString('utf8'), 'fake-wsl-rootfs-tar-payload-1234567890');
 
-    const expectedSha = createHash('sha256').update(gzBytes).digest('hex');
-    const shaFile = readFileSync(shaPath, 'utf8').trim();
-    assert.equal(shaFile, `${expectedSha}  hi0-runtime-v1-arm64.tar.gz`);
+    const expectedOciSha = createHash('sha256').update(zstOciBytes).digest('hex');
+    const expectedWslSha = createHash('sha256').update(zstWslBytes).digest('hex');
+    assert.equal(readFileSync(`${zstOciPath}.sha256`, 'utf8').trim(), `${expectedOciSha}  hi0-runtime-v1-amd64.tar.zst`);
+    assert.equal(
+      readFileSync(`${zstWslPath}.sha256`, 'utf8').trim(),
+      `${expectedWslSha}  hi0-runtime-v1-amd64-rootfs.tar.zst`,
+    );
 
-    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
+    const zstManifest = JSON.parse(readFileSync(zstManifestPath, 'utf8')) as {
       compression?: string;
       url?: string;
       sha256?: string;
       sizeBytes?: number;
       platforms?: Record<string, { compression?: string; url?: string; sha256?: string; sizeBytes?: number }>;
     };
-    assert.equal(manifest.compression, 'gzip');
-    assert.equal(manifest.sha256, expectedSha);
-    assert.equal(manifest.sizeBytes, gzBytes.byteLength);
-    assert.match(manifest.url ?? '', /hi0-runtime-v1-arm64\.tar\.gz$/);
-    assert.equal(manifest.platforms?.['linux/arm64:oci']?.compression, 'gzip');
-    assert.equal(manifest.platforms?.['linux/arm64:oci']?.sha256, expectedSha);
+    assert.equal(zstManifest.platforms?.['linux/amd64:oci']?.compression, 'zstd');
+    assert.equal(zstManifest.platforms?.['linux/amd64:oci']?.sha256, expectedOciSha);
+    assert.match(zstManifest.platforms?.['linux/amd64:oci']?.url ?? '', /hi0-runtime-v1-amd64\.tar\.zst$/);
+    assert.equal(zstManifest.platforms?.['linux/amd64:wsl-rootfs']?.compression, 'zstd');
+    assert.equal(zstManifest.platforms?.['linux/amd64:wsl-rootfs']?.sha256, expectedWslSha);
+    assert.match(
+      zstManifest.platforms?.['linux/amd64:wsl-rootfs']?.url ?? '',
+      /hi0-runtime-v1-amd64-rootfs\.tar\.zst$/,
+    );
+
+    // 2. Explicit HI0_OCI_COMPRESSION=gzip override still produces valid .tar.gz archives and manifest
+    execFileSync('bash', [scriptPath], {
+      env: {
+        ...process.env,
+        PATH: `${fakeBin}:${process.env.PATH ?? '/usr/bin:/bin'}`,
+        HI0_EXPORT_ENGINE: 'docker',
+        HI0_EXPORT_FORMAT: 'oci',
+        HI0_OCI_COMPRESSION: 'gzip',
+        HI0_RUNTIME_ARCH: 'arm64',
+        HI0_VM_IMAGE: 'hi0-runtime:v1',
+        HI0_RELEASE_OUT_DIR: outDirGzip,
+      },
+      stdio: 'pipe',
+    });
+
+    const gzPath = join(outDirGzip, 'hi0-runtime-v1-arm64.tar.gz');
+    const gzBytes = readFileSync(gzPath);
+    assert.equal(gunzipSync(gzBytes).toString('utf8'), 'fake-oci-tar-stream-payload-1234567890');
+    const expectedGzSha = createHash('sha256').update(gzBytes).digest('hex');
+    assert.equal(readFileSync(`${gzPath}.sha256`, 'utf8').trim(), `${expectedGzSha}  hi0-runtime-v1-arm64.tar.gz`);
+    const gzManifest = JSON.parse(readFileSync(join(outDirGzip, 'manifest.json'), 'utf8')) as {
+      compression?: string;
+      url?: string;
+      sha256?: string;
+      sizeBytes?: number;
+      platforms?: Record<string, { compression?: string; url?: string; sha256?: string; sizeBytes?: number }>;
+    };
+    assert.equal(gzManifest.compression, 'gzip');
+    assert.equal(gzManifest.sha256, expectedGzSha);
+    assert.equal(gzManifest.sizeBytes, gzBytes.byteLength);
+    assert.match(gzManifest.url ?? '', /hi0-runtime-v1-arm64\.tar\.gz$/);
+    assert.equal(gzManifest.platforms?.['linux/arm64:oci']?.compression, 'gzip');
+    assert.equal(gzManifest.platforms?.['linux/arm64:oci']?.sha256, expectedGzSha);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test('.github/workflows/build-windows.yml aligns runtime-amd64 jobs with gzip OCI archive filenames', () => {
+test('.github/workflows/build-windows.yml aligns runtime-amd64 jobs with zstd archive filenames', () => {
   const workflowPath = resolve(import.meta.dirname, '../../../.github/workflows/build-windows.yml');
   const workflow = readFileSync(workflowPath, 'utf8').replace(/\r\n/g, '\n');
 
@@ -1446,31 +1527,43 @@ test('.github/workflows/build-windows.yml aligns runtime-amd64 jobs with gzip OC
   const buildJob = extractJobSection('build-runtime-amd64');
   const publishJob = extractJobSection('publish-runtime-amd64');
 
-  // Pin gzip OCI compression explicitly in the export step
-  assert.match(buildJob, /^\s+HI0_OCI_COMPRESSION:\s*gzip$/m);
+  // Pin zstd compression explicitly in the export step
+  assert.match(buildJob, /^\s+HI0_OCI_COMPRESSION:\s*zstd$/m);
 
-  // build-runtime-amd64 verifies and uploads .tar.gz and .tar.gz.sha256
-  assert.match(buildJob, /sha256sum -c hi0-runtime-v1-amd64\.tar\.gz\.sha256\b/);
-  assert.match(buildJob, /"linux\/amd64:oci",\s*"hi0-runtime-v1-amd64\.tar\.gz"/);
-  assert.match(buildJob, /dist\/release\/runtime\/v1\/hi0-runtime-v1-amd64\.tar\.gz\n/);
-  assert.match(buildJob, /dist\/release\/runtime\/v1\/hi0-runtime-v1-amd64\.tar\.gz\.sha256\n/);
+  // build-runtime-amd64 verifies and uploads .tar.zst and .tar.zst.sha256
+  assert.match(
+    buildJob,
+    /sha256sum -c hi0-runtime-v1-amd64\.tar\.zst\.sha256 hi0-runtime-v1-amd64-rootfs\.tar\.zst\.sha256\b/,
+  );
+  assert.match(buildJob, /"linux\/amd64:oci",\s*"hi0-runtime-v1-amd64\.tar\.zst",\s*"zstd"/);
+  assert.match(
+    buildJob,
+    /"linux\/amd64:wsl-rootfs",\s*"hi0-runtime-v1-amd64-rootfs\.tar\.zst",\s*"zstd"/,
+  );
+  assert.match(buildJob, /dist\/release\/runtime\/v1\/hi0-runtime-v1-amd64\.tar\.zst\n/);
+  assert.match(buildJob, /dist\/release\/runtime\/v1\/hi0-runtime-v1-amd64\.tar\.zst\.sha256\n/);
+  assert.match(buildJob, /dist\/release\/runtime\/v1\/hi0-runtime-v1-amd64-rootfs\.tar\.zst\n/);
+  assert.match(buildJob, /dist\/release\/runtime\/v1\/hi0-runtime-v1-amd64-rootfs\.tar\.zst\.sha256\n/);
 
-  // publish-runtime-amd64 verifies, attests, and publishes .tar.gz and .tar.gz.sha256
-  assert.match(publishJob, /"linux\/amd64:oci":\s*"hi0-runtime-v1-amd64\.tar\.gz"/);
-  assert.match(publishJob, /release-assets\/hi0-runtime-v1-amd64\.tar\.gz\n/);
-  assert.match(publishJob, /release-assets\/hi0-runtime-v1-amd64\.tar\.gz \\/);
-  assert.match(publishJob, /release-assets\/hi0-runtime-v1-amd64\.tar\.gz\.sha256 \\/);
+  // publish-runtime-amd64 verifies, attests, and publishes .tar.zst and .tar.zst.sha256
+  assert.match(publishJob, /"linux\/amd64:oci":\s*"hi0-runtime-v1-amd64\.tar\.zst"/);
+  assert.match(publishJob, /"linux\/amd64:wsl-rootfs":\s*"hi0-runtime-v1-amd64-rootfs\.tar\.zst"/);
+  assert.match(publishJob, /release-assets\/hi0-runtime-v1-amd64\.tar\.zst\n/);
+  assert.match(publishJob, /release-assets\/hi0-runtime-v1-amd64\.tar\.zst \\/);
+  assert.match(publishJob, /release-assets\/hi0-runtime-v1-amd64\.tar\.zst\.sha256 \\/);
+  assert.match(publishJob, /release-assets\/hi0-runtime-v1-amd64-rootfs\.tar\.zst \\/);
+  assert.match(publishJob, /release-assets\/hi0-runtime-v1-amd64-rootfs\.tar\.zst\.sha256 \\/);
 
   // Neither job may reference uncompressed hi0-runtime-v1-amd64.tar or .tar.sha256
   assert.doesNotMatch(
     buildJob,
-    /hi0-runtime-v1-amd64\.tar(?!\.gz)/,
-    'build-runtime-amd64 must not reference uncompressed hi0-runtime-v1-amd64.tar',
+    /hi0-runtime-v1-amd64\.tar(?!\.zst)/,
+    'build-runtime-amd64 must not reference non-zstd hi0-runtime-v1-amd64.tar',
   );
   assert.doesNotMatch(
     publishJob,
-    /hi0-runtime-v1-amd64\.tar(?!\.gz)/,
-    'publish-runtime-amd64 must not reference uncompressed hi0-runtime-v1-amd64.tar',
+    /hi0-runtime-v1-amd64\.tar(?!\.zst)/,
+    'publish-runtime-amd64 must not reference non-zstd hi0-runtime-v1-amd64.tar',
   );
 });
 
@@ -2501,6 +2594,390 @@ test('RuntimeBootstrapManager rejects untrusted manifest URLs and blocks 302 red
     assert.ok(cdnRequested.includes('https://objects.githubusercontent.com/hi0/runtime.tar'));
   } finally {
     await new Promise<void>((resolveClose) => probeServer.close(() => resolveClose()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('AppleContainerVmDriver sets supportsZstdArchive=true and streams zstd-decompressed .tar.zst via stdin without intermediate .tar', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-apple-zst-'));
+  try {
+    const rawTar = Buffer.from('fake-apple-oci-zstd-tar-payload-'.repeat(1024), 'utf8');
+    const zstPayload = zstdCompressSync(rawTar);
+    const sha256 = createHash('sha256').update(zstPayload).digest('hex');
+    const manifestUrl = 'https://dl.hi0.app/runtime/v1/manifest.json';
+    const archiveUrl = 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-arm64.tar.zst';
+
+    const tarPath = join(dir, 'hi0-runtime_v1-arm64.tar');
+    const capturedPath = join(dir, 'captured-zstd-stdin.tar');
+    let spawnedArgs: string[] = [];
+    let tarExistedDuringImport = true;
+
+    const appleDriver = new AppleContainerVmDriver({
+      baseDataDir: join(dir, 'data'),
+      guestArch: 'arm64',
+      execContainer: async (args) => {
+        if (args[0] === 'system' && args[1] === 'status') return 'running\n';
+        if (args[0] === 'image' && args[1] === 'inspect') {
+          throw new Error('not found');
+        }
+        return '';
+      },
+      spawnContainer: (args) => {
+        spawnedArgs = args;
+        tarExistedDuringImport = existsSync(tarPath);
+        return spawn(
+          process.execPath,
+          [
+            '-e',
+            'const fs=require("node:fs"); const out=fs.createWriteStream(process.argv[1]); process.stdin.pipe(out); out.on("finish",()=>process.exit(0));',
+            capturedPath,
+          ],
+          { stdio: ['pipe', 'pipe', 'pipe'] },
+        );
+      },
+    });
+    assert.equal(appleDriver.supportsZstdArchive, true);
+    appleDriver.checkContainerCli = async () => true;
+    appleDriver.ensureRunning = async () => ({
+      runtime: 'apple-container',
+      vmName: appleDriver.vmName,
+      image: appleDriver.image,
+      vmRunning: true,
+      waylandReady: true,
+      workspaceDir: appleDriver.workspaceDir,
+      apps: [],
+    });
+
+    const mgr = new RuntimeBootstrapManager({
+      driver: appleDriver,
+      cacheDir: dir,
+      manifestUrl,
+      fetchFn: async (input) => {
+        const url = String(input);
+        if (url === manifestUrl) {
+          return new Response(
+            JSON.stringify({
+              image: 'hi0-runtime:v1',
+              arch: 'arm64',
+              format: 'oci',
+              version: '1.3.0',
+              url: archiveUrl,
+              sizeBytes: zstPayload.byteLength,
+              sha256,
+              compression: 'zstd',
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(zstPayload, {
+          status: 200,
+          headers: { 'Content-Length': String(zstPayload.byteLength) },
+        });
+      },
+    });
+
+    const snap = await mgr.start();
+    assert.equal(snap.phase, 'ready');
+    assert.deepEqual(spawnedArgs, ['image', 'load']);
+    assert.equal(tarExistedDuringImport, false, 'uncompressed .tar must never be created for AppleContainerVmDriver');
+    assert.equal(existsSync(tarPath), false);
+    assert.equal(Buffer.compare(readFileSync(capturedPath), rawTar), 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RuntimeBootstrapManager rejects corrupted .tar.zst with CHECKSUM_MISMATCH before decompression or loadImageArchive', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-zst-badsha-'));
+  try {
+    const rawTar = Buffer.from('corrupt-zstd-payload-'.repeat(512), 'utf8');
+    const zstPayload = zstdCompressSync(rawTar);
+    const wrongSha = '0'.repeat(64);
+    const manifestUrl = 'https://dl.hi0.app/runtime/v1/manifest.json';
+    const archiveUrl = 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-arm64.tar.zst';
+
+    let loadCalled = false;
+    const driver: RuntimeBootstrapDriver = {
+      image: 'hi0-runtime:v1',
+      runtime: 'apple-container',
+      guestArch: 'arm64',
+      imageFormat: 'oci',
+      supportsZstdArchive: true,
+      async checkContainerCli() {
+        return true;
+      },
+      async ensureSystemStarted() {},
+      async hasImage() {
+        return false;
+      },
+      async loadImageArchive() {
+        loadCalled = true;
+      },
+      async ensureRunning() {
+        return { vmRunning: true, waylandReady: true };
+      },
+    };
+
+    const mgr = new RuntimeBootstrapManager({
+      driver,
+      cacheDir: dir,
+      manifestUrl,
+      fetchFn: async (input) => {
+        if (String(input) === manifestUrl) {
+          return new Response(
+            JSON.stringify({
+              image: 'hi0-runtime:v1',
+              arch: 'arm64',
+              format: 'oci',
+              version: '1.3.0',
+              url: archiveUrl,
+              sizeBytes: zstPayload.byteLength,
+              sha256: wrongSha,
+              compression: 'zstd',
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(zstPayload, {
+          status: 200,
+          headers: { 'Content-Length': String(zstPayload.byteLength) },
+        });
+      },
+    });
+
+    const snap = await mgr.start();
+    assert.equal(snap.phase, 'error');
+    assert.equal(snap.errorCode, 'CHECKSUM_MISMATCH');
+    assert.equal(loadCalled, false);
+    assert.equal(existsSync(join(dir, 'hi0-runtime_v1-arm64.tar.zst.part')), false);
+    assert.equal(existsSync(join(dir, 'hi0-runtime_v1-arm64.tar')), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('DockerVmDriver imports .tar.zst via fallback zstd decompression and cleans up temporary .tar on success and error', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-docker-zst-'));
+  try {
+    const rawTar = Buffer.from('fake-docker-zstd-oci-tar-'.repeat(1024), 'utf8');
+    const zstPayload = zstdCompressSync(rawTar);
+    const sha256 = createHash('sha256').update(zstPayload).digest('hex');
+    const manifestUrl = 'https://dl.hi0.app/runtime/v1/manifest.json';
+    const archiveUrl = 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-amd64.tar.zst';
+
+    const cacheOk = join(dir, 'cache-ok');
+    const tarPathOk = join(cacheOk, 'hi0-runtime_v1-amd64.tar');
+    let loadedBytes: Buffer | null = null;
+    const dockerOk = new DockerVmDriver({
+      baseDataDir: join(dir, 'data-ok'),
+      guestArch: 'amd64',
+      execCli: async (args) => {
+        if (args[0] === 'info') return '27.0.0\n';
+        if (args[0] === 'image' && args[1] === 'inspect') throw new Error('No such image');
+        if (args[0] === 'load') {
+          loadedBytes = readFileSync(args[2]!);
+          return 'Loaded image: hi0-runtime:v1\n';
+        }
+        return '';
+      },
+    });
+    dockerOk.checkContainerCli = async () => true;
+    dockerOk.ensureRunning = async () => ({
+      runtime: 'docker',
+      vmName: dockerOk.vmName,
+      image: dockerOk.image,
+      vmRunning: true,
+      waylandReady: true,
+      workspaceDir: dockerOk.workspaceDir,
+      apps: [],
+    });
+
+    const fetchZstd: typeof fetch = async (input) => {
+      if (String(input) === manifestUrl) {
+        return new Response(
+          JSON.stringify({
+            image: 'hi0-runtime:v1',
+            arch: 'amd64',
+            format: 'oci',
+            version: '1.3.0',
+            url: archiveUrl,
+            sizeBytes: zstPayload.byteLength,
+            sha256,
+            compression: 'zstd',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(zstPayload, {
+        status: 200,
+        headers: { 'Content-Length': String(zstPayload.byteLength) },
+      });
+    };
+
+    const mgrOk = new RuntimeBootstrapManager({
+      driver: dockerOk,
+      cacheDir: cacheOk,
+      manifestUrl,
+      fetchFn: fetchZstd,
+    });
+    const snapOk = await mgrOk.start();
+    assert.equal(snapOk.phase, 'ready');
+    assert.ok(loadedBytes);
+    assert.equal(Buffer.compare(loadedBytes, rawTar), 0);
+    assert.equal(existsSync(tarPathOk), false, 'temporary decompressed .tar must be deleted after import');
+
+    // Error path: temporary .tar is still cleaned up in finally
+    const cacheErr = join(dir, 'cache-err');
+    const tarPathErr = join(cacheErr, 'hi0-runtime_v1-amd64.tar');
+    const dockerErr = new DockerVmDriver({
+      baseDataDir: join(dir, 'data-err'),
+      guestArch: 'amd64',
+      execCli: async (args) => {
+        if (args[0] === 'info') return '27.0.0\n';
+        if (args[0] === 'image' && args[1] === 'inspect') throw new Error('No such image');
+        if (args[0] === 'load') throw new Error('simulated docker load failure');
+        return '';
+      },
+    });
+    dockerErr.checkContainerCli = async () => true;
+    const mgrErr = new RuntimeBootstrapManager({
+      driver: dockerErr,
+      cacheDir: cacheErr,
+      manifestUrl,
+      fetchFn: fetchZstd,
+    });
+    const snapErr = await mgrErr.start();
+    assert.equal(snapErr.phase, 'error');
+    assert.equal(snapErr.errorCode, 'IMPORT_FAILED');
+    assert.equal(existsSync(tarPathErr), false, 'temporary decompressed .tar must be deleted on import failure');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('discoverBundledRuntimeImage and background staging preserve zstd compression end-to-end', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-bundled-zst-'));
+  try {
+    const bundledDir = join(dir, 'bundled');
+    mkdirSync(bundledDir, { recursive: true });
+    const rawTar = Buffer.from('hi0-bundled-zstd-tar-'.repeat(512), 'utf8');
+    const zstPayload = zstdCompressSync(rawTar);
+    const zstSha = createHash('sha256').update(zstPayload).digest('hex');
+    const zstPath = join(bundledDir, 'hi0-runtime-v1-arm64.tar.zst');
+    writeFileSync(zstPath, zstPayload);
+    writeFileSync(`${zstPath}.sha256`, `${zstSha}  hi0-runtime-v1-arm64.tar.zst\n`);
+
+    const discovered = discoverBundledRuntimeImage({
+      image: 'hi0-runtime:v1',
+      arch: 'arm64',
+      format: 'oci',
+      bundledImageDir: bundledDir,
+      searchDefaultDirs: false,
+    });
+    assert.ok(discovered);
+    assert.equal(discovered.archivePath, zstPath);
+    assert.equal(discovered.manifest.compression, 'zstd');
+    assert.equal(discovered.manifest.sha256, zstSha);
+
+    // Background staging preserves compression: 'zstd' in readStagedUpdateState() and decompresses on next boot
+    const cacheDir = join(dir, 'cache');
+    mkdirSync(cacheDir, { recursive: true });
+    writeFileSync(
+      join(cacheDir, RUNTIME_IMAGE_STATE_FILENAME),
+      JSON.stringify({
+        image: 'hi0-runtime:v1',
+        arch: 'arm64',
+        format: 'oci',
+        version: '1.1.0',
+        sha256: '1'.repeat(64),
+        importedAt: new Date().toISOString(),
+      }),
+    );
+
+    const manifestUrl = 'https://dl.hi0.app/runtime/v1/manifest.json';
+    const archiveUrl = 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-arm64.tar.zst';
+    let importedBytes: Buffer | null = null;
+    const driver: RuntimeBootstrapDriver = {
+      image: 'hi0-runtime:v1',
+      runtime: 'docker',
+      guestArch: 'arm64',
+      imageFormat: 'oci',
+      supportsGzipArchive: true,
+      supportsZstdArchive: false,
+      async checkContainerCli() {
+        return true;
+      },
+      async ensureSystemStarted() {},
+      async hasImage() {
+        return true;
+      },
+      async loadImageArchive(tarPath) {
+        importedBytes = readFileSync(tarPath);
+      },
+      async ensureRunning() {
+        return { vmRunning: true, waylandReady: true };
+      },
+      async reset() {
+        return { vmRunning: true, waylandReady: true };
+      },
+    };
+
+    const fetchFn: typeof fetch = async (input) => {
+      if (String(input) === manifestUrl) {
+        return new Response(
+          JSON.stringify({
+            image: 'hi0-runtime:v1',
+            arch: 'arm64',
+            format: 'oci',
+            version: '1.4.0',
+            url: archiveUrl,
+            sizeBytes: zstPayload.byteLength,
+            sha256: zstSha,
+            compression: 'zstd',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(zstPayload, {
+        status: 200,
+        headers: { 'Content-Length': String(zstPayload.byteLength) },
+      });
+    };
+
+    const mgr1 = new RuntimeBootstrapManager({
+      driver,
+      cacheDir,
+      manifestUrl,
+      checkRemoteFreshness: true,
+      fetchFn,
+    });
+    const snap1 = await mgr1.start();
+    assert.equal(snap1.phase, 'ready');
+    await mgr1.waitForBackgroundUpdate();
+
+    const staged = mgr1.readStagedUpdateState();
+    assert.ok(staged);
+    assert.equal(staged.compression, 'zstd');
+    assert.match(staged.archiveFilename, /\.staged\.tar\.zst$/);
+    assert.equal(staged.sha256, zstSha);
+
+    // Boot 2 applies the staged .tar.zst update offline
+    const mgr2 = new RuntimeBootstrapManager({
+      driver,
+      cacheDir,
+      manifestUrl,
+      checkRemoteFreshness: false,
+      fetchFn: async () => {
+        throw new Error('network must not be called when applying staged update');
+      },
+    });
+    const snap2 = await mgr2.start();
+    assert.equal(snap2.phase, 'ready');
+    assert.ok(importedBytes);
+    assert.equal(Buffer.compare(importedBytes, rawTar), 0);
+    assert.equal(existsSync(join(cacheDir, 'hi0-runtime_v1-arm64.staged.tar')), false);
+    assert.equal(existsSync(join(cacheDir, STAGED_RUNTIME_UPDATE_FILENAME)), false);
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

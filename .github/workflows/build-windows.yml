@@ -268,9 +268,12 @@ jobs:
           HI0_RUNTIME_ARCH: amd64
           HI0_EXPORT_ENGINE: docker
           HI0_EXPORT_FORMAT: both
-          HI0_OCI_COMPRESSION: gzip
+          HI0_OCI_COMPRESSION: zstd
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          if ! command -v zstd >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y zstd
+          fi
           mkdir -p dist/release/runtime/v1
           SEEDED_ARM64=0
           # Seed existing multi-arch manifest so linux/arm64:oci entries are preserved when updating amd64
@@ -316,7 +319,7 @@ jobs:
         run: |
           (
             cd dist/release/runtime/v1
-            sha256sum -c hi0-runtime-v1-amd64.tar.gz.sha256 hi0-runtime-v1-amd64-rootfs.tar.gz.sha256
+            sha256sum -c hi0-runtime-v1-amd64.tar.zst.sha256 hi0-runtime-v1-amd64-rootfs.tar.zst.sha256
           )
           python3 - <<'PY'
           import json
@@ -327,8 +330,8 @@ jobs:
           platforms = manifest.get("platforms") or {}
 
           expected = [
-              ("linux/amd64:oci", "hi0-runtime-v1-amd64.tar.gz", "gzip"),
-              ("linux/amd64:wsl-rootfs", "hi0-runtime-v1-amd64-rootfs.tar.gz", "gzip"),
+              ("linux/amd64:oci", "hi0-runtime-v1-amd64.tar.zst", "zstd"),
+              ("linux/amd64:wsl-rootfs", "hi0-runtime-v1-amd64-rootfs.tar.zst", "zstd"),
           ]
 
           for platform_key, filename, expected_compression in expected:
@@ -364,10 +367,10 @@ jobs:
         with:
           name: hi0-runtime-linux-amd64-release-assets
           path: |
-            dist/release/runtime/v1/hi0-runtime-v1-amd64-rootfs.tar.gz
-            dist/release/runtime/v1/hi0-runtime-v1-amd64-rootfs.tar.gz.sha256
-            dist/release/runtime/v1/hi0-runtime-v1-amd64.tar.gz
-            dist/release/runtime/v1/hi0-runtime-v1-amd64.tar.gz.sha256
+            dist/release/runtime/v1/hi0-runtime-v1-amd64-rootfs.tar.zst
+            dist/release/runtime/v1/hi0-runtime-v1-amd64-rootfs.tar.zst.sha256
+            dist/release/runtime/v1/hi0-runtime-v1-amd64.tar.zst
+            dist/release/runtime/v1/hi0-runtime-v1-amd64.tar.zst.sha256
             dist/release/runtime/v1/manifest.json
           retention-days: 1
           if-no-files-found: error
@@ -408,8 +411,8 @@ jobs:
 
           platforms = manifest.get("platforms") or {}
           expected_assets = {
-              "linux/amd64:oci": "hi0-runtime-v1-amd64.tar.gz",
-              "linux/amd64:wsl-rootfs": "hi0-runtime-v1-amd64-rootfs.tar.gz",
+              "linux/amd64:oci": "hi0-runtime-v1-amd64.tar.zst",
+              "linux/amd64:wsl-rootfs": "hi0-runtime-v1-amd64-rootfs.tar.zst",
           }
 
           for platform_key, filename in expected_assets.items():
@@ -442,8 +445,8 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
-            release-assets/hi0-runtime-v1-amd64.tar.gz
-            release-assets/hi0-runtime-v1-amd64-rootfs.tar.gz
+            release-assets/hi0-runtime-v1-amd64.tar.zst
+            release-assets/hi0-runtime-v1-amd64-rootfs.tar.zst
 
       - name: Publish amd64 runtime mirror to GitHub Release
         env:
@@ -451,9 +454,9 @@ jobs:
         run: |
           gh release upload runtime-v1-amd64 \
             --repo "${GITHUB_REPOSITORY}" \
-            release-assets/hi0-runtime-v1-amd64-rootfs.tar.gz \
-            release-assets/hi0-runtime-v1-amd64-rootfs.tar.gz.sha256 \
-            release-assets/hi0-runtime-v1-amd64.tar.gz \
-            release-assets/hi0-runtime-v1-amd64.tar.gz.sha256 \
+            release-assets/hi0-runtime-v1-amd64-rootfs.tar.zst \
+            release-assets/hi0-runtime-v1-amd64-rootfs.tar.zst.sha256 \
+            release-assets/hi0-runtime-v1-amd64.tar.zst \
+            release-assets/hi0-runtime-v1-amd64.tar.zst.sha256 \
             release-assets/manifest.json \
             --clobber

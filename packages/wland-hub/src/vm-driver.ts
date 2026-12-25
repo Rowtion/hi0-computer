@@ -23,7 +23,7 @@ import {
 import { cpus as osCpus, totalmem as osTotalmem } from 'node:os';
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { pipeline } from 'node:stream/promises';
-import { createGunzip } from 'node:zlib';
+import { createGunzip, createZstdDecompress } from 'node:zlib';
 import {
   buildHostToolEnv,
   execHostCommand,
@@ -3746,17 +3746,26 @@ export interface AppleContainerVmDriverOptions extends VmDriverOptions {
   spawnContainer?: AppleContainerSpawnFn;
 }
 
-function isGzipArchiveFile(filePath: string): boolean {
+export function detectArchiveCompression(filePath: string): 'gzip' | 'zstd' | 'none' {
   if (existsSync(filePath)) {
     let fd: number | null = null;
     try {
       fd = openSync(filePath, 'r');
-      const header = Buffer.alloc(2);
-      const bytesRead = readSync(fd, header, 0, 2, 0);
-      if (bytesRead === 2) {
-        return header[0] === 0x1f && header[1] === 0x8b;
+      const header = Buffer.alloc(4);
+      const bytesRead = readSync(fd, header, 0, 4, 0);
+      if (bytesRead >= 2 && header[0] === 0x1f && header[1] === 0x8b) {
+        return 'gzip';
       }
-      return false;
+      if (
+        bytesRead >= 4 &&
+        header[0] === 0x28 &&
+        header[1] === 0xb5 &&
+        header[2] === 0x2f &&
+        header[3] === 0xfd
+      ) {
+        return 'zstd';
+      }
+      return 'none';
     } catch {
       // Fall back to filename heuristic below
     } finally {
@@ -3769,12 +3778,19 @@ function isGzipArchiveFile(filePath: string): boolean {
       }
     }
   }
-  return /\.(tar\.gz|tgz)(\.part)?$/i.test(filePath);
+  if (/\.(tar\.zst|tzst)(\.part)?$/i.test(filePath)) {
+    return 'zstd';
+  }
+  if (/\.(tar\.gz|tgz)(\.part)?$/i.test(filePath)) {
+    return 'gzip';
+  }
+  return 'none';
 }
 
 export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
   readonly runtime = 'apple-container' as const;
   readonly supportsGzipArchive = true as const;
+  readonly supportsZstdArchive = true as const;
   protected readonly stopCommandArgs = ['stop', '-t', '5'] as const;
   protected readonly removeCommandArgs = ['delete', '--force'] as const;
   private readonly execContainerFn: AppleContainerExecFn;
@@ -4046,13 +4062,14 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
     if (signal?.aborted) {
       throw toAbortError(signal.reason);
     }
-    if (!isGzipArchiveFile(tarPath)) {
+    const compression = detectArchiveCompression(tarPath);
+    if (compression === 'none') {
       await this.execContainerCli(['image', 'load', '-i', tarPath], 300_000, signal);
       return;
     }
 
     // Stream decompressed OCI tar bytes directly into `container image load` stdin
-    // so compressed `.tar.gz` archives never write a second uncompressed `.tar` file to disk.
+    // so compressed `.tar.gz` and `.tar.zst` archives never write a second uncompressed `.tar` file to disk.
     const timeoutMs = 300_000;
     const child = this.spawnContainerFn(['image', 'load'], this.env());
     if (!child.stdin) {
@@ -4093,7 +4110,7 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
     try {
       await pipeline(
         createReadStream(tarPath),
-        createGunzip(),
+        compression === 'zstd' ? createZstdDecompress() : createGunzip(),
         child.stdin,
         ...(signal ? [{ signal }] : []),
       );

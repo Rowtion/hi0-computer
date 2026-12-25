@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { type ChildProcess, execFileSync, type spawn } from 'node:child_process';
+import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { zstdCompressSync } from 'node:zlib';
 import {
   isValidSelfUpdateTargetApp,
   MacAppUpdater,
@@ -2154,4 +2155,127 @@ test('WslRuntimeInstaller rejects disallowed redirects and allows official GitHu
   } finally {
     rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
+});
+
+test('WslVmDriver sets supportsZstdArchive=true, streams .tar.zst via wsl.exe --import stdin, and cleans up staged distro on error/abort', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-wsl-zstd-'));
+  try {
+    const rawTar = Buffer.from('fake-wsl2-zstd-rootfs-tar-'.repeat(1024), 'utf8');
+    const zstPayload = zstdCompressSync(rawTar);
+    const zstPath = join(dir, 'hi0-runtime-v1-amd64-rootfs.tar.zst');
+    writeFileSync(zstPath, zstPayload);
+
+    const capturedPath = join(dir, 'captured-wsl-stdin.tar');
+    const spawnedCalls: string[][] = [];
+    const execCalls: string[][] = [];
+
+    const driver = new WslVmDriver({
+      baseDataDir: join(dir, 'data'),
+      execWsl: async (args) => {
+        execCalls.push(args);
+        if (args[0] === '--list' && args[1] === '--quiet') {
+          return { stdout: 'Ubuntu\n', stderr: '' };
+        }
+        return { stdout: '', stderr: '' };
+      },
+      spawnWsl: (_cmd, args) => {
+        spawnedCalls.push(args);
+        return spawn(
+          process.execPath,
+          [
+            '-e',
+            'const fs=require("node:fs"); const out=fs.createWriteStream(process.argv[1]); process.stdin.pipe(out); out.on("finish",()=>process.exit(0));',
+            capturedPath,
+          ],
+          { stdio: ['pipe', 'ignore', 'pipe'] },
+        );
+      },
+    });
+
+    assert.equal(driver.supportsGzipArchive, true);
+    assert.equal(driver.supportsZstdArchive, true);
+
+    await driver.loadImageArchive(zstPath);
+    assert.equal(spawnedCalls.length, 1);
+    assert.equal(spawnedCalls[0]?.[0], '--import');
+    assert.equal(spawnedCalls[0]?.[3], '-');
+    assert.equal(spawnedCalls[0]?.[4], '--version');
+    assert.equal(spawnedCalls[0]?.[5], '2');
+    assert.equal(Buffer.compare(readFileSync(capturedPath), rawTar), 0);
+    assert.equal(
+      execCalls.some((c) => c[0] === '--import'),
+      false,
+      'zstd archives must stream via spawnWsl stdin instead of execWsl file path',
+    );
+
+    // Direct .tar.gz import still uses execWsl with file path directly
+    const gzPath = join(dir, 'legacy-rootfs.tar.gz');
+    writeFileSync(gzPath, Buffer.from([0x1f, 0x8b, 0x08, 0x00]));
+    await driver.loadImageArchive(gzPath);
+    assert.equal(
+      execCalls.some((c) => c[0] === '--import' && c[3] === gzPath),
+      true,
+      '.tar.gz archives must keep direct execWsl --import path',
+    );
+
+    // Abort during streaming .tar.zst cleans up staged distro and rejects with AbortError
+    const abortExecCalls: string[][] = [];
+    const abortDriver = new WslVmDriver({
+      baseDataDir: join(dir, 'data-abort'),
+      execWsl: async (args) => {
+        abortExecCalls.push(args);
+        if (args[0] === '--list' && args[1] === '--quiet') {
+          return { stdout: '', stderr: '' };
+        }
+        return { stdout: '', stderr: '' };
+      },
+      spawnWsl: () =>
+        spawn(process.execPath, ['-e', 'setInterval(()=>{}, 1000);'], {
+          stdio: ['pipe', 'ignore', 'pipe'],
+        }),
+    });
+    const ac = new AbortController();
+    const importPromise = abortDriver.loadImageArchive(zstPath, ac.signal);
+    setTimeout(() => ac.abort(new Error('user cancelled')), 40);
+    await assert.rejects(importPromise, /user cancelled|aborted/i);
+    assert.equal(
+      abortExecCalls.some((c) => c[0] === '--unregister'),
+      true,
+      'aborted zstd stream import must unregister staged distro',
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('computeRuntimeDiskPreflightBytes handles zstd streaming and fallback decompression headroom', () => {
+  const archiveSize = 420 * 1024 * 1024;
+  const zstdFallbackFresh = computeRuntimeDiskPreflightBytes({
+    sizeBytes: archiveSize,
+    compression: 'zstd',
+    supportsZstdArchive: false,
+    upgradingExistingImage: false,
+    runtimeEngine: 'docker',
+    existingPartBytes: 0,
+  });
+  const zstdStreamFresh = computeRuntimeDiskPreflightBytes({
+    sizeBytes: archiveSize,
+    compression: 'zstd',
+    supportsZstdArchive: true,
+    upgradingExistingImage: false,
+    runtimeEngine: 'wsl2',
+    existingPartBytes: 0,
+  });
+  const zstdWslUpgrade = computeRuntimeDiskPreflightBytes({
+    sizeBytes: archiveSize,
+    compression: 'zstd',
+    supportsZstdArchive: true,
+    upgradingExistingImage: true,
+    runtimeEngine: 'wsl2',
+    existingPartBytes: 0,
+  });
+
+  assert.equal(zstdFallbackFresh, Math.round(archiveSize * 3.0));
+  assert.ok(zstdStreamFresh < zstdFallbackFresh, 'streaming zstd should need less space than temp-file fallback');
+  assert.ok(zstdWslUpgrade > zstdStreamFresh, 'side-by-side WSL2 zstd upgrade must reserve VHDX headroom');
 });
