@@ -1,12 +1,17 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { deflateSync, inflateSync } from 'node:zlib';
+import { shutdownJpegWorker } from '../src/image-codec.js';
 import { InputArbiter, maskSecretKey } from '../src/index.js';
 import { createMcpRuntime } from '../src/mcp-runtime.js';
 import {
   decodePngToRgba,
   encodeRgbaToPng,
   isSensitiveFieldMeta,
+  maskRgbaRegions,
   REDACTED_VALUE,
   redactAndCropPngAsync,
   redactPngRegions,
@@ -15,6 +20,7 @@ import {
   redactStructuredValue,
   shutdownPngWorker,
 } from '../src/redaction.js';
+import { ShadowCompositor } from '../src/shadow-compositor.js';
 import { maskUserToken } from '../src/users.js';
 
 const PNG_SIG = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
@@ -1283,6 +1289,413 @@ test('decodePngToRgba and redactPngRegions handle truncated chunks, corrupt zlib
     const res = redactPngRegions(buf, overlapping, { pad: 0 });
     assert.equal(res.redactedCount, 0, `redactPngRegions redactedCount should be 0 for ${name}`);
     assert.equal(res.png, buf, `redactPngRegions should return original buffer for ${name}`);
+  }
+});
+
+function makeSolidRgbaBuffer(
+  width: number,
+  height: number,
+  r: number,
+  g: number,
+  b: number,
+  a = 255,
+): Uint8Array<ArrayBuffer> {
+  const data = new Uint8Array(new ArrayBuffer(width * height * 4));
+  for (let i = 0; i < data.length; i += 4) {
+    data[i] = r;
+    data[i + 1] = g;
+    data[i + 2] = b;
+    data[i + 3] = a;
+  }
+  return data;
+}
+
+test('maskRgbaRegions masks raw RGBA buffers in place and ignores empty or out-of-bounds rects', () => {
+  const width = 64;
+  const height = 48;
+  const data = makeSolidRgbaBuffer(width, height, 255, 255, 255, 255);
+  const img = { width, height, data };
+
+  // Empty and out-of-bounds/degenerate rects return 0 without touching pixels
+  assert.equal(maskRgbaRegions(img, []), 0);
+  assert.equal(
+    maskRgbaRegions(img, [
+      { x: 200, y: 200, width: 20, height: 10 },
+      { x: 10, y: 10, width: 0, height: 10 },
+      { x: Number.NaN, y: 10, width: 20, height: 10 },
+    ]),
+    0,
+  );
+  assert.deepEqual([data[0], data[1], data[2], data[3]], [255, 255, 255, 255]);
+
+  const count = maskRgbaRegions(img, [{ x: 12, y: 14, width: 24, height: 12 }], { pad: 0 });
+  assert.equal(count, 1);
+
+  const px = (x: number, y: number) => {
+    const idx = (y * width + x) * 4;
+    return [data[idx], data[idx + 1], data[idx + 2], data[idx + 3]];
+  };
+  assert.deepEqual(px(2, 2), [255, 255, 255, 255]);
+  assert.deepEqual(px(12, 14), [51, 65, 85, 255]); // border #334155
+  assert.deepEqual(px(14, 16), [17, 24, 39, 255]); // shield fill #111827
+  assert.deepEqual(px(24, 20), [100, 116, 139, 255]); // center bar #64748b
+});
+
+test('ShadowCompositor.screenshotEncoded masks raw RGBA before single encode, translates crops/scales, and isolates cache by mask signature', async () => {
+  const baseWidth = 80;
+  const baseHeight = 60;
+  const sharedRaw = makeSolidRgbaBuffer(baseWidth, baseHeight, 255, 255, 255, 255);
+  let screenshotCalls = 0;
+
+  const shadow = new ShadowCompositor({
+    upstreamWsUrl: 'ws://127.0.0.1:0',
+    idleDisconnectMs: 0,
+  });
+  const fakeHeadless = {
+    tick() {},
+    screenshot(opts?: { scale?: number }) {
+      screenshotCalls += 1;
+      const scale = opts?.scale ?? 1;
+      if (scale === 1) {
+        return { width: baseWidth, height: baseHeight, data: sharedRaw };
+      }
+      return {
+        width: baseWidth * scale,
+        height: baseHeight * scale,
+        data: makeSolidRgbaBuffer(baseWidth * scale, baseHeight * scale, 255, 255, 255, 255),
+      };
+    },
+  };
+  const internals = shadow as unknown as {
+    headless: unknown;
+    commitSeq: number;
+    ensureConnected: () => Promise<unknown>;
+  };
+  internals.headless = fakeHeadless;
+  internals.commitSeq = 7;
+  internals.ensureConnected = async () => fakeHeadless;
+
+  try {
+    // 1. Unredacted PNG populates cache
+    const unredacted = await shadow.screenshotEncoded(undefined, { format: 'png' });
+    assert.equal(unredacted.mimeType, 'image/png');
+    assert.equal(unredacted.redactedCount, 0);
+    assert.equal(screenshotCalls, 1);
+
+    // 2. Redacted PNG on same commitSeq must miss unredacted cache entry and mask pixels
+    const rectA = { x: 10, y: 12, width: 24, height: 14 };
+    const rectB = { x: 44, y: 30, width: 20, height: 12 };
+    const redactedPng = await shadow.screenshotEncoded(undefined, {
+      format: 'png',
+      redactRects: [rectB, rectA],
+      redactPad: 0,
+    });
+    assert.equal(redactedPng.mimeType, 'image/png');
+    assert.equal(redactedPng.redactedCount, 2);
+    assert.equal(screenshotCalls, 2);
+    // Shared source buffer must not be mutated in place
+    assert.deepEqual([sharedRaw[(12 * baseWidth + 10) * 4], sharedRaw[(12 * baseWidth + 10) * 4 + 1]], [255, 255]);
+    const decodedMasked = decodePngToRgba(redactedPng.data);
+    assert.ok(decodedMasked);
+    const px = (img: { width: number; data: Uint8Array }, x: number, y: number) => {
+      const idx = (y * img.width + x) * 4;
+      return [img.data[idx], img.data[idx + 1], img.data[idx + 2], img.data[idx + 3]];
+    };
+    assert.deepEqual(px(decodedMasked, 2, 2), [255, 255, 255, 255]);
+    assert.deepEqual(px(decodedMasked, 10, 12), [51, 65, 85, 255]);
+    assert.deepEqual(px(decodedMasked, 12, 14), [17, 24, 39, 255]);
+
+    // 3. Reordered identical redactRects on same commitSeq hits cache
+    const cachedReordered = await shadow.screenshotEncoded(undefined, {
+      format: 'png',
+      redactRects: [rectA, rectB],
+      redactPad: 0,
+    });
+    assert.equal(screenshotCalls, 2);
+    assert.equal(cachedReordered.redactedCount, 2);
+    assert.equal(Buffer.compare(cachedReordered.data, redactedPng.data), 0);
+
+    // 4. Different redactPad misses cache
+    const paddedShot = await shadow.screenshotEncoded(undefined, {
+      format: 'png',
+      redactRects: [rectA, rectB],
+      redactPad: 3,
+    });
+    assert.equal(screenshotCalls, 3);
+    assert.equal(paddedShot.redactedCount, 2);
+
+    // 5. Masked JPEG output honors format='jpeg' and returns valid JPEG bytes
+    const maskedJpeg = await shadow.screenshotEncoded(undefined, {
+      format: 'jpeg',
+      quality: 82,
+      redactRects: [rectA],
+    });
+    assert.equal(maskedJpeg.mimeType, 'image/jpeg');
+    assert.equal(maskedJpeg.redactedCount, 1);
+    assert.equal(maskedJpeg.data[0], 0xff);
+    assert.equal(maskedJpeg.data[1], 0xd8);
+    assert.equal(maskedJpeg.data[maskedJpeg.data.length - 2], 0xff);
+    assert.equal(maskedJpeg.data[maskedJpeg.data.length - 1], 0xd9);
+
+    // 6. Cropped region translates redactRects by croppedRegion.x/y; out-of-crop yields redactedCount=0
+    const croppedMasked = await shadow.screenshotEncoded(undefined, {
+      format: 'png',
+      region: { x: 8, y: 10, width: 32, height: 24 },
+      redactRects: [rectA],
+      redactPad: 0,
+    });
+    assert.equal(croppedMasked.redactedCount, 1);
+    assert.deepEqual(croppedMasked.croppedRegion, { x: 8, y: 10, width: 32, height: 24 });
+    const decodedCropped = decodePngToRgba(croppedMasked.data);
+    assert.ok(decodedCropped);
+    // (10, 12) in full frame -> (2, 2) in cropped frame -> border #334155
+    assert.deepEqual(px(decodedCropped, 2, 2), [51, 65, 85, 255]);
+    assert.deepEqual(px(decodedCropped, 4, 4), [17, 24, 39, 255]);
+    assert.deepEqual(px(decodedCropped, 0, 0), [255, 255, 255, 255]);
+
+    const outOfCrop = await shadow.screenshotEncoded(undefined, {
+      format: 'png',
+      region: { x: 0, y: 0, width: 20, height: 20 },
+      redactRects: [{ x: 60, y: 40, width: 10, height: 10 }],
+      redactPad: 0,
+    });
+    assert.equal(outOfCrop.redactedCount, 0);
+
+    // 7. Scale !== 1 scales redactRects onto scaled RGBA frame
+    const scaledMasked = await shadow.screenshotEncoded(undefined, {
+      format: 'png',
+      scale: 2,
+      redactRects: [{ x: 10, y: 10, width: 10, height: 8 }],
+      redactPad: 0,
+    });
+    assert.equal(scaledMasked.width, 160);
+    assert.equal(scaledMasked.height, 120);
+    assert.equal(scaledMasked.redactedCount, 1);
+    const decodedScaled = decodePngToRgba(scaledMasked.data);
+    assert.ok(decodedScaled);
+    // Logical (10, 10) * 2 = (20, 20) -> border #334155; (22, 22) -> fill #111827
+    assert.deepEqual(px(decodedScaled, 20, 20), [51, 65, 85, 255]);
+    assert.deepEqual(px(decodedScaled, 22, 22), [17, 24, 39, 255]);
+    assert.deepEqual(px(decodedScaled, 10, 10), [255, 255, 255, 255]);
+  } finally {
+    shutdownJpegWorker();
+  }
+});
+
+test('Wayland ui_screenshot and attachPostActionScreenshot use single-pass screenshotEncoded masking, keep fail-closed screenshotPng fallback, and preserve InputArbiter guards', async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'hi0-wayland-redact-'));
+  const width = 120;
+  const height = 80;
+  const rawRgba = makeSolidRgbaBuffer(width, height, 255, 255, 255, 255);
+  const whitePng = makeSolidRgbaPng(width, height, 255, 255, 255, 255);
+
+  const makeSensitiveCdpVm = () => ({
+    cdpTargets: async () => [
+      { targetId: 't-vault', type: 'page', title: 'Unlock Vault', url: 'https://vault.example.com/login' },
+    ],
+    cdpCommand: async (method: string) => {
+      if (method === 'Runtime.evaluate') {
+        return {
+          ok: true,
+          targetId: 't-vault',
+          result: {
+            result: {
+              value: {
+                width,
+                height,
+                dpr: 1,
+                sensitiveRects: [{ x: 20, y: 20, width: 40, height: 16 }],
+              },
+            },
+          },
+        };
+      }
+      return { ok: true, targetId: 't-vault', result: {} };
+    },
+  });
+
+  const win = {
+    key: '1:42',
+    conn: 1,
+    surface: 42,
+    appId: 'chromium',
+    title: 'Unlock Vault - Chromium',
+    x: 0,
+    y: 0,
+    width,
+    height,
+    focused: true,
+    minimized: false,
+    maximized: false,
+    order: 1,
+  };
+
+  try {
+    // Part A: Real ShadowCompositor.screenshotEncoded path (default JPEG, explicit PNG, saveAs .png, cropped region, post-action screenshot)
+    {
+      const arbiter = new InputArbiter();
+      const shadow = new ShadowCompositor({
+        upstreamWsUrl: 'ws://127.0.0.1:0',
+        idleDisconnectMs: 0,
+      });
+      let screenshotPngCalls = 0;
+      const fakeHeadless = {
+        tick() {},
+        screenshot() {
+          return { width, height, data: rawRgba };
+        },
+      };
+      const internals = shadow as unknown as {
+        headless: unknown;
+        commitSeq: number;
+        ensureConnected: () => Promise<unknown>;
+        windows: () => typeof win[];
+        findWindow: () => typeof win;
+        screenshotPng: () => Promise<{ png: Buffer; width: number; height: number }>;
+        waitForFrameSettle: () => Promise<void>;
+        windowAction: () => Promise<{ ok: boolean; windows: typeof win[] }>;
+      };
+      internals.headless = fakeHeadless;
+      internals.commitSeq = 3;
+      internals.ensureConnected = async () => fakeHeadless;
+      internals.windows = () => [win];
+      internals.findWindow = () => win;
+      internals.screenshotPng = async () => {
+        screenshotPngCalls += 1;
+        return { png: whitePng, width, height };
+      };
+      internals.waitForFrameSettle = async () => {};
+      internals.windowAction = async () => ({ ok: true, windows: [win] });
+
+      const runtime = createMcpRuntime({
+        arbiter,
+        workspaceDir: wsDir,
+        shadow,
+        vm: makeSensitiveCdpVm() as never,
+      });
+
+      try {
+        // 1. Default format returns masked JPEG without calling screenshotPng
+        const jpegRes = await runtime.executeTool('ui_screenshot', { scope: 'window', windowId: '1:42' });
+        assert.equal(jpegRes.ok, true, `jpegRes failed: ${JSON.stringify(jpegRes.error)}`);
+        const jpegData = jpegRes.data as { mimeType: string; dataBase64: string; redactedRegions?: number };
+        assert.equal(jpegData.mimeType, 'image/jpeg');
+        assert.equal(jpegData.redactedRegions, 1);
+        const jpegBuf = Buffer.from(jpegData.dataBase64, 'base64');
+        assert.equal(jpegBuf[0], 0xff);
+        assert.equal(jpegBuf[1], 0xd8);
+        assert.equal(screenshotPngCalls, 0);
+
+        // 2. Explicit format='png' returns masked PNG with shield pixels
+        const pngRes = await runtime.executeTool('ui_screenshot', {
+          scope: 'window',
+          windowId: '1:42',
+          format: 'png',
+        });
+        assert.equal(pngRes.ok, true);
+        const pngData = pngRes.data as { mimeType: string; dataBase64: string; redactedRegions?: number };
+        assert.equal(pngData.mimeType, 'image/png');
+        assert.equal(pngData.redactedRegions, 1);
+        const decodedPng = decodePngToRgba(Buffer.from(pngData.dataBase64, 'base64'));
+        assert.ok(decodedPng);
+        const insideIdx = (24 * width + 24) * 4;
+        assert.deepEqual(
+          [decodedPng.data[insideIdx], decodedPng.data[insideIdx + 1], decodedPng.data[insideIdx + 2]],
+          [17, 24, 39],
+        );
+        assert.equal(screenshotPngCalls, 0);
+
+        // 3. saveAs ending with .png outputs PNG and writes to workspace/out
+        const saveRes = await runtime.executeTool('ui_screenshot', {
+          scope: 'window',
+          windowId: '1:42',
+          saveAs: 'masked-shot.png',
+        });
+        assert.equal(saveRes.ok, true);
+        const saveData = saveRes.data as { mimeType: string; redactedRegions?: number; savedPath?: string };
+        assert.equal(saveData.mimeType, 'image/png');
+        assert.equal(saveData.redactedRegions, 1);
+        assert.equal(existsSync(join(wsDir, 'out', 'masked-shot.png')), true);
+
+        // 4. Cropped region with JPEG returns masked JPEG + croppedRegion + redactedRegions
+        const cropRes = await runtime.executeTool('ui_screenshot', {
+          scope: 'window',
+          windowId: '1:42',
+          region: { x: 10, y: 10, width: 60, height: 40 },
+        });
+        assert.equal(cropRes.ok, true);
+        const cropData = cropRes.data as {
+          mimeType: string;
+          redactedRegions?: number;
+          croppedRegion?: { x: number; y: number; width: number; height: number };
+        };
+        assert.equal(cropData.mimeType, 'image/jpeg');
+        assert.equal(cropData.redactedRegions, 1);
+        assert.deepEqual(cropData.croppedRegion, { x: 10, y: 10, width: 60, height: 40 });
+
+        // 5. attachPostActionScreenshot returns masked JPEG quality 82 + redactedRegions
+        const postRes = await runtime.executeTool('app_window', {
+          action: 'focus',
+          windowId: '1:42',
+          includeScreenshot: true,
+        });
+        assert.equal(postRes.ok, true, `postRes failed: ${JSON.stringify(postRes.error)}`);
+        const postData = postRes.data as { mimeType?: string; redactedRegions?: number; dataBase64?: string };
+        assert.equal(postData.mimeType, 'image/jpeg');
+        assert.equal(postData.redactedRegions, 1);
+        assert.ok(postData.dataBase64 && Buffer.from(postData.dataBase64, 'base64')[0] === 0xff);
+        assert.equal(screenshotPngCalls, 0);
+
+        // 6. InputArbiter.guardMcpTool still blocks ui_screenshot when human is in control
+        arbiter.takeover('human-test');
+        const blockedRes = await runtime.executeTool('ui_screenshot', { scope: 'window', windowId: '1:42' });
+        assert.equal(blockedRes.ok, false);
+        assert.equal(blockedRes.error?.code, 'HUMAN_IN_CONTROL');
+      } finally {
+        runtime.close();
+      }
+    }
+
+    // Part B: Fail-closed fallback when shadow.screenshotEncoded is unavailable
+    {
+      const arbiter = new InputArbiter();
+      let pngFallbackCalls = 0;
+      const legacyShadow = {
+        ensureConnected: async () => null,
+        windows: () => [win],
+        findWindow: () => win,
+        screenshotPng: async () => {
+          pngFallbackCalls += 1;
+          return { png: whitePng, width, height };
+        },
+      };
+      const runtime = createMcpRuntime({
+        arbiter,
+        shadow: legacyShadow as never,
+        vm: makeSensitiveCdpVm() as never,
+      });
+      try {
+        const res = await runtime.executeTool('ui_screenshot', { scope: 'window', windowId: '1:42' });
+        assert.equal(res.ok, true);
+        assert.equal(pngFallbackCalls, 1);
+        const data = res.data as { mimeType: string; dataBase64: string; redactedRegions?: number };
+        assert.equal(data.mimeType, 'image/png');
+        assert.equal(data.redactedRegions, 1);
+        const decoded = decodePngToRgba(Buffer.from(data.dataBase64, 'base64'));
+        assert.ok(decoded);
+        const insideIdx = (24 * width + 24) * 4;
+        assert.deepEqual(
+          [decoded.data[insideIdx], decoded.data[insideIdx + 1], decoded.data[insideIdx + 2]],
+          [17, 24, 39],
+        );
+      } finally {
+        runtime.close();
+      }
+    }
+  } finally {
+    shutdownJpegWorker();
+    shutdownPngWorker();
+    rmSync(wsDir, { recursive: true, force: true });
   }
 });
 
