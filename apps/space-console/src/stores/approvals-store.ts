@@ -1,6 +1,7 @@
 import { useEffect, useSyncExternalStore } from 'react';
 import type { NeedsYouApprovalItem } from '../agent-island/NeedsYouTray';
 import { hubFetch } from '../lib/hub-auth';
+import { hubMutate, type HubMutationResult } from '../lib/hub-mutation';
 
 export interface ApprovalsSnapshot {
   activeBlockedDomain: string | null;
@@ -241,32 +242,53 @@ export function dismissBlockedDomain(domain: string): void {
   updateSnapshot({ activeBlockedDomain: computeActiveBlockedDomain() });
 }
 
+export async function decideApprovalWithResult(
+  id: string,
+  decision: 'approve' | 'deny',
+  fallbackError: string,
+  fetchImpl: typeof fetch = hubFetch,
+): Promise<HubMutationResult<Record<string, unknown>>> {
+  if (snapshot.decidingApprovalId) {
+    return { ok: false, error: fallbackError, status: 0 };
+  }
+  updateSnapshot({ decidingApprovalId: id });
+  try {
+    const result = await hubMutate<Record<string, unknown>>(
+      `/api/connectors/approvals/${encodeURIComponent(id)}/decide`,
+      {
+        init: {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ decision }),
+        },
+        fallbackError,
+        fetchImpl,
+      },
+    );
+    if (result.ok) {
+      approvalsMutationEpoch += 1;
+      updateSnapshot({
+        pendingApprovals: snapshot.pendingApprovals.filter((item) => item.id !== id),
+      });
+    }
+    return result;
+  } finally {
+    updateSnapshot({ decidingApprovalId: null });
+  }
+}
+
 export async function decideApproval(
   id: string,
   decision: 'approve' | 'deny',
   fetchImpl: typeof fetch = hubFetch,
 ): Promise<boolean> {
-  if (snapshot.decidingApprovalId) return false;
-  updateSnapshot({ decidingApprovalId: id });
-  try {
-    const res = await fetchImpl(`/api/connectors/approvals/${encodeURIComponent(id)}/decide`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ decision }),
-    });
-    if (!res.ok) return false;
-    const payload = (await res.json().catch(() => null)) as { ok?: boolean } | null;
-    if (payload && payload.ok === false) return false;
-    approvalsMutationEpoch += 1;
-    updateSnapshot({
-      pendingApprovals: snapshot.pendingApprovals.filter((item) => item.id !== id),
-    });
-    return true;
-  } catch {
-    return false;
-  } finally {
-    updateSnapshot({ decidingApprovalId: null });
-  }
+  const result = await decideApprovalWithResult(
+    id,
+    decision,
+    'Failed to process approval decision.',
+    fetchImpl,
+  );
+  return result.ok;
 }
 
 function handleVisibilityChange(): void {
