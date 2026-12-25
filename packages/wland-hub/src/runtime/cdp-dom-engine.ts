@@ -252,27 +252,107 @@ export const OBSERVE_EXPRESSION = `(snapId, maxNodes, rawQuery, includeTextSampl
 ${DOM_DEEP_TRAVERSAL_SNIPPET}
   const { entries, scopes } = deepQueryAllWithScopes(document, selector);
   if (queryNeedle) {
-    const seenEls = new Set(entries.map((entry) => entry.el));
-    let extraMatches = 0;
-    for (const scope of scopes) {
-      if (extraMatches >= 12) break;
-      let candidates = [];
-      try {
-        candidates = scope.root.querySelectorAll('p,span,div,li,td,th,label,h4,h5,h6');
-      } catch {
-        continue;
+    if (queryTokens.length > 0) {
+      let anchorToken = queryTokens[0];
+      for (let ti = 1; ti < queryTokens.length; ti++) {
+        if (queryTokens[ti].length > anchorToken.length) {
+          anchorToken = queryTokens[ti];
+        }
       }
-      for (const candidate of candidates) {
+      const ALLOWED_TAGS = new Set(['P', 'SPAN', 'DIV', 'LI', 'TD', 'TH', 'LABEL', 'H4', 'H5', 'H6']);
+      const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE']);
+      const showTextFilter = typeof NodeFilter !== 'undefined' ? NodeFilter.SHOW_TEXT : 4;
+      let seenEls = null;
+      let extraMatches = 0;
+      for (const scope of scopes) {
         if (extraMatches >= 12) break;
-        if (seenEls.has(candidate) || candidate.children.length > 2) continue;
-        const rawText = String(candidate.textContent || '').toLowerCase();
-        if (!rawText || !queryTokens.every((tok) => rawText.includes(tok))) continue;
-        const txt = String(candidate.innerText || candidate.textContent || '').replace(/\\s+/g, ' ').trim();
-        if (!txt || txt.length > 180) continue;
-        if (txt.toLowerCase().includes(queryNeedle)) {
-          entries.push({ el: candidate, offsetX: scope.offsetX, offsetY: scope.offsetY });
-          seenEls.add(candidate);
-          extraMatches += 1;
+        const walkRoot = scope.root.body || scope.root.documentElement || scope.root;
+        if (!walkRoot) continue;
+        const scopeTextRaw = walkRoot.textContent;
+        if (typeof scopeTextRaw === 'string') {
+          const scopeText = scopeTextRaw.toLowerCase();
+          if (!scopeText || !queryTokens.every((tok) => scopeText.includes(tok))) continue;
+        }
+        if (!seenEls) {
+          seenEls = new Set();
+          for (let ei = 0; ei < entries.length; ei++) {
+            seenEls.add(entries[ei].el);
+          }
+        }
+        let usedTreeWalker = false;
+        const doc = scope.root.ownerDocument || scope.root || document;
+        if (typeof doc.createTreeWalker === 'function') {
+          let walker = null;
+          try {
+            walker = doc.createTreeWalker(walkRoot, showTextFilter);
+          } catch {}
+          if (walker) {
+            usedTreeWalker = true;
+            const checkedEls = new Set();
+            for (let textNode = walker.nextNode(); textNode; textNode = walker.nextNode()) {
+              if (extraMatches >= 12) break;
+              const parentEl = textNode.parentElement;
+              if (!parentEl) continue;
+              const parentTag = parentEl.tagName ? parentEl.tagName.toUpperCase() : '';
+              if (SKIP_TAGS.has(parentTag)) continue;
+              const nodeVal = textNode.nodeValue;
+              if (!nodeVal) continue;
+              if (!nodeVal.toLowerCase().includes(anchorToken)) {
+                const splitHost =
+                  parentEl.children && parentEl.children.length > 0 && parentEl.children.length <= 2
+                    ? parentEl
+                    : parentEl.parentElement &&
+                        parentEl.parentElement !== walkRoot &&
+                        parentEl.parentElement.children &&
+                        parentEl.parentElement.children.length <= 2
+                      ? parentEl.parentElement
+                      : null;
+                if (!splitHost || !String(splitHost.textContent || '').toLowerCase().includes(anchorToken)) {
+                  continue;
+                }
+              }
+              let cur = parentEl;
+              while (cur && cur !== walkRoot) {
+                if (extraMatches >= 12) break;
+                if (checkedEls.has(cur)) break;
+                checkedEls.add(cur);
+                const curTag = cur.tagName ? cur.tagName.toUpperCase() : '';
+                if (ALLOWED_TAGS.has(curTag) && !seenEls.has(cur) && cur.children.length <= 2) {
+                  const rawText = String(cur.textContent || '').toLowerCase();
+                  if (rawText && queryTokens.every((tok) => rawText.includes(tok))) {
+                    const txt = String(cur.innerText || cur.textContent || '').replace(/\\s+/g, ' ').trim();
+                    if (txt && txt.length <= 180 && txt.toLowerCase().includes(queryNeedle)) {
+                      entries.push({ el: cur, offsetX: scope.offsetX, offsetY: scope.offsetY });
+                      seenEls.add(cur);
+                      extraMatches += 1;
+                    }
+                  }
+                }
+                cur = cur.parentElement;
+              }
+            }
+          }
+        }
+        if (!usedTreeWalker) {
+          let candidates = [];
+          try {
+            candidates = scope.root.querySelectorAll('p,span,div,li,td,th,label,h4,h5,h6');
+          } catch {
+            continue;
+          }
+          for (const candidate of candidates) {
+            if (extraMatches >= 12) break;
+            if (seenEls.has(candidate) || candidate.children.length > 2) continue;
+            const rawText = String(candidate.textContent || '').toLowerCase();
+            if (!rawText || !queryTokens.every((tok) => rawText.includes(tok))) continue;
+            const txt = String(candidate.innerText || candidate.textContent || '').replace(/\\s+/g, ' ').trim();
+            if (!txt || txt.length > 180) continue;
+            if (txt.toLowerCase().includes(queryNeedle)) {
+              entries.push({ el: candidate, offsetX: scope.offsetX, offsetY: scope.offsetY });
+              seenEls.add(candidate);
+              extraMatches += 1;
+            }
+          }
         }
       }
     }
