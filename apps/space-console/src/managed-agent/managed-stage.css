@@ -859,7 +859,6 @@
   background: var(--hi0-control-hover);
   border-color: var(--hi0-border);
   transform: translateY(-1px);
-  outline: none;
 }
 
 .hi0-spirit-bootstrap-missions__close {
@@ -885,7 +884,6 @@
   background: var(--hi0-control-hover);
   border-color: var(--hi0-border);
   color: var(--hi0-ink-strong);
-  outline: none;
 }
 
 .hi0-spirit-shell--orb {
@@ -3908,7 +3906,10 @@
 .hi0-iui__list-btn:hover,
 .hi0-iui__list-btn:focus-visible {
   background: color-mix(in oklab, var(--hi0-accent-soft) 52%, var(--hi0-card));
-  outline: none;
+}
+
+.hi0-iui__list-btn:focus-visible {
+  outline-offset: -2px;
 }
 
 .hi0-iui__list-index {
