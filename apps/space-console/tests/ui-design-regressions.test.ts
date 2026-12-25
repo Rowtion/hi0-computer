@@ -1690,24 +1690,24 @@ test('Desktop toasts mount in a dedicated top-level layer above overlays and .hi
     settingsCss,
     /\.hi0-macset-shell\s*\{[^}]*--dialog-z-content:\s*calc\(var\(--z-overlay-settings,\s*4450\)\s*\+\s*1\);/s,
   );
-  const managedStageCss = readFileSync(
-    resolve(consoleRoot, 'src/managed-agent/managed-stage.css'),
+  const liveVoiceOverlaysCss = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/live-voice-overlays.css'),
     'utf8',
   );
   assert.match(
-    managedStageCss,
+    liveVoiceOverlaysCss,
     /\.hi0-voice-ambient\s*\{[^}]*z-index:\s*var\(--z-voice-ambient,\s*4255\);[^}]*pointer-events:\s*none;/s,
   );
   assert.match(
-    managedStageCss,
+    liveVoiceOverlaysCss,
     /\.hi0-live-subtitles__scrim\s*\{[^}]*z-index:\s*var\(--z-overlay-subtitles-scrim,\s*4540\);[^}]*pointer-events:\s*none;/s,
   );
   assert.match(
-    managedStageCss,
+    liveVoiceOverlaysCss,
     /\.hi0-live-subtitles\s*\{[^}]*z-index:\s*var\(--z-overlay-subtitles,\s*4550\);[^}]*pointer-events:\s*none;/s,
   );
   assert.match(
-    managedStageCss,
+    liveVoiceOverlaysCss,
     /\.hi0-voice-overlay-pill\s*\{[^}]*z-index:\s*var\(--z-overlay-voice-pill,\s*4560\);/s,
   );
   const handoffCss = readFileSync(resolve(consoleRoot, 'src/security/handoff.css'), 'utf8');
@@ -2179,6 +2179,11 @@ test('Hi0Onboarding selects Linux Docker/Podman copy and recheck action without 
 });
 
 test('SettingsModal exposes Network & Firewall route, inline Language switcher, Maintenance subpage, and AgentActivityDrawer Manage firewall shortcut', async () => {
+  const { loadI18nNamespace } = await import('../src/i18n');
+  await Promise.all([
+    loadI18nNamespace('settings', 'en'),
+    loadI18nNamespace('settings', 'zh-Hans'),
+  ]);
   const { SettingsModal } = await import('../src/settings/SettingsModal');
   const { AgentActivityDrawer } = await import('../src/agent-island');
 
@@ -2661,6 +2666,11 @@ test('prefers-reduced-motion caps CSS animation iterations, stops infinite spinn
 });
 
 test('SettingsModal exposes Personalization & Integrations drill-in rows (Appearance, Voice & Orb, Connectors, About) and shares SETTINGS_ROUTES with App.tsx', async () => {
+  const { loadI18nNamespace } = await import('../src/i18n');
+  await Promise.all([
+    loadI18nNamespace('settings', 'en'),
+    loadI18nNamespace('settings', 'zh-Hans'),
+  ]);
   const { SETTINGS_ROUTES, isSettingsRouteId } = await import('@hi0/protocol');
   const { SettingsModal, resolveVisibleRoute } = await import('../src/settings/SettingsModal');
   const { CLIENT_LIVE_VOICE_IDS } = await import('../src/managed-agent/live-subtitle-style');

@@ -149,6 +149,10 @@ test('stripOnboardingQueryParam cleanly strips ?onboarding=1 while preserving ot
 test('Single-Orb / Single-Voice-Hook architecture invariants hold across App, SpiritOrbDock, Hi0Onboarding, and CSS', () => {
   const appSrc = readFileSync(resolve(SRC, 'App.tsx'), 'utf8');
   const dockSrc = readFileSync(resolve(SRC, 'managed-agent/SpiritOrbDock.tsx'), 'utf8');
+  const voiceBridgeSrc = readFileSync(
+    resolve(SRC, 'managed-agent/LiveVoiceRuntimeBridge.tsx'),
+    'utf8',
+  );
   const orbSrc = readFileSync(resolve(SRC, 'managed-agent/ZeroSpiritOrb.tsx'), 'utf8');
   const voiceSrc = readFileSync(resolve(SRC, 'managed-agent/useLiveDuplexVoice.ts'), 'utf8');
   const onboardingSrc = readFileSync(resolve(SRC, 'onboarding/Hi0Onboarding.tsx'), 'utf8');
@@ -159,7 +163,9 @@ test('Single-Orb / Single-Voice-Hook architecture invariants hold across App, Sp
   assert.equal((appSrc.match(/<ZeroSpiritOrb\b/g) ?? []).length, 0);
   assert.equal((appSrc.match(/CinematicVoiceBootstrap/g) ?? []).length, 0);
   assert.equal((dockSrc.match(/<ZeroSpiritOrb\b/g) ?? []).length, 1);
-  assert.equal((dockSrc.match(/useLiveDuplexVoice\(/g) ?? []).length, 1);
+  assert.equal((dockSrc.match(/useLiveDuplexVoice\(/g) ?? []).length, 0);
+  assert.equal((voiceBridgeSrc.match(/useLiveDuplexVoice\(/g) ?? []).length, 1);
+  assert.equal((dockSrc.match(/LazyLiveVoiceRuntimeBridge\s*=/g) ?? []).length, 1);
 
   // Fix 1: Retina renderScale support on ZeroSpiritOrb (2.5x in abyss/revealing, capped at 640px)
   assert.ok(orbSrc.includes('renderScale?: number'));

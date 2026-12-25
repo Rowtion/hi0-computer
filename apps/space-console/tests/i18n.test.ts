@@ -12,6 +12,8 @@ import {
   formatDuration,
   formatNumber,
   getLocale,
+  isI18nNamespaceLoaded,
+  loadI18nNamespace,
   normalizeLocale,
   preloadLocale,
   setLocale,
@@ -529,15 +531,23 @@ test('voice error codes, deliverable fallback titles, onboarding/picker/orb labe
     }
     assert.deepEqual(receivedTitles, ['交互应用', 'Interactive App']);
 
-    // Newly localized UI labels differ between zh-Hans and en
+    // Core desktop/onboarding keys resolve synchronously at 0 ms before settings loads
     assert.ok(HAN_CHAR_RE.test(t('onboarding.os.byoEntryLink', undefined, 'zh-Hans')));
     assert.ok(HAN_CHAR_RE.test(t('onboarding.os.voiceKeyLabel', { provider: 'Gemini' }, 'zh-Hans')));
+    assert.ok(HAN_CHAR_RE.test(t('managed.orb.agentAria', undefined, 'zh-Hans')));
+    assert.equal(t('managed.orb.agentAria', undefined, 'en'), 'Hi0 Agent');
+
+    // Settings namespace loads lazily on demand for both en and zh-Hans
+    await Promise.all([
+      loadI18nNamespace('settings', 'en'),
+      loadI18nNamespace('settings', 'zh-Hans'),
+    ]);
+    assert.equal(isI18nNamespaceLoaded('settings', 'en'), true);
+    assert.equal(isI18nNamespaceLoaded('settings', 'zh-Hans'), true);
     assert.ok(HAN_CHAR_RE.test(t('settings.connectors.slack.xappLabel', undefined, 'zh-Hans')));
     assert.ok(HAN_CHAR_RE.test(t('settings.connectors.slack.xoxbLabel', undefined, 'zh-Hans')));
     assert.ok(HAN_CHAR_RE.test(t('settings.agent.modelSourceLive', undefined, 'zh-Hans')));
-    assert.ok(HAN_CHAR_RE.test(t('managed.orb.agentAria', undefined, 'zh-Hans')));
     assert.equal(t('settings.agent.modelSourceLive', undefined, 'en'), 'Live');
-    assert.equal(t('managed.orb.agentAria', undefined, 'en'), 'Hi0 Agent');
 
     // formatNumber respects explicit locale
     assert.equal(formatNumber(12345, undefined, 'en'), '12,345');

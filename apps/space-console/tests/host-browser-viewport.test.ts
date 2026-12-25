@@ -2002,6 +2002,10 @@ test('Spatial Overview Canvas multi-window 1280x800 Fit-All tiling + obstacle av
 
   // Compiled interactive hi0-ui deliverable automatically enters Output Spotlight:
   // hero centerpiece prominently scaled up, sibling webpages receded to the right reference rail
+  await Promise.all([
+    import('../src/managed-agent/intelligent-ui-compiler'),
+    import('../src/managed-agent/IntelligentUiRenderer'),
+  ]);
   const richDeliverable = upsertSpatialDeliverableFromLiveOutput({
     outputId: 'ui_canvas_01',
     title: 'Pipeline Throughput Explorer',

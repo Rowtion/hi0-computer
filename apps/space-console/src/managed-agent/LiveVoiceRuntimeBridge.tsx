@@ -1,0 +1,164 @@
+import './live-voice-overlays.css';
+import { useEffect, useRef, type MutableRefObject } from 'react';
+import { LiveSubtitleOverlay, type LiveSubtitleOverlayProps } from './LiveSubtitleOverlay';
+import {
+  LiveVoiceAmbientOverlay,
+  type LiveVoiceAmbientOverlayProps,
+} from './LiveVoiceAmbientOverlay';
+import type {
+  LiveVoiceBootstrapSignal,
+  LiveVoiceCaption,
+  LiveVoiceRecentToolCall,
+  LiveVoiceStartOptions,
+  LiveVoiceStatus,
+  PreferredLiveVoiceModel,
+} from './live-voice-preferences';
+import { useLiveDuplexVoice } from './useLiveDuplexVoice';
+import { registerLiveVoiceRuntimeBridge } from './live-voice-bridge-registry';
+
+export interface LiveVoiceRuntimeState {
+  active: boolean;
+  status: LiveVoiceStatus;
+  voiceLevel: number;
+  caption: LiveVoiceCaption | null;
+  userCaption: LiveVoiceCaption | null;
+  assistantCaption: LiveVoiceCaption | null;
+  error: string | null;
+  errorCode: string | null;
+  playbackBlocked: boolean;
+  silentMode: boolean;
+  recentToolCall: LiveVoiceRecentToolCall | null;
+  liveActivityPhase: 'idle' | 'browsing' | 'synthesizing';
+  bootstrapSignal: LiveVoiceBootstrapSignal;
+}
+
+export interface LiveVoiceRuntimeController {
+  prepareBootstrapAudio: (opts?: { silent?: boolean }) => void;
+  cancelBootstrapAudioPrep: () => void;
+  prewarmMic: (opts?: { force?: boolean; ttlMs?: number }) => void;
+  cancelPrewarmMic: () => void;
+  start: (
+    overrideModel?: PreferredLiveVoiceModel,
+    startOpts?: LiveVoiceStartOptions,
+  ) => Promise<void>;
+  stop: () => void;
+  toggle: () => void;
+  resumeBlockedAudio: () => Promise<boolean>;
+  sendTextTurn: (text: string, opts?: { muteReplyAudio?: boolean }) => boolean;
+  launchBootstrapMission: (instruction: string, label?: string) => boolean;
+  completeBootstrap: () => void;
+  sendBootstrapProgress: (ready: boolean) => boolean;
+  sendBootstrapStageCue: (
+    cue: 'ready' | 'quiet_pause' | 'mission_running',
+    mission?: string,
+  ) => boolean;
+}
+
+export interface LiveVoiceRuntimeBridgeProps {
+  sessionId: string | null;
+  configured: boolean;
+  onOpenAgentSettings?: () => void;
+  controllerRef: MutableRefObject<LiveVoiceRuntimeController | null>;
+  onStateChange: (next: LiveVoiceRuntimeState) => void;
+  onReady: (controller: LiveVoiceRuntimeController) => void;
+  visible: boolean;
+  ambientProps: LiveVoiceAmbientOverlayProps;
+  subtitleProps: LiveSubtitleOverlayProps;
+}
+
+export function LiveVoiceRuntimeBridge({
+  sessionId,
+  configured,
+  onOpenAgentSettings,
+  controllerRef,
+  onStateChange,
+  onReady,
+  visible,
+  ambientProps,
+  subtitleProps,
+}: LiveVoiceRuntimeBridgeProps) {
+  const liveVoice = useLiveDuplexVoice({
+    sessionId,
+    configured,
+    onOpenAgentSettings,
+  });
+
+  const readyNotifiedRef = useRef(false);
+  const onReadyRef = useRef(onReady);
+  onReadyRef.current = onReady;
+  const onStateChangeRef = useRef(onStateChange);
+  onStateChangeRef.current = onStateChange;
+
+  const controller: LiveVoiceRuntimeController = {
+    prepareBootstrapAudio: liveVoice.prepareBootstrapAudio,
+    cancelBootstrapAudioPrep: liveVoice.cancelBootstrapAudioPrep,
+    prewarmMic: liveVoice.prewarmMic,
+    cancelPrewarmMic: liveVoice.cancelPrewarmMic,
+    start: liveVoice.start,
+    stop: liveVoice.stop,
+    toggle: liveVoice.toggle,
+    resumeBlockedAudio: liveVoice.resumeBlockedAudio,
+    sendTextTurn: liveVoice.sendTextTurn,
+    launchBootstrapMission: liveVoice.launchBootstrapMission,
+    completeBootstrap: liveVoice.completeBootstrap,
+    sendBootstrapProgress: liveVoice.sendBootstrapProgress,
+    sendBootstrapStageCue: liveVoice.sendBootstrapStageCue,
+  };
+  controllerRef.current = controller;
+
+  useEffect(() => {
+    if (!readyNotifiedRef.current) {
+      readyNotifiedRef.current = true;
+      onReadyRef.current(controllerRef.current!);
+    }
+    return () => {
+      controllerRef.current = null;
+    };
+  }, [controllerRef]);
+
+  useEffect(() => {
+    onStateChangeRef.current({
+      active: liveVoice.active,
+      status: liveVoice.status,
+      voiceLevel: liveVoice.voiceLevel,
+      caption: liveVoice.caption,
+      userCaption: liveVoice.userCaption,
+      assistantCaption: liveVoice.assistantCaption,
+      error: liveVoice.error,
+      errorCode: liveVoice.errorCode,
+      playbackBlocked: liveVoice.playbackBlocked,
+      silentMode: liveVoice.silentMode,
+      recentToolCall: liveVoice.recentToolCall,
+      liveActivityPhase: liveVoice.liveActivityPhase ?? 'idle',
+      bootstrapSignal: liveVoice.bootstrapSignal,
+    });
+  }, [
+    liveVoice.active,
+    liveVoice.status,
+    liveVoice.voiceLevel,
+    liveVoice.caption,
+    liveVoice.userCaption,
+    liveVoice.assistantCaption,
+    liveVoice.error,
+    liveVoice.errorCode,
+    liveVoice.playbackBlocked,
+    liveVoice.silentMode,
+    liveVoice.recentToolCall,
+    liveVoice.liveActivityPhase,
+    liveVoice.bootstrapSignal,
+  ]);
+
+  if (!visible) {
+    if (!subtitleProps.active) return null;
+    return <LiveSubtitleOverlay {...subtitleProps} />;
+  }
+
+  return (
+    <>
+      <LiveVoiceAmbientOverlay {...ambientProps} />
+      <LiveSubtitleOverlay {...subtitleProps} />
+    </>
+  );
+}
+
+registerLiveVoiceRuntimeBridge(LiveVoiceRuntimeBridge);

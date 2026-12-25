@@ -16,9 +16,10 @@ import {
   OverlayDialog,
   SegmentedControl,
 } from '../ui';
-import { useI18n, type MessageKey } from '../i18n';
+import { useI18n, useI18nNamespace, type MessageKey } from '../i18n';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { ProviderBrandIcon } from './ProviderBrandIcon';
+import { registerStageModelPopover } from './stage-model-popover-registry';
 import {
   classifyLatencyTone,
   DEFAULT_MANAGED_PROVIDER_PRESETS,
@@ -158,6 +159,7 @@ export function StageModelPopover({
   onChanged,
 }: StageModelPopoverProps) {
   const { t } = useI18n();
+  useI18nNamespace('settings');
   const managed = useManagedAgent(false);
 
   const config = configOverride ?? managed.config;
@@ -638,3 +640,5 @@ export function StageModelPopover({
     </Combobox.Root>
   );
 }
+
+registerStageModelPopover(StageModelPopover);

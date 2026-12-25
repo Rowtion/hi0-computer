@@ -12,21 +12,23 @@ import {
   Terminal,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import { sanitizeCustomWidgetHtml } from '@hi0/protocol';
 import { SurfaceErrorBoundary } from '../components/SurfaceErrorBoundary';
 import { useI18n, type MessageKey } from '../i18n';
+import { lazyWithReload } from '../lib/lazy-with-reload';
 import { DropdownMenu, InertLayer } from '../ui';
-import {
-  IntelligentUiRenderer,
-  type Hi0UiHostActionHandlers,
-} from './IntelligentUiRenderer';
-import { normalizeHi0UiDocument } from './intelligent-ui-compiler';
+import { getRegisteredHi0UiRenderers } from './hi0-ui-compiler-registry';
+import type { Hi0UiHostActionHandlers } from './intelligent-ui-actions';
 import {
   patchDesktopCustomization,
   type DesktopWidgetItem,
   type DesktopWidgetSlot,
 } from './useDesktopCustomization';
+
+const LazyIntelligentUiDesktopWidget = lazyWithReload(() =>
+  import('./IntelligentUiRenderer').then((m) => ({ default: m.IntelligentUiDesktopWidget })),
+);
 
 export interface DesktopWidgetLayerProps {
   widgets: readonly DesktopWidgetItem[];
@@ -261,19 +263,32 @@ export function DesktopWidgetLayer({
 
     switch (w.kind) {
       case 'intelligent-ui': {
-        const doc = w.ui ? normalizeHi0UiDocument(w.ui) : null;
-        if (!doc) return null;
+        if (!w.ui) return null;
+        const registered = getRegisteredHi0UiRenderers();
+        if (registered) {
+          const SyncWidget = registered.IntelligentUiDesktopWidget;
+          return (
+            <SyncWidget
+              rawUi={w.ui}
+              widgetId={w.id}
+              titleOverride={w.title}
+              subtitleOverride={w.subtitle}
+              badgeOverride={w.badge}
+              onAction={uiHostActions}
+            />
+          );
+        }
         return (
-          <IntelligentUiRenderer
-            document={doc}
-            scopeKey={`desktop:${w.id}`}
-            surface="desktop"
-            hidePinAction
-            titleOverride={w.title}
-            subtitleOverride={w.subtitle}
-            badgeOverride={w.badge}
-            onAction={uiHostActions}
-          />
+          <Suspense fallback={null}>
+            <LazyIntelligentUiDesktopWidget
+              rawUi={w.ui}
+              widgetId={w.id}
+              titleOverride={w.title}
+              subtitleOverride={w.subtitle}
+              badgeOverride={w.badge}
+              onAction={uiHostActions}
+            />
+          </Suspense>
         );
       }
 

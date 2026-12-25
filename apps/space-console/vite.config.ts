@@ -53,7 +53,7 @@ function resolveManualChunk(id: string, meta: { getModuleInfo: GetModuleInfo }):
       return 'space-stage';
     }
     if (
-      /\/src\/managed-agent\/(SpiritOrbDock|useLiveDuplexVoice|ZeroSpiritOrb|LiveVoiceAmbientOverlay|LiveSubtitleOverlay|orb-style|live-subtitle-style)\.(ts|tsx)$/.test(
+      /\/src\/managed-agent\/(SpiritOrbDock|ZeroSpiritOrb|orb-style|live-subtitle-style)\.(ts|tsx)$/.test(
         normalized,
       )
     ) {

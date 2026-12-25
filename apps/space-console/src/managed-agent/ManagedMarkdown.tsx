@@ -1,7 +1,8 @@
-import { memo, useCallback, useMemo, type ReactNode } from 'react';
+import { memo, Suspense, useCallback, useMemo, type ReactNode } from 'react';
 import { Check, Copy } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { useCopyFeedback } from '../lib/clipboard';
+import { lazyWithReload } from '../lib/lazy-with-reload';
 import {
   isSafeHref,
   parseCodeLang,
@@ -9,10 +10,12 @@ import {
   type MarkdownListGroup,
 } from '../lib/markdown-blocks';
 import { renderHighlightedCode } from '../native-apps/editor-render';
-import {
-  IntelligentUiMarkdownBlock,
-  useIntelligentUiActions,
-} from './IntelligentUiRenderer';
+import { getRegisteredHi0UiRenderers } from './hi0-ui-compiler-registry';
+import { useIntelligentUiActions } from './intelligent-ui-actions';
+
+const LazyIntelligentUiMarkdownBlock = lazyWithReload(() =>
+  import('./IntelligentUiRenderer').then((m) => ({ default: m.IntelligentUiMarkdownBlock })),
+);
 
 export interface ManagedMarkdownProps {
   text: string;
@@ -203,15 +206,31 @@ export function renderManagedMarkdownBlocks(source: string): ReactNode[] {
           normalizedLang === 'hi0ui'
         ) {
           const uiIdx = hi0UiBlockIdx++;
-          blocks.push(
-            <IntelligentUiMarkdownBlock
-              key={`hi0ui-${uiIdx}`}
-              blockKey={`block-${uiIdx}`}
-              rawCode={token.code}
-              fenceClosed={token.fenceClosed}
-              fallback={<CodeFenceBlock langTag={token.langTag} code={token.code} />}
-            />,
-          );
+          const codeFallback = <CodeFenceBlock langTag={token.langTag} code={token.code} />;
+          const registered = getRegisteredHi0UiRenderers();
+          if (registered) {
+            const SyncBlock = registered.IntelligentUiMarkdownBlock;
+            blocks.push(
+              <SyncBlock
+                key={`hi0ui-${uiIdx}`}
+                blockKey={`block-${uiIdx}`}
+                rawCode={token.code}
+                fenceClosed={token.fenceClosed}
+                fallback={codeFallback}
+              />,
+            );
+          } else {
+            blocks.push(
+              <Suspense key={`hi0ui-${uiIdx}`} fallback={codeFallback}>
+                <LazyIntelligentUiMarkdownBlock
+                  blockKey={`block-${uiIdx}`}
+                  rawCode={token.code}
+                  fenceClosed={token.fenceClosed}
+                  fallback={codeFallback}
+                />
+              </Suspense>,
+            );
+          }
         } else {
           blocks.push(<CodeFenceBlock key={key++} langTag={token.langTag} code={token.code} />);
         }

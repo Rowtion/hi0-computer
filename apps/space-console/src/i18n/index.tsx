@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useSyncExternalStore, type ReactNode } from 'react';
 import zhHans from './locales/zh-Hans';
 import en from './locales/en';
+import type zhHansSettings from './locales/zh-Hans/settings.json';
 import {
   DEFAULT_LOCALE,
   FALLBACK_LOCALE,
@@ -27,16 +28,35 @@ export {
   type MessageVars,
 };
 
-export type MessageKey = keyof typeof zhHans;
+export type MessageKey = keyof typeof zhHans | keyof typeof zhHansSettings;
+export type I18nNamespace = 'settings';
 
 const STORAGE_KEY = 'hi0.locale';
 
-// Bundle both locales statically into the local desktop app so language switching
-// is instant (0ms), works 100% offline, and never hits stale-hash dynamic chunk 404s
-// if dist/ is rebuilt while Hi0 is running.
-const DICTIONARIES: Record<LocaleId, MessageDict> = {
-  'zh-Hans': zhHans,
-  en,
+// Bundle core, desktop, and apps locales statically into the local desktop app so main-desktop
+// language switching is instant (0ms) and works 100% offline. Heavy settings dictionaries load
+// lazily on demand via loadI18nNamespace('settings') when SettingsModal opens.
+const DICTIONARIES: Record<LocaleId, Record<string, string>> = {
+  'zh-Hans': { ...zhHans },
+  en: { ...en },
+};
+
+const loadedNamespaces: Record<LocaleId, Set<I18nNamespace>> = {
+  'zh-Hans': new Set(),
+  en: new Set(),
+};
+
+const requestedNamespaces = new Set<I18nNamespace>();
+const inflightNamespaceLoads = new Map<string, Promise<void>>();
+
+const NAMESPACE_LOADERS: Record<
+  I18nNamespace,
+  Record<LocaleId, () => Promise<{ default: Record<string, string> }>>
+> = {
+  settings: {
+    en: () => import('./locales/en/settings.json'),
+    'zh-Hans': () => import('./locales/zh-Hans/settings.json'),
+  },
 };
 
 const pluralRulesCache = new Map<LocaleId, Intl.PluralRules>();
@@ -149,6 +169,59 @@ export function applyHostSuggestedLocale(rawLocale: string | null | undefined): 
   return target;
 }
 
+export function isI18nNamespaceLoaded(
+  namespace: I18nNamespace,
+  locale?: LocaleId,
+): boolean {
+  const target = locale ?? currentSnapshot.locale;
+  return loadedNamespaces[target].has(namespace);
+}
+
+export async function loadI18nNamespace(
+  namespace: I18nNamespace,
+  locale?: LocaleId,
+): Promise<void> {
+  requestedNamespaces.add(namespace);
+  const target = locale ?? currentSnapshot.locale;
+  if (loadedNamespaces[target].has(namespace)) return;
+
+  const cacheKey = `${target}:${namespace}`;
+  const existing = inflightNamespaceLoads.get(cacheKey);
+  if (existing) return existing;
+
+  const loader = NAMESPACE_LOADERS[namespace]?.[target];
+  if (!loader) return;
+
+  const promise = loader()
+    .then((mod) => {
+      const dict = mod.default;
+      if (dict && typeof dict === 'object') {
+        Object.assign(DICTIONARIES[target], dict);
+      }
+      loadedNamespaces[target].add(namespace);
+      updateSnapshot({});
+    })
+    .finally(() => {
+      inflightNamespaceLoads.delete(cacheKey);
+    });
+
+  inflightNamespaceLoads.set(cacheKey, promise);
+  return promise;
+}
+
+export function useI18nNamespace(namespace: I18nNamespace): boolean {
+  const snap = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+  const loaded = loadedNamespaces[snap.locale].has(namespace);
+
+  useEffect(() => {
+    if (!loadedNamespaces[snap.locale].has(namespace)) {
+      void loadI18nNamespace(namespace, snap.locale);
+    }
+  }, [namespace, snap.locale]);
+
+  return loaded;
+}
+
 export async function preloadLocale(locale: LocaleId): Promise<MessageDict> {
   return DICTIONARIES[locale] ?? DICTIONARIES[FALLBACK_LOCALE];
 }
@@ -166,6 +239,14 @@ export async function setLocale(
 
   updateSnapshot({ locale: normalized, loading: false });
   syncEnvironmentLocale(normalized, writeStorage);
+
+  if (requestedNamespaces.size > 0) {
+    for (const ns of requestedNamespaces) {
+      if (!loadedNamespaces[normalized].has(ns)) {
+        void loadI18nNamespace(ns, normalized);
+      }
+    }
+  }
 
   if (options?.persist) {
     hubPersistedLocale = normalized;

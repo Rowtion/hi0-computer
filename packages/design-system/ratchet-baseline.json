@@ -133,12 +133,19 @@
       "hardcodedColors": 47,
       "pixelRadii": 11
     },
+    "apps/space-console/src/managed-agent/intelligent-ui.css": {
+      "pixelRadii": 18
+    },
+    "apps/space-console/src/managed-agent/live-voice-overlays.css": {
+      "hardcodedColors": 22,
+      "pixelRadii": 16
+    },
     "apps/space-console/src/managed-agent/managed-session-view.css": {
       "pixelRadii": 16
     },
     "apps/space-console/src/managed-agent/managed-stage.css": {
-      "hardcodedColors": 53,
-      "pixelRadii": 83
+      "hardcodedColors": 31,
+      "pixelRadii": 49
     },
     "apps/space-console/src/native-apps/Hi0ActivityApp.tsx": {
       "rawButtons": 10,
