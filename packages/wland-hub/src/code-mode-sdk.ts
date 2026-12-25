@@ -1015,6 +1015,7 @@ _ZYGOTE_PY_SOURCE = """import array
 import atexit
 import json
 import os
+import select
 import signal
 import socket
 import sys
@@ -1077,93 +1078,161 @@ def main():
     sock_path = sys.argv[1]
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     sock.connect(sock_path)
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_r, False)
+    os.set_blocking(wake_w, False)
+
+    def _sigchld_handler(_signum, _frame):
+        pass
+
+    signal.signal(signal.SIGCHLD, _sigchld_handler)
+    signal.set_wakeup_fd(wake_w, warn_on_full_buffer=False)
+
+    def _drain_wakeup():
+        while True:
+            try:
+                data = os.read(wake_r, 4096)
+                if not data:
+                    break
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+
+    def _reap_children():
+        while True:
+            try:
+                reaped_pid, status = os.waitpid(-1, os.WNOHANG)
+            except ChildProcessError:
+                break
+            if reaped_pid <= 0:
+                break
+            exit_code = os.waitstatus_to_exitcode(status)
+            sock.sendall((json.dumps({"pid": reaped_pid, "exitCode": exit_code}) + "\\n").encode("utf-8"))
+
     try:
         while True:
-            meta, fds = _recv_request(sock)
-            if meta is None or fds is None:
-                break
-            out_w, err_w = fds[0], fds[1]
-            pid = os.fork()
-            if pid == 0:
+            try:
+                readable, _, _ = select.select([sock, wake_r], [], [])
+            except InterruptedError:
+                continue
+            if wake_r in readable:
+                _drain_wakeup()
+                _reap_children()
+            if sock in readable:
+                meta, fds = _recv_request(sock)
+                if meta is None or fds is None:
+                    break
+                out_w, err_w = fds[0], fds[1]
                 try:
-                    os.setsid()
+                    pid = os.fork()
                 except OSError:
-                    pass
-                try:
-                    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
-                except Exception:
-                    pass
-                try:
-                    devnull_fd = os.open(os.devnull, os.O_RDONLY)
-                    os.dup2(devnull_fd, 0)
-                    if devnull_fd > 2:
-                        os.close(devnull_fd)
-                except OSError:
-                    pass
-                os.dup2(out_w, 1)
-                os.dup2(err_w, 2)
-                try:
-                    sock.close()
-                except Exception:
-                    pass
-                for fd in fds:
-                    if fd > 2:
+                    for fd in fds:
                         try:
                             os.close(fd)
                         except OSError:
                             pass
-                _close_extra_fds(2)
-                code_exit = 0
-                try:
-                    work_cwd = meta.get("cwd") or "/"
-                    os.chdir(work_cwd)
-                    run_env = meta.get("env") or {}
-                    os.environ.clear()
-                    os.environ.update(run_env)
-                    user_path = meta["userPath"]
-                    sys.argv = [user_path]
-                    with open(user_path, "r", encoding="utf-8") as _f:
-                        _src = _f.read()
-                    _ns = {"__name__": "__main__", "__file__": user_path, "hi0": hi0}
-                    exec(compile(_src, user_path, "exec"), _ns)
-                except SystemExit as _se:
-                    if _se.code is None:
-                        code_exit = 0
-                    elif isinstance(_se.code, int):
-                        code_exit = _se.code
-                    else:
+                    raise
+                if pid == 0:
+                    try:
+                        signal.set_wakeup_fd(-1)
+                    except Exception:
+                        pass
+                    try:
+                        signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+                    except Exception:
+                        pass
+                    try:
+                        os.setsid()
+                    except OSError:
+                        pass
+                    try:
+                        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+                    except Exception:
+                        pass
+                    try:
+                        devnull_fd = os.open(os.devnull, os.O_RDONLY)
+                        os.dup2(devnull_fd, 0)
+                        if devnull_fd > 2:
+                            os.close(devnull_fd)
+                    except OSError:
+                        pass
+                    os.dup2(out_w, 1)
+                    os.dup2(err_w, 2)
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
+                    for fd in (wake_r, wake_w):
+                        if fd > 2:
+                            try:
+                                os.close(fd)
+                            except OSError:
+                                pass
+                    for fd in fds:
+                        if fd > 2:
+                            try:
+                                os.close(fd)
+                            except OSError:
+                                pass
+                    _close_extra_fds(2)
+                    code_exit = 0
+                    try:
+                        work_cwd = meta.get("cwd") or "/"
+                        os.chdir(work_cwd)
+                        run_env = meta.get("env") or {}
+                        os.environ.clear()
+                        os.environ.update(run_env)
+                        user_path = meta["userPath"]
+                        sys.argv = [user_path]
+                        with open(user_path, "r", encoding="utf-8") as _f:
+                            _src = _f.read()
+                        _ns = {"__name__": "__main__", "__file__": user_path, "hi0": hi0}
+                        exec(compile(_src, user_path, "exec"), _ns)
+                    except SystemExit as _se:
+                        if _se.code is None:
+                            code_exit = 0
+                        elif isinstance(_se.code, int):
+                            code_exit = _se.code
+                        else:
+                            try:
+                                sys.stderr.write(str(_se.code) + "\\n")
+                            except Exception:
+                                pass
+                            code_exit = 1
+                    except BaseException:
+                        traceback.print_exc()
+                        code_exit = 1
+                    finally:
                         try:
-                            sys.stderr.write(str(_se.code) + "\\n")
+                            atexit._run_exitfuncs()
                         except Exception:
                             pass
-                        code_exit = 1
-                except BaseException:
-                    traceback.print_exc()
-                    code_exit = 1
-                finally:
+                        try:
+                            sys.stdout.flush()
+                        except Exception:
+                            pass
+                        try:
+                            sys.stderr.flush()
+                        except Exception:
+                            pass
+                        os._exit(code_exit)
+                for fd in fds:
                     try:
-                        atexit._run_exitfuncs()
-                    except Exception:
+                        os.close(fd)
+                    except OSError:
                         pass
-                    try:
-                        sys.stdout.flush()
-                    except Exception:
-                        pass
-                    try:
-                        sys.stderr.flush()
-                    except Exception:
-                        pass
-                    os._exit(code_exit)
-            for fd in fds:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-            sock.sendall((json.dumps({"pid": pid}) + "\\n").encode("utf-8"))
-            _, status = os.waitpid(pid, 0)
-            exit_code = os.waitstatus_to_exitcode(status)
-            sock.sendall((json.dumps({"exitCode": exit_code}) + "\\n").encode("utf-8"))
+                sock.sendall((json.dumps({"reqId": meta.get("reqId"), "pid": pid}) + "\\n").encode("utf-8"))
     finally:
+        try:
+            signal.set_wakeup_fd(-1)
+        except Exception:
+            pass
+        for fd in (wake_r, wake_w):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             sock.close()
         except Exception:
@@ -1285,27 +1354,13 @@ def _load_proxy_env():
     return parsed
 
 
-def _recv_json_line(conn):
-    buf = bytearray()
-    while True:
-        nl = buf.find(b"\n")
-        if nl != -1:
-            return json.loads(bytes(buf[:nl]).decode("utf-8", errors="replace"))
-        chunk = conn.recv(4096)
-        if not chunk:
-            return None
-        buf.extend(chunk)
-
-
 class _ZygoteProc:
-    def __init__(self, pid, stdout, stderr, manager, conn):
+    def __init__(self, pid, stdout, stderr):
         self.pid = pid
         self.stdout = stdout
         self.stderr = stderr
         self.returncode = None
-        self._manager = manager
-        self._conn = conn
-        self._released = False
+        self._done = threading.Event()
 
     def poll(self):
         return self.returncode
@@ -1316,27 +1371,14 @@ class _ZygoteProc:
         except OSError:
             pass
 
-    def wait(self):
-        if self.returncode is not None:
-            return self.returncode
-        try:
-            resp = _recv_json_line(self._conn)
-            if isinstance(resp, dict) and isinstance(resp.get("exitCode"), int):
-                self.returncode = resp["exitCode"]
-            else:
-                self.returncode = -1
-                self._manager._handle_broken()
-        except Exception:
-            self.returncode = -1
-            self._manager._handle_broken()
-        finally:
-            self._release()
-        return self.returncode
+    def _set_exit(self, exit_code):
+        if self.returncode is None:
+            self.returncode = exit_code
+        self._done.set()
 
-    def _release(self):
-        if not self._released:
-            self._released = True
-            self._manager._release_busy()
+    def wait(self):
+        self._done.wait()
+        return self.returncode if self.returncode is not None else -1
 
 
 class _ZygoteManager:
@@ -1349,12 +1391,16 @@ class _ZygoteManager:
             and hasattr(socket, "AF_UNIX")
             and hasattr(socket, "SCM_RIGHTS")
         )
-        self._busy_lock = threading.Lock()
+        self._fork_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._proc = None
         self._conn = None
         self._spawning = False
         self._sock_seq = 0
+        self._req_seq = 0
+        self._pending_forks = {}
+        self._active_procs = {}
+        self._early_exits = {}
 
     def start(self, wait=False):
         if not self._supported or global_shutdown.is_set():
@@ -1379,6 +1425,52 @@ class _ZygoteManager:
         finally:
             with self._state_lock:
                 self._spawning = False
+
+    def _reader_loop(self, conn):
+        buf = bytearray()
+        try:
+            while True:
+                chunk = conn.recv(65536)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                while True:
+                    nl = buf.find(b"\n")
+                    if nl == -1:
+                        break
+                    raw = bytes(buf[:nl])
+                    del buf[: nl + 1]
+                    if not raw:
+                        continue
+                    msg = json.loads(raw.decode("utf-8", errors="replace"))
+                    if not isinstance(msg, dict):
+                        continue
+                    if "reqId" in msg:
+                        req_id = msg.get("reqId")
+                        child_pid = msg.get("pid")
+                        with self._state_lock:
+                            waiter = self._pending_forks.pop(req_id, None)
+                        if waiter is not None:
+                            if isinstance(child_pid, int):
+                                waiter["pid"] = child_pid
+                            else:
+                                waiter["failed"] = True
+                            waiter["event"].set()
+                    elif "exitCode" in msg and isinstance(msg.get("pid"), int):
+                        reaped_pid = msg["pid"]
+                        exit_code = msg["exitCode"]
+                        if not isinstance(exit_code, int):
+                            exit_code = -1
+                        with self._state_lock:
+                            zproc = self._active_procs.pop(reaped_pid, None)
+                            if zproc is None:
+                                self._early_exits[reaped_pid] = exit_code
+                        if zproc is not None:
+                            zproc._set_exit(exit_code)
+        except Exception:
+            pass
+        finally:
+            self._handle_broken(expected_conn=conn)
 
     def _spawn_sync(self):
         if not self._supported or global_shutdown.is_set():
@@ -1422,6 +1514,7 @@ class _ZygoteManager:
                     return
                 self._proc = proc
                 self._conn = conn
+            threading.Thread(target=self._reader_loop, args=(conn,), daemon=True).start()
         except Exception:
             if proc is not None:
                 _kill_proc(proc)
@@ -1437,12 +1530,25 @@ class _ZygoteManager:
             except OSError:
                 pass
 
-    def _handle_broken(self):
+    def _handle_broken(self, expected_conn=None):
         with self._state_lock:
+            if expected_conn is not None and self._conn is not expected_conn:
+                return
             conn = self._conn
             proc = self._proc
             self._conn = None
             self._proc = None
+            pending_forks = list(self._pending_forks.values())
+            self._pending_forks.clear()
+            active_procs = list(self._active_procs.values())
+            self._active_procs.clear()
+            self._early_exits.clear()
+        for waiter in pending_forks:
+            waiter["failed"] = True
+            waiter["event"].set()
+        for zproc in active_procs:
+            _kill_proc(zproc)
+            zproc._set_exit(-1)
         if conn is not None:
             try:
                 conn.close()
@@ -1453,60 +1559,75 @@ class _ZygoteManager:
         if not global_shutdown.is_set():
             self._schedule_respawn()
 
-    def _release_busy(self):
-        try:
-            self._busy_lock.release()
-        except RuntimeError:
-            pass
-
     def try_spawn(self, user_path, work_cwd, env):
         if not self._supported or global_shutdown.is_set():
             return None
-        if not self._busy_lock.acquire(blocking=False):
-            return None
-        with self._state_lock:
-            conn = self._conn
-            proc = self._proc
-        if conn is None or proc is None or proc.poll() is not None:
-            self._release_busy()
-            if proc is not None and proc.poll() is not None:
-                self._handle_broken()
-            else:
-                self._schedule_respawn()
-            return None
-        out_r = out_w = err_r = err_w = -1
-        try:
-            out_r, out_w = os.pipe()
-            err_r, err_w = os.pipe()
-            meta_bytes = (json.dumps({"userPath": user_path, "cwd": work_cwd, "env": env}) + "\n").encode("utf-8")
-            conn.sendmsg(
-                [b"R"],
-                [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [out_w, err_w]))],
-            )
-            os.close(out_w)
-            out_w = -1
-            os.close(err_w)
-            err_w = -1
-            conn.sendall(meta_bytes)
-            pid_resp = _recv_json_line(conn)
-            if not isinstance(pid_resp, dict) or not isinstance(pid_resp.get("pid"), int):
-                raise RuntimeError("Invalid zygote pid response")
-            child_pid = pid_resp["pid"]
-            stdout_f = os.fdopen(out_r, "rb", 0)
-            out_r = -1
-            stderr_f = os.fdopen(err_r, "rb", 0)
-            err_r = -1
-            return _ZygoteProc(child_pid, stdout_f, stderr_f, self, conn)
-        except Exception:
-            for fd in (out_r, out_w, err_r, err_w):
-                if fd >= 0:
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
-            self._handle_broken()
-            self._release_busy()
-            return None
+        with self._fork_lock:
+            with self._state_lock:
+                conn = self._conn
+                proc = self._proc
+                if conn is None or proc is None or proc.poll() is not None:
+                    need_broken = proc is not None and proc.poll() is not None
+                    conn_ref = conn
+                    req_id = None
+                    waiter = None
+                else:
+                    need_broken = False
+                    conn_ref = conn
+                    self._req_seq += 1
+                    req_id = self._req_seq
+                    waiter = {"event": threading.Event(), "pid": None, "failed": False}
+                    self._pending_forks[req_id] = waiter
+            if waiter is None:
+                if need_broken:
+                    self._handle_broken(expected_conn=conn_ref)
+                else:
+                    self._schedule_respawn()
+                return None
+            out_r = out_w = err_r = err_w = -1
+            try:
+                out_r, out_w = os.pipe()
+                err_r, err_w = os.pipe()
+                meta_bytes = (
+                    json.dumps({"reqId": req_id, "userPath": user_path, "cwd": work_cwd, "env": env}) + "\n"
+                ).encode("utf-8")
+                conn.sendmsg(
+                    [b"R"],
+                    [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [out_w, err_w]))],
+                )
+                os.close(out_w)
+                out_w = -1
+                os.close(err_w)
+                err_w = -1
+                conn.sendall(meta_bytes)
+                if not waiter["event"].wait(timeout=5.0) or waiter["failed"] or not isinstance(waiter["pid"], int):
+                    raise RuntimeError("Invalid zygote pid response")
+                child_pid = waiter["pid"]
+                stdout_f = os.fdopen(out_r, "rb", 0)
+                out_r = -1
+                stderr_f = os.fdopen(err_r, "rb", 0)
+                err_r = -1
+                zproc = _ZygoteProc(child_pid, stdout_f, stderr_f)
+                with self._state_lock:
+                    early_code = self._early_exits.pop(child_pid, None)
+                    if early_code is not None:
+                        zproc._set_exit(early_code)
+                    elif self._conn is not conn:
+                        zproc._set_exit(-1)
+                    else:
+                        self._active_procs[child_pid] = zproc
+                return zproc
+            except Exception:
+                with self._state_lock:
+                    self._pending_forks.pop(req_id, None)
+                for fd in (out_r, out_w, err_r, err_w):
+                    if fd >= 0:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                self._handle_broken(expected_conn=conn)
+                return None
 
     def close(self):
         with self._state_lock:
@@ -1514,6 +1635,17 @@ class _ZygoteManager:
             proc = self._proc
             self._conn = None
             self._proc = None
+            pending_forks = list(self._pending_forks.values())
+            self._pending_forks.clear()
+            active_procs = list(self._active_procs.values())
+            self._active_procs.clear()
+            self._early_exits.clear()
+        for waiter in pending_forks:
+            waiter["failed"] = True
+            waiter["event"].set()
+        for zproc in active_procs:
+            _kill_proc(zproc)
+            zproc._set_exit(-1)
         if conn is not None:
             try:
                 conn.close()
@@ -1930,6 +2062,8 @@ def _run_job(run_id, lang, code, cwd, tpl_dir, base_env, extra_env=None, zygote_
             pass
 
     exit_code = -1
+    srv = None
+    rpc_thread = None
     try:
         if os.name != "nt" and hasattr(socket, "AF_UNIX"):
             srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -1945,7 +2079,8 @@ def _run_job(run_id, lang, code, cwd, tpl_dir, base_env, extra_env=None, zygote_
             rpc_endpoint = f"tcp://127.0.0.1:{srv.getsockname()[1]}"
         srv.listen(32)
         srv.settimeout(0.25)
-        threading.Thread(target=rpc_server, args=(srv,), daemon=True).start()
+        rpc_thread = threading.Thread(target=rpc_server, args=(srv,), daemon=True)
+        rpc_thread.start()
 
         env = base_env.copy()
         proxy_env = _load_proxy_env()
@@ -2061,6 +2196,15 @@ def _run_job(run_id, lang, code, cwd, tpl_dir, base_env, extra_env=None, zygote_
         exit_code = 1
     finally:
         run_shutdown.set()
+        if srv is not None:
+            try:
+                srv.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                srv.close()
+            except Exception:
+                pass
         proc = state.get("proc")
         if proc is not None and proc.poll() is None:
             _kill_proc(proc)
@@ -2075,6 +2219,8 @@ def _run_job(run_id, lang, code, cwd, tpl_dir, base_env, extra_env=None, zygote_
         with runs_lock:
             runs.pop(run_id, None)
         emit(EXIT_PREFIX, {"runId": run_id, "exitCode": exit_code})
+        if rpc_thread is not None:
+            rpc_thread.join(timeout=0.5)
         shutil.rmtree(run_dir, ignore_errors=True)
 
 

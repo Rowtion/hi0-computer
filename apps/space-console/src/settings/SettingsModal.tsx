@@ -1,10 +1,13 @@
 import {
   AlertTriangle,
+  Archive,
   Check,
   ChevronLeft,
   ChevronRight,
   ExternalLink,
   Moon,
+  Pause,
+  Play,
   RotateCcw,
   Sun,
   SunMoon,
@@ -12,14 +15,16 @@ import {
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { m, useReducedMotion } from 'motion/react';
+import { AnimatePresence, m, useReducedMotion } from 'motion/react';
 import { isSettingsRouteId, type SettingsRouteId } from '@hi0/protocol';
 import {
   Badge,
   Button,
+  Checkbox,
   ChromeButton,
   Dialog,
   DialogContent,
+  Input,
   motionTokens,
   OverlayDialog,
   RadioGroup,
@@ -44,6 +49,11 @@ import {
   useOrbDefaultInteraction,
   usePreferredLiveVoice,
 } from '../managed-agent/live-subtitle-style';
+import {
+  requestBootstrapStart,
+  type RuntimeBackgroundUpdateStatus,
+  type RuntimeBootstrapSnapshot,
+} from '../onboarding/bootstrap-start';
 import type { OnboardingSetupStep, ThemePreference } from '../onboarding/Hi0Onboarding';
 import { AgentModelsSettingsSection } from './AgentModelsSettingsSection';
 import { ConnectorsSettingsSection } from './ConnectorsSettingsSection';
@@ -55,7 +65,41 @@ import { VoiceAndOrbSettingsSection } from './VoiceAndOrbSettingsSection';
 import { WallpaperSettingsSection } from './WallpaperSettingsSection';
 import { UninstallSection } from './UninstallSection';
 import thirdPartyNoticesRaw from '../../../../THIRD_PARTY_NOTICES.md?raw';
+import type { VmLifecycleState } from '../stores/hub-status-store';
 import './settings-macos.css';
+
+interface VmSnapshotItem {
+  id: string;
+  name: string;
+  runtime: string;
+  vmName: string;
+  createdAt: string;
+  sizeBytes: number;
+  includesWorkspace: boolean;
+  artifactType: string;
+  artifactRef: string;
+}
+
+interface VmSnapshotLimitsInfo {
+  count: number;
+  maxCount: number;
+  totalBytes: number;
+  maxTotalBytes: number;
+  localMode: boolean;
+}
+
+function formatCheckpointBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let value = bytes;
+  let unitIdx = 0;
+  while (value >= 1024 && unitIdx < units.length - 1) {
+    value /= 1024;
+    unitIdx += 1;
+  }
+  const decimals = unitIdx === 0 ? 0 : value >= 100 ? 0 : 1;
+  return `${value.toFixed(decimals)} ${units[unitIdx]}`;
+}
 
 const HI0_OS_VERSION = '0.4.0';
 
@@ -126,6 +170,12 @@ export interface SettingsModalProps {
   onRemoveCustomWallpaper: () => void;
   restarting?: boolean;
   onRestartVm?: () => void;
+  pausing?: boolean;
+  resuming?: boolean;
+  vmLifecycleState?: VmLifecycleState;
+  onPauseVm?: () => void;
+  onResumeVm?: () => void;
+  onSnapshotRestored?: () => void;
   resetting: boolean;
   onResetVm: () => void;
   workspaceDir?: string;
@@ -139,6 +189,7 @@ export interface SettingsModalProps {
   onOpenSpaceFinder?: () => void;
   onChangeSpaceDir?: () => void;
   initialUpdateInfo?: Hi0UpdateInfo | null;
+  initialBootstrapSnapshot?: RuntimeBootstrapSnapshot | null;
   onUpdateInfoChange?: (info: Hi0UpdateInfo | null) => void;
   onUninstalled?: (opts: { removedRuntime: boolean; removedAppData: boolean }) => void;
 }
@@ -157,6 +208,12 @@ export function SettingsModal({
   onRemoveCustomWallpaper,
   restarting = false,
   onRestartVm,
+  pausing = false,
+  resuming = false,
+  vmLifecycleState = 'running',
+  onPauseVm,
+  onResumeVm,
+  onSnapshotRestored,
   resetting,
   onResetVm,
   workspaceDir = '',
@@ -168,10 +225,11 @@ export function SettingsModal({
   onOpenSpaceFinder,
   onChangeSpaceDir,
   initialUpdateInfo = null,
+  initialBootstrapSnapshot = null,
   onUpdateInfoChange,
   onUninstalled,
 }: SettingsModalProps) {
-  const { t, locale, setLocale, locales } = useI18n();
+  const { t, locale, setLocale, locales, formatDate } = useI18n();
   const { announce } = useLiveAnnouncer();
   const { notifyWarning } = useActionFeedback();
   const preferredVoice = usePreferredLiveVoice();
@@ -184,12 +242,181 @@ export function SettingsModal({
   const [clearBrowserConfirmOpen, setClearBrowserConfirmOpen] = useState(false);
   const [clearingBrowserData, setClearingBrowserData] = useState(false);
   const [browserClearStatus, setBrowserClearStatus] = useState<'idle' | 'done' | 'error'>('idle');
+  const [snapshots, setSnapshots] = useState<VmSnapshotItem[]>([]);
+  const [snapshotLimits, setSnapshotLimits] = useState<VmSnapshotLimitsInfo | null>(null);
+  const [snapshotsLoading, setSnapshotsLoading] = useState(false);
+  const [snapshotName, setSnapshotName] = useState('');
+  const [snapshotIncludeWorkspace, setSnapshotIncludeWorkspace] = useState(true);
+  const [snapshotCreating, setSnapshotCreating] = useState(false);
+  const [snapshotRestoringId, setSnapshotRestoringId] = useState<string | null>(null);
+  const [snapshotDeletingId, setSnapshotDeletingId] = useState<string | null>(null);
+  const [restoreConfirmSnapshotId, setRestoreConfirmSnapshotId] = useState<string | null>(null);
+  const [snapshotError, setSnapshotError] = useState<string | null>(null);
   const [updateInfo, setUpdateInfo] = useState<Hi0UpdateInfo | null>(initialUpdateInfo);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [bootstrapSnapshot, setBootstrapSnapshot] = useState<RuntimeBootstrapSnapshot | null>(
+    initialBootstrapSnapshot,
+  );
+  const [restartingRuntimeUpdate, setRestartingRuntimeUpdate] = useState(false);
   const reducedMotion = useReducedMotion() ?? false;
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const clearBrowserTriggerRef = useRef<HTMLButtonElement | null>(null);
   const resetTriggerRef = useRef<HTMLButtonElement | null>(null);
+
+  const snapshotBusy =
+    snapshotCreating || snapshotRestoringId !== null || snapshotDeletingId !== null;
+  const maintenanceBusy = resetting || restarting || pausing || resuming || snapshotBusy;
+
+  useEscapeLayer(
+    open && restoreConfirmSnapshotId !== null,
+    ESCAPE_LAYER_PRIORITY.SETTINGS_CONFIRM,
+    () => {
+      if (maintenanceBusy) return true;
+      setRestoreConfirmSnapshotId(null);
+      return true;
+    },
+  );
+  const isLocalMode = Boolean(snapshotLimits?.localMode);
+  const snapshotCapReached = Boolean(
+    snapshotLimits &&
+      (snapshotLimits.count >= snapshotLimits.maxCount ||
+        snapshotLimits.totalBytes >= snapshotLimits.maxTotalBytes),
+  );
+
+  const loadSnapshots = useCallback(async () => {
+    setSnapshotsLoading(true);
+    setSnapshotError(null);
+    try {
+      const res = await hubFetch('/api/session/snapshots');
+      const data = (await res.json().catch(() => ({ ok: false }))) as {
+        ok?: boolean;
+        snapshots?: VmSnapshotItem[];
+        limits?: VmSnapshotLimitsInfo;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        if (res.status !== 501) {
+          setSnapshotError(data.error ?? t('settings.general.checkpointLoadError'));
+        }
+        return;
+      }
+      setSnapshots(Array.isArray(data.snapshots) ? data.snapshots : []);
+      if (data.limits) {
+        setSnapshotLimits(data.limits);
+      }
+    } catch {
+      setSnapshotError(t('settings.general.checkpointLoadError'));
+    } finally {
+      setSnapshotsLoading(false);
+    }
+  }, [t]);
+
+  useEffect(() => {
+    if (open && route === 'general/maintenance') {
+      void loadSnapshots();
+    }
+  }, [open, route, loadSnapshots]);
+
+  const handleCreateSnapshot = async () => {
+    if (maintenanceBusy || isLocalMode || snapshotCapReached) return;
+    setSnapshotCreating(true);
+    setSnapshotError(null);
+    setRestoreConfirmSnapshotId(null);
+    try {
+      const res = await hubFetch('/api/session/snapshots', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: snapshotName.trim(),
+          includeWorkspace: snapshotIncludeWorkspace,
+        }),
+      });
+      const data = (await res.json().catch(() => ({ ok: false }))) as {
+        ok?: boolean;
+        snapshots?: VmSnapshotItem[];
+        limits?: VmSnapshotLimitsInfo;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        setSnapshotError(data.error ?? t('settings.general.checkpointCreateError'));
+        return;
+      }
+      setSnapshotName('');
+      if (Array.isArray(data.snapshots)) {
+        setSnapshots(data.snapshots);
+      } else {
+        await loadSnapshots();
+      }
+      if (data.limits) {
+        setSnapshotLimits(data.limits);
+      }
+    } catch {
+      setSnapshotError(t('settings.general.checkpointCreateError'));
+    } finally {
+      setSnapshotCreating(false);
+    }
+  };
+
+  const handleRestoreSnapshot = async (id: string) => {
+    if (maintenanceBusy || isLocalMode) return;
+    setSnapshotRestoringId(id);
+    setSnapshotError(null);
+    setRestoreConfirmSnapshotId(null);
+    try {
+      const res = await hubFetch(`/api/session/snapshots/${encodeURIComponent(id)}/restore`, {
+        method: 'POST',
+      });
+      const data = (await res.json().catch(() => ({ ok: false }))) as {
+        ok?: boolean;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        setSnapshotError(data.error ?? t('settings.general.checkpointRestoreError'));
+        return;
+      }
+      onSnapshotRestored?.();
+    } catch {
+      setSnapshotError(t('settings.general.checkpointRestoreError'));
+    } finally {
+      setSnapshotRestoringId(null);
+    }
+  };
+
+  const handleDeleteSnapshot = async (id: string) => {
+    if (maintenanceBusy || isLocalMode) return;
+    setSnapshotDeletingId(id);
+    setSnapshotError(null);
+    if (restoreConfirmSnapshotId === id) {
+      setRestoreConfirmSnapshotId(null);
+    }
+    try {
+      const res = await hubFetch(`/api/session/snapshots/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      });
+      const data = (await res.json().catch(() => ({ ok: false }))) as {
+        ok?: boolean;
+        snapshots?: VmSnapshotItem[];
+        limits?: VmSnapshotLimitsInfo;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        setSnapshotError(data.error ?? t('settings.general.checkpointDeleteError'));
+        return;
+      }
+      if (Array.isArray(data.snapshots)) {
+        setSnapshots(data.snapshots);
+      } else {
+        setSnapshots((prev) => prev.filter((item) => item.id !== id));
+      }
+      if (data.limits) {
+        setSnapshotLimits(data.limits);
+      }
+    } catch {
+      setSnapshotError(t('settings.general.checkpointDeleteError'));
+    } finally {
+      setSnapshotDeletingId(null);
+    }
+  };
 
   useEffect(() => {
     if (!requestedRoute) return;
@@ -243,6 +470,99 @@ export function SettingsModal({
     void handleCheckUpdate(false);
   }, [open, updateInfo, handleCheckUpdate]);
 
+  const fetchBootstrapSnapshot = useCallback(async () => {
+    try {
+      const res = await hubFetch('/api/system/bootstrap');
+      if (!res.ok) return null;
+      const payload = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        bootstrap?: RuntimeBootstrapSnapshot;
+      } | null;
+      const next =
+        payload && typeof payload === 'object' && payload.bootstrap && typeof payload.bootstrap === 'object'
+          ? payload.bootstrap
+          : null;
+      if (next) {
+        setBootstrapSnapshot(next);
+      }
+      return next;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    void fetchBootstrapSnapshot();
+  }, [open, fetchBootstrapSnapshot]);
+
+  const stagedUpdateReady = Boolean(bootstrapSnapshot?.stagedUpdateReady);
+  const stagedUpdateVersion = bootstrapSnapshot?.stagedUpdateVersion?.trim() || null;
+  const backgroundUpdateStatus: RuntimeBackgroundUpdateStatus | undefined =
+    bootstrapSnapshot?.backgroundUpdateStatus;
+  const isBootstrapTransitioning =
+    bootstrapSnapshot?.phase === 'checking' ||
+    bootstrapSnapshot?.phase === 'verifying' ||
+    bootstrapSnapshot?.phase === 'importing' ||
+    bootstrapSnapshot?.phase === 'starting_vm';
+
+  useEffect(() => {
+    if (!open) return;
+    const shouldPoll =
+      restartingRuntimeUpdate ||
+      isBootstrapTransitioning ||
+      backgroundUpdateStatus === 'checking' ||
+      backgroundUpdateStatus === 'downloading' ||
+      backgroundUpdateStatus === 'verifying';
+    if (!shouldPoll) return;
+    const timer = window.setInterval(() => {
+      void fetchBootstrapSnapshot().then((next) => {
+        if (!next) return;
+        if (restartingRuntimeUpdate && next.phase === 'ready' && !next.stagedUpdateReady) {
+          setRestartingRuntimeUpdate(false);
+          announce(t('settings.update.runtimeRestartSuccess'), { politeness: 'polite' });
+        } else if (restartingRuntimeUpdate && next.phase === 'error') {
+          setRestartingRuntimeUpdate(false);
+          notifyWarning(
+            t('settings.update.runtimeRestartFailed'),
+            next.error || t('desktop.error.serviceUnavailable'),
+          );
+        }
+      });
+    }, 1200);
+    return () => window.clearInterval(timer);
+  }, [
+    open,
+    restartingRuntimeUpdate,
+    isBootstrapTransitioning,
+    backgroundUpdateStatus,
+    fetchBootstrapSnapshot,
+    announce,
+    notifyWarning,
+    t,
+  ]);
+
+  const handleRestartStagedRuntime = useCallback(async () => {
+    setRestartingRuntimeUpdate(true);
+    announce(t('settings.update.runtimeApplying'), { politeness: 'polite' });
+    const result = await requestBootstrapStart(
+      hubFetch,
+      t('settings.update.runtimeRestartFailed'),
+    );
+    if (!result.ok) {
+      setRestartingRuntimeUpdate(false);
+      notifyWarning(t('settings.update.runtimeRestartFailed'), result.error);
+      return;
+    }
+    if (result.bootstrap) {
+      setBootstrapSnapshot(result.bootstrap);
+      if (result.bootstrap.phase === 'ready' && !result.bootstrap.stagedUpdateReady) {
+        setRestartingRuntimeUpdate(false);
+        announce(t('settings.update.runtimeRestartSuccess'), { politeness: 'polite' });
+      }
+    }
+  }, [announce, notifyWarning, t]);
+
   useEscapeLayer(
     open && clearBrowserConfirmOpen,
     ESCAPE_LAYER_PRIORITY.SETTINGS_CONFIRM,
@@ -257,7 +577,20 @@ export function SettingsModal({
       if (!resetting) setResetConfirmOpen(false);
     },
   );
-  useEscapeLayer(open, ESCAPE_LAYER_PRIORITY.SETTINGS_MODAL, () => onOpenChange(false));
+  useEscapeLayer(open, ESCAPE_LAYER_PRIORITY.SETTINGS_MODAL, () => {
+    const activeEl =
+      typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+    if (
+      activeEl?.closest(
+        '.hi0-mpick__popover, [role="listbox"], [data-open="true"].hi0-mpick__trigger, [data-expanded="true"] [role="combobox"], [aria-expanded="true"][aria-haspopup], .hi0-agset-compact__voice-input',
+      )
+    ) {
+      return false;
+    }
+    onOpenChange(false);
+  });
 
   useEffect(() => {
     if (!open) {
@@ -832,6 +1165,45 @@ export function SettingsModal({
                             {hasAvail && updateInfo?.notes ? (
                               <div className="hi0-macset__update-notes">{updateInfo.notes}</div>
                             ) : null}
+                            {stagedUpdateReady || restartingRuntimeUpdate ? (
+                              <div
+                                className="hi0-macset__runtime-banner"
+                                role="status"
+                                data-testid="staged-runtime-update-banner"
+                                data-background-update-status={backgroundUpdateStatus ?? 'staged'}
+                              >
+                                <div className="hi0-macset__runtime-banner-copy">
+                                  <span className="hi0-macset__runtime-banner-title">
+                                    <span>{t('settings.update.runtimeStagedTitle')}</span>
+                                    {stagedUpdateVersion ? (
+                                      <Badge size="sm" tone="info">
+                                        v{stagedUpdateVersion}
+                                      </Badge>
+                                    ) : null}
+                                  </span>
+                                  <span className="hi0-macset__runtime-banner-desc">
+                                    {restartingRuntimeUpdate
+                                      ? t('settings.update.runtimeApplying')
+                                      : stagedUpdateVersion
+                                        ? t('settings.update.runtimeStagedVersion', {
+                                            version: stagedUpdateVersion,
+                                          })
+                                        : t('settings.update.runtimeStagedReady')}
+                                  </span>
+                                </div>
+                                <Button
+                                  size="sm"
+                                  variant="primary"
+                                  loading={restartingRuntimeUpdate}
+                                  disabled={restartingRuntimeUpdate || restarting || resetting}
+                                  onClick={() => void handleRestartStagedRuntime()}
+                                >
+                                  {restartingRuntimeUpdate
+                                    ? t('settings.update.runtimeRestarting')
+                                    : t('settings.update.runtimeRestartAction')}
+                                </Button>
+                              </div>
+                            ) : null}
                           </div>
                         );
                       })()}
@@ -951,7 +1323,7 @@ export function SettingsModal({
                             ref={clearBrowserTriggerRef}
                             size="sm"
                             variant={browserClearStatus === 'done' ? 'secondary' : 'danger'}
-                            disabled={clearingBrowserData || resetting || restarting}
+                            disabled={clearingBrowserData || maintenanceBusy}
                             aria-haspopup="dialog"
                             aria-expanded={clearBrowserConfirmOpen}
                             onClick={() => {
@@ -1058,6 +1430,352 @@ export function SettingsModal({
                         </m.div>
                       </OverlayDialog>
 
+                      {onPauseVm || onResumeVm ? (
+                        <div className="hi0-macset__row" data-row="vm-pause-resume">
+                          <div className="hi0-macset__row-text">
+                            <span className="hi0-macset__row-title-line">
+                              <span className="hi0-macset__row-title">
+                                {t('settings.general.pauseVm')}
+                              </span>
+                              <span
+                                className={`hi0-macset__inline-pill ${
+                                  vmLifecycleState === 'running' ? 'hi0-macset__inline-pill--live' : ''
+                                }`}
+                                data-vm-lifecycle-state={vmLifecycleState}
+                              >
+                                <span
+                                  className={`hi0-macset__status-dot ${
+                                    vmLifecycleState === 'paused'
+                                      ? 'hi0-macset__status-dot--paused'
+                                      : vmLifecycleState === 'stopped'
+                                        ? 'hi0-macset__status-dot--stopped'
+                                        : ''
+                                  }`}
+                                  aria-hidden="true"
+                                />
+                                <span>
+                                  {vmLifecycleState === 'paused'
+                                    ? t('settings.general.vmStatePaused')
+                                    : vmLifecycleState === 'running'
+                                      ? t('settings.general.vmStateRunning')
+                                      : t('settings.general.vmStateStopped')}
+                                </span>
+                              </span>
+                            </span>
+                            <span className="hi0-macset__row-sub">
+                              {isLocalMode
+                                ? t('settings.general.localModeDisabled')
+                                : t('settings.general.pauseVmDesc')}
+                            </span>
+                          </div>
+                          <div className="hi0-macset__row-right">
+                            {vmLifecycleState === 'paused' && onResumeVm ? (
+                              <Button
+                                size="sm"
+                                variant="primary"
+                                loading={resuming}
+                                disabled={maintenanceBusy || isLocalMode}
+                                data-action="resume-vm"
+                                onClick={() => {
+                                  setResetConfirmOpen(false);
+                                  setRestoreConfirmSnapshotId(null);
+                                  onResumeVm();
+                                }}
+                              >
+                                <Play size={13} aria-hidden="true" />
+                                <span>
+                                  {resuming
+                                    ? t('settings.general.resuming')
+                                    : t('settings.general.resumeButton')}
+                                </span>
+                              </Button>
+                            ) : onPauseVm ? (
+                              <Button
+                                size="sm"
+                                variant="secondary"
+                                loading={pausing}
+                                disabled={maintenanceBusy || isLocalMode}
+                                data-action="pause-vm"
+                                onClick={() => {
+                                  setResetConfirmOpen(false);
+                                  setRestoreConfirmSnapshotId(null);
+                                  onPauseVm();
+                                }}
+                              >
+                                <Pause size={13} aria-hidden="true" />
+                                <span>
+                                  {pausing
+                                    ? t('settings.general.pausing')
+                                    : t('settings.general.pauseButton')}
+                                </span>
+                              </Button>
+                            ) : null}
+                          </div>
+                        </div>
+                      ) : null}
+
+                      <div
+                        className="hi0-macset__row hi0-macset__row--col"
+                        data-section="vm-checkpoints"
+                      >
+                        <div className="hi0-macset__checkpoint-head">
+                          <div className="hi0-macset__row-text">
+                            <span className="hi0-macset__row-title-line">
+                              <Archive size={14} aria-hidden="true" />
+                              <span className="hi0-macset__row-title">
+                                {t('settings.general.checkpointsTitle')}
+                              </span>
+                            </span>
+                            <span className="hi0-macset__row-sub">
+                              {isLocalMode
+                                ? t('settings.general.localModeDisabled')
+                                : t('settings.general.checkpointsDesc')}
+                            </span>
+                          </div>
+                          {snapshotLimits ? (
+                            <span className="hi0-macset__checkpoint-usage hi0-macset__mono">
+                              {t('settings.general.checkpointStorageUsage', {
+                                count: snapshotLimits.count,
+                                maxCount: snapshotLimits.maxCount,
+                                used: formatCheckpointBytes(snapshotLimits.totalBytes),
+                                max: formatCheckpointBytes(snapshotLimits.maxTotalBytes),
+                              })}
+                            </span>
+                          ) : null}
+                        </div>
+
+                        {snapshotCapReached && !isLocalMode ? (
+                          <div className="hi0-macset__checkpoint-warn" role="status">
+                            <AlertTriangle size={14} aria-hidden="true" />
+                            <span>{t('settings.general.checkpointLimitWarning')}</span>
+                          </div>
+                        ) : null}
+
+                        {snapshotError ? (
+                          <div className="hi0-macset__row-error" role="alert">
+                            {snapshotError}
+                          </div>
+                        ) : null}
+
+                        <div className="hi0-macset__checkpoint-form">
+                          <div className="hi0-macset__checkpoint-input-wrap">
+                            <Input
+                              label={t('settings.general.checkpointNamePlaceholder')}
+                              hideLabel
+                              value={snapshotName}
+                              maxLength={80}
+                              disabled={maintenanceBusy || isLocalMode || snapshotCapReached}
+                              placeholder={t('settings.general.checkpointNamePlaceholder')}
+                              onChange={(e) => setSnapshotName(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  void handleCreateSnapshot();
+                                }
+                              }}
+                            />
+                          </div>
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            loading={snapshotCreating}
+                            disabled={maintenanceBusy || isLocalMode || snapshotCapReached}
+                            data-action="create-checkpoint"
+                            onClick={() => void handleCreateSnapshot()}
+                          >
+                            <span>
+                              {snapshotCreating
+                                ? t('settings.general.checkpointSaving')
+                                : t('settings.general.checkpointSaveButton')}
+                            </span>
+                          </Button>
+                        </div>
+
+                        <Checkbox
+                          checked={snapshotIncludeWorkspace}
+                          disabled={maintenanceBusy || isLocalMode || snapshotCapReached}
+                          label={t('settings.general.checkpointIncludeWorkspace')}
+                          onCheckedChange={(checked) => setSnapshotIncludeWorkspace(checked)}
+                        />
+
+                        {snapshotsLoading && snapshots.length === 0 ? (
+                          <div className="hi0-macset__row-sub">
+                            {t('settings.general.checkpointLoading')}
+                          </div>
+                        ) : snapshots.length === 0 ? (
+                          <div className="hi0-macset__row-sub">
+                            {t('settings.general.checkpointEmpty')}
+                          </div>
+                        ) : (
+                          <div className="hi0-macset__checkpoint-list" role="list">
+                            {snapshots.map((snap) => {
+                              const confirmingRestore = restoreConfirmSnapshotId === snap.id;
+                              const isRestoringThis = snapshotRestoringId === snap.id;
+                              const isDeletingThis = snapshotDeletingId === snap.id;
+                              return (
+                                <div
+                                  key={snap.id}
+                                  className="hi0-macset__checkpoint-item"
+                                  role="listitem"
+                                  data-checkpoint-id={snap.id}
+                                >
+                                  <div className="hi0-macset__checkpoint-item-row">
+                                    <div className="hi0-macset__row-text">
+                                      <span className="hi0-macset__row-title-line">
+                                        <span className="hi0-macset__row-title">{snap.name}</span>
+                                        {snap.includesWorkspace ? (
+                                          <Badge size="sm" tone="neutral">
+                                            {t('settings.general.checkpointWorkspaceTag')}
+                                          </Badge>
+                                        ) : null}
+                                      </span>
+                                      <span className="hi0-macset__checkpoint-meta hi0-macset__mono">
+                                        {formatDate(new Date(snap.createdAt), {
+                                          month: 'short',
+                                          day: 'numeric',
+                                          hour: '2-digit',
+                                          minute: '2-digit',
+                                        })}{' '}
+                                        · {formatCheckpointBytes(snap.sizeBytes)}
+                                      </span>
+                                    </div>
+                                    <div className="hi0-macset__row-right">
+                                      <Button
+                                        size="sm"
+                                        variant="secondary"
+                                        loading={isRestoringThis}
+                                        disabled={maintenanceBusy || isLocalMode}
+                                        data-action="restore-checkpoint"
+                                        onClick={() =>
+                                          setRestoreConfirmSnapshotId((prev) =>
+                                            prev === snap.id ? null : snap.id,
+                                          )
+                                        }
+                                      >
+                                        <RotateCcw size={13} aria-hidden="true" />
+                                        <span>
+                                          {isRestoringThis
+                                            ? t('settings.general.checkpointRestoring')
+                                            : t('settings.general.checkpointRestoreButton')}
+                                        </span>
+                                      </Button>
+                                      <Button
+                                        size="sm"
+                                        variant="danger"
+                                        loading={isDeletingThis}
+                                        disabled={maintenanceBusy || isLocalMode}
+                                        data-action="delete-checkpoint"
+                                        onClick={() => void handleDeleteSnapshot(snap.id)}
+                                      >
+                                        <Trash2 size={13} aria-hidden="true" />
+                                        <span>
+                                          {isDeletingThis
+                                            ? t('settings.general.checkpointDeleting')
+                                            : t('settings.general.checkpointDeleteButton')}
+                                        </span>
+                                      </Button>
+                                    </div>
+                                  </div>
+
+                                  <AnimatePresence initial={false}>
+                                    {confirmingRestore ? (
+                                      <m.div
+                                        key={`inline-restore-confirm-${snap.id}`}
+                                        className="hi0-macset__inline-confirm-wrap"
+                                        role="alertdialog"
+                                        aria-labelledby={`hi0-restore-confirm-title-${snap.id}`}
+                                        aria-describedby={`hi0-restore-confirm-desc-${snap.id}`}
+                                        initial={
+                                          reducedMotion ? { opacity: 0 } : { height: 0, opacity: 0 }
+                                        }
+                                        animate={
+                                          reducedMotion
+                                            ? { opacity: 1 }
+                                            : { height: 'auto', opacity: 1 }
+                                        }
+                                        exit={
+                                          reducedMotion ? { opacity: 0 } : { height: 0, opacity: 0 }
+                                        }
+                                        transition={
+                                          reducedMotion
+                                            ? { duration: 0.1 }
+                                            : {
+                                                height: {
+                                                  type: 'spring',
+                                                  stiffness: 380,
+                                                  damping: 34,
+                                                  mass: 0.8,
+                                                },
+                                                opacity: {
+                                                  duration: 0.16,
+                                                  ease: [0.16, 1, 0.3, 1],
+                                                },
+                                              }
+                                        }
+                                      >
+                                        <div className="hi0-macset__inline-confirm">
+                                          <div className="hi0-macset__inline-confirm-head">
+                                            <span
+                                              className="hi0-macset__inline-confirm-ico"
+                                              aria-hidden="true"
+                                            >
+                                              <AlertTriangle size={15} />
+                                            </span>
+                                            <div className="hi0-macset__inline-confirm-copy">
+                                              <strong
+                                                id={`hi0-restore-confirm-title-${snap.id}`}
+                                                className="hi0-macset__inline-confirm-title"
+                                              >
+                                                {t('settings.general.checkpointRestoreConfirmTitle', {
+                                                  name: snap.name,
+                                                })}
+                                              </strong>
+                                              <p
+                                                id={`hi0-restore-confirm-desc-${snap.id}`}
+                                                className="hi0-macset__inline-confirm-desc"
+                                              >
+                                                {t(
+                                                  'settings.general.checkpointRestoreConfirmWarning',
+                                                )}
+                                              </p>
+                                            </div>
+                                          </div>
+                                          <div className="hi0-macset__inline-confirm-actions">
+                                            <Button
+                                              size="sm"
+                                              variant="secondary"
+                                              disabled={maintenanceBusy}
+                                              onClick={() => setRestoreConfirmSnapshotId(null)}
+                                            >
+                                              {t('common.cancel')}
+                                            </Button>
+                                            <Button
+                                              size="sm"
+                                              variant="danger"
+                                              loading={isRestoringThis}
+                                              disabled={maintenanceBusy}
+                                              data-action="confirm-restore-checkpoint"
+                                              onClick={() => void handleRestoreSnapshot(snap.id)}
+                                            >
+                                              <RotateCcw size={13} aria-hidden="true" />
+                                              <span>
+                                                {t(
+                                                  'settings.general.checkpointRestoreConfirmAction',
+                                                )}
+                                              </span>
+                                            </Button>
+                                          </div>
+                                        </div>
+                                      </m.div>
+                                    ) : null}
+                                  </AnimatePresence>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+
                       {onRestartVm ? (
                         <div className="hi0-macset__row">
                           <div className="hi0-macset__row-text">
@@ -1073,9 +1791,10 @@ export function SettingsModal({
                               size="sm"
                               variant="secondary"
                               loading={restarting}
-                              disabled={resetting || restarting}
+                              disabled={maintenanceBusy}
                               onClick={() => {
                                 setResetConfirmOpen(false);
+                                setRestoreConfirmSnapshotId(null);
                                 onRestartVm();
                               }}
                             >
@@ -1103,7 +1822,7 @@ export function SettingsModal({
                             ref={resetTriggerRef}
                             size="sm"
                             variant="danger"
-                            disabled={resetting || restarting}
+                            disabled={maintenanceBusy}
                             aria-haspopup="dialog"
                             aria-expanded={resetConfirmOpen}
                             onClick={() => setResetConfirmOpen((prev) => !prev)}
@@ -1203,7 +1922,7 @@ export function SettingsModal({
                         </m.div>
                       </OverlayDialog>
 
-                      <UninstallSection disabled={resetting || restarting} onUninstalled={onUninstalled} />
+                      <UninstallSection disabled={maintenanceBusy} onUninstalled={onUninstalled} />
                     </div>
                   </section>
                 ) : null}

@@ -442,6 +442,8 @@ export class LoopbackWebRtcPcmSink {
   private pc2: RTCPeerConnection | null = null;
   private audioEl: HTMLAudioElement | null = null;
   private activeRoute: LiveAudioOutputRoute = 'direct_destination';
+  private outputRouteReady = false;
+  private cancelPendingLoopback: (() => void) | null = null;
   private playbackActive = false;
   private disposed = false;
   private volume: number;
@@ -489,8 +491,28 @@ export class LoopbackWebRtcPcmSink {
       return this.activeRoute;
     }
 
-    const loopbackReady = await this.setupLocalWebRtcLoopback();
-    if (!loopbackReady && !this.disposed && !this.isCtxClosed()) {
+    const [loopbackReady] = await Promise.all([
+      this.setupLocalWebRtcLoopback(),
+      this.setupPlayerWorklet(),
+    ]);
+
+    if (this.disposed || this.isCtxClosed()) {
+      this.pendingBeforeWorklet.length = 0;
+      this.outputRouteReady = false;
+      if (this.workletNode) {
+        try {
+          this.workletNode.port.onmessage = null;
+          this.workletNode.disconnect();
+        } catch {
+          // Ignore
+        }
+        this.workletNode = null;
+      }
+      this.teardownLoopbackOnly();
+      return this.activeRoute;
+    }
+
+    if (!loopbackReady) {
       this.activeRoute = 'direct_destination';
       try {
         this.analyser.connect(this.ctx.destination);
@@ -499,7 +521,8 @@ export class LoopbackWebRtcPcmSink {
       }
     }
 
-    await this.setupPlayerWorklet();
+    this.outputRouteReady = true;
+    this.drainPendingPcm();
     return this.activeRoute;
   }
 
@@ -569,13 +592,51 @@ export class LoopbackWebRtcPcmSink {
     let pc2: RTCPeerConnection | null = null;
     let audioEl: HTMLAudioElement | null = null;
     let mediaDest: MediaStreamAudioDestinationNode | null = null;
+    let cancelLoopbackWait: () => void = () => undefined;
+    const cleanupLocalLoopback = () => {
+      if (pc1) {
+        try {
+          pc1.onicecandidate = null;
+          pc1.oniceconnectionstatechange = null;
+          pc1.close();
+        } catch {
+          // Ignore
+        }
+      }
+      if (pc2) {
+        try {
+          pc2.onicecandidate = null;
+          pc2.oniceconnectionstatechange = null;
+          pc2.ontrack = null;
+          pc2.close();
+        } catch {
+          // Ignore
+        }
+      }
+      if (mediaDest) {
+        try {
+          for (const track of mediaDest.stream.getTracks()) {
+            track.stop();
+          }
+        } catch {
+          // Ignore
+        }
+      }
+      disposeLiveAudioElement(audioEl);
+    };
     try {
       mediaDest = this.ctx.createMediaStreamDestination();
       const tracks = mediaDest.stream.getAudioTracks();
-      if (tracks.length === 0) return false;
+      if (tracks.length === 0) {
+        cleanupLocalLoopback();
+        return false;
+      }
 
       audioEl = createAttachedLiveAudioElement(1.0); // Volume already applied via `masterVolumeGain`
-      if (!audioEl) return false;
+      if (!audioEl) {
+        cleanupLocalLoopback();
+        return false;
+      }
 
       pc1 = new RTCPeerConnection({ iceServers: [] });
       pc2 = new RTCPeerConnection({ iceServers: [] });
@@ -609,8 +670,14 @@ export class LoopbackWebRtcPcmSink {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
+          if (this.cancelPendingLoopback === cancel) {
+            this.cancelPendingLoopback = null;
+          }
           resolve(ok);
         };
+        const cancel = () => finish(false);
+        cancelLoopbackWait = cancel;
+        this.cancelPendingLoopback = cancel;
         const maybeResolve = () => {
           if (!hasTrack || !playAttempted || !playOk) return;
           const supportsIceState =
@@ -680,19 +747,13 @@ export class LoopbackWebRtcPcmSink {
       await pc2.setLocalDescription(answer);
       await pc1.setRemoteDescription(answer);
 
+      if (this.disposed || this.isCtxClosed()) {
+        cancelLoopbackWait?.();
+      }
+
       const ok = await loopbackReady;
-      if (!ok || this.disposed || this.ctx.state === 'closed') {
-        try {
-          pc1.close();
-        } catch {
-          // Ignore
-        }
-        try {
-          pc2.close();
-        } catch {
-          // Ignore
-        }
-        disposeLiveAudioElement(audioEl);
+      if (!ok || this.disposed || this.isCtxClosed()) {
+        cleanupLocalLoopback();
         return false;
       }
 
@@ -715,17 +776,8 @@ export class LoopbackWebRtcPcmSink {
       this.activeRoute = 'webrtc_loopback';
       return true;
     } catch {
-      try {
-        pc1?.close();
-      } catch {
-        // Ignore
-      }
-      try {
-        pc2?.close();
-      } catch {
-        // Ignore
-      }
-      disposeLiveAudioElement(audioEl);
+      cancelLoopbackWait?.();
+      cleanupLocalLoopback();
       return false;
     }
   }
@@ -736,12 +788,6 @@ export class LoopbackWebRtcPcmSink {
     }
     if (!this.ctx.audioWorklet || typeof AudioWorkletNode === 'undefined') {
       this.workletUnavailable = true;
-      if (this.pendingBeforeWorklet.length > 0) {
-        const queued = this.pendingBeforeWorklet.splice(0, this.pendingBeforeWorklet.length);
-        for (const item of queued) {
-          this.enqueueFallbackBufferSource(item.samples, item.sampleRateHz);
-        }
-      }
       return;
     }
 
@@ -765,26 +811,27 @@ export class LoopbackWebRtcPcmSink {
       };
       node.connect(this.masterVolumeGain);
       this.workletNode = node;
-
-      if (this.pendingBeforeWorklet.length > 0) {
-        const queued = this.pendingBeforeWorklet.splice(0, this.pendingBeforeWorklet.length);
-        for (const item of queued) {
-          this.postPcmToWorklet(item.samples, item.sampleRateHz);
-        }
-      }
     } catch {
       // Fallback BufferSource path handles enqueuePcm transparently if AudioWorklet is unavailable
       this.workletUnavailable = true;
-      if (this.disposed || this.isCtxClosed()) {
-        this.pendingBeforeWorklet.length = 0;
-        return;
+    }
+  }
+
+  private drainPendingPcm(): void {
+    if (this.disposed || this.isCtxClosed()) {
+      this.pendingBeforeWorklet.length = 0;
+      return;
+    }
+    if (this.pendingBeforeWorklet.length === 0) return;
+    const queued = this.pendingBeforeWorklet.splice(0, this.pendingBeforeWorklet.length);
+    if (this.workletNode) {
+      for (const item of queued) {
+        this.postPcmToWorklet(item.samples, item.sampleRateHz);
       }
-      if (this.pendingBeforeWorklet.length > 0) {
-        const queued = this.pendingBeforeWorklet.splice(0, this.pendingBeforeWorklet.length);
-        for (const item of queued) {
-          this.enqueueFallbackBufferSource(item.samples, item.sampleRateHz);
-        }
-      }
+      return;
+    }
+    for (const item of queued) {
+      this.enqueueFallbackBufferSource(item.samples, item.sampleRateHz);
     }
   }
 
@@ -836,6 +883,12 @@ export class LoopbackWebRtcPcmSink {
     if (this.disposed || this.ctx.state === 'closed' || samples.length === 0) return;
     if (this.ctx.state !== 'running') {
       void this.ctx.resume().catch(() => undefined);
+    }
+    if (!this.outputRouteReady) {
+      if (this.pendingBeforeWorklet.length < 256) {
+        this.pendingBeforeWorklet.push({ samples, sampleRateHz });
+      }
+      return;
     }
     if (this.workletNode) {
       this.postPcmToWorklet(samples, sampleRateHz);
@@ -900,6 +953,9 @@ export class LoopbackWebRtcPcmSink {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.outputRouteReady = false;
+    this.cancelPendingLoopback?.();
+    this.cancelPendingLoopback = null;
     this.flush();
     if (this.workletNode) {
       try {
@@ -1049,10 +1105,10 @@ export function encodePcm16FramesToWavBase64(
  */
 export class WebRtcPreRollAudioBridge {
   private readonly ctx: AudioContext;
-  private readonly rawMicStream: MediaStream;
+  private rawMicStream: MediaStream;
   private readonly onEarlySpeechReady?: (payload: WebRtcPreRollEarlySpeechPayload) => void;
   private readonly replaySafetyTimeoutMs?: number;
-  private readonly micSource: MediaStreamAudioSourceNode;
+  private micSource: MediaStreamAudioSourceNode;
   private readonly analyser: AnalyserNode;
   private readonly analyserBuf: Float32Array;
   private readonly frames: Array<{ pcm: Int16Array; rms: number }> = [];
@@ -1116,6 +1172,51 @@ export class WebRtcPreRollAudioBridge {
 
   get outboundStream(): MediaStream {
     return this.txDest?.stream ?? this.rawMicStream;
+  }
+
+  get isPreRollOutboundActive(): boolean {
+    return !this.disposed && this.txDest !== null;
+  }
+
+  private getLiveRawMicTrack(): MediaStreamTrack | null {
+    const tracks = this.rawMicStream.getAudioTracks();
+    for (const track of tracks) {
+      if (track && track.readyState !== 'ended') {
+        return track;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Rebinds the pre-roll bridge to a replacement microphone stream after hardware
+   * disconnect or `devicechange` recovery without creating a new `AudioContext`.
+   */
+  replaceRawMicStream(nextStream: MediaStream): void {
+    if (this.disposed || this.ctx.state === 'closed') return;
+    if (this.rawMicStream === nextStream) return;
+    this.rawMicStream = nextStream;
+
+    let nextMicSource: MediaStreamAudioSourceNode;
+    try {
+      nextMicSource = this.ctx.createMediaStreamSource(nextStream);
+    } catch {
+      return;
+    }
+
+    const prevMicSource = this.micSource;
+    this.micSource = nextMicSource;
+    this.micCapture?.replaceSource(nextMicSource);
+    try {
+      prevMicSource.disconnect();
+    } catch {
+      // Ignore
+    }
+    try {
+      nextMicSource.connect(this.analyser);
+    } catch {
+      // Ignore
+    }
   }
 
   private pushCapturedFrame(pcm: Int16Array, rms: number): void {
@@ -1274,7 +1375,7 @@ export class WebRtcPreRollAudioBridge {
     this.stopPreRollCapture();
 
     const captured = this.frames.splice(0, this.frames.length);
-    const rawMicTrack = this.rawMicStream.getAudioTracks()[0] ?? null;
+    const rawMicTrack = this.getLiveRawMicTrack();
     if (sender && rawMicTrack && typeof sender.replaceTrack === 'function') {
       void sender.replaceTrack(rawMicTrack).catch(() => undefined);
     }
@@ -1318,12 +1419,12 @@ export class WebRtcPreRollAudioBridge {
     this.stopPreRollCapture();
 
     const captured = this.frames.splice(0, this.frames.length);
-    const rawMicTrack = this.rawMicStream.getAudioTracks()[0] ?? null;
     let swapped = false;
     const swapToRawMic = () => {
       if (swapped || this.disposed) return;
       swapped = true;
       this.clearReplaySafetyTimer();
+      const rawMicTrack = this.getLiveRawMicTrack();
       if (sender && rawMicTrack && typeof sender.replaceTrack === 'function') {
         void sender.replaceTrack(rawMicTrack).catch(() => undefined);
       }
