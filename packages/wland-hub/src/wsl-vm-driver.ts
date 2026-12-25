@@ -26,6 +26,8 @@ import {
 } from './platform.js';
 import {
   BaseHttpGuestVmDriver,
+  createZstdDecompressorStream,
+  detectArchiveCompression,
   VmLifecycleError,
   type EngineDiagnostics,
   type GuestExecSpec,
@@ -91,7 +93,7 @@ function isAbortError(err: unknown): boolean {
 }
 
 function isVhdxGzipArchivePath(filePath: string): boolean {
-  return /\.vhdx\.gz(?:\.part)?$/i.test(filePath);
+  return /\.vhdx\.(?:gz|zst)(?:\.part)?$/i.test(filePath);
 }
 
 function isVhdxRawArchivePath(filePath: string): boolean {
@@ -734,6 +736,7 @@ interface ActiveWslDistroPointer {
 export class WslVmDriver extends BaseHttpGuestVmDriver {
   readonly runtime = 'wsl2' as const;
   readonly supportsGzipArchive = true as const;
+  readonly supportsZstdArchive = true as const;
   readonly swapsInstanceOnImport = true as const;
   readonly wslBin: string;
 
@@ -1352,7 +1355,17 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     targetVhdxPath: string,
     signal?: AbortSignal,
   ): Promise<void> {
-    if (isVhdxGzipArchivePath(archivePath)) {
+    const compression = detectArchiveCompression(archivePath);
+    if (compression === 'zstd') {
+      await pipeline(
+        createReadStream(archivePath, { highWaterMark: 1024 * 1024 }),
+        createZstdDecompressorStream(),
+        createWriteStream(targetVhdxPath, { highWaterMark: 1024 * 1024 }),
+        { signal },
+      );
+      return;
+    }
+    if (compression === 'gzip' || isVhdxGzipArchivePath(archivePath)) {
       await pipeline(
         createReadStream(archivePath, { highWaterMark: 1024 * 1024 }),
         createGunzip(),
@@ -1366,6 +1379,107 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       createWriteStream(targetVhdxPath, { highWaterMark: 1024 * 1024 }),
       { signal },
     );
+  }
+
+  private async importStagedArchive(
+    distroName: string,
+    installDir: string,
+    archivePath: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (detectArchiveCompression(archivePath) !== 'zstd') {
+      await this.execWslFn(
+        ['--import', distroName, installDir, archivePath, '--version', '2'],
+        300_000,
+        signal,
+      );
+      return;
+    }
+
+    // Stream decompressed rootfs tar bytes directly into `wsl.exe --import <distro> <dir> - --version 2` stdin
+    // so `.tar.zst` archives never write an intermediate uncompressed `.tar` file to disk.
+    const timeoutMs = 300_000;
+    const child = this.spawnWslFn(
+      this.activeWslBin(),
+      ['--import', distroName, installDir, '-', '--version', '2'],
+      this.wslEnv(),
+    );
+    if (!child.stdin) {
+      child.kill('SIGKILL');
+      throw new Error('wsl.exe --import process missing writable stdin');
+    }
+
+    const stderrChunks: Buffer[] = [];
+    let stderrBytes = 0;
+    child.stderr?.on('data', (chunk: Buffer | string) => {
+      if (stderrBytes < 32_768) {
+        const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
+        stderrChunks.push(buf);
+        stderrBytes += buf.byteLength;
+      }
+    });
+    child.stdout?.resume();
+
+    let timedOut = false;
+    let aborted = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killProcessTree(child, process.platform, { graceMs: 200 });
+    }, timeoutMs);
+
+    const onAbort = () => {
+      aborted = true;
+      killProcessTree(child, process.platform, { graceMs: 200 });
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    const exitPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+      (resolveExit, rejectExit) => {
+        child.once('error', rejectExit);
+        child.once('close', (code, exitSignal) => resolveExit({ code, signal: exitSignal }));
+      },
+    );
+
+    let pipeError: Error | null = null;
+    try {
+      await pipeline(
+        createReadStream(archivePath, { highWaterMark: 1024 * 1024 }),
+        createZstdDecompressorStream(),
+        child.stdin,
+        ...(signal ? [{ signal }] : []),
+      );
+    } catch (err) {
+      pipeError = err instanceof Error ? err : new Error(String(err));
+      if (child.exitCode === null && !child.killed) {
+        killProcessTree(child, process.platform, { graceMs: 200 });
+      }
+    }
+
+    let exitResult: { code: number | null; signal: NodeJS.Signals | null };
+    try {
+      exitResult = await exitPromise;
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    }
+
+    if (aborted || signal?.aborted) {
+      throw createAbortError(signal?.reason);
+    }
+    if (timedOut) {
+      throw new Error(`wsl.exe --import timed out after ${timeoutMs}ms`);
+    }
+    if (exitResult.code !== 0) {
+      const stderr = decodeWslOutput(Buffer.concat(stderrChunks)).trim();
+      const detail =
+        stderr ||
+        pipeError?.message ||
+        `exit code ${exitResult.code ?? exitResult.signal ?? 'unknown'}`;
+      throw new Error(`wsl.exe --import failed: ${detail}`);
+    }
+    if (pipeError) {
+      throw pipeError;
+    }
   }
 
   private async stageImportImageArchive(
@@ -1413,11 +1527,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       preStagedVhdxPath?: string,
     ): Promise<void> => {
       if (!isVhdxImport) {
-        await this.execWslFn(
-          ['--import', slot.distroName, slot.installDir, archivePath, '--version', '2'],
-          300_000,
-          signal,
-        );
+        await this.importStagedArchive(slot.distroName, slot.installDir, archivePath, signal);
         return;
       }
       const targetVhdxPath = join(slot.installDir, 'ext4.vhdx');
