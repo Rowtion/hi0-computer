@@ -1542,7 +1542,6 @@ export function Hi0Onboarding({
   const currentLocaleObj = SUPPORTED_LOCALES.find((l) => l.id === locale) ?? SUPPORTED_LOCALES[0]!;
 
   const showAct0KeyGate =
-    !reconfigureMode &&
     !isNeedEngine &&
     !bootstrap?.needsReboot &&
     (setupStep === 'login' || setupStep === 'gemini-guide');
@@ -1703,7 +1702,9 @@ export function Hi0Onboarding({
       }
 
       // Synchronously unlock WebAudio & kick off mic prewarm inside the live user click gesture BEFORE any await!
-      onPrepareVoiceBootstrap?.({ silent });
+      if (!reconfigureMode) {
+        onPrepareVoiceBootstrap?.({ silent });
+      }
 
       setSavingVoiceKey(true);
       setVoiceKeyError(null);
@@ -1728,7 +1729,9 @@ export function Hi0Onboarding({
           verifiedAt?: number;
         };
         if (!keyRes.ok || keyData.ok === false) {
-          onCancelVoiceBootstrapPrep?.();
+          if (!reconfigureMode) {
+            onCancelVoiceBootstrapPrep?.();
+          }
           const code = keyData.code || '';
           setVoiceKeyErrorCode(code || null);
           if (code === 'INVALID_KEY') {
@@ -1770,7 +1773,9 @@ export function Hi0Onboarding({
           error?: string;
         };
         if (!saveRes.ok || saveData.ok === false) {
-          onCancelVoiceBootstrapPrep?.();
+          if (!reconfigureMode) {
+            onCancelVoiceBootstrapPrep?.();
+          }
           setVoiceKeyError(saveData.error || t('onboarding.os.voiceSaveError'));
           return;
         }
@@ -1797,12 +1802,18 @@ export function Hi0Onboarding({
         if (isError) {
           void triggerBootstrapStart({ recordStartError: false });
         }
+        if (reconfigureMode) {
+          handleEnterDesktop();
+          return;
+        }
         if (onStartVoiceBootstrap) {
           setWakingToAbyss(true);
           onStartVoiceBootstrap({ runtimeReady: isReady, silent });
         }
       } catch {
-        onCancelVoiceBootstrapPrep?.();
+        if (!reconfigureMode) {
+          onCancelVoiceBootstrapPrep?.();
+        }
         setVoiceKeyErrorCode('NETWORK_ERROR');
         setVoiceKeyError(t('onboarding.os.voiceErrNetwork'));
       } finally {
@@ -1811,12 +1822,14 @@ export function Hi0Onboarding({
     },
     [
       exiting,
+      handleEnterDesktop,
       isError,
       isReady,
       onAgentChanged,
       onCancelVoiceBootstrapPrep,
       onPrepareVoiceBootstrap,
       onStartVoiceBootstrap,
+      reconfigureMode,
       refreshGeminiVaultStatus,
       savingVoiceKey,
       t,
@@ -1830,6 +1843,10 @@ export function Hi0Onboarding({
       if (exiting || wakingToAbyss) return;
       if (isError) {
         void triggerBootstrapStart({ recordStartError: false });
+      }
+      if (reconfigureMode) {
+        handleEnterDesktop();
+        return;
       }
       if (onStartVoiceBootstrap) {
         setWakingToAbyss(true);
@@ -1850,6 +1867,7 @@ export function Hi0Onboarding({
       isReady,
       onStartVoiceBootstrap,
       onStartVoiceSession,
+      reconfigureMode,
       triggerBootstrapStart,
       wakingToAbyss,
     ],
@@ -2543,6 +2561,18 @@ export function Hi0Onboarding({
                     </form>
                   )}
                 </section>
+
+                {reconfigureMode ? (
+                  <ChromeButton
+                    type="button"
+                    className="hi0-os-ob__byo-entry hi0-os-ob__byo-entry--clean"
+                    data-action="open-byo-flow"
+                    onClick={() => setSetupStep('choose')}
+                  >
+                    <span>{t('onboarding.os.byoEntryLink')}</span>
+                    <ArrowRight size={12.5} strokeWidth={2} aria-hidden="true" />
+                  </ChromeButton>
+                ) : null}
 
                 <ChromeButton
                   type="button"
