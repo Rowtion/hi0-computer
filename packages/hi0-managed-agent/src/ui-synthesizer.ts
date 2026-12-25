@@ -5,7 +5,7 @@ import {
   type Hi0UiDocument,
   type Hi0UiNode,
 } from '@hi0/protocol/intelligent-ui';
-import { redactSecrets } from './untrusted.js';
+import { redactSecrets } from './secret-redaction.js';
 
 export interface SynthesizableStageSource {
   url: string;

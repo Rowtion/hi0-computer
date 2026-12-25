@@ -485,9 +485,121 @@ test('desktop-entries.css and managed-stage.css meet WCAG reduced-transparency a
     resolve(consoleRoot, 'src/managed-agent/desktop-entries.css'),
     'utf8',
   );
-  assert.match(entriesCss, /@media\s*\(\s*prefers-reduced-transparency\s*:\s*reduce\s*\)/);
-  assert.match(entriesCss, /background:\s*var\(--hi0-card\)/);
-  assert.match(entriesCss, /border-color:\s*var\(--hi0-border\)/);
+  const reducedMatch = entriesCss.match(
+    /@media\s*\(\s*prefers-reduced-transparency\s*:\s*reduce\s*\)\s*\{([\s\S]*?)\n\}/,
+  );
+  assert.ok(reducedMatch, 'desktop-entries.css must define @media (prefers-reduced-transparency: reduce)');
+  const reducedBlock = reducedMatch[1];
+
+  // Card surface + dark glass specificity over light wallpaper
+  assert.match(
+    entriesCss,
+    /\.hi0-dentry-layer\[data-wallpaper-tone='light'\]\s+\.hi0-dcard\[data-glass-tone='dark'\][\s\S]*?color:\s*#f4f8ff/,
+    'Dark glass tone selector must include light wallpaper qualifier to outrank (0,3,0) light wallpaper text rule',
+  );
+  assert.match(reducedBlock, /background:\s*var\(--hi0-card\)/);
+  assert.match(reducedBlock, /color:\s*var\(--hi0-ink\)/);
+  assert.match(reducedBlock, /border-color:\s*var\(--hi0-border\)/);
+  assert.match(
+    reducedBlock,
+    /\.hi0-dentry-layer\[data-wallpaper-tone='light'\]\s+\.hi0-dcard\[data-glass-tone='dark'\]/,
+    'Reduced transparency card rule must also override light-wallpaper + dark-glass selector',
+  );
+
+  // Reduced-transparency child surface, chip, badge, and hover token overrides
+  assert.match(reducedBlock, /\.hi0-dcard__count:not\(\[data-unseen='true'\]\)\s*\{[\s\S]*?background:\s*var\(--hi0-sunken\)/);
+  assert.match(reducedBlock, /\.hi0-dcard__task[\s\S]*?background:\s*var\(--hi0-sunken\)/);
+  assert.match(reducedBlock, /\.hi0-dcard__task:hover[\s\S]*?background:\s*var\(--hi0-control-hover\)/);
+  assert.match(reducedBlock, /\.hi0-dcard__task:hover[\s\S]*?border-color:\s*var\(--hi0-border-strong\)/);
+  assert.match(reducedBlock, /\.hi0-dcard__thumb-chip[\s\S]*?background:\s*var\(--hi0-control\)/);
+  assert.match(reducedBlock, /\.hi0-dcard__thumb-chip:hover[\s\S]*?background:\s*var\(--hi0-control-hover\)/);
+  assert.match(reducedBlock, /\[data-kind='web'\][\s\S]*?color:\s*var\(--hi0-accent-text\)/);
+  assert.match(reducedBlock, /\[data-kind='doc'\][\s\S]*?color:\s*var\(--hi0-warning\)/);
+  assert.match(reducedBlock, /\[data-kind='data'\][\s\S]*?color:\s*var\(--hi0-success\)/);
+  assert.match(reducedBlock, /\.hi0-dcard__tasks-empty[\s\S]*?border-color:\s*var\(--hi0-border\)/);
+  assert.match(reducedBlock, /\.hi0-dcard__app:hover[\s\S]*?background:\s*var\(--hi0-control-hover\)/);
+  assert.match(reducedBlock, /\.hi0-dcard__app-pip[\s\S]*?box-shadow:\s*0 0 0 2px var\(--hi0-card\)/);
+  assert.match(reducedBlock, /\.hi0-dcard__app-more-plate[\s\S]*?background:\s*var\(--hi0-sunken\)/);
+  assert.doesNotMatch(
+    entriesCss,
+    /backdrop-filter\s*:\s*[^;]*blur\s*\(/i,
+    'desktop-entries.css must remain matte-compliant with zero backdrop-filter blur',
+  );
+
+  // Verify reduced-transparency semantic token pairs meet WCAG AA (>= 4.5:1 text, >= 3.0:1 borders)
+  const tokensCss = readFileSync(
+    resolve(consoleRoot, 'src/styles/generated-tokens.css'),
+    'utf8',
+  );
+  const parseTokens = (block: string) => {
+    const map: Record<string, string> = {};
+    for (const m of block.matchAll(/(--hi0-[a-z-]+):\s*([^;]+);/g)) {
+      map[m[1]] = m[2].trim();
+    }
+    return map;
+  };
+  const lightBlock = tokensCss.match(/:root\[data-theme="light"\][\s\S]*?\{([\s\S]*?)\n\}/);
+  const darkBlock = tokensCss.match(/:root\[data-theme="dark"\][\s\S]*?\{([\s\S]*?)\n\}/);
+  assert.ok(lightBlock && darkBlock, 'generated-tokens.css must define light and dark theme blocks');
+  for (const [themeName, tokens] of [
+    ['light', parseTokens(lightBlock[1])],
+    ['dark', parseTokens(darkBlock[1])],
+  ] as const) {
+    const textPairs: ReadonlyArray<[string, string, string]> = [
+      ['ink on card', tokens['--hi0-ink'], tokens['--hi0-card']],
+      ['ink on sunken', tokens['--hi0-ink'], tokens['--hi0-sunken']],
+      ['ink on control', tokens['--hi0-ink'], tokens['--hi0-control']],
+      ['ink on control-hover', tokens['--hi0-ink'], tokens['--hi0-control-hover']],
+      ['web badge on control', tokens['--hi0-accent-text'], tokens['--hi0-control']],
+      ['web badge on control-hover', tokens['--hi0-accent-text'], tokens['--hi0-control-hover']],
+      ['doc badge on control', tokens['--hi0-warning'], tokens['--hi0-control']],
+      ['doc badge on control-hover', tokens['--hi0-warning'], tokens['--hi0-control-hover']],
+      ['data badge on control', tokens['--hi0-success'], tokens['--hi0-control']],
+      ['data badge on control-hover', tokens['--hi0-success'], tokens['--hi0-control-hover']],
+    ];
+    for (const [label, fg, bg] of textPairs) {
+      const ratio = contrastRatio(fg, bg);
+      assert.ok(
+        ratio >= 4.5,
+        `${themeName} reduced-transparency ${label} (${fg} on ${bg}) must be >= 4.5:1, got ${ratio.toFixed(2)}:1`,
+      );
+    }
+    const borderRatio = contrastRatio(tokens['--hi0-border'], tokens['--hi0-card']);
+    assert.ok(
+      borderRatio >= 3.0,
+      `${themeName} reduced-transparency card border must be >= 3.0:1, got ${borderRatio.toFixed(2)}:1`,
+    );
+  }
+
+  // GlassCard emits zero inert Tailwind utility classes and uses inline positioning on shadow span
+  const { GlassCard } = await import('../src/components/liquid-glass/glass-card');
+  const glassCardHtml = renderToStaticMarkup(
+    React.createElement(GlassCard, { className: 'hi0-dcard hi0-dcard--tasks' }, 'Card body'),
+  );
+  assert.match(glassCardHtml, /data-glass-host=""/);
+  assert.match(glassCardHtml, /class="hi0-dcard hi0-dcard--tasks"/);
+  const renderedClassAttrs = [...glassCardHtml.matchAll(/class="([^"]*)"/g)].map((m) => m[1]);
+  assert.deepEqual(renderedClassAttrs, ['hi0-dcard hi0-dcard--tasks']);
+  const bareGlassCardHtml = renderToStaticMarkup(React.createElement(GlassCard, null, 'Bare card'));
+  assert.deepEqual(
+    [...bareGlassCardHtml.matchAll(/class="([^"]*)"/g)].map((m) => m[1]),
+    [],
+    'GlassCard without className must not emit fallback Tailwind classes',
+  );
+  assert.match(
+    glassCardHtml,
+    /<span aria-hidden="true" style="[^"]*position:absolute[^"]*inset:0[^"]*border-radius:inherit[^"]*pointer-events:none[^"]*z-index:-2/,
+    'GlassCard shadow span must use inline positioning styles',
+  );
+  const glassCardCode = readFileSync(
+    resolve(consoleRoot, 'src/components/liquid-glass/glass-card.tsx'),
+    'utf8',
+  ).replace(/^\s*\/\/.*$/gm, '');
+  assert.doesNotMatch(
+    glassCardCode,
+    /bg-white\/|dark:bg-|backdrop-blur-|rounded-\[28px\]|rounded-\[inherit\]|pointer-events-none/,
+    'glass-card.tsx must not contain inert Tailwind utility classes',
+  );
 
   const stageCss = readFileSync(
     resolve(consoleRoot, 'src/managed-agent/managed-stage.css'),

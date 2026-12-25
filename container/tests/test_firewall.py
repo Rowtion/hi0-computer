@@ -16,7 +16,7 @@ FIREWALL_SH = os.path.join(CONTAINER_DIR, "firewall.sh")
 
 
 def _extract_firewall_python() -> str:
-    with open(FIREWALL_SH, "r", encoding="utf-8") as f:
+    with open(FIREWALL_SH, encoding="utf-8") as f:
         text = f.read()
     marker = "<<'PY'\n"
     start = text.index(marker) + len(marker)
@@ -220,7 +220,7 @@ class TestFirewallHardening(unittest.TestCase):
             timeout=10,
         )
         self.assertEqual(res.returncode, 0, res.stderr)
-        with open(FIREWALL_SH, "r", encoding="utf-8") as f:
+        with open(FIREWALL_SH, encoding="utf-8") as f:
             src = f.read()
         self.assertNotIn("getaddrinfo", src)
         self.assertNotIn("HI0_EGRESS_CACHE_FILE", src)
@@ -332,7 +332,7 @@ class TestFirewallHardening(unittest.TestCase):
             self.assertEqual(st["extraAllowedIps"], ["1.1.1.1"])
             self.assertEqual(st["applyMethod"], "restore")
 
-            with open(state_path, "r", encoding="utf-8") as f:
+            with open(state_path, encoding="utf-8") as f:
                 ipt_state = json.load(f)
             v4_rules = ipt_state["chains"]["iptables"]["HI0_EGRESS"]
 
@@ -360,7 +360,7 @@ class TestFirewallHardening(unittest.TestCase):
             self.assertFalse(any("--dport 53" in r for r in v6_rules))
 
             # refreshIfChanged skips iptables-restore completely when unchanged
-            with open(log_path, "r", encoding="utf-8") as f:
+            with open(log_path, encoding="utf-8") as f:
                 before_len = len(f.read().splitlines())
             req_refresh = {**req, "refreshIfChanged": True}
             proc2 = subprocess.run(
@@ -375,7 +375,7 @@ class TestFirewallHardening(unittest.TestCase):
             st2 = json.loads(proc2.stdout.strip().splitlines()[-1])
             self.assertEqual(st2["applyMethod"], "unchanged")
             self.assertTrue(st2["unchanged"])
-            with open(log_path, "r", encoding="utf-8") as f:
+            with open(log_path, encoding="utf-8") as f:
                 added = [json.loads(ln) for ln in f.read().splitlines()[before_len:]]
             self.assertFalse(any(e["tool"].endswith("-restore") for e in added))
 
@@ -422,7 +422,7 @@ class TestFirewallHardening(unittest.TestCase):
                 log_path=log_path,
                 state_path=state_path,
             )
-            with open(log_path, "r", encoding="utf-8") as f:
+            with open(log_path, encoding="utf-8") as f:
                 before_stage = len(f.read().splitlines())
             p2 = subprocess.run(
                 [FIREWALL_SH, json.dumps({"mode": "none"})],
@@ -437,7 +437,7 @@ class TestFirewallHardening(unittest.TestCase):
             self.assertTrue(st["ok"])
             self.assertEqual(st["applyMethod"], "staging")
 
-            with open(log_path, "r", encoding="utf-8") as f:
+            with open(log_path, encoding="utf-8") as f:
                 ops = [
                     json.loads(ln)["args"]
                     for ln in f.read().splitlines()[before_stage:]
@@ -457,7 +457,7 @@ class TestFirewallHardening(unittest.TestCase):
             self.assertLess(stage_hook_idx, main_flush_idx)
             self.assertLess(main_flush_idx, stage_del_idx)
 
-            with open(state_path, "r", encoding="utf-8") as f:
+            with open(state_path, encoding="utf-8") as f:
                 v4_rules = json.load(f)["chains"]["iptables"]["HI0_EGRESS"]
             # Even in stateless imperative fallback, control ports 48080/48081 MUST come BEFORE private CIDRs
             self.assertLess(
@@ -525,7 +525,7 @@ class TestFirewallHardening(unittest.TestCase):
             self.assertEqual(st1["wslCgroupPath"], "/hi0-computer")
             self.assertTrue(os.path.isdir(os.path.join(cg_root, "hi0-computer")))
 
-            with open(state_path, "r", encoding="utf-8") as f:
+            with open(state_path, encoding="utf-8") as f:
                 hooks = json.load(f)["hooks"]["iptables"]
             self.assertTrue(
                 any("-m cgroup --path /hi0-computer -j HI0_EGRESS" in h for h in hooks)
@@ -556,7 +556,7 @@ class TestFirewallHardening(unittest.TestCase):
             st2 = json.loads(p2.stdout.strip().splitlines()[-1])
             self.assertTrue(st2["ok"])
             self.assertEqual(st2["wslConfinement"], "uid-fallback")
-            with open(state_path, "r", encoding="utf-8") as f:
+            with open(state_path, encoding="utf-8") as f:
                 hooks2 = json.load(f)["hooks"]["iptables"]
             self.assertTrue(any("--uid-owner 1000 -j HI0_EGRESS" in h for h in hooks2))
             self.assertFalse(
@@ -635,7 +635,7 @@ class TestFirewallHardening(unittest.TestCase):
             self.assertEqual(st["mode"], "all")
             self.assertEqual(st["egressProxyHost"], "192.168.64.1")
             self.assertEqual(st["egressProxyPort"], 48085)
-            with open(state_path, "r", encoding="utf-8") as f:
+            with open(state_path, encoding="utf-8") as f:
                 v4_rules = json.load(f)["chains"]["iptables"]["HI0_EGRESS"]
             self.assertIn("-p tcp -d 192.168.64.1 --dport 48085 -j ACCEPT", v4_rules)
             self.assertIn("-p udp -d 192.168.64.1 --dport 53 -j ACCEPT", v4_rules)
@@ -694,19 +694,19 @@ class TestFirewallHardening(unittest.TestCase):
                 timeout=15,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
-            with open(proxy_env_file, "r", encoding="utf-8") as f:
+            with open(proxy_env_file, encoding="utf-8") as f:
                 sh_text = f.read()
             self.assertIn("export HTTP_PROXY=http://192.168.64.1:17708", sh_text)
             self.assertIn("export HTTPS_PROXY=http://192.168.64.1:17708", sh_text)
             self.assertIn(
                 "export HI0_EGRESS_PROXY_URL=http://192.168.64.1:17708", sh_text
             )
-            with open(etc_env_file, "r", encoding="utf-8") as f:
+            with open(etc_env_file, encoding="utf-8") as f:
                 etc_text = f.read()
             self.assertIn("PATH=/usr/local/bin:/usr/bin", etc_text)
             self.assertIn("HTTP_PROXY=http://192.168.64.1:17708", etc_text)
             self.assertNotIn("52218", etc_text)
-            with open(apt_proxy_file, "r", encoding="utf-8") as f:
+            with open(apt_proxy_file, encoding="utf-8") as f:
                 apt_text = f.read()
             self.assertIn('Acquire::http::Proxy "http://192.168.64.1:17708";', apt_text)
             self.assertIn(
@@ -771,7 +771,7 @@ class TestFirewallHardening(unittest.TestCase):
             self.assertTrue(os.path.isfile(status_file))
 
             # 2. Piped execution (/bin/sh -s -- <payload>) from a directory containing shadow hashlib.py
-            with open(FIREWALL_SH, "r", encoding="utf-8") as f:
+            with open(FIREWALL_SH, encoding="utf-8") as f:
                 script_text = f.read()
             piped = subprocess.run(
                 ["/bin/sh", "-s", "--", payload],
@@ -788,7 +788,7 @@ class TestFirewallHardening(unittest.TestCase):
                 os.path.exists(canary_file),
                 "piped firewall.sh execution imported shadow hashlib.py",
             )
-            with open(status_file, "r", encoding="utf-8") as f:
+            with open(status_file, encoding="utf-8") as f:
                 st = json.load(f)
             self.assertEqual(st["mode"], "none")
 
@@ -846,7 +846,7 @@ class TestFirewallHardening(unittest.TestCase):
                 p: (os.stat(p).st_ino, os.stat(p).st_mtime_ns)
                 for p in (proxy_env_file, etc_env_file, apt_proxy_file)
             }
-            with open(log_path, "r", encoding="utf-8") as f:
+            with open(log_path, encoding="utf-8") as f:
                 before_log_len = len(f.read().splitlines())
 
             # 1. Matching hash, hooks, and proxy files -> unchanged fast path without rewriting proxy files
@@ -867,7 +867,7 @@ class TestFirewallHardening(unittest.TestCase):
                 for p in (proxy_env_file, etc_env_file, apt_proxy_file)
             }
             self.assertEqual(after_stats, before_stats)
-            with open(log_path, "r", encoding="utf-8") as f:
+            with open(log_path, encoding="utf-8") as f:
                 added = [
                     json.loads(ln) for ln in f.read().splitlines()[before_log_len:]
                 ]
@@ -888,7 +888,7 @@ class TestFirewallHardening(unittest.TestCase):
             st3 = json.loads(p3.stdout.strip().splitlines()[-1])
             self.assertEqual(st3["applyMethod"], "restore")
             self.assertFalse(st3["unchanged"])
-            with open(apt_proxy_file, "r", encoding="utf-8") as f:
+            with open(apt_proxy_file, encoding="utf-8") as f:
                 self.assertIn("192.168.64.1:48085", f.read())
 
             # 3. Policy mode mismatch -> falls through to full reapply
@@ -974,7 +974,7 @@ class TestFirewallHardening(unittest.TestCase):
             self.assertTrue(st1["firewallActive"])
             self.assertTrue(st1["ipv6Active"])
             self.assertEqual(st1["applyMethod"], "restore")
-            with open(state_path, "r", encoding="utf-8") as f:
+            with open(state_path, encoding="utf-8") as f:
                 ipt_state = json.load(f)
             self.assertIn("HI0_EGRESS", ipt_state["chains"]["iptables"])
             self.assertIn("HI0_EGRESS", ipt_state["chains"]["ip6tables"])

@@ -7,11 +7,9 @@ import {
   type FxFetch,
   type FxModelOptions,
   type FxNodeAgentOptions,
-  type FxProviderCredentials,
   type FxSessionPromptInput,
 } from 'libfx/node';
 import { isUnsupportedModelCapabilityCode } from './adaptive-effort.js';
-import { createAnthropicMessagesFetch } from './anthropic-messages-fetch.js';
 import type { ManagedActiveTurnTelemetry } from './fx-driver.js';
 import {
   GOOGLE_ROUTED_FAST_MODEL,
@@ -20,20 +18,14 @@ import {
   resolveEffectiveGoogleFallbackModel,
 } from './gemini-decision-router.js';
 import {
-  createGoogleInteractionsFetch,
   GoogleToolImageRegistry,
   resolveLibfxGoogleModelId,
 } from './google-interactions-fetch.js';
-import {
-  ensureResilientFetch,
-  type ResilientFetchOptions,
-} from './resilient-fetch.js';
+import { buildLibfxAgentOptionsAndSignature } from './libfx-provider-builder.js';
+import type { ResilientFetchOptions } from './resilient-fetch.js';
 import { inferModelCapabilities } from './model-catalog.js';
 import {
-  buildCustomProviderModelsMap,
   getManagedProviderPreset,
-  inferCustomModelMetadata,
-  isLoopbackUrl,
   isNativeGoogleGeminiUrl,
 } from './providers.js';
 import type {
@@ -57,7 +49,7 @@ import {
   type IntelligentUiSynthesisMode,
   type IntelligentUiSynthesisRequest,
 } from './ui-synthesizer.js';
-import { redactSecrets } from './untrusted.js';
+import { redactSecrets } from './secret-redaction.js';
 
 export interface ManagedStageFrame {
   mimeType: string;
@@ -505,198 +497,43 @@ export class ManagedDuplexSidecar {
     signature: string;
     agentOptions: FxNodeAgentOptions;
   } {
-    const preset = getManagedProviderPreset(config.providerId);
-    const model = config.model.trim() || preset.defaultModel;
-    const rawBaseUrl = (config.baseUrl || preset.defaultBaseUrl).trim().replace(/\/+$/, '');
-    const upstreamFetch: FxFetch = ensureResilientFetch(
-      this.options.fetchImpl,
-      this.options.resilientFetch,
-    );
-
-    const agentName = 'hi0-duplex-sidecar';
-
-    if (config.providerId === 'gateway') {
-      const apiKey = (config.apiKey ?? '').trim();
-      if (!apiKey) {
-        throw new Error('AI Gateway API key is not configured.');
-      }
-      return {
-        signature: `sidecar::gateway::${apiKey}`,
-        agentOptions: {
-          name: agentName,
-          durability: this.sidecarDurability,
-          provider: 'gateway',
-          apiKey,
-          model,
-          tools: [],
-          fetch: upstreamFetch,
-          handOffOnSigterm: false,
-        },
-      };
-    }
-
-    if (config.providerId === 'codex' || config.providerId === 'grok') {
-      const oauthProvider = config.providerId;
-      if (!config.oauth?.accessToken) {
-        throw new Error(`OAuth sign-in is required for provider "${oauthProvider}".`);
-      }
-      const loadCreds = async () => {
-        const latest =
-          this.latestConfig?.providerId === oauthProvider
-            ? this.latestConfig.oauth
-            : config.oauth;
-        if (!latest?.accessToken) {
-          throw new Error(`Missing OAuth credentials for provider "${oauthProvider}".`);
-        }
-        return latest;
-      };
-      const handleRefreshed = async (refreshed: FxProviderCredentials) => {
-        if (this.latestConfig?.providerId === oauthProvider) {
+    return buildLibfxAgentOptionsAndSignature({
+      config,
+      agentName: 'hi0-duplex-sidecar',
+      durability: this.sidecarDurability,
+      tools: [],
+      fetchImpl: this.options.fetchImpl,
+      resilientFetch: this.options.resilientFetch,
+      getLatestConfig: () => this.latestConfig,
+      onOAuthCredentialsRefreshed: async (providerId, refreshed) => {
+        if (this.latestConfig?.providerId === providerId) {
           this.latestConfig = { ...this.latestConfig, oauth: refreshed };
         }
-        await this.options.onOAuthCredentialsRefreshed?.(oauthProvider, refreshed);
-      };
-      return {
-        signature: `sidecar::oauth::${oauthProvider}`,
-        agentOptions:
-          oauthProvider === 'codex'
-            ? {
-                name: agentName,
-                durability: this.sidecarDurability,
-                provider: 'codex',
-                credentials: loadCreds,
-                onCredentials: handleRefreshed,
-                model,
-                tools: [],
-                fetch: upstreamFetch,
-                handOffOnSigterm: false,
-              }
-            : {
-                name: agentName,
-                durability: this.sidecarDurability,
-                provider: 'grok',
-                credentials: loadCreds,
-                onCredentials: handleRefreshed,
-                model,
-                tools: [],
-                fetch: upstreamFetch,
-                handOffOnSigterm: false,
-              },
-      };
-    }
-
-    if (config.providerId === 'gemini' && isNativeGoogleGeminiUrl(rawBaseUrl)) {
-      const apiKey = (config.apiKey ?? '').trim();
-      if (!apiKey) {
-        throw new Error('Google Gemini API key is not configured.');
-      }
-      const effectiveDefaultModel = resolveEffectiveGoogleFallbackModel(
-        model,
-        GOOGLE_ROUTED_FAST_MODEL,
-      );
-      const libfxModel = resolveLibfxGoogleModelId(effectiveDefaultModel);
-      const googleFetch = createGoogleInteractionsFetch({
-        registry: this.googleToolImages,
-        upstreamFetch,
-        resolveRequestedModel: () => {
-          const fromCtx = this.googleWireModelStorage.getStore();
-          if (fromCtx) return fromCtx;
-          if (this.activeGoogleWireModels.size > 0) {
-            let latest = '';
-            let latestTs = -1;
-            for (const item of this.activeGoogleWireModels.values()) {
-              if (item.startedAt >= latestTs) {
-                latestTs = item.startedAt;
-                latest = item.model;
-              }
-            }
-            if (latest) return latest;
-          }
-          const rawCfg =
-            this.latestConfig?.providerId === 'gemini' ? this.latestConfig.model : config.model;
-          return resolveEffectiveGoogleFallbackModel(rawCfg, effectiveDefaultModel);
-        },
-      });
-      return {
-        signature: 'sidecar::google::native',
-        agentOptions: {
-          name: agentName,
-          durability: this.sidecarDurability,
-          provider: 'google',
-          credentials: async () => ({
-            apiKey:
-              (this.latestConfig?.providerId === 'gemini'
-                ? this.latestConfig.apiKey
-                : config.apiKey) ?? apiKey,
-          }),
-          model: libfxModel,
-          tools: [],
-          fetch: googleFetch,
-          handOffOnSigterm: false,
-        },
-      };
-    }
-
-    if (!rawBaseUrl) {
-      throw new Error(`Base URL is required for provider "${config.providerId}".`);
-    }
-    const apiKey = (config.apiKey ?? '').trim();
-    const requiresApiKey = preset.authKind !== 'optional_key' && !isLoopbackUrl(rawBaseUrl);
-    if (requiresApiKey && !apiKey) {
-      throw new Error(`API key is not configured for provider "${config.providerId}".`);
-    }
-
-    const hasApiKey = Boolean(apiKey);
-    const effectiveProtocol = config.protocol ?? preset.protocol;
-    const modelsMap = buildCustomProviderModelsMap(
-      config.providerId,
-      model,
-      effectiveProtocol,
-      config.discoveredModels,
-    );
-    const modelKeysSig = Object.keys(modelsMap).sort().join('|');
-    const useAnthropicBridge =
-      config.providerId === 'anthropic' || effectiveProtocol === 'anthropic-messages';
-    const fetchForProvider = useAnthropicBridge
-      ? createAnthropicMessagesFetch({
-          baseUrl: rawBaseUrl,
-          apiKey: () =>
-            this.latestConfig?.providerId === config.providerId
-              ? this.latestConfig.apiKey
-              : config.apiKey,
-          upstreamFetch,
-          sendBearerAuthorization: config.providerId !== 'anthropic',
-        })
-      : upstreamFetch;
-
-    const safeProviderSlug = config.providerId.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 48);
-    return {
-      signature: `sidecar::custom::${config.providerId}::${effectiveProtocol ?? 'default'}::${rawBaseUrl}::key=${hasApiKey ? '1' : '0'}::models=${modelKeysSig}`,
-      agentOptions: {
-        name: agentName,
-        durability: this.sidecarDurability,
-        provider: {
-          name: `hi0_sidecar_${safeProviderSlug}`,
-          baseUrl: rawBaseUrl,
-          models: modelsMap,
-          modelDefaults: inferCustomModelMetadata(config.providerId, model, effectiveProtocol),
-        },
-        ...(hasApiKey
-          ? {
-              credentials: async () => ({
-                apiKey:
-                  ((this.latestConfig?.providerId === config.providerId
-                    ? this.latestConfig.apiKey
-                    : config.apiKey) ?? apiKey).trim(),
-              }),
-            }
-          : {}),
-        model,
-        tools: [],
-        fetch: fetchForProvider,
-        handOffOnSigterm: false,
+        await this.options.onOAuthCredentialsRefreshed?.(providerId, refreshed);
       },
-    };
+      googleToolImages: this.googleToolImages,
+      resolveGoogleRequestedModel: (effectiveDefaultModel) => {
+        const fromCtx = this.googleWireModelStorage.getStore();
+        if (fromCtx) return fromCtx;
+        if (this.activeGoogleWireModels.size > 0) {
+          let latest = '';
+          let latestTs = -1;
+          for (const item of this.activeGoogleWireModels.values()) {
+            if (item.startedAt >= latestTs) {
+              latestTs = item.startedAt;
+              latest = item.model;
+            }
+          }
+          if (latest) return latest;
+        }
+        const rawCfg =
+          this.latestConfig?.providerId === 'gemini' ? this.latestConfig.model : config.model;
+        return resolveEffectiveGoogleFallbackModel(rawCfg, effectiveDefaultModel);
+      },
+      signaturePrefix: 'sidecar::',
+      includeToolKeyInSignature: false,
+      customProviderNamePrefix: 'hi0_sidecar_',
+    });
   }
 
   private acquireAgent(agent: FxAgent): void {

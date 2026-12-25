@@ -950,7 +950,7 @@
   right: 0;
   bottom: 0;
   height: 180px;
-  z-index: 4255;
+  z-index: var(--z-voice-ambient, 4255);
   pointer-events: none;
   overflow: hidden;
   isolation: isolate;
@@ -1688,12 +1688,19 @@
   border-color: var(--hi0-accent);
 }
 
+.hi0-spirit-panel__composer > .arc-ui {
+  flex: 1;
+  min-width: 0;
+}
+
 .hi0-spirit-panel__textarea {
   flex: 1;
   min-width: 0;
+  min-height: 0;
   max-height: 96px;
   border: 0;
   outline: none;
+  box-shadow: none;
   resize: none;
   background: transparent;
   color: var(--hi0-ink-strong);
@@ -1706,6 +1713,9 @@
 .hi0-spirit-panel__textarea:focus,
 .hi0-spirit-panel__textarea:focus-visible {
   outline: none;
+  border-color: transparent;
+  background: transparent;
+  box-shadow: none;
 }
 
 .hi0-spirit-panel__textarea::placeholder {
@@ -1944,17 +1954,17 @@
 
 .hi0-dwidget-slot--middle-left {
   top: 50%;
-  left: 24px;
+  left: 332px;
   transform: translateY(-50%);
 }
 
 .hi0-dwidget-slot--bottom-left {
   bottom: 24px;
-  left: 24px;
+  left: 332px;
 }
 
 .hi0-dwidget-slot--top-right {
-  top: 52px;
+  top: 86px;
   right: 24px;
   align-items: flex-end;
 }
@@ -1970,6 +1980,14 @@
   bottom: 24px;
   right: 24px;
   align-items: flex-end;
+}
+
+@media (max-width: 860px) {
+  .hi0-dwidget-slot--top-left,
+  .hi0-dwidget-slot--middle-left,
+  .hi0-dwidget-slot--bottom-left {
+    left: 24px;
+  }
 }
 
 .hi0-dwidget {
@@ -5253,7 +5271,7 @@
   left: 0;
   right: 0;
   height: min(210px, 28vh);
-  z-index: 4251;
+  z-index: var(--z-overlay-subtitles-scrim, 4540);
   pointer-events: none;
   user-select: none;
   animation: hi0-subtitle-scrim-in 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
@@ -5320,7 +5338,7 @@
   position: fixed;
   left: 72px;
   right: 72px;
-  z-index: 4252;
+  z-index: var(--z-overlay-subtitles, 4550);
   pointer-events: none;
   user-select: none;
   display: flex;
@@ -5333,6 +5351,10 @@
 
 :root[data-hi0-shell='macos']:not([data-hi0-fullscreen='true']) .hi0-live-subtitles[data-placement='top'] {
   margin-top: 8px;
+}
+
+:root[data-hi0-shell='windows']:not([data-hi0-fullscreen='true']) .hi0-live-subtitles[data-placement='top'] {
+  margin-top: var(--hi0-win-caption-height);
 }
 
 .hi0-live-subtitles__stack {

@@ -586,12 +586,12 @@ Categories=TextEditor;
             self.assertNotIn("cdpPagesSynced", res_light)
             self.assertNotIn("gsettingsSynced", res_light)
             gtk4 = os.path.join(self.tmp.name, ".config", "gtk-4.0", "settings.ini")
-            with open(gtk4, "r", encoding="utf-8") as f:
+            with open(gtk4, encoding="utf-8") as f:
                 gtk4_text = f.read()
             self.assertIn("gtk-application-prefer-dark-theme=0", gtk4_text)
             self.assertIn("gtk-enable-animations=0", gtk4_text)
             self.assertIn("gtk-cursor-blink=0", gtk4_text)
-            with open(gtk3_ini, "r", encoding="utf-8") as f:
+            with open(gtk3_ini, encoding="utf-8") as f:
                 gtk3_text = f.read()
             self.assertIn("gtk-application-prefer-dark-theme=0", gtk3_text)
             self.assertIn("gtk-icon-theme-name=hicolor", gtk3_text)
@@ -604,7 +604,7 @@ Categories=TextEditor;
 
             res_dark = guest_launcher.apply_theme("dark")
             self.assertEqual(res_dark["theme"], "dark")
-            with open(gtk4, "r", encoding="utf-8") as f:
+            with open(gtk4, encoding="utf-8") as f:
                 gtk4_dark_text = f.read()
             self.assertIn("gtk-application-prefer-dark-theme=1", gtk4_dark_text)
             self.assertIn("gtk-enable-animations=0", gtk4_dark_text)

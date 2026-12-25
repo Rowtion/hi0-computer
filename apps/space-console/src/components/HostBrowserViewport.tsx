@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { useI18n } from '../i18n';
-import { Button } from '../ui';
+import { Button, Textarea } from '../ui';
 import {
   buildHostBrowserWsUrl,
   computeContainedRect,
@@ -1853,11 +1853,12 @@ export function HostBrowserViewport({
         onKeyUp={handleCanvasKeyUp}
         onContextMenu={handleContextMenu}
       />
-      <textarea
+      <Textarea
         ref={imeInputRef}
+        label={`${t('browser.viewportAria')} IME`}
+        hideLabel
         className="hi0-host-browser-ime-input"
         tabIndex={-1}
-        aria-label={t('browser.viewportAria')}
         aria-describedby={interactive ? keyboardHintId : undefined}
         data-ime-sink="true"
         autoCapitalize="off"

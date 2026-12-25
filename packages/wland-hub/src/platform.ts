@@ -654,12 +654,15 @@ export function findExecutableOnPath(
   return null;
 }
 
-export function getAppSupportDir(home: string): string {
+export function getAppSupportDir(
+  home: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
   const isDefaultHome = home === homedir();
-  if (process.platform === 'darwin') {
+  if (platform === 'darwin') {
     return join(home, 'Library', 'Application Support');
   }
-  if (process.platform === 'win32') {
+  if (platform === 'win32') {
     return (isDefaultHome && process.env.APPDATA) || join(home, 'AppData', 'Roaming');
   }
   return (isDefaultHome && process.env.XDG_CONFIG_HOME) || join(home, '.config');

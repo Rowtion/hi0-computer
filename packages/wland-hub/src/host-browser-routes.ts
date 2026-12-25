@@ -1330,15 +1330,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     res: ServerResponse,
     url: URL,
   ): Promise<boolean> => {
-    // Support both canonical `/api/browser/*` and `/api/host-browser/*` aliases
-    const normalizedPath =
-      url.pathname === '/api/host-browser/state'
-        ? '/api/browser/status'
-        : url.pathname.startsWith('/api/host-browser/')
-          ? `/api/browser/${url.pathname.slice('/api/host-browser/'.length)}`
-          : url.pathname;
-
-    if (req.method === 'GET' && normalizedPath === '/api/browser/status') {
+    if (req.method === 'GET' && url.pathname === '/api/browser/status') {
       const previewOrigin = deps.getPreviewOrigin?.() ?? null;
       const newTabUrl = deps.getNewTabUrl?.() ?? null;
       if (isEnabled() && hostBrowser) {
@@ -1376,7 +1368,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       return true;
     }
 
-    if (req.method === 'GET' && normalizedPath === '/api/browser/console') {
+    if (req.method === 'GET' && url.pathname === '/api/browser/console') {
       if (!isEnabled() || !hostBrowser?.getConsoleLogs) {
         sendJson(res, 503, { ok: false, error: 'Host browser diagnostics unavailable.' });
         return true;
@@ -1397,7 +1389,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       return true;
     }
 
-    if (req.method === 'GET' && normalizedPath === '/api/browser/network') {
+    if (req.method === 'GET' && url.pathname === '/api/browser/network') {
       if (!isEnabled() || !hostBrowser?.getNetworkLogs) {
         sendJson(res, 503, { ok: false, error: 'Host browser diagnostics unavailable.' });
         return true;
@@ -1422,7 +1414,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       return true;
     }
 
-    if (req.method === 'GET' && normalizedPath === '/api/browser/dialogs') {
+    if (req.method === 'GET' && url.pathname === '/api/browser/dialogs') {
       if (!isEnabled() || !hostBrowser?.getDialogLogs) {
         sendJson(res, 503, { ok: false, error: 'Host browser diagnostics unavailable.' });
         return true;
@@ -1440,7 +1432,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       return true;
     }
 
-    if (req.method === 'POST' && normalizedPath === '/api/browser/dialogs/policy') {
+    if (req.method === 'POST' && url.pathname === '/api/browser/dialogs/policy') {
       if (!isEnabled() || !hostBrowser?.setDialogPolicy) {
         sendJson(res, 503, { ok: false, error: 'Host browser diagnostics unavailable.' });
         return true;
@@ -1455,7 +1447,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       return true;
     }
 
-    if (req.method === 'POST' && normalizedPath === '/api/browser/clear-data') {
+    if (req.method === 'POST' && url.pathname === '/api/browser/clear-data') {
       if (hostBrowser?.clearBrowserData) {
         try {
           const result = await hostBrowser.clearBrowserData();
@@ -1481,7 +1473,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       return true;
     }
 
-    if (req.method === 'POST' && normalizedPath === '/api/browser/close-all') {
+    if (req.method === 'POST' && url.pathname === '/api/browser/close-all') {
       if (isEnabled() && hostBrowser) {
         try {
           const result = await hostBrowser.closeAll();
@@ -1513,7 +1505,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       return true;
     }
 
-    if (req.method === 'GET' && normalizedPath === '/api/browser/tabs/snapshot') {
+    if (req.method === 'GET' && url.pathname === '/api/browser/tabs/snapshot') {
       const targetId = (url.searchParams.get('id') ?? url.searchParams.get('targetId') ?? '').trim();
       if (!targetId) {
         sendJson(res, 400, { ok: false, error: 'id query parameter is required' });
@@ -1552,14 +1544,14 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     }
 
     const isTabsRoute =
-      (req.method === 'GET' && normalizedPath === '/api/browser/tabs') ||
+      (req.method === 'GET' && url.pathname === '/api/browser/tabs') ||
       (req.method === 'POST' &&
-        (normalizedPath === '/api/browser/tabs/new' ||
-          normalizedPath === '/api/browser/tabs/activate' ||
-          normalizedPath === '/api/browser/tabs/close' ||
-          normalizedPath === '/api/browser/tabs/navigate' ||
-          normalizedPath === '/api/browser/tabs/history' ||
-          normalizedPath === '/api/browser/tabs/context'));
+        (url.pathname === '/api/browser/tabs/new' ||
+          url.pathname === '/api/browser/tabs/activate' ||
+          url.pathname === '/api/browser/tabs/close' ||
+          url.pathname === '/api/browser/tabs/navigate' ||
+          url.pathname === '/api/browser/tabs/history' ||
+          url.pathname === '/api/browser/tabs/context'));
 
     if (!isTabsRoute) {
       return false;
@@ -1567,7 +1559,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
 
     if (isEnabled() && hostBrowser) {
       try {
-        if (req.method === 'GET' && normalizedPath === '/api/browser/tabs') {
+        if (req.method === 'GET' && url.pathname === '/api/browser/tabs') {
           const result = await hostBrowser.listTabs();
           if (result.ok) {
             updateCachedTabs(result.tabs);
@@ -1584,7 +1576,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
               ? body.targetId.trim()
               : '';
 
-        if (normalizedPath === '/api/browser/tabs/new') {
+        if (url.pathname === '/api/browser/tabs/new') {
           let targetUrl: string | undefined;
           if (typeof body.url === 'string' && body.url.trim() !== '') {
             const checked = normalizeHostBrowserUserUrl(body.url, userUrlOptions);
@@ -1620,7 +1612,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
           return true;
         }
 
-        if (normalizedPath === '/api/browser/tabs/activate') {
+        if (url.pathname === '/api/browser/tabs/activate') {
           if (!tabId) {
             sendJson(res, 400, {
               ok: false,
@@ -1647,7 +1639,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
           return true;
         }
 
-        if (normalizedPath === '/api/browser/tabs/close') {
+        if (url.pathname === '/api/browser/tabs/close') {
           if (!tabId) {
             sendJson(res, 400, {
               ok: false,
@@ -1672,7 +1664,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
           return true;
         }
 
-        if (normalizedPath === '/api/browser/tabs/navigate') {
+        if (url.pathname === '/api/browser/tabs/navigate') {
           const rawUrl = typeof body.url === 'string' ? body.url.trim() : '';
           if (!rawUrl) {
             sendJson(res, 400, {
@@ -1713,7 +1705,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
           return true;
         }
 
-        if (normalizedPath === '/api/browser/tabs/history') {
+        if (url.pathname === '/api/browser/tabs/history') {
           const action = typeof body.action === 'string' ? body.action.trim() : '';
           if (!VALID_HISTORY_ACTIONS.has(action)) {
             sendJson(res, 400, {
@@ -1743,7 +1735,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
           return true;
         }
 
-        if (normalizedPath === '/api/browser/tabs/context') {
+        if (url.pathname === '/api/browser/tabs/context') {
           if (!hostBrowser.inspectContext) {
             sendJson(res, 501, { ok: false, error: 'Context inspection is unavailable' });
             return true;

@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { register } from 'node:module';
-import { dirname, resolve } from 'node:path';
+import { createServer as createNetServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { createServer as createViteServer } from 'vite';
 
 (globalThis as { React?: unknown }).React = React;
 
@@ -766,5 +770,412 @@ test('spatial-deliverable-store coalesces streaming compiles, flushes on timer &
   } finally {
     unsub();
     resetSpatialDeliverableForTest();
+  }
+});
+
+function findChromeBinaryForTest(): string | null {
+  const candidates = [
+    process.env.CHROME_BIN,
+    '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  ].filter((p): p is string => Boolean(p));
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+async function allocateFreePortForTest(): Promise<number> {
+  return await new Promise<number>((res, rej) => {
+    const srv = createNetServer();
+    srv.unref();
+    srv.on('error', rej);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      if (!addr || typeof addr !== 'object') {
+        srv.close(() => rej(new Error('Failed to allocate ephemeral port')));
+        return;
+      }
+      const { port } = addr;
+      srv.close((err) => (err ? rej(err) : res(port)));
+    });
+  });
+}
+
+async function waitForCondition<T>(
+  fn: () => Promise<T>,
+  predicate: (v: T) => boolean,
+  timeoutMs = 8000,
+): Promise<T> {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const val = await fn();
+    if (predicate(val)) return val;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  return fn();
+}
+
+function readCssPxProp(css: string, selector: string, prop: string): number {
+  const escapedSelector = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const blockMatch = css.match(new RegExp(`^${escapedSelector}\\s*\\{([^}]*)\\}`, 'm'));
+  assert.ok(blockMatch, `Expected CSS rule for ${selector}`);
+  const propMatch = blockMatch[1].match(new RegExp(`\\b${prop}:\\s*(\\d+(?:\\.\\d+)?)px\\s*;`));
+  assert.ok(propMatch, `Expected ${prop}: <N>px inside ${selector}`);
+  return Number(propMatch[1]);
+}
+
+test('managed-stage.css widget slot coordinates clear .hi0-dwidget-reset-pill and default desktop cards', () => {
+  const stageCss = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/managed-stage.css'),
+    'utf8',
+  );
+  const entryLayerSrc = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/DesktopEntryLayer.tsx'),
+    'utf8',
+  );
+
+  const resetPillTop = readCssPxProp(stageCss, '.hi0-dwidget-reset-pill', 'top');
+  const resetPillHeight = readCssPxProp(stageCss, '.hi0-dwidget-reset-pill', 'height');
+  const topRightTop = readCssPxProp(stageCss, '.hi0-dwidget-slot--top-right', 'top');
+  assert.equal(topRightTop, 86);
+  assert.ok(
+    topRightTop >= resetPillTop + resetPillHeight + 12,
+    `Expected .hi0-dwidget-slot--top-right top (${topRightTop}px) to leave >= 12px gap below .hi0-dwidget-reset-pill (${resetPillTop + resetPillHeight}px)`,
+  );
+
+  const cardWidthMatch = entryLayerSrc.match(/const\s+CARD_WIDTH\s*=\s*(\d+)\s*;/);
+  const appsXMatch = entryLayerSrc.match(/apps:\s*\{\s*x:\s*(\d+)\s*,/);
+  assert.ok(cardWidthMatch && appsXMatch, 'Expected CARD_WIDTH and default apps card x in DesktopEntryLayer.tsx');
+  const defaultCardRight = Number(appsXMatch[1]) + Number(cardWidthMatch[1]);
+
+  const topLeft = readCssPxProp(stageCss, '.hi0-dwidget-slot--top-left', 'left');
+  const middleLeft = readCssPxProp(stageCss, '.hi0-dwidget-slot--middle-left', 'left');
+  const bottomLeft = readCssPxProp(stageCss, '.hi0-dwidget-slot--bottom-left', 'left');
+  assert.equal(topLeft, 332);
+  assert.equal(middleLeft, 332);
+  assert.equal(bottomLeft, 332);
+  assert.ok(
+    middleLeft > defaultCardRight && bottomLeft > defaultCardRight,
+    `Expected left widget slots (${middleLeft}px, ${bottomLeft}px) to clear default cards ending at ${defaultCardRight}px`,
+  );
+});
+
+test('DesktopWidgetLayer observes data-theme switches for tone=auto custom-html widgets while keeping explicit dark/light tones unchanged', async (t) => {
+  const { DesktopWidgetLayer } = await import('../src/managed-agent/DesktopWidgetLayer');
+  const widgetLayerSrc = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/DesktopWidgetLayer.tsx'),
+    'utf8',
+  );
+
+  assert.match(widgetLayerSrc, /new MutationObserver\(/);
+  assert.match(widgetLayerSrc, /attributeFilter:\s*\['data-theme'\]/);
+  assert.match(widgetLayerSrc, /obs\.disconnect\(\)/);
+
+  // SSR guard: rendering without document/MutationObserver succeeds and respects explicit tones
+  const ssrHtml = renderToStaticMarkup(
+    React.createElement(DesktopWidgetLayer, {
+      widgets: [
+        { id: 'auto-w', kind: 'custom-html', slot: 'middle-left', tone: 'auto', html: '<p>Auto</p>', updatedAt: 1 },
+        { id: 'dark-w', kind: 'custom-html', slot: 'bottom-left', tone: 'dark', html: '<p>Dark</p>', updatedAt: 1 },
+        { id: 'light-w', kind: 'custom-html', slot: 'top-right', tone: 'light', html: '<p>Light</p>', updatedAt: 1 },
+      ],
+      waylandReady: true,
+      openWindowCount: 0,
+      outputsCount: 0,
+      onRemoveWidget: () => undefined,
+      onClearWidgets: () => undefined,
+      onLaunchBrowser: () => undefined,
+      onLaunchTerminal: () => undefined,
+      onOpenOutputs: () => undefined,
+      onOpenWallpapers: () => undefined,
+      onOpenSettings: () => undefined,
+      onOpenAllApps: () => undefined,
+      onLaunchAppById: () => undefined,
+      onOpenUrl: () => undefined,
+    }),
+  );
+  assert.match(ssrHtml, /data-widget-id="auto-w"[\s\S]*?color:\s*#111318/);
+  assert.match(ssrHtml, /data-widget-id="dark-w"[\s\S]*?color:\s*#eaf0f7/);
+  assert.match(ssrHtml, /data-widget-id="light-w"[\s\S]*?color:\s*#111318/);
+
+  const chromeBin = findChromeBinaryForTest();
+  if (!chromeBin) {
+    t.skip('No Chrome/Chromium binary available for live MutationObserver verification');
+    return;
+  }
+
+  const harnessCode = `
+import React from 'react';
+import { createRoot } from 'react-dom/client';
+import '/src/managed-agent/managed-stage.css';
+import { DesktopWidgetLayer } from '/src/managed-agent/DesktopWidgetLayer.tsx';
+
+document.documentElement.dataset.theme = 'light';
+
+const noop = () => undefined;
+const widgets = [
+  { id: 'auto-w', kind: 'custom-html', slot: 'middle-left', tone: 'auto', title: 'Auto Widget', html: '<p>Auto</p>', updatedAt: 1 },
+  { id: 'dark-w', kind: 'custom-html', slot: 'bottom-left', tone: 'dark', title: 'Dark Widget', html: '<p>Dark</p>', updatedAt: 1 },
+  { id: 'light-w', kind: 'custom-html', slot: 'top-right', tone: 'light', title: 'Light Widget', html: '<p>Light</p>', updatedAt: 1 },
+];
+
+createRoot(document.getElementById('root')).render(
+  <div style={{ position: 'relative', width: '1280px', height: '800px' }}>
+    <DesktopWidgetLayer
+      widgets={widgets}
+      waylandReady
+      openWindowCount={1}
+      outputsCount={1}
+      onRemoveWidget={noop}
+      onClearWidgets={noop}
+      onLaunchBrowser={noop}
+      onLaunchTerminal={noop}
+      onOpenOutputs={noop}
+      onOpenWallpapers={noop}
+      onOpenSettings={noop}
+      onOpenAllApps={noop}
+      onLaunchAppById={noop}
+      onOpenUrl={noop}
+    />
+  </div>
+);
+window.__widgetThemeHarnessReady = true;
+`;
+
+  const vitePort = await allocateFreePortForTest();
+  const vite = await createViteServer({
+    root: consoleRoot,
+    cacheDir: resolve(consoleRoot, 'node_modules/.vite-test-widget-theme'),
+    logLevel: 'silent',
+    optimizeDeps: {
+      entries: ['src/managed-agent/DesktopWidgetLayer.tsx'],
+    },
+    server: { port: vitePort, strictPort: false, host: '127.0.0.1' },
+    plugins: [
+      {
+        name: 'widget-theme-observer-test-harness',
+        enforce: 'pre',
+        configureServer(server) {
+          server.middlewares.use(async (req, res, next) => {
+            if (req.url === '/__widget_theme_test__.html') {
+              const rawHtml =
+                '<!doctype html><html><body style="margin:0"><div id="root"></div><script type="module" src="/__widget_theme_test__.tsx"></script></body></html>';
+              const html = await server.transformIndexHtml(req.url, rawHtml);
+              res.setHeader('Content-Type', 'text/html; charset=utf-8');
+              res.end(html);
+              return;
+            }
+            next();
+          });
+        },
+        resolveId(id) {
+          if (id === '/__widget_theme_test__.tsx') return '/__widget_theme_test__.tsx';
+          return null;
+        },
+        load(id) {
+          if (id === '/__widget_theme_test__.tsx') return harnessCode;
+          return null;
+        },
+      },
+    ],
+  });
+
+  const userDataDir = mkdtempSync(join(tmpdir(), 'hi0-widget-theme-test-'));
+  let chrome: ChildProcess | null = null;
+  let ws: WebSocket | null = null;
+
+  try {
+    await vite.listen();
+    const addr = vite.httpServer?.address();
+    assert.ok(addr && typeof addr === 'object');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const cdpPort = await allocateFreePortForTest();
+    chrome = spawn(
+      chromeBin,
+      [
+        '--headless=new',
+        '--no-sandbox',
+        '--disable-gpu',
+        '--disable-dev-shm-usage',
+        '--window-size=1280,800',
+        `--remote-debugging-port=${cdpPort}`,
+        `--user-data-dir=${userDataDir}`,
+        `${baseUrl}/__widget_theme_test__.html`,
+      ],
+      { stdio: 'ignore' },
+    );
+
+    const targets = await waitForCondition(
+      async () => {
+        try {
+          const r = await fetch(`http://127.0.0.1:${cdpPort}/json`);
+          if (!r.ok) return [];
+          return (await r.json()) as Array<{ type: string; webSocketDebuggerUrl?: string }>;
+        } catch {
+          return [];
+        }
+      },
+      (list) => list.some((item) => item.type === 'page' && Boolean(item.webSocketDebuggerUrl)),
+      10_000,
+    );
+    const pageTarget = targets.find((item) => item.type === 'page' && item.webSocketDebuggerUrl);
+    assert.ok(pageTarget?.webSocketDebuggerUrl, 'Chrome page CDP target should be available');
+
+    ws = new WebSocket(pageTarget.webSocketDebuggerUrl);
+    let nextId = 1;
+    const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+    ws.addEventListener('message', (ev) => {
+      const msg = JSON.parse(String(ev.data)) as {
+        id?: number;
+        result?: unknown;
+        error?: { message?: string };
+      };
+      if (typeof msg.id === 'number') {
+        const entry = pending.get(msg.id);
+        if (entry) {
+          pending.delete(msg.id);
+          if (msg.error) entry.reject(new Error(msg.error.message || 'CDP error'));
+          else entry.resolve(msg.result);
+        }
+      }
+    });
+    await new Promise<void>((res, rej) => {
+      const timer = setTimeout(() => rej(new Error('CDP connect timeout')), 10_000);
+      ws!.addEventListener('open', () => {
+        clearTimeout(timer);
+        res();
+      });
+      ws!.addEventListener('error', (err) => {
+        clearTimeout(timer);
+        rej(new Error(`CDP error: ${String(err)}`));
+      });
+    });
+
+    const evalInPage = async <T = unknown>(expression: string): Promise<T> => {
+      const id = nextId++;
+      const res = await new Promise<{
+        result?: { value?: T };
+        exceptionDetails?: { text?: string; exception?: { description?: string } };
+      }>((resP, rejP) => {
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          rejP(new Error('CDP Runtime.evaluate timeout'));
+        }, 10_000);
+        pending.set(id, {
+          resolve: (v) => {
+            clearTimeout(timer);
+            resP(v as { result?: { value?: T }; exceptionDetails?: { text?: string; exception?: { description?: string } } });
+          },
+          reject: (e) => {
+            clearTimeout(timer);
+            rejP(e);
+          },
+        });
+        ws!.send(
+          JSON.stringify({
+            id,
+            method: 'Runtime.evaluate',
+            params: { expression, awaitPromise: true, returnByValue: true },
+          }),
+        );
+      });
+      if (res.exceptionDetails) {
+        throw new Error(res.exceptionDetails.exception?.description || res.exceptionDetails.text || 'Eval error');
+      }
+      return res.result?.value as T;
+    };
+
+    await waitForCondition(
+      () => evalInPage<boolean>('Boolean(window.__widgetThemeHarnessReady && document.querySelector("[data-widget-id=auto-w] iframe"))'),
+      (ready) => ready === true,
+      10_000,
+    );
+
+    const readWidgetSrcDocs = () =>
+      evalInPage<{ auto: string; dark: string; light: string }>(`(() => ({
+        auto: document.querySelector('[data-widget-id="auto-w"] iframe')?.getAttribute('srcdoc') || '',
+        dark: document.querySelector('[data-widget-id="dark-w"] iframe')?.getAttribute('srcdoc') || '',
+        light: document.querySelector('[data-widget-id="light-w"] iframe')?.getAttribute('srcdoc') || '',
+      }))()`);
+
+    // Initial light theme
+    const lightDocs = await readWidgetSrcDocs();
+    assert.match(lightDocs.auto, /color:\s*#111318/);
+    assert.match(lightDocs.dark, /color:\s*#eaf0f7/);
+    assert.match(lightDocs.light, /color:\s*#111318/);
+
+    // Live switch to dark theme: only tone="auto" updates
+    await evalInPage<void>(`document.documentElement.dataset.theme = 'dark'`);
+    const darkDocs = await waitForCondition(
+      readWidgetSrcDocs,
+      (docs) => /color:\s*#eaf0f7/.test(docs.auto),
+      4000,
+    );
+    assert.match(darkDocs.auto, /color:\s*#eaf0f7/);
+    assert.match(darkDocs.auto, /\.muted\s*\{\s*color:\s*#92a2b4;/);
+    assert.match(darkDocs.dark, /color:\s*#eaf0f7/);
+    assert.match(darkDocs.light, /color:\s*#111318/);
+
+    // Live switch back to light theme: only tone="auto" reverts
+    await evalInPage<void>(`document.documentElement.dataset.theme = 'light'`);
+    const revertedDocs = await waitForCondition(
+      readWidgetSrcDocs,
+      (docs) => /color:\s*#111318/.test(docs.auto),
+      4000,
+    );
+    assert.match(revertedDocs.auto, /color:\s*#111318/);
+    assert.match(revertedDocs.auto, /\.muted\s*\{\s*color:\s*#525866;/);
+    assert.match(revertedDocs.dark, /color:\s*#eaf0f7/);
+    assert.match(revertedDocs.light, /color:\s*#111318/);
+
+    // Verify computed slot layout clears reset pill and default left cards without left/right overlap
+    const rects = await evalInPage<{
+      resetBottom: number;
+      topRightTop: number;
+      middleLeftLeft: number;
+      middleLeftRight: number;
+      bottomLeftLeft: number;
+      topRightLeft: number;
+    }>(`(() => {
+      const pill = document.querySelector('.hi0-dwidget-reset-pill').getBoundingClientRect();
+      const topRight = document.querySelector('.hi0-dwidget-slot--top-right').getBoundingClientRect();
+      const middleLeft = document.querySelector('.hi0-dwidget-slot--middle-left').getBoundingClientRect();
+      const bottomLeft = document.querySelector('.hi0-dwidget-slot--bottom-left').getBoundingClientRect();
+      return {
+        resetBottom: pill.bottom,
+        topRightTop: topRight.top,
+        middleLeftLeft: middleLeft.left,
+        middleLeftRight: middleLeft.right,
+        bottomLeftLeft: bottomLeft.left,
+        topRightLeft: topRight.left,
+      };
+    })()`);
+    assert.ok(rects.topRightTop >= rects.resetBottom + 12, `Expected top-right (${rects.topRightTop}) >= reset pill bottom (${rects.resetBottom}) + 12`);
+    assert.equal(rects.middleLeftLeft, 332);
+    assert.equal(rects.bottomLeftLeft, 332);
+    assert.ok(rects.middleLeftRight < rects.topRightLeft, `Expected left column right (${rects.middleLeftRight}) < right column left (${rects.topRightLeft})`);
+  } finally {
+    try {
+      ws?.close();
+    } catch {
+      // ignore
+    }
+    if (chrome && chrome.exitCode === null) {
+      await new Promise<void>((resolveExit) => {
+        const timer = setTimeout(resolveExit, 2000);
+        chrome!.once('exit', () => {
+          clearTimeout(timer);
+          resolveExit();
+        });
+        chrome!.kill('SIGKILL');
+      });
+    }
+    await vite.close();
+    rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

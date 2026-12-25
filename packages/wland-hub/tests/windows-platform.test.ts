@@ -532,7 +532,8 @@ test('HostMcpRegistry detects Windows npm shims, LocalAppData IDE binaries, and 
     assert.equal(reg.getClient('claude-code')?.detected, true);
     assert.equal(reg.getClient('cursor')?.detected, true);
     assert.equal(reg.getClient('codex')?.detected, true);
-    assert.equal(reg.getClient('windsurf'), null);
+    assert.equal(reg.getClient('windsurf')?.detected, false);
+    assert.equal(reg.getClient('kiro'), null);
     assert.equal(
       findWinStorePackageFamilyName(fakeHome, ['OpenAI.ChatGPT-Desktop_'], (p) => existing.has(p)),
       'OpenAI.ChatGPT-Desktop_2p2nqsd0c76g0',

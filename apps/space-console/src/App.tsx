@@ -408,6 +408,7 @@ export function App() {
 
   // Single-orb first-boot voice awakening state (Zero Duplicate Orb / Zero Duplicate Voice Hook)
   const [voiceBootstrapPhase, setVoiceBootstrapPhase] = useState<VoiceBootstrapPhase>('inactive');
+  const [liveVoiceActive, setLiveVoiceActive] = useState(false);
   const [voiceBootstrapRuntime, setVoiceBootstrapRuntime] = useState<{
     ready: boolean;
     percent: number;
@@ -3220,6 +3221,21 @@ export function App() {
     !folderApprovalVisible &&
     (!Boolean(fullscreenWindow) || dockPeek);
 
+  const spiritOrbDockVisible = managedStageBarVisible || voiceBootstrapPhase !== 'inactive';
+  const voicePillActive = liveVoiceActive && !spiritOrbDockVisible;
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    if (voicePillActive) {
+      document.documentElement.dataset.hi0VoicePill = 'active';
+    } else {
+      delete document.documentElement.dataset.hi0VoicePill;
+    }
+    return () => {
+      delete document.documentElement.dataset.hi0VoicePill;
+    };
+  }, [voicePillActive]);
+
   const idleHomeVisible = false;
 
   const liveStreamVisible =
@@ -4235,7 +4251,8 @@ export function App() {
       {/* Sculptural WebGL Spirit Orb (Default bottom-center, draggable to corners, side-docked panel) */}
       <SurfaceErrorBoundary surfaceName="Spirit Orb" resetKey={managedAgent.stageSession?.id ?? null}>
       <SpiritOrbDock
-        visible={managedStageBarVisible || voiceBootstrapPhase !== 'inactive'}
+        visible={spiritOrbDockVisible}
+        onLiveVoiceActiveChange={setLiveVoiceActive}
         suspendVoice={
           voiceBootstrapPhase !== 'inactive'
             ? false

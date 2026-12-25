@@ -17,9 +17,11 @@
   --shell-max: 1120px;
   --shell-max-split: 1360px;
   --command-height: 8.5rem;
+  --hi0-voice-pill-clearance: 0px;
 
   /* Unified desktop & overlay z-index scale (onboarding: 6000, Windows caption controls: 6200) */
   --hi0-z-dock: 4000;
+  --z-voice-ambient: 4255;
   --z-fullscreen-exit: 4270;
   --hi0-z-dock-peek: 4280;
   --hi0-z-fullscreen-activity: 4285;
@@ -33,6 +35,8 @@
   --z-island-open: 4380;
   --z-overlay-settings: 4450;
   --z-overlay-launcher: 4500;
+  --z-overlay-subtitles-scrim: 4540;
+  --z-overlay-subtitles: 4550;
   --z-overlay-voice-pill: 4560;
   --z-dialog: 5000;
   --z-toast: 5500;
@@ -41,6 +45,10 @@
   --z-overlay-popover-portal: 6100;
   --z-overlay-handoff: 6150;
   --z-win-caption-controls: 6200;
+}
+
+:root[data-hi0-voice-pill='active'] {
+  --hi0-voice-pill-clearance: 48px;
 }
 
 @media (prefers-reduced-motion: reduce) {
