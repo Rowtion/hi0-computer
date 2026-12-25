@@ -12,7 +12,7 @@ import { useI18n } from '../i18n';
 import { useKeyedCopyFeedback } from '../lib/clipboard';
 import { hubFetch } from '../lib/hub-auth';
 import { openUpdateExternalUrl } from '../lib/use-in-app-updater';
-import { Badge, Button } from '../ui';
+import { Badge, Button, useLiveAnnouncer } from '../ui';
 import {
   extractAdviceCommands,
   formatDoctorReportText,
@@ -35,11 +35,14 @@ function badgeToneForStatus(status: DoctorCheckStatus): 'success' | 'warning' | 
 
 export function DiagnosticsSettingsSection({ active }: DiagnosticsSettingsSectionProps) {
   const { t } = useI18n();
+  const { announce } = useLiveAnnouncer();
   const [report, setReport] = useState<DoctorReport | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const { copiedKeys, copyKey } = useKeyedCopyFeedback(2000);
   const seqRef = useRef(0);
+  const prevErrorRef = useRef<string | null>(null);
+  const prevLoadingRef = useRef(false);
 
   const runDiagnostics = useCallback(async () => {
     const seq = ++seqRef.current;
@@ -70,6 +73,28 @@ export function DiagnosticsSettingsSection({ active }: DiagnosticsSettingsSectio
     if (!active) return;
     void runDiagnostics();
   }, [active, runDiagnostics]);
+
+  useEffect(() => {
+    if (error && error !== prevErrorRef.current) {
+      const loadErrorLabel = t('settings.diagnostics.loadError');
+      const message = error === loadErrorLabel ? error : `${loadErrorLabel} ${error}`;
+      announce(message, {
+        politeness: 'assertive',
+        dedupeKey: 'diagnostics:error',
+      });
+    }
+    prevErrorRef.current = error;
+  }, [announce, error, t]);
+
+  useEffect(() => {
+    if (loading && !prevLoadingRef.current) {
+      announce(t('settings.diagnostics.running'), {
+        politeness: 'polite',
+        dedupeKey: 'diagnostics:running',
+      });
+    }
+    prevLoadingRef.current = loading;
+  }, [announce, loading, t]);
 
   const handleCopyText = useCallback(
     async (key: string, text: string) => {

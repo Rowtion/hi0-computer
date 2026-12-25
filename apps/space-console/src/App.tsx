@@ -3595,8 +3595,6 @@ export function App() {
     <IntelligentUiActionProvider handlers={intelligentUiActions}>
     <div
       className="hi0-desktop-root"
-      role="main"
-      aria-label="Hi0 Computer workspace"
       data-agent-active={agentActive}
       data-agent-stage={agentStageMode}
       data-agent-working={agentWorking}
@@ -3628,6 +3626,7 @@ export function App() {
       <DesktopWorkspaceTag
         id={setupModalOpen ? undefined : 'hi0-main-content'}
         className="hi0-desktop-main"
+        aria-label={setupModalOpen ? undefined : 'Hi0 Computer workspace'}
         tabIndex={setupModalOpen ? undefined : -1}
         aria-hidden={setupModalOpen || undefined}
         inert={setupModalOpen ? true : undefined}

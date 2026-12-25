@@ -270,3 +270,80 @@ test('Shell and feature modules adopt semantic landmarks, roles, and shared prim
   const activitySrc = readFileSync(resolve(consoleRoot, 'src/native-apps/Hi0ActivityApp.tsx'), 'utf8');
   assert.match(activitySrc, /<StatusBadge[\s\S]{0,120}hi0-act-rail__pip/);
 });
+
+test('Desktop shell exposes a single top-level main landmark with dock nav outside main and Activity sheet as a labeled section', async () => {
+  const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
+  assert.doesNotMatch(
+    appSrc,
+    /className="hi0-desktop-root"[\s\S]{0,120}role="main"/,
+    '.hi0-desktop-root must not declare role="main" around <main id="hi0-main-content">',
+  );
+  assert.match(
+    appSrc,
+    /<DesktopWorkspaceTag[\s\S]{0,160}id=\{setupModalOpen \? undefined : 'hi0-main-content'\}/,
+    'DesktopWorkspaceTag must carry id="hi0-main-content" when setupModalOpen is false',
+  );
+  const closeMainIdx = appSrc.indexOf('</DesktopWorkspaceTag>');
+  const dockNavIdx = appSrc.indexOf('className="hi0-dock"');
+  assert.ok(
+    closeMainIdx !== -1 && dockNavIdx > closeMainIdx,
+    'dock <nav> must render outside </DesktopWorkspaceTag> as a sibling landmark',
+  );
+
+  const activitySrc = readFileSync(resolve(consoleRoot, 'src/native-apps/Hi0ActivityApp.tsx'), 'utf8');
+  assert.doesNotMatch(
+    activitySrc,
+    /<main\b[^>]*className="hi0-act-sheet"/,
+    'Hi0ActivityApp must not nest a <main> landmark inside the desktop shell',
+  );
+  assert.match(
+    activitySrc,
+    /<section\s+className="hi0-act-sheet"\s+aria-label=/,
+    'Hi0ActivityApp sheet must render as a labeled <section>',
+  );
+});
+
+test('NetworkSettingsSection and SettingsModal use semantic h3 headings for section labels', async () => {
+  const { NetworkSettingsSection } = await import('../src/settings/NetworkSettingsSection');
+  const { I18nProvider } = await import('../src/i18n');
+  const { ActionFeedbackProvider } = await import('../src/lib/action-feedback');
+  const { LiveAnnouncerProvider } = await import('../src/ui');
+
+  const networkHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(
+        LiveAnnouncerProvider,
+        null,
+        React.createElement(
+          ActionFeedbackProvider,
+          null,
+          React.createElement(NetworkSettingsSection, { active: false }),
+        ),
+      ),
+    ),
+  );
+  assert.match(
+    networkHtml,
+    /<h3 class="hi0-macset__section-label"/,
+    'NetworkSettingsSection must render its section title as an <h3> heading',
+  );
+  assert.doesNotMatch(
+    networkHtml,
+    /<div class="hi0-macset__section-label"/,
+    'NetworkSettingsSection must not use a <div> for its section heading',
+  );
+
+  const settingsSrc = readFileSync(resolve(consoleRoot, 'src/settings/SettingsModal.tsx'), 'utf8');
+  assert.doesNotMatch(
+    settingsSrc,
+    /<div\s+className="hi0-macset__section-label"/,
+    'SettingsModal must not use a <div> for .hi0-macset__section-label',
+  );
+  assert.match(
+    settingsSrc,
+    /<h3 className="hi0-macset__section-label">\s*\{t\('settings\.appearance\.mode'\)\}\s*<\/h3>/,
+    'SettingsModal appearance mode label must be an <h3> heading',
+  );
+});

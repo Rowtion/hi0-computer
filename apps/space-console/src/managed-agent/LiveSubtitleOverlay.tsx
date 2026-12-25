@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useI18n } from '../i18n';
+import { useLiveAnnouncer } from '../ui';
 import {
   computeStreamingRevealDelayMs,
   countCommonPrefixTokens,
@@ -43,6 +44,21 @@ function prefersReducedMotion(): boolean {
   return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 }
 
+const SUBTITLE_SENTENCE_BOUNDARY_RE = /[.!?。！？…]["'”’)\]]*$/;
+const SUBTITLE_SENTENCE_DEBOUNCE_MS = 350;
+const SUBTITLE_SENTENCE_THROTTLE_MS = 800;
+const SUBTITLE_FINAL_THROTTLE_MS = 250;
+
+function extractUnannouncedSubtitleDelta(previousText: string, nextText: string): string {
+  const prev = previousText.trim();
+  const next = nextText.trim();
+  if (!next || prev === next) return '';
+  if (prev && next.startsWith(prev)) {
+    return next.slice(prev.length).trim();
+  }
+  return next;
+}
+
 export function LiveSubtitleOverlay({
   active,
   style,
@@ -58,6 +74,7 @@ export function LiveSubtitleOverlay({
   usePortal = true,
 }: LiveSubtitleOverlayProps) {
   const { t } = useI18n();
+  const { announce } = useLiveAnnouncer();
 
   const tracks = resolveVisibleDualTrackCaptions({
     userCaption,
@@ -81,6 +98,8 @@ export function LiveSubtitleOverlay({
   const revealedRef = useRef(0);
   const lastStepAtRef = useRef(0);
   const rafIdRef = useRef(0);
+  const lastAnnouncedSubtitleRef = useRef('');
+  const subtitleDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const [scrolledTopMask, setScrolledTopMask] = useState(false);
   const [revealState, setRevealState] = useState<{
@@ -99,8 +118,62 @@ export function LiveSubtitleOverlay({
         window.cancelAnimationFrame(rafIdRef.current);
         rafIdRef.current = 0;
       }
+      if (subtitleDebounceRef.current !== null) {
+        clearTimeout(subtitleDebounceRef.current);
+        subtitleDebounceRef.current = null;
+      }
     };
   }, []);
+
+  useEffect(() => {
+    if (subtitleDebounceRef.current !== null) {
+      clearTimeout(subtitleDebounceRef.current);
+      subtitleDebounceRef.current = null;
+    }
+
+    const normalized = displayText.trim();
+    if (!normalized) {
+      lastAnnouncedSubtitleRef.current = '';
+      return;
+    }
+
+    if (isFinal) {
+      const delta = extractUnannouncedSubtitleDelta(lastAnnouncedSubtitleRef.current, normalized);
+      if (delta) {
+        lastAnnouncedSubtitleRef.current = normalized;
+        announce(delta, {
+          politeness: 'polite',
+          dedupeKey: 'live-subtitle:final',
+          throttleMs: SUBTITLE_FINAL_THROTTLE_MS,
+        });
+      }
+      return;
+    }
+
+    if (!SUBTITLE_SENTENCE_BOUNDARY_RE.test(normalized)) {
+      return;
+    }
+
+    const delta = extractUnannouncedSubtitleDelta(lastAnnouncedSubtitleRef.current, normalized);
+    if (!delta) {
+      return;
+    }
+
+    subtitleDebounceRef.current = setTimeout(() => {
+      subtitleDebounceRef.current = null;
+      const pendingDelta = extractUnannouncedSubtitleDelta(
+        lastAnnouncedSubtitleRef.current,
+        normalized,
+      );
+      if (!pendingDelta) return;
+      lastAnnouncedSubtitleRef.current = normalized;
+      announce(pendingDelta, {
+        politeness: 'polite',
+        dedupeKey: 'live-subtitle:sentence',
+        throttleMs: SUBTITLE_SENTENCE_THROTTLE_MS,
+      });
+    }, SUBTITLE_SENTENCE_DEBOUNCE_MS);
+  }, [announce, displayText, isFinal]);
 
   useEffect(() => {
     targetTokensRef.current = tokens;
@@ -261,7 +334,6 @@ export function LiveSubtitleOverlay({
         data-custom-color={style.color !== 'auto' ? 'true' : undefined}
         role="region"
         aria-label={t('managed.subtitles.regionAria')}
-        aria-live="polite"
         style={{
           ...(topOffsetPx !== undefined ? { top: `${topOffsetPx}px` } : {}),
           ...(bottomOffsetPx !== undefined ? { bottom: `${bottomOffsetPx}px` } : {}),
