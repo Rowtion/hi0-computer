@@ -2786,3 +2786,67 @@ test('Act 1 abyss stage scopes dark surface tokens and orb Fresnel lighting with
   assert.ok(tokensCss.includes('[data-hi0-theme="dark"] .arc-ui'), 'generated-tokens.css must scope dark .arc-ui tokens');
   assert.ok(arcFoundationCss.includes('[data-hi0-theme="dark"] .arc-ui'), 'arc/foundation.css must scope dark .arc-ui rules');
 });
+
+test('Live Voice overlay pill reserves bottom clearance for Quick Look and Activity overlays', () => {
+  const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
+  const dockSrc = readFileSync(resolve(consoleRoot, 'src/managed-agent/SpiritOrbDock.tsx'), 'utf8');
+  const tokensCss = readFileSync(resolve(consoleRoot, 'src/styles/tokens.css'), 'utf8');
+  const quickLookCss = readFileSync(resolve(consoleRoot, 'src/components/space-quick-look.css'), 'utf8');
+  const activityCss = readFileSync(resolve(consoleRoot, 'src/native-apps/hi0-activity.css'), 'utf8');
+
+  // 1. App wires onLiveVoiceActiveChange to SpiritOrbDock and syncs data-hi0-voice-pill only when orb is hidden
+  assert.match(
+    appSrc,
+    /<SpiritOrbDock[\s\S]*?visible=\{spiritOrbDockVisible\}[\s\S]*?onLiveVoiceActiveChange=\{setLiveVoiceActive\}/,
+    'App.tsx must pass onLiveVoiceActiveChange={setLiveVoiceActive} to SpiritOrbDock',
+  );
+  assert.match(
+    appSrc,
+    /const voicePillActive = liveVoiceActive && !spiritOrbDockVisible;/,
+    'App.tsx must activate voice pill clearance only when Live Voice is active and SpiritOrbDock is hidden',
+  );
+  assert.ok(
+    appSrc.includes("document.documentElement.dataset.hi0VoicePill = 'active'"),
+    'App.tsx must set data-hi0-voice-pill="active" on documentElement when voicePillActive is true',
+  );
+  assert.ok(
+    appSrc.includes('delete document.documentElement.dataset.hi0VoicePill'),
+    'App.tsx must clear data-hi0-voice-pill when inactive or on unmount',
+  );
+
+  // 2. SpiritOrbDock clears liveVoiceActive on unmount (e.g., SurfaceErrorBoundary reset)
+  assert.match(
+    dockSrc,
+    /useEffect\(\s*\(\) => \(\) => \{\s*onLiveVoiceActiveChangeRef\.current\?\.\(false\);\s*\},\s*\[\],\s*\);/,
+    'SpiritOrbDock must notify onLiveVoiceActiveChange(false) on unmount',
+  );
+
+  // 3. tokens.css defines --hi0-voice-pill-clearance default 0px and active 48px
+  assert.match(
+    tokensCss,
+    /:root\s*\{[\s\S]*?--hi0-voice-pill-clearance:\s*0px;/,
+    'tokens.css must default --hi0-voice-pill-clearance to 0px on :root',
+  );
+  assert.match(
+    tokensCss,
+    /:root\[data-hi0-voice-pill='active'\]\s*\{\s*--hi0-voice-pill-clearance:\s*48px;\s*\}/,
+    "tokens.css must set --hi0-voice-pill-clearance: 48px on :root[data-hi0-voice-pill='active']",
+  );
+
+  // 4. Quick Look and Activity CSS reserve bottom clearance via --hi0-voice-pill-clearance
+  assert.match(
+    quickLookCss,
+    /\.hi0-ql-backdrop\s*\{[\s\S]*?padding:\s*28px 68px calc\(82px \+ var\(--hi0-voice-pill-clearance, 0px\)\);/,
+    '.hi0-ql-backdrop must add --hi0-voice-pill-clearance to bottom padding',
+  );
+  assert.match(
+    quickLookCss,
+    /\.hi0-ql-toolbar\s*\{[\s\S]*?bottom:\s*calc\(22px \+ var\(--hi0-voice-pill-clearance, 0px\)\);/,
+    '.hi0-ql-toolbar must add --hi0-voice-pill-clearance to bottom offset',
+  );
+  assert.match(
+    activityCss,
+    /\.hi0-act-fullscreen__body\s*\{[\s\S]*?padding:\s*0 12px calc\(12px \+ var\(--hi0-voice-pill-clearance, 0px\)\) 4px;/,
+    '.hi0-act-fullscreen__body must add --hi0-voice-pill-clearance to bottom padding',
+  );
+});
