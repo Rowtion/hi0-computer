@@ -917,8 +917,10 @@ export function createManagedLiveWebSocketController(
     let bootstrapLiveReady = false;
     let bootstrapClientAudioReady = false;
     let bootstrapAwakeningSent = false;
+    let bootstrapAwakeningRetried = false;
     let bootstrapQuietPauseSent = false;
     let bootstrapFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+    let bootstrapSpeechWatchdog: ReturnType<typeof setTimeout> | null = null;
     let muteAudioOutput = false;
     let muteNextReplyAudio = false;
     const canPersistLiveTranscript = (): boolean => !bootstrapMode || bootstrapMissionStarted;
@@ -1053,6 +1055,8 @@ export function createManagedLiveWebSocketController(
       syncActiveCanvasCards(nextCards);
     };
     let lastAppVoiceNoticeAt = 0;
+    let lastDeterministicMissionAt = 0;
+    let lastDeterministicMissionOutputId = '';
     let latestUserSpeechTranscript = '';
     let lastPersistedUserTranscript = '';
     let lastPersistedAssistantTranscript = '';
@@ -1200,6 +1204,8 @@ export function createManagedLiveWebSocketController(
       rollingOutputByQuery.clear();
       discoveredSourcesByUrl.clear();
       discoveredPageSummariesByUrl.clear();
+      lastDeterministicMissionAt = 0;
+      lastDeterministicMissionOutputId = '';
       latestUserSpeechTranscript = '';
       lastPersistedUserTranscript = '';
       lastPersistedAssistantTranscript = '';
@@ -1404,8 +1410,23 @@ export function createManagedLiveWebSocketController(
 
     let pushImmediateStageFrameHook: (() => Promise<boolean>) | null = null;
     let resetStageVisionRunner: (() => void) | null = null;
+    let synthesizeIntelligentUiImpl:
+      | ((input: {
+          goal: string;
+          kind?: 'auto' | 'app' | 'dashboard';
+          targetOutputId?: string;
+          title?: string;
+          contextNotes?: string;
+          saveToOutputs?: boolean;
+          deterministicBootstrap?: boolean;
+        }) => Promise<Record<string, unknown>>)
+      | null = null;
     let dispatchOrSteerImpl:
-      | ((input: { instruction: string; mode?: 'auto' | 'prompt' | 'steer' }) => Promise<{
+      | ((input: {
+          instruction: string;
+          mode?: 'auto' | 'prompt' | 'steer';
+          deterministicBootstrap?: boolean;
+        }) => Promise<{
           accepted: true;
           sessionId: string;
           action: 'dispatched' | 'steered';
@@ -1710,15 +1731,33 @@ export function createManagedLiveWebSocketController(
             ...sysRes,
           };
         },
-        synthesizeIntelligentUi: async ({
+        synthesizeIntelligentUi: (synthesizeIntelligentUiImpl = async ({
           goal,
           kind,
           targetOutputId,
           title,
           contextNotes,
           saveToOutputs,
+          deterministicBootstrap,
         }) => {
           bootstrapMissionStarted = true;
+          if (
+            !deterministicBootstrap &&
+            lastDeterministicMissionAt > 0 &&
+            Date.now() - lastDeterministicMissionAt < 12_000
+          ) {
+            return {
+              ok: true,
+              accepted: true,
+              ready: false,
+              uiChanged: false,
+              mode: 'dashboard',
+              outputId: lastDeterministicMissionOutputId || 'iui_bootstrap',
+              inPlaceUpdate: false,
+              status: 'generating_in_background',
+              note: 'Already generating on screen from user click; wait for the completion system event.',
+            };
+          }
           if (!deps.host.getSession(activeSessionId)) {
             const freshTitle =
               (title ? redactSecretText(title).trim() : redactSecretText(goal).trim()).slice(0, 48) ||
@@ -2229,7 +2268,7 @@ export function createManagedLiveWebSocketController(
             note: 'Still generating on screen (loading indicator only). Briefly say you are updating/building it now and do NOT claim it is ready yet; wait for the completion system event.',
             ...(cleanTitle ? { title: cleanTitle } : {}),
           };
-        },
+        }),
         renderLiveOutput: async ({ output }) => {
           clearOutputStreamTimer();
           const originSessionId = activeSessionId;
@@ -2446,8 +2485,20 @@ export function createManagedLiveWebSocketController(
       },
     });
 
-    dispatchOrSteerImpl = async ({ instruction, mode }) => {
+    dispatchOrSteerImpl = async ({ instruction, mode, deterministicBootstrap }) => {
       bootstrapMissionStarted = true;
+      if (
+        !deterministicBootstrap &&
+        lastDeterministicMissionAt > 0 &&
+        Date.now() - lastDeterministicMissionAt < 12_000
+      ) {
+        return {
+          accepted: true as const,
+          sessionId: activeSessionId,
+          action: 'dispatched' as const,
+          status: 'running',
+        };
+      }
       const cleanInstruction = instruction.trim();
       let currentSession = deps.host.getSession(activeSessionId);
       if (!currentSession) {
@@ -2546,22 +2597,50 @@ export function createManagedLiveWebSocketController(
       };
     };
 
+    const buildBootstrapWakePrompt = (): string =>
+      bootstrapLocale === 'zh-Hans' ? '你好' : 'Hi there';
+
+    const dispatchBootstrapWakePrompt = (): boolean => {
+      const prompt = buildBootstrapWakePrompt();
+      if (transport.transportKind === 'webrtc') {
+        return transport.queueWebRtcAnnouncePrompt(prompt);
+      }
+      return transport.notifySystemEvent(prompt);
+    };
+
     const fireBootstrapAwakeningOnce = (): void => {
       if (!bootstrapMode || bootstrapAwakeningSent || cleanedUp) return;
-      bootstrapAwakeningSent = true;
       if (bootstrapFallbackTimer) {
         clearTimeout(bootstrapFallbackTimer);
         bootstrapFallbackTimer = null;
       }
-      const prompt =
-        bootstrapLocale === 'zh-Hans'
-          ? '[BOOTSTRAP_WAKE] 你刚刚首次苏醒。请用 1–2 句自然温暖的中文向用户问好，顺口说一句「我正在准备我自己的独立电脑」，然后停顿倾听。绝不要提前给自己报名字。'
-          : '[BOOTSTRAP_WAKE] You have just awakened for the first time. Greet the user warmly in 1–2 short, natural sentences, casually mention you are getting your own isolated computer ready in the background, and then pause to listen. Never announce a name for yourself yet.';
-      if (transport.transportKind === 'webrtc') {
-        transport.queueWebRtcAnnouncePrompt(prompt);
-      } else {
-        transport.notifySystemEvent(prompt);
+      const accepted = dispatchBootstrapWakePrompt();
+      if (!accepted) {
+        // Transport not quite ready yet (e.g. DataChannel still opening): retry shortly
+        bootstrapFallbackTimer = setTimeout(() => fireBootstrapAwakeningOnce(), 250);
+        bootstrapFallbackTimer.unref?.();
+        return;
       }
+      bootstrapAwakeningSent = true;
+      if (bootstrapSpeechWatchdog) {
+        clearTimeout(bootstrapSpeechWatchdog);
+      }
+      bootstrapSpeechWatchdog = setTimeout(() => {
+        bootstrapSpeechWatchdog = null;
+        if (
+          cleanedUp ||
+          !bootstrapMode ||
+          bootstrapAwakeningRetried ||
+          firstAudioOutLogged ||
+          rollingOutputByQuery.size > 0 ||
+          latestUserSpeechTranscript.length > 0
+        ) {
+          return;
+        }
+        bootstrapAwakeningRetried = true;
+        dispatchBootstrapWakePrompt();
+      }, 2_600);
+      bootstrapSpeechWatchdog.unref?.();
     };
 
     const flushPendingAssistantTranscripts = (): void => {
@@ -2674,6 +2753,10 @@ export function createManagedLiveWebSocketController(
       if (bootstrapFallbackTimer) {
         clearTimeout(bootstrapFallbackTimer);
         bootstrapFallbackTimer = null;
+      }
+      if (bootstrapSpeechWatchdog) {
+        clearTimeout(bootstrapSpeechWatchdog);
+        bootstrapSpeechWatchdog = null;
       }
       resetStageVisionRunner?.();
       clearOutputStreamTimer();
@@ -3306,7 +3389,10 @@ export function createManagedLiveWebSocketController(
     const stageVisionRunner = createStageVisionLeaseRunner({
       leaseTimeoutMs: stageVisionLeaseTimeoutMs,
       canRun: () =>
-        !cleanedUp && transport.connected && !isExplicitPrivacyTakeoverActive(deps.arbiter),
+        !cleanedUp &&
+        transport.connected &&
+        !(bootstrapMode && !bootstrapMissionStarted) &&
+        !isExplicitPrivacyTakeoverActive(deps.arbiter),
       execute: async (force) => {
         const frame = await captureCompactStageJpeg(activeSessionId);
         if (
@@ -3353,11 +3439,13 @@ export function createManagedLiveWebSocketController(
             }),
         );
       } catch (err) {
+        const safeErr = redactSecretText(err instanceof Error ? err.message : String(err));
+        console.error(`[hi0-live] attach_failed session=${activeSessionId} err=${safeErr}`);
         if (!cleanedUp) {
           sendClientJson({
             type: 'live.error',
             code: 'attach_failed',
-            error: redactSecretText(err instanceof Error ? err.message : String(err)),
+            error: safeErr,
           });
           await teardownClient();
         }
@@ -3647,6 +3735,14 @@ export function createManagedLiveWebSocketController(
             ? redactSecretText(parsed.reason.trim()).slice(0, 140)
             : 'webrtc_unavailable';
         console.log(`[hi0-live] webrtc_fallback session=${activeSessionId} reason=${reason}`);
+        if (bootstrapMode && !firstAudioOutLogged && rollingOutputByQuery.size === 0) {
+          bootstrapAwakeningSent = false;
+          bootstrapLiveReady = false;
+          if (bootstrapSpeechWatchdog) {
+            clearTimeout(bootstrapSpeechWatchdog);
+            bootstrapSpeechWatchdog = null;
+          }
+        }
         transport.resetWebRtcBridgeOnly();
         void attachWebSocketUpstream();
       } else if (msgType === 'audio.input' && typeof parsed.data === 'string' && parsed.data) {
@@ -3716,18 +3812,40 @@ export function createManagedLiveWebSocketController(
         const cleanInstruction = sanitizeLiveTranscriptText(redactSecretText(parsed.instruction), {
           trim: true,
         });
-        if (!cleanInstruction || !dispatchOrSteerImpl) return;
+        if (!cleanInstruction || (!synthesizeIntelligentUiImpl && !dispatchOrSteerImpl)) return;
         const missionLabel =
           typeof parsed.label === 'string'
             ? redactSecretText(parsed.label).replace(/\s+/g, ' ').trim().slice(0, 120)
             : '';
-        void dispatchOrSteerImpl({ instruction: cleanInstruction, mode: 'prompt' })
+        lastDeterministicMissionAt = Date.now();
+        const launchPromise = synthesizeIntelligentUiImpl
+          ? synthesizeIntelligentUiImpl({
+              goal: cleanInstruction,
+              kind: 'dashboard',
+              ...(missionLabel ? { title: missionLabel } : {}),
+              saveToOutputs: true,
+              deterministicBootstrap: true,
+            }).then((res) => {
+              if (typeof res.outputId === 'string' && res.outputId) {
+                lastDeterministicMissionOutputId = res.outputId;
+              }
+            })
+          : dispatchOrSteerImpl!({
+              instruction: cleanInstruction,
+              mode: 'prompt',
+              deterministicBootstrap: true,
+            });
+        void launchPromise
           .then(() => {
             if (cleanedUp) return;
             transport.notifySystemEvent(
               bootstrapLocale === 'zh-Hans'
-                ? `[BOOTSTRAP_MISSION_RUNNING] 用户刚启动了首张桌面任务${missionLabel ? `（${missionLabel}）` : ''}，任务已真正在后台开跑。请用一句自然轻松的话告诉用户已经在后台开跑了，不用干等，随时可以继续聊或插嘴调整。`
-                : `[BOOTSTRAP_MISSION_RUNNING] The user just started their first desktop task${missionLabel ? ` ("${missionLabel}")` : ''} and it is now genuinely running in the background. Let them know in one relaxed sentence—no need to wait, they can keep chatting or chime in anytime.`,
+                ? missionLabel
+                  ? `系统提示：桌面卡片「${missionLabel}」已经在画布上开始生成了。请切勿重复调用 synthesize_intelligent_ui 或 dispatch_or_steer_worker，只需用一句轻松简短的话告诉用户已经在生成、不用干等即可。`
+                  : '系统提示：首张桌面卡片已经在画布上开始生成了。请切勿重复调用 synthesize_intelligent_ui 或 dispatch_or_steer_worker，只需用一句轻松简短的话告诉用户已经在生成、不用干等即可。'
+                : missionLabel
+                  ? `System update: "${missionLabel}" is already generating on screen. Do NOT call synthesize_intelligent_ui or dispatch_or_steer_worker—just let the user know in one short relaxed sentence that it's on the way and they don't need to wait.`
+                  : "System update: the visual card is already generating on screen. Do NOT call synthesize_intelligent_ui or dispatch_or_steer_worker—just let the user know in one short relaxed sentence that it's on the way and they don't need to wait.",
             );
           })
           .catch(() => undefined);
@@ -3737,6 +3855,10 @@ export function createManagedLiveWebSocketController(
         if (bootstrapFallbackTimer) {
           clearTimeout(bootstrapFallbackTimer);
           bootstrapFallbackTimer = null;
+        }
+        if (bootstrapSpeechWatchdog) {
+          clearTimeout(bootstrapSpeechWatchdog);
+          bootstrapSpeechWatchdog = null;
         }
       } else if (msgType === 'bootstrap.stage_cue' && bootstrapMode) {
         const cue = typeof parsed.cue === 'string' ? parsed.cue.trim() : '';
@@ -3748,8 +3870,8 @@ export function createManagedLiveWebSocketController(
           bootstrapQuietPauseSent = true;
           transport.notifySystemEvent(
             bootstrapLocale === 'zh-Hans'
-              ? '[BOOTSTRAP_QUIET_PAUSE] 独立电脑桌面已经悄悄准备就绪且用户安静了数秒。请用一句轻松自然的话顺带提一下：我的独立电脑已经准备好了，可以试试下方的几个任务建议，或者直接说想做的事。'
-              : '[BOOTSTRAP_QUIET_PAUSE] Your isolated computer desktop is ready and the user has been quiet for several seconds. Casually mention in one relaxed sentence that your computer is ready and they can try one of the quick suggestions below or say whatever is on their mind.',
+              ? '独立电脑桌面现在已经展开好了，用一句轻松的话顺口提一下可以试试下面的任务或者直接聊就行。'
+              : 'Your isolated computer desktop is visible on screen now—casually mention in one relaxed sentence that I can try one of the suggestions below or say whatever is on my mind.',
           );
         } else if (cue === 'mission_running') {
           bootstrapMissionStarted = true;
@@ -3964,6 +4086,9 @@ export function createManagedLiveWebSocketController(
           remoteAddr,
         )
       ) {
+        console.error(
+          `[hi0-live] WS upgrade rejected 403 origin=${String(req.headers.origin)} remote=${String(remoteAddr)}`,
+        );
         socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
         socket.destroy();
         return true;
@@ -3971,16 +4096,25 @@ export function createManagedLiveWebSocketController(
 
       const auth = deps.authenticateRequest(req, url);
       if (!auth) {
+        console.error(
+          `[hi0-live] WS upgrade rejected 401 origin=${String(req.headers.origin)}`,
+        );
         socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
         socket.destroy();
         return true;
       }
       if (auth.kind !== 'session' || !auth.canControl) {
+        console.error(
+          `[hi0-live] WS upgrade rejected 403 authKind=${auth.kind} canControl=${String(auth.canControl)}`,
+        );
         socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
         socket.destroy();
         return true;
       }
 
+      console.log(
+        `[hi0-hub] WS upgrade ${url.pathname} bootstrap=${url.searchParams.get('bootstrap') ?? '0'} transport=${url.searchParams.get('transport') ?? 'websocket'}`,
+      );
       wss.handleUpgrade(req, socket, head, (ws) => {
         void handleClientConnection(ws, url);
       });
