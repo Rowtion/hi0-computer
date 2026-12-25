@@ -948,6 +948,16 @@ export class ShadowCompositor {
     this.windowPreviewCache.clear();
     this.desktopFrameDigestCache = null;
     this.encodedShotCache.clear();
+    if (this.windowChangeWaiters.size > 0) {
+      const list = Array.from(this.windowChangeWaiters);
+      this.windowChangeWaiters.clear();
+      for (const wake of list) wake();
+    }
+    if (this.commitWaiters.size > 0) {
+      const list = Array.from(this.commitWaiters);
+      this.commitWaiters.clear();
+      for (const wake of list) wake();
+    }
     if (this.headless) {
       try {
         this.headless.dispose();
@@ -1292,37 +1302,76 @@ export class ShadowCompositor {
     return this.headless.focused() ?? list.find((w) => !w.minimized && !w.hidden) ?? list[0];
   }
 
+  private waitForCommitOrTimeout(ms: number): Promise<void> {
+    return new Promise<void>((resolve) => {
+      if (ms <= 0) {
+        resolve();
+        return;
+      }
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        this.commitWaiters.delete(finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, ms);
+      this.commitWaiters.add(finish);
+    });
+  }
+
   async waitForWindow(appOrTitle: string, timeoutMs = 4000): Promise<HeadlessWindow | undefined> {
     const hl = await this.ensureConnected();
-    const deadline = Date.now() + timeoutMs;
+    const deadline = Date.now() + Math.max(0, timeoutMs);
     const needles = expandWindowAppNeedles(appOrTitle);
-    while (Date.now() < deadline) {
-      const found = hl.windows().find((w) => {
+    const findMatch = () =>
+      hl.windows().find((w) => {
         const id = w.appId.toLowerCase();
         const title = w.title.toLowerCase();
         return needles.some((n) => id.includes(n) || title.includes(n));
       });
+
+    const immediate = findMatch();
+    if (immediate) return immediate;
+
+    while (true) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      const changed = await this.waitForWindowChange(remaining);
+      const found = findMatch();
       if (found) return found;
-      await new Promise((r) => setTimeout(r, 120));
+      if (!changed) break;
     }
     return undefined;
   }
 
   async waitForSettle(quietMs = 200, timeoutMs = 5000): Promise<boolean> {
     await this.ensureConnected();
-    const deadline = Date.now() + timeoutMs;
+    const startedAt = Date.now();
+    const deadline = startedAt + Math.max(0, timeoutMs);
     const startedSeq = this.commitSeq;
-    while (Date.now() < deadline) {
-      const elapsedSinceCommit = Date.now() - this.lastCommitAt;
-      if (this.commitSeq > startedSeq && elapsedSinceCommit >= quietMs) {
+    const minQuiet = Math.max(0, quietMs);
+    while (true) {
+      const now = Date.now();
+      const elapsedSinceCommit = now - this.lastCommitAt;
+      if (this.commitSeq > startedSeq && elapsedSinceCommit >= minQuiet) {
         return true;
       }
-      if (elapsedSinceCommit >= quietMs && Date.now() - (deadline - timeoutMs) >= quietMs) {
+      const elapsedSinceStart = now - startedAt;
+      if (elapsedSinceCommit >= minQuiet && elapsedSinceStart >= minQuiet) {
         return true;
       }
-      await new Promise((r) => setTimeout(r, 60));
+      const remaining = deadline - now;
+      if (remaining <= 0) {
+        return false;
+      }
+      const waitUntilQuiet =
+        this.commitSeq > startedSeq
+          ? minQuiet - elapsedSinceCommit
+          : Math.max(minQuiet - elapsedSinceCommit, minQuiet - elapsedSinceStart);
+      await this.waitForCommitOrTimeout(Math.min(remaining, Math.max(1, waitUntilQuiet)));
     }
-    return false;
   }
 
   /**
@@ -1336,32 +1385,15 @@ export class ShadowCompositor {
     }
     const startSeq = this.commitSeq;
     const deadline = Date.now() + Math.max(0, maxMs);
-    const waitCommit = (ms: number) =>
-      new Promise<void>((resolve) => {
-        if (ms <= 0) {
-          resolve();
-          return;
-        }
-        let done = false;
-        const finish = () => {
-          if (done) return;
-          done = true;
-          clearTimeout(timer);
-          this.commitWaiters.delete(finish);
-          resolve();
-        };
-        const timer = setTimeout(finish, ms);
-        this.commitWaiters.add(finish);
-      });
 
     while (Date.now() < deadline) {
       const rem = deadline - Date.now();
       if (this.commitSeq > startSeq) {
         const sinceLast = Date.now() - this.lastCommitAt;
         if (sinceLast >= quietMs) return true;
-        await waitCommit(Math.min(rem, quietMs - sinceLast));
+        await this.waitForCommitOrTimeout(Math.min(rem, quietMs - sinceLast));
       } else {
-        await waitCommit(rem);
+        await this.waitForCommitOrTimeout(rem);
       }
     }
     return this.commitSeq > startSeq;

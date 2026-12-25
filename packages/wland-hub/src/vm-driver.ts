@@ -348,6 +348,7 @@ export interface LaunchAppResult {
   app?: string;
   pid?: number | null;
   alreadyRunning?: boolean;
+  forwardedArgs?: string[];
   openedUrl?: string;
   targetId?: string;
   tabId?: string;
@@ -1988,7 +1989,9 @@ export abstract class BaseHttpGuestVmDriver {
       body: JSON.stringify({ app, ...(args && args.length > 0 ? { args } : {}) }),
       signal: AbortSignal.timeout(10_000),
     });
-    return (await res.json()) as LaunchAppResult;
+    const out = (await res.json()) as LaunchAppResult;
+    this.invalidateStatusCache();
+    return out;
   }
 
   async getLaunchIssues(app?: string): Promise<LaunchCompatibilityIssue[]> {

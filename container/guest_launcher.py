@@ -1231,7 +1231,6 @@ def _launch_direct_target(target: str, clean_args: list[str]) -> dict | None:
             log_path,
             log_offset,
             title=os.path.basename(real_path),
-            quick_probe_sec=0.85,
         )
         if early_err is not None:
             early_err["directTarget"] = real_path
@@ -1514,28 +1513,29 @@ def _probe_or_watch_launch(
     log_offset: int,
     *,
     title: str | None = None,
-    quick_probe_sec: float = 0.85,
+    quick_probe_sec: float = 0.0,
 ) -> dict | None:
-    """Detect fast X11/Wayland startup crashes synchronously and watch slower crashes asynchronously."""
-    deadline = time.monotonic() + max(0.0, quick_probe_sec)
-    while time.monotonic() < deadline:
-        rc = proc.poll()
-        if rc is not None:
-            if rc != 0:
-                new_log = _read_log_tail_since(log_path, log_offset)
-                diag = diagnose_wayland_incompatibility(
-                    app_id, new_log, exit_code=rc, title=title
-                )
-                if diag:
-                    _record_launch_issue(diag)
-                    with PROC_LOCK:
-                        if PROCESSES.get(app_id) is proc:
-                            PROCESSES.pop(app_id, None)
-                    return {"ok": False, **diag}
-            return None
-        time.sleep(0.05)
+    """Optionally probe fast X11/Wayland startup crashes synchronously and always watch asynchronously."""
+    if quick_probe_sec > 0:
+        deadline = time.monotonic() + quick_probe_sec
+        while time.monotonic() < deadline:
+            rc = proc.poll()
+            if rc is not None:
+                if rc != 0:
+                    new_log = _read_log_tail_since(log_path, log_offset)
+                    diag = diagnose_wayland_incompatibility(
+                        app_id, new_log, exit_code=rc, title=title
+                    )
+                    if diag:
+                        _record_launch_issue(diag)
+                        with PROC_LOCK:
+                            if PROCESSES.get(app_id) is proc:
+                                PROCESSES.pop(app_id, None)
+                        return {"ok": False, **diag}
+                return None
+            time.sleep(0.05)
 
-    # Still running after quick probe: watch asynchronously up to 6s for slower X11 startup failures.
+    # Watch asynchronously up to 6s for X11/Wayland startup failures.
     t = threading.Thread(
         target=_watch_startup_crash,
         args=(app_id, proc, log_path, log_offset, title, 6.0),
@@ -1626,16 +1626,12 @@ def launch_app(app: str, args: list[str] | None = None) -> dict:
         if old is not None and old is not proc:
             RETIRED_PROCS.append(old)
         PROCESSES[app] = proc
-    is_verified_builtin = (
-        bool(entry.get("preinstalled")) or entry.get("kind") == "builtin"
-    )
     early_err = _probe_or_watch_launch(
         app,
         proc,
         log_path,
         log_offset,
         title=str(entry.get("title") or app),
-        quick_probe_sec=0.15 if is_verified_builtin else 0.85,
     )
     if early_err is not None:
         return early_err
