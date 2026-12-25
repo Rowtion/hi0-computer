@@ -652,6 +652,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
   readonly runtime = 'wsl2' as const;
   override readonly imageFormat = 'wsl-rootfs' as const;
   readonly supportsGzipArchive = true as const;
+  readonly swapsInstanceOnImport = true as const;
   readonly wslBin: string;
 
   private readonly baseDistroName: string;
