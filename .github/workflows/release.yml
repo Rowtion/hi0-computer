@@ -372,16 +372,22 @@ jobs:
           RELEASE_VERSION: ${{ needs.validate.outputs.version }}
           RELEASE_TAG: ${{ needs.validate.outputs.tag }}
           RELEASE_REPO: ${{ github.repository }}
+          SHOULD_PUBLISH: ${{ needs.validate.outputs.should_publish }}
           HI0_UPDATE_PRIVATE_KEY: ${{ secrets.HI0_UPDATE_PRIVATE_KEY }}
           HI0_UPDATE_PUBLIC_KEY: ${{ secrets.HI0_UPDATE_PUBLIC_KEY }}
         run: |
           set -euo pipefail
-          node --import tsx scripts/generate-release-manifest.mjs \
-            --assets-dir release-assets \
-            --out-dir release-assets \
-            --version "$RELEASE_VERSION" \
-            --tag "$RELEASE_TAG" \
+          MANIFEST_ARGS=(
+            --assets-dir release-assets
+            --out-dir release-assets
+            --version "$RELEASE_VERSION"
+            --tag "$RELEASE_TAG"
             --repo "$RELEASE_REPO"
+          )
+          if [[ "$SHOULD_PUBLISH" == "true" ]]; then
+            MANIFEST_ARGS+=(--require-signature)
+          fi
+          node --import tsx scripts/generate-release-manifest.mjs "${MANIFEST_ARGS[@]}"
           (cd release-assets && sha256sum -c SHA256SUMS.txt)
           cat release-assets/SHA256SUMS.txt
           cat release-assets/latest.json
@@ -427,6 +433,23 @@ jobs:
             release-assets/Hi0-*.dmg
             release-assets/Hi0-*.exe
             release-assets/Hi0-*.zip
+
+      - name: Verify latest.json signature before publishing
+        if: needs.validate.outputs.should_publish == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          node -e '
+            const fs = require("node:fs");
+            const manifest = JSON.parse(fs.readFileSync("release-assets/latest.json", "utf8"));
+            const signature = typeof manifest.signature === "string" ? manifest.signature.trim() : "";
+            const signatureAlg = typeof manifest.signatureAlg === "string" ? manifest.signatureAlg.trim() : "";
+            if (!signature || !signatureAlg) {
+              console.error("Error: release-assets/latest.json is missing required non-empty signature or signatureAlg fields.");
+              process.exit(1);
+            }
+            console.log("Verified latest.json signature metadata (signatureAlg=" + signatureAlg + ", signatureLength=" + signature.length + ")");
+          '
 
       - name: Create or update GitHub Release and upload assets
         shell: bash
