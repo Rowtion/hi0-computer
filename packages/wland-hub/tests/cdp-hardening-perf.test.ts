@@ -17,6 +17,7 @@ import {
 } from '../src/mcp-runtime.js';
 import {
   buildObserveHelperKey,
+  buildSensitiveRectsProbeExpression,
   OBSERVE_EXPRESSION,
   OBSERVE_HELPER_KEY,
   SCROLL_REF_INTO_VIEW_EXPRESSION,
@@ -1739,4 +1740,254 @@ test('ui_observe caches versioned helper lazily per isolated world, recovers on 
   assert.equal(r5.ok, true);
   assert.equal(evalLog[evalLog.length - 1].contextId, undefined);
   assert.equal(mainWorldSandbox[OBSERVE_HELPER_KEY], undefined);
+});
+
+test('buildSensitiveRectsProbeExpression filters non-sensitive inputs before layout reads and avoids querySelectorAll("*")', () => {
+  type MockElement = {
+    tagName: string;
+    id: string;
+    attrs: Record<string, string>;
+    ownerDocument: MockRoot;
+    shadowRoot?: MockRoot;
+    contentDocument?: MockRoot;
+    hasAttribute: (name: string) => boolean;
+    getAttribute: (name: string) => string | null;
+    getBoundingClientRect: () => { left: number; top: number; width: number; height: number };
+  };
+  type MockRoot = {
+    ownerDocument: MockRoot | null;
+    defaultView?: {
+      getComputedStyle: (el: MockElement) => Record<string, string>;
+    };
+    querySelectorAll: (selector: string) => MockElement[];
+    createTreeWalker?: (root: MockRoot, whatToShow: number) => { nextNode: () => MockElement | null };
+  };
+
+  const styleReads: string[] = [];
+  const rectReads: string[] = [];
+  const selectorsQueried: string[] = [];
+
+  const makeMockEl = (opts: {
+    label: string;
+    tagName: string;
+    id?: string;
+    attrs?: Record<string, string>;
+    rect?: { left: number; top: number; width: number; height: number };
+    ownerDocument: MockRoot;
+    shadowRoot?: MockRoot;
+    contentDocument?: MockRoot;
+  }): MockElement => {
+    const attrs = opts.attrs ?? {};
+    const rect = opts.rect ?? { left: 10, top: 20, width: 120, height: 30 };
+    return {
+      tagName: opts.tagName,
+      id: opts.id ?? '',
+      attrs,
+      ownerDocument: opts.ownerDocument,
+      shadowRoot: opts.shadowRoot,
+      contentDocument: opts.contentDocument,
+      hasAttribute: (name: string) => Object.prototype.hasOwnProperty.call(attrs, name),
+      getAttribute: (name: string) => (Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name] : null),
+      getBoundingClientRect: () => {
+        rectReads.push(opts.label);
+        return rect;
+      },
+    };
+  };
+
+  const makeWalker = (nodes: MockElement[]) => {
+    let idx = 0;
+    return {
+      nextNode: () => (idx < nodes.length ? nodes[idx++] : null),
+    };
+  };
+
+  const topDoc: MockRoot = {
+    ownerDocument: null,
+    querySelectorAll: () => [],
+  };
+
+  const topWin = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    devicePixelRatio: 2,
+    scrollX: 15,
+    scrollY: 40,
+    getComputedStyle: (el: MockElement) => {
+      styleReads.push(el.id || el.attrs.name || el.tagName);
+      return { display: 'block', visibility: 'visible', borderLeftWidth: '2px', paddingLeft: '3px', borderTopWidth: '4px', paddingTop: '5px' };
+    },
+  };
+  topDoc.defaultView = topWin;
+
+  const ordinaryInputs: MockElement[] = [];
+  for (let i = 0; i < 250; i++) {
+    ordinaryInputs.push(
+      makeMockEl({
+        label: `checkbox-${i}`,
+        tagName: 'INPUT',
+        id: `cb-${i}`,
+        attrs: { type: 'checkbox' },
+        ownerDocument: topDoc,
+      }),
+    );
+  }
+  for (let i = 0; i < 20; i++) {
+    ordinaryInputs.push(
+      makeMockEl({
+        label: `text-${i}`,
+        tagName: 'INPUT',
+        id: `txt-${i}`,
+        attrs: { type: 'text', name: `field_${i}`, placeholder: `Enter value ${i}` },
+        ownerDocument: topDoc,
+      }),
+    );
+  }
+  // Non-editable input with data-hi0-secret must still be excluded before layout reads
+  const secretCheckbox = makeMockEl({
+    label: 'secret-checkbox',
+    tagName: 'INPUT',
+    id: 'secret-cb',
+    attrs: { type: 'checkbox', 'data-hi0-secret': '' },
+    ownerDocument: topDoc,
+  });
+  // Single sensitive password field in top document
+  const passwordInput = makeMockEl({
+    label: 'password-input',
+    tagName: 'INPUT',
+    id: 'user-pw',
+    attrs: { type: 'password' },
+    rect: { left: 100, top: 200, width: 180, height: 24 },
+    ownerDocument: topDoc,
+  });
+
+  const allTopMatched = [...ordinaryInputs, secretCheckbox, passwordInput];
+  topDoc.querySelectorAll = (sel: string) => {
+    selectorsQueried.push(sel);
+    assert.notEqual(sel, '*', 'Probe must not call querySelectorAll("*")');
+    return allTopMatched;
+  };
+  topDoc.createTreeWalker = (_root, whatToShow) => {
+    assert.equal(whatToShow, 1);
+    return makeWalker(allTopMatched);
+  };
+
+  const sandbox: Record<string, unknown> = {
+    window: topWin,
+    document: topDoc,
+    NodeFilter: { SHOW_ELEMENT: 1 },
+  };
+  createContext(sandbox);
+
+  const res = runInContext(buildSensitiveRectsProbeExpression(false), sandbox) as {
+    width: number;
+    height: number;
+    dpr: number;
+    sensitiveRects: Array<{ x: number; y: number; width: number; height: number }>;
+  };
+
+  assert.equal(res.width, 1280);
+  assert.equal(res.height, 800);
+  assert.equal(res.dpr, 2);
+  assert.deepEqual(structuredClone(res.sensitiveRects), [{ x: 200, y: 400, width: 360, height: 48 }]);
+  assert.deepEqual(styleReads, ['user-pw']);
+  assert.deepEqual(rectReads, ['password-input']);
+  assert.equal(selectorsQueried.length, 1);
+  assert.ok(selectorsQueried[0].includes(':not([type="checkbox" i])'));
+
+  // Verify Shadow DOM, same-origin iframe (with frame defaultView), non-input data-secret, autocomplete, and fullPage offsets
+  const iframeStyleReads: string[] = [];
+  const iframeDoc: MockRoot = {
+    ownerDocument: null,
+    defaultView: {
+      getComputedStyle: (el: MockElement) => {
+        iframeStyleReads.push(el.id || el.attrs.name || el.tagName);
+        return { display: 'inline-block', visibility: 'visible' };
+      },
+    },
+    querySelectorAll: () => [],
+  };
+  const iframeSecret = makeMockEl({
+    label: 'iframe-otp',
+    tagName: 'INPUT',
+    id: 'otp-field',
+    attrs: { type: 'text', autocomplete: 'section-auth one-time-code' },
+    rect: { left: 10, top: 20, width: 80, height: 22 },
+    ownerDocument: iframeDoc,
+  });
+  iframeDoc.querySelectorAll = (sel: string) => {
+    assert.notEqual(sel, '*');
+    return [iframeSecret];
+  };
+  iframeDoc.createTreeWalker = () => makeWalker([iframeSecret]);
+
+  const shadowRoot: MockRoot = {
+    ownerDocument: topDoc,
+    querySelectorAll: () => [],
+  };
+  const shadowSecretDiv = makeMockEl({
+    label: 'shadow-secret-div',
+    tagName: 'DIV',
+    id: 'token-box',
+    attrs: { 'data-secret': 'TRUE' },
+    rect: { left: 5, top: 8, width: 90, height: 18 },
+    ownerDocument: topDoc,
+  });
+  shadowRoot.querySelectorAll = (sel: string) => {
+    assert.notEqual(sel, '*');
+    return [shadowSecretDiv];
+  };
+
+  const shadowHost = makeMockEl({
+    label: 'shadow-host',
+    tagName: 'DIV',
+    id: 'host',
+    ownerDocument: topDoc,
+    shadowRoot,
+  });
+  const iframeEl = makeMockEl({
+    label: 'nested-iframe',
+    tagName: 'IFRAME',
+    id: 'frame-1',
+    rect: { left: 50, top: 60, width: 300, height: 200 },
+    ownerDocument: topDoc,
+    contentDocument: iframeDoc,
+  });
+
+  const nestedDoc: MockRoot = {
+    ownerDocument: null,
+    defaultView: topWin,
+    querySelectorAll: (sel: string) => {
+      assert.notEqual(sel, '*');
+      return [];
+    },
+    createTreeWalker: (root) => {
+      if (root === shadowRoot) return makeWalker([shadowSecretDiv]);
+      return makeWalker([shadowHost, iframeEl]);
+    },
+  };
+  shadowRoot.ownerDocument = nestedDoc;
+  shadowHost.ownerDocument = nestedDoc;
+  iframeEl.ownerDocument = nestedDoc;
+  shadowSecretDiv.ownerDocument = nestedDoc;
+
+  const nestedSandbox: Record<string, unknown> = {
+    window: topWin,
+    document: nestedDoc,
+    NodeFilter: { SHOW_ELEMENT: 1 },
+  };
+  createContext(nestedSandbox);
+
+  const nestedRes = runInContext(buildSensitiveRectsProbeExpression(true), nestedSandbox) as {
+    sensitiveRects: Array<{ x: number; y: number; width: number; height: number }>;
+  };
+
+  // Shadow div: (5 + 0 + 15)*2 = 40, (8 + 0 + 40)*2 = 96, 90*2 = 180, 18*2 = 36
+  // Iframe input: frame offset = (50 + 2 + 3 = 55, 60 + 4 + 5 = 69)
+  //   x = (10 + 55 + 15)*2 = 160, y = (20 + 69 + 40)*2 = 258, w = 160, h = 44
+  assert.deepEqual(structuredClone(nestedRes.sensitiveRects), [
+    { x: 40, y: 96, width: 180, height: 36 },
+    { x: 160, y: 258, width: 160, height: 44 },
+  ]);
+  assert.deepEqual(iframeStyleReads, ['otp-field']);
 });
