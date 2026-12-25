@@ -19,6 +19,7 @@ import {
   type HostBrowserInputEvent,
   type HostBrowserMouseButton,
   type HostBrowserNavigateResult,
+  type HostBrowserNavigationEvent,
   type HostBrowserNavigationUrlOptions,
   type HostBrowserNetworkQuery,
   type HostBrowserNetworkResult,
@@ -133,11 +134,13 @@ export interface HostBrowserLike {
   notifyFrameSubscriberReady?(): void;
   ensureScreencast?(): Promise<void>;
   subscribeState(cb: (state: HostBrowserStateEvent) => void): () => void;
+  subscribeNavigation?(cb: (event: HostBrowserNavigationEvent) => void): () => void;
   dispatchInput(
     inputEvent: HostBrowserInputEvent,
     targetId?: string,
   ): Promise<{ ok: boolean; error?: string }>;
   hasTrackedTarget?(targetId: string): boolean;
+  getMainFrameId?(targetId?: string): string | null;
   cdpTargets(): Promise<CdpTarget[]>;
   cdpCommand<T = unknown>(
     method: string,
@@ -171,6 +174,8 @@ export interface HostBrowserRuntimeBridge {
   shouldPreferForDesktopScreenshot(visibleWaylandWindowCount: number): boolean;
   shouldRouteDefaultCdp(): boolean;
   hasTrackedTarget?(targetId: string): boolean;
+  getMainFrameId?(targetId?: string): string | null;
+  subscribeNavigation?(cb: (event: HostBrowserNavigationEvent) => void): () => void;
   cdpTargets(): Promise<CdpTarget[]>;
   cdpCommand<T = unknown>(
     method: string,
@@ -1978,6 +1983,16 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     shouldRouteDefaultCdp: () => isEnabled(),
     hasTrackedTarget: (targetId: string) =>
       isEnabled() && Boolean(hostBrowser?.isRunning() && hostBrowser.hasTrackedTarget?.(targetId)),
+    getMainFrameId: (targetId?: string) => {
+      if (!isEnabled() || !hostBrowser || !hostBrowser.isRunning()) return null;
+      return hostBrowser.getMainFrameId?.(targetId) ?? null;
+    },
+    subscribeNavigation: (cb: (event: HostBrowserNavigationEvent) => void) => {
+      if (!isEnabled() || !hostBrowser?.subscribeNavigation) {
+        return () => undefined;
+      }
+      return hostBrowser.subscribeNavigation(cb);
+    },
     cdpTargets: async () => {
       if (!isEnabled() || !hostBrowser) return [];
       return hostBrowser.cdpTargets();
