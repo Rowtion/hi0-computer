@@ -50,6 +50,7 @@ import { isPathEqualOrInside, normalizeComparablePath, realpathCanonical } from 
 import type {
   CdpBatchCommand,
   CdpBatchResult,
+  CdpCallOptions,
   CdpCommandResult,
   CdpTarget,
 } from './vm-driver.js';
@@ -2669,10 +2670,15 @@ export class HostBrowserManager {
     }
 
     // Fallback: explicitly attach if auto-attach raced
-    const attached = (await this.sendRaw('Target.attachToTarget', {
-      targetId,
-      flatten: true,
-    })) as { sessionId?: string };
+    const attached = (await this.sendRaw(
+      'Target.attachToTarget',
+      {
+        targetId,
+        flatten: true,
+      },
+      undefined,
+      timeoutMs,
+    )) as { sessionId?: string };
     if (!attached.sessionId) {
       throw new Error(`Unable to attach CDP session for target ${targetId}`);
     }
@@ -2694,8 +2700,16 @@ export class HostBrowserManager {
     return attached.sessionId;
   }
 
+  private normalizeOptionalTimeoutMs(timeoutMs?: number): number | undefined {
+    if (typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      return Math.max(1, Math.floor(timeoutMs));
+    }
+    return undefined;
+  }
+
   private async resolveActiveOrTargetSession(
     targetId?: string,
+    timeoutMs?: number,
   ): Promise<{ targetId: string; sessionId: string }> {
     let tid = targetId && targetId.trim() ? targetId.trim() : this.activeTabId;
     if (!tid || !this.tabs.has(tid)) {
@@ -2703,13 +2717,18 @@ export class HostBrowserManager {
     }
     if (!tid) {
       // No open page target left; create a clean about:blank page
-      const created = (await this.sendRaw('Target.createTarget', { url: 'about:blank' })) as {
+      const created = (await this.sendRaw(
+        'Target.createTarget',
+        { url: 'about:blank' },
+        undefined,
+        timeoutMs,
+      )) as {
         targetId: string;
       };
       tid = created.targetId;
       this.activeTabId = tid;
     }
-    const sessionId = await this.waitForTargetSession(tid);
+    const sessionId = await this.waitForTargetSession(tid, timeoutMs);
     return { targetId: tid, sessionId };
   }
 
@@ -2748,12 +2767,12 @@ export class HostBrowserManager {
   // McpVmController-compatible CDP API
   // ---------------------------------------------------------------------------
 
-  private async fetchLiveCdpTargets(): Promise<CdpTarget[]> {
+  private async fetchLiveCdpTargets(timeoutMs?: number): Promise<CdpTarget[]> {
     if (!this.isRunning()) {
       return [];
     }
     try {
-      const res = (await this.sendRaw('Target.getTargets', {})) as {
+      const res = (await this.sendRaw('Target.getTargets', {}, undefined, timeoutMs)) as {
         targetInfos?: CdpTargetInfo[];
       };
       const infos = Array.isArray(res?.targetInfos) ? res.targetInfos : [];
@@ -2813,18 +2832,19 @@ export class HostBrowserManager {
   /**
    * List live CDP page targets. Does NOT lazy-start Chrome when idle (0 MB when idle).
    */
-  async cdpTargets(): Promise<CdpTarget[]> {
+  async cdpTargets(options?: CdpCallOptions): Promise<CdpTarget[]> {
     if (!this.isRunning()) {
       return [];
     }
     this.touchActivity();
-    return this.fetchLiveCdpTargets();
+    return this.fetchLiveCdpTargets(this.normalizeOptionalTimeoutMs(options?.timeoutMs));
   }
 
   async cdpCommand<T = unknown>(
     method: string,
     params?: Record<string, unknown>,
     targetId?: string,
+    options?: CdpCallOptions,
   ): Promise<CdpCommandResult<T>> {
     const check = validateHostBrowserCdpCommand(method, params, {
       isAllowedLoopbackUrl: this.isAllowedLoopbackUrl,
@@ -2836,15 +2856,16 @@ export class HostBrowserManager {
         error: check.error,
       };
     }
+    const timeoutMs = this.normalizeOptionalTimeoutMs(options?.timeoutMs);
     try {
       await this.ensureStarted();
       this.touchActivity();
       if (!targetId && isBrowserScopeMethod(method)) {
-        const result = (await this.sendRaw(method, params)) as T;
+        const result = (await this.sendRaw(method, params, undefined, timeoutMs)) as T;
         return { ok: true, targetId: null, sessionId: null, result };
       }
-      const resolved = await this.resolveActiveOrTargetSession(targetId);
-      const result = (await this.sendRaw(method, params, resolved.sessionId)) as T;
+      const resolved = await this.resolveActiveOrTargetSession(targetId, timeoutMs);
+      const result = (await this.sendRaw(method, params, resolved.sessionId, timeoutMs)) as T;
       return {
         ok: true,
         targetId: resolved.targetId,

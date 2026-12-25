@@ -63,6 +63,7 @@ const DEFAULT_GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1bet
 const DEFAULT_SILENCE_THRESHOLD_MS = 160;
 const DEFAULT_KEEPALIVE_CHECK_MS = 50;
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 3_800;
+const DEFAULT_CONNECT_METADATA_TIMEOUT_MS = 700;
 const DEFAULT_PROBE_STAGGER_MS = 900;
 const DEFAULT_MIN_VIDEO_INTERVAL_MS = 900;
 const MAX_RECENT_MILESTONES = 12;
@@ -396,6 +397,8 @@ export interface GeminiLiveDuplexTransportOptions {
   keepaliveCheckIntervalMs?: number;
   /** Initial WebSocket + session creation handshake timeout (default `3800` ms). */
   handshakeTimeoutMs?: number;
+  /** Short timeout budget (ms) for stage metadata loading before handshake setup (default `700` ms). */
+  connectMetadataTimeoutMs?: number;
   /** Stagger delay (ms) before launching the next fallback candidate during cold-start Happy Eyeballs probing (default `900` ms). */
   probeStaggerMs?: number;
   /** Maximum bounded reconnect attempts for transient upstream drops (default `3`). */
@@ -1650,19 +1653,46 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     this.handleUpstreamEvent(msg);
   }
 
+  private raceConnectMetadataWithTimeout<T>(
+    factory: () => T | Promise<T>,
+    timeoutMs: number,
+  ): Promise<T | null> {
+    const safeTimeoutMs = Math.max(1, Math.floor(timeoutMs));
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const op = Promise.resolve()
+      .then(factory)
+      .catch(() => null);
+    const timeout = new Promise<null>((resolve) => {
+      timer = setTimeout(() => resolve(null), safeTimeoutMs);
+    });
+    return Promise.race([op, timeout]).finally(() => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    });
+  }
+
   private loadConnectMetadata(
     sessionId: string,
     getSnapshot: (
       options?: { includeStageFrame?: boolean },
     ) => ManagedLiveExecutionSnapshot | Promise<ManagedLiveExecutionSnapshot>,
   ): Promise<LiveConnectMetadata> {
+    const rawBudget = this.options.connectMetadataTimeoutMs;
+    const metadataTimeoutMs =
+      typeof rawBudget === 'number' && Number.isFinite(rawBudget) && rawBudget > 0
+        ? Math.max(1, Math.floor(rawBudget))
+        : DEFAULT_CONNECT_METADATA_TIMEOUT_MS;
     return Promise.all([
-      Promise.resolve()
-        .then(() => getSnapshot({ includeStageFrame: false }))
-        .catch(() => null),
-      Promise.resolve()
-        .then(() => this.options.workerBridge?.getStageExtras?.(sessionId) ?? null)
-        .catch(() => null),
+      this.raceConnectMetadataWithTimeout(
+        () => getSnapshot({ includeStageFrame: false }),
+        metadataTimeoutMs,
+      ),
+      this.raceConnectMetadataWithTimeout(
+        () => this.options.workerBridge?.getStageExtras?.(sessionId) ?? null,
+        metadataTimeoutMs,
+      ),
     ]).then(([initialSnapshot, initialExtras]) => ({
       initialSnapshot,
       initialExtras,
