@@ -643,6 +643,19 @@ test('buildWslInstallPowerShellScript quotes spaced/apostrophe MSI paths, allows
   assert.ok(!script.includes('$preMsiHandled'));
   assert.match(script, /if \(-not \$kernelOk\) \{\r?\n\s+foreach \(\$url in \$modernMsiUrls\)/);
 
+  // Pre-downloaded MSI sets $preMsiVerified only after SHA-256 verification and skips redundant $modernMsiUrls downloads
+  assert.match(script, /\$preMsiVerified = \$false/);
+  assert.match(script, /\$preMsiVerified = \$true/);
+  assert.match(
+    script,
+    /foreach \(\$url in \$modernMsiUrls\) \{\r?\n\s+if \(\$preMsiVerified\) \{[\s\S]*?break\r?\n\s+\}/,
+  );
+
+  // Bounded retry with backoff on transient msiexec exit code 1618 (ERROR_INSTALL_ALREADY_RUNNING)
+  assert.match(script, /\$msiRetryDelays = @\(5, 10, 20, 30\)/);
+  assert.match(script, /if \(\$mCode -ne 1618 -or \$msiAttempt -eq \$msiRetryDelays\.Length\) \{ break \}/);
+  assert.match(script, /Start-Sleep -Seconds \$waitSec/);
+
   // Legacy Windows 10 kernel fallback is gated on OS build < 22000
   assert.ok(script.includes('[int][System.Environment]::OSVersion.Version.Build'));
   assert.match(script, /if \(-not \$kernelOk -and \$osBuild -gt 0 -and \$osBuild -lt 22000\)/);
@@ -675,21 +688,48 @@ test('evaluateWslInstallOutcome separates ready, reboot, BIOS virtualization err
   assert.equal(reportReboot.needsReboot, true);
   assert.match(reportReboot.output, /重启/);
 
-  // 3. Reboot required via postDiag.needsReboot
+  // 3. Reboot required via postDiag.needsReboot when report.ok is true
   const diagReboot = evaluateWslInstallOutcome(
-    { ok: false, needsReboot: false, exitCode: 1 },
+    { ok: true, needsReboot: false, method: 'pre-downloaded-wsl-msi', exitCode: 0 },
     { available: false, needsReboot: true, message: 'WSL2 已安装，请重启 Windows 后重新打开 Hi0。' },
   );
   assert.equal(diagReboot.ok, true);
   assert.equal(diagReboot.needsReboot, true);
 
-  // 4. Reboot required via 3010 / reboot text in output
+  // 4. Reboot required via 3010 / reboot text in output when report.ok is true
   const textReboot = evaluateWslInstallOutcome(
-    { ok: false, needsReboot: false, exitCode: 3010, output: 'DISM returned 3010' },
+    { ok: true, needsReboot: false, exitCode: 0, output: 'DISM returned 3010' },
     { available: false },
   );
   assert.equal(textReboot.ok, true);
   assert.equal(textReboot.needsReboot, true);
+
+  // 4b. Partial failure: report.ok is false even when report.needsReboot, postDiag.needsReboot, and 3010 text are present
+  const partialFail = evaluateWslInstallOutcome(
+    {
+      ok: false,
+      needsReboot: true,
+      method: '',
+      exitCode: 1618,
+      output: 'DISM returned 3010\npre-downloaded WSL msiexec exit code: 1618 (attempt 5)',
+    },
+    { available: false, needsReboot: true, message: '未检测到 WSL2 运行组件' },
+  );
+  assert.equal(partialFail.ok, false);
+  assert.equal(partialFail.needsReboot, false);
+  assert.match(partialFail.output, /未检测到 WSL2 运行组件/);
+  assert.match(partialFail.output, /exitCode=1618/);
+  assert.match(partialFail.output, /msiexec exit code: 1618/);
+
+  // 4c. report.ok is false with postDiag.needsReboot and no postDiag.message
+  const partialFailNoDiagMsg = evaluateWslInstallOutcome(
+    { ok: false, needsReboot: false, exitCode: 1603, output: 'Fatal error during installation' },
+    { available: false, needsReboot: true },
+  );
+  assert.equal(partialFailNoDiagMsg.ok, false);
+  assert.equal(partialFailNoDiagMsg.needsReboot, false);
+  assert.match(partialFailNoDiagMsg.output, /exitCode=1603/);
+  assert.match(partialFailNoDiagMsg.output, /Fatal error during installation/);
 
   // 5. BIOS virtualization error (0x80370102) takes precedence over reboot text in postDiag.message
   const bios0x8037 = evaluateWslInstallOutcome(
@@ -736,6 +776,8 @@ test('evaluateWslInstallOutcome separates ready, reboot, BIOS virtualization err
   assert.equal(genericFail.ok, false);
   assert.equal(genericFail.needsReboot, false);
   assert.match(genericFail.output, /自动配置未完成/);
+  assert.match(genericFail.output, /exitCode=1/);
+  assert.match(genericFail.output, /msiexec failed with \/norestart/);
 });
 
 test('MacAppUpdater supports Windows in-app self-update with SHA-256, PE verification, unsigned gating, and JSON handoff manifest', async () => {
@@ -885,15 +927,18 @@ test('WslRuntimeInstaller downloads via parallel HTTP Range, verifies SHA-256, r
         installedPaths.push(msiPath);
         if (failFirstInstall) {
           failFirstInstall = false;
-          return { ok: false, needsReboot: false, output: 'UAC cancelled by user' };
+          return { ok: false, needsReboot: true, output: 'msiexec failed (exitCode=1618)' };
         }
         return { ok: true, needsReboot: false, output: 'installed' };
       },
     });
 
-    // First attempt: parallel Range download -> SHA-256 verified -> UAC fails -> cached MSI preserved
+    // First attempt: parallel Range download -> SHA-256 verified -> install fails -> cached MSI preserved on disk & needsReboot is false
     const snap1 = await installer.installAndWait();
     assert.equal(snap1.phase, 'error');
+    assert.equal(snap1.needsReboot, false);
+    assert.equal(snap1.msiPath, installedPaths[0]);
+    assert.equal(existsSync(installedPaths[0]), true);
     assert.ok(downloadCalls > 1, 'Expected multi-chunk parallel Range requests');
     assert.equal(installedPaths.length, 1);
 
@@ -904,6 +949,7 @@ test('WslRuntimeInstaller downloads via parallel HTTP Range, verifies SHA-256, r
     assert.equal(downloadCalls, callsBeforeRetry);
     assert.equal(installedPaths.length, 2);
     assert.equal(snap2.msiPath, null);
+    assert.equal(existsSync(installedPaths[0]), false);
   } finally {
     rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
@@ -1413,11 +1459,98 @@ test('Windows Inno Setup script coordinates Restart Manager shutdown, scoped run
     /procedure\s+CurUninstallStepChanged\(CurUninstallStep:\s*TUninstallStep\)[\s\S]*WaitForHi0MutexRelease[\s\S]*StopBundledRuntimeNodeProcesses[\s\S]*RunUnifiedUninstallCleanup/,
   );
 
+  // Interactive uninstall must stop Hi0.exe unconditionally in usUninstall (with retry + warning),
+  // while InitializeUninstall stays guarded by UninstallSilent so canceling leaves Hi0.exe running.
+  const initUninstallMatch = iss.match(/function\s+InitializeUninstall:\s*Boolean;([\s\S]*?)\r?\nend;/);
+  assert.ok(initUninstallMatch, 'expected InitializeUninstall function');
+  assert.match(initUninstallMatch[1], /if\s+UninstallSilent\s+then[\s\S]*StopRunningHi0Processes/);
+
+  const curUninstallMatch = iss.match(
+    /procedure\s+CurUninstallStepChanged\(CurUninstallStep:\s*TUninstallStep\);([\s\S]*?)\r?\nend;/,
+  );
+  assert.ok(curUninstallMatch, 'expected CurUninstallStepChanged procedure');
+  const curUninstallBody = curUninstallMatch[1];
+  assert.doesNotMatch(curUninstallBody, /\bUninstallSilent\b/);
+  assert.doesNotMatch(curUninstallBody, /CheckForMutexes\(Hi0SingleInstanceMutex\)/);
+  assert.match(
+    curUninstallBody,
+    /StopRunningHi0Processes;[\s\S]*if\s+not\s+WaitForHi0MutexRelease\(5000\)\s+then[\s\S]*StopRunningHi0Processes;[\s\S]*Log\([\s\S]*StopBundledRuntimeNodeProcesses;[\s\S]*RunUnifiedUninstallCleanup;/,
+  );
+
+  // Interactive upgrades wait for Restart Manager graceful shutdown first, then enforce fallback teardown regardless of WizardSilent
+  const curStepMatch = iss.match(/procedure\s+CurStepChanged\(CurStep:\s*TSetupStep\);([\s\S]*?)\r?\nend;/);
+  assert.ok(curStepMatch, 'expected CurStepChanged procedure');
+  const curStepBody = curStepMatch[1];
+  assert.doesNotMatch(curStepBody, /\bWizardSilent\b/);
+  assert.match(
+    curStepBody,
+    /WaitForHi0MutexRelease\(5000\);[\s\S]*if\s+CheckForMutexes\(Hi0SingleInstanceMutex\)\s+then[\s\S]*StopRunningHi0Processes;[\s\S]*WaitForHi0MutexRelease\(5000\)[\s\S]*StopBundledRuntimeNodeProcesses;/,
+  );
+
+  // Windows E2E smoke test verifies live-process uninstall and checks CurUninstallStepChanged contract
+  const smokeScript = readFileSync(join(repoRoot, 'scripts', 'e2e-win-smoke.ps1'), 'utf8');
+  assert.match(smokeScript, /Relaunching Hi0\.exe/);
+  assert.match(smokeScript, /CurUninstallStepChanged/);
+  assert.match(smokeScript, /UninstallSilent/);
+
   // README documents Restart Manager shutdown, scoped runtime\node.exe teardown, and {app}\runtime cleanup
   assert.match(readme, /Restart Manager/i);
   assert.match(readme, /WM_QUERYENDSESSION/);
   assert.match(readme, /WM_ENDSESSION/);
   assert.match(readme, /\{app\}\\runtime/);
+});
+
+test('Windows release pipeline signs installer, uninstaller, and binaries with optional CI PFX secrets and signer pins', () => {
+  const repoRoot = join(import.meta.dirname, '..', '..', '..');
+  const iss = readFileSync(join(repoRoot, 'apps', 'win-installer', 'hi0-setup.iss'), 'utf8');
+  const buildWin = readFileSync(join(repoRoot, 'scripts', 'build-win.ps1'), 'utf8');
+  const smokeWin = readFileSync(join(repoRoot, 'scripts', 'e2e-win-smoke.ps1'), 'utf8');
+  const releaseYml = readFileSync(join(repoRoot, '.github', 'workflows', 'release.yml'), 'utf8');
+  const winRuntimeRs = readFileSync(join(repoRoot, 'apps', 'win-shell', 'src', 'runtime.rs'), 'utf8');
+
+  // 1. hi0-setup.iss conditionally enables SignTool and SignedUninstaller=yes inside [Setup]
+  const setupSectionMatch = iss.match(/\[Setup\]([\s\S]*?)\n\[/);
+  assert.ok(setupSectionMatch, 'expected [Setup] section in hi0-setup.iss');
+  assert.match(
+    setupSectionMatch[1],
+    /#ifdef\s+MySignTool[\s\S]*SignTool=\{#MySignTool\}[\s\S]*SignedUninstaller=yes[\s\S]*#endif/,
+  );
+
+  // 2. build-win.ps1 passes /S and /DMySignTool to ISCC via -SignFile without leaking PFX credentials
+  assert.match(buildWin, /\[string\]\$SignFile\s*=\s*''/);
+  assert.match(buildWin, /'\/fd',\s*'SHA256',\s*'\/tr',\s*\$timestampUrl,\s*'\/td',\s*'SHA256'/);
+  assert.match(buildWin, /Windows Kits\\10\\bin/);
+  assert.match(buildWin, /\/Shi0sign=\$signToolCmd/);
+  assert.match(buildWin, /'\/DMySignTool=hi0sign'/);
+  assert.match(buildWin, /-SignFile `\$f/);
+  // Must not put PFX password or /p directly in the ISCC SignTool command line
+  assert.doesNotMatch(buildWin, /\$signToolCmd\s*=.*HI0_WIN_SIGN_PFX_PASSWORD/);
+  assert.doesNotMatch(buildWin, /\$signToolCmd\s*=.*\/p\b/);
+  // Must not sign the portable ZIP archive itself
+  assert.doesNotMatch(buildWin, /Invoke-AuthenticodeSign\s+-FilePath\s+\$PortableZip/);
+
+  // 3. release.yml package-windows configures optional PFX signing, exports signer pins, and always cleans up PFX
+  const pkgWinMatch = releaseYml.match(/^  package-windows:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m);
+  assert.ok(pkgWinMatch, 'expected package-windows job in release.yml');
+  const pkgWin = pkgWinMatch[1];
+  assert.match(pkgWin, /WINDOWS_SIGN_PFX_BASE64:\s*\$\{\{\s*secrets\.WINDOWS_SIGN_PFX_BASE64\s*\}\}/);
+  assert.match(pkgWin, /WINDOWS_SIGN_PFX_PASSWORD:\s*\$\{\{\s*secrets\.WINDOWS_SIGN_PFX_PASSWORD\s*\}\}/);
+  assert.match(pkgWin, /HI0_WINDOWS_SIGNER_SUBJECT:\s*\$\{\{\s*secrets\.HI0_WINDOWS_SIGNER_SUBJECT\s*\}\}/);
+  assert.match(pkgWin, /HI0_WINDOWS_SIGNER_THUMBPRINT:\s*\$\{\{\s*secrets\.HI0_WINDOWS_SIGNER_THUMBPRINT\s*\}\}/);
+  assert.match(pkgWin, /HI0_WIN_SIGN_PFX=\$pfxPath/);
+  assert.match(pkgWin, /HI0_WIN_SIGN_PFX_PASSWORD<<\$delim/);
+  assert.match(pkgWin, /if:\s*always\(\)[\s\S]*Remove-Item\s+-Force\s+-Path\s+\$path/);
+
+  // 4. e2e-win-smoke.ps1 verifies Get-AuthenticodeSignature on setup, Hi0.exe, hi0-updater.exe, and unins000.exe when signed
+  assert.match(smokeWin, /function\s+Assert-AuthenticodeSignature/);
+  assert.match(smokeWin, /Get-AuthenticodeSignature\s+-FilePath\s+\$FilePath/);
+  assert.match(smokeWin, /\$sig\.Status\s*-ne\s*'Valid'/);
+  assert.match(smokeWin, /\$sig\.TimeStamperCertificate/);
+  assert.match(smokeWin, /foreach\s*\(\$signedBinary\s+in\s+@\(\$SetupExe,\s*\$Hi0Exe,\s*\$UpdaterExe,\s*\$UninstallExe\)\)/);
+
+  // 5. win-shell forwards compile-time signer pins to wland-hub when not overridden at runtime
+  assert.match(winRuntimeRs, /option_env!\("HI0_WINDOWS_SIGNER_SUBJECT"\)/);
+  assert.match(winRuntimeRs, /option_env!\("HI0_WINDOWS_SIGNER_THUMBPRINT"\)/);
 });
 
 function dirOr(p: string): string {

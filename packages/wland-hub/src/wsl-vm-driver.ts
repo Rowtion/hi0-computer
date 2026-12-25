@@ -323,6 +323,8 @@ export function buildWslInstallPowerShellScript(options: {
     '$needsReboot = $false',
     '$dismOk = $false',
     '$kernelOk = $false',
+    '$preMsiVerified = $false',
+    '$msiRetryDelays = @(5, 10, 20, 30)',
     '$method = ""',
     '$finalCode = 0',
     '',
@@ -451,10 +453,18 @@ export function buildWslInstallPowerShellScript(options: {
     '      if ($actualHash -ne $modernMsiSha256.ToLowerInvariant()) {',
     '        Add-Log ("Pre-downloaded MSI SHA-256 mismatch: " + $actualHash)',
     '      } else {',
+    '        $preMsiVerified = $true',
     '        $msiExecBin = Join-Path $env:SystemRoot "System32\\msiexec.exe"',
-    '        $mp = Start-Process -FilePath $msiExecBin -ArgumentList (\'/i "\' + $msiPath + \'" /qn /norestart\') -Wait -PassThru -WindowStyle Hidden',
-    '        $mCode = if ($null -ne $mp.ExitCode) { [int]$mp.ExitCode } else { 1 }',
-    '        Add-Log ("pre-downloaded WSL msiexec exit code: " + $mCode)',
+    '        $mCode = 1',
+    '        for ($msiAttempt = 0; $msiAttempt -le $msiRetryDelays.Length; $msiAttempt++) {',
+    '          $mp = Start-Process -FilePath $msiExecBin -ArgumentList (\'/i "\' + $msiPath + \'" /qn /norestart\') -Wait -PassThru -WindowStyle Hidden',
+    '          $mCode = if ($null -ne $mp.ExitCode) { [int]$mp.ExitCode } else { 1 }',
+    '          Add-Log ("pre-downloaded WSL msiexec exit code: " + $mCode + " (attempt " + ($msiAttempt + 1) + ")")',
+    '          if ($mCode -ne 1618 -or $msiAttempt -eq $msiRetryDelays.Length) { break }',
+    '          $waitSec = $msiRetryDelays[$msiAttempt]',
+    '          Add-Log ("Windows Installer busy (1618); retrying pre-downloaded WSL MSI in " + $waitSec + "s")',
+    '          Start-Sleep -Seconds $waitSec',
+    '        }',
     '        if ($mCode -eq 0 -or $mCode -eq 3010 -or $mCode -eq 1638) {',
     '          $kernelOk = $true',
     '          $method = "pre-downloaded-wsl-msi"',
@@ -473,6 +483,10 @@ export function buildWslInstallPowerShellScript(options: {
     '',
     '  if (-not $kernelOk) {',
     '    foreach ($url in $modernMsiUrls) {',
+    '      if ($preMsiVerified) {',
+    '        Add-Log "==> Skipping modern MSI re-download: pre-downloaded MSI already passed SHA-256 verification"',
+    '        break',
+    '      }',
     '      Add-Log ("==> Downloading official Microsoft WSL 2 MSI: " + $url)',
     '      if (Download-FileFast $url $msiPath) {',
     '        try {',
@@ -483,9 +497,16 @@ export function buildWslInstallPowerShellScript(options: {
     '            continue',
     '          }',
     '          $msiExecBin = Join-Path $env:SystemRoot "System32\\msiexec.exe"',
-    '          $mp = Start-Process -FilePath $msiExecBin -ArgumentList (\'/i "\' + $msiPath + \'" /qn /norestart\') -Wait -PassThru -WindowStyle Hidden',
-    '          $mCode = if ($null -ne $mp.ExitCode) { [int]$mp.ExitCode } else { 1 }',
-    '          Add-Log ("modern WSL msiexec exit code: " + $mCode)',
+    '          $mCode = 1',
+    '          for ($msiAttempt = 0; $msiAttempt -le $msiRetryDelays.Length; $msiAttempt++) {',
+    '            $mp = Start-Process -FilePath $msiExecBin -ArgumentList (\'/i "\' + $msiPath + \'" /qn /norestart\') -Wait -PassThru -WindowStyle Hidden',
+    '            $mCode = if ($null -ne $mp.ExitCode) { [int]$mp.ExitCode } else { 1 }',
+    '            Add-Log ("modern WSL msiexec exit code: " + $mCode + " (attempt " + ($msiAttempt + 1) + ")")',
+    '            if ($mCode -ne 1618 -or $msiAttempt -eq $msiRetryDelays.Length) { break }',
+    '            $waitSec = $msiRetryDelays[$msiAttempt]',
+    '            Add-Log ("Windows Installer busy (1618); retrying modern WSL MSI in " + $waitSec + "s")',
+    '            Start-Sleep -Seconds $waitSec',
+    '          }',
     '          if ($mCode -eq 0 -or $mCode -eq 3010 -or $mCode -eq 1638) {',
     '            $kernelOk = $true',
     '            $method = "microsoft-modern-wsl-msi"',
@@ -493,6 +514,7 @@ export function buildWslInstallPowerShellScript(options: {
     '            break',
     '          } else {',
     '            $finalCode = $mCode',
+    '            break',
     '          }',
     '        } catch {',
     '          Add-Log ("Modern WSL MSI install failed: " + $_.Exception.Message)',
@@ -533,9 +555,16 @@ export function buildWslInstallPowerShellScript(options: {
     '          $finalCode = 1',
     '        } else {',
     '          $msiExecBin = Join-Path $env:SystemRoot "System32\\msiexec.exe"',
-    '          $mp = Start-Process -FilePath $msiExecBin -ArgumentList (\'/i "\' + $msiPath + \'" /qn /norestart\') -Wait -PassThru -WindowStyle Hidden',
-    '          $mCode = if ($null -ne $mp.ExitCode) { [int]$mp.ExitCode } else { 1 }',
-    '          Add-Log ("legacy msiexec exit code: " + $mCode)',
+    '          $mCode = 1',
+    '          for ($msiAttempt = 0; $msiAttempt -le $msiRetryDelays.Length; $msiAttempt++) {',
+    '            $mp = Start-Process -FilePath $msiExecBin -ArgumentList (\'/i "\' + $msiPath + \'" /qn /norestart\') -Wait -PassThru -WindowStyle Hidden',
+    '            $mCode = if ($null -ne $mp.ExitCode) { [int]$mp.ExitCode } else { 1 }',
+    '            Add-Log ("legacy msiexec exit code: " + $mCode + " (attempt " + ($msiAttempt + 1) + ")")',
+    '            if ($mCode -ne 1618 -or $msiAttempt -eq $msiRetryDelays.Length) { break }',
+    '            $waitSec = $msiRetryDelays[$msiAttempt]',
+    '            Add-Log ("Windows Installer busy (1618); retrying legacy WSL MSI in " + $waitSec + "s")',
+    '            Start-Sleep -Seconds $waitSec',
+    '          }',
     '          if ($mCode -eq 0 -or $mCode -eq 3010 -or $mCode -eq 1638) {',
     '            $kernelOk = $true',
     '            $method = "microsoft-cdn-msi"',
@@ -633,11 +662,38 @@ export function evaluateWslInstallOutcome(
   }
 
   const rebootTextPresent = /\brestart|\breboot|\b3010\b|重新启动|重启/i.test(combinedText);
-  if (report.needsReboot || postDiag.needsReboot || rebootTextPresent) {
+  if (report.ok && (report.needsReboot || postDiag.needsReboot || rebootTextPresent)) {
     return {
       ok: true,
       needsReboot: true,
       output: '已开启 Windows 隔离沙盒，请重启电脑后重新打开 Hi0。',
+    };
+  }
+
+  if (!report.ok) {
+    const baseMsg =
+      postDiag.message?.trim() ||
+      '自动配置未完成，请重新运行 Hi0 安装程序或点击托盘「打开日志目录」查看详情。';
+    const detailParts: string[] = [];
+    if (typeof report.exitCode === 'number' && report.exitCode !== 0) {
+      detailParts.push(`exitCode=${report.exitCode}`);
+    }
+    const outputLines = (report.output ?? '')
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    const lastOutputLine = outputLines.at(-1);
+    if (lastOutputLine) {
+      const snippet =
+        lastOutputLine.length > 200 ? `${lastOutputLine.slice(0, 197)}...` : lastOutputLine;
+      if (!baseMsg.includes(snippet)) {
+        detailParts.push(snippet);
+      }
+    }
+    return {
+      ok: false,
+      needsReboot: false,
+      output: detailParts.length > 0 ? `${baseMsg} (${detailParts.join('; ')})` : baseMsg,
     };
   }
 
@@ -662,6 +718,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
   readonly runtime = 'wsl2' as const;
   override readonly imageFormat = 'wsl-rootfs' as const;
   readonly supportsGzipArchive = true as const;
+  readonly swapsInstanceOnImport = true as const;
   readonly wslBin: string;
 
   private readonly baseDistroName: string;

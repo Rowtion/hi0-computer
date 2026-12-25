@@ -2624,3 +2624,327 @@ test('WebRtcPreRollAudioBridge.commitToSender restores raw mic track via safety 
   await new Promise((r) => setTimeout(r, 100));
   assert.equal(disposedReplaced.length, 0, 'dispose() must clear replay safety timer');
 });
+
+test('WebRtcAudioPlaybackSink surfaces NotAllowedError playback blocks, recovers on resumePlayback, and clears on dispose', async () => {
+  const {
+    isAudioAutoplayBlockedError,
+    resumeBlockedVoicePlayback,
+    WebRtcAudioPlaybackSink,
+  } = await import('../src/managed-agent/live-audio-output');
+
+  const notAllowedErr = Object.assign(new Error('play() failed because the user did not interact'), {
+    name: 'NotAllowedError',
+  });
+  const abortErr = Object.assign(new Error('play() request was interrupted'), {
+    name: 'AbortError',
+  });
+  assert.equal(isAudioAutoplayBlockedError(notAllowedErr), true);
+  assert.equal(isAudioAutoplayBlockedError(abortErr), false);
+  assert.equal(isAudioAutoplayBlockedError(null), false);
+
+  const prevDocument = (globalThis as { document?: unknown }).document;
+  const prevWindow = (globalThis as { window?: unknown }).window;
+
+  let playOutcome: 'resolve' | 'not_allowed' | 'abort' = 'not_allowed';
+  let playCalls = 0;
+  let meterResumeCalls = 0;
+  let meterCtxState: AudioContextState = 'suspended';
+
+  const fakeAudioEl = {
+    autoplay: false,
+    playsInline: false,
+    muted: false,
+    volume: 1,
+    srcObject: null as unknown,
+    style: {} as Record<string, string>,
+    setAttribute: () => undefined,
+    play: () => {
+      playCalls += 1;
+      if (playOutcome === 'not_allowed') {
+        return Promise.reject(notAllowedErr);
+      }
+      if (playOutcome === 'abort') {
+        return Promise.reject(abortErr);
+      }
+      return Promise.resolve();
+    },
+    pause: () => undefined,
+    remove: () => undefined,
+  };
+
+  class FakeMeterAudioContext {
+    get state(): AudioContextState {
+      return meterCtxState;
+    }
+    resume() {
+      meterResumeCalls += 1;
+      meterCtxState = 'running';
+      return Promise.resolve();
+    }
+    createMediaStreamSource() {
+      return { connect: () => undefined, disconnect: () => undefined };
+    }
+    createAnalyser() {
+      return {
+        fftSize: 256,
+        smoothingTimeConstant: 0.5,
+        disconnect: () => undefined,
+        getFloatTimeDomainData: () => undefined,
+      };
+    }
+    close() {
+      meterCtxState = 'closed';
+      return Promise.resolve();
+    }
+  }
+
+  (globalThis as { document?: unknown }).document = {
+    body: { appendChild: () => undefined },
+    createElement: (tag: string) => {
+      assert.equal(tag, 'audio');
+      return fakeAudioEl;
+    },
+  };
+  (globalThis as { window?: unknown }).window = {
+    AudioContext: FakeMeterAudioContext,
+  };
+
+  try {
+    const blockedEvents: Array<{ blocked: boolean; errName?: string }> = [];
+    const sink = new WebRtcAudioPlaybackSink(0.85, {
+      onPlaybackBlockedChange: (blocked, err) => {
+        blockedEvents.push({
+          blocked,
+          errName: err && typeof err === 'object' ? String((err as { name?: unknown }).name) : undefined,
+        });
+      },
+    });
+    assert.equal(sink.isPlaybackBlocked, false);
+    assert.equal(sink.audioElement, fakeAudioEl as unknown as HTMLAudioElement);
+
+    // 1. NotAllowedError on attachRemoteStream marks playback blocked and notifies callback
+    playOutcome = 'not_allowed';
+    sink.attachRemoteStream({} as MediaStream);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(playCalls, 1);
+    assert.equal(sink.isPlaybackBlocked, true);
+    assert.deepEqual(blockedEvents, [{ blocked: true, errName: 'NotAllowedError' }]);
+
+    // 2. resumeBlockedVoicePlayback retries audioEl.play() + resumes suspended AudioContexts
+    playOutcome = 'resolve';
+    meterCtxState = 'suspended';
+    let fallbackResumeCalls = 0;
+    const fakeFallbackCtx = {
+      state: 'suspended' as AudioContextState,
+      resume: () => {
+        fallbackResumeCalls += 1;
+        fakeFallbackCtx.state = 'running';
+        return Promise.resolve();
+      },
+    };
+    const recovered = await resumeBlockedVoicePlayback({
+      webrtcSink: sink,
+      audioContexts: [fakeFallbackCtx],
+    });
+    assert.equal(recovered, true);
+    assert.equal(playCalls, 2);
+    assert.equal(fallbackResumeCalls, 1);
+    assert.ok(meterResumeCalls >= 1);
+    assert.equal(sink.isPlaybackBlocked, false);
+    assert.deepEqual(blockedEvents, [
+      { blocked: true, errName: 'NotAllowedError' },
+      { blocked: false, errName: undefined },
+    ]);
+
+    // 3. Non-NotAllowedError rejections (e.g. AbortError) do not trigger blocked CTA
+    playOutcome = 'abort';
+    sink.attachRemoteStream({} as MediaStream);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(sink.isPlaybackBlocked, false);
+
+    // 4. dispose() clears blocked state automatically when voice session stops
+    playOutcome = 'not_allowed';
+    sink.attachRemoteStream({} as MediaStream);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(sink.isPlaybackBlocked, true);
+    sink.dispose();
+    assert.equal(sink.isPlaybackBlocked, false);
+    assert.equal(blockedEvents.at(-1)?.blocked, false);
+  } finally {
+    (globalThis as { document?: unknown }).document = prevDocument;
+    (globalThis as { window?: unknown }).window = prevWindow;
+  }
+});
+
+test('SpiritOrbDock renders one-click audio unlock CTA when live playback is blocked and hides it once cleared', async () => {
+  const { I18nProvider } = await import('../src/i18n');
+  const { SpiritOrbDock } = await import('../src/managed-agent/SpiritOrbDock');
+
+  const noop = () => {};
+  const baseProps = {
+    visible: true,
+    configured: true,
+    session: null,
+    streaming: null,
+    lastError: null,
+    liveVoiceActive: true,
+    voiceLevel: 0.4,
+    liveVoiceStatus: 'speaking' as const,
+    useSubtitlePortal: false,
+    initialStage: 'orb' as const,
+    onSendPrompt: noop,
+    onCancel: noop,
+    onAnswerQuestion: noop,
+    onCreateNewSession: noop,
+    onOpenFullActivitySession: noop,
+    onOpenAgentSettings: noop,
+  };
+
+  const blockedHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(SpiritOrbDock, {
+        ...baseProps,
+        liveAudioPlaybackBlocked: true,
+      }),
+    ),
+  );
+  assert.match(blockedHtml, /hi0-spirit-dock__voice-alert--audio-unlock/);
+  assert.match(blockedHtml, /Enable Audio/);
+
+  const unblockedHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(SpiritOrbDock, {
+        ...baseProps,
+        liveAudioPlaybackBlocked: false,
+      }),
+    ),
+  );
+  assert.doesNotMatch(unblockedHtml, /hi0-spirit-dock__voice-alert--audio-unlock/);
+  assert.doesNotMatch(unblockedHtml, /Enable Audio/);
+});
+
+test('shouldSendBootstrapAudioReady defers bootstrap.audio_ready on WebRTC until both live.ready and onReadyToListen occur', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { dirname, resolve } = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const { shouldSendBootstrapAudioReady } = await import('../src/managed-agent/useLiveDuplexVoice');
+
+  // WebRTC: must wait for BOTH liveReady AND webrtcReadyToListen
+  assert.equal(
+    shouldSendBootstrapAudioReady({
+      bootstrapActive: true,
+      transport: 'webrtc',
+      liveReady: false,
+      webrtcReadyToListen: false,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldSendBootstrapAudioReady({
+      bootstrapActive: true,
+      transport: 'webrtc',
+      liveReady: true,
+      webrtcReadyToListen: false,
+    }),
+    false,
+    'WebRTC must NOT emit bootstrap.audio_ready on live.ready before interaction.connected',
+  );
+  assert.equal(
+    shouldSendBootstrapAudioReady({
+      bootstrapActive: true,
+      transport: 'webrtc',
+      liveReady: false,
+      webrtcReadyToListen: true,
+    }),
+    false,
+    'WebRTC must NOT emit bootstrap.audio_ready on interaction.connected before live.ready',
+  );
+  assert.equal(
+    shouldSendBootstrapAudioReady({
+      bootstrapActive: true,
+      transport: 'webrtc',
+      liveReady: true,
+      webrtcReadyToListen: true,
+    }),
+    true,
+    'WebRTC emits bootstrap.audio_ready once both live.ready and onReadyToListen have occurred',
+  );
+  assert.equal(
+    shouldSendBootstrapAudioReady({
+      bootstrapActive: true,
+      transport: 'webrtc',
+      liveReady: true,
+      webrtcReadyToListen: true,
+      renegotiated: true,
+    }),
+    false,
+    'WebRTC renegotiation must NOT re-emit bootstrap.audio_ready',
+  );
+  assert.equal(
+    shouldSendBootstrapAudioReady({
+      bootstrapActive: false,
+      transport: 'webrtc',
+      liveReady: true,
+      webrtcReadyToListen: true,
+    }),
+    false,
+    'Non-bootstrap sessions must never emit bootstrap.audio_ready',
+  );
+
+  // WebSocket: emits once live.ready arrives without waiting for webrtcReadyToListen
+  assert.equal(
+    shouldSendBootstrapAudioReady({
+      bootstrapActive: true,
+      transport: 'websocket',
+      liveReady: true,
+      webrtcReadyToListen: false,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldSendBootstrapAudioReady({
+      bootstrapActive: true,
+      transport: 'websocket',
+      liveReady: false,
+      webrtcReadyToListen: false,
+    }),
+    false,
+  );
+
+  // Verify hook wiring in useLiveDuplexVoice.ts:
+  // - nextWs.onopen skips bootstrap.audio_ready on WebRTC
+  // - live.ready and onReadyToListen both gate bootstrap.audio_ready via shouldSendBootstrapAudioReady
+  const here = dirname(fileURLToPath(import.meta.url));
+  const voiceSrc = readFileSync(
+    resolve(here, '../src/managed-agent/useLiveDuplexVoice.ts'),
+    'utf8',
+  );
+  assert.ok(
+    voiceSrc.includes("if (bootstrapActiveRef.current && transportModeRef.current !== 'webrtc')"),
+    'ws.onopen must not send bootstrap.audio_ready on WebRTC',
+  );
+  const liveReadyIdx = voiceSrc.indexOf("case 'live.ready':");
+  const audioOutputIdx = voiceSrc.indexOf("case 'audio.output':", liveReadyIdx);
+  assert.ok(liveReadyIdx >= 0 && audioOutputIdx > liveReadyIdx);
+  const liveReadyBlock = voiceSrc.slice(liveReadyIdx, audioOutputIdx);
+  assert.ok(
+    liveReadyBlock.includes('shouldSendBootstrapAudioReady('),
+    'live.ready must gate bootstrap.audio_ready through shouldSendBootstrapAudioReady',
+  );
+  const readyToListenIdx = voiceSrc.indexOf('onReadyToListen:');
+  const fallbackNeededIdx = voiceSrc.indexOf('onFallbackNeeded:', readyToListenIdx);
+  assert.ok(readyToListenIdx >= 0 && fallbackNeededIdx > readyToListenIdx);
+  const readyToListenBlock = voiceSrc.slice(readyToListenIdx, fallbackNeededIdx);
+  assert.ok(
+    readyToListenBlock.includes('shouldSendBootstrapAudioReady('),
+    'onReadyToListen must emit deferred bootstrap.audio_ready through shouldSendBootstrapAudioReady',
+  );
+  assert.ok(
+    readyToListenBlock.includes("sendJsonSafe({ type: 'bootstrap.audio_ready' })"),
+    'onReadyToListen must send bootstrap.audio_ready when both live.ready and interaction.connected are true',
+  );
+});

@@ -88,9 +88,15 @@ html[data-os="windows"] body {
 
 /* Visible focus everywhere; the baseline keeps navigation minimal, so keyboard
    reachability is the main way to move without a pointer. */
+.hi0-focus-ring:focus-visible,
+.hi0-focus-ring-within:focus-within:has(:focus-visible),
 :focus-visible {
   outline: var(--hi0-focus-ring-width, 2px) solid var(--hi0-focus-ring, var(--hi0-accent));
   outline-offset: var(--hi0-focus-ring-offset, 2px);
+}
+
+.hi0-focus-ring-within:focus-within:has(:focus-visible) :is(input, textarea):focus-visible {
+  outline: none;
 }
 
 @media (forced-colors: active) {
@@ -98,6 +104,8 @@ html[data-os="windows"] body {
     --hi0-focus-ring: Highlight;
   }
 
+  .hi0-focus-ring:focus-visible,
+  .hi0-focus-ring-within:focus-within:has(:focus-visible),
   :focus-visible {
     outline: var(--hi0-focus-ring-width, 2px) solid Highlight;
     outline-offset: var(--hi0-focus-ring-offset, 2px);
@@ -133,6 +141,38 @@ textarea {
   clip-path: inset(50%);
   white-space: nowrap;
   border: 0;
+}
+
+/* Shared 24x24 CSS px minimum hit-target utility (WCAG 2.2 SC 2.5.8 / Technique C42). */
+.hi0-icon-hit-24 {
+  min-width: var(--hi0-target-min, 24px);
+  min-height: var(--hi0-target-min, 24px);
+  display: inline-grid;
+  place-items: center;
+}
+
+.hi0-icon-hit-24[hidden] {
+  display: none;
+}
+
+/* Optional modifier that keeps a compact visual icon box while expanding the
+   interactive pointer target to at least 24x24 CSS px via a centered ::after. */
+.hi0-icon-hit-24--pseudo {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+}
+
+.hi0-icon-hit-24--pseudo::after {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  min-width: var(--hi0-target-min, 24px);
+  min-height: var(--hi0-target-min, 24px);
+  width: max(100%, var(--hi0-target-min, 24px));
+  height: max(100%, var(--hi0-target-min, 24px));
 }
 
 @media (prefers-reduced-motion: reduce) {
