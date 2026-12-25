@@ -5,7 +5,7 @@ import {
   buildRecallHistoryParametersSchema,
   buildRememberPreferenceParametersSchema,
 } from './tool-schemas.js';
-import { redactSecrets } from './untrusted.js';
+import { redactSecrets } from './secret-redaction.js';
 import type {
   ForgetUserProfileResult,
   ManagedHistoryRecallItem,
