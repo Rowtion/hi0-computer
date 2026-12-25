@@ -937,6 +937,7 @@ interface TrackedTab {
   url: string;
   canGoBack: boolean;
   canGoForward: boolean;
+  historyDirty?: boolean;
   loading?: boolean;
   mainFrameId?: string;
   loadingTimer?: ReturnType<typeof setTimeout>;
@@ -1743,6 +1744,7 @@ export class HostBrowserManager {
             url: info.url ?? 'about:blank',
             canGoBack: false,
             canGoForward: false,
+            historyDirty: true,
           });
         }
         if (!this.targetToSession.has(info.targetId)) {
@@ -2214,6 +2216,7 @@ export class HostBrowserManager {
               url: info.url ?? 'about:blank',
               canGoBack: false,
               canGoForward: false,
+              historyDirty: true,
             });
             if (!this.activeTabId) {
               this.activeTabId = info.targetId;
@@ -2242,11 +2245,15 @@ export class HostBrowserManager {
           }
           const existing = this.tabs.get(info.targetId);
           if (existing) {
+            const nextUrl = info.url ?? existing.url;
+            const urlChanged = existing.url !== nextUrl;
             const changed =
-              existing.title !== (info.title ?? existing.title) ||
-              existing.url !== (info.url ?? existing.url);
+              existing.title !== (info.title ?? existing.title) || urlChanged;
             existing.title = info.title ?? existing.title;
-            existing.url = info.url ?? existing.url;
+            existing.url = nextUrl;
+            if (urlChanged) {
+              existing.historyDirty = true;
+            }
             if (changed) this.emitState();
           } else {
             this.tabs.set(info.targetId, {
@@ -2255,6 +2262,7 @@ export class HostBrowserManager {
               url: info.url ?? 'about:blank',
               canGoBack: false,
               canGoForward: false,
+              historyDirty: true,
             });
             this.emitState();
           }
@@ -2366,6 +2374,7 @@ export class HostBrowserManager {
               tab.mainFrameId = frame.id;
             }
             tab.url = frame.url;
+            tab.historyDirty = true;
             this.diagnostics.onTopFrameNavigated(tid);
             void this.refreshTabHistoryFlags(tid).finally(() => this.emitState());
           }
@@ -2380,6 +2389,7 @@ export class HostBrowserManager {
           const tab = this.tabs.get(tid);
           if (tab) {
             tab.url = url;
+            tab.historyDirty = true;
             void this.refreshTabHistoryFlags(tid).finally(() => this.emitState());
           }
         }
@@ -2525,6 +2535,7 @@ export class HostBrowserManager {
             url: info.url ?? 'about:blank',
             canGoBack: false,
             canGoForward: false,
+            historyDirty: true,
           });
         }
         if (!this.activeTabId) {
@@ -2739,8 +2750,9 @@ export class HostBrowserManager {
       tab.canGoForward = idx >= 0 && idx < entries.length - 1;
       if (current?.url && !tab.url) tab.url = current.url;
       if (current?.title && !tab.title) tab.title = current.title;
+      tab.historyDirty = false;
     } catch {
-      // Ignore transient navigation/close errors
+      // Ignore transient navigation/close errors; keep historyDirty=true to retry later
     }
   }
 
@@ -2946,8 +2958,12 @@ export class HostBrowserManager {
       for (const target of liveTargets) {
         const existing = this.tabs.get(target.targetId);
         if (existing) {
+          const urlChanged = existing.url !== target.url;
           existing.title = target.title;
           existing.url = target.url;
+          if (urlChanged) {
+            existing.historyDirty = true;
+          }
         } else {
           this.tabs.set(target.targetId, {
             targetId: target.targetId,
@@ -2955,13 +2971,19 @@ export class HostBrowserManager {
             url: target.url,
             canGoBack: false,
             canGoForward: false,
+            historyDirty: true,
           });
         }
       }
       if (this.activeTabId && !this.tabs.has(this.activeTabId)) {
         this.activeTabId = (this.tabs.keys().next().value as string | undefined) ?? null;
       }
-      await Promise.all([...this.tabs.keys()].map((tid) => this.refreshTabHistoryFlags(tid)));
+      const dirtyTabIds = [...this.tabs.entries()]
+        .filter(([, tab]) => tab.historyDirty !== false)
+        .map(([tid]) => tid);
+      if (dirtyTabIds.length > 0) {
+        await Promise.all(dirtyTabIds.map((tid) => this.refreshTabHistoryFlags(tid)));
+      }
     } catch {
       // Use cached state if reconciling races with close
     }
@@ -3037,7 +3059,10 @@ export class HostBrowserManager {
       if (targetUrl !== 'about:blank') {
         await this.sendRaw('Page.navigate', { url: targetUrl }, sessionId);
         const tab = this.tabs.get(targetId);
-        if (tab) tab.url = targetUrl;
+        if (tab) {
+          tab.url = targetUrl;
+          tab.historyDirty = true;
+        }
       }
     } else {
       // Always spawn new tabs at about:blank first so installTargetSecurityFence attaches and
@@ -3061,13 +3086,17 @@ export class HostBrowserManager {
           url: targetUrl,
           canGoBack: false,
           canGoForward: false,
+          historyDirty: true,
         });
       }
       const sessionId = await this.waitForTargetSession(targetId);
       if (targetUrl !== 'about:blank') {
         await this.sendRaw('Page.navigate', { url: targetUrl }, sessionId);
         const tab = this.tabs.get(targetId);
-        if (tab) tab.url = targetUrl;
+        if (tab) {
+          tab.url = targetUrl;
+          tab.historyDirty = true;
+        }
       }
     }
 
@@ -3269,6 +3298,7 @@ export class HostBrowserManager {
       const tab = this.tabs.get(resolvedTid);
       if (tab) {
         tab.url = checked.url;
+        tab.historyDirty = true;
         if (navRes.frameId) {
           tab.mainFrameId = navRes.frameId;
         }
@@ -3383,6 +3413,9 @@ export class HostBrowserManager {
           { entryId: entry.id },
           sessionId,
         );
+        if (tab) {
+          tab.historyDirty = true;
+        }
         await this.refreshTabHistoryFlags(resolvedTid);
         this.emitState();
         return { ok: true, backend: 'host-cdp', action };

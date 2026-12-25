@@ -3009,3 +3009,401 @@ test('HostBrowserManager: notifyFrameSubscriberReady wakes deferred CDP ACKs imm
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('HostBrowserManager caches tab history flags across listTabs/newTab/activateTab/closeTab and avoids stalling on a slow background tab', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-hb-hist-cache-'));
+  const profileDir = join(root, 'profile');
+  const downloadsDir = join(root, 'downloads');
+  mkdirSync(profileDir, { recursive: true });
+  mkdirSync(downloadsDir, { recursive: true });
+
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise<void>((r) => wss.once('listening', () => r()));
+  const cdpPort = (wss.address() as AddressInfo).port;
+  const targets = new Map<string, { targetId: string; title: string; url: string }>();
+  for (let i = 1; i <= 10; i += 1) {
+    targets.set(`T${i}`, {
+      targetId: `T${i}`,
+      title: `Tab ${i}`,
+      url: `https://tab-${i}.example/`,
+    });
+  }
+  let targetCounter = 10;
+  let stallTab10 = false;
+  let historyRpcCount = 0;
+  const historyRpcSessions: string[] = [];
+  const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
+
+  wss.on('connection', (ws) => {
+    ws.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString('utf8')) as {
+        id?: number;
+        method?: string;
+        sessionId?: string;
+        params?: Record<string, unknown>;
+      };
+      if (msg.method === 'Target.getTargets') {
+        const infos = [...targets.values()].map((t) => ({
+          targetId: t.targetId,
+          type: 'page',
+          title: t.title,
+          url: t.url,
+        }));
+        ws.send(JSON.stringify({ id: msg.id, result: { targetInfos: infos } }));
+        return;
+      }
+      if (msg.method === 'Target.attachToTarget') {
+        const tid = String(msg.params?.targetId ?? 'T1');
+        ws.send(JSON.stringify({ id: msg.id, result: { sessionId: `S-${tid}` } }));
+        return;
+      }
+      if (msg.method === 'Target.createTarget') {
+        targetCounter += 1;
+        const tid = `T${targetCounter}`;
+        const sid = `S-${tid}`;
+        targets.set(tid, { targetId: tid, title: `Tab ${targetCounter}`, url: 'about:blank' });
+        ws.send(JSON.stringify({ id: msg.id, result: { targetId: tid } }));
+        ws.send(
+          JSON.stringify({
+            method: 'Target.attachedToTarget',
+            params: {
+              sessionId: sid,
+              targetInfo: { targetId: tid, type: 'page', title: `Tab ${targetCounter}`, url: 'about:blank' },
+              waitingForDebugger: false,
+            },
+          }),
+        );
+        return;
+      }
+      if (msg.method === 'Target.closeTarget') {
+        const tid = String(msg.params?.targetId ?? '');
+        targets.delete(tid);
+        ws.send(JSON.stringify({ id: msg.id, result: { success: true } }));
+        ws.send(JSON.stringify({ method: 'Target.targetDestroyed', params: { targetId: tid } }));
+        return;
+      }
+      if (msg.method === 'Page.navigate') {
+        const tid = msg.sessionId?.replace(/^S-/, '') ?? '';
+        const nextUrl = String(msg.params?.url ?? 'about:blank');
+        const entry = targets.get(tid);
+        if (entry) {
+          entry.url = nextUrl;
+        }
+        ws.send(JSON.stringify({ id: msg.id, result: { frameId: `F-${tid}` } }));
+        return;
+      }
+      if (msg.method === 'Page.getNavigationHistory') {
+        historyRpcCount += 1;
+        historyRpcSessions.push(msg.sessionId ?? '');
+        const tid = msg.sessionId?.replace(/^S-/, '') ?? 'T1';
+        const url = targets.get(tid)?.url ?? 'about:blank';
+        const respond = () => {
+          if (ws.readyState === ws.OPEN) {
+            ws.send(
+              JSON.stringify({
+                id: msg.id,
+                result: { currentIndex: 0, entries: [{ id: 1, url, title: targets.get(tid)?.title ?? '' }] },
+              }),
+            );
+          }
+        };
+        if (stallTab10 && msg.sessionId === 'S-T10') {
+          const timer = setTimeout(() => {
+            pendingTimers.delete(timer);
+            respond();
+          }, 2_500);
+          pendingTimers.add(timer);
+        } else {
+          respond();
+        }
+        return;
+      }
+      ws.send(JSON.stringify({ id: msg.id, result: {} }));
+    });
+  });
+
+  let fakeAlive = true;
+  const mgr = new HostBrowserManager({
+    profileDir,
+    downloadsDir,
+    spaceDir: join(root, 'space'),
+    egressBrowserPort: 19999,
+    binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+    viewport: { width: 1280, height: 800, dpr: 1 },
+    launchImpl: async (opts) => {
+      fakeAlive = true;
+      return {
+        binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+        pid: 33446,
+        wsUrl: `ws://127.0.0.1:${cdpPort}`,
+        debugPort: cdpPort,
+        profileDir: opts.profileDir,
+        process: {} as unknown as import('node:child_process').ChildProcess,
+        isAlive: () => fakeAlive,
+        stop: async () => {
+          fakeAlive = false;
+        },
+        onExit: () => () => undefined,
+      };
+    },
+  });
+
+  try {
+    await mgr.ensureStarted();
+    // Initial discovery populates history flags for all 10 tabs.
+    const initial = await mgr.listTabs();
+    assert.equal(initial.tabs.length, 10);
+
+    // Now simulate a 2,500ms stalled background tab (T10) and reset counters.
+    stallTab10 = true;
+    historyRpcCount = 0;
+    historyRpcSessions.length = 0;
+
+    const start = performance.now();
+    const list1 = await mgr.listTabs();
+    const list2 = await mgr.listTabs();
+    const activated = await mgr.activateTab('T2');
+    const created = await mgr.newTab('https://opened-fresh.example/');
+    assert.equal(created.ok, true);
+    assert.ok(created.tab?.targetId);
+    const closed = await mgr.closeTab(created.tab.targetId);
+    const elapsedMs = performance.now() - start;
+
+    console.log(
+      `[bench:host-browser-history-cache] elapsedMs=${elapsedMs.toFixed(2)} historyRpcCount=${historyRpcCount} sessions=${JSON.stringify(historyRpcSessions)}`,
+    );
+
+    assert.equal(list1.tabs.length, 10);
+    assert.equal(list2.tabs.length, 10);
+    assert.equal(activated.activeTabId, 'T2');
+    assert.equal(closed.tabs.length, 10);
+
+    // Unchanged tabs T1..T10 must receive ZERO Page.getNavigationHistory RPCs.
+    const unchangedTabCalls = historyRpcSessions.filter((sid) => sid !== `S-${created.tab?.targetId}`);
+    assert.equal(
+      unchangedTabCalls.length,
+      0,
+      `Expected 0 Page.getNavigationHistory RPCs for unchanged tabs, got ${unchangedTabCalls.length}: ${JSON.stringify(unchangedTabCalls)}`,
+    );
+    assert.ok(
+      elapsedMs < 1_000,
+      `Expected operations to complete without 2,500ms background-tab stall, took ${elapsedMs.toFixed(2)}ms`,
+    );
+  } finally {
+    for (const timer of pendingTimers) clearTimeout(timer);
+    pendingTimers.clear();
+    await mgr.stop();
+    await new Promise<void>((r) => wss.close(() => r()));
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('HostBrowserManager keeps canGoBack/canGoForward accurate across Page.frameNavigated, Page.navigatedWithinDocument, navigate, history, and transient errors', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-hb-hist-accuracy-'));
+  const profileDir = join(root, 'profile');
+  const downloadsDir = join(root, 'downloads');
+  mkdirSync(profileDir, { recursive: true });
+  mkdirSync(downloadsDir, { recursive: true });
+
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise<void>((r) => wss.once('listening', () => r()));
+  const cdpPort = (wss.address() as AddressInfo).port;
+  let activeSocket: import('ws').WebSocket | null = null;
+  let targetUrl = 'about:blank';
+  let historyEntries: Array<{ id: number; url: string; title: string }> = [
+    { id: 1, url: 'about:blank', title: '' },
+  ];
+  let currentIndex = 0;
+  let nextEntryId = 2;
+  let failNextHistoryOnce = false;
+  let historyRpcCount = 0;
+
+  wss.on('connection', (ws) => {
+    activeSocket = ws;
+    ws.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString('utf8')) as {
+        id?: number;
+        method?: string;
+        sessionId?: string;
+        params?: Record<string, unknown>;
+      };
+      if (msg.method === 'Target.getTargets') {
+        ws.send(
+          JSON.stringify({
+            id: msg.id,
+            result: {
+              targetInfos: [{ targetId: 'T1', type: 'page', title: 'Tab 1', url: targetUrl }],
+            },
+          }),
+        );
+        return;
+      }
+      if (msg.method === 'Target.attachToTarget') {
+        ws.send(JSON.stringify({ id: msg.id, result: { sessionId: 'S-T1' } }));
+        return;
+      }
+      if (msg.method === 'Page.navigate') {
+        const nextUrl = String(msg.params?.url ?? 'about:blank');
+        targetUrl = nextUrl;
+        historyEntries = historyEntries.slice(0, currentIndex + 1);
+        historyEntries.push({ id: nextEntryId++, url: nextUrl, title: nextUrl });
+        currentIndex = historyEntries.length - 1;
+        ws.send(JSON.stringify({ id: msg.id, result: { frameId: 'F-T1' } }));
+        return;
+      }
+      if (msg.method === 'Page.navigateToHistoryEntry') {
+        const entryId = Number(msg.params?.entryId ?? 0);
+        const foundIdx = historyEntries.findIndex((e) => e.id === entryId);
+        if (foundIdx >= 0) {
+          currentIndex = foundIdx;
+          targetUrl = historyEntries[foundIdx]!.url;
+        }
+        ws.send(JSON.stringify({ id: msg.id, result: {} }));
+        return;
+      }
+      if (msg.method === 'Page.getNavigationHistory') {
+        historyRpcCount += 1;
+        if (failNextHistoryOnce) {
+          failNextHistoryOnce = false;
+          ws.send(JSON.stringify({ id: msg.id, error: { code: -32000, message: 'Transient renderer busy' } }));
+          return;
+        }
+        ws.send(
+          JSON.stringify({
+            id: msg.id,
+            result: { currentIndex, entries: historyEntries },
+          }),
+        );
+        return;
+      }
+      ws.send(JSON.stringify({ id: msg.id, result: {} }));
+    });
+  });
+
+  let fakeAlive = true;
+  const mgr = new HostBrowserManager({
+    profileDir,
+    downloadsDir,
+    spaceDir: join(root, 'space'),
+    egressBrowserPort: 19999,
+    binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+    viewport: { width: 1280, height: 800, dpr: 1 },
+    launchImpl: async (opts) => {
+      fakeAlive = true;
+      return {
+        binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+        pid: 33447,
+        wsUrl: `ws://127.0.0.1:${cdpPort}`,
+        debugPort: cdpPort,
+        profileDir: opts.profileDir,
+        process: {} as unknown as import('node:child_process').ChildProcess,
+        isAlive: () => fakeAlive,
+        stop: async () => {
+          fakeAlive = false;
+        },
+        onExit: () => () => undefined,
+      };
+    },
+  });
+
+  try {
+    await mgr.ensureStarted();
+    let list = await mgr.listTabs();
+    assert.equal(list.tabs[0]?.canGoBack, false);
+    assert.equal(list.tabs[0]?.canGoForward, false);
+
+    // 1. navigate() updates history flags
+    await mgr.navigate('T1', 'https://a.example/');
+    list = await mgr.listTabs();
+    assert.equal(list.tabs[0]?.canGoBack, false);
+    assert.equal(list.tabs[0]?.canGoForward, false);
+
+    await mgr.navigate('T1', 'https://b.example/');
+    list = await mgr.listTabs();
+    assert.equal(list.tabs[0]?.canGoBack, true);
+    assert.equal(list.tabs[0]?.canGoForward, false);
+
+    // 2. history('back') and history('forward') update history flags
+    const backRes = await mgr.history('T1', 'back');
+    assert.equal(backRes.ok, true);
+    list = await mgr.listTabs();
+    assert.equal(list.tabs[0]?.canGoBack, false);
+    assert.equal(list.tabs[0]?.canGoForward, true);
+
+    const fwdRes = await mgr.history('T1', 'forward');
+    assert.equal(fwdRes.ok, true);
+    list = await mgr.listTabs();
+    assert.equal(list.tabs[0]?.canGoBack, true);
+    assert.equal(list.tabs[0]?.canGoForward, false);
+
+    // 3. Page.frameNavigated refreshes history flags reactively; subsequent listTabs issues 0 RPCs
+    targetUrl = 'https://c.example/';
+    historyEntries.push({ id: nextEntryId++, url: targetUrl, title: targetUrl });
+    currentIndex = historyEntries.length - 1;
+    activeSocket!.send(
+      JSON.stringify({
+        method: 'Page.frameNavigated',
+        sessionId: 'S-T1',
+        params: { frame: { id: 'F-T1', url: targetUrl } },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    const countBeforeList1 = historyRpcCount;
+    list = await mgr.listTabs();
+    assert.equal(list.tabs[0]?.url, 'https://c.example/');
+    assert.equal(list.tabs[0]?.canGoBack, true);
+    assert.equal(list.tabs[0]?.canGoForward, false);
+    assert.equal(historyRpcCount, countBeforeList1, 'listTabs must skip clean tab after Page.frameNavigated');
+
+    // 4. Page.navigatedWithinDocument refreshes history flags reactively
+    targetUrl = 'https://c.example/#section';
+    historyEntries.push({ id: nextEntryId++, url: targetUrl, title: targetUrl });
+    currentIndex = historyEntries.length - 1;
+    activeSocket!.send(
+      JSON.stringify({
+        method: 'Page.navigatedWithinDocument',
+        sessionId: 'S-T1',
+        params: { url: targetUrl },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    const countBeforeList2 = historyRpcCount;
+    list = await mgr.listTabs();
+    assert.equal(list.tabs[0]?.url, 'https://c.example/#section');
+    assert.equal(list.tabs[0]?.canGoBack, true);
+    assert.equal(list.tabs[0]?.canGoForward, false);
+    assert.equal(
+      historyRpcCount,
+      countBeforeList2,
+      'listTabs must skip clean tab after Page.navigatedWithinDocument',
+    );
+
+    // 5. Transient error in refreshTabHistoryFlags leaves historyDirty=true so next listTabs retries
+    failNextHistoryOnce = true;
+    targetUrl = 'https://d.example/';
+    historyEntries = [{ id: nextEntryId++, url: targetUrl, title: targetUrl }];
+    currentIndex = 0;
+    activeSocket!.send(
+      JSON.stringify({
+        method: 'Page.frameNavigated',
+        sessionId: 'S-T1',
+        params: { frame: { id: 'F-T1', url: targetUrl } },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    // First refresh failed transiently, so listTabs must retry and update canGoBack -> false
+    const countBeforeRetry = historyRpcCount;
+    list = await mgr.listTabs();
+    assert.equal(
+      historyRpcCount,
+      countBeforeRetry + 1,
+      'listTabs must retry Page.getNavigationHistory after a transient failure',
+    );
+    assert.equal(list.tabs[0]?.canGoBack, false);
+    assert.equal(list.tabs[0]?.canGoForward, false);
+  } finally {
+    await mgr.stop();
+    await new Promise<void>((r) => wss.close(() => r()));
+    rmSync(root, { recursive: true, force: true });
+  }
+});
