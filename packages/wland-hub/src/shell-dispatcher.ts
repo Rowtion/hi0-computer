@@ -8,14 +8,14 @@ export const SHELL_STDOUT_PREFIX = '__HI0_SH_STDOUT__ ';
 export const SHELL_STDERR_PREFIX = '__HI0_SH_STDERR__ ';
 export const SHELL_EXIT_PREFIX = '__HI0_SH_EXIT__ ';
 
-const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60_000;
+const DEFAULT_IDLE_TIMEOUT_MS = 30 * 60_000;
 const DEFAULT_BOOT_TIMEOUT_MS = 12_000;
 const DEFAULT_PROXY_ENV_PATH = '/run/hi0-proxy.env';
 const MAX_LINE_BUF_CHARS = 4 * 1024 * 1024;
 const STDIN_CHUNK_BYTES = 64 * 1024;
 
 export interface ShellDispatcherOptions {
-  /** Idle inactivity timeout before reaping the persistent supervisor (default: 5 minutes). */
+  /** Idle inactivity timeout before reaping the persistent supervisor (default: 30 minutes). */
   idleTimeoutMs?: number;
   /** Startup timeout waiting for supervisor ready frame (default: 12 seconds). */
   bootTimeoutMs?: number;
@@ -730,6 +730,23 @@ export class ShellDispatcher {
         }
       }, 1_200);
       run.abortFallbackTimer.unref();
+    }
+  }
+
+  /**
+   * Eagerly boots the persistent shell supervisor in the background so the first
+   * `execShell` call avoids cold-start latency. Swallows startup errors so background
+   * warmup never crashes the hub.
+   */
+  async warmup(): Promise<void> {
+    if (this.closed) return;
+    try {
+      await this.ensureReady();
+      if (!this.closed && this.runs.size === 0) {
+        this.scheduleIdleReap();
+      }
+    } catch {
+      // Non-fatal: next execute() will retry ensureReady() on demand
     }
   }
 

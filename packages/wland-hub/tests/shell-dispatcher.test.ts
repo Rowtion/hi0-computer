@@ -8,6 +8,7 @@ import { performance } from 'node:perf_hooks';
 import test from 'node:test';
 import { promisify } from 'node:util';
 import { DockerVmDriver } from '../src/docker-vm-driver.js';
+import { createHubServer } from '../src/server.js';
 import {
   AppleContainerVmDriver,
   ShellDispatcher,
@@ -543,14 +544,28 @@ test('BaseHttpGuestVmDriver.status() caches healthy readiness within TTL and inv
     assert.equal(s4.vmRunning, true);
     assert.equal(healthSrv.getHealthCalls(), 2, 'Expired readiness cache must re-probe GET /health');
 
-    // 3. Lifecycle transition (restart) invalidates readiness cache and resets shell dispatcher immediately
-    const rBefore = await vm.execShell('echo before-restart');
+    // 3. Lifecycle transition (restart) invalidates readiness cache, tears down stale shell dispatcher,
+    //    and pre-warms a fresh supervisor once guest readiness succeeds
+    const rBefore = await vm.execShell('echo $PPID');
     assert.equal(rBefore.exitCode, 0);
+    const pidBeforeRestart = Number(rBefore.stdout.trim());
+    assert.ok(pidBeforeRestart > 0);
     assert.equal(vm.getShellDispatcherStats().alive, true);
+    assert.equal(vm.getShellDispatcherStats().spawns, 1);
 
     healthSrv.resetHealthCalls();
     await vm.restart();
-    assert.equal(vm.getShellDispatcherStats().alive, false, 'restart() must tear down stale shell dispatcher');
+    assert.equal(
+      await waitForPidDead(pidBeforeRestart),
+      true,
+      'restart() must tear down stale shell dispatcher process',
+    );
+    assert.equal(
+      vm.getShellDispatcherStats().spawns,
+      2,
+      'restart() must pre-warm a fresh shell supervisor once guest readiness succeeds',
+    );
+    assert.equal(vm.getShellDispatcherStats().alive, true);
     const callsDuringRestart = healthSrv.getHealthCalls();
     assert.ok(callsDuringRestart >= 1);
 
@@ -633,5 +648,275 @@ test('Benchmark: sequential warm ShellDispatcher dispatch latency is below 25ms 
     );
   } finally {
     dispatcher.close();
+  }
+});
+
+test('ShellDispatcher.warmup() pre-boots supervisor, deduplicates concurrent execute(), schedules idle reap, and respects close()', async () => {
+  const dispatcher = new ShellDispatcher(localPythonSpawnSpec, { idleTimeoutMs: 250 });
+  try {
+    // 1. warmup() boots supervisor without executing any command
+    await dispatcher.warmup();
+    assert.deepEqual(dispatcher.stats(), { spawns: 1, executions: 0, alive: true });
+
+    // Calling warmup() again while warm is a no-op
+    await dispatcher.warmup();
+    assert.deepEqual(dispatcher.stats(), { spawns: 1, executions: 0, alive: true });
+
+    // 2. Idle reap still fires after warmup() even with zero commands executed
+    await new Promise((r) => setTimeout(r, 450));
+    assert.equal(dispatcher.stats().alive, false, 'Warmed idle supervisor must be reaped after idleTimeoutMs');
+
+    // 3. Concurrent execute() during in-flight warmup() deduplicates onto a single supervisor spawn
+    const warmupPromise = dispatcher.warmup();
+    const execPromise = dispatcher.execute('echo dedup-ok', {
+      cwd: '/tmp',
+      timeoutMs: 10_000,
+      maxBytes: 1024 * 1024,
+    });
+    const [, res] = await Promise.all([warmupPromise, execPromise]);
+    assert.equal(res.exitCode, 0);
+    assert.equal(res.stdout.trim(), 'dedup-ok');
+    assert.equal(dispatcher.stats().spawns, 2, 'Concurrent warmup() + execute() must share one supervisor spawn');
+    assert.equal(dispatcher.stats().executions, 1);
+
+    // 4. warmup() after close() is a silent no-op
+    dispatcher.close();
+    await dispatcher.warmup();
+    assert.equal(dispatcher.stats().alive, false);
+    assert.equal(dispatcher.stats().spawns, 2);
+  } finally {
+    dispatcher.close();
+  }
+});
+
+test('ShellDispatcher.warmup() swallows boot errors and lets subsequent execute() retry on demand', async () => {
+  let attempt = 0;
+  const flakyDispatcher = new ShellDispatcher(
+    (runnerPyCode) => {
+      attempt += 1;
+      if (attempt === 1) {
+        return {
+          command: '/nonexistent/hi0-shell-warmup-fail-bin',
+          args: [],
+          env: process.env,
+        };
+      }
+      return localPythonSpawnSpec(runnerPyCode);
+    },
+    { idleTimeoutMs: 60_000, bootTimeoutMs: 2_000 },
+  );
+
+  try {
+    // Must not throw even though initial boot fails
+    await assert.doesNotReject(() => flakyDispatcher.warmup());
+    assert.equal(flakyDispatcher.stats().alive, false);
+    assert.equal(flakyDispatcher.stats().spawns, 1);
+
+    // Next execute() retries cleanly and succeeds
+    const res = await flakyDispatcher.execute('echo retried-ok', {
+      cwd: '/tmp',
+      timeoutMs: 10_000,
+      maxBytes: 1024 * 1024,
+    });
+    assert.equal(res.exitCode, 0);
+    assert.equal(res.stdout.trim(), 'retried-ok');
+    assert.equal(flakyDispatcher.stats().spawns, 2);
+    assert.equal(flakyDispatcher.stats().alive, true);
+  } finally {
+    flakyDispatcher.close();
+  }
+});
+
+test('ShellDispatcher and BaseHttpGuestVmDriver default idle timeout to 30 minutes', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-sh-ttl-'));
+  const dispatcher = new ShellDispatcher(localPythonSpawnSpec);
+  const vm = new AppleContainerVmDriver({ baseDataDir: dir });
+  try {
+    assert.equal(
+      (dispatcher as unknown as { idleTimeoutMs: number }).idleTimeoutMs,
+      30 * 60_000,
+      'ShellDispatcher default idleTimeoutMs must be 30 minutes',
+    );
+    assert.equal(
+      (vm as unknown as { shellDispatcherIdleTimeoutMs: number }).shellDispatcherIdleTimeoutMs,
+      30 * 60_000,
+      'BaseHttpGuestVmDriver default shellDispatcherIdleTimeoutMs must be 30 minutes',
+    );
+  } finally {
+    dispatcher.close();
+    vm.closeShellDispatcher();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('BaseHttpGuestVmDriver.warmupShellDispatcher() respects localMode, capability-locked spawn spec, and guest readiness hook', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-sh-vm-warm-'));
+  const healthSrv = await startCountingHealthServer(true);
+
+  const localVm = new LocalSupervisorAppleDriver({
+    baseDataDir: dir,
+    workspaceDir: join(dir, 'space-local'),
+    localMode: true,
+  });
+
+  class DisabledDispatcherDriver extends LocalSupervisorAppleDriver {
+    protected override canUsePersistentShellDispatcher(): boolean {
+      return false;
+    }
+  }
+  const disabledVm = new DisabledDispatcherDriver({
+    baseDataDir: dir,
+    workspaceDir: join(dir, 'space-disabled'),
+  });
+
+  const warmVm = new LocalSupervisorAppleDriver({
+    baseDataDir: dir,
+    workspaceDir: join(dir, 'space-warm'),
+    launcherPort: healthSrv.port,
+    execContainer: async (args) => {
+      if (args[0] === 'system' && args[1] === 'status') return 'running';
+      if (args[0] === 'list') return '[]';
+      return '';
+    },
+  });
+  warmVm.applyNetworkEgressPolicy = async (policy) => ({
+    ok: true,
+    firewallActive: true,
+    mode: policy.mode,
+    allowedDomains: policy.allowedDomains,
+    appliedAt: Date.now(),
+  });
+
+  try {
+    // 1. localMode is a no-op
+    await localVm.warmupShellDispatcher();
+    assert.equal(localVm.spawnSpecCalls.length, 0);
+    assert.deepEqual(localVm.getShellDispatcherStats(), { spawns: 0, executions: 0, alive: false });
+
+    // 2. canUsePersistentShellDispatcher() === false is a no-op
+    await disabledVm.warmupShellDispatcher();
+    assert.equal(disabledVm.spawnSpecCalls.length, 0);
+    assert.deepEqual(disabledVm.getShellDispatcherStats(), { spawns: 0, executions: 0, alive: false });
+
+    // 3. ensureRunning() -> waitForGuestReadyUnlocked() triggers warmupShellDispatcher() automatically
+    const st = await warmVm.ensureRunning();
+    assert.equal(st.waylandReady, true);
+    assert.equal(warmVm.spawnSpecCalls.length, 1);
+    assert.equal(warmVm.spawnSpecCalls[0]?.options?.cwd, '/workspace');
+    assert.equal(warmVm.spawnSpecCalls[0]?.options?.user, 'guiuser');
+    assert.equal(warmVm.spawnSpecCalls[0]?.options?.interactive, true);
+    assert.equal(warmVm.getShellDispatcherStats().spawns, 1);
+    assert.equal(warmVm.getShellDispatcherStats().alive, true);
+  } finally {
+    localVm.closeShellDispatcher();
+    disabledVm.closeShellDispatcher();
+    warmVm.closeShellDispatcher();
+    await healthSrv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('createHubServer calls vm.warmupShellDispatcher() on hub startup', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-hub-sh-warm-'));
+  let warmupCalls = 0;
+  let closeCalls = 0;
+
+  const hub = await createHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    baseDataDir: dir,
+    workspaceDir: join(dir, 'workspace'),
+    initialVmRunning: false,
+    vm: {
+      status: async () => ({
+        runtime: 'apple-container',
+        vmName: 'hi0-test',
+        image: 'hi0-test:latest',
+        vmRunning: false,
+        waylandReady: false,
+        workspaceDir: join(dir, 'workspace'),
+        apps: [],
+      }),
+      ensureRunning: async () => ({
+        runtime: 'apple-container',
+        vmName: 'hi0-test',
+        image: 'hi0-test:latest',
+        vmRunning: false,
+        waylandReady: false,
+        workspaceDir: join(dir, 'workspace'),
+        apps: [],
+      }),
+      launchApp: async () => ({ ok: false }),
+      reset: async () => ({
+        runtime: 'apple-container',
+        vmName: 'hi0-test',
+        image: 'hi0-test:latest',
+        vmRunning: false,
+        waylandReady: false,
+        workspaceDir: join(dir, 'workspace'),
+        apps: [],
+      }),
+      warmupShellDispatcher: async () => {
+        warmupCalls += 1;
+      },
+      closeShellDispatcher: () => {
+        closeCalls += 1;
+      },
+    },
+  });
+
+  try {
+    assert.equal(warmupCalls, 1, 'Hub startup must invoke vm.warmupShellDispatcher() once');
+  } finally {
+    await hub.close();
+    assert.ok(closeCalls >= 1, 'Hub shutdown must close the shell dispatcher');
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Pre-warmed first execShell() avoids cold-start supervisor boot latency', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-sh-first-lat-'));
+  const coldVm = new LocalSupervisorAppleDriver({
+    baseDataDir: dir,
+    workspaceDir: join(dir, 'space-cold'),
+    shellDispatcherIdleTimeoutMs: 60_000,
+  });
+  const warmVm = new LocalSupervisorAppleDriver({
+    baseDataDir: dir,
+    workspaceDir: join(dir, 'space-warm'),
+    shellDispatcherIdleTimeoutMs: 60_000,
+  });
+
+  try {
+    // Measure cold-start first command (includes supervisor Python + login-shell env boot)
+    const tCold0 = performance.now();
+    const coldRes = await coldVm.execShell('echo cold-first');
+    const coldFirstMs = performance.now() - tCold0;
+    assert.equal(coldRes.exitCode, 0);
+    assert.equal(coldRes.stdout.trim(), 'cold-first');
+
+    // Pre-warm supervisor, then measure first command latency
+    await warmVm.warmupShellDispatcher();
+    assert.deepEqual(warmVm.getShellDispatcherStats(), { spawns: 1, executions: 0, alive: true });
+
+    const tWarm0 = performance.now();
+    const warmRes = await warmVm.execShell('echo warm-first');
+    const warmFirstMs = performance.now() - tWarm0;
+    assert.equal(warmRes.exitCode, 0);
+    assert.equal(warmRes.stdout.trim(), 'warm-first');
+    assert.deepEqual(warmVm.getShellDispatcherStats(), { spawns: 1, executions: 1, alive: true });
+
+    assert.ok(
+      warmFirstMs < coldFirstMs,
+      `Expected pre-warmed first command (${warmFirstMs.toFixed(2)}ms) to be faster than cold first command (${coldFirstMs.toFixed(2)}ms)`,
+    );
+    assert.ok(
+      warmFirstMs < 50,
+      `Expected pre-warmed first command latency < 50ms, got ${warmFirstMs.toFixed(2)}ms (cold: ${coldFirstMs.toFixed(2)}ms)`,
+    );
+  } finally {
+    coldVm.closeShellDispatcher();
+    warmVm.closeShellDispatcher();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

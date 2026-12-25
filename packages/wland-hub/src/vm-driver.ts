@@ -432,7 +432,7 @@ export interface VmDriverOptions {
    */
   statusCacheTtlMs?: number;
   /**
-   * Idle timeout in ms before reaping the persistent guest shell dispatcher (default: 5 minutes).
+   * Idle timeout in ms before reaping the persistent guest shell dispatcher (default: 30 minutes).
    */
   shellDispatcherIdleTimeoutMs?: number;
   /**
@@ -664,7 +664,7 @@ export abstract class BaseHttpGuestVmDriver {
       typeof options.shellDispatcherIdleTimeoutMs === 'number' &&
       Number.isFinite(options.shellDispatcherIdleTimeoutMs)
         ? Math.max(0, options.shellDispatcherIdleTimeoutMs)
-        : 5 * 60_000;
+        : 30 * 60_000;
     this.shellDispatcherProxyEnvPath = options.shellDispatcherProxyEnvPath;
     this.appliedCpus = this.cpus;
     this.appliedMemory = this.memory;
@@ -1281,6 +1281,13 @@ export abstract class BaseHttpGuestVmDriver {
     this.shellDispatcher?.reset();
   }
 
+  async warmupShellDispatcher(): Promise<void> {
+    if (this.localMode || !this.canUsePersistentShellDispatcher()) {
+      return;
+    }
+    await this.getOrCreateShellDispatcher().warmup();
+  }
+
   closeShellDispatcher(): void {
     this.shellDispatcher?.close();
     this.shellDispatcher = null;
@@ -1389,6 +1396,7 @@ export abstract class BaseHttpGuestVmDriver {
               }
             }
           }
+          void this.warmupShellDispatcher();
           return this.recordCachedStatus({
             runtime: this.runtime,
             vmName: this.vmName,

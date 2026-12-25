@@ -379,6 +379,7 @@ export type VmController = McpVmController & {
   buildCodeModeSpawnSpec?: (runnerPyCode: string, cwd: string) => { command: string; args: string[]; env?: NodeJS.ProcessEnv };
   invalidateStatusCache?: () => void;
   resetShellDispatcher?: () => void;
+  warmupShellDispatcher?: () => Promise<void>;
   closeShellDispatcher?: () => void;
   installWslEngine?: (opts?: { preDownloadedMsiPath?: string }) => Promise<{ ok: boolean; needsReboot: boolean; output: string }>;
 };
@@ -2150,6 +2151,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     void getOrCreateCodeModeDispatcher()?.warmup();
     options.vm?.invalidateStatusCache?.();
     options.vm?.resetShellDispatcher?.();
+    void options.vm?.warmupShellDispatcher?.();
     void applyAndRecordEgressPolicy({
       mode: systemPreferences.network.mode,
       allowedDomains: systemPreferences.network.allowedDomains,
@@ -4981,6 +4983,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
   }
 
   void getOrCreateCodeModeDispatcher()?.warmup();
+  void options.vm?.warmupShellDispatcher?.();
 
   let closePromise: Promise<void> | null = null;
 
