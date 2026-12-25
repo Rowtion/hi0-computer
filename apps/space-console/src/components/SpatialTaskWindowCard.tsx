@@ -28,7 +28,11 @@ import {
   resolvePixelVariantForPhase,
 } from '../agent-island/MotionPrimitives';
 import { RunCompletionRing } from '../agent-island/PhaseGlyphs';
-import { NeedsYouTray, type NeedsYouApprovalItem } from '../agent-island/NeedsYouTray';
+import {
+  NeedsYouTray,
+  countNeedsYouDecisions,
+  type NeedsYouApprovalItem,
+} from '../agent-island/NeedsYouTray';
 import type { ManagedQuestionRequest } from '../managed-agent/types';
 import type {
   BlockedAgentNotice,
@@ -67,13 +71,17 @@ export interface SpatialTaskWindowData {
   ) => Promise<unknown> | void;
   takeoverReason?: string | null;
   pendingApprovals?: readonly NeedsYouApprovalItem[];
+  decidingApprovalId?: string | null;
   onDecideApproval?: (
     id: string,
     decision: 'approve' | 'deny',
   ) => Promise<unknown> | void;
   blockedNotice?: BlockedAgentNotice | null;
   blockedEgressDomain?: string | null;
+  allowingDomain?: boolean;
   onAllowDomain?: (domain: string) => void;
+  onDismissDomain?: (domain: string) => void;
+  onOpenNetworkSettings?: () => void;
   onDismissBlocked?: () => void;
   onHandback?: () => void;
   onUnlockHuman?: () => void;
@@ -313,13 +321,14 @@ export function SpatialTaskWindowCard({
     [primaryRun.allSteps, primaryRun.phases],
   );
 
-  const hasNeedsYou = Boolean(
-    task.pendingQuestion ||
-      task.controlState === 'AWAITING_HUMAN' ||
-      (task.blockedNotice && task.controlState === 'HUMAN_TAKEOVER') ||
-      task.blockedEgressDomain ||
-      (task.pendingApprovals && task.pendingApprovals.length > 0),
-  );
+  const hasNeedsYou =
+    countNeedsYouDecisions({
+      pendingQuestion: task.pendingQuestion ?? null,
+      awaitingHuman: task.controlState === 'AWAITING_HUMAN',
+      blockedNotice: task.controlState === 'HUMAN_TAKEOVER' ? task.blockedNotice ?? null : null,
+      blockedEgressDomain: task.blockedEgressDomain ?? null,
+      pendingApprovals: task.pendingApprovals ?? [],
+    }) > 0;
 
   const cleanThought = useMemo(
     () => (task.running ? formatCleanThoughtSnippet(task.liveThought, 240) : null),
@@ -476,8 +485,12 @@ export function SpatialTaskWindowCard({
               }}
               onDismissBlocked={() => task.onDismissBlocked?.()}
               blockedEgressDomain={task.blockedEgressDomain ?? null}
+              allowingDomain={Boolean(task.allowingDomain)}
               onAllowDomain={task.onAllowDomain}
+              onDismissDomain={task.onDismissDomain}
+              onOpenNetworkSettings={task.onOpenNetworkSettings}
               pendingApprovals={task.pendingApprovals ?? []}
+              decidingApprovalId={task.decidingApprovalId ?? null}
               onDecideApproval={task.onDecideApproval}
             />
           </div>
