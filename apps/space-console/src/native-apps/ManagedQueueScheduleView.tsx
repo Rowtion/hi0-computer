@@ -104,18 +104,17 @@ function parseDatetimeLocalValue(raw: string): number | null {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
-function formatDateTime(ms: number | null | undefined, locale: string): string {
+function formatDateTime(
+  ms: number | null | undefined,
+  formatDate: (value: Date | number, options?: Intl.DateTimeFormatOptions) => string,
+): string {
   if (!ms || !Number.isFinite(ms)) return '—';
-  try {
-    return new Intl.DateTimeFormat(locale, {
-      month: 'short',
-      day: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
-    }).format(new Date(ms));
-  } catch {
-    return new Date(ms).toLocaleString();
-  }
+  return formatDate(ms, {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
 }
 
 export function ManagedQueueScheduleView({
@@ -132,7 +131,7 @@ export function ManagedQueueScheduleView({
   onDeleteSchedule,
   onOpenSession,
 }: ManagedQueueScheduleViewProps) {
-  const { t, tp, locale } = useI18n();
+  const { t, tp, formatDate } = useI18n();
   const [activeTab, setActiveTab] = useState<'queue' | 'schedules'>('queue');
   const [refreshing, setRefreshing] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
@@ -634,13 +633,13 @@ export function ManagedQueueScheduleView({
                     <div className="hi0-qs-card__meta">
                       <span>
                         {t('activity.queue.queuedAt', {
-                          time: formatDateTime(task.queuedAt, locale),
+                          time: formatDateTime(task.queuedAt, formatDate),
                         })}
                       </span>
                       {task.scheduledFor ? (
                         <span>
                           {t('activity.queue.scheduledFor', {
-                            time: formatDateTime(task.scheduledFor, locale),
+                            time: formatDateTime(task.scheduledFor, formatDate),
                           })}
                         </span>
                       ) : null}
@@ -944,14 +943,14 @@ export function ManagedQueueScheduleView({
                       {sched.nextRunAt ? (
                         <span>
                           {t('activity.queue.nextRun', {
-                            time: formatDateTime(sched.nextRunAt, locale),
+                            time: formatDateTime(sched.nextRunAt, formatDate),
                           })}
                         </span>
                       ) : null}
                       {sched.lastRunAt ? (
                         <span>
                           {t('activity.queue.lastRun', {
-                            time: formatDateTime(sched.lastRunAt, locale),
+                            time: formatDateTime(sched.lastRunAt, formatDate),
                           })}
                         </span>
                       ) : null}

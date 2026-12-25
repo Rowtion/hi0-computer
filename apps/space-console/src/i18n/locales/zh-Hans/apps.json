@@ -283,7 +283,7 @@
   "activity.queue.scheduleForm.typeOnce": "一次性",
   "activity.queue.scheduleForm.typeCron": "周期 (Cron)",
   "activity.queue.scheduleForm.cronLabel": "Cron 表达式（5 段）",
-  "activity.queue.scheduleForm.cronPlaceholder": "0 8 * * 1-5",
+  "activity.queue.scheduleForm.cronPlaceholder": "例如 0 8 * * 1-5",
   "activity.queue.scheduleForm.timezoneLabel": "时区 (IANA)",
   "activity.queue.scheduleForm.misfireLabel": "错过触发策略",
   "activity.queue.scheduleForm.misfireCoalesce": "合并补跑（停机恢复后执行一次）",
