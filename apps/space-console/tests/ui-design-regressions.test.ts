@@ -1435,6 +1435,97 @@ test('WCAG 2.2 SC 2.5.8: --hi0-target-min 24px token and hit-area expansion cove
   );
 });
 
+test('WCAG 2.2 SC 2.5.8: shared .hi0-icon-hit-24 utility and 24px hit targets cover dock, widgets, gallery, model picker, and session detail icon buttons', () => {
+  const globalCss = readFileSync(resolve(consoleRoot, 'src/styles/global.css'), 'utf8');
+  assert.match(
+    globalCss,
+    /\.hi0-icon-hit-24\s*\{[^}]*min-width:\s*var\(--hi0-target-min(?:,\s*24px)?\);[^}]*min-height:\s*var\(--hi0-target-min(?:,\s*24px)?\);/s,
+  );
+  assert.match(
+    globalCss,
+    /\.hi0-icon-hit-24--pseudo::after\s*\{[^}]*min-width:\s*var\(--hi0-target-min(?:,\s*24px)?\);[^}]*min-height:\s*var\(--hi0-target-min(?:,\s*24px)?\);/s,
+  );
+
+  // 1. Dock item menu
+  const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
+  assert.match(
+    consoleCss,
+    /\.hi0-dock__item-menu\s*\{[^}]*width:\s*var\(--hi0-target-min,\s*24px\);[^}]*min-width:\s*var\(--hi0-target-min,\s*24px\);[^}]*height:\s*var\(--hi0-target-min,\s*24px\);[^}]*min-height:\s*var\(--hi0-target-min,\s*24px\);/s,
+  );
+  assert.match(consoleCss, /\.hi0-dock__item-menu\s*\{[^}]*top:\s*-16px;[^}]*left:\s*-4px;/s);
+  const appTsx = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
+  const dockMenuMatches = appTsx.match(/className="hi0-dock__item-menu hi0-icon-hit-24"/g) ?? [];
+  assert.equal(dockMenuMatches.length, 2, 'Both pinned and dynamic dock menu buttons must apply hi0-icon-hit-24');
+
+  // 2. Outputs gallery search clear
+  const galleryCss = readFileSync(
+    resolve(consoleRoot, 'src/native-apps/outputs-gallery.css'),
+    'utf8',
+  );
+  assert.match(
+    galleryCss,
+    /\.hi0-og-search__input\s*\{[^}]*padding:\s*0\s+32px\s+0\s+28px;/s,
+  );
+  assert.match(
+    galleryCss,
+    /\.hi0-og-search__clear\s*\{[^}]*min-width:\s*var\(--hi0-target-min,\s*24px\);[^}]*min-height:\s*var\(--hi0-target-min,\s*24px\);/s,
+  );
+  assert.match(galleryCss, /\.hi0-og-search__clear:focus-visible/);
+  const galleryTsx = readFileSync(
+    resolve(consoleRoot, 'src/native-apps/OutputsGalleryView.tsx'),
+    'utf8',
+  );
+  assert.match(galleryTsx, /className="hi0-og-search__clear hi0-icon-hit-24"/);
+
+  // 3. Agent model picker clear
+  const modelsCss = readFileSync(resolve(consoleRoot, 'src/settings/agent-models.css'), 'utf8');
+  assert.match(
+    modelsCss,
+    /\.hi0-mpick__clear\s*\{[^}]*min-width:\s*var\(--hi0-target-min,\s*24px\);[^}]*min-height:\s*var\(--hi0-target-min,\s*24px\);/s,
+  );
+  assert.match(modelsCss, /\.hi0-mpick__clear:focus-visible/);
+  assert.match(modelsCss, /\.hi0-mpick__search-input\s*\{[^}]*padding-right:\s*4px;/s);
+  const modelPickerTsx = readFileSync(
+    resolve(consoleRoot, 'src/settings/ModelPickerCombobox.tsx'),
+    'utf8',
+  );
+  assert.match(modelPickerTsx, /className="hi0-mpick__clear hi0-icon-hit-24"/);
+
+  // 4. Desktop widget action buttons
+  const managedStageCss = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/managed-stage.css'),
+    'utf8',
+  );
+  assert.match(managedStageCss, /\.hi0-dwidget__actions\s*\{[^}]*gap:\s*4px;/s);
+  assert.match(
+    managedStageCss,
+    /\.hi0-dwidget__slot-btn,\s*\.hi0-dwidget__remove\s*\{[^}]*min-width:\s*var\(--hi0-target-min,\s*24px\);[^}]*min-height:\s*var\(--hi0-target-min,\s*24px\);/s,
+  );
+  const widgetLayerTsx = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/DesktopWidgetLayer.tsx'),
+    'utf8',
+  );
+  assert.match(widgetLayerTsx, /className="hi0-dwidget__slot-btn hi0-icon-hit-24"/);
+  assert.match(widgetLayerTsx, /className="hi0-dwidget__remove hi0-icon-hit-24"/);
+
+  // 5. Session detail copy buttons
+  const sessionViewCss = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/managed-session-view.css'),
+    'utf8',
+  );
+  assert.match(
+    sessionViewCss,
+    /\.hi0-msess__io-copy\s*\{[^}]*min-width:\s*var\(--hi0-target-min,\s*24px\);[^}]*min-height:\s*var\(--hi0-target-min,\s*24px\);/s,
+  );
+  assert.match(sessionViewCss, /\.hi0-msess__io-copy:focus-visible/);
+  const sessionDetailTsx = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/ManagedSessionDetailView.tsx'),
+    'utf8',
+  );
+  const ioCopyMatches = sessionDetailTsx.match(/className="hi0-msess__io-copy hi0-icon-hit-24"/g) ?? [];
+  assert.equal(ioCopyMatches.length, 2, 'Both input and output copy buttons must apply hi0-icon-hit-24');
+});
+
 test('Desktop toasts mount in a dedicated top-level layer above overlays and .hi0-fs-exit-zone stays below and gated by overlays', async () => {
   // 1. Shared z-index tokens exist in tokens.css with strict layering order below onboarding (6000) and Windows controls (6200)
   const tokensCss = readFileSync(resolve(consoleRoot, 'src/styles/tokens.css'), 'utf8');
@@ -1444,6 +1535,7 @@ test('Desktop toasts mount in a dedicated top-level layer above overlays and .hi
     return Number(m[1]);
   };
   const zIsland = readTokenNum('--z-island');
+  const zIslandOpen = readTokenNum('--z-island-open');
   const zFsExit = readTokenNum('--z-fullscreen-exit');
   const zActivity = readTokenNum('--z-overlay-activity');
   const zMoodboard = readTokenNum('--z-overlay-moodboard');
@@ -1451,25 +1543,42 @@ test('Desktop toasts mount in a dedicated top-level layer above overlays and .hi
   const zSettings = readTokenNum('--z-overlay-settings');
   const zLauncher = readTokenNum('--z-overlay-launcher');
   const zHandoff = readTokenNum('--z-overlay-handoff');
+  const zVoicePill = readTokenNum('--z-overlay-voice-pill');
   const zDialog = readTokenNum('--z-dialog');
+  const zErrorRecovery = readTokenNum('--z-overlay-error-recovery');
   const zToast = readTokenNum('--z-toast');
+  const zOnboarding = readTokenNum('--z-overlay-onboarding');
+  const zPopoverPortal = readTokenNum('--z-overlay-popover-portal');
+  const zWinCaptionControls = readTokenNum('--z-win-caption-controls');
 
   assert.equal(zIsland, 4340);
+  assert.equal(zIslandOpen, 4380);
   assert.equal(zFsExit, 4270);
+  assert.equal(zVoicePill, 4560);
   assert.equal(zDialog, 5000);
   assert.equal(zToast, 5500);
+  assert.equal(zOnboarding, 6000);
+  assert.equal(zErrorRecovery, 6050);
+  assert.equal(zPopoverPortal, 6100);
+  assert.equal(zHandoff, 6150);
+  assert.equal(zWinCaptionControls, 6200);
   assert.ok(
     zFsExit < zActivity &&
       zActivity < zMoodboard &&
       zMoodboard < zQuickLook &&
       zQuickLook < zIsland &&
-      zIsland < zSettings &&
+      zIsland < zIslandOpen &&
+      zIslandOpen < zSettings &&
       zSettings < zLauncher &&
-      zLauncher < zHandoff &&
-      zHandoff < zDialog &&
+      zLauncher < zVoicePill &&
+      zVoicePill < zDialog &&
       zDialog < zToast &&
-      zToast < 6000,
-    'z-index token scale must strictly order fullscreen-exit < fullscreen overlays < island < settings/launcher/handoff < dialog < toast < onboarding (6000)',
+      zToast < zOnboarding &&
+      zOnboarding < zErrorRecovery &&
+      zErrorRecovery < zPopoverPortal &&
+      zPopoverPortal < zHandoff &&
+      zHandoff < zWinCaptionControls,
+    'z-index token scale must strictly order fullscreen-exit < fullscreen overlays < island < open island < settings < launcher < voice pill < dialog < toast < onboarding < error recovery < portal popovers < security handoff < Windows caption controls',
   );
 
   // 2. DesktopToastLayer renders independently, and AgentActivityDrawer no longer renders .hi0-di-toast-tray
@@ -1530,6 +1639,54 @@ test('Desktop toasts mount in a dedicated top-level layer above overlays and .hi
     diCss,
     /\.hi0-di-anchor\s*\{[^}]*z-index:\s*var\(--hi0-z-dynamic-island,\s*var\(--z-island,\s*4340\)\);/s,
   );
+  assert.match(
+    diCss,
+    /\.hi0-di-anchor\[data-open='true'\]\s*\{[^}]*z-index:\s*var\(--z-island-open,\s*4380\);/s,
+  );
+  const dialogCss = readFileSync(
+    resolve(consoleRoot, 'src/components/arc/dialog/dialog.module.css'),
+    'utf8',
+  );
+  assert.match(
+    dialogCss,
+    /\.overlay\s*\{[^}]*z-index:\s*var\(--dialog-z-overlay,\s*var\(--z-dialog,\s*5000\)\);/s,
+  );
+  assert.match(
+    dialogCss,
+    /\.content\s*\{[^}]*z-index:\s*var\(--dialog-z-content,\s*calc\(var\(--z-dialog,\s*5000\)\s*\+\s*1\)\);/s,
+  );
+  const settingsCss = readFileSync(resolve(consoleRoot, 'src/settings/settings-macos.css'), 'utf8');
+  assert.match(
+    settingsCss,
+    /\.hi0-macset-backdrop\s*\{[^}]*--dialog-z-overlay:\s*var\(--z-overlay-settings,\s*4450\);/s,
+  );
+  assert.match(
+    settingsCss,
+    /\.hi0-macset-shell\s*\{[^}]*--dialog-z-content:\s*calc\(var\(--z-overlay-settings,\s*4450\)\s*\+\s*1\);/s,
+  );
+  const managedStageCss = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/managed-stage.css'),
+    'utf8',
+  );
+  assert.match(
+    managedStageCss,
+    /\.hi0-voice-overlay-pill\s*\{[^}]*z-index:\s*var\(--z-overlay-voice-pill,\s*4560\);/s,
+  );
+  const handoffCss = readFileSync(resolve(consoleRoot, 'src/security/handoff.css'), 'utf8');
+  assert.match(
+    handoffCss,
+    /\.hi0-handoff-cluster\s*\{[^}]*z-index:\s*var\(--z-overlay-handoff,\s*6150\);/s,
+  );
+  const agentModelsCss = readFileSync(resolve(consoleRoot, 'src/settings/agent-models.css'), 'utf8');
+  assert.match(
+    agentModelsCss,
+    /\.hi0-mpick__popover--portal\s*\{[^}]*z-index:\s*var\(--z-overlay-popover-portal,\s*6100\);/s,
+  );
+  const errorBoundaryTsx = readFileSync(
+    resolve(consoleRoot, 'src/components/SurfaceErrorBoundary.tsx'),
+    'utf8',
+  );
+  assert.match(errorBoundaryTsx, /zIndex:\s*'var\(--z-overlay-error-recovery,\s*6050\)'/);
   assert.match(
     diCss,
     /\.hi0-di-toast-tray\s*\{[^}]*position:\s*fixed;[^}]*z-index:\s*var\(--z-toast,\s*5500\);[^}]*pointer-events:\s*none;/s,
@@ -2085,9 +2242,12 @@ test('Centralized z-index tokens keep Dynamic Island above fullscreen overlays a
   const zOutputs = readToken('--hi0-z-fullscreen-outputs');
   const zQuickLook = readToken('--hi0-z-fullscreen-quicklook');
   const zIsland = readToken('--hi0-z-dynamic-island');
-  const handoffMatch = handoffCss.match(/z-index\s*:\s*(\d+)\s*;/);
-  assert.ok(handoffMatch, 'handoff.css must keep its security handoff z-index');
-  const zHandoff = Number(handoffMatch[1]);
+  const zHandoff = readToken('--z-overlay-handoff');
+  assert.match(
+    handoffCss,
+    /z-index\s*:\s*var\(--z-overlay-handoff,\s*6150\)\s*;/,
+    'handoff.css must reference --z-overlay-handoff token',
+  );
 
   assert.ok(zDock < zDockPeek, 'dock peek must stack above dock');
   assert.ok(zDockPeek < zActivity, 'Activity fullscreen must stack above dock peek');

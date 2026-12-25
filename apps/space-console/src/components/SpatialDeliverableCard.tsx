@@ -46,6 +46,7 @@ import {
 } from '../managed-agent/useDesktopCustomization';
 import { type SpatialWindowPlacement } from './spatial-browser-canvas';
 import { isIsolatedPreviewOriginUrl } from './SpaceQuickLookOverlay';
+import { InertLayer } from '../ui';
 
 export type DeliverableCardSize = Hi0UiCardSize;
 
@@ -213,6 +214,7 @@ export function SpatialDeliverableCard({
   const [fetchedPreviewUrl, setFetchedPreviewUrl] = useState<string | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const appFrameRef = useRef<HTMLIFrameElement | null>(null);
+  const activateCoverRef = useRef<HTMLButtonElement | null>(null);
   const menuTriggerRef = useRef<HTMLButtonElement | null>(null);
   const pinTimerRef = useRef<number | null>(null);
 
@@ -1023,19 +1025,26 @@ export function SpatialDeliverableCard({
           </div>
         ) : isHtmlApp && (resolvedIsolatedPreviewUrl || (deliverable.html && !deliverable.savedOutputPath)) ? (
           <div className="hi0-spatial-deliverable__app-stage">
-            <iframe
-              ref={appFrameRef}
-              className={`hi0-spatial-deliverable__app-frame${isTile && !isDirectInteractiveInStrip ? ' hi0-spatial-deliverable__app-frame--tile' : ''}`}
-              title={resolvedTitle}
-              sandbox="allow-scripts"
-              referrerPolicy="no-referrer"
-              {...(resolvedIsolatedPreviewUrl
-                ? { src: resolvedIsolatedPreviewUrl }
-                : { srcDoc: deliverable.html })}
-            />
+            <InertLayer
+              active={isTile && !isDirectInteractiveInStrip}
+              fallbackFocusRef={activateCoverRef}
+              className="hi0-spatial-deliverable__app-inert"
+            >
+              <iframe
+                ref={appFrameRef}
+                className={`hi0-spatial-deliverable__app-frame${isTile && !isDirectInteractiveInStrip ? ' hi0-spatial-deliverable__app-frame--tile' : ''}`}
+                title={resolvedTitle}
+                sandbox="allow-scripts"
+                referrerPolicy="no-referrer"
+                {...(resolvedIsolatedPreviewUrl
+                  ? { src: resolvedIsolatedPreviewUrl }
+                  : { srcDoc: deliverable.html })}
+              />
+            </InertLayer>
             {isTile && !isDirectInteractiveInStrip ? (
               isStripWindowedTile ? (
                 <button
+                  ref={activateCoverRef}
                   type="button"
                   className="hi0-wayland-spatial-card__activate"
                   aria-label={t('managed.deliverable.focusCard')}
@@ -1055,6 +1064,7 @@ export function SpatialDeliverableCard({
                     {resolvedTitle}
                   </span>
                   <button
+                    ref={activateCoverRef}
                     type="button"
                     className="hi0-spatial-deliverable__tile-focus-cover"
                     aria-label={t('managed.deliverable.focusCard')}
@@ -1081,7 +1091,11 @@ export function SpatialDeliverableCard({
           <div
             className={`hi0-spatial-deliverable__doc-stage${isTile && !isDirectInteractiveInStrip ? ' hi0-spatial-deliverable__doc-stage--tile' : ''}`}
           >
-            <div className="hi0-spatial-deliverable__scroll">
+            <InertLayer
+              active={isTile && !isDirectInteractiveInStrip}
+              fallbackFocusRef={activateCoverRef}
+              className="hi0-spatial-deliverable__scroll"
+            >
               <div className="hi0-spatial-deliverable__sheet">
                 {deliverable.document ? (
                   <>
@@ -1147,11 +1161,12 @@ export function SpatialDeliverableCard({
                   </div>
                 )}
               </div>
-            </div>
+            </InertLayer>
 
             {isTile && !isDirectInteractiveInStrip ? (
               isStripWindowedTile ? (
                 <button
+                  ref={activateCoverRef}
                   type="button"
                   className="hi0-wayland-spatial-card__activate"
                   aria-label={t('managed.deliverable.focusCard')}
@@ -1163,6 +1178,7 @@ export function SpatialDeliverableCard({
                 />
               ) : (
                 <button
+                  ref={activateCoverRef}
                   type="button"
                   className="hi0-spatial-deliverable__tile-focus-cover"
                   aria-label={t('managed.deliverable.focusCard')}

@@ -17,8 +17,13 @@ test('hub /api/status and /ws/control enforce state transitions and epoch bump',
   try {
     const res = await fetch(`${hub.url}/api/status`);
     assert.equal(res.status, 200);
-    const body = (await res.json()) as { ok: boolean; control: { state: string; epoch: number } };
+    const body = (await res.json()) as {
+      ok: boolean;
+      agentConfigured?: boolean;
+      control: { state: string; epoch: number };
+    };
     assert.equal(body.ok, true);
+    assert.equal(body.agentConfigured, false);
     assert.equal(body.control.state, 'AGENT_CONTROL');
     assert.equal(body.control.epoch, 0);
 
@@ -878,3 +883,89 @@ test('PUT /api/wallpaper/state persists shared wallpaper across standalone and p
     rmSync(baseDir, { recursive: true, force: true });
   }
 });
+
+test('hub /api/status reports boolean agentConfigured for managed BYOK and external agent clients without exposing secrets', async () => {
+  // 1. Managed Gemini BYOK configuration
+  {
+    const baseDir = mkdtempSync(join(tmpdir(), 'hi0-status-managed-'));
+    const hub = await createHubServer({ port: 0, baseDataDir: baseDir });
+    try {
+      const authHeaders = {
+        'Content-Type': 'application/json',
+        'X-Hi0-Session-Token': hub.sessionToken,
+      };
+      const beforeRes = await fetch(`${hub.url}/api/status`);
+      assert.equal(beforeRes.status, 200);
+      const beforeBody = (await beforeRes.json()) as { ok: boolean; agentConfigured: boolean };
+      assert.equal(beforeBody.ok, true);
+      assert.equal(beforeBody.agentConfigured, false);
+
+      const secretApiKey = 'AIzaSyTestSecretKeyNotExposed1234567890';
+      const saveRes = await fetch(`${hub.url}/api/managed/providers/config`, {
+        method: 'PUT',
+        headers: authHeaders,
+        body: JSON.stringify({
+          activeProvider: 'gemini',
+          providerId: 'gemini',
+          model: 'auto',
+          setActive: true,
+          apiKey: secretApiKey,
+        }),
+      });
+      assert.equal(saveRes.status, 200);
+
+      const afterRes = await fetch(`${hub.url}/api/status`);
+      assert.equal(afterRes.status, 200);
+      const afterText = await afterRes.text();
+      assert.equal(afterText.includes(secretApiKey), false, '/api/status must never leak API keys');
+      const afterBody = JSON.parse(afterText) as { ok: boolean; agentConfigured: boolean };
+      assert.equal(afterBody.ok, true);
+      assert.equal(afterBody.agentConfigured, true);
+    } finally {
+      await hub.close();
+      rmSync(baseDir, { recursive: true, force: true });
+    }
+  }
+
+  // 2. Provisioned external BYO MCP agent user
+  {
+    const baseDir = mkdtempSync(join(tmpdir(), 'hi0-status-external-'));
+    const hub = await createHubServer({ port: 0, baseDataDir: baseDir });
+    try {
+      const authHeaders = {
+        'Content-Type': 'application/json',
+        'X-Hi0-Session-Token': hub.sessionToken,
+      };
+      const beforeRes = await fetch(`${hub.url}/api/status`);
+      const beforeBody = (await beforeRes.json()) as { ok: boolean; agentConfigured: boolean };
+      assert.equal(beforeBody.agentConfigured, false);
+
+      const createRes = await fetch(`${hub.url}/api/users`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          id: 'cursor',
+          displayName: 'Cursor',
+          source: 'manual',
+        }),
+      });
+      assert.equal(createRes.status, 200);
+      const created = (await createRes.json()) as { ok: boolean; token?: string };
+      assert.equal(created.ok, true);
+
+      const afterRes = await fetch(`${hub.url}/api/status`);
+      assert.equal(afterRes.status, 200);
+      const afterText = await afterRes.text();
+      if (created.token) {
+        assert.equal(afterText.includes(created.token), false, '/api/status must never leak user tokens');
+      }
+      const afterBody = JSON.parse(afterText) as { ok: boolean; agentConfigured: boolean };
+      assert.equal(afterBody.ok, true);
+      assert.equal(afterBody.agentConfigured, true);
+    } finally {
+      await hub.close();
+      rmSync(baseDir, { recursive: true, force: true });
+    }
+  }
+});
+

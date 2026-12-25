@@ -1054,6 +1054,22 @@ pub fn build_hub_process_command(
     if let Some(ref mcp_stdio) = runtime.mcp_stdio_path {
         cmd.env("HI0_MCP_STDIO_PATH", mcp_stdio);
     }
+    if env::var_os("HI0_WINDOWS_SIGNER_SUBJECT").is_none() {
+        if let Some(subject) = option_env!("HI0_WINDOWS_SIGNER_SUBJECT") {
+            let trimmed = subject.trim();
+            if !trimmed.is_empty() {
+                cmd.env("HI0_WINDOWS_SIGNER_SUBJECT", trimmed);
+            }
+        }
+    }
+    if env::var_os("HI0_WINDOWS_SIGNER_THUMBPRINT").is_none() {
+        if let Some(thumbprint) = option_env!("HI0_WINDOWS_SIGNER_THUMBPRINT") {
+            let trimmed = thumbprint.trim();
+            if !trimmed.is_empty() {
+                cmd.env("HI0_WINDOWS_SIGNER_THUMBPRINT", trimmed);
+            }
+        }
+    }
 
     cmd
 }

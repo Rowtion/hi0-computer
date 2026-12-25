@@ -25,6 +25,7 @@ import {
 } from 'lucide-react';
 import { AppIcon } from '../AppIcon';
 import { ChromeButton, DropdownMenu } from '../ui';
+import { ModalSuspenseFallback } from './ModalSuspenseFallback';
 import { t, useI18n } from '../i18n';
 import { createRafCoalescer } from '../window-layout';
 import { useActionFeedback } from '../lib/action-feedback';
@@ -3658,7 +3659,26 @@ export function Hi0BrowserWindow({
                   : null}
 
                 {isSpatialContinuousStage && spatialTaskWindow && taskWindowPlacement ? (
-                  <Suspense fallback={null}>
+                  <Suspense
+                    fallback={
+                      <div
+                        style={{
+                          position: 'absolute',
+                          left: 0,
+                          top: 0,
+                          width: `${taskWindowPlacement.width}px`,
+                          height: `${taskWindowPlacement.height}px`,
+                          transformOrigin: '0 0',
+                          transform: formatCardScreenTransform(taskWindowPlacement, activeCamera),
+                          borderRadius: 'var(--radius-lg)',
+                          overflow: 'hidden',
+                          pointerEvents: 'none',
+                        }}
+                      >
+                        <ModalSuspenseFallback variant="inline" />
+                      </div>
+                    }
+                  >
                     <LazySpatialTaskWindowCard
                       task={spatialTaskWindow}
                       placement={taskWindowPlacement}

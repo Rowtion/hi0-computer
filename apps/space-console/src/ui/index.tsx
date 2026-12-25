@@ -66,6 +66,8 @@ export {
   ChromeButton,
   Combobox,
   DisclosureButton,
+  InertLayer,
+  useInertSubtree,
   VisuallyHidden,
   StatusBadge,
   ToggleButton,

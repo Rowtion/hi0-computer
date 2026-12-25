@@ -271,7 +271,7 @@ export function ModelPickerCombobox({
           {query ? (
             <button
               type="button"
-              className="hi0-mpick__clear"
+              className="hi0-mpick__clear hi0-icon-hit-24"
               aria-label={t('desktop.launcher.clearSearchAria')}
               onClick={() => {
                 setQuery('');
@@ -339,7 +339,11 @@ export function ModelPickerCombobox({
                       : item.id}
                   </span>
                   {item.kind === 'model' && item.info.source === 'live' ? (
-                    <span className="hi0-mpick__live-dot" title="Live" aria-hidden="true" />
+                    <span
+                      className="hi0-mpick__live-dot"
+                      title={t('settings.agent.modelSourceLive')}
+                      aria-hidden="true"
+                    />
                   ) : null}
                 </span>
 

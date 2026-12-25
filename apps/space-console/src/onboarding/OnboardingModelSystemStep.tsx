@@ -418,7 +418,7 @@ export function OnboardingModelSystemStep({
           {!isGemini && showVoiceInput ? (
             <div className="hi0-os-ob__msys-voice-box">
               <PasswordField
-                label="Gemini API Key"
+                label={t('onboarding.os.voiceKeyLabel', { provider: 'Gemini' })}
                 labelAccessory={
                   <button
                     type="button"

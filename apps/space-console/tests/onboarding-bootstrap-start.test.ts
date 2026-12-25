@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  awaitAgentChangedRefresh,
   computeOnboardingErrorVisibility,
   parseBootstrapStartResponse,
   requestBootstrapStart,
@@ -244,4 +245,62 @@ test('shouldClearBootstrapStartError clears on active or ready phases and preser
     shouldClearBootstrapStartError(makeSnapshot({ phase: 'ready', ready: true })),
     true,
   );
+});
+
+test('awaitAgentChangedRefresh awaits async status refresh before unlocking wake controls', async () => {
+  let configured = false;
+  let savingVoiceKey = true;
+  let resolveRefresh!: () => void;
+  const refreshPromise = new Promise<void>((resolve) => {
+    resolveRefresh = () => {
+      configured = true;
+      resolve();
+    };
+  });
+
+  const verificationFlow = (async () => {
+    try {
+      await awaitAgentChangedRefresh(() => refreshPromise);
+    } finally {
+      savingVoiceKey = false;
+    }
+  })();
+
+  // Still awaiting refreshStatus(): wake controls remain locked until configured updates
+  await Promise.resolve();
+  assert.equal(savingVoiceKey, true);
+  assert.equal(configured, false);
+
+  resolveRefresh();
+  await verificationFlow;
+  assert.equal(savingVoiceKey, false);
+  assert.equal(configured, true);
+});
+
+test('awaitAgentChangedRefresh handles missing, sync, and failing refreshStatus gracefully', async () => {
+  await awaitAgentChangedRefresh(undefined);
+
+  let syncCalled = false;
+  await awaitAgentChangedRefresh(() => {
+    syncCalled = true;
+  });
+  assert.equal(syncCalled, true);
+
+  let unlocked = false;
+  try {
+    await awaitAgentChangedRefresh(() => Promise.reject(new Error('network timeout')));
+  } finally {
+    unlocked = true;
+  }
+  assert.equal(unlocked, true);
+
+  let unlockedAfterThrow = false;
+  try {
+    await awaitAgentChangedRefresh(() => {
+      throw new Error('sync failure');
+    });
+  } finally {
+    unlockedAfterThrow = true;
+  }
+  assert.equal(unlockedAfterThrow, true);
 });
