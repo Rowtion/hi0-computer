@@ -901,6 +901,8 @@ export function App() {
   );
   const [resetting, setResetting] = useState(false);
   const [restarting, setRestarting] = useState(false);
+  const [pausing, setPausing] = useState(false);
+  const [resuming, setResuming] = useState(false);
   const [onboardingDefaultDir, setOnboardingDefaultDir] = useState<string | null>(null);
   const [desktopRevealing, setDesktopRevealing] = useState(false);
   const autoConnectPromptedRef = useRef(false);
@@ -2226,6 +2228,84 @@ export function App() {
       setCustomWallpaperUrl(prevWallpaperUrl);
       syncCustomWallpaper(prevWallpaperUrl);
       notifyWarning(t('feedback.wallpaperRemoveFailed'), t('desktop.error.serviceUnavailable'));
+    }
+  }
+
+  async function handlePauseVm() {
+    setPausing(true);
+    try {
+      const res = await hubFetch('/api/session/pause', { method: 'POST' });
+      const data = (await res.json().catch(() => ({ ok: false }))) as {
+        ok?: boolean;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        pushDesktopToast({
+          id: `pause-err-${Date.now()}`,
+          title: t('settings.general.pauseFailed'),
+          body: data.error ?? t('desktop.error.serviceUnavailable'),
+          tone: 'warning',
+          createdAt: new Date().toISOString(),
+        });
+        return;
+      }
+      setWindows([]);
+      await refreshStatus();
+      pushDesktopToast({
+        id: `pause-ok-${Date.now()}`,
+        title: t('settings.general.pauseSuccess'),
+        tone: 'info',
+        createdAt: new Date().toISOString(),
+      });
+    } catch {
+      pushDesktopToast({
+        id: `pause-net-err-${Date.now()}`,
+        title: t('settings.general.pauseFailed'),
+        body: t('desktop.error.serviceUnavailable'),
+        tone: 'warning',
+        createdAt: new Date().toISOString(),
+      });
+    } finally {
+      setPausing(false);
+    }
+  }
+
+  async function handleResumeVm() {
+    setResuming(true);
+    try {
+      const res = await hubFetch('/api/session/resume', { method: 'POST' });
+      const data = (await res.json().catch(() => ({ ok: false }))) as {
+        ok?: boolean;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        pushDesktopToast({
+          id: `resume-err-${Date.now()}`,
+          title: t('settings.general.resumeFailed'),
+          body: data.error ?? t('desktop.error.serviceUnavailable'),
+          tone: 'warning',
+          createdAt: new Date().toISOString(),
+        });
+        return;
+      }
+      setWindows([]);
+      await refreshStatus();
+      pushDesktopToast({
+        id: `resume-ok-${Date.now()}`,
+        title: t('settings.general.resumeSuccess'),
+        tone: 'info',
+        createdAt: new Date().toISOString(),
+      });
+    } catch {
+      pushDesktopToast({
+        id: `resume-net-err-${Date.now()}`,
+        title: t('settings.general.resumeFailed'),
+        body: t('desktop.error.serviceUnavailable'),
+        tone: 'warning',
+        createdAt: new Date().toISOString(),
+      });
+    } finally {
+      setResuming(false);
     }
   }
 
@@ -4801,6 +4881,15 @@ export function App() {
             onRemoveCustomWallpaper={() => void handleRemoveCustomWallpaper()}
             restarting={restarting}
             onRestartVm={() => void handleRestartVm()}
+            pausing={pausing}
+            resuming={resuming}
+            vmLifecycleState={hubStatus.vmLifecycleState}
+            onPauseVm={() => void handlePauseVm()}
+            onResumeVm={() => void handleResumeVm()}
+            onSnapshotRestored={() => {
+              setWindows([]);
+              void refreshStatus();
+            }}
             resetting={resetting}
             onResetVm={() => void handleResetVm()}
             workspaceDir={workspaceDir}

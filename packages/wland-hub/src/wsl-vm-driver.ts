@@ -7,6 +7,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { release, tmpdir } from 'node:os';
@@ -21,11 +22,14 @@ import {
 } from './platform.js';
 import {
   BaseHttpGuestVmDriver,
+  VmLifecycleError,
   type EngineDiagnostics,
   type GuestExecSpec,
   type GuestPythonSpawnOptions,
   type GuestRootSpawnOptions,
   type VmDriverOptions,
+  type VmSnapshotArtifactType,
+  type VmSnapshotInfo,
   type VmStatus,
 } from './vm-driver.js';
 import {
@@ -1579,6 +1583,77 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       }
     });
     return { recreated: true };
+  }
+
+  protected async pauseGuestUnlocked(): Promise<void> {
+    await this.stopAndRemoveGuestUnlocked();
+  }
+
+  protected async resumeGuestUnlocked(): Promise<void> {
+    await this.ensureGuestStartedUnlocked();
+  }
+
+  protected async createRuntimeSnapshotUnlocked(
+    _snapshotId: string,
+    snapshotDir: string,
+  ): Promise<{ artifactType: VmSnapshotArtifactType; artifactRef: string; runtimeBytes: number }> {
+    const archiveFilename = 'distro.tar';
+    const archivePath = join(snapshotDir, archiveFilename);
+    const wasRunning = await this.isVmRunning();
+    if (wasRunning) {
+      await this.pauseGuestUnlocked();
+    }
+    try {
+      await this.execWslFn(['--export', this.distroName, archivePath], 300_000);
+    } finally {
+      if (wasRunning) {
+        try {
+          await this.ensureGuestStartedUnlocked();
+        } catch {
+          // Best-effort restart if export failed or finished
+        }
+      }
+    }
+    let runtimeBytes = 0;
+    try {
+      runtimeBytes = statSync(archivePath).size;
+    } catch {
+      runtimeBytes = 0;
+    }
+    return {
+      artifactType: 'wsl-tar',
+      artifactRef: archiveFilename,
+      runtimeBytes,
+    };
+  }
+
+  protected async restoreRuntimeSnapshotUnlocked(
+    manifest: VmSnapshotInfo,
+    snapshotDir: string,
+  ): Promise<void> {
+    const archivePath = join(snapshotDir, manifest.artifactRef);
+    if (!existsSync(archivePath)) {
+      throw new VmLifecycleError(
+        `Checkpoint archive missing for "${manifest.name}"`,
+        'SNAPSHOT_ARCHIVE_MISSING',
+        404,
+      );
+    }
+    // Stage import into a fresh WSL2 distro slot before atomically swapping the active distro pointer.
+    await this.loadImageArchive(archivePath);
+    await this.ensureGuestStartedUnlocked();
+  }
+
+  protected async deleteRuntimeSnapshotUnlocked(
+    manifest: VmSnapshotInfo,
+    snapshotDir: string,
+  ): Promise<void> {
+    const archivePath = join(snapshotDir, manifest.artifactRef);
+    try {
+      rmSync(archivePath, { force: true });
+    } catch {
+      // Ignore cleanup errors
+    }
   }
 
   protected async restartGuestUnlocked(): Promise<void> {
