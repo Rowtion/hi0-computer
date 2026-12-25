@@ -53,6 +53,7 @@ import {
   type BootstrapStartResult,
   type RuntimeBootstrapSnapshot,
 } from './bootstrap-start';
+import { resolveGeminiModelFromDiscovered } from './gemini-model-resolver';
 import { OnboardingByokBrainForm, type SavedBrainSummary } from './OnboardingByokBrainForm';
 import { OnboardingModelSystemStep } from './OnboardingModelSystemStep';
 import '../settings/agent-models.css';
@@ -1672,13 +1673,14 @@ export function Hi0Onboarding({
     [onAgentChanged],
   );
 
-  // Act 0 Gemini API Key verification: validates key & auto-configures the 'auto' Gemini model
-  // stack cleanly WITHOUT redirecting to a pricing confirmation table (`gemini-models`).
+  // Act 0 Gemini API Key verification: validates key through Hub, resolves the best Gemini model
+  // from discovered models, and persists provider config without redirecting to a model table.
   const handleVerifyGeminiKeyAndWake = useCallback(async () => {
     if (exiting || savingVoiceKey) return;
     const trimmedKey = voiceKeyDraft.trim();
     if (!trimmedKey) {
       setVoiceKeyError(t('onboarding.os.brainNeedAuthHint'));
+      setVoiceKeyErrorCode(null);
       geminiKeyInputRef.current?.focus();
       return;
     }
@@ -1686,15 +1688,47 @@ export function Hi0Onboarding({
     setVoiceKeyError(null);
     setVoiceKeyErrorCode(null);
     try {
+      const keyRes = await hubFetch('/api/gemini/key', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          apiKey: trimmedKey,
+          validate: true,
+          setActive: true,
+        }),
+      });
+      const keyData = (await keyRes.json().catch(() => ({ ok: false }))) as {
+        ok?: boolean;
+        code?: string;
+        error?: string;
+        configured?: boolean;
+        maskedKey?: string;
+        storageBackend?: string;
+        verifiedAt?: number;
+      };
+      if (!keyRes.ok || keyData.ok === false) {
+        const code = keyData.code || '';
+        setVoiceKeyErrorCode(code || null);
+        if (code === 'INVALID_KEY') {
+          setVoiceKeyError(t('onboarding.os.voiceErrInvalidKey'));
+        } else if (code === 'QUOTA_EXCEEDED') {
+          setVoiceKeyError(t('onboarding.os.voiceErrQuota'));
+        } else if (code === 'NETWORK_ERROR') {
+          setVoiceKeyError(t('onboarding.os.voiceErrNetwork'));
+        } else {
+          setVoiceKeyError(keyData.error || t('onboarding.os.voiceSaveError'));
+        }
+        geminiKeyInputRef.current?.focus();
+        return;
+      }
+
       const probeRes = await fetchManagedProviderModels({
         providerId: 'gemini',
         apiKey: trimmedKey,
       });
-      if (!probeRes.ok) {
-        setVoiceKeyError(probeRes.error || t('onboarding.os.geminiKeyInvalid'));
-        geminiKeyInputRef.current?.focus();
-        return;
-      }
+      const { model: resolvedModel } = resolveGeminiModelFromDiscovered(
+        probeRes.ok ? probeRes.models : [],
+      );
 
       const saveRes = await hubFetch('/api/managed/providers/config', {
         method: 'PUT',
@@ -1703,7 +1737,7 @@ export function Hi0Onboarding({
           activeProvider: 'gemini',
           provider: 'gemini',
           providerId: 'gemini',
-          model: 'auto',
+          model: resolvedModel,
           effortMode: 'auto_fast',
           setActive: true,
           apiKey: trimmedKey,
@@ -1718,27 +1752,17 @@ export function Hi0Onboarding({
         return;
       }
 
-      await hubFetch('/api/gemini/key', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          apiKey: trimmedKey,
-          validate: false,
-          setActive: true,
-        }),
-      }).catch(() => null);
-
       setGeminiVaultStatus((prev) => ({
-        configured: true,
-        maskedKey: prev?.maskedKey,
-        storageBackend: prev?.storageBackend,
-        verifiedAt: Date.now(),
+        configured: Boolean(keyData.configured ?? true),
+        maskedKey: keyData.maskedKey ?? prev?.maskedKey,
+        storageBackend: keyData.storageBackend ?? prev?.storageBackend,
+        verifiedAt: keyData.verifiedAt ?? Date.now(),
       }));
       setManagedProbe({
         configured: true,
         geminiConfigured: true,
         activeProviderLabel: 'Gemini',
-        activeModelLabel: 'auto',
+        activeModelLabel: resolvedModel,
       });
       setVoiceKeyDraft('');
       setEditingVoiceKey(false);
@@ -1747,6 +1771,7 @@ export function Hi0Onboarding({
       void refreshGeminiVaultStatus();
       onAgentChanged?.();
     } catch {
+      setVoiceKeyErrorCode('NETWORK_ERROR');
       setVoiceKeyError(t('onboarding.os.voiceErrNetwork'));
     } finally {
       setSavingVoiceKey(false);
@@ -2382,7 +2407,10 @@ export function Hi0Onboarding({
                             placeholder={t('onboarding.os.geminiKeyPlaceholder')}
                             onChange={(ev) => {
                               setVoiceKeyDraft(ev.target.value);
-                              if (voiceKeyError) setVoiceKeyError(null);
+                              if (voiceKeyError) {
+                                setVoiceKeyError(null);
+                                setVoiceKeyErrorCode(null);
+                              }
                             }}
                           />
                           <ChromeButton
@@ -2410,6 +2438,7 @@ export function Hi0Onboarding({
                           id={geminiKeyErrorId}
                           className="hi0-os-ob__connect-err hi0-os-ob__key-err"
                           role="alert"
+                          data-error-code={voiceKeyErrorCode ?? undefined}
                         >
                           {voiceKeyError}
                         </div>

@@ -37,6 +37,7 @@ import {
   removeManagedProvider,
   useManagedAgent,
 } from '../managed-agent/useManagedAgent';
+import { resolveGeminiModelFromDiscovered } from './gemini-model-resolver';
 
 const PROVIDER_I18N_KEYS: Partial<Record<ManagedBuiltinProviderId, MessageKey>> = {
   anthropic: 'settings.agent.provider.anthropic',
@@ -99,13 +100,6 @@ export interface OnboardingByokBrainFormProps {
   onSavedBrain: (summary: SavedBrainSummary) => void;
 }
 
-function hasModernGoogleStackModels(models: readonly ManagedModelInfo[]): boolean {
-  if (models.length === 0) return true;
-  return models.some((m) =>
-    /^(?:gemini-helium|gemini-4-(?:neon|carbon|hydrogen))\b/i.test(m.id.trim()),
-  );
-}
-
 function chooseAutoRecommendedModel(params: {
   providerId: ManagedProviderId;
   isRelay: boolean;
@@ -117,12 +111,7 @@ function chooseAutoRecommendedModel(params: {
   const cleanDiscovered = params.discovered.filter((m) => m.id.trim() && m.id.trim() !== 'auto');
 
   if (params.providerId === 'gemini') {
-    const modernStack = hasModernGoogleStackModels(cleanDiscovered);
-    if (modernStack) {
-      return { model: 'auto', supportsFullGoogleStack: true };
-    }
-    const bestAvailable = cleanDiscovered[0]?.id || 'gemini-2.5-pro';
-    return { model: bestAvailable, supportsFullGoogleStack: false };
+    return resolveGeminiModelFromDiscovered(cleanDiscovered);
   }
 
   const saved = (params.existingSavedModel ?? '').trim();
