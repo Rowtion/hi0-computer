@@ -13,17 +13,29 @@ import {
   buildDetectDomSecretFieldExpr,
   classifyIrreversibleControlCommitment,
 } from './ui-commitment-guard.js';
-import type { CdpCommandResult, CdpTarget, LaunchAppResult } from './vm-driver.js';
+import type {
+  CdpBatchCommand,
+  CdpBatchResult,
+  CdpCommandResult,
+  CdpTarget,
+  LaunchAppResult,
+} from './vm-driver.js';
 
 export interface LiveReflexVmLike {
   launchApp(app: string, args?: string[]): Promise<LaunchAppResult>;
   cdpTargets?(cdpPort?: number): Promise<CdpTarget[]>;
+  isCdpTargetsKnownUnsupported?(): boolean;
   cdpCommand?<T = unknown>(
     method: string,
     params?: Record<string, unknown>,
     targetId?: string,
     cdpPort?: number,
   ): Promise<CdpCommandResult<T>>;
+  cdpBatch?(
+    commands: readonly CdpBatchCommand[],
+    targetId?: string,
+    cdpPort?: number,
+  ): Promise<CdpBatchResult>;
 }
 
 export interface LiveReflexHostBrowserLike {
@@ -69,6 +81,10 @@ export interface LiveReflexHostBrowserLike {
     params?: Record<string, unknown>,
     targetId?: string,
   ): Promise<CdpCommandResult<T>>;
+  cdpBatch?(
+    commands: readonly CdpBatchCommand[],
+    targetId?: string,
+  ): Promise<CdpBatchResult>;
 }
 
 export interface LiveReflexActuatorDeps {
@@ -931,6 +947,10 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
       params?: Record<string, unknown>,
       targetId?: string,
     ) => Promise<CdpCommandResult<T>>;
+    cdpBatch?: (
+      commands: readonly CdpBatchCommand[],
+      targetId?: string,
+    ) => Promise<CdpBatchResult>;
   } | null => {
     if (deps.hostBrowser?.isEnabled()) {
       const hb = deps.hostBrowser;
@@ -942,8 +962,10 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
             await hb.activateTab(targetId).catch(() => undefined);
             return;
           }
-          await hb.cdpCommand('Target.activateTarget', { targetId }).catch(() => undefined);
-          await hb.cdpCommand('Page.bringToFront', {}, targetId).catch(() => undefined);
+          await Promise.allSettled([
+            hb.cdpCommand('Target.activateTarget', { targetId }),
+            hb.cdpCommand('Page.bringToFront', {}, targetId),
+          ]);
         },
         cdpTargets: () => hb.cdpTargets().catch(() => []),
         cdpCommand: <T = unknown>(
@@ -951,6 +973,12 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
           params?: Record<string, unknown>,
           targetId?: string,
         ) => hb.cdpCommand<T>(method, params, targetId),
+        ...(typeof hb.cdpBatch === 'function'
+          ? {
+              cdpBatch: (commands: readonly CdpBatchCommand[], targetId?: string) =>
+                hb.cdpBatch!(commands, targetId),
+            }
+          : {}),
       };
     }
     if (deps.vm?.cdpCommand) {
@@ -959,18 +987,64 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
         kind: 'vm',
         getActiveTabId: () => null,
         activateTab: async (targetId: string) => {
-          await vm.cdpCommand!('Target.activateTarget', { targetId }).catch(() => undefined);
-          await vm.cdpCommand!('Page.bringToFront', {}, targetId).catch(() => undefined);
+          await Promise.allSettled([
+            vm.cdpCommand!('Target.activateTarget', { targetId }),
+            vm.cdpCommand!('Page.bringToFront', {}, targetId),
+          ]);
         },
-        cdpTargets: () => (vm.cdpTargets ? vm.cdpTargets().catch(() => []) : Promise.resolve([])),
+        cdpTargets: () =>
+          vm.cdpTargets && !vm.isCdpTargetsKnownUnsupported?.()
+            ? vm.cdpTargets().catch(() => [])
+            : Promise.resolve([]),
         cdpCommand: <T = unknown>(
           method: string,
           params?: Record<string, unknown>,
           targetId?: string,
         ) => vm.cdpCommand!<T>(method, params, targetId),
+        ...(typeof vm.cdpBatch === 'function'
+          ? {
+              cdpBatch: (commands: readonly CdpBatchCommand[], targetId?: string) =>
+                vm.cdpBatch!(commands, targetId),
+            }
+          : {}),
       };
     }
     return null;
+  };
+
+  const dispatchCdpBatch = async (
+    target: {
+      cdpCommand: <T = unknown>(
+        method: string,
+        params?: Record<string, unknown>,
+        targetId?: string,
+      ) => Promise<CdpCommandResult<T>>;
+      cdpBatch?: (
+        commands: readonly CdpBatchCommand[],
+        targetId?: string,
+      ) => Promise<CdpBatchResult>;
+    },
+    commands: readonly CdpBatchCommand[],
+    targetId?: string,
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (commands.length === 0) {
+      return { ok: true };
+    }
+    if (typeof target.cdpBatch === 'function') {
+      const batchRes = await target.cdpBatch(commands, targetId);
+      return {
+        ok: batchRes.ok,
+        ...(batchRes.error ? { error: batchRes.error } : {}),
+      };
+    }
+    let lastRes: CdpCommandResult<unknown> = { ok: true };
+    for (const cmd of commands) {
+      lastRes = await target.cdpCommand(cmd.method, cmd.params, targetId);
+    }
+    return {
+      ok: lastRes.ok,
+      ...(lastRes.error ? { error: lastRes.error } : {}),
+    };
   };
 
   const cdpEvalTimeoutMs = Math.max(
@@ -2143,27 +2217,36 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
           typeof clicked.cx === 'number' &&
           typeof clicked.cy === 'number'
         ) {
-          await cdpBackend
-            .cdpCommand(
-              'Input.dispatchMouseEvent',
-              { type: 'mouseMoved', x: clicked.cx, y: clicked.cy },
-              targetId,
-            )
-            .catch(() => null);
-          await cdpBackend
-            .cdpCommand(
-              'Input.dispatchMouseEvent',
-              { type: 'mousePressed', x: clicked.cx, y: clicked.cy, button: 'left', clickCount: 1 },
-              targetId,
-            )
-            .catch(() => null);
-          await cdpBackend
-            .cdpCommand(
-              'Input.dispatchMouseEvent',
-              { type: 'mouseReleased', x: clicked.cx, y: clicked.cy, button: 'left', clickCount: 1 },
-              targetId,
-            )
-            .catch(() => null);
+          await dispatchCdpBatch(
+            cdpBackend,
+            [
+              {
+                method: 'Input.dispatchMouseEvent',
+                params: { type: 'mouseMoved', x: clicked.cx, y: clicked.cy },
+              },
+              {
+                method: 'Input.dispatchMouseEvent',
+                params: {
+                  type: 'mousePressed',
+                  x: clicked.cx,
+                  y: clicked.cy,
+                  button: 'left',
+                  clickCount: 1,
+                },
+              },
+              {
+                method: 'Input.dispatchMouseEvent',
+                params: {
+                  type: 'mouseReleased',
+                  x: clicked.cx,
+                  y: clicked.cy,
+                  button: 'left',
+                  clickCount: 1,
+                },
+              },
+            ],
+            targetId,
+          ).catch(() => null);
           if (settleDelayMs > 0) {
             await sleep(settleDelayMs);
           }
@@ -2373,17 +2456,19 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
             };
           }
 
-          await deps.hostBrowser
-            .cdpCommand('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y }, targetId)
-            .catch(() => null);
-          await deps.hostBrowser.cdpCommand(
-            'Input.dispatchMouseEvent',
-            { type: 'mousePressed', x, y, button: 'left', clickCount: 1 },
-            targetId,
-          );
-          const rel = await deps.hostBrowser.cdpCommand(
-            'Input.dispatchMouseEvent',
-            { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 },
+          const clickRes = await dispatchCdpBatch(
+            deps.hostBrowser,
+            [
+              { method: 'Input.dispatchMouseEvent', params: { type: 'mouseMoved', x, y } },
+              {
+                method: 'Input.dispatchMouseEvent',
+                params: { type: 'mousePressed', x, y, button: 'left', clickCount: 1 },
+              },
+              {
+                method: 'Input.dispatchMouseEvent',
+                params: { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 },
+              },
+            ],
             targetId,
           );
 
@@ -2396,7 +2481,7 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
           await notifyVisualMutation();
 
           return {
-            ok: rel.ok,
+            ok: clickRes.ok,
             actionSeq,
             action: 'click',
             x,
@@ -2494,37 +2579,39 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
                   text: rawKey,
                 }
               : { key: rawKey, code: rawKey, vk: 0 });
-          await deps.hostBrowser.cdpCommand(
-            'Input.dispatchKeyEvent',
+          const keyCommands: CdpBatchCommand[] = [
             {
-              type: mapped.text ? 'rawKeyDown' : 'keyDown',
-              key: mapped.key,
-              ...(mapped.code ? { code: mapped.code } : {}),
-              ...(mapped.vk
-                ? { windowsVirtualKeyCode: mapped.vk, nativeVirtualKeyCode: mapped.vk }
-                : {}),
+              method: 'Input.dispatchKeyEvent',
+              params: {
+                type: mapped.text ? 'rawKeyDown' : 'keyDown',
+                key: mapped.key,
+                ...(mapped.code ? { code: mapped.code } : {}),
+                ...(mapped.vk
+                  ? { windowsVirtualKeyCode: mapped.vk, nativeVirtualKeyCode: mapped.vk }
+                  : {}),
+              },
             },
-            targetId,
-          );
-          if (mapped.text) {
-            await deps.hostBrowser.cdpCommand(
-              'Input.dispatchKeyEvent',
-              { type: 'char', text: mapped.text, key: mapped.key },
-              targetId,
-            );
-          }
-          const up = await deps.hostBrowser.cdpCommand(
-            'Input.dispatchKeyEvent',
+            ...(mapped.text
+              ? [
+                  {
+                    method: 'Input.dispatchKeyEvent',
+                    params: { type: 'char', text: mapped.text, key: mapped.key },
+                  },
+                ]
+              : []),
             {
-              type: 'keyUp',
-              key: mapped.key,
-              ...(mapped.code ? { code: mapped.code } : {}),
-              ...(mapped.vk
-                ? { windowsVirtualKeyCode: mapped.vk, nativeVirtualKeyCode: mapped.vk }
-                : {}),
+              method: 'Input.dispatchKeyEvent',
+              params: {
+                type: 'keyUp',
+                key: mapped.key,
+                ...(mapped.code ? { code: mapped.code } : {}),
+                ...(mapped.vk
+                  ? { windowsVirtualKeyCode: mapped.vk, nativeVirtualKeyCode: mapped.vk }
+                  : {}),
+              },
             },
-            targetId,
-          );
+          ];
+          const keyRes = await dispatchCdpBatch(deps.hostBrowser, keyCommands, targetId);
 
           if (beforeProbe && settleDelayMs > 0) {
             await sleep(settleDelayMs);
@@ -2535,7 +2622,7 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
           await notifyVisualMutation();
 
           return {
-            ok: up.ok,
+            ok: keyRes.ok,
             actionSeq,
             action: 'key',
             key: rawKey,
