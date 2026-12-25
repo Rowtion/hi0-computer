@@ -2277,7 +2277,7 @@ export function Hi0BrowserWindow({
           ) : isWaylandSpotlight && focusedWaylandCard ? (
             <div className="hi0-browser-nav-group">
               {totalCanvasCards >= 2 ? (
-                <button
+                <ChromeButton
                   type="button"
                   className="hi0-browser-overview-return"
                   data-layout-mode="overview"
@@ -2298,7 +2298,7 @@ export function Hi0BrowserWindow({
                   <span className="hi0-browser-overview-return__count" aria-hidden="true">
                     {totalCanvasCards}
                   </span>
-                </button>
+                </ChromeButton>
               ) : null}
 
               <span className="hi0-browser-brand" aria-hidden="true">
@@ -2319,7 +2319,7 @@ export function Hi0BrowserWindow({
           ) : (
             <div className="hi0-browser-nav-group">
               {totalCanvasCards >= 2 ? (
-                <button
+                <ChromeButton
                   type="button"
                   className="hi0-browser-overview-return"
                   data-layout-mode="overview"
@@ -2339,10 +2339,10 @@ export function Hi0BrowserWindow({
                   <span className="hi0-browser-overview-return__count" aria-hidden="true">
                     {totalCanvasCards}
                   </span>
-                </button>
+                </ChromeButton>
               ) : null}
 
-              <button
+              <ChromeButton
                 type="button"
                 className="hi0-browser-nav-btn"
                 disabled={!activeTab?.canGoBack}
@@ -2355,9 +2355,9 @@ export function Hi0BrowserWindow({
                 }}
               >
                 <ChevronLeft size={15} strokeWidth={1.85} />
-              </button>
+              </ChromeButton>
 
-              <button
+              <ChromeButton
                 type="button"
                 className="hi0-browser-nav-btn"
                 disabled={!activeTab?.canGoForward}
@@ -2370,9 +2370,9 @@ export function Hi0BrowserWindow({
                 }}
               >
                 <ChevronRight size={15} strokeWidth={1.85} />
-              </button>
+              </ChromeButton>
 
-              <button
+              <ChromeButton
                 type="button"
                 className="hi0-browser-nav-btn"
                 disabled={!activeTab}
@@ -2389,7 +2389,7 @@ export function Hi0BrowserWindow({
                 ) : (
                   <RotateCw size={13} strokeWidth={1.9} />
                 )}
-              </button>
+              </ChromeButton>
             </div>
           )}
 
@@ -2428,7 +2428,7 @@ export function Hi0BrowserWindow({
                   />
                 </form>
               ) : (
-                <button
+                <ChromeButton
                   type="button"
                   className="hi0-browser-omnibar"
                   data-placeholder={String(display.kind === 'new-tab')}
@@ -2451,7 +2451,7 @@ export function Hi0BrowserWindow({
                     {display.kind === 'new-tab' ? t('browser.urlPlaceholder') : display.host}
                   </span>
                   {display.path ? <span className="hi0-browser-url-path">{display.path}</span> : null}
-                </button>
+                </ChromeButton>
               )}
             </div>
           ) : (
@@ -2460,7 +2460,7 @@ export function Hi0BrowserWindow({
 
           <div className="hi0-browser-window-actions">
             {!showInstallGuide && !isWaylandSpotlight ? (
-              <button
+              <ChromeButton
                 type="button"
                 className="hi0-browser-newtab-btn"
                 title={t('browser.newTab')}
@@ -2472,7 +2472,7 @@ export function Hi0BrowserWindow({
                 }}
               >
                 <Plus size={14} strokeWidth={2} aria-hidden="true" />
-              </button>
+              </ChromeButton>
             ) : null}
 
             <div className="hi0-win-controls">
@@ -2498,7 +2498,7 @@ export function Hi0BrowserWindow({
                 </ChromeButton>
               ) : null}
               {!spatialStageMode ? (
-                <button
+                <ChromeButton
                   type="button"
                   className="hi0-win-ghost hi0-win-ghost--minimize"
                   aria-label={t('stage.window.minimize')}
@@ -2512,9 +2512,9 @@ export function Hi0BrowserWindow({
                   <svg viewBox="0 0 14 14" width="12" height="12" fill="none" aria-hidden="true">
                     <path d="M2.25 7h9.5" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
                   </svg>
-                </button>
+                </ChromeButton>
               ) : null}
-              <button
+              <ChromeButton
                 type="button"
                 className="hi0-win-ghost hi0-win-ghost--maximize"
                 aria-label={maximized ? t('stage.window.restore') : t('stage.window.maximize')}
@@ -2541,8 +2541,8 @@ export function Hi0BrowserWindow({
                     <rect x="2.25" y="2.25" width="9.5" height="9.5" rx="1.75" stroke="currentColor" strokeWidth="1.35" />
                   </svg>
                 )}
-              </button>
-              <button
+              </ChromeButton>
+              <ChromeButton
                 type="button"
                 className="hi0-win-ghost hi0-win-ghost--close"
                 aria-label={
@@ -2586,7 +2586,7 @@ export function Hi0BrowserWindow({
                 <svg viewBox="0 0 14 14" width="12" height="12" fill="none" aria-hidden="true">
                   <path d="M3.25 3.25l7.5 7.5M10.75 3.25l-7.5 7.5" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
                 </svg>
-              </button>
+              </ChromeButton>
             </div>
           </div>
 
@@ -2756,14 +2756,14 @@ export function Hi0BrowserWindow({
           <AlertCircle size={13.5} className="hi0-browser-nav-error__icon" aria-hidden="true" />
           <span className="hi0-browser-nav-error__text">{navigationError}</span>
           {onDismissNavigationError ? (
-            <button
+            <ChromeButton
               type="button"
               className="hi0-browser-nav-error__close"
               aria-label={t('common.close')}
               onClick={onDismissNavigationError}
             >
               <X size={12} aria-hidden="true" />
-            </button>
+            </ChromeButton>
           ) : null}
         </div>
       ) : null}
@@ -2784,7 +2784,7 @@ export function Hi0BrowserWindow({
               </p>
               <div className="hi0-browser-guide__links">
                 {HOST_BROWSER_INSTALL_OPTIONS.map((opt) => (
-                  <button
+                  <ChromeButton
                     key={opt.id}
                     type="button"
                     className="hi0-browser-guide__btn"
@@ -2792,11 +2792,11 @@ export function Hi0BrowserWindow({
                   >
                     <span>{opt.label}</span>
                     <ExternalLink size={12.5} aria-hidden="true" />
-                  </button>
+                  </ChromeButton>
                 ))}
               </div>
               {onRetryAvailability ? (
-                <button
+                <ChromeButton
                   type="button"
                   className="hi0-browser-guide__recheck"
                   disabled={rechecking}
@@ -2807,7 +2807,7 @@ export function Hi0BrowserWindow({
                 >
                   <RefreshCw size={13} className={rechecking ? 'hi0-spin' : undefined} aria-hidden="true" />
                   <span>{t('browser.installGuide.recheck')}</span>
-                </button>
+                </ChromeButton>
               ) : null}
             </div>
           </div>
@@ -2852,7 +2852,7 @@ export function Hi0BrowserWindow({
                 className="hi0-spatial-switcher-dock"
                 aria-label={t('managed.deliverable.switcherAria')}
               >
-                <button
+                <ChromeButton
                   type="button"
                   className="hi0-spatial-switcher-pill hi0-spatial-switcher-pill--canvas"
                   onClick={() => {
@@ -2862,7 +2862,7 @@ export function Hi0BrowserWindow({
                 >
                   <LayoutGrid size={12.5} strokeWidth={2} aria-hidden="true" />
                   <span>{t('managed.deliverable.canvasShort')}</span>
-                </button>
+                </ChromeButton>
 
                 {effectiveDeliverables.map((item) => {
                   const isCurrent = item.outputId === focusedDeliverableItem.outputId;
@@ -2873,7 +2873,7 @@ export function Hi0BrowserWindow({
                   const mins = Math.floor(sec / 60);
                   const rem = String(sec % 60).padStart(2, '0');
                   return (
-                    <button
+                    <ChromeButton
                       key={item.outputId}
                       type="button"
                       className="hi0-spatial-switcher-pill"
@@ -2898,7 +2898,7 @@ export function Hi0BrowserWindow({
                           {mins}:{rem}
                         </span>
                       ) : null}
-                    </button>
+                    </ChromeButton>
                   );
                 })}
               </nav>
@@ -3026,7 +3026,7 @@ export function Hi0BrowserWindow({
                               }}
                             >
                               <div className="hi0-browser-nav-group">
-                                <button
+                                <ChromeButton
                                   type="button"
                                   className="hi0-browser-nav-btn"
                                   disabled={!tab.canGoBack}
@@ -3039,9 +3039,9 @@ export function Hi0BrowserWindow({
                                   }}
                                 >
                                   <ChevronLeft size={15} strokeWidth={1.85} />
-                                </button>
+                                </ChromeButton>
 
-                                <button
+                                <ChromeButton
                                   type="button"
                                   className="hi0-browser-nav-btn"
                                   disabled={!tab.canGoForward}
@@ -3054,9 +3054,9 @@ export function Hi0BrowserWindow({
                                   }}
                                 >
                                   <ChevronRight size={15} strokeWidth={1.85} />
-                                </button>
+                                </ChromeButton>
 
-                                <button
+                                <ChromeButton
                                   type="button"
                                   className="hi0-browser-nav-btn"
                                   disabled={!activeTab}
@@ -3075,7 +3075,7 @@ export function Hi0BrowserWindow({
                                   ) : (
                                     <RotateCw size={13} strokeWidth={1.9} />
                                   )}
-                                </button>
+                                </ChromeButton>
                               </div>
 
                               <div className="hi0-browser-url-wrap">
@@ -3112,7 +3112,7 @@ export function Hi0BrowserWindow({
                                     />
                                   </form>
                                 ) : (
-                                  <button
+                                  <ChromeButton
                                     type="button"
                                     className="hi0-browser-omnibar"
                                     data-placeholder={String(display.kind === 'new-tab')}
@@ -3143,12 +3143,12 @@ export function Hi0BrowserWindow({
                                     {display.path ? (
                                       <span className="hi0-browser-url-path">{display.path}</span>
                                     ) : null}
-                                  </button>
+                                  </ChromeButton>
                                 )}
                               </div>
 
                               <div className="hi0-browser-window-actions">
-                                <button
+                                <ChromeButton
                                   type="button"
                                   className="hi0-browser-newtab-btn"
                                   title={t('browser.newTab')}
@@ -3160,10 +3160,10 @@ export function Hi0BrowserWindow({
                                   }}
                                 >
                                   <Plus size={14} strokeWidth={2} aria-hidden="true" />
-                                </button>
+                                </ChromeButton>
 
                                 <div className="hi0-win-controls">
-                                  <button
+                                  <ChromeButton
                                     type="button"
                                     className="hi0-win-ghost hi0-win-ghost--maximize"
                                     aria-label={
@@ -3226,8 +3226,8 @@ export function Hi0BrowserWindow({
                                         />
                                       </svg>
                                     )}
-                                  </button>
-                                  <button
+                                  </ChromeButton>
+                                  <ChromeButton
                                     type="button"
                                     className="hi0-win-ghost hi0-win-ghost--close"
                                     aria-label={
@@ -3268,7 +3268,7 @@ export function Hi0BrowserWindow({
                                         strokeLinecap="round"
                                       />
                                     </svg>
-                                  </button>
+                                  </ChromeButton>
                                 </div>
                               </div>
 
@@ -3341,7 +3341,7 @@ export function Hi0BrowserWindow({
                                     <Maximize2 size={11.5} strokeWidth={1.9} />
                                   </span>
                                 ) : null}
-                                <button
+                                <ChromeButton
                                   type="button"
                                   className="hi0-browser-niri-col__close"
                                   aria-label={t('browser.closeTabAria', { title: tabLabel })}
@@ -3353,7 +3353,7 @@ export function Hi0BrowserWindow({
                                   }}
                                 >
                                   <X size={12} strokeWidth={2} />
-                                </button>
+                                </ChromeButton>
                               </header>
                             </div>
                           )}
@@ -3366,7 +3366,7 @@ export function Hi0BrowserWindow({
                             }}
                           >
                             {!isActive || isMaskedSerp ? (
-                              <button
+                              <ChromeButton
                                 type="button"
                                 className="hi0-browser-niri-col__activate"
                                 aria-label={t('browser.layout.activateHint', { title: tabLabel })}
@@ -3383,7 +3383,7 @@ export function Hi0BrowserWindow({
                                   isNewTabUrl={tabIsNew}
                                   maskedSerpQuery={maskedSerpQuery}
                                 />
-                              </button>
+                              </ChromeButton>
                             ) : null}
                           </div>
                         </article>
@@ -3476,7 +3476,7 @@ export function Hi0BrowserWindow({
 
                               <div className="hi0-browser-window-actions">
                                 <div className="hi0-win-controls">
-                                  <button
+                                  <ChromeButton
                                     type="button"
                                     className="hi0-win-ghost hi0-win-ghost--maximize"
                                     aria-label={
@@ -3539,8 +3539,8 @@ export function Hi0BrowserWindow({
                                         />
                                       </svg>
                                     )}
-                                  </button>
-                                  <button
+                                  </ChromeButton>
+                                  <ChromeButton
                                     type="button"
                                     className="hi0-win-ghost hi0-win-ghost--close"
                                     aria-label={t('common.close')}
@@ -3571,7 +3571,7 @@ export function Hi0BrowserWindow({
                                         strokeLinecap="round"
                                       />
                                     </svg>
-                                  </button>
+                                  </ChromeButton>
                                 </div>
                               </div>
                             </div>
@@ -3628,7 +3628,7 @@ export function Hi0BrowserWindow({
                                     <Maximize2 size={11.5} strokeWidth={1.9} />
                                   </span>
                                 ) : null}
-                                <button
+                                <ChromeButton
                                   type="button"
                                   className="hi0-browser-niri-col__close"
                                   aria-label={t('common.close')}
@@ -3640,7 +3640,7 @@ export function Hi0BrowserWindow({
                                   }}
                                 >
                                   <X size={12} strokeWidth={2} />
-                                </button>
+                                </ChromeButton>
                               </header>
                             </div>
                           )}
@@ -3653,7 +3653,7 @@ export function Hi0BrowserWindow({
                             }}
                           >
                             {!isFocusedOnStrip ? (
-                              <button
+                              <ChromeButton
                                 type="button"
                                 className="hi0-wayland-spatial-card__activate"
                                 aria-label={t('browser.layout.activateHint', { title: w.title })}
@@ -3867,14 +3867,14 @@ export function Hi0BrowserWindow({
                       />
                       <span className="hi0-browser-nav-error__text">{navigationError}</span>
                       {onDismissNavigationError ? (
-                        <button
+                        <ChromeButton
                           type="button"
                           className="hi0-browser-nav-error__close"
                           aria-label={t('common.close')}
                           onClick={onDismissNavigationError}
                         >
                           <X size={12} aria-hidden="true" />
-                        </button>
+                        </ChromeButton>
                       ) : null}
                     </div>
                   ) : null}
@@ -3884,7 +3884,7 @@ export function Hi0BrowserWindow({
                   {(effectiveLayout === 'overview' || (isNiriStripMode && isWaylandSpotlight)) &&
                   activeTab &&
                   !isActiveTabMaskedSerp ? (
-                    <button
+                    <ChromeButton
                       type="button"
                       className="hi0-browser-spatial-live-zoom"
                       aria-label={t('browser.layout.activateHint', {
@@ -3938,7 +3938,7 @@ export function Hi0BrowserWindow({
                         }}
                         onKeyUp={(ev) => ev.stopPropagation()}
                       />
-                      <button
+                      <ChromeButton
                         type="submit"
                         className="hi0-browser-newtab__submit"
                         data-ready={String(newTabQuery.trim().length > 0)}
@@ -3946,7 +3946,7 @@ export function Hi0BrowserWindow({
                         title={t('browser.go')}
                       >
                         <ArrowRight size={15} strokeWidth={2.1} aria-hidden="true" />
-                      </button>
+                      </ChromeButton>
                     </form>
                   </div>
                 ) : null}
@@ -3973,14 +3973,14 @@ export function Hi0BrowserWindow({
                 <span className="hi0-browser-download-toast__text" title={visibleDownload.filename}>
                   {t('browser.downloadedFile', { name: visibleDownload.filename })}
                 </span>
-                <button
+                <ChromeButton
                   type="button"
                   className="hi0-browser-download-toast__close"
                   aria-label={t('common.close')}
                   onClick={() => setVisibleDownload(null)}
                 >
                   <X size={12} strokeWidth={2} />
-                </button>
+                </ChromeButton>
               </div>
             ) : null}
           </>

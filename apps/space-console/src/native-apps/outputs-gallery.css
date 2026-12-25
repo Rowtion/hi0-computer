@@ -146,14 +146,7 @@
 
 .hi0-og-select {
   height: 30px;
-  padding: 0 10px;
-  border-radius: 8px;
-  border: 1px solid var(--hi0-border, rgba(17, 19, 24, 0.1));
-  background: var(--hi0-card, #ffffff);
-  color: var(--hi0-ink, #1c1f26);
-  font-family: inherit;
-  font-size: 12px;
-  cursor: pointer;
+  min-height: 30px;
 }
 
 .hi0-og-action-btn {

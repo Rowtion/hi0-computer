@@ -7,7 +7,17 @@ import {
   LogOut,
   PlugZap,
 } from 'lucide-react';
-import { Alert, Badge, Button, IconButton, Input, PasswordField, RadioGroup, SegmentedControl } from '../ui';
+import {
+  Alert,
+  Badge,
+  Button,
+  IconButton,
+  Input,
+  PasswordField,
+  RadioGroup,
+  SegmentedControl,
+  Select,
+} from '../ui';
 import { useI18n, type MessageKey } from '../i18n';
 import { useCopyFeedback } from '../lib/clipboard';
 import { hubFetch } from '../lib/hub-auth';
@@ -699,24 +709,20 @@ export function OnboardingByokBrainForm({
               : t('onboarding.os.moreProviders')}
           </span>
           <ChevronDown size={12} className="hi0-os-ob__more-chev" aria-hidden="true" />
-          <select
+          <Select
+            hideLabel
+            label={t('onboarding.os.moreProviders')}
             className="hi0-os-ob__more-select"
-            aria-label={t('onboarding.os.moreProviders')}
             value={isMoreSelected ? selectedProviderId : ''}
-            onChange={(ev) => {
-              const val = ev.target.value as ManagedProviderId;
+            options={[
+              { value: '', label: t('onboarding.os.moreProviders'), disabled: true },
+              ...moreOptions.map((opt) => ({ value: opt.id, label: opt.label })),
+            ]}
+            onValueChange={(value) => {
+              const val = value as ManagedProviderId;
               if (val) selectProvider(val);
             }}
-          >
-            <option value="" disabled>
-              {t('onboarding.os.moreProviders')}
-            </option>
-            {moreOptions.map((opt) => (
-              <option key={opt.id} value={opt.id}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
+          />
         </div>
       </div>
 

@@ -179,9 +179,12 @@ export function OverlayDialog({
   useLayoutEffect(() => {
     change.current = { open, at: performance.now() };
     if (open && !wasOpenRef.current) {
+      const active = typeof document !== "undefined" ? document.activeElement : null;
       previousFocusRef.current =
-        typeof document !== "undefined" && document.activeElement instanceof HTMLElement
-          ? document.activeElement
+        active instanceof HTMLElement &&
+        active !== document.body &&
+        active !== document.documentElement
+          ? active
           : null;
     }
     wasOpenRef.current = open;
