@@ -121,12 +121,10 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: pnpm/action-setup@v4
-        with:
-          version: 10.29.3
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22.14.0
+          node-version-file: .node-version
           cache: pnpm
 
       - name: Install dependencies
@@ -224,17 +222,27 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: pnpm/action-setup@v4
-        with:
-          version: 10.29.3
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22.14.0
+          node-version-file: .node-version
           cache: pnpm
 
+      - name: Read pinned Rust toolchain version
+        id: rust-toolchain
+        shell: pwsh
+        run: |
+          $content = Get-Content -Raw apps/win-shell/rust-toolchain.toml
+          if ($content -match '(?m)^\s*channel\s*=\s*"([^"]+)"') {
+            "channel=$($Matches[1])" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          } else {
+            throw "Failed to parse channel from apps/win-shell/rust-toolchain.toml"
+          }
+
       - name: Install Rust MSVC toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
           targets: ${{ matrix.rust_target }}
           components: clippy, rustfmt
 
@@ -309,12 +317,10 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: pnpm/action-setup@v4
-        with:
-          version: 10.29.3
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22.14.0
+          node-version-file: .node-version
           cache: pnpm
 
       - name: Install dependencies
