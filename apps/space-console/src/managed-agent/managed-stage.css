@@ -5345,6 +5345,10 @@
   margin-top: 8px;
 }
 
+:root[data-hi0-shell='windows']:not([data-hi0-fullscreen='true']) .hi0-live-subtitles[data-placement='top'] {
+  margin-top: var(--hi0-win-caption-height);
+}
+
 .hi0-live-subtitles__stack {
   max-width: min(760px, 100%);
   display: flex;
