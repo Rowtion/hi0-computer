@@ -64,6 +64,8 @@ export interface Hi0ActivityAppProps {
   entries?: readonly LiveActivityEntry[];
   liveHierarchies?: readonly LiveActivityHierarchy[];
   recentOutputs: LiveWorkspaceOutput[];
+  initialGalleryView?: boolean;
+  galleryFocusSignal?: number;
   initialManagedSessionId?: string | null;
   searchFocusSignal?: number;
   onOpenOutput: (
@@ -196,6 +198,8 @@ export function Hi0ActivityApp({
   entries: entriesProp,
   liveHierarchies: liveHierarchiesProp,
   recentOutputs,
+  initialGalleryView = false,
+  galleryFocusSignal = 0,
   initialManagedSessionId = null,
   searchFocusSignal = 0,
   onOpenOutput,
@@ -214,14 +218,15 @@ export function Hi0ActivityApp({
 
   const shellRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
-  const autoSelectedOnceRef = useRef(false);
+  const autoSelectedOnceRef = useRef(Boolean(initialGalleryView));
+  const prevInitialGalleryViewRef = useRef(Boolean(initialGalleryView));
 
   const mcpStore = useMcpClientsLease(true);
   const managed = useManagedAgent(true);
 
   const [selectedUserId, setSelectedUserId] = useState<string | null>(null);
   const [managedViewId, setManagedViewId] = useState<string | null>(() => initialManagedSessionId);
-  const [galleryViewActive, setGalleryViewActive] = useState(false);
+  const [galleryViewActive, setGalleryViewActive] = useState(() => Boolean(initialGalleryView));
   const [searchQuery, setSearchQuery] = useState('');
   const [taskFilter, setTaskFilter] = useState<'tasks' | 'all'>('tasks');
   const [manualCollapsed, setManualCollapsed] = useState<boolean | null>(null);
@@ -243,6 +248,23 @@ export function Hi0ActivityApp({
       void managed.selectSession(initialManagedSessionId);
     }
   }, [initialManagedSessionId, managed.selectSession]);
+
+  useEffect(() => {
+    const next = Boolean(initialGalleryView);
+    if (next) {
+      autoSelectedOnceRef.current = true;
+      setGalleryViewActive(true);
+    } else if (prevInitialGalleryViewRef.current) {
+      setGalleryViewActive(false);
+    }
+    prevInitialGalleryViewRef.current = next;
+  }, [initialGalleryView]);
+
+  useEffect(() => {
+    if (!galleryFocusSignal) return;
+    autoSelectedOnceRef.current = true;
+    setGalleryViewActive(true);
+  }, [galleryFocusSignal]);
 
   useEffect(() => {
     if (!searchFocusSignal) return;
@@ -377,10 +399,10 @@ export function Hi0ActivityApp({
     return order.filter((g) => g.items.length > 0);
   }, [filteredSessions, t]);
 
-  // Auto-select the newest substantive task on open (unless user opened a specific session or MCP run is live)
+  // Auto-select the newest substantive task on open (unless user opened a specific session, gallery view, or MCP run is live)
   useEffect(() => {
     if (autoSelectedOnceRef.current) return;
-    if (managedViewId !== null || anyRunning) {
+    if (galleryViewActive || initialGalleryView || managedViewId !== null || anyRunning) {
       autoSelectedOnceRef.current = true;
       return;
     }
@@ -393,7 +415,14 @@ export function Hi0ActivityApp({
       setManagedViewId(preferred.sess.id);
       void managed.selectSession(preferred.sess.id);
     }
-  }, [enrichedSessions, managedViewId, anyRunning, managed.selectSession]);
+  }, [
+    enrichedSessions,
+    galleryViewActive,
+    initialGalleryView,
+    managedViewId,
+    anyRunning,
+    managed.selectSession,
+  ]);
 
   const runStories = useMemo<RunStory[]>(() => {
     const stories: RunStory[] = [];
