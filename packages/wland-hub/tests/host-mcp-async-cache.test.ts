@@ -21,17 +21,17 @@ function createStubVm(workspaceDir: string): VmController {
         apps: [],
       };
     },
-    async start() {
+    async ensureRunning() {
       return this.status();
     },
-    async stop() {
+    async reset() {
       return this.status();
     },
     async launchApp() {
       return { ok: true };
     },
     async execShell() {
-      return { exitCode: 0, stdout: '', stderr: '' };
+      return { exitCode: 0, stdout: '', stderr: '', cwd: '/workspace', user: 'guiuser' as const };
     },
   };
 }
