@@ -159,6 +159,13 @@ export interface ManagedQuestionRequest {
   createdAt: number;
 }
 
+export interface ManagedToolScreenshot {
+  id: string;
+  filename: string;
+  mimeType: string;
+  bytes: number;
+  capturedAt: number;
+}
 export interface ManagedToolTrace {
   callId: string;
   toolName: string;
@@ -168,6 +175,7 @@ export interface ManagedToolTrace {
   inputPreview?: string;
   outputPreview?: string;
   isError?: boolean;
+  screenshots?: ManagedToolScreenshot[];
 }
 
 export interface ManagedMessage {

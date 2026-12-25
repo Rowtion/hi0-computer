@@ -272,7 +272,12 @@ export function isAllowedViewerApiRoute(
   if (isRead && pathname === '/api/agent/stage') {
     return true;
   }
-  if (isRead && /^\/api\/managed\/(?:status|providers|events|sessions(?:\/[^/]+)?)$/.test(pathname)) {
+  if (
+    isRead &&
+    /^\/api\/managed\/(?:status|providers|events|sessions(?:\/[^/]+(?:\/screenshots\/[^/]+)?)?)$/.test(
+      pathname,
+    )
+  ) {
     return true;
   }
   if (pathname === '/api/outputs' || pathname.startsWith('/api/outputs/')) {
