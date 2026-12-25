@@ -922,10 +922,11 @@ export function createSystemRouteHandler(deps: {
         });
         return true;
       }
-      const result = await checkForHi0Update({ force });
+      const linuxPackageFormat = deps.appUpdater.getLinuxTargetFormat?.();
+      const result = await checkForHi0Update({ force, linuxPackageFormat });
       deps.sendJson(res, 200, {
         ...result,
-        canSelfUpdate: deps.appUpdater.canSelfUpdate(),
+        canSelfUpdate: deps.appUpdater.canSelfUpdate() && result.canSelfUpdate !== false,
       });
       return true;
     }
@@ -949,7 +950,12 @@ export function createSystemRouteHandler(deps: {
       }
       await deps.readJsonBody(req);
       const checkFn = deps.checkForUpdate ?? checkForHi0Update;
-      const updateOpts = { forAutoApply: true, allowUnsignedFallback: false } as const;
+      const linuxPackageFormat = deps.appUpdater.getLinuxTargetFormat?.();
+      const updateOpts = {
+        forAutoApply: true,
+        allowUnsignedFallback: false,
+        ...(linuxPackageFormat ? { linuxPackageFormat } : {}),
+      } as const;
       let latest = await checkFn({ force: false, ...updateOpts });
       if (!latest.ok || !latest.updateAvailable || !latest.latestVersion || !latest.downloadUrl) {
         latest = await checkFn({ force: true, ...updateOpts });
@@ -968,7 +974,17 @@ export function createSystemRouteHandler(deps: {
         });
         return true;
       }
-      if (hasConfiguredUpdatePublicKeys() && latest.signatureVerified !== true) {
+      if (latest.canSelfUpdate === false) {
+        deps.sendJson(res, 400, {
+          ok: false,
+          error: 'No compatible self-update package format is published for this installation',
+        });
+        return true;
+      }
+      if (
+        (hasConfiguredUpdatePublicKeys() || Boolean(process.env.HI0_UPDATE_MIRROR_URL?.trim())) &&
+        latest.signatureVerified !== true
+      ) {
         deps.sendJson(res, 400, {
           ok: false,
           error: 'Release manifest signature verification failed; automatic update blocked',
@@ -981,6 +997,7 @@ export function createSystemRouteHandler(deps: {
         url: latest.downloadUrl,
         sha256: latest.sha256 ?? null,
         sizeBytes: latest.sizeBytes ?? null,
+        signatureVerified: latest.signatureVerified === true,
       });
       deps.sendJson(res, 200, { ok: true, updater });
       return true;
