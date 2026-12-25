@@ -119,6 +119,10 @@ $RuntimeDir = Join-Path $StageDir 'runtime'
 
 Write-Host "==> Building Hi0 for Windows ($Arch) v$Version"
 
+# 0. Verify cross-manifest version parity before building
+$VersionParityScript = Join-Path $RootDir 'scripts\check-version-parity.mjs'
+Invoke-NativeCommand -FilePath 'node' -ArgumentList @($VersionParityScript, '--expected', $Version) -Description 'Cross-manifest version parity check'
+
 # 1. Ensure workspace JS/TS packages & console frontend are built
 Push-Location $RootDir
 try {
