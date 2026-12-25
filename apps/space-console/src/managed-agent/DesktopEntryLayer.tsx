@@ -950,7 +950,10 @@ export function DesktopEntryLayer({
             type="button"
             className="hi0-dcard__head"
             data-action="open-launchpad"
-            aria-label={launchpadLabel}
+            aria-label={t('managed.desktopCard.openAppsAria', {
+              apps: appsLabel,
+              launchpad: launchpadLabel,
+            })}
             onClick={() => {
               if (isClickSuppressed()) return;
               onOpenLaunchpad();
