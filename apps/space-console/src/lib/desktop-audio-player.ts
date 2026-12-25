@@ -63,6 +63,14 @@ export function parseHi0AudioFrame(buffer: ArrayBuffer | Uint8Array): ParsedHi0A
   return { version, channel, codec, flags, seq, timestampMs, payload };
 }
 
+export function shouldRunDesktopAudioStream(opts: {
+  waylandReady: boolean;
+  unlocked: boolean;
+  muted: boolean;
+}): boolean {
+  return opts.waylandReady && opts.unlocked && !opts.muted;
+}
+
 export function clampVolume(value: number): number {
   if (!Number.isFinite(value)) return DEFAULT_VOLUME;
   return Math.min(1, Math.max(0, value));
@@ -268,6 +276,9 @@ export class DesktopAudioPlayer {
     this.state.muted = muted;
     saveDesktopAudioPrefs({ volume: this.state.volume, muted: this.state.muted });
     this.applyGain();
+    if (muted) {
+      this.workletNode?.port.postMessage({ type: 'reset' });
+    }
     this.emitState();
   }
 
@@ -526,7 +537,9 @@ export class DesktopAudioPlayer {
   private handleDecodedAudioData(audioData: AudioData): void {
     try {
       const frames = audioData.numberOfFrames;
-      if (!this.workletNode || frames <= 0) return;
+      if (!this.workletNode || frames <= 0 || this.state.muted) {
+        return;
+      }
 
       const left = new Float32Array(frames);
       const right = new Float32Array(frames);
@@ -558,10 +571,15 @@ export class DesktopAudioPlayer {
     }
   }
 
-  private handleBinaryFrame(raw: ArrayBuffer): void {
-    if (!this.state.unlocked || !this.workletNode) return;
+  handleBinaryFrame(raw: ArrayBuffer): void {
+    if (!this.state.unlocked || !this.workletNode || this.state.muted) {
+      return;
+    }
     const frame = parseHi0AudioFrame(raw);
     if (!frame || frame.channel !== HI0_AUDIO_CHANNEL_DESKTOP || frame.codec !== HI0_AUDIO_CODEC_OPUS) {
+      return;
+    }
+    if ((frame.flags & HI0_AUDIO_FLAG_SILENCE) !== 0) {
       return;
     }
     if (frame.payload.byteLength === 0) return;

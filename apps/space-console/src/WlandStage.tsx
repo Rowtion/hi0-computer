@@ -70,6 +70,7 @@ import {
 } from './components/host-browser-helpers';
 import {
   DesktopAudioPlayer,
+  shouldRunDesktopAudioStream,
   type DesktopAudioState,
 } from './lib/desktop-audio-player';
 import {
@@ -1110,12 +1111,17 @@ export const WlandStage = memo(function WlandStage({
   useEffect(() => {
     const player = desktopAudioRef.current;
     if (!player) return;
-    if (waylandReady) {
+    const shouldStream = shouldRunDesktopAudioStream({
+      waylandReady,
+      unlocked: desktopAudioState.unlocked,
+      muted: desktopAudioState.muted,
+    });
+    if (shouldStream) {
       player.start();
     } else {
       player.stop();
     }
-  }, [waylandReady]);
+  }, [waylandReady, desktopAudioState.unlocked, desktopAudioState.muted]);
 
   useEffect(() => {
     desktopAudioRef.current?.setDucked(Boolean(spiritOrbVoiceActive));

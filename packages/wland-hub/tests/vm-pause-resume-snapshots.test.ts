@@ -2114,6 +2114,7 @@ test('DockerVmDriver: pending quota change while paused recreates container on r
     await vm.pause();
     vm.setEgressProxyEndpointResolver(async () => ({
       host: 'host.docker.internal',
+      hostGatewayIp: '192.168.64.1',
       port: 59123,
       url: 'http://host.docker.internal:59123',
     }));
@@ -2132,7 +2133,15 @@ test('DockerVmDriver: pending quota change while paused recreates container on r
     await vm.pause();
     const linkedDir = join(dir, 'extra-share');
     mkdirSync(linkedDir, { recursive: true });
-    await vm.setLinkedFolders([{ mountName: 'extra', hostPath: linkedDir }]);
+    await vm.setLinkedFolders([
+      {
+        id: 'lf-1',
+        name: 'extra',
+        mountName: 'extra',
+        hostPath: linkedDir,
+        addedAt: '2026-01-01T00:00:00.000Z',
+      },
+    ]);
     calls.length = 0;
     const resumedAfterMountChange = await vm.resume();
     assert.equal(resumedAfterMountChange.lifecycleState, 'running');
