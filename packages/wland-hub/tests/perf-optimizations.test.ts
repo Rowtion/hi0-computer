@@ -25,12 +25,13 @@ import { createMcpRuntime, type McpVmController } from '../src/mcp-runtime.js';
 import {
   decodePngToRgba,
   encodeRgbaToPng,
+  maskRgbaRegions,
   redactAndCropPngAsync,
   redactPngRegions,
   redactPngRegionsAsync,
   shutdownPngWorker,
 } from '../src/redaction.js';
-import type { ShadowCompositor } from '../src/shadow-compositor.js';
+import { ShadowCompositor } from '../src/shadow-compositor.js';
 import { ShellRunRegistry } from '../src/shell-stream.js';
 import { OsUserManager } from '../src/users.js';
 
@@ -880,5 +881,642 @@ test('recordKernelToolActivity computes async workspaceDiff and emits it on acti
   } finally {
     await host.close();
     rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('ShadowCompositor uses scale 1, frameInterval 0, zero idle ticks, and scoped ticks only while listeners/waiters are active', async () => {
+  const capturedOpts: Array<Record<string, unknown>> = [];
+  let tickCount = 0;
+  let onEventCb: ((ev: { type: string }) => void) | undefined;
+  let onWindowsChangeCb: (() => void) | undefined;
+
+  const fakeHeadless = {
+    tick: () => {
+      tickCount += 1;
+    },
+    windows: () => [],
+    window: () => undefined,
+    focused: () => undefined,
+    setOutput: () => {},
+    dispose: () => {},
+  };
+
+  const shadow = new ShadowCompositor({
+    upstreamWsUrl: 'ws://127.0.0.1:1/ws',
+    idleDisconnectMs: 0,
+    frameIntervalMs: 20,
+    createHeadlessFn: (async (opts: Record<string, unknown>) => {
+      capturedOpts.push(opts);
+      onEventCb = opts.onEvent as (ev: { type: string }) => void;
+      onWindowsChangeCb = opts.onWindowsChange as () => void;
+      queueMicrotask(() => onEventCb?.({ type: 'synced' }));
+      return fakeHeadless;
+    }) as unknown as NonNullable<ConstructorParameters<typeof ShadowCompositor>[0]['createHeadlessFn']>,
+  });
+
+  try {
+    await shadow.ensureConnected();
+    assert.equal(capturedOpts.length, 1);
+    assert.equal(capturedOpts[0].scale, 1, 'createHeadless must initialize at scale: 1');
+    assert.equal(capturedOpts[0].frameInterval, 0, 'createHeadless must disable unconditional timer with frameInterval: 0');
+
+    // Idle with no listeners/waiters: zero background ticks over ~100ms
+    const ticksAfterConnect = tickCount;
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(
+      tickCount,
+      ticksAfterConnect,
+      `Expected zero idle timer ticks, got ${tickCount - ticksAfterConnect}`,
+    );
+
+    // Wayland commit drives an on-demand tick immediately
+    onEventCb?.({ type: 'commit' });
+    assert.equal(tickCount, ticksAfterConnect + 1, 'Commit event must drive hl.tick() on demand');
+
+    // Subscribing via onCommit starts the scoped timer; unsubscribing stops it
+    const unsub = shadow.onCommit(() => {});
+    const ticksBeforeSub = tickCount;
+    await new Promise((r) => setTimeout(r, 85));
+    assert.ok(
+      tickCount > ticksBeforeSub,
+      `Expected scoped timer ticks while onCommit listener is active, got ${tickCount - ticksBeforeSub}`,
+    );
+    unsub();
+    const ticksAfterUnsub = tickCount;
+    await new Promise((r) => setTimeout(r, 85));
+    assert.equal(
+      tickCount,
+      ticksAfterUnsub,
+      `Expected zero timer ticks after onCommit unsubscribe, got ${tickCount - ticksAfterUnsub}`,
+    );
+
+    // waitForWindowChange starts the scoped timer while waiting and stops when woken
+    const ticksBeforeWait = tickCount;
+    const waitPromise = shadow.waitForWindowChange(250);
+    await new Promise((r) => setTimeout(r, 70));
+    assert.ok(
+      tickCount > ticksBeforeWait,
+      'Expected scoped timer ticks while waitForWindowChange is pending',
+    );
+    onWindowsChangeCb?.();
+    assert.equal(await waitPromise, true);
+    const ticksAfterWait = tickCount;
+    await new Promise((r) => setTimeout(r, 85));
+    assert.equal(
+      tickCount,
+      ticksAfterWait,
+      `Expected zero timer ticks after waitForWindowChange resolves, got ${tickCount - ticksAfterWait}`,
+    );
+  } finally {
+    shadow.disconnect();
+  }
+});
+
+test('ShadowCompositor.getWindowPreviewPng requests scale 1 and screenshotPng caches by commitSeq', async () => {
+  const screenshotCalls: Array<{ window?: unknown; scale?: number }> = [];
+  let encodePngCalls = 0;
+
+  const win = {
+    key: 'c1s10',
+    conn: 1,
+    surface: 10,
+    title: 'Editor',
+    appId: 'code',
+    decorated: true,
+    minW: 0,
+    minH: 0,
+    maxW: 0,
+    maxH: 0,
+    x: 128,
+    y: 36,
+    width: 320,
+    height: 200,
+    originX: 128,
+    originY: 36,
+    z: 1,
+    maximized: false,
+    fullscreen: false,
+    minimized: false,
+    hidden: false,
+    tiled: 0,
+    acked: null,
+    focused: true,
+  };
+
+  const shadow = new ShadowCompositor({
+    upstreamWsUrl: 'ws://127.0.0.1:1/ws',
+    idleDisconnectMs: 0,
+    encodePngFn: async (img) => {
+      encodePngCalls += 1;
+      return new Uint8Array(encodeRgbaToPng(img));
+    },
+  });
+
+  const internals = shadow as unknown as {
+    headless: {
+      tick: () => void;
+      windows: () => typeof win[];
+      window: (ref: string) => typeof win | undefined;
+      focused: () => typeof win;
+      screenshot: (opts?: { window?: unknown; scale?: number }) => {
+        width: number;
+        height: number;
+        data: Uint8Array<ArrayBuffer>;
+      };
+      setOutput: () => void;
+      move: () => void;
+      resize: () => void;
+      raise: () => void;
+      setMaximized: () => void;
+      dispose: () => void;
+    } | null;
+    synced: boolean;
+    commitSeq: number;
+  };
+  internals.headless = {
+    tick: () => {},
+    windows: () => [win],
+    window: (ref) => (ref === win.key ? win : undefined),
+    focused: () => win,
+    screenshot: (opts) => {
+      screenshotCalls.push(opts ?? {});
+      const scale = opts?.scale ?? 1;
+      const w = Math.round(win.width * scale);
+      const h = Math.round(win.height * scale);
+      const data = new Uint8Array(new ArrayBuffer(w * h * 4));
+      data.fill(255);
+      return { width: w, height: h, data };
+    },
+    setOutput: () => {},
+    move: () => {},
+    resize: () => {},
+    raise: () => {},
+    setMaximized: () => {},
+    dispose: () => {},
+  };
+  internals.synced = true;
+  internals.commitSeq = 5;
+
+  try {
+    // Two consecutive screenshotPng calls at same commitSeq invoke hl.screenshot and encodePNG only once
+    const s1 = await shadow.screenshotPng(win.key);
+    const s2 = await shadow.screenshotPng(win.key);
+    assert.equal(screenshotCalls.length, 1, 'Second screenshotPng at same commitSeq must hit cache');
+    assert.equal(encodePngCalls, 1, 'Second screenshotPng at same commitSeq must not re-encode PNG');
+    assert.equal(Buffer.compare(s1.png, s2.png), 0);
+    assert.equal(s1.width, 320);
+    assert.equal(s1.height, 200);
+
+    // Advancing commitSeq invalidates cache
+    internals.commitSeq = 6;
+    const preview = await shadow.getWindowPreviewPng(win.key);
+    assert.ok(preview, 'Expected non-null preview PNG');
+    assert.equal(screenshotCalls.length, 2);
+    assert.equal(encodePngCalls, 2);
+    assert.deepEqual(screenshotCalls[1], { window: win.key, scale: 1 });
+    const decoded = decodePngToRgba(preview);
+    assert.ok(decoded, 'Preview buffer must be a valid PNG');
+    assert.equal(decoded.width, 320);
+    assert.equal(decoded.height, 200);
+
+    // Viewport resize clears screenshotPng cache even at same commitSeq
+    assert.equal(shadow.setViewport(1024, 768), true);
+    await shadow.screenshotPng(win.key);
+    assert.equal(screenshotCalls.length, 3);
+    assert.equal(encodePngCalls, 3);
+  } finally {
+    shadow.disconnect();
+  }
+});
+
+test('encodeJPEGAsync supports zero-copy owned ArrayBuffer transfer and captureActiveWindowJpegAsync uses single-window fast path with multi-window fallback', async () => {
+  // 1. Direct encodeJPEGAsync transferBuffer contract
+  const w = 128;
+  const h = 96;
+  const preservedData = new Uint8Array(new ArrayBuffer(w * h * 4));
+  preservedData.fill(180);
+  const ownedData = new Uint8Array(new ArrayBuffer(w * h * 4));
+  ownedData.fill(180);
+
+  try {
+    const defaultJpeg = await encodeJPEGAsync({ width: w, height: h, data: preservedData }, 82);
+    assert.equal(preservedData.buffer.byteLength, w * h * 4, 'Default encodeJPEGAsync must preserve caller buffer');
+
+    const transferredJpeg = await encodeJPEGAsync(
+      { width: w, height: h, data: ownedData },
+      82,
+      { transferBuffer: true },
+    );
+    assert.equal(
+      ownedData.buffer.byteLength,
+      0,
+      'encodeJPEGAsync({ transferBuffer: true }) must transfer and detach owned ArrayBuffer without copying',
+    );
+    assert.equal(Buffer.compare(defaultJpeg, transferredJpeg), 0);
+
+    // 2. ShadowCompositor single-window fast path + zero-copy transfer + multi-window fallback
+    const screenshotCalls: Array<{ window?: unknown; scale?: number }> = [];
+    const returnedWindowBuffers: ArrayBuffer[] = [];
+
+    const primaryWin = {
+      key: 'c1s1',
+      conn: 1,
+      surface: 1,
+      title: 'App',
+      appId: 'app',
+      decorated: true,
+      minW: 0,
+      minH: 0,
+      maxW: 0,
+      maxH: 0,
+      x: 128,
+      y: 36,
+      width: 1024,
+      height: 680,
+      originX: 128,
+      originY: 36,
+      z: 1,
+      maximized: false,
+      fullscreen: false,
+      minimized: false,
+      hidden: false,
+      tiled: 0,
+      acked: null,
+      focused: true,
+    };
+    const childDialog = {
+      key: 'c1s2',
+      conn: 1,
+      surface: 2,
+      title: 'Save As',
+      appId: 'app',
+      decorated: true,
+      minW: 0,
+      minH: 0,
+      maxW: 500,
+      maxH: 400,
+      x: 440,
+      y: 220,
+      width: 400,
+      height: 300,
+      originX: 440,
+      originY: 220,
+      z: 2,
+      maximized: false,
+      fullscreen: false,
+      minimized: false,
+      hidden: false,
+      tiled: 0,
+      acked: null,
+      focused: false,
+    };
+
+    let activeWindows = [primaryWin];
+    const shadow = new ShadowCompositor({
+      upstreamWsUrl: 'ws://127.0.0.1:1/ws',
+      idleDisconnectMs: 0,
+    });
+    const internals = shadow as unknown as {
+      headless: {
+        tick: () => void;
+        windows: () => typeof activeWindows;
+        window: (ref: string) => (typeof primaryWin) | undefined;
+        focused: () => typeof primaryWin;
+        move: () => void;
+        resize: () => void;
+        raise: () => void;
+        setMaximized: () => void;
+        screenshot: (opts?: { window?: unknown; scale?: number }) => {
+          width: number;
+          height: number;
+          data: Uint8Array<ArrayBuffer>;
+        };
+        setOutput: () => void;
+        dispose: () => void;
+      } | null;
+      synced: boolean;
+      commitSeq: number;
+    };
+    internals.headless = {
+      tick: () => {},
+      windows: () => activeWindows,
+      window: (ref) => activeWindows.find((item) => item.key === ref),
+      focused: () => primaryWin,
+      move: () => {},
+      resize: () => {},
+      raise: () => {},
+      setMaximized: () => {},
+      screenshot: (opts) => {
+        screenshotCalls.push(opts ?? {});
+        if (opts?.window) {
+          const data = new Uint8Array(new ArrayBuffer(primaryWin.width * primaryWin.height * 4));
+          data.fill(255);
+          returnedWindowBuffers.push(data.buffer);
+          return { width: primaryWin.width, height: primaryWin.height, data };
+        }
+        const data = new Uint8Array(new ArrayBuffer(1280 * 800 * 4));
+        data.fill(255);
+        return { width: 1280, height: 800, data };
+      },
+      setOutput: () => {},
+      dispose: () => {},
+    };
+    internals.synced = true;
+    internals.commitSeq = 10;
+
+    try {
+      // Single visible window -> fast path calls hl.screenshot({ window: 'c1s1', scale: 1 })
+      // and transfers that exact ArrayBuffer directly to the JPEG worker (detaching it)
+      const singleRes = await shadow.captureActiveWindowJpegAsync({ quality: 80 });
+      assert.ok(singleRes);
+      assert.deepEqual(screenshotCalls, [{ window: 'c1s1', scale: 1 }]);
+      assert.equal(singleRes.offsetX, 128);
+      assert.equal(singleRes.offsetY, 36);
+      assert.equal(singleRes.width, 1024);
+      assert.equal(singleRes.height, 680);
+      assert.equal(singleRes.data[0], 0xff);
+      assert.equal(singleRes.data[1], 0xd8);
+      assert.equal(
+        returnedWindowBuffers[0]?.byteLength,
+        0,
+        'Single-window fast path must transfer compositor RGBA ArrayBuffer directly without extra copies',
+      );
+
+      // Visible transient child dialog -> must keep full-desktop fallback path
+      activeWindows = [primaryWin, childDialog];
+      internals.commitSeq = 11;
+      const multiRes = await shadow.captureActiveWindowJpegAsync({ quality: 80 });
+      assert.ok(multiRes);
+      assert.deepEqual(screenshotCalls[1], { scale: 1 });
+      assert.equal(multiRes.offsetX, 128);
+      assert.equal(multiRes.offsetY, 36);
+      assert.equal(multiRes.data[0], 0xff);
+      assert.equal(multiRes.data[1], 0xd8);
+    } finally {
+      shadow.disconnect();
+    }
+  } finally {
+    shutdownJpegWorker();
+  }
+});
+
+test('getLiveToolActivity is zero-I/O sync by default and uses bounded async I/O when includeRecentFiles is opted in', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-live-recent-'));
+  const oldTime = new Date(Date.now() - 3_600_000);
+  // Populate 5,000 unmodified files across 10 directories at depth 1
+  for (let d = 0; d < 10; d += 1) {
+    const sub = join(tmp, `dir_${d}`);
+    mkdirSync(sub, { recursive: true });
+    for (let i = 0; i < 500; i += 1) {
+      const p = join(sub, `old_${i}.txt`);
+      writeFileSync(p, `old file ${i}`);
+      utimesSync(p, oldTime, oldTime);
+    }
+  }
+
+  let currentWsRoot: string | undefined = tmp;
+  const activityLog: ActivityEntry[] = [];
+  let capturedGetLiveToolActivity:
+    | ((
+        sessionId: string,
+        activeToolName?: string,
+        options?: { includeRecentFiles?: boolean },
+      ) => unknown)
+    | undefined;
+
+  const host = createManagedAgentHost({
+    baseDataDir: tmp,
+    workspaceDir: tmp,
+    arbiter: new InputArbiter({ initialState: 'AGENT_CONTROL' }),
+    osUsers: new OsUserManager(),
+    shellRuns: new ShellRunRegistry(),
+    declaredOutputs: new DeclaredOutputsStore({ getSpaceDir: () => currentWsRoot ?? tmp }),
+    activityLog,
+    vm: {
+      status: async () => ({
+        runtime: 'apple-container',
+        vmName: 'hi0-test-vm',
+        image: 'hi0-runtime:v1',
+        guestArch: 'arm64',
+        vmRunning: true,
+        waylandReady: false,
+        firewallActive: true,
+        blockedCidrs: [],
+        workspaceDir: tmp,
+        apps: [],
+      }),
+      execShell: async () => ({
+        exitCode: 0,
+        stdout: '',
+        stderr: '',
+        cwd: '/workspace',
+        user: 'guiuser' as const,
+      }),
+    },
+    getSessionTracker: () => null,
+    getCurrentSpaceState: () => ({
+      initialized: true,
+      spaceDir: currentWsRoot ?? '',
+      defaultSpaceDir: tmp,
+      linkedFolders: [],
+    }),
+    getEffectiveSpaceRoots: () => [],
+    listOutputsWithOwners: async () => [],
+    recordMcpClient: () => 'hi0-builtin',
+    getLastHumanClientId: () => 'human',
+    setLastHumanClientId: () => {},
+    settleExternalAgentIdle: () => false,
+    runMcpTool: async () => ({
+      ok: true,
+      data: {},
+      epoch: 0,
+      controlState: 'AGENT_CONTROL',
+      disposition: { delivery: 'confirmed', retry: 'safe' },
+    }),
+    nextSeq: () => 1,
+    makeStateEvent: () => ({
+      type: 'session.state',
+      seq: 1,
+      state: 'AGENT_CONTROL',
+      epoch: 0,
+      controllerClientId: null,
+      locked: false,
+    }),
+    broadcastControlEvent: () => {},
+    broadcastActivityEvent: () => {},
+    backend: (ctx) => {
+      capturedGetLiveToolActivity = ctx.getLiveToolActivity;
+      return {
+        isConfigured: () => false,
+        getPublicConfig: () => ({}) as never,
+        getActiveSession: () => null,
+        listSessions: () => [],
+        close: async () => {},
+      } as never;
+    },
+  });
+
+  try {
+    assert.ok(capturedGetLiveToolActivity, 'Expected factoryCtx.getLiveToolActivity');
+
+    // 1. Idle session with default / includeRecentFiles: false returns null synchronously
+    const idleDefault = capturedGetLiveToolActivity('sess_idle');
+    assert.equal(idleDefault, null);
+    const idleFalse = capturedGetLiveToolActivity('sess_idle', 'shell', {
+      includeRecentFiles: false,
+    });
+    assert.equal(idleFalse, null);
+
+    // 2. Running tool with includeRecentFiles: false returns synchronously with zero FS I/O
+    activityLog.push({
+      actionId: 'act_hb_1',
+      sessionId: 'sess_active',
+      client: 'hi0-builtin',
+      status: 'running',
+      tier: 'shell',
+      tool: 'shell',
+      summary: 'Running build',
+      startedAt: Date.now(),
+      phaseTitle: 'Compiling workspace',
+      outputTail: 'step 2/4 ok\n',
+    } as unknown as ActivityEntry);
+
+    const t0 = performance.now();
+    const hbSnap = capturedGetLiveToolActivity('sess_active', 'shell', {
+      includeRecentFiles: false,
+    }) as {
+      phaseTitle?: string;
+      stdoutBytes: number;
+      outputTail?: string;
+      recentFiles?: unknown;
+      then?: unknown;
+    } | null;
+    const hbElapsedMs = performance.now() - t0;
+
+    assert.ok(hbSnap && typeof hbSnap.then !== 'function', 'Heartbeat snapshot must be synchronous');
+    assert.equal(hbSnap.phaseTitle, 'Compiling workspace');
+    assert.ok(hbSnap.stdoutBytes > 0);
+    assert.equal(hbSnap.outputTail, 'step 2/4 ok\n');
+    assert.equal(hbSnap.recentFiles, undefined);
+    assert.ok(
+      hbElapsedMs < 5,
+      `Heartbeat getLiveToolActivity must not block event loop (took ${hbElapsedMs.toFixed(2)}ms)`,
+    );
+
+    // 3. Opt-in scan over 5,000 unmodified files returns a Promise, does not block synchronously, and caps scanned entries
+    const tAsyncStart = performance.now();
+    const optInPromise = capturedGetLiveToolActivity('sess_active', 'shell', {
+      includeRecentFiles: true,
+    }) as Promise<{
+      phaseTitle?: string;
+      stdoutBytes: number;
+      outputTail?: string;
+      recentFiles?: Array<{ path: string; preview: string }>;
+    } | null>;
+    const syncDispatchMs = performance.now() - tAsyncStart;
+    assert.equal(typeof optInPromise?.then, 'function', 'Opt-in scan must return a Promise');
+    assert.ok(
+      syncDispatchMs < 5,
+      `Opt-in async scan dispatch should not block event loop (took ${syncDispatchMs.toFixed(2)}ms)`,
+    );
+
+    const optInSnap = await optInPromise;
+    assert.ok(optInSnap);
+    assert.equal(optInSnap.phaseTitle, 'Compiling workspace');
+    assert.equal(optInSnap.recentFiles, undefined);
+
+    // 4. Idle session with 5,000 unmodified files and includeRecentFiles: true still resolves to null
+    activityLog.length = 0;
+    const idleOptIn = await (capturedGetLiveToolActivity('sess_idle', undefined, {
+      includeRecentFiles: true,
+    }) as Promise<unknown>);
+    assert.equal(idleOptIn, null);
+
+    // 5. Missing workspace root (ENOENT) is handled gracefully
+    currentWsRoot = join(tmp, 'does-not-exist');
+    const missingRootSnap = await (capturedGetLiveToolActivity('sess_idle', undefined, {
+      includeRecentFiles: true,
+    }) as Promise<unknown>);
+    assert.equal(missingRootSnap, null);
+
+    // 6. Small workspace with recent files preserves filtering (NUL-byte, dotfile, SKIP_DIRS, size) and secret redaction
+    const smallWs = mkdtempSync(join(tmpdir(), 'hi0-live-recent-small-'));
+    try {
+      currentWsRoot = smallWs;
+      mkdirSync(join(smallWs, 'out'), { recursive: true });
+      mkdirSync(join(smallWs, 'node_modules'), { recursive: true });
+      writeFileSync(join(smallWs, 'out', 'progress.txt'), 'STEP=3 token=sk-secret1234567890abcdef1234567890');
+      writeFileSync(join(smallWs, 'out', 'binary.bin'), Buffer.from([0x41, 0x00, 0x42]));
+      writeFileSync(join(smallWs, 'out', 'empty.txt'), '');
+      writeFileSync(join(smallWs, 'out', 'too-big.txt'), 'x'.repeat(20_000));
+      writeFileSync(join(smallWs, '.hidden.txt'), 'secret hidden');
+      writeFileSync(join(smallWs, 'node_modules', 'pkg.txt'), 'ignored dep');
+
+      const previewSnap = (await capturedGetLiveToolActivity('sess_preview', undefined, {
+        includeRecentFiles: true,
+      })) as { recentFiles?: Array<{ path: string; preview: string }> } | null;
+
+      assert.ok(previewSnap?.recentFiles, 'Expected recentFiles preview');
+      assert.equal(previewSnap.recentFiles.length, 1);
+      assert.equal(previewSnap.recentFiles[0].path, '/workspace/out/progress.txt');
+      assert.match(previewSnap.recentFiles[0].preview, /STEP=3/);
+      assert.doesNotMatch(previewSnap.recentFiles[0].preview, /sk-secret1234567890abcdef1234567890/);
+    } finally {
+      rmSync(smallWs, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  } finally {
+    await host.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('pre-encode RGBA masking + single JPEG pass beats legacy PNG encode + redactPngRegionsAsync in payload bytes on 1440x900 frame', async () => {
+  const width = 1440;
+  const height = 900;
+  const baseData = new Uint8Array(new ArrayBuffer(width * height * 4));
+  // Rich gradient + deterministic detail pattern (realistic desktop content)
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const idx = (y * width + x) * 4;
+      baseData[idx] = ((x * 3 + y) ^ ((x >> 3) * 17)) & 0xff;
+      baseData[idx + 1] = ((y * 5 + (x >> 1)) ^ ((y >> 3) * 29)) & 0xff;
+      baseData[idx + 2] = ((x + y * 2) ^ ((x + y) >> 4) * 13) & 0xff;
+      baseData[idx + 3] = 255;
+    }
+  }
+  const sensitiveRects = [
+    { x: 420, y: 280, width: 320, height: 36 },
+    { x: 420, y: 340, width: 320, height: 36 },
+  ];
+
+  try {
+    // Legacy two-pass path: encode full RGBA to PNG, then inflate + mask + deflate via redactPngRegionsAsync
+    const legacyStart = performance.now();
+    const rawPng = encodeRgbaToPng({ width, height, data: baseData });
+    const legacyRedacted = await redactPngRegionsAsync(rawPng, sensitiveRects);
+    const legacyMs = performance.now() - legacyStart;
+
+    // New single-pass path: mask raw RGBA in place on a copy, then encode once to JPEG quality 82
+    const singlePassStart = performance.now();
+    const rgbaCopy = new Uint8Array(baseData);
+    const maskedCount = maskRgbaRegions({ width, height, data: rgbaCopy }, sensitiveRects);
+    const singlePassJpeg = await encodeJPEGAsync({ width, height, data: rgbaCopy }, 82);
+    const singlePassMs = performance.now() - singlePassStart;
+
+    assert.equal(maskedCount, sensitiveRects.length);
+    assert.equal(legacyRedacted.redactedCount, sensitiveRects.length);
+    assert.equal(singlePassJpeg[0], 0xff);
+    assert.equal(singlePassJpeg[1], 0xd8);
+    assert.equal(singlePassJpeg[singlePassJpeg.length - 2], 0xff);
+    assert.equal(singlePassJpeg[singlePassJpeg.length - 1], 0xd9);
+
+    // JPEG payload must be dramatically smaller than legacy PNG payload (>50% savings)
+    assert.ok(
+      singlePassJpeg.length < legacyRedacted.png.length * 0.5,
+      `Expected masked JPEG (${singlePassJpeg.length} B) to be < 50% of legacy redacted PNG (${legacyRedacted.png.length} B); legacy=${legacyMs.toFixed(1)}ms singlePass=${singlePassMs.toFixed(1)}ms`,
+    );
+  } finally {
+    shutdownJpegWorker();
+    shutdownPngWorker();
   }
 });
