@@ -12,7 +12,12 @@ import {
 import { join, resolve } from 'node:path';
 import type { ProviderOAuthSecretPair, ProviderSecretStore } from '@hi0/managed-agent';
 import type { ManagedProviderId } from '@hi0/protocol';
-import type { GeminiKeyVault, GeminiSecretStorageBackend } from './gemini-key-vault.js';
+import {
+  GeminiVaultError,
+  type GeminiKeyVault,
+  type GeminiSecretStorageBackend,
+} from './gemini-key-vault.js';
+import { redactSecretText } from './redaction.js';
 
 interface AesGcmSealedBox {
   alg: 'aes-256-gcm';
@@ -32,7 +37,7 @@ interface EncryptedProviderSecretsEnvelope {
   sealed: AesGcmSealedBox;
 }
 
-export interface ProviderSecretVaultOptions {
+interface ProviderSecretVaultOptions {
   /** Host data directory (e.g. `<baseDataDir>`). When omitted without native helper, operates strictly in memory. */
   baseDataDir?: string;
   /** Optional `GeminiKeyVault` instance so `'gemini'` API keys stay synchronized with `/api/gemini/key`. */
@@ -41,12 +46,28 @@ export interface ProviderSecretVaultOptions {
   nativeHelperPath?: string;
   /** Optional explicit backend label (`macos-keychain` | `windows-dpapi`). Defaults to `HI0_SECRET_VAULT_BACKEND` or platform inference. */
   nativeBackend?: 'macos-keychain' | 'windows-dpapi';
+  /** Optional timeout override in milliseconds for native OS vault helper invocations (default 5000ms, 15000ms for Windows DPAPI). */
+  nativeHelperTimeoutMs?: number;
   /** Optional 32-byte master key override for deterministic testing of the encrypted vault fallback. */
   masterKey?: Buffer;
 }
 
+type NativeHelperReadResult =
+  | { status: 'found'; payload: string }
+  | { status: 'not-found' }
+  | { status: 'error' };
+
+interface ExecFileSyncError extends Error {
+  code?: string | number;
+  status?: number | null;
+  signal?: NodeJS.Signals | null;
+  stderr?: string | Buffer | null;
+}
+
 const VAULT_ACCOUNT_NAME = 'provider-secrets-v1';
 const VAULT_AAD = Buffer.from('hi0-provider-secrets-vault:v1', 'utf8');
+const DEFAULT_NATIVE_HELPER_TIMEOUT_MS = 5_000;
+const WINDOWS_DPAPI_HELPER_TIMEOUT_MS = 15_000;
 
 function safeChmod(targetPath: string, mode: number): void {
   if (process.platform === 'win32') return;
@@ -159,10 +180,13 @@ export class ProviderSecretVault {
   private readonly envelopePath: string | null;
   private readonly masterKeyPath: string | null;
   private readonly nativeHelperPath: string | null;
-  private readonly storageBackend: GeminiSecretStorageBackend;
+  private readonly nativeBackend: 'macos-keychain' | 'windows-dpapi' | null;
+  private readonly nativeHelperTimeoutMs: number;
+  private storageBackend: GeminiSecretStorageBackend;
   private readonly geminiKeyVault?: GeminiKeyVault;
   private readonly masterKeyOverride?: Buffer;
   private cachedMasterKey?: Buffer;
+  private lastPersistedSerialized: string | null = null;
   private apiKeys = new Map<string, string>();
   private oauthTokens = new Map<string, ProviderOAuthSecretPair>();
   private loaded = false;
@@ -178,11 +202,24 @@ export class ProviderSecretVault {
     const envHelper = options.nativeHelperPath ?? process.env.HI0_SECRET_VAULT_HELPER?.trim() ?? '';
     if (envHelper && existsSync(envHelper)) {
       this.nativeHelperPath = envHelper;
-      this.storageBackend = resolveNativeBackend(options.nativeBackend);
+      this.nativeBackend = resolveNativeBackend(options.nativeBackend);
+      this.storageBackend = this.nativeBackend;
     } else {
       this.nativeHelperPath = null;
+      this.nativeBackend = null;
       this.storageBackend = this.envelopePath ? 'encrypted-vault' : 'memory';
     }
+
+    const defaultTimeoutMs =
+      this.nativeBackend === 'windows-dpapi'
+        ? WINDOWS_DPAPI_HELPER_TIMEOUT_MS
+        : DEFAULT_NATIVE_HELPER_TIMEOUT_MS;
+    this.nativeHelperTimeoutMs = Math.max(
+      50,
+      typeof options.nativeHelperTimeoutMs === 'number' && options.nativeHelperTimeoutMs > 0
+        ? options.nativeHelperTimeoutMs
+        : defaultTimeoutMs,
+    );
   }
 
   getStorageBackend(): GeminiSecretStorageBackend {
@@ -229,29 +266,104 @@ export class ProviderSecretVault {
     return args;
   }
 
-  private readFromNativeHelper(): string | null {
-    if (!this.nativeHelperPath) return null;
+  private logVaultDiagnostic(
+    operation: 'read' | 'write' | 'delete',
+    err: unknown,
+    sensitiveSecrets: string[] = [],
+  ): void {
+    const e = err as ExecFileSyncError | undefined;
+    const parts: string[] = [`backend=${this.storageBackend}`];
+    if (typeof e?.code === 'string' && e.code) {
+      parts.push(`code=${e.code}`);
+    }
+    if (typeof e?.status === 'number') {
+      parts.push(`status=${e.status}`);
+    }
+    if (typeof e?.signal === 'string' && e.signal) {
+      parts.push(`signal=${e.signal}`);
+    }
+    const rawStderr =
+      typeof e?.stderr === 'string'
+        ? e.stderr
+        : Buffer.isBuffer(e?.stderr)
+          ? e.stderr.toString('utf8')
+          : '';
+    const rawDetail =
+      err instanceof SyntaxError
+        ? 'Invalid JSON payload in credential vault'
+        : rawStderr.trim() || (e instanceof Error ? e.message : String(err ?? ''));
+    if (rawDetail) {
+      let safeDetail = redactSecretText(rawDetail);
+      for (const secret of sensitiveSecrets) {
+        if (secret) {
+          safeDetail = safeDetail.split(secret).join('[REDACTED]');
+        }
+      }
+      const compact = safeDetail.replace(/\s+/g, ' ').slice(0, 240);
+      if (compact) {
+        parts.push(`detail=${compact}`);
+      }
+    }
+    console.warn(`[provider-secret-vault] Vault ${operation} failed (${parts.join(', ')})`);
+  }
+
+  private collectInMemorySecretValues(): string[] {
+    const out: string[] = [];
+    for (const val of this.apiKeys.values()) {
+      if (val) out.push(val);
+    }
+    for (const pair of this.oauthTokens.values()) {
+      if (pair.accessToken) out.push(pair.accessToken);
+      if (pair.refreshToken) out.push(pair.refreshToken);
+    }
+    return out;
+  }
+
+  private readFromNativeHelper(): NativeHelperReadResult {
+    if (!this.nativeHelperPath) return { status: 'not-found' };
     try {
       const out = execFileSync(this.nativeHelperPath, this.buildHelperArgs('get'), {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
-        timeout: 5_000,
+        timeout: this.nativeHelperTimeoutMs,
       });
       const trimmed = out.trim();
-      return trimmed.length > 0 ? trimmed : null;
-    } catch {
-      return null;
+      return trimmed.length > 0 ? { status: 'found', payload: trimmed } : { status: 'not-found' };
+    } catch (err) {
+      const e = err as ExecFileSyncError | undefined;
+      if (e?.status === 2 && !e.signal && e.code !== 'ETIMEDOUT') {
+        return { status: 'not-found' };
+      }
+      this.logVaultDiagnostic('read', err);
+      return { status: 'error' };
     }
   }
 
   private writeToNativeHelper(serializedPayload: string): void {
     if (!this.nativeHelperPath) return;
-    execFileSync(this.nativeHelperPath, this.buildHelperArgs('set'), {
-      input: serializedPayload,
-      encoding: 'utf8',
-      stdio: ['pipe', 'pipe', 'pipe'],
-      timeout: 5_000,
-    });
+    try {
+      execFileSync(this.nativeHelperPath, this.buildHelperArgs('set'), {
+        input: serializedPayload,
+        encoding: 'utf8',
+        stdio: ['pipe', 'pipe', 'pipe'],
+        timeout: this.nativeHelperTimeoutMs,
+      });
+    } catch (err) {
+      this.logVaultDiagnostic('write', err, this.collectInMemorySecretValues());
+      const e = err as ExecFileSyncError | undefined;
+      const isUnavailable =
+        e?.code === 'ETIMEDOUT' || Boolean(e?.signal) || typeof e?.status !== 'number';
+      if (isUnavailable) {
+        throw new GeminiVaultError(
+          'VAULT_UNAVAILABLE',
+          'The system credential vault is temporarily unavailable. Unlock your system keychain or retry in a moment.',
+        );
+      }
+      throw new GeminiVaultError(
+        'VAULT_WRITE_FAILED',
+        'Failed to save provider credentials to the system credential vault. Check vault permissions and try again.',
+      );
+    }
   }
 
   private deleteFromNativeHelper(): void {
@@ -260,45 +372,126 @@ export class ProviderSecretVault {
       execFileSync(this.nativeHelperPath, this.buildHelperArgs('delete'), {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
-        timeout: 5_000,
+        timeout: this.nativeHelperTimeoutMs,
       });
-    } catch {
-      // Treat already-deleted as success
+    } catch (err) {
+      this.logVaultDiagnostic('delete', err);
+      const e = err as ExecFileSyncError | undefined;
+      const isUnavailable =
+        e?.code === 'ETIMEDOUT' || Boolean(e?.signal) || typeof e?.status !== 'number';
+      if (isUnavailable) {
+        throw new GeminiVaultError(
+          'VAULT_UNAVAILABLE',
+          'The system credential vault is temporarily unavailable. Unlock your system keychain or retry in a moment.',
+        );
+      }
+      throw new GeminiVaultError(
+        'VAULT_WRITE_FAILED',
+        'Failed to delete provider credentials from the system credential vault.',
+      );
     }
   }
 
-  private ensureLoaded(): void {
-    if (this.loaded) return;
-    this.loaded = true;
+  private readFromEnvelope(): string | null {
+    if (!this.envelopePath || !existsSync(this.envelopePath)) return null;
+    try {
+      safeChmod(this.envelopePath, 0o600);
+      const parsed = JSON.parse(
+        readFileSync(this.envelopePath, 'utf8'),
+      ) as EncryptedProviderSecretsEnvelope;
+      if (parsed?.version === 1 && parsed.sealed?.alg === 'aes-256-gcm') {
+        return unsealPayload(parsed.sealed, this.getOrCreateMasterKey());
+      }
+    } catch {
+      // Corrupt or unreadable envelope
+    }
+    return null;
+  }
 
-    let rawJson: string | null = null;
-
-    if (this.nativeHelperPath) {
-      rawJson = this.readFromNativeHelper();
-    } else if (this.envelopePath && existsSync(this.envelopePath)) {
+  private removeEnvelopeFile(): void {
+    if (this.envelopePath && existsSync(this.envelopePath)) {
       try {
-        safeChmod(this.envelopePath, 0o600);
-        const parsed = JSON.parse(
-          readFileSync(this.envelopePath, 'utf8'),
-        ) as EncryptedProviderSecretsEnvelope;
-        if (parsed?.version === 1 && parsed.sealed?.alg === 'aes-256-gcm') {
-          rawJson = unsealPayload(parsed.sealed, this.getOrCreateMasterKey());
-        }
+        rmSync(this.envelopePath, { force: true });
       } catch {
-        rawJson = null;
+        // Ignore cleanup errors
       }
     }
+  }
 
-    if (!rawJson) return;
-
-    try {
-      const payload = parseSealedPayload(rawJson);
-      this.apiKeys = new Map(Object.entries(payload.apiKeys));
-      this.oauthTokens = new Map(Object.entries(payload.oauth));
-    } catch {
+  private applyLoadedJson(rawJson: string | null): void {
+    if (!rawJson) {
       this.apiKeys = new Map();
       this.oauthTokens = new Map();
+      this.lastPersistedSerialized = null;
+      return;
     }
+    const payload = parseSealedPayload(rawJson);
+    this.apiKeys = new Map(Object.entries(payload.apiKeys));
+    this.oauthTokens = new Map(Object.entries(payload.oauth));
+    this.lastPersistedSerialized = JSON.stringify({
+      apiKeys: Object.fromEntries(this.apiKeys.entries()),
+      oauth: Object.fromEntries(this.oauthTokens.entries()),
+    });
+  }
+
+  private ensureLoaded(options: { forMutation?: boolean } = {}): void {
+    if (this.loaded) return;
+
+    if (this.nativeHelperPath) {
+      const nativeResult = this.readFromNativeHelper();
+      if (nativeResult.status === 'found') {
+        try {
+          this.applyLoadedJson(nativeResult.payload);
+        } catch (err) {
+          this.logVaultDiagnostic('read', err);
+          if (options.forMutation) {
+            throw new GeminiVaultError(
+              'VAULT_WRITE_FAILED',
+              'Existing provider credential vault data could not be decoded safely.',
+            );
+          }
+          this.apiKeys = new Map();
+          this.oauthTokens = new Map();
+          return;
+        }
+        this.storageBackend = this.nativeBackend ?? 'windows-dpapi';
+        this.loaded = true;
+        return;
+      }
+
+      if (nativeResult.status === 'not-found') {
+        const legacyJson =
+          this.nativeBackend === 'windows-dpapi' ? this.readFromEnvelope() : null;
+        try {
+          this.applyLoadedJson(legacyJson);
+        } catch {
+          this.applyLoadedJson(null);
+        }
+        this.storageBackend = legacyJson
+          ? 'encrypted-vault'
+          : (this.nativeBackend ?? 'macos-keychain');
+        this.loaded = true;
+        return;
+      }
+
+      // Transient native helper error / timeout / locked keychain:
+      // NEVER latch `this.loaded = true`, and fail closed before mutating so an empty map
+      // can never overwrite `provider-secrets-v1` and wipe other providers' credentials.
+      if (options.forMutation) {
+        throw new GeminiVaultError(
+          'VAULT_UNAVAILABLE',
+          'The system credential vault is temporarily unavailable. Unlock your system keychain or retry in a moment.',
+        );
+      }
+      return;
+    }
+
+    try {
+      this.applyLoadedJson(this.readFromEnvelope());
+    } catch {
+      this.applyLoadedJson(null);
+    }
+    this.loaded = true;
   }
 
   private persist(): void {
@@ -306,14 +499,10 @@ export class ProviderSecretVault {
     if (isEmpty) {
       if (this.nativeHelperPath) {
         this.deleteFromNativeHelper();
+        this.storageBackend = this.nativeBackend ?? 'macos-keychain';
       }
-      if (this.envelopePath && existsSync(this.envelopePath)) {
-        try {
-          rmSync(this.envelopePath, { force: true });
-        } catch {
-          // Ignore cleanup errors
-        }
-      }
+      this.removeEnvelopeFile();
+      this.lastPersistedSerialized = null;
       return;
     }
 
@@ -322,19 +511,36 @@ export class ProviderSecretVault {
       oauth: Object.fromEntries(this.oauthTokens.entries()),
     };
     const serialized = JSON.stringify(payload);
+    if (
+      serialized === this.lastPersistedSerialized &&
+      (!this.nativeHelperPath || this.storageBackend === this.nativeBackend)
+    ) {
+      return;
+    }
 
     if (this.nativeHelperPath) {
       this.writeToNativeHelper(serialized);
+      this.storageBackend = this.nativeBackend ?? 'windows-dpapi';
+      this.removeEnvelopeFile();
     } else if (this.envelopePath && this.vaultDir) {
-      mkdirSync(this.vaultDir, { recursive: true, mode: 0o700 });
-      safeChmod(this.vaultDir, 0o700);
-      const envelope: EncryptedProviderSecretsEnvelope = {
-        version: 1,
-        updatedAt: Date.now(),
-        sealed: sealPayload(serialized, this.getOrCreateMasterKey()),
-      };
-      writeAtomicSecure(this.envelopePath, `${JSON.stringify(envelope, null, 2)}\n`);
+      try {
+        mkdirSync(this.vaultDir, { recursive: true, mode: 0o700 });
+        safeChmod(this.vaultDir, 0o700);
+        const envelope: EncryptedProviderSecretsEnvelope = {
+          version: 1,
+          updatedAt: Date.now(),
+          sealed: sealPayload(serialized, this.getOrCreateMasterKey()),
+        };
+        writeAtomicSecure(this.envelopePath, `${JSON.stringify(envelope, null, 2)}\n`);
+      } catch (err) {
+        this.logVaultDiagnostic('write', err, this.collectInMemorySecretValues());
+        throw new GeminiVaultError(
+          'VAULT_WRITE_FAILED',
+          'Unable to save provider credentials to secure storage. Check disk space and permissions for the Hi0 data directory, then try again.',
+        );
+      }
     }
+    this.lastPersistedSerialized = serialized;
   }
 
   getApiKey(providerId: ManagedProviderId): string | null {
@@ -355,9 +561,16 @@ export class ProviderSecretVault {
       this.geminiKeyVault.setKey(secret);
       return;
     }
-    this.ensureLoaded();
+    this.ensureLoaded({ forMutation: true });
+    const prev = this.apiKeys.get(providerId);
     this.apiKeys.set(providerId, secret);
-    this.persist();
+    try {
+      this.persist();
+    } catch (err) {
+      if (prev === undefined) this.apiKeys.delete(providerId);
+      else this.apiKeys.set(providerId, prev);
+      throw err;
+    }
   }
 
   deleteApiKey(providerId: ManagedProviderId): void {
@@ -365,9 +578,15 @@ export class ProviderSecretVault {
       this.geminiKeyVault.clearKey();
       return;
     }
-    this.ensureLoaded();
-    if (this.apiKeys.delete(providerId)) {
-      this.persist();
+    this.ensureLoaded({ forMutation: true });
+    const prev = this.apiKeys.get(providerId);
+    if (prev !== undefined && this.apiKeys.delete(providerId)) {
+      try {
+        this.persist();
+      } catch (err) {
+        this.apiKeys.set(providerId, prev);
+        throw err;
+      }
     }
   }
 
@@ -388,18 +607,31 @@ export class ProviderSecretVault {
       return;
     }
     const refreshToken = tokens.refreshToken?.trim() || undefined;
-    this.ensureLoaded();
+    this.ensureLoaded({ forMutation: true });
+    const prev = this.oauthTokens.get(providerId);
     this.oauthTokens.set(providerId, {
       accessToken,
       ...(refreshToken ? { refreshToken } : {}),
     });
-    this.persist();
+    try {
+      this.persist();
+    } catch (err) {
+      if (prev === undefined) this.oauthTokens.delete(providerId);
+      else this.oauthTokens.set(providerId, prev);
+      throw err;
+    }
   }
 
   deleteOAuth(providerId: ManagedProviderId): void {
-    this.ensureLoaded();
-    if (this.oauthTokens.delete(providerId)) {
-      this.persist();
+    this.ensureLoaded({ forMutation: true });
+    const prev = this.oauthTokens.get(providerId);
+    if (prev !== undefined && this.oauthTokens.delete(providerId)) {
+      try {
+        this.persist();
+      } catch (err) {
+        this.oauthTokens.set(providerId, prev);
+        throw err;
+      }
     }
   }
 
@@ -425,6 +657,7 @@ export class ProviderSecretVault {
 
   toProviderSecretStore(): ProviderSecretStore {
     return {
+      isPersistent: this.storageBackend !== 'memory',
       handles: () => true,
       get: (providerId) => this.getApiKey(providerId),
       set: (providerId, secret) => {

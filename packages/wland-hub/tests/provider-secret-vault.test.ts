@@ -392,3 +392,113 @@ test('Hub server encrypts non-Gemini BYOK keys, custom relay keys, and OAuth tok
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('ProviderSecretVault never latches transient native helper read errors and fails closed on writes instead of wiping sibling provider secrets', () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-provider-vault-transient-'));
+  const helperPath = join(root, 'switchable-helper.mjs');
+  const statePath = join(root, 'state.json');
+
+  writeFileSync(
+    statePath,
+    JSON.stringify({ failGet: false, getCalls: 0, setCalls: 0, stored: null }),
+    'utf8',
+  );
+  writeFileSync(
+    helperPath,
+    `#!/usr/bin/env node
+import { readFileSync, writeFileSync } from 'node:fs';
+const statePath = ${JSON.stringify(statePath)};
+const state = JSON.parse(readFileSync(statePath, 'utf8'));
+const action = process.argv[3];
+if (action === 'get') {
+  state.getCalls += 1;
+  writeFileSync(statePath, JSON.stringify(state));
+  if (state.failGet) process.exit(1);
+  if (!state.stored) process.exit(2);
+  process.stdout.write(state.stored);
+  process.exit(0);
+}
+if (action === 'set') {
+  state.setCalls += 1;
+  state.stored = readFileSync(0, 'utf8').trim();
+  writeFileSync(statePath, JSON.stringify(state));
+  process.exit(0);
+}
+if (action === 'delete') {
+  state.stored = null;
+  writeFileSync(statePath, JSON.stringify(state));
+  process.exit(0);
+}
+process.exit(1);
+`,
+    'utf8',
+  );
+  chmodSync(helperPath, 0o755);
+
+  const openaiKey = 'sk-openai-preserved-across-lock-1111';
+  const codexAccess = 'codex-access-preserved-across-lock-2222';
+  const anthropicKey = 'sk-ant-added-after-unlock-3333';
+
+  try {
+    // 1. Seed OpenAI + Codex OAuth into the native helper
+    const seedVault = new ProviderSecretVault({
+      baseDataDir: join(root, 'data'),
+      nativeHelperPath: helperPath,
+      nativeBackend: 'macos-keychain',
+    });
+    seedVault.setApiKey('openai', openaiKey);
+    seedVault.setOAuth('codex', { accessToken: codexAccess });
+
+    // 2. Simulate locked keychain (exit code 1 on get) on a fresh Hub restart
+    const lockedState = JSON.parse(readFileSync(statePath, 'utf8')) as {
+      failGet: boolean;
+      getCalls: number;
+      setCalls: number;
+      stored: string | null;
+    };
+    lockedState.failGet = true;
+    writeFileSync(statePath, JSON.stringify(lockedState), 'utf8');
+
+    const lockedVault = new ProviderSecretVault({
+      baseDataDir: join(root, 'data'),
+      nativeHelperPath: helperPath,
+      nativeBackend: 'macos-keychain',
+    });
+    assert.equal(lockedVault.getApiKey('openai'), null);
+
+    // 3. Attempting to write Anthropic while initial read failed MUST throw 503 VAULT_UNAVAILABLE
+    //    and MUST NOT overwrite `stored` in the native helper!
+    const setCallsBefore = (JSON.parse(readFileSync(statePath, 'utf8')) as { setCalls: number }).setCalls;
+    assert.throws(
+      () => lockedVault.setApiKey('anthropic', anthropicKey),
+      (err: unknown) =>
+        err instanceof Error &&
+        err.name === 'GeminiVaultError' &&
+        (err as { code?: string }).code === 'VAULT_UNAVAILABLE' &&
+        (err as { statusCode?: number }).statusCode === 503,
+    );
+    const afterBlockedWrite = JSON.parse(readFileSync(statePath, 'utf8')) as {
+      setCalls: number;
+      stored: string | null;
+    };
+    assert.equal(afterBlockedWrite.setCalls, setCallsBefore, 'blocked mutation must never call native set');
+
+    // 4. Once keychain unlocks, the SAME vault instance retries `get`, recovers OpenAI + Codex,
+    //    and saves Anthropic alongside them without losing any sibling credentials!
+    const unlockedState = JSON.parse(readFileSync(statePath, 'utf8')) as {
+      failGet: boolean;
+      getCalls: number;
+      setCalls: number;
+      stored: string | null;
+    };
+    unlockedState.failGet = false;
+    writeFileSync(statePath, JSON.stringify(unlockedState), 'utf8');
+
+    lockedVault.setApiKey('anthropic', anthropicKey);
+    assert.equal(lockedVault.getApiKey('openai'), openaiKey);
+    assert.equal(lockedVault.getApiKey('anthropic'), anthropicKey);
+    assert.equal(lockedVault.getOAuth('codex')?.accessToken, codexAccess);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

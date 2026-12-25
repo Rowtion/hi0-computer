@@ -986,3 +986,62 @@ test('ManagedSessionStore.deleteProvider clears external secretStore with or wit
     store.close();
   }
 });
+
+test('ManagedSessionStore survives transient vault failure during startup legacy migration and completes scrub after recovery', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-session-store-locked-boot-'));
+  const dbPath = join(dir, 'legacy-locked.sqlite');
+  const legacyOpenaiKey = 'sk-legacy-locked-boot-key-1234';
+
+  try {
+    const seedStore = new ManagedSessionStore({ dbPath });
+    try {
+      seedStore.updateProviderConfig({
+        provider: 'openai',
+        apiKey: legacyOpenaiKey,
+        setActive: true,
+      });
+    } finally {
+      seedStore.close();
+    }
+
+    let locked = true;
+    const vaulted = new Map<string, string>();
+    const flakySecretStore: ProviderSecretStore = {
+      isPersistent: true,
+      handles: () => true,
+      get: (pid) => (locked ? null : (vaulted.get(pid) ?? null)),
+      set: (pid, secret) => {
+        if (locked) {
+          throw new Error('Keychain locked');
+        }
+        vaulted.set(pid, secret);
+      },
+      delete: (pid) => {
+        vaulted.delete(pid);
+      },
+    };
+
+    // 1. Opening store while vault is locked must NOT throw, and must keep legacy SQLite key intact
+    const bootWhileLocked = new ManagedSessionStore({ dbPath, secretStore: flakySecretStore });
+    try {
+      assert.equal(bootWhileLocked.getProviderCredentials('openai').apiKey, legacyOpenaiKey);
+      const rawBefore = bootWhileLocked.db
+        .prepare('SELECT api_key FROM provider_credentials WHERE provider_id = ?')
+        .get('openai') as { api_key: string | null } | undefined;
+      assert.equal(rawBefore?.api_key, legacyOpenaiKey);
+
+      // 2. Once unlocked, reading migrates into vault and scrubs SQLite to NULL
+      locked = false;
+      assert.equal(bootWhileLocked.getProviderCredentials('openai').apiKey, legacyOpenaiKey);
+      assert.equal(vaulted.get('openai'), legacyOpenaiKey);
+      const rawAfter = bootWhileLocked.db
+        .prepare('SELECT api_key FROM provider_credentials WHERE provider_id = ?')
+        .get('openai') as { api_key: string | null } | undefined;
+      assert.equal(rawAfter?.api_key, null);
+    } finally {
+      bootWhileLocked.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

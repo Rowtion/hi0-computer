@@ -140,6 +140,7 @@ export interface ProviderOAuthSecretPair {
 }
 
 export interface ProviderSecretStore {
+  readonly isPersistent?: boolean;
   handles(providerId: ManagedProviderId): boolean;
   get(providerId: ManagedProviderId): string | null;
   set(providerId: ManagedProviderId, secret: string): void;
@@ -725,20 +726,25 @@ export class ManagedSessionStore {
    */
   private migrateLegacyPlaintextSecrets(): void {
     if (!this.secretStore) return;
+    if (this.dbPath && this.secretStore.isPersistent === false) return;
     let scrubbedAny = false;
     for (const row of this.listRawCredentialRows()) {
       if (!isValidManagedProviderId(row.provider_id)) continue;
       const pid = row.provider_id;
 
       if (this.secretStore.handles(pid) && row.api_key && row.api_key.trim().length > 0) {
-        const existingVaultKey = this.secretStore.get(pid)?.trim();
-        if (!existingVaultKey) {
-          this.secretStore.set(pid, row.api_key.trim());
+        try {
+          const existingVaultKey = this.secretStore.get(pid)?.trim();
+          if (!existingVaultKey) {
+            this.secretStore.set(pid, row.api_key.trim());
+          }
+          this.db
+            .prepare('UPDATE provider_credentials SET api_key = NULL WHERE provider_id = ?')
+            .run(pid);
+          scrubbedAny = true;
+        } catch {
+          // Leave legacy plaintext row intact so startup succeeds and retries on next unlock
         }
-        this.db
-          .prepare('UPDATE provider_credentials SET api_key = NULL WHERE provider_id = ?')
-          .run(pid);
-        scrubbedAny = true;
       }
 
       if (
@@ -746,23 +752,27 @@ export class ManagedSessionStore {
         ((row.oauth_access_token && row.oauth_access_token.trim().length > 0) ||
           (row.oauth_refresh_token && row.oauth_refresh_token.trim().length > 0))
       ) {
-        const existingVaultOAuth = this.secretStore.getOAuth!(pid);
-        const legacyAccess = row.oauth_access_token?.trim();
-        const legacyRefresh = row.oauth_refresh_token?.trim() || undefined;
-        if (!existingVaultOAuth?.accessToken?.trim() && legacyAccess) {
-          this.secretStore.setOAuth!(pid, {
-            accessToken: legacyAccess,
-            ...(legacyRefresh ? { refreshToken: legacyRefresh } : {}),
-          });
+        try {
+          const existingVaultOAuth = this.secretStore.getOAuth!(pid);
+          const legacyAccess = row.oauth_access_token?.trim();
+          const legacyRefresh = row.oauth_refresh_token?.trim() || undefined;
+          if (!existingVaultOAuth?.accessToken?.trim() && legacyAccess) {
+            this.secretStore.setOAuth!(pid, {
+              accessToken: legacyAccess,
+              ...(legacyRefresh ? { refreshToken: legacyRefresh } : {}),
+            });
+          }
+          this.db
+            .prepare(
+              `UPDATE provider_credentials
+               SET oauth_access_token = NULL, oauth_refresh_token = NULL
+               WHERE provider_id = ?`,
+            )
+            .run(pid);
+          scrubbedAny = true;
+        } catch {
+          // Leave legacy OAuth columns intact until vault becomes writable
         }
-        this.db
-          .prepare(
-            `UPDATE provider_credentials
-             SET oauth_access_token = NULL, oauth_refresh_token = NULL
-             WHERE provider_id = ?`,
-          )
-          .run(pid);
-        scrubbedAny = true;
       }
     }
 
@@ -799,12 +809,18 @@ export class ManagedSessionStore {
       }
       const legacy = row?.api_key?.trim();
       if (legacy) {
-        this.secretStore.set(providerId, legacy);
-        this.db
-          .prepare(`UPDATE provider_credentials SET api_key = NULL WHERE provider_id = ?`)
-          .run(providerId);
-        this.invalidateRawSecretsCache();
-        this.checkpointWalBestEffort();
+        if (!this.dbPath || this.secretStore.isPersistent !== false) {
+          try {
+            this.secretStore.set(providerId, legacy);
+            this.db
+              .prepare(`UPDATE provider_credentials SET api_key = NULL WHERE provider_id = ?`)
+              .run(providerId);
+            this.invalidateRawSecretsCache();
+            this.checkpointWalBestEffort();
+          } catch {
+            // Keep legacy row intact while vault is temporarily unavailable
+          }
+        }
         return legacy;
       }
       return undefined;
@@ -844,19 +860,25 @@ export class ManagedSessionStore {
       const legacyAccess = row?.oauth_access_token?.trim();
       const legacyRefresh = row?.oauth_refresh_token?.trim() || undefined;
       if (legacyAccess) {
-        this.secretStore!.setOAuth!(providerId, {
-          accessToken: legacyAccess,
-          ...(legacyRefresh ? { refreshToken: legacyRefresh } : {}),
-        });
-        this.db
-          .prepare(
-            `UPDATE provider_credentials
-             SET oauth_access_token = NULL, oauth_refresh_token = NULL
-             WHERE provider_id = ?`,
-          )
-          .run(providerId);
-        this.invalidateRawSecretsCache();
-        this.checkpointWalBestEffort();
+        if (!this.dbPath || this.secretStore!.isPersistent !== false) {
+          try {
+            this.secretStore!.setOAuth!(providerId, {
+              accessToken: legacyAccess,
+              ...(legacyRefresh ? { refreshToken: legacyRefresh } : {}),
+            });
+            this.db
+              .prepare(
+                `UPDATE provider_credentials
+                 SET oauth_access_token = NULL, oauth_refresh_token = NULL
+                 WHERE provider_id = ?`,
+              )
+              .run(providerId);
+            this.invalidateRawSecretsCache();
+            this.checkpointWalBestEffort();
+          } catch {
+            // Keep legacy OAuth columns intact while vault is temporarily unavailable
+          }
+        }
         return {
           accessToken: legacyAccess,
           ...(legacyRefresh ? { refreshToken: legacyRefresh } : {}),
@@ -1568,7 +1590,6 @@ export class ManagedSessionStore {
 
     let deleted = false;
     this.runInSavepoint(() => {
-      this.transientProbeCache.delete(providerId);
       const res = this.db
         .prepare('DELETE FROM provider_credentials WHERE provider_id = ?')
         .run(providerId);
@@ -1585,6 +1606,7 @@ export class ManagedSessionStore {
         }
         this.secretStore!.deleteOAuth!(providerId);
       }
+      this.transientProbeCache.delete(providerId);
       deleted = Number(res.changes) > 0 || hadVaultSecret;
       this.invalidateRawSecretsCache();
 
@@ -1700,22 +1722,24 @@ export class ManagedSessionStore {
     if (!isValidManagedProviderId(providerId)) {
       throw new Error(`Unsupported ManagedProviderId: ${String(providerId)}`);
     }
-    if (this.handlesOAuthSecret(providerId)) {
-      this.secretStore!.deleteOAuth!(providerId);
-    }
-    const now = Date.now();
-    this.db
-      .prepare(
-        `UPDATE provider_credentials
-         SET oauth_access_token = NULL,
-             oauth_refresh_token = NULL,
-             oauth_account_label = NULL,
-             oauth_expires_at = NULL,
-             updated_at = ?
-         WHERE provider_id = ?`,
-      )
-      .run(now, providerId);
-    this.invalidateRawSecretsCache();
+    this.runInSavepoint(() => {
+      const now = Date.now();
+      this.db
+        .prepare(
+          `UPDATE provider_credentials
+           SET oauth_access_token = NULL,
+               oauth_refresh_token = NULL,
+               oauth_account_label = NULL,
+               oauth_expires_at = NULL,
+               updated_at = ?
+           WHERE provider_id = ?`,
+        )
+        .run(now, providerId);
+      if (this.handlesOAuthSecret(providerId)) {
+        this.secretStore!.deleteOAuth!(providerId);
+      }
+      this.invalidateRawSecretsCache();
+    });
     this.hardenPermissions();
     return this.getPublicConfig();
   }
