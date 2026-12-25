@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import test from 'node:test';
 import { createContext, runInContext } from 'node:vm';
@@ -17,11 +18,30 @@ import {
 } from '../src/mcp-runtime.js';
 import {
   buildObserveHelperKey,
+  buildSensitiveRectsProbeExpression,
+  CDP_NAVIGATE_SETTLE_EXPRESSION,
+  CDP_NAVIGATE_SETTLE_HELPER_KEY,
+  CDP_POST_ACTION_SETTLE_EXPRESSION,
+  CDP_POST_ACTION_SETTLE_HELPER_KEY,
+  CDP_WAIT_CONDITION_EXPRESSION,
+  CDP_WAIT_CONDITION_HELPER_KEY,
   OBSERVE_EXPRESSION,
   OBSERVE_HELPER_KEY,
   SCROLL_REF_INTO_VIEW_EXPRESSION,
+  SCROLL_REF_INTO_VIEW_HELPER_KEY,
+  SENSITIVE_RECTS_PROBE_EXPRESSION,
+  SENSITIVE_RECTS_PROBE_HELPER_KEY,
 } from '../src/runtime/cdp-dom-engine.js';
 import { createGuiSnapshotStore } from '../src/runtime/gui-snapshot-store.js';
+import {
+  buildCdpHelperKey,
+  buildCheckSecretAndClearActiveFieldExpr,
+  buildDetectDomSecretFieldExpr,
+  CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_EXPRESSION,
+  CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_HELPER_KEY,
+  DETECT_DOM_SECRET_FIELD_EXPRESSION,
+  DETECT_DOM_SECRET_FIELD_HELPER_KEY,
+} from '../src/ui-commitment-guard.js';
 import { AppleContainerVmDriver, type CdpBatchCommand } from '../src/vm-driver.js';
 
 function makeBaseVm(overrides: Partial<McpVmController> = {}): McpVmController {
@@ -1739,6 +1759,374 @@ test('ui_observe caches versioned helper lazily per isolated world, recovers on 
   assert.equal(r5.ok, true);
   assert.equal(evalLog[evalLog.length - 1].contextId, undefined);
   assert.equal(mainWorldSandbox[OBSERVE_HELPER_KEY], undefined);
+});
+
+test('all migrated CDP helper keys are deterministic, distinct, version on source changes, and preserve thin wrappers', () => {
+  const entries = [
+    { prefix: '__hi0Observe', key: OBSERVE_HELPER_KEY, expr: OBSERVE_EXPRESSION },
+    { prefix: '__hi0ScrollRef', key: SCROLL_REF_INTO_VIEW_HELPER_KEY, expr: SCROLL_REF_INTO_VIEW_EXPRESSION },
+    { prefix: '__hi0SensitiveRects', key: SENSITIVE_RECTS_PROBE_HELPER_KEY, expr: SENSITIVE_RECTS_PROBE_EXPRESSION },
+    { prefix: '__hi0WaitCond', key: CDP_WAIT_CONDITION_HELPER_KEY, expr: CDP_WAIT_CONDITION_EXPRESSION },
+    { prefix: '__hi0PostSettle', key: CDP_POST_ACTION_SETTLE_HELPER_KEY, expr: CDP_POST_ACTION_SETTLE_EXPRESSION },
+    { prefix: '__hi0NavSettle', key: CDP_NAVIGATE_SETTLE_HELPER_KEY, expr: CDP_NAVIGATE_SETTLE_EXPRESSION },
+    { prefix: '__hi0DetectSecret', key: DETECT_DOM_SECRET_FIELD_HELPER_KEY, expr: DETECT_DOM_SECRET_FIELD_EXPRESSION },
+    {
+      prefix: '__hi0ClearSecret',
+      key: CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_HELPER_KEY,
+      expr: CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_EXPRESSION,
+    },
+  ];
+
+  const seenKeys = new Set<string>();
+  for (const { prefix, key, expr } of entries) {
+    assert.match(key, new RegExp(`^${prefix}_[0-9a-f]{12}$`));
+    assert.equal(buildCdpHelperKey(prefix, expr), key);
+    const mutated = buildCdpHelperKey(prefix, `${expr}\n// bump`);
+    assert.match(mutated, new RegExp(`^${prefix}_[0-9a-f]{12}$`));
+    assert.notEqual(mutated, key);
+    assert.equal(seenKeys.has(key), false, `Duplicate helper key: ${key}`);
+    seenKeys.add(key);
+  }
+
+  // Thin wrapper compatibility checks
+  assert.equal(
+    buildSensitiveRectsProbeExpression(true),
+    `(${SENSITIVE_RECTS_PROBE_EXPRESSION})(true)`,
+  );
+  assert.equal(
+    buildSensitiveRectsProbeExpression(false),
+    `(${SENSITIVE_RECTS_PROBE_EXPRESSION})(false)`,
+  );
+  assert.equal(
+    buildDetectDomSecretFieldExpr(),
+    `(${DETECT_DOM_SECRET_FIELD_EXPRESSION})(null)`,
+  );
+  assert.equal(
+    buildDetectDomSecretFieldExpr({ x: 12.6, y: 34.2 }),
+    `(${DETECT_DOM_SECRET_FIELD_EXPRESSION})({ x: 13, y: 34 })`,
+  );
+  assert.equal(
+    buildCheckSecretAndClearActiveFieldExpr(),
+    `(${CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_EXPRESSION})()`,
+  );
+});
+
+test('hot CDP scripts (ui_act, ui_type, ui_screenshot, ui_wait, ui_navigate) cache lazily per isolated world, recover on deletion/destruction, and isolate main world', async () => {
+  const arbiter = new InputArbiter();
+  let createWorldCalls = 0;
+  let nextContextId = 400;
+  let failStaleContextOnce = false;
+  let failCreateWorld = false;
+  const evalLog: Array<{ contextId?: number; expression: string }> = [];
+  const worldContexts = new Map<number, Record<string, unknown>>();
+  // Minimal valid 1x1 transparent PNG (base64)
+  const tinyPngBase64 =
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+
+  const makeRichSandbox = () => {
+    const fakeInput: Record<string, unknown> = {
+      tagName: 'INPUT',
+      id: 'email-input',
+      type: 'text',
+      value: 'old-value',
+      isConnected: true,
+      innerText: '',
+      textContent: '',
+      children: [],
+      hasAttribute: () => false,
+      getAttribute: (name: string) => (name === 'type' ? 'text' : name === 'name' ? 'email' : null),
+      getBoundingClientRect: () => ({ left: 20, top: 20, right: 220, bottom: 52, width: 200, height: 32 }),
+      closest: () => null,
+      getRootNode: () => fakeDoc,
+      ownerDocument: null as unknown,
+      contains: () => false,
+      scrollIntoView: () => {},
+      dispatchEvent: () => true,
+    };
+    const fakeDoc: Record<string, unknown> = {
+      title: 'Hot Scripts Cache Test',
+      readyState: 'complete',
+      activeElement: fakeInput,
+      body: { innerText: 'Ready Dashboard' },
+      documentElement: {},
+      querySelectorAll: (sel: string) => (sel === '*' || sel.includes('input') ? [fakeInput] : [fakeInput]),
+      querySelector: (sel: string) => (sel === '#ready' ? fakeInput : null),
+      getElementById: () => null,
+      elementFromPoint: () => fakeInput,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+    fakeInput.ownerDocument = fakeDoc;
+    const fakeWin: Record<string, unknown> = {
+      innerWidth: 1280,
+      innerHeight: 800,
+      devicePixelRatio: 1,
+      scrollX: 0,
+      scrollY: 0,
+      location: { href: 'https://example.com/app' },
+      getComputedStyle: () => ({ visibility: 'visible', display: 'inline-block', opacity: '1', pointerEvents: 'auto' }),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      scrollBy: () => {},
+    };
+    fakeDoc.defaultView = fakeWin;
+    const sandbox: Record<string, unknown> = {
+      window: fakeWin,
+      document: fakeDoc,
+      location: fakeWin.location,
+      CSS: { escape: (s: string) => s },
+      Event: class FakeEvent {
+        type: string;
+        constructor(type: string) {
+          this.type = type;
+        }
+      },
+      requestAnimationFrame: (cb: () => void) => {
+        cb();
+        return 1;
+      },
+      cancelAnimationFrame: () => {},
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+    };
+    createContext(sandbox);
+    return sandbox;
+  };
+
+  const mainWorldSandbox = makeRichSandbox();
+
+  const vm = makeBaseVm({
+    cdpTargets: async () => [
+      { targetId: 'tab-hot', type: 'page', title: 'Hot Scripts Cache Test', url: 'https://example.com/app', attached: true },
+    ],
+    cdpCommand: async <T>(method: string, params?: Record<string, unknown>, targetId?: string) => {
+      if (method === 'Page.getFrameTree') {
+        return {
+          ok: true,
+          targetId: targetId ?? 'tab-hot',
+          result: { frameTree: { frame: { id: 'frame-hot' } } } as T,
+        };
+      }
+      if (method === 'Page.createIsolatedWorld') {
+        if (failCreateWorld) {
+          return { ok: false, targetId: targetId ?? 'tab-hot', error: 'Isolated world unavailable' };
+        }
+        createWorldCalls += 1;
+        nextContextId += 1;
+        worldContexts.set(nextContextId, makeRichSandbox());
+        return {
+          ok: true,
+          targetId: targetId ?? 'tab-hot',
+          result: { executionContextId: nextContextId } as T,
+        };
+      }
+      if (method === 'Page.captureScreenshot') {
+        return {
+          ok: true,
+          targetId: targetId ?? 'tab-hot',
+          result: { data: tinyPngBase64 } as T,
+        };
+      }
+      if (method === 'Runtime.evaluate') {
+        const ctxId = typeof params?.contextId === 'number' ? params.contextId : undefined;
+        const expression = String(params?.expression ?? '');
+        evalLog.push({ contextId: ctxId, expression });
+        if (failStaleContextOnce) {
+          failStaleContextOnce = false;
+          return {
+            ok: false,
+            targetId: targetId ?? 'tab-hot',
+            error: 'Execution context was destroyed.',
+          };
+        }
+        const sandbox = ctxId !== undefined ? worldContexts.get(ctxId) : mainWorldSandbox;
+        assert.ok(sandbox, `Expected sandbox for contextId=${String(ctxId)}`);
+        const value = await runInContext(expression, sandbox);
+        return {
+          ok: true,
+          targetId: targetId ?? 'tab-hot',
+          result: { result: { value } } as T,
+        };
+      }
+      return { ok: true, targetId: targetId ?? 'tab-hot', result: {} as T };
+    },
+  });
+
+  const runtime = createMcpRuntime({ arbiter, vm });
+
+  // Helper to assert warm call payload is compact (< 160 bytes) and omits source body
+  const assertWarmCall = (helperKey: string, bodyMarker: string, calls: Array<{ contextId?: number; expression: string }>) => {
+    const matching = calls.filter((c) => c.expression.includes(helperKey));
+    assert.ok(matching.length >= 1, `Expected at least 1 call for ${helperKey}`);
+    const last = matching[matching.length - 1];
+    assert.equal(last.expression.includes(bodyMarker), false, `Warm call for ${helperKey} must omit helper body`);
+    assert.ok(
+      Buffer.byteLength(last.expression, 'utf8') < 160,
+      `Expected warm payload < 160 bytes for ${helperKey}, got ${Buffer.byteLength(last.expression, 'utf8')}: ${last.expression}`,
+    );
+  };
+
+  // 1. Observe to get a valid CDP ref (@e1) on isolated world 401
+  const obs = await runtime.executeTool('ui_observe', { targetId: 'tab-hot' });
+  assert.equal(obs.ok, true);
+  assert.equal(createWorldCalls, 1);
+  const ref = ((obs.data as { nodes?: Array<{ ref?: string }> })?.nodes?.[0]?.ref) as string;
+  assert.ok(ref, 'Expected observed ref');
+
+  // 2. ui_act fill (cold install + warm reuse for SCROLL_REF_INTO_VIEW, CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD, CDP_POST_ACTION_SETTLE)
+  const act1 = await runtime.executeTool('ui_act', { action: 'fill', ref, text: 'a@b.com', targetId: 'tab-hot' });
+  assert.equal(act1.ok, true);
+  const w401 = worldContexts.get(401)!;
+  assert.equal(typeof w401[SCROLL_REF_INTO_VIEW_HELPER_KEY], 'function');
+  assert.equal(typeof w401[CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_HELPER_KEY], 'function');
+  assert.equal(typeof w401[CDP_POST_ACTION_SETTLE_HELPER_KEY], 'function');
+
+  const logBeforeAct2 = evalLog.length;
+  const act2 = await runtime.executeTool('ui_act', { action: 'fill', ref, text: 'c@d.com', targetId: 'tab-hot' });
+  assert.equal(act2.ok, true);
+  const act2Calls = evalLog.slice(logBeforeAct2);
+  assertWarmCall(SCROLL_REF_INTO_VIEW_HELPER_KEY, 'getAncestorFrames', act2Calls);
+  assertWarmCall(CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_HELPER_KEY, 'classifyDomSecretElement', act2Calls);
+  assertWarmCall(CDP_POST_ACTION_SETTLE_HELPER_KEY, 'isComboboxFill', act2Calls);
+
+  // 3. ui_act fill by coordinates (cold + warm for DETECT_DOM_SECRET_FIELD with coords)
+  const fillCoord1 = await runtime.executeTool('ui_act', { action: 'fill', x: 50, y: 30, text: 'hi', targetId: 'tab-hot' });
+  assert.equal(fillCoord1.ok, true);
+  assert.equal(typeof w401[DETECT_DOM_SECRET_FIELD_HELPER_KEY], 'function');
+
+  const logBeforeFillCoord2 = evalLog.length;
+  const fillCoord2 = await runtime.executeTool('ui_act', { action: 'fill', x: 50, y: 30, text: 'yo', targetId: 'tab-hot' });
+  assert.equal(fillCoord2.ok, true);
+  assertWarmCall(DETECT_DOM_SECRET_FIELD_HELPER_KEY, 'classifyDomSecretElement', evalLog.slice(logBeforeFillCoord2));
+
+  // 4. ui_type (already warm for DETECT_DOM_SECRET_FIELD on same isolated world)
+  const logBeforeType = evalLog.length;
+  const typeRes = await runtime.executeTool('ui_type', { text: 'hello', targetId: 'tab-hot' });
+  assert.equal(typeRes.ok, true);
+  assertWarmCall(DETECT_DOM_SECRET_FIELD_HELPER_KEY, 'classifyDomSecretElement', evalLog.slice(logBeforeType));
+
+  // 5. ui_screenshot (cold + warm for SENSITIVE_RECTS_PROBE)
+  const shot1 = await runtime.executeTool('ui_screenshot', { targetId: 'tab-hot', format: 'jpeg' });
+  assert.equal(shot1.ok, true);
+  assert.equal(typeof w401[SENSITIVE_RECTS_PROBE_HELPER_KEY], 'function');
+
+  const logBeforeShot2 = evalLog.length;
+  const shot2 = await runtime.executeTool('ui_screenshot', { targetId: 'tab-hot', format: 'png' });
+  assert.equal(shot2.ok, true);
+  assertWarmCall(SENSITIVE_RECTS_PROBE_HELPER_KEY, 'devicePixelRatio', evalLog.slice(logBeforeShot2));
+
+  // 6. ui_wait (cold + warm for CDP_WAIT_CONDITION)
+  const wait1 = await runtime.executeTool('ui_wait', { targetId: 'tab-hot', text: 'Ready Dashboard', timeoutMs: 500 });
+  assert.equal(wait1.ok, true);
+  assert.equal(typeof w401[CDP_WAIT_CONDITION_HELPER_KEY], 'function');
+
+  const logBeforeWait2 = evalLog.length;
+  const wait2 = await runtime.executeTool('ui_wait', { targetId: 'tab-hot', selector: '#ready', timeoutMs: 500 });
+  assert.equal(wait2.ok, true);
+  assertWarmCall(CDP_WAIT_CONDITION_HELPER_KEY, 'collectNestedRoots', evalLog.slice(logBeforeWait2));
+
+  // 7. Missing-helper sentinel recovery on a migrated helper (SENSITIVE_RECTS_PROBE)
+  runInContext(`delete globalThis.${SENSITIVE_RECTS_PROBE_HELPER_KEY}`, w401);
+  const worldsBeforeDelete = createWorldCalls;
+  const shotRecover = await runtime.executeTool('ui_screenshot', { targetId: 'tab-hot', format: 'jpeg' });
+  assert.equal(shotRecover.ok, true);
+  assert.equal(createWorldCalls, worldsBeforeDelete + 1);
+  assert.equal(typeof worldContexts.get(nextContextId)?.[SENSITIVE_RECTS_PROBE_HELPER_KEY], 'function');
+
+  // 8. Destroyed execution context recovery on a migrated helper (CDP_WAIT_CONDITION)
+  const waitInstall = await runtime.executeTool('ui_wait', { targetId: 'tab-hot', text: 'Ready Dashboard', timeoutMs: 500 });
+  assert.equal(waitInstall.ok, true);
+  const worldsBeforeDestroy = createWorldCalls;
+  failStaleContextOnce = true;
+  const waitRecover = await runtime.executeTool('ui_wait', { targetId: 'tab-hot', text: 'Ready Dashboard', timeoutMs: 500 });
+  assert.equal(waitRecover.ok, true);
+  assert.equal(createWorldCalls, worldsBeforeDestroy + 1);
+  assert.equal(typeof worldContexts.get(nextContextId)?.[CDP_WAIT_CONDITION_HELPER_KEY], 'function');
+
+  // 9. app_window navigate installs CDP_NAVIGATE_SETTLE_HELPER_KEY on the post-navigation isolated world
+  const navRes = await runtime.executeTool('app_window', {
+    action: 'navigate',
+    url: 'https://example.com/next',
+    targetId: 'tab-hot',
+  });
+  assert.equal(navRes.ok, true);
+  assert.equal(typeof worldContexts.get(nextContextId)?.[CDP_NAVIGATE_SETTLE_HELPER_KEY], 'function');
+
+  // 10. Main-world fallback must NOT install any migrated helper on main-world globalThis
+  arbiter.takeover('main-world-isolation-check');
+  arbiter.handback('main-world-isolation-check');
+  failCreateWorld = true;
+  const fbShot = await runtime.executeTool('ui_screenshot', { targetId: 'tab-hot', format: 'jpeg' });
+  assert.equal(fbShot.ok, true);
+  const fbWait = await runtime.executeTool('ui_wait', { targetId: 'tab-hot', text: 'Ready Dashboard', timeoutMs: 500 });
+  assert.equal(fbWait.ok, true);
+  const fbType = await runtime.executeTool('ui_type', { text: 'ok', targetId: 'tab-hot' });
+  assert.equal(fbType.ok, true);
+  const fbFill = await runtime.executeTool('ui_act', { action: 'fill', x: 50, y: 30, text: 'ok', targetId: 'tab-hot' });
+  assert.equal(fbFill.ok, true);
+  const fbNav = await runtime.executeTool('app_window', {
+    action: 'navigate',
+    url: 'https://example.com/final',
+    targetId: 'tab-hot',
+  });
+  assert.equal(fbNav.ok, true);
+
+  for (const key of [
+    OBSERVE_HELPER_KEY,
+    SCROLL_REF_INTO_VIEW_HELPER_KEY,
+    SENSITIVE_RECTS_PROBE_HELPER_KEY,
+    CDP_WAIT_CONDITION_HELPER_KEY,
+    CDP_POST_ACTION_SETTLE_HELPER_KEY,
+    CDP_NAVIGATE_SETTLE_HELPER_KEY,
+    DETECT_DOM_SECRET_FIELD_HELPER_KEY,
+    CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_HELPER_KEY,
+  ]) {
+    assert.equal(mainWorldSandbox[key], undefined, `Main-world globalThis must not contain ${key}`);
+  }
+});
+
+test('regression: mcp-runtime routes all migrated hot CDP scripts through evalPageHelper instead of raw evalPage', () => {
+  const src = readFileSync(new URL('../src/mcp-runtime.ts', import.meta.url), 'utf8');
+  const migratedSymbols = [
+    'SCROLL_REF_INTO_VIEW_EXPRESSION',
+    'SENSITIVE_RECTS_PROBE_EXPRESSION',
+    'CDP_WAIT_CONDITION_EXPRESSION',
+    'CDP_POST_ACTION_SETTLE_EXPRESSION',
+    'CDP_NAVIGATE_SETTLE_EXPRESSION',
+    'DETECT_DOM_SECRET_FIELD_EXPRESSION',
+    'CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_EXPRESSION',
+    'buildSensitiveRectsProbeExpression',
+    'buildDetectDomSecretFieldExpr',
+    'buildCheckSecretAndClearActiveFieldExpr',
+  ];
+
+  // Extract balanced-parenthesis argument spans for every raw `evalPage(` / `evalPage<...>(...)` call
+  const callHeaderRe = /\bevalPage(?:<[^>;]*>)?\s*\(/g;
+  let headerMatch: RegExpExecArray | null;
+  while ((headerMatch = callHeaderRe.exec(src)) !== null) {
+    const startIdx = headerMatch.index;
+    // Skip declaration site (`async function evalPage` / `const evalPage =`)
+    const prefixBefore = src.slice(Math.max(0, startIdx - 24), startIdx);
+    if (/\bfunction\s+$/.test(prefixBefore)) continue;
+    let depth = 1;
+    let pos = startIdx + headerMatch[0].length;
+    while (pos < src.length && depth > 0) {
+      const ch = src[pos];
+      if (ch === '(') depth += 1;
+      else if (ch === ')') depth -= 1;
+      pos += 1;
+    }
+    const snippet = src.slice(startIdx, pos);
+    for (const sym of migratedSymbols) {
+      assert.equal(
+        snippet.includes(sym),
+        false,
+        `Migrated CDP helper "${sym}" reverted to raw evalPage: ${snippet.slice(0, 140)}`,
+      );
+    }
+  }
 });
 
 test('ui_type batches clear, multi-line text, and submit into one cdpBatch call and slices above MAX_CDP_BATCH_SLICE', async () => {
