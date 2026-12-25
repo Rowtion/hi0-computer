@@ -2948,3 +2948,135 @@ test('shouldSendBootstrapAudioReady defers bootstrap.audio_ready on WebRTC until
     'onReadyToListen must send bootstrap.audio_ready when both live.ready and interaction.connected are true',
   );
 });
+
+test('SpatialDeliverableCard displays live synthesis phase labels/progress and preserves srcDoc across async metadata arrival', async () => {
+  const { I18nProvider } = await import('../src/i18n');
+  const {
+    resetSpatialDeliverableForTest,
+    upsertSpatialDeliverableFromLiveOutput,
+  } = await import('../src/managed-agent/spatial-deliverable-store');
+  const { SpatialDeliverableCard } = await import('../src/components/SpatialDeliverableCard');
+  resetSpatialDeliverableForTest();
+
+  const genMarkupItem = upsertSpatialDeliverableFromLiveOutput({
+    outputId: 'iui_phase_card_1',
+    kind: 'html',
+    title: 'Pendulum Lab',
+    status: 'streaming',
+    phase: 'generating',
+    milestone: 'logic',
+    charsReceived: 1200,
+    attempt: 1,
+    final: false,
+  })!;
+  assert.equal(genMarkupItem.synthesisPhase, 'generating');
+  assert.equal(genMarkupItem.synthesisMilestone, 'logic');
+  const genPhaseHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(SpatialDeliverableCard, {
+        deliverable: genMarkupItem,
+        mode: 'focused',
+        onToggleFocus: () => undefined,
+        onDismiss: () => undefined,
+      }),
+    ),
+  );
+  assert.match(genPhaseHtml, /Writing interactive logic/);
+  assert.match(genPhaseHtml, /role="progressbar"/);
+  assert.match(genPhaseHtml, /data-phase="generating"/);
+
+  const validatingItem = upsertSpatialDeliverableFromLiveOutput({
+    outputId: 'iui_phase_card_1',
+    kind: 'html',
+    title: 'Pendulum Lab',
+    status: 'streaming',
+    phase: 'validating',
+    charsReceived: 1600,
+    attempt: 1,
+    final: false,
+  })!;
+  const validatingHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(SpatialDeliverableCard, {
+        deliverable: validatingItem,
+        mode: 'focused',
+        onToggleFocus: () => undefined,
+        onDismiss: () => undefined,
+      }),
+    ),
+  );
+  assert.match(validatingHtml, /Running startup checks/);
+  assert.match(validatingHtml, /data-phase="validating"/);
+
+  const repairItem = upsertSpatialDeliverableFromLiveOutput({
+    outputId: 'iui_phase_card_1',
+    kind: 'html',
+    title: 'Pendulum Lab',
+    status: 'streaming',
+    phase: 'repairing',
+    milestone: 'logic',
+    charsReceived: 1400,
+    attempt: 2,
+    final: false,
+  })!;
+  const repairPhaseHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(SpatialDeliverableCard, {
+        deliverable: repairItem,
+        mode: 'focused',
+        onToggleFocus: () => undefined,
+        onDismiss: () => undefined,
+      }),
+    ),
+  );
+  assert.match(repairPhaseHtml, /Running quick repair pass/);
+  assert.match(repairPhaseHtml, /data-phase="repairing"/);
+
+  const safeHtml =
+    '<!DOCTYPE html><html><head><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\'; style-src \'unsafe-inline\';"></head><body><canvas id="pendulum"></canvas></body></html>';
+  const earlyReady = upsertSpatialDeliverableFromLiveOutput({
+    outputId: 'iui_phase_card_1',
+    kind: 'html',
+    title: 'Pendulum Lab',
+    html: safeHtml,
+    status: 'completed',
+    final: true,
+  })!;
+  assert.equal(earlyReady.synthesisPhase, undefined);
+  assert.equal(earlyReady.html, safeHtml);
+  assert.equal(earlyReady.savedOutputPath, undefined);
+  const earlyInlineHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(SpatialDeliverableCard, {
+        deliverable: earlyReady,
+        mode: 'focused',
+        onToggleFocus: () => undefined,
+        onDismiss: () => undefined,
+      }),
+    ),
+  );
+  assert.match(earlyInlineHtml, /\bsrcDoc=|\bsrcdoc=/i, 'Early inline HTML must render via srcDoc before savedOutputPath arrives');
+  assert.match(earlyInlineHtml, /sandbox="allow-scripts"/);
+
+  const afterMeta = upsertSpatialDeliverableFromLiveOutput({
+    outputId: 'iui_phase_card_1',
+    kind: 'html',
+    title: 'Pendulum Lab',
+    status: 'completed',
+    savedOutputPath: '/workspace/out/pendulum-lab.html',
+    previewUrl: 'http://127.0.0.1:50641/preview/deadbeef/out/pendulum-lab.html',
+    final: true,
+  })!;
+  assert.equal(afterMeta.html, safeHtml, 'Lightweight metadata update must preserve inline html');
+  assert.equal(afterMeta.savedOutputPath, '/workspace/out/pendulum-lab.html');
+  assert.equal(afterMeta.previewUrl, 'http://127.0.0.1:50641/preview/deadbeef/out/pendulum-lab.html');
+  resetSpatialDeliverableForTest();
+});

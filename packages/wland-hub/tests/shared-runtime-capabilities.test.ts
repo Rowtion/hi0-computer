@@ -460,7 +460,8 @@ describe('Hub shared runtime capabilities', () => {
       assert.match(String(seenSynthOpts[1]?.previousContent ?? ''), /"unit": "°C"/);
       assert.match(String(broadcasts[broadcasts.length - 1]?.text ?? ''), /"unit": "°F"/);
 
-      // 3. Freeform HTML app via text worker injects Hi0 editorial CSS tokens + isolated previewUrl
+      // 3. Freeform HTML app via text worker delivers inline HTML immediately and attaches isolated previewUrl asynchronously
+      const beforeAppBroadcastCount = broadcasts.length;
       const appRes = await bundle.registry.execute(
         'synthesize_intelligent_ui',
         { goal: '画一张微服务架构图', kind: 'app', title: '系统架构图' },
@@ -468,10 +469,134 @@ describe('Hub shared runtime capabilities', () => {
       );
       assert.equal(appRes.ok, true);
       assert.equal(appRes.mode, 'app');
-      const appFinal = broadcasts[broadcasts.length - 1]!;
-      assert.equal(appFinal.kind, 'html');
-      assert.match(String(appFinal.html ?? ''), /<style data-hi0-tokens>/);
-      assert.match(String(appFinal.previewUrl ?? ''), /^http:\/\/127\.0\.0\.1:59001\/preview\//);
+      await new Promise((r) => setTimeout(r, 20));
+      const appBroadcasts = broadcasts.slice(beforeAppBroadcastCount);
+      const appHtmlBroadcast = appBroadcasts.find(
+        (b) => b.kind === 'html' && b.status === 'completed' && typeof b.html === 'string' && b.html.length > 0,
+      );
+      assert.ok(appHtmlBroadcast, 'Must broadcast completed inline HTML frame immediately');
+      assert.match(String(appHtmlBroadcast.html ?? ''), /<style data-hi0-tokens>/);
+      const appMetaBroadcast = appBroadcasts.find(
+        (b) => b.kind === 'html' && b.status === 'completed' && typeof b.previewUrl === 'string',
+      );
+      assert.ok(appMetaBroadcast, 'Must broadcast lightweight metadata update with previewUrl once saved');
+      assert.match(String(appMetaBroadcast.previewUrl ?? ''), /^http:\/\/127\.0\.0\.1:59001\/preview\//);
+    } finally {
+      bundle.timerManager.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('streams phased app synthesis progress and broadcasts completed HTML before async saveCanvasOutput finishes', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'hi0-early-html-cap-'));
+    const broadcasts: Array<Record<string, unknown>> = [];
+    let releaseSave: (() => void) | null = null;
+    const saveStarted = new Promise<void>((resolve) => {
+      releaseSave = resolve;
+    });
+    let resolveSaveResult!: (val: { path: string; relPath: string; title: string; previewUrl: string }) => void;
+    const saveGate = new Promise<{ path: string; relPath: string; title: string; previewUrl: string }>(
+      (resolve) => {
+        resolveSaveResult = resolve;
+      },
+    );
+    const preSanitizedHtml =
+      '<!DOCTYPE html><html><head><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\';" /><style data-hi0-tokens></style></head><body><canvas id="sim"></canvas><script>const x=1;</script></body></html>';
+
+    const bundle = createHubSharedCapabilities({
+      dataDir: dir,
+      getWorkspaceDir: () => dir,
+      resolveGeminiCredentials: () => null,
+      getPlaybackVolume: () => 1,
+      setPlaybackVolume: () => {},
+      recallHistory: () => [],
+      rememberPreference: () => ({ ok: true }),
+      enableOsNotification: false,
+      getCurrentTheme: () => 'dark',
+      broadcastSpatialDeliverable: (payload) => {
+        broadcasts.push(payload as unknown as Record<string, unknown>);
+      },
+      saveCanvasOutput: async () => {
+        releaseSave?.();
+        return await saveGate;
+      },
+      synthesizeIntelligentUi: async (sessionId, opts) => {
+        await opts.onProgress?.({
+          phase: 'generating',
+          milestone: 'markup',
+          charsReceived: 120,
+          attempt: 1,
+          elapsedMs: 10,
+        });
+        await opts.onProgress?.({
+          phase: 'validating',
+          charsReceived: 480,
+          attempt: 1,
+          elapsedMs: 40,
+        });
+        await opts.onProgress?.({
+          phase: 'repairing',
+          milestone: 'logic',
+          charsReceived: 510,
+          attempt: 2,
+          elapsedMs: 80,
+        });
+        return {
+          ok: true,
+          outputId: opts.outputId ?? 'iui_sim',
+          sessionId,
+          mode: 'app',
+          rawText: 'RAW_SHOULD_NOT_BE_RESANITIZED',
+          safeHtml: preSanitizedHtml,
+          durationMs: 90,
+          model: 'mock-frontier',
+        };
+      },
+    });
+
+    try {
+      const res = await bundle.registry.execute(
+        'synthesize_intelligent_ui',
+        { goal: 'Build an interactive orbital simulator', kind: 'app', title: 'Orbital Sim' },
+        { surface: 'text_worker', sessionId: 'sess_early_1' },
+      );
+      assert.equal(res.ok, true);
+      await saveStarted;
+
+      // Completed HTML must already be broadcast BEFORE saveCanvasOutput resolves!
+      const streamingFrames = broadcasts.filter((b) => b.status === 'streaming');
+      assert.deepEqual(
+        streamingFrames.map((f) => f.phase),
+        ['generating', 'validating', 'repairing'],
+      );
+      for (const frame of streamingFrames) {
+        assert.equal('html' in frame, false, 'Streaming progress frame must never send partial html');
+      }
+
+      const completedBeforeSave = broadcasts.find((b) => b.status === 'completed');
+      assert.ok(completedBeforeSave, 'Completed HTML broadcast must arrive before saveCanvasOutput finishes');
+      assert.equal(completedBeforeSave.html, preSanitizedHtml, 'Must reuse pre-sanitized safeHtml directly');
+      assert.equal(completedBeforeSave.savedOutputPath, undefined);
+      assert.equal(completedBeforeSave.previewUrl, undefined);
+
+      // Now let disk persistence finish and verify lightweight metadata update arrives
+      resolveSaveResult({
+        path: '/workspace/out/orbital-sim.html',
+        relPath: 'out/orbital-sim.html',
+        title: 'Orbital Sim',
+        previewUrl: 'http://127.0.0.1:59001/preview/tok1/out/orbital-sim.html',
+      });
+      await new Promise((r) => setTimeout(r, 20));
+
+      const metadataFrame = broadcasts[broadcasts.length - 1]!;
+      assert.equal(metadataFrame.status, 'completed');
+      assert.equal(metadataFrame.final, true);
+      assert.equal(metadataFrame.savedOutputPath, '/workspace/out/orbital-sim.html');
+      assert.equal(
+        metadataFrame.previewUrl,
+        'http://127.0.0.1:59001/preview/tok1/out/orbital-sim.html',
+      );
+      assert.equal('html' in metadataFrame, false, 'Lightweight metadata update must omit duplicate html');
     } finally {
       bundle.timerManager.dispose();
       rmSync(dir, { recursive: true, force: true });

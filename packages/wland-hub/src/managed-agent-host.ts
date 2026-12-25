@@ -47,6 +47,7 @@ import {
   type SandboxImageAttachment,
   type SandboxToolActivityEvent,
   type SharedCapabilityRegistry,
+  type UiSynthesisProgressEvent,
 } from '@hi0/managed-agent';
 import type {
   HubServerEvent,
@@ -311,6 +312,8 @@ export interface ManagedAnswerInput {
 export interface ManagedSynthesizeUiOptions extends IntelligentUiSynthesisRequest {
   outputId?: string;
   onDelta?: (delta: string, accumulated: string) => void | Promise<void>;
+  onProgress?: (progress: UiSynthesisProgressEvent) => void | Promise<void>;
+  progressThrottleMs?: number;
   signal?: AbortSignal;
 }
 

@@ -15,6 +15,14 @@ export function makeSpatialDeliverableCardId(outputId: string): string {
   return `${SPATIAL_DELIVERABLE_CARD_ID}:${outputId}`;
 }
 
+export type SpatialSynthesisPhase =
+  | 'generating'
+  | 'validating'
+  | 'repairing'
+  | 'revalidating';
+
+export type SpatialSynthesisMilestone = 'markup' | 'styles' | 'logic';
+
 export interface SpatialDeliverableItem {
   outputId: string;
   scopeKey: string;
@@ -30,6 +38,10 @@ export interface SpatialDeliverableItem {
   synthesizing: boolean;
   streaming: boolean;
   final: boolean;
+  synthesisPhase?: SpatialSynthesisPhase;
+  synthesisMilestone?: SpatialSynthesisMilestone;
+  synthesisChars?: number;
+  synthesisAttempt?: number;
   sessionId: string | null;
   savedOutputPath?: string;
   sources: readonly LiveVoiceStageSource[];
@@ -417,6 +429,10 @@ export interface UpsertLiveDeliverableInput {
   html?: string;
   previewUrl?: string;
   status?: string;
+  phase?: SpatialSynthesisPhase;
+  milestone?: SpatialSynthesisMilestone;
+  charsReceived?: number;
+  attempt?: number;
   final: boolean;
   sessionId?: string | null;
   savedOutputPath?: string;
@@ -476,15 +492,47 @@ function buildUpdatedDeliverable(
 
   if (resolvedKind === 'html') {
     const resolvedHtml = trimmedHtml || prevForId?.html || '';
-    const resolvedPreviewUrl = trimmedPreviewUrl || prevForId?.previewUrl || '';
+    const htmlChanged = Boolean(trimmedHtml && trimmedHtml !== prevForId?.html);
+    const resolvedPreviewUrl =
+      trimmedPreviewUrl || (htmlChanged ? '' : prevForId?.previewUrl || '');
     const hasReadyHtml = Boolean(resolvedHtml || resolvedPreviewUrl);
     const isSynthesizingHtml =
-      input.status === 'synthesizing' || (!input.final && !hasReadyHtml);
+      input.status === 'synthesizing' ||
+      input.status === 'streaming' ||
+      (!input.final && !hasReadyHtml);
     if (!isSynthesizingHtml && !hasReadyHtml) {
       return null;
     }
     const resolvedTitle = input.title?.trim() || prevForId?.title;
-    const resolvedSavedPath = input.savedOutputPath?.trim() || prevForId?.savedOutputPath;
+    const resolvedSavedPath =
+      input.savedOutputPath?.trim() || (htmlChanged ? undefined : prevForId?.savedOutputPath);
+    const isFreshStart = input.status === 'synthesizing';
+    const nextPhase = input.final
+      ? undefined
+      : isFreshStart
+        ? input.phase
+        : (input.phase ?? prevForId?.synthesisPhase);
+    const nextMilestone = input.final
+      ? undefined
+      : isFreshStart
+        ? input.milestone
+        : input.phase && input.phase !== prevForId?.synthesisPhase
+          ? input.milestone
+          : (input.milestone ?? prevForId?.synthesisMilestone);
+    const nextChars = input.final
+      ? undefined
+      : isFreshStart
+        ? 0
+        : typeof input.charsReceived === 'number'
+          ? input.charsReceived
+          : prevForId?.synthesisChars;
+    const nextAttempt = input.final
+      ? undefined
+      : isFreshStart
+        ? 1
+        : typeof input.attempt === 'number'
+          ? input.attempt
+          : prevForId?.synthesisAttempt;
     return {
       outputId,
       scopeKey: prevForId?.scopeKey ?? `spatial:${outputId}`,
@@ -498,6 +546,10 @@ function buildUpdatedDeliverable(
       synthesizing: Boolean(!hasReadyHtml && !input.final),
       streaming: !input.final,
       final: input.final,
+      ...(nextPhase ? { synthesisPhase: nextPhase } : {}),
+      ...(nextMilestone ? { synthesisMilestone: nextMilestone } : {}),
+      ...(typeof nextChars === 'number' ? { synthesisChars: nextChars } : {}),
+      ...(typeof nextAttempt === 'number' ? { synthesisAttempt: nextAttempt } : {}),
       sessionId: input.sessionId ?? prevForId?.sessionId ?? null,
       ...(resolvedSavedPath ? { savedOutputPath: resolvedSavedPath } : {}),
       sources: [],
@@ -653,6 +705,10 @@ export function upsertSpatialDeliverableFromLiveOutput(
     prevForId.synthesizing !== nextDeliverable.synthesizing ||
     prevForId.streaming !== nextDeliverable.streaming ||
     prevForId.final !== nextDeliverable.final ||
+    prevForId.synthesisPhase !== nextDeliverable.synthesisPhase ||
+    prevForId.synthesisMilestone !== nextDeliverable.synthesisMilestone ||
+    prevForId.synthesisChars !== nextDeliverable.synthesisChars ||
+    prevForId.synthesisAttempt !== nextDeliverable.synthesisAttempt ||
     prevForId.sources !== nextDeliverable.sources ||
     prevForId.savedOutputPath !== nextDeliverable.savedOutputPath ||
     prevForId.startedAt !== nextDeliverable.startedAt;

@@ -43,11 +43,15 @@ import {
   buildInteractiveHtmlAppRepairPrompt,
   composeIntelligentUiSynthesisInstructions,
   composeInteractiveHtmlAppInstructions,
+  detectInteractiveHtmlMilestone,
   inferIntelligentUiSynthesisMode,
   sanitizeInteractiveHtmlApp,
   smokeTestInteractiveHtmlApp,
   type IntelligentUiSynthesisMode,
   type IntelligentUiSynthesisRequest,
+  type UiSynthesisMilestone,
+  type UiSynthesisPhase,
+  type UiSynthesisProgressEvent,
 } from './ui-synthesizer.js';
 import { redactSecrets } from './secret-redaction.js';
 
@@ -185,6 +189,9 @@ export interface ManagedSidecarUiSynthesisInput extends IntelligentUiSynthesisRe
   outputId?: string;
   providerConfigOverride?: ManagedResolvedProviderConfig | null;
   onDelta?: (delta: string, accumulated: string) => void | Promise<void>;
+  onProgress?: (progress: UiSynthesisProgressEvent) => void | Promise<void>;
+  /** Throttle interval (ms) for streaming progress callbacks (default: 250ms). */
+  progressThrottleMs?: number;
   signal?: AbortSignal;
 }
 
@@ -194,6 +201,8 @@ export interface ManagedSidecarUiSynthesisResult {
   sessionId: string;
   mode: IntelligentUiSynthesisMode;
   rawText: string;
+  /** Already-sanitized & smoke-validated HTML when `mode === 'app'`. */
+  safeHtml?: string;
   durationMs: number;
   model: string;
 }
@@ -885,6 +894,52 @@ export class ManagedDuplexSidecar {
 
       let rawText = '';
       let lastError: string | null = null;
+      const progressThrottleMs =
+        typeof input.progressThrottleMs === 'number' && Number.isFinite(input.progressThrottleMs)
+          ? Math.max(0, input.progressThrottleMs)
+          : 250;
+      let lastProgressAt = 0;
+      let lastProgressPhase: UiSynthesisPhase | null = null;
+      let lastProgressMilestone: UiSynthesisMilestone | undefined;
+
+      const emitProgress = async (
+        phase: UiSynthesisPhase,
+        opts?: {
+          milestone?: UiSynthesisMilestone;
+          charsReceived?: number;
+          attempt?: number;
+          force?: boolean;
+        },
+      ): Promise<void> => {
+        if (!input.onProgress || abortController.signal.aborted) return;
+        const now = Date.now();
+        const phaseChanged = phase !== lastProgressPhase;
+        const milestoneChanged = opts?.milestone !== undefined && opts.milestone !== lastProgressMilestone;
+        if (
+          !opts?.force &&
+          !phaseChanged &&
+          !milestoneChanged &&
+          now - lastProgressAt < progressThrottleMs
+        ) {
+          return;
+        }
+        lastProgressAt = now;
+        lastProgressPhase = phase;
+        lastProgressMilestone = opts?.milestone;
+        try {
+          await input.onProgress({
+            phase,
+            ...(opts?.milestone ? { milestone: opts.milestone } : {}),
+            ...(typeof opts?.charsReceived === 'number'
+              ? { charsReceived: opts.charsReceived }
+              : {}),
+            ...(typeof opts?.attempt === 'number' ? { attempt: opts.attempt } : {}),
+            elapsedMs: Math.max(0, now - startedAt),
+          });
+        } catch {
+          // Non-fatal progress callback safeguard
+        }
+      };
 
       for (let attempt = 0; attempt < 2; attempt += 1) {
         rawText = '';
@@ -916,6 +971,13 @@ export class ManagedDuplexSidecar {
               if (ev.type === 'text_delta' && typeof ev.delta === 'string' && ev.delta.length > 0) {
                 emittedDelta = true;
                 rawText += ev.delta;
+                if (synthesisMode === 'app') {
+                  await emitProgress('generating', {
+                    milestone: detectInteractiveHtmlMilestone(rawText),
+                    charsReceived: rawText.length,
+                    attempt: 1,
+                  });
+                }
                 await input.onDelta?.(ev.delta, rawText);
               }
             }
@@ -977,13 +1039,28 @@ export class ManagedDuplexSidecar {
       // Startup boot smoke test + 1-shot targeted self-repair for synthesized HTML5 apps:
       // catches syntax errors and synchronous first-render crashes (e.g. calling resize()/draw()
       // before state initialization) before delivering the HTML to the user.
+      let safeHtml: string | undefined;
       if (synthesisMode === 'app' && !abortController.signal.aborted) {
         const candidateHtml = sanitizeInteractiveHtmlApp(rawText, input.theme ?? 'dark');
+        await emitProgress('validating', {
+          charsReceived: rawText.length,
+          attempt: 1,
+          force: true,
+        });
         const smoke = candidateHtml
           ? await smokeTestInteractiveHtmlApp(candidateHtml, { signal: abortController.signal })
           : { ok: false, error: 'Empty HTML output.' };
-        if (!smoke.ok && smoke.error && !abortController.signal.aborted) {
+        if (smoke.ok) {
+          safeHtml = candidateHtml;
+        } else if (smoke.error && !abortController.signal.aborted) {
+          let repairPassed = false;
           try {
+            await emitProgress('repairing', {
+              milestone: 'markup',
+              charsReceived: 0,
+              attempt: 2,
+              force: true,
+            });
             const repairSessionId = await sidecarAgent.newSessionId();
             const repairModelOpts: FxModelOptions = useLowEffort
               ? { id: baseModelId, effort: 'low' }
@@ -1007,6 +1084,11 @@ export class ManagedDuplexSidecar {
             for await (const ev of repairTurn) {
               if (ev.type === 'text_delta' && typeof ev.delta === 'string' && ev.delta.length > 0) {
                 repairedRawText += ev.delta;
+                await emitProgress('repairing', {
+                  milestone: detectInteractiveHtmlMilestone(repairedRawText),
+                  charsReceived: repairedRawText.length,
+                  attempt: 2,
+                });
               }
             }
             const repairResult = await repairTurn.result;
@@ -1021,6 +1103,11 @@ export class ManagedDuplexSidecar {
                 repairedRawText,
                 input.theme ?? 'dark',
               );
+              await emitProgress('revalidating', {
+                charsReceived: repairedRawText.length,
+                attempt: 2,
+                force: true,
+              });
               if (
                 repairedSanitized &&
                 !abortController.signal.aborted &&
@@ -1031,11 +1118,20 @@ export class ManagedDuplexSidecar {
                 ).ok
               ) {
                 rawText = repairedRawText;
+                safeHtml = repairedSanitized;
+                repairPassed = true;
               }
             }
           } catch {
-            // Keep original rawText if repair attempt fails or aborts
+            // Keep safeHtml empty if repair attempt fails or aborts when candidate had unvalidated scripts
           }
+          if (!repairPassed) {
+            // Allow script-free sanitized HTML/SVG documents (e.g. static diagrams),
+            // but never deliver unvalidated inline <script> blocks that failed smoke testing.
+            safeHtml = candidateHtml && !/<script\b/i.test(candidateHtml) ? candidateHtml : '';
+          }
+        } else {
+          safeHtml = '';
         }
       }
 
@@ -1049,6 +1145,7 @@ export class ManagedDuplexSidecar {
         sessionId: input.sessionId,
         mode: synthesisMode,
         rawText,
+        ...(synthesisMode === 'app' ? { safeHtml: safeHtml ?? '' } : {}),
         durationMs: Math.max(1, Date.now() - startedAt),
         model: activeModel,
       };

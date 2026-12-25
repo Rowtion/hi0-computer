@@ -24,6 +24,9 @@ import {
   type SharedCapabilityContext,
   type SharedCapabilityRegistry,
   type SynthesizableStageSource,
+  type UiSynthesisMilestone,
+  type UiSynthesisPhase,
+  type UiSynthesisProgressEvent,
 } from '@hi0/managed-agent';
 import type { LiveReflexHostBrowserLike } from './managed-live-reflex.js';
 import { redactSecretText } from './redaction.js';
@@ -1139,6 +1142,10 @@ export interface SpatialDeliverableBroadcastPayload {
   kind: 'hi0-ui' | 'html';
   title?: string;
   status: 'synthesizing' | 'streaming' | 'completed';
+  phase?: UiSynthesisPhase;
+  milestone?: UiSynthesisMilestone;
+  charsReceived?: number;
+  attempt?: number;
   delta?: string;
   text?: string;
   html?: string;
@@ -1182,6 +1189,8 @@ export interface CreateHubSharedCapabilitiesDeps {
       outputId?: string;
       signal?: AbortSignal;
       onDelta?: (delta: string, accumulated: string) => void;
+      onProgress?: (progress: UiSynthesisProgressEvent) => void | Promise<void>;
+      progressThrottleMs?: number;
     },
   ) => Promise<{
     ok: boolean;
@@ -1189,6 +1198,7 @@ export interface CreateHubSharedCapabilitiesDeps {
     sessionId: string;
     mode?: 'dashboard' | 'app';
     rawText: string;
+    safeHtml?: string;
     durationMs: number;
     model: string;
   }>;
@@ -1566,15 +1576,43 @@ export function createHubSharedCapabilities(
                 ...synthReq,
                 outputId,
                 signal: synthAbort.signal,
+                onProgress: (progress) => {
+                  if (synthAbort.signal.aborted) return;
+                  broadcast({
+                    sessionId: ctx.sessionId,
+                    outputId,
+                    kind: 'html',
+                    ...(cleanTitle ? { title: cleanTitle } : {}),
+                    status: 'streaming',
+                    phase: progress.phase,
+                    ...(progress.milestone ? { milestone: progress.milestone } : {}),
+                    ...(typeof progress.charsReceived === 'number'
+                      ? { charsReceived: progress.charsReceived }
+                      : {}),
+                    ...(typeof progress.attempt === 'number' ? { attempt: progress.attempt } : {}),
+                    delta: '',
+                    final: false,
+                    timestamp: Date.now(),
+                    source: 'text-agent',
+                  });
+                },
               });
               if (synthAbort.signal.aborted) {
                 return { ok: false, aborted: true, outputId };
               }
-              const extractedHtml = extractInteractiveHtmlFromStream(synthRes.rawText).html;
-              if (extractedHtml) {
-                const hardened = sanitizeInteractiveHtmlApp(extractedHtml, theme);
-                if (/<(?:div|canvas|svg|main|section|body|script|table)\b/i.test(hardened)) {
-                  safeHtml = hardened;
+              const preSanitized =
+                typeof synthRes.safeHtml === 'string' ? synthRes.safeHtml : undefined;
+              if (preSanitized !== undefined) {
+                if (/<(?:div|canvas|svg|main|section|body|script|table)\b/i.test(preSanitized)) {
+                  safeHtml = preSanitized;
+                }
+              } else {
+                const extractedHtml = extractInteractiveHtmlFromStream(synthRes.rawText).html;
+                if (extractedHtml) {
+                  const hardened = sanitizeInteractiveHtmlApp(extractedHtml, theme);
+                  if (/<(?:div|canvas|svg|main|section|body|script|table)\b/i.test(hardened)) {
+                    safeHtml = hardened;
+                  }
                 }
               }
             } catch {
@@ -1586,32 +1624,13 @@ export function createHubSharedCapabilities(
             }
 
             if (safeHtml) {
-              let savedPath: string | undefined;
-              let previewUrl: string | undefined;
-              if (saveToOutputs && deps.saveCanvasOutput) {
-                const safeSlug =
-                  displayLabel
-                    .toLowerCase()
-                    .replace(/[^a-z0-9\u4e00-\u9fff]+/g, '-')
-                    .replace(/^-+|-+$/g, '')
-                    .slice(0, 40) || outputId;
-                const saved = await deps
-                  .saveCanvasOutput({
-                    title: displayLabel,
-                    content: safeHtml,
-                    filename: `${outputId}_${safeSlug}.html`,
-                    sessionId: ctx.sessionId,
-                  })
-                  .catch(() => null);
-                if (saved?.path) savedPath = saved.path;
-                if (saved?.previewUrl) previewUrl = saved.previewUrl;
-              }
               canvasArtifacts.rememberArtifact({
                 outputId,
                 kind: 'html',
                 title: displayLabel,
                 content: safeHtml,
               });
+              // Broadcast validated HTML immediately before awaiting disk persistence
               broadcast({
                 sessionId: ctx.sessionId,
                 outputId,
@@ -1621,12 +1640,50 @@ export function createHubSharedCapabilities(
                 delta: '',
                 text: '',
                 html: safeHtml,
-                ...(previewUrl ? { previewUrl } : {}),
-                ...(savedPath ? { savedOutputPath: savedPath } : {}),
                 final: true,
                 timestamp: Date.now(),
                 source: 'text-agent',
               });
+
+              if (saveToOutputs && deps.saveCanvasOutput) {
+                const safeSlug =
+                  displayLabel
+                    .toLowerCase()
+                    .replace(/[^a-z0-9\u4e00-\u9fff]+/g, '-')
+                    .replace(/^-+|-+$/g, '')
+                    .slice(0, 40) || outputId;
+                void deps
+                  .saveCanvasOutput({
+                    title: displayLabel,
+                    content: safeHtml,
+                    filename: `${outputId}_${safeSlug}.html`,
+                    sessionId: ctx.sessionId,
+                  })
+                  .then((saved) => {
+                    if (synthAbort.signal.aborted) return;
+                    const savedPath = saved?.path || undefined;
+                    const previewUrl = saved?.previewUrl || undefined;
+                    if (savedPath || previewUrl) {
+                      broadcast({
+                        sessionId: ctx.sessionId,
+                        outputId,
+                        kind: 'html',
+                        ...(cleanTitle ? { title: cleanTitle } : {}),
+                        status: 'completed',
+                        delta: '',
+                        ...(previewUrl ? { previewUrl } : {}),
+                        ...(savedPath ? { savedOutputPath: savedPath } : {}),
+                        final: true,
+                        timestamp: Date.now(),
+                        source: 'text-agent',
+                      });
+                    }
+                  })
+                  .catch(() => {
+                    // Non-fatal persistence safeguard
+                  });
+              }
+
               return {
                 ok: true,
                 ready: true,
@@ -1635,7 +1692,6 @@ export function createHubSharedCapabilities(
                 mode: 'app',
                 inPlaceUpdate: isInPlaceUpdate,
                 title: displayLabel,
-                ...(savedPath ? { savedOutputPath: savedPath } : {}),
               };
             }
           }
