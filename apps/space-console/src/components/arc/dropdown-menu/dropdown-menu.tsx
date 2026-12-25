@@ -36,11 +36,29 @@ const DropdownMenuSeparator = forwardRef<
 });
 DropdownMenuSeparator.displayName = "DropdownMenu.Separator";
 
+const DropdownMenuRadioGroup = forwardRef<
+  ElementRef<typeof DropdownMenuPrimitive.RadioGroup>,
+  ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.RadioGroup>
+>(function DropdownMenuRadioGroup(props, ref) {
+  return <DropdownMenuPrimitive.RadioGroup ref={ref} {...props} />;
+});
+DropdownMenuRadioGroup.displayName = "DropdownMenu.RadioGroup";
+
+const DropdownMenuRadioItem = forwardRef<
+  ElementRef<typeof DropdownMenuPrimitive.RadioItem>,
+  ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.RadioItem>
+>(function DropdownMenuRadioItem(props, ref) {
+  return <DropdownMenuPrimitive.RadioItem ref={ref} {...props} />;
+});
+DropdownMenuRadioItem.displayName = "DropdownMenu.RadioItem";
+
 export const DropdownMenu = {
   Root: DropdownMenuPrimitive.Root,
   Trigger: DropdownMenuTrigger,
   Portal: DropdownMenuPrimitive.Portal,
   Content: DropdownMenuContent,
   Item: DropdownMenuItem,
+  RadioGroup: DropdownMenuRadioGroup,
+  RadioItem: DropdownMenuRadioItem,
   Separator: DropdownMenuSeparator,
 };

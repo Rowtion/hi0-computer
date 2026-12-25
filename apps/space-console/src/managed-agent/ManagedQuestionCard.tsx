@@ -1,7 +1,8 @@
-import { useMemo, useState, type KeyboardEvent, type MouseEvent } from 'react';
+import { useEffect, useMemo, useState, type KeyboardEvent, type MouseEvent } from 'react';
 import { Check } from 'lucide-react';
 import { isTrustedPhysicalEvent } from '../agent-island/NeedsYouTray';
-import { Badge, Button, Input } from '../ui';
+import { normalizeMutationOutcome } from '../lib/hub-mutation';
+import { Alert, Badge, Button, Input } from '../ui';
 import { useI18n } from '../i18n';
 import type { ManagedQuestionItem, ManagedQuestionRequest } from './types';
 
@@ -31,6 +32,14 @@ export function ManagedQuestionCard({
 
   const [selectedByQ, setSelectedByQ] = useState<Record<string, string[]>>({});
   const [freeformByQ, setFreeformByQ] = useState<Record<string, string>>({});
+  const [localSubmitting, setLocalSubmitting] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  useEffect(() => {
+    setErrorMessage(null);
+  }, [request.requestId]);
+
+  const isSubmitting = submitting || localSubmitting;
 
   const toggleOption = (q: ManagedQuestionItem, optionValue: string) => {
     setSelectedByQ((prev) => {
@@ -73,9 +82,42 @@ export function ManagedQuestionCard({
     ? answeredCount > 0
     : answeredCount >= request.questions.length && request.questions.length > 0;
 
-  const handleSubmit = (ev: MouseEvent | KeyboardEvent) => {
-    if (!isTrustedPhysicalEvent(ev) || !canSubmit || submitting) return;
-    void onAnswer(request.requestId, resolvedAnswers);
+  const handleSubmit = async (ev: MouseEvent | KeyboardEvent) => {
+    if (!isTrustedPhysicalEvent(ev) || !canSubmit || isSubmitting) return;
+    setLocalSubmitting(true);
+    setErrorMessage(null);
+    const fallbackError = t('managed.question.submitError');
+    try {
+      const result = await Promise.resolve(onAnswer(request.requestId, resolvedAnswers));
+      const outcome = normalizeMutationOutcome(result, fallbackError);
+      if (!outcome.ok) {
+        setErrorMessage(outcome.error);
+      }
+    } catch (err) {
+      const msg = err instanceof Error && err.message.trim().length > 0 ? err.message.trim() : '';
+      setErrorMessage(msg || fallbackError);
+    } finally {
+      setLocalSubmitting(false);
+    }
+  };
+
+  const handleDecline = async (ev: MouseEvent) => {
+    if (!isTrustedPhysicalEvent(ev) || isSubmitting) return;
+    setLocalSubmitting(true);
+    setErrorMessage(null);
+    const fallbackError = t('managed.question.submitError');
+    try {
+      const result = await Promise.resolve(onDecline(request.requestId));
+      const outcome = normalizeMutationOutcome(result, fallbackError);
+      if (!outcome.ok) {
+        setErrorMessage(outcome.error);
+      }
+    } catch (err) {
+      const msg = err instanceof Error && err.message.trim().length > 0 ? err.message.trim() : '';
+      setErrorMessage(msg || fallbackError);
+    } finally {
+      setLocalSubmitting(false);
+    }
   };
 
   return (
@@ -109,7 +151,7 @@ export function ManagedQuestionCard({
                         size="sm"
                         variant={active ? 'primary' : 'secondary'}
                         aria-pressed={active}
-                        disabled={submitting}
+                        disabled={isSubmitting}
                         onClick={(ev) => {
                           if (!isTrustedPhysicalEvent(ev)) return;
                           toggleOption(q, value);
@@ -129,7 +171,7 @@ export function ManagedQuestionCard({
                   hideLabel={Boolean(q.options && q.options.length > 0)}
                   placeholder={t('managed.question.freeformPlaceholder')}
                   value={freeformByQ[q.id] ?? ''}
-                  disabled={submitting}
+                  disabled={isSubmitting}
                   onChange={(ev) =>
                     setFreeformByQ((prev) => ({ ...prev, [q.id]: ev.target.value }))
                   }
@@ -137,7 +179,7 @@ export function ManagedQuestionCard({
                     if (ev.key === 'Enter' && !ev.nativeEvent.isComposing && canSubmit) {
                       if (!isTrustedPhysicalEvent(ev)) return;
                       ev.preventDefault();
-                      handleSubmit(ev);
+                      void handleSubmit(ev);
                     }
                   }}
                 />
@@ -147,14 +189,22 @@ export function ManagedQuestionCard({
         })}
       </div>
 
+      {errorMessage ? (
+        <Alert
+          tone="danger"
+          title={errorMessage}
+          onDismiss={() => setErrorMessage(null)}
+        />
+      ) : null}
+
       <div className="hi0-mqcard__footer">
         <Button
           size="sm"
           variant="ghost"
-          disabled={submitting}
+          disabled={isSubmitting}
           onClick={(ev) => {
             if (!isTrustedPhysicalEvent(ev)) return;
-            void onDecline(request.requestId);
+            void handleDecline(ev);
           }}
         >
           <span>{t('managed.question.decline')}</span>
@@ -162,9 +212,9 @@ export function ManagedQuestionCard({
         <Button
           size="sm"
           variant="primary"
-          loading={submitting}
+          loading={isSubmitting}
           disabled={!canSubmit}
-          onClick={(ev) => handleSubmit(ev)}
+          onClick={(ev) => void handleSubmit(ev)}
         >
           <Check size={13} aria-hidden="true" />
           <span>{t('managed.question.submit')}</span>
