@@ -7,12 +7,18 @@ import {
   readdirSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, posix, win32 } from 'node:path';
 import { promisify } from 'node:util';
-import { computeFileSha256, downloadSingleStream } from './download-manager.js';
+import {
+  computeFileSha256,
+  downloadParallelRanges,
+  downloadSingleStream,
+  type DownloadProgressInfo,
+} from './download-manager.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -86,6 +92,9 @@ export interface CftInstallerOptions {
   fetchFn?: typeof fetch;
   extractZipFn?: (zipPath: string, destDir: string, platform: NodeJS.Platform) => Promise<void>;
   stallTimeoutMs?: number;
+  minParallelBytes?: number;
+  chunkSizeBytes?: number;
+  parallelConcurrency?: number;
 }
 
 export function isCftAutoInstallDisabled(env: NodeJS.ProcessEnv = process.env): boolean {
@@ -291,6 +300,9 @@ export class CftInstaller implements CftInstallerLike {
     platform: NodeJS.Platform,
   ) => Promise<void>;
   private readonly stallTimeoutMs: number;
+  private readonly minParallelBytes: number;
+  private readonly chunkSizeBytes: number;
+  private readonly parallelConcurrency: number;
   private readonly allowedHosts: Set<string>;
   private inFlight: Promise<CftInstallSnapshot> | null = null;
   private snapshot: CftInstallSnapshot;
@@ -328,6 +340,9 @@ export class CftInstaller implements CftInstallerLike {
     this.fetchFn = options.fetchFn ?? fetch;
     this.extractZipFn = options.extractZipFn ?? defaultExtractZip;
     this.stallTimeoutMs = options.stallTimeoutMs ?? 20_000;
+    this.minParallelBytes = options.minParallelBytes ?? 16 * 1024 * 1024;
+    this.chunkSizeBytes = options.chunkSizeBytes ?? 8 * 1024 * 1024;
+    this.parallelConcurrency = Math.max(1, options.parallelConcurrency ?? 6);
 
     this.allowedHosts = new Set(['storage.googleapis.com', 'cdn.npmmirror.com']);
     for (const raw of [
@@ -419,6 +434,7 @@ export class CftInstaller implements CftInstallerLike {
     mkdirSync(versionRoot, { recursive: true });
 
     const zipPath = join(versionRoot, `chrome-${cftPlatform}.zip`);
+    const chunksMetaPath = `${zipPath}.chunks.json`;
     const expectedSha = this.expectedSha256ByPlatform[cftPlatform]?.trim().toLowerCase() || null;
     const urls = buildCftDownloadUrls({
       version: this.version,
@@ -459,42 +475,74 @@ export class CftInstaller implements CftInstallerLike {
       });
 
       try {
-        await downloadSingleStream({
+        const validateRedirectUrl = (nextUrl: string) => isAllowedCftUrl(nextUrl, this.allowedHosts);
+        const onProgress = (info: DownloadProgressInfo) => {
+          const pct =
+            info.totalBytes > 0
+              ? Math.min(99, Math.round((info.downloadedBytes / info.totalBytes) * 100))
+              : 0;
+          this.update({
+            phase: 'downloading',
+            downloadedBytes: info.downloadedBytes,
+            totalBytes: info.totalBytes,
+            percent: pct,
+            speedBps: info.speedBps,
+          });
+        };
+
+        let inlineSha256: string | undefined;
+        let inlineDownloadedBytes = 0;
+
+        const parallelRes = await downloadParallelRanges({
           url,
           destPath: zipPath,
           fetchFn: this.fetchFn,
           stallTimeoutMs: this.stallTimeoutMs,
-          resume: true,
-          validateRedirectUrl: (nextUrl) => isAllowedCftUrl(nextUrl, this.allowedHosts),
-          onProgress: (info) => {
-            const pct =
-              info.totalBytes > 0
-                ? Math.min(99, Math.round((info.downloadedBytes / info.totalBytes) * 100))
-                : 0;
-            this.update({
-              phase: 'downloading',
-              downloadedBytes: info.downloadedBytes,
-              totalBytes: info.totalBytes,
-              percent: pct,
-              speedBps: info.speedBps,
-            });
-          },
+          minParallelBytes: this.minParallelBytes,
+          chunkSizeBytes: this.chunkSizeBytes,
+          concurrency: this.parallelConcurrency,
+          maxChunkRetries: 6,
+          validateRedirectUrl,
+          onProgress,
         });
+
+        if (parallelRes.completed) {
+          inlineSha256 = parallelRes.sha256;
+          inlineDownloadedBytes = parallelRes.downloadedBytes;
+        } else {
+          const streamRes = await downloadSingleStream({
+            url,
+            destPath: zipPath,
+            fetchFn: this.fetchFn,
+            stallTimeoutMs: this.stallTimeoutMs,
+            resume: true,
+            validateRedirectUrl,
+            onProgress,
+          });
+          inlineSha256 = streamRes.sha256;
+          inlineDownloadedBytes = streamRes.downloadedBytes;
+        }
 
         if (expectedSha) {
           this.update({ phase: 'verifying', percent: 99 });
-          const actualSha = await computeFileSha256(zipPath);
+          const actualSha =
+            inlineSha256 && statSync(zipPath).size === inlineDownloadedBytes
+              ? inlineSha256
+              : await computeFileSha256(zipPath);
           if (actualSha !== expectedSha) {
             rmSync(zipPath, { force: true });
+            rmSync(chunksMetaPath, { force: true });
             lastError = `SHA-256 mismatch from ${url}: expected ${expectedSha}, got ${actualSha}`;
             continue;
           }
         }
 
+        rmSync(chunksMetaPath, { force: true });
         downloadedFrom = url;
         break;
       } catch (err) {
         rmSync(zipPath, { force: true });
+        rmSync(chunksMetaPath, { force: true });
         lastError = `${url}: ${err instanceof Error ? err.message : String(err)}`;
       }
     }
@@ -547,6 +595,7 @@ export class CftInstaller implements CftInstallerLike {
 
       // Reclaim archive disk space (~160 MB) immediately once verified & extracted.
       rmSync(zipPath, { force: true });
+      rmSync(chunksMetaPath, { force: true });
       this.pruneOldVersions();
 
       this.update({
@@ -561,6 +610,7 @@ export class CftInstaller implements CftInstallerLike {
         rmSync(stagingDir, { recursive: true, force: true });
       }
       rmSync(zipPath, { force: true });
+      rmSync(chunksMetaPath, { force: true });
       this.update({
         phase: 'error',
         error: err instanceof Error ? err.message : String(err),

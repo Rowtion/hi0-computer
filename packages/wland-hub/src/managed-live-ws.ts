@@ -1155,7 +1155,7 @@ export function createManagedLiveWebSocketController(
       if (isExplicitPrivacyTakeoverActive(deps.arbiter)) return false;
       const targets = deps.hostBrowser?.isRunning()
         ? await deps.hostBrowser.cdpTargets().catch(() => null)
-        : deps.vm?.cdpTargets
+        : deps.vm?.cdpTargets && !deps.vm.isCdpTargetsKnownUnsupported?.()
           ? await deps.vm.cdpTargets().catch(() => null)
           : null;
       if (!targets) return false;
@@ -1320,7 +1320,7 @@ export function createManagedLiveWebSocketController(
                   )
                   .catch(() => null),
             }
-          : deps.vm?.cdpTargets && deps.vm?.cdpCommand
+          : deps.vm?.cdpTargets && deps.vm?.cdpCommand && !deps.vm.isCdpTargetsKnownUnsupported?.()
             ? {
                 targets: () => deps.vm!.cdpTargets!().catch(() => []),
                 evalTarget: (targetId: string) =>
