@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { extname, join, posix, resolve } from 'node:path';
 import {
   classifyRunningInputIntent,
+  computeNextCronRunAt,
   createCoreSharedCapabilities,
   createDesktopCustomizationTools,
   createSandboxKernelTools,
@@ -26,6 +27,7 @@ import {
   mergeTurnUsage,
   mintCustomProfileId,
   normalizeRelayProtocol,
+  normalizeTimezone,
   normalizeTurnUsage,
   rememberUserProfileFact,
   syncExternalModelCatalog,
@@ -63,6 +65,9 @@ import type {
   ManagedProviderPreset,
   ManagedProviderPublicConfig,
   ManagedProviderTestStage,
+  ManagedQueuedTask,
+  ManagedQueuedTaskStatus,
+  ManagedQueueSnapshot,
   ManagedQuestionItem,
   ManagedQuestionRequest,
   ManagedRelayProtocol,
@@ -71,11 +76,22 @@ import type {
   ManagedSessionEvent,
   ManagedSessionStatus,
   ManagedSessionSummary,
+  ManagedTaskPriority,
+  ManagedTaskSchedule,
   ManagedToolTrace,
   ManagedTurnUsage,
   McpToolName,
   ToolResponse,
 } from '@hi0/protocol';
+import {
+  ManagedTaskScheduler,
+  type ManagedScheduleCreateInput,
+  type ManagedScheduleDispatchInfo,
+  type ManagedScheduleUpdatePatch,
+  type ManagedTaskEnqueueInput,
+  type ManagedTaskSchedulerBackend,
+  type ManagedTaskUpdatePatch,
+} from './task-scheduler.js';
 import {
   createSharedManagedProviderOps,
   formatManagedTurnTitle,
@@ -257,12 +273,16 @@ export interface ManagedSubmitInputOptions {
   images?: readonly ManagedPromptImageInput[];
   autoRouteAsk?: boolean;
   includeStageFrame?: boolean;
+  priority?: ManagedTaskPriority;
+  scheduledFor?: number | null;
 }
 
 export interface ManagedSubmitInputResult {
   accepted: true;
-  mode: 'prompt' | 'steer' | 'followup' | 'ask';
+  mode: 'prompt' | 'steer' | 'followup' | 'ask' | 'queued';
   session: ManagedSessionDetail | ManagedSessionSummary;
+  queued?: boolean;
+  task?: ManagedQueuedTask;
   queryId?: string;
   question?: string;
   answer?: string;
@@ -384,6 +404,32 @@ export interface ManagedAgentBackend {
     action: 'remember' | 'forget';
     fact: string;
   }): RememberUserProfileResult | ForgetUserProfileResult;
+  listQueuedTasks?(options?: {
+    statuses?: readonly ManagedQueuedTaskStatus[];
+    limit?: number;
+  }): ManagedQueuedTask[];
+  getQueuedTask?(taskId: string): ManagedQueuedTask | null;
+  enqueueTask?(input: ManagedTaskEnqueueInput): ManagedQueuedTask;
+  updateQueuedTask?(taskId: string, patch: ManagedTaskUpdatePatch): ManagedQueuedTask | null;
+  deleteQueuedTask?(taskId: string): boolean;
+  claimNextReadyTask?(now?: number): ManagedQueuedTask | null;
+  hasPendingTaskForSchedule?(scheduleId: string): boolean;
+  listSchedules?(options?: { limit?: number }): ManagedTaskSchedule[];
+  getSchedule?(scheduleId: string): ManagedTaskSchedule | null;
+  listDueSchedules?(now?: number): ManagedTaskSchedule[];
+  createSchedule?(input: ManagedScheduleCreateInput): ManagedTaskSchedule;
+  updateSchedule?(
+    scheduleId: string,
+    patch: ManagedScheduleUpdatePatch,
+  ): ManagedTaskSchedule | null;
+  markScheduleDispatched?(
+    scheduleId: string,
+    info: ManagedScheduleDispatchInfo,
+  ): ManagedTaskSchedule | null;
+  deleteSchedule?(scheduleId: string): boolean;
+  hasActiveTurn?(): boolean;
+  getRunningSessionId?(): string | null;
+  startQueuedTaskTurn?(sessionId: string, prompt: string, taskId?: string): Promise<void>;
   close(): Promise<void> | void;
 }
 
@@ -542,6 +588,8 @@ export interface ManagedAgentHostDeps {
   getUiLanguage?: () => string | null | undefined;
   /** Optional external OS-vault secret store for provider API keys (e.g. GeminiKeyVault). */
   secretStore?: ProviderSecretStore;
+  /** Optional scheduler tick interval override (ms), primarily for tests. */
+  schedulerTickIntervalMs?: number;
 }
 
 export interface ManagedAgentHost {
@@ -663,6 +711,22 @@ export interface ManagedAgentHost {
     action: 'remember' | 'forget';
     fact: string;
   }): RememberUserProfileResult | ForgetUserProfileResult;
+  getQueueSnapshot(): ManagedQueueSnapshot;
+  enqueueTask(input: ManagedTaskEnqueueInput): ManagedQueuedTask;
+  updateQueuedTask(
+    taskId: string,
+    patch: ManagedTaskUpdatePatch,
+  ): Promise<ManagedQueuedTask | null>;
+  deleteQueuedTask(taskId: string): boolean;
+  listSchedules(limit?: number): { ok: true; schedules: ManagedTaskSchedule[] };
+  createSchedule(input: ManagedScheduleCreateInput): ManagedTaskSchedule;
+  updateSchedule(
+    scheduleId: string,
+    patch: ManagedScheduleUpdatePatch,
+  ): ManagedTaskSchedule | null;
+  deleteSchedule(scheduleId: string): boolean;
+  nudgeScheduler(): void;
+  runSchedulerTick(now?: number): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -864,6 +928,83 @@ function createDefaultInMemoryBackend(
 
   const sessions = new Map<string, InternalSessionRecord>();
   const activeTurns = new Map<string, ActiveTurnHandle>();
+  const queuedTasks = new Map<string, ManagedQueuedTask>();
+  const taskSchedules = new Map<string, ManagedTaskSchedule>();
+  const PRIORITY_RANK: Readonly<Record<ManagedTaskPriority, number>> = {
+    URGENT: 0,
+    HIGH: 1,
+    MEDIUM: 2,
+    LOW: 3,
+  };
+  const STATUS_RANK: Readonly<Record<ManagedQueuedTaskStatus, number>> = {
+    running: 0,
+    queued: 1,
+    paused: 2,
+    completed: 3,
+    failed: 4,
+    cancelled: 5,
+  };
+  function normPriority(value: unknown): ManagedTaskPriority {
+    if (typeof value === 'string') {
+      const upper = value.trim().toUpperCase();
+      if (upper === 'URGENT' || upper === 'HIGH' || upper === 'MEDIUM' || upper === 'LOW') {
+        return upper;
+      }
+    }
+    return 'MEDIUM';
+  }
+  function deriveInMemTitle(title: string | undefined, prompt: string): string {
+    const clean = typeof title === 'string' ? title.replace(/\s+/g, ' ').trim() : '';
+    if (clean) return clean.slice(0, 120);
+    const p = prompt.replace(/\s+/g, ' ').trim();
+    return p.length > 72 ? `${p.slice(0, 71)}…` : p || 'Queued Task';
+  }
+  function compareQueuedTasks(a: ManagedQueuedTask, b: ManagedQueuedTask): number {
+    const sr = STATUS_RANK[a.status] - STATUS_RANK[b.status];
+    if (sr !== 0) return sr;
+    const pr = PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority];
+    if (pr !== 0) return pr;
+    if (a.queuedAt !== b.queuedAt) return a.queuedAt - b.queuedAt;
+    return a.createdAt - b.createdAt;
+  }
+  function enqueueInMemoryTask(input: ManagedTaskEnqueueInput): ManagedQueuedTask {
+    const prompt = scrubInMemoryText(input.prompt).trim();
+    if (!prompt) {
+      const err = new Error('Task prompt must not be empty.') as Error & { statusCode?: number };
+      err.statusCode = 400;
+      throw err;
+    }
+    const now = Date.now();
+    const task: ManagedQueuedTask = {
+      id: `qtask_${randomBytes(8).toString('hex')}`,
+      sessionId: input.sessionId?.trim() || null,
+      scheduleId: input.scheduleId?.trim() || null,
+      title: scrubInMemoryText(deriveInMemTitle(input.title, prompt)),
+      prompt,
+      priority: normPriority(input.priority),
+      status: input.status === 'paused' ? 'paused' : 'queued',
+      queuedAt:
+        typeof input.queuedAt === 'number' && Number.isFinite(input.queuedAt)
+          ? Math.floor(input.queuedAt)
+          : now,
+      scheduledFor:
+        typeof input.scheduledFor === 'number' && Number.isFinite(input.scheduledFor)
+          ? Math.floor(input.scheduledFor)
+          : null,
+      startedAt: null,
+      completedAt: null,
+      error: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    queuedTasks.set(task.id, task);
+    emitEvent({
+      sessionId: task.sessionId ?? '__queue__',
+      type: 'queue.updated',
+      task: { ...task },
+    });
+    return { ...task };
+  }
   const pendingOAuthFlows = new Map<
     string,
     {
@@ -1894,6 +2035,43 @@ function createDefaultInMemoryBackend(
         running.abortController.abort(new Error('Session deleted'));
         activeTurns.delete(sessionId);
       }
+      const now = Date.now();
+      for (const [tid, task] of [...queuedTasks.entries()]) {
+        if (task.sessionId !== sessionId) continue;
+        if (task.status === 'queued' || task.status === 'paused') {
+          queuedTasks.delete(tid);
+          emitEvent({
+            sessionId: '__queue__',
+            type: 'queue.updated',
+            deletedTaskId: tid,
+          });
+        } else if (task.status === 'running') {
+          const cancelledTask: ManagedQueuedTask = {
+            ...task,
+            status: 'cancelled',
+            completedAt: task.completedAt ?? now,
+            updatedAt: now,
+          };
+          queuedTasks.set(tid, cancelledTask);
+        }
+      }
+      for (const [sid, sched] of [...taskSchedules.entries()]) {
+        if (sched.sessionId === sessionId && (sched.status === 'active' || sched.status === 'paused')) {
+          const cancelledSched: ManagedTaskSchedule = {
+            ...sched,
+            status: 'cancelled',
+            nextRunAt: null,
+            sessionId: null,
+            updatedAt: now,
+          };
+          taskSchedules.set(sid, cancelledSched);
+          emitEvent({
+            sessionId: '__schedule__',
+            type: 'schedule.updated',
+            schedule: { ...cancelledSched },
+          });
+        }
+      }
       sessions.delete(sessionId);
       lazyScreenshotStore?.deleteSessionScreenshots(sessionId);
       if (activeSessionId === sessionId) {
@@ -2111,6 +2289,32 @@ function createDefaultInMemoryBackend(
 
       activeSessionId = sessionId;
 
+      const anyRunning = activeTurns.size > 0;
+      const isFutureScheduled =
+        typeof options?.scheduledFor === 'number' &&
+        Number.isFinite(options.scheduledFor) &&
+        options.scheduledFor > Date.now();
+
+      if (
+        isFutureScheduled ||
+        (anyRunning && requestedMode === 'prompt') ||
+        (anyRunning && !runningTurn && requestedMode === 'auto')
+      ) {
+        const task = enqueueInMemoryTask({
+          sessionId,
+          prompt: text,
+          priority: options?.priority,
+          scheduledFor: options?.scheduledFor ?? null,
+        });
+        return {
+          accepted: true,
+          mode: 'queued',
+          queued: true,
+          task,
+          session: toDetail(rec),
+        };
+      }
+
       if (runningTurn) {
         if (requestedMode === 'followup') {
           const userMsg: ManagedMessage = {
@@ -2135,14 +2339,6 @@ function createDefaultInMemoryBackend(
             mode: 'followup',
             session: toDetail(rec),
           };
-        }
-
-        if (requestedMode === 'prompt') {
-          const err = new Error(
-            'A turn is already running on this session; use mode="steer" or mode="followup".',
-          ) as Error & { statusCode?: number };
-          err.statusCode = 409;
-          throw err;
         }
 
         // 'auto' or 'steer' while a turn is running -> inject live steer
@@ -2306,6 +2502,355 @@ function createDefaultInMemoryBackend(
         activeTurn: null,
         stageFrame,
       };
+    },
+    listQueuedTasks(listOpts) {
+      let arr = Array.from(queuedTasks.values());
+      if (listOpts?.statuses && listOpts.statuses.length > 0) {
+        const allowed = new Set(listOpts.statuses);
+        arr = arr.filter((t) => allowed.has(t.status));
+      }
+      arr.sort(compareQueuedTasks);
+      const limit = Math.max(1, Math.min(500, Math.floor(listOpts?.limit ?? 200)));
+      return arr.slice(0, limit).map((t) => ({ ...t }));
+    },
+    getQueuedTask(taskId) {
+      const t = queuedTasks.get(taskId);
+      return t ? { ...t } : null;
+    },
+    enqueueTask(input) {
+      return enqueueInMemoryTask(input);
+    },
+    updateQueuedTask(taskId, patch) {
+      const existing = queuedTasks.get(taskId);
+      if (!existing) return null;
+      const now = Date.now();
+      const nextPrompt =
+        patch.prompt !== undefined ? scrubInMemoryText(patch.prompt).trim() : existing.prompt;
+      if (!nextPrompt) {
+        const err = new Error('Task prompt must not be empty.') as Error & { statusCode?: number };
+        err.statusCode = 400;
+        throw err;
+      }
+      const nextStatus = patch.status ?? existing.status;
+      const updated: ManagedQueuedTask = {
+        ...existing,
+        title:
+          patch.title !== undefined
+            ? scrubInMemoryText(deriveInMemTitle(patch.title, nextPrompt))
+            : existing.title,
+        prompt: nextPrompt,
+        priority: patch.priority !== undefined ? normPriority(patch.priority) : existing.priority,
+        status: nextStatus,
+        scheduledFor:
+          patch.scheduledFor !== undefined ? patch.scheduledFor : existing.scheduledFor,
+        sessionId: patch.sessionId !== undefined ? patch.sessionId : existing.sessionId,
+        error:
+          patch.error !== undefined
+            ? patch.error === null
+              ? null
+              : scrubInMemoryText(patch.error)
+            : existing.error,
+        startedAt: patch.startedAt !== undefined ? patch.startedAt : existing.startedAt,
+        completedAt:
+          patch.completedAt !== undefined
+            ? patch.completedAt
+            : nextStatus === 'completed' || nextStatus === 'failed' || nextStatus === 'cancelled'
+              ? (existing.completedAt ?? now)
+              : existing.completedAt,
+        updatedAt: now,
+      };
+      queuedTasks.set(taskId, updated);
+      emitEvent({
+        sessionId: updated.sessionId ?? '__queue__',
+        type: 'queue.updated',
+        task: { ...updated },
+      });
+      return { ...updated };
+    },
+    deleteQueuedTask(taskId) {
+      const existing = queuedTasks.get(taskId);
+      if (!existing) return false;
+      queuedTasks.delete(taskId);
+      emitEvent({
+        sessionId: existing.sessionId ?? '__queue__',
+        type: 'queue.updated',
+        deletedTaskId: taskId,
+      });
+      return true;
+    },
+    claimNextReadyTask(now = Date.now()) {
+      const ready = Array.from(queuedTasks.values())
+        .filter((t) => t.status === 'queued' && (t.scheduledFor === null || t.scheduledFor <= now))
+        .sort(compareQueuedTasks);
+      const next = ready[0];
+      if (!next) return null;
+      const claimed: ManagedQueuedTask = {
+        ...next,
+        status: 'running',
+        startedAt: now,
+        updatedAt: now,
+      };
+      queuedTasks.set(claimed.id, claimed);
+      emitEvent({
+        sessionId: claimed.sessionId ?? '__queue__',
+        type: 'queue.updated',
+        task: { ...claimed },
+      });
+      return { ...claimed };
+    },
+    hasPendingTaskForSchedule(scheduleId) {
+      for (const t of queuedTasks.values()) {
+        if (t.scheduleId === scheduleId && (t.status === 'queued' || t.status === 'running')) {
+          return true;
+        }
+      }
+      return false;
+    },
+    listSchedules(listOpts) {
+      const limit = Math.max(1, Math.min(500, Math.floor(listOpts?.limit ?? 200)));
+      return Array.from(taskSchedules.values())
+        .sort((a, b) => {
+          const rank = (s: ManagedTaskSchedule['status']) =>
+            s === 'active' ? 0 : s === 'paused' ? 1 : 2;
+          const r = rank(a.status) - rank(b.status);
+          if (r !== 0) return r;
+          if (a.nextRunAt !== null && b.nextRunAt !== null && a.nextRunAt !== b.nextRunAt) {
+            return a.nextRunAt - b.nextRunAt;
+          }
+          return b.createdAt - a.createdAt;
+        })
+        .slice(0, limit)
+        .map((s) => ({ ...s }));
+    },
+    getSchedule(scheduleId) {
+      const s = taskSchedules.get(scheduleId);
+      return s ? { ...s } : null;
+    },
+    listDueSchedules(now = Date.now()) {
+      return Array.from(taskSchedules.values())
+        .filter((s) => s.status === 'active' && s.nextRunAt !== null && s.nextRunAt <= now)
+        .sort((a, b) => (a.nextRunAt ?? 0) - (b.nextRunAt ?? 0))
+        .map((s) => ({ ...s }));
+    },
+    createSchedule(input) {
+      const prompt = scrubInMemoryText(input.prompt).trim();
+      if (!prompt) {
+        const err = new Error('Schedule prompt must not be empty.') as Error & {
+          statusCode?: number;
+        };
+        err.statusCode = 400;
+        throw err;
+      }
+      const now = Date.now();
+      const timezone = normalizeTimezone(input.timezone);
+      const scheduleType = input.scheduleType === 'cron' ? 'cron' : 'once';
+      const status = input.status === 'paused' ? 'paused' : 'active';
+      let scheduledFor: number | null = null;
+      let cronExpression: string | null = null;
+      let nextRunAt: number | null = null;
+
+      if (scheduleType === 'once') {
+        if (typeof input.scheduledFor !== 'number' || !Number.isFinite(input.scheduledFor)) {
+          const err = new Error('One-shot schedules require a valid scheduledFor timestamp.') as Error & {
+            statusCode?: number;
+          };
+          err.statusCode = 400;
+          throw err;
+        }
+        scheduledFor = Math.floor(input.scheduledFor);
+        nextRunAt = status === 'active' ? scheduledFor : null;
+      } else {
+        const expr = typeof input.cronExpression === 'string' ? input.cronExpression.trim() : '';
+        if (!expr) {
+          const err = new Error('Recurring schedules require a cronExpression.') as Error & {
+            statusCode?: number;
+          };
+          err.statusCode = 400;
+          throw err;
+        }
+        try {
+          nextRunAt = computeNextCronRunAt(expr, timezone, now);
+        } catch (e) {
+          const err = new Error(e instanceof Error ? e.message : String(e)) as Error & {
+            statusCode?: number;
+          };
+          err.statusCode = 400;
+          throw err;
+        }
+        cronExpression = expr;
+      }
+
+      const sched: ManagedTaskSchedule = {
+        id: `sched_${randomBytes(8).toString('hex')}`,
+        sessionId: input.sessionId?.trim() || null,
+        title: scrubInMemoryText(deriveInMemTitle(input.title, prompt)),
+        prompt,
+        priority: normPriority(input.priority),
+        scheduleType,
+        scheduledFor,
+        cronExpression,
+        timezone,
+        misfirePolicy: input.misfirePolicy === 'skip' ? 'skip' : 'coalesce',
+        status,
+        nextRunAt,
+        lastRunAt: null,
+        lastQueuedTaskId: null,
+        lastSessionId: null,
+        runCount: 0,
+        createdAt: now,
+        updatedAt: now,
+      };
+      taskSchedules.set(sched.id, sched);
+      emitEvent({
+        sessionId: sched.sessionId ?? '__schedule__',
+        type: 'schedule.updated',
+        schedule: { ...sched },
+      });
+      return { ...sched };
+    },
+    updateSchedule(scheduleId, patch) {
+      const existing = taskSchedules.get(scheduleId);
+      if (!existing) return null;
+      const now = Date.now();
+      const nextPrompt =
+        patch.prompt !== undefined ? scrubInMemoryText(patch.prompt).trim() : existing.prompt;
+      if (!nextPrompt) {
+        const err = new Error('Schedule prompt must not be empty.') as Error & {
+          statusCode?: number;
+        };
+        err.statusCode = 400;
+        throw err;
+      }
+      const nextType = patch.scheduleType ?? existing.scheduleType;
+      const nextTimezone =
+        patch.timezone !== undefined ? normalizeTimezone(patch.timezone) : existing.timezone;
+      const nextStatus = patch.status ?? existing.status;
+      let nextScheduledFor =
+        patch.scheduledFor !== undefined ? patch.scheduledFor : existing.scheduledFor;
+      let nextCron =
+        patch.cronExpression !== undefined
+          ? patch.cronExpression?.trim() || null
+          : existing.cronExpression;
+      let nextRunAt = patch.nextRunAt !== undefined ? patch.nextRunAt : existing.nextRunAt;
+
+      const timingChanged =
+        patch.scheduleType !== undefined ||
+        patch.scheduledFor !== undefined ||
+        patch.cronExpression !== undefined ||
+        patch.timezone !== undefined ||
+        (patch.status === 'active' && existing.status !== 'active');
+
+      if (nextStatus === 'cancelled' || nextStatus === 'completed') {
+        nextRunAt = null;
+      } else if (timingChanged && patch.nextRunAt === undefined) {
+        if (nextType === 'once') {
+          if (typeof nextScheduledFor !== 'number' || !Number.isFinite(nextScheduledFor)) {
+            const err = new Error('One-shot schedules require a valid scheduledFor timestamp.') as Error & {
+              statusCode?: number;
+            };
+            err.statusCode = 400;
+            throw err;
+          }
+          nextScheduledFor = Math.floor(nextScheduledFor);
+          nextCron = null;
+          nextRunAt = nextScheduledFor;
+        } else {
+          if (!nextCron) {
+            const err = new Error('Recurring schedules require a cronExpression.') as Error & {
+              statusCode?: number;
+            };
+            err.statusCode = 400;
+            throw err;
+          }
+          nextRunAt = computeNextCronRunAt(nextCron, nextTimezone, now);
+        }
+      }
+
+      const updated: ManagedTaskSchedule = {
+        ...existing,
+        title:
+          patch.title !== undefined
+            ? scrubInMemoryText(deriveInMemTitle(patch.title, nextPrompt))
+            : existing.title,
+        prompt: nextPrompt,
+        priority: patch.priority !== undefined ? normPriority(patch.priority) : existing.priority,
+        scheduleType: nextType,
+        scheduledFor: nextScheduledFor,
+        cronExpression: nextCron,
+        timezone: nextTimezone,
+        misfirePolicy: patch.misfirePolicy ?? existing.misfirePolicy,
+        status: nextStatus,
+        nextRunAt,
+        updatedAt: now,
+      };
+      taskSchedules.set(scheduleId, updated);
+      emitEvent({
+        sessionId: updated.sessionId ?? '__schedule__',
+        type: 'schedule.updated',
+        schedule: { ...updated },
+      });
+      return { ...updated };
+    },
+    markScheduleDispatched(scheduleId, info) {
+      const existing = taskSchedules.get(scheduleId);
+      if (!existing) return null;
+      const updated: ManagedTaskSchedule = {
+        ...existing,
+        status: info.status,
+        nextRunAt: info.nextRunAt,
+        lastRunAt: info.incrementRunCount === false ? existing.lastRunAt : info.dispatchedAt,
+        lastQueuedTaskId: info.queuedTaskId ?? existing.lastQueuedTaskId,
+        lastSessionId: info.sessionId ?? existing.lastSessionId,
+        runCount: info.incrementRunCount === false ? existing.runCount : existing.runCount + 1,
+        updatedAt: info.dispatchedAt,
+      };
+      taskSchedules.set(scheduleId, updated);
+      emitEvent({
+        sessionId: updated.sessionId ?? '__schedule__',
+        type: 'schedule.updated',
+        schedule: { ...updated },
+      });
+      return { ...updated };
+    },
+    deleteSchedule(scheduleId) {
+      const existing = taskSchedules.get(scheduleId);
+      if (!existing) return false;
+      taskSchedules.delete(scheduleId);
+      emitEvent({
+        sessionId: existing.sessionId ?? '__schedule__',
+        type: 'schedule.updated',
+        deletedScheduleId: scheduleId,
+      });
+      return true;
+    },
+    hasActiveTurn() {
+      return activeTurns.size > 0;
+    },
+    getRunningSessionId() {
+      for (const sid of activeTurns.keys()) {
+        return sid;
+      }
+      return null;
+    },
+    async startQueuedTaskTurn(sessionId, prompt) {
+      const rec = sessions.get(sessionId);
+      if (!rec) {
+        throw new Error(`Session not found: ${sessionId}`);
+      }
+      activeSessionId = sessionId;
+      const userMsg: ManagedMessage = {
+        id: `msg_${randomBytes(8).toString('hex')}`,
+        sessionId,
+        role: 'user',
+        text: prompt,
+        mode: 'prompt',
+        createdAt: Date.now(),
+      };
+      rec.messages.push(userMsg);
+      rec.lastMessagePreview = prompt.slice(0, 140);
+      rec.status = 'running';
+      rec.updatedAt = Date.now();
+      void runTurnLoop(rec, prompt, undefined);
     },
     async close() {
       for (const [, handle] of activeTurns.entries()) {
@@ -3108,12 +3653,15 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     );
   }
 
+  let schedulerRef: ManagedTaskScheduler | null = null;
+
   function onTurnFinished(info: { sessionId: string; hasRemainingActiveTurns: boolean }): void {
     const tracker = deps.getSessionTracker();
     tracker?.markTurnBoundary();
     if (!info.hasRemainingActiveTurns && deps.autoYieldOnAgentTask) {
       deps.settleExternalAgentIdle();
     }
+    schedulerRef?.onTurnFinished(info);
   }
 
   function collectRecentWorkspaceFiles(
@@ -3284,6 +3832,47 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
             });
   backendRef = backend;
 
+  const schedulerBackend: ManagedTaskSchedulerBackend | null =
+    backend.listQueuedTasks &&
+    backend.getQueuedTask &&
+    backend.enqueueTask &&
+    backend.updateQueuedTask &&
+    backend.deleteQueuedTask &&
+    backend.claimNextReadyTask &&
+    backend.hasPendingTaskForSchedule &&
+    backend.listSchedules &&
+    backend.getSchedule &&
+    backend.listDueSchedules &&
+    backend.createSchedule &&
+    backend.updateSchedule &&
+    backend.markScheduleDispatched &&
+    backend.deleteSchedule &&
+    backend.hasActiveTurn &&
+    backend.getRunningSessionId &&
+    backend.startQueuedTaskTurn
+      ? (backend as ManagedTaskSchedulerBackend)
+      : null;
+
+  if (schedulerBackend) {
+    schedulerRef = new ManagedTaskScheduler({
+      backend: schedulerBackend,
+      isHumanLocked: () => isExplicitPrivacyTakeoverActive(deps.arbiter),
+      acquireAgentControlIfUnlocked,
+      tickIntervalMs: deps.schedulerTickIntervalMs,
+    });
+  }
+
+  function requireSchedulerBackend(): ManagedTaskSchedulerBackend {
+    if (!schedulerBackend) {
+      const err = new Error('Task queue and scheduler are not supported by the active backend.') as Error & {
+        statusCode?: number;
+      };
+      err.statusCode = 501;
+      throw err;
+    }
+    return schedulerBackend;
+  }
+
   return {
     tools: hybridTools,
     getStatus(): ManagedAgentStatusResponse {
@@ -3310,6 +3899,9 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     },
     async updateProviderConfig(patch) {
       const config = await backend.updateProviderConfig(patch);
+      if (backend.isConfigured()) {
+        schedulerRef?.nudge();
+      }
       return {
         ok: true,
         configured: backend.isConfigured(),
@@ -3319,6 +3911,9 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     },
     async upsertCustomProfile(input) {
       const { profile, config } = await backend.upsertCustomProfile(input);
+      if (backend.isConfigured()) {
+        schedulerRef?.nudge();
+      }
       const customProfiles = config.customProfiles ?? [];
       return {
         ok: true,
@@ -3350,7 +3945,11 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       return await backend.startOAuth(providerId, mode);
     },
     async completeOAuth(input) {
-      return await backend.completeOAuth(input);
+      const completed = await backend.completeOAuth(input);
+      if (backend.isConfigured()) {
+        schedulerRef?.nudge();
+      }
+      return completed;
     },
     async logoutOAuth(providerId) {
       const config = await backend.logoutOAuth(providerId);
@@ -3391,7 +3990,11 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       return await backend.askSession(sessionId, question, options);
     },
     async submitInput(sessionId, text, options) {
-      return await backend.submitInput(sessionId, text, options);
+      const res = await backend.submitInput(sessionId, text, options);
+      if (res.mode === 'queued') {
+        schedulerRef?.nudge();
+      }
+      return res;
     },
     async steerSession(sessionId, text) {
       return await backend.steerSession(sessionId, text);
@@ -3485,7 +4088,84 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
         ? forgetUserProfileFact(privateDir, input.fact)
         : rememberUserProfileFact(privateDir, input.fact);
     },
+    getQueueSnapshot(): ManagedQueueSnapshot {
+      return {
+        ok: true,
+        tasks: schedulerBackend ? schedulerBackend.listQueuedTasks() : [],
+        schedules: schedulerBackend ? schedulerBackend.listSchedules() : [],
+        runningSessionId: schedulerBackend ? schedulerBackend.getRunningSessionId() : null,
+        blockedByHumanLock: isExplicitPrivacyTakeoverActive(deps.arbiter),
+      };
+    },
+    enqueueTask(input) {
+      const task = requireSchedulerBackend().enqueueTask(input);
+      schedulerRef?.nudge();
+      return task;
+    },
+    async updateQueuedTask(taskId, patch) {
+      const sb = requireSchedulerBackend();
+      const existing = sb.getQueuedTask(taskId);
+      if (!existing) return null;
+      if (
+        patch.status !== undefined &&
+        patch.status !== existing.status &&
+        (existing.status === 'completed' ||
+          existing.status === 'failed' ||
+          existing.status === 'cancelled')
+      ) {
+        const err = new Error(
+          `Cannot transition terminal task "${taskId}" (${existing.status}) to "${patch.status}".`,
+        ) as Error & { statusCode?: number; code?: string };
+        err.statusCode = 409;
+        err.code = 'INVALID_STATE_TRANSITION';
+        throw err;
+      }
+      const updated = sb.updateQueuedTask(taskId, patch);
+      if (patch.status === 'cancelled' && existing.status === 'running' && existing.sessionId) {
+        await backend.cancelSession(existing.sessionId);
+      }
+      if (
+        updated &&
+        (updated.status === 'queued' || patch.priority !== undefined || patch.scheduledFor !== undefined)
+      ) {
+        schedulerRef?.nudge();
+      }
+      return updated;
+    },
+    deleteQueuedTask(taskId) {
+      return requireSchedulerBackend().deleteQueuedTask(taskId);
+    },
+    listSchedules(limit) {
+      return {
+        ok: true,
+        schedules: schedulerBackend ? schedulerBackend.listSchedules({ limit }) : [],
+      };
+    },
+    createSchedule(input) {
+      const schedule = requireSchedulerBackend().createSchedule(input);
+      schedulerRef?.nudge();
+      return schedule;
+    },
+    updateSchedule(scheduleId, patch) {
+      const updated = requireSchedulerBackend().updateSchedule(scheduleId, patch);
+      if (updated && updated.status === 'active') {
+        schedulerRef?.nudge();
+      }
+      return updated;
+    },
+    deleteSchedule(scheduleId) {
+      return requireSchedulerBackend().deleteSchedule(scheduleId);
+    },
+    nudgeScheduler() {
+      schedulerRef?.nudge();
+    },
+    async runSchedulerTick(now) {
+      if (schedulerRef) {
+        await schedulerRef.tick(now);
+      }
+    },
     async close() {
+      schedulerRef?.close();
       await backend.close();
     },
   };

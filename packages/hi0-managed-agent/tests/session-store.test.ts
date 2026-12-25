@@ -1109,6 +1109,228 @@ test('ManagedSessionStore migrates legacy SQLite DBs without data loss and persi
   }
 });
 
+test('ManagedSessionStore persists priority queue (URGENT > HIGH > MEDIUM > LOW + FIFO) and schedules across restarts', () => {
+  const rootDir = mkdtempSync(join(tmpdir(), 'hi0-queue-store-'));
+  const dbPath = join(rootDir, 'managed-agent.sqlite');
+
+  try {
+    const store1 = new ManagedSessionStore({ dbPath });
+    try {
+      // Enqueue mixed priorities + same-priority FIFO tie-break + future scheduled task + paused task
+      const low = store1.enqueueTask({
+        title: 'Low task',
+        prompt: 'low prompt',
+        priority: 'LOW',
+        queuedAt: 1_000,
+      });
+      const med1 = store1.enqueueTask({
+        title: 'Medium 1',
+        prompt: 'med1 prompt',
+        priority: 'MEDIUM',
+        queuedAt: 1_010,
+      });
+      const med2 = store1.enqueueTask({
+        title: 'Medium 2',
+        prompt: 'med2 prompt',
+        priority: 'MEDIUM',
+        queuedAt: 1_020,
+      });
+      const high = store1.enqueueTask({
+        title: 'High task',
+        prompt: 'high prompt',
+        priority: 'HIGH',
+        queuedAt: 1_030,
+      });
+      const urgent = store1.enqueueTask({
+        title: 'Urgent task',
+        prompt: 'urgent prompt',
+        priority: 'URGENT',
+        queuedAt: 1_040,
+      });
+      const future = store1.enqueueTask({
+        title: 'Future urgent',
+        prompt: 'future prompt',
+        priority: 'URGENT',
+        queuedAt: 1_050,
+        scheduledFor: 50_000,
+      });
+      const paused = store1.enqueueTask({
+        title: 'Paused urgent',
+        prompt: 'paused prompt',
+        priority: 'URGENT',
+        queuedAt: 1_060,
+        status: 'paused',
+      });
+
+      // Verify claim order at t=2_000: URGENT -> HIGH -> MEDIUM(1) -> MEDIUM(2) -> LOW
+      // Future and paused must NOT be claimed at t=2_000.
+      const claim1 = store1.claimNextReadyTask(2_000);
+      assert.equal(claim1?.id, urgent.id);
+      assert.equal(claim1?.status, 'running');
+
+      const claim2 = store1.claimNextReadyTask(2_000);
+      assert.equal(claim2?.id, high.id);
+
+      const claim3 = store1.claimNextReadyTask(2_000);
+      assert.equal(claim3?.id, med1.id);
+
+      // Reprioritize LOW up to URGENT before claiming next
+      store1.updateQueuedTask(low.id, { priority: 'URGENT' });
+      const claim4 = store1.claimNextReadyTask(2_000);
+      assert.equal(claim4?.id, low.id);
+
+      const claim5 = store1.claimNextReadyTask(2_000);
+      assert.equal(claim5?.id, med2.id);
+
+      // Nothing else ready at t=2_000
+      assert.equal(store1.claimNextReadyTask(2_000), null);
+
+      // Future task becomes claimable at t=50_000
+      const peekFuture = store1.peekNextReadyTask(50_000);
+      assert.equal(peekFuture?.id, future.id);
+
+      // Create an active schedule & a paused schedule
+      const cronSched = store1.createSchedule({
+        title: 'Weekday standup',
+        prompt: 'Prepare standup summary',
+        priority: 'HIGH',
+        scheduleType: 'cron',
+        cronExpression: '0 8 * * 1-5',
+        timezone: 'UTC',
+        nextRunAt: 3_000,
+      });
+      const pausedSched = store1.createSchedule({
+        title: 'Paused one-shot',
+        prompt: 'Run later',
+        priority: 'LOW',
+        scheduleType: 'once',
+        scheduledFor: 4_000,
+        nextRunAt: 4_000,
+        status: 'paused',
+      });
+
+      assert.equal(store1.listDueSchedules(3_500).length, 1);
+      assert.equal(store1.listDueSchedules(3_500)[0]?.id, cronSched.id);
+
+      // Create a running session to verify recoverInterruptedSessions resets it while keeping queue/schedules
+      const runningSess = store1.createSession({ title: 'Interrupted run' });
+      store1.updateSession(runningSess.id, { status: 'running' });
+
+      // Leave `urgent` in `running` state, `future` in `queued`, `paused` in `paused`
+      assert.equal(paused.status, 'paused');
+      assert.equal(pausedSched.status, 'paused');
+    } finally {
+      store1.close();
+    }
+
+    // Reopen SQLite DB (simulating hub restart — constructor runs recoverInterruptedSessions automatically)
+    const store2 = new ManagedSessionStore({ dbPath });
+    try {
+      const sessions = store2.listSessions();
+      assert.equal(sessions[0]?.status, 'idle');
+
+      const tasks = store2.listQueuedTasks();
+      const byTitle = new Map(tasks.map((t) => [t.title, t]));
+      // Interrupted running tasks are marked failed, while queued and paused tasks survive intact
+      assert.equal(byTitle.get('Urgent task')?.status, 'failed');
+      assert.equal(byTitle.get('Future urgent')?.status, 'queued');
+      assert.equal(byTitle.get('Paused urgent')?.status, 'paused');
+
+      // Schedules survive restart intact
+      const schedules = store2.listSchedules();
+      assert.equal(schedules.length, 2);
+      assert.equal(schedules.find((s) => s.title === 'Weekday standup')?.status, 'active');
+      assert.equal(schedules.find((s) => s.title === 'Paused one-shot')?.status, 'paused');
+    } finally {
+      store2.close();
+    }
+  } finally {
+    rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
+test('ManagedSessionStore forward-migrates an older SQLite DB missing queue and schedule tables', () => {
+  const rootDir = mkdtempSync(join(tmpdir(), 'hi0-queue-migrate-'));
+  const dbPath = join(rootDir, 'legacy.sqlite');
+
+  try {
+    // Seed a legacy DB with only schema_meta and managed_sessions (no managed_task_queue / managed_task_schedules)
+    const rawDb = openManagedSqliteDb(dbPath);
+    try {
+      rawDb.exec(`
+        CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO schema_meta (key, value) VALUES ('version', '1');
+        CREATE TABLE managed_sessions (
+          id TEXT PRIMARY KEY,
+          agent_id TEXT NOT NULL,
+          title TEXT NOT NULL,
+          status TEXT NOT NULL,
+          provider TEXT NOT NULL DEFAULT 'anthropic',
+          model TEXT NOT NULL DEFAULT 'claude-sonnet-4-5',
+          last_message_preview TEXT,
+          pending_question_json TEXT,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        INSERT INTO managed_sessions (id, agent_id, title, status, provider, model, created_at, updated_at)
+        VALUES ('wrun_00000000000000000000000000000001', 'default-operator', 'Legacy Session', 'idle', 'anthropic', 'claude-sonnet-4-5', 1000, 1000);
+      `);
+    } finally {
+      rawDb.close();
+    }
+
+    const store = new ManagedSessionStore({ dbPath });
+    try {
+      const existing = store.listSessions();
+      assert.equal(existing.length, 1);
+      assert.equal(existing[0]?.title, 'Legacy Session');
+
+      const task = store.enqueueTask({
+        title: 'Post-migration task',
+        prompt: 'Verify migrated queue',
+        priority: 'HIGH',
+      });
+      assert.equal(task.priority, 'HIGH');
+      assert.equal(store.listQueuedTasks().length, 1);
+
+      const sched = store.createSchedule({
+        title: 'Post-migration schedule',
+        prompt: 'Verify migrated schedule',
+        scheduleType: 'cron',
+        cronExpression: '0 9 * * *',
+        timezone: 'UTC',
+        nextRunAt: Date.now() + 60_000,
+      });
+      assert.equal(sched.scheduleType, 'cron');
+      assert.equal(store.listSchedules().length, 1);
+
+      // Deleting a session with pending queued tasks and active schedules must cancel/remove them
+      // instead of leaving orphaned NULL-session tasks that resurrect into ghost sessions.
+      const doomed = store.createSession({ title: 'Doomed Session' });
+      const doomedTask = store.enqueueTask({
+        sessionId: doomed.id,
+        title: 'Doomed queued task',
+        prompt: 'Should be deleted with session',
+      });
+      const doomedSched = store.createSchedule({
+        sessionId: doomed.id,
+        title: 'Doomed schedule',
+        prompt: 'Should be cancelled with session',
+        scheduleType: 'cron',
+        cronExpression: '0 10 * * *',
+        timezone: 'UTC',
+      });
+      assert.equal(store.deleteSession(doomed.id), true);
+      assert.equal(store.getQueuedTask(doomedTask.id), null);
+      assert.equal(store.getSchedule(doomedSched.id)?.status, 'cancelled');
+    } finally {
+      store.close();
+    }
+  } finally {
+    rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
 test('ManagedSessionStore survives transient vault failure during startup legacy migration and completes scrub after recovery', () => {
   const dir = mkdtempSync(join(tmpdir(), 'hi0-session-store-locked-boot-'));
   const dbPath = join(dir, 'legacy-locked.sqlite');

@@ -28,7 +28,11 @@ import {
   type ManagedProviderModelsResponse,
   type ManagedProviderPreset,
   type ManagedProviderPublicConfig,
+  type ManagedQueuedTask,
+  type ManagedQueuedTaskStatus,
+  type ManagedQueueSnapshot,
   type ManagedRelayProtocol,
+  type ManagedScheduleMisfirePolicy,
   type ManagedSessionBudget,
   type ManagedSessionDetail,
   type ManagedSessionEvent,
@@ -36,6 +40,10 @@ import {
   type ManagedSessionSummary,
   type ManagedSidecarStreamEntry,
   type ManagedStreamingTurnState,
+  type ManagedTaskPriority,
+  type ManagedTaskSchedule,
+  type ManagedTaskScheduleStatus,
+  type ManagedTaskScheduleType,
   type ManagedToolTrace,
   type ManagedTurnHeartbeat,
   type ManagedTurnUsage,
@@ -78,6 +86,9 @@ export interface ManagedAgentSnapshot {
   streamingBySession: Readonly<Record<string, ManagedStreamingTurnState>>;
   heartbeatsBySession: Readonly<Record<string, ManagedTurnHeartbeat>>;
   sidecarBySession: Readonly<Record<string, readonly ManagedSidecarStreamEntry[]>>;
+  queuedTasks: readonly ManagedQueuedTask[];
+  schedules: readonly ManagedTaskSchedule[];
+  queueBlockedByHumanLock: boolean;
   sending: boolean;
   lastError: string | null;
   lastSeq: number;
@@ -125,10 +136,70 @@ const INITIAL_SNAPSHOT: ManagedAgentSnapshot = {
   streamingBySession: {},
   heartbeatsBySession: {},
   sidecarBySession: {},
+  queuedTasks: [],
+  schedules: [],
+  queueBlockedByHumanLock: false,
   sending: false,
   lastError: null,
   lastSeq: 0,
 };
+
+const QUEUE_PRIORITY_RANK: Readonly<Record<ManagedTaskPriority, number>> = {
+  URGENT: 0,
+  HIGH: 1,
+  MEDIUM: 2,
+  LOW: 3,
+};
+
+const QUEUE_STATUS_RANK: Readonly<Record<ManagedQueuedTaskStatus, number>> = {
+  running: 0,
+  queued: 1,
+  paused: 2,
+  completed: 3,
+  failed: 4,
+  cancelled: 5,
+};
+
+function sortQueuedTasks(list: readonly ManagedQueuedTask[]): ManagedQueuedTask[] {
+  return [...list].sort((a, b) => {
+    const sr = QUEUE_STATUS_RANK[a.status] - QUEUE_STATUS_RANK[b.status];
+    if (sr !== 0) return sr;
+    const pr = QUEUE_PRIORITY_RANK[a.priority] - QUEUE_PRIORITY_RANK[b.priority];
+    if (pr !== 0) return pr;
+    if (a.queuedAt !== b.queuedAt) return a.queuedAt - b.queuedAt;
+    return a.createdAt - b.createdAt;
+  });
+}
+
+function upsertQueuedTaskList(
+  list: readonly ManagedQueuedTask[],
+  task: ManagedQueuedTask,
+): ManagedQueuedTask[] {
+  const next = list.filter((item) => item.id !== task.id);
+  next.push(task);
+  return sortQueuedTasks(next);
+}
+
+function sortSchedules(list: readonly ManagedTaskSchedule[]): ManagedTaskSchedule[] {
+  const rank = (s: ManagedTaskScheduleStatus) => (s === 'active' ? 0 : s === 'paused' ? 1 : 2);
+  return [...list].sort((a, b) => {
+    const r = rank(a.status) - rank(b.status);
+    if (r !== 0) return r;
+    if (a.nextRunAt !== null && b.nextRunAt !== null && a.nextRunAt !== b.nextRunAt) {
+      return a.nextRunAt - b.nextRunAt;
+    }
+    return b.createdAt - a.createdAt;
+  });
+}
+
+function upsertScheduleList(
+  list: readonly ManagedTaskSchedule[],
+  schedule: ManagedTaskSchedule,
+): ManagedTaskSchedule[] {
+  const next = list.filter((item) => item.id !== schedule.id);
+  next.push(schedule);
+  return sortSchedules(next);
+}
 
 export function isManagedProviderConfigured(
   config: ManagedProviderPublicConfig,
@@ -443,6 +514,8 @@ export function applyManagedEventToSnapshot(
   let streamingBySession = snap.streamingBySession;
   let heartbeatsBySession = snap.heartbeatsBySession;
   let sidecarBySession = snap.sidecarBySession;
+  let queuedTasks = snap.queuedTasks;
+  let schedules = snap.schedules;
   let activeSession = snap.activeSession;
   let stageSessionId = snap.stageSessionId;
   let stageDismissedUpdatedAt = snap.stageDismissedUpdatedAt;
@@ -955,6 +1028,24 @@ export function applyManagedEventToSnapshot(
       };
       break;
     }
+
+    case 'queue.updated': {
+      if (ev.deletedTaskId) {
+        queuedTasks = queuedTasks.filter((t) => t.id !== ev.deletedTaskId);
+      } else if (ev.task) {
+        queuedTasks = upsertQueuedTaskList(queuedTasks, ev.task);
+      }
+      break;
+    }
+
+    case 'schedule.updated': {
+      if (ev.deletedScheduleId) {
+        schedules = schedules.filter((s) => s.id !== ev.deletedScheduleId);
+      } else if (ev.schedule) {
+        schedules = upsertScheduleList(schedules, ev.schedule);
+      }
+      break;
+    }
   }
 
   return {
@@ -964,6 +1055,8 @@ export function applyManagedEventToSnapshot(
     streamingBySession,
     heartbeatsBySession,
     sidecarBySession,
+    queuedTasks,
+    schedules,
     activeSession,
     stageSessionId,
     stageDismissedUpdatedAt,
@@ -2371,6 +2464,9 @@ export async function sendManagedPrompt(
       const createPayload = (await createRes.json().catch(() => ({}))) as {
         ok?: boolean;
         accepted?: boolean;
+        mode?: string;
+        queued?: boolean;
+        task?: ManagedQueuedTask;
         error?: string;
         session?: ManagedSessionDetail | ManagedSessionSummary;
       };
@@ -2384,6 +2480,7 @@ export async function sendManagedPrompt(
       const created = createPayload.session;
       const realId = created.id;
       targetId = realId;
+      const isCreateQueued = createPayload.mode === 'queued' || createPayload.queued === true;
       const hasInlineMessages = 'messages' in created && Array.isArray(created.messages);
 
       let resolvedDetail: ManagedSessionDetail | null = null;
@@ -2398,17 +2495,17 @@ export async function sendManagedPrompt(
 
         const existingRealDetail = nextDetails[realId];
         if (hasInlineMessages) {
-          resolvedDetail = mergeServerSessionDetail(
-            existingRealDetail,
-            created as ManagedSessionDetail,
-          );
+          resolvedDetail = isCreateQueued
+            ? (created as ManagedSessionDetail)
+            : mergeServerSessionDetail(existingRealDetail, created as ManagedSessionDetail);
         } else {
-          const carriedMessages =
-            existingRealDetail?.messages ??
-            (prevOptimisticDetail?.messages ?? [optimisticUserMsg]).map((m) => ({
-              ...m,
-              sessionId: realId,
-            }));
+          const carriedMessages = isCreateQueued
+            ? (existingRealDetail?.messages ?? [])
+            : existingRealDetail?.messages ??
+              (prevOptimisticDetail?.messages ?? [optimisticUserMsg]).map((m) => ({
+                ...m,
+                sessionId: realId,
+              }));
           resolvedDetail = {
             ...created,
             messages: carriedMessages,
@@ -2419,7 +2516,12 @@ export async function sendManagedPrompt(
         const nextStreaming = { ...prev.streamingBySession };
         const optimisticStream = nextStreaming[activeOptimisticId];
         delete nextStreaming[activeOptimisticId];
-        if (!nextStreaming[realId] && optimisticStream && resolvedDetail.status === 'running') {
+        if (
+          !isCreateQueued &&
+          !nextStreaming[realId] &&
+          optimisticStream &&
+          resolvedDetail.status === 'running'
+        ) {
           nextStreaming[realId] = { ...optimisticStream, sessionId: realId };
         }
 
@@ -2434,11 +2536,17 @@ export async function sendManagedPrompt(
           sessions: nextSessions,
           sessionDetails: nextDetails,
           streamingBySession: nextStreaming,
+          queuedTasks: createPayload.task
+            ? upsertQueuedTaskList(prev.queuedTasks, createPayload.task)
+            : prev.queuedTasks,
         };
       });
       optimisticSessionId = null;
 
       if (createPayload.accepted === true) {
+        if (isCreateQueued && !createPayload.task) {
+          void refreshManagedQueue(fetchImpl);
+        }
         if (hasInlineMessages && resolvedDetail) {
           if ((resolvedDetail as ManagedSessionDetail).status === 'running') {
             ensureRunningTurnPoll(realId, fetchImpl);
@@ -2446,7 +2554,7 @@ export async function sendManagedPrompt(
           return resolvedDetail;
         }
         const fetched = await fetchManagedSessionDetail(realId, fetchImpl);
-        if (!fetched || fetched.status === 'running') {
+        if (!isCreateQueued && (!fetched || fetched.status === 'running')) {
           ensureRunningTurnPoll(realId, fetchImpl);
         }
         return fetched;
@@ -2469,6 +2577,9 @@ export async function sendManagedPrompt(
 
     const payload = (await res.json().catch(() => ({}))) as {
       ok?: boolean;
+      mode?: string;
+      queued?: boolean;
+      task?: ManagedQueuedTask;
       error?: string;
       session?: ManagedSessionDetail;
     };
@@ -2479,10 +2590,33 @@ export async function sendManagedPrompt(
       return null;
     }
 
+    const isPromptQueued = payload.mode === 'queued' || payload.queued === true;
+    if (isPromptQueued && !payload.task) {
+      void refreshManagedQueue(fetchImpl);
+    }
+
     if (payload.session && Array.isArray(payload.session.messages)) {
       let mergedDetail: ManagedSessionDetail = payload.session;
       setSnapshot((prev) => {
-        mergedDetail = mergeServerSessionDetail(prev.sessionDetails[payload.session!.id], payload.session!);
+        if (isPromptQueued) {
+          const prevDetail = prev.sessionDetails[payload.session!.id];
+          const strippedPrev = prevDetail
+            ? {
+                ...prevDetail,
+                messages: prevDetail.messages.filter((m) => m.id !== optimisticUserMsg.id),
+              }
+            : undefined;
+          mergedDetail = mergeServerSessionDetail(strippedPrev, payload.session!);
+        } else {
+          mergedDetail = mergeServerSessionDetail(
+            prev.sessionDetails[payload.session!.id],
+            payload.session!,
+          );
+        }
+        const nextStreaming = { ...prev.streamingBySession };
+        if (isPromptQueued && mergedDetail.status !== 'running') {
+          delete nextStreaming[mergedDetail.id];
+        }
         return {
           ...prev,
           sending: false,
@@ -2492,17 +2626,46 @@ export async function sendManagedPrompt(
             ...prev.sessionDetails,
             [mergedDetail.id]: mergedDetail,
           },
+          streamingBySession: nextStreaming,
+          queuedTasks: payload.task
+            ? upsertQueuedTaskList(prev.queuedTasks, payload.task)
+            : prev.queuedTasks,
         };
       });
-      if (mergedDetail.status === 'running') {
+      if (!isPromptQueued && mergedDetail.status === 'running') {
         ensureRunningTurnPoll(mergedDetail.id, fetchImpl);
       }
       return mergedDetail;
     }
 
-    setSnapshot((prev) => ({ ...prev, sending: false }));
+    setSnapshot((prev) => {
+      const nextStreaming = { ...prev.streamingBySession };
+      if (isPromptQueued && targetId) {
+        delete nextStreaming[targetId];
+      }
+      const prevDetail = targetId ? prev.sessionDetails[targetId] : undefined;
+      const nextDetails =
+        isPromptQueued && targetId && prevDetail
+          ? {
+              ...prev.sessionDetails,
+              [targetId]: {
+                ...prevDetail,
+                messages: prevDetail.messages.filter((m) => m.id !== optimisticUserMsg.id),
+              },
+            }
+          : prev.sessionDetails;
+      return {
+        ...prev,
+        sending: false,
+        sessionDetails: nextDetails,
+        streamingBySession: nextStreaming,
+        queuedTasks: payload.task
+          ? upsertQueuedTaskList(prev.queuedTasks, payload.task)
+          : prev.queuedTasks,
+      };
+    });
     const fetched = await fetchManagedSessionDetail(targetId!, fetchImpl);
-    if (!fetched || fetched.status === 'running') {
+    if (!isPromptQueued && (!fetched || fetched.status === 'running')) {
       ensureRunningTurnPoll(targetId!, fetchImpl);
     }
     return fetched;
@@ -3057,10 +3220,257 @@ function stopManagedSseStream(): void {
   }
 }
 
+async function refreshManagedQueue(fetchImpl?: typeof fetch): Promise<void> {
+  try {
+    const res = await hubFetch('/api/managed/queue', { cache: 'no-store' }, fetchImpl);
+    if (!res.ok) return;
+    const data = (await res.json()) as Partial<ManagedQueueSnapshot>;
+    if (!data || typeof data !== 'object') return;
+    setSnapshot((prev) => ({
+      ...prev,
+      queuedTasks: Array.isArray(data.tasks) ? sortQueuedTasks(data.tasks) : prev.queuedTasks,
+      schedules: Array.isArray(data.schedules) ? sortSchedules(data.schedules) : prev.schedules,
+      queueBlockedByHumanLock: Boolean(data.blockedByHumanLock),
+    }));
+  } catch {
+    // Non-fatal: queue polling degrades silently if hub is restarting
+  }
+}
+
+async function enqueueManagedTask(
+  input: {
+    title?: string;
+    prompt: string;
+    priority?: ManagedTaskPriority;
+    sessionId?: string | null;
+    scheduledFor?: number | null;
+    status?: 'queued' | 'paused';
+  },
+  fetchImpl?: typeof fetch,
+): Promise<ManagedQueuedTask | null> {
+  try {
+    const res = await hubFetch(
+      '/api/managed/queue',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(input),
+      },
+      fetchImpl,
+    );
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      task?: ManagedQueuedTask;
+      error?: string;
+    };
+    if (!res.ok || data.ok === false || !data.task) {
+      setSnapshot((prev) => ({ ...prev, lastError: data.error || `HTTP ${res.status}` }));
+      return null;
+    }
+    setSnapshot((prev) => ({
+      ...prev,
+      lastError: null,
+      queuedTasks: upsertQueuedTaskList(prev.queuedTasks, data.task!),
+    }));
+    return data.task;
+  } catch (err) {
+    setSnapshot((prev) => ({
+      ...prev,
+      lastError: err instanceof Error ? err.message : String(err),
+    }));
+    return null;
+  }
+}
+
+async function updateManagedQueuedTask(
+  taskId: string,
+  patch: {
+    title?: string;
+    prompt?: string;
+    priority?: ManagedTaskPriority;
+    status?: 'queued' | 'paused' | 'cancelled';
+    scheduledFor?: number | null;
+  },
+  fetchImpl?: typeof fetch,
+): Promise<ManagedQueuedTask | null> {
+  try {
+    const res = await hubFetch(
+      `/api/managed/queue/${encodeURIComponent(taskId)}`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      },
+      fetchImpl,
+    );
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      task?: ManagedQueuedTask;
+      error?: string;
+    };
+    if (!res.ok || data.ok === false || !data.task) {
+      setSnapshot((prev) => ({ ...prev, lastError: data.error || `HTTP ${res.status}` }));
+      return null;
+    }
+    setSnapshot((prev) => ({
+      ...prev,
+      lastError: null,
+      queuedTasks: upsertQueuedTaskList(prev.queuedTasks, data.task!),
+    }));
+    return data.task;
+  } catch (err) {
+    setSnapshot((prev) => ({
+      ...prev,
+      lastError: err instanceof Error ? err.message : String(err),
+    }));
+    return null;
+  }
+}
+
+async function deleteManagedQueuedTask(
+  taskId: string,
+  fetchImpl?: typeof fetch,
+): Promise<boolean> {
+  try {
+    const res = await hubFetch(
+      `/api/managed/queue/${encodeURIComponent(taskId)}`,
+      { method: 'DELETE' },
+      fetchImpl,
+    );
+    if (!res.ok) return false;
+    setSnapshot((prev) => ({
+      ...prev,
+      queuedTasks: prev.queuedTasks.filter((t) => t.id !== taskId),
+    }));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function createManagedSchedule(
+  input: {
+    title?: string;
+    prompt: string;
+    priority?: ManagedTaskPriority;
+    scheduleType: ManagedTaskScheduleType;
+    scheduledFor?: number | null;
+    cronExpression?: string | null;
+    timezone?: string;
+    misfirePolicy?: ManagedScheduleMisfirePolicy;
+    status?: 'active' | 'paused';
+  },
+  fetchImpl?: typeof fetch,
+): Promise<ManagedTaskSchedule | null> {
+  try {
+    const res = await hubFetch(
+      '/api/managed/schedules',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(input),
+      },
+      fetchImpl,
+    );
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      schedule?: ManagedTaskSchedule;
+      error?: string;
+    };
+    if (!res.ok || data.ok === false || !data.schedule) {
+      setSnapshot((prev) => ({ ...prev, lastError: data.error || `HTTP ${res.status}` }));
+      return null;
+    }
+    setSnapshot((prev) => ({
+      ...prev,
+      lastError: null,
+      schedules: upsertScheduleList(prev.schedules, data.schedule!),
+    }));
+    return data.schedule;
+  } catch (err) {
+    setSnapshot((prev) => ({
+      ...prev,
+      lastError: err instanceof Error ? err.message : String(err),
+    }));
+    return null;
+  }
+}
+
+async function updateManagedSchedule(
+  scheduleId: string,
+  patch: {
+    title?: string;
+    prompt?: string;
+    priority?: ManagedTaskPriority;
+    scheduleType?: ManagedTaskScheduleType;
+    scheduledFor?: number | null;
+    cronExpression?: string | null;
+    timezone?: string;
+    misfirePolicy?: ManagedScheduleMisfirePolicy;
+    status?: 'active' | 'paused' | 'cancelled';
+  },
+  fetchImpl?: typeof fetch,
+): Promise<ManagedTaskSchedule | null> {
+  try {
+    const res = await hubFetch(
+      `/api/managed/schedules/${encodeURIComponent(scheduleId)}`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      },
+      fetchImpl,
+    );
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      schedule?: ManagedTaskSchedule;
+      error?: string;
+    };
+    if (!res.ok || data.ok === false || !data.schedule) {
+      setSnapshot((prev) => ({ ...prev, lastError: data.error || `HTTP ${res.status}` }));
+      return null;
+    }
+    setSnapshot((prev) => ({
+      ...prev,
+      lastError: null,
+      schedules: upsertScheduleList(prev.schedules, data.schedule!),
+    }));
+    return data.schedule;
+  } catch (err) {
+    setSnapshot((prev) => ({
+      ...prev,
+      lastError: err instanceof Error ? err.message : String(err),
+    }));
+    return null;
+  }
+}
+
+async function deleteManagedSchedule(
+  scheduleId: string,
+  fetchImpl?: typeof fetch,
+): Promise<boolean> {
+  try {
+    const res = await hubFetch(
+      `/api/managed/schedules/${encodeURIComponent(scheduleId)}`,
+      { method: 'DELETE' },
+      fetchImpl,
+    );
+    if (!res.ok) return false;
+    setSnapshot((prev) => ({
+      ...prev,
+      schedules: prev.schedules.filter((s) => s.id !== scheduleId),
+    }));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function handleClientWake(): void {
   if (activeLeases <= 0) return;
   if (typeof document !== 'undefined' && document.hidden) return;
   void refreshManagedStatus();
+  void refreshManagedQueue();
   if (!sseAbortController || (lastSseByteAt > 0 && Date.now() - lastSseByteAt > SSE_WAKE_STALE_MS)) {
     stopManagedSseStream();
     sseReconnectAttempt = 0;
@@ -3073,12 +3483,14 @@ function acquireLease(): () => void {
   if (activeLeases === 1 && typeof window !== 'undefined') {
     void refreshManagedProviders();
     void refreshManagedStatus();
+    void refreshManagedQueue();
     startManagedSseStream();
 
     viewerTokenUnsub = onMcpViewerTokenChange(() => {
       stopManagedSseStream();
       sseReconnectAttempt = 0;
       void refreshManagedStatus();
+      void refreshManagedQueue();
       startManagedSseStream();
     });
 
@@ -3173,6 +3585,71 @@ export function useManagedAgent(enabled = true) {
 
   const refreshStatus = useCallback(() => refreshManagedStatus(), []);
 
+  const refreshQueue = useCallback(() => refreshManagedQueue(), []);
+
+  const enqueueTask = useCallback(
+    (input: {
+      title?: string;
+      prompt: string;
+      priority?: ManagedTaskPriority;
+      sessionId?: string | null;
+      scheduledFor?: number | null;
+      status?: 'queued' | 'paused';
+    }) => enqueueManagedTask(input),
+    [],
+  );
+
+  const updateQueuedTask = useCallback(
+    (
+      taskId: string,
+      patch: {
+        title?: string;
+        prompt?: string;
+        priority?: ManagedTaskPriority;
+        status?: 'queued' | 'paused' | 'cancelled';
+        scheduledFor?: number | null;
+      },
+    ) => updateManagedQueuedTask(taskId, patch),
+    [],
+  );
+
+  const deleteQueuedTask = useCallback((taskId: string) => deleteManagedQueuedTask(taskId), []);
+
+  const createSchedule = useCallback(
+    (input: {
+      title?: string;
+      prompt: string;
+      priority?: ManagedTaskPriority;
+      scheduleType: ManagedTaskScheduleType;
+      scheduledFor?: number | null;
+      cronExpression?: string | null;
+      timezone?: string;
+      misfirePolicy?: ManagedScheduleMisfirePolicy;
+      status?: 'active' | 'paused';
+    }) => createManagedSchedule(input),
+    [],
+  );
+
+  const updateSchedule = useCallback(
+    (
+      scheduleId: string,
+      patch: {
+        title?: string;
+        prompt?: string;
+        priority?: ManagedTaskPriority;
+        scheduleType?: ManagedTaskScheduleType;
+        scheduledFor?: number | null;
+        cronExpression?: string | null;
+        timezone?: string;
+        misfirePolicy?: ManagedScheduleMisfirePolicy;
+        status?: 'active' | 'paused' | 'cancelled';
+      },
+    ) => updateManagedSchedule(scheduleId, patch),
+    [],
+  );
+
+  const deleteSchedule = useCallback((scheduleId: string) => deleteManagedSchedule(scheduleId), []);
+
   const dismissSidecar = useCallback(
     (queryId?: string, sessionId?: string | null) =>
       dismissManagedSidecar(queryId, sessionId),
@@ -3230,6 +3707,13 @@ export function useManagedAgent(enabled = true) {
     updateSessionBudget,
     deleteSession,
     refreshStatus,
+    refreshQueue,
+    enqueueTask,
+    updateQueuedTask,
+    deleteQueuedTask,
+    createSchedule,
+    updateSchedule,
+    deleteSchedule,
     dismissSidecar,
     dismissStageCapsule: dismissManagedStageCapsule,
     reopenStageSession: reopenManagedStageSession,
