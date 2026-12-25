@@ -2624,3 +2624,205 @@ test('WebRtcPreRollAudioBridge.commitToSender restores raw mic track via safety 
   await new Promise((r) => setTimeout(r, 100));
   assert.equal(disposedReplaced.length, 0, 'dispose() must clear replay safety timer');
 });
+
+test('WebRtcAudioPlaybackSink surfaces NotAllowedError playback blocks, recovers on resumePlayback, and clears on dispose', async () => {
+  const {
+    isAudioAutoplayBlockedError,
+    resumeBlockedVoicePlayback,
+    WebRtcAudioPlaybackSink,
+  } = await import('../src/managed-agent/live-audio-output');
+
+  const notAllowedErr = Object.assign(new Error('play() failed because the user did not interact'), {
+    name: 'NotAllowedError',
+  });
+  const abortErr = Object.assign(new Error('play() request was interrupted'), {
+    name: 'AbortError',
+  });
+  assert.equal(isAudioAutoplayBlockedError(notAllowedErr), true);
+  assert.equal(isAudioAutoplayBlockedError(abortErr), false);
+  assert.equal(isAudioAutoplayBlockedError(null), false);
+
+  const prevDocument = (globalThis as { document?: unknown }).document;
+  const prevWindow = (globalThis as { window?: unknown }).window;
+
+  let playOutcome: 'resolve' | 'not_allowed' | 'abort' = 'not_allowed';
+  let playCalls = 0;
+  let meterResumeCalls = 0;
+  let meterCtxState: AudioContextState = 'suspended';
+
+  const fakeAudioEl = {
+    autoplay: false,
+    playsInline: false,
+    muted: false,
+    volume: 1,
+    srcObject: null as unknown,
+    style: {} as Record<string, string>,
+    setAttribute: () => undefined,
+    play: () => {
+      playCalls += 1;
+      if (playOutcome === 'not_allowed') {
+        return Promise.reject(notAllowedErr);
+      }
+      if (playOutcome === 'abort') {
+        return Promise.reject(abortErr);
+      }
+      return Promise.resolve();
+    },
+    pause: () => undefined,
+    remove: () => undefined,
+  };
+
+  class FakeMeterAudioContext {
+    get state(): AudioContextState {
+      return meterCtxState;
+    }
+    resume() {
+      meterResumeCalls += 1;
+      meterCtxState = 'running';
+      return Promise.resolve();
+    }
+    createMediaStreamSource() {
+      return { connect: () => undefined, disconnect: () => undefined };
+    }
+    createAnalyser() {
+      return {
+        fftSize: 256,
+        smoothingTimeConstant: 0.5,
+        disconnect: () => undefined,
+        getFloatTimeDomainData: () => undefined,
+      };
+    }
+    close() {
+      meterCtxState = 'closed';
+      return Promise.resolve();
+    }
+  }
+
+  (globalThis as { document?: unknown }).document = {
+    body: { appendChild: () => undefined },
+    createElement: (tag: string) => {
+      assert.equal(tag, 'audio');
+      return fakeAudioEl;
+    },
+  };
+  (globalThis as { window?: unknown }).window = {
+    AudioContext: FakeMeterAudioContext,
+  };
+
+  try {
+    const blockedEvents: Array<{ blocked: boolean; errName?: string }> = [];
+    const sink = new WebRtcAudioPlaybackSink(0.85, {
+      onPlaybackBlockedChange: (blocked, err) => {
+        blockedEvents.push({
+          blocked,
+          errName: err && typeof err === 'object' ? String((err as { name?: unknown }).name) : undefined,
+        });
+      },
+    });
+    assert.equal(sink.isPlaybackBlocked, false);
+    assert.equal(sink.audioElement, fakeAudioEl as unknown as HTMLAudioElement);
+
+    // 1. NotAllowedError on attachRemoteStream marks playback blocked and notifies callback
+    playOutcome = 'not_allowed';
+    sink.attachRemoteStream({} as MediaStream);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(playCalls, 1);
+    assert.equal(sink.isPlaybackBlocked, true);
+    assert.deepEqual(blockedEvents, [{ blocked: true, errName: 'NotAllowedError' }]);
+
+    // 2. resumeBlockedVoicePlayback retries audioEl.play() + resumes suspended AudioContexts
+    playOutcome = 'resolve';
+    meterCtxState = 'suspended';
+    let fallbackResumeCalls = 0;
+    const fakeFallbackCtx = {
+      state: 'suspended' as AudioContextState,
+      resume: () => {
+        fallbackResumeCalls += 1;
+        fakeFallbackCtx.state = 'running';
+        return Promise.resolve();
+      },
+    };
+    const recovered = await resumeBlockedVoicePlayback({
+      webrtcSink: sink,
+      audioContexts: [fakeFallbackCtx],
+    });
+    assert.equal(recovered, true);
+    assert.equal(playCalls, 2);
+    assert.equal(fallbackResumeCalls, 1);
+    assert.ok(meterResumeCalls >= 1);
+    assert.equal(sink.isPlaybackBlocked, false);
+    assert.deepEqual(blockedEvents, [
+      { blocked: true, errName: 'NotAllowedError' },
+      { blocked: false, errName: undefined },
+    ]);
+
+    // 3. Non-NotAllowedError rejections (e.g. AbortError) do not trigger blocked CTA
+    playOutcome = 'abort';
+    sink.attachRemoteStream({} as MediaStream);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(sink.isPlaybackBlocked, false);
+
+    // 4. dispose() clears blocked state automatically when voice session stops
+    playOutcome = 'not_allowed';
+    sink.attachRemoteStream({} as MediaStream);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(sink.isPlaybackBlocked, true);
+    sink.dispose();
+    assert.equal(sink.isPlaybackBlocked, false);
+    assert.equal(blockedEvents.at(-1)?.blocked, false);
+  } finally {
+    (globalThis as { document?: unknown }).document = prevDocument;
+    (globalThis as { window?: unknown }).window = prevWindow;
+  }
+});
+
+test('SpiritOrbDock renders one-click audio unlock CTA when live playback is blocked and hides it once cleared', async () => {
+  const { I18nProvider } = await import('../src/i18n');
+  const { SpiritOrbDock } = await import('../src/managed-agent/SpiritOrbDock');
+
+  const noop = () => {};
+  const baseProps = {
+    visible: true,
+    configured: true,
+    session: null,
+    streaming: null,
+    lastError: null,
+    liveVoiceActive: true,
+    voiceLevel: 0.4,
+    liveVoiceStatus: 'speaking' as const,
+    useSubtitlePortal: false,
+    initialStage: 'orb' as const,
+    onSendPrompt: noop,
+    onCancel: noop,
+    onAnswerQuestion: noop,
+    onCreateNewSession: noop,
+    onOpenFullActivitySession: noop,
+    onOpenAgentSettings: noop,
+  };
+
+  const blockedHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(SpiritOrbDock, {
+        ...baseProps,
+        liveAudioPlaybackBlocked: true,
+      }),
+    ),
+  );
+  assert.match(blockedHtml, /hi0-spirit-dock__voice-alert--audio-unlock/);
+  assert.match(blockedHtml, /Enable Audio/);
+
+  const unblockedHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(SpiritOrbDock, {
+        ...baseProps,
+        liveAudioPlaybackBlocked: false,
+      }),
+    ),
+  );
+  assert.doesNotMatch(unblockedHtml, /hi0-spirit-dock__voice-alert--audio-unlock/);
+  assert.doesNotMatch(unblockedHtml, /Enable Audio/);
+});

@@ -105,6 +105,41 @@ export function disposeLiveAudioElement(el: HTMLAudioElement | null): void {
   }
 }
 
+export interface WebRtcAudioPlaybackSinkOptions {
+  onPlaybackBlockedChange?: (blocked: boolean, error?: unknown) => void;
+}
+
+/** True when a browser rejects `HTMLAudioElement.play()` due to autoplay policy gating. */
+export function isAudioAutoplayBlockedError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  return (err as { name?: unknown }).name === 'NotAllowedError';
+}
+
+/**
+ * Retries blocked WebRTC `<audio>` playback and resumes any suspended `AudioContext`s
+ * synchronously within a user-gesture click handler before awaiting completion.
+ */
+export async function resumeBlockedVoicePlayback(opts: {
+  webrtcSink: Pick<WebRtcAudioPlaybackSink, 'resumePlayback'> | null;
+  audioContexts?: ReadonlyArray<Pick<AudioContext, 'state' | 'resume'> | null | undefined>;
+}): Promise<boolean> {
+  const resumePromises: Promise<unknown>[] = [];
+  if (opts.audioContexts) {
+    for (const ctx of opts.audioContexts) {
+      if (ctx && ctx.state === 'suspended') {
+        try {
+          resumePromises.push(Promise.resolve(ctx.resume()).catch(() => undefined));
+        } catch {
+          // Ignore synchronous AudioContext resume race
+        }
+      }
+    }
+  }
+  const sinkPromise = opts.webrtcSink ? opts.webrtcSink.resumePlayback() : Promise.resolve(true);
+  const [played] = await Promise.all([sinkPromise, Promise.all(resumePromises)]);
+  return played;
+}
+
 /**
  * Primary native WebRTC playback sink:
  * Plays Google Gemini Live's remote Opus track directly through `<audio>` (full browser C++ AEC3)
@@ -120,12 +155,15 @@ export class WebRtcAudioPlaybackSink {
   private analyserBuf: Float32Array | null = null;
   private volume: number;
   private suppressedForBargeIn = false;
+  private playbackBlocked = false;
+  private readonly onPlaybackBlockedChange?: (blocked: boolean, error?: unknown) => void;
   private bargeInDrainTimer: ReturnType<typeof setInterval> | null = null;
   private bargeInSafetyTimer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
 
-  constructor(initialVolume: number) {
+  constructor(initialVolume: number, options?: WebRtcAudioPlaybackSinkOptions) {
     this.volume = clampVolume(initialVolume);
+    this.onPlaybackBlockedChange = options?.onPlaybackBlockedChange;
     this.audioEl = createAttachedLiveAudioElement(this.volume);
   }
 
@@ -137,8 +175,18 @@ export class WebRtcAudioPlaybackSink {
     return this.suppressedForBargeIn;
   }
 
+  get isPlaybackBlocked(): boolean {
+    return this.playbackBlocked;
+  }
+
   get audioElement(): HTMLAudioElement | null {
     return this.audioEl;
+  }
+
+  private setPlaybackBlocked(blocked: boolean, error?: unknown): void {
+    if (this.playbackBlocked === blocked) return;
+    this.playbackBlocked = blocked;
+    this.onPlaybackBlockedChange?.(blocked, error);
   }
 
   attachRemoteStream(stream: MediaStream): void {
@@ -154,16 +202,69 @@ export class WebRtcAudioPlaybackSink {
       }
       try {
         const playRes = this.audioEl.play();
-        if (playRes && typeof playRes.catch === 'function') {
-          void playRes.catch(() => undefined);
+        if (playRes && typeof playRes.then === 'function') {
+          void playRes.then(
+            () => {
+              if (!this.disposed) {
+                this.setPlaybackBlocked(false);
+              }
+            },
+            (err: unknown) => {
+              if (!this.disposed && isAudioAutoplayBlockedError(err)) {
+                this.setPlaybackBlocked(true, err);
+              }
+            },
+          );
+        } else {
+          this.setPlaybackBlocked(false);
         }
-      } catch {
-        // Ignore autoplay race
+      } catch (err: unknown) {
+        if (isAudioAutoplayBlockedError(err)) {
+          this.setPlaybackBlocked(true, err);
+        }
       }
     }
 
     // Attach a strictly passive AnalyserNode (NOT connected to ctx.destination) for Orb vocal level
     this.attachPassiveMeter(stream);
+  }
+
+  /**
+   * Retries `audioEl.play()` and resumes any suspended passive meter `AudioContext`
+   * within a user click gesture. Clears blocked state once playback succeeds.
+   */
+  async resumePlayback(): Promise<boolean> {
+    if (this.disposed) return false;
+    const meterResume =
+      this.meterCtx && this.meterCtx.state === 'suspended'
+        ? Promise.resolve(this.meterCtx.resume()).catch(() => undefined)
+        : null;
+
+    if (!this.audioEl) {
+      if (meterResume) await meterResume;
+      if (!this.disposed) {
+        this.setPlaybackBlocked(false);
+      }
+      return !this.disposed;
+    }
+
+    try {
+      const playRes = this.audioEl.play();
+      if (playRes && typeof playRes.then === 'function') {
+        await playRes;
+      }
+      if (meterResume) await meterResume;
+      if (!this.disposed) {
+        this.setPlaybackBlocked(false);
+      }
+      return !this.disposed;
+    } catch (err: unknown) {
+      if (meterResume) await meterResume;
+      if (!this.disposed && isAudioAutoplayBlockedError(err)) {
+        this.setPlaybackBlocked(true, err);
+      }
+      return false;
+    }
   }
 
   private attachPassiveMeter(stream: MediaStream): void {
@@ -310,6 +411,7 @@ export class WebRtcAudioPlaybackSink {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.setPlaybackBlocked(false);
     this.clearBargeInReleaseTimers();
     this.remoteStream = null;
     this.teardownPassiveMeter();

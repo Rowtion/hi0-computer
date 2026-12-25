@@ -617,6 +617,8 @@ export interface SpiritOrbDockProps {
   liveUserCaption?: LiveVoiceCaption | null;
   liveAssistantCaption?: LiveVoiceCaption | null;
   liveVoiceError?: string | null;
+  liveAudioPlaybackBlocked?: boolean;
+  onResumeBlockedAudio?: () => Promise<boolean> | void;
   liveVoiceModel?: PreferredLiveVoiceModel;
   liveTurnTranscript?: LiveVoiceTurnTranscript | null;
   liveVisualOutput?: LiveVoiceVisualOutput | null;
@@ -684,6 +686,8 @@ export function SpiritOrbDock({
   liveUserCaption: controlledLiveUserCaption,
   liveAssistantCaption: controlledLiveAssistantCaption,
   liveVoiceError: controlledLiveVoiceError,
+  liveAudioPlaybackBlocked: controlledLiveAudioPlaybackBlocked,
+  onResumeBlockedAudio,
   subtitleStyle: controlledSubtitleStyle,
   useSubtitlePortal = true,
   onToggleLiveVoice,
@@ -1097,6 +1101,15 @@ export function SpiritOrbDock({
       : liveVoice.assistantCaption;
   const effectiveLiveVoiceError =
     controlledLiveVoiceError !== undefined ? controlledLiveVoiceError : liveVoice.error;
+  const effectivePlaybackBlocked =
+    controlledLiveAudioPlaybackBlocked ?? liveVoice.playbackBlocked;
+  const handleResumeBlockedAudio = useCallback(() => {
+    if (onResumeBlockedAudio) {
+      void onResumeBlockedAudio();
+      return;
+    }
+    void liveVoice.resumeBlockedAudio();
+  }, [liveVoice, onResumeBlockedAudio]);
   const [dismissedVoiceError, setDismissedVoiceError] = useState<string | null>(null);
   const [voiceWakePulseSeq, setVoiceWakePulseSeq] = useState<number>(() =>
     effectiveLiveVoiceActive ? 1 : 0,
@@ -2593,6 +2606,27 @@ export function SpiritOrbDock({
               onAnswer={(reqId, answers) => onAnswerQuestion(reqId, answers, 'answered')}
               onDecline={(reqId) => onAnswerQuestion(reqId, {}, 'declined')}
             />
+          </div>
+        ) : null}
+
+        {/* One-click audio unlock CTA when browser autoplay policy blocks remote WebRTC playback */}
+        {stage === 'orb' && effectiveLiveVoiceActive && effectivePlaybackBlocked && !dragOffset ? (
+          <div
+            className="hi0-spirit-dock__voice-alert hi0-spirit-dock__voice-alert--audio-unlock"
+            data-placement={safePoint.verticalZone === 'top' ? 'bottom' : 'top'}
+            data-halign={safePoint.horizontalAlign}
+            role="alert"
+          >
+            <span className="hi0-spirit-dock__voice-alert-text">
+              {t('managed.voice.audioBlockedHint')}
+            </span>
+            <ChromeButton
+              type="button"
+              className="hi0-spirit-live-caption__cta"
+              onClick={handleResumeBlockedAudio}
+            >
+              {t('managed.voice.enableAudio')}
+            </ChromeButton>
           </div>
         ) : null}
 

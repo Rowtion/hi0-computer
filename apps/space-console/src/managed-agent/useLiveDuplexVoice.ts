@@ -3,6 +3,7 @@ import { appendViewerTokenToUrl } from '../lib/hub-auth';
 import { GeminiLiveWebRtcClient } from './gemini-live-webrtc-client';
 import {
   LoopbackWebRtcPcmSink,
+  resumeBlockedVoicePlayback,
   WebRtcAudioPlaybackSink,
   WebRtcPreRollAudioBridge,
 } from './live-audio-output';
@@ -245,6 +246,8 @@ export interface UseLiveDuplexVoiceResult {
   liveActivityPhase?: 'idle' | 'browsing' | 'synthesizing';
   error: string | null;
   errorCode: string | null;
+  playbackBlocked: boolean;
+  resumeBlockedAudio: () => Promise<boolean>;
   activeModel: string | null;
   activeTransport: LiveVoiceTransportMode | null;
   preferredVoice: Hi0ClientVoiceId;
@@ -817,6 +820,7 @@ export function useLiveDuplexVoice(
   const [liveActivityPhase, setLiveActivityPhase] = useState<'idle' | 'browsing' | 'synthesizing'>('idle');
   const [error, setError] = useState<string | null>(null);
   const [errorCode, setErrorCode] = useState<string | null>(null);
+  const [playbackBlocked, setPlaybackBlocked] = useState(false);
   const [activeModel, setActiveModel] = useState<string | null>(null);
   const [activeTransport, setActiveTransport] = useState<LiveVoiceTransportMode | null>(null);
   const [preferredModel, setPreferredModelState] = useState<PreferredLiveVoiceModel>(() =>
@@ -1272,6 +1276,7 @@ export function useLiveDuplexVoice(
       if (mountedRef.current) {
         setRecentToolCall(null);
         setLiveActivityPhase('idle');
+        setPlaybackBlocked(false);
       }
       preOpenMicBufferRef.current.clear();
       preSinkOutputQueueRef.current.length = 0;
@@ -1418,7 +1423,19 @@ export function useLiveDuplexVoice(
     setRecentToolCall(null);
     setActiveModel(null);
     setActiveTransport(null);
+    setPlaybackBlocked(false);
   }, [releaseAllResources]);
+
+  const resumeBlockedAudio = useCallback(async (): Promise<boolean> => {
+    const played = await resumeBlockedVoicePlayback({
+      webrtcSink: webrtcSinkRef.current,
+      audioContexts: [fallbackCtxRef.current, passiveMicCtxRef.current],
+    });
+    if (played && mountedRef.current) {
+      setPlaybackBlocked(false);
+    }
+    return played;
+  }, []);
 
   stopVoiceRef.current = stop;
 
@@ -2736,7 +2753,22 @@ export function useLiveDuplexVoice(
           ws.readyState === WebSocket.OPEN ? true : await wsOpenPromise;
         if (!wsReady || startEpochRef.current !== myEpoch || !mountedRef.current) return;
 
-        const webrtcSink = new WebRtcAudioPlaybackSink(readPersistedLiveVoiceVolume());
+        const webrtcSink = new WebRtcAudioPlaybackSink(readPersistedLiveVoiceVolume(), {
+          onPlaybackBlockedChange: (blocked, err) => {
+            if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
+            setPlaybackBlocked(blocked);
+            if (blocked) {
+              const detail = err instanceof Error ? err.message : 'NotAllowedError';
+              console.warn(
+                '[hi0:live-voice] Remote audio playback blocked by browser autoplay policy; waiting for user gesture unlock.',
+                err,
+              );
+              sendClientAudioDiag('audio_playback_blocked', detail);
+            } else {
+              sendClientAudioDiag('audio_playback_resumed');
+            }
+          },
+        });
         webrtcSinkRef.current = webrtcSink;
 
         const webrtcClient = new GeminiLiveWebRtcClient({
@@ -3155,6 +3187,8 @@ export function useLiveDuplexVoice(
     liveActivityPhase,
     error,
     errorCode,
+    playbackBlocked,
+    resumeBlockedAudio,
     activeModel,
     activeTransport,
     preferredVoice,

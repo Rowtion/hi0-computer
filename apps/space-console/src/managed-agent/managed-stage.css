@@ -1026,6 +1026,11 @@
   white-space: nowrap;
 }
 
+.hi0-spirit-dock__voice-alert--audio-unlock {
+  border-color: var(--hi0-border-strong);
+  color: var(--hi0-ink-strong);
+}
+
 .hi0-spirit-dock__orb-question[data-placement='top'],
 .hi0-spirit-dock__voice-alert[data-placement='top'] {
   left: 50%;
