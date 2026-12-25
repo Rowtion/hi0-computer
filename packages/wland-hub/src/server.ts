@@ -389,8 +389,8 @@ export type VmController = McpVmController & {
   runtime?: VmRuntimeKind;
   guestArch?: GuestArch;
   isVmRunning?: () => Promise<boolean>;
-  isPaused?: () => boolean;
   getCachedVmRunning?: () => boolean | undefined;
+  getCachedStatus?: (maxAgeMs?: number) => VmStatus | null;
   buildGuestPythonSpawnSpec?: (
     pythonArgs: readonly string[],
     options?: GuestPythonSpawnOptions,
@@ -400,7 +400,9 @@ export type VmController = McpVmController & {
   onStatusChange?: (listener: (status: VmStatus) => void) => () => void;
   peekCachedStatus?: () => VmStatus | null;
   resetShellDispatcher?: () => void;
+  warmupShellDispatcher?: () => Promise<void>;
   closeShellDispatcher?: () => void;
+  isPaused?: () => boolean;
   pause?: () => Promise<VmStatus>;
   resume?: () => Promise<VmStatus>;
   createSnapshot?: (options: CreateVmSnapshotOptions) => Promise<VmSnapshotInfo>;
@@ -2298,7 +2300,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     codeModeDispatcher?.reset();
     void getOrCreateCodeModeDispatcher()?.warmup();
     options.vm?.invalidateStatusCache?.();
-    options.vm?.resetShellDispatcher?.();
+    void options.vm?.warmupShellDispatcher?.();
     void applyAndRecordEgressPolicy({
       mode: systemPreferences.network.mode,
       allowedDomains: systemPreferences.network.allowedDomains,
@@ -3032,7 +3034,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       return;
     }
 
-    // Public unauthenticated readiness/health probes (zero secrets)
+    // Public unauthenticated readiness/health probes (zero secrets, zero subprocess/network I/O)
     if (req.method === 'GET' && url.pathname === '/api/health') {
       const degradedSubsystems = getDegradedSubsystems();
       sendJson(res, 200, {
@@ -3041,6 +3043,13 @@ export async function createHubServer(options: HubServerOptions = {}) {
         degradedSubsystems,
         authRequired: true,
         appVersion: process.env.HI0_APP_VERSION || '0.4.0',
+        spaceInitialized: Boolean(currentSpaceState.initialized),
+        control: arbiter.getSnapshot(),
+        vmWaylandReady:
+          (options.vm?.peekCachedStatus
+            ? options.vm.peekCachedStatus()
+            : options.vm?.getCachedStatus?.())?.waylandReady ?? false,
+        ...(options.bootstrap ? { bootstrap: options.bootstrap.getSnapshot() } : {}),
       });
       return;
     }
@@ -5284,6 +5293,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     };
   }
 
+  let startupVmKnownRunning = false;
   if (options.vm) {
     let gwEndpoint: ContainerEgressProxyEndpoint | null = null;
     try {
@@ -5299,53 +5309,54 @@ export async function createHubServer(options: HubServerOptions = {}) {
     if (gwEndpoint) {
       options.vm.setEgressProxyEndpoint?.(gwEndpoint);
     }
-    if (options.vm.applyNetworkEgressPolicy) {
-      const knownRunning =
-        options.initialVmRunning !== undefined
-          ? options.initialVmRunning
-          : options.vm.getCachedVmRunning?.();
-      let st: Awaited<ReturnType<VmController['status']>> | null = null;
-      if (knownRunning === undefined) {
-        try {
-          st = await options.vm.status();
-        } catch (err) {
-          recordDegradedStartup('options.vm.status', err);
-        }
+    const knownRunning =
+      options.initialVmRunning !== undefined
+        ? options.initialVmRunning
+        : options.vm.getCachedVmRunning?.();
+    let st: Awaited<ReturnType<VmController['status']>> | null = null;
+    if (options.vm.applyNetworkEgressPolicy && knownRunning === undefined) {
+      try {
+        st = await options.vm.status();
+      } catch (err) {
+        recordDegradedStartup('options.vm.status', err);
       }
-      if (knownRunning === true || st?.vmRunning === true) {
-        try {
-          const applyStatus = await applyAndRecordEgressPolicy({
-            mode: systemPreferences.network.mode,
-            allowedDomains: systemPreferences.network.allowedDomains,
-          });
-          if (!applyStatus.ok) {
-            const msg = recordDegradedStartup(
-              'applyAndRecordEgressPolicy',
-              applyStatus.error ?? 'Failed to apply network egress policy',
-            );
-            lastEgressStatus = {
-              ...applyStatus,
-              ok: false,
-              error: msg,
-            };
-          } else if (egressProxyStartupErrors.length > 0) {
-            lastEgressStatus = {
-              ...applyStatus,
-              ok: false,
-              error: egressProxyStartupErrors.join('; '),
-            };
-          }
-        } catch (err) {
-          const msg = recordDegradedStartup('applyAndRecordEgressPolicy', err);
+    }
+    startupVmKnownRunning =
+      options.vm.localMode === true ||
+      (!options.vm.isPaused?.() && (knownRunning === true || st?.vmRunning === true));
+    if (options.vm.applyNetworkEgressPolicy && (knownRunning === true || st?.vmRunning === true)) {
+      try {
+        const applyStatus = await applyAndRecordEgressPolicy({
+          mode: systemPreferences.network.mode,
+          allowedDomains: systemPreferences.network.allowedDomains,
+        });
+        if (!applyStatus.ok) {
+          const msg = recordDegradedStartup(
+            'applyAndRecordEgressPolicy',
+            applyStatus.error ?? 'Failed to apply network egress policy',
+          );
           lastEgressStatus = {
+            ...applyStatus,
             ok: false,
-            firewallActive: false,
-            mode: systemPreferences.network.mode,
-            allowedDomains: [...systemPreferences.network.allowedDomains],
             error: msg,
-            appliedAt: Date.now(),
+          };
+        } else if (egressProxyStartupErrors.length > 0) {
+          lastEgressStatus = {
+            ...applyStatus,
+            ok: false,
+            error: egressProxyStartupErrors.join('; '),
           };
         }
+      } catch (err) {
+        const msg = recordDegradedStartup('applyAndRecordEgressPolicy', err);
+        lastEgressStatus = {
+          ok: false,
+          firewallActive: false,
+          mode: systemPreferences.network.mode,
+          allowedDomains: [...systemPreferences.network.allowedDomains],
+          error: msg,
+          appliedAt: Date.now(),
+        };
       }
     }
   }
@@ -5380,6 +5391,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
         void getOrCreateCodeModeDispatcher()?.warmup();
       }
     });
+  }
+
+  if (startupVmKnownRunning) {
+    void options.vm?.warmupShellDispatcher?.();
   }
 
   let closePromise: Promise<void> | null = null;

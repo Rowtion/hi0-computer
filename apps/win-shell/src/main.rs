@@ -173,7 +173,7 @@ enum HubLivenessDecision {
     Hung,
 }
 
-/// Tracks post-startup `/api/status` liveness probes for a single Hub generation.
+/// Tracks post-startup `/api/health` liveness probes for a single Hub generation.
 /// Resets the restart counter only after 60 seconds of sustained healthy probes, and marks the
 /// Hub as hung after 3 consecutive probe failures.
 #[derive(Debug)]
@@ -3668,6 +3668,14 @@ mod tests {
                 found_version: Some("0.3.0".to_string())
             }
         );
+        // Legacy pre-control /api/health payload (with degradedSubsystems) -> StaleVersion so upgrade reclaims it
+        let legacy_health = r#"{"ok":true,"degraded":false,"degradedSubsystems":[],"authRequired":true,"appVersion":"0.4.0"}"#;
+        assert_eq!(
+            classify_hub_status_probe(legacy_health, "0.4.0", false),
+            HubProbeResult::StaleVersion {
+                found_version: Some("0.4.0".to_string())
+            }
+        );
         // Non-Hi0 JSON/HTML on port -> NotHi0 (distinct from StaleVersion)
         assert_eq!(
             classify_hub_status_probe(r#"{"status":"ok"}"#, "0.3.0", false),
@@ -5340,6 +5348,47 @@ mod tests {
             "probe should time out promptly, took {elapsed:?}"
         );
         let _ = accept_thread.join();
+    }
+
+    #[test]
+    fn probe_hub_status_requests_api_health_and_parses_readiness_metadata() {
+        use crate::runtime::probe_hub_status_detailed_with_timeout;
+        use std::io::{Read, Write};
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let version = env!("CARGO_PKG_VERSION").to_string();
+
+        let server_thread = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 1024];
+            let n = stream.read(&mut req_buf).unwrap_or(0);
+            let req_text = String::from_utf8_lossy(&req_buf[..n]).to_string();
+            let body = format!(
+                r#"{{"ok":true,"appVersion":"{version}","authRequired":true,"spaceInitialized":true,"vmWaylandReady":false,"control":{{"state":"AGENT_CONTROL"}},"bootstrap":{{"ready":false,"phase":"starting_vm"}}}}"#
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            req_text
+        });
+
+        let result = probe_hub_status_detailed_with_timeout(port, Duration::from_millis(900));
+        let req_text = server_thread.join().unwrap();
+
+        assert!(
+            req_text.starts_with("GET /api/health HTTP/1.1\r\n"),
+            "expected GET /api/health request, got: {req_text:?}"
+        );
+        assert_eq!(
+            result,
+            HubProbeResult::Ready(HubStatusProbe {
+                needs_onboarding: false,
+                auth_required: true,
+            })
+        );
     }
 
     #[test]
