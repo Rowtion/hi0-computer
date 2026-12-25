@@ -7,6 +7,7 @@ import type { RuntimeGpuInfo, RuntimeResourcesInfo } from '../settings/SettingsM
 import type { StageBootstrapIssue } from '../WlandStage';
 
 export type NetworkEgressMode = 'all' | 'allowlist' | 'none';
+export type VmLifecycleState = 'running' | 'paused' | 'stopped';
 
 export interface LaunchCompatibilityIssue {
   code: string;
@@ -36,6 +37,7 @@ export interface HubStatusPayload {
     image?: string;
     vmRunning?: boolean;
     waylandReady?: boolean;
+    lifecycleState?: VmLifecycleState;
     firewallActive?: boolean;
     blockedCidrs?: string[];
     egressMode?: NetworkEgressMode;
@@ -66,6 +68,7 @@ export interface HubStatusSnapshot {
   externalTakeoverDeadlineAt: number | null;
   vmRunning: boolean;
   waylandReady: boolean;
+  vmLifecycleState: VmLifecycleState;
   bootstrapPhase: string | null;
   workspaceDir: string;
   firewallActive: boolean;
@@ -87,6 +90,7 @@ export interface HubStatusAppSlice {
   externalTakeoverDeadlineAt: number | null;
   vmRunning: boolean;
   waylandReady: boolean;
+  vmLifecycleState: VmLifecycleState;
   bootstrapPhase: string | null;
   workspaceDir: string;
   firewallActive: boolean;
@@ -133,6 +137,7 @@ let snapshot: HubStatusSnapshot = {
   externalTakeoverDeadlineAt: null,
   vmRunning: false,
   waylandReady: false,
+  vmLifecycleState: 'stopped',
   bootstrapPhase: null,
   workspaceDir: '',
   firewallActive: false,
@@ -154,6 +159,7 @@ let appSliceSnapshot: HubStatusAppSlice = {
   externalTakeoverDeadlineAt: snapshot.externalTakeoverDeadlineAt,
   vmRunning: snapshot.vmRunning,
   waylandReady: snapshot.waylandReady,
+  vmLifecycleState: snapshot.vmLifecycleState,
   bootstrapPhase: snapshot.bootstrapPhase,
   workspaceDir: snapshot.workspaceDir,
   firewallActive: snapshot.firewallActive,
@@ -174,6 +180,7 @@ function syncAppSliceSnapshot(): void {
     appSliceSnapshot.externalTakeoverDeadlineAt === snapshot.externalTakeoverDeadlineAt &&
     appSliceSnapshot.vmRunning === snapshot.vmRunning &&
     appSliceSnapshot.waylandReady === snapshot.waylandReady &&
+    appSliceSnapshot.vmLifecycleState === snapshot.vmLifecycleState &&
     appSliceSnapshot.bootstrapPhase === snapshot.bootstrapPhase &&
     appSliceSnapshot.workspaceDir === snapshot.workspaceDir &&
     appSliceSnapshot.firewallActive === snapshot.firewallActive &&
@@ -194,6 +201,7 @@ function syncAppSliceSnapshot(): void {
     externalTakeoverDeadlineAt: snapshot.externalTakeoverDeadlineAt,
     vmRunning: snapshot.vmRunning,
     waylandReady: snapshot.waylandReady,
+    vmLifecycleState: snapshot.vmLifecycleState,
     bootstrapPhase: snapshot.bootstrapPhase,
     workspaceDir: snapshot.workspaceDir,
     firewallActive: snapshot.firewallActive,
@@ -402,6 +410,14 @@ export function applyHubStatusPayload(data: HubStatusPayload): void {
   const nextVmRunning = vm?.vmRunning !== undefined ? Boolean(vm.vmRunning) : snapshot.vmRunning;
   const nextWaylandReady =
     vm?.waylandReady !== undefined ? Boolean(vm.waylandReady) : snapshot.waylandReady;
+  const nextVmLifecycleState: VmLifecycleState =
+    vm?.lifecycleState === 'running' || vm?.lifecycleState === 'paused' || vm?.lifecycleState === 'stopped'
+      ? vm.lifecycleState
+      : nextVmRunning
+        ? 'running'
+        : snapshot.vmLifecycleState === 'paused' && vm?.vmRunning === false
+          ? 'paused'
+          : 'stopped';
   const nextBootstrapPhase =
     data.bootstrap !== undefined
       ? typeof data.bootstrap?.phase === 'string'
@@ -475,6 +491,7 @@ export function applyHubStatusPayload(data: HubStatusPayload): void {
     snapshot.externalTakeoverDeadlineAt !== nextExternalTakeoverDeadlineAt ||
     snapshot.vmRunning !== nextVmRunning ||
     snapshot.waylandReady !== nextWaylandReady ||
+    snapshot.vmLifecycleState !== nextVmLifecycleState ||
     snapshot.bootstrapPhase !== nextBootstrapPhase ||
     snapshot.workspaceDir !== nextWorkspaceDir ||
     snapshot.firewallActive !== nextFirewallActive ||
@@ -497,6 +514,7 @@ export function applyHubStatusPayload(data: HubStatusPayload): void {
     externalTakeoverDeadlineAt: nextExternalTakeoverDeadlineAt,
     vmRunning: nextVmRunning,
     waylandReady: nextWaylandReady,
+    vmLifecycleState: nextVmLifecycleState,
     bootstrapPhase: nextBootstrapPhase,
     workspaceDir: nextWorkspaceDir,
     firewallActive: nextFirewallActive,

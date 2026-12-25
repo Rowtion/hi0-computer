@@ -1741,6 +1741,10 @@
   margin-top: 20px;
 }
 
+.hi0-os-ob[data-step='login'] .hi0-os-ob__mount[data-connect-mode='true'] {
+  width: min(520px, 100%);
+}
+
 .hi0-os-ob[data-step='byok-brain'] .hi0-os-ob__mount[data-connect-mode='true'] {
   width: min(468px, 100%);
 }
@@ -2602,6 +2606,7 @@
 
 /* ── Act 0 Gemini Key Gate & Direct Voice Wake Controls ── */
 .hi0-os-ob__key-gate-card {
+  width: min(520px, 100%);
   padding: 20px;
 }
 

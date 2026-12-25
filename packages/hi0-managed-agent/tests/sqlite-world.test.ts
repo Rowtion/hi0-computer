@@ -931,3 +931,404 @@ test('SqliteDurableWorld batches stream writes and flushes buffered chunks befor
   }
 });
 
+test('SqliteDurableWorld delivers 100 live token chunks immediately from memory while batching SQLite writes with zero per-call db.prepare', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-sqlite-world-live-batch-'));
+  const dbPath = join(dir, 'live-batch.sqlite');
+  const world = new SqliteDurableWorld({
+    dbPath,
+    streamFlushWindowMs: 30,
+    streamFlushMaxBytes: 2048,
+  });
+
+  try {
+    const runId = world.newSessionId();
+    const origExec = world.db.exec.bind(world.db);
+    const origPrepare = world.db.prepare.bind(world.db);
+
+    let savepointCount = 0;
+    let prepareCount = 0;
+
+    world.db.exec = ((sql: string) => {
+      if (sql.startsWith('SAVEPOINT')) {
+        savepointCount += 1;
+      }
+      return origExec(sql);
+    }) as typeof world.db.exec;
+
+    world.db.prepare = ((sql: string) => {
+      prepareCount += 1;
+      return origPrepare(sql);
+    }) as typeof world.db.prepare;
+
+    const stream = world.streams.get(runId, 'live_tokens', 0) as ReadableStream<Uint8Array>;
+    const reader = stream.getReader();
+
+    const received: string[] = [];
+    const readerTask = (async () => {
+      while (true) {
+        const next = await reader.read();
+        if (next.done) break;
+        received.push(decoder.decode(next.value));
+      }
+    })();
+
+    const expected: string[] = [];
+    for (let i = 0; i < 100; i += 1) {
+      const token = `tok-${String(i).padStart(3, '0')}|`;
+      expected.push(token);
+      await world.streams.write(runId, 'live_tokens', token);
+    }
+
+    // All 100 tokens are 800 bytes total (< 2048 bytes), so live streaming should not have
+    // executed 100 SQLite write transactions.
+    const savepointsBeforeClose = savepointCount;
+    assert.ok(
+      savepointsBeforeClose < 10,
+      `Expected batched SQLite writes (< 10 savepoints) for 100 small tokens, got ${savepointsBeforeClose}`,
+    );
+
+    await world.streams.closeStream(runId, 'live_tokens');
+    await readerTask;
+
+    assert.deepEqual(received, expected);
+    assert.equal(prepareCount, 0, `Expected zero db.prepare calls on hot stream path, got ${prepareCount}`);
+    assert.ok(
+      savepointCount <= 5,
+      `Expected far fewer than 100 SQLite write transactions across entire turn, got ${savepointCount}`,
+    );
+
+    // Durable state in SQLite must contain all 100 chunks after closeStream
+    const info = (await world.streams.getInfo(runId, 'live_tokens')) as {
+      tailIndex: number;
+      done: boolean;
+    };
+    assert.equal(info.tailIndex, 99);
+    assert.equal(info.done, true);
+
+    const chunks = (await world.streams.getChunks(runId, 'live_tokens', { limit: 200 })) as {
+      data: Array<{ index: number; data: Uint8Array }>;
+      done: boolean;
+    };
+    assert.equal(chunks.data.length, 100);
+    assert.equal(chunks.done, true);
+    assert.deepEqual(
+      chunks.data.map((c) => decoder.decode(c.data)),
+      expected,
+    );
+    assert.equal(prepareCount, 0, 'Expected getStreamInfo and getStreamChunks to use pre-compiled statements');
+  } finally {
+    await world.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('SqliteDurableWorld reconciles getStream cursors (startIndex=0 and negative tail offsets) across durable SQLite and pending memory without gaps or duplicates', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-sqlite-world-reconcile-'));
+  const dbPath = join(dir, 'reconcile.sqlite');
+  const world = new SqliteDurableWorld({
+    dbPath,
+    streamFlushWindowMs: 60_000,
+    streamFlushMaxBytes: 64 * 1024,
+  });
+
+  try {
+    const runId = world.newSessionId();
+
+    // Persist chunks 0..3 durably to SQLite
+    await world.streams.writeMulti!(runId, 'ui_stream', ['c0', 'c1', 'c2', 'c3']);
+    const infoAfterDurable = (await world.streams.getInfo(runId, 'ui_stream')) as {
+      tailIndex: number;
+      done: boolean;
+    };
+    assert.equal(infoAfterDurable.tailIndex, 3);
+
+    // Buffer chunks 4..6 in memory (unflushed)
+    await world.streams.writeMulti!(runId, 'ui_stream', ['c4', 'c5', 'c6']);
+    const persistedCount = (
+      world.db
+        .prepare('SELECT COUNT(*) AS cnt FROM fx_world_stream_chunks WHERE run_id = ? AND stream_name = ?')
+        .get(runId, 'ui_stream') as { cnt: number }
+    ).cnt;
+    assert.equal(persistedCount, 4);
+
+    // Reader at startIndex = -2 should read only pending in-memory chunks c5, c6 without flushing
+    const pendingTailReader = (
+      world.streams.get(runId, 'ui_stream', -2) as ReadableStream<Uint8Array>
+    ).getReader();
+    const pendingTailChunks: string[] = [];
+    while (pendingTailChunks.length < 2) {
+      const next = await pendingTailReader.read();
+      assert.equal(next.done, false);
+      pendingTailChunks.push(decoder.decode(next.value));
+    }
+    assert.deepEqual(pendingTailChunks, ['c5', 'c6']);
+    await pendingTailReader.cancel();
+
+    // Still unflushed in SQLite
+    const persistedAfterPendingRead = (
+      world.db
+        .prepare('SELECT COUNT(*) AS cnt FROM fx_world_stream_chunks WHERE run_id = ? AND stream_name = ?')
+        .get(runId, 'ui_stream') as { cnt: number }
+    ).cnt;
+    assert.equal(persistedAfterPendingRead, 4);
+
+    // Reader at startIndex = 0 and reader at negative offset -5 (spanning durable c2..c3 + pending c4..c6)
+    const fullReader = (world.streams.get(runId, 'ui_stream', 0) as ReadableStream<Uint8Array>).getReader();
+    const tailReader = (world.streams.get(runId, 'ui_stream', -5) as ReadableStream<Uint8Array>).getReader();
+
+    const collectAll = async (r: ReadableStreamDefaultReader<Uint8Array>): Promise<string[]> => {
+      const out: string[] = [];
+      while (true) {
+        const next = await r.read();
+        if (next.done) break;
+        out.push(decoder.decode(next.value));
+      }
+      return out;
+    };
+
+    const fullPromise = collectAll(fullReader);
+    const tailPromise = collectAll(tailReader);
+
+    // Give readers a tick to consume durable + pending chunks, then flush mid-stream and append more
+    await new Promise((r) => setTimeout(r, 15));
+    await world.streams.getInfo(runId, 'ui_stream'); // flushes c4..c6 to SQLite mid-stream
+    await world.streams.write(runId, 'ui_stream', 'c7');
+    await world.streams.write(runId, 'ui_stream', 'c8');
+    await world.streams.closeStream(runId, 'ui_stream');
+
+    const [fullChunks, tailChunks] = await Promise.all([fullPromise, tailPromise]);
+    assert.deepEqual(fullChunks, ['c0', 'c1', 'c2', 'c3', 'c4', 'c5', 'c6', 'c7', 'c8']);
+    assert.deepEqual(tailChunks, ['c2', 'c3', 'c4', 'c5', 'c6', 'c7', 'c8']);
+  } finally {
+    await world.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('SqliteDurableWorld flushes pending stream chunks synchronously on run completion and uses pre-compiled listEvents without SAVEPOINT', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-sqlite-world-events-'));
+  const dbPath = join(dir, 'events.sqlite');
+  const world = new SqliteDurableWorld({
+    dbPath,
+    streamFlushWindowMs: 60_000,
+    streamFlushMaxBytes: 64 * 1024,
+  });
+
+  try {
+    const run1 = world.newSessionId();
+    const run2 = world.newSessionId();
+    await world.events.create(run1, { eventType: 'run_created' });
+    await world.events.create(run1, { eventType: 'run_started' });
+    await world.events.create(run1, {
+      eventType: 'step_created',
+      correlationId: 'step_a',
+      eventData: { stepName: 'fx.log', extra: 'one' },
+    });
+    await world.events.create(run1, {
+      eventType: 'step_created',
+      correlationId: 'step_b',
+      eventData: { stepName: 'fx.log', extra: 'two' },
+    });
+    await world.events.create(run2, { eventType: 'run_created' });
+
+    // Buffer stream chunks on both runs
+    await world.streams.writeMulti!(run1, 'ui_stream', ['r1-a', 'r1-b']);
+    await world.streams.write(run2, 'ui_stream', 'r2-a');
+
+    const countRows = (runId: string) =>
+      (
+        world.db
+          .prepare('SELECT COUNT(*) AS cnt FROM fx_world_stream_chunks WHERE run_id = ?')
+          .get(runId) as { cnt: number }
+      ).cnt;
+
+    assert.equal(countRows(run1), 0);
+    assert.equal(countRows(run2), 0);
+
+    // Completing run1 must synchronously flush run1's pending chunks without flushing run2
+    await world.events.create(run1, { eventType: 'run_completed' });
+    assert.equal(countRows(run1), 2);
+    assert.equal(countRows(run2), 0);
+
+    // Spy on db.prepare and db.exec for all 4 listEvents query shapes + 404 + empty cursor
+    const origPrepare = world.db.prepare.bind(world.db);
+    const origExec = world.db.exec.bind(world.db);
+    let prepareCount = 0;
+    let savepointCount = 0;
+
+    world.db.prepare = ((sql: string) => {
+      prepareCount += 1;
+      return origPrepare(sql);
+    }) as typeof world.db.prepare;
+
+    world.db.exec = ((sql: string) => {
+      if (sql.startsWith('SAVEPOINT')) {
+        savepointCount += 1;
+      }
+      return origExec(sql);
+    }) as typeof world.db.exec;
+
+    // 1. ASC without cursor
+    const ascPage1 = (await world.events.list({
+      runId: run1,
+      pagination: { sortOrder: 'asc', limit: 2 },
+    })) as {
+      data: Array<{ eventId: string; eventType: string }>;
+      cursor: string | null;
+      hasMore: boolean;
+      snapshot: { seq: number; seqInBand: number };
+    };
+    assert.equal(ascPage1.data.length, 2);
+    assert.equal(ascPage1.data[0]!.eventType, 'run_created');
+    assert.equal(ascPage1.data[1]!.eventType, 'run_started');
+    assert.equal(ascPage1.hasMore, true);
+    assert.equal(ascPage1.cursor, '2');
+    assert.equal(ascPage1.snapshot.seq, 5);
+    assert.equal(ascPage1.snapshot.seqInBand, 1);
+
+    // 2. ASC with cursor
+    const ascPage2 = (await world.events.list({
+      runId: run1,
+      pagination: { sortOrder: 'asc', limit: 10, cursor: ascPage1.cursor! },
+    })) as {
+      data: Array<{ eventId: string; eventType: string }>;
+      cursor: string | null;
+      hasMore: boolean;
+      snapshot: { seq: number; seqInBand: number };
+    };
+    assert.equal(ascPage2.data.length, 3);
+    assert.equal(ascPage2.hasMore, false);
+    assert.equal(ascPage2.cursor, null);
+    assert.equal(ascPage2.snapshot.seq, 5);
+
+    // ASC with cursor past end returns empty data with accurate snapshot
+    const ascEmpty = (await world.events.list({
+      runId: run1,
+      pagination: { sortOrder: 'asc', limit: 10, cursor: '5' },
+    })) as {
+      data: Array<unknown>;
+      cursor: string | null;
+      hasMore: boolean;
+      snapshot: { seq: number; seqInBand: number };
+    };
+    assert.deepEqual(ascEmpty.data, []);
+    assert.equal(ascEmpty.hasMore, false);
+    assert.equal(ascEmpty.cursor, null);
+    assert.equal(ascEmpty.snapshot.seq, 5);
+    assert.equal(ascEmpty.snapshot.seqInBand, 1);
+
+    // 3. DESC without cursor
+    const descPage1 = (await world.events.list({
+      runId: run1,
+      pagination: { sortOrder: 'desc', limit: 2 },
+    })) as {
+      data: Array<{ eventId: string; eventType: string }>;
+      cursor: string | null;
+      hasMore: boolean;
+      snapshot: { seq: number; seqInBand: number };
+    };
+    assert.equal(descPage1.data.length, 2);
+    assert.equal(descPage1.data[0]!.eventType, 'run_completed');
+    assert.equal(descPage1.hasMore, true);
+    assert.equal(descPage1.cursor, '4');
+
+    // 4. DESC with cursor
+    const descPage2 = (await world.events.list({
+      runId: run1,
+      pagination: { sortOrder: 'desc', limit: 10, cursor: descPage1.cursor! },
+    })) as {
+      data: Array<{ eventId: string; eventType: string }>;
+      cursor: string | null;
+      hasMore: boolean;
+      snapshot: { seq: number; seqInBand: number };
+    };
+    assert.equal(descPage2.data.length, 3);
+    assert.equal(descPage2.data[2]!.eventType, 'run_created');
+    assert.equal(descPage2.hasMore, false);
+    assert.equal(descPage2.cursor, null);
+
+    // DESC with cursor before slot 1 returns empty data with accurate snapshot
+    const descEmpty = (await world.events.list({
+      runId: run1,
+      pagination: { sortOrder: 'desc', limit: 10, cursor: '1' },
+    })) as {
+      data: Array<unknown>;
+      cursor: string | null;
+      hasMore: boolean;
+      snapshot: { seq: number; seqInBand: number };
+    };
+    assert.deepEqual(descEmpty.data, []);
+    assert.equal(descEmpty.snapshot.seq, 5);
+
+    // Missing run throws 404 without prepare or savepoint
+    assert.throws(
+      () => world.events.list({ runId: 'wrun_00000000000000000000000000000000' }),
+      (err: unknown) => err instanceof WorldHttpError && err.status === 404,
+    );
+
+    assert.equal(prepareCount, 0, `Expected zero db.prepare calls during listEvents, got ${prepareCount}`);
+    assert.equal(savepointCount, 0, `Expected zero SAVEPOINT calls during listEvents, got ${savepointCount}`);
+  } finally {
+    await world.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('SqliteDurableWorld preserves cross-connection stream tailing via streamPollMs', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-sqlite-world-cross-conn-'));
+  const dbPath = join(dir, 'cross-conn.sqlite');
+  const writerWorld = new SqliteDurableWorld({
+    dbPath,
+    bootId: 'boot_writer',
+    streamFlushWindowMs: 10,
+  });
+  const readerWorld = new SqliteDurableWorld({
+    dbPath,
+    bootId: 'boot_reader',
+    streamPollMs: 15,
+  });
+
+  try {
+    const runId = writerWorld.newSessionId();
+    const reader = (
+      readerWorld.streams.get(runId, 'cross_stream', 0) as ReadableStream<Uint8Array>
+    ).getReader();
+
+    const received: string[] = [];
+    const readAll = (async () => {
+      while (true) {
+        const next = await reader.read();
+        if (next.done) break;
+        received.push(decoder.decode(next.value));
+      }
+    })();
+
+    await writerWorld.streams.write(runId, 'cross_stream', 'hello-');
+    await new Promise((r) => setTimeout(r, 30));
+    await writerWorld.streams.write(runId, 'cross_stream', 'world');
+    await writerWorld.streams.closeStream(runId, 'cross_stream');
+
+    // Keep the event loop ref'd while waiting for readerWorld's unref'd streamPollMs timer
+    let readTimeout: ReturnType<typeof setTimeout> | null = null;
+    try {
+      await Promise.race([
+        readAll,
+        new Promise<never>((_, reject) => {
+          readTimeout = setTimeout(() => {
+            reject(new Error('Timed out waiting for cross-connection stream tailing'));
+          }, 5_000);
+        }),
+      ]);
+    } finally {
+      if (readTimeout !== null) {
+        clearTimeout(readTimeout);
+      }
+    }
+    assert.deepEqual(received, ['hello-', 'world']);
+  } finally {
+    await readerWorld.close();
+    await writerWorld.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+

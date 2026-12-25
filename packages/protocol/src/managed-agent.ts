@@ -62,6 +62,67 @@ export type ManagedSessionStatus = (typeof MANAGED_SESSION_STATUSES)[number];
 export const MANAGED_INPUT_MODES = ['auto', 'prompt', 'steer', 'followup', 'ask'] as const;
 export type ManagedInputMode = (typeof MANAGED_INPUT_MODES)[number];
 
+export const MANAGED_TASK_PRIORITIES = ['URGENT', 'HIGH', 'MEDIUM', 'LOW'] as const;
+export type ManagedTaskPriority = (typeof MANAGED_TASK_PRIORITIES)[number];
+
+export type ManagedQueuedTaskStatus =
+  | 'queued'
+  | 'paused'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
+
+export interface ManagedQueuedTask {
+  id: string;
+  sessionId: string | null;
+  scheduleId: string | null;
+  title: string;
+  prompt: string;
+  priority: ManagedTaskPriority;
+  status: ManagedQueuedTaskStatus;
+  queuedAt: number;
+  scheduledFor: number | null;
+  startedAt: number | null;
+  completedAt: number | null;
+  error: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type ManagedTaskScheduleType = 'once' | 'cron';
+export type ManagedScheduleMisfirePolicy = 'coalesce' | 'skip';
+export type ManagedTaskScheduleStatus = 'active' | 'paused' | 'completed' | 'cancelled';
+
+export interface ManagedTaskSchedule {
+  id: string;
+  sessionId: string | null;
+  title: string;
+  prompt: string;
+  priority: ManagedTaskPriority;
+  scheduleType: ManagedTaskScheduleType;
+  scheduledFor: number | null;
+  cronExpression: string | null;
+  timezone: string;
+  misfirePolicy: ManagedScheduleMisfirePolicy;
+  status: ManagedTaskScheduleStatus;
+  nextRunAt: number | null;
+  lastRunAt: number | null;
+  lastQueuedTaskId: string | null;
+  lastSessionId: string | null;
+  runCount: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ManagedQueueSnapshot {
+  ok: true;
+  tasks: ManagedQueuedTask[];
+  schedules: ManagedTaskSchedule[];
+  runningSessionId: string | null;
+  blockedByHumanLock: boolean;
+}
+
 export const MANAGED_TURN_HEARTBEAT_PHASES = [
   'thinking',
   'generating_tool',
@@ -178,6 +239,19 @@ export interface ManagedToolTrace {
   screenshots?: ManagedToolScreenshot[];
 }
 
+export interface ManagedTurnUsage {
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  reasoningTokens?: number;
+}
+
+export interface ManagedSessionBudget {
+  maxSteps?: number | null;
+  maxSpendUsd?: number | null;
+}
+
 export interface ManagedMessage {
   id: string;
   sessionId: string;
@@ -188,9 +262,12 @@ export interface ManagedMessage {
   sidecar?: boolean;
   queryId?: string;
   toolTraces?: ManagedToolTrace[];
+  usage?: ManagedTurnUsage;
+  estimatedCostUsd?: number | null;
   createdAt: number;
   stopReason?: string;
 }
+
 
 export interface ManagedSessionSummary {
   id: string;
@@ -201,6 +278,10 @@ export interface ManagedSessionSummary {
   model: string;
   lastMessagePreview?: string;
   pendingQuestion?: ManagedQuestionRequest | null;
+  usage?: ManagedTurnUsage;
+  estimatedCostUsd?: number | null;
+  stepCount?: number;
+  budget?: ManagedSessionBudget;
   createdAt: number;
   updatedAt: number;
 }
@@ -275,6 +356,8 @@ export type ManagedSessionEvent =
       stopReason?: string;
       message?: ManagedMessage;
       status?: ManagedSessionStatus;
+      usage?: ManagedTurnUsage;
+      estimatedCostUsd?: number | null;
     })
   | (ManagedSessionEventBase & {
       type: 'turn.failed';
@@ -282,6 +365,8 @@ export type ManagedSessionEvent =
       error: string;
       code?: string;
       cancelled?: boolean;
+      usage?: ManagedTurnUsage;
+      estimatedCostUsd?: number | null;
     })
   | (ManagedSessionEventBase & {
       type: 'turn.heartbeat';
@@ -313,6 +398,16 @@ export type ManagedSessionEvent =
       type: 'sidecar.failed';
       queryId: string;
       error: string;
+    })
+  | (ManagedSessionEventBase & {
+      type: 'queue.updated';
+      task?: ManagedQueuedTask;
+      deletedTaskId?: string;
+    })
+  | (ManagedSessionEventBase & {
+      type: 'schedule.updated';
+      schedule?: ManagedTaskSchedule;
+      deletedScheduleId?: string;
     });
 
 export type ManagedSessionEventType = ManagedSessionEvent['type'];
@@ -322,6 +417,7 @@ export type ManagedSessionEventInput = ManagedSessionEvent extends infer E
     ? Omit<E, 'seq' | 'timestamp'> & { timestamp?: number }
     : never
   : never;
+
 
 export interface ManagedAgentStatusResponse {
   ok: true;

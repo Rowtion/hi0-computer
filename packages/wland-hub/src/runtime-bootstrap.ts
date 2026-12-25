@@ -18,6 +18,7 @@ import {
   computeFileSha256,
   downloadParallelRanges,
   downloadSingleStream,
+  type DownloadParallelRangesResult,
 } from './download-manager.js';
 import { proxyFetch } from './proxy-fetch.js';
 import {
@@ -157,6 +158,7 @@ export interface RuntimeBootstrapDriver {
   ensureSystemStarted(signal?: AbortSignal): Promise<void>;
   hasImage(imageRef?: string): Promise<boolean>;
   loadImageArchive(tarPath: string, signal?: AbortSignal): Promise<void>;
+  isPaused?: () => boolean;
   ensureRunning(): Promise<{ vmRunning: boolean; waylandReady: boolean }>;
   /** Optional reset hook used after upgrading an existing local runtime image so the running container is recreated. */
   reset?(): Promise<{ vmRunning: boolean; waylandReady: boolean }>;
@@ -977,8 +979,29 @@ export class RuntimeBootstrapManager {
     return this.getSnapshot();
   }
 
-  reconcileVmStatus(vmStatus: { vmRunning: boolean; waylandReady: boolean }): void {
+  reconcileVmStatus(vmStatus: {
+    vmRunning: boolean;
+    waylandReady: boolean;
+    lifecycleState?: string;
+  }): void {
     if (this.inflight || this.vmReconfiguring) return;
+    if (vmStatus.lifecycleState === 'paused') {
+      if (
+        this.state.phase === 'starting_vm' ||
+        (this.state.phase === 'error' && this.state.errorCode === 'VM_START_FAILED')
+      ) {
+        this.patch({
+          phase: 'ready',
+          ready: true,
+          imagePresent: true,
+          percent: 100,
+          error: null,
+          errorCode: null,
+          canRetry: false,
+        });
+      }
+      return;
+    }
     if (
       vmStatus.vmRunning &&
       vmStatus.waylandReady &&
@@ -1279,7 +1302,7 @@ export class RuntimeBootstrapManager {
             if (staged.compression === 'gzip' && !supportsGzipArchive) {
               createdDecompressedTar = true;
               await pipeline(
-                createReadStream(stagedArchivePath),
+                createReadStream(stagedArchivePath, { highWaterMark: 1024 * 1024 }),
                 createGunzip(),
                 createWriteStream(tarPath),
                 { signal },
@@ -1383,7 +1406,7 @@ export class RuntimeBootstrapManager {
         if (bundledImage.isGzip && !supportsGzipArchive) {
           createdDecompressedTar = true;
           await pipeline(
-            createReadStream(bundledImage.archivePath),
+            createReadStream(bundledImage.archivePath, { highWaterMark: 1024 * 1024 }),
             createGunzip(),
             createWriteStream(tarPath),
             { signal },
@@ -1593,8 +1616,11 @@ export class RuntimeBootstrapManager {
             try {
               inlineSha256 = undefined;
               inlineDownloadedBytes = 0;
-              const usedParallel = await this.tryDownloadParallel(url, partPath, manifest.sizeBytes ?? 0, signal);
-              if (!usedParallel) {
+              const parallelRes = await this.tryDownloadParallel(url, partPath, manifest.sizeBytes ?? 0, signal);
+              if (parallelRes.completed) {
+                inlineSha256 = parallelRes.sha256;
+                inlineDownloadedBytes = parallelRes.downloadedBytes;
+              } else {
                 const streamRes = await this.downloadWithResume(url, partPath, manifest.sizeBytes ?? 0, signal);
                 inlineSha256 = streamRes.sha256;
                 inlineDownloadedBytes = streamRes.downloadedBytes;
@@ -1685,9 +1711,12 @@ export class RuntimeBootstrapManager {
       try {
         if (isGzip && !supportsGzipArchive) {
           createdDecompressedTar = true;
-          await pipeline(createReadStream(partPath), createGunzip(), createWriteStream(tarPath), {
-            signal,
-          });
+          await pipeline(
+            createReadStream(partPath, { highWaterMark: 1024 * 1024 }),
+            createGunzip(),
+            createWriteStream(tarPath),
+            { signal },
+          );
           importInputPath = tarPath;
         }
         await this.driver.loadImageArchive(importInputPath, signal);
@@ -1736,6 +1765,18 @@ export class RuntimeBootstrapManager {
     //    unless the driver already swaps instances atomically during loadImageArchive().
     this.patch({ phase: 'starting_vm', speedBps: 0, etaSec: null });
     try {
+      if (!opts.forceRetry && !upgradingExistingImage && this.driver.isPaused?.()) {
+        this.patch({
+          phase: 'ready',
+          ready: true,
+          imagePresent: true,
+          percent: 100,
+          error: null,
+          errorCode: null,
+          canRetry: false,
+        });
+        return this.getSnapshot();
+      }
       const vmStatus =
         upgradingExistingImage && this.driver.reset && !this.driver.swapsInstanceOnImport
           ? await this.driver.reset()
@@ -1881,7 +1922,7 @@ export class RuntimeBootstrapManager {
     partPath: string,
     manifestSizeBytes: number,
     outerSignal: AbortSignal,
-  ): Promise<boolean> {
+  ): Promise<DownloadParallelRangesResult> {
     return downloadParallelRanges({
       url,
       destPath: partPath,
@@ -2116,6 +2157,8 @@ export class RuntimeBootstrapManager {
       this.patch({ backgroundUpdateStatus: 'downloading' });
 
       let downloaded = false;
+      let inlineSha256: string | undefined;
+      let inlineDownloadedBytes = 0;
       const MAX_URL_AUTO_RESUMES = 4;
       for (const url of candidateUrls) {
         if (isBgStale()) return;
@@ -2123,7 +2166,9 @@ export class RuntimeBootstrapManager {
           if (isBgStale()) return;
           const beforeBytes = existsSync(partPath) ? statSync(partPath).size : 0;
           try {
-            const usedParallel = await downloadParallelRanges({
+            inlineSha256 = undefined;
+            inlineDownloadedBytes = 0;
+            const parallelRes = await downloadParallelRanges({
               url,
               destPath: partPath,
               fetchFn: this.fetchFn,
@@ -2138,7 +2183,10 @@ export class RuntimeBootstrapManager {
               validateRedirectUrl: this.validateDownloadUrl,
               maxRedirects: 5,
             });
-            if (!usedParallel) {
+            if (parallelRes.completed) {
+              inlineSha256 = parallelRes.sha256;
+              inlineDownloadedBytes = parallelRes.downloadedBytes;
+            } else {
               const res = await downloadSingleStream({
                 url,
                 destPath: partPath,
@@ -2153,6 +2201,8 @@ export class RuntimeBootstrapManager {
               if (res.totalBytes > 0 && res.downloadedBytes < res.totalBytes) {
                 throw new Error(`Incomplete background download (${res.downloadedBytes}/${res.totalBytes})`);
               }
+              inlineSha256 = res.sha256;
+              inlineDownloadedBytes = res.downloadedBytes;
             }
             downloaded = true;
             break;
@@ -2182,7 +2232,11 @@ export class RuntimeBootstrapManager {
       this.patch({ backgroundUpdateStatus: 'verifying' });
       let actualSha = '';
       try {
-        actualSha = (await computeFileSha256(partPath)).toLowerCase();
+        if (inlineSha256 && statSync(partPath).size === inlineDownloadedBytes) {
+          actualSha = inlineSha256;
+        } else {
+          actualSha = (await computeFileSha256(partPath)).toLowerCase();
+        }
       } catch {
         actualSha = '';
       }
