@@ -51,6 +51,54 @@ To auto-format Python files under `container/`:
 uvx ruff==0.17.6 format container
 ```
 
+## Infrastructure Checks (Shell, Containerfile, Workflows & PowerShell)
+
+Run the exact CI infrastructure linters before committing changes to shell scripts, `container/Containerfile`, `.github/workflows/`, or PowerShell scripts.
+
+### Shell Scripts (`shellcheck` v0.10.0)
+
+```bash
+shellcheck \
+  apps/mac-shell/build.sh \
+  container/configs/hi0-profile.sh \
+  container/entrypoint.sh \
+  container/firewall.sh \
+  scripts/build-dmg.sh \
+  scripts/build-preview-mac-app.sh \
+  scripts/e2e-mac-smoke.sh \
+  scripts/export-runtime-image.sh
+```
+
+### Containerfile (`hadolint` v2.12.0)
+
+```bash
+hadolint container/Containerfile
+```
+
+### GitHub Actions Workflows (`actionlint` v1.7.7)
+
+```bash
+actionlint -shellcheck "$(command -v shellcheck)" .github/workflows/*.yml
+```
+
+### PowerShell Scripts (`PSScriptAnalyzer` 1.23.0)
+
+```powershell
+if (-not (Get-Module -ListAvailable -Name PSScriptAnalyzer | Where-Object { $_.Version -eq [version]'1.23.0' })) {
+  Install-Module -Name PSScriptAnalyzer -RequiredVersion 1.23.0 -Scope CurrentUser -Force -SkipPublisherCheck
+}
+Import-Module PSScriptAnalyzer -RequiredVersion 1.23.0
+$results = @(
+  foreach ($script in @('scripts/build-win.ps1', 'scripts/e2e-win-smoke.ps1')) {
+    Invoke-ScriptAnalyzer -Path $script -Severity Error,Warning
+  }
+)
+if ($results.Count -gt 0) {
+  $results | Format-Table ScriptName, Line, Severity, RuleName, Message -AutoSize -Wrap
+  exit 1
+}
+```
+
 ## Workspace Checks
 
 ```bash

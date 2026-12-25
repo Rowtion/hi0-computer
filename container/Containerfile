@@ -6,19 +6,22 @@ ARG TARGETARCH
 ENV LANG=C.UTF-8 \
     LC_ALL=C.UTF-8
 
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
 # Exclude unused Mesa/LLVM bloat during base arm64 install, then delete the dpkg exclude rule
 # at the end of the apt-get step so future runtime `sudo apt-get install` (e.g. blender,
 # libgl1-mesa-dri, LLVM/OpenGL) never silently drops .so files.
 # On amd64 (Windows WSL2 / Linux x64), retain Mesa Gallium/DRI so WSL2 /dev/dxg DirectX 12 GPU works out of the box.
 COPY configs/dpkg-hi0-wland /etc/dpkg/dpkg.cfg.d/hi0-wland
-RUN set -eu; \
+# hadolint ignore=DL3008
+RUN set -euo pipefail; \
     arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
-    gpu_pkgs=""; \
-    if [ "$arch" = "amd64" ] || [ "$arch" = "x86_64" ]; then \
+    gpu_pkgs=(); \
+    if [[ "$arch" == "amd64" || "$arch" == "x86_64" ]]; then \
       printf '%s\n' \
         'path-exclude /usr/share/icons/Adwaita/cursors/*' \
         > /etc/dpkg/dpkg.cfg.d/hi0-wland; \
-      gpu_pkgs="libgl1-mesa-dri libegl-mesa0 libglx-mesa0"; \
+      gpu_pkgs=(libgl1-mesa-dri libegl-mesa0 libglx-mesa0); \
     fi; \
     apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -52,12 +55,12 @@ RUN set -eu; \
     fonts-inter \
     fonts-jetbrains-mono \
     fonts-noto-color-emoji \
-    $gpu_pkgs \
+    "${gpu_pkgs[@]}" \
  && apt-get clean \
  && rm -rf /var/lib/apt/lists/* /etc/dpkg/dpkg.cfg.d/hi0-wland
 
 # Pinned wlandr multi-arch relay binary (from pithings/wland v0.1.0-261208-e72f4c9)
-RUN set -eu; \
+RUN set -euo pipefail; \
     arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
     case "$arch" in \
       arm64|aarch64) wlandr_arch="arm64" ;; \
@@ -67,14 +70,14 @@ RUN set -eu; \
     mkdir -p /tmp/wlandr-dl; \
     curl -fsSL "https://github.com/pithings/wland/releases/download/v0.1.0-261208-e72f4c9/wlandr-linux-${wlandr_arch}.tar.gz" -o /tmp/wlandr-dl/wlandr.tar.gz; \
     tar -xzf /tmp/wlandr-dl/wlandr.tar.gz -C /tmp/wlandr-dl; \
-    bin="$(find /tmp/wlandr-dl -name wlandr -type f | head -n 1)"; \
+    bin="$(find /tmp/wlandr-dl -name wlandr -type f -print -quit)"; \
     test -n "$bin"; \
     install -m 0755 "$bin" /usr/local/bin/wlandr; \
     rm -rf /tmp/wlandr-dl
 
 # Pinned uv / uvx multi-arch binaries (from astral-sh/uv 0.13.15)
 ARG UV_VERSION=0.13.15
-RUN set -eu; \
+RUN set -euo pipefail; \
     arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
     case "$arch" in \
       arm64|aarch64) \
@@ -89,8 +92,8 @@ RUN set -eu; \
     curl -fsSL "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-${uv_target}.tar.gz" -o /tmp/uv-dl/uv.tar.gz; \
     printf '%s  %s\n' "$uv_sha256" /tmp/uv-dl/uv.tar.gz | sha256sum -c -; \
     tar -xzf /tmp/uv-dl/uv.tar.gz -C /tmp/uv-dl; \
-    uv_bin="$(find /tmp/uv-dl -name uv -type f | head -n 1)"; \
-    uvx_bin="$(find /tmp/uv-dl -name uvx -type f | head -n 1)"; \
+    uv_bin="$(find /tmp/uv-dl -name uv -type f -print -quit)"; \
+    uvx_bin="$(find /tmp/uv-dl -name uvx -type f -print -quit)"; \
     test -n "$uv_bin" && test -n "$uvx_bin"; \
     install -m 0755 "$uv_bin" /usr/local/bin/uv; \
     install -m 0755 "$uvx_bin" /usr/local/bin/uvx; \

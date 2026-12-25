@@ -290,7 +290,7 @@ PY
   echo "Bundled self-contained runtime ($("$RUNTIME_DIR/node" --version)) into $RUNTIME_DIR"
 fi
 
-APP_VERSION="${HI0_VERSION:-$(node -p "require('$ROOT_DIR/package.json').version")}"
+APP_VERSION="${HI0_VERSION:-$(node -p 'JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).version' "$ROOT_DIR/package.json")}"
 
 xml_escape() {
   local s="$1"
