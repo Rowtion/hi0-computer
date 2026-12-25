@@ -134,6 +134,7 @@ export interface SettingsModalProps {
   vmResources?: RuntimeResourcesInfo | null;
   vmGpu?: RuntimeGpuInfo | null;
   onAgentChanged?: () => void;
+  onOpenMcpConnect?: () => void;
   onOpenOnboarding?: (step: OnboardingSetupStep) => void;
   onReplayVoiceBootstrap?: () => void;
   onOpenSpaceFinder?: () => void;
@@ -162,6 +163,7 @@ export function SettingsModal({
   workspaceDir = '',
   egressMode = 'all',
   onAgentChanged,
+  onOpenMcpConnect,
   onOpenOnboarding,
   onReplayVoiceBootstrap,
   onOpenSpaceFinder,
@@ -1206,6 +1208,7 @@ export function SettingsModal({
                 {currentRoute === 'general/diagnostics' ? (
                   <DiagnosticsSettingsSection
                     active={open && currentRoute === 'general/diagnostics'}
+                    onOpenMcpSettings={onOpenMcpConnect ?? (() => navigate('mcp'))}
                   />
                 ) : null}
 
