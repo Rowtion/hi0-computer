@@ -3009,3 +3009,384 @@ test('HostBrowserManager: notifyFrameSubscriberReady wakes deferred CDP ACKs imm
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+// ---------------------------------------------------------------------------
+// Background tab snapshot UI-subscriber gating tests & headless benchmark
+// ---------------------------------------------------------------------------
+
+async function createSnapshotGatingHarness(jpegBytes?: Buffer) {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-snapshot-gate-'));
+  const profileDir = join(root, 'profile');
+  const downloadsDir = join(root, 'space', 'downloads');
+  mkdirSync(profileDir, { recursive: true });
+  mkdirSync(downloadsDir, { recursive: true });
+
+  const sampleJpeg =
+    jpegBytes ??
+    Buffer.concat([
+      Buffer.from([0xff, 0xd8, 0xff, 0xe0]),
+      Buffer.alloc(1024, 0x33),
+      Buffer.from([0xff, 0xd9]),
+    ]);
+  const sampleJpegB64 = sampleJpeg.toString('base64');
+
+  const cdpSent: Array<{ method: string; params?: Record<string, unknown>; sessionId?: string }> = [];
+  let screenshotResponseBytes = 0;
+  let activeCdpSocket: import('ws').WebSocket | null = null;
+  let targetCounter = 0;
+
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise<void>((r) => wss.once('listening', () => r()));
+  const cdpPort = (wss.address() as { port: number }).port;
+
+  wss.on('connection', (ws) => {
+    activeCdpSocket = ws;
+    ws.on('message', (raw) => {
+      const msg = JSON.parse(String(raw)) as {
+        id: number;
+        method: string;
+        params?: Record<string, unknown>;
+        sessionId?: string;
+      };
+      cdpSent.push({ method: msg.method, params: msg.params, sessionId: msg.sessionId });
+
+      if (msg.method === 'Page.captureScreenshot') {
+        const resp = JSON.stringify({ id: msg.id, result: { data: sampleJpegB64 } });
+        screenshotResponseBytes += Buffer.byteLength(resp, 'utf8');
+        ws.send(resp);
+        return;
+      }
+      if (msg.method === 'Target.getTargets') {
+        const infos = [];
+        for (let i = 1; i <= Math.max(1, targetCounter); i += 1) {
+          infos.push({ targetId: `T${i}`, type: 'page', title: `Tab ${i}`, url: 'about:blank' });
+        }
+        ws.send(JSON.stringify({ id: msg.id, result: { targetInfos: infos } }));
+        return;
+      }
+      if (msg.method === 'Target.createTarget') {
+        targetCounter += 1;
+        const tid = `T${targetCounter}`;
+        const sid = `S${targetCounter}`;
+        const url = typeof msg.params?.url === 'string' ? msg.params.url : 'about:blank';
+        ws.send(JSON.stringify({ id: msg.id, result: { targetId: tid } }));
+        ws.send(
+          JSON.stringify({
+            method: 'Target.attachedToTarget',
+            params: {
+              sessionId: sid,
+              targetInfo: { targetId: tid, type: 'page', title: `Tab ${targetCounter}`, url },
+              waitingForDebugger: false,
+            },
+          }),
+        );
+        return;
+      }
+      if (msg.method === 'Target.attachToTarget') {
+        const tid = String(msg.params?.targetId ?? 'T1');
+        ws.send(JSON.stringify({ id: msg.id, result: { sessionId: `S-${tid}` } }));
+        return;
+      }
+      if (msg.method === 'Page.getNavigationHistory') {
+        ws.send(
+          JSON.stringify({
+            id: msg.id,
+            result: { currentIndex: 0, entries: [{ id: 1, url: 'https://example.com', title: '' }] },
+          }),
+        );
+        return;
+      }
+      ws.send(JSON.stringify({ id: msg.id, result: {} }));
+    });
+  });
+
+  let fakeAlive = true;
+  const mgr = new HostBrowserManager({
+    profileDir,
+    downloadsDir,
+    spaceDir: join(root, 'space'),
+    egressBrowserPort: 19999,
+    binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+    viewport: { width: 1280, height: 800, dpr: 1 },
+    launchImpl: async (opts) => {
+      targetCounter = 1;
+      fakeAlive = true;
+      return {
+        binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+        pid: 33446,
+        wsUrl: `ws://127.0.0.1:${cdpPort}`,
+        debugPort: cdpPort,
+        profileDir: opts.profileDir,
+        process: {} as unknown as import('node:child_process').ChildProcess,
+        isAlive: () => fakeAlive,
+        stop: async () => {
+          fakeAlive = false;
+        },
+        onExit: () => () => undefined,
+      };
+    },
+  });
+
+  const internals = mgr as unknown as {
+    targetToSession: Map<string, string>;
+    tabSnapshotSettleTimers: Map<string, ReturnType<typeof setTimeout>>;
+    tabSnapshots: Map<string, { buffer: Buffer; updatedAt: number; url: string; seq: number }>;
+  };
+
+  const emitPageLoad = (targetId: string, url: string) => {
+    const sid = internals.targetToSession.get(targetId);
+    assert.ok(sid, `Expected CDP session for target ${targetId}`);
+    assert.ok(activeCdpSocket, 'Expected active CDP socket');
+    const frameId = `F-${sid}`;
+    activeCdpSocket.send(
+      JSON.stringify({
+        method: 'Page.frameNavigated',
+        sessionId: sid,
+        params: { frame: { id: frameId, url } },
+      }),
+    );
+    activeCdpSocket.send(
+      JSON.stringify({
+        method: 'Page.loadEventFired',
+        sessionId: sid,
+        params: { timestamp: Date.now() / 1000 },
+      }),
+    );
+    activeCdpSocket.send(
+      JSON.stringify({
+        method: 'Page.frameStoppedLoading',
+        sessionId: sid,
+        params: { frameId },
+      }),
+    );
+  };
+
+  const cleanup = async () => {
+    await mgr.stop();
+    await new Promise<void>((r) => wss.close(() => r()));
+    rmSync(root, { recursive: true, force: true });
+  };
+
+  return {
+    mgr,
+    internals,
+    cdpSent,
+    sampleJpeg,
+    getScreenshotCalls: () => cdpSent.filter((c) => c.method === 'Page.captureScreenshot'),
+    getScreenshotResponseBytes: () => screenshotResponseBytes,
+    resetMetrics: () => {
+      cdpSent.length = 0;
+      screenshotResponseBytes = 0;
+    },
+    emitPageLoad,
+    cleanup,
+  };
+}
+
+test('HostBrowserManager: headless page loads with zero UI subscribers trigger zero Page.captureScreenshot calls and zero settle timers over 2500ms', async () => {
+  const h = await createSnapshotGatingHarness();
+  try {
+    const created = await h.mgr.newTab('https://example.com/headless');
+    assert.equal(created.ok, true);
+    const tid = created.tab!.id;
+    h.resetMetrics();
+
+    h.emitPageLoad(tid, 'https://example.com/headless');
+    await new Promise((r) => setTimeout(r, 30));
+
+    assert.equal(
+      h.getScreenshotCalls().length,
+      0,
+      'Zero Page.captureScreenshot calls should fire immediately when headless',
+    );
+    assert.equal(
+      h.internals.tabSnapshotSettleTimers.size,
+      0,
+      'Zero settle timers should be scheduled when headless',
+    );
+
+    // Wait past both 750ms and 2200ms settle windows (2500ms total)
+    await new Promise((r) => setTimeout(r, 2_500));
+    assert.equal(
+      h.getScreenshotCalls().length,
+      0,
+      'Zero Page.captureScreenshot calls should fire over 2500ms when headless',
+    );
+    assert.equal(
+      h.internals.tabSnapshotSettleTimers.size,
+      0,
+      'tabSnapshotSettleTimers must remain empty over 2500ms when headless',
+    );
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('HostBrowserManager: disconnecting the last subscribeState and subscribeFrames subscribers cancels pending settle timers before they fire', async () => {
+  const h = await createSnapshotGatingHarness();
+  try {
+    await h.mgr.newTab('https://example.com/fg');
+    const bg = await h.mgr.newTab('https://example.com/bg', { background: true });
+    assert.equal(bg.ok, true);
+    const bgTid = bg.tab!.id;
+
+    // 1. Connect both state and frame subscribers; disconnect state first -> timer stays until frame also disconnects
+    const unsubState1 = h.mgr.subscribeState(() => undefined);
+    const unsubFrame1 = h.mgr.subscribeFrames(() => undefined);
+    await new Promise((r) => setTimeout(r, 30));
+    h.resetMetrics();
+
+    h.emitPageLoad(bgTid, 'https://example.com/bg');
+    await new Promise((r) => setTimeout(r, 40));
+
+    assert.equal(h.getScreenshotCalls().length, 1, 'Immediate snapshot should capture while UI is subscribed');
+    assert.equal(
+      h.internals.tabSnapshotSettleTimers.has(bgTid),
+      true,
+      'Settle timer should be armed for background tab while UI is subscribed',
+    );
+
+    // Disconnecting state subscriber while frame subscriber is still connected keeps settle timer alive
+    unsubState1();
+    assert.equal(
+      h.internals.tabSnapshotSettleTimers.has(bgTid),
+      true,
+      'Settle timer must remain active while a frame subscriber is still connected',
+    );
+
+    // Disconnecting the last frame subscriber clears all pending settle timers immediately
+    unsubFrame1();
+    assert.equal(
+      h.internals.tabSnapshotSettleTimers.size,
+      0,
+      'Disconnecting the last UI subscriber must cancel all pending settle timers',
+    );
+
+    // Wait past the 750ms settle window to confirm no further screenshot fires
+    await new Promise((r) => setTimeout(r, 900));
+    assert.equal(
+      h.getScreenshotCalls().length,
+      1,
+      'No settle capture may fire after the last UI subscriber disconnects',
+    );
+
+    // 2. Reverse order: disconnect frame first, then state -> cancels pending settle timers immediately
+    const unsubState2 = h.mgr.subscribeState(() => undefined);
+    const unsubFrame2 = h.mgr.subscribeFrames(() => undefined);
+    await new Promise((r) => setTimeout(r, 30));
+    h.resetMetrics();
+
+    h.emitPageLoad(bgTid, 'https://example.com/bg-2');
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(h.getScreenshotCalls().length, 1);
+    assert.equal(h.internals.tabSnapshotSettleTimers.has(bgTid), true);
+
+    unsubFrame2();
+    assert.equal(
+      h.internals.tabSnapshotSettleTimers.has(bgTid),
+      true,
+      'Settle timer must remain active while a state subscriber is still connected',
+    );
+
+    unsubState2();
+    assert.equal(
+      h.internals.tabSnapshotSettleTimers.size,
+      0,
+      'Disconnecting the last state subscriber must cancel all pending settle timers',
+    );
+
+    await new Promise((r) => setTimeout(r, 900));
+    assert.equal(
+      h.getScreenshotCalls().length,
+      1,
+      'No settle capture may fire after the last state subscriber disconnects',
+    );
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('HostBrowserManager: active subscribeState subscriber captures background tab loads and emits updated snapshotSeq values', async () => {
+  const h = await createSnapshotGatingHarness();
+  try {
+    await h.mgr.newTab('https://example.com/active');
+    const bg = await h.mgr.newTab('https://example.com/background', { background: true });
+    assert.equal(bg.ok, true);
+    const bgTid = bg.tab!.id;
+
+    const seqs: number[] = [];
+    const unsubState = h.mgr.subscribeState((ev) => {
+      const tab = ev.tabs.find((t) => t.id === bgTid);
+      if (typeof tab?.snapshotSeq === 'number') {
+        seqs.push(tab.snapshotSeq);
+      }
+    });
+
+    try {
+      h.resetMetrics();
+      h.emitPageLoad(bgTid, 'https://example.com/background');
+
+      // Wait past the +750ms settle pass so both immediate and settled snapshots emit
+      await new Promise((r) => setTimeout(r, 900));
+
+      assert.ok(
+        h.getScreenshotCalls().length >= 2,
+        `Expected immediate + 750ms background captures with active state subscriber, got ${h.getScreenshotCalls().length}`,
+      );
+      const uniqueSeqs = Array.from(new Set(seqs));
+      assert.ok(
+        uniqueSeqs.length >= 2,
+        `Expected monotonically increasing snapshotSeq updates in state events, got ${JSON.stringify(seqs)}`,
+      );
+      assert.ok(
+        uniqueSeqs[uniqueSeqs.length - 1]! > uniqueSeqs[0]!,
+        'snapshotSeq must increase on subsequent background snapshot refreshes',
+      );
+    } finally {
+      unsubState();
+    }
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('HostBrowserManager: benchmark 5 headless page loads emits 0 Page.captureScreenshot calls and 0 screenshot payload bytes (down from 15)', async () => {
+  // Realistic ~48 KB JPEG payload to measure CDP WebSocket bytes saved
+  const realisticJpeg = Buffer.concat([
+    Buffer.from([0xff, 0xd8, 0xff, 0xe0]),
+    Buffer.alloc(48 * 1024, 0x42),
+    Buffer.from([0xff, 0xd9]),
+  ]);
+  const h = await createSnapshotGatingHarness(realisticJpeg);
+  try {
+    const tabs: Array<{ tid: string; url: string }> = [];
+    for (let i = 1; i <= 5; i += 1) {
+      const url = `https://example.com/bench-${i}`;
+      const res = await h.mgr.newTab(url, { background: i > 1 });
+      assert.equal(res.ok, true);
+      tabs.push({ tid: res.tab!.id, url });
+    }
+    h.resetMetrics();
+
+    for (const { tid, url } of tabs) {
+      h.emitPageLoad(tid, url);
+    }
+
+    // Wait past all settle windows (0ms, +750ms, +2200ms)
+    await new Promise((r) => setTimeout(r, 2_500));
+
+    assert.equal(
+      h.getScreenshotCalls().length,
+      0,
+      '5 headless page loads must emit 0 Page.captureScreenshot calls (previously 15)',
+    );
+    assert.equal(
+      h.getScreenshotResponseBytes(),
+      0,
+      '5 headless page loads must transfer 0 bytes of unrequested screenshot CDP payloads',
+    );
+    assert.equal(h.internals.tabSnapshotSettleTimers.size, 0);
+  } finally {
+    await h.cleanup();
+  }
+});

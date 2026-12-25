@@ -1419,6 +1419,10 @@ export class HostBrowserManager {
     return out;
   }
 
+  private hasUiSubscribers(): boolean {
+    return this.stateSubscribers.size > 0 || this.frameSubscribers.size > 0;
+  }
+
   private clearTabSnapshotSettleTimer(targetId: string): void {
     const existing = this.tabSnapshotSettleTimers.get(targetId);
     if (existing !== undefined) {
@@ -1427,7 +1431,15 @@ export class HostBrowserManager {
     }
   }
 
+  private clearAllTabSnapshotSettleTimers(): void {
+    for (const timer of this.tabSnapshotSettleTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.tabSnapshotSettleTimers.clear();
+  }
+
   private scheduleBackgroundLoadSnapshot(targetId: string): void {
+    if (!this.hasUiSubscribers()) return;
     void this.getTabSnapshot(targetId, {
       forceRefresh: !this.tabSnapshots.has(targetId),
       maxAgeMs: 450,
@@ -1437,7 +1449,9 @@ export class HostBrowserManager {
     this.clearTabSnapshotSettleTimer(targetId);
     const timer = setTimeout(() => {
       this.tabSnapshotSettleTimers.delete(targetId);
-      if (!this.isRunning() || targetId === this.screencastTargetId) return;
+      if (!this.isRunning() || !this.hasUiSubscribers() || targetId === this.screencastTargetId) {
+        return;
+      }
       const cur = this.tabs.get(targetId);
       if (!cur || !cur.url || cur.url === 'about:blank') return;
       void this.getTabSnapshot(targetId, { forceRefresh: true }).catch(() => undefined);
@@ -1446,7 +1460,9 @@ export class HostBrowserManager {
         if (this.tabSnapshotSettleTimers.get(targetId) === lateTimer) {
           this.tabSnapshotSettleTimers.delete(targetId);
         }
-        if (!this.isRunning() || targetId === this.screencastTargetId) return;
+        if (!this.isRunning() || !this.hasUiSubscribers() || targetId === this.screencastTargetId) {
+          return;
+        }
         const latest = this.tabs.get(targetId);
         if (!latest || !latest.url || latest.url === 'about:blank') return;
         void this.getTabSnapshot(targetId, { forceRefresh: true }).catch(() => undefined);
@@ -1553,7 +1569,9 @@ export class HostBrowserManager {
   subscribeState(cb: (state: HostBrowserStateEvent) => void): () => void {
     this.stateSubscribers.add(cb);
     return () => {
-      this.stateSubscribers.delete(cb);
+      if (this.stateSubscribers.delete(cb) && !this.hasUiSubscribers()) {
+        this.clearAllTabSnapshotSettleTimers();
+      }
     };
   }
 
@@ -1791,10 +1809,7 @@ export class HostBrowserManager {
     this.tabViewportSig.clear();
     this.tabSnapshots.clear();
     this.tabSnapshotInFlight.clear();
-    for (const timer of this.tabSnapshotSettleTimers.values()) {
-      clearTimeout(timer);
-    }
-    this.tabSnapshotSettleTimers.clear();
+    this.clearAllTabSnapshotSettleTimers();
     this.neutralizingTargets.clear();
     this.closingTargets.clear();
     this.offscreenProbeTargets.clear();
@@ -2342,6 +2357,7 @@ export class HostBrowserManager {
             this.emitState();
           }
           if (
+            this.hasUiSubscribers() &&
             tab.url &&
             tab.url !== 'about:blank' &&
             (tid !== this.screencastTargetId || !this.tabSnapshots.has(tid))
@@ -3601,6 +3617,9 @@ export class HostBrowserManager {
       if (unsubscribed) return;
       unsubscribed = true;
       this.frameSubscribers.delete(cb);
+      if (!this.hasUiSubscribers()) {
+        this.clearAllTabSnapshotSettleTimers();
+      }
       if (this.frameSubscribers.size === 0) {
         void this.syncScreencast();
         if (this.isRunning()) {

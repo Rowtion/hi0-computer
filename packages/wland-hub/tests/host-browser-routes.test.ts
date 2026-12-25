@@ -10,6 +10,7 @@ import { detectHostBrowser } from '../src/host-browser-launcher.js';
 import {
   decodeHostBrowserFrame,
   encodeHostBrowserFrame,
+  HostBrowserManager,
   validateHostBrowserNavigationUrl,
   type HostBrowserFrameEvent,
   type HostBrowserInputEvent,
@@ -2438,5 +2439,183 @@ test('host-browser-routes: signals notifyFrameSubscriberReady on send completion
     controller.close();
     await new Promise<void>((r) => wss.close(() => r()));
     await new Promise<void>((r) => httpServer.close(() => r()));
+  }
+});
+
+test('host-browser-routes: GET /api/browser/tabs/snapshot returns valid JPEG on demand for a tab loaded while headless', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-headless-route-snap-'));
+  const profileDir = join(root, 'profile');
+  const downloadsDir = join(root, 'space', 'downloads');
+  mkdirSync(profileDir, { recursive: true });
+  mkdirSync(downloadsDir, { recursive: true });
+
+  const expectedJpeg = Buffer.concat([
+    Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]),
+    Buffer.from('on-demand-headless-jpeg-payload', 'utf8'),
+    Buffer.from([0xff, 0xd9]),
+  ]);
+  const expectedJpegB64 = expectedJpeg.toString('base64');
+
+  const { WebSocketServer } = await import('ws');
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise<void>((r) => wss.once('listening', () => r()));
+  const cdpPort = (wss.address() as { port: number }).port;
+
+  let activeCdpSocket: import('ws').WebSocket | null = null;
+  let targetCounter = 0;
+  let screenshotCalls = 0;
+
+  wss.on('connection', (ws) => {
+    activeCdpSocket = ws;
+    ws.on('message', (raw) => {
+      const msg = JSON.parse(String(raw)) as {
+        id: number;
+        method: string;
+        params?: Record<string, unknown>;
+      };
+      if (msg.method === 'Page.captureScreenshot') {
+        screenshotCalls += 1;
+        ws.send(JSON.stringify({ id: msg.id, result: { data: expectedJpegB64 } }));
+        return;
+      }
+      if (msg.method === 'Target.getTargets') {
+        const infos = [];
+        for (let i = 1; i <= Math.max(1, targetCounter); i += 1) {
+          infos.push({ targetId: `T${i}`, type: 'page', title: `Tab ${i}`, url: 'about:blank' });
+        }
+        ws.send(JSON.stringify({ id: msg.id, result: { targetInfos: infos } }));
+        return;
+      }
+      if (msg.method === 'Target.createTarget') {
+        targetCounter += 1;
+        const tid = `T${targetCounter}`;
+        const sid = `S${targetCounter}`;
+        const url = typeof msg.params?.url === 'string' ? msg.params.url : 'about:blank';
+        ws.send(JSON.stringify({ id: msg.id, result: { targetId: tid } }));
+        ws.send(
+          JSON.stringify({
+            method: 'Target.attachedToTarget',
+            params: {
+              sessionId: sid,
+              targetInfo: { targetId: tid, type: 'page', title: `Tab ${targetCounter}`, url },
+              waitingForDebugger: false,
+            },
+          }),
+        );
+        return;
+      }
+      if (msg.method === 'Target.attachToTarget') {
+        const tid = String(msg.params?.targetId ?? 'T1');
+        ws.send(JSON.stringify({ id: msg.id, result: { sessionId: `S-${tid}` } }));
+        return;
+      }
+      if (msg.method === 'Page.getNavigationHistory') {
+        ws.send(
+          JSON.stringify({
+            id: msg.id,
+            result: { currentIndex: 0, entries: [{ id: 1, url: 'https://example.com', title: '' }] },
+          }),
+        );
+        return;
+      }
+      ws.send(JSON.stringify({ id: msg.id, result: {} }));
+    });
+  });
+
+  let fakeAlive = true;
+  const hostBrowser = new HostBrowserManager({
+    profileDir,
+    downloadsDir,
+    spaceDir: join(root, 'space'),
+    egressBrowserPort: 19999,
+    binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+    viewport: { width: 1280, height: 800, dpr: 1 },
+    launchImpl: async (opts) => {
+      targetCounter = 1;
+      fakeAlive = true;
+      return {
+        binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+        pid: 44556,
+        wsUrl: `ws://127.0.0.1:${cdpPort}`,
+        debugPort: cdpPort,
+        profileDir: opts.profileDir,
+        process: {} as unknown as import('node:child_process').ChildProcess,
+        isAlive: () => fakeAlive,
+        stop: async () => {
+          fakeAlive = false;
+        },
+        onExit: () => () => undefined,
+      };
+    },
+  });
+
+  const hub = await createHubServer({
+    port: 0,
+    host: '127.0.0.1',
+    hostBrowser,
+  });
+
+  try {
+    // 1. Open and finish loading a tab while headless (zero UI subscribers connected)
+    const created = await hostBrowser.newTab('https://example.com/headless-ondemand');
+    assert.equal(created.ok, true);
+    const tid = created.tab!.id;
+
+    const internals = hostBrowser as unknown as {
+      targetToSession: Map<string, string>;
+      tabSnapshots: Map<string, unknown>;
+    };
+    const sid = internals.targetToSession.get(tid);
+    assert.ok(sid, 'Expected CDP session for headless tab');
+    const cdpSocket = activeCdpSocket as import('ws').WebSocket | null;
+    assert.ok(cdpSocket, 'Expected active CDP socket');
+
+    cdpSocket.send(
+      JSON.stringify({
+        method: 'Page.frameNavigated',
+        sessionId: sid,
+        params: { frame: { id: `F-${sid}`, url: 'https://example.com/headless-ondemand' } },
+      }),
+    );
+    cdpSocket.send(
+      JSON.stringify({
+        method: 'Page.loadEventFired',
+        sessionId: sid,
+        params: { timestamp: Date.now() / 1000 },
+      }),
+    );
+    cdpSocket.send(
+      JSON.stringify({
+        method: 'Page.frameStoppedLoading',
+        sessionId: sid,
+        params: { frameId: `F-${sid}` },
+      }),
+    );
+
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(screenshotCalls, 0, 'Headless load must not proactively call Page.captureScreenshot');
+    assert.equal(internals.tabSnapshots.has(tid), false, 'No snapshot should be pre-cached while headless');
+
+    // 2. Request GET /api/browser/tabs/snapshot -> captures valid JPEG on demand
+    const snapRes = await fetch(
+      `http://127.0.0.1:${hub.port}/api/browser/tabs/snapshot?id=${encodeURIComponent(tid)}`,
+      { headers: { 'X-Hi0-Session-Token': hub.sessionToken } },
+    );
+    assert.equal(snapRes.status, 200);
+    assert.equal(snapRes.headers.get('content-type'), 'image/jpeg');
+    assert.equal(snapRes.headers.get('cache-control'), 'private, max-age=2');
+    assert.equal(snapRes.headers.get('content-length'), String(expectedJpeg.length));
+    const body = Buffer.from(await snapRes.arrayBuffer());
+    assert.equal(body[0], 0xff);
+    assert.equal(body[1], 0xd8);
+    assert.equal(body[body.length - 2], 0xff);
+    assert.equal(body[body.length - 1], 0xd9);
+    assert.deepEqual(body, expectedJpeg);
+    assert.equal(screenshotCalls, 1, 'On-demand snapshot route should trigger exactly one capture');
+  } finally {
+    await hub.close();
+    await hostBrowser.stop();
+    await new Promise<void>((r) => wss.close(() => r()));
+    rmSync(root, { recursive: true, force: true });
   }
 });
