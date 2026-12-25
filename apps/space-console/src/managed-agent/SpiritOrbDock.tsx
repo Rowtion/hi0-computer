@@ -2932,20 +2932,28 @@ export function SpiritOrbDock({
                 onPointerEnter={scheduleHoverOpen}
                 onPointerLeave={scheduleHoverClose}
               >
-                {!configured && orbHovered && !dragOffset && !visibleVoiceError ? (
+                {orbHovered &&
+                !dragOffset &&
+                !visibleVoiceError &&
+                !isAbyssOrRevealing &&
+                (!configured || !effectiveLiveVoiceActive) ? (
                   <div
                     className="hi0-spirit-dock__hover-tip"
                     role="tooltip"
                     data-placement={safePoint.tooltipPlacement}
                     data-halign={safePoint.horizontalAlign}
                   >
-                    <span
-                      className="hi0-spirit-dock__hover-dot"
-                      data-state="dormant"
-                      aria-hidden="true"
-                    />
+                    {!configured ? (
+                      <span
+                        className="hi0-spirit-dock__hover-dot"
+                        data-state="dormant"
+                        aria-hidden="true"
+                      />
+                    ) : null}
                     <span className="hi0-spirit-dock__hover-text">
-                      {t('managed.orb.dormantHoverHint')}
+                      {configured
+                        ? t('managed.orb.hoverWakeHint')
+                        : t('managed.orb.dormantHoverHint')}
                     </span>
                   </div>
                 ) : null}
@@ -3010,7 +3018,7 @@ export function SpiritOrbDock({
                   />
                 </button>
 
-                {/* Hover-only micro-satellite controls: Keyboard (`⌘K`) + System Settings (`⌘,`) */}
+                {/* Resting satellite controls on configured desktops: Keyboard (`⌘K`) + System Settings (`⌘,`) */}
                 {configured && !dragOffset && !isAbyssOrRevealing ? (
                   <button
                     type="button"
@@ -3018,7 +3026,8 @@ export function SpiritOrbDock({
                     data-satellite="keyboard"
                     data-side={microKeyboardSide}
                     data-slot="0"
-                    data-visible={String(orbHovered)}
+                    data-visible={String(!effectiveLiveVoiceActive || orbHovered)}
+                    data-resting={!effectiveLiveVoiceActive && !orbHovered ? 'true' : undefined}
                     aria-label={t('managed.orb.typeTriggerAria')}
                     title={t('managed.orb.typeTriggerAria')}
                     onFocus={scheduleHoverOpen}
@@ -3029,7 +3038,7 @@ export function SpiritOrbDock({
                       setStage('capsule');
                     }}
                   >
-                    <Keyboard size={13} strokeWidth={1.9} aria-hidden="true" />
+                    <Keyboard size={15} strokeWidth={1.8} aria-hidden="true" />
                   </button>
                 ) : null}
 
@@ -3040,7 +3049,10 @@ export function SpiritOrbDock({
                     data-satellite="settings"
                     data-side={settingsSatelliteSide}
                     data-slot={settingsSatelliteSlot}
-                    data-visible={String(orbHovered)}
+                    data-visible={String((configured && !effectiveLiveVoiceActive) || orbHovered)}
+                    data-resting={
+                      configured && !effectiveLiveVoiceActive && !orbHovered ? 'true' : undefined
+                    }
                     aria-label={t('managed.orb.settingsTriggerAria')}
                     title={t('managed.orb.settingsTriggerAria')}
                     onFocus={scheduleHoverOpen}
@@ -3055,7 +3067,7 @@ export function SpiritOrbDock({
                       }
                     }}
                   >
-                    <Settings size={13} strokeWidth={1.9} aria-hidden="true" />
+                    <Settings size={15} strokeWidth={1.8} aria-hidden="true" />
                   </button>
                 ) : null}
               </m.div>

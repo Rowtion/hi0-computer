@@ -401,3 +401,110 @@ test('GlassCard forwards disabled to GlassLayer and DesktopEntryLayer disables b
   assert.match(recededHtml, /data-entry="apps"/);
 });
 
+test('SpiritOrbDock keeps typing and settings satellites visible at rest on configured desktops and wires configured hover tooltip', async () => {
+  const { I18nProvider } = await import('../src/i18n');
+  const { SpiritOrbDock } = await import('../src/managed-agent/SpiritOrbDock');
+
+  const baseProps = {
+    visible: true,
+    session: null,
+    streaming: null,
+    lastError: null,
+    onSendPrompt: () => undefined,
+    onCancel: () => undefined,
+    onAnswerQuestion: () => undefined,
+    onCreateNewSession: () => undefined,
+    onOpenFullActivitySession: () => undefined,
+    onOpenAgentSettings: () => undefined,
+    onOpenSystemSettings: () => undefined,
+  };
+
+  // 1. Configured desktop at rest: both satellites are visible & clickable with subtle resting state
+  const configuredHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(SpiritOrbDock, {
+        ...baseProps,
+        configured: true,
+      }),
+    ),
+  );
+  assert.match(
+    configuredHtml,
+    /hi0-spirit-orb-kbd-trigger"[^>]*data-satellite="keyboard"[^>]*data-side="right"[^>]*data-slot="0"[^>]*data-visible="true"[^>]*data-resting="true"/,
+  );
+  assert.match(
+    configuredHtml,
+    /hi0-spirit-orb-settings-trigger"[^>]*data-satellite="settings"[^>]*data-side="left"[^>]*data-slot="0"[^>]*data-visible="true"[^>]*data-resting="true"/,
+  );
+  assert.match(configuredHtml, /title="(?:Type a message|文字输入) \((?:⌘|Ctrl\+)K\)"/);
+  assert.match(configuredHtml, /title="(?:Settings|设置) \((?:⌘|Ctrl\+),\)"/);
+
+  // 2. Dormant (unconfigured) desktop: keyboard trigger omitted, settings trigger hidden at rest
+  const dormantHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(SpiritOrbDock, {
+        ...baseProps,
+        configured: false,
+      }),
+    ),
+  );
+  assert.doesNotMatch(dormantHtml, /hi0-spirit-orb-kbd-trigger/);
+  assert.match(
+    dormantHtml,
+    /hi0-spirit-orb-settings-trigger"[^>]*data-visible="false"/,
+  );
+  assert.doesNotMatch(dormantHtml, /hi0-spirit-orb-settings-trigger"[^>]*data-resting="true"/);
+
+  // 3. Active live voice: satellites hide at rest so visual focus stays on the orb
+  const liveVoiceHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(SpiritOrbDock, {
+        ...baseProps,
+        configured: true,
+        liveVoiceActive: true,
+        liveVoiceStatus: 'listening',
+      }),
+    ),
+  );
+  assert.match(
+    liveVoiceHtml,
+    /hi0-spirit-orb-kbd-trigger"[^>]*data-visible="false"/,
+  );
+  assert.match(
+    liveVoiceHtml,
+    /hi0-spirit-orb-settings-trigger"[^>]*data-visible="false"/,
+  );
+
+  // 4. CSS maintains >=36px hit target and resting contrast via design tokens
+  const stageCss = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/managed-stage.css'),
+    'utf8',
+  );
+  assert.match(
+    stageCss,
+    /\.hi0-spirit-orb-kbd-trigger,\s*\.hi0-spirit-orb-settings-trigger\s*\{[^}]*width:\s*36px;[^}]*height:\s*36px;/,
+  );
+  assert.match(
+    stageCss,
+    /\.hi0-spirit-orb-kbd-trigger\[data-resting='true'\],\s*\.hi0-spirit-orb-settings-trigger\[data-resting='true'\]\s*\{[^}]*opacity:\s*0\.82;/,
+  );
+
+  // 5. Configured hover tooltip uses managed.orb.hoverWakeHint and stays gated off during drag/error/reveal
+  const dockSrc = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/SpiritOrbDock.tsx'),
+    'utf8',
+  );
+  assert.match(dockSrc, /t\('managed\.orb\.hoverWakeHint'\)/);
+  assert.match(
+    dockSrc,
+    /orbHovered\s*&&\s*!dragOffset\s*&&\s*!visibleVoiceError\s*&&\s*!isAbyssOrRevealing/,
+  );
+});
+
+
