@@ -1684,12 +1684,17 @@ test('Wave 1 HostBrowserManager: switchProfileDir, idle shutdown timer, screenca
     await new Promise((r) => setTimeout(r, 30));
     assert.equal(receivedFrames.length, 1);
 
-    // 2. All-tab viewport sync: resizeViewport updates BOTH active tab AND background tab
+    // 2. Lazy background tab viewport sync: resizeViewport updates ONLY the active tab immediately;
+    //    background tabs sync lazily when activated or captured.
     const metricsBefore = cdpSent.filter((c) => c.method === 'Emulation.setDeviceMetricsOverride').length;
     await mgr.resizeViewport(1024, 900, 2);
     const metricsAfter = cdpSent.filter((c) => c.method === 'Emulation.setDeviceMetricsOverride').slice(metricsBefore);
     const updatedSessions = new Set(metricsAfter.map((c) => c.sessionId));
-    assert.ok(updatedSessions.size >= 2, `Expected both active and background tabs resized, got sessions: ${[...updatedSessions].join(',')}`);
+    assert.deepEqual(
+      [...updatedSessions],
+      [activeSid],
+      `Expected only active tab resized synchronously, got sessions: ${[...updatedSessions].join(',')}`,
+    );
 
     // 3. Idle shutdown timer: while frame subscriber is attached, browser stays alive past idleShutdownMs;
     //    once unsubscribed, browser automatically shuts down after idleShutdownMs!
@@ -3003,6 +3008,455 @@ test('HostBrowserManager: notifyFrameSubscriberReady wakes deferred CDP ACKs imm
     await mgr.stop();
     // 5. Stopped browser edge case: safe no-op
     mgr.notifyFrameSubscriberReady();
+  } finally {
+    await mgr.stop();
+    await new Promise<void>((r) => wss.close(() => r()));
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('HostBrowserManager: resizeViewport updates only active tab across 5 background tabs and lazily syncs on activateTab and captureScreenshot', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-hb-lazy-tabs-'));
+  const profileDir = join(root, 'profile');
+  const downloadsDir = join(root, 'downloads');
+  mkdirSync(profileDir, { recursive: true });
+  mkdirSync(downloadsDir, { recursive: true });
+
+  const cdpSent: Array<{ method: string; sessionId?: string; params?: Record<string, unknown> }> = [];
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise<void>((resolve) => wss.once('listening', () => resolve()));
+  const cdpPort = (wss.address() as AddressInfo).port;
+
+  let nextTargetNum = 1;
+  const targetInfos: Array<{ targetId: string; type: string; title: string; url: string }> = [
+    { targetId: 'T1', type: 'page', title: 'New Tab', url: 'about:blank' },
+  ];
+
+  wss.on('connection', (ws) => {
+    ws.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString()) as {
+        id: number;
+        method: string;
+        sessionId?: string;
+        params?: Record<string, unknown>;
+      };
+      cdpSent.push({ method: msg.method, sessionId: msg.sessionId, params: msg.params });
+
+      if (msg.method === 'Target.getTargets') {
+        ws.send(JSON.stringify({ id: msg.id, result: { targetInfos } }));
+        return;
+      }
+      if (msg.method === 'Target.createTarget') {
+        nextTargetNum += 1;
+        const tid = `T${nextTargetNum}`;
+        const sid = `S${nextTargetNum}`;
+        const info = { targetId: tid, type: 'page', title: `Tab ${nextTargetNum}`, url: String(msg.params?.url ?? 'about:blank') };
+        targetInfos.push(info);
+        ws.send(JSON.stringify({ id: msg.id, result: { targetId: tid } }));
+        ws.send(
+          JSON.stringify({
+            method: 'Target.attachedToTarget',
+            params: { sessionId: sid, targetInfo: info, waitingForDebugger: false },
+          }),
+        );
+        return;
+      }
+      if (msg.method === 'Target.attachToTarget') {
+        const tid = String(msg.params?.targetId ?? 'T1');
+        const sid = tid.replace(/^T/, 'S');
+        const info = targetInfos.find((t) => t.targetId === tid) ?? {
+          targetId: tid,
+          type: 'page',
+          title: tid,
+          url: 'https://example.com/',
+        };
+        ws.send(JSON.stringify({ id: msg.id, result: { sessionId: sid } }));
+        ws.send(
+          JSON.stringify({
+            method: 'Target.attachedToTarget',
+            params: { sessionId: sid, targetInfo: info, waitingForDebugger: false },
+          }),
+        );
+        return;
+      }
+      if (msg.method === 'Page.captureScreenshot') {
+        ws.send(JSON.stringify({ id: msg.id, result: { data: Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString('base64') } }));
+        return;
+      }
+      ws.send(JSON.stringify({ id: msg.id, result: {} }));
+    });
+  });
+
+  const mgr = new HostBrowserManager({
+    profileDir,
+    downloadsDir,
+    spaceDir: join(root, 'space'),
+    egressBrowserPort: 19999,
+    binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+    viewport: { width: 1280, height: 800, dpr: 1 },
+    launchImpl: async (opts) => ({
+      binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+      pid: 41001,
+      wsUrl: `ws://127.0.0.1:${cdpPort}`,
+      debugPort: cdpPort,
+      profileDir: opts.profileDir,
+      process: {} as unknown as import('node:child_process').ChildProcess,
+      isAlive: () => true,
+      stop: async () => undefined,
+      onExit: () => () => undefined,
+    }),
+  });
+
+  try {
+    // Open 1 active tab + 5 attached background tabs (T1..T6, active = T6)
+    await mgr.newTab('https://example.com/1');
+    for (let i = 2; i <= 6; i++) {
+      await mgr.newTab(`https://example.com/${i}`);
+    }
+    assert.equal(mgr.getStatus().activeTabId, 'T6');
+    assert.equal(mgr.getStatus().tabCount, 6);
+
+    // Resize: must send Emulation.setDeviceMetricsOverride ONLY to the active tab (S6)
+    const beforeResizeIdx = cdpSent.length;
+    await mgr.resizeViewport(1024, 720, 2);
+    const resizeMetrics = cdpSent
+      .slice(beforeResizeIdx)
+      .filter((c) => c.method === 'Emulation.setDeviceMetricsOverride');
+    assert.equal(resizeMetrics.length, 1, 'resizeViewport must update only the active tab');
+    assert.equal(resizeMetrics[0]!.sessionId, 'S6');
+    assert.equal(resizeMetrics[0]!.params?.width, 1024);
+    assert.equal(resizeMetrics[0]!.params?.height, 720);
+    assert.equal(resizeMetrics[0]!.params?.deviceScaleFactor, 2);
+
+    // captureScreenshot on outdated background tab T2 must apply Emulation.setDeviceMetricsOverride BEFORE Page.captureScreenshot
+    const beforeShotIdx = cdpSent.length;
+    const shot1 = await mgr.captureScreenshot('T2');
+    assert.equal(shot1.ok, true);
+    const shot1Cmds = cdpSent.slice(beforeShotIdx).filter((c) => c.sessionId === 'S2');
+    const metricsIdx = shot1Cmds.findIndex((c) => c.method === 'Emulation.setDeviceMetricsOverride');
+    const captureIdx = shot1Cmds.findIndex((c) => c.method === 'Page.captureScreenshot');
+    assert.ok(metricsIdx >= 0, 'captureScreenshot must lazily sync outdated background tab viewport');
+    assert.ok(captureIdx > metricsIdx, 'Emulation.setDeviceMetricsOverride must run before Page.captureScreenshot');
+    assert.equal(shot1Cmds[metricsIdx]!.params?.width, 1024);
+    assert.equal(shot1Cmds[metricsIdx]!.params?.height, 720);
+    assert.equal(shot1Cmds[metricsIdx]!.params?.deviceScaleFactor, 2);
+
+    // Second captureScreenshot on T2 at the same viewport must NOT re-send Emulation.setDeviceMetricsOverride
+    const beforeShot2Idx = cdpSent.length;
+    const shot2 = await mgr.captureScreenshot('T2');
+    assert.equal(shot2.ok, true);
+    assert.equal(
+      cdpSent.slice(beforeShot2Idx).filter((c) => c.method === 'Emulation.setDeviceMetricsOverride').length,
+      0,
+      'Up-to-date tab must skip redundant Emulation.setDeviceMetricsOverride on captureScreenshot',
+    );
+
+    // activateTab on outdated background tab T3 must apply Emulation.setDeviceMetricsOverride before returning
+    const beforeActivateIdx = cdpSent.length;
+    const actRes = await mgr.activateTab('T3');
+    assert.equal(actRes.ok, true);
+    const actMetrics = cdpSent
+      .slice(beforeActivateIdx)
+      .filter((c) => c.method === 'Emulation.setDeviceMetricsOverride' && c.sessionId === 'S3');
+    assert.equal(actMetrics.length, 1, 'activateTab must lazily sync outdated background tab viewport');
+    assert.equal(actMetrics[0]!.params?.width, 1024);
+    assert.equal(actMetrics[0]!.params?.height, 720);
+    assert.equal(actMetrics[0]!.params?.deviceScaleFactor, 2);
+  } finally {
+    await mgr.stop();
+    await new Promise<void>((r) => wss.close(() => r()));
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('HostBrowserManager: rapid resizeViewport calls debounce into one settled screencast restart and cancel cleanly on stop', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-hb-sc-debounce-'));
+  const profileDir = join(root, 'profile');
+  const downloadsDir = join(root, 'downloads');
+  mkdirSync(profileDir, { recursive: true });
+  mkdirSync(downloadsDir, { recursive: true });
+
+  const cdpSent: Array<{ method: string; sessionId?: string; params?: Record<string, unknown> }> = [];
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise<void>((resolve) => wss.once('listening', () => resolve()));
+  const cdpPort = (wss.address() as AddressInfo).port;
+
+  wss.on('connection', (ws) => {
+    ws.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString()) as {
+        id: number;
+        method: string;
+        sessionId?: string;
+        params?: Record<string, unknown>;
+      };
+      cdpSent.push({ method: msg.method, sessionId: msg.sessionId, params: msg.params });
+      if (msg.method === 'Target.getTargets') {
+        ws.send(
+          JSON.stringify({
+            id: msg.id,
+            result: { targetInfos: [{ targetId: 'T1', type: 'page', title: 'New Tab', url: 'about:blank' }] },
+          }),
+        );
+        return;
+      }
+      if (msg.method === 'Target.createTarget') {
+        ws.send(JSON.stringify({ id: msg.id, result: { targetId: 'T1' } }));
+        return;
+      }
+      if (msg.method === 'Target.attachToTarget') {
+        ws.send(JSON.stringify({ id: msg.id, result: { sessionId: 'S1' } }));
+        ws.send(
+          JSON.stringify({
+            method: 'Target.attachedToTarget',
+            params: {
+              sessionId: 'S1',
+              targetInfo: { targetId: 'T1', type: 'page', title: 'Home', url: 'https://example.com/' },
+              waitingForDebugger: false,
+            },
+          }),
+        );
+        return;
+      }
+      ws.send(JSON.stringify({ id: msg.id, result: {} }));
+    });
+  });
+
+  const mgr = new HostBrowserManager({
+    profileDir,
+    downloadsDir,
+    spaceDir: join(root, 'space'),
+    egressBrowserPort: 19999,
+    binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+    viewport: { width: 800, height: 600, dpr: 1 },
+    launchImpl: async (opts) => ({
+      binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+      pid: 41002,
+      wsUrl: `ws://127.0.0.1:${cdpPort}`,
+      debugPort: cdpPort,
+      profileDir: opts.profileDir,
+      process: {} as unknown as import('node:child_process').ChildProcess,
+      isAlive: () => true,
+      stop: async () => undefined,
+      onExit: () => () => undefined,
+    }),
+  });
+
+  try {
+    await mgr.newTab('https://example.com/');
+    const unsub = mgr.subscribeFrames(() => undefined);
+    await new Promise((r) => setTimeout(r, 40));
+
+    const startsBefore = cdpSent.filter((c) => c.method === 'Page.startScreencast').length;
+    const stopsBefore = cdpSent.filter((c) => c.method === 'Page.stopScreencast').length;
+    assert.equal(startsBefore, 1);
+
+    // Trigger 5 rapid resizes within the debounce window
+    for (let i = 1; i <= 5; i++) {
+      await mgr.resizeViewport(800 + i * 40, 600 + i * 20, 1);
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    // Immediately after the burst, screencast should not have restarted repeatedly
+    assert.equal(
+      cdpSent.filter((c) => c.method === 'Page.startScreencast').length,
+      startsBefore,
+      'Screencast must wait until dimensions settle before restarting',
+    );
+
+    // Wait for debounce window to settle
+    await new Promise((r) => setTimeout(r, 160));
+
+    const startsAfter = cdpSent.filter((c) => c.method === 'Page.startScreencast').slice(startsBefore);
+    const stopsAfter = cdpSent.filter((c) => c.method === 'Page.stopScreencast').slice(stopsBefore);
+    assert.equal(startsAfter.length, 1, 'Rapid resizes must coalesce into exactly one Page.startScreencast');
+    assert.equal(stopsAfter.length, 1, 'Rapid resizes must coalesce into exactly one Page.stopScreencast');
+    assert.equal(startsAfter[0]!.params?.maxWidth, 1000);
+    assert.equal(startsAfter[0]!.params?.maxHeight, 700);
+
+    unsub();
+  } finally {
+    await mgr.stop();
+    await new Promise<void>((r) => wss.close(() => r()));
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('HostBrowserManager: pipelined input preserves FIFO wire order and serializes stale-session recovery without duplicate Target.attachToTarget', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-hb-input-recovery-'));
+  const profileDir = join(root, 'profile');
+  const downloadsDir = join(root, 'downloads');
+  mkdirSync(profileDir, { recursive: true });
+  mkdirSync(downloadsDir, { recursive: true });
+
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise<void>((resolve) => wss.once('listening', () => resolve()));
+  const cdpPort = (wss.address() as AddressInfo).port;
+
+  let attachCalls = 0;
+  let releaseSecondAttach: (() => void) | null = null;
+  const dispatchedOnS1: Array<{ id: number; method: string; key?: string; type?: string }> = [];
+  const dispatchedOnS2: Array<{ id: number; method: string; key?: string; type?: string }> = [];
+  const pendingS1Inputs: Array<{ id: number; ws: import('ws').WebSocket }> = [];
+
+  wss.on('connection', (ws) => {
+    ws.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString()) as {
+        id: number;
+        method: string;
+        sessionId?: string;
+        params?: Record<string, unknown>;
+      };
+
+      if (msg.method === 'Target.getTargets') {
+        ws.send(
+          JSON.stringify({
+            id: msg.id,
+            result: { targetInfos: [{ targetId: 'T1', type: 'page', title: 'New Tab', url: 'about:blank' }] },
+          }),
+        );
+        return;
+      }
+      if (msg.method === 'Target.createTarget') {
+        ws.send(JSON.stringify({ id: msg.id, result: { targetId: 'T1' } }));
+        return;
+      }
+      if (msg.method === 'Target.attachToTarget') {
+        attachCalls += 1;
+        const sid = `S${attachCalls}`;
+        if (attachCalls === 1) {
+          ws.send(JSON.stringify({ id: msg.id, result: { sessionId: sid } }));
+          ws.send(
+            JSON.stringify({
+              method: 'Target.attachedToTarget',
+              params: {
+                sessionId: sid,
+                targetInfo: { targetId: 'T1', type: 'page', title: 'Input', url: 'https://example.com/' },
+                waitingForDebugger: false,
+              },
+            }),
+          );
+          return;
+        }
+        // Hold the recovery attach briefly so concurrent failures and new sends overlap with recovery
+        releaseSecondAttach = () => {
+          ws.send(JSON.stringify({ id: msg.id, result: { sessionId: sid } }));
+          ws.send(
+            JSON.stringify({
+              method: 'Target.attachedToTarget',
+              params: {
+                sessionId: sid,
+                targetInfo: { targetId: 'T1', type: 'page', title: 'Input', url: 'https://example.com/' },
+                waitingForDebugger: false,
+              },
+            }),
+          );
+        };
+        return;
+      }
+      if (msg.method === 'Input.dispatchKeyEvent' || msg.method === 'Input.dispatchMouseEvent') {
+        if (msg.sessionId === 'S1') {
+          dispatchedOnS1.push({
+            id: msg.id,
+            method: msg.method,
+            key: typeof msg.params?.key === 'string' ? msg.params.key : undefined,
+            type: typeof msg.params?.type === 'string' ? msg.params.type : undefined,
+          });
+          pendingS1Inputs.push({ id: msg.id, ws });
+          return;
+        }
+        if (msg.sessionId === 'S2') {
+          dispatchedOnS2.push({
+            id: msg.id,
+            method: msg.method,
+            key: typeof msg.params?.key === 'string' ? msg.params.key : undefined,
+            type: typeof msg.params?.type === 'string' ? msg.params.type : undefined,
+          });
+          ws.send(JSON.stringify({ id: msg.id, result: {} }));
+          return;
+        }
+      }
+      ws.send(JSON.stringify({ id: msg.id, result: {} }));
+    });
+  });
+
+  const mgr = new HostBrowserManager({
+    profileDir,
+    downloadsDir,
+    spaceDir: join(root, 'space'),
+    egressBrowserPort: 19999,
+    binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+    launchImpl: async (opts) => ({
+      binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+      pid: 41003,
+      wsUrl: `ws://127.0.0.1:${cdpPort}`,
+      debugPort: cdpPort,
+      profileDir: opts.profileDir,
+      process: {} as unknown as import('node:child_process').ChildProcess,
+      isAlive: () => true,
+      stop: async () => undefined,
+      onExit: () => () => undefined,
+    }),
+  });
+
+  try {
+    await mgr.newTab('https://example.com/');
+    assert.equal(attachCalls, 1);
+
+    // Fire 3 concurrent pipelined inputs without awaiting the first response
+    const p1 = mgr.dispatchInput({ type: 'key', eventType: 'keyDown', key: 'a', code: 'KeyA' });
+    const p2 = mgr.dispatchInput({ type: 'key', eventType: 'keyUp', key: 'a', code: 'KeyA' });
+    const p3 = mgr.dispatchInput({ type: 'mouse', eventType: 'mousePressed', x: 50, y: 60, button: 'left' });
+
+    // Wait for all 3 to arrive on S1 in strict FIFO order
+    const s1Deadline = Date.now() + 2000;
+    while (Date.now() < s1Deadline && dispatchedOnS1.length < 3) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(dispatchedOnS1.length, 3, 'All 3 pipelined inputs must reach CDP concurrently');
+    assert.deepEqual(
+      dispatchedOnS1.map((c) => c.type),
+      ['keyDown', 'keyUp', 'mousePressed'],
+      'Pipelined inputs must be sent in strict FIFO wire order',
+    );
+    assert.ok(dispatchedOnS1[0]!.id < dispatchedOnS1[1]!.id && dispatchedOnS1[1]!.id < dispatchedOnS1[2]!.id);
+
+    // Fail all 3 with stale-session error simultaneously
+    for (const item of pendingS1Inputs) {
+      item.ws.send(
+        JSON.stringify({
+          id: item.id,
+          error: { code: -32001, message: 'Session with given id not found.' },
+        }),
+      );
+    }
+
+    // Wait for recovery to reach Target.attachToTarget (note: waitForTargetSession polls briefly before fallback attach,
+    // so speed up by waiting up to 6s — or we can check attachCalls === 2)
+    // Wait: waitForTargetSession polls for 5000ms before Target.attachToTarget fallback.
+    // Let's wait until releaseSecondAttach is set.
+    const attachDeadline = Date.now() + 7000;
+    while (Date.now() < attachDeadline && !releaseSecondAttach) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.ok(releaseSecondAttach, 'Recovery should invoke Target.attachToTarget');
+    assert.equal(attachCalls, 2, 'Concurrent stale-session failures must trigger only ONE recovery Target.attachToTarget');
+
+    // Enqueue a 4th input while recovery is in flight — it must pause until recovery finishes
+    const p4 = mgr.dispatchInput({ type: 'mouse', eventType: 'mouseReleased', x: 50, y: 60, button: 'left' });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(dispatchedOnS1.length, 3, 'New input must pause and NOT send to stale S1 while recovery is in flight');
+    assert.equal(dispatchedOnS2.length, 0, 'New input must pause until recovery attaches S2');
+
+    // Release recovery attach -> all 3 retried + 4th input should succeed on S2 with no extra attach calls
+    (releaseSecondAttach as () => void)();
+    const results = await Promise.all([p1, p2, p3, p4]);
+    assert.deepEqual(
+      results.map((r) => r.ok),
+      [true, true, true, true],
+      'All pipelined and paused inputs must succeed after single recovery',
+    );
+    assert.equal(attachCalls, 2, 'Must never duplicate Target.attachToTarget during pipelined recovery');
+    assert.equal(dispatchedOnS2.length, 4, 'All 4 inputs must be delivered on recovered session S2');
   } finally {
     await mgr.stop();
     await new Promise<void>((r) => wss.close(() => r()));
