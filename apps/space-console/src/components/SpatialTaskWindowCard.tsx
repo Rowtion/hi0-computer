@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useReducedMotion } from 'motion/react';
 import type { ControlState } from '@hi0/protocol';
 import {
@@ -28,7 +28,11 @@ import {
   resolvePixelVariantForPhase,
 } from '../agent-island/MotionPrimitives';
 import { RunCompletionRing } from '../agent-island/PhaseGlyphs';
-import { NeedsYouTray, type NeedsYouApprovalItem } from '../agent-island/NeedsYouTray';
+import {
+  NeedsYouTray,
+  countNeedsYouDecisions,
+  type NeedsYouApprovalItem,
+} from '../agent-island/NeedsYouTray';
 import type { ManagedQuestionRequest } from '../managed-agent/types';
 import type {
   BlockedAgentNotice,
@@ -41,6 +45,7 @@ import { MacScrollArea } from './MacScrollArea';
 import { OutputFileIcon } from './OutputFileIcon';
 import { OutputThumbnail } from './OutputThumbnail';
 import type { SpatialWindowPlacement } from './spatial-browser-canvas';
+import { InertLayer } from '../ui';
 import '../native-apps/hi0-activity.css';
 
 export const SPATIAL_TASK_WINDOW_CARD_ID = '__hi0_task__:active';
@@ -67,13 +72,17 @@ export interface SpatialTaskWindowData {
   ) => Promise<unknown> | void;
   takeoverReason?: string | null;
   pendingApprovals?: readonly NeedsYouApprovalItem[];
+  decidingApprovalId?: string | null;
   onDecideApproval?: (
     id: string,
     decision: 'approve' | 'deny',
   ) => Promise<unknown> | void;
   blockedNotice?: BlockedAgentNotice | null;
   blockedEgressDomain?: string | null;
+  allowingDomain?: boolean;
   onAllowDomain?: (domain: string) => void;
+  onDismissDomain?: (domain: string) => void;
+  onOpenNetworkSettings?: () => void;
   onDismissBlocked?: () => void;
   onHandback?: () => void;
   onUnlockHuman?: () => void;
@@ -291,6 +300,8 @@ export function SpatialTaskWindowCard({
     };
   }, [t, task.entries, task.liveHierarchies, task.recentOutputs, task.runId, task.startedAt, task.title]);
 
+  const activateButtonRef = useRef<HTMLButtonElement | null>(null);
+
   const runningStep = useMemo(
     () => primaryRun.allSteps.find((s) => s.status === 'running') ?? null,
     [primaryRun.allSteps],
@@ -313,13 +324,14 @@ export function SpatialTaskWindowCard({
     [primaryRun.allSteps, primaryRun.phases],
   );
 
-  const hasNeedsYou = Boolean(
-    task.pendingQuestion ||
-      task.controlState === 'AWAITING_HUMAN' ||
-      (task.blockedNotice && task.controlState === 'HUMAN_TAKEOVER') ||
-      task.blockedEgressDomain ||
-      (task.pendingApprovals && task.pendingApprovals.length > 0),
-  );
+  const hasNeedsYou =
+    countNeedsYouDecisions({
+      pendingQuestion: task.pendingQuestion ?? null,
+      awaitingHuman: task.controlState === 'AWAITING_HUMAN',
+      blockedNotice: task.controlState === 'HUMAN_TAKEOVER' ? task.blockedNotice ?? null : null,
+      blockedEgressDomain: task.blockedEgressDomain ?? null,
+      pendingApprovals: task.pendingApprovals ?? [],
+    }) > 0;
 
   const cleanThought = useMemo(
     () => (task.running ? formatCleanThoughtSnippet(task.liveThought, 240) : null),
@@ -456,7 +468,12 @@ export function SpatialTaskWindowCard({
       </header>
 
       <div className="hi0-spatial-task-window__body">
-        {hasNeedsYou ? (
+        <InertLayer
+          active={!stripFocused}
+          fallbackFocusRef={activateButtonRef}
+          className="hi0-spatial-task-window__content"
+        >
+          {hasNeedsYou ? (
           <div className="hi0-spatial-task-window__needs-you">
             <NeedsYouTray
               pendingQuestion={task.pendingQuestion ?? null}
@@ -476,8 +493,12 @@ export function SpatialTaskWindowCard({
               }}
               onDismissBlocked={() => task.onDismissBlocked?.()}
               blockedEgressDomain={task.blockedEgressDomain ?? null}
+              allowingDomain={Boolean(task.allowingDomain)}
               onAllowDomain={task.onAllowDomain}
+              onDismissDomain={task.onDismissDomain}
+              onOpenNetworkSettings={task.onOpenNetworkSettings}
               pendingApprovals={task.pendingApprovals ?? []}
+              decidingApprovalId={task.decidingApprovalId ?? null}
               onDecideApproval={task.onDecideApproval}
             />
           </div>
@@ -613,9 +634,11 @@ export function SpatialTaskWindowCard({
             </section>
           </div>
         </MacScrollArea>
+        </InertLayer>
 
         {!stripFocused ? (
           <button
+            ref={activateButtonRef}
             type="button"
             className="hi0-wayland-spatial-card__activate"
             aria-label={primaryRun.title}

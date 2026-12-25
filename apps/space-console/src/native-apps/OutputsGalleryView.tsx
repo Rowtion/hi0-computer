@@ -4,12 +4,14 @@ import {
   CheckSquare,
   Download,
   FolderOutput,
+  Plus,
   RotateCcw,
   Search,
   Trash2,
   X,
 } from 'lucide-react';
 import { OutputFileIcon } from '../components/OutputFileIcon';
+import { OutputThumbnail } from '../components/OutputThumbnail';
 import type { QuickLookOriginRect } from '../components/SpaceQuickLookOverlay';
 import { useI18n } from '../i18n';
 import { extractFileExtension } from '../lib/file-types';
@@ -29,7 +31,15 @@ import {
   type OutputTimeRange,
 } from '../lib/outputs-model';
 import type { LiveWorkspaceOutput } from '../types/activity';
-import { Button, Dialog, DialogContent, EmptyState, useLiveAnnouncer } from '../ui';
+import {
+  Button,
+  Dialog,
+  DialogContent,
+  EmptyState,
+  Tabs,
+  ToggleButton,
+  useLiveAnnouncer,
+} from '../ui';
 import { formatByteSize, formatFullTimestamp } from './activity-helpers';
 import './outputs-gallery.css';
 
@@ -43,6 +53,7 @@ export interface OutputsGalleryViewProps {
     siblings?: LiveWorkspaceOutput[],
     originRect?: QuickLookOriginRect | null,
   ) => void;
+  onCreateSession?: () => void;
 }
 
 const CATEGORY_ORDER: readonly OutputCategoryFilter[] = [
@@ -76,6 +87,7 @@ export function OutputsGalleryView({
   defaultFilters,
   defaultSelectionMode = false,
   onOpenOutput,
+  onCreateSession,
 }: OutputsGalleryViewProps) {
   const { t, tp } = useI18n();
   const { announce } = useLiveAnnouncer();
@@ -87,7 +99,6 @@ export function OutputsGalleryView({
   }));
   const [selectionMode, setSelectionMode] = useState(defaultSelectionMode);
   const [selectedRels, setSelectedRels] = useState<string[]>([]);
-  const [failedThumbs, setFailedThumbs] = useState<Record<string, boolean>>({});
   const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
   const [bulkDeletingMode, setBulkDeletingMode] = useState<'gallery' | 'disk' | null>(null);
   const [bulkDeleteError, setBulkDeleteError] = useState<string | null>(null);
@@ -249,35 +260,35 @@ export function OutputsGalleryView({
   };
 
   return (
-    <div className="hi0-og-shell" data-selection-mode={selectionMode ? 'true' : 'false'}>
+    <Tabs.Root
+      value={filters.category}
+      onValueChange={(next) =>
+        setFilters((prev) => ({ ...prev, category: next as OutputCategoryFilter }))
+      }
+      className="hi0-og-shell"
+      data-selection-mode={selectionMode ? 'true' : 'false'}
+    >
       <div className="hi0-og-controls">
         <div className="hi0-og-controls__row">
-          <div
-            className="hi0-og-categories"
-            role="tablist"
-            aria-label={t('apps.files')}
-          >
+          <Tabs.List className="hi0-og-categories" aria-label={t('apps.files')}>
             {CATEGORY_ORDER.map((cat) => {
               const count = categoryCounts[cat];
               const active = filters.category === cat;
               if (cat !== 'all' && count === 0 && !active) return null;
               return (
-                <button
+                <Tabs.Trigger
                   key={cat}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
+                  value={cat}
                   className="hi0-og-cat-pill"
                   data-category={cat}
                   data-active={active ? 'true' : 'false'}
-                  onClick={() => setFilters((prev) => ({ ...prev, category: cat }))}
                 >
                   <span>{categoryLabel(cat)}</span>
                   <span className="hi0-og-cat-pill__count tabular-nums">{count}</span>
-                </button>
+                </Tabs.Trigger>
               );
             })}
-          </div>
+          </Tabs.List>
 
           <div className="hi0-og-filters">
             <div className="hi0-og-search">
@@ -294,7 +305,7 @@ export function OutputsGalleryView({
               {filters.query ? (
                 <button
                   type="button"
-                  className="hi0-og-search__clear"
+                  className="hi0-og-search__clear hi0-icon-hit-24"
                   aria-label={t('desktop.launcher.clearSearchAria')}
                   onClick={() => setFilters((prev) => ({ ...prev, query: '' }))}
                 >
@@ -452,12 +463,26 @@ export function OutputsGalleryView({
         ) : null}
       </div>
 
-      <div className="hi0-og-scroll">
+      <Tabs.Content value={filters.category} className="hi0-og-scroll">
         {totalNonDir === 0 ? (
           <div className="hi0-og-empty">
             <EmptyState
               icon={<FolderOutput size={24} strokeWidth={1.6} />}
               title={t('outputs.empty.declared')}
+              description={t('outputs.empty.declaredHint')}
+              action={
+                onCreateSession ? (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    data-action="create-session-empty"
+                    onClick={onCreateSession}
+                  >
+                    <Plus size={13} aria-hidden="true" />
+                    <span>{t('activity.managed.newSession')}</span>
+                  </Button>
+                ) : undefined
+              }
             />
           </div>
         ) : items.length === 0 ? (
@@ -484,45 +509,23 @@ export function OutputsGalleryView({
             {items.map((item) => {
               const rel = normalizeWorkspaceRel(item.path);
               const isSelected = selectedRelSet.has(rel);
-              const isImg = isImageOutputItem(item) && !failedThumbs[rel];
+              const isImg = isImageOutputItem(item);
               const displayTitle = item.title?.trim() || item.name;
               const extBadge =
                 extractFileExtension(item.name).replace(/^\./, '').toUpperCase() || 'FILE';
               const agentLabel = item.ownerDisplayName?.trim() || ownerFallback;
               const ts = item.mtimeMs || item.createdAtMs || 0;
 
-              return (
-                <button
-                  key={item.path}
-                  type="button"
-                  role="listitem"
-                  className="hi0-og-card"
-                  data-output-path={rel}
-                  data-selected={isSelected ? 'true' : undefined}
-                  aria-pressed={selectionMode ? isSelected : undefined}
-                  onClick={(ev) => {
-                    if (selectionMode) {
-                      toggleSelectRel(rel);
-                      return;
-                    }
-                    const rect = ev.currentTarget.getBoundingClientRect();
-                    onOpenOutput(item.path, items, {
-                      left: rect.left,
-                      top: rect.top,
-                      width: rect.width,
-                      height: rect.height,
-                    });
-                  }}
-                >
+              const cardContent = (
+                <>
                   <div className="hi0-og-card__preview">
                     {isImg ? (
-                      <img
+                      <OutputThumbnail
                         src={buildOutputThumbUrl(item.previewPath || item.path, item.mtimeMs, 420)}
+                        name={item.name}
                         alt={displayTitle}
-                        loading="lazy"
-                        decoding="async"
-                        className="hi0-og-card__img"
-                        onError={() => setFailedThumbs((prev) => ({ ...prev, [rel]: true }))}
+                        iconSize={34}
+                        imgClassName="hi0-og-card__img"
                       />
                     ) : (
                       <div className="hi0-og-card__icon-stage">
@@ -562,12 +565,46 @@ export function OutputsGalleryView({
                       ) : null}
                     </div>
                   </div>
-                </button>
+                </>
+              );
+
+              return (
+                <div key={item.path} role="listitem" className="hi0-og-card-item">
+                  {selectionMode ? (
+                    <ToggleButton
+                      pressed={isSelected}
+                      className="hi0-og-card"
+                      data-output-path={rel}
+                      data-selected={isSelected ? 'true' : undefined}
+                      onClick={() => toggleSelectRel(rel)}
+                    >
+                      {cardContent}
+                    </ToggleButton>
+                  ) : (
+                    <button
+                      type="button"
+                      className="hi0-og-card"
+                      data-output-path={rel}
+                      data-selected={isSelected ? 'true' : undefined}
+                      onClick={(ev) => {
+                        const rect = ev.currentTarget.getBoundingClientRect();
+                        onOpenOutput(item.path, items, {
+                          left: rect.left,
+                          top: rect.top,
+                          width: rect.width,
+                          height: rect.height,
+                        });
+                      }}
+                    >
+                      {cardContent}
+                    </button>
+                  )}
+                </div>
               );
             })}
           </div>
         )}
-      </div>
+      </Tabs.Content>
 
       <Dialog
         open={bulkDeleteOpen}
@@ -621,6 +658,6 @@ export function OutputsGalleryView({
           </div>
         </DialogContent>
       </Dialog>
-    </div>
+    </Tabs.Root>
   );
 }

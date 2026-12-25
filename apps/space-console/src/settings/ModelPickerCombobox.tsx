@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Brain, Check, ChevronDown, Eye, RefreshCw, Search, X } from 'lucide-react';
-import { Badge, Button } from '../ui';
+import { Badge, Button, Combobox } from '../ui';
 import { useI18n } from '../i18n';
 import {
   formatContextWindowTag,
@@ -20,6 +20,7 @@ export interface ModelPickerComboboxProps {
   onFetchModels?: () => void | Promise<unknown>;
   defaultOpen?: boolean;
   compactTrigger?: boolean;
+  hideLabel?: boolean;
 }
 
 interface PortalPosition {
@@ -69,10 +70,10 @@ export function ModelPickerCombobox({
   onFetchModels,
   defaultOpen = false,
   compactTrigger = false,
+  hideLabel = false,
 }: ModelPickerComboboxProps) {
   const { t } = useI18n();
   const triggerId = useId();
-  const listboxId = useId();
   const rootRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
@@ -81,8 +82,8 @@ export function ModelPickerCombobox({
 
   const [open, setOpen] = useState(defaultOpen);
   const [query, setQuery] = useState('');
-  const [highlightIdx, setHighlightIdx] = useState(0);
   const [portalPos, setPortalPos] = useState<PortalPosition | null>(null);
+  const effectiveLabel = label.trim() || t('settings.agent.modelSearchPlaceholder');
 
   const activeInfo = useMemo(() => {
     const clean = value.trim();
@@ -163,10 +164,6 @@ export function ModelPickerCombobox({
     );
   }, []);
 
-  useEffect(() => {
-    setHighlightIdx(0);
-  }, [trimmedQuery, open]);
-
   useLayoutEffect(() => {
     if (!open || typeof window === 'undefined') {
       setPortalPos(null);
@@ -222,14 +219,6 @@ export function ModelPickerCombobox({
     };
   }, [open, updatePortalPosition]);
 
-  useEffect(() => {
-    if (!open || !listRef.current) return;
-    const highlighted = listRef.current.querySelector<HTMLElement>(
-      '[data-highlighted="true"]',
-    );
-    highlighted?.scrollIntoView({ block: 'nearest' });
-  }, [highlightIdx, open]);
-
   const handleSelectModel = (nextModelId: string) => {
     const clean = nextModelId.trim();
     if (!clean) return;
@@ -269,9 +258,8 @@ export function ModelPickerCombobox({
       <div className="hi0-mpick__head">
         <div className="hi0-mpick__search-wrap">
           <Search size={13.5} className="hi0-mpick__search-ico" aria-hidden="true" />
-          <input
+          <Combobox.Input
             ref={searchInputRef}
-            type="text"
             className="hi0-mpick__search-input"
             value={query}
             placeholder={t('settings.agent.modelSearchPlaceholder')}
@@ -279,55 +267,11 @@ export function ModelPickerCombobox({
             spellCheck={false}
             autoComplete="off"
             onChange={(ev) => setQuery(ev.target.value)}
-            onKeyDown={(ev) => {
-              if (ev.key === 'Escape') {
-                ev.preventDefault();
-                ev.stopPropagation();
-                setOpen(false);
-                triggerRef.current?.focus({ preventScroll: true });
-                return;
-              }
-              if (ev.key === 'ArrowDown') {
-                ev.preventDefault();
-                if (optionItems.length > 0) {
-                  setHighlightIdx((idx) => (idx + 1) % optionItems.length);
-                }
-                return;
-              }
-              if (ev.key === 'ArrowUp') {
-                ev.preventDefault();
-                if (optionItems.length > 0) {
-                  setHighlightIdx((idx) => (idx - 1 + optionItems.length) % optionItems.length);
-                }
-                return;
-              }
-              if (ev.key === 'Home') {
-                ev.preventDefault();
-                setHighlightIdx(0);
-                return;
-              }
-              if (ev.key === 'End') {
-                ev.preventDefault();
-                if (optionItems.length > 0) {
-                  setHighlightIdx(optionItems.length - 1);
-                }
-                return;
-              }
-              if (ev.key === 'Enter' && !ev.nativeEvent.isComposing) {
-                ev.preventDefault();
-                const picked = optionItems[highlightIdx];
-                if (picked) {
-                  handleSelectModel(picked.id);
-                } else if (trimmedQuery) {
-                  handleSelectModel(trimmedQuery);
-                }
-              }
-            }}
           />
           {query ? (
             <button
               type="button"
-              className="hi0-mpick__clear"
+              className="hi0-mpick__clear hi0-icon-hit-24"
               aria-label={t('desktop.launcher.clearSearchAria')}
               onClick={() => {
                 setQuery('');
@@ -364,11 +308,9 @@ export function ModelPickerCombobox({
         </div>
       ) : null}
 
-      <div
+      <Combobox.List
         ref={listRef}
-        id={listboxId}
-        role="listbox"
-        aria-label={label}
+        label={effectiveLabel}
         className="hi0-mpick__list"
         style={portalPos ? { maxHeight: `${portalPos.listMaxHeight}px` } : undefined}
       >
@@ -377,18 +319,14 @@ export function ModelPickerCombobox({
         ) : (
           optionItems.map((item, idx) => {
             const selected = item.id === value.trim();
-            const highlighted = idx === highlightIdx;
 
             return (
-              <button
+              <Combobox.Option
                 key={`${item.kind}:${item.id}`}
-                type="button"
-                role="option"
-                aria-selected={selected}
-                data-highlighted={highlighted ? 'true' : 'false'}
+                index={idx}
+                selected={selected}
                 data-custom-option={item.kind === 'custom' ? 'true' : undefined}
                 className="hi0-mpick__option"
-                onMouseEnter={() => setHighlightIdx(idx)}
                 onClick={() => handleSelectModel(item.id)}
               >
                 <span className="hi0-mpick__opt-left">
@@ -410,62 +348,78 @@ export function ModelPickerCombobox({
                 </span>
 
                 <ModelCapabilityBadges info={item.info} />
-              </button>
+              </Combobox.Option>
             );
           })
         )}
-      </div>
+      </Combobox.List>
     </div>
   ) : null;
 
   return (
-    <div className="hi0-mpick" ref={rootRef}>
-      <label className="hi0-mpick__label" htmlFor={triggerId}>
-        {label}
-      </label>
-
-      <button
-        ref={triggerRef}
-        id={triggerId}
-        type="button"
-        role="combobox"
-        aria-expanded={open}
-        aria-haspopup="listbox"
-        aria-controls={listboxId}
-        className="hi0-mpick__trigger"
-        data-open={open ? 'true' : 'false'}
-        onClick={() => setOpen((prev) => !prev)}
-        onKeyDown={(ev) => {
-          if (ev.key === 'ArrowDown' && !open) {
-            ev.preventDefault();
-            setOpen(true);
-          } else if (ev.key === 'Escape' && open) {
-            ev.preventDefault();
-            ev.stopPropagation();
-            setOpen(false);
-          }
-        }}
-      >
-        <span
-          className={
-            value.trim() ? 'hi0-mpick__value' : 'hi0-mpick__value hi0-mpick__value--placeholder'
-          }
+    <Combobox.Root
+      open={open}
+      itemCount={optionItems.length}
+      resetKey={trimmedQuery}
+      onSelectIndex={(idx) => {
+        const picked = optionItems[idx];
+        if (picked) {
+          handleSelectModel(picked.id);
+        } else if (trimmedQuery) {
+          handleSelectModel(trimmedQuery);
+        }
+      }}
+      onDismiss={() => {
+        setOpen(false);
+        triggerRef.current?.focus({ preventScroll: true });
+      }}
+    >
+      <div className="hi0-mpick" ref={rootRef}>
+        <label
+          className={hideLabel ? 'hi0-sr-only' : 'hi0-mpick__label'}
+          htmlFor={triggerId}
         >
-          {value.trim() || placeholder}
-        </span>
+          {effectiveLabel}
+        </label>
 
-        <span className="hi0-mpick__trigger-right">
-          {!compactTrigger && activeInfo ? <ModelCapabilityBadges info={activeInfo} /> : null}
-          <ChevronDown
-            size={14}
-            strokeWidth={1.9}
-            className="hi0-mpick__chevron"
-            aria-hidden="true"
-          />
-        </span>
-      </button>
+        <Combobox.Trigger
+          ref={triggerRef}
+          id={triggerId}
+          className="hi0-mpick__trigger"
+          data-open={open ? 'true' : 'false'}
+          onClick={() => setOpen((prev) => !prev)}
+          onKeyDown={(ev) => {
+            if (ev.key === 'ArrowDown' && !open) {
+              ev.preventDefault();
+              setOpen(true);
+            } else if (ev.key === 'Escape' && open) {
+              ev.preventDefault();
+              ev.stopPropagation();
+              setOpen(false);
+            }
+          }}
+        >
+          <span
+            className={
+              value.trim() ? 'hi0-mpick__value' : 'hi0-mpick__value hi0-mpick__value--placeholder'
+            }
+          >
+            {value.trim() || placeholder}
+          </span>
 
-      {popoverNode ? (canPortal ? createPortal(popoverNode, document.body) : popoverNode) : null}
-    </div>
+          <span className="hi0-mpick__trigger-right">
+            {!compactTrigger && activeInfo ? <ModelCapabilityBadges info={activeInfo} /> : null}
+            <ChevronDown
+              size={14}
+              strokeWidth={1.9}
+              className="hi0-mpick__chevron"
+              aria-hidden="true"
+            />
+          </span>
+        </Combobox.Trigger>
+
+        {popoverNode ? (canPortal ? createPortal(popoverNode, document.body) : popoverNode) : null}
+      </div>
+    </Combobox.Root>
   );
 }

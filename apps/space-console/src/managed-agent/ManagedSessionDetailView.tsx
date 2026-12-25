@@ -271,7 +271,7 @@ const ToolTracesList = memo(function ToolTracesList({
                       <IconButton
                         size="sm"
                         variant="ghost"
-                        className="hi0-msess__io-copy"
+                        className="hi0-msess__io-copy hi0-icon-hit-24"
                         aria-label={
                           copiedKeys[`in:${tr.callId}`]
                             ? t('common.copied')
@@ -299,7 +299,7 @@ const ToolTracesList = memo(function ToolTracesList({
                       <IconButton
                         size="sm"
                         variant="ghost"
-                        className="hi0-msess__io-copy"
+                        className="hi0-msess__io-copy hi0-icon-hit-24"
                         aria-label={
                           copiedKeys[`out:${tr.callId}`]
                             ? t('common.copied')
@@ -681,7 +681,7 @@ export function ManagedSessionDetailView({
             onAnswer={async (requestId, answers) => {
               setSubmittingQuestion(true);
               try {
-                await onAnswerQuestion(requestId, answers, 'answered', session.id);
+                return await onAnswerQuestion(requestId, answers, 'answered', session.id);
               } finally {
                 setSubmittingQuestion(false);
               }
@@ -689,7 +689,7 @@ export function ManagedSessionDetailView({
             onDecline={async (requestId) => {
               setSubmittingQuestion(true);
               try {
-                await onAnswerQuestion(requestId, {}, 'declined', session.id);
+                return await onAnswerQuestion(requestId, {}, 'declined', session.id);
               } finally {
                 setSubmittingQuestion(false);
               }

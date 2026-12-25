@@ -11,7 +11,8 @@ import {
   Pin,
   X,
 } from 'lucide-react';
-import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { DropdownMenu } from '../ui';
 import { useI18n } from '../i18n';
 import { useActionFeedback } from '../lib/action-feedback';
 import { useCopyFeedback } from '../lib/clipboard';
@@ -45,6 +46,7 @@ import {
 } from '../managed-agent/useDesktopCustomization';
 import { type SpatialWindowPlacement } from './spatial-browser-canvas';
 import { isIsolatedPreviewOriginUrl } from './SpaceQuickLookOverlay';
+import { InertLayer } from '../ui';
 
 export type DeliverableCardSize = Hi0UiCardSize;
 
@@ -204,8 +206,6 @@ export function SpatialDeliverableCard({
 }: SpatialDeliverableCardProps) {
   const { t } = useI18n();
   const actions = useIntelligentUiActions();
-  const menuId = useId();
-  const menuTriggerId = `${menuId}-trigger`;
   const { notifyWarning } = useActionFeedback();
   const [saving, setSaving] = useState(false);
   const [pinnedFeedback, setPinnedFeedback] = useState(false);
@@ -214,8 +214,8 @@ export function SpatialDeliverableCard({
   const [fetchedPreviewUrl, setFetchedPreviewUrl] = useState<string | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const appFrameRef = useRef<HTMLIFrameElement | null>(null);
+  const activateCoverRef = useRef<HTMLButtonElement | null>(null);
   const menuTriggerRef = useRef<HTMLButtonElement | null>(null);
-  const menuPanelRef = useRef<HTMLDivElement | null>(null);
   const pinTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -346,17 +346,12 @@ export function SpatialDeliverableCard({
     }
   }, []);
 
-  // Dismiss overflow menu on outside click / focus loss / Escape; Escape when menu is closed exits focused view
+  // Escape when overflow menu is closed exits focused view (when menu is open, Radix DropdownMenu handles Escape in both tile and focused views)
   useEffect(() => {
     if (isTile || typeof window === 'undefined') return;
     const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key !== 'Escape') return;
-      if (menuOpen) {
-        ev.preventDefault();
-        ev.stopPropagation();
-        closeOverflowMenu(true);
-        return;
-      }
+      if (ev.key !== 'Escape' || ev.defaultPrevented) return;
+      if (menuOpen) return;
       // Avoid hijacking Escape if user is typing in a table filter input
       const activeTag = (document.activeElement?.tagName ?? '').toLowerCase();
       if (activeTag === 'input' || activeTag === 'textarea' || activeTag === 'select') return;
@@ -365,59 +360,7 @@ export function SpatialDeliverableCard({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [closeOverflowMenu, isTile, menuOpen, onToggleFocus]);
-
-  useEffect(() => {
-    if (!menuOpen || typeof document === 'undefined') return;
-    const onPointerDown = (ev: PointerEvent) => {
-      const target = ev.target as Node | null;
-      if (!target) return;
-      if (menuPanelRef.current?.contains(target) || menuTriggerRef.current?.contains(target)) {
-        return;
-      }
-      setMenuOpen(false);
-    };
-    const onFocusIn = (ev: FocusEvent) => {
-      const target = ev.target as Node | null;
-      if (!target) return;
-      if (menuPanelRef.current?.contains(target) || menuTriggerRef.current?.contains(target)) {
-        return;
-      }
-      setMenuOpen(false);
-    };
-    document.addEventListener('pointerdown', onPointerDown, true);
-    document.addEventListener('focusin', onFocusIn, true);
-    return () => {
-      document.removeEventListener('pointerdown', onPointerDown, true);
-      document.removeEventListener('focusin', onFocusIn, true);
-    };
-  }, [menuOpen]);
-
-  const handleMenuKeyDown = useCallback(
-    (ev: React.KeyboardEvent<HTMLDivElement>) => {
-      if (!['ArrowDown', 'ArrowUp', 'Home', 'End', 'Tab'].includes(ev.key)) return;
-      if (ev.key === 'Tab') {
-        setMenuOpen(false);
-        return;
-      }
-      const panel = menuPanelRef.current;
-      if (!panel) return;
-      const items = Array.from(
-        panel.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]:not(:disabled)'),
-      );
-      if (items.length === 0) return;
-      const currentIdx = items.indexOf(document.activeElement as HTMLButtonElement);
-      let nextIdx = 0;
-      if (ev.key === 'Home') nextIdx = 0;
-      else if (ev.key === 'End') nextIdx = items.length - 1;
-      else if (ev.key === 'ArrowDown') nextIdx = currentIdx < 0 ? 0 : (currentIdx + 1) % items.length;
-      else if (ev.key === 'ArrowUp')
-        nextIdx = currentIdx < 0 ? items.length - 1 : (currentIdx - 1 + items.length) % items.length;
-      ev.preventDefault();
-      items[nextIdx]?.focus({ preventScroll: true });
-    },
-    [],
-  );
+  }, [isTile, menuOpen, onToggleFocus]);
 
   const handleHoverUrl = useCallback(
     (url: string | null) => {
@@ -486,8 +429,8 @@ export function SpatialDeliverableCard({
   }, [deliverable, resolvedTitle, t]);
 
   const handleSaveToOutputs = useCallback(
-    async (ev: React.MouseEvent) => {
-      ev.stopPropagation();
+    async (ev?: { stopPropagation?: () => void }) => {
+      ev?.stopPropagation?.();
       closeOverflowMenu();
       if (saving) return;
       if (deliverable.savedOutputPath) {
@@ -508,8 +451,8 @@ export function SpatialDeliverableCard({
   );
 
   const handleCopyToMacClipboard = useCallback(
-    async (ev: React.MouseEvent) => {
-      ev.stopPropagation();
+    async (ev?: { stopPropagation?: () => void }) => {
+      ev?.stopPropagation?.();
       closeOverflowMenu();
       const doc = deliverable.document;
       const text =
@@ -537,8 +480,8 @@ export function SpatialDeliverableCard({
   );
 
   const handleRevealInFinder = useCallback(
-    async (ev: React.MouseEvent) => {
-      ev.stopPropagation();
+    async (ev?: { stopPropagation?: () => void }) => {
+      ev?.stopPropagation?.();
       closeOverflowMenu();
       if (saving) return;
       try {
@@ -606,8 +549,8 @@ export function SpatialDeliverableCard({
   );
 
   const handlePinToDesktop = useCallback(
-    (ev: React.MouseEvent) => {
-      ev.stopPropagation();
+    (ev?: { stopPropagation?: () => void }) => {
+      ev?.stopPropagation?.();
       closeOverflowMenu();
       const doc = deliverable.document;
       if (!doc) return;
@@ -684,6 +627,110 @@ export function SpatialDeliverableCard({
 
   const elapsedLabel = formatElapsedClock(synthElapsedSec);
 
+  const overflowMenuContentNode = (
+    <DropdownMenu.Content
+      className="hi0-spatial-deliverable__menu arc-ui"
+      aria-label={t('managed.deliverable.moreActions')}
+      side="bottom"
+      align="end"
+      sideOffset={6}
+      collisionPadding={10}
+      style={{ zIndex: 4400 }}
+      onPointerDown={(ev) => ev.stopPropagation()}
+      onCloseAutoFocus={(ev) => {
+        ev.preventDefault();
+        menuTriggerRef.current?.focus({ preventScroll: true });
+      }}
+    >
+      <DropdownMenu.Item
+        className="hi0-spatial-deliverable__menu-item"
+        onSelect={() => void handleCopyToMacClipboard()}
+      >
+        <span className="hi0-spatial-deliverable__menu-icon" aria-hidden="true">
+          {copiedFeedback ? (
+            <Check size={13} strokeWidth={2.1} />
+          ) : (
+            <Copy size={13} strokeWidth={1.9} />
+          )}
+        </span>
+        <span>
+          {copiedFeedback
+            ? t('managed.deliverable.copied')
+            : t('managed.deliverable.copyContent')}
+        </span>
+      </DropdownMenu.Item>
+
+      {deliverable.document ? (
+        <DropdownMenu.Item
+          className="hi0-spatial-deliverable__menu-item"
+          onSelect={() => handlePinToDesktop()}
+        >
+          <span className="hi0-spatial-deliverable__menu-icon" aria-hidden="true">
+            {pinnedFeedback ? (
+              <Check size={13} strokeWidth={2.1} />
+            ) : (
+              <Pin size={13} strokeWidth={1.9} />
+            )}
+          </span>
+          <span>
+            {pinnedFeedback ? t('managed.iui.pinned') : t('managed.iui.pinToDesktop')}
+          </span>
+        </DropdownMenu.Item>
+      ) : null}
+
+      {hasReadyContent && !deliverable.savedOutputPath ? (
+        <DropdownMenu.Item
+          className="hi0-spatial-deliverable__menu-item"
+          disabled={saving}
+          onSelect={() => void handleSaveToOutputs()}
+        >
+          <span className="hi0-spatial-deliverable__menu-icon" aria-hidden="true">
+            <FolderDown size={13} strokeWidth={1.9} />
+          </span>
+          <span>{t('managed.voice.saveToOutputs')}</span>
+        </DropdownMenu.Item>
+      ) : null}
+
+      <DropdownMenu.Separator className="hi0-spatial-deliverable__menu-sep" />
+
+      <DropdownMenu.Item
+        className="hi0-spatial-deliverable__menu-item"
+        disabled={saving}
+        onSelect={() => void handleRevealInFinder()}
+      >
+        <span className="hi0-spatial-deliverable__menu-icon" aria-hidden="true">
+          <FolderOpen size={13} strokeWidth={1.9} />
+        </span>
+        <span>{t('managed.deliverable.revealInFinder')}</span>
+      </DropdownMenu.Item>
+    </DropdownMenu.Content>
+  );
+
+  const renderOverflowMenu = () => (
+    <div className="hi0-spatial-deliverable__menu-wrap">
+      <DropdownMenu.Root open={menuOpen} onOpenChange={setMenuOpen} modal={false}>
+        <DropdownMenu.Trigger asChild>
+          <button
+            ref={menuTriggerRef}
+            type="button"
+            className="hi0-spatial-deliverable__head-btn hi0-spatial-deliverable__head-btn--icon"
+            aria-label={t('managed.deliverable.moreActions')}
+            title={t('managed.deliverable.moreActions')}
+            onPointerDown={(ev) => ev.stopPropagation()}
+            onClick={(ev) => ev.stopPropagation()}
+          >
+            <MoreHorizontal size={14} strokeWidth={2} aria-hidden="true" />
+          </button>
+        </DropdownMenu.Trigger>
+        {typeof document === 'undefined' ? (
+          overflowMenuContentNode
+        ) : (
+          <DropdownMenu.Portal>{overflowMenuContentNode}</DropdownMenu.Portal>
+        )}
+      </DropdownMenu.Root>
+    </div>
+  );
+
   const focusedHeaderContent = (
     <>
       <button
@@ -727,121 +774,7 @@ export function SpatialDeliverableCard({
         </span>
       ) : null}
 
-      {hasExportableContent ? (
-        <div className="hi0-spatial-deliverable__menu-wrap">
-          <button
-            ref={menuTriggerRef}
-            id={menuTriggerId}
-            type="button"
-            className="hi0-spatial-deliverable__head-btn hi0-spatial-deliverable__head-btn--icon"
-            aria-haspopup="menu"
-            aria-expanded={menuOpen}
-            aria-controls={menuOpen ? menuId : undefined}
-            aria-label={t('managed.deliverable.moreActions')}
-            title={t('managed.deliverable.moreActions')}
-            onPointerDown={(ev) => ev.stopPropagation()}
-            onKeyDown={(ev) => {
-              if (ev.key === 'ArrowDown') {
-                ev.preventDefault();
-                setMenuOpen(true);
-                window.requestAnimationFrame(() => {
-                  menuPanelRef.current
-                    ?.querySelector<HTMLButtonElement>('button[role="menuitem"]:not(:disabled)')
-                    ?.focus({ preventScroll: true });
-                });
-              }
-            }}
-            onClick={(ev) => {
-              ev.stopPropagation();
-              setMenuOpen((prev) => !prev);
-            }}
-          >
-            <MoreHorizontal size={14} strokeWidth={2} aria-hidden="true" />
-          </button>
-
-          {menuOpen ? (
-            <div
-              ref={menuPanelRef}
-              id={menuId}
-              role="menu"
-              aria-labelledby={menuTriggerId}
-              className="hi0-spatial-deliverable__menu"
-              onKeyDown={handleMenuKeyDown}
-              onPointerDown={(ev) => ev.stopPropagation()}
-            >
-              <button
-                type="button"
-                role="menuitem"
-                className="hi0-spatial-deliverable__menu-item"
-                onClick={(ev) => void handleCopyToMacClipboard(ev)}
-              >
-                <span className="hi0-spatial-deliverable__menu-icon" aria-hidden="true">
-                  {copiedFeedback ? (
-                    <Check size={13} strokeWidth={2.1} />
-                  ) : (
-                    <Copy size={13} strokeWidth={1.9} />
-                  )}
-                </span>
-                <span>
-                  {copiedFeedback
-                    ? t('managed.deliverable.copied')
-                    : t('managed.deliverable.copyContent')}
-                </span>
-              </button>
-
-              {deliverable.document ? (
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="hi0-spatial-deliverable__menu-item"
-                  onClick={handlePinToDesktop}
-                >
-                  <span className="hi0-spatial-deliverable__menu-icon" aria-hidden="true">
-                    {pinnedFeedback ? (
-                      <Check size={13} strokeWidth={2.1} />
-                    ) : (
-                      <Pin size={13} strokeWidth={1.9} />
-                    )}
-                  </span>
-                  <span>
-                    {pinnedFeedback ? t('managed.iui.pinned') : t('managed.iui.pinToDesktop')}
-                  </span>
-                </button>
-              ) : null}
-
-              {hasReadyContent && !deliverable.savedOutputPath ? (
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="hi0-spatial-deliverable__menu-item"
-                  disabled={saving}
-                  onClick={(ev) => void handleSaveToOutputs(ev)}
-                >
-                  <span className="hi0-spatial-deliverable__menu-icon" aria-hidden="true">
-                    <FolderDown size={13} strokeWidth={1.9} />
-                  </span>
-                  <span>{t('managed.voice.saveToOutputs')}</span>
-                </button>
-              ) : null}
-
-              <hr className="hi0-spatial-deliverable__menu-sep" aria-hidden="true" />
-
-              <button
-                type="button"
-                role="menuitem"
-                className="hi0-spatial-deliverable__menu-item"
-                disabled={saving}
-                onClick={(ev) => void handleRevealInFinder(ev)}
-              >
-                <span className="hi0-spatial-deliverable__menu-icon" aria-hidden="true">
-                  <FolderOpen size={13} strokeWidth={1.9} />
-                </span>
-                <span>{t('managed.deliverable.revealInFinder')}</span>
-              </button>
-            </div>
-          ) : null}
-        </div>
-      ) : null}
+      {hasExportableContent ? renderOverflowMenu() : null}
 
       <button
         type="button"
@@ -967,97 +900,7 @@ export function SpatialDeliverableCard({
               </span>
             </span>
           ) : null}
-          {hasExportableContent ? (
-            <div className="hi0-spatial-deliverable__menu-wrap">
-              <button
-                ref={menuTriggerRef}
-                id={menuTriggerId}
-                type="button"
-                className="hi0-spatial-deliverable__head-btn hi0-spatial-deliverable__head-btn--icon"
-                aria-haspopup="menu"
-                aria-expanded={menuOpen}
-                aria-controls={menuOpen ? menuId : undefined}
-                aria-label={t('managed.deliverable.moreActions')}
-                title={t('managed.deliverable.moreActions')}
-                onPointerDown={(ev) => ev.stopPropagation()}
-                onClick={(ev) => {
-                  ev.stopPropagation();
-                  setMenuOpen((prev) => !prev);
-                }}
-              >
-                <MoreHorizontal size={14} strokeWidth={2} aria-hidden="true" />
-              </button>
-              {menuOpen ? (
-                <div
-                  ref={menuPanelRef}
-                  id={menuId}
-                  role="menu"
-                  aria-labelledby={menuTriggerId}
-                  className="hi0-spatial-deliverable__menu"
-                  onKeyDown={handleMenuKeyDown}
-                  onPointerDown={(ev) => ev.stopPropagation()}
-                >
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="hi0-spatial-deliverable__menu-item"
-                    onClick={(ev) => void handleCopyToMacClipboard(ev)}
-                  >
-                    <span className="hi0-spatial-deliverable__menu-icon" aria-hidden="true">
-                      {copiedFeedback ? <Check size={13} strokeWidth={2.1} /> : <Copy size={13} strokeWidth={1.9} />}
-                    </span>
-                    <span>
-                      {copiedFeedback
-                        ? t('managed.deliverable.copied')
-                        : t('managed.deliverable.copyContent')}
-                    </span>
-                  </button>
-                  {deliverable.document ? (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      className="hi0-spatial-deliverable__menu-item"
-                      onClick={handlePinToDesktop}
-                    >
-                      <span className="hi0-spatial-deliverable__menu-icon" aria-hidden="true">
-                        {pinnedFeedback ? <Check size={13} strokeWidth={2.1} /> : <Pin size={13} strokeWidth={1.9} />}
-                      </span>
-                      <span>
-                        {pinnedFeedback ? t('managed.iui.pinned') : t('managed.iui.pinToDesktop')}
-                      </span>
-                    </button>
-                  ) : null}
-                  {hasReadyContent && !deliverable.savedOutputPath ? (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      className="hi0-spatial-deliverable__menu-item"
-                      disabled={saving}
-                      onClick={(ev) => void handleSaveToOutputs(ev)}
-                    >
-                      <span className="hi0-spatial-deliverable__menu-icon" aria-hidden="true">
-                        <FolderDown size={13} strokeWidth={1.9} />
-                      </span>
-                      <span>{t('managed.voice.saveToOutputs')}</span>
-                    </button>
-                  ) : null}
-                  <hr className="hi0-spatial-deliverable__menu-sep" aria-hidden="true" />
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="hi0-spatial-deliverable__menu-item"
-                    disabled={saving}
-                    onClick={(ev) => void handleRevealInFinder(ev)}
-                  >
-                    <span className="hi0-spatial-deliverable__menu-icon" aria-hidden="true">
-                      <FolderOpen size={13} strokeWidth={1.9} />
-                    </span>
-                    <span>{t('managed.deliverable.revealInFinder')}</span>
-                  </button>
-                </div>
-              ) : null}
-            </div>
-          ) : null}
+          {hasExportableContent ? renderOverflowMenu() : null}
           {onToggleWide ? (
             <button
               type="button"
@@ -1182,19 +1025,26 @@ export function SpatialDeliverableCard({
           </div>
         ) : isHtmlApp && (resolvedIsolatedPreviewUrl || (deliverable.html && !deliverable.savedOutputPath)) ? (
           <div className="hi0-spatial-deliverable__app-stage">
-            <iframe
-              ref={appFrameRef}
-              className={`hi0-spatial-deliverable__app-frame${isTile && !isDirectInteractiveInStrip ? ' hi0-spatial-deliverable__app-frame--tile' : ''}`}
-              title={resolvedTitle}
-              sandbox="allow-scripts"
-              referrerPolicy="no-referrer"
-              {...(resolvedIsolatedPreviewUrl
-                ? { src: resolvedIsolatedPreviewUrl }
-                : { srcDoc: deliverable.html })}
-            />
+            <InertLayer
+              active={isTile && !isDirectInteractiveInStrip}
+              fallbackFocusRef={activateCoverRef}
+              className="hi0-spatial-deliverable__app-inert"
+            >
+              <iframe
+                ref={appFrameRef}
+                className={`hi0-spatial-deliverable__app-frame${isTile && !isDirectInteractiveInStrip ? ' hi0-spatial-deliverable__app-frame--tile' : ''}`}
+                title={resolvedTitle}
+                sandbox="allow-scripts"
+                referrerPolicy="no-referrer"
+                {...(resolvedIsolatedPreviewUrl
+                  ? { src: resolvedIsolatedPreviewUrl }
+                  : { srcDoc: deliverable.html })}
+              />
+            </InertLayer>
             {isTile && !isDirectInteractiveInStrip ? (
               isStripWindowedTile ? (
                 <button
+                  ref={activateCoverRef}
                   type="button"
                   className="hi0-wayland-spatial-card__activate"
                   aria-label={t('managed.deliverable.focusCard')}
@@ -1214,6 +1064,7 @@ export function SpatialDeliverableCard({
                     {resolvedTitle}
                   </span>
                   <button
+                    ref={activateCoverRef}
                     type="button"
                     className="hi0-spatial-deliverable__tile-focus-cover"
                     aria-label={t('managed.deliverable.focusCard')}
@@ -1240,7 +1091,11 @@ export function SpatialDeliverableCard({
           <div
             className={`hi0-spatial-deliverable__doc-stage${isTile && !isDirectInteractiveInStrip ? ' hi0-spatial-deliverable__doc-stage--tile' : ''}`}
           >
-            <div className="hi0-spatial-deliverable__scroll">
+            <InertLayer
+              active={isTile && !isDirectInteractiveInStrip}
+              fallbackFocusRef={activateCoverRef}
+              className="hi0-spatial-deliverable__scroll"
+            >
               <div className="hi0-spatial-deliverable__sheet">
                 {deliverable.document ? (
                   <>
@@ -1306,11 +1161,12 @@ export function SpatialDeliverableCard({
                   </div>
                 )}
               </div>
-            </div>
+            </InertLayer>
 
             {isTile && !isDirectInteractiveInStrip ? (
               isStripWindowedTile ? (
                 <button
+                  ref={activateCoverRef}
                   type="button"
                   className="hi0-wayland-spatial-card__activate"
                   aria-label={t('managed.deliverable.focusCard')}
@@ -1322,6 +1178,7 @@ export function SpatialDeliverableCard({
                 />
               ) : (
                 <button
+                  ref={activateCoverRef}
                   type="button"
                   className="hi0-spatial-deliverable__tile-focus-cover"
                   aria-label={t('managed.deliverable.focusCard')}

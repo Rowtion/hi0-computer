@@ -169,11 +169,25 @@ test('OverlayDialog primitive is exported from src/ui and adopted by all Space C
     'src/native-apps/NativeAppManager.tsx',
     'src/agent-island/AgentActivityDrawer.tsx',
     'src/components/SpaceQuickLookOverlay.tsx',
+    'src/settings/SettingsModal.tsx',
+    'src/settings/UninstallSection.tsx',
   ];
   for (const rel of migratedFiles) {
     const src = readFileSync(resolve(consoleRoot, rel), 'utf8');
     assert.match(src, /<OverlayDialog\b/, `${rel} must render OverlayDialog`);
   }
+
+  // SettingsModal and UninstallSection destructive confirmations use OverlayDialog with role="alertdialog"
+  const settingsSrc = readFileSync(resolve(consoleRoot, 'src/settings/SettingsModal.tsx'), 'utf8');
+  assert.match(settingsSrc, /<OverlayDialog[\s\S]*?role="alertdialog"/);
+  assert.match(settingsSrc, /returnFocusRef=\{clearBrowserTriggerRef\}/);
+  assert.match(settingsSrc, /returnFocusRef=\{resetTriggerRef\}/);
+  assert.doesNotMatch(settingsSrc, /<div[^>]*hi0-settings-confirm-box[^>]*role="alertdialog"/);
+
+  const uninstallSrc = readFileSync(resolve(consoleRoot, 'src/settings/UninstallSection.tsx'), 'utf8');
+  assert.match(uninstallSrc, /<OverlayDialog[\s\S]*?role="alertdialog"/);
+  assert.match(uninstallSrc, /returnFocusRef=\{triggerRef\}/);
+  assert.doesNotMatch(uninstallSrc, /<div[^>]*hi0-settings-confirm-box[^>]*role="alertdialog"/);
 
   // Launchpad keeps initial focus on searchInputRef via onOpenAutoFocus
   const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
@@ -221,12 +235,17 @@ function TestHarness() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const pillRef = useRef(null);
 
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const confirmTriggerRef = useRef(null);
+
   return (
     <div id="desktop-shell">
       <button id="bg-control" type="button">Background Desktop Control</button>
       <button id="open-launchpad" type="button" onClick={() => setLaunchpadOpen(true)}>Open Launchpad</button>
       <button id="open-board" type="button" onClick={() => { setActiveFolder('reports'); setBoardOpen(true); }}>Open Outputs Board</button>
       <button id="open-mandatory" type="button" onClick={() => setMandatoryOpen(true)}>Open Onboarding</button>
+      <button id="open-settings" type="button" onClick={() => setSettingsOpen(true)}>Open Settings</button>
       <button
         id="open-drawer"
         ref={pillRef}
@@ -330,6 +349,47 @@ function TestHarness() {
           <button id="drawer-close" type="button" onClick={() => setDrawerOpen(false)}>Close</button>
         </div>
       </OverlayDialog>
+
+      <OverlayDialog
+        open={settingsOpen}
+        onOpenChange={setSettingsOpen}
+        aria-label="Settings"
+        onEscapeKeyDown={(ev) => {
+          if (confirmOpen) ev.preventDefault();
+        }}
+        asChild
+      >
+        <div id="settings-dialog">
+          <button
+            id="settings-open-confirm"
+            ref={confirmTriggerRef}
+            type="button"
+            aria-haspopup="dialog"
+            aria-expanded={confirmOpen}
+            onClick={() => setConfirmOpen(true)}
+          >
+            Reset Container
+          </button>
+          <button id="settings-close" type="button" onClick={() => setSettingsOpen(false)}>Close Settings</button>
+        </div>
+      </OverlayDialog>
+
+      <OverlayDialog
+        open={confirmOpen}
+        onOpenChange={setConfirmOpen}
+        role="alertdialog"
+        aria-labelledby="confirm-title"
+        aria-describedby="confirm-desc"
+        returnFocusRef={confirmTriggerRef}
+        asChild
+      >
+        <div id="confirm-alertdialog">
+          <h2 id="confirm-title">Reset container?</h2>
+          <p id="confirm-desc">This action cannot be undone.</p>
+          <button id="confirm-cancel" type="button" onClick={() => setConfirmOpen(false)}>Cancel</button>
+          <button id="confirm-ok" type="button" onClick={() => setConfirmOpen(false)}>Confirm Reset</button>
+        </div>
+      </OverlayDialog>
     </div>
   );
 }
@@ -337,10 +397,19 @@ function TestHarness() {
 createRoot(document.getElementById('root')).render(<TestHarness />);
 `;
 
+  const userDataDir = mkdtempSync(join(tmpdir(), 'hi0-overlay-test-'));
   const vite = await createViteServer({
     root: consoleRoot,
+    cacheDir: resolve(consoleRoot, 'node_modules/.vite-test-overlay'),
     logLevel: 'silent',
-    server: { port: 0, host: '127.0.0.1' },
+    optimizeDeps: {
+      entries: ['index.html', 'src/ui/index.tsx'],
+    },
+    server: {
+      port: 41000 + Math.floor(Math.random() * 5000),
+      strictPort: false,
+      host: '127.0.0.1',
+    },
     plugins: [
       {
         name: 'overlay-dialog-test-harness',
@@ -369,7 +438,6 @@ createRoot(document.getElementById('root')).render(<TestHarness />);
     ],
   });
 
-  const userDataDir = mkdtempSync(join(tmpdir(), 'hi0-overlay-test-'));
   let chrome: ChildProcess | null = null;
   let cdp: SimpleCdpClient | null = null;
 
@@ -414,11 +482,11 @@ createRoot(document.getElementById('root')).render(<TestHarness />);
     await cdp.send('Runtime.enable');
     await cdp.send('Page.enable');
 
-    // Wait for React harness mount
+    // Wait for React harness mount (allow cold Vite dep pre-bundling under parallel test load)
     const mounted = await waitFor(
       () => cdp!.eval<boolean>(`Boolean(document.getElementById('open-launchpad'))`),
       Boolean,
-      10_000,
+      25_000,
     );
     assert.equal(mounted, true, 'Test harness should mount');
 
@@ -584,6 +652,70 @@ createRoot(document.getElementById('root')).render(<TestHarness />);
       (id) => id === 'open-drawer',
     );
     assert.equal(afterDrawerClose, 'open-drawer', 'Closing Dynamic Island restores focus to pill trigger');
+
+    // 5. Destructive confirmation alertdialog nested inside Settings dialog
+    await cdp.eval(`(() => { const btn = document.getElementById('open-settings'); btn.focus(); btn.click(); })()`);
+    const settingsInitial = await waitFor(
+      () => cdp!.eval<string | null>(`document.activeElement?.id ?? null`),
+      (id) => id === 'settings-open-confirm',
+    );
+    assert.equal(settingsInitial, 'settings-open-confirm', 'Opening Settings focuses confirm trigger');
+
+    await cdp.eval(`document.getElementById('settings-open-confirm').click()`);
+    const confirmInitial = await waitFor(
+      () => cdp!.eval<string | null>(`document.activeElement?.id ?? null`),
+      (id) => id === 'confirm-cancel',
+    );
+    assert.equal(confirmInitial, 'confirm-cancel', 'Opening alertdialog moves focus into alertdialog');
+
+    const confirmAria = await cdp.eval<{
+      role: string | null;
+      ariaModal: string | null;
+      labelledBy: string | null;
+      describedBy: string | null;
+      triggerExpanded: string | null;
+    }>(`({
+      role: document.getElementById('confirm-alertdialog')?.getAttribute('role') ?? null,
+      ariaModal: document.getElementById('confirm-alertdialog')?.getAttribute('aria-modal') ?? null,
+      labelledBy: document.getElementById('confirm-alertdialog')?.getAttribute('aria-labelledby') ?? null,
+      describedBy: document.getElementById('confirm-alertdialog')?.getAttribute('aria-describedby') ?? null,
+      triggerExpanded: document.getElementById('settings-open-confirm')?.getAttribute('aria-expanded') ?? null,
+    })`);
+    assert.equal(confirmAria.role, 'alertdialog');
+    assert.equal(confirmAria.ariaModal, 'true');
+    assert.equal(confirmAria.labelledBy, 'confirm-title');
+    assert.equal(confirmAria.describedBy, 'confirm-desc');
+    assert.equal(confirmAria.triggerExpanded, 'true');
+
+    // Tab wraps within alertdialog
+    await cdp.pressKey('Tab');
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(await cdp.eval<string | null>(`document.activeElement?.id ?? null`), 'confirm-ok');
+    await cdp.pressKey('Tab');
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(await cdp.eval<string | null>(`document.activeElement?.id ?? null`), 'confirm-cancel');
+
+    // Escape closes alertdialog only, keeps Settings open, and restores focus to trigger
+    await cdp.pressKey('Escape');
+    const afterConfirmEsc = await waitFor(
+      () =>
+        cdp!.eval<{ confirmOpen: boolean; settingsOpen: boolean; activeId: string | null }>(`({
+          confirmOpen: Boolean(document.getElementById('confirm-alertdialog')),
+          settingsOpen: Boolean(document.getElementById('settings-dialog')),
+          activeId: document.activeElement?.id ?? null,
+        })`),
+      (s) => !s.confirmOpen && s.activeId === 'settings-open-confirm',
+    );
+    assert.equal(afterConfirmEsc.confirmOpen, false);
+    assert.equal(afterConfirmEsc.settingsOpen, true, 'Escape on alertdialog must keep parent Settings dialog open');
+    assert.equal(afterConfirmEsc.activeId, 'settings-open-confirm', 'Escape on alertdialog must restore focus to trigger');
+
+    // Close Settings dialog cleanly
+    await cdp.pressKey('Escape');
+    await waitFor(
+      () => cdp!.eval<boolean>(`!document.getElementById('settings-dialog')`),
+      Boolean,
+    );
   } finally {
     cdp?.close();
     if (chrome && chrome.exitCode === null) {

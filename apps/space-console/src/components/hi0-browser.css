@@ -476,7 +476,6 @@
 
 /* Web right-click context menu */
 .hi0-browser-menu {
-  position: absolute;
   z-index: 30;
   min-width: 196px;
   padding: 5px;
@@ -530,12 +529,15 @@
   transition: background 100ms ease, color 100ms ease;
 }
 
-.hi0-browser-menu__item:hover:not(:disabled) {
+.hi0-browser-menu__item:hover:not(:disabled):not([data-disabled]),
+.hi0-browser-menu__item[data-highlighted]:not([data-disabled]) {
   background: var(--hi0-control-hover);
   color: var(--hi0-ink-strong);
+  outline: none;
 }
 
-.hi0-browser-menu__item:disabled {
+.hi0-browser-menu__item:disabled,
+.hi0-browser-menu__item[data-disabled] {
   opacity: 0.36;
   cursor: default;
 }
@@ -1683,6 +1685,13 @@
   background: var(--hi0-card);
 }
 
+.hi0-spatial-task-window__content {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
 .hi0-spatial-task-window__needs-you {
   flex-shrink: 0;
   padding: 12px 20px 8px;
@@ -2131,10 +2140,7 @@
 }
 
 .hi0-spatial-deliverable__menu {
-  position: absolute;
-  top: calc(100% + 6px);
-  right: 0;
-  z-index: 40;
+  z-index: 4400;
   min-width: 196px;
   padding: 5px;
   border-radius: 10px;
@@ -2165,7 +2171,8 @@
   transition: background-color 100ms ease, color 100ms ease;
 }
 
-.hi0-spatial-deliverable__menu-item:hover:not(:disabled),
+.hi0-spatial-deliverable__menu-item:hover:not(:disabled):not([data-disabled]),
+.hi0-spatial-deliverable__menu-item[data-highlighted]:not([data-disabled]),
 .hi0-spatial-deliverable__menu-item:focus-visible {
   background: var(--hi0-control-hover);
   color: var(--hi0-ink-strong);
@@ -2176,7 +2183,8 @@
   outline-offset: -2px;
 }
 
-.hi0-spatial-deliverable__menu-item:disabled {
+.hi0-spatial-deliverable__menu-item:disabled,
+.hi0-spatial-deliverable__menu-item[data-disabled] {
   opacity: 0.45;
   cursor: default;
 }
@@ -2387,6 +2395,14 @@
 
 .hi0-spatial-deliverable__app-stage {
   position: relative;
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  display: flex;
+}
+
+.hi0-spatial-deliverable__app-inert {
   flex: 1;
   width: 100%;
   height: 100%;
