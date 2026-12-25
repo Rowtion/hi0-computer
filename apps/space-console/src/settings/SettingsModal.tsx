@@ -521,6 +521,14 @@ export function SettingsModal({
                       <ExternalAgentAccessRow
                         active={open && !isDetailRoute}
                         onChanged={onAgentChanged}
+                        onOpenConnectApps={
+                          onOpenMcpConnect
+                            ? () => {
+                                onOpenChange(false);
+                                onOpenMcpConnect();
+                              }
+                            : undefined
+                        }
                       />
 
                       <div className="hi0-macset__row" data-setting-row="language">
