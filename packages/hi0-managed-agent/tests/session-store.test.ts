@@ -568,21 +568,34 @@ test('ManagedSessionStore coalesces deltas in exact causal order, scrubs split s
 
     assert.deepEqual(
       observed.map((e) => e.type),
-      ['turn.started', 'thought.delta', 'text.delta', 'tool.started', 'text.delta', 'turn.completed'],
+      [
+        'turn.started',
+        'thought.delta',
+        'thought.delta',
+        'text.delta',
+        'tool.started',
+        'text.delta',
+        'turn.completed',
+      ],
     );
     for (let i = 1; i < observed.length; i += 1) {
       assert.ok(observed[i - 1]!.seq < observed[i]!.seq, 'seq must be strictly monotonic');
     }
+    // First delta on an idle session flushes immediately on the leading edge; subsequent deltas coalesce
     assert.equal(
       (observed[1] as Extract<ManagedSessionEvent, { type: 'thought.delta' }>).delta,
-      'Plan: check workspace.',
+      'Plan: ',
     );
     assert.equal(
-      (observed[2] as Extract<ManagedSessionEvent, { type: 'text.delta' }>).delta,
+      (observed[2] as Extract<ManagedSessionEvent, { type: 'thought.delta' }>).delta,
+      'check workspace.',
+    );
+    assert.equal(
+      (observed[3] as Extract<ManagedSessionEvent, { type: 'text.delta' }>).delta,
       'Using key [REDACTED] now.',
     );
     assert.equal(
-      (observed[4] as Extract<ManagedSessionEvent, { type: 'text.delta' }>).delta,
+      (observed[5] as Extract<ManagedSessionEvent, { type: 'text.delta' }>).delta,
       'Done reading!',
     );
 
@@ -635,6 +648,280 @@ test('ManagedSessionStore coalesces deltas in exact causal order, scrubs split s
     } finally {
       reopened.close();
     }
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ManagedSessionStore flushes idle first deltas immediately, defers split-secret prefixes, and uses 16 ms live vs 40 ms background cadence', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-session-leading-edge-'));
+  const dbPath = join(dir, 'leading-edge.sqlite');
+  const rawSecret = 'secretLeadingSplit_884422';
+
+  const store = new ManagedSessionStore({ dbPath });
+
+  try {
+    store.updateProviderConfig({ provider: 'anthropic', apiKey: rawSecret, setActive: true });
+
+    // 1. Immediate leading-edge delivery on an idle session with a live subscriber,
+    //    followed by 16 ms trailing-edge cadence during the cooldown window
+    const liveSession = store.createSession({ title: 'Live 16ms Cadence' });
+    const liveObserved: ManagedSessionEvent[] = [];
+    const unsubLive = store.subscribe((ev) => liveObserved.push(ev), { sessionId: liveSession.id });
+
+    store.enqueueDeltaEvent({
+      type: 'text.delta',
+      sessionId: liveSession.id,
+      turnId: 'turn_live',
+      messageId: 'msg_live',
+      delta: 'Hello ',
+    });
+    // Delivered synchronously on the leading edge (no timer tick needed)
+    assert.equal(liveObserved.length, 1);
+    assert.equal(liveObserved[0]?.type, 'text.delta');
+    assert.equal((liveObserved[0] as Extract<ManagedSessionEvent, { type: 'text.delta' }>).delta, 'Hello ');
+
+    // Subsequent chunks within the 16 ms live window coalesce instead of flushing immediately
+    t.mock.timers.tick(4);
+    store.enqueueDeltaEvent({
+      type: 'text.delta',
+      sessionId: liveSession.id,
+      turnId: 'turn_live',
+      messageId: 'msg_live',
+      delta: 'world',
+    });
+    store.enqueueDeltaEvent({
+      type: 'text.delta',
+      sessionId: liveSession.id,
+      turnId: 'turn_live',
+      messageId: 'msg_live',
+      delta: '!',
+    });
+    assert.equal(liveObserved.length, 1);
+
+    t.mock.timers.tick(15);
+    assert.equal(liveObserved.length, 1, 'should not flush before 16 ms live window elapses');
+
+    t.mock.timers.tick(1);
+    assert.equal(liveObserved.length, 2, 'should flush at 16 ms live window');
+    assert.equal(
+      (liveObserved[1] as Extract<ManagedSessionEvent, { type: 'text.delta' }>).delta,
+      'world!',
+    );
+
+    // Once the 16 ms cooldown has elapsed and no bucket is pending, the next delta flushes immediately again
+    t.mock.timers.tick(16);
+    store.enqueueDeltaEvent({
+      type: 'thought.delta',
+      sessionId: liveSession.id,
+      turnId: 'turn_live',
+      messageId: 'msg_live',
+      delta: 'Next step.',
+    });
+    assert.equal(liveObserved.length, 3);
+    assert.equal(liveObserved[2]?.type, 'thought.delta');
+    assert.equal(
+      (liveObserved[2] as Extract<ManagedSessionEvent, { type: 'thought.delta' }>).delta,
+      'Next step.',
+    );
+
+    for (let i = 1; i < liveObserved.length; i += 1) {
+      assert.ok(liveObserved[i - 1]!.seq < liveObserved[i]!.seq, 'live seq must be strictly monotonic');
+    }
+    unsubLive();
+
+    // 2. Background session (no live subscribers) keeps the 40 ms coalescing window
+    const bgSession = store.createSession({ title: 'Background 40ms Coalescing' });
+    const countPersistedDeltas = (sid: string): number => {
+      const row = store.db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM managed_events WHERE session_id = ? AND type = 'text.delta'`,
+        )
+        .get(sid) as { cnt: number };
+      return row.cnt;
+    };
+
+    store.enqueueDeltaEvent({
+      type: 'text.delta',
+      sessionId: bgSession.id,
+      turnId: 'turn_bg',
+      messageId: 'msg_bg',
+      delta: 'First ',
+    });
+    assert.equal(countPersistedDeltas(bgSession.id), 1, 'idle background session still flushes leading edge');
+
+    t.mock.timers.tick(5);
+    store.enqueueDeltaEvent({
+      type: 'text.delta',
+      sessionId: bgSession.id,
+      turnId: 'turn_bg',
+      messageId: 'msg_bg',
+      delta: 'second ',
+    });
+    store.enqueueDeltaEvent({
+      type: 'text.delta',
+      sessionId: bgSession.id,
+      turnId: 'turn_bg',
+      messageId: 'msg_bg',
+      delta: 'third',
+    });
+
+    // At 39 ms after buffering (well past the 16 ms live window), background bucket must still be buffered
+    t.mock.timers.tick(39);
+    assert.equal(countPersistedDeltas(bgSession.id), 1, 'background session should wait full 40 ms');
+
+    t.mock.timers.tick(1);
+    assert.equal(countPersistedDeltas(bgSession.id), 2, 'background session should flush at 40 ms');
+
+    // Global 'event' subscriber also activates the 16 ms live window
+    const globalObserved: ManagedSessionEvent[] = [];
+    const unsubGlobal = store.subscribe((ev) => globalObserved.push(ev));
+    t.mock.timers.tick(40);
+    store.enqueueDeltaEvent({
+      type: 'sidecar.delta',
+      sessionId: bgSession.id,
+      queryId: 'q_global',
+      delta: 'Lead ',
+    });
+    assert.equal(globalObserved.length, 1);
+    store.enqueueDeltaEvent({
+      type: 'sidecar.delta',
+      sessionId: bgSession.id,
+      queryId: 'q_global',
+      delta: 'tail',
+    });
+    t.mock.timers.tick(16);
+    assert.equal(globalObserved.length, 2, 'global subscriber should trigger 16 ms live cadence');
+    assert.equal(
+      (globalObserved[1] as Extract<ManagedSessionEvent, { type: 'sidecar.delta' }>).delta,
+      'tail',
+    );
+    unsubGlobal();
+
+    // 3. Split-secret guard defers leading-edge flush when an idle delta ends with a partial secret prefix
+    const secretSession = store.createSession({ title: 'Split Secret Leading Guard' });
+    const secretObserved: ManagedSessionEvent[] = [];
+    const unsubSecret = store.subscribe((ev) => secretObserved.push(ev), {
+      sessionId: secretSession.id,
+    });
+
+    store.enqueueDeltaEvent({
+      type: 'text.delta',
+      sessionId: secretSession.id,
+      turnId: 'turn_sec',
+      messageId: 'msg_sec',
+      delta: 'API key: secretLeading',
+    });
+    assert.equal(
+      secretObserved.length,
+      0,
+      'partial secret prefix must not flush on the leading edge',
+    );
+    assert.equal(
+      countPersistedDeltas(secretSession.id),
+      0,
+      'partial secret prefix must not persist to SQLite before coalescing',
+    );
+
+    t.mock.timers.tick(5);
+    store.enqueueDeltaEvent({
+      type: 'text.delta',
+      sessionId: secretSession.id,
+      turnId: 'turn_sec',
+      messageId: 'msg_sec',
+      delta: 'Split_884422 done.',
+    });
+    t.mock.timers.tick(11);
+    assert.equal(secretObserved.length, 1);
+    assert.equal(
+      (secretObserved[0] as Extract<ManagedSessionEvent, { type: 'text.delta' }>).delta,
+      'API key: [REDACTED] done.',
+    );
+
+    // 1-character partial secret prefix on an idle session is also deferred and redacted
+    t.mock.timers.tick(20);
+    store.enqueueDeltaEvent({
+      type: 'text.delta',
+      sessionId: secretSession.id,
+      turnId: 'turn_sec2',
+      messageId: 'msg_sec2',
+      delta: 'val=s',
+    });
+    assert.equal(secretObserved.length, 1, '1-char secret prefix must defer leading-edge flush');
+    store.enqueueDeltaEvent({
+      type: 'text.delta',
+      sessionId: secretSession.id,
+      turnId: 'turn_sec2',
+      messageId: 'msg_sec2',
+      delta: `${rawSecret.slice(1)} ok`,
+    });
+    t.mock.timers.tick(16);
+    assert.equal(secretObserved.length, 2);
+    assert.equal(
+      (secretObserved[1] as Extract<ManagedSessionEvent, { type: 'text.delta' }>).delta,
+      'val=[REDACTED] ok',
+    );
+
+    // A full secret in a single idle delta is safe to flush immediately because sanitizeEventPayload redacts it
+    t.mock.timers.tick(20);
+    store.enqueueDeltaEvent({
+      type: 'text.delta',
+      sessionId: secretSession.id,
+      turnId: 'turn_sec3',
+      messageId: 'msg_sec3',
+      delta: `full=${rawSecret}!`,
+    });
+    assert.equal(secretObserved.length, 3);
+    assert.equal(
+      (secretObserved[2] as Extract<ManagedSessionEvent, { type: 'text.delta' }>).delta,
+      'full=[REDACTED]!',
+    );
+    unsubSecret();
+
+    // 4. Fresh idle session with a live subscriber stays well under 150 SQLite rows for a 2,000-token burst
+    const burstSession = store.createSession({ title: '2k Burst Leading Edge' });
+    const burstSeqStart = store.getLatestEventSeq(burstSession.id);
+    const burstObserved: ManagedSessionEvent[] = [];
+    const unsubBurst = store.subscribe((ev) => burstObserved.push(ev), {
+      sessionId: burstSession.id,
+    });
+
+    let expectedBurst = '';
+    for (let i = 0; i < 2000; i += 1) {
+      const piece = `tok${i % 50} `;
+      expectedBurst += piece;
+      store.enqueueDeltaEvent({
+        type: 'text.delta',
+        sessionId: burstSession.id,
+        turnId: 'turn_burst',
+        messageId: 'msg_burst',
+        delta: piece,
+      });
+    }
+    const burstReplayed = store.listEventsAfter(burstSeqStart, burstSession.id);
+    unsubBurst();
+
+    assert.ok(
+      burstReplayed.length < 150,
+      `Expected < 150 rows for 2000-token burst, got ${burstReplayed.length}`,
+    );
+    assert.deepEqual(burstReplayed, burstObserved);
+    for (let i = 1; i < burstReplayed.length; i += 1) {
+      assert.ok(burstReplayed[i - 1]!.seq < burstReplayed[i]!.seq, 'burst seq must be strictly monotonic');
+    }
+    const joinedBurst = burstReplayed
+      .filter((e): e is Extract<ManagedSessionEvent, { type: 'text.delta' }> => e.type === 'text.delta')
+      .map((e) => e.delta)
+      .join('');
+    assert.equal(joinedBurst, expectedBurst);
+
+    // 5. Deleting a session clears its pending deltas and cooldown state cleanly
+    store.deleteSession(liveSession.id);
+    store.deleteSession(bgSession.id);
+    store.deleteSession(secretSession.id);
+    store.deleteSession(burstSession.id);
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });
