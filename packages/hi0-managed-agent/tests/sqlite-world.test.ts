@@ -1308,7 +1308,22 @@ test('SqliteDurableWorld preserves cross-connection stream tailing via streamPol
     await writerWorld.streams.write(runId, 'cross_stream', 'world');
     await writerWorld.streams.closeStream(runId, 'cross_stream');
 
-    await readAll;
+    // Keep the event loop ref'd while waiting for readerWorld's unref'd streamPollMs timer
+    let readTimeout: ReturnType<typeof setTimeout> | null = null;
+    try {
+      await Promise.race([
+        readAll,
+        new Promise<never>((_, reject) => {
+          readTimeout = setTimeout(() => {
+            reject(new Error('Timed out waiting for cross-connection stream tailing'));
+          }, 5_000);
+        }),
+      ]);
+    } finally {
+      if (readTimeout !== null) {
+        clearTimeout(readTimeout);
+      }
+    }
     assert.deepEqual(received, ['hello-', 'world']);
   } finally {
     await readerWorld.close();
