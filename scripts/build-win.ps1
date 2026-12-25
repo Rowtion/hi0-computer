@@ -12,13 +12,18 @@
 
 .PARAMETER NodeVersion
   Standalone Node.js version to embed (default: 22.14.0).
+
+.PARAMETER SignFile
+  Internal helper mode used by Inno Setup SignTool (/S) to Authenticode-sign a single file using
+  HI0_WIN_SIGN_* environment variables without exposing credentials on the ISCC.exe command line.
 #>
 [CmdletBinding()]
 param(
   [ValidateSet('x64', 'arm64')]
   [string]$Arch = 'x64',
   [switch]$SkipInstaller,
-  [string]$NodeVersion = $(if ($env:HI0_NODE_VERSION) { $env:HI0_NODE_VERSION } else { '22.14.0' })
+  [string]$NodeVersion = $(if ($env:HI0_NODE_VERSION) { $env:HI0_NODE_VERSION } else { '22.14.0' }),
+  [string]$SignFile = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -50,6 +55,131 @@ function Invoke-NativeCommand {
   if ($exitCode -ne 0) {
     throw "$label failed with exit code $exitCode"
   }
+}
+
+function Test-AuthenticodeSigningConfigured {
+  return (
+    -not [string]::IsNullOrWhiteSpace($env:HI0_WIN_SIGN_PFX) -or
+    -not [string]::IsNullOrWhiteSpace($env:HI0_WIN_SIGN_CERT_SHA1)
+  )
+}
+
+function Resolve-SignToolPath {
+  if (-not [string]::IsNullOrWhiteSpace($env:HI0_SIGNTOOL_BIN)) {
+    if (Test-Path $env:HI0_SIGNTOOL_BIN) {
+      return $env:HI0_SIGNTOOL_BIN
+    }
+    throw "HI0_SIGNTOOL_BIN was set to '$($env:HI0_SIGNTOOL_BIN)' but the file does not exist."
+  }
+
+  $cmd = Get-Command signtool.exe -ErrorAction SilentlyContinue
+  if ($cmd -and $cmd.Source) {
+    return $cmd.Source
+  }
+
+  $kitRoots = @()
+  if (${env:ProgramFiles(x86)}) {
+    $kitRoots += (Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin')
+  }
+  if ($env:ProgramFiles) {
+    $kitRoots += (Join-Path $env:ProgramFiles 'Windows Kits\10\bin')
+  }
+
+  $archOrder = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { @('arm64', 'x64', 'x86') } else { @('x64', 'x86', 'arm64') }
+  foreach ($kitRoot in $kitRoots) {
+    if (-not (Test-Path $kitRoot)) {
+      continue
+    }
+    $versionDirs = Get-ChildItem -Path $kitRoot -Directory -ErrorAction SilentlyContinue |
+      Where-Object { $_.Name -match '^\d+\.\d+\.\d+\.\d+$' } |
+      Sort-Object { [version]$_.Name } -Descending
+    foreach ($verDir in $versionDirs) {
+      foreach ($sdkArch in $archOrder) {
+        $cand = Join-Path $verDir.FullName "$sdkArch\signtool.exe"
+        if (Test-Path $cand) {
+          return $cand
+        }
+      }
+    }
+    foreach ($sdkArch in $archOrder) {
+      $cand = Join-Path $kitRoot "$sdkArch\signtool.exe"
+      if (Test-Path $cand) {
+        return $cand
+      }
+    }
+  }
+
+  throw "Authenticode signing requested but signtool.exe was not found. Set HI0_SIGNTOOL_BIN or add Windows SDK bin directory to PATH."
+}
+
+function Invoke-AuthenticodeSign {
+  param(
+    [Parameter(Mandatory = $true)]
+    [string]$FilePath
+  )
+
+  if (-not (Test-AuthenticodeSigningConfigured)) {
+    return
+  }
+
+  $pfxPath = $env:HI0_WIN_SIGN_PFX
+  $certSha1 = $env:HI0_WIN_SIGN_CERT_SHA1
+  if ($pfxPath -and -not (Test-Path $pfxPath)) {
+    throw "Authenticode signing requested but HI0_WIN_SIGN_PFX file does not exist at $pfxPath"
+  }
+
+  $signtool = Resolve-SignToolPath
+  $timestampUrl = if (-not [string]::IsNullOrWhiteSpace($env:HI0_WIN_SIGN_TIMESTAMP_URL)) {
+    $env:HI0_WIN_SIGN_TIMESTAMP_URL.Trim()
+  } else {
+    'http://timestamp.digicert.com'
+  }
+
+  $signArgs = @('sign', '/fd', 'SHA256', '/tr', $timestampUrl, '/td', 'SHA256')
+  if ($pfxPath) {
+    $signArgs += @('/f', $pfxPath)
+    if (-not [string]::IsNullOrEmpty($env:HI0_WIN_SIGN_PFX_PASSWORD)) {
+      $signArgs += @('/p', $env:HI0_WIN_SIGN_PFX_PASSWORD)
+    }
+  } else {
+    $signArgs += @('/sha1', $certSha1.Trim())
+  }
+  $signArgs += $FilePath
+
+  $maxAttempts = 3
+  for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+    Write-Information "Authenticode signing $FilePath..."
+    $global:LASTEXITCODE = 0
+    $prevNativeErr = if ($PSVersionTable.PSVersion.Major -ge 7) { $PSNativeCommandUseErrorActionPreference } else { $false }
+    try {
+      if ($PSVersionTable.PSVersion.Major -ge 7) {
+        $PSNativeCommandUseErrorActionPreference = $false
+      }
+      & $signtool @signArgs
+      $signExit = $LASTEXITCODE
+    } finally {
+      if ($PSVersionTable.PSVersion.Major -ge 7) {
+        $PSNativeCommandUseErrorActionPreference = $prevNativeErr
+      }
+    }
+    if ($signExit -eq 0) {
+      return
+    }
+    if ($attempt -lt $maxAttempts) {
+      Write-Warning "signtool.exe exited with code $signExit for $FilePath (attempt $attempt/$maxAttempts); retrying..."
+      Start-Sleep -Seconds 3
+    } else {
+      throw "signtool.exe failed for $FilePath with exit code $signExit"
+    }
+  }
+}
+
+if (-not [string]::IsNullOrWhiteSpace($SignFile)) {
+  if (-not (Test-AuthenticodeSigningConfigured)) {
+    throw "SignFile mode requires HI0_WIN_SIGN_PFX or HI0_WIN_SIGN_CERT_SHA1 to be configured."
+  }
+  Invoke-AuthenticodeSign -FilePath $SignFile
+  exit 0
 }
 
 function Resolve-ExpectedNodeSha256 {
@@ -150,6 +280,8 @@ if (-not (Test-Path $UpdaterExe)) {
   throw "Expected built updater binary not found at $UpdaterExe"
 }
 
+<<<<<<< HEAD
+=======
 function Invoke-AuthenticodeSign {
   param(
     [Parameter(Mandatory = $true)]
@@ -192,6 +324,7 @@ function Invoke-AuthenticodeSign {
   }
 }
 
+>>>>>>> origin/main
 # 3. Prepare staging layout
 if (Test-Path $StageDir) {
   Remove-Item -Recurse -Force $StageDir
@@ -473,20 +606,36 @@ if (-not $SkipInstaller) {
     Remove-Item -Force $SetupOut
   }
 
-  Write-Information "Compiling Inno Setup 6 installer via $IsccExe..."
-  Invoke-NativeCommand -FilePath $IsccExe -ArgumentList @(
+  $isccArgs = @(
     "/DMyAppVersion=$Version",
     "/DMyAppFileVersion=$FileVersion",
     "/DMyAppArch=$Arch",
     "/DMySourceDir=$StageDir",
     "/DMyOutputDir=$DistDir",
-    "/DMyOutputBaseFilename=$SetupBaseName",
-    $IssFile
-  ) -Description 'Inno Setup compilation'
+    "/DMyOutputBaseFilename=$SetupBaseName"
+  )
+  if (Test-AuthenticodeSigningConfigured) {
+    # Validate signtool availability upfront; invoke this script via -SignFile so ISCC.exe
+    # never receives or logs PFX credentials in its Sign Tool command line.
+    $null = Resolve-SignToolPath
+    $PwshExe = (Get-Process -Id $PID).Path
+    if (-not $PwshExe -or -not (Test-Path $PwshExe)) {
+      $cmdPwsh = Get-Command pwsh -ErrorAction SilentlyContinue
+      $PwshExe = if ($cmdPwsh -and $cmdPwsh.Source) { $cmdPwsh.Source } else { 'pwsh.exe' }
+    }
+    $pwshEscaped = $PwshExe.Replace('$', '$$')
+    $scriptEscaped = $PSCommandPath.Replace('$', '$$')
+    $signToolCmd = "`$q$pwshEscaped`$q -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `$q$scriptEscaped`$q -SignFile `$f"
+    $isccArgs += "/Shi0sign=$signToolCmd"
+    $isccArgs += '/DMySignTool=hi0sign'
+  }
+  $isccArgs += $IssFile
+
+  Write-Information "Compiling Inno Setup 6 installer via $IsccExe..."
+  Invoke-NativeCommand -FilePath $IsccExe -ArgumentList $isccArgs -Description 'Inno Setup compilation'
   if (-not (Test-Path $SetupOut)) {
     throw "Expected Inno Setup output not found at $SetupOut"
   }
-  Invoke-AuthenticodeSign -FilePath $SetupOut
 
   $setupMb = [math]::Round((Get-Item $SetupOut).Length / 1MB, 1)
   Write-Information "Built Inno Setup installer: $SetupOut (${setupMb} MB)"

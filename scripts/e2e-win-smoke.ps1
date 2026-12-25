@@ -18,7 +18,8 @@ param(
   [string]$SetupExe = '',
   [string]$PortableZip = '',
   [string]$ChecksumsFile = '',
-  [int]$TestPort = 17742
+  [int]$TestPort = 17742,
+  [switch]$RequireSigned
 )
 
 $ErrorActionPreference = 'Stop'
@@ -85,6 +86,30 @@ function Show-Hi0Log {
       Get-Content -Path $p -Tail 80 | Out-Host
     }
   }
+}
+
+function Assert-AuthenticodeSignature {
+  param(
+    [Parameter(Mandatory = $true)]
+    [string]$FilePath
+  )
+
+  $sig = Get-AuthenticodeSignature -FilePath $FilePath
+  if ($sig.Status -ne 'Valid' -or -not $sig.SignerCertificate) {
+    throw "Expected valid Authenticode signature on $FilePath, got Status=$($sig.Status) ($($sig.StatusMessage))"
+  }
+  if (-not $sig.TimeStamperCertificate) {
+    throw "Expected RFC 3161 timestamped Authenticode signature on $FilePath, but TimeStamperCertificate is missing"
+  }
+  $expectedSubject = if ($env:HI0_WINDOWS_SIGNER_SUBJECT) { $env:HI0_WINDOWS_SIGNER_SUBJECT.Trim() } else { '' }
+  if ($expectedSubject -and ($sig.SignerCertificate.Subject.IndexOf($expectedSubject, [System.StringComparison]::OrdinalIgnoreCase) -lt 0)) {
+    throw "Authenticode signer subject mismatch on ${FilePath}: expected substring '$expectedSubject', got '$($sig.SignerCertificate.Subject)'"
+  }
+  $expectedThumbprint = if ($env:HI0_WINDOWS_SIGNER_THUMBPRINT) { $env:HI0_WINDOWS_SIGNER_THUMBPRINT.Trim().ToUpperInvariant() } else { '' }
+  if ($expectedThumbprint -and ($sig.SignerCertificate.Thumbprint.Trim().ToUpperInvariant() -ne $expectedThumbprint)) {
+    throw "Authenticode signer thumbprint mismatch on ${FilePath}: expected '$expectedThumbprint', got '$($sig.SignerCertificate.Thumbprint)'"
+  }
+  Write-Information "  OK: Valid timestamped Authenticode signature on $(Split-Path -Leaf $FilePath) (Subject=$($sig.SignerCertificate.Subject))"
 }
 
 function Wait-Hi0HubStatus {
@@ -210,6 +235,21 @@ if (-not $installReg.InstallDir) {
   throw "Expected InstallDir value missing in $InstallDirRegKey"
 }
 Write-Information "  OK: Installed to $InstallDir (version $($reg.DisplayVersion))"
+
+$signingExpected = [bool](
+  $RequireSigned -or
+  -not [string]::IsNullOrWhiteSpace($env:HI0_WIN_SIGN_PFX) -or
+  -not [string]::IsNullOrWhiteSpace($env:HI0_WIN_SIGN_CERT_SHA1) -or
+  -not [string]::IsNullOrWhiteSpace($env:HI0_WINDOWS_SIGNER_SUBJECT) -or
+  -not [string]::IsNullOrWhiteSpace($env:HI0_WINDOWS_SIGNER_THUMBPRINT)
+)
+if ($signingExpected) {
+  foreach ($signedBinary in @($SetupExe, $Hi0Exe, $UpdaterExe, $UninstallExe)) {
+    Assert-AuthenticodeSignature -FilePath $signedBinary
+  }
+} else {
+  Write-Information '  SKIP: Authenticode signature verification (unsigned build)'
+}
 
 # 3. Launch installed Hi0.exe on isolated port & wait for Hub readiness
 Write-Information "[3/9] Launching installed Hi0.exe on port $TestPort..."
