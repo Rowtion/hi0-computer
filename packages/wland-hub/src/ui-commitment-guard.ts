@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 export type IrreversibleCommitmentKind = 'delete' | 'payment' | 'send';
 
 export interface IrreversibleCommitmentMatch {
@@ -124,6 +126,26 @@ export const DOM_SECRET_FIELD_CHECK_HELPER = `
   };
 `;
 
+function buildSecretFieldHelperKey(prefix: string, expression: string): string {
+  const shortHash = createHash('sha256').update(expression).digest('hex').slice(0, 12);
+  return `${prefix}_${shortHash}`;
+}
+
+/**
+ * Parameterized zero-side-effect DOM helper checking whether `document.activeElement` (or an
+ * element at `(pt.x, pt.y)`) is a password or payment-card secret input field.
+ */
+export const DETECT_DOM_SECRET_FIELD_EXPRESSION = `(pt) => {
+  ${DOM_SECRET_FIELD_CHECK_HELPER}
+  const el = pt ? document.elementFromPoint(pt.x, pt.y) : document.activeElement;
+  return classifyDomSecretElement(el);
+}`;
+
+export const DETECT_DOM_SECRET_FIELD_HELPER_KEY = buildSecretFieldHelperKey(
+  '__hi0DetectSecret',
+  DETECT_DOM_SECRET_FIELD_EXPRESSION,
+);
+
 /**
  * Zero-side-effect DOM expression checking whether `document.activeElement` (or an element at `(x, y)`)
  * is a password or payment-card secret input field that AI must never populate directly.
@@ -133,12 +155,46 @@ export function buildDetectDomSecretFieldExpr(coords?: { x: number; y: number })
     coords && Number.isFinite(coords.x) && Number.isFinite(coords.y)
       ? `{ x: ${Math.round(coords.x)}, y: ${Math.round(coords.y)} }`
       : 'null';
-  return `((pt) => {
-    ${DOM_SECRET_FIELD_CHECK_HELPER}
-    const el = pt ? document.elementFromPoint(pt.x, pt.y) : document.activeElement;
-    return classifyDomSecretElement(el);
-  })(${coordArg})`;
+  return `(${DETECT_DOM_SECRET_FIELD_EXPRESSION})(${coordArg})`;
 }
+
+/**
+ * Parameterized atomic in-page helper checking whether the currently focused element (including
+ * open shadow roots and same-origin iframes) is a protected password or payment-card field, and
+ * clearing its value plus dispatching an `input` event only when unprotected.
+ */
+export const CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_EXPRESSION = `() => {
+  ${DOM_SECRET_FIELD_CHECK_HELPER}
+  let el = document.activeElement;
+  for (let d = 0; d < 16 && el; d += 1) {
+    if (el.shadowRoot && el.shadowRoot.activeElement) {
+      el = el.shadowRoot.activeElement;
+      continue;
+    }
+    const tag = typeof el.tagName === 'string' ? el.tagName.toUpperCase() : '';
+    if (tag === 'IFRAME' || tag === 'FRAME') {
+      try {
+        if (el.contentDocument && el.contentDocument.activeElement) {
+          el = el.contentDocument.activeElement;
+          continue;
+        }
+      } catch {}
+    }
+    break;
+  }
+  const check = classifyDomSecretElement(el);
+  if (check.protected) return check;
+  if (el && 'value' in el) {
+    el.value = '';
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+  return { protected: false };
+}`;
+
+export const CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_HELPER_KEY = buildSecretFieldHelperKey(
+  '__hi0ClearSecret',
+  CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_EXPRESSION,
+);
 
 /**
  * Atomic in-page expression checking whether the currently focused element (including open shadow
@@ -146,31 +202,5 @@ export function buildDetectDomSecretFieldExpr(coords?: { x: number; y: number })
  * value plus dispatching an `input` event only when unprotected.
  */
 export function buildCheckSecretAndClearActiveFieldExpr(): string {
-  return `(() => {
-    ${DOM_SECRET_FIELD_CHECK_HELPER}
-    let el = document.activeElement;
-    for (let d = 0; d < 16 && el; d += 1) {
-      if (el.shadowRoot && el.shadowRoot.activeElement) {
-        el = el.shadowRoot.activeElement;
-        continue;
-      }
-      const tag = typeof el.tagName === 'string' ? el.tagName.toUpperCase() : '';
-      if (tag === 'IFRAME' || tag === 'FRAME') {
-        try {
-          if (el.contentDocument && el.contentDocument.activeElement) {
-            el = el.contentDocument.activeElement;
-            continue;
-          }
-        } catch {}
-      }
-      break;
-    }
-    const check = classifyDomSecretElement(el);
-    if (check.protected) return check;
-    if (el && 'value' in el) {
-      el.value = '';
-      el.dispatchEvent(new Event('input', { bubbles: true }));
-    }
-    return { protected: false };
-  })()`;
+  return `(${CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_EXPRESSION})()`;
 }

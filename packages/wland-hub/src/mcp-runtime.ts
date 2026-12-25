@@ -33,21 +33,28 @@ import {
   type RedactRect,
 } from './redaction.js';
 import {
-  buildCheckSecretAndClearActiveFieldExpr,
-  buildDetectDomSecretFieldExpr,
+  CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_EXPRESSION,
+  CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_HELPER_KEY,
   classifyIrreversibleControlCommitment,
+  DETECT_DOM_SECRET_FIELD_EXPRESSION,
+  DETECT_DOM_SECRET_FIELD_HELPER_KEY,
   isProtectedSecretControlNode,
 } from './ui-commitment-guard.js';
 import {
-  buildSensitiveRectsProbeExpression,
   CDP_NAVIGATE_SETTLE_EXPRESSION,
+  CDP_NAVIGATE_SETTLE_HELPER_KEY,
   CDP_POST_ACTION_SETTLE_EXPRESSION,
+  CDP_POST_ACTION_SETTLE_HELPER_KEY,
   CDP_WAIT_CONDITION_EXPRESSION,
+  CDP_WAIT_CONDITION_HELPER_KEY,
   KEY_CODE_MAP,
   OBSERVE_EXPRESSION,
   OBSERVE_HELPER_KEY,
   PAGE_SUMMARY_EXPRESSION,
   SCROLL_REF_INTO_VIEW_EXPRESSION,
+  SCROLL_REF_INTO_VIEW_HELPER_KEY,
+  SENSITIVE_RECTS_PROBE_EXPRESSION,
+  SENSITIVE_RECTS_PROBE_HELPER_KEY,
   validateWaitSelector,
 } from './runtime/cdp-dom-engine.js';
 export { validateWaitSelector };
@@ -797,8 +804,10 @@ export function createMcpRuntime(options: {
     maxWaitMs = 250,
   ): Promise<{ targetId?: string | null; value: { url: string; title: string } }> {
     try {
-      return await evalPage<{ url: string; title: string }>(
-        `(${CDP_NAVIGATE_SETTLE_EXPRESSION})(${Math.round(maxWaitMs)})`,
+      return await evalPageHelper<{ url: string; title: string }>(
+        CDP_NAVIGATE_SETTLE_HELPER_KEY,
+        CDP_NAVIGATE_SETTLE_EXPRESSION,
+        [Math.round(maxWaitMs)],
         targetId,
         cdpPort,
       );
@@ -1422,12 +1431,18 @@ export function createMcpRuntime(options: {
       }
       try {
         const tid = await resolveCdpTargetId(undefined, route, { win: w });
-        const vpEval = await evalPage<{
+        const vpEval = await evalPageHelper<{
           width?: number;
           height?: number;
           dpr?: number;
           sensitiveRects?: RedactRect[];
-        }>(buildSensitiveRectsProbeExpression(false), tid, route.cdpPort);
+        }>(
+          SENSITIVE_RECTS_PROBE_HELPER_KEY,
+          SENSITIVE_RECTS_PROBE_EXPRESSION,
+          [false],
+          tid,
+          route.cdpPort,
+        );
         const rawRects = Array.isArray(vpEval?.value?.sensitiveRects)
           ? vpEval.value.sensitiveRects
           : [];
@@ -3146,7 +3161,7 @@ export function createMcpRuntime(options: {
             resolvedNode.channel === 'cdp' &&
             (action === 'click' || action === 'dblclick' || action === 'hover' || action === 'fill')
           ) {
-            const scrolled = await evalPage<{
+            const scrolled = await evalPageHelper<{
               x?: number;
               y?: number;
               inViewport?: boolean;
@@ -3162,7 +3177,9 @@ export function createMcpRuntime(options: {
               url?: string;
               title?: string;
             } | null>(
-              `(${SCROLL_REF_INTO_VIEW_EXPRESSION})(${JSON.stringify(parsed.snapId)}, ${JSON.stringify(parsed.nodeId)}, ${JSON.stringify(resolvedNode.role || '')}, ${JSON.stringify(resolvedNode.name || '')})`,
+              SCROLL_REF_INTO_VIEW_HELPER_KEY,
+              SCROLL_REF_INTO_VIEW_EXPRESSION,
+              [parsed.snapId, parsed.nodeId, resolvedNode.role || '', resolvedNode.name || ''],
               targetId,
               cdpPort,
             ).catch(() => null);
@@ -3450,8 +3467,10 @@ export function createMcpRuntime(options: {
                 ? scrolledRefMeta.hitProtected
                 : Boolean(
                     (
-                      await evalPage<{ protected?: boolean }>(
-                        buildDetectDomSecretFieldExpr({ x: cx, y: cy }),
+                      await evalPageHelper<{ protected?: boolean }>(
+                        DETECT_DOM_SECRET_FIELD_HELPER_KEY,
+                        DETECT_DOM_SECRET_FIELD_EXPRESSION,
+                        [Number.isFinite(cx) && Number.isFinite(cy) ? { x: Math.round(cx), y: Math.round(cy) } : null],
                         targetId,
                         cdpPort,
                       ).catch(() => null)
@@ -3465,8 +3484,10 @@ export function createMcpRuntime(options: {
             }
             await dispatchCdpClick(cx, cy, 'left', 1, targetId, cdpPort);
           }
-          const activeCheck = await evalPage<{ protected?: boolean }>(
-            buildCheckSecretAndClearActiveFieldExpr(),
+          const activeCheck = await evalPageHelper<{ protected?: boolean }>(
+            CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_HELPER_KEY,
+            CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_EXPRESSION,
+            [],
             targetId,
             cdpPort,
           );
@@ -3484,8 +3505,10 @@ export function createMcpRuntime(options: {
             await dispatchCdpKey('Enter', targetId, cdpPort);
           }
         } else if (action === 'type') {
-          const activeSecret = await evalPage<{ protected?: boolean }>(
-            buildDetectDomSecretFieldExpr(),
+          const activeSecret = await evalPageHelper<{ protected?: boolean }>(
+            DETECT_DOM_SECRET_FIELD_HELPER_KEY,
+            DETECT_DOM_SECRET_FIELD_EXPRESSION,
+            [null],
             targetId,
             cdpPort,
           ).catch(() => null);
@@ -3527,8 +3550,10 @@ export function createMcpRuntime(options: {
             (typeof scrolledRefMeta?.isCombobox === 'boolean'
               ? scrolledRefMeta.isCombobox
               : resolvedNode?.role === 'combobox');
-          const after = await evalPage<{ url: string; title: string }>(
-            `(${CDP_POST_ACTION_SETTLE_EXPRESSION})(${JSON.stringify(isComboboxFill)})`,
+          const after = await evalPageHelper<{ url: string; title: string }>(
+            CDP_POST_ACTION_SETTLE_HELPER_KEY,
+            CDP_POST_ACTION_SETTLE_EXPRESSION,
+            [isComboboxFill],
             targetId,
             cdpPort,
           ).catch(() => null);
@@ -4143,8 +4168,10 @@ export function createMcpRuntime(options: {
           win: activeWin,
         });
         const cdp = await requireCdp();
-        const typeSecret = await evalPage<{ protected?: boolean }>(
-          buildDetectDomSecretFieldExpr(),
+        const typeSecret = await evalPageHelper<{ protected?: boolean }>(
+          DETECT_DOM_SECRET_FIELD_HELPER_KEY,
+          DETECT_DOM_SECRET_FIELD_EXPRESSION,
+          [null],
           targetId,
           typeCdpPort,
         ).catch(() => null);
@@ -4386,8 +4413,10 @@ export function createMcpRuntime(options: {
           // Probe sensitive inputs before capturing so pages with secrets perform a single
           // lossless PNG capture instead of a wasted speculative JPEG + PNG recapture.
           try {
-            vpEval = await evalPage<SensitiveProbeValue>(
-              buildSensitiveRectsProbeExpression(Boolean(input.fullPage)),
+            vpEval = await evalPageHelper<SensitiveProbeValue>(
+              SENSITIVE_RECTS_PROBE_HELPER_KEY,
+              SENSITIVE_RECTS_PROBE_EXPRESSION,
+              [Boolean(input.fullPage)],
               targetId,
               shotCdpPort,
             );
@@ -4413,8 +4442,10 @@ export function createMcpRuntime(options: {
           // run the DOM probe and full-viewport PNG capture in parallel.
           [shot, vpEval] = await Promise.all([
             captureCdpScreenshot('png'),
-            evalPage<SensitiveProbeValue>(
-              buildSensitiveRectsProbeExpression(Boolean(input.fullPage)),
+            evalPageHelper<SensitiveProbeValue>(
+              SENSITIVE_RECTS_PROBE_HELPER_KEY,
+              SENSITIVE_RECTS_PROBE_EXPRESSION,
+              [Boolean(input.fullPage)],
               targetId,
               shotCdpPort,
             ).catch(() => null),
@@ -4565,8 +4596,10 @@ export function createMcpRuntime(options: {
             };
           };
           try {
-            check = await evalPage(
-              `(${CDP_WAIT_CONDITION_EXPRESSION})(${JSON.stringify(waitText)}, ${JSON.stringify(waitSelector)}, ${JSON.stringify(waitUrlContains)}, ${Math.round(remainingMs)})`,
+            check = await evalPageHelper(
+              CDP_WAIT_CONDITION_HELPER_KEY,
+              CDP_WAIT_CONDITION_EXPRESSION,
+              [waitText, waitSelector, waitUrlContains, Math.round(remainingMs)],
               targetId,
               waitCdpPort,
             );
