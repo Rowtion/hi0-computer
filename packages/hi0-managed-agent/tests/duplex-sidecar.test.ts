@@ -360,10 +360,28 @@ describe('ManagedDuplexSidecar (Inkling/Skydive Text Duplex), turn.heartbeat, In
       events.push(ev);
     };
 
+    const liveActivityCalls: Array<{
+      sessionId: string;
+      activeToolName?: string;
+      includeRecentFiles?: boolean;
+    }> = [];
+
     const driver = new ManagedFxDriver({
       durability,
       resolveProviderConfig: () => providerConfig,
-      getLiveToolActivity: () => liveToolSnapshot,
+      getLiveToolActivity: (sid, activeToolName, opts) => {
+        liveActivityCalls.push({
+          sessionId: sid,
+          activeToolName,
+          includeRecentFiles: opts?.includeRecentFiles,
+        });
+        if (!liveToolSnapshot) return null;
+        if (opts?.includeRecentFiles) {
+          return Promise.resolve(liveToolSnapshot);
+        }
+        const { recentFiles: _ignored, ...withoutRecent } = liveToolSnapshot;
+        return withoutRecent;
+      },
       emitEvent: (sid, payload) => {
         emitToStore(sid, payload as unknown as Record<string, unknown>);
       },
@@ -408,12 +426,12 @@ describe('ManagedDuplexSidecar (Inkling/Skydive Text Duplex), turn.heartbeat, In
 
     const sidecar = new ManagedDuplexSidecar({
       resolveProviderConfig: () => providerConfig,
-      buildSnapshot: (sid) => ({
+      buildSnapshot: async (sid) => ({
         sessionId: sid,
         sessionTitle: store.getSession(sid)?.title,
         isRunning: driver.isSessionRunning(sid),
         recentMessages: store.listMessages(sid).slice(-6),
-        activeTurn: driver.getActiveTurnTelemetry(sid),
+        activeTurn: await driver.getActiveTurnTelemetry(sid),
       }),
       captureStageFrame: async () => ({
         mimeType: 'image/png',
@@ -481,6 +499,10 @@ describe('ManagedDuplexSidecar (Inkling/Skydive Text Duplex), turn.heartbeat, In
     assert.match(inspected.allText, /SCORE_1480/);
     assert.match(inspected.allText, /\/workspace\/out\/progress\.txt/);
     assert.match(inspected.allText, /target score is 2048/);
+    assert.ok(
+      liveActivityCalls.some((c) => c.includeRecentFiles === true),
+      'Sidecar getActiveTurnTelemetry must opt in with includeRecentFiles: true',
+    );
 
     // Verify SSE event ordering: sidecar.started -> sidecar.delta -> sidecar.completed arrived BEFORE tool.completed!
     const sidecarStartedIdx = events.findIndex(
@@ -558,6 +580,7 @@ describe('ManagedDuplexSidecar (Inkling/Skydive Text Duplex), turn.heartbeat, In
     const port = (mockServer.address() as AddressInfo).port;
 
     const heartbeats: Array<Extract<ManagedDriverEvent, { type: 'turn.heartbeat' }>> = [];
+    const heartbeatLiveCalls: Array<{ includeRecentFiles?: boolean }> = [];
     const driver = new ManagedFxDriver({
       heartbeatIntervalMs: 65,
       resolveProviderConfig: () => ({
@@ -567,11 +590,14 @@ describe('ManagedDuplexSidecar (Inkling/Skydive Text Duplex), turn.heartbeat, In
         effortMode: 'low',
         apiKey: 'sk-hb-test',
       }),
-      getLiveToolActivity: () => ({
-        phaseTitle: 'Bundling workspace',
-        stdoutBytes: 256,
-        outputTail: 'dist/index.js 42kb\n',
-      }),
+      getLiveToolActivity: (_sid, _toolName, opts) => {
+        heartbeatLiveCalls.push({ includeRecentFiles: opts?.includeRecentFiles });
+        return {
+          phaseTitle: 'Bundling workspace',
+          stdoutBytes: 256,
+          outputTail: 'dist/index.js 42kb\n',
+        };
+      },
       onEvent: (ev) => {
         if (ev.type === 'turn.heartbeat') {
           heartbeats.push(ev);
@@ -611,6 +637,11 @@ describe('ManagedDuplexSidecar (Inkling/Skydive Text Duplex), turn.heartbeat, In
     assert.match(execHb.detail ?? '', /Bundling workspace/);
     assert.match(execHb.detail ?? '', /256 B stdout/);
     assert.match(execHb.detail ?? '', /dist\/index\.js 42kb/);
+    assert.ok(heartbeatLiveCalls.length > 0, 'Expected heartbeat to query getLiveToolActivity');
+    assert.ok(
+      heartbeatLiveCalls.every((c) => c.includeRecentFiles === false),
+      `Expected every heartbeat tick to pass includeRecentFiles: false, saw: ${JSON.stringify(heartbeatLiveCalls)}`,
+    );
 
     // Confirm zero leaked heartbeats after completion
     const countAfterCompletion = heartbeats.length;
