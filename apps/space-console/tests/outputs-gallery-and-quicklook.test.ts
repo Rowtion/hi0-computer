@@ -312,3 +312,74 @@ test('SpaceQuickLookOverlay toolbar exposes Download and Delete for all types an
     assert.match(html, /data-action="ql-delete"/, `Delete missing for ${path}`);
   }
 });
+
+test('parseActivityTarget routes outputs to gallery view, managed:<id> to session, and null/other to default history', async () => {
+  const { ACTIVITY_OUTPUTS_TARGET, parseActivityTarget } = await import(
+    '../src/native-apps/NativeAppManager'
+  );
+
+  assert.equal(ACTIVITY_OUTPUTS_TARGET, 'outputs');
+  assert.deepEqual(parseActivityTarget('outputs'), {
+    initialGalleryView: true,
+    initialManagedSessionId: null,
+  });
+  assert.deepEqual(parseActivityTarget('managed:sess-42'), {
+    initialGalleryView: false,
+    initialManagedSessionId: 'sess-42',
+  });
+  assert.deepEqual(parseActivityTarget('managed:'), {
+    initialGalleryView: false,
+    initialManagedSessionId: null,
+  });
+  assert.deepEqual(parseActivityTarget(null), {
+    initialGalleryView: false,
+    initialManagedSessionId: null,
+  });
+  assert.deepEqual(parseActivityTarget(undefined), {
+    initialGalleryView: false,
+    initialManagedSessionId: null,
+  });
+  assert.deepEqual(parseActivityTarget('unknown'), {
+    initialGalleryView: false,
+    initialManagedSessionId: null,
+  });
+});
+
+test('Hi0ActivityApp renders OutputsGalleryView when initialGalleryView is true and default history otherwise', async () => {
+  const { I18nProvider, setLocale } = await import('../src/i18n');
+  const { Hi0ActivityApp } = await import('../src/native-apps/Hi0ActivityApp');
+  await setLocale('en', { persist: false, syncStorage: false });
+
+  const galleryHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(Hi0ActivityApp, {
+        entries: [],
+        liveHierarchies: [],
+        recentOutputs: SAMPLE_OUTPUTS,
+        initialGalleryView: true,
+        onOpenOutput: () => undefined,
+      }),
+    ),
+  );
+  assert.match(galleryHtml, /data-filter="agent"/);
+  assert.match(galleryHtml, /data-action="toggle-selection-mode"/);
+  assert.match(galleryHtml, /Q4 Market Brief/);
+
+  const defaultHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(Hi0ActivityApp, {
+        entries: [],
+        liveHierarchies: [],
+        recentOutputs: SAMPLE_OUTPUTS,
+        onOpenOutput: () => undefined,
+      }),
+    ),
+  );
+  assert.doesNotMatch(defaultHtml, /data-filter="agent"/);
+  assert.doesNotMatch(defaultHtml, /data-action="toggle-selection-mode"/);
+});
+
