@@ -288,6 +288,7 @@ export function AgentModelsSettingsSection({
     setRemovingVoiceKey(true);
     setVoiceFeedbackError(null);
     try {
+      const geminiCard = connectedById.get('gemini');
       const res = await hubFetch('/api/gemini/key', { method: 'DELETE' });
       const data = (await res.json().catch(() => ({ ok: false }))) as {
         ok?: boolean;
@@ -296,6 +297,9 @@ export function AgentModelsSettingsSection({
       if (!res.ok || data.ok === false) {
         setVoiceFeedbackError(data.error || t('settings.agent.saveFailed'));
         return;
+      }
+      if (geminiCard) {
+        await removeManagedProvider('gemini', { authKind: geminiCard.authKind });
       }
       setConfirmRemoveVoice(false);
       setVoiceKeyEditorOpen(false);
@@ -452,9 +456,7 @@ export function AgentModelsSettingsSection({
                     onClick={() => {
                       setVoiceKeyEditorOpen(false);
                       setVoiceFeedbackError(null);
-                      const isOnlyGeminiProvider =
-                        connectedCards.length <= 1 && connectedCards[0]?.id === 'gemini';
-                      if (isOnlyGeminiProvider) {
+                      if (connectedById.has('gemini')) {
                         setConfirmRemoveVoice((prev) => !prev);
                       } else {
                         void handleRemoveVoiceKey();
@@ -551,7 +553,9 @@ export function AgentModelsSettingsSection({
                       {t('settings.agent.voiceRemoveConfirmTitle')}
                     </strong>
                     <p className="hi0-macset__inline-confirm-desc">
-                      {t('settings.agent.voiceRemoveConfirmDesc')}
+                      {connectedCards.length <= 1 && connectedCards[0]?.id === 'gemini'
+                        ? `${t('settings.agent.voiceRemoveConfirmDesc')} ${t('settings.agent.removeLastConfirmDesc')}`
+                        : t('settings.agent.voiceRemoveConfirmDesc')}
                     </p>
                   </div>
                 </div>

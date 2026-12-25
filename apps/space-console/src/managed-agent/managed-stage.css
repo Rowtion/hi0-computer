@@ -2600,7 +2600,7 @@
   top: auto;
   right: auto;
   bottom: auto;
-  z-index: 6500;
+  z-index: var(--z-overlay-popover-portal, 6100);
 }
 
 .hi0-stmp__popover[data-halign='right']:not(.hi0-stmp__popover--portal) {

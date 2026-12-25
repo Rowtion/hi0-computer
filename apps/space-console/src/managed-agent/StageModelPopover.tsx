@@ -48,7 +48,7 @@ const STAGE_PROVIDER_KEYS: Partial<Record<ManagedBuiltinProviderId, MessageKey>>
   grok: 'settings.agent.provider.grok',
 };
 
-export interface StagePopoverRect {
+interface StagePopoverRect {
   left: number;
   right: number;
   top: number;
