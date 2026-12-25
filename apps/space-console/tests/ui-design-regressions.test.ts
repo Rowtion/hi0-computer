@@ -1534,6 +1534,7 @@ test('Desktop toasts mount in a dedicated top-level layer above overlays and .hi
     assert.ok(m, `tokens.css must define ${name}`);
     return Number(m[1]);
   };
+  const zVoiceAmbient = readTokenNum('--z-voice-ambient');
   const zIsland = readTokenNum('--z-island');
   const zIslandOpen = readTokenNum('--z-island-open');
   const zFsExit = readTokenNum('--z-fullscreen-exit');
@@ -1542,6 +1543,8 @@ test('Desktop toasts mount in a dedicated top-level layer above overlays and .hi
   const zQuickLook = readTokenNum('--z-overlay-quicklook');
   const zSettings = readTokenNum('--z-overlay-settings');
   const zLauncher = readTokenNum('--z-overlay-launcher');
+  const zSubtitlesScrim = readTokenNum('--z-overlay-subtitles-scrim');
+  const zSubtitles = readTokenNum('--z-overlay-subtitles');
   const zHandoff = readTokenNum('--z-overlay-handoff');
   const zVoicePill = readTokenNum('--z-overlay-voice-pill');
   const zDialog = readTokenNum('--z-dialog');
@@ -1551,9 +1554,12 @@ test('Desktop toasts mount in a dedicated top-level layer above overlays and .hi
   const zPopoverPortal = readTokenNum('--z-overlay-popover-portal');
   const zWinCaptionControls = readTokenNum('--z-win-caption-controls');
 
+  assert.equal(zVoiceAmbient, 4255);
   assert.equal(zIsland, 4340);
   assert.equal(zIslandOpen, 4380);
   assert.equal(zFsExit, 4270);
+  assert.equal(zSubtitlesScrim, 4540);
+  assert.equal(zSubtitles, 4550);
   assert.equal(zVoicePill, 4560);
   assert.equal(zDialog, 5000);
   assert.equal(zToast, 5500);
@@ -1563,14 +1569,17 @@ test('Desktop toasts mount in a dedicated top-level layer above overlays and .hi
   assert.equal(zHandoff, 6150);
   assert.equal(zWinCaptionControls, 6200);
   assert.ok(
-    zFsExit < zActivity &&
+    zVoiceAmbient < zFsExit &&
+      zFsExit < zActivity &&
       zActivity < zMoodboard &&
       zMoodboard < zQuickLook &&
       zQuickLook < zIsland &&
       zIsland < zIslandOpen &&
       zIslandOpen < zSettings &&
       zSettings < zLauncher &&
-      zLauncher < zVoicePill &&
+      zLauncher < zSubtitlesScrim &&
+      zSubtitlesScrim < zSubtitles &&
+      zSubtitles < zVoicePill &&
       zVoicePill < zDialog &&
       zDialog < zToast &&
       zToast < zOnboarding &&
@@ -1578,7 +1587,7 @@ test('Desktop toasts mount in a dedicated top-level layer above overlays and .hi
       zErrorRecovery < zPopoverPortal &&
       zPopoverPortal < zHandoff &&
       zHandoff < zWinCaptionControls,
-    'z-index token scale must strictly order fullscreen-exit < fullscreen overlays < island < open island < settings < launcher < voice pill < dialog < toast < onboarding < error recovery < portal popovers < security handoff < Windows caption controls',
+    'z-index token scale must strictly order voice-ambient < fullscreen-exit < fullscreen overlays < island < open island < settings < launcher < subtitles scrim < subtitles < voice pill < dialog < toast < onboarding < error recovery < portal popovers < security handoff < Windows caption controls',
   );
 
   // 2. DesktopToastLayer renders independently, and AgentActivityDrawer no longer renders .hi0-di-toast-tray
@@ -1667,6 +1676,18 @@ test('Desktop toasts mount in a dedicated top-level layer above overlays and .hi
   const managedStageCss = readFileSync(
     resolve(consoleRoot, 'src/managed-agent/managed-stage.css'),
     'utf8',
+  );
+  assert.match(
+    managedStageCss,
+    /\.hi0-voice-ambient\s*\{[^}]*z-index:\s*var\(--z-voice-ambient,\s*4255\);[^}]*pointer-events:\s*none;/s,
+  );
+  assert.match(
+    managedStageCss,
+    /\.hi0-live-subtitles__scrim\s*\{[^}]*z-index:\s*var\(--z-overlay-subtitles-scrim,\s*4540\);[^}]*pointer-events:\s*none;/s,
+  );
+  assert.match(
+    managedStageCss,
+    /\.hi0-live-subtitles\s*\{[^}]*z-index:\s*var\(--z-overlay-subtitles,\s*4550\);[^}]*pointer-events:\s*none;/s,
   );
   assert.match(
     managedStageCss,

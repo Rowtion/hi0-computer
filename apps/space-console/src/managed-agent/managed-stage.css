@@ -950,7 +950,7 @@
   right: 0;
   bottom: 0;
   height: 180px;
-  z-index: 4255;
+  z-index: var(--z-voice-ambient, 4255);
   pointer-events: none;
   overflow: hidden;
   isolation: isolate;
@@ -5151,7 +5151,7 @@
   left: 0;
   right: 0;
   height: min(210px, 28vh);
-  z-index: 4251;
+  z-index: var(--z-overlay-subtitles-scrim, 4540);
   pointer-events: none;
   user-select: none;
   animation: hi0-subtitle-scrim-in 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
@@ -5218,7 +5218,7 @@
   position: fixed;
   left: 72px;
   right: 72px;
-  z-index: 4252;
+  z-index: var(--z-overlay-subtitles, 4550);
   pointer-events: none;
   user-select: none;
   display: flex;
