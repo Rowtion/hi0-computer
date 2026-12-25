@@ -343,3 +343,93 @@ test('conditionally mounted stage pills and UninstallSection done notice do not 
   assert.doesNotMatch(wlandSrc, /className="hi0-stage-pill[^"]*"[^>]*role="status"/);
   assert.doesNotMatch(uninstallSrc, /hi0-macset__uninstall-done[^>]*role="status"/);
 });
+
+test('LiveSubtitleOverlay omits aria-live from rAF container and routes committed/debounced captions through LiveAnnouncerProvider', async () => {
+  const { LiveSubtitleOverlay } = await import('../src/managed-agent/LiveSubtitleOverlay');
+  const { DEFAULT_LIVE_SUBTITLE_STYLE } = await import('../src/managed-agent/live-subtitle-style');
+  const { I18nProvider } = await import('../src/i18n');
+  const { LiveAnnouncerProvider } = await import('../src/ui');
+
+  const html = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(
+        LiveAnnouncerProvider,
+        null,
+        React.createElement(LiveSubtitleOverlay, {
+          active: true,
+          style: DEFAULT_LIVE_SUBTITLE_STYLE,
+          docTheme: 'dark',
+          userCaption: null,
+          assistantCaption: {
+            speaker: 'assistant',
+            text: 'Deploying the updated build now.',
+            final: true,
+            updatedAt: Date.now(),
+          },
+          usePortal: false,
+        }),
+      ),
+    ),
+  );
+
+  assert.match(html, /class="hi0-live-subtitles"[^>]*role="region"/);
+  assert.doesNotMatch(
+    html,
+    /class="hi0-live-subtitles"[^>]*aria-live=/,
+    'LiveSubtitleOverlay must not attach aria-live to the rAF-mutated subtitle container',
+  );
+
+  const subtitleSrc = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/LiveSubtitleOverlay.tsx'),
+    'utf8',
+  );
+  assert.match(subtitleSrc, /useLiveAnnouncer\(\)/);
+  assert.match(subtitleSrc, /dedupeKey:\s*'live-subtitle:final'/);
+  assert.match(subtitleSrc, /dedupeKey:\s*'live-subtitle:sentence'/);
+  assert.match(subtitleSrc, /throttleMs:/);
+  assert.match(subtitleSrc, /lastAnnouncedSubtitleRef/);
+});
+
+test('NeedsYouTray, SpiritOrbDock, DiagnosticsSettingsSection, and OutputsGalleryView route status through LiveAnnouncerProvider with ref guards', () => {
+  const needsYouSrc = readFileSync(
+    resolve(consoleRoot, 'src/agent-island/NeedsYouTray.tsx'),
+    'utf8',
+  );
+  assert.match(needsYouSrc, /useLiveAnnouncer\(\)/);
+  assert.match(needsYouSrc, /announcedQuestionIdRef/);
+  assert.match(needsYouSrc, /announcedApprovalIdsRef/);
+  assert.match(needsYouSrc, /politeness:\s*'assertive'/);
+  assert.match(needsYouSrc, /dedupeKey:\s*`needs-you:question:\$\{reqId\}`/);
+  assert.match(needsYouSrc, /dedupeKey:\s*`needs-you:approval:\$\{item\.id\}`/);
+
+  const orbSrc = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/SpiritOrbDock.tsx'),
+    'utf8',
+  );
+  assert.match(orbSrc, /useLiveAnnouncer\(\)/);
+  assert.match(orbSrc, /lastAnnouncedSidecarKeyRef/);
+  assert.match(orbSrc, /dedupeKey:\s*`sidecar:error:\$\{latestSidecar\.queryId\}`/);
+  assert.match(orbSrc, /dedupeKey:\s*`sidecar:answer:\$\{latestSidecar\.queryId\}`/);
+
+  const diagSrc = readFileSync(
+    resolve(consoleRoot, 'src/settings/DiagnosticsSettingsSection.tsx'),
+    'utf8',
+  );
+  assert.match(diagSrc, /useLiveAnnouncer\(\)/);
+  assert.match(diagSrc, /prevErrorRef/);
+  assert.match(diagSrc, /prevLoadingRef/);
+  assert.match(diagSrc, /politeness:\s*'assertive'[\s\S]{0,60}dedupeKey:\s*'diagnostics:error'/);
+  assert.match(diagSrc, /politeness:\s*'polite'[\s\S]{0,60}dedupeKey:\s*'diagnostics:running'/);
+
+  const gallerySrc = readFileSync(
+    resolve(consoleRoot, 'src/native-apps/OutputsGalleryView.tsx'),
+    'utf8',
+  );
+  assert.match(gallerySrc, /useLiveAnnouncer\(\)/);
+  assert.match(gallerySrc, /prevSelectionRef/);
+  assert.match(gallerySrc, /prevEmptyFilterRef/);
+  assert.match(gallerySrc, /dedupeKey:\s*'outputs-gallery:selection'/);
+  assert.match(gallerySrc, /dedupeKey:\s*'outputs-gallery:empty-filter'/);
+});

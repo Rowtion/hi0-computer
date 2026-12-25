@@ -30,7 +30,7 @@ import React, {
 import type { ViewportObstacleBox } from '../components/spatial-browser-canvas';
 import { useI18n } from '../i18n';
 import { hubFetch } from '../lib/hub-auth';
-import { ChromeButton } from '../ui';
+import { ChromeButton, useLiveAnnouncer } from '../ui';
 import {
   BOOTSTRAP_TRY_MISSIONS,
   DAWN_ABYSS_GREETING_BEAT_MS,
@@ -2342,6 +2342,48 @@ export function SpiritOrbDock({
     stage !== 'panel' &&
     Boolean(latestSidecar && latestSidecar.queryId !== dismissedSidecarId) &&
     !(effectiveBackdropOccluded && latestSidecar?.status === 'completed');
+
+  const { announce } = useLiveAnnouncer();
+  const lastAnnouncedSidecarKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!showOverheadSidecarCard || !latestSidecar) {
+      if (!latestSidecar) {
+        lastAnnouncedSidecarKeyRef.current = null;
+      }
+      return;
+    }
+
+    if (latestSidecar.status === 'failed') {
+      const key = `${latestSidecar.queryId}:failed`;
+      if (lastAnnouncedSidecarKeyRef.current === key) return;
+      lastAnnouncedSidecarKeyRef.current = key;
+      announce(latestSidecar.error || t('managed.status.error'), {
+        politeness: 'assertive',
+        dedupeKey: `sidecar:error:${latestSidecar.queryId}`,
+      });
+      return;
+    }
+
+    const trimmedAnswer = latestSidecar.answer?.trim() ?? '';
+    if (latestSidecar.status === 'completed' && trimmedAnswer) {
+      const key = `${latestSidecar.queryId}:completed`;
+      if (lastAnnouncedSidecarKeyRef.current === key) return;
+      lastAnnouncedSidecarKeyRef.current = key;
+      announce(trimmedAnswer, {
+        politeness: 'polite',
+        dedupeKey: `sidecar:answer:${latestSidecar.queryId}`,
+      });
+    }
+  }, [
+    announce,
+    latestSidecar?.answer,
+    latestSidecar?.error,
+    latestSidecar?.queryId,
+    latestSidecar?.status,
+    showOverheadSidecarCard,
+    t,
+  ]);
 
   const showCapsuleAttachments =
     stage === 'capsule' &&

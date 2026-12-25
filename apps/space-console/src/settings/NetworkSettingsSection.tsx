@@ -210,7 +210,7 @@ export function NetworkSettingsSection({
 
   return (
     <section className="hi0-macset__section" data-section="network-egress">
-      <div
+      <h3
         className="hi0-macset__section-label"
         style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}
       >
@@ -231,7 +231,7 @@ export function NetworkSettingsSection({
               ? t('settings.network.badgeAllowlist', { count: allowedDomains.length })
               : t('settings.network.badgeAll')}
         </Badge>
-      </div>
+      </h3>
 
       <div className="hi0-macset__group">
         <div className="hi0-macset__row">
