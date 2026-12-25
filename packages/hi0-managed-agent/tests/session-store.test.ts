@@ -1389,3 +1389,70 @@ test('ManagedSessionStore survives transient vault failure during startup legacy
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('ManagedSessionStore.setOAuthCredentials rejects stale refresh writes but accepts unconditional sign-in writes', () => {
+  const store = new ManagedSessionStore();
+  try {
+    const now = Date.now();
+    const newerExpiresAt = now + 3_600_000;
+    const olderExpiresAt = now + 600_000;
+    const evenNewerExpiresAt = now + 7_200_000;
+
+    // 1. Initial sign-in stores newer token
+    store.setOAuthCredentials('codex', {
+      accessToken: 'at_newer_token',
+      refreshToken: 'rt_newer_token',
+      accountLabel: 'acct_codex_1',
+      expiresAt: newerExpiresAt,
+      source: 'sign_in',
+    });
+
+    // 2. Out-of-order refresh write with older expiresAt must be rejected
+    store.setOAuthCredentials('codex', {
+      accessToken: 'at_stale_refresh',
+      refreshToken: 'rt_stale_refresh',
+      accountLabel: 'acct_codex_1',
+      expiresAt: olderExpiresAt,
+      setActive: false,
+      source: 'refresh',
+    });
+
+    const afterStaleRefresh = store.getProviderCredentials('codex');
+    assert.equal(afterStaleRefresh.oauth?.accessToken, 'at_newer_token');
+    assert.equal(afterStaleRefresh.oauth?.refreshToken, 'rt_newer_token');
+    assert.equal(afterStaleRefresh.oauth?.expiresAt, newerExpiresAt);
+
+    // 3. Refresh write with newer expiresAt must succeed
+    store.setOAuthCredentials('codex', {
+      accessToken: 'at_rotated_newer',
+      refreshToken: 'rt_rotated_newer',
+      accountLabel: 'acct_codex_1',
+      expiresAt: evenNewerExpiresAt,
+      setActive: false,
+      source: 'refresh',
+    });
+
+    const afterNewerRefresh = store.getProviderCredentials('codex');
+    assert.equal(afterNewerRefresh.oauth?.accessToken, 'at_rotated_newer');
+    assert.equal(afterNewerRefresh.oauth?.refreshToken, 'rt_rotated_newer');
+    assert.equal(afterNewerRefresh.oauth?.expiresAt, evenNewerExpiresAt);
+
+    // 4. Explicit sign-in write must unconditionally replace credentials even with an older expiresAt
+    store.setOAuthCredentials('codex', {
+      accessToken: 'at_resigned_in',
+      refreshToken: 'rt_resigned_in',
+      accountLabel: 'acct_codex_2',
+      expiresAt: olderExpiresAt,
+      source: 'sign_in',
+    });
+
+    const afterSignIn = store.getProviderCredentials('codex');
+    assert.equal(afterSignIn.oauth?.accessToken, 'at_resigned_in');
+    assert.equal(afterSignIn.oauth?.refreshToken, 'rt_resigned_in');
+    assert.equal(afterSignIn.oauth?.accountLabel, 'acct_codex_2');
+    assert.equal(afterSignIn.oauth?.expiresAt, olderExpiresAt);
+  } finally {
+    store.close();
+  }
+});
+

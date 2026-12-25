@@ -22,6 +22,7 @@ import {
   resolveLibfxGoogleModelId,
 } from './google-interactions-fetch.js';
 import { buildLibfxAgentOptionsAndSignature } from './libfx-provider-builder.js';
+import type { ManagedOAuthRefreshCoordinator } from './oauth.js';
 import type { ResilientFetchOptions } from './resilient-fetch.js';
 import { inferModelCapabilities } from './model-catalog.js';
 import {
@@ -217,6 +218,8 @@ export interface ManagedDuplexSidecarOptions {
     providerId: 'codex' | 'grok',
     credentials: ManagedOAuthCredentials,
   ) => void | Promise<void>;
+  /** Optional shared per-provider OAuth refresh coordinator. */
+  oauthCoordinator?: ManagedOAuthRefreshCoordinator;
   /** Emits monotonic SSE events (`sidecar.started`, `sidecar.delta`, `sidecar.completed`, `sidecar.failed`). */
   emitEvent?: (
     sessionId: string,
@@ -463,11 +466,17 @@ export class ManagedDuplexSidecar {
   private latestConfig: ManagedResolvedProviderConfig | null = null;
   private agentLock: Promise<void> = Promise.resolve();
   private audioTransport: ManagedDuplexAudioTransport | null;
+  private readonly unsubscribeOAuth?: () => void;
 
   constructor(options: ManagedDuplexSidecarOptions) {
     this.options = options;
     this.createAgentFn = options.createAgent ?? ((opts) => createFxAgent(opts));
     this.audioTransport = options.audioTransport ?? null;
+    this.unsubscribeOAuth = options.oauthCoordinator?.subscribe((providerId, creds) => {
+      if (this.latestConfig?.providerId === providerId) {
+        this.latestConfig = { ...this.latestConfig, oauth: creds };
+      }
+    });
   }
 
   get activeQueryCount(): number {
@@ -505,6 +514,7 @@ export class ManagedDuplexSidecar {
       fetchImpl: this.options.fetchImpl,
       resilientFetch: this.options.resilientFetch,
       getLatestConfig: () => this.latestConfig,
+      oauthCoordinator: this.options.oauthCoordinator,
       onOAuthCredentialsRefreshed: async (providerId, refreshed) => {
         if (this.latestConfig?.providerId === providerId) {
           this.latestConfig = { ...this.latestConfig, oauth: refreshed };
@@ -553,7 +563,18 @@ export class ManagedDuplexSidecar {
   }
 
   private async ensureSidecarAgent(config: ManagedResolvedProviderConfig): Promise<FxAgent> {
-    this.latestConfig = config;
+    if (
+      this.options.oauthCoordinator &&
+      (config.providerId === 'codex' || config.providerId === 'grok')
+    ) {
+      const preferred = this.options.oauthCoordinator.getPreferredCredentials(
+        config.providerId,
+        config.oauth,
+      );
+      this.latestConfig = preferred ? { ...config, oauth: preferred } : config;
+    } else {
+      this.latestConfig = config;
+    }
     let release!: () => void;
     const prev = this.agentLock;
     this.agentLock = new Promise<void>((r) => {
@@ -1065,6 +1086,7 @@ export class ManagedDuplexSidecar {
   }
 
   async close(): Promise<void> {
+    this.unsubscribeOAuth?.();
     for (const ctrl of this.activeQueries.values()) {
       ctrl.abort();
     }

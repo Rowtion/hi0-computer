@@ -26,6 +26,7 @@ import {
   ensureResilientFetch,
   type ResilientFetchOptions,
 } from './resilient-fetch.js';
+import type { ManagedOAuthRefreshCoordinator } from './oauth.js';
 import type { ManagedResolvedProviderConfig } from './types.js';
 
 const MAX_CUSTOM_PROVIDER_NAME_LENGTH = 60;
@@ -38,6 +39,7 @@ interface BuildLibfxAgentOptionsParams {
   fetchImpl?: typeof fetch | FxFetch;
   resilientFetch?: ResilientFetchOptions;
   getLatestConfig: () => ManagedResolvedProviderConfig | null;
+  oauthCoordinator?: ManagedOAuthRefreshCoordinator;
   onOAuthCredentialsRefreshed?: (
     providerId: 'codex' | 'grok',
     credentials: FxProviderCredentials,
@@ -64,6 +66,7 @@ export function buildLibfxAgentOptionsAndSignature(
     fetchImpl,
     resilientFetch,
     getLatestConfig,
+    oauthCoordinator,
     onOAuthCredentialsRefreshed,
     googleToolImages,
     resolveGoogleRequestedModel,
@@ -121,12 +124,19 @@ export function buildLibfxAgentOptionsAndSignature(
       const latestConfig = getLatestConfig();
       const latest =
         latestConfig?.providerId === oauthProvider ? latestConfig.oauth : config.oauth;
+      if (oauthCoordinator) {
+        const { credentials } = await oauthCoordinator.resolveCredentials(oauthProvider, latest, {
+          ...(fetchImpl ? { fetchImpl } : {}),
+        });
+        return credentials;
+      }
       if (!latest?.accessToken) {
         throw new Error(`Missing OAuth credentials for provider "${oauthProvider}".`);
       }
       return latest;
     };
     const handleRefreshed = async (refreshed: FxProviderCredentials) => {
+      oauthCoordinator?.setCredentials(oauthProvider, refreshed, { source: 'refresh' });
       await onOAuthCredentialsRefreshed?.(oauthProvider, refreshed);
     };
     return {

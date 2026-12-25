@@ -1876,6 +1876,7 @@ export class ManagedSessionStore {
       model?: string;
       baseUrl?: string;
       setActive?: boolean;
+      source?: 'sign_in' | 'refresh';
     },
   ): ManagedProviderPublicConfig {
     if (!isValidManagedProviderId(providerId)) {
@@ -1890,6 +1891,23 @@ export class ManagedSessionStore {
       const now = Date.now();
       const preset = this.getPreset(providerId);
       const existing = this.getRawCredentialRow(providerId);
+      const nextExpiresAt =
+        typeof oauth.expiresAt === 'number' && Number.isFinite(oauth.expiresAt)
+          ? Math.round(oauth.expiresAt)
+          : null;
+      const existingExpiresAt =
+        typeof existing?.oauth_expires_at === 'number' && Number.isFinite(existing.oauth_expires_at)
+          ? existing.oauth_expires_at
+          : null;
+      if (
+        oauth.source === 'refresh' &&
+        existingExpiresAt !== null &&
+        nextExpiresAt !== null &&
+        nextExpiresAt < existingExpiresAt
+      ) {
+        return;
+      }
+
       const refreshToken = oauth.refreshToken?.trim() || undefined;
       const handlesApiKey = Boolean(this.secretStore?.handles(providerId));
       const handlesOAuth = this.handlesOAuthSecret(providerId);
@@ -1935,9 +1953,7 @@ export class ManagedSessionStore {
           handlesOAuth ? null : accessToken,
           handlesOAuth ? null : refreshToken ?? null,
           oauth.accountLabel?.trim() || null,
-          typeof oauth.expiresAt === 'number' && Number.isFinite(oauth.expiresAt)
-            ? Math.round(oauth.expiresAt)
-            : null,
+          nextExpiresAt,
           existing?.created_at ?? now,
           now,
           handlesApiKey ? 1 : 0,
