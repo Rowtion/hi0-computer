@@ -182,18 +182,65 @@ describe('ManagedFxDriver real libfx@0.0.20 execution, steering, followup, adapt
     assert.equal(dynamicDefault.effort, 'default');
     assert.equal(dynamicDefault.fast, undefined);
 
-    const geminiAuto = policy.resolveModelOptions({
+    const geminiBrief = policy.resolveModelOptions({
       sessionId: 's_policy',
       providerId: 'gemini',
       model: 'gemini-4-neon',
       effortMode: 'auto_fast',
       promptText: 'Play 2048',
     });
-    assert.equal(geminiAuto.effort, 'medium');
+    assert.equal(geminiBrief.effort, 'low');
 
-    // Foreground `auto_fast` on Gemini stays capped at `'medium'` even after 2 consecutive tool errors
-    // so simple script retries never incur 30s `thinking_level: "high"` freezes, whereas explicit `'high'`
-    // or background runs still honor `'high'`.
+    const geminiWithImage = policy.resolveModelOptions({
+      sessionId: 's_policy',
+      providerId: 'gemini',
+      model: 'gemini-4-neon',
+      effortMode: 'auto_fast',
+      promptText: 'What is on screen?',
+      imageCount: 1,
+    });
+    assert.equal(geminiWithImage.effort, 'medium');
+
+    const geminiComplex = policy.resolveModelOptions({
+      sessionId: 's_policy',
+      providerId: 'gemini',
+      model: 'gemini-4-neon',
+      effortMode: 'auto_fast',
+      promptText: 'Please diagnose the race condition in the worker pool.',
+    });
+    assert.equal(geminiComplex.effort, 'medium');
+
+    const geminiCodeBlock = policy.resolveModelOptions({
+      sessionId: 's_policy',
+      providerId: 'gemini',
+      model: 'gemini-4-neon',
+      effortMode: 'auto_fast',
+      promptText: 'Check this:\n```ts\nconst x = 1;\n```',
+    });
+    assert.equal(geminiCodeBlock.effort, 'medium');
+
+    const geminiErrorTrace = policy.resolveModelOptions({
+      sessionId: 's_policy',
+      providerId: 'gemini',
+      model: 'gemini-4-neon',
+      effortMode: 'auto_fast',
+      promptText: 'TypeError: Cannot read properties of undefined',
+    });
+    assert.equal(geminiErrorTrace.effort, 'medium');
+
+    const geminiBackground = policy.resolveModelOptions({
+      sessionId: 's_policy',
+      providerId: 'gemini',
+      model: 'gemini-4-neon',
+      effortMode: 'auto_fast',
+      promptText: 'Play 2048',
+      background: true,
+    });
+    assert.equal(geminiBackground.effort, 'high');
+
+    // Foreground `auto_fast` on Gemini escalates from `'low'` to `'medium'` and stays capped at `'medium'`
+    // after 2 consecutive tool errors to avoid 30s `thinking_level: "high"` stalls, while explicit `'high'`
+    // and background runs honor `'high'`.
     policy.recordToolOutcome('s_gemini_err', true);
     policy.recordToolOutcome('s_gemini_err', true);
     const geminiAfterErrors = policy.resolveModelOptions({
@@ -1067,5 +1114,259 @@ describe('ManagedFxDriver real libfx@0.0.20 execution, steering, followup, adapt
       false,
       'Spend cap must not fire when model pricing is unavailable',
     );
+  });
+
+  it('overlaps pre-turn emits with fxSession.prompt(), preserves FIFO causal order, drains before completion/cancel, and trims delta payloads', async () => {
+    const timeline: string[] = [];
+    const emittedEvents: ManagedDriverEvent[] = [];
+    let emitSeq = 0;
+
+    let releaseSessionUpdated!: () => void;
+    const sessionUpdatedGate = new Promise<void>((resolve) => {
+      releaseSessionUpdated = resolve;
+    });
+
+    let releaseTurnStarted!: () => void;
+    const turnStartedGate = new Promise<void>((resolve) => {
+      releaseTurnStarted = resolve;
+    });
+
+    let promptStartedBeforePreTurnSettled = false;
+    let sessionUpdatedResolved = false;
+    let turnStartedResolved = false;
+
+    const driver = new ManagedFxDriver({
+      agentName: 'test-overlap-and-trim',
+      resolveProviderConfig: async (): Promise<ManagedResolvedProviderConfig> => ({
+        providerId: 'openai',
+        model: 'gpt-6.3-astra',
+        baseUrl: 'http://127.0.0.1:9/v1',
+        apiKey: 'sk-test-overlap',
+        effortMode: 'auto_fast',
+      }),
+      emitEvent: async (sessionId, payload) => {
+        timeline.push(`emit.start:${payload.type}`);
+        if (payload.type === 'session.updated' && payload.status === 'running') {
+          await sessionUpdatedGate;
+          sessionUpdatedResolved = true;
+        } else if (payload.type === 'turn.started') {
+          await turnStartedGate;
+          turnStartedResolved = true;
+        } else if (payload.type === 'text.delta' || payload.type === 'thought.delta') {
+          await new Promise<void>((r) => setTimeout(r, 15));
+        }
+        emitSeq += 1;
+        timeline.push(`emit.done:${payload.type}`);
+        return {
+          ...payload,
+          seq: emitSeq,
+          sessionId,
+          timestamp: Date.now(),
+        };
+      },
+      onEvent: (ev) => {
+        emittedEvents.push(ev);
+      },
+      createAgent: () =>
+        ({
+          newSessionId: async () => 'wrun_mock_overlap',
+          session: () => ({
+            prompt: () => {
+              timeline.push('prompt.started');
+              promptStartedBeforePreTurnSettled = !sessionUpdatedResolved && !turnStartedResolved;
+              // Release the slow pre-turn emit gates now that prompt() has already begun.
+              releaseSessionUpdated();
+              releaseTurnStarted();
+
+              const stream = (async function* () {
+                yield { type: 'reasoning_delta', delta: 'Step 1. ' };
+                yield { type: 'reasoning_delta', delta: 'Step 2.' };
+                yield { type: 'text_delta', delta: 'Hello ' };
+                yield { type: 'text_delta', delta: 'world!' };
+                yield { type: 'tool_start', id: 'call_1', name: 'echo_tool', input: { a: 1 } };
+                yield { type: 'tool_end', id: 'call_1', name: 'echo_tool', isError: false, content: 'ok' };
+                yield { type: 'text_delta', delta: 'Done.' };
+              })();
+
+              return {
+                [Symbol.asyncIterator]: () => stream[Symbol.asyncIterator](),
+                result: Promise.resolve({
+                  stopReason: 'end_turn',
+                  usage: { inputTokens: 10, outputTokens: 5 },
+                }),
+              };
+            },
+            steer: async () => ({ messageId: 'msg_steer' }),
+            cancel: async () => {},
+          }),
+          close: async () => {},
+        }) as unknown as ReturnType<NonNullable<ConstructorParameters<typeof ManagedFxDriver>[0]['createAgent']>>,
+    });
+    cleanups.push(() => driver.close());
+
+    const sub = await driver.submitInput('sess_overlap', 'Hi there');
+    const completion = await sub.completion;
+
+    assert.equal(
+      promptStartedBeforePreTurnSettled,
+      true,
+      'fxSession.prompt() must start before slow pre-turn emitEvent callbacks resolve',
+    );
+    assert.equal(completion.stopReason, 'end_turn');
+    assert.equal(completion.text, 'Hello world!\n\nDone.');
+    assert.equal(completion.thought, 'Step 1. Step 2.');
+
+    // Strict FIFO causal order and monotonic seq numbers
+    const types = emittedEvents.map((e) => e.type);
+    assert.deepEqual(types, [
+      'session.updated',
+      'turn.started',
+      'thought.delta',
+      'thought.delta',
+      'text.delta',
+      'text.delta',
+      'tool.started',
+      'tool.completed',
+      'text.delta',
+      'turn.completed',
+      'session.updated',
+    ]);
+    for (let i = 1; i < emittedEvents.length; i += 1) {
+      assert.equal(
+        emittedEvents[i]!.seq > emittedEvents[i - 1]!.seq,
+        true,
+        `Event seq must be strictly monotonic at index ${i}`,
+      );
+    }
+
+    // All queued pre-turn and delta emits must have completed BEFORE turn.completed and final session.updated finished
+    const lastTurnCompletedDone = timeline.indexOf('emit.done:turn.completed');
+    const lastTextDeltaDone = timeline.lastIndexOf('emit.done:text.delta');
+    const lastThoughtDeltaDone = timeline.lastIndexOf('emit.done:thought.delta');
+    assert.ok(lastTurnCompletedDone > lastTextDeltaDone, 'turn.completed must finish after all text.delta emits');
+    assert.ok(lastTurnCompletedDone > lastThoughtDeltaDone, 'turn.completed must finish after all thought.delta emits');
+
+    // Trimmed delta payloads: omit accumulated text/thought on deltas, keep full strings on turn.completed
+    const textDeltas = emittedEvents.filter(
+      (e): e is Extract<ManagedDriverEvent, { type: 'text.delta' }> => e.type === 'text.delta',
+    );
+    const thoughtDeltas = emittedEvents.filter(
+      (e): e is Extract<ManagedDriverEvent, { type: 'thought.delta' }> => e.type === 'thought.delta',
+    );
+    assert.equal(textDeltas.length, 3);
+    assert.equal(thoughtDeltas.length, 2);
+    for (const d of textDeltas) {
+      assert.equal(d.text, undefined, 'text.delta must omit accumulated text field');
+      assert.equal('text' in d, false, 'text.delta must not include text property');
+    }
+    for (const d of thoughtDeltas) {
+      assert.equal(d.thought, undefined, 'thought.delta must omit accumulated thought field');
+      assert.equal('thought' in d, false, 'thought.delta must not include thought property');
+    }
+    assert.equal(
+      textDeltas.map((d) => d.delta).join(''),
+      'Hello world!\n\nDone.',
+      'Replaying text.delta chunks must reconstruct the full reply',
+    );
+    assert.equal(
+      thoughtDeltas.map((d) => d.delta).join(''),
+      'Step 1. Step 2.',
+      'Replaying thought.delta chunks must reconstruct the full thought',
+    );
+    const completedEv = emittedEvents.find(
+      (e): e is Extract<ManagedDriverEvent, { type: 'turn.completed' }> => e.type === 'turn.completed',
+    );
+    assert.equal(completedEv?.text, 'Hello world!\n\nDone.');
+    assert.equal(completedEv?.thought, 'Step 1. Step 2.');
+  });
+
+  it('waits for queued pre-turn and delta emissions to drain before resolving cancelled turn completion', async () => {
+    let pendingEmitCount = 0;
+    let pendingAtResolve = -1;
+    const emitted: ManagedDriverEvent[] = [];
+    let seq = 0;
+
+    let notifyFirstDeltaYielded!: () => void;
+    const firstDeltaYielded = new Promise<void>((r) => {
+      notifyFirstDeltaYielded = r;
+    });
+
+    const driver = new ManagedFxDriver({
+      agentName: 'test-cancel-drain',
+      resolveProviderConfig: async (): Promise<ManagedResolvedProviderConfig> => ({
+        providerId: 'openai',
+        model: 'gpt-6.3-astra',
+        baseUrl: 'http://127.0.0.1:9/v1',
+        apiKey: 'sk-test-cancel-drain',
+        effortMode: 'auto_fast',
+      }),
+      emitEvent: async (sessionId, payload) => {
+        pendingEmitCount += 1;
+        try {
+          if (
+            payload.type === 'session.updated' ||
+            payload.type === 'turn.started' ||
+            payload.type === 'text.delta'
+          ) {
+            await new Promise<void>((r) => setTimeout(r, 20));
+          }
+          seq += 1;
+          return {
+            ...payload,
+            seq,
+            sessionId,
+            timestamp: Date.now(),
+          };
+        } finally {
+          pendingEmitCount -= 1;
+        }
+      },
+      onEvent: (ev) => emitted.push(ev),
+      createAgent: () =>
+        ({
+          newSessionId: async () => 'wrun_mock_cancel_drain',
+          session: () => ({
+            prompt: (_input: unknown, opts?: { signal?: AbortSignal }) => {
+              const stream = (async function* () {
+                yield { type: 'text_delta', delta: 'Partial ' };
+                notifyFirstDeltaYielded();
+                await new Promise<void>((_resolve, reject) => {
+                  const onAbort = () => reject(new Error('Aborted'));
+                  if (opts?.signal?.aborted) {
+                    onAbort();
+                    return;
+                  }
+                  opts?.signal?.addEventListener('abort', onAbort, { once: true });
+                });
+              })();
+              return {
+                [Symbol.asyncIterator]: () => stream[Symbol.asyncIterator](),
+                result: Promise.resolve({ stopReason: 'cancelled' }),
+              };
+            },
+            steer: async () => ({ messageId: 'msg_steer' }),
+            cancel: async () => {},
+          }),
+          close: async () => {},
+        }) as unknown as ReturnType<NonNullable<ConstructorParameters<typeof ManagedFxDriver>[0]['createAgent']>>,
+    });
+    cleanups.push(() => driver.close());
+
+    const sub = await driver.submitInput('sess_cancel_drain', 'Stream until cancelled');
+    await firstDeltaYielded;
+    await driver.cancelSession('sess_cancel_drain');
+    const done = await sub.completion;
+    pendingAtResolve = pendingEmitCount;
+
+    assert.equal(done.stopReason, 'cancelled');
+    assert.equal(done.text, 'Partial ');
+    assert.equal(pendingAtResolve, 0, 'All queued emits must drain before cancelled completion resolves');
+    assert.deepEqual(
+      emitted.map((e) => e.type),
+      ['session.updated', 'turn.started', 'text.delta', 'turn.completed', 'session.updated'],
+    );
+    for (let i = 1; i < emitted.length; i += 1) {
+      assert.equal(emitted[i]!.seq > emitted[i - 1]!.seq, true);
+    }
   });
 });

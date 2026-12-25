@@ -137,14 +137,14 @@ export type ManagedSessionEventPayload =
       turnId: string;
       messageId: string;
       delta: string;
-      text: string;
+      text?: string;
     }
   | {
       type: 'thought.delta';
       turnId: string;
       messageId: string;
       delta: string;
-      thought: string;
+      thought?: string;
     }
   | {
       type: 'tool.started';
