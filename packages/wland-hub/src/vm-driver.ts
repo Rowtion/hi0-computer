@@ -178,6 +178,10 @@ export interface GuestRootExecOptions {
   maxBufferBytes?: number;
 }
 
+export interface CdpCallOptions {
+  timeoutMs?: number;
+}
+
 export interface CdpTarget {
   targetId: string;
   type: string;
@@ -2084,16 +2088,24 @@ export abstract class BaseHttpGuestVmDriver {
     return cdpPort;
   }
 
-  async cdpTargets(cdpPort?: number): Promise<CdpTarget[]> {
+  private resolveCdpTimeoutMs(timeoutMs: number | undefined, fallbackMs: number): number {
+    if (typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      return Math.max(1, Math.floor(timeoutMs));
+    }
+    return fallbackMs;
+  }
+
+  async cdpTargets(cdpPort?: number, options?: CdpCallOptions): Promise<CdpTarget[]> {
     const validPort = this.validateOptionalCdpPort(cdpPort);
     if (this.cdpTargetsUnsupported) {
       return [];
     }
     const generation = this.cdpTargetsCacheGeneration;
+    const timeoutMs = this.resolveCdpTimeoutMs(options?.timeoutMs, 5_000);
     const query = validPort !== undefined ? `?port=${encodeURIComponent(String(validPort))}` : '';
     const res = await fetch(`http://127.0.0.1:${this.launcherPort}/cdp/targets${query}`, {
       headers: this.launcherHeaders(),
-      signal: AbortSignal.timeout(5_000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     if (!res.ok) {
       if (
@@ -2113,8 +2125,10 @@ export abstract class BaseHttpGuestVmDriver {
     params?: Record<string, unknown>,
     targetId?: string,
     cdpPort?: number,
+    options?: CdpCallOptions,
   ): Promise<CdpCommandResult<T>> {
     const validPort = this.validateOptionalCdpPort(cdpPort);
+    const timeoutMs = this.resolveCdpTimeoutMs(options?.timeoutMs, 20_000);
     const res = await fetch(`http://127.0.0.1:${this.launcherPort}/cdp/command`, {
       method: 'POST',
       headers: this.launcherHeaders({ 'Content-Type': 'application/json' }),
@@ -2124,7 +2138,7 @@ export abstract class BaseHttpGuestVmDriver {
         targetId,
         ...(validPort !== undefined ? { cdpPort: validPort } : {}),
       }),
-      signal: AbortSignal.timeout(20_000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     return (await res.json()) as CdpCommandResult<T>;
   }
@@ -2133,8 +2147,10 @@ export abstract class BaseHttpGuestVmDriver {
     commands: readonly CdpBatchCommand[],
     targetId?: string,
     cdpPort?: number,
+    options?: CdpCallOptions,
   ): Promise<CdpBatchResult> {
     const validPort = this.validateOptionalCdpPort(cdpPort);
+    const timeoutMs = this.resolveCdpTimeoutMs(options?.timeoutMs, 20_000);
     const res = await fetch(`http://127.0.0.1:${this.launcherPort}/cdp/batch`, {
       method: 'POST',
       headers: this.launcherHeaders({ 'Content-Type': 'application/json' }),
@@ -2143,7 +2159,7 @@ export abstract class BaseHttpGuestVmDriver {
         targetId,
         ...(validPort !== undefined ? { cdpPort: validPort } : {}),
       }),
-      signal: AbortSignal.timeout(20_000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     return (await res.json()) as CdpBatchResult;
   }
