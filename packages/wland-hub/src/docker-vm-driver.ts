@@ -4,6 +4,7 @@ import {
   BaseOciContainerVmDriver,
   VmLifecycleError,
   type OciContainerProbeResult,
+  type RuntimeSnapshotRestoreTransaction,
   type VmDriverOptions,
   type VmSnapshotArtifactType,
   type VmSnapshotInfo,
@@ -152,7 +153,7 @@ export class DockerVmDriver extends BaseOciContainerVmDriver {
   protected async restoreRuntimeSnapshotUnlocked(
     manifest: VmSnapshotInfo,
     _snapshotDir: string,
-  ): Promise<void> {
+  ): Promise<RuntimeSnapshotRestoreTransaction> {
     const imagePresent = await this.hasImage(manifest.artifactRef);
     if (!imagePresent) {
       throw new VmLifecycleError(
@@ -163,6 +164,7 @@ export class DockerVmDriver extends BaseOciContainerVmDriver {
     }
 
     const currentState = await this.inspectContainerState({ bypassCache: true });
+    const wasRunning = currentState.running;
     const rollbackName = `${this.vmName}-rollback-${Date.now()}`;
     let renamedForRollback = false;
 
@@ -183,11 +185,11 @@ export class DockerVmDriver extends BaseOciContainerVmDriver {
 
     const prevOverride = this.activeImageOverride;
     this.activeImageOverride = manifest.artifactRef;
-    try {
-      await this.execCliFn(this.buildContainerRunArgs(manifest.artifactRef), 60_000);
-      this.writePersistedContainerConfigFingerprint(createdFingerprint);
-      this.invalidateContainerStateCache();
-    } catch (err) {
+
+    let finalized = false;
+    const performRollback = async (): Promise<void> => {
+      if (finalized) return;
+      finalized = true;
       this.activeImageOverride = prevOverride;
       this.cleanupLauncherSecretFile();
       this.clearPersistedContainerConfigFingerprint();
@@ -195,7 +197,7 @@ export class DockerVmDriver extends BaseOciContainerVmDriver {
       try {
         await this.execCliFn([...this.removeCommandArgs, this.vmName], 15_000);
       } catch {
-        // Ignore cleanup of partial container
+        // Ignore cleanup of partial/failed restored container
       }
       if (renamedForRollback) {
         try {
@@ -203,17 +205,70 @@ export class DockerVmDriver extends BaseOciContainerVmDriver {
         } catch {
           // Best-effort rollback rename
         }
+        if (wasRunning) {
+          this.rotateLauncherToken();
+          this.writeLauncherSecretFile();
+          try {
+            await this.execCliFn(['start', this.vmName], 60_000);
+          } catch {
+            this.cleanupLauncherSecretFile();
+            // Best-effort restart of previous container
+          }
+        }
+        this.invalidateContainerStateCache();
       }
+    };
+
+    try {
+      await this.execCliFn(this.buildContainerRunArgs(manifest.artifactRef), 60_000);
+      this.writePersistedContainerConfigFingerprint(createdFingerprint);
+      this.invalidateContainerStateCache();
+    } catch (err) {
+      await performRollback();
       throw err;
     }
 
-    if (renamedForRollback) {
-      try {
-        await this.execCliFn([...this.removeCommandArgs, rollbackName], 15_000);
-      } catch {
-        // Best-effort cleanup of retired rollback container
+    return {
+      commit: async () => {
+        if (finalized) return;
+        finalized = true;
+        if (renamedForRollback) {
+          try {
+            await this.execCliFn([...this.removeCommandArgs, rollbackName], 15_000);
+          } catch {
+            // Best-effort cleanup of retired rollback container
+          }
+        }
+      },
+      rollback: async () => {
+        await performRollback();
+      },
+    };
+  }
+
+  protected async listManagedSnapshotImagesUnlocked(): Promise<string[]> {
+    const out = await this.execCliFn(['images', '--format', '{{.Repository}}:{{.Tag}}'], 10_000);
+    const refs = new Set<string>();
+    for (const line of out.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      const normalized = trimmed.replace(/^localhost\//i, '').toLowerCase();
+      if (normalized.startsWith('hi0-snapshot:') || normalized.startsWith('hi0-rollback:')) {
+        refs.add(trimmed);
       }
     }
+    return Array.from(refs);
+  }
+
+  protected async removeSnapshotImageUnlocked(imageRef: string): Promise<void> {
+    const normalizedRef = imageRef.replace(/^localhost\//i, '').toLowerCase();
+    const normalizedActive = this.activeImageOverride?.replace(/^localhost\//i, '').toLowerCase();
+    if (normalizedActive && normalizedActive === normalizedRef) {
+      return;
+    }
+    const rmArgs =
+      this.cliBin === 'podman' ? ['image', 'rm', imageRef] : ['image', 'rm', '-f', imageRef];
+    await this.execCliFn(rmArgs, 30_000);
   }
 
   protected async deleteRuntimeSnapshotUnlocked(
