@@ -4,6 +4,7 @@ import {
   type ActivitySummaryI18n,
   type ControlState,
   type HubServerEvent,
+  type RuntimeBootstrapReadiness,
   type SettingsRouteId,
 } from '@hi0/protocol';
 import type { WindowEntry, Wland } from 'wland/client';
@@ -194,6 +195,7 @@ import {
   useApprovalsStore,
 } from './stores/approvals-store';
 import {
+  applyHubReadinessPatch,
   getHubStatusSnapshot,
   isWaylandSystemWaking,
   refreshHubStatus,
@@ -516,8 +518,11 @@ export function App() {
   const approvalsState = useApprovalsStore();
 
   const [hubOffline, setHubOffline] = useState(false);
+  const [controlWsOpen, setControlWsOpen] = useState(false);
   const [retryingOffline, setRetryingOffline] = useState(false);
   const hubOfflineRef = useRef(false);
+  const latestBootstrapReadinessRef = useRef<RuntimeBootstrapReadiness | null>(null);
+  const abyssBootstrapPushHandlerRef = useRef<((bootstrap: RuntimeBootstrapReadiness) => void) | null>(null);
   const lastHumanInputAtRef = useRef<number>(Date.now());
   const [retryingBootstrap, setRetryingBootstrap] = useState(false);
 
@@ -1110,6 +1115,7 @@ export function App() {
         return appendViewerTokenToUrl(`${protocol}://${window.location.host}/ws/control${controlQuery}`);
       },
       onOpen: () => {
+        setControlWsOpen(true);
         if (hubOfflineRef.current) {
           hubOfflineRef.current = false;
           setHubOffline(false);
@@ -1172,6 +1178,15 @@ export function App() {
               setActionHighlight(null);
             } else {
               setBlockedNotice(null);
+            }
+          } else if (msg.type === 'runtime.readiness') {
+            applyHubReadinessPatch({
+              vm: msg.vm,
+              bootstrap: msg.bootstrap,
+            });
+            if (msg.bootstrap) {
+              latestBootstrapReadinessRef.current = msg.bootstrap;
+              abyssBootstrapPushHandlerRef.current?.(msg.bootstrap);
             }
           } else if (msg.type === 'action.intent') {
             setAgentActivity({
@@ -1376,6 +1391,7 @@ export function App() {
       },
       onClose: () => {
         if (cancelled) return;
+        setControlWsOpen(false);
         void hubFetch('/api/health', { cache: 'no-store', timeoutMs: 3_000 })
           .then((r) => {
             if (!r.ok) throw new Error(`HTTP ${r.status}`);
@@ -1432,6 +1448,7 @@ export function App() {
 
     return () => {
       cancelled = true;
+      setControlWsOpen(false);
       unsubDeliverableCancel();
       unsubViewerToken();
       if (highlightTimerRef.current !== null) {
@@ -3014,10 +3031,12 @@ export function App() {
     void refreshStatus();
   }, [refreshStatus, setOsOnboardingOpen]);
 
-  // Poll real runtime readiness while in Act 1 (`abyss`) so SpiritOrbDock can render the 1px SVG
-  // progress arc, strictly gate Act 2 dawn reveal on real `runtimeReady === true` (with 1 auto-retry
-  // on transient VM error and zero redundant App re-renders when state is unchanged), and route late
-  // WSL2/runtime failures back to Hi0Onboarding recovery UI.
+  // Track real runtime readiness while in Act 1 (`abyss`) via pushed `/ws/control` readiness
+  // events (with `/api/system/bootstrap` HTTP polling as fallback when disconnected) so
+  // SpiritOrbDock can render the 1px SVG progress arc, strictly gate Act 2 dawn reveal on real
+  // `runtimeReady === true` (with 1 auto-retry on transient VM error and zero redundant App
+  // re-renders when state is unchanged), and route late WSL2/runtime failures back to
+  // Hi0Onboarding recovery UI.
   useEffect(() => {
     if (voiceBootstrapPhase !== 'abyss') return;
     if (waylandReady || voiceBootstrapRuntime.ready) {
@@ -3028,6 +3047,44 @@ export function App() {
     }
     let cancelled = false;
     let retriedErrorOnce = false;
+    const applyBootstrapUpdate = (data: {
+      bootstrap: {
+        ready?: boolean;
+        phase?: string;
+        percent?: number;
+        needsReboot?: boolean;
+        error?: string | null;
+      };
+    }) => {
+      if (cancelled) return;
+      if (data.bootstrap.phase === 'error' && !data.bootstrap.needsReboot && !retriedErrorOnce) {
+        retriedErrorOnce = true;
+        void hubFetch('/api/system/bootstrap/start', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ forceRetry: true }),
+        }).catch(() => null);
+        return;
+      }
+      const outcome = evaluateAbyssBootstrapPoll(data.bootstrap);
+      if (outcome.kind === 'recover') {
+        cancelled = true;
+        handleAbortVoiceBootstrapToOnboarding();
+        return;
+      }
+      setVoiceBootstrapRuntime((prev) =>
+        prev.ready === outcome.ready && prev.percent === outcome.percent
+          ? prev
+          : { ready: outcome.ready, percent: outcome.percent },
+      );
+    };
+    const handleBootstrapPush = (bootstrap: RuntimeBootstrapReadiness) => {
+      applyBootstrapUpdate({ bootstrap });
+    };
+    abyssBootstrapPushHandlerRef.current = handleBootstrapPush;
+    if (latestBootstrapReadinessRef.current) {
+      handleBootstrapPush(latestBootstrapReadinessRef.current);
+    }
     const poll = async () => {
       try {
         const res = await hubFetch('/api/system/bootstrap');
@@ -3043,43 +3100,27 @@ export function App() {
           };
         } | null;
         if (cancelled || !data?.ok || !data.bootstrap) return;
-        if (
-          data.bootstrap.phase === 'error' &&
-          !data.bootstrap.needsReboot &&
-          !retriedErrorOnce
-        ) {
-          retriedErrorOnce = true;
-          void hubFetch('/api/system/bootstrap/start', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ forceRetry: true }),
-          }).catch(() => null);
-          return;
-        }
-        const outcome = evaluateAbyssBootstrapPoll(data.bootstrap);
-        if (outcome.kind === 'recover') {
-          cancelled = true;
-          handleAbortVoiceBootstrapToOnboarding();
-          return;
-        }
-        setVoiceBootstrapRuntime((prev) =>
-          prev.ready === outcome.ready && prev.percent === outcome.percent
-            ? prev
-            : { ready: outcome.ready, percent: outcome.percent },
-        );
+        applyBootstrapUpdate({ bootstrap: data.bootstrap });
       } catch {
         // Retry next interval
       }
     };
-    void poll();
+    if (!controlWsOpen || !latestBootstrapReadinessRef.current) {
+      void poll();
+    }
+    const fallbackPollMs = controlWsOpen ? 4_000 : 900;
     const timer = window.setInterval(() => {
       void poll();
-    }, 900);
+    }, fallbackPollMs);
     return () => {
       cancelled = true;
+      if (abyssBootstrapPushHandlerRef.current === handleBootstrapPush) {
+        abyssBootstrapPushHandlerRef.current = null;
+      }
       window.clearInterval(timer);
     };
   }, [
+    controlWsOpen,
     handleAbortVoiceBootstrapToOnboarding,
     voiceBootstrapPhase,
     voiceBootstrapRuntime.ready,
@@ -3819,7 +3860,7 @@ export function App() {
       ) : null}
 
       {/* Layer 0: Local Atmospheric Wallpaper */}
-      <WallpaperLayer theme={theme} />
+      <WallpaperLayer theme={theme} overviewActive={browserCanvasSummary.overviewActive} />
       <div className="hi0-wallpaper-scrim" aria-hidden="true" />
 
       <div
@@ -3932,6 +3973,7 @@ export function App() {
       {/* Layer 1: Live Transparent Rootless Wayland Workspace */}
       <WlandStage
         waylandReady={waylandReady}
+        vmLifecycleState={hubStatus.vmLifecycleState}
         systemWaking={
           !setupModalOpen &&
           isWaylandSystemWaking({

@@ -1179,7 +1179,7 @@ describe('Phase 1 Local Agent-Identity Connectors', () => {
     });
     closers.push(() => hub.close());
 
-    // Configure an active Managed Agent provider so `host.getStatus().configured === true`
+    // Configure an active Managed Agent provider so `host.isConfigured() === true`
     await hub.managedAgentHost.updateProviderConfig({
       provider: 'anthropic',
       apiKey: 'sk-ant-api03-testkey1234567890abcdef',
@@ -1266,5 +1266,291 @@ describe('Phase 1 Local Agent-Identity Connectors', () => {
     } finally {
       unsub();
     }
+  });
+
+  it('Slack and Telegram inbound task handlers call lightweight isConfigured() instead of getStatus()', async () => {
+    const dataDir = makeTempDir('connectors-is-configured-data');
+    const workspaceDir = makeTempDir('connectors-is-configured-ws');
+    const testXapp = 'xapp-1-A7788990022-1766000000000-abcdefabcdefabcdefabcdefabcdef34';
+    const testXoxb = ['xoxb', '778899001133', '334455667799', 'ZyXwVuTsRqPoNmLkJiHgFeDc'].join('-');
+    const botToken = '123456789:AAH_test_token_for_is_configured_spy_01';
+
+    let activeSocket: WsSocket | null = null;
+    let socketReadyResolve!: () => void;
+    const socketReady = new Promise<void>((resolve) => {
+      socketReadyResolve = resolve;
+    });
+
+    const slackReplies: Array<{ channel: string; thread_ts?: string; text: string }> = [];
+    let slackReplyWaiter: ((text: string) => void) | null = null;
+    const waitForSlackReply = (substring: string) =>
+      new Promise<void>((resolve) => {
+        if (slackReplies.some((m) => m.text.includes(substring))) {
+          resolve();
+          return;
+        }
+        slackReplyWaiter = (text: string) => {
+          if (text.includes(substring)) {
+            slackReplyWaiter = null;
+            resolve();
+          }
+        };
+      });
+
+    const wss = new WebSocketServer({ noServer: true });
+    wss.on('connection', (socket) => {
+      activeSocket = socket;
+      socketReadyResolve();
+    });
+
+    const mockSlack = await startLocalHttpServer(async (req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (req.method === 'POST' && url.pathname === '/auth.test') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, user: 'Hi0', user_id: 'U00HI0BOT', team: 'SpyTeam' }));
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/apps.connections.open') {
+        const addr = mockSlack.server.address();
+        assert.ok(addr && typeof addr === 'object');
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, url: `ws://127.0.0.1:${addr.port}/link` }));
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/chat.postMessage') {
+        const body = await readReqJson(req);
+        const text = String(body.text ?? '');
+        slackReplies.push({
+          channel: String(body.channel ?? ''),
+          ...(typeof body.thread_ts === 'string' ? { thread_ts: body.thread_ts } : {}),
+          text,
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, channel: body.channel, ts: '1766160000.000100' }));
+        slackReplyWaiter?.(text);
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    mockSlack.server.on('upgrade', (request, socket, head) => {
+      wss.handleUpgrade(request, socket, head, (ws) => {
+        wss.emit('connection', ws, request);
+      });
+    });
+    closers.push(
+      () =>
+        new Promise<void>((resolve) => {
+          wss.close(() => resolve());
+        }),
+    );
+
+    const tgUpdates: Array<Record<string, unknown>> = [];
+    const tgReplies: Array<{ chat_id: string; text: string }> = [];
+    let tgReplyWaiter: ((text: string) => void) | null = null;
+    const waitForTgReply = (substring: string) =>
+      new Promise<void>((resolve) => {
+        if (tgReplies.some((m) => m.text.includes(substring))) {
+          resolve();
+          return;
+        }
+        tgReplyWaiter = (text: string) => {
+          if (text.includes(substring)) {
+            tgReplyWaiter = null;
+            resolve();
+          }
+        };
+      });
+
+    const mockTelegram = await startLocalHttpServer(async (req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (url.pathname === `/bot${botToken}/getMe`) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            result: { id: 9911223355, is_bot: true, username: 'hi0_spy_bot' },
+          }),
+        );
+        return;
+      }
+      if (url.pathname === `/bot${botToken}/getUpdates`) {
+        const body = await readReqJson(req);
+        const offset = Number(body.offset ?? 0);
+        const batch = tgUpdates.filter((u) => Number(u.update_id) >= offset);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, result: batch }));
+        return;
+      }
+      if (url.pathname === `/bot${botToken}/sendMessage`) {
+        const body = await readReqJson(req);
+        const text = String(body.text ?? '');
+        tgReplies.push({ chat_id: String(body.chat_id ?? ''), text });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, result: { message_id: 901 } }));
+        tgReplyWaiter?.(text);
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: dataDir,
+      workspaceDir,
+      vm: {
+        status: async () => makeMockVmStatus(workspaceDir),
+      } as never,
+      managedAgentHooks: {
+        turnExecutor: async (ctx) => {
+          const lastLine = ctx.text.split('\n').pop() ?? '';
+          ctx.emitTextDelta(`Spy reply for: ${lastLine}`);
+          return { text: `Spy reply for: ${lastLine}` };
+        },
+      },
+      connectorOptions: {
+        masterKey: 'test-spy-master-key-0123456789abcdef',
+        slackApiBase: mockSlack.baseUrl,
+        telegramApiBase: mockTelegram.baseUrl,
+        telegramPollTimeoutSec: 0,
+      },
+    });
+    closers.push(() => hub.close());
+
+    const origGetStatus = hub.managedAgentHost.getStatus.bind(hub.managedAgentHost);
+    const origIsConfigured = hub.managedAgentHost.isConfigured.bind(hub.managedAgentHost);
+    let getStatusCalls = 0;
+    let isConfiguredCalls = 0;
+    let forceUnconfigured = true;
+
+    hub.managedAgentHost.getStatus = () => {
+      getStatusCalls += 1;
+      return origGetStatus();
+    };
+    hub.managedAgentHost.isConfigured = () => {
+      isConfiguredCalls += 1;
+      return forceUnconfigured ? false : origIsConfigured();
+    };
+
+    const authHeaders = {
+      'X-Hi0-Session-Token': hub.sessionToken,
+      'Content-Type': 'application/json',
+    };
+
+    // Connect Slack and Telegram
+    const saveSlack = await fetch(`${hub.url}/api/connectors/slack/config`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({ xappToken: testXapp, xoxbToken: testXoxb }),
+    });
+    assert.equal(saveSlack.status, 200);
+    await socketReady;
+
+    await hub.connectors.telegram.connect({
+      botToken,
+      startPolling: false,
+    });
+    const pairing = hub.connectors.telegram.startPairing();
+    tgUpdates.push({
+      update_id: 100,
+      message: {
+        message_id: 10,
+        from: { id: 555000111, is_bot: false, username: 'alice' },
+        chat: { id: 555000111, type: 'private' },
+        text: `/pair ${pairing.code}`,
+      },
+    });
+    await hub.connectors.telegram.pollUpdatesOnce({ timeoutSec: 0 });
+
+    // 1. Unconfigured Slack inbound task -> calls isConfigured(), never getStatus()
+    isConfiguredCalls = 0;
+    getStatusCalls = 0;
+    const slackUnconfiguredDone = waitForSlackReply('no active model provider configured');
+    activeSocket!.send(
+      JSON.stringify({
+        envelope_id: 'env_spy_unconf_1',
+        type: 'events_api',
+        payload: {
+          event_id: 'EvSpyUnconf1',
+          event: {
+            type: 'app_mention',
+            user: 'U55BOB',
+            channel: 'C77SPY',
+            ts: '1766160001.000100',
+            text: '<@U00HI0BOT> hello unconfigured',
+          },
+        },
+      }),
+    );
+    await slackUnconfiguredDone;
+    assert.equal(isConfiguredCalls, 1);
+    assert.equal(getStatusCalls, 0);
+
+    // 2. Unconfigured Telegram inbound task -> calls isConfigured(), never getStatus()
+    isConfiguredCalls = 0;
+    getStatusCalls = 0;
+    const tgUnconfiguredDone = waitForTgReply('no active model provider configured');
+    tgUpdates.push({
+      update_id: 101,
+      message: {
+        message_id: 11,
+        from: { id: 555000111, is_bot: false, username: 'alice' },
+        chat: { id: 555000111, type: 'private' },
+        text: 'hello tg unconfigured',
+      },
+    });
+    await hub.connectors.telegram.pollUpdatesOnce({ timeoutSec: 0 });
+    await tgUnconfiguredDone;
+    assert.equal(isConfiguredCalls, 1);
+    assert.equal(getStatusCalls, 0);
+
+    // 3. Configure provider, then verify both Slack and Telegram configured paths use isConfigured() only
+    forceUnconfigured = false;
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'anthropic',
+      apiKey: 'sk-ant-api03-spytestkey1234567890abcdef',
+      model: 'claude-sonnet-4-6',
+      setActive: true,
+    });
+
+    isConfiguredCalls = 0;
+    getStatusCalls = 0;
+    const slackConfiguredDone = waitForSlackReply('Spy reply for: hello configured');
+    activeSocket!.send(
+      JSON.stringify({
+        envelope_id: 'env_spy_conf_2',
+        type: 'events_api',
+        payload: {
+          event_id: 'EvSpyConf2',
+          event: {
+            type: 'app_mention',
+            user: 'U55BOB',
+            channel: 'C77SPY',
+            ts: '1766160002.000200',
+            text: '<@U00HI0BOT> hello configured',
+          },
+        },
+      }),
+    );
+    await slackConfiguredDone;
+    assert.equal(isConfiguredCalls, 1);
+    assert.equal(getStatusCalls, 0);
+
+    isConfiguredCalls = 0;
+    getStatusCalls = 0;
+    const tgConfiguredDone = waitForTgReply('Spy reply for: hello tg configured');
+    tgUpdates.push({
+      update_id: 102,
+      message: {
+        message_id: 12,
+        from: { id: 555000111, is_bot: false, username: 'alice' },
+        chat: { id: 555000111, type: 'private' },
+        text: 'hello tg configured',
+      },
+    });
+    await hub.connectors.telegram.pollUpdatesOnce({ timeoutSec: 0 });
+    await tgConfiguredDone;
+    assert.equal(isConfiguredCalls, 1);
+    assert.equal(getStatusCalls, 0);
   });
 });

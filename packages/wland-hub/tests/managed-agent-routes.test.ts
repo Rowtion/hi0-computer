@@ -858,7 +858,7 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
 
     // Verify convertMcpToolResponseToFxResult converts both hi0_screenshot and hi0_execute(includeScreenshot: true)
     // base64 payloads into libfx's `{ type: 'libfx.tool-result', text, images }` without leaking base64 into text!
-    const convertedShot = convertMcpToolResponseToFxResult('hi0_screenshot', {
+    const convertedShot = (await convertMcpToolResponseToFxResult('hi0_screenshot', {
       ok: true,
       epoch: 1,
       controlState: 'AGENT_CONTROL',
@@ -869,14 +869,14 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
         dataBase64: TINY_PNG_BASE64,
       },
       disposition: { delivery: 'confirmed', retry: 'safe' },
-    }) as FxToolResult;
+    })) as FxToolResult;
     assert.equal(convertedShot.type, 'libfx.tool-result');
     assert.equal(convertedShot.images.length, 1);
     assert.equal(convertedShot.images[0]?.mimeType, 'image/png');
     assert.equal((convertedShot.images[0] as { data?: string })?.data, TINY_PNG_BASE64);
     assert.equal(convertedShot.text.includes(TINY_PNG_BASE64), false);
 
-    const convertedExec = convertMcpToolResponseToFxResult('hi0_execute', {
+    const convertedExec = (await convertMcpToolResponseToFxResult('hi0_execute', {
       ok: true,
       epoch: 1,
       controlState: 'AGENT_CONTROL',
@@ -886,7 +886,7 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
         screenshotBase64: TINY_PNG_BASE64,
       },
       disposition: { delivery: 'confirmed', retry: 'safe' },
-    }) as FxToolResult;
+    })) as FxToolResult;
     assert.equal(convertedExec.type, 'libfx.tool-result');
     assert.equal(convertedExec.images.length, 1);
     assert.equal(convertedExec.images[0]?.mimeType, 'image/jpeg');
@@ -2069,5 +2069,340 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
       body: JSON.stringify({ budget: { maxSteps: -5 } }),
     });
     assert.equal(badPatchRes.status, 400);
+  });
+
+  it('gates sidecar screenshot capture by vision capability, emits sidecar.started before capture resolves, and persists back-to-back sidecar Q&A in deterministic order', async () => {
+    let askCounter = 0;
+    const llmServer = createServer(async (req, res) => {
+      if (req.method === 'POST' && req.url === '/v1/chat/completions') {
+        const chunks: Buffer[] = [];
+        for await (const c of req) {
+          chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+        }
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as Record<
+          string,
+          unknown
+        >;
+        const messages = Array.isArray(body.messages) ? body.messages : [];
+        let promptText = '';
+        for (const m of messages) {
+          if (!m || typeof m !== 'object') continue;
+          const content = (m as { content?: unknown }).content;
+          if (typeof content === 'string') {
+            promptText += content;
+          } else if (Array.isArray(content)) {
+            for (const block of content) {
+              if (block && typeof block === 'object' && (block as { type?: string }).type === 'text') {
+                promptText += String((block as { text?: string }).text ?? '');
+              }
+            }
+          }
+        }
+        askCounter += 1;
+        const tag = promptText.includes('SECOND_Q')
+          ? 'ANSWER_TWO'
+          : promptText.includes('FIRST_Q')
+            ? 'ANSWER_ONE'
+            : `ANSWER_${askCounter}`;
+        res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
+        res.write(
+          `data: ${JSON.stringify({
+            id: `cmpl_${askCounter}`,
+            object: 'chat.completion.chunk',
+            choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }],
+          })}\n\n`,
+        );
+        res.write(
+          `data: ${JSON.stringify({
+            id: `cmpl_${askCounter}`,
+            object: 'chat.completion.chunk',
+            choices: [{ index: 0, delta: { content: tag }, finish_reason: null }],
+          })}\n\n`,
+        );
+        res.write(
+          `data: ${JSON.stringify({
+            id: `cmpl_${askCounter}`,
+            object: 'chat.completion.chunk',
+            choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+          })}\n\n`,
+        );
+        res.write('data: [DONE]\n\n');
+        res.end();
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((r) => llmServer.listen(0, '127.0.0.1', r));
+    closers.push(() => new Promise<void>((r) => llmServer.close(() => r())));
+    const llmAddr = llmServer.address();
+    if (!llmAddr || typeof llmAddr === 'string') {
+      throw new Error('Expected TCP address for mock LLM server');
+    }
+    const llmPort = llmAddr.port;
+
+    let captureCalls = 0;
+    let captureResolved = false;
+    let releaseCapture: (() => void) | null = null;
+    let holdNextCapture = false;
+
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'hi0-sidecar-vision-gate-'));
+    const baseDataDir = join(tmpRoot, 'data');
+    const workspaceDir = join(tmpRoot, 'workspace');
+    mkdirSync(baseDataDir, { recursive: true });
+    mkdirSync(workspaceDir, { recursive: true });
+    closers.push(async () => {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    });
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir,
+      workspaceDir,
+      hostBrowser: null,
+      managedAgentBackend: (ctx) =>
+        createDurableManagedAgentBackend(ctx, {
+          hooks: {
+            captureStageFrame: async () => {
+              captureCalls += 1;
+              if (holdNextCapture) {
+                holdNextCapture = false;
+                await new Promise<void>((r) => {
+                  releaseCapture = r;
+                });
+              }
+              captureResolved = true;
+              return {
+                mimeType: 'image/png',
+                data: TINY_PNG_BASE64,
+              };
+            },
+          },
+        }),
+    });
+    closers.push(() => hub.close());
+
+    const authHeaders = {
+      'X-Hi0-Session-Token': hub.sessionToken,
+      'Content-Type': 'application/json',
+    };
+
+    // 1. Non-vision model (`deepseek-v4-pro`) -> zero captureStageFrame invocations
+    const nvCfgRes = await fetch(`${hub.url}/api/managed/providers/config`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({
+        provider: 'deepseek',
+        baseUrl: `http://127.0.0.1:${llmPort}/v1`,
+        model: 'deepseek-v4-pro',
+        apiKey: 'sk-deepseek-nonvision',
+        effortMode: 'low',
+      }),
+    });
+    assert.equal(nvCfgRes.status, 200);
+
+    const nvCreateRes = await fetch(`${hub.url}/api/managed/sessions`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ title: 'Sidecar Non-Vision Gate Test' }),
+    });
+    assert.equal(nvCreateRes.status, 201);
+    const { session: nvSession } = (await nvCreateRes.json()) as { session: { id: string } };
+
+    const nvAskRes = await fetch(
+      `${hub.url}/api/managed/sessions/${encodeURIComponent(nvSession.id)}/ask`,
+      {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ text: 'Non-vision status check?' }),
+      },
+    );
+    assert.equal(nvAskRes.status, 200);
+    assert.equal(captureCalls, 0, 'Non-vision model must trigger zero captureStageFrame calls');
+
+    // 2. Vision-capable model (`gpt-5.4`) -> emits sidecar.started before slow capture resolves
+    //    and persists rapid back-to-back completions in deterministic query order
+    const visionDataDir = join(tmpRoot, 'data-vision');
+    mkdirSync(visionDataDir, { recursive: true });
+    const visionHub = await createHubServer({
+      port: 0,
+      baseDataDir: visionDataDir,
+      workspaceDir,
+      hostBrowser: null,
+      managedAgentBackend: (ctx) =>
+        createDurableManagedAgentBackend(ctx, {
+          hooks: {
+            captureStageFrame: async () => {
+              captureCalls += 1;
+              if (holdNextCapture) {
+                holdNextCapture = false;
+                await new Promise<void>((r) => {
+                  releaseCapture = r;
+                });
+              }
+              captureResolved = true;
+              return {
+                mimeType: 'image/png',
+                data: TINY_PNG_BASE64,
+              };
+            },
+          },
+        }),
+    });
+    closers.push(() => visionHub.close());
+
+    const visionHeaders = {
+      'X-Hi0-Session-Token': visionHub.sessionToken,
+      'Content-Type': 'application/json',
+    };
+
+    const vCfgRes = await fetch(`${visionHub.url}/api/managed/providers/config`, {
+      method: 'PUT',
+      headers: visionHeaders,
+      body: JSON.stringify({
+        provider: 'openai',
+        baseUrl: `http://127.0.0.1:${llmPort}/v1`,
+        model: 'gpt-5.4',
+        apiKey: 'sk-openai-vision',
+        effortMode: 'low',
+      }),
+    });
+    assert.equal(vCfgRes.status, 200);
+
+    const createRes = await fetch(`${visionHub.url}/api/managed/sessions`, {
+      method: 'POST',
+      headers: visionHeaders,
+      body: JSON.stringify({ title: 'Sidecar Vision Gate Test' }),
+    });
+    assert.equal(createRes.status, 201);
+    const { session } = (await createRes.json()) as { session: { id: string } };
+    const sessionPath = `/api/managed/sessions/${encodeURIComponent(session.id)}`;
+
+    const sse = await openSseReader(
+      `${visionHub.url}/api/managed/events?sessionId=${encodeURIComponent(session.id)}`,
+      { 'X-Hi0-Session-Token': visionHub.sessionToken },
+    );
+
+    holdNextCapture = true;
+    captureResolved = false;
+    const visionAskPromise = fetch(`${visionHub.url}${sessionPath}/ask`, {
+      method: 'POST',
+      headers: visionHeaders,
+      body: JSON.stringify({ text: 'FIRST_Q: what is visible?' }),
+    });
+
+    const startedEv = await sse.waitForEvent(
+      (ev) => ev.type === 'sidecar.started' && ev.question.includes('FIRST_Q'),
+    );
+    assert.equal(startedEv.type, 'sidecar.started');
+    assert.equal(
+      captureResolved,
+      false,
+      'sidecar.started must arrive over SSE before captureStageFrame resolves',
+    );
+
+    // Wait briefly for captureStageFrame to register releaseCapture, then release it
+    for (let i = 0; i < 40 && !releaseCapture; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.ok(releaseCapture, 'Expected vision model to invoke captureStageFrame');
+    (releaseCapture as () => void)();
+
+    const firstAskRes = await visionAskPromise;
+    assert.equal(firstAskRes.status, 200, await firstAskRes.clone().text());
+    assert.equal(captureCalls, 1);
+
+    // 3. Fire a second rapid back-to-back sidecar question and verify deterministic persisted order
+    const secondAskRes = await fetch(`${visionHub.url}${sessionPath}/ask`, {
+      method: 'POST',
+      headers: visionHeaders,
+      body: JSON.stringify({ text: 'SECOND_Q: follow up?' }),
+    });
+    assert.equal(secondAskRes.status, 200);
+    sse.destroy();
+
+    const detailRes = await fetch(`${visionHub.url}${sessionPath}`, { headers: visionHeaders });
+    assert.equal(detailRes.status, 200);
+    const detailJson = (await detailRes.json()) as {
+      session: {
+        messages: Array<{ role: string; text: string; sidecar?: boolean }>;
+      };
+    };
+    const sidecarMsgs = detailJson.session.messages.filter((m) => m.sidecar === true);
+    assert.equal(sidecarMsgs.length, 4, 'Expected 2 user+assistant sidecar pairs persisted');
+    assert.deepEqual(
+      sidecarMsgs.map((m) => `${m.role}:${m.text}`),
+      [
+        'user:FIRST_Q: what is visible?',
+        'assistant:ANSWER_ONE',
+        'user:SECOND_Q: follow up?',
+        'assistant:ANSWER_TWO',
+      ],
+    );
+  });
+
+  it('GET /api/status calls lightweight isConfigured() instead of getStatus()', async () => {
+    const dataDir = makeTempDir('status-is-configured-data');
+    const workspaceDir = makeTempDir('status-is-configured-ws');
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: dataDir,
+      workspaceDir,
+      vm: {
+        status: async () => makeMockVmStatus(workspaceDir),
+      } as never,
+    });
+    closers.push(() => hub.close());
+
+    const origGetStatus = hub.managedAgentHost.getStatus.bind(hub.managedAgentHost);
+    const origIsConfigured = hub.managedAgentHost.isConfigured.bind(hub.managedAgentHost);
+    let getStatusCalls = 0;
+    let isConfiguredCalls = 0;
+
+    hub.managedAgentHost.getStatus = () => {
+      getStatusCalls += 1;
+      return origGetStatus();
+    };
+    hub.managedAgentHost.isConfigured = () => {
+      isConfiguredCalls += 1;
+      return origIsConfigured();
+    };
+
+    const authHeaders = {
+      'X-Hi0-Session-Token': hub.sessionToken,
+      'Content-Type': 'application/json',
+    };
+
+    // 1. Unconfigured: GET /api/status calls isConfigured() only
+    const resBefore = await fetch(`${hub.url}/api/status`, { headers: authHeaders });
+    assert.equal(resBefore.status, 200);
+    const jsonBefore = (await resBefore.json()) as { ok: boolean; agentConfigured: boolean };
+    assert.equal(jsonBefore.ok, true);
+    assert.equal(jsonBefore.agentConfigured, false);
+    assert.equal(isConfiguredCalls, 1);
+    assert.equal(getStatusCalls, 0);
+
+    // 2. Configured: GET /api/status still calls isConfigured() only and reports true
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'anthropic',
+      apiKey: 'sk-ant-api03-status-check-1234567890',
+      model: 'claude-sonnet-4-6',
+      setActive: true,
+    });
+    isConfiguredCalls = 0;
+    getStatusCalls = 0;
+
+    const resAfter = await fetch(`${hub.url}/api/status`, { headers: authHeaders });
+    assert.equal(resAfter.status, 200);
+    const jsonAfter = (await resAfter.json()) as { ok: boolean; agentConfigured: boolean };
+    assert.equal(jsonAfter.ok, true);
+    assert.equal(jsonAfter.agentConfigured, true);
+    assert.equal(isConfiguredCalls, 1);
+    assert.equal(getStatusCalls, 0);
+
+    // 3. Full status endpoint GET /api/managed/status still calls getStatus()
+    const fullStatusRes = await fetch(`${hub.url}/api/managed/status`, { headers: authHeaders });
+    assert.equal(fullStatusRes.status, 200);
+    assert.equal(getStatusCalls, 1);
   });
 });

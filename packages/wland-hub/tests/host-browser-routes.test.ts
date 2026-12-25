@@ -4,12 +4,13 @@ import { createServer as createHttpServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { WebSocket } from 'ws';
+import { WebSocket, WebSocketServer } from 'ws';
 import { InputArbiter } from '../src/arbiter.js';
 import { detectHostBrowser } from '../src/host-browser-launcher.js';
 import {
   decodeHostBrowserFrame,
   encodeHostBrowserFrame,
+  HostBrowserManager,
   validateHostBrowserNavigationUrl,
   type HostBrowserFrameEvent,
   type HostBrowserInputEvent,
@@ -2140,12 +2141,12 @@ hi0.app.open_sources(["javascript:alert(1)"])
   }
 });
 
-test('Host Browser WebSocket input queue serializes dispatchInput, coalesces wheel/mouseMoved bursts, preserves click/key order, and clears on close', async () => {
+test('Host Browser WebSocket input queue pipelines bounded dispatchInput, coalesces wheel/mouseMoved bursts when full, preserves click/key order, and clears on close', async () => {
   const mock = createMockHostBrowser();
 
   let inFlight = 0;
   let maxInFlight = 0;
-  let releaseCurrent: (() => void) | null = null;
+  const releaseGated: Array<() => void> = [];
   let gateDispatch = false;
   const originalDispatchInput = mock.browser.dispatchInput.bind(mock.browser);
 
@@ -2155,7 +2156,7 @@ test('Host Browser WebSocket input queue serializes dispatchInput, coalesces whe
     try {
       if (gateDispatch) {
         await new Promise<void>((resolve) => {
-          releaseCurrent = resolve;
+          releaseGated.push(resolve);
         });
       } else {
         await new Promise((r) => setTimeout(r, 15));
@@ -2258,7 +2259,10 @@ test('Host Browser WebSocket input queue serializes dispatchInput, coalesces whe
       await new Promise((r) => setTimeout(r, 15));
     }
 
-    assert.equal(maxInFlight, 1, 'At most one dispatchInput call may run in flight per client');
+    assert.ok(
+      maxInFlight > 1 && maxInFlight <= 4,
+      `Expected bounded pipelining (2..4 in-flight dispatchInput calls), got ${maxInFlight}`,
+    );
 
     const mod0Wheels = mock.dispatchedInputs.filter(
       (ev) => ev.type === 'wheel' && (ev.modifiers ?? 0) === 0,
@@ -2290,38 +2294,41 @@ test('Host Browser WebSocket input queue serializes dispatchInput, coalesces whe
     assert.equal(tail[2]?.type === 'mouse' ? tail[2].eventType : '', 'mouseReleased');
     assert.equal(tail[3]?.type === 'key' ? tail[3].eventType : '', 'keyDown');
 
-    // 2. Closing the WebSocket clears queued entries so they are never dispatched
+    // 2. Closing the WebSocket clears queued entries behind a full in-flight window so they are never dispatched
     const countBeforeCloseTest = mock.dispatchedInputs.length;
     gateDispatch = true;
-    ws.send(JSON.stringify({ type: 'wheel', x: 100, y: 100, deltaX: 0, deltaY: 10, modifiers: 0 }));
+    // Fill the 4-slot pipeline window, then queue mousePressed & keyDown behind it
+    for (let i = 0; i < 4; i++) {
+      ws.send(JSON.stringify({ type: 'wheel', x: 100 + i, y: 100, deltaX: 0, deltaY: 10, modifiers: 0 }));
+    }
     ws.send(JSON.stringify({ type: 'mouse', eventType: 'mousePressed', x: 100, y: 100, button: 'left' }));
     ws.send(JSON.stringify({ type: 'key', eventType: 'keyDown', key: 'x', code: 'KeyX' }));
 
-    // Wait for first gated dispatchInput to enter flight
+    // Wait for all 4 pipeline slots to enter flight
     const gateDeadline = Date.now() + 1000;
-    while (Date.now() < gateDeadline && !releaseCurrent) {
+    while (Date.now() < gateDeadline && releaseGated.length < 4) {
       await new Promise((r) => setTimeout(r, 10));
     }
-    assert.ok(releaseCurrent, 'First input should be in flight');
-    // Give remaining messages a tick to enqueue behind the in-flight item, then close socket
+    assert.equal(releaseGated.length, 4, 'First 4 inputs should fill the bounded pipeline window');
+    // Give remaining messages a tick to enqueue behind the full window, then close socket
     await new Promise((r) => setTimeout(r, 30));
     ws.close();
     await new Promise<void>((resolve) => ws.once('close', () => resolve()));
     await new Promise((r) => setTimeout(r, 20));
 
-    // Release the in-flight item; queued mousePressed & keyDown must have been cleared on close
-    const release = releaseCurrent as (() => void) | null;
-    releaseCurrent = null;
-    release?.();
+    // Release the 4 in-flight items; queued mousePressed & keyDown must have been cleared on close
+    while (releaseGated.length > 0) {
+      releaseGated.shift()?.();
+    }
     await new Promise((r) => setTimeout(r, 50));
 
     const dispatchedAfter = mock.dispatchedInputs.slice(countBeforeCloseTest);
     assert.equal(
       dispatchedAfter.length,
-      1,
-      'Queued inputs behind the in-flight dispatch must be cleared on socket close',
+      4,
+      'Queued inputs behind the full in-flight window must be cleared on socket close',
     );
-    assert.equal(dispatchedAfter[0]?.type, 'wheel');
+    assert.ok(dispatchedAfter.every((ev) => ev.type === 'wheel'));
   } finally {
     await hub.close();
   }
@@ -2438,5 +2445,396 @@ test('host-browser-routes: signals notifyFrameSubscriberReady on send completion
     controller.close();
     await new Promise<void>((r) => wss.close(() => r()));
     await new Promise<void>((r) => httpServer.close(() => r()));
+  }
+});
+
+test('GET /api/browser/tabs/snapshot captures valid image/jpeg on demand for a tab loaded while headless', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-route-headless-snap-'));
+  const profileDir = join(root, 'profile');
+  const downloadsDir = join(root, 'space', 'downloads');
+  mkdirSync(profileDir, { recursive: true });
+  mkdirSync(downloadsDir, { recursive: true });
+
+  const sampleJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0xff, 0xd9]);
+  const sampleJpegB64 = sampleJpeg.toString('base64');
+  let captureCount = 0;
+
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise<void>((r) => wss.once('listening', () => r()));
+  const cdpPort = (wss.address() as { port: number }).port;
+  let activeCdpSocket: WebSocket | null = null;
+  let targetUrl = 'about:blank';
+
+  wss.on('connection', (ws) => {
+    activeCdpSocket = ws;
+    ws.on('message', (raw) => {
+      const msg = JSON.parse(String(raw)) as {
+        id: number;
+        method: string;
+        params?: Record<string, unknown>;
+        sessionId?: string;
+      };
+      if (msg.method === 'Page.captureScreenshot') {
+        captureCount += 1;
+        ws.send(JSON.stringify({ id: msg.id, result: { data: sampleJpegB64 } }));
+        return;
+      }
+      if (msg.method === 'Target.getTargets') {
+        ws.send(
+          JSON.stringify({
+            id: msg.id,
+            result: {
+              targetInfos: [{ targetId: 'T1', type: 'page', title: 'Example', url: targetUrl }],
+            },
+          }),
+        );
+        return;
+      }
+      if (msg.method === 'Target.attachToTarget') {
+        ws.send(JSON.stringify({ id: msg.id, result: { sessionId: 'S1' } }));
+        return;
+      }
+      if (msg.method === 'Page.navigate') {
+        targetUrl = typeof msg.params?.url === 'string' ? msg.params.url : targetUrl;
+        ws.send(JSON.stringify({ id: msg.id, result: { frameId: 'F1' } }));
+        return;
+      }
+      if (msg.method === 'Page.getNavigationHistory') {
+        ws.send(
+          JSON.stringify({
+            id: msg.id,
+            result: { currentIndex: 0, entries: [{ id: 1, url: targetUrl, title: 'Example' }] },
+          }),
+        );
+        return;
+      }
+      ws.send(JSON.stringify({ id: msg.id, result: {} }));
+    });
+  });
+
+  let fakeAlive = true;
+  const manager = new HostBrowserManager({
+    profileDir,
+    downloadsDir,
+    spaceDir: join(root, 'space'),
+    egressBrowserPort: 19998,
+    binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+    viewport: { width: 1280, height: 800, dpr: 1 },
+    launchImpl: async (opts) => {
+      fakeAlive = true;
+      return {
+        binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+        pid: 33447,
+        wsUrl: `ws://127.0.0.1:${cdpPort}`,
+        debugPort: cdpPort,
+        profileDir: opts.profileDir,
+        process: {} as unknown as import('node:child_process').ChildProcess,
+        isAlive: () => fakeAlive,
+        stop: async () => {
+          fakeAlive = false;
+        },
+        onExit: () => () => undefined,
+      };
+    },
+  });
+
+  const hub = await createHubServer({
+    port: 0,
+    host: '127.0.0.1',
+    hostBrowser: manager,
+  });
+
+  try {
+    // Load tab while headless (zero UI subscribers attached)
+    const tabRes = await manager.newTab('https://example.com');
+    const targetId = tabRes.tab!.id;
+    const cdpSocket = activeCdpSocket as WebSocket | null;
+    assert.ok(cdpSocket, 'Expected mock CDP connection');
+    cdpSocket.send(
+      JSON.stringify({
+        method: 'Page.frameNavigated',
+        sessionId: 'S1',
+        params: { frame: { id: 'F1', url: 'https://example.com/' } },
+      }),
+    );
+    cdpSocket.send(
+      JSON.stringify({
+        method: 'Page.loadEventFired',
+        sessionId: 'S1',
+        params: { timestamp: Date.now() / 1000 },
+      }),
+    );
+    cdpSocket.send(
+      JSON.stringify({
+        method: 'Page.frameStoppedLoading',
+        sessionId: 'S1',
+        params: { frameId: 'F1' },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(captureCount, 0, 'Headless load must not trigger background Page.captureScreenshot');
+
+    // Late-joining UI or HTTP caller requests GET /api/browser/tabs/snapshot on demand
+    const snapRes = await fetch(
+      `http://127.0.0.1:${hub.port}/api/browser/tabs/snapshot?id=${encodeURIComponent(targetId)}`,
+      { headers: { 'X-Hi0-Session-Token': hub.sessionToken } },
+    );
+    assert.equal(snapRes.status, 200);
+    assert.equal(snapRes.headers.get('content-type'), 'image/jpeg');
+    const body = Buffer.from(await snapRes.arrayBuffer());
+    assert.deepEqual(body, sampleJpeg);
+    assert.equal(captureCount, 1, 'On-demand HTTP snapshot must capture once via Page.captureScreenshot');
+  } finally {
+    await hub.close();
+    await manager.stop();
+    await new Promise<void>((r) => wss.close(() => r()));
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Host Browser WebSocket coalesces a burst of 20 resize messages into at most 2 resizeViewport calls and 1 screencast restart, and cancels pending timers on disconnect', async () => {
+  const { HostBrowserManager } = await import('../src/host-browser-manager.js');
+  const { WebSocketServer } = await import('ws');
+
+  const root = mkdtempSync(join(tmpdir(), 'hi0-ws-resize-coalesce-'));
+  const profileDir = join(root, 'profile');
+  const downloadsDir = join(root, 'downloads');
+  mkdirSync(profileDir, { recursive: true });
+  mkdirSync(downloadsDir, { recursive: true });
+
+  const cdpSent: Array<{ method: string; sessionId?: string; params?: Record<string, unknown> }> = [];
+  const cdpWss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise<void>((resolve) => cdpWss.once('listening', () => resolve()));
+  const cdpPort = (cdpWss.address() as { port: number }).port;
+
+  cdpWss.on('connection', (ws) => {
+    ws.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString()) as {
+        id: number;
+        method: string;
+        sessionId?: string;
+        params?: Record<string, unknown>;
+      };
+      cdpSent.push({ method: msg.method, sessionId: msg.sessionId, params: msg.params });
+      if (msg.method === 'Target.getTargets') {
+        ws.send(
+          JSON.stringify({
+            id: msg.id,
+            result: { targetInfos: [{ targetId: 'T1', type: 'page', title: 'New Tab', url: 'about:blank' }] },
+          }),
+        );
+        return;
+      }
+      if (msg.method === 'Target.createTarget') {
+        ws.send(JSON.stringify({ id: msg.id, result: { targetId: 'T1' } }));
+        return;
+      }
+      if (msg.method === 'Target.attachToTarget') {
+        ws.send(JSON.stringify({ id: msg.id, result: { sessionId: 'S1' } }));
+        ws.send(
+          JSON.stringify({
+            method: 'Target.attachedToTarget',
+            params: {
+              sessionId: 'S1',
+              targetInfo: { targetId: 'T1', type: 'page', title: 'Resize', url: 'https://example.com/' },
+              waitingForDebugger: false,
+            },
+          }),
+        );
+        return;
+      }
+      ws.send(JSON.stringify({ id: msg.id, result: {} }));
+    });
+  });
+
+  const mgr = new HostBrowserManager({
+    profileDir,
+    downloadsDir,
+    spaceDir: join(root, 'space'),
+    egressBrowserPort: 19999,
+    binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+    viewport: { width: 800, height: 600, dpr: 1 },
+    launchImpl: async (opts) => ({
+      binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+      pid: 42001,
+      wsUrl: `ws://127.0.0.1:${cdpPort}`,
+      debugPort: cdpPort,
+      profileDir: opts.profileDir,
+      process: {} as unknown as import('node:child_process').ChildProcess,
+      isAlive: () => true,
+      stop: async () => undefined,
+      onExit: () => () => undefined,
+    }),
+  });
+
+  const resizeCalls: Array<{ width: number; height: number; dpr?: number }> = [];
+  const origResize = mgr.resizeViewport.bind(mgr);
+  mgr.resizeViewport = async (w, h, dpr) => {
+    resizeCalls.push({ width: w, height: h, dpr });
+    return await origResize(w, h, dpr);
+  };
+
+  const hub = await createHubServer({
+    port: 0,
+    host: '127.0.0.1',
+    initialControlState: 'AGENT_CONTROL',
+    hostBrowser: mgr,
+  });
+
+  try {
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
+    const sessionQs = `sessionToken=${encodeURIComponent(hub.sessionToken)}`;
+    const wsBase = `ws://127.0.0.1:${hub.port}/ws/host-browser`;
+
+    await fetch(`${hub.url}/api/browser/tabs/new`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
+      body: JSON.stringify({ url: 'https://example.com/' }),
+    });
+    hub.arbiter.takeover('console-resize', { locked: true });
+
+    const ws = new WebSocket(`${wsBase}?clientId=console-resize&${sessionQs}`, {
+      headers: { Origin: `http://127.0.0.1:${hub.port}` },
+    });
+    const initState = waitForWsMessage(ws, (m) => !m.isBinary && m.json?.type === 'state');
+    await new Promise<void>((resolve, reject) => {
+      ws.once('open', resolve);
+      ws.once('error', reject);
+    });
+    await initState;
+    await new Promise((r) => setTimeout(r, 40));
+
+    const startsBefore = cdpSent.filter((c) => c.method === 'Page.startScreencast').length;
+    assert.equal(startsBefore, 1, 'Initial screencast should be active');
+
+    // 1. Send a burst of 20 WebSocket resize messages
+    for (let i = 1; i <= 20; i++) {
+      ws.send(JSON.stringify({ type: 'resize', width: 800 + i * 20, height: 600 + i * 10, dpr: 2 }));
+    }
+
+    // Wait for both resize debounce (50ms) and screencast restart debounce (100ms) to settle
+    await new Promise((r) => setTimeout(r, 260));
+
+    assert.ok(
+      resizeCalls.length >= 1 && resizeCalls.length <= 2,
+      `Expected at most 2 resizeViewport calls (leading + final), got ${resizeCalls.length}`,
+    );
+    assert.deepEqual(
+      resizeCalls.at(-1),
+      { width: 1200, height: 800, dpr: 2 },
+      'Final settled resize target must match the 20th message',
+    );
+    const startsAfter = cdpSent.filter((c) => c.method === 'Page.startScreencast').slice(startsBefore);
+    assert.equal(
+      startsAfter.length,
+      1,
+      `Burst of 20 resizes must trigger at most 1 screencast restart, got ${startsAfter.length}`,
+    );
+    assert.equal(startsAfter[0]!.params?.maxWidth, 2400);
+    assert.equal(startsAfter[0]!.params?.maxHeight, 1600);
+
+    // 2. Disconnecting while a trailing resize timer is pending must cancel it cleanly
+    const callsBeforeDisconnect = resizeCalls.length;
+    ws.send(JSON.stringify({ type: 'resize', width: 1220, height: 810, dpr: 2 }));
+    ws.send(JSON.stringify({ type: 'resize', width: 1300, height: 860, dpr: 2 }));
+    await new Promise((r) => setTimeout(r, 10));
+    ws.close();
+    await new Promise<void>((resolve) => ws.once('close', () => resolve()));
+    await new Promise((r) => setTimeout(r, 120));
+
+    assert.equal(
+      resizeCalls.slice(callsBeforeDisconnect).some((c) => c.width === 1300),
+      false,
+      'Pending trailing resize timer must be cancelled on WebSocket disconnect',
+    );
+  } finally {
+    await hub.close();
+    await new Promise<void>((r) => cdpWss.close(() => r()));
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Host Browser WebSocket pipelines rapid keyDown, keyUp, and mousePressed events in FIFO order while first CDP response is delayed', async () => {
+  const mock = createMockHostBrowser();
+  const startedOrder: HostBrowserInputEvent[] = [];
+  const resolvers: Array<() => void> = [];
+  const originalDispatchInput = mock.browser.dispatchInput.bind(mock.browser);
+
+  mock.browser.dispatchInput = async (ev, targetId) => {
+    startedOrder.push(ev);
+    await new Promise<void>((resolve) => {
+      resolvers.push(resolve);
+    });
+    return await originalDispatchInput(ev, targetId);
+  };
+
+  const hub = await createHubServer({
+    port: 0,
+    host: '127.0.0.1',
+    initialControlState: 'AGENT_CONTROL',
+    hostBrowser: mock.browser,
+  });
+
+  try {
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
+    const sessionQs = `sessionToken=${encodeURIComponent(hub.sessionToken)}`;
+    const wsBase = `ws://127.0.0.1:${hub.port}/ws/host-browser`;
+
+    await fetch(`${hub.url}/api/browser/tabs/new`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
+      body: JSON.stringify({ url: 'https://example.com' }),
+    });
+    hub.arbiter.takeover('console-pipeline', { locked: true });
+
+    const ws = new WebSocket(`${wsBase}?clientId=console-pipeline&${sessionQs}`, {
+      headers: { Origin: `http://127.0.0.1:${hub.port}` },
+    });
+    const initState = waitForWsMessage(ws, (m) => !m.isBinary && m.json?.type === 'state');
+    await new Promise<void>((resolve, reject) => {
+      ws.once('open', resolve);
+      ws.once('error', reject);
+    });
+    await initState;
+
+    // Send 6 rapid discrete events while the first response is held open
+    ws.send(JSON.stringify({ type: 'key', eventType: 'keyDown', key: 'a', code: 'KeyA' }));
+    ws.send(JSON.stringify({ type: 'key', eventType: 'keyUp', key: 'a', code: 'KeyA' }));
+    ws.send(JSON.stringify({ type: 'mouse', eventType: 'mousePressed', x: 40, y: 50, button: 'left' }));
+    ws.send(JSON.stringify({ type: 'mouse', eventType: 'mouseReleased', x: 40, y: 50, button: 'left' }));
+    ws.send(JSON.stringify({ type: 'key', eventType: 'keyDown', key: 'b', code: 'KeyB' }));
+    ws.send(JSON.stringify({ type: 'key', eventType: 'keyUp', key: 'b', code: 'KeyB' }));
+
+    const deadline = Date.now() + 1000;
+    while (Date.now() < deadline && startedOrder.length < 4) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Exactly 4 should be dispatched concurrently while event #1 has not resolved yet
+    assert.equal(startedOrder.length, 4, 'Should pipeline up to concurrency limit (4) without waiting on #1');
+    assert.deepEqual(
+      startedOrder.map((ev) => (ev.type === 'key' ? `${ev.eventType}:${ev.key}` : ev.type === 'mouse' ? ev.eventType : ev.type)),
+      ['keyDown:a', 'keyUp:a', 'mousePressed', 'mouseReleased'],
+      'Pipelined events must dispatch in strict FIFO order',
+    );
+
+    // Release #1 -> #5 dispatches immediately; release #2 -> #6 dispatches
+    resolvers[0]!();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(startedOrder.length, 5);
+    assert.equal(startedOrder[4]?.type === 'key' ? `${startedOrder[4].eventType}:${startedOrder[4].key}` : '', 'keyDown:b');
+
+    while (resolvers.length > 0) {
+      resolvers.shift()?.();
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.equal(startedOrder.length, 6);
+    assert.equal(startedOrder[5]?.type === 'key' ? `${startedOrder[5].eventType}:${startedOrder[5].key}` : '', 'keyUp:b');
+
+    ws.close();
+    await new Promise<void>((resolve) => ws.once('close', () => resolve()));
+  } finally {
+    await hub.close();
   }
 });

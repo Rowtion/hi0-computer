@@ -1331,6 +1331,10 @@ export function createMcpActionRunner(deps: {
                         (browser ? await browser.listTabs() : { ok: true, backend: 'host-cdp' as const, activeTabId: null, tabs: [] });
 
                       const before = await listTabsNow();
+                      let latest = {
+                        ...before,
+                        tabs: before.tabs.map((item) => ({ ...item })),
+                      };
                       const activeTab =
                         before.tabs.find(
                           (item) =>
@@ -1351,7 +1355,6 @@ export function createMcpActionRunner(deps: {
                       for (let i = 0; i < deduped.length; i += 1) {
                         const targetUrl = deduped[i]!;
                         const targetKey = normalizeComparableUrl(targetUrl);
-                        const latest = i === 0 ? before : await listTabsNow();
                         const exactExisting = latest.tabs.find(
                           (item) =>
                             !isBlankOrNewTabPageUrl(item.url) &&
@@ -1361,10 +1364,18 @@ export function createMcpActionRunner(deps: {
                         if (exactExisting) {
                           const tid = exactExisting.targetId || exactExisting.id;
                           if (i === 0) {
-                            if (bridge?.activateTab) {
-                              await bridge.activateTab(tid);
-                            } else if (browser) {
-                              await browser.activateTab(tid);
+                            const activated = bridge?.activateTab
+                              ? await bridge.activateTab(tid)
+                              : browser
+                                ? await browser.activateTab(tid)
+                                : null;
+                            if (activated?.ok && Array.isArray(activated.tabs)) {
+                              latest = {
+                                ...activated,
+                                tabs: activated.tabs.map((item) => ({ ...item })),
+                              };
+                            } else {
+                              latest.activeTabId = tid;
                             }
                           }
                           openedTargets.push({
@@ -1387,10 +1398,18 @@ export function createMcpActionRunner(deps: {
                           }
                           const tid = inPlaceTarget.targetId || inPlaceTarget.id;
                           if (i === 0 && latest.activeTabId && latest.activeTabId !== tid) {
-                            if (bridge?.activateTab) {
-                              await bridge.activateTab(tid);
-                            } else if (browser) {
-                              await browser.activateTab(tid);
+                            const activated = bridge?.activateTab
+                              ? await bridge.activateTab(tid)
+                              : browser
+                                ? await browser.activateTab(tid)
+                                : null;
+                            if (activated?.ok && Array.isArray(activated.tabs)) {
+                              latest = {
+                                ...activated,
+                                tabs: activated.tabs.map((item) => ({ ...item })),
+                              };
+                            } else {
+                              latest.activeTabId = tid;
                             }
                           }
                           const navRes = bridge?.navigateTab
@@ -1407,6 +1426,12 @@ export function createMcpActionRunner(deps: {
                                 message: navRes?.error ?? `Failed to navigate to ${targetUrl}`,
                               },
                             };
+                          }
+                          const matched = latest.tabs.find(
+                            (item) => item.targetId === tid || item.id === tid,
+                          );
+                          if (matched) {
+                            matched.url = targetUrl;
                           }
                           openedTargets.push({
                             targetId: tid,
@@ -1439,6 +1464,18 @@ export function createMcpActionRunner(deps: {
                               (item) => !prevIds.has(item.targetId || item.id),
                             ) ??
                             created.tabs[created.tabs.length - 1];
+                          if (Array.isArray(created.tabs) && created.tabs.length > 0) {
+                            latest = {
+                              ...created,
+                              tabs: created.tabs.map((item) => ({ ...item })),
+                            };
+                          } else if (added) {
+                            latest = {
+                              ...latest,
+                              activeTabId: created.activeTabId ?? latest.activeTabId,
+                              tabs: [...latest.tabs, { ...added }],
+                            };
+                          }
                           openedTargets.push({
                             targetId: added ? added.targetId || added.id : created.activeTabId,
                             url: targetUrl,
