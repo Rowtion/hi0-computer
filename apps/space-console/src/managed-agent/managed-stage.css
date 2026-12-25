@@ -1872,17 +1872,17 @@
 
 .hi0-dwidget-slot--middle-left {
   top: 50%;
-  left: 24px;
+  left: 332px;
   transform: translateY(-50%);
 }
 
 .hi0-dwidget-slot--bottom-left {
   bottom: 24px;
-  left: 24px;
+  left: 332px;
 }
 
 .hi0-dwidget-slot--top-right {
-  top: 52px;
+  top: 86px;
   right: 24px;
   align-items: flex-end;
 }
