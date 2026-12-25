@@ -1529,6 +1529,10 @@ export function createDurableManagedAgentBackend(
       return store.markScheduleDispatched(scheduleId, info);
     },
 
+    promoteSchedule(scheduleId, input) {
+      return store.promoteSchedule(scheduleId, input);
+    },
+
     deleteSchedule(scheduleId) {
       return store.deleteSchedule(scheduleId);
     },
@@ -1555,23 +1559,23 @@ export function createDurableManagedAgentBackend(
       store.setActiveSessionId(sessionId);
       const messageId = `mmsg_${randomBytes(12).toString('hex')}`;
       activeTurnSessions.add(sessionId);
-      const userMsg = store.appendMessage({
-        id: messageId,
-        sessionId,
-        role: 'user',
-        text: prompt,
-        mode: 'prompt',
-      });
-      persistedUserMessages.set(messageId, userMsg);
-      const activeCreds = store.getProviderCredentials();
-      store.updateSession(sessionId, {
-        status: 'running',
-        provider: activeCreds.provider,
-        model: activeCreds.model,
-        pendingQuestion: null,
-        emitEvent: false,
-      });
       try {
+        const userMsg = store.appendMessage({
+          id: messageId,
+          sessionId,
+          role: 'user',
+          text: prompt,
+          mode: 'prompt',
+        });
+        persistedUserMessages.set(messageId, userMsg);
+        const activeCreds = store.getProviderCredentials();
+        store.updateSession(sessionId, {
+          status: 'running',
+          provider: activeCreds.provider,
+          model: activeCreds.model,
+          pendingQuestion: null,
+          emitEvent: false,
+        });
         await fxDriver.submitInput(sessionId, prompt, {
           mode: 'prompt',
           ...(queuedImages ? { images: queuedImages } : {}),
@@ -1579,11 +1583,16 @@ export function createDurableManagedAgentBackend(
         });
       } catch (err) {
         activeTurnSessions.delete(sessionId);
-        store.updateSession(sessionId, {
-          status: 'error',
-          pendingQuestion: null,
-          emitEvent: true,
-        });
+        persistedUserMessages.delete(messageId);
+        try {
+          store.updateSession(sessionId, {
+            status: 'error',
+            pendingQuestion: null,
+            emitEvent: true,
+          });
+        } catch {
+          // Session may have been deleted concurrently or store may be unavailable
+        }
         throw err;
       }
     },

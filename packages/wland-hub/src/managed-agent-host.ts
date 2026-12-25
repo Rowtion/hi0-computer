@@ -88,6 +88,8 @@ import {
   ManagedTaskScheduler,
   type ManagedScheduleCreateInput,
   type ManagedScheduleDispatchInfo,
+  type ManagedSchedulePromoteInput,
+  type ManagedSchedulePromoteResult,
   type ManagedScheduleUpdatePatch,
   type ManagedTaskEnqueueInput,
   type ManagedTaskSchedulerBackend,
@@ -427,6 +429,10 @@ export interface ManagedAgentBackend {
     scheduleId: string,
     info: ManagedScheduleDispatchInfo,
   ): ManagedTaskSchedule | null;
+  promoteSchedule?(
+    scheduleId: string,
+    input: ManagedSchedulePromoteInput,
+  ): ManagedSchedulePromoteResult | null;
   deleteSchedule?(scheduleId: string): boolean;
   hasActiveTurn?(): boolean;
   getRunningSessionId?(): string | null;
@@ -2821,6 +2827,20 @@ function createDefaultInMemoryBackend(
         schedule: { ...updated },
       });
       return { ...updated };
+    },
+    promoteSchedule(scheduleId, input) {
+      const existing = taskSchedules.get(scheduleId);
+      if (!existing) return null;
+      const task = this.enqueueTask!({
+        ...input.task,
+        scheduleId,
+      });
+      const schedule = this.markScheduleDispatched!(scheduleId, {
+        ...input.dispatch,
+        queuedTaskId: task.id,
+        sessionId: input.dispatch.sessionId ?? task.sessionId,
+      })!;
+      return { task, schedule };
     },
     deleteSchedule(scheduleId) {
       const existing = taskSchedules.get(scheduleId);
