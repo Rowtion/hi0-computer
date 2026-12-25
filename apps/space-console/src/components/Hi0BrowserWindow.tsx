@@ -3656,7 +3656,26 @@ export function Hi0BrowserWindow({
                   : null}
 
                 {isSpatialContinuousStage && spatialTaskWindow && taskWindowPlacement ? (
-                  <Suspense fallback={<ModalSuspenseFallback variant="inline" />}>
+                  <Suspense
+                    fallback={
+                      <div
+                        style={{
+                          position: 'absolute',
+                          left: 0,
+                          top: 0,
+                          width: `${taskWindowPlacement.width}px`,
+                          height: `${taskWindowPlacement.height}px`,
+                          transformOrigin: '0 0',
+                          transform: formatCardScreenTransform(taskWindowPlacement, activeCamera),
+                          borderRadius: 'var(--radius-lg)',
+                          overflow: 'hidden',
+                          pointerEvents: 'none',
+                        }}
+                      >
+                        <ModalSuspenseFallback variant="inline" />
+                      </div>
+                    }
+                  >
                     <LazySpatialTaskWindowCard
                       task={spatialTaskWindow}
                       placement={taskWindowPlacement}
