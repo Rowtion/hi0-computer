@@ -658,7 +658,7 @@ export function ManagedSessionDetailView({
             onAnswer={async (requestId, answers) => {
               setSubmittingQuestion(true);
               try {
-                await onAnswerQuestion(requestId, answers, 'answered', session.id);
+                return await onAnswerQuestion(requestId, answers, 'answered', session.id);
               } finally {
                 setSubmittingQuestion(false);
               }
@@ -666,7 +666,7 @@ export function ManagedSessionDetailView({
             onDecline={async (requestId) => {
               setSubmittingQuestion(true);
               try {
-                await onAnswerQuestion(requestId, {}, 'declined', session.id);
+                return await onAnswerQuestion(requestId, {}, 'declined', session.id);
               } finally {
                 setSubmittingQuestion(false);
               }

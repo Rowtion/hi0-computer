@@ -21,6 +21,11 @@ import { useActionFeedback } from '../lib/action-feedback';
 import { formatActivitySummary } from '../lib/activity-summary';
 import { ESCAPE_LAYER_PRIORITY, hasHigherEscapeLayer, useEscapeLayer } from '../lib/escape-stack';
 import { hubFetch } from '../lib/hub-auth';
+import {
+  hubMutate,
+  normalizeMutationOutcome,
+  type HubMutationResult,
+} from '../lib/hub-mutation';
 import { useActivityEntries, useLiveHierarchies } from '../stores/activity-store';
 import { useHubStatusSelector } from '../stores/hub-status-store';
 import {
@@ -443,22 +448,42 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
 
   const activeApprovals = pendingApprovals ?? polledApprovals;
 
-  const handleDecideApproval = async (id: string, decision: 'approve' | 'deny') => {
-    if (decidingApprovalId) return;
+  const handleDecideApproval = async (
+    id: string,
+    decision: 'approve' | 'deny',
+  ): Promise<HubMutationResult<Record<string, unknown>>> => {
+    if (decidingApprovalId) {
+      return { ok: false, error: t('drawer.needsYou.approvalError'), status: 0 };
+    }
     setDecidingApprovalId(id);
+    const fallbackError = t('drawer.needsYou.approvalError');
     try {
       if (onDecideApproval) {
-        await Promise.resolve(onDecideApproval(id, decision));
-      } else {
-        const res = await hubFetch(`/api/connectors/approvals/${encodeURIComponent(id)}/decide`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ decision }),
-        });
-        if (res.ok) {
-          setPolledApprovals((prev) => prev.filter((item) => item.id !== id));
+        const res = await Promise.resolve(onDecideApproval(id, decision));
+        const outcome = normalizeMutationOutcome(res, fallbackError);
+        if (!outcome.ok) {
+          return { ok: false, error: outcome.error, status: 0 };
         }
+        return { ok: true, data: {}, status: 200 };
       }
+      const result = await hubMutate<Record<string, unknown>>(
+        `/api/connectors/approvals/${encodeURIComponent(id)}/decide`,
+        {
+          init: {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ decision }),
+          },
+          fallbackError,
+        },
+      );
+      if (result.ok) {
+        setPolledApprovals((prev) => prev.filter((item) => item.id !== id));
+      }
+      return result;
+    } catch (err) {
+      const msg = err instanceof Error && err.message.trim().length > 0 ? err.message.trim() : '';
+      return { ok: false, error: msg || fallbackError, status: 0 };
     } finally {
       setDecidingApprovalId(null);
     }

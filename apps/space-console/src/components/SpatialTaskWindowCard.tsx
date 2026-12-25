@@ -67,6 +67,7 @@ export interface SpatialTaskWindowData {
   ) => Promise<unknown> | void;
   takeoverReason?: string | null;
   pendingApprovals?: readonly NeedsYouApprovalItem[];
+  decidingApprovalId?: string | null;
   onDecideApproval?: (
     id: string,
     decision: 'approve' | 'deny',
@@ -478,6 +479,7 @@ export function SpatialTaskWindowCard({
               blockedEgressDomain={task.blockedEgressDomain ?? null}
               onAllowDomain={task.onAllowDomain}
               pendingApprovals={task.pendingApprovals ?? []}
+              decidingApprovalId={task.decidingApprovalId ?? null}
               onDecideApproval={task.onDecideApproval}
             />
           </div>

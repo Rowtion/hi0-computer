@@ -68,6 +68,7 @@ import { extOfName, normalizeWorkspaceRel } from './native-apps/activity-helpers
 import { formatActivitySummary, type LocalizableActivitySummary } from './lib/activity-summary';
 import { ESCAPE_LAYER_PRIORITY, hasHigherEscapeLayer, useEscapeLayer } from './lib/escape-stack';
 import { isWindowsDesktopShell } from './lib/host-platform';
+import { hubMutate, type HubMutationResult } from './lib/hub-mutation';
 import { useDocumentTitle } from './lib/use-document-title';
 import type { SpaceUploadBatchResult } from './lib/space-upload';
 import {
@@ -87,6 +88,7 @@ import {
   shouldShowFullscreenExitZone,
   type DesktopToastOffset,
 } from './agent-island';
+import type { NeedsYouApprovalItem } from './agent-island/NeedsYouTray';
 import type { SpatialTaskWindowData } from './components/SpatialTaskWindowCard';
 import type {
   BlockedAgentNotice,
@@ -3199,6 +3201,86 @@ export function App() {
     return null;
   }, [managedAgent.stageSession?.messages]);
 
+  const [pendingConnectorApprovals, setPendingConnectorApprovals] = useState<
+    NeedsYouApprovalItem[]
+  >([]);
+  const [decidingConnectorApprovalId, setDecidingConnectorApprovalId] = useState<string | null>(
+    null,
+  );
+
+  useEffect(() => {
+    if (embedMode) {
+      setPendingConnectorApprovals([]);
+      return;
+    }
+    if (typeof window === 'undefined' || typeof fetch !== 'function') return;
+    let cancelled = false;
+    let endpointUnsupported = false;
+    const pollApprovals = async () => {
+      if (endpointUnsupported) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      try {
+        const res = await hubFetch('/api/connectors/approvals?status=pending');
+        if (cancelled) return;
+        if (res.status === 404) {
+          endpointUnsupported = true;
+          return;
+        }
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          ok?: boolean;
+          approvals?: Array<NeedsYouApprovalItem & { status?: string }>;
+          pending?: Array<NeedsYouApprovalItem & { status?: string }>;
+          items?: Array<NeedsYouApprovalItem & { status?: string }>;
+        };
+        if (cancelled || data?.ok === false) return;
+        const list = data.approvals ?? data.pending ?? data.items ?? [];
+        setPendingConnectorApprovals(
+          Array.isArray(list)
+            ? list.filter((item) => !item.status || item.status === 'pending')
+            : [],
+        );
+      } catch {
+        // Ignore offline/transient fetch errors
+      }
+    };
+    void pollApprovals();
+    const timer = window.setInterval(() => void pollApprovals(), 4_500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [embedMode]);
+
+  const handleDecideConnectorApproval = useCallback(
+    async (
+      id: string,
+      decision: 'approve' | 'deny',
+    ): Promise<HubMutationResult<Record<string, unknown>>> => {
+      setDecidingConnectorApprovalId(id);
+      try {
+        const result = await hubMutate<Record<string, unknown>>(
+          `/api/connectors/approvals/${encodeURIComponent(id)}/decide`,
+          {
+            init: {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ decision }),
+            },
+            fallbackError: t('drawer.needsYou.approvalError'),
+          },
+        );
+        if (result.ok) {
+          setPendingConnectorApprovals((prev) => prev.filter((item) => item.id !== id));
+        }
+        return result;
+      } finally {
+        setDecidingConnectorApprovalId(null);
+      }
+    },
+    [t],
+  );
+
   const spatialTaskWindowData = useMemo<SpatialTaskWindowData | null>(() => {
     if (embedMode || setupModalOpen || !taskWindowState || !taskWindowState.visible) {
       return null;
@@ -3226,6 +3308,9 @@ export function App() {
           managedPendingQuestion?.sessionId,
         ),
       takeoverReason,
+      pendingApprovals: pendingConnectorApprovals,
+      decidingApprovalId: decidingConnectorApprovalId,
+      onDecideApproval: handleDecideConnectorApproval,
       blockedNotice,
       onDismissBlocked: () => setBlockedNotice(null),
       onHandback: handleHandback,
@@ -3245,7 +3330,9 @@ export function App() {
     blockedNotice,
     controlLocked,
     controlState,
+    decidingConnectorApprovalId,
     embedMode,
+    handleDecideConnectorApproval,
     handleHandback,
     handleOpenWorkspaceOutput,
     handleUnlockHuman,
@@ -3255,6 +3342,7 @@ export function App() {
     managedIsRunning,
     managedPendingQuestion,
     managedStatusSummary,
+    pendingConnectorApprovals,
     recentOutputs,
     setupModalOpen,
     takeoverReason,
@@ -3912,6 +4000,8 @@ export function App() {
               )
             }
             onNeedsYouCountChange={setIslandNeedsYouCount}
+            pendingApprovals={pendingConnectorApprovals}
+            onDecideApproval={handleDecideConnectorApproval}
             takeoverReason={takeoverReason}
             blockedNotice={blockedNotice}
             onOpenNetworkSettings={handleDrawerOpenNetworkSettings}
