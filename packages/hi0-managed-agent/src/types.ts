@@ -122,7 +122,7 @@ export type ManagedSessionEventPayload =
       model: string;
       effort?: string;
       fast?: boolean;
-      routingSource?: 'decisions_api' | 'heuristic_fallback' | 'direct';
+      routingSource?: 'decisions_api' | 'local_fast_path' | 'heuristic_fallback' | 'direct';
       routingReason?:
         | 'fast_default'
         | 'frontier_complexity'
