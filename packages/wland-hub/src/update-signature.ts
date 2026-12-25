@@ -75,7 +75,8 @@ export function generateUpdateSigningKeyPair(): GeneratedUpdateSigningKeyPair {
 function parseEd25519PublicKey(input: string): KeyObject {
   const trimmed = input.trim();
   if (trimmed.includes('BEGIN PUBLIC KEY')) {
-    return createPublicKey({ key: trimmed, format: 'pem', type: 'spki' });
+    const normalizedPem = trimmed.includes('\\n') ? trimmed.replace(/\\n/g, '\n') : trimmed;
+    return createPublicKey({ key: normalizedPem, format: 'pem', type: 'spki' });
   }
   const derOrRaw = Buffer.from(trimmed, 'base64');
   const spki =
