@@ -3063,6 +3063,7 @@ export function SpiritOrbDock({
         <div
           className="hi0-spirit-orb-stage-transform"
           data-bootstrap-phase={bootstrapPhase !== 'inactive' ? bootstrapPhase : undefined}
+          data-hi0-theme={isAbyssOrRevealing ? 'dark' : undefined}
         >
         <m.section
           layout={!reducedMotion && !dragOffset && stage !== 'orb' && !isBootstrapActive}
@@ -3177,6 +3178,7 @@ export function SpiritOrbDock({
                     voiceWakePulse={voiceWakePulseSeq}
                     backdropOccluded={effectiveBackdropOccluded}
                     renderScale={isAbyssOrRevealing ? 2.5 : 1}
+                    darkSurface={isAbyssOrRevealing}
                   />
                 </button>
 
