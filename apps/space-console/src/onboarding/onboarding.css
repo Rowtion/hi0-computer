@@ -2193,6 +2193,14 @@
   gap: 6px;
 }
 
+.hi0-os-ob__prov-radiogroup {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
 .hi0-os-ob__prov-chip {
   height: 32px;
   padding: 0 9px;

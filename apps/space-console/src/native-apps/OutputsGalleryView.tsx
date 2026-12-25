@@ -29,7 +29,7 @@ import {
   type OutputTimeRange,
 } from '../lib/outputs-model';
 import type { LiveWorkspaceOutput } from '../types/activity';
-import { Button, Dialog, DialogContent, EmptyState } from '../ui';
+import { Button, Dialog, DialogContent, EmptyState, Tabs, ToggleButton } from '../ui';
 import { formatByteSize, formatFullTimestamp } from './activity-helpers';
 import './outputs-gallery.css';
 
@@ -216,35 +216,35 @@ export function OutputsGalleryView({
   };
 
   return (
-    <div className="hi0-og-shell" data-selection-mode={selectionMode ? 'true' : 'false'}>
+    <Tabs.Root
+      value={filters.category}
+      onValueChange={(next) =>
+        setFilters((prev) => ({ ...prev, category: next as OutputCategoryFilter }))
+      }
+      className="hi0-og-shell"
+      data-selection-mode={selectionMode ? 'true' : 'false'}
+    >
       <div className="hi0-og-controls">
         <div className="hi0-og-controls__row">
-          <div
-            className="hi0-og-categories"
-            role="tablist"
-            aria-label={t('apps.files')}
-          >
+          <Tabs.List className="hi0-og-categories" aria-label={t('apps.files')}>
             {CATEGORY_ORDER.map((cat) => {
               const count = categoryCounts[cat];
               const active = filters.category === cat;
               if (cat !== 'all' && count === 0 && !active) return null;
               return (
-                <button
+                <Tabs.Trigger
                   key={cat}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
+                  value={cat}
                   className="hi0-og-cat-pill"
                   data-category={cat}
                   data-active={active ? 'true' : 'false'}
-                  onClick={() => setFilters((prev) => ({ ...prev, category: cat }))}
                 >
                   <span>{categoryLabel(cat)}</span>
                   <span className="hi0-og-cat-pill__count tabular-nums">{count}</span>
-                </button>
+                </Tabs.Trigger>
               );
             })}
-          </div>
+          </Tabs.List>
 
           <div className="hi0-og-filters">
             <div className="hi0-og-search">
@@ -419,7 +419,7 @@ export function OutputsGalleryView({
         ) : null}
       </div>
 
-      <div className="hi0-og-scroll">
+      <Tabs.Content value={filters.category} className="hi0-og-scroll">
         {totalNonDir === 0 ? (
           <div className="hi0-og-empty">
             <EmptyState
@@ -458,29 +458,8 @@ export function OutputsGalleryView({
               const agentLabel = item.ownerDisplayName?.trim() || ownerFallback;
               const ts = item.mtimeMs || item.createdAtMs || 0;
 
-              return (
-                <button
-                  key={item.path}
-                  type="button"
-                  role="listitem"
-                  className="hi0-og-card"
-                  data-output-path={rel}
-                  data-selected={isSelected ? 'true' : undefined}
-                  aria-pressed={selectionMode ? isSelected : undefined}
-                  onClick={(ev) => {
-                    if (selectionMode) {
-                      toggleSelectRel(rel);
-                      return;
-                    }
-                    const rect = ev.currentTarget.getBoundingClientRect();
-                    onOpenOutput(item.path, items, {
-                      left: rect.left,
-                      top: rect.top,
-                      width: rect.width,
-                      height: rect.height,
-                    });
-                  }}
-                >
+              const cardContent = (
+                <>
                   <div className="hi0-og-card__preview">
                     {isImg ? (
                       <img
@@ -529,12 +508,46 @@ export function OutputsGalleryView({
                       ) : null}
                     </div>
                   </div>
-                </button>
+                </>
+              );
+
+              return (
+                <div key={item.path} role="listitem" className="hi0-og-card-item">
+                  {selectionMode ? (
+                    <ToggleButton
+                      pressed={isSelected}
+                      className="hi0-og-card"
+                      data-output-path={rel}
+                      data-selected={isSelected ? 'true' : undefined}
+                      onClick={() => toggleSelectRel(rel)}
+                    >
+                      {cardContent}
+                    </ToggleButton>
+                  ) : (
+                    <button
+                      type="button"
+                      className="hi0-og-card"
+                      data-output-path={rel}
+                      data-selected={isSelected ? 'true' : undefined}
+                      onClick={(ev) => {
+                        const rect = ev.currentTarget.getBoundingClientRect();
+                        onOpenOutput(item.path, items, {
+                          left: rect.left,
+                          top: rect.top,
+                          width: rect.width,
+                          height: rect.height,
+                        });
+                      }}
+                    >
+                      {cardContent}
+                    </button>
+                  )}
+                </div>
               );
             })}
           </div>
         )}
-      </div>
+      </Tabs.Content>
 
       <Dialog
         open={bulkDeleteOpen}
@@ -588,6 +601,6 @@ export function OutputsGalleryView({
           </div>
         </DialogContent>
       </Dialog>
-    </div>
+    </Tabs.Root>
   );
 }

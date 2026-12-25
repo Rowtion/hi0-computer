@@ -1463,9 +1463,31 @@
   font-size: 13px;
 }
 
-/* ── Destructive Reset Container Confirmation Overlay ── */
+/* ── Destructive Confirmation OverlayDialog ── */
 
-/* In-Place Expanding Confirmation Card (DESIGN.md: prefer inline morph over modal backdrop) */
+.hi0-macset__confirm-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 4460;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: var(--hi0-scrim);
+}
+
+.hi0-macset__confirm-dialog {
+  width: min(440px, calc(100vw - 32px));
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
+  border-radius: var(--hi0-radius-lg);
+  border: 1px solid var(--hi0-border-strong);
+  box-shadow: var(--hi0-shadow-float);
+}
+
+.hi0-macset__confirm-dialog--wide {
+  width: min(500px, calc(100vw - 32px));
+}
+
 .hi0-macset__inline-confirm-wrap {
   overflow: hidden;
   border-top: 1px solid var(--hi0-border-subtle);

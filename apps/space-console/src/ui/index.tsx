@@ -57,10 +57,12 @@ export type {
 };
 export {
   ChromeButton,
+  Combobox,
   VisuallyHidden,
   StatusBadge,
   ToggleButton,
   ResourceMeter,
+  useRovingList,
   type ChromeButtonProps,
   type VisuallyHiddenProps,
   type StatusBadgeProps,

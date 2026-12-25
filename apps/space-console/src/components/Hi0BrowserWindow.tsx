@@ -24,7 +24,7 @@ import {
   X,
 } from 'lucide-react';
 import { AppIcon } from '../AppIcon';
-import { ChromeButton } from '../ui';
+import { ChromeButton, DropdownMenu } from '../ui';
 import { t, useI18n } from '../i18n';
 import { createRafCoalescer } from '../window-layout';
 import { useActionFeedback } from '../lib/action-feedback';
@@ -1477,28 +1477,24 @@ export function Hi0BrowserWindow({
     totalCanvasCards,
   ]);
 
-  // Close web context menu on outside pointerdown, blur, or Escape
+  // Close web context menu on window blur (Radix DropdownMenu handles outside pointerdown, Escape, and Arrow-key navigation)
   useEffect(() => {
     if (!contextMenu) return;
-    const onPointerDown = (ev: PointerEvent) => {
-      const target = ev.target as Node | null;
-      if (contextMenuRef.current?.contains(target)) return;
-      onDismissContextMenu?.();
-    };
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') {
-        ev.preventDefault();
-        ev.stopPropagation();
-        onDismissContextMenu?.();
-      }
-    };
+    const raf =
+      typeof window !== 'undefined'
+        ? window.requestAnimationFrame(() => {
+            const firstEnabled = contextMenuRef.current?.querySelector<HTMLElement>(
+              '[role="menuitem"]:not([data-disabled])',
+            );
+            (firstEnabled ?? contextMenuRef.current)?.focus({ preventScroll: true });
+          })
+        : 0;
     const onBlur = () => onDismissContextMenu?.();
-    window.addEventListener('pointerdown', onPointerDown, true);
-    window.addEventListener('keydown', onKeyDown, true);
     window.addEventListener('blur', onBlur);
     return () => {
-      window.removeEventListener('pointerdown', onPointerDown, true);
-      window.removeEventListener('keydown', onKeyDown, true);
+      if (typeof window !== 'undefined' && raf) {
+        window.cancelAnimationFrame(raf);
+      }
       window.removeEventListener('blur', onBlur);
     };
   }, [contextMenu, onDismissContextMenu]);
@@ -2156,21 +2152,6 @@ export function Hi0BrowserWindow({
     }
   };
 
-  // Clamp context menu cleanly inside the browser window box
-  const contextMenuStyle: React.CSSProperties | undefined = (() => {
-    if (!contextMenu) return undefined;
-    const bounds = winRef.current?.getBoundingClientRect();
-    const relX = bounds ? contextMenu.clientX - bounds.left : contextMenu.clientX;
-    const relY = bounds ? contextMenu.clientY - bounds.top : contextMenu.clientY;
-    const maxW = bounds ? bounds.width : rect.width;
-    const maxH = bounds ? bounds.height : rect.height;
-    const menuW = 204;
-    const menuH = 190;
-    const left = Math.max(8, Math.min(relX, Math.max(8, maxW - menuW - 8)));
-    const top = Math.max(44, Math.min(relY, Math.max(44, maxH - menuH - 8)));
-    return { left, top };
-  })();
-
   const windowActionsDisabled = agentControlActive || awaitingHuman;
   const windowMenuBtnRef = useRef<HTMLButtonElement>(null);
 
@@ -2616,123 +2597,145 @@ export function Hi0BrowserWindow({
       ) : null}
 
       {/* Native-feeling Web Right-Click Context Menu */}
-      {contextMenu && !showInstallGuide ? (
-        <div
-          ref={contextMenuRef}
-          className="hi0-browser-menu hi0-browser-menu--context"
-          role="menu"
-          aria-label={t('browser.context.aria')}
-          style={contextMenuStyle}
-          onPointerDown={(ev) => ev.stopPropagation()}
-        >
-          {contextMenu.linkUrl ? (
-            <>
-              <button
-                type="button"
-                role="menuitem"
+      {contextMenu && !showInstallGuide ? (() => {
+        const browserContextMenuContent = (
+          <DropdownMenu.Content
+            ref={contextMenuRef}
+            forceMount
+            className="hi0-browser-menu hi0-browser-menu--context arc-ui"
+            aria-label={t('browser.context.aria')}
+            side="bottom"
+            align="start"
+            collisionPadding={10}
+            style={{ zIndex: 5300 }}
+            onContextMenu={(ev) => ev.preventDefault()}
+            onPointerDown={(ev) => ev.stopPropagation()}
+          >
+            {contextMenu.linkUrl ? (
+              <>
+                <DropdownMenu.Item
+                  className="hi0-browser-menu__item"
+                  onSelect={() => {
+                    const link = contextMenu.linkUrl!;
+                    onDismissContextMenu?.();
+                    onNewTab(link);
+                  }}
+                >
+                  <ExternalLink size={13.5} strokeWidth={1.85} aria-hidden="true" />
+                  <span className="hi0-browser-menu__item-label">
+                    {t('browser.context.openLinkNewTab')}
+                  </span>
+                </DropdownMenu.Item>
+                <DropdownMenu.Item
+                  className="hi0-browser-menu__item"
+                  onSelect={() => {
+                    const link = contextMenu.linkUrl!;
+                    onDismissContextMenu?.();
+                    void copyTextToClipboard(link).then((ok) => {
+                      if (!ok) {
+                        notifyWarning(t('feedback.copyFailedTitle'), t('feedback.copyFailedBody'));
+                      }
+                    });
+                  }}
+                >
+                  <Link2 size={13.5} strokeWidth={1.85} aria-hidden="true" />
+                  <span className="hi0-browser-menu__item-label">
+                    {t('browser.context.copyLink')}
+                  </span>
+                </DropdownMenu.Item>
+              </>
+            ) : null}
+
+            {contextMenu.selectionText ? (
+              <DropdownMenu.Item
                 className="hi0-browser-menu__item"
-                onClick={() => {
-                  const link = contextMenu.linkUrl!;
+                onSelect={() => {
+                  const text = contextMenu.selectionText!;
                   onDismissContextMenu?.();
-                  onNewTab(link);
-                }}
-              >
-                <ExternalLink size={13.5} strokeWidth={1.85} aria-hidden="true" />
-                <span className="hi0-browser-menu__item-label">
-                  {t('browser.context.openLinkNewTab')}
-                </span>
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                className="hi0-browser-menu__item"
-                onClick={() => {
-                  const link = contextMenu.linkUrl!;
-                  onDismissContextMenu?.();
-                  void copyTextToClipboard(link).then((ok) => {
+                  void copyTextToClipboard(text).then((ok) => {
                     if (!ok) {
                       notifyWarning(t('feedback.copyFailedTitle'), t('feedback.copyFailedBody'));
                     }
                   });
                 }}
               >
-                <Link2 size={13.5} strokeWidth={1.85} aria-hidden="true" />
+                <Copy size={13.5} strokeWidth={1.85} aria-hidden="true" />
                 <span className="hi0-browser-menu__item-label">
-                  {t('browser.context.copyLink')}
+                  {t('browser.context.copyText')}
                 </span>
-              </button>
-            </>
-          ) : null}
+              </DropdownMenu.Item>
+            ) : null}
 
-          {contextMenu.selectionText ? (
-            <button
-              type="button"
-              role="menuitem"
+            {contextMenu.linkUrl || contextMenu.selectionText ? (
+              <DropdownMenu.Separator className="hi0-browser-menu__divider" />
+            ) : null}
+
+            <DropdownMenu.Item
               className="hi0-browser-menu__item"
-              onClick={() => {
-                const text = contextMenu.selectionText!;
+              disabled={!activeTab?.canGoBack}
+              onSelect={() => {
                 onDismissContextMenu?.();
-                void copyTextToClipboard(text).then((ok) => {
-                  if (!ok) {
-                    notifyWarning(t('feedback.copyFailedTitle'), t('feedback.copyFailedBody'));
-                  }
-                });
+                if (activeTab) onHistory(activeTab.id, 'back');
               }}
             >
-              <Copy size={13.5} strokeWidth={1.85} aria-hidden="true" />
-              <span className="hi0-browser-menu__item-label">
-                {t('browser.context.copyText')}
-              </span>
-            </button>
-          ) : null}
+              <ChevronLeft size={13.5} strokeWidth={1.85} aria-hidden="true" />
+              <span className="hi0-browser-menu__item-label">{t('browser.back')}</span>
+            </DropdownMenu.Item>
 
-          {contextMenu.linkUrl || contextMenu.selectionText ? (
-            <div className="hi0-browser-menu__divider" role="separator" />
-          ) : null}
+            <DropdownMenu.Item
+              className="hi0-browser-menu__item"
+              disabled={!activeTab?.canGoForward}
+              onSelect={() => {
+                onDismissContextMenu?.();
+                if (activeTab) onHistory(activeTab.id, 'forward');
+              }}
+            >
+              <ChevronRight size={13.5} strokeWidth={1.85} aria-hidden="true" />
+              <span className="hi0-browser-menu__item-label">{t('browser.forward')}</span>
+            </DropdownMenu.Item>
 
-          <button
-            type="button"
-            role="menuitem"
-            className="hi0-browser-menu__item"
-            disabled={!activeTab?.canGoBack}
-            onClick={() => {
-              onDismissContextMenu?.();
-              if (activeTab) onHistory(activeTab.id, 'back');
+            <DropdownMenu.Item
+              className="hi0-browser-menu__item"
+              disabled={!activeTab}
+              onSelect={() => {
+                onDismissContextMenu?.();
+                if (activeTab) onHistory(activeTab.id, 'reload');
+              }}
+            >
+              <RotateCw size={13} strokeWidth={1.85} aria-hidden="true" />
+              <span className="hi0-browser-menu__item-label">{t('common.refresh')}</span>
+            </DropdownMenu.Item>
+          </DropdownMenu.Content>
+        );
+        return (
+          <DropdownMenu.Root
+            open
+            modal={false}
+            onOpenChange={(nextOpen) => {
+              if (!nextOpen) onDismissContextMenu?.();
             }}
           >
-            <ChevronLeft size={13.5} strokeWidth={1.85} aria-hidden="true" />
-            <span className="hi0-browser-menu__item-label">{t('browser.back')}</span>
-          </button>
-
-          <button
-            type="button"
-            role="menuitem"
-            className="hi0-browser-menu__item"
-            disabled={!activeTab?.canGoForward}
-            onClick={() => {
-              onDismissContextMenu?.();
-              if (activeTab) onHistory(activeTab.id, 'forward');
-            }}
-          >
-            <ChevronRight size={13.5} strokeWidth={1.85} aria-hidden="true" />
-            <span className="hi0-browser-menu__item-label">{t('browser.forward')}</span>
-          </button>
-
-          <button
-            type="button"
-            role="menuitem"
-            className="hi0-browser-menu__item"
-            disabled={!activeTab}
-            onClick={() => {
-              onDismissContextMenu?.();
-              if (activeTab) onHistory(activeTab.id, 'reload');
-            }}
-          >
-            <RotateCw size={13} strokeWidth={1.85} aria-hidden="true" />
-            <span className="hi0-browser-menu__item-label">{t('common.refresh')}</span>
-          </button>
-        </div>
-      ) : null}
+            <DropdownMenu.Trigger asChild>
+              <span
+                aria-hidden="true"
+                style={{
+                  position: 'fixed',
+                  left: `${contextMenu.clientX}px`,
+                  top: `${contextMenu.clientY}px`,
+                  width: 0,
+                  height: 0,
+                  pointerEvents: 'none',
+                }}
+              />
+            </DropdownMenu.Trigger>
+            {typeof document === 'undefined' ? (
+              browserContextMenuContent
+            ) : (
+              <DropdownMenu.Portal>{browserContextMenuContent}</DropdownMenu.Portal>
+            )}
+          </DropdownMenu.Root>
+        );
+      })() : null}
 
       {/* Inline Omnibar Error Feedback (outer bar in legacy floating window mode) */}
       {navigationError && !isSpatialContinuousStage ? (

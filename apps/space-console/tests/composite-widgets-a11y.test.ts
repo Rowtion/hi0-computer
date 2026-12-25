@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { register } from 'node:module';
-import { dirname, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { createServer as createViteServer } from 'vite';
 
 (globalThis as { React?: unknown }).React = React;
 
@@ -167,4 +170,679 @@ test('SystemContextMenu uses Radix DropdownMenu with accessible menu label and f
   assert.match(src, /aria-label=\{menuLabel\}/);
   assert.match(src, /\[role="menuitem"\]:not\(\[data-disabled\]\)/);
   assert.match(src, /onCloseAutoFocus/);
+});
+
+test('useRovingList and Combobox primitives are exported from src/ui and backed by a11y-primitives', async () => {
+  const uiSrc = readFileSync(resolve(consoleRoot, 'src/ui/index.tsx'), 'utf8');
+  assert.match(uiSrc, /\buseRovingList\b/);
+  assert.match(uiSrc, /\bCombobox\b/);
+
+  const a11ySrc = readFileSync(resolve(consoleRoot, 'src/ui/a11y-primitives.tsx'), 'utf8');
+  assert.match(a11ySrc, /export function useRovingList\(/);
+  assert.match(a11ySrc, /export const Combobox\b/);
+
+  const { useRovingList, Combobox } = await import('../src/ui');
+  assert.equal(typeof useRovingList, 'function');
+  assert.equal(typeof Combobox.Root, 'function');
+  assert.equal(typeof Combobox.Trigger, 'object');
+  assert.equal(typeof Combobox.Input, 'object');
+  assert.equal(typeof Combobox.List, 'object');
+  assert.equal(typeof Combobox.Option, 'object');
+});
+
+test('OutputsGalleryView uses Arc Tabs and wraps selectable cards in role="listitem" with ToggleButton', async () => {
+  const src = readFileSync(resolve(consoleRoot, 'src/native-apps/OutputsGalleryView.tsx'), 'utf8');
+  assert.match(src, /<Tabs\.Root\b/);
+  assert.match(src, /<Tabs\.List\b/);
+  assert.match(src, /<Tabs\.Trigger\b/);
+  assert.match(src, /<Tabs\.Content\b/);
+  assert.match(src, /<ToggleButton\b/);
+  assert.doesNotMatch(src, /role="listitem"[^>]*aria-pressed/);
+  assert.doesNotMatch(src, /aria-pressed[^>]*role="listitem"/);
+
+  const { OutputsGalleryView } = await import('../src/native-apps/OutputsGalleryView');
+  const html = renderToStaticMarkup(
+    React.createElement(OutputsGalleryView, {
+      outputs: [
+        {
+          name: 'Q1 Report.pdf',
+          path: 'reports/Q1 Report.pdf',
+          area: 'out',
+          size: 4096,
+          mtimeMs: 1768003200000,
+          isDirectory: false,
+          kind: 'file',
+        },
+        {
+          name: 'Hero.png',
+          path: 'images/Hero.png',
+          area: 'out',
+          size: 2048,
+          mtimeMs: 1768089600000,
+          isDirectory: false,
+          kind: 'file',
+        },
+      ],
+      onOpenOutput: () => undefined,
+    }),
+  );
+
+  assert.match(html, /role="tablist"/);
+  assert.match(html, /role="tab"[^>]*aria-controls="[^"]+"/);
+  assert.match(html, /role="tabpanel"/);
+  assert.match(html, /role="listitem"/);
+  assert.doesNotMatch(html, /role="listitem"[^>]*aria-pressed=/);
+});
+
+test('OnboardingByokBrainForm and OnboardingModelSystemStep use named Arc RadioGroup with no nested select or empty combobox label', async () => {
+  const byokSrc = readFileSync(resolve(consoleRoot, 'src/onboarding/OnboardingByokBrainForm.tsx'), 'utf8');
+  assert.match(byokSrc, /<RadioGroup\.Root\b/);
+  assert.match(byokSrc, /<RadioGroup\.Item\b/);
+  assert.match(byokSrc, /aria-label=\{/);
+
+  const modelSysSrc = readFileSync(resolve(consoleRoot, 'src/onboarding/OnboardingModelSystemStep.tsx'), 'utf8');
+  assert.match(modelSysSrc, /<RadioGroup\.Root\b/);
+  assert.match(modelSysSrc, /<RadioGroup\.Item\b/);
+  assert.doesNotMatch(modelSysSrc, /label=""/, 'OnboardingModelSystemStep must not pass empty label="" to ModelPickerCombobox');
+
+  const { OnboardingByokBrainForm } = await import('../src/onboarding/OnboardingByokBrainForm');
+  const byokHtml = renderToStaticMarkup(
+    React.createElement(OnboardingByokBrainForm, {
+      active: false,
+      onSavedBrain: () => undefined,
+    }),
+  );
+  assert.match(byokHtml, /role="radiogroup"[^>]*aria-label="[^"]+"/);
+  assert.match(byokHtml, /role="radio"[^>]*aria-checked="true"/);
+  // Extract the radiogroup element content and confirm <select> is outside it
+  const rgStart = byokHtml.indexOf('role="radiogroup"');
+  const selectIdx = byokHtml.indexOf('<select');
+  assert.ok(rgStart > -1 && selectIdx > -1, 'Both radiogroup and select must be rendered');
+  const betweenRgAndSelect = byokHtml.slice(rgStart, selectIdx);
+  assert.match(betweenRgAndSelect, /<\/div>/, '<select> must be rendered outside role="radiogroup"');
+});
+
+test('ModelPickerCombobox and StageModelPopover use shared Combobox and omit dangling aria-controls when closed', async () => {
+  const pickerSrc = readFileSync(resolve(consoleRoot, 'src/settings/ModelPickerCombobox.tsx'), 'utf8');
+  assert.match(pickerSrc, /<Combobox\.Root\b/);
+  assert.match(pickerSrc, /<Combobox\.Trigger\b/);
+  assert.match(pickerSrc, /<Combobox\.Input\b/);
+  assert.match(pickerSrc, /<Combobox\.List\b/);
+  assert.match(pickerSrc, /<Combobox\.Option\b/);
+
+  const popoverSrc = readFileSync(resolve(consoleRoot, 'src/managed-agent/StageModelPopover.tsx'), 'utf8');
+  assert.match(popoverSrc, /<Combobox\.Root\b/);
+  assert.match(popoverSrc, /<Combobox\.Trigger\b/);
+  assert.match(popoverSrc, /<Combobox\.Input\b/);
+  assert.match(popoverSrc, /<Combobox\.List\b/);
+  assert.match(popoverSrc, /<Combobox\.Option\b/);
+
+  const { ModelPickerCombobox } = await import('../src/settings/ModelPickerCombobox');
+  const pickerHtml = renderToStaticMarkup(
+    React.createElement(ModelPickerCombobox, {
+      label: 'Execution model',
+      value: 'gpt-5',
+      onChange: () => undefined,
+      models: [{ id: 'gpt-5', name: 'GPT-5' }],
+    }),
+  );
+  assert.match(pickerHtml, /aria-haspopup="listbox"/);
+  assert.match(pickerHtml, /aria-expanded="false"/);
+  assert.doesNotMatch(pickerHtml, /aria-controls=/, 'Closed ModelPickerCombobox must not emit dangling aria-controls');
+
+  const { StageModelPopover } = await import('../src/managed-agent/StageModelPopover');
+  const popoverHtml = renderToStaticMarkup(React.createElement(StageModelPopover, {}));
+  assert.match(popoverHtml, /aria-haspopup="dialog"/);
+  assert.match(popoverHtml, /aria-expanded="false"/);
+  assert.doesNotMatch(popoverHtml, /aria-controls=/, 'Closed StageModelPopover must not emit dangling aria-controls');
+});
+
+test('SpatialDeliverableCard, DesktopWidgetLayer, and Hi0BrowserWindow use Arc DropdownMenu', () => {
+  const cardSrc = readFileSync(resolve(consoleRoot, 'src/components/SpatialDeliverableCard.tsx'), 'utf8');
+  assert.match(cardSrc, /<DropdownMenu\.Root\b/);
+  assert.match(cardSrc, /<DropdownMenu\.Trigger\b/);
+  assert.match(cardSrc, /<DropdownMenu\.Content\b/);
+  assert.match(cardSrc, /<DropdownMenu\.Item\b/);
+  assert.doesNotMatch(cardSrc, /role="menu"/, 'SpatialDeliverableCard must not render hand-rolled role="menu"');
+
+  const layerSrc = readFileSync(resolve(consoleRoot, 'src/managed-agent/DesktopWidgetLayer.tsx'), 'utf8');
+  assert.match(layerSrc, /<DropdownMenu\.Root\b/);
+  assert.match(layerSrc, /<DropdownMenu\.RadioGroup\b/);
+  assert.match(layerSrc, /<DropdownMenu\.RadioItem\b/);
+  assert.doesNotMatch(layerSrc, /role="menu"/, 'DesktopWidgetLayer must not render hand-rolled role="menu"');
+
+  const browserSrc = readFileSync(resolve(consoleRoot, 'src/components/Hi0BrowserWindow.tsx'), 'utf8');
+  assert.match(browserSrc, /<DropdownMenu\.Root\b/);
+  assert.match(browserSrc, /<DropdownMenu\.Content\b/);
+  assert.match(browserSrc, /<DropdownMenu\.Item\b/);
+  assert.doesNotMatch(browserSrc, /<div[^>]*role="menu"/, 'Hi0BrowserWindow must not render hand-rolled role="menu"');
+});
+
+function findChromeBinary(): string | null {
+  const candidates = [
+    process.env.CHROME_BIN,
+    '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  ].filter((p): p is string => Boolean(p));
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+class CompositeCdpClient {
+  private ws: WebSocket;
+  private nextId = 1;
+  private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+
+  private constructor(ws: WebSocket) {
+    this.ws = ws;
+    ws.addEventListener('message', (ev) => {
+      const msg = JSON.parse(String(ev.data)) as {
+        id?: number;
+        result?: unknown;
+        error?: { message?: string };
+      };
+      if (typeof msg.id === 'number') {
+        const entry = this.pending.get(msg.id);
+        if (entry) {
+          this.pending.delete(msg.id);
+          if (msg.error) entry.reject(new Error(msg.error.message || 'CDP error'));
+          else entry.resolve(msg.result);
+        }
+      }
+    });
+  }
+
+  static async connect(wsUrl: string): Promise<CompositeCdpClient> {
+    const ws = new WebSocket(wsUrl);
+    await new Promise<void>((res, rej) => {
+      const timer = setTimeout(() => rej(new Error('CDP WebSocket connect timeout')), 10_000);
+      ws.addEventListener('open', () => {
+        clearTimeout(timer);
+        res();
+      });
+      ws.addEventListener('error', (err) => {
+        clearTimeout(timer);
+        rej(new Error(`CDP WebSocket error: ${String(err)}`));
+      });
+    });
+    return new CompositeCdpClient(ws);
+  }
+
+  send<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T> {
+    const id = this.nextId++;
+    return new Promise<T>((res, rej) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        rej(new Error(`CDP command timed out: ${method}`));
+      }, 15_000);
+      this.pending.set(id, {
+        resolve: (v) => {
+          clearTimeout(timer);
+          res(v as T);
+        },
+        reject: (e) => {
+          clearTimeout(timer);
+          rej(e);
+        },
+      });
+      this.ws.send(JSON.stringify({ id, method, params: params ?? {} }));
+    });
+  }
+
+  async eval<T = unknown>(expression: string): Promise<T> {
+    const res = await this.send<{
+      result?: { value?: T };
+      exceptionDetails?: { text?: string; exception?: { description?: string } };
+    }>('Runtime.evaluate', {
+      expression,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    if (res.exceptionDetails) {
+      throw new Error(
+        res.exceptionDetails.exception?.description ||
+          res.exceptionDetails.text ||
+          'Runtime.evaluate exception',
+      );
+    }
+    return res.result?.value as T;
+  }
+
+  async pressKey(
+    key: 'ArrowDown' | 'ArrowUp' | 'ArrowLeft' | 'ArrowRight' | 'Home' | 'End' | 'Enter' | 'Escape' | ' ',
+  ): Promise<void> {
+    const keyMap: Record<string, { code: string; keyCode: number }> = {
+      ArrowDown: { code: 'ArrowDown', keyCode: 40 },
+      ArrowUp: { code: 'ArrowUp', keyCode: 38 },
+      ArrowLeft: { code: 'ArrowLeft', keyCode: 37 },
+      ArrowRight: { code: 'ArrowRight', keyCode: 39 },
+      Home: { code: 'Home', keyCode: 36 },
+      End: { code: 'End', keyCode: 35 },
+      Enter: { code: 'Enter', keyCode: 13 },
+      Escape: { code: 'Escape', keyCode: 27 },
+      ' ': { code: 'Space', keyCode: 32 },
+    };
+    const info = keyMap[key];
+    await this.send('Input.dispatchKeyEvent', {
+      type: 'rawKeyDown',
+      key,
+      code: info.code,
+      windowsVirtualKeyCode: info.keyCode,
+      nativeVirtualKeyCode: info.keyCode,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    await this.send('Input.dispatchKeyEvent', {
+      type: 'keyUp',
+      key,
+      code: info.code,
+      windowsVirtualKeyCode: info.keyCode,
+      nativeVirtualKeyCode: info.keyCode,
+    });
+  }
+
+  close(): void {
+    try {
+      this.ws.close();
+    } catch {
+      // Ignore close error
+    }
+  }
+}
+
+async function waitFor<T>(fn: () => Promise<T>, predicate: (v: T) => boolean, timeoutMs = 4000): Promise<T> {
+  const start = Date.now();
+  let last: T;
+  while (Date.now() - start < timeoutMs) {
+    last = await fn();
+    if (predicate(last)) return last;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  return fn();
+}
+
+test('Migrated composite widgets enforce keyboard navigation, active-descendant, and ARIA contracts in Chromium', async (t) => {
+  const chromeBin = findChromeBinary();
+  if (!chromeBin) {
+    t.skip('No Chrome/Chromium binary available on this host');
+    return;
+  }
+
+  const harnessCode = `
+import React, { useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import { DropdownMenu } from '/src/ui/index.tsx';
+import { OutputsGalleryView } from '/src/native-apps/OutputsGalleryView.tsx';
+import { OnboardingByokBrainForm } from '/src/onboarding/OnboardingByokBrainForm.tsx';
+import { ModelPickerCombobox } from '/src/settings/ModelPickerCombobox.tsx';
+import { StageModelPopover } from '/src/managed-agent/StageModelPopover.tsx';
+
+function CompositeHarness() {
+  const [pickerModel, setPickerModel] = useState('gpt-5');
+  const [stageModel, setStageModel] = useState('gpt-5');
+  const [slotMode, setSlotMode] = useState('files');
+
+  return (
+    <div id="composite-harness">
+      <section id="sec-outputs">
+        <OutputsGalleryView
+          outputs={[
+            { id: 'o1', name: 'Report.pdf', path: 'docs/Report.pdf', size: 1024, modified: '2026-01-10T00:00:00Z', kind: 'pdf' },
+            { id: 'o2', name: 'Shot.png', path: 'img/Shot.png', size: 2048, modified: '2026-01-11T00:00:00Z', kind: 'image' },
+          ]}
+          loading={false}
+          onOpenOutput={() => undefined}
+          onRefresh={() => undefined}
+        />
+      </section>
+
+      <section id="sec-byok">
+        <OnboardingByokBrainForm onConfigured={() => undefined} />
+      </section>
+
+      <section id="sec-picker">
+        <ModelPickerCombobox
+          label="Execution model"
+          value={pickerModel}
+          onChange={setPickerModel}
+          models={[
+            { id: 'gpt-5', name: 'GPT-5' },
+            { id: 'claude-sonnet-4', name: 'Claude Sonnet 4' },
+            { id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro' },
+          ]}
+        />
+        <div id="picker-selected">{pickerModel}</div>
+      </section>
+
+      <section id="sec-stage-popover">
+        <StageModelPopover />
+      </section>
+
+      <section id="sec-slot-menu">
+        <DropdownMenu.Root>
+          <DropdownMenu.Trigger asChild>
+            <button id="slot-trigger" type="button">Slot Picker</button>
+          </DropdownMenu.Trigger>
+          <DropdownMenu.Portal>
+            <DropdownMenu.Content aria-label="Slot options">
+              <DropdownMenu.RadioGroup value={slotMode} onValueChange={setSlotMode}>
+                <DropdownMenu.RadioItem value="files">Files</DropdownMenu.RadioItem>
+                <DropdownMenu.RadioItem value="terminal">Terminal</DropdownMenu.RadioItem>
+                <DropdownMenu.RadioItem value="browser">Browser</DropdownMenu.RadioItem>
+              </DropdownMenu.RadioGroup>
+            </DropdownMenu.Content>
+          </DropdownMenu.Portal>
+        </DropdownMenu.Root>
+        <div id="slot-selected">{slotMode}</div>
+      </section>
+    </div>
+  );
+}
+
+createRoot(document.getElementById('root')).render(<CompositeHarness />);
+`;
+
+  const vite = await createViteServer({
+    root: consoleRoot,
+    logLevel: 'silent',
+    server: {
+      port: 41000 + Math.floor(Math.random() * 5000),
+      strictPort: false,
+      host: '127.0.0.1',
+    },
+    plugins: [
+      {
+        name: 'composite-widgets-test-harness',
+        configureServer(server) {
+          server.middlewares.use(async (req, res, next) => {
+            if (req.url === '/__composite_test__.html') {
+              const rawHtml =
+                '<!doctype html><html><body><div id="root"></div><script type="module" src="/__composite_test__.tsx"></script></body></html>';
+              const html = await server.transformIndexHtml(req.url, rawHtml);
+              res.setHeader('Content-Type', 'text/html; charset=utf-8');
+              res.end(html);
+              return;
+            }
+            next();
+          });
+        },
+        resolveId(id) {
+          if (id === '/__composite_test__.tsx') return '/__composite_test__.tsx';
+          return null;
+        },
+        load(id) {
+          if (id === '/__composite_test__.tsx') return harnessCode;
+          return null;
+        },
+      },
+    ],
+  });
+
+  const userDataDir = mkdtempSync(join(tmpdir(), 'hi0-composite-test-'));
+  let chrome: ChildProcess | null = null;
+  let cdp: CompositeCdpClient | null = null;
+
+  try {
+    await vite.listen();
+    const addr = vite.httpServer?.address();
+    assert.ok(addr && typeof addr === 'object');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const cdpPort = 39500 + Math.floor(Math.random() * 1000);
+    chrome = spawn(
+      chromeBin,
+      [
+        '--headless=new',
+        '--no-sandbox',
+        '--disable-gpu',
+        '--disable-dev-shm-usage',
+        `--remote-debugging-port=${cdpPort}`,
+        `--user-data-dir=${userDataDir}`,
+        `${baseUrl}/__composite_test__.html`,
+      ],
+      { stdio: 'ignore' },
+    );
+
+    const targets = await waitFor(
+      async () => {
+        try {
+          const r = await fetch(`http://127.0.0.1:${cdpPort}/json`);
+          if (!r.ok) return [];
+          return (await r.json()) as Array<{ type: string; webSocketDebuggerUrl?: string }>;
+        } catch {
+          return [];
+        }
+      },
+      (list) => list.some((item) => item.type === 'page' && Boolean(item.webSocketDebuggerUrl)),
+      10_000,
+    );
+    const pageTarget = targets.find((item) => item.type === 'page' && item.webSocketDebuggerUrl);
+    assert.ok(pageTarget?.webSocketDebuggerUrl);
+
+    cdp = await CompositeCdpClient.connect(pageTarget.webSocketDebuggerUrl);
+    await cdp.send('Runtime.enable');
+    await cdp.send('Page.enable');
+
+    const mounted = await waitFor(
+      () => cdp!.eval<boolean>(`Boolean(document.getElementById('composite-harness'))`),
+      Boolean,
+      10_000,
+    );
+    assert.equal(mounted, true, 'Composite widget test harness should mount');
+
+    // 1. OutputsGalleryView: Tabs ArrowRight navigation & ToggleButton inside role="listitem"
+    await cdp.eval(`document.querySelector('#sec-outputs [role="tab"][aria-selected="true"]').focus()`);
+    await cdp.pressKey('ArrowRight');
+    const secondTabSelected = await waitFor(
+      () =>
+        cdp!.eval<{ selectedCount: number; activeTabText: string | null; hasPanel: boolean }>(`(() => {
+          const tabs = Array.from(document.querySelectorAll('#sec-outputs [role="tab"]'));
+          const active = tabs.find((el) => el.getAttribute('aria-selected') === 'true');
+          const controls = active?.getAttribute('aria-controls');
+          return {
+            selectedCount: tabs.filter((el) => el.getAttribute('aria-selected') === 'true').length,
+            activeTabText: active?.textContent?.trim() ?? null,
+            hasPanel: Boolean(controls && document.getElementById(controls)?.getAttribute('role') === 'tabpanel'),
+          };
+        })()`),
+      (s) => s.activeTabText !== null && s.hasPanel && s.selectedCount === 1,
+    );
+    assert.equal(secondTabSelected.selectedCount, 1);
+    assert.equal(secondTabSelected.hasPanel, true, 'Active tab aria-controls must point to role="tabpanel"');
+
+    // Switch back to All tab and enable selection mode to verify zero aria-pressed on role="listitem"
+    await cdp.pressKey('Home');
+    await cdp.eval(`(() => {
+      const btn = document.querySelector('#sec-outputs [data-action="toggle-selection-mode"]');
+      btn?.click();
+    })()`);
+    const selectionCheck = await waitFor(
+      () =>
+        cdp!.eval<{ listitemWithPressed: number; toggleButtonsInsideListitem: number }>(`(() => {
+          const listitems = Array.from(document.querySelectorAll('#sec-outputs [role="listitem"]'));
+          return {
+            listitemWithPressed: listitems.filter((el) => el.hasAttribute('aria-pressed')).length,
+            toggleButtonsInsideListitem: document.querySelectorAll('#sec-outputs [role="listitem"] button[aria-pressed]').length,
+          };
+        })()`),
+      (s) => s.toggleButtonsInsideListitem > 0,
+    );
+    assert.equal(selectionCheck.listitemWithPressed, 0, 'role="listitem" must never carry aria-pressed');
+    assert.ok(selectionCheck.toggleButtonsInsideListitem > 0, 'Selection mode must render ToggleButton inside role="listitem"');
+
+    // 2. OnboardingByokBrainForm: RadioGroup ArrowRight navigation & <select> outside radiogroup
+    const byokStructure = await cdp.eval<{
+      hasLabel: boolean;
+      selectInsideRadioGroup: boolean;
+    }>(`(() => {
+      const rg = document.querySelector('#sec-byok [role="radiogroup"]');
+      return {
+        hasLabel: Boolean(rg?.getAttribute('aria-label')?.trim()),
+        selectInsideRadioGroup: Boolean(rg?.querySelector('select')),
+      };
+    })()`);
+    assert.equal(byokStructure.hasLabel, true, 'OnboardingByokBrainForm RadioGroup must have non-empty aria-label');
+    assert.equal(byokStructure.selectInsideRadioGroup, false, '<select> must not be inside role="radiogroup"');
+
+    await cdp.eval(`document.querySelector('#sec-byok [role="radio"][aria-checked="true"]').focus()`);
+    const initialRadioText = await cdp.eval<string | null>(
+      `document.querySelector('#sec-byok [role="radio"][aria-checked="true"]')?.textContent?.trim() ?? null`,
+    );
+    await cdp.pressKey('ArrowRight');
+    const afterRadioArrow = await waitFor(
+      () =>
+        cdp!.eval<string | null>(
+          `document.querySelector('#sec-byok [role="radio"][aria-checked="true"]')?.textContent?.trim() ?? null`,
+        ),
+      (txt) => txt !== null && txt !== initialRadioText,
+    );
+    assert.notEqual(afterRadioArrow, initialRadioText, 'ArrowRight must move selection in OnboardingByokBrainForm RadioGroup');
+
+    // 3. ModelPickerCombobox: no dangling aria-controls, active-descendant roving, Enter select, Escape restore focus
+    const closedPicker = await cdp.eval<{ expanded: string | null; controls: string | null }>(`(() => {
+      const trig = document.querySelector('#sec-picker button[aria-haspopup="listbox"]');
+      return { expanded: trig?.getAttribute('aria-expanded') ?? null, controls: trig?.getAttribute('aria-controls') ?? null };
+    })()`);
+    assert.equal(closedPicker.expanded, 'false');
+    assert.equal(closedPicker.controls, null, 'Closed ModelPickerCombobox must not expose dangling aria-controls');
+
+    await cdp.eval(`document.querySelector('#sec-picker button[aria-haspopup="listbox"]').click()`);
+    const openedPicker = await waitFor(
+      () =>
+        cdp!.eval<{
+          listboxId: string | null;
+          inputControls: string | null;
+          listboxLabel: string | null;
+          optionCount: number;
+          uniqueIds: number;
+          allTabIndexNeg1: boolean;
+        }>(`(() => {
+          const inp = document.querySelector('input[role="combobox"]');
+          const controlsId = inp?.getAttribute('aria-controls') ?? null;
+          const lb = controlsId ? document.getElementById(controlsId) : document.querySelector('[role="listbox"]');
+          const opts = lb ? Array.from(lb.querySelectorAll('[role="option"]')) : [];
+          return {
+            listboxId: lb?.id ?? null,
+            inputControls: controlsId,
+            listboxLabel: lb?.getAttribute('aria-label') ?? null,
+            optionCount: opts.length,
+            uniqueIds: new Set(opts.map((o) => o.id).filter(Boolean)).size,
+            allTabIndexNeg1: opts.every((o) => o.getAttribute('tabindex') === '-1'),
+          };
+        })()`),
+      (s) => Boolean(s.listboxId) && s.optionCount === 3,
+    );
+    assert.equal(openedPicker.inputControls, openedPicker.listboxId);
+    assert.ok(openedPicker.listboxLabel && openedPicker.listboxLabel.trim().length > 0);
+    assert.equal(openedPicker.uniqueIds, 3);
+    assert.equal(openedPicker.allTabIndexNeg1, true);
+
+    await cdp.pressKey('ArrowDown');
+    const activeAfterDown = await waitFor(
+      () =>
+        cdp!.eval<string | null>(
+          `document.querySelector('input[role="combobox"]')?.getAttribute('aria-activedescendant') ?? null`,
+        ),
+      Boolean,
+    );
+    assert.ok(activeAfterDown, 'ArrowDown must update aria-activedescendant');
+
+    await cdp.pressKey('End');
+    const activeAfterEnd = await waitFor(
+      () =>
+        cdp!.eval<string | null>(
+          `document.querySelector('input[role="combobox"]')?.getAttribute('aria-activedescendant') ?? null`,
+        ),
+      (id) => Boolean(id) && id !== activeAfterDown,
+    );
+    assert.notEqual(activeAfterEnd, activeAfterDown, 'End must move aria-activedescendant to last option');
+
+    await cdp.pressKey('Enter');
+    const afterPickerSelect = await waitFor(
+      () =>
+        cdp!.eval<{ selected: string | null; listboxOpen: boolean }>(`({
+          selected: document.getElementById('picker-selected')?.textContent ?? null,
+          listboxOpen: Boolean(document.querySelector('[role="listbox"]')),
+        })`),
+      (s) => !s.listboxOpen && s.selected === 'gemini-2.5-pro',
+    );
+    assert.equal(afterPickerSelect.selected, 'gemini-2.5-pro');
+    assert.equal(afterPickerSelect.listboxOpen, false);
+
+    // 4. StageModelPopover: open, combobox input wired to listbox, Escape restores focus to trigger
+    await cdp.eval(`document.querySelector('#sec-stage-popover [data-action="stage-model-trigger"]').click()`);
+    const stageOpened = await waitFor(
+      () =>
+        cdp!.eval<{ hasListbox: boolean; inputControls: string | null; listboxId: string | null }>(`(() => {
+          const inp = document.querySelector('#sec-stage-popover input[role="combobox"]');
+          const lb = document.querySelector('#sec-stage-popover [role="listbox"]');
+          return {
+            hasListbox: Boolean(lb),
+            inputControls: inp?.getAttribute('aria-controls') ?? null,
+            listboxId: lb?.id ?? null,
+          };
+        })()`),
+      (s) => s.hasListbox && Boolean(s.listboxId),
+    );
+    assert.equal(stageOpened.hasListbox, true);
+    assert.equal(stageOpened.inputControls, stageOpened.listboxId);
+    await cdp.pressKey('Escape');
+    const afterStageEsc = await waitFor(
+      () =>
+        cdp!.eval<{ listboxOpen: boolean; activeAction: string | null }>(`({
+          listboxOpen: Boolean(document.querySelector('#sec-stage-popover [role="listbox"]')),
+          activeAction: document.activeElement?.getAttribute('data-action') ?? null,
+        })`),
+      (s) => !s.listboxOpen && s.activeAction === 'stage-model-trigger',
+    );
+    assert.equal(afterStageEsc.listboxOpen, false);
+    assert.equal(afterStageEsc.activeAction, 'stage-model-trigger', 'Escape must close StageModelPopover and restore focus to trigger');
+
+    // 5. Arc DropdownMenu with RadioGroup/RadioItem: ArrowDown, End, Escape restores focus
+    await cdp.eval(`(() => { const b = document.getElementById('slot-trigger'); b.focus(); b.click(); })()`);
+    await cdp.pressKey('ArrowDown');
+    const menuOpened = await waitFor(
+      () =>
+        cdp!.eval<{ itemCount: number; focusedRole: string | null }>(`({
+          itemCount: document.querySelectorAll('[role="menuitemradio"]').length,
+          focusedRole: document.activeElement?.getAttribute('role') ?? null,
+        })`),
+      (s) => s.itemCount === 3 && s.focusedRole === 'menuitemradio',
+    );
+    assert.equal(menuOpened.itemCount, 3);
+    assert.equal(menuOpened.focusedRole, 'menuitemradio');
+
+    await cdp.pressKey('Escape');
+    const afterMenuEsc = await waitFor(
+      () =>
+        cdp!.eval<{ open: boolean; activeId: string | null }>(`({
+          open: Boolean(document.querySelector('[role="menu"]')),
+          activeId: document.activeElement?.id ?? null,
+        })`),
+      (s) => !s.open && s.activeId === 'slot-trigger',
+    );
+    assert.equal(afterMenuEsc.open, false);
+    assert.equal(afterMenuEsc.activeId, 'slot-trigger', 'Escape must close DropdownMenu and restore focus to trigger');
+  } finally {
+    cdp?.close();
+    if (chrome && chrome.exitCode === null) {
+      const exited = new Promise<void>((res) => {
+        chrome!.once('exit', () => res());
+        setTimeout(res, 1500);
+      });
+      chrome.kill('SIGTERM');
+      await exited;
+      if (chrome.exitCode === null) chrome.kill('SIGKILL');
+    }
+    await vite.close();
+    try {
+      rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    } catch {
+      // Ignore cleanup race
+    }
+  }
 });

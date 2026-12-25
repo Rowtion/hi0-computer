@@ -287,7 +287,7 @@ test('Hi0Onboarding orders the 6 Tier-1 clients strictly and pre-checks unconnec
   assert.match(onboardingSrc, /WaveBackgroundCanvas/);
   assert.match(onboardingSrc, /if \(!open \|\| !confirmed \|\| isReady\) return;/);
   assert.match(onboardingSrc, /role="checkbox"/);
-  assert.match(onboardingSrc, /role="radiogroup"/);
+  assert.match(onboardingSrc, /<RadioGroup\.Root\b/);
   assert.match(onboardingSrc, /connectConnectedSummary/);
   assert.match(onboardingSrc, /\/api\/managed\/providers\/config/);
 

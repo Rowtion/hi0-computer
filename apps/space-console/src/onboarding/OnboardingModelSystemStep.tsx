@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Check, ExternalLink, Eye, EyeOff } from 'lucide-react';
-import { Alert, Badge } from '../ui';
+import { Alert, Badge, RadioGroup } from '../ui';
 import { useI18n } from '../i18n';
 import { hubFetch } from '../lib/hub-auth';
 import { openUpdateExternalUrl } from '../lib/use-in-app-updater';
@@ -289,28 +289,32 @@ export function OnboardingModelSystemStep({
           <div className="hi0-os-ob__msys-head">
             <span className="hi0-os-ob__msys-role">{t('onboarding.os.modelSysRoleRouter')}</span>
             {isGemini ? (
-              <div className="hi0-os-ob__msys-seg" role="radiogroup">
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={googleRoutingMode === 'auto'}
+              <RadioGroup.Root
+                className="hi0-os-ob__msys-seg"
+                aria-label={t('onboarding.os.modelSysRoleRouter')}
+                orientation="horizontal"
+                value={googleRoutingMode}
+                onValueChange={(val) => {
+                  if (val === 'auto' || val === 'pinned') {
+                    setGoogleRoutingMode(val);
+                  }
+                }}
+              >
+                <RadioGroup.Item
+                  value="auto"
                   className="hi0-os-ob__msys-seg-btn"
                   data-active={googleRoutingMode === 'auto' || undefined}
-                  onClick={() => setGoogleRoutingMode('auto')}
                 >
                   {t('onboarding.os.modelSysModeAuto')}
-                </button>
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={googleRoutingMode === 'pinned'}
+                </RadioGroup.Item>
+                <RadioGroup.Item
+                  value="pinned"
                   className="hi0-os-ob__msys-seg-btn"
                   data-active={googleRoutingMode === 'pinned' || undefined}
-                  onClick={() => setGoogleRoutingMode('pinned')}
                 >
                   {t('onboarding.os.modelSysModePinned')}
-                </button>
-              </div>
+                </RadioGroup.Item>
+              </RadioGroup.Root>
             ) : (
               <Badge size="sm" tone="neutral">
                 {t('onboarding.os.modelSysRouterDirectTag')}
@@ -359,7 +363,8 @@ export function OnboardingModelSystemStep({
                   : t('onboarding.os.modelSysPinnedHint')}
               </p>
               <ModelPickerCombobox
-                label=""
+                label={t('onboarding.os.modelSysRoleExec')}
+                hideLabel
                 value={pinnedModelDraft}
                 onChange={setPinnedModelDraft}
                 models={availableModels}
