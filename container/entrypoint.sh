@@ -184,7 +184,7 @@ rm -f "$_AUTH_PROXY_PIPE"
 # PID 1 to UID 1000 (guiuser). The gatekeeper reads /run/hi0-launcher.token once, unlinks
 # it, validates X-Hi0-Launcher-Token, and forwards authenticated requests to the guiuser
 # Unix socket backend (which verifies SO_PEERCRED UID 1001).
-setpriv --reuid=1001 --regid=1001 --clear-groups --inh-caps=-all --bounding-set=-all -- env HI0_LAUNCHER_TOKEN_FILE=/run/hi0-launcher.token HI0_LAUNCHER_TOKEN_UNLINK=1 HI0_GUEST_LAUNCHER_PORT="${HI0_LAUNCHER_PORT:-48081}" HI0_LAUNCHER_BACKEND_SOCKET=/run/hi0-launcher/backend.sock HI0_AUTH_PROXY_SHUTDOWN_FD=5 python3 /usr/local/lib/hi0/guest_launcher.py --auth-proxy 4>&- >/run/hi0-launcher-auth.log 2>&1 &
+setpriv --reuid=1001 --regid=1001 --clear-groups --no-new-privs --inh-caps=-all --bounding-set=-all -- env HI0_LAUNCHER_TOKEN_FILE=/run/hi0-launcher.token HI0_LAUNCHER_TOKEN_UNLINK=1 HI0_GUEST_LAUNCHER_PORT="${HI0_LAUNCHER_PORT:-48081}" HI0_LAUNCHER_BACKEND_SOCKET=/run/hi0-launcher/backend.sock HI0_AUTH_PROXY_SHUTDOWN_FD=5 python3 /usr/local/lib/hi0/hi0_guest/auth_proxy.py 4>&- >/run/hi0-launcher-auth.log 2>&1 &
 exec 5<&-
 export HI0_AUTH_PROXY_WATCH_FD=4
 

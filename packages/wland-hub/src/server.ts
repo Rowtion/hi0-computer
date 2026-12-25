@@ -3258,7 +3258,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         hostPlatform,
         hostArch: process.arch,
         runtimeEngine,
-        runtimeImageFormat: runtimeEngine === 'wsl2' ? 'wsl-rootfs' : 'oci',
+        runtimeImageFormat: runtimeEngine === 'wsl2' ? 'wsl-vhdx' : 'oci',
         guestArch: vmStatus?.guestArch ?? getDefaultGuestArch(),
         needsReboot: false,
         containerCliInstalled: vmStatus ? true : null,
