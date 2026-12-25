@@ -20,8 +20,19 @@ import { t as i18nT, useI18n } from '../i18n';
 import { useActionFeedback } from '../lib/action-feedback';
 import { formatActivitySummary } from '../lib/activity-summary';
 import { ESCAPE_LAYER_PRIORITY, hasHigherEscapeLayer, useEscapeLayer } from '../lib/escape-stack';
-import { hubFetch } from '../lib/hub-auth';
+import {
+  normalizeMutationOutcome,
+  type HubMutationResult,
+} from '../lib/hub-mutation';
 import { useActivityEntries, useLiveHierarchies } from '../stores/activity-store';
+import {
+  allowBlockedDomain,
+  allowBlockedEgressDomainViaApi,
+  decideApprovalWithResult,
+  dismissBlockedDomain,
+  useApprovalsPollingLifecycle,
+  useApprovalsStore,
+} from '../stores/approvals-store';
 import { useHubStatusSelector } from '../stores/hub-status-store';
 import {
   BUILTIN_AGENT_META,
@@ -95,6 +106,7 @@ export interface AgentActivityDrawerProps {
   ) => Promise<unknown> | void;
   takeoverReason?: string | null;
   pendingApprovals?: readonly NeedsYouApprovalItem[];
+  decidingApprovalId?: string | null;
   onDecideApproval?: (
     id: string,
     decision: 'approve' | 'deny',
@@ -102,7 +114,9 @@ export interface AgentActivityDrawerProps {
   onNeedsYouCountChange?: (count: number) => void;
   blockedNotice: BlockedAgentNotice | null;
   blockedEgressDomain?: string | null;
+  allowingDomain?: boolean;
   onQuickAllowDomain?: (domain: string) => Promise<void> | void;
+  onDismissDomain?: (domain: string) => void;
   onOpenNetworkSettings?: () => void;
   onDismissBlocked: () => void;
   onHandback: () => void;
@@ -140,36 +154,7 @@ export function shouldShowAmbientDynamicIsland(
   );
 }
 
-export async function allowBlockedEgressDomainViaApi(
-  domain: string,
-  locale: string,
-  fetchImpl: typeof fetch = hubFetch,
-): Promise<boolean> {
-  const prefRes = await fetchImpl('/api/system/preferences');
-  if (!prefRes.ok) return false;
-  const prefJson = (await prefRes.json().catch(() => null)) as {
-    ok?: boolean;
-    preferences?: { network?: { allowedDomains?: unknown } };
-  } | null;
-  if (!prefJson || prefJson.ok === false) return false;
-  const existing = prefJson.preferences?.network?.allowedDomains;
-  if (!Array.isArray(existing)) return false;
-  const cleanExisting = existing.filter((d): d is string => typeof d === 'string');
-  const nextDomains = Array.from(new Set([...cleanExisting, domain]));
-  const putRes = await fetchImpl('/api/system/preferences', {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      language: locale,
-      network: { mode: 'allowlist', allowedDomains: nextDomains },
-    }),
-  });
-  if (!putRes.ok) return false;
-  const putJson = (await putRes.json().catch(() => null)) as { ok?: boolean } | null;
-  if (putJson && putJson.ok === false) return false;
-  await fetchImpl('/api/system/egress/violations', { method: 'DELETE' }).catch(() => null);
-  return true;
-}
+export { allowBlockedEgressDomainViaApi };
 
 function resolveUserMeta(
   entry: Pick<LiveActivityEntry, 'userId' | 'userDisplayName' | 'userColor' | 'client'>,
@@ -244,11 +229,14 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
   onAnswerQuestion,
   takeoverReason = null,
   pendingApprovals,
+  decidingApprovalId: decidingApprovalIdProp,
   onDecideApproval,
   onNeedsYouCountChange,
   blockedNotice,
   blockedEgressDomain,
+  allowingDomain: allowingDomainProp,
   onQuickAllowDomain,
+  onDismissDomain,
   onOpenNetworkSettings,
   onDismissBlocked,
   onHandback,
@@ -295,84 +283,68 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
   );
 
   const isBlocked = Boolean(blockedNotice && controlState === 'HUMAN_TAKEOVER');
-  const [polledBlockedDomain, setPolledBlockedDomain] = useState<string | null>(null);
-  const [dismissedBlockedDomain, setDismissedBlockedDomain] = useState<string | null>(null);
-  const [allowingDomain, setAllowingDomain] = useState(false);
+  const egressControlled = blockedEgressDomain !== undefined;
+  const approvalsControlled = pendingApprovals !== undefined;
+  const approvalsStore = useApprovalsStore();
 
-  // Only poll egress violations when allowlist/none firewall is active, tab is visible, and not in embedMode.
-  useEffect(() => {
-    if (embedMode || blockedEgressDomain !== undefined || egressMode === 'all') {
-      setPolledBlockedDomain(null);
-      return;
-    }
-    if (typeof window === 'undefined' || typeof fetch !== 'function') return;
-    let cancelled = false;
-    const pollViolations = async () => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-      try {
-        const res = await hubFetch('/api/system/egress/violations?limit=5');
-        if (!res.ok || cancelled) return;
-        const data = (await res.json()) as {
-          ok?: boolean;
-          violations?: Array<{ host?: string; reason?: string }>;
-        };
-        if (cancelled || !data.ok || !Array.isArray(data.violations)) return;
-        const candidate = data.violations.find(
-          (v) => v.reason === 'domain_not_allowlisted' && typeof v.host === 'string' && v.host.trim(),
-        );
-        setPolledBlockedDomain(candidate?.host?.trim() ?? null);
-      } catch {
-        // Ignore transient offline/boot fetch errors
-      }
-    };
-    void pollViolations();
-    const timer = window.setInterval(() => {
-      void pollViolations();
-    }, 6_000);
-    const onVisibility = () => {
-      if (document.visibilityState !== 'hidden') {
-        void pollViolations();
-      }
-    };
-    if (typeof document !== 'undefined') {
-      document.addEventListener('visibilitychange', onVisibility);
-    }
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-      if (typeof document !== 'undefined') {
-        document.removeEventListener('visibilitychange', onVisibility);
-      }
-    };
-  }, [blockedEgressDomain, egressMode, embedMode]);
+  // Only register shared store polling when props are uncontrolled (standalone usage).
+  // When App.tsx supplies controlled props, zero polling leases are added here.
+  useApprovalsPollingLifecycle({
+    enabled: !embedMode && (!egressControlled || !approvalsControlled),
+    pollEgress: !embedMode && !egressControlled && egressMode !== 'all',
+    pollApprovals: !embedMode && !approvalsControlled,
+  });
 
-  const activeBlockedDomain =
-    blockedEgressDomain ??
-    (polledBlockedDomain && polledBlockedDomain !== dismissedBlockedDomain
-      ? polledBlockedDomain
-      : null);
+  const [localDismissedDomain, setLocalDismissedDomain] = useState<string | null>(null);
+  const [localAllowingDomain, setLocalAllowingDomain] = useState(false);
+
+  const activeBlockedDomain = egressControlled
+    ? blockedEgressDomain && blockedEgressDomain !== localDismissedDomain
+      ? blockedEgressDomain
+      : null
+    : approvalsStore.activeBlockedDomain;
+
+  const allowingDomain =
+    allowingDomainProp !== undefined
+      ? allowingDomainProp
+      : egressControlled
+        ? localAllowingDomain
+        : approvalsStore.allowingDomain;
 
   const handleAllowBlockedDomain = async (domain: string) => {
     if (allowingDomain) return;
-    setAllowingDomain(true);
-    try {
-      let ok = false;
-      if (onQuickAllowDomain) {
+    if (onQuickAllowDomain) {
+      if (allowingDomainProp === undefined) {
+        setLocalAllowingDomain(true);
+      }
+      try {
         await Promise.resolve(onQuickAllowDomain(domain));
-        ok = true;
-      } else if (typeof fetch === 'function') {
-        ok = await allowBlockedEgressDomainViaApi(domain, locale);
-      }
-      if (ok) {
-        setDismissedBlockedDomain(domain);
-        setPolledBlockedDomain(null);
-      } else {
+      } catch {
         notifyWarning(t('feedback.allowDomainFailed'), domain);
+      } finally {
+        if (allowingDomainProp === undefined) {
+          setLocalAllowingDomain(false);
+        }
       }
-    } catch {
+      return;
+    }
+    const ok = await allowBlockedDomain(domain, locale);
+    if (ok) {
+      if (egressControlled) {
+        setLocalDismissedDomain(domain);
+      }
+    } else {
       notifyWarning(t('feedback.allowDomainFailed'), domain);
-    } finally {
-      setAllowingDomain(false);
+    }
+  };
+
+  const handleDismissBlockedDomain = (domain: string) => {
+    if (onDismissDomain) {
+      onDismissDomain(domain);
+    } else if (egressControlled) {
+      setLocalDismissedDomain(domain);
+    } else {
+      dismissBlockedDomain(domain);
     }
   };
 
@@ -394,74 +366,45 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
     return () => window.clearTimeout(timer);
   }, [managedRunning, runningEntry]);
 
-  // Optional host connector approvals poller when `pendingApprovals` prop is uncontrolled
-  const [polledApprovals, setPolledApprovals] = useState<NeedsYouApprovalItem[]>([]);
-  const [decidingApprovalId, setDecidingApprovalId] = useState<string | null>(null);
-  useEffect(() => {
-    if (embedMode || pendingApprovals !== undefined) {
-      setPolledApprovals([]);
-      return;
+  const [localDecidingApprovalId, setLocalDecidingApprovalId] = useState<string | null>(null);
+  const activeApprovals = approvalsControlled ? pendingApprovals : approvalsStore.pendingApprovals;
+  const decidingApprovalId =
+    decidingApprovalIdProp !== undefined
+      ? decidingApprovalIdProp
+      : approvalsControlled
+        ? localDecidingApprovalId
+        : approvalsStore.decidingApprovalId;
+
+  const handleDecideApproval = async (
+    id: string,
+    decision: 'approve' | 'deny',
+  ): Promise<HubMutationResult<Record<string, unknown>>> => {
+    const fallbackError = t('drawer.needsYou.approvalError');
+    if (decidingApprovalId) {
+      return { ok: false, error: fallbackError, status: 0 };
     }
-    if (typeof window === 'undefined' || typeof fetch !== 'function') return;
-    let cancelled = false;
-    let endpointUnsupported = false;
-    const pollApprovals = async () => {
-      if (endpointUnsupported) return;
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    if (onDecideApproval) {
+      if (decidingApprovalIdProp === undefined) {
+        setLocalDecidingApprovalId(id);
+      }
       try {
-        const res = await hubFetch('/api/connectors/approvals?status=pending');
-        if (cancelled) return;
-        if (res.status === 404) {
-          endpointUnsupported = true;
-          return;
+        const res = await Promise.resolve(onDecideApproval(id, decision));
+        const outcome = normalizeMutationOutcome(res, fallbackError);
+        if (!outcome.ok) {
+          return { ok: false, error: outcome.error, status: 0 };
         }
-        if (!res.ok) return;
-        const data = (await res.json()) as {
-          ok?: boolean;
-          approvals?: Array<NeedsYouApprovalItem & { status?: string }>;
-          pending?: Array<NeedsYouApprovalItem & { status?: string }>;
-          items?: Array<NeedsYouApprovalItem & { status?: string }>;
-        };
-        if (cancelled || data?.ok === false) return;
-        const list = data.approvals ?? data.pending ?? data.items ?? [];
-        setPolledApprovals(
-          Array.isArray(list)
-            ? list.filter((item) => !item.status || item.status === 'pending')
-            : [],
-        );
-      } catch {
-        // Ignore offline/transient fetch errors
-      }
-    };
-    void pollApprovals();
-    const timer = window.setInterval(() => void pollApprovals(), 4_500);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [embedMode, pendingApprovals]);
-
-  const activeApprovals = pendingApprovals ?? polledApprovals;
-
-  const handleDecideApproval = async (id: string, decision: 'approve' | 'deny') => {
-    if (decidingApprovalId) return;
-    setDecidingApprovalId(id);
-    try {
-      if (onDecideApproval) {
-        await Promise.resolve(onDecideApproval(id, decision));
-      } else {
-        const res = await hubFetch(`/api/connectors/approvals/${encodeURIComponent(id)}/decide`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ decision }),
-        });
-        if (res.ok) {
-          setPolledApprovals((prev) => prev.filter((item) => item.id !== id));
+        return { ok: true, data: {}, status: 200 };
+      } catch (err) {
+        const msg = err instanceof Error && err.message.trim().length > 0 ? err.message.trim() : '';
+        return { ok: false, error: msg || fallbackError, status: 0 };
+      } finally {
+        if (decidingApprovalIdProp === undefined) {
+          setLocalDecidingApprovalId(null);
         }
       }
-    } finally {
-      setDecidingApprovalId(null);
     }
+    const result = await decideApprovalWithResult(id, decision, fallbackError);
+    return result;
   };
 
   const isPaused = controlState === 'PAUSED';
@@ -845,7 +788,7 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                     blockedEgressDomain={activeBlockedDomain}
                     allowingDomain={allowingDomain}
                     onAllowDomain={(domain) => void handleAllowBlockedDomain(domain)}
-                    onDismissDomain={(domain) => setDismissedBlockedDomain(domain)}
+                    onDismissDomain={handleDismissBlockedDomain}
                     onOpenNetworkSettings={onOpenNetworkSettings}
                     pendingApprovals={activeApprovals}
                     decidingApprovalId={decidingApprovalId}

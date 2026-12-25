@@ -448,10 +448,21 @@ void setLocale('en', { persist: false, syncStorage: false }).then(() => {
 });
 `;
 
+  const userDataDir = mkdtempSync(join(tmpdir(), 'hi0-boundary-test-'));
   const vitePort = await allocateFreePort();
   const vite = await createViteServer({
     root: consoleRoot,
+    cacheDir: resolve(consoleRoot, 'node_modules/.vite-test-boundary'),
     logLevel: 'silent',
+    optimizeDeps: {
+      entries: [
+        'index.html',
+        'src/managed-agent/ManagedMarkdown.tsx',
+        'src/managed-agent/IntelligentUiRenderer.tsx',
+        'src/components/SpatialDeliverableCard.tsx',
+        'src/settings/SettingsModal.tsx',
+      ],
+    },
     server: { port: vitePort, strictPort: false, host: '127.0.0.1' },
     plugins: [
       {
@@ -532,7 +543,6 @@ export function UninstallSection() {
     ],
   });
 
-  const userDataDir = mkdtempSync(join(tmpdir(), 'hi0-boundary-test-'));
   let chrome: ChildProcess | null = null;
   let cdp: SimpleCdpClient | null = null;
 
@@ -577,12 +587,13 @@ export function UninstallSection() {
     await cdp.send('Runtime.enable');
     await cdp.send('Page.enable');
 
-    // Wait for harness mount
-    await waitFor(
+    // Wait for harness mount (allow cold Vite dep pre-bundling under parallel test load)
+    const mounted = await waitFor(
       () => cdp!.eval<boolean>('Boolean(window.__harness && document.querySelector("[data-testid=desktop-shell]"))'),
       (ready) => ready === true,
-      10_000,
+      25_000,
     );
+    assert.equal(mounted, true, 'SurfaceErrorBoundary test harness should mount');
 
     // 1. Verify IntelligentUiRenderer isolation inside chat surface + custom fallback
     const chatState = await cdp.eval<{

@@ -1991,11 +1991,15 @@
 }
 
 .hi0-dwidget__slot-picker {
-  margin-bottom: 8px;
+  min-width: 184px;
   padding: 5px;
   border-radius: 9px;
-  background: var(--hi0-sunken);
-  border: 1px solid var(--hi0-border);
+  background: var(--hi0-card);
+  border: 1px solid var(--hi0-border-strong);
+  box-shadow: var(--hi0-shadow-float);
+}
+
+.hi0-dwidget__slot-picker-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 3px;
@@ -2012,12 +2016,18 @@
   font-size: 11px;
   font-weight: 520;
   cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   text-align: center;
 }
 
-.hi0-dwidget__slot-cell:hover {
+.hi0-dwidget__slot-cell:hover,
+.hi0-dwidget__slot-cell[data-highlighted],
+.hi0-dwidget__slot-cell:focus-visible {
   background: var(--hi0-control-hover);
   color: var(--hi0-ink-strong);
+  outline: none;
 }
 
 .hi0-dwidget__slot-cell[data-active='true'] {
