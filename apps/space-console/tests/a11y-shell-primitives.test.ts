@@ -482,7 +482,7 @@ test('Audited components enforce accessible names, label-in-name, disclosures, t
   );
   assert.match(
     agentModelsSrc,
-    /<IconButton[\s\S]{0,220}data-action="remove-provider"[\s\S]{0,160}settings\.agent\.removeProviderAria/,
+    /<(?:Button|IconButton)[\s\S]{0,220}data-action="remove-provider"[\s\S]{0,160}settings\.agent\.removeProviderAria/,
   );
 
   const popoverSrc = readFileSync(

@@ -271,7 +271,7 @@ const ToolTracesList = memo(function ToolTracesList({
                       <IconButton
                         size="sm"
                         variant="ghost"
-                        className="hi0-msess__io-copy"
+                        className="hi0-msess__io-copy hi0-icon-hit-24"
                         aria-label={
                           copiedKeys[`in:${tr.callId}`]
                             ? t('common.copied')
@@ -299,7 +299,7 @@ const ToolTracesList = memo(function ToolTracesList({
                       <IconButton
                         size="sm"
                         variant="ghost"
-                        className="hi0-msess__io-copy"
+                        className="hi0-msess__io-copy hi0-icon-hit-24"
                         aria-label={
                           copiedKeys[`out:${tr.callId}`]
                             ? t('common.copied')
