@@ -221,7 +221,20 @@ test('SqliteDurableWorld events, in-band writer fence, UTF-8 & binary streams, a
     const q2 = await world.queue('__test_q_jobs', { hello: 'world' }, { idempotencyKey: 'idem_1' });
     assert.equal(q1.messageId, q2.messageId);
 
-    await queueDone;
+    let queueTimeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        queueDone,
+        new Promise<never>((_, reject) => {
+          queueTimeout = setTimeout(
+            () => reject(new Error('Timed out waiting for delayed queue redelivery')),
+            4000,
+          );
+        }),
+      ]);
+    } finally {
+      if (queueTimeout) clearTimeout(queueTimeout);
+    }
     await world.flush();
     assert.deepEqual(receivedAttempts, [1, 2]);
   } finally {
