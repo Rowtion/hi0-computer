@@ -1,3 +1,4 @@
+import { isSettingsRouteId, type SettingsOpenTarget } from '@hi0/protocol';
 import {
   normalizeHexColor,
   type AgentOrbEyeStyle,
@@ -193,14 +194,7 @@ export function resolveHi0VoiceSelection(
   return null;
 }
 
-export type Hi0SettingsRouteTarget =
-  | 'general'
-  | 'appearance'
-  | 'agent'
-  | 'connectors'
-  | 'mcp'
-  | 'resources'
-  | 'close';
+export type Hi0SettingsRouteTarget = SettingsOpenTarget;
 
 export type Hi0OrbDefaultInteraction = 'voice' | 'text';
 
@@ -381,11 +375,17 @@ function normalizeSettingsRouteChoice(raw: unknown): Hi0SettingsRouteTarget | un
   const clean = raw.trim().toLowerCase();
   if (!clean) return undefined;
   if (/^close$|关闭/.test(clean)) return 'close';
+  if (isSettingsRouteId(clean)) return clean;
   if (/^appearance$|wallpaper|theme|外观|壁纸|主题/.test(clean)) return 'appearance';
+  if (/^voice$|orb|subtitle|语音|灵球|字幕/.test(clean)) return 'voice';
   if (/^agent$|model|provider|模型|服务商/.test(clean)) return 'agent';
   if (/^connectors$|slack|telegram|github|连接器/.test(clean)) return 'connectors';
   if (/^mcp$/.test(clean)) return 'mcp';
-  if (/^resources$|cpu|memory|network|资源|网络/.test(clean)) return 'resources';
+  if (/^network$|firewall|egress|allowlist|网络|防火墙/.test(clean)) return 'network';
+  if (/^about$|关于/.test(clean)) return 'general/about';
+  if (/^diagnostics$|doctor|logs|诊断|日志/.test(clean)) return 'general/diagnostics';
+  if (/^licenses$|开源许可|许可/.test(clean)) return 'general/licenses';
+  if (/^maintenance$|reset|维护|重置/.test(clean)) return 'general/maintenance';
   if (/^general$|^open$|^true$|通用|设置/.test(clean)) return 'general';
   return undefined;
 }
