@@ -261,7 +261,7 @@ export function OutputsGalleryView({
               {filters.query ? (
                 <button
                   type="button"
-                  className="hi0-og-search__clear"
+                  className="hi0-og-search__clear hi0-icon-hit-24"
                   aria-label={t('desktop.launcher.clearSearchAria')}
                   onClick={() => setFilters((prev) => ({ ...prev, query: '' }))}
                 >

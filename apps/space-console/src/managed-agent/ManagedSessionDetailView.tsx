@@ -268,7 +268,7 @@ const ToolTracesList = memo(function ToolTracesList({
                       </span>
                       <button
                         type="button"
-                        className="hi0-msess__io-copy"
+                        className="hi0-msess__io-copy hi0-icon-hit-24"
                         onClick={() => handleCopy(`in:${tr.callId}`, parsed.inputBlock)}
                       >
                         {copiedKeys[`in:${tr.callId}`] ? (
@@ -290,7 +290,7 @@ const ToolTracesList = memo(function ToolTracesList({
                       </span>
                       <button
                         type="button"
-                        className="hi0-msess__io-copy"
+                        className="hi0-msess__io-copy hi0-icon-hit-24"
                         onClick={() => handleCopy(`out:${tr.callId}`, parsed.outputBlock)}
                       >
                         {copiedKeys[`out:${tr.callId}`] ? (
