@@ -230,5 +230,9 @@
   "outputs.upload.toastSavedTitle": "已上传至 /workspace/input",
   "outputs.upload.toastSavedManyTitle": "已上传 {{count}} 个文件",
   "outputs.upload.toastFailedTitle": "文件上传失败",
-  "outputs.upload.toastPartialTitle": "已上传 {{uploaded}}/{{total}} 个文件"
+  "outputs.upload.toastPartialTitle": "已上传 {{uploaded}}/{{total}} 个文件",
+  "activity.historyPanel.copyStepInputAria": "复制步骤输入",
+  "activity.historyPanel.copyStepOutputAria": "复制步骤输出",
+  "activity.managed.showThoughtAria": "展开思考过程",
+  "activity.managed.hideThoughtAria": "收起思考过程"
 }

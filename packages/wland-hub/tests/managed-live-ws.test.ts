@@ -6643,4 +6643,192 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
 
     clientWs.close();
   });
+
+  it('bootstrap=1&transport=webrtc queues [BOOTSTRAP_WAKE] until interaction.connected and preserves bootstrapFallbackTimer across startStageVisionLoop', async () => {
+    const baseDir = makeTempDir('hub-bootstrap-webrtc');
+    const workspaceDir = makeTempDir('ws-bootstrap-webrtc');
+    let createInteractionSeq = 0;
+
+    const upstreamServer = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+      req.on('end', () => {
+        const path = req.url ?? '';
+        if (req.method === 'POST' && path === '/v1beta/interactions') {
+          createInteractionSeq += 1;
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ id: `int_boot_webrtc_${createInteractionSeq}`, status: 'idle' }));
+          return;
+        }
+        if (req.method === 'POST' && /^\/v1beta\/interactions\/[^/]+:webrtc$/.test(path)) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              answer_sdp: 'v=0\r\ns=google-gemini-live\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n',
+            }),
+          );
+          return;
+        }
+        res.writeHead(404, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'not found' } }));
+      });
+    });
+
+    await new Promise<void>((resolve) => upstreamServer.listen(0, '127.0.0.1', resolve));
+    closers.push(
+      async () =>
+        new Promise<void>((resolve) => {
+          upstreamServer.close(() => resolve());
+        }),
+    );
+    const upstreamPort = (upstreamServer.address() as AddressInfo).port;
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+      initialControlLocked: false,
+      hostBrowser: null,
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyWebRtcBootstrapTestKey_01',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const isBootstrapWakeDcSend = (m: Record<string, unknown>): boolean => {
+      if (m.type !== 'webrtc.dc_send') return false;
+      const payload = m.payload as Record<string, unknown> | undefined;
+      if (payload?.event_type !== 'input' || !Array.isArray(payload.content)) return false;
+      return payload.content.some(
+        (part) =>
+          typeof (part as { text?: unknown }).text === 'string' &&
+          ((part as { text: string }).text === 'Hi there' ||
+            (part as { text: string }).text === '你好'),
+      );
+    };
+
+    // Scenario A: Browser never sends bootstrap.audio_ready.
+    // startStageVisionLoop runs immediately after attachWebRtcDataChannelBridge and MUST NOT clear
+    // bootstrapFallbackTimer; when the 650ms fallback fires, [BOOTSTRAP_WAKE] must be queued until
+    // interaction.connected arrives, then flushed once.
+    const msgsA: Array<Record<string, unknown>> = [];
+    const wsA = new WebSocket(
+      `ws://127.0.0.1:${hub.port}/api/managed/live?bootstrap=1&locale=en&transport=webrtc&model=gemini-live-1&voice=Aoede`,
+      {
+        headers: {
+          Origin: `http://127.0.0.1:${hub.port}`,
+          Authorization: `Bearer ${hub.sessionToken}`,
+        },
+      },
+    );
+    closers.push(async () => {
+      if (wsA.readyState === WebSocket.OPEN) wsA.close();
+    });
+    wsA.on('message', (d, isBinary) => {
+      if (isBinary) return;
+      msgsA.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>);
+    });
+    await new Promise<void>((resolve) => wsA.once('open', resolve));
+
+    wsA.send(
+      JSON.stringify({
+        type: 'webrtc.offer',
+        offerSdp: 'v=0\r\ns=browser-offer-a\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n',
+      }),
+    );
+    await waitForCondition(() => msgsA.some((m) => m.type === 'webrtc.answer'), 2_500, 'webrtc.answer A');
+
+    wsA.send(JSON.stringify({ type: 'webrtc.connected', interactionId: 'int_boot_webrtc_1' }));
+    await waitForCondition(() => msgsA.some((m) => m.type === 'live.ready'), 2_000, 'live.ready A');
+
+    // Wait past the 650ms bootstrapFallbackTimer without sending bootstrap.audio_ready or interaction.connected
+    await new Promise((r) => setTimeout(r, 800));
+    assert.equal(
+      msgsA.filter(isBootstrapWakeDcSend).length,
+      0,
+      '[BOOTSTRAP_WAKE] must stay queued until interaction.connected arrives',
+    );
+
+    // The moment interaction.connected arrives over the DataChannel, queued [BOOTSTRAP_WAKE] flushes immediately
+    wsA.send(
+      JSON.stringify({
+        type: 'webrtc.dc_event',
+        event: { event_type: 'interaction.connected' },
+      }),
+    );
+    await waitForCondition(
+      () => msgsA.some(isBootstrapWakeDcSend),
+      2_000,
+      'queued [BOOTSTRAP_WAKE] flushed on interaction.connected (fallback timer preserved)',
+    );
+
+    // Late bootstrap.audio_ready must remain idempotent and never send a duplicate [BOOTSTRAP_WAKE]
+    wsA.send(JSON.stringify({ type: 'bootstrap.audio_ready' }));
+    await new Promise((r) => setTimeout(r, 180));
+    assert.equal(
+      msgsA.filter(isBootstrapWakeDcSend).length,
+      1,
+      'bootstrapAwakeningSent must remain idempotent',
+    );
+    wsA.close();
+
+    // Scenario B: Browser sends bootstrap.audio_ready before interaction.connected.
+    // The 100ms timer fires fireBootstrapAwakeningOnce -> queues via queueWebRtcAnnouncePrompt ->
+    // waits for interaction.connected before emitting webrtc.dc_send.
+    const msgsB: Array<Record<string, unknown>> = [];
+    const wsB = new WebSocket(
+      `ws://127.0.0.1:${hub.port}/api/managed/live?bootstrap=1&locale=zh-Hans&transport=webrtc&model=gemini-live-1&voice=Aoede`,
+      {
+        headers: {
+          Origin: `http://127.0.0.1:${hub.port}`,
+          Authorization: `Bearer ${hub.sessionToken}`,
+        },
+      },
+    );
+    closers.push(async () => {
+      if (wsB.readyState === WebSocket.OPEN) wsB.close();
+    });
+    wsB.on('message', (d, isBinary) => {
+      if (isBinary) return;
+      msgsB.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>);
+    });
+    await new Promise<void>((resolve) => wsB.once('open', resolve));
+
+    wsB.send(
+      JSON.stringify({
+        type: 'webrtc.offer',
+        offerSdp: 'v=0\r\ns=browser-offer-b\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n',
+      }),
+    );
+    await waitForCondition(() => msgsB.some((m) => m.type === 'webrtc.answer'), 2_500, 'webrtc.answer B');
+
+    wsB.send(JSON.stringify({ type: 'webrtc.connected', interactionId: 'int_boot_webrtc_2' }));
+    await waitForCondition(() => msgsB.some((m) => m.type === 'live.ready'), 2_000, 'live.ready B');
+
+    wsB.send(JSON.stringify({ type: 'bootstrap.audio_ready' }));
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(
+      msgsB.filter(isBootstrapWakeDcSend).length,
+      0,
+      'Early bootstrap.audio_ready on WebRTC must not send [BOOTSTRAP_WAKE] before interaction.connected',
+    );
+
+    wsB.send(
+      JSON.stringify({
+        type: 'webrtc.dc_event',
+        event: { event_type: 'interaction.connected' },
+      }),
+    );
+    await waitForCondition(
+      () => msgsB.some(isBootstrapWakeDcSend),
+      2_000,
+      'queued [BOOTSTRAP_WAKE] flushed on interaction.connected (audio_ready path)',
+    );
+    assert.equal(msgsB.filter(isBootstrapWakeDcSend).length, 1);
+    wsB.close();
+  });
 });

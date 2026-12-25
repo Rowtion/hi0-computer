@@ -3475,8 +3475,14 @@ private enum MacKeychainVault {
         }
     }
 
-    static func get(account: String) -> String? {
-        guard isValidAccount(account) else { return nil }
+    enum GetResult {
+        case found(String)
+        case notFound
+        case error(OSStatus)
+    }
+
+    static func get(account: String) -> GetResult {
+        guard isValidAccount(account) else { return .error(errSecParam) }
         let query: [CFString: Any] = [
             kSecClass: kSecClassGenericPassword,
             kSecAttrService: service,
@@ -3486,10 +3492,13 @@ private enum MacKeychainVault {
         ]
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
-        guard status == errSecSuccess, let data = result as? Data else {
-            return nil
+        if status == errSecItemNotFound {
+            return .notFound
         }
-        return String(data: data, encoding: .utf8)
+        guard status == errSecSuccess, let data = result as? Data, let secret = String(data: data, encoding: .utf8) else {
+            return .error(status)
+        }
+        return .found(secret)
     }
 
     static func set(account: String, secret: String) -> Bool {
@@ -3537,13 +3546,17 @@ private enum MacKeychainVault {
         let account = args[3]
         switch action {
         case "get":
-            guard let secret = get(account: account) else {
+            switch get(account: account) {
+            case .found(let secret):
+                if let out = secret.data(using: .utf8) {
+                    FileHandle.standardOutput.write(out)
+                }
+                return 0
+            case .notFound:
                 return 2
+            case .error:
+                return 1
             }
-            if let out = secret.data(using: .utf8) {
-                FileHandle.standardOutput.write(out)
-            }
-            return 0
         case "set":
             let stdinData = FileHandle.standardInput.readDataToEndOfFile()
             let secret = (String(data: stdinData, encoding: .utf8) ?? "")

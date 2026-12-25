@@ -18,6 +18,7 @@ import {
   formatDoctorReportText,
   HI0_DOCS_URL,
   HI0_ISSUES_URL,
+  localizeDoctorCheck,
   resolvePlatformLogPath,
   type DoctorCheckStatus,
   type DoctorReport,
@@ -37,7 +38,7 @@ export function DiagnosticsSettingsSection({ active }: DiagnosticsSettingsSectio
   const { t } = useI18n();
   const [report, setReport] = useState<DoctorReport | null>(null);
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<{ message?: string } | null>(null);
   const { copiedKeys, copyKey } = useKeyedCopyFeedback(2000);
   const seqRef = useRef(0);
 
@@ -52,19 +53,19 @@ export function DiagnosticsSettingsSection({ active }: DiagnosticsSettingsSectio
         | null;
       if (seq !== seqRef.current) return;
       if (!res.ok || !data || !Array.isArray(data.checks)) {
-        setError(data?.error || t('settings.diagnostics.loadError'));
+        setError({ message: data?.error || undefined });
         return;
       }
       setReport(data);
     } catch {
       if (seq !== seqRef.current) return;
-      setError(t('settings.diagnostics.loadError'));
+      setError({});
     } finally {
       if (seq === seqRef.current) {
         setLoading(false);
       }
     }
-  }, [t]);
+  }, []);
 
   useEffect(() => {
     if (!active) return;
@@ -157,7 +158,9 @@ export function DiagnosticsSettingsSection({ active }: DiagnosticsSettingsSectio
             <div className="hi0-macset__row">
               <div className="hi0-macset__row-text">
                 <span className="hi0-macset__row-title">{t('settings.diagnostics.loadError')}</span>
-                <span className="hi0-macset__row-sub">{error}</span>
+                <span className="hi0-macset__row-sub">
+                  {error.message || t('settings.diagnostics.loadError')}
+                </span>
               </div>
             </div>
           ) : null}
@@ -171,19 +174,20 @@ export function DiagnosticsSettingsSection({ active }: DiagnosticsSettingsSectio
           ) : null}
 
           {report?.checks.map((item) => {
-            const commands = extractAdviceCommands(item.advice);
+            const localized = localizeDoctorCheck(item, t);
+            const commands = extractAdviceCommands(localized.advice);
             return (
               <div key={item.id} className="hi0-macset__diag-item">
                 <div className="hi0-macset__diag-item-top">
-                  <span className="hi0-macset__row-title">{item.label}</span>
+                  <span className="hi0-macset__row-title">{localized.label}</span>
                   <Badge size="sm" tone={badgeToneForStatus(item.status)}>
                     {statusLabel(item.status)}
                   </Badge>
                 </div>
-                <p className="hi0-macset__diag-detail">{item.detail}</p>
-                {item.advice ? (
+                <p className="hi0-macset__diag-detail">{localized.detail}</p>
+                {localized.advice ? (
                   <div className="hi0-macset__diag-advice">
-                    <p className="hi0-macset__diag-advice-text">{item.advice}</p>
+                    <p className="hi0-macset__diag-advice-text">{localized.advice}</p>
                     {commands.length > 0 ? (
                       <div className="hi0-macset__diag-cmd-list">
                         {commands.map((cmd, idx) => {

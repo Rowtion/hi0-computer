@@ -36,7 +36,15 @@ import {
   useMcpClientsLease,
   type McpOsUser,
 } from '../stores/mcp-clients-store';
-import { Badge, ChromeButton, Input, OverlayDialog, Select, useLiveAnnouncer } from '../ui';
+import {
+  Badge,
+  ChromeButton,
+  Input,
+  OverlayDialog,
+  PasswordField,
+  Select,
+  useLiveAnnouncer,
+} from '../ui';
 import {
   BUILTIN_AGENT_META,
   isBuiltinClientConfigured,
@@ -3288,72 +3296,43 @@ export function Hi0Onboarding({
                       }}
                     >
                       <div className="hi0-os-ob__field-group">
-                        <div className="hi0-os-ob__field-head">
-                          <span className="hi0-agset__field-label">Gemini API Key</span>
-                          <button
-                            type="button"
-                            className="hi0-os-ob__key-link"
-                            onClick={() =>
-                              openOnboardingExternalUrl('https://aistudio.google.com/apikey')
-                            }
-                          >
-                            <span>{t('onboarding.os.voiceGetKey')}</span>
-                            <ExternalLink size={11.5} strokeWidth={2} aria-hidden="true" />
-                          </button>
-                        </div>
-
-                        <div className="hi0-os-ob__key-row">
-                          <input
-                            type={showVoiceKey ? 'text' : 'password'}
-                            className="hi0-os-ob__key-input"
-                            value={voiceKeyDraft}
-                            disabled={savingVoiceKey}
-                            autoComplete="off"
-                            spellCheck={false}
-                            aria-label={t('onboarding.os.voiceKeyLabel', { provider: 'Gemini' })}
-                            placeholder="AIzaSy…"
-                            onChange={(ev) => {
-                              setVoiceKeyDraft(ev.target.value);
-                              if (voiceKeyError) {
-                                setVoiceKeyError(null);
-                                setVoiceKeyErrorCode(null);
+                        <PasswordField
+                          label={t('onboarding.os.voiceKeyLabel', { provider: 'Gemini' })}
+                          labelAccessory={
+                            <button
+                              type="button"
+                              className="hi0-os-ob__key-link"
+                              onClick={() =>
+                                openOnboardingExternalUrl('https://aistudio.google.com/apikey')
                               }
-                            }}
-                          />
-                          <button
-                            type="button"
-                            className="hi0-os-ob__key-eye"
-                            aria-label={
-                              showVoiceKey
-                                ? t('onboarding.os.voiceHideKeyAria')
-                                : t('onboarding.os.voiceShowKeyAria')
+                            >
+                              <span>{t('onboarding.os.voiceGetKey')}</span>
+                              <ExternalLink size={11.5} strokeWidth={2} aria-hidden="true" />
+                            </button>
+                          }
+                          className="hi0-os-ob__key-input"
+                          value={voiceKeyDraft}
+                          disabled={savingVoiceKey}
+                          autoComplete="off"
+                          placeholder="AIzaSy…"
+                          revealAriaLabel={t('onboarding.os.voiceShowKeyAria')}
+                          concealAriaLabel={t('onboarding.os.voiceHideKeyAria')}
+                          error={voiceKeyError ?? undefined}
+                          errorDataCode={voiceKeyErrorCode ?? undefined}
+                          onChange={(ev) => {
+                            setVoiceKeyDraft(ev.target.value);
+                            if (voiceKeyError) {
+                              setVoiceKeyError(null);
+                              setVoiceKeyErrorCode(null);
                             }
-                            aria-pressed={showVoiceKey}
-                            onClick={() => setShowVoiceKey((v) => !v)}
-                          >
-                            {showVoiceKey ? (
-                              <EyeOff size={15} strokeWidth={1.9} aria-hidden="true" />
-                            ) : (
-                              <Eye size={15} strokeWidth={1.9} aria-hidden="true" />
-                            )}
-                          </button>
-                        </div>
+                          }}
+                        />
 
                         <span className="hi0-os-ob__vault-badge">
                           <ShieldCheck size={13} strokeWidth={2} aria-hidden="true" />
                           <span>{t(voiceVaultBadgeKey)}</span>
                         </span>
                       </div>
-
-                      {voiceKeyError ? (
-                        <div
-                          className="hi0-os-ob__connect-err"
-                          role="alert"
-                          data-error-code={voiceKeyErrorCode ?? undefined}
-                        >
-                          {voiceKeyError}
-                        </div>
-                      ) : null}
 
                       <button
                         type="submit"

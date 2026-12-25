@@ -124,18 +124,19 @@ test('deriveWslInstallerState tracks downloading, verifying, installing, needs_r
   assert.equal(rebooting.busy, false);
   assert.equal(rebooting.diagnosticText, null);
 
-  // Installer error overrides bootstrap.error
+  // Installer error overrides bootstrap.error and never triggers reboot even if needsReboot is set
   const failed = deriveWslInstallerState({
     installer: {
       phase: 'error',
       percent: 0,
       speedBps: 0,
-      needsReboot: false,
+      needsReboot: true,
       error: 'UAC elevation cancelled',
     },
     bootstrap: { needsReboot: false, error: preInstallError },
   });
   assert.equal(failed.busy, false);
+  assert.equal(failed.needsReboot, false);
   assert.equal(failed.installerError, 'UAC elevation cancelled');
   assert.equal(failed.diagnosticText, 'UAC elevation cancelled');
 });
@@ -209,6 +210,26 @@ test('requestWslInstall posts to /api/system/bootstrap/install-wsl and normalize
   }) as typeof fetch);
   assert.equal(rebootRes.ok, true);
   assert.equal(rebootRes.needsReboot, true);
+
+  const errWithRebootFlagRes = await requestWslInstall((async () => {
+    return new Response(
+      JSON.stringify({
+        ok: true,
+        installer: {
+          phase: 'error',
+          percent: 100,
+          speedBps: 0,
+          needsReboot: true,
+          error: 'msiexec failed (exitCode=1618)',
+        },
+      }),
+      { status: 200 },
+    );
+  }) as typeof fetch);
+  assert.equal(errWithRebootFlagRes.ok, false);
+  assert.equal(errWithRebootFlagRes.needsReboot, false);
+  assert.equal(errWithRebootFlagRes.done, false);
+  assert.equal(errWithRebootFlagRes.error, 'msiexec failed (exitCode=1618)');
 
   const failRes = await requestWslInstall((async () => {
     return new Response(JSON.stringify({ ok: false, error: 'Driver unavailable' }), {

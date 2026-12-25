@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { t, useI18n, type LocaleId, type MessageKey } from '../i18n';
 import { appendViewerTokenToUrl } from '../lib/hub-auth';
 import { GeminiLiveWebRtcClient } from './gemini-live-webrtc-client';
 import {
@@ -222,6 +223,7 @@ interface LiveVoiceBootstrapSignal {
   dawnAppliedAt: number | null;
   userInteractionCount: number;
   assistantTurnCompletedCount: number;
+  micDeniedAt: number | null;
 }
 
 export interface UseLiveDuplexVoiceOptions {
@@ -283,6 +285,27 @@ const DEFAULT_OUTPUT_SAMPLE_RATE_HZ = 24_000;
 const MAX_WS_BUFFERED_BYTES = 256 * 1024;
 const WEBRTC_REMOTE_SPEECH_RMS_THRESHOLD = 0.012;
 const WEBRTC_REMOTE_SPEECH_HANGOVER_MS = 360;
+
+/**
+ * Pure gate controlling when the browser sends `bootstrap.audio_ready` to the hub.
+ * On WebRTC, defers emission until BOTH `live.ready` and `onReadyToListen` (`interaction.connected`)
+ * have fired (and skips renegotiation). On WebSocket, emits once `live.ready` arrives.
+ */
+export function shouldSendBootstrapAudioReady(input: {
+  bootstrapActive: boolean;
+  transport: LiveVoiceTransportMode;
+  liveReady: boolean;
+  webrtcReadyToListen: boolean;
+  renegotiated?: boolean;
+}): boolean {
+  if (!input.bootstrapActive || !input.liveReady || input.renegotiated) {
+    return false;
+  }
+  if (input.transport === 'webrtc') {
+    return input.webrtcReadyToListen;
+  }
+  return true;
+}
 
 /**
  * Standard browser WebRTC AEC3 microphone constraints matching Google Gemini Live API,
@@ -805,10 +828,30 @@ export function attachMicDisconnectRecovery(
   return cleanup;
 }
 
+const VOICE_ERROR_CODE_TO_KEY: Record<string, MessageKey> = {
+  mic_unavailable: 'managed.voice.error.micUnavailable',
+  audiocontext_failed: 'managed.voice.error.audioContextFailed',
+  mic_permission_denied: 'managed.voice.error.micPermissionDenied',
+};
+
+/**
+ * Resolve a structured Live Voice error code to a localized user-facing message.
+ */
+export function resolveLiveVoiceErrorMessage(
+  code: string,
+  fallback?: string,
+  localeOverride?: LocaleId,
+): string {
+  const mappedKey = VOICE_ERROR_CODE_TO_KEY[code];
+  if (mappedKey) return t(mappedKey, undefined, localeOverride);
+  return fallback ?? code;
+}
+
 export function useLiveDuplexVoice(
   options: UseLiveDuplexVoiceOptions,
 ): UseLiveDuplexVoiceResult {
   const { sessionId, configured, onOpenAgentSettings } = options;
+  const { locale } = useI18n();
 
   const [status, setStatus] = useState<LiveVoiceStatus>('idle');
   const [voiceLevel, setVoiceLevel] = useState(0);
@@ -918,6 +961,7 @@ export function useLiveDuplexVoice(
     dawnAppliedAt: null,
     userInteractionCount: 0,
     assistantTurnCompletedCount: 0,
+    micDeniedAt: null,
   });
 
   const isOutputCurrentlyActive = useCallback((): boolean => {
@@ -1571,6 +1615,7 @@ export function useLiveDuplexVoice(
           dawnAppliedAt: null,
           userInteractionCount: 0,
           assistantTurnCompletedCount: 0,
+          micDeniedAt: null,
         });
       }
       setError(null);
@@ -1593,7 +1638,7 @@ export function useLiveDuplexVoice(
       ) {
         setStatus('error');
         setErrorCode('mic_unavailable');
-        setError('Microphone capture is not available in this environment.');
+        setError(resolveLiveVoiceErrorMessage('mic_unavailable'));
         return;
       }
 
@@ -1683,11 +1728,11 @@ export function useLiveDuplexVoice(
             active: true,
             outputId: cur.outputId,
             kind: cur.kind,
-            title: cur.title || cur.document?.title || 'Interactive App',
+            title: cur.title || cur.document?.title || t('managed.deliverable.fallbackAppTitle'),
             cards: ready.map((d) => ({
               outputId: d.outputId,
               kind: d.kind,
-              title: d.title || d.document?.title || 'Interactive Card',
+              title: d.title || d.document?.title || t('managed.deliverable.fallbackCardTitle'),
             })),
           });
         } else {
@@ -2085,7 +2130,7 @@ export function useLiveDuplexVoice(
           if (!mountedRef.current) return;
           setStatus('error');
           setErrorCode('audiocontext_failed');
-          setError(err instanceof Error ? err.message : 'Failed to initialize AudioContext.');
+          setError(resolveLiveVoiceErrorMessage('audiocontext_failed'));
           return;
         }
 
@@ -2187,7 +2232,7 @@ export function useLiveDuplexVoice(
           if (silentModeRef.current) {
             sendJsonSafe({ type: 'audio.mute_output', muted: true });
           }
-          if (bootstrapActiveRef.current) {
+          if (bootstrapActiveRef.current && transportModeRef.current !== 'webrtc') {
             sendJsonSafe({ type: 'bootstrap.audio_ready' });
           }
           if (transportModeRef.current === 'websocket') {
@@ -2339,7 +2384,14 @@ export function useLiveDuplexVoice(
               setPreferredLiveVoice(msg.voice.trim());
             }
             sendClientAudioDiag('live_ready', `transport=${confirmedTransport}`);
-            if (bootstrapActiveRef.current) {
+            if (
+              shouldSendBootstrapAudioReady({
+                bootstrapActive: bootstrapActiveRef.current,
+                transport: confirmedTransport,
+                liveReady: upstreamReadyRef.current,
+                webrtcReadyToListen: webrtcReadyToListenRef.current,
+              })
+            ) {
               sendJsonSafe({ type: 'bootstrap.audio_ready' });
             }
             return;
@@ -2812,12 +2864,14 @@ export function useLiveDuplexVoice(
       }
 
       let stream: MediaStream;
+      let micUnavailable = false;
       try {
         if (
           typeof navigator === 'undefined' ||
           !navigator.mediaDevices?.getUserMedia
         ) {
-          throw new Error('Microphone capture is not available in this environment.');
+          micUnavailable = true;
+          throw new Error('mic_unavailable');
         }
         if (claimedPrewarm && !claimedPrewarm.cancelled) {
           stream = claimedPrewarm.stream ?? (await claimedPrewarm.promise);
@@ -2826,21 +2880,26 @@ export function useLiveDuplexVoice(
             audio: { ...LIVE_MIC_AUDIO_CONSTRAINTS },
           });
         }
-      } catch (err) {
+      } catch (_err) {
         if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
         if (isBootstrapStart) {
           // Graceful degradation when mic permission is denied or unavailable during first-boot:
           // preserve the open Live WebSocket, speaker audio output, and subtitles so the user
           // hears the greeting and can reply via the bottom capsule composer without getting stuck.
           sendClientAudioDiag('mic_denied_bootstrap_fallback');
+          setBootstrapSignal((prev) => ({
+            ...prev,
+            micDeniedAt: Date.now(),
+          }));
           ensureVocalMeterStarted();
-          void activateWebSocketFallback('bootstrap_mic_denied', useWebRtcPrimary);
+          await activateWebSocketFallback('bootstrap_mic_denied', useWebRtcPrimary);
           return;
         }
         releaseAllResources();
         setStatus('error');
-        setErrorCode('mic_permission_denied');
-        setError(err instanceof Error ? err.message : 'Microphone permission was denied.');
+        const nextCode = micUnavailable ? 'mic_unavailable' : 'mic_permission_denied';
+        setErrorCode(nextCode);
+        setError(resolveLiveVoiceErrorMessage(nextCode));
         return;
       }
 
@@ -3026,6 +3085,17 @@ export function useLiveDuplexVoice(
               isOutputCurrentlyActive() ? 'speaking' : prev === 'error' ? prev : 'listening',
             );
             if (renegotiated) return;
+            if (
+              shouldSendBootstrapAudioReady({
+                bootstrapActive: bootstrapActiveRef.current,
+                transport: transportModeRef.current,
+                liveReady: upstreamReadyRef.current,
+                webrtcReadyToListen: webrtcReadyToListenRef.current,
+                renegotiated,
+              })
+            ) {
+              sendJsonSafe({ type: 'bootstrap.audio_ready' });
+            }
             const bridge = webrtcPreRollBridgeRef.current;
             if (!bridge) return;
             const sender = webrtcClientRef.current?.getAudioSender() ?? null;
@@ -3120,11 +3190,11 @@ export function useLiveDuplexVoice(
               active: true,
               outputId: cur.outputId,
               kind: cur.kind,
-              title: cur.title || cur.document?.title || 'Interactive App',
+              title: cur.title || cur.document?.title || t('managed.deliverable.fallbackAppTitle'),
               cards: ready.map((d) => ({
                 outputId: d.outputId,
                 kind: d.kind,
-                title: d.title || d.document?.title || 'Interactive Card',
+                title: d.title || d.document?.title || t('managed.deliverable.fallbackCardTitle'),
               })),
             }),
           );
@@ -3339,6 +3409,11 @@ export function useLiveDuplexVoice(
   const active =
     status === 'connecting' || status === 'listening' || status === 'speaking';
 
+  const localizedError =
+    errorCode && VOICE_ERROR_CODE_TO_KEY[errorCode]
+      ? resolveLiveVoiceErrorMessage(errorCode, error ?? undefined, locale)
+      : error;
+
   return useMemo(
     () => ({
       status,
@@ -3354,7 +3429,7 @@ export function useLiveDuplexVoice(
       clearLiveOutput,
       recentToolCall,
       liveActivityPhase,
-      error,
+      error: localizedError,
       errorCode,
       playbackBlocked,
       resumeBlockedAudio,
@@ -3392,12 +3467,12 @@ export function useLiveDuplexVoice(
       caption,
       clearLiveOutput,
       completeBootstrap,
-      error,
       errorCode,
       launchBootstrapMission,
       liveActivityPhase,
       liveOutput,
       liveSources,
+      localizedError,
       playbackBlocked,
       preferredModel,
       preferredVoice,

@@ -105,7 +105,7 @@ export function disposeLiveAudioElement(el: HTMLAudioElement | null): void {
   }
 }
 
-export interface WebRtcAudioPlaybackSinkOptions {
+interface WebRtcAudioPlaybackSinkOptions {
   onPlaybackBlockedChange?: (blocked: boolean, error?: unknown) => void;
 }
 
