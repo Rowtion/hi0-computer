@@ -594,6 +594,7 @@ export interface ManagedAgentHostDeps {
 
 export interface ManagedAgentHost {
   readonly tools: readonly FxAgentHostTool[];
+  isConfigured(): boolean;
   getStatus(): ManagedAgentStatusResponse;
   getProviders(): {
     ok: true;
@@ -3876,6 +3877,9 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
 
   return {
     tools: hybridTools,
+    isConfigured(): boolean {
+      return backend.isConfigured();
+    },
     getStatus(): ManagedAgentStatusResponse {
       return {
         ok: true,
