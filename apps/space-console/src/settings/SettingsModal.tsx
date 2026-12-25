@@ -1255,9 +1255,9 @@ export function SettingsModal({
                 {ENABLE_LEGACY_GUI_PREFS && currentRoute === 'appearance' ? (
                   <>
                     <div>
-                      <div className="hi0-macset__section-label">
+                      <h3 className="hi0-macset__section-label">
                         {t('settings.appearance.mode')}
-                      </div>
+                      </h3>
                       <div className="hi0-macset__group">
                         <RadioGroup.Root
                           className="hi0-macset__theme-grid"
