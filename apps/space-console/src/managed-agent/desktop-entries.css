@@ -40,6 +40,8 @@
   z-index: 2;
   cursor: grabbing;
   transform: scale(1.018);
+  transition: none;
+  will-change: transform;
 }
 
 .hi0-dcard-slot:has(.hi0-dcard__move-btn[data-open='true']) {
