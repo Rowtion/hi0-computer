@@ -31,7 +31,7 @@ import {
 import { registerHi0UiRenderers } from './hi0-ui-compiler-registry';
 import {
   collectDefaultHi0UiState,
-  compileStreamingHi0Ui,
+  createStreamingHi0UiCompiler,
   evaluateHi0UiExpression,
   formatHi0UiNumber,
   getHi0UiScopeState,
@@ -43,6 +43,7 @@ import {
   snapshotHi0UiDocumentWithState,
   subscribeHi0UiScope,
   syncHi0UiScopeDefaults,
+  type StreamingHi0UiCompiler,
   type Hi0UiActionButtonNode,
   type Hi0UiBarChartNode,
   type Hi0UiCalloutNode,
@@ -1947,6 +1948,7 @@ export function IntelligentUiMarkdownBlock({
   const hasCompiledNonEmptyRef = useRef<boolean>(rawCode.trim().length > 0);
   const lastBlockKeyRef = useRef<string>(blockKey);
   const lastValidDocRef = useRef<Hi0UiDocument | null>(null);
+  const compilerRef = useRef<StreamingHi0UiCompiler | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const latestRawCodeRef = useRef<string>(rawCode);
   latestRawCodeRef.current = rawCode;
@@ -1956,6 +1958,7 @@ export function IntelligentUiMarkdownBlock({
     hasCompiledNonEmptyRef.current = rawCode.trim().length > 0;
     lastCompileAtRef.current = rawCode.trim().length > 0 ? Date.now() : 0;
     lastValidDocRef.current = null;
+    compilerRef.current?.reset();
   }
 
   const isFirstNonEmpty = !hasCompiledNonEmptyRef.current && rawCode.trim().length > 0;
@@ -2021,14 +2024,22 @@ export function IntelligentUiMarkdownBlock({
         clearTimeout(timerRef.current);
         timerRef.current = null;
       }
+      compilerRef.current?.reset();
+      compilerRef.current = null;
     },
     [],
   );
 
-  const compiled = useMemo(
-    () => compileStreamingHi0Ui(effectiveRawCode, { fenceClosed }),
-    [effectiveRawCode, fenceClosed],
-  );
+  const compiled = useMemo(() => {
+    if (!compilerRef.current) {
+      compilerRef.current = createStreamingHi0UiCompiler();
+    }
+    const result = compilerRef.current.compile(effectiveRawCode, { fenceClosed });
+    if (fenceClosed) {
+      compilerRef.current.reset();
+    }
+    return result;
+  }, [effectiveRawCode, fenceClosed]);
 
   if (compiled.ok && compiled.document) {
     lastValidDocRef.current = compiled.document;

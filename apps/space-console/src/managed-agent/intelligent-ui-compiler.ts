@@ -7,7 +7,7 @@
 
 import {
   cleanStateKey,
-  compileStreamingHi0Ui,
+  createStreamingHi0UiCompiler,
   type Hi0UiDocument,
   type Hi0UiNode,
   type Hi0UiStateMap,
@@ -337,6 +337,6 @@ export function resetHi0UiStateStoreForTest(): void {
 }
 
 registerHi0UiCompiler({
-  compileStreamingHi0Ui,
+  createStreamingHi0UiCompiler,
   resolveInlineHi0UiScopeKey,
 });

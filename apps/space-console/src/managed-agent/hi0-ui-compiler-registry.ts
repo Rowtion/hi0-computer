@@ -1,6 +1,6 @@
 import type { ComponentProps, ComponentType } from 'react';
 import type {
-  compileStreamingHi0Ui as compileStreamingHi0UiFn,
+  createStreamingHi0UiCompiler as createStreamingHi0UiCompilerFn,
   resolveInlineHi0UiScopeKey as resolveInlineHi0UiScopeKeyFn,
 } from './intelligent-ui-compiler';
 import type {
@@ -10,7 +10,7 @@ import type {
 } from './IntelligentUiRenderer';
 
 export interface RegisteredHi0UiCompiler {
-  compileStreamingHi0Ui: typeof compileStreamingHi0UiFn;
+  createStreamingHi0UiCompiler: typeof createStreamingHi0UiCompilerFn;
   resolveInlineHi0UiScopeKey: typeof resolveInlineHi0UiScopeKeyFn;
 }
 

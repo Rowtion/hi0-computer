@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { getEventListeners } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
@@ -399,5 +400,304 @@ test('downloadSingleStream, downloadParallelRanges, and checkForHi0Update tunnel
     httpsServer.closeAllConnections();
     await new Promise<void>((resolve) => httpsServer.close(() => resolve()));
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('resolveProxyUrlForTarget and createProxyAwareFetch honor ALL_PROXY fallback and NO_PROXY bypass', async () => {
+  assert.equal(
+    resolveProxyUrlForTarget('http://example.com/file', {
+      ALL_PROXY: 'http://all-proxy.internal:8080',
+    }),
+    'http://all-proxy.internal:8080/',
+  );
+  assert.equal(
+    resolveProxyUrlForTarget('https://example.com/file', {
+      ALL_PROXY: 'http://all-proxy.internal:8080',
+    }),
+    'http://all-proxy.internal:8080/',
+  );
+  assert.equal(
+    resolveProxyUrlForTarget('https://example.com/file', {
+      HTTPS_PROXY: '   ',
+      all_proxy: 'http://lower-all.internal:8081',
+    }),
+    'http://lower-all.internal:8081/',
+  );
+  assert.equal(
+    resolveProxyUrlForTarget('https://example.com/file', {
+      HTTPS_PROXY: 'http://specific.internal:8443',
+      ALL_PROXY: 'http://all-proxy.internal:8080',
+    }),
+    'http://specific.internal:8443/',
+  );
+  assert.equal(
+    resolveProxyUrlForTarget('https://example.com/file', {
+      ALL_PROXY: 'http://all-proxy.internal:8080',
+      NO_PROXY: 'example.com',
+    }),
+    null,
+  );
+  assert.equal(
+    resolveProxyUrlForTarget('https://example.com/file', {
+      ALL_PROXY: 'socks5://127.0.0.1:1080',
+    }),
+    null,
+  );
+
+  const root = mkdtempSync(join(tmpdir(), 'hi0-proxy-all-'));
+  const { key, cert } = createSelfSignedCert(root);
+  const payload = Buffer.from('all-proxy-ok', 'utf8');
+  const httpServer = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end(payload);
+  });
+  const httpsServer = https.createServer({ key, cert }, (_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end(payload);
+  });
+  await Promise.all([
+    new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', () => resolve())),
+    new Promise<void>((resolve) => httpsServer.listen(0, '127.0.0.1', () => resolve())),
+  ]);
+  const httpPort = (httpServer.address() as net.AddressInfo).port;
+  const httpsPort = (httpsServer.address() as net.AddressInfo).port;
+  const proxy = await startTestProxy();
+
+  try {
+    const fetchWithAllProxy = createProxyAwareFetch({
+      env: { HTTP_PROXY: '', HTTPS_PROXY: '', ALL_PROXY: proxy.proxyUrl },
+      tlsOptions: { ca: cert },
+    });
+
+    const httpRes = await fetchWithAllProxy(`http://127.0.0.1:${httpPort}/hello`);
+    assert.equal(await httpRes.text(), 'all-proxy-ok');
+    assert.ok(proxy.httpRequests.some((r) => r.includes('/hello')));
+
+    const httpsRes = await fetchWithAllProxy(`https://127.0.0.1:${httpsPort}/hello`);
+    assert.equal(await httpsRes.text(), 'all-proxy-ok');
+    assert.ok(proxy.connectTargets.includes(`127.0.0.1:${httpsPort}`));
+
+    proxy.httpRequests.length = 0;
+    proxy.connectTargets.length = 0;
+    const fetchWithNoProxy = createProxyAwareFetch({
+      env: { ALL_PROXY: proxy.proxyUrl, NO_PROXY: '127.0.0.1' },
+      tlsOptions: { ca: cert },
+    });
+    const directHttp = await fetchWithNoProxy(`http://127.0.0.1:${httpPort}/direct`);
+    assert.equal(await directHttp.text(), 'all-proxy-ok');
+    assert.equal(proxy.httpRequests.length, 0);
+  } finally {
+    await proxy.close();
+    httpServer.closeAllConnections();
+    httpsServer.closeAllConnections();
+    await Promise.all([
+      new Promise<void>((resolve) => httpServer.close(() => resolve())),
+      new Promise<void>((resolve) => httpsServer.close(() => resolve())),
+    ]);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('proxied HTTP and HTTPS responses abort stalled res.json() and downloadParallelRanges and detach abort listeners', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-proxy-abort-'));
+  const { key, cert } = createSelfSignedCert(root);
+  const fullPayload = Buffer.alloc(32 * 1024, 0x63);
+
+  const createStallingHandler = () => (req: http.IncomingMessage, res: http.ServerResponse) => {
+    const urlPath = req.url ?? '/';
+    if (urlPath === '/stalled.json') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.write('{"partial":');
+      // Intentionally stall before ending the response body.
+      return;
+    }
+    if (urlPath === '/empty') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    if (urlPath === '/ok.json') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{"ok":true}');
+      return;
+    }
+    if (req.method === 'HEAD') {
+      res.writeHead(200, {
+        'Accept-Ranges': 'bytes',
+        'Content-Length': String(fullPayload.byteLength),
+      });
+      res.end();
+      return;
+    }
+    const range = req.headers.range;
+    if (range) {
+      const m = /^bytes=(\d+)-(\d*)$/.exec(range);
+      if (m) {
+        const start = Number(m[1]);
+        const end = m[2] ? Math.min(fullPayload.byteLength - 1, Number(m[2])) : fullPayload.byteLength - 1;
+        const slice = fullPayload.subarray(start, end + 1);
+        res.writeHead(206, {
+          'Accept-Ranges': 'bytes',
+          'Content-Range': `bytes ${start}-${end}/${fullPayload.byteLength}`,
+          'Content-Length': String(slice.byteLength),
+        });
+        res.write(slice.subarray(0, 64));
+        // Intentionally stall mid-chunk after sending headers and partial bytes.
+        return;
+      }
+    }
+    res.writeHead(200, { 'Content-Length': String(fullPayload.byteLength) });
+    res.end(fullPayload);
+  };
+
+  const httpServer = http.createServer(createStallingHandler());
+  const httpsServer = https.createServer({ key, cert }, createStallingHandler());
+  await Promise.all([
+    new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', () => resolve())),
+    new Promise<void>((resolve) => httpsServer.listen(0, '127.0.0.1', () => resolve())),
+  ]);
+  const httpPort = (httpServer.address() as net.AddressInfo).port;
+  const httpsPort = (httpsServer.address() as net.AddressInfo).port;
+  const proxy = await startTestProxy();
+
+  try {
+    const fetchViaProxy = createProxyAwareFetch({
+      env: { HTTP_PROXY: proxy.proxyUrl, HTTPS_PROXY: proxy.proxyUrl },
+      tlsOptions: { ca: cert },
+    });
+
+    for (const baseUrl of [`http://127.0.0.1:${httpPort}`, `https://127.0.0.1:${httpsPort}`]) {
+      // 1. Stalled res.json() rejects promptly when signal aborts post-headers
+      const jsonCtrl = new AbortController();
+      const jsonRes = await fetchViaProxy(`${baseUrl}/stalled.json`, { signal: jsonCtrl.signal });
+      assert.equal(jsonRes.status, 200);
+      const abortTimer = setTimeout(() => jsonCtrl.abort(new Error('stalled json timeout')), 60);
+      const startedAt = Date.now();
+      try {
+        await assert.rejects(
+          () => jsonRes.json(),
+          (err: unknown) => err instanceof Error && err.message.includes('stalled json timeout'),
+        );
+      } finally {
+        clearTimeout(abortTimer);
+      }
+      assert.ok(Date.now() - startedAt < 2000, `expected ${baseUrl} stalled json to abort promptly`);
+      assert.equal(getEventListeners(jsonCtrl.signal, 'abort').length, 0);
+
+      // 2. downloadParallelRanges aborts promptly on stalled proxied 206 range body
+      const dlDest = join(root, baseUrl.startsWith('https') ? 'stalled-https.bin' : 'stalled-http.bin');
+      const dlStartedAt = Date.now();
+      await assert.rejects(
+        () =>
+          downloadParallelRanges({
+            url: `${baseUrl}/range.bin`,
+            destPath: dlDest,
+            minParallelBytes: 16 * 1024,
+            chunkSizeBytes: 16 * 1024,
+            concurrency: 2,
+            maxChunkRetries: 1,
+            stallTimeoutMs: 120,
+            fetchFn: fetchViaProxy,
+          }),
+        /stalled|aborted|timed out|Incomplete/i,
+      );
+      assert.ok(Date.now() - dlStartedAt < 3000, `expected ${baseUrl} stalled downloadParallelRanges to fail promptly`);
+
+      // 3. Completed body and no-body (HEAD / 204) responses detach abort listeners
+      const sharedCtrl = new AbortController();
+      const headRes = await fetchViaProxy(`${baseUrl}/range.bin`, {
+        method: 'HEAD',
+        signal: sharedCtrl.signal,
+      });
+      assert.equal(headRes.status, 200);
+      assert.equal(getEventListeners(sharedCtrl.signal, 'abort').length, 0);
+
+      const emptyRes = await fetchViaProxy(`${baseUrl}/empty`, { signal: sharedCtrl.signal });
+      assert.equal(emptyRes.status, 204);
+      assert.equal(getEventListeners(sharedCtrl.signal, 'abort').length, 0);
+
+      const okRes = await fetchViaProxy(`${baseUrl}/ok.json`, { signal: sharedCtrl.signal });
+      assert.deepEqual(await okRes.json(), { ok: true });
+      assert.equal(getEventListeners(sharedCtrl.signal, 'abort').length, 0);
+    }
+  } finally {
+    await proxy.close();
+    httpServer.closeAllConnections();
+    httpsServer.closeAllConnections();
+    await Promise.all([
+      new Promise<void>((resolve) => httpServer.close(() => resolve())),
+      new Promise<void>((resolve) => httpsServer.close(() => resolve())),
+    ]);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('HTTPS CONNECT guards immediate tunnel socket resets and preserves coalesced head bytes', async () => {
+  const uncaught: unknown[] = [];
+  const onUncaught = (err: unknown) => uncaught.push(err);
+  process.on('uncaughtException', onUncaught);
+
+  // 1. Raw TCP proxy that replies 200 Connection Established and immediately sends TCP RST
+  const resetProxyServer = net.createServer((socket) => {
+    socket.once('data', () => {
+      socket.write('HTTP/1.1 200 Connection Established\r\n\r\n', () => {
+        socket.resetAndDestroy();
+      });
+    });
+  });
+  await new Promise<void>((resolve) => resetProxyServer.listen(0, '127.0.0.1', () => resolve()));
+  const resetProxyPort = (resetProxyServer.address() as net.AddressInfo).port;
+
+  // 2. Raw TCP proxy that coalesces a TLS fatal handshake_failure alert in the same write as 200 Connection Established
+  const tlsFatalHandshakeFailureAlert = Buffer.from([0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28]);
+  const headSockets = new Set<net.Socket>();
+  const headProxyServer = net.createServer((socket) => {
+    headSockets.add(socket);
+    socket.once('close', () => headSockets.delete(socket));
+    socket.once('data', () => {
+      socket.write(
+        Buffer.concat([
+          Buffer.from('HTTP/1.1 200 Connection Established\r\n\r\n', 'ascii'),
+          tlsFatalHandshakeFailureAlert,
+        ]),
+      );
+      // Keep the socket open so the test fails/times out if head bytes were dropped instead of unshifted.
+    });
+  });
+  await new Promise<void>((resolve) => headProxyServer.listen(0, '127.0.0.1', () => resolve()));
+  const headProxyPort = (headProxyServer.address() as net.AddressInfo).port;
+
+  try {
+    const fetchViaResetProxy = createProxyAwareFetch({
+      env: { HTTPS_PROXY: `http://127.0.0.1:${resetProxyPort}` },
+    });
+    await assert.rejects(() => fetchViaResetProxy('https://127.0.0.1:4443/reset-test'), Error);
+
+    const fetchViaHeadProxy = createProxyAwareFetch({
+      env: { HTTPS_PROXY: `http://127.0.0.1:${headProxyPort}` },
+    });
+    const headCtrl = new AbortController();
+    const headTimeout = setTimeout(() => headCtrl.abort(new Error('CONNECT head bytes were dropped')), 1500);
+    try {
+      await assert.rejects(
+        () => fetchViaHeadProxy('https://127.0.0.1:4443/head-test', { signal: headCtrl.signal }),
+        (err: unknown) =>
+          err instanceof Error && !err.message.includes('CONNECT head bytes were dropped'),
+      );
+    } finally {
+      clearTimeout(headTimeout);
+    }
+
+    assert.deepEqual(uncaught, [], 'expected no uncaught exceptions from CONNECT tunnel reset');
+  } finally {
+    process.off('uncaughtException', onUncaught);
+    for (const sock of headSockets) {
+      sock.destroy();
+    }
+    headSockets.clear();
+    await Promise.all([
+      new Promise<void>((resolve) => resetProxyServer.close(() => resolve())),
+      new Promise<void>((resolve) => headProxyServer.close(() => resolve())),
+    ]);
   }
 });

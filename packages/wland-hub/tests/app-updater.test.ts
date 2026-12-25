@@ -26,7 +26,12 @@ import {
   type WindowsUpdateHandoffManifest,
 } from '../src/app-updater.js';
 import { createHubServer } from '../src/server.js';
-import { checkForHi0Update, clearUpdateCheckCache } from '../src/update-checker.js';
+import {
+  checkForHi0Update,
+  clearUpdateCheckCache,
+  DEFAULT_UPDATE_MANIFEST_URL,
+} from '../src/update-checker.js';
+import { generateUpdateSigningKeyPair, signReleaseManifest } from '../src/update-signature.js';
 
 function sha256Hex(buf: Buffer): string {
   return createHash('sha256').update(buf).digest('hex');
@@ -179,6 +184,207 @@ test('checkForHi0Update reads R2 latest.json manifest with sha256 and falls back
     fallbackRes.downloadUrl,
     'https://github.com/Rowtion/hi0/releases/download/v0.1.4/Hi0-0.1.4.dmg',
   );
+
+  // Fallback test when manifest times out (must allocate a fresh AbortController for GitHub API)
+  const timeoutFallbackFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    if (url.includes('latest.json')) {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener(
+          'abort',
+          () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })),
+          { once: true },
+        );
+      });
+    }
+    assert.equal(init?.signal?.aborted, false, 'GitHub API fallback must not receive an aborted signal');
+    return new Response(
+      JSON.stringify([
+        {
+          tag_name: 'v0.1.5',
+          name: 'Hi0 v0.1.5',
+          draft: false,
+          html_url: 'https://github.com/Rowtion/hi0/releases/tag/v0.1.5',
+          assets: [
+            {
+              name: 'Hi0-0.1.5.dmg',
+              browser_download_url: 'https://github.com/Rowtion/hi0/releases/download/v0.1.5/Hi0-0.1.5.dmg',
+            },
+          ],
+        },
+      ]),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  }) as unknown as typeof fetch;
+
+  const timeoutFallbackRes = await checkForHi0Update({
+    currentVersion: '0.1.2',
+    force: true,
+    platform: 'darwin',
+    arch: 'arm64',
+    requestTimeoutMs: 25,
+    fetchImpl: timeoutFallbackFetch,
+  });
+  assert.equal(timeoutFallbackRes.ok, true);
+  assert.equal(timeoutFallbackRes.source, 'github-api');
+  assert.equal(timeoutFallbackRes.latestVersion, '0.1.5');
+  assert.equal(
+    timeoutFallbackRes.downloadUrl,
+    'https://github.com/Rowtion/hi0/releases/download/v0.1.5/Hi0-0.1.5.dmg',
+  );
+});
+
+test('POST /api/system/update-download fails over from custom mirror outage to DEFAULT_UPDATE_MANIFEST_URL and fails closed on forged mirror signatures', async () => {
+  const prevMirror = process.env.HI0_UPDATE_MIRROR_URL;
+  const prevEnvKey = process.env.HI0_UPDATE_PUBLIC_KEY;
+  const root = mkdtempSync(join(tmpdir(), 'hi0-hub-mirror-failover-'));
+  const targetApp = createFakeAppBundle(root, 'Hi0.app');
+  const kp = generateUpdateSigningKeyPair();
+  const signedManifest = signReleaseManifest(
+    {
+      version: '0.5.0',
+      releaseName: 'Hi0 v0.5.0',
+      releaseUrl: 'https://github.com/Rowtion/hi0-computer/releases/tag/v0.5.0',
+      platforms: {
+        'darwin-arm64': {
+          url: 'https://dl.hi0.app/releases/v0.5.0/Hi0-0.5.0-arm64.dmg',
+          sha256: 'c'.repeat(64),
+          sizeBytes: 60_000_000,
+        },
+      },
+    },
+    kp.privateKeyPem,
+  );
+  const mirrorManifestUrl = 'https://mirror.corp.example.com/hi0/releases/latest.json';
+
+  try {
+    process.env.HI0_UPDATE_MIRROR_URL = 'https://mirror.corp.example.com/hi0';
+    process.env.HI0_UPDATE_PUBLIC_KEY = kp.publicKeyBase64;
+    clearUpdateCheckCache();
+
+    let startDownloadCalls = 0;
+    const updater = new MacAppUpdater({
+      cacheDir: join(root, 'cache'),
+      targetAppPath: targetApp,
+      shellPid: 42424,
+      platform: 'darwin',
+    });
+    updater.startDownload = (opts) => {
+      startDownloadCalls += 1;
+      return {
+        phase: 'downloading',
+        targetVersion: opts.version,
+        downloadedBytes: 0,
+        totalBytes: opts.sizeBytes ?? 0,
+        percent: 0,
+        speedBps: 0,
+        stagedAppPath: null,
+        error: null,
+        updatedAt: Date.now(),
+      };
+    };
+
+    // 1. Custom mirror returns 503 -> checkForHi0Update fails over to signed DEFAULT_UPDATE_MANIFEST_URL -> HTTP 200
+    const failoverUrls: string[] = [];
+    const hubFailover = await createHubServer({
+      port: 0,
+      appUpdater: updater,
+      checkForUpdate: (opts) =>
+        checkForHi0Update({
+          ...opts,
+          currentVersion: '0.4.0',
+          platform: 'darwin',
+          arch: 'arm64',
+          fetchImpl: (async (input: string | URL | Request) => {
+            const url = String(input);
+            failoverUrls.push(url);
+            if (url === mirrorManifestUrl) {
+              return new Response('mirror unavailable', { status: 503 });
+            }
+            assert.equal(url, DEFAULT_UPDATE_MANIFEST_URL);
+            return new Response(JSON.stringify(signedManifest), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }) as unknown as typeof fetch,
+        }),
+    });
+    try {
+      const res = await fetch(`http://127.0.0.1:${hubFailover.port}/api/system/update-download`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Hi0-Session-Token': hubFailover.sessionToken,
+        },
+        body: JSON.stringify({}),
+      });
+      assert.equal(res.status, 200);
+      assert.equal(startDownloadCalls, 1);
+      assert.deepEqual(failoverUrls, [mirrorManifestUrl, DEFAULT_UPDATE_MANIFEST_URL]);
+    } finally {
+      await hubFailover.close();
+    }
+
+    // 2. Custom mirror returns forged signature -> fails closed without fetching DEFAULT_UPDATE_MANIFEST_URL -> HTTP 400
+    startDownloadCalls = 0;
+    const forgedUrls: string[] = [];
+    const hubForged = await createHubServer({
+      port: 0,
+      appUpdater: updater,
+      checkForUpdate: (opts) =>
+        checkForHi0Update({
+          ...opts,
+          currentVersion: '0.4.0',
+          platform: 'darwin',
+          arch: 'arm64',
+          fetchImpl: (async (input: string | URL | Request) => {
+            const url = String(input);
+            forgedUrls.push(url);
+            return new Response(
+              JSON.stringify({
+                ...signedManifest,
+                signature: 'forged-invalid-signature',
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }) as unknown as typeof fetch,
+        }),
+    });
+    try {
+      const res = await fetch(`http://127.0.0.1:${hubForged.port}/api/system/update-download`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Hi0-Session-Token': hubForged.sessionToken,
+        },
+        body: JSON.stringify({}),
+      });
+      assert.equal(res.status, 400);
+      const body = (await res.json()) as { ok: boolean; error?: string };
+      assert.equal(body.ok, false);
+      assert.match(body.error ?? '', /signature/i);
+      assert.equal(startDownloadCalls, 0);
+      assert.ok(forgedUrls.length >= 1);
+      assert.ok(
+        forgedUrls.every((u) => u === mirrorManifestUrl),
+        'forged mirror signature must fail closed without failing over to default manifest',
+      );
+    } finally {
+      await hubForged.close();
+    }
+  } finally {
+    if (prevMirror === undefined) {
+      delete process.env.HI0_UPDATE_MIRROR_URL;
+    } else {
+      process.env.HI0_UPDATE_MIRROR_URL = prevMirror;
+    }
+    if (prevEnvKey === undefined) {
+      delete process.env.HI0_UPDATE_PUBLIC_KEY;
+    } else {
+      process.env.HI0_UPDATE_PUBLIC_KEY = prevEnvKey;
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('MacAppUpdater downloads, verifies SHA-256 + codesign TeamID + spctl, and spawns atomic swap script', async () => {
@@ -451,16 +657,13 @@ test('POST /api/system/update-download fails closed with HTTP 400 when an update
       return {
         phase: 'downloading',
         targetVersion: opts.version,
-        downloadUrl: opts.downloadUrl,
         downloadedBytes: 0,
         totalBytes: opts.sizeBytes ?? 0,
         percent: 0,
         speedBps: 0,
-        etaSec: null,
         stagedAppPath: null,
         error: null,
-        canSelfUpdate: true,
-        unsupportedReason: null,
+        updatedAt: Date.now(),
       };
     };
 

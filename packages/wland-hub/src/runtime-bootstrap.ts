@@ -157,7 +157,7 @@ export interface RuntimeBootstrapDriver {
   ensureSystemStarted(signal?: AbortSignal): Promise<void>;
   hasImage(imageRef?: string): Promise<boolean>;
   loadImageArchive(tarPath: string, signal?: AbortSignal): Promise<void>;
-  status?: () => Promise<{ vmRunning: boolean; waylandReady: boolean; lifecycleState?: string }>;
+  isPaused?: () => boolean;
   ensureRunning(): Promise<{ vmRunning: boolean; waylandReady: boolean }>;
   /** Optional reset hook used after upgrading an existing local runtime image so the running container is recreated. */
   reset?(): Promise<{ vmRunning: boolean; waylandReady: boolean }>;
@@ -1758,20 +1758,17 @@ export class RuntimeBootstrapManager {
     //    unless the driver already swaps instances atomically during loadImageArchive().
     this.patch({ phase: 'starting_vm', speedBps: 0, etaSec: null });
     try {
-      if (!opts.forceRetry && !upgradingExistingImage && this.driver.status) {
-        const currentSt = await this.driver.status().catch(() => null);
-        if (currentSt?.lifecycleState === 'paused') {
-          this.patch({
-            phase: 'ready',
-            ready: true,
-            imagePresent: true,
-            percent: 100,
-            error: null,
-            errorCode: null,
-            canRetry: false,
-          });
-          return this.getSnapshot();
-        }
+      if (!opts.forceRetry && !upgradingExistingImage && this.driver.isPaused?.()) {
+        this.patch({
+          phase: 'ready',
+          ready: true,
+          imagePresent: true,
+          percent: 100,
+          error: null,
+          errorCode: null,
+          canRetry: false,
+        });
+        return this.getSnapshot();
       }
       const vmStatus =
         upgradingExistingImage && this.driver.reset && !this.driver.swapsInstanceOnImport
