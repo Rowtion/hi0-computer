@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import test from 'node:test';
 import { createContext, runInContext } from 'node:vm';
@@ -17,11 +18,30 @@ import {
 } from '../src/mcp-runtime.js';
 import {
   buildObserveHelperKey,
+  buildSensitiveRectsProbeExpression,
+  CDP_NAVIGATE_SETTLE_EXPRESSION,
+  CDP_NAVIGATE_SETTLE_HELPER_KEY,
+  CDP_POST_ACTION_SETTLE_EXPRESSION,
+  CDP_POST_ACTION_SETTLE_HELPER_KEY,
+  CDP_WAIT_CONDITION_EXPRESSION,
+  CDP_WAIT_CONDITION_HELPER_KEY,
   OBSERVE_EXPRESSION,
   OBSERVE_HELPER_KEY,
   SCROLL_REF_INTO_VIEW_EXPRESSION,
+  SCROLL_REF_INTO_VIEW_HELPER_KEY,
+  SENSITIVE_RECTS_PROBE_EXPRESSION,
+  SENSITIVE_RECTS_PROBE_HELPER_KEY,
 } from '../src/runtime/cdp-dom-engine.js';
 import { createGuiSnapshotStore } from '../src/runtime/gui-snapshot-store.js';
+import {
+  buildCdpHelperKey,
+  buildCheckSecretAndClearActiveFieldExpr,
+  buildDetectDomSecretFieldExpr,
+  CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_EXPRESSION,
+  CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_HELPER_KEY,
+  DETECT_DOM_SECRET_FIELD_EXPRESSION,
+  DETECT_DOM_SECRET_FIELD_HELPER_KEY,
+} from '../src/ui-commitment-guard.js';
 import { AppleContainerVmDriver, type CdpBatchCommand } from '../src/vm-driver.js';
 
 function makeBaseVm(overrides: Partial<McpVmController> = {}): McpVmController {
@@ -1156,6 +1176,12 @@ type FakeDomEl = {
   ownerDocument: FakeDomRoot;
   shadowRoot?: FakeDomRoot;
   contentDocument?: FakeDomRoot;
+  href?: string;
+  value?: string;
+  labels?: FakeDomEl[];
+  closest?: (sel: string) => FakeDomEl | null;
+  querySelector?: (sel: string) => FakeDomEl | null;
+  previousElementSibling?: FakeDomEl | null;
   getAttribute: (attr: string) => string | null;
   hasAttribute: (attr: string) => boolean;
   getBoundingClientRect: () => { left: number; top: number; right: number; bottom: number; width: number; height: number };
@@ -1173,7 +1199,7 @@ type FakeDomRoot = {
   starQueryCount: number;
   querySelector: (sel: string) => FakeDomEl | null;
   querySelectorAll: (sel: string) => FakeDomEl[];
-  getElementById: () => null;
+  getElementById: (id: string) => FakeDomEl | null;
 };
 
 function makeFakeEl(opts: {
@@ -1181,7 +1207,15 @@ function makeFakeEl(opts: {
   id?: string;
   textContent: string;
   innerText?: string;
+  attrs?: Record<string, string>;
+  href?: string;
+  value?: string;
+  labels?: FakeDomEl[];
+  closest?: (sel: string) => FakeDomEl | null;
+  querySelector?: (sel: string) => FakeDomEl | null;
+  previousElementSibling?: FakeDomEl | null;
   onInnerTextRead?: () => void;
+  onRectRead?: () => void;
   childrenCount?: number;
   rect?: { left: number; top: number; width: number; height: number };
   ownerDocument: FakeDomRoot;
@@ -1191,6 +1225,7 @@ function makeFakeEl(opts: {
 }): FakeDomEl {
   const rect = opts.rect ?? { left: 10, top: 20, width: 100, height: 30 };
   const innerTextVal = opts.innerText ?? opts.textContent;
+  const attrs = opts.attrs ?? {};
   const el: FakeDomEl = {
     tagName: opts.tagName.toUpperCase(),
     id: opts.id ?? '',
@@ -1199,16 +1234,25 @@ function makeFakeEl(opts: {
     ownerDocument: opts.ownerDocument,
     ...(opts.shadowRoot ? { shadowRoot: opts.shadowRoot } : {}),
     ...(opts.contentDocument ? { contentDocument: opts.contentDocument } : {}),
-    getAttribute: () => null,
-    hasAttribute: () => false,
-    getBoundingClientRect: () => ({
-      left: rect.left,
-      top: rect.top,
-      right: rect.left + rect.width,
-      bottom: rect.top + rect.height,
-      width: rect.width,
-      height: rect.height,
-    }),
+    ...(opts.href !== undefined ? { href: opts.href } : {}),
+    ...(opts.value !== undefined ? { value: opts.value } : {}),
+    ...(opts.labels !== undefined ? { labels: opts.labels } : {}),
+    ...(opts.closest !== undefined ? { closest: opts.closest } : {}),
+    ...(opts.querySelector !== undefined ? { querySelector: opts.querySelector } : {}),
+    ...(opts.previousElementSibling !== undefined ? { previousElementSibling: opts.previousElementSibling } : {}),
+    getAttribute: (attr: string) => (Object.prototype.hasOwnProperty.call(attrs, attr) ? attrs[attr] : null),
+    hasAttribute: (attr: string) => Object.prototype.hasOwnProperty.call(attrs, attr),
+    getBoundingClientRect: () => {
+      opts.onRectRead?.();
+      return {
+        left: rect.left,
+        top: rect.top,
+        right: rect.left + rect.width,
+        bottom: rect.top + rect.height,
+        width: rect.width,
+        height: rect.height,
+      };
+    },
     getRootNode: () => opts.rootNode ?? opts.ownerDocument,
     get innerText() {
       opts.onInnerTextRead?.();
@@ -1255,7 +1299,20 @@ function runObserveInProcess(
   snapId: string,
   maxNodes: number,
   rawQuery?: string,
-): { nodes: Array<{ tag: string; role: string; text: string; x: number; y: number }>; [k: string]: unknown } {
+): {
+  nodes: Array<{
+    tag: string;
+    role: string;
+    name?: string;
+    text: string;
+    value?: string;
+    href?: string;
+    redacted?: boolean;
+    x: number;
+    y: number;
+  }>;
+  [k: string]: unknown;
+} {
   const fn = new Function(
     'window',
     'document',
@@ -1275,7 +1332,19 @@ function runObserveInProcess(
     snapId: string,
     maxNodes: number,
     rawQuery?: string,
-  ) => { nodes: Array<{ tag: string; role: string; text: string; x: number; y: number }> };
+  ) => {
+    nodes: Array<{
+      tag: string;
+      role: string;
+      name?: string;
+      text: string;
+      value?: string;
+      href?: string;
+      redacted?: boolean;
+      x: number;
+      y: number;
+    }>;
+  };
   return fn(snapId, maxNodes, rawQuery);
 }
 
@@ -1739,4 +1808,1122 @@ test('ui_observe caches versioned helper lazily per isolated world, recovers on 
   assert.equal(r5.ok, true);
   assert.equal(evalLog[evalLog.length - 1].contextId, undefined);
   assert.equal(mainWorldSandbox[OBSERVE_HELPER_KEY], undefined);
+});
+
+test('buildSensitiveRectsProbeExpression filters non-sensitive inputs before layout reads and avoids querySelectorAll("*")', () => {
+  type MockElement = {
+    tagName: string;
+    id: string;
+    attrs: Record<string, string>;
+    ownerDocument: MockRoot;
+    shadowRoot?: MockRoot;
+    contentDocument?: MockRoot;
+    hasAttribute: (name: string) => boolean;
+    getAttribute: (name: string) => string | null;
+    getBoundingClientRect: () => { left: number; top: number; width: number; height: number };
+  };
+  type MockRoot = {
+    ownerDocument: MockRoot | null;
+    defaultView?: {
+      getComputedStyle: (el: MockElement) => Record<string, string>;
+    };
+    querySelectorAll: (selector: string) => MockElement[];
+    createTreeWalker?: (root: MockRoot, whatToShow: number) => { nextNode: () => MockElement | null };
+  };
+
+  const styleReads: string[] = [];
+  const rectReads: string[] = [];
+  const selectorsQueried: string[] = [];
+
+  const makeMockEl = (opts: {
+    label: string;
+    tagName: string;
+    id?: string;
+    attrs?: Record<string, string>;
+    rect?: { left: number; top: number; width: number; height: number };
+    ownerDocument: MockRoot;
+    shadowRoot?: MockRoot;
+    contentDocument?: MockRoot;
+  }): MockElement => {
+    const attrs = opts.attrs ?? {};
+    const rect = opts.rect ?? { left: 10, top: 20, width: 120, height: 30 };
+    return {
+      tagName: opts.tagName,
+      id: opts.id ?? '',
+      attrs,
+      ownerDocument: opts.ownerDocument,
+      shadowRoot: opts.shadowRoot,
+      contentDocument: opts.contentDocument,
+      hasAttribute: (name: string) => Object.prototype.hasOwnProperty.call(attrs, name),
+      getAttribute: (name: string) => (Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name] : null),
+      getBoundingClientRect: () => {
+        rectReads.push(opts.label);
+        return rect;
+      },
+    };
+  };
+
+  const makeWalker = (nodes: MockElement[]) => {
+    let idx = 0;
+    return {
+      nextNode: () => (idx < nodes.length ? nodes[idx++] : null),
+    };
+  };
+
+  const topDoc: MockRoot = {
+    ownerDocument: null,
+    querySelectorAll: () => [],
+  };
+
+  const topWin = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    devicePixelRatio: 2,
+    scrollX: 15,
+    scrollY: 40,
+    getComputedStyle: (el: MockElement) => {
+      styleReads.push(el.id || el.attrs.name || el.tagName);
+      return { display: 'block', visibility: 'visible', borderLeftWidth: '2px', paddingLeft: '3px', borderTopWidth: '4px', paddingTop: '5px' };
+    },
+  };
+  topDoc.defaultView = topWin;
+
+  const ordinaryInputs: MockElement[] = [];
+  for (let i = 0; i < 250; i++) {
+    ordinaryInputs.push(
+      makeMockEl({
+        label: `checkbox-${i}`,
+        tagName: 'INPUT',
+        id: `cb-${i}`,
+        attrs: { type: 'checkbox' },
+        ownerDocument: topDoc,
+      }),
+    );
+  }
+  for (let i = 0; i < 20; i++) {
+    ordinaryInputs.push(
+      makeMockEl({
+        label: `text-${i}`,
+        tagName: 'INPUT',
+        id: `txt-${i}`,
+        attrs: { type: 'text', name: `field_${i}`, placeholder: `Enter value ${i}` },
+        ownerDocument: topDoc,
+      }),
+    );
+  }
+  // Non-editable input with data-hi0-secret must still be excluded before layout reads
+  const secretCheckbox = makeMockEl({
+    label: 'secret-checkbox',
+    tagName: 'INPUT',
+    id: 'secret-cb',
+    attrs: { type: 'checkbox', 'data-hi0-secret': '' },
+    ownerDocument: topDoc,
+  });
+  // Single sensitive password field in top document
+  const passwordInput = makeMockEl({
+    label: 'password-input',
+    tagName: 'INPUT',
+    id: 'user-pw',
+    attrs: { type: 'password' },
+    rect: { left: 100, top: 200, width: 180, height: 24 },
+    ownerDocument: topDoc,
+  });
+
+  const allTopMatched = [...ordinaryInputs, secretCheckbox, passwordInput];
+  topDoc.querySelectorAll = (sel: string) => {
+    selectorsQueried.push(sel);
+    assert.notEqual(sel, '*', 'Probe must not call querySelectorAll("*")');
+    return allTopMatched;
+  };
+  topDoc.createTreeWalker = (_root, whatToShow) => {
+    assert.equal(whatToShow, 1);
+    return makeWalker(allTopMatched);
+  };
+
+  const sandbox: Record<string, unknown> = {
+    window: topWin,
+    document: topDoc,
+    NodeFilter: { SHOW_ELEMENT: 1 },
+  };
+  createContext(sandbox);
+
+  const res = runInContext(buildSensitiveRectsProbeExpression(false), sandbox) as {
+    width: number;
+    height: number;
+    dpr: number;
+    sensitiveRects: Array<{ x: number; y: number; width: number; height: number }>;
+  };
+
+  assert.equal(res.width, 1280);
+  assert.equal(res.height, 800);
+  assert.equal(res.dpr, 2);
+  assert.deepEqual(structuredClone(res.sensitiveRects), [{ x: 200, y: 400, width: 360, height: 48 }]);
+  assert.deepEqual(styleReads, ['user-pw']);
+  assert.deepEqual(rectReads, ['password-input']);
+  assert.equal(selectorsQueried.length, 1);
+  assert.ok(selectorsQueried[0].includes(':not([type="checkbox" i])'));
+
+  // Verify Shadow DOM, same-origin iframe (with frame defaultView), non-input data-secret, autocomplete, and fullPage offsets
+  const iframeStyleReads: string[] = [];
+  const iframeDoc: MockRoot = {
+    ownerDocument: null,
+    defaultView: {
+      getComputedStyle: (el: MockElement) => {
+        iframeStyleReads.push(el.id || el.attrs.name || el.tagName);
+        return { display: 'inline-block', visibility: 'visible' };
+      },
+    },
+    querySelectorAll: () => [],
+  };
+  const iframeSecret = makeMockEl({
+    label: 'iframe-otp',
+    tagName: 'INPUT',
+    id: 'otp-field',
+    attrs: { type: 'text', autocomplete: 'section-auth one-time-code' },
+    rect: { left: 10, top: 20, width: 80, height: 22 },
+    ownerDocument: iframeDoc,
+  });
+  iframeDoc.querySelectorAll = (sel: string) => {
+    assert.notEqual(sel, '*');
+    return [iframeSecret];
+  };
+  iframeDoc.createTreeWalker = () => makeWalker([iframeSecret]);
+
+  const shadowRoot: MockRoot = {
+    ownerDocument: topDoc,
+    querySelectorAll: () => [],
+  };
+  const shadowSecretDiv = makeMockEl({
+    label: 'shadow-secret-div',
+    tagName: 'DIV',
+    id: 'token-box',
+    attrs: { 'data-secret': 'TRUE' },
+    rect: { left: 5, top: 8, width: 90, height: 18 },
+    ownerDocument: topDoc,
+  });
+  shadowRoot.querySelectorAll = (sel: string) => {
+    assert.notEqual(sel, '*');
+    return [shadowSecretDiv];
+  };
+
+  const shadowHost = makeMockEl({
+    label: 'shadow-host',
+    tagName: 'DIV',
+    id: 'host',
+    ownerDocument: topDoc,
+    shadowRoot,
+  });
+  const iframeEl = makeMockEl({
+    label: 'nested-iframe',
+    tagName: 'IFRAME',
+    id: 'frame-1',
+    rect: { left: 50, top: 60, width: 300, height: 200 },
+    ownerDocument: topDoc,
+    contentDocument: iframeDoc,
+  });
+
+  const nestedDoc: MockRoot = {
+    ownerDocument: null,
+    defaultView: topWin,
+    querySelectorAll: (sel: string) => {
+      assert.notEqual(sel, '*');
+      return [];
+    },
+    createTreeWalker: (root) => {
+      if (root === shadowRoot) return makeWalker([shadowSecretDiv]);
+      return makeWalker([shadowHost, iframeEl]);
+    },
+  };
+  shadowRoot.ownerDocument = nestedDoc;
+  shadowHost.ownerDocument = nestedDoc;
+  iframeEl.ownerDocument = nestedDoc;
+  shadowSecretDiv.ownerDocument = nestedDoc;
+
+  const nestedSandbox: Record<string, unknown> = {
+    window: topWin,
+    document: nestedDoc,
+    NodeFilter: { SHOW_ELEMENT: 1 },
+  };
+  createContext(nestedSandbox);
+
+  const nestedRes = runInContext(buildSensitiveRectsProbeExpression(true), nestedSandbox) as {
+    sensitiveRects: Array<{ x: number; y: number; width: number; height: number }>;
+  };
+
+  // Shadow div: (5 + 0 + 15)*2 = 40, (8 + 0 + 40)*2 = 96, 90*2 = 180, 18*2 = 36
+  // Iframe input: frame offset = (50 + 2 + 3 = 55, 60 + 4 + 5 = 69)
+  //   x = (10 + 55 + 15)*2 = 160, y = (20 + 69 + 40)*2 = 258, w = 160, h = 44
+  assert.deepEqual(structuredClone(nestedRes.sensitiveRects), [
+    { x: 40, y: 96, width: 180, height: 36 },
+    { x: 160, y: 258, width: 160, height: 44 },
+  ]);
+  assert.deepEqual(iframeStyleReads, ['otp-field']);
+});
+
+test('OBSERVE_EXPRESSION pre-filters non-matching interactive elements before layout, style, and innerText reads', () => {
+  let nonMatchingRectReads = 0;
+  let nonMatchingStyleReads = 0;
+  let nonMatchingInnerTextReads = 0;
+  let matchingRectReads = 0;
+  let matchingStyleReads = 0;
+  let matchingInnerTextReads = 0;
+
+  const matchingEls = new Set<FakeDomEl>();
+  const topDoc = makeFakeRoot({
+    styleFor: (el) => {
+      if (matchingEls.has(el)) {
+        matchingStyleReads += 1;
+      } else {
+        nonMatchingStyleReads += 1;
+      }
+      return { display: 'block', visibility: 'visible', opacity: '1' };
+    },
+  });
+
+  const nonMatchingBtn = makeFakeEl({
+    tagName: 'button',
+    textContent: 'Cancel Request',
+    onRectRead: () => {
+      nonMatchingRectReads += 1;
+    },
+    onInnerTextRead: () => {
+      nonMatchingInnerTextReads += 1;
+    },
+    ownerDocument: topDoc,
+  });
+  const nonMatchingLink = makeFakeEl({
+    tagName: 'a',
+    href: 'https://example.test/help',
+    textContent: 'Help Center',
+    onRectRead: () => {
+      nonMatchingRectReads += 1;
+    },
+    onInnerTextRead: () => {
+      nonMatchingInnerTextReads += 1;
+    },
+    ownerDocument: topDoc,
+  });
+  const nonMatchingInput = makeFakeEl({
+    tagName: 'input',
+    attrs: { type: 'text', placeholder: 'Search catalog', name: 'q' },
+    textContent: '',
+    onRectRead: () => {
+      nonMatchingRectReads += 1;
+    },
+    onInnerTextRead: () => {
+      nonMatchingInnerTextReads += 1;
+    },
+    ownerDocument: topDoc,
+  });
+  const nonMatchingHeading = makeFakeEl({
+    tagName: 'h2',
+    textContent: 'Product Overview',
+    onRectRead: () => {
+      nonMatchingRectReads += 1;
+    },
+    onInnerTextRead: () => {
+      nonMatchingInnerTextReads += 1;
+    },
+    ownerDocument: topDoc,
+  });
+  const matchingBtn = makeFakeEl({
+    tagName: 'button',
+    textContent: 'Submit Order',
+    rect: { left: 40, top: 80, width: 140, height: 36 },
+    onRectRead: () => {
+      matchingRectReads += 1;
+    },
+    onInnerTextRead: () => {
+      matchingInnerTextReads += 1;
+    },
+    ownerDocument: topDoc,
+  });
+  matchingEls.add(matchingBtn);
+
+  const interactive = [nonMatchingBtn, nonMatchingLink, nonMatchingInput, nonMatchingHeading, matchingBtn];
+  topDoc.querySelectorAll = (sel: string) => {
+    if (sel === '*') {
+      topDoc.starQueryCount += 1;
+      return interactive;
+    }
+    if (sel === 'p,span,div,li,td,th,label,h4,h5,h6') {
+      return [];
+    }
+    return interactive;
+  };
+
+  const fakeWindow: Record<string, unknown> = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    getComputedStyle: topDoc.defaultView!.getComputedStyle,
+  };
+
+  const res = runObserveInProcess(topDoc, fakeWindow, 'snap-pf-1', 60, 'Submit Order');
+  assert.equal(nonMatchingRectReads, 0);
+  assert.equal(nonMatchingStyleReads, 0);
+  assert.equal(nonMatchingInnerTextReads, 0);
+  assert.ok(matchingRectReads > 0);
+  assert.ok(matchingStyleReads > 0);
+  assert.ok(matchingInnerTextReads > 0);
+
+  assert.deepEqual(
+    res.nodes.map((n) => ({ tag: n.tag, role: n.role, name: n.name, text: n.text })),
+    [{ tag: 'button', role: 'button', name: 'Submit Order', text: 'Submit Order' }],
+  );
+  const refs = (fakeWindow.__hi0Refs as Record<string, Record<string, unknown>>)['snap-pf-1'];
+  assert.deepEqual(Object.keys(refs), ['n1']);
+  assert.equal(refs.n1, matchingBtn);
+});
+
+test('OBSERVE_EXPRESSION query pre-filter preserves parity for implicit roles, multi-word queries, indirect labels, canvas/svg, and [redacted]', () => {
+  const topDoc = makeFakeRoot({});
+  const byId = new Map<string, FakeDomEl>();
+  topDoc.getElementById = (id: string) => byId.get(id) ?? null;
+
+  // Implicit roles: link, heading, button (submit input)
+  const docLink = makeFakeEl({
+    tagName: 'a',
+    href: 'https://example.test/billing/invoices',
+    attrs: { href: 'https://example.test/billing/invoices' },
+    textContent: 'API Guide',
+    ownerDocument: topDoc,
+  });
+  const revHeading = makeFakeEl({
+    tagName: 'h2',
+    textContent: 'Quarterly Revenue',
+    ownerDocument: topDoc,
+  });
+  const submitInput = makeFakeEl({
+    tagName: 'input',
+    attrs: { type: 'submit' },
+    value: 'Save Draft',
+    textContent: '',
+    ownerDocument: topDoc,
+  });
+
+  // Multi-word across newlines and field boundaries
+  const multilineBtn = makeFakeEl({
+    tagName: 'button',
+    textContent: 'Deploy\n  Production',
+    innerText: 'Deploy\nProduction',
+    ownerDocument: topDoc,
+  });
+
+  // Indirect labels: aria-labelledby, <label for> (el.labels), wrapping <label> (el.closest('label'))
+  const labelledByRef = makeFakeEl({
+    tagName: 'span',
+    id: 'lbl-account',
+    textContent: 'Account Number',
+    ownerDocument: topDoc,
+  });
+  byId.set('lbl-account', labelledByRef);
+  const ariaLabelledInput = makeFakeEl({
+    tagName: 'input',
+    id: 'acc-input',
+    attrs: { type: 'text', 'aria-labelledby': 'lbl-account' },
+    textContent: '',
+    ownerDocument: topDoc,
+  });
+
+  const forLabelEl = makeFakeEl({
+    tagName: 'label',
+    textContent: 'Accept Terms',
+    ownerDocument: topDoc,
+  });
+  const forLabelCheckbox = makeFakeEl({
+    tagName: 'input',
+    id: 'terms-chk',
+    attrs: { type: 'checkbox' },
+    labels: [forLabelEl],
+    textContent: '',
+    ownerDocument: topDoc,
+  });
+
+  const wrapLabelEl = makeFakeEl({
+    tagName: 'label',
+    textContent: 'Remember Device',
+    ownerDocument: topDoc,
+  });
+  const wrapLabelCheckbox = makeFakeEl({
+    tagName: 'input',
+    attrs: { type: 'checkbox' },
+    closest: (sel: string) => (sel === 'label' ? wrapLabelEl : null),
+    textContent: '',
+    ownerDocument: topDoc,
+  });
+
+  // Canvas and SVG nodes named via container heading
+  const canvasHeading = makeFakeEl({
+    tagName: 'h3',
+    textContent: 'Revenue Trend',
+    ownerDocument: topDoc,
+  });
+  const canvasContainer = makeFakeEl({
+    tagName: 'div',
+    textContent: '',
+    querySelector: () => canvasHeading,
+    ownerDocument: topDoc,
+  });
+  const chartCanvas = makeFakeEl({
+    tagName: 'canvas',
+    textContent: '',
+    rect: { left: 20, top: 200, width: 240, height: 120 },
+    closest: (sel: string) => (sel.includes('chart') ? canvasContainer : null),
+    ownerDocument: topDoc,
+  });
+
+  const svgHeading = makeFakeEl({
+    tagName: 'h3',
+    textContent: 'Latency Breakdown',
+    ownerDocument: topDoc,
+  });
+  const svgContainer = makeFakeEl({
+    tagName: 'div',
+    textContent: '',
+    querySelector: () => svgHeading,
+    ownerDocument: topDoc,
+  });
+  const chartSvg = makeFakeEl({
+    tagName: 'svg',
+    textContent: '',
+    rect: { left: 300, top: 200, width: 240, height: 120 },
+    closest: (sel: string) => (sel.includes('chart') ? svgContainer : null),
+    ownerDocument: topDoc,
+  });
+
+  // Sensitive / password input for [redacted] queries
+  const passwordInput = makeFakeEl({
+    tagName: 'input',
+    attrs: { type: 'password', name: 'user_password', placeholder: 'Password' },
+    value: 'SuperSecret123',
+    textContent: '',
+    ownerDocument: topDoc,
+  });
+
+  const interactive = [
+    docLink,
+    revHeading,
+    submitInput,
+    multilineBtn,
+    ariaLabelledInput,
+    forLabelCheckbox,
+    wrapLabelCheckbox,
+    chartCanvas,
+    chartSvg,
+    passwordInput,
+  ];
+  topDoc.querySelectorAll = (sel: string) => {
+    if (sel === '*') {
+      topDoc.starQueryCount += 1;
+      return interactive;
+    }
+    if (sel === 'p,span,div,li,td,th,label,h4,h5,h6') {
+      return [];
+    }
+    return interactive;
+  };
+
+  const fakeWindow: Record<string, unknown> = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    getComputedStyle: topDoc.defaultView!.getComputedStyle,
+  };
+
+  // Implicit role queries
+  const linkRes = runObserveInProcess(topDoc, fakeWindow, 's-link', 60, 'link api guide');
+  assert.deepEqual(linkRes.nodes.map((n) => n.name), ['API Guide']);
+
+  const hrefBoundaryRes = runObserveInProcess(topDoc, fakeWindow, 's-href', 60, 'api guide https://example.test/billing');
+  assert.deepEqual(hrefBoundaryRes.nodes.map((n) => n.href), ['https://example.test/billing/invoices']);
+
+  const headingRes = runObserveInProcess(topDoc, fakeWindow, 's-h2', 60, 'heading quarterly');
+  assert.deepEqual(headingRes.nodes.map((n) => n.name), ['Quarterly Revenue']);
+
+  const buttonRes = runObserveInProcess(topDoc, fakeWindow, 's-btn', 60, 'button save draft');
+  assert.deepEqual(buttonRes.nodes.map((n) => n.name), ['Save Draft']);
+
+  // Multi-word across newlines and role+name boundary
+  const multiLineRes = runObserveInProcess(topDoc, fakeWindow, 's-ml', 60, 'button deploy production');
+  assert.deepEqual(multiLineRes.nodes.map((n) => n.name), ['Deploy Production']);
+
+  // Indirect labels
+  const labelledByRes = runObserveInProcess(topDoc, fakeWindow, 's-lb', 60, 'account number');
+  assert.deepEqual(labelledByRes.nodes.map((n) => n.name), ['Account Number']);
+
+  const forLabelRes = runObserveInProcess(topDoc, fakeWindow, 's-for', 60, 'checkbox accept terms');
+  assert.deepEqual(forLabelRes.nodes.map((n) => n.name), ['Accept Terms']);
+
+  const wrapLabelRes = runObserveInProcess(topDoc, fakeWindow, 's-wrap', 60, 'remember device');
+  assert.deepEqual(wrapLabelRes.nodes.map((n) => n.name), ['Remember Device']);
+
+  // Canvas & SVG
+  const canvasRes = runObserveInProcess(topDoc, fakeWindow, 's-canvas', 60, 'revenue trend canvas');
+  assert.deepEqual(canvasRes.nodes.map((n) => ({ tag: n.tag, role: n.role, name: n.name })), [
+    { tag: 'canvas', role: 'chart', name: 'Revenue Trend canvas' },
+  ]);
+
+  const svgRes = runObserveInProcess(topDoc, fakeWindow, 's-svg', 60, 'latency breakdown svg');
+  assert.deepEqual(svgRes.nodes.map((n) => ({ tag: n.tag, role: n.role, name: n.name })), [
+    { tag: 'svg', role: 'chart', name: 'Latency Breakdown svg' },
+  ]);
+
+  // [redacted] queries match sensitive field while raw secret does not
+  const redactedRes = runObserveInProcess(topDoc, fakeWindow, 's-red', 60, '[redacted]');
+  assert.deepEqual(redactedRes.nodes.map((n) => ({ tag: n.tag, value: n.value, redacted: n.redacted })), [
+    { tag: 'input', value: '[redacted]', redacted: true },
+  ]);
+
+  const multiWordRedactedRes = runObserveInProcess(topDoc, fakeWindow, 's-red2', 60, 'password [redacted]');
+  assert.deepEqual(multiWordRedactedRes.nodes.map((n) => ({ tag: n.tag, value: n.value, redacted: n.redacted })), [
+    { tag: 'input', value: '[redacted]', redacted: true },
+  ]);
+
+  const rawSecretRes = runObserveInProcess(topDoc, fakeWindow, 's-sec', 60, 'SuperSecret123');
+  assert.equal(rawSecretRes.nodes.length, 0);
+});
+
+test('all migrated CDP helper keys are deterministic, distinct, version on source changes, and preserve thin wrappers', () => {
+  const entries = [
+    { prefix: '__hi0Observe', key: OBSERVE_HELPER_KEY, expr: OBSERVE_EXPRESSION },
+    { prefix: '__hi0ScrollRef', key: SCROLL_REF_INTO_VIEW_HELPER_KEY, expr: SCROLL_REF_INTO_VIEW_EXPRESSION },
+    { prefix: '__hi0SensitiveRects', key: SENSITIVE_RECTS_PROBE_HELPER_KEY, expr: SENSITIVE_RECTS_PROBE_EXPRESSION },
+    { prefix: '__hi0WaitCond', key: CDP_WAIT_CONDITION_HELPER_KEY, expr: CDP_WAIT_CONDITION_EXPRESSION },
+    { prefix: '__hi0PostSettle', key: CDP_POST_ACTION_SETTLE_HELPER_KEY, expr: CDP_POST_ACTION_SETTLE_EXPRESSION },
+    { prefix: '__hi0NavSettle', key: CDP_NAVIGATE_SETTLE_HELPER_KEY, expr: CDP_NAVIGATE_SETTLE_EXPRESSION },
+    { prefix: '__hi0DetectSecret', key: DETECT_DOM_SECRET_FIELD_HELPER_KEY, expr: DETECT_DOM_SECRET_FIELD_EXPRESSION },
+    {
+      prefix: '__hi0ClearSecret',
+      key: CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_HELPER_KEY,
+      expr: CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_EXPRESSION,
+    },
+  ];
+
+  const seenKeys = new Set<string>();
+  for (const { prefix, key, expr } of entries) {
+    assert.match(key, new RegExp(`^${prefix}_[0-9a-f]{12}$`));
+    assert.equal(buildCdpHelperKey(prefix, expr), key);
+    const mutated = buildCdpHelperKey(prefix, `${expr}\n// bump`);
+    assert.match(mutated, new RegExp(`^${prefix}_[0-9a-f]{12}$`));
+    assert.notEqual(mutated, key);
+    assert.equal(seenKeys.has(key), false, `Duplicate helper key: ${key}`);
+    seenKeys.add(key);
+  }
+
+  // Thin wrapper compatibility checks
+  assert.equal(
+    buildSensitiveRectsProbeExpression(true),
+    `(${SENSITIVE_RECTS_PROBE_EXPRESSION})(true)`,
+  );
+  assert.equal(
+    buildSensitiveRectsProbeExpression(false),
+    `(${SENSITIVE_RECTS_PROBE_EXPRESSION})(false)`,
+  );
+  assert.equal(
+    buildDetectDomSecretFieldExpr(),
+    `(${DETECT_DOM_SECRET_FIELD_EXPRESSION})(null)`,
+  );
+  assert.equal(
+    buildDetectDomSecretFieldExpr({ x: 12.6, y: 34.2 }),
+    `(${DETECT_DOM_SECRET_FIELD_EXPRESSION})({ x: 13, y: 34 })`,
+  );
+  assert.equal(
+    buildCheckSecretAndClearActiveFieldExpr(),
+    `(${CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_EXPRESSION})()`,
+  );
+});
+
+test('hot CDP scripts (ui_act, ui_type, ui_screenshot, ui_wait, ui_navigate) cache lazily per isolated world, recover on deletion/destruction, and isolate main world', async () => {
+  const arbiter = new InputArbiter();
+  let createWorldCalls = 0;
+  let nextContextId = 400;
+  let failStaleContextOnce = false;
+  let failCreateWorld = false;
+  const evalLog: Array<{ contextId?: number; expression: string }> = [];
+  const worldContexts = new Map<number, Record<string, unknown>>();
+  // Minimal valid 1x1 transparent PNG (base64)
+  const tinyPngBase64 =
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+
+  const makeRichSandbox = () => {
+    const fakeInput: Record<string, unknown> = {
+      tagName: 'INPUT',
+      id: 'email-input',
+      type: 'text',
+      value: 'old-value',
+      isConnected: true,
+      innerText: '',
+      textContent: '',
+      children: [],
+      hasAttribute: () => false,
+      getAttribute: (name: string) => (name === 'type' ? 'text' : name === 'name' ? 'email' : null),
+      getBoundingClientRect: () => ({ left: 20, top: 20, right: 220, bottom: 52, width: 200, height: 32 }),
+      closest: () => null,
+      getRootNode: () => fakeDoc,
+      ownerDocument: null as unknown,
+      contains: () => false,
+      scrollIntoView: () => {},
+      dispatchEvent: () => true,
+    };
+    const fakeDoc: Record<string, unknown> = {
+      title: 'Hot Scripts Cache Test',
+      readyState: 'complete',
+      activeElement: fakeInput,
+      body: { innerText: 'Ready Dashboard' },
+      documentElement: {},
+      querySelectorAll: (sel: string) => (sel === '*' || sel.includes('input') ? [fakeInput] : [fakeInput]),
+      querySelector: (sel: string) => (sel === '#ready' ? fakeInput : null),
+      getElementById: () => null,
+      elementFromPoint: () => fakeInput,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+    fakeInput.ownerDocument = fakeDoc;
+    const fakeWin: Record<string, unknown> = {
+      innerWidth: 1280,
+      innerHeight: 800,
+      devicePixelRatio: 1,
+      scrollX: 0,
+      scrollY: 0,
+      location: { href: 'https://example.com/app' },
+      getComputedStyle: () => ({ visibility: 'visible', display: 'inline-block', opacity: '1', pointerEvents: 'auto' }),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      scrollBy: () => {},
+    };
+    fakeDoc.defaultView = fakeWin;
+    const sandbox: Record<string, unknown> = {
+      window: fakeWin,
+      document: fakeDoc,
+      location: fakeWin.location,
+      CSS: { escape: (s: string) => s },
+      Event: class FakeEvent {
+        type: string;
+        constructor(type: string) {
+          this.type = type;
+        }
+      },
+      requestAnimationFrame: (cb: () => void) => {
+        cb();
+        return 1;
+      },
+      cancelAnimationFrame: () => {},
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+    };
+    createContext(sandbox);
+    return sandbox;
+  };
+
+  const mainWorldSandbox = makeRichSandbox();
+
+  const vm = makeBaseVm({
+    cdpTargets: async () => [
+      { targetId: 'tab-hot', type: 'page', title: 'Hot Scripts Cache Test', url: 'https://example.com/app', attached: true },
+    ],
+    cdpCommand: async <T>(method: string, params?: Record<string, unknown>, targetId?: string) => {
+      if (method === 'Page.getFrameTree') {
+        return {
+          ok: true,
+          targetId: targetId ?? 'tab-hot',
+          result: { frameTree: { frame: { id: 'frame-hot' } } } as T,
+        };
+      }
+      if (method === 'Page.createIsolatedWorld') {
+        if (failCreateWorld) {
+          return { ok: false, targetId: targetId ?? 'tab-hot', error: 'Isolated world unavailable' };
+        }
+        createWorldCalls += 1;
+        nextContextId += 1;
+        worldContexts.set(nextContextId, makeRichSandbox());
+        return {
+          ok: true,
+          targetId: targetId ?? 'tab-hot',
+          result: { executionContextId: nextContextId } as T,
+        };
+      }
+      if (method === 'Page.captureScreenshot') {
+        return {
+          ok: true,
+          targetId: targetId ?? 'tab-hot',
+          result: { data: tinyPngBase64 } as T,
+        };
+      }
+      if (method === 'Runtime.evaluate') {
+        const ctxId = typeof params?.contextId === 'number' ? params.contextId : undefined;
+        const expression = String(params?.expression ?? '');
+        evalLog.push({ contextId: ctxId, expression });
+        if (failStaleContextOnce) {
+          failStaleContextOnce = false;
+          return {
+            ok: false,
+            targetId: targetId ?? 'tab-hot',
+            error: 'Execution context was destroyed.',
+          };
+        }
+        const sandbox = ctxId !== undefined ? worldContexts.get(ctxId) : mainWorldSandbox;
+        assert.ok(sandbox, `Expected sandbox for contextId=${String(ctxId)}`);
+        const value = await runInContext(expression, sandbox);
+        return {
+          ok: true,
+          targetId: targetId ?? 'tab-hot',
+          result: { result: { value } } as T,
+        };
+      }
+      return { ok: true, targetId: targetId ?? 'tab-hot', result: {} as T };
+    },
+  });
+
+  const runtime = createMcpRuntime({ arbiter, vm });
+
+  // Helper to assert warm call payload is compact (< 160 bytes) and omits source body
+  const assertWarmCall = (helperKey: string, bodyMarker: string, calls: Array<{ contextId?: number; expression: string }>) => {
+    const matching = calls.filter((c) => c.expression.includes(helperKey));
+    assert.ok(matching.length >= 1, `Expected at least 1 call for ${helperKey}`);
+    const last = matching[matching.length - 1];
+    assert.equal(last.expression.includes(bodyMarker), false, `Warm call for ${helperKey} must omit helper body`);
+    assert.ok(
+      Buffer.byteLength(last.expression, 'utf8') < 160,
+      `Expected warm payload < 160 bytes for ${helperKey}, got ${Buffer.byteLength(last.expression, 'utf8')}: ${last.expression}`,
+    );
+  };
+
+  // 1. Observe to get a valid CDP ref (@e1) on isolated world 401
+  const obs = await runtime.executeTool('ui_observe', { targetId: 'tab-hot' });
+  assert.equal(obs.ok, true);
+  assert.equal(createWorldCalls, 1);
+  const ref = ((obs.data as { nodes?: Array<{ ref?: string }> })?.nodes?.[0]?.ref) as string;
+  assert.ok(ref, 'Expected observed ref');
+
+  // 2. ui_act fill (cold install + warm reuse for SCROLL_REF_INTO_VIEW, CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD, CDP_POST_ACTION_SETTLE)
+  const act1 = await runtime.executeTool('ui_act', { action: 'fill', ref, text: 'a@b.com', targetId: 'tab-hot' });
+  assert.equal(act1.ok, true);
+  const w401 = worldContexts.get(401)!;
+  assert.equal(typeof w401[SCROLL_REF_INTO_VIEW_HELPER_KEY], 'function');
+  assert.equal(typeof w401[CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_HELPER_KEY], 'function');
+  assert.equal(typeof w401[CDP_POST_ACTION_SETTLE_HELPER_KEY], 'function');
+
+  const logBeforeAct2 = evalLog.length;
+  const act2 = await runtime.executeTool('ui_act', { action: 'fill', ref, text: 'c@d.com', targetId: 'tab-hot' });
+  assert.equal(act2.ok, true);
+  const act2Calls = evalLog.slice(logBeforeAct2);
+  assertWarmCall(SCROLL_REF_INTO_VIEW_HELPER_KEY, 'getAncestorFrames', act2Calls);
+  assertWarmCall(CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_HELPER_KEY, 'classifyDomSecretElement', act2Calls);
+  assertWarmCall(CDP_POST_ACTION_SETTLE_HELPER_KEY, 'isComboboxFill', act2Calls);
+
+  // 3. ui_act fill by coordinates (cold + warm for DETECT_DOM_SECRET_FIELD with coords)
+  const fillCoord1 = await runtime.executeTool('ui_act', { action: 'fill', x: 50, y: 30, text: 'hi', targetId: 'tab-hot' });
+  assert.equal(fillCoord1.ok, true);
+  assert.equal(typeof w401[DETECT_DOM_SECRET_FIELD_HELPER_KEY], 'function');
+
+  const logBeforeFillCoord2 = evalLog.length;
+  const fillCoord2 = await runtime.executeTool('ui_act', { action: 'fill', x: 50, y: 30, text: 'yo', targetId: 'tab-hot' });
+  assert.equal(fillCoord2.ok, true);
+  assertWarmCall(DETECT_DOM_SECRET_FIELD_HELPER_KEY, 'classifyDomSecretElement', evalLog.slice(logBeforeFillCoord2));
+
+  // 4. ui_type (already warm for DETECT_DOM_SECRET_FIELD on same isolated world)
+  const logBeforeType = evalLog.length;
+  const typeRes = await runtime.executeTool('ui_type', { text: 'hello', targetId: 'tab-hot' });
+  assert.equal(typeRes.ok, true);
+  assertWarmCall(DETECT_DOM_SECRET_FIELD_HELPER_KEY, 'classifyDomSecretElement', evalLog.slice(logBeforeType));
+
+  // 5. ui_screenshot (cold + warm for SENSITIVE_RECTS_PROBE)
+  const shot1 = await runtime.executeTool('ui_screenshot', { targetId: 'tab-hot', format: 'jpeg' });
+  assert.equal(shot1.ok, true);
+  assert.equal(typeof w401[SENSITIVE_RECTS_PROBE_HELPER_KEY], 'function');
+
+  const logBeforeShot2 = evalLog.length;
+  const shot2 = await runtime.executeTool('ui_screenshot', { targetId: 'tab-hot', format: 'png' });
+  assert.equal(shot2.ok, true);
+  assertWarmCall(SENSITIVE_RECTS_PROBE_HELPER_KEY, 'devicePixelRatio', evalLog.slice(logBeforeShot2));
+
+  // 6. ui_wait (cold + warm for CDP_WAIT_CONDITION)
+  const wait1 = await runtime.executeTool('ui_wait', { targetId: 'tab-hot', text: 'Ready Dashboard', timeoutMs: 500 });
+  assert.equal(wait1.ok, true);
+  assert.equal(typeof w401[CDP_WAIT_CONDITION_HELPER_KEY], 'function');
+
+  const logBeforeWait2 = evalLog.length;
+  const wait2 = await runtime.executeTool('ui_wait', { targetId: 'tab-hot', selector: '#ready', timeoutMs: 500 });
+  assert.equal(wait2.ok, true);
+  assertWarmCall(CDP_WAIT_CONDITION_HELPER_KEY, 'collectNestedRoots', evalLog.slice(logBeforeWait2));
+
+  // 7. Missing-helper sentinel recovery on a migrated helper (SENSITIVE_RECTS_PROBE)
+  runInContext(`delete globalThis.${SENSITIVE_RECTS_PROBE_HELPER_KEY}`, w401);
+  const worldsBeforeDelete = createWorldCalls;
+  const shotRecover = await runtime.executeTool('ui_screenshot', { targetId: 'tab-hot', format: 'jpeg' });
+  assert.equal(shotRecover.ok, true);
+  assert.equal(createWorldCalls, worldsBeforeDelete + 1);
+  assert.equal(typeof worldContexts.get(nextContextId)?.[SENSITIVE_RECTS_PROBE_HELPER_KEY], 'function');
+
+  // 8. Destroyed execution context recovery on a migrated helper (CDP_WAIT_CONDITION)
+  const waitInstall = await runtime.executeTool('ui_wait', { targetId: 'tab-hot', text: 'Ready Dashboard', timeoutMs: 500 });
+  assert.equal(waitInstall.ok, true);
+  const worldsBeforeDestroy = createWorldCalls;
+  failStaleContextOnce = true;
+  const waitRecover = await runtime.executeTool('ui_wait', { targetId: 'tab-hot', text: 'Ready Dashboard', timeoutMs: 500 });
+  assert.equal(waitRecover.ok, true);
+  assert.equal(createWorldCalls, worldsBeforeDestroy + 1);
+  assert.equal(typeof worldContexts.get(nextContextId)?.[CDP_WAIT_CONDITION_HELPER_KEY], 'function');
+
+  // 9. app_window navigate installs CDP_NAVIGATE_SETTLE_HELPER_KEY on the post-navigation isolated world
+  const navRes = await runtime.executeTool('app_window', {
+    action: 'navigate',
+    url: 'https://example.com/next',
+    targetId: 'tab-hot',
+  });
+  assert.equal(navRes.ok, true);
+  assert.equal(typeof worldContexts.get(nextContextId)?.[CDP_NAVIGATE_SETTLE_HELPER_KEY], 'function');
+
+  // 10. Main-world fallback must NOT install any migrated helper on main-world globalThis
+  arbiter.takeover('main-world-isolation-check');
+  arbiter.handback('main-world-isolation-check');
+  failCreateWorld = true;
+  const fbShot = await runtime.executeTool('ui_screenshot', { targetId: 'tab-hot', format: 'jpeg' });
+  assert.equal(fbShot.ok, true);
+  const fbWait = await runtime.executeTool('ui_wait', { targetId: 'tab-hot', text: 'Ready Dashboard', timeoutMs: 500 });
+  assert.equal(fbWait.ok, true);
+  const fbType = await runtime.executeTool('ui_type', { text: 'ok', targetId: 'tab-hot' });
+  assert.equal(fbType.ok, true);
+  const fbFill = await runtime.executeTool('ui_act', { action: 'fill', x: 50, y: 30, text: 'ok', targetId: 'tab-hot' });
+  assert.equal(fbFill.ok, true);
+  const fbNav = await runtime.executeTool('app_window', {
+    action: 'navigate',
+    url: 'https://example.com/final',
+    targetId: 'tab-hot',
+  });
+  assert.equal(fbNav.ok, true);
+
+  for (const key of [
+    OBSERVE_HELPER_KEY,
+    SCROLL_REF_INTO_VIEW_HELPER_KEY,
+    SENSITIVE_RECTS_PROBE_HELPER_KEY,
+    CDP_WAIT_CONDITION_HELPER_KEY,
+    CDP_POST_ACTION_SETTLE_HELPER_KEY,
+    CDP_NAVIGATE_SETTLE_HELPER_KEY,
+    DETECT_DOM_SECRET_FIELD_HELPER_KEY,
+    CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_HELPER_KEY,
+  ]) {
+    assert.equal(mainWorldSandbox[key], undefined, `Main-world globalThis must not contain ${key}`);
+  }
+});
+
+test('regression: mcp-runtime routes all migrated hot CDP scripts through evalPageHelper instead of raw evalPage', () => {
+  const src = readFileSync(new URL('../src/mcp-runtime.ts', import.meta.url), 'utf8');
+  const migratedSymbols = [
+    'SCROLL_REF_INTO_VIEW_EXPRESSION',
+    'SENSITIVE_RECTS_PROBE_EXPRESSION',
+    'CDP_WAIT_CONDITION_EXPRESSION',
+    'CDP_POST_ACTION_SETTLE_EXPRESSION',
+    'CDP_NAVIGATE_SETTLE_EXPRESSION',
+    'DETECT_DOM_SECRET_FIELD_EXPRESSION',
+    'CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_EXPRESSION',
+    'buildSensitiveRectsProbeExpression',
+    'buildDetectDomSecretFieldExpr',
+    'buildCheckSecretAndClearActiveFieldExpr',
+  ];
+
+  // Extract balanced-parenthesis argument spans for every raw `evalPage(` / `evalPage<...>(...)` call
+  const callHeaderRe = /\bevalPage(?:<[^>;]*>)?\s*\(/g;
+  let headerMatch: RegExpExecArray | null;
+  while ((headerMatch = callHeaderRe.exec(src)) !== null) {
+    const startIdx = headerMatch.index;
+    // Skip declaration site (`async function evalPage` / `const evalPage =`)
+    const prefixBefore = src.slice(Math.max(0, startIdx - 24), startIdx);
+    if (/\bfunction\s+$/.test(prefixBefore)) continue;
+    let depth = 1;
+    let pos = startIdx + headerMatch[0].length;
+    while (pos < src.length && depth > 0) {
+      const ch = src[pos];
+      if (ch === '(') depth += 1;
+      else if (ch === ')') depth -= 1;
+      pos += 1;
+    }
+    const snippet = src.slice(startIdx, pos);
+    for (const sym of migratedSymbols) {
+      assert.equal(
+        snippet.includes(sym),
+        false,
+        `Migrated CDP helper "${sym}" reverted to raw evalPage: ${snippet.slice(0, 140)}`,
+      );
+    }
+  }
+});
+
+test('ui_type batches clear, multi-line text, and submit into one cdpBatch call and slices above MAX_CDP_BATCH_SLICE', async () => {
+  const arbiter = new InputArbiter();
+  const batchCalls: Array<{ commands: readonly CdpBatchCommand[]; targetId?: string; cdpPort?: number }> = [];
+  const singleInputCalls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+  const evalExprs: string[] = [];
+
+  const summarize = (cmd: CdpBatchCommand): string => {
+    if (cmd.method === 'Input.insertText') {
+      return `insertText:${String(cmd.params?.text ?? '')}`;
+    }
+    if (cmd.method === 'Input.dispatchKeyEvent') {
+      const mod = typeof cmd.params?.modifiers === 'number' ? `+m${cmd.params.modifiers}` : '';
+      return `key:${String(cmd.params?.type ?? '')}:${String(cmd.params?.key ?? '')}${mod}`;
+    }
+    return cmd.method;
+  };
+
+  const vm = makeBaseVm({
+    cdpTargets: async () => [
+      { targetId: 'tab-type', type: 'page', title: 'Editor', url: 'https://example.com', attached: true },
+    ],
+    cdpCommand: async <T>(method: string, params?: Record<string, unknown>, targetId?: string) => {
+      if (method === 'Input.insertText' || method === 'Input.dispatchKeyEvent') {
+        singleInputCalls.push({ method, params });
+      }
+      if (method === 'Runtime.evaluate') {
+        evalExprs.push(String(params?.expression ?? ''));
+        return {
+          ok: true,
+          targetId: targetId ?? 'tab-type',
+          result: { result: { value: { protected: false } } } as T,
+        };
+      }
+      return { ok: true, targetId: targetId ?? 'tab-type', result: {} as T };
+    },
+    cdpBatch: async (commands, targetId, cdpPort) => {
+      batchCalls.push({ commands, targetId, cdpPort });
+      return {
+        ok: true,
+        targetId: targetId ?? 'tab-type',
+        results: commands.map(() => ({})),
+      };
+    },
+  });
+
+  const runtime = createMcpRuntime({ arbiter, vm });
+
+  // 1. clear + multi-line (with CRLF + blank line) + submit pipelines into 1 cdpBatch call
+  const multiRes = await runtime.executeTool('ui_type', {
+    channel: 'cdp',
+    targetId: 'tab-type',
+    clear: true,
+    text: 'hello\r\nworld\n\nlast',
+    submit: true,
+  });
+  assert.equal(multiRes.ok, true);
+  assert.equal(batchCalls.length, 1);
+  assert.equal(batchCalls[0].targetId, 'tab-type');
+  assert.equal(singleInputCalls.length, 0);
+  assert.equal(evalExprs.length, 2); // secret-field check + DOM clear evalPage
+  assert.deepEqual(batchCalls[0].commands.map(summarize), [
+    'key:keyDown:a+m2',
+    'key:keyUp:a+m2',
+    'key:keyDown:Backspace',
+    'key:keyUp:Backspace',
+    'insertText:hello',
+    'key:keyDown:Enter',
+    'key:keyUp:Enter',
+    'insertText:world',
+    'key:keyDown:Enter',
+    'key:keyUp:Enter',
+    'key:keyDown:Enter',
+    'key:keyUp:Enter',
+    'insertText:last',
+    'key:keyDown:Enter',
+    'key:keyUp:Enter',
+  ]);
+  assert.deepEqual(batchCalls[0].commands[0].params?.commands, ['SelectAll']);
+
+  // 2. Large multi-line input (> 32 commands) slices at MAX_CDP_BATCH_SLICE while preserving FIFO order
+  const prevBatchCount = batchCalls.length;
+  const manyLines = Array.from({ length: 15 }, (_, idx) => `line-${idx + 1}`);
+  const largeRes = await runtime.executeTool('ui_type', {
+    channel: 'cdp',
+    targetId: 'tab-type',
+    clear: true,
+    text: manyLines.join('\n'),
+    submit: true,
+  });
+  assert.equal(largeRes.ok, true);
+  assert.equal(singleInputCalls.length, 0);
+
+  const largeSlices = batchCalls.slice(prevBatchCount);
+  // 4 (clear) + 15 (insertText) + 14*2 (line-break Enter) + 2 (submit Enter) = 49 commands -> [32, 17]
+  assert.deepEqual(
+    largeSlices.map((s) => s.commands.length),
+    [32, 17],
+  );
+  const expectedLargeOrder: string[] = [
+    'key:keyDown:a+m2',
+    'key:keyUp:a+m2',
+    'key:keyDown:Backspace',
+    'key:keyUp:Backspace',
+  ];
+  for (let i = 0; i < manyLines.length; i += 1) {
+    expectedLargeOrder.push(`insertText:${manyLines[i]}`);
+    if (i < manyLines.length - 1) {
+      expectedLargeOrder.push('key:keyDown:Enter', 'key:keyUp:Enter');
+    }
+  }
+  expectedLargeOrder.push('key:keyDown:Enter', 'key:keyUp:Enter');
+  assert.deepEqual(
+    largeSlices.flatMap((s) => s.commands.map(summarize)),
+    expectedLargeOrder,
+  );
+
+  // 3. Empty text with clear=false and submit=false skips cdpBatch completely
+  const countBeforeEmpty = batchCalls.length;
+  const emptyRes = await runtime.executeTool('ui_type', {
+    channel: 'cdp',
+    targetId: 'tab-type',
+    clear: false,
+    text: '',
+    submit: false,
+  });
+  assert.equal(emptyRes.ok, true);
+  assert.equal(batchCalls.length, countBeforeEmpty);
+  assert.equal(singleInputCalls.length, 0);
+});
+
+test('ui_type falls back to sequential cdpCommand dispatch in exact order when cdpBatch is absent', async () => {
+  const arbiter = new InputArbiter();
+  const inputCalls: string[] = [];
+
+  const vm = makeBaseVm({
+    cdpTargets: async () => [
+      { targetId: 'tab-seq', type: 'page', title: 'Editor', url: 'https://example.com', attached: true },
+    ],
+    cdpCommand: async <T>(method: string, params?: Record<string, unknown>, targetId?: string) => {
+      if (method === 'Input.insertText') {
+        inputCalls.push(`insertText:${String(params?.text ?? '')}`);
+      } else if (method === 'Input.dispatchKeyEvent') {
+        const mod = typeof params?.modifiers === 'number' ? `+m${params.modifiers}` : '';
+        inputCalls.push(`key:${String(params?.type ?? '')}:${String(params?.key ?? '')}${mod}`);
+      } else if (method === 'Runtime.evaluate') {
+        return {
+          ok: true,
+          targetId: targetId ?? 'tab-seq',
+          result: { result: { value: { protected: false } } } as T,
+        };
+      }
+      return { ok: true, targetId: targetId ?? 'tab-seq', result: {} as T };
+    },
+  });
+
+  const runtime = createMcpRuntime({ arbiter, vm });
+  const res = await runtime.executeTool('ui_type', {
+    channel: 'cdp',
+    targetId: 'tab-seq',
+    clear: true,
+    text: 'first\nsecond',
+    submit: true,
+  });
+  assert.equal(res.ok, true);
+  assert.deepEqual(inputCalls, [
+    'key:keyDown:a+m2',
+    'key:keyUp:a+m2',
+    'key:keyDown:Backspace',
+    'key:keyUp:Backspace',
+    'insertText:first',
+    'key:keyDown:Enter',
+    'key:keyUp:Enter',
+    'insertText:second',
+    'key:keyDown:Enter',
+    'key:keyUp:Enter',
+  ]);
 });

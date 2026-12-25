@@ -380,7 +380,7 @@ export interface ManagedAgentBackend {
   } | null;
   getLiveExecutionSnapshot?(
     sessionId: string,
-    options?: { includeStageFrame?: boolean },
+    options?: { includeStageFrame?: boolean; includeRecentMessages?: boolean },
   ): Promise<ManagedLiveExecutionSnapshot>;
   synthesizeIntelligentUi?(
     sessionId: string,
@@ -692,7 +692,7 @@ export interface ManagedAgentHost {
   } | null;
   getLiveExecutionSnapshot(
     sessionId: string,
-    options?: { includeStageFrame?: boolean },
+    options?: { includeStageFrame?: boolean; includeRecentMessages?: boolean },
   ): Promise<ManagedLiveExecutionSnapshot>;
   synthesizeIntelligentUi(
     sessionId: string,
@@ -2507,7 +2507,8 @@ function createDefaultInMemoryBackend(
         sessionId,
         ...(rec?.title ? { sessionTitle: rec.title } : {}),
         isRunning,
-        recentMessages: rec ? rec.messages.slice(-6) : [],
+        recentMessages:
+          snapOpts?.includeRecentMessages !== false && rec ? rec.messages.slice(-6) : [],
         activeTurn: null,
         stageFrame,
       };
@@ -4077,7 +4078,8 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
         sessionId,
         ...(sess?.title ? { sessionTitle: sess.title } : {}),
         isRunning: sess?.status === 'running',
-        recentMessages: sess?.messages?.slice(-6) ?? [],
+        recentMessages:
+          snapOpts?.includeRecentMessages !== false ? (sess?.messages?.slice(-6) ?? []) : [],
         activeTurn: null,
         stageFrame,
       };
