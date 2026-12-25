@@ -1,3 +1,4 @@
+import { SETTINGS_OPEN_TARGETS } from '@hi0/protocol';
 import {
   applySubtitleStylePatch,
   DEFAULT_HI0_LIVE_VOICE,
@@ -545,7 +546,7 @@ export function createHi0SystemSettingsTool(
         },
         openSettings: {
           type: 'string',
-          enum: ['general', 'appearance', 'agent', 'connectors', 'mcp', 'resources', 'close'],
+          enum: [...SETTINGS_OPEN_TARGETS],
           description: 'Open or close a Hi0 Settings tab when requested.',
         },
       },

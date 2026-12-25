@@ -87,6 +87,114 @@ export function stripOnboardingQueryParam(href: string): string | null {
   }
 }
 
+interface Act0BootstrapSnapshotLike {
+  phase?: string | null;
+  ready?: boolean | null;
+  needsReboot?: boolean | null;
+}
+
+/**
+ * Returns true while Act 0 is waiting for the initial runtime/engine check (`idle` or `checking`)
+ * to resolve on a non-ready runtime so wake CTAs remain disabled until WSL2/engine readiness is verified.
+ */
+export function isAct0EngineCheckPending(input: {
+  reconfigureMode: boolean;
+  isReady: boolean;
+  bootstrap: Act0BootstrapSnapshotLike | null | undefined;
+}): boolean {
+  if (input.reconfigureMode || input.isReady) return false;
+  const phase = input.bootstrap?.phase ?? 'idle';
+  return phase === 'idle' || phase === 'checking';
+}
+
+/**
+ * Guards Act 0 direct wake transitions against missing engine, pending reboot, bootstrap errors,
+ * or incomplete initial engine checks.
+ */
+export function canStartDirectWake(input: {
+  reconfigureMode: boolean;
+  exiting: boolean;
+  isReady: boolean;
+  isNeedEngine: boolean;
+  isError: boolean;
+  bootstrap: Act0BootstrapSnapshotLike | null | undefined;
+  wslNeedsReboot?: boolean;
+}): boolean {
+  if (input.exiting) return false;
+  if (input.reconfigureMode) return true;
+  if (input.isNeedEngine || input.isError) return false;
+  if (input.bootstrap?.phase === 'need_container_cli' || input.bootstrap?.phase === 'error') {
+    return false;
+  }
+  if (Boolean(input.bootstrap?.needsReboot || input.wslNeedsReboot)) return false;
+  if (isAct0EngineCheckPending(input)) return false;
+  return true;
+}
+
+type AbyssBootstrapPollOutcome =
+  | { kind: 'recover'; reason: 'need_container_cli' | 'needs_reboot' | 'error' }
+  | { kind: 'progress'; ready: boolean; percent: number };
+
+const ACTIVE_POST_CHECK_PHASES = new Set([
+  'starting_engine',
+  'downloading',
+  'verifying',
+  'importing',
+  'starting_vm',
+]);
+
+/**
+ * Evaluates a `/api/system/bootstrap` poll during Act 1 (`abyss`) so late `need_container_cli`,
+ * `needsReboot`, or `error` states immediately return the user to `Hi0Onboarding` recovery UI.
+ */
+export function evaluateAbyssBootstrapPoll(bootstrap: {
+  ready?: boolean | null;
+  phase?: string | null;
+  percent?: number | null;
+  needsReboot?: boolean | null;
+  error?: string | null;
+}): AbyssBootstrapPollOutcome {
+  const phase = bootstrap.phase ?? 'idle';
+  const isBootReady = Boolean(bootstrap.ready || phase === 'ready');
+  if (phase === 'need_container_cli') {
+    return { kind: 'recover', reason: 'need_container_cli' };
+  }
+  if (Boolean(bootstrap.needsReboot)) {
+    return { kind: 'recover', reason: 'needs_reboot' };
+  }
+  if (phase === 'error') {
+    return { kind: 'recover', reason: 'error' };
+  }
+  if (
+    !isBootReady &&
+    typeof bootstrap.error === 'string' &&
+    bootstrap.error.trim().length > 0 &&
+    !ACTIVE_POST_CHECK_PHASES.has(phase)
+  ) {
+    return { kind: 'recover', reason: 'error' };
+  }
+  const pct = isBootReady
+    ? 100
+    : typeof bootstrap.percent === 'number' && Number.isFinite(bootstrap.percent)
+      ? bootstrap.percent
+      : 12;
+  return { kind: 'progress', ready: isBootReady, percent: pct };
+}
+
+/**
+ * Pressing Escape during `abyss` before the runtime is ready returns to `Hi0Onboarding`
+ * instead of marking onboarding complete.
+ */
+export function resolveBootstrapEscapeAction(input: {
+  bootstrapPhase: VoiceBootstrapPhase;
+  bootstrapRuntimeReady: boolean;
+}): 'return_to_onboarding' | 'complete' {
+  if (input.bootstrapPhase === 'abyss' && !input.bootstrapRuntimeReady) {
+    return 'return_to_onboarding';
+  }
+  return 'complete';
+}
+
 interface BootstrapMissionSpec {
   readonly id: 'earnings' | 'hn' | 'briefing';
   readonly labelKey: MessageKey;

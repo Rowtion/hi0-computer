@@ -545,7 +545,34 @@ test('SpatialTaskWindowCard marks body content inert when unfocused while keepin
 test('SpiritOrbDock wraps unrevealed satellite triggers in InertLayer and reveals them on focus-within in CSS', async () => {
   const { SpiritOrbDock } = await import('../src/managed-agent/SpiritOrbDock');
 
-  const orbHtml = renderToStaticMarkup(
+  const unrevealedOrbHtml = renderToStaticMarkup(
+    React.createElement(SpiritOrbDock, {
+      visible: true,
+      configured: true,
+      liveVoiceActive: true,
+      liveVoiceStatus: 'listening',
+      session: null,
+      streaming: null,
+      lastError: null,
+      onSendPrompt: () => undefined,
+      onCancel: () => undefined,
+      onAnswerQuestion: () => undefined,
+      onCreateNewSession: () => undefined,
+      onOpenFullActivitySession: () => undefined,
+      onOpenAgentSettings: () => undefined,
+      onOpenSystemSettings: () => undefined,
+    }),
+  );
+
+  assert.match(unrevealedOrbHtml, /<button type="button" class="hi0-spirit-orb-btn"/);
+  assert.match(
+    unrevealedOrbHtml,
+    /<div class="hi0-spirit-orb-satellites" inert="" aria-hidden="true">/,
+  );
+  assert.match(unrevealedOrbHtml, /class="hi0-spirit-orb-kbd-trigger"/);
+  assert.match(unrevealedOrbHtml, /class="hi0-spirit-orb-settings-trigger"/);
+
+  const restingConfiguredHtml = renderToStaticMarkup(
     React.createElement(SpiritOrbDock, {
       visible: true,
       configured: true,
@@ -561,14 +588,11 @@ test('SpiritOrbDock wraps unrevealed satellite triggers in InertLayer and reveal
       onOpenSystemSettings: () => undefined,
     }),
   );
-
-  assert.match(orbHtml, /<button type="button" class="hi0-spirit-orb-btn"/);
-  assert.match(
-    orbHtml,
-    /<div class="hi0-spirit-orb-satellites" inert="" aria-hidden="true">/,
+  assert.doesNotMatch(
+    restingConfiguredHtml,
+    /class="hi0-spirit-orb-satellites"[^>]*\binert\b/,
+    'Resting configured satellites remain keyboard-accessible when visible at rest',
   );
-  assert.match(orbHtml, /class="hi0-spirit-orb-kbd-trigger"/);
-  assert.match(orbHtml, /class="hi0-spirit-orb-settings-trigger"/);
 
   const stageCss = readFileSync(
     resolve(consoleRoot, 'src/managed-agent/managed-stage.css'),

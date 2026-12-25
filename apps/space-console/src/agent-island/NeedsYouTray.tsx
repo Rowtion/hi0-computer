@@ -2,9 +2,10 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronUp, Hand, ShieldAlert, Wrench, X } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { formatActivitySummary } from '../lib/activity-summary';
+import { normalizeMutationOutcome } from '../lib/hub-mutation';
 import type { ManagedQuestionItem, ManagedQuestionRequest } from '../managed-agent/types';
 import type { BlockedAgentNotice } from '../types/activity';
-import { Badge, Button, Input, useLiveAnnouncer } from '../ui';
+import { Alert, Badge, Button, Input, useLiveAnnouncer } from '../ui';
 import { RollingNumber } from './MotionPrimitives';
 
 export interface NeedsYouApprovalItem {
@@ -127,6 +128,13 @@ export function NeedsYouTray({
   const [selectedByQ, setSelectedByQ] = useState<Record<string, string[]>>({});
   const [freeformByQ, setFreeformByQ] = useState<Record<string, string>>({});
   const [submittingQuestion, setSubmittingQuestion] = useState(false);
+  const [questionError, setQuestionError] = useState<string | null>(null);
+  const [localDecidingApprovalId, setLocalDecidingApprovalId] = useState<string | null>(null);
+  const [approvalErrors, setApprovalErrors] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    setQuestionError(null);
+  }, [pendingQuestion?.requestId]);
 
   const announcedQuestionIdRef = useRef<string | null>(null);
   const announcedApprovalIdsRef = useRef<Set<string>>(new Set());
@@ -275,18 +283,60 @@ export function NeedsYouTray({
     }
     if (action === 'answered' && !canSubmitQuestion) return;
     setSubmittingQuestion(true);
+    setQuestionError(null);
+    const fallbackError = t('managed.question.submitError');
     try {
-      await Promise.resolve(
+      const result = await Promise.resolve(
         onAnswerQuestion(
           pendingQuestion.requestId,
           action === 'answered' ? resolvedAnswers : {},
           action,
         ),
       );
+      const outcome = normalizeMutationOutcome(result, fallbackError);
+      if (!outcome.ok) {
+        setQuestionError(outcome.error);
+        return;
+      }
       setSelectedByQ({});
       setFreeformByQ({});
+    } catch (err) {
+      const msg = err instanceof Error && err.message.trim().length > 0 ? err.message.trim() : '';
+      setQuestionError(msg || fallbackError);
     } finally {
       setSubmittingQuestion(false);
+    }
+  };
+
+  const effectiveDecidingApprovalId = decidingApprovalId ?? localDecidingApprovalId;
+
+  const decideApprovalTrusted = async (
+    ev: React.MouseEvent,
+    id: string,
+    decision: 'approve' | 'deny',
+  ) => {
+    if (!isTrustedPhysicalEvent(ev) || !onDecideApproval || effectiveDecidingApprovalId) {
+      return;
+    }
+    setLocalDecidingApprovalId(id);
+    setApprovalErrors((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+    const fallbackError = t('drawer.needsYou.approvalError');
+    try {
+      const result = await Promise.resolve(onDecideApproval(id, decision));
+      const outcome = normalizeMutationOutcome(result, fallbackError);
+      if (!outcome.ok) {
+        setApprovalErrors((prev) => ({ ...prev, [id]: outcome.error }));
+      }
+    } catch (err) {
+      const msg = err instanceof Error && err.message.trim().length > 0 ? err.message.trim() : '';
+      setApprovalErrors((prev) => ({ ...prev, [id]: msg || fallbackError }));
+    } finally {
+      setLocalDecidingApprovalId(null);
     }
   };
 
@@ -394,6 +444,14 @@ export function NeedsYouTray({
                 );
               })}
             </div>
+
+            {questionError ? (
+              <Alert
+                tone="danger"
+                title={questionError}
+                onDismiss={() => setQuestionError(null)}
+              />
+            ) : null}
 
             <div className="hi0-di-decision-card__actions">
               <Button
@@ -560,7 +618,8 @@ export function NeedsYouTray({
           const connectorLabel = (item.connector || 'connector').toUpperCase();
           const preview = formatApprovalPreview(item);
           const hashTag = (item.argHash || item.argumentHash || '').slice(0, 8);
-          const busy = decidingApprovalId === item.id;
+          const busy = effectiveDecidingApprovalId === item.id;
+          const cardError = approvalErrors[item.id];
           return (
             <section
               key={item.id}
@@ -580,16 +639,26 @@ export function NeedsYouTray({
                 ) : null}
               </div>
               {preview ? <p className="hi0-di-decision-card__preview">{preview}</p> : null}
+              {cardError ? (
+                <Alert
+                  tone="danger"
+                  title={cardError}
+                  onDismiss={() =>
+                    setApprovalErrors((prev) => {
+                      const next = { ...prev };
+                      delete next[item.id];
+                      return next;
+                    })
+                  }
+                />
+              ) : null}
               <div className="hi0-di-decision-card__actions">
                 <Button
                   size="sm"
                   variant="ghost"
                   disabled={busy}
                   data-action="deny-connector"
-                  onClick={(ev) => {
-                    if (!isTrustedPhysicalEvent(ev)) return;
-                    void onDecideApproval?.(item.id, 'deny');
-                  }}
+                  onClick={(ev) => void decideApprovalTrusted(ev, item.id, 'deny')}
                 >
                   <span>{t('security.approval.deny')}</span>
                 </Button>
@@ -598,10 +667,7 @@ export function NeedsYouTray({
                   variant="primary"
                   loading={busy}
                   data-action="approve-connector"
-                  onClick={(ev) => {
-                    if (!isTrustedPhysicalEvent(ev)) return;
-                    void onDecideApproval?.(item.id, 'approve');
-                  }}
+                  onClick={(ev) => void decideApprovalTrusted(ev, item.id, 'approve')}
                 >
                   <Check size={12} aria-hidden="true" />
                   <span>{t('drawer.needsYou.approve')}</span>
