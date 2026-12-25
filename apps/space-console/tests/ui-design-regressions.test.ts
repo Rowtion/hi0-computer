@@ -2430,11 +2430,11 @@ test('Act 1 abyss stage scopes dark surface tokens and orb Fresnel lighting with
   const tokensCss = readFileSync(resolve(consoleRoot, 'src/styles/generated-tokens.css'), 'utf8');
   const arcFoundationCss = readFileSync(resolve(consoleRoot, 'src/components/arc/foundation.css'), 'utf8');
 
-  // 1. SpiritOrbDock scopes data-hi0-theme="dark" to bootstrap capsule during abyss
+  // 1. SpiritOrbDock scopes data-hi0-theme="dark" to the abyss bootstrap capsule during abyss/revealing
   assert.match(
     dockSrc,
-    /bootstrapPhase === 'abyss'\s*\?\s*\(\s*<div className="hi0-spirit-bootstrap-capsule" data-hi0-theme="dark">/,
-    'Bootstrap capsule must scope data-hi0-theme="dark" during abyss phase',
+    /className="hi0-spirit-dock hi0-spirit-dock--abyss-capsule"[\s\S]*?data-hi0-theme="dark"/,
+    'Abyss bootstrap capsule must scope data-hi0-theme="dark" during abyss/revealing',
   );
 
   // 2. SpiritOrbDock scopes data-hi0-theme="dark" to orb stage transform while isAbyssOrRevealing is true
