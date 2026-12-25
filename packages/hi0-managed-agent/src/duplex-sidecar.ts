@@ -45,9 +45,11 @@ import {
   composeIntelligentUiSynthesisInstructions,
   composeInteractiveHtmlAppInstructions,
   detectInteractiveHtmlMilestone,
+  disposeSmokeTestWorkerPool,
   inferIntelligentUiSynthesisMode,
   sanitizeInteractiveHtmlApp,
   smokeTestInteractiveHtmlApp,
+  warmSmokeTestWorkerPool,
   type IntelligentUiSynthesisMode,
   type IntelligentUiSynthesisRequest,
   type UiSynthesisMilestone,
@@ -222,6 +224,8 @@ export interface ManagedDuplexSidecarOptions {
   captureStageFrame?: (
     sessionId: string,
   ) => Promise<ManagedStageFrame | null> | ManagedStageFrame | null;
+  /** Maximum time in ms to wait for `captureStageFrame` before degrading to text-only context. */
+  stageFrameCaptureTimeoutMs?: number;
   /** Persists background OAuth token refreshes if triggered by an OAuth provider. */
   onOAuthCredentialsRefreshed?: (
     providerId: 'codex' | 'grok',
@@ -264,6 +268,8 @@ interface SidecarAgentGeneration {
   sessionCount: number;
   estimatedBytes: number;
 }
+
+const DEFAULT_STAGE_FRAME_CAPTURE_TIMEOUT_MS = 600;
 
 const SIDECAR_SYSTEM_INSTRUCTIONS = [
   'You are Hi0 Computer’s parallel read-only Duplex Sidecar observer.',
@@ -501,6 +507,7 @@ function estimatePromptPayloadBytes(payload: FxSessionPromptInput): number {
 export class ManagedDuplexSidecar {
   private readonly options: ManagedDuplexSidecarOptions;
   private readonly createAgentFn: (options: FxNodeAgentOptions) => FxAgent;
+  private readonly stageFrameCaptureTimeoutMs: number;
   private readonly maxSessionsPerGeneration: number;
   private readonly maxBytesPerGeneration: number;
   private readonly idleReclaimMs: number;
@@ -528,6 +535,11 @@ export class ManagedDuplexSidecar {
   constructor(options: ManagedDuplexSidecarOptions) {
     this.options = options;
     this.createAgentFn = options.createAgent ?? ((opts) => createFxAgent(opts));
+    const rawTimeout = options.stageFrameCaptureTimeoutMs;
+    this.stageFrameCaptureTimeoutMs =
+      typeof rawTimeout === 'number' && Number.isFinite(rawTimeout) && rawTimeout > 0
+        ? Math.floor(rawTimeout)
+        : DEFAULT_STAGE_FRAME_CAPTURE_TIMEOUT_MS;
     this.maxSessionsPerGeneration =
       typeof options.maxSessionsPerGeneration === 'number' &&
       Number.isFinite(options.maxSessionsPerGeneration) &&
@@ -756,6 +768,42 @@ export class ManagedDuplexSidecar {
     }
   }
 
+  private async captureStageFrameBounded(
+    sessionId: string,
+    signal: AbortSignal,
+  ): Promise<ManagedStageFrame | null> {
+    const capturer = this.options.captureStageFrame;
+    if (!capturer || signal.aborted) {
+      return null;
+    }
+
+    let rawCapture: Promise<ManagedStageFrame | null> | ManagedStageFrame | null;
+    try {
+      rawCapture = capturer(sessionId);
+    } catch {
+      return null;
+    }
+
+    const capturePromise = Promise.resolve(rawCapture)
+      .then((frame) => frame ?? null)
+      .catch(() => null);
+
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let onAbort: (() => void) | null = null;
+    try {
+      const timeoutPromise = new Promise<null>((resolve) => {
+        onAbort = () => resolve(null);
+        signal.addEventListener('abort', onAbort, { once: true });
+        timer = setTimeout(() => resolve(null), this.stageFrameCaptureTimeoutMs);
+        timer.unref?.();
+      });
+      return await Promise.race([capturePromise, timeoutPromise]);
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (onAbort) signal.removeEventListener('abort', onAbort);
+    }
+  }
+
   private async ensureSidecarAgent(config: ManagedResolvedProviderConfig): Promise<FxAgent> {
     return this.runWithAgentLock(() => {
       if (this.closed) {
@@ -823,18 +871,14 @@ export class ManagedDuplexSidecar {
     this.activeQueries.set(queryId, abortController);
 
     let emittedStarted = false;
+    let emittedCompleted = false;
     let emittedFailed = false;
     let acquiredAgent: FxAgent | null = null;
     try {
       const includeStageFrame = input.includeStageFrame !== false;
-      const snapshot = await this.options.buildSnapshot(input.sessionId, { includeStageFrame });
-      let stageFrame = snapshot.stageFrame ?? null;
-      if (!stageFrame && includeStageFrame && this.options.captureStageFrame) {
-        stageFrame = (await this.options.captureStageFrame(input.sessionId)) ?? null;
-      }
-      const hydratedSnapshot: ManagedLiveExecutionSnapshot = stageFrame
-        ? { ...snapshot, stageFrame }
-        : snapshot;
+      const snapshot = await this.options.buildSnapshot(input.sessionId, {
+        includeStageFrame: false,
+      });
 
       if (this.closed) {
         throw new Error('ManagedDuplexSidecar is closed.');
@@ -843,7 +887,7 @@ export class ManagedDuplexSidecar {
         throw new Error('Sidecar query cancelled.');
       }
 
-      const activeTurnId = hydratedSnapshot.activeTurn?.turnId;
+      const activeTurnId = snapshot.activeTurn?.turnId;
       emittedStarted = true;
       await this.emit(input.sessionId, {
         type: 'sidecar.started',
@@ -872,8 +916,35 @@ export class ManagedDuplexSidecar {
       const modelCaps = inferModelCapabilities(activeModel, config.providerId, effectiveProtocol);
       const supportsVision = modelCaps.vision !== false;
 
-      const sidecarAgent = await this.ensureSidecarAgent(config);
+      const shouldCaptureStageFrame =
+        supportsVision &&
+        includeStageFrame &&
+        !snapshot.stageFrame &&
+        Boolean(this.options.captureStageFrame);
+
+      const [sidecarAgent, capturedStageFrame] = await Promise.all([
+        this.ensureSidecarAgent(config),
+        shouldCaptureStageFrame
+          ? this.captureStageFrameBounded(input.sessionId, abortController.signal)
+          : Promise.resolve<ManagedStageFrame | null>(null),
+      ]);
       acquiredAgent = sidecarAgent;
+      if (this.closed) {
+        throw new Error('ManagedDuplexSidecar is closed.');
+      }
+      if (abortController.signal.aborted) {
+        throw new Error('Sidecar query cancelled.');
+      }
+
+      const stageFrame =
+        supportsVision && includeStageFrame
+          ? (snapshot.stageFrame ?? capturedStageFrame ?? null)
+          : null;
+      const hydratedSnapshot: ManagedLiveExecutionSnapshot = stageFrame
+        ? { ...snapshot, stageFrame }
+        : snapshot.stageFrame
+          ? { ...snapshot, stageFrame: null }
+          : snapshot;
       const snapshotBlock = formatLiveExecutionSnapshot(hydratedSnapshot);
 
       let candidateImages: ManagedInputImage[] = [];
@@ -1030,7 +1101,7 @@ export class ManagedDuplexSidecar {
         ...(activeTurnId ? { activeTurnId } : {}),
       };
 
-      await this.options.onCompleted?.(outcome);
+      emittedCompleted = true;
       await this.emit(input.sessionId, {
         type: 'sidecar.completed',
         queryId,
@@ -1038,9 +1109,10 @@ export class ManagedDuplexSidecar {
         answer,
         durationMs,
       });
+      await this.options.onCompleted?.(outcome);
       return outcome;
     } catch (err) {
-      if (emittedStarted && !emittedFailed) {
+      if (emittedStarted && !emittedFailed && !emittedCompleted) {
         emittedFailed = true;
         const errMsg = err instanceof Error ? err.message : String(err);
         await this.emit(input.sessionId, {
@@ -1115,6 +1187,9 @@ export class ManagedDuplexSidecar {
       const sidecarAgent = await this.ensureSidecarAgent(config);
       acquiredAgent = sidecarAgent;
       const synthesisMode = inferIntelligentUiSynthesisMode(input);
+      if (synthesisMode === 'app' && !this.closed && !abortController.signal.aborted) {
+        warmSmokeTestWorkerPool();
+      }
       const synthesisInstructions =
         synthesisMode === 'app'
           ? composeInteractiveHtmlAppInstructions(input.theme ?? 'dark')
@@ -1423,6 +1498,7 @@ export class ManagedDuplexSidecar {
   async close(): Promise<void> {
     this.closed = true;
     this.clearIdleReclaimTimer();
+    disposeSmokeTestWorkerPool();
     for (const ctrl of this.activeQueries.values()) {
       ctrl.abort();
     }

@@ -8,6 +8,7 @@ import { afterEach, describe, it } from 'node:test';
 import { performance } from 'node:perf_hooks';
 import {
   GeminiLiveDuplexTransport,
+  ManagedSessionStore,
   StreamingHi0UiFenceExtractor,
   StreamingLiveTranscriptSanitizer,
 } from '@hi0/managed-agent';
@@ -26,6 +27,7 @@ import {
   createManagedLiveWebSocketController,
   isAllowedLiveWebSocketOrigin,
 } from '../src/managed-live-ws.js';
+import { createDurableManagedAgentBackend } from '../src/managed-agent-durable-backend.js';
 import { createHubServer } from '../src/server.js';
 import {
   createHi0SystemSettingsTool,
@@ -6844,6 +6846,196 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     );
     assert.equal(msgsB.filter(isBootstrapWakeDcSend).length, 1);
     wsB.close();
+  });
+
+  it('passes includeRecentMessages: false from captureCompactStageJpeg and skips SQLite message queries on vision fallback ticks', async () => {
+    const tmpDir = makeTempDir('vision-skip-msgs');
+    const upstreamWss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+    await new Promise<void>((resolve) => upstreamWss.once('listening', resolve));
+    const upstreamPort = (upstreamWss.address() as AddressInfo).port;
+    closers.push(async () => {
+      for (const c of upstreamWss.clients) c.terminate();
+      await new Promise<void>((resolve) => upstreamWss.close(() => resolve()));
+    });
+
+    upstreamWss.on('connection', (ws) => {
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (msg.event_type === 'interaction.create') {
+          ws.send(JSON.stringify({ event_type: 'interaction.created', interaction_id: 'int_vision_skip_1' }));
+        }
+      });
+    });
+
+    const stageFrameJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0xff, 0xd9]).toString('base64');
+    const hub = await createHubServer({
+      port: 0,
+      host: '127.0.0.1',
+      baseDataDir: join(tmpDir, 'data'),
+      workspaceDir: join(tmpDir, 'workspace'),
+      initialControlState: 'AGENT_CONTROL',
+      managedAgentBackend: (ctx) =>
+        createDurableManagedAgentBackend(ctx, {
+          hooks: {
+            captureStageFrame: async () => ({
+              mimeType: 'image/jpeg',
+              data: stageFrameJpeg,
+            }),
+          },
+        }),
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyVisionSkipTestKey0000000000001',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const created = hub.managedAgentHost.createSession({ title: 'Vision Skip Messages Session' });
+    for (let i = 0; i < 12; i += 1) {
+      hub.managedAgentHost.appendLiveMessage?.(created.id, {
+        role: i % 2 === 0 ? 'user' : 'assistant',
+        text: `History turn ${i}`,
+      });
+    }
+
+    const origListMessages = ManagedSessionStore.prototype.listMessages;
+    const origListRecentMessages = ManagedSessionStore.prototype.listRecentMessages;
+    let listMessagesCalls = 0;
+    let listRecentMessagesCalls = 0;
+    ManagedSessionStore.prototype.listMessages = function (...args) {
+      listMessagesCalls += 1;
+      return origListMessages.apply(this, args);
+    };
+    ManagedSessionStore.prototype.listRecentMessages = function (...args) {
+      listRecentMessagesCalls += 1;
+      return origListRecentMessages.apply(this, args);
+    };
+
+    try {
+      // 1. Direct durable backend check: includeRecentMessages: false skips SQLite message queries
+      const frameOnlySnap = await hub.managedAgentHost.getLiveExecutionSnapshot(created.id, {
+        includeStageFrame: true,
+        includeRecentMessages: false,
+      });
+      assert.deepEqual(frameOnlySnap.recentMessages, []);
+      assert.equal(frameOnlySnap.stageFrame?.data, stageFrameJpeg);
+      assert.equal(listMessagesCalls, 0);
+      assert.equal(listRecentMessagesCalls, 0);
+
+      // 2. Default includeRecentMessages (true) uses indexed listRecentMessages(sessionId, 6), never listMessages()
+      const defaultSnap = await hub.managedAgentHost.getLiveExecutionSnapshot(created.id, {
+        includeStageFrame: false,
+      });
+      assert.equal(defaultSnap.recentMessages.length, 6);
+      assert.equal(defaultSnap.recentMessages[0]?.text, 'History turn 6');
+      assert.equal(defaultSnap.recentMessages[5]?.text, 'History turn 11');
+      assert.equal(listMessagesCalls, 0);
+      assert.equal(listRecentMessagesCalls, 1);
+
+      // 3. Stage vision fallback in managed-live-ws passes includeRecentMessages: false and triggers zero message queries
+      listMessagesCalls = 0;
+      listRecentMessagesCalls = 0;
+      const snapshotCalls: Array<{
+        sessionId: string;
+        options?: { includeStageFrame?: boolean; includeRecentMessages?: boolean };
+      }> = [];
+      const wrappedHost = {
+        ...hub.managedAgentHost,
+        getLiveExecutionSnapshot: async (
+          sessionId: string,
+          options?: { includeStageFrame?: boolean; includeRecentMessages?: boolean },
+        ) => {
+          snapshotCalls.push({ sessionId, options });
+          return await hub.managedAgentHost.getLiveExecutionSnapshot(sessionId, options);
+        },
+      };
+
+      const testHttp = createServer();
+      await new Promise<void>((resolve) => testHttp.listen(0, '127.0.0.1', () => resolve()));
+      const livePort = (testHttp.address() as AddressInfo).port;
+      const liveCtrl = createManagedLiveWebSocketController({
+        host: wrappedHost,
+        getServerPort: () => livePort,
+        authenticateRequest: () => ({ kind: 'session', canControl: true }),
+        arbiter: hub.arbiter,
+        stageVisionIntervalMs: 30,
+        // Shadow returns undefined so captureCompactStageJpeg falls back to getLiveExecutionSnapshot
+        getShadow: () => undefined,
+      });
+      testHttp.on('upgrade', (req, socket, head) => {
+        const u = new URL(req.url ?? '/', `http://127.0.0.1:${livePort}`);
+        liveCtrl.handleUpgrade(req, socket, head, u);
+      });
+      closers.push(async () => {
+        await liveCtrl.close();
+        await new Promise<void>((resolve) => testHttp.close(() => resolve()));
+      });
+
+      const ws = new WebSocket(
+        `ws://127.0.0.1:${livePort}/api/managed/live?sessionId=${encodeURIComponent(created.id)}`,
+        {
+          headers: { Origin: `http://127.0.0.1:${livePort}` },
+        },
+      );
+      closers.push(async () => {
+        if (ws.readyState === WebSocket.OPEN) ws.close();
+      });
+
+      await new Promise<void>((resolveReady, rejectReady) => {
+        ws.on('message', (raw) => {
+          const m = JSON.parse(String(raw)) as { type?: string; error?: string };
+          if (m.type === 'live.ready') resolveReady();
+          if (m.type === 'live.error') rejectReady(new Error(m.error));
+        });
+        ws.once('error', rejectReady);
+      });
+
+      // Wait for at least one stage vision fallback call (includeStageFrame: true)
+      await waitForCondition(
+        () => snapshotCalls.some((c) => c.options?.includeStageFrame === true),
+        2_000,
+        'stage vision fallback getLiveExecutionSnapshot call',
+      );
+      const visionCalls = snapshotCalls.filter((c) => c.options?.includeStageFrame === true);
+      assert.ok(visionCalls.length >= 1);
+      for (const call of visionCalls) {
+        assert.equal(
+          call.options?.includeRecentMessages,
+          false,
+          'captureCompactStageJpeg must pass includeRecentMessages: false',
+        );
+      }
+
+      // Reset counters after attach and verify subsequent vision ticks perform zero SQLite message queries
+      const nonVisionCallsBefore = snapshotCalls.filter(
+        (c) => c.options?.includeStageFrame !== true,
+      ).length;
+      const visionCallsBefore = visionCalls.length;
+      listMessagesCalls = 0;
+      listRecentMessagesCalls = 0;
+
+      await waitForCondition(
+        () =>
+          snapshotCalls.filter((c) => c.options?.includeStageFrame === true).length >
+          visionCallsBefore,
+        2_000,
+        'subsequent stage vision tick',
+      );
+      const nonVisionCallsAfter = snapshotCalls.filter(
+        (c) => c.options?.includeStageFrame !== true,
+      ).length;
+      assert.equal(nonVisionCallsAfter, nonVisionCallsBefore);
+      assert.equal(listMessagesCalls, 0);
+      assert.equal(listRecentMessagesCalls, 0);
+
+      ws.close();
+    } finally {
+      ManagedSessionStore.prototype.listMessages = origListMessages;
+      ManagedSessionStore.prototype.listRecentMessages = origListRecentMessages;
+    }
   });
 
   it('rebinds transport sessionId on session.switch for WebSocket and WebRTC tool calls and queues mid-connect voice.switch without teardownClient', async () => {
