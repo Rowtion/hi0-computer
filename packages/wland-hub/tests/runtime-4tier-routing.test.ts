@@ -1485,7 +1485,10 @@ test('ui_type(app="chromium") routes to Host Browser CDP even when no Wayland ch
       cdpCalls.push({ method, params });
       return { ok: true, targetId: 'HB1', result: {} };
     },
-    cdpBatch: async () => ({ ok: true, results: [] }),
+    cdpBatch: async (cmds: Array<{ method: string; params?: Record<string, unknown> }>) => {
+      for (const cmd of cmds) cdpCalls.push(cmd);
+      return { ok: true, results: cmds.map(() => ({})) };
+    },
   };
   const arbiter = new InputArbiter();
   const runtime = createMcpRuntime({

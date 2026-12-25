@@ -273,6 +273,18 @@ export type GlassView = {
    */
   pulled?: { x: number; y: number; sx: number; sy: number }
   /**
+   * `false`: this glass does not follow cursor hover lighting (`uLightDir` / `uLightMix`), so
+   * mouse movement does not wake the render loop or schedule `lightOnly` redraws for it.
+   * Omitted or `true`: cursor lighting is enabled.
+   */
+  cursorLight?: boolean
+  /**
+   * `true`: opt into periodic (`REPAINT_EVERY`) refraction re-snapshots during `lightOnly` hover
+   * frames when the pointer is near the glass. Omitted or `false`: `lightOnly` frames keep the
+   * cached refraction texture until explicitly invalidated.
+   */
+  hoverBackdrop?: boolean
+  /**
    * Set by the engine: the hosts of the glass this one melts into (COHESION), or none. Melted,
    * they are one body with it, so a view leaves them out of its picture of what lies behind
    * (GlassLayer does). The list is replaced only when the glass it names changes.
@@ -2133,11 +2145,18 @@ function createEngine(): GlassEngine | null {
 
   // Cursor light: shared, fades in on the first mouse move, out when the pointer leaves.
   const pointer = { x: 0, y: 0, active: false, moved: false, mix: 0 }
+  const hasCursorLightView = () => {
+    for (const v of views) {
+      if (v.visible && v.cursorLight !== false) return true
+    }
+    return false
+  }
 
   // Pointer light (LIGHT). `beam` is the pointer that lights: where it is, what it is over
   // and which pointer is held (`id`, -1 = none).
   // Each lit view keeps its own light: how bright (a spring), where on the glass, and why.
   const beam = { x: 0, y: 0, over: null as EventTarget | null, id: -1 }
+  let beamMoved = false
   type Lit = {
     glow: Spring
     /** The light's centre, relative to the lens centre (CSS px). */
@@ -2692,9 +2711,10 @@ function createEngine(): GlassEngine | null {
       const sized = p.w === devW && p.h === devH && p.skip === skip
       // (A texture that holds only a part of the picture is painted again once the glass reads past it.)
       const held = holds(p.held, part)
-      if (pointer.active && Math.abs(pointer.x - m.screenX) <= m.width / 2 + POINTER_NEAR.reach && Math.abs(pointer.y - m.screenY) <= m.height / 2 + POINTER_NEAR.reach) p.near = now
+      const keepOnLight = lightOnly && !v.hoverBackdrop
+      if (v.hoverBackdrop && pointer.active && Math.abs(pointer.x - m.screenX) <= m.width / 2 + POINTER_NEAR.reach && Math.abs(pointer.y - m.screenY) <= m.height / 2 + POINTER_NEAR.reach) p.near = now
       const away = lightOnly && now - p.near > POINTER_NEAR.after
-      fresh = !repaint && sized && held && (kept || away || now - p.at < REPAINT_EVERY)
+      fresh = !repaint && sized && held && (kept || keepOnLight || away || now - p.at < REPAINT_EVERY)
       if (!fresh) {
         // The page's picture, smaller where the frost never reads it at full size (BACK_SKIP),
         // and fitted to its canvas, so that it covers the glass's canvas exactly as before.
@@ -3113,13 +3133,19 @@ function createEngine(): GlassEngine | null {
     const dt = last ? Math.min((now - last) / 1000, 1 / 30) : 1 / 60
     last = now
     const still = reduced.matches
-    const target = pointer.active && !still ? 1 : 0
+    const anyCursorLight = hasCursorLightView()
+    const target = anyCursorLight && pointer.active && !still ? 1 : 0
     const before = pointer.mix
-    pointer.mix += (target - pointer.mix) * Math.min(1, dt * 6)
-    if (Math.abs(pointer.mix - target) < 0.002) pointer.mix = target
-    const relight = pointer.moved || pointer.mix !== before
+    if (!anyCursorLight) pointer.mix = 0
+    else {
+      pointer.mix += (target - pointer.mix) * Math.min(1, dt * 6)
+      if (Math.abs(pointer.mix - target) < 0.002) pointer.mix = target
+    }
+    const relight = anyCursorLight && (pointer.moved || pointer.mix !== before)
     pointer.moved = false
-    let running = pointer.mix !== target
+    const beamChanged = beamMoved
+    beamMoved = false
+    let running = anyCursorLight && pointer.mix !== target
     busy = ranLast || running
     // Motion from outside the engine first: the glass it moves is measured and drawn after it, on this frame.
     if (stepDrivers(dt)) running = busy = true
@@ -3170,9 +3196,10 @@ function createEngine(): GlassEngine | null {
           if (a) walked = fading = a.due = true
         }
       }
-      if (moving || glowing || v.dirty || again || relight || fading) {
+      const viewRelight = beamChanged || (relight && v.cursorLight !== false)
+      if (moving || glowing || v.dirty || again || viewRelight || fading) {
         // Nothing but that fade: the page's picture is not read again for it.
-        const kept = !(moving || glowing || v.dirty || again || relight)
+        const kept = !(moving || glowing || v.dirty || again || viewRelight)
         const refresh = v.dirty
         v.dirty = false
         v.repaint = false
@@ -3288,15 +3315,21 @@ function createEngine(): GlassEngine | null {
       pointer.x = e.clientX
       pointer.y = e.clientY
       pointer.active = true
-      pointer.moved = true
-      wake()
+      if (hasCursorLightView()) {
+        pointer.moved = true
+        wake()
+      }
     },
     { passive: true },
   )
   document.documentElement.addEventListener('pointerleave', () => {
     pointer.active = false
-    pointer.moved = true
-    wake()
+    if (hasCursorLightView() && (pointer.mix > 0 || pointer.moved)) {
+      pointer.moved = true
+      wake()
+    } else if (!hasCursorLightView()) {
+      pointer.mix = 0
+    }
   })
   // Pull (PULL): a press holds the innermost glass under it that asks to be pulled, and it is
   // followed over the whole window until it lets go.
@@ -3354,7 +3387,7 @@ function createEngine(): GlassEngine | null {
   // Pointer light (LIGHT): where the lighting pointer is, what it is over and whether it is held.
   // Which glass that lights is decided when each glass is drawn, so every change asks for a frame.
   const lightMoved = () => {
-    pointer.moved = true
+    beamMoved = true
     wake()
   }
   window.addEventListener(

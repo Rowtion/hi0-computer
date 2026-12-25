@@ -935,6 +935,8 @@ export abstract class BaseHttpGuestVmDriver {
   private systemStartedCache: { expiresAt: number } | null = null;
   private pendingSystemStarted: Promise<void> | null = null;
   private vmRunningCache: { value: boolean; expiresAt: number } | null = null;
+  private cdpTargetsUnsupported = false;
+  private cdpTargetsCacheGeneration = 0;
 
   protected appliedCpus: number;
   protected appliedMemory: string;
@@ -949,6 +951,7 @@ export abstract class BaseHttpGuestVmDriver {
   private pendingStatus: Promise<VmStatus> | null = null;
   private cachedStatus: VmStatus | null = null;
   private cachedStatusAt = 0;
+  private readonly statusListeners = new Set<(status: VmStatus) => void>();
   private shellDispatcher: ShellDispatcher | null = null;
   private lifecycleTail: Promise<unknown> = Promise.resolve();
   protected paused = false;
@@ -1206,8 +1209,14 @@ export abstract class BaseHttpGuestVmDriver {
     return Boolean(this.systemStartedCache && this.isProbeCacheFresh(this.systemStartedCache.expiresAt));
   }
 
+  isCdpTargetsKnownUnsupported(): boolean {
+    return this.cdpTargetsUnsupported;
+  }
+
   invalidateProbeCache(opts?: { keepEngine?: boolean }): void {
     this.vmRunningCache = null;
+    this.cdpTargetsUnsupported = false;
+    this.cdpTargetsCacheGeneration += 1;
     if (!opts?.keepEngine) {
       this.engineDiagnosticsCache = null;
       this.pendingEngineDiagnostics = null;
@@ -1801,9 +1810,27 @@ export abstract class BaseHttpGuestVmDriver {
     return this.ensureRunningUnlocked();
   }
 
+  onStatusChange(listener: (status: VmStatus) => void): () => void {
+    this.statusListeners.add(listener);
+    return () => {
+      this.statusListeners.delete(listener);
+    };
+  }
+
+  peekCachedStatus(): VmStatus | null {
+    return this.cachedStatus;
+  }
+
   protected recordCachedStatus(status: VmStatus): VmStatus {
     this.cachedStatus = status;
     this.cachedStatusAt = Date.now();
+    for (const listener of this.statusListeners) {
+      try {
+        listener(status);
+      } catch {
+        // Isolate subscriber errors from VM lifecycle operations
+      }
+    }
     return status;
   }
 
@@ -2016,12 +2043,22 @@ export abstract class BaseHttpGuestVmDriver {
 
   async cdpTargets(cdpPort?: number): Promise<CdpTarget[]> {
     const validPort = this.validateOptionalCdpPort(cdpPort);
+    if (this.cdpTargetsUnsupported) {
+      return [];
+    }
+    const generation = this.cdpTargetsCacheGeneration;
     const query = validPort !== undefined ? `?port=${encodeURIComponent(String(validPort))}` : '';
     const res = await fetch(`http://127.0.0.1:${this.launcherPort}/cdp/targets${query}`, {
       headers: this.launcherHeaders(),
       signal: AbortSignal.timeout(5_000),
     });
     if (!res.ok) {
+      if (
+        (res.status === 404 || res.status === 405 || res.status === 501) &&
+        generation === this.cdpTargetsCacheGeneration
+      ) {
+        this.cdpTargetsUnsupported = true;
+      }
       return [];
     }
     const body = (await res.json()) as { ok?: boolean; targets?: CdpTarget[] };

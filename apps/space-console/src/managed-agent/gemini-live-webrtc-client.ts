@@ -151,11 +151,28 @@ export class GeminiLiveWebRtcClient {
     return this.audioSender;
   }
 
+  private isInitialOutboundTrackActive(): boolean {
+    const initialStream = this.opts.initialOutboundStream;
+    const activeTrack = this.audioSender?.track ?? null;
+    if (!initialStream || !activeTrack || activeTrack.readyState === 'ended') {
+      return false;
+    }
+    return initialStream.getAudioTracks().includes(activeTrack);
+  }
+
   /** Swaps the active outbound microphone track after hardware disconnect/devicechange recovery. */
-  async replaceLocalMediaStream(stream: MediaStream): Promise<boolean> {
+  async replaceLocalMediaStream(
+    stream: MediaStream,
+    options?: { deferTrackSwap?: boolean },
+  ): Promise<boolean> {
     this.localMediaStream = stream;
     if (this.closed) return false;
-    const newTrack = stream.getAudioTracks()[0] ?? null;
+    const shouldDefer = options?.deferTrackSwap ?? this.isInitialOutboundTrackActive();
+    if (shouldDefer) {
+      return false;
+    }
+    const newTrack =
+      stream.getAudioTracks().find((track) => track && track.readyState !== 'ended') ?? null;
     if (!this.audioSender || !newTrack || typeof this.audioSender.replaceTrack !== 'function') {
       return false;
     }
