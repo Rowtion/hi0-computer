@@ -25,12 +25,14 @@ import type {
   ManagedQuestionOption,
   ManagedQuestionRequest,
   ManagedRelayProtocol,
+  ManagedSessionBudget,
   ManagedSessionDetail,
   ManagedSessionRenameRequest,
   ManagedSessionStatus,
   ManagedSessionSummary,
   ManagedToolTrace,
   ManagedTurnHeartbeatPhase,
+  ManagedTurnUsage,
 } from '@hi0/protocol';
 
 export type {
@@ -60,12 +62,14 @@ export type {
   ManagedQuestionOption,
   ManagedQuestionRequest,
   ManagedRelayProtocol,
+  ManagedSessionBudget,
   ManagedSessionDetail,
   ManagedSessionRenameRequest,
   ManagedSessionStatus,
   ManagedSessionSummary,
   ManagedToolTrace,
   ManagedTurnHeartbeatPhase,
+  ManagedTurnUsage,
 };
 
 export interface ManagedOAuthCredentials {
@@ -95,14 +99,6 @@ export type ManagedQuestionAnswerValue = string | string[];
 export interface ManagedQuestionAnswerPayload {
   action?: 'answered' | 'declined';
   answers?: Record<string, ManagedQuestionAnswerValue>;
-}
-
-export interface ManagedTurnUsage {
-  inputTokens?: number;
-  outputTokens?: number;
-  cacheReadTokens?: number;
-  cacheWriteTokens?: number;
-  reasoningTokens?: number;
 }
 
 export interface ManagedEventEnvelope {
@@ -198,6 +194,7 @@ export type ManagedSessionEventPayload =
       messageId?: string;
       error: string;
       code?: string;
+      usage?: ManagedTurnUsage;
     }
   | {
       type: 'turn.heartbeat';

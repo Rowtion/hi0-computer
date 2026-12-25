@@ -1924,6 +1924,153 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
     assert.equal(delAbsentJson.deleted, false);
   });
 
+  it('persists per-turn and cumulative usage/cost estimates and supports budget cap creation and PATCH updates', async () => {
+    const baseDataDir = makeTempDir('usage-budget-data');
+    const workspaceDir = makeTempDir('usage-budget-ws');
+    let turnNumber = 0;
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir,
+      workspaceDir,
+      hostBrowser: null,
+      managedAgentHooks: {
+        turnExecutor: async (ctx) => {
+          turnNumber += 1;
+          if (turnNumber === 1) {
+            ctx.emitTextDelta('First turn completed.');
+            return {
+              text: 'First turn completed.',
+              usage: { inputTokens: 10_000, outputTokens: 2_000, cacheReadTokens: 1_000 },
+              estimatedCostUsd: 0.0603,
+            };
+          }
+          // Turn 2 returns partial usage on cancellation
+          return {
+            text: 'Stopped early.',
+            stopReason: 'cancelled',
+            usage: { inputTokens: 2_000, outputTokens: 500 },
+            estimatedCostUsd: 0.0135,
+          };
+        },
+      },
+    });
+    closers.push(() => hub.close());
+
+    const authHeaders = {
+      'X-Hi0-Session-Token': hub.sessionToken,
+      'Content-Type': 'application/json',
+    };
+
+    // Configure provider so turns can run
+    const cfgRes = await fetch(`${hub.url}/api/managed/providers/config`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({
+        activeProvider: 'anthropic',
+        model: 'claude-sonnet-5-5',
+        apiKey: 'sk-ant-test-usage-budget-0001',
+      }),
+    });
+    assert.equal(cfgRes.status, 200);
+
+    // Create session with initial budget caps
+    const createRes = await fetch(`${hub.url}/api/managed/sessions`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        title: 'Usage & Budget Session',
+        budget: { maxSteps: 10, maxSpendUsd: 0.5 },
+      }),
+    });
+    assert.equal(createRes.status, 201);
+    const created = (await createRes.json()) as {
+      session: { id: string; budget?: { maxSteps?: number; maxSpendUsd?: number } };
+    };
+    assert.deepEqual(created.session.budget, { maxSteps: 10, maxSpendUsd: 0.5 });
+
+    // Open SSE and run turn 1 + turn 2
+    const sse = await openSseReader(`${hub.url}/api/managed/events`, {
+      'X-Hi0-Session-Token': hub.sessionToken,
+    });
+    closers.push(async () => sse.destroy());
+
+    const t1 = await fetch(`${hub.url}/api/managed/sessions/${created.session.id}/prompt`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ text: 'Run step 1' }),
+    });
+    assert.equal(t1.status, 200);
+    const done1 = await sse.waitForEvent(
+      (ev) => ev.sessionId === created.session.id && ev.type === 'turn.completed',
+    );
+    assert.equal(done1.type, 'turn.completed');
+    assert.deepEqual(done1.usage, { inputTokens: 10_000, outputTokens: 2_000, cacheReadTokens: 1_000 });
+    assert.equal(done1.estimatedCostUsd, 0.0603);
+
+    const t2 = await fetch(`${hub.url}/api/managed/sessions/${created.session.id}/prompt`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ text: 'Run step 2' }),
+    });
+    assert.equal(t2.status, 200);
+    await sse.waitForEvent(
+      (ev) =>
+        ev.sessionId === created.session.id &&
+        ev.type === 'turn.completed' &&
+        ev.seq > done1.seq,
+    );
+
+    // Fetch session detail and verify cumulative totals + per-message usage
+    const detailRes = await fetch(`${hub.url}/api/managed/sessions/${created.session.id}`, {
+      headers: authHeaders,
+    });
+    assert.equal(detailRes.status, 200);
+    const detailJson = (await detailRes.json()) as {
+      session: {
+        usage?: { inputTokens: number; outputTokens: number; cacheReadTokens?: number };
+        estimatedCostUsd?: number;
+        stepCount?: number;
+        budget?: { maxSteps?: number; maxSpendUsd?: number };
+        messages: Array<{
+          role: string;
+          usage?: { inputTokens: number; outputTokens: number };
+          estimatedCostUsd?: number;
+        }>;
+      };
+    };
+    assert.deepEqual(detailJson.session.usage, {
+      inputTokens: 12_000,
+      outputTokens: 2_500,
+      cacheReadTokens: 1_000,
+    });
+    assert.equal(detailJson.session.estimatedCostUsd, 0.0738);
+    const assistantMsgs = detailJson.session.messages.filter((m) => m.role === 'assistant');
+    assert.equal(assistantMsgs.length, 2);
+    assert.equal(assistantMsgs[0]?.estimatedCostUsd, 0.0603);
+    assert.equal(assistantMsgs[1]?.estimatedCostUsd, 0.0135);
+
+    // PATCH budget caps (raise maxSteps, clear maxSpendUsd)
+    const patchRes = await fetch(`${hub.url}/api/managed/sessions/${created.session.id}`, {
+      method: 'PATCH',
+      headers: authHeaders,
+      body: JSON.stringify({ budget: { maxSteps: 25, maxSpendUsd: null } }),
+    });
+    assert.equal(patchRes.status, 200);
+    const patched = (await patchRes.json()) as {
+      session: { budget?: { maxSteps?: number; maxSpendUsd?: number } };
+    };
+    assert.deepEqual(patched.session.budget, { maxSteps: 25 });
+
+    // Invalid budget rejected with 400
+    const badPatchRes = await fetch(`${hub.url}/api/managed/sessions/${created.session.id}`, {
+      method: 'PATCH',
+      headers: authHeaders,
+      body: JSON.stringify({ budget: { maxSteps: -5 } }),
+    });
+    assert.equal(badPatchRes.status, 400);
+  });
+
   it('GET /api/status calls lightweight isConfigured() instead of getStatus()', async () => {
     const dataDir = makeTempDir('status-is-configured-data');
     const workspaceDir = makeTempDir('status-is-configured-ws');

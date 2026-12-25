@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import {
   MANAGED_EFFORT_MODES,
@@ -20,18 +20,21 @@ import {
   type ManagedProviderPublicConfig,
   type ManagedQuestionRequest,
   type ManagedRelayProtocol,
+  type ManagedSessionBudget,
   type ManagedSessionDetail,
   type ManagedSessionEvent,
   type ManagedSessionEventInput,
   type ManagedSessionStatus,
   type ManagedSessionSummary,
   type ManagedToolTrace,
+  type ManagedTurnUsage,
 } from '@hi0/protocol';
 import {
   hydrateExternalCatalogCache,
   inferModelCapabilities,
   type ExternalCatalogCachePayload,
 } from './model-catalog.js';
+import { normalizeTurnUsage } from './pricing.js';
 import {
   MANAGED_PROVIDER_PRESETS,
   getManagedProviderPreset,
@@ -48,6 +51,7 @@ import {
   openManagedSqliteDb,
 } from './sqlite-world.js';
 import { redactSecrets } from './secret-redaction.js';
+import { deleteSessionScreenshotsDir } from './step-screenshots.js';
 import {
   buildCjkFtsQueryTerms,
   tokenizeForCjkFts,
@@ -112,6 +116,8 @@ const STRUCTURAL_UNSCRUBBED_KEYS = new Set<string>([
   'stopReason',
   'queuedAs',
   'code',
+  'filename',
+  'mimeType',
 ]);
 
 export interface StoredProviderOAuthToken {
@@ -156,6 +162,8 @@ export interface ManagedSessionStoreOptions {
   db?: DatabaseSync;
   /** SQLite file path (or `':memory:'`) when opening a dedicated DB connection or hardening file perms. */
   dbPath?: string;
+  /** Optional directory where per-session step screenshots are persisted on disk. */
+  screenshotsDir?: string;
   /** Whether to reset interrupted `'running'`/`'waiting_*'` sessions to `'idle'` on startup. Default `true`. */
   recoverRunningOnOpen?: boolean;
   /** Optional external OS-vault/encrypted secret store for provider API keys (never stored in plaintext SQLite). */
@@ -219,6 +227,15 @@ interface SessionRow {
   model: string;
   last_message_preview: string | null;
   pending_question_json: string | null;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  cache_read_tokens: number | null;
+  cache_write_tokens: number | null;
+  reasoning_tokens: number | null;
+  estimated_cost_usd: number | null;
+  step_count: number | null;
+  max_steps: number | null;
+  max_spend_usd: number | null;
   created_at: number;
   updated_at: number;
 }
@@ -234,9 +251,20 @@ interface MessageRow {
   is_sidecar: number | null;
   query_id: string | null;
   tool_traces_json: string | null;
+  usage_json: string | null;
+  estimated_cost_usd: number | null;
   stop_reason: string | null;
   created_at: number;
 }
+
+const SESSION_SELECT_COLUMNS = `id, agent_id, title, status, provider, model,
+  last_message_preview, pending_question_json,
+  input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens,
+  estimated_cost_usd, step_count, max_steps, max_spend_usd,
+  created_at, updated_at`;
+
+const MESSAGE_SELECT_COLUMNS = `seq, id, session_id, role, text, thought, mode, is_sidecar,
+  query_id, tool_traces_json, usage_json, estimated_cost_usd, stop_reason, created_at`;
 
 interface EventRow {
   seq: number;
@@ -266,6 +294,7 @@ function deriveSessionTitle(text: string): string {
 export class ManagedSessionStore {
   readonly db: DatabaseSync;
   readonly dbPath: string | null;
+  readonly screenshotsDir: string | null;
   private readonly ownsDb: boolean;
   private readonly secretStore?: ProviderSecretStore;
   private readonly emitter = new EventEmitter();
@@ -312,8 +341,7 @@ export class ManagedSessionStore {
     this.emitter.setMaxListeners(0);
     this.initSchema();
     this.stmtGetSession = this.db.prepare(
-      `SELECT id, agent_id, title, status, provider, model,
-              last_message_preview, pending_question_json, created_at, updated_at
+      `SELECT ${SESSION_SELECT_COLUMNS}
        FROM managed_sessions
        WHERE id = ?`,
     );
@@ -333,6 +361,12 @@ export class ManagedSessionStore {
     if (this.dbPath) {
       hardenSqliteFilePermissions(this.dbPath);
     }
+
+    this.screenshotsDir = options.screenshotsDir
+      ? resolve(options.screenshotsDir)
+      : this.dbPath
+        ? join(dirname(this.dbPath), 'session-screenshots')
+        : null;
   }
 
   private initSchema(): void {
@@ -380,6 +414,15 @@ export class ManagedSessionStore {
         model TEXT NOT NULL,
         last_message_preview TEXT,
         pending_question_json TEXT,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+        reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+        estimated_cost_usd REAL,
+        step_count INTEGER NOT NULL DEFAULT 0,
+        max_steps INTEGER,
+        max_spend_usd REAL,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
@@ -398,6 +441,8 @@ export class ManagedSessionStore {
         is_sidecar INTEGER NOT NULL DEFAULT 0,
         query_id TEXT,
         tool_traces_json TEXT,
+        usage_json TEXT,
+        estimated_cost_usd REAL,
         stop_reason TEXT,
         created_at INTEGER NOT NULL
       );
@@ -459,6 +504,32 @@ export class ManagedSessionStore {
       }
     }
 
+    const existingSessCols = new Set(
+      (
+        this.db.prepare('PRAGMA table_info(managed_sessions)').all() as Array<{
+          name?: string;
+        }>
+      )
+        .map((c) => c.name)
+        .filter((n): n is string => typeof n === 'string'),
+    );
+    const addSessCols: Array<[string, string]> = [
+      ['input_tokens', 'INTEGER NOT NULL DEFAULT 0'],
+      ['output_tokens', 'INTEGER NOT NULL DEFAULT 0'],
+      ['cache_read_tokens', 'INTEGER NOT NULL DEFAULT 0'],
+      ['cache_write_tokens', 'INTEGER NOT NULL DEFAULT 0'],
+      ['reasoning_tokens', 'INTEGER NOT NULL DEFAULT 0'],
+      ['estimated_cost_usd', 'REAL'],
+      ['step_count', 'INTEGER NOT NULL DEFAULT 0'],
+      ['max_steps', 'INTEGER'],
+      ['max_spend_usd', 'REAL'],
+    ];
+    for (const [colName, colType] of addSessCols) {
+      if (!existingSessCols.has(colName)) {
+        this.db.exec(`ALTER TABLE managed_sessions ADD COLUMN ${colName} ${colType}`);
+      }
+    }
+
     const existingMsgCols = new Set(
       (
         this.db.prepare('PRAGMA table_info(managed_messages)').all() as Array<{
@@ -471,6 +542,8 @@ export class ManagedSessionStore {
     const addMsgCols: Array<[string, string]> = [
       ['is_sidecar', 'INTEGER NOT NULL DEFAULT 0'],
       ['query_id', 'TEXT'],
+      ['usage_json', 'TEXT'],
+      ['estimated_cost_usd', 'REAL'],
     ];
     for (const [colName, colType] of addMsgCols) {
       if (!existingMsgCols.has(colName)) {
@@ -1755,6 +1828,51 @@ export class ManagedSessionStore {
       }
     }
 
+    const inputTokens = Math.max(0, row.input_tokens ?? 0);
+    const outputTokens = Math.max(0, row.output_tokens ?? 0);
+    const cacheReadTokens = Math.max(0, row.cache_read_tokens ?? 0);
+    const cacheWriteTokens = Math.max(0, row.cache_write_tokens ?? 0);
+    const reasoningTokens = Math.max(0, row.reasoning_tokens ?? 0);
+    const hasUsage =
+      inputTokens > 0 ||
+      outputTokens > 0 ||
+      cacheReadTokens > 0 ||
+      cacheWriteTokens > 0 ||
+      reasoningTokens > 0;
+    const usage: ManagedTurnUsage | undefined = hasUsage
+      ? {
+          inputTokens,
+          outputTokens,
+          ...(cacheReadTokens > 0 ? { cacheReadTokens } : {}),
+          ...(cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
+          ...(reasoningTokens > 0 ? { reasoningTokens } : {}),
+        }
+      : undefined;
+    const estimatedCostUsd =
+      typeof row.estimated_cost_usd === 'number' &&
+      Number.isFinite(row.estimated_cost_usd) &&
+      row.estimated_cost_usd >= 0
+        ? row.estimated_cost_usd
+        : undefined;
+    const stepCount = Math.max(0, row.step_count ?? 0);
+    const maxSteps =
+      typeof row.max_steps === 'number' && Number.isFinite(row.max_steps) && row.max_steps > 0
+        ? Math.floor(row.max_steps)
+        : undefined;
+    const maxSpendUsd =
+      typeof row.max_spend_usd === 'number' &&
+      Number.isFinite(row.max_spend_usd) &&
+      row.max_spend_usd > 0
+        ? row.max_spend_usd
+        : undefined;
+    const budget: ManagedSessionBudget | undefined =
+      maxSteps !== undefined || maxSpendUsd !== undefined
+        ? {
+            ...(maxSteps !== undefined ? { maxSteps } : {}),
+            ...(maxSpendUsd !== undefined ? { maxSpendUsd } : {}),
+          }
+        : undefined;
+
     const summary: ManagedSessionSummary = {
       id: row.id,
       agentId: row.agent_id,
@@ -1770,6 +1888,10 @@ export class ManagedSessionStore {
         ? { lastMessagePreview: this.scrubString(row.last_message_preview) }
         : {}),
       ...(pendingQuestion !== undefined ? { pendingQuestion } : {}),
+      ...(usage ? { usage } : {}),
+      ...(estimatedCostUsd !== undefined ? { estimatedCostUsd } : {}),
+      ...(stepCount > 0 ? { stepCount } : {}),
+      ...(budget ? { budget } : {}),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
@@ -1788,6 +1910,21 @@ export class ManagedSessionStore {
         toolTraces = undefined;
       }
     }
+
+    let usage: ManagedTurnUsage | undefined;
+    if (row.usage_json) {
+      try {
+        usage = normalizeTurnUsage(JSON.parse(row.usage_json) as ManagedTurnUsage);
+      } catch {
+        usage = undefined;
+      }
+    }
+    const estimatedCostUsd =
+      typeof row.estimated_cost_usd === 'number' &&
+      Number.isFinite(row.estimated_cost_usd) &&
+      row.estimated_cost_usd >= 0
+        ? row.estimated_cost_usd
+        : undefined;
 
     const isSidecar = row.is_sidecar === 1 || row.mode === 'ask' || row.stop_reason === 'sidecar';
     const msg: ManagedMessage = {
@@ -1808,6 +1945,8 @@ export class ManagedSessionStore {
       ...(isSidecar ? { sidecar: true } : {}),
       ...(row.query_id ? { queryId: row.query_id } : {}),
       ...(toolTraces ? { toolTraces } : {}),
+      ...(usage ? { usage } : {}),
+      ...(estimatedCostUsd !== undefined ? { estimatedCostUsd } : {}),
       createdAt: row.created_at,
       ...(row.stop_reason ? { stopReason: row.stop_reason } : {}),
     };
@@ -1821,6 +1960,7 @@ export class ManagedSessionStore {
     provider?: ManagedProviderId;
     model?: string;
     status?: ManagedSessionStatus;
+    budget?: ManagedSessionBudget;
     emitEvent?: boolean;
   }): ManagedSessionSummary {
     const publicCfg = this.getPublicConfig();
@@ -1835,6 +1975,18 @@ export class ManagedSessionStore {
     const scrubbedRawTitle = input?.title ? this.scrubString(input.title.trim()) : '';
     const title = scrubbedRawTitle || 'New Session';
     const status = input?.status ?? 'idle';
+    const maxSteps =
+      typeof input?.budget?.maxSteps === 'number' &&
+      Number.isFinite(input.budget.maxSteps) &&
+      input.budget.maxSteps > 0
+        ? Math.floor(input.budget.maxSteps)
+        : null;
+    const maxSpendUsd =
+      typeof input?.budget?.maxSpendUsd === 'number' &&
+      Number.isFinite(input.budget.maxSpendUsd) &&
+      input.budget.maxSpendUsd > 0
+        ? input.budget.maxSpendUsd
+        : null;
     const now = Date.now();
 
     if (!this.getAgent(agentId)) {
@@ -1846,10 +1998,11 @@ export class ManagedSessionStore {
         .prepare(
           `INSERT INTO managed_sessions (
             id, agent_id, title, status, provider, model,
-            last_message_preview, pending_question_json, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)`,
+            last_message_preview, pending_question_json,
+            max_steps, max_spend_usd, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?)`,
         )
-        .run(id, agentId, title, status, provider, model, now, now);
+        .run(id, agentId, title, status, provider, model, maxSteps, maxSpendUsd, now, now);
       this.setSetting('active_session_id', id);
     });
 
@@ -1885,8 +2038,7 @@ export class ManagedSessionStore {
     const rows = options?.agentId
       ? (this.db
           .prepare(
-            `SELECT id, agent_id, title, status, provider, model,
-                    last_message_preview, pending_question_json, created_at, updated_at
+            `SELECT ${SESSION_SELECT_COLUMNS}
              FROM managed_sessions
              WHERE agent_id = ?
              ORDER BY updated_at DESC, created_at DESC
@@ -1895,8 +2047,7 @@ export class ManagedSessionStore {
           .all(options.agentId, limit) as unknown as SessionRow[])
       : (this.db
           .prepare(
-            `SELECT id, agent_id, title, status, provider, model,
-                    last_message_preview, pending_question_json, created_at, updated_at
+            `SELECT ${SESSION_SELECT_COLUMNS}
              FROM managed_sessions
              ORDER BY updated_at DESC, created_at DESC
              LIMIT ?`,
@@ -1914,8 +2065,7 @@ export class ManagedSessionStore {
     // 1. Any currently active/in-progress session takes priority
     const liveRow = this.db
       .prepare(
-        `SELECT id, agent_id, title, status, provider, model,
-                last_message_preview, pending_question_json, created_at, updated_at
+        `SELECT ${SESSION_SELECT_COLUMNS}
          FROM managed_sessions
          WHERE status IN ('running', 'waiting_question', 'waiting_human')
          ORDER BY updated_at DESC
@@ -1947,13 +2097,13 @@ export class ManagedSessionStore {
       model?: string;
       lastMessagePreview?: string | null;
       pendingQuestion?: ManagedQuestionRequest | null;
+      budget?: ManagedSessionBudget | null;
       emitEvent?: boolean;
     },
   ): ManagedSessionSummary | null {
     const existing = this.db
       .prepare(
-        `SELECT id, agent_id, title, status, provider, model,
-                last_message_preview, pending_question_json, created_at, updated_at
+        `SELECT ${SESSION_SELECT_COLUMNS}
          FROM managed_sessions
          WHERE id = ?`,
       )
@@ -1980,6 +2130,30 @@ export class ManagedSessionStore {
           ? null
           : JSON.stringify(this.scrubStructured(patch.pendingQuestion));
 
+    let nextMaxSteps = existing.max_steps;
+    let nextMaxSpendUsd = existing.max_spend_usd;
+    if (patch.budget === null) {
+      nextMaxSteps = null;
+      nextMaxSpendUsd = null;
+    } else if (patch.budget !== undefined) {
+      if (patch.budget.maxSteps !== undefined) {
+        nextMaxSteps =
+          typeof patch.budget.maxSteps === 'number' &&
+          Number.isFinite(patch.budget.maxSteps) &&
+          patch.budget.maxSteps > 0
+            ? Math.floor(patch.budget.maxSteps)
+            : null;
+      }
+      if (patch.budget.maxSpendUsd !== undefined) {
+        nextMaxSpendUsd =
+          typeof patch.budget.maxSpendUsd === 'number' &&
+          Number.isFinite(patch.budget.maxSpendUsd) &&
+          patch.budget.maxSpendUsd > 0
+            ? patch.budget.maxSpendUsd
+            : null;
+      }
+    }
+
     this.db
       .prepare(
         `UPDATE managed_sessions
@@ -1989,6 +2163,8 @@ export class ManagedSessionStore {
              model = ?,
              last_message_preview = ?,
              pending_question_json = ?,
+             max_steps = ?,
+             max_spend_usd = ?,
              updated_at = ?
          WHERE id = ?`,
       )
@@ -1999,6 +2175,8 @@ export class ManagedSessionStore {
         nextModel,
         nextPreview,
         nextPendingQuestionJson,
+        nextMaxSteps,
+        nextMaxSpendUsd,
         now,
         sessionId,
       );
@@ -2013,6 +2191,100 @@ export class ManagedSessionStore {
       });
     }
     return updated;
+  }
+
+  recordSessionUsage(
+    sessionId: string,
+    delta: {
+      usage?: ManagedTurnUsage | null;
+      estimatedCostUsd?: number | null;
+      stepsDelta?: number;
+      emitEvent?: boolean;
+    },
+  ): ManagedSessionSummary | null {
+    const existing = this.db
+      .prepare(
+        `SELECT ${SESSION_SELECT_COLUMNS}
+         FROM managed_sessions
+         WHERE id = ?`,
+      )
+      .get(sessionId) as SessionRow | undefined;
+    if (!existing) return null;
+
+    const normalized = normalizeTurnUsage(delta.usage);
+    const stepsDelta =
+      typeof delta.stepsDelta === 'number' && Number.isFinite(delta.stepsDelta) && delta.stepsDelta > 0
+        ? Math.floor(delta.stepsDelta)
+        : 0;
+    const costDelta =
+      typeof delta.estimatedCostUsd === 'number' &&
+      Number.isFinite(delta.estimatedCostUsd) &&
+      delta.estimatedCostUsd >= 0
+        ? delta.estimatedCostUsd
+        : null;
+
+    if (!normalized && stepsDelta === 0 && costDelta === null) {
+      return this.hydrateSessionRow(existing);
+    }
+
+    const nextInput = Math.max(0, existing.input_tokens ?? 0) + (normalized?.inputTokens ?? 0);
+    const nextOutput = Math.max(0, existing.output_tokens ?? 0) + (normalized?.outputTokens ?? 0);
+    const nextCacheRead =
+      Math.max(0, existing.cache_read_tokens ?? 0) + (normalized?.cacheReadTokens ?? 0);
+    const nextCacheWrite =
+      Math.max(0, existing.cache_write_tokens ?? 0) + (normalized?.cacheWriteTokens ?? 0);
+    const nextReasoning =
+      Math.max(0, existing.reasoning_tokens ?? 0) + (normalized?.reasoningTokens ?? 0);
+    const nextSteps = Math.max(0, existing.step_count ?? 0) + stepsDelta;
+    const nextCost =
+      costDelta !== null
+        ? Math.round(((existing.estimated_cost_usd ?? 0) + costDelta) * 1_000_000) / 1_000_000
+        : existing.estimated_cost_usd;
+    const now = Date.now();
+
+    this.db
+      .prepare(
+        `UPDATE managed_sessions
+         SET input_tokens = ?,
+             output_tokens = ?,
+             cache_read_tokens = ?,
+             cache_write_tokens = ?,
+             reasoning_tokens = ?,
+             estimated_cost_usd = ?,
+             step_count = ?,
+             updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        nextInput,
+        nextOutput,
+        nextCacheRead,
+        nextCacheWrite,
+        nextReasoning,
+        nextCost,
+        nextSteps,
+        now,
+        sessionId,
+      );
+
+    const updated = this.getSession(sessionId)!;
+    if (delta.emitEvent === true) {
+      this.appendEvent({
+        type: 'session.updated',
+        sessionId,
+        session: updated,
+        timestamp: now,
+      });
+    }
+    return updated;
+  }
+
+  updateSessionBudget(
+    sessionId: string,
+    budget: ManagedSessionBudget | null,
+    emitEvent = true,
+  ): ManagedSessionSummary | null {
+    return this.updateSession(sessionId, { budget, emitEvent });
   }
 
   renameSession(sessionId: string, title: string): ManagedSessionSummary | null {
@@ -2034,7 +2306,7 @@ export class ManagedSessionStore {
 
   deleteSession(sessionId: string): boolean {
     this.discardPendingDeltas(sessionId);
-    return this.runInSavepoint(() => {
+    const deleted = this.runInSavepoint(() => {
       this.db.prepare('DELETE FROM managed_events WHERE session_id = ?').run(sessionId);
       if (this.fts5Enabled) {
         this.db.prepare('DELETE FROM managed_messages_fts WHERE session_id = ?').run(sessionId);
@@ -2045,6 +2317,8 @@ export class ManagedSessionStore {
       }
       return res.changes > 0;
     });
+    deleteSessionScreenshotsDir(this.screenshotsDir, sessionId);
+    return deleted;
   }
 
   recoverInterruptedSessions(): number {
@@ -2071,6 +2345,8 @@ export class ManagedSessionStore {
     sidecar?: boolean;
     queryId?: string;
     toolTraces?: ManagedToolTrace[];
+    usage?: ManagedTurnUsage;
+    estimatedCostUsd?: number | null;
     stopReason?: string;
     createdAt?: number;
     updateSessionPreview?: boolean;
@@ -2084,6 +2360,14 @@ export class ManagedSessionStore {
     const toolTracesJson = input.toolTraces
       ? JSON.stringify(this.scrubStructured(input.toolTraces))
       : null;
+    const normalizedUsage = normalizeTurnUsage(input.usage);
+    const usageJson = normalizedUsage ? JSON.stringify(normalizedUsage) : null;
+    const estimatedCostUsd =
+      typeof input.estimatedCostUsd === 'number' &&
+      Number.isFinite(input.estimatedCostUsd) &&
+      input.estimatedCostUsd >= 0
+        ? input.estimatedCostUsd
+        : null;
 
     this.runInSavepoint(() => {
       const session = this.db
@@ -2097,8 +2381,9 @@ export class ManagedSessionStore {
       const insertRes = this.db
         .prepare(
           `INSERT INTO managed_messages (
-            id, session_id, role, text, thought, mode, is_sidecar, query_id, tool_traces_json, stop_reason, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            id, session_id, role, text, thought, mode, is_sidecar, query_id, tool_traces_json,
+            usage_json, estimated_cost_usd, stop_reason, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           id,
@@ -2110,6 +2395,8 @@ export class ManagedSessionStore {
           isSidecar ? 1 : 0,
           queryId,
           toolTracesJson,
+          usageJson,
+          estimatedCostUsd,
           input.stopReason ?? null,
           now,
         );
@@ -2151,7 +2438,7 @@ export class ManagedSessionStore {
 
     const row = this.db
       .prepare(
-        `SELECT seq, id, session_id, role, text, thought, mode, is_sidecar, query_id, tool_traces_json, stop_reason, created_at
+        `SELECT ${MESSAGE_SELECT_COLUMNS}
          FROM managed_messages
          WHERE id = ?`,
       )
@@ -2166,12 +2453,14 @@ export class ManagedSessionStore {
       text?: string;
       thought?: string | null;
       toolTraces?: ManagedToolTrace[] | null;
+      usage?: ManagedTurnUsage | null;
+      estimatedCostUsd?: number | null;
       stopReason?: string | null;
     },
   ): ManagedMessage | null {
     const existing = this.db
       .prepare(
-        `SELECT seq, id, session_id, role, text, thought, mode, is_sidecar, query_id, tool_traces_json, stop_reason, created_at
+        `SELECT ${MESSAGE_SELECT_COLUMNS}
          FROM managed_messages
          WHERE id = ?`,
       )
@@ -2192,6 +2481,23 @@ export class ManagedSessionStore {
         : patch.toolTraces === null
           ? null
           : JSON.stringify(this.scrubStructured(patch.toolTraces));
+    const nextUsageJson =
+      patch.usage === undefined
+        ? existing.usage_json
+        : patch.usage === null
+          ? null
+          : (() => {
+              const norm = normalizeTurnUsage(patch.usage);
+              return norm ? JSON.stringify(norm) : null;
+            })();
+    const nextEstimatedCostUsd =
+      patch.estimatedCostUsd === undefined
+        ? existing.estimated_cost_usd
+        : patch.estimatedCostUsd === null
+          ? null
+          : Number.isFinite(patch.estimatedCostUsd) && patch.estimatedCostUsd >= 0
+            ? patch.estimatedCostUsd
+            : null;
     const nextStopReason =
       patch.stopReason === undefined ? existing.stop_reason : patch.stopReason;
     const now = Date.now();
@@ -2200,10 +2506,18 @@ export class ManagedSessionStore {
       this.db
         .prepare(
           `UPDATE managed_messages
-           SET text = ?, thought = ?, tool_traces_json = ?, stop_reason = ?
+           SET text = ?, thought = ?, tool_traces_json = ?, usage_json = ?, estimated_cost_usd = ?, stop_reason = ?
            WHERE id = ?`,
         )
-        .run(nextText, nextThought, nextToolTracesJson, nextStopReason, messageId);
+        .run(
+          nextText,
+          nextThought,
+          nextToolTracesJson,
+          nextUsageJson,
+          nextEstimatedCostUsd,
+          nextStopReason,
+          messageId,
+        );
 
       if (patch.text !== undefined && !existing.is_sidecar && this.fts5Enabled) {
         this.db.prepare('DELETE FROM managed_messages_fts WHERE message_seq = ?').run(existing.seq);
@@ -2232,7 +2546,7 @@ export class ManagedSessionStore {
 
     const updatedRow = this.db
       .prepare(
-        `SELECT seq, id, session_id, role, text, thought, mode, is_sidecar, query_id, tool_traces_json, stop_reason, created_at
+        `SELECT ${MESSAGE_SELECT_COLUMNS}
          FROM managed_messages
          WHERE id = ?`,
       )
@@ -2244,7 +2558,7 @@ export class ManagedSessionStore {
   listMessages(sessionId: string): ManagedMessage[] {
     const rows = this.db
       .prepare(
-        `SELECT seq, id, session_id, role, text, thought, mode, is_sidecar, query_id, tool_traces_json, stop_reason, created_at
+        `SELECT ${MESSAGE_SELECT_COLUMNS}
          FROM managed_messages
          WHERE session_id = ?
          ORDER BY seq ASC`,

@@ -11,6 +11,7 @@ import fsPromises, { open as fsOpen, writeFile as fsWriteFile } from 'node:fs/pr
 import { isIP } from 'node:net';
 import { dirname } from 'node:path';
 import { Readable } from 'node:stream';
+import { proxyFetch } from './proxy-fetch.js';
 
 const RETRYABLE_FS_ERROR_CODES = new Set(['EBUSY', 'EPERM']);
 const CLEANUP_RETRY_DELAYS_MS = [25, 50, 100, 150];
@@ -334,7 +335,7 @@ export function parseContentRangeTotal(header: string | null): number | null {
 export async function downloadSingleStream(
   options: DownloadSingleStreamOptions,
 ): Promise<{ downloadedBytes: number; totalBytes: number; sha256?: string }> {
-  const fetchFn = options.fetchFn ?? fetch;
+  const fetchFn = options.fetchFn ?? proxyFetch;
   const stallTimeoutMs = options.stallTimeoutMs ?? 30_000;
   const expectedSize = options.expectedSizeBytes ?? 0;
   const outerSignal = options.signal;
@@ -580,7 +581,7 @@ export async function downloadSingleStream(
 export async function downloadParallelRanges(
   options: DownloadParallelRangesOptions,
 ): Promise<boolean> {
-  const fetchFn = options.fetchFn ?? fetch;
+  const fetchFn = options.fetchFn ?? proxyFetch;
   const minParallelBytes = options.minParallelBytes ?? 16 * 1024 * 1024;
   const chunkSize = options.chunkSizeBytes ?? 8 * 1024 * 1024;
   const concurrency = Math.max(1, options.concurrency ?? 6);

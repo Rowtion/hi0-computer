@@ -1,0 +1,305 @@
+import base64
+import json
+import os
+import socket
+import struct
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+CONTAINER_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if CONTAINER_DIR not in sys.path:
+    sys.path.insert(0, CONTAINER_DIR)
+
+import guest_launcher
+from hi0_guest import audio_streamer, session_supervisor
+
+
+class _FakeEncoder:
+    def __init__(self) -> None:
+        self.encoded_frames = 0
+        self.closed = False
+
+    def encode(self, pcm: bytes, frame_size: int) -> bytes:
+        self.encoded_frames += 1
+        return f"opus-{self.encoded_frames}-{frame_size}-{len(pcm)}".encode("ascii")
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _FakeCapture:
+    def __init__(
+        self,
+        *,
+        frame_bytes: int,
+        active_flag: threading.Event,
+        closed_flag: threading.Event,
+    ) -> None:
+        self._frame_bytes = frame_bytes
+        self._active_flag = active_flag
+        self._closed_flag = closed_flag
+        self._stop = threading.Event()
+        self._active_flag.set()
+
+    def read(self, size: int) -> bytes:
+        if self._stop.is_set():
+            return b""
+        time.sleep(0.015)
+        if self._stop.is_set():
+            return b""
+        # Non-silent PCM pattern
+        return b"\x01\x02" * (size // 2)
+
+    def close(self) -> None:
+        self._stop.set()
+        self._closed_flag.set()
+
+
+def _ws_connect(port: int) -> tuple[socket.socket, bytearray]:
+    sock = socket.create_connection(("127.0.0.1", port), timeout=3.0)
+    key = base64.b64encode(b"0123456789abcdef").decode("ascii")
+    req = (
+        "GET /ws HTTP/1.1\r\n"
+        f"Host: 127.0.0.1:{port}\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        f"Sec-WebSocket-Key: {key}\r\n"
+        "Sec-WebSocket-Version: 13\r\n\r\n"
+    ).encode("ascii")
+    sock.sendall(req)
+    resp = b""
+    while b"\r\n\r\n" not in resp:
+        chunk = sock.recv(4096)
+        if not chunk:
+            raise AssertionError("Unexpected EOF during WS handshake")
+        resp += chunk
+    header_part, leftover = resp.split(b"\r\n\r\n", 1)
+    if b"101 Switching Protocols" not in header_part:
+        raise AssertionError(f"Expected 101 response, got: {header_part!r}")
+    return sock, bytearray(leftover)
+
+
+def _recv_exact(sock: socket.socket, buf: bytearray, count: int) -> bytes:
+    while len(buf) < count:
+        chunk = sock.recv(max(4096, count - len(buf)))
+        if not chunk:
+            raise EOFError("EOF reading WS bytes")
+        buf.extend(chunk)
+    out = bytes(buf[:count])
+    del buf[:count]
+    return out
+
+
+def _ws_read_frame(sock: socket.socket, buf: bytearray) -> tuple[int, bytes]:
+    hdr = _recv_exact(sock, buf, 2)
+    opcode = hdr[0] & 0x0F
+    length = hdr[1] & 0x7F
+    if length == 126:
+        length = struct.unpack("!H", _recv_exact(sock, buf, 2))[0]
+    elif length == 127:
+        length = struct.unpack("!Q", _recv_exact(sock, buf, 8))[0]
+    return opcode, _recv_exact(sock, buf, length)
+
+
+class AudioStreamerTests(unittest.TestCase):
+    def test_pack_unpack_audio_frame_roundtrip(self) -> None:
+        raw = audio_streamer.pack_audio_frame(
+            b"\xaa\xbb\xcc",
+            seq=42,
+            timestamp_ms=123456,
+            channel=audio_streamer.CHANNEL_DESKTOP,
+            codec=audio_streamer.CODEC_OPUS,
+            flags=audio_streamer.FLAG_SILENCE,
+        )
+        version, channel, codec, flags, seq, ts_ms, payload = (
+            audio_streamer.unpack_audio_frame(raw)
+        )
+        self.assertEqual(version, audio_streamer.FRAME_VERSION)
+        self.assertEqual(channel, audio_streamer.CHANNEL_DESKTOP)
+        self.assertEqual(codec, audio_streamer.CODEC_OPUS)
+        self.assertEqual(flags, audio_streamer.FLAG_SILENCE)
+        self.assertEqual(seq, 42)
+        self.assertEqual(ts_ms, 123456)
+        self.assertEqual(payload, b"\xaa\xbb\xcc")
+
+    def test_silence_detection(self) -> None:
+        self.assertTrue(audio_streamer.is_pcm_silence(b"\x00" * 3840))
+        self.assertFalse(audio_streamer.is_pcm_silence(b"\x00\x20" * 1920))
+
+    def test_viewer_gated_capture_starts_on_connect_and_stops_on_disconnect(
+        self,
+    ) -> None:
+        capture_started = threading.Event()
+        capture_closed = threading.Event()
+        encoders: list[_FakeEncoder] = []
+
+        def _make_encoder() -> _FakeEncoder:
+            enc = _FakeEncoder()
+            encoders.append(enc)
+            return enc
+
+        def _make_capture() -> _FakeCapture:
+            return _FakeCapture(
+                frame_bytes=3840,
+                active_flag=capture_started,
+                closed_flag=capture_closed,
+            )
+
+        streamer = audio_streamer.DesktopAudioStreamer(
+            host="127.0.0.1",
+            port=0,
+            encoder_factory=_make_encoder,
+            capture_factory=_make_capture,
+        )
+        accept_thread = streamer.start_background()
+        try:
+            # No clients yet -> capture must stay idle
+            time.sleep(0.1)
+            self.assertFalse(streamer.is_capturing)
+            self.assertFalse(capture_started.is_set())
+
+            sock, ws_buf = _ws_connect(streamer.bound_port)
+            try:
+                sock.settimeout(3.0)
+                opcode, text_bytes = _ws_read_frame(sock, ws_buf)
+                self.assertEqual(opcode, 0x01)
+                cfg = json.loads(text_bytes.decode("utf-8"))
+                self.assertEqual(cfg["type"], "audio.config")
+                self.assertEqual(cfg["channel"], "audio.desktop")
+                self.assertEqual(cfg["codec"], "opus")
+                self.assertEqual(cfg["sampleRate"], 48000)
+                self.assertEqual(cfg["channels"], 2)
+                self.assertEqual(cfg["frameDurationMs"], 20)
+
+                self.assertTrue(capture_started.wait(timeout=2.0))
+                bin_opcode, bin_payload = _ws_read_frame(sock, ws_buf)
+                self.assertEqual(bin_opcode, 0x02)
+                version, channel, codec, _flags, seq, _ts_ms, opus_bytes = (
+                    audio_streamer.unpack_audio_frame(bin_payload)
+                )
+                self.assertEqual(version, 1)
+                self.assertEqual(channel, audio_streamer.CHANNEL_DESKTOP)
+                self.assertEqual(codec, audio_streamer.CODEC_OPUS)
+                self.assertGreaterEqual(seq, 1)
+                self.assertTrue(opus_bytes.startswith(b"opus-"))
+            finally:
+                sock.close()
+
+            # Disconnecting the only viewer must stop active capture and close encoder
+            self.assertTrue(capture_closed.wait(timeout=3.0))
+            deadline = time.monotonic() + 2.0
+            while streamer.is_capturing and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertFalse(streamer.is_capturing)
+            self.assertEqual(len(encoders), 1)
+            self.assertTrue(encoders[0].closed)
+        finally:
+            streamer.request_shutdown()
+            accept_thread.join(timeout=2.0)
+
+    def test_guest_launcher_gui_env_exports_pipewire_runtime_vars(self) -> None:
+        env = guest_launcher._gui_env()
+        self.assertEqual(env["PIPEWIRE_RUNTIME_DIR"], guest_launcher.RUNTIME_DIR)
+        self.assertEqual(
+            env["PULSE_RUNTIME_PATH"], f"{guest_launcher.RUNTIME_DIR}/pulse"
+        )
+        self.assertEqual(
+            env["PULSE_SERVER"], f"unix:{guest_launcher.RUNTIME_DIR}/pulse/native"
+        )
+
+    def test_supervisor_starts_audio_daemons_and_degrades_gracefully_if_optional_fails(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wayland_sock = os.path.join(tmpdir, "wayland-0")
+            audio_marker = os.path.join(tmpdir, "audio.pids")
+            launcher_marker = os.path.join(tmpdir, "launcher.pids")
+
+            wlandr_code = (
+                "import signal, socket, time\n"
+                f"sock_path = {wayland_sock!r}\n"
+                "stop = False\n"
+                "signal.signal(signal.SIGTERM, lambda _s, _f: globals().__setitem__('stop', True))\n"
+                "srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+                "srv.bind(sock_path)\n"
+                "srv.listen(4)\n"
+                "srv.settimeout(0.05)\n"
+                "try:\n"
+                "    while not stop:\n"
+                "        try:\n"
+                "            c, _ = srv.accept()\n"
+                "            c.close()\n"
+                "        except TimeoutError:\n"
+                "            pass\n"
+                "finally:\n"
+                "    srv.close()\n"
+            )
+            sleep_code = (
+                "import os, signal, time\n"
+                "stop = False\n"
+                "signal.signal(signal.SIGTERM, lambda _s, _f: globals().__setitem__('stop', True))\n"
+                "with open({path!r}, 'a', encoding='utf-8') as f:\n"
+                "    f.write(f'{{os.getpid()}}\\n')\n"
+                "while not stop:\n"
+                "    time.sleep(0.05)\n"
+            )
+
+            sup = session_supervisor.SessionSupervisor(
+                wayland_socket=wayland_sock,
+                wlandr_cmd=[sys.executable, "-c", wlandr_code],
+                guest_launcher_cmd=[
+                    sys.executable,
+                    "-c",
+                    sleep_code.format(path=launcher_marker),
+                ],
+                pipewire_cmd=[
+                    sys.executable,
+                    "-c",
+                    sleep_code.format(path=audio_marker),
+                ],
+                wireplumber_cmd=[sys.executable, "-c", "import sys; sys.exit(1)"],
+                audio_streamer_cmd=[
+                    sys.executable,
+                    "-c",
+                    sleep_code.format(path=audio_marker),
+                ],
+                wlandr_log=os.path.join(tmpdir, "wlandr.log"),
+                pipewire_log=os.path.join(tmpdir, "pw.log"),
+                wireplumber_log=os.path.join(tmpdir, "wp.log"),
+                audio_streamer_log=os.path.join(tmpdir, "as.log"),
+                wayland_ready_timeout=4.0,
+                poll_interval=0.03,
+                max_restarts=1,
+                initial_backoff=0.05,
+                max_backoff=0.1,
+                shutdown_timeout=2.0,
+            )
+            rc_box: list[int] = []
+            t = threading.Thread(target=lambda: rc_box.append(sup.run()), daemon=True)
+            t.start()
+            try:
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    if os.path.exists(audio_marker) and os.path.exists(launcher_marker):
+                        with open(audio_marker, encoding="utf-8") as f:
+                            lines = [ln.strip() for ln in f if ln.strip()]
+                        if len(lines) >= 2:
+                            break
+                    time.sleep(0.05)
+                # Let failing optional wireplumber exceed max_restarts without crashing supervisor
+                time.sleep(0.25)
+                self.assertTrue(
+                    t.is_alive(),
+                    "Optional audio daemon failure must not crash supervisor",
+                )
+            finally:
+                sup.request_shutdown()
+                t.join(timeout=3.0)
+            self.assertEqual(rc_box, [0])
+
+
+if __name__ == "__main__":
+    unittest.main()
