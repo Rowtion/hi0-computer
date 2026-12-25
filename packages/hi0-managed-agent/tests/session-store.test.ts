@@ -950,6 +950,165 @@ test('ManagedSessionStore.deleteProvider clears external secretStore with or wit
   }
 });
 
+test('ManagedSessionStore migrates legacy SQLite DBs without data loss and persists cumulative usage, cost estimates, and budget caps across restart', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-session-store-usage-mig-'));
+  const dbPath = join(dir, 'legacy-managed.sqlite');
+
+  try {
+    // 1. Seed a legacy DB missing usage/cost/step/budget columns on managed_sessions and managed_messages
+    const legacyDb = openManagedSqliteDb(dbPath);
+    legacyDb.exec(`
+      CREATE TABLE managed_sessions (
+        id TEXT PRIMARY KEY,
+        agent_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        status TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        model TEXT NOT NULL,
+        last_message_preview TEXT,
+        pending_question_json TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE managed_messages (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT NOT NULL UNIQUE,
+        session_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        text TEXT NOT NULL,
+        thought TEXT,
+        mode TEXT,
+        is_sidecar INTEGER NOT NULL DEFAULT 0,
+        query_id TEXT,
+        tool_traces_json TEXT,
+        stop_reason TEXT,
+        created_at INTEGER NOT NULL
+      );
+      INSERT INTO managed_sessions (id, agent_id, title, status, provider, model, created_at, updated_at)
+      VALUES ('wrun_legacy_001', 'default-operator', 'Legacy Session', 'completed', 'anthropic', 'claude-sonnet-5-5', 1000, 1500);
+      INSERT INTO managed_messages (id, session_id, role, text, mode, created_at)
+      VALUES ('mmsg_legacy_001', 'wrun_legacy_001', 'user', 'Preserved legacy prompt', 'prompt', 1000);
+    `);
+    legacyDb.close();
+
+    // 2. Open with ManagedSessionStore -> automatic PRAGMA table_info migration must preserve legacy rows
+    const store1 = new ManagedSessionStore({ dbPath });
+    try {
+      const legacyDetail = store1.getSessionDetail('wrun_legacy_001');
+      assert.ok(legacyDetail);
+      assert.equal(legacyDetail.title, 'Legacy Session');
+      assert.equal(legacyDetail.messages.length, 1);
+      assert.equal(legacyDetail.messages[0]?.text, 'Preserved legacy prompt');
+      assert.equal(legacyDetail.usage, undefined);
+      assert.equal(legacyDetail.estimatedCostUsd, undefined);
+      assert.equal(legacyDetail.stepCount, undefined);
+      assert.equal(legacyDetail.budget, undefined);
+
+      // 3. Create new session with initial budget caps and record 2 turns of usage
+      const session = store1.createSession({
+        title: 'Budgeted Session',
+        provider: 'anthropic',
+        model: 'claude-sonnet-5-5',
+        budget: { maxSteps: 10, maxSpendUsd: 0.5 },
+      });
+      assert.deepEqual(session.budget, { maxSteps: 10, maxSpendUsd: 0.5 });
+
+      const msg1 = store1.appendMessage({
+        sessionId: session.id,
+        role: 'assistant',
+        text: 'Turn 1 done',
+        usage: { inputTokens: 10_000, outputTokens: 2_000, cacheReadTokens: 5_000 },
+        estimatedCostUsd: 0.0615,
+      });
+      assert.deepEqual(msg1.usage, { inputTokens: 10_000, outputTokens: 2_000, cacheReadTokens: 5_000 });
+      assert.equal(msg1.estimatedCostUsd, 0.0615);
+
+      const afterTurn1 = store1.recordSessionUsage(session.id, {
+        usage: { inputTokens: 10_000, outputTokens: 2_000, cacheReadTokens: 5_000 },
+        estimatedCostUsd: 0.0615,
+        stepsDelta: 3,
+      });
+      assert.ok(afterTurn1);
+      assert.deepEqual(afterTurn1.usage, {
+        inputTokens: 10_000,
+        outputTokens: 2_000,
+        cacheReadTokens: 5_000,
+      });
+      assert.equal(afterTurn1.estimatedCostUsd, 0.0615);
+      assert.equal(afterTurn1.stepCount, 3);
+
+      // Turn 2 adds partial usage + reasoning tokens
+      const afterTurn2 = store1.recordSessionUsage(session.id, {
+        usage: { inputTokens: 4_000, outputTokens: 1_000, reasoningTokens: 500 },
+        estimatedCostUsd: 0.0345,
+        stepsDelta: 2,
+      });
+      assert.ok(afterTurn2);
+      assert.deepEqual(afterTurn2.usage, {
+        inputTokens: 14_000,
+        outputTokens: 3_000,
+        cacheReadTokens: 5_000,
+        reasoningTokens: 500,
+      });
+      assert.equal(afterTurn2.estimatedCostUsd, 0.096);
+      assert.equal(afterTurn2.stepCount, 5);
+
+      // Update budget caps (raise steps, clear spend cap)
+      const afterBudget = store1.updateSessionBudget(session.id, {
+        maxSteps: 20,
+        maxSpendUsd: null,
+      });
+      assert.ok(afterBudget);
+      assert.deepEqual(afterBudget.budget, { maxSteps: 20 });
+
+      // Unpriced session records tokens & steps while leaving estimatedCostUsd undefined
+      const unpricedSession = store1.createSession({
+        title: 'Custom Relay Session',
+        provider: 'custom:relay',
+        model: 'custom-model',
+      });
+      const unpricedAfter = store1.recordSessionUsage(unpricedSession.id, {
+        usage: { inputTokens: 5_000, outputTokens: 1_000 },
+        estimatedCostUsd: null,
+        stepsDelta: 1,
+      });
+      assert.ok(unpricedAfter);
+      assert.deepEqual(unpricedAfter.usage, { inputTokens: 5_000, outputTokens: 1_000 });
+      assert.equal(unpricedAfter.estimatedCostUsd, undefined);
+      assert.equal(unpricedAfter.stepCount, 1);
+
+      // Verify persistence across full DB close + reopen
+      store1.close();
+      const store2 = new ManagedSessionStore({ dbPath });
+      try {
+        const reopened = store2.getSessionDetail(session.id);
+        assert.ok(reopened);
+        assert.deepEqual(reopened.usage, {
+          inputTokens: 14_000,
+          outputTokens: 3_000,
+          cacheReadTokens: 5_000,
+          reasoningTokens: 500,
+        });
+        assert.equal(reopened.estimatedCostUsd, 0.096);
+        assert.equal(reopened.stepCount, 5);
+        assert.deepEqual(reopened.budget, { maxSteps: 20 });
+        assert.equal(reopened.messages[0]?.estimatedCostUsd, 0.0615);
+        assert.deepEqual(reopened.messages[0]?.usage, {
+          inputTokens: 10_000,
+          outputTokens: 2_000,
+          cacheReadTokens: 5_000,
+        });
+      } finally {
+        store2.close();
+      }
+    } finally {
+      store1.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('ManagedSessionStore survives transient vault failure during startup legacy migration and completes scrub after recovery', () => {
   const dir = mkdtempSync(join(tmpdir(), 'hi0-session-store-locked-boot-'));
   const dbPath = join(dir, 'legacy-locked.sqlite');

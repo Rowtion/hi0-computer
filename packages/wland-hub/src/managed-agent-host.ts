@@ -9,6 +9,7 @@ import {
   createDesktopCustomizationTools,
   createSandboxKernelTools,
   DesktopCustomizationStore,
+  estimateUsageCostUsd,
   forgetUserProfileFact,
   type DesktopCustomizationPatch,
   type DesktopCustomizationState,
@@ -22,8 +23,10 @@ import {
   ManagedStepScreenshotStore,
   maskSecretToken,
   MAX_IMAGE_FILE_BYTES,
+  mergeTurnUsage,
   mintCustomProfileId,
   normalizeRelayProtocol,
+  normalizeTurnUsage,
   rememberUserProfileFact,
   syncExternalModelCatalog,
   type FxAgentHostTool,
@@ -63,11 +66,13 @@ import type {
   ManagedQuestionItem,
   ManagedQuestionRequest,
   ManagedRelayProtocol,
+  ManagedSessionBudget,
   ManagedSessionDetail,
   ManagedSessionEvent,
   ManagedSessionStatus,
   ManagedSessionSummary,
   ManagedToolTrace,
+  ManagedTurnUsage,
   McpToolName,
   ToolResponse,
 } from '@hi0/protocol';
@@ -318,9 +323,14 @@ export interface ManagedAgentBackend {
     agentId?: string;
     provider?: ManagedProviderId;
     model?: string;
+    budget?: ManagedSessionBudget;
   }): ManagedSessionDetail;
   getSession(sessionId: string): ManagedSessionDetail | null;
   renameSession(sessionId: string, title: string): ManagedSessionSummary | null;
+  updateSessionBudget?(
+    sessionId: string,
+    budget: ManagedSessionBudget | null,
+  ): ManagedSessionSummary | null;
   deleteSession(sessionId: string): Promise<boolean>;
   readStepScreenshot?(sessionId: string, filename: string): ManagedStepScreenshotFile | null;
   askSession(
@@ -428,6 +438,8 @@ export interface DefaultManagedBackendHooks {
     text?: string;
     thought?: string;
     stopReason?: string;
+    usage?: ManagedTurnUsage;
+    estimatedCostUsd?: number | null;
   } | void>;
   sidecarExecutor?: (
     ctx: ManagedSidecarExecutorContext,
@@ -588,9 +600,14 @@ export interface ManagedAgentHost {
     agentId?: string;
     provider?: ManagedProviderId;
     model?: string;
+    budget?: ManagedSessionBudget;
   }): ManagedSessionDetail;
   getSession(sessionId: string): ManagedSessionDetail | null;
   renameSession(sessionId: string, title: string): ManagedSessionSummary | null;
+  updateSessionBudget(
+    sessionId: string,
+    budget: ManagedSessionBudget | null,
+  ): ManagedSessionSummary | null;
   deleteSession(sessionId: string): Promise<boolean>;
   readStepScreenshot(sessionId: string, filename: string): ManagedStepScreenshotFile | null;
   askSession(
@@ -819,6 +836,10 @@ function createDefaultInMemoryBackend(
     model: string;
     lastMessagePreview?: string;
     pendingQuestion: ManagedQuestionRequest | null;
+    usage?: ManagedTurnUsage;
+    estimatedCostUsd?: number | null;
+    stepCount: number;
+    budget?: ManagedSessionBudget;
     createdAt: number;
     updatedAt: number;
     messages: ManagedMessage[];
@@ -1038,6 +1059,14 @@ function createDefaultInMemoryBackend(
       pendingQuestion: rec.pendingQuestion
         ? redactStructuredValue(structuredClone(rec.pendingQuestion), scrubStructuredOptions)
         : null,
+      ...(rec.usage ? { usage: { ...rec.usage } } : {}),
+      ...(typeof rec.estimatedCostUsd === 'number' && Number.isFinite(rec.estimatedCostUsd)
+        ? { estimatedCostUsd: rec.estimatedCostUsd }
+        : {}),
+      ...(rec.stepCount > 0 ? { stepCount: rec.stepCount } : {}),
+      ...(rec.budget && (rec.budget.maxSteps || rec.budget.maxSpendUsd)
+        ? { budget: { ...rec.budget } }
+        : {}),
       createdAt: rec.createdAt,
       updatedAt: rec.updatedAt,
     };
@@ -1317,7 +1346,49 @@ function createDefaultInMemoryBackend(
               stopReason: 'end_turn',
             };
 
+        const turnUsage =
+          execOutcome && 'usage' in execOutcome ? normalizeTurnUsage(execOutcome.usage) : undefined;
+        const turnCostUsd =
+          execOutcome &&
+          'estimatedCostUsd' in execOutcome &&
+          typeof execOutcome.estimatedCostUsd === 'number' &&
+          Number.isFinite(execOutcome.estimatedCostUsd) &&
+          execOutcome.estimatedCostUsd >= 0
+            ? execOutcome.estimatedCostUsd
+            : turnUsage
+              ? estimateUsageCostUsd(rec.provider, rec.model, turnUsage)
+              : null;
+
+        const applySessionUsage = () => {
+          if (turnUsage) {
+            rec.usage = mergeTurnUsage(rec.usage, turnUsage);
+          }
+          if (turnCostUsd !== null) {
+            rec.estimatedCostUsd =
+              Math.round(((rec.estimatedCostUsd ?? 0) + turnCostUsd) * 1_000_000) / 1_000_000;
+          }
+          const stepsDelta = toolTraces.filter((t) => t.toolName !== 'ask_user_questions').length;
+          if (stepsDelta > 0) {
+            rec.stepCount += stepsDelta;
+          }
+        };
+
         if (handle.abortController.signal.aborted) {
+          if (assistantText || assistantThought || toolTraces.length > 0) {
+            rec.messages.push({
+              id: assistantMsgId,
+              sessionId: rec.id,
+              role: 'assistant',
+              text: assistantText,
+              ...(assistantThought ? { thought: assistantThought } : {}),
+              ...(toolTraces.length > 0 ? { toolTraces } : {}),
+              ...(turnUsage ? { usage: turnUsage } : {}),
+              ...(turnCostUsd !== null ? { estimatedCostUsd: turnCostUsd } : {}),
+              createdAt: Date.now(),
+              stopReason: 'cancelled',
+            });
+          }
+          applySessionUsage();
           rec.pendingQuestion = null;
           rec.status = 'cancelled';
           rec.updatedAt = Date.now();
@@ -1327,6 +1398,8 @@ function createDefaultInMemoryBackend(
             error: 'Turn cancelled by user.',
             code: 'CANCELLED',
             cancelled: true,
+            ...(turnUsage ? { usage: turnUsage } : {}),
+            ...(turnCostUsd !== null ? { estimatedCostUsd: turnCostUsd } : {}),
           });
           emitEvent({
             sessionId: rec.id,
@@ -1360,10 +1433,13 @@ function createDefaultInMemoryBackend(
             text: assistantText,
             ...(assistantThought ? { thought: assistantThought } : {}),
             ...(toolTraces.length > 0 ? { toolTraces } : {}),
+            ...(turnUsage ? { usage: turnUsage } : {}),
+            ...(turnCostUsd !== null ? { estimatedCostUsd: turnCostUsd } : {}),
             createdAt: Date.now(),
             stopReason,
           };
           rec.messages.push(assistantMsg);
+          applySessionUsage();
           rec.lastMessagePreview = assistantText.slice(0, 140) || rec.lastMessagePreview;
           rec.pendingQuestion = null;
 
@@ -1375,6 +1451,8 @@ function createDefaultInMemoryBackend(
               type: 'turn.completed',
               message: assistantMsg,
               stopReason,
+              ...(turnUsage ? { usage: turnUsage } : {}),
+              ...(turnCostUsd !== null ? { estimatedCostUsd: turnCostUsd } : {}),
             });
             activeTurns.delete(rec.id);
             nextPrompt = queued;
@@ -1398,6 +1476,8 @@ function createDefaultInMemoryBackend(
             message: assistantMsg,
             stopReason,
             status: rec.status,
+            ...(turnUsage ? { usage: turnUsage } : {}),
+            ...(turnCostUsd !== null ? { estimatedCostUsd: turnCostUsd } : {}),
           });
           emitEvent({
             sessionId: rec.id,
@@ -1667,6 +1747,18 @@ function createDefaultInMemoryBackend(
       // Always mint wrun_<hex> session IDs compatible with libfx/durable-world
       const id = `wrun_${randomBytes(12).toString('hex')}`;
       const scrubbedTitle = input?.title ? scrubInMemoryText(input.title.trim()) : '';
+      const maxSteps =
+        typeof input?.budget?.maxSteps === 'number' &&
+        Number.isFinite(input.budget.maxSteps) &&
+        input.budget.maxSteps > 0
+          ? Math.floor(input.budget.maxSteps)
+          : undefined;
+      const maxSpendUsd =
+        typeof input?.budget?.maxSpendUsd === 'number' &&
+        Number.isFinite(input.budget.maxSpendUsd) &&
+        input.budget.maxSpendUsd > 0
+          ? input.budget.maxSpendUsd
+          : undefined;
       const rec: InternalSessionRecord = {
         id,
         agentId: input?.agentId?.trim() || DEFAULT_AGENT_ID,
@@ -1675,6 +1767,15 @@ function createDefaultInMemoryBackend(
         provider,
         model: input?.model?.trim() || curCfg.model,
         pendingQuestion: null,
+        stepCount: 0,
+        ...(maxSteps !== undefined || maxSpendUsd !== undefined
+          ? {
+              budget: {
+                ...(maxSteps !== undefined ? { maxSteps } : {}),
+                ...(maxSpendUsd !== undefined ? { maxSpendUsd } : {}),
+              },
+            }
+          : {}),
         createdAt: now,
         updatedAt: now,
         messages: [],
@@ -1707,6 +1808,48 @@ function createDefaultInMemoryBackend(
         return null;
       }
       rec.title = cleaned;
+      rec.updatedAt = Date.now();
+      const summary = toSummary(rec);
+      emitEvent({
+        sessionId,
+        type: 'session.updated',
+        session: summary,
+      });
+      return summary;
+    },
+    updateSessionBudget(sessionId, budget) {
+      const rec = sessions.get(sessionId);
+      if (!rec) return null;
+      if (budget === null) {
+        delete rec.budget;
+      } else {
+        const prevSteps = rec.budget?.maxSteps;
+        const prevSpend = rec.budget?.maxSpendUsd;
+        const nextSteps =
+          budget.maxSteps === undefined
+            ? prevSteps
+            : budget.maxSteps !== null &&
+                Number.isFinite(budget.maxSteps) &&
+                budget.maxSteps > 0
+              ? Math.floor(budget.maxSteps)
+              : undefined;
+        const nextSpend =
+          budget.maxSpendUsd === undefined
+            ? prevSpend
+            : budget.maxSpendUsd !== null &&
+                Number.isFinite(budget.maxSpendUsd) &&
+                budget.maxSpendUsd > 0
+              ? budget.maxSpendUsd
+              : undefined;
+        if (nextSteps !== undefined || nextSpend !== undefined) {
+          rec.budget = {
+            ...(nextSteps !== undefined ? { maxSteps: nextSteps } : {}),
+            ...(nextSpend !== undefined ? { maxSpendUsd: nextSpend } : {}),
+          };
+        } else {
+          delete rec.budget;
+        }
+      }
       rec.updatedAt = Date.now();
       const summary = toSummary(rec);
       emitEvent({
@@ -3234,6 +3377,9 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     },
     renameSession(sessionId, title) {
       return backend.renameSession(sessionId, title);
+    },
+    updateSessionBudget(sessionId, budget) {
+      return backend.updateSessionBudget ? backend.updateSessionBudget(sessionId, budget) : null;
     },
     async deleteSession(sessionId) {
       return await backend.deleteSession(sessionId);

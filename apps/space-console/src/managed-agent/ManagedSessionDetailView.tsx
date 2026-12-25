@@ -17,6 +17,7 @@ import {
   Plus,
   RotateCcw,
   Send,
+  SlidersHorizontal,
   Square,
   Trash2,
   X,
@@ -54,13 +55,17 @@ import {
   downloadSessionExport,
 } from './session-export';
 import { StepReplayModal } from './StepReplayModal';
-import type {
-  ManagedInputMode,
-  ManagedMessage,
-  ManagedSessionDetail,
-  ManagedSessionSummary,
-  ManagedStreamingTurnState,
-  ManagedToolTrace,
+import {
+  formatEstimatedUsd,
+  formatTokenCount,
+  sumTurnTokens,
+  type ManagedInputMode,
+  type ManagedMessage,
+  type ManagedSessionBudget,
+  type ManagedSessionDetail,
+  type ManagedSessionSummary,
+  type ManagedStreamingTurnState,
+  type ManagedToolTrace,
 } from './types';
 import type { ManagedPromptImageAttachment } from './useManagedAgent';
 import {
@@ -102,6 +107,10 @@ export interface ManagedSessionDetailViewProps {
     answers: Record<string, string | string[]>,
     action?: 'answered' | 'declined',
     sessionId?: string | null,
+  ) => void | Promise<unknown>;
+  onUpdateBudget?: (
+    sessionId: string,
+    budget: ManagedSessionBudget | null,
   ) => void | Promise<unknown>;
   onOpenAgentSettings?: () => void;
 }
@@ -473,6 +482,26 @@ const ManagedHistoryTurnItem = memo(function ManagedHistoryTurnItem({
         ? t('activity.managed.roleSystem')
         : t('activity.managed.roleAssistant');
   const clock = formatClockTime(msg.createdAt, false);
+  const turnTotalTokens = sumTurnTokens(msg.usage);
+  const turnUsageBreakdown = useMemo(() => {
+    if (!msg.usage || turnTotalTokens <= 0) return '';
+    const parts: string[] = [
+      t('managed.usage.turnSummary', {
+        in: formatTokenCount(msg.usage.inputTokens ?? 0),
+        out: formatTokenCount(msg.usage.outputTokens ?? 0),
+      }),
+    ];
+    if (msg.usage.cacheReadTokens) {
+      parts.push(t('managed.usage.cacheRead', { tokens: formatTokenCount(msg.usage.cacheReadTokens) }));
+    }
+    if (msg.usage.cacheWriteTokens) {
+      parts.push(t('managed.usage.cacheWrite', { tokens: formatTokenCount(msg.usage.cacheWriteTokens) }));
+    }
+    if (msg.usage.reasoningTokens) {
+      parts.push(t('managed.usage.reasoning', { tokens: formatTokenCount(msg.usage.reasoningTokens) }));
+    }
+    return parts.join(' · ');
+  }, [msg.usage, turnTotalTokens, t]);
 
   return (
     <article className="hi0-msess__turn" data-role={msg.role}>
@@ -489,6 +518,17 @@ const ManagedHistoryTurnItem = memo(function ManagedHistoryTurnItem({
         ) : null}
         {msg.toolTraces && msg.toolTraces.length > 0 ? (
           <span>{tp('activity.managed.toolsCount', msg.toolTraces.length)}</span>
+        ) : null}
+        {msg.role === 'assistant' && turnTotalTokens > 0 ? (
+          <span className="hi0-msess__turn-usage" title={turnUsageBreakdown}>
+            <span>{t('managed.usage.tokens', { tokens: formatTokenCount(turnTotalTokens) })}</span>
+            <span>·</span>
+            <span>
+              {typeof msg.estimatedCostUsd === 'number'
+                ? t('managed.usage.estCost', { cost: formatEstimatedUsd(msg.estimatedCostUsd) })
+                : t('managed.usage.costUnavailable')}
+            </span>
+          </span>
         ) : null}
         {clock ? <span>{clock}</span> : null}
       </div>
@@ -562,6 +602,7 @@ export function ManagedSessionDetailView({
   onSteer,
   onCancel,
   onAnswerQuestion,
+  onUpdateBudget,
   onOpenAgentSettings,
 }: ManagedSessionDetailViewProps) {
   const { t, tp, locale } = useI18n();
@@ -581,6 +622,10 @@ export function ManagedSessionDetailView({
     removeFile,
     clearAttachments,
   } = useWorkspaceAttachments();
+  const [budgetOpen, setBudgetOpen] = useState(false);
+  const [maxStepsDraft, setMaxStepsDraft] = useState('');
+  const [maxSpendDraft, setMaxSpendDraft] = useState('');
+  const [savingBudget, setSavingBudget] = useState(false);
 
   const modeOptions = useMemo(
     () => [
@@ -741,6 +786,74 @@ export function ManagedSessionDetailView({
     );
   };
 
+  const sessionTotalTokens = sumTurnTokens(session.usage);
+  const sessionUsageTitle = session.usage
+    ? [
+        t('managed.usage.turnSummary', {
+          in: formatTokenCount(session.usage.inputTokens ?? 0),
+          out: formatTokenCount(session.usage.outputTokens ?? 0),
+        }),
+        session.usage.cacheReadTokens
+          ? t('managed.usage.cacheRead', {
+              tokens: formatTokenCount(session.usage.cacheReadTokens),
+            })
+          : null,
+        session.usage.cacheWriteTokens
+          ? t('managed.usage.cacheWrite', {
+              tokens: formatTokenCount(session.usage.cacheWriteTokens),
+            })
+          : null,
+        session.usage.reasoningTokens
+          ? t('managed.usage.reasoning', {
+              tokens: formatTokenCount(session.usage.reasoningTokens),
+            })
+          : null,
+      ]
+        .filter(Boolean)
+        .join(' · ')
+    : undefined;
+
+  const hasBudgetCap = Boolean(session.budget?.maxSteps || session.budget?.maxSpendUsd);
+
+  const handleToggleBudget = () => {
+    if (!budgetOpen) {
+      setMaxStepsDraft(session.budget?.maxSteps ? String(session.budget.maxSteps) : '');
+      setMaxSpendDraft(session.budget?.maxSpendUsd ? String(session.budget.maxSpendUsd) : '');
+    }
+    setBudgetOpen((prev) => !prev);
+  };
+
+  const handleSaveBudget = async () => {
+    if (!onUpdateBudget) return;
+    const parsedSteps = maxStepsDraft.trim() ? Number.parseInt(maxStepsDraft.trim(), 10) : null;
+    const parsedSpend = maxSpendDraft.trim() ? Number.parseFloat(maxSpendDraft.trim()) : null;
+    const nextBudget: ManagedSessionBudget = {
+      maxSteps: parsedSteps && Number.isFinite(parsedSteps) && parsedSteps > 0 ? parsedSteps : null,
+      maxSpendUsd:
+        parsedSpend && Number.isFinite(parsedSpend) && parsedSpend > 0 ? parsedSpend : null,
+    };
+    setSavingBudget(true);
+    try {
+      await onUpdateBudget(session.id, nextBudget);
+      setBudgetOpen(false);
+    } finally {
+      setSavingBudget(false);
+    }
+  };
+
+  const handleClearBudget = async () => {
+    if (!onUpdateBudget) return;
+    setSavingBudget(true);
+    try {
+      await onUpdateBudget(session.id, null);
+      setMaxStepsDraft('');
+      setMaxSpendDraft('');
+      setBudgetOpen(false);
+    } finally {
+      setSavingBudget(false);
+    }
+  };
+
   return (
     <div className="hi0-msess">
       <header className="hi0-msess__header">
@@ -753,6 +866,35 @@ export function ManagedSessionDetailView({
             <Badge size="sm" tone="neutral">
               {session.model || session.provider}
             </Badge>
+            {sessionTotalTokens > 0 ? (
+              <span className="hi0-msess__usage-pill" title={sessionUsageTitle}>
+                <span>{t('managed.usage.tokens', { tokens: formatTokenCount(sessionTotalTokens) })}</span>
+                <span>·</span>
+                <span>
+                  {typeof session.estimatedCostUsd === 'number'
+                    ? t('managed.usage.estCost', {
+                        cost: formatEstimatedUsd(session.estimatedCostUsd),
+                      })
+                    : t('managed.usage.costUnavailable')}
+                </span>
+              </span>
+            ) : null}
+            {session.budget?.maxSteps ? (
+              <Badge size="sm" tone="neutral">
+                {t('managed.budget.stepsProgress', {
+                  used: session.stepCount ?? 0,
+                  cap: session.budget.maxSteps,
+                })}
+              </Badge>
+            ) : null}
+            {session.budget?.maxSpendUsd ? (
+              <Badge size="sm" tone="neutral">
+                {t('managed.budget.spendProgress', {
+                  spent: formatEstimatedUsd(session.estimatedCostUsd ?? 0),
+                  cap: formatEstimatedUsd(session.budget.maxSpendUsd),
+                })}
+              </Badge>
+            ) : null}
             {updatedClock ? <span>{updatedClock}</span> : null}
             {mutableTaskOutputs.length > 0 ? (
               <span>· {tp('activity.run.deliverables', mutableTaskOutputs.length)}</span>
@@ -816,6 +958,17 @@ export function ManagedSessionDetailView({
             </Button>
           ) : null}
 
+          {onUpdateBudget ? (
+            <Button
+              size="sm"
+              variant={hasBudgetCap || budgetOpen ? 'primary' : 'secondary'}
+              aria-expanded={budgetOpen}
+              onClick={handleToggleBudget}
+            >
+              <SlidersHorizontal size={12.5} aria-hidden="true" />
+              <span>{t('managed.budget.button')}</span>
+            </Button>
+          ) : null}
           <Button size="sm" variant="secondary" onClick={() => void onCreateSession()}>
             <Plus size={13} aria-hidden="true" />
             <span>{t('activity.managed.newSession')}</span>
@@ -826,6 +979,56 @@ export function ManagedSessionDetailView({
           </Button>
         </div>
       </header>
+
+      {budgetOpen && onUpdateBudget ? (
+        <section className="hi0-msess__budget-panel" aria-label={t('managed.budget.title')}>
+          <div className="hi0-msess__budget-fields">
+            <div className="hi0-msess__budget-field">
+              <Input
+                label={t('managed.budget.maxStepsLabel')}
+                type="number"
+                min={1}
+                step={1}
+                value={maxStepsDraft}
+                placeholder={t('managed.budget.maxStepsPlaceholder')}
+                onChange={(ev) => setMaxStepsDraft(ev.target.value)}
+              />
+            </div>
+            <div className="hi0-msess__budget-field">
+              <Input
+                label={t('managed.budget.maxSpendLabel')}
+                type="number"
+                min={0.01}
+                step={0.1}
+                value={maxSpendDraft}
+                placeholder={t('managed.budget.maxSpendPlaceholder')}
+                onChange={(ev) => setMaxSpendDraft(ev.target.value)}
+              />
+            </div>
+            <div className="hi0-msess__budget-btns">
+              <Button
+                size="sm"
+                variant="primary"
+                disabled={savingBudget}
+                onClick={() => void handleSaveBudget()}
+              >
+                {t('managed.budget.save')}
+              </Button>
+              {hasBudgetCap ? (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={savingBudget}
+                  onClick={() => void handleClearBudget()}
+                >
+                  {t('managed.budget.clear')}
+                </Button>
+              ) : null}
+            </div>
+          </div>
+          <p className="hi0-msess__budget-hint">{t('managed.budget.estimateHint')}</p>
+        </section>
+      ) : null}
 
       {/* Task-scoped Deliverables Strip — Click any artifact for instant Quick Look preview */}
       {mutableTaskOutputs.length > 0 ? (
