@@ -242,7 +242,12 @@ export interface ManagedFxDriverOptions {
   getLiveToolActivity?: (
     sessionId: string,
     activeToolName?: string,
-  ) => ManagedLiveToolActivitySnapshot | null | undefined;
+    options?: { includeRecentFiles?: boolean },
+  ) =>
+    | ManagedLiveToolActivitySnapshot
+    | null
+    | undefined
+    | Promise<ManagedLiveToolActivitySnapshot | null | undefined>;
   /** Optional lookup for per-session budget caps and cumulative step/spend totals. */
   getSessionBudgetState?: (
     sessionId: string,
@@ -500,7 +505,7 @@ export class ManagedFxDriver {
     return this.activeTurnIds.get(sessionId) ?? this.activeRuns.get(sessionId)?.turnId ?? null;
   }
 
-  getActiveTurnTelemetry(sessionId: string): ManagedActiveTurnTelemetry | null {
+  async getActiveTurnTelemetry(sessionId: string): Promise<ManagedActiveTurnTelemetry | null> {
     const run = this.activeRuns.get(sessionId);
     if (!run || run.cancelled) {
       return null;
@@ -519,7 +524,9 @@ export class ManagedFxDriver {
     if (this.options.getLiveToolActivity) {
       try {
         liveToolActivity =
-          this.options.getLiveToolActivity(sessionId, latestTool?.toolName) ?? null;
+          (await this.options.getLiveToolActivity(sessionId, latestTool?.toolName, {
+            includeRecentFiles: true,
+          })) ?? null;
       } catch {
         liveToolActivity = null;
       }
@@ -1627,7 +1634,15 @@ export class ManagedFxDriver {
       if (phase === 'executing_tool' && latestTool) {
         let live: ManagedLiveToolActivitySnapshot | null | undefined;
         try {
-          live = this.options.getLiveToolActivity?.(sessionId, latestTool.toolName);
+          const rawLive = this.options.getLiveToolActivity?.(sessionId, latestTool.toolName, {
+            includeRecentFiles: false,
+          });
+          if (rawLive && typeof (rawLive as PromiseLike<unknown>).then === 'function') {
+            live = null;
+            void Promise.resolve(rawLive).catch(() => {});
+          } else {
+            live = rawLive as ManagedLiveToolActivitySnapshot | null | undefined;
+          }
         } catch {
           live = null;
         }

@@ -777,8 +777,8 @@ export function createDurableManagedAgentBackend(
     ...(options.heartbeatIntervalMs !== undefined
       ? { heartbeatIntervalMs: options.heartbeatIntervalMs }
       : {}),
-    getLiveToolActivity: (sessionId, activeToolName) =>
-      factoryCtx.getLiveToolActivity?.(sessionId, activeToolName) ?? null,
+    getLiveToolActivity: (sessionId, activeToolName, activityOptions) =>
+      factoryCtx.getLiveToolActivity?.(sessionId, activeToolName, activityOptions) ?? null,
     getSessionBudgetState: (sessionId) => {
       const sess = store.getSession(sessionId);
       if (!sess) return null;
@@ -825,7 +825,7 @@ export function createDurableManagedAgentBackend(
     const sess = store.getSession(sessionId);
     const recentMessages = store.listMessages(sessionId).slice(-6);
     const isRunning = fxDriver.isSessionRunning(sessionId);
-    const activeTurn = fxDriver.getActiveTurnTelemetry(sessionId);
+    const activeTurn = await fxDriver.getActiveTurnTelemetry(sessionId);
     const stageFrame =
       snapOpts?.includeStageFrame !== false
         ? ((await hooks?.captureStageFrame?.(sessionId)) ??
