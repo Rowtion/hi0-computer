@@ -283,6 +283,27 @@ const WEBRTC_REMOTE_SPEECH_RMS_THRESHOLD = 0.012;
 const WEBRTC_REMOTE_SPEECH_HANGOVER_MS = 360;
 
 /**
+ * Pure gate controlling when the browser sends `bootstrap.audio_ready` to the hub.
+ * On WebRTC, defers emission until BOTH `live.ready` and `onReadyToListen` (`interaction.connected`)
+ * have fired (and skips renegotiation). On WebSocket, emits once `live.ready` arrives.
+ */
+export function shouldSendBootstrapAudioReady(input: {
+  bootstrapActive: boolean;
+  transport: LiveVoiceTransportMode;
+  liveReady: boolean;
+  webrtcReadyToListen: boolean;
+  renegotiated?: boolean;
+}): boolean {
+  if (!input.bootstrapActive || !input.liveReady || input.renegotiated) {
+    return false;
+  }
+  if (input.transport === 'webrtc') {
+    return input.webrtcReadyToListen;
+  }
+  return true;
+}
+
+/**
  * Standard browser WebRTC AEC3 microphone constraints matching Google Gemini Live API,
  * ChatGPT Voice, ElevenLabs, and LiveKit production clients:
  * - Both primary (Google native `RTCPeerConnection` -> `<audio>`) and automatic fallback
@@ -2173,7 +2194,7 @@ export function useLiveDuplexVoice(
           if (silentModeRef.current) {
             sendJsonSafe({ type: 'audio.mute_output', muted: true });
           }
-          if (bootstrapActiveRef.current) {
+          if (bootstrapActiveRef.current && transportModeRef.current !== 'webrtc') {
             sendJsonSafe({ type: 'bootstrap.audio_ready' });
           }
           if (transportModeRef.current === 'websocket') {
@@ -2325,7 +2346,14 @@ export function useLiveDuplexVoice(
               setPreferredLiveVoice(msg.voice.trim());
             }
             sendClientAudioDiag('live_ready', `transport=${confirmedTransport}`);
-            if (bootstrapActiveRef.current) {
+            if (
+              shouldSendBootstrapAudioReady({
+                bootstrapActive: bootstrapActiveRef.current,
+                transport: confirmedTransport,
+                liveReady: upstreamReadyRef.current,
+                webrtcReadyToListen: webrtcReadyToListenRef.current,
+              })
+            ) {
               sendJsonSafe({ type: 'bootstrap.audio_ready' });
             }
             return;
@@ -3001,6 +3029,17 @@ export function useLiveDuplexVoice(
               isOutputCurrentlyActive() ? 'speaking' : prev === 'error' ? prev : 'listening',
             );
             if (renegotiated) return;
+            if (
+              shouldSendBootstrapAudioReady({
+                bootstrapActive: bootstrapActiveRef.current,
+                transport: transportModeRef.current,
+                liveReady: upstreamReadyRef.current,
+                webrtcReadyToListen: webrtcReadyToListenRef.current,
+                renegotiated,
+              })
+            ) {
+              sendJsonSafe({ type: 'bootstrap.audio_ready' });
+            }
             const bridge = webrtcPreRollBridgeRef.current;
             if (!bridge) return;
             const sender = webrtcClientRef.current?.getAudioSender() ?? null;
