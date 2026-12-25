@@ -16,6 +16,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { sanitizeCustomWidgetHtml } from '@hi0/protocol';
 import { SurfaceErrorBoundary } from '../components/SurfaceErrorBoundary';
 import { useI18n, type MessageKey } from '../i18n';
+import { InertLayer } from '../ui';
 import {
   IntelligentUiRenderer,
   type Hi0UiHostActionHandlers,
@@ -422,7 +423,8 @@ export function DesktopWidgetLayer({
   };
 
   return (
-    <div
+    <InertLayer
+      active={Boolean(receded)}
       className="hi0-dwidget-layer"
       data-receded={receded ? 'true' : undefined}
       role="region"
@@ -526,6 +528,6 @@ export function DesktopWidgetLayer({
           <span>{t('managed.widgets.resetPureDesktop')}</span>
         </button>
       ) : null}
-    </div>
+    </InertLayer>
   );
 }
