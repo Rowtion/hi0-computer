@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Check, ExternalLink, Eye, EyeOff } from 'lucide-react';
-import { Alert, Badge } from '../ui';
+import { Check, ExternalLink } from 'lucide-react';
+import { Alert, Badge, PasswordField } from '../ui';
 import { useI18n } from '../i18n';
 import { hubFetch } from '../lib/hub-auth';
 import { openUpdateExternalUrl } from '../lib/use-in-app-updater';
@@ -183,7 +183,6 @@ export function OnboardingModelSystemStep({
 
   const [showVoiceInput, setShowVoiceInput] = useState(false);
   const [voiceKeyDraft, setVoiceKeyDraft] = useState('');
-  const [revealVoiceKey, setRevealVoiceKey] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
@@ -413,58 +412,41 @@ export function OnboardingModelSystemStep({
 
           {!isGemini && showVoiceInput ? (
             <div className="hi0-os-ob__msys-voice-box">
-              <div className="hi0-os-ob__field-head">
-                <span className="hi0-agset__field-label">Gemini API Key</span>
-                <button
-                  type="button"
-                  className="hi0-os-ob__key-link"
-                  onClick={() =>
-                    void openUpdateExternalUrl('https://aistudio.google.com/apikey')
-                  }
-                >
-                  <span>{t('onboarding.os.voiceGetKey')}</span>
-                  <ExternalLink size={11.5} strokeWidth={2} aria-hidden="true" />
-                </button>
-              </div>
-              <div className="hi0-os-ob__key-row">
-                <input
-                  type={revealVoiceKey ? 'text' : 'password'}
-                  className="hi0-os-ob__key-input"
-                  value={voiceKeyDraft}
-                  disabled={submitting}
-                  autoComplete="off"
-                  spellCheck={false}
-                  placeholder="AIzaSy…"
-                  aria-label="Gemini API Key"
-                  onChange={(ev) => {
-                    setVoiceKeyDraft(ev.target.value);
-                    if (submitError) setSubmitError(null);
-                  }}
-                />
-                <button
-                  type="button"
-                  className="hi0-os-ob__key-eye"
-                  aria-label={
-                    revealVoiceKey
-                      ? t('onboarding.os.voiceHideKeyAria')
-                      : t('onboarding.os.voiceShowKeyAria')
-                  }
-                  aria-pressed={revealVoiceKey}
-                  onClick={() => setRevealVoiceKey((v) => !v)}
-                >
-                  {revealVoiceKey ? (
-                    <EyeOff size={15} strokeWidth={1.9} aria-hidden="true" />
-                  ) : (
-                    <Eye size={15} strokeWidth={1.9} aria-hidden="true" />
-                  )}
-                </button>
-              </div>
+              <PasswordField
+                label="Gemini API Key"
+                labelAccessory={
+                  <button
+                    type="button"
+                    className="hi0-os-ob__key-link"
+                    onClick={() =>
+                      void openUpdateExternalUrl('https://aistudio.google.com/apikey')
+                    }
+                  >
+                    <span>{t('onboarding.os.voiceGetKey')}</span>
+                    <ExternalLink size={11.5} strokeWidth={2} aria-hidden="true" />
+                  </button>
+                }
+                className="hi0-os-ob__key-input"
+                value={voiceKeyDraft}
+                disabled={submitting}
+                autoComplete="off"
+                placeholder="AIzaSy…"
+                revealAriaLabel={t('onboarding.os.voiceShowKeyAria')}
+                concealAriaLabel={t('onboarding.os.voiceHideKeyAria')}
+                error={submitError ?? undefined}
+                onChange={(ev) => {
+                  setVoiceKeyDraft(ev.target.value);
+                  if (submitError) setSubmitError(null);
+                }}
+              />
             </div>
           ) : null}
         </div>
       </div>
 
-      {submitError ? <Alert tone="danger" title={submitError} /> : null}
+      {submitError && !(!isGemini && showVoiceInput) ? (
+        <Alert tone="danger" title={submitError} />
+      ) : null}
 
       <button
         type="button"
