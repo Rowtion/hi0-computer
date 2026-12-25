@@ -1171,11 +1171,16 @@ export class ManagedSessionStore {
 
     const activeRow = rowById.get(activeProvider);
     const activeSummary = configuredProviders[activeProvider];
-    const activeResolvedKey = this.resolveStoredApiKey(activeProvider, activeRow);
-    const hasApiKey = Boolean(activeResolvedKey);
-    const maskedApiKey = hasApiKey ? maskApiKey(activeResolvedKey) : undefined;
-    const activeResolvedOAuth = this.resolveStoredOAuthTokens(activeProvider, activeRow);
-    const oauthConnected = Boolean(activeResolvedOAuth?.accessToken);
+    let hasApiKey = activeSummary?.hasApiKey ?? false;
+    let maskedApiKey = activeSummary?.maskedApiKey;
+    let oauthConnected = activeSummary?.oauthConnected ?? false;
+    if (!activeSummary && activeProvider !== 'gemini') {
+      const activeResolvedKey = this.resolveStoredApiKey(activeProvider, activeRow);
+      hasApiKey = Boolean(activeResolvedKey);
+      maskedApiKey = hasApiKey ? maskApiKey(activeResolvedKey) : undefined;
+      const activeResolvedOAuth = this.resolveStoredOAuthTokens(activeProvider, activeRow);
+      oauthConnected = Boolean(activeResolvedOAuth?.accessToken);
+    }
     const activeProtocol = activeRow?.protocol
       ? normalizeRelayProtocol(activeRow.protocol, activeProvider)
       : activePreset.protocol;

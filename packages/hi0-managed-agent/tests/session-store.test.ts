@@ -1008,3 +1008,72 @@ test('ManagedSessionStore survives transient vault failure during startup legacy
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('ManagedSessionStore.getPublicConfig reuses activeProvider summary without re-querying secretStore', () => {
+  const apiKeys = new Map<string, string>();
+  const oauthPairs = new Map<string, { accessToken: string; refreshToken?: string }>();
+  const getCounts = new Map<string, number>();
+  const getOAuthCounts = new Map<string, number>();
+
+  const countingSecretStore: ProviderSecretStore = {
+    isPersistent: true,
+    handles: () => true,
+    get: (pid) => {
+      getCounts.set(pid, (getCounts.get(pid) ?? 0) + 1);
+      return apiKeys.get(pid) ?? null;
+    },
+    set: (pid, secret) => {
+      apiKeys.set(pid, secret);
+    },
+    delete: (pid) => {
+      apiKeys.delete(pid);
+    },
+    getOAuth: (pid) => {
+      getOAuthCounts.set(pid, (getOAuthCounts.get(pid) ?? 0) + 1);
+      return oauthPairs.get(pid) ?? null;
+    },
+    setOAuth: (pid, tokens) => {
+      oauthPairs.set(pid, tokens);
+    },
+    deleteOAuth: (pid) => {
+      oauthPairs.delete(pid);
+    },
+  };
+
+  const store = new ManagedSessionStore({ secretStore: countingSecretStore });
+  try {
+    // 1. Active provider 'gemini' must resolve API key and OAuth only once (not re-resolved for activeProvider)
+    store.updateProviderConfig({ activeProvider: 'gemini' });
+    getCounts.clear();
+    getOAuthCounts.clear();
+    const geminiCfg = store.getPublicConfig();
+    assert.equal(geminiCfg.activeProvider, 'gemini');
+    assert.equal(geminiCfg.hasApiKey, false);
+    assert.equal(getCounts.get('gemini'), 1, 'active gemini API key must not be queried twice');
+    assert.equal(getOAuthCounts.get('gemini'), 1, 'active gemini OAuth must not be queried twice');
+
+    // 2. Configured activeProvider ('openai') with DB row must reuse its summary without re-querying
+    store.updateProviderConfig({ provider: 'openai', apiKey: 'sk-openai-reuse-0001', setActive: true });
+    store.updateProviderConfig({ provider: 'anthropic', apiKey: 'sk-ant-reuse-0002', setActive: false });
+    store.setOAuthCredentials('codex', {
+      accessToken: 'codex-access-reuse-0003',
+      accountLabel: 'reuse@example.com',
+      setActive: false,
+    });
+
+    getCounts.clear();
+    getOAuthCounts.clear();
+
+    const cfg = store.getPublicConfig();
+    assert.equal(cfg.activeProvider, 'openai');
+    assert.equal(cfg.hasApiKey, true);
+    assert.equal(cfg.oauthConnected, false);
+    assert.equal(getCounts.get('openai'), 1, 'activeProvider API key must be resolved only once');
+    assert.equal(getOAuthCounts.get('openai'), 1, 'activeProvider OAuth must be resolved only once');
+    assert.equal(getCounts.get('anthropic'), 1);
+    assert.equal(getCounts.get('codex'), 1);
+    assert.equal(getCounts.get('gemini'), 1, 'gemini fallback should be checked once when not in DB rows');
+  } finally {
+    store.close();
+  }
+});

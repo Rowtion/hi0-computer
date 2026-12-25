@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import {
   chmodSync,
@@ -84,10 +84,11 @@ type NativeHelperReadResult =
   | { status: 'error' };
 
 interface ExecFileSyncError extends Error {
-  code?: string | number;
+  code?: string | number | null;
   status?: number | null;
   signal?: NodeJS.Signals | null;
   stderr?: string | Buffer | null;
+  killed?: boolean;
 }
 
 export interface GeminiKeyVaultOptions {
@@ -99,6 +100,10 @@ export interface GeminiKeyVaultOptions {
   nativeBackend?: 'macos-keychain' | 'windows-dpapi';
   /** Optional timeout override in milliseconds for native OS vault helper invocations (default 5000ms, 15000ms for Windows DPAPI). */
   nativeHelperTimeoutMs?: number;
+  /** Optional initial exponential backoff delay in milliseconds after a failed native helper read (default 5000ms). */
+  failureBackoffBaseMs?: number;
+  /** Optional maximum exponential backoff delay in milliseconds after repeated failed native helper reads (default 60000ms). */
+  failureBackoffMaxMs?: number;
   /** Optional 32-byte master key override for deterministic testing of the encrypted vault fallback. */
   masterKey?: Buffer;
 }
@@ -108,6 +113,8 @@ const DEFAULT_GEMINI_API_BASE = 'https://generativelanguage.googleapis.com';
 const VALIDATION_TIMEOUT_MS = 12_000;
 const DEFAULT_NATIVE_HELPER_TIMEOUT_MS = 5_000;
 const WINDOWS_DPAPI_HELPER_TIMEOUT_MS = 15_000;
+const DEFAULT_FAILURE_BACKOFF_BASE_MS = 5_000;
+const DEFAULT_FAILURE_BACKOFF_MAX_MS = 60_000;
 
 interface EnvelopeReadResult {
   found: boolean;
@@ -303,12 +310,18 @@ export class GeminiKeyVault {
   private readonly nativeHelperPath: string | null;
   private readonly nativeBackend: 'macos-keychain' | 'windows-dpapi' | null;
   private readonly nativeHelperTimeoutMs: number;
+  private readonly failureBackoffBaseMs: number;
+  private readonly failureBackoffMaxMs: number;
   private storageBackend: GeminiSecretStorageBackend;
   private masterKeyOverride?: Buffer;
   private cachedMasterKey?: Buffer;
   private cachedSecret: string | null = null;
   private verifiedAt: number | undefined = undefined;
   private loaded = false;
+  private nextRetryAtMs = 0;
+  private consecutiveReadFailures = 0;
+  private inFlightRefresh: Promise<void> | null = null;
+  private stateGeneration = 0;
 
   constructor(options: GeminiKeyVaultOptions = {}) {
     this.baseDataDir = options.baseDataDir ? resolve(options.baseDataDir) : null;
@@ -337,6 +350,20 @@ export class GeminiKeyVault {
       typeof options.nativeHelperTimeoutMs === 'number' && options.nativeHelperTimeoutMs > 0
         ? options.nativeHelperTimeoutMs
         : defaultTimeoutMs,
+    );
+    this.failureBackoffBaseMs = Math.max(
+      0,
+      typeof options.failureBackoffBaseMs === 'number' &&
+        Number.isFinite(options.failureBackoffBaseMs)
+        ? options.failureBackoffBaseMs
+        : DEFAULT_FAILURE_BACKOFF_BASE_MS,
+    );
+    this.failureBackoffMaxMs = Math.max(
+      this.failureBackoffBaseMs,
+      typeof options.failureBackoffMaxMs === 'number' &&
+        Number.isFinite(options.failureBackoffMaxMs)
+        ? options.failureBackoffMaxMs
+        : DEFAULT_FAILURE_BACKOFF_MAX_MS,
     );
   }
 
@@ -438,6 +465,65 @@ export class GeminiKeyVault {
     }
   }
 
+  private readFromNativeHelperAsync(): Promise<NativeHelperReadResult> {
+    if (!this.nativeHelperPath) return Promise.resolve({ status: 'not-found' });
+    const helperPath = this.nativeHelperPath;
+    const args = this.buildHelperArgs('get');
+    return new Promise<NativeHelperReadResult>((resolveResult) => {
+      const child = execFile(
+        helperPath,
+        args,
+        {
+          encoding: 'utf8',
+          timeout: this.nativeHelperTimeoutMs,
+          windowsHide: true,
+        },
+        (err, stdout, stderr) => {
+          if (!err) {
+            const trimmed = (stdout ?? '').trim();
+            resolveResult(
+              trimmed.length > 0 ? { status: 'found', secret: trimmed } : { status: 'not-found' },
+            );
+            return;
+          }
+          const e = err as ExecFileSyncError;
+          const exitCode =
+            typeof e.code === 'number'
+              ? e.code
+              : typeof e.status === 'number'
+                ? e.status
+                : undefined;
+          const isTimedOut = Boolean(e.killed) || e.code === 'ETIMEDOUT';
+          if (exitCode === 2 && !e.signal && !isTimedOut) {
+            resolveResult({ status: 'not-found' });
+            return;
+          }
+          const diagErr: ExecFileSyncError = Object.assign(new Error(e.message), {
+            code: isTimedOut ? 'ETIMEDOUT' : e.code,
+            status: exitCode ?? null,
+            signal: e.signal ?? null,
+            stderr: stderr ?? e.stderr ?? null,
+          });
+          this.logVaultDiagnostic('read', diagErr);
+          resolveResult({ status: 'error' });
+        },
+      );
+      child.stdin?.end();
+    });
+  }
+
+  private clearFailureBackoff(): void {
+    this.consecutiveReadFailures = 0;
+    this.nextRetryAtMs = 0;
+  }
+
+  private recordReadFailure(): void {
+    this.consecutiveReadFailures += 1;
+    const exponent = Math.min(this.consecutiveReadFailures - 1, 10);
+    const delayMs = Math.min(this.failureBackoffMaxMs, this.failureBackoffBaseMs * 2 ** exponent);
+    this.nextRetryAtMs = Date.now() + delayMs;
+  }
+
   private writeToNativeHelper(secret: string): void {
     if (!this.nativeHelperPath) return;
     try {
@@ -537,37 +623,95 @@ export class GeminiKeyVault {
     }
   }
 
+  private applyNativeReadResult(nativeResult: NativeHelperReadResult): void {
+    if (nativeResult.status === 'found') {
+      this.cachedSecret = nativeResult.secret;
+      this.storageBackend = this.nativeBackend ?? 'windows-dpapi';
+      this.loaded = true;
+      this.clearFailureBackoff();
+      return;
+    }
+
+    if (nativeResult.status === 'not-found') {
+      const allowLegacyEnvelopeRead = this.nativeBackend === 'windows-dpapi';
+      const envelope = allowLegacyEnvelopeRead
+        ? this.readFromEnvelope()
+        : { found: false, secret: null };
+      if (envelope.found && envelope.secret) {
+        this.cachedSecret = envelope.secret;
+        this.verifiedAt = envelope.verifiedAt;
+        this.storageBackend = 'encrypted-vault';
+      } else {
+        this.cachedSecret = null;
+        this.storageBackend = this.nativeBackend ?? 'macos-keychain';
+      }
+      this.loaded = true;
+      this.clearFailureBackoff();
+      return;
+    }
+
+    // Transient error / timeout / non-2 exit code: fail closed without latching `loaded`
+    // and arm exponential backoff so subsequent reads do not hammer the native helper.
+    this.cachedSecret = null;
+    this.recordReadFailure();
+  }
+
+  /**
+   * Non-blocking asynchronous vault refresh using `execFile`.
+   * Deduplicates concurrent callers via a single in-flight promise.
+   */
+  refreshAsync(): Promise<void> {
+    if (this.loaded) {
+      return Promise.resolve();
+    }
+    if (!this.nativeHelperPath) {
+      this.ensureLoaded();
+      return Promise.resolve();
+    }
+    if (this.inFlightRefresh) {
+      return this.inFlightRefresh;
+    }
+    const generation = this.stateGeneration;
+    const promise = this.readFromNativeHelperAsync()
+      .then((nativeResult) => {
+        if (this.loaded || generation !== this.stateGeneration) {
+          return;
+        }
+        this.applyNativeReadResult(nativeResult);
+      })
+      .finally(() => {
+        if (this.inFlightRefresh === promise) {
+          this.inFlightRefresh = null;
+        }
+      });
+    this.inFlightRefresh = promise;
+    return promise;
+  }
+
+  /**
+   * Starts non-blocking vault preloading (intended for hub startup).
+   * Never rejects; transient native helper failures arm read backoff.
+   */
+  warmupAsync(): Promise<void> {
+    return this.refreshAsync().catch(() => {});
+  }
+
   private ensureLoaded(): void {
     if (this.loaded) return;
 
     if (this.nativeHelperPath) {
-      const nativeResult = this.readFromNativeHelper();
-      if (nativeResult.status === 'found') {
-        this.cachedSecret = nativeResult.secret;
-        this.storageBackend = this.nativeBackend ?? 'windows-dpapi';
-        this.loaded = true;
+      if (this.inFlightRefresh) {
         return;
       }
-
-      if (nativeResult.status === 'not-found') {
-        const allowLegacyEnvelopeRead = this.nativeBackend === 'windows-dpapi';
-        const envelope = allowLegacyEnvelopeRead
-          ? this.readFromEnvelope()
-          : { found: false, secret: null };
-        if (envelope.found && envelope.secret) {
-          this.cachedSecret = envelope.secret;
-          this.verifiedAt = envelope.verifiedAt;
-          this.storageBackend = 'encrypted-vault';
-        } else {
-          this.cachedSecret = null;
-          this.storageBackend = this.nativeBackend ?? 'macos-keychain';
+      if (this.consecutiveReadFailures > 0) {
+        if (Date.now() < this.nextRetryAtMs) {
+          return;
         }
-        this.loaded = true;
+        void this.refreshAsync();
         return;
       }
-
-      // Transient error / timeout / non-2 exit code: fail closed without latching `loaded` so subsequent reads retry.
-      this.cachedSecret = null;
+      const nativeResult = this.readFromNativeHelper();
+      this.applyNativeReadResult(nativeResult);
       return;
     }
 
@@ -619,9 +763,11 @@ export class GeminiKeyVault {
       this.storageBackend = 'memory';
     }
 
+    this.stateGeneration += 1;
     this.cachedSecret = secret;
     this.verifiedAt = verifiedAt;
     this.loaded = true;
+    this.clearFailureBackoff();
     return this.getStatus();
   }
 
@@ -631,9 +777,11 @@ export class GeminiKeyVault {
     }
     this.removeEnvelopeFile();
 
+    this.stateGeneration += 1;
     this.cachedSecret = null;
     this.verifiedAt = undefined;
     this.loaded = true;
+    this.clearFailureBackoff();
     this.storageBackend = this.nativeBackend ?? (this.envelopePath ? 'encrypted-vault' : 'memory');
     return this.getStatus();
   }
