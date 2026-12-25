@@ -2164,12 +2164,11 @@ fn try_handle_vault_cli(cli_args: &[String]) -> Option<i32> {
             }
             Some(handle_vault_set(&blob_path, &raw, win32::dpapi_protect))
         }
-        "delete" => {
-            if blob_path.exists() {
-                let _ = fs::remove_file(&blob_path);
-            }
-            Some(0)
-        }
+        "delete" => match fs::remove_file(&blob_path) {
+            Ok(()) => Some(0),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(0),
+            Err(_) => Some(1),
+        },
         _ => Some(1),
     }
 }

@@ -66,12 +66,15 @@ export type GeminiVaultErrorCode = 'VAULT_UNAVAILABLE' | 'VAULT_WRITE_FAILED';
 export class GeminiVaultError extends Error {
   readonly code: GeminiVaultErrorCode;
   readonly status: 500 | 503;
+  readonly statusCode: 500 | 503;
 
   constructor(code: GeminiVaultErrorCode, message: string, options?: { cause?: unknown }) {
     super(message, options);
     this.name = 'GeminiVaultError';
     this.code = code;
-    this.status = code === 'VAULT_UNAVAILABLE' ? 503 : 500;
+    const httpStatus = code === 'VAULT_UNAVAILABLE' ? 503 : 500;
+    this.status = httpStatus;
+    this.statusCode = httpStatus;
   }
 }
 
@@ -546,12 +549,11 @@ export class GeminiKeyVault {
         return;
       }
 
-      const allowEnvelopeFallback = this.nativeBackend === 'windows-dpapi';
-      const envelope = allowEnvelopeFallback
-        ? this.readFromEnvelope()
-        : { found: false, secret: null };
-
       if (nativeResult.status === 'not-found') {
+        const allowLegacyEnvelopeRead = this.nativeBackend === 'windows-dpapi';
+        const envelope = allowLegacyEnvelopeRead
+          ? this.readFromEnvelope()
+          : { found: false, secret: null };
         if (envelope.found && envelope.secret) {
           this.cachedSecret = envelope.secret;
           this.verifiedAt = envelope.verifiedAt;
@@ -564,15 +566,8 @@ export class GeminiKeyVault {
         return;
       }
 
-      // Transient error / timeout / non-2 exit code: leave `loaded = false` so subsequent reads retry.
-      // On Windows DPAPI, still serve any existing encrypted-vault fallback secret if present.
-      if (envelope.found && envelope.secret) {
-        this.cachedSecret = envelope.secret;
-        this.verifiedAt = envelope.verifiedAt;
-        this.storageBackend = 'encrypted-vault';
-      } else {
-        this.cachedSecret = null;
-      }
+      // Transient error / timeout / non-2 exit code: fail closed without latching `loaded` so subsequent reads retry.
+      this.cachedSecret = null;
       return;
     }
 
@@ -614,29 +609,9 @@ export class GeminiKeyVault {
     }
 
     if (this.nativeHelperPath) {
-      let nativeError: unknown = null;
-      let wroteNative = false;
-      try {
-        this.writeToNativeHelper(secret);
-        wroteNative = true;
-      } catch (err) {
-        nativeError = err;
-      }
-
-      if (wroteNative) {
-        this.storageBackend = this.nativeBackend ?? 'windows-dpapi';
-        this.removeEnvelopeFile();
-      } else if (this.nativeBackend === 'windows-dpapi' && this.envelopePath && this.vaultDir) {
-        this.writeToEnvelope(secret, verifiedAt);
-        this.storageBackend = 'encrypted-vault';
-      } else {
-        throw nativeError instanceof Error
-          ? nativeError
-          : new GeminiVaultError(
-              'VAULT_WRITE_FAILED',
-              'Failed to save the Gemini API key to the system credential vault.',
-            );
-      }
+      this.writeToNativeHelper(secret);
+      this.storageBackend = this.nativeBackend ?? 'windows-dpapi';
+      this.removeEnvelopeFile();
     } else if (this.envelopePath && this.vaultDir) {
       this.writeToEnvelope(secret, verifiedAt);
       this.storageBackend = 'encrypted-vault';

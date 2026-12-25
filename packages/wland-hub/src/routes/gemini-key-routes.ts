@@ -122,11 +122,13 @@ export function createGeminiKeyRouteController(
         return true;
       }
 
-      // Synchronize managed agent provider metadata without re-writing the secret to the vault
-      // (session-store resolves the Gemini key directly from GeminiKeyVault).
+      // Synchronize managed agent provider metadata (GeminiKeyVault.setKey deduplicates
+      // identical writes so passing apiKey here performs zero extra native helper calls
+      // while keeping in-memory test/hook hosts configured).
       try {
         await host.updateProviderConfig({
           provider: 'gemini',
+          apiKey: rawKey,
           setActive,
         });
       } catch {
