@@ -15,6 +15,62 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  static-checks:
+    name: Static Checks, Typecheck & Python
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build workspace
+        run: pnpm build
+
+      - name: Typecheck workspace
+        run: pnpm typecheck:only
+
+      - name: Verify offline release contract
+        run: pnpm verify:release --offline
+
+      - name: Verify design system tokens
+        run: pnpm design:check
+
+      - name: Check dead code, cycles & duplicates
+        run: pnpm deadcode:check
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        with:
+          version: "0.13.15"
+          enable-cache: true
+          cache-dependency-glob: "pyproject.toml"
+
+      - name: Lint container Python (Ruff)
+        run: uvx ruff==0.17.6 check container
+
+      - name: Check container Python formatting (Ruff)
+        run: uvx ruff==0.17.6 format --check container
+
+      - name: Typecheck container Python (mypy)
+        run: uvx mypy==2.4.1 container
+
+      - name: Run container launcher tests
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: PYTHONDONTWRITEBYTECODE=1 uv run --no-project --python 3.13 python -B -m unittest discover -s container/tests -v
+
   verify:
     name: Build, Typecheck & Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -41,12 +97,6 @@ jobs:
 
       - name: Build workspace
         run: pnpm build
-
-      - name: Typecheck workspace
-        run: pnpm typecheck
-
-      - name: Verify offline release contract
-        run: pnpm verify:release --offline
 
       - name: Run macOS native shell Swift unit tests
         if: runner.os == 'macOS'
@@ -77,30 +127,3 @@ jobs:
         env:
           HI0_WLAND_TEST_CONCURRENCY: ${{ runner.os == 'Linux' && '2' || '' }}
         run: pnpm -r test
-
-      - name: Verify design system tokens
-        run: pnpm design:check
-
-      - name: Check dead code, cycles & duplicates
-        run: pnpm deadcode:check
-
-      - name: Setup uv
-        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
-        with:
-          version: "0.13.15"
-          enable-cache: true
-          cache-dependency-glob: "pyproject.toml"
-
-      - name: Lint container Python (Ruff)
-        run: uvx ruff==0.17.6 check container
-
-      - name: Check container Python formatting (Ruff)
-        run: uvx ruff==0.17.6 format --check container
-
-      - name: Typecheck container Python (mypy)
-        run: uvx mypy==2.4.1 container
-
-      - name: Run container launcher tests
-        env:
-          PYTHONDONTWRITEBYTECODE: '1'
-        run: PYTHONDONTWRITEBYTECODE=1 uv run --no-project --python 3.13 python -B -m unittest discover -s container/tests -v

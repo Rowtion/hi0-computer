@@ -401,7 +401,11 @@ export function ModelPickerCombobox({
                       : item.id}
                   </span>
                   {item.kind === 'model' && item.info.source === 'live' ? (
-                    <span className="hi0-mpick__live-dot" title="Live" aria-hidden="true" />
+                    <span
+                      className="hi0-mpick__live-dot"
+                      title={t('settings.agent.modelSourceLive')}
+                      aria-hidden="true"
+                    />
                   ) : null}
                 </span>
 

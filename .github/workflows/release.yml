@@ -40,7 +40,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Validate tag matches package.json version
+      - name: Validate tag and cross-manifest versions
         id: meta
         shell: bash
         env:
@@ -96,6 +96,8 @@ jobs:
             echo "Error: Version '$TAG_VERSION' is not valid SemVer." >&2
             exit 1
           fi
+
+          node scripts/check-version-parity.mjs --expected "$TAG_VERSION"
 
           if [[ "$TAG_VERSION" == *-* ]]; then
             PRERELEASE="true"
@@ -182,6 +184,10 @@ jobs:
           HI0_VERSION: ${{ needs.validate.outputs.version }}
           HI0_DMG_HEADLESS: '1'
         run: bash scripts/build-dmg.sh
+
+      - name: Typecheck workspace
+        shell: bash
+        run: pnpm typecheck:only
 
       - name: Verify macOS app bundle & DMG freshness
         shell: bash
@@ -292,6 +298,15 @@ jobs:
           HI0_VERSION: ${{ needs.validate.outputs.version }}
           TARGET_ARCH: ${{ matrix.arch }}
         run: pwsh -File scripts/build-win.ps1 -Arch $env:TARGET_ARCH
+
+      - name: Verify Windows staged bundle, checksums & embedded Hub
+        shell: pwsh
+        env:
+          HI0_VERSION: ${{ needs.validate.outputs.version }}
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          node scripts/verify-release.mjs --require-win --offline
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: E2E smoke-test Windows installer, Hi0.exe, Hub, MCP stdio & uninstaller
         if: matrix.arch == 'x64'
