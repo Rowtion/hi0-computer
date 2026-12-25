@@ -1168,11 +1168,17 @@ test('ui_observe passes includeTextSample=false in compact mode and preserves re
   assert.equal(fullData.textSample?.includes('sk-1234567890abcdef1234567890abcdef'), false);
 });
 
+type FakeTextNode = {
+  nodeValue: string;
+  parentElement: FakeDomEl | null;
+};
+
 type FakeDomEl = {
   tagName: string;
   id: string;
   textContent: string;
   children: unknown[];
+  parentElement: FakeDomEl | null;
   ownerDocument: FakeDomRoot;
   shadowRoot?: FakeDomRoot;
   contentDocument?: FakeDomRoot;
@@ -1189,17 +1195,29 @@ type FakeDomEl = {
   readonly innerText: string;
 };
 
+type FakeWalkRoot = {
+  textContent: string | null;
+  textNodes?: FakeTextNode[];
+  getBoundingClientRect?: () => { left: number; top: number; right: number; bottom: number; width: number; height: number };
+};
+
 type FakeDomRoot = {
   defaultView?: {
     getComputedStyle: (el: FakeDomEl) => Record<string, string | undefined>;
   };
+  ownerDocument?: FakeDomRoot;
   title?: string;
-  body?: null;
-  documentElement?: null;
+  body?: FakeWalkRoot | null;
+  documentElement?: FakeWalkRoot | null;
+  textContent?: string | null;
+  textNodes?: FakeTextNode[];
   starQueryCount: number;
+  containerQueryCount: number;
+  treeWalkerCount: number;
   querySelector: (sel: string) => FakeDomEl | null;
   querySelectorAll: (sel: string) => FakeDomEl[];
   getElementById: (id: string) => FakeDomEl | null;
+  createTreeWalker?: (root: FakeWalkRoot, whatToShow?: number) => { nextNode: () => FakeTextNode | null };
 };
 
 function makeFakeEl(opts: {
@@ -1217,6 +1235,7 @@ function makeFakeEl(opts: {
   onInnerTextRead?: () => void;
   onRectRead?: () => void;
   childrenCount?: number;
+  parentElement?: FakeDomEl | null;
   rect?: { left: number; top: number; width: number; height: number };
   ownerDocument: FakeDomRoot;
   rootNode?: FakeDomRoot;
@@ -1231,6 +1250,7 @@ function makeFakeEl(opts: {
     id: opts.id ?? '',
     textContent: opts.textContent,
     children: Array.from({ length: opts.childrenCount ?? 0 }),
+    parentElement: opts.parentElement ?? null,
     ownerDocument: opts.ownerDocument,
     ...(opts.shadowRoot ? { shadowRoot: opts.shadowRoot } : {}),
     ...(opts.contentDocument ? { contentDocument: opts.contentDocument } : {}),
@@ -1266,13 +1286,24 @@ function makeFakeRoot(opts: {
   interactive?: FakeDomEl[];
   extraCandidates?: FakeDomEl[];
   allElements?: FakeDomEl[];
+  ownerDocument?: FakeDomRoot;
+  body?: FakeWalkRoot | null;
+  documentElement?: FakeWalkRoot | null;
+  textContent?: string | null;
+  textNodes?: FakeTextNode[];
+  enableTreeWalker?: boolean;
   styleFor?: (el: FakeDomEl) => Record<string, string | undefined>;
 }): FakeDomRoot {
   const root: FakeDomRoot = {
     title: 'Test Page',
-    body: null,
-    documentElement: null,
+    ...(opts.ownerDocument ? { ownerDocument: opts.ownerDocument } : {}),
+    body: opts.body ?? null,
+    documentElement: opts.documentElement ?? null,
+    ...(opts.textContent !== undefined ? { textContent: opts.textContent } : {}),
+    ...(opts.textNodes !== undefined ? { textNodes: opts.textNodes } : {}),
     starQueryCount: 0,
+    containerQueryCount: 0,
+    treeWalkerCount: 0,
     defaultView: {
       getComputedStyle: (el: FakeDomEl) =>
         opts.styleFor?.(el) ?? { display: 'block', visibility: 'visible', opacity: '1' },
@@ -1285,11 +1316,24 @@ function makeFakeRoot(opts: {
         return opts.allElements ?? [];
       }
       if (sel === 'p,span,div,li,td,th,label,h4,h5,h6') {
+        root.containerQueryCount += 1;
         return opts.extraCandidates ?? [];
       }
       return opts.interactive ?? [];
     },
   };
+  if (opts.enableTreeWalker || opts.textNodes !== undefined || opts.body?.textNodes !== undefined) {
+    root.createTreeWalker = (walkRoot: FakeWalkRoot, whatToShow?: number) => {
+      if (whatToShow === 4) {
+        root.treeWalkerCount += 1;
+      }
+      const nodes = walkRoot?.textNodes ?? [];
+      let idx = 0;
+      return {
+        nextNode: () => (idx < nodes.length ? nodes[idx++] : null),
+      };
+    };
+  }
   return root;
 }
 
@@ -1299,6 +1343,7 @@ function runObserveInProcess(
   snapId: string,
   maxNodes: number,
   rawQuery?: string,
+  includeTextSample = true,
 ): {
   nodes: Array<{
     tag: string;
@@ -1332,6 +1377,7 @@ function runObserveInProcess(
     snapId: string,
     maxNodes: number,
     rawQuery?: string,
+    includeTextSample?: boolean,
   ) => {
     nodes: Array<{
       tag: string;
@@ -1345,7 +1391,7 @@ function runObserveInProcess(
       y: number;
     }>;
   };
-  return fn(snapId, maxNodes, rawQuery);
+  return fn(snapId, maxNodes, rawQuery, includeTextSample);
 }
 
 test('OBSERVE_EXPRESSION reuses pass-one traversal roots and skips innerText on non-matching candidates', () => {
@@ -1622,6 +1668,338 @@ test('OBSERVE_EXPRESSION matches multi-word queries across <br>/inline children 
 
   const capRes = runObserveInProcess(capDoc, fakeWindow, 'snap-cap', 60, 'Checkout');
   assert.equal(capDoc.starQueryCount, 1);
+  assert.equal(capRes.nodes.length, 12);
+  assert.equal(beyondCapInnerTextReads, 0);
+});
+
+test('OBSERVE_EXPRESSION uses scope text pre-check and text TreeWalker across light DOM, shadow DOM, and iframes', () => {
+  let nonMatchingInnerTextReads = 0;
+
+  const topDoc = makeFakeRoot({
+    textContent: null, // Matches real browser Document.textContent === null
+    enableTreeWalker: true,
+    styleFor: (el) =>
+      el.tagName === 'IFRAME'
+        ? {
+            display: 'block',
+            visibility: 'visible',
+            borderLeftWidth: '2px',
+            paddingLeft: '4px',
+            borderTopWidth: '3px',
+            paddingTop: '5px',
+          }
+        : { display: 'block', visibility: 'visible', opacity: '1' },
+  });
+  const unmatchedShadowRoot = makeFakeRoot({
+    ownerDocument: topDoc,
+    textContent: 'Unrelated shadow footer without target token',
+  });
+  const matchedShadowRoot = makeFakeRoot({
+    ownerDocument: topDoc,
+    textContent: 'Shadow unrelated text Shadow Checkout Banner',
+  });
+  const iframeDoc = makeFakeRoot({
+    textContent: null,
+    enableTreeWalker: true,
+  });
+
+  const checkoutBtn = makeFakeEl({
+    tagName: 'button',
+    textContent: 'Proceed to Checkout',
+    rect: { left: 10, top: 10, width: 120, height: 30 },
+    ownerDocument: topDoc,
+  });
+  const lightNonMatch = makeFakeEl({
+    tagName: 'p',
+    textContent: 'Standard catalog description',
+    onInnerTextRead: () => {
+      nonMatchingInnerTextReads += 1;
+    },
+    ownerDocument: topDoc,
+  });
+  const lightMatch = makeFakeEl({
+    tagName: 'p',
+    textContent: 'Express Checkout available',
+    rect: { left: 20, top: 60, width: 200, height: 24 },
+    ownerDocument: topDoc,
+  });
+  const scriptEl = makeFakeEl({
+    tagName: 'script',
+    textContent: 'window.__checkout = "Express Checkout";',
+    ownerDocument: topDoc,
+  });
+  const styleEl = makeFakeEl({
+    tagName: 'style',
+    textContent: '.checkout { content: "Checkout"; }',
+    ownerDocument: topDoc,
+  });
+
+  const unmatchedShadowP = makeFakeEl({
+    tagName: 'p',
+    textContent: 'Unrelated shadow footer without target token',
+    onInnerTextRead: () => {
+      nonMatchingInnerTextReads += 1;
+    },
+    ownerDocument: topDoc,
+    rootNode: unmatchedShadowRoot,
+  });
+  unmatchedShadowRoot.textNodes = [{ nodeValue: unmatchedShadowP.textContent, parentElement: unmatchedShadowP }];
+
+  const matchedShadowP = makeFakeEl({
+    tagName: 'p',
+    textContent: 'Shadow Checkout Banner',
+    rect: { left: 30, top: 100, width: 180, height: 24 },
+    ownerDocument: topDoc,
+    rootNode: matchedShadowRoot,
+  });
+  matchedShadowRoot.textNodes = [{ nodeValue: matchedShadowP.textContent, parentElement: matchedShadowP }];
+
+  const iframeMatch = makeFakeEl({
+    tagName: 'p',
+    textContent: 'Iframe Checkout Notice',
+    rect: { left: 10, top: 20, width: 100, height: 20 },
+    ownerDocument: iframeDoc,
+  });
+  iframeDoc.body = {
+    textContent: 'Iframe unrelated footer Iframe Checkout Notice',
+    textNodes: [{ nodeValue: iframeMatch.textContent, parentElement: iframeMatch }],
+  };
+
+  const unmatchedShadowHost = makeFakeEl({
+    tagName: 'div',
+    textContent: '',
+    ownerDocument: topDoc,
+    shadowRoot: unmatchedShadowRoot,
+  });
+  const matchedShadowHost = makeFakeEl({
+    tagName: 'div',
+    textContent: '',
+    ownerDocument: topDoc,
+    shadowRoot: matchedShadowRoot,
+  });
+  const iframeEl = makeFakeEl({
+    tagName: 'iframe',
+    textContent: '',
+    rect: { left: 100, top: 200, width: 300, height: 150 },
+    ownerDocument: topDoc,
+    contentDocument: iframeDoc,
+  });
+
+  topDoc.body = {
+    textContent: 'Proceed to Checkout Standard catalog description Express Checkout available',
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 1280, bottom: 800, width: 1280, height: 800 }),
+    textNodes: [
+      { nodeValue: checkoutBtn.textContent, parentElement: checkoutBtn },
+      { nodeValue: lightNonMatch.textContent, parentElement: lightNonMatch },
+      { nodeValue: scriptEl.textContent, parentElement: scriptEl },
+      { nodeValue: styleEl.textContent, parentElement: styleEl },
+      { nodeValue: lightMatch.textContent, parentElement: lightMatch },
+    ],
+  };
+
+  topDoc.querySelectorAll = (sel: string) => {
+    if (sel === '*') {
+      topDoc.starQueryCount += 1;
+      return [checkoutBtn, lightNonMatch, lightMatch, scriptEl, styleEl, unmatchedShadowHost, matchedShadowHost, iframeEl];
+    }
+    if (sel === 'p,span,div,li,td,th,label,h4,h5,h6') {
+      topDoc.containerQueryCount += 1;
+      return [];
+    }
+    return [checkoutBtn];
+  };
+  unmatchedShadowRoot.querySelectorAll = (sel: string) => {
+    if (sel === '*') {
+      unmatchedShadowRoot.starQueryCount += 1;
+      return [unmatchedShadowP];
+    }
+    if (sel === 'p,span,div,li,td,th,label,h4,h5,h6') {
+      unmatchedShadowRoot.containerQueryCount += 1;
+      return [];
+    }
+    return [];
+  };
+  matchedShadowRoot.querySelectorAll = (sel: string) => {
+    if (sel === '*') {
+      matchedShadowRoot.starQueryCount += 1;
+      return [matchedShadowP];
+    }
+    if (sel === 'p,span,div,li,td,th,label,h4,h5,h6') {
+      matchedShadowRoot.containerQueryCount += 1;
+      return [];
+    }
+    return [];
+  };
+  iframeDoc.querySelectorAll = (sel: string) => {
+    if (sel === '*') {
+      iframeDoc.starQueryCount += 1;
+      return [iframeMatch];
+    }
+    if (sel === 'p,span,div,li,td,th,label,h4,h5,h6') {
+      iframeDoc.containerQueryCount += 1;
+      return [];
+    }
+    return [];
+  };
+
+  const fakeWindow: Record<string, unknown> = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    getComputedStyle: topDoc.defaultView!.getComputedStyle,
+  };
+
+  // Unmatched query must skip every scope via pre-check without invoking TreeWalker or container querySelectorAll
+  const missRes = runObserveInProcess(topDoc, fakeWindow, 'snap-tw-miss', 60, 'NonexistentToken', false);
+  assert.equal(topDoc.treeWalkerCount, 0);
+  assert.equal(iframeDoc.treeWalkerCount, 0);
+  assert.equal(topDoc.containerQueryCount, 0);
+  assert.equal(unmatchedShadowRoot.containerQueryCount, 0);
+  assert.equal(matchedShadowRoot.containerQueryCount, 0);
+  assert.equal(iframeDoc.containerQueryCount, 0);
+  assert.equal(missRes.nodes.length, 1);
+  assert.equal(missRes.nodes[0].role, 'document');
+
+  // Matched query walks topDoc.body + matchedShadowRoot (both via topDoc.createTreeWalker) and iframeDoc.body,
+  // skipping unmatchedShadowRoot via scope pre-check and never calling container querySelectorAll.
+  const hitRes = runObserveInProcess(topDoc, fakeWindow, 'snap-tw-hit', 60, 'Checkout');
+  assert.equal(topDoc.treeWalkerCount, 2); // topDoc.body + matchedShadowRoot (unmatchedShadowRoot skipped)
+  assert.equal(iframeDoc.treeWalkerCount, 1);
+  assert.equal(topDoc.containerQueryCount, 0);
+  assert.equal(unmatchedShadowRoot.containerQueryCount, 0);
+  assert.equal(matchedShadowRoot.containerQueryCount, 0);
+  assert.equal(iframeDoc.containerQueryCount, 0);
+  assert.equal(nonMatchingInnerTextReads, 0);
+  assert.deepEqual(
+    hitRes.nodes.map((n) => ({ tag: n.tag, text: n.text, x: n.x, y: n.y })),
+    [
+      { tag: 'button', text: 'Proceed to Checkout', x: 70, y: 25 },
+      { tag: 'p', text: 'Express Checkout available', x: 120, y: 72 },
+      { tag: 'p', text: 'Shadow Checkout Banner', x: 120, y: 112 },
+      { tag: 'p', text: 'Iframe Checkout Notice', x: 166, y: 238 },
+    ],
+  );
+});
+
+test('OBSERVE_EXPRESSION TreeWalker handles multi-word <br>/inline children, SCRIPT skipping, and 12-match cap', () => {
+  let beyondCapInnerTextReads = 0;
+
+  const topDoc = makeFakeRoot({ textContent: null, enableTreeWalker: true });
+
+  // <p>Checkout<br>Summary</p>
+  const brParagraph = makeFakeEl({
+    tagName: 'p',
+    textContent: 'CheckoutSummary',
+    innerText: 'Checkout\nSummary',
+    childrenCount: 1,
+    ownerDocument: topDoc,
+  });
+
+  // <div><span>Checkout</span><span>Summary</span></div>
+  const inlineDiv = makeFakeEl({
+    tagName: 'div',
+    textContent: 'CheckoutSummary',
+    innerText: 'Checkout Summary',
+    childrenCount: 2,
+    ownerDocument: topDoc,
+  });
+  const spanCheckout = makeFakeEl({
+    tagName: 'span',
+    textContent: 'Checkout',
+    parentElement: inlineDiv,
+    ownerDocument: topDoc,
+  });
+  const spanSummary = makeFakeEl({
+    tagName: 'span',
+    textContent: 'Summary',
+    parentElement: inlineDiv,
+    ownerDocument: topDoc,
+  });
+
+  // <div><script>const s = "Checkout Summary";</script></div> must not match via script text node
+  const scriptWrapper = makeFakeEl({
+    tagName: 'div',
+    textContent: 'const s = "Checkout Summary";',
+    innerText: '',
+    childrenCount: 1,
+    ownerDocument: topDoc,
+  });
+  const nestedScript = makeFakeEl({
+    tagName: 'script',
+    textContent: 'const s = "Checkout Summary";',
+    parentElement: scriptWrapper,
+    ownerDocument: topDoc,
+  });
+
+  topDoc.body = {
+    textContent: 'CheckoutSummary CheckoutSummary const s = "Checkout Summary";',
+    textNodes: [
+      { nodeValue: 'Checkout', parentElement: brParagraph },
+      { nodeValue: 'Summary', parentElement: brParagraph },
+      { nodeValue: 'Checkout', parentElement: spanCheckout },
+      { nodeValue: 'Summary', parentElement: spanSummary },
+      { nodeValue: 'const s = "Checkout Summary";', parentElement: nestedScript },
+    ],
+  };
+  topDoc.querySelectorAll = (sel: string) => {
+    if (sel === '*') {
+      topDoc.starQueryCount += 1;
+      return [brParagraph, inlineDiv, spanCheckout, spanSummary, scriptWrapper, nestedScript];
+    }
+    if (sel === 'p,span,div,li,td,th,label,h4,h5,h6') {
+      topDoc.containerQueryCount += 1;
+      return [];
+    }
+    return [];
+  };
+
+  const fakeWindow: Record<string, unknown> = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    getComputedStyle: topDoc.defaultView!.getComputedStyle,
+  };
+
+  const multiWordRes = runObserveInProcess(topDoc, fakeWindow, 'snap-tw-mw', 60, 'Checkout Summary');
+  assert.equal(topDoc.treeWalkerCount, 1);
+  assert.equal(topDoc.containerQueryCount, 0);
+  assert.deepEqual(
+    multiWordRes.nodes.map((n) => ({ tag: n.tag, text: n.text })),
+    [
+      { tag: 'p', text: 'Checkout Summary' },
+      { tag: 'div', text: 'Checkout Summary' },
+    ],
+  );
+
+  // Verify 12-match cap stops TreeWalker traversal and innerText reads after 12 matches
+  const capDoc = makeFakeRoot({ textContent: null, enableTreeWalker: true });
+  const manyMatches = Array.from({ length: 15 }, (_, idx) =>
+    makeFakeEl({
+      tagName: 'p',
+      textContent: `Checkout item ${idx + 1}`,
+      onInnerTextRead: () => {
+        if (idx >= 12) beyondCapInnerTextReads += 1;
+      },
+      ownerDocument: capDoc,
+    }),
+  );
+  capDoc.body = {
+    textContent: manyMatches.map((el) => el.textContent).join(' '),
+    textNodes: manyMatches.map((el) => ({ nodeValue: el.textContent, parentElement: el })),
+  };
+  capDoc.querySelectorAll = (sel: string) => {
+    if (sel === '*') {
+      capDoc.starQueryCount += 1;
+      return manyMatches;
+    }
+    if (sel === 'p,span,div,li,td,th,label,h4,h5,h6') {
+      capDoc.containerQueryCount += 1;
+      return [];
+    }
+    return [];
+  };
+
+  const capRes = runObserveInProcess(capDoc, fakeWindow, 'snap-tw-cap', 60, 'Checkout');
+  assert.equal(capDoc.treeWalkerCount, 1);
+  assert.equal(capDoc.containerQueryCount, 0);
   assert.equal(capRes.nodes.length, 12);
   assert.equal(beyondCapInnerTextReads, 0);
 });
