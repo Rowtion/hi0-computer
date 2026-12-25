@@ -492,5 +492,9 @@
   "dock.settings.updateAvailable": "1 update available",
   "dock.settings.updateAvailableAria": "{{title}}, 1 update available",
   "dock.outputs.unseenCount": "{{count}} unseen",
-  "dock.outputs.unseenAria": "{{title}}, {{count}} unseen"
+  "dock.outputs.unseenAria": "{{title}}, {{count}} unseen",
+  "managed.sendSteerAria": "Send steer instruction",
+  "managed.sendFollowupAria": "Send follow-up",
+  "managed.desktopCard.openAppsAria": "{{apps}} — Open {{launchpad}}",
+  "managed.modelPopover.showMoreModelsAria": "+{{count}} more {{provider}} models"
 }

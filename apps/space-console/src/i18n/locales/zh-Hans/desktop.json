@@ -492,5 +492,9 @@
   "dock.settings.updateAvailable": "有 1 个可用更新",
   "dock.settings.updateAvailableAria": "{{title}}，有 1 个可用更新",
   "dock.outputs.unseenCount": "{{count}} 项未查看",
-  "dock.outputs.unseenAria": "{{title}}，{{count}} 项未查看"
+  "dock.outputs.unseenAria": "{{title}}，{{count}} 项未查看",
+  "managed.sendSteerAria": "发送引导指令",
+  "managed.sendFollowupAria": "发送追问",
+  "managed.desktopCard.openAppsAria": "{{apps}} — 打开{{launchpad}}",
+  "managed.modelPopover.showMoreModelsAria": "+{{count}} 个更多 {{provider}} 模型"
 }
