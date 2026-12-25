@@ -157,7 +157,7 @@ test('OsUserManager writes 0600 users.json, debounces touch() in memory, and enf
   }
 });
 
-test('HostMcpRegistry strictly converges to 6 Tier-1 clients, creates zero .hi0.bak files, and injects Bearer tokens in manualCommand', () => {
+test('HostMcpRegistry strictly converges to 9 Tier-1 clients, creates zero .hi0.bak files, and injects Bearer tokens in manualCommand', () => {
   const tmp = mkdtempSync(join(tmpdir(), 'hi0-host-mcp-'));
   try {
     assert.deepEqual([...HOST_MCP_CLIENT_IDS], [
@@ -167,6 +167,9 @@ test('HostMcpRegistry strictly converges to 6 Tier-1 clients, creates zero .hi0.
       'cursor',
       'claude-code',
       'gemini-cli',
+      'windsurf',
+      'vscode',
+      'opencode',
     ]);
 
     writeFileSync(
@@ -202,11 +205,30 @@ test('HostMcpRegistry strictly converges to 6 Tier-1 clients, creates zero .hi0.
       join(claudeDesktopDir, 'claude_desktop_config.json'),
       JSON.stringify({ mcpServers: {} }),
     );
+    mkdirSync(join(tmp, '.codeium', 'windsurf'), { recursive: true });
+    writeFileSync(
+      join(tmp, '.codeium', 'windsurf', 'mcp_config.json'),
+      JSON.stringify({ mcpServers: { existingWs: { serverUrl: 'http://localhost:9000' } } }),
+    );
+    const vscodeUserDir = join(getAppSupportDir(tmp), 'Code', 'User');
+    mkdirSync(vscodeUserDir, { recursive: true });
+    writeFileSync(
+      join(vscodeUserDir, 'mcp.json'),
+      JSON.stringify({ servers: { existingVs: { type: 'http', url: 'http://localhost:9001' } } }),
+    );
+    mkdirSync(join(tmp, '.config', 'opencode'), { recursive: true });
+    writeFileSync(
+      join(tmp, '.config', 'opencode', 'opencode.json'),
+      JSON.stringify({ mcp: { existingOc: { type: 'remote', url: 'http://localhost:9002' } } }),
+    );
 
     const tokenByClient: Record<string, string> = {
       'claude-code': 'hi0_u_secret_cc',
       cursor: 'hi0_u_secret_gb',
       'gemini-cli': 'hi0_u_secret_gc',
+      windsurf: 'hi0_u_secret_ws',
+      vscode: 'hi0_u_secret_vs',
+      opencode: 'hi0_u_secret_oc',
     };
     const reg = new HostMcpRegistry({
       homeDir: tmp,
@@ -218,17 +240,20 @@ test('HostMcpRegistry strictly converges to 6 Tier-1 clients, creates zero .hi0.
     });
 
     const initial = reg.listClients();
-    assert.equal(initial.length, 6);
+    assert.equal(initial.length, 9);
     const byId = new Map(initial.map((c) => [c.id, c]));
     assert.equal(byId.get('codex')?.name, 'ChatGPT · Codex');
     assert.equal(byId.get('cursor')?.name, 'Cursor');
     assert.equal(byId.get('gemini-cli')?.name, 'Gemini CLI');
+    assert.equal(byId.get('windsurf')?.name, 'Windsurf');
+    assert.equal(byId.get('vscode')?.name, 'VS Code');
+    assert.equal(byId.get('opencode')?.name, 'OpenCode');
     for (const id of HOST_MCP_CLIENT_IDS) {
       assert.equal(byId.get(id)?.detected, true, `${id} should be detected`);
       assert.equal(byId.get(id)?.connected, false, `${id} should not be connected yet`);
     }
 
-    // Install all 5 with tokens -> zero .hi0.bak litter created
+    // Install all 9 with tokens -> zero .hi0.bak litter created
     for (const id of HOST_MCP_CLIENT_IDS) {
       const token = `hi0_u_test_${id.replace(/-/g, '')}`;
       const res = reg.install(id, { token });
@@ -245,6 +270,42 @@ test('HostMcpRegistry strictly converges to 6 Tier-1 clients, creates zero .hi0.
     const geminiClient = reg.getClient('gemini-cli')!;
     assert.match(geminiClient.manualCommand, /gemini mcp add --scope user/);
     assert.match(geminiClient.manualCommand, /HI0_TOKEN="hi0_u_secret_gc"/);
+    const windsurfClient = reg.getClient('windsurf')!;
+    assert.match(windsurfClient.manualCommand, /Authorization.*Bearer hi0_u_secret_ws/);
+    const vscodeClient = reg.getClient('vscode')!;
+    assert.match(vscodeClient.manualCommand, /"servers"/);
+    assert.match(vscodeClient.manualCommand, /Authorization.*Bearer hi0_u_secret_vs/);
+    const opencodeClient = reg.getClient('opencode')!;
+    assert.match(opencodeClient.manualCommand, /"mcp"/);
+    assert.match(opencodeClient.manualCommand, /Authorization.*Bearer hi0_u_secret_oc/);
+
+    const windsurfJson = JSON.parse(
+      readFileSync(join(tmp, '.codeium', 'windsurf', 'mcp_config.json'), 'utf8'),
+    );
+    assert.ok(windsurfJson.mcpServers.existingWs);
+    assert.deepEqual(windsurfJson.mcpServers.hi0, {
+      serverUrl: 'http://127.0.0.1:1108/mcp?user=windsurf',
+      headers: { Authorization: 'Bearer hi0_u_test_windsurf' },
+    });
+
+    const vscodeJson = JSON.parse(readFileSync(join(vscodeUserDir, 'mcp.json'), 'utf8'));
+    assert.ok(vscodeJson.servers.existingVs);
+    assert.deepEqual(vscodeJson.servers.hi0, {
+      type: 'http',
+      url: 'http://127.0.0.1:1108/mcp?user=vscode',
+      headers: { Authorization: 'Bearer hi0_u_test_vscode' },
+    });
+
+    const opencodeJson = JSON.parse(
+      readFileSync(join(tmp, '.config', 'opencode', 'opencode.json'), 'utf8'),
+    );
+    assert.ok(opencodeJson.mcp.existingOc);
+    assert.deepEqual(opencodeJson.mcp.hi0, {
+      type: 'remote',
+      url: 'http://127.0.0.1:1108/mcp?user=opencode',
+      enabled: true,
+      headers: { Authorization: 'Bearer hi0_u_test_opencode' },
+    });
 
     const claudeJson = JSON.parse(readFileSync(join(tmp, '.claude.json'), 'utf8'));
     assert.equal(claudeJson.theme, 'dark');
@@ -1221,6 +1282,184 @@ test('Hub POST /api/mcp/clients/:id/install sanitizes user.token on install and 
             capabilities: {},
             clientInfo: { name: 'cursor', version: '1.0.0' },
           },
+        }),
+      });
+      assert.equal(initRes.status, 200);
+    } finally {
+      await hub.close();
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('HostMcpRegistry verifies windsurf, vscode, and opencode detection, install, and uninstall across macOS, Windows, and Linux paths', () => {
+  const platforms: readonly NodeJS.Platform[] = ['darwin', 'win32', 'linux'];
+
+  for (const platform of platforms) {
+    const tmp = mkdtempSync(join(tmpdir(), `hi0-mcp-${platform}-`));
+    try {
+      const expectedPaths = {
+        windsurf: join(tmp, '.codeium', 'windsurf', 'mcp_config.json'),
+        vscode:
+          platform === 'darwin'
+            ? join(tmp, 'Library', 'Application Support', 'Code', 'User', 'mcp.json')
+            : platform === 'win32'
+              ? join(tmp, 'AppData', 'Roaming', 'Code', 'User', 'mcp.json')
+              : join(tmp, '.config', 'Code', 'User', 'mcp.json'),
+        opencode: join(tmp, '.config', 'opencode', 'opencode.json'),
+      } as const;
+
+      const virtualDetectedPaths = new Set<string>(
+        platform === 'darwin'
+          ? [
+              '/Applications/Windsurf.app',
+              '/Applications/Visual Studio Code.app',
+              '/Applications/OpenCode.app',
+            ]
+          : platform === 'win32'
+            ? [
+                join(tmp, 'AppData', 'Local', 'Programs', 'Windsurf', 'Windsurf.exe'),
+                join(tmp, 'AppData', 'Local', 'Programs', 'Microsoft VS Code', 'Code.exe'),
+                join(tmp, 'AppData', 'Local', 'Programs', 'OpenCode', 'OpenCode.exe'),
+              ]
+            : ['/usr/bin/windsurf', '/usr/bin/code', '/usr/bin/opencode'],
+      );
+
+      const tokens: Record<string, string> = {
+        windsurf: `hi0_u_ws_${platform}`,
+        vscode: `hi0_u_vs_${platform}`,
+        opencode: `hi0_u_oc_${platform}`,
+      };
+
+      const reg = new HostMcpRegistry({
+        homeDir: tmp,
+        platform,
+        hubUrl: 'http://127.0.0.1:1108',
+        stdioCommand: '/usr/local/bin/node',
+        stdioScriptPath: '/opt/hi0/stdio.js',
+        pathExists: (p) => virtualDetectedPaths.has(p) || (p.startsWith(tmp) && existsSync(p)),
+        getClientToken: (id) => tokens[id],
+      });
+
+      for (const id of ['windsurf', 'vscode', 'opencode'] as const) {
+        const before = reg.getClient(id)!;
+        assert.equal(before.detected, true, `${id} should be detected on ${platform}`);
+        assert.equal(before.configured, false, `${id} should start unconfigured on ${platform}`);
+        assert.equal(before.configPath, expectedPaths[id], `${id} configPath mismatch on ${platform}`);
+
+        // Seed unrelated server to verify atomic merge preserves existing entries
+        mkdirSync(join(expectedPaths[id], '..'), { recursive: true });
+        const rootKey = id === 'vscode' ? 'servers' : id === 'opencode' ? 'mcp' : 'mcpServers';
+        writeFileSync(
+          expectedPaths[id],
+          JSON.stringify({ [rootKey]: { otherServer: { url: 'http://localhost:9999' } } }, null, 2),
+        );
+
+        const installed = reg.install(id, { token: tokens[id] });
+        assert.equal(installed.ok, true);
+        assert.equal(installed.client.configured, true, `${id} should be configured after install on ${platform}`);
+        assert.equal(installed.client.connected, true);
+
+        const parsed = JSON.parse(readFileSync(expectedPaths[id], 'utf8')) as Record<
+          string,
+          Record<string, Record<string, unknown>>
+        >;
+        assert.ok(parsed[rootKey]?.otherServer, `${id} unrelated server must be preserved on ${platform}`);
+        const hi0Entry = parsed[rootKey]?.hi0 as {
+          url?: string;
+          serverUrl?: string;
+          headers?: { Authorization?: string };
+        };
+        assert.ok(hi0Entry, `${id} hi0 entry should exist on ${platform}`);
+        assert.equal(
+          hi0Entry.headers?.Authorization,
+          `Bearer ${tokens[id]}`,
+          `${id} must include Bearer token header on ${platform}`,
+        );
+        if (id === 'windsurf') {
+          assert.equal(hi0Entry.serverUrl, 'http://127.0.0.1:1108/mcp?user=windsurf');
+        } else {
+          assert.equal(hi0Entry.url, `http://127.0.0.1:1108/mcp?user=${id}`);
+        }
+
+        const removed = reg.uninstall(id);
+        assert.equal(removed.ok, true);
+        assert.equal(removed.client.configured, false, `${id} should be unconfigured after uninstall on ${platform}`);
+        const afterRemove = JSON.parse(readFileSync(expectedPaths[id], 'utf8')) as Record<
+          string,
+          Record<string, unknown>
+        >;
+        assert.ok(afterRemove[rootKey]?.otherServer, `${id} unrelated server must survive uninstall on ${platform}`);
+        assert.equal(afterRemove[rootKey]?.hi0, undefined);
+      }
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  }
+});
+
+test('Settings-provisioned per-client Bearer token passes POST /mcp initialize with HTTP 200 while bare URL returns HTTP 401', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-settings-snippet-e2e-'));
+  try {
+    const hubHome = join(tmp, 'home');
+    mkdirSync(hubHome, { recursive: true });
+    const hub = await createHubServer({
+      port: 0,
+      host: '127.0.0.1',
+      hostHomeDir: hubHome,
+      usersStorePath: join(tmp, 'users.json'),
+      baseDataDir: tmp,
+      hostBrowser: null,
+    });
+    const auth = { 'X-Hi0-Session-Token': hub.sessionToken };
+    try {
+      // 1. Bare endpoint without Bearer token returns HTTP 401
+      const bareRes = await fetch(`${hub.url}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'manual', version: '1.0' } },
+        }),
+      });
+      assert.equal(bareRes.status, 401);
+
+      // 2. Provision dedicated Settings MCP user via /api/users (same flow as ExternalAgentAccessRow)
+      const createRes = await fetch(`${hub.url}/api/users`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...auth },
+        body: JSON.stringify({ id: 'settings-mcp', displayName: 'Manual MCP Client' }),
+      });
+      assert.equal(createRes.status, 200);
+      const created = (await createRes.json()) as { ok: boolean; token?: string; user?: { id: string } };
+      assert.equal(created.ok, true);
+      assert.ok(created.token && created.token.length > 10);
+
+      // 3. Rotating token via /api/users/:id/rotate-token issues a fresh working token
+      const rotateRes = await fetch(`${hub.url}/api/users/settings-mcp/rotate-token`, {
+        method: 'POST',
+        headers: auth,
+      });
+      assert.equal(rotateRes.status, 200);
+      const rotated = (await rotateRes.json()) as { ok: boolean; token?: string };
+      assert.equal(rotated.ok, true);
+      assert.ok(rotated.token && rotated.token !== created.token);
+
+      // 4. Sending POST /mcp initialize with the Bearer header from the copied snippet succeeds with HTTP 200
+      const initRes = await fetch(`${hub.url}/mcp`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${rotated.token}`,
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'initialize',
+          params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'vscode', version: '1.0' } },
         }),
       });
       assert.equal(initRes.status, 200);
