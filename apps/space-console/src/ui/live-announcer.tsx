@@ -18,7 +18,7 @@ export interface AnnounceOptions {
 }
 
 export interface LiveAnnouncerContextValue {
-  announce: (message: string, options?: AnnounceOptions) => void;
+  announce: (message: string, options?: AnnounceOptions) => boolean;
 }
 
 export interface LiveAnnouncerControllerOptions {
@@ -29,7 +29,7 @@ export interface LiveAnnouncerControllerOptions {
 }
 
 export interface LiveAnnouncerController {
-  announce: (message: string, options?: AnnounceOptions) => void;
+  announce: (message: string, options?: AnnounceOptions) => boolean;
   dispose: () => void;
 }
 
@@ -69,9 +69,9 @@ export function createLiveAnnouncerController(
   };
   const lastAnnouncedAt = new Map<string, number>();
 
-  const announce = (rawMessage: string, announceOptions?: AnnounceOptions): void => {
+  const announce = (rawMessage: string, announceOptions?: AnnounceOptions): boolean => {
     const message = rawMessage.trim();
-    if (!message) return;
+    if (!message) return false;
 
     const politeness: AnnouncePoliteness = announceOptions?.politeness ?? 'polite';
     const throttleMs = announceOptions?.throttleMs ?? 0;
@@ -81,7 +81,7 @@ export function createLiveAnnouncerController(
       const currentTime = now();
       const prevTime = lastAnnouncedAt.get(throttleKey);
       if (prevTime !== undefined && currentTime - prevTime < throttleMs) {
-        return;
+        return false;
       }
       lastAnnouncedAt.set(throttleKey, currentTime);
     } else if (announceOptions?.dedupeKey) {
@@ -102,11 +102,12 @@ export function createLiveAnnouncerController(
         channel.currentMessage = message;
         onChange(politeness, message);
       });
-      return;
+      return true;
     }
 
     channel.currentMessage = message;
     onChange(politeness, message);
+    return true;
   };
 
   const dispose = (): void => {
@@ -123,7 +124,7 @@ export function createLiveAnnouncerController(
 }
 
 const NOOP_ANNOUNCER: LiveAnnouncerContextValue = {
-  announce: () => {},
+  announce: () => false,
 };
 
 const LiveAnnouncerContext = createContext<LiveAnnouncerContextValue>(NOOP_ANNOUNCER);
@@ -156,8 +157,8 @@ export function LiveAnnouncerProvider({ children }: LiveAnnouncerProviderProps) 
     };
   }, []);
 
-  const announce = useCallback((message: string, options?: AnnounceOptions) => {
-    controllerRef.current?.announce(message, options);
+  const announce = useCallback((message: string, options?: AnnounceOptions): boolean => {
+    return controllerRef.current?.announce(message, options) ?? false;
   }, []);
 
   const value = useMemo<LiveAnnouncerContextValue>(() => ({ announce }), [announce]);

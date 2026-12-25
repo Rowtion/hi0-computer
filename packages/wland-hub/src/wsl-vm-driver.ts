@@ -13,7 +13,9 @@ import { release, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import {
   decodeWslOutput,
+  execHostCommand,
   getDefaultGuestArch,
+  type HostCommandError,
   killProcessTree,
   normalizeWindowsDrivePath,
 } from './platform.js';
@@ -34,6 +36,7 @@ import {
 export type WslExecFn = (
   args: string[],
   timeoutMs?: number,
+  signal?: AbortSignal,
 ) => Promise<{ stdout: string; stderr: string }>;
 
 export interface WindowsWslRuntimePrecheck {
@@ -63,72 +66,79 @@ export interface WslProjectMountSpec {
   readOnly: boolean;
 }
 
-function defaultExecWsl(
+function createAbortError(reason: unknown): Error {
+  return reason instanceof Error
+    ? reason
+    : Object.assign(new Error('The operation was aborted'), {
+        name: 'AbortError',
+        code: 'ABORT_ERR',
+      });
+}
+
+function isAbortError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { name?: unknown; code?: unknown };
+  return e.name === 'AbortError' || e.code === 'ABORT_ERR';
+}
+
+export async function defaultExecWsl(
   wslBin: string,
   args: string[],
   timeoutMs = 60_000,
+  signal?: AbortSignal,
 ): Promise<{ stdout: string; stderr: string }> {
-  return new Promise((resolvePromise, rejectPromise) => {
-    const child = spawn(wslBin, args, {
+  try {
+    const { stdout, stderr } = await execHostCommand(wslBin, args, {
       env: { ...process.env, WSL_UTF8: '1' },
-      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: timeoutMs,
+      maxBuffer: 8 * 1024 * 1024,
+      encoding: 'buffer',
       windowsHide: true,
+      signal,
     });
-    const maxBytes = 8 * 1024 * 1024;
-    const outChunks: Buffer[] = [];
-    const errChunks: Buffer[] = [];
-    let outLen = 0;
-    let errLen = 0;
-    let settled = false;
-
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      killProcessTree(child);
-      rejectPromise(new Error(`wsl.exe timed out after ${timeoutMs}ms (${args.join(' ')})`));
-    }, timeoutMs);
-
-    child.stdout?.on('data', (chunk: Buffer) => {
-      if (outLen < maxBytes) {
-        const slice = chunk.subarray(0, maxBytes - outLen);
-        outChunks.push(slice);
-        outLen += slice.length;
+    return {
+      stdout: decodeWslOutput(stdout),
+      stderr: decodeWslOutput(stderr),
+    };
+  } catch (err) {
+    if (signal?.aborted || isAbortError(err)) {
+      throw err;
+    }
+    const hostErr = err as HostCommandError | undefined;
+    if (hostErr?.timedOut) {
+      const wrapped = new Error(
+        `wsl.exe timed out after ${timeoutMs}ms (${args.join(' ')})`,
+      ) as HostCommandError;
+      wrapped.code = hostErr.code ?? 'ETIMEDOUT';
+      wrapped.killed = hostErr.killed ?? true;
+      wrapped.timedOut = true;
+      wrapped.stdout = hostErr.stdout !== undefined ? decodeWslOutput(hostErr.stdout) : '';
+      wrapped.stderr = hostErr.stderr !== undefined ? decodeWslOutput(hostErr.stderr) : '';
+      throw wrapped;
+    }
+    if (hostErr && (hostErr.stdout !== undefined || hostErr.stderr !== undefined)) {
+      const stdout = hostErr.stdout !== undefined ? decodeWslOutput(hostErr.stdout) : '';
+      const stderr = hostErr.stderr !== undefined ? decodeWslOutput(hostErr.stderr) : '';
+      const wrapped = new Error(
+        stderr.trim() ||
+          stdout.trim() ||
+          `wsl.exe exited with code ${hostErr.code ?? 1} (${args.join(' ')})`,
+      ) as Error & {
+        stdout?: string;
+        stderr?: string;
+        code?: number | string | null;
+        signal?: NodeJS.Signals | null;
+      };
+      wrapped.stdout = stdout;
+      wrapped.stderr = stderr;
+      wrapped.code = hostErr.code ?? 1;
+      if (hostErr.signal !== undefined) {
+        wrapped.signal = hostErr.signal;
       }
-    });
-    child.stderr?.on('data', (chunk: Buffer) => {
-      if (errLen < maxBytes) {
-        const slice = chunk.subarray(0, maxBytes - errLen);
-        errChunks.push(slice);
-        errLen += slice.length;
-      }
-    });
-
-    child.on('error', (err) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      rejectPromise(err);
-    });
-
-    child.on('close', (code) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      const stdout = decodeWslOutput(Buffer.concat(outChunks));
-      const stderr = decodeWslOutput(Buffer.concat(errChunks));
-      if (code !== 0) {
-        const wrapped = new Error(
-          stderr.trim() || stdout.trim() || `wsl.exe exited with code ${code} (${args.join(' ')})`,
-        ) as Error & { stdout?: string; stderr?: string; code?: number | string };
-        wrapped.stdout = stdout;
-        wrapped.stderr = stderr;
-        wrapped.code = code ?? 1;
-        rejectPromise(wrapped);
-        return;
-      }
-      resolvePromise({ stdout, stderr });
-    });
-  });
+      throw wrapped;
+    }
+    throw err;
+  }
 }
 
 function queryWindowsRegistryKeyExists(keyPath: string, timeoutMs = 4_000): Promise<boolean> {
@@ -313,6 +323,8 @@ export function buildWslInstallPowerShellScript(options: {
     '$needsReboot = $false',
     '$dismOk = $false',
     '$kernelOk = $false',
+    '$preMsiVerified = $false',
+    '$msiRetryDelays = @(5, 10, 20, 30)',
     '$method = ""',
     '$finalCode = 0',
     '',
@@ -441,10 +453,18 @@ export function buildWslInstallPowerShellScript(options: {
     '      if ($actualHash -ne $modernMsiSha256.ToLowerInvariant()) {',
     '        Add-Log ("Pre-downloaded MSI SHA-256 mismatch: " + $actualHash)',
     '      } else {',
+    '        $preMsiVerified = $true',
     '        $msiExecBin = Join-Path $env:SystemRoot "System32\\msiexec.exe"',
-    '        $mp = Start-Process -FilePath $msiExecBin -ArgumentList (\'/i "\' + $msiPath + \'" /qn /norestart\') -Wait -PassThru -WindowStyle Hidden',
-    '        $mCode = if ($null -ne $mp.ExitCode) { [int]$mp.ExitCode } else { 1 }',
-    '        Add-Log ("pre-downloaded WSL msiexec exit code: " + $mCode)',
+    '        $mCode = 1',
+    '        for ($msiAttempt = 0; $msiAttempt -le $msiRetryDelays.Length; $msiAttempt++) {',
+    '          $mp = Start-Process -FilePath $msiExecBin -ArgumentList (\'/i "\' + $msiPath + \'" /qn /norestart\') -Wait -PassThru -WindowStyle Hidden',
+    '          $mCode = if ($null -ne $mp.ExitCode) { [int]$mp.ExitCode } else { 1 }',
+    '          Add-Log ("pre-downloaded WSL msiexec exit code: " + $mCode + " (attempt " + ($msiAttempt + 1) + ")")',
+    '          if ($mCode -ne 1618 -or $msiAttempt -eq $msiRetryDelays.Length) { break }',
+    '          $waitSec = $msiRetryDelays[$msiAttempt]',
+    '          Add-Log ("Windows Installer busy (1618); retrying pre-downloaded WSL MSI in " + $waitSec + "s")',
+    '          Start-Sleep -Seconds $waitSec',
+    '        }',
     '        if ($mCode -eq 0 -or $mCode -eq 3010 -or $mCode -eq 1638) {',
     '          $kernelOk = $true',
     '          $method = "pre-downloaded-wsl-msi"',
@@ -463,6 +483,10 @@ export function buildWslInstallPowerShellScript(options: {
     '',
     '  if (-not $kernelOk) {',
     '    foreach ($url in $modernMsiUrls) {',
+    '      if ($preMsiVerified) {',
+    '        Add-Log "==> Skipping modern MSI re-download: pre-downloaded MSI already passed SHA-256 verification"',
+    '        break',
+    '      }',
     '      Add-Log ("==> Downloading official Microsoft WSL 2 MSI: " + $url)',
     '      if (Download-FileFast $url $msiPath) {',
     '        try {',
@@ -473,9 +497,16 @@ export function buildWslInstallPowerShellScript(options: {
     '            continue',
     '          }',
     '          $msiExecBin = Join-Path $env:SystemRoot "System32\\msiexec.exe"',
-    '          $mp = Start-Process -FilePath $msiExecBin -ArgumentList (\'/i "\' + $msiPath + \'" /qn /norestart\') -Wait -PassThru -WindowStyle Hidden',
-    '          $mCode = if ($null -ne $mp.ExitCode) { [int]$mp.ExitCode } else { 1 }',
-    '          Add-Log ("modern WSL msiexec exit code: " + $mCode)',
+    '          $mCode = 1',
+    '          for ($msiAttempt = 0; $msiAttempt -le $msiRetryDelays.Length; $msiAttempt++) {',
+    '            $mp = Start-Process -FilePath $msiExecBin -ArgumentList (\'/i "\' + $msiPath + \'" /qn /norestart\') -Wait -PassThru -WindowStyle Hidden',
+    '            $mCode = if ($null -ne $mp.ExitCode) { [int]$mp.ExitCode } else { 1 }',
+    '            Add-Log ("modern WSL msiexec exit code: " + $mCode + " (attempt " + ($msiAttempt + 1) + ")")',
+    '            if ($mCode -ne 1618 -or $msiAttempt -eq $msiRetryDelays.Length) { break }',
+    '            $waitSec = $msiRetryDelays[$msiAttempt]',
+    '            Add-Log ("Windows Installer busy (1618); retrying modern WSL MSI in " + $waitSec + "s")',
+    '            Start-Sleep -Seconds $waitSec',
+    '          }',
     '          if ($mCode -eq 0 -or $mCode -eq 3010 -or $mCode -eq 1638) {',
     '            $kernelOk = $true',
     '            $method = "microsoft-modern-wsl-msi"',
@@ -483,6 +514,7 @@ export function buildWslInstallPowerShellScript(options: {
     '            break',
     '          } else {',
     '            $finalCode = $mCode',
+    '            break',
     '          }',
     '        } catch {',
     '          Add-Log ("Modern WSL MSI install failed: " + $_.Exception.Message)',
@@ -523,9 +555,16 @@ export function buildWslInstallPowerShellScript(options: {
     '          $finalCode = 1',
     '        } else {',
     '          $msiExecBin = Join-Path $env:SystemRoot "System32\\msiexec.exe"',
-    '          $mp = Start-Process -FilePath $msiExecBin -ArgumentList (\'/i "\' + $msiPath + \'" /qn /norestart\') -Wait -PassThru -WindowStyle Hidden',
-    '          $mCode = if ($null -ne $mp.ExitCode) { [int]$mp.ExitCode } else { 1 }',
-    '          Add-Log ("legacy msiexec exit code: " + $mCode)',
+    '          $mCode = 1',
+    '          for ($msiAttempt = 0; $msiAttempt -le $msiRetryDelays.Length; $msiAttempt++) {',
+    '            $mp = Start-Process -FilePath $msiExecBin -ArgumentList (\'/i "\' + $msiPath + \'" /qn /norestart\') -Wait -PassThru -WindowStyle Hidden',
+    '            $mCode = if ($null -ne $mp.ExitCode) { [int]$mp.ExitCode } else { 1 }',
+    '            Add-Log ("legacy msiexec exit code: " + $mCode + " (attempt " + ($msiAttempt + 1) + ")")',
+    '            if ($mCode -ne 1618 -or $msiAttempt -eq $msiRetryDelays.Length) { break }',
+    '            $waitSec = $msiRetryDelays[$msiAttempt]',
+    '            Add-Log ("Windows Installer busy (1618); retrying legacy WSL MSI in " + $waitSec + "s")',
+    '            Start-Sleep -Seconds $waitSec',
+    '          }',
     '          if ($mCode -eq 0 -or $mCode -eq 3010 -or $mCode -eq 1638) {',
     '            $kernelOk = $true',
     '            $method = "microsoft-cdn-msi"',
@@ -623,11 +662,38 @@ export function evaluateWslInstallOutcome(
   }
 
   const rebootTextPresent = /\brestart|\breboot|\b3010\b|重新启动|重启/i.test(combinedText);
-  if (report.needsReboot || postDiag.needsReboot || rebootTextPresent) {
+  if (report.ok && (report.needsReboot || postDiag.needsReboot || rebootTextPresent)) {
     return {
       ok: true,
       needsReboot: true,
       output: '已开启 Windows 隔离沙盒，请重启电脑后重新打开 Hi0。',
+    };
+  }
+
+  if (!report.ok) {
+    const baseMsg =
+      postDiag.message?.trim() ||
+      '自动配置未完成，请重新运行 Hi0 安装程序或点击托盘「打开日志目录」查看详情。';
+    const detailParts: string[] = [];
+    if (typeof report.exitCode === 'number' && report.exitCode !== 0) {
+      detailParts.push(`exitCode=${report.exitCode}`);
+    }
+    const outputLines = (report.output ?? '')
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    const lastOutputLine = outputLines.at(-1);
+    if (lastOutputLine) {
+      const snippet =
+        lastOutputLine.length > 200 ? `${lastOutputLine.slice(0, 197)}...` : lastOutputLine;
+      if (!baseMsg.includes(snippet)) {
+        detailParts.push(snippet);
+      }
+    }
+    return {
+      ok: false,
+      needsReboot: false,
+      output: detailParts.length > 0 ? `${baseMsg} (${detailParts.join('; ')})` : baseMsg,
     };
   }
 
@@ -652,6 +718,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
   readonly runtime = 'wsl2' as const;
   override readonly imageFormat = 'wsl-rootfs' as const;
   readonly supportsGzipArchive = true as const;
+  readonly swapsInstanceOnImport = true as const;
   readonly wslBin: string;
 
   private readonly baseDistroName: string;
@@ -696,8 +763,8 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     this.precheckWslRuntimeFn = options.precheckWslRuntime;
     this.execWslFn =
       options.execWsl ??
-      ((args, timeoutMs) =>
-        defaultExecWsl(this.resolvedRuntimeWslBin ?? this.wslBin, args, timeoutMs));
+      ((args, timeoutMs, signal) =>
+        defaultExecWsl(this.resolvedRuntimeWslBin ?? this.wslBin, args, timeoutMs, signal));
     this.spawnWslFn =
       options.spawnWsl ??
       ((command, args, env) =>
@@ -953,15 +1020,24 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     return diag.available;
   }
 
-  protected override async ensureSystemStartedUncached(): Promise<void> {
+  protected override async ensureSystemStartedUncached(signal?: AbortSignal): Promise<void> {
     if (this.localMode) return;
+    if (signal?.aborted) {
+      throw createAbortError(signal.reason);
+    }
     const diag = await this.getEngineDiagnostics();
+    if (signal?.aborted) {
+      throw createAbortError(signal.reason);
+    }
     if (!diag.available) {
       throw new Error(diag.message || 'WSL2 尚未就绪，请先启用 WSL2 后重试。');
     }
     try {
-      await this.execWslFn(['--set-default-version', '2'], 15_000);
-    } catch {
+      await this.execWslFn(['--set-default-version', '2'], 15_000, signal);
+    } catch (err) {
+      if (signal?.aborted || isAbortError(err)) {
+        throw err;
+      }
       // Non-fatal if WSL2 is already default or policy restricts changing default version
     }
   }
@@ -1218,8 +1294,11 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     }
   }
 
-  async loadImageArchive(archivePath: string): Promise<void> {
+  async loadImageArchive(archivePath: string, signal?: AbortSignal): Promise<void> {
     if (this.localMode) return;
+    if (signal?.aborted) {
+      throw createAbortError(signal.reason);
+    }
     this.lastImportedArchivePath = archivePath;
 
     const previousDistro = this._activeDistroName;
@@ -1228,11 +1307,18 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     let existingDistros: string[] = [];
     let listSucceeded = false;
     try {
-      const { stdout } = await this.execWslFn(['--list', '--quiet'], 10_000);
+      const { stdout } = await this.execWslFn(['--list', '--quiet'], 10_000, signal);
       existingDistros = parseWslDistroList(stdout);
       listSucceeded = true;
-    } catch {
+    } catch (err) {
+      if (signal?.aborted || isAbortError(err)) {
+        throw err;
+      }
       // Ignore if WSL list fails
+    }
+
+    if (signal?.aborted) {
+      throw createAbortError(signal.reason);
     }
 
     const existingDistrosLower = new Set(existingDistros.map((d) => d.toLowerCase()));
@@ -1242,10 +1328,14 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       await this.execWslFn(
         ['--import', staged.distroName, staged.installDir, archivePath, '--version', '2'],
         300_000,
+        signal,
       );
     } catch (err) {
       const msg = (err as Error)?.message ?? String(err);
       await this.cleanupFailedStagedImport(staged.distroName, staged.installDir);
+      if (signal?.aborted || isAbortError(err)) {
+        throw err;
+      }
       if (!/ERROR_FILE_EXISTS|install location is already in use/i.test(msg)) {
         throw err;
       }
@@ -1255,11 +1345,17 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
         await this.execWslFn(
           ['--import', staged.distroName, staged.installDir, archivePath, '--version', '2'],
           300_000,
+          signal,
         );
       } catch (retryErr) {
         await this.cleanupFailedStagedImport(staged.distroName, staged.installDir);
         throw retryErr;
       }
+    }
+
+    if (signal?.aborted) {
+      await this.cleanupFailedStagedImport(staged.distroName, staged.installDir);
+      throw createAbortError(signal.reason);
     }
 
     // Atomically swap active distro pointer before retiring the old distro

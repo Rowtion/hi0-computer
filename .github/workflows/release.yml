@@ -30,6 +30,7 @@ jobs:
   validate:
     name: Validate Release Tag & Version
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
@@ -37,9 +38,9 @@ jobs:
       should_publish: ${{ steps.meta.outputs.should_publish }}
       is_draft: ${{ steps.meta.outputs.is_draft }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Validate tag matches package.json version
+      - name: Validate tag and cross-manifest versions
         id: meta
         shell: bash
         env:
@@ -96,6 +97,8 @@ jobs:
             exit 1
           fi
 
+          node scripts/check-version-parity.mjs --expected "$TAG_VERSION"
+
           if [[ "$TAG_VERSION" == *-* ]]; then
             PRERELEASE="true"
           else
@@ -115,16 +118,15 @@ jobs:
     name: Package macOS DMG (arm64)
     needs: [validate]
     runs-on: macos-latest
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 10.29.3
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: 22.14.0
+          node-version-file: .node-version
           cache: pnpm
 
       - name: Install dependencies
@@ -183,6 +185,10 @@ jobs:
           HI0_DMG_HEADLESS: '1'
         run: bash scripts/build-dmg.sh
 
+      - name: Typecheck workspace
+        shell: bash
+        run: pnpm typecheck:only
+
       - name: Verify macOS app bundle & DMG freshness
         shell: bash
         run: node scripts/verify-release.mjs --require-dmg --offline
@@ -200,7 +206,7 @@ jobs:
           fi
 
       - name: Upload macOS arm64 artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: hi0-macos-arm64
           path: dist/Hi0-*.dmg
@@ -211,6 +217,7 @@ jobs:
     name: Package Windows Installer (${{ matrix.arch }})
     needs: [validate]
     runs-on: windows-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -218,37 +225,56 @@ jobs:
           - arch: x64
             rust_target: x86_64-pc-windows-msvc
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 10.29.3
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: 22.14.0
+          node-version-file: .node-version
           cache: pnpm
 
+      - name: Read pinned Rust toolchain version
+        id: rust-toolchain
+        shell: pwsh
+        run: |
+          $content = Get-Content -Raw apps/win-shell/rust-toolchain.toml
+          if ($content -match '(?m)^\s*channel\s*=\s*"([^"]+)"') {
+            "channel=$($Matches[1])" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          } else {
+            throw "Failed to parse channel from apps/win-shell/rust-toolchain.toml"
+          }
+
       - name: Install Rust MSVC toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
           targets: ${{ matrix.rust_target }}
+          components: clippy, rustfmt
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: apps/win-shell
+          key: ${{ matrix.rust_target }}
 
       - name: Install JS dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Check Rust win-shell formatting
+        shell: pwsh
+        working-directory: apps/win-shell
+        run: cargo fmt --all -- --check
+
+      - name: Lint Rust win-shell with clippy
+        shell: pwsh
+        working-directory: apps/win-shell
+        run: cargo clippy --all-targets --target ${{ matrix.rust_target }} --locked -- -D warnings
+
       - name: Test Rust win-shell unit tests
         shell: pwsh
-        env:
-          RUST_TARGET: ${{ matrix.rust_target }}
-        run: |
-          Push-Location apps/win-shell
-          try {
-            cargo test --target $env:RUST_TARGET
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } finally {
-            Pop-Location
-          }
+        working-directory: apps/win-shell
+        run: cargo test --locked --target ${{ matrix.rust_target }}
 
       - name: Ensure Inno Setup 6 compiler (ISCC) is available
         shell: pwsh
@@ -266,6 +292,71 @@ jobs:
             Write-Host "Using Inno Setup compiler on PATH: $($iscc.Source)"
           }
 
+      - name: Configure optional Windows Authenticode signing
+        shell: pwsh
+        env:
+          WINDOWS_SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
+          WINDOWS_SIGN_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGN_PFX_PASSWORD }}
+          WINDOWS_SIGN_TIMESTAMP_URL: ${{ secrets.WINDOWS_SIGN_TIMESTAMP_URL }}
+          HI0_WINDOWS_SIGNER_SUBJECT: ${{ secrets.HI0_WINDOWS_SIGNER_SUBJECT }}
+          HI0_WINDOWS_SIGNER_THUMBPRINT: ${{ secrets.HI0_WINDOWS_SIGNER_THUMBPRINT }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_PFX_BASE64)) {
+            Write-Host 'Windows Authenticode PFX signing secret not configured; proceeding with unsigned Windows build.'
+            exit 0
+          }
+
+          $pfxPath = Join-Path $env:RUNNER_TEMP 'hi0-win-sign.pfx'
+          $pfxBytes = [System.Convert]::FromBase64String(($env:WINDOWS_SIGN_PFX_BASE64 -replace '\s+', ''))
+          [System.IO.File]::WriteAllBytes($pfxPath, $pfxBytes)
+
+          "HI0_WIN_SIGN_PFX=$pfxPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "HI0_TEMP_WIN_PFX=$pfxPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          if (-not [string]::IsNullOrEmpty($env:WINDOWS_SIGN_PFX_PASSWORD)) {
+            $delim = "HI0_EOF_$([guid]::NewGuid().ToString('N'))"
+            @(
+              "HI0_WIN_SIGN_PFX_PASSWORD<<$delim"
+              $env:WINDOWS_SIGN_PFX_PASSWORD
+              $delim
+            ) | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+
+          if (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_TIMESTAMP_URL)) {
+            "HI0_WIN_SIGN_TIMESTAMP_URL=$($env:WINDOWS_SIGN_TIMESTAMP_URL.Trim())" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+
+          $signerSubject = if ($env:HI0_WINDOWS_SIGNER_SUBJECT) { $env:HI0_WINDOWS_SIGNER_SUBJECT.Trim() } else { '' }
+          $signerThumbprint = if ($env:HI0_WINDOWS_SIGNER_THUMBPRINT) { $env:HI0_WINDOWS_SIGNER_THUMBPRINT.Trim().ToUpperInvariant() } else { '' }
+
+          if (-not $signerSubject -and -not $signerThumbprint) {
+            $certs = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2Collection
+            try {
+              $certs.Import(
+                $pfxPath,
+                $env:WINDOWS_SIGN_PFX_PASSWORD,
+                [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::EphemeralKeySet
+              )
+              $leafCert = $certs | Where-Object { $_.HasPrivateKey } | Select-Object -First 1
+              if ($leafCert -and $leafCert.Subject) {
+                $signerSubject = $leafCert.Subject.Trim()
+              }
+            } finally {
+              foreach ($c in $certs) {
+                $c.Dispose()
+              }
+            }
+          }
+
+          if ($signerSubject) {
+            "HI0_WINDOWS_SIGNER_SUBJECT=$signerSubject" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+          if ($signerThumbprint) {
+            "HI0_WINDOWS_SIGNER_THUMBPRINT=$signerThumbprint" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+          Write-Host 'Configured temporary Windows Authenticode signing PFX.'
+
       - name: Build self-contained Hi0 Windows installer & portable ZIP
         shell: pwsh
         env:
@@ -273,13 +364,37 @@ jobs:
           TARGET_ARCH: ${{ matrix.arch }}
         run: pwsh -File scripts/build-win.ps1 -Arch $env:TARGET_ARCH
 
+      - name: Verify Windows staged bundle, checksums & embedded Hub
+        shell: pwsh
+        env:
+          HI0_VERSION: ${{ needs.validate.outputs.version }}
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          node scripts/verify-release.mjs --require-win --offline
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: E2E smoke-test Windows installer, Hi0.exe, Hub, MCP stdio & uninstaller
         if: matrix.arch == 'x64'
         shell: pwsh
         run: pwsh -File scripts/e2e-win-smoke.ps1
 
+      - name: Clean up temporary Windows signing PFX
+        if: always()
+        shell: pwsh
+        run: |
+          $candidates = @(
+            $env:HI0_TEMP_WIN_PFX,
+            $env:HI0_WIN_SIGN_PFX,
+            $(if ($env:RUNNER_TEMP) { Join-Path $env:RUNNER_TEMP 'hi0-win-sign.pfx' } else { $null })
+          ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
+          foreach ($path in $candidates) {
+            if (Test-Path $path) {
+              Remove-Item -Force -Path $path -ErrorAction SilentlyContinue
+            }
+          }
+
       - name: Upload Windows artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: hi0-windows-${{ matrix.arch }}
           path: |
@@ -288,31 +403,26 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-  publish:
-    name: Generate Manifest, Attest & Publish Release
+  prepare-manifest:
+    name: Prepare Release Manifest & Checksums
     needs: [validate, package-macos, package-windows]
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      id-token: write
-      attestations: write
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 10.29.3
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: 22.14.0
+          node-version-file: .node-version
           cache: pnpm
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
       - name: Download platform release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: hi0-*
           path: release-assets
@@ -342,41 +452,90 @@ jobs:
           RELEASE_VERSION: ${{ needs.validate.outputs.version }}
           RELEASE_TAG: ${{ needs.validate.outputs.tag }}
           RELEASE_REPO: ${{ github.repository }}
+          SHOULD_PUBLISH: ${{ needs.validate.outputs.should_publish }}
           HI0_UPDATE_PRIVATE_KEY: ${{ secrets.HI0_UPDATE_PRIVATE_KEY }}
           HI0_UPDATE_PUBLIC_KEY: ${{ secrets.HI0_UPDATE_PUBLIC_KEY }}
         run: |
           set -euo pipefail
-          node --import tsx scripts/generate-release-manifest.mjs \
-            --assets-dir release-assets \
-            --out-dir release-assets \
-            --version "$RELEASE_VERSION" \
-            --tag "$RELEASE_TAG" \
+          MANIFEST_ARGS=(
+            --assets-dir release-assets
+            --out-dir release-assets
+            --version "$RELEASE_VERSION"
+            --tag "$RELEASE_TAG"
             --repo "$RELEASE_REPO"
+          )
+          if [[ "$SHOULD_PUBLISH" == "true" ]]; then
+            MANIFEST_ARGS+=(--require-signature)
+          fi
+          node --import tsx scripts/generate-release-manifest.mjs "${MANIFEST_ARGS[@]}"
           (cd release-assets && sha256sum -c SHA256SUMS.txt)
           cat release-assets/SHA256SUMS.txt
           cat release-assets/latest.json
 
       - name: Upload combined release bundle artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: hi0-release-bundle
           path: release-assets/*
           retention-days: 7
           if-no-files-found: error
 
+  publish-release:
+    name: Attest & Publish GitHub Release
+    needs: [validate, prepare-manifest]
+    if: needs.validate.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download combined release bundle artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: hi0-release-bundle
+          path: release-assets
+
+      - name: Re-verify release asset checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -lh release-assets
+          test -f release-assets/SHA256SUMS.txt
+          test -f release-assets/latest.json
+          (cd release-assets && sha256sum -c SHA256SUMS.txt)
+
       - name: Generate GitHub build provenance attestations
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
           subject-path: |
             release-assets/Hi0-*.dmg
             release-assets/Hi0-*.exe
             release-assets/Hi0-*.zip
 
-      - name: Create or update GitHub Release and upload assets
+      - name: Verify latest.json signature before publishing
         if: needs.validate.outputs.should_publish == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          node -e '
+            const fs = require("node:fs");
+            const manifest = JSON.parse(fs.readFileSync("release-assets/latest.json", "utf8"));
+            const signature = typeof manifest.signature === "string" ? manifest.signature.trim() : "";
+            const signatureAlg = typeof manifest.signatureAlg === "string" ? manifest.signatureAlg.trim() : "";
+            if (!signature || !signatureAlg) {
+              console.error("Error: release-assets/latest.json is missing required non-empty signature or signatureAlg fields.");
+              process.exit(1);
+            }
+            console.log("Verified latest.json signature metadata (signatureAlg=" + signatureAlg + ", signatureLength=" + signature.length + ")");
+          '
+
+      - name: Create or update GitHub Release and upload assets
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.validate.outputs.tag }}
           RELEASE_VERSION: ${{ needs.validate.outputs.version }}
           IS_PRERELEASE: ${{ needs.validate.outputs.prerelease }}
@@ -392,9 +551,9 @@ jobs:
             "release-assets/latest.json"
           )
 
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+          if gh release view "$RELEASE_TAG" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             echo "Updating existing GitHub Release $RELEASE_TAG..."
-            gh release upload "$RELEASE_TAG" "${ASSETS[@]}" --clobber
+            gh release upload "$RELEASE_TAG" --repo "${GITHUB_REPOSITORY}" "${ASSETS[@]}" --clobber
             EDIT_ARGS=(--title "Hi0 ${RELEASE_TAG}")
             if [[ "$IS_PRERELEASE" == "true" ]]; then
               EDIT_ARGS+=(--prerelease)
@@ -406,7 +565,7 @@ jobs:
             else
               EDIT_ARGS+=(--draft=false)
             fi
-            gh release edit "$RELEASE_TAG" "${EDIT_ARGS[@]}"
+            gh release edit "$RELEASE_TAG" --repo "${GITHUB_REPOSITORY}" "${EDIT_ARGS[@]}"
           else
             echo "Creating GitHub Release $RELEASE_TAG..."
             CREATE_ARGS=(
@@ -419,5 +578,5 @@ jobs:
             if [[ "$IS_DRAFT" == "true" ]]; then
               CREATE_ARGS+=(--draft)
             fi
-            gh release create "$RELEASE_TAG" "${ASSETS[@]}" "${CREATE_ARGS[@]}"
+            gh release create "$RELEASE_TAG" --repo "${GITHUB_REPOSITORY}" "${ASSETS[@]}" "${CREATE_ARGS[@]}"
           fi

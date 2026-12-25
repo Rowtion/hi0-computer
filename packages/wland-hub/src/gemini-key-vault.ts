@@ -61,6 +61,35 @@ interface EncryptedGeminiKeyEnvelope {
   sealed: AesGcmSealedBox;
 }
 
+export type GeminiVaultErrorCode = 'VAULT_UNAVAILABLE' | 'VAULT_WRITE_FAILED';
+
+export class GeminiVaultError extends Error {
+  readonly code: GeminiVaultErrorCode;
+  readonly status: 500 | 503;
+  readonly statusCode: 500 | 503;
+
+  constructor(code: GeminiVaultErrorCode, message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = 'GeminiVaultError';
+    this.code = code;
+    const httpStatus = code === 'VAULT_UNAVAILABLE' ? 503 : 500;
+    this.status = httpStatus;
+    this.statusCode = httpStatus;
+  }
+}
+
+type NativeHelperReadResult =
+  | { status: 'found'; secret: string }
+  | { status: 'not-found' }
+  | { status: 'error' };
+
+interface ExecFileSyncError extends Error {
+  code?: string | number;
+  status?: number | null;
+  signal?: NodeJS.Signals | null;
+  stderr?: string | Buffer | null;
+}
+
 export interface GeminiKeyVaultOptions {
   /** Host data directory (e.g. `<baseDataDir>`). When omitted without native helper, operates strictly in memory. */
   baseDataDir?: string;
@@ -68,6 +97,8 @@ export interface GeminiKeyVaultOptions {
   nativeHelperPath?: string;
   /** Optional explicit backend label (`macos-keychain` | `windows-dpapi`). Defaults to `HI0_SECRET_VAULT_BACKEND` or platform inference. */
   nativeBackend?: 'macos-keychain' | 'windows-dpapi';
+  /** Optional timeout override in milliseconds for native OS vault helper invocations (default 5000ms, 15000ms for Windows DPAPI). */
+  nativeHelperTimeoutMs?: number;
   /** Optional 32-byte master key override for deterministic testing of the encrypted vault fallback. */
   masterKey?: Buffer;
 }
@@ -75,6 +106,14 @@ export interface GeminiKeyVaultOptions {
 const VAULT_ACCOUNT_NAME = 'gemini-api-key';
 const DEFAULT_GEMINI_API_BASE = 'https://generativelanguage.googleapis.com';
 const VALIDATION_TIMEOUT_MS = 12_000;
+const DEFAULT_NATIVE_HELPER_TIMEOUT_MS = 5_000;
+const WINDOWS_DPAPI_HELPER_TIMEOUT_MS = 15_000;
+
+interface EnvelopeReadResult {
+  found: boolean;
+  secret: string | null;
+  verifiedAt?: number;
+}
 
 function writeAtomicSecure(filePath: string, data: string | Buffer): void {
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
@@ -262,7 +301,9 @@ export class GeminiKeyVault {
   private readonly envelopePath: string | null;
   private readonly masterKeyPath: string | null;
   private readonly nativeHelperPath: string | null;
-  private readonly storageBackend: GeminiSecretStorageBackend;
+  private readonly nativeBackend: 'macos-keychain' | 'windows-dpapi' | null;
+  private readonly nativeHelperTimeoutMs: number;
+  private storageBackend: GeminiSecretStorageBackend;
   private masterKeyOverride?: Buffer;
   private cachedMasterKey?: Buffer;
   private cachedSecret: string | null = null;
@@ -279,11 +320,24 @@ export class GeminiKeyVault {
     const envHelper = options.nativeHelperPath ?? process.env.HI0_SECRET_VAULT_HELPER?.trim() ?? '';
     if (envHelper && existsSync(envHelper)) {
       this.nativeHelperPath = envHelper;
-      this.storageBackend = resolveNativeBackend(options.nativeBackend);
+      this.nativeBackend = resolveNativeBackend(options.nativeBackend);
+      this.storageBackend = this.nativeBackend;
     } else {
       this.nativeHelperPath = null;
+      this.nativeBackend = null;
       this.storageBackend = this.envelopePath ? 'encrypted-vault' : 'memory';
     }
+
+    const defaultTimeoutMs =
+      this.nativeBackend === 'windows-dpapi'
+        ? WINDOWS_DPAPI_HELPER_TIMEOUT_MS
+        : DEFAULT_NATIVE_HELPER_TIMEOUT_MS;
+    this.nativeHelperTimeoutMs = Math.max(
+      50,
+      typeof options.nativeHelperTimeoutMs === 'number' && options.nativeHelperTimeoutMs > 0
+        ? options.nativeHelperTimeoutMs
+        : defaultTimeoutMs,
+    );
   }
 
   getStorageBackend(): GeminiSecretStorageBackend {
@@ -328,29 +382,87 @@ export class GeminiKeyVault {
     return args;
   }
 
-  private readFromNativeHelper(): string | null {
-    if (!this.nativeHelperPath) return null;
+  private logVaultDiagnostic(
+    operation: 'read' | 'write',
+    err: unknown,
+    secret?: string,
+  ): void {
+    const e = err as ExecFileSyncError | undefined;
+    const parts: string[] = [`backend=${this.storageBackend}`];
+    if (typeof e?.code === 'string' && e.code) {
+      parts.push(`code=${e.code}`);
+    }
+    if (typeof e?.status === 'number') {
+      parts.push(`status=${e.status}`);
+    }
+    if (typeof e?.signal === 'string' && e.signal) {
+      parts.push(`signal=${e.signal}`);
+    }
+    const rawStderr =
+      typeof e?.stderr === 'string'
+        ? e.stderr
+        : Buffer.isBuffer(e?.stderr)
+          ? e.stderr.toString('utf8')
+          : '';
+    const rawDetail = rawStderr.trim() || (e instanceof Error ? e.message : String(err ?? ''));
+    if (rawDetail) {
+      let safeDetail = redactSecretText(rawDetail);
+      if (secret) {
+        safeDetail = safeDetail.split(secret).join('[REDACTED]');
+      }
+      const compact = safeDetail.replace(/\s+/g, ' ').slice(0, 240);
+      if (compact) {
+        parts.push(`detail=${compact}`);
+      }
+    }
+    console.warn(`[gemini-key-vault] Vault ${operation} failed (${parts.join(', ')})`);
+  }
+
+  private readFromNativeHelper(): NativeHelperReadResult {
+    if (!this.nativeHelperPath) return { status: 'not-found' };
     try {
       const out = execFileSync(this.nativeHelperPath, this.buildHelperArgs('get'), {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
-        timeout: 5_000,
+        timeout: this.nativeHelperTimeoutMs,
       });
       const trimmed = out.trim();
-      return trimmed.length > 0 ? trimmed : null;
-    } catch {
-      return null;
+      return trimmed.length > 0 ? { status: 'found', secret: trimmed } : { status: 'not-found' };
+    } catch (err) {
+      const e = err as ExecFileSyncError | undefined;
+      if (e?.status === 2 && !e.signal && e.code !== 'ETIMEDOUT') {
+        return { status: 'not-found' };
+      }
+      this.logVaultDiagnostic('read', err);
+      return { status: 'error' };
     }
   }
 
   private writeToNativeHelper(secret: string): void {
     if (!this.nativeHelperPath) return;
-    execFileSync(this.nativeHelperPath, this.buildHelperArgs('set'), {
-      input: secret,
-      encoding: 'utf8',
-      stdio: ['pipe', 'pipe', 'pipe'],
-      timeout: 5_000,
-    });
+    try {
+      execFileSync(this.nativeHelperPath, this.buildHelperArgs('set'), {
+        input: secret,
+        encoding: 'utf8',
+        stdio: ['pipe', 'pipe', 'pipe'],
+        timeout: this.nativeHelperTimeoutMs,
+      });
+    } catch (err) {
+      this.logVaultDiagnostic('write', err, secret);
+      const e = err as ExecFileSyncError | undefined;
+      const isUnavailable =
+        e?.code === 'ETIMEDOUT' || Boolean(e?.signal) || typeof e?.status !== 'number';
+      if (isUnavailable) {
+        throw new GeminiVaultError(
+          'VAULT_UNAVAILABLE',
+          'The system credential vault is temporarily unavailable. Unlock your system keychain or retry in a moment.',
+        );
+      }
+      throw new GeminiVaultError(
+        'VAULT_WRITE_FAILED',
+        'Failed to save the Gemini API key to the system credential vault. Check vault permissions and try again.',
+      );
+    }
   }
 
   private deleteFromNativeHelper(): void {
@@ -359,36 +471,114 @@ export class GeminiKeyVault {
       execFileSync(this.nativeHelperPath, this.buildHelperArgs('delete'), {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
-        timeout: 5_000,
+        timeout: this.nativeHelperTimeoutMs,
       });
     } catch {
-      // Treat already-deleted as success
+      // Treat already-deleted or unavailable helper as best-effort cleanup
+    }
+  }
+
+  private readFromEnvelope(): EnvelopeReadResult {
+    if (!this.envelopePath || !existsSync(this.envelopePath)) {
+      return { found: false, secret: null };
+    }
+    try {
+      const parsed = JSON.parse(
+        readFileSync(this.envelopePath, 'utf8'),
+      ) as EncryptedGeminiKeyEnvelope;
+      if (parsed?.version === 1 && parsed.sealed?.alg === 'aes-256-gcm') {
+        const decrypted = unsealSecret(parsed.sealed, this.getOrCreateMasterKey()).trim();
+        if (decrypted.length > 0) {
+          return {
+            found: true,
+            secret: decrypted,
+            verifiedAt: typeof parsed.verifiedAt === 'number' ? parsed.verifiedAt : undefined,
+          };
+        }
+      }
+    } catch {
+      // Corrupt or unreadable envelope; treat as missing
+    }
+    return { found: false, secret: null };
+  }
+
+  private writeToEnvelope(secret: string, verifiedAt: number): void {
+    if (!this.envelopePath || !this.vaultDir) {
+      throw new GeminiVaultError(
+        'VAULT_WRITE_FAILED',
+        'Failed to save the Gemini API key to the local encrypted vault.',
+      );
+    }
+    try {
+      mkdirSync(this.vaultDir, { recursive: true, mode: 0o700 });
+      const envelope: EncryptedGeminiKeyEnvelope = {
+        version: 1,
+        updatedAt: Date.now(),
+        verifiedAt,
+        sealed: sealSecret(secret, this.getOrCreateMasterKey()),
+      };
+      writeAtomicSecure(this.envelopePath, JSON.stringify(envelope, null, 2));
+    } catch (err) {
+      this.logVaultDiagnostic('write', err, secret);
+      throw new GeminiVaultError(
+        'VAULT_WRITE_FAILED',
+        'Unable to save your Gemini API key to secure storage. Check disk space and permissions for the Hi0 data directory, then try again.',
+      );
+    }
+  }
+
+  private removeEnvelopeFile(): void {
+    if (this.envelopePath && existsSync(this.envelopePath)) {
+      try {
+        rmSync(this.envelopePath, { force: true });
+      } catch {
+        // Ignore cleanup errors
+      }
     }
   }
 
   private ensureLoaded(): void {
     if (this.loaded) return;
-    this.loaded = true;
 
     if (this.nativeHelperPath) {
-      this.cachedSecret = this.readFromNativeHelper();
+      const nativeResult = this.readFromNativeHelper();
+      if (nativeResult.status === 'found') {
+        this.cachedSecret = nativeResult.secret;
+        this.storageBackend = this.nativeBackend ?? 'windows-dpapi';
+        this.loaded = true;
+        return;
+      }
+
+      if (nativeResult.status === 'not-found') {
+        const allowLegacyEnvelopeRead = this.nativeBackend === 'windows-dpapi';
+        const envelope = allowLegacyEnvelopeRead
+          ? this.readFromEnvelope()
+          : { found: false, secret: null };
+        if (envelope.found && envelope.secret) {
+          this.cachedSecret = envelope.secret;
+          this.verifiedAt = envelope.verifiedAt;
+          this.storageBackend = 'encrypted-vault';
+        } else {
+          this.cachedSecret = null;
+          this.storageBackend = this.nativeBackend ?? 'macos-keychain';
+        }
+        this.loaded = true;
+        return;
+      }
+
+      // Transient error / timeout / non-2 exit code: fail closed without latching `loaded` so subsequent reads retry.
+      this.cachedSecret = null;
       return;
     }
 
-    if (this.envelopePath && existsSync(this.envelopePath)) {
-      try {
-        const parsed = JSON.parse(
-          readFileSync(this.envelopePath, 'utf8'),
-        ) as EncryptedGeminiKeyEnvelope;
-        if (parsed?.version === 1 && parsed.sealed?.alg === 'aes-256-gcm') {
-          const decrypted = unsealSecret(parsed.sealed, this.getOrCreateMasterKey()).trim();
-          this.cachedSecret = decrypted.length > 0 ? decrypted : null;
-          this.verifiedAt = typeof parsed.verifiedAt === 'number' ? parsed.verifiedAt : undefined;
-        }
-      } catch {
-        this.cachedSecret = null;
-      }
+    const envelope = this.readFromEnvelope();
+    if (envelope.found && envelope.secret) {
+      this.cachedSecret = envelope.secret;
+      this.verifiedAt = envelope.verifiedAt;
+    } else {
+      this.cachedSecret = null;
     }
+    this.loaded = true;
   }
 
   /**
@@ -404,43 +594,47 @@ export class GeminiKeyVault {
     if (!secret) {
       return this.clearKey();
     }
-    this.ensureLoaded();
     const verifiedAt = options.verifiedAt ?? Date.now();
+
+    // Skip redundant write when the exact same secret is already stored in the active backend.
+    if (
+      this.loaded &&
+      this.cachedSecret === secret &&
+      (!this.nativeHelperPath || this.storageBackend === this.nativeBackend)
+    ) {
+      if (options.verifiedAt !== undefined) {
+        this.verifiedAt = verifiedAt;
+      }
+      return this.getStatus();
+    }
 
     if (this.nativeHelperPath) {
       this.writeToNativeHelper(secret);
+      this.storageBackend = this.nativeBackend ?? 'windows-dpapi';
+      this.removeEnvelopeFile();
     } else if (this.envelopePath && this.vaultDir) {
-      mkdirSync(this.vaultDir, { recursive: true, mode: 0o700 });
-      const envelope: EncryptedGeminiKeyEnvelope = {
-        version: 1,
-        updatedAt: Date.now(),
-        verifiedAt,
-        sealed: sealSecret(secret, this.getOrCreateMasterKey()),
-      };
-      writeAtomicSecure(this.envelopePath, JSON.stringify(envelope, null, 2));
+      this.writeToEnvelope(secret, verifiedAt);
+      this.storageBackend = 'encrypted-vault';
+    } else {
+      this.storageBackend = 'memory';
     }
 
     this.cachedSecret = secret;
     this.verifiedAt = verifiedAt;
+    this.loaded = true;
     return this.getStatus();
   }
 
   clearKey(): GeminiKeyPublicStatus {
-    this.ensureLoaded();
-
     if (this.nativeHelperPath) {
       this.deleteFromNativeHelper();
     }
-    if (this.envelopePath && existsSync(this.envelopePath)) {
-      try {
-        rmSync(this.envelopePath, { force: true });
-      } catch {
-        // Ignore cleanup errors
-      }
-    }
+    this.removeEnvelopeFile();
 
     this.cachedSecret = null;
     this.verifiedAt = undefined;
+    this.loaded = true;
+    this.storageBackend = this.nativeBackend ?? (this.envelopePath ? 'encrypted-vault' : 'memory');
     return this.getStatus();
   }
 
@@ -477,6 +671,10 @@ export class GeminiKeyVault {
         if (providerId === 'gemini') {
           this.clearKey();
         }
+      },
+      listSecrets: () => {
+        const key = this.getKey();
+        return key ? [key] : [];
       },
     };
   }

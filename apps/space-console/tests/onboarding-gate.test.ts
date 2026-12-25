@@ -78,6 +78,78 @@ test('resolveOnboardingFromServer drives gate from /api/status without requiring
   );
 });
 
+test('resolveOnboardingFromServer requires agentConfigured when present and preserves backward compatibility when omitted', () => {
+  // Silent prewarm initializes space and starts/completes bootstrap before key entry:
+  // agentConfigured: false must always reopen onboarding across all ready/starting states.
+  for (const status of [
+    { ok: true, spaceInitialized: true, agentConfigured: false, bootstrap: { phase: 'starting_engine' } },
+    { ok: true, spaceInitialized: true, agentConfigured: false, bootstrap: { phase: 'starting_vm' } },
+    { ok: true, spaceInitialized: true, agentConfigured: false, bootstrap: { phase: 'ready', ready: true } },
+    { ok: true, spaceInitialized: true, agentConfigured: false, bootstrap: { imagePresent: true } },
+    { ok: true, spaceInitialized: true, agentConfigured: false, vm: { waylandReady: true } },
+    { ok: true, spaceInitialized: true, agentConfigured: false, bootstrap: { phase: 'checking' } },
+  ] satisfies OnboardingStatusProbe[]) {
+    assert.equal(
+      resolveOnboardingFromServer({ status }),
+      'open',
+      `expected agentConfigured=false to open onboarding for ${JSON.stringify(status)}`,
+    );
+  }
+
+  // Once Gemini BYOK or an external agent client is configured, ready/starting states skip onboarding
+  for (const status of [
+    { ok: true, spaceInitialized: true, agentConfigured: true, bootstrap: { phase: 'starting_engine' } },
+    { ok: true, spaceInitialized: true, agentConfigured: true, bootstrap: { phase: 'starting_vm' } },
+    { ok: true, spaceInitialized: true, agentConfigured: true, bootstrap: { phase: 'ready', ready: true } },
+    { ok: true, spaceInitialized: true, agentConfigured: true, bootstrap: { imagePresent: true } },
+    { ok: true, spaceInitialized: true, agentConfigured: true, vm: { waylandReady: true } },
+  ] satisfies OnboardingStatusProbe[]) {
+    assert.equal(
+      resolveOnboardingFromServer({ status }),
+      'skip',
+      `expected agentConfigured=true to skip onboarding for ${JSON.stringify(status)}`,
+    );
+  }
+
+  // Configured agent still opens onboarding if container engine is missing or errored
+  assert.equal(
+    resolveOnboardingFromServer({
+      status: {
+        ok: true,
+        spaceInitialized: true,
+        agentConfigured: true,
+        bootstrap: { phase: 'need_container_cli' },
+      },
+    }),
+    'open',
+  );
+
+  // Older Hub omitting agentConfigured falls back to existing behavior
+  assert.equal(
+    resolveOnboardingFromServer({
+      status: { ok: true, spaceInitialized: true, bootstrap: { phase: 'ready', ready: true } },
+    }),
+    'skip',
+  );
+});
+
+test('runOnboardingProbe returns open immediately when agentConfigured is false during silent prewarm', async () => {
+  let calls = 0;
+  const decision = await runOnboardingProbe({
+    fetchStatus: async () => {
+      calls += 1;
+      return {
+        ok: true,
+        spaceInitialized: true,
+        agentConfigured: false,
+        bootstrap: { phase: 'ready', ready: true },
+      };
+    },
+  });
+  assert.equal(decision, 'open');
+  assert.equal(calls, 1);
+});
+
 test('runOnboardingProbe waits through a 15-second checking phase until Hub resolves ready or need_container_cli', async () => {
   assert.ok(ONBOARDING_PROBE_BUDGET_MS >= 18_000);
 

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useReducedMotion } from 'motion/react';
 import type { ControlState } from '@hi0/protocol';
 import {
@@ -45,6 +45,7 @@ import { MacScrollArea } from './MacScrollArea';
 import { OutputFileIcon } from './OutputFileIcon';
 import { OutputThumbnail } from './OutputThumbnail';
 import type { SpatialWindowPlacement } from './spatial-browser-canvas';
+import { InertLayer } from '../ui';
 import '../native-apps/hi0-activity.css';
 
 export const SPATIAL_TASK_WINDOW_CARD_ID = '__hi0_task__:active';
@@ -299,6 +300,8 @@ export function SpatialTaskWindowCard({
     };
   }, [t, task.entries, task.liveHierarchies, task.recentOutputs, task.runId, task.startedAt, task.title]);
 
+  const activateButtonRef = useRef<HTMLButtonElement | null>(null);
+
   const runningStep = useMemo(
     () => primaryRun.allSteps.find((s) => s.status === 'running') ?? null,
     [primaryRun.allSteps],
@@ -465,7 +468,12 @@ export function SpatialTaskWindowCard({
       </header>
 
       <div className="hi0-spatial-task-window__body">
-        {hasNeedsYou ? (
+        <InertLayer
+          active={!stripFocused}
+          fallbackFocusRef={activateButtonRef}
+          className="hi0-spatial-task-window__content"
+        >
+          {hasNeedsYou ? (
           <div className="hi0-spatial-task-window__needs-you">
             <NeedsYouTray
               pendingQuestion={task.pendingQuestion ?? null}
@@ -626,9 +634,11 @@ export function SpatialTaskWindowCard({
             </section>
           </div>
         </MacScrollArea>
+        </InertLayer>
 
         {!stripFocused ? (
           <button
+            ref={activateButtonRef}
             type="button"
             className="hi0-wayland-spatial-card__activate"
             aria-label={primaryRun.title}

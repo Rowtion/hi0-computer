@@ -134,11 +134,21 @@ export interface ResolvedProviderCredentials {
   discoveredModels?: string[];
 }
 
+export interface ProviderOAuthSecretPair {
+  accessToken: string;
+  refreshToken?: string;
+}
+
 export interface ProviderSecretStore {
+  readonly isPersistent?: boolean;
   handles(providerId: ManagedProviderId): boolean;
   get(providerId: ManagedProviderId): string | null;
   set(providerId: ManagedProviderId, secret: string): void;
   delete(providerId: ManagedProviderId): void;
+  getOAuth?(providerId: ManagedProviderId): ProviderOAuthSecretPair | null;
+  setOAuth?(providerId: ManagedProviderId, tokens: ProviderOAuthSecretPair): void;
+  deleteOAuth?(providerId: ManagedProviderId): void;
+  listSecrets?(): string[];
 }
 
 export interface ManagedSessionStoreOptions {
@@ -314,6 +324,7 @@ export class ManagedSessionStore {
     this.backfillMessageSearchIndex();
     this.seedDefaultAgentBlueprint();
     this.hydrateCachedExternalCatalog();
+    this.migrateLegacyPlaintextSecrets();
 
     if (options.recoverRunningOnOpen !== false) {
       this.recoverInterruptedSessions();
@@ -689,6 +700,96 @@ export class ManagedSessionStore {
     this.rawSecretsCache = null;
   }
 
+  private handlesOAuthSecret(providerId: ManagedProviderId): boolean {
+    return Boolean(
+      this.secretStore &&
+        this.secretStore.handles(providerId) &&
+        typeof this.secretStore.getOAuth === 'function' &&
+        typeof this.secretStore.setOAuth === 'function' &&
+        typeof this.secretStore.deleteOAuth === 'function',
+    );
+  }
+
+  private checkpointWalBestEffort(): void {
+    if (!this.dbPath) return;
+    try {
+      this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    } catch {
+      // Best-effort: may be inside a savepoint/transaction or busy
+    }
+  }
+
+  /**
+   * Eagerly migrates any legacy plaintext API keys or OAuth tokens in `provider_credentials`
+   * into `secretStore` on store open, scrubs the SQLite columns to NULL, and compacts the
+   * database + WAL so residual plaintext bytes are not left behind on disk.
+   */
+  private migrateLegacyPlaintextSecrets(): void {
+    if (!this.secretStore) return;
+    if (this.dbPath && this.secretStore.isPersistent === false) return;
+    let scrubbedAny = false;
+    for (const row of this.listRawCredentialRows()) {
+      if (!isValidManagedProviderId(row.provider_id)) continue;
+      const pid = row.provider_id;
+
+      if (this.secretStore.handles(pid) && row.api_key && row.api_key.trim().length > 0) {
+        try {
+          const existingVaultKey = this.secretStore.get(pid)?.trim();
+          if (!existingVaultKey) {
+            this.secretStore.set(pid, row.api_key.trim());
+          }
+          this.db
+            .prepare('UPDATE provider_credentials SET api_key = NULL WHERE provider_id = ?')
+            .run(pid);
+          scrubbedAny = true;
+        } catch {
+          // Leave legacy plaintext row intact so startup succeeds and retries on next unlock
+        }
+      }
+
+      if (
+        this.handlesOAuthSecret(pid) &&
+        ((row.oauth_access_token && row.oauth_access_token.trim().length > 0) ||
+          (row.oauth_refresh_token && row.oauth_refresh_token.trim().length > 0))
+      ) {
+        try {
+          const existingVaultOAuth = this.secretStore.getOAuth!(pid);
+          const legacyAccess = row.oauth_access_token?.trim();
+          const legacyRefresh = row.oauth_refresh_token?.trim() || undefined;
+          if (!existingVaultOAuth?.accessToken?.trim() && legacyAccess) {
+            this.secretStore.setOAuth!(pid, {
+              accessToken: legacyAccess,
+              ...(legacyRefresh ? { refreshToken: legacyRefresh } : {}),
+            });
+          }
+          this.db
+            .prepare(
+              `UPDATE provider_credentials
+               SET oauth_access_token = NULL, oauth_refresh_token = NULL
+               WHERE provider_id = ?`,
+            )
+            .run(pid);
+          scrubbedAny = true;
+        } catch {
+          // Leave legacy OAuth columns intact until vault becomes writable
+        }
+      }
+    }
+
+    if (scrubbedAny) {
+      this.invalidateRawSecretsCache();
+      if (this.dbPath) {
+        try {
+          this.db.exec('VACUUM');
+          this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+        } catch {
+          this.checkpointWalBestEffort();
+        }
+        this.hardenPermissions();
+      }
+    }
+  }
+
   private resolveStoredApiKey(
     providerId: ManagedProviderId,
     row?: ProviderCredentialRow,
@@ -702,16 +803,24 @@ export class ManagedSessionStore {
             .prepare(`UPDATE provider_credentials SET api_key = NULL WHERE provider_id = ?`)
             .run(providerId);
           this.invalidateRawSecretsCache();
+          this.checkpointWalBestEffort();
         }
         return vaulted;
       }
       const legacy = row?.api_key?.trim();
       if (legacy) {
-        this.secretStore.set(providerId, legacy);
-        this.db
-          .prepare(`UPDATE provider_credentials SET api_key = NULL WHERE provider_id = ?`)
-          .run(providerId);
-        this.invalidateRawSecretsCache();
+        if (!this.dbPath || this.secretStore.isPersistent !== false) {
+          try {
+            this.secretStore.set(providerId, legacy);
+            this.db
+              .prepare(`UPDATE provider_credentials SET api_key = NULL WHERE provider_id = ?`)
+              .run(providerId);
+            this.invalidateRawSecretsCache();
+            this.checkpointWalBestEffort();
+          } catch {
+            // Keep legacy row intact while vault is temporarily unavailable
+          }
+        }
         return legacy;
       }
       return undefined;
@@ -719,12 +828,91 @@ export class ManagedSessionStore {
     return row?.api_key && row.api_key.trim().length > 0 ? row.api_key.trim() : undefined;
   }
 
+  private resolveStoredOAuthTokens(
+    providerId: ManagedProviderId,
+    row?: ProviderCredentialRow,
+  ): ProviderOAuthSecretPair | undefined {
+    if (this.handlesOAuthSecret(providerId)) {
+      const vaulted = this.secretStore!.getOAuth!(providerId);
+      const vaultedAccess = vaulted?.accessToken?.trim();
+      const vaultedRefresh = vaulted?.refreshToken?.trim() || undefined;
+      if (vaultedAccess) {
+        if (
+          (row?.oauth_access_token && row.oauth_access_token.trim().length > 0) ||
+          (row?.oauth_refresh_token && row.oauth_refresh_token.trim().length > 0)
+        ) {
+          // Scrub any legacy plaintext OAuth copy in SQLite once vaulted.
+          this.db
+            .prepare(
+              `UPDATE provider_credentials
+               SET oauth_access_token = NULL, oauth_refresh_token = NULL
+               WHERE provider_id = ?`,
+            )
+            .run(providerId);
+          this.invalidateRawSecretsCache();
+          this.checkpointWalBestEffort();
+        }
+        return {
+          accessToken: vaultedAccess,
+          ...(vaultedRefresh ? { refreshToken: vaultedRefresh } : {}),
+        };
+      }
+      const legacyAccess = row?.oauth_access_token?.trim();
+      const legacyRefresh = row?.oauth_refresh_token?.trim() || undefined;
+      if (legacyAccess) {
+        if (!this.dbPath || this.secretStore!.isPersistent !== false) {
+          try {
+            this.secretStore!.setOAuth!(providerId, {
+              accessToken: legacyAccess,
+              ...(legacyRefresh ? { refreshToken: legacyRefresh } : {}),
+            });
+            this.db
+              .prepare(
+                `UPDATE provider_credentials
+                 SET oauth_access_token = NULL, oauth_refresh_token = NULL
+                 WHERE provider_id = ?`,
+              )
+              .run(providerId);
+            this.invalidateRawSecretsCache();
+            this.checkpointWalBestEffort();
+          } catch {
+            // Keep legacy OAuth columns intact while vault is temporarily unavailable
+          }
+        }
+        return {
+          accessToken: legacyAccess,
+          ...(legacyRefresh ? { refreshToken: legacyRefresh } : {}),
+        };
+      }
+      if (legacyRefresh) {
+        this.db
+          .prepare(
+            `UPDATE provider_credentials
+             SET oauth_access_token = NULL, oauth_refresh_token = NULL
+             WHERE provider_id = ?`,
+          )
+          .run(providerId);
+        this.invalidateRawSecretsCache();
+        this.checkpointWalBestEffort();
+      }
+      return undefined;
+    }
+    const accessToken = row?.oauth_access_token?.trim();
+    if (!accessToken) return undefined;
+    const refreshToken = row?.oauth_refresh_token?.trim() || undefined;
+    return {
+      accessToken,
+      ...(refreshToken ? { refreshToken } : {}),
+    };
+  }
+
   private collectRawSecrets(): string[] {
     if (this.rawSecretsCache !== null) {
       return this.rawSecretsCache;
     }
     const uniqueSecrets = new Set<string>();
-    for (const row of this.listRawCredentialRows()) {
+    const rows = this.listRawCredentialRows();
+    for (const row of rows) {
       for (const candidate of [row.api_key, row.oauth_access_token, row.oauth_refresh_token]) {
         if (typeof candidate === 'string') {
           const trimmed = candidate.trim();
@@ -734,10 +922,41 @@ export class ManagedSessionStore {
         }
       }
     }
-    if (this.secretStore?.handles('gemini')) {
-      const vaultedGemini = this.secretStore.get('gemini')?.trim();
-      if (vaultedGemini && vaultedGemini.length >= 6) {
-        uniqueSecrets.add(vaultedGemini);
+    if (this.secretStore) {
+      if (typeof this.secretStore.listSecrets === 'function') {
+        for (const candidate of this.secretStore.listSecrets()) {
+          if (typeof candidate === 'string') {
+            const trimmed = candidate.trim();
+            if (trimmed.length >= 6) {
+              uniqueSecrets.add(trimmed);
+            }
+          }
+        }
+      } else {
+        const providerIds = new Set<ManagedProviderId>(['gemini']);
+        for (const row of rows) {
+          if (isValidManagedProviderId(row.provider_id)) {
+            providerIds.add(row.provider_id);
+          }
+        }
+        for (const pid of providerIds) {
+          if (!this.secretStore.handles(pid)) continue;
+          const vaultedKey = this.secretStore.get(pid)?.trim();
+          if (vaultedKey && vaultedKey.length >= 6) {
+            uniqueSecrets.add(vaultedKey);
+          }
+          const vaultedOAuth = this.secretStore.getOAuth?.(pid);
+          if (vaultedOAuth) {
+            for (const token of [vaultedOAuth.accessToken, vaultedOAuth.refreshToken]) {
+              if (typeof token === 'string') {
+                const trimmed = token.trim();
+                if (trimmed.length >= 6) {
+                  uniqueSecrets.add(trimmed);
+                }
+              }
+            }
+          }
+        }
       }
     }
     const secrets = [...uniqueSecrets].sort((a, b) => b.length - a.length);
@@ -885,9 +1104,8 @@ export class ManagedSessionStore {
       const resolvedKey = this.resolveStoredApiKey(pid, row);
       const hasApiKey = Boolean(resolvedKey);
       const masked = hasApiKey ? maskApiKey(resolvedKey) : undefined;
-      const oauthConnected = Boolean(
-        row.oauth_access_token && row.oauth_access_token.trim().length > 0,
-      );
+      const resolvedOAuth = this.resolveStoredOAuthTokens(pid, row);
+      const oauthConnected = Boolean(resolvedOAuth?.accessToken);
       const discovered = this.parseDiscoveredModels(row.discovered_models_json, pid, protocol);
       const lastLatencyMs =
         typeof row.last_latency_ms === 'number' && row.last_latency_ms > 0
@@ -956,9 +1174,8 @@ export class ManagedSessionStore {
     const activeResolvedKey = this.resolveStoredApiKey(activeProvider, activeRow);
     const hasApiKey = Boolean(activeResolvedKey);
     const maskedApiKey = hasApiKey ? maskApiKey(activeResolvedKey) : undefined;
-    const oauthConnected = Boolean(
-      activeRow?.oauth_access_token && activeRow.oauth_access_token.trim().length > 0,
-    );
+    const activeResolvedOAuth = this.resolveStoredOAuthTokens(activeProvider, activeRow);
+    const oauthConnected = Boolean(activeResolvedOAuth?.accessToken);
     const activeProtocol = activeRow?.protocol
       ? normalizeRelayProtocol(activeRow.protocol, activeProvider)
       : activePreset.protocol;
@@ -1005,15 +1222,13 @@ export class ManagedSessionStore {
     const row = this.getRawCredentialRow(pid);
 
     const resolvedKey = this.resolveStoredApiKey(pid, row);
+    const resolvedOAuth = this.resolveStoredOAuthTokens(pid, row);
 
     if (preset.authKind === 'optional_key') {
       return Boolean(row);
     }
     if (preset.authKind === 'oauth') {
-      return Boolean(
-        (row?.oauth_access_token && row.oauth_access_token.trim().length > 0) ||
-          Boolean(resolvedKey),
-      );
+      return Boolean(resolvedOAuth?.accessToken || resolvedKey);
     }
     if (pid === 'custom' || isCustomProfileId(pid)) {
       const base = row?.base_url?.trim() ?? '';
@@ -1037,17 +1252,17 @@ export class ManagedSessionStore {
       : preset.protocol;
 
     const apiKey = this.resolveStoredApiKey(pid, row);
-    const oauth: StoredProviderOAuthToken | undefined =
-      row?.oauth_access_token && row.oauth_access_token.trim().length > 0
-        ? {
-            accessToken: row.oauth_access_token.trim(),
-            ...(row.oauth_refresh_token ? { refreshToken: row.oauth_refresh_token.trim() } : {}),
-            ...(row.oauth_account_label ? { accountLabel: row.oauth_account_label } : {}),
-            ...(typeof row.oauth_expires_at === 'number'
-              ? { expiresAt: row.oauth_expires_at }
-              : {}),
-          }
-        : undefined;
+    const resolvedOAuth = this.resolveStoredOAuthTokens(pid, row);
+    const oauth: StoredProviderOAuthToken | undefined = resolvedOAuth
+      ? {
+          accessToken: resolvedOAuth.accessToken,
+          ...(resolvedOAuth.refreshToken ? { refreshToken: resolvedOAuth.refreshToken } : {}),
+          ...(row?.oauth_account_label ? { accountLabel: row.oauth_account_label } : {}),
+          ...(typeof row?.oauth_expires_at === 'number'
+            ? { expiresAt: row.oauth_expires_at }
+            : {}),
+        }
+      : undefined;
     const discovered = this.parseDiscoveredModels(row?.discovered_models_json, pid, protocol);
 
     return {
@@ -1187,6 +1402,11 @@ export class ManagedSessionStore {
           existing?.last_tested_at ?? cachedProbe?.lastTestedAt ?? null;
         const createdAt = existing?.created_at ?? now;
 
+        const handlesOAuth = this.handlesOAuthSecret(resolvedTarget);
+        if (handlesOAuth && (existing?.oauth_access_token || existing?.oauth_refresh_token)) {
+          this.resolveStoredOAuthTokens(resolvedTarget, existing);
+        }
+
         this.db
           .prepare(
             `INSERT INTO provider_credentials (
@@ -1212,8 +1432,8 @@ export class ManagedSessionStore {
             nextModel,
             nextBaseUrl,
             nextApiKey,
-            existing?.oauth_access_token ?? null,
-            existing?.oauth_refresh_token ?? null,
+            handlesOAuth ? null : existing?.oauth_access_token ?? null,
+            handlesOAuth ? null : existing?.oauth_refresh_token ?? null,
             existing?.oauth_account_label ?? null,
             existing?.oauth_expires_at ?? null,
             nextDiscoveredJson,
@@ -1370,11 +1590,24 @@ export class ManagedSessionStore {
 
     let deleted = false;
     this.runInSavepoint(() => {
-      this.transientProbeCache.delete(providerId);
       const res = this.db
         .prepare('DELETE FROM provider_credentials WHERE provider_id = ?')
         .run(providerId);
-      deleted = Number(res.changes) > 0;
+      let hadVaultSecret = false;
+      if (this.secretStore?.handles(providerId)) {
+        if (this.secretStore.get(providerId)?.trim()) {
+          hadVaultSecret = true;
+        }
+        this.secretStore.delete(providerId);
+      }
+      if (this.handlesOAuthSecret(providerId)) {
+        if (this.secretStore!.getOAuth!(providerId)?.accessToken?.trim()) {
+          hadVaultSecret = true;
+        }
+        this.secretStore!.deleteOAuth!(providerId);
+      }
+      this.transientProbeCache.delete(providerId);
+      deleted = Number(res.changes) > 0 || hadVaultSecret;
       this.invalidateRawSecretsCache();
 
       if (this.getActiveProviderId() === providerId) {
@@ -1426,6 +1659,19 @@ export class ManagedSessionStore {
       const now = Date.now();
       const preset = this.getPreset(providerId);
       const existing = this.getRawCredentialRow(providerId);
+      const refreshToken = oauth.refreshToken?.trim() || undefined;
+      const handlesApiKey = Boolean(this.secretStore?.handles(providerId));
+      const handlesOAuth = this.handlesOAuthSecret(providerId);
+
+      if (handlesApiKey && existing?.api_key && existing.api_key.trim().length > 0) {
+        this.resolveStoredApiKey(providerId, existing);
+      }
+      if (handlesOAuth) {
+        this.secretStore!.setOAuth!(providerId, {
+          accessToken,
+          ...(refreshToken ? { refreshToken } : {}),
+        });
+      }
 
       if (oauth.setActive !== false) {
         this.setSetting('active_provider', providerId);
@@ -1441,6 +1687,7 @@ export class ManagedSessionStore {
           ON CONFLICT(provider_id) DO UPDATE SET
             model = excluded.model,
             base_url = excluded.base_url,
+            api_key = CASE WHEN ? THEN NULL ELSE provider_credentials.api_key END,
             oauth_access_token = excluded.oauth_access_token,
             oauth_refresh_token = excluded.oauth_refresh_token,
             oauth_account_label = excluded.oauth_account_label,
@@ -1453,15 +1700,16 @@ export class ManagedSessionStore {
           oauth.baseUrl !== undefined
             ? oauth.baseUrl.trim()
             : existing?.base_url ?? preset.defaultBaseUrl,
-          existing?.api_key ?? null,
-          accessToken,
-          oauth.refreshToken?.trim() || null,
+          handlesApiKey ? null : existing?.api_key ?? null,
+          handlesOAuth ? null : accessToken,
+          handlesOAuth ? null : refreshToken ?? null,
           oauth.accountLabel?.trim() || null,
           typeof oauth.expiresAt === 'number' && Number.isFinite(oauth.expiresAt)
             ? Math.round(oauth.expiresAt)
             : null,
           existing?.created_at ?? now,
           now,
+          handlesApiKey ? 1 : 0,
         );
       this.invalidateRawSecretsCache();
     });
@@ -1474,19 +1722,24 @@ export class ManagedSessionStore {
     if (!isValidManagedProviderId(providerId)) {
       throw new Error(`Unsupported ManagedProviderId: ${String(providerId)}`);
     }
-    const now = Date.now();
-    this.db
-      .prepare(
-        `UPDATE provider_credentials
-         SET oauth_access_token = NULL,
-             oauth_refresh_token = NULL,
-             oauth_account_label = NULL,
-             oauth_expires_at = NULL,
-             updated_at = ?
-         WHERE provider_id = ?`,
-      )
-      .run(now, providerId);
-    this.invalidateRawSecretsCache();
+    this.runInSavepoint(() => {
+      const now = Date.now();
+      this.db
+        .prepare(
+          `UPDATE provider_credentials
+           SET oauth_access_token = NULL,
+               oauth_refresh_token = NULL,
+               oauth_account_label = NULL,
+               oauth_expires_at = NULL,
+               updated_at = ?
+           WHERE provider_id = ?`,
+        )
+        .run(now, providerId);
+      if (this.handlesOAuthSecret(providerId)) {
+        this.secretStore!.deleteOAuth!(providerId);
+      }
+      this.invalidateRawSecretsCache();
+    });
     this.hardenPermissions();
     return this.getPublicConfig();
   }

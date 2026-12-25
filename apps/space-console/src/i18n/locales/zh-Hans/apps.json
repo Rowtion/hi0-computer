@@ -86,6 +86,7 @@
   "outputs.search.noResults": "未找到与「{{query}}」匹配的产出",
   "outputs.search.emptyHint": "试试更短的关键词、拓展名或 Agent 名称",
   "outputs.empty.declared": "外部 Agent 声明的最终产出物会呈现在这里",
+  "outputs.empty.declaredHint": "新建任务或运行 Agent 以生成报告、图表和工作区文件。",
   "outputs.gallery.allCategories": "全部",
   "outputs.gallery.allAgents": "全部 Agent",
   "outputs.gallery.agentFilterAria": "按 Agent 筛选",
@@ -230,5 +231,9 @@
   "outputs.upload.toastSavedTitle": "已上传至 /workspace/input",
   "outputs.upload.toastSavedManyTitle": "已上传 {{count}} 个文件",
   "outputs.upload.toastFailedTitle": "文件上传失败",
-  "outputs.upload.toastPartialTitle": "已上传 {{uploaded}}/{{total}} 个文件"
+  "outputs.upload.toastPartialTitle": "已上传 {{uploaded}}/{{total}} 个文件",
+  "activity.historyPanel.copyStepInputAria": "复制步骤输入",
+  "activity.historyPanel.copyStepOutputAria": "复制步骤输出",
+  "activity.managed.showThoughtAria": "展开思考过程",
+  "activity.managed.hideThoughtAria": "收起思考过程"
 }
