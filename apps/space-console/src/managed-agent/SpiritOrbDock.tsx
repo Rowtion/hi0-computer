@@ -20,6 +20,7 @@ import React, {
   memo,
   useCallback,
   useEffect,
+  useId,
   useImperativeHandle,
   useLayoutEffect,
   useMemo,
@@ -29,7 +30,7 @@ import React, {
 import type { ViewportObstacleBox } from '../components/spatial-browser-canvas';
 import { useI18n } from '../i18n';
 import { hubFetch } from '../lib/hub-auth';
-import { ChromeButton } from '../ui';
+import { ChromeButton, InertLayer, useLiveAnnouncer } from '../ui';
 import {
   BOOTSTRAP_TRY_MISSIONS,
   DAWN_ABYSS_GREETING_BEAT_MS,
@@ -624,6 +625,8 @@ export interface SpiritOrbDockProps {
   liveUserCaption?: LiveVoiceCaption | null;
   liveAssistantCaption?: LiveVoiceCaption | null;
   liveVoiceError?: string | null;
+  liveAudioPlaybackBlocked?: boolean;
+  onResumeBlockedAudio?: () => Promise<boolean> | void;
   liveVoiceModel?: PreferredLiveVoiceModel;
   liveTurnTranscript?: LiveVoiceTurnTranscript | null;
   liveVisualOutput?: LiveVoiceVisualOutput | null;
@@ -691,6 +694,8 @@ export function SpiritOrbDock({
   liveUserCaption: controlledLiveUserCaption,
   liveAssistantCaption: controlledLiveAssistantCaption,
   liveVoiceError: controlledLiveVoiceError,
+  liveAudioPlaybackBlocked: controlledLiveAudioPlaybackBlocked,
+  onResumeBlockedAudio,
   subtitleStyle: controlledSubtitleStyle,
   useSubtitlePortal = true,
   onToggleLiveVoice,
@@ -709,7 +714,8 @@ export function SpiritOrbDock({
   onOpenAgentSettings,
   onOpenSystemSettings,
 }: SpiritOrbDockProps) {
-  const { t, locale } = useI18n();
+  const { t, locale, formatNumber } = useI18n();
+  const dormantTipId = useId();
   const reducedMotion = useReducedMotion();
   const spatialDeliverables = useSpatialDeliverables();
   const orbDefaultInteraction = useOrbDefaultInteraction();
@@ -1157,6 +1163,15 @@ export function SpiritOrbDock({
       : liveVoice.assistantCaption;
   const effectiveLiveVoiceError =
     controlledLiveVoiceError !== undefined ? controlledLiveVoiceError : liveVoice.error;
+  const effectivePlaybackBlocked =
+    controlledLiveAudioPlaybackBlocked ?? liveVoice.playbackBlocked;
+  const handleResumeBlockedAudio = useCallback(() => {
+    if (onResumeBlockedAudio) {
+      void onResumeBlockedAudio();
+      return;
+    }
+    void liveVoice.resumeBlockedAudio();
+  }, [liveVoice, onResumeBlockedAudio]);
   const [dismissedVoiceError, setDismissedVoiceError] = useState<string | null>(null);
   const [voiceWakePulseSeq, setVoiceWakePulseSeq] = useState<number>(() =>
     effectiveLiveVoiceActive ? 1 : 0,
@@ -1240,6 +1255,8 @@ export function SpiritOrbDock({
   const seenErroredToolIdsRef = useRef<Set<string>>(new Set());
   const transientErrTimerRef = useRef<number | null>(null);
   const hoverLeaveTimerRef = useRef<number | null>(null);
+  const orbClusterRef = useRef<HTMLDivElement | null>(null);
+  const orbBtnRef = useRef<HTMLButtonElement | null>(null);
 
   const scheduleHoverOpen = useCallback(() => {
     if (hoverLeaveTimerRef.current !== null && typeof window !== 'undefined') {
@@ -1259,6 +1276,12 @@ export function SpiritOrbDock({
     }
     hoverLeaveTimerRef.current = window.setTimeout(() => {
       hoverLeaveTimerRef.current = null;
+      if (
+        typeof document !== 'undefined' &&
+        orbClusterRef.current?.contains(document.activeElement)
+      ) {
+        return;
+      }
       setOrbHovered(false);
     }, 160);
   }, []);
@@ -2080,7 +2103,7 @@ export function SpiritOrbDock({
         const bubbleLabel =
           trimmed ||
           (snippets.length > 0
-            ? t('managed.orb.pastedTextChip', { count: totalSnippetChars.toLocaleString() })
+            ? t('managed.orb.pastedTextChip', { count: formatNumber(totalSnippetChars) })
             : readyFiles.length > 0
               ? readyFiles.map((f) => f.name).join(', ')
               : t('managed.orb.imagePromptFallback'));
@@ -2327,6 +2350,48 @@ export function SpiritOrbDock({
     stage !== 'panel' &&
     Boolean(latestSidecar && latestSidecar.queryId !== dismissedSidecarId) &&
     !(effectiveBackdropOccluded && latestSidecar?.status === 'completed');
+
+  const { announce } = useLiveAnnouncer();
+  const lastAnnouncedSidecarKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!showOverheadSidecarCard || !latestSidecar) {
+      if (!latestSidecar) {
+        lastAnnouncedSidecarKeyRef.current = null;
+      }
+      return;
+    }
+
+    if (latestSidecar.status === 'failed') {
+      const key = `${latestSidecar.queryId}:failed`;
+      if (lastAnnouncedSidecarKeyRef.current === key) return;
+      lastAnnouncedSidecarKeyRef.current = key;
+      announce(latestSidecar.error || t('managed.status.error'), {
+        politeness: 'assertive',
+        dedupeKey: `sidecar:error:${latestSidecar.queryId}`,
+      });
+      return;
+    }
+
+    const trimmedAnswer = latestSidecar.answer?.trim() ?? '';
+    if (latestSidecar.status === 'completed' && trimmedAnswer) {
+      const key = `${latestSidecar.queryId}:completed`;
+      if (lastAnnouncedSidecarKeyRef.current === key) return;
+      lastAnnouncedSidecarKeyRef.current = key;
+      announce(trimmedAnswer, {
+        politeness: 'polite',
+        dedupeKey: `sidecar:answer:${latestSidecar.queryId}`,
+      });
+    }
+  }, [
+    announce,
+    latestSidecar?.answer,
+    latestSidecar?.error,
+    latestSidecar?.queryId,
+    latestSidecar?.status,
+    showOverheadSidecarCard,
+    t,
+  ]);
 
   const showCapsuleAttachments =
     stage === 'capsule' &&
@@ -2760,6 +2825,27 @@ export function SpiritOrbDock({
           </div>
         ) : null}
 
+        {/* One-click audio unlock CTA when browser autoplay policy blocks remote WebRTC playback */}
+        {stage === 'orb' && effectiveLiveVoiceActive && effectivePlaybackBlocked && !dragOffset ? (
+          <div
+            className="hi0-spirit-dock__voice-alert hi0-spirit-dock__voice-alert--audio-unlock"
+            data-placement={safePoint.verticalZone === 'top' ? 'bottom' : 'top'}
+            data-halign={safePoint.horizontalAlign}
+            role="alert"
+          >
+            <span className="hi0-spirit-dock__voice-alert-text">
+              {t('managed.voice.audioBlockedHint')}
+            </span>
+            <ChromeButton
+              type="button"
+              className="hi0-spirit-live-caption__cta"
+              onClick={handleResumeBlockedAudio}
+            >
+              {t('managed.voice.enableAudio')}
+            </ChromeButton>
+          </div>
+        ) : null}
+
         {/* Hardware mic/key error toast ONLY when voice connection failed (zero clutter during normal voice/idle) */}
         {stage === 'orb' && !effectiveLiveVoiceActive && visibleVoiceError && !dragOffset ? (
           <div
@@ -2944,7 +3030,7 @@ export function SpiritOrbDock({
                     <FileText size={11.5} aria-hidden="true" />
                     <span className="hi0-spirit-file-chip__name tabular-nums">
                       {t('managed.orb.pastedTextChip', {
-                        count: snippet.charCount.toLocaleString(),
+                        count: formatNumber(snippet.charCount),
                       })}
                     </span>
                     <button
@@ -3120,7 +3206,7 @@ export function SpiritOrbDock({
           data-stage={stage}
           data-tone={isAbyssOrRevealing ? 'dark' : isLightOrb ? 'light' : 'dark'}
           data-busy={isRunning}
-          aria-label="Hi0 Agent"
+          aria-label={t('managed.orb.agentAria')}
           style={
             stage === 'orb' && dragOffset && !isAbyssOrRevealing
               ? { transform: `translate3d(${dragOffset.x}px, ${dragOffset.y}px, 0)` }
@@ -3135,6 +3221,7 @@ export function SpiritOrbDock({
           <AnimatePresence mode="wait" initial={false}>
             {stage === 'orb' ? (
               <m.div
+                ref={orbClusterRef}
                 key="spirit-orb-cluster"
                 className="hi0-spirit-orb-cluster"
                 data-dormant={!configured ? 'true' : undefined}
@@ -3158,6 +3245,7 @@ export function SpiritOrbDock({
                 !isAbyssOrRevealing &&
                 (!configured || !effectiveLiveVoiceActive) ? (
                   <div
+                    id={dormantTipId}
                     className="hi0-spirit-dock__hover-tip"
                     role="tooltip"
                     data-placement={safePoint.tooltipPlacement}
@@ -3208,9 +3296,19 @@ export function SpiritOrbDock({
                 ) : null}
 
                 <button
+                  ref={orbBtnRef}
                   type="button"
                   className="hi0-spirit-orb-btn"
                   aria-pressed={configured ? effectiveLiveVoiceActive : undefined}
+                  aria-describedby={
+                    orbHovered &&
+                    !dragOffset &&
+                    !visibleVoiceError &&
+                    !isAbyssOrRevealing &&
+                    (!configured || !effectiveLiveVoiceActive)
+                      ? dormantTipId
+                      : undefined
+                  }
                   aria-label={
                     !configured
                       ? t('managed.orb.dormantWakeAria')
@@ -3240,56 +3338,62 @@ export function SpiritOrbDock({
                 </button>
 
                 {/* Resting satellite controls on configured desktops: Keyboard (`⌘K`) + System Settings (`⌘,`) */}
-                {configured && !dragOffset && !isAbyssOrRevealing ? (
-                  <button
-                    type="button"
-                    className="hi0-spirit-orb-kbd-trigger"
-                    data-satellite="keyboard"
-                    data-side={microKeyboardSide}
-                    data-slot="0"
-                    data-visible={String(!effectiveLiveVoiceActive || orbHovered)}
-                    data-resting={!effectiveLiveVoiceActive && !orbHovered ? 'true' : undefined}
-                    aria-label={t('managed.orb.typeTriggerAria')}
-                    title={t('managed.orb.typeTriggerAria')}
-                    onFocus={scheduleHoverOpen}
-                    onBlur={scheduleHoverClose}
-                    onPointerDown={(ev) => ev.stopPropagation()}
-                    onClick={(ev) => {
-                      ev.stopPropagation();
-                      setStage('capsule');
-                    }}
-                  >
-                    <Keyboard size={15} strokeWidth={1.8} aria-hidden="true" />
-                  </button>
-                ) : null}
-
                 {!dragOffset && !isAbyssOrRevealing ? (
-                  <button
-                    type="button"
-                    className="hi0-spirit-orb-settings-trigger"
-                    data-satellite="settings"
-                    data-side={settingsSatelliteSide}
-                    data-slot={settingsSatelliteSlot}
-                    data-visible={String((configured && !effectiveLiveVoiceActive) || orbHovered)}
-                    data-resting={
-                      configured && !effectiveLiveVoiceActive && !orbHovered ? 'true' : undefined
-                    }
-                    aria-label={t('managed.orb.settingsTriggerAria')}
-                    title={t('managed.orb.settingsTriggerAria')}
-                    onFocus={scheduleHoverOpen}
-                    onBlur={scheduleHoverClose}
-                    onPointerDown={(ev) => ev.stopPropagation()}
-                    onClick={(ev) => {
-                      ev.stopPropagation();
-                      if (onOpenSystemSettings) {
-                        onOpenSystemSettings();
-                      } else {
-                        onOpenAgentSettings();
-                      }
-                    }}
+                  <InertLayer
+                    active={!((configured && !effectiveLiveVoiceActive) || orbHovered)}
+                    fallbackFocusRef={orbBtnRef}
+                    className="hi0-spirit-orb-satellites"
                   >
-                    <Settings size={15} strokeWidth={1.8} aria-hidden="true" />
-                  </button>
+                    {configured ? (
+                      <button
+                        type="button"
+                        className="hi0-spirit-orb-kbd-trigger"
+                        data-satellite="keyboard"
+                        data-side={microKeyboardSide}
+                        data-slot="0"
+                        data-visible={String(!effectiveLiveVoiceActive || orbHovered)}
+                        data-resting={!effectiveLiveVoiceActive && !orbHovered ? 'true' : undefined}
+                        aria-label={t('managed.orb.typeTriggerAria')}
+                        title={t('managed.orb.typeTriggerAria')}
+                        onFocus={scheduleHoverOpen}
+                        onBlur={scheduleHoverClose}
+                        onPointerDown={(ev) => ev.stopPropagation()}
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          setStage('capsule');
+                        }}
+                      >
+                        <Keyboard size={15} strokeWidth={1.8} aria-hidden="true" />
+                      </button>
+                    ) : null}
+
+                    <button
+                      type="button"
+                      className="hi0-spirit-orb-settings-trigger"
+                      data-satellite="settings"
+                      data-side={settingsSatelliteSide}
+                      data-slot={settingsSatelliteSlot}
+                      data-visible={String((configured && !effectiveLiveVoiceActive) || orbHovered)}
+                      data-resting={
+                        configured && !effectiveLiveVoiceActive && !orbHovered ? 'true' : undefined
+                      }
+                      aria-label={t('managed.orb.settingsTriggerAria')}
+                      title={t('managed.orb.settingsTriggerAria')}
+                      onFocus={scheduleHoverOpen}
+                      onBlur={scheduleHoverClose}
+                      onPointerDown={(ev) => ev.stopPropagation()}
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        if (onOpenSystemSettings) {
+                          onOpenSystemSettings();
+                        } else {
+                          onOpenAgentSettings();
+                        }
+                      }}
+                    >
+                      <Settings size={15} strokeWidth={1.8} aria-hidden="true" />
+                    </button>
+                  </InertLayer>
                 ) : null}
               </m.div>
             ) : stage === 'capsule' ? (
@@ -3489,7 +3593,7 @@ export function SpiritOrbDock({
                           <FileText size={11.5} aria-hidden="true" />
                           <span className="hi0-spirit-file-chip__name tabular-nums">
                             {t('managed.orb.pastedTextChip', {
-                              count: snippet.charCount.toLocaleString(),
+                              count: formatNumber(snippet.charCount),
                             })}
                           </span>
                           <button

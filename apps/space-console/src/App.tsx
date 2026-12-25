@@ -3642,7 +3642,6 @@ export function App() {
     <IntelligentUiActionProvider handlers={intelligentUiActions}>
     <div
       className="hi0-desktop-root"
-      aria-label="Hi0 Computer workspace"
       data-agent-active={agentActive}
       data-agent-stage={agentStageMode}
       data-agent-working={agentWorking}
@@ -3675,6 +3674,7 @@ export function App() {
         id={setupModalOpen ? undefined : 'hi0-main-content'}
         role={setupModalOpen ? undefined : 'main'}
         className="hi0-desktop-main"
+        aria-label={setupModalOpen ? undefined : 'Hi0 Computer workspace'}
         tabIndex={setupModalOpen ? undefined : -1}
         aria-hidden={setupModalOpen || undefined}
         inert={setupModalOpen ? true : undefined}
@@ -4299,7 +4299,7 @@ export function App() {
                 </button>
               </Tooltip>
               <ChromeButton
-                className="hi0-dock__item-menu"
+                className="hi0-dock__item-menu hi0-icon-hit-24"
                 aria-label={t('dock.itemMenuAria', { title })}
                 aria-haspopup="menu"
                 title={t('dock.itemMenuAria', { title })}
@@ -4418,7 +4418,7 @@ export function App() {
               </Tooltip>
               {!exiting ? (
                 <ChromeButton
-                  className="hi0-dock__item-menu"
+                  className="hi0-dock__item-menu hi0-icon-hit-24"
                   aria-label={t('dock.itemMenuAria', { title })}
                   aria-haspopup="menu"
                   title={t('dock.itemMenuAria', { title })}
@@ -4780,7 +4780,7 @@ export function App() {
               }}
               onAgentChanged={() => {
                 void refreshMcpClients();
-                void managedAgent.refreshStatus();
+                return managedAgent.refreshStatus();
               }}
               onComplete={() => {
                 try {

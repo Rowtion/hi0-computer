@@ -570,10 +570,14 @@ run_as_user_check() {
 }
 
 can_rw_dir() {
+  # Intentional: $1 is expanded inside the inner /bin/sh -c
+  # shellcheck disable=SC2016
   run_as_user_check "$1" /bin/sh -c 'test -r "$1" && test -w "$1" && test -x "$1"' -- "$2" >/dev/null 2>&1
 }
 
 can_rx_dir() {
+  # Intentional: $1 is expanded inside the inner /bin/sh -c
+  # shellcheck disable=SC2016
   run_as_user_check "$1" /bin/sh -c 'test -r "$1" && test -x "$1"' -- "$2" >/dev/null 2>&1
 }
 
@@ -603,6 +607,8 @@ if [ -d /workspace/input ] && [ ! -L /workspace/input ] && path_has_no_symlinks 
 fi
 
 _ws_fast_ok=0
+# Intentional: $1/$2/$3 in elif are expanded inside the inner /bin/sh -c
+# shellcheck disable=SC2016
 if [ "$_ws_dl_ok" = "0" ] && [ "$_ws_out_ok" = "0" ] && [ "$_ws_in_ok" = "0" ]; then
   _ws_fast_ok=1
 elif run_as_user_check guiuser /bin/sh -c '
@@ -655,8 +661,8 @@ if [ -d /usr/lib/wsl/lib ]; then
   fi
   if [ "$_wsl_ldconf_changed" = "1" ] \
     || [ ! -s /etc/ld.so.cache ] \
-    || [ /etc/ld.so.conf.d/hi0-wsl-gpu.conf -nt /etc/ld.so.cache ] \
-    || [ /usr/lib/wsl/lib -nt /etc/ld.so.cache ]; then
+    || [ -n "$(find /etc/ld.so.conf.d/hi0-wsl-gpu.conf -prune -newer /etc/ld.so.cache 2>/dev/null)" ] \
+    || [ -n "$(find /usr/lib/wsl/lib -prune -newer /etc/ld.so.cache 2>/dev/null)" ]; then
     ldconfig >/dev/null 2>&1 || true
   fi
 fi

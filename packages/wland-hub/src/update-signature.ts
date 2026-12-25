@@ -75,7 +75,8 @@ export function generateUpdateSigningKeyPair(): GeneratedUpdateSigningKeyPair {
 function parseEd25519PublicKey(input: string): KeyObject {
   const trimmed = input.trim();
   if (trimmed.includes('BEGIN PUBLIC KEY')) {
-    return createPublicKey({ key: trimmed, format: 'pem', type: 'spki' });
+    const normalizedPem = trimmed.includes('\\n') ? trimmed.replace(/\\n/g, '\n') : trimmed;
+    return createPublicKey({ key: normalizedPem, format: 'pem', type: 'spki' });
   }
   const derOrRaw = Buffer.from(trimmed, 'base64');
   const spki =
@@ -86,7 +87,8 @@ function parseEd25519PublicKey(input: string): KeyObject {
 function parseEd25519PrivateKey(input: string): KeyObject {
   const trimmed = input.trim();
   if (trimmed.includes('BEGIN PRIVATE KEY')) {
-    return createPrivateKey({ key: trimmed, format: 'pem', type: 'pkcs8' });
+    const normalizedPem = trimmed.includes('\\n') ? trimmed.replace(/\\n/g, '\n') : trimmed;
+    return createPrivateKey({ key: normalizedPem, format: 'pem', type: 'pkcs8' });
   }
   const der = Buffer.from(trimmed, 'base64');
   return createPrivateKey({ key: der, format: 'der', type: 'pkcs8' });
