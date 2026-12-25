@@ -137,6 +137,7 @@ import {
 import { createConnectorRouteController } from './routes/connector-routes.js';
 import { createManagedAgentRouteController } from './routes/managed-agent-routes.js';
 import { GeminiKeyVault, type GeminiKeyVaultOptions } from './gemini-key-vault.js';
+import { ProviderSecretVault } from './provider-secret-vault.js';
 import { createGeminiKeyRouteController } from './routes/gemini-key-routes.js';
 import {
   createManagedLiveWebSocketController,
@@ -2673,6 +2674,11 @@ export async function createHubServer(options: HubServerOptions = {}) {
     baseDataDir: options.baseDataDir,
     ...options.geminiKeyVaultOptions,
   });
+  const providerSecretVault = new ProviderSecretVault({
+    baseDataDir: options.baseDataDir,
+    geminiKeyVault,
+    ...options.geminiKeyVaultOptions,
+  });
 
   const managedAgentHost = createManagedAgentHost({
     baseDataDir: options.baseDataDir, workspaceDir: options.workspaceDir, autoYieldOnAgentTask,
@@ -2710,7 +2716,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       });
     },
     backend: options.managedAgentBackend, defaultBackendHooks: options.managedAgentHooks,
-    secretStore: geminiKeyVault.toProviderSecretStore(),
+    secretStore: providerSecretVault.toProviderSecretStore(),
     sharedCapabilities: hubSharedCapabilities.registry,
     extraTools: [...connectorSubsystem.agentTools, hi0SystemSettingsTool],
   });

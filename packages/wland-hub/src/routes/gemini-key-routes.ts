@@ -116,12 +116,15 @@ export function createGeminiKeyRouteController(
         sendJson(res, 500, {
           ok: false,
           code: fallbackCode,
-          error: 'Failed to save the Gemini API key to the local credential vault.',
+          error:
+            'Unable to save your Gemini API key to secure storage. Check disk space and permissions for the Hi0 data directory, then try again.',
         });
         return true;
       }
 
-      // Synchronize managed agent provider metadata (session-store routes gemini key through vault, never plaintext SQLite)
+      // Synchronize managed agent provider metadata (GeminiKeyVault.setKey deduplicates
+      // identical writes so passing apiKey here performs zero extra native helper calls
+      // while keeping in-memory test/hook hosts configured).
       try {
         await host.updateProviderConfig({
           provider: 'gemini',

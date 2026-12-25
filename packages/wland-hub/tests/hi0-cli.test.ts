@@ -288,6 +288,23 @@ test('runDoctor returns fail on old Node or missing runtime and respects --stric
       fetchFn: failingFetch,
     });
     assert.equal(strictWarnRes.exitCode, 1);
+
+    // Detected but unconnected clients should reference the current AI Apps & Connections tab name
+    mkdirSync(join(home, '.codex'), { recursive: true });
+    const unconnectedReport = await runDoctor({
+      platform: 'darwin',
+      arch: 'arm64',
+      nodeVersion: 'v22.14.0',
+      homeDir: home,
+      env: {},
+      execFn: warnOnlyExec,
+      fetchFn: failingFetch,
+    });
+    const mcpCheck = unconnectedReport.checks.find((c) => c.id === 'mcp-clients');
+    assert.ok(mcpCheck);
+    assert.equal(mcpCheck.status, 'warn');
+    assert.match(mcpCheck.advice ?? '', /Settings -> AI Apps & Connections/);
+    assert.doesNotMatch(mcpCheck.advice ?? '', /AI Users & Connections/);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
