@@ -266,6 +266,79 @@ jobs:
             Write-Host "Using Inno Setup compiler on PATH: $($iscc.Source)"
           }
 
+      - name: Configure optional Windows Authenticode signing
+        shell: pwsh
+        env:
+          WINDOWS_SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
+          WINDOWS_SIGN_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGN_PFX_PASSWORD }}
+          WINDOWS_SIGN_TIMESTAMP_URL: ${{ secrets.WINDOWS_SIGN_TIMESTAMP_URL }}
+          HI0_WINDOWS_SIGNER_SUBJECT: ${{ secrets.HI0_WINDOWS_SIGNER_SUBJECT }}
+          HI0_WINDOWS_SIGNER_THUMBPRINT: ${{ secrets.HI0_WINDOWS_SIGNER_THUMBPRINT }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_PFX_BASE64)) {
+            Write-Host 'Windows Authenticode PFX signing secret not configured; proceeding with unsigned Windows build.'
+            exit 0
+          }
+
+          $pfxPath = Join-Path $env:RUNNER_TEMP 'hi0-win-sign.pfx'
+          $pfxBytes = [System.Convert]::FromBase64String(($env:WINDOWS_SIGN_PFX_BASE64 -replace '\s+', ''))
+          [System.IO.File]::WriteAllBytes($pfxPath, $pfxBytes)
+
+          "HI0_WIN_SIGN_PFX=$pfxPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "HI0_TEMP_WIN_PFX=$pfxPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          if (-not [string]::IsNullOrEmpty($env:WINDOWS_SIGN_PFX_PASSWORD)) {
+            $delim = "HI0_EOF_$([guid]::NewGuid().ToString('N'))"
+            @(
+              "HI0_WIN_SIGN_PFX_PASSWORD<<$delim"
+              $env:WINDOWS_SIGN_PFX_PASSWORD
+              $delim
+            ) | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+
+          if (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_TIMESTAMP_URL)) {
+            "HI0_WIN_SIGN_TIMESTAMP_URL=$($env:WINDOWS_SIGN_TIMESTAMP_URL.Trim())" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+
+          $signerSubject = if ($env:HI0_WINDOWS_SIGNER_SUBJECT) { $env:HI0_WINDOWS_SIGNER_SUBJECT.Trim() } else { '' }
+          $signerThumbprint = if ($env:HI0_WINDOWS_SIGNER_THUMBPRINT) { $env:HI0_WINDOWS_SIGNER_THUMBPRINT.Trim().ToUpperInvariant() } else { '' }
+
+          if (-not $signerSubject -and -not $signerThumbprint) {
+            $certs = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2Collection
+            try {
+              $certs.Import(
+                $pfxPath,
+                $env:WINDOWS_SIGN_PFX_PASSWORD,
+                [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::EphemeralKeySet
+              )
+              $leafCert = $certs | Where-Object { $_.HasPrivateKey } | Select-Object -First 1
+              if (-not $leafCert -and $certs.Count -gt 0) {
+                $leafCert = $certs[0]
+              }
+              if ($leafCert) {
+                if ($leafCert.Subject) {
+                  $signerSubject = $leafCert.Subject.Trim()
+                }
+                if ($leafCert.Thumbprint) {
+                  $signerThumbprint = $leafCert.Thumbprint.Trim().ToUpperInvariant()
+                }
+              }
+            } finally {
+              foreach ($c in $certs) {
+                $c.Dispose()
+              }
+            }
+          }
+
+          if ($signerSubject) {
+            "HI0_WINDOWS_SIGNER_SUBJECT=$signerSubject" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+          if ($signerThumbprint) {
+            "HI0_WINDOWS_SIGNER_THUMBPRINT=$signerThumbprint" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+          Write-Host 'Configured temporary Windows Authenticode signing PFX.'
+
       - name: Build self-contained Hi0 Windows installer & portable ZIP
         shell: pwsh
         env:
@@ -277,6 +350,21 @@ jobs:
         if: matrix.arch == 'x64'
         shell: pwsh
         run: pwsh -File scripts/e2e-win-smoke.ps1
+
+      - name: Clean up temporary Windows signing PFX
+        if: always()
+        shell: pwsh
+        run: |
+          $candidates = @(
+            $env:HI0_TEMP_WIN_PFX,
+            $env:HI0_WIN_SIGN_PFX,
+            $(if ($env:RUNNER_TEMP) { Join-Path $env:RUNNER_TEMP 'hi0-win-sign.pfx' } else { $null })
+          ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
+          foreach ($path in $candidates) {
+            if (Test-Path $path) {
+              Remove-Item -Force -Path $path -ErrorAction SilentlyContinue
+            }
+          }
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4

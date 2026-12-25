@@ -1416,6 +1416,59 @@ test('Windows Inno Setup script coordinates Restart Manager shutdown, scoped run
   assert.match(readme, /\{app\}\\runtime/);
 });
 
+test('Windows release pipeline signs installer, uninstaller, and binaries with optional CI PFX secrets and signer pins', () => {
+  const repoRoot = join(import.meta.dirname, '..', '..', '..');
+  const iss = readFileSync(join(repoRoot, 'apps', 'win-installer', 'hi0-setup.iss'), 'utf8');
+  const buildWin = readFileSync(join(repoRoot, 'scripts', 'build-win.ps1'), 'utf8');
+  const smokeWin = readFileSync(join(repoRoot, 'scripts', 'e2e-win-smoke.ps1'), 'utf8');
+  const releaseYml = readFileSync(join(repoRoot, '.github', 'workflows', 'release.yml'), 'utf8');
+  const winRuntimeRs = readFileSync(join(repoRoot, 'apps', 'win-shell', 'src', 'runtime.rs'), 'utf8');
+
+  // 1. hi0-setup.iss conditionally enables SignTool and SignedUninstaller=yes inside [Setup]
+  const setupSectionMatch = iss.match(/\[Setup\]([\s\S]*?)\n\[/);
+  assert.ok(setupSectionMatch, 'expected [Setup] section in hi0-setup.iss');
+  assert.match(
+    setupSectionMatch[1],
+    /#ifdef\s+MySignTool[\s\S]*SignTool=\{#MySignTool\}[\s\S]*SignedUninstaller=yes[\s\S]*#endif/,
+  );
+
+  // 2. build-win.ps1 passes /S and /DMySignTool to ISCC via -SignFile without leaking PFX credentials
+  assert.match(buildWin, /\[string\]\$SignFile\s*=\s*''/);
+  assert.match(buildWin, /'\/fd',\s*'SHA256',\s*'\/tr',\s*\$timestampUrl,\s*'\/td',\s*'SHA256'/);
+  assert.match(buildWin, /Windows Kits\\10\\bin/);
+  assert.match(buildWin, /\/Shi0sign=\$signToolCmd/);
+  assert.match(buildWin, /'\/DMySignTool=hi0sign'/);
+  assert.match(buildWin, /-SignFile `\$f/);
+  // Must not put PFX password or /p directly in the ISCC SignTool command line
+  assert.doesNotMatch(buildWin, /\$signToolCmd\s*=.*HI0_WIN_SIGN_PFX_PASSWORD/);
+  assert.doesNotMatch(buildWin, /\$signToolCmd\s*=.*\/p\b/);
+  // Must not sign the portable ZIP archive itself
+  assert.doesNotMatch(buildWin, /Invoke-AuthenticodeSign\s+-FilePath\s+\$PortableZip/);
+
+  // 3. release.yml package-windows configures optional PFX signing, exports signer pins, and always cleans up PFX
+  const pkgWinMatch = releaseYml.match(/^\s{2}package-windows:([\s\S]*?)^\s{2}publish:/m);
+  assert.ok(pkgWinMatch, 'expected package-windows job in release.yml');
+  const pkgWin = pkgWinMatch[1];
+  assert.match(pkgWin, /WINDOWS_SIGN_PFX_BASE64:\s*\$\{\{\s*secrets\.WINDOWS_SIGN_PFX_BASE64\s*\}\}/);
+  assert.match(pkgWin, /WINDOWS_SIGN_PFX_PASSWORD:\s*\$\{\{\s*secrets\.WINDOWS_SIGN_PFX_PASSWORD\s*\}\}/);
+  assert.match(pkgWin, /HI0_WINDOWS_SIGNER_SUBJECT:\s*\$\{\{\s*secrets\.HI0_WINDOWS_SIGNER_SUBJECT\s*\}\}/);
+  assert.match(pkgWin, /HI0_WINDOWS_SIGNER_THUMBPRINT:\s*\$\{\{\s*secrets\.HI0_WINDOWS_SIGNER_THUMBPRINT\s*\}\}/);
+  assert.match(pkgWin, /HI0_WIN_SIGN_PFX=\$pfxPath/);
+  assert.match(pkgWin, /HI0_WIN_SIGN_PFX_PASSWORD<<\$delim/);
+  assert.match(pkgWin, /if:\s*always\(\)[\s\S]*Remove-Item\s+-Force\s+-Path\s+\$path/);
+
+  // 4. e2e-win-smoke.ps1 verifies Get-AuthenticodeSignature on setup, Hi0.exe, hi0-updater.exe, and unins000.exe when signed
+  assert.match(smokeWin, /function\s+Assert-AuthenticodeSignature/);
+  assert.match(smokeWin, /Get-AuthenticodeSignature\s+-FilePath\s+\$FilePath/);
+  assert.match(smokeWin, /\$sig\.Status\s*-ne\s*'Valid'/);
+  assert.match(smokeWin, /\$sig\.TimeStamperCertificate/);
+  assert.match(smokeWin, /foreach\s*\(\$signedBinary\s+in\s+@\(\$SetupExe,\s*\$Hi0Exe,\s*\$UpdaterExe,\s*\$UninstallExe\)\)/);
+
+  // 5. win-shell forwards compile-time signer pins to wland-hub when not overridden at runtime
+  assert.match(winRuntimeRs, /option_env!\("HI0_WINDOWS_SIGNER_SUBJECT"\)/);
+  assert.match(winRuntimeRs, /option_env!\("HI0_WINDOWS_SIGNER_THUMBPRINT"\)/);
+});
+
 function dirOr(p: string): string {
   return p;
 }
