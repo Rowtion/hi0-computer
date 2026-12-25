@@ -1,6 +1,6 @@
-/* Hi0 HIG 2.0 Tooltip — 8px radius, Cloud & Abyss floating overlay surface */
-.tooltip { --tooltip-y: 4px; z-index: 5300; max-width: 15rem; padding: 5px 10px; border: 1px solid var(--hi0-border-strong, var(--border-strong)); border-radius: var(--radius-sm, 8px); background: var(--hi0-overlay, var(--surface-raised)); color: var(--hi0-ink, var(--foreground)); box-shadow: var(--hi0-shadow-float, var(--shadow-floating)); font-size: var(--text-caption, 12px); font-weight: 500; line-height: 1.35; letter-spacing: 0.005em; transform-origin: var(--radix-tooltip-content-transform-origin); transition: opacity var(--duration-fast) var(--ease-enter), transform var(--duration-fast) var(--ease-enter); }
-.arrow { fill: var(--hi0-overlay, var(--surface-raised)); }
+/* Hi0 Material Design 3 Plain Tooltip — Inverse Surface Pill / Small Rounded Container */
+.tooltip { --tooltip-y: 4px; z-index: 5300; max-width: 15rem; padding: 6px 11px; border: 1px solid var(--md-sys-color-outline-variant, transparent); border-radius: var(--md-sys-shape-corner-sm, 8px); background: var(--md-sys-color-surface-container-highest, var(--hi0-overlay)); color: var(--md-sys-color-on-surface, var(--hi0-ink)); box-shadow: var(--md-sys-elevation-2, var(--hi0-shadow-float)); font-size: var(--text-caption, 12px); font-weight: 500; line-height: 1.35; letter-spacing: 0.1px; transform-origin: var(--radix-tooltip-content-transform-origin); transition: opacity var(--duration-fast) var(--ease-enter), transform var(--duration-fast) var(--ease-enter); }
+.arrow { fill: var(--md-sys-color-surface-container-highest, var(--hi0-overlay)); }
 .tooltip[data-side="bottom"] { --tooltip-y: -3px; }
 @starting-style {
   .tooltip[data-state$="-open"] { opacity: 0; transform: translateY(var(--tooltip-y)) scale(.97); }

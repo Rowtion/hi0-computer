@@ -23,6 +23,7 @@ import {
   mintCustomProfileId,
   normalizeRelayProtocol,
   rememberUserProfileFact,
+  ScheduledTaskStore,
   syncExternalModelCatalog,
   type FxAgentHostTool,
   type FxToolContext,
@@ -31,6 +32,9 @@ import {
   type ManagedHistoryRecallItem,
   type ManagedLiveExecutionSnapshot,
   type ManagedLiveToolActivitySnapshot,
+  type ManagedScheduledCadence,
+  type ManagedScheduledTask,
+  type ManagedScheduledTaskUpsertInput,
   type ManagedSidecarUiSynthesisResult,
   type ManagedStageFrame,
   type ProviderSecretStore,
@@ -609,6 +613,35 @@ export interface ManagedAgentHost {
   getDesktopCustomization(): DesktopCustomizationState;
   updateDesktopCustomization(patch: DesktopCustomizationPatch): DesktopCustomizationState;
   subscribeDesktopCustomization(listener: (state: DesktopCustomizationState) => void): () => void;
+  listScheduledTasks(): ManagedScheduledTask[];
+  upsertScheduledTask(
+    input: Partial<ManagedScheduledTaskUpsertInput> & Record<string, unknown>,
+  ): ManagedScheduledTask | null;
+  setScheduledTaskEnabled(idOrQuery: string, enabled: boolean): ManagedScheduledTask | null;
+  toggleScheduledTaskEnabled(idOrQuery: string): ManagedScheduledTask | null;
+  deleteScheduledTask(idOrQuery: string): ManagedScheduledTask | null;
+  runScheduledTaskNow(idOrQuery: string): Promise<{
+    ok: boolean;
+    task?: ManagedScheduledTask;
+    sessionId?: string;
+    error?: string;
+  }>;
+  executeScheduledTasksTool(input: {
+    action:
+      | 'schedule_task'
+      | 'list_schedules'
+      | 'update_schedule'
+      | 'pause_schedule'
+      | 'resume_schedule'
+      | 'delete_schedule'
+      | 'run_schedule_now';
+    scheduleId?: string;
+    title?: string;
+    prompt?: string;
+    cadence?: ManagedScheduledCadence;
+    scheduleText?: string;
+  }): Promise<Record<string, unknown>>;
+  subscribeScheduledTasks(listener: (tasks: ManagedScheduledTask[]) => void): () => void;
   resolveLiveVoiceCredentials(sessionId?: string): {
     apiKey: string;
     baseUrl?: string;
@@ -2816,11 +2849,158 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     resolveRootDir: () => resolvePrivateHostDataDir(),
   });
   const desktopCustomizationTools = createDesktopCustomizationTools(desktopStore);
+  const scheduledStore = new ScheduledTaskStore({
+    resolveRootDir: () => resolvePrivateHostDataDir(),
+  });
+
+  let hostClosed = false;
+  let scheduledCronInFlight = false;
+
+  const dispatchScheduledTaskRun = async (
+    task: ManagedScheduledTask,
+  ): Promise<{ ok: boolean; task?: ManagedScheduledTask; sessionId?: string; error?: string }> => {
+    if (hostClosed) {
+      return { ok: false, error: 'host_closed' };
+    }
+    if (!backendRef || !backendRef.isConfigured()) {
+      const stamped = scheduledStore.markRun(task.id, Date.now()) ?? task;
+      return { ok: false, task: stamped, error: 'provider_not_configured' };
+    }
+    const snap = deps.arbiter.getSnapshot();
+    if (snap.locked) {
+      return { ok: false, error: 'human_control_locked' };
+    }
+    const session = backendRef.createSession({ title: task.title });
+    const stamped = scheduledStore.markRun(task.id, Date.now(), session.id) ?? task;
+    try {
+      await backendRef.submitInput(session.id, task.prompt, { mode: 'prompt' });
+      backendRef.renameSession(session.id, task.title);
+      return { ok: true, task: stamped, sessionId: session.id };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return { ok: false, task: stamped, sessionId: session.id, error: message };
+    }
+  };
+
+  const runScheduledCronTick = async (): Promise<void> => {
+    if (hostClosed || scheduledCronInFlight) return;
+    if (!backendRef || !backendRef.isConfigured()) return;
+    const snap = deps.arbiter.getSnapshot();
+    if (snap.locked || snap.state === 'AWAITING_HUMAN') return;
+    if (backendRef.listSessions(20).some((s) => s.status === 'running')) return;
+    const due = scheduledStore.findDueTasks(Date.now());
+    if (due.length === 0) return;
+    scheduledCronInFlight = true;
+    try {
+      await dispatchScheduledTaskRun(due[0]!);
+    } finally {
+      scheduledCronInFlight = false;
+    }
+  };
+
+  const scheduledCronTimer = setInterval(() => {
+    void runScheduledCronTick();
+  }, 30_000);
+  scheduledCronTimer.unref?.();
+
+  const executeScheduledTasksToolImpl = async (input: {
+    action:
+      | 'schedule_task'
+      | 'list_schedules'
+      | 'update_schedule'
+      | 'pause_schedule'
+      | 'resume_schedule'
+      | 'delete_schedule'
+      | 'run_schedule_now';
+    scheduleId?: string;
+    title?: string;
+    prompt?: string;
+    cadence?: ManagedScheduledCadence;
+    scheduleText?: string;
+  }): Promise<Record<string, unknown>> => {
+    if (input.action === 'list_schedules') {
+      const tasks = scheduledStore.list();
+      return { ok: true, count: tasks.length, tasks };
+    }
+    if (input.action === 'schedule_task') {
+      const title = input.title?.trim() ?? '';
+      const prompt = input.prompt?.trim() ?? '';
+      if (!title || !prompt) {
+        return {
+          ok: false,
+          error: 'missing_schedule_fields',
+          message: 'schedule_task requires both non-empty `title` and `prompt`.',
+        };
+      }
+      const created = scheduledStore.upsert({
+        ...(input.scheduleId ? { id: input.scheduleId } : {}),
+        title,
+        prompt,
+        cadence: input.cadence ?? 'daily',
+        scheduleText: input.scheduleText ?? '',
+        enabled: true,
+      });
+      if (!created) {
+        return { ok: false, error: 'invalid_schedule_payload' };
+      }
+      return { ok: true, action: 'schedule_task', task: created, tasks: scheduledStore.list() };
+    }
+    if (input.action === 'update_schedule') {
+      const targetKey = input.scheduleId?.trim() || input.title?.trim() || '';
+      const existing = targetKey ? scheduledStore.get(targetKey) : scheduledStore.list()[0] ?? null;
+      if (!existing) {
+        return { ok: false, error: 'schedule_not_found', scheduleId: targetKey };
+      }
+      const updated = scheduledStore.upsert({
+        id: existing.id,
+        title: input.title?.trim() || existing.title,
+        prompt: input.prompt?.trim() || existing.prompt,
+        cadence: input.cadence ?? existing.cadence,
+        scheduleText:
+          input.scheduleText !== undefined ? input.scheduleText : existing.scheduleText,
+        enabled: existing.enabled,
+      });
+      return { ok: true, action: 'update_schedule', task: updated, tasks: scheduledStore.list() };
+    }
+    if (input.action === 'pause_schedule' || input.action === 'resume_schedule') {
+      const targetKey = input.scheduleId?.trim() || input.title?.trim() || '';
+      if (!targetKey) {
+        return { ok: false, error: 'missing_schedule_target' };
+      }
+      const updated = scheduledStore.setEnabled(targetKey, input.action === 'resume_schedule');
+      if (!updated) {
+        return { ok: false, error: 'schedule_not_found', scheduleId: targetKey };
+      }
+      return { ok: true, action: input.action, task: updated, tasks: scheduledStore.list() };
+    }
+    if (input.action === 'delete_schedule') {
+      const targetKey = input.scheduleId?.trim() || input.title?.trim() || '';
+      if (!targetKey) {
+        return { ok: false, error: 'missing_schedule_target' };
+      }
+      const removed = scheduledStore.remove(targetKey);
+      if (!removed) {
+        return { ok: false, error: 'schedule_not_found', scheduleId: targetKey };
+      }
+      return { ok: true, action: 'delete_schedule', deleted: removed, tasks: scheduledStore.list() };
+    }
+    if (input.action === 'run_schedule_now') {
+      const targetKey = input.scheduleId?.trim() || input.title?.trim() || '';
+      const found = targetKey ? scheduledStore.get(targetKey) : null;
+      if (!found) {
+        return { ok: false, error: 'schedule_not_found', scheduleId: targetKey };
+      }
+      const runRes = await dispatchScheduledTaskRun(found);
+      return { ...runRes, action: 'run_schedule_now', tasks: scheduledStore.list() };
+    }
+    return { ok: false, error: 'unsupported_schedule_action' };
+  };
 
   const sharedRegistry =
     deps.sharedCapabilities ??
     createCoreSharedCapabilities({
       getPrivateDataDir: () => resolvePrivateHostDataDir(),
+      scheduledTasks: (input) => executeScheduledTasksToolImpl(input),
       recallHistory: ({ query, days, limit }) =>
         backendRef?.searchHistory?.({
           ...(query ? { query } : {}),
@@ -3225,6 +3405,34 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     subscribeDesktopCustomization(listener) {
       return desktopStore.subscribe(listener);
     },
+    listScheduledTasks() {
+      return scheduledStore.list();
+    },
+    upsertScheduledTask(input) {
+      return scheduledStore.upsert(input);
+    },
+    setScheduledTaskEnabled(idOrQuery, enabled) {
+      return scheduledStore.setEnabled(idOrQuery, enabled);
+    },
+    toggleScheduledTaskEnabled(idOrQuery) {
+      return scheduledStore.toggleEnabled(idOrQuery);
+    },
+    deleteScheduledTask(idOrQuery) {
+      return scheduledStore.remove(idOrQuery);
+    },
+    async runScheduledTaskNow(idOrQuery) {
+      const found = scheduledStore.get(idOrQuery);
+      if (!found) {
+        return { ok: false, error: 'schedule_not_found' };
+      }
+      return await dispatchScheduledTaskRun(found);
+    },
+    async executeScheduledTasksTool(input) {
+      return await executeScheduledTasksToolImpl(input);
+    },
+    subscribeScheduledTasks(listener) {
+      return scheduledStore.subscribe(listener);
+    },
     resolveLiveVoiceCredentials(sessionId) {
       if (backend.resolveLiveVoiceCredentials) {
         return backend.resolveLiveVoiceCredentials(sessionId);
@@ -3294,6 +3502,8 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
         : rememberUserProfileFact(privateDir, input.fact);
     },
     async close() {
+      hostClosed = true;
+      clearInterval(scheduledCronTimer);
       await backend.close();
     },
   };

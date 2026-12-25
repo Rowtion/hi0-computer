@@ -16,6 +16,10 @@ import {
   normalizeClientOrbStyle,
   type AgentOrbStyle,
 } from './orb-style';
+import {
+  applyServerScheduledTasksSnapshot,
+  refreshActivityScheduledTasks,
+} from './activity-sidebar-store';
 import type { Hi0UiDocument } from './intelligent-ui-compiler';
 
 export type {
@@ -158,9 +162,15 @@ function startDesktopSse(): void {
               const jsonText = line.slice(5).trim();
               if (!jsonText) continue;
               try {
-                const parsed = JSON.parse(jsonText) as { type?: string; state?: unknown };
+                const parsed = JSON.parse(jsonText) as {
+                  type?: string;
+                  state?: unknown;
+                  tasks?: unknown;
+                };
                 if (parsed.type === 'desktop.updated' && parsed.state) {
                   applyServerState(parsed.state);
+                } else if (parsed.type === 'schedules.updated' && Array.isArray(parsed.tasks)) {
+                  applyServerScheduledTasksSnapshot(parsed.tasks);
                 }
               } catch {
                 // Ignore malformed frame
@@ -191,10 +201,12 @@ function acquireDesktopLease(): () => void {
   activeLeases += 1;
   if (activeLeases === 1 && typeof window !== 'undefined') {
     void refreshDesktopCustomization();
+    void refreshActivityScheduledTasks();
     startDesktopSse();
     tokenUnsub = onMcpViewerTokenChange(() => {
       stopDesktopSse();
       void refreshDesktopCustomization();
+      void refreshActivityScheduledTasks();
       startDesktopSse();
     });
   }

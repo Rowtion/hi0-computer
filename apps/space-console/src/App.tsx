@@ -43,6 +43,15 @@ import { SpaceIdleHome } from './components/SpaceIdleHome';
 import { extractLiveTailLines, StageLiveStreamStrip } from './components/StageLiveStreamStrip';
 import { DesktopEntryLayer } from './managed-agent/DesktopEntryLayer';
 import { DesktopWidgetLayer } from './managed-agent/DesktopWidgetLayer';
+import { ActivitySidebar } from './managed-agent/ActivitySidebar';
+import {
+  selectActivityTaskCards,
+  setActivitySidebarOpen,
+  useActivityScheduledTasks,
+  useActivitySidebarOpen,
+  type ActivityScheduledTaskItem,
+  type ActivityTaskCardItem,
+} from './managed-agent/activity-sidebar-store';
 import {
   IntelligentUiActionProvider,
   type Hi0UiHostActionHandlers,
@@ -927,11 +936,38 @@ export function App() {
   const [orbRequestedStage, setOrbRequestedStage] = useState<{
     stage: SpiritOrbStage;
     seq: number;
+    prefillDraft?: string;
   } | null>(null);
   const [islandNeedsYouCount, setIslandNeedsYouCount] = useState<number | null>(null);
-  const requestOrbStage = useCallback((stage: SpiritOrbStage) => {
-    setOrbRequestedStage((prev) => ({ stage, seq: (prev?.seq ?? 0) + 1 }));
+  const requestOrbStage = useCallback((stage: SpiritOrbStage, prefillDraft?: string) => {
+    setOrbRequestedStage((prev) => ({
+      stage,
+      seq: (prev?.seq ?? 0) + 1,
+      ...(prefillDraft !== undefined ? { prefillDraft } : {}),
+    }));
   }, []);
+  const activitySidebarOpen = useActivitySidebarOpen();
+  const scheduledTasks = useActivityScheduledTasks();
+  const [activityRequestedFocus, setActivityRequestedFocus] = useState<{
+    taskKey?: string | null;
+    seq: number;
+  } | null>(null);
+  const requestOpenActivitySidebar = useCallback((taskKey?: string | null) => {
+    wlandRef.current?.input.blur();
+    setActivityDrawerOpen(false);
+    setLauncherOpen(false);
+    setActivityRequestedFocus((prev) => ({
+      taskKey: taskKey ?? null,
+      seq: (prev?.seq ?? 0) + 1,
+    }));
+    setActivitySidebarOpen(true);
+  }, []);
+
+  useEffect(() => {
+    if (activitySidebarOpen) {
+      wlandRef.current?.input.blur();
+    }
+  }, [activitySidebarOpen]);
   const connectedAgentCount = mcpClientsSnap.connectedCount + (managedAgent.configured ? 1 : 0);
   const agentStatusLoaded = mcpClientsLoaded && managedAgent.loaded;
 
@@ -2735,7 +2771,7 @@ export function App() {
       const target = ev.target instanceof HTMLElement ? ev.target : null;
       if (
         target?.closest(
-          '.hi0-window, .hi0-browser-win, .hi0-nwin, .hi0-menubar, .hi0-dock, .hi0-spirit-dock, .hi0-edge-sidebar, .hi0-edge-trigger, .hi0-dwidget, .hi0-mb-fullscreen, .hi0-act-fullscreen, .hi0-idle-home__panel, .hi0-live-stream, .hi0-launcher, .hi0-ctx-menu, [role="dialog"]',
+          '.hi0-window, .hi0-browser-win, .hi0-nwin, .hi0-menubar, .hi0-dock, .hi0-spirit-dock, .hi0-m3-activity-sheet, .hi0-m3-activity-trigger, .hi0-m3-menu, .hi0-edge-sidebar, .hi0-edge-trigger, .hi0-dwidget, .hi0-mb-fullscreen, .hi0-act-fullscreen, .hi0-idle-home__panel, .hi0-live-stream, .hi0-launcher, .hi0-ctx-menu, [role="dialog"]',
         )
       ) {
         return;
@@ -2763,7 +2799,7 @@ export function App() {
     const onKeyDown = (ev: KeyboardEvent) => {
       if (isEditable(ev.target) || isEditable(document.activeElement)) return;
       const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-      if (active?.closest('[role="dialog"], .hi0-launcher, .hi0-ctx-menu')) return;
+      if (active?.closest('[role="dialog"], .hi0-launcher, .hi0-ctx-menu, .hi0-m3-menu')) return;
 
       if (fullscreenWindow && ev.altKey && ev.shiftKey && !ev.ctrlKey && !ev.metaKey) {
         if (ev.code === 'KeyD') {
@@ -2792,7 +2828,7 @@ export function App() {
         const targetEl = active ?? (ev.target instanceof HTMLElement ? ev.target : null);
         if (
           targetEl?.closest(
-            '.hi0-window, .hi0-browser-win, .hi0-nwin, .hi0-menubar, .hi0-dock, .hi0-spirit-dock, .hi0-edge-sidebar, .hi0-edge-trigger, .hi0-dwidget, .hi0-mb-fullscreen, .hi0-act-fullscreen, .hi0-idle-home__panel, .hi0-live-stream, .hi0-launcher, .hi0-ctx-menu, [role="dialog"]',
+            '.hi0-window, .hi0-browser-win, .hi0-nwin, .hi0-menubar, .hi0-dock, .hi0-spirit-dock, .hi0-m3-activity-sheet, .hi0-m3-activity-trigger, .hi0-m3-menu, .hi0-edge-sidebar, .hi0-edge-trigger, .hi0-dwidget, .hi0-mb-fullscreen, .hi0-act-fullscreen, .hi0-idle-home__panel, .hi0-live-stream, .hi0-launcher, .hi0-ctx-menu, [role="dialog"]',
           )
         ) {
           return;
@@ -2866,7 +2902,7 @@ export function App() {
         kind: 'builtin',
         installed: true,
         preinstalled: true,
-        running: nativeApps.activity.open,
+        running: nativeApps.activity.open || activitySidebarOpen,
         pid: null,
         pinnedInDock: false,
       });
@@ -2890,7 +2926,7 @@ export function App() {
       });
     }
     return [...base, ...systemEntries];
-  }, [apps, searchQuery, settingsOpen, nativeApps.activity.open, t]);
+  }, [activitySidebarOpen, apps, searchQuery, settingsOpen, nativeApps.activity.open, t]);
 
   const handleLauncherItemActivate = useCallback(
     (appId: string) => {
@@ -2900,7 +2936,7 @@ export function App() {
       if (appId === '__hi0_activity__') {
         setLauncherOpen(false);
         setSearchQuery('');
-        openNativeApp('activity');
+        requestOpenActivitySidebar(null);
         return;
       }
       if (appId === '__hi0_settings__') {
@@ -2911,7 +2947,7 @@ export function App() {
       }
       void launchApp(appId);
     },
-    [controlState, launchApp, openNativeApp],
+    [controlState, launchApp, requestOpenActivitySidebar],
   );
 
   const handleAbortVoiceBootstrapToOnboarding = useCallback(() => {
@@ -3239,15 +3275,14 @@ export function App() {
         managedAgent.stageSession?.title?.trim() ||
         runningHierarchy?.traceTitle?.trim() ||
         t('managed.stage.thinking');
-      const runSilentlyInBackground = silentBackgroundMissionRef.current;
       silentBackgroundMissionRef.current = false;
       setTaskWindowState({
         runId: `${sessionId}:${now}`,
         title: sessionTitle,
         startedAt: now,
         finishedAt: null,
-        visible: !runSilentlyInBackground,
-        minimized: runSilentlyInBackground,
+        visible: false,
+        minimized: true,
       });
     } else if (managedIsRunning && wasRunning) {
       const updatedTitle =
@@ -3287,6 +3322,90 @@ export function App() {
     }
     return null;
   }, [managedAgent.stageSession?.messages]);
+
+  const activityTaskCards = useMemo(
+    () =>
+      selectActivityTaskCards({
+        sessions: managedAgent.sessions,
+        sessionDetails: managedAgent.sessionDetails,
+        streamingBySession: managedAgent.streamingBySession,
+        heartbeatsBySession: managedAgent.heartbeatsBySession,
+        liveHierarchies,
+        activityEntries,
+        outputs: recentOutputs,
+        scheduledTasks,
+        locale,
+        fallbackUntitled: t('activity.managed.untitled'),
+        thinkingLabel: t('managed.stage.thinking'),
+        completedStepLabel: t('activitySidebar.stepEmpty'),
+      }),
+    [
+      activityEntries,
+      liveHierarchies,
+      locale,
+      managedAgent.heartbeatsBySession,
+      managedAgent.sessionDetails,
+      managedAgent.sessions,
+      managedAgent.streamingBySession,
+      recentOutputs,
+      scheduledTasks,
+      t,
+    ],
+  );
+
+  const handleAskAboutTask = useCallback(
+    (card: ActivityTaskCardItem) => {
+      if (typeof window !== 'undefined' && window.innerWidth < 820) {
+        setActivitySidebarOpen(false);
+      }
+      if (card.sessionId) {
+        managedAgent.reopenStageSession(card.sessionId);
+        requestOrbStage('panel', '');
+      } else {
+        void managedAgent.createNewSession();
+        requestOrbStage(
+          'panel',
+          `${t('activitySidebar.askTaskPromptPrefix', { title: card.title })} `,
+        );
+      }
+    },
+    [managedAgent, requestOrbStage, t],
+  );
+
+  const handleRunScheduledTask = useCallback(
+    (item: ActivityScheduledTaskItem) => {
+      void hubFetch(`/api/managed/schedules/${encodeURIComponent(item.id)}/run`, {
+        method: 'POST',
+      })
+        .then(async (res) => {
+          if (res.ok) {
+            const data = (await res.json()) as { ok?: boolean; sessionId?: string };
+            if (data?.ok && data.sessionId) {
+              void managedAgent.refreshStatus();
+              return;
+            }
+          }
+          void managedAgent.sendPrompt(item.prompt, 'prompt', { forceNewSession: true });
+        })
+        .catch(() => {
+          void managedAgent.sendPrompt(item.prompt, 'prompt', { forceNewSession: true });
+        });
+    },
+    [managedAgent],
+  );
+
+  const handleModifyScheduleInChat = useCallback(
+    (item: ActivityScheduledTaskItem) => {
+      if (typeof window !== 'undefined' && window.innerWidth < 820) {
+        setActivitySidebarOpen(false);
+      }
+      requestOrbStage(
+        'panel',
+        `${t('activitySidebar.modifyScheduleDraft', { title: item.title })} `,
+      );
+    },
+    [requestOrbStage, t],
+  );
 
   const handleDrawerOpenNetworkSettings = useCallback(() => {
     openSettingsAt('network');
@@ -3650,14 +3769,12 @@ export function App() {
   }, []);
 
   const handleDrawerExpandWindow = useCallback(() => {
-    setActivityDrawerOpen(false);
-    openNativeApp('activity');
-  }, [openNativeApp]);
+    requestOpenActivitySidebar(null);
+  }, [requestOpenActivitySidebar]);
 
   const handleStreamOpenActivity = useCallback(() => {
-    setActivityDrawerOpen(false);
-    openNativeApp('activity');
-  }, [openNativeApp]);
+    requestOpenActivitySidebar(null);
+  }, [requestOpenActivitySidebar]);
 
   const handleNativeOpenQuickLook = useCallback(
     (
@@ -3728,6 +3845,7 @@ export function App() {
       data-agent-active={agentActive}
       data-agent-stage={agentStageMode}
       data-agent-working={agentWorking}
+      data-activity-sidebar-open={activitySidebarOpen && !embedMode ? 'true' : undefined}
       data-fullscreen={Boolean(fullscreenWindow)}
       data-spatial-overview={browserCanvasSummary.overviewActive ? 'true' : undefined}
       data-revealing={desktopRevealing ? 'true' : undefined}
@@ -3772,6 +3890,7 @@ export function App() {
           <>
             <DesktopEntryLayer
               visible={managedStageBarVisible || voiceBootstrapPhase !== 'inactive'}
+              showTasksCard={false}
               receded={
                 voiceBootstrapPhase === 'abyss' ||
                 browserCanvasSummary.overviewActive ||
@@ -3793,9 +3912,7 @@ export function App() {
               }
               onOpenTaskHistory={(sessionId) => {
                 markOutputsSeen();
-                setActivityDrawerOpen(false);
-                setLauncherOpen(false);
-                openNativeApp('activity', sessionId ? `managed:${sessionId}` : null);
+                requestOpenActivitySidebar(sessionId ? `managed:${sessionId}` : null);
               }}
               onOpenOutputItem={(relPath, siblings, originRect) => {
                 markOutputsSeen();
@@ -3806,6 +3923,45 @@ export function App() {
                 setLauncherOpen(true);
               }}
               onLaunchApp={(app) => handleDockAppClick(app)}
+            />
+
+            <ActivitySidebar
+              visible={managedStageBarVisible || voiceBootstrapPhase !== 'inactive'}
+              receded={
+                voiceBootstrapPhase === 'abyss' ||
+                browserCanvasSummary.overviewActive ||
+                activityFullscreenOpen ||
+                launcherOpen ||
+                Boolean(fullscreenWindow)
+              }
+              open={activitySidebarOpen}
+              onOpenChange={setActivitySidebarOpen}
+              requestedFocus={activityRequestedFocus}
+              cards={activityTaskCards}
+              scheduledTasks={scheduledTasks}
+              sessionDetails={managedAgent.sessionDetails}
+              controlState={controlState}
+              controlLocked={controlLocked}
+              takeoverReason={takeoverReason}
+              blockedNotice={blockedNotice}
+              onDismissBlocked={handleDrawerDismissBlocked}
+              onHandback={handleHandback}
+              onUnlockHuman={handleUnlockHuman}
+              onAnswerQuestion={(requestId, answers, action, sessionId) =>
+                managedAgent.answerQuestion(
+                  requestId,
+                  answers,
+                  action,
+                  sessionId ?? managedPendingQuestion?.sessionId,
+                )
+              }
+              onAskAboutTask={handleAskAboutTask}
+              onRunScheduledTask={handleRunScheduledTask}
+              onModifyScheduleInChat={handleModifyScheduleInChat}
+              onOpenOutputItem={(relPath, siblings, originRect) => {
+                markOutputsSeen();
+                openQuickLook(relPath, siblings, originRect);
+              }}
             />
 
             <DesktopWidgetLayer
@@ -4128,9 +4284,7 @@ export function App() {
           requestOrbStage('panel');
         }}
         onOpenActivity={() => {
-          setActivityDrawerOpen(false);
-          setLauncherOpen(false);
-          openNativeApp('activity', null);
+          requestOpenActivitySidebar(null);
         }}
         onOpenMcpSettings={openDynamicIslandConnect}
         onOpenServiceUrl={(url) => {
@@ -4202,9 +4356,7 @@ export function App() {
         }
         onCreateNewSession={() => managedAgent.createNewSession()}
         onOpenFullActivitySession={(sessionId) => {
-          setActivityDrawerOpen(false);
-          setLauncherOpen(false);
-          openNativeApp('activity', `managed:${sessionId}`);
+          requestOpenActivitySidebar(`managed:${sessionId}`);
         }}
         onOpenAgentSettings={() => openSettingsAt('agent')}
         onOpenSystemSettings={() => setSettingsOpen(true)}

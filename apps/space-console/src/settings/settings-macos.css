@@ -21,38 +21,35 @@
 .hi0-macset-shell {
   --dialog-z-content: calc(var(--z-overlay-settings, 4450) + 1);
   z-index: var(--dialog-z-content);
-  width: min(588px, calc(100vw - 28px));
+  width: min(596px, calc(100vw - 28px));
   height: auto;
   max-height: min(740px, calc(100vh - 64px));
   padding: 0;
-  border-radius: var(--radius-lg);
+  border-radius: var(--md-sys-shape-corner-xl-increased, var(--radius-xl));
   overflow: hidden;
   display: flex;
   flex-direction: column;
-  background: var(--hi0-canvas);
-  border: 1px solid var(--hi0-border-strong);
-  box-shadow: var(--hi0-shadow-float);
-  color: var(--hi0-ink);
-  /* Bridge shared onboarding flow-step tokens (--ob-*) inside Settings (Cloud & Abyss) */
-  --ob-surface: var(--hi0-sunken);
-  --ob-card-bg: var(--hi0-card);
-  --ob-btn-bg: var(--hi0-control);
-  --ob-btn-hover: var(--hi0-control-hover);
-  --ob-btn-border: var(--hi0-border);
-  --ob-text: var(--hi0-ink);
-  --ob-text-strong: var(--hi0-ink-strong);
-  --ob-text-dim: var(--hi0-ink-secondary);
-  --ob-text-muted: var(--hi0-ink-tertiary);
-  --ob-blue: var(--hi0-accent);
+  background: var(--md-sys-color-surface, var(--hi0-canvas));
+  border: 1px solid var(--md-sys-color-outline-variant, var(--hi0-border-subtle));
+  box-shadow: var(--md-sys-elevation-3, var(--hi0-shadow-float));
+  color: var(--md-sys-color-on-surface, var(--hi0-ink));
+  /* Bridge shared onboarding flow-step tokens (--ob-*) inside Settings onto Material Design 3 */
+  --ob-surface: var(--md-sys-color-surface-container, var(--hi0-sunken));
+  --ob-card-bg: var(--md-sys-color-surface-container-low, var(--hi0-card));
+  --ob-btn-bg: var(--md-sys-color-surface-container-high, var(--hi0-control));
+  --ob-btn-hover: var(--md-sys-color-surface-container-highest, var(--hi0-control-hover));
+  --ob-btn-border: var(--md-sys-color-outline-variant, var(--hi0-border-subtle));
+  --ob-text: var(--md-sys-color-on-surface, var(--hi0-ink));
+  --ob-text-strong: var(--md-sys-color-on-surface, var(--hi0-ink-strong));
+  --ob-text-dim: var(--md-sys-color-on-surface-variant, var(--hi0-ink-secondary));
+  --ob-text-muted: var(--md-sys-color-on-surface-variant, var(--hi0-ink-tertiary));
+  --ob-blue: var(--md-sys-color-primary, var(--hi0-accent));
   --ob-blue-hover: var(--hi0-accent-hover);
-  --ob-blue-soft: var(--hi0-accent-soft);
-  --ob-green: var(--hi0-success);
-  --ob-danger: var(--hi0-danger);
-  --ob-iridescent: var(
-    --hi0-iridescent,
-    linear-gradient(120deg, #42b9ff 0%, #7f9cff 28%, #d78bf9 56%, #f89ec4 80%, #66d2ff 100%)
-  );
-  --ob-ease: var(--ease-standard, cubic-bezier(0.22, 1, 0.36, 1));
+  --ob-blue-soft: var(--md-sys-color-primary-container, var(--hi0-accent-soft));
+  --ob-green: var(--md-sys-color-tertiary, var(--hi0-success));
+  --ob-danger: var(--md-sys-color-error, var(--hi0-danger));
+  --ob-iridescent: var(--hi0-iridescent);
+  --ob-ease: var(--md-sys-motion-easing-standard, var(--ease-standard));
 }
 
 @keyframes hi0-macset-fade {
@@ -88,22 +85,16 @@
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme='light']) .hi0-macset-shell {
-    background: var(--hi0-card, #0b0e13);
-    border: 1px solid var(--hi0-border-strong);
-    box-shadow:
-      inset 0 1px 0 rgb(196 226 248 / 9%),
-      0 20px 56px rgb(0 0 0 / 78%),
-      0 42px 96px rgb(0 0 0 / 88%);
+    background: var(--md-sys-color-surface, var(--hi0-card));
+    border: 1px solid var(--md-sys-color-outline-variant, var(--hi0-border-subtle));
+    box-shadow: var(--md-sys-elevation-3, var(--hi0-shadow-float));
   }
 }
 
 :root[data-theme='dark'] .hi0-macset-shell {
-  background: var(--hi0-card, #0b0e13);
-  border: 1px solid var(--hi0-border-strong);
-  box-shadow:
-    inset 0 1px 0 rgb(196 226 248 / 9%),
-    0 20px 56px rgb(0 0 0 / 78%),
-    0 42px 96px rgb(0 0 0 / 88%);
+  background: var(--md-sys-color-surface, var(--hi0-card));
+  border: 1px solid var(--md-sys-color-outline-variant, var(--hi0-border-subtle));
+  box-shadow: var(--md-sys-elevation-3, var(--hi0-shadow-float));
 }
 
 .hi0-macset-shell:focus {
@@ -129,15 +120,15 @@
   font-family: var(--font-ui);
 }
 
-/* Left Architectural Sidebar Rail */
+/* Left Material Design 3 Navigation Rail */
 .hi0-macset__sidebar {
   display: flex;
   flex-direction: column;
   gap: 14px;
   height: 100%;
   padding: 14px 12px 16px;
-  background: var(--hi0-sidebar);
-  border-right: 1px solid var(--hi0-border);
+  background: var(--md-sys-color-surface-container-low, var(--hi0-sidebar));
+  border-right: 1px solid var(--md-sys-color-outline-variant, var(--hi0-border-subtle));
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -148,11 +139,11 @@
   align-items: center;
   gap: 10px;
   width: 100%;
-  padding: 9px 10px;
-  border-radius: 11px;
-  border: 1px solid var(--hi0-border);
-  background: var(--hi0-card);
-  color: var(--hi0-ink);
+  padding: 9px 12px;
+  border-radius: var(--md-sys-shape-corner-lg);
+  border: 1px solid transparent;
+  background: var(--md-sys-color-surface-container, var(--hi0-card));
+  color: var(--md-sys-color-on-surface, var(--hi0-ink));
   text-align: left;
   cursor: pointer;
   transition:
@@ -161,35 +152,33 @@
 }
 
 .hi0-macset__account-card:hover {
-  border-color: var(--hi0-border-strong);
-  background: var(--hi0-control-hover);
+  background: var(--md-sys-color-surface-container-high, var(--hi0-control-hover));
 }
 
 .hi0-macset__account-card[data-active='true'] {
-  border-color: color-mix(in oklab, var(--hi0-accent) 44%, var(--hi0-border));
-  background: color-mix(in oklab, var(--hi0-accent-soft) 55%, var(--hi0-card));
+  background: var(--md-sys-color-secondary-container, var(--hi0-accent-soft));
+  color: var(--md-sys-color-on-secondary-container, var(--hi0-ink-strong));
 }
 
 .hi0-macset__account-card:focus-visible {
-  outline: 2px solid var(--hi0-accent);
-  outline-offset: 2px;
+  outline: var(--hi0-focus-ring-width) solid var(--hi0-focus-ring);
+  outline-offset: var(--hi0-focus-ring-offset);
 }
 
 .hi0-macset__account-mark {
   width: 32px;
   height: 32px;
-  border-radius: 9px;
-  background: var(--hi0-sunken);
-  border: 1px solid var(--hi0-border);
-  color: var(--hi0-ink-strong);
+  border-radius: var(--md-sys-shape-corner-full);
+  background: var(--md-sys-color-surface-container-high, var(--hi0-sunken));
+  border: 0;
+  color: var(--md-sys-color-on-surface, var(--hi0-ink-strong));
   display: grid;
   place-items: center;
   flex-shrink: 0;
-  transition: border-color 130ms var(--ease-standard);
 }
 
 .hi0-macset__account-card[data-active='true'] .hi0-macset__account-mark {
-  border-color: color-mix(in oklab, var(--hi0-accent) 32%, var(--hi0-border));
+  background: color-mix(in oklab, var(--md-sys-color-on-secondary-container) 12%, transparent);
 }
 
 .hi0-macset__account-copy {
@@ -283,16 +272,16 @@
   position: relative;
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 10px;
   width: 100%;
-  min-height: 34px;
-  padding: 6px 10px;
+  min-height: 36px;
+  padding: 6px 14px;
   border: 0;
-  border-radius: 9px;
+  border-radius: var(--md-sys-shape-corner-full);
   background: transparent;
   font-size: 13px;
-  font-weight: 490;
-  color: var(--hi0-ink-secondary);
+  font-weight: 500;
+  color: var(--md-sys-color-on-surface-variant, var(--hi0-ink-secondary));
   text-align: left;
   cursor: pointer;
   box-sizing: border-box;
@@ -300,45 +289,39 @@
 }
 
 .hi0-macset__nav-item:hover:not([data-active='true']) {
-  color: var(--hi0-ink-strong);
-  background: var(--hi0-control-hover);
+  color: var(--md-sys-color-on-surface, var(--hi0-ink-strong));
+  background: color-mix(in oklab, var(--md-sys-color-on-surface, var(--hi0-ink)) 8%, transparent);
 }
 
 .hi0-macset__nav-item[data-active='true'] {
-  background: var(--hi0-card);
-  color: var(--hi0-ink-strong);
-  font-weight: 580;
-  box-shadow:
-    0 1px 2px rgba(17, 19, 24, 0.06),
-    inset 0 0 0 1px var(--hi0-border);
+  background: var(--md-sys-color-secondary-container, var(--hi0-card));
+  color: var(--md-sys-color-on-secondary-container, var(--hi0-ink-strong));
+  font-weight: 500;
+  box-shadow: none;
 }
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme='light']) .hi0-macset__nav-item[data-active='true'] {
-    background: var(--hi0-control);
-    color: var(--hi0-ink-strong);
-    box-shadow:
-      inset 0 1px 0 rgba(196, 226, 248, 0.1),
-      inset 0 0 0 1px var(--hi0-border-strong);
+    background: var(--md-sys-color-secondary-container, var(--hi0-control));
+    color: var(--md-sys-color-on-secondary-container, var(--hi0-ink-strong));
+    box-shadow: none;
   }
 }
 
 :root[data-theme='dark'] .hi0-macset__nav-item[data-active='true'] {
-  background: var(--hi0-control);
-  color: var(--hi0-ink-strong);
-  box-shadow:
-    inset 0 1px 0 rgba(196, 226, 248, 0.1),
-    inset 0 0 0 1px var(--hi0-border-strong);
+  background: var(--md-sys-color-secondary-container, var(--hi0-control));
+  color: var(--md-sys-color-on-secondary-container, var(--hi0-ink-strong));
+  box-shadow: none;
 }
 
 .hi0-macset__nav-badge {
   margin-left: auto;
-  padding: 1px 6px;
-  border-radius: var(--radius-pill, 9999px);
+  padding: 1px 7px;
+  border-radius: var(--md-sys-shape-corner-full);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
-  background: var(--hi0-sunken);
-  color: var(--hi0-ink-secondary);
+  background: var(--md-sys-color-surface-container-high, var(--hi0-sunken));
+  color: var(--md-sys-color-on-surface-variant, var(--hi0-ink-secondary));
 }
 
 .hi0-macset__nav-badge--alert,

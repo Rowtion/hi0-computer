@@ -20,6 +20,8 @@
 
   /* Unified desktop & overlay z-index scale (onboarding: 6000, Windows caption controls: 6200) */
   --hi0-z-dock: 4000;
+  --z-activity-trigger: 4262;
+  --z-activity-sheet: 4265;
   --z-fullscreen-exit: 4270;
   --hi0-z-dock-peek: 4280;
   --hi0-z-fullscreen-activity: 4285;

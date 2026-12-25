@@ -615,6 +615,32 @@ export function runDesignSystemChecks(opts = {}) {
             ['handoff.secondaryInk on surface.card', t.handoff.secondaryInk, t.surface.card, 4.5],
           ]
         : []),
+      ...(t.m3
+        ? [
+            ['m3.onPrimary on m3.primary', t.m3.onPrimary, t.m3.primary, 4.5],
+            ['m3.onPrimaryContainer on m3.primaryContainer', t.m3.onPrimaryContainer, t.m3.primaryContainer, 4.5],
+            ['m3.onSecondary on m3.secondary', t.m3.onSecondary, t.m3.secondary, 4.5],
+            ['m3.onSecondaryContainer on m3.secondaryContainer', t.m3.onSecondaryContainer, t.m3.secondaryContainer, 4.5],
+            ['m3.onTertiary on m3.tertiary', t.m3.onTertiary, t.m3.tertiary, 4.5],
+            ['m3.onTertiaryContainer on m3.tertiaryContainer', t.m3.onTertiaryContainer, t.m3.tertiaryContainer, 4.5],
+            ['m3.onError on m3.error', t.m3.onError, t.m3.error, 4.5],
+            ['m3.onErrorContainer on m3.errorContainer', t.m3.onErrorContainer, t.m3.errorContainer, 4.5],
+            ['m3.onSurface on m3.surface', t.m3.onSurface, t.m3.surface, 4.5],
+            ['m3.onSurface on m3.surfaceContainerLowest', t.m3.onSurface, t.m3.surfaceContainerLowest, 4.5],
+            ['m3.onSurface on m3.surfaceContainerLow', t.m3.onSurface, t.m3.surfaceContainerLow, 4.5],
+            ['m3.onSurface on m3.surfaceContainer', t.m3.onSurface, t.m3.surfaceContainer, 4.5],
+            ['m3.onSurface on m3.surfaceContainerHigh', t.m3.onSurface, t.m3.surfaceContainerHigh, 4.5],
+            ['m3.onSurface on m3.surfaceContainerHighest', t.m3.onSurface, t.m3.surfaceContainerHighest, 4.5],
+            ['m3.onSurfaceVariant on m3.surface', t.m3.onSurfaceVariant, t.m3.surface, 4.5],
+            ['m3.onSurfaceVariant on m3.surfaceContainer', t.m3.onSurfaceVariant, t.m3.surfaceContainer, 4.5],
+            ['m3.onSurfaceVariant on m3.surfaceContainerHigh', t.m3.onSurfaceVariant, t.m3.surfaceContainerHigh, 4.5],
+            ['m3.onSurfaceVariant on m3.surfaceContainerHighest', t.m3.onSurfaceVariant, t.m3.surfaceContainerHighest, 4.5],
+            ['m3.inverseOnSurface on m3.inverseSurface', t.m3.inverseOnSurface, t.m3.inverseSurface, 4.5],
+            ['m3.outline on m3.surface', t.m3.outline, t.m3.surface, 3.0],
+            ['m3.outline on m3.surfaceContainerLowest', t.m3.outline, t.m3.surfaceContainerLowest, 3.0],
+            ['m3.outline on m3.surfaceContainer', t.m3.outline, t.m3.surfaceContainer, 3.0],
+          ]
+        : []),
     ];
 
     for (const [label, fg, bg, min, backdrop] of checks) {
@@ -645,7 +671,24 @@ export function runDesignSystemChecks(opts = {}) {
     }
   }
 
-  // 2. Verify generated artifacts exist and match build-tokens.mjs byte-for-byte (ZERO BYTE DRIFT)
+  // 2. Verify canonical DESIGN.md & generated artifacts exist and match build-tokens.mjs byte-for-byte
+  if (repoRoot === defaultRepoRoot) {
+    const pkgDesignMdPath = resolve(pkgRoot, 'DESIGN.md');
+    const rootDesignMdPath = resolve(repoRoot, 'DESIGN.md');
+    if (!existsSync(pkgDesignMdPath)) {
+      failures.push('[MISSING DESIGN.MD] packages/design-system/DESIGN.md specification file is missing');
+    } else {
+      const designMd = readFileSync(pkgDesignMdPath, 'utf8');
+      for (const heading of ['## Overview', '## Colors', '## Typography', '## Layout', '## Shapes', '## Components']) {
+        if (!designMd.includes(heading)) {
+          failures.push(`[DESIGN.MD SCHEMA] packages/design-system/DESIGN.md missing required section "${heading}"`);
+        }
+      }
+      if (existsSync(rootDesignMdPath) && readFileSync(rootDesignMdPath, 'utf8') !== designMd) {
+        failures.push('[DESIGN.MD DRIFT] Root DESIGN.md differs from packages/design-system/DESIGN.md');
+      }
+    }
+  }
   const expectedOutputs = Object.keys(expectedTargets);
   for (const [rel, expectedContent] of Object.entries(expectedTargets)) {
     const full = resolve(repoRoot, rel);

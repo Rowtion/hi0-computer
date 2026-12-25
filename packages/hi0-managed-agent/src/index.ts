@@ -18,6 +18,7 @@ export * from './subtitle-style.js';
 export * from './system-voice.js';
 export * from './ui-synthesizer.js';
 export * from './desktop-customization.js';
+export * from './scheduled-tasks.js';
 export * from './user-memory.js';
 export * from './shared-capabilities.js';
 export * from './fx-driver.js';

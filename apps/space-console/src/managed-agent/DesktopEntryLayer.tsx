@@ -36,6 +36,8 @@ export interface DesktopEntryLayerProps {
   visible: boolean;
   /** Softly recedes whenever full-screen panels, Launchpad, overview, or maximized windows cover the desktop. */
   receded?: boolean;
+  /** When false, retires the static Historical Tasks desktop card while keeping the Apps launcher card intact. */
+  showTasksCard?: boolean;
   wallpaperTone: 'light' | 'dark';
   /** Changes whenever the active wallpaper switches so WebGL2 Liquid Glass refreshes its backdrop snapshot. */
   wallpaperKey?: string;
@@ -510,6 +512,7 @@ function cleanOutputDisplayTitle(item: LiveWorkspaceOutput): string {
 export function DesktopEntryLayer({
   visible,
   receded = false,
+  showTasksCard = true,
   wallpaperTone,
   wallpaperKey = '',
   sessions = [],
@@ -528,7 +531,20 @@ export function DesktopEntryLayer({
     tasks: null,
     apps: null,
   });
-  const [layout, setLayout] = useState<DesktopCardsLayout>(() => readPersistedLayout());
+  const [layout, setLayout] = useState<DesktopCardsLayout>(() => {
+    const initial = readPersistedLayout();
+    if (
+      !showTasksCard &&
+      initial.apps.x === DEFAULT_DESKTOP_CARDS_LAYOUT.apps.x &&
+      initial.apps.y === DEFAULT_DESKTOP_CARDS_LAYOUT.apps.y
+    ) {
+      return {
+        ...initial,
+        apps: { ...DEFAULT_DESKTOP_CARDS_LAYOUT.tasks },
+      };
+    }
+    return initial;
+  });
   const layoutRef = useRef(layout);
   layoutRef.current = layout;
 
@@ -899,6 +915,7 @@ export function DesktopEntryLayer({
       data-receded={receded ? 'true' : undefined}
     >
       {/* Card 1: Historical Tasks — Recent 3 Tasks with Instant Preview Thumbs on Crystal Liquid Glass */}
+      {showTasksCard ? (
       <div
         ref={(el) => {
           cardSlotRefs.current.tasks = el;
@@ -1118,6 +1135,7 @@ export function DesktopEntryLayer({
           )}
         </GlassCard>
       </div>
+      ) : null}
 
       {/* Card 2: Apps / Launchpad on Crystal Liquid Glass (Draggable) */}
       <div

@@ -213,7 +213,7 @@ export function createManagedAgentRouteController(
       return true;
     }
 
-    // GET /api/managed/desktop/events (SSE live stream for Spirit Orb & wallpaper widget blooms)
+    // GET /api/managed/desktop/events (SSE live stream for Spirit Orb, wallpaper widgets & scheduled tasks)
     if (method === 'GET' && pathname === '/api/managed/desktop/events') {
       res.writeHead(200, {
         'Content-Type': 'text/event-stream; charset=utf-8',
@@ -227,9 +227,17 @@ export function createManagedAgentRouteController(
         if (closed || res.writableEnded || res.destroyed) return;
         res.write(`data: ${JSON.stringify({ type: 'desktop.updated', state })}\n\n`);
       };
+      const pushSchedules = (tasks: unknown) => {
+        if (closed || res.writableEnded || res.destroyed) return;
+        res.write(`data: ${JSON.stringify({ type: 'schedules.updated', tasks })}\n\n`);
+      };
       pushState(host.getDesktopCustomization());
+      pushSchedules(host.listScheduledTasks());
       const unsub = host.subscribeDesktopCustomization((nextState) => {
         pushState(nextState);
+      });
+      const unsubSchedules = host.subscribeScheduledTasks((nextTasks) => {
+        pushSchedules(nextTasks);
       });
       const heartbeat = setInterval(() => {
         if (closed || res.writableEnded || res.destroyed) {
@@ -244,6 +252,7 @@ export function createManagedAgentRouteController(
         closed = true;
         clearInterval(heartbeat);
         unsub();
+        unsubSchedules();
         activeSseCleanups.delete(cleanupDesktopSse);
         if (!res.writableEnded && !res.destroyed) {
           res.end();
@@ -253,6 +262,91 @@ export function createManagedAgentRouteController(
       req.on('close', cleanupDesktopSse);
       res.on('close', cleanupDesktopSse);
       return true;
+    }
+
+    // GET /api/managed/schedules
+    if (method === 'GET' && pathname === '/api/managed/schedules') {
+      sendJson(res, 200, { ok: true, tasks: host.listScheduledTasks() });
+      return true;
+    }
+
+    // PUT / POST /api/managed/schedules
+    if ((method === 'PUT' || method === 'POST') && pathname === '/api/managed/schedules') {
+      try {
+        const body = await readJsonBody(req);
+        const action = typeof body.action === 'string' ? body.action.trim().toLowerCase() : '';
+        const id = typeof body.id === 'string' ? body.id.trim() : '';
+        if (action === 'toggle') {
+          const task = id ? host.toggleScheduledTaskEnabled(id) : null;
+          if (!task) {
+            sendJson(res, 404, { ok: false, error: 'Scheduled task not found' });
+            return true;
+          }
+          sendJson(res, 200, { ok: true, task, tasks: host.listScheduledTasks() });
+          return true;
+        }
+        if (action === 'pause' || action === 'resume') {
+          const task = id ? host.setScheduledTaskEnabled(id, action === 'resume') : null;
+          if (!task) {
+            sendJson(res, 404, { ok: false, error: 'Scheduled task not found' });
+            return true;
+          }
+          sendJson(res, 200, { ok: true, task, tasks: host.listScheduledTasks() });
+          return true;
+        }
+        if (action === 'delete') {
+          const deleted = id ? host.deleteScheduledTask(id) : null;
+          sendJson(res, 200, {
+            ok: true,
+            deleted: Boolean(deleted),
+            tasks: host.listScheduledTasks(),
+          });
+          return true;
+        }
+        if (action === 'run_now') {
+          const result = id ? await host.runScheduledTaskNow(id) : { ok: false, error: 'missing_id' };
+          sendJson(res, result.ok ? 200 : 400, {
+            ...result,
+            tasks: host.listScheduledTasks(),
+          });
+          return true;
+        }
+        const task = host.upsertScheduledTask(body);
+        if (!task) {
+          sendJson(res, 400, { ok: false, error: 'Scheduled task requires non-empty title and prompt' });
+          return true;
+        }
+        sendJson(res, 200, { ok: true, task, tasks: host.listScheduledTasks() });
+      } catch (err) {
+        sendErrorFromException(sendJson, res, err);
+      }
+      return true;
+    }
+
+    // POST /api/managed/schedules/:id/run & DELETE /api/managed/schedules/:id
+    if (pathname.startsWith('/api/managed/schedules/')) {
+      const rest = pathname.slice('/api/managed/schedules/'.length);
+      if (method === 'POST' && rest.endsWith('/run')) {
+        const scheduleId = decodeURIComponent(rest.slice(0, -'/run'.length)).trim();
+        const result = scheduleId
+          ? await host.runScheduledTaskNow(scheduleId)
+          : { ok: false, error: 'missing_id' };
+        sendJson(res, result.ok ? 200 : 404, {
+          ...result,
+          tasks: host.listScheduledTasks(),
+        });
+        return true;
+      }
+      if (method === 'DELETE' && rest && !rest.includes('/')) {
+        const scheduleId = decodeURIComponent(rest).trim();
+        const deleted = scheduleId ? host.deleteScheduledTask(scheduleId) : null;
+        sendJson(res, 200, {
+          ok: true,
+          deleted: Boolean(deleted),
+          tasks: host.listScheduledTasks(),
+        });
+        return true;
+      }
     }
 
     // GET / POST /api/managed/catalog (and /api/managed/catalog/refresh)

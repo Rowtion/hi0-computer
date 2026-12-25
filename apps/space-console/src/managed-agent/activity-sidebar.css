@@ -1,0 +1,683 @@
+/* Hi0 Material Design 3 Activity Sidebar (Gemini Agent `活动记录`)
+ * Strict zero hardcoded colors, zero pixel border-radius literals, zero backdrop-filter blur.
+ */
+
+/* ── Self-Explanatory M3 Desktop Trigger Pill (`活动记录`) ── */
+
+.hi0-m3-activity-trigger {
+  position: fixed;
+  top: calc(var(--space-3) + var(--hi0-win-caption-height, 0px));
+  right: var(--space-4);
+  z-index: var(--z-activity-trigger, 4262);
+  height: var(--control-height-lg);
+  min-width: var(--hi0-target-min);
+  max-width: min(260px, calc(50vw - 180px));
+  padding: 0 var(--space-4) 0 var(--space-3);
+  border-radius: var(--md-sys-shape-corner-full);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface);
+  box-shadow: var(--md-sys-elevation-2);
+  font-family: var(--font-ui);
+  font-size: var(--text-control);
+  font-weight: 500;
+  letter-spacing: 0.1px;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  cursor: pointer;
+  pointer-events: auto;
+  user-select: none;
+  transition:
+    background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    box-shadow var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    opacity var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
+}
+
+.hi0-m3-activity-trigger[data-receded='true'] {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.hi0-m3-activity-trigger:hover:not(:disabled) {
+  background: var(--md-sys-color-surface-container-highest);
+}
+
+.hi0-m3-activity-trigger:active:not(:disabled) {
+  background: color-mix(
+    in oklab,
+    var(--md-sys-color-surface-container-highest) 88%,
+    var(--md-sys-color-on-surface) 12%
+  );
+}
+
+.hi0-m3-activity-trigger__icon {
+  flex-shrink: 0;
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.hi0-m3-activity-trigger[data-running='true'] .hi0-m3-activity-trigger__icon {
+  color: var(--md-sys-color-primary);
+}
+
+.hi0-m3-activity-trigger[data-needs-you='true'] .hi0-m3-activity-trigger__icon {
+  color: var(--hi0-warning);
+}
+
+.hi0-m3-activity-trigger__label {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.hi0-m3-activity-trigger__sep {
+  width: 3px;
+  height: 3px;
+  border-radius: var(--radius-pill);
+  background: var(--md-sys-color-on-surface-variant);
+  flex-shrink: 0;
+}
+
+.hi0-m3-activity-trigger__summary {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 450;
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+/* Prevent top-bar collision between top-right `活动记录` pill and centered `DynamicIsland` on narrow viewports */
+@media (max-width: 900px) {
+  .hi0-m3-activity-trigger {
+    max-width: none;
+  }
+  .hi0-m3-activity-trigger__sep,
+  .hi0-m3-activity-trigger__summary {
+    display: none;
+  }
+}
+
+@media (max-width: 560px) {
+  .hi0-m3-activity-trigger {
+    width: var(--control-height-lg);
+    padding: 0;
+    justify-content: center;
+    right: var(--space-3);
+  }
+  .hi0-m3-activity-trigger__label {
+    display: none;
+  }
+}
+
+/* ── Floating Right-Hand M3 Activity Sheet (`活动记录`) ── */
+
+.hi0-m3-activity-sheet {
+  position: fixed;
+  top: calc(var(--space-3) + var(--hi0-win-caption-height, 0px));
+  right: var(--space-3);
+  bottom: var(--space-3);
+  z-index: var(--z-activity-sheet, 4265);
+  width: min(368px, calc(100vw - 24px));
+  border-radius: var(--md-sys-shape-corner-xl);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  background: var(--md-sys-color-surface);
+  color: var(--md-sys-color-on-surface);
+  box-shadow: var(--md-sys-elevation-3);
+  font-family: var(--font-ui);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  pointer-events: auto;
+  user-select: none;
+}
+
+.hi0-m3-activity-sheet[data-receded='true'] {
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* ── Sheet Header ── */
+
+.hi0-m3-activity-header {
+  min-height: 56px;
+  padding: var(--space-3) var(--space-4) var(--space-2) var(--space-5);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-shrink: 0;
+}
+
+.hi0-m3-activity-header--subview {
+  padding-left: var(--space-4);
+}
+
+.hi0-m3-activity-header__title {
+  margin: 0;
+  min-width: 0;
+  flex: 1;
+  font-family: var(--font-display);
+  font-size: var(--text-title);
+  font-weight: 500;
+  line-height: 1.35;
+  color: var(--md-sys-color-on-surface);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hi0-m3-activity-header--subview .hi0-m3-activity-header__title {
+  font-size: 16px;
+  margin-left: var(--space-1);
+}
+
+.hi0-m3-activity-header__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex-shrink: 0;
+}
+
+.hi0-m3-activity-tonal-icon {
+  background: var(--md-sys-color-surface-container-high) !important;
+  color: var(--md-sys-color-on-surface) !important;
+}
+
+.hi0-m3-activity-tonal-icon:hover:not(:disabled) {
+  background: var(--md-sys-color-surface-container-highest) !important;
+}
+
+.hi0-m3-activity-overflow-icon[data-state='open'] {
+  background: var(--md-sys-color-surface-container-high) !important;
+  color: var(--md-sys-color-on-surface) !important;
+}
+
+/* ── Scrollable Body ── */
+
+.hi0-m3-activity-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 0 var(--space-4) var(--space-5);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+/* ── Agent Status Hero (Gemini Agent Style) ── */
+
+.hi0-m3-activity-hero {
+  padding: var(--space-5) var(--space-3) var(--space-4);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: var(--space-2);
+}
+
+.hi0-m3-activity-hero__emblem {
+  width: 44px;
+  height: 44px;
+  display: grid;
+  place-items: center;
+  margin-bottom: var(--space-1);
+}
+
+.hi0-m3-activity-hero__name {
+  font-family: var(--font-display);
+  font-size: 17px;
+  font-weight: 500;
+  line-height: 1.3;
+  color: var(--md-sys-color-on-surface);
+}
+
+.hi0-m3-activity-hero__status {
+  font-size: var(--text-control);
+  font-weight: 400;
+  line-height: 1.35;
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+/* ── Sections (`即将开始`, `正在进行`, `更早`, `已启用`) ── */
+
+.hi0-m3-activity-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.hi0-m3-activity-section__label {
+  margin: 0;
+  padding: 0 var(--space-1);
+  font-size: var(--text-control);
+  font-weight: 500;
+  line-height: 1.35;
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.hi0-m3-activity-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+/* ── Minimalist 2-Line M3 Surface-Container Task Card ── */
+
+.hi0-m3-task-card {
+  width: 100%;
+  min-height: 64px;
+  padding: var(--space-3) var(--space-4);
+  border: 0;
+  border-radius: var(--md-sys-shape-corner-lg-increased);
+  background: var(--md-sys-color-surface-container);
+  color: var(--md-sys-color-on-surface);
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
+}
+
+.hi0-m3-task-card:hover:not(:disabled) {
+  background: var(--md-sys-color-surface-container-high);
+}
+
+.hi0-m3-task-card:active:not(:disabled) {
+  background: var(--md-sys-color-surface-container-highest);
+}
+
+.hi0-m3-task-card--outlined {
+  border: 1px solid var(--md-sys-color-outline-variant);
+  background: transparent;
+}
+
+.hi0-m3-task-card--outlined:hover:not(:disabled) {
+  background: var(--md-sys-color-surface-container);
+}
+
+.hi0-m3-task-card__icon {
+  width: 24px;
+  height: 24px;
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.hi0-m3-task-card[data-status='running'] .hi0-m3-task-card__icon {
+  color: var(--md-sys-color-primary);
+}
+
+.hi0-m3-task-card[data-status='error'] .hi0-m3-task-card__icon {
+  color: var(--md-sys-color-error);
+}
+
+.hi0-m3-task-card__copy {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.hi0-m3-task-card__title {
+  font-size: var(--text-small);
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--md-sys-color-on-surface);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hi0-m3-task-card__sub {
+  font-size: var(--text-caption);
+  font-weight: 400;
+  line-height: 1.35;
+  color: var(--md-sys-color-on-surface-variant);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.hi0-m3-task-card__chev {
+  flex-shrink: 0;
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+/* ── Scheduled Task Row Card (`🕒 Title / Schedule  ›   ⋮`) ── */
+
+.hi0-m3-sched-card {
+  width: 100%;
+  min-height: 64px;
+  padding: var(--space-1) var(--space-2) var(--space-1) 0;
+  border-radius: var(--md-sys-shape-corner-lg-increased);
+  background: var(--md-sys-color-surface-container);
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  transition: background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
+}
+
+.hi0-m3-sched-card:hover {
+  background: var(--md-sys-color-surface-container-high);
+}
+
+.hi0-m3-sched-card__main {
+  flex: 1;
+  min-width: 0;
+  min-height: 56px;
+  padding: var(--space-2) var(--space-2) var(--space-2) var(--space-4);
+  border: 0;
+  border-radius: var(--md-sys-shape-corner-lg-increased);
+  background: transparent;
+  color: inherit;
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  text-align: left;
+  cursor: pointer;
+}
+
+.hi0-m3-sched-card[data-enabled='false'] .hi0-m3-task-card__title {
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+/* ── Empty State ── */
+
+.hi0-m3-activity-empty {
+  padding: var(--space-8) var(--space-4);
+  text-align: center;
+  font-size: var(--text-control);
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+/* ── In-Sidebar Task Detail Vertical Step Timeline ── */
+
+.hi0-m3-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  padding: var(--space-2) var(--space-1) var(--space-4);
+  user-select: text;
+}
+
+.hi0-m3-step {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+}
+
+.hi0-m3-step--clickable {
+  width: 100%;
+  padding: var(--space-1);
+  margin: calc(var(--space-1) * -1);
+  border: 0;
+  border-radius: var(--md-sys-shape-corner-md);
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
+}
+
+.hi0-m3-step--clickable:hover {
+  background: var(--md-sys-color-surface-container);
+}
+
+.hi0-m3-step__glyph {
+  width: 22px;
+  height: 22px;
+  margin-top: 1px;
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.hi0-m3-step__body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.hi0-m3-step__text {
+  font-size: var(--text-small);
+  font-weight: 400;
+  line-height: 1.48;
+  color: var(--md-sys-color-on-surface);
+  overflow-wrap: anywhere;
+}
+
+.hi0-m3-step--clickable .hi0-m3-step__text {
+  color: var(--md-sys-color-primary);
+  font-weight: 500;
+}
+
+.hi0-m3-step__time {
+  font-size: var(--text-caption);
+  font-weight: 400;
+  line-height: 1.35;
+  color: var(--md-sys-color-on-surface-variant);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ── Material Design 3 Overflow Menus (`⋯` Task Menu & `⋮` Schedule Menu) ── */
+
+.hi0-m3-menu {
+  z-index: 5450;
+  min-width: 196px;
+  padding: var(--space-2);
+  border-radius: var(--md-sys-shape-corner-lg-increased);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface);
+  box-shadow: var(--md-sys-elevation-2);
+  font-family: var(--font-ui);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.hi0-m3-menu__item {
+  width: 100%;
+  min-height: 40px;
+  padding: var(--space-2) var(--space-3);
+  border: 0;
+  border-radius: var(--md-sys-shape-corner-full);
+  background: transparent;
+  color: var(--md-sys-color-on-surface);
+  font-family: inherit;
+  font-size: var(--text-small);
+  font-weight: 450;
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  cursor: pointer;
+  outline: none;
+  user-select: none;
+  transition: background-color var(--duration-fast) var(--ease-standard);
+}
+
+.hi0-m3-menu__item:hover:not([data-disabled]),
+.hi0-m3-menu__item[data-highlighted]:not([data-disabled]) {
+  background: color-mix(in oklab, var(--md-sys-color-on-surface) 8%, transparent);
+}
+
+.hi0-m3-menu__item:focus-visible {
+  outline: var(--hi0-focus-ring-width) solid var(--hi0-focus-ring);
+  outline-offset: -2px;
+}
+
+.hi0-m3-menu__item[data-tone='danger'] {
+  color: var(--md-sys-color-error);
+}
+
+.hi0-m3-menu__item[data-tone='danger']:hover:not([data-disabled]),
+.hi0-m3-menu__item[data-tone='danger'][data-highlighted]:not([data-disabled]) {
+  background: color-mix(in oklab, var(--md-sys-color-error) 12%, transparent);
+}
+
+.hi0-m3-menu__sep {
+  height: 1px;
+  margin: var(--space-1) var(--space-2);
+  background: var(--md-sys-color-outline-variant);
+}
+
+/* ── In-Sidebar Scheduled Task Detail / Edit View ── */
+
+.hi0-m3-sched-edit {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.hi0-m3-sched-edit__scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--space-2) var(--space-4) var(--space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.hi0-m3-sched-edit__title-field input {
+  min-height: 44px !important;
+  padding: 0 var(--space-4) !important;
+  border-radius: var(--md-sys-shape-corner-full) !important;
+  border-color: var(--md-sys-color-outline-variant) !important;
+  background: transparent !important;
+  font-size: 15px !important;
+}
+
+.hi0-m3-sched-edit__title-field input:focus-visible {
+  border-color: var(--md-sys-color-primary) !important;
+}
+
+.hi0-m3-sched-edit__group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.hi0-m3-sched-edit__label {
+  font-size: var(--text-control);
+  font-weight: 500;
+  color: var(--md-sys-color-on-surface-variant);
+  padding: 0 var(--space-1);
+}
+
+.hi0-m3-sched-edit__plan-field textarea {
+  min-height: 176px !important;
+  padding: var(--space-4) !important;
+  border-radius: var(--md-sys-shape-corner-lg-increased) !important;
+  border-color: var(--md-sys-color-outline-variant) !important;
+  background: transparent !important;
+  font-size: 14.5px !important;
+  line-height: 1.55 !important;
+}
+
+.hi0-m3-sched-edit__freq-card {
+  border-radius: var(--md-sys-shape-corner-lg-increased);
+  background: var(--md-sys-color-surface-container);
+  padding: var(--space-3) var(--space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.hi0-m3-sched-edit__freq-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.hi0-m3-sched-edit__freq-title {
+  font-size: 15px;
+  font-weight: 500;
+  color: var(--md-sys-color-on-surface);
+}
+
+.hi0-m3-sched-edit__freq-select {
+  width: 112px;
+  flex-shrink: 0;
+}
+
+.hi0-m3-sched-edit__freq-select select {
+  border-color: transparent !important;
+  background: transparent !important;
+  text-align: right;
+  color: var(--md-sys-color-on-surface-variant) !important;
+}
+
+.hi0-m3-sched-edit__freq-divider {
+  height: 1px;
+  background: var(--md-sys-color-outline-variant);
+}
+
+.hi0-m3-sched-edit__rule-field textarea {
+  min-height: 108px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  border-radius: var(--radius-xs) !important;
+  background: transparent !important;
+  color: var(--md-sys-color-on-surface-variant) !important;
+  font-size: var(--text-small) !important;
+  line-height: 1.55 !important;
+  resize: vertical;
+}
+
+.hi0-m3-sched-edit__footer {
+  padding: var(--space-3) var(--space-4) var(--space-4);
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  flex-shrink: 0;
+}
+
+/* ── Spinners & Reduced Motion / Forced Colors ── */
+
+.hi0-m3-spin {
+  animation: hi0-m3-rotate 1s linear infinite;
+}
+
+@keyframes hi0-m3-rotate {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hi0-m3-spin {
+    animation: none;
+  }
+  .hi0-m3-activity-trigger,
+  .hi0-m3-task-card,
+  .hi0-m3-sched-card,
+  .hi0-m3-step--clickable,
+  .hi0-m3-menu__item {
+    transition: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .hi0-m3-activity-trigger,
+  .hi0-m3-activity-sheet,
+  .hi0-m3-task-card,
+  .hi0-m3-sched-card,
+  .hi0-m3-menu,
+  .hi0-m3-sched-edit__freq-card {
+    border: 1px solid CanvasText;
+    background: Canvas;
+    color: CanvasText;
+  }
+}

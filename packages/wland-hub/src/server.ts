@@ -2659,6 +2659,11 @@ export async function createHubServer(options: HubServerOptions = {}) {
         `[Timer Fired] The timer/reminder "${timer.label}" just went off! Briefly announce it to the user right now.`,
       );
     },
+    scheduledTasks: (input) =>
+      managedAgentHostRef?.executeScheduledTasksTool(input) ?? {
+        ok: false,
+        error: 'managed_agent_host_unavailable',
+      },
     recallHistory: (input) => managedAgentHostRef?.searchHistory?.(input) ?? [],
     rememberPreference: (input) =>
       managedAgentHostRef?.updateUserProfile?.(input) ?? {

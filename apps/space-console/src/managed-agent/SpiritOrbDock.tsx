@@ -671,7 +671,7 @@ export interface SpiritOrbDockProps {
   onClearLiveOutput?: () => void;
   onObstacleRectChange?: (rect: ViewportObstacleBox | null) => void;
   initialStage?: SpiritOrbStage | 'voice';
-  requestedStage?: { stage: SpiritOrbStage | 'voice'; seq: number } | null;
+  requestedStage?: { stage: SpiritOrbStage | 'voice'; seq: number; prefillDraft?: string } | null;
   /** Monotonically incremented sequence number to trigger starting a Gemini Live voice session (e.g. from onboarding). */
   autoStartVoiceSeq?: number;
   onStageChange?: (stage: SpiritOrbStage) => void;
@@ -865,7 +865,20 @@ export function SpiritOrbDock({
   useEffect(() => {
     if (!requestedStage || requestedStage.seq === lastRequestedSeqRef.current) return;
     lastRequestedSeqRef.current = requestedStage.seq;
-    setStage(normalizeStageInput(requestedStage.stage));
+    const nextStage = normalizeStageInput(requestedStage.stage);
+    setStage(nextStage);
+    if (requestedStage.prefillDraft !== undefined) {
+      setDraft(requestedStage.prefillDraft);
+    }
+    if (typeof window !== 'undefined' && (nextStage === 'panel' || nextStage === 'capsule')) {
+      window.requestAnimationFrame(() => {
+        if (nextStage === 'panel') {
+          panelInputRef.current?.focus({ preventScroll: true });
+        } else {
+          capsuleInputRef.current?.focus({ preventScroll: true });
+        }
+      });
+    }
   }, [requestedStage, setStage]);
 
   const [docTheme, setDocTheme] = useState<'light' | 'dark'>(() =>

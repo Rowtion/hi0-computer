@@ -16,6 +16,7 @@ import {
   shouldAutoGroundDashboardGoal,
   stripVoiceChatbotButtons,
   wrapCanonicalHi0UiMarkdownFence,
+  type CoreSharedCapabilitiesDeps,
   type ForgetUserProfileResult,
   type IntelligentUiSynthesisRequest,
   type ManagedHistoryRecallItem,
@@ -1165,6 +1166,7 @@ export interface CreateHubSharedCapabilitiesDeps {
     sessionId?: string,
   ) => number;
   onTimerFired?: (timer: FiredHi0Timer) => void;
+  scheduledTasks?: CoreSharedCapabilitiesDeps['scheduledTasks'];
   recallHistory: (input: {
     query?: string;
     days?: number;
@@ -1390,6 +1392,7 @@ export function createHubSharedCapabilities(
     getWorkspaceDir: deps.getWorkspaceDir,
     quickWebSearch: executeTrackedQuickWebSearch,
     timerAndReminder: (input, ctx) => timerManager.execute(input, ctx),
+    ...(deps.scheduledTasks ? { scheduledTasks: deps.scheduledTasks } : {}),
     stageControl: (input, ctx) =>
       executeStageControl(input, ctx, {
         getHostBrowser: deps.getHostBrowser,

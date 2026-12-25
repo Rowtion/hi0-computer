@@ -238,6 +238,13 @@
   align-items: flex-end;
 }
 
+@media (min-width: 820px) {
+  .hi0-desktop-root[data-activity-sidebar-open='true']
+    .hi0-spirit-dock[data-stage='panel'][data-panel-side='right'] {
+    right: 392px;
+  }
+}
+
 .hi0-spirit-dock[data-stage='panel'][data-panel-side='left'] {
   left: 16px;
   bottom: 16px;
@@ -1269,22 +1276,23 @@
   pointer-events: none;
 }
 
-/* Pure Minimal Capsule Stage: [+] + unobstructed input (zero send-button / history clutter) */
+/* Pure Minimal Capsule Stage: Material Design 3 Gemini Prompt Pill */
 .hi0-spirit-shell--capsule {
-  width: min(420px, calc(100vw - 32px));
-  min-height: 46px;
-  background: var(--hi0-card);
-  border: 1px solid var(--hi0-border-strong);
-  box-shadow: var(--hi0-shadow-float);
-  color: var(--hi0-ink-strong);
+  width: min(440px, calc(100vw - 32px));
+  min-height: 48px;
+  background: var(--md-sys-color-surface-container, var(--hi0-card));
+  border: 1px solid var(--md-sys-color-outline-variant, var(--hi0-border-subtle));
+  box-shadow: var(--md-sys-elevation-2, var(--hi0-shadow-float));
+  color: var(--md-sys-color-on-surface, var(--hi0-ink-strong));
   overflow: hidden;
   display: flex;
   align-items: center;
-  transition: border-color 140ms ease, box-shadow 140ms ease;
+  transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
 }
 
 .hi0-spirit-shell--capsule:focus-within {
-  border-color: color-mix(in oklab, var(--hi0-accent) 55%, var(--hi0-border-strong));
+  background: var(--md-sys-color-surface-container-high, var(--hi0-card));
+  border-color: var(--md-sys-color-outline, var(--hi0-border));
 }
 
 .hi0-spirit-capsule {
@@ -1456,21 +1464,21 @@
   padding: 0;
   border: 0;
   border-radius: 50%;
-  background: var(--hi0-accent);
-  color: var(--hi0-accent-on);
+  background: var(--md-sys-color-primary, var(--hi0-accent));
+  color: var(--md-sys-color-on-primary, var(--hi0-accent-on));
   display: inline-grid;
   place-items: center;
   cursor: pointer;
 }
 
-/* Side-Docked Conversation Panel Stage */
+/* Side-Docked Conversation Panel Stage (Material Design 3 Floating Sheet) */
 .hi0-spirit-shell--panel {
-  width: min(392px, calc(100vw - 32px));
+  width: min(396px, calc(100vw - 32px));
   height: min(600px, calc(100vh - 82px));
-  background: var(--hi0-card);
-  border: 1px solid var(--hi0-border-strong);
-  box-shadow: var(--hi0-shadow-float);
-  color: var(--hi0-ink);
+  background: var(--md-sys-color-surface, var(--hi0-card));
+  border: 1px solid var(--md-sys-color-outline-variant, var(--hi0-border-subtle));
+  box-shadow: var(--md-sys-elevation-3, var(--hi0-shadow-float));
+  color: var(--md-sys-color-on-surface, var(--hi0-ink));
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -1489,10 +1497,10 @@
 }
 
 .hi0-spirit-panel__header {
-  height: 48px;
-  padding: 0 10px 0 14px;
-  border-bottom: 1px solid var(--hi0-border);
-  background: var(--hi0-chrome);
+  height: 52px;
+  padding: 0 12px 0 16px;
+  border-bottom: 1px solid var(--md-sys-color-outline-variant, var(--hi0-border-subtle));
+  background: var(--md-sys-color-surface, var(--hi0-chrome));
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1520,10 +1528,10 @@
 }
 
 .hi0-spirit-panel__name {
-  font-size: 13px;
-  font-weight: 600;
-  line-height: 1.2;
-  color: var(--hi0-ink-strong);
+  font-size: 13.5px;
+  font-weight: 500;
+  line-height: 1.25;
+  color: var(--md-sys-color-on-surface, var(--hi0-ink-strong));
 }
 
 .hi0-spirit-panel__status {
@@ -1531,18 +1539,18 @@
   align-items: center;
   gap: 5px;
   font-size: 11.5px;
-  color: var(--hi0-ink-secondary);
+  color: var(--md-sys-color-on-surface-variant, var(--hi0-ink-secondary));
 }
 
 .hi0-spirit-panel__dot {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: var(--hi0-success);
+  background: var(--md-sys-color-tertiary, var(--hi0-success));
 }
 
 .hi0-spirit-panel__status[data-busy='true'] .hi0-spirit-panel__dot {
-  background: var(--hi0-accent);
+  background: var(--md-sys-color-primary, var(--hi0-accent));
 }
 
 .hi0-spirit-panel__tools {
@@ -1562,28 +1570,28 @@
 }
 
 .hi0-spirit-panel__tool-btn {
-  width: 28px;
-  height: 28px;
+  width: 30px;
+  height: 30px;
   padding: 0;
   border: 0;
-  border-radius: 7px;
+  border-radius: var(--md-sys-shape-corner-full);
   background: transparent;
-  color: var(--hi0-ink-secondary);
+  color: var(--md-sys-color-on-surface-variant, var(--hi0-ink-secondary));
   display: inline-grid;
   place-items: center;
   cursor: pointer;
 }
 
 .hi0-spirit-panel__tool-btn:hover {
-  background: var(--hi0-control-hover);
-  color: var(--hi0-ink-strong);
+  background: color-mix(in oklab, var(--md-sys-color-on-surface, var(--hi0-ink)) 8%, transparent);
+  color: var(--md-sys-color-on-surface, var(--hi0-ink-strong));
 }
 
 .hi0-spirit-panel__body {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 14px;
+  padding: 14px 16px;
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -1593,8 +1601,8 @@
   margin: auto 0;
   text-align: center;
   padding: 20px 12px;
-  font-size: 12.5px;
-  color: var(--hi0-ink-tertiary);
+  font-size: 13px;
+  color: var(--md-sys-color-on-surface-variant, var(--hi0-ink-tertiary));
 }
 
 .hi0-spirit-msg--user {
@@ -1604,12 +1612,12 @@
 
 .hi0-spirit-msg__user-bubble {
   max-width: 86%;
-  padding: 8px 12px;
-  border-radius: 14px 14px 4px 14px;
-  background: var(--hi0-sunken);
-  border: 1px solid var(--hi0-border);
-  color: var(--hi0-ink-strong);
-  font-size: 13px;
+  padding: 10px 14px;
+  border-radius: var(--md-sys-shape-corner-lg-increased);
+  background: var(--md-sys-color-surface-container-high, var(--hi0-sunken));
+  border: 0;
+  color: var(--md-sys-color-on-surface, var(--hi0-ink-strong));
+  font-size: 13.5px;
   line-height: 1.5;
   white-space: pre-wrap;
   word-break: break-word;
@@ -1624,16 +1632,16 @@
 .hi0-spirit-msg__traces {
   display: flex;
   flex-wrap: wrap;
-  gap: 5px;
+  gap: 6px;
 }
 
 .hi0-spirit-trace-chip {
-  height: 22px;
-  padding: 0 8px;
-  border-radius: 6px;
-  background: var(--hi0-sunken);
-  border: 1px solid var(--hi0-border);
-  color: var(--hi0-ink-secondary);
+  height: 24px;
+  padding: 0 10px;
+  border-radius: var(--md-sys-shape-corner-full);
+  background: var(--md-sys-color-surface-container, var(--hi0-sunken));
+  border: 0;
+  color: var(--md-sys-color-on-surface-variant, var(--hi0-ink-secondary));
   font-family: var(--font-mono);
   font-size: 11px;
   display: inline-flex;
@@ -1642,32 +1650,32 @@
 }
 
 .hi0-spirit-trace-chip[data-status='running'] {
-  border-color: var(--hi0-accent);
-  color: var(--hi0-accent-text);
+  background: var(--md-sys-color-secondary-container, var(--hi0-accent-soft));
+  color: var(--md-sys-color-on-secondary-container, var(--hi0-accent-text));
 }
 
 .hi0-spirit-msg__thought {
-  padding: 8px 10px;
-  border-radius: 8px;
-  background: var(--hi0-sunken);
-  color: var(--hi0-ink-tertiary);
+  padding: 10px 12px;
+  border-radius: var(--md-sys-shape-corner-md);
+  background: var(--md-sys-color-surface-container, var(--hi0-sunken));
+  color: var(--md-sys-color-on-surface-variant, var(--hi0-ink-tertiary));
   font-size: 12px;
-  line-height: 1.48;
+  line-height: 1.5;
 }
 
 .hi0-spirit-panel__error {
-  padding: 9px 12px;
-  border-radius: 8px;
-  border: 1px solid color-mix(in srgb, var(--hi0-danger) 40%, transparent);
-  background: color-mix(in srgb, var(--hi0-danger) 10%, transparent);
-  color: var(--hi0-danger);
-  font-size: 12px;
+  padding: 10px 14px;
+  border-radius: var(--md-sys-shape-corner-md);
+  border: 0;
+  background: var(--md-sys-color-error-container, var(--hi0-danger-soft));
+  color: var(--md-sys-color-on-error-container, var(--hi0-danger));
+  font-size: 12.5px;
 }
 
 .hi0-spirit-panel__footer {
   padding: 10px 12px 12px;
-  border-top: 1px solid var(--hi0-border);
-  background: var(--hi0-chrome);
+  border-top: 1px solid var(--md-sys-color-outline-variant, var(--hi0-border-subtle));
+  background: var(--md-sys-color-surface, var(--hi0-chrome));
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -1678,14 +1686,15 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 5px 10px 5px 6px;
-  border-radius: 14px;
-  background: var(--hi0-card);
-  border: 1px solid var(--hi0-border-strong);
+  padding: 6px 10px 6px 12px;
+  border-radius: var(--md-sys-shape-corner-xl);
+  background: var(--md-sys-color-surface-container, var(--hi0-card));
+  border: 1px solid var(--md-sys-color-outline-variant, var(--hi0-border-subtle));
 }
 
 .hi0-spirit-panel__composer:focus-within {
-  border-color: var(--hi0-accent);
+  background: var(--md-sys-color-surface-container-high, var(--hi0-card));
+  border-color: var(--md-sys-color-primary, var(--hi0-accent));
 }
 
 .hi0-spirit-panel__composer > .arc-ui {
@@ -1703,9 +1712,9 @@
   box-shadow: none;
   resize: none;
   background: transparent;
-  color: var(--hi0-ink-strong);
+  color: var(--md-sys-color-on-surface, var(--hi0-ink-strong));
   font-family: var(--font-ui);
-  font-size: 13px;
+  font-size: 13.5px;
   line-height: 1.45;
   padding: 4px 0;
 }
@@ -1719,7 +1728,7 @@
 }
 
 .hi0-spirit-panel__textarea::placeholder {
-  color: var(--hi0-ink-tertiary);
+  color: var(--md-sys-color-on-surface-variant, var(--hi0-ink-tertiary));
 }
 
 .hi0-spirit-panel__composer-btns {
@@ -1732,11 +1741,11 @@
 .hi0-spirit-panel__attach-btn,
 .hi0-spirit-panel__stop-btn,
 .hi0-spirit-panel__send-btn {
-  width: 28px;
-  height: 28px;
+  width: 30px;
+  height: 30px;
   padding: 0;
   border: 0;
-  border-radius: 8px;
+  border-radius: var(--md-sys-shape-corner-full);
   display: inline-grid;
   place-items: center;
   cursor: pointer;
@@ -1744,22 +1753,22 @@
 
 .hi0-spirit-panel__attach-btn {
   background: transparent;
-  color: var(--hi0-ink-secondary);
+  color: var(--md-sys-color-on-surface-variant, var(--hi0-ink-secondary));
 }
 
 .hi0-spirit-panel__attach-btn:hover {
-  background: var(--hi0-control-hover);
-  color: var(--hi0-ink-strong);
+  background: color-mix(in oklab, var(--md-sys-color-on-surface, var(--hi0-ink)) 8%, transparent);
+  color: var(--md-sys-color-on-surface, var(--hi0-ink-strong));
 }
 
 .hi0-spirit-panel__stop-btn {
-  background: color-mix(in srgb, var(--hi0-danger) 14%, transparent);
-  color: var(--hi0-danger);
+  background: var(--md-sys-color-error-container, var(--hi0-danger-soft));
+  color: var(--md-sys-color-on-error-container, var(--hi0-danger));
 }
 
 .hi0-spirit-panel__send-btn {
-  background: var(--hi0-accent);
-  color: var(--hi0-accent-on);
+  background: var(--md-sys-color-primary, var(--hi0-accent));
+  color: var(--md-sys-color-on-primary, var(--hi0-accent-on));
 }
 
 .hi0-spirit-panel__send-btn:disabled {
@@ -1773,26 +1782,26 @@
   align-items: center;
   gap: 2px;
   padding: 2px;
-  border-radius: 8px;
+  border-radius: var(--md-sys-shape-corner-full);
   background: color-mix(in srgb, currentColor 11%, transparent);
   flex-shrink: 0;
 }
 
 .hi0-spirit-duplex-switch--panel {
-  background: var(--hi0-sunken);
-  border: 1px solid var(--hi0-border);
+  background: var(--md-sys-color-surface-container, var(--hi0-sunken));
+  border: 1px solid var(--md-sys-color-outline-variant, var(--hi0-border-subtle));
 }
 
 .hi0-spirit-duplex-switch__btn {
   height: 22px;
-  padding: 0 8px;
+  padding: 0 10px;
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--md-sys-shape-corner-full);
   background: transparent;
   color: color-mix(in srgb, currentColor 66%, transparent);
   font-family: var(--font-ui);
   font-size: 11.5px;
-  font-weight: 560;
+  font-weight: 500;
   line-height: 1;
   cursor: pointer;
   white-space: nowrap;
@@ -1802,18 +1811,18 @@
 }
 
 .hi0-spirit-duplex-switch--panel .hi0-spirit-duplex-switch__btn {
-  color: var(--hi0-ink-secondary);
+  color: var(--md-sys-color-on-surface-variant, var(--hi0-ink-secondary));
 }
 
 .hi0-spirit-duplex-switch__btn[data-active='true'] {
-  background: var(--hi0-accent);
-  color: var(--hi0-accent-on);
+  background: var(--md-sys-color-primary, var(--hi0-accent));
+  color: var(--md-sys-color-on-primary, var(--hi0-accent-on));
 }
 
 .hi0-spirit-duplex-switch--panel .hi0-spirit-duplex-switch__btn[data-active='true'] {
-  background: var(--hi0-control);
-  color: var(--hi0-ink-strong);
-  box-shadow: 0 1px 2px rgb(0 0 0 / 0.08);
+  background: var(--md-sys-color-secondary-container, var(--hi0-control));
+  color: var(--md-sys-color-on-secondary-container, var(--hi0-ink-strong));
+  box-shadow: none;
 }
 
 .hi0-spirit-panel__duplex-bar {
@@ -1825,7 +1834,7 @@
 
 .hi0-spirit-panel__duplex-hint {
   font-size: 11.5px;
-  color: var(--hi0-ink-tertiary);
+  color: var(--md-sys-color-on-surface-variant, var(--hi0-ink-tertiary));
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1836,17 +1845,17 @@
   display: flex;
   flex-direction: column;
   gap: 7px;
-  padding: 11px 13px;
-  border-radius: 12px;
-  background: var(--hi0-card);
-  border: 1px solid var(--hi0-border-strong);
-  box-shadow: var(--hi0-shadow-float);
-  color: var(--hi0-ink);
+  padding: 12px 14px;
+  border-radius: var(--md-sys-shape-corner-lg);
+  background: var(--md-sys-color-surface-container-high, var(--hi0-card));
+  border: 1px solid var(--md-sys-color-outline-variant, var(--hi0-border-subtle));
+  box-shadow: var(--md-sys-elevation-2, var(--hi0-shadow-float));
+  color: var(--md-sys-color-on-surface, var(--hi0-ink));
 }
 
 .hi0-spirit-sidecar--inline {
-  background: var(--hi0-sunken);
-  border-color: var(--hi0-border);
+  background: var(--md-sys-color-surface-container, var(--hi0-sunken));
+  border-color: transparent;
   box-shadow: none;
 }
 

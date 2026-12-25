@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { dirname, join, resolve } from 'node:path';
 import type { FxAgentHostTool } from 'libfx';
 import { redactSecrets } from './untrusted.js';
+import type { ManagedScheduledCadence } from './scheduled-tasks.js';
 import type {
   ForgetUserProfileResult,
   ManagedHistoryRecallItem,
@@ -1094,6 +1095,25 @@ export interface CoreSharedCapabilitiesDeps {
     },
     ctx: SharedCapabilityContext,
   ) => Promise<Record<string, unknown>> | Record<string, unknown>;
+  /** Recurring / scheduled agent tasks manager (create / list / update / pause / resume / delete / run_now). */
+  scheduledTasks?: (
+    input: {
+      action:
+        | 'schedule_task'
+        | 'list_schedules'
+        | 'update_schedule'
+        | 'pause_schedule'
+        | 'resume_schedule'
+        | 'delete_schedule'
+        | 'run_schedule_now';
+      scheduleId?: string;
+      title?: string;
+      prompt?: string;
+      cadence?: ManagedScheduledCadence;
+      scheduleText?: string;
+    },
+    ctx: SharedCapabilityContext,
+  ) => Promise<Record<string, unknown>> | Record<string, unknown>;
   /** Stage window control + voice volume + graceful voice hangup. */
   stageControl?: (
     input: {
@@ -1268,24 +1288,37 @@ export function createCoreSharedCapabilities(
     });
   }
 
-  // 4. Timers & reminders
-  if (deps.timerAndReminder) {
+  // 4. Timers, reminders & recurring scheduled tasks
+  if (deps.timerAndReminder || deps.scheduledTasks) {
     const timerFn = deps.timerAndReminder;
+    const scheduleFn = deps.scheduledTasks;
     registry.register({
       name: 'timer_and_reminder',
       description:
-        'Set, list, or cancel local countdown timers and reminders (notifies via voice + desktop notification when due).',
+        'Manage local countdown timers/reminders ("set", "list", "cancel") AND persistent recurring scheduled agent tasks ("schedule_task", "list_schedules", "update_schedule", "pause_schedule", "resume_schedule", "delete_schedule", "run_schedule_now") shown in the Activity (活动记录) sidebar.',
       parameters: {
         type: 'object',
         properties: {
           action: {
             type: 'string',
-            enum: ['set', 'list', 'cancel'],
-            description: 'Timer action.',
+            enum: [
+              'set',
+              'list',
+              'cancel',
+              'schedule_task',
+              'list_schedules',
+              'update_schedule',
+              'pause_schedule',
+              'resume_schedule',
+              'delete_schedule',
+              'run_schedule_now',
+            ],
+            description:
+              'Use "set"/"list"/"cancel" for one-shot countdown timers; use "schedule_task"/"list_schedules"/"update_schedule"/"pause_schedule"/"resume_schedule"/"delete_schedule"/"run_schedule_now" for recurring or scheduled agent tasks (定期任务/定时任务).',
           },
           label: {
             type: 'string',
-            description: 'Short reminder label (e.g. "开会", "泡茶", "check build").',
+            description: 'Short reminder label for one-shot timers (e.g. "开会", "泡茶", "check build").',
           },
           durationSeconds: {
             type: 'number',
@@ -1293,11 +1326,35 @@ export function createCoreSharedCapabilities(
           },
           fireAt: {
             type: 'string',
-            description: 'Target local clock time "HH:MM" or ISO timestamp (alternative to durationSeconds).',
+            description: 'Target local clock time "HH:MM" or ISO timestamp (for action="set").',
           },
           timerId: {
             type: 'string',
             description: 'Timer ID or label substring to cancel (for action="cancel").',
+          },
+          scheduleId: {
+            type: 'string',
+            description:
+              'Scheduled task ID (e.g. "sched_...") or title substring (for update_schedule, pause_schedule, resume_schedule, delete_schedule, or run_schedule_now).',
+          },
+          title: {
+            type: 'string',
+            description: 'Concise display title of the scheduled task (for schedule_task or update_schedule).',
+          },
+          prompt: {
+            type: 'string',
+            description:
+              'Full task instruction/plan that Hi0 executes when the scheduled task runs (for schedule_task or update_schedule).',
+          },
+          cadence: {
+            type: 'string',
+            enum: ['hourly', 'daily', 'weekly', 'custom'],
+            description: 'Recurrence cadence for scheduled tasks.',
+          },
+          scheduleText: {
+            type: 'string',
+            description:
+              'Human-readable schedule rule, including local clock time when applicable (e.g. "每天08:30 左右执行", "每周一 09:00", "每小时自动执行", or custom condition).',
           },
         },
         required: ['action'],
@@ -1308,27 +1365,79 @@ export function createCoreSharedCapabilities(
       writes: true,
       execute: async (args, ctx) => {
         const rawAction = typeof args.action === 'string' ? args.action.trim().toLowerCase() : '';
-        if (rawAction !== 'set' && rawAction !== 'list' && rawAction !== 'cancel') {
-          return { ok: false, error: 'invalid_timer_action' };
+        if (rawAction === 'set' || rawAction === 'list' || rawAction === 'cancel') {
+          if (!timerFn) {
+            return { ok: false, error: 'timer_manager_unavailable' };
+          }
+          const timerRes = await timerFn(
+            {
+              action: rawAction,
+              ...(typeof args.label === 'string' && args.label.trim()
+                ? { label: args.label.trim() }
+                : {}),
+              ...(typeof args.durationSeconds === 'number'
+                ? { durationSeconds: args.durationSeconds }
+                : {}),
+              ...(typeof args.fireAt === 'string' && args.fireAt.trim()
+                ? { fireAt: args.fireAt.trim() }
+                : {}),
+              ...(typeof args.timerId === 'string' && args.timerId.trim()
+                ? { timerId: args.timerId.trim() }
+                : {}),
+            },
+            ctx,
+          );
+          if (rawAction === 'list' && scheduleFn) {
+            const schedRes = await scheduleFn({ action: 'list_schedules' }, ctx);
+            if (schedRes && Array.isArray(schedRes.tasks)) {
+              return { ...timerRes, scheduledTasks: schedRes.tasks };
+            }
+          }
+          return timerRes;
         }
-        return timerFn(
-          {
-            action: rawAction,
-            ...(typeof args.label === 'string' && args.label.trim()
-              ? { label: args.label.trim() }
-              : {}),
-            ...(typeof args.durationSeconds === 'number'
-              ? { durationSeconds: args.durationSeconds }
-              : {}),
-            ...(typeof args.fireAt === 'string' && args.fireAt.trim()
-              ? { fireAt: args.fireAt.trim() }
-              : {}),
-            ...(typeof args.timerId === 'string' && args.timerId.trim()
-              ? { timerId: args.timerId.trim() }
-              : {}),
-          },
-          ctx,
-        );
+
+        if (
+          rawAction === 'schedule_task' ||
+          rawAction === 'list_schedules' ||
+          rawAction === 'update_schedule' ||
+          rawAction === 'pause_schedule' ||
+          rawAction === 'resume_schedule' ||
+          rawAction === 'delete_schedule' ||
+          rawAction === 'run_schedule_now'
+        ) {
+          if (!scheduleFn) {
+            return { ok: false, error: 'scheduled_tasks_unavailable' };
+          }
+          const rawCadence = typeof args.cadence === 'string' ? args.cadence.trim() : '';
+          const cadence: ManagedScheduledCadence | undefined =
+            rawCadence === 'hourly' ||
+            rawCadence === 'daily' ||
+            rawCadence === 'weekly' ||
+            rawCadence === 'custom'
+              ? rawCadence
+              : undefined;
+          return scheduleFn(
+            {
+              action: rawAction,
+              ...(typeof args.scheduleId === 'string' && args.scheduleId.trim()
+                ? { scheduleId: args.scheduleId.trim() }
+                : {}),
+              ...(typeof args.title === 'string' && args.title.trim()
+                ? { title: args.title.trim() }
+                : {}),
+              ...(typeof args.prompt === 'string' && args.prompt.trim()
+                ? { prompt: args.prompt.trim() }
+                : {}),
+              ...(cadence ? { cadence } : {}),
+              ...(typeof args.scheduleText === 'string'
+                ? { scheduleText: args.scheduleText.trim() }
+                : {}),
+            },
+            ctx,
+          );
+        }
+
+        return { ok: false, error: 'invalid_timer_action' };
       },
     });
   }
