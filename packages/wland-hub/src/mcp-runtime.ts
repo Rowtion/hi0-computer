@@ -1586,44 +1586,44 @@ export function createMcpRuntime(options: {
     return `/workspace/${segments.join('/')}`;
   }
 
+  function buildCdpKeyCommands(keyName: string): CdpBatchCommand[] {
+    const info = parseCdpKeyCombo(keyName);
+    const modField = info.modifiers > 0 ? { modifiers: info.modifiers } : {};
+    const editCommands = resolveCdpEditCommands(info.key, info.modifiers);
+    return [
+      {
+        method: 'Input.dispatchKeyEvent',
+        params: {
+          type: 'keyDown',
+          key: info.key,
+          code: info.code,
+          windowsVirtualKeyCode: info.keyCode,
+          nativeVirtualKeyCode: info.keyCode,
+          ...modField,
+          ...(editCommands ? { commands: editCommands } : {}),
+          ...(!info.modifiers && (info.key === '\r' || info.key === 'Enter') ? { text: '\r' } : {}),
+        },
+      },
+      {
+        method: 'Input.dispatchKeyEvent',
+        params: {
+          type: 'keyUp',
+          key: info.key,
+          code: info.code,
+          windowsVirtualKeyCode: info.keyCode,
+          nativeVirtualKeyCode: info.keyCode,
+          ...modField,
+        },
+      },
+    ];
+  }
+
   async function dispatchCdpKey(
     keyName: string,
     targetId?: string,
     cdpPort?: number,
   ): Promise<void> {
-    const info = parseCdpKeyCombo(keyName);
-    const modField = info.modifiers > 0 ? { modifiers: info.modifiers } : {};
-    const editCommands = resolveCdpEditCommands(info.key, info.modifiers);
-    await cdpBatchOrSequential(
-      [
-        {
-          method: 'Input.dispatchKeyEvent',
-          params: {
-            type: 'keyDown',
-            key: info.key,
-            code: info.code,
-            windowsVirtualKeyCode: info.keyCode,
-            nativeVirtualKeyCode: info.keyCode,
-            ...modField,
-            ...(editCommands ? { commands: editCommands } : {}),
-            ...(!info.modifiers && (info.key === '\r' || info.key === 'Enter') ? { text: '\r' } : {}),
-          },
-        },
-        {
-          method: 'Input.dispatchKeyEvent',
-          params: {
-            type: 'keyUp',
-            key: info.key,
-            code: info.code,
-            windowsVirtualKeyCode: info.keyCode,
-            nativeVirtualKeyCode: info.keyCode,
-            ...modField,
-          },
-        },
-      ],
-      targetId,
-      cdpPort,
-    );
+    await cdpBatchOrSequential(buildCdpKeyCommands(keyName), targetId, cdpPort);
   }
 
   async function dispatchCdpClick(
@@ -4273,7 +4273,7 @@ export function createMcpRuntime(options: {
           app,
           win: activeWin,
         });
-        const cdp = await requireCdp();
+        await requireCdp();
         const typeSecret = await evalPage<{ protected?: boolean }>(
           buildDetectDomSecretFieldExpr(),
           targetId,
@@ -4285,27 +4285,28 @@ export function createMcpRuntime(options: {
             'Password and payment card fields are physically protected from AI input. Call human_takeover so the user can enter credentials directly.',
           );
         }
+        const batchCmds: CdpBatchCommand[] = [];
         if (input.clear === true) {
           await evalPage(
             `(() => { const el = document.activeElement; if (el && 'value' in el) { el.value = ''; el.dispatchEvent(new Event('input', { bubbles: true })); } })()`,
             targetId,
             typeCdpPort,
           ).catch(() => null);
-          await dispatchCdpKey('Control+A', targetId, typeCdpPort);
-          await dispatchCdpKey('Backspace', targetId, typeCdpPort);
+          batchCmds.push(...buildCdpKeyCommands('Control+A'), ...buildCdpKeyCommands('Backspace'));
         }
         const cdpLines = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
         for (let i = 0; i < cdpLines.length; i += 1) {
           if (cdpLines[i].length > 0) {
-            await cdp('Input.insertText', { text: cdpLines[i] }, targetId, typeCdpPort);
+            batchCmds.push({ method: 'Input.insertText', params: { text: cdpLines[i] } });
           }
           if (i < cdpLines.length - 1) {
-            await dispatchCdpKey('Enter', targetId, typeCdpPort);
+            batchCmds.push(...buildCdpKeyCommands('Enter'));
           }
         }
         if (shouldPressEnter) {
-          await dispatchCdpKey('Enter', targetId, typeCdpPort);
+          batchCmds.push(...buildCdpKeyCommands('Enter'));
         }
+        await cdpBatchOrSequential(batchCmds, targetId, typeCdpPort);
         return makeOk({
           channel: 'cdp',
           ...(typeCdpPort !== undefined ? { cdpPort: typeCdpPort } : {}),
