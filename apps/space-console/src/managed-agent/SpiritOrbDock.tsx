@@ -3540,7 +3540,7 @@ export function SpiritOrbDock({
                   </InertLayer>
                 ) : null}
 
-                {!dragOffset && !isAbyssOrRevealing ? (
+                {!dragOffset && !isBootstrapActive ? (
                   <PlacementMenu
                     id="hi0-spirit-orb-anchor-menu"
                     open={anchorPickerOpen}

@@ -55,7 +55,7 @@ export interface DesktopEntryLayerProps {
 }
 
 export type DesktopCardId = 'tasks' | 'apps';
-export type DesktopCardPresetSlot = 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right';
+type DesktopCardPresetSlot = 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right';
 export interface CardPoint {
   x: number;
   y: number;

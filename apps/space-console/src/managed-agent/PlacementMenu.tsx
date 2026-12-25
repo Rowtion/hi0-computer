@@ -9,7 +9,7 @@ import {
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { ChromeButton } from '../ui';
 
-export interface PlacementMenuItem {
+interface PlacementMenuItem {
   id: string;
   label: string;
   /** When defined, renders `role="menuitemradio"` with `aria-checked`; otherwise renders `role="menuitem"`. */
@@ -21,7 +21,7 @@ export interface PlacementMenuItem {
   onSelect: () => void;
 }
 
-export interface PlacementMenuProps {
+interface PlacementMenuProps {
   id?: string;
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -38,7 +38,7 @@ export interface PlacementMenuProps {
   restoreFocusOnSelect?: boolean;
 }
 
-export type PlacementMenuNavKey =
+type PlacementMenuNavKey =
   | 'ArrowRight'
   | 'ArrowLeft'
   | 'ArrowDown'
@@ -102,6 +102,7 @@ export function PlacementMenu({
 }: PlacementMenuProps) {
   const menuRef = useRef<HTMLDivElement | null>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const wasOpenRef = useRef(false);
   const [activeIndex, setActiveIndex] = useState(0);
 
   const restoreTriggerFocus = useCallback(() => {
@@ -127,7 +128,12 @@ export function PlacementMenu({
 
   // Move focus into the menu when opened (preferring the currently checked item).
   useEffect(() => {
-    if (!open || items.length === 0) return;
+    if (!open) {
+      wasOpenRef.current = false;
+      return;
+    }
+    if (wasOpenRef.current || items.length === 0) return;
+    wasOpenRef.current = true;
     const checkedIdx = items.findIndex((item) => item.checked === true);
     const initialIdx = checkedIdx >= 0 ? checkedIdx : 0;
     setActiveIndex(initialIdx);
@@ -143,7 +149,7 @@ export function PlacementMenu({
         window.cancelAnimationFrame(raf);
       }
     };
-  }, [open, items.length]);
+  }, [open, items]);
 
   // Dismiss on outside pointerdown without stealing focus from the clicked target.
   useEffect(() => {

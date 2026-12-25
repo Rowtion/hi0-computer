@@ -39,7 +39,7 @@
       "rawButtons": 1
     },
     "apps/space-console/src/components/Hi0BrowserWindow.tsx": {
-      "rawButtons": 38,
+      "rawButtons": 32,
       "rawInputs": 3
     },
     "apps/space-console/src/components/ShellWindowChrome.tsx": {
@@ -52,7 +52,7 @@
       "rawButtons": 8
     },
     "apps/space-console/src/components/SpatialDeliverableCard.tsx": {
-      "rawButtons": 22
+      "rawButtons": 13
     },
     "apps/space-console/src/components/SpatialTaskWindowCard.tsx": {
       "rawButtons": 6
@@ -111,8 +111,7 @@
       "rawInputs": 2
     },
     "apps/space-console/src/managed-agent/StageModelPopover.tsx": {
-      "rawButtons": 4,
-      "rawInputs": 1,
+      "rawButtons": 2,
       "rawDialogs": 1
     },
     "apps/space-console/src/managed-agent/desktop-entries.css": {
@@ -135,7 +134,7 @@
       "rawInputs": 1
     },
     "apps/space-console/src/native-apps/OutputsGalleryView.tsx": {
-      "rawButtons": 7,
+      "rawButtons": 6,
       "rawInputs": 1
     },
     "apps/space-console/src/native-apps/hi0-activity.css": {
@@ -151,10 +150,10 @@
       "rawInputs": 1
     },
     "apps/space-console/src/onboarding/OnboardingByokBrainForm.tsx": {
-      "rawButtons": 4
+      "rawButtons": 3
     },
     "apps/space-console/src/onboarding/OnboardingModelSystemStep.tsx": {
-      "rawButtons": 6
+      "rawButtons": 4
     },
     "apps/space-console/src/onboarding/onboarding.css": {
       "hardcodedColors": 149,
@@ -167,8 +166,7 @@
       "rawButtons": 2
     },
     "apps/space-console/src/settings/ModelPickerCombobox.tsx": {
-      "rawButtons": 3,
-      "rawInputs": 1
+      "rawButtons": 1
     },
     "apps/space-console/src/settings/NetworkSettingsSection.tsx": {
       "rawButtons": 1
@@ -184,7 +182,7 @@
       "pixelRadii": 28
     },
     "apps/space-console/src/settings/settings-macos.css": {
-      "hardcodedColors": 111,
+      "hardcodedColors": 112,
       "pixelRadii": 45
     },
     "apps/space-console/src/styles/global.css": {
