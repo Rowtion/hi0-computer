@@ -2,22 +2,33 @@ import { memo, useCallback, useId, useMemo, useState } from 'react';
 import {
   ArrowUpRight,
   Bot,
+  Camera,
   Check,
   ChevronDown,
   ChevronRight,
   Copy,
   CornerDownLeft,
+  Download,
+  FileCode2,
+  FileText,
   KeyRound,
+  Paperclip,
+  Play,
   Plus,
+  RotateCcw,
   Send,
+  SlidersHorizontal,
   Square,
   Trash2,
+  X,
 } from 'lucide-react';
 import {
   Alert,
   Badge,
   Button,
+  ChromeButton,
   DisclosureButton,
+  DropdownMenu,
   EmptyState,
   IconButton,
   Input,
@@ -38,14 +49,30 @@ import { formatByteSize, formatClockTime } from '../native-apps/activity-helpers
 import type { LiveWorkspaceOutput } from '../types/activity';
 import { ManagedMarkdown } from './ManagedMarkdown';
 import { ManagedQuestionCard } from './ManagedQuestionCard';
-import type {
-  ManagedInputMode,
-  ManagedMessage,
-  ManagedSessionDetail,
-  ManagedSessionSummary,
-  ManagedStreamingTurnState,
-  ManagedToolTrace,
+import {
+  buildStepScreenshotUrl,
+  collectSessionReplayFrames,
+  downloadSessionExport,
+} from './session-export';
+import { StepReplayModal } from './StepReplayModal';
+import {
+  formatEstimatedUsd,
+  formatTokenCount,
+  sumTurnTokens,
+  type ManagedInputMode,
+  type ManagedMessage,
+  type ManagedSessionBudget,
+  type ManagedSessionDetail,
+  type ManagedSessionSummary,
+  type ManagedStreamingTurnState,
+  type ManagedToolTrace,
 } from './types';
+import type { ManagedPromptImageAttachment } from './useManagedAgent';
+import {
+  buildPromptPayloadWithAttachments,
+  openWorkspaceFilePicker,
+  useWorkspaceAttachments,
+} from './workspace-attachments';
 import './managed-stage.css';
 import './managed-session-view.css';
 
@@ -61,6 +88,7 @@ export interface ManagedSessionDetailViewProps {
   lastError?: string | null;
   onCreateSession: () => void | Promise<unknown>;
   onDeleteSession: (sessionId: string) => void | Promise<unknown>;
+  onRerunSession?: (promptText: string) => void | Promise<unknown>;
   onOpenOutput?: (
     path: string,
     siblings?: LiveWorkspaceOutput[],
@@ -70,6 +98,7 @@ export interface ManagedSessionDetailViewProps {
     text: string,
     mode?: ManagedInputMode,
     sessionId?: string | null,
+    images?: readonly ManagedPromptImageAttachment[],
   ) => void | Promise<unknown>;
   onSteer: (text: string, sessionId?: string | null) => void | Promise<unknown>;
   onCancel: (sessionId?: string | null) => void | Promise<unknown>;
@@ -78,6 +107,10 @@ export interface ManagedSessionDetailViewProps {
     answers: Record<string, string | string[]>,
     action?: 'answered' | 'declined',
     sessionId?: string | null,
+  ) => void | Promise<unknown>;
+  onUpdateBudget?: (
+    sessionId: string,
+    budget: ManagedSessionBudget | null,
   ) => void | Promise<unknown>;
   onOpenAgentSettings?: () => void;
 }
@@ -160,19 +193,25 @@ function DeliverablePreviewChip({
 }
 
 const ToolTracesList = memo(function ToolTracesList({
+  sessionId,
   traces,
   outputsByRel,
   taskOutputs,
+  frameIndexByKey,
   onOpenOutput,
+  onOpenReplayAt,
 }: {
+  sessionId: string;
   traces: readonly ManagedToolTrace[];
   outputsByRel: ReadonlyMap<string, LiveWorkspaceOutput>;
   taskOutputs: LiveWorkspaceOutput[];
+  frameIndexByKey: ReadonlyMap<string, number>;
   onOpenOutput?: (
     path: string,
     siblings?: LiveWorkspaceOutput[],
     originRect?: QuickLookOriginRect | null,
   ) => void;
+  onOpenReplayAt?: (frameIndex: number) => void;
 }) {
   const { t, tp, locale } = useI18n();
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
@@ -189,8 +228,12 @@ const ToolTracesList = memo(function ToolTracesList({
     <div className="hi0-msess__steps" role="list">
       {traces.map((tr) => {
         const parsed = parseManagedToolTrace(tr, outputsByRel, locale);
+        const shots = tr.screenshots ?? [];
         const hasDetails = Boolean(
-          parsed.inputBlock || parsed.outputBlock || parsed.producedOutputs.length > 0,
+          parsed.inputBlock ||
+            parsed.outputBlock ||
+            parsed.producedOutputs.length > 0 ||
+            shots.length > 0,
         );
         const isOpen = Boolean(expandedIds[tr.callId]);
         const dur = formatTraceDuration(tr);
@@ -228,6 +271,12 @@ const ToolTracesList = memo(function ToolTracesList({
               ) : null}
 
               <span className="hi0-msess__step-right">
+                {shots.length > 0 ? (
+                  <span className="hi0-msess__step-shots-pill">
+                    <Camera size={10.5} aria-hidden="true" />
+                    <span>{tp('activity.managed.stepScreenshotsCount', shots.length)}</span>
+                  </span>
+                ) : null}
                 {parsed.producedOutputs.length > 0 ? (
                   <span className="hi0-msess__step-files-pill">
                     {tp('activity.run.deliverables', parsed.producedOutputs.length)}
@@ -244,6 +293,29 @@ const ToolTracesList = memo(function ToolTracesList({
               </span>
             </button>
 
+            {/* Inline step screenshot thumbnails — click any thumbnail to open Replay at that frame */}
+            {!isOpen && shots.length > 0 ? (
+              <div className="hi0-msess__step-inline-shots">
+                {shots.slice(0, 4).map((shot) => {
+                  const frameIdx = frameIndexByKey.get(`${tr.callId}:${shot.id}`) ?? 0;
+                  return (
+                    <ChromeButton
+                      key={shot.id}
+                      className="hi0-msess__step-shot-thumb"
+                      aria-label={t('activity.managed.openScreenshotAria')}
+                      onClick={() => onOpenReplayAt?.(frameIdx)}
+                    >
+                      <img
+                        src={buildStepScreenshotUrl(sessionId, shot.filename)}
+                        alt=""
+                        loading="lazy"
+                      />
+                    </ChromeButton>
+                  );
+                })}
+              </div>
+            ) : null}
+
             {/* Quick-access step deliverables visible inline even while step details are collapsed */}
             {!isOpen && parsed.producedOutputs.length > 0 ? (
               <div className="hi0-msess__step-inline-outputs">
@@ -259,9 +331,37 @@ const ToolTracesList = memo(function ToolTracesList({
               </div>
             ) : null}
 
-            {/* Structured Step Input / Output / Produced Files */}
+            {/* Structured Step Input / Output / Screenshots / Produced Files */}
             {hasDetails && isOpen ? (
               <div className="hi0-msess__step-body">
+                {shots.length > 0 ? (
+                  <div className="hi0-msess__io-section">
+                    <div className="hi0-msess__io-head">
+                      <span className="hi0-msess__io-label">
+                        {t('activity.managed.stepScreenshots')}
+                      </span>
+                    </div>
+                    <div className="hi0-msess__step-shots-grid">
+                      {shots.map((shot) => {
+                        const frameIdx = frameIndexByKey.get(`${tr.callId}:${shot.id}`) ?? 0;
+                        return (
+                          <ChromeButton
+                            key={shot.id}
+                            className="hi0-msess__step-shot-thumb hi0-msess__step-shot-thumb--lg"
+                            aria-label={t('activity.managed.openScreenshotAria')}
+                            onClick={() => onOpenReplayAt?.(frameIdx)}
+                          >
+                            <img
+                              src={buildStepScreenshotUrl(sessionId, shot.filename)}
+                              alt=""
+                              loading="lazy"
+                            />
+                          </ChromeButton>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : null}
                 {parsed.inputBlock ? (
                   <div className="hi0-msess__io-section">
                     <div className="hi0-msess__io-head">
@@ -349,23 +449,29 @@ const ToolTracesList = memo(function ToolTracesList({
 const EMPTY_DETAIL_MESSAGES: readonly ManagedMessage[] = [];
 
 const ManagedHistoryTurnItem = memo(function ManagedHistoryTurnItem({
+  sessionId,
   msg,
   thoughtOpen,
   onToggleThought,
   outputsByRel,
   taskOutputs,
+  frameIndexByKey,
   onOpenOutput,
+  onOpenReplayAt,
 }: {
+  sessionId: string;
   msg: ManagedMessage;
   thoughtOpen: boolean;
   onToggleThought: (msgId: string) => void;
   outputsByRel: ReadonlyMap<string, LiveWorkspaceOutput>;
   taskOutputs: LiveWorkspaceOutput[];
+  frameIndexByKey: ReadonlyMap<string, number>;
   onOpenOutput?: (
     path: string,
     siblings?: LiveWorkspaceOutput[],
     originRect?: QuickLookOriginRect | null,
   ) => void;
+  onOpenReplayAt?: (frameIndex: number) => void;
 }) {
   const { t, tp } = useI18n();
   const thoughtPanelId = useId();
@@ -376,6 +482,26 @@ const ManagedHistoryTurnItem = memo(function ManagedHistoryTurnItem({
         ? t('activity.managed.roleSystem')
         : t('activity.managed.roleAssistant');
   const clock = formatClockTime(msg.createdAt, false);
+  const turnTotalTokens = sumTurnTokens(msg.usage);
+  const turnUsageBreakdown = useMemo(() => {
+    if (!msg.usage || turnTotalTokens <= 0) return '';
+    const parts: string[] = [
+      t('managed.usage.turnSummary', {
+        in: formatTokenCount(msg.usage.inputTokens ?? 0),
+        out: formatTokenCount(msg.usage.outputTokens ?? 0),
+      }),
+    ];
+    if (msg.usage.cacheReadTokens) {
+      parts.push(t('managed.usage.cacheRead', { tokens: formatTokenCount(msg.usage.cacheReadTokens) }));
+    }
+    if (msg.usage.cacheWriteTokens) {
+      parts.push(t('managed.usage.cacheWrite', { tokens: formatTokenCount(msg.usage.cacheWriteTokens) }));
+    }
+    if (msg.usage.reasoningTokens) {
+      parts.push(t('managed.usage.reasoning', { tokens: formatTokenCount(msg.usage.reasoningTokens) }));
+    }
+    return parts.join(' · ');
+  }, [msg.usage, turnTotalTokens, t]);
 
   return (
     <article className="hi0-msess__turn" data-role={msg.role}>
@@ -392,6 +518,17 @@ const ManagedHistoryTurnItem = memo(function ManagedHistoryTurnItem({
         ) : null}
         {msg.toolTraces && msg.toolTraces.length > 0 ? (
           <span>{tp('activity.managed.toolsCount', msg.toolTraces.length)}</span>
+        ) : null}
+        {msg.role === 'assistant' && turnTotalTokens > 0 ? (
+          <span className="hi0-msess__turn-usage" title={turnUsageBreakdown}>
+            <span>{t('managed.usage.tokens', { tokens: formatTokenCount(turnTotalTokens) })}</span>
+            <span>·</span>
+            <span>
+              {typeof msg.estimatedCostUsd === 'number'
+                ? t('managed.usage.estCost', { cost: formatEstimatedUsd(msg.estimatedCostUsd) })
+                : t('managed.usage.costUnavailable')}
+            </span>
+          </span>
         ) : null}
         {clock ? <span>{clock}</span> : null}
       </div>
@@ -428,10 +565,13 @@ const ManagedHistoryTurnItem = memo(function ManagedHistoryTurnItem({
 
       {msg.toolTraces && msg.toolTraces.length > 0 ? (
         <ToolTracesList
+          sessionId={sessionId}
           traces={msg.toolTraces}
           outputsByRel={outputsByRel}
           taskOutputs={taskOutputs}
+          frameIndexByKey={frameIndexByKey}
           onOpenOutput={onOpenOutput}
+          onOpenReplayAt={onOpenReplayAt}
         />
       ) : null}
 
@@ -456,18 +596,36 @@ export function ManagedSessionDetailView({
   lastError = null,
   onCreateSession,
   onDeleteSession,
+  onRerunSession,
   onOpenOutput,
   onSendPrompt,
   onSteer,
   onCancel,
   onAnswerQuestion,
+  onUpdateBudget,
   onOpenAgentSettings,
 }: ManagedSessionDetailViewProps) {
-  const { t, tp } = useI18n();
+  const { t, tp, locale } = useI18n();
   const [draft, setDraft] = useState('');
   const [liveMode, setLiveMode] = useState<'steer' | 'followup'>('steer');
   const [openThoughts, setOpenThoughts] = useState<Record<string, boolean>>({});
   const [submittingQuestion, setSubmittingQuestion] = useState(false);
+  const [replayOpen, setReplayOpen] = useState(false);
+  const [replayStartIndex, setReplayStartIndex] = useState(0);
+  const [dragActive, setDragActive] = useState(false);
+  const {
+    pendingImages,
+    pendingFiles,
+    hasUploadingFiles,
+    ingestFiles,
+    removeImage,
+    removeFile,
+    clearAttachments,
+  } = useWorkspaceAttachments();
+  const [budgetOpen, setBudgetOpen] = useState(false);
+  const [maxStepsDraft, setMaxStepsDraft] = useState('');
+  const [maxSpendDraft, setMaxSpendDraft] = useState('');
+  const [savingBudget, setSavingBudget] = useState(false);
 
   const modeOptions = useMemo(
     () => [
@@ -487,6 +645,24 @@ export function ManagedSessionDetailView({
   }, [outputsByRel, taskOutputs]);
 
   const mutableTaskOutputs = useMemo(() => taskOutputs.slice(), [taskOutputs]);
+
+  const replayFrames = useMemo(
+    () => collectSessionReplayFrames(session, streaming, resolvedOutputsMap, locale),
+    [session, streaming, resolvedOutputsMap, locale],
+  );
+
+  const frameIndexByKey = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const frame of replayFrames) {
+      map.set(frame.key, frame.frameIndex);
+    }
+    return map;
+  }, [replayFrames]);
+
+  const handleOpenReplayAt = useCallback((frameIndex: number) => {
+    setReplayStartIndex(frameIndex);
+    setReplayOpen(true);
+  }, []);
 
   const handleToggleThought = useCallback((msgId: string) => {
     setOpenThoughts((prev) => ({ ...prev, [msgId]: !prev[msgId] }));
@@ -555,22 +731,126 @@ export function ManagedSessionDetailView({
               ? t('managed.status.cancelled')
               : t('managed.status.completed');
 
+  const firstUserPrompt = useMemo(() => {
+    const firstUser = messages.find((m) => m.role === 'user' && m.text.trim().length > 0);
+    return firstUser?.text.trim() ?? '';
+  }, [messages]);
+
+  const hasPendingAttachments = pendingImages.length > 0 || pendingFiles.length > 0;
+  const canSubmitIdle =
+    !sending && !hasUploadingFiles && (Boolean(draft.trim()) || hasPendingAttachments);
+
+  const handleRerun = () => {
+    if (!firstUserPrompt) return;
+    if (!configured && onOpenAgentSettings) {
+      onOpenAgentSettings();
+      return;
+    }
+    if (onRerunSession) {
+      void onRerunSession(firstUserPrompt);
+    }
+  };
+
   const handleSubmit = () => {
     if (!configured && onOpenAgentSettings) {
       onOpenAgentSettings();
       return;
     }
-    const clean = draft.trim();
-    if (!clean) return;
-    setDraft('');
+    if (hasUploadingFiles) return;
     if (isRunning) {
+      const clean = draft.trim();
+      if (!clean) return;
+      setDraft('');
       if (liveMode === 'steer') {
         void onSteer(clean, session.id);
       } else {
         void onSendPrompt(clean, 'followup', session.id);
       }
-    } else {
-      void onSendPrompt(clean, 'prompt', session.id);
+      return;
+    }
+    const payload = buildPromptPayloadWithAttachments({
+      text: draft,
+      images: pendingImages,
+      files: pendingFiles,
+      imageFallbackText: t('managed.orb.imagePromptFallback'),
+      fileFallbackText: t('managed.orb.filePromptFallback'),
+    });
+    if (!payload) return;
+    setDraft('');
+    clearAttachments();
+    void onSendPrompt(
+      payload.text,
+      'prompt',
+      session.id,
+      payload.images.length > 0 ? payload.images : undefined,
+    );
+  };
+
+  const sessionTotalTokens = sumTurnTokens(session.usage);
+  const sessionUsageTitle = session.usage
+    ? [
+        t('managed.usage.turnSummary', {
+          in: formatTokenCount(session.usage.inputTokens ?? 0),
+          out: formatTokenCount(session.usage.outputTokens ?? 0),
+        }),
+        session.usage.cacheReadTokens
+          ? t('managed.usage.cacheRead', {
+              tokens: formatTokenCount(session.usage.cacheReadTokens),
+            })
+          : null,
+        session.usage.cacheWriteTokens
+          ? t('managed.usage.cacheWrite', {
+              tokens: formatTokenCount(session.usage.cacheWriteTokens),
+            })
+          : null,
+        session.usage.reasoningTokens
+          ? t('managed.usage.reasoning', {
+              tokens: formatTokenCount(session.usage.reasoningTokens),
+            })
+          : null,
+      ]
+        .filter(Boolean)
+        .join(' · ')
+    : undefined;
+
+  const hasBudgetCap = Boolean(session.budget?.maxSteps || session.budget?.maxSpendUsd);
+
+  const handleToggleBudget = () => {
+    if (!budgetOpen) {
+      setMaxStepsDraft(session.budget?.maxSteps ? String(session.budget.maxSteps) : '');
+      setMaxSpendDraft(session.budget?.maxSpendUsd ? String(session.budget.maxSpendUsd) : '');
+    }
+    setBudgetOpen((prev) => !prev);
+  };
+
+  const handleSaveBudget = async () => {
+    if (!onUpdateBudget) return;
+    const parsedSteps = maxStepsDraft.trim() ? Number.parseInt(maxStepsDraft.trim(), 10) : null;
+    const parsedSpend = maxSpendDraft.trim() ? Number.parseFloat(maxSpendDraft.trim()) : null;
+    const nextBudget: ManagedSessionBudget = {
+      maxSteps: parsedSteps && Number.isFinite(parsedSteps) && parsedSteps > 0 ? parsedSteps : null,
+      maxSpendUsd:
+        parsedSpend && Number.isFinite(parsedSpend) && parsedSpend > 0 ? parsedSpend : null,
+    };
+    setSavingBudget(true);
+    try {
+      await onUpdateBudget(session.id, nextBudget);
+      setBudgetOpen(false);
+    } finally {
+      setSavingBudget(false);
+    }
+  };
+
+  const handleClearBudget = async () => {
+    if (!onUpdateBudget) return;
+    setSavingBudget(true);
+    try {
+      await onUpdateBudget(session.id, null);
+      setMaxStepsDraft('');
+      setMaxSpendDraft('');
+      setBudgetOpen(false);
+    } finally {
+      setSavingBudget(false);
     }
   };
 
@@ -586,6 +866,35 @@ export function ManagedSessionDetailView({
             <Badge size="sm" tone="neutral">
               {session.model || session.provider}
             </Badge>
+            {sessionTotalTokens > 0 ? (
+              <span className="hi0-msess__usage-pill" title={sessionUsageTitle}>
+                <span>{t('managed.usage.tokens', { tokens: formatTokenCount(sessionTotalTokens) })}</span>
+                <span>·</span>
+                <span>
+                  {typeof session.estimatedCostUsd === 'number'
+                    ? t('managed.usage.estCost', {
+                        cost: formatEstimatedUsd(session.estimatedCostUsd),
+                      })
+                    : t('managed.usage.costUnavailable')}
+                </span>
+              </span>
+            ) : null}
+            {session.budget?.maxSteps ? (
+              <Badge size="sm" tone="neutral">
+                {t('managed.budget.stepsProgress', {
+                  used: session.stepCount ?? 0,
+                  cap: session.budget.maxSteps,
+                })}
+              </Badge>
+            ) : null}
+            {session.budget?.maxSpendUsd ? (
+              <Badge size="sm" tone="neutral">
+                {t('managed.budget.spendProgress', {
+                  spent: formatEstimatedUsd(session.estimatedCostUsd ?? 0),
+                  cap: formatEstimatedUsd(session.budget.maxSpendUsd),
+                })}
+              </Badge>
+            ) : null}
             {updatedClock ? <span>{updatedClock}</span> : null}
             {mutableTaskOutputs.length > 0 ? (
               <span>· {tp('activity.run.deliverables', mutableTaskOutputs.length)}</span>
@@ -594,6 +903,72 @@ export function ManagedSessionDetailView({
         </div>
 
         <div className="hi0-msess__actions">
+          {replayFrames.length > 0 ? (
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => handleOpenReplayAt(0)}
+            >
+              <Play size={12.5} aria-hidden="true" />
+              <span>{t('activity.managed.replayAction')}</span>
+              <span className="hi0-msess__action-count tabular-nums">{replayFrames.length}</span>
+            </Button>
+          ) : null}
+
+          <DropdownMenu.Root>
+            <DropdownMenu.Trigger asChild>
+              <Button size="sm" variant="secondary">
+                <Download size={12.5} aria-hidden="true" />
+                <span>{t('activity.managed.exportAction')}</span>
+              </Button>
+            </DropdownMenu.Trigger>
+            <DropdownMenu.Portal>
+              <DropdownMenu.Content
+                className="hi0-msess__export-menu"
+                sideOffset={6}
+                align="end"
+              >
+                <DropdownMenu.Item
+                  className="hi0-msess__export-item"
+                  onSelect={() => downloadSessionExport(session, mutableTaskOutputs, 'markdown')}
+                >
+                  <FileText size={13} aria-hidden="true" />
+                  <span>{t('activity.managed.exportMarkdown')}</span>
+                </DropdownMenu.Item>
+                <DropdownMenu.Item
+                  className="hi0-msess__export-item"
+                  onSelect={() => downloadSessionExport(session, mutableTaskOutputs, 'json')}
+                >
+                  <FileCode2 size={13} aria-hidden="true" />
+                  <span>{t('activity.managed.exportJson')}</span>
+                </DropdownMenu.Item>
+              </DropdownMenu.Content>
+            </DropdownMenu.Portal>
+          </DropdownMenu.Root>
+
+          {onRerunSession && firstUserPrompt ? (
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={sending}
+              onClick={handleRerun}
+            >
+              <RotateCcw size={12.5} aria-hidden="true" />
+              <span>{t('activity.managed.rerunAction')}</span>
+            </Button>
+          ) : null}
+
+          {onUpdateBudget ? (
+            <Button
+              size="sm"
+              variant={hasBudgetCap || budgetOpen ? 'primary' : 'secondary'}
+              aria-expanded={budgetOpen}
+              onClick={handleToggleBudget}
+            >
+              <SlidersHorizontal size={12.5} aria-hidden="true" />
+              <span>{t('managed.budget.button')}</span>
+            </Button>
+          ) : null}
           <Button size="sm" variant="secondary" onClick={() => void onCreateSession()}>
             <Plus size={13} aria-hidden="true" />
             <span>{t('activity.managed.newSession')}</span>
@@ -604,6 +979,56 @@ export function ManagedSessionDetailView({
           </Button>
         </div>
       </header>
+
+      {budgetOpen && onUpdateBudget ? (
+        <section className="hi0-msess__budget-panel" aria-label={t('managed.budget.title')}>
+          <div className="hi0-msess__budget-fields">
+            <div className="hi0-msess__budget-field">
+              <Input
+                label={t('managed.budget.maxStepsLabel')}
+                type="number"
+                min={1}
+                step={1}
+                value={maxStepsDraft}
+                placeholder={t('managed.budget.maxStepsPlaceholder')}
+                onChange={(ev) => setMaxStepsDraft(ev.target.value)}
+              />
+            </div>
+            <div className="hi0-msess__budget-field">
+              <Input
+                label={t('managed.budget.maxSpendLabel')}
+                type="number"
+                min={0.01}
+                step={0.1}
+                value={maxSpendDraft}
+                placeholder={t('managed.budget.maxSpendPlaceholder')}
+                onChange={(ev) => setMaxSpendDraft(ev.target.value)}
+              />
+            </div>
+            <div className="hi0-msess__budget-btns">
+              <Button
+                size="sm"
+                variant="primary"
+                disabled={savingBudget}
+                onClick={() => void handleSaveBudget()}
+              >
+                {t('managed.budget.save')}
+              </Button>
+              {hasBudgetCap ? (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={savingBudget}
+                  onClick={() => void handleClearBudget()}
+                >
+                  {t('managed.budget.clear')}
+                </Button>
+              ) : null}
+            </div>
+          </div>
+          <p className="hi0-msess__budget-hint">{t('managed.budget.estimateHint')}</p>
+        </section>
+      ) : null}
 
       {/* Task-scoped Deliverables Strip — Click any artifact for instant Quick Look preview */}
       {mutableTaskOutputs.length > 0 ? (
@@ -636,12 +1061,15 @@ export function ManagedSessionDetailView({
         {messages.map((msg) => (
           <ManagedHistoryTurnItem
             key={msg.id}
+            sessionId={session.id}
             msg={msg}
             thoughtOpen={Boolean(openThoughts[msg.id])}
             onToggleThought={handleToggleThought}
             outputsByRel={resolvedOutputsMap}
             taskOutputs={mutableTaskOutputs}
+            frameIndexByKey={frameIndexByKey}
             onOpenOutput={onOpenOutput}
+            onOpenReplayAt={handleOpenReplayAt}
           />
         ))}
 
@@ -660,10 +1088,13 @@ export function ManagedSessionDetailView({
             ) : null}
             {streaming.tools.length > 0 ? (
               <ToolTracesList
+                sessionId={session.id}
                 traces={streaming.tools}
                 outputsByRel={resolvedOutputsMap}
                 taskOutputs={mutableTaskOutputs}
+                frameIndexByKey={frameIndexByKey}
                 onOpenOutput={onOpenOutput}
+                onOpenReplayAt={handleOpenReplayAt}
               />
             ) : null}
             {streaming.text.trim() ? (
@@ -702,7 +1133,26 @@ export function ManagedSessionDetailView({
         ) : null}
       </div>
 
-      <div className="hi0-msess__composer">
+      <div
+        className="hi0-msess__composer"
+        data-drag-active={dragActive ? 'true' : 'false'}
+        onDragOver={(ev) => {
+          if (isRunning) return;
+          if (ev.dataTransfer?.types?.includes('Files')) {
+            ev.preventDefault();
+            setDragActive(true);
+          }
+        }}
+        onDragLeave={() => setDragActive(false)}
+        onDrop={(ev) => {
+          setDragActive(false);
+          if (isRunning) return;
+          if (ev.dataTransfer?.files && ev.dataTransfer.files.length > 0) {
+            ev.preventDefault();
+            ingestFiles(ev.dataTransfer.files);
+          }
+        }}
+      >
         {isRunning ? (
           <div className="hi0-msess__composer-row">
             <SegmentedControl
@@ -751,6 +1201,40 @@ export function ManagedSessionDetailView({
           </div>
         ) : (
           <>
+            {hasPendingAttachments ? (
+              <div className="hi0-msess__attachments">
+                {pendingImages.map((img, idx) => (
+                  <span key={`${img.name}-${idx}`} className="hi0-msess__att-chip hi0-msess__att-chip--img">
+                    <img src={img.previewUrl} alt="" className="hi0-msess__att-thumb" />
+                    <span className="hi0-msess__att-name">{img.name}</span>
+                    <ChromeButton
+                      className="hi0-msess__att-remove"
+                      aria-label={t('activity.managed.removeAttachmentAria')}
+                      onClick={() => removeImage(idx)}
+                    >
+                      <X size={11} aria-hidden="true" />
+                    </ChromeButton>
+                  </span>
+                ))}
+                {pendingFiles.map((file) => (
+                  <span
+                    key={file.id}
+                    className="hi0-msess__att-chip"
+                    data-uploading={file.uploading ? 'true' : 'false'}
+                  >
+                    <Paperclip size={11.5} aria-hidden="true" />
+                    <span className="hi0-msess__att-name">{file.name}</span>
+                    <ChromeButton
+                      className="hi0-msess__att-remove"
+                      aria-label={t('activity.managed.removeAttachmentAria')}
+                      onClick={() => removeFile(file.id)}
+                    >
+                      <X size={11} aria-hidden="true" />
+                    </ChromeButton>
+                  </span>
+                ))}
+              </div>
+            ) : null}
             <Textarea
               label={t('activity.managed.composerLabel')}
               hideLabel
@@ -765,6 +1249,13 @@ export function ManagedSessionDetailView({
                   : t('managed.composerUnconfiguredPlaceholder')
               }
               onChange={(ev) => setDraft(ev.target.value)}
+              onPaste={(ev) => {
+                const files = ev.clipboardData?.files;
+                if (files && files.length > 0) {
+                  ev.preventDefault();
+                  ingestFiles(files);
+                }
+              }}
               onKeyDown={(ev) => {
                 if (ev.key === 'Enter' && !ev.shiftKey && !ev.nativeEvent.isComposing) {
                   ev.preventDefault();
@@ -773,11 +1264,19 @@ export function ManagedSessionDetailView({
               }}
             />
             <div className="hi0-msess__composer-row">
-              <span />
+              <IconButton
+                size="sm"
+                variant="ghost"
+                disabled={sending}
+                aria-label={t('activity.managed.attachFileAria')}
+                onClick={() => openWorkspaceFilePicker(ingestFiles)}
+              >
+                <Paperclip size={14} aria-hidden="true" />
+              </IconButton>
               <Button
                 size="sm"
                 variant="primary"
-                disabled={sending || !draft.trim()}
+                disabled={!canSubmitIdle}
                 onClick={handleSubmit}
               >
                 <Send size={12.5} aria-hidden="true" />
@@ -787,6 +1286,14 @@ export function ManagedSessionDetailView({
           </>
         )}
       </div>
+
+      <StepReplayModal
+        open={replayOpen}
+        onOpenChange={setReplayOpen}
+        sessionTitle={displayTitle}
+        frames={replayFrames}
+        initialIndex={replayStartIndex}
+      />
     </div>
   );
 }

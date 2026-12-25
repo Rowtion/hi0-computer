@@ -950,6 +950,387 @@ test('ManagedSessionStore.deleteProvider clears external secretStore with or wit
   }
 });
 
+test('ManagedSessionStore migrates legacy SQLite DBs without data loss and persists cumulative usage, cost estimates, and budget caps across restart', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-session-store-usage-mig-'));
+  const dbPath = join(dir, 'legacy-managed.sqlite');
+
+  try {
+    // 1. Seed a legacy DB missing usage/cost/step/budget columns on managed_sessions and managed_messages
+    const legacyDb = openManagedSqliteDb(dbPath);
+    legacyDb.exec(`
+      CREATE TABLE managed_sessions (
+        id TEXT PRIMARY KEY,
+        agent_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        status TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        model TEXT NOT NULL,
+        last_message_preview TEXT,
+        pending_question_json TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE managed_messages (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT NOT NULL UNIQUE,
+        session_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        text TEXT NOT NULL,
+        thought TEXT,
+        mode TEXT,
+        is_sidecar INTEGER NOT NULL DEFAULT 0,
+        query_id TEXT,
+        tool_traces_json TEXT,
+        stop_reason TEXT,
+        created_at INTEGER NOT NULL
+      );
+      INSERT INTO managed_sessions (id, agent_id, title, status, provider, model, created_at, updated_at)
+      VALUES ('wrun_legacy_001', 'default-operator', 'Legacy Session', 'completed', 'anthropic', 'claude-sonnet-5-5', 1000, 1500);
+      INSERT INTO managed_messages (id, session_id, role, text, mode, created_at)
+      VALUES ('mmsg_legacy_001', 'wrun_legacy_001', 'user', 'Preserved legacy prompt', 'prompt', 1000);
+    `);
+    legacyDb.close();
+
+    // 2. Open with ManagedSessionStore -> automatic PRAGMA table_info migration must preserve legacy rows
+    const store1 = new ManagedSessionStore({ dbPath });
+    try {
+      const legacyDetail = store1.getSessionDetail('wrun_legacy_001');
+      assert.ok(legacyDetail);
+      assert.equal(legacyDetail.title, 'Legacy Session');
+      assert.equal(legacyDetail.messages.length, 1);
+      assert.equal(legacyDetail.messages[0]?.text, 'Preserved legacy prompt');
+      assert.equal(legacyDetail.usage, undefined);
+      assert.equal(legacyDetail.estimatedCostUsd, undefined);
+      assert.equal(legacyDetail.stepCount, undefined);
+      assert.equal(legacyDetail.budget, undefined);
+
+      // 3. Create new session with initial budget caps and record 2 turns of usage
+      const session = store1.createSession({
+        title: 'Budgeted Session',
+        provider: 'anthropic',
+        model: 'claude-sonnet-5-5',
+        budget: { maxSteps: 10, maxSpendUsd: 0.5 },
+      });
+      assert.deepEqual(session.budget, { maxSteps: 10, maxSpendUsd: 0.5 });
+
+      const msg1 = store1.appendMessage({
+        sessionId: session.id,
+        role: 'assistant',
+        text: 'Turn 1 done',
+        usage: { inputTokens: 10_000, outputTokens: 2_000, cacheReadTokens: 5_000 },
+        estimatedCostUsd: 0.0615,
+      });
+      assert.deepEqual(msg1.usage, { inputTokens: 10_000, outputTokens: 2_000, cacheReadTokens: 5_000 });
+      assert.equal(msg1.estimatedCostUsd, 0.0615);
+
+      const afterTurn1 = store1.recordSessionUsage(session.id, {
+        usage: { inputTokens: 10_000, outputTokens: 2_000, cacheReadTokens: 5_000 },
+        estimatedCostUsd: 0.0615,
+        stepsDelta: 3,
+      });
+      assert.ok(afterTurn1);
+      assert.deepEqual(afterTurn1.usage, {
+        inputTokens: 10_000,
+        outputTokens: 2_000,
+        cacheReadTokens: 5_000,
+      });
+      assert.equal(afterTurn1.estimatedCostUsd, 0.0615);
+      assert.equal(afterTurn1.stepCount, 3);
+
+      // Turn 2 adds partial usage + reasoning tokens
+      const afterTurn2 = store1.recordSessionUsage(session.id, {
+        usage: { inputTokens: 4_000, outputTokens: 1_000, reasoningTokens: 500 },
+        estimatedCostUsd: 0.0345,
+        stepsDelta: 2,
+      });
+      assert.ok(afterTurn2);
+      assert.deepEqual(afterTurn2.usage, {
+        inputTokens: 14_000,
+        outputTokens: 3_000,
+        cacheReadTokens: 5_000,
+        reasoningTokens: 500,
+      });
+      assert.equal(afterTurn2.estimatedCostUsd, 0.096);
+      assert.equal(afterTurn2.stepCount, 5);
+
+      // Update budget caps (raise steps, clear spend cap)
+      const afterBudget = store1.updateSessionBudget(session.id, {
+        maxSteps: 20,
+        maxSpendUsd: null,
+      });
+      assert.ok(afterBudget);
+      assert.deepEqual(afterBudget.budget, { maxSteps: 20 });
+
+      // Unpriced session records tokens & steps while leaving estimatedCostUsd undefined
+      const unpricedSession = store1.createSession({
+        title: 'Custom Relay Session',
+        provider: 'custom:relay',
+        model: 'custom-model',
+      });
+      const unpricedAfter = store1.recordSessionUsage(unpricedSession.id, {
+        usage: { inputTokens: 5_000, outputTokens: 1_000 },
+        estimatedCostUsd: null,
+        stepsDelta: 1,
+      });
+      assert.ok(unpricedAfter);
+      assert.deepEqual(unpricedAfter.usage, { inputTokens: 5_000, outputTokens: 1_000 });
+      assert.equal(unpricedAfter.estimatedCostUsd, undefined);
+      assert.equal(unpricedAfter.stepCount, 1);
+
+      // Verify persistence across full DB close + reopen
+      store1.close();
+      const store2 = new ManagedSessionStore({ dbPath });
+      try {
+        const reopened = store2.getSessionDetail(session.id);
+        assert.ok(reopened);
+        assert.deepEqual(reopened.usage, {
+          inputTokens: 14_000,
+          outputTokens: 3_000,
+          cacheReadTokens: 5_000,
+          reasoningTokens: 500,
+        });
+        assert.equal(reopened.estimatedCostUsd, 0.096);
+        assert.equal(reopened.stepCount, 5);
+        assert.deepEqual(reopened.budget, { maxSteps: 20 });
+        assert.equal(reopened.messages[0]?.estimatedCostUsd, 0.0615);
+        assert.deepEqual(reopened.messages[0]?.usage, {
+          inputTokens: 10_000,
+          outputTokens: 2_000,
+          cacheReadTokens: 5_000,
+        });
+      } finally {
+        store2.close();
+      }
+    } finally {
+      store1.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ManagedSessionStore persists priority queue (URGENT > HIGH > MEDIUM > LOW + FIFO) and schedules across restarts', () => {
+  const rootDir = mkdtempSync(join(tmpdir(), 'hi0-queue-store-'));
+  const dbPath = join(rootDir, 'managed-agent.sqlite');
+
+  try {
+    const store1 = new ManagedSessionStore({ dbPath });
+    try {
+      // Enqueue mixed priorities + same-priority FIFO tie-break + future scheduled task + paused task
+      const low = store1.enqueueTask({
+        title: 'Low task',
+        prompt: 'low prompt',
+        priority: 'LOW',
+        queuedAt: 1_000,
+      });
+      const med1 = store1.enqueueTask({
+        title: 'Medium 1',
+        prompt: 'med1 prompt',
+        priority: 'MEDIUM',
+        queuedAt: 1_010,
+      });
+      const med2 = store1.enqueueTask({
+        title: 'Medium 2',
+        prompt: 'med2 prompt',
+        priority: 'MEDIUM',
+        queuedAt: 1_020,
+      });
+      const high = store1.enqueueTask({
+        title: 'High task',
+        prompt: 'high prompt',
+        priority: 'HIGH',
+        queuedAt: 1_030,
+      });
+      const urgent = store1.enqueueTask({
+        title: 'Urgent task',
+        prompt: 'urgent prompt',
+        priority: 'URGENT',
+        queuedAt: 1_040,
+      });
+      const future = store1.enqueueTask({
+        title: 'Future urgent',
+        prompt: 'future prompt',
+        priority: 'URGENT',
+        queuedAt: 1_050,
+        scheduledFor: 50_000,
+      });
+      const paused = store1.enqueueTask({
+        title: 'Paused urgent',
+        prompt: 'paused prompt',
+        priority: 'URGENT',
+        queuedAt: 1_060,
+        status: 'paused',
+      });
+
+      // Verify claim order at t=2_000: URGENT -> HIGH -> MEDIUM(1) -> MEDIUM(2) -> LOW
+      // Future and paused must NOT be claimed at t=2_000.
+      const claim1 = store1.claimNextReadyTask(2_000);
+      assert.equal(claim1?.id, urgent.id);
+      assert.equal(claim1?.status, 'running');
+
+      const claim2 = store1.claimNextReadyTask(2_000);
+      assert.equal(claim2?.id, high.id);
+
+      const claim3 = store1.claimNextReadyTask(2_000);
+      assert.equal(claim3?.id, med1.id);
+
+      // Reprioritize LOW up to URGENT before claiming next
+      store1.updateQueuedTask(low.id, { priority: 'URGENT' });
+      const claim4 = store1.claimNextReadyTask(2_000);
+      assert.equal(claim4?.id, low.id);
+
+      const claim5 = store1.claimNextReadyTask(2_000);
+      assert.equal(claim5?.id, med2.id);
+
+      // Nothing else ready at t=2_000
+      assert.equal(store1.claimNextReadyTask(2_000), null);
+
+      // Future task becomes claimable at t=50_000
+      const peekFuture = store1.peekNextReadyTask(50_000);
+      assert.equal(peekFuture?.id, future.id);
+
+      // Create an active schedule & a paused schedule
+      const cronSched = store1.createSchedule({
+        title: 'Weekday standup',
+        prompt: 'Prepare standup summary',
+        priority: 'HIGH',
+        scheduleType: 'cron',
+        cronExpression: '0 8 * * 1-5',
+        timezone: 'UTC',
+        nextRunAt: 3_000,
+      });
+      const pausedSched = store1.createSchedule({
+        title: 'Paused one-shot',
+        prompt: 'Run later',
+        priority: 'LOW',
+        scheduleType: 'once',
+        scheduledFor: 4_000,
+        nextRunAt: 4_000,
+        status: 'paused',
+      });
+
+      assert.equal(store1.listDueSchedules(3_500).length, 1);
+      assert.equal(store1.listDueSchedules(3_500)[0]?.id, cronSched.id);
+
+      // Create a running session to verify recoverInterruptedSessions resets it while keeping queue/schedules
+      const runningSess = store1.createSession({ title: 'Interrupted run' });
+      store1.updateSession(runningSess.id, { status: 'running' });
+
+      // Leave `urgent` in `running` state, `future` in `queued`, `paused` in `paused`
+      assert.equal(paused.status, 'paused');
+      assert.equal(pausedSched.status, 'paused');
+    } finally {
+      store1.close();
+    }
+
+    // Reopen SQLite DB (simulating hub restart — constructor runs recoverInterruptedSessions automatically)
+    const store2 = new ManagedSessionStore({ dbPath });
+    try {
+      const sessions = store2.listSessions();
+      assert.equal(sessions[0]?.status, 'idle');
+
+      const tasks = store2.listQueuedTasks();
+      const byTitle = new Map(tasks.map((t) => [t.title, t]));
+      // Interrupted running tasks are marked failed, while queued and paused tasks survive intact
+      assert.equal(byTitle.get('Urgent task')?.status, 'failed');
+      assert.equal(byTitle.get('Future urgent')?.status, 'queued');
+      assert.equal(byTitle.get('Paused urgent')?.status, 'paused');
+
+      // Schedules survive restart intact
+      const schedules = store2.listSchedules();
+      assert.equal(schedules.length, 2);
+      assert.equal(schedules.find((s) => s.title === 'Weekday standup')?.status, 'active');
+      assert.equal(schedules.find((s) => s.title === 'Paused one-shot')?.status, 'paused');
+    } finally {
+      store2.close();
+    }
+  } finally {
+    rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
+test('ManagedSessionStore forward-migrates an older SQLite DB missing queue and schedule tables', () => {
+  const rootDir = mkdtempSync(join(tmpdir(), 'hi0-queue-migrate-'));
+  const dbPath = join(rootDir, 'legacy.sqlite');
+
+  try {
+    // Seed a legacy DB with only schema_meta and managed_sessions (no managed_task_queue / managed_task_schedules)
+    const rawDb = openManagedSqliteDb(dbPath);
+    try {
+      rawDb.exec(`
+        CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO schema_meta (key, value) VALUES ('version', '1');
+        CREATE TABLE managed_sessions (
+          id TEXT PRIMARY KEY,
+          agent_id TEXT NOT NULL,
+          title TEXT NOT NULL,
+          status TEXT NOT NULL,
+          provider TEXT NOT NULL DEFAULT 'anthropic',
+          model TEXT NOT NULL DEFAULT 'claude-sonnet-4-5',
+          last_message_preview TEXT,
+          pending_question_json TEXT,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        INSERT INTO managed_sessions (id, agent_id, title, status, provider, model, created_at, updated_at)
+        VALUES ('wrun_00000000000000000000000000000001', 'default-operator', 'Legacy Session', 'idle', 'anthropic', 'claude-sonnet-4-5', 1000, 1000);
+      `);
+    } finally {
+      rawDb.close();
+    }
+
+    const store = new ManagedSessionStore({ dbPath });
+    try {
+      const existing = store.listSessions();
+      assert.equal(existing.length, 1);
+      assert.equal(existing[0]?.title, 'Legacy Session');
+
+      const task = store.enqueueTask({
+        title: 'Post-migration task',
+        prompt: 'Verify migrated queue',
+        priority: 'HIGH',
+      });
+      assert.equal(task.priority, 'HIGH');
+      assert.equal(store.listQueuedTasks().length, 1);
+
+      const sched = store.createSchedule({
+        title: 'Post-migration schedule',
+        prompt: 'Verify migrated schedule',
+        scheduleType: 'cron',
+        cronExpression: '0 9 * * *',
+        timezone: 'UTC',
+        nextRunAt: Date.now() + 60_000,
+      });
+      assert.equal(sched.scheduleType, 'cron');
+      assert.equal(store.listSchedules().length, 1);
+
+      // Deleting a session with pending queued tasks and active schedules must cancel/remove them
+      // instead of leaving orphaned NULL-session tasks that resurrect into ghost sessions.
+      const doomed = store.createSession({ title: 'Doomed Session' });
+      const doomedTask = store.enqueueTask({
+        sessionId: doomed.id,
+        title: 'Doomed queued task',
+        prompt: 'Should be deleted with session',
+      });
+      const doomedSched = store.createSchedule({
+        sessionId: doomed.id,
+        title: 'Doomed schedule',
+        prompt: 'Should be cancelled with session',
+        scheduleType: 'cron',
+        cronExpression: '0 10 * * *',
+        timezone: 'UTC',
+      });
+      assert.equal(store.deleteSession(doomed.id), true);
+      assert.equal(store.getQueuedTask(doomedTask.id), null);
+      assert.equal(store.getSchedule(doomedSched.id)?.status, 'cancelled');
+    } finally {
+      store.close();
+    }
+  } finally {
+    rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
 test('ManagedSessionStore survives transient vault failure during startup legacy migration and completes scrub after recovery', () => {
   const dir = mkdtempSync(join(tmpdir(), 'hi0-session-store-locked-boot-'));
   const dbPath = join(dir, 'legacy-locked.sqlite');
@@ -1073,6 +1454,312 @@ test('ManagedSessionStore.getPublicConfig reuses activeProvider summary without 
     assert.equal(getCounts.get('anthropic'), 1);
     assert.equal(getCounts.get('codex'), 1);
     assert.equal(getCounts.get('gemini'), 1, 'gemini fallback should be checked once when not in DB rows');
+  } finally {
+    store.close();
+  }
+});
+
+test('ManagedSessionStore binds FTS5 rowid to message seq across append, update, delete, and search', () => {
+  const store = new ManagedSessionStore();
+  try {
+    const hasFts = Boolean(
+      store.db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'managed_messages_fts'")
+        .get(),
+    );
+    if (!hasFts) return;
+
+    const getSeq = (messageId: string): number =>
+      (
+        store.db
+          .prepare('SELECT seq FROM managed_messages WHERE id = ?')
+          .get(messageId) as { seq: number }
+      ).seq;
+
+    const s1 = store.createSession({ title: 'Session One' });
+    const s2 = store.createSession({ title: 'Session Two' });
+
+    // Insert a sidecar message first so seq=1 is skipped in FTS5 and subsequent seq values
+    // would diverge from implicit FTS5 auto-assigned rowids if rowid were not explicitly bound.
+    const sidecarMsg = store.appendMessage({
+      sessionId: s1.id,
+      role: 'user',
+      text: 'sidecar invisible query',
+      sidecar: true,
+    });
+    const m1 = store.appendMessage({
+      sessionId: s1.id,
+      role: 'user',
+      text: 'alpha draft architecture notes',
+    });
+    const m2 = store.appendMessage({
+      sessionId: s2.id,
+      role: 'assistant',
+      text: 'beta baseline 東京ホテル予約',
+    });
+    const sidecarSeq = getSeq(sidecarMsg.id);
+    const m1Seq = getSeq(m1.id);
+    const m2Seq = getSeq(m2.id);
+
+    const ftsRows = (
+      store.db
+        .prepare('SELECT rowid, CAST(message_seq AS INTEGER) AS message_seq, session_id FROM managed_messages_fts ORDER BY rowid ASC')
+        .all() as Array<{ rowid: number; message_seq: number; session_id: string }>
+    ).map((r) => ({ rowid: r.rowid, message_seq: r.message_seq, session_id: r.session_id }));
+    assert.deepEqual(ftsRows, [
+      { rowid: m1Seq, message_seq: m1Seq, session_id: s1.id },
+      { rowid: m2Seq, message_seq: m2Seq, session_id: s2.id },
+    ]);
+    assert.ok(ftsRows.every((r) => r.rowid !== sidecarSeq));
+
+    // Update message text: old FTS entry deleted by rowid and reinserted with same rowid = seq
+    store.updateMessage(m1.id, { text: 'omega finalized 架构设计' });
+    assert.equal(store.searchMessageHistory({ query: 'alpha', limit: 5 }).length, 0);
+    const omegaHits = store.searchMessageHistory({ query: 'omega', limit: 5 });
+    assert.equal(omegaHits.length, 1);
+    assert.equal(omegaHits[0]!.messageId, m1.id);
+    const cjkHits = store.searchMessageHistory({ query: '架构设计', limit: 5 });
+    assert.equal(cjkHits.length, 1);
+    assert.equal(cjkHits[0]!.messageId, m1.id);
+
+    const rowAfterUpdate = store.db
+      .prepare('SELECT rowid, CAST(message_seq AS INTEGER) AS message_seq FROM managed_messages_fts WHERE rowid = ?')
+      .get(m1Seq) as { rowid: number; message_seq: number } | undefined;
+    assert.deepEqual(
+      rowAfterUpdate ? { rowid: rowAfterUpdate.rowid, message_seq: rowAfterUpdate.message_seq } : undefined,
+      { rowid: m1Seq, message_seq: m1Seq },
+    );
+
+    // Updating to punctuation-only removes the FTS row; updating again reinserts with rowid = seq
+    store.updateMessage(m1.id, { text: '...' });
+    assert.equal(
+      store.db.prepare('SELECT rowid FROM managed_messages_fts WHERE rowid = ?').get(m1Seq),
+      undefined,
+    );
+    store.updateMessage(m1.id, { text: 'restored searchable payload' });
+    assert.equal(store.searchMessageHistory({ query: 'restored', limit: 5 }).length, 1);
+    const rowAfterRestore = store.db
+      .prepare('SELECT rowid, CAST(message_seq AS INTEGER) AS message_seq FROM managed_messages_fts WHERE rowid = ?')
+      .get(m1Seq) as { rowid: number; message_seq: number } | undefined;
+    assert.deepEqual(
+      rowAfterRestore ? { rowid: rowAfterRestore.rowid, message_seq: rowAfterRestore.message_seq } : undefined,
+      { rowid: m1Seq, message_seq: m1Seq },
+    );
+
+    // Delete s1: purges s1 FTS rows by rowid while leaving s2 intact
+    assert.equal(store.deleteSession(s1.id), true);
+    assert.equal(store.searchMessageHistory({ query: 'restored', limit: 5 }).length, 0);
+    const remainingFts = (
+      store.db
+        .prepare('SELECT rowid, CAST(message_seq AS INTEGER) AS message_seq, session_id FROM managed_messages_fts')
+        .all() as Array<{ rowid: number; message_seq: number; session_id: string }>
+    ).map((r) => ({ rowid: r.rowid, message_seq: r.message_seq, session_id: r.session_id }));
+    assert.deepEqual(remainingFts, [{ rowid: m2Seq, message_seq: m2Seq, session_id: s2.id }]);
+    assert.equal(store.searchMessageHistory({ query: 'beta', limit: 5 }).length, 1);
+  } finally {
+    store.close();
+  }
+});
+
+test('ManagedSessionStore migrates unaligned legacy FTS5 rows once on startup and skips rebuild thereafter', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-session-store-fts-migrate-'));
+  const dbPath = join(dir, 'legacy-fts.sqlite');
+  try {
+    const seedStore = new ManagedSessionStore({ dbPath });
+    let s1Id: string;
+    let s2Id: string;
+    let m1Id: string;
+    let m1Seq: number;
+    let m2Seq: number;
+    try {
+      const hasFts = Boolean(
+        seedStore.db
+          .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'managed_messages_fts'")
+          .get(),
+      );
+      if (!hasFts) return;
+
+      const s1 = seedStore.createSession({ title: 'Legacy One' });
+      const s2 = seedStore.createSession({ title: 'Legacy Two' });
+      s1Id = s1.id;
+      s2Id = s2.id;
+
+      seedStore.appendMessage({
+        sessionId: s1.id,
+        role: 'user',
+        text: 'sidecar ignored note',
+        sidecar: true,
+      });
+      const m1 = seedStore.appendMessage({
+        sessionId: s1.id,
+        role: 'user',
+        text: 'legacy searchable alpha 东京酒店',
+      });
+      const m2 = seedStore.appendMessage({
+        sessionId: s2.id,
+        role: 'assistant',
+        text: 'legacy searchable beta',
+      });
+      m1Id = m1.id;
+      m1Seq = (
+        seedStore.db.prepare('SELECT seq FROM managed_messages WHERE id = ?').get(m1.id) as {
+          seq: number;
+        }
+      ).seq;
+      m2Seq = (
+        seedStore.db.prepare('SELECT seq FROM managed_messages WHERE id = ?').get(m2.id) as {
+          seq: number;
+        }
+      ).seq;
+
+      // Simulate a legacy DB: clear migration marker and insert unaligned FTS5 rowids
+      seedStore.db.prepare("DELETE FROM managed_settings WHERE key = 'fts5_rowid_seq_version'").run();
+      seedStore.db.exec('DELETE FROM managed_messages_fts');
+      seedStore.db
+        .prepare(
+          `INSERT INTO managed_messages_fts (rowid, indexed_text, message_seq, session_id, role, created_at)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        .run(m1Seq + 500, 'legacy searchable alpha', m1Seq, s1.id, 'user', Date.now());
+      seedStore.db
+        .prepare(
+          `INSERT INTO managed_messages_fts (rowid, indexed_text, message_seq, session_id, role, created_at)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        .run(m2Seq + 500, 'legacy searchable beta', m2Seq, s2.id, 'assistant', Date.now());
+    } finally {
+      seedStore.close();
+    }
+
+    // First open triggers one-time migration inside savepoint and sets version marker
+    const migratedStore = new ManagedSessionStore({ dbPath });
+    let markerUpdatedAt = 0;
+    try {
+      const marker = migratedStore.db
+        .prepare("SELECT value, updated_at FROM managed_settings WHERE key = 'fts5_rowid_seq_version'")
+        .get() as { value: string; updated_at: number } | undefined;
+      assert.equal(marker?.value, '1');
+      markerUpdatedAt = marker!.updated_at;
+
+      const alignedRows = (
+        migratedStore.db
+          .prepare('SELECT rowid, CAST(message_seq AS INTEGER) AS message_seq FROM managed_messages_fts ORDER BY rowid ASC')
+          .all() as Array<{ rowid: number; message_seq: number }>
+      ).map((r) => ({ rowid: r.rowid, message_seq: r.message_seq }));
+      assert.deepEqual(alignedRows, [
+        { rowid: m1Seq, message_seq: m1Seq },
+        { rowid: m2Seq, message_seq: m2Seq },
+      ]);
+
+      // Search, update, and delete all work on migrated rows
+      assert.equal(migratedStore.searchMessageHistory({ query: '东京酒店', limit: 5 }).length, 1);
+      migratedStore.updateMessage(m1Id, { text: 'updated after migration gamma' });
+      assert.equal(migratedStore.searchMessageHistory({ query: 'gamma', limit: 5 }).length, 1);
+      assert.equal(migratedStore.searchMessageHistory({ query: 'alpha', limit: 5 }).length, 0);
+
+      // Insert an unindexed tail row directly into managed_messages to test incremental MAX(rowid) backfill
+      migratedStore.db
+        .prepare(
+          `INSERT INTO managed_messages (id, session_id, role, text, is_sidecar, created_at)
+           VALUES (?, ?, 'user', 'incremental tail delta', 0, ?)`,
+        )
+        .run('mmsg_tail_delta', s2Id, Date.now());
+    } finally {
+      migratedStore.close();
+    }
+
+    // Second open skips full rebuild (marker updated_at unchanged) and backfills only the new tail row
+    const reopenedStore = new ManagedSessionStore({ dbPath });
+    try {
+      const markerAfter = reopenedStore.db
+        .prepare("SELECT value, updated_at FROM managed_settings WHERE key = 'fts5_rowid_seq_version'")
+        .get() as { value: string; updated_at: number } | undefined;
+      assert.equal(markerAfter?.value, '1');
+      assert.equal(markerAfter?.updated_at, markerUpdatedAt);
+
+      const deltaHits = reopenedStore.searchMessageHistory({ query: 'incremental tail delta', limit: 5 });
+      assert.equal(deltaHits.length, 1);
+      assert.equal(deltaHits[0]!.messageId, 'mmsg_tail_delta');
+
+      assert.equal(reopenedStore.deleteSession(s1Id), true);
+      assert.equal(reopenedStore.searchMessageHistory({ query: 'gamma', limit: 5 }).length, 0);
+      assert.equal(reopenedStore.searchMessageHistory({ query: 'beta', limit: 5 }).length, 1);
+    } finally {
+      reopenedStore.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ManagedSessionStore FTS5 queries use indexed rowid lookups instead of unindexed full-table scans', () => {
+  const store = new ManagedSessionStore();
+  try {
+    const hasFts = Boolean(
+      store.db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'managed_messages_fts'")
+        .get(),
+    );
+    if (!hasFts) return;
+
+    const getPlanDetails = (sql: string): string[] =>
+      (
+        store.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all() as Array<{ detail?: string }>
+      ).map((row) => row.detail ?? '');
+
+    // 1. Startup backfill MAX(rowid)
+    const backfillPlan = getPlanDetails(
+      'SELECT COALESCE(MAX(rowid), 0) AS max_seq FROM managed_messages_fts',
+    );
+    assert.ok(backfillPlan.length > 0);
+    assert.equal(
+      backfillPlan.some((d) => /VIRTUAL TABLE INDEX 0:$/.test(d)),
+      false,
+      `Expected indexed MAX(rowid) lookup, got: ${JSON.stringify(backfillPlan)}`,
+    );
+
+    // 2. Message update delete by rowid
+    const updateDeletePlan = getPlanDetails('DELETE FROM managed_messages_fts WHERE rowid = ?');
+    assert.ok(
+      updateDeletePlan.some((d) => d.includes('VIRTUAL TABLE INDEX 0:=')),
+      `Expected rowid equality lookup, got: ${JSON.stringify(updateDeletePlan)}`,
+    );
+    assert.equal(
+      updateDeletePlan.some((d) => /VIRTUAL TABLE INDEX 0:$/.test(d)),
+      false,
+    );
+
+    // 3. Session delete by rowid IN (SELECT seq FROM managed_messages WHERE session_id = ?)
+    const sessionDeletePlan = getPlanDetails(
+      'DELETE FROM managed_messages_fts WHERE rowid IN (SELECT seq FROM managed_messages WHERE session_id = ?)',
+    );
+    assert.ok(
+      sessionDeletePlan.some((d) => d.includes('VIRTUAL TABLE INDEX 0:=')),
+      `Expected rowid equality lookup, got: ${JSON.stringify(sessionDeletePlan)}`,
+    );
+    assert.ok(
+      sessionDeletePlan.some((d) => d.includes('idx_managed_messages_session_seq')),
+      `Expected idx_managed_messages_session_seq covering index, got: ${JSON.stringify(sessionDeletePlan)}`,
+    );
+    assert.equal(
+      sessionDeletePlan.some((d) => /VIRTUAL TABLE INDEX 0:$/.test(d)),
+      false,
+    );
+
+    // 4. Search join on m.seq = f.rowid
+    const searchPlan = getPlanDetails(
+      `SELECT m.seq, m.id, m.session_id, s.title AS session_title, m.role, m.text, m.created_at
+       FROM managed_messages_fts f
+       JOIN managed_messages m ON m.seq = f.rowid
+       LEFT JOIN managed_sessions s ON s.id = m.session_id
+       WHERE managed_messages_fts MATCH ? AND m.is_sidecar = 0
+       ORDER BY bm25(managed_messages_fts) ASC, m.seq DESC
+       LIMIT ?`,
+    );
+    assert.ok(
+      searchPlan.some((d) => d.includes('SEARCH m USING INTEGER PRIMARY KEY')),
+      `Expected INTEGER PRIMARY KEY lookup on managed_messages, got: ${JSON.stringify(searchPlan)}`,
+    );
   } finally {
     store.close();
   }

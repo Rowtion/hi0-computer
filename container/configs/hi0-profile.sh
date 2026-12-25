@@ -56,6 +56,9 @@ export MOZ_ENABLE_WAYLAND="${MOZ_ENABLE_WAYLAND:-1}"
 export SDL_VIDEODRIVER="${SDL_VIDEODRIVER:-wayland}"
 export SAL_USE_VCLPLUGIN="${SAL_USE_VCLPLUGIN:-gtk3}"
 export APPIMAGE_EXTRACT_AND_RUN="${APPIMAGE_EXTRACT_AND_RUN:-1}"
+export PIPEWIRE_RUNTIME_DIR="${PIPEWIRE_RUNTIME_DIR:-/run/hi0-gui}"
+export PULSE_RUNTIME_PATH="${PULSE_RUNTIME_PATH:-/run/hi0-gui/pulse}"
+export PULSE_SERVER="${PULSE_SERVER:-unix:/run/hi0-gui/pulse/native}"
 if [ -z "$(ls -A /usr/lib/*/dri 2>/dev/null || true)" ]; then
   export GSK_RENDERER="${GSK_RENDERER:-cairo}"
 fi
