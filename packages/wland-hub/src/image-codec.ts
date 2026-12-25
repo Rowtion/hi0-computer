@@ -523,15 +523,28 @@ export function shutdownJpegWorker(): void {
  * Off-main-thread JPEG encoding via a lazily-spawned Node `worker_threads` worker so
  * 30-80ms RGBA->JPEG compression never stalls the 120 FPS Wayland DisplayMux event loop.
  * Transparently falls back to synchronous `encodeJPEG` if the compiled worker script is unavailable.
+ *
+ * When `options.transferBuffer` is true and `image.data` spans its entire backing `ArrayBuffer`,
+ * the buffer is transferred directly to the worker with zero copies (detaching `image.data`).
  */
-export async function encodeJPEGAsync(image: RgbaBufferImage, quality = 82): Promise<Buffer> {
+export async function encodeJPEGAsync(
+  image: RgbaBufferImage,
+  quality = 82,
+  options?: { transferBuffer?: boolean },
+): Promise<Buffer> {
   // Very small crops (< 64x64) finish in < 1ms synchronously; skip thread hop overhead.
   if (image.width * image.height < 4096) {
     return encodeJPEG(image, quality);
   }
+  const canTransferOwned =
+    options?.transferBuffer === true &&
+    image.data.byteOffset === 0 &&
+    image.data.byteLength === image.data.buffer.byteLength;
   try {
     return await jpegWorkerPool.run((id) => {
-      const buffer = copyToTransferableBuffer(image.data);
+      const buffer = canTransferOwned
+        ? image.data.buffer
+        : copyToTransferableBuffer(image.data);
       return {
         message: {
           id,
@@ -543,7 +556,10 @@ export async function encodeJPEGAsync(image: RgbaBufferImage, quality = 82): Pro
         transferList: [buffer],
       };
     });
-  } catch {
+  } catch (err) {
+    if (image.data.byteLength === 0) {
+      throw err;
+    }
     return encodeJPEG(image, quality);
   }
 }
