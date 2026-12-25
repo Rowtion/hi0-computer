@@ -35,6 +35,7 @@ import type { OffscreenPageVerificationResult } from './deliverable-quality-gate
 import type {
   CdpBatchCommand,
   CdpBatchResult,
+  CdpCallOptions,
   CdpCommandResult,
   CdpTarget,
   LaunchAppResult,
@@ -141,13 +142,18 @@ export interface HostBrowserLike {
   ): Promise<{ ok: boolean; error?: string }>;
   hasTrackedTarget?(targetId: string): boolean;
   getMainFrameId?(targetId?: string): string | null;
-  cdpTargets(): Promise<CdpTarget[]>;
+  cdpTargets(options?: CdpCallOptions): Promise<CdpTarget[]>;
   cdpCommand<T = unknown>(
     method: string,
     params?: Record<string, unknown>,
     targetId?: string,
+    options?: CdpCallOptions,
   ): Promise<CdpCommandResult<T>>;
-  cdpBatch(commands: readonly CdpBatchCommand[], targetId?: string): Promise<CdpBatchResult>;
+  cdpBatch(
+    commands: readonly CdpBatchCommand[],
+    targetId?: string,
+    options?: CdpCallOptions,
+  ): Promise<CdpBatchResult>;
   getConsoleLogs?(options?: HostBrowserConsoleQuery): HostBrowserConsoleResult;
   getNetworkLogs?(options?: HostBrowserNetworkQuery): HostBrowserNetworkResult;
   getDialogLogs?(options?: HostBrowserDialogQuery): HostBrowserDialogResult;
@@ -176,13 +182,18 @@ export interface HostBrowserRuntimeBridge {
   hasTrackedTarget?(targetId: string): boolean;
   getMainFrameId?(targetId?: string): string | null;
   subscribeNavigation?(cb: (event: HostBrowserNavigationEvent) => void): () => void;
-  cdpTargets(): Promise<CdpTarget[]>;
+  cdpTargets(options?: CdpCallOptions): Promise<CdpTarget[]>;
   cdpCommand<T = unknown>(
     method: string,
     params?: Record<string, unknown>,
     targetId?: string,
+    options?: CdpCallOptions,
   ): Promise<CdpCommandResult<T>>;
-  cdpBatch(commands: readonly CdpBatchCommand[], targetId?: string): Promise<CdpBatchResult>;
+  cdpBatch(
+    commands: readonly CdpBatchCommand[],
+    targetId?: string,
+    options?: CdpCallOptions,
+  ): Promise<CdpBatchResult>;
   getConsoleLogs?(options?: HostBrowserConsoleQuery): HostBrowserConsoleResult;
   getNetworkLogs?(options?: HostBrowserNetworkQuery): HostBrowserNetworkResult;
   getDialogLogs?(options?: HostBrowserDialogQuery): HostBrowserDialogResult;
@@ -1993,14 +2004,15 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       }
       return hostBrowser.subscribeNavigation(cb);
     },
-    cdpTargets: async () => {
+    cdpTargets: async (options?: CdpCallOptions) => {
       if (!isEnabled() || !hostBrowser) return [];
-      return hostBrowser.cdpTargets();
+      return hostBrowser.cdpTargets(options);
     },
     cdpCommand: async <T = unknown>(
       method: string,
       params?: Record<string, unknown>,
       targetId?: string,
+      options?: CdpCallOptions,
     ): Promise<CdpCommandResult<T>> => {
       if (!isEnabled() || !hostBrowser) {
         return { ok: false, error: 'Host GPU browser is unavailable' };
@@ -2016,11 +2028,12 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       if (shouldCdpMethodClaimActiveSurface(method)) {
         setActiveSurface('host-browser');
       }
-      return hostBrowser.cdpCommand<T>(method, params, targetId);
+      return hostBrowser.cdpCommand<T>(method, params, targetId, options);
     },
     cdpBatch: async (
       commands: readonly CdpBatchCommand[],
       targetId?: string,
+      options?: CdpCallOptions,
     ): Promise<CdpBatchResult> => {
       if (!isEnabled() || !hostBrowser) {
         return { ok: false, error: 'Host GPU browser is unavailable' };
@@ -2048,7 +2061,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       if (shouldClaimSurface) {
         setActiveSurface('host-browser');
       }
-      return hostBrowser.cdpBatch(commands, targetId);
+      return hostBrowser.cdpBatch(commands, targetId, options);
     },
   };
 
