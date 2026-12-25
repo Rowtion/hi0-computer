@@ -20,11 +20,15 @@ import { t as i18nT, useI18n } from '../i18n';
 import { useActionFeedback } from '../lib/action-feedback';
 import { formatActivitySummary } from '../lib/activity-summary';
 import { ESCAPE_LAYER_PRIORITY, hasHigherEscapeLayer, useEscapeLayer } from '../lib/escape-stack';
+import {
+  normalizeMutationOutcome,
+  type HubMutationResult,
+} from '../lib/hub-mutation';
 import { useActivityEntries, useLiveHierarchies } from '../stores/activity-store';
 import {
   allowBlockedDomain,
   allowBlockedEgressDomainViaApi,
-  decideApproval,
+  decideApprovalWithResult,
   dismissBlockedDomain,
   useApprovalsPollingLifecycle,
   useApprovalsStore,
@@ -371,22 +375,36 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
         ? localDecidingApprovalId
         : approvalsStore.decidingApprovalId;
 
-  const handleDecideApproval = async (id: string, decision: 'approve' | 'deny') => {
-    if (decidingApprovalId) return;
+  const handleDecideApproval = async (
+    id: string,
+    decision: 'approve' | 'deny',
+  ): Promise<HubMutationResult<Record<string, unknown>>> => {
+    const fallbackError = t('drawer.needsYou.approvalError');
+    if (decidingApprovalId) {
+      return { ok: false, error: fallbackError, status: 0 };
+    }
     if (onDecideApproval) {
       if (decidingApprovalIdProp === undefined) {
         setLocalDecidingApprovalId(id);
       }
       try {
-        await Promise.resolve(onDecideApproval(id, decision));
+        const res = await Promise.resolve(onDecideApproval(id, decision));
+        const outcome = normalizeMutationOutcome(res, fallbackError);
+        if (!outcome.ok) {
+          return { ok: false, error: outcome.error, status: 0 };
+        }
+        return { ok: true, data: {}, status: 200 };
+      } catch (err) {
+        const msg = err instanceof Error && err.message.trim().length > 0 ? err.message.trim() : '';
+        return { ok: false, error: msg || fallbackError, status: 0 };
       } finally {
         if (decidingApprovalIdProp === undefined) {
           setLocalDecidingApprovalId(null);
         }
       }
-      return;
     }
-    await decideApproval(id, decision);
+    const result = await decideApprovalWithResult(id, decision, fallbackError);
+    return result;
   };
 
   const isPaused = controlState === 'PAUSED';
