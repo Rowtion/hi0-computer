@@ -907,4 +907,82 @@ test('ManagedSessionStore vaults all BYOK keys, custom relay keys, and OAuth tok
   }
 });
 
+test('ManagedSessionStore.deleteProvider clears external secretStore with or without a SQLite credential row', () => {
+  const vaultedSecrets = new Map<string, string>();
+  const secretStore = {
+    handles: (pid: string) => pid === 'gemini',
+    get: (pid: string) => vaultedSecrets.get(pid) ?? null,
+    set: (pid: string, secret: string) => {
+      vaultedSecrets.set(pid, secret);
+    },
+    delete: (pid: string) => {
+      vaultedSecrets.delete(pid);
+    },
+  };
+  const store = new ManagedSessionStore({ secretStore });
 
+  try {
+    const session = store.createSession({ title: 'Vault Delete Regression' });
+    const geminiKeyWithRow = 'geminiVaultTok_row_000001';
+    const geminiKeyVaultOnly = 'geminiVaultTok_only_000002';
+
+    // Case 1: Both SQLite provider_credentials row and external secretStore entry exist
+    store.updateProviderConfig({
+      provider: 'openai',
+      apiKey: 'sk-inert-fallback-000001',
+      setActive: false,
+    });
+    const cfgBefore = store.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: geminiKeyWithRow,
+      setActive: true,
+    });
+    assert.equal(cfgBefore.activeProvider, 'gemini');
+    assert.equal(cfgBefore.configuredProviders.gemini?.hasApiKey, true);
+    assert.equal(secretStore.get('gemini'), geminiKeyWithRow);
+    assert.equal(store.isProviderConfigured('gemini'), true);
+
+    const scrubbedBefore = store.appendEvent({
+      type: 'text.delta',
+      sessionId: session.id,
+      delta: `key=${geminiKeyWithRow}`,
+    });
+    assert.equal(scrubbedBefore.type, 'text.delta');
+    assert.equal(scrubbedBefore.delta, 'key=[REDACTED]');
+
+    const delWithRow = store.deleteProvider('gemini');
+    assert.equal(delWithRow.deleted, true);
+    assert.equal(secretStore.get('gemini'), null);
+    assert.equal(delWithRow.config.configuredProviders.gemini, undefined);
+    assert.equal(store.isProviderConfigured('gemini'), false);
+    assert.equal(delWithRow.config.activeProvider, 'openai');
+
+    // Raw secret cache was invalidated synchronously on delete
+    const unredactedAfter = store.appendEvent({
+      type: 'text.delta',
+      sessionId: session.id,
+      delta: `after=${geminiKeyWithRow}`,
+    });
+    assert.equal(unredactedAfter.type, 'text.delta');
+    assert.equal(unredactedAfter.delta, `after=${geminiKeyWithRow}`);
+
+    // Case 2: Only external secretStore holds the key (no provider_credentials row in SQLite)
+    secretStore.set('gemini', geminiKeyVaultOnly);
+    assert.equal(store.getPublicConfig().configuredProviders.gemini?.hasApiKey, true);
+    assert.equal(store.isProviderConfigured('gemini'), true);
+
+    const delVaultOnly = store.deleteProvider('gemini');
+    assert.equal(delVaultOnly.deleted, true);
+    assert.equal(secretStore.get('gemini'), null);
+    assert.equal(delVaultOnly.config.configuredProviders.gemini, undefined);
+    assert.equal(store.isProviderConfigured('gemini'), false);
+
+    // Case 3: Deleting again when neither SQLite row nor vault holds a key returns deleted: false
+    const delAbsent = store.deleteProvider('gemini');
+    assert.equal(delAbsent.deleted, false);
+    assert.equal(secretStore.get('gemini'), null);
+    assert.equal(delAbsent.config.configuredProviders.gemini, undefined);
+  } finally {
+    store.close();
+  }
+});

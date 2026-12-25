@@ -1,17 +1,52 @@
 import { createHash } from 'node:crypto';
-import {
+import fs, {
   createReadStream,
-  createWriteStream,
   existsSync,
   mkdirSync,
   readFileSync,
   renameSync,
-  rmSync,
   statSync,
 } from 'node:fs';
-import { open as fsOpen, writeFile as fsWriteFile } from 'node:fs/promises';
+import fsPromises, { open as fsOpen, writeFile as fsWriteFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { Readable } from 'node:stream';
+
+const RETRYABLE_FS_ERROR_CODES = new Set(['EBUSY', 'EPERM']);
+const CLEANUP_RETRY_DELAYS_MS = [25, 50, 100, 150];
+
+/**
+ * Remove a file with bounded retries for transient Windows file-lock errors (`EBUSY` / `EPERM`).
+ */
+async function removeFileWithRetry(targetPath: string): Promise<void> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await fsPromises.rm(targetPath, { force: true });
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (!code || !RETRYABLE_FS_ERROR_CODES.has(code) || attempt >= CLEANUP_RETRY_DELAYS_MS.length) {
+        throw err;
+      }
+      await new Promise((resolve) => setTimeout(resolve, CLEANUP_RETRY_DELAYS_MS[attempt]));
+    }
+  }
+}
+
+/**
+ * Collect valid, unique integer chunk indices in `[0, totalChunks)` from persisted metadata.
+ */
+function collectValidChunkIndices(done: unknown, totalChunks: number): Set<number> {
+  const valid = new Set<number>();
+  if (!Array.isArray(done) || totalChunks <= 0) {
+    return valid;
+  }
+  for (const idx of done) {
+    if (typeof idx === 'number' && Number.isInteger(idx) && idx >= 0 && idx < totalChunks) {
+      valid.add(idx);
+    }
+  }
+  return valid;
+}
 
 export interface DownloadProgressInfo {
   downloadedBytes: number;
@@ -148,12 +183,22 @@ export async function downloadSingleStream(
         const saved = JSON.parse(readFileSync(parallelMetaPath, 'utf8')) as {
           completed?: boolean;
           totalBytes?: number;
+          chunkSize?: number;
+          done?: unknown;
         };
-        if (
-          saved.completed === true &&
-          existsSync(options.destPath) &&
+        const savedTotalChunks =
           typeof saved.totalBytes === 'number' &&
           saved.totalBytes > 0 &&
+          typeof saved.chunkSize === 'number' &&
+          saved.chunkSize > 0
+            ? Math.ceil(saved.totalBytes / saved.chunkSize)
+            : 0;
+        const validDone = collectValidChunkIndices(saved.done, savedTotalChunks);
+        if (
+          saved.completed === true &&
+          savedTotalChunks > 0 &&
+          validDone.size === savedTotalChunks &&
+          existsSync(options.destPath) &&
           statSync(options.destPath).size === saved.totalBytes &&
           (expectedSize === 0 || expectedSize === saved.totalBytes)
         ) {
@@ -162,9 +207,9 @@ export async function downloadSingleStream(
       } catch {
         // Treat unreadable metadata as incomplete
       }
-      rmSync(parallelMetaPath, { force: true });
+      await removeFileWithRetry(parallelMetaPath);
       if (!preserveCompletedFile) {
-        rmSync(options.destPath, { force: true });
+        await removeFileWithRetry(options.destPath);
       }
     }
     if (existsSync(options.destPath)) {
@@ -180,7 +225,7 @@ export async function downloadSingleStream(
         return { downloadedBytes: existingBytes, totalBytes: expectedSize };
       }
       if (expectedSize > 0 && existingBytes > expectedSize) {
-        rmSync(options.destPath, { force: true });
+        await removeFileWithRetry(options.destPath);
         existingBytes = 0;
       }
     }
@@ -251,7 +296,7 @@ export async function downloadSingleStream(
     }
     res = await fetchWithOptionalRedirectGuard(options.url, headers);
     if (resume && res.status === 416 && existingBytes > 0) {
-      rmSync(options.destPath, { force: true });
+      await removeFileWithRetry(options.destPath);
       existingBytes = 0;
       res = await fetchWithOptionalRedirectGuard(options.url, {});
     }
@@ -284,7 +329,7 @@ export async function downloadSingleStream(
         ? expectedSize
         : 0);
 
-  const fileStream = createWriteStream(options.destPath, {
+  const fileStream = fs.createWriteStream(options.destPath, {
     flags: isPartial ? 'a' : 'w',
     highWaterMark: 1024 * 1024,
   });
@@ -305,14 +350,24 @@ export async function downloadSingleStream(
   try {
     await new Promise<void>((resolvePromise, rejectPromise) => {
       let settled = false;
+      const waitForFileStreamClose = (cb: () => void) => {
+        if (fileStream.closed) {
+          cb();
+          return;
+        }
+        fileStream.once('close', cb);
+      };
       const fail = (err: Error) => {
         if (settled) return;
         settled = true;
         if (stallTimer) clearTimeout(stallTimer);
+        reqController.signal.removeEventListener('abort', onReqAbort);
         nodeReadable.unpipe(fileStream);
         nodeReadable.destroy();
-        fileStream.destroy();
-        rejectPromise(err);
+        waitForFileStreamClose(() => rejectPromise(err));
+        if (!fileStream.destroyed) {
+          fileStream.destroy();
+        }
       };
       const onReqAbort = () => {
         const reason =
@@ -357,7 +412,7 @@ export async function downloadSingleStream(
         settled = true;
         if (stallTimer) clearTimeout(stallTimer);
         reqController.signal.removeEventListener('abort', onReqAbort);
-        resolvePromise();
+        waitForFileStreamClose(() => resolvePromise());
       });
 
       resetStallTimer();
@@ -367,7 +422,11 @@ export async function downloadSingleStream(
     return { downloadedBytes: downloaded, totalBytes, ...(sha256 ? { sha256 } : {}) };
   } catch (err) {
     if (!resume) {
-      rmSync(options.destPath, { force: true });
+      try {
+        await removeFileWithRetry(options.destPath);
+      } catch {
+        // Best-effort cleanup; preserve the original stream error
+      }
     }
     throw err;
   } finally {
@@ -436,7 +495,7 @@ export async function downloadParallelRanges(
         url?: string;
         totalBytes?: number;
         chunkSize?: number;
-        done?: number[];
+        done?: unknown;
         completed?: boolean;
       };
       const urlOk = !matchUrlInMeta || !saved.url || saved.url === options.url;
@@ -446,15 +505,14 @@ export async function downloadParallelRanges(
         saved.chunkSize === chunkSize &&
         statSync(options.destPath).size === totalBytes
       ) {
-        if (saved.completed === true) {
+        const validDone = collectValidChunkIndices(saved.done, totalChunks);
+        if (saved.completed === true && validDone.size === totalChunks) {
           for (let i = 0; i < totalChunks; i += 1) {
             completedSet.add(i);
           }
-        } else if (Array.isArray(saved.done)) {
-          for (const idx of saved.done) {
-            if (Number.isInteger(idx) && idx >= 0 && idx < totalChunks) {
-              completedSet.add(idx);
-            }
+        } else {
+          for (const idx of validDone) {
+            completedSet.add(idx);
           }
         }
       }
@@ -587,6 +645,9 @@ export async function downloadParallelRanges(
     const runAbort = new AbortController();
     const onOuterAbort = () => runAbort.abort(outerSignal?.reason ?? new Error('Download aborted'));
     outerSignal?.addEventListener('abort', onOuterAbort, { once: true });
+    if (outerSignal?.aborted) {
+      onOuterAbort();
+    }
 
     const downloadOneChunk = async (chunkIdx: number): Promise<void> => {
       const start = chunkIdx * chunkSize;
@@ -689,6 +750,17 @@ export async function downloadParallelRanges(
       throw fatalError;
     }
 
+    if (runAbort.signal.aborted || outerSignal?.aborted) {
+      await flushSaveMeta(false);
+      const reason = runAbort.signal.reason ?? outerSignal?.reason;
+      throw reason instanceof Error ? reason : new Error('Download aborted');
+    }
+
+    if (completedSet.size !== totalChunks) {
+      await flushSaveMeta(false);
+      throw new Error(`Incomplete parallel download (${completedSet.size}/${totalChunks} chunks)`);
+    }
+
     await flushSaveMeta(true);
     emitProgress(true);
     return true;
@@ -711,9 +783,25 @@ export async function downloadVerifiedFile(
   const partPath = `${options.destPath}.part`;
   const chunksMetaPath = `${partPath}.chunks.json`;
   const label = options.label ?? 'File';
-  const cleanupPart = () => {
-    rmSync(partPath, { force: true });
-    rmSync(chunksMetaPath, { force: true });
+  const cleanupPart = async () => {
+    let firstErr: unknown = null;
+    for (const target of [partPath, chunksMetaPath]) {
+      try {
+        await removeFileWithRetry(target);
+      } catch (err) {
+        firstErr ??= err;
+      }
+    }
+    if (firstErr) {
+      throw firstErr;
+    }
+  };
+  const cleanupPartBestEffort = async () => {
+    try {
+      await cleanupPart();
+    } catch {
+      // Best-effort cleanup so a lingering lock never aborts candidate failover
+    }
   };
 
   if (existsSync(options.destPath)) {
@@ -728,7 +816,7 @@ export async function downloadVerifiedFile(
     if (actual === expectedSha256) {
       return { filePath: options.destPath, fromCache: true, sourceUrl: null, sizeBytes: size, sha256: actual };
     }
-    rmSync(options.destPath, { force: true });
+    await removeFileWithRetry(options.destPath);
   }
 
   const candidates = Array.from(new Set(options.urls.filter(Boolean)));
@@ -738,7 +826,7 @@ export async function downloadVerifiedFile(
   };
 
   for (const url of candidates) {
-    cleanupPart();
+    await cleanupPartBestEffort();
     options.onSourceSelected?.({ url, totalBytes: expectedSizeBytes });
 
     try {
@@ -757,7 +845,7 @@ export async function downloadVerifiedFile(
         ? await downloadParallelRanges({ ...common, ...options.parallel })
         : false;
       if (!usedParallel) {
-        cleanupPart();
+        await cleanupPart();
         const streamRes = await downloadSingleStream(common);
         inlineSha256 = streamRes.sha256;
         inlineBytes = streamRes.downloadedBytes;
@@ -779,12 +867,12 @@ export async function downloadVerifiedFile(
         );
       }
 
-      rmSync(options.destPath, { force: true });
+      await removeFileWithRetry(options.destPath);
       renameSync(partPath, options.destPath);
-      rmSync(chunksMetaPath, { force: true });
+      await removeFileWithRetry(chunksMetaPath);
       return { filePath: options.destPath, fromCache: false, sourceUrl: url, sizeBytes: finalSize, sha256: actualSha };
     } catch (err) {
-      cleanupPart();
+      await cleanupPartBestEffort();
       lastError = err instanceof Error ? err : new Error(String(err));
       if (options.signal?.aborted) throw lastError;
     }

@@ -1569,6 +1569,9 @@ export class ManagedSessionStore {
     let deleted = false;
     this.runInSavepoint(() => {
       this.transientProbeCache.delete(providerId);
+      const res = this.db
+        .prepare('DELETE FROM provider_credentials WHERE provider_id = ?')
+        .run(providerId);
       let hadVaultSecret = false;
       if (this.secretStore?.handles(providerId)) {
         if (this.secretStore.get(providerId)?.trim()) {
@@ -1582,9 +1585,6 @@ export class ManagedSessionStore {
         }
         this.secretStore!.deleteOAuth!(providerId);
       }
-      const res = this.db
-        .prepare('DELETE FROM provider_credentials WHERE provider_id = ?')
-        .run(providerId);
       deleted = Number(res.changes) > 0 || hadVaultSecret;
       this.invalidateRawSecretsCache();
 
