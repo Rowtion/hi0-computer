@@ -5,17 +5,29 @@ import {
   resolveGeminiModelFromDiscovered,
 } from '../src/onboarding/gemini-model-resolver';
 
-test('resolveGeminiModelFromDiscovered selects first discovered public model when preview models are absent', () => {
-  const discovered = [
+test('resolveGeminiModelFromDiscovered ranks public Gemini tool-capable models over gemma and legacy 2.0 models', () => {
+  const publicAiStudioList = [
+    { id: 'gemma-3-1b-it' },
+    { id: 'gemma-3-27b-it' },
+    { id: 'gemini-2.0-flash' },
+    { id: 'gemini-2.5-flash-lite' },
     { id: 'gemini-2.5-flash' },
     { id: 'gemini-2.5-pro' },
   ];
 
-  assert.equal(hasModernGoogleStackModels(discovered), false);
-  assert.deepEqual(resolveGeminiModelFromDiscovered(discovered), {
-    model: 'gemini-2.5-flash',
+  assert.equal(hasModernGoogleStackModels(publicAiStudioList), false);
+  assert.deepEqual(resolveGeminiModelFromDiscovered(publicAiStudioList), {
+    model: 'gemini-2.5-pro',
     supportsFullGoogleStack: false,
   });
+
+  assert.deepEqual(
+    resolveGeminiModelFromDiscovered([{ id: 'gemma-3-1b-it' }, { id: 'gemini-2.5-flash' }]),
+    {
+      model: 'gemini-2.5-flash',
+      supportsFullGoogleStack: false,
+    },
+  );
 });
 
 test('resolveGeminiModelFromDiscovered selects auto when gemini-helium or gemini-4-* preview models exist', () => {

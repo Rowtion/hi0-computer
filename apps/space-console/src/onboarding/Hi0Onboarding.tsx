@@ -1715,7 +1715,7 @@ export function Hi0Onboarding({
           body: JSON.stringify({
             apiKey: trimmedKey,
             validate: true,
-            setActive: true,
+            setActive: false,
           }),
         });
         const keyData = (await keyRes.json().catch(() => ({ ok: false }))) as {
