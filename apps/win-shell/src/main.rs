@@ -24,7 +24,7 @@ use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{
     Icon as TrayIconImage, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
 };
-use wry::{WebContext, WebViewBuilder};
+use wry::{NewWindowResponse, WebContext, WebViewBuilder};
 
 #[cfg(windows)]
 use tao::platform::windows::WindowExtWindows;
@@ -796,7 +796,7 @@ fn attach_webview2_permission_handler(webview: &wry::WebView, hub_state: Arc<Mut
         },
         PermissionRequestedEventHandler,
     };
-    use windows::{core::PWSTR, Win32::System::WinRT::EventRegistrationToken};
+    use windows::core::PWSTR;
     use wry::WebViewExtWindows;
 
     let controller = webview.controller();
@@ -809,7 +809,7 @@ fn attach_webview2_permission_handler(webview: &wry::WebView, hub_state: Arc<Mut
             return;
         }
     };
-    let mut token = EventRegistrationToken::default();
+    let mut token = 0i64;
     let handler = PermissionRequestedEventHandler::create(Box::new(move |_sender, args| {
         let Some(ref args) = args else {
             return Ok(());
@@ -874,7 +874,6 @@ fn attach_webview2_crash_handler(
         },
         ProcessFailedEventHandler,
     };
-    use windows::Win32::System::WinRT::EventRegistrationToken;
     use wry::WebViewExtWindows;
 
     let controller = webview.controller();
@@ -887,7 +886,7 @@ fn attach_webview2_crash_handler(
             return;
         }
     };
-    let mut token = EventRegistrationToken::default();
+    let mut token = 0i64;
     let handler = ProcessFailedEventHandler::create(Box::new(move |_sender, args| {
         if terminating.load(Ordering::SeqCst) {
             return Ok(());
@@ -2213,12 +2212,12 @@ impl WebViewFactory {
         let nav_hub_state = Arc::clone(&self.hub_state);
         let popup_hub_state = Arc::clone(&self.hub_state);
 
-        let mut builder = WebViewBuilder::with_web_context(&mut self.web_context)
+        let mut builder = WebViewBuilder::new_with_web_context(&mut self.web_context)
             .with_autoplay(true)
             .with_background_color(ThemePreference::webview_background_rgba(is_dark))
             .with_initialization_script_for_main_only(NATIVE_BRIDGE_INIT_SCRIPT, true)
             .with_devtools(cfg!(debug_assertions))
-            .with_navigation_handler(move |uri| {
+            .with_navigation_handler(move |uri: String| {
                 let policy = {
                     let mut g = nav_hub_state.lock().unwrap();
                     let port = g.port;
@@ -2243,7 +2242,7 @@ impl WebViewFactory {
                     }
                 }
             })
-            .with_new_window_req_handler(move |uri| {
+            .with_new_window_req_handler(move |uri: String, _features| {
                 let port = popup_hub_state.lock().unwrap().port;
                 match classify_new_window_request(&uri, port) {
                     NewWindowPolicy::OpenExternal => {
@@ -2253,7 +2252,7 @@ impl WebViewFactory {
                         log_shell(&format!("blocked untrusted popup window request: {uri}"));
                     }
                 }
-                false
+                NewWindowResponse::Deny
             })
             .with_ipc_handler(move |req| {
                 let (port, hub_displayed) = {
