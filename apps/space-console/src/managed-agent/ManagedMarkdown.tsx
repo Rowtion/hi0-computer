@@ -1,14 +1,21 @@
-import { memo, useCallback, useMemo, type ReactNode } from 'react';
+import { memo, useCallback, useMemo, useRef, type ReactNode } from 'react';
 import { Check, Copy } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { useCopyFeedback } from '../lib/clipboard';
 import {
+  createIncrementalMarkdownBlockCache,
   isSafeHref,
   parseCodeLang,
-  parseMarkdownBlocks,
+  parseMarkdownBlocksIncremental,
+  type IncrementalMarkdownBlockCache,
+  type MarkdownBlockSegment,
   type MarkdownListGroup,
 } from '../lib/markdown-blocks';
-import { renderHighlightedCode } from '../native-apps/editor-render';
+import {
+  createIncrementalCodeHighlightCache,
+  renderHighlightedCodeIncremental,
+  type IncrementalCodeHighlightCache,
+} from '../native-apps/editor-render';
 import {
   IntelligentUiMarkdownBlock,
   useIntelligentUiActions,
@@ -125,7 +132,13 @@ const CodeFenceBlock = memo(function CodeFenceBlock({
   const { t } = useI18n();
   const { copied, copy } = useCopyFeedback(1400);
   const lang = parseCodeLang(langTag);
-  const highlighted = useMemo(() => renderHighlightedCode(code, lang), [code, lang]);
+  const highlightCacheRef = useRef<IncrementalCodeHighlightCache | null>(null);
+  const highlighted = useMemo(() => {
+    if (!highlightCacheRef.current) {
+      highlightCacheRef.current = createIncrementalCodeHighlightCache();
+    }
+    return renderHighlightedCodeIncremental(highlightCacheRef.current, code, lang);
+  }, [code, lang]);
 
   const handleCopy = useCallback(() => {
     void copy(code);
@@ -149,6 +162,32 @@ const CodeFenceBlock = memo(function CodeFenceBlock({
         <code>{highlighted}</code>
       </pre>
     </div>
+  );
+});
+
+const Hi0UiMarkdownBlock = memo(function Hi0UiMarkdownBlock({
+  blockKey,
+  langTag,
+  rawCode,
+  fenceClosed,
+}: {
+  blockKey: string;
+  langTag: string;
+  rawCode: string;
+  fenceClosed: boolean;
+}) {
+  const fallback = useMemo(
+    () => <CodeFenceBlock langTag={langTag} code={rawCode} />,
+    [langTag, rawCode],
+  );
+
+  return (
+    <IntelligentUiMarkdownBlock
+      blockKey={blockKey}
+      rawCode={rawCode}
+      fenceClosed={fenceClosed}
+      fallback={fallback}
+    />
   );
 });
 
@@ -187,99 +226,148 @@ function renderListGroup(group: MarkdownListGroup, keyPrefix: string): ReactNode
   return <ul key={keyPrefix}>{children}</ul>;
 }
 
-export function renderManagedMarkdownBlocks(source: string): ReactNode[] {
-  const tokens = parseMarkdownBlocks(source);
-  const blocks: ReactNode[] = [];
-  let key = 0;
-  let hi0UiBlockIdx = 0;
-
-  for (const token of tokens) {
-    switch (token.type) {
-      case 'code': {
-        const normalizedLang = token.langTag.toLowerCase();
-        if (
-          normalizedLang === 'hi0-ui' ||
-          normalizedLang === 'hi0_ui' ||
-          normalizedLang === 'hi0ui'
-        ) {
-          const uiIdx = hi0UiBlockIdx++;
-          blocks.push(
-            <IntelligentUiMarkdownBlock
-              key={`hi0ui-${uiIdx}`}
-              blockKey={`block-${uiIdx}`}
-              rawCode={token.code}
-              fenceClosed={token.fenceClosed}
-              fallback={<CodeFenceBlock langTag={token.langTag} code={token.code} />}
-            />,
-          );
-        } else {
-          blocks.push(<CodeFenceBlock key={key++} langTag={token.langTag} code={token.code} />);
-        }
-        break;
-      }
-      case 'hr':
-        blocks.push(<hr key={key++} />);
-        break;
-      case 'heading': {
-        const content = token.text ? renderRichInlineMarkdown(token.text) : '\u00A0';
-        if (token.level === 1) blocks.push(<h1 key={key++}>{content}</h1>);
-        else if (token.level === 2) blocks.push(<h2 key={key++}>{content}</h2>);
-        else if (token.level === 3) blocks.push(<h3 key={key++}>{content}</h3>);
-        else blocks.push(<h4 key={key++}>{content}</h4>);
-        break;
-      }
-      case 'blockquote':
-        blocks.push(
-          <blockquote key={key++}>
-            {token.lines.map((q, qIdx) => (
-              <p key={qIdx}>{renderRichInlineMarkdown(q)}</p>
-            ))}
-          </blockquote>,
+function renderMarkdownSegment(segment: MarkdownBlockSegment, blockKey: number): ReactNode {
+  const { token, hi0UiIndex } = segment;
+  switch (token.type) {
+    case 'code': {
+      if (hi0UiIndex !== null) {
+        return (
+          <Hi0UiMarkdownBlock
+            key={`hi0ui-${hi0UiIndex}`}
+            blockKey={`block-${hi0UiIndex}`}
+            langTag={token.langTag}
+            rawCode={token.code}
+            fenceClosed={token.fenceClosed}
+          />
         );
-        break;
-      case 'table':
-        blocks.push(
-          <div key={key++} className="hi0-mmd__table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  {token.headers.map((h, hIdx) => (
-                    <th key={hIdx}>{renderRichInlineMarkdown(h)}</th>
+      }
+      return <CodeFenceBlock key={blockKey} langTag={token.langTag} code={token.code} />;
+    }
+    case 'hr':
+      return <hr key={blockKey} />;
+    case 'heading': {
+      const content = token.text ? renderRichInlineMarkdown(token.text) : '\u00A0';
+      if (token.level === 1) return <h1 key={blockKey}>{content}</h1>;
+      if (token.level === 2) return <h2 key={blockKey}>{content}</h2>;
+      if (token.level === 3) return <h3 key={blockKey}>{content}</h3>;
+      return <h4 key={blockKey}>{content}</h4>;
+    }
+    case 'blockquote':
+      return (
+        <blockquote key={blockKey}>
+          {token.lines.map((q, qIdx) => (
+            <p key={qIdx}>{renderRichInlineMarkdown(q)}</p>
+          ))}
+        </blockquote>
+      );
+    case 'table':
+      return (
+        <div key={blockKey} className="hi0-mmd__table-wrap">
+          <table>
+            <thead>
+              <tr>
+                {token.headers.map((h, hIdx) => (
+                  <th key={hIdx}>{renderRichInlineMarkdown(h)}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {token.rows.map((row, rIdx) => (
+                <tr key={rIdx}>
+                  {token.headers.map((_, cIdx) => (
+                    <td key={cIdx}>{renderRichInlineMarkdown(row[cIdx] ?? '')}</td>
                   ))}
                 </tr>
-              </thead>
-              <tbody>
-                {token.rows.map((row, rIdx) => (
-                  <tr key={rIdx}>
-                    {token.headers.map((_, cIdx) => (
-                      <td key={cIdx}>{renderRichInlineMarkdown(row[cIdx] ?? '')}</td>
-                    ))}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>,
-        );
-        break;
-      case 'list':
-        blocks.push(renderListGroup(token.group, `lst-${key++}`));
-        break;
-      case 'paragraph':
-        blocks.push(
-          <p key={key++}>
-            {token.lines.map((pLine, pIdx) => (
-              <span key={pIdx}>
-                {renderRichInlineMarkdown(pLine)}
-                {pIdx < token.lines.length - 1 ? <br /> : null}
-              </span>
-            ))}
-          </p>,
-        );
-        break;
-    }
+              ))}
+            </tbody>
+          </table>
+        </div>
+      );
+    case 'list':
+      return renderListGroup(token.group, `lst-${blockKey}`);
+    case 'paragraph':
+      return (
+        <p key={blockKey}>
+          {token.lines.map((pLine, pIdx) => (
+            <span key={pIdx}>
+              {renderRichInlineMarkdown(pLine)}
+              {pIdx < token.lines.length - 1 ? <br /> : null}
+            </span>
+          ))}
+        </p>
+      );
+  }
+}
+
+interface ManagedMarkdownNodeCache {
+  finalizedNodes: ReactNode[];
+  finalizedNonUiCount: number;
+  lastSource: string;
+  lastNodes: ReactNode[];
+}
+
+const nodeCacheByBlockCache = new WeakMap<
+  IncrementalMarkdownBlockCache,
+  ManagedMarkdownNodeCache
+>();
+
+function getOrCreateNodeCache(
+  blockCache: IncrementalMarkdownBlockCache,
+): ManagedMarkdownNodeCache {
+  let nodeCache = nodeCacheByBlockCache.get(blockCache);
+  if (!nodeCache) {
+    nodeCache = {
+      finalizedNodes: [],
+      finalizedNonUiCount: 0,
+      lastSource: '',
+      lastNodes: [],
+    };
+    nodeCacheByBlockCache.set(blockCache, nodeCache);
+  }
+  return nodeCache;
+}
+
+export function renderManagedMarkdownBlocks(
+  source: string,
+  cache?: IncrementalMarkdownBlockCache,
+): ReactNode[] {
+  const blockCache = cache ?? createIncrementalMarkdownBlockCache();
+  const nodeCache = getOrCreateNodeCache(blockCache);
+
+  if (source === nodeCache.lastSource && nodeCache.lastNodes.length > 0) {
+    return nodeCache.lastNodes;
   }
 
-  return blocks;
+  const parsed = parseMarkdownBlocksIncremental(blockCache, source);
+  if (parsed.reset) {
+    nodeCache.finalizedNodes = [];
+    nodeCache.finalizedNonUiCount = 0;
+  }
+
+  for (let i = parsed.newlyFinalizedStart; i < parsed.finalizedSegments.length; i++) {
+    const seg = parsed.finalizedSegments[i];
+    const blockKey = seg.hi0UiIndex === null ? nodeCache.finalizedNonUiCount++ : -1;
+    nodeCache.finalizedNodes.push(renderMarkdownSegment(seg, blockKey));
+  }
+
+  let activeNonUiKey = nodeCache.finalizedNonUiCount;
+  const activeNodes: ReactNode[] = new Array(parsed.activeSegments.length);
+  for (let i = 0; i < parsed.activeSegments.length; i++) {
+    const seg = parsed.activeSegments[i];
+    const blockKey = seg.hi0UiIndex === null ? activeNonUiKey++ : -1;
+    activeNodes[i] = renderMarkdownSegment(seg, blockKey);
+  }
+
+  const nodes =
+    nodeCache.finalizedNodes.length === 0
+      ? activeNodes
+      : activeNodes.length === 0
+        ? [...nodeCache.finalizedNodes]
+        : [...nodeCache.finalizedNodes, ...activeNodes];
+
+  nodeCache.lastSource = source;
+  nodeCache.lastNodes = nodes;
+  return nodes;
 }
 
 export const ManagedMarkdown = memo(function ManagedMarkdown({
@@ -287,7 +375,17 @@ export const ManagedMarkdown = memo(function ManagedMarkdown({
   className,
 }: ManagedMarkdownProps) {
   const clean = text.trim();
-  const blocks = useMemo(() => (clean ? renderManagedMarkdownBlocks(clean) : null), [clean]);
+  const cacheRef = useRef<IncrementalMarkdownBlockCache | null>(null);
+  const blocks = useMemo(() => {
+    if (!clean) {
+      cacheRef.current = null;
+      return null;
+    }
+    if (!cacheRef.current) {
+      cacheRef.current = createIncrementalMarkdownBlockCache();
+    }
+    return renderManagedMarkdownBlocks(clean, cacheRef.current);
+  }, [clean]);
   if (!clean) return null;
   return (
     <div className={className ? `hi0-mmd ${className}` : 'hi0-mmd'}>
