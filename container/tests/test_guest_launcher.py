@@ -3456,6 +3456,255 @@ Exec={plain_bin} --foo %U
         self.assertIn("Confirm Modal", [n["name"] for n in obs_modal["nodes"]])
         self.assertNotIn("Deep Action", [n["name"] for n in obs_modal["nodes"]])
 
+    def test_atspi_observe_inline_nested_modal_detection_in_walk_bfs(self) -> None:
+        """walk_bfs detects nested modals inline (depth <= 3 below frame) and discards non-modal controls."""
+        FakeAcc, make_atspi = self._make_atspi_stubs()
+
+        bg_early = FakeAcc(
+            "push button",
+            "Early Background Button",
+            bounds=(20, 20, 120, 30),
+            actions=["click"],
+        )
+        bg_late = FakeAcc(
+            "push button",
+            "Late Background Button",
+            bounds=(20, 60, 120, 30),
+            actions=["click"],
+        )
+        modal_confirm = FakeAcc(
+            "push button",
+            "Apply Changes",
+            bounds=(140, 160, 100, 30),
+            actions=["click"],
+        )
+        modal_cancel = FakeAcc(
+            "push button",
+            "Discard",
+            bounds=(250, 160, 80, 30),
+            actions=["click"],
+        )
+        nested_modal = FakeAcc(
+            "dialog",
+            "Unsaved Changes",
+            states=["showing", "visible", "modal"],
+            bounds=(100, 100, 320, 180),
+            children=[modal_confirm, modal_cancel],
+        )
+        overlay_container = FakeAcc(
+            "panel",
+            "",
+            bounds=(0, 0, 800, 600),
+            children=[nested_modal],
+        )
+        main_frame = FakeAcc(
+            "frame",
+            "Document Editor",
+            states=["showing", "visible", "active", "enabled"],
+            bounds=(0, 0, 800, 600),
+            children=[bg_early, overlay_container, bg_late],
+        )
+        app = FakeAcc("application", "doc-editor", children=[main_frame])
+        desktop = FakeAcc("desktop frame", "main", children=[app])
+
+        bridge = guest_launcher.AtspiBridge()
+        bridge._atspi = make_atspi(desktop)
+
+        obs = bridge.observe(app_filter="doc-editor")
+        names = [n["name"] for n in obs["nodes"]]
+        self.assertTrue(obs["modalBlocking"])
+        self.assertEqual(obs.get("modalTitle"), "Unsaved Changes")
+        self.assertIn("Apply Changes", names)
+        self.assertIn("Discard", names)
+        self.assertNotIn("Early Background Button", names)
+        self.assertNotIn("Late Background Button", names)
+        self.assertNotIn("Document Editor", names)
+
+    def test_atspi_observe_12_panel_dbus_budget_deferred_fetches_and_cached_child_labels(
+        self,
+    ) -> None:
+        """12-panel window keeps D-Bus calls bounded, defers depth>2 non-interactive fetches, and caches child labels."""
+        FakeAcc, make_atspi = self._make_atspi_stubs()
+        fake_acc_base: Any = FakeAcc
+
+        class CountingAcc(fake_acc_base):  # type: ignore[valid-type, misc]
+            def __init__(self, counter: dict[str, int], *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self._counter = counter
+                self.method_calls: dict[str, int] = {}
+
+            def _bump(self, method: str) -> None:
+                self._counter[method] = self._counter.get(method, 0) + 1
+                self._counter["__total__"] = self._counter.get("__total__", 0) + 1
+                self.method_calls[method] = self.method_calls.get(method, 0) + 1
+
+            def get_role_name(self) -> str:
+                self._bump("get_role_name")
+                return super().get_role_name()
+
+            def get_name(self) -> str:
+                self._bump("get_name")
+                return super().get_name()
+
+            def get_description(self) -> str:
+                self._bump("get_description")
+                return super().get_description()
+
+            def get_state_set(self):
+                self._bump("get_state_set")
+                return super().get_state_set()
+
+            def get_child_count(self) -> int:
+                self._bump("get_child_count")
+                return super().get_child_count()
+
+            def get_child_at_index(self, i: int):
+                self._bump("get_child_at_index")
+                return super().get_child_at_index(i)
+
+            def get_component_iface(self):
+                self._bump("get_component_iface")
+                return super().get_component_iface()
+
+            def get_text_iface(self):
+                self._bump("get_text_iface")
+                return super().get_text_iface()
+
+            def get_action_iface(self):
+                self._bump("get_action_iface")
+                return super().get_action_iface()
+
+            def get_relation_set(self):
+                self._bump("get_relation_set")
+                return super().get_relation_set()
+
+        def build_12_panel_tree(counter: dict[str, int]):
+            panels = []
+            decorative_wrappers = []
+            nameless_buttons = []
+            child_labels = []
+            for p in range(12):
+                y0 = 20 + p * 60
+                img = CountingAcc(
+                    counter,
+                    "image",
+                    f"Decorative-{p}",
+                    bounds=(10, y0, 20, 20),
+                )
+                canvas = CountingAcc(
+                    counter,
+                    "drawing area",
+                    f"Canvas-{p}",
+                    bounds=(36, y0, 20, 20),
+                )
+                decorative_wrappers.extend([img, canvas])
+                pure_box = CountingAcc(
+                    counter,
+                    "panel",
+                    "",
+                    bounds=(10, y0, 60, 24),
+                    children=[img, canvas],
+                )
+                lbl = CountingAcc(
+                    counter,
+                    "label",
+                    f"Panel {p} Action",
+                    bounds=(80, y0, 90, 20),
+                )
+                lbl_wrap = CountingAcc(
+                    counter,
+                    "panel",
+                    "",
+                    bounds=(80, y0, 90, 24),
+                    children=[lbl],
+                )
+                nameless_btn = CountingAcc(
+                    counter,
+                    "push button",
+                    "",
+                    bounds=(76, y0, 100, 28),
+                    actions=["click"],
+                    children=[lbl_wrap],
+                )
+                nameless_buttons.append(nameless_btn)
+                child_labels.append((lbl_wrap, lbl))
+                regular_btns = [
+                    CountingAcc(
+                        counter,
+                        "push button",
+                        f"P{p}-Btn-{b}",
+                        bounds=(190 + b * 80, y0, 72, 28),
+                        actions=["click"],
+                    )
+                    for b in range(3)
+                ]
+                panels.append(
+                    CountingAcc(
+                        counter,
+                        "panel",
+                        "",
+                        bounds=(0, y0, 900, 52),
+                        children=[pure_box, nameless_btn, *regular_btns],
+                    )
+                )
+            win = CountingAcc(
+                counter,
+                "frame",
+                "Twelve Panel App",
+                states=["showing", "visible", "active", "enabled"],
+                bounds=(0, 0, 1000, 800),
+                children=panels,
+            )
+            app = CountingAcc(counter, "application", "twelve-panel", children=[win])
+            desktop = CountingAcc(counter, "desktop frame", "main", children=[app])
+            return desktop, panels, decorative_wrappers, nameless_buttons, child_labels
+
+        bridge = guest_launcher.AtspiBridge()
+
+        # 1. max_nodes=80 full 12-panel walk
+        counts_80: dict[str, int] = {}
+        desktop_80, _panels_80, wrappers_80, nameless_80, labels_80 = (
+            build_12_panel_tree(counts_80)
+        )
+        bridge._atspi = make_atspi(desktop_80)
+        obs_80 = bridge.observe(app_filter="twelve-panel", max_nodes=80)
+        names_80 = [n["name"] for n in obs_80["nodes"]]
+        self.assertFalse(obs_80["modalBlocking"])
+        self.assertIn("Panel 0 Action", names_80)
+        self.assertIn("Panel 11 Action", names_80)
+        self.assertLess(counts_80["__total__"], 900)
+
+        # Non-interactive depth>2 wrappers must skip name, text, and bounds fetches
+        for wrapper in wrappers_80:
+            self.assertEqual(wrapper.method_calls.get("get_name", 0), 0)
+            self.assertEqual(wrapper.method_calls.get("get_text_iface", 0), 0)
+            self.assertEqual(wrapper.method_calls.get("get_component_iface", 0), 0)
+
+        # Child-label lookups must reuse observe caches (at most 1 call per property)
+        for btn in nameless_80:
+            self.assertLessEqual(btn.method_calls.get("get_child_count", 0), 1)
+            self.assertLessEqual(btn.method_calls.get("get_child_at_index", 0), 1)
+            self.assertLessEqual(btn.method_calls.get("get_name", 0), 1)
+        for lbl_wrap, lbl in labels_80:
+            self.assertLessEqual(lbl_wrap.method_calls.get("get_role_name", 0), 1)
+            self.assertLessEqual(lbl_wrap.method_calls.get("get_child_count", 0), 1)
+            self.assertLessEqual(lbl.method_calls.get("get_role_name", 0), 1)
+            self.assertLessEqual(lbl.method_calls.get("get_name", 0), 1)
+
+        # 2. max_nodes=20 early stop must not eagerly probe later panels for modals
+        counts_20: dict[str, int] = {}
+        desktop_20, panels_20, _wrappers_20, _nameless_20, _labels_20 = (
+            build_12_panel_tree(counts_20)
+        )
+        bridge._atspi = make_atspi(desktop_20)
+        obs_20 = bridge.observe(app_filter="twelve-panel", max_nodes=20)
+        self.assertEqual(len(obs_20["nodes"]), 20)
+        self.assertIn("node_limit", obs_20["truncatedReasons"])
+        self.assertLess(counts_20["__total__"], 350)
+        # Later panel children should not have been probed by a separate pre-walk modal scan
+        for later_panel in panels_20[8:]:
+            self.assertEqual(later_panel.method_calls.get("get_child_at_index", 0), 0)
+
     def test_lazy_imports_deferred_on_cold_start_and_auth_proxy_isolation(self) -> None:
         """Cold importing guest_launcher or hi0_guest must defer heavy stdlib and subsystem modules."""
         probe_launcher = f"""
