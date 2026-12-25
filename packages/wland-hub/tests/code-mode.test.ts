@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -2434,6 +2434,225 @@ test('CodeModeDispatcher recovers cleanly when Python zygote crashes mid-run wit
     assert.equal((after.result as { recovered: boolean }).recovered, true);
     assert.notEqual((after.result as { ppid: number }).ppid, oldZygotePid);
     assert.equal(dispatcher.stats().spawns, 1);
+  } finally {
+    dispatcher.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+async function waitForStandbyWorkers(minCount: number, scriptNeedle = 'standby_node.mjs', timeoutMs = 4_000): Promise<void> {
+  if (process.platform === 'win32') {
+    await new Promise((r) => setTimeout(r, 600));
+    return;
+  }
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const out = execFileSync('ps', ['-eo', 'pid=,args='], { encoding: 'utf8' });
+    let count = 0;
+    for (const line of out.split('\n')) {
+      if (line.includes(scriptNeedle)) count += 1;
+    }
+    if (count >= minCount) {
+      // Give the Python replenish thread a brief moment to read __HI0_STANDBY_READY__ into _ready
+      await new Promise((r) => setTimeout(r, 50));
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 35));
+  }
+}
+
+test('CodeModeDispatcher ready-gated Node standby pool handles back-to-back and 3-way concurrent JS runs without sentinel or state leakage', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-js-pool-'));
+  const dispatcher = new CodeModeDispatcher(localPythonSpawnSpec, { idleTimeoutMs: 60_000 });
+  try {
+    await dispatcher.warmup();
+    // Wait for initial standby pool to finish booting and emit readiness sentinel
+    await waitForStandbyWorkers(3);
+
+    // 1. Back-to-back JS runs: verify stdout has no readiness sentinel leakage and each run uses a fresh worker PID
+    const seqPids = new Set<number>();
+    for (let i = 0; i < 6; i += 1) {
+      const res = await dispatcher.execute({
+        language: 'javascript',
+        cwd: tmp,
+        timeoutMs: 15_000,
+        code: `
+console.log('seq-run-${i}');
+return { index: ${i}, pid: process.pid };
+`,
+        onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+      });
+      assert.equal(res.ok, true, `Sequential run ${i} failed: ${res.stderrTail}`);
+      assert.equal(res.exitCode, 0);
+      assert.equal(res.stdoutTail.trim(), `seq-run-${i}`);
+      assert.doesNotMatch(res.stdoutTail, /__HI0_STANDBY_READY__/);
+      const data = res.result as { index: number; pid: number };
+      assert.equal(data.index, i);
+      assert.equal(typeof data.pid, 'number');
+      seqPids.add(data.pid);
+    }
+    assert.equal(seqPids.size, 6, 'Each back-to-back JS run must execute in a distinct single-use process');
+
+    // Allow pool to replenish to full capacity before 3-way concurrent burst
+    await waitForStandbyWorkers(3);
+
+    // 2. 3-way concurrent JS runs: verify all succeed with distinct PIDs and no sentinel leakage
+    const concurrentResults = await Promise.all(
+      [0, 1, 2].map((i) =>
+        dispatcher.execute({
+          language: 'javascript',
+          cwd: tmp,
+          timeoutMs: 15_000,
+          code: `
+console.log('conc-run-${i}');
+return { slot: ${i}, pid: process.pid, argv1: process.argv[1] };
+`,
+          onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+        }),
+      ),
+    );
+    const concPids = new Set<number>();
+    for (let i = 0; i < concurrentResults.length; i += 1) {
+      const res = concurrentResults[i];
+      assert.equal(res.ok, true, `Concurrent run ${i} failed: ${res.stderrTail}`);
+      assert.equal(res.stdoutTail.trim(), `conc-run-${i}`);
+      assert.doesNotMatch(res.stdoutTail, /__HI0_STANDBY_READY__/);
+      const data = res.result as { slot: number; pid: number; argv1: string };
+      assert.equal(data.slot, i);
+      assert.match(data.argv1, /standby_node\.mjs$/, `Expected concurrent run ${i} to use standby worker, got ${data.argv1}`);
+      concPids.add(data.pid);
+    }
+    assert.equal(concPids.size, 3, 'All 3 concurrent JS runs must execute in distinct processes');
+
+    // 3. Cross-run isolation: process.env and globalThis mutations must not leak to subsequent runs
+    const run1 = await dispatcher.execute({
+      language: 'javascript',
+      cwd: tmp,
+      timeoutMs: 15_000,
+      extraEnv: { HI0_ISOLATION_SECRET: 'run-1-secret' },
+      code: `
+globalThis.__hi0LeakCheck = 'leaked-from-run-1';
+process.env.HI0_MUTATED_ENV = 'mutated-in-run-1';
+return {
+  secret: process.env.HI0_ISOLATION_SECRET ?? null,
+  mutated: process.env.HI0_MUTATED_ENV ?? null,
+  globalMarker: globalThis.__hi0LeakCheck ?? null,
+};
+`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    assert.equal(run1.ok, true, run1.stderrTail);
+    assert.deepEqual(run1.result, {
+      secret: 'run-1-secret',
+      mutated: 'mutated-in-run-1',
+      globalMarker: 'leaked-from-run-1',
+    });
+
+    const run2 = await dispatcher.execute({
+      language: 'javascript',
+      cwd: tmp,
+      timeoutMs: 15_000,
+      code: `
+return {
+  secret: process.env.HI0_ISOLATION_SECRET ?? null,
+  mutated: process.env.HI0_MUTATED_ENV ?? null,
+  globalMarker: globalThis.__hi0LeakCheck ?? null,
+};
+`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    assert.equal(run2.ok, true, run2.stderrTail);
+    assert.deepEqual(run2.result, {
+      secret: null,
+      mutated: null,
+      globalMarker: null,
+    });
+  } finally {
+    dispatcher.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('CodeModeDispatcher.close() terminates all ready and in-flight Node standby workers and HI0_NODE_STANDBY_POOL_SIZE=0 falls back cleanly', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-js-close-'));
+  const dispatcher = new CodeModeDispatcher(localPythonSpawnSpec, { idleTimeoutMs: 60_000 });
+  const listMatchingStandbyPids = (scriptPath: string): number[] => {
+    if (process.platform === 'win32') return [];
+    const out = execFileSync('ps', ['-eo', 'pid=,args='], { encoding: 'utf8' });
+    const pids: number[] = [];
+    for (const line of out.split('\n')) {
+      if (!line.includes(scriptPath)) continue;
+      const match = line.trim().match(/^(\d+)\s+/);
+      if (match) pids.push(Number(match[1]));
+    }
+    return pids;
+  };
+
+  try {
+    await dispatcher.warmup();
+    await waitForStandbyWorkers(2);
+
+    // Take one standby worker to capture the dispatcher's unique standby_node.mjs path and trigger replenishment
+    const probe = await dispatcher.execute({
+      language: 'javascript',
+      cwd: tmp,
+      timeoutMs: 15_000,
+      code: `return { argv1: process.argv[1] };`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    assert.equal(probe.ok, true, probe.stderrTail);
+    const standbyScriptPath = (probe.result as { argv1: string }).argv1;
+    assert.match(standbyScriptPath, /standby_node\.mjs$/);
+
+    if (process.platform !== 'win32') {
+      const aliveBeforeClose = listMatchingStandbyPids(standbyScriptPath);
+      assert.ok(
+        aliveBeforeClose.length >= 1,
+        `Expected at least 1 active standby worker for ${standbyScriptPath}, found ${aliveBeforeClose.length}`,
+      );
+    }
+
+    // Close immediately while pool has both ready and replenishing/in-flight workers
+    dispatcher.close();
+
+    if (process.platform !== 'win32') {
+      let remaining = listMatchingStandbyPids(standbyScriptPath);
+      for (let i = 0; i < 40 && remaining.length > 0; i += 1) {
+        await new Promise((r) => setTimeout(r, 50));
+        remaining = listMatchingStandbyPids(standbyScriptPath);
+      }
+      assert.deepEqual(
+        remaining,
+        [],
+        `Expected all standby workers for ${standbyScriptPath} to terminate after close(), found PIDs: ${remaining.join(', ')}`,
+      );
+    }
+
+    // Verify HI0_NODE_STANDBY_POOL_SIZE=0 disables standby pool and falls back cleanly to cold spawn
+    const coldDispatcher = new CodeModeDispatcher((runnerPyCode) => ({
+      command: 'python3',
+      args: ['-u', '-c', runnerPyCode],
+      env: { ...process.env, HI0_NODE_STANDBY_POOL_SIZE: '0' },
+    }));
+    try {
+      await coldDispatcher.warmup();
+      const coldRes = await coldDispatcher.execute({
+        language: 'javascript',
+        cwd: tmp,
+        timeoutMs: 15_000,
+        code: `
+console.log('cold-ok');
+return { argv1: process.argv[1] };
+`,
+        onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+      });
+      assert.equal(coldRes.ok, true, coldRes.stderrTail);
+      assert.equal(coldRes.stdoutTail.trim(), 'cold-ok');
+      assert.doesNotMatch(coldRes.stdoutTail, /__HI0_STANDBY_READY__/);
+      assert.match((coldRes.result as { argv1: string }).argv1, /script\.mjs$/);
+    } finally {
+      coldDispatcher.close();
+    }
   } finally {
     dispatcher.close();
     rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
