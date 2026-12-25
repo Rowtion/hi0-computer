@@ -1769,6 +1769,13 @@ export function createMcpRuntime(options: {
     };
   }
 
+  const TERMINAL_WINDOW_APP_RE =
+    /(?:^|[-_.\s])(foot|footclient|kitty|alacritty|wezterm|xterm|uxterm|terminal|konsole|tilix|terminator|sakura|qterminal)(?:$|[-_.\s])/i;
+
+  function isTerminalWindowAppId(appId?: string): boolean {
+    return typeof appId === 'string' && TERMINAL_WINDOW_APP_RE.test(appId);
+  }
+
   const IN_WINDOW_CONTROL_ROLES = new Set([
     'check box',
     'radio button',
@@ -3509,7 +3516,7 @@ export function createMcpRuntime(options: {
               await shadow.typeText(text, {
                 pressEnter: Boolean(input.submit || input.pressEnter || input.press_enter),
                 clipboardCopy: vm?.setGuestClipboard ? (t) => vm.setGuestClipboard!(t) : undefined,
-                terminalPaste: (targetWin?.appId ?? '').toLowerCase().includes('foot'),
+                terminalPaste: isTerminalWindowAppId(targetWin?.appId),
                 windowKey: targetWin?.key,
               });
             }
@@ -4305,7 +4312,7 @@ export function createMcpRuntime(options: {
               const res = await shadow.typeText(text, {
                 pressEnter: shouldPressEnter,
                 clipboardCopy: vm?.setGuestClipboard ? (t) => vm.setGuestClipboard!(t) : undefined,
-                terminalPaste: (activeWin?.appId ?? '').toLowerCase().includes('foot'),
+                terminalPaste: isTerminalWindowAppId(activeWin?.appId),
                 windowKey: activeWin?.key,
               });
               return makeOk({
