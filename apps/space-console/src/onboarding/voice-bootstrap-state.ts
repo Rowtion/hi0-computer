@@ -40,6 +40,37 @@ export function shouldTriggerDawnReveal(input: DawnReadinessInput): boolean {
   );
 }
 
+interface FirstTurnCompletionInput {
+  phase: VoiceBootstrapPhase;
+  status: 'idle' | 'connecting' | 'listening' | 'speaking' | 'error';
+  hasSpoken: boolean;
+  assistantTurnCompletedCount: number;
+}
+
+/**
+ * Pure detector for completion of the opening bootstrap greeting turn during `abyss`:
+ * - Voice mode: speaking -> listening/idle transition
+ * - Finalized assistant transcript: `assistantTurnCompletedCount >= 1` regardless of `silentMode`
+ *   (ensures stalled playback or mic-denied fallback still completes dawn reveal once `runtimeReady` is true).
+ * Never returns true mid-greeting before the turn finishes.
+ */
+export function hasCompletedBootstrapFirstTurn(input: FirstTurnCompletionInput): boolean {
+  if (input.phase !== 'abyss') return false;
+  if (input.assistantTurnCompletedCount >= 1) return true;
+  return input.hasSpoken && (input.status === 'listening' || input.status === 'idle');
+}
+
+/**
+ * Determines how a typed prompt submitted in the bottom bootstrap capsule is routed:
+ * - When Live Voice is active, send a text turn over the live session.
+ * - When Live Voice is inactive, dispatch the prompt to the managed agent and exit `abyss`.
+ */
+export function resolveBootstrapCapsuleSubmitAction(input: {
+  liveVoiceActive: boolean;
+}): 'live_text_turn' | 'prompt_and_exit_abyss' {
+  return input.liveVoiceActive ? 'live_text_turn' : 'prompt_and_exit_abyss';
+}
+
 /**
  * Removes `?onboarding=...` from a URL while preserving all other query params and hash,
  * returning the cleaned relative path (`pathname + search + hash`) or `null` if unchanged.

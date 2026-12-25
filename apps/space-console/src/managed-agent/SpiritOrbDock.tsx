@@ -35,6 +35,8 @@ import {
   DAWN_POST_FIRST_TURN_SILENCE_MS,
   DAWN_REVEAL_DURATION_MS,
   DOCKED_QUIET_PAUSE_MS,
+  hasCompletedBootstrapFirstTurn,
+  resolveBootstrapCapsuleSubmitAction,
   shouldTriggerDawnReveal,
   type VoiceBootstrapPhase,
 } from '../onboarding/voice-bootstrap-state';
@@ -146,9 +148,10 @@ export function shouldOrbClickToggleVoice(opts: {
   guardUntilMs: number;
   documentHidden: boolean;
   liveVoiceActive: boolean;
+  allowPointerClick?: boolean;
 }): boolean {
   if (opts.handledByPointer) return false;
-  if (opts.detail > 0) return false;
+  if (opts.detail > 0 && !opts.allowPointerClick) return false;
   if (opts.nowMs < opts.guardUntilMs) return false;
   if (opts.documentHidden && !opts.liveVoiceActive) return false;
   return true;
@@ -933,27 +936,26 @@ export function SpiritOrbDock({
 
   // Detect genuine completion of the opening greeting turn:
   // - Voice mode: speaking -> listening/idle transition
-  // - Silent mode (or finalized transcript): assistantTurnCompletedCount >= 1
+  // - Finalized assistant transcript (even when silentMode is false or audio playback stalls):
+  //   assistantTurnCompletedCount >= 1
   useEffect(() => {
     if (bootstrapPhase !== 'abyss') return;
     if (liveVoice.status === 'speaking') {
       bootstrapHasSpokenRef.current = true;
-      return;
     }
     if (
-      bootstrapHasSpokenRef.current &&
-      (liveVoice.status === 'listening' || liveVoice.status === 'idle')
+      hasCompletedBootstrapFirstTurn({
+        phase: bootstrapPhase,
+        status: liveVoice.status,
+        hasSpoken: bootstrapHasSpokenRef.current,
+        assistantTurnCompletedCount: liveVoice.bootstrapSignal.assistantTurnCompletedCount,
+      })
     ) {
-      setBootstrapFirstTurnDone(true);
-      return;
-    }
-    if (liveVoice.bootstrapSignal.assistantTurnCompletedCount >= 1 && liveVoice.silentMode) {
       setBootstrapFirstTurnDone(true);
     }
   }, [
     bootstrapPhase,
     liveVoice.bootstrapSignal.assistantTurnCompletedCount,
-    liveVoice.silentMode,
     liveVoice.status,
   ]);
 
@@ -1044,12 +1046,15 @@ export function SpiritOrbDock({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [isBootstrapActive, onCompleteVoiceBootstrap]);
 
-  // Focus the native bottom capsule input when entering silent abyss mode
+  // Focus the native bottom capsule input when entering silent abyss mode or when mic is denied
   useEffect(() => {
-    if (bootstrapPhase === 'abyss' && liveVoice.silentMode) {
+    if (
+      bootstrapPhase === 'abyss' &&
+      (liveVoice.silentMode || liveVoice.bootstrapSignal.micDeniedAt !== null)
+    ) {
       requestAnimationFrame(() => bootstrapCapsuleInputRef.current?.focus());
     }
-  }, [bootstrapPhase, liveVoice.silentMode]);
+  }, [bootstrapPhase, liveVoice.bootstrapSignal.micDeniedAt, liveVoice.silentMode]);
 
   useEffect(() => {
     if (suspendVoice && !isBootstrapActive && liveVoice.active) {
@@ -1133,12 +1138,22 @@ export function SpiritOrbDock({
       onToggleLiveVoice();
       return;
     }
+    if (!effectiveLiveVoiceActive && bootstrapPhase === 'abyss') {
+      void liveVoice.start(undefined, {
+        bootstrap: true,
+        locale: locale === 'zh-Hans' ? 'zh-Hans' : 'en',
+        silent: false,
+      });
+      return;
+    }
     liveVoice.toggle();
   }, [
+    bootstrapPhase,
     configured,
     effectiveLiveVoiceActive,
     isBootstrapActive,
     liveVoice,
+    locale,
     onOpenAgentSettings,
     onToggleLiveVoice,
     orbDefaultInteraction,
@@ -2207,6 +2222,7 @@ export function SpiritOrbDock({
         guardUntilMs: orbVoiceGuardUntilRef.current,
         documentHidden: typeof document !== 'undefined' ? document.hidden : false,
         liveVoiceActive: effectiveLiveVoiceActive,
+        allowPointerClick: isAbyssOrRevealing,
       })
     ) {
       return;
@@ -2416,10 +2432,11 @@ export function SpiritOrbDock({
     const clean = bootstrapDraft.trim();
     if (!clean) return;
     setBootstrapDraft('');
-    if (liveVoice.active) {
+    if (resolveBootstrapCapsuleSubmitAction({ liveVoiceActive: liveVoice.active }) === 'live_text_turn') {
       liveVoice.sendTextTurn(clean, { muteReplyAudio: liveVoice.silentMode });
     } else {
       void onSendPrompt(clean, 'prompt');
+      onCompleteVoiceBootstrap?.();
     }
   };
 
@@ -2496,6 +2513,15 @@ export function SpiritOrbDock({
               />
             </form>
           </section>
+          {onCompleteVoiceBootstrap ? (
+            <ChromeButton
+              type="button"
+              className="hi0-spirit-bootstrap-exit"
+              onClick={onCompleteVoiceBootstrap}
+            >
+              {t('onboarding.voice.continueToDesktop')}
+            </ChromeButton>
+          ) : null}
         </div>
       ) : null}
 
@@ -2614,14 +2640,32 @@ export function SpiritOrbDock({
                 {t('managed.voice.configureKey')}
               </button>
             ) : (
-              <button
-                type="button"
-                className="hi0-spirit-live-caption__mute"
-                aria-label={t('common.close')}
-                onClick={() => setDismissedVoiceError(visibleVoiceError)}
-              >
-                <X size={12} aria-hidden="true" />
-              </button>
+              <>
+                <ChromeButton
+                  type="button"
+                  className="hi0-spirit-live-caption__cta"
+                  onClick={handleToggleVoice}
+                >
+                  {t('managed.voice.retry')}
+                </ChromeButton>
+                {isBootstrapActive && onCompleteVoiceBootstrap ? (
+                  <ChromeButton
+                    type="button"
+                    className="hi0-spirit-live-caption__cta"
+                    onClick={onCompleteVoiceBootstrap}
+                  >
+                    {t('onboarding.voice.continueToDesktop')}
+                  </ChromeButton>
+                ) : null}
+                <button
+                  type="button"
+                  className="hi0-spirit-live-caption__mute"
+                  aria-label={t('common.close')}
+                  onClick={() => setDismissedVoiceError(visibleVoiceError)}
+                >
+                  <X size={12} aria-hidden="true" />
+                </button>
+              </>
             )}
           </div>
         ) : null}

@@ -221,6 +221,7 @@ interface LiveVoiceBootstrapSignal {
   dawnAppliedAt: number | null;
   userInteractionCount: number;
   assistantTurnCompletedCount: number;
+  micDeniedAt: number | null;
 }
 
 export interface UseLiveDuplexVoiceOptions {
@@ -910,6 +911,7 @@ export function useLiveDuplexVoice(
     dawnAppliedAt: null,
     userInteractionCount: 0,
     assistantTurnCompletedCount: 0,
+    micDeniedAt: null,
   });
 
   const isOutputCurrentlyActive = useCallback((): boolean => {
@@ -1505,6 +1507,7 @@ export function useLiveDuplexVoice(
           dawnAppliedAt: null,
           userInteractionCount: 0,
           assistantTurnCompletedCount: 0,
+          micDeniedAt: null,
         });
       }
       setError(null);
@@ -2572,6 +2575,63 @@ export function useLiveDuplexVoice(
         return;
       }
 
+      // Real-time smoothed vocal RMS meter (drives Spirit Orb fluid voice pulse & WebRTC speaking state)
+      const tickMeter = () => {
+        if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
+        const speakerRms = sampleCurrentSpeakerRms();
+
+        if (transportModeRef.current === 'webrtc') {
+          if (webrtcPreRollBridgeRef.current) {
+            micRmsRef.current = webrtcPreRollBridgeRef.current.sampleMicRms();
+          } else {
+            const pAnalyser = passiveMicAnalyserRef.current;
+            const pBuf = passiveMicBufRef.current;
+            if (pAnalyser && pBuf) {
+              pAnalyser.getFloatTimeDomainData(pBuf as Float32Array<ArrayBuffer>);
+              micRmsRef.current = computeRmsEnergy(pBuf);
+            }
+          }
+          const now = Date.now();
+          if (speakerRms >= WEBRTC_REMOTE_SPEECH_RMS_THRESHOLD) {
+            lastRemoteSpeechAtRef.current = now;
+            if (!remoteSpeakingRef.current) {
+              remoteSpeakingRef.current = true;
+              handlePlaybackActiveTransition(true);
+            }
+          } else if (
+            remoteSpeakingRef.current &&
+            now - lastRemoteSpeechAtRef.current >= WEBRTC_REMOTE_SPEECH_HANGOVER_MS
+          ) {
+            remoteSpeakingRef.current = false;
+            handlePlaybackActiveTransition(false);
+          }
+        }
+
+        const combinedRms = Math.max(micRmsRef.current, speakerRms);
+        if (transportModeRef.current === 'websocket') {
+          micRmsRef.current *= 0.84;
+        }
+
+        const smoothed = mapAndSmoothVocalLevel(smoothedLevelRef.current, combinedRms);
+        smoothedLevelRef.current = smoothed;
+        const quantized = Math.round(smoothed * 100) / 100;
+        if (
+          Math.abs(quantized - lastReportedLevelRef.current) >= 0.015 ||
+          (quantized === 0 && lastReportedLevelRef.current !== 0)
+        ) {
+          lastReportedLevelRef.current = quantized;
+          setVoiceLevel(quantized);
+        }
+        meterRafRef.current = window.requestAnimationFrame(tickMeter);
+      };
+
+      const startMeterLoop = () => {
+        if (meterRafRef.current !== null) {
+          window.cancelAnimationFrame(meterRafRef.current);
+        }
+        meterRafRef.current = window.requestAnimationFrame(tickMeter);
+      };
+
       // Wait briefly for any previous AudioContext.close() to settle before calling getUserMedia()
       if (!claimedPrewarm && closingAudioCtxPromiseRef.current) {
         await Promise.race([
@@ -2603,7 +2663,13 @@ export function useLiveDuplexVoice(
           // preserve the open Live WebSocket, speaker audio output, and subtitles so the user
           // hears the greeting and can reply via the bottom capsule composer without getting stuck.
           sendClientAudioDiag('mic_denied_bootstrap_fallback');
-          void activateWebSocketFallback('bootstrap_mic_denied', useWebRtcPrimary);
+          setBootstrapSignal((prev) => ({
+            ...prev,
+            micDeniedAt: Date.now(),
+          }));
+          await activateWebSocketFallback('bootstrap_mic_denied', useWebRtcPrimary);
+          if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
+          startMeterLoop();
           return;
         }
         releaseAllResources();
@@ -2833,56 +2899,7 @@ export function useLiveDuplexVoice(
 
       if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
 
-      // Real-time smoothed vocal RMS meter (drives Spirit Orb fluid voice pulse & WebRTC speaking state)
-      const tickMeter = () => {
-        if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
-        const speakerRms = sampleCurrentSpeakerRms();
-
-        if (transportModeRef.current === 'webrtc') {
-          if (webrtcPreRollBridgeRef.current) {
-            micRmsRef.current = webrtcPreRollBridgeRef.current.sampleMicRms();
-          } else {
-            const pAnalyser = passiveMicAnalyserRef.current;
-            const pBuf = passiveMicBufRef.current;
-            if (pAnalyser && pBuf) {
-              pAnalyser.getFloatTimeDomainData(pBuf as Float32Array<ArrayBuffer>);
-              micRmsRef.current = computeRmsEnergy(pBuf);
-            }
-          }
-          const now = Date.now();
-          if (speakerRms >= WEBRTC_REMOTE_SPEECH_RMS_THRESHOLD) {
-            lastRemoteSpeechAtRef.current = now;
-            if (!remoteSpeakingRef.current) {
-              remoteSpeakingRef.current = true;
-              handlePlaybackActiveTransition(true);
-            }
-          } else if (
-            remoteSpeakingRef.current &&
-            now - lastRemoteSpeechAtRef.current >= WEBRTC_REMOTE_SPEECH_HANGOVER_MS
-          ) {
-            remoteSpeakingRef.current = false;
-            handlePlaybackActiveTransition(false);
-          }
-        }
-
-        const combinedRms = Math.max(micRmsRef.current, speakerRms);
-        if (transportModeRef.current === 'websocket') {
-          micRmsRef.current *= 0.84;
-        }
-
-        const smoothed = mapAndSmoothVocalLevel(smoothedLevelRef.current, combinedRms);
-        smoothedLevelRef.current = smoothed;
-        const quantized = Math.round(smoothed * 100) / 100;
-        if (
-          Math.abs(quantized - lastReportedLevelRef.current) >= 0.015 ||
-          (quantized === 0 && lastReportedLevelRef.current !== 0)
-        ) {
-          lastReportedLevelRef.current = quantized;
-          setVoiceLevel(quantized);
-        }
-        meterRafRef.current = window.requestAnimationFrame(tickMeter);
-      };
-      meterRafRef.current = window.requestAnimationFrame(tickMeter);
+      startMeterLoop();
     },
     [
       configured,

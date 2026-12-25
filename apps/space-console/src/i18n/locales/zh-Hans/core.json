@@ -239,6 +239,7 @@
   "onboarding.voice.missionPromptHn": "帮我浏览今天 Hacker News 首页最热门的技术项目，提炼亮点与链接，生成一张清晰的可视化早报卡片。",
   "onboarding.voice.missionPromptBriefing": "帮我做一张清爽的可视化早报卡片，包含今天的本地天气与最值得关注的科技头条。",
   "onboarding.voice.dismissMissionsAria": "关闭任务建议",
+  "onboarding.voice.continueToDesktop": "进入桌面",
   "errorBoundary.surfaceTitle": "{{surface}}遇到意外错误",
   "errorBoundary.surfaceHint": "当前桌面会话未受影响，你可以重试或关闭此面板。",
   "errorBoundary.surfaceHintNoClose": "当前桌面会话未受影响，可以尝试重新加载此面板。",

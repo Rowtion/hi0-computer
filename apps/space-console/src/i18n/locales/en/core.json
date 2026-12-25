@@ -239,6 +239,7 @@
   "onboarding.voice.missionPromptHn": "Browse today's top Hacker News front-page projects, highlight the most interesting technical launches, and present a clean visual digest.",
   "onboarding.voice.missionPromptBriefing": "Build a clean visual morning briefing card covering today's local weather and the top technology headlines.",
   "onboarding.voice.dismissMissionsAria": "Dismiss mission suggestions",
+  "onboarding.voice.continueToDesktop": "Continue to desktop",
   "errorBoundary.surfaceTitle": "{{surface}} ran into an unexpected error",
   "errorBoundary.surfaceHint": "Your desktop session is still intact. You can retry or close this panel.",
   "errorBoundary.surfaceHintNoClose": "Your desktop session is still intact. Try reloading this panel.",
