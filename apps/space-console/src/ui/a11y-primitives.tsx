@@ -1,4 +1,15 @@
-import type { ButtonHTMLAttributes, HTMLAttributes, ReactNode, Ref } from 'react';
+import {
+  forwardRef,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  type ButtonHTMLAttributes,
+  type HTMLAttributes,
+  type MutableRefObject,
+  type ReactNode,
+  type Ref,
+  type RefObject,
+} from 'react';
 
 type VisuallyHiddenElement = 'span' | 'div' | 'h1' | 'h2' | 'p';
 
@@ -182,3 +193,199 @@ export function ResourceMeter({
     </div>
   );
 }
+
+const useIsomorphicLayoutEffect = typeof document !== 'undefined' ? useLayoutEffect : useEffect;
+
+const LANDMARK_SELECTOR =
+  'main, [role="main"], [role="dialog"], [role="region"], nav, [role="navigation"]';
+
+function isElementVisibleAndFocusable(el: HTMLElement | null, excludedRoot: HTMLElement): el is HTMLElement {
+  if (!el || el === excludedRoot) return false;
+  if ('isConnected' in el && el.isConnected === false) return false;
+  if (typeof excludedRoot.contains === 'function' && excludedRoot.contains(el)) return false;
+  if (el.hidden) return false;
+  if (el.getAttribute?.('aria-hidden') === 'true') return false;
+  if (el.hasAttribute?.('inert') || (el as HTMLElement & { inert?: boolean }).inert) return false;
+  if (typeof el.closest === 'function' && el.closest('[inert], [aria-hidden="true"]')) return false;
+  if (el.style?.display === 'none' || el.style?.visibility === 'hidden') return false;
+  if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+    try {
+      const style = window.getComputedStyle(el);
+      if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+        return false;
+      }
+    } catch {
+      // Ignore non-DOM elements in unit tests
+    }
+  }
+  return true;
+}
+
+function findNearestVisibleWorkspaceLandmark(container: HTMLElement): HTMLElement | null {
+  let ancestor = container.parentElement;
+  while (ancestor) {
+    if (
+      typeof ancestor.matches === 'function' &&
+      ancestor.matches(LANDMARK_SELECTOR) &&
+      isElementVisibleAndFocusable(ancestor, container)
+    ) {
+      return ancestor;
+    }
+    ancestor = ancestor.parentElement;
+  }
+
+  const doc = container.ownerDocument ?? (typeof document !== 'undefined' ? document : null);
+  if (!doc) return null;
+
+  const mainById = typeof doc.getElementById === 'function' ? doc.getElementById('hi0-main-content') : null;
+  if (isElementVisibleAndFocusable(mainById, container)) {
+    return mainById;
+  }
+
+  if (typeof doc.querySelectorAll === 'function') {
+    const candidateSelectors = [
+      '[role="dialog"]',
+      'main, [role="main"]',
+      '[role="region"]',
+    ];
+    for (const selector of candidateSelectors) {
+      const matches = doc.querySelectorAll<HTMLElement>(selector);
+      for (const candidate of matches) {
+        if (isElementVisibleAndFocusable(candidate, container)) {
+          return candidate;
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+function focusFallbackTarget(target: HTMLElement): void {
+  const isNativelyFocusable =
+    typeof target.matches === 'function' &&
+    target.matches('button, [href], input, select, textarea, iframe, summary, [tabindex]');
+  if (!isNativelyFocusable && typeof target.hasAttribute === 'function' && !target.hasAttribute('tabindex')) {
+    target.setAttribute('tabindex', '-1');
+  }
+  try {
+    target.focus({ preventScroll: true });
+  } catch {
+    target.focus?.();
+  }
+}
+
+function assignMergedRef<T>(ref: Ref<T> | undefined, value: T | null): void {
+  if (!ref) return;
+  if (typeof ref === 'function') {
+    ref(value);
+  } else {
+    (ref as MutableRefObject<T | null>).current = value;
+  }
+}
+
+/**
+ * Imperatively synchronizes `inert` and `aria-hidden="true"` on a container element,
+ * ejecting trapped focus to `fallbackFocusEl` or the nearest visible workspace landmark
+ * before applying `inert`.
+ */
+export function syncInertSubtree(
+  container: HTMLElement | null,
+  active: boolean,
+  fallbackFocusEl?: HTMLElement | null,
+): void {
+  if (!container) return;
+
+  if (active) {
+    const doc = container.ownerDocument ?? (typeof document !== 'undefined' ? document : null);
+    const activeEl = doc?.activeElement as HTMLElement | null | undefined;
+    const hasTrappedFocus = Boolean(
+      activeEl && typeof container.contains === 'function' && container.contains(activeEl),
+    );
+
+    // Eject trapped focus before applying `inert` so browsers do not drop focus to document.body.
+    if (hasTrappedFocus) {
+      const target = isElementVisibleAndFocusable(fallbackFocusEl ?? null, container)
+        ? fallbackFocusEl!
+        : findNearestVisibleWorkspaceLandmark(container);
+
+      if (target) {
+        focusFallbackTarget(target);
+      } else {
+        activeEl?.blur?.();
+      }
+    }
+
+    (container as HTMLElement & { inert: boolean }).inert = true;
+    container.setAttribute?.('inert', '');
+    container.setAttribute?.('aria-hidden', 'true');
+  } else {
+    (container as HTMLElement & { inert: boolean }).inert = false;
+    container.removeAttribute?.('inert');
+    container.removeAttribute?.('aria-hidden');
+  }
+}
+
+interface UseInertSubtreeOptions {
+  /** Optional element to focus when focus is trapped inside the subtree as it becomes inert. */
+  fallbackFocusRef?: RefObject<HTMLElement | null>;
+}
+
+/**
+ * Synchronizes native `inert` and `aria-hidden="true"` on a container element and safely
+ * ejects keyboard focus before the subtree becomes inert.
+ */
+export function useInertSubtree(
+  containerRef: RefObject<HTMLElement | null>,
+  active: boolean,
+  options?: UseInertSubtreeOptions,
+): void {
+  const fallbackFocusRef = options?.fallbackFocusRef;
+
+  useIsomorphicLayoutEffect(() => {
+    syncInertSubtree(containerRef.current, active, fallbackFocusRef?.current ?? null);
+  }, [active, containerRef, fallbackFocusRef]);
+}
+
+type InertLayerElement = 'div' | 'nav' | 'section' | 'aside';
+
+interface InertLayerProps extends HTMLAttributes<HTMLElement> {
+  /** When true, marks the subtree `inert` and `aria-hidden="true"` and ejects trapped focus. */
+  active: boolean;
+  /** Host element tag (default: `'div'`). */
+  as?: InertLayerElement;
+  /** Optional fallback element to focus when focus is ejected from the inert subtree. */
+  fallbackFocusRef?: RefObject<HTMLElement | null>;
+  children?: ReactNode;
+}
+
+/**
+ * Shared accessibility primitive for receded, covered, or unrevealed UI layers.
+ * Keeps mounted subtrees in the DOM for smooth transitions while excluding them
+ * from keyboard focus and assistive technology when `active` is true.
+ */
+export const InertLayer = forwardRef<HTMLElement, InertLayerProps>(function InertLayer(
+  { active, as: Component = 'div', fallbackFocusRef, children, ...props },
+  forwardedRef,
+) {
+  const containerRef = useRef<HTMLElement | null>(null);
+  useInertSubtree(containerRef, active, { fallbackFocusRef });
+
+  const setRef = (node: HTMLElement | null) => {
+    containerRef.current = node;
+    assignMergedRef(forwardedRef, node);
+  };
+
+  const isSsr = typeof window === 'undefined' || typeof document === 'undefined';
+
+  return (
+    <Component
+      {...props}
+      ref={setRef as Ref<never>}
+      inert={isSsr && active ? true : undefined}
+      aria-hidden={isSsr && active ? true : undefined}
+    >
+      {children}
+    </Component>
+  );
+});

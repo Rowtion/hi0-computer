@@ -30,7 +30,7 @@ import React, {
 import type { ViewportObstacleBox } from '../components/spatial-browser-canvas';
 import { useI18n } from '../i18n';
 import { hubFetch } from '../lib/hub-auth';
-import { ChromeButton, useLiveAnnouncer } from '../ui';
+import { ChromeButton, InertLayer, useLiveAnnouncer } from '../ui';
 import {
   BOOTSTRAP_TRY_MISSIONS,
   DAWN_ABYSS_GREETING_BEAT_MS,
@@ -1255,6 +1255,8 @@ export function SpiritOrbDock({
   const seenErroredToolIdsRef = useRef<Set<string>>(new Set());
   const transientErrTimerRef = useRef<number | null>(null);
   const hoverLeaveTimerRef = useRef<number | null>(null);
+  const orbClusterRef = useRef<HTMLDivElement | null>(null);
+  const orbBtnRef = useRef<HTMLButtonElement | null>(null);
 
   const scheduleHoverOpen = useCallback(() => {
     if (hoverLeaveTimerRef.current !== null && typeof window !== 'undefined') {
@@ -1274,6 +1276,12 @@ export function SpiritOrbDock({
     }
     hoverLeaveTimerRef.current = window.setTimeout(() => {
       hoverLeaveTimerRef.current = null;
+      if (
+        typeof document !== 'undefined' &&
+        orbClusterRef.current?.contains(document.activeElement)
+      ) {
+        return;
+      }
       setOrbHovered(false);
     }, 160);
   }, []);
@@ -3213,6 +3221,7 @@ export function SpiritOrbDock({
           <AnimatePresence mode="wait" initial={false}>
             {stage === 'orb' ? (
               <m.div
+                ref={orbClusterRef}
                 key="spirit-orb-cluster"
                 className="hi0-spirit-orb-cluster"
                 data-dormant={!configured ? 'true' : undefined}
@@ -3279,6 +3288,7 @@ export function SpiritOrbDock({
                 ) : null}
 
                 <button
+                  ref={orbBtnRef}
                   type="button"
                   className="hi0-spirit-orb-btn"
                   aria-pressed={configured ? effectiveLiveVoiceActive : undefined}
@@ -3315,53 +3325,59 @@ export function SpiritOrbDock({
                   />
                 </button>
 
-                {/* Hover-only micro-satellite controls: Keyboard (`⌘K`) + System Settings (`⌘,`) */}
-                {configured && !dragOffset && !isAbyssOrRevealing ? (
-                  <button
-                    type="button"
-                    className="hi0-spirit-orb-kbd-trigger"
-                    data-satellite="keyboard"
-                    data-side={microKeyboardSide}
-                    data-slot="0"
-                    data-visible={String(orbHovered)}
-                    aria-label={t('managed.orb.typeTriggerAria')}
-                    title={t('managed.orb.typeTriggerAria')}
-                    onFocus={scheduleHoverOpen}
-                    onBlur={scheduleHoverClose}
-                    onPointerDown={(ev) => ev.stopPropagation()}
-                    onClick={(ev) => {
-                      ev.stopPropagation();
-                      setStage('capsule');
-                    }}
-                  >
-                    <Keyboard size={13} strokeWidth={1.9} aria-hidden="true" />
-                  </button>
-                ) : null}
-
+                {/* Hover/focus-revealed micro-satellite controls: Keyboard (`⌘K`) + System Settings (`⌘,`) */}
                 {!dragOffset && !isAbyssOrRevealing ? (
-                  <button
-                    type="button"
-                    className="hi0-spirit-orb-settings-trigger"
-                    data-satellite="settings"
-                    data-side={settingsSatelliteSide}
-                    data-slot={settingsSatelliteSlot}
-                    data-visible={String(orbHovered)}
-                    aria-label={t('managed.orb.settingsTriggerAria')}
-                    title={t('managed.orb.settingsTriggerAria')}
-                    onFocus={scheduleHoverOpen}
-                    onBlur={scheduleHoverClose}
-                    onPointerDown={(ev) => ev.stopPropagation()}
-                    onClick={(ev) => {
-                      ev.stopPropagation();
-                      if (onOpenSystemSettings) {
-                        onOpenSystemSettings();
-                      } else {
-                        onOpenAgentSettings();
-                      }
-                    }}
+                  <InertLayer
+                    active={!orbHovered}
+                    fallbackFocusRef={orbBtnRef}
+                    className="hi0-spirit-orb-satellites"
                   >
-                    <Settings size={13} strokeWidth={1.9} aria-hidden="true" />
-                  </button>
+                    {configured ? (
+                      <button
+                        type="button"
+                        className="hi0-spirit-orb-kbd-trigger"
+                        data-satellite="keyboard"
+                        data-side={microKeyboardSide}
+                        data-slot="0"
+                        data-visible={String(orbHovered)}
+                        aria-label={t('managed.orb.typeTriggerAria')}
+                        title={t('managed.orb.typeTriggerAria')}
+                        onFocus={scheduleHoverOpen}
+                        onBlur={scheduleHoverClose}
+                        onPointerDown={(ev) => ev.stopPropagation()}
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          setStage('capsule');
+                        }}
+                      >
+                        <Keyboard size={13} strokeWidth={1.9} aria-hidden="true" />
+                      </button>
+                    ) : null}
+
+                    <button
+                      type="button"
+                      className="hi0-spirit-orb-settings-trigger"
+                      data-satellite="settings"
+                      data-side={settingsSatelliteSide}
+                      data-slot={settingsSatelliteSlot}
+                      data-visible={String(orbHovered)}
+                      aria-label={t('managed.orb.settingsTriggerAria')}
+                      title={t('managed.orb.settingsTriggerAria')}
+                      onFocus={scheduleHoverOpen}
+                      onBlur={scheduleHoverClose}
+                      onPointerDown={(ev) => ev.stopPropagation()}
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        if (onOpenSystemSettings) {
+                          onOpenSystemSettings();
+                        } else {
+                          onOpenAgentSettings();
+                        }
+                      }}
+                    >
+                      <Settings size={13} strokeWidth={1.9} aria-hidden="true" />
+                    </button>
+                  </InertLayer>
                 ) : null}
               </m.div>
             ) : stage === 'capsule' ? (
