@@ -494,35 +494,70 @@ test('desktop-entries.css and managed-stage.css meet WCAG reduced-transparency a
   assert.ok(reducedMatch, 'desktop-entries.css must define @media (prefers-reduced-transparency: reduce)');
   const reducedBlock = reducedMatch[1];
 
-  // Card surface + dark glass specificity over light wallpaper
+  // Card-scoped local custom property contract & zero light-wallpaper child selector leaks
   assert.match(
     entriesCss,
-    /\.hi0-dentry-layer\[data-wallpaper-tone='light'\]\s+\.hi0-dcard\[data-glass-tone='dark'\][\s\S]*?color:\s*#f4f8ff/,
-    'Dark glass tone selector must include light wallpaper qualifier to outrank (0,3,0) light wallpaper text rule',
+    /\.hi0-dentry-layer\[data-wallpaper-tone='light'\]\s+\.hi0-dcard\[data-glass-tone='dark'\][\s\S]*?--dcard-ink:\s*#f4f8ff/,
+    'Dark glass tone selector must include light wallpaper qualifier and define --dcard-ink: #f4f8ff',
   );
+  assert.match(
+    entriesCss,
+    /\.hi0-dcard\[data-glass-tone='light'\],\s*\.hi0-dentry-layer\[data-wallpaper-tone='light'\]\s+\.hi0-dcard:not\(\[data-glass-tone\]\)\s*\{[\s\S]*?--dcard-ink:\s*#111827/,
+    'Light glass and pre-sample light-wallpaper fallback must define light-glass --dcard-* tokens',
+  );
+  assert.doesNotMatch(
+    entriesCss,
+    /\.hi0-dentry-layer\[data-wallpaper-tone='light'\]\s+\.hi0-dcard__/,
+    'No descendant selector may pair .hi0-dentry-layer[data-wallpaper-tone="light"] directly with a .hi0-dcard__* child class',
+  );
+  assert.match(
+    entriesCss,
+    /\.hi0-dcard__move-btn:hover,\s*\.hi0-dcard__move-btn\[data-open='true'\]\s*\{[\s\S]*?background:\s*var\(--dcard-hover-bg\);[\s\S]*?border-color:\s*var\(--dcard-hover-border\);/,
+    'Move button hover/open state must consume card-scoped --dcard-hover-* tokens instead of global theme tokens',
+  );
+  assert.match(
+    entriesCss,
+    /\.hi0-dcard__count\s*\{[\s\S]*?background:\s*var\(--dcard-count-bg\);/,
+    'Neutral count pill must consume card-scoped --dcard-count-bg token',
+  );
+  assert.match(
+    entriesCss,
+    /\.hi0-dcard__count\[data-unseen='true'\]\s*\{[\s\S]*?background:\s*var\(--hi0-accent\);[\s\S]*?color:\s*#ffffff;/,
+    'Unseen count pill must remain on var(--hi0-accent) with #ffffff ink',
+  );
+
+  // Single card-level reduced-transparency override remapping --dcard-* to canonical semantic tokens
   assert.match(reducedBlock, /background:\s*var\(--hi0-card\)/);
-  assert.match(reducedBlock, /color:\s*var\(--hi0-ink\)/);
   assert.match(reducedBlock, /border-color:\s*var\(--hi0-border\)/);
   assert.match(
     reducedBlock,
     /\.hi0-dentry-layer\[data-wallpaper-tone='light'\]\s+\.hi0-dcard\[data-glass-tone='dark'\]/,
     'Reduced transparency card rule must also override light-wallpaper + dark-glass selector',
   );
-
-  // Reduced-transparency child surface, chip, badge, and hover token overrides
-  assert.match(reducedBlock, /\.hi0-dcard__count:not\(\[data-unseen='true'\]\)\s*\{[\s\S]*?background:\s*var\(--hi0-sunken\)/);
-  assert.match(reducedBlock, /\.hi0-dcard__task[\s\S]*?background:\s*var\(--hi0-sunken\)/);
-  assert.match(reducedBlock, /\.hi0-dcard__task:hover[\s\S]*?background:\s*var\(--hi0-control-hover\)/);
-  assert.match(reducedBlock, /\.hi0-dcard__task:hover[\s\S]*?border-color:\s*var\(--hi0-border-strong\)/);
-  assert.match(reducedBlock, /\.hi0-dcard__thumb-chip[\s\S]*?background:\s*var\(--hi0-control\)/);
-  assert.match(reducedBlock, /\.hi0-dcard__thumb-chip:hover[\s\S]*?background:\s*var\(--hi0-control-hover\)/);
-  assert.match(reducedBlock, /\[data-kind='web'\][\s\S]*?color:\s*var\(--hi0-accent-text\)/);
-  assert.match(reducedBlock, /\[data-kind='doc'\][\s\S]*?color:\s*var\(--hi0-warning\)/);
-  assert.match(reducedBlock, /\[data-kind='data'\][\s\S]*?color:\s*var\(--hi0-success\)/);
-  assert.match(reducedBlock, /\.hi0-dcard__tasks-empty[\s\S]*?border-color:\s*var\(--hi0-border\)/);
-  assert.match(reducedBlock, /\.hi0-dcard__app:hover[\s\S]*?background:\s*var\(--hi0-control-hover\)/);
-  assert.match(reducedBlock, /\.hi0-dcard__app-pip[\s\S]*?box-shadow:\s*0 0 0 2px var\(--hi0-card\)/);
-  assert.match(reducedBlock, /\.hi0-dcard__app-more-plate[\s\S]*?background:\s*var\(--hi0-sunken\)/);
+  assert.match(reducedBlock, /--dcard-ink:\s*var\(--hi0-ink\)/);
+  assert.match(reducedBlock, /--dcard-hover-bg:\s*var\(--hi0-control-hover\)/);
+  assert.match(reducedBlock, /--dcard-hover-border:\s*var\(--hi0-border-strong\)/);
+  assert.match(reducedBlock, /--dcard-count-bg:\s*var\(--hi0-sunken\)/);
+  assert.match(reducedBlock, /--dcard-task-bg:\s*var\(--hi0-sunken\)/);
+  assert.match(reducedBlock, /--dcard-task-border:\s*var\(--hi0-border\)/);
+  assert.match(reducedBlock, /--dcard-task-hover-bg:\s*var\(--hi0-control-hover\)/);
+  assert.match(reducedBlock, /--dcard-chip-bg:\s*var\(--hi0-control\)/);
+  assert.match(reducedBlock, /--dcard-chip-border:\s*var\(--hi0-border\)/);
+  assert.match(reducedBlock, /--dcard-chip-hover-bg:\s*var\(--hi0-control-hover\)/);
+  assert.match(reducedBlock, /--dcard-chip-hover-border:\s*var\(--hi0-border-strong\)/);
+  assert.match(reducedBlock, /--dcard-ext-web:\s*var\(--hi0-accent-text\)/);
+  assert.match(reducedBlock, /--dcard-ext-doc:\s*var\(--hi0-warning\)/);
+  assert.match(reducedBlock, /--dcard-ext-data:\s*var\(--hi0-success\)/);
+  assert.match(reducedBlock, /--dcard-ext-opacity:\s*1/);
+  assert.match(reducedBlock, /--dcard-empty-border:\s*var\(--hi0-border\)/);
+  assert.match(reducedBlock, /--dcard-pip-ring:\s*var\(--hi0-card\)/);
+  assert.match(reducedBlock, /--dcard-plate-bg:\s*var\(--hi0-sunken\)/);
+  assert.match(reducedBlock, /--dcard-plate-border:\s*var\(--hi0-border\)/);
+  assert.doesNotMatch(
+    reducedBlock,
+    /\.hi0-dcard__/,
+    'Reduced transparency media query must remap card-scoped tokens in a single card-level block without duplicating child selectors',
+  );
   assert.doesNotMatch(
     entriesCss,
     /backdrop-filter\s*:\s*[^;]*blur\s*\(/i,
@@ -1225,6 +1260,390 @@ createRoot(document.getElementById('root')).render(<DragHarness />);
 
     assert.equal(result.transformAfterCancel, '', 'inline transform must clear on pointercancel');
     assert.equal(result.draggingAttrAfterCancel, null, 'data-dragging must clear on pointercancel');
+  } finally {
+    cdp?.close();
+    if (chrome && chrome.exitCode === null) {
+      await new Promise<void>((resolveExit) => {
+        chrome!.once('exit', () => resolveExit());
+        chrome!.kill('SIGTERM');
+        setTimeout(() => {
+          if (chrome && chrome.exitCode === null) chrome.kill('SIGKILL');
+          resolveExit();
+        }, 3000);
+      });
+    }
+    await vite.close();
+    try {
+      rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    } catch {
+      // Ignore transient Chrome helper cleanup race on temp profile dir
+    }
+  }
+});
+
+test('Liquid Glass card-scoped tokens maintain WCAG contrast across theme/wallpaper polarity matrix, dark-on-light glass, light count pill, and reduced transparency in Chromium', async (t) => {
+  const chromeBin = findChromeBinary();
+  if (!chromeBin) {
+    t.skip('No Chrome/Chromium binary available on this host');
+    return;
+  }
+
+  const checkScriptUrl = pathToFileURL(
+    resolve(consoleRoot, '../../packages/design-system/scripts/check-design-system.mjs'),
+  ).href;
+  const { contrastRatio } = (await import(checkScriptUrl)) as {
+    contrastRatio: (a: string, b: string, backdrop?: string | null) => number;
+  };
+
+  const harnessCode = `
+import '/src/styles/generated-tokens.css';
+import '/src/managed-agent/desktop-entries.css';
+
+document.getElementById('root').innerHTML = \`
+  <div id="layer" class="hi0-dentry-layer" data-wallpaper-tone="dark">
+    <div class="hi0-dcard-slot" style="left: 24px; top: 24px;">
+      <div id="card" class="hi0-dcard">
+        <div class="hi0-dcard__head-row">
+          <button class="hi0-dcard__head" type="button">
+            <span class="hi0-dcard__title-group">
+              <span class="hi0-dcard__title">Recent Tasks</span>
+              <span id="count-neutral" class="hi0-dcard__count">3</span>
+              <span id="count-unseen" class="hi0-dcard__count" data-unseen="true">2</span>
+            </span>
+          </button>
+          <button id="move-btn" class="hi0-dcard__move-btn" type="button" data-open="true">M</button>
+        </div>
+        <div class="hi0-dcard__tasks">
+          <div id="task" class="hi0-dcard__task">
+            <button class="hi0-dcard__task-main" type="button">
+              <span class="hi0-dcard__task-title">RNA-seq differential report</span>
+            </button>
+            <div class="hi0-dcard__task-thumbs">
+              <button id="chip-web" class="hi0-dcard__thumb-chip" type="button">
+                <span class="hi0-dcard__thumb-pill" data-kind="web">
+                  <span id="ext-web" class="hi0-dcard__thumb-ext">HTML</span>
+                  <span class="hi0-dcard__thumb-name">report.html</span>
+                </span>
+              </button>
+              <button id="chip-doc" class="hi0-dcard__thumb-chip" type="button">
+                <span class="hi0-dcard__thumb-pill" data-kind="doc">
+                  <span id="ext-doc" class="hi0-dcard__thumb-ext">MD</span>
+                  <span class="hi0-dcard__thumb-name">notes.md</span>
+                </span>
+              </button>
+              <button id="chip-data" class="hi0-dcard__thumb-chip" type="button">
+                <span class="hi0-dcard__thumb-pill" data-kind="data">
+                  <span id="ext-data" class="hi0-dcard__thumb-ext">CSV</span>
+                  <span class="hi0-dcard__thumb-name">table.csv</span>
+                </span>
+              </button>
+            </div>
+          </div>
+          <button id="empty-btn" class="hi0-dcard__tasks-empty" type="button">No tasks yet</button>
+        </div>
+        <div class="hi0-dcard__apps-grid">
+          <button id="app-item" class="hi0-dcard__app" type="button">
+            <span class="hi0-dcard__app-icon">
+              <span id="app-pip" class="hi0-dcard__app-pip"></span>
+            </span>
+            <span class="hi0-dcard__app-name">Browser</span>
+          </button>
+          <button class="hi0-dcard__app" type="button">
+            <span id="more-plate" class="hi0-dcard__app-more-plate">+</span>
+            <span class="hi0-dcard__app-name">More</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+\`;
+window.__polarityReady = true;
+`;
+
+  const userDataDir = mkdtempSync(join(tmpdir(), 'hi0-dcard-polarity-test-'));
+  const vite = await createViteServer({
+    root: consoleRoot,
+    cacheDir: resolve(consoleRoot, 'node_modules/.vite-test-dcard-polarity'),
+    logLevel: 'silent',
+    server: {
+      port: 47000 + Math.floor(Math.random() * 4000),
+      strictPort: false,
+      host: '127.0.0.1',
+    },
+    plugins: [
+      {
+        name: 'dcard-polarity-test-harness',
+        configureServer(server) {
+          server.middlewares.use(async (req, res, next) => {
+            if (req.url === '/__dcard_polarity_test__.html') {
+              const rawHtml =
+                '<!doctype html><html data-theme="light"><head><style>* { transition: none !important; }</style></head><body style="margin:0"><div id="root"></div><script type="module" src="/__dcard_polarity_test__.ts"></script></body></html>';
+              const html = await server.transformIndexHtml(req.url, rawHtml);
+              res.setHeader('Content-Type', 'text/html; charset=utf-8');
+              res.end(html);
+              return;
+            }
+            next();
+          });
+        },
+        resolveId(id) {
+          if (id === '/__dcard_polarity_test__.ts') return '/__dcard_polarity_test__.ts';
+          return null;
+        },
+        load(id) {
+          if (id === '/__dcard_polarity_test__.ts') return harnessCode;
+          return null;
+        },
+      },
+    ],
+  });
+
+  let chrome: ChildProcess | null = null;
+  let cdp: SimpleCdpClient | null = null;
+
+  try {
+    await vite.listen();
+    const addr = vite.httpServer?.address();
+    assert.ok(addr && typeof addr === 'object');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const cdpPort = 41200 + Math.floor(Math.random() * 1000);
+    chrome = spawn(
+      chromeBin,
+      [
+        '--headless=new',
+        '--no-sandbox',
+        '--disable-gpu',
+        '--disable-dev-shm-usage',
+        '--window-size=1280,800',
+        `--remote-debugging-port=${cdpPort}`,
+        `--user-data-dir=${userDataDir}`,
+        `${baseUrl}/__dcard_polarity_test__.html`,
+      ],
+      { stdio: 'ignore' },
+    );
+
+    const targets = await waitFor(
+      async () => {
+        try {
+          const r = await fetch(`http://127.0.0.1:${cdpPort}/json`);
+          if (!r.ok) return [];
+          return (await r.json()) as Array<{ type: string; webSocketDebuggerUrl?: string }>;
+        } catch {
+          return [];
+        }
+      },
+      (list) => list.some((item) => item.type === 'page' && Boolean(item.webSocketDebuggerUrl)),
+      15_000,
+    );
+    const pageTarget = targets.find((item) => item.type === 'page' && item.webSocketDebuggerUrl);
+    assert.ok(pageTarget?.webSocketDebuggerUrl, 'Chrome page CDP target should be available');
+
+    cdp = await SimpleCdpClient.connect(pageTarget.webSocketDebuggerUrl);
+    await cdp.send('Runtime.enable');
+    await cdp.send('DOM.enable');
+    await cdp.send('CSS.enable');
+
+    const ready = await waitFor(
+      () => cdp!.eval<boolean>(`Boolean(window.__polarityReady)`),
+      Boolean,
+      20_000,
+    );
+    assert.equal(ready, true, 'Polarity test harness should mount');
+
+    const readStyles = async (
+      theme: 'light' | 'dark',
+      wallpaperTone: 'light' | 'dark',
+      glassTone: 'light' | 'dark' | null,
+      hoverSelector?: string,
+    ) => {
+      await cdp!.eval(`(() => {
+        document.documentElement.setAttribute('data-theme', ${JSON.stringify(theme)});
+        const layer = document.getElementById('layer');
+        const card = document.getElementById('card');
+        layer.setAttribute('data-wallpaper-tone', ${JSON.stringify(wallpaperTone)});
+        if (${JSON.stringify(glassTone)} === null) {
+          card.removeAttribute('data-glass-tone');
+        } else {
+          card.setAttribute('data-glass-tone', ${JSON.stringify(glassTone)});
+        }
+      })()`);
+
+      let hoveredNodeId: number | null = null;
+      if (hoverSelector) {
+        const doc = await cdp!.send<{ root: { nodeId: number } }>('DOM.getDocument');
+        const q = await cdp!.send<{ nodeId: number }>('DOM.querySelector', {
+          nodeId: doc.root.nodeId,
+          selector: hoverSelector,
+        });
+        hoveredNodeId = q.nodeId;
+        await cdp!.send('CSS.forcePseudoState', {
+          nodeId: hoveredNodeId,
+          forcedPseudoClasses: ['hover'],
+        });
+      }
+
+      const styles = await cdp!.eval<{
+        cardBg: string;
+        cardColor: string;
+        cardBorder: string;
+        moveColor: string;
+        moveBg: string;
+        moveBorder: string;
+        countBg: string;
+        countColor: string;
+        unseenBg: string;
+        unseenColor: string;
+        taskBg: string;
+        taskBorder: string;
+        chipBg: string;
+        chipBorder: string;
+        extWeb: string;
+        extDoc: string;
+        extData: string;
+        extOpacity: string;
+        emptyBorder: string;
+        appBg: string;
+        pipShadow: string;
+        plateBg: string;
+        plateBorder: string;
+      }>(`(() => {
+        const cs = (id) => getComputedStyle(document.getElementById(id));
+        const card = cs('card');
+        const move = cs('move-btn');
+        const count = cs('count-neutral');
+        const unseen = cs('count-unseen');
+        const task = cs('task');
+        const chip = cs('chip-web');
+        const extWeb = cs('ext-web');
+        const extDoc = cs('ext-doc');
+        const extData = cs('ext-data');
+        const empty = cs('empty-btn');
+        const app = cs('app-item');
+        const pip = cs('app-pip');
+        const plate = cs('more-plate');
+        return {
+          cardBg: card.backgroundColor,
+          cardColor: card.color,
+          cardBorder: card.borderTopColor,
+          moveColor: move.color,
+          moveBg: move.backgroundColor,
+          moveBorder: move.borderTopColor,
+          countBg: count.backgroundColor,
+          countColor: count.color,
+          unseenBg: unseen.backgroundColor,
+          unseenColor: unseen.color,
+          taskBg: task.backgroundColor,
+          taskBorder: task.borderTopColor,
+          chipBg: chip.backgroundColor,
+          chipBorder: chip.borderTopColor,
+          extWeb: extWeb.color,
+          extDoc: extDoc.color,
+          extData: extData.color,
+          extOpacity: extWeb.opacity,
+          emptyBorder: empty.borderTopColor,
+          appBg: app.backgroundColor,
+          pipShadow: pip.boxShadow,
+          plateBg: plate.backgroundColor,
+          plateBorder: plate.borderTopColor,
+        };
+      })()`);
+
+      if (hoveredNodeId !== null) {
+        await cdp!.send('CSS.forcePseudoState', {
+          nodeId: hoveredNodeId,
+          forcedPseudoClasses: [],
+        });
+      }
+      return styles;
+    };
+
+    // 1. All 4 theme x wallpaper polarity combinations: move-btn hover/open >= 3:1 contrast
+    for (const theme of ['light', 'dark'] as const) {
+      for (const wallpaperTone of ['light', 'dark'] as const) {
+        const s = await readStyles(theme, wallpaperTone, wallpaperTone, '#move-btn');
+        const backdrop = wallpaperTone === 'dark' ? '#0f172a' : '#ffffff';
+        const ratio = contrastRatio(s.moveColor, s.moveBg, backdrop);
+        assert.ok(
+          ratio >= 3.0,
+          `move-btn (${theme} theme on ${wallpaperTone} wallpaper) contrast must be >= 3.0:1, got ${ratio.toFixed(2)}:1 (fg=${s.moveColor}, bg=${s.moveBg})`,
+        );
+      }
+    }
+
+    const assertRgbaClose = (actual: string, expected: [number, number, number, number], label: string) => {
+      const m = actual.match(/^rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)$/);
+      assert.ok(m, `${label}: expected rgb/rgba string, got ${actual}`);
+      assert.equal(Number(m[1]), expected[0], `${label} R`);
+      assert.equal(Number(m[2]), expected[1], `${label} G`);
+      assert.equal(Number(m[3]), expected[2], `${label} B`);
+      const alpha = m[4] === undefined ? 1 : Number(m[4]);
+      assert.ok(
+        Math.abs(alpha - expected[3]) <= 0.005,
+        `${label} alpha expected ~${expected[3]}, got ${alpha} (${actual})`,
+      );
+    };
+
+    // 2. Dark-glass card inside light wallpaper: all children stay in dark-glass palette with >= 4.5:1 text contrast
+    const darkOnLight = await readStyles('light', 'light', 'dark', '#app-item');
+    assert.equal(darkOnLight.cardColor, 'rgb(244, 248, 255)');
+    assertRgbaClose(darkOnLight.taskBg, [255, 255, 255, 0.065], 'dark-on-light taskBg');
+    assertRgbaClose(darkOnLight.chipBg, [255, 255, 255, 0.08], 'dark-on-light chipBg');
+    assert.equal(darkOnLight.extWeb, 'rgb(96, 165, 250)');
+    assert.equal(darkOnLight.extDoc, 'rgb(167, 139, 250)');
+    assert.equal(darkOnLight.extData, 'rgb(74, 222, 128)');
+    assertRgbaClose(darkOnLight.appBg, [255, 255, 255, 0.14], 'dark-on-light appBg');
+    assertRgbaClose(darkOnLight.plateBg, [255, 255, 255, 0.12], 'dark-on-light plateBg');
+    assert.match(darkOnLight.pipShadow, /rgba\(15, 23, 42, 0\.72\)/);
+    for (const [label, fg, bg] of [
+      ['task text', darkOnLight.cardColor, darkOnLight.taskBg],
+      ['web ext', darkOnLight.extWeb, darkOnLight.chipBg],
+      ['doc ext', darkOnLight.extDoc, darkOnLight.chipBg],
+      ['data ext', darkOnLight.extData, darkOnLight.chipBg],
+      ['app hover', darkOnLight.cardColor, darkOnLight.appBg],
+    ] as const) {
+      const ratio = contrastRatio(fg, bg, '#0f172a');
+      assert.ok(
+        ratio >= 4.5,
+        `dark-glass on light-wallpaper ${label} must be >= 4.5:1, got ${ratio.toFixed(2)}:1`,
+      );
+    }
+
+    // 3. Neutral count pill on light glass AND light fallback uses dark-tinted fill with >= 4.5:1 contrast
+    for (const [label, glassTone] of [
+      ['light glass', 'light'],
+      ['light fallback (no data-glass-tone)', null],
+    ] as const) {
+      const s = await readStyles('dark', 'light', glassTone);
+      assertRgbaClose(s.countBg, [15, 23, 42, 0.1], `${label} countBg`);
+      assert.equal(s.unseenColor, 'rgb(255, 255, 255)', `${label} unseen count pill keeps #ffffff ink`);
+      const ratio = contrastRatio(s.countColor, s.countBg, '#ffffff');
+      assert.ok(ratio >= 4.5, `${label} count pill contrast must be >= 4.5:1, got ${ratio.toFixed(2)}:1`);
+    }
+
+    // 4. Reduced transparency emulation resolves card-scoped tokens to canonical semantic tokens in both themes
+    await cdp.send('Emulation.setEmulatedMedia', {
+      features: [{ name: 'prefers-reduced-transparency', value: 'reduce' }],
+    });
+    const reducedLight = await readStyles('light', 'light', 'dark', '#app-item');
+    assert.equal(reducedLight.cardBg, 'rgb(255, 255, 255)');
+    assert.equal(reducedLight.cardColor, 'rgb(28, 31, 38)');
+    assert.equal(reducedLight.countBg, 'rgb(239, 239, 242)');
+    assert.equal(reducedLight.taskBg, 'rgb(239, 239, 242)');
+    assert.equal(reducedLight.chipBg, 'rgb(255, 255, 255)');
+    assert.equal(reducedLight.moveBg, 'rgb(234, 234, 239)');
+    assert.equal(reducedLight.appBg, 'rgb(234, 234, 239)');
+    assert.equal(reducedLight.extOpacity, '1');
+
+    const reducedDark = await readStyles('dark', 'light', 'light', '#app-item');
+    assert.equal(reducedDark.cardBg, 'rgb(11, 14, 19)');
+    assert.equal(reducedDark.cardColor, 'rgb(234, 240, 247)');
+    assert.equal(reducedDark.countBg, 'rgb(14, 19, 27)');
+    assert.equal(reducedDark.taskBg, 'rgb(14, 19, 27)');
+    assert.equal(reducedDark.chipBg, 'rgb(18, 23, 32)');
+    assert.equal(reducedDark.moveBg, 'rgb(24, 31, 43)');
+    assert.equal(reducedDark.appBg, 'rgb(24, 31, 43)');
+    assert.equal(reducedDark.extOpacity, '1');
   } finally {
     cdp?.close();
     if (chrome && chrome.exitCode === null) {
