@@ -1763,4 +1763,360 @@ describe('ManagedDuplexSidecar (Inkling/Skydive Text Duplex), turn.heartbeat, In
       'HTML smoke-test repair must stay routed to the frontier Gemini model during concurrent fast Q&A',
     );
   });
+
+  it('keeps overlapping synthesizeIntelligentUi invocations with the same outputId isolated until close()', async () => {
+    const sharedOutputId = 'iui_shared_refine';
+    const seenContexts: Array<Record<string, unknown> | undefined> = [];
+    const signals: AbortSignal[] = [];
+
+    let firstPromptEntered!: () => void;
+    let secondPromptEntered!: () => void;
+    let releaseFirstUnwind!: () => void;
+    const firstPromptEnteredPromise = new Promise<void>((r) => {
+      firstPromptEntered = r;
+    });
+    const secondPromptEnteredPromise = new Promise<void>((r) => {
+      secondPromptEntered = r;
+    });
+    const firstUnwindGate = new Promise<void>((r) => {
+      releaseFirstUnwind = r;
+    });
+
+    let promptCount = 0;
+    const sidecar = new ManagedDuplexSidecar({
+      resolveProviderConfig: () => ({
+        providerId: 'gemini',
+        model: 'gemini-4-neon',
+        routingMode: 'official_google',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+        apiKey: 'AIzaSyFakeOverlapUiKey_01',
+        effortMode: 'auto_fast',
+      }),
+      buildSnapshot: (sessionId) => ({
+        sessionId,
+        isRunning: true,
+        recentMessages: [],
+      }),
+      createAgent: () =>
+        ({
+          newSessionId: async () => `eph_ui_${promptCount + 1}`,
+          session: (_sid: string, opts?: { context?: Record<string, unknown> }) => {
+            seenContexts.push(opts?.context);
+            return {
+              prompt: (_payload: unknown, promptOpts?: { signal?: AbortSignal }) => {
+                const idx = promptCount++;
+                const signal = promptOpts?.signal;
+                assert.ok(signal, 'Expected prompt signal');
+                signals.push(signal);
+
+                if (idx === 0) {
+                  const iter = (async function* () {
+                    firstPromptEntered();
+                    await firstUnwindGate;
+                  })();
+                  return Object.assign(iter, {
+                    result: firstUnwindGate.then(() => ({ stopReason: 'cancelled' as const })),
+                  });
+                }
+
+                const waitForAbort = new Promise<void>((resolve) => {
+                  if (signal.aborted) {
+                    resolve();
+                  } else {
+                    signal.addEventListener('abort', () => resolve(), { once: true });
+                  }
+                });
+                const iter = (async function* () {
+                  secondPromptEntered();
+                  await waitForAbort;
+                })();
+                return Object.assign(iter, {
+                  result: waitForAbort.then(() => ({ stopReason: 'cancelled' as const })),
+                });
+              },
+            };
+          },
+          close: async () => {},
+        }) as never,
+    });
+    cleanups.push(() => sidecar.close());
+
+    const activeGoogleWireModels = (
+      sidecar as unknown as { activeGoogleWireModels: Map<string, { model: string; startedAt: number }> }
+    ).activeGoogleWireModels;
+
+    const firstAbort = new AbortController();
+    const firstPromise = sidecar.synthesizeIntelligentUi({
+      sessionId: 'sess_overlap_ui',
+      outputId: sharedOutputId,
+      goal: 'Render initial dashboard',
+      signal: firstAbort.signal,
+    });
+    await firstPromptEnteredPromise;
+    assert.equal(sidecar.activeQueryCount, 1);
+    assert.equal(activeGoogleWireModels.size, 1);
+
+    // Synchronously abort the first call and start a replacement with the exact same outputId
+    firstAbort.abort();
+    const secondPromise = sidecar.synthesizeIntelligentUi({
+      sessionId: 'sess_overlap_ui',
+      outputId: sharedOutputId,
+      goal: 'Refine dashboard layout',
+    });
+    await secondPromptEnteredPromise;
+    assert.equal(sidecar.activeQueryCount, 2);
+    assert.equal(activeGoogleWireModels.size, 2);
+
+    // Let the first invocation unwind; its finally block must NOT evict the second invocation
+    releaseFirstUnwind();
+    await assert.rejects(() => firstPromise, /cancelled/i);
+    assert.equal(sidecar.activeQueryCount, 1);
+    assert.equal(activeGoogleWireModels.size, 1);
+    assert.equal(signals[1]?.aborted, false);
+
+    // Preserved external outputId in session context for both invocations
+    assert.equal(seenContexts[0]?.uiSynthesisId, sharedOutputId);
+    assert.equal(seenContexts[1]?.uiSynthesisId, sharedOutputId);
+
+    // close() must abort the second invocation and clear both tracking maps
+    await sidecar.close();
+    assert.equal(signals[1]?.aborted, true);
+    await assert.rejects(() => secondPromise, /cancelled|closed/i);
+    assert.equal(sidecar.activeQueryCount, 0);
+    assert.equal(activeGoogleWireModels.size, 0);
+  });
+
+  it('keeps overlapping askWhileRunning invocations with the same queryId isolated until close()', async () => {
+    const sharedQueryId = 'ask_shared_retry';
+    const seenContexts: Array<Record<string, unknown> | undefined> = [];
+    const emittedQueryIds: Array<{ type: string; queryId?: string }> = [];
+    const signals: AbortSignal[] = [];
+
+    let firstPromptEntered!: () => void;
+    let secondPromptEntered!: () => void;
+    let releaseFirstUnwind!: () => void;
+    const firstPromptEnteredPromise = new Promise<void>((r) => {
+      firstPromptEntered = r;
+    });
+    const secondPromptEnteredPromise = new Promise<void>((r) => {
+      secondPromptEntered = r;
+    });
+    const firstUnwindGate = new Promise<void>((r) => {
+      releaseFirstUnwind = r;
+    });
+
+    let promptCount = 0;
+    const sidecar = new ManagedDuplexSidecar({
+      resolveProviderConfig: () => ({
+        providerId: 'gemini',
+        model: 'gemini-4-neon',
+        routingMode: 'official_google',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+        apiKey: 'AIzaSyFakeOverlapAskKey_01',
+        effortMode: 'auto_fast',
+      }),
+      buildSnapshot: (sessionId) => ({
+        sessionId,
+        isRunning: true,
+        recentMessages: [],
+      }),
+      emitEvent: (_sid, payload) => {
+        emittedQueryIds.push({
+          type: payload.type,
+          ...('queryId' in payload && typeof payload.queryId === 'string'
+            ? { queryId: payload.queryId }
+            : {}),
+        });
+      },
+      createAgent: () =>
+        ({
+          newSessionId: async () => `eph_ask_${promptCount + 1}`,
+          session: (_sid: string, opts?: { context?: Record<string, unknown> }) => {
+            seenContexts.push(opts?.context);
+            return {
+              prompt: (_payload: unknown, promptOpts?: { signal?: AbortSignal }) => {
+                const idx = promptCount++;
+                const signal = promptOpts?.signal;
+                assert.ok(signal, 'Expected prompt signal');
+                signals.push(signal);
+
+                if (idx === 0) {
+                  const iter = (async function* () {
+                    firstPromptEntered();
+                    await firstUnwindGate;
+                  })();
+                  return Object.assign(iter, {
+                    result: firstUnwindGate.then(() => ({ stopReason: 'cancelled' as const })),
+                  });
+                }
+
+                const waitForAbort = new Promise<void>((resolve) => {
+                  if (signal.aborted) {
+                    resolve();
+                  } else {
+                    signal.addEventListener('abort', () => resolve(), { once: true });
+                  }
+                });
+                const iter = (async function* () {
+                  secondPromptEntered();
+                  await waitForAbort;
+                })();
+                return Object.assign(iter, {
+                  result: waitForAbort.then(() => ({ stopReason: 'cancelled' as const })),
+                });
+              },
+            };
+          },
+          close: async () => {},
+        }) as never,
+    });
+    cleanups.push(() => sidecar.close());
+
+    const activeGoogleWireModels = (
+      sidecar as unknown as { activeGoogleWireModels: Map<string, { model: string; startedAt: number }> }
+    ).activeGoogleWireModels;
+
+    const firstAbort = new AbortController();
+    const firstPromise = sidecar.askWhileRunning({
+      sessionId: 'sess_overlap_ask',
+      queryId: sharedQueryId,
+      question: 'First status check?',
+      includeStageFrame: false,
+      signal: firstAbort.signal,
+    });
+    await firstPromptEnteredPromise;
+    assert.equal(sidecar.activeQueryCount, 1);
+    assert.equal(activeGoogleWireModels.size, 1);
+
+    firstAbort.abort();
+    const secondPromise = sidecar.askWhileRunning({
+      sessionId: 'sess_overlap_ask',
+      queryId: sharedQueryId,
+      question: 'Retry status check?',
+      includeStageFrame: false,
+    });
+    await secondPromptEnteredPromise;
+    assert.equal(sidecar.activeQueryCount, 2);
+    assert.equal(activeGoogleWireModels.size, 2);
+
+    releaseFirstUnwind();
+    await assert.rejects(() => firstPromise, /cancelled/i);
+    assert.equal(sidecar.activeQueryCount, 1);
+    assert.equal(activeGoogleWireModels.size, 1);
+    assert.equal(signals[1]?.aborted, false);
+
+    assert.equal(seenContexts[0]?.sidecarQueryId, sharedQueryId);
+    assert.equal(seenContexts[1]?.sidecarQueryId, sharedQueryId);
+    assert.ok(
+      emittedQueryIds.some((ev) => ev.type === 'sidecar.started' && ev.queryId === sharedQueryId),
+    );
+
+    await sidecar.close();
+    assert.equal(signals[1]?.aborted, true);
+    await assert.rejects(() => secondPromise, /cancelled|closed/i);
+    assert.equal(sidecar.activeQueryCount, 0);
+    assert.equal(activeGoogleWireModels.size, 0);
+  });
+
+  it('aborts synthesizeIntelligentUi immediately after ensureSidecarAgent when closed or aborted', async () => {
+    // Case 1: Caller signal aborts while ensureSidecarAgent is executing
+    let abortCaseNewSessionCalls = 0;
+    let abortCasePromptCalls = 0;
+    const callerAbort = new AbortController();
+    const sidecarAbort = new ManagedDuplexSidecar({
+      resolveProviderConfig: () => ({
+        providerId: 'openai',
+        model: 'gpt-5.4',
+        baseUrl: 'http://127.0.0.1:1/v1',
+        effortMode: 'low',
+        apiKey: 'sk-test-post-ensure-abort',
+      }),
+      buildSnapshot: (sessionId) => ({
+        sessionId,
+        isRunning: true,
+        recentMessages: [],
+      }),
+      createAgent: () => {
+        callerAbort.abort();
+        return {
+          newSessionId: async () => {
+            abortCaseNewSessionCalls += 1;
+            return 'eph_should_not_run';
+          },
+          session: () => ({
+            prompt: () => {
+              abortCasePromptCalls += 1;
+              throw new Error('prompt should not be called');
+            },
+          }),
+          close: async () => {},
+        } as never;
+      },
+    });
+    cleanups.push(() => sidecarAbort.close());
+
+    await assert.rejects(
+      () =>
+        sidecarAbort.synthesizeIntelligentUi({
+          sessionId: 'sess_post_ensure_abort',
+          goal: 'Build interactive app',
+          kind: 'app',
+          signal: callerAbort.signal,
+        }),
+      /cancelled/i,
+    );
+    assert.equal(abortCaseNewSessionCalls, 0);
+    assert.equal(abortCasePromptCalls, 0);
+    assert.equal(sidecarAbort.activeQueryCount, 0);
+
+    // Case 2: sidecar.close() is invoked while ensureSidecarAgent is executing
+    let closeCaseNewSessionCalls = 0;
+    let closeCasePromptCalls = 0;
+    let pendingClose: Promise<void> | null = null;
+    const sidecarClose = new ManagedDuplexSidecar({
+      resolveProviderConfig: () => ({
+        providerId: 'openai',
+        model: 'gpt-5.4',
+        baseUrl: 'http://127.0.0.1:1/v1',
+        effortMode: 'low',
+        apiKey: 'sk-test-post-ensure-close',
+      }),
+      buildSnapshot: (sessionId) => ({
+        sessionId,
+        isRunning: true,
+        recentMessages: [],
+      }),
+      createAgent: () => {
+        pendingClose = sidecarClose.close();
+        return {
+          newSessionId: async () => {
+            closeCaseNewSessionCalls += 1;
+            return 'eph_should_not_run';
+          },
+          session: () => ({
+            prompt: () => {
+              closeCasePromptCalls += 1;
+              throw new Error('prompt should not be called');
+            },
+          }),
+          close: async () => {},
+        } as never;
+      },
+    });
+
+    await assert.rejects(
+      () =>
+        sidecarClose.synthesizeIntelligentUi({
+          sessionId: 'sess_post_ensure_close',
+          goal: 'Build interactive app',
+          kind: 'app',
+        }),
+      /closed/i,
+    );
+    assert.ok(pendingClose, 'Expected close() to have been triggered during ensureSidecarAgent');
+    await pendingClose;
+    assert.equal(closeCaseNewSessionCalls, 0);
+    assert.equal(closeCasePromptCalls, 0);
+    assert.equal(sidecarClose.activeQueryCount, 0);
+  });
 });
