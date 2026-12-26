@@ -514,8 +514,9 @@ function ScheduledTaskOverflowMenu({
   onDelete: (item: ActivityScheduledTaskItem) => void;
 }) {
   const { t } = useI18n();
+  const suppressCloseAutoFocusRef = useRef(false);
   return (
-    <DropdownMenu.Root>
+    <DropdownMenu.Root modal={false}>
       <DropdownMenu.Trigger asChild>
         <IconButton
           size="md"
@@ -535,6 +536,12 @@ function ScheduledTaskOverflowMenu({
           align="end"
           sideOffset={6}
           collisionPadding={12}
+          onCloseAutoFocus={(e) => {
+            if (suppressCloseAutoFocusRef.current) {
+              suppressCloseAutoFocusRef.current = false;
+              e.preventDefault();
+            }
+          }}
         >
           <DropdownMenu.Item
             className="hi0-m3-menu__item"
@@ -565,7 +572,10 @@ function ScheduledTaskOverflowMenu({
           <DropdownMenu.Item
             className="hi0-m3-menu__item"
             data-action="schedule-modify-in-chat"
-            onSelect={() => onModifyInChat(item)}
+            onSelect={() => {
+              suppressCloseAutoFocusRef.current = true;
+              onModifyInChat(item);
+            }}
           >
             <Pencil size={16} strokeWidth={1.85} aria-hidden="true" />
             <span>{t('activitySidebar.scheduleModifyInChat')}</span>
@@ -1211,7 +1221,7 @@ export const ActivitySidebar = memo(function ActivitySidebar({
           </ChromeButton>
 
           {isExpanded ? (
-            <DropdownMenu.Root>
+            <DropdownMenu.Root modal={false}>
               <DropdownMenu.Trigger asChild>
                 <IconButton
                   size="sm"

@@ -833,6 +833,36 @@ export function SpiritOrbDock({
 
   const rootRef = useRef<HTMLDivElement>(null);
   const capsuleInputRef = useRef<HTMLTextAreaElement>(null);
+  const pendingCapsuleFocusRef = useRef(false);
+  const focusCapsuleInput = useCallback((moveCaretToEnd = false) => {
+    const el = capsuleInputRef.current;
+    if (!el || !el.isConnected) return false;
+    el.focus({ preventScroll: true });
+    if (moveCaretToEnd) {
+      const len = el.value.length;
+      try {
+        el.setSelectionRange(len, len);
+      } catch {
+        // Ignore selection errors on unsupported elements
+      }
+    }
+    return typeof document !== 'undefined' && document.activeElement === el;
+  }, []);
+  const attachCapsuleInputRef = useCallback(
+    (node: HTMLTextAreaElement | null) => {
+      capsuleInputRef.current = node;
+      if (node && pendingCapsuleFocusRef.current) {
+        pendingCapsuleFocusRef.current = false;
+        const focused = focusCapsuleInput(true);
+        if (!focused && typeof window !== 'undefined') {
+          window.requestAnimationFrame(() => {
+            focusCapsuleInput(true);
+          });
+        }
+      }
+    },
+    [focusCapsuleInput],
+  );
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [abyssComposerOpen, setAbyssComposerOpen] = useState(false);
   const sentBubbleDeliveredTimerRef = useRef<number | null>(null);
@@ -888,23 +918,16 @@ export function SpiritOrbDock({
       setDraft(requestedStage.prefillDraft);
     }
     if (typeof window !== 'undefined' && nextStage === 'capsule') {
-      const focusComposer = () => {
-        const el = capsuleInputRef.current;
-        if (!el) return;
-        el.focus({ preventScroll: true });
-        const len = el.value.length;
-        try {
-          el.setSelectionRange(len, len);
-        } catch {
-          // Ignore selection errors on unsupported elements
-        }
-      };
-      window.requestAnimationFrame(focusComposer);
-      // Re-assert focus after Radix DropdownMenu onCloseAutoFocus settles when opened from a menu action
-      const timerId = window.setTimeout(focusComposer, 90);
-      return () => window.clearTimeout(timerId);
+      pendingCapsuleFocusRef.current = true;
+      if (capsuleInputRef.current) {
+        window.requestAnimationFrame(() => {
+          if (focusCapsuleInput(true)) {
+            pendingCapsuleFocusRef.current = false;
+          }
+        });
+      }
     }
-  }, [requestedStage, setStage]);
+  }, [focusCapsuleInput, requestedStage, setStage]);
 
   const [docTheme, setDocTheme] = useState<'light' | 'dark'>(() =>
     typeof document !== 'undefined' &&
@@ -2041,15 +2064,23 @@ export function SpiritOrbDock({
     };
   }, [composerFocused, docVisible, ephemeralReply, replyHovered]);
 
-  // Focus input when morphing to capsule
+  // Focus input when morphing to capsule (arms ref callback for AnimatePresence mode="wait")
   useEffect(() => {
     if (!visible) return;
     if (stage === 'capsule') {
-      requestAnimationFrame(() => capsuleInputRef.current?.focus());
+      pendingCapsuleFocusRef.current = true;
+      if (capsuleInputRef.current) {
+        requestAnimationFrame(() => {
+          if (focusCapsuleInput(true)) {
+            pendingCapsuleFocusRef.current = false;
+          }
+        });
+      }
     } else {
+      pendingCapsuleFocusRef.current = false;
       setComposerFocused(false);
     }
-  }, [stage, visible]);
+  }, [focusCapsuleInput, stage, visible]);
 
   useEscapeLayer(
     visible && !isOnboardingHero && (stage === 'capsule' || Boolean(ephemeralReply) || orbHovered),
@@ -2983,7 +3014,7 @@ export function SpiritOrbDock({
       <div className="hi0-spirit-capsule__well">
         {configured ? (
           <Textarea
-            ref={capsuleInputRef}
+            ref={attachCapsuleInputRef}
             label={t('managed.orb.askPlaceholder')}
             hideLabel
             rows={1}
@@ -3135,8 +3166,11 @@ export function SpiritOrbDock({
                 aria-label={t('managed.orb.typeTriggerAria')}
                 title={t('managed.orb.typeTriggerAria')}
                 onClick={() => {
+                  pendingCapsuleFocusRef.current = true;
                   setAbyssComposerOpen(true);
-                  requestAnimationFrame(() => capsuleInputRef.current?.focus());
+                  if (capsuleInputRef.current) {
+                    requestAnimationFrame(() => focusCapsuleInput(true));
+                  }
                 }}
               >
                 <Keyboard size={15} strokeWidth={1.85} aria-hidden="true" />
