@@ -371,6 +371,15 @@ export function createSpaceRouteHandler(deps: {
     spaceRelPath: string;
     linkedFolders: LinkedHostFolder[];
   }>;
+  updateHostFolderAndSync: (
+    idOrPath: string,
+    patch: { readOnly?: boolean },
+  ) => Promise<{
+    folder: LinkedHostFolder | null;
+    changed: boolean;
+    reloaded: boolean;
+    linkedFolders: LinkedHostFolder[];
+  }>;
   unlinkHostFolderAndSync: (idOrPath: string) => Promise<{
     removed: LinkedHostFolder | null;
     changed: boolean;
@@ -476,6 +485,42 @@ export function createSpaceRouteHandler(deps: {
         deps.sendJson(res, 200, {
           ok: true,
           ...linked,
+        });
+      } catch (err) {
+        deps.sendJson(res, 400, { ok: false, error: (err as Error).message });
+      }
+      return true;
+    }
+
+    if (
+      req.method === 'PATCH' &&
+      !url.pathname.startsWith('/api/space/linked-folders/requests/') &&
+      (url.pathname === '/api/space/linked-folders' ||
+        url.pathname.startsWith('/api/space/linked-folders/'))
+    ) {
+      try {
+        const rawId = url.pathname.startsWith('/api/space/linked-folders/')
+          ? decodeURIComponent(url.pathname.slice('/api/space/linked-folders/'.length))
+          : (url.searchParams.get('id') ?? '');
+        if (!rawId.trim()) {
+          deps.sendJson(res, 400, { ok: false, error: 'Linked folder id is required' });
+          return true;
+        }
+        const body = await deps.readJsonBody(req);
+        if (typeof body.readOnly !== 'boolean') {
+          deps.sendJson(res, 400, { ok: false, error: 'readOnly boolean is required' });
+          return true;
+        }
+        const updated = await deps.updateHostFolderAndSync(rawId, {
+          readOnly: body.readOnly,
+        });
+        if (!updated.folder) {
+          deps.sendJson(res, 404, { ok: false, error: 'Linked folder not found' });
+          return true;
+        }
+        deps.sendJson(res, 200, {
+          ok: true,
+          ...updated,
         });
       } catch (err) {
         deps.sendJson(res, 400, { ok: false, error: (err as Error).message });

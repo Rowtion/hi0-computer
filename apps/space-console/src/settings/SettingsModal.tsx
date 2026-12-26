@@ -61,6 +61,7 @@ import { DiagnosticsSettingsSection } from './DiagnosticsSettingsSection';
 import { HI0_DOCS_URL, HI0_ISSUES_URL } from './diagnostics-helpers';
 import { ExternalAgentAccessRow } from './ExternalAgentAccessRow';
 import { ResourcesSettingsSection } from './ResourcesSettingsSection';
+import { SharedFoldersSection } from './SharedFoldersSection';
 import { VoiceAndOrbSettingsSection } from './VoiceAndOrbSettingsSection';
 import { WallpaperSettingsSection } from './WallpaperSettingsSection';
 import { UninstallSection } from './UninstallSection';
@@ -985,6 +986,11 @@ export function SettingsModal({
                           </div>
                         </div>
                       ) : null}
+                          </div>
+
+                          <SharedFoldersSection active={open && !isDetailRoute} />
+
+                          <div className="hi0-macset__group hi0-macset__group--spaced">
 
                       {(() => {
                         const canSelf = Boolean(updateInfo?.canSelfUpdate || hubSelfUpdate);

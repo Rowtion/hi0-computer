@@ -12,12 +12,13 @@ export interface SegmentedControlProps {
   value: string;
   onValueChange: (value: string) => void;
   label?: string;
+  disabled?: boolean;
   /** Called when the pointer or focus reaches an option, before it is chosen. Use it to start loading what that option shows. */
   onOptionIntent?: (value: string) => void;
   className?: string;
 }
 
-export default function SegmentedControl({ options, value, onValueChange, label, onOptionIntent, className }: SegmentedControlProps) {
+export default function SegmentedControl({ options, value, onValueChange, label, disabled = false, onOptionIntent, className }: SegmentedControlProps) {
   const id = useId();
   const reduced = useReducedMotion();
   const track = useRef<HTMLDivElement>(null);
@@ -50,7 +51,7 @@ export default function SegmentedControl({ options, value, onValueChange, label,
     first.current = false;
   }, [value, reduced]);
 
-  return <RadioGroup.Root className={`${styles.root} ${className ?? ""}`} value={value} onValueChange={onValueChange} aria-label={label} orientation="horizontal">
+  return <RadioGroup.Root className={`${styles.root} ${className ?? ""}`} value={value} onValueChange={onValueChange} aria-label={label} disabled={disabled} orientation="horizontal">
     <LayoutGroup id={id}><m.div ref={track} layoutScroll className={styles.track}>
       {options.map((option) => <RadioGroup.Item key={option.value} id={`${id}-${option.value}`} value={option.value} className={styles.button} data-value={option.value} onPointerEnter={onOptionIntent ? () => onOptionIntent(option.value) : undefined} onFocus={onOptionIntent ? () => onOptionIntent(option.value) : undefined}>
         {value === option.value && <m.span className={styles.selection} layoutId="selection" layoutDependency={value} transition={reduced ? { duration: 0 } : motionTokens.spring.morph} aria-hidden="true" />}

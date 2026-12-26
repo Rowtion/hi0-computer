@@ -1873,6 +1873,76 @@ export async function createHubServer(options: HubServerOptions = {}) {
     };
   }
 
+  async function updateHostFolderAndSync(
+    idOrPath: string,
+    patch: { readOnly?: boolean },
+  ): Promise<{
+    folder: LinkedHostFolder | null;
+    changed: boolean;
+    reloaded: boolean;
+    linkedFolders: LinkedHostFolder[];
+  }> {
+    let folder: LinkedHostFolder | null = null;
+    let changed = false;
+    if (spaceConfig) {
+      const res = spaceConfig.updateLinkedFolder(idOrPath, patch);
+      currentSpaceState = res.state;
+      folder = res.folder;
+      changed = res.changed;
+    } else {
+      const needle = idOrPath.trim();
+      const idx = currentSpaceState.linkedFolders.findIndex(
+        (f) => f.id === needle || f.mountName === needle || f.hostPath === needle,
+      );
+      if (idx >= 0) {
+        const existing = currentSpaceState.linkedFolders[idx];
+        const nextReadOnly =
+          typeof patch.readOnly === 'boolean' ? patch.readOnly : Boolean(existing.readOnly);
+        if (Boolean(existing.readOnly) !== nextReadOnly) {
+          const updated: LinkedHostFolder = {
+            id: existing.id,
+            name: existing.name,
+            hostPath: existing.hostPath,
+            mountName: existing.mountName,
+            ...(nextReadOnly ? { readOnly: true } : {}),
+            addedAt: existing.addedAt,
+            ...(existing.addedBy ? { addedBy: existing.addedBy } : {}),
+          };
+          folder = updated;
+          currentSpaceState = {
+            ...currentSpaceState,
+            linkedFolders: currentSpaceState.linkedFolders.map((f, i) => (i === idx ? updated : f)),
+          };
+          changed = true;
+        } else {
+          folder = existing;
+        }
+      }
+    }
+    let reloaded = false;
+    if (changed && options.vm?.setLinkedFolders) {
+      options.bootstrap?.setVmReconfiguring?.(true);
+      try {
+        const vmRes = await options.vm.setLinkedFolders(currentSpaceState.linkedFolders);
+        reloaded = Boolean(vmRes && vmRes.recreated);
+      } finally {
+        options.bootstrap?.setVmReconfiguring?.(false);
+      }
+    }
+    if (changed) {
+      broadcastActivityEvent({
+        type: 'space.linked_folders.updated',
+        linkedFolders: currentSpaceState.linkedFolders,
+      });
+    }
+    return {
+      folder,
+      changed,
+      reloaded,
+      linkedFolders: currentSpaceState.linkedFolders,
+    };
+  }
+
   async function unlinkHostFolderAndSync(idOrPath: string): Promise<{
     removed: LinkedHostFolder | null;
     changed: boolean;
@@ -2400,6 +2470,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     getEffectiveSpaceRoots,
     listPendingFolderLinkRequests,
     linkHostFolderAndSync,
+    updateHostFolderAndSync,
     unlinkHostFolderAndSync,
     isFolderApprovalTakeoverActive: () => folderApprovalTakeoverActive,
     setFolderApprovalTakeoverActive: (active) => {
