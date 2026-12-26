@@ -8,16 +8,10 @@ import {
   ChevronRight,
   Copy,
   CornerDownLeft,
-  Download,
-  FileCode2,
-  FileText,
   KeyRound,
   Paperclip,
-  Play,
   Plus,
-  RotateCcw,
   Send,
-  SlidersHorizontal,
   Square,
   Trash2,
   X,
@@ -28,7 +22,6 @@ import {
   Button,
   ChromeButton,
   DisclosureButton,
-  DropdownMenu,
   EmptyState,
   IconButton,
   Input,
@@ -50,9 +43,15 @@ import type { LiveWorkspaceOutput } from '../types/activity';
 import { ManagedMarkdown } from './ManagedMarkdown';
 import { ManagedQuestionCard } from './ManagedQuestionCard';
 import {
+  ManagedSessionActionButtons,
+  ManagedSessionBudgetBadges,
+  ManagedSessionBudgetPanel,
+  extractFirstUserPrompt,
+  useSessionBudgetEditor,
+} from './ManagedSessionActionBar';
+import {
   buildStepScreenshotUrl,
   collectSessionReplayFrames,
-  downloadSessionExport,
 } from './session-export';
 import { StepReplayModal } from './StepReplayModal';
 import {
@@ -622,10 +621,7 @@ export function ManagedSessionDetailView({
     removeFile,
     clearAttachments,
   } = useWorkspaceAttachments();
-  const [budgetOpen, setBudgetOpen] = useState(false);
-  const [maxStepsDraft, setMaxStepsDraft] = useState('');
-  const [maxSpendDraft, setMaxSpendDraft] = useState('');
-  const [savingBudget, setSavingBudget] = useState(false);
+  const budgetEditor = useSessionBudgetEditor({ session, onUpdateBudget });
 
   const modeOptions = useMemo(
     () => [
@@ -731,10 +727,7 @@ export function ManagedSessionDetailView({
               ? t('managed.status.cancelled')
               : t('managed.status.completed');
 
-  const firstUserPrompt = useMemo(() => {
-    const firstUser = messages.find((m) => m.role === 'user' && m.text.trim().length > 0);
-    return firstUser?.text.trim() ?? '';
-  }, [messages]);
+  const firstUserPrompt = useMemo(() => extractFirstUserPrompt(session), [session]);
 
   const hasPendingAttachments = pendingImages.length > 0 || pendingFiles.length > 0;
   const canSubmitIdle =
@@ -813,47 +806,6 @@ export function ManagedSessionDetailView({
         .join(' · ')
     : undefined;
 
-  const hasBudgetCap = Boolean(session.budget?.maxSteps || session.budget?.maxSpendUsd);
-
-  const handleToggleBudget = () => {
-    if (!budgetOpen) {
-      setMaxStepsDraft(session.budget?.maxSteps ? String(session.budget.maxSteps) : '');
-      setMaxSpendDraft(session.budget?.maxSpendUsd ? String(session.budget.maxSpendUsd) : '');
-    }
-    setBudgetOpen((prev) => !prev);
-  };
-
-  const handleSaveBudget = async () => {
-    if (!onUpdateBudget) return;
-    const parsedSteps = maxStepsDraft.trim() ? Number.parseInt(maxStepsDraft.trim(), 10) : null;
-    const parsedSpend = maxSpendDraft.trim() ? Number.parseFloat(maxSpendDraft.trim()) : null;
-    const nextBudget: ManagedSessionBudget = {
-      maxSteps: parsedSteps && Number.isFinite(parsedSteps) && parsedSteps > 0 ? parsedSteps : null,
-      maxSpendUsd:
-        parsedSpend && Number.isFinite(parsedSpend) && parsedSpend > 0 ? parsedSpend : null,
-    };
-    setSavingBudget(true);
-    try {
-      await onUpdateBudget(session.id, nextBudget);
-      setBudgetOpen(false);
-    } finally {
-      setSavingBudget(false);
-    }
-  };
-
-  const handleClearBudget = async () => {
-    if (!onUpdateBudget) return;
-    setSavingBudget(true);
-    try {
-      await onUpdateBudget(session.id, null);
-      setMaxStepsDraft('');
-      setMaxSpendDraft('');
-      setBudgetOpen(false);
-    } finally {
-      setSavingBudget(false);
-    }
-  };
-
   return (
     <div className="hi0-msess">
       <header className="hi0-msess__header">
@@ -879,22 +831,7 @@ export function ManagedSessionDetailView({
                 </span>
               </span>
             ) : null}
-            {session.budget?.maxSteps ? (
-              <Badge size="sm" tone="neutral">
-                {t('managed.budget.stepsProgress', {
-                  used: session.stepCount ?? 0,
-                  cap: session.budget.maxSteps,
-                })}
-              </Badge>
-            ) : null}
-            {session.budget?.maxSpendUsd ? (
-              <Badge size="sm" tone="neutral">
-                {t('managed.budget.spendProgress', {
-                  spent: formatEstimatedUsd(session.estimatedCostUsd ?? 0),
-                  cap: formatEstimatedUsd(session.budget.maxSpendUsd),
-                })}
-              </Badge>
-            ) : null}
+            <ManagedSessionBudgetBadges session={session} />
             {updatedClock ? <span>{updatedClock}</span> : null}
             {mutableTaskOutputs.length > 0 ? (
               <span>· {tp('activity.run.deliverables', mutableTaskOutputs.length)}</span>
@@ -902,132 +839,33 @@ export function ManagedSessionDetailView({
           </div>
         </div>
 
-        <div className="hi0-msess__actions">
-          {replayFrames.length > 0 ? (
-            <Button
-              size="sm"
-              variant="secondary"
-              onClick={() => handleOpenReplayAt(0)}
-            >
-              <Play size={12.5} aria-hidden="true" />
-              <span>{t('activity.managed.replayAction')}</span>
-              <span className="hi0-msess__action-count tabular-nums">{replayFrames.length}</span>
-            </Button>
-          ) : null}
-
-          <DropdownMenu.Root>
-            <DropdownMenu.Trigger asChild>
-              <Button size="sm" variant="secondary">
-                <Download size={12.5} aria-hidden="true" />
-                <span>{t('activity.managed.exportAction')}</span>
+        <ManagedSessionActionButtons
+          session={session}
+          taskOutputs={mutableTaskOutputs}
+          replayFrameCount={replayFrames.length}
+          onOpenReplay={() => handleOpenReplayAt(0)}
+          firstUserPrompt={firstUserPrompt}
+          sending={sending}
+          onRerun={onRerunSession ? handleRerun : undefined}
+          budgetEditor={budgetEditor}
+          canUpdateBudget={Boolean(onUpdateBudget)}
+          trailingActions={
+            <>
+              <Button size="sm" variant="secondary" onClick={() => void onCreateSession()}>
+                <Plus size={13} aria-hidden="true" />
+                <span>{t('activity.managed.newSession')}</span>
               </Button>
-            </DropdownMenu.Trigger>
-            <DropdownMenu.Portal>
-              <DropdownMenu.Content
-                className="hi0-msess__export-menu"
-                sideOffset={6}
-                align="end"
-              >
-                <DropdownMenu.Item
-                  className="hi0-msess__export-item"
-                  onSelect={() => downloadSessionExport(session, mutableTaskOutputs, 'markdown')}
-                >
-                  <FileText size={13} aria-hidden="true" />
-                  <span>{t('activity.managed.exportMarkdown')}</span>
-                </DropdownMenu.Item>
-                <DropdownMenu.Item
-                  className="hi0-msess__export-item"
-                  onSelect={() => downloadSessionExport(session, mutableTaskOutputs, 'json')}
-                >
-                  <FileCode2 size={13} aria-hidden="true" />
-                  <span>{t('activity.managed.exportJson')}</span>
-                </DropdownMenu.Item>
-              </DropdownMenu.Content>
-            </DropdownMenu.Portal>
-          </DropdownMenu.Root>
-
-          {onRerunSession && firstUserPrompt ? (
-            <Button
-              size="sm"
-              variant="secondary"
-              disabled={sending}
-              onClick={handleRerun}
-            >
-              <RotateCcw size={12.5} aria-hidden="true" />
-              <span>{t('activity.managed.rerunAction')}</span>
-            </Button>
-          ) : null}
-
-          {onUpdateBudget ? (
-            <Button
-              size="sm"
-              variant={hasBudgetCap || budgetOpen ? 'primary' : 'secondary'}
-              aria-expanded={budgetOpen}
-              onClick={handleToggleBudget}
-            >
-              <SlidersHorizontal size={12.5} aria-hidden="true" />
-              <span>{t('managed.budget.button')}</span>
-            </Button>
-          ) : null}
-          <Button size="sm" variant="secondary" onClick={() => void onCreateSession()}>
-            <Plus size={13} aria-hidden="true" />
-            <span>{t('activity.managed.newSession')}</span>
-          </Button>
-          <Button size="sm" variant="ghost" onClick={() => void onDeleteSession(session.id)}>
-            <Trash2 size={13} aria-hidden="true" />
-            <span>{t('activity.managed.deleteAction')}</span>
-          </Button>
-        </div>
+              <Button size="sm" variant="ghost" onClick={() => void onDeleteSession(session.id)}>
+                <Trash2 size={13} aria-hidden="true" />
+                <span>{t('activity.managed.deleteAction')}</span>
+              </Button>
+            </>
+          }
+        />
       </header>
 
-      {budgetOpen && onUpdateBudget ? (
-        <section className="hi0-msess__budget-panel" aria-label={t('managed.budget.title')}>
-          <div className="hi0-msess__budget-fields">
-            <div className="hi0-msess__budget-field">
-              <Input
-                label={t('managed.budget.maxStepsLabel')}
-                type="number"
-                min={1}
-                step={1}
-                value={maxStepsDraft}
-                placeholder={t('managed.budget.maxStepsPlaceholder')}
-                onChange={(ev) => setMaxStepsDraft(ev.target.value)}
-              />
-            </div>
-            <div className="hi0-msess__budget-field">
-              <Input
-                label={t('managed.budget.maxSpendLabel')}
-                type="number"
-                min={0.01}
-                step={0.1}
-                value={maxSpendDraft}
-                placeholder={t('managed.budget.maxSpendPlaceholder')}
-                onChange={(ev) => setMaxSpendDraft(ev.target.value)}
-              />
-            </div>
-            <div className="hi0-msess__budget-btns">
-              <Button
-                size="sm"
-                variant="primary"
-                disabled={savingBudget}
-                onClick={() => void handleSaveBudget()}
-              >
-                {t('managed.budget.save')}
-              </Button>
-              {hasBudgetCap ? (
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  disabled={savingBudget}
-                  onClick={() => void handleClearBudget()}
-                >
-                  {t('managed.budget.clear')}
-                </Button>
-              ) : null}
-            </div>
-          </div>
-          <p className="hi0-msess__budget-hint">{t('managed.budget.estimateHint')}</p>
-        </section>
+      {budgetEditor.budgetOpen && onUpdateBudget ? (
+        <ManagedSessionBudgetPanel budgetEditor={budgetEditor} showTitle />
       ) : null}
 
       {/* Task-scoped Deliverables Strip — Click any artifact for instant Quick Look preview */}

@@ -3456,6 +3456,37 @@ export function App() {
     [t],
   );
 
+  const handleOpenSpatialTaskInActivity = useCallback(
+    (sessionId: string) => {
+      if (!sessionId) return;
+      setActivityDrawerOpen(false);
+      setLauncherOpen(false);
+      openNativeApp('activity', `managed:${sessionId}`);
+    },
+    [openNativeApp],
+  );
+
+  const handleRerunSpatialTask = useCallback(
+    async (promptText: string) => {
+      const clean = promptText.trim();
+      if (!clean) return;
+      if (!managedAgent.configured) {
+        openOnboardingSetup('login');
+        return;
+      }
+      const created = await managedActions.createNewSession();
+      if (!created) return;
+      void managedActions.sendPrompt(clean, 'prompt', { sessionId: created.id });
+    },
+    [managedActions, managedAgent.configured, openOnboardingSetup],
+  );
+
+  const handleUpdateSpatialTaskBudget = useCallback(
+    (sessionId: string, budget: Parameters<typeof managedActions.updateSessionBudget>[1]) =>
+      managedActions.updateSessionBudget(sessionId, budget),
+    [managedActions],
+  );
+
   const spatialTaskWindowData = useMemo<SpatialTaskWindowData | null>(() => {
     if (embedMode || setupModalOpen || !taskWindowState || !taskWindowState.visible) {
       return null;
@@ -3463,6 +3494,8 @@ export function App() {
     return {
       runId: taskWindowState.runId,
       sessionId: managedAgent.stageSession?.id ?? null,
+      session: managedAgent.stageSession ?? null,
+      sending: managedAgent.sending,
       title: taskWindowState.title,
       running: managedIsRunning,
       finalSummary: latestManagedAssistantSummary,
@@ -3495,6 +3528,9 @@ export function App() {
       onHandback: handleHandback,
       onUnlockHuman: handleUnlockHuman,
       onStop: () => void managedActions.cancel(),
+      onOpenInActivity: handleOpenSpatialTaskInActivity,
+      onRerunSession: handleRerunSpatialTask,
+      onUpdateBudget: handleUpdateSpatialTaskBudget,
       onOpenOutput: (path) => void handleOpenWorkspaceOutput(path),
       onMinimize: () => {
         setTaskWindowState((prev) => (prev ? { ...prev, visible: false, minimized: true } : prev));
@@ -3519,12 +3555,16 @@ export function App() {
     handleDismissBlockedDomain,
     handleDrawerOpenNetworkSettings,
     handleHandback,
+    handleOpenSpatialTaskInActivity,
     handleOpenWorkspaceOutput,
+    handleRerunSpatialTask,
     handleUnlockHuman,
+    handleUpdateSpatialTaskBudget,
     latestManagedAssistantSummary,
     liveHierarchies,
     managedActions,
-    managedAgent.stageSession?.id,
+    managedAgent.sending,
+    managedAgent.stageSession,
     managedIsRunning,
     managedPendingQuestion,
     recentOutputs,

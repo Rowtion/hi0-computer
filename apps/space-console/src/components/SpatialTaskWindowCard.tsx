@@ -4,6 +4,7 @@ import type { ControlState } from '@hi0/protocol';
 import {
   ArrowUpRight,
   CheckCircle2,
+  ExternalLink,
   Maximize2,
   Minus,
   Square,
@@ -15,6 +16,7 @@ import { useKeyedCopyFeedback } from '../lib/clipboard';
 import { classifyWorkspaceFile } from '../lib/file-types';
 import { appendViewerTokenToUrl } from '../lib/hub-auth';
 import { normalizeWorkspaceRel } from '../lib/outputs-model';
+import { indexOutputsBySession } from '../lib/task-history-model';
 import { formatByteSize, formatClockTime } from '../native-apps/activity-helpers';
 import {
   ActivityTimeline,
@@ -33,7 +35,12 @@ import {
   countNeedsYouDecisions,
   type NeedsYouApprovalItem,
 } from '../agent-island/NeedsYouTray';
-import type { ManagedQuestionRequest } from '../managed-agent/types';
+import type {
+  ManagedQuestionRequest,
+  ManagedSessionBudget,
+  ManagedSessionDetail,
+  ManagedSessionSummary,
+} from '../managed-agent/types';
 import type {
   BlockedAgentNotice,
   LiveActivityEntry,
@@ -46,14 +53,26 @@ import { OutputFileIcon } from './OutputFileIcon';
 import { OutputThumbnail } from './OutputThumbnail';
 import type { SpatialWindowPlacement } from './spatial-browser-canvas';
 import { ManagedLiveThought } from '../managed-agent/ManagedLiveThought';
-import { InertLayer } from '../ui';
+import {
+  ManagedSessionActionButtons,
+  ManagedSessionBudgetBadges,
+  ManagedSessionBudgetPanel,
+  extractFirstUserPrompt,
+  useSessionBudgetEditor,
+} from '../managed-agent/ManagedSessionActionBar';
+import { collectSessionReplayFrames } from '../managed-agent/session-export';
+import { StepReplayModal } from '../managed-agent/StepReplayModal';
+import { ChromeButton, InertLayer } from '../ui';
 import '../native-apps/hi0-activity.css';
+import '../managed-agent/managed-session-view.css';
 
 export const SPATIAL_TASK_WINDOW_CARD_ID = '__hi0_task__:active';
 
 export interface SpatialTaskWindowData {
   runId: string;
   sessionId?: string | null;
+  session?: ManagedSessionDetail | ManagedSessionSummary | null;
+  sending?: boolean;
   title: string;
   running: boolean;
   statusSummary?: string | null;
@@ -89,6 +108,12 @@ export interface SpatialTaskWindowData {
   onHandback?: () => void;
   onUnlockHuman?: () => void;
   onStop?: () => void;
+  onOpenInActivity?: (sessionId: string) => void;
+  onRerunSession?: (promptText: string) => void | Promise<unknown>;
+  onUpdateBudget?: (
+    sessionId: string,
+    budget: ManagedSessionBudget | null,
+  ) => Promise<unknown> | void;
   onOpenOutput: (path: string) => void;
   onMinimize: () => void;
   onClose: () => void;
@@ -140,7 +165,20 @@ export function SpatialTaskWindowCard({
   const { t, tp, locale } = useI18n();
   const reducedMotion = useReducedMotion() ?? false;
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
+  const [replayOpen, setReplayOpen] = useState(false);
   const { copiedKeys, copyKey } = useKeyedCopyFeedback(1600);
+  const activeSession = task.session ?? null;
+  const resolvedSessionId = task.sessionId ?? activeSession?.id ?? null;
+  const budgetEditor = useSessionBudgetEditor({
+    session: activeSession,
+    onUpdateBudget: task.onUpdateBudget,
+  });
+
+  useEffect(() => {
+    if (task.running) {
+      setReplayOpen(false);
+    }
+  }, [task.running, resolvedSessionId]);
 
   useEffect(() => {
     if (!task.running || typeof window === 'undefined') return;
@@ -326,6 +364,34 @@ export function SpatialTaskWindowCard({
       .join('\n\n');
   }, [locale, primaryRun.allSteps]);
 
+  const resolvedOutputsMap = useMemo(() => {
+    const m = new Map<string, LiveWorkspaceOutput>();
+    for (const o of task.recentOutputs) {
+      if (!o.isDirectory && !o.path.endsWith('/')) {
+        m.set(normalizeWorkspaceRel(o.path), o);
+      }
+    }
+    return m;
+  }, [task.recentOutputs]);
+
+  const sessionOutputs = useMemo(() => {
+    if (!resolvedSessionId) return [];
+    const bySession = indexOutputsBySession(task.recentOutputs);
+    return bySession.get(resolvedSessionId) ?? [];
+  }, [resolvedSessionId, task.recentOutputs]);
+
+  const replayFrames = useMemo(
+    () => collectSessionReplayFrames(activeSession, null, resolvedOutputsMap, locale),
+    [activeSession, resolvedOutputsMap, locale],
+  );
+
+  const firstUserPrompt = useMemo(
+    () => extractFirstUserPrompt(activeSession),
+    [activeSession],
+  );
+
+  const showPostRunActions = !task.running && Boolean(activeSession);
+
   const progressSummary =
     primaryRun.stepCount > 0
       ? tp('activity.run.steps', primaryRun.stepCount)
@@ -397,6 +463,24 @@ export function SpatialTaskWindowCard({
             <Square size={9.5} fill="currentColor" aria-hidden="true" />
             <span>{t('drawer.action.stop')}</span>
           </button>
+        ) : null}
+
+        {resolvedSessionId && task.onOpenInActivity ? (
+          <ChromeButton
+            className="hi0-spatial-task-window__activity-btn"
+            aria-label={t('activity.managed.openInActivity')}
+            title={t('activity.managed.openInActivity')}
+            onPointerDown={(ev) => ev.stopPropagation()}
+            onClick={(ev) => {
+              ev.stopPropagation();
+              task.onOpenInActivity?.(resolvedSessionId);
+            }}
+          >
+            <span className="hi0-spatial-task-window__activity-btn-label">
+              {t('activity.managed.openInActivity')}
+            </span>
+            <ExternalLink size={12.5} strokeWidth={2} aria-hidden="true" />
+          </ChromeButton>
         ) : null}
 
         {onToggleWide ? (
@@ -621,6 +705,38 @@ export function SpatialTaskWindowCard({
                   {task.finalSummary}
                 </div>
               ) : null}
+
+              {showPostRunActions && activeSession ? (
+                <div className="hi0-spatial-task-window__post-run">
+                  <div className="hi0-spatial-task-window__post-run-row">
+                    <ManagedSessionActionButtons
+                      session={activeSession}
+                      taskOutputs={sessionOutputs}
+                      replayFrameCount={replayFrames.length}
+                      onOpenReplay={() => setReplayOpen(true)}
+                      firstUserPrompt={firstUserPrompt}
+                      sending={Boolean(task.sending)}
+                      onRerun={
+                        task.onRerunSession && firstUserPrompt
+                          ? () => void task.onRerunSession?.(firstUserPrompt)
+                          : undefined
+                      }
+                      budgetEditor={budgetEditor}
+                      canUpdateBudget={Boolean(task.onUpdateBudget)}
+                      exportMenuAlign="start"
+                      className="hi0-spatial-task-window__post-run-actions"
+                    />
+                    {budgetEditor.hasBudgetCap ? (
+                      <div className="hi0-spatial-task-window__budget-badges">
+                        <ManagedSessionBudgetBadges session={activeSession} />
+                      </div>
+                    ) : null}
+                  </div>
+                  {budgetEditor.budgetOpen && task.onUpdateBudget ? (
+                    <ManagedSessionBudgetPanel budgetEditor={budgetEditor} showTitle />
+                  ) : null}
+                </div>
+              ) : null}
             </section>
           </div>
         </MacScrollArea>
@@ -640,6 +756,16 @@ export function SpatialTaskWindowCard({
           />
         ) : null}
       </div>
+
+      {replayFrames.length > 0 ? (
+        <StepReplayModal
+          open={replayOpen}
+          onOpenChange={setReplayOpen}
+          sessionTitle={primaryRun.title}
+          frames={replayFrames}
+          initialIndex={0}
+        />
+      ) : null}
     </article>
   );
 }
