@@ -9,6 +9,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { redactSecretText } from '../redaction.js';
 
 export type ConnectorId = 'github' | 'slack' | 'telegram';
 
@@ -19,7 +20,15 @@ export interface BotGitAuthor {
   email: string;
 }
 
-export interface GitHubConnectorPublicStatus {
+export interface ConnectorRuntimeHealth {
+  lastError: string | null;
+  lastErrorCode: string | null;
+  lastErrorAt: number | null;
+  consecutiveErrors: number;
+  dispatchErrorCount: number;
+}
+
+export interface GitHubConnectorPublicStatus extends ConnectorRuntimeHealth {
   id: 'github';
   connected: boolean;
   actorType: ConnectorActorType;
@@ -38,7 +47,7 @@ export interface GitHubConnectorPublicStatus {
   updatedAt: number | null;
 }
 
-export interface SlackConnectorPublicStatus {
+export interface SlackConnectorPublicStatus extends ConnectorRuntimeHealth {
   id: 'slack';
   connected: boolean;
   actorType: ConnectorActorType;
@@ -51,7 +60,7 @@ export interface SlackConnectorPublicStatus {
   updatedAt: number | null;
 }
 
-export interface TelegramConnectorPublicStatus {
+export interface TelegramConnectorPublicStatus extends ConnectorRuntimeHealth {
   id: 'telegram';
   connected: boolean;
   actorType: ConnectorActorType;
@@ -108,10 +117,21 @@ interface AesGcmSealedBox {
   ciphertext: string;
 }
 
+type PersistedGitHubStatus = Omit<GitHubConnectorPublicStatus, keyof ConnectorRuntimeHealth>;
+type PersistedSlackStatus = Omit<SlackConnectorPublicStatus, keyof ConnectorRuntimeHealth>;
+type PersistedTelegramStatus = Omit<TelegramConnectorPublicStatus, keyof ConnectorRuntimeHealth>;
+
+interface PersistedConnectorSnapshot {
+  github: PersistedGitHubStatus;
+  slack: PersistedSlackStatus;
+  telegram: PersistedTelegramStatus;
+  policy: ConnectorApprovalPolicy;
+}
+
 interface PersistedVaultEnvelope {
   version: 1;
   updatedAt: number;
-  metadata: ConnectorPublicSnapshot;
+  metadata: PersistedConnectorSnapshot;
   sealed: AesGcmSealedBox;
   sealedTelegram?: AesGcmSealedBox | null;
 }
@@ -127,7 +147,31 @@ const VAULT_AAD_PREFIX = 'hi0-connector-vault:v1:';
 export const TELEGRAM_SECRET_AAD = 'connector:telegram';
 const MAX_PROCESSED_MENTION_IDS = 128;
 
-function createDefaultGitHubStatus(): GitHubConnectorPublicStatus {
+function createDefaultRuntimeHealth(): ConnectorRuntimeHealth {
+  return {
+    lastError: null,
+    lastErrorCode: null,
+    lastErrorAt: null,
+    consecutiveErrors: 0,
+    dispatchErrorCount: 0,
+  };
+}
+
+function stripRuntimeHealth<T extends Record<string, unknown>>(
+  status: T,
+): Omit<T, keyof ConnectorRuntimeHealth> {
+  const {
+    lastError: _lastError,
+    lastErrorCode: _lastErrorCode,
+    lastErrorAt: _lastErrorAt,
+    consecutiveErrors: _consecutiveErrors,
+    dispatchErrorCount: _dispatchErrorCount,
+    ...rest
+  } = status;
+  return rest;
+}
+
+function createDefaultGitHubStatus(): PersistedGitHubStatus {
   return {
     id: 'github',
     connected: false,
@@ -148,7 +192,7 @@ function createDefaultGitHubStatus(): GitHubConnectorPublicStatus {
   };
 }
 
-function createDefaultSlackStatus(): SlackConnectorPublicStatus {
+function createDefaultSlackStatus(): PersistedSlackStatus {
   return {
     id: 'slack',
     connected: false,
@@ -163,7 +207,7 @@ function createDefaultSlackStatus(): SlackConnectorPublicStatus {
   };
 }
 
-function createDefaultTelegramStatus(): TelegramConnectorPublicStatus {
+function createDefaultTelegramStatus(): PersistedTelegramStatus {
   return {
     id: 'telegram',
     connected: false,
@@ -276,28 +320,31 @@ export function buildBotGitAuthor(appId: number, appSlug: string): BotGitAuthor 
   };
 }
 
-function stableMetadataAad(metadata: ConnectorPublicSnapshot): Buffer {
-  // Exclude transient runtime flags (`socketConnected`, `pollingActive`, `pairingCodeExpiresAt`) from AAD
-  // so live polling/pairing/socket state transitions need not re-seal disk secrets.
-  const persistedMeta: ConnectorPublicSnapshot = {
+function stableMetadataAad(metadata: PersistedConnectorSnapshot): Buffer {
+  // Exclude transient runtime flags (`socketConnected`, `pollingActive`, `pairingCodeExpiresAt`,
+  // and in-memory error telemetry) from AAD so live runtime transitions never re-seal disk secrets.
+  const persistedMeta: PersistedConnectorSnapshot = {
     github: {
-      ...metadata.github,
+      ...stripRuntimeHealth(metadata.github as unknown as Record<string, unknown>),
       allowedRepos: [...metadata.github.allowedRepos],
       processedMentionIds: [...metadata.github.processedMentionIds],
-    },
-    slack: { ...metadata.slack, socketConnected: false },
+    } as PersistedGitHubStatus,
+    slack: {
+      ...stripRuntimeHealth(metadata.slack as unknown as Record<string, unknown>),
+      socketConnected: false,
+    } as PersistedSlackStatus,
     telegram: {
-      ...metadata.telegram,
+      ...stripRuntimeHealth(metadata.telegram as unknown as Record<string, unknown>),
       pollingActive: false,
       pairingCodeExpiresAt: null,
       allowedChatIds: [...metadata.telegram.allowedChatIds],
-    },
+    } as PersistedTelegramStatus,
     policy: { ...metadata.policy },
   };
   return Buffer.from(`${VAULT_AAD_PREFIX}${JSON.stringify(persistedMeta)}`, 'utf8');
 }
 
-function legacyPhase1MetadataAad(rawMeta: Partial<ConnectorPublicSnapshot>): Buffer {
+function legacyPhase1MetadataAad(rawMeta: Partial<PersistedConnectorSnapshot>): Buffer {
   const {
     autoTriageMentions: _autoTriage,
     processedMentionIds: _processedIds,
@@ -386,7 +433,7 @@ export class HostConnectorVault {
   private readonly keyFilePath: string | null;
   private readonly masterKey: Buffer;
 
-  private metadata: ConnectorPublicSnapshot = {
+  private metadata: PersistedConnectorSnapshot = {
     github: createDefaultGitHubStatus(),
     slack: createDefaultSlackStatus(),
     telegram: createDefaultTelegramStatus(),
@@ -403,6 +450,11 @@ export class HostConnectorVault {
   private runtimeSlackSocketConnected = false;
   private runtimeTelegramPollingActive = false;
   private runtimeTelegramPairingExpiresAt: number | null = null;
+  private runtimeHealth: Record<ConnectorId, ConnectorRuntimeHealth> = {
+    github: createDefaultRuntimeHealth(),
+    slack: createDefaultRuntimeHealth(),
+    telegram: createDefaultRuntimeHealth(),
+  };
 
   constructor(options: HostConnectorVaultOptions = {}) {
     if (options.dataDir && options.dataDir.trim()) {
@@ -547,13 +599,13 @@ export class HostConnectorVault {
       throw new Error('Malformed HostConnectorVault envelope.');
     }
 
-    const rawMeta = envelope.metadata as Partial<ConnectorPublicSnapshot>;
+    const rawMeta = envelope.metadata as Partial<PersistedConnectorSnapshot>;
     const hasPhase2Metadata = 'telegram' in rawMeta && Boolean(rawMeta.telegram);
 
-    const meta: ConnectorPublicSnapshot = {
+    const meta: PersistedConnectorSnapshot = {
       github: {
         ...createDefaultGitHubStatus(),
-        ...rawMeta.github,
+        ...stripRuntimeHealth((rawMeta.github ?? {}) as Record<string, unknown>),
         id: 'github',
         actorType: 'agent',
         allowedRepos: normalizeAllowlistRepos(rawMeta.github?.allowedRepos),
@@ -562,7 +614,7 @@ export class HostConnectorVault {
       },
       slack: {
         ...createDefaultSlackStatus(),
-        ...rawMeta.slack,
+        ...stripRuntimeHealth((rawMeta.slack ?? {}) as Record<string, unknown>),
         id: 'slack',
         actorType: 'agent',
         socketConnected: false,
@@ -570,7 +622,7 @@ export class HostConnectorVault {
       },
       telegram: {
         ...createDefaultTelegramStatus(),
-        ...rawMeta.telegram,
+        ...stripRuntimeHealth((rawMeta.telegram ?? {}) as Record<string, unknown>),
         id: 'telegram',
         actorType: 'agent',
         pollingActive: false,
@@ -607,7 +659,7 @@ export class HostConnectorVault {
 
   private persistToDisk(): void {
     if (!this.vaultFilePath) return;
-    const persistedMetadata: ConnectorPublicSnapshot = {
+    const persistedMetadata: PersistedConnectorSnapshot = {
       github: {
         ...this.metadata.github,
         allowedRepos: [...this.metadata.github.allowedRepos],
@@ -639,23 +691,62 @@ export class HostConnectorVault {
   }
 
   /**
+   * Records a redacted runtime connector error strictly in memory (never written to disk).
+   */
+  recordRuntimeError(
+    connector: ConnectorId,
+    input: {
+      code: string;
+      message: string;
+      isDispatch?: boolean;
+      timestamp?: number;
+    },
+  ): ConnectorRuntimeHealth {
+    const cur = this.runtimeHealth[connector];
+    const safeMessage = redactSecretText(input.message.trim() || 'Unknown connector error');
+    const safeCode = input.code.trim() || 'CONNECTOR_ERROR';
+    const next: ConnectorRuntimeHealth = {
+      lastError: safeMessage,
+      lastErrorCode: safeCode,
+      lastErrorAt:
+        typeof input.timestamp === 'number' && Number.isFinite(input.timestamp)
+          ? input.timestamp
+          : Date.now(),
+      consecutiveErrors: cur.consecutiveErrors + 1,
+      dispatchErrorCount: cur.dispatchErrorCount + (input.isDispatch ? 1 : 0),
+    };
+    this.runtimeHealth[connector] = next;
+    return { ...next };
+  }
+
+  /**
+   * Resets `consecutiveErrors` after a healthy runtime operation without erasing historical error metadata.
+   */
+  clearRuntimeConsecutiveErrors(connector: ConnectorId): void {
+    this.runtimeHealth[connector].consecutiveErrors = 0;
+  }
+
+  /**
    * Returns a deep-cloned public status snapshot containing ZERO raw secrets.
    */
   getPublicSnapshot(): ConnectorPublicSnapshot {
     return {
       github: {
         ...this.metadata.github,
+        ...this.runtimeHealth.github,
         gitAuthor: this.metadata.github.gitAuthor ? { ...this.metadata.github.gitAuthor } : null,
         allowedRepos: [...this.metadata.github.allowedRepos],
         processedMentionIds: [...this.metadata.github.processedMentionIds],
       },
       slack: {
         ...this.metadata.slack,
+        ...this.runtimeHealth.slack,
         socketConnected: this.runtimeSlackSocketConnected,
         allowedChannels: [...this.metadata.slack.allowedChannels],
       },
       telegram: {
         ...this.metadata.telegram,
+        ...this.runtimeHealth.telegram,
         pollingActive: this.runtimeTelegramPollingActive,
         pairingCodeExpiresAt: this.runtimeTelegramPairingExpiresAt,
         allowedChatIds: [...this.metadata.telegram.allowedChatIds],
@@ -737,6 +828,7 @@ export class HostConnectorVault {
       updatedAt: now,
     };
 
+    this.runtimeHealth.github = createDefaultRuntimeHealth();
     this.persistToDisk();
     return this.getPublicSnapshot().github;
   }
@@ -797,6 +889,7 @@ export class HostConnectorVault {
   }
 
   disconnectGitHub(): GitHubConnectorPublicStatus {
+    this.runtimeHealth.github = createDefaultRuntimeHealth();
     this.secrets.github = null;
     this.metadata.github = createDefaultGitHubStatus();
     this.persistToDisk();
@@ -850,6 +943,7 @@ export class HostConnectorVault {
       updatedAt: now,
     };
 
+    this.runtimeHealth.slack = createDefaultRuntimeHealth();
     this.persistToDisk();
     return this.getPublicSnapshot().slack;
   }
@@ -890,6 +984,7 @@ export class HostConnectorVault {
 
   disconnectSlack(): SlackConnectorPublicStatus {
     this.runtimeSlackSocketConnected = false;
+    this.runtimeHealth.slack = createDefaultRuntimeHealth();
     this.secrets.slack = null;
     this.metadata.slack = createDefaultSlackStatus();
     this.persistToDisk();
@@ -946,6 +1041,7 @@ export class HostConnectorVault {
       updatedAt: now,
     };
 
+    this.runtimeHealth.telegram = createDefaultRuntimeHealth();
     this.persistToDisk();
     return this.getPublicSnapshot().telegram;
   }
@@ -996,6 +1092,7 @@ export class HostConnectorVault {
   disconnectTelegram(): TelegramConnectorPublicStatus {
     this.runtimeTelegramPollingActive = false;
     this.runtimeTelegramPairingExpiresAt = null;
+    this.runtimeHealth.telegram = createDefaultRuntimeHealth();
     this.telegramSecrets = null;
     this.metadata.telegram = createDefaultTelegramStatus();
     this.persistToDisk();
