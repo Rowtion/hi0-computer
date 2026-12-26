@@ -78,6 +78,11 @@ interface ManagedAgentShellSnapshot {
   discoveredModelsByProvider: Readonly<Record<string, readonly ManagedModelInfo[]>>;
   latencyByProvider: Readonly<Record<string, number>>;
   sessions: readonly ManagedSessionSummary[];
+  sessionsTotal: number;
+  sessionsHasMore: boolean;
+  sessionsLoadingMore: boolean;
+  sessionsCountsByStatus: Readonly<Record<ManagedSessionStatus, number>> | null;
+  sessionsStatusFilter: readonly ManagedSessionStatus[] | null;
   selectedSessionId: string | null;
   stageSessionId: string | null;
   stageDismissedUpdatedAt: number | null;
@@ -126,6 +131,23 @@ interface ManagedAgentActions {
     budget: ManagedSessionBudget | null,
   ) => Promise<ManagedSessionSummary | null>;
   deleteSession: (id: string) => Promise<boolean>;
+  loadSessionsPage: (opts?: {
+    status?: readonly ManagedSessionStatus[] | null;
+    limit?: number;
+    offset?: number;
+    append?: boolean;
+  }) => Promise<{
+    sessions: ManagedSessionSummary[];
+    activeSessionId: string | null;
+    total: number;
+    hasMore: boolean;
+    countsByStatus: Record<ManagedSessionStatus, number>;
+  } | null>;
+  bulkDeleteSessions: (sessionIds: readonly string[]) => Promise<{
+    ok: boolean;
+    deletedIds: string[];
+    failedIds: string[];
+  }>;
   refreshStatus: () => Promise<void>;
   refreshQueue: () => Promise<void>;
   enqueueTask: (input: {
@@ -187,6 +209,11 @@ export interface ManagedAgentSnapshot {
   discoveredModelsByProvider: Readonly<Record<string, readonly ManagedModelInfo[]>>;
   latencyByProvider: Readonly<Record<string, number>>;
   sessions: readonly ManagedSessionSummary[];
+  sessionsTotal: number;
+  sessionsHasMore: boolean;
+  sessionsLoadingMore: boolean;
+  sessionsCountsByStatus: Readonly<Record<ManagedSessionStatus, number>> | null;
+  sessionsStatusFilter: readonly ManagedSessionStatus[] | null;
   selectedSessionId: string | null;
   stageSessionId: string | null;
   stageDismissedUpdatedAt: number | null;
@@ -237,6 +264,11 @@ const INITIAL_SNAPSHOT: ManagedAgentSnapshot = {
   discoveredModelsByProvider: {},
   latencyByProvider: {},
   sessions: [],
+  sessionsTotal: 0,
+  sessionsHasMore: false,
+  sessionsLoadingMore: false,
+  sessionsCountsByStatus: null,
+  sessionsStatusFilter: null,
   selectedSessionId: null,
   stageSessionId: null,
   stageDismissedUpdatedAt: null,
@@ -1217,6 +1249,11 @@ function buildShellSnapshot(snap: ManagedAgentSnapshot): ManagedAgentShellSnapsh
     discoveredModelsByProvider: snap.discoveredModelsByProvider,
     latencyByProvider: snap.latencyByProvider,
     sessions: snap.sessions,
+    sessionsTotal: snap.sessionsTotal,
+    sessionsHasMore: snap.sessionsHasMore,
+    sessionsLoadingMore: snap.sessionsLoadingMore,
+    sessionsCountsByStatus: snap.sessionsCountsByStatus,
+    sessionsStatusFilter: snap.sessionsStatusFilter,
     selectedSessionId: snap.selectedSessionId,
     stageSessionId: snap.stageSessionId,
     stageDismissedUpdatedAt: snap.stageDismissedUpdatedAt,
@@ -1255,6 +1292,11 @@ function hasShellSnapshotChanged(
     prev.discoveredModelsByProvider !== next.discoveredModelsByProvider ||
     prev.latencyByProvider !== next.latencyByProvider ||
     prev.sessions !== next.sessions ||
+    prev.sessionsTotal !== next.sessionsTotal ||
+    prev.sessionsHasMore !== next.sessionsHasMore ||
+    prev.sessionsLoadingMore !== next.sessionsLoadingMore ||
+    prev.sessionsCountsByStatus !== next.sessionsCountsByStatus ||
+    prev.sessionsStatusFilter !== next.sessionsStatusFilter ||
     prev.selectedSessionId !== next.selectedSessionId ||
     prev.stageSessionId !== next.stageSessionId ||
     prev.stageDismissedUpdatedAt !== next.stageDismissedUpdatedAt ||
@@ -1871,24 +1913,49 @@ export async function refreshManagedStatus(fetchImpl?: typeof fetch): Promise<vo
       runningOrWaiting?.id ??
       (prevStageCandidate(snapshot.stageSessionId, persistedStageId, mergedSessions));
 
-    setSnapshot((prev) => ({
-      ...prev,
-      loaded: true,
-      available: true,
-      configured,
-      config: nextConfig,
-      activeSession: active ?? runningOrWaiting,
-      sessions: mergedSessions.length > 0 ? mergedSessions : prev.sessions,
-      selectedSessionId:
-        prev.selectedSessionId && mergedSessions.some((s) => s.id === prev.selectedSessionId)
-          ? prev.selectedSessionId
-          : runningOrWaiting?.id ?? active?.id ?? mergedSessions[0]?.id ?? prev.selectedSessionId,
-      stageSessionId:
-        runningOrWaiting?.id ??
-        (prev.stageSessionId && mergedSessions.some((s) => s.id === prev.stageSessionId)
-          ? prev.stageSessionId
-          : restoredStageId),
-    }));
+    setSnapshot((prev) => {
+      let nextSessions = prev.sessions;
+      if (mergedSessions.length > 0) {
+        if (prev.sessionsStatusFilter && prev.sessionsStatusFilter.length > 0) {
+          const allowed = new Set(prev.sessionsStatusFilter);
+          let updated = [...prev.sessions];
+          for (const item of mergedSessions) {
+            if (allowed.has(item.status)) {
+              updated = upsertSessionSummary(updated, item);
+            } else {
+              updated = updated.filter((s) => s.id !== item.id);
+            }
+          }
+          nextSessions = updated;
+        } else if (prev.sessions.length > mergedSessions.length) {
+          let updated = [...prev.sessions];
+          for (const item of mergedSessions) {
+            updated = upsertSessionSummary(updated, item);
+          }
+          nextSessions = updated;
+        } else {
+          nextSessions = mergedSessions;
+        }
+      }
+      return {
+        ...prev,
+        loaded: true,
+        available: true,
+        configured,
+        config: nextConfig,
+        activeSession: active ?? runningOrWaiting,
+        sessions: nextSessions,
+        selectedSessionId:
+          prev.selectedSessionId && nextSessions.some((s) => s.id === prev.selectedSessionId)
+            ? prev.selectedSessionId
+            : runningOrWaiting?.id ?? active?.id ?? nextSessions[0]?.id ?? prev.selectedSessionId,
+        stageSessionId:
+          runningOrWaiting?.id ??
+          (prev.stageSessionId && nextSessions.some((s) => s.id === prev.stageSessionId)
+            ? prev.stageSessionId
+            : restoredStageId),
+      };
+    });
 
     const targetDetailId = runningOrWaiting?.id ?? restoredStageId ?? active?.id;
     if (targetDetailId) {
@@ -2144,6 +2211,7 @@ export async function deleteManagedSession(
     );
     if (!res.ok) return false;
     setSnapshot((prev) => {
+      const removed = prev.sessions.find((s) => s.id === id);
       const remaining = prev.sessions.filter((s) => s.id !== id);
       const nextDetails = { ...prev.sessionDetails };
       delete nextDetails[id];
@@ -2153,9 +2221,19 @@ export async function deleteManagedSession(
       delete nextHeartbeats[id];
       const nextSidecar = { ...prev.sidecarBySession };
       delete nextSidecar[id];
+      let nextCounts = prev.sessionsCountsByStatus;
+      if (nextCounts && removed) {
+        const cur = nextCounts[removed.status] ?? 0;
+        nextCounts = {
+          ...nextCounts,
+          [removed.status]: Math.max(0, cur - 1),
+        };
+      }
       return {
         ...prev,
         sessions: remaining,
+        sessionsTotal: Math.max(0, prev.sessionsTotal - (removed ? 1 : 0)),
+        sessionsCountsByStatus: nextCounts,
         sessionDetails: nextDetails,
         streamingBySession: nextStreaming,
         heartbeatsBySession: nextHeartbeats,
@@ -2169,6 +2247,191 @@ export async function deleteManagedSession(
     return true;
   } catch {
     return false;
+  }
+}
+
+export async function loadSessionsPage(opts?: {
+  status?: readonly ManagedSessionStatus[] | null;
+  limit?: number;
+  offset?: number;
+  append?: boolean;
+  fetchImpl?: typeof fetch;
+}): Promise<{
+  sessions: ManagedSessionSummary[];
+  activeSessionId: string | null;
+  total: number;
+  hasMore: boolean;
+  countsByStatus: Record<ManagedSessionStatus, number>;
+} | null> {
+  const limit = Math.max(1, Math.min(200, Math.floor(opts?.limit ?? 50)));
+  const offset = Math.max(0, Math.floor(opts?.offset ?? 0));
+  const append = Boolean(opts?.append);
+  const statusFilter =
+    opts?.status && opts.status.length > 0 ? Array.from(new Set(opts.status)) : null;
+
+  const params = new URLSearchParams();
+  params.set('limit', String(limit));
+  if (offset > 0) params.set('offset', String(offset));
+  if (statusFilter) params.set('status', statusFilter.join(','));
+
+  if (append) {
+    setSnapshot((prev) => ({ ...prev, sessionsLoadingMore: true }));
+  }
+
+  try {
+    const res = await hubFetch(
+      `/api/managed/sessions?${params.toString()}`,
+      { cache: 'no-store' },
+      opts?.fetchImpl,
+    );
+    if (res.status === 401) {
+      requestMcpViewerTokenRefresh();
+      if (append) setSnapshot((prev) => ({ ...prev, sessionsLoadingMore: false }));
+      return null;
+    }
+    if (!res.ok) {
+      if (append) setSnapshot((prev) => ({ ...prev, sessionsLoadingMore: false }));
+      return null;
+    }
+    const data = (await res.json()) as {
+      ok?: boolean;
+      sessions?: ManagedSessionSummary[];
+      activeSessionId?: string | null;
+      total?: number;
+      hasMore?: boolean;
+      countsByStatus?: Record<ManagedSessionStatus, number>;
+    };
+    const fetched = Array.isArray(data.sessions) ? data.sessions : [];
+    const total = typeof data.total === 'number' ? data.total : fetched.length;
+    const hasMore = Boolean(data.hasMore);
+    const countsByStatus = data.countsByStatus ?? null;
+
+    setSnapshot((prev) => {
+      let nextSessions: ManagedSessionSummary[];
+      if (append) {
+        const seen = new Set(prev.sessions.map((s) => s.id));
+        nextSessions = [...prev.sessions];
+        for (const item of fetched) {
+          if (!seen.has(item.id)) {
+            seen.add(item.id);
+            nextSessions.push(item);
+          }
+        }
+      } else {
+        nextSessions = fetched;
+      }
+      return {
+        ...prev,
+        sessions: nextSessions,
+        sessionsTotal: total,
+        sessionsHasMore: hasMore,
+        sessionsLoadingMore: false,
+        sessionsCountsByStatus: countsByStatus ?? prev.sessionsCountsByStatus,
+        sessionsStatusFilter: statusFilter,
+      };
+    });
+
+    return {
+      sessions: fetched,
+      activeSessionId: data.activeSessionId ?? null,
+      total,
+      hasMore,
+      countsByStatus: (countsByStatus ?? {
+        idle: 0,
+        running: 0,
+        waiting_human: 0,
+        waiting_question: 0,
+        cancelled: 0,
+        error: 0,
+      }) as Record<ManagedSessionStatus, number>,
+    };
+  } catch {
+    if (append) setSnapshot((prev) => ({ ...prev, sessionsLoadingMore: false }));
+    return null;
+  }
+}
+
+export async function bulkDeleteSessions(
+  sessionIds: readonly string[],
+  fetchImpl?: typeof fetch,
+): Promise<{ ok: boolean; deletedIds: string[]; failedIds: string[] }> {
+  const uniqueIds = Array.from(
+    new Set(sessionIds.map((id) => id.trim()).filter((id) => id.length > 0)),
+  );
+  if (uniqueIds.length === 0) {
+    return { ok: true, deletedIds: [], failedIds: [] };
+  }
+  try {
+    const res = await hubFetch(
+      '/api/managed/sessions/bulk-delete',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionIds: uniqueIds }),
+      },
+      fetchImpl,
+    );
+    if (!res.ok) {
+      return { ok: false, deletedIds: [], failedIds: uniqueIds };
+    }
+    const data = (await res.json()) as {
+      ok?: boolean;
+      deletedIds?: string[];
+      failedIds?: string[];
+    };
+    const deletedIds = Array.isArray(data.deletedIds) ? data.deletedIds : [];
+    const failedIds = Array.isArray(data.failedIds) ? data.failedIds : [];
+    if (deletedIds.length > 0) {
+      const deletedSet = new Set(deletedIds);
+      setSnapshot((prev) => {
+        const removedSessions = prev.sessions.filter((s) => deletedSet.has(s.id));
+        const remaining = prev.sessions.filter((s) => !deletedSet.has(s.id));
+        const nextDetails = { ...prev.sessionDetails };
+        const nextStreaming = { ...prev.streamingBySession };
+        const nextHeartbeats = { ...prev.heartbeatsBySession };
+        const nextSidecar = { ...prev.sidecarBySession };
+        for (const id of deletedIds) {
+          delete nextDetails[id];
+          delete nextStreaming[id];
+          delete nextHeartbeats[id];
+          delete nextSidecar[id];
+        }
+        let nextCounts = prev.sessionsCountsByStatus
+          ? { ...prev.sessionsCountsByStatus }
+          : null;
+        if (nextCounts) {
+          for (const removed of removedSessions) {
+            const cur = nextCounts[removed.status] ?? 0;
+            nextCounts[removed.status] = Math.max(0, cur - 1);
+          }
+        }
+        return {
+          ...prev,
+          sessions: remaining,
+          sessionsTotal: Math.max(0, prev.sessionsTotal - removedSessions.length),
+          sessionsCountsByStatus: nextCounts,
+          sessionDetails: nextDetails,
+          streamingBySession: nextStreaming,
+          heartbeatsBySession: nextHeartbeats,
+          sidecarBySession: nextSidecar,
+          selectedSessionId:
+            prev.selectedSessionId && deletedSet.has(prev.selectedSessionId)
+              ? (remaining[0]?.id ?? null)
+              : prev.selectedSessionId,
+          stageSessionId:
+            prev.stageSessionId && deletedSet.has(prev.stageSessionId)
+              ? null
+              : prev.stageSessionId,
+          activeSession:
+            prev.activeSession && deletedSet.has(prev.activeSession.id)
+              ? (remaining[0] ?? null)
+              : prev.activeSession,
+        };
+      });
+    }
+    return { ok: true, deletedIds, failedIds };
+  } catch {
+    return { ok: false, deletedIds: [], failedIds: uniqueIds };
   }
 }
 
@@ -3799,6 +4062,8 @@ export const MANAGED_AGENT_ACTIONS: ManagedAgentActions = Object.freeze<ManagedA
   renameSession: (id, title) => renameManagedSession(id, title),
   updateSessionBudget: (id, budget) => updateManagedSessionBudget(id, budget),
   deleteSession: (id) => deleteManagedSession(id),
+  loadSessionsPage: (opts) => loadSessionsPage(opts),
+  bulkDeleteSessions: (sessionIds) => bulkDeleteSessions(sessionIds),
   refreshStatus: () => refreshManagedStatus(),
   refreshQueue: () => refreshManagedQueue(),
   enqueueTask: (input) => enqueueManagedTask(input),

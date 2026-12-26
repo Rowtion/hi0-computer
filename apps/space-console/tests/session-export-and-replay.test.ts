@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  buildBulkSessionExportJson,
   buildSessionExportFilename,
   buildSessionExportJson,
   buildSessionExportMarkdown,
@@ -191,4 +192,30 @@ test('buildPromptPayloadWithAttachments formats workspace input paths and image 
   assert.ok(payload.text.includes('Check this chart'));
   assert.ok(payload.text.includes('[Workspace input files: /workspace/input/data.csv, /workspace/input/chart.png]'));
   assert.deepEqual(payload.images, [{ mimeType: 'image/png', data: 'AAAA' }]);
+});
+
+test('buildBulkSessionExportJson bundles multiple sessions with per-session deliverables', () => {
+  const outputsBySession = new Map<string, LiveWorkspaceOutput[]>([
+    [SAMPLE_SESSION.id, SAMPLE_OUTPUTS],
+  ]);
+  const secondSession = {
+    ...SAMPLE_SESSION,
+    id: 'wrun_second987654',
+    title: 'Second Task',
+    status: 'error' as const,
+    messages: [],
+  };
+  const bundle = buildBulkSessionExportJson(
+    [SAMPLE_SESSION, secondSession],
+    outputsBySession,
+    '2026-12-26T10:00:00.000Z',
+  );
+  assert.equal(bundle.schemaVersion, 1);
+  assert.equal(bundle.exportedAt, '2026-12-26T10:00:00.000Z');
+  assert.equal(bundle.count, 2);
+  assert.equal(bundle.sessions.length, 2);
+  assert.equal(bundle.sessions[0]!.session.id, SAMPLE_SESSION.id);
+  assert.equal(bundle.sessions[0]!.deliverables.length, 1);
+  assert.equal(bundle.sessions[1]!.session.id, 'wrun_second987654');
+  assert.equal(bundle.sessions[1]!.deliverables.length, 0);
 });

@@ -319,3 +319,48 @@ export function downloadSessionExport(
   document.body.removeChild(link);
   window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
 }
+
+export function buildBulkSessionExportJson(
+  sessions: readonly (ManagedSessionDetail | ManagedSessionSummary)[],
+  outputsBySession: ReadonlyMap<string, readonly LiveWorkspaceOutput[]> = new Map(),
+  exportedAt = new Date().toISOString(),
+): {
+  schemaVersion: 1;
+  exportedAt: string;
+  count: number;
+  sessions: SessionExportJson[];
+} {
+  return {
+    schemaVersion: 1,
+    exportedAt,
+    count: sessions.length,
+    sessions: sessions.map((sess) =>
+      buildSessionExportJson(sess, outputsBySession.get(sess.id) ?? [], exportedAt),
+    ),
+  };
+}
+
+export function downloadBulkSessionExport(
+  sessions: readonly (ManagedSessionDetail | ManagedSessionSummary)[],
+  outputsBySession: ReadonlyMap<string, readonly LiveWorkspaceOutput[]> = new Map(),
+): void {
+  if (typeof document === 'undefined' || typeof URL === 'undefined' || sessions.length === 0) {
+    return;
+  }
+  const exportedAt = new Date().toISOString();
+  const bundle = buildBulkSessionExportJson(sessions, outputsBySession, exportedAt);
+  const content = JSON.stringify(bundle, null, 2);
+  const datePart = exportedAt.slice(0, 10);
+  const filename = `hi0-sessions-export-${sessions.length}-${datePart}.json`;
+
+  const blob = new Blob([content], { type: 'application/json;charset=utf-8' });
+  const objectUrl = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = objectUrl;
+  link.download = filename;
+  link.style.display = 'none';
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+}

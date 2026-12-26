@@ -2276,28 +2276,108 @@ export class ManagedSessionStore {
     };
   }
 
-  listSessions(options?: { limit?: number; agentId?: string }): ManagedSessionSummary[] {
-    const limit = Math.max(1, Math.min(200, options?.limit ?? 50));
-    const rows = options?.agentId
-      ? (this.db
-          .prepare(
-            `SELECT ${SESSION_SELECT_COLUMNS}
-             FROM managed_sessions
-             WHERE agent_id = ?
-             ORDER BY updated_at DESC, created_at DESC
-             LIMIT ?`,
-          )
-          .all(options.agentId, limit) as unknown as SessionRow[])
-      : (this.db
-          .prepare(
-            `SELECT ${SESSION_SELECT_COLUMNS}
-             FROM managed_sessions
-             ORDER BY updated_at DESC, created_at DESC
-             LIMIT ?`,
-          )
-          .all(limit) as unknown as SessionRow[]);
+  listSessions(options?: {
+    limit?: number;
+    offset?: number;
+    statuses?: readonly ManagedSessionStatus[];
+    agentId?: string;
+  }): ManagedSessionSummary[] {
+    const limit = Math.max(1, Math.min(200, Math.floor(options?.limit ?? 50)));
+    const offset = Math.max(0, Math.floor(options?.offset ?? 0));
+    const statuses =
+      options?.statuses && options.statuses.length > 0 ? Array.from(new Set(options.statuses)) : null;
+
+    const whereClauses: string[] = [];
+    const params: Array<string | number> = [];
+
+    if (options?.agentId) {
+      whereClauses.push('agent_id = ?');
+      params.push(options.agentId);
+    }
+    if (statuses) {
+      whereClauses.push(`status IN (${statuses.map(() => '?').join(', ')})`);
+      params.push(...statuses);
+    }
+
+    const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
+    params.push(limit, offset);
+
+    const rows = this.db
+      .prepare(
+        `SELECT ${SESSION_SELECT_COLUMNS}
+         FROM managed_sessions
+         ${whereSql}
+         ORDER BY updated_at DESC, created_at DESC
+         LIMIT ? OFFSET ?`,
+      )
+      .all(...params) as unknown as SessionRow[];
 
     return rows.map((row) => this.hydrateSessionRow(row));
+  }
+
+  listSessionsPage(options?: {
+    limit?: number;
+    offset?: number;
+    statuses?: readonly ManagedSessionStatus[];
+    agentId?: string;
+  }): {
+    sessions: ManagedSessionSummary[];
+    total: number;
+    hasMore: boolean;
+    countsByStatus: Record<ManagedSessionStatus, number>;
+  } {
+    const limit = Math.max(1, Math.min(200, Math.floor(options?.limit ?? 50)));
+    const offset = Math.max(0, Math.floor(options?.offset ?? 0));
+    const statuses =
+      options?.statuses && options.statuses.length > 0 ? Array.from(new Set(options.statuses)) : null;
+
+    const countsByStatus = Object.fromEntries(
+      MANAGED_SESSION_STATUSES.map((s) => [s, 0]),
+    ) as Record<ManagedSessionStatus, number>;
+
+    const countRows = options?.agentId
+      ? (this.db
+          .prepare(
+            `SELECT status, COUNT(*) AS cnt
+             FROM managed_sessions
+             WHERE agent_id = ?
+             GROUP BY status`,
+          )
+          .all(options.agentId) as unknown as Array<{ status: string; cnt: number }>)
+      : (this.db
+          .prepare(
+            `SELECT status, COUNT(*) AS cnt
+             FROM managed_sessions
+             GROUP BY status`,
+          )
+          .all() as unknown as Array<{ status: string; cnt: number }>);
+
+    let allTotal = 0;
+    for (const row of countRows) {
+      const cnt = Number(row.cnt) || 0;
+      allTotal += cnt;
+      if (Object.prototype.hasOwnProperty.call(countsByStatus, row.status)) {
+        countsByStatus[row.status as ManagedSessionStatus] = cnt;
+      }
+    }
+
+    const total = statuses
+      ? statuses.reduce((acc, s) => acc + (countsByStatus[s] ?? 0), 0)
+      : allTotal;
+
+    const sessions = this.listSessions({
+      limit,
+      offset,
+      ...(statuses ? { statuses } : {}),
+      ...(options?.agentId ? { agentId: options.agentId } : {}),
+    });
+
+    return {
+      sessions,
+      total,
+      hasMore: offset + sessions.length < total,
+      countsByStatus,
+    };
   }
 
   setActiveSessionId(sessionId: string | null): void {
