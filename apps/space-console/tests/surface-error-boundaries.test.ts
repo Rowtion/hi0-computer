@@ -820,3 +820,435 @@ export function UninstallSection() {
     }
   }
 });
+
+test('Source wiring preserves scoped SurfaceErrorBoundary invariants across Hi0ActivityApp panes', () => {
+  const activitySrc = readFileSync(
+    resolve(consoleRoot, 'src/native-apps/Hi0ActivityApp.tsx'),
+    'utf8',
+  );
+  assert.match(
+    activitySrc,
+    /import \{ SurfaceErrorBoundary \} from '\.\.\/components\/SurfaceErrorBoundary'/,
+  );
+
+  const asideIdx = activitySrc.indexOf('<m.aside');
+  const firstBoundaryIdx = activitySrc.indexOf('<SurfaceErrorBoundary');
+  assert.ok(
+    asideIdx !== -1 && firstBoundaryIdx > asideIdx,
+    'Hi0ActivityApp sidebar must stay outside per-pane SurfaceErrorBoundary wrappers',
+  );
+
+  assert.match(
+    activitySrc,
+    /<SurfaceErrorBoundary[\s\S]*?presentation="inline"[\s\S]*?resetKey=\{`gallery:\$\{galleryFocusSignal \?\? 0\}`\}[\s\S]*?<OutputsGalleryView/,
+    'OutputsGalleryView must be wrapped in an inline SurfaceErrorBoundary',
+  );
+  assert.match(
+    activitySrc,
+    /<SurfaceErrorBoundary[\s\S]*?presentation="inline"[\s\S]*?resetKey=\{queueViewActive \? 'queue' : ''\}[\s\S]*?<ManagedQueueScheduleView/,
+    'ManagedQueueScheduleView must be wrapped in an inline SurfaceErrorBoundary',
+  );
+  assert.match(
+    activitySrc,
+    /<SurfaceErrorBoundary[\s\S]*?presentation="inline"[\s\S]*?resetKey=\{managedViewId \?\? ''\}[\s\S]*?<ManagedSessionDetailView/,
+    'ManagedSessionDetailView must be wrapped in an inline SurfaceErrorBoundary with managedViewId resetKey',
+  );
+});
+
+test('SurfaceErrorBoundary isolates Hi0ActivityApp panes and resets when resetKey changes in Chromium', async (t) => {
+  const chromeBin = findChromeBinary();
+  if (!chromeBin) {
+    t.skip('No Chrome/Chromium binary available on this host');
+    return;
+  }
+
+  const harnessCode = `
+import React, { useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import { LazyMotion, MotionConfig, domAnimation } from 'motion/react';
+import { I18nProvider, setLocale } from '/src/i18n/index.tsx';
+import { LiveAnnouncerProvider } from '/src/ui/index.tsx';
+import { SurfaceErrorBoundary } from '/src/components/SurfaceErrorBoundary.tsx';
+import { Hi0ActivityApp } from '/src/native-apps/Hi0ActivityApp.tsx';
+
+window.__activityCrashFlags = {
+  detailBySessionId: { 'sess-broken': true },
+  queue: false,
+  gallery: false,
+  inlinePane: true,
+};
+
+function CrashingPane({ paneId }) {
+  if (window.__activityCrashFlags.inlinePane && paneId === 'pane-a') {
+    throw new Error('Simulated pane crash on ' + paneId);
+  }
+  return <div data-testid="inline-pane-ok">Healthy Pane: {paneId}</div>;
+}
+
+function ActivityBoundaryHarness() {
+  const [paneId, setPaneId] = useState('pane-a');
+  const [initialSessionId, setInitialSessionId] = useState('sess-broken');
+
+  window.__activityHarness = {
+    switchResetKeyPane(nextPaneId) {
+      setPaneId(nextPaneId);
+    },
+    setQueueCrash(flag) {
+      window.__activityCrashFlags.queue = flag;
+    },
+    setGalleryCrash(flag) {
+      window.__activityCrashFlags.gallery = flag;
+    },
+    selectSession(id) {
+      setInitialSessionId(id);
+    },
+  };
+
+  return (
+    <LazyMotion features={domAnimation}>
+      <MotionConfig reducedMotion="always">
+        <I18nProvider>
+          <LiveAnnouncerProvider>
+            <div data-testid="activity-test-root">
+              {/* Direct resetKey recovery check on a single mounted SurfaceErrorBoundary */}
+              <SurfaceErrorBoundary
+                surfaceName="Direct Activity Pane"
+                presentation="inline"
+                resetKey={paneId}
+              >
+                <CrashingPane paneId={paneId} />
+              </SurfaceErrorBoundary>
+
+              {/* Real Hi0ActivityApp inside outer Activity window boundary */}
+              <SurfaceErrorBoundary surfaceName="Task History" presentation="inline">
+                <Hi0ActivityApp
+                  entries={[]}
+                  liveHierarchies={[]}
+                  recentOutputs={[]}
+                  initialManagedSessionId={initialSessionId}
+                  onOpenOutput={() => undefined}
+                />
+              </SurfaceErrorBoundary>
+            </div>
+          </LiveAnnouncerProvider>
+        </I18nProvider>
+      </MotionConfig>
+    </LazyMotion>
+  );
+}
+
+void setLocale('en', { persist: false, syncStorage: false }).then(() => {
+  createRoot(document.getElementById('root')).render(<ActivityBoundaryHarness />);
+});
+`;
+
+  const userDataDir = mkdtempSync(join(tmpdir(), 'hi0-activity-boundary-test-'));
+  const vitePort = await allocateFreePort();
+  const vite = await createViteServer({
+    root: consoleRoot,
+    cacheDir: resolve(consoleRoot, 'node_modules/.vite-test-activity-boundary'),
+    logLevel: 'silent',
+    server: { port: vitePort, strictPort: false, host: '127.0.0.1' },
+    plugins: [
+      {
+        name: 'activity-pane-boundary-test-harness',
+        enforce: 'pre',
+        configureServer(server) {
+          server.middlewares.use(async (req, res, next) => {
+            if (req.url === '/__activity_boundary__.html') {
+              const rawHtml =
+                '<!doctype html><html><body><div id="root"></div><script type="module" src="/__activity_boundary__.tsx"></script></body></html>';
+              const html = await server.transformIndexHtml(req.url, rawHtml);
+              res.setHeader('Content-Type', 'text/html; charset=utf-8');
+              res.end(html);
+              return;
+            }
+            next();
+          });
+        },
+        resolveId(id, importer) {
+          if (id === '/__activity_boundary__.tsx') return '/__activity_boundary__.tsx';
+          if (importer?.endsWith('/Hi0ActivityApp.tsx')) {
+            if (id === '../managed-agent/ManagedSessionDetailView') {
+              return '/__mock_managed_session_detail__.tsx';
+            }
+            if (id === './ManagedQueueScheduleView') {
+              return '/__mock_managed_queue__.tsx';
+            }
+            if (id === './OutputsGalleryView') {
+              return '/__mock_outputs_gallery__.tsx';
+            }
+            if (id === '../managed-agent/useManagedAgent') {
+              return '/__mock_use_managed_agent__.ts';
+            }
+          }
+          return null;
+        },
+        load(id) {
+          if (id === '/__activity_boundary__.tsx') return harnessCode;
+          if (id === '/__mock_use_managed_agent__.ts') {
+            return `
+const SESSIONS = [
+  {
+    id: 'sess-broken',
+    agentId: 'default-operator',
+    title: 'Broken Session',
+    status: 'idle',
+    provider: 'anthropic',
+    model: 'claude-sonnet-5-5',
+    createdAt: Date.now() - 2000,
+    updatedAt: Date.now() - 1000,
+    messages: [],
+  },
+  {
+    id: 'sess-healthy',
+    agentId: 'default-operator',
+    title: 'Healthy Session',
+    status: 'idle',
+    provider: 'anthropic',
+    model: 'claude-sonnet-5-5',
+    createdAt: Date.now() - 4000,
+    updatedAt: Date.now() - 3000,
+    messages: [],
+  },
+];
+const MOCK_MANAGED_STATE = {
+  configured: true,
+  sessions: SESSIONS,
+  sessionDetails: {
+    'sess-broken': SESSIONS[0],
+    'sess-healthy': SESSIONS[1],
+  },
+  streamingBySession: {},
+  queuedTasks: [],
+  schedules: [],
+  queueBlockedByHumanLock: false,
+  sending: false,
+  lastError: null,
+  refreshStatus: () => Promise.resolve(),
+  refreshQueue: () => Promise.resolve(),
+  selectSession: () => Promise.resolve(null),
+  createNewSession: () => Promise.resolve(null),
+  deleteSession: () => Promise.resolve(true),
+  sendPrompt: () => Promise.resolve(),
+  steer: () => Promise.resolve(true),
+  cancel: () => Promise.resolve(true),
+  answerQuestion: () => Promise.resolve(true),
+  updateSessionBudget: () => Promise.resolve(true),
+  enqueueTask: () => Promise.resolve(null),
+  updateQueuedTask: () => Promise.resolve(null),
+  deleteQueuedTask: () => Promise.resolve(true),
+  createSchedule: () => Promise.resolve(null),
+  updateSchedule: () => Promise.resolve(null),
+  deleteSchedule: () => Promise.resolve(true),
+};
+export function useManagedAgent() {
+  return MOCK_MANAGED_STATE;
+}
+`;
+          }
+          if (id === '/__mock_managed_session_detail__.tsx') {
+            return `
+import React from 'react';
+export function ManagedSessionDetailView({ session }) {
+  const sid = session?.id ?? '';
+  if (window.__activityCrashFlags?.detailBySessionId?.[sid]) {
+    throw new Error('Simulated detail pane crash for ' + sid);
+  }
+  return <div data-testid="mock-detail-ok">Detail OK: {sid || 'empty'}</div>;
+}
+`;
+          }
+          if (id === '/__mock_managed_queue__.tsx') {
+            return `
+import React from 'react';
+export function ManagedQueueScheduleView() {
+  if (window.__activityCrashFlags?.queue) {
+    throw new Error('Simulated queue pane crash');
+  }
+  return <div data-testid="mock-queue-ok">Queue Pane OK</div>;
+}
+`;
+          }
+          if (id === '/__mock_outputs_gallery__.tsx') {
+            return `
+import React from 'react';
+export function OutputsGalleryView() {
+  if (window.__activityCrashFlags?.gallery) {
+    throw new Error('Simulated outputs gallery crash');
+  }
+  return <div data-testid="mock-gallery-ok">Outputs Gallery OK</div>;
+}
+`;
+          }
+          return null;
+        },
+      },
+    ],
+  });
+
+  let chrome: ChildProcess | null = null;
+  let cdp: SimpleCdpClient | null = null;
+
+  try {
+    await vite.listen();
+    const addr = vite.httpServer?.address();
+    assert.ok(addr && typeof addr === 'object');
+    const cdpPort = await allocateFreePort();
+    chrome = spawn(
+      chromeBin,
+      [
+        '--headless=new',
+        '--no-sandbox',
+        '--disable-gpu',
+        '--disable-dev-shm-usage',
+        `--remote-debugging-port=${cdpPort}`,
+        `--user-data-dir=${userDataDir}`,
+        `http://127.0.0.1:${addr.port}/__activity_boundary__.html`,
+      ],
+      { stdio: 'ignore' },
+    );
+
+    const targets = await waitFor(
+      async () => {
+        try {
+          const r = await fetch(`http://127.0.0.1:${cdpPort}/json`);
+          if (!r.ok) return [];
+          return (await r.json()) as Array<{ type: string; webSocketDebuggerUrl?: string }>;
+        } catch {
+          return [];
+        }
+      },
+      (list) => list.some((item) => item.type === 'page' && Boolean(item.webSocketDebuggerUrl)),
+      20_000,
+    );
+    const pageTarget = targets.find((item) => item.type === 'page' && item.webSocketDebuggerUrl);
+    assert.ok(pageTarget?.webSocketDebuggerUrl);
+
+    cdp = await SimpleCdpClient.connect(pageTarget.webSocketDebuggerUrl);
+    await cdp.send('Runtime.enable');
+    await cdp.send('Page.enable');
+
+    // 1. Both direct resetKey boundary and Hi0ActivityApp detail pane boundary catch errors inline
+    const initialState = await waitFor(
+      () =>
+        cdp!.eval<{
+          mounted: boolean;
+          directAlertVisible: boolean;
+          outerActivityTripped: boolean;
+          detailAlertVisible: boolean;
+          detailHasRetry: boolean;
+          sidebarVisible: boolean;
+        }>(`(() => {
+          const directAlert = document.querySelector('[data-surface-error-boundary="Direct Activity Pane"]');
+          const outerAlert = document.querySelector('[data-surface-error-boundary="Task History"]');
+          const detailAlert = document.querySelector('[data-surface-error-boundary="Activity"]');
+          const buttons = detailAlert ? Array.from(detailAlert.querySelectorAll('button')).map((b) => b.textContent || '') : [];
+          return {
+            mounted: Boolean(window.__activityHarness && document.querySelector('[data-testid="activity-test-root"]')),
+            directAlertVisible: Boolean(directAlert),
+            outerActivityTripped: Boolean(outerAlert),
+            detailAlertVisible: Boolean(detailAlert),
+            detailHasRetry: buttons.some((b) => /Retry/i.test(b)),
+            sidebarVisible: Boolean(document.querySelector('aside.hi0-act-rail')),
+          };
+        })()`),
+      (s) => s.mounted && s.directAlertVisible && s.detailAlertVisible,
+      25_000,
+    );
+
+    assert.equal(initialState.mounted, true, 'ActivityBoundaryHarness should mount');
+    assert.equal(initialState.outerActivityTripped, false, 'Outer Activity window boundary must NOT trip when a pane crashes');
+    assert.equal(initialState.detailAlertVisible, true, 'Crashing detail pane must render inline Activity SurfaceErrorBoundary');
+    assert.equal(initialState.detailHasRetry, true, 'Inline Activity pane boundary must offer Retry');
+    assert.equal(initialState.sidebarVisible, true, 'Activity sidebar must stay visible and usable when detail pane crashes');
+
+    // 2. Changing resetKey clears error on the same mounted SurfaceErrorBoundary
+    await cdp.eval('window.__activityHarness.switchResetKeyPane("pane-b")');
+    const directRecovered = await waitFor(
+      () =>
+        cdp!.eval<{ alertGone: boolean; healthyText: string }>(`(() => ({
+          alertGone: !document.querySelector('[data-surface-error-boundary="Direct Activity Pane"]'),
+          healthyText: document.querySelector('[data-testid="inline-pane-ok"]')?.textContent || '',
+        }))()`),
+      (s) => s.alertGone && s.healthyText.includes('Healthy Pane: pane-b'),
+    );
+    assert.equal(directRecovered.alertGone, true, 'Changing resetKey must clear SurfaceErrorBoundary error');
+    assert.match(directRecovered.healthyText, /Healthy Pane: pane-b/);
+
+    // 3. Clicking Healthy Session in the Activity sidebar recovers from detail pane crash
+    await cdp.eval(`(() => {
+      const rows = Array.from(document.querySelectorAll('button.hi0-act-task-row'));
+      const healthyRow = rows.find((b) => (b.textContent || '').includes('Healthy Session'));
+      healthyRow?.click();
+    })()`);
+    const detailRecovered = await waitFor(
+      () =>
+        cdp!.eval<{ outerTripped: boolean; detailAlertGone: boolean; detailText: string }>(`(() => ({
+          outerTripped: Boolean(document.querySelector('[data-surface-error-boundary="Task History"]')),
+          detailAlertGone: !document.querySelector('[data-surface-error-boundary="Activity"]'),
+          detailText: document.querySelector('[data-testid="mock-detail-ok"]')?.textContent || '',
+        }))()`),
+      (s) => s.detailAlertGone && s.detailText.includes('Detail OK: sess-healthy'),
+    );
+    assert.equal(detailRecovered.outerTripped, false);
+    assert.equal(detailRecovered.detailAlertGone, true, 'Switching to another session must clear prior detail pane error');
+    assert.match(detailRecovered.detailText, /Detail OK: sess-healthy/);
+
+    // 4. Crashing Queue pane stays isolated while Outputs gallery remains reachable via sidebar
+    await cdp.eval(`(() => {
+      window.__activityHarness.setQueueCrash(true);
+      const navBtns = Array.from(document.querySelectorAll('aside.hi0-act-rail button'));
+      const queueBtn = navBtns.find((b) => /Queue/i.test(b.textContent || ''));
+      queueBtn?.click();
+    })()`);
+    const queueCrashState = await waitFor(
+      () =>
+        cdp!.eval<{ outerTripped: boolean; queueAlertVisible: boolean; sidebarVisible: boolean }>(`(() => ({
+          outerTripped: Boolean(document.querySelector('[data-surface-error-boundary="Task History"]')),
+          queueAlertVisible: Boolean(document.querySelector('[data-surface-error-boundary="Queue & Schedules"]')),
+          sidebarVisible: Boolean(document.querySelector('aside.hi0-act-rail')),
+        }))()`),
+      (s) => s.queueAlertVisible,
+    );
+    assert.equal(queueCrashState.outerTripped, false, 'Queue pane crash must not trip outer Activity boundary');
+    assert.equal(queueCrashState.queueAlertVisible, true);
+    assert.equal(queueCrashState.sidebarVisible, true);
+
+    await cdp.eval(`(() => {
+      const navBtns = Array.from(document.querySelectorAll('aside.hi0-act-rail button'));
+      const outputsBtn = navBtns.find((b) => /Outputs/i.test(b.textContent || ''));
+      outputsBtn?.click();
+    })()`);
+    const galleryHealthy = await waitFor(
+      () =>
+        cdp!.eval<{ queueAlertGone: boolean; galleryText: string }>(`(() => ({
+          queueAlertGone: !document.querySelector('[data-surface-error-boundary="Queue & Schedules"]'),
+          galleryText: document.querySelector('[data-testid="mock-gallery-ok"]')?.textContent || '',
+        }))()`),
+      (s) => s.queueAlertGone && s.galleryText.includes('Outputs Gallery OK'),
+    );
+    assert.equal(galleryHealthy.queueAlertGone, true);
+    assert.match(galleryHealthy.galleryText, /Outputs Gallery OK/);
+  } finally {
+    cdp?.close();
+    if (chrome) {
+      const exitPromise = new Promise<void>((res) => {
+        chrome!.once('exit', () => res());
+        setTimeout(() => res(), 2000);
+      });
+      try {
+        chrome.kill('SIGKILL');
+      } catch {
+        // Ignore
+      }
+      await exitPromise;
+    }
+    await vite.close();
+    try {
+      rmSync(userDataDir, { recursive: true, force: true });
+    } catch {
+      // Ignore temp cleanup races
+    }
+  }
+});
