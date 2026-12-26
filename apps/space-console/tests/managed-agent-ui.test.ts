@@ -3534,3 +3534,84 @@ test('Act 0 onboarding exposes multi-provider selector, Gemini fast path, keyles
   resetManagedAgentStoreForTest();
 });
 
+test('Task History uses responsive grid header, wrapping session actions, and height-adaptive flex StepReplayModal', () => {
+  const activityCss = readFileSync(
+    resolve(consoleRoot, 'src/native-apps/hi0-activity.css'),
+    'utf8',
+  );
+  const sessionCss = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/managed-session-view.css'),
+    'utf8',
+  );
+
+  // 1. Task History fullscreen header uses a 3-column grid and places brand/actions in columns 2 and 3 without absolute positioning
+  const headerBlock = activityCss.match(/\.hi0-act-fullscreen__header\s*\{[^}]*\}/s)?.[0] ?? '';
+  assert.match(headerBlock, /display:\s*grid;/);
+  assert.match(headerBlock, /grid-template-columns:\s*1fr auto 1fr;/);
+  assert.match(headerBlock, /gap:\s*12px;/);
+
+  const actionsBlock = activityCss.match(/\.hi0-act-fullscreen__actions\s*\{[^}]*\}/s)?.[0] ?? '';
+  assert.match(actionsBlock, /grid-column:\s*3;/);
+  assert.match(actionsBlock, /justify-self:\s*end;/);
+  assert.doesNotMatch(actionsBlock, /position:\s*absolute/);
+  assert.doesNotMatch(
+    activityCss,
+    /:root\[data-hi0-shell='windows'\]\s+\.hi0-act-fullscreen__actions\s*\{/,
+    'Windows shell top offset on .hi0-act-fullscreen__actions should be removed in favor of grid alignment',
+  );
+
+  const brandBlock = activityCss.match(/\.hi0-act-fullscreen__brand\s*\{[^}]*\}/s)?.[0] ?? '';
+  assert.match(brandBlock, /grid-column:\s*2;/);
+  assert.match(brandBlock, /justify-self:\s*center;/);
+
+  // Narrow viewport breakpoint switches header to 2-column grid with left-aligned ellipsis brand
+  const narrowMediaMatch = activityCss.match(
+    /@media\s*\(max-width:\s*900px\)\s*\{[\s\S]*?\n\}/,
+  );
+  assert.ok(narrowMediaMatch, 'hi0-activity.css must define @media (max-width: 900px) breakpoint');
+  const narrowMedia = narrowMediaMatch[0];
+  assert.match(narrowMedia, /\.hi0-act-fullscreen__header\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)\s+auto;/s);
+  assert.match(narrowMedia, /\.hi0-act-fullscreen__brand\s*\{[^}]*grid-column:\s*1;[^}]*justify-self:\s*start;[^}]*text-overflow:\s*ellipsis;/s);
+  assert.match(narrowMedia, /\.hi0-act-fullscreen__actions\s*\{[^}]*grid-column:\s*2;/s);
+
+  // 2. Session detail action row wraps cleanly inside narrow panes
+  const msessActionsBlock = sessionCss.match(/\.hi0-msess__actions\s*\{[^}]*\}/s)?.[0] ?? '';
+  assert.match(msessActionsBlock, /display:\s*flex;/);
+  assert.match(msessActionsBlock, /align-items:\s*center;/);
+  assert.match(msessActionsBlock, /flex-wrap:\s*wrap;/);
+  assert.match(msessActionsBlock, /gap:\s*6px;/);
+  assert.match(msessActionsBlock, /flex-shrink:\s*1;/);
+  assert.match(msessActionsBlock, /min-width:\s*0;/);
+  assert.match(msessActionsBlock, /max-width:\s*100%;/);
+
+  // 3. StepReplayModal dialog is height-adaptive with flex stage and non-shrinking controls/filmstrip
+  const replayDialogBlock = sessionCss.match(/\.hi0-msess-replay__dialog\s*\{[^}]*\}/s)?.[0] ?? '';
+  assert.match(replayDialogBlock, /display:\s*flex;/);
+  assert.match(replayDialogBlock, /flex-direction:\s*column;/);
+  assert.match(replayDialogBlock, /max-height:\s*calc\(100vh - 32px\);/);
+  assert.match(replayDialogBlock, /max-height:\s*calc\(100dvh - 32px\);/);
+  assert.match(replayDialogBlock, /overflow-y:\s*auto;/);
+  assert.doesNotMatch(replayDialogBlock, /overflow:\s*hidden;/);
+
+  const replayBodyBlock = sessionCss.match(/\.hi0-msess-replay\s*\{[^}]*\}/s)?.[0] ?? '';
+  assert.match(replayBodyBlock, /flex:\s*1 1 auto;/);
+  assert.match(replayBodyBlock, /min-height:\s*0;/);
+
+  const replayStageBlock = sessionCss.match(/\.hi0-msess-replay__stage\s*\{[^}]*\}/s)?.[0] ?? '';
+  assert.match(replayStageBlock, /flex:\s*1 1 auto;/);
+  assert.match(replayStageBlock, /min-height:\s*0;/);
+  assert.match(replayStageBlock, /max-height:\s*460px;/);
+  assert.doesNotMatch(replayStageBlock, /\bheight:\s*min\(/);
+
+  for (const selector of [
+    '.hi0-msess-replay__header',
+    '.hi0-msess-replay__meta-bar',
+    '.hi0-msess-replay__controls',
+    '.hi0-msess-replay__filmstrip',
+  ]) {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const block = sessionCss.match(new RegExp(`${escaped}\\s*\\{[^}]*\\}`, 's'))?.[0] ?? '';
+    assert.match(block, /flex-shrink:\s*0;/, `${selector} must set flex-shrink: 0`);
+  }
+});
+
