@@ -4,6 +4,7 @@ import {
   Activity,
   ArrowUpRight,
   CalendarClock,
+  ChevronDown,
   ChevronRight,
   FolderOutput,
   PlugZap,
@@ -12,9 +13,11 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { Button, Tooltip } from '../ui';
+import { Button, Checkbox, Tooltip } from '../ui';
 import type { QuickLookOriginRect } from '../components/quick-look-helpers';
 import { ManagedSessionDetailView } from '../managed-agent/ManagedSessionDetailView';
+import { downloadBulkSessionExport } from '../managed-agent/session-export';
+import type { ManagedSessionStatus } from '../managed-agent/types';
 import { useManagedAgent } from '../managed-agent/useManagedAgent';
 import { ManagedQueueScheduleView } from './ManagedQueueScheduleView';
 import { OutputsGalleryView } from './OutputsGalleryView';
@@ -232,8 +235,40 @@ export function Hi0ActivityApp({
   const [queueViewActive, setQueueViewActive] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [taskFilter, setTaskFilter] = useState<'tasks' | 'all'>('tasks');
+  const [statusFilter, setStatusFilter] = useState<
+    'all' | 'active' | 'needs_input' | 'completed' | 'failed'
+  >('all');
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedSessionIds, setSelectedSessionIds] = useState<Set<string>>(() => new Set());
+  const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
+  const [bulkDeleting, setBulkDeleting] = useState(false);
   const [manualCollapsed, setManualCollapsed] = useState<boolean | null>(null);
   const [autoNarrow, setAutoNarrow] = useState(false);
+
+  const STATUS_FILTER_PAGE_SIZE = 50;
+  const STATUS_PILL_MAP: Record<
+    'all' | 'active' | 'needs_input' | 'completed' | 'failed',
+    readonly ManagedSessionStatus[] | null
+  > = useMemo(
+    () => ({
+      all: null,
+      active: ['running'],
+      needs_input: ['waiting_human', 'waiting_question'],
+      completed: ['idle'],
+      failed: ['error', 'cancelled'],
+    }),
+    [],
+  );
+
+  useEffect(() => {
+    const statuses = STATUS_PILL_MAP[statusFilter];
+    void managed.loadSessionsPage({
+      status: statuses,
+      limit: STATUS_FILTER_PAGE_SIZE,
+      offset: 0,
+      append: false,
+    });
+  }, [statusFilter, STATUS_PILL_MAP, managed.loadSessionsPage]);
 
   const [expandedHistoryRuns, setExpandedHistoryRuns] = useState<Record<string, boolean>>({});
   const [expandedDeliverableRuns, setExpandedDeliverableRuns] = useState<Record<string, boolean>>({});
@@ -373,12 +408,50 @@ export function Hi0ActivityApp({
     [enrichedSessions],
   );
 
+  const statusPillCounts = useMemo(() => {
+    const serverCounts = managed.sessionsCountsByStatus;
+    if (serverCounts) {
+      const active = serverCounts.running ?? 0;
+      const needsInput = (serverCounts.waiting_human ?? 0) + (serverCounts.waiting_question ?? 0);
+      const completed = serverCounts.idle ?? 0;
+      const failed = (serverCounts.error ?? 0) + (serverCounts.cancelled ?? 0);
+      return {
+        all: active + needsInput + completed + failed,
+        active,
+        needs_input: needsInput,
+        completed,
+        failed,
+      };
+    }
+    let active = 0;
+    let needsInput = 0;
+    let completed = 0;
+    let failed = 0;
+    for (const s of managed.sessions) {
+      if (s.status === 'running') active += 1;
+      else if (s.status === 'waiting_human' || s.status === 'waiting_question') needsInput += 1;
+      else if (s.status === 'error' || s.status === 'cancelled') failed += 1;
+      else completed += 1;
+    }
+    return {
+      all: managed.sessions.length,
+      active,
+      needs_input: needsInput,
+      completed,
+      failed,
+    };
+  }, [managed.sessions, managed.sessionsCountsByStatus]);
+
   const filteredSessions = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
+    const allowedStatuses = STATUS_PILL_MAP[statusFilter];
+    const statusFiltered = allowedStatuses
+      ? enrichedSessions.filter((item) => allowedStatuses.includes(item.sess.status))
+      : enrichedSessions;
     const base =
-      taskFilter === 'tasks' && substantiveCount > 0
-        ? enrichedSessions.filter((item) => item.substantive)
-        : enrichedSessions;
+      taskFilter === 'tasks' && substantiveCount > 0 && statusFilter === 'all'
+        ? statusFiltered.filter((item) => item.substantive)
+        : statusFiltered;
     if (!q) return base;
     return base.filter(({ sess, displayTitle, linkedOutputs }) => {
       if (displayTitle.toLowerCase().includes(q)) return true;
@@ -390,7 +463,88 @@ export function Hi0ActivityApp({
           (o.title?.toLowerCase().includes(q) ?? false),
       );
     });
-  }, [enrichedSessions, searchQuery, taskFilter, substantiveCount]);
+  }, [enrichedSessions, searchQuery, taskFilter, substantiveCount, statusFilter, STATUS_PILL_MAP]);
+
+  const toggleSelectMode = () => {
+    setSelectMode((prev) => {
+      if (prev) {
+        setSelectedSessionIds(new Set());
+        setConfirmBulkDelete(false);
+      }
+      return !prev;
+    });
+  };
+
+  const toggleSessionSelection = (id: string) => {
+    setConfirmBulkDelete(false);
+    setSelectedSessionIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const visibleSessionIds = useMemo(
+    () => filteredSessions.map((item) => item.sess.id),
+    [filteredSessions],
+  );
+
+  const allVisibleSelected =
+    visibleSessionIds.length > 0 && visibleSessionIds.every((id) => selectedSessionIds.has(id));
+
+  const handleToggleSelectAll = () => {
+    setConfirmBulkDelete(false);
+    if (allVisibleSelected) {
+      setSelectedSessionIds(new Set());
+    } else {
+      setSelectedSessionIds(new Set(visibleSessionIds));
+    }
+  };
+
+  const handleBulkExport = () => {
+    if (selectedSessionIds.size === 0) return;
+    const toExport = managed.sessions
+      .filter((s) => selectedSessionIds.has(s.id))
+      .map((s) => managed.sessionDetails[s.id] ?? s);
+    if (toExport.length === 0) return;
+    downloadBulkSessionExport(toExport, outputsBySession);
+  };
+
+  const handleConfirmBulkDelete = async () => {
+    const ids = Array.from(selectedSessionIds);
+    if (ids.length === 0 || bulkDeleting) return;
+    setBulkDeleting(true);
+    try {
+      const result = await managed.bulkDeleteSessions(ids);
+      const deletedSet = new Set(result.deletedIds);
+      if (managedViewId && deletedSet.has(managedViewId)) {
+        const nextFirst = managed.sessions.find((s) => !deletedSet.has(s.id));
+        setManagedViewId(nextFirst ? nextFirst.id : '__empty__');
+        if (nextFirst) {
+          void managed.selectSession(nextFirst.id);
+        }
+      }
+      setSelectedSessionIds((prev) => {
+        const next = new Set(prev);
+        for (const id of result.deletedIds) next.delete(id);
+        return next;
+      });
+      setConfirmBulkDelete(false);
+    } finally {
+      setBulkDeleting(false);
+    }
+  };
+
+  const handleLoadMoreSessions = () => {
+    if (managed.sessionsLoadingMore || !managed.sessionsHasMore) return;
+    void managed.loadSessionsPage({
+      status: STATUS_PILL_MAP[statusFilter],
+      limit: STATUS_FILTER_PAGE_SIZE,
+      offset: managed.sessions.length,
+      append: true,
+    });
+  };
 
   const groupedSessions = useMemo(() => {
     const buckets: Record<DayBucketId, typeof filteredSessions> = {
@@ -1034,6 +1188,21 @@ export function Hi0ActivityApp({
                 </button>
               </div>
 
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                active={selectMode}
+                className="hi0-act-rail__select-btn"
+                data-active={selectMode ? 'true' : 'false'}
+                aria-pressed={selectMode}
+                onClick={toggleSelectMode}
+              >
+                {selectMode
+                  ? t('activity.historyPanel.doneSelect')
+                  : t('activity.historyPanel.selectMode')}
+              </Button>
+
               <Tooltip content={t('activity.managed.newSession')}>
                 <button
                   type="button"
@@ -1044,6 +1213,46 @@ export function Hi0ActivityApp({
                   <Plus size={14} aria-hidden="true" />
                 </button>
               </Tooltip>
+            </div>
+
+            <div
+              className="hi0-act-rail__status-pills"
+              role="tablist"
+              aria-label={t('activity.historyPanel.statusFilterAria')}
+            >
+              {(
+                [
+                  { id: 'all', label: t('activity.historyPanel.statusAll'), count: statusPillCounts.all },
+                  { id: 'active', label: t('activity.historyPanel.statusActive'), count: statusPillCounts.active },
+                  { id: 'needs_input', label: t('activity.historyPanel.statusNeedsInput'), count: statusPillCounts.needs_input },
+                  { id: 'completed', label: t('activity.historyPanel.statusCompleted'), count: statusPillCounts.completed },
+                  { id: 'failed', label: t('activity.historyPanel.statusFailed'), count: statusPillCounts.failed },
+                ] as const
+              ).map((pill) => {
+                const isSelected = statusFilter === pill.id;
+                return (
+                  <Button
+                    key={pill.id}
+                    type="button"
+                    variant="chip"
+                    size="sm"
+                    active={isSelected}
+                    role="tab"
+                    aria-selected={isSelected}
+                    className="hi0-act-rail__status-pill"
+                    data-active={isSelected ? 'true' : 'false'}
+                    onClick={() => {
+                      setStatusFilter(pill.id);
+                      setConfirmBulkDelete(false);
+                    }}
+                  >
+                    <span>{pill.label}</span>
+                    <span className="hi0-act-rail__status-pill-count tabular-nums">
+                      {pill.count}
+                    </span>
+                  </Button>
+                );
+              })}
             </div>
           </div>
         ) : null}
@@ -1092,11 +1301,54 @@ export function Hi0ActivityApp({
                     const clock = formatClockTime(sess.updatedAt || sess.createdAt, false);
                     const statusKey = isLive
                       ? 'running'
-                      : sess.status === 'error'
+                      : sess.status === 'error' || sess.status === 'cancelled'
                         ? 'error'
                         : linkedOutputs.length > 0
                           ? 'delivered'
                           : 'idle';
+                    const isChecked = selectedSessionIds.has(sess.id);
+
+                    if (selectMode && !railCollapsed) {
+                      return (
+                        <div
+                          key={`task-${sess.id}`}
+                          className="hi0-act-task-row hi0-act-task-row--selectable"
+                          data-active={isActive ? 'true' : 'false'}
+                          data-selected={isChecked ? 'true' : 'false'}
+                          onClick={() => toggleSessionSelection(sess.id)}
+                        >
+                          <span
+                            className="hi0-act-task-row__checkbox-wrap"
+                            onClick={(ev) => ev.stopPropagation()}
+                          >
+                            <Checkbox
+                              className="hi0-act-task-row__checkbox"
+                              checked={isChecked}
+                              aria-label={t('activity.historyPanel.selectTaskAria', {
+                                title: displayTitle,
+                              })}
+                              onCheckedChange={() => toggleSessionSelection(sess.id)}
+                            />
+                          </span>
+
+                          <span className="hi0-act-task-row__dot-wrap" aria-hidden="true">
+                            <span className="hi0-act-task-row__dot" data-status={statusKey} />
+                          </span>
+
+                          <span className="hi0-act-task-row__content">
+                            <span className="hi0-act-task-row__title">{displayTitle}</span>
+                            <span className="hi0-act-task-row__sub">
+                              {clock ? <span>{clock}</span> : null}
+                              {linkedOutputs.length > 0 ? (
+                                <span className="hi0-act-task-row__outs tabular-nums">
+                                  {tp('activity.run.deliverables', linkedOutputs.length)}
+                                </span>
+                              ) : null}
+                            </span>
+                          </span>
+                        </div>
+                      );
+                    }
 
                     return (
                       <button
@@ -1146,9 +1398,29 @@ export function Hi0ActivityApp({
               ))
             ) : !railCollapsed ? (
               <div className="hi0-act-rail__empty">
-                {searchQuery.trim()
+                {searchQuery.trim() || statusFilter !== 'all'
                   ? t('activity.historyPanel.noMatch')
                   : t('activity.historyPanel.emptyTasks')}
+              </div>
+            ) : null}
+
+            {!railCollapsed && managed.sessionsHasMore ? (
+              <div className="hi0-act-rail__load-more-wrap">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="hi0-act-rail__load-more"
+                  disabled={managed.sessionsLoadingMore}
+                  onClick={handleLoadMoreSessions}
+                >
+                  <span>
+                    {managed.sessionsLoadingMore
+                      ? t('activity.historyPanel.loadingMore')
+                      : t('activity.historyPanel.loadMore')}
+                  </span>
+                  <ChevronDown size={14} aria-hidden="true" />
+                </Button>
               </div>
             ) : null}
 
@@ -1197,6 +1469,86 @@ export function Hi0ActivityApp({
             ) : null}
           </nav>
         </LayoutGroup>
+
+        {selectMode && !railCollapsed ? (
+          <div className="hi0-act-rail__bulk-bar" role="region" aria-live="polite">
+            {confirmBulkDelete ? (
+              <div className="hi0-act-rail__bulk-confirm">
+                <span className="hi0-act-rail__bulk-count tabular-nums">
+                  {t('activity.historyPanel.bulkDeleteConfirmPrompt', {
+                    count: selectedSessionIds.size,
+                  })}
+                </span>
+                <div className="hi0-act-rail__bulk-actions">
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    className="hi0-act-rail__bulk-btn"
+                    disabled={bulkDeleting}
+                    onClick={() => setConfirmBulkDelete(false)}
+                  >
+                    {t('activity.historyPanel.bulkDeleteCancel')}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="danger"
+                    size="sm"
+                    className="hi0-act-rail__bulk-btn hi0-act-rail__bulk-btn--danger"
+                    disabled={bulkDeleting}
+                    onClick={() => void handleConfirmBulkDelete()}
+                  >
+                    {t('activity.historyPanel.bulkDeleteConfirm')}
+                  </Button>
+                </div>
+              </div>
+            ) : (
+              <div className="hi0-act-rail__bulk-row">
+                <div className="hi0-act-rail__bulk-meta">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="hi0-act-rail__bulk-link"
+                    disabled={visibleSessionIds.length === 0}
+                    onClick={handleToggleSelectAll}
+                  >
+                    {allVisibleSelected
+                      ? t('activity.historyPanel.deselectAll')
+                      : t('activity.historyPanel.selectAll')}
+                  </Button>
+                  <span className="hi0-act-rail__bulk-count tabular-nums">
+                    {t('activity.historyPanel.selectedCount', {
+                      count: selectedSessionIds.size,
+                    })}
+                  </span>
+                </div>
+                <div className="hi0-act-rail__bulk-actions">
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    className="hi0-act-rail__bulk-btn"
+                    disabled={selectedSessionIds.size === 0}
+                    onClick={handleBulkExport}
+                  >
+                    {t('activity.historyPanel.bulkExport')}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="danger"
+                    size="sm"
+                    className="hi0-act-rail__bulk-btn hi0-act-rail__bulk-btn--danger"
+                    disabled={selectedSessionIds.size === 0}
+                    onClick={() => setConfirmBulkDelete(true)}
+                  >
+                    {t('activity.historyPanel.bulkDelete')}
+                  </Button>
+                </div>
+              </div>
+            )}
+          </div>
+        ) : null}
       </m.aside>
 
       <section

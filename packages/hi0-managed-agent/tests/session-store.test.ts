@@ -2419,3 +2419,92 @@ test('ManagedSessionStore FTS5 queries use indexed rowid lookups instead of unin
     store.close();
   }
 });
+
+test('ManagedSessionStore.listSessions and listSessionsPage support status filtering, offset pagination, and countsByStatus', () => {
+  const rootDir = mkdtempSync(join(tmpdir(), 'hi0-session-store-paging-'));
+  const store = new ManagedSessionStore({ dbPath: join(rootDir, 'managed.sqlite') });
+  try {
+    const s1 = store.createSession({ title: 'S1 idle' });
+    const s2 = store.createSession({ title: 'S2 running' });
+    const s3 = store.createSession({ title: 'S3 waiting human' });
+    const s4 = store.createSession({ title: 'S4 waiting question' });
+    const s5 = store.createSession({ title: 'S5 error' });
+    const s6 = store.createSession({ title: 'S6 cancelled' });
+    const s7 = store.createSession({ title: 'S7 idle' });
+
+    store.updateSession(s1.id, { status: 'idle' });
+    store.updateSession(s2.id, { status: 'running' });
+    store.updateSession(s3.id, { status: 'waiting_human' });
+    store.updateSession(s4.id, { status: 'waiting_question' });
+    store.updateSession(s5.id, { status: 'error' });
+    store.updateSession(s6.id, { status: 'cancelled' });
+    store.updateSession(s7.id, { status: 'idle' });
+
+    // Page 1 of all sessions
+    const page1 = store.listSessionsPage({ limit: 3, offset: 0 });
+    assert.equal(page1.sessions.length, 3);
+    assert.equal(page1.total, 7);
+    assert.equal(page1.hasMore, true);
+    assert.deepEqual(page1.countsByStatus, {
+      idle: 2,
+      running: 1,
+      waiting_human: 1,
+      waiting_question: 1,
+      cancelled: 1,
+      error: 1,
+    });
+
+    // Page 2 and Page 3
+    const page2 = store.listSessionsPage({ limit: 3, offset: 3 });
+    assert.equal(page2.sessions.length, 3);
+    assert.equal(page2.hasMore, true);
+    const page3 = store.listSessionsPage({ limit: 3, offset: 6 });
+    assert.equal(page3.sessions.length, 1);
+    assert.equal(page3.hasMore, false);
+
+    const allPagedIds = [
+      ...page1.sessions.map((s) => s.id),
+      ...page2.sessions.map((s) => s.id),
+      ...page3.sessions.map((s) => s.id),
+    ];
+    assert.equal(new Set(allPagedIds).size, 7);
+
+    // Filter by multiple statuses (Needs Input: waiting_human, waiting_question)
+    const waitingPage = store.listSessionsPage({
+      statuses: ['waiting_human', 'waiting_question'],
+      limit: 10,
+      offset: 0,
+    });
+    assert.equal(waitingPage.total, 2);
+    assert.equal(waitingPage.hasMore, false);
+    assert.deepEqual(
+      waitingPage.sessions.map((s) => s.id).sort(),
+      [s3.id, s4.id].sort(),
+    );
+    // countsByStatus still reports counts across all statuses
+    assert.equal(waitingPage.countsByStatus.idle, 2);
+    assert.equal(waitingPage.countsByStatus.error, 1);
+
+    // Filter by Failed (error, cancelled) with pagination
+    const failedPage1 = store.listSessionsPage({
+      statuses: ['error', 'cancelled'],
+      limit: 1,
+      offset: 0,
+    });
+    assert.equal(failedPage1.sessions.length, 1);
+    assert.equal(failedPage1.total, 2);
+    assert.equal(failedPage1.hasMore, true);
+
+    const failedPage2 = store.listSessionsPage({
+      statuses: ['error', 'cancelled'],
+      limit: 1,
+      offset: 1,
+    });
+    assert.equal(failedPage2.sessions.length, 1);
+    assert.equal(failedPage2.hasMore, false);
+    assert.notEqual(failedPage1.sessions[0]!.id, failedPage2.sessions[0]!.id);
+  } finally {
+    store.close();
+    rmSync(rootDir, { recursive: true, force: true });
+  }
+});

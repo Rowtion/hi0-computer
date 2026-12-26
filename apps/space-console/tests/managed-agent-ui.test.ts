@@ -3534,3 +3534,139 @@ test('Act 0 onboarding exposes multi-provider selector, Gemini fast path, keyles
   resetManagedAgentStoreForTest();
 });
 
+test('loadSessionsPage and bulkDeleteSessions paginate, filter by status, and clear deleted session state atomically', async () => {
+  const {
+    bulkDeleteSessions,
+    getManagedAgentSnapshot,
+    loadSessionsPage,
+    resetManagedAgentStoreForTest,
+  } = await import('../src/managed-agent/useManagedAgent');
+
+  resetManagedAgentStoreForTest();
+
+  const seenUrls: string[] = [];
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    seenUrls.push(url);
+    if (url.startsWith('/api/managed/sessions?')) {
+      const parsed = new URL(url, 'http://127.0.0.1');
+      const offset = Number(parsed.searchParams.get('offset') ?? '0');
+      const status = parsed.searchParams.get('status');
+      if (offset === 0 && !status) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            activeSessionId: 's1',
+            total: 3,
+            hasMore: true,
+            countsByStatus: {
+              idle: 2,
+              running: 1,
+              waiting_human: 0,
+              waiting_question: 0,
+              cancelled: 0,
+              error: 0,
+            },
+            sessions: [
+              {
+                id: 's1',
+                agentId: 'default-operator',
+                title: 'Run 1',
+                status: 'running',
+                provider: 'anthropic',
+                model: 'claude-sonnet-5-5',
+                createdAt: 100,
+                updatedAt: 300,
+              },
+              {
+                id: 's2',
+                agentId: 'default-operator',
+                title: 'Run 2',
+                status: 'idle',
+                provider: 'anthropic',
+                model: 'claude-sonnet-5-5',
+                createdAt: 100,
+                updatedAt: 200,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (offset === 2) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            activeSessionId: 's1',
+            total: 3,
+            hasMore: false,
+            countsByStatus: {
+              idle: 2,
+              running: 1,
+              waiting_human: 0,
+              waiting_question: 0,
+              cancelled: 0,
+              error: 0,
+            },
+            sessions: [
+              {
+                id: 's3',
+                agentId: 'default-operator',
+                title: 'Run 3',
+                status: 'idle',
+                provider: 'anthropic',
+                model: 'claude-sonnet-5-5',
+                createdAt: 100,
+                updatedAt: 100,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+    }
+    if (url === '/api/managed/sessions/bulk-delete' && init?.method === 'POST') {
+      return new Response(
+        JSON.stringify({ ok: true, deletedIds: ['s1', 's3'], failedIds: ['missing'] }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    return new Response(JSON.stringify({ ok: false }), { status: 404 });
+  };
+
+  // Load page 1
+  const page1 = await loadSessionsPage({ limit: 2, offset: 0, append: false, fetchImpl: mockFetch });
+  assert.ok(page1);
+  assert.equal(page1.sessions.length, 2);
+  assert.equal(getManagedAgentSnapshot().sessionsHasMore, true);
+  assert.equal(getManagedAgentSnapshot().sessionsCountsByStatus?.running, 1);
+
+  // Append page 2
+  const page2 = await loadSessionsPage({ limit: 2, offset: 2, append: true, fetchImpl: mockFetch });
+  assert.ok(page2);
+  assert.deepEqual(
+    getManagedAgentSnapshot().sessions.map((s) => s.id),
+    ['s1', 's2', 's3'],
+  );
+  assert.equal(getManagedAgentSnapshot().sessionsHasMore, false);
+
+  // Bulk delete s1 and s3
+  const bulk = await bulkDeleteSessions(['s1', 's3', 'missing'], mockFetch);
+  assert.equal(bulk.ok, true);
+  assert.deepEqual(bulk.deletedIds, ['s1', 's3']);
+  assert.deepEqual(bulk.failedIds, ['missing']);
+
+  const snapAfter = getManagedAgentSnapshot();
+  assert.deepEqual(
+    snapAfter.sessions.map((s) => s.id),
+    ['s2'],
+  );
+  assert.equal(snapAfter.sessionsCountsByStatus?.running, 0);
+  assert.equal(snapAfter.sessionsCountsByStatus?.idle, 1);
+  assert.equal(snapAfter.sessionsTotal, 1);
+  assert.ok(seenUrls.some((u) => u.includes('/api/managed/sessions?limit=2')));
+  assert.ok(seenUrls.some((u) => u.includes('offset=2')));
+
+  resetManagedAgentStoreForTest();
+});
+

@@ -50,40 +50,41 @@ import {
   type SharedCapabilityRegistry,
   type UiSynthesisProgressEvent,
 } from '@hi0/managed-agent';
-import type {
-  HubServerEvent,
-  ManagedAgentStatusResponse,
-  ManagedAskResponse,
-  ManagedCatalogResponse,
-  ManagedCustomProfileId,
-  ManagedCustomProfileUpsert,
-  ManagedCustomRelayProfile,
-  ManagedEffortMode,
-  ManagedInputMode,
-  ManagedMessage,
-  ManagedModelInfo,
-  ManagedProviderId,
-  ManagedProviderModelsResponse,
-  ManagedProviderPreset,
-  ManagedProviderPublicConfig,
-  ManagedProviderTestStage,
-  ManagedQueuedTask,
-  ManagedQueuedTaskStatus,
-  ManagedQueueSnapshot,
-  ManagedQuestionItem,
-  ManagedQuestionRequest,
-  ManagedRelayProtocol,
-  ManagedSessionBudget,
-  ManagedSessionDetail,
-  ManagedSessionEvent,
-  ManagedSessionStatus,
-  ManagedSessionSummary,
-  ManagedTaskPriority,
-  ManagedTaskSchedule,
-  ManagedToolTrace,
-  ManagedTurnUsage,
-  McpToolName,
-  ToolResponse,
+import {
+  MANAGED_SESSION_STATUSES,
+  type HubServerEvent,
+  type ManagedAgentStatusResponse,
+  type ManagedAskResponse,
+  type ManagedCatalogResponse,
+  type ManagedCustomProfileId,
+  type ManagedCustomProfileUpsert,
+  type ManagedCustomRelayProfile,
+  type ManagedEffortMode,
+  type ManagedInputMode,
+  type ManagedMessage,
+  type ManagedModelInfo,
+  type ManagedProviderId,
+  type ManagedProviderModelsResponse,
+  type ManagedProviderPreset,
+  type ManagedProviderPublicConfig,
+  type ManagedProviderTestStage,
+  type ManagedQueuedTask,
+  type ManagedQueuedTaskStatus,
+  type ManagedQueueSnapshot,
+  type ManagedQuestionItem,
+  type ManagedQuestionRequest,
+  type ManagedRelayProtocol,
+  type ManagedSessionBudget,
+  type ManagedSessionDetail,
+  type ManagedSessionEvent,
+  type ManagedSessionStatus,
+  type ManagedSessionSummary,
+  type ManagedTaskPriority,
+  type ManagedTaskSchedule,
+  type ManagedToolTrace,
+  type ManagedTurnUsage,
+  type McpToolName,
+  type ToolResponse,
 } from '@hi0/protocol';
 import {
   ManagedTaskScheduler,
@@ -343,6 +344,16 @@ export interface ManagedAgentBackend {
   completeOAuth(input: ManagedOAuthCompleteInput): Promise<ManagedOAuthCompleteResult>;
   logoutOAuth(providerId: ManagedOAuthProviderId): Promise<ManagedProviderPublicConfig>;
   listSessions(limit?: number): ManagedSessionSummary[];
+  listSessionsPage?(options?: {
+    limit?: number;
+    offset?: number;
+    statuses?: readonly ManagedSessionStatus[];
+  }): {
+    sessions: ManagedSessionSummary[];
+    total: number;
+    hasMore: boolean;
+    countsByStatus: Record<ManagedSessionStatus, number>;
+  };
   getActiveSession(): ManagedSessionSummary | null;
   createSession(input?: {
     title?: string;
@@ -653,10 +664,21 @@ export interface ManagedAgentHost {
     providerId: ManagedOAuthProviderId;
     config: ManagedProviderPublicConfig;
   }>;
-  listSessions(limit?: number): {
+  listSessions(
+    limitOrOptions?:
+      | number
+      | {
+          limit?: number;
+          offset?: number;
+          statuses?: readonly ManagedSessionStatus[];
+        },
+  ): {
     ok: true;
     sessions: ManagedSessionSummary[];
     activeSessionId: string | null;
+    total: number;
+    hasMore: boolean;
+    countsByStatus: Record<ManagedSessionStatus, number>;
   };
   createSession(input?: {
     title?: string;
@@ -1881,9 +1903,35 @@ function createDefaultInMemoryBackend(
     ...sharedProviderOps,
     listSessions(limit = 50) {
       const ordered = Array.from(sessions.values())
-        .sort((a, b) => b.updatedAt - a.updatedAt)
-        .slice(0, Math.max(1, Math.min(200, limit)));
+        .sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt)
+        .slice(0, Math.max(1, Math.min(200, Math.floor(limit))));
       return ordered.map(toSummary);
+    },
+    listSessionsPage(options) {
+      const limit = Math.max(1, Math.min(200, Math.floor(options?.limit ?? 50)));
+      const offset = Math.max(0, Math.floor(options?.offset ?? 0));
+      const statusSet =
+        options?.statuses && options.statuses.length > 0 ? new Set(options.statuses) : null;
+      const countsByStatus = Object.fromEntries(
+        MANAGED_SESSION_STATUSES.map((s) => [s, 0]),
+      ) as Record<ManagedSessionStatus, number>;
+      const all = Array.from(sessions.values());
+      for (const s of all) {
+        if (Object.prototype.hasOwnProperty.call(countsByStatus, s.status)) {
+          countsByStatus[s.status] += 1;
+        }
+      }
+      const filtered = (statusSet ? all.filter((s) => statusSet.has(s.status)) : all).sort(
+        (a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt,
+      );
+      const total = filtered.length;
+      const page = filtered.slice(offset, offset + limit).map(toSummary);
+      return {
+        sessions: page,
+        total,
+        hasMore: offset + page.length < total,
+        countsByStatus,
+      };
     },
     getActiveSession() {
       if (activeSessionId) {
@@ -4033,12 +4081,45 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
         config,
       };
     },
-    listSessions(limit) {
+    listSessions(limitOrOptions) {
       const active = backend.getActiveSession();
+      const opts =
+        typeof limitOrOptions === 'number'
+          ? { limit: limitOrOptions }
+          : (limitOrOptions ?? {});
+      if (backend.listSessionsPage) {
+        const page = backend.listSessionsPage(opts);
+        return {
+          ok: true,
+          sessions: page.sessions,
+          activeSessionId: active?.id ?? null,
+          total: page.total,
+          hasMore: page.hasMore,
+          countsByStatus: page.countsByStatus,
+        };
+      }
+      const limit = Math.max(1, Math.min(200, Math.floor(opts.limit ?? 50)));
+      const offset = Math.max(0, Math.floor(opts.offset ?? 0));
+      const all = backend.listSessions(200);
+      const countsByStatus = Object.fromEntries(
+        MANAGED_SESSION_STATUSES.map((s) => [s, 0]),
+      ) as Record<ManagedSessionStatus, number>;
+      for (const s of all) {
+        if (Object.prototype.hasOwnProperty.call(countsByStatus, s.status)) {
+          countsByStatus[s.status] += 1;
+        }
+      }
+      const statusSet =
+        opts.statuses && opts.statuses.length > 0 ? new Set(opts.statuses) : null;
+      const filtered = statusSet ? all.filter((s) => statusSet.has(s.status)) : all;
+      const slice = filtered.slice(offset, offset + limit);
       return {
         ok: true,
-        sessions: backend.listSessions(limit),
+        sessions: slice,
         activeSessionId: active?.id ?? null,
+        total: filtered.length,
+        hasMore: offset + slice.length < filtered.length,
+        countsByStatus,
       };
     },
     createSession(input) {

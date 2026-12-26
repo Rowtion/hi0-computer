@@ -1116,6 +1116,10 @@ export function createDurableManagedAgentBackend(
       return store.listSessions({ limit });
     },
 
+    listSessionsPage(options) {
+      return store.listSessionsPage(options);
+    },
+
     getActiveSession() {
       return store.getActiveSession();
     },

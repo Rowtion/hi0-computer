@@ -7,6 +7,7 @@ import {
   type DesktopCustomizationPatch,
 } from '@hi0/managed-agent';
 import {
+  MANAGED_SESSION_STATUSES,
   MANAGED_TASK_PRIORITIES,
   type ManagedEffortMode,
   type ManagedInputMode,
@@ -15,6 +16,7 @@ import {
   type ManagedRelayProtocol,
   type ManagedScheduleMisfirePolicy,
   type ManagedSessionEvent,
+  type ManagedSessionStatus,
   type ManagedTaskPriority,
   type ManagedTaskScheduleStatus,
   type ManagedTaskScheduleType,
@@ -37,6 +39,8 @@ const VALID_INPUT_MODES = new Set<ManagedInputMode>([
   'ask',
 ]);
 const VALID_PRIORITIES = new Set<string>(MANAGED_TASK_PRIORITIES);
+const VALID_SESSION_STATUSES = new Set<string>(MANAGED_SESSION_STATUSES);
+const MAX_BULK_DELETE_SESSION_IDS = 100;
 
 function parsePriorityInput(raw: unknown): ManagedTaskPriority | undefined {
   if (raw === undefined || raw === null || raw === '') return undefined;
@@ -698,10 +702,120 @@ export function createManagedAgentRouteController(
 
     // GET /api/managed/sessions
     if (method === 'GET' && pathname === '/api/managed/sessions') {
-      const rawLimit = Number(url.searchParams.get('limit'));
+      const rawLimitParam = url.searchParams.get('limit');
+      const rawLimit = rawLimitParam !== null ? Number(rawLimitParam) : NaN;
       const limit =
         Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(200, Math.floor(rawLimit)) : undefined;
-      sendJson(res, 200, host.listSessions(limit));
+
+      let offset: number | undefined;
+      if (url.searchParams.has('offset')) {
+        const rawOffsetStr = (url.searchParams.get('offset') ?? '').trim();
+        if (rawOffsetStr !== '') {
+          const parsedOffset = Number(rawOffsetStr);
+          if (!Number.isFinite(parsedOffset) || !Number.isInteger(parsedOffset) || parsedOffset < 0) {
+            sendJson(res, 400, {
+              ok: false,
+              code: 'INVALID_OFFSET',
+              error: 'offset must be a non-negative integer.',
+            });
+            return true;
+          }
+          offset = parsedOffset;
+        }
+      }
+
+      let statuses: ManagedSessionStatus[] | undefined;
+      if (url.searchParams.has('status')) {
+        const rawStatusStr = (url.searchParams.get('status') ?? '').trim();
+        if (rawStatusStr !== '') {
+          const tokens = rawStatusStr
+            .split(',')
+            .map((tok) => tok.trim())
+            .filter((tok) => tok.length > 0);
+          const invalid = tokens.filter((tok) => !VALID_SESSION_STATUSES.has(tok));
+          if (invalid.length > 0) {
+            sendJson(res, 400, {
+              ok: false,
+              code: 'INVALID_STATUS',
+              error: `Unsupported session status: ${invalid.join(', ')}. Expected one of: ${MANAGED_SESSION_STATUSES.join(', ')}.`,
+            });
+            return true;
+          }
+          if (tokens.length > 0) {
+            statuses = Array.from(new Set(tokens)) as ManagedSessionStatus[];
+          }
+        }
+      }
+
+      sendJson(
+        res,
+        200,
+        host.listSessions({
+          ...(limit !== undefined ? { limit } : {}),
+          ...(offset !== undefined ? { offset } : {}),
+          ...(statuses ? { statuses } : {}),
+        }),
+      );
+      return true;
+    }
+
+    // POST /api/managed/sessions/bulk-delete
+    if (method === 'POST' && pathname === '/api/managed/sessions/bulk-delete') {
+      try {
+        const body = await readJsonBody(req);
+        if (!Array.isArray(body.sessionIds)) {
+          sendJson(res, 400, {
+            ok: false,
+            code: 'INVALID_SESSION_IDS',
+            error: 'sessionIds must be an array of session ID strings.',
+          });
+          return true;
+        }
+        if (body.sessionIds.length > MAX_BULK_DELETE_SESSION_IDS) {
+          sendJson(res, 400, {
+            ok: false,
+            code: 'TOO_MANY_SESSION_IDS',
+            error: `Cannot delete more than ${MAX_BULK_DELETE_SESSION_IDS} sessions at once.`,
+          });
+          return true;
+        }
+        const uniqueIds: string[] = [];
+        const seen = new Set<string>();
+        for (const rawId of body.sessionIds) {
+          if (typeof rawId !== 'string' || !rawId.trim()) {
+            sendJson(res, 400, {
+              ok: false,
+              code: 'INVALID_SESSION_IDS',
+              error: 'Each sessionId must be a non-empty string.',
+            });
+            return true;
+          }
+          const trimmed = rawId.trim();
+          if (!seen.has(trimmed)) {
+            seen.add(trimmed);
+            uniqueIds.push(trimmed);
+          }
+        }
+
+        const deletedIds: string[] = [];
+        const failedIds: string[] = [];
+        for (const id of uniqueIds) {
+          try {
+            const deleted = await host.deleteSession(id);
+            if (deleted) {
+              deletedIds.push(id);
+            } else {
+              failedIds.push(id);
+            }
+          } catch {
+            failedIds.push(id);
+          }
+        }
+
+        sendJson(res, 200, { ok: true, deletedIds, failedIds });
+      } catch (err) {
+        sendErrorFromException(sendJson, res, err);
+      }
       return true;
     }
 

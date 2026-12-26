@@ -2405,4 +2405,156 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
     assert.equal(fullStatusRes.status, 200);
     assert.equal(getStatusCalls, 1);
   });
+
+  it('supports status filtering, offset pagination, countsByStatus, validation, and bulk delete', async () => {
+    const dataDir = makeTempDir('sessions-filter-bulk-data');
+    const workspaceDir = makeTempDir('sessions-filter-bulk-ws');
+
+    // Pre-seed SQLite store with sessions across statuses (idle, error, cancelled)
+    const { ManagedSessionStore } = await import('@hi0/managed-agent');
+    const dbPath = join(dataDir, 'managed-agent.sqlite');
+    const seedStore = new ManagedSessionStore({ dbPath });
+    const s1 = seedStore.createSession({ title: 'Task 1 idle' });
+    const s2 = seedStore.createSession({ title: 'Task 2 idle' });
+    const s3 = seedStore.createSession({ title: 'Task 3 idle' });
+    const s4 = seedStore.createSession({ title: 'Task 4 error' });
+    const s5 = seedStore.createSession({ title: 'Task 5 cancelled' });
+    seedStore.updateSession(s4.id, { status: 'error' });
+    seedStore.updateSession(s5.id, { status: 'cancelled' });
+    const createdIds = [s1.id, s2.id, s3.id, s4.id, s5.id];
+    seedStore.close();
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: dataDir,
+      workspaceDir,
+      hostBrowser: null,
+      managedAgentBackend: (ctx) => createDurableManagedAgentBackend(ctx, { dbPath }),
+      vm: {
+        status: async () => makeMockVmStatus(workspaceDir),
+      } as never,
+    });
+    closers.push(() => hub.close());
+
+    const authHeaders = {
+      'X-Hi0-Session-Token': hub.sessionToken,
+      'Content-Type': 'application/json',
+    };
+
+    // 1. Paginate all sessions with limit=2, offset=0, 2, 4
+    const page1Res = await fetch(`${hub.url}/api/managed/sessions?limit=2&offset=0`, {
+      headers: authHeaders,
+    });
+    assert.equal(page1Res.status, 200);
+    const page1 = (await page1Res.json()) as {
+      ok: boolean;
+      sessions: Array<{ id: string; status: string }>;
+      total: number;
+      hasMore: boolean;
+      countsByStatus: Record<string, number>;
+    };
+    assert.equal(page1.ok, true);
+    assert.equal(page1.sessions.length, 2);
+    assert.equal(page1.total, 5);
+    assert.equal(page1.hasMore, true);
+    assert.equal(page1.countsByStatus.idle, 3);
+    assert.equal(page1.countsByStatus.error, 1);
+    assert.equal(page1.countsByStatus.cancelled, 1);
+
+    const page2Res = await fetch(`${hub.url}/api/managed/sessions?limit=2&offset=2`, {
+      headers: authHeaders,
+    });
+    assert.equal(page2Res.status, 200);
+    const page2 = (await page2Res.json()) as {
+      sessions: Array<{ id: string }>;
+      hasMore: boolean;
+    };
+    assert.equal(page2.sessions.length, 2);
+    assert.equal(page2.hasMore, true);
+
+    const page3Res = await fetch(`${hub.url}/api/managed/sessions?limit=2&offset=4`, {
+      headers: authHeaders,
+    });
+    assert.equal(page3Res.status, 200);
+    const page3 = (await page3Res.json()) as {
+      sessions: Array<{ id: string }>;
+      hasMore: boolean;
+    };
+    assert.equal(page3.sessions.length, 1);
+    assert.equal(page3.hasMore, false);
+
+    // 2. Status filter: status=error,cancelled
+    const failedRes = await fetch(`${hub.url}/api/managed/sessions?status=error,cancelled`, {
+      headers: authHeaders,
+    });
+    assert.equal(failedRes.status, 200);
+    const failedBody = (await failedRes.json()) as {
+      sessions: Array<{ id: string; status: string }>;
+      total: number;
+      hasMore: boolean;
+      countsByStatus: Record<string, number>;
+    };
+    assert.equal(failedBody.total, 2);
+    assert.equal(failedBody.sessions.length, 2);
+    assert.equal(failedBody.hasMore, false);
+    assert.ok(failedBody.sessions.every((s) => s.status === 'error' || s.status === 'cancelled'));
+    assert.equal(failedBody.countsByStatus.idle, 3);
+
+    // 3. Invalid status returns HTTP 400
+    const badStatusRes = await fetch(`${hub.url}/api/managed/sessions?status=idle,not_a_status`, {
+      headers: authHeaders,
+    });
+    assert.equal(badStatusRes.status, 400);
+    const badStatusBody = (await badStatusRes.json()) as { ok: boolean; code: string };
+    assert.equal(badStatusBody.ok, false);
+    assert.equal(badStatusBody.code, 'INVALID_STATUS');
+
+    // 4. Negative offset returns HTTP 400
+    const badOffsetRes = await fetch(`${hub.url}/api/managed/sessions?offset=-5`, {
+      headers: authHeaders,
+    });
+    assert.equal(badOffsetRes.status, 400);
+    const badOffsetBody = (await badOffsetRes.json()) as { ok: boolean; code: string };
+    assert.equal(badOffsetBody.ok, false);
+    assert.equal(badOffsetBody.code, 'INVALID_OFFSET');
+
+    // 5. Bulk delete with partial failure (2 valid IDs + 1 missing ID + 1 duplicate)
+    const bulkRes = await fetch(`${hub.url}/api/managed/sessions/bulk-delete`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        sessionIds: [createdIds[0], createdIds[3], 'wrun_nonexistent_id', createdIds[0]],
+      }),
+    });
+    assert.equal(bulkRes.status, 200);
+    const bulkBody = (await bulkRes.json()) as {
+      ok: boolean;
+      deletedIds: string[];
+      failedIds: string[];
+    };
+    assert.equal(bulkBody.ok, true);
+    assert.deepEqual(bulkBody.deletedIds, [createdIds[0], createdIds[3]]);
+    assert.deepEqual(bulkBody.failedIds, ['wrun_nonexistent_id']);
+
+    // Verify remaining count
+    const afterBulkRes = await fetch(`${hub.url}/api/managed/sessions`, { headers: authHeaders });
+    const afterBulk = (await afterBulkRes.json()) as { total: number; countsByStatus: Record<string, number> };
+    assert.equal(afterBulk.total, 3);
+    assert.equal(afterBulk.countsByStatus.idle, 2);
+    assert.equal(afterBulk.countsByStatus.error, 0);
+    assert.equal(afterBulk.countsByStatus.cancelled, 1);
+
+    // 6. Bulk delete > 100 IDs returns HTTP 400
+    const tooManyRes = await fetch(`${hub.url}/api/managed/sessions/bulk-delete`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        sessionIds: Array.from({ length: 101 }, (_, idx) => `wrun_${idx}`),
+      }),
+    });
+    assert.equal(tooManyRes.status, 400);
+    const tooManyBody = (await tooManyRes.json()) as { ok: boolean; code: string };
+    assert.equal(tooManyBody.ok, false);
+    assert.equal(tooManyBody.code, 'TOO_MANY_SESSION_IDS');
+  });
 });
