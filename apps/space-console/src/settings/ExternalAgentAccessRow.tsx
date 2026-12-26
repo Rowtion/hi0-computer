@@ -1,18 +1,20 @@
-import { Check, ChevronDown, Code2, Copy, FileJson, Link2, LoaderCircle, PlugZap } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Check, ChevronDown, ChevronRight, Code2, Copy, FileJson, Link2, LoaderCircle, Lock, PlugZap } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { TechnicalDetailsDisclosure } from '../components/TechnicalDetailsDisclosure';
 import { useI18n } from '../i18n';
 import { useCopyFeedback } from '../lib/clipboard';
 import { formatUserError, type FormattedUserError } from '../lib/error-format';
 import { hubFetch } from '../lib/hub-auth';
+import { resolveBuiltinClientState } from '../onboarding/ai-agents';
 import {
   applyMcpClientsPayload,
   cachePendingCustomToken,
   getPendingCustomToken,
   useMcpClientsLease,
   type McpOsUser,
+  type McpOsUserPermissions,
 } from '../stores/mcp-clients-store';
-import { Badge, Button, DropdownMenu, Switch, useLiveAnnouncer } from '../ui';
+import { Badge, Button, DisclosureButton, DropdownMenu, SegmentedControl, Switch, useLiveAnnouncer } from '../ui';
 import { buildAuthenticatedMcpSnippet, type SettingsMcpSnippetFormat } from './mcp-snippet';
 
 export interface ExternalAgentAccessRowProps {
@@ -36,9 +38,53 @@ interface UserTokenResponse {
   error?: string;
 }
 
+interface UserPermissionsResponse {
+  ok?: boolean;
+  user?: McpOsUser;
+  users?: McpOsUser[];
+  error?: string;
+}
+
+type ClientTrustLevel = 'collaborator' | 'readonly';
+
+interface EffectiveClientPermissions extends McpOsUserPermissions {
+  trustLevel: ClientTrustLevel;
+  systemAdmin: false;
+}
+
+interface McpClientPermissionRow {
+  id: string;
+  displayName: string;
+  status: 'connected' | 'awaiting_handshake';
+  user: McpOsUser;
+}
+
 const DEFAULT_LOCAL_MCP_ENDPOINT = 'http://127.0.0.1:1108/mcp';
 const SETTINGS_MCP_USER_ID = 'settings-mcp';
 const SETTINGS_MCP_DISPLAY_NAME = 'Manual MCP Client';
+
+function resolveUserPermissions(user: McpOsUser): EffectiveClientPermissions {
+  const isReadonly =
+    user.readonly === true ||
+    user.trustLevel === 'readonly' ||
+    (user.permissions !== undefined &&
+      user.permissions.desktopControl === false &&
+      user.permissions.shellExec === false);
+  if (isReadonly) {
+    return {
+      trustLevel: 'readonly',
+      desktopControl: false,
+      shellExec: false,
+      systemAdmin: false,
+    };
+  }
+  return {
+    trustLevel: 'collaborator',
+    desktopControl: user.permissions?.desktopControl !== false,
+    shellExec: user.permissions?.shellExec !== false,
+    systemAdmin: false,
+  };
+}
 
 export function ExternalAgentAccessRow({
   active,
@@ -53,8 +99,49 @@ export function ExternalAgentAccessRow({
   const [provisioning, setProvisioning] = useState(false);
   const { copied, copy } = useCopyFeedback(1600);
   const [error, setError] = useState<FormattedUserError | null>(null);
+  const [clientsExpanded, setClientsExpanded] = useState(true);
+  const [optimisticPerms, setOptimisticPerms] = useState<Record<string, EffectiveClientPermissions>>({});
+  const [savingClients, setSavingClients] = useState<Record<string, boolean>>({});
+  const [clientErrors, setClientErrors] = useState<Record<string, FormattedUserError>>({});
   const pendingUserIdRef = useRef<string | null>(null);
   const mcpStore = useMcpClientsLease(active && enabled);
+  const clientRows = useMemo<McpClientPermissionRow[]>(() => {
+    const userById = new Map<string, McpOsUser>();
+    for (const u of mcpStore.users) {
+      userById.set(u.id, u);
+    }
+    const seen = new Set<string>();
+    const rows: McpClientPermissionRow[] = [];
+
+    for (const c of mcpStore.clients) {
+      const state = resolveBuiltinClientState(c);
+      if (state === 'not_connected') continue;
+      const userId = c.userId || c.id;
+      const user = userById.get(userId);
+      if (!user || !user.enabled || user.role === 'admin' || seen.has(user.id)) continue;
+      seen.add(user.id);
+      rows.push({
+        id: user.id,
+        displayName: user.displayName || c.name,
+        status: state,
+        user,
+      });
+    }
+
+    for (const cu of mcpStore.customUsers) {
+      const user = userById.get(cu.id);
+      if (!user || !user.enabled || user.role === 'admin' || seen.has(user.id)) continue;
+      seen.add(user.id);
+      rows.push({
+        id: user.id,
+        displayName: user.displayName || cu.displayName,
+        status: cu.connected ? 'connected' : 'awaiting_handshake',
+        user,
+      });
+    }
+
+    return rows;
+  }, [mcpStore.clients, mcpStore.customUsers, mcpStore.users]);
   const statusTone =
     mcpStore.connectedCount > 0
       ? 'success'
@@ -88,6 +175,7 @@ export function ExternalAgentAccessRow({
   useEffect(() => {
     if (!active) {
       setError(null);
+      setClientErrors({});
       return;
     }
     void loadStatus();
@@ -264,6 +352,129 @@ export function ExternalAgentAccessRow({
     }
   };
 
+  const commitClientPermissions = async (
+    row: McpClientPermissionRow,
+    next: EffectiveClientPermissions,
+  ) => {
+    if (savingClients[row.id]) return;
+    setOptimisticPerms((prev) => ({ ...prev, [row.id]: next }));
+    setSavingClients((prev) => ({ ...prev, [row.id]: true }));
+    setClientErrors((prev) => {
+      if (!(row.id in prev)) return prev;
+      const copyMap = { ...prev };
+      delete copyMap[row.id];
+      return copyMap;
+    });
+
+    try {
+      const res = await hubFetch(`/api/users/${encodeURIComponent(row.id)}/permissions`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          trustLevel: next.trustLevel,
+          permissions: {
+            desktopControl: next.desktopControl,
+            shellExec: next.shellExec,
+            systemAdmin: false,
+          },
+        }),
+      });
+      const data = (await res.json().catch(() => null)) as UserPermissionsResponse | null;
+      if (!res.ok || !data?.ok) {
+        setOptimisticPerms((prev) => {
+          const copyMap = { ...prev };
+          delete copyMap[row.id];
+          return copyMap;
+        });
+        setClientErrors((prev) => ({
+          ...prev,
+          [row.id]: formatUserError(data?.error || `HTTP ${res.status}`, {
+            fallbackMessage: t('settings.externalAgent.permission.saveError', {
+              name: row.displayName,
+            }),
+            locale,
+            context: 'connection',
+          }),
+        }));
+        return;
+      }
+
+      if (Array.isArray(data.users)) {
+        applyMcpClientsPayload({ users: data.users });
+      }
+      setOptimisticPerms((prev) => {
+        const copyMap = { ...prev };
+        delete copyMap[row.id];
+        return copyMap;
+      });
+      announce(
+        t('settings.externalAgent.permission.savedAria', { name: row.displayName }),
+        { politeness: 'polite' },
+      );
+      onChanged?.();
+    } catch (err) {
+      setOptimisticPerms((prev) => {
+        const copyMap = { ...prev };
+        delete copyMap[row.id];
+        return copyMap;
+      });
+      setClientErrors((prev) => ({
+        ...prev,
+        [row.id]: formatUserError(err, {
+          fallbackMessage: t('settings.externalAgent.permission.saveError', {
+            name: row.displayName,
+          }),
+          locale,
+          context: 'connection',
+        }),
+      }));
+    } finally {
+      setSavingClients((prev) => {
+        const copyMap = { ...prev };
+        delete copyMap[row.id];
+        return copyMap;
+      });
+    }
+  };
+
+  const handleTrustLevelChange = (row: McpClientPermissionRow, nextLevel: ClientTrustLevel) => {
+    const current = optimisticPerms[row.id] ?? resolveUserPermissions(row.user);
+    if (current.trustLevel === nextLevel) return;
+    if (nextLevel === 'readonly') {
+      void commitClientPermissions(row, {
+        trustLevel: 'readonly',
+        desktopControl: false,
+        shellExec: false,
+        systemAdmin: false,
+      });
+    } else {
+      void commitClientPermissions(row, {
+        trustLevel: 'collaborator',
+        desktopControl: true,
+        shellExec: true,
+        systemAdmin: false,
+      });
+    }
+  };
+
+  const handleCapabilityToggle = (
+    row: McpClientPermissionRow,
+    capability: 'desktopControl' | 'shellExec',
+    checked: boolean,
+  ) => {
+    const current = optimisticPerms[row.id] ?? resolveUserPermissions(row.user);
+    const nextDesktopControl = capability === 'desktopControl' ? checked : current.desktopControl;
+    const nextShellExec = capability === 'shellExec' ? checked : current.shellExec;
+    const nextTrustLevel: ClientTrustLevel =
+      !nextDesktopControl && !nextShellExec ? 'readonly' : 'collaborator';
+    void commitClientPermissions(row, {
+      trustLevel: nextTrustLevel,
+      desktopControl: nextDesktopControl,
+      shellExec: nextShellExec,
+      systemAdmin: false,
+    });
+  };
+
   const copyMenuContent = (
     <DropdownMenu.Content
       className="hi0-macset__copy-menu arc-ui"
@@ -363,73 +574,218 @@ export function ExternalAgentAccessRow({
 
   return (
     <div
-      className="hi0-macset__row"
+      className="hi0-macset__row-block"
       data-setting="external-agent-access"
       data-enabled={enabled}
     >
-      <div className="hi0-macset__row-text">
-        <span className="hi0-macset__row-title">{t('settings.externalAgent.title')}</span>
-        <span className="hi0-macset__row-sub">{t('settings.externalAgent.desc')}</span>
-        {error ? (
-          <div className="hi0-macset__row-error" role="alert">
-            <span>{error.message}</span>
-            <TechnicalDetailsDisclosure compact details={error.technicalDetail} />
-          </div>
-        ) : null}
+      <div className="hi0-macset__row">
+        <div className="hi0-macset__row-text">
+          <span className="hi0-macset__row-title">{t('settings.externalAgent.title')}</span>
+          <span className="hi0-macset__row-sub">{t('settings.externalAgent.desc')}</span>
+          {error ? (
+            <div className="hi0-macset__row-error" role="alert">
+              <span>{error.message}</span>
+              <TechnicalDetailsDisclosure compact details={error.technicalDetail} />
+            </div>
+          ) : null}
+        </div>
+        <div className="hi0-macset__row-right hi0-macset__row-right--tight">
+          {enabled && mcpStore.loaded ? (
+            <Badge size="sm" tone={statusTone} data-mcp-status={statusTone}>
+              {statusLabel}
+            </Badge>
+          ) : null}
+          {enabled ? (
+            <DropdownMenu.Root modal={false}>
+              <DropdownMenu.Trigger asChild>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="hi0-macset__icon-act hi0-macset__copy-trigger"
+                  data-action="copy-mcp-endpoint"
+                  data-copied={copied || undefined}
+                  disabled={provisioning}
+                  aria-label={
+                    copied
+                      ? t('settings.externalAgent.copiedSnippetAria')
+                      : t('settings.externalAgent.copyMenuAria')
+                  }
+                  title={
+                    copied
+                      ? t('common.copied')
+                      : t('settings.externalAgent.copyMenuTitle')
+                  }
+                >
+                  {provisioning ? (
+                    <LoaderCircle size={13.5} strokeWidth={2} className="hi0-spin" aria-hidden="true" />
+                  ) : copied ? (
+                    <Check size={14} strokeWidth={2.2} aria-hidden="true" />
+                  ) : (
+                    <Copy size={13.5} strokeWidth={1.8} aria-hidden="true" />
+                  )}
+                  <ChevronDown size={11} strokeWidth={2} aria-hidden="true" />
+                </Button>
+              </DropdownMenu.Trigger>
+              {typeof document === 'undefined' ? (
+                copyMenuContent
+              ) : (
+                <DropdownMenu.Portal>{copyMenuContent}</DropdownMenu.Portal>
+              )}
+            </DropdownMenu.Root>
+          ) : null}
+          <Switch
+            data-control="external-agent-access-switch"
+            aria-label={t('settings.externalAgent.title')}
+            checked={enabled}
+            disabled={saving}
+            onCheckedChange={(checked) => void handleToggle(checked)}
+          />
+        </div>
       </div>
-      <div className="hi0-macset__row-right hi0-macset__row-right--tight">
-        {enabled && mcpStore.loaded ? (
-          <Badge size="sm" tone={statusTone} data-mcp-status={statusTone}>
-            {statusLabel}
-          </Badge>
-        ) : null}
-        {enabled ? (
-          <DropdownMenu.Root modal={false}>
-            <DropdownMenu.Trigger asChild>
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                className="hi0-macset__icon-act hi0-macset__copy-trigger"
-                data-action="copy-mcp-endpoint"
-                data-copied={copied || undefined}
-                disabled={provisioning}
-                aria-label={
-                  copied
-                    ? t('settings.externalAgent.copiedSnippetAria')
-                    : t('settings.externalAgent.copyMenuAria')
-                }
-                title={
-                  copied
-                    ? t('common.copied')
-                    : t('settings.externalAgent.copyMenuTitle')
-                }
-              >
-                {provisioning ? (
-                  <LoaderCircle size={13.5} strokeWidth={2} className="hi0-spin" aria-hidden="true" />
-                ) : copied ? (
-                  <Check size={14} strokeWidth={2.2} aria-hidden="true" />
-                ) : (
-                  <Copy size={13.5} strokeWidth={1.8} aria-hidden="true" />
-                )}
-                <ChevronDown size={11} strokeWidth={2} aria-hidden="true" />
-              </Button>
-            </DropdownMenu.Trigger>
-            {typeof document === 'undefined' ? (
-              copyMenuContent
-            ) : (
-              <DropdownMenu.Portal>{copyMenuContent}</DropdownMenu.Portal>
-            )}
-          </DropdownMenu.Root>
-        ) : null}
-        <Switch
-          data-control="external-agent-access-switch"
-          aria-label={t('settings.externalAgent.title')}
-          checked={enabled}
-          disabled={saving}
-          onCheckedChange={(checked) => void handleToggle(checked)}
-        />
-      </div>
+
+      {enabled && clientRows.length > 0 ? (
+        <div className="hi0-macset__mcp-clients" data-mcp-clients-panel="true">
+          <DisclosureButton
+            className="hi0-macset__mcp-clients-header"
+            data-action="toggle-mcp-clients-list"
+            expanded={clientsExpanded}
+            aria-label={
+              clientsExpanded
+                ? t('settings.externalAgent.collapseClientsAria')
+                : t('settings.externalAgent.expandClientsAria')
+            }
+            onClick={() => setClientsExpanded((prev) => !prev)}
+          >
+            <span className="hi0-macset__mcp-clients-title">
+              {t('settings.externalAgent.connectedClients')}
+            </span>
+            <span className="hi0-macset__mcp-clients-chev" aria-hidden="true">
+              {clientsExpanded ? (
+                <ChevronDown size={13} strokeWidth={2} />
+              ) : (
+                <ChevronRight size={13} strokeWidth={2} />
+              )}
+            </span>
+          </DisclosureButton>
+
+          {clientsExpanded ? (
+            <div className="hi0-macset__mcp-clients-list">
+              {clientRows.map((row) => {
+                const perms = optimisticPerms[row.id] ?? resolveUserPermissions(row.user);
+                const isReadonly = perms.trustLevel === 'readonly';
+                const isSavingClient = Boolean(savingClients[row.id]);
+                const rowError = clientErrors[row.id];
+
+                return (
+                  <div
+                    key={row.id}
+                    className="hi0-macset__mcp-client-row"
+                    data-mcp-client-id={row.id}
+                    data-trust-level={perms.trustLevel}
+                  >
+                    <div className="hi0-macset__mcp-client-top">
+                      <div className="hi0-macset__mcp-client-identity">
+                        <span className="hi0-macset__mcp-client-name">{row.displayName}</span>
+                        <Badge
+                          size="sm"
+                          tone={row.status === 'connected' ? 'success' : 'warning'}
+                          data-client-status={row.status}
+                        >
+                          {row.status === 'connected'
+                            ? t('settings.mcp.status.connected')
+                            : t('settings.mcp.status.awaitingHandshake')}
+                        </Badge>
+                      </div>
+                      <SegmentedControl
+                        className="hi0-macset__mcp-trust-segment"
+                        label={t('settings.externalAgent.trustLevelAria', {
+                          name: row.displayName,
+                        })}
+                        value={perms.trustLevel}
+                        options={[
+                          {
+                            value: 'collaborator',
+                            label: t('settings.externalAgent.trustLevel.collaborator'),
+                          },
+                          {
+                            value: 'readonly',
+                            label: t('settings.externalAgent.trustLevel.readonly'),
+                          },
+                        ]}
+                        onValueChange={(nextValue) => {
+                          if (!isSavingClient && (nextValue === 'collaborator' || nextValue === 'readonly')) {
+                            handleTrustLevelChange(row, nextValue);
+                          }
+                        }}
+                      />
+                    </div>
+
+                    <div className="hi0-macset__mcp-client-caps">
+                      <div
+                        className="hi0-macset__mcp-cap-item"
+                        data-disabled={isReadonly || isSavingClient || undefined}
+                      >
+                        <Switch
+                          data-control="client-desktop-control-switch"
+                          label={t('settings.externalAgent.permission.desktopControl')}
+                          checked={perms.desktopControl}
+                          disabled={isReadonly || isSavingClient}
+                          onCheckedChange={(checked) =>
+                            handleCapabilityToggle(row, 'desktopControl', checked)
+                          }
+                        />
+                      </div>
+
+                      <div
+                        className="hi0-macset__mcp-cap-item"
+                        data-disabled={isReadonly || isSavingClient || undefined}
+                      >
+                        <Switch
+                          data-control="client-shell-exec-switch"
+                          label={t('settings.externalAgent.permission.shellExec')}
+                          checked={perms.shellExec}
+                          disabled={isReadonly || isSavingClient}
+                          onCheckedChange={(checked) =>
+                            handleCapabilityToggle(row, 'shellExec', checked)
+                          }
+                        />
+                      </div>
+
+                      <div
+                        className="hi0-macset__mcp-cap-item hi0-macset__mcp-cap-item--locked"
+                        data-disabled="true"
+                        title={t('settings.externalAgent.permission.adminOnlyHint')}
+                      >
+                        <Switch
+                          data-control="client-system-admin-switch"
+                          aria-label={t('settings.externalAgent.permission.systemAdmin')}
+                          checked={false}
+                          disabled
+                        />
+                        <span className="hi0-macset__mcp-cap-locked-label">
+                          <span>{t('settings.externalAgent.permission.systemAdmin')}</span>
+                          <Lock size={12} strokeWidth={2} aria-hidden="true" />
+                          <span className="hi0-macset__mcp-cap-locked-hint">
+                            {t('settings.externalAgent.permission.adminOnly')}
+                          </span>
+                        </span>
+                      </div>
+                    </div>
+
+                    {rowError ? (
+                      <div className="hi0-macset__row-error" role="alert">
+                        <span>{rowError.message}</span>
+                        <TechnicalDetailsDisclosure compact details={rowError.technicalDetail} />
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
     </div>
   );
 }

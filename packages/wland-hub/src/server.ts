@@ -4311,6 +4311,153 @@ export async function createHubServer(options: HubServerOptions = {}) {
       return;
     }
 
+    const userPermissionsMatch = url.pathname.match(/^\/api\/users\/([^/]+)\/permissions$/);
+    if (userPermissionsMatch && req.method === 'PATCH') {
+      const targetId = decodeURIComponent(userPermissionsMatch[1]);
+      try {
+        const body = await readJsonBody(req);
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          sendJson(res, 400, { ok: false, error: 'Request body must be a JSON object' });
+          return;
+        }
+
+        const hasTrustLevel = body.trustLevel !== undefined;
+        const hasReadonly = body.readonly !== undefined;
+        const hasPermissions = body.permissions !== undefined;
+
+        if (!hasTrustLevel && !hasReadonly && !hasPermissions) {
+          sendJson(res, 400, {
+            ok: false,
+            error: 'At least one of trustLevel, readonly, or permissions is required',
+          });
+          return;
+        }
+
+        let trustLevel: OsUserTrustLevel | undefined;
+        if (hasTrustLevel) {
+          if (body.trustLevel !== 'collaborator' && body.trustLevel !== 'readonly') {
+            sendJson(res, 400, {
+              ok: false,
+              error: 'trustLevel must be "collaborator" or "readonly"',
+            });
+            return;
+          }
+          trustLevel = body.trustLevel;
+        }
+
+        let readonlyFlag: boolean | undefined;
+        if (hasReadonly) {
+          if (typeof body.readonly !== 'boolean') {
+            sendJson(res, 400, { ok: false, error: 'readonly must be a boolean' });
+            return;
+          }
+          readonlyFlag = body.readonly;
+        }
+
+        let perms:
+          | {
+              desktopControl?: boolean;
+              shellExec?: boolean;
+              systemAdmin?: boolean;
+            }
+          | undefined;
+        if (hasPermissions) {
+          if (!body.permissions || typeof body.permissions !== 'object' || Array.isArray(body.permissions)) {
+            sendJson(res, 400, { ok: false, error: 'permissions must be an object' });
+            return;
+          }
+          const rawPerms = body.permissions as Record<string, unknown>;
+          if (rawPerms.desktopControl !== undefined && typeof rawPerms.desktopControl !== 'boolean') {
+            sendJson(res, 400, { ok: false, error: 'permissions.desktopControl must be a boolean' });
+            return;
+          }
+          if (rawPerms.shellExec !== undefined && typeof rawPerms.shellExec !== 'boolean') {
+            sendJson(res, 400, { ok: false, error: 'permissions.shellExec must be a boolean' });
+            return;
+          }
+          if (rawPerms.systemAdmin !== undefined && typeof rawPerms.systemAdmin !== 'boolean') {
+            sendJson(res, 400, { ok: false, error: 'permissions.systemAdmin must be a boolean' });
+            return;
+          }
+          perms = {
+            ...(typeof rawPerms.desktopControl === 'boolean'
+              ? { desktopControl: rawPerms.desktopControl }
+              : {}),
+            ...(typeof rawPerms.shellExec === 'boolean' ? { shellExec: rawPerms.shellExec } : {}),
+            ...(typeof rawPerms.systemAdmin === 'boolean' ? { systemAdmin: rawPerms.systemAdmin } : {}),
+          };
+          if (!hasTrustLevel && !hasReadonly && Object.keys(perms).length === 0) {
+            sendJson(res, 400, {
+              ok: false,
+              error: 'permissions must include at least one of desktopControl, shellExec, or systemAdmin',
+            });
+            return;
+          }
+        }
+
+        const existing = osUsers.get(targetId);
+        if (!existing) {
+          sendJson(res, 404, { ok: false, error: `User not found: ${targetId}` });
+          return;
+        }
+
+        if (existing.role === 'admin' || targetId.trim().toLowerCase() === 'admin') {
+          sendJson(res, 403, { ok: false, error: 'Cannot modify built-in admin permissions' });
+          return;
+        }
+
+        if (perms?.systemAdmin === true) {
+          sendJson(res, 403, {
+            ok: false,
+            error: 'External agent accounts cannot be granted systemAdmin privileges',
+          });
+          return;
+        }
+
+        const requestedReadonly = trustLevel === 'readonly' || readonlyFlag === true;
+        let updated: ReturnType<typeof osUsers.update>;
+        if (requestedReadonly) {
+          updated = osUsers.update(targetId, {
+            readonly: true,
+            trustLevel: 'readonly',
+            permissions: {
+              desktopControl: false,
+              shellExec: false,
+            },
+          });
+        } else {
+          const basePerms =
+            trustLevel === 'collaborator' || readonlyFlag === false
+              ? { desktopControl: true, shellExec: true }
+              : {
+                  desktopControl: existing.permissions.desktopControl,
+                  shellExec: existing.permissions.shellExec,
+                };
+          const nextDesktopControl =
+            perms?.desktopControl !== undefined ? perms.desktopControl : basePerms.desktopControl;
+          const nextShellExec = perms?.shellExec !== undefined ? perms.shellExec : basePerms.shellExec;
+          const nextReadonly = !nextDesktopControl && !nextShellExec;
+          updated = osUsers.update(targetId, {
+            readonly: nextReadonly,
+            trustLevel: nextReadonly ? 'readonly' : 'collaborator',
+            permissions: {
+              desktopControl: nextDesktopControl,
+              shellExec: nextShellExec,
+            },
+          });
+        }
+
+        if (!updated) {
+          sendJson(res, 404, { ok: false, error: `User not found: ${targetId}` });
+          return;
+        }
+        sendJson(res, 200, { ok: true, user: toPublicOsUser(updated), users: osUsers.list() });
+      } catch (err) {
+        sendJson(res, 400, { ok: false, error: (err as Error).message });
+      }
+      return;
+    }
+
     const userItemMatch = url.pathname.match(/^\/api\/users\/([^/]+)$/);
     if (userItemMatch && req.method === 'PATCH') {
       const targetId = decodeURIComponent(userItemMatch[1]);
