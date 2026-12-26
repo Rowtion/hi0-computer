@@ -18,6 +18,59 @@ export interface LiveVoiceAmbientOverlayProps {
   usePortal?: boolean;
 }
 
+export interface AmbientOverlayUniformState {
+  presence: number;
+  spread: number;
+  voiceMix: number;
+  speakingMix: number;
+  darkMix: number;
+}
+
+export interface AmbientOverlayUniformTargets {
+  isActive: boolean;
+  isSpeaking: boolean;
+  isDark: boolean;
+  voiceLevel: number;
+}
+
+export function stepAmbientOverlayUniforms(
+  current: AmbientOverlayUniformState,
+  targets: AmbientOverlayUniformTargets,
+  dt: number,
+  isReduced: boolean,
+): AmbientOverlayUniformState {
+  const targetPresence = targets.isActive ? 1 : 0;
+  const targetSpread = targets.isActive ? 1 : 0;
+  const targetVoice = targets.voiceLevel;
+  const targetSpeaking = targets.isSpeaking ? 1 : 0;
+  const targetDark = targets.isDark ? 1 : 0;
+
+  if (isReduced) {
+    return {
+      presence: targetPresence,
+      spread: targetSpread,
+      voiceMix: targetVoice,
+      speakingMix: targetSpeaking,
+      darkMix: targetDark,
+    };
+  }
+
+  return {
+    presence:
+      current.presence +
+      (targetPresence - current.presence) * Math.min(1, dt * (targets.isActive ? 10.5 : 13.0)),
+    spread:
+      current.spread +
+      (targetSpread - current.spread) * Math.min(1, dt * (targets.isActive ? 9.5 : 13.5)),
+    voiceMix:
+      current.voiceMix +
+      (targetVoice - current.voiceMix) *
+        Math.min(1, dt * (targetVoice > current.voiceMix ? 15 : 7.0)),
+    speakingMix: current.speakingMix + (targetSpeaking - current.speakingMix) * Math.min(1, dt * 6.0),
+    darkMix: current.darkMix + (targetDark - current.darkMix) * Math.min(1, dt * 8.0),
+  };
+}
+
 /** Exit collapses ~20% faster than the 340ms entrance per Kites Motion Foundations. */
 const EXIT_COLLAPSE_MS = 280;
 const SPARK_COUNT = 26;
@@ -460,12 +513,13 @@ export function LiveVoiceAmbientOverlay({
     let dims = syncBackingSize();
     const onResize = () => {
       dims = syncBackingSize();
+      renderOnceRef.current?.();
     };
     window.addEventListener('resize', onResize, { passive: true });
 
     let simTime = 0;
     let lastTs = performance.now();
-    let presence = activeRef.current ? 0.12 : 0;
+    let presence = activeRef.current ? (reducedMotionRef.current ? 1 : 0.12) : 0;
     let spread = activeRef.current ? (reducedMotionRef.current ? 1 : 0.08) : 0;
     let voiceMix = 0;
     let speakingMix = statusRef.current === 'speaking' ? 1 : 0;
@@ -481,25 +535,24 @@ export function LiveVoiceAmbientOverlay({
       const curStatus = statusRef.current;
       const isReduced = reducedMotionRef.current;
 
-      // Fast ease-out entrance (~320ms), ~20% snappier inward collapse on exit (~240ms)
-      const targetPresence = isActive ? 1 : 0;
-      presence += (targetPresence - presence) * Math.min(1, dt * (isActive ? 10.5 : 13.0));
-
-      const targetSpread = isActive ? 1 : 0;
-      if (isReduced) {
-        spread = targetSpread;
-      } else {
-        spread += (targetSpread - spread) * Math.min(1, dt * (isActive ? 9.5 : 13.5));
-      }
-
-      const targetVoice = readVoiceLevel();
-      if (isReduced) {
-        voiceMix = targetVoice;
-      } else {
-        voiceMix += (targetVoice - voiceMix) * Math.min(1, dt * (targetVoice > voiceMix ? 15 : 7.0));
-      }
-      speakingMix += ((curStatus === 'speaking' ? 1 : 0) - speakingMix) * Math.min(1, dt * 6.0);
-      darkMix += ((themeRef.current === 'dark' ? 1 : 0) - darkMix) * Math.min(1, dt * 8.0);
+      // Fast ease-out entrance (~320ms), ~20% snappier inward collapse on exit (~240ms);
+      // snap all uniforms immediately to targets under reduced motion.
+      const stepped = stepAmbientOverlayUniforms(
+        { presence, spread, voiceMix, speakingMix, darkMix },
+        {
+          isActive,
+          isSpeaking: curStatus === 'speaking',
+          isDark: themeRef.current === 'dark',
+          voiceLevel: readVoiceLevel(),
+        },
+        dt,
+        isReduced,
+      );
+      presence = stepped.presence;
+      spread = stepped.spread;
+      voiceMix = stepped.voiceMix;
+      speakingMix = stepped.speakingMix;
+      darkMix = stepped.darkMix;
 
       const wakeAgeSec = Math.max(0, (now - wakeStartPerfRef.current) / 1000);
       const wakePulse = isActive && !isReduced ? Math.exp(-wakeAgeSec * 4.2) : 0;
@@ -587,15 +640,22 @@ export function LiveVoiceAmbientOverlay({
     };
   }, [mounted]);
 
-  // In reduced-motion WebGL mode, schedule a single redraw when voice level updates
+  // In reduced-motion WebGL mode, schedule a single redraw when display props update
   useEffect(() => {
     if (!mounted || !webglReady || !reducedMotion) return;
     renderOnceRef.current?.();
+  }, [mounted, webglReady, reducedMotion, active, status, docTheme, anchor, originX, voiceLevel]);
+
+  // In reduced-motion WebGL mode, subscribe to imperative voiceLevelChannel updates without
+  // re-subscribing when reactive display props change
+  useEffect(() => {
+    if (!mounted || !webglReady || !reducedMotion) return;
     if (voiceLevel !== undefined || !voiceLevelChannel) return;
+    renderOnceRef.current?.();
     return voiceLevelChannel.subscribe(() => {
       renderOnceRef.current?.();
     });
-  }, [mounted, reducedMotion, voiceLevel, voiceLevelChannel, webglReady]);
+  }, [mounted, webglReady, reducedMotion, voiceLevel, voiceLevelChannel]);
 
   // In non-WebGL CSS fallback mode, imperatively update `--hi0-voice-level` on the container
   useEffect(() => {
