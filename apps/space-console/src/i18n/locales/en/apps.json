@@ -130,6 +130,7 @@
   "quickLook.openBrowser": "Open in Browser",
   "quickLook.sheetsAria": "Sheets",
   "quickLook.sheetTruncated": "Showing first {{rows}} of {{totalRows}} rows",
+  "quickLook.previewRegionAria": "{{name}} preview",
   "activity.console.output": "Output",
   "activity.console.params": "Params",
   "activity.console.copy": "Copy",

@@ -2,6 +2,7 @@ import { Component, Fragment, type ErrorInfo, type ReactNode } from 'react';
 import { t, type MessageKey, type MessageVars } from '../i18n';
 import { isStaleChunkError, requestAppReload } from '../lib/lazy-with-reload';
 import { copyTextToClipboard } from '../lib/clipboard';
+import { FocusableScrollRegion } from '../ui/a11y-primitives';
 import { OverlayDragStrip } from './OverlayDragStrip';
 
 export interface SurfaceErrorBoundaryProps {
@@ -348,7 +349,9 @@ export class SurfaceErrorBoundary extends Component<
             >
               {safeTranslate('errorBoundary.detailsShow', 'Technical details')}
             </summary>
-            <pre
+            <FocusableScrollRegion
+              as="pre"
+              aria-label={safeTranslate('errorBoundary.detailsShow', 'Technical details')}
               style={{
                 margin: '8px 0 0',
                 padding: '8px 10px',
@@ -366,7 +369,7 @@ export class SurfaceErrorBoundary extends Component<
               }}
             >
               {this.state.diagnosticText}
-            </pre>
+            </FocusableScrollRegion>
           </details>
         ) : null}
       </div>

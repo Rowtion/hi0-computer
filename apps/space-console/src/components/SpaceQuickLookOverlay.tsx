@@ -40,7 +40,15 @@ import {
 } from '../managed-agent/intelligent-ui-compiler';
 import { extractHi0UiCodeFromDeliverableText } from '../managed-agent/spatial-deliverable-store';
 import { renderHighlightedCode, renderMarkdownDocument } from '../native-apps/editor-render';
-import { Button, Dialog, DialogContent, OverlayDialog, Tabs, useLiveAnnouncer } from '../ui';
+import {
+  Button,
+  Dialog,
+  DialogContent,
+  FocusableScrollRegion,
+  OverlayDialog,
+  Tabs,
+  useLiveAnnouncer,
+} from '../ui';
 import { OverlayDragStrip } from './OverlayDragStrip';
 import {
   isIsolatedPreviewOriginUrl,
@@ -222,10 +230,8 @@ function SpreadsheetTableView({
 
   return (
     <div className="hi0-ql-sheet-body">
-      <div
+      <FocusableScrollRegion
         className="hi0-ql-table-wrap"
-        tabIndex={0}
-        role="region"
         aria-label={sheet.name}
       >
         <table className="hi0-ql-table">
@@ -261,7 +267,7 @@ function SpreadsheetTableView({
             ))}
           </tbody>
         </table>
-      </div>
+      </FocusableScrollRegion>
       {truncatedLabel ? (
         <div className="hi0-ql-sheet-foot">{truncatedLabel}</div>
       ) : null}
@@ -1152,11 +1158,14 @@ function SpaceQuickLookOverlayBody({
                       className="hi0-ql-iframe"
                     />
                   ) : htmlPreview.fallbackText !== null && htmlPreview.path === activeMeta.rel ? (
-                    <div className="hi0-ql-card__body">
+                    <FocusableScrollRegion
+                      className="hi0-ql-card__body"
+                      aria-label={t('quickLook.previewRegionAria', { name: activeMeta.name })}
+                    >
                       <pre className="hi0-ql-code">
                         {renderHighlightedCode(htmlPreview.fallbackText, 'html')}
                       </pre>
-                    </div>
+                    </FocusableScrollRegion>
                   ) : (
                     <div className="hi0-ql-empty-state">
                       <span>{htmlPreview.error || t('quickLook.loadFailed')}</span>
@@ -1316,7 +1325,10 @@ function SpaceQuickLookOverlayBody({
                   ) : activeMeta.kind === 'data' && csvSheet ? (
                     <SpreadsheetTableView sheet={csvSheet} />
                   ) : (
-                    <div className="hi0-ql-card__body">
+                    <FocusableScrollRegion
+                      className="hi0-ql-card__body"
+                      aria-label={t('quickLook.previewRegionAria', { name: activeMeta.name })}
+                    >
                       {activeMeta.kind === 'markdown' && docState.text ? (
                         hasInlineHi0UiDeliverableFence(docState.text) ? (
                           <ManagedMarkdown
@@ -1340,7 +1352,7 @@ function SpaceQuickLookOverlayBody({
                       ) : (
                         <div className="hi0-ql-muted">{t('quickLook.unsupported')}</div>
                       )}
-                    </div>
+                    </FocusableScrollRegion>
                   )}
                 </m.article>
               )}

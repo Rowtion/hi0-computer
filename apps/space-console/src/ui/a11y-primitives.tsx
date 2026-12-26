@@ -129,6 +129,41 @@ export function ChromeButton({ type = 'button', ref, ...props }: ChromeButtonPro
   return <button type={type} ref={ref} {...props} />;
 }
 
+type FocusableScrollRegionAccessibleName =
+  | { 'aria-label': string; 'aria-labelledby'?: string }
+  | { 'aria-label'?: string; 'aria-labelledby': string };
+
+export type FocusableScrollRegionProps = (
+  | (HTMLAttributes<HTMLDivElement> & { as?: 'div'; ref?: Ref<HTMLDivElement> })
+  | (HTMLAttributes<HTMLPreElement> & { as: 'pre'; ref?: Ref<HTMLPreElement> })
+) &
+  FocusableScrollRegionAccessibleName;
+
+/**
+ * Zero-dependency keyboard-focusable scrollable region (`tabIndex={0}`, `role="region"`)
+ * with compile-time required accessible name (`aria-label` or `aria-labelledby`) and an
+ * inset `.hi0-scroll-region:focus-visible` indicator that is never clipped by `overflow: hidden`.
+ */
+export function FocusableScrollRegion({
+  as = 'div',
+  className,
+  tabIndex = 0,
+  role = 'region',
+  ref,
+  ...props
+}: FocusableScrollRegionProps) {
+  const Component = as;
+  return (
+    <Component
+      {...(props as HTMLAttributes<HTMLElement>)}
+      ref={ref as Ref<never>}
+      tabIndex={tabIndex}
+      role={role}
+      className={['hi0-scroll-region', className].filter(Boolean).join(' ')}
+    />
+  );
+}
+
 export interface ResourceMeterProps {
   /** Accessible name for the resource meter (e.g., "Memory Usage"). */
   label: string;

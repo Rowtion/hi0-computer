@@ -6,6 +6,7 @@ import { isStaleChunkError, requestAppReload } from '../lib/lazy-with-reload';
 import { useDocumentTitle } from '../lib/use-document-title';
 import { openUpdateExternalUrl } from '../lib/use-in-app-updater';
 import { HI0_ISSUES_URL } from '../settings/diagnostics-links';
+import { FocusableScrollRegion } from '../ui/a11y-primitives';
 import { ShellWindowChrome } from './ShellWindowChrome';
 
 const HI0_APP_VERSION = '0.4.0';
@@ -250,7 +251,9 @@ export function AppErrorBoundaryFallback({
               >
                 {t('errorBoundary.detailsShow')}
               </summary>
-              <pre
+              <FocusableScrollRegion
+                as="pre"
+                aria-label={t('errorBoundary.detailsShow')}
                 style={{
                   margin: '8px 0 0',
                   padding: '8px 10px',
@@ -268,7 +271,7 @@ export function AppErrorBoundaryFallback({
                 }}
               >
                 {diagnosticText}
-              </pre>
+              </FocusableScrollRegion>
             </details>
           ) : null}
         </div>
