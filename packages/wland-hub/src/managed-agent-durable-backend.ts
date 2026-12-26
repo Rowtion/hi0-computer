@@ -1,4 +1,6 @@
 import { randomBytes } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
   AdaptiveEffortPolicy,
@@ -33,20 +35,25 @@ import {
   type FxToolContext,
   type FxToolResult,
   type ForgetUserProfileResult,
+  type ManagedActiveTurnTelemetry,
   type ManagedHistoryRecallItem,
   type ManagedInputImage,
   type ManagedLiveExecutionSnapshot,
+  type ManagedQuestionAnswerValue,
   type ManagedResolvedProviderConfig,
   type ManagedSessionEventPayload,
+  type ManagedTurnCompletion,
   type ProviderSecretStore,
   type RememberUserProfileResult,
   type ResolvedProviderCredentials,
+  type SubmitManagedInputResult,
 } from '@hi0/managed-agent';
 import type {
   ManagedAskResponse,
   ManagedInputMode,
   ManagedMessage,
   ManagedProviderId,
+  ManagedQuestionRequest,
   ManagedSessionStatus,
   ManagedToolScreenshot,
   ManagedToolTrace,
@@ -71,7 +78,7 @@ export interface DurableManagedAgentBackendOptions {
   fetchImpl?: typeof fetch;
   /** Optional silent-gap heartbeat interval override in ms (defaults to `2500` ms). */
   heartbeatIntervalMs?: number;
-  /** Optional hooks for partial test overrides (`probeProvider`, `oauthDriver`). */
+  /** Optional hooks for partial test overrides (`turnExecutor`, `sidecarExecutor`, `probeProvider`, `oauthDriver`). */
   hooks?: DefaultManagedBackendHooks;
   /** Optional external OS-vault secret store for provider API keys (e.g. GeminiKeyVault). */
   secretStore?: ProviderSecretStore;
@@ -89,6 +96,31 @@ interface InflightTurnAccumulator {
   thought: string;
   toolTraces: ManagedToolTrace[];
   toolByCallId: Map<string, ManagedToolTrace>;
+}
+
+interface TurnDriverLike {
+  isSessionRunning(sessionId: string): boolean;
+  getPendingQuestion(sessionId: string): ManagedQuestionRequest | null;
+  getActiveTurnTelemetry(sessionId: string): Promise<ManagedActiveTurnTelemetry | null>;
+  submitInput(
+    sessionId: string,
+    text: string,
+    options?: {
+      mode?: ManagedInputMode;
+      images?: readonly ManagedInputImage[];
+      messageId?: string;
+    },
+  ): Promise<SubmitManagedInputResult>;
+  cancelSession(sessionId: string): Promise<boolean>;
+  answerQuestion(
+    sessionId: string,
+    requestId: string,
+    payload: {
+      action: 'answered' | 'declined';
+      answers: Record<string, ManagedQuestionAnswerValue>;
+    },
+  ): Promise<{ ok: boolean }>;
+  close(): Promise<void>;
 }
 
 function toDriverProviderConfig(
@@ -216,11 +248,22 @@ export function createDurableManagedAgentBackend(
   const inflightTurns = new Map<string, InflightTurnAccumulator>();
   const activeTurnIds = new Set<string>();
   const activeTurnSessions = new Set<string>();
+  const pendingHookFollowupSessions = new Set<string>();
+  const turnCostOverrides = new Map<string, number>();
+  const nonAbortedTurnCompletedIds = new Set<string>();
   const queuedTaskImagesById = new Map<string, ManagedInputImage[]>();
   const existingSessionIds = new Set<string>();
-  const screenshotStore = store.screenshotsDir
+  let tempScreenshotsRootDir: string | null = null;
+  let screenshotStore: ManagedStepScreenshotStore | null = store.screenshotsDir
     ? new ManagedStepScreenshotStore({ rootDir: store.screenshotsDir })
     : null;
+  const ensureScreenshotStore = (): ManagedStepScreenshotStore => {
+    if (!screenshotStore) {
+      tempScreenshotsRootDir = mkdtempSync(join(tmpdir(), 'hi0-durable-shots-'));
+      screenshotStore = new ManagedStepScreenshotStore({ rootDir: tempScreenshotsRootDir });
+    }
+    return screenshotStore;
+  };
   const pendingScreenshotsByCallId = new Map<
     string,
     { sessionId: string; screenshots: ManagedToolScreenshot[] }
@@ -234,7 +277,13 @@ export function createDurableManagedAgentBackend(
     }
   };
 
+  let closed = false;
+  let storeClosed = false;
+
   const sessionExists = (sessionId: string): boolean => {
+    if (closed || storeClosed) {
+      return false;
+    }
     if (existingSessionIds.has(sessionId)) {
       return true;
     }
@@ -245,10 +294,10 @@ export function createDurableManagedAgentBackend(
     return false;
   };
 
-  let fxDriver!: ManagedFxDriver;
+  let turnDriver!: TurnDriverLike;
 
   const handleDriverEvent = (sessionId: string, payload: ManagedSessionEventPayload): void => {
-    if (!sessionExists(sessionId)) {
+    if (closed || storeClosed || !sessionExists(sessionId)) {
       return;
     }
 
@@ -256,7 +305,7 @@ export function createDurableManagedAgentBackend(
       case 'session.updated': {
         const pendingQ =
           payload.status === 'waiting_question'
-            ? (fxDriver?.getPendingQuestion(sessionId) ?? store.getSession(sessionId)?.pendingQuestion ?? null)
+            ? (turnDriver?.getPendingQuestion(sessionId) ?? store.getSession(sessionId)?.pendingQuestion ?? null)
             : null;
         const updated = store.updateSession(sessionId, {
           status: payload.status,
@@ -423,7 +472,7 @@ export function createDurableManagedAgentBackend(
 
       case 'question.answered': {
         store.updateSession(sessionId, {
-          status: fxDriver.isSessionRunning(sessionId) ? 'running' : 'idle',
+          status: turnDriver.isSessionRunning(sessionId) ? 'running' : 'idle',
           pendingQuestion: null,
           emitEvent: false,
         });
@@ -450,7 +499,10 @@ export function createDurableManagedAgentBackend(
 
       case 'turn.completed': {
         activeTurnIds.delete(payload.turnId);
-        activeTurnSessions.delete(sessionId);
+        const hasPendingHookFollowup = pendingHookFollowupSessions.has(sessionId);
+        if (!hasPendingHookFollowup) {
+          activeTurnSessions.delete(sessionId);
+        }
         const acc = inflightTurns.get(payload.turnId);
         inflightTurns.delete(payload.turnId);
 
@@ -458,15 +510,21 @@ export function createDurableManagedAgentBackend(
         const finalThought = payload.thought || acc?.thought || undefined;
         const toolTraces =
           acc && acc.toolTraces.length > 0 ? acc.toolTraces.map((t) => ({ ...t })) : undefined;
-        const isCancelled = payload.stopReason === 'cancelled';
+        const nonAborted = nonAbortedTurnCompletedIds.delete(payload.turnId);
+        const isCancelled = payload.stopReason === 'cancelled' && !nonAborted;
 
         const currentSession = store.getSession(sessionId);
         const turnProvider = acc?.provider ?? currentSession?.provider ?? 'anthropic';
         const turnModel = acc?.model ?? currentSession?.model ?? '';
         const turnUsage = normalizeTurnUsage(payload.usage);
-        const estimatedCostUsd = turnUsage
-          ? estimateUsageCostUsd(turnProvider, turnModel, turnUsage)
-          : null;
+        const overrideCost = turnCostOverrides.get(payload.turnId);
+        turnCostOverrides.delete(payload.turnId);
+        const estimatedCostUsd =
+          overrideCost !== undefined
+            ? overrideCost
+            : turnUsage
+              ? estimateUsageCostUsd(turnProvider, turnModel, turnUsage)
+              : null;
 
         const assistantMsg =
           finalText || finalThought || toolTraces || turnUsage
@@ -494,7 +552,11 @@ export function createDurableManagedAgentBackend(
           });
         }
 
-        const nextStatus: ManagedSessionStatus = isCancelled ? 'cancelled' : 'idle';
+        const nextStatus: ManagedSessionStatus = isCancelled
+          ? 'cancelled'
+          : hasPendingHookFollowup
+            ? 'running'
+            : 'idle';
         store.updateSession(sessionId, {
           status: nextStatus,
           pendingQuestion: null,
@@ -521,14 +583,16 @@ export function createDurableManagedAgentBackend(
             ...(assistantMsg ? { message: assistantMsg } : {}),
             ...(turnUsage ? { usage: turnUsage } : {}),
             ...(estimatedCostUsd !== null ? { estimatedCostUsd } : {}),
-            status: 'idle',
+            ...(!hasPendingHookFollowup ? { status: 'idle' as const } : {}),
           });
         }
 
-        factoryCtx.onTurnFinished({
-          sessionId,
-          hasRemainingActiveTurns: activeTurnIds.size > 0,
-        });
+        if (!hasPendingHookFollowup) {
+          factoryCtx.onTurnFinished({
+            sessionId,
+            hasRemainingActiveTurns: activeTurnIds.size > 0 || pendingHookFollowupSessions.size > 0,
+          });
+        }
         return;
       }
 
@@ -537,7 +601,10 @@ export function createDurableManagedAgentBackend(
         if (payload.turnId) {
           activeTurnIds.delete(payload.turnId);
           inflightTurns.delete(payload.turnId);
+          turnCostOverrides.delete(payload.turnId);
+          nonAbortedTurnCompletedIds.delete(payload.turnId);
         }
+        pendingHookFollowupSessions.delete(sessionId);
         activeTurnSessions.delete(sessionId);
         const currentSession = store.getSession(sessionId);
         const turnProvider = acc?.provider ?? currentSession?.provider ?? 'anthropic';
@@ -735,7 +802,6 @@ export function createDurableManagedAgentBackend(
     execute: async (toolInput: unknown, toolCtx: FxToolContext) => {
       const out = await tool.execute(toolInput, toolCtx);
       if (
-        screenshotStore &&
         out &&
         typeof out === 'object' &&
         Array.isArray((out as FxToolResult).images) &&
@@ -750,7 +816,7 @@ export function createDurableManagedAgentBackend(
             : toolCtx?.sessionId;
         const callId = toolCtx?.executionId;
         if (ctxSessionId && callId) {
-          const saved = screenshotStore.saveStepScreenshots(
+          const saved = ensureScreenshotStore().saveStepScreenshots(
             ctxSessionId,
             callId,
             (out as FxToolResult).images!,
@@ -768,55 +834,622 @@ export function createDurableManagedAgentBackend(
     },
   }));
 
-  fxDriver = new ManagedFxDriver({
-    durability,
-    agentName: 'hi0-managed',
-    tools: wrappedDriverTools,
-    effortPolicy,
-    fetchImpl: options.fetchImpl,
-    ...(options.heartbeatIntervalMs !== undefined
-      ? { heartbeatIntervalMs: options.heartbeatIntervalMs }
-      : {}),
-    getLiveToolActivity: (sessionId, activeToolName, activityOptions) =>
-      factoryCtx.getLiveToolActivity?.(sessionId, activeToolName, activityOptions) ?? null,
-    getSessionBudgetState: (sessionId) => {
-      const sess = store.getSession(sessionId);
-      if (!sess) return null;
-      return {
-        maxSteps: sess.budget?.maxSteps ?? null,
-        maxSpendUsd: sess.budget?.maxSpendUsd ?? null,
-        currentSteps: sess.stepCount ?? 0,
-        currentSpendUsd: sess.estimatedCostUsd ?? null,
-      };
-    },
-    onSessionBudgetUpdated: (sessionId, budget) => {
-      store.updateSessionBudget(sessionId, budget, true);
-    },
-    resolveProviderConfig: resolveSessionProviderConfig,
-    oauthCoordinator,
-    onOAuthCredentialsRefreshed: persistRefreshedOAuth,
-    instructions: ({ sessionId }) => {
-      const sess = store.getSession(sessionId);
-      const blueprint = sess ? store.getAgent(sess.agentId) : store.getAgent();
-      const linked = factoryCtx.getLinkedProjectPaths?.() ?? [];
-      let pinnedUserContext = pinnedUserContextBySession.get(sessionId);
-      if (pinnedUserContext === undefined) {
-        pinnedUserContext = buildCurrentUserContextBlock();
-        pinnedUserContextBySession.set(sessionId, pinnedUserContext);
+  const createHookTurnDriver = (
+    turnExecutor: NonNullable<DefaultManagedBackendHooks['turnExecutor']>,
+  ): TurnDriverLike => {
+    interface HookQueuedFollowup {
+      text: string;
+      images?: readonly ManagedInputImage[];
+      messageId: string;
+      resolve: (result: ManagedTurnCompletion) => void;
+      reject: (error: unknown) => void;
+    }
+
+    interface HookActiveRun {
+      turnId: string;
+      messageId: string;
+      promptText: string;
+      startedAt: number;
+      abortController: AbortController;
+      steers: string[];
+      followups: HookQueuedFollowup[];
+      pendingQuestion: ManagedQuestionRequest | null;
+      pendingQuestionResolver:
+        | ((res: {
+            action: 'answered' | 'declined';
+            answers: Record<string, string | string[]>;
+          }) => void)
+        | null;
+      completion: Promise<ManagedTurnCompletion>;
+    }
+
+    const activeRuns = new Map<string, HookActiveRun>();
+
+    const runLoop = async (
+      sessionId: string,
+      initial: {
+        turnId: string;
+        messageId: string;
+        text: string;
+        images?: readonly ManagedInputImage[];
+        mode: 'prompt' | 'followup';
+        resolve: (result: ManagedTurnCompletion) => void;
+        reject: (error: unknown) => void;
+      },
+      initialRun: HookActiveRun,
+    ): Promise<void> => {
+      let current = initial;
+      let run = initialRun;
+
+      while (true) {
+        const { turnId, messageId } = current;
+        const providerCfg = resolveSessionProviderConfig(sessionId);
+        let assistantText = '';
+        let assistantThought = '';
+
+        handleDriverEvent(sessionId, {
+          type: 'turn.started',
+          turnId,
+          messageId,
+          mode: current.mode,
+          provider: providerCfg.providerId,
+          model: providerCfg.model,
+        });
+
+        const turnTools: FxAgentHostTool[] = factoryCtx.tools.map((tool) => ({
+          ...tool,
+          execute: async (toolInput: unknown, toolCtx: FxToolContext) => {
+            const callId = toolCtx?.executionId || `call_${randomBytes(6).toString('hex')}`;
+            const startedAt = Date.now();
+            const inputPreview = JSON.stringify(toolInput ?? {}).slice(0, 240);
+            handleDriverEvent(sessionId, {
+              type: 'tool.started',
+              turnId,
+              callId,
+              toolName: tool.name,
+              inputPreview,
+            });
+            try {
+              const out = await tool.execute(toolInput, toolCtx);
+              const isErr = Boolean(
+                out && typeof out === 'object' && (out as FxToolResult).isError === true,
+              );
+              const preview =
+                typeof out === 'string'
+                  ? out.slice(0, 240)
+                  : out && typeof out === 'object' && 'text' in out
+                    ? String((out as FxToolResult).text).slice(0, 240)
+                    : JSON.stringify(out).slice(0, 240);
+              const endedAt = Date.now();
+              const rawImages =
+                out &&
+                typeof out === 'object' &&
+                Array.isArray((out as FxToolResult).images) &&
+                (out as FxToolResult).images!.length > 0
+                  ? (out as FxToolResult).images!
+                  : null;
+              if (rawImages) {
+                const savedShots = ensureScreenshotStore().saveStepScreenshots(
+                  sessionId,
+                  callId,
+                  rawImages,
+                  endedAt,
+                );
+                if (savedShots.length > 0) {
+                  pendingScreenshotsByCallId.set(callId, {
+                    sessionId,
+                    screenshots: savedShots,
+                  });
+                }
+              }
+              handleDriverEvent(sessionId, {
+                type: 'tool.completed',
+                turnId,
+                callId,
+                toolName: tool.name,
+                isError: isErr,
+                outputPreview: preview,
+                durationMs: Math.max(0, endedAt - startedAt),
+              });
+              return out;
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              handleDriverEvent(sessionId, {
+                type: 'tool.completed',
+                turnId,
+                callId,
+                toolName: tool.name,
+                isError: true,
+                outputPreview: msg.slice(0, 240),
+                durationMs: Math.max(0, Date.now() - startedAt),
+              });
+              throw err;
+            }
+          },
+        }));
+
+        let nextFollowup: HookQueuedFollowup | undefined;
+        let remainingFollowups: HookQueuedFollowup[] = [];
+
+        try {
+          const execOutcome = await turnExecutor({
+            sessionId,
+            text: current.text,
+            ...(current.images ? { images: current.images } : {}),
+            tools: turnTools,
+            signal: run.abortController.signal,
+            emitTextDelta: (delta) => {
+              if (!delta) return;
+              assistantText += delta;
+              handleDriverEvent(sessionId, {
+                type: 'text.delta',
+                turnId,
+                messageId,
+                delta,
+              });
+            },
+            emitThoughtDelta: (delta) => {
+              if (!delta) return;
+              assistantThought += delta;
+              handleDriverEvent(sessionId, {
+                type: 'thought.delta',
+                turnId,
+                messageId,
+                delta,
+              });
+            },
+            askQuestions: async (questions, allowPartialAnswers) => {
+              const reqObj: ManagedQuestionRequest = {
+                requestId: `qreq_${randomBytes(8).toString('hex')}`,
+                sessionId,
+                ...(allowPartialAnswers !== undefined ? { allowPartialAnswers } : {}),
+                questions: [...questions],
+                createdAt: Date.now(),
+              };
+              run.pendingQuestion = reqObj;
+              handleDriverEvent(sessionId, {
+                type: 'question.asked',
+                turnId,
+                request: reqObj,
+              });
+
+              return await new Promise((resolveQ, rejectQ) => {
+                const onAbort = () => {
+                  run.pendingQuestion = null;
+                  run.pendingQuestionResolver = null;
+                  rejectQ(new Error('Turn cancelled while awaiting user answer'));
+                };
+                if (run.abortController.signal.aborted) {
+                  onAbort();
+                  return;
+                }
+                run.abortController.signal.addEventListener('abort', onAbort, { once: true });
+                run.pendingQuestionResolver = (answerPayload) => {
+                  run.abortController.signal.removeEventListener('abort', onAbort);
+                  run.pendingQuestion = null;
+                  run.pendingQuestionResolver = null;
+                  handleDriverEvent(sessionId, {
+                    type: 'question.answered',
+                    requestId: reqObj.requestId,
+                    action: answerPayload.action,
+                    answers: answerPayload.answers,
+                  });
+                  resolveQ(answerPayload);
+                };
+              });
+            },
+            consumeSteers: () => {
+              const drained = [...run.steers];
+              run.steers.length = 0;
+              return drained;
+            },
+          });
+
+          const turnUsage =
+            execOutcome && 'usage' in execOutcome ? normalizeTurnUsage(execOutcome.usage) : undefined;
+          if (
+            execOutcome &&
+            'estimatedCostUsd' in execOutcome &&
+            typeof execOutcome.estimatedCostUsd === 'number' &&
+            Number.isFinite(execOutcome.estimatedCostUsd) &&
+            execOutcome.estimatedCostUsd >= 0
+          ) {
+            turnCostOverrides.set(turnId, execOutcome.estimatedCostUsd);
+          }
+
+          if (run.abortController.signal.aborted) {
+            pendingHookFollowupSessions.delete(sessionId);
+            handleDriverEvent(sessionId, {
+              type: 'turn.completed',
+              turnId,
+              messageId,
+              text: assistantText,
+              ...(assistantThought ? { thought: assistantThought } : {}),
+              stopReason: 'cancelled',
+              ...(turnUsage ? { usage: turnUsage } : {}),
+            });
+            current.resolve({
+              sessionId,
+              turnId,
+              messageId,
+              text: assistantText,
+              thought: assistantThought,
+              stopReason: 'cancelled',
+              ...(turnUsage ? { usage: turnUsage } : {}),
+            });
+          } else {
+            if (execOutcome && typeof execOutcome.text === 'string' && !assistantText) {
+              assistantText = execOutcome.text;
+              if (assistantText) {
+                handleDriverEvent(sessionId, {
+                  type: 'text.delta',
+                  turnId,
+                  messageId,
+                  delta: assistantText,
+                });
+              }
+            }
+            if (execOutcome && typeof execOutcome.thought === 'string' && !assistantThought) {
+              assistantThought = execOutcome.thought;
+            }
+            const stopReason =
+              (execOutcome && typeof execOutcome.stopReason === 'string'
+                ? execOutcome.stopReason
+                : undefined) || 'end_turn';
+            if (stopReason === 'cancelled') {
+              nonAbortedTurnCompletedIds.add(turnId);
+            }
+
+            if (run.followups.length > 0) {
+              nextFollowup = run.followups.shift();
+              remainingFollowups = [...run.followups];
+              run.followups.length = 0;
+              pendingHookFollowupSessions.add(sessionId);
+            } else {
+              pendingHookFollowupSessions.delete(sessionId);
+            }
+
+            handleDriverEvent(sessionId, {
+              type: 'turn.completed',
+              turnId,
+              messageId,
+              text: assistantText,
+              ...(assistantThought ? { thought: assistantThought } : {}),
+              stopReason,
+              ...(turnUsage ? { usage: turnUsage } : {}),
+            });
+
+            current.resolve({
+              sessionId,
+              turnId,
+              messageId,
+              text: assistantText,
+              thought: assistantThought,
+              stopReason,
+              ...(turnUsage ? { usage: turnUsage } : {}),
+            });
+          }
+        } catch (err) {
+          pendingHookFollowupSessions.delete(sessionId);
+          const isAbort = run.abortController.signal.aborted;
+          const errMsg = err instanceof Error ? err.message : String(err);
+          if (isAbort) {
+            handleDriverEvent(sessionId, {
+              type: 'turn.completed',
+              turnId,
+              messageId,
+              text: assistantText,
+              ...(assistantThought ? { thought: assistantThought } : {}),
+              stopReason: 'cancelled',
+            });
+            current.resolve({
+              sessionId,
+              turnId,
+              messageId,
+              text: assistantText,
+              thought: assistantThought,
+              stopReason: 'cancelled',
+            });
+          } else {
+            handleDriverEvent(sessionId, {
+              type: 'turn.failed',
+              turnId,
+              messageId,
+              error: errMsg,
+              code: 'TURN_ERROR',
+            });
+            current.resolve({
+              sessionId,
+              turnId,
+              messageId,
+              text: assistantText,
+              thought: assistantThought,
+              stopReason: 'error',
+              error: errMsg,
+              errorCode: 'TURN_ERROR',
+            });
+          }
+        }
+
+        if (!nextFollowup) {
+          if (activeRuns.get(sessionId) === run) {
+            activeRuns.delete(sessionId);
+          }
+          pendingHookFollowupSessions.delete(sessionId);
+          return;
+        }
+
+        const nextTurnId = `turn_${randomBytes(10).toString('hex')}`;
+        const nextRun: HookActiveRun = {
+          turnId: nextTurnId,
+          messageId: nextFollowup.messageId,
+          promptText: nextFollowup.text,
+          startedAt: Date.now(),
+          abortController: new AbortController(),
+          steers: [],
+          followups: remainingFollowups,
+          pendingQuestion: null,
+          pendingQuestionResolver: null,
+          completion: Promise.resolve({
+            sessionId,
+            turnId: nextTurnId,
+            messageId: nextFollowup.messageId,
+            text: '',
+            thought: '',
+            stopReason: 'end_turn',
+          }),
+        };
+        activeRuns.set(sessionId, nextRun);
+        run = nextRun;
+        current = {
+          turnId: nextTurnId,
+          messageId: nextFollowup.messageId,
+          text: nextFollowup.text,
+          images: nextFollowup.images,
+          mode: 'followup',
+          resolve: nextFollowup.resolve,
+          reject: nextFollowup.reject,
+        };
       }
-      return composeManagedAgentInstructions({
-        workspaceRoot: '/workspace',
-        linkedProjectPaths: linked,
-        ...(pinnedUserContext ? { userContextBlock: pinnedUserContext } : {}),
-        ...(blueprint && !blueprint.isBuiltin && blueprint.systemPrompt.trim()
-          ? { extraInstructions: blueprint.systemPrompt }
+    };
+
+    return {
+      isSessionRunning(sessionId) {
+        return activeRuns.has(sessionId);
+      },
+
+      getPendingQuestion(sessionId) {
+        return activeRuns.get(sessionId)?.pendingQuestion ?? null;
+      },
+
+      async getActiveTurnTelemetry(sessionId) {
+        const run = activeRuns.get(sessionId);
+        if (!run) return null;
+        const acc = inflightTurns.get(run.turnId);
+        const liveToolActivity =
+          (await factoryCtx.getLiveToolActivity?.(sessionId, undefined, {
+            includeRecentFiles: true,
+          })) ?? null;
+        return {
+          sessionId,
+          turnId: run.turnId,
+          messageId: run.messageId,
+          promptText: run.promptText,
+          startedAt: run.startedAt,
+          elapsedMs: Math.max(0, Date.now() - run.startedAt),
+          phase: 'thinking',
+          accumulatedThought: acc?.thought ?? '',
+          accumulatedText: acc?.text ?? '',
+          completedTools: [],
+          liveToolActivity,
+        };
+      },
+
+      async submitInput(sessionId, text, submitOpts) {
+        const mode: ManagedInputMode = submitOpts?.mode ?? 'auto';
+        const messageId = submitOpts?.messageId ?? `mmsg_${randomBytes(12).toString('hex')}`;
+        const running = activeRuns.get(sessionId);
+
+        if (running) {
+          if (mode === 'followup') {
+            let resolveFollowup!: (res: ManagedTurnCompletion) => void;
+            let rejectFollowup!: (err: unknown) => void;
+            const completion = new Promise<ManagedTurnCompletion>((res, rej) => {
+              resolveFollowup = res;
+              rejectFollowup = rej;
+            });
+            running.followups.push({
+              text,
+              ...(submitOpts?.images ? { images: submitOpts.images } : {}),
+              messageId,
+              resolve: resolveFollowup,
+              reject: rejectFollowup,
+            });
+            handleDriverEvent(sessionId, {
+              type: 'steer.accepted',
+              messageId,
+              text,
+              mode: 'followup',
+            });
+            return {
+              accepted: true,
+              action: 'queued_followup',
+              sessionId,
+              messageId,
+              completion,
+            };
+          }
+
+          running.steers.push(text);
+          handleDriverEvent(sessionId, {
+            type: 'steer.accepted',
+            messageId,
+            text,
+            mode: 'steer',
+          });
+          return {
+            accepted: true,
+            action: 'steered',
+            sessionId,
+            turnId: running.turnId,
+            messageId,
+            completion: running.completion,
+          };
+        }
+
+        const turnId = `turn_${randomBytes(10).toString('hex')}`;
+        let resolveTurn!: (res: ManagedTurnCompletion) => void;
+        let rejectTurn!: (err: unknown) => void;
+        const completion = new Promise<ManagedTurnCompletion>((res, rej) => {
+          resolveTurn = res;
+          rejectTurn = rej;
+        });
+
+        const run: HookActiveRun = {
+          turnId,
+          messageId,
+          promptText: text,
+          startedAt: Date.now(),
+          abortController: new AbortController(),
+          steers: [],
+          followups: [],
+          pendingQuestion: null,
+          pendingQuestionResolver: null,
+          completion,
+        };
+        activeRuns.set(sessionId, run);
+
+        void runLoop(
+          sessionId,
+          {
+            turnId,
+            messageId,
+            text,
+            ...(submitOpts?.images ? { images: submitOpts.images } : {}),
+            mode: mode === 'followup' ? 'followup' : 'prompt',
+            resolve: resolveTurn,
+            reject: rejectTurn,
+          },
+          run,
+        );
+
+        return {
+          accepted: true,
+          action: 'started',
+          sessionId,
+          turnId,
+          messageId,
+          completion,
+        };
+      },
+
+      async cancelSession(sessionId) {
+        const running = activeRuns.get(sessionId);
+        if (!running) return false;
+        const dropped = running.followups.splice(0, running.followups.length);
+        for (const f of dropped) {
+          f.resolve({
+            sessionId,
+            turnId: running.turnId,
+            messageId: f.messageId,
+            text: '',
+            thought: '',
+            stopReason: 'cancelled',
+          });
+        }
+        pendingHookFollowupSessions.delete(sessionId);
+        running.abortController.abort(new Error('Cancelled by user'));
+        return true;
+      },
+
+      async answerQuestion(sessionId, requestId, payload) {
+        const running = activeRuns.get(sessionId);
+        if (
+          !running?.pendingQuestion ||
+          running.pendingQuestion.requestId !== requestId ||
+          !running.pendingQuestionResolver
+        ) {
+          return { ok: false };
+        }
+        running.pendingQuestionResolver({
+          action: payload.action,
+          answers: payload.answers,
+        });
+        return { ok: true };
+      },
+
+      async close() {
+        for (const [sid, running] of activeRuns.entries()) {
+          const dropped = running.followups.splice(0, running.followups.length);
+          for (const f of dropped) {
+            f.resolve({
+              sessionId: sid,
+              turnId: running.turnId,
+              messageId: f.messageId,
+              text: '',
+              thought: '',
+              stopReason: 'cancelled',
+            });
+          }
+          running.abortController.abort(new Error('ManagedAgentHost closing'));
+        }
+        activeRuns.clear();
+        pendingHookFollowupSessions.clear();
+      },
+    };
+  };
+
+  turnDriver = hooks?.turnExecutor
+    ? createHookTurnDriver(hooks.turnExecutor)
+    : new ManagedFxDriver({
+        durability,
+        agentName: 'hi0-managed',
+        tools: wrappedDriverTools,
+        effortPolicy,
+        fetchImpl: options.fetchImpl,
+        ...(options.heartbeatIntervalMs !== undefined
+          ? { heartbeatIntervalMs: options.heartbeatIntervalMs }
           : {}),
+        getLiveToolActivity: (sessionId, activeToolName, activityOptions) =>
+          factoryCtx.getLiveToolActivity?.(sessionId, activeToolName, activityOptions) ?? null,
+        getSessionBudgetState: (sessionId) => {
+          const sess = store.getSession(sessionId);
+          if (!sess) return null;
+          return {
+            maxSteps: sess.budget?.maxSteps ?? null,
+            maxSpendUsd: sess.budget?.maxSpendUsd ?? null,
+            currentSteps: sess.stepCount ?? 0,
+            currentSpendUsd: sess.estimatedCostUsd ?? null,
+          };
+        },
+        onSessionBudgetUpdated: (sessionId, budget) => {
+          store.updateSessionBudget(sessionId, budget, true);
+        },
+        resolveProviderConfig: resolveSessionProviderConfig,
+        oauthCoordinator,
+        onOAuthCredentialsRefreshed: persistRefreshedOAuth,
+        instructions: ({ sessionId }) => {
+          const sess = store.getSession(sessionId);
+          const blueprint = sess ? store.getAgent(sess.agentId) : store.getAgent();
+          const linked = factoryCtx.getLinkedProjectPaths?.() ?? [];
+          let pinnedUserContext = pinnedUserContextBySession.get(sessionId);
+          if (pinnedUserContext === undefined) {
+            pinnedUserContext = buildCurrentUserContextBlock();
+            pinnedUserContextBySession.set(sessionId, pinnedUserContext);
+          }
+          return composeManagedAgentInstructions({
+            workspaceRoot: '/workspace',
+            linkedProjectPaths: linked,
+            ...(pinnedUserContext ? { userContextBlock: pinnedUserContext } : {}),
+            ...(blueprint && !blueprint.isBuiltin && blueprint.systemPrompt.trim()
+              ? { extraInstructions: blueprint.systemPrompt }
+              : {}),
+          });
+        },
+        emitEvent: (sessionId, payload) => {
+          handleDriverEvent(sessionId, payload);
+        },
       });
-    },
-    emitEvent: (sessionId, payload) => {
-      handleDriverEvent(sessionId, payload);
-    },
-  });
 
   const buildLiveSnapshotMetadata = async (
     sessionId: string,
@@ -825,8 +1458,8 @@ export function createDurableManagedAgentBackend(
     const sess = store.getSession(sessionId);
     const recentMessages =
       snapOpts?.includeRecentMessages !== false ? store.listRecentMessages(sessionId, 6) : [];
-    const isRunning = fxDriver.isSessionRunning(sessionId);
-    const activeTurn = await fxDriver.getActiveTurnTelemetry(sessionId);
+    const isRunning = turnDriver.isSessionRunning(sessionId);
+    const activeTurn = await turnDriver.getActiveTurnTelemetry(sessionId);
     return {
       sessionId,
       ...(sess?.title ? { sessionTitle: sess.title } : {}),
@@ -860,7 +1493,6 @@ export function createDurableManagedAgentBackend(
     };
   };
 
-  let storeClosed = false;
   const sidecarPersistQueues = new Map<string, Promise<void>>();
 
   const enqueueSidecarPersistence = (
@@ -896,7 +1528,7 @@ export function createDurableManagedAgentBackend(
     onCompleted: (outcome) =>
       enqueueSidecarPersistence(outcome.sessionId, () => {
         if (!store.getSession(outcome.sessionId)) return;
-        const workerBusy = fxDriver.isSessionRunning(outcome.sessionId);
+        const workerBusy = turnDriver.isSessionRunning(outcome.sessionId);
         store.appendMessages([
           {
             id: `mmsg_ask_u_${outcome.queryId}`,
@@ -922,8 +1554,6 @@ export function createDurableManagedAgentBackend(
         ]);
       }),
   });
-
-  let closed = false;
 
   const maybeSyncCatalogInBackground = (force = false): Promise<void> => {
     const cached = store.loadExternalCatalogCache();
@@ -1055,7 +1685,7 @@ export function createDurableManagedAgentBackend(
   return {
     getPresets: () => MANAGED_PROVIDER_PRESETS,
     getPublicConfig: () => store.getPublicConfig(),
-    isConfigured: () => store.isProviderConfigured(),
+    isConfigured: () => Boolean(hooks?.turnExecutor) || store.isProviderConfigured(),
 
     async updateProviderConfig(patch) {
       let targetProvider: ManagedProviderId;
@@ -1155,7 +1785,10 @@ export function createDurableManagedAgentBackend(
       existingSessionIds.delete(sessionId);
       pinnedUserContextBySession.delete(sessionId);
       clearPendingScreenshotsForSession(sessionId);
-      await fxDriver.cancelSession(sessionId);
+      await turnDriver.cancelSession(sessionId);
+      if (tempScreenshotsRootDir && screenshotStore) {
+        screenshotStore.deleteSessionScreenshots(sessionId);
+      }
       const deleted = store.deleteSession(sessionId);
       existingSessionIds.delete(sessionId);
       return deleted;
@@ -1179,6 +1812,132 @@ export function createDurableManagedAgentBackend(
         };
         err.statusCode = 400;
         throw err;
+      }
+
+      if (hooks?.sidecarExecutor) {
+        const startedAt = Date.now();
+        const queryId = `ask_${randomBytes(10).toString('hex')}`;
+        const isRunning = turnDriver.isSessionRunning(sessionId);
+        const activeTurn = await turnDriver.getActiveTurnTelemetry(sessionId);
+        const liveToolActivity =
+          (await factoryCtx.getLiveToolActivity?.(sessionId, undefined, {
+            includeRecentFiles: true,
+          })) ?? null;
+        const stageFrame =
+          askOptions?.includeStageFrame !== false ? await captureStageFrame(sessionId) : null;
+
+        handleDriverEvent(sessionId, {
+          type: 'sidecar.started',
+          queryId,
+          question: cleanQuestion,
+          ...(activeTurn?.turnId ? { activeTurnId: activeTurn.turnId } : {}),
+        });
+
+        const abortController = new AbortController();
+        const onParentAbort = () => abortController.abort();
+        if (askOptions?.signal) {
+          if (askOptions.signal.aborted) abortController.abort();
+          else askOptions.signal.addEventListener('abort', onParentAbort, { once: true });
+        }
+
+        let answer = '';
+        try {
+          const out = await hooks.sidecarExecutor({
+            sessionId,
+            queryId,
+            question: cleanQuestion,
+            isRunning,
+            recentMessages: store.listRecentMessages(sessionId, 6),
+            liveToolActivity,
+            stageFrame,
+            ...(askOptions?.images ? { images: askOptions.images } : {}),
+            signal: abortController.signal,
+            emitDelta: (delta) => {
+              if (!delta) return;
+              answer += delta;
+              handleDriverEvent(sessionId, {
+                type: 'sidecar.delta',
+                queryId,
+                delta,
+              });
+            },
+          });
+          const returnedText =
+            typeof out === 'string'
+              ? out
+              : out && typeof out.answer === 'string'
+                ? out.answer
+                : '';
+          if (returnedText && !answer) {
+            answer = returnedText;
+            handleDriverEvent(sessionId, {
+              type: 'sidecar.delta',
+              queryId,
+              delta: returnedText,
+            });
+          }
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          handleDriverEvent(sessionId, {
+            type: 'sidecar.failed',
+            queryId,
+            error: errMsg,
+          });
+          throw err;
+        } finally {
+          if (askOptions?.signal) {
+            askOptions.signal.removeEventListener('abort', onParentAbort);
+          }
+        }
+
+        const durationMs = Math.max(1, Date.now() - startedAt);
+        await enqueueSidecarPersistence(sessionId, () => {
+          if (!store.getSession(sessionId)) return;
+          const workerBusy = turnDriver.isSessionRunning(sessionId);
+          store.appendMessages([
+            {
+              id: `mmsg_ask_u_${queryId}`,
+              sessionId,
+              role: 'user',
+              text: cleanQuestion,
+              mode: 'ask',
+              sidecar: true,
+              queryId,
+              updateSessionPreview: !workerBusy,
+            },
+            {
+              id: `mmsg_ask_a_${queryId}`,
+              sessionId,
+              role: 'assistant',
+              text: answer,
+              mode: 'ask',
+              sidecar: true,
+              queryId,
+              stopReason: 'sidecar',
+              updateSessionPreview: !workerBusy,
+            },
+          ]);
+        });
+
+        handleDriverEvent(sessionId, {
+          type: 'sidecar.completed',
+          queryId,
+          question: cleanQuestion,
+          answer,
+          durationMs,
+        });
+
+        return {
+          ok: true,
+          accepted: true,
+          mode: 'ask',
+          queryId,
+          question: cleanQuestion,
+          answer,
+          durationMs,
+          ...(activeTurn?.turnId ? { activeTurnId: activeTurn.turnId } : {}),
+          session: store.getSessionDetail(sessionId) ?? store.getSession(sessionId) ?? existing,
+        };
       }
 
       const driverImages: ManagedInputImage[] | undefined = askOptions?.images?.map((img) => ({
@@ -1218,7 +1977,7 @@ export function createDurableManagedAgentBackend(
       }
 
       const requestedMode: ManagedInputMode = submitOptions?.mode ?? 'auto';
-      const isRunning = fxDriver.isSessionRunning(sessionId);
+      const isRunning = turnDriver.isSessionRunning(sessionId);
 
       const shouldRouteToSidecarAsk =
         requestedMode === 'ask' ||
@@ -1311,7 +2070,7 @@ export function createDurableManagedAgentBackend(
 
       let submitted;
       try {
-        submitted = await fxDriver.submitInput(sessionId, text, {
+        submitted = await turnDriver.submitInput(sessionId, text, {
           mode: requestedMode,
           ...(driverImages ? { images: driverImages } : {}),
           messageId,
@@ -1411,7 +2170,7 @@ export function createDurableManagedAgentBackend(
     async cancelSession(sessionId) {
       const existing = store.getSession(sessionId);
       if (!existing) return null;
-      const wasRunning = await fxDriver.cancelSession(sessionId);
+      const wasRunning = await turnDriver.cancelSession(sessionId);
       if (wasRunning) {
         return store.updateSession(sessionId, {
           status: 'cancelled',
@@ -1438,7 +2197,7 @@ export function createDurableManagedAgentBackend(
       if (!existing) {
         return { resolved: false, session: null };
       }
-      const res = await fxDriver.answerQuestion(sessionId, input.requestId, {
+      const res = await turnDriver.answerQuestion(sessionId, input.requestId, {
         action: input.action === 'declined' ? 'declined' : 'answered',
         answers: input.answers ?? {},
       });
@@ -1461,7 +2220,7 @@ export function createDurableManagedAgentBackend(
       if (!cur) return;
       const nextStatus: ManagedSessionStatus = waiting
         ? 'waiting_human'
-        : fxDriver.isSessionRunning(sessionId)
+        : turnDriver.isSessionRunning(sessionId)
           ? 'running'
           : 'idle';
       if (cur.status !== nextStatus) {
@@ -1536,7 +2295,7 @@ export function createDurableManagedAgentBackend(
       if (!existing) return;
       const cleanText = redactSecretText(input.text).trim();
       if (!cleanText) return;
-      const workerBusy = fxDriver.isSessionRunning(sessionId);
+      const workerBusy = turnDriver.isSessionRunning(sessionId);
       store.appendMessage({
         id: `mmsg_live_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
         sessionId,
@@ -1694,7 +2453,7 @@ export function createDurableManagedAgentBackend(
           pendingQuestion: null,
           emitEvent: false,
         });
-        const submitted = await fxDriver.submitInput(sessionId, prompt, {
+        const submitted = await turnDriver.submitInput(sessionId, prompt, {
           mode: 'prompt',
           ...(queuedImages ? { images: queuedImages } : {}),
           messageId,
@@ -1756,14 +2515,23 @@ export function createDurableManagedAgentBackend(
       if (closed) return;
       closed = true;
       activeTurnSessions.clear();
+      pendingHookFollowupSessions.clear();
       existingSessionIds.clear();
       await duplexSidecar.close();
       await Promise.allSettled(Array.from(sidecarPersistQueues.values()));
       sidecarPersistQueues.clear();
-      await fxDriver.close();
+      await turnDriver.close();
       await worldInstance.close();
       storeClosed = true;
       store.close();
+      if (tempScreenshotsRootDir) {
+        try {
+          rmSync(tempScreenshotsRootDir, { recursive: true, force: true });
+        } catch {
+          // Best-effort cleanup of temp screenshot dir
+        }
+        tempScreenshotsRootDir = null;
+      }
       try {
         db.close();
       } catch {
