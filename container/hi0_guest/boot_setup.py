@@ -18,7 +18,9 @@ import re
 import shutil
 import stat
 import subprocess
+import threading
 from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 GUI_UID = 1000
@@ -29,6 +31,8 @@ LAUNCHER_GID = 1001
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _OPT_APP_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _MOUNT_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_MOUNTINFO_OCTAL_RE = re.compile(r"\\([0-7]{3})")
+_WSL_MOUNT_MAX_WORKERS = 4
 
 _ROOT_SYS_DIRS = (
     "/opt/hi0-apps",
@@ -679,7 +683,86 @@ def _migrate_legacy_gui_dotfiles() -> None:
             pass
 
 
-def setup_wsl_mounts() -> None:
+def _unescape_mountinfo_path(raw: str) -> str:
+    """Decode procfs octal escapes (e.g. \\040, \\011, \\134) in mountinfo paths."""
+    return _MOUNTINFO_OCTAL_RE.sub(lambda m: chr(int(m.group(1), 8)), raw)
+
+
+def _read_mounted_targets(
+    mountinfo_path: str = "/proc/self/mountinfo",
+) -> set[str] | None:
+    """Return normalized mount-point paths from mountinfo, or None if unreadable."""
+    try:
+        with open(mountinfo_path, encoding="utf-8", errors="surrogateescape") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None
+    targets: set[str] = set()
+    for line in lines:
+        parts = line.split(" ")
+        if len(parts) < 5:
+            continue
+        mount_point = _strip_trailing_slashes(_unescape_mountinfo_path(parts[4]))
+        if mount_point:
+            targets.add(mount_point)
+    return targets
+
+
+def _mount_drvfs_target(
+    win_path: str,
+    target: str,
+    *,
+    read_only: bool,
+    mounted_targets: set[str] | None,
+) -> int:
+    """Unmount active target if needed and mount a Windows directory via drvfs."""
+    if not path_has_no_symlinks(target):
+        return 1
+    norm_target = _strip_trailing_slashes(target)
+    if mounted_targets is None or norm_target in mounted_targets:
+        subprocess.run(
+            ["umount", target],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    suffix = ",ro" if read_only else ""
+    res = subprocess.run(
+        [
+            "mount",
+            "-t",
+            "drvfs",
+            win_path,
+            target,
+            "-o",
+            f"metadata,uid=1000,gid=1000,umask=022{suffix}",
+        ],
+        check=False,
+    )
+    if res.returncode != 0:
+        fallback = subprocess.run(
+            [
+                "mount",
+                "-t",
+                "drvfs",
+                win_path,
+                target,
+                "-o",
+                f"uid=1000,gid=1000,umask=022{suffix}",
+            ],
+            check=False,
+        )
+        return fallback.returncode
+    return 0
+
+
+def setup_wsl_mounts(
+    *,
+    mountinfo_path: str = "/proc/self/mountinfo",
+    workspace_dir: str = "/workspace",
+    projects_dir: str = "/projects",
+    max_workers: int = _WSL_MOUNT_MAX_WORKERS,
+) -> None:
     """Mount explicitly authorized Windows host directories via drvfs in WSL2 mode."""
     if os.environ.get("HI0_WSL_MODE") != "1":
         return
@@ -693,10 +776,15 @@ def setup_wsl_mounts() -> None:
             check=False,
         )
 
+    # Each entry is (win_path, target, read_only, fatal).
+    mount_specs: list[tuple[str, str, bool, bool]] = []
+
     ws_b64 = os.environ.get("HI0_MOUNT_WORKSPACE_B64") or ""
     ws_raw = os.environ.get("HI0_MOUNT_WORKSPACE_WIN") or ""
     if ws_b64 or ws_raw:
-        os.makedirs("/workspace", exist_ok=True)
+        if not path_has_no_symlinks(workspace_dir):
+            raise SystemExit(1)
+        safe_mkdir(workspace_dir)
         ws_path = ""
         if ws_b64:
             try:
@@ -706,49 +794,18 @@ def setup_wsl_mounts() -> None:
         if not ws_path:
             ws_path = ws_raw.strip()
         if ws_path:
-            subprocess.run(
-                ["umount", "/workspace"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-            )
-            res = subprocess.run(
-                [
-                    "mount",
-                    "-t",
-                    "drvfs",
-                    ws_path,
-                    "/workspace",
-                    "-o",
-                    "metadata,uid=1000,gid=1000,umask=022",
-                ],
-                check=False,
-            )
-            if res.returncode != 0:
-                fallback = subprocess.run(
-                    [
-                        "mount",
-                        "-t",
-                        "drvfs",
-                        ws_path,
-                        "/workspace",
-                        "-o",
-                        "uid=1000,gid=1000,umask=022",
-                    ],
-                    check=False,
-                )
-                if fallback.returncode != 0:
-                    raise SystemExit(fallback.returncode)
+            mount_specs.append((ws_path, workspace_dir, False, True))
 
     projects_b64 = os.environ.get("HI0_MOUNT_PROJECTS_B64") or ""
-    if projects_b64:
-        os.makedirs("/projects", exist_ok=True)
+    if projects_b64 and path_has_no_symlinks(projects_dir):
+        safe_mkdir(projects_dir)
         try:
             raw = base64.b64decode(projects_b64).decode("utf-8")
             items = json.loads(raw)
         except (ValueError, UnicodeDecodeError):
             items = []
         if isinstance(items, list):
+            seen_mount_names: set[str] = set()
             for item in items:
                 if not isinstance(item, dict):
                     continue
@@ -758,43 +815,57 @@ def setup_wsl_mounts() -> None:
                 if (
                     not win_path
                     or not mount_name
+                    or mount_name in (".", "..")
                     or not _MOUNT_NAME_RE.match(mount_name)
+                    or mount_name in seen_mount_names
                 ):
                     continue
-                target = os.path.join("/projects", mount_name)
-                os.makedirs(target, exist_ok=True)
-                subprocess.run(
-                    ["umount", target],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    check=False,
-                )
-                suffix = ",ro" if read_only else ""
-                res = subprocess.run(
-                    [
-                        "mount",
-                        "-t",
-                        "drvfs",
-                        win_path,
-                        target,
-                        "-o",
-                        f"metadata,uid=1000,gid=1000,umask=022{suffix}",
-                    ],
-                    check=False,
-                )
-                if res.returncode != 0:
-                    subprocess.run(
-                        [
-                            "mount",
-                            "-t",
-                            "drvfs",
-                            win_path,
-                            target,
-                            "-o",
-                            f"uid=1000,gid=1000,umask=022{suffix}",
-                        ],
-                        check=False,
-                    )
+                target = os.path.join(projects_dir, mount_name)
+                if not path_has_no_symlinks(target):
+                    continue
+                safe_mkdir(target)
+                seen_mount_names.add(mount_name)
+                mount_specs.append((win_path, target, read_only, False))
+
+    if not mount_specs:
+        return
+
+    mounted_targets = _read_mounted_targets(mountinfo_path)
+
+    if len(mount_specs) == 1:
+        win_path, target, read_only, fatal = mount_specs[0]
+        rc = _mount_drvfs_target(
+            win_path,
+            target,
+            read_only=read_only,
+            mounted_targets=mounted_targets,
+        )
+        if fatal and rc != 0:
+            raise SystemExit(rc)
+        return
+
+    worker_count = max(1, min(max_workers, len(mount_specs)))
+    fatal_rc: int | None = None
+    with ThreadPoolExecutor(max_workers=worker_count) as executor:
+        futures = [
+            (
+                fatal,
+                executor.submit(
+                    _mount_drvfs_target,
+                    win_path,
+                    target,
+                    read_only=read_only,
+                    mounted_targets=mounted_targets,
+                ),
+            )
+            for win_path, target, read_only, fatal in mount_specs
+        ]
+        for fatal, fut in futures:
+            rc = fut.result()
+            if fatal and rc != 0 and fatal_rc is None:
+                fatal_rc = rc
+    if fatal_rc is not None:
+        raise SystemExit(fatal_rc)
 
 
 def setup_filesystem() -> None:
@@ -1178,19 +1249,41 @@ def ensure_wsl_ldconfig(
         return False
     expected_line = f"{wsl_lib}\n"
     conf_changed = False
-    try:
-        with open(conf_file, encoding="utf-8") as f:
-            lines = f.read().splitlines()
-    except OSError:
-        lines = []
-    if wsl_lib not in lines:
+    conf_safe = path_has_no_symlinks(conf_file)
+    lines: list[str] = []
+    if conf_safe:
         try:
-            os.makedirs(os.path.dirname(conf_file) or ".", exist_ok=True)
-            with open(conf_file, "w", encoding="utf-8") as f:
-                f.write(expected_line)
-            conf_changed = True
+            rfd = os.open(conf_file, os.O_RDONLY | _O_NOFOLLOW)
+            try:
+                rf = os.fdopen(rfd, "r", encoding="utf-8")
+            except Exception:
+                os.close(rfd)
+                raise
+            with rf:
+                lines = rf.read().splitlines()
         except OSError:
-            pass
+            lines = []
+        if wsl_lib not in lines:
+            try:
+                conf_dir = os.path.dirname(conf_file)
+                if conf_dir:
+                    safe_mkdir(conf_dir)
+                wfd = os.open(
+                    conf_file,
+                    os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _O_NOFOLLOW,
+                    0o644,
+                )
+                try:
+                    os.fchmod(wfd, 0o644)
+                    wf = os.fdopen(wfd, "w", encoding="utf-8")
+                except Exception:
+                    os.close(wfd)
+                    raise
+                with wf:
+                    wf.write(expected_line)
+                conf_changed = True
+            except OSError:
+                pass
 
     needs_run = conf_changed
     if not needs_run:
@@ -1199,7 +1292,7 @@ def ensure_wsl_ldconfig(
             if cache_st.st_size <= 0:
                 needs_run = True
             else:
-                conf_mtime = os.stat(conf_file).st_mtime_ns
+                conf_mtime = os.lstat(conf_file).st_mtime_ns
                 lib_mtime = os.stat(wsl_lib).st_mtime_ns
                 if (
                     conf_mtime > cache_st.st_mtime_ns
@@ -1433,15 +1526,22 @@ def stage_launcher_token(
 
 
 def main() -> None:
-    setup_wsl_mounts()
-    setup_filesystem()
-    align_workspace_groups_and_permissions()
-    ensure_wsl_ldconfig()
+    ldconfig_thread = threading.Thread(
+        target=ensure_wsl_ldconfig,
+        name="hi0-wsl-ldconfig",
+    )
+    ldconfig_thread.start()
     try:
-        detect_gpu_and_write_json()
-    except OSError:
-        pass
-    stage_launcher_token()
+        setup_wsl_mounts()
+        setup_filesystem()
+        align_workspace_groups_and_permissions()
+        try:
+            detect_gpu_and_write_json()
+        except OSError:
+            pass
+        stage_launcher_token()
+    finally:
+        ldconfig_thread.join()
 
 
 if __name__ == "__main__":
