@@ -2584,3 +2584,87 @@ test('computeRuntimeDiskPreflightBytes handles zstd streaming and fallback decom
   assert.ok(zstdStreamFresh < zstdFallbackFresh, 'streaming zstd should need less space than temp-file fallback');
   assert.ok(zstdWslUpgrade > zstdStreamFresh, 'side-by-side WSL2 zstd upgrade must reserve VHDX headroom');
 });
+
+test('computeRuntimeDiskPreflightBytes lowers fresh-install (1.15x) and side-by-side upgrade (1.3x) thresholds for leaner 1 MiB-block VHDX without under-allocating', () => {
+  const MiB = 1024 * 1024;
+  const archiveSizeBytes = 600 * MiB;
+  const leanUncompressedBytes = 1500 * MiB;
+  const bloatedUncompressedBytes = leanUncompressedBytes + 894 * MiB;
+
+  const freshBloated = computeRuntimeDiskPreflightBytes({
+    sizeBytes: archiveSizeBytes,
+    uncompressedSizeBytes: bloatedUncompressedBytes,
+    format: 'wsl-vhdx',
+    isGzip: true,
+    supportsGzipArchive: true,
+    upgradingExistingImage: false,
+    runtimeEngine: 'wsl2',
+    existingPartBytes: 0,
+  });
+  const freshLean = computeRuntimeDiskPreflightBytes({
+    sizeBytes: archiveSizeBytes,
+    uncompressedSizeBytes: leanUncompressedBytes,
+    format: 'wsl-vhdx',
+    isGzip: true,
+    supportsGzipArchive: true,
+    upgradingExistingImage: false,
+    runtimeEngine: 'wsl2',
+    existingPartBytes: 0,
+  });
+
+  const upgradeBloated = computeRuntimeDiskPreflightBytes({
+    sizeBytes: archiveSizeBytes,
+    uncompressedSizeBytes: bloatedUncompressedBytes,
+    format: 'wsl-vhdx',
+    isGzip: true,
+    supportsGzipArchive: true,
+    upgradingExistingImage: true,
+    runtimeEngine: 'wsl2',
+    existingPartBytes: 0,
+  });
+  const upgradeLean = computeRuntimeDiskPreflightBytes({
+    sizeBytes: archiveSizeBytes,
+    uncompressedSizeBytes: leanUncompressedBytes,
+    format: 'wsl-vhdx',
+    isGzip: true,
+    supportsGzipArchive: true,
+    upgradingExistingImage: true,
+    runtimeEngine: 'wsl2',
+    existingPartBytes: 0,
+  });
+
+  // Exact 1.15x (fresh) and 1.3x (side-by-side upgrade) headroom multipliers
+  assert.equal(freshLean, archiveSizeBytes + Math.round(leanUncompressedBytes * 1.15));
+  assert.equal(upgradeLean, archiveSizeBytes + Math.round(leanUncompressedBytes * 1.3));
+
+  // Removing 894 MiB of zero-padding reduces both preflight requirements by > 1 GB
+  assert.ok(
+    freshBloated - freshLean > 1_000_000_000,
+    `expected >1 GB fresh-install preflight reduction, got ${freshBloated - freshLean}`,
+  );
+  assert.ok(
+    upgradeBloated - upgradeLean > 1_000_000_000,
+    `expected >1 GB side-by-side upgrade preflight reduction, got ${upgradeBloated - upgradeLean}`,
+  );
+
+  // Never under-allocates: must still cover remaining download + full uncompressed VHDX + safety headroom
+  assert.ok(freshLean > archiveSizeBytes + leanUncompressedBytes);
+  assert.ok(upgradeLean > freshLean);
+
+  const partialDownloadBytes = 250 * MiB;
+  const freshLeanResumed = computeRuntimeDiskPreflightBytes({
+    sizeBytes: archiveSizeBytes,
+    uncompressedSizeBytes: leanUncompressedBytes,
+    format: 'wsl-vhdx',
+    isGzip: true,
+    supportsGzipArchive: true,
+    upgradingExistingImage: false,
+    runtimeEngine: 'wsl2',
+    existingPartBytes: partialDownloadBytes,
+  });
+  assert.equal(
+    freshLeanResumed,
+    archiveSizeBytes - partialDownloadBytes + Math.round(leanUncompressedBytes * 1.15),
+  );
+  assert.ok(freshLeanResumed > archiveSizeBytes - partialDownloadBytes + leanUncompressedBytes);
+});

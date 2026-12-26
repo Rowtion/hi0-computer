@@ -11,6 +11,8 @@ FORMAT="${HI0_EXPORT_FORMAT:-oci}"
 OCI_COMPRESSION="${HI0_OCI_COMPRESSION:-gzip}"
 # Virtual disk size in MiB for dynamic ext4.vhdx (sparse on disk)
 VHDX_SIZE_MB="${HI0_VHDX_SIZE_MB:-32768}"
+# Dynamic VHDX block size (1M default avoids 32 MiB zero-padding amplification on sparse ext4)
+VHDX_BLOCK_SIZE="${HI0_VHDX_BLOCK_SIZE:-1M}"
 VERSION="${HI0_RUNTIME_VERSION:-1.1.0}"
 BASE_URL="${HI0_RELEASE_BASE_URL:-https://dl.hi0.app/runtime/v1}"
 OUT_DIR="${HI0_RELEASE_OUT_DIR:-$ROOT_DIR/dist/release/runtime/v1}"
@@ -19,6 +21,14 @@ case "$OCI_COMPRESSION" in
   gzip|zstd|none) ;;
   *)
     echo "Error: unknown HI0_OCI_COMPRESSION '$OCI_COMPRESSION' (expected gzip | zstd | none)" >&2
+    exit 1
+    ;;
+esac
+
+case "$VHDX_BLOCK_SIZE" in
+  1M|2M) ;;
+  *)
+    echo "Error: unsupported HI0_VHDX_BLOCK_SIZE '$VHDX_BLOCK_SIZE' (expected 1M | 2M)" >&2
     exit 1
     ;;
 esac
@@ -314,7 +324,7 @@ export_wsl_vhdx() {
   fi
 
   truncate -s "${target_mb}M" "$raw_img"
-  run_root "$mke2fs_bin" -t ext4 -d "$rootfs_dir" -L hi0-runtime -m 1 -F "$raw_img" >/dev/null
+  run_root "$mke2fs_bin" -t ext4 -d "$rootfs_dir" -L hi0-runtime -m 1 -E lazy_itable_init=0,lazy_journal_init=0 -F "$raw_img" >/dev/null
   if [[ "$(id -u)" -ne 0 ]]; then
     run_root chown "$(id -u):$(id -g)" "$raw_img" 2>/dev/null || true
   fi
@@ -322,7 +332,7 @@ export_wsl_vhdx() {
 
   verify_ext4_wsl_conf "$raw_img" "$debugfs_bin"
 
-  qemu-img convert -f raw -O vhdx -o subformat=dynamic "$raw_img" "$tmp_vhdx"
+  qemu-img convert -f raw -O vhdx -o "subformat=dynamic,block_size=${VHDX_BLOCK_SIZE}" "$raw_img" "$tmp_vhdx"
   rm -f "$raw_img"
 
   local uncompressed_size_bytes size_bytes sha256 created_at
