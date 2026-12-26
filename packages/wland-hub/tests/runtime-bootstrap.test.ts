@@ -1561,19 +1561,23 @@ esac
     );
     chmodSync(stubDocker, 0o755);
 
+    const qemuArgsLog = join(dir, 'qemu-img-args.log');
     const stubQemuImg = join(fakeBin, 'qemu-img');
     writeFileSync(
       stubQemuImg,
       `#!/usr/bin/env bash
 set -euo pipefail
-# Verify expected subformat=dynamic flag and copy raw image to destination vhdx
-if [[ "$*" != *"convert -f raw -O vhdx -o subformat=dynamic"* ]]; then
+expected_block_size="\${HI0_TEST_EXPECTED_VHDX_BLOCK_SIZE:-1M}"
+# Verify expected subformat=dynamic,block_size=<size> flag and emit a compact dynamic VHDX stub
+if [[ "$*" != *"convert -f raw -O vhdx -o subformat=dynamic,block_size=\${expected_block_size} "* ]]; then
   echo "Unexpected qemu-img args: $*" >&2
   exit 1
 fi
 src="\${@: -2:1}"
 dst="\${@: -1:1}"
-cp "$src" "$dst"
+raw_size="$(stat -f%z "$src" 2>/dev/null || stat -c%s "$src")"
+printf '%s raw_size=%s\\n' "$*" "$raw_size" >> "$HI0_TEST_QEMU_ARGS_LOG"
+head -c 65536 "$src" > "$dst"
 `,
       'utf8',
     );
@@ -1585,6 +1589,8 @@ cp "$src" "$dst"
         ...process.env,
         PATH: `${fakeBin}:${process.env.PATH ?? '/usr/bin:/bin:/sbin:/usr/sbin'}`,
         HI0_TEST_ROOTFS_DIR: rootfsFixture,
+        HI0_TEST_QEMU_ARGS_LOG: qemuArgsLog,
+        HI0_TEST_EXPECTED_VHDX_BLOCK_SIZE: '1M',
         HI0_ALLOW_UNPRIVILEGED_VHDX_TEST: '1',
         HI0_EXPORT_ENGINE: 'docker',
         HI0_EXPORT_FORMAT: 'wsl-vhdx',
@@ -1624,8 +1630,66 @@ cp "$src" "$dst"
     assert.equal(entry.compression, 'gzip');
     assert.equal(entry.sha256, expectedSha);
     assert.equal(entry.sizeBytes, gzBytes.byteLength);
-    assert.ok(typeof entry.uncompressedSizeBytes === 'number' && entry.uncompressedSizeBytes > 0);
+    assert.equal(entry.uncompressedSizeBytes, 65536);
     assert.match(entry.url ?? '', /hi0-runtime-v1-amd64\.vhdx\.gz$/);
+    assert.match(
+      readFileSync(qemuArgsLog, 'utf8'),
+      /convert -f raw -O vhdx -o subformat=dynamic,block_size=1M /,
+    );
+
+    // Verify HI0_VHDX_BLOCK_SIZE=2M and custom HI0_VHDX_SIZE_MB (> rootfs + 2048 MiB floor) are respected
+    const customOutDir = join(dir, 'custom-out');
+    mkdirSync(customOutDir, { recursive: true });
+    execFileSync('bash', [scriptPath], {
+      env: {
+        ...process.env,
+        PATH: `${fakeBin}:${process.env.PATH ?? '/usr/bin:/bin:/sbin:/usr/sbin'}`,
+        HI0_TEST_ROOTFS_DIR: rootfsFixture,
+        HI0_TEST_QEMU_ARGS_LOG: qemuArgsLog,
+        HI0_TEST_EXPECTED_VHDX_BLOCK_SIZE: '2M',
+        HI0_ALLOW_UNPRIVILEGED_VHDX_TEST: '1',
+        HI0_EXPORT_ENGINE: 'docker',
+        HI0_EXPORT_FORMAT: 'wsl-vhdx',
+        HI0_RUNTIME_ARCH: 'amd64',
+        HI0_VM_IMAGE: 'hi0-runtime:v1',
+        HI0_VHDX_SIZE_MB: '4096',
+        HI0_VHDX_BLOCK_SIZE: '2M',
+        HI0_RELEASE_OUT_DIR: customOutDir,
+      },
+      stdio: 'pipe',
+    });
+    const customManifest = JSON.parse(readFileSync(join(customOutDir, 'manifest.json'), 'utf8')) as {
+      platforms?: Record<string, { uncompressedSizeBytes?: number }>;
+    };
+    assert.equal(customManifest.platforms?.['linux/amd64:wsl-vhdx']?.uncompressedSizeBytes, 65536);
+    assert.match(
+      readFileSync(qemuArgsLog, 'utf8'),
+      new RegExp(`convert -f raw -O vhdx -o subformat=dynamic,block_size=2M .* raw_size=${4096 * 1024 * 1024}`),
+    );
+
+    // Reject unsupported HI0_VHDX_BLOCK_SIZE values before publishing any artifact
+    const invalidBlockOutDir = join(dir, 'invalid-block-out');
+    mkdirSync(invalidBlockOutDir, { recursive: true });
+    assert.throws(() => {
+      execFileSync('bash', [scriptPath], {
+        env: {
+          ...process.env,
+          PATH: `${fakeBin}:${process.env.PATH ?? '/usr/bin:/bin:/sbin:/usr/sbin'}`,
+          HI0_TEST_ROOTFS_DIR: rootfsFixture,
+          HI0_TEST_QEMU_ARGS_LOG: qemuArgsLog,
+          HI0_ALLOW_UNPRIVILEGED_VHDX_TEST: '1',
+          HI0_EXPORT_ENGINE: 'docker',
+          HI0_EXPORT_FORMAT: 'wsl-vhdx',
+          HI0_RUNTIME_ARCH: 'amd64',
+          HI0_VM_IMAGE: 'hi0-runtime:v1',
+          HI0_VHDX_SIZE_MB: '8',
+          HI0_VHDX_BLOCK_SIZE: '32M',
+          HI0_RELEASE_OUT_DIR: invalidBlockOutDir,
+        },
+        stdio: 'pipe',
+      });
+    }, /HI0_VHDX_BLOCK_SIZE/i);
+    assert.equal(existsSync(join(invalidBlockOutDir, 'hi0-runtime-v1-amd64.vhdx.gz')), false);
 
     // Tamper /etc/wsl.conf so automount is enabled and verify export fails before publishing
     writeFileSync(
@@ -1641,7 +1705,9 @@ cp "$src" "$dst"
           ...process.env,
           PATH: `${fakeBin}:${process.env.PATH ?? '/usr/bin:/bin:/sbin:/usr/sbin'}`,
           HI0_TEST_ROOTFS_DIR: rootfsFixture,
-        HI0_ALLOW_UNPRIVILEGED_VHDX_TEST: '1',
+          HI0_TEST_QEMU_ARGS_LOG: qemuArgsLog,
+          HI0_TEST_EXPECTED_VHDX_BLOCK_SIZE: '1M',
+          HI0_ALLOW_UNPRIVILEGED_VHDX_TEST: '1',
           HI0_EXPORT_ENGINE: 'docker',
           HI0_EXPORT_FORMAT: 'wsl-vhdx',
           HI0_RUNTIME_ARCH: 'amd64',
