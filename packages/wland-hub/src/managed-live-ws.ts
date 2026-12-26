@@ -145,6 +145,7 @@ export interface ManagedLiveWebSocketDeps {
   getServerPort: () => number;
   extraAllowedOrigins?: readonly string[];
   authenticateRequest: (req: IncomingMessage, url: URL) => ManagedLiveRequestAuth;
+  ensureVaultReady?: () => Promise<boolean>;
   getShadow?: () => ShadowCompositor | undefined;
   vm?: LiveReflexVmLike;
   hostBrowser?: LiveReflexHostBrowserLike | null;
@@ -892,6 +893,10 @@ export function createManagedLiveWebSocketController(
       activeSessionId = busySession ? busySession.id : resolveCleanOrIdleEmptySessionId();
     }
 
+    await deps.ensureVaultReady?.().catch(() => false);
+    if (clientWs.readyState !== WebSocket.OPEN) {
+      return;
+    }
     const creds = deps.host.resolveLiveVoiceCredentials(activeSessionId);
     if (!creds?.apiKey) {
       sendGuardedWsPayload(

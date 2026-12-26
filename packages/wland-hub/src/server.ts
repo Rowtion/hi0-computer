@@ -2880,7 +2880,11 @@ export async function createHubServer(options: HubServerOptions = {}) {
   desktopBridgeRef = managedAgentHost;
   connectorSubsystem.bindManagedAgentHost(managedAgentHost);
   const managedAgentRoutes = createManagedAgentRouteController({
-    host: managedAgentHost, readJsonBody: (req) => readJsonBody(req), sendJson, sseHeartbeatMs: options.managedSseHeartbeatMs,
+    host: managedAgentHost,
+    readJsonBody: (req) => readJsonBody(req),
+    sendJson,
+    sseHeartbeatMs: options.managedSseHeartbeatMs,
+    ensureVaultReady: () => providerSecretVault.ensureLoadedAsync(),
   });
   const geminiKeyRoutes = createGeminiKeyRouteController({
     vault: geminiKeyVault,
@@ -3060,20 +3064,23 @@ export async function createHubServer(options: HubServerOptions = {}) {
       const hostPlatform = getHostPlatform();
       const defaultRuntime: VmRuntimeKind =
         hostPlatform === 'win32' ? 'wsl2' : hostPlatform === 'darwin' ? 'apple-container' : 'docker';
-      const vm = options.vm
-        ? await options.vm.status()
-        : {
-            runtime: defaultRuntime,
-            vmName: 'hi0-computer',
-            image: 'hi0-runtime:v1',
-            guestArch: getDefaultGuestArch(),
-            vmRunning: false,
-            waylandReady: false,
-            firewallActive: false,
-            blockedCidrs: [],
-            workspaceDir: '',
-            apps: [],
-          };
+      const [vm] = await Promise.all([
+        options.vm
+          ? options.vm.status()
+          : Promise.resolve({
+              runtime: defaultRuntime,
+              vmName: 'hi0-computer',
+              image: 'hi0-runtime:v1',
+              guestArch: getDefaultGuestArch(),
+              vmRunning: false,
+              waylandReady: false,
+              firewallActive: false,
+              blockedCidrs: [],
+              workspaceDir: '',
+              apps: [],
+            }),
+        providerSecretVault.ensureLoadedAsync(),
+      ]);
       if (options.bootstrap && options.vm) {
         options.bootstrap.reconcileVmStatus?.(vm);
       }
@@ -5041,6 +5048,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     getServerPort: () => actualPort ?? port,
     extraAllowedOrigins,
     authenticateRequest: (req, url) => authenticateHubRequest(req, url),
+    ensureVaultReady: () => providerSecretVault.ensureLoadedAsync(),
     arbiter,
     getShadow: () => shadow,
     vm: options.vm,
