@@ -116,7 +116,8 @@ public func resolveAppDisplayName(bundle: Bundle = .main) -> String {
     for key in ["CFBundleDisplayName", "CFBundleName"] {
         if let val = (bundle.object(forInfoDictionaryKey: key) as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines),
-           !val.isEmpty {
+            !val.isEmpty
+        {
             return val
         }
     }
@@ -133,7 +134,8 @@ public func isLSUIElementBundle(infoValue: Any?) -> Bool {
     if let s = (infoValue as? String)?
         .trimmingCharacters(in: .whitespacesAndNewlines)
         .lowercased(),
-       !s.isEmpty {
+        !s.isEmpty
+    {
         return s != "false" && s != "0" && s != "no"
     }
     return true
@@ -158,19 +160,22 @@ public func resolveHi0DataDirInfo(
     plistDataDir: String? = Bundle.main.object(forInfoDictionaryKey: "HI0DataDir") as? String,
     homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
 ) -> ResolvedHi0DataDir {
-    let defaultURL = homeDirectory
+    let defaultURL =
+        homeDirectory
         .appendingPathComponent("Library/Application Support/Hi0")
         .standardizedFileURL
     if let envDataDir = environment["HI0_DATA_DIR"]?
         .trimmingCharacters(in: .whitespacesAndNewlines),
-       !envDataDir.isEmpty {
+        !envDataDir.isEmpty
+    {
         let expanded = (envDataDir as NSString).expandingTildeInPath
         let resolved = URL(fileURLWithPath: expanded).standardizedFileURL
         return ResolvedHi0DataDir(url: resolved, isCustomOverride: resolved.path != defaultURL.path)
     }
     if let plistVal = plistDataDir?
         .trimmingCharacters(in: .whitespacesAndNewlines),
-       !plistVal.isEmpty {
+        !plistVal.isEmpty
+    {
         let expanded = (plistVal as NSString).expandingTildeInPath
         let resolved = URL(fileURLWithPath: expanded).standardizedFileURL
         return ResolvedHi0DataDir(url: resolved, isCustomOverride: resolved.path != defaultURL.path)
@@ -203,7 +208,8 @@ public func resolveHi0LogDir(
     if info.isCustomOverride {
         return info.url.appendingPathComponent("logs")
     }
-    return homeDirectory
+    return
+        homeDirectory
         .appendingPathComponent("Library/Logs/Hi0")
 }
 
@@ -369,12 +375,14 @@ public func resolveExternalHubSetting(
         rawCandidate = trimmed
     } else if let envPort = (environment["HI0_PORT"] ?? environment["HI0_HUB_PORT"])?
         .trimmingCharacters(in: .whitespacesAndNewlines),
-              !envPort.isEmpty {
+        !envPort.isEmpty
+    {
         // Explicit HI0_PORT / HI0_HUB_PORT without HI0_EXTERNAL_HUB_URL forces standalone mode
         return (nil, nil)
     } else if let plistRaw = plistExternalHubURL?
         .trimmingCharacters(in: .whitespacesAndNewlines),
-              !plistRaw.isEmpty {
+        !plistRaw.isEmpty
+    {
         rawCandidate = plistRaw
     } else {
         rawCandidate = nil
@@ -384,10 +392,11 @@ public func resolveExternalHubSetting(
         return (nil, nil)
     }
     guard let comps = URLComponents(string: raw),
-          let scheme = comps.scheme?.lowercased(),
-          scheme == "http",
-          let rawHost = comps.host?.lowercased(),
-          rawHost == "127.0.0.1" || rawHost == "localhost" else {
+        let scheme = comps.scheme?.lowercased(),
+        scheme == "http",
+        let rawHost = comps.host?.lowercased(),
+        rawHost == "127.0.0.1" || rawHost == "localhost"
+    else {
         return (
             nil,
             "External preview Hub URL must use http://127.0.0.1:<port> or http://localhost:<port>."
@@ -404,10 +413,10 @@ public func resolveExternalHubSetting(
         .first(where: { $0.name == "sessionToken" })?
         .value?
         .trimmingCharacters(in: .whitespacesAndNewlines)
-    let inlineViewer = (
-        comps.queryItems?.first(where: { $0.name == "viewerToken" })?.value
-        ?? comps.queryItems?.first(where: { $0.name == "token" })?.value
-    )?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let inlineViewer =
+        (comps.queryItems?.first(where: { $0.name == "viewerToken" })?.value
+        ?? comps.queryItems?.first(where: { $0.name == "token" })?.value)?.trimmingCharacters(
+            in: .whitespacesAndNewlines)
 
     var baseComps = URLComponents()
     baseComps.scheme = "http"

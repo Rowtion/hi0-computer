@@ -5,6 +5,7 @@
     "reg.exe",
     "say",
     "espeak-ng",
+    "swift",
     "uv",
     "uvx"
   ],
