@@ -5440,3 +5440,180 @@ test('useLiveDuplexVoice early retry before getUserMedia synchronizes websocket 
       prevCancelAnimationFrame;
   }
 });
+
+test('SpiritOrbDock hidden-orb bottom subtitles clear .hi0-voice-overlay-pill across all six orb anchors while keeping visible-orb and top-placed offsets unchanged', async () => {
+  const { I18nProvider } = await import('../src/i18n');
+  const { SPIRIT_ORB_MAGNETIC_ANCHORS, SpiritOrbDock } = await import(
+    '../src/managed-agent/SpiritOrbDock'
+  );
+  const { DEFAULT_LIVE_SUBTITLE_STYLE } = await import('../src/managed-agent/live-subtitle-style');
+  await import('../src/managed-agent/LiveVoiceRuntimeBridge');
+
+  const noop = () => {};
+  const now = Date.now();
+  const baseProps = {
+    configured: true,
+    session: null,
+    streaming: null,
+    lastError: null,
+    liveVoiceActive: true,
+    voiceLevel: 0.5,
+    liveVoiceStatus: 'speaking' as const,
+    useSubtitlePortal: false,
+    liveAssistantCaption: {
+      speaker: 'assistant' as const,
+      text: 'Captions stay clear of the floating voice control pill.',
+      final: false,
+      updatedAt: now,
+    },
+    onSendPrompt: noop,
+    onCancel: noop,
+    onAnswerQuestion: noop,
+    onCreateNewSession: noop,
+    onOpenFullActivitySession: noop,
+    onOpenAgentSettings: noop,
+  };
+
+  const bottomSubtitleStyle = { ...DEFAULT_LIVE_SUBTITLE_STYLE, placement: 'bottom' as const };
+  const topSubtitleStyle = { ...DEFAULT_LIVE_SUBTITLE_STYLE, placement: 'top' as const };
+
+  const extractSubtitleStyleAttr = (html: string): string => {
+    const match = html.match(/class="hi0-live-subtitles"[^>]*style="([^"]+)"/);
+    assert.ok(match, `Expected .hi0-live-subtitles with inline style in markup: ${html}`);
+    return match[1];
+  };
+
+  const prevLocalStorage = (globalThis as { localStorage?: unknown }).localStorage;
+  let storedAnchor = 'bottom-center';
+  const mockLocalStorage = {
+    getItem(key: string): string | null {
+      return key === 'hi0.spiritOrb.anchor' ? storedAnchor : null;
+    },
+    setItem(): void {},
+    removeItem(): void {},
+    clear(): void {},
+    key(): string | null {
+      return null;
+    },
+    length: 1,
+  };
+
+  try {
+    (globalThis as { localStorage?: unknown }).localStorage = mockLocalStorage;
+
+    // 1. Hidden-orb bottom subtitles reserve >= 70px clearance for all 6 anchors while .hi0-voice-overlay-pill is active
+    for (const anchor of SPIRIT_ORB_MAGNETIC_ANCHORS) {
+      storedAnchor = anchor;
+      const html = renderToStaticMarkup(
+        React.createElement(
+          I18nProvider,
+          null,
+          React.createElement(SpiritOrbDock, {
+            ...baseProps,
+            visible: false,
+            subtitleStyle: bottomSubtitleStyle,
+          }),
+        ),
+      );
+      assert.match(
+        html,
+        /class="hi0-voice-overlay-pill"/,
+        `Hidden orb with active voice must render .hi0-voice-overlay-pill for anchor=${anchor}`,
+      );
+      assert.match(html, /data-placement="bottom"/);
+      const styleAttr = extractSubtitleStyleAttr(html);
+      const bottomMatch = styleAttr.match(/bottom:(\d+)px/);
+      assert.ok(bottomMatch, `Expected bottom offset in subtitle style for anchor=${anchor}: ${styleAttr}`);
+      const bottomPx = Number(bottomMatch[1]);
+      assert.ok(
+        bottomPx >= 70,
+        `Hidden-orb bottom subtitle for anchor=${anchor} must be >= 70px to clear 54px pill top (got ${bottomPx}px)`,
+      );
+      const expectedBottomPx = anchor === 'bottom-center' ? 98 : 70;
+      assert.equal(
+        bottomPx,
+        expectedBottomPx,
+        `Hidden-orb bottom subtitle for anchor=${anchor} should be ${expectedBottomPx}px (not double-stacked)`,
+      );
+    }
+
+    // 2. Visible-orb bottom subtitle offsets remain unchanged (34px non-bottom-center, 98px bottom-center)
+    for (const [anchor, expectedBottomPx] of [
+      ['top-right', 34],
+      ['bottom-left', 34],
+      ['bottom-center', 98],
+    ] as const) {
+      storedAnchor = anchor;
+      const html = renderToStaticMarkup(
+        React.createElement(
+          I18nProvider,
+          null,
+          React.createElement(SpiritOrbDock, {
+            ...baseProps,
+            visible: true,
+            subtitleStyle: bottomSubtitleStyle,
+          }),
+        ),
+      );
+      assert.doesNotMatch(html, /class="hi0-voice-overlay-pill"/);
+      const styleAttr = extractSubtitleStyleAttr(html);
+      assert.match(
+        styleAttr,
+        new RegExp(`bottom:${expectedBottomPx}px`),
+        `Visible-orb bottom subtitle for anchor=${anchor} must remain ${expectedBottomPx}px`,
+      );
+    }
+
+    // 3. Hidden-orb top-placed subtitles remain unchanged and do not apply bottom clearance
+    for (const [anchor, expectedTopPx] of [
+      ['top-right', 54],
+      ['top-center', 132],
+    ] as const) {
+      storedAnchor = anchor;
+      const html = renderToStaticMarkup(
+        React.createElement(
+          I18nProvider,
+          null,
+          React.createElement(SpiritOrbDock, {
+            ...baseProps,
+            visible: false,
+            subtitleStyle: topSubtitleStyle,
+          }),
+        ),
+      );
+      assert.match(html, /class="hi0-voice-overlay-pill"/);
+      assert.match(html, /data-placement="top"/);
+      const styleAttr = extractSubtitleStyleAttr(html);
+      assert.match(
+        styleAttr,
+        new RegExp(`top:${expectedTopPx}px`),
+        `Hidden-orb top subtitle for anchor=${anchor} must remain top:${expectedTopPx}px`,
+      );
+      assert.doesNotMatch(styleAttr, /bottom:/);
+    }
+  } finally {
+    if (prevLocalStorage === undefined) {
+      delete (globalThis as { localStorage?: unknown }).localStorage;
+    } else {
+      (globalThis as { localStorage?: unknown }).localStorage = prevLocalStorage;
+    }
+  }
+
+  // 4. Pill geometry tokens in live-voice-overlays.css stay synchronized with 18px bottom, 36px height, 36px clearance
+  const { readFileSync } = await import('node:fs');
+  const { dirname, resolve } = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const here = dirname(fileURLToPath(import.meta.url));
+  const css = readFileSync(
+    resolve(here, '../src/managed-agent/live-voice-overlays.css'),
+    'utf8',
+  );
+  const pillBlock = css.match(/\.hi0-voice-overlay-pill\s*\{([^}]*)\}/s);
+  assert.ok(pillBlock, 'Expected .hi0-voice-overlay-pill rule in live-voice-overlays.css');
+  assert.match(pillBlock[1], /--hi0-voice-pill-bottom:\s*18px;/);
+  assert.match(pillBlock[1], /--hi0-voice-pill-height:\s*36px;/);
+  assert.match(pillBlock[1], /--hi0-voice-pill-clearance:\s*36px;/);
+  assert.match(pillBlock[1], /bottom:\s*var\(--hi0-voice-pill-bottom\);/);
+  assert.match(pillBlock[1], /height:\s*var\(--hi0-voice-pill-height\);/);
+});
+
