@@ -1720,6 +1720,64 @@ test('Desktop toasts mount in a dedicated top-level layer above overlays and .hi
     agentModelsCss,
     /\.hi0-mpick__popover--portal\s*\{[^}]*z-index:\s*var\(--z-overlay-popover-portal,\s*6100\);/s,
   );
+  const managedSessionViewCss = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/managed-session-view.css'),
+    'utf8',
+  );
+  assert.match(
+    managedSessionViewCss,
+    /\.hi0-msess__export-menu\s*\{[^}]*z-index:\s*var\(--z-overlay-popover-portal,\s*6100\);/s,
+  );
+  const settingsMacosCss = readFileSync(
+    resolve(consoleRoot, 'src/settings/settings-macos.css'),
+    'utf8',
+  );
+  assert.match(
+    settingsMacosCss,
+    /\.hi0-macset__copy-menu\s*\{[^}]*z-index:\s*var\(--z-overlay-popover-portal,\s*6100\);/s,
+  );
+  const managedStageCss = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/managed-stage.css'),
+    'utf8',
+  );
+  assert.match(
+    managedStageCss,
+    /\.hi0-dwidget__slot-picker\s*\{[^}]*z-index:\s*var\(--z-overlay-popover-portal,\s*6100\);/s,
+  );
+  const hi0BrowserCss = readFileSync(
+    resolve(consoleRoot, 'src/components/hi0-browser.css'),
+    'utf8',
+  );
+  assert.match(
+    hi0BrowserCss,
+    /\.hi0-spatial-deliverable__menu\s*\{[^}]*z-index:\s*var\(--z-overlay-popover-portal,\s*6100\);/s,
+  );
+  assert.match(
+    hi0BrowserCss,
+    /\.hi0-browser-menu--context\s*\{[^}]*z-index:\s*var\(--z-overlay-popover-portal,\s*6100\);/s,
+  );
+  const tooltipModuleCss = readFileSync(
+    resolve(consoleRoot, 'src/components/arc/tooltip/tooltip.module.css'),
+    'utf8',
+  );
+  assert.match(
+    tooltipModuleCss,
+    /\.tooltip\s*\{[^}]*z-index:\s*var\(--z-overlay-popover-portal,\s*6100\);/s,
+  );
+  for (const relPath of [
+    'src/settings/ExternalAgentAccessRow.tsx',
+    'src/managed-agent/DesktopWidgetLayer.tsx',
+    'src/components/SpatialDeliverableCard.tsx',
+    'src/components/Hi0BrowserWindow.tsx',
+    'src/SystemContextMenu.tsx',
+  ]) {
+    const tsxSrc = readFileSync(resolve(consoleRoot, relPath), 'utf8');
+    assert.doesNotMatch(
+      tsxSrc,
+      /<DropdownMenu\.Content\b(?:[^>]|=>)*?\bstyle=\{\{[^}]*\bzIndex:\s*\d+/s,
+      `${relPath} must not hardcode numeric inline zIndex on DropdownMenu.Content`,
+    );
+  }
   const errorBoundaryTsx = readFileSync(
     resolve(consoleRoot, 'src/components/SurfaceErrorBoundary.tsx'),
     'utf8',
@@ -1734,6 +1792,10 @@ test('Desktop toasts mount in a dedicated top-level layer above overlays and .hi
   assert.match(diCss, /\.hi0-di-toast\s*\{[^}]*pointer-events:\s*auto;/s);
 
   const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
+  assert.match(
+    consoleCss,
+    /\.hi0-ctx-menu\s*\{[^}]*z-index:\s*var\(--z-overlay-popover-portal,\s*6100\);/s,
+  );
   assert.match(
     consoleCss,
     /\.hi0-fs-exit-zone\s*\{[^}]*z-index:\s*var\(--z-fullscreen-exit,\s*4270\);/s,

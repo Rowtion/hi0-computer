@@ -1636,7 +1636,7 @@
 /* System OS Right-Click Context Menu (Solid Matte Abyss / Cloud) */
 .hi0-ctx-menu {
   position: relative;
-  z-index: 5400;
+  z-index: var(--z-overlay-popover-portal, 6100);
   min-width: 204px;
   padding: 5px;
   border-radius: var(--radius-md, 12px);

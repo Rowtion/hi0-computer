@@ -758,6 +758,7 @@
 }
 
 .hi0-macset__copy-menu {
+  z-index: var(--z-overlay-popover-portal, 6100);
   min-width: 248px;
   max-width: 300px;
   padding: 5px;

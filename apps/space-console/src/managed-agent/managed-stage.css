@@ -2026,6 +2026,7 @@
 }
 
 .hi0-dwidget__slot-picker {
+  z-index: var(--z-overlay-popover-portal, 6100);
   min-width: 184px;
   padding: 5px;
   border-radius: 9px;
