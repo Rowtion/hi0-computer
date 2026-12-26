@@ -43,6 +43,10 @@ import {
   buildWslCgroupCapLockedUserExecArgs,
   DEFAULT_WSL_CGROUP_PATH,
 } from './vm-exec-security.js';
+import {
+  createAbortError,
+  streamDecompressedArchiveToChildStdin,
+} from './vm-archive-stream.js';
 
 export type WslExecFn = (
   args: string[],
@@ -75,15 +79,6 @@ export interface WslProjectMountSpec {
   winPath: string;
   mountName: string;
   readOnly: boolean;
-}
-
-function createAbortError(reason: unknown): Error {
-  return reason instanceof Error
-    ? reason
-    : Object.assign(new Error('The operation was aborted'), {
-        name: 'AbortError',
-        code: 'ABORT_ERR',
-      });
 }
 
 function isAbortError(err: unknown): boolean {
@@ -1398,88 +1393,21 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
 
     // Stream decompressed rootfs tar bytes directly into `wsl.exe --import <distro> <dir> - --version 2` stdin
     // so `.tar.zst` archives never write an intermediate uncompressed `.tar` file to disk.
-    const timeoutMs = 300_000;
     const child = this.spawnWslFn(
       this.activeWslBin(),
       ['--import', distroName, installDir, '-', '--version', '2'],
       this.wslEnv(),
     );
-    if (!child.stdin) {
-      child.kill('SIGKILL');
-      throw new Error('wsl.exe --import process missing writable stdin');
-    }
-
-    const stderrChunks: Buffer[] = [];
-    let stderrBytes = 0;
-    child.stderr?.on('data', (chunk: Buffer | string) => {
-      if (stderrBytes < 32_768) {
-        const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
-        stderrChunks.push(buf);
-        stderrBytes += buf.byteLength;
-      }
+    await streamDecompressedArchiveToChildStdin({
+      archivePath,
+      child,
+      decompressor: createZstdDecompressorStream(),
+      commandLabel: 'wsl.exe --import',
+      timeoutMs: 300_000,
+      maxStderrBytes: 32_768,
+      decodeStderr: decodeWslOutput,
+      signal,
     });
-    child.stdout?.resume();
-
-    let timedOut = false;
-    let aborted = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      killProcessTree(child, process.platform, { graceMs: 200 });
-    }, timeoutMs);
-
-    const onAbort = () => {
-      aborted = true;
-      killProcessTree(child, process.platform, { graceMs: 200 });
-    };
-    signal?.addEventListener('abort', onAbort, { once: true });
-
-    const exitPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
-      (resolveExit, rejectExit) => {
-        child.once('error', rejectExit);
-        child.once('close', (code, exitSignal) => resolveExit({ code, signal: exitSignal }));
-      },
-    );
-
-    let pipeError: Error | null = null;
-    try {
-      await pipeline(
-        createReadStream(archivePath, { highWaterMark: 1024 * 1024 }),
-        createZstdDecompressorStream(),
-        child.stdin,
-        ...(signal ? [{ signal }] : []),
-      );
-    } catch (err) {
-      pipeError = err instanceof Error ? err : new Error(String(err));
-      if (child.exitCode === null && !child.killed) {
-        killProcessTree(child, process.platform, { graceMs: 200 });
-      }
-    }
-
-    let exitResult: { code: number | null; signal: NodeJS.Signals | null };
-    try {
-      exitResult = await exitPromise;
-    } finally {
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', onAbort);
-    }
-
-    if (aborted || signal?.aborted) {
-      throw createAbortError(signal?.reason);
-    }
-    if (timedOut) {
-      throw new Error(`wsl.exe --import timed out after ${timeoutMs}ms`);
-    }
-    if (exitResult.code !== 0) {
-      const stderr = decodeWslOutput(Buffer.concat(stderrChunks)).trim();
-      const detail =
-        stderr ||
-        pipeError?.message ||
-        `exit code ${exitResult.code ?? exitResult.signal ?? 'unknown'}`;
-      throw new Error(`wsl.exe --import failed: ${detail}`);
-    }
-    if (pipeError) {
-      throw pipeError;
-    }
   }
 
   private async stageImportImageArchive(

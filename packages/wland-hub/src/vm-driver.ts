@@ -5,7 +5,6 @@ import {
   chmodSync,
   closeSync,
   constants as fsConstants,
-  createReadStream,
   existsSync,
   mkdirSync,
   openSync,
@@ -20,7 +19,6 @@ import {
 import * as fsp from 'node:fs/promises';
 import { cpus as osCpus, totalmem as osTotalmem } from 'node:os';
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
-import { pipeline } from 'node:stream/promises';
 import * as zlib from 'node:zlib';
 import {
   buildHostToolEnv,
@@ -64,6 +62,10 @@ import {
   ShellDispatcherBootError,
   type ShellDispatcherStats,
 } from './shell-dispatcher.js';
+import {
+  createAbortError,
+  streamDecompressedArchiveToChildStdin,
+} from './vm-archive-stream.js';
 export { SHELL_DISPATCHER_PY, ShellDispatcher, ShellDispatcherBootError, type ShellDispatcherStats };
 
 const LIBREOFFICE_DEFAULTS_XCD = [
@@ -4501,15 +4503,8 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
 
   async loadImageArchive(tarPath: string, signal?: AbortSignal): Promise<void> {
     if (this.localMode) return;
-    const toAbortError = (reason: unknown): Error =>
-      reason instanceof Error
-        ? reason
-        : Object.assign(new Error('The operation was aborted'), {
-            name: 'AbortError',
-            code: 'ABORT_ERR',
-          });
     if (signal?.aborted) {
-      throw toAbortError(signal.reason);
+      throw createAbortError(signal.reason);
     }
     const compression = detectArchiveCompression(tarPath);
     if (compression === 'none') {
@@ -4519,81 +4514,16 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
 
     // Stream decompressed OCI tar bytes directly into `container image load` stdin
     // so compressed `.tar.gz` and `.tar.zst` archives never write a second uncompressed `.tar` file to disk.
-    const timeoutMs = 300_000;
     const child = this.spawnContainerFn(['image', 'load'], this.env());
-    if (!child.stdin) {
-      child.kill('SIGKILL');
-      throw new Error('container image load process missing writable stdin');
-    }
-
-    let stderr = '';
-    child.stderr?.on('data', (chunk: Buffer | string) => {
-      if (stderr.length < 16_384) {
-        stderr += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
-      }
+    await streamDecompressedArchiveToChildStdin({
+      archivePath: tarPath,
+      child,
+      decompressor: compression === 'zstd' ? createZstdDecompressorStream() : zlib.createGunzip(),
+      commandLabel: 'container image load',
+      timeoutMs: 300_000,
+      maxStderrBytes: 16_384,
+      signal,
     });
-    // Drain stdout so the child process never blocks on a full pipe buffer
-    child.stdout?.resume();
-
-    let timedOut = false;
-    let aborted = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      killProcessTree(child, process.platform, { graceMs: 200 });
-    }, timeoutMs);
-
-    const onAbort = () => {
-      aborted = true;
-      killProcessTree(child, process.platform, { graceMs: 200 });
-    };
-    signal?.addEventListener('abort', onAbort, { once: true });
-
-    const exitPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
-      (resolveExit, rejectExit) => {
-        child.once('error', rejectExit);
-        child.once('close', (code, exitSignal) => resolveExit({ code, signal: exitSignal }));
-      },
-    );
-
-    let pipeError: Error | null = null;
-    try {
-      await pipeline(
-        createReadStream(tarPath, { highWaterMark: 1024 * 1024 }),
-        compression === 'zstd' ? createZstdDecompressorStream() : zlib.createGunzip(),
-        child.stdin,
-        ...(signal ? [{ signal }] : []),
-      );
-    } catch (err) {
-      pipeError = err instanceof Error ? err : new Error(String(err));
-      if (child.exitCode === null && !child.killed) {
-        killProcessTree(child, process.platform, { graceMs: 200 });
-      }
-    }
-
-    let exitResult: { code: number | null; signal: NodeJS.Signals | null };
-    try {
-      exitResult = await exitPromise;
-    } finally {
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', onAbort);
-    }
-
-    if (aborted || signal?.aborted) {
-      throw toAbortError(signal?.reason);
-    }
-    if (timedOut) {
-      throw new Error(`container image load timed out after ${timeoutMs}ms`);
-    }
-    if (exitResult.code !== 0) {
-      const detail =
-        stderr.trim() ||
-        pipeError?.message ||
-        `exit code ${exitResult.code ?? exitResult.signal ?? 'unknown'}`;
-      throw new Error(`container image load failed: ${detail}`);
-    }
-    if (pipeError) {
-      throw pipeError;
-    }
   }
 
   protected async inspectContainerStateUncached(): Promise<OciContainerProbeResult> {
