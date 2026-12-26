@@ -1,11 +1,20 @@
+import {
+  encodeHostBrowserFrame,
+  type HostBrowserActiveSurface,
+  type HostBrowserCursorMessage,
+  type HostBrowserMouseButton,
+  type HostBrowserStateEvent,
+  type HostBrowserStatusWireResponse,
+  type HostBrowserTabItem,
+  type HostBrowserUnavailableReason,
+  type HostBrowserViewport,
+} from '@hi0/protocol';
 import { rmSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { WebSocket } from 'ws';
 import {
-  encodeHostBrowserFrame,
   validateHostBrowserCdpCommand,
   validateHostBrowserNavigationUrl,
-  type HostBrowserActiveSurface,
   type HostBrowserConsoleQuery,
   type HostBrowserConsoleResult,
   type HostBrowserContextInfo,
@@ -17,19 +26,14 @@ import {
   type HostBrowserHistoryAction,
   type HostBrowserHistoryResult,
   type HostBrowserInputEvent,
-  type HostBrowserMouseButton,
   type HostBrowserNavigateResult,
   type HostBrowserNavigationEvent,
   type HostBrowserNavigationUrlOptions,
   type HostBrowserNetworkQuery,
   type HostBrowserNetworkResult,
   type HostBrowserScreenshotResult,
-  type HostBrowserStateEvent,
   type HostBrowserStatus,
-  type HostBrowserTabItem,
   type HostBrowserTabsResponse,
-  type HostBrowserUnavailableReason,
-  type HostBrowserViewport,
 } from './host-browser-manager.js';
 import type { OffscreenPageVerificationResult } from './deliverable-quality-gate.js';
 import type {
@@ -536,7 +540,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
   >();
   let unsubFrames: (() => void) | null = null;
   let unsubState: (() => void) | null = null;
-  let lastFramePacket: Buffer | null = null;
+  let lastFramePacket: Uint8Array | null = null;
   let lastFrameTargetId: string | null = null;
   let lastFrameViewportSig: string | null = null;
   let lastActiveSurface: HostBrowserActiveSurface = null;
@@ -757,13 +761,14 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
   const broadcastCursor = (cursor: { x: number; y: number; action?: string; ts?: number }): void => {
     if (!hasFrameClients()) return;
     if (!Number.isFinite(cursor.x) || !Number.isFinite(cursor.y)) return;
-    const payload = JSON.stringify({
+    const cursorMessage: HostBrowserCursorMessage = {
       type: 'cursor',
       x: Math.round(cursor.x),
       y: Math.round(cursor.y),
       ...(cursor.action ? { action: cursor.action } : {}),
       ts: typeof cursor.ts === 'number' && Number.isFinite(cursor.ts) ? cursor.ts : Date.now(),
-    });
+    };
+    const payload = JSON.stringify(cursorMessage);
     for (const [client, meta] of wsClients.entries()) {
       if (meta.stateOnly || client.readyState !== WebSocket.OPEN) continue;
       try {
@@ -1452,7 +1457,10 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       const newTabUrl = deps.getNewTabUrl?.() ?? null;
       if (isEnabled() && hostBrowser) {
         const st = hostBrowser.getStatus();
-        sendJson(res, 200, {
+        const statusResponse: HostBrowserStatusWireResponse & {
+          binary?: HostBrowserStatus['binary'];
+          cft?: HostBrowserStatus['cft'];
+        } = {
           ok: true,
           backend: 'host-cdp',
           available: true,
@@ -1466,9 +1474,10 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
           ...(st.cft ? { cft: st.cft } : {}),
           previewOrigin,
           newTabUrl,
-        });
+        };
+        sendJson(res, 200, statusResponse);
       } else {
-        sendJson(res, 200, {
+        const statusResponse: HostBrowserStatusWireResponse = {
           ok: true,
           backend: 'host-cdp',
           available: false,
@@ -1480,7 +1489,8 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
           activeSurface: lastActiveSurface,
           previewOrigin,
           newTabUrl,
-        });
+        };
+        sendJson(res, 200, statusResponse);
       }
       return true;
     }

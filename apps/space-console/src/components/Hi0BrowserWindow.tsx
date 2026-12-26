@@ -58,7 +58,7 @@ import {
 import type {
   HostBrowserDownloadNotice,
   HostBrowserUnavailableReason,
-} from './host-browser-helpers';
+} from '@hi0/protocol';
 import {
   makeSpatialDeliverableCardId,
   useLiveCanvasActivity,

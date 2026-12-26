@@ -1,3 +1,13 @@
+import {
+  decodeHostBrowserFrame,
+  type DecodedHostBrowserFrame,
+  type HostBrowserClientMessage,
+  type HostBrowserCursorMessage,
+  type HostBrowserKeyMessage,
+  type HostBrowserMouseButton,
+  type HostBrowserStateEvent,
+  type HostBrowserViewport,
+} from '@hi0/protocol';
 import { useEffect, useId, useRef, useState } from 'react';
 import { useI18n } from '../i18n';
 import { Button, Textarea } from '../ui';
@@ -15,18 +25,10 @@ import {
   shouldHideWaylandStatusPill,
   shouldSleepHostBrowserStream,
   useHostBrowserController,
-  type BrowserBackendKind,
   type ContainedRect,
-  type HostBrowserActiveSurface,
   type HostBrowserContextRequest,
-  type HostBrowserCursorMessage,
-  type HostBrowserDownloadNotice,
-  type HostBrowserStateMessage,
-  type HostBrowserStatusResponse,
   type HostBrowserSurfaceHandoffDecision,
   type HostBrowserSurfaceHandoffInput,
-  type HostBrowserUnavailableReason,
-  type HostBrowserViewportSize,
   type UseHostBrowserControllerOptions,
 } from './host-browser-helpers';
 
@@ -43,24 +45,12 @@ export {
   shouldHideWaylandStatusPill,
   shouldSleepHostBrowserStream,
   useHostBrowserController,
-  type BrowserBackendKind,
   type ContainedRect,
-  type HostBrowserActiveSurface,
   type HostBrowserContextRequest,
-  type HostBrowserCursorMessage,
-  type HostBrowserDownloadNotice,
-  type HostBrowserStateMessage,
-  type HostBrowserStatusResponse,
   type HostBrowserSurfaceHandoffDecision,
   type HostBrowserSurfaceHandoffInput,
-  type HostBrowserUnavailableReason,
-  type HostBrowserViewportSize,
   type UseHostBrowserControllerOptions,
 };
-
-export const HOST_BROWSER_FRAME_MAGIC = 0x48; // 'H'
-export const HOST_BROWSER_FRAME_FORMAT_JPEG = 0x01;
-export const HOST_BROWSER_FRAME_HEADER_BYTES = 10;
 
 export const MIN_MEASURED_VIEWPORT_PX = 100;
 export const MIN_BROWSER_VIEWPORT_WIDTH = 280;
@@ -70,15 +60,6 @@ export const MIN_UNATTENDED_BROWSER_RESIZE_HEIGHT = 640;
 export const MAX_UNATTENDED_BROWSER_RESIZE_HEIGHT = 1800;
 export const MAX_BROWSER_VIEWPORT_WIDTH = 3840;
 export const MAX_BROWSER_VIEWPORT_HEIGHT = 2160;
-
-export interface DecodedHostBrowserFrame {
-  magic: number;
-  format: number;
-  width: number;
-  height: number;
-  seq: number;
-  jpegBytes: Uint8Array<ArrayBuffer>;
-}
 
 export interface RectLike {
   left: number;
@@ -92,50 +73,6 @@ export interface ViewportSizeLike {
   height: number;
 }
 
-export type HostBrowserMouseButton = 'left' | 'right' | 'middle';
-
-export interface HostBrowserResizeMessage {
-  type: 'resize';
-  width: number;
-  height: number;
-  dpr?: number;
-}
-
-export interface HostBrowserMouseMessage {
-  type: 'mouse';
-  eventType: 'mouseMoved' | 'mousePressed' | 'mouseReleased';
-  x: number;
-  y: number;
-  button?: HostBrowserMouseButton;
-  clickCount?: number;
-  modifiers?: number;
-}
-
-export interface HostBrowserWheelMessage {
-  type: 'wheel';
-  x: number;
-  y: number;
-  deltaX: number;
-  deltaY: number;
-  modifiers?: number;
-}
-
-export interface HostBrowserKeyMessage {
-  type: 'key';
-  eventType: 'keyDown' | 'keyUp' | 'char';
-  key?: string;
-  code?: string;
-  text?: string;
-  windowsVirtualKeyCode?: number;
-  modifiers?: number;
-}
-
-export type HostBrowserClientMessage =
-  | HostBrowserResizeMessage
-  | HostBrowserMouseMessage
-  | HostBrowserWheelMessage
-  | HostBrowserKeyMessage;
-
 export interface HostBrowserViewportProps {
   /** Forward mouse/wheel/keyboard events ONLY when true (false in read-only AGENT_CONTROL). */
   interactive: boolean;
@@ -144,9 +81,9 @@ export interface HostBrowserViewportProps {
   /** Optional explicit WebSocket URL override (defaults to ws(s)://<host>/ws/host-browser). */
   wsUrl?: string;
   /** Latest known remote CSS viewport dimensions from /api/browser/status or WS state. */
-  remoteViewport?: HostBrowserViewportSize | null;
+  remoteViewport?: HostBrowserViewport | null;
   /** Called whenever the server pushes a { type: 'state', ... } update. */
-  onStateChange?: (state: HostBrowserStateMessage) => void;
+  onStateChange?: (state: HostBrowserStateEvent) => void;
   /** Called whenever the server pushes a { type: 'cursor', ... } update. */
   onAgentCursor?: (cursor: HostBrowserCursorMessage) => void;
   /** Called when the user interacts with the canvas so the parent window can raise/focus. */
@@ -163,65 +100,6 @@ export interface HostBrowserViewportProps {
    * so websites never collapse into narrow mobile hamburger layouts.
    */
   preserveDesktopLayout?: boolean;
-}
-
-/**
- * Decode a binary Host GPU Browser screencast frame:
- * Byte 0: 0x48 ('H'), Byte 1: 0x01 (jpeg), Bytes 2-3: uint16BE width,
- * Bytes 4-5: uint16BE height, Bytes 6-9: uint32BE seq, Bytes 10..end: JPEG bytes.
- */
-export function decodeHostBrowserFrame(
-  buf: ArrayBuffer | Uint8Array,
-): DecodedHostBrowserFrame | null {
-  let bytes: Uint8Array;
-  if (buf instanceof ArrayBuffer) {
-    bytes = new Uint8Array(buf);
-  } else if (buf instanceof Uint8Array) {
-    bytes = buf;
-  } else {
-    return null;
-  }
-
-  if (bytes.byteLength <= HOST_BROWSER_FRAME_HEADER_BYTES) {
-    return null;
-  }
-
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const magic = view.getUint8(0);
-  const format = view.getUint8(1);
-  if (magic !== HOST_BROWSER_FRAME_MAGIC || format !== HOST_BROWSER_FRAME_FORMAT_JPEG) {
-    return null;
-  }
-
-  const width = view.getUint16(2, false);
-  const height = view.getUint16(4, false);
-  const seq = view.getUint32(6, false);
-  if (width === 0 || height === 0) {
-    return null;
-  }
-
-  const payloadLen = bytes.byteLength - HOST_BROWSER_FRAME_HEADER_BYTES;
-  let jpegBytes: Uint8Array<ArrayBuffer>;
-  if (bytes.buffer instanceof ArrayBuffer) {
-    jpegBytes = new Uint8Array(
-      bytes.buffer,
-      bytes.byteOffset + HOST_BROWSER_FRAME_HEADER_BYTES,
-      payloadLen,
-    );
-  } else {
-    const copy = new Uint8Array(payloadLen);
-    copy.set(bytes.subarray(HOST_BROWSER_FRAME_HEADER_BYTES));
-    jpegBytes = copy;
-  }
-
-  return {
-    magic,
-    format,
-    width,
-    height,
-    seq,
-    jpegBytes,
-  };
 }
 
 /**
@@ -1040,12 +918,12 @@ export function HostBrowserViewport({
   }, [connectionState, hasFrame]);
 
   const [containerSize, setContainerSize] = useState<ViewportSizeLike>({ width: 0, height: 0 });
-  const [serverViewport, setServerViewport] = useState<HostBrowserViewportSize | null>(remoteViewport);
+  const [serverViewport, setServerViewport] = useState<HostBrowserViewport | null>(remoteViewport);
   const [lastFrameSize, setLastFrameSize] = useState<ViewportSizeLike | null>(null);
   const [lastBitmapSize, setLastBitmapSize] = useState<ViewportSizeLike | null>(null);
 
-  const serverViewportRef = useRef<HostBrowserViewportSize | null>(remoteViewport);
-  const lastSentResizeRef = useRef<HostBrowserViewportSize | null>(null);
+  const serverViewportRef = useRef<HostBrowserViewport | null>(remoteViewport);
+  const lastSentResizeRef = useRef<HostBrowserViewport | null>(null);
   const lastSentResizeSigRef = useRef<string>('');
   const lastFrameSizeRef = useRef<ViewportSizeLike | null>(null);
   const lastBitmapSizeRef = useRef<ViewportSizeLike | null>(null);
@@ -1377,7 +1255,7 @@ export function HostBrowserViewport({
           try {
             const parsed = JSON.parse(ev.data) as Record<string, unknown>;
             if (parsed.type === 'state' && parsed.backend === 'host-cdp') {
-              const stateMsg = parsed as unknown as HostBrowserStateMessage;
+              const stateMsg = parsed as unknown as HostBrowserStateEvent;
               const prevHasDesktopViewer = hasDesktopViewerRef.current;
               if (typeof stateMsg.hasDesktopViewer === 'boolean') {
                 hasDesktopViewerRef.current = stateMsg.hasDesktopViewer;

@@ -37,6 +37,7 @@ import {
   type ViewportSize,
   type WindowRect,
 } from './window-layout';
+import type { HostBrowserActiveSurface } from '@hi0/protocol';
 import {
   isNewTabBrowserUrl,
   makeSpatialWaylandCardId,
@@ -65,7 +66,6 @@ import {
   shouldHideWaylandStatusPill,
   shouldSleepHostBrowserStream,
   useHostBrowserController,
-  type HostBrowserActiveSurface,
   type HostBrowserContextRequest,
 } from './components/host-browser-helpers';
 import {
