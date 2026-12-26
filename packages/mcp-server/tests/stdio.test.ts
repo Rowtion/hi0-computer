@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { createHubServer } from '@hi0/wland-hub/server';
 
 interface PendingRpcEntry {
@@ -1973,8 +1974,9 @@ test('stdio server handles non-EPIPE stdout write errors and stdin errors cleanl
     const port = typeof addr === 'object' && addr ? addr.port : 0;
     const hubUrl = `http://127.0.0.1:${port}`;
 
+    const stdioModuleUrl = pathToFileURL(resolve('src/stdio.ts')).href;
     const script = `
-      import { startMcpStdioServer } from ${JSON.stringify(resolve('src/stdio.ts'))};
+      import { startMcpStdioServer } from ${JSON.stringify(stdioModuleUrl)};
       let unhandled = 0;
       process.on('unhandledRejection', (err) => {
         unhandled += 1;
@@ -1996,11 +1998,19 @@ test('stdio server handles non-EPIPE stdout write errors and stdin errors cleanl
         });
       }
       if (${JSON.stringify(mode)} === 'stdin-error') {
-        setTimeout(() => {
-          const e = new Error('simulated stdin EIO failure');
-          e.code = 'EIO';
-          process.stdin.emit('error', e);
-        }, 250);
+        const origWrite = process.stdout.write.bind(process.stdout);
+        let writes = 0;
+        process.stdout.write = ((...args) => {
+          writes += 1;
+          if (writes === 2) {
+            setImmediate(() => {
+              const e = new Error('simulated stdin EIO failure');
+              e.code = 'EIO';
+              process.stdin.emit('error', e);
+            });
+          }
+          return origWrite(...args);
+        });
       }
     `;
 
@@ -2052,10 +2062,9 @@ test('stdio server handles non-EPIPE stdout write errors and stdin errors cleanl
       ]);
 
       const exitPromise = once(child, 'exit') as Promise<[number | null, NodeJS.Signals | null]>;
-      if (mode === 'stdout-write') {
-        // Trigger a second stdout.write via out-of-band ping
-        child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 11, method: 'ping' }) + '\n');
-      }
+      // Trigger a second stdout.write via out-of-band ping (throws EIO in stdout-write mode,
+      // or schedules process.stdin.emit('error', ...) in stdin-error mode).
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 11, method: 'ping' }) + '\n');
 
       const [exitCode, signalCode] = await Promise.race([
         exitPromise,
