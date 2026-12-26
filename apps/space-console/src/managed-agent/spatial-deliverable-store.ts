@@ -99,8 +99,6 @@ const IDLE_LIVE_ACTIVITY: LiveCanvasActivityState = {
 };
 
 let activeDeliverables: readonly SpatialDeliverableItem[] = [];
-let lastStashedDeliverable: SpatialDeliverableItem | null = null;
-let stashPulseSeq = 0;
 let cachedStageSources: readonly LiveVoiceStageSource[] = [];
 let liveCanvasActivity: LiveCanvasActivityState = IDLE_LIVE_ACTIVITY;
 const dismissedOutputIds = new Set<string>();
@@ -152,9 +150,6 @@ function ensureHi0UiCompilerLoaded(): ReturnType<typeof getRegisteredHi0UiCompil
           if (item.kind === 'hi0-ui' && item.rawHi0UiCode) {
             outputIds.add(item.outputId);
           }
-        }
-        if (lastStashedDeliverable?.kind === 'hi0-ui' && lastStashedDeliverable.rawHi0UiCode) {
-          outputIds.add(lastStashedDeliverable.outputId);
         }
         for (const outputId of outputIds) {
           flushDeferredDeliverableCompile(outputId, { includeFinal: true });
@@ -209,12 +204,6 @@ function flushDeferredDeliverableCompile(
   };
 
   if (dismissedOutputIds.has(outputId)) {
-    if (lastStashedDeliverable && lastStashedDeliverable.outputId === outputId) {
-      const updatedStashed = compileItem(lastStashedDeliverable);
-      if (updatedStashed) {
-        updateStashedSnapshot(updatedStashed, false);
-      }
-    }
     return;
   }
 
@@ -242,7 +231,6 @@ function scheduleDeferredDeliverableCompile(outputId: string, delayMs: number): 
   pendingCompileTimers.set(outputId, timer);
 }
 const activityListeners = new Set<() => void>();
-const stashListeners = new Set<() => void>();
 
 export interface SpatialAppEvent {
   outputId: string;
@@ -308,12 +296,6 @@ function emitActivityChange(): void {
   }
 }
 
-function emitStashChange(): void {
-  for (const listener of stashListeners) {
-    listener();
-  }
-}
-
 export function getLiveCanvasActivity(): LiveCanvasActivityState {
   return liveCanvasActivity;
 }
@@ -356,61 +338,6 @@ export function useLiveCanvasActivity(): LiveCanvasActivityState {
     getLiveCanvasActivity,
     getLiveCanvasActivity,
   );
-}
-
-export interface StashedDeliverableSnapshot {
-  item: SpatialDeliverableItem | null;
-  pulseSeq: number;
-}
-
-let stashedSnapshot: StashedDeliverableSnapshot = { item: null, pulseSeq: 0 };
-
-function updateStashedSnapshot(nextItem: SpatialDeliverableItem | null, bumpPulse = false): void {
-  lastStashedDeliverable = nextItem;
-  if (bumpPulse) {
-    stashPulseSeq += 1;
-  }
-  stashedSnapshot = {
-    item: lastStashedDeliverable,
-    pulseSeq: stashPulseSeq,
-  };
-  emitStashChange();
-}
-
-export function getStashedDeliverableSnapshot(): StashedDeliverableSnapshot {
-  return stashedSnapshot;
-}
-
-export function subscribeStashedDeliverable(listener: () => void): () => void {
-  stashListeners.add(listener);
-  return () => {
-    stashListeners.delete(listener);
-  };
-}
-
-export function useStashedDeliverable(): StashedDeliverableSnapshot {
-  return useSyncExternalStore(
-    subscribeStashedDeliverable,
-    getStashedDeliverableSnapshot,
-    getStashedDeliverableSnapshot,
-  );
-}
-
-export function restoreStashedDeliverable(): SpatialDeliverableItem | null {
-  if (!lastStashedDeliverable) return null;
-  const restored = lastStashedDeliverable;
-  dismissedOutputIds.delete(restored.outputId);
-  const exists = activeDeliverables.some((item) => item.outputId === restored.outputId);
-  if (!exists) {
-    const next = [...activeDeliverables, restored];
-    if (next.length > MAX_SPATIAL_DELIVERABLES) {
-      next.splice(0, next.length - MAX_SPATIAL_DELIVERABLES);
-    }
-    activeDeliverables = next;
-  }
-  updateStashedSnapshot(null, false);
-  emitChange();
-  return restored;
 }
 
 export function getSpatialDeliverables(): readonly SpatialDeliverableItem[] {
@@ -717,15 +644,7 @@ export function upsertSpatialDeliverableFromLiveOutput(
   const outputId = input.outputId.trim();
   if (!outputId) return getSpatialDeliverable();
 
-  // If the user stashed a synthesizing card to work on something else, keep updating the
-  // stashed snapshot silently in the background so restoring it opens the completed deliverable!
   if (dismissedOutputIds.has(outputId)) {
-    if (lastStashedDeliverable && lastStashedDeliverable.outputId === outputId) {
-      const updatedStashed = buildUpdatedDeliverable(input, outputId, lastStashedDeliverable);
-      if (updatedStashed) {
-        updateStashedSnapshot(updatedStashed, input.final && !lastStashedDeliverable.final);
-      }
-    }
     return getSpatialDeliverable();
   }
 
@@ -853,19 +772,6 @@ export function abortUnfinishedSpatialDeliverable(outputId?: string): boolean {
     emitChange();
   }
 
-  if (
-    lastStashedDeliverable &&
-    (!outputId || lastStashedDeliverable.outputId === outputId) &&
-    isUnfinishedSynthesizingDeliverable(lastStashedDeliverable)
-  ) {
-    clearPendingCompileTimer(lastStashedDeliverable.outputId);
-    lastCompileAtByOutputId.delete(lastStashedDeliverable.outputId);
-    streamingCompilersByOutputId.delete(lastStashedDeliverable.outputId);
-    dismissedOutputIds.add(lastStashedDeliverable.outputId);
-    updateStashedSnapshot(null, false);
-    changed = true;
-  }
-
   const stillSynthesizing = activeDeliverables.some((item) => item.synthesizing || item.streaming);
   if (changed && !stillSynthesizing && liveCanvasActivity.phase === 'synthesizing') {
     setLiveCanvasActivity({ phase: 'idle' });
@@ -881,22 +787,16 @@ export function dismissSpatialDeliverable(outputId?: string): void {
     dismissedOutputIds.add(outputId);
     const idx = activeDeliverables.findIndex((item) => item.outputId === outputId);
     if (idx < 0) return;
-    const stashed = activeDeliverables[idx]!;
     activeDeliverables = activeDeliverables.filter((item) => item.outputId !== outputId);
-    updateStashedSnapshot(stashed, true);
     emitChange();
     return;
   }
   clearAllPendingCompileTimers();
   if (activeDeliverables.length === 0) return;
-  const last = activeDeliverables[activeDeliverables.length - 1] ?? null;
   for (const item of activeDeliverables) {
     dismissedOutputIds.add(item.outputId);
   }
   activeDeliverables = [];
-  if (last) {
-    updateStashedSnapshot(last, true);
-  }
   emitChange();
 }
 
@@ -906,8 +806,6 @@ export function resetSpatialDeliverableForTest(): void {
   cachedStageSources = [];
   liveCanvasActivity = IDLE_LIVE_ACTIVITY;
   dismissedOutputIds.clear();
-  stashPulseSeq = 0;
-  updateStashedSnapshot(null, false);
   emitActivityChange();
   emitChange();
 }

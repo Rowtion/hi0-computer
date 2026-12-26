@@ -293,6 +293,8 @@ test('formatMcpToolName localizes active MCP tools directly and removed Studio/c
     'catalog.tab.catalog',
     'catalog.tab.webapp',
     'desktop.launcher.installOnDemandAria',
+    'managed.sidebar.restoreDeliverable',
+    'managed.sidebar.stashedPillAria',
     'menu.app.installAndOpen',
     'stage.agentStrip.aria',
     'stage.agentStrip.executingFallback',

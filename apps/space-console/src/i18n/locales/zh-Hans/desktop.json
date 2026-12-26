@@ -502,8 +502,6 @@
   "managed.sidebar.activeCanvasTitle": "当前活跃网页组",
   "managed.sidebar.activeCanvasPages": "{{count}} 页",
   "managed.sidebar.resumeCanvas": "回到画布",
-  "managed.sidebar.restoreDeliverable": "恢复交互产出",
-  "managed.sidebar.stashedPillAria": "恢复已收起的画布或网页组",
   "managed.sidebar.activeDesktopAppsTitle": "运行中的桌面窗口",
   "managed.sidebar.switchToDesktopApp": "切到 {{title}}",
   "managed.sidebar.switchToDesktopCount": "桌面窗口 ({{count}})",
