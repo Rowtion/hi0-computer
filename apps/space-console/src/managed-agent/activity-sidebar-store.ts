@@ -951,6 +951,45 @@ interface RawSynthesizedStep {
   client: string;
 }
 
+function extractWrittenWorkspaceFileFromEntryOrTrace(
+  toolName: string,
+  inputPreview?: string,
+  summary?: string,
+): string | null {
+  const lowerTool = toolName.trim().toLowerCase();
+  const isWriteLikeTool =
+    lowerTool === 'write_file' ||
+    lowerTool === 'edit_file' ||
+    lowerTool === 'patch_file' ||
+    (lowerTool === 'workspace_files' &&
+      Boolean(summary && /^(?:write_file|edit_file|patch_file)\s+/i.test(summary.trim())));
+  if (!isWriteLikeTool) return null;
+
+  let rawPath = '';
+  const trimmedIn = (inputPreview ?? '').trim();
+  if (trimmedIn.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmedIn) as Record<string, unknown>;
+      if (typeof parsed.path === 'string' && parsed.path.trim()) {
+        rawPath = parsed.path.trim();
+      }
+    } catch {
+      const m = /"path"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(trimmedIn);
+      if (m?.[1]) {
+        rawPath = m[1].replace(/\\"/g, '"').replace(/\\\\/g, '\\').trim();
+      }
+    }
+  }
+  if (!rawPath && summary) {
+    const m = /^(?:write_file|edit_file|patch_file)\s+([^\s]+)$/i.exec(summary.trim());
+    if (m?.[1]) rawPath = m[1].trim();
+  }
+  if (!rawPath) return null;
+  const rel = normalizeWorkspaceRel(rawPath).replace(/^\/+/, '');
+  if (!rel || rel.split('/').some((seg) => seg === '..')) return null;
+  return rel;
+}
+
 function coalesceSynthesizedStepsToHierarchy(opts: {
   traceId: string;
   turnId: string;
@@ -1140,6 +1179,13 @@ function synthesizeManagedHierarchyAndEntries(opts: {
         ? `${parsed.actionLabel} · ${parsed.summary}`
         : parsed.actionLabel || tr.toolName;
       const producedPaths = parsed.producedOutputs.map((o) => normalizeWorkspaceRel(o.path));
+      const explicitPath =
+        stepStatus !== 'error'
+          ? extractWrittenWorkspaceFileFromEntryOrTrace(tr.toolName, tr.inputPreview, parsed.summary)
+          : null;
+      if (explicitPath && !producedPaths.includes(explicitPath)) {
+        producedPaths.push(explicitPath);
+      }
       for (const rel of producedPaths) {
         coveredOutputRels.add(rel);
       }
@@ -1192,6 +1238,14 @@ function synthesizeManagedHierarchyAndEntries(opts: {
           if (!outPaths.includes(rel)) outPaths.push(rel);
           coveredOutputRels.add(rel);
         }
+      }
+      const explicitEntryPath =
+        ent.status !== 'error'
+          ? extractWrittenWorkspaceFileFromEntryOrTrace(ent.tool, ent.inputPreview, ent.summary)
+          : null;
+      if (explicitEntryPath && !outPaths.includes(explicitEntryPath)) {
+        outPaths.push(explicitEntryPath);
+        coveredOutputRels.add(explicitEntryPath);
       }
 
       rawSteps.push({
@@ -1687,7 +1741,21 @@ export function selectActivityTaskCards(
             : matchedHierarchy.turnStartedAt,
         phases: mergedPhases,
       };
-      cardEntries = matchedEntries;
+      cardEntries = matchedEntries.map((ent) => {
+        if (
+          (ent.workspaceDiff && ent.workspaceDiff.length > 0) ||
+          ent.savedPath ||
+          ent.status === 'error'
+        ) {
+          return ent;
+        }
+        const explicitPath = extractWrittenWorkspaceFileFromEntryOrTrace(
+          ent.tool,
+          ent.inputPreview,
+          ent.summary,
+        );
+        return explicitPath ? { ...ent, savedPath: explicitPath, workspaceDiff: [explicitPath] } : ent;
+      });
     } else {
       const synth = synthesizeManagedHierarchyAndEntries({
         sessionId: sess.id,
@@ -1711,6 +1779,45 @@ export function selectActivityTaskCards(
       });
       hierarchy = synth.hierarchy;
       cardEntries = synth.entries;
+    }
+
+    // Ensure any files written by Built-in Agent steps are included in `mergedOutputs` so
+    // clicking a `.hi0-hier__l4-file` chip opens QuickLook with full sibling navigation.
+    const existingOutputRels = new Set(mergedOutputs.map((o) => normalizeWorkspaceRel(o.path)));
+    const extraWrittenOutputs: LiveWorkspaceOutput[] = [];
+    const registerWrittenRel = (rawPath: string | undefined) => {
+      if (!rawPath) return;
+      const rel = normalizeWorkspaceRel(rawPath.replace(/^[+-~?]\s+/, '').trim());
+      if (!rel || existingOutputRels.has(rel)) return;
+      existingOutputRels.add(rel);
+      const hit = outputsByRel.get(rel);
+      if (hit) {
+        extraWrittenOutputs.push(hit);
+      } else {
+        const area: LiveWorkspaceOutput['area'] = rel.startsWith('out/')
+          ? 'out'
+          : rel.startsWith('downloads/')
+            ? 'downloads'
+            : 'user';
+        extraWrittenOutputs.push({
+          name: rel.split('/').pop() || rel,
+          path: rel,
+          area,
+          size: 0,
+          mtimeMs: latestActivityAt,
+          isDirectory: false,
+          sessionId: sess.id,
+        });
+      }
+    };
+    for (const ent of cardEntries) {
+      registerWrittenRel(ent.savedPath);
+      for (const diff of ent.workspaceDiff ?? []) {
+        registerWrittenRel(diff);
+      }
+    }
+    if (extraWrittenOutputs.length > 0) {
+      mergedOutputs = [...mergedOutputs, ...extraWrittenOutputs];
     }
 
     const lowTitle = title.trim().toLowerCase();

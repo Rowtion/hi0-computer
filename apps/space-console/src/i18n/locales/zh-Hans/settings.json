@@ -12,6 +12,7 @@
   "settings.route.appearance": "外观与壁纸",
   "settings.general.about": "关于本系统",
   "settings.general.language": "语言",
+  "settings.general.interfaceLanguage": "界面语言",
   "settings.general.restartContainer": "重启桌面环境",
   "settings.general.restarting": "重启中…",
   "settings.general.restartButton": "重启桌面",

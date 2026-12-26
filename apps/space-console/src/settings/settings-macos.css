@@ -1603,6 +1603,10 @@
     padding: 12px 14px;
   }
 
+  .hi0-macset__row-right {
+    margin-left: auto;
+  }
+
   .hi0-macset__theme-grid {
     gap: 8px;
     padding: 12px;

@@ -3243,6 +3243,36 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
         }
       };
 
+      const resolveExplicitWrittenRelPath = (): string | null => {
+        if (!ok || (ev.toolName !== 'write_file' && ev.toolName !== 'edit_file')) return null;
+        const rawPath = typeof ev.input?.path === 'string' ? ev.input.path.trim() : '';
+        if (!rawPath) return null;
+        let normalized = rawPath.replace(/\\/g, '/');
+        if (normalized.startsWith('/workspace/')) {
+          normalized = normalized.slice('/workspace/'.length);
+        } else if (normalized.startsWith('/')) {
+          return null;
+        }
+        normalized = normalized.replace(/^(?:\.\/)+/, '').replace(/\/+$/, '');
+        if (!normalized || normalized.split('/').some((seg) => seg === '..')) return null;
+        return normalized;
+      };
+
+      const explicitWrittenPath = resolveExplicitWrittenRelPath();
+      const applyExplicitWrittenPath = () => {
+        if (!explicitWrittenPath) return;
+        if (!inflight.entry.savedPath) {
+          inflight.entry.savedPath = explicitWrittenPath;
+        }
+        const existing = inflight.entry.workspaceDiff ?? [];
+        const hasMatch = existing.some(
+          (item) => item.replace(/^[+-~?]\s+/, '').trim() === explicitWrittenPath,
+        );
+        if (!hasMatch) {
+          inflight.entry.workspaceDiff = [...existing, explicitWrittenPath];
+        }
+      };
+
       if (inflight.wsBefore) {
         const beforePromise = inflight.wsBefore;
         void (async () => {
@@ -3258,10 +3288,12 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
           } catch {
             // Never drop action.result or activity.done on filesystem errors
           } finally {
+            applyExplicitWrittenPath();
             finalizeDone();
           }
         })();
       } else {
+        applyExplicitWrittenPath();
         finalizeDone();
       }
     }

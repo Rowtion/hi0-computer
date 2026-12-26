@@ -2583,9 +2583,8 @@ export function Hi0Onboarding({
                     onClick={() => setSetupStep('login')}
                   >
                     <ArrowLeft size={13} strokeWidth={2} aria-hidden="true" />
-                    <span>{t('onboarding.os.backToLogin')}</span>
+                    <span>{t('onboarding.os.backPrev')}</span>
                   </ChromeButton>
-                  <span className="hi0-os-ob__step-num">{t('onboarding.os.stepBadge1')}</span>
                 </div>
 
                 <div className="hi0-os-ob__choice-group">

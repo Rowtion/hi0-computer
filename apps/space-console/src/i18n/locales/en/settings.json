@@ -12,6 +12,7 @@
   "settings.route.appearance": "Appearance & Wallpaper",
   "settings.general.about": "About This System",
   "settings.general.language": "Language",
+  "settings.general.interfaceLanguage": "Display Language",
   "settings.general.restartContainer": "Restart Desktop",
   "settings.general.restarting": "Restarting…",
   "settings.general.restartButton": "Restart Desktop",

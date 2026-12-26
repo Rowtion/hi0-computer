@@ -259,17 +259,18 @@
 }
 
 .hi0-wallpaper-credit {
+  color-scheme: dark;
   position: fixed;
   left: 14px;
   bottom: 10px;
   z-index: 4;
   padding: 2px 7px;
   border-radius: var(--radius-pill);
-  background: color-mix(in srgb, var(--hi0-card) 54%, transparent);
+  background: color-mix(in srgb, var(--md-sys-color-surface-container-high) 68%, transparent);
   font-size: 11px;
   line-height: 1.25;
-  color: var(--hi0-ink-secondary);
-  opacity: 0.74;
+  color: var(--md-sys-color-on-surface-variant);
+  opacity: 0.82;
   text-decoration: none;
   transition:
     opacity 140ms ease,
@@ -278,8 +279,8 @@
 
 .hi0-wallpaper-credit:hover,
 .hi0-wallpaper-credit:focus-visible {
-  opacity: 0.96;
-  background: color-mix(in srgb, var(--hi0-card) 82%, transparent);
+  opacity: 0.98;
+  background: color-mix(in srgb, var(--md-sys-color-surface-container-high) 88%, transparent);
   text-decoration: underline;
 }
 

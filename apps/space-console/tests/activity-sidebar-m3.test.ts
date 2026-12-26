@@ -2099,5 +2099,9 @@ test('ActivitySidebar merges multi-turn historical phases chronologically so ear
     }),
   );
   assert.match(timelineHtml, /打开浏览器访问 Hacker News/);
-  assert.match(timelineHtml, /Wrote hn-top3\.md/);
+  assert.match(timelineHtml, /写入 hn-top3\.md/);
+  assert.ok(
+    cards[0]!.outputs.some((o) => o.path === 'hn-top3.md'),
+    'write_file step should register clickable QuickLook output sibling',
+  );
 });

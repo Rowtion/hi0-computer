@@ -14,7 +14,11 @@ import type {
   LiveTracePhase,
 } from '../types/activity';
 import { formatDuration, useI18n, type LocaleId } from '../i18n';
-import { formatActivitySummary, formatMcpToolName } from '../lib/activity-summary';
+import {
+  formatActivitySummary,
+  formatMcpToolName,
+  localizePhaseTitle,
+} from '../lib/activity-summary';
 import { useKeyedCopyFeedback } from '../lib/clipboard';
 import { BUILTIN_AGENT_META, type BuiltinClientId } from '../onboarding/ai-agents';
 import {
@@ -470,7 +474,7 @@ function CompactActivityTimeline({
         </>
       ) : null}
 
-      {showTurnSubtitle ? (
+      {!embedded && showTurnSubtitle ? (
         <div className="hi0-hier__turn-note" title={active.turnTitle}>
           {active.turnTitle}
         </div>
@@ -482,6 +486,7 @@ function CompactActivityTimeline({
             const isExp = expandedPhaseId === phase.id;
             const phaseSteps = stepsByPhase.get(phase.id) ?? [];
             const phaseRunning = phase.status === 'running';
+            const localizedPhaseTitle = localizePhaseTitle(phase.title, locale);
             return (
               <m.li
                 key={phase.id}
@@ -510,8 +515,8 @@ function CompactActivityTimeline({
                       <PhaseKindIcon kind={phase.kind} size={13.5} />
                     )}
                   </span>
-                  <span className="hi0-hier__phase-title" title={phase.title}>
-                    {phase.title}
+                  <span className="hi0-hier__phase-title" title={localizedPhaseTitle}>
+                    {localizedPhaseTitle}
                   </span>
                   {phase.stepCount > 1 ? (
                     <span className="hi0-hier__phase-count">
@@ -597,13 +602,27 @@ function CompactActivityTimeline({
                                   </button>
                                 </div>
                               ) : null}
-                              {step.workspaceDiff && step.workspaceDiff.length > 0 ? (
-                                <div className="hi0-hier__l4-files">
-                                  {step.workspaceDiff.slice(0, 4).map((rawPath) => {
-                                    const cleanPath = rawPath.replace(/^[+-~?]\s+/, '').trim();
-                                    return (
+                              {(() => {
+                                const fileList: string[] = [];
+                                const seenFiles = new Set<string>();
+                                const pushFile = (raw: string | undefined) => {
+                                  if (!raw) return;
+                                  const cleaned = raw.replace(/^[+-~?]\s+/, '').trim();
+                                  if (!cleaned || seenFiles.has(cleaned)) return;
+                                  seenFiles.add(cleaned);
+                                  fileList.push(cleaned);
+                                };
+                                for (const rawPath of step.workspaceDiff ?? []) pushFile(rawPath);
+                                pushFile(step.savedPath);
+                                for (const delivered of step.deliveredOutputs ?? []) {
+                                  pushFile(delivered.path);
+                                }
+                                if (fileList.length === 0) return null;
+                                return (
+                                  <div className="hi0-hier__l4-files">
+                                    {fileList.slice(0, 4).map((cleanPath) => (
                                       <button
-                                        key={rawPath}
+                                        key={cleanPath}
                                         type="button"
                                         className="hi0-hier__l4-file"
                                         onClick={(ev) => {
@@ -614,10 +633,10 @@ function CompactActivityTimeline({
                                         <FileText size={10.5} aria-hidden="true" />
                                         <span>{cleanPath.split('/').pop() || cleanPath}</span>
                                       </button>
-                                    );
-                                  })}
-                                </div>
-                              ) : null}
+                                    ))}
+                                  </div>
+                                );
+                              })()}
                             </m.div>
                           ))
                         ) : (
@@ -975,7 +994,7 @@ function FullActivityTimeline({
   copiedKeys,
   onCopy,
 }: FullActivityTimelineProps) {
-  const { t, tp } = useI18n();
+  const { t, tp, locale } = useI18n();
   const reducedMotion = useReducedMotion() ?? false;
   const [toggledPhases, setToggledPhases] = useState<Record<string, boolean>>({});
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
@@ -1088,7 +1107,11 @@ function FullActivityTimeline({
                   )}
 
                   <span className="hi0-act-phase__title">
-                    {phaseRunning ? <MorphingLabel text={phase.title} /> : phase.title}
+                    {phaseRunning ? (
+                      <MorphingLabel text={localizePhaseTitle(phase.title, locale)} />
+                    ) : (
+                      localizePhaseTitle(phase.title, locale)
+                    )}
                   </span>
 
                   <span className="hi0-act-phase__right">

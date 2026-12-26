@@ -1598,7 +1598,7 @@ export function SettingsModal({
                               </span>
                               <div className="hi0-macset__row-text">
                                 <span className="hi0-macset__row-title">
-                                  {t('settings.general.language')}
+                                  {t('settings.general.interfaceLanguage')}
                                 </span>
                               </div>
                             </div>

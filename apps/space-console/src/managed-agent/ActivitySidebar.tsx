@@ -1300,6 +1300,7 @@ export const ActivitySidebar = memo(function ActivitySidebar({
                 ) : null}
 
                 <ActivityTimeline
+                  key={`${card.key}:${card.hierarchy.traceId}:${card.hierarchy.turnId}`}
                   variant="compact"
                   embedded
                   hierarchy={card.hierarchy}

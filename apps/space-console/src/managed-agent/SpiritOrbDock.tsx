@@ -2153,6 +2153,15 @@ export function SpiritOrbDock({
   }, [focusCapsuleInput, stage, visible]);
 
   useEscapeLayer(
+    visible && !isOnboardingHero && !isBootstrapActive && stage === 'capsule' && composerFocused,
+    ESCAPE_LAYER_PRIORITY.ACTIVITY + 5,
+    () => {
+      capsuleInputRef.current?.blur();
+      setStage('orb');
+    },
+  );
+
+  useEscapeLayer(
     visible && !isOnboardingHero && (stage === 'capsule' || Boolean(ephemeralReply) || orbHovered),
     ESCAPE_LAYER_PRIORITY.SPIRIT_ORB_DOCK,
     () => {
@@ -2799,6 +2808,7 @@ export function SpiritOrbDock({
     visible &&
     !isOnboardingHero &&
     stage !== 'panel' &&
+    !(stage === 'capsule' && configured && isRunning) &&
     !suppressOverheadThinkingPill &&
     (showTextOverheadThinkingPill || showLiveOverheadThinkingPill);
 
