@@ -2,7 +2,7 @@ import { memo, useEffect, useMemo, useRef } from 'react';
 import { ArrowUpRight, Terminal } from 'lucide-react';
 import type { LiveActivityEntry } from '../types/activity';
 import { useI18n } from '../i18n';
-import { useActivityOutputTail } from '../stores/activity-store';
+import { useActivityOutputTail, useActivityRunningEntry } from '../stores/activity-store';
 import { useLiveAnnouncer } from '../ui';
 import './stage-live-stream.css';
 
@@ -29,19 +29,28 @@ export function extractLiveTailLines(
 }
 
 export interface StageLiveStreamStripProps {
-  entry: LiveActivityEntry | null;
+  /** Optional fixture override for unit tests; defaults to live running shell/code entry from activity-store. */
+  entry?: LiveActivityEntry | null;
   visible: boolean;
   onOpenActivity: () => void;
 }
 
 export const StageLiveStreamStrip = memo(function StageLiveStreamStrip({
-  entry,
+  entry: entryProp,
   visible,
   onOpenActivity,
 }: StageLiveStreamStripProps) {
   const { t } = useI18n();
   const { announce } = useLiveAnnouncer();
   const lastAnnouncedActionIdRef = useRef<string | null>(null);
+  const storeRunningEntry = useActivityRunningEntry(visible && entryProp === undefined);
+  const entry =
+    entryProp !== undefined
+      ? entryProp
+      : storeRunningEntry &&
+          (storeRunningEntry.tool === 'hi0_execute' || storeRunningEntry.tool === 'shell_exec')
+        ? storeRunningEntry
+        : null;
   const liveOutputTail = useActivityOutputTail(
     visible ? entry?.actionId : null,
     entry?.outputTail ?? '',

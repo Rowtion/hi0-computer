@@ -26,6 +26,7 @@ import {
   selectTaskThumbDeliverables,
 } from '../lib/task-history-model';
 import { formatClockTime } from '../native-apps/activity-helpers';
+import { useLiveHierarchies } from '../stores/activity-store';
 import type { LiveActivityHierarchy, LiveWorkspaceOutput } from '../types/activity';
 import { ChromeButton, InertLayer } from '../ui';
 import { PlacementMenu } from './PlacementMenu';
@@ -513,7 +514,7 @@ export function DesktopEntryLayer({
   wallpaperTone,
   wallpaperKey = '',
   sessions = [],
-  liveHierarchies = [],
+  liveHierarchies: liveHierarchiesProp,
   outputs,
   unseenOutputsCount,
   apps,
@@ -523,6 +524,8 @@ export function DesktopEntryLayer({
   onLaunchApp,
 }: DesktopEntryLayerProps) {
   const { t, tp, locale } = useI18n();
+  const storeHierarchies = useLiveHierarchies();
+  const liveHierarchies = liveHierarchiesProp ?? storeHierarchies;
   const navRef = useRef<HTMLElement | null>(null);
   const cardSlotRefs = useRef<Record<DesktopCardId, HTMLDivElement | null>>({
     tasks: null,

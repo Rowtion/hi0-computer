@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import { MacScrollArea } from '../components/MacScrollArea';
+import { extractLiveTailLines } from '../components/StageLiveStreamStrip';
 import { t as i18nT, useI18n } from '../i18n';
 import { useActionFeedback } from '../lib/action-feedback';
 import { formatActivitySummary } from '../lib/activity-summary';
@@ -658,6 +659,11 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
   const latestPhaseTitle =
     liveHierarchies[0]?.phases[liveHierarchies[0].phases.length - 1]?.title;
 
+  const effectiveManagedLiveTail = useMemo(
+    () => managedLiveTail ?? extractLiveTailLines(runningEntry, 2),
+    [managedLiveTail, runningEntry?.actionId, runningEntry?.outputTail, runningEntry?.command],
+  );
+
   const subscribeManagedStreaming =
     managedRunning && managedStatusSummaryProp === undefined ? managedSessionId : null;
   const managedStreamingTools = useManagedSessionTools(subscribeManagedStreaming);
@@ -678,7 +684,7 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
         managedHeartbeat?.phase === 'executing_tool' && managedHeartbeat.detail
           ? managedHeartbeat.detail
           : null;
-      const tail = managedLiveTail?.[0] || hbDetail;
+      const tail = effectiveManagedLiveTail[0] || hbDetail;
       return `${runningTool.toolName}${tail ? ` · ${tail}` : ''}`;
     }
     if (managedHeartbeat) {
@@ -693,8 +699,8 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
     if (thought) return thought.slice(-64);
     return t('managed.stage.thinking');
   }, [
+    effectiveManagedLiveTail,
     managedHeartbeat,
-    managedLiveTail,
     managedRunning,
     managedStatusSummaryProp,
     managedStreamingThought,

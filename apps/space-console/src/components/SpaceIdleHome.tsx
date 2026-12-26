@@ -10,8 +10,10 @@ import { Button, Textarea } from '../ui';
 import { getRegisteredStageModelPopover } from '../managed-agent/stage-model-popover-registry';
 import type { ManagedSessionSummary } from '../managed-agent/types';
 import { loadI18nNamespace, useI18n } from '../i18n';
+import { formatActivitySummary } from '../lib/activity-summary';
 import { hubFetch } from '../lib/hub-auth';
 import { lazyWithReload } from '../lib/lazy-with-reload';
+import { useActivityLatestRun } from '../stores/activity-store';
 import './space-idle-home.css';
 
 const LazyStageModelPopover = lazyWithReload(() =>
@@ -57,7 +59,7 @@ export function SpaceIdleHome({
   embedMode,
   connectedAgents,
   mcpClientsLoaded,
-  latestRun = null,
+  latestRun: latestRunProp,
   onOpenActivity,
   onOpenMcpSettings,
   onOpenServiceUrl,
@@ -69,7 +71,35 @@ export function SpaceIdleHome({
   onOpenAgentSettings,
   onReopenManagedSession,
 }: SpaceIdleHomeProps) {
-  const { t, tp } = useI18n();
+  const { t, tp, locale } = useI18n();
+  const storeLatestRun = useActivityLatestRun(visible && latestRunProp === undefined);
+  const latestRun: SpaceIdleLatestRun | null =
+    latestRunProp !== undefined
+      ? latestRunProp
+      : storeLatestRun
+        ? storeLatestRun.source === 'hierarchy'
+          ? {
+              title: storeLatestRun.hierarchyTitle || t('activity.defaultRunTitle'),
+              stepCount: storeLatestRun.stepCount,
+              status: storeLatestRun.status,
+            }
+          : storeLatestRun.entry
+            ? {
+                title:
+                  storeLatestRun.entry.traceTitle?.trim() ||
+                  formatActivitySummary(storeLatestRun.entry, locale),
+                stepCount: storeLatestRun.stepCount,
+                status: storeLatestRun.status,
+              }
+            : null
+        : managedLatestSession
+          ? {
+              title:
+                managedLatestSession.title.trim() ||
+                t('managed.reopenSessionFallback'),
+              status: managedLatestSession.status === 'running' ? 'running' : 'ok',
+            }
+          : null;
   const [devPorts, setDevPorts] = useState<DevPortSummary[]>([]);
   const [commandDraft, setCommandDraft] = useState('');
 

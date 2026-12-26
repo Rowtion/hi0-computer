@@ -41,7 +41,7 @@ import { OverlayDragStrip } from './components/OverlayDragStrip';
 import { ShellWindowChrome } from './components/ShellWindowChrome';
 import { SurfaceErrorBoundary } from './components/SurfaceErrorBoundary';
 import { SpaceIdleHome } from './components/SpaceIdleHome';
-import { extractLiveTailLines, StageLiveStreamStrip } from './components/StageLiveStreamStrip';
+import { StageLiveStreamStrip } from './components/StageLiveStreamStrip';
 import { DesktopEntryLayer } from './managed-agent/DesktopEntryLayer';
 import { DesktopWidgetLayer } from './managed-agent/DesktopWidgetLayer';
 import {
@@ -189,9 +189,9 @@ import {
   applyActivitySnapshot,
   applyActivityStart,
   getActivityEntriesSnapshot,
-  useActivityEntries,
-  useActivitySummaryMeta,
-  useLiveHierarchies,
+  getLiveHierarchiesSnapshot,
+  subscribeActivityStructural,
+  useActivityShellSlice,
 } from './stores/activity-store';
 import {
   allowBlockedDomain,
@@ -695,13 +695,8 @@ export function App() {
 
   const [windows, setWindows] = useState<WindowEntry[]>([]);
   const [agentActivity, setAgentActivity] = useState<LocalizableActivitySummary | null>(null);
-  const {
-    runningActivityEntry,
-    latestActivityEntry,
-    hasEntries: hasActivityEntries,
-  } = useActivitySummaryMeta();
-  const activityEntries = useActivityEntries();
-  const liveHierarchies = useLiveHierarchies();
+  const activityShell = useActivityShellSlice();
+  const hasActivityEntries = activityShell.hasEntries;
   const [recentOutputs, setRecentOutputs] = useState<LiveWorkspaceOutput[]>([]);
   const [outputsSeenAtMs, setOutputsSeenAtMs] = useState<number | null>(() => readOutputsSeenAtMs());
   const recentOutputsRef = useRef<LiveWorkspaceOutput[]>([]);
@@ -3317,17 +3312,10 @@ export function App() {
   const liveStreamVisible =
     agentActive &&
     !managedStageBarVisible &&
-    Boolean(runningActivityEntry) &&
-    (runningActivityEntry?.tool === 'hi0_execute' || runningActivityEntry?.tool === 'shell_exec') &&
     !activityFullscreenOpen &&
     !Boolean(quickLookPath) &&
     !handoffVisible &&
     !folderApprovalVisible;
-
-  const managedLiveTail = useMemo(
-    () => extractLiveTailLines(runningActivityEntry, 2),
-    [runningActivityEntry?.actionId, runningActivityEntry?.outputTail, runningActivityEntry?.command],
-  );
 
   const managedIsRunning = managedAgent.stageSession?.status === 'running';
   const managedHeartbeat = managedAgent.stageHeartbeat;
@@ -3369,7 +3357,8 @@ export function App() {
   useEffect(() => {
     const wasRunning = prevManagedRunningRef.current;
     prevManagedRunningRef.current = managedIsRunning;
-    const runningHierarchy = liveHierarchies.find((h) => h.turnStatus === 'running') ?? null;
+    const runningHierarchy =
+      getLiveHierarchiesSnapshot().find((h) => h.turnStatus === 'running') ?? null;
     if (managedIsRunning && !wasRunning) {
       const now = Date.now();
       const sessionId = managedAgent.stageSession?.id ?? `run_${now.toString(36)}`;
@@ -3407,12 +3396,31 @@ export function App() {
     }
   }, [
     latestManagedUserPrompt,
-    liveHierarchies,
     managedAgent.stageSession?.id,
     managedAgent.stageSession?.title,
     managedIsRunning,
     t,
   ]);
+
+  // Synchronize taskWindowState.title from live hierarchy updates without re-rendering App
+  // when hierarchy steps advance under the same title.
+  useEffect(() => {
+    if (!managedIsRunning) return;
+    return subscribeActivityStructural(() => {
+      const runningHierarchy =
+        getLiveHierarchiesSnapshot().find((h) => h.turnStatus === 'running') ?? null;
+      const updatedTitle =
+        latestManagedUserPrompt ||
+        runningHierarchy?.turnTitle?.trim() ||
+        managedAgent.stageSession?.title?.trim() ||
+        runningHierarchy?.traceTitle?.trim() ||
+        '';
+      if (!updatedTitle) return;
+      setTaskWindowState((prev) =>
+        prev && prev.title !== updatedTitle ? { ...prev, title: updatedTitle } : prev,
+      );
+    });
+  }, [latestManagedUserPrompt, managedAgent.stageSession?.title, managedIsRunning]);
 
   const latestManagedAssistantSummary = useMemo(() => {
     const msgs = stageSessionMessages ?? [];
@@ -3470,8 +3478,6 @@ export function App() {
       finishedAt: taskWindowState.finishedAt,
       controlState,
       controlLocked,
-      entries: activityEntries,
-      liveHierarchies,
       recentOutputs,
       pendingQuestion: managedPendingQuestion,
       onAnswerQuestion: (requestId, answers, action) =>
@@ -3505,7 +3511,6 @@ export function App() {
       },
     };
   }, [
-    activityEntries,
     approvalsState.activeBlockedDomain,
     approvalsState.allowingDomain,
     approvalsState.decidingApprovalId,
@@ -3522,7 +3527,6 @@ export function App() {
     handleOpenWorkspaceOutput,
     handleUnlockHuman,
     latestManagedAssistantSummary,
-    liveHierarchies,
     managedActions,
     managedAgent.stageSession?.id,
     managedIsRunning,
@@ -3563,11 +3567,7 @@ export function App() {
   }, [latestExternalMcpSeenAt]);
 
   const hasActiveExternalMcpClient =
-    Boolean(
-      runningActivityEntry &&
-        runningActivityEntry.client &&
-        runningActivityEntry.client !== 'hi0-builtin',
-    ) ||
+    activityShell.hasRunningExternalMcpClient ||
     (latestExternalMcpSeenAt > 0 && Date.now() - latestExternalMcpSeenAt < 60_000);
   const ambientDynamicIslandHidden = !embedMode && !hasActiveExternalMcpClient;
 
@@ -3576,7 +3576,6 @@ export function App() {
     !ambientDynamicIslandHidden &&
     !handoffVisible &&
     !folderApprovalVisible &&
-    !liveStreamVisible &&
     Boolean(agentActivity) &&
     !hasActivityEntries;
   const fallbackActivitySummary =
@@ -3659,26 +3658,29 @@ export function App() {
   const activeAgentIdentity = useMemo(() => {
     if (!agentActive) return null;
     const label =
-      latestActivityEntry?.userDisplayName?.trim() ||
-      latestActivityEntry?.client?.trim() ||
+      activityShell.latestUserDisplayName ||
+      activityShell.latestClient ||
       '';
-    const rawColor = latestActivityEntry?.userColor || actionHighlight?.userColor || '';
+    const rawColor = activityShell.latestUserColor || actionHighlight?.userColor || '';
     const isMutedGrey = rawColor.toLowerCase() === '#64748b';
     const color =
       rawColor && !isMutedGrey
         ? rawColor
         : wallpaperAmbientAccent;
-    const actionSummary =
-      (runningActivityEntry ? formatActivitySummary(runningActivityEntry, locale) : '') ||
-      formatActivitySummary(agentActivity, locale) ||
-      undefined;
     return {
       label,
       color,
-      actionSummary,
       working: agentWorking,
     };
-  }, [agentActive, latestActivityEntry, runningActivityEntry, actionHighlight?.userColor, agentActivity, agentWorking, wallpaperAmbientAccent, locale]);
+  }, [
+    agentActive,
+    activityShell.latestUserDisplayName,
+    activityShell.latestClient,
+    activityShell.latestUserColor,
+    actionHighlight?.userColor,
+    agentWorking,
+    wallpaperAmbientAccent,
+  ]);
 
   const handleRetryOffline = useCallback(async () => {
     if (retryingOffline) return;
@@ -3922,7 +3924,6 @@ export function App() {
               wallpaperTone={shownWallpaper ? (shownWallpaper.luma >= 0.54 ? 'light' : 'dark') : theme}
               wallpaperKey={shownWallpaper ? `${shownWallpaper.url ?? ''}:${shownWallpaper.css ?? ''}:${theme}` : theme}
               sessions={managedAgent.sessions}
-              liveHierarchies={liveHierarchies}
               outputs={recentOutputs}
               unseenOutputsCount={unseenOutputsCount}
               apps={
@@ -4042,7 +4043,7 @@ export function App() {
 
       {/* Top Live Activity Capsule: Host Folder Approval or Browser Handoff */}
       {(() => {
-        const recentId = (latestActivityEntry?.userId || latestActivityEntry?.client || '')
+        const recentId = (activityShell.latestUserId || activityShell.latestClient)
           .trim()
           .toLowerCase();
         const recentExternalClient = isBuiltinClientId(recentId)
@@ -4174,7 +4175,6 @@ export function App() {
             managedRunning={managedIsRunning}
             managedSessionId={managedAgent.stageSession?.id ?? null}
             managedHeartbeat={managedHeartbeat}
-            managedLiveTail={managedLiveTail}
             onStopManaged={() => void managedActions.cancel()}
             pendingQuestion={managedPendingQuestion}
             onAnswerQuestion={(requestId, answers, action) =>
@@ -4228,34 +4228,6 @@ export function App() {
         embedMode={embedMode}
         connectedAgents={idleConnectedAgents}
         mcpClientsLoaded={agentStatusLoaded}
-        latestRun={
-          liveHierarchies[0]
-            ? {
-                title:
-                  liveHierarchies[0].traceTitle?.trim() ||
-                  liveHierarchies[0].turnTitle?.trim() ||
-                  liveHierarchies[0].phases[liveHierarchies[0].phases.length - 1]?.title ||
-                  t('activity.defaultRunTitle'),
-                stepCount: liveHierarchies[0].stepCount,
-                status: liveHierarchies[0].turnStatus === 'running' ? 'running' : 'ok',
-              }
-            : activityEntries[0]
-              ? {
-                  title:
-                    activityEntries[0].traceTitle?.trim() ||
-                    formatActivitySummary(activityEntries[0], locale),
-                  stepCount: activityEntries.length,
-                  status: activityEntries[0].status === 'running' ? 'running' : 'ok',
-                }
-              : managedAgent.sessions[0]
-                ? {
-                    title:
-                      managedAgent.sessions[0].title.trim() ||
-                      t('managed.reopenSessionFallback'),
-                    status: managedAgent.sessions[0].status === 'running' ? 'running' : 'ok',
-                  }
-                : null
-        }
         managedConfigured={managedAgent.configured}
         managedModelLabel={managedAgent.config.model || managedAgent.config.activeProvider}
         managedLatestSession={managedAgent.sessions[0] ?? null}
@@ -4335,7 +4307,6 @@ export function App() {
         onObstacleRectChange={handleOrbObstacleRectChange}
         onDismissSidecar={(queryId) => managedActions.dismissSidecar(queryId)}
         lastError={managedAgent.lastError}
-        liveActivityTail={managedLiveTail}
         pendingDecisionsCount={stageNeedsYouCount}
         onSendPrompt={(text, mode, opts) => managedActions.sendPrompt(text, mode, opts)}
         onCancel={() => managedActions.cancel()}
@@ -4357,7 +4328,6 @@ export function App() {
 
       {/* Live T3 Execution Tail Strip during Code Mode / shell streaming */}
       <StageLiveStreamStrip
-        entry={runningActivityEntry}
         visible={liveStreamVisible}
         onOpenActivity={handleStreamOpenActivity}
       />
