@@ -19,7 +19,6 @@ import {
 import { useI18n, useI18nNamespace, type MessageKey } from '../i18n';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { ProviderBrandIcon } from './ProviderBrandIcon';
-import { registerStageModelPopover } from './stage-model-popover-registry';
 import {
   classifyLatencyTone,
   DEFAULT_MANAGED_PROVIDER_PRESETS,
@@ -290,18 +289,24 @@ export function StageModelPopover({
     return key ? t(key) : card.label;
   };
 
+  const isSyntheticAutoModelId = (id: string): boolean => {
+    const low = id.trim().toLowerCase();
+    return low === 'auto' || low === 'hi0-auto' || low === 'hi0-google-auto' || low === 'gemini-auto';
+  };
+
   const filteredGroups = useMemo(() => {
     const needle = query.trim().toLowerCase();
     return connectedCards
       .map((card) => {
         const providerTitle = resolveCardTitle(card);
+        const concreteModels = card.models.filter((m) => !isSyntheticAutoModelId(m.id));
         const providerMatches =
           !needle ||
           providerTitle.toLowerCase().includes(needle) ||
           card.id.toLowerCase().includes(needle);
         const models = providerMatches
-          ? card.models
-          : card.models.filter(
+          ? concreteModels
+          : concreteModels.filter(
               (m) =>
                 m.id.toLowerCase().includes(needle) ||
                 (m.name && m.name.toLowerCase().includes(needle)),
@@ -332,11 +337,13 @@ export function StageModelPopover({
     [connectedCards],
   );
   const activeProviderId = activeCard?.id ?? config.activeProvider ?? 'anthropic';
+  const rawConfiguredModel = modelLabel?.trim() || config.model?.trim() || activeCard?.model || '';
+  const firstConcreteModel =
+    activeCard?.models.find((m) => !isSyntheticAutoModelId(m.id))?.id ?? 'claude-sonnet-5-5';
   const activeDisplayModel =
-    modelLabel?.trim() ||
-    config.model?.trim() ||
-    activeCard?.model ||
-    'claude-sonnet-5-5';
+    rawConfiguredModel && !isSyntheticAutoModelId(rawConfiguredModel)
+      ? rawConfiguredModel
+      : firstConcreteModel;
 
   const handleSelectModel = (card: ConnectedManagedProviderCard, nextModel: string) => {
     setOpen(false);
@@ -651,5 +658,3 @@ export function StageModelPopover({
     </Combobox.Root>
   );
 }
-
-registerStageModelPopover(StageModelPopover);

@@ -289,64 +289,126 @@
   align-items: flex-end;
 }
 
-/* Ephemeral Single-Turn Reply Card (Dark-Locked Material Design 3 Floating Card) */
-.hi0-spirit-ephemeral-reply {
-  position: relative;
-  width: 100%;
-  max-height: min(320px, 46vh);
-  overflow-y: auto;
-  padding: var(--space-3) var(--space-8) var(--space-3) var(--space-4);
-  border-radius: var(--md-sys-shape-corner-xl);
-  background: var(--md-sys-color-surface);
-  border: 1px solid var(--md-sys-color-outline-variant);
-  box-shadow: var(--md-sys-elevation-3);
+/* Unified Frameless Top Subtitle Receipt for Text Mode (mirrors Live Voice subtitles, zero chatbox) */
+.hi0-spirit-text-receipt {
+  position: fixed;
+  left: 56px;
+  right: 56px;
+  z-index: var(--z-voice-subtitles, 4258);
+  pointer-events: none;
+  display: flex;
+  justify-content: center;
+  font-family: var(--font-ui);
+}
+
+.hi0-spirit-text-receipt__pill {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  max-width: min(760px, 100%);
+  padding: 6px 10px 6px 16px;
+  border-radius: var(--radius-lg);
+  background: color-mix(in oklab, var(--hi0-card) 76%, transparent);
+  border: 0;
+  box-shadow: var(--hi0-shadow-resting);
+  color: var(--hi0-ink-strong);
+  transition:
+    opacity 180ms ease,
+    background-color 180ms ease;
+}
+
+.hi0-spirit-text-receipt[data-tone='dark'] .hi0-spirit-text-receipt__pill {
+  background: color-mix(in oklab, var(--md-sys-color-surface) 64%, transparent);
   color: var(--md-sys-color-on-surface);
-  font-size: 14px;
-  line-height: 1.58;
 }
 
-.hi0-spirit-ephemeral-reply[data-error='true'] {
-  border-color: color-mix(in oklab, var(--md-sys-color-error) 48%, var(--md-sys-color-outline-variant));
+.hi0-spirit-text-receipt[data-error='true'] .hi0-spirit-text-receipt__pill {
+  background: color-mix(in oklab, var(--hi0-danger) 16%, var(--md-sys-color-surface));
+  color: var(--hi0-danger);
 }
 
-.hi0-spirit-ephemeral-reply__close {
-  position: absolute;
-  top: 10px;
-  right: 10px;
-  width: 26px;
-  height: 26px;
+.hi0-spirit-text-receipt__text {
+  margin: 0;
+  min-width: 0;
+  font-size: 16px;
+  font-weight: 580;
+  line-height: 1.44;
+  letter-spacing: -0.015em;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  text-wrap: pretty;
+  overflow-wrap: anywhere;
+}
+
+.hi0-spirit-text-receipt[data-occluded='true'] .hi0-spirit-text-receipt__text {
+  font-size: 14.5px;
+}
+
+.hi0-spirit-text-receipt__more {
+  flex-shrink: 0;
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid color-mix(in oklab, currentColor 22%, transparent);
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: inherit;
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 540;
+  cursor: pointer;
+  white-space: nowrap;
+  opacity: 0.84;
+  transition: opacity 120ms ease, background-color 120ms ease;
+}
+
+.hi0-spirit-text-receipt__more:hover,
+.hi0-spirit-text-receipt__more:focus-visible {
+  opacity: 1;
+  background: color-mix(in oklab, currentColor 12%, transparent);
+}
+
+.hi0-spirit-text-receipt__close {
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
   padding: 0;
   border: 0;
-  border-radius: var(--md-sys-shape-corner-full);
+  border-radius: var(--radius-pill);
   background: transparent;
-  color: var(--md-sys-color-on-surface-variant);
+  color: inherit;
   display: inline-grid;
   place-items: center;
   cursor: pointer;
-  opacity: 0.72;
-  transition: opacity 120ms ease, background-color 120ms ease, color 120ms ease;
+  opacity: 0.56;
+  transition: opacity 120ms ease, background-color 120ms ease;
 }
 
-.hi0-spirit-ephemeral-reply:hover .hi0-spirit-ephemeral-reply__close,
-.hi0-spirit-ephemeral-reply__close:hover,
-.hi0-spirit-ephemeral-reply__close:focus-visible {
+.hi0-spirit-text-receipt__pill:hover .hi0-spirit-text-receipt__close,
+.hi0-spirit-text-receipt__close:hover,
+.hi0-spirit-text-receipt__close:focus-visible {
   opacity: 1;
 }
 
-.hi0-spirit-ephemeral-reply__close:hover {
-  background: var(--md-sys-color-surface-container-high);
-  color: var(--md-sys-color-on-surface);
+.hi0-spirit-text-receipt__close:hover {
+  background: color-mix(in oklab, currentColor 12%, transparent);
 }
 
-.hi0-spirit-ephemeral-reply__body {
-  min-width: 0;
-  overflow-wrap: anywhere;
-  word-break: break-word;
+@media (max-width: 760px) {
+  .hi0-spirit-text-receipt {
+    left: 20px;
+    right: 20px;
+  }
 }
 
-.hi0-spirit-ephemeral-reply__err {
-  font-size: 12.5px;
-  color: var(--md-sys-color-error);
+@media (prefers-reduced-motion: reduce) {
+  .hi0-spirit-text-receipt__pill,
+  .hi0-spirit-text-receipt__more,
+  .hi0-spirit-text-receipt__close {
+    transition: none;
+  }
 }
 
 /* Calm in-place Thinking Pill bridging Sent Bubble exit -> Reply streaming */
@@ -1358,8 +1420,34 @@
   color: var(--md-sys-color-on-surface);
 }
 
-.hi0-spirit-capsule__add-btn:active {
+.hi0-spirit-capsule__add-btn:active,
+.hi0-spirit-capsule__voice-btn:active {
   transform: scale(0.94);
+}
+
+.hi0-spirit-capsule__voice-btn {
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--md-sys-shape-corner-full);
+  background: transparent;
+  color: var(--md-sys-color-on-surface-variant);
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 120ms ease, color 120ms ease, transform 140ms ease;
+}
+
+.hi0-spirit-capsule__voice-btn:hover {
+  background: color-mix(in oklab, var(--md-sys-color-on-surface) 8%, transparent);
+  color: var(--md-sys-color-on-surface);
+}
+
+.hi0-spirit-capsule__voice-btn:focus-visible {
+  outline: 2px solid var(--hi0-focus-ring);
+  outline-offset: 2px;
 }
 
 .hi0-spirit-capsule__imgs {
@@ -1403,10 +1491,11 @@
 }
 
 .hi0-spirit-capsule__input {
-  field-sizing: content;
+  field-sizing: fixed;
   width: 100%;
-  height: auto;
-  min-height: 26px !important;
+  min-width: 100%;
+  height: 28px;
+  min-height: 28px !important;
   max-height: 156px;
   padding: 3px 0 !important;
   border: 0 !important;
@@ -1419,6 +1508,11 @@
   font-family: var(--font-ui);
   font-size: 14.5px;
   line-height: 1.5;
+}
+
+.hi0-spirit-capsule__input:not(:placeholder-shown) {
+  field-sizing: content;
+  height: auto;
 }
 
 .hi0-spirit-capsule__input:focus,
@@ -2824,7 +2918,7 @@
   .hi0-dwidget__remove,
   .hi0-dwidget-reset-pill,
   .hi0-spirit-sent-bubble__check,
-  .hi0-spirit-ephemeral-reply__close {
+  .hi0-spirit-text-receipt__close {
     animation: none !important;
     transition: none !important;
   }

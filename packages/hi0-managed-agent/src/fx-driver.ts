@@ -1940,10 +1940,11 @@ export class ManagedFxDriver {
           live = null;
         }
         const parts: string[] = [];
-        const toolSec = ((now - latestTool.startedAt) / 1000).toFixed(1);
-        parts.push(`${latestTool.toolName} (${toolSec}s)`);
         if (live?.phaseTitle?.trim()) {
           parts.push(live.phaseTitle.trim().slice(0, 80));
+        } else {
+          const toolSec = ((now - latestTool.startedAt) / 1000).toFixed(1);
+          parts.push(`${latestTool.toolName} (${toolSec}s)`);
         }
         if (typeof live?.stdoutBytes === 'number' && live.stdoutBytes > 0) {
           parts.push(`${live.stdoutBytes} B stdout`);
@@ -1957,7 +1958,7 @@ export class ManagedFxDriver {
           if (lastLine) {
             parts.push(lastLine.length > 140 ? `${lastLine.slice(0, 139)}…` : lastLine);
           }
-        } else if (latestTool.inputPreview?.trim()) {
+        } else if (!live?.phaseTitle?.trim() && latestTool.inputPreview?.trim()) {
           const cleanIn = latestTool.inputPreview.replace(/\s+/g, ' ').trim();
           parts.push(cleanIn.length > 100 ? `${cleanIn.slice(0, 99)}…` : cleanIn);
         }
@@ -1965,7 +1966,7 @@ export class ManagedFxDriver {
       }
 
       if (phase === 'generating_tool') {
-        return `Generating tool call (${((now - turnStartedAt) / 1000).toFixed(1)}s)`;
+        return undefined;
       }
 
       const thoughtTail = runRecord.liveState.accumulatedThought.trim();
@@ -1979,7 +1980,7 @@ export class ManagedFxDriver {
           return lastLine.length > 140 ? `${lastLine.slice(0, 139)}…` : lastLine;
         }
       }
-      return `Thinking (${((now - turnStartedAt) / 1000).toFixed(1)}s)`;
+      return undefined;
     };
 
     let didEpochRecovery = false;

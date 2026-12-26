@@ -4500,27 +4500,7 @@ export function App() {
         onOpenExternalUrl={handleStageOpenExternalUrl}
         apps={apps}
         agentIdentity={activeAgentIdentity}
-        actionHighlight={
-          actionHighlight ??
-          (managedIsRunning
-            ? {
-                actionId: `managed-worker-stage-${managedAgent.stageSession?.id ?? 'active'}`,
-                x: 760,
-                y: 135,
-                width: 0,
-                height: 0,
-                space: 'viewport_logical',
-                kind: 'move',
-                windowKey: 'stage',
-                userId: 'hi0-builtin',
-                userDisplayName: 'Hi0',
-                userColor: wallpaperAmbientAccent,
-                summary:
-                  managedAgent.stageHeartbeat?.detail?.trim() ||
-                  (locale === 'zh-Hans' ? '正在执行任务' : 'Working on task'),
-              }
-            : null)
-        }
+        actionHighlight={actionHighlight}
         nativeFocused={focusedNativeApp !== null}
         allocateWindowZ={allocateWindowZ}
         getTopWindowZ={getTopWindowZ}

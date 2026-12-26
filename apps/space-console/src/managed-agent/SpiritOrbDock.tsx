@@ -5,6 +5,7 @@ import {
   Check,
   FileText,
   Keyboard,
+  Mic,
   Paperclip,
   Plus,
   Settings,
@@ -22,8 +23,9 @@ import React, {
   useRef,
   useState,
 } from 'react';
+import { createPortal } from 'react-dom';
 import type { ViewportObstacleBox } from '../components/spatial-browser-canvas';
-import { loadI18nNamespace, useI18n } from '../i18n';
+import { useI18n } from '../i18n';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { lazyWithReload } from '../lib/lazy-with-reload';
 import { ChromeButton, InertLayer, Textarea, useLiveAnnouncer } from '../ui';
@@ -49,9 +51,7 @@ import type {
   LiveVoiceRuntimeController,
   LiveVoiceRuntimeState,
 } from './LiveVoiceRuntimeBridge';
-import { ManagedMarkdown } from './ManagedMarkdown';
 import { ManagedQuestionCard } from './ManagedQuestionCard';
-import { getRegisteredStageModelPopover } from './stage-model-popover-registry';
 import {
   DEFAULT_ORB_STYLE,
   perceivedLuma,
@@ -98,13 +98,6 @@ import { getRegisteredLiveVoiceRuntimeBridge } from './live-voice-bridge-registr
 
 const LazyLiveVoiceRuntimeBridge = lazyWithReload(() =>
   import('./LiveVoiceRuntimeBridge').then((m) => ({ default: m.LiveVoiceRuntimeBridge })),
-);
-
-const LazyStageModelPopover = lazyWithReload(() =>
-  Promise.all([
-    import('./StageModelPopover'),
-    loadI18nNamespace('settings'),
-  ]).then(([m]) => ({ default: m.StageModelPopover })),
 );
 
 const INITIAL_LIVE_VOICE_STATE: LiveVoiceRuntimeState = {
@@ -523,7 +516,7 @@ export function formatManagedActivityLabel(
 ): string {
   const clean = (toolName ?? '').trim().toLowerCase();
   if (!clean) return t('managed.stage.thinking');
-  if (/(?:synthesize_intelligent_ui|intelligent_ui|deliverable)/.test(clean)) {
+  if (/(?:synthesize_intelligent_ui|intelligent_ui|deliverable|artifact)/.test(clean)) {
     return t('managed.activity.craftingUi');
   }
   if (/(?:web_search|quick_web_search|search_web|google_search|^search$)/.test(clean)) {
@@ -548,6 +541,40 @@ export function formatManagedActivityLabel(
     return t('managed.activity.checkingMemory');
   }
   return t('managed.activity.working');
+}
+
+const TEXT_RECEIPT_MAX_CHARS = 180;
+
+function formatSubtitleReceiptText(raw: string): { text: string; truncated: boolean } {
+  const stripped = raw
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/^\s*(?:[-*+]|\d+\.)\s+/gm, '')
+    .replace(/^\s*>\s?/gm, '')
+    .replace(/(^|[\s([{"'「（])_([^_\n]+?)_(?=$|[\s.,!?;:)\]}"'」）])/g, '$1$2')
+    .replace(/[*~`]+/g, '')
+    .replace(/\r?\n+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!stripped) return { text: '', truncated: false };
+  if (stripped.length <= TEXT_RECEIPT_MAX_CHARS) {
+    return { text: stripped, truncated: false };
+  }
+  const slice = stripped.slice(0, TEXT_RECEIPT_MAX_CHARS);
+  const sentenceEnd = Math.max(
+    slice.lastIndexOf('。'),
+    slice.lastIndexOf('！'),
+    slice.lastIndexOf('？'),
+    slice.lastIndexOf('. '),
+    slice.lastIndexOf('! '),
+    slice.lastIndexOf('? '),
+  );
+  if (sentenceEnd >= Math.floor(TEXT_RECEIPT_MAX_CHARS * 0.45)) {
+    return { text: slice.slice(0, sentenceEnd + 1).trim(), truncated: true };
+  }
+  return { text: `${slice.trimEnd()}…`, truncated: true };
 }
 
 export function formatCompactElapsedClock(elapsedSeconds: number): string {
@@ -760,7 +787,7 @@ export function SpiritOrbDock({
   onCancel,
   onAnswerQuestion,
   onCreateNewSession: _onCreateNewSession,
-  onOpenFullActivitySession: _onOpenFullActivitySession,
+  onOpenFullActivitySession,
   onOpenAgentSettings,
   onOpenSystemSettings: _onOpenSystemSettings,
 }: SpiritOrbDockProps) {
@@ -805,7 +832,6 @@ export function SpiritOrbDock({
   const [orbHovered, setOrbHovered] = useState(false);
   const [composerFocused, setComposerFocused] = useState(false);
   const [draft, setDraft] = useState('');
-  const [runningMode, setRunningMode] = useState<'ask' | 'steer'>('ask');
   const [dismissedSidecarId, setDismissedSidecarId] = useState<string | null>(null);
   const [pendingImages, setPendingImages] = useState<
     Array<ManagedPromptImageAttachment & { previewUrl: string; name: string; workspacePath?: string }>
@@ -888,6 +914,7 @@ export function SpiritOrbDock({
   const orbVoiceGuardUntilRef = useRef<number>(0);
   const lastRequestedSeqRef = useRef<number | null>(null);
   const lastCompositionEndAtRef = useRef<number | null>(null);
+  const suppressNextLineBreakUntilRef = useRef<number>(0);
   const deliveredHi0UiMsgIdsRef = useRef<Set<string>>(new Set());
 
   const handleCompositionEnd = useCallback((ev: React.CompositionEvent) => {
@@ -2042,19 +2069,16 @@ export function SpiritOrbDock({
     }
   }, [currentTurnDeliverableKey, spatialDeliverables.length]);
 
-  // De-emphasized chat history: never auto-pop the heavy side chatbox panel on text turns.
-  // Instead, present only the current turn's fresh answer as a weightless ephemeral reply above the Orb/Capsule
-  // (never during Live Voice, never while any stage browser/deliverable window occludes the backdrop or just opened
-  // for this turn, never for hydrated historical messages, never in unfocused background tabs, and never for `hi0-ui` cards).
+  // De-emphasized chat history: never auto-pop a scrollable chatbox panel on text turns.
+  // Instead, present the current turn's concise answer as a frameless subtitle-grade receipt at the top of the stage
+  // (sharing Live Voice's exact subtitle visual language; rich details live in the browser tab or Artifact Workbench).
   const ephemeralReply = useMemo(() => {
     if (
       !visible ||
       isOnboardingHero ||
       effectiveLiveVoiceActive ||
       stage === 'panel' ||
-      isBootstrapActive ||
-      (stage !== 'capsule' && effectiveBackdropOccluded) ||
-      deliverableOpenedTurnKeyRef.current === currentTurnDeliverableKey
+      isBootstrapActive
     ) {
       return null;
     }
@@ -2088,9 +2112,7 @@ export function SpiritOrbDock({
     activeSessionKey,
     activeTurnTrack,
     canDisplayLiveTurnInWindow,
-    currentTurnDeliverableKey,
     dismissedReplyKey,
-    effectiveBackdropOccluded,
     effectiveLiveVoiceActive,
     isBootstrapActive,
     isOnboardingHero,
@@ -2105,8 +2127,7 @@ export function SpiritOrbDock({
     visible,
   ]);
 
-  // Gently auto-fade brief completed replies only while the window is visible & idle
-  // (paused when hidden, hovered, or focused so switching back never reveals an expired blank screen).
+  // Gently auto-fade completed subtitle receipts while visible & unhovered (paused on hover/focus)
   useEffect(() => {
     if (typeof window === 'undefined') return;
     if (replyAutoFadeTimerRef.current !== null) {
@@ -2119,23 +2140,51 @@ export function SpiritOrbDock({
       ephemeralReply.streaming ||
       ephemeralReply.error ||
       replyHovered ||
-      composerFocused ||
-      ephemeralReply.text.length > 200
+      composerFocused
     ) {
       return;
     }
     const targetKey = ephemeralReply.key;
+    const autoFadeMs = effectiveBackdropOccluded ? 8_000 : 12_000;
     replyAutoFadeTimerRef.current = window.setTimeout(() => {
       replyAutoFadeTimerRef.current = null;
       setDismissedReplyKey(targetKey);
-    }, 35_000);
+    }, autoFadeMs);
     return () => {
       if (replyAutoFadeTimerRef.current !== null) {
         window.clearTimeout(replyAutoFadeTimerRef.current);
         replyAutoFadeTimerRef.current = null;
       }
     };
-  }, [composerFocused, docVisible, ephemeralReply, replyHovered]);
+  }, [composerFocused, docVisible, effectiveBackdropOccluded, ephemeralReply, replyHovered]);
+
+  // Smoothly fold an empty open capsule back into the resting Spirit Orb when a Browser or Artifact
+  // opens on stage so the composer never covers the newly revealed window or Artifact cards.
+  const prevBackdropOccludedRef = useRef(effectiveBackdropOccluded);
+  useEffect(() => {
+    const wasOccluded = prevBackdropOccludedRef.current;
+    prevBackdropOccludedRef.current = effectiveBackdropOccluded;
+    if (
+      !wasOccluded &&
+      effectiveBackdropOccluded &&
+      stage === 'capsule' &&
+      !draft.trim() &&
+      pendingImages.length === 0 &&
+      pendingFiles.length === 0 &&
+      pendingSnippets.length === 0
+    ) {
+      capsuleInputRef.current?.blur();
+      setStage('orb');
+    }
+  }, [
+    draft,
+    effectiveBackdropOccluded,
+    pendingFiles.length,
+    pendingImages.length,
+    pendingSnippets.length,
+    setStage,
+    stage,
+  ]);
 
   // Focus input when morphing to capsule (arms ref callback for AnimatePresence mode="wait")
   useEffect(() => {
@@ -2448,12 +2497,7 @@ export function SpiritOrbDock({
       }
 
       const resolvedMode: ManagedInputMode =
-        overrideMode ??
-        (isRunning
-          ? stage === 'capsule'
-            ? inferRunningInputMode(trimmed)
-            : runningMode
-          : 'prompt');
+        overrideMode ?? (isRunning ? inferRunningInputMode(trimmed) : 'prompt');
 
       const submittedAt = Date.now();
       const baselineMsgId = latestAssistantMsg?.id ?? '__none__';
@@ -2558,7 +2602,6 @@ export function SpiritOrbDock({
       pendingFiles,
       pendingImages,
       pendingSnippets,
-      runningMode,
       session,
       stage,
       t,
@@ -2932,6 +2975,45 @@ export function SpiritOrbDock({
       })()
     : null;
 
+  const activeTextReceipt = useMemo(() => {
+    if (showOverheadSidecarCard && latestSidecar) {
+      const isErr = latestSidecar.status === 'failed';
+      const raw = isErr
+        ? latestSidecar.error || t('managed.status.error')
+        : latestSidecar.answer?.trim() || t('managed.stage.thinking');
+      const formatted = isErr ? { text: raw, truncated: false } : formatSubtitleReceiptText(raw);
+      if (!formatted.text) return null;
+      return {
+        kind: 'sidecar' as const,
+        key: `sidecar:${latestSidecar.queryId}`,
+        text: formatted.text,
+        truncated: formatted.truncated,
+        streaming: latestSidecar.status !== 'completed' && latestSidecar.status !== 'failed',
+        error: isErr,
+        onDismiss: () => {
+          setDismissedSidecarId(latestSidecar.queryId);
+          onDismissSidecar?.(latestSidecar.queryId);
+        },
+      };
+    }
+    if (ephemeralReply) {
+      const formatted = ephemeralReply.error
+        ? { text: ephemeralReply.text, truncated: false }
+        : formatSubtitleReceiptText(ephemeralReply.text);
+      if (!formatted.text) return null;
+      return {
+        kind: 'reply' as const,
+        key: ephemeralReply.key,
+        text: formatted.text,
+        truncated: formatted.truncated,
+        streaming: ephemeralReply.streaming,
+        error: ephemeralReply.error,
+        onDismiss: () => setDismissedReplyKey(ephemeralReply.key),
+      };
+    }
+    return null;
+  }, [ephemeralReply, latestSidecar, onDismissSidecar, showOverheadSidecarCard, t]);
+
   if (!visible) {
     return voiceRuntimeBridgeNode;
   }
@@ -3052,32 +3134,6 @@ export function SpiritOrbDock({
             </span>
             <span className="hi0-spirit-capsule__status-text">{humanActivityLabel}</span>
           </span>
-          <div
-            className="hi0-spirit-duplex-switch hi0-spirit-duplex-switch--panel"
-            role="group"
-            aria-label={t('managed.duplex.modeAria')}
-          >
-            <ChromeButton
-              type="button"
-              className="hi0-spirit-duplex-switch__btn"
-              data-mode-option="ask"
-              data-active={runningMode === 'ask'}
-              aria-pressed={runningMode === 'ask'}
-              onClick={() => setRunningMode('ask')}
-            >
-              {t('managed.duplex.ask')}
-            </ChromeButton>
-            <ChromeButton
-              type="button"
-              className="hi0-spirit-duplex-switch__btn"
-              data-mode-option="steer"
-              data-active={runningMode === 'steer'}
-              aria-pressed={runningMode === 'steer'}
-              onClick={() => setRunningMode('steer')}
-            >
-              {t('managed.duplex.steer')}
-            </ChromeButton>
-          </div>
         </div>
       ) : null}
 
@@ -3092,7 +3148,24 @@ export function SpiritOrbDock({
             value={draft}
             onFocus={() => setComposerFocused(true)}
             onBlur={() => setComposerFocused(false)}
-            onChange={(ev) => setDraft(ev.target.value)}
+            onChange={(ev) => {
+              const nextVal = ev.target.value;
+              if (
+                Date.now() < suppressNextLineBreakUntilRef.current &&
+                /^[\r\n]+$/.test(nextVal)
+              ) {
+                return;
+              }
+              setDraft(nextVal);
+            }}
+            onBeforeInput={(ev) => {
+              if (
+                Date.now() < suppressNextLineBreakUntilRef.current &&
+                (ev.data === '\n' || ev.data === '\r' || ev.data === null)
+              ) {
+                ev.preventDefault();
+              }
+            }}
             onCompositionEnd={handleCompositionEnd}
             onKeyDown={(ev) => {
               if (ev.key === 'Enter' && !ev.shiftKey) {
@@ -3100,16 +3173,13 @@ export function SpiritOrbDock({
                 if (isImeConfirmKeyDown(ev)) {
                   return;
                 }
+                suppressNextLineBreakUntilRef.current = Date.now() + 120;
                 handleSubmit();
               }
             }}
             onPaste={handlePaste}
             placeholder={
-              isRunning
-                ? runningMode === 'ask'
-                  ? t('managed.duplex.askPlaceholder')
-                  : t('managed.duplex.steerPlaceholder')
-                : t('managed.orb.askPlaceholder')
+              isRunning ? t('managed.orb.runningPlaceholder') : t('managed.orb.askPlaceholder')
             }
             aria-label={t('managed.orb.askPlaceholder')}
           />
@@ -3138,34 +3208,29 @@ export function SpiritOrbDock({
               <Plus size={16} strokeWidth={2} aria-hidden="true" />
             </ChromeButton>
           ) : null}
-
-          {configured
-            ? (() => {
-                const RegisteredPopover = getRegisteredStageModelPopover();
-                const placement = safePoint.verticalZone === 'bottom' ? 'top' : 'bottom';
-                if (RegisteredPopover) {
-                  return (
-                    <RegisteredPopover
-                      compact
-                      placement={placement}
-                      onManageProviders={onOpenAgentSettings}
-                    />
-                  );
-                }
-                return (
-                  <Suspense fallback={null}>
-                    <LazyStageModelPopover
-                      compact
-                      placement={placement}
-                      onManageProviders={onOpenAgentSettings}
-                    />
-                  </Suspense>
-                );
-              })()
-            : null}
         </div>
 
         <div className="hi0-spirit-capsule__bar-right">
+          {configured ? (
+            <ChromeButton
+              type="button"
+              className="hi0-spirit-capsule__voice-btn"
+              data-action="switch-to-voice"
+              aria-label={t('managed.orb.switchToVoiceAria')}
+              title={t('managed.orb.switchToVoiceAria')}
+              onClick={() => {
+                preUnlockAudioContext(preUnlockedAudioCtxRef);
+                capsuleInputRef.current?.blur();
+                setStage('orb');
+                if (!effectiveLiveVoiceActive) {
+                  handleToggleVoice();
+                }
+              }}
+            >
+              <Mic size={15} strokeWidth={1.9} aria-hidden="true" />
+            </ChromeButton>
+          ) : null}
+
           {configured && isRunning ? (
             <ChromeButton
               type="button"
@@ -3196,10 +3261,74 @@ export function SpiritOrbDock({
     </m.form>
   );
 
+  const textReceiptDockBottom = effectiveBackdropOccluded && safePoint.verticalZone === 'bottom';
+  const textReceiptStyle: React.CSSProperties = textReceiptDockBottom
+    ? { bottom: stage === 'capsule' ? '132px' : '92px' }
+    : {
+        top: `${
+          safePoint.anchor === 'top-center'
+            ? 132
+            : topBannerVisible
+              ? 70
+              : effectiveBackdropOccluded
+                ? 16
+                : 54
+        }px`,
+      };
+
+  const textReceiptNode = activeTextReceipt ? (
+    <div
+      className="hi0-spirit-text-receipt"
+      data-occluded={effectiveBackdropOccluded ? 'true' : undefined}
+      data-placement={textReceiptDockBottom ? 'bottom' : 'top'}
+      data-tone={wallpaperTone ?? docTheme}
+      data-streaming={activeTextReceipt.streaming ? 'true' : undefined}
+      data-error={activeTextReceipt.error ? 'true' : undefined}
+      role={activeTextReceipt.error ? 'alert' : 'region'}
+      aria-label={t('managed.receipt.regionAria')}
+      style={textReceiptStyle}
+      onPointerEnter={() => setReplyHovered(true)}
+      onPointerLeave={() => setReplyHovered(false)}
+      onFocus={() => setReplyHovered(true)}
+      onBlur={() => setReplyHovered(false)}
+    >
+      <div className="hi0-spirit-text-receipt__pill">
+        <p className="hi0-spirit-text-receipt__text">{activeTextReceipt.text}</p>
+        {activeTextReceipt.truncated && !activeTextReceipt.streaming && session?.id ? (
+          <ChromeButton
+            type="button"
+            className="hi0-spirit-text-receipt__more"
+            onClick={() => {
+              activeTextReceipt.onDismiss();
+              onOpenFullActivitySession(session.id);
+            }}
+          >
+            {t('managed.receipt.viewDetails')}
+          </ChromeButton>
+        ) : null}
+        <ChromeButton
+          type="button"
+          className="hi0-spirit-text-receipt__close"
+          aria-label={t('common.close')}
+          onClick={activeTextReceipt.onDismiss}
+        >
+          <X size={12} aria-hidden="true" />
+        </ChromeButton>
+      </div>
+    </div>
+  ) : null;
+
   return (
     <>
       {/* Lazy Live Voice runtime + Full-Viewport Ambient Overlay & Independent Frameless Subtitles */}
       {voiceRuntimeBridgeNode}
+
+      {/* Unified Frameless Top Subtitle Receipt for Text Mode (mirrors Live Voice subtitles, zero chatbox) */}
+      {textReceiptNode
+        ? useSubtitlePortal && typeof document !== 'undefined' && document.body
+          ? createPortal(textReceiptNode, document.body)
+          : textReceiptNode
+        : null}
 
       {/* Act 2 (`abyss`) bottom controls: pure distraction-free voice stage by default (`[ ⌨ ]  进入桌面`), expanding on demand into the exact unified `.hi0-spirit-capsule` */}
       {(bootstrapPhase === 'abyss' || bootstrapPhase === 'revealing') && stage === 'orb' ? (
@@ -3429,10 +3558,8 @@ export function SpiritOrbDock({
           </div>
         ) : null}
 
-        {/* Weightless Overhead Stack: Ephemeral Single-Turn Reply, Thinking Pill, Sidecar Q&A, Staged Attachments & Sent Bubble */}
-        {showOverheadSidecarCard ||
-        ephemeralReply ||
-        showOverheadThinkingPill ||
+        {/* Weightless Overhead Stack: Staged Attachments & Sent Bubble */}
+        {showOverheadThinkingPill ||
         showCapsuleAttachments ||
         (sentBubble && stage !== 'panel') ? (
           <div
@@ -3442,79 +3569,6 @@ export function SpiritOrbDock({
             data-placement={safePoint.verticalZone === 'top' ? 'bottom' : 'top'}
             data-halign={safePoint.horizontalAlign}
           >
-            {showOverheadSidecarCard && latestSidecar ? (
-              <div className="hi0-spirit-sidecar" data-status={latestSidecar.status}>
-                <div className="hi0-spirit-sidecar__head">
-                  <span className="hi0-spirit-sidecar__badge">{t('managed.duplex.sidecarBadge')}</span>
-                  <span className="hi0-spirit-sidecar__q">{latestSidecar.question}</span>
-                  <ChromeButton
-                    type="button"
-                    className="hi0-spirit-sidecar__close"
-                    aria-label={t('common.close')}
-                    onClick={() => {
-                      setDismissedSidecarId(latestSidecar.queryId);
-                      onDismissSidecar?.(latestSidecar.queryId);
-                    }}
-                  >
-                    <X size={12} aria-hidden="true" />
-                  </ChromeButton>
-                </div>
-                <div className="hi0-spirit-sidecar__body">
-                  {latestSidecar.status === 'failed' ? (
-                    <span className="hi0-spirit-sidecar__err">
-                      {latestSidecar.error || t('managed.status.error')}
-                    </span>
-                  ) : latestSidecar.answer ? (
-                    <ManagedMarkdown text={latestSidecar.answer} />
-                  ) : (
-                    <span className="hi0-spirit-sidecar__pending">{t('managed.stage.thinking')}</span>
-                  )}
-                </div>
-              </div>
-            ) : null}
-
-            <AnimatePresence>
-              {ephemeralReply ? (
-                <m.div
-                  key="spirit-ephemeral-reply"
-                  className="hi0-spirit-ephemeral-reply"
-                  data-streaming={ephemeralReply.streaming ? 'true' : undefined}
-                  data-error={ephemeralReply.error ? 'true' : undefined}
-                  role={ephemeralReply.error ? 'alert' : 'status'}
-                  onPointerEnter={() => setReplyHovered(true)}
-                  onPointerLeave={() => setReplyHovered(false)}
-                  initial={
-                    reducedMotion
-                      ? { opacity: 0 }
-                      : { opacity: 0, y: bubbleLiftDir * 8, scale: 0.98 }
-                  }
-                  animate={reducedMotion ? { opacity: 1 } : { opacity: 1, y: 0, scale: 1 }}
-                  exit={
-                    reducedMotion
-                      ? { opacity: 0 }
-                      : { opacity: 0, y: bubbleLiftDir * -6, scale: 0.98 }
-                  }
-                  transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
-                >
-                  <ChromeButton
-                    type="button"
-                    className="hi0-spirit-ephemeral-reply__close"
-                    aria-label={t('common.close')}
-                    onClick={() => setDismissedReplyKey(ephemeralReply.key)}
-                  >
-                    <X size={12} aria-hidden="true" />
-                  </ChromeButton>
-                  <div className="hi0-spirit-ephemeral-reply__body">
-                    {ephemeralReply.error ? (
-                      <span className="hi0-spirit-ephemeral-reply__err">{ephemeralReply.text}</span>
-                    ) : (
-                      <ManagedMarkdown text={ephemeralReply.text} />
-                    )}
-                  </div>
-                </m.div>
-              ) : null}
-            </AnimatePresence>
-
             <AnimatePresence>
               {showOverheadThinkingPill ? (
                 <m.div

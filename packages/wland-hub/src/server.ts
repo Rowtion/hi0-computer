@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createReadStream, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { cpus as osCpus, homedir as osHomedir, tmpdir as osTmpdir, totalmem as osTotalmem } from 'node:os';
@@ -104,7 +104,7 @@ import {
   sanitizeDegradedMessage,
   type DegradedSubsystemEntry,
 } from './lifecycle.js';
-import { shutdownPngWorker } from './redaction.js';
+import { redactSecretText, shutdownPngWorker } from './redaction.js';
 import { createMcpActionRunner } from './mcp-action-runner.js';
 import {
   buildMcpAppResourceDescriptors,
@@ -163,6 +163,10 @@ import {
   createManagedLiveWebSocketController,
   type ManagedLiveWebSocketController,
 } from './managed-live-ws.js';
+import {
+  createLiveReflexActuators,
+  type ReflexPointerActionEvent,
+} from './managed-live-reflex.js';
 import {
   createHi0SystemSettingsTool,
   executeHi0SystemControl,
@@ -2797,6 +2801,40 @@ export async function createHubServer(options: HubServerOptions = {}) {
       ...(previewUrl ? { previewUrl } : {}),
     };
   };
+  const emitBuiltinAgentCursor = (ev: ReflexPointerActionEvent): void => {
+    const cleanSummary = redactSecretText(ev.summary).replace(/\s+/g, ' ').trim().slice(0, 56);
+    if (!cleanSummary) return;
+    broadcastActivityEvent({
+      type: 'activity.highlight',
+      actionId: `builtin_cursor_${Date.now()}_${randomUUID().slice(0, 6)}`,
+      userId: 'hi0-builtin',
+      userDisplayName: 'Hi0',
+      userColor: '#3888f0',
+      tier: 'T1',
+      tool: ev.tool ?? 'ui_pointer',
+      summary: cleanSummary,
+      highlight: {
+        x: ev.x,
+        y: ev.y,
+        width: ev.width ?? 0,
+        height: ev.height ?? 0,
+        ...(ev.from ? { from: ev.from } : {}),
+        ...(ev.to ? { to: ev.to } : {}),
+        space: 'viewport_logical',
+        kind: ev.kind,
+        windowKey: ev.windowKey,
+        durationMs: ev.durationMs ?? 2400,
+      },
+    });
+  };
+  const hubReflexActuators = createLiveReflexActuators({
+    arbiter,
+    vm: options.vm,
+    hostBrowser: hostBrowserRoutes.getRuntimeBridge(),
+    getShadow: () => shadow,
+    getUiLanguage: () => systemPreferences.language,
+    onPointerAction: emitBuiltinAgentCursor,
+  });
   const hubSharedCapabilities = createHubSharedCapabilities({
     dataDir: options.baseDataDir,
     getWorkspaceDir: () => currentSpaceState.spaceDir || options.workspaceDir,
@@ -2804,6 +2842,24 @@ export async function createHubServer(options: HubServerOptions = {}) {
       managedAgentHostRef?.resolveLiveVoiceCredentials(sid) ?? null,
     getHostBrowser: () => hostBrowserRoutes.getRuntimeBridge(),
     getShadow: () => shadow,
+    reflexActuators: hubReflexActuators,
+    publishLiveHtmlArtifact: async ({ artifactId, title, html, sessionId }) => {
+      if (!artifactServiceRef) return null;
+      const pub = await artifactServiceRef.publish({
+        ...(artifactId ? { id: artifactId } : {}),
+        title: title || 'Interactive App',
+        html,
+        agent: 'hi0-builtin',
+        openOnStage: true,
+        sessionId,
+      });
+      return {
+        artifactId: pub.artifact.id,
+        version: pub.version.n,
+        ...(pub.previewUrl ? { previewUrl: pub.previewUrl } : {}),
+        title: pub.artifact.title,
+      };
+    },
     getPlaybackVolume: () => livePlaybackVolume,
     setPlaybackVolume: (volume) => {
       livePlaybackVolume = volume;
@@ -2933,6 +2989,18 @@ export async function createHubServer(options: HubServerOptions = {}) {
     openGuestTunnel: (guestPort) => devPortProxy.openTunnel(guestPort),
     isContainerOnline: () => Boolean(options.vm && options.vm.getCachedVmRunning?.() !== false),
     onBroadcastSpatialArtifact: (payload) => {
+      const isZhUi = systemPreferences.language !== 'en';
+      emitBuiltinAgentCursor({
+        summary: isZhUi
+          ? `生成「${payload.title.slice(0, 22)}」`
+          : `Opening "${payload.title.slice(0, 22)}"`,
+        tool: 'ui_pointer',
+        windowKey: 'stage',
+        kind: 'move',
+        x: 680,
+        y: 220,
+        durationMs: 2200,
+      });
       seq += 1;
       broadcastControlEvent({
         type: 'ui.spatial_deliverable',

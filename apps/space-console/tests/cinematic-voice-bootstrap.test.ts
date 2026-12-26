@@ -202,12 +202,11 @@ test('Single-Orb / Single-Voice-Hook architecture invariants hold across App, Sp
   assert.ok(dockSrc.includes('launchBootstrapMission:'));
   assert.ok(voiceSrc.includes("type: 'bootstrap.launch_mission'"));
 
-  // Fix 3: Stage occlusion (including Hi0BrowserWindow & spatial deliverables) suppresses text reply & completed sidecar
+  // Fix 3: Stage occlusion adapts unified top subtitle receipt & suppresses completed sidecar
   assert.ok(dockSrc.includes('const effectiveBackdropOccluded = backdropOccluded || spatialDeliverables.length > 0;'));
   assert.ok(dockSrc.includes('deliverableOpenedTurnKeyRef'));
-  const ephemeralIdx = dockSrc.indexOf('const ephemeralReply = useMemo(');
-  assert.ok(ephemeralIdx >= 0);
-  assert.ok(dockSrc.slice(ephemeralIdx, ephemeralIdx + 360).includes('effectiveBackdropOccluded'));
+  assert.ok(dockSrc.includes('className="hi0-spirit-text-receipt"'));
+  assert.ok(dockSrc.includes("data-occluded={effectiveBackdropOccluded ? 'true' : undefined}"));
   const sidecarIdx = dockSrc.indexOf('const showOverheadSidecarCard =');
   assert.ok(sidecarIdx >= 0);
   assert.ok(

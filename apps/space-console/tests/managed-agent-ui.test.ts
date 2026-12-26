@@ -872,8 +872,7 @@ test('Pure Stage First UI, ModelPickerCombobox, CC Switch Provider Cards, and St
       onOpenServiceUrl: () => undefined,
     }),
   );
-  assert.match(idleConfHtml, /data-action="stage-model-trigger"/);
-  assert.match(idleConfHtml, /claude-sonnet-5-5/);
+  assert.doesNotMatch(idleConfHtml, /data-action="stage-model-trigger"/);
   assert.match(idleConfHtml, /Resume: Quarterly Revenue Chart/);
 
   // 3. StageModelPopover open popover lists multi-provider grouped models, latency badge, Effort selector, and Manage Providers CTA
@@ -1791,10 +1790,11 @@ test('v0.4 Spirit Orb E-v13 8-state machine, 1:1 sphere + nebula silhouettes, 3D
       onOpenAgentSettings: () => undefined,
     }),
   );
-  assert.match(duplexPanelHtml, /data-mode-option="ask"/);
-  assert.match(duplexPanelHtml, /data-mode-option="steer"/);
+  assert.doesNotMatch(duplexPanelHtml, /data-mode-option="ask"/);
+  assert.doesNotMatch(duplexPanelHtml, /data-mode-option="steer"/);
+  assert.match(duplexPanelHtml, /hi0-spirit-text-receipt/);
   assert.match(duplexPanelHtml, /PHASE_ALPHA_4921/);
-  assert.match(duplexPanelHtml, /Sidecar/);
+  assert.match(duplexPanelHtml, /data-action="switch-to-voice"/);
 
   // 5. Top Dynamic Island single-source Managed Agent running capsule + NeedsYouTray physical-click gate
   assert.equal(isTrustedPhysicalEvent({ isTrusted: false }), false);
@@ -2315,8 +2315,9 @@ test('Shell convergence: ambient top Dynamic Island hides during idle & built-in
       onOpenAgentSettings: () => undefined,
     }),
   );
-  assert.match(streamingReplyHtml, /hi0-spirit-ephemeral-reply/);
+  assert.match(streamingReplyHtml, /hi0-spirit-text-receipt/);
   assert.match(streamingReplyHtml, /Earth is an oblate spheroid\./);
+  assert.doesNotMatch(streamingReplyHtml, /hi0-spirit-ephemeral-reply/);
   assert.doesNotMatch(streamingReplyHtml, /hi0-spirit-shell--panel/);
 });
 
@@ -3435,8 +3436,9 @@ test('SpiritOrbDock mounts StageModelPopover in panel header, clamps popover wit
   );
   assert.doesNotMatch(panelConfiguredHtml, /hi0-spirit-panel__header/);
   assert.match(panelConfiguredHtml, /hi0-spirit-shell--capsule/);
-  assert.match(panelConfiguredHtml, /data-action="stage-model-trigger"/);
-  assert.match(panelConfiguredHtml, /claude-sonnet-5-5/);
+  assert.doesNotMatch(panelConfiguredHtml, /data-action="stage-model-trigger"/);
+  assert.doesNotMatch(panelConfiguredHtml, /hi0-spirit-duplex-switch/);
+  assert.match(panelConfiguredHtml, /data-action="switch-to-voice"/);
 
   // 4. SpiritOrbDock panel stage omits StageModelPopover when unconfigured
   const panelUnconfiguredHtml = renderToStaticMarkup(

@@ -740,8 +740,15 @@ export function AgentModelsSettingsSection({
     ['auto', 'hi0-auto', 'hi0-google-auto', 'gemini-auto'].includes(
       rawBrainModel.toLowerCase(),
     );
+  const concreteFallbackModel =
+    activeBrainCard?.models.find(
+      (m) =>
+        !['auto', 'hi0-auto', 'hi0-google-auto', 'gemini-auto'].includes(
+          m.id.trim().toLowerCase(),
+        ),
+    )?.id ?? rawBrainModel;
   const activeBrainModel = isGoogleAutoRoute
-    ? t('settings.agent.effort.auto_fast')
+    ? concreteFallbackModel || t('settings.agent.effort.auto_fast')
     : rawBrainModel;
 
   const keyPortalUrl = PROVIDER_KEY_URLS[selectedProviderId];

@@ -19,6 +19,9 @@ import {
   wrapCanonicalHi0UiMarkdownFence,
   type CoreSharedCapabilitiesDeps,
   type ForgetUserProfileResult,
+  type GeminiLiveBrowserActionInput,
+  type GeminiLiveDesktopInput,
+  type GeminiLiveOpenUrlOrAppInput,
   type IntelligentUiSynthesisRequest,
   type ManagedHistoryRecallItem,
   type RememberUserProfileResult,
@@ -29,7 +32,10 @@ import {
   type UiSynthesisPhase,
   type UiSynthesisProgressEvent,
 } from '@hi0/managed-agent';
-import type { LiveReflexHostBrowserLike } from './managed-live-reflex.js';
+import type {
+  LiveReflexActuators,
+  LiveReflexHostBrowserLike,
+} from './managed-live-reflex.js';
 import { redactSecretText } from './redaction.js';
 import type { ShadowCompositor } from './shadow-compositor.js';
 
@@ -1596,6 +1602,18 @@ export interface CreateHubSharedCapabilitiesDeps {
     filename?: string;
     sessionId?: string;
   }) => Promise<{ path: string; relPath: string; title: string; previewUrl?: string } | null>;
+  publishLiveHtmlArtifact?: (input: {
+    artifactId?: string;
+    title: string;
+    html: string;
+    sessionId?: string;
+  }) => Promise<{
+    artifactId: string;
+    version: number;
+    previewUrl?: string;
+    title: string;
+  } | null>;
+  reflexActuators?: LiveReflexActuators;
   broadcastSpatialDeliverable?: (payload: SpatialDeliverableBroadcastPayload) => void;
   clipboardAdapter?: HostClipboardAdapter;
   enableOsNotification?: boolean;
@@ -1816,6 +1834,119 @@ export function createHubSharedCapabilities(
     rememberPreference: (input) => deps.rememberPreference(input),
   });
 
+  if (deps.reflexActuators) {
+    const reflex = deps.reflexActuators;
+    registry.register({
+      name: 'open_url_or_app',
+      exposure: 'worker_only',
+      idempotent: false,
+      writes: true,
+      description:
+        'Open 1–4 URLs or web search queries in visible browser tabs on the Hi0 desktop, or launch a desktop app, returning page titles and content summaries. ALWAYS prefer this whenever the user asks to check websites, news, trending discussions (e.g. Hacker News), articles, filings, or live research so real pages visibly appear on screen.',
+      parameters: {
+        type: 'object',
+        properties: {
+          url: { type: 'string', description: 'Website URL to open.' },
+          urls: {
+            type: 'array',
+            items: { type: 'string' },
+            description: '2–4 URLs to open in parallel tabs.',
+          },
+          query: { type: 'string', description: 'Web search query.' },
+          queries: {
+            type: 'array',
+            items: { type: 'string' },
+            description: '2–3 web search queries to run in parallel tabs.',
+          },
+          replaceActive: {
+            type: 'boolean',
+            description: 'Navigate the active tab in-place instead of opening a new tab.',
+          },
+          app: {
+            type: 'string',
+            description: 'Desktop app ID to launch (e.g. "terminal", "chromium", "files").',
+          },
+        },
+      },
+      execute: (rawArgs) =>
+        reflex.openUrlOrApp(rawArgs as unknown as GeminiLiveOpenUrlOrAppInput),
+    });
+
+    registry.register({
+      name: 'browser_action',
+      exposure: 'worker_only',
+      idempotent: false,
+      writes: true,
+      description:
+        'Read page state or visibly interact with the active browser tab (`read_page`, `scroll`, `click_text`, `back`, `forward`, `reload`). Emits a live Agent cursor over the page as it reads, scrolls, or clicks.',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['read_page', 'scroll', 'click_text', 'back', 'forward', 'reload'],
+            description: 'Browser action.',
+          },
+          text: {
+            type: 'string',
+            description: 'Visible link or button text to click when action is "click_text".',
+          },
+          direction: {
+            type: 'string',
+            enum: ['down', 'up'],
+            description: 'Scroll direction when action is "scroll".',
+          },
+          amount: {
+            type: 'number',
+            description: 'Scroll distance in pixels (default 560).',
+          },
+          confirm: {
+            type: 'boolean',
+            description:
+              'Set true only after user explicitly confirms an irreversible delete, payment, or send action.',
+          },
+        },
+        required: ['action'],
+      },
+      execute: (rawArgs) =>
+        reflex.browserAction(rawArgs as unknown as GeminiLiveBrowserActionInput),
+    });
+
+    registry.register({
+      name: 'desktop_input',
+      exposure: 'worker_only',
+      idempotent: false,
+      writes: true,
+      description:
+        'Send a keyboard key/shortcut, pointer click, or typed text to the active desktop window.',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['key', 'click', 'type'],
+            description: 'Desktop input action.',
+          },
+          key: {
+            type: 'string',
+            description: 'Key or shortcut chord (e.g. "ArrowDown", "Enter", "Ctrl+L").',
+          },
+          x: { type: 'number', description: 'Desktop X coordinate.' },
+          y: { type: 'number', description: 'Desktop Y coordinate.' },
+          text: { type: 'string', description: 'Text to type.' },
+          confirm: {
+            type: 'boolean',
+            description:
+              'Set true only after user explicitly confirms an irreversible delete, payment, or send action.',
+          },
+        },
+        required: ['action'],
+      },
+      execute: (rawArgs) =>
+        reflex.desktopInput(rawArgs as unknown as GeminiLiveDesktopInput),
+    });
+  }
+
   if (deps.synthesizeIntelligentUi && deps.broadcastSpatialDeliverable) {
     registry.register({
       name: 'synthesize_intelligent_ui',
@@ -2035,7 +2166,29 @@ export function createHubSharedCapabilities(
                 title: displayLabel,
                 content: safeHtml,
               });
-              // Broadcast validated HTML immediately before awaiting disk persistence
+              const publishedArt = deps.publishLiveHtmlArtifact
+                ? await deps
+                    .publishLiveHtmlArtifact({
+                      title: displayLabel,
+                      html: safeHtml,
+                      sessionId: ctx.sessionId,
+                    })
+                    .catch(() => null)
+                : null;
+              if (publishedArt) {
+                return {
+                  ok: true,
+                  ready: true,
+                  renderedOnCanvas: true,
+                  outputId: `art_${publishedArt.artifactId}`,
+                  artifactId: publishedArt.artifactId,
+                  version: publishedArt.version,
+                  mode: 'app',
+                  inPlaceUpdate: isInPlaceUpdate,
+                  title: publishedArt.title || displayLabel,
+                };
+              }
+              // Fallback when ArtifactService is unavailable in standalone unit tests
               broadcast({
                 sessionId: ctx.sessionId,
                 outputId,

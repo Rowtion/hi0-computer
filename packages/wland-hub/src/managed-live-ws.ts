@@ -1120,7 +1120,11 @@ export function createManagedLiveWebSocketController(
       windowKey?: string;
       x?: number;
       y?: number;
-      kind?: 'click' | 'move' | 'element';
+      width?: number;
+      height?: number;
+      from?: { x: number; y: number };
+      to?: { x: number; y: number };
+      kind?: 'click' | 'move' | 'drag' | 'element';
       durationMs?: number;
     }): void => {
       if (!deps.broadcastActivityEvent) return;
@@ -1138,8 +1142,10 @@ export function createManagedLiveWebSocketController(
         highlight: {
           x: opts.x ?? 760,
           y: opts.y ?? 140,
-          width: 0,
-          height: 0,
+          width: opts.width ?? 0,
+          height: opts.height ?? 0,
+          ...(opts.from ? { from: opts.from } : {}),
+          ...(opts.to ? { to: opts.to } : {}),
           space: 'viewport_logical',
           kind: opts.kind ?? 'move',
           windowKey: opts.windowKey ?? 'stage',
@@ -1622,6 +1628,8 @@ export function createManagedLiveWebSocketController(
       vm: deps.vm,
       hostBrowser: deps.hostBrowser,
       getShadow: deps.getShadow,
+      getUiLanguage: deps.getUiLanguage,
+      onPointerAction: (ev) => emitLiveAgentCursor(ev),
       onAfterVisualMutation: async () => {
         if (pushImmediateStageFrameHook) {
           await pushImmediateStageFrameHook();
@@ -1710,18 +1718,7 @@ export function createManagedLiveWebSocketController(
         });
         if (telemetry.status === 'started') {
           const isZhUi = deps.getUiLanguage?.() !== 'en';
-          if (telemetry.name === 'dispatch_or_steer_worker') {
-            emitLiveAgentCursor({
-              summary: cleanDetail
-                ? (isZhUi ? `执行 ${cleanDetail}` : `Running ${cleanDetail}`)
-                : (isZhUi ? '正在执行后台任务' : 'Running background task'),
-              tool: 'hi0_execute',
-              windowKey: 'stage',
-              x: 760,
-              y: 135,
-              durationMs: 4200,
-            });
-          } else if (telemetry.name === 'stage_control') {
+          if (telemetry.name === 'stage_control') {
             emitLiveAgentCursor({
               summary: cleanDetail
                 ? (isZhUi ? `整理窗口 · ${cleanDetail}` : `Stage · ${cleanDetail}`)
@@ -1741,21 +1738,6 @@ export function createManagedLiveWebSocketController(
             ...(typeof input.url === 'string' && input.url.trim() ? [input.url.trim()] : []),
             ...(Array.isArray(input.urls) ? input.urls.filter((u): u is string => typeof u === 'string' && u.trim().length > 0) : []),
           ];
-          const openLabel =
-            (typeof input.query === 'string' && input.query.trim()) ||
-            (typeof input.app === 'string' && input.app.trim()) ||
-            requestedUrls[0] ||
-            '';
-          emitLiveAgentCursor({
-            summary: openLabel
-              ? (deps.getUiLanguage?.() !== 'en' ? `打开 ${openLabel}` : `Opening ${openLabel}`)
-              : (deps.getUiLanguage?.() !== 'en' ? '打开浏览器' : 'Opening browser'),
-            tool: 'app_launch',
-            windowKey: 'stage',
-            x: 640,
-            y: 140,
-            durationMs: 3200,
-          });
           emitLiveActivity('browsing', { activeUrls: requestedUrls });
           try {
             const out = await reflexActuators.openUrlOrApp(input);
@@ -1788,27 +1770,6 @@ export function createManagedLiveWebSocketController(
         },
         browserAction: async (input) => {
           const activeTid = deps.hostBrowser?.getActiveTabId?.() ?? undefined;
-          const rawInput = input as unknown as Record<string, unknown>;
-          const actName = typeof rawInput.action === 'string' ? rawInput.action : 'interact';
-          const isZhUi = deps.getUiLanguage?.() !== 'en';
-          const bx = typeof rawInput.x === 'number' && Number.isFinite(rawInput.x) ? rawInput.x : 640;
-          const by = typeof rawInput.y === 'number' && Number.isFinite(rawInput.y) ? rawInput.y : 340;
-          emitLiveAgentCursor({
-            summary:
-              actName === 'click'
-                ? (isZhUi ? '点击网页元素' : 'Clicking page')
-                : actName === 'scroll' || actName === 'scroll_down' || actName === 'scroll_up'
-                  ? (isZhUi ? '滚动浏览页面' : 'Scrolling page')
-                  : actName === 'type' || actName === 'fill'
-                    ? (isZhUi ? '输入文字' : 'Typing text')
-                    : (isZhUi ? '操作网页' : `Browser ${actName}`),
-            tool: 'ui_pointer',
-            windowKey: 'host-browser',
-            x: bx,
-            y: by,
-            kind: actName === 'click' ? 'click' : 'move',
-            durationMs: 2600,
-          });
           emitLiveActivity('browsing', activeTid ? { activeTabIds: [activeTid] } : undefined);
           try {
             const out = await reflexActuators.browserAction(input);
@@ -1822,22 +1783,7 @@ export function createManagedLiveWebSocketController(
             }, 650).unref?.();
           }
         },
-        desktopInput: (input) => {
-          const isZhUi = deps.getUiLanguage?.() !== 'en';
-          const rawInput = input as unknown as Record<string, unknown>;
-          const dx = typeof rawInput.x === 'number' && Number.isFinite(rawInput.x) ? rawInput.x : 640;
-          const dy = typeof rawInput.y === 'number' && Number.isFinite(rawInput.y) ? rawInput.y : 360;
-          emitLiveAgentCursor({
-            summary: isZhUi ? '操作桌面窗口' : 'Interacting with desktop',
-            tool: 'ui_pointer',
-            windowKey: 'stage',
-            x: dx,
-            y: dy,
-            kind: rawInput.action === 'click' ? 'click' : 'move',
-            durationMs: 2400,
-          });
-          return reflexActuators.desktopInput(input);
-        },
+        desktopInput: (input) => reflexActuators.desktopInput(input),
         configureSubtitles: async ({ patch }) => {
           const cached = getRecentFastReflex('subtitles');
           if (cached) {

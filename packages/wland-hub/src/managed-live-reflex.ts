@@ -92,6 +92,20 @@ export interface LiveReflexHostBrowserLike {
   ): Promise<CdpBatchResult>;
 }
 
+export interface ReflexPointerActionEvent {
+  summary: string;
+  tool?: McpToolName;
+  windowKey: 'host-browser' | 'stage';
+  kind: 'click' | 'move' | 'drag' | 'element';
+  x: number;
+  y: number;
+  width?: number;
+  height?: number;
+  from?: { x: number; y: number };
+  to?: { x: number; y: number };
+  durationMs?: number;
+}
+
 export interface LiveReflexActuatorDeps {
   arbiter?: {
     getSnapshot?: () => Pick<ArbiterSnapshot, 'state' | 'locked'>;
@@ -100,6 +114,8 @@ export interface LiveReflexActuatorDeps {
   vm?: LiveReflexVmLike;
   hostBrowser?: LiveReflexHostBrowserLike | null;
   getShadow?: () => ShadowCompositor | undefined;
+  getUiLanguage?: () => string | null | undefined;
+  onPointerAction?: (event: ReflexPointerActionEvent) => void;
   onAfterVisualMutation?: () => void | Promise<void>;
   /** Milliseconds to let UI/modal/game-tile animations settle before post-action ground-truth diff (default 95ms). */
   postActionSettleMs?: number;
@@ -1275,6 +1291,23 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
     }
   };
 
+  const isZhUi = (): boolean => deps.getUiLanguage?.() !== 'en';
+  const emitPointer = (event: ReflexPointerActionEvent): void => {
+    try {
+      deps.onPointerAction?.(event);
+    } catch {
+      // Never block desktop actuation on visual pointer telemetry
+    }
+  };
+  const labelForUrl = (rawUrl: string): string => {
+    try {
+      const parsed = new URL(/^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`);
+      return parsed.hostname.replace(/^www\./, '') || rawUrl;
+    } catch {
+      return rawUrl.slice(0, 36);
+    }
+  };
+
   return {
     async openUrlOrApp(input: GeminiLiveOpenUrlOrAppInput): Promise<Record<string, unknown>> {
       const startedAt = Date.now();
@@ -1355,6 +1388,18 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
             elapsedMs: Date.now() - startedAt,
           };
         }
+
+        const primaryOpenLabel =
+          searchQueries[0] || labelForUrl(normalizedUrls[0]!);
+        emitPointer({
+          summary: isZhUi() ? `打开 ${primaryOpenLabel}` : `Opening ${primaryOpenLabel}`,
+          tool: 'app_launch',
+          windowKey: deps.hostBrowser?.isRunning() ? 'host-browser' : 'stage',
+          kind: 'move',
+          x: 560,
+          y: 120,
+          durationMs: 2600,
+        });
 
         const openSingleUrlTarget = async (
           normalizedUrl: string,
@@ -1814,6 +1859,18 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
           }
 
           await notifyVisualMutation();
+          const readTitle = (summary.pageTitle || labelForUrl(summary.url || singleUrl)).slice(0, 32);
+          emitPointer({
+            summary: isZhUi() ? `浏览 ${readTitle}` : `Reading ${readTitle}`,
+            tool: 'ui_pointer',
+            windowKey: 'host-browser',
+            kind: 'drag',
+            x: 740,
+            y: 350,
+            from: { x: 340, y: 210 },
+            to: { x: 740, y: 350 },
+            durationMs: 780,
+          });
 
           return {
             ok: true,
@@ -2053,6 +2110,18 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
 
         await notifyVisualMutation();
         const lead = finalSources[0]!;
+        const leadTitle = (lead.pageTitle || labelForUrl(lead.url)).slice(0, 32);
+        emitPointer({
+          summary: isZhUi() ? `浏览 ${leadTitle}` : `Reading ${leadTitle}`,
+          tool: 'ui_pointer',
+          windowKey: 'host-browser',
+          kind: 'drag',
+          x: 740,
+          y: 350,
+          from: { x: 340, y: 210 },
+          to: { x: 740, y: 350 },
+          durationMs: 780,
+        });
         return {
           ok: true,
           actionSeq,
@@ -2078,6 +2147,15 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
       }
 
       const resolvedApp = resolveReflexAppId(rawApp);
+      emitPointer({
+        summary: isZhUi() ? `打开 ${resolvedApp}` : `Opening ${resolvedApp}`,
+        tool: 'app_launch',
+        windowKey: 'stage',
+        kind: 'move',
+        x: 620,
+        y: 180,
+        durationMs: 2200,
+      });
       if (resolvedApp === 'chromium' && deps.hostBrowser?.isEnabled()) {
         const res = await deps.hostBrowser.launchApp('chromium');
         if (res && !res.ok) {
@@ -2167,6 +2245,17 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
       )?.targetId;
 
       if (input.action === 'read_page') {
+        emitPointer({
+          summary: isZhUi() ? '浏览页面内容' : 'Reading page',
+          tool: 'ui_pointer',
+          windowKey: 'host-browser',
+          kind: 'drag',
+          x: 760,
+          y: 370,
+          from: { x: 330, y: 210 },
+          to: { x: 760, y: 370 },
+          durationMs: 700,
+        });
         const [raw, interactive] = await Promise.all([
           evalCdpJson<RawDomPageSummary>(
             cdpBackend.cdpCommand,
@@ -2203,6 +2292,23 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
 
       if (input.action === 'scroll') {
         const dir = input.direction === 'up' ? 'up' : 'down';
+        emitPointer({
+          summary: isZhUi()
+            ? dir === 'up'
+              ? '向上滚动浏览'
+              : '向下滚动浏览'
+            : dir === 'up'
+              ? 'Scrolling up'
+              : 'Scrolling down',
+          tool: 'ui_pointer',
+          windowKey: 'host-browser',
+          kind: 'drag',
+          x: 640,
+          y: dir === 'up' ? 470 : 210,
+          from: { x: 640, y: dir === 'up' ? 210 : 470 },
+          to: { x: 640, y: dir === 'up' ? 470 : 210 },
+          durationMs: 560,
+        });
         const mag = Math.max(40, Math.min(4_000, Math.round(input.amount || 560)));
         const delta = dir === 'up' ? -mag : mag;
         const scrollExpr = `(() => {
@@ -2324,6 +2430,10 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
             prevUrl: location.href || '',
             cx,
             cy,
+            rectX: Math.round(rect.left),
+            rectY: Math.round(rect.top),
+            rectW: Math.round(rect.width),
+            rectH: Math.round(rect.height),
           };
         })(${JSON.stringify(query)})`;
 
@@ -2333,6 +2443,10 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
           prevUrl?: string;
           cx?: number;
           cy?: number;
+          rectX?: number;
+          rectY?: number;
+          rectW?: number;
+          rectH?: number;
         }>(cdpBackend.cdpCommand, resolveExpr, targetId);
 
         if (!resolvedTarget?.found) {
@@ -2364,6 +2478,25 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
             elapsedMs: Date.now() - startedAt,
           };
         }
+
+        const shortClickLabel = redactSecretText(matchedLabel).replace(/\s+/g, ' ').trim().slice(0, 26);
+        emitPointer({
+          summary: isZhUi() ? `点击「${shortClickLabel}」` : `Clicking "${shortClickLabel}"`,
+          tool: 'ui_pointer',
+          windowKey: 'host-browser',
+          kind:
+            typeof resolvedTarget.rectW === 'number' &&
+            typeof resolvedTarget.rectH === 'number' &&
+            resolvedTarget.rectW > 4 &&
+            resolvedTarget.rectH > 4
+              ? 'element'
+              : 'click',
+          x: resolvedTarget.rectX ?? resolvedTarget.cx ?? 640,
+          y: resolvedTarget.rectY ?? resolvedTarget.cy ?? 320,
+          ...(typeof resolvedTarget.rectW === 'number' ? { width: resolvedTarget.rectW } : {}),
+          ...(typeof resolvedTarget.rectH === 'number' ? { height: resolvedTarget.rectH } : {}),
+          durationMs: 2400,
+        });
 
         await evalCdpJson(
           cdpBackend.cdpCommand,
@@ -2487,6 +2620,15 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
       }
 
       if (input.action === 'reload') {
+        emitPointer({
+          summary: isZhUi() ? '刷新页面' : 'Reloading page',
+          tool: 'ui_pointer',
+          windowKey: 'host-browser',
+          kind: 'click',
+          x: 112,
+          y: 26,
+          durationMs: 1800,
+        });
         const res = await runCdpCommand(cdpBackend.cdpCommand, 'Page.reload', {}, targetId);
         await notifyVisualMutation();
         return {
@@ -2529,6 +2671,21 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
           { entryId: targetEntry.id },
           targetId,
         );
+        emitPointer({
+          summary: isZhUi()
+            ? input.action === 'back'
+              ? '返回上一页'
+              : '前进到下一页'
+            : input.action === 'back'
+              ? 'Going back'
+              : 'Going forward',
+          tool: 'ui_pointer',
+          windowKey: 'host-browser',
+          kind: 'click',
+          x: input.action === 'back' ? 38 : 74,
+          y: 26,
+          durationMs: 1800,
+        });
         await notifyVisualMutation();
         return {
           ok: nav.ok,
@@ -2700,6 +2857,21 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
           const afterProbe = beforeProbe
             ? await probeInteractivePage(hbCdpCommand, targetId)
             : null;
+          emitPointer({
+            summary: isZhUi()
+              ? hitInfo?.text
+                ? `点击「${redactSecretText(hitInfo.text).slice(0, 22)}」`
+                : '点击页面'
+              : hitInfo?.text
+                ? `Clicking "${redactSecretText(hitInfo.text).slice(0, 22)}"`
+                : 'Clicking page',
+            tool: 'ui_pointer',
+            windowKey: 'host-browser',
+            kind: 'click',
+            x,
+            y,
+            durationMs: 2000,
+          });
           await notifyVisualMutation();
 
           return {
