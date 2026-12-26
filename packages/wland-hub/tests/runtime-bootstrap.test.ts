@@ -3410,3 +3410,170 @@ test('runtime-bootstrap.ts and vm-driver.ts configure 1 MB highWaterMark on arch
     'Expected AppleContainerVmDriver.loadImageArchive to set 1 MB highWaterMark',
   );
 });
+
+test('RuntimeBootstrapManager overlaps getEngineDiagnostics() and hasImage() on WSL2 and known-active engines and handles speculative rejections safely', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-overlap-'));
+
+  try {
+    // 1. WSL2 overlaps getEngineDiagnostics() with hasImage() and invokes hasImage() only once
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let hasImageCalls = 0;
+    let ensureStartedCalls = 0;
+    const wslDriver: RuntimeBootstrapDriver = {
+      runtime: 'wsl2',
+      image: 'hi0-runtime:v1',
+      async checkContainerCli() {
+        return true;
+      },
+      async getEngineDiagnostics() {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise((r) => setTimeout(r, 25));
+        inFlight -= 1;
+        return { available: true };
+      },
+      async ensureSystemStarted() {
+        ensureStartedCalls += 1;
+      },
+      async hasImage() {
+        hasImageCalls += 1;
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise((r) => setTimeout(r, 25));
+        inFlight -= 1;
+        return true;
+      },
+      async loadImageArchive() {},
+      async ensureRunning() {
+        return { vmRunning: true, waylandReady: true };
+      },
+    };
+    const wslMgr = new RuntimeBootstrapManager({
+      driver: wslDriver,
+      cacheDir: join(dir, 'wsl-overlap'),
+      checkRemoteFreshness: false,
+    });
+    const wslSnap = await wslMgr.start();
+    assert.equal(wslSnap.phase, 'ready');
+    assert.equal(wslSnap.ready, true);
+    assert.equal(maxInFlight, 2, 'WSL2 bootstrap must overlap getEngineDiagnostics() and hasImage()');
+    assert.equal(hasImageCalls, 1, 'in-flight speculative hasImage() promise must be reused');
+    assert.equal(ensureStartedCalls, 1);
+
+    // 2. Known-active non-WSL driver also overlaps getEngineDiagnostics() with hasImage()
+    let activeInFlight = 0;
+    let activeMaxInFlight = 0;
+    let activeHasImageCalls = 0;
+    const activeDriver: RuntimeBootstrapDriver = {
+      runtime: 'docker',
+      image: 'hi0-runtime:v1',
+      isEngineKnownActive() {
+        return true;
+      },
+      async checkContainerCli() {
+        return true;
+      },
+      async getEngineDiagnostics() {
+        activeInFlight += 1;
+        activeMaxInFlight = Math.max(activeMaxInFlight, activeInFlight);
+        await new Promise((r) => setTimeout(r, 25));
+        activeInFlight -= 1;
+        return { available: true };
+      },
+      async ensureSystemStarted() {},
+      async hasImage() {
+        activeHasImageCalls += 1;
+        activeInFlight += 1;
+        activeMaxInFlight = Math.max(activeMaxInFlight, activeInFlight);
+        await new Promise((r) => setTimeout(r, 25));
+        activeInFlight -= 1;
+        return true;
+      },
+      async loadImageArchive() {},
+      async ensureRunning() {
+        return { vmRunning: true, waylandReady: true };
+      },
+    };
+    const activeMgr = new RuntimeBootstrapManager({
+      driver: activeDriver,
+      cacheDir: join(dir, 'active-overlap'),
+      checkRemoteFreshness: false,
+    });
+    const activeSnap = await activeMgr.start();
+    assert.equal(activeSnap.phase, 'ready');
+    assert.equal(activeMaxInFlight, 2, 'known-active engine must overlap getEngineDiagnostics() and hasImage()');
+    assert.equal(activeHasImageCalls, 1);
+
+    // 3. Speculative hasImage() rejection when engine is unavailable or diagnostics throws must not cause unhandledRejection
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const unavailableDriver: RuntimeBootstrapDriver = {
+        runtime: 'wsl2',
+        image: 'hi0-runtime:v1',
+        async checkContainerCli() {
+          return false;
+        },
+        async getEngineDiagnostics() {
+          await new Promise((r) => setTimeout(r, 15));
+          return { available: false, message: 'WSL2 missing' };
+        },
+        async ensureSystemStarted() {},
+        async hasImage() {
+          throw new Error('wsl.exe missing');
+        },
+        async loadImageArchive() {},
+        async ensureRunning() {
+          return { vmRunning: false, waylandReady: false };
+        },
+      };
+      const unavailableMgr = new RuntimeBootstrapManager({
+        driver: unavailableDriver,
+        cacheDir: join(dir, 'wsl-unavail'),
+        checkRemoteFreshness: false,
+      });
+      const unavailSnap = await unavailableMgr.start();
+      assert.equal(unavailSnap.phase, 'need_container_cli');
+      assert.equal(unavailSnap.errorCode, 'CONTAINER_CLI_MISSING');
+
+      const throwingDiagDriver: RuntimeBootstrapDriver = {
+        runtime: 'wsl2',
+        image: 'hi0-runtime:v1',
+        async checkContainerCli() {
+          return true;
+        },
+        async getEngineDiagnostics() {
+          await new Promise((r) => setTimeout(r, 15));
+          throw new Error('wsl --status failed');
+        },
+        async ensureSystemStarted() {},
+        async hasImage() {
+          throw new Error('wsl --list failed');
+        },
+        async loadImageArchive() {},
+        async ensureRunning() {
+          return { vmRunning: false, waylandReady: false };
+        },
+      };
+      const throwingMgr = new RuntimeBootstrapManager({
+        driver: throwingDiagDriver,
+        cacheDir: join(dir, 'wsl-throw'),
+        checkRemoteFreshness: false,
+      });
+      const throwSnap = await throwingMgr.start();
+      assert.equal(throwSnap.phase, 'error');
+      assert.equal(throwSnap.errorCode, 'ENGINE_START_FAILED');
+
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(unhandled.length, 0, 'speculative hasImage() rejection must never cause unhandledRejection');
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

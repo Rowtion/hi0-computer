@@ -2073,6 +2073,11 @@ test('DockerVmDriver: pending quota change while paused recreates container on r
           guestHealthy = false;
           return '';
         }
+        if (args[0] === 'unpause') {
+          containerPaused = false;
+          guestHealthy = true;
+          return '';
+        }
         if (args[0] === 'rm') {
           containerExists = false;
           containerRunning = false;
@@ -2110,7 +2115,7 @@ test('DockerVmDriver: pending quota change while paused recreates container on r
     assert.equal(runCall[runCall.indexOf('--cpus') + 1], '8');
     assert.equal(runCall[runCall.indexOf('--memory') + 1], '12G');
 
-    // Config drift (egress proxy endpoint / port change) while still paused recreates container on resume instead of unpause
+    // Volatile egress proxy endpoint change while paused preserves config fingerprint and resumes via unpause
     await vm.pause();
     vm.setEgressProxyEndpointResolver(async () => ({
       host: 'host.docker.internal',
@@ -2119,15 +2124,15 @@ test('DockerVmDriver: pending quota change while paused recreates container on r
       url: 'http://host.docker.internal:59123',
     }));
     calls.length = 0;
-    const resumedAfterConfigDrift = await vm.resume();
-    assert.equal(resumedAfterConfigDrift.lifecycleState, 'running');
+    const resumedAfterProxyChange = await vm.resume();
+    assert.equal(resumedAfterProxyChange.lifecycleState, 'running');
     assert.equal(
       calls.some((c) => c[0] === 'unpause'),
-      false,
-      'config fingerprint drift while paused must recreate instead of unpause',
+      true,
+      'volatile egress proxy change while paused must resume via unpause',
     );
-    assert.ok(calls.some((c) => c.join(' ') === `rm -f ${vm.vmName}`));
-    assert.ok(calls.some((c) => c[0] === 'run'));
+    assert.equal(calls.some((c) => c[0] === 'rm'), false);
+    assert.equal(calls.some((c) => c[0] === 'run'), false);
 
     // Linked-folder update while paused also removes paused container and recreates cleanly on resume
     await vm.pause();

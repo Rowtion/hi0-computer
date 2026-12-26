@@ -1746,6 +1746,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     }
     if (!this.hasActiveGuestEntryProcess() && this.probeCacheTtlMs > 0) {
       this.launcherKnownClosedUntil = Date.now() + this.probeCacheTtlMs;
+      this.setCachedVmRunning(false);
     }
     return null;
   }

@@ -3369,6 +3369,57 @@ export interface OciContainerProbeResult {
 }
 
 const CONTAINER_CONFIG_FINGERPRINT_FILENAME = '.container-config-fingerprint.json';
+
+/**
+ * Volatile egress policy and proxy environment keys reconciled in-place on start/resume
+ * by `waitForGuestReadyUnlocked()` -> `applyNetworkEgressPolicy()` -> `container/firewall.sh`.
+ * Excluded from `computeContainerConfigFingerprint()` so egress/proxy updates do not force
+ * full OCI container recreation.
+ */
+const VOLATILE_FINGERPRINT_ENV_KEYS = new Set([
+  'HI0_EGRESS_MODE',
+  'HI0_EGRESS_ALLOWED_DOMAINS',
+  'HI0_EGRESS_PROXY_URL',
+  'HI0_EGRESS_PROXY_PORT',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'http_proxy',
+  'https_proxy',
+  'ALL_PROXY',
+  'all_proxy',
+  'NO_PROXY',
+  'no_proxy',
+  'HI0_HOST_GATEWAY_IP',
+]);
+
+function filterFingerprintEnvArgs(envArgs: string[]): string[] {
+  const filtered: string[] = [];
+  for (let i = 0; i < envArgs.length; i += 1) {
+    const arg = envArgs[i];
+    if ((arg === '-e' || arg === '--env') && i + 1 < envArgs.length) {
+      const entry = envArgs[i + 1] ?? '';
+      const eqIdx = entry.indexOf('=');
+      const key = eqIdx >= 0 ? entry.slice(0, eqIdx) : entry;
+      if (VOLATILE_FINGERPRINT_ENV_KEYS.has(key)) {
+        i += 1;
+        continue;
+      }
+      filtered.push(arg, entry);
+      i += 1;
+      continue;
+    }
+    if (arg?.startsWith('--env=')) {
+      const entry = arg.slice('--env='.length);
+      const eqIdx = entry.indexOf('=');
+      const key = eqIdx >= 0 ? entry.slice(0, eqIdx) : entry;
+      if (VOLATILE_FINGERPRINT_ENV_KEYS.has(key)) {
+        continue;
+      }
+    }
+    filtered.push(arg);
+  }
+  return filtered;
+}
 /**
  * Shared intermediate base class for OCI container CLI drivers
  * (`AppleContainerVmDriver` and `DockerVmDriver`).
@@ -3553,7 +3604,7 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
         hostPath: f.hostPath,
         readOnly: Boolean(f.readOnly),
       })),
-      env: this.getContainerEnvArgs(),
+      env: filterFingerprintEnvArgs(this.getContainerEnvArgs()),
     };
     return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
   }
@@ -3768,7 +3819,9 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
         }
       }
 
-      await this.removeContainerUnlocked();
+      if (containerState.exists) {
+        await this.removeContainerUnlocked();
+      }
       this.clearPersistedContainerConfigFingerprint();
       this.rotateLauncherToken();
       this.writeLauncherSecretFile();
