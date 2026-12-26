@@ -2524,9 +2524,14 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
   it('smokeTestInteractiveHtmlApp pre-warms two default workers with synchronous refill, isolates consecutive single-use workers, falls back to cold spawn when empty, and leaves zero processes after disposeSmokeTestWorkerPool', async () => {
     const listSmokeWorkerPids = async (): Promise<number[]> => {
       const psOutput = await new Promise<string>((resolve) => {
-        execFile('ps', ['-o', 'pid=,ppid=,args=', '-A'], { encoding: 'utf8' }, (_err, stdout) => {
-          resolve(stdout ?? '');
-        });
+        execFile(
+          'ps',
+          ['-ww', '-A', '-o', 'pid=,ppid=,args='],
+          { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 },
+          (_err, stdout) => {
+            resolve(stdout ?? '');
+          },
+        );
       });
       return psOutput
         .split(/\r?\n/)
