@@ -111,6 +111,7 @@ function isMonotonicAppend(state: IncrementalFenceScanState, rawText: string): b
 function scanIncrementalFenceState(
   state: IncrementalFenceScanState,
   rawText: string,
+  metrics?: { scannedChars: number },
 ): ExtractedHi0UiCode {
   if (rawText === state.lastRawText) {
     return state.lastResult;
@@ -156,6 +157,10 @@ function scanIncrementalFenceState(
       scanStart = Math.max(0, wsBack - 12);
     }
 
+    if (metrics) {
+      metrics.scannedChars += len - scanStart;
+    }
+
     let searchPos = rawText.indexOf('```', scanStart);
     while (searchPos !== -1) {
       HI0_UI_FENCE_OPEN_RE.lastIndex = searchPos;
@@ -179,6 +184,9 @@ function scanIncrementalFenceState(
   if (state.fenceOpenIndex !== -1) {
     if (state.fenceCloseIndex === -1) {
       const closeSearchStart = Math.max(state.fenceContentStart, state.scannedOffset - 2);
+      if (metrics) {
+        metrics.scannedChars += Math.max(0, len - closeSearchStart);
+      }
       const closeIdx = rawText.indexOf('```', closeSearchStart);
       if (closeIdx !== -1) {
         state.fenceCloseIndex = closeIdx;
@@ -253,6 +261,7 @@ const incrementalFenceStatesByTurnKey = new Map<string, IncrementalFenceScanStat
 export function detectHi0UiFenceIncremental(
   turnKey: string,
   rawText: string,
+  metrics?: { scannedChars: number },
 ): ExtractedHi0UiCode {
   let state = incrementalFenceStatesByTurnKey.get(turnKey);
   if (!state) {
@@ -265,7 +274,7 @@ export function detectHi0UiFenceIncremental(
     state = createIncrementalFenceScanState();
     incrementalFenceStatesByTurnKey.set(turnKey, state);
   }
-  return scanIncrementalFenceState(state, rawText);
+  return scanIncrementalFenceState(state, rawText, metrics);
 }
 
 export function extractHi0UiCodeFromDeliverableText(rawText: string): ExtractedHi0UiCode {

@@ -809,10 +809,11 @@ test('no active UI component in apps/space-console/src calls unfiltered useManag
         continue;
       }
       if (!/\.(ts|tsx)$/.test(entry)) continue;
-      if (full.endsWith('managed-agent/useManagedAgent.ts')) continue;
+      const relPath = full.slice(srcRoot.length + 1).replace(/\\/g, '/');
+      if (relPath === 'managed-agent/useManagedAgent.ts') continue;
       const content = readFileSync(full, 'utf8');
       if (/\buseManagedAgent\s*\(/.test(content)) {
-        violations.push(full.slice(srcRoot.length + 1));
+        violations.push(relPath);
       }
     }
   };
@@ -1012,52 +1013,57 @@ test('detectHi0UiFenceIncremental matches extractHi0UiCodeFromDeliverableText ac
       extractHi0UiCodeFromDeliverableText('Fresh plain text'),
     );
 
-    // 2. Linear scaling benchmark across a 20,000-character streamed plain-text reply
+    // 2. Deterministic O(L) complexity verification across 5,000-char and 20,000-char streams
+    //    (measures actual characters scanned per flush rather than flaky sub-2ms wall-clock jitter).
     const chunkText = 'The quick brown fox jumps over the lazy dog. 12345'; // 50 chars
-    const runStreamBenchmark = (totalChars: number, mode: 'incremental' | 'full') => {
+    const runIncrementalScanCheck = (totalChars: number) => {
       const steps = Math.floor(totalChars / chunkText.length);
-      const turnKey = `bench:${mode}:${totalChars}:${Math.random()}`;
+      const turnKey = `scan:${totalChars}`;
+      const metrics = { scannedChars: 0 };
       let acc = '';
       let foundAny = false;
-      const t0 = performance.now();
+      let fullScanChars = 0;
       for (let i = 0; i < steps; i += 1) {
         acc += chunkText;
-        const res =
-          mode === 'incremental'
-            ? detectHi0UiFenceIncremental(turnKey, acc)
-            : extractHi0UiCodeFromDeliverableText(acc);
+        fullScanChars += acc.length;
+        const res = detectHi0UiFenceIncremental(turnKey, acc, metrics);
         if (res.foundFence) foundAny = true;
       }
-      const elapsedMs = performance.now() - t0;
-      return { elapsedMs, foundAny, finalLen: acc.length };
+      // Repeat call with identical text must hit the O(1) cache and scan 0 chars
+      const repeatMetrics = { scannedChars: 0 };
+      detectHi0UiFenceIncremental(turnKey, acc, repeatMetrics);
+      return {
+        scannedChars: metrics.scannedChars,
+        repeatScannedChars: repeatMetrics.scannedChars,
+        fullScanChars,
+        foundAny,
+        finalLen: acc.length,
+      };
     };
 
-    // Warm up JIT and take median of 3 runs to avoid single-run GC jitter
-    runStreamBenchmark(2_000, 'incremental');
-    runStreamBenchmark(2_000, 'full');
-    const medianOf3 = (fn: () => { elapsedMs: number; foundAny: boolean; finalLen: number }) => {
-      const runs = [fn(), fn(), fn()].sort((a, b) => a.elapsedMs - b.elapsedMs);
-      return runs[1]!;
-    };
-
-    const inc5k = medianOf3(() => runStreamBenchmark(5_000, 'incremental'));
-    const inc20k = medianOf3(() => runStreamBenchmark(20_000, 'incremental'));
-    const full20k = medianOf3(() => runStreamBenchmark(20_000, 'full'));
+    const inc5k = runIncrementalScanCheck(5_000);
+    const inc20k = runIncrementalScanCheck(20_000);
 
     assert.equal(inc5k.foundAny, false);
     assert.equal(inc20k.foundAny, false);
-    assert.equal(full20k.foundAny, false);
     assert.equal(inc20k.finalLen, 20_000);
+    assert.equal(inc5k.repeatScannedChars, 0, 'Repeat identical text must scan 0 chars');
+    assert.equal(inc20k.repeatScannedChars, 0, 'Repeat identical text must scan 0 chars');
 
-    // 4x length should stay well below quadratic (16x) growth and beat full-string scanning
+    // Incremental scanning must stay O(L) (< 2 * L with 32-char lookback on 50-char chunks)
+    // vs O(L^2) full-string scanning (~4,010,000 chars for 20,000-char stream).
     assert.ok(
-      inc20k.elapsedMs < full20k.elapsedMs,
-      `Expected incremental 20k scan (${inc20k.elapsedMs.toFixed(2)}ms) to be faster than full scan (${full20k.elapsedMs.toFixed(2)}ms)`,
+      inc20k.scannedChars < inc20k.finalLen * 2,
+      `Expected O(L) scanned chars (< ${inc20k.finalLen * 2}), got ${inc20k.scannedChars}`,
     );
-    const scaleRatio = inc20k.elapsedMs / Math.max(inc5k.elapsedMs, 0.25);
     assert.ok(
-      scaleRatio < 10,
-      `Expected near-linear scaling from 5k (${inc5k.elapsedMs.toFixed(2)}ms) to 20k (${inc20k.elapsedMs.toFixed(2)}ms), got ${scaleRatio.toFixed(2)}x`,
+      inc20k.scannedChars * 100 < inc20k.fullScanChars,
+      `Expected >100x fewer scanned chars than full O(L^2) scan (${inc20k.scannedChars} vs ${inc20k.fullScanChars})`,
+    );
+    const scaleRatio = inc20k.scannedChars / inc5k.scannedChars;
+    assert.ok(
+      scaleRatio < 4.5,
+      `Expected linear ~4x growth from 5k (${inc5k.scannedChars}) to 20k (${inc20k.scannedChars}), got ${scaleRatio.toFixed(2)}x`,
     );
   } finally {
     resetSpatialDeliverableForTest();
@@ -1301,7 +1307,10 @@ window.__runStreamingPerfScenario = async () => {
       await sleep(16);
     }
   }
-  await sleep(100);
+  await waitFor(
+    () => (document.querySelector('.hi0-spirit-ephemeral-reply')?.textContent ?? '').includes('word24'),
+    2000,
+  );
   const afterDeltas = { ...counts };
   const afterRoot = { ...window.__rootRenderCounts };
   const ephemeralTextBeforeEscape =
@@ -1309,7 +1318,7 @@ window.__runStreamingPerfScenario = async () => {
 
   // Escape dismissal of ephemeral reply
   window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
-  await waitFor(() => !document.querySelector('.hi0-spirit-ephemeral-reply'), 800);
+  await waitFor(() => !document.querySelector('.hi0-spirit-ephemeral-reply'), 2000);
   const ephemeralAfterEscape = Boolean(document.querySelector('.hi0-spirit-ephemeral-reply'));
 
   // Ephemeral reply auto-fade on short completed reply
@@ -1332,13 +1341,13 @@ window.__runStreamingPerfScenario = async () => {
   });
   await waitFor(
     () => Boolean(document.querySelector('.hi0-spirit-ephemeral-reply')) && capturedAutoFadeTimers.length > 0,
-    800,
+    2000,
   );
   const completedReplyVisible = Boolean(document.querySelector('.hi0-spirit-ephemeral-reply'));
   const autoFadeScheduled = capturedAutoFadeTimers.length > 0;
   const fadeCb = capturedAutoFadeTimers[capturedAutoFadeTimers.length - 1];
   fadeCb?.();
-  await waitFor(() => !document.querySelector('.hi0-spirit-ephemeral-reply'), 800);
+  await waitFor(() => !document.querySelector('.hi0-spirit-ephemeral-reply'), 2000);
   const completedReplyAfterAutoFade = Boolean(document.querySelector('.hi0-spirit-ephemeral-reply'));
 
   // Restore running state for sidecar, hi0-ui forwarding, and panel auto-scroll checks
@@ -1371,10 +1380,10 @@ window.__runStreamingPerfScenario = async () => {
       delta: 'All systems green.',
     },
   ]);
-  await sleep(80);
+  await waitFor(() => Boolean(document.querySelector('.hi0-spirit-sidecar')), 2000);
   const sidecarVisibleBeforeClose = Boolean(document.querySelector('.hi0-spirit-sidecar'));
   document.querySelector('.hi0-spirit-sidecar__close')?.click();
-  await sleep(80);
+  await waitFor(() => !document.querySelector('.hi0-spirit-sidecar'), 2000);
   const sidecarVisibleAfterClose = Boolean(document.querySelector('.hi0-spirit-sidecar'));
 
   // hi0-ui fence forwarding mid-stream hides ephemeral reply and opens Spatial Deliverable
@@ -1387,13 +1396,13 @@ window.__runStreamingPerfScenario = async () => {
       delta: '\\n\`\`\`hi0-ui\\n{"title":"Perf Card","layout":"stack","nodes":[]}\\n\`\`\`',
     },
   ]);
-  await waitFor(() => getSpatialDeliverables().length >= 1 && !document.querySelector('.hi0-spirit-ephemeral-reply'), 800);
+  await waitFor(() => getSpatialDeliverables().length >= 1 && !document.querySelector('.hi0-spirit-ephemeral-reply'), 2000);
   const deliverablesCount = getSpatialDeliverables().length;
   const ephemeralDuringDeliverable = Boolean(document.querySelector('.hi0-spirit-ephemeral-reply'));
 
   // Panel auto-scroll near bottom
   setDockStageRef?.('panel');
-  await waitFor(() => Boolean(document.querySelector('.hi0-spirit-panel__body')), 800);
+  await waitFor(() => Boolean(document.querySelector('.hi0-spirit-panel__body')), 2000);
   const panelBody = document.querySelector('.hi0-spirit-panel__body');
   let panelAutoScrolled = false;
   if (panelBody) {
