@@ -19,34 +19,60 @@ jobs:
     name: Lint Infrastructure (Shell, Containerfile & Workflows)
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      SHELLCHECK_VERSION: "0.10.0"
+      SHELLCHECK_SHA256: "6c881ab0698e4e6ea235245f22832860544f17ba386442fe7e9d629f8cbedf87"
+      HADOLINT_VERSION: "2.12.0"
+      HADOLINT_SHA256: "56de6d5e5ec427e17b74fa48d51271c7fc0d61244bf5c90e828aab8362d55010"
+      ACTIONLINT_VERSION: "1.7.7"
+      ACTIONLINT_SHA256: "023070a287cd8cccd71515fedc843f1985bf96c436b7effaecce67290e7e0757"
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Cache pinned infrastructure linters
+        id: cache-infra-linters
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/infra-linters
+          key: infra-linters-${{ runner.os }}-sc-${{ env.SHELLCHECK_VERSION }}-${{ env.SHELLCHECK_SHA256 }}-hl-${{ env.HADOLINT_VERSION }}-${{ env.HADOLINT_SHA256 }}-al-${{ env.ACTIONLINT_VERSION }}-${{ env.ACTIONLINT_SHA256 }}
+
       - name: Install pinned infrastructure linters
+        if: steps.cache-infra-linters.outputs.cache-hit != 'true'
         shell: bash
-        env:
-          SHELLCHECK_VERSION: "0.10.0"
-          HADOLINT_VERSION: "2.12.0"
-          ACTIONLINT_VERSION: "1.7.7"
         run: |
           set -euo pipefail
           BIN_DIR="${RUNNER_TEMP}/infra-linters"
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
           mkdir -p "$BIN_DIR"
 
-          curl -fsSL --retry 3 "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/shellcheck-v${SHELLCHECK_VERSION}.linux.x86_64.tar.xz" \
-            | tar -xJ -C "$BIN_DIR" --strip-components=1 "shellcheck-v${SHELLCHECK_VERSION}/shellcheck"
+          SC_ARCHIVE="${TMP_DIR}/shellcheck-v${SHELLCHECK_VERSION}.linux.x86_64.tar.xz"
+          curl -fsSL --retry 3 \
+            "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/shellcheck-v${SHELLCHECK_VERSION}.linux.x86_64.tar.xz" \
+            -o "$SC_ARCHIVE"
+          printf '%s  %s\n' "$SHELLCHECK_SHA256" "$SC_ARCHIVE" | sha256sum -c -
+          tar -xJ -f "$SC_ARCHIVE" -C "$BIN_DIR" --strip-components=1 "shellcheck-v${SHELLCHECK_VERSION}/shellcheck"
           chmod +x "$BIN_DIR/shellcheck"
 
-          curl -fsSL --retry 3 "https://github.com/hadolint/hadolint/releases/download/v${HADOLINT_VERSION}/hadolint-Linux-x86_64" \
-            -o "$BIN_DIR/hadolint"
-          chmod +x "$BIN_DIR/hadolint"
+          HL_BIN="${TMP_DIR}/hadolint-Linux-x86_64"
+          curl -fsSL --retry 3 \
+            "https://github.com/hadolint/hadolint/releases/download/v${HADOLINT_VERSION}/hadolint-Linux-x86_64" \
+            -o "$HL_BIN"
+          printf '%s  %s\n' "$HADOLINT_SHA256" "$HL_BIN" | sha256sum -c -
+          install -m 0755 "$HL_BIN" "$BIN_DIR/hadolint"
 
-          curl -fsSL --retry 3 "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" \
-            | tar -xz -C "$BIN_DIR" actionlint
+          AL_ARCHIVE="${TMP_DIR}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL --retry 3 \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" \
+            -o "$AL_ARCHIVE"
+          printf '%s  %s\n' "$ACTIONLINT_SHA256" "$AL_ARCHIVE" | sha256sum -c -
+          tar -xz -f "$AL_ARCHIVE" -C "$BIN_DIR" actionlint
           chmod +x "$BIN_DIR/actionlint"
 
-          echo "$BIN_DIR" >> "$GITHUB_PATH"
+      - name: Add infrastructure linters to PATH
+        shell: bash
+        run: echo "${RUNNER_TEMP}/infra-linters" >> "$GITHUB_PATH"
 
       - name: Lint shell scripts (ShellCheck)
         shell: bash

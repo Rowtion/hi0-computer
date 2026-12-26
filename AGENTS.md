@@ -86,7 +86,7 @@ actionlint -shellcheck "$(command -v shellcheck)" .github/workflows/*.yml
 
 ```powershell
 if (-not (Get-Module -ListAvailable -Name PSScriptAnalyzer | Where-Object { $_.Version -eq [version]'1.23.0' })) {
-  Install-Module -Name PSScriptAnalyzer -RequiredVersion 1.23.0 -Scope CurrentUser -Force -SkipPublisherCheck
+  Install-Module -Name PSScriptAnalyzer -RequiredVersion 1.23.0 -Repository PSGallery -Scope CurrentUser -Force
 }
 Import-Module PSScriptAnalyzer -RequiredVersion 1.23.0
 $results = @(
