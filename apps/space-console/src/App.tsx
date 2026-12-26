@@ -101,6 +101,7 @@ import {
   type DesktopToastOffset,
 } from './agent-island';
 import type { SpatialTaskWindowData } from './components/SpatialTaskWindowCard';
+import { SpaceSwitcherBar } from './components/SpaceSwitcherBar';
 import type {
   BlockedAgentNotice,
   LiveActivityEntry,
@@ -4149,6 +4150,36 @@ export function App() {
         showDragStrip={!fullscreenWindow && !setupModalOpen}
       />
 
+      {!embedMode && !fullscreenWindow && !setupModalOpen && voiceBootstrapPhase !== 'abyss' ? (
+        <SpaceSwitcherBar
+          activeSpaceId={hubStatus.activeSpaceId}
+          activeSpace={hubStatus.activeSpace}
+          spaces={hubStatus.spaces}
+          vmRunning={vmRunning}
+          busyActivity={managedIsRunning || Boolean(runningActivityEntry)}
+          macosShell={window.hi0Native?.platform === 'macos'}
+          onOpenManageSpaces={() => openSettingsAt('general')}
+          onSpaceChanged={async () => {
+            setWindows([]);
+            await refreshStatus();
+            void refreshMcpClients();
+          }}
+          onNotifySuccess={(title) => {
+            pushDesktopToast({
+              tone: 'success',
+              title,
+            });
+          }}
+          onNotifyError={(title, detail) => {
+            pushDesktopToast({
+              tone: 'warning',
+              title,
+              body: detail,
+            });
+          }}
+        />
+      ) : null}
+
       {!handoffVisible && !folderApprovalVisible && !fullscreenWindow && !setupModalOpen ? (
         <>
           <AgentActivityDrawer
@@ -4950,6 +4981,13 @@ export function App() {
             onReplayVoiceBootstrap={handleReplayVoiceBootstrap}
             onOpenSpaceFinder={() => void handleOpenSpaceFinder()}
             onChangeSpaceDir={() => void handleChangeSpaceDir()}
+            activeSpaceId={hubStatus.activeSpaceId}
+            spaces={hubStatus.spaces}
+            onSpacesChanged={async () => {
+              setWindows([]);
+              await refreshStatus();
+              void refreshMcpClients();
+            }}
             initialUpdateInfo={updateInfo}
             onUpdateInfoChange={setUpdateInfo}
             onUninstalled={({ removedRuntime, removedAppData }) => {

@@ -61,6 +61,8 @@ import { DiagnosticsSettingsSection } from './DiagnosticsSettingsSection';
 import { HI0_DOCS_URL, HI0_ISSUES_URL } from './diagnostics-helpers';
 import { ExternalAgentAccessRow } from './ExternalAgentAccessRow';
 import { ResourcesSettingsSection } from './ResourcesSettingsSection';
+import { SpacesSettingsSection } from './SpacesSettingsSection';
+import type { SpaceProfile } from './space-types';
 import { VoiceAndOrbSettingsSection } from './VoiceAndOrbSettingsSection';
 import { WallpaperSettingsSection } from './WallpaperSettingsSection';
 import { UninstallSection } from './UninstallSection';
@@ -188,6 +190,9 @@ export interface SettingsModalProps {
   onReplayVoiceBootstrap?: () => void;
   onOpenSpaceFinder?: () => void;
   onChangeSpaceDir?: () => void;
+  activeSpaceId?: string;
+  spaces?: readonly SpaceProfile[];
+  onSpacesChanged?: () => Promise<void> | void;
   initialUpdateInfo?: Hi0UpdateInfo | null;
   initialBootstrapSnapshot?: RuntimeBootstrapSnapshot | null;
   onUpdateInfoChange?: (info: Hi0UpdateInfo | null) => void;
@@ -224,6 +229,9 @@ export function SettingsModal({
   onReplayVoiceBootstrap,
   onOpenSpaceFinder,
   onChangeSpaceDir,
+  activeSpaceId = 'default',
+  spaces = [],
+  onSpacesChanged,
   initialUpdateInfo = null,
   initialBootstrapSnapshot = null,
   onUpdateInfoChange,
@@ -748,6 +756,20 @@ export function SettingsModal({
                 >
                   {!isDetailRoute ? (
                     <>
+                      {/* 0. Spaces */}
+                      <SurfaceErrorBoundary
+                        surfaceName={t('settings.spaces.title')}
+                        resetKey={currentRoute}
+                      >
+                        <SpacesSettingsSection
+                          open={open && !isDetailRoute}
+                          activeSpaceId={activeSpaceId}
+                          spaces={spaces}
+                          vmRunning={vmLifecycleState === 'running'}
+                          onSpacesMutated={onSpacesChanged}
+                        />
+                      </SurfaceErrorBoundary>
+
                       {/* 1. Account & Built-in Models */}
                       <section className="hi0-macset__section">
                         <h3 className="hi0-macset__section-label">

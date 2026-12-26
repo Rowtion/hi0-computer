@@ -43,6 +43,7 @@ async function main() {
   const cloudDataDir = process.env.HI0_DATA_DIR ?? (cloudLocal ? '/var/lib/hi0-hub' : undefined);
   const cloudWorkspaceDir = process.env.HI0_WORKSPACE_DIR ?? (cloudLocal ? '/workspace' : undefined);
   const spaceConfig = cloudLocal ? undefined : new SpaceConfigManager(cloudDataDir, cloudWorkspaceDir);
+  spaceConfig?.migrateIfNeeded();
   const baseDataDir = spaceConfig ? spaceConfig.baseDataDir : resolve(cloudDataDir ?? '/var/lib/hi0-hub');
   const initialSpace = spaceConfig
     ? spaceConfig.getState()
@@ -51,6 +52,8 @@ async function main() {
         spaceDir: resolve(cloudWorkspaceDir ?? '/workspace'),
         defaultSpaceDir: resolve(cloudWorkspaceDir ?? '/workspace'),
         linkedFolders: [],
+        activeSpaceId: 'default',
+        activeSpace: undefined,
       };
 
   const vmName = process.env.HI0_VM_NAME ?? (cloudLocal ? 'hi0-cloud-preview' : 'hi0-computer');
@@ -68,7 +71,13 @@ async function main() {
     audioPort: preferredAudioPort,
     baseDataDir,
     workspaceDir: initialSpace.spaceDir,
+    ...(spaceConfig
+      ? { userStateDir: spaceConfig.getUserStateDirForSpace(initialSpace.activeSpaceId) }
+      : {}),
     linkedFolders: initialSpace.linkedFolders,
+    ...(initialSpace.activeSpace?.networkEgress
+      ? { egressPolicy: initialSpace.activeSpace.networkEgress }
+      : {}),
     localMode: cloudLocal,
     ...(envVmMemory ? { memory: envVmMemory } : {}),
     ...(Number.isFinite(envVmCpus) && envVmCpus >= 1 ? { cpus: Math.round(envVmCpus) } : {}),

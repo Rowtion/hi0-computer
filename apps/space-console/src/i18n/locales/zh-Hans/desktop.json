@@ -621,5 +621,20 @@
   "settings.general.pauseSuccess": "虚拟机已暂停，已释放宿主机内存",
   "settings.general.pauseFailed": "暂停虚拟机失败",
   "settings.general.resumeSuccess": "虚拟机已恢复运行",
-  "settings.general.resumeFailed": "恢复虚拟机失败"
+  "settings.general.resumeFailed": "恢复虚拟机失败",
+  "spaceSwitcher.menuHeading": "切换空间",
+  "spaceSwitcher.activePill": "{{name}}（运行中）",
+  "spaceSwitcher.stoppedPill": "{{name}}（已停止）",
+  "spaceSwitcher.stopSpace": "停止空间",
+  "spaceSwitcher.startSpace": "启动空间",
+  "spaceSwitcher.manageSpaces": "管理工作空间…",
+  "spaceSwitcher.statusActive": "运行中",
+  "spaceSwitcher.statusStopped": "已停止",
+  "spaceSwitcher.switchingBanner": "正在停止当前空间并启动「{{name}}」…",
+  "spaceSwitcher.stoppingBanner": "正在停止「{{name}}」…",
+  "spaceSwitcher.startingBanner": "正在启动「{{name}}」…",
+  "spaceSwitcher.switchSuccess": "已切换到空间「{{name}}」",
+  "spaceSwitcher.stopSuccess": "空间已停止，已释放宿主机内存",
+  "spaceSwitcher.startSuccess": "空间「{{name}}」已启动",
+  "spaceSwitcher.actionFailed": "空间操作失败"
 }

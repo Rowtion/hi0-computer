@@ -8,6 +8,7 @@ import type { GuestAppInfo } from '../app-catalog';
 import { DEFAULT_GUEST_APPS } from '../app-catalog';
 import { hubFetch } from '../lib/hub-auth';
 import type { RuntimeGpuInfo, RuntimeResourcesInfo } from '../settings/SettingsModal';
+import type { SpaceProfile } from '../settings/space-types';
 import type { StageBootstrapIssue } from '../WlandStage';
 
 export type NetworkEgressMode = 'all' | 'allowlist' | 'none';
@@ -27,6 +28,9 @@ export interface LaunchCompatibilityIssue {
 export interface HubStatusPayload {
   ok?: boolean;
   spaceInitialized?: boolean;
+  activeSpaceId?: string;
+  activeSpace?: SpaceProfile;
+  spaces?: SpaceProfile[];
   agentConfigured?: boolean;
   control?: {
     state: ControlState;
@@ -75,6 +79,9 @@ export interface HubStatusSnapshot {
   vmLifecycleState: VmLifecycleState;
   bootstrapPhase: string | null;
   workspaceDir: string;
+  activeSpaceId: string;
+  activeSpace: SpaceProfile | null;
+  spaces: readonly SpaceProfile[];
   firewallActive: boolean;
   blockedCidrs: readonly string[];
   egressMode: NetworkEgressMode;
@@ -97,6 +104,9 @@ export interface HubStatusAppSlice {
   vmLifecycleState: VmLifecycleState;
   bootstrapPhase: string | null;
   workspaceDir: string;
+  activeSpaceId: string;
+  activeSpace: SpaceProfile | null;
+  spaces: readonly SpaceProfile[];
   firewallActive: boolean;
   blockedCidrs: readonly string[];
   egressMode: NetworkEgressMode;
@@ -144,6 +154,9 @@ let snapshot: HubStatusSnapshot = {
   vmLifecycleState: 'stopped',
   bootstrapPhase: null,
   workspaceDir: '',
+  activeSpaceId: 'default',
+  activeSpace: null,
+  spaces: [],
   firewallActive: false,
   blockedCidrs: [],
   egressMode: 'all',
@@ -166,6 +179,9 @@ let appSliceSnapshot: HubStatusAppSlice = {
   vmLifecycleState: snapshot.vmLifecycleState,
   bootstrapPhase: snapshot.bootstrapPhase,
   workspaceDir: snapshot.workspaceDir,
+  activeSpaceId: snapshot.activeSpaceId,
+  activeSpace: snapshot.activeSpace,
+  spaces: snapshot.spaces,
   firewallActive: snapshot.firewallActive,
   blockedCidrs: snapshot.blockedCidrs,
   egressMode: snapshot.egressMode,
@@ -187,6 +203,9 @@ function syncAppSliceSnapshot(): void {
     appSliceSnapshot.vmLifecycleState === snapshot.vmLifecycleState &&
     appSliceSnapshot.bootstrapPhase === snapshot.bootstrapPhase &&
     appSliceSnapshot.workspaceDir === snapshot.workspaceDir &&
+    appSliceSnapshot.activeSpaceId === snapshot.activeSpaceId &&
+    appSliceSnapshot.activeSpace === snapshot.activeSpace &&
+    appSliceSnapshot.spaces === snapshot.spaces &&
     appSliceSnapshot.firewallActive === snapshot.firewallActive &&
     appSliceSnapshot.blockedCidrs === snapshot.blockedCidrs &&
     appSliceSnapshot.egressMode === snapshot.egressMode &&
@@ -208,6 +227,9 @@ function syncAppSliceSnapshot(): void {
     vmLifecycleState: snapshot.vmLifecycleState,
     bootstrapPhase: snapshot.bootstrapPhase,
     workspaceDir: snapshot.workspaceDir,
+    activeSpaceId: snapshot.activeSpaceId,
+    activeSpace: snapshot.activeSpace,
+    spaces: snapshot.spaces,
     firewallActive: snapshot.firewallActive,
     blockedCidrs: snapshot.blockedCidrs,
     egressMode: snapshot.egressMode,
@@ -345,6 +367,66 @@ function normalizeEgressMode(raw: unknown, fallback: NetworkEgressMode): Network
 export function setHubEgressMode(mode: NetworkEgressMode): void {
   if (snapshot.egressMode === mode) return;
   snapshot = { ...snapshot, egressMode: mode };
+  emit();
+}
+
+function shallowEqualSpaces(
+  a: readonly SpaceProfile[],
+  b: readonly SpaceProfile[],
+): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i];
+    const y = b[i];
+    if (
+      x.id !== y.id ||
+      x.name !== y.name ||
+      x.spaceDir !== y.spaceDir ||
+      x.networkEgress.mode !== y.networkEgress.mode ||
+      x.networkEgress.allowedDomains.join(',') !== y.networkEgress.allowedDomains.join(',') ||
+      x.preferredModelProvider !== y.preferredModelProvider ||
+      x.updatedAt !== y.updatedAt
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function setHubSpacesState(next: {
+  activeSpaceId?: string;
+  activeSpace?: SpaceProfile | null;
+  spaces?: SpaceProfile[];
+}): void {
+  const nextActiveId = next.activeSpaceId ?? snapshot.activeSpaceId;
+  const nextSpaces =
+    Array.isArray(next.spaces) && !shallowEqualSpaces(snapshot.spaces, next.spaces)
+      ? next.spaces
+      : snapshot.spaces;
+  const nextActive =
+    next.activeSpace !== undefined
+      ? next.activeSpace
+      : nextSpaces.find((s) => s.id === nextActiveId) ?? snapshot.activeSpace;
+  const nextWorkspaceDir = nextActive?.spaceDir || snapshot.workspaceDir;
+  const nextEgressMode = nextActive?.networkEgress?.mode ?? snapshot.egressMode;
+  if (
+    snapshot.activeSpaceId === nextActiveId &&
+    snapshot.activeSpace === nextActive &&
+    snapshot.spaces === nextSpaces &&
+    snapshot.workspaceDir === nextWorkspaceDir &&
+    snapshot.egressMode === nextEgressMode
+  ) {
+    return;
+  }
+  snapshot = {
+    ...snapshot,
+    activeSpaceId: nextActiveId,
+    activeSpace: nextActive,
+    spaces: nextSpaces,
+    workspaceDir: nextWorkspaceDir,
+    egressMode: nextEgressMode,
+  };
   emit();
 }
 
@@ -529,8 +611,30 @@ export function applyHubStatusPayload(
         ? data.bootstrap.phase
         : null
       : snapshot.bootstrapPhase;
+  const rawSpaces = Array.isArray(data.spaces) ? data.spaces : snapshot.spaces;
+  const nextSpaces = shallowEqualSpaces(snapshot.spaces, rawSpaces) ? snapshot.spaces : rawSpaces;
+  const nextActiveSpaceId =
+    typeof data.activeSpaceId === 'string' && data.activeSpaceId.trim()
+      ? data.activeSpaceId.trim()
+      : snapshot.activeSpaceId;
+  const rawActiveSpace =
+    data.activeSpace ??
+    nextSpaces.find((s) => s.id === nextActiveSpaceId) ??
+    snapshot.activeSpace;
+  const nextActiveSpace =
+    rawActiveSpace &&
+    snapshot.activeSpace &&
+    rawActiveSpace.id === snapshot.activeSpace.id &&
+    rawActiveSpace.name === snapshot.activeSpace.name &&
+    rawActiveSpace.spaceDir === snapshot.activeSpace.spaceDir &&
+    rawActiveSpace.networkEgress.mode === snapshot.activeSpace.networkEgress.mode &&
+    rawActiveSpace.updatedAt === snapshot.activeSpace.updatedAt
+      ? snapshot.activeSpace
+      : rawActiveSpace;
   const nextWorkspaceDir =
-    typeof vm?.workspaceDir === 'string' && vm.workspaceDir ? vm.workspaceDir : snapshot.workspaceDir;
+    (typeof vm?.workspaceDir === 'string' && vm.workspaceDir) ||
+    nextActiveSpace?.spaceDir ||
+    snapshot.workspaceDir;
   const nextFirewallActive =
     vm?.firewallActive !== undefined ? Boolean(vm.firewallActive) : snapshot.firewallActive;
   const rawBlocked = Array.isArray(vm?.blockedCidrs) ? vm.blockedCidrs : snapshot.blockedCidrs;
@@ -607,6 +711,9 @@ export function applyHubStatusPayload(
     snapshot.vmLifecycleState !== nextVmLifecycleState ||
     snapshot.bootstrapPhase !== nextBootstrapPhase ||
     snapshot.workspaceDir !== nextWorkspaceDir ||
+    snapshot.activeSpaceId !== nextActiveSpaceId ||
+    snapshot.activeSpace !== nextActiveSpace ||
+    snapshot.spaces !== nextSpaces ||
     snapshot.firewallActive !== nextFirewallActive ||
     snapshot.blockedCidrs !== nextBlockedCidrs ||
     snapshot.egressMode !== nextEgressMode ||
@@ -630,6 +737,9 @@ export function applyHubStatusPayload(
     vmLifecycleState: nextVmLifecycleState,
     bootstrapPhase: nextBootstrapPhase,
     workspaceDir: nextWorkspaceDir,
+    activeSpaceId: nextActiveSpaceId,
+    activeSpace: nextActiveSpace,
+    spaces: nextSpaces,
     firewallActive: nextFirewallActive,
     blockedCidrs: nextBlockedCidrs,
     egressMode: nextEgressMode,

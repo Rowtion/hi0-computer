@@ -621,5 +621,20 @@
   "settings.general.pauseSuccess": "VM paused to free host memory",
   "settings.general.pauseFailed": "Failed to pause VM",
   "settings.general.resumeSuccess": "VM resumed",
-  "settings.general.resumeFailed": "Failed to resume VM"
+  "settings.general.resumeFailed": "Failed to resume VM",
+  "spaceSwitcher.menuHeading": "Switch Space",
+  "spaceSwitcher.activePill": "{{name}} (Active)",
+  "spaceSwitcher.stoppedPill": "{{name}} (Stopped)",
+  "spaceSwitcher.stopSpace": "Stop Space",
+  "spaceSwitcher.startSpace": "Start Space",
+  "spaceSwitcher.manageSpaces": "Manage Spaces…",
+  "spaceSwitcher.statusActive": "Active",
+  "spaceSwitcher.statusStopped": "Stopped",
+  "spaceSwitcher.switchingBanner": "Stopping current Space and starting {{name}}…",
+  "spaceSwitcher.stoppingBanner": "Stopping {{name}}…",
+  "spaceSwitcher.startingBanner": "Starting {{name}}…",
+  "spaceSwitcher.switchSuccess": "Switched to Space \"{{name}}\"",
+  "spaceSwitcher.stopSuccess": "Space stopped to free host memory",
+  "spaceSwitcher.startSuccess": "Space \"{{name}}\" started",
+  "spaceSwitcher.actionFailed": "Space action failed"
 }

@@ -30,6 +30,14 @@ import {
   realpathCanonical,
   realpathCanonicalAsync,
 } from './platform.js';
+import {
+  DEFAULT_NETWORK_EGRESS_POLICY,
+  normalizeNetworkEgressPolicy,
+  type NetworkEgressPolicy,
+} from './network-egress.js';
+
+const DEFAULT_SPACE_PROFILE_ID = 'default';
+const DEFAULT_SPACE_PROFILE_NAME = 'Default';
 
 export interface LinkedHostFolder {
   id: string;
@@ -41,10 +49,36 @@ export interface LinkedHostFolder {
   addedBy?: string;
 }
 
+export interface SpaceProfile {
+  id: string;
+  name: string;
+  spaceDir: string;
+  linkedFolders: LinkedHostFolder[];
+  networkEgress: NetworkEgressPolicy;
+  preferredModelProvider: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export class SpaceProfileError extends Error {
+  readonly code: string;
+  readonly statusCode: number;
+
+  constructor(message: string, code: string, statusCode = 400) {
+    super(message);
+    this.name = 'SpaceProfileError';
+    this.code = code;
+    this.statusCode = statusCode;
+  }
+}
+
 export interface SpaceConfigFile {
+  version?: number;
   initialized: boolean;
   spaceDir: string;
   linkedFolders?: LinkedHostFolder[];
+  activeSpaceId?: string;
+  spaces?: SpaceProfile[];
   voiceBootstrapCompletedAt?: string | null;
 }
 
@@ -54,6 +88,9 @@ export interface SpaceState {
   defaultSpaceDir: string;
   linkedFolders: LinkedHostFolder[];
   voiceBootstrapCompletedAt?: string | null;
+  activeSpaceId?: string;
+  activeSpace?: SpaceProfile;
+  spaces?: SpaceProfile[];
 }
 
 export interface ResolvedHostPathMatch {
@@ -1587,6 +1624,156 @@ function normalizeStoredLinkedFolders(raw: unknown): LinkedHostFolder[] {
   return out;
 }
 
+function sanitizeSpaceProfileId(raw: string): string {
+  const slug = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+  return slug || 'space';
+}
+
+function normalizePreferredModelProvider(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return trimmed ? trimmed.slice(0, 80) : null;
+}
+
+/**
+ * Resolve the host-side `userStateDir` for a given Space profile.
+ * - The migrated `"default"` profile reuses `<baseDataDir>/user-state` so existing
+ *   installations retain all state with zero data loss.
+ * - Named profiles get isolated `<baseDataDir>/spaces/<id>/user-state` directories.
+ */
+export function resolveSpaceUserStateDir(baseDataDir: string, spaceId: string): string {
+  const base = resolve(baseDataDir);
+  const cleanId = sanitizeSpaceProfileId(spaceId);
+  if (cleanId === DEFAULT_SPACE_PROFILE_ID) {
+    return join(base, 'user-state');
+  }
+  return join(base, 'spaces', cleanId, 'user-state');
+}
+
+/**
+ * Verify that an existing target Space directory is present, is a real directory,
+ * and is readable + writable before stopping the active VM for a cold switch.
+ */
+export function validateExistingSpaceDirForSwitch(rawSpaceDir: string): string {
+  const trimmed = typeof rawSpaceDir === 'string' ? rawSpaceDir.trim() : '';
+  if (!trimmed) {
+    throw new SpaceProfileError('Target Space directory is not configured', 'SPACE_DIR_UNAVAILABLE', 400);
+  }
+  const resolved = resolve(expandUserPath(trimmed));
+  if (!existsSync(resolved)) {
+    throw new SpaceProfileError(
+      `Target Space directory does not exist: ${resolved}`,
+      'SPACE_DIR_UNAVAILABLE',
+      400,
+    );
+  }
+  let st: Stats;
+  try {
+    st = statSync(resolved);
+  } catch {
+    throw new SpaceProfileError(
+      `Target Space directory cannot be accessed: ${resolved}`,
+      'SPACE_DIR_UNAVAILABLE',
+      400,
+    );
+  }
+  if (!st.isDirectory()) {
+    throw new SpaceProfileError(
+      `Target Space path is not a directory: ${resolved}`,
+      'SPACE_DIR_UNAVAILABLE',
+      400,
+    );
+  }
+  try {
+    accessSync(resolved, constants.R_OK | constants.W_OK);
+  } catch {
+    throw new SpaceProfileError(
+      `Target Space directory is not readable or writable: ${resolved}`,
+      'SPACE_DIR_UNAVAILABLE',
+      400,
+    );
+  }
+  return resolved;
+}
+
+function buildDefaultSpaceProfile(
+  spaceDir: string,
+  linkedFolders: LinkedHostFolder[] = [],
+  now = new Date().toISOString(),
+): SpaceProfile {
+  return {
+    id: DEFAULT_SPACE_PROFILE_ID,
+    name: DEFAULT_SPACE_PROFILE_NAME,
+    spaceDir,
+    linkedFolders: linkedFolders.map((f) => ({ ...f })),
+    networkEgress: {
+      mode: DEFAULT_NETWORK_EGRESS_POLICY.mode,
+      allowedDomains: [...DEFAULT_NETWORK_EGRESS_POLICY.allowedDomains],
+    },
+    preferredModelProvider: null,
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+function normalizeStoredSpaceProfiles(
+  rawSpaces: unknown,
+  fallbackSpaceDir: string,
+  fallbackLinkedFolders: LinkedHostFolder[],
+): SpaceProfile[] {
+  const now = new Date().toISOString();
+  if (!Array.isArray(rawSpaces) || rawSpaces.length === 0) {
+    return [buildDefaultSpaceProfile(fallbackSpaceDir, fallbackLinkedFolders, now)];
+  }
+  const seenIds = new Set<string>();
+  const out: SpaceProfile[] = [];
+  for (const item of rawSpaces) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Partial<SpaceProfile>;
+    const rawName = typeof rec.name === 'string' && rec.name.trim() ? rec.name.trim() : '';
+    const baseId = sanitizeSpaceProfileId(
+      typeof rec.id === 'string' && rec.id.trim() ? rec.id : rawName || 'space',
+    );
+    let id = baseId;
+    let suffix = 2;
+    while (seenIds.has(id)) {
+      id = `${baseId}-${suffix}`;
+      suffix += 1;
+    }
+    seenIds.add(id);
+    const spaceDir =
+      typeof rec.spaceDir === 'string' && rec.spaceDir.trim()
+        ? resolve(expandUserPath(rec.spaceDir))
+        : fallbackSpaceDir;
+    const linkedFolders = normalizeStoredLinkedFolders(rec.linkedFolders);
+    const networkEgress = normalizeNetworkEgressPolicy(rec.networkEgress);
+    const preferredModelProvider = normalizePreferredModelProvider(rec.preferredModelProvider);
+    const createdAt =
+      typeof rec.createdAt === 'string' && rec.createdAt.trim() ? rec.createdAt.trim() : now;
+    const updatedAt =
+      typeof rec.updatedAt === 'string' && rec.updatedAt.trim() ? rec.updatedAt.trim() : createdAt;
+    out.push({
+      id,
+      name: rawName || (id === DEFAULT_SPACE_PROFILE_ID ? DEFAULT_SPACE_PROFILE_NAME : id),
+      spaceDir,
+      linkedFolders,
+      networkEgress,
+      preferredModelProvider,
+      createdAt,
+      updatedAt,
+    });
+  }
+  if (out.length === 0) {
+    return [buildDefaultSpaceProfile(fallbackSpaceDir, fallbackLinkedFolders, now)];
+  }
+  return out;
+}
+
 export class SpaceConfigManager {
   readonly baseDataDir: string;
   readonly configPath: string;
@@ -1609,24 +1796,89 @@ export class SpaceConfigManager {
     return this.useDynamicDefaultSpaceDir ? defaultVisibleSpaceDir() : this.staticDefaultSpaceDir;
   }
 
-  getState(): SpaceState {
+  private buildConfigFileFromState(state: {
+    initialized: boolean;
+    activeSpaceId: string;
+    spaces: SpaceProfile[];
+    voiceBootstrapCompletedAt?: string | null;
+  }): SpaceConfigFile {
+    const active = state.spaces.find((s) => s.id === state.activeSpaceId) ?? state.spaces[0];
+    return {
+      version: 2,
+      initialized: state.initialized,
+      spaceDir: active.spaceDir,
+      ...(active.linkedFolders.length > 0 ? { linkedFolders: active.linkedFolders } : {}),
+      activeSpaceId: active.id,
+      spaces: state.spaces,
+      ...(state.voiceBootstrapCompletedAt !== undefined
+        ? { voiceBootstrapCompletedAt: state.voiceBootstrapCompletedAt }
+        : {}),
+    };
+  }
+
+  /**
+   * Automatically migrates an existing legacy single-space `space.json` (without `spaces`)
+   * into the v2 named Space profiles format with a `"Default"` profile.
+   * Never creates `space.json` for fresh uninitialized installations.
+   */
+  migrateIfNeeded(): boolean {
+    if (!existsSync(this.configPath)) {
+      return false;
+    }
+    try {
+      const parsed = JSON.parse(readFileSync(this.configPath, 'utf8')) as Partial<SpaceConfigFile>;
+      if (Array.isArray(parsed.spaces) && parsed.spaces.length > 0 && typeof parsed.activeSpaceId === 'string') {
+        return false;
+      }
+      const state = this.getState();
+      this.writeState(
+        this.buildConfigFileFromState({
+          initialized: state.initialized,
+          activeSpaceId: state.activeSpaceId,
+          spaces: state.spaces,
+          voiceBootstrapCompletedAt: state.voiceBootstrapCompletedAt,
+        }),
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  getState(): SpaceState & {
+    activeSpaceId: string;
+    activeSpace: SpaceProfile;
+    spaces: SpaceProfile[];
+  } {
     const currentDefault = this.defaultSpaceDir;
     if (!existsSync(this.configPath)) {
+      const defaultProfile = buildDefaultSpaceProfile(currentDefault, []);
       return {
         initialized: false,
         spaceDir: currentDefault,
         defaultSpaceDir: currentDefault,
         linkedFolders: [],
         voiceBootstrapCompletedAt: null,
+        activeSpaceId: defaultProfile.id,
+        activeSpace: defaultProfile,
+        spaces: [defaultProfile],
       };
     }
     try {
       const parsed = JSON.parse(readFileSync(this.configPath, 'utf8')) as Partial<SpaceConfigFile>;
-      const spaceDir =
+      const legacySpaceDir =
         typeof parsed.spaceDir === 'string' && parsed.spaceDir.trim()
           ? resolve(expandUserPath(parsed.spaceDir))
           : currentDefault;
-      const linkedFolders = normalizeStoredLinkedFolders(parsed.linkedFolders);
+      const legacyLinkedFolders = normalizeStoredLinkedFolders(parsed.linkedFolders);
+      const spaces = normalizeStoredSpaceProfiles(
+        parsed.spaces,
+        legacySpaceDir,
+        legacyLinkedFolders,
+      );
+      const requestedActiveId =
+        typeof parsed.activeSpaceId === 'string' ? parsed.activeSpaceId.trim() : '';
+      const activeSpace = spaces.find((s) => s.id === requestedActiveId) ?? spaces[0];
       const voiceBootstrapCompletedAt =
         typeof parsed.voiceBootstrapCompletedAt === 'string' &&
         parsed.voiceBootstrapCompletedAt.trim()
@@ -1634,18 +1886,25 @@ export class SpaceConfigManager {
           : null;
       return {
         initialized: Boolean(parsed.initialized),
-        spaceDir,
+        spaceDir: activeSpace.spaceDir,
         defaultSpaceDir: currentDefault,
-        linkedFolders,
+        linkedFolders: activeSpace.linkedFolders,
         voiceBootstrapCompletedAt,
+        activeSpaceId: activeSpace.id,
+        activeSpace,
+        spaces,
       };
     } catch {
+      const defaultProfile = buildDefaultSpaceProfile(currentDefault, []);
       return {
         initialized: false,
         spaceDir: currentDefault,
         defaultSpaceDir: currentDefault,
         linkedFolders: [],
         voiceBootstrapCompletedAt: null,
+        activeSpaceId: defaultProfile.id,
+        activeSpace: defaultProfile,
+        spaces: [defaultProfile],
       };
     }
   }
@@ -1666,24 +1925,277 @@ export class SpaceConfigManager {
     }
   }
 
+  listSpaces(): SpaceProfile[] {
+    return this.getState().spaces;
+  }
+
+  getActiveSpace(): SpaceProfile {
+    return this.getState().activeSpace;
+  }
+
+  getSpaceById(id: string): SpaceProfile | null {
+    const needle = id.trim();
+    if (!needle) return null;
+    return this.getState().spaces.find((s) => s.id === needle) ?? null;
+  }
+
+  getUserStateDirForSpace(spaceId?: string): string {
+    const targetId = spaceId?.trim() || this.getState().activeSpaceId;
+    return resolveSpaceUserStateDir(this.baseDataDir, targetId);
+  }
+
+  createSpace(input: {
+    name: string;
+    spaceDir: string;
+    linkedFolders?: LinkedHostFolder[];
+    networkEgress?: Partial<NetworkEgressPolicy>;
+    preferredModelProvider?: string | null;
+  }): { state: SpaceState; space: SpaceProfile } {
+    const prev = this.getState();
+    const name = typeof input.name === 'string' ? input.name.trim() : '';
+    if (!name) {
+      throw new SpaceProfileError('Space name is required', 'INVALID_SPACE_NAME', 400);
+    }
+    if (name.length > 64) {
+      throw new SpaceProfileError('Space name must be 64 characters or fewer', 'INVALID_SPACE_NAME', 400);
+    }
+    if (prev.spaces.some((s) => s.name.toLowerCase() === name.toLowerCase())) {
+      throw new SpaceProfileError(
+        `A Space named "${name}" already exists`,
+        'DUPLICATE_SPACE_NAME',
+        409,
+      );
+    }
+    const resolvedDir = validateAndPrepareSpaceDir(input.spaceDir);
+    const normalizedTarget = normalizeComparablePath(resolvedDir);
+    if (
+      prev.spaces.some((s) => normalizeComparablePath(s.spaceDir) === normalizedTarget)
+    ) {
+      throw new SpaceProfileError(
+        `Another Space already uses workspace directory ${resolvedDir}`,
+        'DUPLICATE_SPACE_DIR',
+        409,
+      );
+    }
+
+    const usedIds = new Set(prev.spaces.map((s) => s.id));
+    const baseId = sanitizeSpaceProfileId(name);
+    let id = baseId;
+    let suffix = 2;
+    while (usedIds.has(id)) {
+      id = `${baseId}-${suffix}`;
+      suffix += 1;
+    }
+
+    const now = new Date().toISOString();
+    const space: SpaceProfile = {
+      id,
+      name,
+      spaceDir: resolvedDir,
+      linkedFolders: normalizeStoredLinkedFolders(input.linkedFolders),
+      networkEgress: normalizeNetworkEgressPolicy(input.networkEgress),
+      preferredModelProvider: normalizePreferredModelProvider(input.preferredModelProvider),
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const nextSpaces = [...prev.spaces, space];
+    this.writeState(
+      this.buildConfigFileFromState({
+        initialized: true,
+        activeSpaceId: prev.activeSpaceId,
+        spaces: nextSpaces,
+        voiceBootstrapCompletedAt: prev.voiceBootstrapCompletedAt,
+      }),
+    );
+    return {
+      state: this.getState(),
+      space,
+    };
+  }
+
+  updateSpace(
+    id: string,
+    patch: {
+      name?: string;
+      spaceDir?: string;
+      linkedFolders?: LinkedHostFolder[];
+      networkEgress?: Partial<NetworkEgressPolicy>;
+      preferredModelProvider?: string | null;
+    },
+  ): { state: SpaceState; space: SpaceProfile; spaceDirChanged: boolean; egressChanged: boolean } {
+    const prev = this.getState();
+    const needle = id.trim();
+    const idx = prev.spaces.findIndex((s) => s.id === needle);
+    if (idx < 0) {
+      throw new SpaceProfileError(`Space "${id}" not found`, 'SPACE_NOT_FOUND', 404);
+    }
+    const current = prev.spaces[idx];
+    let nextName = current.name;
+    if (patch.name !== undefined) {
+      const trimmed = patch.name.trim();
+      if (!trimmed) {
+        throw new SpaceProfileError('Space name cannot be empty', 'INVALID_SPACE_NAME', 400);
+      }
+      if (trimmed.length > 64) {
+        throw new SpaceProfileError('Space name must be 64 characters or fewer', 'INVALID_SPACE_NAME', 400);
+      }
+      if (
+        prev.spaces.some(
+          (s, i) => i !== idx && s.name.toLowerCase() === trimmed.toLowerCase(),
+        )
+      ) {
+        throw new SpaceProfileError(
+          `A Space named "${trimmed}" already exists`,
+          'DUPLICATE_SPACE_NAME',
+          409,
+        );
+      }
+      nextName = trimmed;
+    }
+
+    let nextSpaceDir = current.spaceDir;
+    let spaceDirChanged = false;
+    if (patch.spaceDir !== undefined) {
+      const resolvedDir = validateAndPrepareSpaceDir(patch.spaceDir);
+      const normalizedTarget = normalizeComparablePath(resolvedDir);
+      if (
+        prev.spaces.some(
+          (s, i) => i !== idx && normalizeComparablePath(s.spaceDir) === normalizedTarget,
+        )
+      ) {
+        throw new SpaceProfileError(
+          `Another Space already uses workspace directory ${resolvedDir}`,
+          'DUPLICATE_SPACE_DIR',
+          409,
+        );
+      }
+      spaceDirChanged = resolvedDir !== current.spaceDir;
+      nextSpaceDir = resolvedDir;
+    }
+
+    const nextLinkedFolders =
+      patch.linkedFolders !== undefined
+        ? normalizeStoredLinkedFolders(patch.linkedFolders)
+        : current.linkedFolders;
+
+    const nextEgress =
+      patch.networkEgress !== undefined
+        ? normalizeNetworkEgressPolicy(patch.networkEgress, current.networkEgress)
+        : current.networkEgress;
+    const egressChanged =
+      nextEgress.mode !== current.networkEgress.mode ||
+      nextEgress.allowedDomains.join(',') !== current.networkEgress.allowedDomains.join(',');
+
+    const nextProvider =
+      patch.preferredModelProvider !== undefined
+        ? normalizePreferredModelProvider(patch.preferredModelProvider)
+        : current.preferredModelProvider;
+
+    const updated: SpaceProfile = {
+      ...current,
+      name: nextName,
+      spaceDir: nextSpaceDir,
+      linkedFolders: nextLinkedFolders,
+      networkEgress: nextEgress,
+      preferredModelProvider: nextProvider,
+      updatedAt: new Date().toISOString(),
+    };
+    const nextSpaces = prev.spaces.map((s, i) => (i === idx ? updated : s));
+    this.writeState(
+      this.buildConfigFileFromState({
+        initialized: prev.initialized || spaceDirChanged,
+        activeSpaceId: prev.activeSpaceId,
+        spaces: nextSpaces,
+        voiceBootstrapCompletedAt: prev.voiceBootstrapCompletedAt,
+      }),
+    );
+    return {
+      state: this.getState(),
+      space: updated,
+      spaceDirChanged,
+      egressChanged,
+    };
+  }
+
+  deleteSpace(id: string): { state: SpaceState; deleted: SpaceProfile } {
+    const prev = this.getState();
+    const needle = id.trim();
+    const target = prev.spaces.find((s) => s.id === needle);
+    if (!target) {
+      throw new SpaceProfileError(`Space "${id}" not found`, 'SPACE_NOT_FOUND', 404);
+    }
+    if (target.id === prev.activeSpaceId) {
+      throw new SpaceProfileError(
+        'Cannot delete the currently active Space. Switch to another Space first.',
+        'CANNOT_DELETE_ACTIVE_SPACE',
+        409,
+      );
+    }
+    if (prev.spaces.length <= 1) {
+      throw new SpaceProfileError(
+        'Cannot delete the last remaining Space profile.',
+        'CANNOT_DELETE_LAST_SPACE',
+        409,
+      );
+    }
+    const nextSpaces = prev.spaces.filter((s) => s.id !== target.id);
+    this.writeState(
+      this.buildConfigFileFromState({
+        initialized: prev.initialized,
+        activeSpaceId: prev.activeSpaceId,
+        spaces: nextSpaces,
+        voiceBootstrapCompletedAt: prev.voiceBootstrapCompletedAt,
+      }),
+    );
+    return {
+      state: this.getState(),
+      deleted: target,
+    };
+  }
+
+  setActiveSpace(id: string): { state: SpaceState; changed: boolean; previousSpaceId: string } {
+    const prev = this.getState();
+    const needle = id.trim();
+    const target = prev.spaces.find((s) => s.id === needle);
+    if (!target) {
+      throw new SpaceProfileError(`Space "${id}" not found`, 'SPACE_NOT_FOUND', 404);
+    }
+    validateExistingSpaceDirForSwitch(target.spaceDir);
+    const changed = prev.activeSpaceId !== target.id;
+    this.writeState(
+      this.buildConfigFileFromState({
+        initialized: true,
+        activeSpaceId: target.id,
+        spaces: prev.spaces,
+        voiceBootstrapCompletedAt: prev.voiceBootstrapCompletedAt,
+      }),
+    );
+    return {
+      state: this.getState(),
+      changed,
+      previousSpaceId: prev.activeSpaceId,
+    };
+  }
+
   selectSpace(rawSpaceDir: string): SpaceState & { changed: boolean } {
     const prev = this.getState();
     const resolved = validateAndPrepareSpaceDir(rawSpaceDir);
-    const nextFile: SpaceConfigFile = {
-      initialized: true,
-      spaceDir: resolved,
-      ...(prev.linkedFolders.length > 0 ? { linkedFolders: prev.linkedFolders } : {}),
-      ...(prev.voiceBootstrapCompletedAt !== undefined
-        ? { voiceBootstrapCompletedAt: prev.voiceBootstrapCompletedAt }
-        : {}),
-    };
-    this.writeState(nextFile);
+    const now = new Date().toISOString();
+    const nextSpaces = prev.spaces.map((s) =>
+      s.id === prev.activeSpaceId ? { ...s, spaceDir: resolved, updatedAt: now } : s,
+    );
+    this.writeState(
+      this.buildConfigFileFromState({
+        initialized: true,
+        activeSpaceId: prev.activeSpaceId,
+        spaces: nextSpaces,
+        voiceBootstrapCompletedAt: prev.voiceBootstrapCompletedAt,
+      }),
+    );
+    const next = this.getState();
     return {
-      initialized: true,
-      spaceDir: resolved,
-      defaultSpaceDir: this.defaultSpaceDir,
-      linkedFolders: prev.linkedFolders,
-      voiceBootstrapCompletedAt: prev.voiceBootstrapCompletedAt ?? null,
+      ...next,
       changed: prev.spaceDir !== resolved,
     };
   }
@@ -1692,17 +2204,15 @@ export class SpaceConfigManager {
     const prev = this.getState();
     const normalized =
       typeof timestamp === 'string' && timestamp.trim() ? timestamp.trim() : null;
-    const nextFile: SpaceConfigFile = {
-      initialized: prev.initialized,
-      spaceDir: prev.spaceDir,
-      ...(prev.linkedFolders.length > 0 ? { linkedFolders: prev.linkedFolders } : {}),
-      voiceBootstrapCompletedAt: normalized,
-    };
-    this.writeState(nextFile);
-    return {
-      ...prev,
-      voiceBootstrapCompletedAt: normalized,
-    };
+    this.writeState(
+      this.buildConfigFileFromState({
+        initialized: prev.initialized,
+        activeSpaceId: prev.activeSpaceId,
+        spaces: prev.spaces,
+        voiceBootstrapCompletedAt: normalized,
+      }),
+    );
+    return this.getState();
   }
 
   listLinkedFolders(): LinkedHostFolder[] {
@@ -1775,18 +2285,19 @@ export class SpaceConfigManager {
       ...(opts?.addedBy ? { addedBy: opts.addedBy } : {}),
     };
     const nextLinked = [...prev.linkedFolders, folder];
-    this.writeState({
-      initialized: prev.initialized,
-      spaceDir: prev.spaceDir,
-      linkedFolders: nextLinked,
-      ...(prev.voiceBootstrapCompletedAt !== undefined
-        ? { voiceBootstrapCompletedAt: prev.voiceBootstrapCompletedAt }
-        : {}),
-    });
-    const nextState: SpaceState = {
-      ...prev,
-      linkedFolders: nextLinked,
-    };
+    const now = new Date().toISOString();
+    const nextSpaces = prev.spaces.map((s) =>
+      s.id === prev.activeSpaceId ? { ...s, linkedFolders: nextLinked, updatedAt: now } : s,
+    );
+    this.writeState(
+      this.buildConfigFileFromState({
+        initialized: prev.initialized,
+        activeSpaceId: prev.activeSpaceId,
+        spaces: nextSpaces,
+        voiceBootstrapCompletedAt: prev.voiceBootstrapCompletedAt,
+      }),
+    );
+    const nextState = this.getState();
     return {
       state: nextState,
       folder,
@@ -1814,16 +2325,20 @@ export class SpaceConfigManager {
     }
     const removed = prev.linkedFolders[idx];
     const nextLinked = prev.linkedFolders.filter((_, i) => i !== idx);
-    this.writeState({
-      initialized: prev.initialized,
-      spaceDir: prev.spaceDir,
-      ...(nextLinked.length > 0 ? { linkedFolders: nextLinked } : {}),
-      ...(prev.voiceBootstrapCompletedAt !== undefined
-        ? { voiceBootstrapCompletedAt: prev.voiceBootstrapCompletedAt }
-        : {}),
-    });
+    const now = new Date().toISOString();
+    const nextSpaces = prev.spaces.map((s) =>
+      s.id === prev.activeSpaceId ? { ...s, linkedFolders: nextLinked, updatedAt: now } : s,
+    );
+    this.writeState(
+      this.buildConfigFileFromState({
+        initialized: prev.initialized,
+        activeSpaceId: prev.activeSpaceId,
+        spaces: nextSpaces,
+        voiceBootstrapCompletedAt: prev.voiceBootstrapCompletedAt,
+      }),
+    );
     return {
-      state: { ...prev, linkedFolders: nextLinked },
+      state: this.getState(),
       removed,
       changed: true,
     };
