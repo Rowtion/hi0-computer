@@ -25,8 +25,6 @@ import {
   Dialog,
   DialogContent,
   Input,
-  motionTokens,
-  OverlayDialog,
   RadioGroup,
   SegmentedControl,
   Select,
@@ -1348,88 +1346,74 @@ export function SettingsModal({
                         </div>
                       </div>
 
-                      <OverlayDialog
+                      <Dialog
                         open={clearBrowserConfirmOpen}
                         onOpenChange={(nextOpen) => {
                           if (!clearingBrowserData) setClearBrowserConfirmOpen(nextOpen);
                         }}
-                        role="alertdialog"
-                        aria-labelledby="hi0-clear-browser-confirm-title"
-                        aria-describedby="hi0-clear-browser-confirm-desc"
-                        returnFocusRef={clearBrowserTriggerRef}
-                        asChild
                       >
-                        <m.div
-                          key="overlay-clear-browser-confirm"
-                          className="hi0-macset__confirm-overlay arc-ui"
-                          initial={{ opacity: 0 }}
-                          animate={{ opacity: 1 }}
-                          exit={{ opacity: 0 }}
-                          transition={{ duration: reducedMotion ? 0 : motionTokens.duration.fast }}
-                          onPointerDown={(ev) => {
-                            if (ev.target === ev.currentTarget && !clearingBrowserData) {
-                              setClearBrowserConfirmOpen(false);
-                            }
+                        <DialogContent
+                          hideHeader
+                          role="alertdialog"
+                          title={t('settings.general.clearBrowserConfirmTitle')}
+                          description={t('settings.general.clearBrowserConfirmWarning')}
+                          aria-labelledby="hi0-clear-browser-confirm-title"
+                          aria-describedby="hi0-clear-browser-confirm-desc"
+                          overlayClassName="hi0-macset__confirm-backdrop"
+                          dragStripZIndex={4462}
+                          className="hi0-macset__confirm-modal hi0-macset__confirm-dialog hi0-macset__inline-confirm"
+                          onEscapeKeyDown={(ev) => ev.preventDefault()}
+                          onPointerDownOutside={(ev) => {
+                            if (clearingBrowserData) ev.preventDefault();
+                          }}
+                          onInteractOutside={(ev) => {
+                            if (clearingBrowserData) ev.preventDefault();
+                          }}
+                          onCloseAutoFocus={(ev) => {
+                            ev.preventDefault();
+                            clearBrowserTriggerRef.current?.focus({ preventScroll: true });
                           }}
                         >
-                          <m.div
-                            className="hi0-macset__confirm-dialog hi0-macset__inline-confirm"
-                            initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 8, scale: 0.97 }}
-                            animate={{ opacity: 1, y: 0, scale: 1 }}
-                            exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 4, scale: 0.98 }}
-                            transition={
-                              reducedMotion
-                                ? { duration: 0 }
-                                : {
-                                    default: motionTokens.spring.smooth,
-                                    opacity: {
-                                      duration: motionTokens.duration.fast,
-                                      ease: [...motionTokens.ease.enter],
-                                    },
-                                  }
-                            }
-                          >
-                            <div className="hi0-macset__inline-confirm-head">
-                              <span className="hi0-macset__inline-confirm-ico" aria-hidden="true">
-                                <AlertTriangle size={15} />
-                              </span>
-                              <div className="hi0-macset__inline-confirm-copy">
-                                <strong
-                                  id="hi0-clear-browser-confirm-title"
-                                  className="hi0-macset__inline-confirm-title"
-                                >
-                                  {t('settings.general.clearBrowserConfirmTitle')}
-                                </strong>
-                                <p
-                                  id="hi0-clear-browser-confirm-desc"
-                                  className="hi0-macset__inline-confirm-desc"
-                                >
-                                  {t('settings.general.clearBrowserConfirmWarning')}
-                                </p>
-                              </div>
-                            </div>
-                            <div className="hi0-macset__inline-confirm-actions">
-                              <Button
-                                size="sm"
-                                variant="secondary"
-                                disabled={clearingBrowserData}
-                                onClick={() => setClearBrowserConfirmOpen(false)}
+                          <div className="hi0-macset__inline-confirm-head">
+                            <span className="hi0-macset__inline-confirm-ico" aria-hidden="true">
+                              <AlertTriangle size={15} />
+                            </span>
+                            <div className="hi0-macset__inline-confirm-copy">
+                              <strong
+                                id="hi0-clear-browser-confirm-title"
+                                className="hi0-macset__inline-confirm-title"
                               >
-                                {t('common.cancel')}
-                              </Button>
-                              <Button
-                                size="sm"
-                                variant="danger"
-                                loading={clearingBrowserData}
-                                onClick={() => void handleClearBrowserData()}
+                                {t('settings.general.clearBrowserConfirmTitle')}
+                              </strong>
+                              <p
+                                id="hi0-clear-browser-confirm-desc"
+                                className="hi0-macset__inline-confirm-desc"
                               >
-                                <Trash2 size={13} aria-hidden="true" />
-                                <span>{t('settings.general.clearBrowserConfirmAction')}</span>
-                              </Button>
+                                {t('settings.general.clearBrowserConfirmWarning')}
+                              </p>
                             </div>
-                          </m.div>
-                        </m.div>
-                      </OverlayDialog>
+                          </div>
+                          <div className="hi0-macset__inline-confirm-actions">
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              disabled={clearingBrowserData}
+                              onClick={() => setClearBrowserConfirmOpen(false)}
+                            >
+                              {t('common.cancel')}
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="danger"
+                              loading={clearingBrowserData}
+                              onClick={() => void handleClearBrowserData()}
+                            >
+                              <Trash2 size={13} aria-hidden="true" />
+                              <span>{t('settings.general.clearBrowserConfirmAction')}</span>
+                            </Button>
+                          </div>
+                        </DialogContent>
+                      </Dialog>
 
                       {onPauseVm || onResumeVm ? (
                         <div className="hi0-macset__row" data-row="vm-pause-resume">
@@ -1837,91 +1821,77 @@ export function SettingsModal({
                         </div>
                       </div>
 
-                      <OverlayDialog
+                      <Dialog
                         open={resetConfirmOpen}
                         onOpenChange={(nextOpen) => {
                           if (!resetting) setResetConfirmOpen(nextOpen);
                         }}
-                        role="alertdialog"
-                        aria-labelledby="hi0-reset-confirm-title"
-                        aria-describedby="hi0-reset-confirm-desc"
-                        returnFocusRef={resetTriggerRef}
-                        asChild
                       >
-                        <m.div
-                          key="overlay-reset-confirm"
-                          className="hi0-macset__confirm-overlay arc-ui"
-                          initial={{ opacity: 0 }}
-                          animate={{ opacity: 1 }}
-                          exit={{ opacity: 0 }}
-                          transition={{ duration: reducedMotion ? 0 : motionTokens.duration.fast }}
-                          onPointerDown={(ev) => {
-                            if (ev.target === ev.currentTarget && !resetting) {
-                              setResetConfirmOpen(false);
-                            }
+                        <DialogContent
+                          hideHeader
+                          role="alertdialog"
+                          title={t('settings.general.resetConfirmTitle')}
+                          description={t('settings.general.resetConfirmWarning')}
+                          aria-labelledby="hi0-reset-confirm-title"
+                          aria-describedby="hi0-reset-confirm-desc"
+                          overlayClassName="hi0-macset__confirm-backdrop"
+                          dragStripZIndex={4462}
+                          className="hi0-macset__confirm-modal hi0-macset__confirm-dialog hi0-macset__inline-confirm"
+                          onEscapeKeyDown={(ev) => ev.preventDefault()}
+                          onPointerDownOutside={(ev) => {
+                            if (resetting) ev.preventDefault();
+                          }}
+                          onInteractOutside={(ev) => {
+                            if (resetting) ev.preventDefault();
+                          }}
+                          onCloseAutoFocus={(ev) => {
+                            ev.preventDefault();
+                            resetTriggerRef.current?.focus({ preventScroll: true });
                           }}
                         >
-                          <m.div
-                            className="hi0-macset__confirm-dialog hi0-macset__inline-confirm"
-                            initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 8, scale: 0.97 }}
-                            animate={{ opacity: 1, y: 0, scale: 1 }}
-                            exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 4, scale: 0.98 }}
-                            transition={
-                              reducedMotion
-                                ? { duration: 0 }
-                                : {
-                                    default: motionTokens.spring.smooth,
-                                    opacity: {
-                                      duration: motionTokens.duration.fast,
-                                      ease: [...motionTokens.ease.enter],
-                                    },
-                                  }
-                            }
-                          >
-                            <div className="hi0-macset__inline-confirm-head">
-                              <span className="hi0-macset__inline-confirm-ico" aria-hidden="true">
-                                <AlertTriangle size={15} />
-                              </span>
-                              <div className="hi0-macset__inline-confirm-copy">
-                                <strong
-                                  id="hi0-reset-confirm-title"
-                                  className="hi0-macset__inline-confirm-title"
-                                >
-                                  {t('settings.general.resetConfirmTitle')}
-                                </strong>
-                                <p
-                                  id="hi0-reset-confirm-desc"
-                                  className="hi0-macset__inline-confirm-desc"
-                                >
-                                  {t('settings.general.resetConfirmWarning')}
-                                </p>
-                              </div>
-                            </div>
-                            <div className="hi0-macset__inline-confirm-actions">
-                              <Button
-                                size="sm"
-                                variant="secondary"
-                                disabled={resetting}
-                                onClick={() => setResetConfirmOpen(false)}
+                          <div className="hi0-macset__inline-confirm-head">
+                            <span className="hi0-macset__inline-confirm-ico" aria-hidden="true">
+                              <AlertTriangle size={15} />
+                            </span>
+                            <div className="hi0-macset__inline-confirm-copy">
+                              <strong
+                                id="hi0-reset-confirm-title"
+                                className="hi0-macset__inline-confirm-title"
                               >
-                                {t('common.cancel')}
-                              </Button>
-                              <Button
-                                size="sm"
-                                variant="danger"
-                                loading={resetting}
-                                onClick={() => {
-                                  setResetConfirmOpen(false);
-                                  onResetVm();
-                                }}
+                                {t('settings.general.resetConfirmTitle')}
+                              </strong>
+                              <p
+                                id="hi0-reset-confirm-desc"
+                                className="hi0-macset__inline-confirm-desc"
                               >
-                                <RotateCcw size={13} aria-hidden="true" />
-                                <span>{t('settings.general.resetConfirmAction')}</span>
-                              </Button>
+                                {t('settings.general.resetConfirmWarning')}
+                              </p>
                             </div>
-                          </m.div>
-                        </m.div>
-                      </OverlayDialog>
+                          </div>
+                          <div className="hi0-macset__inline-confirm-actions">
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              disabled={resetting}
+                              onClick={() => setResetConfirmOpen(false)}
+                            >
+                              {t('common.cancel')}
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="danger"
+                              loading={resetting}
+                              onClick={() => {
+                                setResetConfirmOpen(false);
+                                onResetVm();
+                              }}
+                            >
+                              <RotateCcw size={13} aria-hidden="true" />
+                              <span>{t('settings.general.resetConfirmAction')}</span>
+                            </Button>
+                          </div>
+                        </DialogContent>
+                      </Dialog>
 
                       <UninstallSection disabled={maintenanceBusy} onUninstalled={onUninstalled} />
                     </div>

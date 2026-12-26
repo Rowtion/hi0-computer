@@ -159,6 +159,31 @@ test('Quick Look, Settings, Launcher, and Agent Control shield mount OverlayDrag
     /<DialogContent[\s\S]*?overlayClassName="hi0-macset-backdrop"[\s\S]*?dragStripZIndex=\{4452\}/,
     'SettingsModal must delegate its OverlayDragStrip to DialogContent at z-index 4452 above the Settings backdrop (4450) and sheet (4451)',
   );
+  const confirmDialogMatches =
+    settingsSrc.match(
+      /<DialogContent[\s\S]*?role="alertdialog"[\s\S]*?overlayClassName="hi0-macset__confirm-backdrop"[\s\S]*?dragStripZIndex=\{4462\}/g,
+    ) ?? [];
+  assert.equal(
+    confirmDialogMatches.length,
+    2,
+    'SettingsModal Clear Browser Data and Factory Reset confirmations must mount OverlayDragStrip via DialogContent at z-index 4462',
+  );
+  assert.doesNotMatch(
+    settingsSrc,
+    /hi0-macset__confirm-overlay/,
+    'SettingsModal must not use legacy .hi0-macset__confirm-overlay without OverlayDragStrip',
+  );
+  const uninstallSrc = readFileSync(resolve(consoleRoot, 'src/settings/UninstallSection.tsx'), 'utf8');
+  assert.match(
+    uninstallSrc,
+    /<DialogContent[\s\S]*?role="alertdialog"[\s\S]*?overlayClassName="hi0-macset__confirm-backdrop"[\s\S]*?dragStripZIndex=\{4462\}/,
+    'UninstallSection confirmation must mount OverlayDragStrip via DialogContent at z-index 4462',
+  );
+  assert.doesNotMatch(
+    uninstallSrc,
+    /hi0-macset__confirm-overlay/,
+    'UninstallSection must not use legacy .hi0-macset__confirm-overlay without OverlayDragStrip',
+  );
   assert.doesNotMatch(
     settingsSrc,
     /createPortal\(<OverlayDragStrip/,

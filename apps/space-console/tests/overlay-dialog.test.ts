@@ -169,24 +169,24 @@ test('OverlayDialog primitive is exported from src/ui and adopted by all Space C
     'src/native-apps/NativeAppManager.tsx',
     'src/agent-island/AgentActivityDrawer.tsx',
     'src/components/SpaceQuickLookOverlay.tsx',
-    'src/settings/SettingsModal.tsx',
-    'src/settings/UninstallSection.tsx',
   ];
   for (const rel of migratedFiles) {
     const src = readFileSync(resolve(consoleRoot, rel), 'utf8');
     assert.match(src, /<OverlayDialog\b/, `${rel} must render OverlayDialog`);
   }
 
-  // SettingsModal and UninstallSection destructive confirmations use OverlayDialog with role="alertdialog"
+  // SettingsModal and UninstallSection destructive confirmations use Arc DialogContent with role="alertdialog", dragStripZIndex={4462}, and focus restoration
   const settingsSrc = readFileSync(resolve(consoleRoot, 'src/settings/SettingsModal.tsx'), 'utf8');
-  assert.match(settingsSrc, /<OverlayDialog[\s\S]*?role="alertdialog"/);
-  assert.match(settingsSrc, /returnFocusRef=\{clearBrowserTriggerRef\}/);
-  assert.match(settingsSrc, /returnFocusRef=\{resetTriggerRef\}/);
+  assert.match(settingsSrc, /<DialogContent[\s\S]*?role="alertdialog"[\s\S]*?overlayClassName="hi0-macset__confirm-backdrop"[\s\S]*?dragStripZIndex=\{4462\}/);
+  assert.match(settingsSrc, /onCloseAutoFocus=\{[\s\S]*?clearBrowserTriggerRef\.current\?\.focus/);
+  assert.match(settingsSrc, /onCloseAutoFocus=\{[\s\S]*?resetTriggerRef\.current\?\.focus/);
+  assert.doesNotMatch(settingsSrc, /<OverlayDialog\b/);
   assert.doesNotMatch(settingsSrc, /<div[^>]*hi0-settings-confirm-box[^>]*role="alertdialog"/);
 
   const uninstallSrc = readFileSync(resolve(consoleRoot, 'src/settings/UninstallSection.tsx'), 'utf8');
-  assert.match(uninstallSrc, /<OverlayDialog[\s\S]*?role="alertdialog"/);
-  assert.match(uninstallSrc, /returnFocusRef=\{triggerRef\}/);
+  assert.match(uninstallSrc, /<DialogContent[\s\S]*?role="alertdialog"[\s\S]*?overlayClassName="hi0-macset__confirm-backdrop"[\s\S]*?dragStripZIndex=\{4462\}/);
+  assert.match(uninstallSrc, /onCloseAutoFocus=\{[\s\S]*?triggerRef\.current\?\.focus/);
+  assert.doesNotMatch(uninstallSrc, /<OverlayDialog\b/);
   assert.doesNotMatch(uninstallSrc, /<div[^>]*hi0-settings-confirm-box[^>]*role="alertdialog"/);
 
   // Launchpad keeps initial focus on searchInputRef via onOpenAutoFocus
@@ -716,6 +716,356 @@ createRoot(document.getElementById('root')).render(<TestHarness />);
       () => cdp!.eval<boolean>(`!document.getElementById('settings-dialog')`),
       Boolean,
     );
+  } finally {
+    cdp?.close();
+    if (chrome && chrome.exitCode === null) {
+      const exited = new Promise<void>((res) => {
+        chrome!.once('exit', () => res());
+        setTimeout(res, 1500);
+      });
+      chrome.kill('SIGTERM');
+      await exited;
+      if (chrome.exitCode === null) {
+        chrome.kill('SIGKILL');
+      }
+    }
+    await vite.close();
+    try {
+      rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    } catch {
+      // Ignore best-effort temp dir cleanup race
+    }
+  }
+});
+
+test('Settings confirmation DialogContent preserves drag strip (4462), busy locks, Escape stack, focus restoration, and 804px voice pill clearance in Chromium', async (t) => {
+  const chromeBin = findChromeBinary();
+  if (!chromeBin) {
+    t.skip('No Chrome/Chromium binary available on this host');
+    return;
+  }
+
+  const harnessCode = `
+import React, { useRef, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import { LazyMotion, domAnimation } from 'motion/react';
+import '/src/styles/tokens.css';
+import '/src/console.css';
+import { Dialog, DialogContent } from '/src/ui/index.tsx';
+import '/src/settings/settings-macos.css';
+import '/src/managed-agent/live-voice-overlays.css';
+import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '/src/lib/escape-stack.ts';
+
+document.documentElement.dataset.hi0Shell = 'macos';
+document.documentElement.dataset.hi0VoicePill = 'active';
+window.__dragCalls = 0;
+window.__zoomCalls = 0;
+window.hi0Native = {
+  startWindowDrag: () => { window.__dragCalls += 1; },
+  toggleWindowZoom: () => { window.__zoomCalls += 1; },
+};
+
+function SettingsConfirmHarness() {
+  const [settingsOpen, setSettingsOpen] = useState(true);
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const triggerRef = useRef(null);
+
+  useEscapeLayer(
+    settingsOpen && confirmOpen,
+    ESCAPE_LAYER_PRIORITY.SETTINGS_CONFIRM,
+    () => {
+      if (!busy) setConfirmOpen(false);
+    },
+  );
+  useEscapeLayer(settingsOpen, ESCAPE_LAYER_PRIORITY.SETTINGS_MODAL, () => {
+    setSettingsOpen(false);
+  });
+
+  window.__setBusy = setBusy;
+
+  return (
+    <LazyMotion features={domAnimation}>
+      <div id="desktop-shell">
+        <div className="hi0-voice-overlay-pill" id="voice-pill">Live Voice</div>
+        <Dialog open={settingsOpen} onOpenChange={setSettingsOpen}>
+          <DialogContent
+            layout="sheet"
+            hideHeader
+            title="Settings"
+            aria-label="Settings"
+            overlayClassName="hi0-macset-backdrop"
+            dragStripZIndex={4452}
+            className="hi0-macset-shell"
+            onEscapeKeyDown={(ev) => ev.preventDefault()}
+          >
+            <div style={{ height: '900px', padding: '16px' }}>
+              <button
+                id="clear-trigger"
+                ref={triggerRef}
+                type="button"
+                onClick={() => setConfirmOpen(true)}
+              >
+                Clear Browser Data
+              </button>
+              <Dialog
+                open={confirmOpen}
+                onOpenChange={(next) => {
+                  if (!busy) setConfirmOpen(next);
+                }}
+              >
+                <DialogContent
+                  hideHeader
+                  role="alertdialog"
+                  title="Clear browser data?"
+                  description="This clears cookies and cached site data."
+                  aria-labelledby="confirm-title"
+                  aria-describedby="confirm-desc"
+                  overlayClassName="hi0-macset__confirm-backdrop"
+                  dragStripZIndex={4462}
+                  className="hi0-macset__confirm-modal hi0-macset__confirm-dialog hi0-macset__inline-confirm"
+                  onEscapeKeyDown={(ev) => ev.preventDefault()}
+                  onPointerDownOutside={(ev) => {
+                    if (busy) ev.preventDefault();
+                  }}
+                  onInteractOutside={(ev) => {
+                    if (busy) ev.preventDefault();
+                  }}
+                  onCloseAutoFocus={(ev) => {
+                    ev.preventDefault();
+                    triggerRef.current?.focus({ preventScroll: true });
+                  }}
+                >
+                  <strong id="confirm-title">Clear browser data?</strong>
+                  <p id="confirm-desc">This clears cookies and cached site data.</p>
+                  <button id="confirm-cancel" type="button" disabled={busy} onClick={() => setConfirmOpen(false)}>
+                    Cancel
+                  </button>
+                  <button id="confirm-ok" type="button" disabled={busy}>
+                    Clear
+                  </button>
+                </DialogContent>
+              </Dialog>
+            </div>
+          </DialogContent>
+        </Dialog>
+      </div>
+    </LazyMotion>
+  );
+}
+
+createRoot(document.getElementById('root')).render(<SettingsConfirmHarness />);
+`;
+
+  const userDataDir = mkdtempSync(join(tmpdir(), 'hi0-settings-confirm-test-'));
+  const vite = await createViteServer({
+    root: consoleRoot,
+    cacheDir: resolve(consoleRoot, 'node_modules/.vite-test-settings-confirm'),
+    logLevel: 'silent',
+    optimizeDeps: {
+      entries: ['index.html', 'src/ui/index.tsx'],
+    },
+    server: {
+      port: 41000 + Math.floor(Math.random() * 5000),
+      strictPort: false,
+      host: '127.0.0.1',
+    },
+    plugins: [
+      {
+        name: 'settings-confirm-test-harness',
+        configureServer(server) {
+          server.middlewares.use(async (req, res, next) => {
+            if (req.url === '/__settings_confirm_test__.html') {
+              const rawHtml =
+                '<!doctype html><html><body><div id="root"></div><script type="module" src="/__settings_confirm_test__.tsx"></script></body></html>';
+              const html = await server.transformIndexHtml(req.url, rawHtml);
+              res.setHeader('Content-Type', 'text/html; charset=utf-8');
+              res.end(html);
+              return;
+            }
+            next();
+          });
+        },
+        resolveId(id) {
+          if (id === '/__settings_confirm_test__.tsx') return '/__settings_confirm_test__.tsx';
+          return null;
+        },
+        load(id) {
+          if (id === '/__settings_confirm_test__.tsx') return harnessCode;
+          return null;
+        },
+      },
+    ],
+  });
+
+  let chrome: ChildProcess | null = null;
+  let cdp: SimpleCdpClient | null = null;
+
+  try {
+    await vite.listen();
+    const addr = vite.httpServer?.address();
+    assert.ok(addr && typeof addr === 'object');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const cdpPort = 39200 + Math.floor(Math.random() * 1000);
+    chrome = spawn(
+      chromeBin,
+      [
+        '--headless=new',
+        '--no-sandbox',
+        '--disable-gpu',
+        '--disable-dev-shm-usage',
+        '--window-size=1280,804',
+        `--remote-debugging-port=${cdpPort}`,
+        `--user-data-dir=${userDataDir}`,
+        `${baseUrl}/__settings_confirm_test__.html`,
+      ],
+      { stdio: 'ignore' },
+    );
+
+    const targets = await waitFor(
+      async () => {
+        try {
+          const r = await fetch(`http://127.0.0.1:${cdpPort}/json`);
+          if (!r.ok) return [];
+          return (await r.json()) as Array<{ type: string; webSocketDebuggerUrl?: string }>;
+        } catch {
+          return [];
+        }
+      },
+      (list) => list.some((item) => item.type === 'page' && Boolean(item.webSocketDebuggerUrl)),
+      10_000,
+    );
+    const pageTarget = targets.find((item) => item.type === 'page' && item.webSocketDebuggerUrl);
+    assert.ok(pageTarget?.webSocketDebuggerUrl, 'Chrome page CDP target should be available');
+
+    cdp = await SimpleCdpClient.connect(pageTarget.webSocketDebuggerUrl);
+    await cdp.send('Runtime.enable');
+    await cdp.send('Page.enable');
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: 1280,
+      height: 804,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+
+    const mounted = await waitFor(
+      () => cdp!.eval<boolean>(`Boolean(document.getElementById('clear-trigger'))`),
+      Boolean,
+      25_000,
+    );
+    assert.equal(mounted, true, 'Settings confirmation harness should mount');
+
+    // 1. Verify 804px viewport clearance above 54px Live Voice pill footprint
+    const layout = await cdp.eval<{
+      shellBottom: number;
+      pillTop: number;
+      viewportHeight: number;
+    }>(`(() => {
+      const shell = document.querySelector('.hi0-macset-shell');
+      const pill = document.getElementById('voice-pill');
+      return {
+        shellBottom: shell.getBoundingClientRect().bottom,
+        pillTop: pill.getBoundingClientRect().top,
+        viewportHeight: window.innerHeight,
+      };
+    })()`);
+    assert.equal(layout.viewportHeight, 804);
+    assert.ok(
+      layout.shellBottom <= layout.pillTop,
+      `Expected .hi0-macset-shell bottom (${layout.shellBottom}) <= .hi0-voice-overlay-pill top (${layout.pillTop})`,
+    );
+
+    // 2. Open confirmation DialogContent and verify z-index stack (4460 / 4461 / 4462)
+    await cdp.eval(`(() => { const btn = document.getElementById('clear-trigger'); btn.focus(); btn.click(); })()`);
+    const confirmOpened = await waitFor(
+      () => cdp!.eval<boolean>(`Boolean(document.querySelector('[role="alertdialog"]'))`),
+      Boolean,
+    );
+    assert.equal(confirmOpened, true, 'Confirmation alertdialog should open');
+
+    const stack = await cdp.eval<{
+      backdropZ: string;
+      contentZ: string;
+      topDragStripZ: string;
+      hitAtTopStripClass: string;
+    }>(`(() => {
+      const backdrop = document.querySelector('.hi0-macset__confirm-backdrop');
+      const content = document.querySelector('[role="alertdialog"]');
+      const strips = Array.from(document.querySelectorAll('.hi0-overlay-drag-strip'));
+      const topStrip = strips[strips.length - 1];
+      const hit = document.elementFromPoint(640, 18);
+      return {
+        backdropZ: getComputedStyle(backdrop).zIndex,
+        contentZ: getComputedStyle(content).zIndex,
+        topDragStripZ: getComputedStyle(topStrip).zIndex,
+        hitAtTopStripClass: hit?.className ?? '',
+      };
+    })()`);
+    assert.equal(stack.backdropZ, '4460');
+    assert.equal(stack.contentZ, '4461');
+    assert.equal(stack.topDragStripZ, '4462');
+    assert.match(stack.hitAtTopStripClass, /hi0-overlay-drag-strip/);
+
+    // 3. Dragging & double-clicking top 36px drag strip triggers native window drag/zoom and keeps confirmation open
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: 640, y: 18, button: 'left', clickCount: 1 });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: 640, y: 18, button: 'left', clickCount: 1 });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: 640, y: 18, button: 'left', clickCount: 2 });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: 640, y: 18, button: 'left', clickCount: 2 });
+    await new Promise((r) => setTimeout(r, 80));
+    const afterDragStrip = await cdp.eval<{ dragCalls: number; zoomCalls: number; confirmStillOpen: boolean }>(`({
+      dragCalls: window.__dragCalls,
+      zoomCalls: window.__zoomCalls,
+      confirmStillOpen: Boolean(document.querySelector('[role="alertdialog"]')),
+    })`);
+    assert.ok(afterDragStrip.dragCalls >= 1, 'Top drag strip press must invoke startWindowDrag');
+    assert.ok(afterDragStrip.zoomCalls >= 1, 'Top drag strip double-click must invoke toggleWindowZoom');
+    assert.equal(afterDragStrip.confirmStillOpen, true, 'Interacting with drag strip must not dismiss confirmation');
+
+    // 4. Busy state blocks both backdrop click and Escape dismissal
+    await cdp.eval(`window.__setBusy(true)`);
+    await new Promise((r) => setTimeout(r, 40));
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: 40, y: 400, button: 'left', clickCount: 1 });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: 40, y: 400, button: 'left', clickCount: 1 });
+    await cdp.pressKey('Escape');
+    await new Promise((r) => setTimeout(r, 80));
+    const busyStillOpen = await cdp.eval<boolean>(`Boolean(document.querySelector('[role="alertdialog"]'))`);
+    assert.equal(busyStillOpen, true, 'Busy confirmation dialog must ignore backdrop clicks and Escape');
+
+    // 5. Idle backdrop click closes ONLY confirmation, keeps Settings open, restores focus
+    await cdp.eval(`window.__setBusy(false)`);
+    await new Promise((r) => setTimeout(r, 40));
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: 40, y: 400, button: 'left', clickCount: 1 });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: 40, y: 400, button: 'left', clickCount: 1 });
+    const afterBackdropClick = await waitFor(
+      () =>
+        cdp!.eval<{ confirmOpen: boolean; settingsOpen: boolean; activeId: string | null }>(`({
+          confirmOpen: Boolean(document.querySelector('[role="alertdialog"]')),
+          settingsOpen: Boolean(document.querySelector('.hi0-macset-shell')),
+          activeId: document.activeElement?.id ?? null,
+        })`),
+      (s) => !s.confirmOpen && s.activeId === 'clear-trigger',
+    );
+    assert.equal(afterBackdropClick.confirmOpen, false);
+    assert.equal(afterBackdropClick.settingsOpen, true, 'Backdrop click on confirmation must keep Settings open');
+    assert.equal(afterBackdropClick.activeId, 'clear-trigger', 'Backdrop click must restore focus to trigger');
+
+    // 6. Re-open and press Escape: closes ONLY confirmation via useEscapeLayer and restores focus
+    await cdp.eval(`document.getElementById('clear-trigger').click()`);
+    await waitFor(() => cdp!.eval<boolean>(`Boolean(document.querySelector('[role="alertdialog"]'))`), Boolean);
+    await cdp.pressKey('Escape');
+    const afterEsc = await waitFor(
+      () =>
+        cdp!.eval<{ confirmOpen: boolean; settingsOpen: boolean; activeId: string | null }>(`({
+          confirmOpen: Boolean(document.querySelector('[role="alertdialog"]')),
+          settingsOpen: Boolean(document.querySelector('.hi0-macset-shell')),
+          activeId: document.activeElement?.id ?? null,
+        })`),
+      (s) => !s.confirmOpen && s.activeId === 'clear-trigger',
+    );
+    assert.equal(afterEsc.confirmOpen, false);
+    assert.equal(afterEsc.settingsOpen, true, 'Escape on confirmation must keep Settings open');
+    assert.equal(afterEsc.activeId, 'clear-trigger', 'Escape on confirmation must restore focus to trigger');
   } finally {
     cdp?.close();
     if (chrome && chrome.exitCode === null) {
