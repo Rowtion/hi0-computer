@@ -47,6 +47,8 @@ import {
   subscribeSpatialDeliverableCancel,
   updateSpatialDeliverableSources,
   upsertSpatialDeliverableFromLiveOutput,
+  type SpatialDeliverableItem,
+  type UpsertLiveDeliverableInput,
 } from './spatial-deliverable-store';
 
 import {
@@ -158,7 +160,13 @@ interface LiveOutputUpdatePayload {
   htmlDoc?: string;
   previewUrl?: string;
   outputStatus?: string;
+  phase?: 'generating' | 'validating' | 'repairing' | 'revalidating';
+  milestone?: 'markup' | 'styles' | 'logic';
+  charsReceived?: number;
+  attempt?: number;
+  sources?: readonly LiveVoiceStageSource[];
   final: boolean;
+  sessionId?: string | null;
   savedOutputPath?: string;
   updatedAt: number;
 }
@@ -281,6 +289,164 @@ export class LiveOutputFrameBatcher {
       this.rafId = null;
     }
     this.pending = [];
+  }
+}
+
+export function coalesceLiveOutputUpdates(
+  updates: readonly LiveOutputUpdatePayload[],
+): LiveOutputUpdatePayload[] {
+  if (updates.length <= 1) {
+    return updates.slice();
+  }
+  const byOutputId = new Map<string, LiveOutputUpdatePayload>();
+  for (const next of updates) {
+    const key = next.outputId.trim() || next.outputId;
+    const acc = byOutputId.get(key);
+    if (!acc) {
+      byOutputId.set(key, { ...next });
+      continue;
+    }
+    let fullText: string;
+    let deltaText: string;
+    if (next.fullText.length > 0) {
+      fullText = next.fullText;
+      deltaText = '';
+    } else if (acc.fullText.length > 0) {
+      fullText = `${acc.fullText}${next.deltaText}`;
+      deltaText = '';
+    } else {
+      fullText = '';
+      deltaText = `${acc.deltaText}${next.deltaText}`;
+    }
+    const htmlChanged = Boolean(next.htmlDoc && next.htmlDoc !== acc.htmlDoc);
+    const nextPhase = next.phase ?? acc.phase;
+    const nextMilestone =
+      next.phase && next.phase !== acc.phase
+        ? next.milestone
+        : (next.milestone ?? acc.milestone);
+    byOutputId.set(key, {
+      outputId: acc.outputId,
+      kind: next.kind ?? acc.kind,
+      title: next.title || acc.title,
+      fullText,
+      deltaText,
+      htmlDoc: next.htmlDoc ?? acc.htmlDoc,
+      previewUrl: next.previewUrl ?? (htmlChanged ? undefined : acc.previewUrl),
+      outputStatus: next.outputStatus ?? acc.outputStatus,
+      phase: nextPhase,
+      milestone: nextMilestone,
+      charsReceived: next.charsReceived ?? acc.charsReceived,
+      attempt: next.attempt ?? acc.attempt,
+      sources: next.sources && next.sources.length > 0 ? next.sources : acc.sources,
+      final: Boolean(acc.final || next.final),
+      sessionId: next.sessionId !== undefined ? next.sessionId : acc.sessionId,
+      savedOutputPath: next.savedOutputPath ?? (htmlChanged ? undefined : acc.savedOutputPath),
+      updatedAt: next.updatedAt,
+    });
+  }
+  return Array.from(byOutputId.values());
+}
+
+function toSpatialDeliverableUpsertInput(
+  update: LiveOutputUpdatePayload,
+): UpsertLiveDeliverableInput {
+  return {
+    outputId: update.outputId,
+    ...(update.kind ? { kind: update.kind } : {}),
+    ...(update.title ? { title: update.title } : {}),
+    ...(update.fullText ? { text: update.fullText } : {}),
+    ...(update.deltaText ? { delta: update.deltaText } : {}),
+    ...(update.htmlDoc ? { html: update.htmlDoc } : {}),
+    ...(update.previewUrl ? { previewUrl: update.previewUrl } : {}),
+    ...(update.outputStatus ? { status: update.outputStatus } : {}),
+    ...(update.phase ? { phase: update.phase } : {}),
+    ...(update.milestone ? { milestone: update.milestone } : {}),
+    ...(update.charsReceived !== undefined ? { charsReceived: update.charsReceived } : {}),
+    ...(update.attempt !== undefined ? { attempt: update.attempt } : {}),
+    ...(update.sources && update.sources.length > 0 ? { sources: update.sources } : {}),
+    final: update.final,
+    ...(update.sessionId !== undefined ? { sessionId: update.sessionId } : {}),
+    ...(update.savedOutputPath ? { savedOutputPath: update.savedOutputPath } : {}),
+    updatedAt: update.updatedAt,
+  };
+}
+
+interface LiveAppContextCardPayload {
+  outputId: string;
+  kind: SpatialDeliverableItem['kind'];
+  title: string;
+}
+
+type LiveAppContextPayload =
+  | {
+      type: 'app.context';
+      active: true;
+      outputId: string;
+      kind: SpatialDeliverableItem['kind'];
+      title: string;
+      cards: LiveAppContextCardPayload[];
+    }
+  | {
+      type: 'app.context';
+      active: false;
+      cards: [];
+    };
+
+export function buildActiveDeliverableContextPayload(
+  deliverables: readonly SpatialDeliverableItem[],
+): { payload: LiveAppContextPayload; fingerprint: string } {
+  const ready = deliverables.filter((d) => Boolean(d.previewUrl || d.html || d.document));
+  const cur = ready[ready.length - 1] ?? null;
+  if (cur) {
+    const payload: LiveAppContextPayload = {
+      type: 'app.context',
+      active: true,
+      outputId: cur.outputId,
+      kind: cur.kind,
+      title: cur.title || cur.document?.title || t('managed.deliverable.fallbackAppTitle'),
+      cards: ready.map((d) => ({
+        outputId: d.outputId,
+        kind: d.kind,
+        title: d.title || d.document?.title || t('managed.deliverable.fallbackCardTitle'),
+      })),
+    };
+    const fingerprint = JSON.stringify({
+      active: payload.active,
+      outputId: payload.outputId,
+      kind: payload.kind,
+      title: payload.title,
+      cards: payload.cards,
+    });
+    return { payload, fingerprint };
+  }
+  const payload: LiveAppContextPayload = { type: 'app.context', active: false, cards: [] };
+  const fingerprint = JSON.stringify({
+    active: false,
+    cards: [],
+  });
+  return { payload, fingerprint };
+}
+
+export class ActiveDeliverableContextSync {
+  private lastSentFingerprint: string | null = null;
+
+  reset(): void {
+    this.lastSentFingerprint = null;
+  }
+
+  sendIfChanged(
+    deliverables: readonly SpatialDeliverableItem[],
+    sendFrame: (serialized: string) => boolean,
+  ): boolean {
+    const { payload, fingerprint } = buildActiveDeliverableContextPayload(deliverables);
+    if (fingerprint === this.lastSentFingerprint) {
+      return false;
+    }
+    const sent = sendFrame(JSON.stringify(payload));
+    if (sent) {
+      this.lastSentFingerprint = fingerprint;
+    }
+    return sent;
   }
 }
 
@@ -926,10 +1092,32 @@ export function useLiveDuplexVoice(
     liveOutputBatcherRef.current = new LiveOutputFrameBatcher({
       onFlush: (updates) => {
         if (!mountedRef.current) return;
+        const coalesced = coalesceLiveOutputUpdates(updates);
+        for (const update of coalesced) {
+          upsertSpatialDeliverableFromLiveOutput(toSpatialDeliverableUpsertInput(update));
+        }
         setLiveOutput((prev) => updates.reduce(applyLiveOutputUpdate, prev));
       },
     });
   }
+  const appContextSyncRef = useRef<ActiveDeliverableContextSync | null>(null);
+  if (!appContextSyncRef.current) {
+    appContextSyncRef.current = new ActiveDeliverableContextSync();
+  }
+  const sendActiveDeliverableContext = useCallback(() => {
+    const sock = wsRef.current;
+    if (!sock || sock.readyState !== WebSocket.OPEN) return;
+    appContextSyncRef.current?.sendIfChanged(getSpatialDeliverables(), (serialized) => {
+      const activeSock = wsRef.current;
+      if (!activeSock || activeSock.readyState !== WebSocket.OPEN) return false;
+      try {
+        activeSock.send(serialized);
+        return true;
+      } catch {
+        return false;
+      }
+    });
+  }, []);
   const assistantTurnFinalRef = useRef<boolean>(false);
   const assistantTranscriptStateRef = useRef<AssistantTranscriptAccumulatorState>({
     queryId: '',
@@ -1395,6 +1583,7 @@ export function useLiveDuplexVoice(
       if (wsRef.current) {
         const sock = wsRef.current;
         wsRef.current = null;
+        appContextSyncRef.current?.reset();
         try {
           sock.onopen = null;
           sock.onmessage = null;
@@ -1693,29 +1882,6 @@ export function useLiveDuplexVoice(
         preOpenMicBufferRef.current.drainTo(trySendSocketChunk);
       };
 
-      const sendActiveDeliverableContext = () => {
-        const ready = getSpatialDeliverables().filter((d) =>
-          Boolean(d.previewUrl || d.html || d.document),
-        );
-        const cur = ready[ready.length - 1] ?? null;
-        if (cur) {
-          sendJsonSafe({
-            type: 'app.context',
-            active: true,
-            outputId: cur.outputId,
-            kind: cur.kind,
-            title: cur.title || cur.document?.title || t('managed.deliverable.fallbackAppTitle'),
-            cards: ready.map((d) => ({
-              outputId: d.outputId,
-              kind: d.kind,
-              title: d.title || d.document?.title || t('managed.deliverable.fallbackCardTitle'),
-            })),
-          });
-        } else {
-          sendJsonSafe({ type: 'app.context', active: false, cards: [] });
-        }
-      };
-
       const wsReadiness = new WebSocketReadinessTracker();
       wsReadinessRef.current = wsReadiness;
       let activeWsAttempt = 0;
@@ -1899,6 +2065,7 @@ export function useLiveDuplexVoice(
           const stalledAttempt = activeWsAttempt;
           if (stalledSock) {
             wsRef.current = null;
+            appContextSyncRef.current?.reset();
             try {
               stalledSock.onopen = null;
               stalledSock.onmessage = null;
@@ -2115,6 +2282,7 @@ export function useLiveDuplexVoice(
         if (wsRef.current) {
           const prevSock = wsRef.current;
           wsRef.current = null;
+          appContextSyncRef.current?.reset();
           try {
             prevSock.onopen = null;
             prevSock.onmessage = null;
@@ -2145,6 +2313,7 @@ export function useLiveDuplexVoice(
         const nextWs = new WebSocket(wsUrl);
         nextWs.binaryType = 'arraybuffer';
         wsRef.current = nextWs;
+        appContextSyncRef.current?.reset();
         const attempt = wsReadiness.beginAttempt();
         activeWsAttempt = attempt;
         supervisor.beginWsOpenDeadline();
@@ -2173,6 +2342,7 @@ export function useLiveDuplexVoice(
               audioBase64: queuedWav,
             });
           }
+          appContextSyncRef.current?.reset();
           sendActiveDeliverableContext();
         };
 
@@ -2572,25 +2742,6 @@ export function useLiveDuplexVoice(
               setLiveCanvasActivity({ phase: 'idle' });
             }
             const now = Date.now();
-            upsertSpatialDeliverableFromLiveOutput({
-              outputId,
-              ...(kind ? { kind } : {}),
-              ...(title ? { title } : {}),
-              ...(fullText ? { text: fullText } : {}),
-              ...(deltaText ? { delta: deltaText } : {}),
-              ...(htmlDoc ? { html: htmlDoc } : {}),
-              ...(previewUrl ? { previewUrl } : {}),
-              ...(outputStatus ? { status: outputStatus } : {}),
-              ...(outputPhase ? { phase: outputPhase } : {}),
-              ...(outputMilestone ? { milestone: outputMilestone } : {}),
-              ...(outputCharsReceived !== undefined ? { charsReceived: outputCharsReceived } : {}),
-              ...(outputAttempt !== undefined ? { attempt: outputAttempt } : {}),
-              ...(outputSources.length > 0 ? { sources: outputSources } : {}),
-              final: isFinal,
-              sessionId,
-              ...(savedOutputPath ? { savedOutputPath } : {}),
-              updatedAt: now,
-            });
             liveOutputBatcherRef.current?.enqueue({
               outputId,
               kind,
@@ -2600,7 +2751,13 @@ export function useLiveDuplexVoice(
               htmlDoc,
               previewUrl,
               outputStatus,
+              ...(outputPhase ? { phase: outputPhase } : {}),
+              ...(outputMilestone ? { milestone: outputMilestone } : {}),
+              ...(outputCharsReceived !== undefined ? { charsReceived: outputCharsReceived } : {}),
+              ...(outputAttempt !== undefined ? { attempt: outputAttempt } : {}),
+              ...(outputSources.length > 0 ? { sources: outputSources } : {}),
               final: isFinal,
+              sessionId,
               savedOutputPath,
               updatedAt: now,
             });
@@ -2736,6 +2893,7 @@ export function useLiveDuplexVoice(
             return;
           }
           wsRef.current = null;
+          appContextSyncRef.current?.reset();
           const closeReason = ev.reason || `Live voice disconnected (${ev.code})`;
           const outcome = supervisor.handleWebSocketDisconnect({
             code: ev.code,
@@ -3137,6 +3295,7 @@ export function useLiveDuplexVoice(
       preferredModel,
       releaseAllResources,
       sampleCurrentSpeakerRms,
+      sendActiveDeliverableContext,
       sendClientAudioDiag,
       sessionId,
       status,
@@ -3150,34 +3309,7 @@ export function useLiveDuplexVoice(
   // Keep active Live Voice socket synced with open Spatial Canvas interactive apps & live app events
   useEffect(() => {
     const syncContext = () => {
-      const sock = wsRef.current;
-      if (!sock || sock.readyState !== WebSocket.OPEN) return;
-      const ready = getSpatialDeliverables().filter((d) =>
-        Boolean(d.previewUrl || d.html || d.document),
-      );
-      const cur = ready[ready.length - 1] ?? null;
-      try {
-        if (cur) {
-          sock.send(
-            JSON.stringify({
-              type: 'app.context',
-              active: true,
-              outputId: cur.outputId,
-              kind: cur.kind,
-              title: cur.title || cur.document?.title || t('managed.deliverable.fallbackAppTitle'),
-              cards: ready.map((d) => ({
-                outputId: d.outputId,
-                kind: d.kind,
-                title: d.title || d.document?.title || t('managed.deliverable.fallbackCardTitle'),
-              })),
-            }),
-          );
-        } else {
-          sock.send(JSON.stringify({ type: 'app.context', active: false, cards: [] }));
-        }
-      } catch {
-        // Ignore send race
-      }
+      sendActiveDeliverableContext();
     };
     const unsubDeliverable = subscribeSpatialDeliverable(syncContext);
     const unsubAppEvents = subscribeSpatialAppEvents((ev) => {
@@ -3211,7 +3343,7 @@ export function useLiveDuplexVoice(
       unsubAppEvents();
       unsubCancel();
     };
-  }, []);
+  }, [sendActiveDeliverableContext]);
 
   const setPreferredModel = useCallback(
     (nextModel: PreferredLiveVoiceModel) => {
