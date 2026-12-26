@@ -3407,54 +3407,115 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       const client = deps.recordMcpClient(BUILTIN_CLIENT_NAME);
       const tracker = deps.getSessionTracker();
 
-      for (const item of items) {
-        if (wsRoot) {
+      if (wsRoot) {
+        const PRESENT_VERIFY_CONCURRENCY = 4;
+        type PresentCheckError = {
+          type: 'libfx.tool-result';
+          text: string;
+          images: never[];
+          isError: true;
+        };
+        const resolvedItems: Array<
+          | { ok: true; item: (typeof items)[number]; rel: string; abs: string }
+          | { ok: false; error: PresentCheckError }
+        > = [];
+        let firstPathErrorIndex = items.length;
+
+        // Run all path confinement checks upfront before any file I/O or preview URL issuance.
+        for (let i = 0; i < items.length; i += 1) {
+          const item = items[i]!;
           try {
             const rel = item.path.replace(/^\/workspace\/?/, '').replace(/^\/+/, '');
             const abs = resolveSafeSpacePath(wsRoot, rel, extraRoots);
-            let itemStat: Awaited<ReturnType<typeof stat>> | null = null;
-            try {
-              itemStat = await stat(abs);
-            } catch (err) {
-              const code = (err as NodeJS.ErrnoException)?.code;
-              if (code === 'ENOENT' || code === 'ENOTDIR') {
-                itemStat = null;
-              } else {
-                throw err;
-              }
+            resolvedItems.push({ ok: true, item, rel, abs });
+          } catch (err) {
+            if (firstPathErrorIndex === items.length) {
+              firstPathErrorIndex = i;
             }
-            if (!itemStat || itemStat.isDirectory()) {
-              return {
+            resolvedItems.push({
+              ok: false,
+              error: {
                 type: 'libfx.tool-result',
-                text: `[NOT_FOUND] Deliverable file does not exist or is a directory: ${item.path}`,
+                text: `[ACTION_BLOCKED] ${(err as Error).message}`,
                 images: [],
                 isError: true,
-              };
-            }
-            if (input.skipVerify !== true) {
-              const gateRes = await verifyDeliverableFileBeforePresent(abs, {
-                relOrDisplayPath: item.path,
-                verifyHtmlOffscreen: deps.verifyHtmlDeliverableOffscreen
-                  ? () => deps.verifyHtmlDeliverableOffscreen!(wsRoot, rel)
-                  : undefined,
-              });
-              if (!gateRes.ok) {
-                return {
+              },
+            });
+          }
+        }
+
+        const itemErrors: Array<PresentCheckError | null> = new Array(items.length).fill(null);
+        for (let i = 0; i < resolvedItems.length; i += 1) {
+          const resolved = resolvedItems[i]!;
+          if (!resolved.ok) {
+            itemErrors[i] = resolved.error;
+          }
+        }
+
+        const verifyCount = firstPathErrorIndex;
+        if (verifyCount > 0) {
+          let nextIndex = 0;
+          const workerCount = Math.min(PRESENT_VERIFY_CONCURRENCY, verifyCount);
+          const workers = Array.from({ length: workerCount }, async () => {
+            while (nextIndex < verifyCount) {
+              const idx = nextIndex;
+              nextIndex += 1;
+              const entry = resolvedItems[idx]!;
+              if (!entry.ok) continue;
+              const { item, rel, abs } = entry;
+              try {
+                let itemStat: Awaited<ReturnType<typeof stat>> | null = null;
+                try {
+                  itemStat = await stat(abs);
+                } catch (err) {
+                  const code = (err as NodeJS.ErrnoException)?.code;
+                  if (code === 'ENOENT' || code === 'ENOTDIR') {
+                    itemStat = null;
+                  } else {
+                    throw err;
+                  }
+                }
+                if (!itemStat || itemStat.isDirectory()) {
+                  itemErrors[idx] = {
+                    type: 'libfx.tool-result',
+                    text: `[NOT_FOUND] Deliverable file does not exist or is a directory: ${item.path}`,
+                    images: [],
+                    isError: true,
+                  };
+                  continue;
+                }
+                if (input.skipVerify !== true) {
+                  const gateRes = await verifyDeliverableFileBeforePresent(abs, {
+                    relOrDisplayPath: item.path,
+                    fileStat: itemStat,
+                    verifyHtmlOffscreen: deps.verifyHtmlDeliverableOffscreen
+                      ? () => deps.verifyHtmlDeliverableOffscreen!(wsRoot, rel)
+                      : undefined,
+                  });
+                  if (!gateRes.ok) {
+                    itemErrors[idx] = {
+                      type: 'libfx.tool-result',
+                      text: `[DELIVERABLE_RENDER_ERROR] ${gateRes.reason} Fix the deliverable file before calling hi0_present so the user never sees a broken or blank Spotlight screen.`,
+                      images: [],
+                      isError: true,
+                    };
+                  }
+                }
+              } catch (err) {
+                itemErrors[idx] = {
                   type: 'libfx.tool-result',
-                  text: `[DELIVERABLE_RENDER_ERROR] ${gateRes.reason} Fix the deliverable file before calling hi0_present so the user never sees a broken or blank Spotlight screen.`,
+                  text: `[ACTION_BLOCKED] ${(err as Error).message}`,
                   images: [],
                   isError: true,
                 };
               }
             }
-          } catch (err) {
-            return {
-              type: 'libfx.tool-result',
-              text: `[ACTION_BLOCKED] ${(err as Error).message}`,
-              images: [],
-              isError: true,
-            };
-          }
+          });
+          await Promise.all(workers);
+        }
+
+        for (const err of itemErrors) {
+          if (err) return err;
         }
       }
 
