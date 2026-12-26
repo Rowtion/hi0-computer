@@ -18,7 +18,11 @@ import { RuntimeBootstrapManager, type RuntimeBootstrapDriver } from '../src/run
 import { createHubServer, type VmController } from '../src/server.js';
 import { ShadowCompositor } from '../src/shadow-compositor.js';
 import { ShellRunRegistry } from '../src/shell-stream.js';
-import { spillJsonPayloadToWorkspace, type ToolResultSpillDescriptor } from '../src/tool-result-spill.js';
+import {
+  flushToolResultSpillPrunes,
+  spillJsonPayloadToWorkspace,
+  type ToolResultSpillDescriptor,
+} from '../src/tool-result-spill.js';
 import { OsUserManager } from '../src/users.js';
 
 function localPythonSpawnSpec(runnerPyCode: string, _cwd: string) {
@@ -1846,6 +1850,7 @@ test('convertMcpToolResponseToFxResult enforces 48 KiB ceiling with valid JSON s
         maxFiles: 3,
       });
     }
+    await flushToolResultSpillPrunes(join(wsDir, '.hi0', 'tool-results'));
     const remaining = readdirSync(join(wsDir, '.hi0', 'tool-results')).filter((f) => f.endsWith('.json'));
     assert.ok(remaining.length <= 3, `Expected <= 3 spill files after rotation, got ${remaining.length}`);
     assert.ok(remaining.includes('rot_5.json'));
