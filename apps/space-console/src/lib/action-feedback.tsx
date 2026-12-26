@@ -119,7 +119,7 @@ export function ActionFeedbackProvider({ children }: { children: ReactNode }) {
   );
 
   return (
-    <ActionFeedbackContext.Provider value={value}>{children}</ActionFeedbackContext.Provider>
+    <ActionFeedbackContext value={value}>{children}</ActionFeedbackContext>
   );
 }
 

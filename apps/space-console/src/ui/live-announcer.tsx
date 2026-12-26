@@ -164,7 +164,7 @@ export function LiveAnnouncerProvider({ children }: LiveAnnouncerProviderProps) 
   const value = useMemo<LiveAnnouncerContextValue>(() => ({ announce }), [announce]);
 
   return (
-    <LiveAnnouncerContext.Provider value={value}>
+    <LiveAnnouncerContext value={value}>
       {children}
       <div
         className="sr-only"
@@ -184,7 +184,7 @@ export function LiveAnnouncerProvider({ children }: LiveAnnouncerProviderProps) 
       >
         {assertiveMessage}
       </div>
-    </LiveAnnouncerContext.Provider>
+    </LiveAnnouncerContext>
   );
 }
 

@@ -27,9 +27,9 @@ export function IntelligentUiActionProvider({
   children: ReactNode;
 }) {
   return (
-    <IntelligentUiActionContext.Provider value={handlers}>
+    <IntelligentUiActionContext value={handlers}>
       {children}
-    </IntelligentUiActionContext.Provider>
+    </IntelligentUiActionContext>
   );
 }
 

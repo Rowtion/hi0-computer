@@ -1,6 +1,5 @@
 import {
   createContext,
-  forwardRef,
   useCallback,
   useContext,
   useEffect,
@@ -13,7 +12,6 @@ import {
   type HTMLAttributes,
   type InputHTMLAttributes,
   type KeyboardEvent as ReactKeyboardEvent,
-  type MutableRefObject,
   type ReactNode,
   type Ref,
   type RefObject,
@@ -380,7 +378,7 @@ function ComboboxRoot({
   });
 
   return (
-    <ComboboxContext.Provider
+    <ComboboxContext
       value={{
         open,
         listboxId,
@@ -392,41 +390,44 @@ function ComboboxRoot({
       }}
     >
       {children}
-    </ComboboxContext.Provider>
+    </ComboboxContext>
   );
 }
 
 interface ComboboxTriggerProps
   extends Omit<ButtonHTMLAttributes<HTMLButtonElement>, 'aria-expanded' | 'aria-controls'> {
   ariaHasPopup?: ButtonHTMLAttributes<HTMLButtonElement>['aria-haspopup'];
+  ref?: Ref<HTMLButtonElement>;
 }
 
-const ComboboxTrigger = forwardRef<HTMLButtonElement, ComboboxTriggerProps>(
-  function ComboboxTrigger({ type = 'button', ariaHasPopup = 'listbox', ...props }, ref) {
-    const { open, listboxId } = useComboboxContext('Combobox.Trigger');
-    return (
-      <button
-        ref={ref}
-        type={type}
-        aria-haspopup={ariaHasPopup}
-        aria-expanded={open}
-        aria-controls={open ? listboxId : undefined}
-        {...props}
-      />
-    );
-  },
-);
+function ComboboxTrigger({
+  type = 'button',
+  ariaHasPopup = 'listbox',
+  ref,
+  ...props
+}: ComboboxTriggerProps) {
+  const { open, listboxId } = useComboboxContext('Combobox.Trigger');
+  return (
+    <button
+      ref={ref}
+      type={type}
+      aria-haspopup={ariaHasPopup}
+      aria-expanded={open}
+      aria-controls={open ? listboxId : undefined}
+      {...props}
+    />
+  );
+}
 ComboboxTrigger.displayName = 'Combobox.Trigger';
 
 type ComboboxInputProps = Omit<
   InputHTMLAttributes<HTMLInputElement>,
   'role' | 'aria-expanded' | 'aria-controls' | 'aria-activedescendant' | 'aria-autocomplete'
->;
+> & {
+  ref?: Ref<HTMLInputElement>;
+};
 
-const ComboboxInput = forwardRef<HTMLInputElement, ComboboxInputProps>(function ComboboxInput(
-  { type = 'text', onKeyDown, ...props },
-  ref,
-) {
+function ComboboxInput({ type = 'text', onKeyDown, ref, ...props }: ComboboxInputProps) {
   const { open, listboxId, activeDescendantId, handleKeyDown } =
     useComboboxContext('Combobox.Input');
   return (
@@ -447,18 +448,16 @@ const ComboboxInput = forwardRef<HTMLInputElement, ComboboxInputProps>(function 
       {...props}
     />
   );
-});
+}
 ComboboxInput.displayName = 'Combobox.Input';
 
 interface ComboboxListProps extends Omit<HTMLAttributes<HTMLDivElement>, 'role' | 'id'> {
   /** Non-empty accessible label for the listbox. */
   label: string;
+  ref?: Ref<HTMLDivElement>;
 }
 
-const ComboboxList = forwardRef<HTMLDivElement, ComboboxListProps>(function ComboboxList(
-  { label, ...props },
-  ref,
-) {
+function ComboboxList({ label, ref, ...props }: ComboboxListProps) {
   const { listboxId, open, activeIndex } = useComboboxContext('Combobox.List');
   const [listEl, setListEl] = useState<HTMLDivElement | null>(null);
   const forwardedRef = useRef(ref);
@@ -469,7 +468,7 @@ const ComboboxList = forwardRef<HTMLDivElement, ComboboxListProps>(function Comb
     if (typeof currentRef === 'function') {
       currentRef(node);
     } else if (currentRef) {
-      (currentRef as MutableRefObject<HTMLDivElement | null>).current = node;
+      currentRef.current = node;
     }
   }, []);
 
@@ -483,19 +482,24 @@ const ComboboxList = forwardRef<HTMLDivElement, ComboboxListProps>(function Comb
   return (
     <div ref={assignRef} id={listboxId} role="listbox" aria-label={accessibleLabel} {...props} />
   );
-});
+}
 ComboboxList.displayName = 'Combobox.List';
 
 interface ComboboxOptionProps
   extends Omit<ButtonHTMLAttributes<HTMLButtonElement>, 'role' | 'id' | 'aria-selected' | 'tabIndex'> {
   index: number;
   selected: boolean;
+  ref?: Ref<HTMLButtonElement>;
 }
 
-const ComboboxOption = forwardRef<HTMLButtonElement, ComboboxOptionProps>(function ComboboxOption(
-  { index, selected, type = 'button', onMouseEnter, ...props },
+function ComboboxOption({
+  index,
+  selected,
+  type = 'button',
+  onMouseEnter,
   ref,
-) {
+  ...props
+}: ComboboxOptionProps) {
   const { activeIndex, setActiveIndex, getOptionId } = useComboboxContext('Combobox.Option');
   const highlighted = index === activeIndex;
   return (
@@ -514,7 +518,7 @@ const ComboboxOption = forwardRef<HTMLButtonElement, ComboboxOptionProps>(functi
       {...props}
     />
   );
-});
+}
 ComboboxOption.displayName = 'Combobox.Option';
 
 export const Combobox = {
@@ -611,7 +615,7 @@ function assignMergedRef<T>(ref: Ref<T> | undefined, value: T | null): void {
   if (typeof ref === 'function') {
     ref(value);
   } else {
-    (ref as MutableRefObject<T | null>).current = value;
+    ref.current = value;
   }
 }
 
@@ -688,6 +692,7 @@ interface InertLayerProps extends HTMLAttributes<HTMLElement> {
   /** Optional fallback element to focus when focus is ejected from the inert subtree. */
   fallbackFocusRef?: RefObject<HTMLElement | null>;
   children?: ReactNode;
+  ref?: Ref<HTMLElement>;
 }
 
 /**
@@ -695,10 +700,14 @@ interface InertLayerProps extends HTMLAttributes<HTMLElement> {
  * Keeps mounted subtrees in the DOM for smooth transitions while excluding them
  * from keyboard focus and assistive technology when `active` is true.
  */
-export const InertLayer = forwardRef<HTMLElement, InertLayerProps>(function InertLayer(
-  { active, as: Component = 'div', fallbackFocusRef, children, ...props },
-  forwardedRef,
-) {
+export function InertLayer({
+  active,
+  as: Component = 'div',
+  fallbackFocusRef,
+  children,
+  ref: forwardedRef,
+  ...props
+}: InertLayerProps) {
   const containerRef = useRef<HTMLElement | null>(null);
   useInertSubtree(containerRef, active, { fallbackFocusRef });
 
@@ -719,4 +728,4 @@ export const InertLayer = forwardRef<HTMLElement, InertLayerProps>(function Iner
       {children}
     </Component>
   );
-});
+}
