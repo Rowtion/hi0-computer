@@ -212,6 +212,8 @@ interface UseRovingListOptions {
   initialIndex?: number;
   /** Wrap around at list boundaries (default: true). */
   loop?: boolean;
+  /** Keyboard navigation orientation (default: 'vertical'). */
+  orientation?: 'vertical' | 'horizontal';
   /** Optional deterministic prefix for generated option IDs. */
   idPrefix?: string;
   /** Optional value that resets the active index back to `initialIndex` when changed (e.g. filter query). */
@@ -220,29 +222,36 @@ interface UseRovingListOptions {
   onSelect?: (index: number) => void;
   /** Called when Escape is pressed. */
   onDismiss?: () => void;
+  /** Called when keyboard navigation moves the active index. */
+  onActiveIndexChange?: (index: number) => void;
 }
 
 interface UseRovingListResult {
   activeIndex: number;
   setActiveIndex: Dispatch<SetStateAction<number>>;
   getOptionId: (index: number) => string;
+  /** Returns roving tabIndex (`0` for the active item, `-1` for all others). */
+  getTabIndex: (index: number) => 0 | -1;
   activeDescendantId: string | undefined;
   handleKeyDown: (ev: ReactKeyboardEvent) => boolean;
 }
 
 /**
- * Shared roving active-descendant controller for searchable listboxes and comboboxes.
- * Handles ArrowDown, ArrowUp, Home, End, Enter, and Escape while generating unique option IDs.
+ * Shared roving active-descendant and roving-tabIndex controller for listboxes and comboboxes.
+ * Supports vertical (ArrowDown/ArrowUp) and horizontal (ArrowRight/ArrowLeft) orientations,
+ * Home, End, Enter, and Escape while generating unique option IDs.
  */
 export function useRovingList({
   count,
   open = true,
   initialIndex = 0,
   loop = true,
+  orientation = 'vertical',
   idPrefix,
   resetKey,
   onSelect,
   onDismiss,
+  onActiveIndexChange,
 }: UseRovingListOptions): UseRovingListResult {
   const generatedPrefix = useId();
   const prefix = idPrefix ?? generatedPrefix;
@@ -264,10 +273,19 @@ export function useRovingList({
   const getOptionId = useCallback((index: number) => `${prefix}-opt-${index}`, [prefix]);
 
   const safeIndex = count > 0 ? Math.min(Math.max(activeIndex, 0), count - 1) : -1;
+  const resolvedIndex = safeIndex >= 0 ? safeIndex : 0;
   const activeDescendantId = open && safeIndex >= 0 ? getOptionId(safeIndex) : undefined;
+
+  const getTabIndex = useCallback(
+    (index: number): 0 | -1 => (index === resolvedIndex ? 0 : -1),
+    [resolvedIndex],
+  );
 
   const handleKeyDown = useCallback(
     (ev: ReactKeyboardEvent): boolean => {
+      const nextKey = orientation === 'horizontal' ? 'ArrowRight' : 'ArrowDown';
+      const prevKey = orientation === 'horizontal' ? 'ArrowLeft' : 'ArrowUp';
+
       if (ev.key === 'Escape') {
         if (onDismiss) {
           ev.preventDefault();
@@ -277,48 +295,62 @@ export function useRovingList({
         }
         return false;
       }
-      if (ev.key === 'ArrowDown') {
+      if (ev.key === nextKey) {
         ev.preventDefault();
         if (count > 0) {
-          setActiveIndex((idx) => (loop ? (idx + 1) % count : Math.min(count - 1, idx + 1)));
+          const nextIndex = loop
+            ? (resolvedIndex + 1) % count
+            : Math.min(count - 1, resolvedIndex + 1);
+          setActiveIndex(nextIndex);
+          onActiveIndexChange?.(nextIndex);
         }
         return true;
       }
-      if (ev.key === 'ArrowUp') {
+      if (ev.key === prevKey) {
         ev.preventDefault();
         if (count > 0) {
-          setActiveIndex((idx) =>
-            loop ? (idx - 1 + count) % count : Math.max(0, idx - 1),
-          );
+          const nextIndex = loop
+            ? (resolvedIndex - 1 + count) % count
+            : Math.max(0, resolvedIndex - 1);
+          setActiveIndex(nextIndex);
+          onActiveIndexChange?.(nextIndex);
         }
         return true;
       }
       if (ev.key === 'Home') {
         ev.preventDefault();
-        if (count > 0) setActiveIndex(0);
+        if (count > 0) {
+          setActiveIndex(0);
+          onActiveIndexChange?.(0);
+        }
         return true;
       }
       if (ev.key === 'End') {
         ev.preventDefault();
-        if (count > 0) setActiveIndex(count - 1);
+        if (count > 0) {
+          const lastIndex = count - 1;
+          setActiveIndex(lastIndex);
+          onActiveIndexChange?.(lastIndex);
+        }
         return true;
       }
       if (ev.key === 'Enter' && !ev.nativeEvent.isComposing) {
         if (onSelect) {
           ev.preventDefault();
-          onSelect(safeIndex >= 0 ? safeIndex : 0);
+          onSelect(resolvedIndex);
           return true;
         }
       }
       return false;
     },
-    [count, loop, onDismiss, onSelect, safeIndex],
+    [count, loop, onActiveIndexChange, onDismiss, onSelect, orientation, resolvedIndex],
   );
 
   return {
-    activeIndex: safeIndex >= 0 ? safeIndex : 0,
+    activeIndex: resolvedIndex,
     setActiveIndex,
     getOptionId,
+    getTabIndex,
     activeDescendantId,
     handleKeyDown,
   };
@@ -399,18 +431,21 @@ function ComboboxRoot({
 interface ComboboxTriggerProps
   extends Omit<ButtonHTMLAttributes<HTMLButtonElement>, 'aria-expanded' | 'aria-controls'> {
   ariaHasPopup?: ButtonHTMLAttributes<HTMLButtonElement>['aria-haspopup'];
+  /** Optional ID of the controlled popup container (defaults to the Combobox listboxId). */
+  controlsId?: string;
 }
 
 const ComboboxTrigger = forwardRef<HTMLButtonElement, ComboboxTriggerProps>(
-  function ComboboxTrigger({ type = 'button', ariaHasPopup = 'listbox', ...props }, ref) {
+  function ComboboxTrigger({ type = 'button', ariaHasPopup = 'listbox', controlsId, ...props }, ref) {
     const { open, listboxId } = useComboboxContext('Combobox.Trigger');
+    const resolvedControlsId = controlsId ?? listboxId;
     return (
       <button
         ref={ref}
         type={type}
         aria-haspopup={ariaHasPopup}
         aria-expanded={open}
-        aria-controls={open ? listboxId : undefined}
+        aria-controls={open && resolvedControlsId ? resolvedControlsId : undefined}
         {...props}
       />
     );
@@ -418,17 +453,22 @@ const ComboboxTrigger = forwardRef<HTMLButtonElement, ComboboxTriggerProps>(
 );
 ComboboxTrigger.displayName = 'Combobox.Trigger';
 
-type ComboboxInputProps = Omit<
-  InputHTMLAttributes<HTMLInputElement>,
-  'role' | 'aria-expanded' | 'aria-controls' | 'aria-activedescendant' | 'aria-autocomplete'
->;
+interface ComboboxInputProps
+  extends Omit<
+    InputHTMLAttributes<HTMLInputElement>,
+    'role' | 'aria-expanded' | 'aria-controls' | 'aria-activedescendant' | 'aria-autocomplete'
+  > {
+  /** Optional override for aria-controls (e.g. space-separated IDs when multiple group listboxes render). */
+  controlsId?: string;
+}
 
 const ComboboxInput = forwardRef<HTMLInputElement, ComboboxInputProps>(function ComboboxInput(
-  { type = 'text', onKeyDown, ...props },
+  { type = 'text', controlsId, onKeyDown, ...props },
   ref,
 ) {
   const { open, listboxId, activeDescendantId, handleKeyDown } =
     useComboboxContext('Combobox.Input');
+  const resolvedControlsId = controlsId !== undefined ? controlsId : listboxId;
   return (
     <input
       ref={ref}
@@ -436,7 +476,7 @@ const ComboboxInput = forwardRef<HTMLInputElement, ComboboxInputProps>(function 
       role="combobox"
       aria-autocomplete="list"
       aria-expanded={open}
-      aria-controls={open ? listboxId : undefined}
+      aria-controls={open && resolvedControlsId ? resolvedControlsId : undefined}
       aria-activedescendant={activeDescendantId}
       onKeyDown={(ev) => {
         onKeyDown?.(ev);
@@ -450,13 +490,13 @@ const ComboboxInput = forwardRef<HTMLInputElement, ComboboxInputProps>(function 
 });
 ComboboxInput.displayName = 'Combobox.Input';
 
-interface ComboboxListProps extends Omit<HTMLAttributes<HTMLDivElement>, 'role' | 'id'> {
+interface ComboboxListProps extends Omit<HTMLAttributes<HTMLDivElement>, 'role'> {
   /** Non-empty accessible label for the listbox. */
   label: string;
 }
 
 const ComboboxList = forwardRef<HTMLDivElement, ComboboxListProps>(function ComboboxList(
-  { label, ...props },
+  { label, id, ...props },
   ref,
 ) {
   const { listboxId, open, activeIndex } = useComboboxContext('Combobox.List');
@@ -481,7 +521,13 @@ const ComboboxList = forwardRef<HTMLDivElement, ComboboxListProps>(function Comb
 
   const accessibleLabel = label.trim() || 'Options';
   return (
-    <div ref={assignRef} id={listboxId} role="listbox" aria-label={accessibleLabel} {...props} />
+    <div
+      ref={assignRef}
+      id={id ?? listboxId}
+      role="listbox"
+      aria-label={accessibleLabel}
+      {...props}
+    />
   );
 });
 ComboboxList.displayName = 'Combobox.List';

@@ -549,6 +549,7 @@
   "managed.sendFollowupAria": "发送追问",
   "managed.desktopCard.openAppsAria": "{{apps}} — 打开{{launchpad}}",
   "managed.modelPopover.showMoreModelsAria": "+{{count}} 个更多 {{provider}} 模型",
+  "managed.modelPopover.refreshModelsAria": "刷新 {{provider}} 模型",
   "humanCopy.connector.github": "GitHub",
   "humanCopy.connector.slack": "Slack",
   "humanCopy.connector.telegram": "Telegram",

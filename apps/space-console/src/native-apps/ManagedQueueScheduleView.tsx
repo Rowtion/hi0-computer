@@ -12,7 +12,7 @@ import {
   Trash2,
   XCircle,
 } from 'lucide-react';
-import { Button, IconButton, Input, Select, Textarea, type SelectOption } from '../ui';
+import { Button, IconButton, Input, Select, Tabs, Textarea, type SelectOption } from '../ui';
 import { useI18n } from '../i18n';
 import type {
   ManagedQueuedTask,
@@ -415,53 +415,44 @@ export function ManagedQueueScheduleView({
   const activeError = formError || lastError;
 
   return (
-    <div className="hi0-qs-view">
+    <Tabs.Root
+      value={activeTab}
+      onValueChange={(next) => {
+        setActiveTab(next as 'queue' | 'schedules');
+        setFormError(null);
+      }}
+      className="hi0-qs-view"
+    >
       <header className="hi0-qs-header">
         <div className="hi0-qs-header__titles">
           <h1 className="hi0-qs-header__title">{t('activity.queue.title')}</h1>
           <p className="hi0-qs-header__sub">{t('activity.queue.subtitle')}</p>
         </div>
         <div className="hi0-qs-header__actions">
-          <div className="hi0-qs-tabs" role="tablist" aria-label={t('activity.queue.title')}>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              role="tab"
-              aria-selected={activeTab === 'queue'}
+          <Tabs.List className="hi0-qs-tabs" aria-label={t('activity.queue.title')}>
+            <Tabs.Trigger
+              value="queue"
               className="hi0-qs-tab"
               data-active={activeTab === 'queue' ? 'true' : 'false'}
-              onClick={() => {
-                setActiveTab('queue');
-                setFormError(null);
-              }}
             >
               <Clock size={13.5} aria-hidden="true" />
               <span>{t('activity.queue.tabQueue')}</span>
               {activeQueueCount > 0 ? (
                 <span className="hi0-qs-tab__badge tabular-nums">{activeQueueCount}</span>
               ) : null}
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              role="tab"
-              aria-selected={activeTab === 'schedules'}
+            </Tabs.Trigger>
+            <Tabs.Trigger
+              value="schedules"
               className="hi0-qs-tab"
               data-active={activeTab === 'schedules' ? 'true' : 'false'}
-              onClick={() => {
-                setActiveTab('schedules');
-                setFormError(null);
-              }}
             >
               <CalendarClock size={13.5} aria-hidden="true" />
               <span>{t('activity.queue.tabSchedules')}</span>
               {activeScheduleCount > 0 ? (
                 <span className="hi0-qs-tab__badge tabular-nums">{activeScheduleCount}</span>
               ) : null}
-            </Button>
-          </div>
+            </Tabs.Trigger>
+          </Tabs.List>
 
           <IconButton
             type="button"
@@ -496,8 +487,7 @@ export function ManagedQueueScheduleView({
         </div>
       ) : null}
 
-      {activeTab === 'queue' ? (
-        <div className="hi0-qs-body">
+      <Tabs.Content value="queue" className="hi0-qs-body">
           <form className="hi0-qs-form" onSubmit={(ev) => void handleEnqueueSubmit(ev)}>
             <div className="hi0-qs-form__head">
               <span className="hi0-qs-form__title">{t('activity.queue.form.addTitle')}</span>
@@ -729,9 +719,9 @@ export function ManagedQueueScheduleView({
               })}
             </div>
           )}
-        </div>
-      ) : (
-        <div className="hi0-qs-body">
+      </Tabs.Content>
+
+      <Tabs.Content value="schedules" className="hi0-qs-body">
           <form className="hi0-qs-form" onSubmit={(ev) => void handleScheduleSubmit(ev)}>
             <div className="hi0-qs-form__head">
               <span className="hi0-qs-form__title">
@@ -1028,8 +1018,7 @@ export function ManagedQueueScheduleView({
               })}
             </div>
           )}
-        </div>
-      )}
-    </div>
+      </Tabs.Content>
+    </Tabs.Root>
   );
 }

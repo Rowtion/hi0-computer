@@ -12,7 +12,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { Button, Tooltip } from '../ui';
+import { Button, StatusBadge, Tabs, Tooltip, VisuallyHidden } from '../ui';
 import type { QuickLookOriginRect } from '../components/quick-look-helpers';
 import { ManagedSessionDetailView } from '../managed-agent/ManagedSessionDetailView';
 import { useManagedAgent } from '../managed-agent/useManagedAgent';
@@ -36,7 +36,6 @@ import {
 } from '../agent-island';
 import { OutputFileIcon } from '../components/OutputFileIcon';
 import { OutputThumbnail } from '../components/OutputThumbnail';
-import { StatusBadge, VisuallyHidden } from '../ui';
 import { useI18n } from '../i18n';
 import { formatActivitySummary } from '../lib/activity-summary';
 import { useKeyedCopyFeedback } from '../lib/clipboard';
@@ -966,6 +965,82 @@ export function Hi0ActivityApp({
     </button>
   );
 
+  const historicalTasksNode =
+    groupedSessions.length > 0 ? (
+      groupedSessions.map((group) => (
+        <div key={group.id} className="hi0-act-rail__bucket">
+          {!railCollapsed ? (
+            <div className="hi0-act-rail__bucket-label">{group.label}</div>
+          ) : null}
+          {group.items.map(({ sess, displayTitle, linkedOutputs }) => {
+            const isLive =
+              sess.status === 'running' ||
+              sess.status === 'waiting_question' ||
+              sess.status === 'waiting_human';
+            const isActive = !galleryViewActive && !queueViewActive && managedViewId === sess.id;
+            const clock = formatClockTime(sess.updatedAt || sess.createdAt, false);
+            const statusKey = isLive
+              ? 'running'
+              : sess.status === 'error'
+                ? 'error'
+                : linkedOutputs.length > 0
+                  ? 'delivered'
+                  : 'idle';
+
+            return (
+              <button
+                key={`task-${sess.id}`}
+                type="button"
+                className="hi0-act-task-row"
+                data-active={isActive ? 'true' : 'false'}
+                title={railCollapsed ? displayTitle : undefined}
+                aria-current={isActive ? 'page' : undefined}
+                onClick={() => {
+                  setGalleryViewActive(false);
+                  setQueueViewActive(false);
+                  setManagedViewId(sess.id);
+                  void managed.selectSession(sess.id);
+                }}
+              >
+                {isActive ? (
+                  <m.span
+                    layoutId="hi0-act-rail-active-pill"
+                    className="hi0-act-rail__pill"
+                    transition={reducedMotion ? { duration: 0 } : PILL_SPRING}
+                    aria-hidden="true"
+                  />
+                ) : null}
+
+                <span className="hi0-act-task-row__dot-wrap" aria-hidden="true">
+                  <span className="hi0-act-task-row__dot" data-status={statusKey} />
+                </span>
+
+                {!railCollapsed ? (
+                  <span className="hi0-act-task-row__content">
+                    <span className="hi0-act-task-row__title">{displayTitle}</span>
+                    <span className="hi0-act-task-row__sub">
+                      {clock ? <span>{clock}</span> : null}
+                      {linkedOutputs.length > 0 ? (
+                        <span className="hi0-act-task-row__outs tabular-nums">
+                          {tp('activity.run.deliverables', linkedOutputs.length)}
+                        </span>
+                      ) : null}
+                    </span>
+                  </span>
+                ) : null}
+              </button>
+            );
+          })}
+        </div>
+      ))
+    ) : !railCollapsed ? (
+      <div className="hi0-act-rail__empty">
+        {searchQuery.trim()
+          ? t('activity.historyPanel.noMatch')
+          : t('activity.historyPanel.emptyTasks')}
+      </div>
+    ) : null;
+
   return (
     <div ref={shellRef} className="hi0-act-shell" data-collapsed={railCollapsed}>
       <m.aside
@@ -975,6 +1050,11 @@ export function Hi0ActivityApp({
         animate={{ width: railCollapsed ? 56 : 268 }}
         transition={reducedMotion ? { duration: 0 } : RAIL_SPRING}
       >
+        <Tabs.Root
+          value={taskFilter}
+          onValueChange={(next) => setTaskFilter(next as 'tasks' | 'all')}
+          className="hi0-act-rail__tabs"
+        >
         {!railCollapsed ? (
           <div className="hi0-act-rail__controls">
             <div className="hi0-act-rail__search">
@@ -1001,14 +1081,14 @@ export function Hi0ActivityApp({
             </div>
 
             <div className="hi0-act-rail__filter-bar">
-              <div className="hi0-act-rail__seg" role="tablist">
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={taskFilter === 'tasks'}
+              <Tabs.List
+                className="hi0-act-rail__seg"
+                aria-label={t('activity.historyPanel.filterAria')}
+              >
+                <Tabs.Trigger
+                  value="tasks"
                   className="hi0-act-rail__seg-btn"
                   data-active={taskFilter === 'tasks' ? 'true' : 'false'}
-                  onClick={() => setTaskFilter('tasks')}
                 >
                   <span>{t('activity.historyPanel.filterTasks')}</span>
                   {substantiveCount > 0 ? (
@@ -1016,14 +1096,11 @@ export function Hi0ActivityApp({
                       {substantiveCount}
                     </span>
                   ) : null}
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={taskFilter === 'all'}
+                </Tabs.Trigger>
+                <Tabs.Trigger
+                  value="all"
                   className="hi0-act-rail__seg-btn"
                   data-active={taskFilter === 'all' ? 'true' : 'false'}
-                  onClick={() => setTaskFilter('all')}
                 >
                   <span>{t('activity.historyPanel.filterAll')}</span>
                   {enrichedSessions.length > 0 ? (
@@ -1031,8 +1108,8 @@ export function Hi0ActivityApp({
                       {enrichedSessions.length}
                     </span>
                   ) : null}
-                </button>
-              </div>
+                </Tabs.Trigger>
+              </Tabs.List>
 
               <Tooltip content={t('activity.managed.newSession')}>
                 <button
@@ -1077,80 +1154,13 @@ export function Hi0ActivityApp({
             <div className="hi0-act-rail__divider" aria-hidden="true" />
 
             {/* Grouped Historical Tasks (Built-in Agent Sessions) */}
-            {groupedSessions.length > 0 ? (
-              groupedSessions.map((group) => (
-                <div key={group.id} className="hi0-act-rail__bucket">
-                  {!railCollapsed ? (
-                    <div className="hi0-act-rail__bucket-label">{group.label}</div>
-                  ) : null}
-                  {group.items.map(({ sess, displayTitle, linkedOutputs }) => {
-                    const isLive =
-                      sess.status === 'running' ||
-                      sess.status === 'waiting_question' ||
-                      sess.status === 'waiting_human';
-                    const isActive = !galleryViewActive && !queueViewActive && managedViewId === sess.id;
-                    const clock = formatClockTime(sess.updatedAt || sess.createdAt, false);
-                    const statusKey = isLive
-                      ? 'running'
-                      : sess.status === 'error'
-                        ? 'error'
-                        : linkedOutputs.length > 0
-                          ? 'delivered'
-                          : 'idle';
-
-                    return (
-                      <button
-                        key={`task-${sess.id}`}
-                        type="button"
-                        className="hi0-act-task-row"
-                        data-active={isActive ? 'true' : 'false'}
-                        title={railCollapsed ? displayTitle : undefined}
-                        aria-current={isActive ? 'page' : undefined}
-                        onClick={() => {
-                          setGalleryViewActive(false);
-                          setQueueViewActive(false);
-                          setManagedViewId(sess.id);
-                          void managed.selectSession(sess.id);
-                        }}
-                      >
-                        {isActive ? (
-                          <m.span
-                            layoutId="hi0-act-rail-active-pill"
-                            className="hi0-act-rail__pill"
-                            transition={reducedMotion ? { duration: 0 } : PILL_SPRING}
-                            aria-hidden="true"
-                          />
-                        ) : null}
-
-                        <span className="hi0-act-task-row__dot-wrap" aria-hidden="true">
-                          <span className="hi0-act-task-row__dot" data-status={statusKey} />
-                        </span>
-
-                        {!railCollapsed ? (
-                          <span className="hi0-act-task-row__content">
-                            <span className="hi0-act-task-row__title">{displayTitle}</span>
-                            <span className="hi0-act-task-row__sub">
-                              {clock ? <span>{clock}</span> : null}
-                              {linkedOutputs.length > 0 ? (
-                                <span className="hi0-act-task-row__outs tabular-nums">
-                                  {tp('activity.run.deliverables', linkedOutputs.length)}
-                                </span>
-                              ) : null}
-                            </span>
-                          </span>
-                        ) : null}
-                      </button>
-                    );
-                  })}
-                </div>
-              ))
-            ) : !railCollapsed ? (
-              <div className="hi0-act-rail__empty">
-                {searchQuery.trim()
-                  ? t('activity.historyPanel.noMatch')
-                  : t('activity.historyPanel.emptyTasks')}
-              </div>
-            ) : null}
+            {!railCollapsed ? (
+              <Tabs.Content value={taskFilter} className="hi0-act-rail__tasks-panel">
+                {historicalTasksNode}
+              </Tabs.Content>
+            ) : (
+              historicalTasksNode
+            )}
 
             {/* External MCP Agent Execution Runs */}
             {hasExternalSection ? (
@@ -1197,6 +1207,7 @@ export function Hi0ActivityApp({
             ) : null}
           </nav>
         </LayoutGroup>
+        </Tabs.Root>
       </m.aside>
 
       <section

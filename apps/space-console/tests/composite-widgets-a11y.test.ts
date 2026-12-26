@@ -494,6 +494,210 @@ test('SpatialDeliverableCard, DesktopWidgetLayer, and Hi0BrowserWindow use Arc D
   assert.doesNotMatch(browserSrc, /<div[^>]*role="menu"/, 'Hi0BrowserWindow must not render hand-rolled role="menu"');
 });
 
+test('ManagedQueueScheduleView and Hi0ActivityApp use Arc Tabs with tablist aria-label, aria-controls, and tabpanels', async () => {
+  const queueSrc = readFileSync(
+    resolve(consoleRoot, 'src/native-apps/ManagedQueueScheduleView.tsx'),
+    'utf8',
+  );
+  assert.match(queueSrc, /<Tabs\.Root\b/);
+  assert.match(queueSrc, /<Tabs\.List\b/);
+  assert.match(queueSrc, /<Tabs\.Trigger\b/);
+  assert.match(queueSrc, /<Tabs\.Content\b[^>]*value="queue"/);
+  assert.match(queueSrc, /<Tabs\.Content\b[^>]*value="schedules"/);
+  assert.doesNotMatch(queueSrc, /role="tablist"/, 'ManagedQueueScheduleView must not hand-roll role="tablist"');
+
+  const activitySrc = readFileSync(
+    resolve(consoleRoot, 'src/native-apps/Hi0ActivityApp.tsx'),
+    'utf8',
+  );
+  assert.match(activitySrc, /<Tabs\.Root\b/);
+  assert.match(activitySrc, /<Tabs\.List\b[\s\S]*?aria-label=/);
+  assert.match(activitySrc, /<Tabs\.Trigger\b[^>]*value="tasks"/);
+  assert.match(activitySrc, /<Tabs\.Trigger\b[^>]*value="all"/);
+  assert.match(activitySrc, /<Tabs\.Content\b/);
+  assert.doesNotMatch(activitySrc, /role="tablist"/, 'Hi0ActivityApp must not hand-roll role="tablist"');
+
+  const { ManagedQueueScheduleView } = await import('../src/native-apps/ManagedQueueScheduleView');
+  const queueHtml = renderToStaticMarkup(
+    React.createElement(ManagedQueueScheduleView, {
+      queuedTasks: [],
+      schedules: [],
+      blockedByHumanLock: false,
+      lastError: null,
+      onRefresh: async () => undefined,
+      onEnqueueTask: async () => null,
+      onUpdateQueuedTask: async () => null,
+      onDeleteQueuedTask: async () => true,
+      onCreateSchedule: async () => null,
+      onUpdateSchedule: async () => null,
+      onDeleteSchedule: async () => true,
+    }),
+  );
+  assert.match(queueHtml, /role="tablist"[^>]*aria-label="[^"]+"/);
+  assert.match(queueHtml, /role="tab"[^>]*aria-controls="[^"]+"/);
+  assert.match(queueHtml, /role="tabpanel"/);
+
+  const { Hi0ActivityApp } = await import('../src/native-apps/Hi0ActivityApp');
+  const activityHtml = renderToStaticMarkup(
+    React.createElement(Hi0ActivityApp, {
+      entries: [],
+      recentOutputs: [],
+      onOpenOutput: () => undefined,
+    }),
+  );
+  assert.match(activityHtml, /role="tablist"[^>]*aria-label="[^"]+"/);
+  assert.match(activityHtml, /role="tab"[^>]*aria-controls="[^"]+"/);
+  assert.match(activityHtml, /role="tabpanel"/);
+});
+
+test('StageModelPopover links trigger controlsId to OverlayDialog and renders provider controls outside role="listbox"', () => {
+  const popoverSrc = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/StageModelPopover.tsx'),
+    'utf8',
+  );
+  assert.match(popoverSrc, /<OverlayDialog[\s\S]{0,120}id=\{dialogId\}/);
+  assert.match(
+    popoverSrc,
+    /<Combobox\.Trigger[\s\S]{0,180}ariaHasPopup="dialog"[\s\S]{0,120}controlsId=\{dialogId\}/,
+  );
+  assert.match(popoverSrc, /managed\.modelPopover\.refreshModelsAria/);
+  const listBlocks = popoverSrc.match(/<Combobox\.List\b[\s\S]*?<\/Combobox\.List>/g) ?? [];
+  assert.ok(listBlocks.length > 0, 'StageModelPopover must render Combobox.List');
+  for (const block of listBlocks) {
+    assert.doesNotMatch(
+      block,
+      /<(?:DisclosureButton|ChromeButton)\b/,
+      'Interactive provider buttons must render outside Combobox.List (role="listbox")',
+    );
+  }
+});
+
+test('StepReplayModal uses horizontal useRovingList, distinct filmstrip label, descriptive option names, and :focus-visible styling', async () => {
+  const modalSrc = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/StepReplayModal.tsx'),
+    'utf8',
+  );
+  assert.match(modalSrc, /useRovingList\(/);
+  assert.match(modalSrc, /orientation:\s*'horizontal'/);
+  assert.match(modalSrc, /activity\.managed\.replayFilmstripAria/);
+  assert.match(modalSrc, /activity\.managed\.replayThumbAria/);
+
+  const cssSrc = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/managed-session-view.css'),
+    'utf8',
+  );
+  assert.match(
+    cssSrc,
+    /\.hi0-msess-replay__thumb:focus-visible\s*\{[\s\S]*?outline\s*:/,
+    '.hi0-msess-replay__thumb must define :focus-visible outline styling',
+  );
+
+  const { StepReplayModal } = await import('../src/managed-agent/StepReplayModal');
+  const now = Date.now();
+  const makeFrame = (idx: number, actionLabel: string) => ({
+    key: `frame-${idx}`,
+    sessionId: 'sess-1',
+    frameIndex: idx,
+    imageUrl: `data:image/png;base64,AAAA`,
+    screenshot: {
+      id: `art-${idx}`,
+      filename: `step-${idx}.png`,
+      mimeType: 'image/png',
+      bytes: 128,
+      capturedAt: now + idx * 1000,
+    },
+    trace: {
+      id: `trace-${idx}`,
+      callId: `call-${idx}`,
+      toolName: 'hi0_execute',
+      status: 'completed' as const,
+      startedAt: now + idx * 1000,
+      endedAt: now + idx * 1000 + 250,
+    },
+    parsed: {
+      toolName: 'hi0_execute',
+      actionLabel,
+      summary: `Step ${idx + 1}`,
+      inputBlock: '',
+      outputBlock: '',
+      producedOutputs: [],
+    },
+  });
+  const html = renderToStaticMarkup(
+    React.createElement(StepReplayModal, {
+      open: true,
+      onOpenChange: () => undefined,
+      sessionTitle: 'Deploy check',
+      frames: [
+        makeFrame(0, 'Run command'),
+        makeFrame(1, 'Open browser'),
+        makeFrame(2, 'Publish output'),
+      ],
+      initialIndex: 1,
+    }),
+  );
+
+  const sliderLabelMatch = html.match(/role="slider"[^>]*aria-label="([^"]+)"/);
+  const listboxLabelMatch = html.match(/role="listbox"[^>]*aria-label="([^"]+)"/);
+  assert.ok(sliderLabelMatch?.[1], 'Expected slider aria-label');
+  assert.ok(listboxLabelMatch?.[1], 'Expected listbox aria-label');
+  assert.notEqual(
+    listboxLabelMatch[1],
+    sliderLabelMatch[1],
+    'Filmstrip listbox must use a distinct aria-label from the slider scrubber',
+  );
+
+  const optionTabZero = html.match(/role="option"[^>]*tabIndex="0"/gi) ?? [];
+  const optionTabNeg = html.match(/role="option"[^>]*tabIndex="-1"/gi) ?? [];
+  assert.equal(optionTabZero.length, 1, 'Exactly one filmstrip option must have tabIndex="0"');
+  assert.equal(optionTabNeg.length, 2, 'Non-selected filmstrip options must have tabIndex="-1"');
+  assert.match(html, /role="option"[^>]*aria-label="[^"]*1[^"]*Run command"/);
+  assert.match(html, /role="option"[^>]*aria-label="[^"]*2[^"]*Open browser"/);
+});
+
+test('StageAudioControl keeps static mute label with aria-pressed and exposes ducked status via StatusBadge', async () => {
+  const { StageAudioControl } = await import('../src/components/StageAudioControl');
+
+  const activeHtml = renderToStaticMarkup(
+    React.createElement(StageAudioControl, {
+      volume: 0.7,
+      muted: false,
+      ducked: false,
+      unlocked: true,
+      onToggleMute: () => undefined,
+      onVolumeChange: () => undefined,
+    }),
+  );
+  const mutedDuckedHtml = renderToStaticMarkup(
+    React.createElement(StageAudioControl, {
+      volume: 0.7,
+      muted: true,
+      ducked: true,
+      unlocked: true,
+      onToggleMute: () => undefined,
+      onVolumeChange: () => undefined,
+    }),
+  );
+
+  const activeLabel = activeHtml.match(/class="hi0-stage-audio-btn"[^>]*aria-label="([^"]+)"/)?.[1];
+  const mutedLabel = mutedDuckedHtml.match(/class="hi0-stage-audio-btn"[^>]*aria-label="([^"]+)"/)?.[1];
+  assert.ok(activeLabel && mutedLabel, 'Mute toggle button must expose aria-label');
+  assert.equal(mutedLabel, activeLabel, 'Mute toggle button aria-label must stay static when pressed');
+  assert.match(activeHtml, /aria-pressed="false"[^>]*class="hi0-stage-audio-btn"/);
+  assert.match(mutedDuckedHtml, /aria-pressed="true"[^>]*class="hi0-stage-audio-btn"/);
+
+  assert.match(
+    mutedDuckedHtml,
+    /role="status"[^>]*class="hi0-stage-audio-ducked-dot"[^>]*><span class="hi0-sr-only">[^<]+<\/span><\/span>/,
+    'Ducked state must render StatusBadge with role="status" and localized screen-reader text',
+  );
+  assert.doesNotMatch(
+    mutedDuckedHtml,
+    /class="hi0-stage-audio-ducked-dot"[^>]*aria-hidden="true"/,
+    'Ducked status indicator must not be hidden from assistive technology',
+  );
+});
+
 function findChromeBinary(): string | null {
   const candidates = [
     process.env.CHROME_BIN,
@@ -656,11 +860,42 @@ import { OutputsGalleryView } from '/src/native-apps/OutputsGalleryView.tsx';
 import { OnboardingByokBrainForm } from '/src/onboarding/OnboardingByokBrainForm.tsx';
 import { ModelPickerCombobox } from '/src/settings/ModelPickerCombobox.tsx';
 import { StageModelPopover } from '/src/managed-agent/StageModelPopover.tsx';
+import { ManagedQueueScheduleView } from '/src/native-apps/ManagedQueueScheduleView.tsx';
+import { StepReplayModal } from '/src/managed-agent/StepReplayModal.tsx';
+import { StageAudioControl } from '/src/components/StageAudioControl.tsx';
 
 function CompositeHarness() {
   const [pickerModel, setPickerModel] = useState('gpt-5');
-  const [stageModel, setStageModel] = useState('gpt-5');
   const [slotMode, setSlotMode] = useState('files');
+  const [replayOpen, setReplayOpen] = useState(false);
+  const [audioMuted, setAudioMuted] = useState(false);
+
+  const replayFrames = [
+    {
+      key: 'f0',
+      frameIndex: 0,
+      imageUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=',
+      screenshot: { artifactId: 'a0', toolName: 'hi0_execute', capturedAt: 1768003200000 },
+      trace: { id: 't0', toolName: 'hi0_execute', status: 'completed', startedAt: 1768003200000, endedAt: 1768003200200 },
+      parsed: { actionLabel: 'Run command', summary: 'Step 1', category: 'command' },
+    },
+    {
+      key: 'f1',
+      frameIndex: 1,
+      imageUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=',
+      screenshot: { artifactId: 'a1', toolName: 'hi0_execute', capturedAt: 1768003201000 },
+      trace: { id: 't1', toolName: 'hi0_execute', status: 'completed', startedAt: 1768003201000, endedAt: 1768003201300 },
+      parsed: { actionLabel: 'Inspect page', summary: 'Step 2', category: 'browser' },
+    },
+    {
+      key: 'f2',
+      frameIndex: 2,
+      imageUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=',
+      screenshot: { artifactId: 'a2', toolName: 'hi0_execute', capturedAt: 1768003202000 },
+      trace: { id: 't2', toolName: 'hi0_execute', status: 'completed', startedAt: 1768003202000, endedAt: 1768003202400 },
+      parsed: { actionLabel: 'Publish output', summary: 'Step 3', category: 'output' },
+    },
+  ];
 
   return (
     <div id="composite-harness">
@@ -715,6 +950,48 @@ function CompositeHarness() {
         </DropdownMenu.Root>
         <div id="slot-selected">{slotMode}</div>
       </section>
+
+      <section id="sec-queue-tabs">
+        <ManagedQueueScheduleView
+          queuedTasks={[]}
+          schedules={[]}
+          blockedByHumanLock={false}
+          lastError={null}
+          onRefresh={async () => undefined}
+          onEnqueueTask={async () => ({ ok: true })}
+          onCancelTask={async () => ({ ok: true })}
+          onDeleteTask={async () => ({ ok: true })}
+          onCreateSchedule={async () => ({ ok: true })}
+          onUpdateSchedule={async () => ({ ok: true })}
+          onToggleSchedule={async () => ({ ok: true })}
+          onRunScheduleNow={async () => ({ ok: true })}
+          onDeleteSchedule={async () => ({ ok: true })}
+        />
+      </section>
+
+      <section id="sec-stage-audio">
+        <StageAudioControl
+          volume={0.6}
+          muted={audioMuted}
+          ducked={true}
+          unlocked={true}
+          onToggleMute={() => setAudioMuted((prev) => !prev)}
+          onVolumeChange={() => undefined}
+        />
+      </section>
+
+      <section id="sec-replay">
+        <button id="open-replay-btn" type="button" onClick={() => setReplayOpen(true)}>
+          Open Replay
+        </button>
+        <StepReplayModal
+          open={replayOpen}
+          onOpenChange={setReplayOpen}
+          sessionTitle="Verification Replay"
+          frames={replayFrames}
+          initialIndex={0}
+        />
+      </section>
     </div>
   );
 }
@@ -734,6 +1011,9 @@ createRoot(document.getElementById('root')).render(<CompositeHarness />);
         'src/onboarding/OnboardingByokBrainForm.tsx',
         'src/settings/ModelPickerCombobox.tsx',
         'src/managed-agent/StageModelPopover.tsx',
+        'src/native-apps/ManagedQueueScheduleView.tsx',
+        'src/managed-agent/StepReplayModal.tsx',
+        'src/components/StageAudioControl.tsx',
       ],
     },
     server: {
@@ -961,23 +1241,51 @@ createRoot(document.getElementById('root')).render(<CompositeHarness />);
     assert.equal(afterPickerSelect.selected, 'gemini-2.5-pro');
     assert.equal(afterPickerSelect.listboxOpen, false);
 
-    // 4. StageModelPopover: open, combobox input wired to listbox, Escape restores focus to trigger
+    // 4. StageModelPopover: open, trigger controlsId matches dialog ID, zero buttons inside listbox, Escape restores focus
     await cdp.eval(`document.querySelector('#sec-stage-popover [data-action="stage-model-trigger"]').click()`);
     const stageOpened = await waitFor(
       () =>
-        cdp!.eval<{ hasListbox: boolean; inputControls: string | null; listboxId: string | null }>(`(() => {
+        cdp!.eval<{
+          hasListbox: boolean;
+          inputControls: string | null;
+          listboxId: string | null;
+          triggerPopup: string | null;
+          triggerControls: string | null;
+          dialogId: string | null;
+          nestedButtonsInListbox: number;
+        }>(`(() => {
+          const trig = document.querySelector('#sec-stage-popover [data-action="stage-model-trigger"]');
+          const dlg = document.querySelector('.hi0-stmp__popover[role="dialog"]');
           const inp = document.querySelector('.hi0-stmp__popover input[role="combobox"]');
           const lb = document.querySelector('.hi0-stmp__popover [role="listbox"]');
+          const nestedBtns = Array.from(
+            document.querySelectorAll('.hi0-stmp__popover [role="listbox"] button:not([role="option"])'),
+          ).length;
           return {
             hasListbox: Boolean(lb),
             inputControls: inp?.getAttribute('aria-controls') ?? null,
             listboxId: lb?.id ?? null,
+            triggerPopup: trig?.getAttribute('aria-haspopup') ?? null,
+            triggerControls: trig?.getAttribute('aria-controls') ?? null,
+            dialogId: dlg?.id ?? null,
+            nestedButtonsInListbox: nestedBtns,
           };
         })()`),
-      (s) => s.hasListbox && Boolean(s.listboxId),
+      (s) => s.hasListbox && Boolean(s.listboxId) && Boolean(s.dialogId),
     );
     assert.equal(stageOpened.hasListbox, true);
     assert.equal(stageOpened.inputControls, stageOpened.listboxId);
+    assert.equal(stageOpened.triggerPopup, 'dialog');
+    assert.equal(
+      stageOpened.triggerControls,
+      stageOpened.dialogId,
+      'StageModelPopover trigger aria-controls must match the open role="dialog" container ID',
+    );
+    assert.equal(
+      stageOpened.nestedButtonsInListbox,
+      0,
+      'StageModelPopover must not nest non-option interactive buttons inside role="listbox"',
+    );
     await cdp.pressKey('Escape');
     const afterStageEsc = await waitFor(
       () =>
@@ -990,7 +1298,140 @@ createRoot(document.getElementById('root')).render(<CompositeHarness />);
     assert.equal(afterStageEsc.listboxOpen, false);
     assert.equal(afterStageEsc.activeAction, 'stage-model-trigger', 'Escape must close StageModelPopover and restore focus to trigger');
 
-    // 5. Arc DropdownMenu with RadioGroup/RadioItem: ArrowDown, End, Escape restores focus
+    // 5. ManagedQueueScheduleView: Arc Tabs arrow-key navigation, roving tabIndex, and linked tabpanel
+    await cdp.eval(`document.querySelector('#sec-queue-tabs [role="tab"][aria-selected="true"]').focus()`);
+    await cdp.pressKey('ArrowRight');
+    const queueTabState = await waitFor(
+      () =>
+        cdp!.eval<{
+          selectedCount: number;
+          tabZeroCount: number;
+          activeControls: string | null;
+          panelMatches: boolean;
+        }>(`(() => {
+          const tabs = Array.from(document.querySelectorAll('#sec-queue-tabs [role="tab"]'));
+          const active = tabs.find((el) => el.getAttribute('aria-selected') === 'true');
+          const controls = active?.getAttribute('aria-controls') ?? null;
+          const panel = controls ? document.getElementById(controls) : null;
+          return {
+            selectedCount: tabs.filter((el) => el.getAttribute('aria-selected') === 'true').length,
+            tabZeroCount: tabs.filter((el) => el.getAttribute('tabindex') === '0').length,
+            activeControls: controls,
+            panelMatches: Boolean(
+              panel &&
+                panel.getAttribute('role') === 'tabpanel' &&
+                !panel.hasAttribute('hidden') &&
+                panel.getAttribute('aria-labelledby') === active?.id,
+            ),
+          };
+        })()`),
+      (s) => s.selectedCount === 1 && s.tabZeroCount === 1 && s.panelMatches,
+    );
+    assert.equal(queueTabState.selectedCount, 1);
+    assert.equal(queueTabState.tabZeroCount, 1);
+    assert.equal(queueTabState.panelMatches, true, 'ManagedQueueScheduleView active tab must link to visible role="tabpanel"');
+
+    // 6. StageAudioControl: static mute label with aria-pressed toggle and visible status role when ducked
+    const audioBefore = await cdp.eval<{ label: string | null; pressed: string | null; duckedStatus: string | null }>(`(() => {
+      const btn = document.querySelector('#sec-stage-audio .hi0-stage-audio-btn');
+      const status = document.querySelector('#sec-stage-audio [role="status"]');
+      return {
+        label: btn?.getAttribute('aria-label') ?? null,
+        pressed: btn?.getAttribute('aria-pressed') ?? null,
+        duckedStatus: status?.textContent?.trim() ?? null,
+      };
+    })()`);
+    assert.equal(audioBefore.pressed, 'false');
+    assert.ok(audioBefore.label && audioBefore.label.length > 0);
+    assert.ok(audioBefore.duckedStatus && audioBefore.duckedStatus.length > 0, 'Ducked status must expose text in role="status"');
+    await cdp.eval(`document.querySelector('#sec-stage-audio .hi0-stage-audio-btn').click()`);
+    const audioAfter = await waitFor(
+      () =>
+        cdp!.eval<{ label: string | null; pressed: string | null }>(`(() => {
+          const btn = document.querySelector('#sec-stage-audio .hi0-stage-audio-btn');
+          return {
+            label: btn?.getAttribute('aria-label') ?? null,
+            pressed: btn?.getAttribute('aria-pressed') ?? null,
+          };
+        })()`),
+      (s) => s.pressed === 'true',
+    );
+    assert.equal(audioAfter.pressed, 'true');
+    assert.equal(audioAfter.label, audioBefore.label, 'StageAudioControl mute button label must remain static');
+
+    // 7. StepReplayModal: horizontal roving tabIndex, ArrowRight/End/Home navigation, and distinct filmstrip label
+    await cdp.eval(`document.getElementById('open-replay-btn').click()`);
+    const replayInitial = await waitFor(
+      () =>
+        cdp!.eval<{
+          listboxLabel: string | null;
+          sliderLabel: string | null;
+          tabZeroCount: number;
+          selectedIdx: string | null;
+        }>(`(() => {
+          const lb = document.querySelector('.hi0-msess-replay__filmstrip[role="listbox"]');
+          const slider = document.querySelector('.hi0-msess-replay__scrubber-track[role="slider"]');
+          const opts = lb ? Array.from(lb.querySelectorAll('[role="option"]')) : [];
+          const selected = opts.find((o) => o.getAttribute('aria-selected') === 'true');
+          return {
+            listboxLabel: lb?.getAttribute('aria-label') ?? null,
+            sliderLabel: slider?.getAttribute('aria-label') ?? null,
+            tabZeroCount: opts.filter((o) => o.getAttribute('tabindex') === '0').length,
+            selectedIdx: selected?.getAttribute('data-frame-index') ?? null,
+          };
+        })()`),
+      (s) => Boolean(s.listboxLabel) && s.tabZeroCount === 1 && s.selectedIdx === '0',
+    );
+    assert.notEqual(replayInitial.listboxLabel, replayInitial.sliderLabel);
+    assert.equal(replayInitial.tabZeroCount, 1);
+
+    await cdp.eval(`document.querySelector('.hi0-msess-replay__filmstrip [role="option"][tabindex="0"]').focus()`);
+    await cdp.pressKey('ArrowRight');
+    const replayAfterRight = await waitFor(
+      () =>
+        cdp!.eval<{ focusedIdx: string | null; selectedIdx: string | null; tabZeroCount: number }>(`(() => {
+          const opts = Array.from(document.querySelectorAll('.hi0-msess-replay__filmstrip [role="option"]'));
+          const selected = opts.find((o) => o.getAttribute('aria-selected') === 'true');
+          return {
+            focusedIdx: document.activeElement?.getAttribute('data-frame-index') ?? null,
+            selectedIdx: selected?.getAttribute('data-frame-index') ?? null,
+            tabZeroCount: opts.filter((o) => o.getAttribute('tabindex') === '0').length,
+          };
+        })()`),
+      (s) => s.focusedIdx === '1' && s.selectedIdx === '1' && s.tabZeroCount === 1,
+    );
+    assert.equal(replayAfterRight.focusedIdx, '1', 'ArrowRight must move DOM focus to next filmstrip thumbnail');
+    assert.equal(replayAfterRight.selectedIdx, '1');
+
+    await cdp.pressKey('End');
+    const replayAfterEnd = await waitFor(
+      () =>
+        cdp!.eval<{ focusedIdx: string | null; selectedIdx: string | null }>(`({
+          focusedIdx: document.activeElement?.getAttribute('data-frame-index') ?? null,
+          selectedIdx: document.querySelector('.hi0-msess-replay__filmstrip [role="option"][aria-selected="true"]')?.getAttribute('data-frame-index') ?? null,
+        })`),
+      (s) => s.focusedIdx === '2' && s.selectedIdx === '2',
+    );
+    assert.equal(replayAfterEnd.focusedIdx, '2', 'End must move focus to last filmstrip thumbnail');
+
+    await cdp.pressKey('Home');
+    const replayAfterHome = await waitFor(
+      () =>
+        cdp!.eval<{ focusedIdx: string | null; selectedIdx: string | null }>(`({
+          focusedIdx: document.activeElement?.getAttribute('data-frame-index') ?? null,
+          selectedIdx: document.querySelector('.hi0-msess-replay__filmstrip [role="option"][aria-selected="true"]')?.getAttribute('data-frame-index') ?? null,
+        })`),
+      (s) => s.focusedIdx === '0' && s.selectedIdx === '0',
+    );
+    assert.equal(replayAfterHome.focusedIdx, '0', 'Home must move focus back to first filmstrip thumbnail');
+
+    await cdp.pressKey('Escape');
+    await waitFor(
+      () => cdp!.eval<boolean>(`!document.querySelector('.hi0-msess-replay__filmstrip')`),
+      Boolean,
+    );
+
+    // 8. Arc DropdownMenu with RadioGroup/RadioItem: ArrowDown, End, Escape restores focus
     await cdp.eval(`(() => { const b = document.getElementById('slot-trigger'); b.focus(); b.click(); })()`);
     await cdp.pressKey('ArrowDown');
     const menuOpened = await waitFor(
