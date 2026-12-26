@@ -1968,3 +1968,136 @@ test('DesktopWindowsCard & foreground wallpaper blur: dark-obsidian M3 parked ca
   assert.doesNotMatch(cardCss, /backdrop-filter\s*:\s*[^;]*blur\s*\(/i);
   assert.doesNotMatch(cardCss, /#[0-9a-fA-F]{3,8}\b/);
 });
+
+test('ActivitySidebar merges multi-turn historical phases chronologically so earlier browser steps remain visible alongside final write_file turn', async () => {
+  const { selectActivityTaskCards } = await import('../src/managed-agent/activity-sidebar-store');
+  const { ActivityTimeline } = await import('../src/agent-island/ActivityTimeline');
+  const now = Date.now();
+
+  const cards = selectActivityTaskCards({
+    sessions: [
+      {
+        id: 'sess_hn',
+        agentId: 'default',
+        title: '打开 HN 并保存 hn-top3.md',
+        status: 'idle',
+        provider: 'gemini',
+        model: 'gemini-3-pro',
+        createdAt: now - 20_000,
+        updatedAt: now - 1_000,
+      },
+    ],
+    sessionDetails: {},
+    streamingBySession: {},
+    heartbeatsBySession: {},
+    liveHierarchies: [
+      {
+        userId: 'admin',
+        userDisplayName: 'Hi0 Admin',
+        client: 'hi0-builtin',
+        sessionId: 'sess_hn',
+        traceId: 'tr_hn',
+        traceTitle: '打开 HN 并保存 hn-top3.md',
+        traceSource: 'declared',
+        turnId: 'turn_2',
+        turnIndex: 2,
+        turnTitle: 'write_file hn-top3.md',
+        turnStartedAt: now - 1_500,
+        turnElapsedMs: 5,
+        turnStatus: 'ok',
+        phases: [
+          {
+            id: 'ph_write',
+            index: 0,
+            kind: 'edit',
+            title: 'Wrote hn-top3.md',
+            groupKey: 'edit',
+            source: 'coalesced',
+            status: 'ok',
+            startedAt: now - 1_500,
+            finishedAt: now - 1_495,
+            elapsedMs: 5,
+            stepCount: 1,
+            stepSeqs: [2],
+            targets: ['hn-top3.md'],
+            outputs: [],
+            userId: 'admin',
+            client: 'hi0-builtin',
+          },
+        ],
+        activePhaseId: 'ph_write',
+        stepCount: 1,
+      },
+    ],
+    activityEntries: [
+      {
+        actionId: 'act_nav',
+        client: 'hi0-builtin',
+        userId: 'admin',
+        sessionId: 'sess_hn',
+        traceId: 'tr_hn',
+        turnId: 'turn_1',
+        turnTitle: '打开浏览器访问 Hacker News',
+        tier: 'T1',
+        tool: 'app_launch',
+        summary: 'Open chromium',
+        status: 'ok',
+        outputTail: '',
+        startedAt: now - 18_000,
+        finishedAt: now - 15_000,
+        elapsedMs: 3_000,
+        phaseId: 'ph_browse',
+        phaseKind: 'browse',
+        phaseTitle: '打开浏览器访问 Hacker News',
+        phaseElapsedMs: 3_000,
+      },
+      {
+        actionId: 'mact_write',
+        client: 'hi0-builtin',
+        userId: 'admin',
+        sessionId: 'sess_hn',
+        traceId: 'tr_hn',
+        turnId: 'turn_2',
+        turnTitle: 'write_file hn-top3.md',
+        tier: 'T1',
+        tool: 'workspace_files',
+        summary: 'write_file hn-top3.md',
+        status: 'ok',
+        outputTail: '',
+        startedAt: now - 1_500,
+        finishedAt: now - 1_495,
+        elapsedMs: 5,
+        phaseId: 'ph_write',
+        phaseKind: 'edit',
+        phaseTitle: 'Wrote hn-top3.md',
+        phaseElapsedMs: 5,
+      },
+    ],
+    outputs: [],
+    scheduledTasks: [],
+    locale: 'zh-Hans',
+    fallbackUntitled: '未命名任务',
+    defaultAgentLabel: 'Hi0',
+    thinkingLabel: '思考中',
+    completedStepLabel: '已完成',
+    nowMs: now,
+  });
+
+  assert.equal(cards.length, 1);
+  assert.deepEqual(
+    cards[0]!.hierarchy.phases.map((p) => p.title),
+    ['打开浏览器访问 Hacker News', 'Wrote hn-top3.md'],
+  );
+
+  const timelineHtml = renderToStaticMarkup(
+    React.createElement(ActivityTimeline, {
+      variant: 'compact',
+      embedded: true,
+      hierarchy: cards[0]!.hierarchy,
+      entries: cards[0]!.entries,
+      onOpenOutput: () => undefined,
+    }),
+  );
+  assert.match(timelineHtml, /打开浏览器访问 Hacker News/);
+  assert.match(timelineHtml, /Wrote hn-top3\.md/);
+});

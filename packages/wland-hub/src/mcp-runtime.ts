@@ -1316,10 +1316,13 @@ export function createMcpRuntime(options: {
     if (!shadow) return undefined;
     if (query.windowId) {
       if (typeof shadow.windows === 'function') {
-        const byShortRef = resolveCompactWindowRef(query.windowId, shadow.windows());
-        if (byShortRef) return byShortRef;
+        const list = shadow.windows();
+        const exact = list.find((w) => w.key === query.windowId);
+        if (exact) return exact;
+        return resolveCompactWindowRef(query.windowId, list);
       }
-      return shadow.findWindow({ windowId: query.windowId });
+      const found = shadow.findWindow({ windowId: query.windowId });
+      return found?.key === query.windowId ? found : undefined;
     }
     if (query.app && typeof shadow.windows === 'function') {
       const list = shadow.windows();
@@ -2531,15 +2534,40 @@ export function createMcpRuntime(options: {
           );
         }
 
-        if (action === 'close' && targetId) {
-          invalidateAtspiAppsCache();
-          const cdp = await requireCdp();
-          const cdpRoute = resolveCdpRoute(app, undefined, reqCdpPort);
-          const effectivePort = reqCdpPort ?? cdpRoute.cdpPort;
-          const res = await cdp('Target.closeTarget', { targetId }, undefined, effectivePort);
-          if (!res.ok) return makeFail('WINDOW_NOT_FOUND', res.error ?? 'Close failed');
-          invalidateCdpSnapshots(targetId, effectivePort);
-          return makeOk({ closed: true, targetId });
+        if (action === 'close') {
+          let closeTargetId = targetId;
+          const matchedWaylandWin =
+            !closeTargetId && shadow && (windowId || app)
+              ? await shadow
+                  .ensureConnected()
+                  .then(() => findMatchingWindow({ windowId, app }))
+                  .catch(() => undefined)
+              : undefined;
+          if (!closeTargetId && windowId && !matchedWaylandWin) {
+            const cdpRoute = resolveCdpRoute(app, undefined, reqCdpPort);
+            const effectivePort = reqCdpPort ?? cdpRoute.cdpPort;
+            const liveTargets = await listCdpTargets(effectivePort).catch(() => []);
+            const matchedCdp = liveTargets.find((t) => t.targetId === windowId);
+            if (matchedCdp) {
+              closeTargetId = matchedCdp.targetId;
+            }
+          }
+          if (closeTargetId) {
+            invalidateAtspiAppsCache();
+            const cdp = await requireCdp();
+            const cdpRoute = resolveCdpRoute(app, undefined, reqCdpPort);
+            const effectivePort = reqCdpPort ?? cdpRoute.cdpPort;
+            const res = await cdp('Target.closeTarget', { targetId: closeTargetId }, undefined, effectivePort);
+            if (!res.ok) return makeFail('WINDOW_NOT_FOUND', res.error ?? 'Close failed');
+            invalidateCdpSnapshots(closeTargetId, effectivePort);
+            return makeOk({ closed: true, targetId: closeTargetId });
+          }
+          if ((windowId || app) && !matchedWaylandWin) {
+            return makeFail(
+              'WINDOW_NOT_FOUND',
+              `Window not found (${windowId ?? app})`,
+            );
+          }
         }
 
         if (

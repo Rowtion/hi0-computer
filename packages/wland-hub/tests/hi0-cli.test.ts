@@ -35,6 +35,8 @@ test('bundled skills/hi0-computer/SKILL.md exists with valid frontmatter and SDK
   assert.ok(skillMd.includes('hi0_search'));
   assert.ok(skillMd.includes('hi0_execute'));
   assert.ok(skillMd.includes('human_takeover'));
+  assert.ok(skillMd.includes('/projects/<name>'));
+  assert.doesNotMatch(skillMd, /\bhi0_present\b|\bhi0\.studio\b|\/host\/<project>/);
   assert.ok(existsSync(join(dir, 'references', 'sdk-and-recipes.md')));
 
   // Verify bundled Tier-1 plugin manifests (Antigravity, ChatGPT/Codex, Claude Desktop) are valid JSON with zero personal paths

@@ -170,10 +170,44 @@ export function classifyStepForPhase(
   }
 
   if (tool === 'workspace_files') {
-    if (action === 'edit' || action === 'write' || action === 'mkdir' || action === 'copy') {
-      const target = pathArg ? compactPath(pathArg) : producedArtifact ? compactPath(producedArtifact) : undefined;
+    const summaryText = (entry.summary ?? '').trim();
+    const inferredAction =
+      action ||
+      (/^(?:write_file|wrote)\b/i.test(summaryText)
+        ? 'write'
+        : /^(?:edit_file|patch_file|edited)\b/i.test(summaryText)
+          ? 'edit'
+          : /^mkdir\b/i.test(summaryText)
+            ? 'mkdir'
+            : /^(?:copy_file|copied)\b/i.test(summaryText)
+              ? 'copy'
+              : /^(?:list_files?|listed)\b/i.test(summaryText)
+                ? 'list'
+                : '');
+    const summaryTargetMatch = summaryText.match(
+      /^(?:write_file|edit_file|patch_file|read_file|list_files?|mkdir|copy_file)\s+(.+)$/i,
+    );
+    const inferredTarget = pathArg || summaryTargetMatch?.[1]?.trim() || '';
+    if (
+      inferredAction === 'edit' ||
+      inferredAction === 'write' ||
+      inferredAction === 'mkdir' ||
+      inferredAction === 'copy'
+    ) {
+      const target = inferredTarget
+        ? compactPath(inferredTarget)
+        : producedArtifact
+          ? compactPath(producedArtifact)
+          : undefined;
       const isTestFile = Boolean(target && TEST_FILE_RE.test(target));
-      const verb = action === 'write' ? 'Wrote' : action === 'mkdir' ? 'Created folder' : action === 'copy' ? 'Copied' : 'Edited';
+      const verb =
+        inferredAction === 'write'
+          ? 'Wrote'
+          : inferredAction === 'mkdir'
+            ? 'Created folder'
+            : inferredAction === 'copy'
+              ? 'Copied'
+              : 'Edited';
       return {
         kind: 'edit',
         groupKey: isTestFile ? 'edit:test' : 'edit',
@@ -181,8 +215,8 @@ export function classifyStepForPhase(
         ...(target ? { target } : {}),
       };
     }
-    const target = pathArg ? compactPath(pathArg) : undefined;
-    if (action === 'list') {
+    const target = inferredTarget ? compactPath(inferredTarget) : undefined;
+    if (inferredAction === 'list') {
       return {
         kind: 'read',
         groupKey: 'read',

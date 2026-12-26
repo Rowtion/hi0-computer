@@ -13,6 +13,7 @@ import {
 import type {
   LiveActivityEntry,
   LiveActivityHierarchy,
+  LiveTracePhase,
   LiveWorkspaceOutput,
 } from '../types/activity';
 import type {
@@ -1599,6 +1600,76 @@ export function selectActivityTaskCards(
         !isBuiltinIdentity && matchedHierarchy.userDisplayName
           ? matchedHierarchy.userDisplayName
           : defaultAgentLabel;
+      const livePhaseById = new Map<string, LiveTracePhase>(
+        matchedHierarchy.phases.map((p) => [p.id, p]),
+      );
+      const historicalPhaseBuckets = new Map<string, LiveTracePhase>();
+      const sortedSessionEntries = [...matchedEntries].sort((a, b) => a.startedAt - b.startedAt);
+      for (const entry of sortedSessionEntries) {
+        if (!entry.phaseId) continue;
+        if (livePhaseById.has(entry.phaseId)) continue;
+        const existing = historicalPhaseBuckets.get(entry.phaseId);
+        const entryEnd = entry.finishedAt ?? entry.startedAt + (entry.elapsedMs ?? 0);
+        const entryTargets = entry.savedPath ? [entry.savedPath] : [];
+        const entryOutputs = entry.workspaceDiff ? [...entry.workspaceDiff] : [];
+        if (!existing) {
+          historicalPhaseBuckets.set(entry.phaseId, {
+            id: entry.phaseId,
+            index: historicalPhaseBuckets.size,
+            kind: entry.phaseKind ?? 'run',
+            title: entry.phaseTitle || entry.summary || entry.tool,
+            groupKey: entry.phaseKind ?? entry.tool,
+            source: 'coalesced',
+            status:
+              entry.status === 'error'
+                ? 'error'
+                : entry.status === 'running'
+                  ? 'running'
+                  : 'ok',
+            startedAt: entry.startedAt,
+            finishedAt: entryEnd,
+            elapsedMs:
+              entry.phaseElapsedMs ?? entry.elapsedMs ?? Math.max(0, entryEnd - entry.startedAt),
+            stepCount: 1,
+            stepSeqs: [],
+            targets: entryTargets,
+            outputs: entryOutputs,
+            userId: entry.userId || matchedHierarchy.userId || 'hi0-builtin',
+            client: entry.client || matchedHierarchy.client || 'hi0-builtin',
+          });
+        } else {
+          existing.stepCount += 1;
+          if (entry.status === 'error') existing.status = 'error';
+          else if (entry.status === 'running' && existing.status !== 'error') {
+            existing.status = 'running';
+          }
+          if (entry.startedAt < existing.startedAt) existing.startedAt = entry.startedAt;
+          if (entry.finishedAt && (!existing.finishedAt || entry.finishedAt > existing.finishedAt)) {
+            existing.finishedAt = entry.finishedAt;
+          }
+          existing.elapsedMs = Math.max(
+            existing.elapsedMs,
+            entry.phaseElapsedMs ?? Math.max(0, entryEnd - existing.startedAt),
+          );
+          for (const tgt of entryTargets) {
+            if (!existing.targets.includes(tgt)) existing.targets.push(tgt);
+          }
+          for (const out of entryOutputs) {
+            if (!existing.outputs.includes(out)) existing.outputs.push(out);
+          }
+        }
+      }
+      const mergedPhases: LiveTracePhase[] = [
+        ...Array.from(historicalPhaseBuckets.values()).sort((a, b) => a.startedAt - b.startedAt),
+        ...matchedHierarchy.phases,
+      ].map((p, idx) => ({ ...p, index: idx }));
+      const earliestStartedAt =
+        mergedPhases.length > 0
+          ? Math.min(
+              matchedHierarchy.turnStartedAt || Number.MAX_SAFE_INTEGER,
+              mergedPhases[0]!.startedAt || Number.MAX_SAFE_INTEGER,
+            )
+          : matchedHierarchy.turnStartedAt;
       hierarchy = {
         ...matchedHierarchy,
         userId: matchedHierarchy.userId || 'hi0-builtin',
@@ -1610,6 +1681,11 @@ export function selectActivityTaskCards(
             ? liveStatusHint
             : matchedHierarchy.turnTitle || title,
         turnStatus: status,
+        turnStartedAt:
+          earliestStartedAt !== Number.MAX_SAFE_INTEGER
+            ? earliestStartedAt
+            : matchedHierarchy.turnStartedAt,
+        phases: mergedPhases,
       };
       cardEntries = matchedEntries;
     } else {

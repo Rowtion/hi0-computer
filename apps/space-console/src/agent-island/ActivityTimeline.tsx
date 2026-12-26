@@ -359,7 +359,7 @@ function CompactActivityTimeline({
     if (!active) return map;
     for (const e of entries) {
       if (e.traceId && e.traceId !== active.traceId) continue;
-      if (e.turnId && e.turnId !== active.turnId) continue;
+      if (!embedded && e.turnId && e.turnId !== active.turnId) continue;
       if (!e.phaseId) continue;
       const list = map.get(e.phaseId) ?? [];
       list.push(e);
@@ -369,7 +369,7 @@ function CompactActivityTimeline({
       list.sort((a, b) => a.startedAt - b.startedAt);
     }
     return map;
-  }, [active, entries]);
+  }, [active, embedded, entries]);
 
   if (!active) return null;
 
