@@ -1,5 +1,6 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
+import { createConnection } from 'node:net';
 import {
   createReadStream,
   createWriteStream,
@@ -69,6 +70,30 @@ export interface WslVmDriverOptions extends VmDriverOptions {
   precheckWslRuntime?: () => Promise<WindowsWslRuntimePrecheck>;
   /** Optional spawn override for launching the background guest entrypoint. */
   spawnWsl?: (command: string, args: string[], env: NodeJS.ProcessEnv) => ChildProcess;
+  /** Optional loopback TCP probe override for deterministic unit testing. */
+  probeTcpPort?: (port: number, timeoutMs: number) => Promise<boolean>;
+}
+
+const NATIVE_FETCH = globalThis.fetch;
+const LAUNCHER_TCP_PROBE_TIMEOUT_MS = 200;
+
+function isLoopbackPortOpen(port: number, timeoutMs = LAUNCHER_TCP_PROBE_TIMEOUT_MS): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const finish = (open: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.removeAllListeners();
+      socket.destroy();
+      resolve(open);
+    };
+    const socket = createConnection({ host: '127.0.0.1', port });
+    socket.unref();
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    socket.once('connect', () => finish(true));
+    socket.once('error', () => finish(false));
+  });
 }
 
 export interface WslProjectMountSpec {
@@ -750,6 +775,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
   private readonly execWslFn: WslExecFn;
   private readonly usesCustomExecWsl: boolean;
   private readonly precheckWslRuntimeFn?: () => Promise<WindowsWslRuntimePrecheck>;
+  private readonly probeTcpPortFn?: (port: number, timeoutMs: number) => Promise<boolean>;
   private readonly spawnWslFn: (
     command: string,
     args: string[],
@@ -787,6 +813,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     }
     this.usesCustomExecWsl = typeof options.execWsl === 'function';
     this.precheckWslRuntimeFn = options.precheckWslRuntime;
+    this.probeTcpPortFn = options.probeTcpPort;
     this.execWslFn =
       options.execWsl ??
       ((args, timeoutMs, signal) =>
@@ -955,6 +982,14 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
   }
 
   private async probeLauncherPort(port: number): Promise<boolean> {
+    if (this.probeTcpPortFn || globalThis.fetch === NATIVE_FETCH) {
+      const open = await (
+        this.probeTcpPortFn
+          ? this.probeTcpPortFn(port, LAUNCHER_TCP_PROBE_TIMEOUT_MS)
+          : isLoopbackPortOpen(port, LAUNCHER_TCP_PROBE_TIMEOUT_MS)
+      ).catch(() => false);
+      if (!open) return false;
+    }
     try {
       const res = await fetch(`http://127.0.0.1:${port}/health`, {
         headers: this.getLauncherAuthHeaders(),

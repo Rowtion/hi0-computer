@@ -439,6 +439,8 @@ export interface HubServerOptions {
   /** Optional initial VM running-state snapshot from startup probing (avoids redundant vm.status() CLI probe when known). */
   initialVmRunning?: boolean;
   bootstrap?: RuntimeBootstrapManager;
+  /** Optional hook awaited before POST /api/system/bootstrap/start invokes bootstrap.start() (e.g. deferred mapped-port resolution). */
+  beforeBootstrapStart?: () => Promise<void>;
   appleContainerInstaller?: AppleContainerInstaller;
   /** Optional pinned Chrome for Testing installer (enabled in production CLI; omitted in hermetic tests). */
   cftInstaller?: CftInstallerLike | null;
@@ -1354,14 +1356,22 @@ export async function createHubServer(options: HubServerOptions = {}) {
   const resolveContainerEgressEndpoint = async (): Promise<ContainerEgressProxyEndpoint | null> => {
     const gatewayIp = detectContainerHostGatewayIp(vmRuntimeForGateway);
     if (!gatewayIp) {
+      await egressProxy.start().catch(() => undefined);
       return egressProxy.getContainerGatewayEndpoint();
     }
     const preferredPort = port > 0 ? port + 8 : undefined;
     return await egressProxy
       .ensureContainerGatewayListener(gatewayIp, { preferredPort })
-      .catch(() => egressProxy.getContainerGatewayEndpoint());
+      .catch(async () => {
+        await egressProxy.start().catch(() => undefined);
+        return egressProxy.getContainerGatewayEndpoint();
+      });
   };
   options.vm?.setEgressProxyEndpointResolver?.(resolveContainerEgressEndpoint);
+  let resolveEgressStartupReady!: () => void;
+  const egressStartupReadyPromise = new Promise<void>((resolveReady) => {
+    resolveEgressStartupReady = resolveReady;
+  });
 
   async function applyAndRecordEgressPolicy(
     policy: NetworkEgressPolicy,
@@ -1460,8 +1470,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
     return hostMcpRegistry;
   }
 
-  async function syncOsUsersWithHostMcpClients(): Promise<ReturnType<HostMcpRegistry['listClients']>> {
-    const clients = await getHostMcpRegistry().listClientsAsync();
+  function reconcileOsUsersWithClients(
+    clients: ReadonlyArray<{ userId: string; configured: boolean; needsUpgrade?: boolean }>,
+  ): void {
     for (const c of clients) {
       if (c.configured || c.needsUpgrade) {
         if (!osUsers.get(c.userId)) {
@@ -1474,6 +1485,11 @@ export async function createHubServer(options: HubServerOptions = {}) {
         }
       }
     }
+  }
+
+  async function syncOsUsersWithHostMcpClients(): Promise<ReturnType<HostMcpRegistry['listClients']>> {
+    const clients = await getHostMcpRegistry().listClientsAsync();
+    reconcileOsUsersWithClients(clients);
     return clients;
   }
 
@@ -1494,11 +1510,12 @@ export async function createHubServer(options: HubServerOptions = {}) {
   function collectExternalAgentAccessSnapshot(extra?: {
     removedClients?: string[];
     removedSkills?: string[];
+    clients?: ReadonlyArray<{ id: HostMcpClientId; detected: boolean; configured: boolean }>;
   }): ExternalAgentAccessStatus {
     const enabled = systemPreferences.externalAgentAccess !== false;
     const hubBase = `http://${host}:${actualPort ?? port}`;
     const homeDir = options.hostHomeDir ?? osHomedir();
-    const clients = getHostMcpRegistry().listClients();
+    const clients = extra?.clients ?? getHostMcpRegistry().listClients();
     const detectedClients = clients.filter((c) => c.detected).map((c) => c.id);
     const provisionedClients = clients.filter((c) => c.configured).map((c) => c.id);
     const skillTargets = resolveSkillInstallTargets(homeDir);
@@ -1541,9 +1558,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
     const registry = getHostMcpRegistry();
     const homeDir = options.hostHomeDir ?? osHomedir();
     if (nextEnabled) {
-      registry.provisionDetectedClients({
+      const prov = registry.provisionDetectedClients({
         getOrCreateToken: (id) => osUsers.resolveOrCreate(id, 'mcp-host').token,
       });
+      reconcileOsUsersWithClients(prov.clients);
       try {
         installHi0Skill({
           sourceDir: resolveBundledSkillSourceDir(),
@@ -1552,7 +1570,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       } catch {
         // Non-fatal if skill directory is temporarily unwritable
       }
-      return collectExternalAgentAccessSnapshot();
+      return collectExternalAgentAccessSnapshot({ clients: prov.clients });
     }
 
     const revoked = registry.revokeAllLocalClients();
@@ -1668,6 +1686,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     currentSpaceState.spaceDir || options.workspaceDir || ownedEphemeralHostBrowserBaseDir || osTmpdir();
   const hostBrowserProfileDir = resolveSpaceBrowserProfileDir(hostBrowserSpaceDir);
   const hostBrowserDownloadsDir = join(hostBrowserSpaceDir, 'downloads');
+  let initialHostBrowserReapPromise: Promise<void> | null = null;
   const hostBrowserInstance: HostBrowserLike | null =
     options.hostBrowser !== undefined
       ? options.hostBrowser
@@ -1680,6 +1699,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
           defaultNewTabUrl: () => workspacePreview.getNewTabUrl(),
           initialColorScheme: currentTheme ?? 'dark',
           cftInstaller: options.cftInstaller ?? null,
+          waitForProfileReady: () => initialHostBrowserReapPromise ?? Promise.resolve(),
         });
   const hostBrowserRoutes = createHostBrowserRouteController({
     disabled: options.hostBrowser === null,
@@ -3371,12 +3391,17 @@ export async function createHubServer(options: HubServerOptions = {}) {
         }
         safeManifestUrl = parsedManifest.toString();
       }
-      void options.bootstrap
-        .start({
-          cnMirror: Boolean(body?.cnMirror),
-          manifestUrl: safeManifestUrl,
-          forceRetry: body?.forceRetry !== false,
-        })
+      void Promise.all([
+        egressStartupReadyPromise,
+        options.beforeBootstrapStart?.().catch(() => undefined),
+      ])
+        .then(() =>
+          options.bootstrap!.start({
+            cnMirror: Boolean(body?.cnMirror),
+            manifestUrl: safeManifestUrl,
+            forceRetry: body?.forceRetry !== false,
+          }),
+        )
         .catch((err) => {
           console.error('[hi0-hub] Unexpected runtime bootstrap rejection:', err);
         });
@@ -5241,8 +5266,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
   const addr = httpServer.address();
   actualPort = typeof addr === 'object' && addr ? addr.port : port;
 
-  const previewInfo = await workspacePreview.start();
-
   if (shadow) {
     // Route ShadowCompositor through DisplayMux with per-process secret token so external clients cannot spoof __hi0_shadow__.
     shadow.setUpstreamWsUrl(
@@ -5250,33 +5273,38 @@ export async function createHubServer(options: HubServerOptions = {}) {
     );
   }
 
-  if (options.hostHomeDir || (port !== 0 && options.vm)) {
-    try {
-      await syncOsUsersWithHostMcpClients();
-    } catch {
-      // Non-fatal if host home config cannot be inspected during startup
-    }
-  }
   if (options.hostBrowser === undefined) {
     const reapFn = options.reapOrphanedHostBrowserImpl ?? reapOrphanedHostBrowser;
-    try {
-      await reapFn(hostBrowserProfileDir);
-    } catch (err) {
-      recordDegradedStartup('reapOrphanedHostBrowser', err);
-    }
+    initialHostBrowserReapPromise = Promise.resolve()
+      .then(() => reapFn(hostBrowserProfileDir))
+      .then(() => undefined)
+      .catch((err) => {
+        recordDegradedStartup('reapOrphanedHostBrowser', err);
+      });
   }
 
   const egressProxyStartupErrors: string[] = [];
-  try {
-    await egressProxy.start();
-  } catch (err) {
-    egressProxyStartupErrors.push(recordDegradedStartup('egressProxy.start', err));
-  }
-  try {
-    await egressProxy.startBrowserListener();
-  } catch (err) {
-    egressProxyStartupErrors.push(recordDegradedStartup('egressProxy.startBrowserListener', err));
-  }
+  let gwEndpoint: ContainerEgressProxyEndpoint | null = null;
+  let gwEndpointError: string | null = null;
+
+  const [previewInfo] = await Promise.all([
+    workspacePreview.start(),
+    egressProxy.start().catch((err) => {
+      egressProxyStartupErrors.push(recordDegradedStartup('egressProxy.start', err));
+    }),
+    egressProxy.startBrowserListener().catch((err) => {
+      egressProxyStartupErrors.push(recordDegradedStartup('egressProxy.startBrowserListener', err));
+    }),
+    options.vm
+      ? resolveContainerEgressEndpoint()
+          .then((ep) => {
+            gwEndpoint = ep;
+          })
+          .catch((err) => {
+            gwEndpointError = recordDegradedStartup('resolveContainerEgressEndpoint', err);
+          })
+      : Promise.resolve(),
+  ]);
 
   if (egressProxyStartupErrors.length > 0) {
     lastEgressStatus = {
@@ -5295,22 +5323,20 @@ export async function createHubServer(options: HubServerOptions = {}) {
     };
   }
 
+  if (gwEndpointError) {
+    lastEgressStatus = {
+      ...lastEgressStatus,
+      ok: false,
+      error: lastEgressStatus.ok ? gwEndpointError : `${lastEgressStatus.error}; ${gwEndpointError}`,
+    };
+  }
+  if (options.vm && gwEndpoint) {
+    options.vm.setEgressProxyEndpoint?.(gwEndpoint);
+  }
+  resolveEgressStartupReady();
+
   let startupVmKnownRunning = false;
   if (options.vm) {
-    let gwEndpoint: ContainerEgressProxyEndpoint | null = null;
-    try {
-      gwEndpoint = await resolveContainerEgressEndpoint();
-    } catch (err) {
-      const msg = recordDegradedStartup('resolveContainerEgressEndpoint', err);
-      lastEgressStatus = {
-        ...lastEgressStatus,
-        ok: false,
-        error: lastEgressStatus.ok ? msg : `${lastEgressStatus.error}; ${msg}`,
-      };
-    }
-    if (gwEndpoint) {
-      options.vm.setEgressProxyEndpoint?.(gwEndpoint);
-    }
     const knownRunning =
       options.initialVmRunning !== undefined
         ? options.initialVmRunning
@@ -5419,6 +5445,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
     connectors: connectorSubsystem,
     syncStaleMcpClients,
     syncExternalAgentAccess,
+    setUpstreamDisplayWsUrl: (nextUrl: string) => displayMux.setUpstreamWsUrl(nextUrl),
+    setUpstreamAudioWsUrl: (nextUrl: string) => audioMux.setUpstreamWsUrl(nextUrl),
     close() {
       if (!closePromise) {
         closePromise = runIsolatedTeardown(

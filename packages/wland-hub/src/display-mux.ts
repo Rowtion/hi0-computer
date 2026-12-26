@@ -381,7 +381,7 @@ export interface DisplayMuxOptions {
 }
 
 export class DisplayMux {
-  private readonly upstreamWsUrl: string;
+  private upstreamWsUrl: string;
   private readonly canForwardInput: (clientId: string) => boolean;
   private readonly createUpstream: (url: string) => WebSocket;
   private readonly log: (msg: string) => void;
@@ -448,6 +448,21 @@ export class DisplayMux {
 
   hasUpstream(): boolean {
     return this.upstream !== null;
+  }
+
+  setUpstreamWsUrl(url: string): void {
+    if (!url || url === this.upstreamWsUrl) return;
+    this.upstreamWsUrl = url;
+    if (this.upstream) {
+      this.closeUpstream();
+    }
+    if (this.viewers.size > 0 && !this.closing) {
+      for (const viewer of this.viewers.values()) {
+        viewer.syncedSent = false;
+        viewer.receivesInitialStream = true;
+      }
+      this.openUpstream();
+    }
   }
 
   attachViewer(ws: WebSocket, clientId: string): void {

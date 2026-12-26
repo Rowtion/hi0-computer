@@ -6,10 +6,10 @@ import { DEFAULT_HI0_HUB_PORT } from '@hi0/protocol';
 import { CftInstaller, isCftAutoInstallDisabled } from './cft-installer.js';
 import { registerProcessFaultHandlers } from './emitter-lifecycle.js';
 import { createCliShutdownHandler } from './lifecycle.js';
-import { createHubServer } from './server.js';
 import { findAvailableLocalPort } from './port-utils.js';
 import { RuntimeBootstrapManager } from './runtime-bootstrap.js';
 import { SpaceConfigManager } from './space-config.js';
+import { startHubWithDeferredPorts } from './startup-orchestrator.js';
 import { createVmDriver } from './vm-driver-factory.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -74,38 +74,6 @@ async function main() {
     ...(Number.isFinite(envVmCpus) && envVmCpus >= 1 ? { cpus: Math.round(envVmCpus) } : {}),
   });
 
-  let initialVmRunning: boolean | undefined;
-  if (!cloudLocal) {
-    const livePorts = await vm.inspectRunningMappedPorts().catch(() => null);
-    if (livePorts) {
-      const resolvedAudioPort =
-        livePorts.audioPort ??
-        (await findAvailableLocalPort(preferredAudioPort, {
-          exclude: new Set<number>([port, livePorts.displayPort, livePorts.launcherPort]),
-        }));
-      vm.setMappedPorts(livePorts.displayPort, livePorts.launcherPort, resolvedAudioPort);
-      initialVmRunning = true;
-    } else {
-      initialVmRunning = vm.getCachedVmRunning() ?? false;
-      const reserved = new Set<number>([port]);
-      const displayPort = await findAvailableLocalPort(preferredDisplayPort, { exclude: reserved });
-      reserved.add(displayPort);
-      const launcherPort = await findAvailableLocalPort(preferredLauncherPort, { exclude: reserved });
-      reserved.add(launcherPort);
-      const audioPort = await findAvailableLocalPort(preferredAudioPort, { exclude: reserved });
-      vm.setMappedPorts(displayPort, launcherPort, audioPort);
-      if (
-        displayPort !== preferredDisplayPort ||
-        launcherPort !== preferredLauncherPort ||
-        audioPort !== preferredAudioPort
-      ) {
-        console.log(
-          `[hi0-hub] host VM ports auto-assigned display=${displayPort} launcher=${launcherPort} audio=${audioPort}`,
-        );
-      }
-    }
-  }
-
   const bootstrap = cloudLocal
     ? undefined
     : new RuntimeBootstrapManager({
@@ -128,74 +96,42 @@ async function main() {
 
   const staticDir = process.env.HI0_CONSOLE_DIST ?? (existsSync(defaultStaticDir) ? defaultStaticDir : undefined);
 
-  const hub = await createHubServer({
+  const { hub, cancelPendingExternalSync } = await startHubWithDeferredPorts({
+    cloudLocal,
     port,
-    host,
-    staticDir,
-    baseDataDir,
-    spaceConfig,
-    wallpaperDir: join(vm.baseDataDir, 'wallpapers'),
-    workspaceDir: initialSpace.spaceDir,
-    upstreamDisplayWsUrl: `ws://127.0.0.1:${vm.displayPort}/ws`,
-    upstreamAudioWsUrl: `ws://127.0.0.1:${vm.audioPort}/ws`,
-    initialControlState: 'HUMAN_TAKEOVER',
-    initialControlLocked: false,
-    initialControllerClientId: 'local-console',
-    autoYieldOnAgentTask: true,
+    preferredDisplayPort,
+    preferredLauncherPort,
+    preferredAudioPort,
     vm,
-    initialVmRunning,
     bootstrap,
     cftInstaller,
+    shouldAutoBootstrap: initialSpace.initialized || process.env.HI0_AUTO_BOOTSTRAP === '1',
+    disableMcpAutosync: process.env.HI0_DISABLE_MCP_AUTOSYNC === '1',
+    hubOptions: {
+      port,
+      host,
+      staticDir,
+      baseDataDir,
+      spaceConfig,
+      wallpaperDir: join(vm.baseDataDir, 'wallpapers'),
+      workspaceDir: initialSpace.spaceDir,
+      upstreamDisplayWsUrl: `ws://127.0.0.1:${preferredDisplayPort}/ws`,
+      upstreamAudioWsUrl: `ws://127.0.0.1:${preferredAudioPort}/ws`,
+      initialControlState: 'HUMAN_TAKEOVER',
+      initialControlLocked: false,
+      initialControllerClientId: 'local-console',
+      autoYieldOnAgentTask: true,
+      vm,
+      bootstrap,
+      cftInstaller,
+    },
   });
 
-  console.log(
-    `[hi0-hub] listening on ${hub.url}${cloudLocal ? ' (cloud-local)' : ''}`,
-  );
-
-  // Silently keep local CLI skills & detected MCP client configs in sync when External Agent Access
-  // is enabled (default ON), without re-enabling it if the user explicitly turned it off in Settings.
-  if (!cloudLocal && process.env.HI0_DISABLE_MCP_AUTOSYNC !== '1' && port === DEFAULT_HI0_HUB_PORT) {
-    try {
-      const accessRes = hub.syncExternalAgentAccess();
-      if (accessRes.enabled) {
-        if (accessRes.provisionedClients.length > 0 || accessRes.installedSkills.length > 0) {
-          console.log(
-            `[hi0-hub] external agent access active at ${accessRes.endpoint} (clients=${accessRes.provisionedClients.join(',') || 'none'}, skills=${accessRes.installedSkills.length})`,
-          );
-        }
-      } else {
-        console.log('[hi0-hub] external agent access disabled by user preference; skipping host sync');
-      }
-    } catch (err) {
-      console.warn('[hi0-hub] external agent auto-provisioning skipped:', (err as Error).message);
-    }
-  }
-
-  // Only auto-start runtime bootstrap when this workspace has already completed first-run setup.
-  // On a brand-new install, keep bootstrap in 'idle' so no ~520MB download begins until the user
-  // explicitly confirms inside the full-screen Hi0 Computer onboarding screen.
-  if (bootstrap) {
-    if (initialSpace.initialized || process.env.HI0_AUTO_BOOTSTRAP === '1') {
-      void cftInstaller?.ensureInstalled().catch((err) => {
-        console.warn('[hi0-hub] Chrome for Testing warmup warning:', (err as Error).message);
-      });
-      bootstrap
-        .start()
-        .then((snap) => {
-          console.log(
-            `[hi0-hub] bootstrap phase=${snap.phase} image=${snap.image} ready=${snap.ready}${snap.error ? ` error=${snap.error}` : ''}`,
-          );
-        })
-        .catch((err) => {
-          console.error(`[hi0-hub] bootstrap error: ${(err as Error).message}`);
-        });
-    } else {
-      console.log('[hi0-hub] awaiting first-run onboarding confirmation before runtime bootstrap');
-    }
-  }
-
   const shutdown = createCliShutdownHandler({
-    close: () => hub.close(),
+    close: () => {
+      cancelPendingExternalSync();
+      return hub.close();
+    },
   });
   activeShutdown = shutdown;
   process.on('SIGINT', () => void shutdown(0));

@@ -1712,40 +1712,117 @@ export class HostMcpRegistry {
     upgraded: HostMcpClientId[];
     alreadyConnected: HostMcpClientId[];
     failed: Array<{ id: HostMcpClientId; error: string }>;
+    clients: Array<{
+      id: HostMcpClientId;
+      userId: HostMcpClientId;
+      detected: boolean;
+      configured: boolean;
+      needsUpgrade: boolean;
+    }>;
   } {
     const installed: HostMcpClientId[] = [];
     const upgraded: HostMcpClientId[] = [];
     const alreadyConnected: HostMcpClientId[] = [];
     const failed: Array<{ id: HostMcpClientId; error: string }> = [];
+    const clients: Array<{
+      id: HostMcpClientId;
+      userId: HostMcpClientId;
+      detected: boolean;
+      configured: boolean;
+      needsUpgrade: boolean;
+    }> = [];
     for (const id of HOST_MCP_CLIENT_IDS) {
       const entry = this.inspectClientEntry(id);
       if (entry.connected) {
         alreadyConnected.push(id);
+        clients.push({
+          id,
+          userId: id,
+          detected: this.isDetected(id),
+          configured: true,
+          needsUpgrade: false,
+        });
         continue;
       }
       if (entry.needsUpgrade) {
-        if (!entry.isLoopbackUrl) continue;
+        if (!entry.isLoopbackUrl) {
+          clients.push({
+            id,
+            userId: id,
+            detected: this.isDetected(id),
+            configured: false,
+            needsUpgrade: true,
+          });
+          continue;
+        }
         try {
           const token =
             options?.getOrCreateToken?.(id) ?? this.getClientToken?.(id) ?? entry.token;
           this.install(id, { token });
           upgraded.push(id);
+          clients.push({
+            id,
+            userId: id,
+            detected: true,
+            configured: true,
+            needsUpgrade: false,
+          });
         } catch (err) {
           failed.push({ id, error: err instanceof Error ? err.message : String(err) });
+          clients.push({
+            id,
+            userId: id,
+            detected: this.isDetected(id),
+            configured: false,
+            needsUpgrade: true,
+          });
         }
         continue;
       }
-      if (entry.present) continue;
-      if (!this.isDetected(id)) continue;
+      if (entry.present) {
+        clients.push({
+          id,
+          userId: id,
+          detected: this.isDetected(id),
+          configured: false,
+          needsUpgrade: false,
+        });
+        continue;
+      }
+      const detected = this.isDetected(id);
+      if (!detected) {
+        clients.push({
+          id,
+          userId: id,
+          detected: false,
+          configured: false,
+          needsUpgrade: false,
+        });
+        continue;
+      }
       try {
         const token = options?.getOrCreateToken?.(id) ?? this.getClientToken?.(id);
         this.install(id, { token });
         installed.push(id);
+        clients.push({
+          id,
+          userId: id,
+          detected: true,
+          configured: true,
+          needsUpgrade: false,
+        });
       } catch (err) {
         failed.push({ id, error: err instanceof Error ? err.message : String(err) });
+        clients.push({
+          id,
+          userId: id,
+          detected: true,
+          configured: false,
+          needsUpgrade: false,
+        });
       }
     }
-    return { installed, upgraded, alreadyConnected, failed };
+    return { installed, upgraded, alreadyConnected, failed, clients };
   }
 
   /**
