@@ -10,6 +10,7 @@ import {
   GOOGLE_ROUTED_FAST_MODEL,
   GOOGLE_ROUTED_FRONTIER_MODEL,
   inferModelCapabilities,
+  isVisualSidecarQuestion,
   ManagedDuplexSidecar,
   ManagedFxDriver,
   ManagedSessionStore,
@@ -473,6 +474,7 @@ describe('ManagedDuplexSidecar (Inkling/Skydive Text Duplex), turn.heartbeat, In
     const askResult = await sidecar.askWhileRunning({
       sessionId: session.id,
       question: '做到哪一步了？当前多少分？',
+      includeStageFrame: true,
     });
     const askElapsedMs = Date.now() - askStart;
 
@@ -1256,6 +1258,7 @@ describe('ManagedDuplexSidecar (Inkling/Skydive Text Duplex), turn.heartbeat, In
       const res = await sidecar.askWhileRunning({
         sessionId: `sess_${nextMode}`,
         question: 'Are you still running?',
+        includeStageFrame: true,
       });
       const elapsed = Date.now() - t0;
       assert.equal(res.ok, true, `Expected ok: true for capture mode=${nextMode}`);
@@ -1762,5 +1765,484 @@ describe('ManagedDuplexSidecar (Inkling/Skydive Text Duplex), turn.heartbeat, In
       GOOGLE_ROUTED_FRONTIER_MODEL,
       'HTML smoke-test repair must stay routed to the frontier Gemini model during concurrent fast Q&A',
     );
+  });
+
+  it('starts buildSnapshot and resolveProviderConfig in the same tick, runs them in parallel, and queues sidecar.started as soon as snapshot resolves', async () => {
+    let snapshotStarted = false;
+    let configStarted = false;
+    let releaseSnapshot!: () => void;
+    let releaseConfig!: () => void;
+    const snapshotGate = new Promise<void>((r) => {
+      releaseSnapshot = r;
+    });
+    const configGate = new Promise<void>((r) => {
+      releaseConfig = r;
+    });
+
+    const timeline: string[] = [];
+    const sidecar = new ManagedDuplexSidecar({
+      buildSnapshot: async (sessionId, opts) => {
+        snapshotStarted = true;
+        timeline.push('snapshot:start');
+        assert.equal(opts?.includeStageFrame, false);
+        await snapshotGate;
+        timeline.push('snapshot:end');
+        return {
+          sessionId,
+          isRunning: true,
+          recentMessages: [],
+          activeTurn: {
+            turnId: 'turn_preflight_parallel',
+            sessionId,
+            messageId: 'mmsg_preflight_parallel',
+            startedAt: Date.now() - 500,
+            promptText: 'Run tests',
+            phase: 'executing_tool',
+            elapsedMs: 500,
+            accumulatedText: '',
+            accumulatedThought: '',
+            completedTools: [],
+          },
+        };
+      },
+      resolveProviderConfig: async () => {
+        configStarted = true;
+        timeline.push('config:start');
+        await configGate;
+        timeline.push('config:end');
+        return {
+          providerId: 'openai',
+          model: 'gpt-5.4',
+          baseUrl: 'http://127.0.0.1:1/v1',
+          effortMode: 'low',
+          apiKey: 'sk-test-preflight-parallel',
+        };
+      },
+      emitEvent: (_sessionId, payload) => {
+        timeline.push(`event:${payload.type}`);
+      },
+      createAgent: () =>
+        ({
+          newSessionId: async () => 'eph_preflight_parallel',
+          session: () => ({
+            prompt: () => {
+              timeline.push('prompt:start');
+              const iter = (async function* () {
+                yield { type: 'text_delta', delta: 'Step 2 of 4.' };
+              })();
+              return Object.assign(iter, {
+                result: Promise.resolve({ stopReason: 'end_turn' as const }),
+              });
+            },
+          }),
+          close: async () => {},
+        }) as never,
+    });
+    cleanups.push(() => sidecar.close());
+
+    const askPromise = sidecar.askWhileRunning({
+      sessionId: 'sess_preflight_parallel',
+      question: 'what step are we on?',
+    });
+
+    // Both buildSnapshot and resolveProviderConfig must have been invoked synchronously in the same tick
+    assert.equal(snapshotStarted, true, 'buildSnapshot must start synchronously in the same tick');
+    assert.equal(
+      configStarted,
+      true,
+      'resolveProviderConfig must start synchronously in the same tick',
+    );
+
+    // Releasing snapshot while config is still pending must enqueue sidecar.started immediately
+    releaseSnapshot();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(
+      timeline.includes('event:sidecar.started'),
+      'sidecar.started must emit as soon as snapshot resolves without waiting for resolveProviderConfig',
+    );
+    assert.equal(
+      timeline.includes('config:end'),
+      false,
+      'resolveProviderConfig should still be pending when sidecar.started emits',
+    );
+
+    releaseConfig();
+    const res = await askPromise;
+    assert.equal(res.ok, true);
+    assert.equal(res.answer, 'Step 2 of 4.');
+    assert.equal(res.activeTurnId, 'turn_preflight_parallel');
+    assert.ok(
+      timeline.indexOf('event:sidecar.started') < timeline.indexOf('config:end'),
+      'sidecar.started must precede resolveProviderConfig completion when snapshot finishes first',
+    );
+  });
+
+  it('gates stage capture on visual intent when includeStageFrame is omitted and caps default capture timeout at 250ms', async () => {
+    // Classifier sanity checks (English & Chinese)
+    assert.equal(isVisualSidecarQuestion('what step are we on?'), false);
+    assert.equal(isVisualSidecarQuestion('做到哪一步了？当前多少分？'), false);
+    assert.equal(isVisualSidecarQuestion('is it stuck or still running?'), false);
+    assert.equal(isVisualSidecarQuestion('what is on the screen right now?'), true);
+    assert.equal(isVisualSidecarQuestion('FIRST_Q: what is visible?'), true);
+    assert.equal(isVisualSidecarQuestion('屏幕上现在显示什么？'), true);
+
+    let captureCalls = 0;
+    let hangCapture = false;
+    let lastPromptPayload: unknown = null;
+
+    const sidecar = new ManagedDuplexSidecar({
+      // Intentionally omit stageFrameCaptureTimeoutMs to verify 250ms default
+      resolveProviderConfig: () => ({
+        providerId: 'openai',
+        model: 'gpt-5.4',
+        baseUrl: 'http://127.0.0.1:1/v1',
+        effortMode: 'low',
+        apiKey: 'sk-test-visual-gate',
+      }),
+      buildSnapshot: (sessionId) => ({
+        sessionId,
+        isRunning: true,
+        recentMessages: [],
+      }),
+      captureStageFrame: () => {
+        captureCalls += 1;
+        if (hangCapture) {
+          return new Promise(() => {
+            // Never resolves — bounded by DEFAULT_STAGE_FRAME_CAPTURE_TIMEOUT_MS (250ms)
+          });
+        }
+        return Promise.resolve({
+          mimeType: 'image/png',
+          data: TINY_STAGE_PNG_BASE64,
+        });
+      },
+      createAgent: () =>
+        ({
+          newSessionId: async () => `eph_vg_${Date.now()}_${captureCalls}`,
+          session: () => ({
+            prompt: (payload: unknown) => {
+              lastPromptPayload = payload;
+              const iter = (async function* () {
+                yield { type: 'text_delta', delta: 'ok' };
+              })();
+              return Object.assign(iter, {
+                result: Promise.resolve({ stopReason: 'end_turn' as const }),
+              });
+            },
+          }),
+          close: async () => {},
+        }) as never,
+    });
+    cleanups.push(() => sidecar.close());
+
+    // 1. Plain text status questions with omitted includeStageFrame -> 0 captures
+    for (const q of ['what step are we on?', '做到哪一步了？', 'what did it output?']) {
+      await sidecar.askWhileRunning({ sessionId: 'sess_vg', question: q });
+      assert.equal(typeof lastPromptPayload, 'string', `Expected text-only prompt for "${q}"`);
+    }
+    assert.equal(captureCalls, 0, 'Text-only status questions must trigger zero captureStageFrame calls');
+
+    // 2. Visual question with omitted includeStageFrame -> captures frame
+    await sidecar.askWhileRunning({
+      sessionId: 'sess_vg',
+      question: 'what is on the screen right now?',
+    });
+    assert.equal(captureCalls, 1, 'Visual question must invoke captureStageFrame');
+    assert.ok(Array.isArray(lastPromptPayload), 'Visual question prompt should include image block');
+
+    // 3. Explicit includeStageFrame: true on text-only question -> captures frame
+    await sidecar.askWhileRunning({
+      sessionId: 'sess_vg',
+      question: 'what step are we on?',
+      includeStageFrame: true,
+    });
+    assert.equal(captureCalls, 2, 'Explicit includeStageFrame: true must always capture on vision models');
+    assert.ok(Array.isArray(lastPromptPayload));
+
+    // 4. Explicit includeStageFrame: false on visual question -> skips capture
+    await sidecar.askWhileRunning({
+      sessionId: 'sess_vg',
+      question: 'what is on the screen right now?',
+      includeStageFrame: false,
+    });
+    assert.equal(captureCalls, 2, 'Explicit includeStageFrame: false must skip capture even on visual questions');
+    assert.equal(typeof lastPromptPayload, 'string');
+
+    // 5. Default timeout budget is 250ms (well below the previous 600ms) and degrades cleanly to text
+    hangCapture = true;
+    const t0 = Date.now();
+    const degraded = await sidecar.askWhileRunning({
+      sessionId: 'sess_vg_timeout',
+      question: 'what is on the screen right now?',
+    });
+    const elapsedMs = Date.now() - t0;
+    assert.equal(degraded.ok, true);
+    assert.equal(captureCalls, 3);
+    assert.equal(typeof lastPromptPayload, 'string', 'Timed-out capture must degrade to text-only prompt');
+    assert.ok(
+      elapsedMs >= 200 && elapsedMs < 480,
+      `Expected default capture timeout around 250ms (not 600ms), got ${elapsedMs}ms`,
+    );
+  });
+
+  it('queues sidecar.delta without stalling model stream consumption, preserves strict event order, and swallows failing delta listeners', async () => {
+    const chunks = ['Alpha ', 'Beta ', 'Gamma ', 'Delta ', 'Epsilon'];
+    const delivered: string[] = [];
+    let streamStartedAt = 0;
+    let streamConsumedAt = 0;
+
+    const sidecar = new ManagedDuplexSidecar({
+      resolveProviderConfig: () => ({
+        providerId: 'openai',
+        model: 'gpt-5.4',
+        baseUrl: 'http://127.0.0.1:1/v1',
+        effortMode: 'low',
+        apiKey: 'sk-test-slow-emit',
+      }),
+      buildSnapshot: (sessionId) => ({
+        sessionId,
+        isRunning: true,
+        recentMessages: [],
+      }),
+      emitEvent: async (_sessionId, payload) => {
+        await new Promise((r) => setTimeout(r, 40));
+        if (payload.type === 'sidecar.delta') {
+          delivered.push(`delta:${payload.delta}`);
+          if (payload.delta === 'Gamma ') {
+            throw new Error('simulated transient SSE listener failure');
+          }
+        } else {
+          delivered.push(payload.type);
+        }
+      },
+      onCompleted: () => {
+        delivered.push('onCompleted');
+      },
+      createAgent: () =>
+        ({
+          newSessionId: async () => 'eph_slow_emit',
+          session: () => ({
+            prompt: () => {
+              streamStartedAt = Date.now();
+              const iter = (async function* () {
+                for (const chunk of chunks) {
+                  yield { type: 'text_delta', delta: chunk };
+                }
+                streamConsumedAt = Date.now();
+              })();
+              return Object.assign(iter, {
+                result: Promise.resolve({ stopReason: 'end_turn' as const }),
+              });
+            },
+          }),
+          close: async () => {},
+        }) as never,
+    });
+    cleanups.push(() => sidecar.close());
+
+    const res = await sidecar.askWhileRunning({
+      sessionId: 'sess_slow_emit',
+      question: 'what step are we on?',
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.answer, chunks.join(''));
+
+    const streamConsumeMs = streamConsumedAt - streamStartedAt;
+    assert.ok(
+      streamConsumeMs < 60,
+      `Expected model stream to finish without per-chunk emit wait (<60ms), took ${streamConsumeMs}ms`,
+    );
+    assert.deepEqual(delivered, [
+      'sidecar.started',
+      'delta:Alpha ',
+      'delta:Beta ',
+      'delta:Gamma ',
+      'delta:Delta ',
+      'delta:Epsilon',
+      'sidecar.completed',
+      'onCompleted',
+    ]);
+  });
+
+  it('queues synthesizeIntelligentUi onProgress and onDelta without stalling stream consumption, swallows callback errors, and drains before returning', async () => {
+    const htmlChunks = [
+      '<!DOCTYPE html><html><head><style>body{color:#fff}</style></head>',
+      '<body><main><h1 id="title">Live UI</h1>',
+      '<section><p>Chunk 3</p></section>',
+      '<script>document.getElementById("title").dataset.ready="1";</script>',
+      '</main></body></html>',
+    ];
+    const callbackOrder: string[] = [];
+    let streamStartedAt = 0;
+    let streamConsumedAt = 0;
+
+    const sidecar = new ManagedDuplexSidecar({
+      resolveProviderConfig: () => ({
+        providerId: 'openai',
+        model: 'gpt-5.4',
+        baseUrl: 'http://127.0.0.1:1/v1',
+        effortMode: 'low',
+        apiKey: 'sk-test-slow-ui',
+      }),
+      buildSnapshot: (sessionId) => ({
+        sessionId,
+        isRunning: false,
+        recentMessages: [],
+      }),
+      createAgent: () =>
+        ({
+          newSessionId: async () => 'eph_slow_ui',
+          session: () => ({
+            prompt: () => {
+              streamStartedAt = Date.now();
+              const iter = (async function* () {
+                for (const chunk of htmlChunks) {
+                  yield { type: 'text_delta', delta: chunk };
+                }
+                streamConsumedAt = Date.now();
+              })();
+              return Object.assign(iter, {
+                result: Promise.resolve({ stopReason: 'end_turn' as const }),
+              });
+            },
+          }),
+          close: async () => {},
+        }) as never,
+    });
+    cleanups.push(() => sidecar.close());
+
+    const res = await sidecar.synthesizeIntelligentUi({
+      sessionId: 'sess_slow_ui',
+      goal: 'Render live status card',
+      kind: 'app',
+      progressThrottleMs: 0,
+      onProgress: async (progress) => {
+        await new Promise((r) => setTimeout(r, 25));
+        callbackOrder.push(`progress:${progress.phase}:${progress.charsReceived ?? 0}`);
+        if (progress.phase === 'generating' && (progress.charsReceived ?? 0) > 80) {
+          throw new Error('simulated slow progress consumer failure');
+        }
+      },
+      onDelta: async (delta) => {
+        await new Promise((r) => setTimeout(r, 25));
+        callbackOrder.push(`delta:${delta.length}`);
+        if (delta.includes('Chunk 3')) {
+          throw new Error('simulated slow delta consumer failure');
+        }
+      },
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.rawText, htmlChunks.join(''));
+    const streamConsumeMs = streamConsumedAt - streamStartedAt;
+    assert.ok(
+      streamConsumeMs < 60,
+      `Expected UI synthesis stream consumption without callback stall (<60ms), took ${streamConsumeMs}ms`,
+    );
+
+    // Every delta and validating progress callback must have drained in FIFO order before return
+    const deltaEntries = callbackOrder.filter((entry) => entry.startsWith('delta:'));
+    assert.deepEqual(
+      deltaEntries,
+      htmlChunks.map((c) => `delta:${c.length}`),
+    );
+    assert.equal(
+      callbackOrder[callbackOrder.length - 1],
+      `progress:validating:${res.rawText.length}`,
+      'Final validating progress event must drain before synthesizeIntelligentUi resolves',
+    );
+  });
+
+  it('benchmark: eliminates serial preflight and per-chunk 100ms sink delay regressions', async () => {
+    const SINK_DELAY_MS = 100;
+    const PREFLIGHT_STEP_MS = 60;
+    const CHUNKS = ['tok1 ', 'tok2 ', 'tok3 ', 'tok4'];
+
+    // Simulated "before" baseline: serial snapshot + emit(started) + config, plus per-chunk awaited sink
+    const beforePreflightStart = Date.now();
+    await new Promise((r) => setTimeout(r, PREFLIGHT_STEP_MS)); // buildSnapshot
+    await new Promise((r) => setTimeout(r, SINK_DELAY_MS)); // awaited emit('sidecar.started')
+    await new Promise((r) => setTimeout(r, PREFLIGHT_STEP_MS)); // resolveProviderConfig
+    const beforePreflightMs = Date.now() - beforePreflightStart;
+
+    const beforeStreamStart = Date.now();
+    for (const _chunk of CHUNKS) {
+      await new Promise((r) => setTimeout(r, SINK_DELAY_MS)); // awaited emit('sidecar.delta') per chunk
+    }
+    const beforeStreamConsumeMs = Date.now() - beforeStreamStart;
+
+    // Actual "after" implementation: parallel preflight + non-blocking queued started/deltas
+    let afterAskStart = 0;
+    let afterPromptStart = 0;
+    let afterStreamEnd = 0;
+    const afterEvents: string[] = [];
+
+    const sidecar = new ManagedDuplexSidecar({
+      buildSnapshot: async (sessionId) => {
+        await new Promise((r) => setTimeout(r, PREFLIGHT_STEP_MS));
+        return { sessionId, isRunning: true, recentMessages: [] };
+      },
+      resolveProviderConfig: async () => {
+        await new Promise((r) => setTimeout(r, PREFLIGHT_STEP_MS));
+        return {
+          providerId: 'openai',
+          model: 'gpt-5.4',
+          baseUrl: 'http://127.0.0.1:1/v1',
+          effortMode: 'low',
+          apiKey: 'sk-test-bench',
+        };
+      },
+      emitEvent: async (_sessionId, payload) => {
+        await new Promise((r) => setTimeout(r, SINK_DELAY_MS));
+        afterEvents.push(payload.type);
+      },
+      createAgent: () =>
+        ({
+          newSessionId: async () => 'eph_bench',
+          session: () => ({
+            prompt: () => {
+              afterPromptStart = Date.now();
+              const iter = (async function* () {
+                for (const chunk of CHUNKS) {
+                  yield { type: 'text_delta', delta: chunk };
+                }
+                afterStreamEnd = Date.now();
+              })();
+              return Object.assign(iter, {
+                result: Promise.resolve({ stopReason: 'end_turn' as const }),
+              });
+            },
+          }),
+          close: async () => {},
+        }) as never,
+    });
+    cleanups.push(() => sidecar.close());
+
+    afterAskStart = Date.now();
+    const res = await sidecar.askWhileRunning({
+      sessionId: 'sess_bench',
+      question: 'what step are we on?',
+    });
+    assert.equal(res.ok, true);
+
+    const afterPreflightMs = afterPromptStart - afterAskStart;
+    const afterStreamConsumeMs = afterStreamEnd - afterPromptStart;
+
+    assert.ok(
+      afterPreflightMs < beforePreflightMs * 0.6,
+      `Expected parallel preflight (${afterPreflightMs}ms) to beat serial baseline (${beforePreflightMs}ms)`,
+    );
+    assert.ok(
+      afterStreamConsumeMs < beforeStreamConsumeMs * 0.25,
+      `Expected non-blocking stream consumption (${afterStreamConsumeMs}ms) to beat per-chunk awaited baseline (${beforeStreamConsumeMs}ms)`,
+    );
+    assert.deepEqual(afterEvents, [
+      'sidecar.started',
+      'sidecar.delta',
+      'sidecar.delta',
+      'sidecar.delta',
+      'sidecar.delta',
+      'sidecar.completed',
+    ]);
   });
 });

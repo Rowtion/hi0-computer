@@ -272,7 +272,7 @@ interface SidecarAgentGeneration {
   estimatedBytes: number;
 }
 
-const DEFAULT_STAGE_FRAME_CAPTURE_TIMEOUT_MS = 600;
+const DEFAULT_STAGE_FRAME_CAPTURE_TIMEOUT_MS = 250;
 
 const SIDECAR_SYSTEM_INSTRUCTIONS = [
   'You are Hi0 Computer’s parallel read-only Duplex Sidecar observer.',
@@ -332,6 +332,30 @@ export function classifyRunningInputIntent(text: string): 'ask' | 'steer' {
   }
 
   return 'steer';
+}
+
+const VISUAL_SIDECAR_INTENT_PATTERNS: readonly RegExp[] = [
+  /\b(?:screen|screenshot|display|viewport|desktop|stage\s+frame|canvas|visual(?:ly)?|visible|rendered|rendering|ui|interface|layout|modal|dialog|popup|pop-up|button|icon|chart|graph|diagram|image|picture|photo|thumbnail|color|colour|font|blank\s+screen|white\s+screen|black\s+screen)\b/i,
+  /\b(?:what(?:'s|\s+is)\s+(?:on\s+(?:the\s+)?(?:screen|page|window|browser|desktop|stage)|showing|shown|displayed|visible)|(?:can|do)\s+you\s+see|what\s+(?:can|do)\s+you\s+see|look(?:s|ing)?\s+like|on\s+the\s+(?:screen|page|window|browser|desktop|stage)|in\s+the\s+(?:window|browser|screenshot|image|picture|chart|graph|diagram))\b/i,
+  /(?:屏幕|画面|界面|截图|窗口|桌面|画布|图表|图片|图像|照片|按钮|弹窗|对话框|颜色|布局|渲染|显示(?:了|着|的|什么|出)|看到|看见|看得见|长什么样|白屏|黑屏|花屏|视觉)/,
+];
+
+/**
+ * Deterministic zero-latency visual-intent classifier used when `includeStageFrame` is omitted
+ * on `ManagedDuplexSidecar.askWhileRunning`, avoiding unnecessary stage screenshot capture on
+ * plain text status questions while preserving capture for visual questions.
+ */
+export function isVisualSidecarQuestion(question: string): boolean {
+  const clean = question.replace(/\s+/g, ' ').trim();
+  if (!clean) {
+    return false;
+  }
+  for (const re of VISUAL_SIDECAR_INTENT_PATTERNS) {
+    if (re.test(clean)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function clipTail(raw: string | undefined, maxChars: number): string {
@@ -523,6 +547,7 @@ export class ManagedDuplexSidecar {
   >();
   private readonly unsupportedLowEffort = new Set<string>();
   private readonly activeQueries = new Map<string, AbortController>();
+  private readonly sessionEmitChains = new Map<string, Promise<void>>();
   private readonly agentActiveQueryCounts = new Map<FxAgent, number>();
   private readonly generationsByAgent = new Map<FxAgent, SidecarAgentGeneration>();
   private readonly retiringAgents = new Set<FxAgent>();
@@ -587,11 +612,43 @@ export class ManagedDuplexSidecar {
     return `${providerId}::${model.trim().toLowerCase()}`;
   }
 
-  private async emit(
+  private async emitNow(
     sessionId: string,
     payload: ManagedSessionEventPayload,
   ): Promise<void> {
     await this.options.emitEvent?.(sessionId, payload);
+  }
+
+  private enqueueEmit(
+    sessionId: string,
+    payload: ManagedSessionEventPayload,
+  ): Promise<void> {
+    const prev = this.sessionEmitChains.get(sessionId);
+    const current = prev
+      ? prev.then(() => this.emitNow(sessionId, payload))
+      : this.emitNow(sessionId, payload);
+    const settled = current.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.sessionEmitChains.set(sessionId, settled);
+    void settled.finally(() => {
+      if (this.sessionEmitChains.get(sessionId) === settled) {
+        this.sessionEmitChains.delete(sessionId);
+      }
+    });
+    return current;
+  }
+
+  private emitQueued(sessionId: string, payload: ManagedSessionEventPayload): void {
+    void this.enqueueEmit(sessionId, payload).catch(() => {});
+  }
+
+  private emit(
+    sessionId: string,
+    payload: ManagedSessionEventPayload,
+  ): Promise<void> {
+    return this.enqueueEmit(sessionId, payload);
   }
 
   private buildSidecarAgentOptions(
@@ -896,10 +953,31 @@ export class ManagedDuplexSidecar {
     let emittedFailed = false;
     let acquiredAgent: FxAgent | null = null;
     try {
-      const includeStageFrame = input.includeStageFrame !== false;
-      const snapshot = await this.options.buildSnapshot(input.sessionId, {
-        includeStageFrame: false,
-      });
+      const includeStageFrame =
+        typeof input.includeStageFrame === 'boolean'
+          ? input.includeStageFrame
+          : isVisualSidecarQuestion(question);
+
+      const startSnapshot = async (): Promise<ManagedLiveExecutionSnapshot> => {
+        const resolvedSnapshot = await this.options.buildSnapshot(input.sessionId, {
+          includeStageFrame: false,
+        });
+        if (!this.closed && !abortController.signal.aborted) {
+          const snapshotActiveTurnId = resolvedSnapshot.activeTurn?.turnId;
+          emittedStarted = true;
+          this.emitQueued(input.sessionId, {
+            type: 'sidecar.started',
+            queryId,
+            question,
+            ...(snapshotActiveTurnId ? { activeTurnId: snapshotActiveTurnId } : {}),
+          });
+        }
+        return resolvedSnapshot;
+      };
+      const startConfig = async (): Promise<ManagedResolvedProviderConfig> =>
+        this.options.resolveProviderConfig(input.sessionId);
+
+      const [snapshot, config] = await Promise.all([startSnapshot(), startConfig()]);
 
       if (this.closed) {
         throw new Error('ManagedDuplexSidecar is closed.');
@@ -909,21 +987,6 @@ export class ManagedDuplexSidecar {
       }
 
       const activeTurnId = snapshot.activeTurn?.turnId;
-      emittedStarted = true;
-      await this.emit(input.sessionId, {
-        type: 'sidecar.started',
-        queryId,
-        question,
-        ...(activeTurnId ? { activeTurnId } : {}),
-      });
-
-      const config = await this.options.resolveProviderConfig(input.sessionId);
-      if (this.closed) {
-        throw new Error('ManagedDuplexSidecar is closed.');
-      }
-      if (abortController.signal.aborted) {
-        throw new Error('Sidecar query cancelled.');
-      }
       const preset = getManagedProviderPreset(config.providerId);
       const rawBaseUrl = (config.baseUrl || preset.defaultBaseUrl).trim().replace(/\/+$/, '');
       const isNativeGoogle =
@@ -1025,7 +1088,7 @@ export class ManagedDuplexSidecar {
               if (ev.type === 'text_delta' && typeof ev.delta === 'string' && ev.delta.length > 0) {
                 emittedDelta = true;
                 answer += ev.delta;
-                await this.emit(input.sessionId, {
+                this.emitQueued(input.sessionId, {
                   type: 'sidecar.delta',
                   queryId,
                   delta: ev.delta,
@@ -1233,8 +1296,21 @@ export class ManagedDuplexSidecar {
       let lastProgressAt = 0;
       let lastProgressPhase: UiSynthesisPhase | null = null;
       let lastProgressMilestone: UiSynthesisMilestone | undefined;
+      let callbackChain: Promise<void> = Promise.resolve();
 
-      const emitProgress = async (
+      const enqueueCallback = (task: () => void | Promise<void>): void => {
+        callbackChain = callbackChain
+          .then(() => task())
+          .catch(() => {
+            // Non-fatal progress/delta callback safeguard
+          });
+      };
+
+      const drainCallbacks = async (): Promise<void> => {
+        await callbackChain;
+      };
+
+      const queueProgress = (
         phase: UiSynthesisPhase,
         opts?: {
           milestone?: UiSynthesisMilestone;
@@ -1242,11 +1318,12 @@ export class ManagedDuplexSidecar {
           attempt?: number;
           force?: boolean;
         },
-      ): Promise<void> => {
+      ): void => {
         if (!input.onProgress || abortController.signal.aborted) return;
         const now = Date.now();
         const phaseChanged = phase !== lastProgressPhase;
-        const milestoneChanged = opts?.milestone !== undefined && opts.milestone !== lastProgressMilestone;
+        const milestoneChanged =
+          opts?.milestone !== undefined && opts.milestone !== lastProgressMilestone;
         if (
           !opts?.force &&
           !phaseChanged &&
@@ -1258,19 +1335,17 @@ export class ManagedDuplexSidecar {
         lastProgressAt = now;
         lastProgressPhase = phase;
         lastProgressMilestone = opts?.milestone;
-        try {
-          await input.onProgress({
-            phase,
-            ...(opts?.milestone ? { milestone: opts.milestone } : {}),
-            ...(typeof opts?.charsReceived === 'number'
-              ? { charsReceived: opts.charsReceived }
-              : {}),
-            ...(typeof opts?.attempt === 'number' ? { attempt: opts.attempt } : {}),
-            elapsedMs: Math.max(0, now - startedAt),
-          });
-        } catch {
-          // Non-fatal progress callback safeguard
-        }
+        const progressEvent: UiSynthesisProgressEvent = {
+          phase,
+          ...(opts?.milestone ? { milestone: opts.milestone } : {}),
+          ...(typeof opts?.charsReceived === 'number'
+            ? { charsReceived: opts.charsReceived }
+            : {}),
+          ...(typeof opts?.attempt === 'number' ? { attempt: opts.attempt } : {}),
+          elapsedMs: Math.max(0, now - startedAt),
+        };
+        const onProgress = input.onProgress;
+        enqueueCallback(() => onProgress(progressEvent));
       };
 
       for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -1309,13 +1384,18 @@ export class ManagedDuplexSidecar {
                 emittedDelta = true;
                 rawText += ev.delta;
                 if (synthesisMode === 'app') {
-                  await emitProgress('generating', {
+                  queueProgress('generating', {
                     milestone: detectInteractiveHtmlMilestone(rawText),
                     charsReceived: rawText.length,
                     attempt: 1,
                   });
                 }
-                await input.onDelta?.(ev.delta, rawText);
+                if (input.onDelta) {
+                  const deltaChunk = ev.delta;
+                  const accumulated = rawText;
+                  const onDelta = input.onDelta;
+                  enqueueCallback(() => onDelta(deltaChunk, accumulated));
+                }
               }
             }
 
@@ -1382,7 +1462,7 @@ export class ManagedDuplexSidecar {
       let safeHtml: string | undefined;
       if (synthesisMode === 'app' && !abortController.signal.aborted) {
         const candidateHtml = sanitizeInteractiveHtmlApp(rawText, input.theme ?? 'dark');
-        await emitProgress('validating', {
+        queueProgress('validating', {
           charsReceived: rawText.length,
           attempt: 1,
           force: true,
@@ -1395,7 +1475,7 @@ export class ManagedDuplexSidecar {
         } else if (smoke.error && !abortController.signal.aborted) {
           let repairPassed = false;
           try {
-            await emitProgress('repairing', {
+            queueProgress('repairing', {
               milestone: 'markup',
               charsReceived: 0,
               attempt: 2,
@@ -1435,7 +1515,7 @@ export class ManagedDuplexSidecar {
                   ev.delta.length > 0
                 ) {
                   repairedRawText += ev.delta;
-                  await emitProgress('repairing', {
+                  queueProgress('repairing', {
                     milestone: detectInteractiveHtmlMilestone(repairedRawText),
                     charsReceived: repairedRawText.length,
                     attempt: 2,
@@ -1458,7 +1538,7 @@ export class ManagedDuplexSidecar {
                 repairedRawText,
                 input.theme ?? 'dark',
               );
-              await emitProgress('revalidating', {
+              queueProgress('revalidating', {
                 charsReceived: repairedRawText.length,
                 attempt: 2,
                 force: true,
@@ -1493,6 +1573,8 @@ export class ManagedDuplexSidecar {
       if (abortController.signal.aborted) {
         throw new Error('Intelligent UI synthesis cancelled.');
       }
+
+      await drainCallbacks();
 
       return {
         ok: true,
