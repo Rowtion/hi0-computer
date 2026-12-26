@@ -17,7 +17,6 @@ import {
   Palette,
   Pause,
   Play,
-  Plug,
   RefreshCw,
   RotateCcw,
   Shield,
@@ -264,7 +263,6 @@ export function SettingsModal({
   const [snapshotError, setSnapshotError] = useState<string | null>(null);
   const [updateInfo, setUpdateInfo] = useState<Hi0UpdateInfo | null>(initialUpdateInfo);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
-  const [connectedConnectorsCount, setConnectedConnectorsCount] = useState(0);
   const [bootstrapSnapshot, setBootstrapSnapshot] = useState<RuntimeBootstrapSnapshot | null>(
     initialBootstrapSnapshot,
   );
@@ -445,32 +443,6 @@ export function SettingsModal({
       setUpdateInfo((prev) => prev ?? initialUpdateInfo);
     }
   }, [initialUpdateInfo]);
-
-  const refreshConnectorsCount = useCallback(async () => {
-    try {
-      const res = await hubFetch('/api/connectors/status');
-      if (!res.ok) return;
-      const data = (await res.json().catch(() => null)) as {
-        ok?: boolean;
-        github?: { connected?: boolean };
-        slack?: { connected?: boolean };
-        telegram?: { connected?: boolean };
-      } | null;
-      if (!data?.ok) return;
-      const count =
-        (data.github?.connected ? 1 : 0) +
-        (data.slack?.connected ? 1 : 0) +
-        (data.telegram?.connected ? 1 : 0);
-      setConnectedConnectorsCount(count);
-    } catch {
-      // Ignore offline/bootstrap transient status fetch errors
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!open) return;
-    void refreshConnectorsCount();
-  }, [open, refreshConnectorsCount]);
 
   const {
     updater: inAppUpdater,
@@ -876,38 +848,6 @@ export function SettingsModal({
                               </span>
                               <span className="hi0-macset__row-right">
                                 <span>{preferredVoice}</span>
-                                <ChevronRight size={15} aria-hidden="true" />
-                              </span>
-                            </ChromeButton>
-
-                            <ChromeButton
-                              className="hi0-macset__row hi0-macset__row--drill"
-                              data-route-link="connectors"
-                              onClick={() => navigate('connectors')}
-                            >
-                              <span className="hi0-macset__row-left">
-                                <span className="hi0-macset__row-icon" aria-hidden="true">
-                                  <Plug size={17} strokeWidth={1.9} />
-                                </span>
-                                <span className="hi0-macset__row-text">
-                                  <span className="hi0-macset__row-title">
-                                    {t('settings.connectors.rowTitle')}
-                                  </span>
-                                  <span className="hi0-macset__row-sub">
-                                    {t('settings.connectors.rowDesc')}
-                                  </span>
-                                </span>
-                              </span>
-                              <span className="hi0-macset__row-right">
-                                {connectedConnectorsCount > 0 ? (
-                                  <Badge size="sm" tone="success">
-                                    {t('settings.connectors.connectedCountBadge', {
-                                      count: connectedConnectorsCount,
-                                    })}
-                                  </Badge>
-                                ) : (
-                                  <span>{t('settings.connectors.notConnected')}</span>
-                                )}
                                 <ChevronRight size={15} aria-hidden="true" />
                               </span>
                             </ChromeButton>
@@ -2258,12 +2198,11 @@ export function SettingsModal({
                     <VoiceAndOrbSettingsSection theme={theme} />
                   ) : null}
 
-                  {/* ==================== Connectors ==================== */}
+                  {/* ==================== Connectors (deferred from root nav for Composio migration) ==================== */}
                   {currentRoute === 'connectors' ? (
                     <ConnectorsSettingsSection
                       active={open && currentRoute === 'connectors'}
                       onChanged={() => {
-                        void refreshConnectorsCount();
                         onAgentChanged?.();
                       }}
                     />

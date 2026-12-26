@@ -2659,15 +2659,14 @@ test('SettingsModal exposes Personalization & Integrations drill-in rows (Appear
     egressMode: 'all' as const,
   };
 
-  // 1. Unified M3 sheet shows Preferences & Connections drill-in rows and consolidated About Hi0 row (zero misleading "3 Available" badge when 0 connected)
+  // 1. Unified M3 sheet shows Preferences & Connections drill-in rows and consolidated About Hi0 row (connectors entry deferred until Composio migration)
   const unifiedHtml = renderToStaticMarkup(
     React.createElement(SettingsModal, { ...baseProps, requestedRoute: null }),
   );
   assert.match(unifiedHtml, /data-route-link="appearance"/);
   assert.match(unifiedHtml, /data-route-link="voice"/);
-  assert.match(unifiedHtml, /data-route-link="connectors"/);
+  assert.doesNotMatch(unifiedHtml, /data-route-link="connectors"/);
   assert.match(unifiedHtml, /data-route-link="general\/about"/);
-  assert.match(unifiedHtml, /Not Connected/);
   assert.doesNotMatch(unifiedHtml, /3 Available/);
 
   // 2. Appearance & Language drill-in renders Language switcher, Light/Dark/Auto theme selector, and Wallpaper controls with Back crumb
