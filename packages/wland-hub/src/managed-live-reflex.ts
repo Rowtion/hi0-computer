@@ -131,6 +131,7 @@ export interface RawDomPageSummary {
 
 interface RawInteractiveProbe {
   __hi0InteractiveProbe?: true;
+  readyState?: string;
   url?: string;
   title?: string;
   scrollY?: number;
@@ -298,56 +299,138 @@ const PROBE_INTERACTIVE_STATE_EXPR = `(() => {
     }
     return (h >>> 0).toString(16);
   };
-  const isVisible = (el) => {
-    if (!el || typeof el.getBoundingClientRect !== 'function') return false;
+  const vw = window.innerWidth || 1280;
+  const vh = window.innerHeight || 800;
+  const visCache = new WeakMap();
+  const getVisibleInfo = (el, requireInViewport = false) => {
+    if (!el || typeof el.getBoundingClientRect !== 'function') return null;
+    if (visCache.has(el)) {
+      const cached = visCache.get(el);
+      if (!cached) return null;
+      return requireInViewport && !cached.inViewport ? null : cached;
+    }
     const r = el.getBoundingClientRect();
-    if (r.width < 4 || r.height < 4) return false;
+    if (r.width < 4 || r.height < 4) {
+      visCache.set(el, null);
+      return null;
+    }
+    const inViewport = r.bottom > 0 && r.top < vh && r.right > 0 && r.left < vw;
+    if (requireInViewport && !inViewport) {
+      return null;
+    }
     const st = window.getComputedStyle(el);
-    return st.visibility !== 'hidden' && st.display !== 'none' && Number(st.opacity || '1') > 0.04;
+    const ok = st.visibility !== 'hidden' && st.display !== 'none' && Number(st.opacity || '1') > 0.04;
+    const info = ok ? { rect: r, style: st, inViewport } : null;
+    visCache.set(el, info);
+    return info;
   };
+  const isVisible = (el) => Boolean(getVisibleInfo(el));
   const extractButtonsIn = (root, cap = 10) => {
     const out = [];
     const seen = new Set();
-    const els = root.querySelectorAll('button, [role="button"], input[type="button"], input[type="submit"], a, div, span');
-    for (const el of els) {
+    const primaryEls = root.querySelectorAll('button, [role="button"], input[type="button"], input[type="submit"], a');
+    for (const el of primaryEls) {
       if (out.length >= cap) break;
       if (!isVisible(el)) continue;
-      const tag = el.tagName;
-      if (tag === 'DIV' || tag === 'SPAN') {
-        if (el.children.length > 2) continue;
-        if (window.getComputedStyle(el).cursor !== 'pointer') continue;
-      }
-      const label = clean(el.innerText || el.textContent || el.getAttribute('aria-label') || el.getAttribute('value'), 44);
+      const rawText = clean(el.textContent || '', 44);
+      const label = rawText || clean(el.getAttribute('aria-label') || el.getAttribute('value') || '', 44);
       if (label.length >= 2 && label.length <= 40 && !seen.has(label)) {
         seen.add(label);
         out.push(label);
       }
     }
+    if (out.length < cap) {
+      let checked = 0;
+      const scanFallbackTag = (tag) => {
+        const list = root.getElementsByTagName(tag);
+        for (let i = 0; i < list.length; i++) {
+          if (out.length >= cap || checked >= 120) break;
+          const el = list[i];
+          if (el.children.length > 2) continue;
+          const rawText = clean(el.textContent || el.getAttribute('aria-label') || '', 44);
+          if (rawText.length < 2 || rawText.length > 40 || seen.has(rawText)) continue;
+          checked += 1;
+          const vis = getVisibleInfo(el, true);
+          if (!vis || vis.style.cursor !== 'pointer') continue;
+          seen.add(rawText);
+          out.push(rawText);
+        }
+      };
+      scanFallbackTag('div');
+      if (out.length < cap && checked < 120) scanFallbackTag('span');
+    }
     return out;
   };
 
   let activeDialog = null;
-  const dialogCandidates = Array.from(
-    document.querySelectorAll('dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]'),
-  );
-  for (const el of document.querySelectorAll('div, section')) {
-    if (dialogCandidates.length >= 8) break;
-    if (!isVisible(el)) continue;
-    const st = window.getComputedStyle(el);
-    if ((st.position === 'fixed' || st.position === 'absolute') && parseInt(st.zIndex || '0', 10) >= 10) {
-      const r = el.getBoundingClientRect();
-      if (r.width >= 180 && r.width <= window.innerWidth * 0.94 && r.height >= 80 && r.height <= window.innerHeight * 0.9) {
-        dialogCandidates.push(el);
-      }
-    }
-  }
-  for (const dlg of dialogCandidates) {
+  const semanticDialogSelector = 'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]';
+  for (const dlg of document.querySelectorAll(semanticDialogSelector)) {
     if (!isVisible(dlg)) continue;
     const btns = extractButtonsIn(dlg, 6);
     const txt = clean(dlg.innerText || dlg.textContent, 200);
-    if (txt && (btns.length >= 1 || dlg.matches('dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]'))) {
+    if (txt) {
       activeDialog = { text: txt, buttons: btns };
       break;
+    }
+  }
+  if (!activeDialog) {
+    const overlayCandidates = new Set();
+    if (typeof document.elementsFromPoint === 'function') {
+      const samplePoints = [
+        [Math.round(vw * 0.5), Math.round(vh * 0.5)],
+        [Math.round(vw * 0.5), Math.round(vh * 0.35)],
+      ];
+      for (const [px, py] of samplePoints) {
+        const hits = document.elementsFromPoint(px, py);
+        for (const hit of hits) {
+          let cur = hit;
+          let depth = 0;
+          while (cur && cur !== document.body && cur !== document.documentElement && depth < 12) {
+            if (cur.tagName === 'DIV' || cur.tagName === 'SECTION') {
+              overlayCandidates.add(cur);
+            }
+            cur = cur.parentElement;
+            depth += 1;
+          }
+        }
+      }
+    }
+    if (document.body) {
+      let topScanned = 0;
+      for (const child of document.body.children) {
+        if (topScanned >= 32) break;
+        topScanned += 1;
+        if (child.tagName === 'DIV' || child.tagName === 'SECTION') {
+          overlayCandidates.add(child);
+          let nestedScanned = 0;
+          for (const sub of child.children) {
+            if (nestedScanned >= 8) break;
+            nestedScanned += 1;
+            if (sub.tagName === 'DIV' || sub.tagName === 'SECTION') {
+              overlayCandidates.add(sub);
+            }
+          }
+        }
+      }
+    }
+    let checkedOverlays = 0;
+    for (const el of overlayCandidates) {
+      if (checkedOverlays >= 48) break;
+      checkedOverlays += 1;
+      const vis = getVisibleInfo(el);
+      if (!vis) continue;
+      if ((vis.style.position === 'fixed' || vis.style.position === 'absolute') && parseInt(vis.style.zIndex || '0', 10) >= 10) {
+        if (vis.rect.width >= 180 && vis.rect.width <= vw * 0.94 && vis.rect.height >= 80 && vis.rect.height <= vh * 0.9) {
+          const btns = extractButtonsIn(el, 6);
+          if (btns.length >= 1) {
+            const txt = clean(el.innerText || el.textContent, 200);
+            if (txt) {
+              activeDialog = { text: txt, buttons: btns };
+              break;
+            }
+          }
+        }
+      }
     }
   }
 
@@ -406,7 +489,7 @@ const PROBE_INTERACTIVE_STATE_EXPR = `(() => {
 
   let canvasFinger = '';
   try {
-    const canvases = Array.from(document.querySelectorAll('canvas')).filter(isVisible);
+    const canvases = Array.from(document.getElementsByTagName('canvas')).filter(isVisible);
     if (canvases.length > 0) {
       const probeC = document.createElement('canvas');
       probeC.width = 16;
@@ -427,11 +510,50 @@ const PROBE_INTERACTIVE_STATE_EXPR = `(() => {
     }
   } catch (_) {}
 
-  const bodyText = clean(document.body ? (document.body.innerText || document.body.textContent) : '', 420);
+  let bodyText = '';
+  if (document.body) {
+    const skipTags = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG']);
+    const chunks = [];
+    let totalLen = 0;
+    let walked = 0;
+    const walker = document.createTreeWalker(
+      document.body,
+      NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
+      {
+        acceptNode(node) {
+          if (node.nodeType === 1) {
+            const el = node;
+            if (
+              skipTags.has(el.tagName) ||
+              el.hidden ||
+              el.getAttribute('aria-hidden') === 'true' ||
+              (el.style && (el.style.display === 'none' || el.style.visibility === 'hidden'))
+            ) {
+              return NodeFilter.FILTER_REJECT;
+            }
+            return NodeFilter.FILTER_SKIP;
+          }
+          const val = node.nodeValue;
+          if (!val || !val.trim()) return NodeFilter.FILTER_SKIP;
+          return NodeFilter.FILTER_ACCEPT;
+        },
+      },
+    );
+    let cur;
+    while (totalLen < 460 && walked < 2000 && (cur = walker.nextNode())) {
+      walked += 1;
+      const t = String(cur.nodeValue || '').replace(/\\s+/g, ' ').trim();
+      if (!t) continue;
+      chunks.push(t);
+      totalLen += t.length + 1;
+    }
+    bodyText = clean(chunks.join(' '), 420);
+  }
   if (stateParts.length === 0 && bodyText) {
     stateParts.push('text=' + bodyText.slice(0, 200));
   }
 
+  const readyState = document.readyState || 'complete';
   const scrollY = Math.round(window.scrollY || 0);
   const url = location.href || '';
   const title = clean(document.title, 140);
@@ -448,6 +570,7 @@ const PROBE_INTERACTIVE_STATE_EXPR = `(() => {
 
   return {
     __hi0InteractiveProbe: true,
+    readyState,
     url,
     title,
     scrollY,
@@ -2270,50 +2393,60 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
         const resolveExpr = `((needleRaw) => {
           const needle = String(needleRaw || '').replace(/\\s+/g, ' ').trim().toLowerCase();
           if (!needle) return { found: false };
-          const isVisible = (el) => {
-            if (!el || typeof el.getBoundingClientRect !== 'function') return false;
+          const visCache = new WeakMap();
+          const getVisibleInfo = (el) => {
+            if (!el || typeof el.getBoundingClientRect !== 'function') return null;
+            if (visCache.has(el)) return visCache.get(el);
             const r = el.getBoundingClientRect();
-            if (r.width < 2 || r.height < 2) return false;
+            if (r.width < 2 || r.height < 2) {
+              visCache.set(el, null);
+              return null;
+            }
             const st = window.getComputedStyle(el);
-            return st.visibility !== 'hidden' && st.display !== 'none' && Number(st.opacity || '1') > 0.04;
+            const ok = st.visibility !== 'hidden' && st.display !== 'none' && Number(st.opacity || '1') > 0.04;
+            const info = ok ? { rect: r, style: st } : null;
+            visCache.set(el, info);
+            return info;
+          };
+          const scoreCandidates = (nodes, requirePointer) => {
+            let best = null;
+            let bestScore = 999;
+            let bestLabel = '';
+            for (const el of nodes) {
+              if (requirePointer && el.children.length > 2) continue;
+              const textLabel = String(el.textContent || '').replace(/\\s+/g, ' ').trim();
+              const label =
+                textLabel ||
+                String(el.getAttribute('aria-label') || el.getAttribute('value') || '')
+                  .replace(/\\s+/g, ' ')
+                  .trim();
+              if (!label || label.length > 140) continue;
+              const lower = label.toLowerCase();
+              let rank = 99;
+              if (lower === needle) rank = 0;
+              else if (lower.startsWith(needle)) rank = 2;
+              else if (lower.includes(needle)) rank = 4;
+              if (rank >= 99) continue;
+              const vis = getVisibleInfo(el);
+              if (!vis) continue;
+              if (requirePointer && vis.style.cursor !== 'pointer') continue;
+              const inDialog = Boolean(el.closest('dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]'));
+              const score = rank - (inDialog ? 1 : 0);
+              if (score < bestScore) {
+                best = el;
+                bestScore = score;
+                bestLabel = label;
+                if (score <= -1) break;
+              }
+            }
+            return best ? { best, bestLabel } : null;
           };
           const primarySelector = 'a, button, [role="button"], [role="link"], input[type="submit"], input[type="button"], summary';
-          const candidates = Array.from(document.querySelectorAll(primarySelector));
-          for (const el of document.querySelectorAll('div, span, label')) {
-            if (el.children.length > 2 || !isVisible(el)) continue;
-            if (window.getComputedStyle(el).cursor === 'pointer') {
-              candidates.push(el);
-            }
-          }
-          let best = null;
-          let bestScore = 999;
-          let bestLabel = '';
-          for (const el of candidates) {
-            if (!isVisible(el)) continue;
-            const rawLabel =
-              el.innerText ||
-              el.textContent ||
-              el.getAttribute('aria-label') ||
-              el.getAttribute('value') ||
-              '';
-            const label = String(rawLabel).replace(/\\s+/g, ' ').trim();
-            if (!label || label.length > 140) continue;
-            const lower = label.toLowerCase();
-            let rank = 99;
-            if (lower === needle) rank = 0;
-            else if (lower.startsWith(needle)) rank = 2;
-            else if (lower.includes(needle)) rank = 4;
-            if (rank >= 99) continue;
-            const inDialog = Boolean(el.closest('dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]'));
-            const score = rank - (inDialog ? 1 : 0);
-            if (score < bestScore) {
-              best = el;
-              bestScore = score;
-              bestLabel = label;
-              if (score <= -1) break;
-            }
-          }
-          if (!best) return { found: false };
+          const matched =
+            scoreCandidates(document.querySelectorAll(primarySelector), false) ||
+            scoreCandidates(document.querySelectorAll('div, span, label'), true);
+          if (!matched) return { found: false };
+          const { best, bestLabel } = matched;
           best.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
           const rect = best.getBoundingClientRect();
           const cx = Math.round(rect.left + rect.width / 2);
@@ -2447,25 +2580,35 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
         // Wait up to 320ms total if navigation is in progress
         let finalUrl = afterProbe?.url || clicked.prevUrl || '';
         let finalTitle = afterProbe?.title || '';
-        const deadline = startedAt + 360;
-        while (Date.now() < deadline) {
-          const probe = await evalCdpJson<{ readyState: string; url: string; title: string }>(
-            cdpBackend.cdpCommand,
-            `({ readyState: document.readyState || 'complete', url: location.href || '', title: String(document.title || '').replace(/\\s+/g, ' ').trim().slice(0, 180) })`,
-            targetId,
-          );
-          if (probe) {
-            finalUrl = probe.url || finalUrl;
-            finalTitle = probe.title || finalTitle;
-            if (
-              probe.readyState !== 'loading' &&
-              (finalUrl !== clicked.prevUrl || Date.now() - startedAt >= 45)
-            ) {
-              break;
+        const urlChangedAfterClick = Boolean(
+          afterProbe?.url && clicked.prevUrl && afterProbe.url !== clicked.prevUrl,
+        );
+        const shouldPollReadyState =
+          !afterProbe ||
+          !afterProbe.readyState ||
+          afterProbe.readyState === 'loading' ||
+          urlChangedAfterClick;
+        if (shouldPollReadyState) {
+          const deadline = startedAt + 360;
+          while (Date.now() < deadline) {
+            const probe = await evalCdpJson<{ readyState: string; url: string; title: string }>(
+              cdpBackend.cdpCommand,
+              `({ readyState: document.readyState || 'complete', url: location.href || '', title: String(document.title || '').replace(/\\s+/g, ' ').trim().slice(0, 180) })`,
+              targetId,
+            );
+            if (probe) {
+              finalUrl = probe.url || finalUrl;
+              finalTitle = probe.title || finalTitle;
+              if (
+                probe.readyState !== 'loading' &&
+                (finalUrl !== clicked.prevUrl || Date.now() - startedAt >= 45)
+              ) {
+                break;
+              }
             }
+            if (Date.now() + 45 >= deadline) break;
+            await sleep(45);
           }
-          if (Date.now() + 45 >= deadline) break;
-          await sleep(45);
         }
 
         if (beforeProbe && finalUrl !== afterProbe?.url) {

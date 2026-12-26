@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { performance } from 'node:perf_hooks';
 import { describe, it } from 'node:test';
+import vm from 'node:vm';
 import {
   createLiveReflexActuators,
   type LiveReflexHostBrowserLike,
@@ -15,6 +16,7 @@ function sleep(ms: number): Promise<void> {
 function makeProbeValue(overrides: Record<string, unknown> = {}) {
   return {
     __hi0InteractiveProbe: true,
+    readyState: 'complete',
     stateSig: 'stable-state',
     url: 'https://example.com/app',
     title: 'Example App',
@@ -78,6 +80,18 @@ function createMockHostBrowser(options: {
                 cx: options.clickTextCoords?.cx ?? 420,
                 cy: options.clickTextCoords?.cy ?? 260,
               },
+            },
+          } as T,
+        };
+      }
+      if (expr.includes('__hi0InteractiveProbe')) {
+        return {
+          ok: true,
+          result: {
+            result: {
+              value: makeProbeValue(
+                options.probeStateSig ? { textDigest: options.probeStateSig } : undefined,
+              ),
             },
           } as T,
         };
@@ -279,6 +293,12 @@ describe('managed-live-reflex cdpBatch input pipelining and fallbacks', () => {
                   },
                 },
               } as T,
+            };
+          }
+          if (expr.includes('__hi0InteractiveProbe')) {
+            return {
+              ok: true,
+              result: { result: { value: makeProbeValue({ url: 'https://example.com/vm' }) } } as T,
             };
           }
           if (expr.includes('readyState:')) {
@@ -687,5 +707,489 @@ describe('managed-live-reflex cdpBatch input pipelining and fallbacks', () => {
       `Expected batched key (${batchKeyAvgMs.toFixed(1)}ms) to be significantly faster than sequential (${seqKeyAvgMs.toFixed(1)}ms)`,
     );
     assert.equal(batchRec.batches.length, iterations * 2);
+  });
+
+  it('click_text skips readyState polling on non-navigating clicks and still polls during navigation', async () => {
+    // 1. Non-navigating click: afterProbe reports readyState === 'complete' and unchanged URL
+    let nonNavReadyStatePolls = 0;
+    let nonNavProbeCount = 0;
+    const nonNavReflex = createLiveReflexActuators({
+      hostBrowser: {
+        isEnabled: () => true,
+        isRunning: () => true,
+        getActiveTabId: () => 'tab-non-nav',
+        launchApp: async () => ({ ok: true }),
+        cdpTargets: async () => [
+          {
+            targetId: 'tab-non-nav',
+            type: 'page',
+            title: 'Dashboard',
+            url: 'https://example.com/dashboard',
+          },
+        ],
+        cdpCommand: async <T = unknown>(
+          method: string,
+          params?: Record<string, unknown>,
+        ): Promise<CdpCommandResult<T>> => {
+          if (method === 'Runtime.evaluate') {
+            const expr = String(params?.expression ?? '');
+            if (expr.includes('__hi0InteractiveProbe')) {
+              nonNavProbeCount += 1;
+              return {
+                ok: true,
+                result: {
+                  result: {
+                    value: makeProbeValue({
+                      readyState: 'complete',
+                      url: 'https://example.com/dashboard',
+                      title: 'Dashboard',
+                      stateSig: nonNavProbeCount === 1 ? 'sig-before' : 'sig-after',
+                    }),
+                  },
+                } as T,
+              };
+            }
+            if (expr.includes('const primarySelector =')) {
+              return {
+                ok: true,
+                result: {
+                  result: {
+                    value: {
+                      found: true,
+                      matchedText: 'Toggle Filter',
+                      prevUrl: 'https://example.com/dashboard',
+                      cx: 240,
+                      cy: 120,
+                    },
+                  },
+                } as T,
+              };
+            }
+            if (expr.includes('readyState:')) {
+              nonNavReadyStatePolls += 1;
+              return {
+                ok: true,
+                result: {
+                  result: {
+                    value: {
+                      readyState: 'complete',
+                      url: 'https://example.com/dashboard',
+                      title: 'Dashboard',
+                    },
+                  },
+                } as T,
+              };
+            }
+          }
+          return { ok: true, result: {} as T };
+        },
+      },
+      postActionSettleMs: 0,
+    });
+
+    const nonNavRes = await nonNavReflex.browserAction({
+      sessionId: 'sess-non-nav-click',
+      action: 'click_text',
+      text: 'Toggle Filter',
+    });
+    assert.equal(nonNavRes.ok, true);
+    assert.equal(nonNavRes.uiChanged, true);
+    assert.equal(nonNavProbeCount, 2, 'Expected beforeProbe and afterProbe only');
+    assert.equal(
+      nonNavReadyStatePolls,
+      0,
+      'Non-navigating click_text must execute zero readyState polling round-trips after afterProbe',
+    );
+
+    // 2. Navigating click: afterProbe reports readyState === 'loading' -> polls until complete and re-probes on URL change
+    let navReadyStatePolls = 0;
+    let navProbeCount = 0;
+    const navReflex = createLiveReflexActuators({
+      hostBrowser: {
+        isEnabled: () => true,
+        isRunning: () => true,
+        getActiveTabId: () => 'tab-nav',
+        launchApp: async () => ({ ok: true }),
+        cdpTargets: async () => [
+          {
+            targetId: 'tab-nav',
+            type: 'page',
+            title: 'Home',
+            url: 'https://example.com/home',
+          },
+        ],
+        cdpCommand: async <T = unknown>(
+          method: string,
+          params?: Record<string, unknown>,
+        ): Promise<CdpCommandResult<T>> => {
+          if (method === 'Runtime.evaluate') {
+            const expr = String(params?.expression ?? '');
+            if (expr.includes('__hi0InteractiveProbe')) {
+              navProbeCount += 1;
+              if (navProbeCount === 1) {
+                return {
+                  ok: true,
+                  result: {
+                    result: {
+                      value: makeProbeValue({
+                        readyState: 'complete',
+                        url: 'https://example.com/home',
+                        title: 'Home',
+                        stateSig: 'sig-home',
+                      }),
+                    },
+                  } as T,
+                };
+              }
+              if (navProbeCount === 2) {
+                return {
+                  ok: true,
+                  result: {
+                    result: {
+                      value: makeProbeValue({
+                        readyState: 'loading',
+                        url: 'https://example.com/home',
+                        title: 'Home',
+                        stateSig: 'sig-loading',
+                      }),
+                    },
+                  } as T,
+                };
+              }
+              return {
+                ok: true,
+                result: {
+                  result: {
+                    value: makeProbeValue({
+                      readyState: 'complete',
+                      url: 'https://example.com/next',
+                      title: 'Next Page',
+                      stateSig: 'sig-next',
+                    }),
+                  },
+                } as T,
+              };
+            }
+            if (expr.includes('const primarySelector =')) {
+              return {
+                ok: true,
+                result: {
+                  result: {
+                    value: {
+                      found: true,
+                      matchedText: 'Open Next',
+                      prevUrl: 'https://example.com/home',
+                      cx: 310,
+                      cy: 180,
+                    },
+                  },
+                } as T,
+              };
+            }
+            if (expr.includes('readyState:')) {
+              navReadyStatePolls += 1;
+              return {
+                ok: true,
+                result: {
+                  result: {
+                    value:
+                      navReadyStatePolls === 1
+                        ? {
+                            readyState: 'loading',
+                            url: 'https://example.com/home',
+                            title: 'Home',
+                          }
+                        : {
+                            readyState: 'complete',
+                            url: 'https://example.com/next',
+                            title: 'Next Page',
+                          },
+                  },
+                } as T,
+              };
+            }
+          }
+          return { ok: true, result: {} as T };
+        },
+      },
+      postActionSettleMs: 0,
+    });
+
+    const navRes = await navReflex.browserAction({
+      sessionId: 'sess-nav-click',
+      action: 'click_text',
+      text: 'Open Next',
+    });
+    assert.equal(navRes.ok, true);
+    assert.equal(navReadyStatePolls, 2, 'Navigating click must poll readyState until !== loading');
+    assert.equal(navProbeCount, 3, 'Expected re-probe once navigation updated the URL');
+    assert.equal(navRes.url, 'https://example.com/next');
+    assert.equal(navRes.title, 'Next Page');
+  });
+
+  it('click_text resolveExpr pre-filters text before layout/style and resolves custom cursor:pointer div/span fallbacks', async () => {
+    const capturedExprs: string[] = [];
+    const reflex = createLiveReflexActuators({
+      hostBrowser: {
+        isEnabled: () => true,
+        isRunning: () => true,
+        getActiveTabId: () => 'tab-dom',
+        launchApp: async () => ({ ok: true }),
+        cdpTargets: async () => [
+          {
+            targetId: 'tab-dom',
+            type: 'page',
+            title: 'DOM Test',
+            url: 'https://example.com/dom',
+          },
+        ],
+        cdpCommand: async <T = unknown>(
+          method: string,
+          params?: Record<string, unknown>,
+        ): Promise<CdpCommandResult<T>> => {
+          if (method === 'Runtime.evaluate') {
+            const expr = String(params?.expression ?? '');
+            capturedExprs.push(expr);
+            if (expr.includes('__hi0InteractiveProbe')) {
+              return {
+                ok: true,
+                result: { result: { value: makeProbeValue() } } as T,
+              };
+            }
+            if (expr.includes('const primarySelector =')) {
+              return { ok: true, result: { result: { value: { found: false } } } as T };
+            }
+          }
+          return { ok: true, result: {} as T };
+        },
+      },
+      postActionSettleMs: 0,
+    });
+
+    await reflex.browserAction({
+      sessionId: 'sess-capture-1',
+      action: 'click_text',
+      text: 'Custom Tile',
+    });
+    const probeExpr = capturedExprs.find((e) => e.includes('__hi0InteractiveProbe'));
+    const resolveCustomExpr = capturedExprs.find((e) => e.includes('const primarySelector ='));
+    assert.ok(probeExpr, 'Expected PROBE_INTERACTIVE_STATE_EXPR to be evaluated');
+    assert.ok(resolveCustomExpr, 'Expected click_text resolveExpr to be evaluated');
+
+    interface MockEl {
+      tagName: string;
+      textContent: string;
+      innerText?: string;
+      children: MockEl[];
+      attrs: Record<string, string>;
+      rect: { left: number; top: number; right: number; bottom: number; width: number; height: number };
+      style: Record<string, string>;
+      inDialog?: boolean;
+      parentElement?: MockEl | null;
+      rectCalls: number;
+      styleCalls: number;
+      scrolledIntoView: boolean;
+      getBoundingClientRect: () => MockEl['rect'];
+      getAttribute: (name: string) => string | null;
+      closest: (sel: string) => MockEl | null;
+      scrollIntoView: () => void;
+      querySelectorAll: (sel: string) => MockEl[];
+      getElementsByTagName: (tag: string) => MockEl[];
+    }
+
+    const makeEl = (opts: {
+      tag: string;
+      text: string;
+      cursor?: string;
+      position?: string;
+      zIndex?: string;
+      width?: number;
+      height?: number;
+      children?: MockEl[];
+      attrs?: Record<string, string>;
+      inDialog?: boolean;
+    }): MockEl => {
+      const w = opts.width ?? 120;
+      const h = opts.height ?? 36;
+      const el: MockEl = {
+        tagName: opts.tag.toUpperCase(),
+        textContent: opts.text,
+        innerText: opts.text,
+        children: opts.children ?? [],
+        attrs: opts.attrs ?? {},
+        rect: { left: 100, top: 100, right: 100 + w, bottom: 100 + h, width: w, height: h },
+        style: {
+          visibility: 'visible',
+          display: 'block',
+          opacity: '1',
+          cursor: opts.cursor ?? 'default',
+          position: opts.position ?? 'static',
+          zIndex: opts.zIndex ?? 'auto',
+        },
+        inDialog: opts.inDialog,
+        parentElement: null,
+        rectCalls: 0,
+        styleCalls: 0,
+        scrolledIntoView: false,
+        getBoundingClientRect() {
+          this.rectCalls += 1;
+          return this.rect;
+        },
+        getAttribute(name: string) {
+          return this.attrs[name] ?? null;
+        },
+        closest() {
+          return this.inDialog ? this : null;
+        },
+        scrollIntoView() {
+          this.scrolledIntoView = true;
+        },
+        querySelectorAll(sel: string) {
+          if (sel.includes('button')) {
+            return this.children.filter((c) => c.tagName === 'BUTTON');
+          }
+          return [];
+        },
+        getElementsByTagName(tag: string) {
+          return this.children.filter((c) => c.tagName === tag.toUpperCase());
+        },
+      };
+      for (const c of el.children) c.parentElement = el;
+      return el;
+    };
+
+    const primaryBtn = makeEl({ tag: 'button', text: 'Save Changes' });
+    const noisyDiv = makeEl({ tag: 'div', text: 'Unrelated Card', cursor: 'pointer' });
+    const customDiv = makeEl({ tag: 'div', text: 'Custom Tile', cursor: 'pointer' });
+    const nonPointerDiv = makeEl({ tag: 'div', text: 'Custom Tile', cursor: 'default' });
+
+    const runResolve = (expr: string, primaryNodes: MockEl[], fallbackNodes: MockEl[]) => {
+      const sandbox = {
+        WeakMap,
+        location: { href: 'https://example.com/dom' },
+        window: {
+          getComputedStyle(el: MockEl) {
+            el.styleCalls += 1;
+            return el.style;
+          },
+        },
+        document: {
+          querySelectorAll(sel: string) {
+            if (sel.includes('button')) return primaryNodes;
+            if (sel.includes('div, span, label')) return fallbackNodes;
+            return [];
+          },
+        },
+      };
+      return vm.runInNewContext(expr, sandbox) as {
+        found: boolean;
+        matchedText?: string;
+        cx?: number;
+        cy?: number;
+      };
+    };
+
+    // Custom cursor:pointer div resolves in Phase 2 when no semantic button matches,
+    // and unrelated non-matching divs never trigger layout or style reads.
+    const customRes = runResolve(resolveCustomExpr, [primaryBtn], [noisyDiv, nonPointerDiv, customDiv]);
+    assert.equal(customRes.found, true);
+    assert.equal(customRes.matchedText, 'Custom Tile');
+    assert.equal(noisyDiv.rectCalls, 0, 'Non-matching div must not trigger getBoundingClientRect');
+    assert.equal(noisyDiv.styleCalls, 0, 'Non-matching div must not trigger getComputedStyle');
+    assert.equal(customDiv.styleCalls, 1, 'Matched candidate must check computed style at most once');
+
+    // Probe expression: detects custom fixed-position modal when no semantic dialog exists,
+    // caches visibility, returns readyState, and never touches document.body.innerText.
+    const modalBtn = makeEl({ tag: 'button', text: 'Confirm Modal' });
+    const customModal = makeEl({
+      tag: 'div',
+      text: 'Custom Overlay Prompt Confirm Modal',
+      position: 'fixed',
+      zIndex: '50',
+      width: 400,
+      height: 200,
+      children: [modalBtn],
+    });
+    let innerTextReadCount = 0;
+    const mockBody = {
+      children: [customModal],
+      get innerText() {
+        innerTextReadCount += 1;
+        return 'SHOULD NOT BE READ';
+      },
+      textContent: 'SHOULD NOT BE READ',
+    };
+    const textNodes = [{ nodeType: 3, nodeValue: 'Hello from bounded tree walker' }];
+    let walkIdx = 0;
+    const probeSandbox = {
+      WeakMap,
+      Set,
+      Array,
+      Math,
+      Number,
+      String,
+      Boolean,
+      JSON,
+      parseInt,
+      NodeFilter: {
+        SHOW_ELEMENT: 1,
+        SHOW_TEXT: 4,
+        FILTER_ACCEPT: 1,
+        FILTER_REJECT: 2,
+        FILTER_SKIP: 3,
+      },
+      location: { href: 'https://example.com/dom' },
+      window: {
+        innerWidth: 1280,
+        innerHeight: 800,
+        scrollY: 0,
+        localStorage: {
+          length: 1,
+          key: () => 'gameState',
+          getItem: () => JSON.stringify({ score: 42 }),
+        },
+        getComputedStyle(el: MockEl) {
+          el.styleCalls += 1;
+          return el.style;
+        },
+      },
+      document: {
+        readyState: 'interactive',
+        title: 'DOM Test',
+        body: mockBody,
+        elementsFromPoint: () => [modalBtn, customModal],
+        querySelectorAll(sel: string) {
+          if (sel.includes('dialog[open]')) return [];
+          if (sel.includes('button')) return [primaryBtn, modalBtn];
+          return [];
+        },
+        getElementsByTagName(tag: string) {
+          if (tag === 'div') return [customDiv];
+          return [];
+        },
+        createTreeWalker() {
+          return {
+            nextNode() {
+              return walkIdx < textNodes.length ? textNodes[walkIdx++] : null;
+            },
+          };
+        },
+      },
+    };
+    const probeOut = vm.runInNewContext(probeExpr, probeSandbox) as {
+      __hi0InteractiveProbe: boolean;
+      readyState: string;
+      activeDialog: { text: string; buttons: string[] } | null;
+      visibleButtons: string[];
+      liveStateSummary: string;
+    };
+    assert.equal(probeOut.__hi0InteractiveProbe, true);
+    assert.equal(probeOut.readyState, 'interactive');
+    assert.equal(innerTextReadCount, 0, 'PROBE_INTERACTIVE_STATE_EXPR must not read document.body.innerText');
+    assert.ok(probeOut.activeDialog, 'Expected custom fixed-position modal to be detected');
+    assert.deepEqual(Array.from(probeOut.activeDialog.buttons), ['Confirm Modal']);
+    assert.equal(customModal.rectCalls, 1, 'Custom modal must be measured at most once via visibility cache');
+    assert.equal(customModal.styleCalls, 1, 'Custom modal style must be computed at most once via visibility cache');
+    assert.ok(probeOut.liveStateSummary.includes('score=42'));
   });
 });
