@@ -793,3 +793,921 @@ test('ManagedLiveThought leaf renders streaming thought from store slice and App
     resetManagedAgentStoreForTest();
   }
 });
+
+test('no active UI component in apps/space-console/src calls unfiltered useManagedAgent, useManagedAgent is deprecated, and ZeroSpiritOrb is React.memo', async () => {
+  const { readdirSync, readFileSync, statSync } = await import('node:fs');
+  const { join, resolve } = await import('node:path');
+  const srcRoot = resolve(import.meta.dirname, '../src');
+
+  const violations: string[] = [];
+  const walk = (dir: string) => {
+    for (const entry of readdirSync(dir)) {
+      const full = join(dir, entry);
+      const st = statSync(full);
+      if (st.isDirectory()) {
+        walk(full);
+        continue;
+      }
+      if (!/\.(ts|tsx)$/.test(entry)) continue;
+      if (full.endsWith('managed-agent/useManagedAgent.ts')) continue;
+      const content = readFileSync(full, 'utf8');
+      if (/\buseManagedAgent\s*\(/.test(content)) {
+        violations.push(full.slice(srcRoot.length + 1));
+      }
+    }
+  };
+  walk(srcRoot);
+  assert.deepEqual(
+    violations,
+    [],
+    `Found active UI components calling unfiltered useManagedAgent(): ${violations.join(', ')}`,
+  );
+
+  // useManagedAgent remains exported for backward compatibility and is marked @deprecated
+  const hookSrc = readFileSync(join(srcRoot, 'managed-agent/useManagedAgent.ts'), 'utf8');
+  assert.match(hookSrc, /@deprecated[\s\S]{0,400}export function useManagedAgent\(/);
+  const { useManagedAgent } = await import('../src/managed-agent/useManagedAgent');
+  assert.equal(typeof useManagedAgent, 'function', 'useManagedAgent must remain exported for backward compatibility');
+
+  // ZeroSpiritOrb is wrapped in React.memo
+  const { ZeroSpiritOrb } = await import('../src/managed-agent/ZeroSpiritOrb');
+  assert.equal(
+    (ZeroSpiritOrb as unknown as { $$typeof?: symbol }).$$typeof,
+    Symbol.for('react.memo'),
+    'ZeroSpiritOrb must be wrapped in React.memo',
+  );
+
+  // SpiritOrbDock root subscribes to useManagedSessionTools only (not useManagedSessionStreaming/Sidecar)
+  const dockSrc = readFileSync(join(srcRoot, 'managed-agent/SpiritOrbDock.tsx'), 'utf8');
+  const rootStart = dockSrc.indexOf('export function SpiritOrbDock(');
+  assert.ok(rootStart > 0, 'SpiritOrbDock export should exist');
+  const rootBody = dockSrc.slice(rootStart);
+  assert.equal(
+    rootBody.includes('useManagedSessionStreaming('),
+    false,
+    'SpiritOrbDock root must not call useManagedSessionStreaming',
+  );
+  assert.equal(
+    rootBody.includes('useManagedSessionSidecar('),
+    false,
+    'SpiritOrbDock root must not call useManagedSessionSidecar',
+  );
+  assert.ok(
+    rootBody.includes('useManagedSessionTools('),
+    'SpiritOrbDock root must retain useManagedSessionTools for orb tool reactions',
+  );
+});
+
+test('ManagedSessionDetailView self-subscribes when streaming prop is omitted and respects explicit streaming prop override', async () => {
+  const { I18nProvider } = await import('../src/i18n');
+  const { ManagedSessionDetailView } = await import(
+    '../src/managed-agent/ManagedSessionDetailView'
+  );
+  const {
+    applyManagedEventsToStoreForTest,
+    resetManagedAgentStoreForTest,
+  } = await import('../src/managed-agent/useManagedAgent');
+
+  resetManagedAgentStoreForTest();
+  const noop = () => undefined;
+  const session = {
+    id: 'sess_detail_1',
+    agentId: 'hi0',
+    provider: 'openai' as const,
+    model: 'gpt-4o',
+    title: 'Detail Streaming Test',
+    status: 'running' as const,
+    createdAt: 1000,
+    updatedAt: 1005,
+    messages: [],
+  };
+
+  try {
+    applyManagedEventsToStoreForTest([
+      { seq: 1, sessionId: 'sess_detail_1', timestamp: 1000, type: 'turn.started', turnId: 't1' },
+      {
+        seq: 2,
+        sessionId: 'sess_detail_1',
+        timestamp: 1005,
+        type: 'text.delta',
+        delta: 'Store-streamed detail reply',
+      },
+    ]);
+
+    // 1. Omitted `streaming` prop -> subscribes internally via useManagedSessionStreaming
+    const fromStoreHtml = renderToStaticMarkup(
+      React.createElement(
+        I18nProvider,
+        null,
+        React.createElement(ManagedSessionDetailView, {
+          configured: true,
+          session,
+          onCreateSession: noop,
+          onDeleteSession: noop,
+          onSendPrompt: noop,
+          onSteer: noop,
+          onCancel: noop,
+          onAnswerQuestion: noop,
+        }),
+      ),
+    );
+    assert.ok(
+      fromStoreHtml.includes('Store-streamed detail reply'),
+      'ManagedSessionDetailView must render live streaming text from store when streaming prop is omitted',
+    );
+
+    // 2. Explicit `streaming` prop override -> overrides store
+    const overrideHtml = renderToStaticMarkup(
+      React.createElement(
+        I18nProvider,
+        null,
+        React.createElement(ManagedSessionDetailView, {
+          configured: true,
+          session,
+          streaming: {
+            sessionId: 'sess_detail_1',
+            text: 'Explicit prop override reply',
+            thought: '',
+            tools: [],
+            startedAt: 1000,
+          },
+          onCreateSession: noop,
+          onDeleteSession: noop,
+          onSendPrompt: noop,
+          onSteer: noop,
+          onCancel: noop,
+          onAnswerQuestion: noop,
+        }),
+      ),
+    );
+    assert.ok(
+      overrideHtml.includes('Explicit prop override reply'),
+      'ManagedSessionDetailView must honor explicit streaming prop override',
+    );
+    assert.equal(overrideHtml.includes('Store-streamed detail reply'), false);
+  } finally {
+    resetManagedAgentStoreForTest();
+  }
+});
+
+test('detectHi0UiFenceIncremental matches extractHi0UiCodeFromDeliverableText across plain text, mid-stream fences, split chunks, and JSON deliverables, and scales linearly on 20,000-char streams', async () => {
+  const {
+    detectHi0UiFenceIncremental,
+    extractHi0UiCodeFromDeliverableText,
+    resetSpatialDeliverableForTest,
+  } = await import('../src/managed-agent/spatial-deliverable-store');
+
+  resetSpatialDeliverableForTest();
+  try {
+    // 1. Parity across plain text, mid-stream fence, split-chunk fence, CRLF + uppercase, trailing whitespace, and leading JSON
+    const samples: Array<{ name: string; chunks: string[] }> = [
+      {
+        name: 'plain text',
+        chunks: ['Hello ', 'world! ', 'Here is a normal markdown reply with ```js\nconst x = 1;\n``` and more text.'],
+      },
+      {
+        name: 'mid-stream fence',
+        chunks: [
+          'Sure, building your dashboard now.\n\n',
+          '```hi0-ui\n',
+          '{"title":"Sales","widgets":',
+          '[{"id":"w1"}]}\n',
+          '```\nAll done!',
+        ],
+      },
+      {
+        name: 'split-chunk fence (1-char splits across opening and closing fences)',
+        chunks: Array.from('Intro text\n```hi0-ui  \r\n{"k":"v"}\r\n```tail'),
+      },
+      {
+        name: 'case-insensitive hi0ui + whitespace-only header before body',
+        chunks: ['Prefix ', '```HI0UI', '\n', '   \n', '  ', '{"ok":true}', '`', '``'],
+      },
+      {
+        name: 'leading JSON object with leading whitespace',
+        chunks: ['  \n ', '{', '"type":"card",', '"title":"Live"', '}'],
+      },
+    ];
+
+    for (const sample of samples) {
+      let acc = '';
+      const turnKey = `parity:${sample.name}`;
+      for (let i = 0; i < sample.chunks.length; i += 1) {
+        acc += sample.chunks[i]!;
+        const inc = detectHi0UiFenceIncremental(turnKey, acc);
+        const full = extractHi0UiCodeFromDeliverableText(acc);
+        assert.deepEqual(
+          inc,
+          full,
+          `Mismatch for "${sample.name}" at step ${i} (len=${acc.length})`,
+        );
+      }
+    }
+
+    // Non-monotonic reset on same turnKey
+    const resetKey = 'parity:reset';
+    assert.equal(detectHi0UiFenceIncremental(resetKey, '```hi0-ui\n{"a":1}\n```').foundFence, true);
+    assert.deepEqual(
+      detectHi0UiFenceIncremental(resetKey, 'Fresh plain text'),
+      extractHi0UiCodeFromDeliverableText('Fresh plain text'),
+    );
+
+    // 2. Linear scaling benchmark across a 20,000-character streamed plain-text reply
+    const chunkText = 'The quick brown fox jumps over the lazy dog. 12345'; // 50 chars
+    const runStreamBenchmark = (totalChars: number, mode: 'incremental' | 'full') => {
+      const steps = Math.floor(totalChars / chunkText.length);
+      const turnKey = `bench:${mode}:${totalChars}:${Math.random()}`;
+      let acc = '';
+      let foundAny = false;
+      const t0 = performance.now();
+      for (let i = 0; i < steps; i += 1) {
+        acc += chunkText;
+        const res =
+          mode === 'incremental'
+            ? detectHi0UiFenceIncremental(turnKey, acc)
+            : extractHi0UiCodeFromDeliverableText(acc);
+        if (res.foundFence) foundAny = true;
+      }
+      const elapsedMs = performance.now() - t0;
+      return { elapsedMs, foundAny, finalLen: acc.length };
+    };
+
+    // Warm up JIT and take median of 3 runs to avoid single-run GC jitter
+    runStreamBenchmark(2_000, 'incremental');
+    runStreamBenchmark(2_000, 'full');
+    const medianOf3 = (fn: () => { elapsedMs: number; foundAny: boolean; finalLen: number }) => {
+      const runs = [fn(), fn(), fn()].sort((a, b) => a.elapsedMs - b.elapsedMs);
+      return runs[1]!;
+    };
+
+    const inc5k = medianOf3(() => runStreamBenchmark(5_000, 'incremental'));
+    const inc20k = medianOf3(() => runStreamBenchmark(20_000, 'incremental'));
+    const full20k = medianOf3(() => runStreamBenchmark(20_000, 'full'));
+
+    assert.equal(inc5k.foundAny, false);
+    assert.equal(inc20k.foundAny, false);
+    assert.equal(full20k.foundAny, false);
+    assert.equal(inc20k.finalLen, 20_000);
+
+    // 4x length should stay well below quadratic (16x) growth and beat full-string scanning
+    assert.ok(
+      inc20k.elapsedMs < full20k.elapsedMs,
+      `Expected incremental 20k scan (${inc20k.elapsedMs.toFixed(2)}ms) to be faster than full scan (${full20k.elapsedMs.toFixed(2)}ms)`,
+    );
+    const scaleRatio = inc20k.elapsedMs / Math.max(inc5k.elapsedMs, 0.25);
+    assert.ok(
+      scaleRatio < 10,
+      `Expected near-linear scaling from 5k (${inc5k.elapsedMs.toFixed(2)}ms) to 20k (${inc20k.elapsedMs.toFixed(2)}ms), got ${scaleRatio.toFixed(2)}x`,
+    );
+  } finally {
+    resetSpatialDeliverableForTest();
+  }
+});
+
+test('render-count & interactive regression test: shell views, SpiritOrbDock root, and ZeroSpiritOrb do not re-render on text.delta/thought.delta, while Escape, hi0-ui forwarding, sidecar dismissal, and panel auto-scroll work', async (t) => {
+  const { existsSync, mkdtempSync, rmSync } = await import('node:fs');
+  const { spawn } = await import('node:child_process');
+  const { createServer } = await import('node:net');
+  const { tmpdir } = await import('node:os');
+  const { join, resolve } = await import('node:path');
+  const { createServer: createViteServer } = await import('vite');
+
+  const chromeCandidates = [
+    process.env.CHROME_BIN,
+    '/usr/bin/google-chrome',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+  ].filter((p): p is string => Boolean(p && existsSync(p)));
+  const chromeBin = chromeCandidates[0];
+  if (!chromeBin) {
+    t.skip('No Chrome/Chromium binary available for live React Profiler render-count test');
+    return;
+  }
+
+  const allocatePort = () =>
+    new Promise<number>((res, rej) => {
+      const srv = createServer();
+      srv.unref();
+      srv.on('error', rej);
+      srv.listen(0, '127.0.0.1', () => {
+        const addr = srv.address();
+        const port = typeof addr === 'object' && addr ? addr.port : 0;
+        srv.close(() => res(port));
+      });
+    });
+
+  const harnessCode = `
+import React, { Profiler, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import { LazyMotion, domAnimation } from 'motion/react';
+import { I18nProvider } from '/src/i18n/index.tsx';
+import { LiveAnnouncerProvider } from '/src/ui/index.tsx';
+import { StageModelPopover } from '/src/managed-agent/StageModelPopover.tsx';
+import { AgentModelsSettingsSection } from '/src/settings/AgentModelsSettingsSection.tsx';
+import { OnboardingModelSystemStep } from '/src/onboarding/OnboardingModelSystemStep.tsx';
+import { OnboardingByokBrainForm } from '/src/onboarding/OnboardingByokBrainForm.tsx';
+import { Hi0ActivityApp } from '/src/native-apps/Hi0ActivityApp.tsx';
+import { SpiritOrbDock } from '/src/managed-agent/SpiritOrbDock.tsx';
+import { ZeroSpiritOrb } from '/src/managed-agent/ZeroSpiritOrb.tsx';
+import {
+  applyManagedEventsToStoreForTest,
+  resetManagedAgentStoreForTest,
+} from '/src/managed-agent/useManagedAgent.ts';
+import {
+  getSpatialDeliverables,
+  resetSpatialDeliverableForTest,
+} from '/src/managed-agent/spatial-deliverable-store.ts';
+
+// Headless Chrome may report document.hasFocus() === false; simulate a focused desktop window
+document.hasFocus = () => true;
+
+// Capture 35,000ms ephemeral auto-fade timers so we can trigger them deterministically
+const capturedAutoFadeTimers = [];
+const origSetTimeout = window.setTimeout.bind(window);
+window.setTimeout = (fn, delay, ...args) => {
+  if (delay === 35_000 && typeof fn === 'function') {
+    capturedAutoFadeTimers.push(fn);
+  }
+  return origSetTimeout(fn, delay, ...args);
+};
+
+const counts = {
+  Hi0ActivityApp: 0,
+  StageModelPopover: 0,
+  AgentModelsSettingsSection: 0,
+  OnboardingModelSystemStep: 0,
+  OnboardingByokBrainForm: 0,
+  SpiritOrbDock: 0,
+  ZeroSpiritOrb: 0,
+};
+window.__rootRenderCounts = {
+  SpiritOrbDock: 0,
+  OnboardingByokBrainForm: 0,
+  AgentModelsSettingsSection: 0,
+};
+const dismissedSidecars = [];
+const noop = () => undefined;
+
+const onRender = (id) => {
+  counts[id] = (counts[id] || 0) + 1;
+};
+
+const harnessErrors = [];
+window.addEventListener('error', (ev) => {
+  harnessErrors.push(ev.message || String(ev.error || 'unknown error'));
+});
+window.addEventListener('unhandledrejection', (ev) => {
+  harnessErrors.push(String(ev.reason || 'unhandledrejection'));
+});
+
+class TestErrorBoundary extends React.Component {
+  constructor(props) {
+    super(props);
+    this.state = { error: null };
+  }
+  static getDerivedStateFromError(error) {
+    return { error };
+  }
+  componentDidCatch(error) {
+    harnessErrors.push(String(error?.message || error));
+  }
+  render() {
+    if (this.state.error) return null;
+    return this.props.children;
+  }
+}
+
+let setDockStageRef = null;
+let setDockSessionRef = null;
+
+function Harness() {
+  const [stageReq, setStageReq] = useState({ stage: 'orb', seq: 0 });
+  const [session, setSession] = useState({
+    id: 's_perf',
+    title: 'Perf Session',
+    status: 'running',
+    createdAt: 1000,
+    updatedAt: 1005,
+    messages: [],
+  });
+  setDockStageRef = (nextStage) => setStageReq((prev) => ({ stage: nextStage, seq: prev.seq + 1 }));
+  setDockSessionRef = setSession;
+
+  return (
+    <TestErrorBoundary>
+      <LazyMotion features={domAnimation}>
+        <I18nProvider>
+          <LiveAnnouncerProvider>
+            <Profiler id="Hi0ActivityApp" onRender={onRender}>
+              <Hi0ActivityApp
+                entries={[]}
+                liveHierarchies={[]}
+                recentOutputs={[]}
+                onOpenOutput={noop}
+                initialGalleryView
+              />
+            </Profiler>
+            <Profiler id="StageModelPopover" onRender={onRender}>
+              <StageModelPopover />
+            </Profiler>
+            <Profiler id="AgentModelsSettingsSection" onRender={onRender}>
+              <AgentModelsSettingsSection active={false} />
+            </Profiler>
+            <Profiler id="OnboardingModelSystemStep" onRender={onRender}>
+              <OnboardingModelSystemStep
+                active={false}
+                savedBrain={null}
+                geminiVoiceConfigured={false}
+                onFinish={noop}
+              />
+            </Profiler>
+            <Profiler id="OnboardingByokBrainForm" onRender={onRender}>
+              <OnboardingByokBrainForm active={false} onSavedBrain={noop} />
+            </Profiler>
+            <Profiler id="SpiritOrbDock" onRender={onRender}>
+              <SpiritOrbDock
+                visible
+                configured
+                session={session}
+                initialStage="orb"
+                requestedStage={stageReq.seq > 0 ? stageReq : null}
+                onDismissSidecar={(qid) => dismissedSidecars.push(qid)}
+                onSendPrompt={noop}
+                onCancel={noop}
+                onAnswerQuestion={noop}
+                onCreateNewSession={noop}
+                onOpenFullActivitySession={noop}
+                onOpenAgentSettings={noop}
+                onOpenSystemSettings={noop}
+              />
+            </Profiler>
+            <Profiler id="ZeroSpiritOrb" onRender={onRender}>
+              <ZeroSpiritOrb state="thinking" />
+            </Profiler>
+          </LiveAnnouncerProvider>
+        </I18nProvider>
+      </LazyMotion>
+    </TestErrorBoundary>
+  );
+}
+
+resetManagedAgentStoreForTest();
+resetSpatialDeliverableForTest();
+applyManagedEventsToStoreForTest([
+  { seq: 1, sessionId: 's_perf', timestamp: 1000, type: 'turn.started', turnId: 't_perf' },
+]);
+
+createRoot(document.getElementById('root')).render(<Harness />);
+
+const sleep = (ms) => new Promise((r) => origSetTimeout(r, ms));
+const waitFor = async (pred, timeoutMs = 800) => {
+  const end = Date.now() + timeoutMs;
+  while (Date.now() < end) {
+    if (pred()) return true;
+    await sleep(30);
+  }
+  return pred();
+};
+
+window.__runStreamingPerfScenario = async () => {
+  // Wait for initial mount effects and stubbed /api/* responses to settle completely
+  // (resilient under heavy parallel test CPU load)
+  let lastSig = '';
+  let stableForMs = 0;
+  const settleDeadline = Date.now() + 4000;
+  while (Date.now() < settleDeadline) {
+    const sig = JSON.stringify({ counts, root: window.__rootRenderCounts });
+    if (sig === lastSig && counts.Hi0ActivityApp >= 1 && counts.SpiritOrbDock >= 1) {
+      stableForMs += 50;
+      if (stableForMs >= 200) break;
+    } else {
+      lastSig = sig;
+      stableForMs = 0;
+    }
+    await sleep(50);
+  }
+  const before = { ...counts };
+  const beforeRoot = { ...window.__rootRenderCounts };
+
+  // Flush 25 text.delta + 25 thought.delta updates across multiple frames
+  for (let i = 0; i < 25; i += 1) {
+    applyManagedEventsToStoreForTest([
+      { seq: 2 + i * 2, sessionId: 's_perf', timestamp: 1100 + i, type: 'text.delta', delta: 'word' + i + ' ' },
+    ]);
+    applyManagedEventsToStoreForTest([
+      { seq: 3 + i * 2, sessionId: 's_perf', timestamp: 1100 + i, type: 'thought.delta', delta: 'think' + i + ' ' },
+    ]);
+    if (i % 5 === 4) {
+      await sleep(16);
+    }
+  }
+  await sleep(100);
+  const afterDeltas = { ...counts };
+  const afterRoot = { ...window.__rootRenderCounts };
+  const ephemeralTextBeforeEscape =
+    document.querySelector('.hi0-spirit-ephemeral-reply')?.textContent ?? '';
+
+  // Escape dismissal of ephemeral reply
+  window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  await waitFor(() => !document.querySelector('.hi0-spirit-ephemeral-reply'), 800);
+  const ephemeralAfterEscape = Boolean(document.querySelector('.hi0-spirit-ephemeral-reply'));
+
+  // Ephemeral reply auto-fade on short completed reply
+  capturedAutoFadeTimers.length = 0;
+  setDockSessionRef?.({
+    id: 's_perf',
+    title: 'Perf Session',
+    status: 'idle',
+    createdAt: 1000,
+    updatedAt: Date.now(),
+    messages: [
+      {
+        id: 'asst_autofade_1',
+        sessionId: 's_perf',
+        role: 'assistant',
+        text: 'Done!',
+        createdAt: Date.now(),
+      },
+    ],
+  });
+  await waitFor(
+    () => Boolean(document.querySelector('.hi0-spirit-ephemeral-reply')) && capturedAutoFadeTimers.length > 0,
+    800,
+  );
+  const completedReplyVisible = Boolean(document.querySelector('.hi0-spirit-ephemeral-reply'));
+  const autoFadeScheduled = capturedAutoFadeTimers.length > 0;
+  const fadeCb = capturedAutoFadeTimers[capturedAutoFadeTimers.length - 1];
+  fadeCb?.();
+  await waitFor(() => !document.querySelector('.hi0-spirit-ephemeral-reply'), 800);
+  const completedReplyAfterAutoFade = Boolean(document.querySelector('.hi0-spirit-ephemeral-reply'));
+
+  // Restore running state for sidecar, hi0-ui forwarding, and panel auto-scroll checks
+  setDockSessionRef?.({
+    id: 's_perf',
+    title: 'Perf Session',
+    status: 'running',
+    createdAt: 1000,
+    updatedAt: Date.now(),
+    messages: [],
+  });
+  await sleep(80);
+
+  // Sidecar card render + close dismissal
+  applyManagedEventsToStoreForTest([
+    {
+      seq: 200,
+      sessionId: 's_perf',
+      timestamp: 2000,
+      type: 'sidecar.started',
+      queryId: 'sc_1',
+      question: 'Status check?',
+    },
+    {
+      seq: 201,
+      sessionId: 's_perf',
+      timestamp: 2005,
+      type: 'sidecar.delta',
+      queryId: 'sc_1',
+      delta: 'All systems green.',
+    },
+  ]);
+  await sleep(80);
+  const sidecarVisibleBeforeClose = Boolean(document.querySelector('.hi0-spirit-sidecar'));
+  document.querySelector('.hi0-spirit-sidecar__close')?.click();
+  await sleep(80);
+  const sidecarVisibleAfterClose = Boolean(document.querySelector('.hi0-spirit-sidecar'));
+
+  // hi0-ui fence forwarding mid-stream hides ephemeral reply and opens Spatial Deliverable
+  applyManagedEventsToStoreForTest([
+    {
+      seq: 300,
+      sessionId: 's_perf',
+      timestamp: 3000,
+      type: 'text.delta',
+      delta: '\\n\`\`\`hi0-ui\\n{"title":"Perf Card","layout":"stack","nodes":[]}\\n\`\`\`',
+    },
+  ]);
+  await waitFor(() => getSpatialDeliverables().length >= 1 && !document.querySelector('.hi0-spirit-ephemeral-reply'), 800);
+  const deliverablesCount = getSpatialDeliverables().length;
+  const ephemeralDuringDeliverable = Boolean(document.querySelector('.hi0-spirit-ephemeral-reply'));
+
+  // Panel auto-scroll near bottom
+  setDockStageRef?.('panel');
+  await waitFor(() => Boolean(document.querySelector('.hi0-spirit-panel__body')), 800);
+  const panelBody = document.querySelector('.hi0-spirit-panel__body');
+  let panelAutoScrolled = false;
+  if (panelBody) {
+    panelBody.style.height = '80px';
+    panelBody.style.maxHeight = '80px';
+    panelBody.style.overflow = 'auto';
+    panelBody.scrollTop = panelBody.scrollHeight;
+    const initialScrollTop = panelBody.scrollTop;
+    for (let idx = 0; idx < 10; idx += 1) {
+      applyManagedEventsToStoreForTest([
+        {
+          seq: 301 + idx,
+          sessionId: 's_perf',
+          timestamp: 3100 + idx,
+          type: 'text.delta',
+          delta: '\\n\\nLine ' + idx,
+        },
+      ]);
+      await sleep(20);
+    }
+    panelAutoScrolled =
+      panelBody.scrollTop > initialScrollTop &&
+      panelBody.scrollHeight - panelBody.scrollTop - panelBody.clientHeight < 96;
+  }
+
+  return {
+    harnessErrors,
+    before,
+    beforeRoot,
+    deltas: {
+      Hi0ActivityApp: afterDeltas.Hi0ActivityApp - before.Hi0ActivityApp,
+      StageModelPopover: afterDeltas.StageModelPopover - before.StageModelPopover,
+      AgentModelsSettingsSection: afterDeltas.AgentModelsSettingsSection - before.AgentModelsSettingsSection,
+      AgentModelsSettingsSectionRoot: afterRoot.AgentModelsSettingsSection - beforeRoot.AgentModelsSettingsSection,
+      OnboardingModelSystemStep: afterDeltas.OnboardingModelSystemStep - before.OnboardingModelSystemStep,
+      OnboardingByokBrainForm: afterDeltas.OnboardingByokBrainForm - before.OnboardingByokBrainForm,
+      SpiritOrbDockProfiler: afterDeltas.SpiritOrbDock - before.SpiritOrbDock,
+      SpiritOrbDockRoot: afterRoot.SpiritOrbDock - beforeRoot.SpiritOrbDock,
+      OnboardingByokBrainFormRoot: afterRoot.OnboardingByokBrainForm - beforeRoot.OnboardingByokBrainForm,
+      ZeroSpiritOrb: afterDeltas.ZeroSpiritOrb - before.ZeroSpiritOrb,
+    },
+    ephemeralTextBeforeEscape,
+    ephemeralAfterEscape,
+    completedReplyVisible,
+    autoFadeScheduled,
+    completedReplyAfterAutoFade,
+    sidecarVisibleBeforeClose,
+    sidecarVisibleAfterClose,
+    dismissedSidecars,
+    deliverablesCount,
+    ephemeralDuringDeliverable,
+    panelAutoScrolled,
+  };
+};
+window.__streamingPerfHarnessReady = true;
+`;
+
+  const consoleRoot = resolve(import.meta.dirname, '..');
+  const vitePort = await allocatePort();
+  const vite = await createViteServer({
+    root: consoleRoot,
+    cacheDir: resolve(consoleRoot, 'node_modules/.vite-test-streaming-perf'),
+    logLevel: 'silent',
+    server: { port: vitePort, strictPort: false, host: '127.0.0.1' },
+    plugins: [
+      {
+        name: 'streaming-perf-render-count-harness',
+        enforce: 'pre',
+        configureServer(server) {
+          server.middlewares.use(async (req, res, next) => {
+            if (req.url === '/__streaming_perf_test__.html') {
+              const rawHtml =
+                '<!doctype html><html><body style="margin:0"><div id="root"></div><script type="module" src="/__streaming_perf_test__.tsx"></script></body></html>';
+              const html = await server.transformIndexHtml(req.url, rawHtml);
+              res.setHeader('Content-Type', 'text/html; charset=utf-8');
+              res.end(html);
+              return;
+            }
+            if (req.url?.startsWith('/api/managed/events')) {
+              res.writeHead(200, {
+                'Content-Type': 'text/event-stream',
+                'Cache-Control': 'no-cache',
+                Connection: 'keep-alive',
+              });
+              res.write(': ok\n\n');
+              return;
+            }
+            if (req.url?.startsWith('/api/')) {
+              res.setHeader('Content-Type', 'application/json; charset=utf-8');
+              res.end(JSON.stringify({ ok: true, sessions: [], providers: [], presets: [] }));
+              return;
+            }
+            next();
+          });
+        },
+        resolveId(id) {
+          if (id === '/__streaming_perf_test__.tsx') return '/__streaming_perf_test__.tsx';
+          return null;
+        },
+        load(id) {
+          if (id === '/__streaming_perf_test__.tsx') return harnessCode;
+          return null;
+        },
+        transform(code, id) {
+          if (id.endsWith('/src/managed-agent/SpiritOrbDock.tsx')) {
+            const replaced = code.replace(
+              'export function SpiritOrbDock({',
+              'export function SpiritOrbDock({ /* instrumented */',
+            );
+            const bodyMarker = '}: SpiritOrbDockProps) {';
+            if (replaced.includes(bodyMarker)) {
+              return replaced.replace(
+                bodyMarker,
+                `${bodyMarker}\n  if (typeof window !== 'undefined' && (window as any).__rootRenderCounts) (window as any).__rootRenderCounts.SpiritOrbDock += 1;`,
+              );
+            }
+          }
+          if (id.endsWith('/src/onboarding/OnboardingByokBrainForm.tsx')) {
+            const bodyMarker = '}: OnboardingByokBrainFormProps) {';
+            if (code.includes(bodyMarker)) {
+              return code.replace(
+                bodyMarker,
+                `${bodyMarker}\n  if (typeof window !== 'undefined' && (window as any).__rootRenderCounts) (window as any).__rootRenderCounts.OnboardingByokBrainForm += 1;`,
+              );
+            }
+          }
+          if (id.endsWith('/src/settings/AgentModelsSettingsSection.tsx')) {
+            const bodyMarker = '}: AgentModelsSettingsSectionProps) {';
+            if (code.includes(bodyMarker)) {
+              return code.replace(
+                bodyMarker,
+                `${bodyMarker}\n  if (typeof window !== 'undefined' && (window as any).__rootRenderCounts) (window as any).__rootRenderCounts.AgentModelsSettingsSection += 1;`,
+              );
+            }
+          }
+          return null;
+        },
+      },
+    ],
+  });
+
+  const userDataDir = mkdtempSync(join(tmpdir(), 'hi0-streaming-perf-test-'));
+  let chrome: ReturnType<typeof spawn> | null = null;
+  let ws: WebSocket | null = null;
+
+  try {
+    await vite.listen();
+    const addr = vite.httpServer?.address();
+    assert.ok(addr && typeof addr === 'object');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const cdpPort = await allocatePort();
+    chrome = spawn(
+      chromeBin,
+      [
+        '--headless=new',
+        '--no-sandbox',
+        '--disable-gpu',
+        '--disable-dev-shm-usage',
+        '--window-size=1280,800',
+        `--remote-debugging-port=${cdpPort}`,
+        `--user-data-dir=${userDataDir}`,
+        `${baseUrl}/__streaming_perf_test__.html`,
+      ],
+      { stdio: 'ignore' },
+    );
+
+    const deadline = Date.now() + 15_000;
+    let wsUrl = '';
+    while (Date.now() < deadline) {
+      try {
+        const r = await fetch(`http://127.0.0.1:${cdpPort}/json`);
+        if (r.ok) {
+          const list = (await r.json()) as Array<{ type: string; webSocketDebuggerUrl?: string }>;
+          const page = list.find((item) => item.type === 'page' && item.webSocketDebuggerUrl);
+          if (page?.webSocketDebuggerUrl) {
+            wsUrl = page.webSocketDebuggerUrl;
+            break;
+          }
+        }
+      } catch {
+        // retry until CDP is listening
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.ok(wsUrl, 'Chrome CDP websocket URL should be available');
+
+    ws = new WebSocket(wsUrl);
+    await new Promise<void>((res, rej) => {
+      ws!.addEventListener('open', () => res(), { once: true });
+      ws!.addEventListener('error', (err) => rej(err), { once: true });
+    });
+
+    let nextId = 1;
+    const sendCdp = (method: string, params?: Record<string, unknown>) =>
+      new Promise<Record<string, unknown>>((res, rej) => {
+        const id = nextId++;
+        const onMsg = (ev: MessageEvent) => {
+          const data = JSON.parse(String(ev.data)) as {
+            id?: number;
+            result?: Record<string, unknown>;
+            error?: { message?: string };
+          };
+          if (data.id !== id) return;
+          ws!.removeEventListener('message', onMsg);
+          if (data.error) rej(new Error(data.error.message || 'CDP error'));
+          else res(data.result ?? {});
+        };
+        ws!.addEventListener('message', onMsg);
+        ws!.send(JSON.stringify({ id, method, params }));
+      });
+
+    await sendCdp('Runtime.enable');
+
+    // Wait for harness module to finish mounting
+    const readyDeadline = Date.now() + 20_000;
+    let ready = false;
+    while (Date.now() < readyDeadline) {
+      const check = await sendCdp('Runtime.evaluate', {
+        expression: 'Boolean(window.__streamingPerfHarnessReady)',
+        returnByValue: true,
+      });
+      const val = (check.result as { value?: unknown } | undefined)?.value;
+      if (val === true) {
+        ready = true;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.ok(ready, 'Streaming perf harness should mount in Chrome');
+
+    const evalRes = await sendCdp('Runtime.evaluate', {
+      expression: 'window.__runStreamingPerfScenario()',
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    const result = (evalRes.result as { value?: Record<string, unknown> } | undefined)?.value;
+    assert.ok(result, 'Scenario should return results');
+
+    assert.deepEqual(
+      result.harnessErrors,
+      [],
+      `Harness should mount without runtime errors: ${JSON.stringify(result.harnessErrors)}`,
+    );
+
+    const beforeCounts = result.before as Record<string, number>;
+    for (const name of [
+      'Hi0ActivityApp',
+      'StageModelPopover',
+      'AgentModelsSettingsSection',
+      'OnboardingModelSystemStep',
+      'OnboardingByokBrainForm',
+      'SpiritOrbDock',
+      'ZeroSpiritOrb',
+    ]) {
+      assert.ok(
+        beforeCounts[name] >= 1,
+        `Expected ${name} to mount initially before deltas (got ${String(beforeCounts[name])})`,
+      );
+    }
+
+    const deltas = result.deltas as Record<string, number>;
+    const summary = JSON.stringify({ before: beforeCounts, beforeRoot: result.beforeRoot, deltas });
+    assert.equal(deltas.Hi0ActivityApp, 0, `Hi0ActivityApp must not re-render on text/thought deltas (${summary})`);
+    assert.equal(deltas.StageModelPopover, 0, `StageModelPopover must not re-render on text/thought deltas (${summary})`);
+    assert.equal(deltas.AgentModelsSettingsSectionRoot, 0, `AgentModelsSettingsSection root must not re-render on text/thought deltas (${summary})`);
+    assert.equal(deltas.OnboardingModelSystemStep, 0, `OnboardingModelSystemStep must not re-render on text/thought deltas (${summary})`);
+    assert.equal(deltas.OnboardingByokBrainFormRoot, 0, `OnboardingByokBrainForm root must not re-render on text/thought deltas (${summary})`);
+    assert.equal(deltas.SpiritOrbDockRoot, 0, `SpiritOrbDock root must not re-render on text/thought deltas (${summary})`);
+    assert.ok(deltas.SpiritOrbDockProfiler >= 1, `SpiritOrbDock streaming leaf must re-render on text/thought deltas (${summary})`);
+    assert.equal(deltas.ZeroSpiritOrb, 0, `ZeroSpiritOrb must not re-render on text/thought deltas (${summary})`);
+
+    assert.ok(
+      String(result.ephemeralTextBeforeEscape).includes('word24'),
+      `Ephemeral reply leaf must render streamed text deltas (got=${JSON.stringify(result.ephemeralTextBeforeEscape)})`,
+    );
+    assert.equal(result.ephemeralAfterEscape, false, 'Escape key must dismiss ephemeral reply');
+    assert.equal(result.completedReplyVisible, true, 'Short completed reply must render');
+    assert.equal(result.autoFadeScheduled, true, 'Ephemeral reply leaf must schedule 35s auto-fade timer');
+    assert.equal(result.completedReplyAfterAutoFade, false, 'Auto-fade timer must dismiss ephemeral reply');
+    assert.equal(result.sidecarVisibleBeforeClose, true, 'Overhead sidecar leaf must render sidecar card');
+    assert.equal(result.sidecarVisibleAfterClose, false, 'Sidecar close button must dismiss sidecar card');
+    assert.deepEqual(result.dismissedSidecars, ['sc_1']);
+    assert.ok(
+      Number(result.deliverablesCount) >= 1,
+      'Streaming hi0-ui fence must forward deliverable to Spatial Canvas',
+    );
+    assert.equal(
+      result.ephemeralDuringDeliverable,
+      false,
+      'Ephemeral reply bubble must stay hidden when hi0-ui deliverable is detected',
+    );
+    assert.equal(result.panelAutoScrolled, true, 'Panel streaming leaf must auto-scroll near bottom');
+  } finally {
+    try {
+      ws?.close();
+    } catch {
+      // ignore
+    }
+    if (chrome && chrome.exitCode === null) {
+      await new Promise<void>((res) => {
+        chrome!.once('exit', () => res());
+        chrome!.kill('SIGTERM');
+        setTimeout(() => {
+          try {
+            chrome!.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+          res();
+        }, 2_000).unref();
+      });
+    }
+    await vite.close();
+    rmSync(userDataDir, { recursive: true, force: true });
+  }
+});

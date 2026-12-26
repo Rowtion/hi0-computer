@@ -67,7 +67,10 @@ import {
   type ManagedStreamingTurnState,
   type ManagedToolTrace,
 } from './types';
-import type { ManagedPromptImageAttachment } from './useManagedAgent';
+import {
+  useManagedSessionStreaming,
+  type ManagedPromptImageAttachment,
+} from './useManagedAgent';
 import {
   buildPromptPayloadWithAttachments,
   openWorkspaceFilePicker,
@@ -79,7 +82,7 @@ import './managed-session-view.css';
 export interface ManagedSessionDetailViewProps {
   configured: boolean;
   session: ManagedSessionDetail | ManagedSessionSummary | null;
-  streaming: ManagedStreamingTurnState | null;
+  streaming?: ManagedStreamingTurnState | null;
   /** Deliverables strictly belonging to this task/session (matched by sessionId). */
   taskOutputs?: readonly LiveWorkspaceOutput[];
   /** Full workspace outputs map so per-step paths resolve to clickable Quick Look previews. */
@@ -589,7 +592,7 @@ const ManagedHistoryTurnItem = memo(function ManagedHistoryTurnItem({
 export function ManagedSessionDetailView({
   configured,
   session,
-  streaming,
+  streaming: streamingProp,
   taskOutputs = [],
   outputsByRel,
   sending = false,
@@ -606,6 +609,10 @@ export function ManagedSessionDetailView({
   onOpenAgentSettings,
 }: ManagedSessionDetailViewProps) {
   const { t, tp, locale } = useI18n();
+  const storeStreaming = useManagedSessionStreaming(
+    streamingProp === undefined ? (session?.id ?? null) : null,
+  );
+  const streaming = streamingProp !== undefined ? streamingProp : storeStreaming;
   const [draft, setDraft] = useState('');
   const [liveMode, setLiveMode] = useState<'steer' | 'followup'>('steer');
   const [openThoughts, setOpenThoughts] = useState<Record<string, boolean>>({});

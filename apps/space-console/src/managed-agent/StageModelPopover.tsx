@@ -35,7 +35,7 @@ import {
   fetchManagedProviderModels,
   listConnectedManagedProviders,
   quickSwitchManagedModel,
-  useManagedAgent,
+  useManagedAgentShell,
   type ConnectedManagedProviderCard,
 } from './useManagedAgent';
 
@@ -160,7 +160,7 @@ export function StageModelPopover({
 }: StageModelPopoverProps) {
   const { t } = useI18n();
   useI18nNamespace('settings');
-  const managed = useManagedAgent(false);
+  const managed = useManagedAgentShell(false);
 
   const config = configOverride ?? managed.config;
   const presets = useMemo(

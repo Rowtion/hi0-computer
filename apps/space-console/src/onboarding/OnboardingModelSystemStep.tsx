@@ -16,7 +16,7 @@ import {
   listConnectedManagedProviders,
   refreshManagedProviders,
   refreshManagedStatus,
-  useManagedAgent,
+  useManagedAgentShell,
 } from '../managed-agent/useManagedAgent';
 import { ModelPickerCombobox } from '../settings/ModelPickerCombobox';
 import type { SavedBrainSummary } from './OnboardingByokBrainForm';
@@ -42,7 +42,7 @@ export function OnboardingModelSystemStep({
   onChanged,
 }: OnboardingModelSystemStepProps) {
   const { t } = useI18n();
-  const managed = useManagedAgent(active);
+  const managed = useManagedAgentShell(active);
 
   const presets = useMemo(
     () => mergeProviderPresets(DEFAULT_MANAGED_PROVIDER_PRESETS, managed.presets),

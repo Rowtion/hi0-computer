@@ -22,7 +22,7 @@ import {
   refreshManagedProviders,
   refreshManagedStatus,
   removeManagedProvider,
-  useManagedAgent,
+  useManagedAgentShell,
   type ConnectedManagedProviderCard,
 } from '../managed-agent/useManagedAgent';
 import './agent-models.css';
@@ -56,7 +56,7 @@ export function AgentModelsSettingsSection({
   onOpenOnboarding,
 }: AgentModelsSettingsSectionProps) {
   const { t } = useI18n();
-  const managed = useManagedAgent(active);
+  const managed = useManagedAgentShell(active);
 
   const presets = useMemo(
     () => mergeProviderPresets(DEFAULT_MANAGED_PROVIDER_PRESETS, managed.presets),

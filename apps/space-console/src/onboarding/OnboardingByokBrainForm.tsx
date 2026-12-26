@@ -43,7 +43,7 @@ import {
   refreshManagedProviders,
   refreshManagedStatus,
   removeManagedProvider,
-  useManagedAgent,
+  useManagedAgentShell,
 } from '../managed-agent/useManagedAgent';
 import { resolveGeminiModelFromDiscovered } from './gemini-model-resolver';
 
@@ -163,7 +163,7 @@ export function OnboardingByokBrainForm({
   renderGeminiPanel,
 }: OnboardingByokBrainFormProps) {
   const { t } = useI18n();
-  const managed = useManagedAgent(active);
+  const managed = useManagedAgentShell(active);
 
   const presets = useMemo(
     () => mergeProviderPresets(DEFAULT_MANAGED_PROVIDER_PRESETS, managed.presets),

@@ -28,6 +28,7 @@ import React, {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from 'react';
 import type { ViewportObstacleBox } from '../components/spatial-browser-canvas';
 import { loadI18nNamespace, useI18n, type MessageKey } from '../i18n';
@@ -68,7 +69,7 @@ import {
   type AgentOrbStyle,
 } from './orb-style';
 import {
-  extractHi0UiCodeFromDeliverableText,
+  detectHi0UiFenceIncremental,
   upsertSpatialDeliverableFromTurnText,
   useSpatialDeliverables,
 } from './spatial-deliverable-store';
@@ -83,8 +84,11 @@ import type {
   ManagedTurnHeartbeat,
 } from './types';
 import {
+  getManagedAgentStreamingSnapshot,
+  subscribeManagedAgentStreaming,
   useManagedSessionSidecar,
   useManagedSessionStreaming,
+  useManagedSessionTools,
   type ManagedPromptImageAttachment,
 } from './useManagedAgent';
 import { uploadSingleWorkspaceInputFile } from './workspace-attachments';
@@ -660,6 +664,838 @@ const SpiritHistoryMessageItem = memo(function SpiritHistoryMessageItem({
   );
 });
 
+const EMPTY_SPIRIT_TOOLS: readonly ManagedToolTrace[] = Object.freeze([]);
+const EMPTY_SPIRIT_SIDECARS: readonly ManagedSidecarStreamEntry[] = Object.freeze([]);
+const noopStreamingSubscribe = () => () => {};
+
+function normalizeSidecarEntries(
+  sidecarStream:
+    | ManagedSidecarStreamEntry
+    | readonly ManagedSidecarStreamEntry[]
+    | null
+    | undefined,
+  sessionId: string | null,
+): readonly ManagedSidecarStreamEntry[] {
+  if (!sidecarStream) return EMPTY_SPIRIT_SIDECARS;
+  const list = Array.isArray(sidecarStream) ? sidecarStream : [sidecarStream];
+  return list.filter(
+    (entry): entry is ManagedSidecarStreamEntry =>
+      Boolean(entry && (!entry.sessionId || !sessionId || entry.sessionId === sessionId)),
+  );
+}
+
+function useManagedSessionHasStreamingText(sessionId: string | null): boolean {
+  const getSnapshot = useCallback(
+    () =>
+      sessionId
+        ? Boolean(getManagedAgentStreamingSnapshot().streamingBySession[sessionId]?.text?.trim())
+        : false,
+    [sessionId],
+  );
+  return useSyncExternalStore(
+    sessionId ? subscribeManagedAgentStreaming : noopStreamingSubscribe,
+    getSnapshot,
+    getSnapshot,
+  );
+}
+
+function useManagedSessionHasOverheadSidecar(
+  sessionId: string | null,
+  dismissedSidecarId: string | null,
+  effectiveBackdropOccluded: boolean,
+): boolean {
+  const getSnapshot = useCallback(() => {
+    if (!sessionId) return false;
+    const entries = normalizeSidecarEntries(
+      getManagedAgentStreamingSnapshot().sidecarBySession[sessionId],
+      sessionId,
+    );
+    const latest = entries.length > 0 ? entries[entries.length - 1] : null;
+    return (
+      Boolean(latest && latest.queryId !== dismissedSidecarId) &&
+      !(effectiveBackdropOccluded && latest?.status === 'completed')
+    );
+  }, [dismissedSidecarId, effectiveBackdropOccluded, sessionId]);
+  return useSyncExternalStore(
+    sessionId ? subscribeManagedAgentStreaming : noopStreamingSubscribe,
+    getSnapshot,
+    getSnapshot,
+  );
+}
+
+interface SpiritOverheadEphemeralReplyLeafProps {
+  visible: boolean;
+  stage: SpiritOrbStage;
+  sessionId: string | null;
+  activeSessionKey: string;
+  streamingOverride: ManagedStreamingTurnState | null | undefined;
+  isRunning: boolean;
+  canDisplayLiveTurnInWindow: boolean;
+  isFreshCompletedMsg: boolean;
+  latestAssistantMsg: ManagedMessage | null;
+  messagesLength: number;
+  lastError: string | null | undefined;
+  hasActiveTurnTrack: boolean;
+  hasPendingLocalSubmit: boolean;
+  effectiveLiveVoiceActive: boolean;
+  isBootstrapActive: boolean;
+  effectiveBackdropOccluded: boolean;
+  currentTurnDeliverableKey: string;
+  deliverableOpenedTurnKeyRef: React.RefObject<string | null>;
+  composerFocused: boolean;
+  docVisible: boolean;
+  orbHovered: boolean;
+  hasSentBubble: boolean;
+  onClearSentBubble: () => void;
+  dismissEphemeralReplyRef: React.MutableRefObject<(() => void) | null>;
+  resetDismissedReplyRef: React.MutableRefObject<(() => void) | null>;
+  bubbleLiftDir: -1 | 1;
+  reducedMotion: boolean | null;
+}
+
+const SpiritOverheadEphemeralReplyLeaf = memo(function SpiritOverheadEphemeralReplyLeaf({
+  visible,
+  stage,
+  sessionId,
+  activeSessionKey,
+  streamingOverride,
+  isRunning,
+  canDisplayLiveTurnInWindow,
+  isFreshCompletedMsg,
+  latestAssistantMsg,
+  messagesLength,
+  lastError,
+  hasActiveTurnTrack,
+  hasPendingLocalSubmit,
+  effectiveLiveVoiceActive,
+  isBootstrapActive,
+  effectiveBackdropOccluded,
+  currentTurnDeliverableKey,
+  deliverableOpenedTurnKeyRef,
+  composerFocused,
+  docVisible,
+  orbHovered,
+  hasSentBubble,
+  onClearSentBubble,
+  dismissEphemeralReplyRef,
+  resetDismissedReplyRef,
+  bubbleLiftDir,
+  reducedMotion,
+}: SpiritOverheadEphemeralReplyLeafProps) {
+  const { t } = useI18n();
+  const storeStreaming = useManagedSessionStreaming(
+    streamingOverride === undefined ? sessionId : null,
+  );
+  const streaming = streamingOverride !== undefined ? streamingOverride : storeStreaming;
+
+  const [dismissedReplyKey, setDismissedReplyKey] = useState<string | null>(null);
+  const [replyHovered, setReplyHovered] = useState(false);
+  const replyAutoFadeTimerRef = useRef<number | null>(null);
+  const deliveredHi0UiMsgIdsRef = useRef<Set<string>>(new Set());
+
+  const streamText = streaming?.text?.trim() ?? '';
+  const streamTurnKey = `${sessionId ?? 'active'}:${messagesLength}`;
+  const streamFence = useMemo(
+    () =>
+      visible && isRunning && streamText && canDisplayLiveTurnInWindow
+        ? detectHi0UiFenceIncremental(streamTurnKey, streamText)
+        : null,
+    [canDisplayLiveTurnInWindow, isRunning, streamText, streamTurnKey, visible],
+  );
+
+  const completedTurnKey = `${sessionId ?? 'active'}:${Math.max(0, messagesLength - 1)}`;
+  const completedMsgFence = useMemo(
+    () =>
+      visible && !isRunning && isFreshCompletedMsg && latestAssistantMsg?.text
+        ? detectHi0UiFenceIncremental(completedTurnKey, latestAssistantMsg.text)
+        : null,
+    [completedTurnKey, isFreshCompletedMsg, isRunning, latestAssistantMsg?.text, visible],
+  );
+
+  // Forward structured ```hi0-ui deliverables produced by text turns (`⌘K`) directly onto the Spatial Canvas
+  useEffect(() => {
+    if (!visible || !canDisplayLiveTurnInWindow) return;
+    if (isRunning && streamText && streamFence?.foundFence) {
+      upsertSpatialDeliverableFromTurnText({
+        turnKey: streamTurnKey,
+        sessionId,
+        markdown: streamText,
+        final: false,
+      });
+      return;
+    }
+
+    if (
+      !isRunning &&
+      isFreshCompletedMsg &&
+      latestAssistantMsg?.id &&
+      latestAssistantMsg.text &&
+      !deliveredHi0UiMsgIdsRef.current.has(latestAssistantMsg.id)
+    ) {
+      if (completedMsgFence?.foundFence) {
+        deliveredHi0UiMsgIdsRef.current.add(latestAssistantMsg.id);
+        upsertSpatialDeliverableFromTurnText({
+          turnKey: completedTurnKey,
+          sessionId,
+          markdown: latestAssistantMsg.text,
+          final: true,
+        });
+      }
+    }
+  }, [
+    canDisplayLiveTurnInWindow,
+    completedMsgFence?.foundFence,
+    completedTurnKey,
+    isFreshCompletedMsg,
+    isRunning,
+    latestAssistantMsg,
+    sessionId,
+    streamFence?.foundFence,
+    streamText,
+    streamTurnKey,
+    visible,
+  ]);
+
+  // De-emphasized chat history: never auto-pop the heavy side chatbox panel on text turns.
+  // Instead, present only the current turn's fresh answer as a weightless ephemeral reply above the Orb/Capsule
+  // (never during Live Voice, never while any stage browser/deliverable window occludes the backdrop or just opened
+  // for this turn, never for hydrated historical messages, never in unfocused background tabs, and never for `hi0-ui` cards).
+  const ephemeralReply = useMemo(() => {
+    if (
+      !visible ||
+      effectiveLiveVoiceActive ||
+      stage === 'panel' ||
+      isBootstrapActive ||
+      effectiveBackdropOccluded ||
+      deliverableOpenedTurnKeyRef.current === currentTurnDeliverableKey
+    ) {
+      return null;
+    }
+    if (isRunning && streamText && canDisplayLiveTurnInWindow) {
+      if (streamFence?.foundFence) return null;
+      const key = `${activeSessionKey}:stream:${messagesLength}`;
+      if (dismissedReplyKey === key) return null;
+      return { key, text: streamText, streaming: true, error: false };
+    }
+    if (!isRunning && lastError && (hasActiveTurnTrack || hasPendingLocalSubmit)) {
+      const key = `${activeSessionKey}:err:${lastError}`;
+      if (dismissedReplyKey === key) return null;
+      return { key, text: lastError, streaming: false, error: true };
+    }
+
+    if (!isRunning && isFreshCompletedMsg && latestAssistantMsg?.text?.trim()) {
+      if (completedMsgFence?.foundFence) return null;
+      if (deliveredHi0UiMsgIdsRef.current.has(latestAssistantMsg.id)) return null;
+      const key = `${activeSessionKey}:msg:${latestAssistantMsg.id}`;
+      if (dismissedReplyKey === key) return null;
+      return {
+        key,
+        text: latestAssistantMsg.text.trim(),
+        streaming: false,
+        error: false,
+      };
+    }
+    return null;
+  }, [
+    activeSessionKey,
+    canDisplayLiveTurnInWindow,
+    completedMsgFence?.foundFence,
+    currentTurnDeliverableKey,
+    deliverableOpenedTurnKeyRef,
+    dismissedReplyKey,
+    effectiveBackdropOccluded,
+    effectiveLiveVoiceActive,
+    hasActiveTurnTrack,
+    hasPendingLocalSubmit,
+    isBootstrapActive,
+    isFreshCompletedMsg,
+    isRunning,
+    lastError,
+    latestAssistantMsg,
+    messagesLength,
+    stage,
+    streamFence?.foundFence,
+    streamText,
+    visible,
+  ]);
+
+  // Gently auto-fade brief completed replies only while the window is visible & idle
+  // (paused when hidden, hovered, or focused so switching back never reveals an expired blank screen).
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (replyAutoFadeTimerRef.current !== null) {
+      window.clearTimeout(replyAutoFadeTimerRef.current);
+      replyAutoFadeTimerRef.current = null;
+    }
+    if (
+      !docVisible ||
+      !ephemeralReply ||
+      ephemeralReply.streaming ||
+      ephemeralReply.error ||
+      replyHovered ||
+      composerFocused ||
+      ephemeralReply.text.length > 200
+    ) {
+      return;
+    }
+    const targetKey = ephemeralReply.key;
+    replyAutoFadeTimerRef.current = window.setTimeout(() => {
+      replyAutoFadeTimerRef.current = null;
+      setDismissedReplyKey(targetKey);
+    }, 35_000);
+    return () => {
+      if (replyAutoFadeTimerRef.current !== null) {
+        window.clearTimeout(replyAutoFadeTimerRef.current);
+        replyAutoFadeTimerRef.current = null;
+      }
+    };
+  }, [composerFocused, docVisible, ephemeralReply, replyHovered]);
+
+  // Clear `sentBubble` early as soon as reply tokens begin streaming so output feels instantaneous
+  useEffect(() => {
+    if (hasSentBubble && ephemeralReply) {
+      onClearSentBubble();
+    }
+  }, [ephemeralReply, hasSentBubble, onClearSentBubble]);
+
+  // Coordinate Escape dismissal with root (single-press dismissal when capsule/panel/hover is open,
+  // and leaf-owned Escape layer when orb is idle with only an ephemeral reply visible).
+  dismissEphemeralReplyRef.current = ephemeralReply
+    ? () => setDismissedReplyKey(ephemeralReply.key)
+    : null;
+  resetDismissedReplyRef.current = () => setDismissedReplyKey(null);
+
+  useEffect(
+    () => () => {
+      dismissEphemeralReplyRef.current = null;
+      resetDismissedReplyRef.current = null;
+    },
+    [dismissEphemeralReplyRef, resetDismissedReplyRef],
+  );
+
+  useEscapeLayer(
+    visible && stage === 'orb' && !orbHovered && Boolean(ephemeralReply),
+    ESCAPE_LAYER_PRIORITY.SPIRIT_ORB_DOCK,
+    () => {
+      if (ephemeralReply) {
+        setDismissedReplyKey(ephemeralReply.key);
+      }
+    },
+  );
+
+  if (stage === 'panel') {
+    return null;
+  }
+
+  return (
+    <AnimatePresence>
+      {ephemeralReply ? (
+        <m.div
+          key="spirit-ephemeral-reply"
+          className="hi0-spirit-ephemeral-reply"
+          data-streaming={ephemeralReply.streaming ? 'true' : undefined}
+          data-error={ephemeralReply.error ? 'true' : undefined}
+          role={ephemeralReply.error ? 'alert' : 'status'}
+          onPointerEnter={() => setReplyHovered(true)}
+          onPointerLeave={() => setReplyHovered(false)}
+          initial={
+            reducedMotion
+              ? { opacity: 0 }
+              : { opacity: 0, y: bubbleLiftDir * 8, scale: 0.98 }
+          }
+          animate={reducedMotion ? { opacity: 1 } : { opacity: 1, y: 0, scale: 1 }}
+          exit={
+            reducedMotion
+              ? { opacity: 0 }
+              : { opacity: 0, y: bubbleLiftDir * -6, scale: 0.98 }
+          }
+          transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+        >
+          <ChromeButton
+            type="button"
+            className="hi0-spirit-ephemeral-reply__close"
+            aria-label={t('common.close')}
+            onClick={() => setDismissedReplyKey(ephemeralReply.key)}
+          >
+            <X size={12} aria-hidden="true" />
+          </ChromeButton>
+          <div className="hi0-spirit-ephemeral-reply__body">
+            {ephemeralReply.error ? (
+              <span className="hi0-spirit-ephemeral-reply__err">{ephemeralReply.text}</span>
+            ) : (
+              <ManagedMarkdown text={ephemeralReply.text} />
+            )}
+          </div>
+        </m.div>
+      ) : null}
+    </AnimatePresence>
+  );
+});
+
+interface SpiritOverheadSidecarLeafProps {
+  stage: SpiritOrbStage;
+  sessionId: string | null;
+  sidecarStreamOverride:
+    | ManagedSidecarStreamEntry
+    | readonly ManagedSidecarStreamEntry[]
+    | null
+    | undefined;
+  effectiveBackdropOccluded: boolean;
+  dismissedSidecarId: string | null;
+  onDismissSidecar: (queryId: string) => void;
+}
+
+const SpiritOverheadSidecarLeaf = memo(function SpiritOverheadSidecarLeaf({
+  stage,
+  sessionId,
+  sidecarStreamOverride,
+  effectiveBackdropOccluded,
+  dismissedSidecarId,
+  onDismissSidecar,
+}: SpiritOverheadSidecarLeafProps) {
+  const { t } = useI18n();
+  const { announce } = useLiveAnnouncer();
+  const lastAnnouncedSidecarKeyRef = useRef<string | null>(null);
+
+  const storeSidecar = useManagedSessionSidecar(
+    sidecarStreamOverride === undefined ? sessionId : null,
+  );
+  const sidecarStream = sidecarStreamOverride !== undefined ? sidecarStreamOverride : storeSidecar;
+
+  const sidecarEntries = useMemo(
+    () => normalizeSidecarEntries(sidecarStream, sessionId),
+    [sessionId, sidecarStream],
+  );
+  const latestSidecar =
+    sidecarEntries.length > 0 ? sidecarEntries[sidecarEntries.length - 1] : null;
+
+  const showOverheadSidecarCard =
+    stage !== 'panel' &&
+    Boolean(latestSidecar && latestSidecar.queryId !== dismissedSidecarId) &&
+    !(effectiveBackdropOccluded && latestSidecar?.status === 'completed');
+
+  useEffect(() => {
+    if (!showOverheadSidecarCard || !latestSidecar) {
+      if (!latestSidecar) {
+        lastAnnouncedSidecarKeyRef.current = null;
+      }
+      return;
+    }
+
+    if (latestSidecar.status === 'failed') {
+      const key = `${latestSidecar.queryId}:failed`;
+      if (lastAnnouncedSidecarKeyRef.current === key) return;
+      lastAnnouncedSidecarKeyRef.current = key;
+      announce(latestSidecar.error || t('managed.status.error'), {
+        politeness: 'assertive',
+        dedupeKey: `sidecar:error:${latestSidecar.queryId}`,
+      });
+      return;
+    }
+
+    const trimmedAnswer = latestSidecar.answer?.trim() ?? '';
+    if (latestSidecar.status === 'completed' && trimmedAnswer) {
+      const key = `${latestSidecar.queryId}:completed`;
+      if (lastAnnouncedSidecarKeyRef.current === key) return;
+      lastAnnouncedSidecarKeyRef.current = key;
+      announce(trimmedAnswer, {
+        politeness: 'polite',
+        dedupeKey: `sidecar:answer:${latestSidecar.queryId}`,
+      });
+    }
+  }, [
+    announce,
+    latestSidecar?.answer,
+    latestSidecar?.error,
+    latestSidecar?.queryId,
+    latestSidecar?.status,
+    showOverheadSidecarCard,
+    t,
+  ]);
+
+  if (!showOverheadSidecarCard || !latestSidecar) {
+    return null;
+  }
+
+  return (
+    <div className="hi0-spirit-sidecar" data-status={latestSidecar.status}>
+      <div className="hi0-spirit-sidecar__head">
+        <span className="hi0-spirit-sidecar__badge">{t('managed.duplex.sidecarBadge')}</span>
+        <span className="hi0-spirit-sidecar__q">{latestSidecar.question}</span>
+        <ChromeButton
+          type="button"
+          className="hi0-spirit-sidecar__close"
+          aria-label={t('common.close')}
+          onClick={() => onDismissSidecar(latestSidecar.queryId)}
+        >
+          <X size={12} aria-hidden="true" />
+        </ChromeButton>
+      </div>
+      <div className="hi0-spirit-sidecar__body">
+        {latestSidecar.status === 'failed' ? (
+          <span className="hi0-spirit-sidecar__err">
+            {latestSidecar.error || t('managed.status.error')}
+          </span>
+        ) : latestSidecar.answer ? (
+          <ManagedMarkdown text={latestSidecar.answer} />
+        ) : (
+          <span className="hi0-spirit-sidecar__pending">{t('managed.stage.thinking')}</span>
+        )}
+      </div>
+    </div>
+  );
+});
+
+interface SpiritPanelStreamingBodyLeafProps {
+  sessionId: string | null;
+  streamingOverride: ManagedStreamingTurnState | null | undefined;
+  sidecarStreamOverride:
+    | ManagedSidecarStreamEntry
+    | readonly ManagedSidecarStreamEntry[]
+    | null
+    | undefined;
+  isRunning: boolean;
+  messages: readonly ManagedMessage[];
+  bodyScrollRef: React.RefObject<HTMLDivElement | null>;
+}
+
+const SpiritPanelStreamingBodyLeaf = memo(function SpiritPanelStreamingBodyLeaf({
+  sessionId,
+  streamingOverride,
+  sidecarStreamOverride,
+  isRunning,
+  messages,
+  bodyScrollRef,
+}: SpiritPanelStreamingBodyLeafProps) {
+  const { t, locale } = useI18n();
+  const storeStreaming = useManagedSessionStreaming(
+    streamingOverride === undefined ? sessionId : null,
+  );
+  const streaming = streamingOverride !== undefined ? streamingOverride : storeStreaming;
+  const storeSidecar = useManagedSessionSidecar(
+    sidecarStreamOverride === undefined ? sessionId : null,
+  );
+  const sidecarStream = sidecarStreamOverride !== undefined ? sidecarStreamOverride : storeSidecar;
+
+  const activeTools: readonly ManagedToolTrace[] = streaming?.tools ?? EMPTY_SPIRIT_TOOLS;
+
+  const sidecarEntries = useMemo(
+    () => normalizeSidecarEntries(sidecarStream, sessionId),
+    [sessionId, sidecarStream],
+  );
+  const latestSidecar =
+    sidecarEntries.length > 0 ? sidecarEntries[sidecarEntries.length - 1] : null;
+
+  const panelSidecarEntries = useMemo<readonly ManagedSidecarStreamEntry[]>(() => {
+    if (sidecarEntries.length === 0) return EMPTY_SPIRIT_SIDECARS;
+    return sidecarEntries.filter(
+      (sc) =>
+        !messages.some(
+          (m) =>
+            m.queryId === sc.queryId ||
+            m.id === `mmsg_ask_a_${sc.queryId}` ||
+            m.id === `mmsg_ask_u_${sc.queryId}`,
+        ),
+    );
+  }, [messages, sidecarEntries]);
+
+  // Auto-scroll panel body on streaming or sidecar updates when user is near the bottom
+  useLayoutEffect(() => {
+    if (!bodyScrollRef.current) return;
+    const el = bodyScrollRef.current;
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 96;
+    if (nearBottom) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [
+    bodyScrollRef,
+    messages.length,
+    streaming?.text,
+    streaming?.thought,
+    activeTools.length,
+    latestSidecar?.answer,
+    sidecarEntries.length,
+  ]);
+
+  return (
+    <>
+      {messages.length === 0 && !isRunning && panelSidecarEntries.length === 0 ? (
+        <div className="hi0-spirit-panel__empty">
+          <p>{t('managed.orb.emptyHint')}</p>
+        </div>
+      ) : null}
+
+      {isRunning && streaming ? (
+        <article className="hi0-spirit-msg hi0-spirit-msg--assistant">
+          <div className="hi0-spirit-msg__assistant">
+            {activeTools.length > 0 ? (
+              <div className="hi0-spirit-msg__traces">
+                {activeTools.map((tr) => (
+                  <span
+                    key={tr.callId}
+                    className="hi0-spirit-trace-chip"
+                    data-status={tr.status}
+                  >
+                    {tr.toolName === 'shell' ? (
+                      <Terminal size={11} aria-hidden="true" />
+                    ) : (
+                      <Wrench size={11} aria-hidden="true" />
+                    )}
+                    <span>{formatTraceToolLabel(tr.toolName, locale)}</span>
+                  </span>
+                ))}
+              </div>
+            ) : null}
+            {streaming.thought && !streaming.text ? (
+              <div className="hi0-spirit-msg__thought">{streaming.thought.slice(-220)}</div>
+            ) : null}
+            {streaming.text ? <ManagedMarkdown text={streaming.text} /> : null}
+          </div>
+        </article>
+      ) : null}
+
+      {panelSidecarEntries.map((sc) => (
+        <article
+          key={sc.queryId}
+          className="hi0-spirit-sidecar hi0-spirit-sidecar--inline"
+          data-status={sc.status}
+        >
+          <div className="hi0-spirit-sidecar__head">
+            <span className="hi0-spirit-sidecar__badge">
+              {t('managed.duplex.sidecarBadge')}
+            </span>
+            <span className="hi0-spirit-sidecar__q">{sc.question}</span>
+          </div>
+          <div className="hi0-spirit-sidecar__body">
+            {sc.status === 'failed' ? (
+              <span className="hi0-spirit-sidecar__err">
+                {sc.error || t('managed.status.error')}
+              </span>
+            ) : sc.answer ? (
+              <ManagedMarkdown text={sc.answer} />
+            ) : (
+              <span className="hi0-spirit-sidecar__pending">
+                {t('managed.stage.thinking')}
+              </span>
+            )}
+          </div>
+        </article>
+      ))}
+    </>
+  );
+});
+
+interface SpiritOverheadThinkingPillLeafProps {
+  visible: boolean;
+  stage: SpiritOrbStage;
+  sessionId: string | null;
+  streamingOverride: ManagedStreamingTurnState | null | undefined;
+  sidecarStreamOverride:
+    | ManagedSidecarStreamEntry
+    | readonly ManagedSidecarStreamEntry[]
+    | null
+    | undefined;
+  dismissedSidecarId: string | null;
+  effectiveBackdropOccluded: boolean;
+  suppressOverheadThinkingPill: boolean;
+  effectiveLiveVoiceActive: boolean;
+  liveVoiceWorking: boolean;
+  hasSentBubble: boolean;
+  hasActiveTurnOrSubmit: boolean;
+  isRunningOrPendingSubmit: boolean;
+  thinkingStartedAt: number | null;
+  humanActivityLabel: string;
+  bubbleLiftDir: -1 | 1;
+  reducedMotion: boolean | null;
+}
+
+const SpiritOverheadThinkingPillLeaf = memo(function SpiritOverheadThinkingPillLeaf({
+  visible,
+  stage,
+  sessionId,
+  streamingOverride,
+  sidecarStreamOverride,
+  dismissedSidecarId,
+  effectiveBackdropOccluded,
+  suppressOverheadThinkingPill,
+  effectiveLiveVoiceActive,
+  liveVoiceWorking,
+  hasSentBubble,
+  hasActiveTurnOrSubmit,
+  isRunningOrPendingSubmit,
+  thinkingStartedAt,
+  humanActivityLabel,
+  bubbleLiftDir,
+  reducedMotion,
+}: SpiritOverheadThinkingPillLeafProps) {
+  const storeHasStreamText = useManagedSessionHasStreamingText(
+    streamingOverride === undefined ? sessionId : null,
+  );
+  const hasStreamText =
+    streamingOverride !== undefined
+      ? Boolean(streamingOverride?.text?.trim())
+      : storeHasStreamText;
+
+  const storeHasOverheadSidecar = useManagedSessionHasOverheadSidecar(
+    sidecarStreamOverride === undefined ? sessionId : null,
+    dismissedSidecarId,
+    effectiveBackdropOccluded,
+  );
+  const hasOverheadSidecar = useMemo(() => {
+    if (sidecarStreamOverride === undefined) return storeHasOverheadSidecar;
+    const entries = normalizeSidecarEntries(sidecarStreamOverride, sessionId);
+    const latest = entries.length > 0 ? entries[entries.length - 1] : null;
+    return (
+      Boolean(latest && latest.queryId !== dismissedSidecarId) &&
+      !(effectiveBackdropOccluded && latest?.status === 'completed')
+    );
+  }, [
+    dismissedSidecarId,
+    effectiveBackdropOccluded,
+    sessionId,
+    sidecarStreamOverride,
+    storeHasOverheadSidecar,
+  ]);
+
+  const showTextOverheadThinkingPill =
+    !effectiveLiveVoiceActive &&
+    !hasStreamText &&
+    !hasSentBubble &&
+    !hasOverheadSidecar &&
+    hasActiveTurnOrSubmit &&
+    isRunningOrPendingSubmit;
+
+  const showLiveOverheadThinkingPill =
+    liveVoiceWorking && !hasStreamText && !hasOverheadSidecar;
+
+  const showOverheadThinkingPill =
+    visible &&
+    stage !== 'panel' &&
+    !suppressOverheadThinkingPill &&
+    (showTextOverheadThinkingPill || showLiveOverheadThinkingPill);
+
+  const [thinkingClockMs, setThinkingClockMs] = useState<number>(() => Date.now());
+  useEffect(() => {
+    if (!showOverheadThinkingPill || typeof window === 'undefined') return;
+    setThinkingClockMs(Date.now());
+    const timer = window.setInterval(() => setThinkingClockMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [showOverheadThinkingPill]);
+
+  const thinkingElapsedSec =
+    showOverheadThinkingPill && thinkingStartedAt
+      ? Math.max(0, Math.floor((thinkingClockMs - thinkingStartedAt) / 1000))
+      : 0;
+
+  return (
+    <AnimatePresence>
+      {showOverheadThinkingPill ? (
+        <m.div
+          key="spirit-thinking-pill"
+          className="hi0-spirit-thinking-pill"
+          role="status"
+          aria-live="polite"
+          initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: bubbleLiftDir * 6 }}
+          animate={reducedMotion ? { opacity: 1 } : { opacity: 1, y: 0 }}
+          exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: bubbleLiftDir * -4 }}
+          transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+        >
+          <span className="hi0-spirit-thinking-pill__dots" aria-hidden="true">
+            <span />
+            <span />
+            <span />
+          </span>
+          <span className="hi0-spirit-thinking-pill__label">{humanActivityLabel}</span>
+          {thinkingElapsedSec >= 2 ? (
+            <span className="hi0-spirit-thinking-pill__clock tabular-nums">
+              {formatCompactElapsedClock(thinkingElapsedSec)}
+            </span>
+          ) : null}
+        </m.div>
+      ) : null}
+    </AnimatePresence>
+  );
+});
+
+interface SpiritOrbHoverTipLeafProps {
+  dormantTipId: string;
+  sessionId: string | null;
+  streamingOverride: ManagedStreamingTurnState | null | undefined;
+  sidecarStreamOverride:
+    | ManagedSidecarStreamEntry
+    | readonly ManagedSidecarStreamEntry[]
+    | null
+    | undefined;
+  dismissedSidecarId: string | null;
+  effectiveBackdropOccluded: boolean;
+  configured: boolean;
+  tooltipPlacement: string;
+  horizontalAlign: string;
+}
+
+const SpiritOrbHoverTipLeaf = memo(function SpiritOrbHoverTipLeaf({
+  dormantTipId,
+  sessionId,
+  streamingOverride,
+  sidecarStreamOverride,
+  dismissedSidecarId,
+  effectiveBackdropOccluded,
+  configured,
+  tooltipPlacement,
+  horizontalAlign,
+}: SpiritOrbHoverTipLeafProps) {
+  const { t } = useI18n();
+  const storeHasStreamText = useManagedSessionHasStreamingText(
+    streamingOverride === undefined ? sessionId : null,
+  );
+  const hasStreamText =
+    streamingOverride !== undefined
+      ? Boolean(streamingOverride?.text?.trim())
+      : storeHasStreamText;
+
+  const storeHasOverheadSidecar = useManagedSessionHasOverheadSidecar(
+    sidecarStreamOverride === undefined ? sessionId : null,
+    dismissedSidecarId,
+    effectiveBackdropOccluded,
+  );
+  const hasOverheadSidecar = useMemo(() => {
+    if (sidecarStreamOverride === undefined) return storeHasOverheadSidecar;
+    const entries = normalizeSidecarEntries(sidecarStreamOverride, sessionId);
+    const latest = entries.length > 0 ? entries[entries.length - 1] : null;
+    return (
+      Boolean(latest && latest.queryId !== dismissedSidecarId) &&
+      !(effectiveBackdropOccluded && latest?.status === 'completed')
+    );
+  }, [
+    dismissedSidecarId,
+    effectiveBackdropOccluded,
+    sessionId,
+    sidecarStreamOverride,
+    storeHasOverheadSidecar,
+  ]);
+
+  if (hasStreamText || hasOverheadSidecar) {
+    return null;
+  }
+
+  return (
+    <div
+      id={dormantTipId}
+      className="hi0-spirit-dock__hover-tip"
+      role="tooltip"
+      data-placement={tooltipPlacement}
+      data-halign={horizontalAlign}
+    >
+      {!configured ? (
+        <span className="hi0-spirit-dock__hover-dot" data-state="dormant" aria-hidden="true" />
+      ) : null}
+      <span className="hi0-spirit-dock__hover-text">
+        {configured ? t('managed.orb.hoverWakeHint') : t('managed.orb.dormantHoverHint')}
+      </span>
+    </div>
+  );
+});
+
 export interface SpiritOrbDockHandle {
   /** Pre-unlocks WebAudio & starts 12s mic prewarm synchronously inside a click gesture before async key verification. */
   prepareBootstrapAudio: (opts?: { silent?: boolean }) => void;
@@ -812,14 +1648,9 @@ export function SpiritOrbDock({
   const { t, locale, formatNumber } = useI18n();
   const dormantTipId = useId();
   const reducedMotion = useReducedMotion();
-  const storeStreaming = useManagedSessionStreaming(
+  const storeTools = useManagedSessionTools(
     streamingProp === undefined ? (session?.id ?? null) : null,
   );
-  const streaming = streamingProp !== undefined ? streamingProp : storeStreaming;
-  const storeSidecar = useManagedSessionSidecar(
-    sidecarStreamProp === undefined ? (session?.id ?? null) : null,
-  );
-  const sidecarStream = sidecarStreamProp !== undefined ? sidecarStreamProp : storeSidecar;
   const spatialDeliverables = useSpatialDeliverables();
   const orbDefaultInteraction = useOrbDefaultInteraction();
   const isBootstrapActive = bootstrapPhase !== 'inactive';
@@ -860,7 +1691,6 @@ export function SpiritOrbDock({
   const [pendingSnippets, setPendingSnippets] = useState<
     Array<{ id: string; text: string; charCount: number; preview: string }>
   >([]);
-  const [thinkingClockMs, setThinkingClockMs] = useState<number>(() => Date.now());
   const [fileDropActive, setFileDropActive] = useState(false);
   const [dragOffset, setDragOffset] = useState<{ x: number; y: number } | null>(null);
   const [sentBubble, setSentBubble] = useState<{
@@ -869,8 +1699,6 @@ export function SpiritOrbDock({
     attachmentCount: number;
     delivered: boolean;
   } | null>(null);
-  const [dismissedReplyKey, setDismissedReplyKey] = useState<string | null>(null);
-  const [replyHovered, setReplyHovered] = useState(false);
   const [docVisible, setDocVisible] = useState<boolean>(() =>
     typeof document === 'undefined' ? true : document.visibilityState === 'visible',
   );
@@ -890,7 +1718,8 @@ export function SpiritOrbDock({
   const bodyScrollRef = useRef<HTMLDivElement>(null);
   const sentBubbleDeliveredTimerRef = useRef<number | null>(null);
   const sentBubbleClearTimerRef = useRef<number | null>(null);
-  const replyAutoFadeTimerRef = useRef<number | null>(null);
+  const dismissEphemeralReplyRef = useRef<(() => void) | null>(null);
+  const resetDismissedReplyRef = useRef<(() => void) | null>(null);
   const dragStateRef = useRef<{
     pointerId: number;
     startX: number;
@@ -903,7 +1732,6 @@ export function SpiritOrbDock({
   const orbVoiceGuardUntilRef = useRef<number>(0);
   const lastRequestedSeqRef = useRef<number | null>(null);
   const lastCompositionEndAtRef = useRef<number | null>(null);
-  const deliveredHi0UiMsgIdsRef = useRef<Set<string>>(new Set());
 
   const handleCompositionEnd = useCallback((ev: React.CompositionEvent) => {
     lastCompositionEndAtRef.current = ev.nativeEvent.timeStamp;
@@ -1577,7 +2405,8 @@ export function SpiritOrbDock({
     session?.status === 'waiting_human';
   const pendingQuestion = session?.pendingQuestion ?? null;
 
-  const activeTools: readonly ManagedToolTrace[] = streaming?.tools ?? [];
+  const activeTools: readonly ManagedToolTrace[] =
+    streamingProp !== undefined ? (streamingProp?.tools ?? EMPTY_SPIRIT_TOOLS) : storeTools;
   const runningTool = useMemo(
     () => [...activeTools].reverse().find((tr) => tr.status === 'running') ?? null,
     [activeTools],
@@ -1662,25 +2491,10 @@ export function SpiritOrbDock({
         if (sentBubbleClearTimerRef.current !== null) {
           window.clearTimeout(sentBubbleClearTimerRef.current);
         }
-        if (replyAutoFadeTimerRef.current !== null) {
-          window.clearTimeout(replyAutoFadeTimerRef.current);
-        }
       }
     },
     [],
   );
-
-  const sidecarEntries = useMemo<readonly ManagedSidecarStreamEntry[]>(() => {
-    if (!sidecarStream) return [];
-    const list = Array.isArray(sidecarStream) ? sidecarStream : [sidecarStream];
-    return list.filter(
-      (entry): entry is ManagedSidecarStreamEntry =>
-        Boolean(entry && (!entry.sessionId || !session?.id || entry.sessionId === session.id)),
-    );
-  }, [session?.id, sidecarStream]);
-
-  const latestSidecar =
-    sidecarEntries.length > 0 ? sidecarEntries[sidecarEntries.length - 1] : null;
 
   const isComposing =
     (stage === 'capsule' || stage === 'panel') &&
@@ -1780,19 +2594,6 @@ export function SpiritOrbDock({
         : EMPTY_SPIRIT_MESSAGES,
     [session],
   );
-
-  const panelSidecarEntries = useMemo<readonly ManagedSidecarStreamEntry[]>(() => {
-    if (sidecarEntries.length === 0) return [];
-    return sidecarEntries.filter(
-      (sc) =>
-        !messages.some(
-          (m) =>
-            m.queryId === sc.queryId ||
-            m.id === `mmsg_ask_a_${sc.queryId}` ||
-            m.id === `mmsg_ask_u_${sc.queryId}`,
-        ),
-    );
-  }, [messages, sidecarEntries]);
 
   const latestAssistantMsg = useMemo(() => {
     for (let i = messages.length - 1; i >= 0; i -= 1) {
@@ -1931,50 +2732,6 @@ export function SpiritOrbDock({
     });
   }, [activeTurnTrack, pendingLocalSubmit]);
 
-  // Forward structured ```hi0-ui deliverables produced by text turns (`⌘K`) directly onto the Spatial Canvas
-  useEffect(() => {
-    if (!visible || !canDisplayLiveTurnInWindow) return;
-    const streamText = streaming?.text?.trim() ?? '';
-    if (isRunning && streamText && extractHi0UiCodeFromDeliverableText(streamText).foundFence) {
-      const turnKey = `${session?.id ?? 'active'}:${messages.length}`;
-      upsertSpatialDeliverableFromTurnText({
-        turnKey,
-        sessionId: session?.id ?? null,
-        markdown: streamText,
-        final: false,
-      });
-      return;
-    }
-
-    if (
-      !isRunning &&
-      isFreshCompletedMsg &&
-      latestAssistantMsg?.id &&
-      latestAssistantMsg.text &&
-      !deliveredHi0UiMsgIdsRef.current.has(latestAssistantMsg.id)
-    ) {
-      if (extractHi0UiCodeFromDeliverableText(latestAssistantMsg.text).foundFence) {
-        deliveredHi0UiMsgIdsRef.current.add(latestAssistantMsg.id);
-        const turnKey = `${session?.id ?? 'active'}:${Math.max(0, messages.length - 1)}`;
-        upsertSpatialDeliverableFromTurnText({
-          turnKey,
-          sessionId: session?.id ?? null,
-          markdown: latestAssistantMsg.text,
-          final: true,
-        });
-      }
-    }
-  }, [
-    canDisplayLiveTurnInWindow,
-    isFreshCompletedMsg,
-    isRunning,
-    latestAssistantMsg,
-    messages.length,
-    session?.id,
-    streaming?.text,
-    visible,
-  ]);
-
   const deliverableOpenedTurnKeyRef = useRef<string | null>(null);
   const currentTurnDeliverableKey = `${activeSessionKey}:${activeTurnTrack?.startedAt ?? pendingLocalSubmit?.submittedAt ?? messages.length}`;
   useEffect(() => {
@@ -1982,99 +2739,6 @@ export function SpiritOrbDock({
       deliverableOpenedTurnKeyRef.current = currentTurnDeliverableKey;
     }
   }, [currentTurnDeliverableKey, spatialDeliverables.length]);
-
-  // De-emphasized chat history: never auto-pop the heavy side chatbox panel on text turns.
-  // Instead, present only the current turn's fresh answer as a weightless ephemeral reply above the Orb/Capsule
-  // (never during Live Voice, never while any stage browser/deliverable window occludes the backdrop or just opened
-  // for this turn, never for hydrated historical messages, never in unfocused background tabs, and never for `hi0-ui` cards).
-  const ephemeralReply = useMemo(() => {
-    if (
-      !visible ||
-      effectiveLiveVoiceActive ||
-      stage === 'panel' ||
-      isBootstrapActive ||
-      effectiveBackdropOccluded ||
-      deliverableOpenedTurnKeyRef.current === currentTurnDeliverableKey
-    ) {
-      return null;
-    }
-    const streamText = streaming?.text?.trim() ?? '';
-    if (isRunning && streamText && canDisplayLiveTurnInWindow) {
-      if (extractHi0UiCodeFromDeliverableText(streamText).foundFence) return null;
-      const key = `${activeSessionKey}:stream:${messages.length}`;
-      if (dismissedReplyKey === key) return null;
-      return { key, text: streamText, streaming: true, error: false };
-    }
-    if (!isRunning && lastError && (activeTurnTrack || pendingLocalSubmit)) {
-      const key = `${activeSessionKey}:err:${lastError}`;
-      if (dismissedReplyKey === key) return null;
-      return { key, text: lastError, streaming: false, error: true };
-    }
-
-    if (!isRunning && isFreshCompletedMsg && latestAssistantMsg?.text?.trim()) {
-      if (extractHi0UiCodeFromDeliverableText(latestAssistantMsg.text).foundFence) return null;
-      if (deliveredHi0UiMsgIdsRef.current.has(latestAssistantMsg.id)) return null;
-      const key = `${activeSessionKey}:msg:${latestAssistantMsg.id}`;
-      if (dismissedReplyKey === key) return null;
-      return {
-        key,
-        text: latestAssistantMsg.text.trim(),
-        streaming: false,
-        error: false,
-      };
-    }
-    return null;
-  }, [
-    activeSessionKey,
-    activeTurnTrack,
-    canDisplayLiveTurnInWindow,
-    currentTurnDeliverableKey,
-    dismissedReplyKey,
-    effectiveBackdropOccluded,
-    effectiveLiveVoiceActive,
-    isBootstrapActive,
-    isFreshCompletedMsg,
-    isRunning,
-    lastError,
-    latestAssistantMsg,
-    messages.length,
-    pendingLocalSubmit,
-    stage,
-    streaming?.text,
-    visible,
-  ]);
-
-  // Gently auto-fade brief completed replies only while the window is visible & idle
-  // (paused when hidden, hovered, or focused so switching back never reveals an expired blank screen).
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    if (replyAutoFadeTimerRef.current !== null) {
-      window.clearTimeout(replyAutoFadeTimerRef.current);
-      replyAutoFadeTimerRef.current = null;
-    }
-    if (
-      !docVisible ||
-      !ephemeralReply ||
-      ephemeralReply.streaming ||
-      ephemeralReply.error ||
-      replyHovered ||
-      composerFocused ||
-      ephemeralReply.text.length > 200
-    ) {
-      return;
-    }
-    const targetKey = ephemeralReply.key;
-    replyAutoFadeTimerRef.current = window.setTimeout(() => {
-      replyAutoFadeTimerRef.current = null;
-      setDismissedReplyKey(targetKey);
-    }, 35_000);
-    return () => {
-      if (replyAutoFadeTimerRef.current !== null) {
-        window.clearTimeout(replyAutoFadeTimerRef.current);
-        replyAutoFadeTimerRef.current = null;
-      }
-    };
-  }, [composerFocused, docVisible, ephemeralReply, replyHovered]);
 
   // Focus input when morphing to capsule or panel
   useEffect(() => {
@@ -2093,34 +2757,14 @@ export function SpiritOrbDock({
     }
   }, [stage, visible]);
 
-  // Auto-scroll panel body on streaming or sidecar updates
-  useLayoutEffect(() => {
-    if (stage !== 'panel' || !bodyScrollRef.current) return;
-    const el = bodyScrollRef.current;
-    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 96;
-    if (nearBottom) {
-      el.scrollTop = el.scrollHeight;
-    }
-  }, [
-    stage,
-    messages.length,
-    streaming?.text,
-    streaming?.thought,
-    activeTools.length,
-    latestSidecar?.answer,
-    sidecarEntries.length,
-  ]);
-
   useEscapeLayer(
-    visible && (stage === 'capsule' || stage === 'panel' || Boolean(ephemeralReply) || orbHovered),
+    visible && (stage === 'capsule' || stage === 'panel' || orbHovered),
     ESCAPE_LAYER_PRIORITY.SPIRIT_ORB_DOCK,
     () => {
       if (orbHovered) {
         setOrbHovered(false);
       }
-      if (ephemeralReply) {
-        setDismissedReplyKey(ephemeralReply.key);
-      }
+      dismissEphemeralReplyRef.current?.();
       if (stage === 'capsule' || stage === 'panel') {
         setStage('orb');
       }
@@ -2394,7 +3038,7 @@ export function SpiritOrbDock({
         }));
       }
       setDismissedSidecarId(null);
-      setDismissedReplyKey(null);
+      resetDismissedReplyRef.current?.();
       const joinedSnippets =
         snippets.length > 0
           ? snippets
@@ -2683,52 +3327,27 @@ export function SpiritOrbDock({
     handleToggleVoice();
   };
 
-  const showOverheadSidecarCard =
-    stage !== 'panel' &&
-    Boolean(latestSidecar && latestSidecar.queryId !== dismissedSidecarId) &&
-    !(effectiveBackdropOccluded && latestSidecar?.status === 'completed');
+  const handleDismissSidecar = useCallback(
+    (queryId: string) => {
+      setDismissedSidecarId(queryId);
+      onDismissSidecar?.(queryId);
+    },
+    [onDismissSidecar],
+  );
 
-  const { announce } = useLiveAnnouncer();
-  const lastAnnouncedSidecarKeyRef = useRef<string | null>(null);
-
-  useEffect(() => {
-    if (!showOverheadSidecarCard || !latestSidecar) {
-      if (!latestSidecar) {
-        lastAnnouncedSidecarKeyRef.current = null;
+  const handleClearSentBubble = useCallback(() => {
+    if (typeof window !== 'undefined') {
+      if (sentBubbleDeliveredTimerRef.current !== null) {
+        window.clearTimeout(sentBubbleDeliveredTimerRef.current);
+        sentBubbleDeliveredTimerRef.current = null;
       }
-      return;
+      if (sentBubbleClearTimerRef.current !== null) {
+        window.clearTimeout(sentBubbleClearTimerRef.current);
+        sentBubbleClearTimerRef.current = null;
+      }
     }
-
-    if (latestSidecar.status === 'failed') {
-      const key = `${latestSidecar.queryId}:failed`;
-      if (lastAnnouncedSidecarKeyRef.current === key) return;
-      lastAnnouncedSidecarKeyRef.current = key;
-      announce(latestSidecar.error || t('managed.status.error'), {
-        politeness: 'assertive',
-        dedupeKey: `sidecar:error:${latestSidecar.queryId}`,
-      });
-      return;
-    }
-
-    const trimmedAnswer = latestSidecar.answer?.trim() ?? '';
-    if (latestSidecar.status === 'completed' && trimmedAnswer) {
-      const key = `${latestSidecar.queryId}:completed`;
-      if (lastAnnouncedSidecarKeyRef.current === key) return;
-      lastAnnouncedSidecarKeyRef.current = key;
-      announce(trimmedAnswer, {
-        politeness: 'polite',
-        dedupeKey: `sidecar:answer:${latestSidecar.queryId}`,
-      });
-    }
-  }, [
-    announce,
-    latestSidecar?.answer,
-    latestSidecar?.error,
-    latestSidecar?.queryId,
-    latestSidecar?.status,
-    showOverheadSidecarCard,
-    t,
-  ]);
+    setSentBubble(null);
+  }, []);
 
   const showCapsuleAttachments =
     stage === 'capsule' &&
@@ -2743,23 +3362,6 @@ export function SpiritOrbDock({
     setLiveWorkingStartedAt((prev) => prev ?? liveReflexTool?.startedAt ?? Date.now());
   }, [liveReflexTool?.startedAt, liveVoiceWorking]);
 
-  const showTextOverheadThinkingPill =
-    !effectiveLiveVoiceActive &&
-    !ephemeralReply &&
-    !sentBubble &&
-    !showOverheadSidecarCard &&
-    Boolean(activeTurnTrack || pendingLocalSubmit) &&
-    (isRunning || Boolean(pendingLocalSubmit));
-
-  const showLiveOverheadThinkingPill =
-    liveVoiceWorking && !ephemeralReply && !showOverheadSidecarCard;
-
-  const showOverheadThinkingPill =
-    visible &&
-    stage !== 'panel' &&
-    !suppressOverheadThinkingPill &&
-    (showTextOverheadThinkingPill || showLiveOverheadThinkingPill);
-
   const thinkingStartedAt =
     pendingLocalSubmit?.submittedAt ??
     activeTurnTrack?.startedAt ??
@@ -2767,31 +3369,8 @@ export function SpiritOrbDock({
     liveWorkingStartedAt ??
     null;
 
-  // Clear `sentBubble` early as soon as reply tokens begin streaming so output feels instantaneous
-  useEffect(() => {
-    if (!sentBubble) return;
-    if (ephemeralReply) {
-      if (typeof window !== 'undefined') {
-        if (sentBubbleDeliveredTimerRef.current !== null) {
-          window.clearTimeout(sentBubbleDeliveredTimerRef.current);
-          sentBubbleDeliveredTimerRef.current = null;
-        }
-        if (sentBubbleClearTimerRef.current !== null) {
-          window.clearTimeout(sentBubbleClearTimerRef.current);
-          sentBubbleClearTimerRef.current = null;
-        }
-      }
-      setSentBubble(null);
-    }
-  }, [ephemeralReply, sentBubble]);
-
-  // Lightweight 1Hz elapsed clock ONLY while the overhead thinking pill is visible
-  useEffect(() => {
-    if (!showOverheadThinkingPill || typeof window === 'undefined') return;
-    setThinkingClockMs(Date.now());
-    const timer = window.setInterval(() => setThinkingClockMs(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [showOverheadThinkingPill]);
+  const liveSubtitleOverheadActive =
+    visible && stage !== 'panel' && !suppressOverheadThinkingPill && liveVoiceWorking;
 
   const voiceRuntimeBridgeNode = voiceRuntimeMounted
     ? (() => {
@@ -2835,7 +3414,7 @@ export function SpiritOrbDock({
                     topBannerVisible: isAbyssOrRevealing ? false : topBannerVisible,
                     orbAnchor: safePoint.anchor,
                     extraBottomOffsetPx:
-                      showOverheadThinkingPill &&
+                      liveSubtitleOverheadActive &&
                       effectiveLiveVoiceActive &&
                       safePoint.verticalZone === 'bottom'
                         ? 40
@@ -2955,10 +3534,6 @@ export function SpiritOrbDock({
   const humanActivityLabel = liveActivityDetail
     ? `${baseHumanActivityLabel} · ${liveActivityDetail}`
     : baseHumanActivityLabel;
-  const thinkingElapsedSec =
-    showOverheadThinkingPill && thinkingStartedAt
-      ? Math.max(0, Math.floor((thinkingClockMs - thinkingStartedAt) / 1000))
-      : 0;
 
   const bubbleLiftDir = safePoint.verticalZone === 'top' ? -1 : 1;
 
@@ -3275,115 +3850,69 @@ export function SpiritOrbDock({
         ) : null}
 
         {/* Weightless Overhead Stack: Ephemeral Single-Turn Reply, Thinking Pill, Sidecar Q&A, Staged Attachments & Sent Bubble */}
-        {showOverheadSidecarCard ||
-        ephemeralReply ||
-        showOverheadThinkingPill ||
-        showCapsuleAttachments ||
-        (sentBubble && stage !== 'panel') ? (
-          <div
-            className="hi0-spirit-dock__overhead"
-            data-placement={safePoint.verticalZone === 'top' ? 'bottom' : 'top'}
-            data-halign={safePoint.horizontalAlign}
-          >
-            {showOverheadSidecarCard && latestSidecar ? (
-              <div className="hi0-spirit-sidecar" data-status={latestSidecar.status}>
-                <div className="hi0-spirit-sidecar__head">
-                  <span className="hi0-spirit-sidecar__badge">{t('managed.duplex.sidecarBadge')}</span>
-                  <span className="hi0-spirit-sidecar__q">{latestSidecar.question}</span>
-                  <ChromeButton
-                    type="button"
-                    className="hi0-spirit-sidecar__close"
-                    aria-label={t('common.close')}
-                    onClick={() => {
-                      setDismissedSidecarId(latestSidecar.queryId);
-                      onDismissSidecar?.(latestSidecar.queryId);
-                    }}
-                  >
-                    <X size={12} aria-hidden="true" />
-                  </ChromeButton>
-                </div>
-                <div className="hi0-spirit-sidecar__body">
-                  {latestSidecar.status === 'failed' ? (
-                    <span className="hi0-spirit-sidecar__err">
-                      {latestSidecar.error || t('managed.status.error')}
-                    </span>
-                  ) : latestSidecar.answer ? (
-                    <ManagedMarkdown text={latestSidecar.answer} />
-                  ) : (
-                    <span className="hi0-spirit-sidecar__pending">{t('managed.stage.thinking')}</span>
-                  )}
-                </div>
-              </div>
-            ) : null}
+        <div
+          className="hi0-spirit-dock__overhead"
+          data-placement={safePoint.verticalZone === 'top' ? 'bottom' : 'top'}
+          data-halign={safePoint.horizontalAlign}
+        >
+          <SpiritOverheadSidecarLeaf
+            stage={stage}
+            sessionId={session?.id ?? null}
+            sidecarStreamOverride={sidecarStreamProp}
+            effectiveBackdropOccluded={effectiveBackdropOccluded}
+            dismissedSidecarId={dismissedSidecarId}
+            onDismissSidecar={handleDismissSidecar}
+          />
 
-            <AnimatePresence>
-              {ephemeralReply ? (
-                <m.div
-                  key="spirit-ephemeral-reply"
-                  className="hi0-spirit-ephemeral-reply"
-                  data-streaming={ephemeralReply.streaming ? 'true' : undefined}
-                  data-error={ephemeralReply.error ? 'true' : undefined}
-                  role={ephemeralReply.error ? 'alert' : 'status'}
-                  onPointerEnter={() => setReplyHovered(true)}
-                  onPointerLeave={() => setReplyHovered(false)}
-                  initial={
-                    reducedMotion
-                      ? { opacity: 0 }
-                      : { opacity: 0, y: bubbleLiftDir * 8, scale: 0.98 }
-                  }
-                  animate={reducedMotion ? { opacity: 1 } : { opacity: 1, y: 0, scale: 1 }}
-                  exit={
-                    reducedMotion
-                      ? { opacity: 0 }
-                      : { opacity: 0, y: bubbleLiftDir * -6, scale: 0.98 }
-                  }
-                  transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
-                >
-                  <ChromeButton
-                    type="button"
-                    className="hi0-spirit-ephemeral-reply__close"
-                    aria-label={t('common.close')}
-                    onClick={() => setDismissedReplyKey(ephemeralReply.key)}
-                  >
-                    <X size={12} aria-hidden="true" />
-                  </ChromeButton>
-                  <div className="hi0-spirit-ephemeral-reply__body">
-                    {ephemeralReply.error ? (
-                      <span className="hi0-spirit-ephemeral-reply__err">{ephemeralReply.text}</span>
-                    ) : (
-                      <ManagedMarkdown text={ephemeralReply.text} />
-                    )}
-                  </div>
-                </m.div>
-              ) : null}
-            </AnimatePresence>
+          <SpiritOverheadEphemeralReplyLeaf
+            visible={visible}
+            stage={stage}
+            sessionId={session?.id ?? null}
+            activeSessionKey={activeSessionKey}
+            streamingOverride={streamingProp}
+            isRunning={isRunning}
+            canDisplayLiveTurnInWindow={canDisplayLiveTurnInWindow}
+            isFreshCompletedMsg={isFreshCompletedMsg}
+            latestAssistantMsg={latestAssistantMsg}
+            messagesLength={messages.length}
+            lastError={lastError}
+            hasActiveTurnTrack={Boolean(activeTurnTrack)}
+            hasPendingLocalSubmit={Boolean(pendingLocalSubmit)}
+            effectiveLiveVoiceActive={effectiveLiveVoiceActive}
+            isBootstrapActive={isBootstrapActive}
+            effectiveBackdropOccluded={effectiveBackdropOccluded}
+            currentTurnDeliverableKey={currentTurnDeliverableKey}
+            deliverableOpenedTurnKeyRef={deliverableOpenedTurnKeyRef}
+            composerFocused={composerFocused}
+            docVisible={docVisible}
+            orbHovered={orbHovered}
+            hasSentBubble={Boolean(sentBubble)}
+            onClearSentBubble={handleClearSentBubble}
+            dismissEphemeralReplyRef={dismissEphemeralReplyRef}
+            resetDismissedReplyRef={resetDismissedReplyRef}
+            bubbleLiftDir={bubbleLiftDir}
+            reducedMotion={reducedMotion}
+          />
 
-            <AnimatePresence>
-              {showOverheadThinkingPill ? (
-                <m.div
-                  key="spirit-thinking-pill"
-                  className="hi0-spirit-thinking-pill"
-                  role="status"
-                  aria-live="polite"
-                  initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: bubbleLiftDir * 6 }}
-                  animate={reducedMotion ? { opacity: 1 } : { opacity: 1, y: 0 }}
-                  exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: bubbleLiftDir * -4 }}
-                  transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
-                >
-                  <span className="hi0-spirit-thinking-pill__dots" aria-hidden="true">
-                    <span />
-                    <span />
-                    <span />
-                  </span>
-                  <span className="hi0-spirit-thinking-pill__label">{humanActivityLabel}</span>
-                  {thinkingElapsedSec >= 2 ? (
-                    <span className="hi0-spirit-thinking-pill__clock tabular-nums">
-                      {formatCompactElapsedClock(thinkingElapsedSec)}
-                    </span>
-                  ) : null}
-                </m.div>
-              ) : null}
-            </AnimatePresence>
+          <SpiritOverheadThinkingPillLeaf
+            visible={visible}
+            stage={stage}
+            sessionId={session?.id ?? null}
+            streamingOverride={streamingProp}
+            sidecarStreamOverride={sidecarStreamProp}
+            dismissedSidecarId={dismissedSidecarId}
+            effectiveBackdropOccluded={effectiveBackdropOccluded}
+            suppressOverheadThinkingPill={suppressOverheadThinkingPill}
+            effectiveLiveVoiceActive={effectiveLiveVoiceActive}
+            liveVoiceWorking={liveVoiceWorking}
+            hasSentBubble={Boolean(sentBubble)}
+            hasActiveTurnOrSubmit={Boolean(activeTurnTrack || pendingLocalSubmit)}
+            isRunningOrPendingSubmit={isRunning || Boolean(pendingLocalSubmit)}
+            thinkingStartedAt={thinkingStartedAt}
+            humanActivityLabel={humanActivityLabel}
+            bubbleLiftDir={bubbleLiftDir}
+            reducedMotion={reducedMotion}
+          />
 
             {showCapsuleAttachments ? (
               <div className="hi0-spirit-capsule__attachments">
@@ -3498,8 +4027,7 @@ export function SpiritOrbDock({
                 </m.div>
               ) : null}
             </AnimatePresence>
-          </div>
-        ) : null}
+        </div>
 
         {/* Act 3 (`docked_missions`): 3 lightweight try-me mission pills with staggered float-in & smooth dismiss */}
         <AnimatePresence initial={false}>
@@ -3625,34 +4153,22 @@ export function SpiritOrbDock({
                 !isAbyssOrRevealing &&
                 !isBootstrapActive &&
                 !pendingQuestion &&
-                !showOverheadSidecarCard &&
-                !ephemeralReply &&
-                !showOverheadThinkingPill &&
                 !showCapsuleAttachments &&
                 !sentBubble &&
                 !fileDropActive &&
                 !liveVoice.playbackBlocked &&
                 (!configured || !effectiveLiveVoiceActive) ? (
-                  <div
-                    id={dormantTipId}
-                    className="hi0-spirit-dock__hover-tip"
-                    role="tooltip"
-                    data-placement={safePoint.tooltipPlacement}
-                    data-halign={safePoint.horizontalAlign}
-                  >
-                    {!configured ? (
-                      <span
-                        className="hi0-spirit-dock__hover-dot"
-                        data-state="dormant"
-                        aria-hidden="true"
-                      />
-                    ) : null}
-                    <span className="hi0-spirit-dock__hover-text">
-                      {configured
-                        ? t('managed.orb.hoverWakeHint')
-                        : t('managed.orb.dormantHoverHint')}
-                    </span>
-                  </div>
+                  <SpiritOrbHoverTipLeaf
+                    dormantTipId={dormantTipId}
+                    sessionId={session?.id ?? null}
+                    streamingOverride={streamingProp}
+                    sidecarStreamOverride={sidecarStreamProp}
+                    dismissedSidecarId={dismissedSidecarId}
+                    effectiveBackdropOccluded={effectiveBackdropOccluded}
+                    configured={configured}
+                    tooltipPlacement={safePoint.tooltipPlacement}
+                    horizontalAlign={safePoint.horizontalAlign}
+                  />
                 ) : null}
 
                 {showBootstrapProgressRing ? (
@@ -3955,74 +4471,18 @@ export function SpiritOrbDock({
                 </header>
 
                 <div ref={bodyScrollRef} className="hi0-spirit-panel__body">
-                  {messages.length === 0 && !isRunning && panelSidecarEntries.length === 0 ? (
-                    <div className="hi0-spirit-panel__empty">
-                      <p>{t('managed.orb.emptyHint')}</p>
-                    </div>
-                  ) : null}
-
                   {messages.map((msg) => (
                     <SpiritHistoryMessageItem key={msg.id} msg={msg} />
                   ))}
 
-                  {isRunning && streaming ? (
-                    <article className="hi0-spirit-msg hi0-spirit-msg--assistant">
-                      <div className="hi0-spirit-msg__assistant">
-                        {activeTools.length > 0 ? (
-                          <div className="hi0-spirit-msg__traces">
-                            {activeTools.map((tr) => (
-                              <span
-                                key={tr.callId}
-                                className="hi0-spirit-trace-chip"
-                                data-status={tr.status}
-                              >
-                                {tr.toolName === 'shell' ? (
-                                  <Terminal size={11} aria-hidden="true" />
-                                ) : (
-                                  <Wrench size={11} aria-hidden="true" />
-                                )}
-                                <span>{formatTraceToolLabel(tr.toolName, locale)}</span>
-                              </span>
-                            ))}
-                          </div>
-                        ) : null}
-                        {streaming.thought && !streaming.text ? (
-                          <div className="hi0-spirit-msg__thought">
-                            {streaming.thought.slice(-220)}
-                          </div>
-                        ) : null}
-                        {streaming.text ? <ManagedMarkdown text={streaming.text} /> : null}
-                      </div>
-                    </article>
-                  ) : null}
-
-                  {panelSidecarEntries.map((sc) => (
-                    <article
-                      key={sc.queryId}
-                      className="hi0-spirit-sidecar hi0-spirit-sidecar--inline"
-                      data-status={sc.status}
-                    >
-                      <div className="hi0-spirit-sidecar__head">
-                        <span className="hi0-spirit-sidecar__badge">
-                          {t('managed.duplex.sidecarBadge')}
-                        </span>
-                        <span className="hi0-spirit-sidecar__q">{sc.question}</span>
-                      </div>
-                      <div className="hi0-spirit-sidecar__body">
-                        {sc.status === 'failed' ? (
-                          <span className="hi0-spirit-sidecar__err">
-                            {sc.error || t('managed.status.error')}
-                          </span>
-                        ) : sc.answer ? (
-                          <ManagedMarkdown text={sc.answer} />
-                        ) : (
-                          <span className="hi0-spirit-sidecar__pending">
-                            {t('managed.stage.thinking')}
-                          </span>
-                        )}
-                      </div>
-                    </article>
-                  ))}
+                  <SpiritPanelStreamingBodyLeaf
+                    sessionId={session?.id ?? null}
+                    streamingOverride={streamingProp}
+                    sidecarStreamOverride={sidecarStreamProp}
+                    isRunning={isRunning}
+                    messages={messages}
+                    bodyScrollRef={bodyScrollRef}
+                  />
 
                   {lastError && !isRunning ? (
                     <div className="hi0-spirit-panel__error" role="alert">
