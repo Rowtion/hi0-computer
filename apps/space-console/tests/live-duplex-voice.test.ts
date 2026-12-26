@@ -5440,3 +5440,354 @@ test('useLiveDuplexVoice early retry before getUserMedia synchronizes websocket 
       prevCancelAnimationFrame;
   }
 });
+
+test('LiveTranscriptFrameBatcher coalesces burst transcript deltas per animation frame, flushes immediately on final/barge-in/no-rAF, and cancels cleanly', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { dirname, resolve } = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const {
+    accumulateAssistantTranscriptOutput,
+    LiveTranscriptFrameBatcher,
+  } = await import('../src/managed-agent/useLiveDuplexVoice');
+
+  const rafQueue: Array<{ id: number; cb: () => void }> = [];
+  const cancelledIds: number[] = [];
+  let nextRafId = 1;
+
+  let assistantCaptionCommits = 0;
+  let userCaptionCommits = 0;
+  let turnTranscriptCommits = 0;
+  let finalizeOnlyCalls = 0;
+  const stateBox: {
+    assistantCaption: { text: string; isFinal: boolean } | null;
+    userCaption: { text: string; isFinal: boolean } | null;
+    turnTranscript: { userText: string; assistantText: string; updatedAt: number } | null;
+  } = {
+    assistantCaption: null,
+    userCaption: null,
+    turnTranscript: null,
+  };
+
+  const batcher = new LiveTranscriptFrameBatcher({
+    onFlush: (batch) => {
+      if (batch.turnTranscript) {
+        turnTranscriptCommits += 1;
+        const tt = batch.turnTranscript;
+        stateBox.turnTranscript = {
+          userText:
+            tt.userText !== undefined ? tt.userText : (stateBox.turnTranscript?.userText ?? ''),
+          assistantText:
+            tt.assistantText !== undefined
+              ? tt.assistantText
+              : tt.clearAssistantText
+                ? ''
+                : (stateBox.turnTranscript?.assistantText ?? ''),
+          updatedAt: tt.updatedAt,
+        };
+      }
+      if (batch.userCaption) {
+        userCaptionCommits += 1;
+        stateBox.userCaption = batch.userCaption;
+      }
+      if (batch.assistantCaption) {
+        assistantCaptionCommits += 1;
+        stateBox.assistantCaption = batch.assistantCaption;
+      } else if (batch.finalizeAssistant) {
+        finalizeOnlyCalls += 1;
+      }
+    },
+    scheduleFrame: (cb) => {
+      const id = nextRafId++;
+      rafQueue.push({ id, cb });
+      return id;
+    },
+    cancelFrame: (id) => {
+      cancelledIds.push(id);
+      const idx = rafQueue.findIndex((entry) => entry.id === id);
+      if (idx >= 0) rafQueue.splice(idx, 1);
+    },
+  });
+
+  // 1. Burst of 50 non-final transcript.output deltas within one frame -> 1 rAF -> 1 setAssistantCaption & 1 setTurnTranscript commit
+  let accState = { queryId: '', rawText: '', turnFinal: false };
+  for (let i = 0; i < 50; i += 1) {
+    const res = accumulateAssistantTranscriptOutput(accState, {
+      queryId: 'q_burst',
+      delta: `word${i} `,
+      final: false,
+    });
+    accState = res.nextState;
+    batcher.enqueueOutput({
+      assistantText: res.turnAssistantText || undefined,
+      captionText: res.captionText || undefined,
+      isFinal: res.isFinal,
+      updatedAt: 1000 + i,
+    });
+  }
+
+  assert.equal(assistantCaptionCommits, 0, 'non-final deltas must buffer until animation frame');
+  assert.equal(turnTranscriptCommits, 0, 'turnTranscript must buffer until animation frame');
+  assert.equal(rafQueue.length, 1, '50 deltas in one frame must schedule at most one rAF');
+
+  rafQueue.shift()!.cb();
+  assert.equal(assistantCaptionCommits, 1, 'burst must coalesce into one assistantCaption commit');
+  assert.equal(turnTranscriptCommits, 1, 'burst must coalesce into one turnTranscript commit');
+  assert.equal(stateBox.assistantCaption?.isFinal, false);
+  assert.ok(stateBox.assistantCaption?.text.includes('word0'));
+  assert.ok(stateBox.assistantCaption?.text.includes('word49'));
+  assert.ok(stateBox.turnTranscript?.assistantText.includes('word49'));
+
+  // 2. Pending non-final delta followed by final: true flushes immediately without waiting for rAF
+  batcher.enqueueOutput({
+    assistantText: 'part one',
+    captionText: 'part one',
+    isFinal: false,
+    updatedAt: 2000,
+  });
+  assert.equal(rafQueue.length, 1);
+  const queuedId = rafQueue[0]!.id;
+
+  batcher.enqueueOutput({
+    assistantText: 'part one complete.',
+    captionText: 'part one complete.',
+    isFinal: true,
+    updatedAt: 2001,
+  });
+  assert.equal(assistantCaptionCommits, 2, 'final: true must flush immediately');
+  assert.equal(turnTranscriptCommits, 2);
+  assert.equal(rafQueue.length, 0, 'immediate final flush must cancel queued rAF');
+  assert.ok(cancelledIds.includes(queuedId));
+  assert.equal(stateBox.assistantCaption?.isFinal, true);
+  assert.equal(stateBox.assistantCaption?.text, 'part one complete.');
+
+  // 3. Final frame with empty captionText upgrades pending non-final assistantCaption in one commit
+  batcher.enqueueOutput({
+    assistantText: 'buffered tail',
+    captionText: 'buffered tail',
+    isFinal: false,
+    updatedAt: 2500,
+  });
+  batcher.enqueueOutput({
+    isFinal: true,
+    updatedAt: 2501,
+  });
+  assert.equal(assistantCaptionCommits, 3);
+  assert.equal(finalizeOnlyCalls, 0);
+  assert.equal(stateBox.assistantCaption?.text, 'buffered tail');
+  assert.equal(stateBox.assistantCaption?.isFinal, true);
+
+  // 4. transcript.input burst coalesces and preserves sticky clearAssistantText across deltas
+  batcher.enqueueInput({
+    userText: 'Hel',
+    clearAssistantText: true,
+    captionText: 'Hel',
+    isFinal: false,
+    updatedAt: 3000,
+  });
+  batcher.enqueueInput({
+    userText: 'Hello world',
+    clearAssistantText: false,
+    captionText: 'Hello world',
+    isFinal: false,
+    updatedAt: 3001,
+  });
+  assert.equal(rafQueue.length, 1);
+  rafQueue.shift()!.cb();
+  assert.equal(userCaptionCommits, 1);
+  assert.equal(stateBox.userCaption?.text, 'Hello world');
+  assert.equal(stateBox.turnTranscript?.userText, 'Hello world');
+  assert.equal(
+    stateBox.turnTranscript?.assistantText,
+    '',
+    'sticky clearAssistantText must survive subsequent input deltas in the same frame',
+  );
+
+  // 5. Explicit flush() (barge-in path) flushes immediately and cancels queued rAF
+  batcher.enqueueOutput({
+    assistantText: 'interrupted sentence',
+    captionText: 'interrupted sentence',
+    isFinal: false,
+    updatedAt: 4000,
+  });
+  assert.equal(rafQueue.length, 1);
+  const bargeInRafId = rafQueue[0]!.id;
+  batcher.flush();
+  assert.equal(rafQueue.length, 0);
+  assert.ok(cancelledIds.includes(bargeInRafId));
+  assert.equal(stateBox.assistantCaption?.text, 'interrupted sentence');
+
+  // 6. cancel() drops pending deltas without flushing
+  const commitsBeforeCancel = assistantCaptionCommits;
+  batcher.enqueueOutput({
+    assistantText: 'dropped on stop',
+    captionText: 'dropped on stop',
+    isFinal: false,
+    updatedAt: 5000,
+  });
+  assert.equal(rafQueue.length, 1);
+  batcher.cancel();
+  assert.equal(rafQueue.length, 0);
+  assert.equal(assistantCaptionCommits, commitsBeforeCancel);
+
+  // 7. Unavailable requestAnimationFrame flushes synchronously immediately
+  let syncFlushes = 0;
+  const noRafBatcher = new LiveTranscriptFrameBatcher({
+    onFlush: () => {
+      syncFlushes += 1;
+    },
+    scheduleFrame: null,
+  });
+  noRafBatcher.enqueueOutput({
+    assistantText: 'sync fallback',
+    captionText: 'sync fallback',
+    isFinal: false,
+    updatedAt: 6000,
+  });
+  assert.equal(syncFlushes, 1, 'missing requestAnimationFrame must flush immediately');
+
+  // 8. Structural verification that useLiveDuplexVoice wires transcriptBatcherRef on deltas, barge-in, and teardown
+  const here = dirname(fileURLToPath(import.meta.url));
+  const voiceSrc = readFileSync(
+    resolve(here, '../src/managed-agent/useLiveDuplexVoice.ts'),
+    'utf8',
+  );
+  assert.ok(voiceSrc.includes('transcriptBatcherRef.current?.enqueueInput('));
+  assert.ok(voiceSrc.includes('transcriptBatcherRef.current?.enqueueOutput('));
+  assert.ok(voiceSrc.includes('transcriptBatcherRef.current?.flush()'));
+  assert.ok(voiceSrc.includes('transcriptBatcherRef.current?.cancel()'));
+});
+
+test('LiveVoiceRuntimeBridge isolates caption strings from SpiritOrbDock state and exposes boolean hasAssistantCaption', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { dirname, resolve } = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const { accumulateAssistantTranscriptOutput } = await import(
+    '../src/managed-agent/useLiveDuplexVoice'
+  );
+
+  const here = dirname(fileURLToPath(import.meta.url));
+  const bridgeSrc = readFileSync(
+    resolve(here, '../src/managed-agent/LiveVoiceRuntimeBridge.tsx'),
+    'utf8',
+  );
+  const dockSrc = readFileSync(
+    resolve(here, '../src/managed-agent/SpiritOrbDock.tsx'),
+    'utf8',
+  );
+
+  // 1. Regression gate: LiveVoiceRuntimeState must NOT contain caption strings and MUST expose hasAssistantCaption
+  const stateInterfaceMatch = bridgeSrc.match(
+    /export interface LiveVoiceRuntimeState\s*\{([\s\S]*?)\}/,
+  );
+  assert.ok(stateInterfaceMatch, 'LiveVoiceRuntimeState interface must exist');
+  const stateBody = stateInterfaceMatch[1]!;
+  assert.match(stateBody, /\bhasAssistantCaption:\s*boolean\b/);
+  assert.doesNotMatch(
+    stateBody,
+    /\bcaption\s*:/,
+    'caption must not return to LiveVoiceRuntimeState',
+  );
+  assert.doesNotMatch(
+    stateBody,
+    /\buserCaption\s*:/,
+    'userCaption must not return to LiveVoiceRuntimeState',
+  );
+  assert.doesNotMatch(
+    stateBody,
+    /\bassistantCaption\s*:/,
+    'assistantCaption must not return to LiveVoiceRuntimeState',
+  );
+
+  // 2. LiveVoiceRuntimeBridge onStateChange effect must depend on hasAssistantCaption, not caption strings
+  assert.ok(bridgeSrc.includes('const hasAssistantCaption = Boolean(liveVoice.assistantCaption?.text);'));
+  assert.doesNotMatch(bridgeSrc, /onStateChangeRef\.current\(\{[\s\S]*?caption:\s*liveVoice\.caption/);
+  assert.doesNotMatch(
+    bridgeSrc,
+    /onStateChangeRef\.current\(\{[\s\S]*?assistantCaption:\s*liveVoice\.assistantCaption/,
+  );
+
+  // 3. LiveVoiceRuntimeBridge passes live captions directly to LiveSubtitleOverlay while honoring overrides
+  assert.ok(bridgeSrc.includes('subtitleProps.userCaption !== undefined ? subtitleProps.userCaption : liveVoice.userCaption'));
+  assert.ok(bridgeSrc.includes('subtitleProps.assistantCaption !== undefined'));
+  assert.ok(bridgeSrc.includes(': liveVoice.assistantCaption'));
+  assert.ok(bridgeSrc.includes('subtitleProps.fallbackCaption !== undefined'));
+  assert.ok(bridgeSrc.includes(': liveVoice.caption'));
+
+  // 4. SpiritOrbDock uses liveVoice.hasAssistantCaption for bootstrap speech detection and never reads caption strings
+  assert.ok(dockSrc.includes('liveVoice.hasAssistantCaption'));
+  assert.equal(dockSrc.includes('liveVoice.caption'), false);
+  assert.equal(dockSrc.includes('liveVoice.userCaption'), false);
+  assert.equal(dockSrc.includes('liveVoice.assistantCaption'), false);
+
+  // 5. Simulate 50 transcript.output deltas: hasAssistantCaption flips false -> true at most once
+  let accState = { queryId: '', rawText: '', turnFinal: false };
+  let prevHasAssistantCaption = false;
+  let stateChangeCount = 0;
+  for (let i = 0; i < 50; i += 1) {
+    const res = accumulateAssistantTranscriptOutput(accState, {
+      queryId: 'q_50_deltas',
+      delta: `token-${i} `,
+      final: i === 49,
+    });
+    accState = res.nextState;
+    const nextHasAssistantCaption = Boolean(res.captionText);
+    if (nextHasAssistantCaption !== prevHasAssistantCaption) {
+      prevHasAssistantCaption = nextHasAssistantCaption;
+      stateChangeCount += 1;
+    }
+  }
+  assert.equal(
+    stateChangeCount,
+    1,
+    '50 transcript.output deltas must trigger at most one hasAssistantCaption state change (false -> true)',
+  );
+});
+
+test('LiveSubtitleOverlay coalesces scrollHeight reads in a single rAF pass without smooth scrollTo and cancels on unmount', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { dirname, resolve } = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+
+  const here = dirname(fileURLToPath(import.meta.url));
+  const subtitleSrc = readFileSync(
+    resolve(here, '../src/managed-agent/LiveSubtitleOverlay.tsx'),
+    'utf8',
+  );
+
+  // 1. Dedicated scrollRafIdRef is cancelled on unmount
+  assert.ok(subtitleSrc.includes('const scrollRafIdRef = useRef(0);'));
+  assert.match(
+    subtitleSrc,
+    /if\s*\(scrollRafIdRef\.current\)\s*\{\s*window\.cancelAnimationFrame\(scrollRafIdRef\.current\);\s*scrollRafIdRef\.current\s*=\s*0;\s*\}/,
+    'LiveSubtitleOverlay must cancel pending scrollRafIdRef on unmount',
+  );
+
+  // 2. scrollHeight is only read inside the coalesced requestAnimationFrame callback
+  const scrollEffectMatch = subtitleSrc.match(
+    /scrollRafIdRef\.current\s*=\s*window\.requestAnimationFrame\(\(\)\s*=>\s*\{([\s\S]*?)\}\);/,
+  );
+  assert.ok(scrollEffectMatch, 'LiveSubtitleOverlay must schedule scroll pass via requestAnimationFrame');
+  assert.ok(
+    scrollEffectMatch[1]!.includes('currentVp.scrollHeight - currentVp.clientHeight'),
+    'scrollHeight read must occur inside the rAF-coalesced scroll pass',
+  );
+  const allScrollHeightReads = subtitleSrc.match(/scrollHeight/g) ?? [];
+  assert.equal(
+    allScrollHeightReads.length,
+    1,
+    'LiveSubtitleOverlay must perform no synchronous scrollHeight read outside the coalesced rAF pass',
+  );
+
+  // 3. No per-token vp.scrollTo({ behavior: "smooth" }) calls
+  assert.equal(
+    subtitleSrc.includes("behavior: 'smooth'"),
+    false,
+    'LiveSubtitleOverlay must not call scrollTo with smooth behavior on every token',
+  );
+  assert.equal(
+    subtitleSrc.includes('scrollTo('),
+    false,
+    'LiveSubtitleOverlay must use direct scrollTop assignment in the rAF pass',
+  );
+});
+
