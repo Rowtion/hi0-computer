@@ -56,6 +56,7 @@ import {
   type ManagedDuplexAudioEvent,
   type ManagedLiveExecutionSnapshot,
 } from '../src/index.js';
+import type { LiveWebSocketLike } from '../src/gemini-live-duplex.js';
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 
@@ -5101,5 +5102,435 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     } finally {
       process.off('uncaughtException', onUncaught);
     }
+  });
+
+  it('switchVoice refreshes credentials via resolveCredentials with active sessionId, scrubs old and new keys on failure, and aborts cleanly on detach', async () => {
+    const oldKey = 'AIzaSySwitchVoiceOldKey111';
+    const rotatedKey = 'AIzaSySwitchVoiceRotatedKey222';
+    const badRotatedKey = 'AIzaSySwitchVoiceBadKey333';
+
+    // Scenario A: Rotated key + rotated baseUrl succeeds even when old key is rejected
+    const oldServerKeys: string[] = [];
+    let oldServerConns = 0;
+    const oldServer = await startMockWsServer((peer, hooks) => {
+      oldServerConns += 1;
+      const myConn = oldServerConns;
+      const key = new URL(peer.url, 'http://localhost').searchParams.get('key') ?? '';
+      oldServerKeys.push(key);
+      if (myConn > 1 && key === oldKey) {
+        peer.close(1008, `401 invalid API key ${oldKey}`);
+        return;
+      }
+      hooks.onJson((msg) => {
+        if (msg.event_type === 'interaction.create') {
+          peer.sendJson({
+            event_type: 'interaction.created',
+            interaction: { id: `int_old_${myConn}` },
+          });
+        }
+      });
+    });
+    cleanups.push(() => oldServer.close());
+
+    const rotatedServerKeys: string[] = [];
+    const rotatedVoices: string[] = [];
+    const rotatedServer = await startMockWsServer((peer, hooks) => {
+      const key = new URL(peer.url, 'http://localhost').searchParams.get('key') ?? '';
+      rotatedServerKeys.push(key);
+      hooks.onJson((msg) => {
+        if (msg.event_type === 'interaction.create') {
+          const gen = msg.generation_config as
+            | { speech_config?: Array<{ voice?: string }> }
+            | undefined;
+          rotatedVoices.push(gen?.speech_config?.[0]?.voice ?? '');
+          peer.sendJson({
+            event_type: 'interaction.created',
+            interaction: { id: 'int_rotated_voice_ok' },
+          });
+        }
+      });
+    });
+    cleanups.push(() => rotatedServer.close());
+
+    const resolveCallsA: string[] = [];
+    let currentCredsA = { apiKey: oldKey, baseUrl: oldServer.baseUrl };
+    const eventsA: ManagedDuplexAudioEvent[] = [];
+    const transportA = new GeminiLiveDuplexTransport({
+      preferredMode: 'interactions_live',
+      resolveCredentials: (sid) => {
+        resolveCallsA.push(sid);
+        return currentCredsA;
+      },
+    });
+    cleanups.push(() => transportA.detach());
+    transportA.subscribe((ev) => eventsA.push(ev));
+
+    await transportA.attach(
+      { sessionId: 'sess_switch_initial', voiceName: 'Aoede' },
+      () => ({
+        sessionId: 'sess_switch_initial',
+        isRunning: false,
+        recentMessages: [],
+      }),
+    );
+    transportA.setSessionId('sess_switch_rebound');
+    currentCredsA = { apiKey: rotatedKey, baseUrl: rotatedServer.baseUrl };
+
+    const switched = await transportA.switchVoice('Puck', { announce: false });
+    assert.equal(switched, true);
+    assert.deepEqual(resolveCallsA, ['sess_switch_initial', 'sess_switch_rebound']);
+    assert.deepEqual(oldServerKeys, [oldKey]);
+    assert.deepEqual(rotatedServerKeys, [rotatedKey]);
+    assert.deepEqual(rotatedVoices, ['Puck']);
+    assert.equal(transportA.state, 'connected');
+    assert.equal(
+      eventsA.some((ev) => ev.type === 'audio.error'),
+      false,
+    );
+    await transportA.detach();
+
+    // Scenario B1: Empty apiKey from resolveCredentials stops immediately, emits audio.error, and closes cleanly
+    const resolveCallsB1: string[] = [];
+    const eventsB1: ManagedDuplexAudioEvent[] = [];
+    const transportB1 = new GeminiLiveDuplexTransport({
+      preferredMode: 'interactions_live',
+      resolveCredentials: (sid) => {
+        resolveCallsB1.push(sid);
+        if (resolveCallsB1.length === 1) {
+          return { apiKey: oldKey, baseUrl: rotatedServer.baseUrl };
+        }
+        return { apiKey: '   ', baseUrl: rotatedServer.baseUrl };
+      },
+    });
+    cleanups.push(() => transportB1.detach());
+    transportB1.subscribe((ev) => eventsB1.push(ev));
+
+    await transportB1.attach(
+      { sessionId: 'sess_switch_empty_key', voiceName: 'Aoede' },
+      () => ({
+        sessionId: 'sess_switch_empty_key',
+        isRunning: false,
+        recentMessages: [],
+      }),
+    );
+    const switchedB1 = await transportB1.switchVoice('Kore', { announce: false });
+    assert.equal(switchedB1, false);
+    assert.equal(resolveCallsB1.length, 2, 'empty apiKey must not retry switchVoice');
+    assert.equal(transportB1.state, 'closed');
+    assert.ok(eventsB1.some((ev) => ev.type === 'audio.error'));
+    assert.ok(eventsB1.some((ev) => ev.type === 'audio.closed' && ev.closeKind === 'abnormal'));
+    await transportB1.detach();
+
+    // Scenario B2: Non-retryable error mentioning BOTH old and refreshed keys scrubs both from audio.error & audio.closed
+    let rejectServerAttempts = 0;
+    const rejectServer = await startMockWsServer((peer, hooks) => {
+      rejectServerAttempts += 1;
+      if (rejectServerAttempts === 1) {
+        hooks.onJson((msg) => {
+          if (msg.event_type === 'interaction.create') {
+            peer.sendJson({
+              event_type: 'interaction.created',
+              interaction: { id: 'int_b2_initial' },
+            });
+          }
+        });
+        return;
+      }
+      peer.close(1008, `403 unauthorized old=${oldKey} new=${badRotatedKey}`);
+    });
+    cleanups.push(() => rejectServer.close());
+
+    let credCallsB2 = 0;
+    const eventsB2: ManagedDuplexAudioEvent[] = [];
+    const transportB2 = new GeminiLiveDuplexTransport({
+      preferredMode: 'interactions_live',
+      resolveCredentials: () => {
+        credCallsB2 += 1;
+        return {
+          apiKey: credCallsB2 === 1 ? oldKey : badRotatedKey,
+          baseUrl: rejectServer.baseUrl,
+        };
+      },
+    });
+    cleanups.push(() => transportB2.detach());
+    transportB2.subscribe((ev) => eventsB2.push(ev));
+
+    await transportB2.attach(
+      { sessionId: 'sess_switch_scrub', voiceName: 'Aoede' },
+      () => ({
+        sessionId: 'sess_switch_scrub',
+        isRunning: false,
+        recentMessages: [],
+      }),
+    );
+    const switchedB2 = await transportB2.switchVoice('Fenrir', { announce: false });
+    assert.equal(switchedB2, false);
+    assert.equal(credCallsB2, 2, 'non-retryable 403 must stop retries immediately');
+    assert.equal(transportB2.state, 'closed');
+    const serializedB2 = JSON.stringify(eventsB2);
+    assert.equal(serializedB2.includes(oldKey), false, 'old API key must be scrubbed');
+    assert.equal(serializedB2.includes(badRotatedKey), false, 'rotated API key must be scrubbed');
+    assert.ok(eventsB2.some((ev) => ev.type === 'audio.error'));
+    assert.ok(eventsB2.some((ev) => ev.type === 'audio.closed' && ev.closeKind === 'abnormal'));
+    await transportB2.detach();
+
+    // Scenario C: detach() while resolveCredentials is pending aborts switchVoice without dialing
+    let resolveDeferredCreds: ((creds: { apiKey: string; baseUrl: string }) => void) | null = null;
+    let wsCreateCountC = 0;
+    let credCallsC = 0;
+    const eventsC: ManagedDuplexAudioEvent[] = [];
+    const transportC = new GeminiLiveDuplexTransport({
+      preferredMode: 'interactions_live',
+      resolveCredentials: () => {
+        credCallsC += 1;
+        if (credCallsC === 1) {
+          return { apiKey: oldKey, baseUrl: rotatedServer.baseUrl };
+        }
+        return new Promise((resolve) => {
+          resolveDeferredCreds = resolve;
+        });
+      },
+      createWebSocket: (url) => {
+        wsCreateCountC += 1;
+        return new globalThis.WebSocket(url) as unknown as LiveWebSocketLike;
+      },
+    });
+    cleanups.push(() => transportC.detach());
+    transportC.subscribe((ev) => eventsC.push(ev));
+
+    await transportC.attach(
+      { sessionId: 'sess_switch_detach', voiceName: 'Aoede' },
+      () => ({
+        sessionId: 'sess_switch_detach',
+        isRunning: false,
+        recentMessages: [],
+      }),
+    );
+    assert.equal(wsCreateCountC, 1);
+
+    const switchPromiseC = transportC.switchVoice('Puck', { announce: false });
+    await waitForCondition(
+      () => resolveDeferredCreds !== null,
+      1_000,
+      'switchVoice resolveCredentials pending',
+    );
+    await transportC.detach();
+    const switchedC = await switchPromiseC;
+    resolveDeferredCreds!({ apiKey: rotatedKey, baseUrl: rotatedServer.baseUrl });
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.equal(switchedC, false);
+    assert.equal(wsCreateCountC, 1, 'must not dial a new socket after detach');
+    assert.equal(transportC.state, 'closed');
+    assert.equal(
+      eventsC.some((ev) => ev.type === 'audio.error'),
+      false,
+    );
+  });
+
+  it('exchangeWebRtcOffer refreshes credentials via resolveCredentials on overrideInteractionId renegotiation, scrubs old and new keys, and aborts on detach, signal, or epoch change', async () => {
+    const oldKey = 'AIzaSyWebRtcOldKey111';
+    const rotatedKey = 'AIzaSyWebRtcRotatedKey222';
+    const failingKey = 'AIzaSyWebRtcFailingKey333';
+
+    const fetchRequests: Array<{ url: string; apiKey: string | null }> = [];
+    let fetchMode: 'ok' | 'reject_401' = 'ok';
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const headers = new Headers(init?.headers);
+      const apiKey = headers.get('x-goog-api-key');
+      fetchRequests.push({ url, apiKey });
+
+      if (url.endsWith('/interactions')) {
+        return new Response(JSON.stringify({ id: 'int_webrtc_reneg_1' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (fetchMode === 'reject_401') {
+        return new Response(
+          JSON.stringify({
+            error: {
+              message: `401 invalid credentials prev=${rotatedKey} next=${failingKey}`,
+            },
+          }),
+          { status: 401, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (apiKey === oldKey) {
+        return new Response(
+          JSON.stringify({ error: { message: `401 stale key ${oldKey}` } }),
+          { status: 401, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ answer_sdp: 'v=0\r\ns=rotated-answer\r\n' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    };
+
+    const resolveCalls: string[] = [];
+    let credProvider: (
+      sid: string,
+    ) =>
+      | { apiKey: string; baseUrl?: string }
+      | Promise<{ apiKey: string; baseUrl?: string }> = () => ({
+      apiKey: oldKey,
+      baseUrl: 'https://old.webrtc.test/v1beta',
+    });
+
+    const transport = new GeminiLiveDuplexTransport({
+      fetchImpl: fakeFetch,
+      resolveCredentials: (sid) => {
+        resolveCalls.push(sid);
+        return credProvider(sid);
+      },
+    });
+    cleanups.push(() => transport.detach());
+
+    // Initial interaction creation uses oldKey
+    const prepared = await transport.prepareWebRtcInteraction(
+      { sessionId: 'sess_webrtc_initial', voiceName: 'Aoede' },
+      () => ({
+        sessionId: 'sess_webrtc_initial',
+        isRunning: false,
+        recentMessages: [],
+      }),
+    );
+    assert.equal(prepared.interactionId, 'int_webrtc_reneg_1');
+    assert.equal(fetchRequests.length, 1);
+    assert.equal(fetchRequests[0]?.apiKey, oldKey);
+
+    // Rebind session and rotate credentials before renegotiation with overrideInteractionId
+    transport.setSessionId('sess_webrtc_rebound');
+    credProvider = () => ({
+      apiKey: rotatedKey,
+      baseUrl: 'https://rotated.webrtc.test/v1beta',
+    });
+
+    const exchanged = await transport.exchangeWebRtcOffer(
+      'v=0\r\ns=browser-offer\r\n',
+      'int_webrtc_reneg_1',
+      { isEpochCurrent: () => true },
+    );
+    assert.equal(exchanged.interactionId, 'int_webrtc_reneg_1');
+    assert.equal(exchanged.answerSdp, 'v=0\r\ns=rotated-answer\r\n');
+    assert.deepEqual(resolveCalls, ['sess_webrtc_initial', 'sess_webrtc_rebound']);
+    assert.equal(
+      fetchRequests.length,
+      2,
+      'overrideInteractionId renegotiation must call :webrtc directly without recreating /interactions',
+    );
+    assert.equal(
+      fetchRequests[1]?.url,
+      'https://rotated.webrtc.test/v1beta/interactions/int_webrtc_reneg_1:webrtc',
+    );
+    assert.equal(fetchRequests[1]?.apiKey, rotatedKey);
+
+    // Empty apiKey rejects cleanly without calling fetch
+    const countBeforeEmpty = fetchRequests.length;
+    credProvider = () => ({ apiKey: '   ', baseUrl: 'https://rotated.webrtc.test/v1beta' });
+    await assert.rejects(
+      () => transport.exchangeWebRtcOffer('v=0\r\noffer', 'int_webrtc_reneg_1'),
+      /Google Gemini API key is unavailable for WebRTC SDP exchange/i,
+    );
+    assert.equal(fetchRequests.length, countBeforeEmpty);
+
+    // Signaling HTTP error scrubs BOTH previous (rotatedKey) and refreshed (failingKey) keys
+    fetchMode = 'reject_401';
+    credProvider = () => ({ apiKey: failingKey, baseUrl: 'https://rotated.webrtc.test/v1beta' });
+    await assert.rejects(
+      () => transport.exchangeWebRtcOffer('v=0\r\noffer', 'int_webrtc_reneg_1'),
+      (err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        assert.equal(msg.includes(rotatedKey), false, 'previous key must be scrubbed');
+        assert.equal(msg.includes(failingKey), false, 'refreshed key must be scrubbed');
+        return /401 invalid credentials/i.test(msg);
+      },
+    );
+    fetchMode = 'ok';
+
+    // Resolver throw scrubs seen keys
+    credProvider = () => {
+      throw new Error(`secret store error for ${failingKey} and ${oldKey}`);
+    };
+    await assert.rejects(
+      () => transport.exchangeWebRtcOffer('v=0\r\noffer', 'int_webrtc_reneg_1'),
+      (err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        assert.equal(msg.includes(failingKey), false, 'refreshed key must be scrubbed');
+        assert.equal(msg.includes(oldKey), false, 'old key must be scrubbed');
+        return /secret store error/i.test(msg);
+      },
+    );
+
+    // Abort via guard.signal while resolveCredentials is pending
+    const countBeforeSignalAbort = fetchRequests.length;
+    let resolveSignalDeferred: ((creds: { apiKey: string; baseUrl?: string }) => void) | null = null;
+    credProvider = () =>
+      new Promise((resolve) => {
+        resolveSignalDeferred = resolve;
+      });
+    const abortController = new AbortController();
+    const signalOfferPromise = transport.exchangeWebRtcOffer(
+      'v=0\r\noffer',
+      'int_webrtc_reneg_1',
+      { signal: abortController.signal, isEpochCurrent: () => true },
+    );
+    await waitForCondition(
+      () => resolveSignalDeferred !== null,
+      1_000,
+      'exchangeWebRtcOffer signal-abort resolveCredentials pending',
+    );
+    abortController.abort();
+    await assert.rejects(() => signalOfferPromise, /Live WebRTC SDP exchange aborted/i);
+    resolveSignalDeferred!({ apiKey: 'AIzaSyStaleAfterSignalAbort999' });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(fetchRequests.length, countBeforeSignalAbort);
+
+    // Abort when a newer WebRTC handshake epoch fires while resolveCredentials is pending
+    let epochCurrent = true;
+    let resolveEpochDeferred: ((creds: { apiKey: string; baseUrl?: string }) => void) | null = null;
+    credProvider = () =>
+      new Promise((resolve) => {
+        resolveEpochDeferred = resolve;
+      });
+    const epochOfferPromise = transport.exchangeWebRtcOffer(
+      'v=0\r\noffer',
+      'int_webrtc_reneg_1',
+      { isEpochCurrent: () => epochCurrent },
+    );
+    await waitForCondition(
+      () => resolveEpochDeferred !== null,
+      1_000,
+      'exchangeWebRtcOffer epoch-change resolveCredentials pending',
+    );
+    epochCurrent = false;
+    resolveEpochDeferred!({ apiKey: 'AIzaSyStaleAfterEpochChange888' });
+    await assert.rejects(() => epochOfferPromise, /Live WebRTC SDP exchange aborted/i);
+    assert.equal(fetchRequests.length, countBeforeSignalAbort);
+
+    // Abort when detach() fires while resolveCredentials is pending
+    let resolveDetachDeferred: ((creds: { apiKey: string; baseUrl?: string }) => void) | null = null;
+    credProvider = () =>
+      new Promise((resolve) => {
+        resolveDetachDeferred = resolve;
+      });
+    const detachOfferPromise = transport.exchangeWebRtcOffer(
+      'v=0\r\noffer',
+      'int_webrtc_reneg_1',
+      { isEpochCurrent: () => true },
+    );
+    await waitForCondition(
+      () => resolveDetachDeferred !== null,
+      1_000,
+      'exchangeWebRtcOffer detach resolveCredentials pending',
+    );
+    await transport.detach();
+    await assert.rejects(() => detachOfferPromise, /Live WebRTC SDP exchange aborted/i);
+    resolveDetachDeferred!({ apiKey: 'AIzaSyStaleAfterDetach777' });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(fetchRequests.length, countBeforeSignalAbort);
+    assert.equal(transport.state, 'closed');
   });
 });
