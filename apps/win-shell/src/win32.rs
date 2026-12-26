@@ -404,14 +404,16 @@ mod imp {
                 if handle.is_null() || handle == INVALID_HANDLE_VALUE {
                     return None;
                 }
-                let (pipe_name, user_sid) = current_user_wake_pipe_info();
-                if GetLastError() == ERROR_ALREADY_EXISTS {
+                let last_error = GetLastError();
+                if last_error == ERROR_ALREADY_EXISTS {
                     CloseHandle(handle);
                     if wake_existing {
+                        let (pipe_name, _) = current_user_wake_pipe_info();
                         send_wake_signal(&pipe_name);
                     }
                     return None;
                 }
+                let (pipe_name, user_sid) = current_user_wake_pipe_info();
                 let pipe_handle = create_wake_pipe(&pipe_name, user_sid.as_deref());
                 Some(Self {
                     handle,
@@ -837,5 +839,58 @@ pub use imp::{
 pub fn assign_child_to_job(job: &Option<JobObjectGuard>, child: &Child) {
     if let Some(guard) = job {
         guard.assign_child(child);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::SingleInstanceGuard;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    };
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn single_instance_guard_rejects_duplicate_and_wakes_primary() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let mutex_name = format!(
+            "Local\\Hi0ComputerTestSingleInstance-{}-{nanos}",
+            std::process::id()
+        );
+
+        let mut primary = SingleInstanceGuard::acquire(&mutex_name, false)
+            .expect("primary instance should acquire unique mutex");
+
+        let terminating = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        primary.start_wake_listener(Arc::clone(&terminating), move || {
+            let _ = tx.send(());
+        });
+
+        assert!(
+            SingleInstanceGuard::acquire(&mutex_name, false).is_none(),
+            "duplicate acquire without wake should return None"
+        );
+        assert!(
+            rx.recv_timeout(Duration::from_millis(100)).is_err(),
+            "wake callback should not fire when wake_existing is false"
+        );
+
+        assert!(
+            SingleInstanceGuard::acquire(&mutex_name, true).is_none(),
+            "duplicate acquire with wake should return None"
+        );
+        assert!(
+            rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "wake callback should fire when duplicate acquire requests wake"
+        );
+
+        terminating.store(true, Ordering::SeqCst);
+        assert!(SingleInstanceGuard::acquire(&mutex_name, true).is_none());
+        drop(primary);
     }
 }
