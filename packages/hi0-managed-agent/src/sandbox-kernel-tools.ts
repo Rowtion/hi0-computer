@@ -2330,10 +2330,12 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
         const callId = context.executionId || `shell_${Date.now()}`;
         const sessionId = context.sessionId || 'managed';
 
+        let settled = false;
         const abortWait = new Promise<SandboxShellExecResult>((resolveAbort) => {
           execController.signal.addEventListener(
             'abort',
             () => {
+              settled = true;
               resolveAbort({
                 exitCode: timedOut ? 124 : 130,
                 stdout: '',
@@ -2350,33 +2352,33 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
 
         let execRes: SandboxShellExecResult;
         try {
-          execRes = await Promise.race([
-            backend.execInContainer(input.command, {
-              cwd: containerCwd,
-              timeoutMs,
-              signal: execController.signal,
-              onChunk: (stream, chunk) => {
-                if (!chunk) return;
-                if (stream === 'stdout') {
-                  streamedStdout = true;
-                  stdoutRing.append(chunk);
-                } else {
-                  streamedStderr = true;
-                  stderrRing.append(chunk);
-                }
-                emitActivity(backend, {
-                  phase: 'chunk',
-                  toolName: 'shell',
-                  callId,
-                  sessionId,
-                  stream,
-                  chunk,
-                });
-              },
-            }),
-            abortWait,
-          ]);
+          const execPromise = backend.execInContainer(input.command, {
+            cwd: containerCwd,
+            timeoutMs,
+            signal: execController.signal,
+            onChunk: (stream, chunk) => {
+              if (settled || !chunk) return;
+              if (stream === 'stdout') {
+                streamedStdout = true;
+                stdoutRing.append(chunk);
+              } else {
+                streamedStderr = true;
+                stderrRing.append(chunk);
+              }
+              emitActivity(backend, {
+                phase: 'chunk',
+                toolName: 'shell',
+                callId,
+                sessionId,
+                stream,
+                chunk,
+              });
+            },
+          });
+          void execPromise.catch(() => undefined);
+          execRes = await Promise.race([execPromise, abortWait]);
         } finally {
+          settled = true;
           clearTimeout(timer);
           context.signal?.removeEventListener('abort', onCallerAbort);
         }

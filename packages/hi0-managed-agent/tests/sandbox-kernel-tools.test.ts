@@ -620,6 +620,132 @@ describe('sandbox-kernel-tools (6 fx coding primitives + strict security jail)',
     assert.ok(activeBackendOpts !== null);
   });
 
+  it('shell suppresses losing race rejections after abort/timeout, drops late chunks, and propagates pre-abort rejections', async () => {
+    const ws = makeTempDir('shell-race');
+    const unhandledRejections: unknown[] = [];
+    const onUnhandledRejection = (reason: unknown) => {
+      unhandledRejections.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandledRejection);
+
+    try {
+      const chunkEvents: Array<{ stream?: string; chunk?: string }> = [];
+      const deferredRejects: Array<(err: Error) => void> = [];
+      let capturedOnChunk: SandboxShellExecOptions['onChunk'];
+
+      const tools = getToolMap(
+        createSandboxKernelTools({
+          checkControlGate: () => 'AGENT_CONTROL',
+          getWorkspaceRoot: () => ws,
+          isContainerAvailable: () => true,
+          onActivity: (event) => {
+            if (event.phase === 'chunk') {
+              chunkEvents.push({ stream: event.stream, chunk: event.chunk });
+            }
+          },
+          execInContainer: async (cmd, opts): Promise<SandboxShellExecResult> => {
+            capturedOnChunk = opts.onChunk;
+            if (cmd === 'fail-before-abort') {
+              throw new Error('backend boom before abort');
+            }
+            if (cmd === 'normal-with-late-chunk') {
+              opts.onChunk?.('stdout', 'before-resolve\n');
+              return { exitCode: 0, stdout: 'before-resolve\n', stderr: '' };
+            }
+            return await new Promise<SandboxShellExecResult>((_resolve, reject) => {
+              deferredRejects.push(reject);
+              opts.onChunk?.('stdout', 'before-abort\n');
+              opts.signal?.addEventListener(
+                'abort',
+                () => {
+                  // Simulate synchronous flush from ShellDispatcher.abortRun during abort
+                  opts.onChunk?.('stdout', 'sync-late-stdout\n');
+                  opts.onChunk?.('stderr', 'sync-late-stderr\n');
+                },
+                { once: true },
+              );
+            });
+          },
+        }),
+      );
+
+      // 1. Caller abort: delayed backend rejection must not trigger unhandledRejection,
+      //    and synchronous + async late chunks must be dropped.
+      const abortCtrl = new AbortController();
+      const abortPromise = tools.shell!.execute(
+        { command: 'hang-abort', timeout_ms: 30_000 },
+        makeToolContext(abortCtrl.signal),
+      );
+      setTimeout(() => abortCtrl.abort(), 15);
+      const abortRes = await abortPromise;
+      assert.equal(isErrorResult(abortRes), true);
+      assert.match(asText(abortRes), /exit_code: 130/);
+      assert.match(asText(abortRes), /cancelled: true/);
+      assert.match(asText(abortRes), /before-abort/);
+      assert.doesNotMatch(asText(abortRes), /sync-late-stdout/);
+      assert.doesNotMatch(asText(abortRes), /sync-late-stderr/);
+
+      // Trigger async late chunk and delayed rejection after abortWait has already settled
+      capturedOnChunk?.('stdout', 'async-late-stdout\n');
+      capturedOnChunk?.('stderr', 'async-late-stderr\n');
+      const abortReject = deferredRejects.pop();
+      assert.ok(abortReject, 'expected backend promise reject handle');
+      abortReject(new Error('late rejection after abort'));
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      assert.equal(unhandledRejections.length, 0);
+      assert.deepEqual(chunkEvents, [{ stream: 'stdout', chunk: 'before-abort\n' }]);
+
+      // 2. Timeout: delayed backend rejection must not trigger unhandledRejection,
+      //    and late chunks must be dropped.
+      chunkEvents.length = 0;
+      const keepAlive = setTimeout(() => undefined, 2_000);
+      let timeoutRes: unknown;
+      try {
+        timeoutRes = await tools.shell!.execute(
+          { command: 'hang-timeout', timeout_ms: 100 },
+          makeToolContext(),
+        );
+      } finally {
+        clearTimeout(keepAlive);
+      }
+      assert.equal(isErrorResult(timeoutRes), true);
+      assert.match(asText(timeoutRes), /exit_code: 124/);
+      assert.match(asText(timeoutRes), /timed_out: true/);
+      assert.doesNotMatch(asText(timeoutRes), /sync-late-stdout/);
+
+      capturedOnChunk?.('stderr', 'async-late-after-timeout\n');
+      const timeoutReject = deferredRejects.pop();
+      assert.ok(timeoutReject, 'expected backend promise reject handle on timeout');
+      timeoutReject(new Error('late rejection after timeout'));
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      assert.equal(unhandledRejections.length, 0);
+      assert.deepEqual(chunkEvents, [{ stream: 'stdout', chunk: 'before-abort\n' }]);
+
+      // 3. Normal completion: late chunks after settlement must be dropped.
+      chunkEvents.length = 0;
+      const normalRes = await tools.shell!.execute(
+        { command: 'normal-with-late-chunk' },
+        makeToolContext(),
+      );
+      assert.equal(isErrorResult(normalRes), false);
+      capturedOnChunk?.('stdout', 'late-after-normal-resolve\n');
+      assert.deepEqual(chunkEvents, [{ stream: 'stdout', chunk: 'before-resolve\n' }]);
+
+      // 4. Pre-abort backend rejection must still propagate through Promise.race to wrapTool.
+      const failRes = await tools.shell!.execute(
+        { command: 'fail-before-abort' },
+        makeToolContext(),
+      );
+      assert.equal(isErrorResult(failRes), true);
+      assert.match(asText(failRes), /backend boom before abort/);
+      assert.equal(unhandledRejections.length, 0);
+    } finally {
+      process.off('unhandledRejection', onUnhandledRejection);
+    }
+  });
+
   it('integrates end-to-end inside real libfx@0.0.20 createFxAgent (including SHA-256 image store on read_file)', async () => {
     const ws = makeTempDir('libfx-e2e');
     writeFileSync(join(ws, 'logo.png'), TINY_PNG_BYTES);
