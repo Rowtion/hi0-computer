@@ -4,19 +4,34 @@ import {
   CalendarClock,
   Clock,
   Lock,
+  Paperclip,
   Pause,
   Pencil,
   Play,
   Plus,
   RefreshCw,
   Trash2,
+  X,
   XCircle,
 } from 'lucide-react';
-import { Button, IconButton, Input, Select, Textarea, type SelectOption } from '../ui';
+import {
+  Button,
+  ChromeButton,
+  IconButton,
+  Input,
+  Select,
+  Textarea,
+  type SelectOption,
+} from '../ui';
 import { useI18n } from '../i18n';
+import {
+  openWorkspaceFilePicker,
+  useWorkspaceAttachments,
+} from '../managed-agent/workspace-attachments';
 import type {
   ManagedQueuedTask,
   ManagedScheduleMisfirePolicy,
+  ManagedTaskAttachment,
   ManagedTaskPriority,
   ManagedTaskSchedule,
   ManagedTaskScheduleType,
@@ -31,6 +46,7 @@ interface ManagedQueueScheduleViewProps {
   onEnqueueTask: (input: {
     title?: string;
     prompt: string;
+    attachments?: ManagedTaskAttachment[];
     priority?: ManagedTaskPriority;
     scheduledFor?: number | null;
   }) => Promise<ManagedQueuedTask | null>;
@@ -39,6 +55,7 @@ interface ManagedQueueScheduleViewProps {
     patch: {
       title?: string;
       prompt?: string;
+      attachments?: ManagedTaskAttachment[];
       priority?: ManagedTaskPriority;
       status?: 'queued' | 'paused' | 'cancelled';
       scheduledFor?: number | null;
@@ -48,6 +65,7 @@ interface ManagedQueueScheduleViewProps {
   onCreateSchedule: (input: {
     title?: string;
     prompt: string;
+    attachments?: ManagedTaskAttachment[];
     priority?: ManagedTaskPriority;
     scheduleType: ManagedTaskScheduleType;
     scheduledFor?: number | null;
@@ -60,6 +78,7 @@ interface ManagedQueueScheduleViewProps {
     patch: {
       title?: string;
       prompt?: string;
+      attachments?: ManagedTaskAttachment[];
       priority?: ManagedTaskPriority;
       scheduleType?: ManagedTaskScheduleType;
       scheduledFor?: number | null;
@@ -182,6 +201,33 @@ function formatDateTime(
   });
 }
 
+function collectUploadedAttachments(
+  att: ReturnType<typeof useWorkspaceAttachments>,
+  existing: readonly ManagedTaskAttachment[] = [],
+): ManagedTaskAttachment[] {
+  const seen = new Set<string>();
+  const out: ManagedTaskAttachment[] = [];
+  const push = (item: ManagedTaskAttachment) => {
+    if (!item.path || seen.has(item.path) || out.length >= 6) return;
+    seen.add(item.path);
+    out.push(item);
+  };
+  for (const item of existing) {
+    push(item);
+  }
+  for (const img of att.pendingImages) {
+    if (img.workspacePath) {
+      push({ name: img.name, path: img.workspacePath, mimeType: img.mimeType });
+    }
+  }
+  for (const file of att.pendingFiles) {
+    if (!file.uploading && file.path) {
+      push({ name: file.name, path: file.path });
+    }
+  }
+  return out;
+}
+
 export function ManagedQueueScheduleView({
   queuedTasks,
   schedules,
@@ -208,6 +254,8 @@ export function ManagedQueueScheduleView({
   const [queuePrompt, setQueuePrompt] = useState('');
   const [queuePriority, setQueuePriority] = useState<ManagedTaskPriority>('MEDIUM');
   const [queueRunAt, setQueueRunAt] = useState('');
+  const [queueDragActive, setQueueDragActive] = useState(false);
+  const queueAttachments = useWorkspaceAttachments();
 
   // Schedule form state
   const [editingScheduleId, setEditingScheduleId] = useState<string | null>(null);
@@ -219,6 +267,11 @@ export function ManagedQueueScheduleView({
   const [schedCron, setSchedCron] = useState('0 8 * * 1-5');
   const [schedTimezone, setSchedTimezone] = useState(() => getDefaultTimezone());
   const [schedMisfire, setSchedMisfire] = useState<ManagedScheduleMisfirePolicy>('coalesce');
+  const [schedExistingAttachments, setSchedExistingAttachments] = useState<ManagedTaskAttachment[]>(
+    [],
+  );
+  const [schedDragActive, setSchedDragActive] = useState(false);
+  const schedAttachments = useWorkspaceAttachments();
 
   const priorityOptions = useMemo<SelectOption[]>(
     () => PRIORITIES.map((p) => ({ value: p, label: t(`activity.queue.priority.${p}`) })),
@@ -279,6 +332,7 @@ export function ManagedQueueScheduleView({
 
   const handleEnqueueSubmit = async (ev: FormEvent) => {
     ev.preventDefault();
+    if (queueAttachments.hasUploadingFiles) return;
     setFormError(null);
     const prompt = queuePrompt.trim();
     if (!prompt) {
@@ -290,11 +344,13 @@ export function ManagedQueueScheduleView({
       setFormError(t('activity.queue.validationRunAt'));
       return;
     }
+    const attachments = collectUploadedAttachments(queueAttachments);
     setSubmitting(true);
     try {
       const created = await onEnqueueTask({
         title: queueTitle.trim() || undefined,
         prompt,
+        ...(attachments.length > 0 ? { attachments } : {}),
         priority: queuePriority,
         scheduledFor,
       });
@@ -303,6 +359,7 @@ export function ManagedQueueScheduleView({
         setQueuePrompt('');
         setQueuePriority('MEDIUM');
         setQueueRunAt('');
+        queueAttachments.clearAttachments();
       }
     } finally {
       setSubmitting(false);
@@ -319,6 +376,8 @@ export function ManagedQueueScheduleView({
     setSchedCron('0 8 * * 1-5');
     setSchedTimezone(getDefaultTimezone());
     setSchedMisfire('coalesce');
+    setSchedExistingAttachments([]);
+    schedAttachments.clearAttachments();
     setFormError(null);
   };
 
@@ -333,17 +392,21 @@ export function ManagedQueueScheduleView({
     setSchedCron(sched.cronExpression || '0 8 * * 1-5');
     setSchedTimezone(sched.timezone || getDefaultTimezone());
     setSchedMisfire(sched.misfirePolicy);
+    setSchedExistingAttachments(sched.attachments ? [...sched.attachments] : []);
+    schedAttachments.clearAttachments();
     setFormError(null);
   };
 
   const handleScheduleSubmit = async (ev: FormEvent) => {
     ev.preventDefault();
+    if (schedAttachments.hasUploadingFiles) return;
     setFormError(null);
     const prompt = schedPrompt.trim();
     if (!prompt) {
       setFormError(t('activity.queue.validationPrompt'));
       return;
     }
+    const attachments = collectUploadedAttachments(schedAttachments, schedExistingAttachments);
     if (schedType === 'once') {
       const scheduledFor = parseDatetimeLocalValue(schedRunAt, schedTimezone.trim() || 'UTC');
       if (scheduledFor === null) {
@@ -356,6 +419,7 @@ export function ManagedQueueScheduleView({
           ? await onUpdateSchedule(editingScheduleId, {
               title: schedTitle.trim() || undefined,
               prompt,
+              attachments,
               priority: schedPriority,
               scheduleType: 'once',
               scheduledFor,
@@ -366,6 +430,7 @@ export function ManagedQueueScheduleView({
           : await onCreateSchedule({
               title: schedTitle.trim() || undefined,
               prompt,
+              ...(attachments.length > 0 ? { attachments } : {}),
               priority: schedPriority,
               scheduleType: 'once',
               scheduledFor,
@@ -390,6 +455,7 @@ export function ManagedQueueScheduleView({
         ? await onUpdateSchedule(editingScheduleId, {
             title: schedTitle.trim() || undefined,
             prompt,
+            attachments,
             priority: schedPriority,
             scheduleType: 'cron',
             scheduledFor: null,
@@ -400,6 +466,7 @@ export function ManagedQueueScheduleView({
         : await onCreateSchedule({
             title: schedTitle.trim() || undefined,
             prompt,
+            ...(attachments.length > 0 ? { attachments } : {}),
             priority: schedPriority,
             scheduleType: 'cron',
             cronExpression: cronExpr,
@@ -498,7 +565,25 @@ export function ManagedQueueScheduleView({
 
       {activeTab === 'queue' ? (
         <div className="hi0-qs-body">
-          <form className="hi0-qs-form" onSubmit={(ev) => void handleEnqueueSubmit(ev)}>
+          <form
+            className="hi0-qs-form"
+            data-drag-active={queueDragActive ? 'true' : 'false'}
+            onSubmit={(ev) => void handleEnqueueSubmit(ev)}
+            onDragOver={(ev) => {
+              if (ev.dataTransfer?.types?.includes('Files')) {
+                ev.preventDefault();
+                setQueueDragActive(true);
+              }
+            }}
+            onDragLeave={() => setQueueDragActive(false)}
+            onDrop={(ev) => {
+              setQueueDragActive(false);
+              if (ev.dataTransfer?.files && ev.dataTransfer.files.length > 0) {
+                ev.preventDefault();
+                queueAttachments.ingestFiles(ev.dataTransfer.files);
+              }
+            }}
+          >
             <div className="hi0-qs-form__head">
               <span className="hi0-qs-form__title">{t('activity.queue.form.addTitle')}</span>
             </div>
@@ -511,6 +596,13 @@ export function ManagedQueueScheduleView({
                   rows={2}
                   value={queuePrompt}
                   onChange={(ev) => setQueuePrompt(ev.target.value)}
+                  onPaste={(ev) => {
+                    const files = ev.clipboardData?.files;
+                    if (files && files.length > 0) {
+                      ev.preventDefault();
+                      queueAttachments.ingestFiles(files);
+                    }
+                  }}
                   placeholder={t('activity.queue.form.promptPlaceholder')}
                   required
                 />
@@ -549,13 +641,68 @@ export function ManagedQueueScheduleView({
               </div>
             </div>
 
+            {queueAttachments.pendingImages.length > 0 ||
+            queueAttachments.pendingFiles.length > 0 ? (
+              <div className="hi0-qs-attachments">
+                {queueAttachments.pendingImages.map((img, idx) => (
+                  <span
+                    key={`${img.name}-${idx}`}
+                    className="hi0-qs-att-chip hi0-qs-att-chip--img"
+                    title={img.workspacePath ?? img.name}
+                  >
+                    <img src={img.previewUrl} alt="" className="hi0-qs-att-thumb" />
+                    <span className="hi0-qs-att-name">{img.name}</span>
+                    <ChromeButton
+                      type="button"
+                      className="hi0-qs-att-remove"
+                      aria-label={t('activity.managed.removeAttachmentAria')}
+                      onClick={() => queueAttachments.removeImage(idx)}
+                    >
+                      <X size={11} aria-hidden="true" />
+                    </ChromeButton>
+                  </span>
+                ))}
+                {queueAttachments.pendingFiles.map((file) => (
+                  <span
+                    key={file.id}
+                    className="hi0-qs-att-chip"
+                    data-uploading={file.uploading ? 'true' : 'false'}
+                    title={file.path}
+                  >
+                    <Paperclip size={11.5} aria-hidden="true" />
+                    <span className="hi0-qs-att-name">{file.name}</span>
+                    <ChromeButton
+                      type="button"
+                      className="hi0-qs-att-remove"
+                      aria-label={t('activity.managed.removeAttachmentAria')}
+                      onClick={() => queueAttachments.removeFile(file.id)}
+                    >
+                      <X size={11} aria-hidden="true" />
+                    </ChromeButton>
+                  </span>
+                ))}
+              </div>
+            ) : null}
+
             <div className="hi0-qs-form__footer">
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="hi0-qs-btn"
+                disabled={submitting}
+                aria-label={t('activity.managed.attachFileAria')}
+                onClick={() => openWorkspaceFilePicker(queueAttachments.ingestFiles)}
+              >
+                <Paperclip size={13.5} aria-hidden="true" />
+                <span>{t('activity.queue.form.attachAction')}</span>
+              </Button>
               <Button
                 type="submit"
                 variant="primary"
                 size="sm"
                 className="hi0-qs-btn hi0-qs-btn--primary"
-                disabled={submitting}
+                disabled={submitting || queueAttachments.hasUploadingFiles}
               >
                 <Plus size={14} aria-hidden="true" />
                 <span>
@@ -709,6 +856,21 @@ export function ManagedQueueScheduleView({
                       <p className="hi0-qs-card__prompt">{task.prompt}</p>
                     ) : null}
 
+                    {task.attachments && task.attachments.length > 0 ? (
+                      <div className="hi0-qs-card__attachments">
+                        {task.attachments.map((att) => (
+                          <span
+                            key={att.path}
+                            className="hi0-qs-att-chip hi0-qs-att-chip--readonly"
+                            title={att.path}
+                          >
+                            <Paperclip size={11} aria-hidden="true" />
+                            <span className="hi0-qs-att-name">{att.name}</span>
+                          </span>
+                        ))}
+                      </div>
+                    ) : null}
+
                     <div className="hi0-qs-card__meta">
                       <span>
                         {t('activity.queue.queuedAt', {
@@ -732,7 +894,25 @@ export function ManagedQueueScheduleView({
         </div>
       ) : (
         <div className="hi0-qs-body">
-          <form className="hi0-qs-form" onSubmit={(ev) => void handleScheduleSubmit(ev)}>
+          <form
+            className="hi0-qs-form"
+            data-drag-active={schedDragActive ? 'true' : 'false'}
+            onSubmit={(ev) => void handleScheduleSubmit(ev)}
+            onDragOver={(ev) => {
+              if (ev.dataTransfer?.types?.includes('Files')) {
+                ev.preventDefault();
+                setSchedDragActive(true);
+              }
+            }}
+            onDragLeave={() => setSchedDragActive(false)}
+            onDrop={(ev) => {
+              setSchedDragActive(false);
+              if (ev.dataTransfer?.files && ev.dataTransfer.files.length > 0) {
+                ev.preventDefault();
+                schedAttachments.ingestFiles(ev.dataTransfer.files);
+              }
+            }}
+          >
             <div className="hi0-qs-form__head">
               <span className="hi0-qs-form__title">
                 {editingScheduleId
@@ -760,6 +940,13 @@ export function ManagedQueueScheduleView({
                   rows={2}
                   value={schedPrompt}
                   onChange={(ev) => setSchedPrompt(ev.target.value)}
+                  onPaste={(ev) => {
+                    const files = ev.clipboardData?.files;
+                    if (files && files.length > 0) {
+                      ev.preventDefault();
+                      schedAttachments.ingestFiles(files);
+                    }
+                  }}
                   placeholder={t('activity.queue.form.promptPlaceholder')}
                   required
                 />
@@ -862,13 +1049,87 @@ export function ManagedQueueScheduleView({
               </div>
             </div>
 
+            {schedExistingAttachments.length > 0 ||
+            schedAttachments.pendingImages.length > 0 ||
+            schedAttachments.pendingFiles.length > 0 ? (
+              <div className="hi0-qs-attachments">
+                {schedExistingAttachments.map((att) => (
+                  <span key={att.path} className="hi0-qs-att-chip" title={att.path}>
+                    <Paperclip size={11.5} aria-hidden="true" />
+                    <span className="hi0-qs-att-name">{att.name}</span>
+                    <ChromeButton
+                      type="button"
+                      className="hi0-qs-att-remove"
+                      aria-label={t('activity.managed.removeAttachmentAria')}
+                      onClick={() =>
+                        setSchedExistingAttachments((prev) =>
+                          prev.filter((item) => item.path !== att.path),
+                        )
+                      }
+                    >
+                      <X size={11} aria-hidden="true" />
+                    </ChromeButton>
+                  </span>
+                ))}
+                {schedAttachments.pendingImages.map((img, idx) => (
+                  <span
+                    key={`${img.name}-${idx}`}
+                    className="hi0-qs-att-chip hi0-qs-att-chip--img"
+                    title={img.workspacePath ?? img.name}
+                  >
+                    <img src={img.previewUrl} alt="" className="hi0-qs-att-thumb" />
+                    <span className="hi0-qs-att-name">{img.name}</span>
+                    <ChromeButton
+                      type="button"
+                      className="hi0-qs-att-remove"
+                      aria-label={t('activity.managed.removeAttachmentAria')}
+                      onClick={() => schedAttachments.removeImage(idx)}
+                    >
+                      <X size={11} aria-hidden="true" />
+                    </ChromeButton>
+                  </span>
+                ))}
+                {schedAttachments.pendingFiles.map((file) => (
+                  <span
+                    key={file.id}
+                    className="hi0-qs-att-chip"
+                    data-uploading={file.uploading ? 'true' : 'false'}
+                    title={file.path}
+                  >
+                    <Paperclip size={11.5} aria-hidden="true" />
+                    <span className="hi0-qs-att-name">{file.name}</span>
+                    <ChromeButton
+                      type="button"
+                      className="hi0-qs-att-remove"
+                      aria-label={t('activity.managed.removeAttachmentAria')}
+                      onClick={() => schedAttachments.removeFile(file.id)}
+                    >
+                      <X size={11} aria-hidden="true" />
+                    </ChromeButton>
+                  </span>
+                ))}
+              </div>
+            ) : null}
+
             <div className="hi0-qs-form__footer">
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="hi0-qs-btn"
+                disabled={submitting}
+                aria-label={t('activity.managed.attachFileAria')}
+                onClick={() => openWorkspaceFilePicker(schedAttachments.ingestFiles)}
+              >
+                <Paperclip size={13.5} aria-hidden="true" />
+                <span>{t('activity.queue.form.attachAction')}</span>
+              </Button>
               <Button
                 type="submit"
                 variant="primary"
                 size="sm"
                 className="hi0-qs-btn hi0-qs-btn--primary"
-                disabled={submitting}
+                disabled={submitting || schedAttachments.hasUploadingFiles}
               >
                 <CalendarClock size={14} aria-hidden="true" />
                 <span>
@@ -1004,6 +1265,21 @@ export function ManagedQueueScheduleView({
                     <h2 className="hi0-qs-card__title">{sched.title}</h2>
                     {sched.prompt !== sched.title ? (
                       <p className="hi0-qs-card__prompt">{sched.prompt}</p>
+                    ) : null}
+
+                    {sched.attachments && sched.attachments.length > 0 ? (
+                      <div className="hi0-qs-card__attachments">
+                        {sched.attachments.map((att) => (
+                          <span
+                            key={att.path}
+                            className="hi0-qs-att-chip hi0-qs-att-chip--readonly"
+                            title={att.path}
+                          >
+                            <Paperclip size={11} aria-hidden="true" />
+                            <span className="hi0-qs-att-name">{att.name}</span>
+                          </span>
+                        ))}
+                      </div>
                     ) : null}
 
                     <div className="hi0-qs-card__meta">

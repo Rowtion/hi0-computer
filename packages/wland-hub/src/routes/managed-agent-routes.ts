@@ -19,6 +19,7 @@ import {
   type ManagedTaskScheduleStatus,
   type ManagedTaskScheduleType,
 } from '@hi0/protocol';
+import { validateTaskAttachmentsInput } from '../managed-agent-backend-helpers.js';
 import {
   isValidManagedEffortMode,
   isValidManagedProviderId,
@@ -974,10 +975,22 @@ export function createManagedAgentRouteController(
             });
             return true;
           }
+          const parsedAttachments = validateTaskAttachmentsInput(body.attachments);
+          if (!parsedAttachments.ok) {
+            sendJson(res, 400, {
+              ok: false,
+              code: parsedAttachments.code,
+              error: parsedAttachments.error,
+            });
+            return true;
+          }
           const task = host.enqueueTask({
             prompt,
             ...(typeof body.title === 'string' ? { title: body.title } : {}),
             ...(typeof body.sessionId === 'string' ? { sessionId: body.sessionId } : {}),
+            ...(parsedAttachments.attachments !== undefined
+              ? { attachments: parsedAttachments.attachments }
+              : {}),
             ...(parsePriorityInput(body.priority)
               ? { priority: parsePriorityInput(body.priority) }
               : {}),
@@ -1064,9 +1077,21 @@ export function createManagedAgentRouteController(
             });
             return true;
           }
+          const parsedAttachments = validateTaskAttachmentsInput(body.attachments);
+          if (!parsedAttachments.ok) {
+            sendJson(res, 400, {
+              ok: false,
+              code: parsedAttachments.code,
+              error: parsedAttachments.error,
+            });
+            return true;
+          }
           const updated = await host.updateQueuedTask(taskId, {
             ...(typeof body.title === 'string' ? { title: body.title } : {}),
             ...(typeof body.prompt === 'string' ? { prompt: body.prompt } : {}),
+            ...(parsedAttachments.attachments !== undefined
+              ? { attachments: parsedAttachments.attachments }
+              : {}),
             ...(parsePriorityInput(body.priority)
               ? { priority: parsePriorityInput(body.priority) }
               : {}),
@@ -1158,11 +1183,23 @@ export function createManagedAgentRouteController(
               : body.misfirePolicy === 'coalesce'
                 ? 'coalesce'
                 : undefined;
+          const parsedAttachments = validateTaskAttachmentsInput(body.attachments);
+          if (!parsedAttachments.ok) {
+            sendJson(res, 400, {
+              ok: false,
+              code: parsedAttachments.code,
+              error: parsedAttachments.error,
+            });
+            return true;
+          }
           const schedule = host.createSchedule({
             prompt,
             scheduleType,
             ...(typeof body.title === 'string' ? { title: body.title } : {}),
             ...(typeof body.sessionId === 'string' ? { sessionId: body.sessionId } : {}),
+            ...(parsedAttachments.attachments !== undefined
+              ? { attachments: parsedAttachments.attachments }
+              : {}),
             ...(parsePriorityInput(body.priority)
               ? { priority: parsePriorityInput(body.priority) }
               : {}),
@@ -1253,9 +1290,21 @@ export function createManagedAgentRouteController(
             });
             return true;
           }
+          const parsedAttachments = validateTaskAttachmentsInput(body.attachments);
+          if (!parsedAttachments.ok) {
+            sendJson(res, 400, {
+              ok: false,
+              code: parsedAttachments.code,
+              error: parsedAttachments.error,
+            });
+            return true;
+          }
           const updated = host.updateSchedule(scheduleId, {
             ...(typeof body.title === 'string' ? { title: body.title } : {}),
             ...(typeof body.prompt === 'string' ? { prompt: body.prompt } : {}),
+            ...(parsedAttachments.attachments !== undefined
+              ? { attachments: parsedAttachments.attachments }
+              : {}),
             ...(parsePriorityInput(body.priority)
               ? { priority: parsePriorityInput(body.priority) }
               : {}),

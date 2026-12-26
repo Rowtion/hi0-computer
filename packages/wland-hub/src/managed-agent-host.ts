@@ -78,6 +78,7 @@ import type {
   ManagedSessionEvent,
   ManagedSessionStatus,
   ManagedSessionSummary,
+  ManagedTaskAttachment,
   ManagedTaskPriority,
   ManagedTaskSchedule,
   ManagedToolTrace,
@@ -101,6 +102,7 @@ import {
   formatManagedTurnTitle,
   formatOAuthStartResult,
   isValidManagedEffortMode,
+  resolveQueuedTaskAttachmentsForTurn,
 } from './managed-agent-backend-helpers.js';
 import {
   createDurableManagedAgentBackend,
@@ -439,7 +441,12 @@ export interface ManagedAgentBackend {
   deleteSchedule?(scheduleId: string): boolean;
   hasActiveTurn?(): boolean;
   getRunningSessionId?(): string | null;
-  startQueuedTaskTurn?(sessionId: string, prompt: string, taskId?: string): Promise<void>;
+  startQueuedTaskTurn?(
+    sessionId: string,
+    prompt: string,
+    taskId?: string,
+    attachments?: readonly ManagedTaskAttachment[],
+  ): Promise<void>;
   close(): Promise<void> | void;
 }
 
@@ -996,6 +1003,9 @@ function createDefaultInMemoryBackend(
       scheduleId: input.scheduleId?.trim() || null,
       title: scrubInMemoryText(deriveInMemTitle(input.title, prompt)),
       prompt,
+      ...(input.attachments && input.attachments.length > 0
+        ? { attachments: input.attachments.map((att) => ({ ...att })) }
+        : {}),
       priority: normPriority(input.priority),
       status: input.status === 'paused' ? 'paused' : 'queued',
       queuedAt:
@@ -2551,6 +2561,12 @@ function createDefaultInMemoryBackend(
         throw err;
       }
       const nextStatus = patch.status ?? existing.status;
+      const nextAttachments =
+        patch.attachments !== undefined
+          ? patch.attachments.length > 0
+            ? patch.attachments.map((att) => ({ ...att }))
+            : undefined
+          : existing.attachments;
       const updated: ManagedQueuedTask = {
         ...existing,
         title:
@@ -2558,6 +2574,7 @@ function createDefaultInMemoryBackend(
             ? scrubInMemoryText(deriveInMemTitle(patch.title, nextPrompt))
             : existing.title,
         prompt: nextPrompt,
+        attachments: nextAttachments,
         priority: patch.priority !== undefined ? normPriority(patch.priority) : existing.priority,
         status: nextStatus,
         scheduledFor:
@@ -2704,6 +2721,9 @@ function createDefaultInMemoryBackend(
         sessionId: input.sessionId?.trim() || null,
         title: scrubInMemoryText(deriveInMemTitle(input.title, prompt)),
         prompt,
+        ...(input.attachments && input.attachments.length > 0
+          ? { attachments: input.attachments.map((att) => ({ ...att })) }
+          : {}),
         priority: normPriority(input.priority),
         scheduleType,
         scheduledFor,
@@ -2785,6 +2805,12 @@ function createDefaultInMemoryBackend(
         }
       }
 
+      const nextAttachments =
+        patch.attachments !== undefined
+          ? patch.attachments.length > 0
+            ? patch.attachments.map((att) => ({ ...att }))
+            : undefined
+          : existing.attachments;
       const updated: ManagedTaskSchedule = {
         ...existing,
         title:
@@ -2792,6 +2818,7 @@ function createDefaultInMemoryBackend(
             ? scrubInMemoryText(deriveInMemTitle(patch.title, nextPrompt))
             : existing.title,
         prompt: nextPrompt,
+        attachments: nextAttachments,
         priority: patch.priority !== undefined ? normPriority(patch.priority) : existing.priority,
         scheduleType: nextType,
         scheduledFor: nextScheduledFor,
@@ -2836,6 +2863,11 @@ function createDefaultInMemoryBackend(
       if (!existing) return null;
       const task = this.enqueueTask!({
         ...input.task,
+        ...(input.task.attachments !== undefined
+          ? { attachments: input.task.attachments }
+          : existing.attachments
+            ? { attachments: existing.attachments }
+            : {}),
         scheduleId,
       });
       const schedule = this.markScheduleDispatched!(scheduleId, {
@@ -2865,25 +2897,34 @@ function createDefaultInMemoryBackend(
       }
       return null;
     },
-    async startQueuedTaskTurn(sessionId, prompt) {
+    async startQueuedTaskTurn(sessionId, prompt, _taskId, attachments) {
       const rec = sessions.get(sessionId);
       if (!rec) {
         throw new Error(`Session not found: ${sessionId}`);
       }
+      const resolvedAttachments = resolveQueuedTaskAttachmentsForTurn(
+        prompt,
+        attachments,
+        factoryCtx.getSpaceDir(),
+      );
       activeSessionId = sessionId;
       const userMsg: ManagedMessage = {
         id: `msg_${randomBytes(8).toString('hex')}`,
         sessionId,
         role: 'user',
-        text: prompt,
+        text: resolvedAttachments.prompt,
         mode: 'prompt',
         createdAt: Date.now(),
       };
       rec.messages.push(userMsg);
-      rec.lastMessagePreview = prompt.slice(0, 140);
+      rec.lastMessagePreview = resolvedAttachments.prompt.slice(0, 140);
       rec.status = 'running';
       rec.updatedAt = Date.now();
-      void runTurnLoop(rec, prompt, undefined);
+      void runTurnLoop(
+        rec,
+        resolvedAttachments.prompt,
+        resolvedAttachments.images.length > 0 ? resolvedAttachments.images : undefined,
+      );
     },
     async close() {
       for (const [, handle] of activeTurns.entries()) {

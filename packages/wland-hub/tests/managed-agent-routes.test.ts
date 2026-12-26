@@ -2405,4 +2405,161 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
     assert.equal(fullStatusRes.status, 200);
     assert.equal(getStatusCalls, 1);
   });
+
+  it('validates and persists attachments on queue and schedule POST/PATCH routes', async () => {
+    const dataDir = makeTempDir('queue-attachments-data');
+    const workspaceDir = makeTempDir('queue-attachments-ws');
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: dataDir,
+      workspaceDir,
+      hostBrowser: null,
+    });
+    closers.push(() => hub.close());
+
+    const authHeaders = {
+      'X-Hi0-Session-Token': hub.sessionToken,
+      'Content-Type': 'application/json',
+    };
+
+    // 1. Reject path outside /workspace/input/
+    const badPathRes = await fetch(`${hub.url}/api/managed/queue`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        prompt: 'Read secret file',
+        status: 'paused',
+        attachments: [{ name: 'passwd', path: '/etc/passwd' }],
+      }),
+    });
+    assert.equal(badPathRes.status, 400);
+    const badPathJson = (await badPathRes.json()) as { ok: boolean; code: string };
+    assert.equal(badPathJson.ok, false);
+    assert.equal(badPathJson.code, 'INVALID_ATTACHMENT_PATH');
+
+    // 2. Reject path traversal inside /workspace/input/
+    const traversalRes = await fetch(`${hub.url}/api/managed/schedules`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        prompt: 'Escape workspace input',
+        scheduleType: 'cron',
+        cronExpression: '0 9 * * *',
+        status: 'paused',
+        attachments: [{ name: 'escape', path: '/workspace/input/../.hi0/secrets.json' }],
+      }),
+    });
+    assert.equal(traversalRes.status, 400);
+    const traversalJson = (await traversalRes.json()) as { ok: boolean; code: string };
+    assert.equal(traversalJson.code, 'INVALID_ATTACHMENT_PATH');
+
+    // 3. Reject > 6 attachments
+    const tooManyRes = await fetch(`${hub.url}/api/managed/queue`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        prompt: 'Too many files',
+        status: 'paused',
+        attachments: Array.from({ length: 7 }, (_, i) => ({
+          name: `f${i}.txt`,
+          path: `/workspace/input/f${i}.txt`,
+        })),
+      }),
+    });
+    assert.equal(tooManyRes.status, 400);
+    const tooManyJson = (await tooManyRes.json()) as { ok: boolean; code: string };
+    assert.equal(tooManyJson.code, 'TOO_MANY_ATTACHMENTS');
+
+    // 4. Valid POST & PATCH on /api/managed/queue
+    const createTaskRes = await fetch(`${hub.url}/api/managed/queue`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        title: 'Summarize PDF',
+        prompt: 'Summarize attached doc',
+        status: 'paused',
+        attachments: [
+          { name: 'spec.pdf', path: '/workspace/input/spec.pdf', mimeType: 'application/pdf' },
+        ],
+      }),
+    });
+    assert.equal(createTaskRes.status, 201);
+    const createTaskJson = (await createTaskRes.json()) as {
+      ok: boolean;
+      task: { id: string; attachments?: Array<{ name: string; path: string; mimeType?: string }> };
+    };
+    assert.deepEqual(createTaskJson.task.attachments, [
+      { name: 'spec.pdf', path: '/workspace/input/spec.pdf', mimeType: 'application/pdf' },
+    ]);
+
+    const patchTaskBadRes = await fetch(
+      `${hub.url}/api/managed/queue/${encodeURIComponent(createTaskJson.task.id)}`,
+      {
+        method: 'PATCH',
+        headers: authHeaders,
+        body: JSON.stringify({
+          attachments: [{ name: 'bad', path: '/workspace/output/foo.txt' }],
+        }),
+      },
+    );
+    assert.equal(patchTaskBadRes.status, 400);
+
+    const patchTaskRes = await fetch(
+      `${hub.url}/api/managed/queue/${encodeURIComponent(createTaskJson.task.id)}`,
+      {
+        method: 'PATCH',
+        headers: authHeaders,
+        body: JSON.stringify({
+          attachments: [{ name: 'chart.png', path: '/workspace/input/chart.png', mimeType: 'image/png' }],
+        }),
+      },
+    );
+    assert.equal(patchTaskRes.status, 200);
+    const patchTaskJson = (await patchTaskRes.json()) as {
+      ok: boolean;
+      task: { attachments?: Array<{ name: string; path: string; mimeType?: string }> };
+    };
+    assert.deepEqual(patchTaskJson.task.attachments, [
+      { name: 'chart.png', path: '/workspace/input/chart.png', mimeType: 'image/png' },
+    ]);
+
+    // 5. Valid POST & PATCH on /api/managed/schedules
+    const createSchedRes = await fetch(`${hub.url}/api/managed/schedules`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        title: 'Weekly digest',
+        prompt: 'Digest attached file',
+        scheduleType: 'cron',
+        cronExpression: '0 9 * * 1',
+        timezone: 'UTC',
+        status: 'paused',
+        attachments: [{ name: 'digest.md', path: '/workspace/input/digest.md' }],
+      }),
+    });
+    assert.equal(createSchedRes.status, 201);
+    const createSchedJson = (await createSchedRes.json()) as {
+      ok: boolean;
+      schedule: { id: string; attachments?: Array<{ name: string; path: string }> };
+    };
+    assert.deepEqual(createSchedJson.schedule.attachments, [
+      { name: 'digest.md', path: '/workspace/input/digest.md' },
+    ]);
+
+    const patchSchedRes = await fetch(
+      `${hub.url}/api/managed/schedules/${encodeURIComponent(createSchedJson.schedule.id)}`,
+      {
+        method: 'PATCH',
+        headers: authHeaders,
+        body: JSON.stringify({ attachments: [] }),
+      },
+    );
+    assert.equal(patchSchedRes.status, 200);
+    const patchSchedJson = (await patchSchedRes.json()) as {
+      ok: boolean;
+      schedule: { attachments?: Array<{ name: string; path: string }> };
+    };
+    assert.equal(patchSchedJson.schedule.attachments, undefined);
+  });
 });

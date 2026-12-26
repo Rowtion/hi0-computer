@@ -2419,3 +2419,180 @@ test('ManagedSessionStore FTS5 queries use indexed rowid lookups instead of unin
     store.close();
   }
 });
+
+test('ManagedSessionStore persists queue/schedule attachments, copies on promoteSchedule, and migrates legacy DBs', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-session-store-attachments-'));
+  const dbPath = join(dir, 'managed-agent.sqlite');
+  const legacyDbPath = join(dir, 'legacy-no-attachments.sqlite');
+
+  try {
+    const store1 = new ManagedSessionStore({ dbPath });
+    let taskId: string;
+    let schedId: string;
+    try {
+      const task = store1.enqueueTask({
+        title: 'Analyze contract',
+        prompt: 'Summarize the attached PDF and screenshot',
+        attachments: [
+          { name: 'contract.pdf', path: '/workspace/input/contract.pdf', mimeType: 'application/pdf' },
+          { name: 'diagram.png', path: '/workspace/input/diagram.png', mimeType: 'image/png' },
+        ],
+        priority: 'HIGH',
+      });
+      taskId = task.id;
+      assert.deepEqual(task.attachments, [
+        { name: 'contract.pdf', path: '/workspace/input/contract.pdf', mimeType: 'application/pdf' },
+        { name: 'diagram.png', path: '/workspace/input/diagram.png', mimeType: 'image/png' },
+      ]);
+
+      const updatedTask = store1.updateQueuedTask(task.id, {
+        attachments: [{ name: 'contract.pdf', path: '/workspace/input/contract.pdf' }],
+      });
+      assert.deepEqual(updatedTask?.attachments, [
+        { name: 'contract.pdf', path: '/workspace/input/contract.pdf' },
+      ]);
+
+      const now = Date.now();
+      const sched = store1.createSchedule({
+        title: 'Daily report',
+        prompt: 'Process daily report spreadsheet',
+        attachments: [
+          { name: 'template.xlsx', path: '/workspace/input/template.xlsx' },
+        ],
+        scheduleType: 'cron',
+        cronExpression: '0 9 * * *',
+        timezone: 'UTC',
+        nextRunAt: now - 1_000,
+      });
+      schedId = sched.id;
+      assert.deepEqual(sched.attachments, [
+        { name: 'template.xlsx', path: '/workspace/input/template.xlsx' },
+      ]);
+
+      // promoteSchedule copies schedule attachments onto the promoted queue item when omitted
+      const promoted = store1.promoteSchedule(sched.id, {
+        task: {
+          title: sched.title,
+          prompt: sched.prompt,
+          priority: sched.priority,
+          scheduledFor: sched.nextRunAt,
+          queuedAt: now,
+        },
+        dispatch: {
+          dispatchedAt: now,
+          nextRunAt: now + 86_400_000,
+          status: 'active',
+          incrementRunCount: true,
+        },
+      });
+      assert.ok(promoted);
+      assert.deepEqual(promoted.task.attachments, [
+        { name: 'template.xlsx', path: '/workspace/input/template.xlsx' },
+      ]);
+
+      // updateSchedule can update and clear attachments
+      const updatedSched = store1.updateSchedule(sched.id, {
+        attachments: [
+          { name: 'template-v2.xlsx', path: '/workspace/input/template-v2.xlsx' },
+        ],
+      });
+      assert.deepEqual(updatedSched?.attachments, [
+        { name: 'template-v2.xlsx', path: '/workspace/input/template-v2.xlsx' },
+      ]);
+    } finally {
+      store1.close();
+    }
+
+    // Reopen from disk and verify persistence
+    const store2 = new ManagedSessionStore({ dbPath });
+    try {
+      const reloadedTask = store2.getQueuedTask(taskId);
+      assert.deepEqual(reloadedTask?.attachments, [
+        { name: 'contract.pdf', path: '/workspace/input/contract.pdf' },
+      ]);
+      const reloadedSched = store2.getSchedule(schedId);
+      assert.deepEqual(reloadedSched?.attachments, [
+        { name: 'template-v2.xlsx', path: '/workspace/input/template-v2.xlsx' },
+      ]);
+
+      // Clearing attachments sets them back to undefined
+      const cleared = store2.updateSchedule(schedId, { attachments: [] });
+      assert.equal(cleared?.attachments, undefined);
+    } finally {
+      store2.close();
+    }
+
+    // Legacy DB migration: tables created without attachments_json
+    const legacyDb = openManagedSqliteDb(legacyDbPath);
+    try {
+      legacyDb.exec(`
+        CREATE TABLE managed_task_schedules (
+          id TEXT PRIMARY KEY,
+          session_id TEXT,
+          title TEXT NOT NULL,
+          prompt TEXT NOT NULL,
+          priority TEXT NOT NULL DEFAULT 'MEDIUM',
+          schedule_type TEXT NOT NULL,
+          scheduled_for INTEGER,
+          cron_expression TEXT,
+          timezone TEXT NOT NULL DEFAULT 'UTC',
+          misfire_policy TEXT NOT NULL DEFAULT 'coalesce',
+          status TEXT NOT NULL DEFAULT 'active',
+          next_run_at INTEGER,
+          last_run_at INTEGER,
+          last_queued_task_id TEXT,
+          last_session_id TEXT,
+          run_count INTEGER NOT NULL DEFAULT 0,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE managed_task_queue (
+          id TEXT PRIMARY KEY,
+          session_id TEXT,
+          schedule_id TEXT,
+          title TEXT NOT NULL,
+          prompt TEXT NOT NULL,
+          priority TEXT NOT NULL DEFAULT 'MEDIUM',
+          status TEXT NOT NULL DEFAULT 'queued',
+          queued_at INTEGER NOT NULL,
+          scheduled_for INTEGER,
+          started_at INTEGER,
+          completed_at INTEGER,
+          error TEXT,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+      `);
+    } finally {
+      legacyDb.close();
+    }
+
+    const migratedStore = new ManagedSessionStore({ dbPath: legacyDbPath });
+    try {
+      const schedCols = (
+        migratedStore.db.prepare('PRAGMA table_info(managed_task_schedules)').all() as Array<{
+          name?: string;
+        }>
+      ).map((c) => c.name);
+      const queueCols = (
+        migratedStore.db.prepare('PRAGMA table_info(managed_task_queue)').all() as Array<{
+          name?: string;
+        }>
+      ).map((c) => c.name);
+      assert.ok(schedCols.includes('attachments_json'));
+      assert.ok(queueCols.includes('attachments_json'));
+
+      const migratedTask = migratedStore.enqueueTask({
+        prompt: 'Migrated task with file',
+        attachments: [{ name: 'notes.txt', path: '/workspace/input/notes.txt' }],
+      });
+      assert.deepEqual(migratedTask.attachments, [
+        { name: 'notes.txt', path: '/workspace/input/notes.txt' },
+      ]);
+    } finally {
+      migratedStore.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

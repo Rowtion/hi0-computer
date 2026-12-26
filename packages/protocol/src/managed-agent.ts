@@ -73,12 +73,19 @@ export type ManagedQueuedTaskStatus =
   | 'failed'
   | 'cancelled';
 
+export interface ManagedTaskAttachment {
+  name: string;
+  path: string;
+  mimeType?: string;
+}
+
 export interface ManagedQueuedTask {
   id: string;
   sessionId: string | null;
   scheduleId: string | null;
   title: string;
   prompt: string;
+  attachments?: ManagedTaskAttachment[];
   priority: ManagedTaskPriority;
   status: ManagedQueuedTaskStatus;
   queuedAt: number;
@@ -99,6 +106,7 @@ export interface ManagedTaskSchedule {
   sessionId: string | null;
   title: string;
   prompt: string;
+  attachments?: ManagedTaskAttachment[];
   priority: ManagedTaskPriority;
   scheduleType: ManagedTaskScheduleType;
   scheduledFor: number | null;

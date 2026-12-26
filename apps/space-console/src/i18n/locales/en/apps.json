@@ -284,6 +284,7 @@
   "activity.queue.form.priorityLabel": "Priority",
   "activity.queue.form.runAfterLabel": "Run at (optional)",
   "activity.queue.form.enqueueAction": "Add to Queue",
+  "activity.queue.form.attachAction": "Attach files",
   "activity.queue.form.submitting": "Saving…",
   "activity.queue.empty": "No queued tasks yet",
   "activity.queue.emptyHint": "Tasks submitted while another turn is running or added here will execute in priority order.",

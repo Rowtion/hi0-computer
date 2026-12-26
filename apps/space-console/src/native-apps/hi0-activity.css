@@ -2114,6 +2114,11 @@
   gap: 12px;
 }
 
+.hi0-qs-form[data-drag-active='true'] {
+  border-color: var(--hi0-accent);
+  background: var(--hi0-accent-soft);
+}
+
 .hi0-qs-form__head {
   display: flex;
   align-items: center;
@@ -2192,8 +2197,73 @@
 
 .hi0-qs-form__footer {
   display: flex;
-  justify-content: flex-end;
+  align-items: center;
+  justify-content: space-between;
   gap: 8px;
+}
+
+.hi0-qs-attachments,
+.hi0-qs-card__attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.hi0-qs-att-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 220px;
+  padding: 3px 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--hi0-border);
+  background: var(--hi0-card);
+  color: var(--hi0-ink);
+  font-size: 11.5px;
+}
+
+.hi0-qs-att-chip[data-uploading='true'] {
+  opacity: 0.65;
+}
+
+.hi0-qs-att-chip--img {
+  padding-left: 4px;
+}
+
+.hi0-qs-att-chip--readonly {
+  background: var(--hi0-sunken);
+  color: var(--hi0-ink-secondary);
+}
+
+.hi0-qs-att-thumb {
+  width: 20px;
+  height: 20px;
+  border-radius: var(--radius-xs);
+  object-fit: cover;
+  flex-shrink: 0;
+}
+
+.hi0-qs-att-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hi0-qs-att-remove {
+  border: 0;
+  background: transparent;
+  color: var(--hi0-ink-tertiary);
+  padding: 2px;
+  border-radius: var(--radius-xs);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.hi0-qs-att-remove:hover {
+  color: var(--hi0-ink-strong);
+  background: var(--hi0-control-hover);
 }
 
 .hi0-qs-btn {
