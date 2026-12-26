@@ -2685,7 +2685,9 @@ test('SettingsModal exposes Personalization & Integrations drill-in rows (Appear
   assert.match(appearanceHtml, /Light/);
   assert.match(appearanceHtml, /Dark/);
   assert.match(appearanceHtml, /Auto/);
-  assert.match(appearanceHtml, /System Wallpapers/);
+  assert.match(appearanceHtml, /Curated Wallpapers/);
+  assert.match(appearanceHtml, /Upload Custom/);
+  assert.doesNotMatch(appearanceHtml, /System Wallpapers/);
 
   // 3. Voice drill-in renders all 8 voice personas and clean M3 live subtitle toggle (zero obsolete orb-click-mode or rainbow color swatches)
   const voiceHtml = renderToStaticMarkup(

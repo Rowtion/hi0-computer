@@ -185,7 +185,7 @@
       "rawButtons": 1
     },
     "apps/space-console/src/settings/WallpaperSettingsSection.tsx": {
-      "rawButtons": 4,
+      "rawButtons": 3,
       "rawInputs": 1
     },
     "apps/space-console/src/styles/global.css": {

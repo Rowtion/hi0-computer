@@ -14,7 +14,6 @@ import { openQuickLookExternalUrl } from '../components/quick-look-helpers';
 import { Button, ToggleButton } from '../ui';
 import {
   CURATED_PHOTOS,
-  WALLPAPER_PRESETS,
   getCachedPhotoBlob,
   loadMorePhotos,
   nextRandomWallpaper,
@@ -180,19 +179,31 @@ export function WallpaperSettingsSection({
         }}
       />
 
-      {/* Block 1: System Wallpapers (Symmetrical 4x2 preset grid + header Custom Upload action) */}
+      {/* Unified Curated Photography Gallery + Custom Upload */}
       <div>
         <div className="hi0-macset__section-head">
-          <h3 className="hi0-macset__section-label">{t('settings.wallpaper.sectionTitle')}</h3>
-          <Button
-            size="sm"
-            variant="secondary"
-            loading={uploadingWallpaper}
-            onClick={() => wallpaperInputRef.current?.click()}
-          >
-            <ImagePlus size={13} aria-hidden="true" />
-            <span>{t('settings.wallpaper.uploadButton')}</span>
-          </Button>
+          <h3 className="hi0-macset__section-label">{t('settings.wallpaper.curatedSection')}</h3>
+          <div className="hi0-macset__row-right">
+            {!online ? (
+              <span className="hi0-macset__wp-offline-pill">
+                <WifiOff size={11} aria-hidden="true" />
+                <span>
+                  {cachedPhotos.length > 0
+                    ? t('settings.wallpaper.offlineCached', { count: cachedPhotos.length })
+                    : t('settings.wallpaper.offline')}
+                </span>
+              </span>
+            ) : null}
+            <Button
+              size="sm"
+              variant="secondary"
+              loading={uploadingWallpaper}
+              onClick={() => wallpaperInputRef.current?.click()}
+            >
+              <ImagePlus size={13} aria-hidden="true" />
+              <span>{t('settings.wallpaper.uploadButton')}</span>
+            </Button>
+          </div>
         </div>
         <div className="hi0-macset__group">
           {customWallpaperUrl ? (
@@ -248,59 +259,6 @@ export function WallpaperSettingsSection({
             </div>
           ) : null}
 
-          <div className="hi0-macset__wp-grid">
-            {WALLPAPER_PRESETS.map((preset) => {
-              const key = `preset:${preset.id}`;
-              const isSelected = activeKey === key;
-              return (
-                <ToggleButton
-                  key={preset.id}
-                  pressed={isSelected}
-                  className="hi0-macset__wp-card"
-                  data-selected={isSelected}
-                  onClick={() => void selectWallpaper({ kind: 'preset', id: preset.id })}
-                >
-                  <span
-                    className="hi0-macset__wp-thumb"
-                    style={{ background: preset.background }}
-                  >
-                    {preset.image ? (
-                      <img
-                        src={preset.image}
-                        alt=""
-                        loading="lazy"
-                        decoding="async"
-                        draggable={false}
-                        className="hi0-macset__wp-photo-img"
-                      />
-                    ) : null}
-                  </span>
-                  <span className="hi0-macset__wp-name">
-                    {t(preset.nameKey)}
-                  </span>
-                </ToggleButton>
-              );
-            })}
-          </div>
-        </div>
-      </div>
-
-      {/* Block 2: Curated Wallpapers (Slot #1 = Random Wallpaper, Last = More Wallpapers) */}
-      <div>
-        <div className="hi0-macset__section-head">
-          <h3 className="hi0-macset__section-label">{t('settings.wallpaper.curatedSection')}</h3>
-          {!online ? (
-            <span className="hi0-macset__wp-offline-pill">
-              <WifiOff size={11} aria-hidden="true" />
-              <span>
-                {cachedPhotos.length > 0
-                  ? t('settings.wallpaper.offlineCached', { count: cachedPhotos.length })
-                  : t('settings.wallpaper.offline')}
-              </span>
-            </span>
-          ) : null}
-        </div>
-        <div className="hi0-macset__group">
           {gallerySeen ? (
             <div className="hi0-macset__wp-grid hi0-macset__wp-grid--photos">
               <button
@@ -351,14 +309,13 @@ export function WallpaperSettingsSection({
                 const isCached = cachedIdSet.has(photo.id);
                 const unavailableOffline = !online && !isCached;
                 return (
-                  <button
+                  <ToggleButton
                     key={photo.id}
-                    type="button"
+                    pressed={isSelected}
                     className="hi0-macset__wp-photo-tile"
                     data-selected={isSelected}
                     data-offline-unavailable={unavailableOffline}
                     disabled={unavailableOffline}
-                    aria-pressed={isSelected}
                     aria-label={t('settings.wallpaper.photoBy', { author: photo.author })}
                     title={
                       unavailableOffline
@@ -376,7 +333,7 @@ export function WallpaperSettingsSection({
                     {isCached && !online ? (
                       <span className="hi0-macset__wp-cached-dot" aria-hidden="true" />
                     ) : null}
-                  </button>
+                  </ToggleButton>
                 );
               })}
 
