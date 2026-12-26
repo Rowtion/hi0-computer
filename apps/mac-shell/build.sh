@@ -555,7 +555,11 @@ if [[ -n "${HI0_CODESIGN_IDENTITY:-}" ]]; then
     NOTARY_ZIP="$(dirname "$APP_DIR")/$(basename "$APP_DIR" .app)-notary.zip"
     rm -f "$NOTARY_ZIP"
     ditto -c -k --keepParent "$APP_DIR" "$NOTARY_ZIP"
-    xcrun notarytool submit "$NOTARY_ZIP" --keychain-profile "$HI0_NOTARY_PROFILE" --wait
+    NOTARY_ARGS=(--keychain-profile "$HI0_NOTARY_PROFILE" --wait)
+    if [[ -n "${HI0_TEMP_KEYCHAIN:-}" ]]; then
+      NOTARY_ARGS+=(--keychain "$HI0_TEMP_KEYCHAIN")
+    fi
+    xcrun notarytool submit "$NOTARY_ZIP" "${NOTARY_ARGS[@]}"
     xcrun stapler staple "$APP_DIR"
     rm -f "$NOTARY_ZIP"
   fi
