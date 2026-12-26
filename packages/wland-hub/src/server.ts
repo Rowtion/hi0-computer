@@ -2874,7 +2874,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
     backend: options.managedAgentBackend, defaultBackendHooks: options.managedAgentHooks,
     secretStore: providerSecretVault.toProviderSecretStore(),
     sharedCapabilities: hubSharedCapabilities.registry,
-    extraTools: [...connectorSubsystem.agentTools, hi0SystemSettingsTool],
+    extraTools: [...connectorSubsystem.agentTools],
+    deferredTools: [hi0SystemSettingsTool],
   });
   managedAgentHostRef = managedAgentHost;
   desktopBridgeRef = managedAgentHost;
