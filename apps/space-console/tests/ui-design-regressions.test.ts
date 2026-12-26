@@ -1690,6 +1690,14 @@ test('Desktop toasts mount in a dedicated top-level layer above overlays and .hi
     settingsCss,
     /\.hi0-macset-shell\s*\{[^}]*--dialog-z-content:\s*calc\(var\(--z-overlay-settings,\s*4450\)\s*\+\s*1\);/s,
   );
+  assert.match(
+    settingsCss,
+    /\.hi0-macset__confirm-backdrop\s*\{[^}]*--dialog-z-overlay:\s*4460;/s,
+  );
+  assert.match(
+    settingsCss,
+    /\.hi0-macset__confirm-dialog\s*\{[^}]*--dialog-z-content:\s*4461;/s,
+  );
   const liveVoiceOverlaysCss = readFileSync(
     resolve(consoleRoot, 'src/managed-agent/live-voice-overlays.css'),
     'utf8',
@@ -2896,5 +2904,11 @@ test('Live Voice overlay pill reserves bottom clearance for Quick Look and Activ
     activityCss,
     /\.hi0-act-fullscreen__body\s*\{[\s\S]*?padding:\s*0 12px calc\(12px \+ var\(--hi0-voice-pill-clearance, 0px\)\) 4px;/,
     '.hi0-act-fullscreen__body must add --hi0-voice-pill-clearance to bottom padding',
+  );
+  const settingsCss = readFileSync(resolve(consoleRoot, 'src/settings/settings-macos.css'), 'utf8');
+  assert.match(
+    settingsCss,
+    /\.hi0-macset-shell\s*\{[^}]*bottom:\s*var\(--hi0-voice-pill-clearance,\s*0px\);[^}]*max-height:\s*min\(740px,\s*calc\(100vh - 64px - var\(--hi0-voice-pill-clearance,\s*0px\)\)\);[^}]*max-height:\s*min\(740px,\s*calc\(100dvh - 64px - var\(--hi0-voice-pill-clearance,\s*0px\)\)\);/s,
+    '.hi0-macset-shell must reserve --hi0-voice-pill-clearance at the bottom edge and subtract it from 100vh/100dvh max-height',
   );
 });

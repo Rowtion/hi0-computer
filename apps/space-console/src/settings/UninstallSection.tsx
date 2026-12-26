@@ -1,5 +1,4 @@
 import { AlertTriangle, Loader2, RotateCw, Trash2 } from 'lucide-react';
-import { m, useReducedMotion } from 'motion/react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   TechnicalDetailsDisclosure,
@@ -15,7 +14,7 @@ import {
   resolveHubErrorMessage,
   type HubApiError,
 } from '../lib/hub-response';
-import { Button, Checkbox, motionTokens, OverlayDialog, useLiveAnnouncer } from '../ui';
+import { Button, Checkbox, Dialog, DialogContent, useLiveAnnouncer } from '../ui';
 
 interface UninstallPlanResponse {
   ok: boolean;
@@ -67,7 +66,6 @@ export interface UninstallSectionProps {
 export function UninstallSection({ disabled = false, onUninstalled }: UninstallSectionProps) {
   const { t, tp, locale } = useI18n();
   const { announce } = useLiveAnnouncer();
-  const reducedMotion = useReducedMotion();
 
   const [open, setOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
@@ -300,46 +298,33 @@ export function UninstallSection({ disabled = false, onUninstalled }: UninstallS
         </div>
       </div>
 
-      <OverlayDialog
+      <Dialog
         open={open}
         onOpenChange={(nextOpen) => {
           if (!submitting) setOpen(nextOpen);
         }}
-        role="alertdialog"
-        aria-labelledby="hi0-uninstall-confirm-title"
-        returnFocusRef={triggerRef}
-        asChild
       >
-        <m.div
-          key="overlay-uninstall-confirm"
-          className="hi0-macset__confirm-overlay arc-ui"
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          transition={{ duration: reducedMotion ? 0 : motionTokens.duration.fast }}
-          onPointerDown={(ev) => {
-            if (ev.target === ev.currentTarget && !submitting) {
-              setOpen(false);
-            }
+        <DialogContent
+          hideHeader
+          role="alertdialog"
+          title={t('settings.general.uninstallConfirmTitle')}
+          description={t('settings.general.uninstallDesc')}
+          aria-labelledby="hi0-uninstall-confirm-title"
+          overlayClassName="hi0-macset__confirm-backdrop"
+          dragStripZIndex={4462}
+          className="hi0-macset__confirm-modal hi0-macset__confirm-dialog hi0-macset__confirm-dialog--wide hi0-macset__inline-confirm"
+          onEscapeKeyDown={(ev) => ev.preventDefault()}
+          onPointerDownOutside={(ev) => {
+            if (submitting) ev.preventDefault();
+          }}
+          onInteractOutside={(ev) => {
+            if (submitting) ev.preventDefault();
+          }}
+          onCloseAutoFocus={(ev) => {
+            ev.preventDefault();
+            triggerRef.current?.focus({ preventScroll: true });
           }}
         >
-          <m.div
-            className="hi0-macset__confirm-dialog hi0-macset__confirm-dialog--wide hi0-macset__inline-confirm"
-            initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 8, scale: 0.97 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 4, scale: 0.98 }}
-            transition={
-              reducedMotion
-                ? { duration: 0 }
-                : {
-                    default: motionTokens.spring.smooth,
-                    opacity: {
-                      duration: motionTokens.duration.fast,
-                      ease: [...motionTokens.ease.enter],
-                    },
-                  }
-            }
-          >
               <div className="hi0-macset__inline-confirm-head">
                 <span className="hi0-macset__inline-confirm-ico" aria-hidden="true">
                   <AlertTriangle size={15} />
@@ -540,9 +525,8 @@ export function UninstallSection({ disabled = false, onUninstalled }: UninstallS
                   </span>
                 </Button>
               </div>
-          </m.div>
-        </m.div>
-      </OverlayDialog>
+        </DialogContent>
+      </Dialog>
     </>
   );
 }

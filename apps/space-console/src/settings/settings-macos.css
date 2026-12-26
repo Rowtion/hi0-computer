@@ -21,9 +21,11 @@
 .hi0-macset-shell {
   --dialog-z-content: calc(var(--z-overlay-settings, 4450) + 1);
   z-index: var(--dialog-z-content);
+  bottom: var(--hi0-voice-pill-clearance, 0px);
   width: min(588px, calc(100vw - 28px));
   height: auto;
-  max-height: min(740px, calc(100vh - 64px));
+  max-height: min(740px, calc(100vh - 64px - var(--hi0-voice-pill-clearance, 0px)));
+  max-height: min(740px, calc(100dvh - 64px - var(--hi0-voice-pill-clearance, 0px)));
   padding: 0;
   border-radius: var(--radius-lg);
   overflow: hidden;
@@ -1393,8 +1395,10 @@
   }
   .hi0-macset-shell {
     width: min(920px, calc(100vw - 20px));
-    height: min(720px, calc(100vh - 136px));
-    max-height: min(720px, calc(100vh - 136px));
+    height: min(720px, calc(100vh - 136px - var(--hi0-voice-pill-clearance, 0px)));
+    height: min(720px, calc(100dvh - 136px - var(--hi0-voice-pill-clearance, 0px)));
+    max-height: min(720px, calc(100vh - 136px - var(--hi0-voice-pill-clearance, 0px)));
+    max-height: min(720px, calc(100dvh - 136px - var(--hi0-voice-pill-clearance, 0px)));
   }
   .hi0-macset {
     grid-template-columns: minmax(0, 1fr);
@@ -1582,21 +1586,22 @@
   font-size: 13px;
 }
 
-/* ── Destructive Confirmation OverlayDialog ── */
+/* ── Destructive Confirmation DialogContent ── */
 
-.hi0-macset__confirm-overlay {
+.hi0-macset__confirm-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 4460;
-  display: grid;
-  place-items: center;
-  padding: 20px;
+  --dialog-z-overlay: 4460;
+  z-index: var(--dialog-z-overlay);
   background: var(--hi0-overlay-scrim, rgb(8 11 16 / 0.45));
 }
 
 .hi0-macset__confirm-dialog {
+  --dialog-z-content: 4461;
+  z-index: var(--dialog-z-content);
   width: min(440px, calc(100vw - 32px));
   max-height: calc(100vh - 48px);
+  max-height: calc(100dvh - 48px);
   overflow-y: auto;
   border-radius: var(--radius-lg);
   border: 1px solid var(--hi0-border-strong);
