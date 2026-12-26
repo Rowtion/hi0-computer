@@ -6,6 +6,7 @@ import {
   Copy,
   ExternalLink,
   Plus,
+  Route,
   SlidersHorizontal,
   Trash2,
 } from 'lucide-react';
@@ -18,6 +19,7 @@ import {
   PasswordField,
   SegmentedControl,
   Select,
+  Switch,
 } from '../ui';
 import { useI18n, type MessageKey } from '../i18n';
 import { useCopyFeedback } from '../lib/clipboard';
@@ -967,31 +969,75 @@ export function AgentModelsSettingsSection({
     <div className="hi0-agset-compact">
       {isByokConfigured ? (
         <div className="hi0-macset__group">
-          {/* Row 1: Default Model (clean single control on right, zero cramming) */}
-          <div className="hi0-macset__row" data-setting-row="default-model">
-            <div className="hi0-macset__row-left">
-              <span className="hi0-macset__row-icon" aria-hidden="true">
-                <Bot size={18} />
-              </span>
-              <div className="hi0-macset__row-text">
-                <span className="hi0-macset__row-title">
-                  {t('settings.agent.defaultModelTitle')}
+          {/* Row 0 (Google Gemini): First-class independent Auto Model Routing switch (never disguised as a model option) */}
+          {activeProviderId === 'gemini' ? (
+            <div className="hi0-macset__row" data-setting-row="auto-model-routing">
+              <div className="hi0-macset__row-left">
+                <span className="hi0-macset__row-icon" aria-hidden="true">
+                  <Route size={18} />
                 </span>
-                <span className="hi0-macset__row-sub">
-                  {activeBrainLabel}
-                  {geminiVoiceReady ? ` · ${t('settings.agent.voiceInlineReady')}` : ''}
-                </span>
+                <div className="hi0-macset__row-text">
+                  <span className="hi0-macset__row-title">
+                    {t('settings.agent.autoRoutingTitle')}
+                  </span>
+                  <span className="hi0-macset__row-sub">
+                    {t('settings.agent.autoRoutingDesc')}
+                  </span>
+                </div>
+              </div>
+              <div className="hi0-macset__row-right">
+                <Switch
+                  label={t('settings.agent.autoRoutingTitle')}
+                  checked={isGoogleAutoRoute}
+                  onCheckedChange={(enabled) => {
+                    const nextModel = enabled
+                      ? 'auto'
+                      : concreteFallbackModel &&
+                          !['auto', 'hi0-auto', 'hi0-google-auto', 'gemini-auto'].includes(
+                            concreteFallbackModel.toLowerCase(),
+                          )
+                        ? concreteFallbackModel
+                        : 'gemini-3.5-flash';
+                    void quickSwitchManagedModel({
+                      providerId: 'gemini',
+                      model: nextModel,
+                      baseUrl: activeBrainCard?.baseUrl,
+                    }).then((res) => {
+                      if (res.ok) onChanged?.();
+                    });
+                  }}
+                />
               </div>
             </div>
-            <div className="hi0-macset__row-right">
-              <StageModelPopover
-                showEffort={false}
-                placement="bottom"
-                modelLabel={isGoogleAutoRoute ? activeBrainModel : undefined}
-                onChanged={onChanged}
-              />
+          ) : null}
+
+          {/* Row 1: Default Concrete Model (hidden while Gemini Auto Model Routing is enabled) */}
+          {!isGoogleAutoRoute ? (
+            <div className="hi0-macset__row" data-setting-row="default-model">
+              <div className="hi0-macset__row-left">
+                <span className="hi0-macset__row-icon" aria-hidden="true">
+                  <Bot size={18} />
+                </span>
+                <div className="hi0-macset__row-text">
+                  <span className="hi0-macset__row-title">
+                    {t('settings.agent.defaultModelTitle')}
+                  </span>
+                  <span className="hi0-macset__row-sub">
+                    {activeBrainLabel}
+                    {geminiVoiceReady ? ` · ${t('settings.agent.voiceInlineReady')}` : ''}
+                  </span>
+                </div>
+              </div>
+              <div className="hi0-macset__row-right">
+                <StageModelPopover
+                  showEffort={false}
+                  placement="bottom"
+                  modelLabel={activeBrainModel || undefined}
+                  onChanged={onChanged}
+                />
+              </div>
             </div>
-          </div>
+          ) : null}
 
           {/* Row 2: Reasoning Depth (appears once in Settings; suppressed in StageModelPopover above) */}
           <div className="hi0-macset__row" data-setting-row="effort-mode">

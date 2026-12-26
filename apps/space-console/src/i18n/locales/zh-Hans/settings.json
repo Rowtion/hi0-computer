@@ -197,6 +197,8 @@
   "settings.agent.revealKeyAria": "显示密钥",
   "settings.agent.concealKeyAria": "隐藏密钥",
   "settings.agent.modelLabel": "模型",
+  "settings.agent.autoRoutingTitle": "智能模型路由",
+  "settings.agent.autoRoutingDesc": "按任务复杂度自动调度快速与旗舰 Gemini 模型",
   "settings.agent.modelSearchPlaceholder": "搜索或直接输入任意模型 ID…",
   "settings.agent.fetchModels": "拉取模型",
   "settings.agent.fetchingModels": "拉取中…",

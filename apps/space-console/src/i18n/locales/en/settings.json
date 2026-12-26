@@ -197,6 +197,8 @@
   "settings.agent.revealKeyAria": "Show API key",
   "settings.agent.concealKeyAria": "Hide API key",
   "settings.agent.modelLabel": "Model",
+  "settings.agent.autoRoutingTitle": "Auto Model Routing",
+  "settings.agent.autoRoutingDesc": "Automatically routes between fast and flagship Gemini models by task complexity",
   "settings.agent.modelSearchPlaceholder": "Search or enter any model ID…",
   "settings.agent.fetchModels": "Fetch Models",
   "settings.agent.fetchingModels": "Fetching…",

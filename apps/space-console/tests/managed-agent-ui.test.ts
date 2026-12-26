@@ -3514,6 +3514,40 @@ test('SpiritOrbDock mounts StageModelPopover in panel header, clamps popover wit
   assert.match(voiceReadySettingsHtml, />Live Voice</);
   assert.doesNotMatch(voiceReadySettingsHtml, /data-action="remove-gemini-voice-key"/);
 
+  // 7. Gemini Auto Model Routing renders as an independent Switch (never as a fake "auto" dropdown model)
+  await refreshManagedStatus(async () =>
+    new Response(
+      JSON.stringify({
+        ok: true,
+        configured: true,
+        config: {
+          ...singleProviderConfig,
+          activeProvider: 'gemini',
+          model: 'auto',
+          configuredProviders: {
+            gemini: {
+              model: 'auto',
+              baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+              hasApiKey: true,
+              oauthConnected: false,
+            },
+          },
+        },
+        activeSession: null,
+        recentSessions: [],
+      }),
+      { status: 200 },
+    ),
+  );
+  const autoRouteSettingsHtml = renderToStaticMarkup(
+    React.createElement(AgentModelsSettingsSection, {
+      active: false,
+    }),
+  );
+  assert.match(autoRouteSettingsHtml, /data-setting-row="auto-model-routing"/);
+  assert.match(autoRouteSettingsHtml, /Auto Model Routing/);
+  assert.doesNotMatch(autoRouteSettingsHtml, /data-setting-row="default-model"/);
+
   resetManagedAgentStoreForTest();
 });
 
