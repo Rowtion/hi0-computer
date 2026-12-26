@@ -178,9 +178,13 @@ async function createMultiTabMockCdpServer(initialTabCount: number) {
           targets.delete(tid);
           sessionToTarget.delete(removed.sessionId);
         }
-        // Intentionally do NOT immediately emit Target.targetDestroyed so closeTab exercises
-        // its destroy-wait Target.getTargets loop and reuses the resulting target list.
         sendOk({ success: true });
+        ws.send(
+          JSON.stringify({
+            method: 'Target.targetDestroyed',
+            params: { targetId: tid },
+          }),
+        );
         return;
       }
 
@@ -378,7 +382,8 @@ test('listTabs refreshes history only for dirty tabs and lifecycle actions skip 
       'activateTab must not invoke Page.getNavigationHistory on untouched tabs',
     );
 
-    // 4. newTab with 10 open tabs invokes Page.getNavigationHistory ONLY for the new tab
+    // 4. newTab with 10 open tabs returns an in-memory snapshot (zero trailing Target.getTargets /
+    //    Page.getNavigationHistory), and the next listTabs refreshes history ONLY for the new tab.
     mock.clearCommands();
     const opened = await manager.newTab('https://example.test/brand-new');
     assert.equal(opened.ok, true);
@@ -386,16 +391,31 @@ test('listTabs refreshes history only for dirty tabs and lifecycle actions skip 
     const newTabId = opened.tab?.targetId;
     assert.ok(newTabId);
     const newTabSession = mock.targets.get(newTabId)!.sessionId;
+    assert.equal(
+      mock.getTargetsCommands().length,
+      0,
+      'newTab must not issue a trailing Target.getTargets call',
+    );
+    assert.equal(
+      mock.historyCommands().length,
+      0,
+      'newTab must not issue trailing Page.getNavigationHistory calls',
+    );
+
+    mock.clearCommands();
+    const afterNewTabList = await manager.listTabs();
+    assert.equal(afterNewTabList.ok, true);
+    assert.equal(afterNewTabList.tabs.length, 11);
     const historyAfterNewTab = mock.historyCommands();
     assert.equal(historyAfterNewTab.length, 1);
     assert.equal(
       historyAfterNewTab[0]?.sessionId,
       newTabSession,
-      'newTab must only refresh history for the newly created tab',
+      'listTabs after newTab must only refresh history for the newly created tab',
     );
 
-    // 5. closeTab with 11 open tabs invokes ZERO Page.getNavigationHistory calls and reuses
-    //    the final Target.getTargets list from its destroy-wait loop instead of calling twice.
+    // 5. closeTab with 11 open tabs invokes ZERO Page.getNavigationHistory calls and ZERO
+    //    Target.getTargets polling calls when Target.targetDestroyed arrives.
     mock.clearCommands();
     const closed = await manager.closeTab(newTabId);
     assert.equal(closed.ok, true);
@@ -407,8 +427,8 @@ test('listTabs refreshes history only for dirty tabs and lifecycle actions skip 
     );
     assert.equal(
       mock.getTargetsCommands().length,
-      1,
-      'closeTab must reuse the final Target.getTargets response from its destroy-wait loop',
+      0,
+      'closeTab must resolve via Target.targetDestroyed without Target.getTargets polling',
     );
   } finally {
     await manager.stop().catch(() => undefined);

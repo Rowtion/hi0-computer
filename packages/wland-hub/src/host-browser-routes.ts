@@ -112,6 +112,7 @@ export interface HostBrowserLike {
   clearBrowserData?(): Promise<{ ok: boolean; error?: string }>;
   setColorScheme?(theme: 'light' | 'dark'): Promise<void>;
   listTabs(): Promise<HostBrowserTabsResponse>;
+  getTabsSnapshot?(): HostBrowserTabsResponse;
   newTab(url?: string, options?: { background?: boolean }): Promise<HostBrowserTabsResponse>;
   activateTab(targetId: string): Promise<HostBrowserTabsResponse>;
   closeTab(targetId: string): Promise<HostBrowserTabsResponse>;
@@ -1350,6 +1351,14 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     ws.on('error', detach);
   };
 
+  const readTabsSnapshot = async (): Promise<HostBrowserTabsResponse | null> => {
+    if (!hostBrowser) return null;
+    if (typeof hostBrowser.getTabsSnapshot === 'function') {
+      return hostBrowser.getTabsSnapshot();
+    }
+    return hostBrowser.listTabs().catch(() => null);
+  };
+
   const tryLaunchApp = async (app: string, args?: string[]): Promise<LaunchAppResult | null> => {
     if (!isEnabled() || !hostBrowser) return null;
     const route = shouldRouteAppLaunchToHostBrowser(app, args, {
@@ -1363,7 +1372,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     if (route.url) {
       // Reuse an existing blank/new-tab page on first launch so we don't leave a dead blank tab,
       // then open any subsequent URLs as new Niri columns to the right (background for 2nd+ args).
-      const before = hostBrowser.isRunning() ? await hostBrowser.listTabs().catch(() => null) : null;
+      const before = hostBrowser.isRunning() ? await readTabsSnapshot() : null;
       const blankFirst =
         before && before.tabs.length === 1
           ? before.tabs.find(
@@ -1373,7 +1382,12 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       if (blankFirst) {
         const navRes = await hostBrowser.navigate(blankFirst.targetId || blankFirst.id, route.url);
         tabRes = navRes.ok
-          ? await hostBrowser.listTabs()
+          ? ((await readTabsSnapshot()) ?? {
+              ok: true,
+              backend: 'host-cdp',
+              activeTabId: before?.activeTabId ?? null,
+              tabs: before?.tabs ?? [],
+            })
           : {
               ok: false,
               backend: 'host-cdp',
@@ -1804,7 +1818,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
           }
           const result = await hostBrowser.navigate(tabId, checked.url);
           if (result.ok) {
-            const list = await hostBrowser.listTabs().catch(() => null);
+            const list = await readTabsSnapshot();
             setActiveSurface('host-browser', {
               forceBroadcast: true,
               running: true,
@@ -1838,7 +1852,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
             action as HostBrowserHistoryAction,
           );
           if (result.ok) {
-            const list = await hostBrowser.listTabs().catch(() => null);
+            const list = await readTabsSnapshot();
             if (list?.ok) {
               updateCachedTabs(list.tabs);
             }
