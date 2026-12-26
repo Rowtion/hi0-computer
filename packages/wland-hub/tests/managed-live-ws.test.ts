@@ -7605,4 +7605,123 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     assert.match(String(metaFrame.previewUrl), /^http:\/\/127\.0\.0\.1:59011\/preview\/earlytok\/out\/.*\.html$/);
     assert.equal('html' in metaFrame, false, 'Lightweight metadata update must omit duplicate html');
   });
+
+  it('suppresses stray empty duplicate final audio.transcript.output events so browser subtitles are not blanked', async () => {
+    const baseDir = makeTempDir('hub-dup-final');
+    const workspaceDir = makeTempDir('ws-dup-final');
+
+    let upstreamClient: WebSocket | null = null;
+    const upstreamHttp = createServer((_req, res) => {
+      res.writeHead(404);
+      res.end();
+    });
+    const upstreamWss = new WebSocketServer({ server: upstreamHttp });
+    upstreamWss.on('connection', (sock) => {
+      upstreamClient = sock;
+      sock.on('message', (raw) => {
+        const parsed = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (parsed.event_type === 'interaction.create') {
+          sock.send(
+            JSON.stringify({
+              interaction_id: 'v1_dup_final_01',
+              event_type: 'interaction.created',
+            }),
+          );
+        }
+      });
+    });
+    await new Promise<void>((resolve) => upstreamHttp.listen(0, '127.0.0.1', () => resolve()));
+    const upstreamPort = (upstreamHttp.address() as AddressInfo).port;
+    closers.push(async () => {
+      upstreamWss.close();
+      await new Promise<void>((resolve) => upstreamHttp.close(() => resolve()));
+    });
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+      initialControlLocked: false,
+      hostBrowser: null,
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyDupFinalGuardTest_01',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const browserMsgs: Record<string, unknown>[] = [];
+    const clientWs = new WebSocket(`ws://127.0.0.1:${hub.port}/api/managed/live`, {
+      headers: {
+        Origin: `http://127.0.0.1:${hub.port}`,
+        Authorization: `Bearer ${hub.sessionToken}`,
+      },
+    });
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+    clientWs.on('message', (d, isBinary) => {
+      if (isBinary) return;
+      browserMsgs.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>);
+    });
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.ready') && Boolean(upstreamClient),
+      2_000,
+      'live.ready',
+    );
+
+    // Turn 1: normal assistant output transcript finalized once
+    upstreamClient!.send(
+      JSON.stringify({ event_type: 'output.transcript.start', transcript_id: 'tr_dup_1', source: 'model' }),
+    );
+    upstreamClient!.send(
+      JSON.stringify({ event_type: 'output.transcript.delta', transcript_id: 'tr_dup_1', text: 'Here is your answer.' }),
+    );
+    upstreamClient!.send(
+      JSON.stringify({ event_type: 'output.transcript.stop', transcript_id: 'tr_dup_1' }),
+    );
+
+    // Stray duplicate empty final for the already-finalized queryId (no delta -> rollingOutputByQuery has no entry)
+    upstreamClient!.send(
+      JSON.stringify({ event_type: 'output.transcript.start', transcript_id: 'tr_dup_1', source: 'model' }),
+    );
+    upstreamClient!.send(
+      JSON.stringify({ event_type: 'output.transcript.stop', transcript_id: 'tr_dup_1' }),
+    );
+
+    // Turn 2: subsequent normal turn used as a deterministic fence
+    upstreamClient!.send(
+      JSON.stringify({ event_type: 'output.transcript.start', transcript_id: 'tr_next_2', source: 'model' }),
+    );
+    upstreamClient!.send(
+      JSON.stringify({ event_type: 'output.transcript.delta', transcript_id: 'tr_next_2', text: 'Follow-up reply.' }),
+    );
+    upstreamClient!.send(
+      JSON.stringify({ event_type: 'output.transcript.stop', transcript_id: 'tr_next_2' }),
+    );
+
+    await waitForCondition(
+      () =>
+        browserMsgs.some(
+          (m) => m.type === 'transcript.output' && m.queryId === 'tr_next_2' && m.final === true,
+        ),
+      2_000,
+      'second turn final transcript.output',
+    );
+
+    const dupQueryFinals = browserMsgs.filter(
+      (m) => m.type === 'transcript.output' && m.queryId === 'tr_dup_1' && m.final === true,
+    );
+    assert.equal(dupQueryFinals.length, 1, 'Duplicate empty final must not emit a second transcript.output frame');
+    assert.equal(dupQueryFinals[0]!.text, 'Here is your answer.');
+
+    const blankFinals = browserMsgs.filter(
+      (m) => m.type === 'transcript.output' && m.final === true && m.text === '',
+    );
+    assert.equal(blankFinals.length, 0, 'Hub must never send a blank final transcript.output frame');
+  });
 });

@@ -3162,6 +3162,9 @@ export function createManagedLiveWebSocketController(
         case 'audio.transcript.output': {
           const qid = ev.queryId ?? 'default';
           let state = rollingOutputByQuery.get(qid);
+          if (!state && ev.final && !ev.delta) {
+            return;
+          }
           if (!state) {
             state = {
               redactor: new StreamingSecretRedactor(),
