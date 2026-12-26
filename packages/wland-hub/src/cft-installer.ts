@@ -7,17 +7,14 @@ import {
   readdirSync,
   renameSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, posix, win32 } from 'node:path';
 import { promisify } from 'node:util';
 import {
-  computeFileSha256,
-  downloadParallelRanges,
-  downloadSingleStream,
-  type DownloadProgressInfo,
+  ChecksumMismatchError,
+  downloadVerifiedFile,
 } from './download-manager.js';
 
 const execFileAsync = promisify(execFile);
@@ -445,8 +442,8 @@ export class CftInstaller implements CftInstallerLike {
     });
     const cleanFallbackBase = this.fallbackMirrorBaseUrl?.replace(/\/+$/, '') || null;
 
+    const validUrls: string[] = [];
     let lastError = 'No download URLs configured for Chrome for Testing';
-    let downloadedFrom: string | null = null;
 
     for (const url of urls) {
       if (!isAllowedCftUrl(url, this.allowedHosts)) {
@@ -464,86 +461,54 @@ export class CftInstaller implements CftInstallerLike {
         continue;
       }
 
-      this.update({
-        phase: 'downloading',
-        sourceUrl: url,
-        downloadedBytes: 0,
-        totalBytes: 0,
-        percent: 0,
-        speedBps: 0,
-        error: null,
-      });
+      validUrls.push(url);
+    }
 
+    let downloadedFrom: string | null = null;
+    if (validUrls.length > 0) {
       try {
-        const validateRedirectUrl = (nextUrl: string) => isAllowedCftUrl(nextUrl, this.allowedHosts);
-        const onProgress = (info: DownloadProgressInfo) => {
-          const pct =
-            info.totalBytes > 0
-              ? Math.min(99, Math.round((info.downloadedBytes / info.totalBytes) * 100))
-              : 0;
-          this.update({
-            phase: 'downloading',
-            downloadedBytes: info.downloadedBytes,
-            totalBytes: info.totalBytes,
-            percent: pct,
-            speedBps: info.speedBps,
-          });
-        };
-
-        let inlineSha256: string | undefined;
-        let inlineDownloadedBytes = 0;
-
-        const parallelRes = await downloadParallelRanges({
-          url,
+        const result = await downloadVerifiedFile({
+          urls: validUrls,
           destPath: zipPath,
+          expectedSha256: expectedSha,
           fetchFn: this.fetchFn,
           stallTimeoutMs: this.stallTimeoutMs,
-          minParallelBytes: this.minParallelBytes,
-          chunkSizeBytes: this.chunkSizeBytes,
-          concurrency: this.parallelConcurrency,
-          maxChunkRetries: 6,
-          validateRedirectUrl,
-          onProgress,
+          resume: true,
+          validateRedirectUrl: (nextUrl) => isAllowedCftUrl(nextUrl, this.allowedHosts),
+          parallel: {
+            minParallelBytes: this.minParallelBytes,
+            chunkSizeBytes: this.chunkSizeBytes,
+            concurrency: this.parallelConcurrency,
+            maxChunkRetries: 6,
+          },
+          label: `Chrome for Testing ${this.version}`,
+          onSourceSelected: ({ url }) =>
+            this.update({
+              phase: 'downloading',
+              sourceUrl: url,
+              downloadedBytes: 0,
+              totalBytes: 0,
+              percent: 0,
+              speedBps: 0,
+              error: null,
+            }),
+          onProgress: ({ downloadedBytes, totalBytes, percent, speedBps }) =>
+            this.update({
+              phase: 'downloading',
+              downloadedBytes,
+              totalBytes,
+              percent,
+              speedBps,
+            }),
+          onVerifying: () => this.update({ phase: 'verifying', percent: 99 }),
         });
-
-        if (parallelRes.completed) {
-          inlineSha256 = parallelRes.sha256;
-          inlineDownloadedBytes = parallelRes.downloadedBytes;
-        } else {
-          const streamRes = await downloadSingleStream({
-            url,
-            destPath: zipPath,
-            fetchFn: this.fetchFn,
-            stallTimeoutMs: this.stallTimeoutMs,
-            resume: true,
-            validateRedirectUrl,
-            onProgress,
-          });
-          inlineSha256 = streamRes.sha256;
-          inlineDownloadedBytes = streamRes.downloadedBytes;
-        }
-
-        if (expectedSha) {
-          this.update({ phase: 'verifying', percent: 99 });
-          const actualSha =
-            inlineSha256 && statSync(zipPath).size === inlineDownloadedBytes
-              ? inlineSha256
-              : await computeFileSha256(zipPath);
-          if (actualSha !== expectedSha) {
-            rmSync(zipPath, { force: true });
-            rmSync(chunksMetaPath, { force: true });
-            lastError = `SHA-256 mismatch from ${url}: expected ${expectedSha}, got ${actualSha}`;
-            continue;
-          }
-        }
-
-        rmSync(chunksMetaPath, { force: true });
-        downloadedFrom = url;
-        break;
+        downloadedFrom = result.sourceUrl ?? validUrls[0] ?? null;
       } catch (err) {
-        rmSync(zipPath, { force: true });
-        rmSync(chunksMetaPath, { force: true });
-        lastError = `${url}: ${err instanceof Error ? err.message : String(err)}`;
+        if (err instanceof ChecksumMismatchError) {
+          lastError = `SHA-256 mismatch from ${err.url}: expected ${err.expected}, got ${err.actual}`;
+        } else {
+          lastError = err instanceof Error ? err.message : String(err);
+        }
       }
     }
 

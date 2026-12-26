@@ -9,8 +9,10 @@ import test from 'node:test';
 import {
   computeDownloadProgress,
   computeFileSha256,
+  createHttpsReleaseUrlValidator,
   downloadParallelRanges,
   downloadSingleStream,
+  DownloadStaleError,
   downloadVerifiedFile,
   type DownloadProgressMetrics,
 } from '../src/download-manager.js';
@@ -1154,6 +1156,110 @@ test('downloadVerifiedFile skips computeFileSha256 on fresh parallel downloads a
     assert.equal(diskSha, expectedSha);
     assert.equal(readStreamCalls.length, 1);
     assert.equal(readStreamCalls[0]?.highWaterMark, 1024 * 1024);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('createHttpsReleaseUrlValidator enforces HTTPS, rejects credentials, and checks shared hosts and GitHub release path', () => {
+  const isAllowed = createHttpsReleaseUrlValidator(/^\/apple\/container\/releases\/download\//i);
+
+  assert.equal(isAllowed('https://dl.hi0.app/deps/apple-container/container.pkg'), true);
+  assert.equal(isAllowed('https://objects.githubusercontent.com/some-blob'), true);
+  assert.equal(isAllowed('https://release-assets.githubusercontent.com/some-asset'), true);
+  assert.equal(
+    isAllowed('https://github.com/apple/container/releases/download/1.7.1/container.pkg'),
+    true,
+  );
+  assert.equal(
+    isAllowed('https://GITHUB.COM/Apple/Container/Releases/Download/1.7.1/container.pkg'),
+    true,
+  );
+
+  // Reject non-HTTPS, credentials, wrong GitHub repo, arbitrary hosts, and invalid URLs
+  assert.equal(isAllowed('http://dl.hi0.app/deps/container.pkg'), false);
+  assert.equal(isAllowed('https://user:pass@dl.hi0.app/deps/container.pkg'), false);
+  assert.equal(isAllowed('https://github.com/other/repo/releases/download/1.0/x.pkg'), false);
+  assert.equal(isAllowed('https://evil.example/container.pkg'), false);
+  assert.equal(isAllowed('not-a-url'), false);
+});
+
+test('downloadVerifiedFile supports nullable expectedSha256, auto-resume with preservePartOnError, and isStale cancellation', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-dm-extended-'));
+  try {
+    // 1. Nullable expectedSha256 downloads without invoking onVerifying
+    const payload = Buffer.from('unpinned-download-payload-bytes');
+    let verifyCalled = false;
+    const unpinnedDest = join(dir, 'unpinned.zip');
+    const unpinnedRes = await downloadVerifiedFile({
+      urls: ['https://mirror.example/unpinned.zip'],
+      destPath: unpinnedDest,
+      expectedSha256: null,
+      fetchFn: async () => makeByteResponse(payload),
+      onVerifying: () => {
+        verifyCalled = true;
+      },
+    });
+    assert.equal(verifyCalled, false);
+    assert.equal(unpinnedRes.fromCache, false);
+    assert.equal(unpinnedRes.sizeBytes, payload.length);
+    assert.deepEqual(readFileSync(unpinnedDest), payload);
+
+    // 2. Auto-resume recovers from truncated first stream using HTTP Range and preserves .part on failure
+    const fullPayload = Buffer.from('0123456789abcdef'.repeat(32));
+    const fullSha = sha256Hex(fullPayload);
+    const resumeDest = join(dir, 'resumable.tar');
+    let attempts = 0;
+    const resumeRes = await downloadVerifiedFile({
+      urls: ['https://mirror.example/resumable.tar'],
+      destPath: resumeDest,
+      expectedSha256: fullSha,
+      expectedSizeBytes: fullPayload.length,
+      resume: true,
+      maxUrlAutoResumes: 3,
+      preservePartOnError: true,
+      fetchFn: async (_input, init) => {
+        attempts += 1;
+        const range = (init?.headers as Record<string, string> | undefined)?.Range;
+        if (attempts === 1) {
+          const half = fullPayload.subarray(0, 128);
+          return new Response(half, {
+            status: 200,
+            headers: { 'content-length': String(fullPayload.length) },
+          });
+        }
+        assert.equal(range, 'bytes=128-');
+        const rest = fullPayload.subarray(128);
+        return new Response(rest, {
+          status: 206,
+          headers: {
+            'content-length': String(rest.length),
+            'content-range': `bytes 128-${fullPayload.length - 1}/${fullPayload.length}`,
+          },
+        });
+      },
+    });
+    assert.equal(attempts, 2);
+    assert.equal(resumeRes.sha256, fullSha);
+    assert.deepEqual(readFileSync(resumeDest), fullPayload);
+
+    // 3. isStale aborts cleanly with DownloadStaleError before network fetch
+    let staleFetched = false;
+    await assert.rejects(
+      () =>
+        downloadVerifiedFile({
+          urls: ['https://mirror.example/stale.bin'],
+          destPath: join(dir, 'stale.bin'),
+          expectedSha256: fullSha,
+          isStale: () => true,
+          fetchFn: async () => {
+            staleFetched = true;
+            return makeByteResponse(fullPayload);
+          },
+        }),
+      (err: unknown) => err instanceof DownloadStaleError,
+    );
+    assert.equal(staleFetched, false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
