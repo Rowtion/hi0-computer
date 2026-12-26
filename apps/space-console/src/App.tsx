@@ -5680,6 +5680,7 @@ export function App() {
           (browserCanvasSummary.tabCount > 0 && !browserCanvasSummary.minimized) ||
           browserCanvasSummary.overviewActive ||
           Boolean(spatialTaskWindowData) ||
+          Boolean(activeArtifactWorkbench) ||
           Boolean(quickLookPath) ||
           settingsOpen ||
           launcherOpen ||

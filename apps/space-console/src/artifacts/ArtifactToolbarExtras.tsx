@@ -22,6 +22,7 @@ import {
 import { useEffect, useRef, useState } from 'react';
 import { useI18n, useI18nNamespace } from '../i18n';
 import { useCopyFeedback } from '../lib/clipboard';
+import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { ChromeButton, Select, ToggleButton } from '../ui';
 import {
   getArtifactExportUrl,
@@ -86,6 +87,16 @@ export function ArtifactToolbarExtras({
   const latestVersion = versions[versions.length - 1]?.n ?? 1;
   const activeVersion = selectedVersion ?? latestVersion;
 
+  useEscapeLayer(
+    menuOpen || versionMenuOpen,
+    ESCAPE_LAYER_PRIORITY.ARTIFACT_INSPECTOR + 2,
+    () => {
+      setMenuOpen(false);
+      setVersionMenuOpen(false);
+      return true;
+    },
+  );
+
   useEffect(() => {
     if (!menuOpen && !versionMenuOpen) return;
     const onPointerDown = (ev: PointerEvent) => {
@@ -94,18 +105,9 @@ export function ArtifactToolbarExtras({
         setVersionMenuOpen(false);
       }
     };
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') {
-        ev.stopPropagation();
-        setMenuOpen(false);
-        setVersionMenuOpen(false);
-      }
-    };
     window.addEventListener('pointerdown', onPointerDown, true);
-    window.addEventListener('keydown', onKeyDown, true);
     return () => {
       window.removeEventListener('pointerdown', onPointerDown, true);
-      window.removeEventListener('keydown', onKeyDown, true);
     };
   }, [menuOpen, versionMenuOpen]);
 
@@ -156,35 +158,33 @@ export function ArtifactToolbarExtras({
             >
               <div className="hi0-art-menu-section">
                 <div className="hi0-art-menu-label">{t('artifact.versions')}</div>
-                <ChromeButton
-                  role="menuitemradio"
-                  aria-checked={selectedVersion === null}
-                  className="hi0-art-menu-item"
-                  data-active={selectedVersion === null ? 'true' : 'false'}
-                  onClick={() => {
-                    onSelectVersion(null);
-                    setVersionMenuOpen(false);
-                  }}
-                >
-                  <span>{`${t('artifact.latest')} (v${latestVersion})`}</span>
-                </ChromeButton>
-                {[...versions].reverse().map((v) => (
-                  <ChromeButton
-                    key={v.n}
-                    role="menuitemradio"
-                    aria-checked={selectedVersion === v.n}
-                    className="hi0-art-menu-item"
-                    data-active={selectedVersion === v.n ? 'true' : 'false'}
-                    onClick={() => {
-                      onSelectVersion(v.n);
-                      setVersionMenuOpen(false);
-                    }}
-                  >
-                    <span className="tabular-nums">
-                      {v.label ? `v${v.n} · ${v.label.slice(0, 22)}` : `v${v.n}`}
-                    </span>
-                  </ChromeButton>
-                ))}
+                {[...versions].reverse().map((v) => {
+                  const isLatest = v.n === latestVersion;
+                  const checked = isLatest
+                    ? selectedVersion === null || selectedVersion === v.n
+                    : selectedVersion === v.n;
+                  const baseLabel = isLatest
+                    ? `v${v.n} · ${t('artifact.latest')}`
+                    : v.label
+                      ? `v${v.n} · ${v.label.slice(0, 22)}`
+                      : `v${v.n}`;
+                  return (
+                    <ChromeButton
+                      key={v.n}
+                      role="menuitemradio"
+                      aria-checked={checked}
+                      className="hi0-art-menu-item"
+                      data-active={checked ? 'true' : 'false'}
+                      title={v.label || `v${v.n}`}
+                      onClick={() => {
+                        onSelectVersion(isLatest ? null : v.n);
+                        setVersionMenuOpen(false);
+                      }}
+                    >
+                      <span className="tabular-nums">{baseLabel}</span>
+                    </ChromeButton>
+                  );
+                })}
               </div>
               <div className="hi0-art-menu-divider" />
               <div className="hi0-art-menu-section">

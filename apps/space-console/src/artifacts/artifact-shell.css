@@ -723,13 +723,13 @@
   display: flex;
   align-items: stretch;
   justify-content: center;
-  padding: 20px 24px 108px;
+  padding: 20px 72px 108px;
   background: color-mix(in oklab, var(--hi0-canvas) 72%, transparent);
 }
 
 @media (max-height: 760px) {
   .hi0-art-workbench-backdrop {
-    padding: 14px 20px 92px;
+    padding: 14px 68px 92px;
   }
 }
 

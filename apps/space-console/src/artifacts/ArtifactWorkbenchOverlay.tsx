@@ -107,7 +107,7 @@ export function ArtifactWorkbenchOverlay({
   const title = session.detail?.artifact.title || initialTitle || artifactId;
   const previewUrl = session.effectivePreviewUrl;
   const pinned = Boolean(session.detail?.artifact.pinned);
-  const useOverlayInspector = bodyWidth < 1080 || session.viewport !== 'full';
+  const useOverlayInspector = bodyWidth < 1180 || session.viewport !== 'full';
 
   // Adapt the outer workbench shell width cleanly when switching Tablet (768px) or Mobile (400px) presets
   const shellMaxWidth =
@@ -130,7 +130,17 @@ export function ArtifactWorkbenchOverlay({
       animate={{ opacity: 1 }}
       exit={{ opacity: 0 }}
       transition={{ duration: 0.16 }}
-      onClick={onClose}
+      onClick={(ev) => {
+        if (ev.target !== ev.currentTarget) return;
+        // Never dismiss the Workbench when clicking inside the bottom Spirit Orb rail
+        // or the top-left ActivitySidebar trigger zone (even if a hover satellite just faded).
+        if (typeof window !== 'undefined') {
+          const bottomSafeBand = window.innerHeight <= 760 ? 96 : 112;
+          if (ev.clientY >= window.innerHeight - bottomSafeBand) return;
+          if (ev.clientX <= 72 && ev.clientY <= 72) return;
+        }
+        onClose();
+      }}
     >
       <m.section
         className="hi0-art-workbench-shell"

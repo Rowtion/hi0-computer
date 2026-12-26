@@ -61,6 +61,16 @@ export function ArtifactInspectorDrawer({
   useI18nNamespace('artifacts');
   const [tab, setTab] = useState<ArtifactInspectorTab>(initialTab);
 
+  useEffect(() => {
+    setTab(initialTab);
+  }, [initialTab]);
+
+  useEffect(() => {
+    if (pendingAnchor) {
+      setTab('comments');
+    }
+  }, [pendingAnchor]);
+
   useEscapeLayer(
     true,
     ESCAPE_LAYER_PRIORITY.ARTIFACT_INSPECTOR,
