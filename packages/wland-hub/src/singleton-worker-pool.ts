@@ -34,6 +34,25 @@ export function copyToTransferableBuffer(src: Uint8Array): ArrayBuffer {
   return copy.buffer;
 }
 
+export function resolveHubWorkerUrl(scriptName: string, overrideUrl?: URL): URL | null {
+  if (overrideUrl) {
+    return overrideUrl;
+  }
+  try {
+    const sibling = new URL(`./${scriptName}`, import.meta.url);
+    if (existsSync(fileURLToPath(sibling))) {
+      return sibling;
+    }
+    const compiled = new URL(`../dist/${scriptName}`, import.meta.url);
+    if (existsSync(fileURLToPath(compiled))) {
+      return compiled;
+    }
+  } catch {
+    // Ignore non-file URLs
+  }
+  return null;
+}
+
 export function createSingletonWorkerPool<TReply extends WorkerReplyBase, TResult>(
   options: SingletonWorkerPoolOptions<TReply, TResult>,
 ): SingletonWorkerPool<TResult> {
@@ -55,22 +74,7 @@ export function createSingletonWorkerPool<TReply extends WorkerReplyBase, TResul
   >();
 
   function resolveWorkerUrl(): URL | null {
-    if (options.workerUrl) {
-      return options.workerUrl;
-    }
-    try {
-      const sibling = new URL(`./${scriptName}`, import.meta.url);
-      if (existsSync(fileURLToPath(sibling))) {
-        return sibling;
-      }
-      const compiled = new URL(`../dist/${scriptName}`, import.meta.url);
-      if (existsSync(fileURLToPath(compiled))) {
-        return compiled;
-      }
-    } catch {
-      // Ignore non-file URLs
-    }
-    return null;
+    return resolveHubWorkerUrl(scriptName, options.workerUrl);
   }
 
   function teardown(err?: Error): void {
