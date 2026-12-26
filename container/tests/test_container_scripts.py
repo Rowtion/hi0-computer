@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import re
@@ -5,6 +6,8 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -855,6 +858,383 @@ class TestContainerScriptsHardening(unittest.TestCase):
                 (os.path.join(src_dir, "settings.ini"), 1000, 1000),
                 chowned,
             )
+
+    def test_containerfile_preseeds_wsl_ldconfig_and_guard_refuses_symlinks(
+        self,
+    ) -> None:
+        with open(CONTAINERFILE, encoding="utf-8") as f:
+            content = f.read()
+
+        conf_path = "/etc/ld.so.conf.d/hi0-wsl-gpu.conf"
+        self.assertIn(conf_path, content)
+        self.assertIn(f"printf '%s\\n' '/usr/lib/wsl/lib' > {conf_path}", content)
+        self.assertIn(f"chown root:root {conf_path}", content)
+        self.assertIn(f"chmod 0644 {conf_path}", content)
+        conf_idx = content.index(f"chmod 0644 {conf_path}")
+        ldconfig_match = re.search(r"&&\s+ldconfig\b", content[conf_idx:])
+        self.assertIsNotNone(
+            ldconfig_match,
+            "Containerfile must run ldconfig after pre-seeding hi0-wsl-gpu.conf",
+        )
+
+        # Fresh pre-seeded conf + newer cache skips ldconfig; symlink conf is refused
+        with tempfile.TemporaryDirectory() as tmp:
+            real_tmp = os.path.realpath(tmp)
+            wsl_lib = os.path.join(real_tmp, "wsl-lib")
+            conf_file = os.path.join(real_tmp, "hi0-wsl-gpu.conf")
+            cache_file = os.path.join(real_tmp, "ld.so.cache")
+            os.makedirs(wsl_lib, exist_ok=True)
+            with open(conf_file, "w", encoding="utf-8") as cf:
+                cf.write(f"{wsl_lib}\n")
+            with open(cache_file, "wb") as caf:
+                caf.write(b"preseeded-cache")
+            os.utime(wsl_lib, (1_700_000_000, 1_700_000_000))
+            os.utime(conf_file, (1_700_000_000, 1_700_000_000))
+            os.utime(cache_file, (1_700_000_100, 1_700_000_100))
+
+            with mock.patch.object(boot_setup.subprocess, "run") as mock_run:
+                ran = boot_setup.ensure_wsl_ldconfig(
+                    wsl_lib=wsl_lib,
+                    conf_file=conf_file,
+                    cache_file=cache_file,
+                )
+                self.assertFalse(ran)
+                mock_run.assert_not_called()
+
+            # Symlinked conf_file must never overwrite its target
+            victim = os.path.join(real_tmp, "victim.txt")
+            with open(victim, "w", encoding="utf-8") as vf:
+                vf.write("DO_NOT_TOUCH")
+            sym_conf = os.path.join(real_tmp, "sym-gpu.conf")
+            os.symlink(victim, sym_conf)
+            with mock.patch.object(boot_setup.subprocess, "run") as mock_run:
+                mock_run.return_value = subprocess.CompletedProcess([], 0)
+                boot_setup.ensure_wsl_ldconfig(
+                    wsl_lib=wsl_lib,
+                    conf_file=sym_conf,
+                    cache_file=cache_file,
+                )
+            with open(victim, encoding="utf-8") as vf:
+                self.assertEqual(vf.read(), "DO_NOT_TOUCH")
+
+    def test_boot_setup_main_overlaps_and_joins_ldconfig_thread(self) -> None:
+        # Case A: ldconfig runs on a worker thread overlapping setup_wsl_mounts and is joined
+        main_tid = threading.get_ident()
+        ld_started = threading.Event()
+        allow_ld_finish = threading.Event()
+        ld_finished = threading.Event()
+        ld_thread_ids: list[int] = []
+        overlapped = False
+
+        def _fake_ldconfig() -> bool:
+            ld_thread_ids.append(threading.get_ident())
+            ld_started.set()
+            allow_ld_finish.wait(timeout=5.0)
+            time.sleep(0.03)
+            ld_finished.set()
+            return True
+
+        def _fake_mounts() -> None:
+            nonlocal overlapped
+            overlapped = ld_started.wait(timeout=5.0)
+            allow_ld_finish.set()
+
+        with (
+            mock.patch.object(
+                boot_setup, "ensure_wsl_ldconfig", side_effect=_fake_ldconfig
+            ),
+            mock.patch.object(boot_setup, "setup_wsl_mounts", side_effect=_fake_mounts),
+            mock.patch.object(boot_setup, "setup_filesystem"),
+            mock.patch.object(boot_setup, "align_workspace_groups_and_permissions"),
+            mock.patch.object(boot_setup, "detect_gpu_and_write_json"),
+            mock.patch.object(boot_setup, "stage_launcher_token"),
+        ):
+            boot_setup.main()
+
+        self.assertTrue(overlapped, "ensure_wsl_ldconfig must overlap setup_wsl_mounts")
+        self.assertEqual(len(ld_thread_ids), 1)
+        self.assertNotEqual(ld_thread_ids[0], main_tid)
+        self.assertTrue(
+            ld_finished.is_set(),
+            "boot_setup.main() must join the ldconfig thread before returning",
+        )
+
+        # Case B: fatal SystemExit in setup_wsl_mounts still joins the ldconfig thread
+        fail_ld_finished = threading.Event()
+
+        def _slow_ldconfig() -> bool:
+            time.sleep(0.05)
+            fail_ld_finished.set()
+            return True
+
+        with (
+            mock.patch.object(
+                boot_setup, "ensure_wsl_ldconfig", side_effect=_slow_ldconfig
+            ),
+            mock.patch.object(
+                boot_setup, "setup_wsl_mounts", side_effect=SystemExit(1)
+            ),
+            mock.patch.object(boot_setup, "setup_filesystem"),
+            mock.patch.object(boot_setup, "align_workspace_groups_and_permissions"),
+            mock.patch.object(boot_setup, "detect_gpu_and_write_json"),
+            mock.patch.object(boot_setup, "stage_launcher_token"),
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                boot_setup.main()
+            self.assertEqual(ctx.exception.code, 1)
+
+        self.assertTrue(
+            fail_ld_finished.is_set(),
+            "boot_setup.main() must join ldconfig thread in finally on SystemExit",
+        )
+
+    def test_wsl_mountinfo_parsing_and_umount_skip_or_fallback(self) -> None:
+        self.assertEqual(
+            boot_setup._unescape_mountinfo_path(r"/mnt/my\040dir\011tab\134040"),
+            "/mnt/my dir\ttab\\040",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            real_tmp = os.path.realpath(tmp)
+            ws_dir = os.path.join(real_tmp, "workspace")
+            proj_dir = os.path.join(real_tmp, "projects")
+            mountinfo = os.path.join(real_tmp, "mountinfo")
+            escaped_dir = os.path.join(proj_dir, "my proj").replace(" ", r"\040")
+
+            # Clean mountinfo: neither workspace nor projects mounted -> 0 umount calls
+            with open(mountinfo, "w", encoding="utf-8") as mf:
+                mf.write(
+                    "22 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n"
+                    f"23 22 0:9 / {escaped_dir} rw - drvfs C:\\\\x rw\n"
+                )
+            parsed = boot_setup._read_mounted_targets(mountinfo)
+            self.assertIsNotNone(parsed)
+            assert parsed is not None
+            self.assertIn("/", parsed)
+            self.assertIn(os.path.join(proj_dir, "my proj"), parsed)
+
+            projects_payload = json.dumps(
+                [
+                    {"winPath": r"C:\work\alpha", "mountName": "alpha"},
+                    {"winPath": r"C:\work\beta", "mountName": "beta", "readOnly": True},
+                ]
+            ).encode("utf-8")
+            env = {
+                "HI0_WSL_MODE": "1",
+                "HI0_MOUNT_WORKSPACE_B64": base64.b64encode(rb"C:\work\ws").decode(
+                    "ascii"
+                ),
+                "HI0_MOUNT_PROJECTS_B64": base64.b64encode(projects_payload).decode(
+                    "ascii"
+                ),
+            }
+
+            cmds: list[list[str]] = []
+
+            def _record_run(
+                cmd: list[str], **_kwargs: object
+            ) -> subprocess.CompletedProcess[bytes]:
+                cmds.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch.object(
+                    boot_setup.subprocess, "run", side_effect=_record_run
+                ),
+            ):
+                boot_setup.setup_wsl_mounts(
+                    mountinfo_path=mountinfo,
+                    workspace_dir=ws_dir,
+                    projects_dir=proj_dir,
+                )
+
+            umount_cmds = [c for c in cmds if c[0] == "umount"]
+            mount_cmds = [c for c in cmds if c[0] == "mount"]
+            self.assertEqual(umount_cmds, [])
+            self.assertEqual(len(mount_cmds), 3)
+
+            # Active mounts in mountinfo: only mounted targets get umounted
+            alpha_target = os.path.join(proj_dir, "alpha")
+            with open(mountinfo, "w", encoding="utf-8") as mf:
+                mf.write(
+                    f"30 22 0:10 / {ws_dir} rw - drvfs C:\\\\work\\\\ws rw\n"
+                    f"31 22 0:11 / {alpha_target} rw - drvfs C:\\\\work\\\\alpha rw\n"
+                )
+            cmds.clear()
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch.object(
+                    boot_setup.subprocess, "run", side_effect=_record_run
+                ),
+            ):
+                boot_setup.setup_wsl_mounts(
+                    mountinfo_path=mountinfo,
+                    workspace_dir=ws_dir,
+                    projects_dir=proj_dir,
+                )
+
+            umount_targets = {c[1] for c in cmds if c[0] == "umount"}
+            self.assertEqual(umount_targets, {ws_dir, alpha_target})
+
+            # Unreadable/missing mountinfo falls back to unconditional umount
+            cmds.clear()
+            missing_mountinfo = os.path.join(real_tmp, "no-such-mountinfo")
+            self.assertIsNone(boot_setup._read_mounted_targets(missing_mountinfo))
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch.object(
+                    boot_setup.subprocess, "run", side_effect=_record_run
+                ),
+            ):
+                boot_setup.setup_wsl_mounts(
+                    mountinfo_path=missing_mountinfo,
+                    workspace_dir=ws_dir,
+                    projects_dir=proj_dir,
+                )
+
+            beta_target = os.path.join(proj_dir, "beta")
+            fallback_umounts = {c[1] for c in cmds if c[0] == "umount"}
+            self.assertEqual(fallback_umounts, {ws_dir, alpha_target, beta_target})
+
+    def test_wsl_mounts_bounded_parallel_dedup_fallback_and_error_semantics(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            real_tmp = os.path.realpath(tmp)
+            ws_dir = os.path.join(real_tmp, "workspace")
+            proj_dir = os.path.join(real_tmp, "projects")
+            mountinfo = os.path.join(real_tmp, "mountinfo")
+            with open(mountinfo, "w", encoding="utf-8") as mf:
+                mf.write("22 1 8:1 / / rw - ext4 /dev/sda1 rw\n")
+
+            os.makedirs(proj_dir, exist_ok=True)
+            outside = os.path.join(real_tmp, "outside")
+            os.makedirs(outside, exist_ok=True)
+            os.symlink(outside, os.path.join(proj_dir, "symlinked"))
+
+            projects_payload = json.dumps(
+                [
+                    {"winPath": r"C:\p\one", "mountName": "one"},
+                    {"winPath": r"C:\p\one-dup", "mountName": "one"},
+                    {"winPath": r"C:\p\two", "mountName": "two", "readOnly": True},
+                    {"winPath": r"C:\p\three", "mountName": "three"},
+                    {"winPath": r"C:\p\four", "mountName": "four"},
+                    {"winPath": r"C:\p\five", "mountName": "five"},
+                    {"winPath": r"C:\p\bad1", "mountName": "../escape"},
+                    {"winPath": r"C:\p\bad2", "mountName": ".."},
+                    {"winPath": r"C:\p\sym", "mountName": "symlinked"},
+                ]
+            ).encode("utf-8")
+            env = {
+                "HI0_WSL_MODE": "1",
+                "HI0_MOUNT_WORKSPACE_WIN": r"C:\p\workspace",
+                "HI0_MOUNT_PROJECTS_B64": base64.b64encode(projects_payload).decode(
+                    "ascii"
+                ),
+            }
+
+            lock = threading.Lock()
+            active = 0
+            peak = 0
+            mount_calls: list[list[str]] = []
+
+            def _parallel_run(
+                cmd: list[str], **_kwargs: object
+            ) -> subprocess.CompletedProcess[bytes]:
+                nonlocal active, peak
+                with lock:
+                    mount_calls.append(list(cmd))
+                    active += 1
+                    peak = max(peak, active)
+                try:
+                    time.sleep(0.04)
+                    # Project "two" fails metadata mount, succeeds on fallback
+                    if (
+                        cmd[0] == "mount"
+                        and cmd[4].endswith("two")
+                        and "metadata," in cmd[6]
+                    ):
+                        return subprocess.CompletedProcess(cmd, 32)
+                    # Project "five" fails both metadata and fallback (non-fatal)
+                    if cmd[0] == "mount" and cmd[4].endswith("five"):
+                        return subprocess.CompletedProcess(cmd, 32)
+                    return subprocess.CompletedProcess(cmd, 0)
+                finally:
+                    with lock:
+                        active -= 1
+
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch.object(
+                    boot_setup.subprocess, "run", side_effect=_parallel_run
+                ),
+            ):
+                boot_setup.setup_wsl_mounts(
+                    mountinfo_path=mountinfo,
+                    workspace_dir=ws_dir,
+                    projects_dir=proj_dir,
+                    max_workers=3,
+                )
+
+            self.assertGreater(peak, 1, "drvfs mounts must execute concurrently")
+            self.assertLessEqual(peak, 3, "drvfs mount concurrency must be bounded")
+
+            # Verify deduplication (only C:\p\one, never C:\p\one-dup), no invalid/symlink targets
+            mounted_sources = [c[3] for c in mount_calls if c[0] == "mount"]
+            self.assertIn(r"C:\p\one", mounted_sources)
+            self.assertNotIn(r"C:\p\one-dup", mounted_sources)
+            self.assertNotIn(r"C:\p\bad1", mounted_sources)
+            self.assertNotIn(r"C:\p\bad2", mounted_sources)
+            self.assertNotIn(r"C:\p\sym", mounted_sources)
+
+            # Verify fallback options preserved for readOnly project "two"
+            two_opts = [
+                c[6] for c in mount_calls if c[0] == "mount" and c[4].endswith("two")
+            ]
+            self.assertEqual(
+                two_opts,
+                [
+                    "metadata,uid=1000,gid=1000,umask=022,ro",
+                    "uid=1000,gid=1000,umask=022,ro",
+                ],
+            )
+
+            # Workspace mount failure remains fatal (SystemExit)
+            def _ws_fail(
+                cmd: list[str], **_kwargs: object
+            ) -> subprocess.CompletedProcess[bytes]:
+                if cmd[0] == "mount" and cmd[4] == ws_dir:
+                    return subprocess.CompletedProcess(cmd, 32)
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch.object(boot_setup.subprocess, "run", side_effect=_ws_fail),
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    boot_setup.setup_wsl_mounts(
+                        mountinfo_path=mountinfo,
+                        workspace_dir=ws_dir,
+                        projects_dir=proj_dir,
+                    )
+                self.assertEqual(ctx.exception.code, 32)
+
+            # Symlinked workspace_dir is rejected before any mount/umount call
+            sym_ws = os.path.join(real_tmp, "sym-workspace")
+            os.symlink(outside, sym_ws)
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch.object(boot_setup.subprocess, "run") as mock_run,
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    boot_setup.setup_wsl_mounts(
+                        mountinfo_path=mountinfo,
+                        workspace_dir=sym_ws,
+                        projects_dir=proj_dir,
+                    )
+                self.assertEqual(ctx.exception.code, 1)
+                mock_run.assert_not_called()
 
 
 if __name__ == "__main__":
