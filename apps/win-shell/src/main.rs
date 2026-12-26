@@ -2714,12 +2714,6 @@ fn main() {
                 item_toggle.set_text(ShellStrings::for_locale(loc).open_space);
             }
             Event::WindowEvent {
-                event: WindowEvent::Focused(focused),
-                ..
-            } => {
-                is_window_focused = focused;
-            }
-            Event::WindowEvent {
                 event: WindowEvent::Resized(_),
                 ..
             } => {
@@ -2754,9 +2748,16 @@ fn main() {
                 }
             }
             Event::WindowEvent {
+                event: WindowEvent::Focused(false),
+                ..
+            } => {
+                is_window_focused = false;
+            }
+            Event::WindowEvent {
                 event: WindowEvent::Focused(true),
                 ..
             } => {
+                is_window_focused = true;
                 // Cancel any pending hide-unload timer and restore if awakened from tray/minimize
                 hide_unload.cancel();
                 user_hid_window = false;
@@ -2884,25 +2885,26 @@ fn main() {
                     if terminating.load(Ordering::SeqCst) {
                         return;
                     }
-                    let window_focused = is_window_visible && is_window_focused;
                     if should_suppress_native_notification(
-                        &cmd,
-                        window_focused,
+                        is_window_visible,
+                        is_window_focused,
+                        window.is_minimized(),
                         active_session_id.as_deref(),
+                        cmd.session_id.as_deref(),
+                        cmd.target_view.as_deref(),
                     ) {
                         return;
                     }
-                    let toast_xml = build_toast_xml(&cmd);
-                    let launch_args = encode_toast_launch_args(&cmd);
+                    let click_target = NotificationClickTarget {
+                        session_id: cmd.session_id.clone(),
+                        approval_id: cmd.approval_id.clone(),
+                        target_view: cmd.target_view.clone(),
+                    };
+                    let launch_args = encode_toast_launch_args(&click_target);
+                    let toast_xml = build_toast_xml(&cmd.title, &cmd.body, &launch_args);
                     let click_proxy = proxy.clone();
                     if let Err(err) = show_windows_toast(&toast_xml, launch_args, move |args| {
-                        let target = decode_toast_launch_args(&args).unwrap_or(
-                            NotificationClickTarget {
-                                id: None,
-                                session_id: None,
-                                target_view: None,
-                            },
-                        );
+                        let target = decode_toast_launch_args(&args);
                         let _ = click_proxy.send_event(UserEvent::NotificationClicked(target));
                     }) {
                         log_shell(&format!(

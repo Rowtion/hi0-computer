@@ -206,6 +206,13 @@ test('Hub persists notification preferences and streams desktop.notification ove
     port: 0,
     workspaceDir: join(tmpRoot, 'workspace'),
     baseDataDir: join(tmpRoot, 'data'),
+    hostBrowser: null,
+    managedAgentHooks: {
+      turnExecutor: async (ctx) => {
+        ctx.emitTextDelta(`Completed: ${ctx.text}`);
+        return { stopReason: 'end_turn' };
+      },
+    },
     onShellCommand: (line) => {
       if (line.startsWith(HI0_SHELL_CMD_PREFIX)) {
         shellCommands.push(
@@ -264,18 +271,7 @@ test('Hub persists notification preferences and streams desktop.notification ove
       }
     };
 
-    // Configure provider & run a managed-agent turn
-    const cfgRes = await fetch(`${hub.url}/api/managed/providers/config`, {
-      method: 'PUT',
-      headers: authHeaders,
-      body: JSON.stringify({
-        provider: 'anthropic',
-        model: 'claude-sonnet-4-20250514',
-        apiKey: 'sk-ant-test-key-000000000000',
-      }),
-    });
-    assert.equal(cfgRes.status, 200);
-
+    // Create session and run a managed-agent turn (handled by deterministic turnExecutor)
     const createRes = await fetch(`${hub.url}/api/managed/sessions`, {
       method: 'POST',
       headers: authHeaders,

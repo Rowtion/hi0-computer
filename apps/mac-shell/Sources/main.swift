@@ -1931,14 +1931,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         guard let sseURL = comps?.url else { return }
         var request = URLRequest(url: sseURL)
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-        switch externalHubAuth {
+        switch externalHubAuth ?? .noAuth {
         case .sessionToken(let token):
             request.setValue(token, forHTTPHeaderField: "X-Hi0-Session-Token")
         case .inlineViewerToken(let token):
             request.setValue(token, forHTTPHeaderField: "X-Hi0-Viewer-Token")
         case .mintedViewerToken(let token, _, _, _):
             request.setValue(token, forHTTPHeaderField: "X-Hi0-Viewer-Token")
-        case .noAuth, .none:
+        case .noAuth:
             break
         }
         externalNotificationTask = Task.detached(priority: .utility) { [weak self] in

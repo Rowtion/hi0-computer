@@ -9,7 +9,7 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -1253,6 +1253,7 @@ struct ShellActionEnvelope {
     action: String,
 }
 
+#[cfg(test)]
 pub fn parse_shell_wake_command(line: &str) -> Option<ShellWakeCommand> {
     let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
     let json_text = trimmed.strip_prefix(HI0_SHELL_CMD_PREFIX)?;
@@ -1293,10 +1294,10 @@ pub fn should_suppress_native_notification(
     if matches!(target_view, Some("approval") | Some("folder_approval")) {
         return true;
     }
-    match (active_session_id, notification_session_id) {
-        (Some(active), Some(target)) if !active.is_empty() && active == target => true,
-        _ => false,
-    }
+    matches!(
+        (active_session_id, notification_session_id),
+        (Some(active), Some(target)) if !active.is_empty() && active == target
+    )
 }
 
 pub fn escape_toast_xml(input: &str) -> String {

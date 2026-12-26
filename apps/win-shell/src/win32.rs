@@ -630,10 +630,10 @@ mod imp {
     }
 
     pub fn register_app_user_model_id() {
-        let aumid_wide = to_wide(super::HI0_APP_USER_MODEL_ID);
+        let aumid_wide = to_wide_null(super::HI0_APP_USER_MODEL_ID);
         unsafe {
             let _ = SetCurrentProcessExplicitAppUserModelID(aumid_wide.as_ptr());
-            let subkey = to_wide(&format!(
+            let subkey = to_wide_null(&format!(
                 "Software\\Classes\\AppUserModelId\\{}",
                 super::HI0_APP_USER_MODEL_ID
             ));
@@ -650,8 +650,8 @@ mod imp {
                 std::ptr::null_mut(),
             );
             if status == ERROR_SUCCESS && !hkey.is_null() {
-                let name = to_wide("DisplayName");
-                let value = to_wide("Hi0 Computer");
+                let name = to_wide_null("DisplayName");
+                let value = to_wide_null("Hi0 Computer");
                 let _ = RegSetValueExW(
                     hkey,
                     name.as_ptr(),
