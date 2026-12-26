@@ -329,3 +329,94 @@ test('fetchSpaceWithRetry stops immediately on non-retryable 400 responses', asy
   assert.equal(calls, 1);
   assert.equal(data, null);
 });
+
+test('resolveOnboardingFromServer supports /api/health top-level vmRunning and vmWaylandReady fields', () => {
+  assert.equal(
+    resolveOnboardingFromServer({
+      status: {
+        ok: true,
+        spaceInitialized: true,
+        agentConfigured: true,
+        onboardingCompleted: true,
+        vmRunning: true,
+        vmWaylandReady: false,
+      },
+    }),
+    'skip',
+  );
+  assert.equal(
+    resolveOnboardingFromServer({
+      status: {
+        ok: true,
+        spaceInitialized: true,
+        agentConfigured: true,
+        vmRunning: false,
+        vmWaylandReady: true,
+      },
+    }),
+    'skip',
+  );
+  assert.equal(
+    resolveOnboardingFromServer({
+      status: {
+        ok: true,
+        spaceInitialized: true,
+        agentConfigured: false,
+        onboardingCompleted: false,
+        vmRunning: true,
+        vmWaylandReady: true,
+      },
+    }),
+    'open',
+  );
+});
+
+test('runOnboardingProbe resolves immediately from pushed /ws/control runtime.readiness during checking sleep', async () => {
+  const readinessHolder: {
+    emit:
+      | ((patch: {
+          vm?: { waylandReady?: boolean; vmRunning?: boolean };
+          bootstrap?: { phase?: string; ready?: boolean; imagePresent?: boolean | null };
+        }) => void)
+      | null;
+  } = { emit: null };
+  let unsubscribed = false;
+  let fetchCalls = 0;
+
+  const probePromise = runOnboardingProbe({
+    fetchStatus: async () => {
+      fetchCalls += 1;
+      return {
+        ok: true,
+        spaceInitialized: true,
+        agentConfigured: true,
+        vmRunning: false,
+        vmWaylandReady: false,
+        bootstrap: { phase: 'checking', ready: false },
+      };
+    },
+    subscribeReadiness: (onReadiness) => {
+      readinessHolder.emit = onReadiness;
+      return () => {
+        unsubscribed = true;
+      };
+    },
+    // Long sleep that should be preempted by the WS readiness push
+    sleep: () => new Promise<void>(() => undefined),
+  });
+
+  // Wait a microtask tick so the first /api/health fetch settles and probe enters sleep
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(fetchCalls, 1);
+  assert.ok(readinessHolder.emit, 'expected subscribeReadiness to register listener');
+
+  readinessHolder.emit({
+    vm: { vmRunning: true, waylandReady: false },
+    bootstrap: { phase: 'starting_vm', ready: false },
+  });
+
+  const decision = await probePromise;
+  assert.equal(decision, 'skip');
+  assert.equal(fetchCalls, 1, 'should resolve from pushed readiness without an extra HTTP poll');
+  assert.equal(unsubscribed, true, 'should unsubscribe readiness listener on completion');
+});

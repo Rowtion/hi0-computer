@@ -66,6 +66,7 @@ export interface HubStatusPayload {
 
 export interface HubStatusSnapshot {
   loaded: boolean;
+  readinessLoaded: boolean;
   controlState: ControlState;
   controlLocked: boolean;
   waitingExternalTakeover: boolean;
@@ -88,6 +89,7 @@ export interface HubStatusSnapshot {
 
 export interface HubStatusAppSlice {
   loaded: boolean;
+  readinessLoaded: boolean;
   controlState: ControlState;
   controlLocked: boolean;
   waitingExternalTakeover: boolean;
@@ -121,12 +123,13 @@ const ACTIVE_BOOTSTRAP_PHASES = new Set([
  */
 export function isWaylandSystemWaking(opts: {
   statusLoaded: boolean;
+  readinessLoaded?: boolean;
   vmRunning: boolean;
   waylandReady: boolean;
   bootstrapPhase: string | null;
 }): boolean {
   if (opts.waylandReady) return false;
-  if (!opts.statusLoaded) return false;
+  if (!opts.statusLoaded && !opts.readinessLoaded) return false;
   if (opts.vmRunning) return true;
   return opts.bootstrapPhase !== null && ACTIVE_BOOTSTRAP_PHASES.has(opts.bootstrapPhase);
 }
@@ -135,6 +138,7 @@ const POLL_MS = 2_500;
 
 let snapshot: HubStatusSnapshot = {
   loaded: false,
+  readinessLoaded: false,
   controlState: 'AGENT_CONTROL',
   controlLocked: false,
   waitingExternalTakeover: false,
@@ -157,6 +161,7 @@ let snapshot: HubStatusSnapshot = {
 
 let appSliceSnapshot: HubStatusAppSlice = {
   loaded: snapshot.loaded,
+  readinessLoaded: snapshot.readinessLoaded,
   controlState: snapshot.controlState,
   controlLocked: snapshot.controlLocked,
   waitingExternalTakeover: snapshot.waitingExternalTakeover,
@@ -178,6 +183,7 @@ let appSliceSnapshot: HubStatusAppSlice = {
 function syncAppSliceSnapshot(): void {
   if (
     appSliceSnapshot.loaded === snapshot.loaded &&
+    appSliceSnapshot.readinessLoaded === snapshot.readinessLoaded &&
     appSliceSnapshot.controlState === snapshot.controlState &&
     appSliceSnapshot.controlLocked === snapshot.controlLocked &&
     appSliceSnapshot.waitingExternalTakeover === snapshot.waitingExternalTakeover &&
@@ -199,6 +205,7 @@ function syncAppSliceSnapshot(): void {
   }
   appSliceSnapshot = {
     loaded: snapshot.loaded,
+    readinessLoaded: snapshot.readinessLoaded,
     controlState: snapshot.controlState,
     controlLocked: snapshot.controlLocked,
     waitingExternalTakeover: snapshot.waitingExternalTakeover,
@@ -219,14 +226,20 @@ function syncAppSliceSnapshot(): void {
 }
 
 const listeners = new Set<() => void>();
+const bootstrapReadinessListeners = new Set<(bootstrap: RuntimeBootstrapReadiness) => void>();
+const controlWsListeners = new Set<() => void>();
+let latestBootstrapReadiness: RuntimeBootstrapReadiness | null = null;
+let controlWsOpenState = false;
 let pollConsumers = 0;
 let pollTimer: number | null = null;
 let inflight: Promise<HubStatusPayload | null> | null = null;
+let inflightController: AbortController | null = null;
+let statusRequestSeq = 0;
+let lastAppliedStatusSeq = 0;
 let visibilityWired = false;
 let prefsSeeded = false;
 let readinessPushRevision = 0;
 let readyMetadataLoaded = false;
-let pendingPostReadyRefresh = false;
 
 function emit(): void {
   syncAppSliceSnapshot();
@@ -454,6 +467,7 @@ export function applyHubReadinessPatch(patch: {
   }
 
   const changed =
+    !snapshot.readinessLoaded ||
     snapshot.vmRunning !== nextVmRunning ||
     snapshot.waylandReady !== nextWaylandReady ||
     snapshot.vmLifecycleState !== nextVmLifecycleState ||
@@ -463,6 +477,7 @@ export function applyHubReadinessPatch(patch: {
   if (changed) {
     snapshot = {
       ...snapshot,
+      readinessLoaded: true,
       vmRunning: nextVmRunning,
       waylandReady: nextWaylandReady,
       vmLifecycleState: nextVmLifecycleState,
@@ -472,12 +487,15 @@ export function applyHubReadinessPatch(patch: {
     emit();
   }
 
-  if (!prevWaylandReady && nextWaylandReady && !readyMetadataLoaded) {
-    if (inflight) {
-      pendingPostReadyRefresh = true;
-    } else {
-      void refreshHubStatus();
+  if (patch.bootstrap) {
+    latestBootstrapReadiness = patch.bootstrap;
+    for (const listener of bootstrapReadinessListeners) {
+      listener(patch.bootstrap);
     }
+  }
+
+  if (!prevWaylandReady && nextWaylandReady && !readyMetadataLoaded) {
+    void refreshHubStatus({ force: true });
   }
 }
 
@@ -598,6 +616,7 @@ export function applyHubStatusPayload(
 
   const changed =
     !snapshot.loaded ||
+    !snapshot.readinessLoaded ||
     snapshot.controlState !== nextControlState ||
     snapshot.controlLocked !== nextControlLocked ||
     snapshot.waitingExternalTakeover !== nextWaitingExternal ||
@@ -621,6 +640,7 @@ export function applyHubStatusPayload(
 
   snapshot = {
     loaded: true,
+    readinessLoaded: true,
     controlState: nextControlState,
     controlLocked: nextControlLocked,
     waitingExternalTakeover: nextWaitingExternal,
@@ -643,31 +663,49 @@ export function applyHubStatusPayload(
   emit();
 }
 
-export async function refreshHubStatus(): Promise<HubStatusPayload | null> {
+export async function refreshHubStatus(
+  options?: { force?: boolean },
+): Promise<HubStatusPayload | null> {
   if (typeof fetch !== 'function') return null;
-  if (inflight) return inflight;
+  if (inflight && !options?.force) return inflight;
+  if (options?.force && inflightController) {
+    inflightController.abort();
+    inflightController = null;
+  }
   const requestStartRevision = readinessPushRevision;
-  inflight = (async () => {
+  const requestSeq = ++statusRequestSeq;
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  inflightController = controller;
+  let currentRequest: Promise<HubStatusPayload | null> | null = null;
+  currentRequest = (async () => {
     try {
-      const res = await hubFetch('/api/status');
+      const res = await hubFetch(
+        '/api/status',
+        controller ? { signal: controller.signal } : undefined,
+      );
       if (!res.ok) return null;
       const data = (await res.json()) as HubStatusPayload;
       if (data.ok) {
-        applyHubStatusPayload(data, { readinessRevision: requestStartRevision });
+        if (requestSeq >= lastAppliedStatusSeq) {
+          lastAppliedStatusSeq = requestSeq;
+          applyHubStatusPayload(data, { readinessRevision: requestStartRevision });
+        }
         return data;
       }
       return null;
     } catch {
       return null;
     } finally {
-      inflight = null;
-      if (pendingPostReadyRefresh) {
-        pendingPostReadyRefresh = false;
-        void refreshHubStatus();
+      if (inflight === currentRequest) {
+        inflight = null;
+      }
+      if (inflightController === controller) {
+        inflightController = null;
       }
     }
   })();
-  return inflight;
+  inflight = currentRequest;
+  return currentRequest;
 }
 
 async function seedNetworkModeOnce(): Promise<void> {
@@ -753,6 +791,42 @@ export function useHubStatusAppSlice(): HubStatusAppSlice {
     getHubStatusAppSliceSnapshot,
     getHubStatusAppSliceSnapshot,
   );
+}
+
+export function setHubControlWsOpen(open: boolean): void {
+  if (controlWsOpenState === open) return;
+  controlWsOpenState = open;
+  for (const listener of controlWsListeners) {
+    listener();
+  }
+}
+
+function subscribeControlWsOpen(listener: () => void): () => void {
+  controlWsListeners.add(listener);
+  return () => {
+    controlWsListeners.delete(listener);
+  };
+}
+
+export function useHubControlWsOpen(): boolean {
+  return useSyncExternalStore(
+    subscribeControlWsOpen,
+    () => controlWsOpenState,
+    () => controlWsOpenState,
+  );
+}
+
+export function getHubBootstrapReadiness(): RuntimeBootstrapReadiness | null {
+  return latestBootstrapReadiness;
+}
+
+export function subscribeHubBootstrapReadiness(
+  listener: (bootstrap: RuntimeBootstrapReadiness) => void,
+): () => void {
+  bootstrapReadinessListeners.add(listener);
+  return () => {
+    bootstrapReadinessListeners.delete(listener);
+  };
 }
 
 export function useHubStatusPollingLifecycle(enabled = true): void {

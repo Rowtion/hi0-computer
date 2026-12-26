@@ -1,3 +1,5 @@
+import type { RuntimeBootstrapReadiness } from '@hi0/protocol';
+
 export type RuntimeBootstrapPhase =
   | 'idle'
   | 'checking'
@@ -353,4 +355,105 @@ export async function runOnboardingPrewarm(options: {
 
   // Keep statusPromise observed (never rejects) without delaying prewarm above.
   void statusPromise;
+}
+
+export const ONBOARDING_BOOTSTRAP_FALLBACK_POLL_MS = 1_000;
+
+export function mergeBootstrapReadinessSnapshot(
+  prev: RuntimeBootstrapSnapshot | null,
+  pushed: RuntimeBootstrapReadiness,
+): RuntimeBootstrapSnapshot {
+  const phase = pushed.phase as RuntimeBootstrapPhase;
+  const percent =
+    typeof pushed.percent === 'number' && Number.isFinite(pushed.percent)
+      ? pushed.percent
+      : (prev?.percent ?? 0);
+  return {
+    ...(prev ?? {
+      downloadedBytes: 0,
+      totalBytes: 0,
+      speedBps: 0,
+    }),
+    phase,
+    ready: Boolean(pushed.ready),
+    percent,
+    needsReboot: Boolean(pushed.needsReboot),
+    error: pushed.error ?? null,
+    errorCode: pushed.errorCode ?? null,
+  };
+}
+
+export interface OnboardingBootstrapSyncOptions {
+  controlWsOpen: boolean;
+  initialPushed: RuntimeBootstrapReadiness | null;
+  subscribePush: (listener: (bootstrap: RuntimeBootstrapReadiness) => void) => () => void;
+  fetchBootstrap: () => Promise<RuntimeBootstrapSnapshot | null>;
+  onSnapshot: (snap: RuntimeBootstrapSnapshot) => void;
+  onPushed: (pushed: RuntimeBootstrapReadiness) => void;
+  fallbackPollMs?: number;
+  setIntervalFn?: (fn: () => void, ms: number) => number;
+  clearIntervalFn?: (id: number) => void;
+}
+
+/**
+ * Drive onboarding bootstrap progress from pushed `/ws/control` `runtime.readiness`
+ * snapshots whenever connected, falling back to slower periodic `GET /api/system/bootstrap`
+ * polling only while `/ws/control` is disconnected.
+ */
+export function startOnboardingBootstrapSync(options: OnboardingBootstrapSyncOptions): () => void {
+  let cancelled = false;
+  let timer: number | null = null;
+  const setIntervalFn =
+    options.setIntervalFn ?? ((fn: () => void, ms: number) => window.setInterval(fn, ms));
+  const clearIntervalFn =
+    options.clearIntervalFn ?? ((id: number) => window.clearInterval(id));
+  const stopTimer = () => {
+    if (timer !== null) {
+      clearIntervalFn(timer);
+      timer = null;
+    }
+  };
+
+  const handlePush = (pushed: RuntimeBootstrapReadiness) => {
+    if (cancelled) return;
+    options.onPushed(pushed);
+    if (pushed.ready || pushed.phase === 'ready') {
+      stopTimer();
+    }
+  };
+
+  const unsubscribe = options.subscribePush(handlePush);
+  if (options.initialPushed) {
+    handlePush(options.initialPushed);
+  }
+
+  const poll = async () => {
+    try {
+      const snap = await options.fetchBootstrap();
+      if (cancelled || !snap) return;
+      options.onSnapshot(snap);
+      if (snap.ready || snap.phase === 'ready') {
+        stopTimer();
+      }
+    } catch {
+      // Retry next fallback tick or pushed readiness event
+    }
+  };
+
+  if (!options.controlWsOpen || !options.initialPushed) {
+    void poll();
+  }
+
+  if (!options.controlWsOpen) {
+    const pollMs = options.fallbackPollMs ?? ONBOARDING_BOOTSTRAP_FALLBACK_POLL_MS;
+    timer = setIntervalFn(() => {
+      void poll();
+    }, pollMs);
+  }
+
+  return () => {
+    cancelled = true;
+    unsubscribe();
+    stopTimer();
+  };
 }

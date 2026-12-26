@@ -208,6 +208,7 @@ import {
   setHubApps,
   setHubBootstrapIssue,
   setHubControlPatch,
+  setHubControlWsOpen,
   setHubWorkspaceDir,
   useHubStatusAppSlice,
   useHubStatusPollingLifecycle,
@@ -453,10 +454,17 @@ export function App() {
     [setOsOnboardingOpen],
   );
 
-  // Resolve port-independent onboarding completion against unauthenticated Hub `/api/status`
-  // before ever rendering first-run onboarding, so upgrades across Hub ports (e.g. 17700 -> 1108)
-  // or fresh browser visits never flash or trap already-configured users in onboarding, while
-  // waiting through slow cold-boot WSL2 diagnostics without prematurely falling back to `done`.
+  const onboardingReadinessPushHandlerRef = useRef<
+    ((patch: {
+      vm?: { waylandReady?: boolean; vmRunning?: boolean };
+      bootstrap?: { phase?: string; ready?: boolean; imagePresent?: boolean | null };
+    }) => void) | null
+  >(null);
+
+  // Resolve port-independent onboarding completion against zero-I/O unauthenticated Hub
+  // `/api/health` plus pushed `/ws/control` `runtime.readiness` updates before ever rendering
+  // first-run onboarding, so upgrades across Hub ports (e.g. 17700 -> 1108) or fresh browser
+  // visits never stall on cold-boot VM subprocess probes or duplicate `/api/status` calls.
   useEffect(() => {
     if (embedMode || onboardingGate !== 'checking') return;
     let cancelled = false;
@@ -472,8 +480,16 @@ export function App() {
 
     void runOnboardingProbe({
       fetchStatus: async () => {
-        const res = await hubFetch('/api/status');
+        const res = await hubFetch('/api/health');
         return res.ok ? ((await res.json()) as OnboardingStatusProbe) : null;
+      },
+      subscribeReadiness: (onReadiness) => {
+        onboardingReadinessPushHandlerRef.current = onReadiness;
+        return () => {
+          if (onboardingReadinessPushHandlerRef.current === onReadiness) {
+            onboardingReadinessPushHandlerRef.current = null;
+          }
+        };
       },
       sleep,
       isCancelled: () => cancelled,
@@ -1122,6 +1138,7 @@ export function App() {
       },
       onOpen: () => {
         setControlWsOpen(true);
+        setHubControlWsOpen(true);
         if (hubOfflineRef.current) {
           hubOfflineRef.current = false;
           setHubOffline(false);
@@ -1187,6 +1204,10 @@ export function App() {
             }
           } else if (msg.type === 'runtime.readiness') {
             applyHubReadinessPatch({
+              vm: msg.vm,
+              bootstrap: msg.bootstrap,
+            });
+            onboardingReadinessPushHandlerRef.current?.({
               vm: msg.vm,
               bootstrap: msg.bootstrap,
             });
@@ -1421,6 +1442,7 @@ export function App() {
       onClose: () => {
         if (cancelled) return;
         setControlWsOpen(false);
+        setHubControlWsOpen(false);
         void hubFetch('/api/health', { cache: 'no-store', timeoutMs: 3_000 })
           .then((r) => {
             if (!r.ok) throw new Error(`HTTP ${r.status}`);
@@ -1478,6 +1500,7 @@ export function App() {
     return () => {
       cancelled = true;
       setControlWsOpen(false);
+      setHubControlWsOpen(false);
       unsubDeliverableCancel();
       unsubViewerToken();
       if (highlightTimerRef.current !== null) {
@@ -4007,6 +4030,7 @@ export function App() {
           !setupModalOpen &&
           isWaylandSystemWaking({
             statusLoaded: hubStatus.loaded,
+            readinessLoaded: hubStatus.readinessLoaded,
             vmRunning: hubStatus.vmRunning,
             waylandReady: hubStatus.waylandReady,
             bootstrapPhase: hubStatus.bootstrapPhase,
