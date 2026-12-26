@@ -34,7 +34,14 @@ import { loadI18nNamespace, useI18n, type MessageKey } from '../i18n';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { formatTraceToolLabel } from '../lib/human-copy';
 import { lazyWithReload } from '../lib/lazy-with-reload';
-import { ChromeButton, InertLayer, Textarea, useLiveAnnouncer } from '../ui';
+import {
+  ChromeButton,
+  InertLayer,
+  resolveElapsedMilestone,
+  Textarea,
+  useLiveAnnouncer,
+  useMilestoneAnnouncer,
+} from '../ui';
 import {
   BOOTSTRAP_TRY_MISSIONS,
   DAWN_ABYSS_GREETING_BEAT_MS,
@@ -2689,6 +2696,7 @@ export function SpiritOrbDock({
     !(effectiveBackdropOccluded && latestSidecar?.status === 'completed');
 
   const { announce } = useLiveAnnouncer();
+  const milestones = useMilestoneAnnouncer();
   const lastAnnouncedSidecarKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -2792,6 +2800,76 @@ export function SpiritOrbDock({
     const timer = window.setInterval(() => setThinkingClockMs(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, [showOverheadThinkingPill]);
+
+  const activeHumanToolName =
+    runningTool?.toolName || heartbeat?.activeToolName || liveEffectiveToolName;
+  const baseHumanActivityLabel = formatManagedActivityLabel(activeHumanToolName, t);
+  const liveActivityDetail =
+    liveReflexRunning && liveReflexTool?.detail ? liveReflexTool.detail : null;
+  const humanActivityLabel = liveActivityDetail
+    ? `${baseHumanActivityLabel} · ${liveActivityDetail}`
+    : baseHumanActivityLabel;
+  const thinkingElapsedSec =
+    showOverheadThinkingPill && thinkingStartedAt
+      ? Math.max(0, Math.floor((thinkingClockMs - thinkingStartedAt) / 1000))
+      : 0;
+
+  // Announce activity label transitions and coarse elapsed milestones (15s, 30s, 60s) via root LiveAnnouncer
+  useEffect(() => {
+    if (!showOverheadThinkingPill) {
+      milestones.reset('thinking-activity');
+      milestones.reset('thinking-elapsed');
+      return;
+    }
+    const elapsedMilestone = resolveElapsedMilestone(thinkingElapsedSec, [15, 30, 60]);
+    if (elapsedMilestone !== null) {
+      const announcedElapsed = milestones.announceTransition(
+        `elapsed:${elapsedMilestone}`,
+        t('managed.stage.thinkingElapsed', {
+          label: humanActivityLabel,
+          elapsed: formatCompactElapsedClock(elapsedMilestone),
+        }),
+        {
+          group: 'thinking-elapsed',
+          politeness: 'polite',
+          dedupeKey: `spirit:thinking-elapsed:${elapsedMilestone}`,
+        },
+      );
+      if (announcedElapsed) {
+        return;
+      }
+    }
+    milestones.announceTransition(humanActivityLabel, humanActivityLabel, {
+      group: 'thinking-activity',
+      politeness: 'polite',
+      dedupeKey: 'spirit:thinking-activity',
+      throttleMs: 1200,
+    });
+  }, [humanActivityLabel, milestones, showOverheadThinkingPill, t, thinkingElapsedSec]);
+
+  // Announce settled (non-streaming) ephemeral replies politely and errors assertively via root LiveAnnouncer
+  useEffect(() => {
+    if (!ephemeralReply) {
+      milestones.reset('ephemeral-reply');
+      return;
+    }
+    if (ephemeralReply.streaming) {
+      return;
+    }
+    if (ephemeralReply.error) {
+      milestones.announceTransition(`error:${ephemeralReply.key}`, ephemeralReply.text, {
+        group: 'ephemeral-reply',
+        politeness: 'assertive',
+        dedupeKey: `spirit:reply-error:${ephemeralReply.key}`,
+      });
+      return;
+    }
+    milestones.announceTransition(`settled:${ephemeralReply.key}`, ephemeralReply.text, {
+      group: 'ephemeral-reply',
+      politeness: 'polite',
+      dedupeKey: `spirit:reply:${ephemeralReply.key}`,
+    });
+  }, [ephemeralReply, milestones]);
 
   const voiceRuntimeBridgeNode = voiceRuntimeMounted
     ? (() => {
@@ -2946,19 +3024,6 @@ export function SpiritOrbDock({
       : stage === 'capsule'
         ? capsuleStyle
         : undefined;
-
-  const activeHumanToolName =
-    runningTool?.toolName || heartbeat?.activeToolName || liveEffectiveToolName;
-  const baseHumanActivityLabel = formatManagedActivityLabel(activeHumanToolName, t);
-  const liveActivityDetail =
-    liveReflexRunning && liveReflexTool?.detail ? liveReflexTool.detail : null;
-  const humanActivityLabel = liveActivityDetail
-    ? `${baseHumanActivityLabel} · ${liveActivityDetail}`
-    : baseHumanActivityLabel;
-  const thinkingElapsedSec =
-    showOverheadThinkingPill && thinkingStartedAt
-      ? Math.max(0, Math.floor((thinkingClockMs - thinkingStartedAt) / 1000))
-      : 0;
 
   const bubbleLiftDir = safePoint.verticalZone === 'top' ? -1 : 1;
 
@@ -3323,7 +3388,6 @@ export function SpiritOrbDock({
                   className="hi0-spirit-ephemeral-reply"
                   data-streaming={ephemeralReply.streaming ? 'true' : undefined}
                   data-error={ephemeralReply.error ? 'true' : undefined}
-                  role={ephemeralReply.error ? 'alert' : 'status'}
                   onPointerEnter={() => setReplyHovered(true)}
                   onPointerLeave={() => setReplyHovered(false)}
                   initial={
@@ -3363,8 +3427,6 @@ export function SpiritOrbDock({
                 <m.div
                   key="spirit-thinking-pill"
                   className="hi0-spirit-thinking-pill"
-                  role="status"
-                  aria-live="polite"
                   initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: bubbleLiftDir * 6 }}
                   animate={reducedMotion ? { opacity: 1 } : { opacity: 1, y: 0 }}
                   exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: bubbleLiftDir * -4 }}

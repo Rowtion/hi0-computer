@@ -2,7 +2,7 @@ import type { ControlState } from '@hi0/protocol';
 import { AnimatePresence, m, useReducedMotion } from 'motion/react';
 import { Check, Clock, Hand, LoaderCircle, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import { Button, motionTokens } from '../ui';
+import { Button, motionTokens, useLiveAnnouncer, useMilestoneAnnouncer, VisuallyHidden } from '../ui';
 import { useI18n } from '../i18n';
 import { hubFetch } from '../lib/hub-auth';
 import type { BuiltinClientId } from '../onboarding/ai-agents';
@@ -38,6 +38,8 @@ export function HandoffBanner({
   onCancelled,
 }: HandoffBannerProps) {
   const { t } = useI18n();
+  const { announce } = useLiveAnnouncer();
+  const milestones = useMilestoneAnnouncer();
   const [resuming, setResuming] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -86,6 +88,40 @@ export function HandoffBanner({
   const showTimer = hasActiveDeadline || isExpired;
   const countdownText = remainingSec !== null ? formatCountdown(remainingSec) : '0:00';
 
+  const handoffPhaseStartedRef = useRef(false);
+  useEffect(() => {
+    if (!visible) {
+      handoffPhaseStartedRef.current = false;
+      milestones.reset();
+      return;
+    }
+    const alreadyStarted = handoffPhaseStartedRef.current;
+    handoffPhaseStartedRef.current = true;
+    if (isExpired) {
+      const expiredText = t('security.handoff.waitExpired');
+      milestones.announceTransition(
+        'expired',
+        alreadyStarted ? expiredText : `${reason}. ${expiredText}`,
+        { group: 'handoff-phase', politeness: 'polite', dedupeKey: 'handoff:expired' },
+      );
+      return;
+    }
+    if (isWarning) {
+      const warnText = t('security.handoff.timerAria', { time: countdownText });
+      milestones.announceTransition(
+        'warning',
+        alreadyStarted ? warnText : `${reason}. ${warnText}`,
+        { group: 'handoff-phase', politeness: 'polite', dedupeKey: 'handoff:warning' },
+      );
+      return;
+    }
+    milestones.announceTransition('started', reason, {
+      group: 'handoff-phase',
+      politeness: 'polite',
+      dedupeKey: 'handoff:start',
+    });
+  }, [countdownText, isExpired, isWarning, milestones, reason, t, visible]);
+
   async function handleResume() {
     if (busy) return;
     setResuming(true);
@@ -102,7 +138,9 @@ export function HandoffBanner({
         error?: string;
       };
       if (!res.ok || !data.ok) {
-        setError(data.error ?? t('security.handoff.resumeFailed'));
+        const errMsg = data.error ?? t('security.handoff.resumeFailed');
+        setError(errMsg);
+        announce(errMsg, { politeness: 'assertive', dedupeKey: 'handoff:error' });
         return;
       }
       const isEmbedded = typeof window !== 'undefined' && window.parent && window.parent !== window;
@@ -119,7 +157,9 @@ export function HandoffBanner({
       }
       onResumed(data.mode);
     } catch {
-      setError(t('security.approval.serviceUnavailable'));
+      const errMsg = t('security.approval.serviceUnavailable');
+      setError(errMsg);
+      announce(errMsg, { politeness: 'assertive', dedupeKey: 'handoff:error' });
     } finally {
       setResuming(false);
     }
@@ -138,12 +178,16 @@ export function HandoffBanner({
         error?: string;
       };
       if (!res.ok || !data.ok) {
-        setError(data.error ?? t('security.handoff.cancelFailed'));
+        const errMsg = data.error ?? t('security.handoff.cancelFailed');
+        setError(errMsg);
+        announce(errMsg, { politeness: 'assertive', dedupeKey: 'handoff:error' });
         return;
       }
       onCancelled?.();
     } catch {
-      setError(t('security.approval.serviceUnavailable'));
+      const errMsg = t('security.approval.serviceUnavailable');
+      setError(errMsg);
+      announce(errMsg, { politeness: 'assertive', dedupeKey: 'handoff:error' });
     } finally {
       setCancelling(false);
     }
@@ -164,8 +208,6 @@ export function HandoffBanner({
         <m.div
           key="hi0-handoff-cluster"
           className="hi0-handoff-cluster arc-ui"
-          role="status"
-          aria-live="polite"
           initial={reduced ? { opacity: 0 } : { opacity: 0, y: -12, scale: 0.96 }}
           animate={{ opacity: 1, y: 0, scale: 1 }}
           exit={
@@ -189,7 +231,7 @@ export function HandoffBanner({
                 </span>
 
                 {showTimer ? (
-                  <span
+                  <time
                     className={`hi0-handoff-bar__timer${
                       isExpired
                         ? ' hi0-handoff-bar__timer--expired'
@@ -197,15 +239,20 @@ export function HandoffBanner({
                           ? ' hi0-handoff-bar__timer--warn'
                           : ''
                     }`}
-                    aria-label={
-                      isExpired
-                        ? t('security.handoff.waitExpired')
-                        : t('security.handoff.timerAria', { time: countdownText })
-                    }
+                    dateTime={remainingSec !== null && !isExpired ? `PT${remainingSec}S` : undefined}
                   >
                     <Clock size={11.5} strokeWidth={2.2} aria-hidden="true" />
-                    <span>{isExpired ? t('security.handoff.waitExpired') : countdownText}</span>
-                  </span>
+                    {isExpired ? (
+                      <span>{t('security.handoff.waitExpired')}</span>
+                    ) : (
+                      <>
+                        <VisuallyHidden>
+                          {t('security.handoff.timerAria', { time: countdownText })}
+                        </VisuallyHidden>
+                        <span aria-hidden="true">{countdownText}</span>
+                      </>
+                    )}
+                  </time>
                 ) : null}
 
                 {clearsClipboard ? (
@@ -215,7 +262,7 @@ export function HandoffBanner({
                 ) : null}
 
                 {error ? (
-                  <span className="hi0-handoff-bar__error" role="alert">
+                  <span className="hi0-handoff-bar__error">
                     {error}
                   </span>
                 ) : null}

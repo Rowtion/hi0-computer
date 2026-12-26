@@ -297,7 +297,9 @@ export function SettingsModal({
       };
       if (!res.ok || !data.ok) {
         if (res.status !== 501) {
-          setSnapshotError(data.error ?? t('settings.general.checkpointLoadError'));
+          const errMsg = data.error ?? t('settings.general.checkpointLoadError');
+          setSnapshotError(errMsg);
+          announce(errMsg, { politeness: 'assertive', dedupeKey: 'settings:checkpoint-error' });
         }
         return;
       }
@@ -306,11 +308,13 @@ export function SettingsModal({
         setSnapshotLimits(data.limits);
       }
     } catch {
-      setSnapshotError(t('settings.general.checkpointLoadError'));
+      const errMsg = t('settings.general.checkpointLoadError');
+      setSnapshotError(errMsg);
+      announce(errMsg, { politeness: 'assertive', dedupeKey: 'settings:checkpoint-error' });
     } finally {
       setSnapshotsLoading(false);
     }
-  }, [t]);
+  }, [announce, t]);
 
   useEffect(() => {
     if (open && route === 'general/maintenance') {
@@ -323,6 +327,10 @@ export function SettingsModal({
     setSnapshotCreating(true);
     setSnapshotError(null);
     setRestoreConfirmSnapshotId(null);
+    announce(t('settings.general.checkpointSaving'), {
+      politeness: 'polite',
+      dedupeKey: 'settings:checkpoint-create',
+    });
     try {
       const res = await hubFetch('/api/session/snapshots', {
         method: 'POST',
@@ -339,7 +347,9 @@ export function SettingsModal({
         error?: string;
       };
       if (!res.ok || !data.ok) {
-        setSnapshotError(data.error ?? t('settings.general.checkpointCreateError'));
+        const errMsg = data.error ?? t('settings.general.checkpointCreateError');
+        setSnapshotError(errMsg);
+        announce(errMsg, { politeness: 'assertive', dedupeKey: 'settings:checkpoint-error' });
         return;
       }
       setSnapshotName('');
@@ -351,8 +361,14 @@ export function SettingsModal({
       if (data.limits) {
         setSnapshotLimits(data.limits);
       }
+      announce(t('settings.general.checkpointCreated'), {
+        politeness: 'polite',
+        dedupeKey: 'settings:checkpoint-create',
+      });
     } catch {
-      setSnapshotError(t('settings.general.checkpointCreateError'));
+      const errMsg = t('settings.general.checkpointCreateError');
+      setSnapshotError(errMsg);
+      announce(errMsg, { politeness: 'assertive', dedupeKey: 'settings:checkpoint-error' });
     } finally {
       setSnapshotCreating(false);
     }
@@ -363,6 +379,10 @@ export function SettingsModal({
     setSnapshotRestoringId(id);
     setSnapshotError(null);
     setRestoreConfirmSnapshotId(null);
+    announce(t('settings.general.checkpointRestoring'), {
+      politeness: 'polite',
+      dedupeKey: 'settings:checkpoint-restore',
+    });
     try {
       const res = await hubFetch(`/api/session/snapshots/${encodeURIComponent(id)}/restore`, {
         method: 'POST',
@@ -372,12 +392,20 @@ export function SettingsModal({
         error?: string;
       };
       if (!res.ok || !data.ok) {
-        setSnapshotError(data.error ?? t('settings.general.checkpointRestoreError'));
+        const errMsg = data.error ?? t('settings.general.checkpointRestoreError');
+        setSnapshotError(errMsg);
+        announce(errMsg, { politeness: 'assertive', dedupeKey: 'settings:checkpoint-error' });
         return;
       }
+      announce(t('settings.general.checkpointRestored'), {
+        politeness: 'polite',
+        dedupeKey: 'settings:checkpoint-restore',
+      });
       onSnapshotRestored?.();
     } catch {
-      setSnapshotError(t('settings.general.checkpointRestoreError'));
+      const errMsg = t('settings.general.checkpointRestoreError');
+      setSnapshotError(errMsg);
+      announce(errMsg, { politeness: 'assertive', dedupeKey: 'settings:checkpoint-error' });
     } finally {
       setSnapshotRestoringId(null);
     }
@@ -390,6 +418,10 @@ export function SettingsModal({
     if (restoreConfirmSnapshotId === id) {
       setRestoreConfirmSnapshotId(null);
     }
+    announce(t('settings.general.checkpointDeleting'), {
+      politeness: 'polite',
+      dedupeKey: 'settings:checkpoint-delete',
+    });
     try {
       const res = await hubFetch(`/api/session/snapshots/${encodeURIComponent(id)}`, {
         method: 'DELETE',
@@ -401,7 +433,9 @@ export function SettingsModal({
         error?: string;
       };
       if (!res.ok || !data.ok) {
-        setSnapshotError(data.error ?? t('settings.general.checkpointDeleteError'));
+        const errMsg = data.error ?? t('settings.general.checkpointDeleteError');
+        setSnapshotError(errMsg);
+        announce(errMsg, { politeness: 'assertive', dedupeKey: 'settings:checkpoint-error' });
         return;
       }
       if (Array.isArray(data.snapshots)) {
@@ -412,8 +446,14 @@ export function SettingsModal({
       if (data.limits) {
         setSnapshotLimits(data.limits);
       }
+      announce(t('settings.general.checkpointDeleted'), {
+        politeness: 'polite',
+        dedupeKey: 'settings:checkpoint-delete',
+      });
     } catch {
-      setSnapshotError(t('settings.general.checkpointDeleteError'));
+      const errMsg = t('settings.general.checkpointDeleteError');
+      setSnapshotError(errMsg);
+      announce(errMsg, { politeness: 'assertive', dedupeKey: 'settings:checkpoint-error' });
     } finally {
       setSnapshotDeletingId(null);
     }
@@ -1553,7 +1593,7 @@ export function SettingsModal({
                         ) : null}
 
                         {snapshotError ? (
-                          <div className="hi0-macset__row-error" role="alert">
+                          <div className="hi0-macset__row-error">
                             {snapshotError}
                           </div>
                         ) : null}
