@@ -234,6 +234,7 @@ export async function runOnboardingPrewarm(options: {
   let vmAlreadyLive = false;
   let bootData: { ok?: boolean; bootstrap?: RuntimeBootstrapSnapshot } | null = null;
   let bootResolved = false;
+  let bootstrapApplied = false;
 
   const isBlockedForRecovery = (snapshot: RuntimeBootstrapSnapshot | undefined): boolean =>
     snapshot?.phase === 'error' ||
@@ -244,11 +245,13 @@ export async function runOnboardingPrewarm(options: {
     if (isCancelled() || !vmAlreadyLive) return;
     if (isBlockedForRecovery(bootData?.bootstrap)) return;
     if (bootData?.ok && bootData.bootstrap) {
-      if (!bootData.bootstrap.ready) {
+      if (!bootData.bootstrap.ready || !bootstrapApplied) {
+        bootstrapApplied = true;
         onVmAlreadyLive(bootData.bootstrap);
       }
       return;
     }
+    bootstrapApplied = true;
     onVmAlreadyLive(null);
   };
 
@@ -297,6 +300,7 @@ export async function runOnboardingPrewarm(options: {
   }
 
   if (bootData?.ok && bootData.bootstrap) {
+    bootstrapApplied = true;
     onBootstrap(bootData.bootstrap);
     if (bootData.bootstrap.phase !== 'idle' || bootData.bootstrap.needsReboot) {
       onClearWsError();

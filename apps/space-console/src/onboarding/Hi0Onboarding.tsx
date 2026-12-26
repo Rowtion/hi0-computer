@@ -661,6 +661,9 @@ export function Hi0Onboarding({
     return true;
   });
 
+  const onSpaceInitializedRef = useRef(onSpaceInitialized);
+  onSpaceInitializedRef.current = onSpaceInitialized;
+
   // On mount in first-boot mode, inspect bootstrap status AND silently prewarm the default
   // visible workspace directory + `POST /api/system/bootstrap/start` in the background while
   // the user pastes their Gemini API Key in Act 0.
@@ -680,7 +683,7 @@ export function Hi0Onboarding({
       onSpaceSelected: (resolvedDir) => {
         setChosenDir(resolvedDir);
         setDraftDir(resolvedDir);
-        onSpaceInitialized(resolvedDir);
+        onSpaceInitializedRef.current(resolvedDir);
       },
       onBootstrap: (snapshot) => {
         setBootstrap(snapshot);
@@ -722,7 +725,7 @@ export function Hi0Onboarding({
     return () => {
       cancelled = true;
     };
-  }, [open, reconfigureMode, spaceInitialized, chosenDir, defaultSpaceDir, onSpaceInitialized]);
+  }, [open, reconfigureMode, spaceInitialized, chosenDir, defaultSpaceDir]);
 
   // Poll bootstrap status while setup is running, stopping immediately once ready
   useEffect(() => {
