@@ -126,12 +126,9 @@ def unpack_audio_frame(data: bytes) -> tuple[int, int, int, int, int, int, bytes
     return version, channel, codec, flags, seq, ts_ms, data[HEADER_STRUCT.size :]
 
 
-def is_pcm_silence(pcm: bytes, threshold: int = 4) -> bool:
+def is_pcm_silence(pcm: bytes | bytearray | memoryview, threshold: int = 4) -> bool:
     """Return True if 16-bit signed little-endian PCM frame is effectively silent."""
-    if not pcm:
-        return True
-    sample_count = len(pcm) // 2
-    if sample_count == 0:
+    if len(pcm) < 2:
         return True
     # Sample every 16th value for fast silence detection across 1920 samples.
     step = 32
@@ -190,7 +187,6 @@ class LibOpusEncoder:
             self._lib = ctypes.CDLL(lib_name)
 
         self._create_string_buffer = ctypes.create_string_buffer
-        self._memmove = ctypes.memmove
         self._memset = ctypes.memset
         self._addressof = ctypes.addressof
         self._lib.opus_encoder_create.argtypes = [
@@ -232,7 +228,9 @@ class LibOpusEncoder:
             ((sample_rate * DEFAULT_FRAME_DURATION_MS) // 1000) * channels * 2
         )
         self._in_buf = self._create_string_buffer(self._in_buf_size)
+        self._in_view = memoryview(self._in_buf).cast("B")
         self._out_buf = (ctypes.c_ubyte * 4000)()
+        self._out_view = memoryview(self._out_buf)
         with contextlib.suppress(Exception):
             self._lib.opus_encoder_ctl(
                 self._state, OPUS_SET_BITRATE_REQUEST, ctypes.c_int32(bitrate)
@@ -241,24 +239,29 @@ class LibOpusEncoder:
                 self._state, OPUS_SET_SIGNAL_REQUEST, ctypes.c_int32(OPUS_SIGNAL_MUSIC)
             )
 
-    def encode(self, pcm: bytes, frame_size: int) -> bytes:
+    def encode(self, pcm: bytes | bytearray | memoryview, frame_size: int) -> bytes:
         if self._state is None:
             raise RuntimeError("Opus encoder is closed")
         expected = frame_size * self._channels * 2
         if expected > self._in_buf_size:
+            self._in_view.release()
             self._in_buf = self._create_string_buffer(expected)
             self._in_buf_size = expected
+            self._in_view = memoryview(self._in_buf).cast("B")
         pcm_len = len(pcm)
-        if pcm_len >= expected:
-            self._memmove(self._in_buf, pcm, expected)
-        else:
-            if pcm_len > 0:
-                self._memmove(self._in_buf, pcm, pcm_len)
-            self._memset(
-                self._addressof(self._in_buf) + pcm_len,
-                0,
-                expected - pcm_len,
-            )
+        with memoryview(pcm).cast("B") as pcm_view:
+            if pcm_len == expected:
+                self._in_view[:expected] = pcm_view
+            elif pcm_len > expected:
+                self._in_view[:expected] = pcm_view[:expected]
+            else:
+                if pcm_len > 0:
+                    self._in_view[:pcm_len] = pcm_view
+                self._memset(
+                    self._addressof(self._in_buf) + pcm_len,
+                    0,
+                    expected - pcm_len,
+                )
         nbytes = int(
             self._lib.opus_encode(
                 self._state,
@@ -270,13 +273,17 @@ class LibOpusEncoder:
         )
         if nbytes < 0:
             raise RuntimeError(f"opus_encode failed (err={nbytes})")
-        return bytes(self._out_buf[:nbytes])
+        return self._out_view[:nbytes].tobytes()
 
     def close(self) -> None:
         if self._state is not None:
             with contextlib.suppress(Exception):
                 self._lib.opus_encoder_destroy(self._state)
             self._state = None
+        with contextlib.suppress(Exception):
+            self._in_view.release()
+        with contextlib.suppress(Exception):
+            self._out_view.release()
 
 
 class CaptureStreamProtocol(Protocol):
@@ -324,42 +331,82 @@ class PipeWireCaptureStream:
             stderr=subprocess.DEVNULL,
             bufsize=0,
         )
+        self._closed = False
+        self._read_buf = bytearray(((sample_rate * latency_ms) // 1000) * channels * 2)
+        self._selector: selectors.BaseSelector | None = None
+        stdout = self._proc.stdout
+        if stdout is not None:
+            sel = selectors.DefaultSelector()
+            try:
+                sel.register(stdout, selectors.EVENT_READ)
+            except (OSError, ValueError):
+                sel.close()
+            else:
+                self._selector = sel
+
+    def readinto(self, buffer: bytearray | memoryview) -> int:
+        stdout = self._proc.stdout
+        sel = self._selector
+        if stdout is None or sel is None or self._closed:
+            return 0
+        readinto_fn: Callable[[memoryview], int | None] | None = getattr(
+            stdout, "readinto", None
+        )
+        with memoryview(buffer) as view:
+            size = len(view)
+            if size == 0:
+                return 0
+            total = 0
+            deadline = time.monotonic() + self._read_timeout
+            try:
+                while total < size:
+                    if self._closed:
+                        return 0
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(
+                            f"PipeWire capture read timed out after {self._read_timeout:.2f}s"
+                        )
+                    events = sel.select(timeout=remaining)
+                    if not events:
+                        raise TimeoutError(
+                            f"PipeWire capture read timed out after {self._read_timeout:.2f}s"
+                        )
+                    if readinto_fn is not None:
+                        target = view if total == 0 else view[total:]
+                        n = readinto_fn(target)
+                        if not n:
+                            break
+                        total += n
+                    else:
+                        chunk = os.read(stdout.fileno(), size - total)
+                        if not chunk:
+                            break
+                        chunk_len = len(chunk)
+                        view[total : total + chunk_len] = chunk
+                        total += chunk_len
+            except TimeoutError:
+                raise
+            except (OSError, ValueError):
+                return 0
+        return total
 
     def read(self, size: int) -> bytes:
-        stdout = self._proc.stdout
-        if stdout is None:
+        if size <= 0:
             return b""
-        try:
-            fd = stdout.fileno()
-        except (OSError, ValueError):
-            return b""
-        buf = bytearray()
-        deadline = time.monotonic() + self._read_timeout
-        sel = selectors.DefaultSelector()
-        try:
-            sel.register(fd, selectors.EVENT_READ)
-            while len(buf) < size:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError(
-                        f"PipeWire capture read timed out after {self._read_timeout:.2f}s"
-                    )
-                events = sel.select(timeout=remaining)
-                if not events:
-                    raise TimeoutError(
-                        f"PipeWire capture read timed out after {self._read_timeout:.2f}s"
-                    )
-                chunk = os.read(fd, size - len(buf))
-                if not chunk:
-                    break
-                buf.extend(chunk)
-        except ValueError:
-            return b""
-        finally:
-            sel.close()
-        return bytes(buf)
+        if len(self._read_buf) < size:
+            self._read_buf = bytearray(size)
+        with memoryview(self._read_buf) as buf_view:
+            with buf_view[:size] as target:
+                n = self.readinto(target)
+            if n <= 0:
+                return b""
+            return buf_view[:n].tobytes()
 
     def close(self) -> None:
+        self._closed = True
+        sel = self._selector
+        self._selector = None
         proc = self._proc
         if proc.poll() is None:
             with contextlib.suppress(OSError):
@@ -371,6 +418,9 @@ class PipeWireCaptureStream:
                     proc.kill()
                 with contextlib.suppress(OSError, subprocess.SubprocessError):
                     proc.wait(timeout=0.5)
+        if sel is not None:
+            with contextlib.suppress(OSError, ValueError):
+                sel.close()
         if proc.stdout is not None:
             with contextlib.suppress(OSError):
                 proc.stdout.close()
@@ -817,7 +867,7 @@ class DesktopAudioStreamer:
         while not self._stop_event.is_set():
             if not self._has_clients_event.wait(timeout=0.25):
                 continue
-            if self._stop_event.is_set() or self.client_count == 0:
+            if self._stop_event.is_set() or not self._clients_snapshot:
                 continue
 
             if not self._default_sink_ensured.is_set():
@@ -825,6 +875,7 @@ class DesktopAudioStreamer:
 
             encoder: OpusEncoderProtocol | None = None
             capture: CaptureStreamProtocol | None = None
+            pcm_view: memoryview | None = None
             should_retry_backoff = False
             try:
                 encoder = self._encoder_factory()
@@ -833,14 +884,33 @@ class DesktopAudioStreamer:
                     self._active_capture = capture
                 self._capture_active.set()
 
+                capture_readinto: Callable[[memoryview], int] | None = getattr(
+                    capture, "readinto", None
+                )
+                if capture_readinto is not None:
+                    pcm_buf = bytearray(self.frame_bytes)
+                    pcm_view = memoryview(pcm_buf)
+
                 silent_frames = 0
                 dtx_suppressed = False
-                while not self._stop_event.is_set() and self.client_count > 0:
-                    pcm = capture.read(self.frame_bytes)
-                    if not pcm:
-                        break
-                    if len(pcm) < self.frame_bytes:
-                        pcm = pcm + b"\x00" * (self.frame_bytes - len(pcm))
+                while not self._stop_event.is_set() and self._clients_snapshot:
+                    pcm: bytes | memoryview
+                    if capture_readinto is not None and pcm_view is not None:
+                        nread = capture_readinto(pcm_view)
+                        if nread <= 0:
+                            break
+                        if nread < self.frame_bytes:
+                            pcm_view[nread:] = b"\x00" * (self.frame_bytes - nread)
+                        pcm = pcm_view
+                    else:
+                        raw_pcm = capture.read(self.frame_bytes)
+                        if not raw_pcm:
+                            break
+                        if len(raw_pcm) < self.frame_bytes:
+                            raw_pcm = raw_pcm + b"\x00" * (
+                                self.frame_bytes - len(raw_pcm)
+                            )
+                        pcm = raw_pcm
                     if is_pcm_silence(pcm):
                         silent_frames += 1
                         if dtx_suppressed:
@@ -866,7 +936,13 @@ class DesktopAudioStreamer:
                         silent_frames = 0
                         dtx_suppressed = False
 
-                    encoded = encoder.encode(pcm, self.frame_samples)
+                    if isinstance(encoder, LibOpusEncoder):
+                        encoded = encoder.encode(pcm, self.frame_samples)
+                    else:
+                        encoded = encoder.encode(
+                            pcm if isinstance(pcm, bytes) else pcm.tobytes(),
+                            self.frame_samples,
+                        )
                     if not encoded:
                         continue
                     self._seq = (self._seq + 1) & 0xFFFFFFFF
@@ -888,10 +964,12 @@ class DesktopAudioStreamer:
                 ValueError,
                 subprocess.SubprocessError,
             ) as exc:
-                if not self._stop_event.is_set() and self.client_count > 0:
+                if not self._stop_event.is_set() and self._clients_snapshot:
                     _log(f"capture/encode error: {exc}; retrying")
                     should_retry_backoff = True
             finally:
+                if pcm_view is not None:
+                    pcm_view.release()
                 self._capture_active.clear()
                 self._close_active_capture()
                 if encoder is not None:
@@ -900,7 +978,7 @@ class DesktopAudioStreamer:
             if (
                 should_retry_backoff
                 and not self._stop_event.is_set()
-                and self.client_count > 0
+                and self._clients_snapshot
             ):
                 self._stop_event.wait(0.5)
 
