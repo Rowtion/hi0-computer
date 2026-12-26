@@ -17,43 +17,17 @@ import {
   type Hi0SystemControlPatch,
   type LiveSubtitleStyle,
 } from '@hi0/managed-agent';
-import type { SharedWallpaperState, SystemPreferences } from './routes/system-routes.js';
+import {
+  pickNextCuratedScenicPhoto,
+  type SharedWallpaperState,
+} from '@hi0/protocol';
+import type { SystemPreferences } from './routes/system-routes.js';
 
 export interface PersistedLiveVoicePreferences {
   voice: Hi0LiveVoiceId;
   model: 'gemini-live-duplex-1' | 'gemini-live-1';
   orbDefaultInteraction: 'voice' | 'text';
   subtitles: LiveSubtitleStyle;
-}
-
-const CURATED_SCENIC_PHOTOS = [
-  { id: '866', author: 'Samuel Zeller', w: 4704, h: 3136, src: '9RqA6tnT0gA' },
-  { id: '992', author: 'Elliott Engelmann', w: 4000, h: 2660, src: 'DjlKxYFJlTc' },
-  { id: '184', author: 'Tim de Groot', w: 4288, h: 2848, src: 'yNGQ830uFB4' },
-  { id: '876', author: 'Carmine De Fazio', w: 5000, h: 3338, src: '3ytjETpQMNY' },
-  { id: '450', author: 'Tanvi Malik', w: 4288, h: 2848, src: 'OeC1wIsKNpk' },
-  { id: '377', author: 'Martin Staněk', w: 4884, h: 3256, src: '8WClaa1CmZ0' },
-  { id: '525', author: 'Luca Zanon', w: 5000, h: 3333, src: 'aViOQZzikVs' },
-  { id: '724', author: 'Nelly Volkovich', w: 5000, h: 3333, src: 'ZSMgNjYrHRM' },
-  { id: '922', author: 'Patrick Hendry', w: 4452, h: 2472, src: '37ZuGYD3JOk' },
-  { id: '715', author: 'Leah Tardivel', w: 4272, h: 2848, src: 'v8-AqxWvb6A' },
-  { id: '426', author: 'Ales Krivec', w: 4272, h: 2848, src: '01ZeHnK3F_4' },
-  { id: '905', author: 'Caitlin Wynne', w: 5000, h: 3333, src: '94sVs1D3Vvw' },
-  { id: '327', author: 'Ryan Schroeder', w: 4442, h: 2961, src: 'Gg7uKdHFb_c' },
-  { id: '702', author: 'Dominik Schröder', w: 5000, h: 3333, src: '9PCmMdc4Crw' },
-  { id: '733', author: 'Dominik Schröder', w: 5000, h: 3334, src: 'FIKD9t5_5zQ' },
-  { id: '942', author: 'Carl Nenzen Loven', w: 5000, h: 3333, src: 'busqfOj6i80' },
-  { id: '964', author: 'Jon Ottosson', w: 5000, h: 3490, src: 'YD1uvthZwg4' },
-  { id: '814', author: 'Ales Krivec', w: 5000, h: 3272, src: 'duoMdMm3aY0' },
-  { id: '675', author: 'Barn Images', w: 4000, h: 2678, src: 'hBYzBU1xP6s' },
-  { id: '969', author: 'Lee Miller', w: 4360, h: 2900, src: '_rsGm7nob3w' },
-] as const;
-
-function pickNextCuratedScenicPhoto(currentPhotoId?: string | null) {
-  const pool = CURATED_SCENIC_PHOTOS.filter((p) => p.id !== currentPhotoId);
-  const candidates = pool.length > 0 ? pool : CURATED_SCENIC_PHOTOS;
-  const idx = Math.floor(Math.random() * candidates.length);
-  return { ...candidates[idx]! };
 }
 
 export function normalizePersistedLiveVoicePreferences(

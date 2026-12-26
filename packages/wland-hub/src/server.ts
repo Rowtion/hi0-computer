@@ -1202,7 +1202,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
           : fallback.resourceQuota.memoryGb;
       const network = normalizeNetworkPrefs(raw.network, fallback.network);
       const scenes = normalizeScenes(raw.scenes, fallback.scenes);
-      const wallpaper = normalizeSharedWallpaperState(raw.wallpaper);
+      const wallpaper = normalizeSharedWallpaperState(raw.wallpaper, {
+        defaultUpdatedAt: Date.now(),
+      });
       const savedTheme: 'light' | 'dark' | undefined =
         raw.theme === 'light' || raw.theme === 'dark' ? raw.theme : undefined;
       const savedThemePref: 'light' | 'dark' | 'system' | undefined =
@@ -2591,7 +2593,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         seq,
         hasCustom: false,
         url: null,
-        updatedAt: wpState.updatedAt,
+        updatedAt: wpState.updatedAt ?? null,
         state: wpState,
       });
     },

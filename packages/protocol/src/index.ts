@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type { SettingsOpenTarget } from './settings-routes.js';
+import type { SharedWallpaperState } from './wallpaper.js';
 
 export const DEFAULT_HI0_HUB_PORT = 1108;
 export const DEFAULT_HI0_HUB_URL = `http://127.0.0.1:${DEFAULT_HI0_HUB_PORT}`;
@@ -318,7 +319,7 @@ export type HubServerEvent =
       hasCustom: boolean;
       url: string | null;
       updatedAt: number | null;
-      state?: unknown | null;
+      state?: SharedWallpaperState | null;
     }
   | {
       type: 'theme.changed';
@@ -525,3 +526,4 @@ export * from './managed-agent-presets.js';
 export * from './desktop-customization.js';
 export * from './settings-routes.js';
 export * from './subtitle-style.js';
+export * from './wallpaper.js';
