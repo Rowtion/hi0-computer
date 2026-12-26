@@ -1,4 +1,4 @@
-import { SETTINGS_OPEN_TARGETS } from '@hi0/protocol';
+import { BUILTIN_WALLPAPER_IDS, SETTINGS_OPEN_TARGETS } from '@hi0/protocol';
 import {
   ORB_EYE_STYLES,
   ORB_PRESET_DEFINITIONS,
@@ -12,6 +12,9 @@ interface ToolParametersSchemaOptions {
 }
 
 const VOICE_ID_LIST_LABEL = HI0_LIVE_VOICE_CATALOG.map((voice) => `"${voice.id}"`).join(', ');
+const WALLPAPER_PRESET_LIST_LABEL = [...BUILTIN_WALLPAPER_IDS, 'random']
+  .map((id) => `"${id}"`)
+  .join(', ');
 const ORB_PRESET_ENUM = [...ORB_PRESET_DEFINITIONS.map((item) => item.preset), 'custom'] as const;
 
 function withOptionalAdditionalProperties(
@@ -93,8 +96,7 @@ export function buildHi0SystemSettingsParametersSchema(
         },
         wallpaper: {
           type: 'string',
-          description:
-            'Wallpaper preset ("alpine-mist", "abyss-sea", "amber-dusk", "forest-veil", "glacier-silk", "paper-morning", "solid-dark", "solid-light", "random") or a /workspace image path.',
+          description: `Wallpaper preset (${WALLPAPER_PRESET_LIST_LABEL}) or a /workspace image path.`,
         },
         wallpaperPath: {
           type: 'string',

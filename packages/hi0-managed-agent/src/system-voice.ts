@@ -1,4 +1,8 @@
-import { isSettingsRouteId, type SettingsOpenTarget } from '@hi0/protocol';
+import {
+  isSettingsRouteId,
+  type BuiltinWallpaperId,
+  type SettingsOpenTarget,
+} from '@hi0/protocol';
 import {
   normalizeHexColor,
   type AgentOrbEyeStyle,
@@ -205,7 +209,7 @@ export interface Hi0SystemControlPatch {
   orbDefaultInteraction?: Hi0OrbDefaultInteraction;
   subtitles?: LiveSubtitleStylePatch;
   theme?: 'light' | 'dark' | 'system';
-  wallpaper?: string;
+  wallpaper?: BuiltinWallpaperId | 'random';
   wallpaperPath?: string;
   language?: 'zh-Hans' | 'en';
   networkMode?: 'all' | 'allowlist' | 'none';
@@ -219,7 +223,7 @@ export interface Hi0SystemControlPatch {
   openSettings?: Hi0SettingsRouteTarget;
 }
 
-const WALLPAPER_ALIAS_MAP: ReadonlyArray<{ pattern: RegExp; id: string }> = [
+const WALLPAPER_ALIAS_MAP: ReadonlyArray<{ pattern: RegExp; id: BuiltinWallpaperId | 'random' }> = [
   { pattern: /^alpine-mist$|alpine|mountain|mist|云海|远山|山脉|雪山|雾山/i, id: 'alpine-mist' },
   { pattern: /^abyss-sea$|abyss|ocean|sea|深海|海洋|流光/i, id: 'abyss-sea' },
   { pattern: /^amber-dusk$|amber|dusk|sunset|warm|琥珀|暮色|黄昏|日落|暖色/i, id: 'amber-dusk' },
@@ -303,7 +307,7 @@ function normalizeThemeChoice(raw: unknown): 'light' | 'dark' | 'system' | undef
   return undefined;
 }
 
-function normalizeWallpaperChoice(raw: unknown): string | undefined {
+function normalizeWallpaperChoice(raw: unknown): BuiltinWallpaperId | 'random' | undefined {
   if (typeof raw !== 'string') return undefined;
   const clean = raw.trim();
   if (!clean) return undefined;

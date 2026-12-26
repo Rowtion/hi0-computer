@@ -16,6 +16,12 @@ import { homedir } from 'node:os';
 import { extname, join } from 'node:path';
 import { pipeline } from 'node:stream';
 import { promisify } from 'node:util';
+import {
+  normalizeSharedWallpaperState,
+  type SharedWallpaperPhoto,
+  type SharedWallpaperSelection,
+  type SharedWallpaperState,
+} from '@hi0/protocol';
 import { sendApiError } from '../api-error.js';
 import type { MacAppUpdater } from '../app-updater.js';
 import type { DevPortProxyManager } from '../dev-port-proxy.js';
@@ -280,85 +286,12 @@ async function readBinaryBody(req: IncomingMessage, maxBytes: number): Promise<B
 
 export type OnboardingSceneId = 'office' | 'dev' | 'research' | 'creative3d';
 
-export interface SharedWallpaperPhoto {
-  id: string;
-  author: string;
-  src: string;
-  w: number;
-  h: number;
-}
-
-export type SharedWallpaperSelection =
-  | { kind: 'random' }
-  | { kind: 'preset'; id: string }
-  | { kind: 'photo'; photo: SharedWallpaperPhoto }
-  | { kind: 'custom' };
-
-export interface SharedWallpaperState {
-  selection: SharedWallpaperSelection;
-  activePhoto?: SharedWallpaperPhoto | null;
-  fallbackPresetId?: string | null;
-  updatedAt: number;
-}
-
-const VALID_BUILTIN_WALLPAPER_IDS = new Set([
-  'abyss-sea',
-  'alpine-mist',
-  'amber-dusk',
-  'forest-veil',
-  'paper-morning',
-  'glacier-silk',
-  'solid-light',
-  'solid-dark',
-]);
-
-function normalizeSharedWallpaperPhoto(raw: unknown): SharedWallpaperPhoto | null {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const obj = raw as Record<string, unknown>;
-  const id = typeof obj.id === 'string' ? obj.id.trim().slice(0, 64) : '';
-  const author = typeof obj.author === 'string' ? obj.author.trim().slice(0, 120) : '';
-  const src = typeof obj.src === 'string' ? obj.src.trim().slice(0, 120) : '';
-  const w = typeof obj.w === 'number' && Number.isFinite(obj.w) && obj.w > 0 ? Math.round(obj.w) : 0;
-  const h = typeof obj.h === 'number' && Number.isFinite(obj.h) && obj.h > 0 ? Math.round(obj.h) : 0;
-  if (!id || !author || !src || w <= 0 || h <= 0) return null;
-  return { id, author, src, w, h };
-}
-
-export function normalizeSharedWallpaperState(raw: unknown): SharedWallpaperState | null {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const obj = raw as Record<string, unknown>;
-  const sel = obj.selection;
-  if (!sel || typeof sel !== 'object' || Array.isArray(sel)) return null;
-  const selObj = sel as Record<string, unknown>;
-  const kind = selObj.kind;
-  let selection: SharedWallpaperSelection | null = null;
-  if (kind === 'random') {
-    selection = { kind: 'random' };
-  } else if (kind === 'custom') {
-    selection = { kind: 'custom' };
-  } else if (kind === 'preset' && typeof selObj.id === 'string' && VALID_BUILTIN_WALLPAPER_IDS.has(selObj.id)) {
-    selection = { kind: 'preset', id: selObj.id };
-  } else if (kind === 'photo') {
-    const photo = normalizeSharedWallpaperPhoto(selObj.photo);
-    if (photo) selection = { kind: 'photo', photo };
-  }
-  if (!selection) return null;
-  const activePhoto = normalizeSharedWallpaperPhoto(obj.activePhoto);
-  const fallbackPresetId =
-    typeof obj.fallbackPresetId === 'string' && VALID_BUILTIN_WALLPAPER_IDS.has(obj.fallbackPresetId)
-      ? obj.fallbackPresetId
-      : null;
-  const updatedAt =
-    typeof obj.updatedAt === 'number' && Number.isFinite(obj.updatedAt) && obj.updatedAt > 0
-      ? Math.round(obj.updatedAt)
-      : Date.now();
-  return {
-    selection,
-    activePhoto: activePhoto ?? null,
-    fallbackPresetId,
-    updatedAt,
-  };
-}
+export {
+  normalizeSharedWallpaperState,
+  type SharedWallpaperPhoto,
+  type SharedWallpaperSelection,
+  type SharedWallpaperState,
+};
 
 export interface ExternalAgentAccessStatus {
   enabled: boolean;
@@ -555,10 +488,14 @@ export function createSystemRouteHandler(deps: {
 
     if (req.method === 'PUT' && url.pathname === '/api/wallpaper/state') {
       const body = (await deps.readJsonBody(req).catch(() => ({}))) as Record<string, unknown>;
-      const normalized = normalizeSharedWallpaperState({
-        ...body,
-        updatedAt: Date.now(),
-      });
+      const now = Date.now();
+      const normalized = normalizeSharedWallpaperState(
+        {
+          ...body,
+          updatedAt: now,
+        },
+        { defaultUpdatedAt: now },
+      );
       if (!normalized) {
         deps.sendJson(res, 400, { ok: false, error: 'Invalid wallpaper state' });
         return true;

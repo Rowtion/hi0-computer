@@ -1,3 +1,13 @@
+import {
+  CURATED_SCENIC_PHOTOS,
+  isBuiltinWallpaperId,
+  normalizeSharedWallpaperPhoto,
+  normalizeSharedWallpaperState,
+  type BuiltinWallpaperId,
+  type SharedWallpaperPhoto,
+  type SharedWallpaperSelection,
+  type SharedWallpaperState,
+} from '@hi0/protocol';
 import { useSyncExternalStore } from 'react';
 import { t, type LocaleId, type MessageKey } from './i18n';
 import { hubFetch } from './lib/hub-auth';
@@ -15,15 +25,7 @@ const LEGACY_V2_KEY = 'hi0.wallpaper.v2';
 export const HINT_KEY = 'hi0.wallpaper.hint.v2';
 const CACHE_PREFIX = '/__hi0/wallpaper/photo/';
 
-export type BuiltinWallpaperId =
-  | 'abyss-sea'
-  | 'alpine-mist'
-  | 'amber-dusk'
-  | 'forest-veil'
-  | 'paper-morning'
-  | 'glacier-silk'
-  | 'solid-light'
-  | 'solid-dark';
+export type { BuiltinWallpaperId };
 
 export interface WallpaperPreset {
   id: BuiltinWallpaperId;
@@ -39,32 +41,14 @@ export interface WallpaperPreset {
   accentLight?: string;
 }
 
-export interface WallpaperPhoto {
-  id: string;
-  author: string;
-  /** Unsplash photo ID for attribution link: https://unsplash.com/photos/<src> */
-  src: string;
-  w: number;
-  h: number;
-}
+export type WallpaperPhoto = SharedWallpaperPhoto;
 
-export type WallpaperSelection =
-  | { kind: 'random' }
-  | { kind: 'preset'; id: BuiltinWallpaperId }
-  | { kind: 'photo'; photo: WallpaperPhoto }
-  | { kind: 'custom' };
+export type WallpaperSelection = SharedWallpaperSelection;
 
 export interface WallpaperPrefs {
   selection: WallpaperSelection;
   /** Last random photo ID so consecutive loads never repeat. */
   lastPhotoId: string | null;
-}
-
-interface SharedWallpaperState {
-  selection: WallpaperSelection;
-  activePhoto?: WallpaperPhoto | null;
-  fallbackPresetId?: BuiltinWallpaperId | null;
-  updatedAt?: number;
 }
 
 export interface WallpaperHint {
@@ -256,30 +240,9 @@ export function resolveWallpaperAmbientAccent(
 
 /**
  * Hi0-exclusive curated high-res (>=4000px landscape) Unsplash photography pool via Lorem Picsum.
- * Visually curated for calm, matte, architectural & atmospheric desktop legibility (zero overlap with Unkernel).
+ * Re-exported from `@hi0/protocol` as the single source of truth across Hub and console.
  */
-export const CURATED_PHOTOS: WallpaperPhoto[] = [
-  { id: '866', author: 'Samuel Zeller', w: 4704, h: 3136, src: '9RqA6tnT0gA' },
-  { id: '992', author: 'Elliott Engelmann', w: 4000, h: 2660, src: 'DjlKxYFJlTc' },
-  { id: '184', author: 'Tim de Groot', w: 4288, h: 2848, src: 'yNGQ830uFB4' },
-  { id: '876', author: 'Carmine De Fazio', w: 5000, h: 3338, src: '3ytjETpQMNY' },
-  { id: '450', author: 'Tanvi Malik', w: 4288, h: 2848, src: 'OeC1wIsKNpk' },
-  { id: '377', author: 'Martin Staněk', w: 4884, h: 3256, src: '8WClaa1CmZ0' },
-  { id: '525', author: 'Luca Zanon', w: 5000, h: 3333, src: 'aViOQZzikVs' },
-  { id: '724', author: 'Nelly Volkovich', w: 5000, h: 3333, src: 'ZSMgNjYrHRM' },
-  { id: '922', author: 'Patrick Hendry', w: 4452, h: 2472, src: '37ZuGYD3JOk' },
-  { id: '715', author: 'Leah Tardivel', w: 4272, h: 2848, src: 'v8-AqxWvb6A' },
-  { id: '426', author: 'Ales Krivec', w: 4272, h: 2848, src: '01ZeHnK3F_4' },
-  { id: '905', author: 'Caitlin Wynne', w: 5000, h: 3333, src: '94sVs1D3Vvw' },
-  { id: '327', author: 'Ryan Schroeder', w: 4442, h: 2961, src: 'Gg7uKdHFb_c' },
-  { id: '702', author: 'Dominik Schröder', w: 5000, h: 3333, src: '9PCmMdc4Crw' },
-  { id: '733', author: 'Dominik Schröder', w: 5000, h: 3334, src: 'FIKD9t5_5zQ' },
-  { id: '942', author: 'Carl Nenzen Loven', w: 5000, h: 3333, src: 'busqfOj6i80' },
-  { id: '964', author: 'Jon Ottosson', w: 5000, h: 3490, src: 'YD1uvthZwg4' },
-  { id: '814', author: 'Ales Krivec', w: 5000, h: 3272, src: 'duoMdMm3aY0' },
-  { id: '675', author: 'Barn Images', w: 4000, h: 2678, src: 'hBYzBU1xP6s' },
-  { id: '969', author: 'Lee Miller', w: 4360, h: 2900, src: '_rsGm7nob3w' },
-];
+export const CURATED_PHOTOS: readonly WallpaperPhoto[] = CURATED_SCENIC_PHOTOS;
 
 export const DEFAULT_WALLPAPER_PREFS: WallpaperPrefs = {
   selection: { kind: 'random' },
@@ -292,9 +255,7 @@ const clamp = (n: number, lo: number, hi: number): number => Math.min(hi, Math.m
 const isNonEmptyStr = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && v.length < 200;
 const isFiniteNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
 
-export function isBuiltinPresetId(id: unknown): id is BuiltinWallpaperId {
-  return typeof id === 'string' && WALLPAPER_PRESETS.some((p) => p.id === id);
-}
+export const isBuiltinPresetId = isBuiltinWallpaperId;
 
 export function findWallpaperPreset(id: string): WallpaperPreset {
   return WALLPAPER_PRESETS.find((p) => p.id === id) ?? WALLPAPER_PRESETS[0];
@@ -312,18 +273,13 @@ export function defaultOfflinePreset(theme: 'light' | 'dark'): WallpaperPreset {
   return findWallpaperPreset(theme === 'light' ? 'paper-morning' : 'alpine-mist');
 }
 
+const CONSOLE_PHOTO_PARSE_OPTIONS = {
+  requireNumericId: true,
+  defaultDimensions: { w: 5000, h: 3333 },
+} as const;
+
 export function parsePhoto(v: unknown): WallpaperPhoto | null {
-  const p = v as Partial<WallpaperPhoto> | null;
-  if (!p || !isNonEmptyStr(p.id) || !/^\d+$/.test(p.id) || !isNonEmptyStr(p.author) || !isNonEmptyStr(p.src)) {
-    return null;
-  }
-  return {
-    id: p.id,
-    author: p.author,
-    src: p.src,
-    w: isFiniteNum(p.w) && p.w > 0 ? p.w : 5000,
-    h: isFiniteNum(p.h) && p.h > 0 ? p.h : 3333,
-  };
+  return normalizeSharedWallpaperPhoto(v, CONSOLE_PHOTO_PARSE_OPTIONS);
 }
 
 export function parsePrefs(raw: string | null, legacyV2?: string | null): WallpaperPrefs {
@@ -375,7 +331,7 @@ export function selectionKey(sel: WallpaperSelection): string {
 }
 
 export function pickRandomPhoto(
-  pool: WallpaperPhoto[],
+  pool: readonly WallpaperPhoto[],
   excludeIds: Array<string | null | undefined>,
   rnd: () => number = Math.random,
 ): WallpaperPhoto | null {
@@ -672,40 +628,6 @@ const initialServerSyncPromise = new Promise<void>((resolve) => {
 
 function wallpaperStateFingerprint(remote: SharedWallpaperState): string {
   return `${selectionKey(remote.selection)}|${remote.activePhoto?.id ?? ''}|${remote.fallbackPresetId ?? ''}`;
-}
-
-function parseRemoteSelection(raw: unknown): WallpaperSelection | null {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const sel = raw as { kind?: unknown; id?: unknown; photo?: unknown };
-  if (sel.kind === 'random') return { kind: 'random' };
-  if (sel.kind === 'custom') return { kind: 'custom' };
-  if (sel.kind === 'preset' && isBuiltinPresetId(sel.id)) {
-    return { kind: 'preset', id: sel.id };
-  }
-  if (sel.kind === 'photo') {
-    const photo = parsePhoto(sel.photo);
-    if (photo) return { kind: 'photo', photo };
-  }
-  return null;
-}
-
-function parseRemoteWallpaperState(raw: unknown): SharedWallpaperState | null {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const obj = raw as Record<string, unknown>;
-  const selection = parseRemoteSelection(obj.selection);
-  if (!selection) return null;
-  const activePhoto = parsePhoto(obj.activePhoto);
-  const fallbackPresetId = isBuiltinPresetId(obj.fallbackPresetId)
-    ? obj.fallbackPresetId
-    : null;
-  const updatedAt =
-    typeof obj.updatedAt === 'number' && Number.isFinite(obj.updatedAt) ? obj.updatedAt : undefined;
-  return {
-    selection,
-    activePhoto: activePhoto ?? null,
-    fallbackPresetId,
-    ...(updatedAt !== undefined ? { updatedAt } : {}),
-  };
 }
 
 function publishWallpaperStateToHub(
@@ -1282,7 +1204,7 @@ export function syncServerWallpaperState(
   rawRemote: unknown,
   opts?: { customUrl?: string | null; hasCustom?: boolean; resetIfEmpty?: boolean },
 ): void {
-  const remote = parseRemoteWallpaperState(rawRemote);
+  const remote = normalizeSharedWallpaperState(rawRemote, CONSOLE_PHOTO_PARSE_OPTIONS);
   if (opts && opts.hasCustom !== undefined) {
     patchState({ customUrl: opts.hasCustom ? (opts.customUrl ?? null) : null });
   }
