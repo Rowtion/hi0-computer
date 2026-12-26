@@ -1704,6 +1704,65 @@ test('.github/workflows/build-windows.yml aligns runtime-amd64 jobs with backwar
   );
 });
 
+test('.github/workflows/build-windows.yml publish-runtime-amd64 verifies .sha256 sidecars, prunes unlisted assets, and verifies live release state', () => {
+  const workflowPath = resolve(import.meta.dirname, '../../../.github/workflows/build-windows.yml');
+  const workflow = readFileSync(workflowPath, 'utf8').replace(/\r\n/g, '\n');
+
+  const startMatch = /^  publish-runtime-amd64:\n/m.exec(workflow);
+  assert.ok(startMatch, "expected job 'publish-runtime-amd64' in build-windows.yml");
+  const afterStart = workflow.slice(startMatch.index + startMatch[0].length);
+  const nextJobMatch = /^  [a-zA-Z0-9_-]+:\n/m.exec(afterStart);
+  const publishJob = nextJobMatch ? afterStart.slice(0, nextJobMatch.index) : afterStart;
+
+  // Permissions remain narrowly scoped
+  assert.match(publishJob, /^\s+contents:\s*write$/m);
+  assert.match(publishJob, /^\s+id-token:\s*write$/m);
+  assert.match(publishJob, /^\s+attestations:\s*write$/m);
+
+  // Pre-publish verification validates .sha256 sidecars against both manifest.json and archive digests
+  assert.match(publishJob, /f"\{filename\}\.sha256"/);
+  assert.match(publishJob, /len\(parts\)\s*==\s*2/);
+  assert.match(publishJob, /sidecar_name\s*==\s*filename/);
+  assert.match(publishJob, /sidecar_sha\s*==\s*expected_sha/);
+  assert.match(publishJob, /sidecar_sha\s*==\s*actual_sha/);
+
+  // Publish step creates release if missing, uploads the 7 allowlisted assets with --clobber, and prunes unlisted assets
+  for (const asset of [
+    'hi0-runtime-v1-amd64.vhdx.gz',
+    'hi0-runtime-v1-amd64.vhdx.gz.sha256',
+    'hi0-runtime-v1-amd64-rootfs.tar.gz',
+    'hi0-runtime-v1-amd64-rootfs.tar.gz.sha256',
+    'hi0-runtime-v1-amd64.tar.gz',
+    'hi0-runtime-v1-amd64.tar.gz.sha256',
+    'manifest.json',
+  ]) {
+    assert.ok(publishJob.includes(`"${asset}"`), `expected allowlisted asset ${asset} in publish-runtime-amd64`);
+  }
+  assert.match(publishJob, /gh release create "\$RELEASE_TAG"/);
+  assert.match(publishJob, /gh release upload "\$RELEASE_TAG"[\s\S]*--clobber/);
+  assert.match(publishJob, /gh release view "\$RELEASE_TAG"[^\n]*--json assets/);
+  assert.match(publishJob, /gh release delete-asset "\$RELEASE_TAG" "\$stale_asset"[\s\S]*--yes/);
+
+  // Post-publish verification downloads only manifest.json and .sha256 sidecars (no binary archives)
+  const downloadMatch = /gh release download "\$RELEASE_TAG"[\s\S]*?--clobber/.exec(publishJob);
+  assert.ok(downloadMatch, 'expected post-publish gh release download step in publish-runtime-amd64');
+  const downloadCmd = downloadMatch[0];
+  assert.match(downloadCmd, /-p "manifest\.json"/);
+  assert.match(downloadCmd, /-p "hi0-runtime-v1-amd64\.tar\.gz\.sha256"/);
+  assert.match(downloadCmd, /-p "hi0-runtime-v1-amd64-rootfs\.tar\.gz\.sha256"/);
+  assert.match(downloadCmd, /-p "hi0-runtime-v1-amd64\.vhdx\.gz\.sha256"/);
+  assert.doesNotMatch(downloadCmd, /-p "hi0-runtime-v1-amd64\.(?:tar\.gz|vhdx\.gz)"/);
+  assert.doesNotMatch(downloadCmd, /-p "hi0-runtime-v1-amd64-rootfs\.tar\.gz"/);
+
+  // Post-publish verification checks allowlist parity, live sidecars vs live/local manifest, and asset size vs sizeBytes
+  assert.match(publishJob, /extra_assets\s*=/);
+  assert.match(publishJob, /missing_assets\s*=/);
+  assert.match(publishJob, /sidecar_sha\s*==\s*live_sha/);
+  assert.match(publishJob, /sidecar_sha\s*==\s*local_sha/);
+  assert.match(publishJob, /live_asset_by_name\[filename\]\.get\("size"\)/);
+  assert.match(publishJob, /live_asset_size\s*==\s*manifest_size/);
+});
+
 test('RuntimeBootstrapManager cold boot with existing local image reaches ready immediately without waiting for stalled remote manifest', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-stalled-manifest-'));
   let ensureRunningCalledAt = 0;
