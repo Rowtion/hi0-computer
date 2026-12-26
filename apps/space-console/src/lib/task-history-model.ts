@@ -485,6 +485,17 @@ export function parseManagedToolTrace(
   let outputBlock = trace.outputPreview?.trim() ?? '';
   if (parsedOut && typeof parsedOut === 'object' && !Array.isArray(parsedOut)) {
     const rec = parsedOut as Record<string, unknown>;
+    const dataRec =
+      rec.data && typeof rec.data === 'object' && !Array.isArray(rec.data)
+        ? (rec.data as Record<string, unknown>)
+        : null;
+    if (!summary) {
+      const outTitle =
+        (typeof dataRec?.title === 'string' && dataRec.title.trim()) ||
+        (typeof rec.title === 'string' && rec.title.trim()) ||
+        '';
+      if (outTitle) summary = firstMeaningfulLine(outTitle);
+    }
     const chunks: string[] = [];
     if (typeof rec.stdout === 'string' && rec.stdout.trim()) chunks.push(rec.stdout.trim());
     if (typeof rec.stderr === 'string' && rec.stderr.trim()) chunks.push(rec.stderr.trim());
@@ -493,6 +504,9 @@ export function parseManagedToolTrace(
     if (typeof rec.summary === 'string' && rec.summary.trim()) chunks.push(rec.summary.trim());
     if (typeof rec.message === 'string' && rec.message.trim()) chunks.push(rec.message.trim());
     if (typeof rec.title === 'string' && rec.title.trim()) chunks.push(rec.title.trim());
+    if (typeof dataRec?.title === 'string' && dataRec.title.trim()) {
+      chunks.push(dataRec.title.trim());
+    }
     if (typeof rec.savedOutputPath === 'string' && rec.savedOutputPath.trim()) {
       chunks.push(rec.savedOutputPath.trim());
     }
@@ -511,6 +525,10 @@ export function parseManagedToolTrace(
       'savedOutputPath',
       'error',
     ]);
+    if (!summary) {
+      const outTitle = cleanTruncatedJsonDisplay(outputBlock, ['title']);
+      if (outTitle) summary = firstMeaningfulLine(outTitle);
+    }
     if (extracted) {
       outputBlock = extracted;
     }

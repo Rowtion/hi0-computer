@@ -163,6 +163,12 @@ export interface ManagedLiveWebSocketDeps {
     filename?: string;
     sessionId: string;
   }) => Promise<{ path: string; relPath: string; title: string; previewUrl?: string } | null>;
+  publishLiveHtmlArtifact?: (input: {
+    artifactId?: string;
+    title?: string;
+    html: string;
+    sessionId: string;
+  }) => Promise<{ artifactId: string; version: number; previewUrl?: string; title: string } | null>;
   saveLiveAudioClip?: (input: {
     pcmBytes: Buffer;
     sampleRateHz: number;
@@ -1057,6 +1063,7 @@ export function createManagedLiveWebSocketController(
       title: string;
       kind: 'html' | 'hi0-ui';
     }> = [];
+    const artifactIdByOutputId = new Map<string, string>();
     const completedCanvasArtifacts = new Map<
       string,
       {
@@ -2178,10 +2185,23 @@ export function createManagedLiveWebSocketController(
                     : `[System event] Interactive app "${displayLabel}" (outputId=${outputId}) is now ${isInPlaceUpdate ? 'updated in place' : 'rendered'} and ready to interact with on screen (its built-in engine acts on your behalf in real time and syncs updates back to you). Briefly tell the user in one short sentence that it is ready.`,
                 );
 
-                // Persist HTML file and live history asynchronously after delivery, then attach saved metadata
+                // Persist HTML file, versioned Artifact, and live history asynchronously after delivery
                 const saveGen = (saveGenerationByOutputId.get(outputId) ?? 0) + 1;
                 saveGenerationByOutputId.set(outputId, saveGen);
                 const historyLabel = cleanTitle || cleanGoal.slice(0, 64);
+                const existingArtId = isInPlaceUpdate
+                  ? artifactIdByOutputId.get(outputId)
+                  : undefined;
+                const publishPromise = deps.publishLiveHtmlArtifact
+                  ? deps
+                      .publishLiveHtmlArtifact({
+                        ...(existingArtId ? { artifactId: existingArtId } : {}),
+                        title: cleanTitle || cleanGoal.slice(0, 72),
+                        html: safeHtml,
+                        sessionId: synthesisSessionId,
+                      })
+                      .catch(() => null)
+                  : Promise.resolve(null);
                 const savePromise = deps.saveLiveOutput
                   ? deps
                       .saveLiveOutput({
@@ -2193,22 +2213,29 @@ export function createManagedLiveWebSocketController(
                       .catch(() => null)
                   : Promise.resolve(null);
 
-                void savePromise.then((saved) => {
+                void Promise.all([publishPromise, savePromise]).then(([published, saved]) => {
+                  const publishedArtifactId = published?.artifactId || undefined;
+                  const publishedArtifactVersion = published?.version;
+                  if (publishedArtifactId) {
+                    artifactIdByOutputId.set(outputId, publishedArtifactId);
+                  }
                   const savedPath = saved?.path || undefined;
-                  const previewUrl = saved?.previewUrl || undefined;
+                  const previewUrl = published?.previewUrl || saved?.previewUrl || undefined;
                   try {
                     deps.host.appendLiveMessage?.(synthesisSessionId, {
                       role: 'assistant',
-                      text: savedPath
-                        ? `Interactive app ready on canvas: ${historyLabel} (${savedPath})`
-                        : `Interactive app ready on canvas: ${historyLabel}`,
+                      text: publishedArtifactId
+                        ? `Interactive artifact ready on canvas: ${historyLabel} (${publishedArtifactId}@v${publishedArtifactVersion ?? 1})`
+                        : savedPath
+                          ? `Interactive app ready on canvas: ${historyLabel} (${savedPath})`
+                          : `Interactive app ready on canvas: ${historyLabel}`,
                       titleHint: historyLabel,
                     });
                   } catch {
                     // Non-fatal persistence safeguard
                   }
                   if (
-                    (savedPath || previewUrl) &&
+                    (savedPath || previewUrl || publishedArtifactId) &&
                     !cleanedUp &&
                     !synthAbort.signal.aborted &&
                     !activeUiSyntheses.has(outputId) &&
@@ -2225,6 +2252,8 @@ export function createManagedLiveWebSocketController(
                       delta: '',
                       ...(previewUrl ? { previewUrl } : {}),
                       ...(savedPath ? { savedOutputPath: savedPath } : {}),
+                      ...(publishedArtifactId ? { artifactId: publishedArtifactId } : {}),
+                      ...(publishedArtifactVersion ? { artifactVersion: publishedArtifactVersion } : {}),
                       final: true,
                       timestamp: Date.now(),
                     });

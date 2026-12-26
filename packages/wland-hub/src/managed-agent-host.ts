@@ -40,6 +40,8 @@ import {
   type ManagedLiveExecutionSnapshot,
   type ManagedLiveToolActivitySnapshot,
   type ManagedScheduledCadence,
+  type ManagedSidecarSampleInput,
+  type ManagedSidecarSampleResult,
   type ManagedSidecarUiSynthesisResult,
   type ManagedStageFrame,
   type ManagedStepScreenshotFile,
@@ -394,6 +396,9 @@ export interface ManagedAgentBackend {
     sessionId: string,
     options: ManagedSynthesizeUiOptions,
   ): Promise<ManagedSidecarUiSynthesisResult>;
+  sampleArtifactText?(
+    input: ManagedSidecarSampleInput,
+  ): Promise<ManagedSidecarSampleResult>;
   appendLiveMessage?(
     sessionId: string,
     input: {
@@ -730,6 +735,9 @@ export interface ManagedAgentHost {
     sessionId: string,
     options?: { includeStageFrame?: boolean; includeRecentMessages?: boolean },
   ): Promise<ManagedLiveExecutionSnapshot>;
+  sampleArtifactText(
+    input: ManagedSidecarSampleInput,
+  ): Promise<ManagedSidecarSampleResult>;
   synthesizeIntelligentUi(
     sessionId: string,
     options: ManagedSynthesizeUiOptions,
@@ -3361,9 +3369,9 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
   let latestCachedStageFrame: { frame: ManagedStageFrame; capturedAt: number } | null = null;
   const codeModeByName = new Map(CODE_MODE_MCP_TOOL_DEFINITIONS.map((d) => [d.name, d]));
   const BUILTIN_HI0_SEARCH_DESCRIPTION =
-    'On-demand Hi0 Computer inspector: query open Wayland windows, installed desktop apps, linked /projects mounts, devPorts, or recipes when unknown. Do NOT call routinely at task start; jump directly to `hi0_execute` (Code Mode) for batched Python/data/GUI workflows, `read_file`/`write_file`/`edit_file` for file edits, or `shell` for CLI/package installs.';
+    'On-demand Hi0 Computer inspector: query open Wayland windows, installed desktop apps, linked /projects mounts, devPorts, or recipes when unknown. Do NOT call routinely at task start; jump directly to `hi0_artifact_publish` + `hi0_artifact_check` for interactive web/chart/React/3D deliverables, `hi0_execute` (Code Mode) for batched Python/data/GUI workflows, `read_file`/`write_file`/`edit_file` for file edits, or `shell` for CLI/package installs.';
   const BUILTIN_HI0_EXECUTE_SDK_HINT =
-    ' Preferred Code Mode runner for multi-step Python scripts, data/scientific workflows, and desktop/browser automation in one fast round-trip (always pass `title` and call `hi0.phase("...")` for crisp progress). Pre-imported `hi0` Python SDK: `hi0.phase`, `hi0.deliver`, `hi0.result`, `hi0.out_path`, `hi0.app.{launch,open_sources,list,window,expose,unexpose}`, `hi0.ui.{snapshot,observe,click,click_text,fill,type,press,pointer,console,network,wait,screenshot,eval}`, `hi0.desktop.{list,pin_ui,pin_widget,remove,clear}`.';
+    ' Preferred Code Mode runner for multi-step Python scripts, heavy data/scientific compute, and desktop/browser automation in one fast round-trip (always pass `title` and call `hi0.phase("...")` for crisp progress; publish finished interactive charts/reports/apps via `hi0_artifact_publish` + `hi0_artifact_check`). Pre-imported `hi0` Python SDK: `hi0.phase`, `hi0.deliver`, `hi0.result`, `hi0.out_path`, `hi0.app.{launch,open_sources,list,window,expose,unexpose}`, `hi0.ui.{snapshot,observe,click,click_text,fill,type,press,pointer,console,network,wait,screenshot,eval}`, `hi0.desktop.{list,pin_ui,pin_widget,remove,clear}`.';
 
   const resolveHi0SessionId = (context: FxToolContext): string => {
     if (
@@ -4496,6 +4504,12 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
         durationMs: 1,
         model: 'hi0-grounded-fallback',
       };
+    },
+    async sampleArtifactText(input) {
+      if (backend.sampleArtifactText) {
+        return await backend.sampleArtifactText(input);
+      }
+      throw new Error('Artifact AI sampling requires a configured Managed Agent provider.');
     },
     appendLiveMessage(sessionId, input) {
       backend.appendLiveMessage?.(sessionId, input);

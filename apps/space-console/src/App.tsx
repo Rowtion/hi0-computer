@@ -45,7 +45,6 @@ import { OverlayDragStrip } from './components/OverlayDragStrip';
 import { ShellWindowChrome } from './components/ShellWindowChrome';
 import { SurfaceErrorBoundary } from './components/SurfaceErrorBoundary';
 import { extractLiveTailLines, StageLiveStreamStrip } from './components/StageLiveStreamStrip';
-import { DesktopEntryLayer } from './managed-agent/DesktopEntryLayer';
 import { DesktopWidgetLayer } from './managed-agent/DesktopWidgetLayer';
 import {
   applyServerScheduledTasksSnapshot,
@@ -204,6 +203,9 @@ const loadDesktopWindowsCardModule = () => {
   return desktopWindowsCardLoadPromise;
 };
 const DesktopWindowsCard = lazyWithReload(loadDesktopWindowsCardModule);
+const DesktopEntryLayer = lazyWithReload(() =>
+  import('./managed-agent/DesktopEntryLayer').then((m) => ({ default: m.DesktopEntryLayer })),
+);
 const SpaceIdleHome = lazyWithReload(() =>
   import('./components/SpaceIdleHome').then((m) => ({ default: m.SpaceIdleHome })),
 );
@@ -4198,42 +4200,44 @@ export function App() {
         {/* Layer 0.5: Hark Floating Activity Stream & Wallpaper Widgets (Apps entry retired into bottom-right menu) */}
         {!embedMode && !setupModalOpen && !onboardingChecking ? (
           <>
-            <DesktopEntryLayer
-              visible={false}
-              showTasksCard={false}
-              receded={
-                voiceBootstrapPhase === 'abyss' ||
-                browserCanvasSummary.overviewActive ||
-                activityFullscreenOpen ||
-                launcherOpen ||
-                Boolean(fullscreenWindow) ||
-                windows.some((w) => !w.minimized && w.maximized)
-              }
-              wallpaperTone={shownWallpaper ? (shownWallpaper.luma >= 0.54 ? 'light' : 'dark') : theme}
-              wallpaperKey={shownWallpaper ? `${shownWallpaper.url ?? ''}:${shownWallpaper.css ?? ''}:${theme}` : theme}
-              sessions={managedAgent.sessions}
-              liveHierarchies={liveHierarchies}
-              outputs={recentOutputs}
-              unseenOutputsCount={unseenOutputsCount}
-              apps={
-                browserCanvasSummary.tabCount > 0
-                  ? apps.map((a) => (a.id === 'chromium' ? { ...a, running: true } : a))
-                  : apps
-              }
-              onOpenTaskHistory={(sessionId) => {
-                markOutputsSeen();
-                requestOpenActivitySidebar(sessionId ? `managed:${sessionId}` : null);
-              }}
-              onOpenOutputItem={(relPath, siblings, originRect) => {
-                markOutputsSeen();
-                openQuickLook(relPath, siblings, originRect);
-              }}
-              onOpenLaunchpad={() => {
-                setActivityDrawerOpen(false);
-                setLauncherOpen(true);
-              }}
-              onLaunchApp={(app) => handleDockAppClick(app)}
-            />
+            <Suspense fallback={<ModalSuspenseFallback variant="inline" />}>
+              <DesktopEntryLayer
+                visible={false}
+                showTasksCard={false}
+                receded={
+                  voiceBootstrapPhase === 'abyss' ||
+                  browserCanvasSummary.overviewActive ||
+                  activityFullscreenOpen ||
+                  launcherOpen ||
+                  Boolean(fullscreenWindow) ||
+                  windows.some((w) => !w.minimized && w.maximized)
+                }
+                wallpaperTone={shownWallpaper ? (shownWallpaper.luma >= 0.54 ? 'light' : 'dark') : theme}
+                wallpaperKey={shownWallpaper ? `${shownWallpaper.url ?? ''}:${shownWallpaper.css ?? ''}:${theme}` : theme}
+                sessions={managedAgent.sessions}
+                liveHierarchies={liveHierarchies}
+                outputs={recentOutputs}
+                unseenOutputsCount={unseenOutputsCount}
+                apps={
+                  browserCanvasSummary.tabCount > 0
+                    ? apps.map((a) => (a.id === 'chromium' ? { ...a, running: true } : a))
+                    : apps
+                }
+                onOpenTaskHistory={(sessionId) => {
+                  markOutputsSeen();
+                  requestOpenActivitySidebar(sessionId ? `managed:${sessionId}` : null);
+                }}
+                onOpenOutputItem={(relPath, siblings, originRect) => {
+                  markOutputsSeen();
+                  openQuickLook(relPath, siblings, originRect);
+                }}
+                onOpenLaunchpad={() => {
+                  setActivityDrawerOpen(false);
+                  setLauncherOpen(true);
+                }}
+                onLaunchApp={(app) => handleDockAppClick(app)}
+              />
+            </Suspense>
 
             {managedStageBarVisible || voiceBootstrapPhase !== 'inactive' ? (
               <Suspense fallback={<ModalSuspenseFallback variant="inline" />}>

@@ -62,21 +62,22 @@ hi0.result({"file": out, "rows": len(rows)})`,
   },
   {
     id: 'webpage_interactive',
-    title: 'Interactive Webpages & Dashboards (Single-File HTML + Chromium)',
-    keywords: ['html', 'web', 'webpage', 'dashboard', 'page', 'site', 'interactive', 'canvas', '3d', 'three', '网页', '交互', '页面', '星球', '演示'],
+    title: 'Interactive Webpages, React/TSX Apps & Dashboards (hi0_artifact_publish + /__hi0_libs/)',
+    keywords: ['html', 'web', 'webpage', 'dashboard', 'page', 'site', 'interactive', 'canvas', '3d', 'three', 'react', 'tsx', 'artifact', '网页', '交互', '页面', '星球', '演示', '应用'],
     summary:
-      'Write a clean self-contained HTML file (inline CSS/JS or CDN), launch it in Chromium on stage to verify, and publish ONLY the final index.html via hi0.deliver(path, title) — never declare separate .css/.js or debug screenshots.',
+      'Prefer `hi0_artifact_publish` directly (no container script needed!) with offline libraries under `/__hi0_libs/` (react.js, react-dom.js, jsx.js, tailwind.js, lucide.js, recharts.js, chart.js, d3.js, three.js, mermaid.js, katex.js, marked.js, fonts.css) and optional `capabilities: { db: {}, assets: {}, sample: {}, downloads: true, backend: { entry: "server.py", runtime: "python" } }`, then verify with `hi0_artifact_check`.',
     language: 'python',
-    example: `import os
-hi0.phase("Build interactive webpage")
+    example: `# For static workspace files you can also write HTML referencing /__hi0_libs/*:
 out = hi0.out_path("demo/index.html")
 with open(out, "w", encoding="utf-8") as f:
-    f.write("<!doctype html><html><body><h1>Interactive Demo</h1></body></html>")
-
-hi0.phase("Preview page in Chromium")
-hi0.app.launch("chromium", args=[f"file://{out}"], layout="maximize")
+    f.write("""<!doctype html><html><head>
+<meta charset="utf-8"><title>Interactive Demo</title>
+<link rel="stylesheet" href="/__hi0_libs/fonts.css">
+<script src="/__hi0_libs/tailwind.js"></script>
+<script src="/__hi0_libs/chart.js"></script>
+</head><body class="p-6"><h1>Interactive Demo</h1></body></html>""")
 hi0.deliver(out, "Interactive Demo Page")
-hi0.result({"url": f"file://{out}"})`,
+hi0.result({"file": out})`,
   },
   {
     id: 'document_pdf_report',

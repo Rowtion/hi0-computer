@@ -5,6 +5,7 @@ import {
   type RegisteredHi0UiCompiler,
 } from './hi0-ui-compiler-registry';
 import type { Hi0UiDocument, StreamingHi0UiCompiler } from './intelligent-ui-compiler';
+import { extractArtifactIdFromPreviewUrl } from '../artifacts/artifact-url-helpers';
 import type { LiveVoiceStageSource } from './live-voice-preferences';
 
 const SPATIAL_DELIVERABLE_CARD_ID = '__hi0_deliverable__';
@@ -33,6 +34,8 @@ export interface SpatialDeliverableItem {
   document: Hi0UiDocument | null;
   html?: string;
   previewUrl?: string;
+  artifactId?: string;
+  artifactVersion?: number;
   naturalWidth?: number;
   naturalHeight?: number;
   synthesizing: boolean;
@@ -482,6 +485,8 @@ export interface UpsertLiveDeliverableInput {
   delta?: string;
   html?: string;
   previewUrl?: string;
+  artifactId?: string;
+  artifactVersion?: number;
   status?: string;
   phase?: SpatialSynthesisPhase;
   milestone?: SpatialSynthesisMilestone;
@@ -560,6 +565,11 @@ function buildUpdatedDeliverable(
     const resolvedTitle = input.title?.trim() || prevForId?.title;
     const resolvedSavedPath =
       input.savedOutputPath?.trim() || (htmlChanged ? undefined : prevForId?.savedOutputPath);
+    const parsedFromUrl = extractArtifactIdFromPreviewUrl(resolvedPreviewUrl);
+    const resolvedArtifactId =
+      input.artifactId?.trim() || parsedFromUrl?.artifactId || prevForId?.artifactId;
+    const resolvedArtifactVersion =
+      input.artifactVersion ?? parsedFromUrl?.version ?? prevForId?.artifactVersion;
     const isFreshStart = input.status === 'synthesizing';
     const nextPhase = input.final
       ? undefined
@@ -597,6 +607,8 @@ function buildUpdatedDeliverable(
       document: null,
       ...(resolvedHtml ? { html: resolvedHtml } : {}),
       ...(resolvedPreviewUrl ? { previewUrl: resolvedPreviewUrl } : {}),
+      ...(resolvedArtifactId ? { artifactId: resolvedArtifactId } : {}),
+      ...(resolvedArtifactVersion ? { artifactVersion: resolvedArtifactVersion } : {}),
       synthesizing: Boolean(!hasReadyHtml && !input.final),
       streaming: !input.final,
       final: input.final,

@@ -13,6 +13,7 @@ import {
   FileText,
   History,
   Image as ImageIcon,
+  Layers,
   Loader2,
   MoreHorizontal,
   MoreVertical,
@@ -1336,7 +1337,8 @@ export const ActivitySidebar = memo(function ActivitySidebar({
                   <div className="hi0-m3-deliverables" data-role="card-deliverables">
                     {featuredDeliverables.map((item) => {
                       const rel = normalizeWorkspaceRel(item.path);
-                      const isImg = isImageOutputItem(item);
+                      const isArtifact = rel.startsWith('artifact:');
+                      const isImg = !isArtifact && isImageOutputItem(item);
                       const label = item.title?.trim() || item.name || rel.split('/').pop() || rel;
                       return (
                         <ChromeButton
@@ -1348,7 +1350,9 @@ export const ActivitySidebar = memo(function ActivitySidebar({
                           onClick={() => onOpenOutputItem(rel, card.outputs)}
                         >
                           <span className="hi0-m3-deliverable-icon" aria-hidden="true">
-                            {isImg ? (
+                            {isArtifact ? (
+                              <Layers size={14} strokeWidth={1.85} />
+                            ) : isImg ? (
                               <ImageIcon size={14} strokeWidth={1.85} />
                             ) : (
                               <FileText size={14} strokeWidth={1.85} />

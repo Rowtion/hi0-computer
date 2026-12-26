@@ -807,14 +807,30 @@ function extractPresentedDeliverablesFromTrace(
           typeof rec.title === 'string' ? rec.title : undefined,
         );
       }
-      if (typeof parsed.path === 'string' || typeof parsed.title === 'string') {
+      const dataObj =
+        parsed.data && typeof parsed.data === 'object' && !Array.isArray(parsed.data)
+          ? (parsed.data as Record<string, unknown>)
+          : null;
+      const artId =
+        low === 'hi0_artifact_publish'
+          ? (typeof dataObj?.id === 'string' && dataObj.id.trim()) ||
+            (typeof parsed.id === 'string' && parsed.id.trim()) ||
+            ''
+          : '';
+      const artTitle =
+        (typeof dataObj?.title === 'string' && dataObj.title.trim()) ||
+        (typeof parsed.title === 'string' && parsed.title.trim()) ||
+        undefined;
+      if (artId) {
+        pushItem(`artifact:${artId}`, artTitle);
+      } else if (typeof parsed.path === 'string' || typeof parsed.title === 'string') {
         pushItem(
           typeof parsed.path === 'string' ? parsed.path : undefined,
           typeof parsed.title === 'string' ? parsed.title : undefined,
         );
       }
     } catch {
-      // Handle truncated JSON previews by extracting ordered path/title pairs
+      // Handle truncated JSON previews by extracting ordered path/title pairs or artifact id
       const pairRe =
         /"path"\s*:\s*"((?:[^"\\]|\\.)*)"\s*,\s*"title"\s*:\s*"((?:[^"\\]|\\.)*)"/g;
       let m: RegExpExecArray | null;
@@ -827,13 +843,33 @@ function extractPresentedDeliverablesFromTrace(
       if (results.length === 0) {
         const titleM = /"title"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(trimmed);
         const pathM = /"path"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(trimmed);
-        if (titleM?.[1] || pathM?.[1]) {
+        const idM =
+          low === 'hi0_artifact_publish'
+            ? /"id"\s*:\s*"([a-zA-Z0-9_-]{4,64})"/.exec(trimmed)
+            : null;
+        if (idM?.[1]) {
+          pushItem(
+            `artifact:${idM[1]}`,
+            titleM?.[1]?.replace(/\\"/g, '"').replace(/\\\\/g, '\\'),
+          );
+        } else if (titleM?.[1] || pathM?.[1]) {
           pushItem(
             pathM?.[1]?.replace(/\\"/g, '"').replace(/\\\\/g, '\\'),
             titleM?.[1]?.replace(/\\"/g, '"').replace(/\\\\/g, '\\'),
           );
         }
       }
+    }
+  }
+  // If hi0_artifact_publish had title in inputPreview and artifact id in outputPreview, merge them
+  if (low === 'hi0_artifact_publish' && results.length > 1) {
+    const withArtPath = results.find((r) => r.path.startsWith('artifact:'));
+    const withTitleOnly = results.find((r) => !r.path && r.title);
+    if (withArtPath && withTitleOnly?.title && !withArtPath.title) {
+      withArtPath.title = withTitleOnly.title;
+    }
+    if (withArtPath) {
+      return results.filter((r) => Boolean(r.path));
     }
   }
   return results;
@@ -992,6 +1028,15 @@ function buildConcisePhaseTitle(
   }
   if (low === 'hi0_artifact_publish') {
     return isZh ? `发布 ${summary}` : `Publish ${summary}`;
+  }
+  if (low === 'hi0_artifact_read') {
+    return isZh ? `读取产物 ${summary}` : `Read artifact ${summary}`;
+  }
+  if (low === 'hi0_artifact_check') {
+    return isZh ? `视觉验收 ${summary}` : `Verify artifact ${summary}`;
+  }
+  if (low === 'hi0_artifact_data') {
+    return isZh ? `读写产物数据 ${summary}` : `Artifact data ${summary}`;
   }
   if (low.includes('timer') || low.includes('reminder') || low.includes('schedule')) {
     return isZh ? `创建计划任务 · ${summary}` : `Schedule · ${summary}`;
@@ -2422,18 +2467,31 @@ export function selectActivityTaskCards(
       cardEntries = synth.entries;
     }
 
-    // Ensure any files written by Built-in Agent steps are included in `mergedOutputs` so
-    // clicking a `.hi0-hier__l4-file` chip opens QuickLook with full sibling navigation.
+    // Ensure any files written or Artifacts published by Built-in Agent steps are included in
+    // `mergedOutputs` so clicking a `.hi0-hier__l4-file` chip or deliverable row opens QuickLook.
     const existingOutputRels = new Set(mergedOutputs.map((o) => normalizeWorkspaceRel(o.path)));
     const extraWrittenOutputs: LiveWorkspaceOutput[] = [];
-    const registerWrittenRel = (rawPath: string | undefined) => {
+    const registerWrittenRel = (rawPath: string | undefined, explicitTitle?: string) => {
       if (!rawPath) return;
       const rel = normalizeWorkspaceRel(rawPath.replace(/^[+-~?]\s+/, '').trim());
-      if (!rel || existingOutputRels.has(rel)) return;
+      if (!rel) return;
+      if (existingOutputRels.has(rel)) {
+        if (explicitTitle) {
+          const existing =
+            mergedOutputs.find((o) => normalizeWorkspaceRel(o.path) === rel) ??
+            extraWrittenOutputs.find((o) => normalizeWorkspaceRel(o.path) === rel);
+          if (existing && !existing.title) {
+            existing.title = explicitTitle;
+          }
+        }
+        return;
+      }
       existingOutputRels.add(rel);
       const hit = outputsByRel.get(rel);
       if (hit) {
-        extraWrittenOutputs.push(hit);
+        extraWrittenOutputs.push(
+          explicitTitle && !hit.title ? { ...hit, title: explicitTitle } : hit,
+        );
       } else {
         const area: LiveWorkspaceOutput['area'] = rel.startsWith('out/')
           ? 'out'
@@ -2443,6 +2501,7 @@ export function selectActivityTaskCards(
         extraWrittenOutputs.push({
           name: rel.split('/').pop() || rel,
           path: rel,
+          ...(explicitTitle ? { title: explicitTitle } : {}),
           area,
           size: 0,
           mtimeMs: latestActivityAt,
@@ -2451,6 +2510,13 @@ export function selectActivityTaskCards(
         });
       }
     };
+    for (const tr of traces) {
+      for (const presented of extractPresentedDeliverablesFromTrace(tr)) {
+        if (presented.path) {
+          registerWrittenRel(presented.path, presented.title);
+        }
+      }
+    }
     for (const ent of cardEntries) {
       registerWrittenRel(ent.savedPath);
       for (const diff of ent.workspaceDiff ?? []) {

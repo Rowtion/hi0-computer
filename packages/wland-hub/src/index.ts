@@ -11,12 +11,20 @@ export {
   type TransitionEffects,
 } from './arbiter.js';
 export {
+  ALL_EXTERNAL_MCP_TOOL_DEFINITIONS,
   buildMcpServerInstructions,
   CODE_MODE_DEFAULT_TIMEOUT_MS,
   CODE_MODE_MAX_TIMEOUT_MS,
   CODE_MODE_MCP_TOOL_DEFINITIONS,
   type McpInstructionsContext,
 } from './code-mode-mcp.js';
+export {
+  ARTIFACT_MCP_TOOL_DEFINITIONS,
+  ArtifactService,
+  createArtifactAgentTools,
+  createArtifactHubRouteHandler,
+  type ArtifactServiceOptions,
+} from './artifacts/index.js';
 export {
   DeclaredOutputsStore,
   normalizeDeclaredOutputPath,

@@ -23,6 +23,11 @@ import {
 import type { AddressInfo } from 'node:net';
 import { extname, join, resolve } from 'node:path';
 import { pipeline, Transform } from 'node:stream';
+import {
+  COMPAT_ARTIFACT_LIBS_PREFIX,
+  HI0_ARTIFACT_LIBS_PREFIX,
+  readArtifactLib,
+} from './artifacts/artifact-libs.js';
 import { listenServerSafely } from './emitter-lifecycle.js';
 import {
   isPathEqualOrInside,
@@ -37,6 +42,23 @@ export const MAX_SPACE_PREVIEW_FILE_BYTES = 20 * 1024 * 1024;
 const SPACE_PREVIEW_TOKEN_BYTES = 24;
 const SPACE_PREVIEW_TOKEN_RE = /^[a-f0-9]{48}$/;
 const MAX_SCOPED_PREVIEW_GRANTS = 256;
+/** Strict 26-char lowercase base32 per-artifact loopback Secure Context subdomain host (`<id>.a.localhost`). */
+const ARTIFACT_SUBDOMAIN_HOST_RE = /^([a-z2-7]{26})\.a\.localhost$/;
+
+function parseArtifactSubdomainHostname(hostname: string): string | null {
+  const m = ARTIFACT_SUBDOMAIN_HOST_RE.exec(hostname.trim().toLowerCase());
+  return m ? m[1]! : null;
+}
+
+function parseArtifactIdFromPathname(rawPathname: string): string | null {
+  if (!rawPathname.startsWith('/a/')) return null;
+  const rest = rawPathname.slice('/a/'.length);
+  const slash = rest.indexOf('/');
+  const ref = slash >= 0 ? rest.slice(0, slash) : rest;
+  const at = ref.indexOf('@');
+  const id = at >= 0 ? ref.slice(0, at) : ref;
+  return /^[a-z2-7]{26}$/.test(id) ? id : null;
+}
 
 const SPACE_PREVIEW_HTML_EXTENSIONS = new Set(['.html', '.htm', '.xhtml']);
 const QUICKLOOK_ESCAPE_BRIDGE_BUF = Buffer.from(
@@ -620,6 +642,17 @@ export interface WorkspacePreviewControllerOptions {
   /** Optional extra CSP frame-ancestors origins permitted to embed isolated preview iframes (in addition to loopback Hub/Console). */
   getAllowedFrameAncestors?: () => readonly string[];
   maxFileBytes?: number;
+  /** Optional Artifact runtime HTTP handler mounted on the same isolated preview origin (artifact & blob routes). */
+  handleArtifactHttp?: (req: IncomingMessage, res: ServerResponse, url: URL) => boolean;
+  /** Optional Artifact runtime WebSocket upgrade handler mounted on the isolated preview origin. */
+  handleArtifactUpgrade?: (
+    req: IncomingMessage,
+    socket: import('node:stream').Duplex,
+    head: Buffer,
+    url: URL,
+  ) => boolean;
+  /** Optional allowlist predicate for Host Browser loopback navigation to Artifact URLs on the preview origin. */
+  isAllowedArtifactPathname?: (rawPathname: string) => boolean;
 }
 
 export interface WorkspacePreviewController {
@@ -688,6 +721,7 @@ export function createWorkspacePreviewController(
   const tokenByScopeKey = new Map<string, string>();
 
   let server: Server | null = null;
+  let ipv6Server: Server | null = null;
   let boundPort: number | null = null;
 
   const getPort = (): number | null => {
@@ -792,14 +826,34 @@ export function createWorkspacePreviewController(
   const isNewTabPathname = (rawPathname: string): boolean =>
     rawPathname === SPACE_PREVIEW_NEW_TAB_PATH;
 
+  const isOfflineLibPathname = (rawPathname: string): { prefix: string; name: string } | null => {
+    for (const prefix of [HI0_ARTIFACT_LIBS_PREFIX, COMPAT_ARTIFACT_LIBS_PREFIX]) {
+      if (rawPathname.startsWith(prefix)) {
+        const name = rawPathname.slice(prefix.length);
+        if (name && !name.includes('/') && !name.includes('\\')) {
+          return { prefix, name };
+        }
+      }
+    }
+    return null;
+  };
+
   const parseAndVerifyRawPreviewPathname = (
     rawPathname: string,
   ):
     | { ok: true; kind: 'new-tab' }
+    | { ok: true; kind: 'lib' }
+    | { ok: true; kind: 'artifact' }
     | { ok: true; kind: 'file'; segments: string[]; mimeType: string }
     | { ok: false; status: number; error: string } => {
     if (isNewTabPathname(rawPathname)) {
       return { ok: true, kind: 'new-tab' };
+    }
+    if (isOfflineLibPathname(rawPathname)) {
+      return { ok: true, kind: 'lib' };
+    }
+    if (options.isAllowedArtifactPathname?.(rawPathname)) {
+      return { ok: true, kind: 'artifact' };
     }
     if (!rawPathname.startsWith(SPACE_PREVIEW_ROUTE_PREFIX)) {
       return { ok: false, status: 403, error: 'Forbidden' };
@@ -830,7 +884,9 @@ export function createWorkspacePreviewController(
     let parsed: URL;
     if (typeof candidate === 'string') {
       if (CONTROL_CHAR_RE.test(candidate) || candidate.includes('\\')) return false;
-      if (!/^http:\/\/127\.0\.0\.1:\d+\//i.test(candidate)) return false;
+      const isIpv4Preview = /^http:\/\/127\.0\.0\.1:\d+\//i.test(candidate);
+      const isArtifactSubdomain = /^http:\/\/[a-z2-7]{26}\.a\.localhost:\d+\//i.test(candidate);
+      if (!isIpv4Preview && !isArtifactSubdomain) return false;
       rawPathname = extractRawUrlPathname(candidate);
       try {
         parsed = new URL(candidate);
@@ -845,12 +901,28 @@ export function createWorkspacePreviewController(
     if (!rawPathname) return false;
     if (parsed.protocol !== 'http:') return false;
     if (parsed.username !== '' || parsed.password !== '') return false;
-    if (parsed.hostname !== '127.0.0.1') return false;
+    const subArtifactId = parseArtifactSubdomainHostname(parsed.hostname);
+    if (parsed.hostname !== '127.0.0.1' && !subArtifactId) return false;
     const effectivePort = parsed.port ? Number.parseInt(parsed.port, 10) : 80;
     if (effectivePort !== previewPort) return false;
 
-    if (!parseAndVerifyRawPreviewPathname(rawPathname).ok) return false;
-    if (!parseAndVerifyRawPreviewPathname(parsed.pathname).ok) return false;
+    const rawCheck = parseAndVerifyRawPreviewPathname(rawPathname);
+    const parsedCheck = parseAndVerifyRawPreviewPathname(parsed.pathname);
+    if (!rawCheck.ok || !parsedCheck.ok) return false;
+
+    // Dedicated per-artifact subdomains (`<id>.a.localhost`) may ONLY serve offline libs, blobs, and their own `/a/<id>` routes.
+    if (subArtifactId) {
+      if (rawCheck.kind !== 'artifact' && rawCheck.kind !== 'lib') return false;
+      if (parsedCheck.kind !== 'artifact' && parsedCheck.kind !== 'lib') return false;
+      if (rawPathname.startsWith('/a/') && !rawPathname.startsWith(COMPAT_ARTIFACT_LIBS_PREFIX)) {
+        const pathArtId = parseArtifactIdFromPathname(rawPathname);
+        if (!pathArtId || pathArtId !== subArtifactId) return false;
+      }
+      if (parsed.pathname.startsWith('/a/') && !parsed.pathname.startsWith(COMPAT_ARTIFACT_LIBS_PREFIX)) {
+        const pathArtId = parseArtifactIdFromPathname(parsed.pathname);
+        if (!pathArtId || pathArtId !== subArtifactId) return false;
+      }
+    }
     return true;
   };
 
@@ -866,7 +938,10 @@ export function createWorkspacePreviewController(
     if (previewPort === null || req.port !== previewPort) return false;
     if (
       /^https?:\/\//i.test(req.rawUrl) &&
-      !new RegExp(`^http://127\\.0\\.0\\.1:${previewPort}/`, 'i').test(req.rawUrl)
+      !new RegExp(
+        `^http://(?:127\\.0\\.0\\.1|[a-z2-7]{26}\\.a\\.localhost):${previewPort}/`,
+        'i',
+      ).test(req.rawUrl)
     ) {
       return false;
     }
@@ -1041,8 +1116,9 @@ export function createWorkspacePreviewController(
         'Cache-Control': 'no-store',
         'Referrer-Policy': 'no-referrer',
         // Sandboxed Quick Look iframes omit `allow-same-origin` (opaque `null` origin),
-        // so sibling assets (images/CSS/JS) require `cross-origin` CORP on this isolated preview port.
+        // so sibling assets (images/CSS/JS/modules) require `cross-origin` CORP and ACAO `*` on this isolated preview port.
         'Cross-Origin-Resource-Policy': 'cross-origin',
+        'Access-Control-Allow-Origin': '*',
         ...(cspHeader ? { 'Content-Security-Policy': cspHeader } : {}),
         'X-Robots-Tag': 'noindex',
       });
@@ -1096,6 +1172,39 @@ export function createWorkspacePreviewController(
     const method = (req.method ?? '').toUpperCase();
     const expectedOrigin = getOrigin();
     const rawOrigin = req.headers.origin;
+
+    // 1. Offline bundled Artifact frontend libraries (`/__hi0_libs/*` and `/a/_libs/*`)
+    const libHit = rawPathname ? isOfflineLibPathname(rawPathname) : null;
+    if (libHit) {
+      if (method !== 'GET' && method !== 'HEAD') {
+        sendPreviewError(req, res, 405, 'Method not allowed', { Allow: 'GET, HEAD' });
+        return true;
+      }
+      const libRes = readArtifactLib(libHit.name, libHit.prefix);
+      if (!libRes) {
+        sendPreviewError(req, res, 404, 'Library not found');
+        return true;
+      }
+      res.writeHead(200, {
+        'Content-Type': libRes.contentType,
+        'Content-Length': String(libRes.data.byteLength),
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': libRes.cacheable ? 'public, max-age=31536000, immutable' : 'no-store',
+        'Referrer-Policy': 'no-referrer',
+        'Cross-Origin-Resource-Policy': 'cross-origin',
+        'Access-Control-Allow-Origin': '*',
+        'Content-Security-Policy': "sandbox; default-src 'none'",
+      });
+      if (method === 'HEAD') res.end();
+      else res.end(libRes.data);
+      return true;
+    }
+
+    // 2. Artifact runtime routes (`/a/*`, `/_blob/*`) delegated to ArtifactService on the isolated preview origin
+    if (options.handleArtifactHttp && options.handleArtifactHttp(req, res, url)) {
+      return true;
+    }
+
     const isNullSandboxOrigin =
       typeof rawOrigin === 'string' &&
       rawOrigin.trim().toLowerCase() === 'null' &&
@@ -1207,45 +1316,115 @@ export function createWorkspacePreviewController(
     return true;
   };
 
-  const start = async (): Promise<{ port: number; origin: string }> => {
-    if (server && boundPort !== null) {
-      return { port: boundPort, origin: `http://127.0.0.1:${boundPort}` };
+  const resolveAcceptedRequestHost = (
+    hostHeaderRaw: string | undefined,
+  ): { host: string; subArtifactId: string | null } | null => {
+    if (boundPort === null) return null;
+    const hostHeader = String(hostHeaderRaw ?? '').trim().toLowerCase();
+    const expectedIpv4Host = `127.0.0.1:${boundPort}`;
+    if (hostHeader === expectedIpv4Host) {
+      return { host: expectedIpv4Host, subArtifactId: null };
     }
-    const srv = createServer((req, res) => {
-      const hostHeader = String(req.headers.host ?? '').trim().toLowerCase();
-      const expectedHost = boundPort !== null ? `127.0.0.1:${boundPort}` : '';
-      if (!expectedHost || hostHeader !== expectedHost) {
-        sendPreviewError(req, res, 403, 'Forbidden host');
+    const portSuffix = `:${boundPort}`;
+    if (!hostHeader.endsWith(portSuffix)) return null;
+    const hostname = hostHeader.slice(0, -portSuffix.length);
+    const subArtifactId = parseArtifactSubdomainHostname(hostname);
+    if (!subArtifactId) return null;
+    return { host: hostHeader, subArtifactId };
+  };
+
+  const createPreviewHttpListener = () => (req: IncomingMessage, res: ServerResponse) => {
+    const accepted = resolveAcceptedRequestHost(req.headers.host);
+    if (!accepted) {
+      sendPreviewError(req, res, 403, 'Forbidden host');
+      return;
+    }
+    const { host: effectiveHost, subArtifactId } = accepted;
+    const rawOrigin = req.headers.origin;
+    const reqMethod = (req.method ?? '').toUpperCase();
+    const rawUrlStr = req.url ?? '/';
+
+    // Per-artifact Secure Context subdomain hosts (`<id>.a.localhost:<port>`) are strictly
+    // isolated from workspace `/preview/*` and `/new-tab` routes.
+    if (subArtifactId) {
+      const allowedOnSubdomain =
+        rawUrlStr.startsWith('/a/') ||
+        rawUrlStr.startsWith('/_blob/') ||
+        rawUrlStr.startsWith(HI0_ARTIFACT_LIBS_PREFIX) ||
+        rawUrlStr.startsWith(COMPAT_ARTIFACT_LIBS_PREFIX);
+      if (!allowedOnSubdomain) {
+        sendPreviewError(req, res, 403, 'Forbidden route on artifact origin');
         return;
       }
-      const rawOrigin = req.headers.origin;
-      const reqMethod = (req.method ?? '').toUpperCase();
-      const rawUrlStr = req.url ?? '/';
-      const isNullSandboxPreviewOrigin =
-        typeof rawOrigin === 'string' &&
-        rawOrigin.trim().toLowerCase() === 'null' &&
-        (reqMethod === 'GET' || reqMethod === 'HEAD') &&
-        rawUrlStr.startsWith(SPACE_PREVIEW_ROUTE_PREFIX);
-      if (
-        typeof rawOrigin === 'string' &&
-        rawOrigin.trim() !== '' &&
-        !isNullSandboxPreviewOrigin &&
-        rawOrigin.trim().toLowerCase() !== `http://${expectedHost}`
-      ) {
-        sendPreviewError(req, res, 403, 'Forbidden origin');
+      if (rawUrlStr.startsWith('/a/') && !rawUrlStr.startsWith(COMPAT_ARTIFACT_LIBS_PREFIX)) {
+        const rawPath = extractRawUrlPathname(rawUrlStr) ?? '';
+        const targetArtId = parseArtifactIdFromPathname(rawPath);
+        if (!targetArtId || targetArtId !== subArtifactId) {
+          sendPreviewError(req, res, 403, 'Cross-artifact origin mismatch');
+          return;
+        }
+      }
+    }
+
+    const isNullSandboxPreviewOrigin =
+      typeof rawOrigin === 'string' &&
+      rawOrigin.trim().toLowerCase() === 'null' &&
+      (((reqMethod === 'GET' || reqMethod === 'HEAD') &&
+        (rawUrlStr.startsWith(SPACE_PREVIEW_ROUTE_PREFIX) ||
+          rawUrlStr.startsWith(HI0_ARTIFACT_LIBS_PREFIX) ||
+          rawUrlStr.startsWith(COMPAT_ARTIFACT_LIBS_PREFIX) ||
+          rawUrlStr.startsWith('/a/') ||
+          rawUrlStr.startsWith('/_blob/'))) ||
+        (reqMethod === 'POST' && rawUrlStr.startsWith('/a/') && rawUrlStr.includes('/_api/')));
+    if (
+      typeof rawOrigin === 'string' &&
+      rawOrigin.trim() !== '' &&
+      !isNullSandboxPreviewOrigin &&
+      rawOrigin.trim().toLowerCase() !== `http://${effectiveHost}`
+    ) {
+      sendPreviewError(req, res, 403, 'Forbidden origin');
+      return;
+    }
+    let url: URL;
+    try {
+      url = new URL(req.url ?? '/', `http://${effectiveHost}`);
+    } catch {
+      sendPreviewError(req, res, 400, 'Malformed request URL');
+      return;
+    }
+    if (!handleHttp(req, res, url)) {
+      sendPreviewError(req, res, 404, 'Not found');
+    }
+  };
+
+  const attachUpgradeListener = (srv: Server): void => {
+    if (!options.handleArtifactUpgrade) return;
+    srv.on('upgrade', (req, socket, head) => {
+      const accepted = resolveAcceptedRequestHost(req.headers.host);
+      if (!accepted) {
+        socket.destroy();
         return;
       }
       let url: URL;
       try {
-        url = new URL(req.url ?? '/', `http://${expectedHost}`);
+        url = new URL(req.url ?? '/', `http://${accepted.host}`);
       } catch {
-        sendPreviewError(req, res, 400, 'Malformed request URL');
+        socket.destroy();
         return;
       }
-      if (!handleHttp(req, res, url)) {
-        sendPreviewError(req, res, 404, 'Not found');
+      if (!options.handleArtifactUpgrade!(req, socket, head, url)) {
+        socket.destroy();
       }
     });
+  };
+
+  const start = async (): Promise<{ port: number; origin: string }> => {
+    if (server && boundPort !== null) {
+      return { port: boundPort, origin: `http://127.0.0.1:${boundPort}` };
+    }
+    const listener = createPreviewHttpListener();
+    const srv = createServer(listener);
+    attachUpgradeListener(srv);
 
     await listenServerSafely(srv, 0, '127.0.0.1', {
       subsystem: 'workspace-preview',
@@ -1259,17 +1438,37 @@ export function createWorkspacePreviewController(
     }
     server = srv;
     boundPort = addr.port;
+
+    // Bind companion IPv6 loopback (`::1`) on the same port (best-effort) so browsers
+    // resolving `*.a.localhost` to `::1` first connect with 0ms latency.
+    const srv6 = createServer(listener);
+    attachUpgradeListener(srv6);
+    try {
+      await listenServerSafely(srv6, boundPort, '::1', {
+        subsystem: 'workspace-preview',
+        operation: 'http-server-ipv6',
+      });
+      ipv6Server = srv6;
+    } catch {
+      await new Promise<void>((r) => srv6.close(() => r()));
+      ipv6Server = null;
+    }
+
     return { port: boundPort, origin: `http://127.0.0.1:${boundPort}` };
   };
 
   const close = async (): Promise<void> => {
     const srv = server;
+    const srv6 = ipv6Server;
     server = null;
+    ipv6Server = null;
     boundPort = null;
     grantsByToken.clear();
     tokenByScopeKey.clear();
-    if (!srv) return;
-    await new Promise<void>((r) => srv.close(() => r()));
+    await Promise.all([
+      srv ? new Promise<void>((r) => srv.close(() => r())) : Promise.resolve(),
+      srv6 ? new Promise<void>((r) => srv6.close(() => r())) : Promise.resolve(),
+    ]);
   };
 
   return {

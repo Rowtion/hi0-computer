@@ -2481,3 +2481,137 @@ test('ActivitySidebar semantic turn titles, concise icon-backed phase titles, an
   assert.doesNotMatch(expandedHtml, /hi0-m3-deliverable-badge/);
   assert.match(expandedHtml, /肺腺癌 GSE40419 显著差异基因 Top 15 汇总报告/);
 });
+
+test('ActivitySidebar surfaces hi0_artifact_publish deliverables as artifact:<id> QuickLook links with concise artifact phase labels', async () => {
+  const { setLocale } = await import('../src/i18n');
+  const { selectActivityTaskCards } = await import('../src/managed-agent/activity-sidebar-store');
+  const { ActivitySidebar } = await import('../src/managed-agent/ActivitySidebar');
+
+  await setLocale('zh-Hans', { persist: false, syncStorage: false });
+
+  const now = 1_700_009_000_000;
+  const session: ManagedSessionSummary = {
+    id: 'sess_art_1',
+    agentId: 'default',
+    title: 'Interactive LUAD Dashboard',
+    status: 'idle',
+    provider: 'gemini',
+    model: 'gemini-3.1-pro',
+    createdAt: now - 30_000,
+    updatedAt: now - 5_000,
+  };
+
+  const detail: ManagedSessionDetail = {
+    ...session,
+    messages: [
+      {
+        id: 'u_art_1',
+        sessionId: session.id,
+        role: 'user',
+        text: '请帮我做一个交互式的肺腺癌差异基因看板',
+        mode: 'prompt',
+        createdAt: now - 25_000,
+      },
+      {
+        id: 'a_art_1',
+        sessionId: session.id,
+        role: 'assistant',
+        text: '已发布可交互的肺腺癌差异基因探索看板，并通过真浏览器验收。',
+        toolTraces: [
+          {
+            callId: 'art_read_1',
+            toolName: 'hi0_artifact_read',
+            status: 'completed',
+            startedAt: now - 24_000,
+            endedAt: now - 23_900,
+            inputPreview: JSON.stringify({ guide: 'tsx' }),
+            outputPreview: JSON.stringify({ ok: true, data: { guide: 'tsx' } }),
+          },
+          {
+            callId: 'art_pub_1',
+            toolName: 'hi0_artifact_publish',
+            status: 'completed',
+            startedAt: now - 22_000,
+            endedAt: now - 21_500,
+            // Simulate large tsx payload truncated before title in inputPreview; title must still resolve from outputPreview
+            inputPreview: '{"tsx":"import React from \'react\'; export default function App(){ return <div/>; }...',
+            outputPreview: JSON.stringify({
+              ok: true,
+              data: {
+                id: 'art_luad_dash',
+                title: '肺腺癌差异基因交互探索看板',
+                version: 1,
+                url: 'http://art_luad_dash.a.localhost:17789/',
+              },
+            }),
+          },
+          {
+            callId: 'art_check_1',
+            toolName: 'hi0_artifact_check',
+            status: 'completed',
+            startedAt: now - 21_000,
+            endedAt: now - 19_000,
+            inputPreview: JSON.stringify({ id: 'art_luad_dash' }),
+            outputPreview: JSON.stringify({ ok: true, data: { passed: true } }),
+          },
+          {
+            callId: 'art_data_1',
+            toolName: 'hi0_artifact_data',
+            status: 'completed',
+            startedAt: now - 18_500,
+            endedAt: now - 18_400,
+            inputPreview: JSON.stringify({ id: 'art_luad_dash', action: 'get', key: 'filters' }),
+            outputPreview: JSON.stringify({ ok: true, data: { value: null } }),
+          },
+        ],
+        createdAt: now - 10_000,
+      },
+    ],
+  };
+
+  const cards = selectActivityTaskCards({
+    sessions: [session],
+    sessionDetails: { [session.id]: detail },
+    liveHierarchies: [],
+    activityEntries: [],
+    outputs: [],
+    scheduledTasks: [],
+    locale: 'zh-Hans',
+    fallbackUntitled: '未命名任务',
+    defaultAgentLabel: 'Hi0',
+    thinkingLabel: '思考中',
+    completedStepLabel: '已完成',
+    nowMs: now,
+  });
+
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0]!.title, '肺腺癌差异基因交互探索看板');
+  assert.deepEqual(
+    cards[0]!.outputs.map((o) => ({ path: o.path, title: o.title })),
+    [{ path: 'artifact:art_luad_dash', title: '肺腺癌差异基因交互探索看板' }],
+  );
+  assert.deepEqual(
+    cards[0]!.hierarchy.phases.map((p) => p.title),
+    [
+      '读取产物 tsx',
+      '发布 肺腺癌差异基因交互探索看板',
+      '视觉验收 art_luad_dash',
+      '读写产物数据 get',
+    ],
+  );
+
+  const expandedHtml = renderToStaticMarkup(
+    React.createElement(ActivitySidebar, {
+      visible: true,
+      open: true,
+      initialView: { kind: 'task-detail', taskKey: cards[0]!.key },
+      cards,
+      scheduledTasks: [],
+      controlState: 'HUMAN_TAKEOVER',
+      onAskAboutTask: () => undefined,
+      onOpenOutputItem: () => undefined,
+    }),
+  );
+  assert.match(expandedHtml, /data-path="artifact:art_luad_dash"/);
+  assert.match(expandedHtml, /肺腺癌差异基因交互探索看板/);
+});

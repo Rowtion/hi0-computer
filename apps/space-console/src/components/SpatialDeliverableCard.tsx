@@ -52,6 +52,29 @@ import {
 } from '../managed-agent/useDesktopCustomization';
 import { type SpatialWindowPlacement } from './spatial-browser-canvas';
 import { isIsolatedPreviewOriginUrl } from './quick-look-helpers';
+import {
+  ARTIFACT_IFRAME_ALLOW,
+  extractArtifactIdFromPreviewUrl,
+  getArtifactIframeSandbox,
+  isDedicatedArtifactSubdomainUrl,
+} from '../artifacts/artifact-api';
+import { useArtifactHostSession } from '../artifacts/useArtifactHostSession';
+
+const LazyArtifactInspectorDrawer = lazyWithReload(() =>
+  import('../artifacts/ArtifactInspectorDrawer').then((m) => ({
+    default: m.ArtifactInspectorDrawer,
+  })),
+);
+const LazyArtifactLanShareDialog = lazyWithReload(() =>
+  import('../artifacts/ArtifactLanShareDialog').then((m) => ({
+    default: m.ArtifactLanShareDialog,
+  })),
+);
+const LazyArtifactToolbarExtras = lazyWithReload(() =>
+  import('../artifacts/ArtifactToolbarExtras').then((m) => ({
+    default: m.ArtifactToolbarExtras,
+  })),
+);
 
 export type DeliverableCardSize = Hi0UiCardSize;
 
@@ -333,11 +356,31 @@ export function SpatialDeliverableCard({
       lockedSrcDocRef.current.outputId === deliverable.outputId &&
       lockedSrcDocRef.current.html === deliverable.html,
   );
-  const effectiveIsolatedPreviewUrl = keepMountedSrcDoc ? null : resolvedIsolatedPreviewUrl;
+  const resolvedArtifactId = useMemo(() => {
+    if (!isHtmlApp) return null;
+    if (deliverable.artifactId?.trim()) return deliverable.artifactId.trim();
+    return extractArtifactIdFromPreviewUrl(resolvedIsolatedPreviewUrl)?.artifactId ?? null;
+  }, [deliverable.artifactId, isHtmlApp, resolvedIsolatedPreviewUrl]);
+  const artifactSession = useArtifactHostSession({
+    artifactId: resolvedArtifactId,
+    basePreviewUrl: resolvedIsolatedPreviewUrl,
+    iframeRef: appFrameRef,
+    onAnchorPicked: (anchor) => {
+      publishSpatialAppEvent({
+        outputId: deliverable.outputId,
+        title: deliverable.title || 'Interactive Artifact',
+        summary: `User pinned element ${anchor.selector || anchor.label || 'region'}${anchor.quote ? ` ("${anchor.quote.slice(0, 60)}")` : ''}`,
+        important: true,
+      });
+    },
+  });
+  const effectiveHtmlIframeUrl = keepMountedSrcDoc
+    ? null
+    : (artifactSession.effectivePreviewUrl ?? resolvedIsolatedPreviewUrl);
   const hasReadyContent = isImageCard
     ? Boolean(resolvedImageSrc)
     : isHtmlApp
-      ? Boolean(effectiveIsolatedPreviewUrl || canRenderInlineSrcDoc)
+      ? Boolean(effectiveHtmlIframeUrl || canRenderInlineSrcDoc)
       : Boolean(deliverable.document);
   const hasExportableContent = hasReadyContent || Boolean(deliverable.rawText.trim());
 
@@ -855,6 +898,30 @@ export function SpatialDeliverableCard({
 
       <span className="hi0-browser-niri-col__spacer" />
 
+      {resolvedArtifactId ? (
+        <Suspense fallback={null}>
+          <LazyArtifactToolbarExtras
+            artifactId={resolvedArtifactId}
+            versions={artifactSession.versions}
+            selectedVersion={artifactSession.selectedVersion}
+            onSelectVersion={artifactSession.setSelectedVersion}
+            viewport={artifactSession.viewport}
+            onSelectViewport={artifactSession.setViewport}
+            inspectorOpen={artifactSession.inspectorOpen}
+            onToggleInspector={() => artifactSession.setInspectorOpen((v) => !v)}
+            onOpenInspectorTab={(tab) => {
+              artifactSession.setInspectorTab(tab);
+              artifactSession.setInspectorOpen(true);
+            }}
+            annotateMode={artifactSession.annotateMode}
+            onToggleAnnotate={() => artifactSession.setAnnotateMode((v) => !v)}
+            lanShared={Boolean(artifactSession.lanState?.shared)}
+            onOpenLanShare={() => artifactSession.setLanDialogOpen(true)}
+            previewUrl={effectiveHtmlIframeUrl}
+          />
+        </Suspense>
+      ) : null}
+
       {deliverable.synthesizing || deliverable.streaming ? (
         <span
           className="hi0-spatial-deliverable__live-pill"
@@ -983,6 +1050,30 @@ export function SpatialDeliverableCard({
         <header className="hi0-spatial-deliverable__focused-bar hi0-spatial-deliverable__strip-bar">
           <span className="hi0-spatial-deliverable__bar-title">{resolvedTitle}</span>
           <span className="hi0-browser-niri-col__spacer" />
+          {resolvedArtifactId ? (
+            <Suspense fallback={null}>
+              <LazyArtifactToolbarExtras
+                artifactId={resolvedArtifactId}
+                versions={artifactSession.versions}
+                selectedVersion={artifactSession.selectedVersion}
+                onSelectVersion={artifactSession.setSelectedVersion}
+                viewport={artifactSession.viewport}
+                onSelectViewport={artifactSession.setViewport}
+                inspectorOpen={artifactSession.inspectorOpen}
+                onToggleInspector={() => artifactSession.setInspectorOpen((v) => !v)}
+                onOpenInspectorTab={(tab) => {
+                  artifactSession.setInspectorTab(tab);
+                  artifactSession.setInspectorOpen(true);
+                }}
+                annotateMode={artifactSession.annotateMode}
+                onToggleAnnotate={() => artifactSession.setAnnotateMode((v) => !v)}
+                lanShared={Boolean(artifactSession.lanState?.shared)}
+                onOpenLanShare={() => artifactSession.setLanDialogOpen(true)}
+                previewUrl={effectiveHtmlIframeUrl}
+                compact
+              />
+            </Suspense>
+          ) : null}
           {deliverable.synthesizing || deliverable.streaming ? (
             <span
               className="hi0-spatial-deliverable__live-pill"
@@ -1124,24 +1215,72 @@ export function SpatialDeliverableCard({
               />
             ) : null}
           </div>
-        ) : isHtmlApp && (effectiveIsolatedPreviewUrl || canRenderInlineSrcDoc) ? (
+        ) : isHtmlApp && (effectiveHtmlIframeUrl || canRenderInlineSrcDoc) ? (
           <div className="hi0-spatial-deliverable__app-stage">
-            <InertLayer
-              active={isTile && !isDirectInteractiveInStrip}
-              fallbackFocusRef={activateCoverRef}
-              className="hi0-spatial-deliverable__app-inert"
-            >
-              <iframe
-                ref={appFrameRef}
-                className={`hi0-spatial-deliverable__app-frame${isTile && !isDirectInteractiveInStrip ? ' hi0-spatial-deliverable__app-frame--tile' : ''}`}
-                title={resolvedTitle}
-                sandbox="allow-scripts"
-                referrerPolicy="no-referrer"
-                {...(effectiveIsolatedPreviewUrl
-                  ? { src: effectiveIsolatedPreviewUrl }
-                  : { srcDoc: deliverable.html })}
-              />
-            </InertLayer>
+            <div className="hi0-art-stage-split">
+              <div className="hi0-art-viewport-canvas">
+                <div
+                  className="hi0-art-viewport-frame-wrap"
+                  data-constrained={artifactSession.viewport !== 'full' ? 'true' : 'false'}
+                  style={
+                    artifactSession.viewport !== 'full'
+                      ? { width: `${artifactSession.viewport}px` }
+                      : undefined
+                  }
+                >
+                  <InertLayer
+                    active={isTile && !isDirectInteractiveInStrip}
+                    fallbackFocusRef={activateCoverRef}
+                    className="hi0-spatial-deliverable__app-inert"
+                  >
+                    <iframe
+                      ref={appFrameRef}
+                      className={`hi0-spatial-deliverable__app-frame${isTile && !isDirectInteractiveInStrip ? ' hi0-spatial-deliverable__app-frame--tile' : ''}`}
+                      title={resolvedTitle}
+                      sandbox={
+                        effectiveHtmlIframeUrl
+                          ? getArtifactIframeSandbox(effectiveHtmlIframeUrl)
+                          : 'allow-scripts'
+                      }
+                      allow={
+                        effectiveHtmlIframeUrl &&
+                        isDedicatedArtifactSubdomainUrl(effectiveHtmlIframeUrl)
+                          ? ARTIFACT_IFRAME_ALLOW
+                          : undefined
+                      }
+                      referrerPolicy="no-referrer"
+                      {...(effectiveHtmlIframeUrl
+                        ? { src: effectiveHtmlIframeUrl }
+                        : { srcDoc: deliverable.html })}
+                    />
+                  </InertLayer>
+                </div>
+              </div>
+              {resolvedArtifactId && artifactSession.inspectorOpen ? (
+                <Suspense fallback={null}>
+                  <LazyArtifactInspectorDrawer
+                    artifactId={resolvedArtifactId}
+                    activeVersion={artifactSession.activeVersion}
+                    versions={artifactSession.versions}
+                    initialTab={artifactSession.inspectorTab}
+                    pendingAnchor={artifactSession.pendingAnchor}
+                    onClearPendingAnchor={() => artifactSession.setPendingAnchor(null)}
+                    onClose={() => artifactSession.setInspectorOpen(false)}
+                  />
+                </Suspense>
+              ) : null}
+            </div>
+            {resolvedArtifactId && artifactSession.lanDialogOpen ? (
+              <Suspense fallback={null}>
+                <LazyArtifactLanShareDialog
+                  artifactId={resolvedArtifactId}
+                  open={artifactSession.lanDialogOpen}
+                  initialState={artifactSession.lanState}
+                  onOpenChange={artifactSession.setLanDialogOpen}
+                  onStateChange={artifactSession.setLanState}
+                />
+              </Suspense>
+            ) : null}
             {isTile && !isDirectInteractiveInStrip ? (
               isStripWindowedTile ? (
                 <ChromeButton

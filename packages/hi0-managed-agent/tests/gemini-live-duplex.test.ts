@@ -2440,7 +2440,7 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     assert.equal(typeof synth.safeHtml, 'string');
     assert.ok(synth.safeHtml && synth.safeHtml.length > 0, 'Must return pre-sanitized safeHtml');
     assert.match(synth.safeHtml, /Content-Security-Policy/);
-    assert.match(synth.safeHtml, /connect-src 'none'/);
+    assert.match(synth.safeHtml, /connect-src 'self'/);
     assert.doesNotMatch(synth.safeHtml, /evil\.invalid/, 'Must strip external scripts and nested iframes');
     assert.doesNotMatch(synth.safeHtml, /<iframe\b/i, 'Must strip nested iframes');
 

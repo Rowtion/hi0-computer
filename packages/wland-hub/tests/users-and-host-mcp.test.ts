@@ -522,7 +522,7 @@ test('Hub /api/mcp/clients 1-click install provisions Bearer token, enforces Cod
     assert.equal(testConnJson.configWritten, true);
     assert.equal(testConnJson.mcpReachable, true);
     assert.equal(testConnJson.liveHandshake, true);
-    assert.equal(testConnJson.toolCount, 4);
+    assert.equal(testConnJson.toolCount, 8);
 
     const getMcpRes = await fetch(`${hub.url}/mcp`, { method: 'GET' });
     assert.equal(getMcpRes.status, 405);

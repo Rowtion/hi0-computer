@@ -243,7 +243,16 @@ test('Hub MCP exposes 4-tool Code Mode by default, executes hi0_execute end-to-e
     const tools = (list.body.result?.tools ?? []) as Array<{ name: string }>;
     assert.deepEqual(
       tools.map((t) => t.name),
-      ['hi0_search', 'hi0_execute', 'hi0_screenshot', 'human_takeover'],
+      [
+        'hi0_search',
+        'hi0_execute',
+        'hi0_screenshot',
+        'human_takeover',
+        'hi0_artifact_publish',
+        'hi0_artifact_read',
+        'hi0_artifact_check',
+        'hi0_artifact_data',
+      ],
     );
 
     // 2. hi0_search returns spreadsheet recipe + SDK reference, and browser recipe is Python-first
@@ -373,7 +382,16 @@ test('Hub always exposes 4-tool Code Mode on /api/mcp/tools (legacy external exp
     assert.equal(body.mode, 'code');
     assert.deepEqual(
       body.tools.map((t) => t.name),
-      ['hi0_search', 'hi0_execute', 'hi0_screenshot', 'human_takeover'],
+      [
+        'hi0_search',
+        'hi0_execute',
+        'hi0_screenshot',
+        'human_takeover',
+        'hi0_artifact_publish',
+        'hi0_artifact_read',
+        'hi0_artifact_check',
+        'hi0_artifact_data',
+      ],
     );
   } finally {
     await hub.close();

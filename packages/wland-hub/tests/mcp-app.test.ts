@@ -101,7 +101,16 @@ test('Single-stack MCP Apps: SEP-1865 negotiation, zero hidden polling tools, sl
     };
     assert.deepEqual(
       plainToolsBody.result.tools.map((t) => t.name),
-      ['hi0_search', 'hi0_execute', 'hi0_screenshot', 'human_takeover'],
+      [
+        'hi0_search',
+        'hi0_execute',
+        'hi0_screenshot',
+        'human_takeover',
+        'hi0_artifact_publish',
+        'hi0_artifact_read',
+        'hi0_artifact_check',
+        'hi0_artifact_data',
+      ],
     );
     assert.equal(plainToolsBody.result.tools.some((t) => t._meta !== undefined), false);
 
@@ -150,7 +159,19 @@ test('Single-stack MCP Apps: SEP-1865 negotiation, zero hidden polling tools, sl
       };
     };
     const toolsByName = new Map(uiToolsBody.result.tools.map((t) => [t.name, t]));
-    assert.deepEqual([...toolsByName.keys()], ['hi0_search', 'hi0_execute', 'hi0_screenshot', 'human_takeover']);
+    assert.deepEqual(
+      [...toolsByName.keys()],
+      [
+        'hi0_search',
+        'hi0_execute',
+        'hi0_screenshot',
+        'human_takeover',
+        'hi0_artifact_publish',
+        'hi0_artifact_read',
+        'hi0_artifact_check',
+        'hi0_artifact_data',
+      ],
+    );
 
     const execTool = toolsByName.get('hi0_execute');
     assert.equal(execTool?.title, 'Hi0 Computer');
@@ -377,7 +398,7 @@ test('MCP Apps host profile routing distinguishes Antigravity, OpenAI (ChatGPT/C
       result: { tools: Array<{ name: string; inputSchema?: { required?: string[] }; _meta?: Record<string, unknown> }> };
     };
     const toolsByName = new Map(listBody.result.tools.map((t) => [t.name, t]));
-    assert.equal(toolsByName.size, 4);
+    assert.equal(toolsByName.size, 8);
     assert.equal(toolsByName.get('hi0_execute')?._meta, undefined);
     assert.equal(toolsByName.get('hi0_execute')?.inputSchema?.required?.includes('code'), true);
     assert.deepEqual(toolsByName.get('hi0_screenshot')?._meta?.ui, { resourceUri: HI0_MCP_APP_RESOURCE_URI });
@@ -419,7 +440,7 @@ test('MCP Apps host profile routing distinguishes Antigravity, OpenAI (ChatGPT/C
       result: { tools: Array<{ name: string; title?: string; _meta?: Record<string, unknown> }> };
     };
     const oaiTools = new Map(oaiListBody.result.tools.map((t) => [t.name, t]));
-    assert.equal(oaiTools.size, 4);
+    assert.equal(oaiTools.size, 8);
     assert.equal(oaiTools.get('hi0_execute')?.title, 'Hi0 Computer');
     const oaiEntrypoints = (
       oaiTools.get('hi0_execute')?._meta?.['openai/ui'] as { entrypoints?: Array<{ type: string }> }

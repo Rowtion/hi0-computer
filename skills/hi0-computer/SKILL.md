@@ -28,11 +28,11 @@ Always load live, version-matched capabilities directly from the running Hi0 run
    - Target windows via `@w1` short refs, CDP `targetId`s, or app IDs, and mark major milestones with `hi0.phase("<short title>")` in the user's language.
    - *Done when* the intended application state is achieved and confirmed by structured script output or a screenshot.
 
-4. **Publish deliverables cleanly (`hi0.deliver` & `hi0.app.expose`)**
-   - Write final outputs into `/projects/<name>` (when a host folder is linked) or `/workspace/out/` (or `/workspace/`).
-   - Call `hi0.deliver(path, "<clear human title in user language>")` for final user-facing files only; for artifacts authored inside a GUI app, save or export them to disk first and then call `hi0.deliver`.
-   - For interactive local web previews, start a local server on a free port inside the guest, call `hi0.app.expose(name, port)` to expose `http://<name>.hi0.localhost:<hubPort>`, open it in Chromium, and verify zero runtime issues with `hi0.ui.console(level="error")` and `hi0.ui.network(failed_only=True)`.
-   - *Done when* every requested deliverable exists on disk, is registered with `hi0.deliver`, and (for interactive previews) renders cleanly with zero console or network errors.
+4. **Publish deliverables & versioned Artifacts (`hi0.deliver`, `hi0.app.expose` & `hi0_artifact_*`)**
+   - Write standalone deliverable files (PDF, XLSX, PNG, DOCX, etc.) into `/projects/<name>` (when a host folder is linked) or `/workspace/out/` (or `/workspace/`) and call `hi0.deliver(path, "<clear human title in user language>")` for final user-facing files only; for files authored inside a GUI app, save or export them to disk first and then call `hi0.deliver`.
+   - **Versioned Interactive Artifacts (`hi0_artifact_publish` / `hi0_artifact_read` / `hi0_artifact_check` / `hi0_artifact_data`)**: whenever building an interactive webpage, dashboard, chart, diagram, 3D scene, prototype, or AI-powered micro-app, publish it directly with `hi0_artifact_publish` (supports `html`, standalone React `tsx`/`jsx`, `files`, incremental `edits`, `template`: `data`|`docs`|`slides`|`sheets`|`whiteboard`|`3d`, and `capabilities`: `db`, `assets`, `sample`, `downloads`, `comments`, `backend`). Use Hi0's zero-CDN bundled offline libraries under `/__hi0_libs/` (`react.js`, `react-dom.js`, `jsx.js`, `tailwind.js`, `lucide.js`, `recharts.js`, `chart.js`, `d3.js`, `three.js`, `mermaid.js`, `katex.js`, `marked.js`, `papaparse.js`, `lodash.js`, `fonts.css`, `importmap.json`), seed persistent SQLite data via `hi0_artifact_data`, and verify live rendering/console/layout/screenshots with `hi0_artifact_check`.
+   - For guest-hosted local web servers, start the server on a free port inside the guest, call `hi0.app.expose(name, port)` to expose `http://<name>.hi0.localhost:<hubPort>`, open it in Chromium, and verify zero runtime issues with `hi0.ui.console(level="error")` and `hi0.ui.network(failed_only=True)`.
+   - *Done when* every requested deliverable exists on disk and is registered via `hi0.deliver`, or published and verified via `hi0_artifact_publish` + `hi0_artifact_check`.
 
 5. **Yield cleanly to the human (`human_takeover`)**
    - When hitting authentication, 2FA, CAPTCHA, payment, or a decision requiring human judgment, call `human_takeover(reason, kind, app)` and pause.

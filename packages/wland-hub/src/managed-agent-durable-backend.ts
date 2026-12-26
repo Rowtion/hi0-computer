@@ -1667,6 +1667,17 @@ export function createDurableManagedAgentBackend(
       });
     },
 
+    async sampleArtifactText(sampleOpts) {
+      const providerConfigOverride = resolveSynthesisProviderConfig(sampleOpts.sessionId);
+      if (!providerConfigOverride) {
+        throw new Error('No AI model provider is configured in Hi0 Settings for Artifact sampling.');
+      }
+      return await duplexSidecar.sampleText({
+        ...sampleOpts,
+        providerConfigOverride,
+      });
+    },
+
     appendLiveMessage(sessionId, input) {
       const existing = store.getSession(sessionId);
       if (!existing) return;

@@ -162,6 +162,23 @@ export interface HostBrowserLike {
     url: string,
     options?: { timeoutMs?: number },
   ): Promise<OffscreenPageVerificationResult>;
+  inspectOffscreenPageUrl?(
+    url: string,
+    options?: {
+      timeoutMs?: number;
+      width?: number;
+      height?: number;
+      theme?: 'light' | 'dark';
+      captureScreenshot?: boolean;
+      actions?: ReadonlyArray<{
+        type: 'eval' | 'click' | 'type' | 'wait';
+        selector?: string;
+        expression?: string;
+        text?: string;
+        ms?: number;
+      }>;
+    },
+  ): Promise<OffscreenPageVerificationResult>;
 }
 
 export interface HostBrowserRuntimeBridge {
@@ -201,6 +218,23 @@ export interface HostBrowserRuntimeBridge {
   verifyOffscreenPageUrl?(
     url: string,
     options?: { timeoutMs?: number },
+  ): Promise<OffscreenPageVerificationResult>;
+  inspectOffscreenPageUrl?(
+    url: string,
+    options?: {
+      timeoutMs?: number;
+      width?: number;
+      height?: number;
+      theme?: 'light' | 'dark';
+      captureScreenshot?: boolean;
+      actions?: ReadonlyArray<{
+        type: 'eval' | 'click' | 'type' | 'wait';
+        selector?: string;
+        expression?: string;
+        text?: string;
+        ms?: number;
+      }>;
+    },
   ): Promise<OffscreenPageVerificationResult>;
 }
 

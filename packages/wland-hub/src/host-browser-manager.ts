@@ -490,6 +490,7 @@ export function validateHostBrowserNavigationUrl(
     // and RFC1918/private/local hosts before consulting the narrow loopback preview / container dev-port allowlist.
     const isExplicitLoopbackOrDevPort =
       /^http:\/\/127\.0\.0\.1:\d+\//i.test(trimmed) ||
+      /^http:\/\/[a-z2-7]{26}\.a\.localhost:\d+\//i.test(trimmed) ||
       /^http:\/\/[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?\.hi0\.localhost:\d+(?:\/|$)/i.test(trimmed);
     if (!isExplicitLoopbackOrDevPort || !options?.isAllowedLoopbackUrl?.(parsed)) {
       return {
@@ -2067,6 +2068,418 @@ export class HostBrowserManager {
         visibleTextLength,
         visualElementCount,
         bodyHeight,
+      };
+    } finally {
+      if (targetId) {
+        this.closingTargets.add(targetId);
+        await this.sendRaw('Target.closeTarget', { targetId }, undefined, 1_500).catch(
+          () => undefined,
+        );
+        this.diagnostics.deleteTarget(targetId);
+        this.offscreenProbeTargets.delete(targetId);
+        this.closingTargets.delete(targetId);
+      }
+    }
+  }
+
+  /**
+   * Deep real-Chromium CDP inspection & interactive verification for Artifacts and HTML deliverables.
+   * Supports viewport width/height emulation, light/dark media emulation, console/network/broken-image/
+   * horizontal-overflow/zero-size-canvas diagnostics, optional interactive steps (eval/click/type/wait),
+   * and optional PNG screenshot capture without disturbing visible foreground tabs.
+   */
+  async inspectOffscreenPageUrl(
+    rawUrl: string,
+    options?: {
+      timeoutMs?: number;
+      width?: number;
+      height?: number;
+      theme?: 'light' | 'dark';
+      captureScreenshot?: boolean;
+      captureFrames?: number;
+      frameDelayMs?: number;
+      actions?: ReadonlyArray<{
+        type: 'eval' | 'click' | 'type' | 'wait';
+        selector?: string;
+        expression?: string;
+        text?: string;
+        ms?: number;
+      }>;
+    },
+  ): Promise<OffscreenPageVerificationResult> {
+    const urlCheck = validateHostBrowserNavigationUrl(rawUrl, {
+      isAllowedLoopbackUrl: this.isAllowedLoopbackUrl,
+    });
+    if (!urlCheck.ok) {
+      return {
+        ok: false,
+        exceptions: [],
+        visibleTextLength: 0,
+        visualElementCount: 0,
+        bodyHeight: 0,
+        reason: urlCheck.error,
+      };
+    }
+
+    await this.ensureStarted();
+    const width = Math.max(320, Math.min(2560, Math.round(options?.width ?? 1280)));
+    const height = Math.max(320, Math.min(1800, Math.round(options?.height ?? 800)));
+    const theme = options?.theme;
+
+    interface InspectMetrics {
+      readyState: string;
+      visibleTextLength: number;
+      visualElementCount: number;
+      bodyHeight: number;
+      brokenImages: string[];
+      horizontalOverflow: boolean;
+      zeroSizeVisuals: number;
+    }
+
+    let targetId = '';
+    try {
+      const created = (await this.sendRaw('Target.createTarget', {
+        url: 'about:blank',
+        background: true,
+      })) as { targetId?: string };
+      targetId = typeof created?.targetId === 'string' ? created.targetId.trim() : '';
+      if (!targetId) {
+        return {
+          ok: false,
+          exceptions: [],
+          visibleTextLength: 0,
+          visualElementCount: 0,
+          bodyHeight: 0,
+          reason: 'Failed to create offscreen CDP target.',
+        };
+      }
+      this.offscreenProbeTargets.add(targetId);
+      const sessionId = await this.waitForTargetSession(targetId, 3_000);
+
+      await this.sendRaw(
+        'Emulation.setDeviceMetricsOverride',
+        { width, height, deviceScaleFactor: 1, mobile: width <= 480 },
+        sessionId,
+        1_500,
+      ).catch(() => undefined);
+
+      if (theme === 'light' || theme === 'dark') {
+        await this.sendRaw(
+          'Emulation.setEmulatedMedia',
+          { features: [{ name: 'prefers-color-scheme', value: theme }] },
+          sessionId,
+          1_500,
+        ).catch(() => undefined);
+      }
+
+      await this.sendRaw('Page.navigate', { url: urlCheck.url }, sessionId, 3_000);
+
+      const timeoutMs = Math.max(400, Math.min(8_000, Math.round(options?.timeoutMs ?? 2_200)));
+      const deadline = Date.now() + timeoutMs;
+      let metrics: InspectMetrics | null = null;
+
+      while (Date.now() < deadline) {
+        const evalRes = (await this.sendRaw(
+          'Runtime.evaluate',
+          {
+            expression: `(() => new Promise((resolve) => {
+              const sample = () => {
+                const body = document.body;
+                const txt = String(body ? (body.innerText || body.textContent || '') : '').replace(/\\s+/g, ' ').trim();
+                const visEls = Array.from(document.querySelectorAll('canvas, svg, img, video, iframe, table, button, input, select'));
+                const imgs = Array.from(document.querySelectorAll('img'));
+                const brokenImages = imgs
+                  .filter((im) => im.complete && im.naturalWidth === 0 && im.getAttribute('src'))
+                  .map((im) => String(im.getAttribute('src') || '').slice(0, 140))
+                  .slice(0, 10);
+                const zeroSizeVisuals = Array.from(document.querySelectorAll('canvas, svg')).filter((el) => {
+                  const r = el.getBoundingClientRect();
+                  return r.width <= 0 || r.height <= 0;
+                }).length;
+                const docEl = document.documentElement;
+                const overflow = Boolean(docEl && docEl.scrollWidth > (window.innerWidth || ${width}) + 4);
+                const rect = body && typeof body.getBoundingClientRect === 'function' ? body.getBoundingClientRect() : { height: 0 };
+                resolve({
+                  readyState: document.readyState || 'loading',
+                  visibleTextLength: txt.length,
+                  visualElementCount: visEls.length,
+                  bodyHeight: Math.round(Math.max(rect.height || 0, docEl?.scrollHeight || 0)),
+                  brokenImages,
+                  horizontalOverflow: overflow,
+                  zeroSizeVisuals,
+                });
+              };
+              if (document.readyState === 'complete') requestAnimationFrame(() => sample());
+              else sample();
+            }))()`,
+            returnByValue: true,
+            awaitPromise: true,
+          },
+          sessionId,
+          2_000,
+        ).catch(() => null)) as { result?: { value?: InspectMetrics } } | null;
+
+        const nextVal = evalRes?.result?.value;
+        if (nextVal) {
+          metrics = nextVal;
+          if (
+            nextVal.readyState === 'complete' &&
+            (nextVal.visibleTextLength > 0 || nextVal.visualElementCount > 0 || Date.now() + 180 >= deadline)
+          ) {
+            break;
+          }
+        }
+        await new Promise((r) => setTimeout(r, 90));
+      }
+
+      if (theme === 'light' || theme === 'dark') {
+        await this.sendRaw(
+          'Runtime.evaluate',
+          { expression: `document.documentElement.dataset.theme = ${JSON.stringify(theme)};` },
+          sessionId,
+          1_000,
+        ).catch(() => undefined);
+      }
+
+      // Run optional interactive REPL actions (`eval`, `click`, `type`, `wait`)
+      const actionResults: NonNullable<OffscreenPageVerificationResult['actionResults']> = [];
+      if (Array.isArray(options?.actions) && options.actions.length > 0) {
+        for (const step of options.actions.slice(0, 12)) {
+          if (step.type === 'wait') {
+            const ms = Math.max(10, Math.min(2_000, Math.round(step.ms ?? 150)));
+            await new Promise((r) => setTimeout(r, ms));
+            actionResults.push({ action: `wait(${ms}ms)`, ok: true });
+            continue;
+          }
+          if (step.type === 'eval' && typeof step.expression === 'string') {
+            const res = (await this.sendRaw(
+              'Runtime.evaluate',
+              { expression: step.expression, returnByValue: true, awaitPromise: true },
+              sessionId,
+              2_500,
+            ).catch((err) => ({ exceptionDetails: { text: String(err) } }))) as {
+              result?: { value?: unknown };
+              exceptionDetails?: { text?: string; exception?: { description?: string } };
+            };
+            if (res.exceptionDetails) {
+              actionResults.push({
+                action: 'eval',
+                ok: false,
+                error: redactSecretText(
+                  res.exceptionDetails.exception?.description || res.exceptionDetails.text || 'Eval failed',
+                ).slice(0, 240),
+              });
+            } else {
+              actionResults.push({ action: 'eval', ok: true, value: res.result?.value });
+            }
+            continue;
+          }
+          if (step.type === 'click' && typeof step.selector === 'string') {
+            const expr = `(() => { const el = document.querySelector(${JSON.stringify(step.selector)}); if (!el) return { ok: false, error: 'Element not found' }; el.click(); return { ok: true }; })()`;
+            const res = (await this.sendRaw(
+              'Runtime.evaluate',
+              { expression: expr, returnByValue: true },
+              sessionId,
+              1_500,
+            ).catch(() => null)) as { result?: { value?: { ok?: boolean; error?: string } } } | null;
+            actionResults.push({
+              action: `click(${step.selector})`,
+              ok: Boolean(res?.result?.value?.ok),
+              ...(res?.result?.value?.error ? { error: res.result.value.error } : {}),
+            });
+            continue;
+          }
+          if (step.type === 'type' && typeof step.selector === 'string') {
+            const expr = `(() => { const el = document.querySelector(${JSON.stringify(step.selector)}); if (!el) return { ok: false, error: 'Element not found' }; el.focus(); if ('value' in el) { el.value = ${JSON.stringify(step.text ?? '')}; el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); } return { ok: true }; })()`;
+            const res = (await this.sendRaw(
+              'Runtime.evaluate',
+              { expression: expr, returnByValue: true },
+              sessionId,
+              1_500,
+            ).catch(() => null)) as { result?: { value?: { ok?: boolean; error?: string } } } | null;
+            actionResults.push({
+              action: `type(${step.selector})`,
+              ok: Boolean(res?.result?.value?.ok),
+              ...(res?.result?.value?.error ? { error: res.result.value.error } : {}),
+            });
+          }
+        }
+      }
+
+      await new Promise((r) => setTimeout(r, 80));
+
+      interface GraphicsProbeMetrics {
+        canvasCount: number;
+        nonBlankCanvasCount: number;
+        webgpuAvailable: boolean;
+        webglAvailable: boolean;
+        measuredFps?: number;
+      }
+
+      const gfxEval = (await this.sendRaw(
+        'Runtime.evaluate',
+        {
+          expression: `(() => new Promise((resolve) => {
+            const canvases = Array.from(document.querySelectorAll('canvas'));
+            const webgpuAvailable = Boolean(typeof navigator !== 'undefined' && 'gpu' in navigator && navigator.gpu);
+            let webglAvailable = false;
+            try {
+              const probe = document.createElement('canvas');
+              webglAvailable = Boolean(probe.getContext('webgl2') || probe.getContext('webgl'));
+            } catch (_) {}
+            const sampleCanvases = () => {
+              let nonBlank = 0;
+              const tmp = document.createElement('canvas');
+              tmp.width = 24;
+              tmp.height = 24;
+              const tctx = tmp.getContext('2d', { willReadFrequently: true });
+              for (const c of canvases) {
+                const r = c.getBoundingClientRect();
+                if (r.width <= 0 || r.height <= 0 || c.width <= 0 || c.height <= 0) continue;
+                let painted = false;
+                if (tctx) {
+                  try {
+                    tctx.clearRect(0, 0, 24, 24);
+                    tctx.drawImage(c, 0, 0, 24, 24);
+                    const data = tctx.getImageData(0, 0, 24, 24).data;
+                    let firstR = data[0], firstG = data[1], firstB = data[2], firstA = data[3];
+                    let hasAlpha = false, hasVariance = false;
+                    for (let i = 0; i < data.length; i += 4) {
+                      if (data[i + 3] > 0) hasAlpha = true;
+                      if (Math.abs(data[i] - firstR) > 3 || Math.abs(data[i + 1] - firstG) > 3 || Math.abs(data[i + 2] - firstB) > 3) {
+                        hasVariance = true;
+                        break;
+                      }
+                    }
+                    if (hasAlpha && hasVariance) painted = true;
+                  } catch (_) {}
+                }
+                if (painted) nonBlank += 1;
+              }
+              return nonBlank;
+            };
+            if (canvases.length === 0) {
+              resolve({ canvasCount: 0, nonBlankCanvasCount: 0, webgpuAvailable, webglAvailable });
+              return;
+            }
+            const t0 = performance.now();
+            let frames = 0;
+            const tick = () => {
+              frames += 1;
+              const elapsed = performance.now() - t0;
+              if (frames >= 6 || elapsed >= 220) {
+                const fps = elapsed > 10 ? Math.round((frames * 1000) / elapsed) : undefined;
+                resolve({
+                  canvasCount: canvases.length,
+                  nonBlankCanvasCount: sampleCanvases(),
+                  webgpuAvailable,
+                  webglAvailable,
+                  ...(fps ? { measuredFps: fps } : {}),
+                });
+                return;
+              }
+              requestAnimationFrame(tick);
+            };
+            requestAnimationFrame(tick);
+          }))()`,
+          returnByValue: true,
+          awaitPromise: true,
+        },
+        sessionId,
+        2_000,
+      ).catch(() => null)) as { result?: { value?: GraphicsProbeMetrics } } | null;
+      const gfxMetrics = gfxEval?.result?.value;
+
+      const requestedFrames =
+        typeof options?.captureFrames === 'number' && Number.isFinite(options.captureFrames)
+          ? Math.max(0, Math.min(4, Math.round(options.captureFrames)))
+          : 0;
+      const totalShots = Math.max(options?.captureScreenshot ? 1 : 0, requestedFrames);
+      const frameDelayMs =
+        typeof options?.frameDelayMs === 'number' && Number.isFinite(options.frameDelayMs)
+          ? Math.max(60, Math.min(2_000, Math.round(options.frameDelayMs)))
+          : 250;
+
+      let screenshotBase64: string | undefined;
+      const extraScreenshotsBase64: string[] = [];
+      for (let shotIdx = 0; shotIdx < totalShots; shotIdx += 1) {
+        if (shotIdx > 0) {
+          await new Promise((r) => setTimeout(r, frameDelayMs));
+        }
+        const cap = (await this.sendRaw(
+          'Page.captureScreenshot',
+          { format: 'png' },
+          sessionId,
+          2_500,
+        ).catch(() => null)) as { data?: string } | null;
+        if (typeof cap?.data === 'string' && cap.data.length > 0) {
+          if (shotIdx === 0) screenshotBase64 = cap.data;
+          else extraScreenshotsBase64.push(cap.data);
+        }
+      }
+
+      const consoleDiag = this.diagnostics.getConsoleLogs(targetId, { level: 'error', limit: 30 });
+      const exceptions = consoleDiag.entries
+        .filter((e) => e.level === 'exception')
+        .map((e) => redactSecretText(e.text).slice(0, 240))
+        .filter(Boolean);
+      const consoleErrors = consoleDiag.entries
+        .filter((e) => e.level === 'error')
+        .map((e) => redactSecretText(e.text).slice(0, 240))
+        .filter(Boolean);
+      const netDiag = this.diagnostics.getNetworkLogs(targetId, { failedOnly: true, limit: 20 });
+      const failedRequests = netDiag.entries.map((e) => ({
+        url: redactSecretText(e.url).slice(0, 200),
+        ...(e.status !== undefined ? { status: e.status } : {}),
+        ...(e.errorText ? { errorText: redactSecretText(e.errorText).slice(0, 120) } : {}),
+      }));
+
+      const visibleTextLength = metrics?.visibleTextLength ?? 0;
+      const visualElementCount = metrics?.visualElementCount ?? 0;
+      const bodyHeight = metrics?.bodyHeight ?? 0;
+      const brokenImages = metrics?.brokenImages ?? [];
+      const horizontalOverflow = Boolean(metrics?.horizontalOverflow);
+      const zeroSizeVisuals = metrics?.zeroSizeVisuals ?? 0;
+
+      const reasons: string[] = [];
+      if (exceptions.length > 0) {
+        reasons.push(`Uncaught JS exception: ${exceptions.slice(0, 2).join(' | ')}`);
+      }
+      if (metrics?.readyState === 'complete' && visibleTextLength === 0 && visualElementCount === 0) {
+        reasons.push('Page rendered completely blank (0 visible text and 0 visual elements).');
+      }
+      if (brokenImages.length > 0) {
+        reasons.push(`Broken images (${brokenImages.length}): ${brokenImages.slice(0, 2).join(', ')}`);
+      }
+
+      return {
+        ok: reasons.length === 0,
+        exceptions,
+        consoleErrors,
+        failedRequests,
+        brokenImages,
+        horizontalOverflow,
+        zeroSizeVisuals,
+        visibleTextLength,
+        visualElementCount,
+        bodyHeight,
+        width,
+        ...(theme ? { theme } : {}),
+        ...(gfxMetrics
+          ? {
+              canvasCount: gfxMetrics.canvasCount,
+              nonBlankCanvasCount: gfxMetrics.nonBlankCanvasCount,
+              webgpuAvailable: gfxMetrics.webgpuAvailable,
+              webglAvailable: gfxMetrics.webglAvailable,
+              ...(gfxMetrics.measuredFps !== undefined
+                ? { measuredFps: gfxMetrics.measuredFps }
+                : {}),
+            }
+          : {}),
+        ...(screenshotBase64 ? { screenshotBase64 } : {}),
+        ...(extraScreenshotsBase64.length > 0 ? { extraScreenshotsBase64 } : {}),
+        ...(actionResults.length > 0 ? { actionResults } : {}),
+        ...(reasons.length > 0 ? { reason: reasons.join('; ') } : {}),
       };
     } finally {
       if (targetId) {

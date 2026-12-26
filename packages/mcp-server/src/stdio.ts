@@ -3,11 +3,11 @@ import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { DEFAULT_HI0_HUB_URL } from '@hi0/protocol';
 import {
+  ALL_EXTERNAL_MCP_TOOL_DEFINITIONS,
   buildMcpAppResourceDescriptors,
   buildMcpServerInstructions,
   buildToolListForClient,
   CODE_MODE_MAX_TIMEOUT_MS,
-  CODE_MODE_MCP_TOOL_DEFINITIONS,
   detectMcpAppHostProfile,
   formatToolCallJsonRpcResult,
   getUnifiedMcpPrompt,
@@ -418,7 +418,7 @@ export function startMcpStdioServer(hubUrl = process.env.HI0_HUB_URL ?? DEFAULT_
 
     if (method === 'tools/list') {
       sendResult(id, {
-        tools: buildToolListForClient(CODE_MODE_MCP_TOOL_DEFINITIONS, mcpAppHostProfile),
+        tools: buildToolListForClient(ALL_EXTERNAL_MCP_TOOL_DEFINITIONS, mcpAppHostProfile),
       });
       return;
     }

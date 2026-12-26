@@ -41,7 +41,7 @@ export function composeManagedAgentInstructions(context: ManagedPromptContext = 
     '- Run git commit, push, reset, rebase, or force-push only on explicit user request.',
     '- Pause with `human_takeover` for login, 2FA, CAPTCHA, payment, or sensitive external confirmation (never bypass CAPTCHAs or store credentials). Stop immediately on `HUMAN_IN_CONTROL`.',
     '- Ground UI claims in visible pixels, DOM text, or eval output (`exitCode: 0` is not UI evidence; report `UI_UNCHANGED_AFTER_ACTIONS` honestly).',
-    '- Reply concisely in the user’s language. For reports, analyses, or `/workspace/out/` plots, write a freeform HTML report (`<img src="./...">`) and call `hi0_present`. Use `synthesize_intelligent_ui` (or inline ```` ```hi0-ui ```` with **Pin to Desktop**) only for quick cards.',
+    '- Reply concisely in the user’s language. Prefer `hi0_artifact_publish` (offline `/__hi0_libs/`, `db`/`assets`/`sample`/`backend`) + `hi0_artifact_check` for interactive apps/charts/3D; use `hi0_present` for static `/workspace/out/` files; or embed a ```` ```hi0-ui ```` card (users can Pin to Desktop).',
   ];
 
   if (context.compactionHandoffBlock?.trim()) {

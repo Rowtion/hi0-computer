@@ -26,6 +26,11 @@ import {
   type OutputOwnerInfo,
 } from './activity.js';
 import type { InputArbiter } from './arbiter.js';
+import {
+  executeArtifactMcpTool,
+  type ArtifactMcpToolName,
+  type ArtifactService,
+} from './artifacts/index.js';
 import { isAllowedCodeModeRpcMethod, type CodeModeDispatcher } from './code-mode-bridge.js';
 import {
   CODE_MODE_DEFAULT_TIMEOUT_MS,
@@ -89,6 +94,7 @@ export function createMcpActionRunner(deps: {
   activityLog: ActivityEntry[];
   activeCodeModeAborts: Set<AbortController>;
   getMcpRuntime: () => ReturnType<typeof createMcpRuntime>;
+  getArtifactService?: () => ArtifactService | null;
   getHostBrowser?: () => HostBrowserLike | null;
   getHostBrowserBridge?: () => HostBrowserRuntimeBridge | null;
   getDevPortProxy?: () => {
@@ -739,6 +745,64 @@ export function createMcpActionRunner(deps: {
 
       if (result) {
         // Already settled by workspacePath authorization preflight
+      } else if (
+        tool === 'hi0_artifact_publish' ||
+        tool === 'hi0_artifact_read' ||
+        tool === 'hi0_artifact_check' ||
+        tool === 'hi0_artifact_data'
+      ) {
+        const artifactSvc = deps.getArtifactService?.() ?? null;
+        const snap = deps.arbiter.getSnapshot();
+        if (!artifactSvc) {
+          result = {
+            ok: false,
+            epoch: snap.epoch,
+            controlState: snap.state,
+            error: {
+              code: 'INTERNAL_ERROR',
+              message: 'Hi0 Artifact service is not initialized in this Hub instance.',
+            },
+            disposition: { delivery: 'not_delivered', retry: 'safe' },
+          };
+        } else {
+          const outcome = await executeArtifactMcpTool(
+            artifactSvc,
+            tool as ArtifactMcpToolName,
+            effectiveInput,
+            {
+              agentName: osUser.displayName || client,
+              sessionId: meta?.sessionId,
+            },
+          );
+          const payloadData =
+            outcome.data && typeof outcome.data === 'object' && !Array.isArray(outcome.data)
+              ? {
+                  ...(outcome.data as Record<string, unknown>),
+                  ...(outcome.images && outcome.images.length > 0
+                    ? { screenshots: outcome.images }
+                    : {}),
+                }
+              : outcome.data;
+          result = outcome.ok
+            ? {
+                ok: true,
+                epoch: snap.epoch,
+                controlState: snap.state,
+                data: payloadData,
+                disposition: { delivery: 'confirmed', retry: 'safe' },
+              }
+            : {
+                ok: false,
+                epoch: snap.epoch,
+                controlState: snap.state,
+                ...(payloadData !== undefined ? { data: payloadData } : {}),
+                error: {
+                  code: 'ACTION_BLOCKED',
+                  message: outcome.error || `Artifact tool ${tool} failed.`,
+                },
+                disposition: { delivery: 'not_delivered', retry: 'safe' },
+              };
+        }
       } else if (tool === 'hi0_search') {
         const appListRes = await mcpRuntime.executeTool('app_list', {}, {
           userId: osUser.id,

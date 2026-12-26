@@ -1616,7 +1616,8 @@ test('Live captions strip <hidden> control tags and SpatialDeliverableCard rende
   assert.match(markup, /<iframe[^>]*class="hi0-spatial-deliverable__app-frame"/);
   assert.match(markup, /src="http:\/\/127\.0\.0\.1:50641\/preview\/deadbeef\/out\/chess\.html"/);
   assert.doesNotMatch(markup, /\bsrcDoc=|\bsrcdoc=/i, 'Must load via isolated preview origin src (not srcDoc) to bypass parent script-src CSP');
-  assert.match(markup, /sandbox="allow-scripts"/);
+  assert.match(markup, /sandbox="allow-scripts allow-forms allow-modals allow-popups allow-downloads"/);
+  assert.doesNotMatch(markup, /allow-same-origin/i, 'Sandboxed HTML iframe must NEVER grant allow-same-origin');
   assert.match(markup, /referrerPolicy="no-referrer"|referrerpolicy="no-referrer"/i);
   assert.doesNotMatch(markup, /lichess\.org/, 'Standalone HTML app must not show unrelated source pills');
   assert.doesNotMatch(markup, /hi0-spatial-deliverable__scroll/, 'HTML app iframe must render full-bleed without scroll wrapper');
