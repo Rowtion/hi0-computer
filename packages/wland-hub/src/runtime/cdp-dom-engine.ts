@@ -386,34 +386,41 @@ ${DOM_IDENTITY_HELPERS_SNIPPET}
     if (queryNeedle) {
       inputType = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : undefined;
       role = resolveDomRole(el, tag, inputType);
+      const rawAriaLabel = el.getAttribute('aria-label');
+      const hasAriaLabel = Boolean(rawAriaLabel && rawAriaLabel.trim());
       const bypassPreFilter =
         tag === 'canvas' ||
         tag === 'svg' ||
         queryMatchesRedacted ||
         Boolean(el.getAttribute('aria-labelledby')) ||
-        ('labels' in el && Boolean(el.labels && el.labels.length > 0)) ||
-        (typeof el.closest === 'function' && Boolean(el.closest('label'))) ||
-        (typeof el.querySelector === 'function' && Boolean(el.querySelector('slot'))) ||
+        (!hasAriaLabel && 'labels' in el && Boolean(el.labels && el.labels.length > 0)) ||
+        (!hasAriaLabel && typeof el.closest === 'function' && Boolean(el.closest('label'))) ||
+        (el.firstElementChild !== null &&
+          typeof el.querySelector === 'function' &&
+          Boolean(el.querySelector('slot'))) ||
         (Boolean(el.shadowRoot) &&
           typeof el.shadowRoot.querySelector === 'function' &&
           Boolean(el.shadowRoot.querySelector('slot')));
       if (!bypassPreFilter) {
-        const quickHay = [
-          role,
-          el.getAttribute('aria-label'),
-          el.getAttribute('placeholder'),
-          el.getAttribute('title'),
-          el.getAttribute('alt'),
-          el.getAttribute('name'),
-          el.id,
-          tag === 'a' && typeof el.href === 'string' && el.href ? el.href : '',
-          tag === 'a' ? el.getAttribute('href') : '',
-          'value' in el && typeof el.value === 'string' ? el.value : '',
-          el.textContent,
-        ]
-          .filter(Boolean)
-          .join(' ')
-          .toLowerCase();
+        let quickHayRaw = role || '';
+        if (rawAriaLabel) quickHayRaw += ' ' + rawAriaLabel;
+        const quickPlaceholder = el.getAttribute('placeholder');
+        if (quickPlaceholder) quickHayRaw += ' ' + quickPlaceholder;
+        const quickTitle = el.getAttribute('title');
+        if (quickTitle) quickHayRaw += ' ' + quickTitle;
+        const quickAlt = el.getAttribute('alt');
+        if (quickAlt) quickHayRaw += ' ' + quickAlt;
+        const quickAttrName = el.getAttribute('name');
+        if (quickAttrName) quickHayRaw += ' ' + quickAttrName;
+        if (el.id) quickHayRaw += ' ' + el.id;
+        if (tag === 'a') {
+          if (typeof el.href === 'string' && el.href) quickHayRaw += ' ' + el.href;
+          const quickHrefAttr = el.getAttribute('href');
+          if (quickHrefAttr) quickHayRaw += ' ' + quickHrefAttr;
+        }
+        if ('value' in el && typeof el.value === 'string' && el.value) quickHayRaw += ' ' + el.value;
+        if (el.textContent) quickHayRaw += ' ' + el.textContent;
+        const quickHay = quickHayRaw.toLowerCase();
         if (!queryTokens.every((tok) => quickHay.includes(tok))) continue;
       }
     }
