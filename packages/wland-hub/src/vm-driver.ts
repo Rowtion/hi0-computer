@@ -4537,23 +4537,31 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
 
     let timedOut = false;
     let aborted = false;
+    const pipeAbortController = new AbortController();
     const timer = setTimeout(() => {
       timedOut = true;
+      pipeAbortController.abort(new Error(`container image load timed out after ${timeoutMs}ms`));
       killProcessTree(child, process.platform, { graceMs: 200 });
     }, timeoutMs);
 
     const onAbort = () => {
       aborted = true;
+      pipeAbortController.abort(signal?.reason);
       killProcessTree(child, process.platform, { graceMs: 200 });
     };
     signal?.addEventListener('abort', onAbort, { once: true });
 
     const exitPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
       (resolveExit, rejectExit) => {
-        child.once('error', rejectExit);
+        child.once('error', (err) => {
+          pipeAbortController.abort(err);
+          rejectExit(err);
+        });
         child.once('close', (code, exitSignal) => resolveExit({ code, signal: exitSignal }));
       },
     );
+    // Prevent unhandledRejection if child emits 'error' before exitPromise is awaited
+    exitPromise.catch(() => undefined);
 
     let pipeError: Error | null = null;
     try {
@@ -4561,7 +4569,7 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
         createReadStream(tarPath, { highWaterMark: 1024 * 1024 }),
         compression === 'zstd' ? createZstdDecompressorStream() : zlib.createGunzip(),
         child.stdin,
-        ...(signal ? [{ signal }] : []),
+        { signal: pipeAbortController.signal },
       );
     } catch (err) {
       pipeError = err instanceof Error ? err : new Error(String(err));
