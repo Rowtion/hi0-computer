@@ -3895,7 +3895,7 @@ export function Hi0BrowserWindow({
                       onPointerDown={() => onFocus()}
                     >
                     <form
-                      className="hi0-browser-newtab__form"
+                      className="hi0-browser-newtab__form hi0-focus-ring-within"
                       onSubmit={handleSubmitNewTabSearch}
                       onPointerDown={(ev) => ev.stopPropagation()}
                     >

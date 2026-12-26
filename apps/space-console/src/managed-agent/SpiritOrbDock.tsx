@@ -2992,7 +2992,7 @@ export function SpiritOrbDock({
   const renderNativeCapsuleForm = () => (
     <m.form
       key="spirit-capsule"
-      className="hi0-spirit-capsule"
+      className="hi0-spirit-capsule hi0-focus-ring-within"
       onSubmit={handleSubmit}
       initial={reducedMotion ? { opacity: 0 } : { opacity: 0 }}
       animate={{ opacity: 1 }}
@@ -4143,7 +4143,7 @@ export function SpiritOrbDock({
                     </div>
                   ) : null}
 
-                  <form className="hi0-spirit-panel__composer" onSubmit={handleSubmit}>
+                  <form className="hi0-spirit-panel__composer hi0-focus-ring-within" onSubmit={handleSubmit}>
                     <ChromeButton
                       type="button"
                       className="hi0-spirit-panel__attach-btn"

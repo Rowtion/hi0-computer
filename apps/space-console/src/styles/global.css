@@ -95,7 +95,7 @@ html[data-os="windows"] body {
   outline-offset: var(--hi0-focus-ring-offset, 2px);
 }
 
-.hi0-focus-ring-within:focus-within:has(:focus-visible) :is(input, textarea):focus-visible {
+.hi0-focus-ring-within:focus-within:has(:focus-visible) :is(input, textarea, select):focus-visible {
   outline: none;
 }
 

@@ -110,7 +110,7 @@
   --hi0-handoff-bar-shadow: inset 0 1px 0 rgb(255 255 255 / 95%), inset 0 0 0 1px rgb(217 119 6 / 34%), 0 6px 20px rgb(180 83 9 / 11%), 0 20px 48px rgb(17 19 24 / 10%);
   --hi0-handoff-icon: #B45309;
   --hi0-handoff-target-bg: rgb(217 119 6 / 10%);
-  --hi0-handoff-target-border: rgb(217 119 6 / 26%);
+  --hi0-handoff-target-border: rgb(180 83 9 / 76%);
   --hi0-handoff-target-ink: #92400E;
   --hi0-handoff-orb-bg: #FFFBF2;
   --hi0-handoff-orb-ink: #B45309;
@@ -127,10 +127,10 @@
   --hi0-handoff-secondary-hover-shadow: inset 0 1px 0 rgb(255 255 255 / 90%), inset 0 0 0 1px rgb(220 38 38 / 38%), 0 8px 20px rgb(220 38 38 / 12%);
   --hi0-handoff-secondary-focus-shadow: inset 0 0 0 1.5px #DC2626, 0 6px 18px rgb(220 38 38 / 12%);
   --hi0-handoff-timer-warn-bg: rgb(234 88 12 / 14%);
-  --hi0-handoff-timer-warn-border: rgb(234 88 12 / 42%);
+  --hi0-handoff-timer-warn-border: rgb(194 65 12 / 76%);
   --hi0-handoff-timer-warn-ink: #9A3412;
   --hi0-handoff-timer-expired-bg: rgb(220 38 38 / 12%);
-  --hi0-handoff-timer-expired-border: rgb(220 38 38 / 38%);
+  --hi0-handoff-timer-expired-border: rgb(220 38 38 / 76%);
   --hi0-handoff-timer-expired-ink: #991B1B;
 }
 
@@ -180,7 +180,7 @@
   --hi0-handoff-bar-shadow: inset 0 1px 0 rgb(253 224 71 / 22%), inset 0 0 0 1px rgb(251 191 36 / 38%), 0 0 0 0.5px rgb(0 0 0 / 82%), 0 12px 32px rgb(0 0 0 / 52%), 0 0 26px rgb(245 158 11 / 14%);
   --hi0-handoff-icon: #FBBF24;
   --hi0-handoff-target-bg: rgb(251 191 36 / 12%);
-  --hi0-handoff-target-border: rgb(253 224 71 / 22%);
+  --hi0-handoff-target-border: rgb(253 224 71 / 42%);
   --hi0-handoff-target-ink: #FDE68A;
   --hi0-handoff-orb-bg: radial-gradient(85% 92% at 50% -26%, rgb(251 191 36 / 16%), transparent 68%), linear-gradient(180deg, #15120D 0%, #0B0A09 100%);
   --hi0-handoff-orb-ink: #FDE68A;
@@ -197,10 +197,10 @@
   --hi0-handoff-secondary-hover-shadow: inset 0 1px 0 rgb(255 255 255 / 20%), inset 0 0 0 1px rgb(248 113 113 / 52%), 0 0 0 0.5px rgb(0 0 0 / 82%), 0 10px 26px rgb(0 0 0 / 52%);
   --hi0-handoff-secondary-focus-shadow: inset 0 0 0 1.5px #F87171, 0 10px 24px rgb(0 0 0 / 46%);
   --hi0-handoff-timer-warn-bg: rgb(249 115 22 / 20%);
-  --hi0-handoff-timer-warn-border: rgb(251 146 60 / 50%);
+  --hi0-handoff-timer-warn-border: rgb(251 146 60 / 56%);
   --hi0-handoff-timer-warn-ink: #FDBA74;
   --hi0-handoff-timer-expired-bg: rgb(239 68 68 / 20%);
-  --hi0-handoff-timer-expired-border: rgb(248 113 113 / 52%);
+  --hi0-handoff-timer-expired-border: rgb(248 113 113 / 62%);
   --hi0-handoff-timer-expired-ink: #FCA5A5;
   }
 }
@@ -251,7 +251,7 @@
   --hi0-handoff-bar-shadow: inset 0 1px 0 rgb(253 224 71 / 22%), inset 0 0 0 1px rgb(251 191 36 / 38%), 0 0 0 0.5px rgb(0 0 0 / 82%), 0 12px 32px rgb(0 0 0 / 52%), 0 0 26px rgb(245 158 11 / 14%);
   --hi0-handoff-icon: #FBBF24;
   --hi0-handoff-target-bg: rgb(251 191 36 / 12%);
-  --hi0-handoff-target-border: rgb(253 224 71 / 22%);
+  --hi0-handoff-target-border: rgb(253 224 71 / 42%);
   --hi0-handoff-target-ink: #FDE68A;
   --hi0-handoff-orb-bg: radial-gradient(85% 92% at 50% -26%, rgb(251 191 36 / 16%), transparent 68%), linear-gradient(180deg, #15120D 0%, #0B0A09 100%);
   --hi0-handoff-orb-ink: #FDE68A;
@@ -268,10 +268,10 @@
   --hi0-handoff-secondary-hover-shadow: inset 0 1px 0 rgb(255 255 255 / 20%), inset 0 0 0 1px rgb(248 113 113 / 52%), 0 0 0 0.5px rgb(0 0 0 / 82%), 0 10px 26px rgb(0 0 0 / 52%);
   --hi0-handoff-secondary-focus-shadow: inset 0 0 0 1.5px #F87171, 0 10px 24px rgb(0 0 0 / 46%);
   --hi0-handoff-timer-warn-bg: rgb(249 115 22 / 20%);
-  --hi0-handoff-timer-warn-border: rgb(251 146 60 / 50%);
+  --hi0-handoff-timer-warn-border: rgb(251 146 60 / 56%);
   --hi0-handoff-timer-warn-ink: #FDBA74;
   --hi0-handoff-timer-expired-bg: rgb(239 68 68 / 20%);
-  --hi0-handoff-timer-expired-border: rgb(248 113 113 / 52%);
+  --hi0-handoff-timer-expired-border: rgb(248 113 113 / 62%);
   --hi0-handoff-timer-expired-ink: #FCA5A5;
 }
 
@@ -321,7 +321,7 @@
   --hi0-handoff-bar-shadow: inset 0 1px 0 rgb(255 255 255 / 95%), inset 0 0 0 1px rgb(217 119 6 / 34%), 0 6px 20px rgb(180 83 9 / 11%), 0 20px 48px rgb(17 19 24 / 10%);
   --hi0-handoff-icon: #B45309;
   --hi0-handoff-target-bg: rgb(217 119 6 / 10%);
-  --hi0-handoff-target-border: rgb(217 119 6 / 26%);
+  --hi0-handoff-target-border: rgb(180 83 9 / 76%);
   --hi0-handoff-target-ink: #92400E;
   --hi0-handoff-orb-bg: #FFFBF2;
   --hi0-handoff-orb-ink: #B45309;
@@ -338,10 +338,10 @@
   --hi0-handoff-secondary-hover-shadow: inset 0 1px 0 rgb(255 255 255 / 90%), inset 0 0 0 1px rgb(220 38 38 / 38%), 0 8px 20px rgb(220 38 38 / 12%);
   --hi0-handoff-secondary-focus-shadow: inset 0 0 0 1.5px #DC2626, 0 6px 18px rgb(220 38 38 / 12%);
   --hi0-handoff-timer-warn-bg: rgb(234 88 12 / 14%);
-  --hi0-handoff-timer-warn-border: rgb(234 88 12 / 42%);
+  --hi0-handoff-timer-warn-border: rgb(194 65 12 / 76%);
   --hi0-handoff-timer-warn-ink: #9A3412;
   --hi0-handoff-timer-expired-bg: rgb(220 38 38 / 12%);
-  --hi0-handoff-timer-expired-border: rgb(220 38 38 / 38%);
+  --hi0-handoff-timer-expired-border: rgb(220 38 38 / 76%);
   --hi0-handoff-timer-expired-ink: #991B1B;
 }
 

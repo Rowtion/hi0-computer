@@ -398,7 +398,7 @@ export function StageModelPopover({
               : undefined
         }
       >
-      <div className="hi0-stmp__search">
+      <div className="hi0-stmp__search hi0-focus-ring-within">
         <Search size={13.5} className="hi0-stmp__search-ico" aria-hidden="true" />
         <Combobox.Input
           ref={searchRef}

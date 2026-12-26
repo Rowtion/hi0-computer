@@ -508,3 +508,112 @@ export function Demo({ appsLabel, launchpadLabel }: { appsLabel: string; launchp
     `Expected 2 A11Y LABEL IN NAME violations, got ${labelViolations.length}: ${JSON.stringify(labelViolations)}`,
   );
 });
+
+test('tokens.json handoff border tokens pass >= 3.0:1 over barSurface and fail CI when degraded', () => {
+  const baseTokens = JSON.parse(readFileSync(resolve(pkgRoot, 'tokens.json'), 'utf8'));
+
+  for (const mode of ['light', 'dark']) {
+    const h = baseTokens.themes[mode].handoff;
+    for (const key of ['targetBorder', 'timerWarnBorder', 'timerExpiredBorder']) {
+      const ratio = contrastRatio(h[key], h.barSurface);
+      assert.ok(
+        ratio >= 3.0,
+        `[${mode}] handoff.${key} (${h[key]} on ${h.barSurface}) = ${ratio.toFixed(2)}:1 < 3.0:1`,
+      );
+    }
+  }
+
+  const failingHandoff = structuredClone(baseTokens);
+  failingHandoff.themes.light.handoff.targetBorder = 'rgb(217 119 6 / 26%)';
+  failingHandoff.themes.dark.handoff.timerExpiredBorder = 'rgb(248 113 113 / 52%)';
+  const result = runDesignSystemChecks({ tokens: failingHandoff });
+  assert.ok(
+    result.failures.some(
+      (f) => f.includes('[WCAG light]') && f.includes('handoff.targetBorder on handoff.barSurface') && f.includes('< 3:1'),
+    ),
+    `Expected light handoff.targetBorder failure, got: ${result.failures.join('; ')}`,
+  );
+  assert.ok(
+    result.failures.some(
+      (f) => f.includes('[WCAG dark]') && f.includes('handoff.timerExpiredBorder on handoff.barSurface') && f.includes('< 3:1'),
+    ),
+    `Expected dark handoff.timerExpiredBorder failure, got: ${result.failures.join('; ')}`,
+  );
+});
+
+test('check-design-system.mjs rejects unapproved outline: none / outline: 0 in feature CSS and components/arc/', async () => {
+  const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { compileTokensTargets } = await import('../scripts/build-tokens.mjs');
+
+  const compiled = compileTokensTargets();
+  const tmpRepo = mkdtempSync(join(tmpdir(), 'hi0-outline-gate-'));
+  try {
+    for (const [rel, content] of Object.entries(compiled)) {
+      const full = join(tmpRepo, rel);
+      mkdirSync(dirname(full), { recursive: true });
+      writeFileSync(full, content, 'utf8');
+    }
+    const srcDir = join(tmpRepo, 'apps/space-console/src');
+    mkdirSync(join(srcDir, 'ui'), { recursive: true });
+    mkdirSync(join(srcDir, 'vendor/arc'), { recursive: true });
+    mkdirSync(join(srcDir, 'components/arc/demo'), { recursive: true });
+    mkdirSync(join(srcDir, 'feature'), { recursive: true });
+    writeFileSync(
+      join(srcDir, 'ui/index.tsx'),
+      'export { Button, IconButton, DisclosureButton, Badge, Alert, Input, Select, Textarea, PasswordField, Switch, Checkbox, SegmentedControl, Tooltip, Dialog, DialogContent, EmptyState, motionTokens } from "./x";',
+      'utf8',
+    );
+    writeFileSync(join(srcDir, 'vendor/arc/LICENSE'), 'MIT', 'utf8');
+    for (const ns of ['core', 'desktop', 'settings', 'apps']) {
+      mkdirSync(join(srcDir, 'i18n/locales/zh-Hans'), { recursive: true });
+      mkdirSync(join(srcDir, 'i18n/locales/en'), { recursive: true });
+      writeFileSync(join(srcDir, `i18n/locales/zh-Hans/${ns}.json`), JSON.stringify({ a: '一' }), 'utf8');
+      writeFileSync(join(srcDir, `i18n/locales/en/${ns}.json`), JSON.stringify({ a: 'One' }), 'utf8');
+    }
+
+    // Approved exceptions: .hi0-focus-ring-within inner-input, :focus:not(:focus-visible), delegated :focus-visible
+    writeFileSync(
+      join(srcDir, 'feature/approved.css'),
+      [
+        '.hi0-focus-ring-within:focus-within:has(:focus-visible) :is(input, textarea, select):focus-visible { outline: none; }',
+        '.backdrop:focus:not(:focus-visible) { outline: none; }',
+        '.switch:focus-visible { outline: none; }',
+        '.switch:focus-visible .track { outline: 2px solid var(--hi0-focus-ring); }',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const okResult = runDesignSystemChecks({ repoRoot: tmpRepo, pkgRoot, ratchetBaseline: {} });
+    assert.deepEqual(okResult.failures, [], `Expected approved patterns to pass, got: ${okResult.failures.join('; ')}`);
+
+    // Unapproved outline: none and outline: 0 in feature CSS and components/arc/
+    writeFileSync(
+      join(srcDir, 'feature/bad-feature.css'),
+      [
+        '.btn { outline: none; }',
+        '.item:focus-visible { outline: 0; }',
+      ].join('\n'),
+      'utf8',
+    );
+    writeFileSync(
+      join(srcDir, 'components/arc/demo/demo.module.css'),
+      '.field { outline: none; }\n',
+      'utf8',
+    );
+
+    const badResult = runDesignSystemChecks({ repoRoot: tmpRepo, pkgRoot, ratchetBaseline: {} });
+    const outlineFailures = badResult.failures.filter((f) => f.includes('[FOCUS OUTLINE]'));
+    assert.equal(
+      outlineFailures.length,
+      3,
+      `Expected 3 [FOCUS OUTLINE] failures, got ${outlineFailures.length}: ${outlineFailures.join('\n')}`,
+    );
+    assert.ok(outlineFailures.some((f) => f.includes('bad-feature.css:1') && f.includes('.btn')));
+    assert.ok(outlineFailures.some((f) => f.includes('bad-feature.css:2') && f.includes('.item:focus-visible')));
+    assert.ok(outlineFailures.some((f) => f.includes('components/arc/demo/demo.module.css:1') && f.includes('.field')));
+  } finally {
+    rmSync(tmpRepo, { recursive: true, force: true });
+  }
+});

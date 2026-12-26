@@ -44,11 +44,9 @@
   font-weight: 490;
   line-height: 1.3;
   cursor: pointer;
-  outline: none;
   transition:
     border-color var(--duration-fast, 120ms) var(--ease-standard),
-    background-color var(--duration-fast, 120ms) var(--ease-standard),
-    box-shadow var(--duration-fast, 120ms) var(--ease-standard);
+    background-color var(--duration-fast, 120ms) var(--ease-standard);
 }
 
 .select::picker-icon {
@@ -85,11 +83,18 @@
 .select:focus-visible {
   border-color: var(--hi0-accent, var(--accent));
   background: var(--hi0-card, var(--surface));
-  box-shadow: 0 0 0 3px var(--hi0-accent-soft, var(--accent-subtle));
+  outline: var(--hi0-focus-ring-width, 2px) solid var(--hi0-focus-ring, var(--focus-ring));
+  outline-offset: var(--hi0-focus-ring-offset, 2px);
 }
 
 .select[aria-invalid="true"] {
   border-color: var(--hi0-danger, var(--danger));
+}
+
+.select[aria-invalid="true"]:focus-visible {
+  border-color: var(--hi0-danger, var(--danger));
+  outline: var(--hi0-focus-ring-width, 2px) solid var(--hi0-danger, var(--danger));
+  outline-offset: var(--hi0-focus-ring-offset, 2px);
 }
 
 .select:disabled {
