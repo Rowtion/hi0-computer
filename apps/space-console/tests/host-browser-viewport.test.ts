@@ -1999,9 +1999,8 @@ test('Spatial Overview Canvas multi-window 1280x800 Fit-All tiling + obstacle av
 
   const {
     dismissSpatialDeliverable,
-    getStashedDeliverableSnapshot,
+    getSpatialDeliverable,
     resetSpatialDeliverableForTest,
-    restoreStashedDeliverable,
     setLiveCanvasActivity,
     upsertSpatialDeliverableFromLiveOutput,
   } = await import('../src/managed-agent/spatial-deliverable-store');
@@ -2175,14 +2174,9 @@ test('Spatial Overview Canvas multi-window 1280x800 Fit-All tiling + obstacle av
   assert.match(coEqualCanvasHtml, /aria-label="Focus interactive card"/);
   assert.match(coEqualCanvasHtml, /title="Stash to Outputs"/);
 
-  // Stashing deliverable (`×`) preserves it in stashed snapshot and bumps left-edge stash pulse
+  // Dismissing deliverable (`×`) removes it from active deliverables
   dismissSpatialDeliverable('ui_canvas_01');
-  const stashedSnap = getStashedDeliverableSnapshot();
-  assert.equal(stashedSnap.item?.outputId, 'ui_canvas_01');
-  assert.ok(stashedSnap.pulseSeq >= 1);
-  const restored = restoreStashedDeliverable();
-  assert.equal(restored?.outputId, 'ui_canvas_01');
-  assert.equal(getStashedDeliverableSnapshot().item, null);
+  assert.equal(getSpatialDeliverable(), null);
 
   // Standalone 0-tab canvas (e.g. voice calculator request with zero browser tabs open)
   const zeroTabDeliverableHtml = renderToStaticMarkup(

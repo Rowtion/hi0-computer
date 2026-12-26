@@ -2460,7 +2460,6 @@ test('Live Voice activation chime synthesizer and full-viewport ambient wake ove
   const {
     abortUnfinishedSpatialDeliverable,
     getSpatialDeliverable,
-    getStashedDeliverableSnapshot,
     resetSpatialDeliverableForTest,
     upsertSpatialDeliverableFromLiveOutput,
   } = await import('../src/managed-agent/spatial-deliverable-store.js');
@@ -2475,7 +2474,6 @@ test('Live Voice activation chime synthesizer and full-viewport ambient wake ove
   assert.equal(getSpatialDeliverable()?.synthesizing, true);
   assert.equal(abortUnfinishedSpatialDeliverable(), true);
   assert.equal(getSpatialDeliverable(), null, 'unfinished skeleton must vanish when voice/synthesis cancels');
-  assert.equal(getStashedDeliverableSnapshot().item, null, 'unfinished skeleton must not be stashed as garbage');
 
   upsertSpatialDeliverableFromLiveOutput({
     outputId: 'iui_chess_done',
