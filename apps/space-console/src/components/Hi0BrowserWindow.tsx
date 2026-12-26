@@ -995,9 +995,35 @@ export function Hi0BrowserWindow({
         : null,
     [hasTaskWindow, spatialLayout.cards],
   );
+  const activeCamera = isNiriStripMode
+    ? spatialLayout.fitCamera
+    : (manualCamera ?? spatialLayout.fitCamera);
+  const atFitAll =
+    isNiriStripMode ||
+    manualCamera === null ||
+    isCameraAtFitAll(activeCamera, spatialLayout.fitCamera);
+  const pendingManualCameraRef = useRef<SpatialCanvasCamera | null>(null);
+  const cancelQueuedCameraFrameRef = useRef<(() => void) | null>(null);
+  const invalidateGestureTrackBoundsRef = useRef<(() => void) | null>(null);
+  const activeCameraRef = useRef<SpatialCanvasCamera>(activeCamera);
+  activeCameraRef.current = isNiriStripMode
+    ? spatialLayout.fitCamera
+    : (pendingManualCameraRef.current ?? activeCamera);
+  const spatialLayoutRef = useRef<SpatialCanvasLayout>(spatialLayout);
+  spatialLayoutRef.current = spatialLayout;
+  const effectiveStageSizeRef = useRef(effectiveStageSize);
+  effectiveStageSizeRef.current = effectiveStageSize;
+
+  const resetManualCamera = useCallback(() => {
+    cancelQueuedCameraFrameRef.current?.();
+    pendingManualCameraRef.current = null;
+    activeCameraRef.current = spatialLayoutRef.current.fitCamera;
+    setManualCamera(null);
+  }, []);
+
   const focusStripCardById = useCallback(
     (cardId: string) => {
-      setManualCamera(null);
+      resetManualCamera();
       if (cardId === SPATIAL_TASK_WINDOW_CARD_ID && hasTaskWindow) {
         setFocusedDeliverableId(null);
         setFocusedTaskWindow(true);
@@ -1045,6 +1071,7 @@ export function Hi0BrowserWindow({
       onFocus,
       onFocusWaylandCard,
       onSelectTab,
+      resetManualCamera,
       setPreferredLayout,
       spatialStageMode,
       tabs,
@@ -1077,25 +1104,6 @@ export function Hi0BrowserWindow({
     },
     [canvasCardIds],
   );
-
-  const activeCamera = isNiriStripMode
-    ? spatialLayout.fitCamera
-    : (manualCamera ?? spatialLayout.fitCamera);
-  const atFitAll =
-    isNiriStripMode ||
-    manualCamera === null ||
-    isCameraAtFitAll(activeCamera, spatialLayout.fitCamera);
-  const activeCameraRef = useRef<SpatialCanvasCamera>(activeCamera);
-  activeCameraRef.current = activeCamera;
-  const spatialLayoutRef = useRef<SpatialCanvasLayout>(spatialLayout);
-  spatialLayoutRef.current = spatialLayout;
-  const effectiveStageSizeRef = useRef(effectiveStageSize);
-  effectiveStageSizeRef.current = effectiveStageSize;
-
-  const commitManualCamera = useCallback((next: SpatialCanvasCamera | null) => {
-    activeCameraRef.current = next ?? spatialLayoutRef.current.fitCamera;
-    setManualCamera(next);
-  }, []);
 
   useEffect(() => {
     if (editingUrl) {
@@ -1160,6 +1168,7 @@ export function Hi0BrowserWindow({
     const track = stageTrackRef.current;
     if (!track) return;
     const syncSize = () => {
+      invalidateGestureTrackBoundsRef.current?.();
       const w = Math.round(track.clientWidth);
       const h = Math.round(track.clientHeight);
       if (w >= 120 && h >= 100) {
@@ -1186,7 +1195,7 @@ export function Hi0BrowserWindow({
     const prevCount = prevTabCountRef.current;
     prevTabCountRef.current = tabs.length;
     if (tabs.length !== prevCount) {
-      setManualCamera(null);
+      resetManualCamera();
       const addedCount = tabs.length - prevCount;
       if (
         addedCount > 0 &&
@@ -1204,7 +1213,7 @@ export function Hi0BrowserWindow({
   const prevSpotlightRef = useRef(isSpotlightLayout);
   useEffect(() => {
     if (isSpotlightLayout && !prevSpotlightRef.current) {
-      setManualCamera(null);
+      resetManualCamera();
     }
     prevSpotlightRef.current = isSpotlightLayout;
   }, [isSpotlightLayout]);
@@ -1223,7 +1232,7 @@ export function Hi0BrowserWindow({
       spatialTaskWindow.runId !== lastFocusedTaskRunIdRef.current
     ) {
       lastFocusedTaskRunIdRef.current = spatialTaskWindow.runId;
-      setManualCamera(null);
+      resetManualCamera();
       setFocusedDeliverableId(null);
       setFocusedTaskWindow(true);
       onExitWaylandFocusToOverview?.();
@@ -1254,7 +1263,7 @@ export function Hi0BrowserWindow({
     }
 
     if (newestAddedId) {
-      setManualCamera(null);
+      resetManualCamera();
       if (spatialStageMode) {
         setFocusedTaskWindow(false);
         onExitWaylandFocusToOverview?.();
@@ -1300,6 +1309,28 @@ export function Hi0BrowserWindow({
     if (!track) return;
     let wheelSettleTimer: number | null = null;
     let gestureBaseScale: number | null = null;
+    let cachedTrackBounds: DOMRect | null = null;
+
+    const clearCachedTrackBounds = () => {
+      cachedTrackBounds = null;
+    };
+    invalidateGestureTrackBoundsRef.current = clearCachedTrackBounds;
+
+    const cameraRaf = createRafCoalescer<SpatialCanvasCamera>((next) => {
+      pendingManualCameraRef.current = null;
+      setManualCamera(next);
+    });
+    const cancelQueuedCameraFrame = () => {
+      cameraRaf.cancel();
+      pendingManualCameraRef.current = null;
+    };
+    cancelQueuedCameraFrameRef.current = cancelQueuedCameraFrame;
+
+    const scheduleManualCamera = (next: SpatialCanvasCamera) => {
+      pendingManualCameraRef.current = next;
+      activeCameraRef.current = next;
+      cameraRaf.schedule(next);
+    };
 
     const markActiveGesture = () => {
       setIsCanvasPanning(true);
@@ -1308,12 +1339,13 @@ export function Hi0BrowserWindow({
       }
       wheelSettleTimer = window.setTimeout(() => {
         wheelSettleTimer = null;
+        clearCachedTrackBounds();
         setIsCanvasPanning(false);
       }, 140);
     };
 
     const resolveGestureFocal = (ev: { clientX?: number; clientY?: number }) => {
-      const bounds = track.getBoundingClientRect();
+      const bounds = cachedTrackBounds ?? (cachedTrackBounds = track.getBoundingClientRect());
       const hasClientPoint =
         typeof ev.clientX === 'number' &&
         typeof ev.clientY === 'number' &&
@@ -1336,7 +1368,7 @@ export function Hi0BrowserWindow({
         if ((ev.ctrlKey || ev.metaKey) && ev.deltaY > 10 && totalCanvasCards >= 2) {
           ev.preventDefault();
           ev.stopPropagation();
-          setManualCamera(null);
+          resetManualCamera();
           onExitWaylandFocusToOverview?.();
           setPreferredLayout('overview');
           return;
@@ -1393,10 +1425,10 @@ export function Hi0BrowserWindow({
       if (ev.ctrlKey || ev.metaKey) {
         const focal = resolveGestureFocal(ev);
         const zoomFactor = Math.exp(-ev.deltaY * 0.0045);
-        commitManualCamera(zoomSpatialCameraAtPoint(curCam, focal, curCam.scale * zoomFactor));
+        scheduleManualCamera(zoomSpatialCameraAtPoint(curCam, focal, curCam.scale * zoomFactor));
         return;
       }
-      commitManualCamera(
+      scheduleManualCamera(
         panSpatialCamera(curCam, -ev.deltaX, -ev.deltaY, {
           worldWidth: layout.worldWidth,
           worldHeight: layout.worldHeight,
@@ -1433,7 +1465,7 @@ export function Hi0BrowserWindow({
         if (totalCanvasCards >= 2 && scaleFactor < 0.86) {
           rawEv.preventDefault();
           rawEv.stopPropagation();
-          setManualCamera(null);
+          resetManualCamera();
           onExitWaylandFocusToOverview?.();
           setPreferredLayout('overview');
         }
@@ -1443,7 +1475,7 @@ export function Hi0BrowserWindow({
       ev.stopPropagation();
       const baseScale = gestureBaseScale ?? activeCameraRef.current.scale;
       const focal = resolveGestureFocal(ev);
-      commitManualCamera(
+      scheduleManualCamera(
         zoomSpatialCameraAtPoint(activeCameraRef.current, focal, baseScale * scaleFactor),
       );
     };
@@ -1452,6 +1484,8 @@ export function Hi0BrowserWindow({
       if (isNiriStripMode) return;
       rawEv.preventDefault();
       rawEv.stopPropagation();
+      cameraRaf.flush();
+      clearCachedTrackBounds();
       gestureBaseScale = null;
       setIsCanvasPanning(false);
     };
@@ -1460,7 +1494,16 @@ export function Hi0BrowserWindow({
     track.addEventListener('gesturestart', onGestureStart, { passive: false });
     track.addEventListener('gesturechange', onGestureChange, { passive: false });
     track.addEventListener('gestureend', onGestureEnd, { passive: false });
+    window.addEventListener('resize', clearCachedTrackBounds);
     return () => {
+      cancelQueuedCameraFrame();
+      clearCachedTrackBounds();
+      if (cancelQueuedCameraFrameRef.current === cancelQueuedCameraFrame) {
+        cancelQueuedCameraFrameRef.current = null;
+      }
+      if (invalidateGestureTrackBoundsRef.current === clearCachedTrackBounds) {
+        invalidateGestureTrackBoundsRef.current = null;
+      }
       if (wheelSettleTimer !== null) {
         window.clearTimeout(wheelSettleTimer);
       }
@@ -1468,13 +1511,14 @@ export function Hi0BrowserWindow({
       track.removeEventListener('gesturestart', onGestureStart);
       track.removeEventListener('gesturechange', onGestureChange);
       track.removeEventListener('gestureend', onGestureEnd);
+      window.removeEventListener('resize', clearCachedTrackBounds);
     };
   }, [
-    commitManualCamera,
     effectiveLayout,
     focusedDeliverable,
     isNiriStripMode,
     onExitWaylandFocusToOverview,
+    resetManualCamera,
     setPreferredLayout,
     showInstallGuide,
     stepStripFocus,
@@ -1551,7 +1595,7 @@ export function Hi0BrowserWindow({
       } else if (ev.code === 'ArrowUp' && effectiveLayout === 'single' && totalCanvasCards >= 2) {
         ev.preventDefault();
         ev.stopPropagation();
-        setManualCamera(null);
+        resetManualCamera();
         onExitWaylandFocusToOverview?.();
         setPreferredLayout('overview');
       } else if (ev.code === 'ArrowDown' && effectiveLayout === 'overview') {
@@ -1608,12 +1652,12 @@ export function Hi0BrowserWindow({
         return true;
       }
       if (totalCanvasCards >= 2 && effectiveLayout === 'single') {
-        setManualCamera(null);
+        resetManualCamera();
         setPreferredLayout('overview');
         return true;
       }
       if (effectiveLayout === 'overview' && !atFitAll) {
-        setManualCamera(null);
+        resetManualCamera();
         return true;
       }
       return false;
@@ -1772,37 +1816,68 @@ export function Hi0BrowserWindow({
   const onWaylandProjectionChangeRef = useRef(onWaylandProjectionChange);
   onWaylandProjectionChangeRef.current = onWaylandProjectionChange;
   const computeWaylandProjectionRef = useRef<(() => void) | null>(null);
+  const cachedProjectionOffsetRef = useRef<{
+    offsetX: number;
+    offsetY: number;
+    hostParent: HTMLElement;
+    trackEl: HTMLElement | null;
+    geometryKey: string;
+  } | null>(null);
   const hasWaylandProjectionObserver =
     Boolean(onWaylandProjectionChange) &&
     waylandCards.length > 0 &&
     !showInstallGuide &&
     !focusedDeliverable;
+  const projectionGeometryKey = `${effectiveLayout}:${maximized ? 1 : 0}:${isFullscreenStage ? 1 : 0}:${rect.x}:${rect.y}:${rect.width}:${rect.height}`;
 
   useLayoutEffect(() => {
     const emit = onWaylandProjectionChangeRef.current;
     if (!emit) {
       computeWaylandProjectionRef.current = null;
+      cachedProjectionOffsetRef.current = null;
       return;
     }
     if (waylandCards.length === 0 || showInstallGuide || focusedDeliverable) {
       computeWaylandProjectionRef.current = null;
+      cachedProjectionOffsetRef.current = null;
       prevProjectedWaylandKeysRef.current = new Set();
       prevProjectedCameraRef.current = activeCamera;
       emit({ mode: 'hidden' });
       return;
     }
 
-    const computeAndEmit = () => {
+    const computeAndEmit = (forceMeasure = false) => {
       const cb = onWaylandProjectionChangeRef.current;
       if (!cb) return;
       const winEl = winRef.current;
-      const hostParent = winEl?.parentElement;
+      const hostParent = winEl?.parentElement ?? null;
       if (!winEl || !hostParent) return;
-      const hostRect = hostParent.getBoundingClientRect();
       const trackEl = stageTrackRef.current;
-      const trackRect = trackEl ? trackEl.getBoundingClientRect() : hostRect;
-      const offsetX = trackRect.left - hostRect.left;
-      const offsetY = trackRect.top - hostRect.top;
+      const cached = cachedProjectionOffsetRef.current;
+      let offsetX: number;
+      let offsetY: number;
+      if (
+        !forceMeasure &&
+        cached &&
+        cached.hostParent === hostParent &&
+        cached.trackEl === trackEl &&
+        cached.geometryKey === projectionGeometryKey
+      ) {
+        offsetX = cached.offsetX;
+        offsetY = cached.offsetY;
+      } else {
+        const hostRect = hostParent.getBoundingClientRect();
+        const trackRect = trackEl ? trackEl.getBoundingClientRect() : hostRect;
+        offsetX = trackRect.left - hostRect.left;
+        offsetY = trackRect.top - hostRect.top;
+        cachedProjectionOffsetRef.current = {
+          offsetX,
+          offsetY,
+          hostParent,
+          trackEl,
+          geometryKey: projectionGeometryKey,
+        };
+      }
 
       const prevKeys = prevProjectedWaylandKeysRef.current;
       const prevCam = prevProjectedCameraRef.current;
@@ -1855,15 +1930,17 @@ export function Hi0BrowserWindow({
       });
     };
 
-    computeWaylandProjectionRef.current = computeAndEmit;
-    computeAndEmit();
+    computeWaylandProjectionRef.current = () => computeAndEmit(true);
+    computeAndEmit(false);
   }, [
     activeCamera,
     effectiveLayout,
     focusedDeliverable,
     focusedWaylandCard,
     isCanvasPanning,
+    isFullscreenStage,
     maximized,
+    projectionGeometryKey,
     rect.height,
     rect.width,
     rect.x,
@@ -1877,9 +1954,13 @@ export function Hi0BrowserWindow({
   useEffect(() => {
     if (!hasWaylandProjectionObserver || typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver(() => {
+      cachedProjectionOffsetRef.current = null;
       computeWaylandProjectionRef.current?.();
     });
-    if (winRef.current) ro.observe(winRef.current);
+    const winEl = winRef.current;
+    const hostParent = winEl?.parentElement ?? null;
+    if (hostParent) ro.observe(hostParent);
+    if (winEl) ro.observe(winEl);
     if (stageTrackRef.current) ro.observe(stageTrackRef.current);
     return () => ro.disconnect();
   }, [hasWaylandProjectionObserver]);
@@ -1918,7 +1999,7 @@ export function Hi0BrowserWindow({
         const didMove = moved;
         cleanup();
         if (!didMove) {
-          setManualCamera(null);
+          resetManualCamera();
           onExitWaylandFocusToOverview?.();
           setPreferredLayout('overview');
         }
@@ -1944,6 +2025,7 @@ export function Hi0BrowserWindow({
 
     const startX = ev.clientX;
     const startY = ev.clientY;
+    cancelQueuedCameraFrameRef.current?.();
     const originCam = activeCameraRef.current;
     let moved = false;
 
@@ -1991,7 +2073,7 @@ export function Hi0BrowserWindow({
       }
       cleanup();
       if (!didMove && isBackgroundDrag) {
-        setManualCamera(null);
+        resetManualCamera();
       }
     };
 
@@ -2274,7 +2356,7 @@ export function Hi0BrowserWindow({
                   onPointerDown={(ev) => ev.stopPropagation()}
                   onClick={(ev) => {
                     ev.stopPropagation();
-                    setManualCamera(null);
+                    resetManualCamera();
                     onExitWaylandFocusToOverview?.();
                     setPreferredLayout('overview');
                   }}
@@ -2316,7 +2398,7 @@ export function Hi0BrowserWindow({
                   onPointerDown={(ev) => ev.stopPropagation()}
                   onClick={(ev) => {
                     ev.stopPropagation();
-                    setManualCamera(null);
+                    resetManualCamera();
                     setPreferredLayout('overview');
                   }}
                 >
@@ -2557,14 +2639,14 @@ export function Hi0BrowserWindow({
                   if (isWaylandSpotlight && focusedWaylandCard) {
                     onCloseWaylandCard?.(focusedWaylandCard.key);
                     if (totalCanvasCards >= 2) {
-                      setManualCamera(null);
+                      resetManualCamera();
                       setPreferredLayout('overview');
                     }
                     return;
                   }
                   if (activeTab && totalCanvasCards >= 2) {
                     onCloseTab(activeTab.id);
-                    setManualCamera(null);
+                    resetManualCamera();
                     setPreferredLayout('overview');
                     return;
                   }
