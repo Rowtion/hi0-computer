@@ -176,14 +176,14 @@ export interface SqliteDurableWorldOptions {
   streamPollMs?: number;
   /** Flush window in ms for batching stream chunk writes. Default 30ms. */
   streamFlushWindowMs?: number;
-  /** Max buffered bytes per stream before flushing immediately. Default 2048 bytes. */
+  /** Max buffered bytes per stream before flushing immediately. Default 32768 bytes (32 KiB). */
   streamFlushMaxBytes?: number;
   /** Maximum queue delivery attempts before marking a poisoned message failed. Default 16. */
   maxQueueAttempts?: number;
 }
 
 const DEFAULT_STREAM_FLUSH_WINDOW_MS = 30;
-const DEFAULT_STREAM_FLUSH_MAX_BYTES = 2048;
+const DEFAULT_STREAM_FLUSH_MAX_BYTES = 32 * 1024;
 
 interface PendingStreamChunk {
   index: number;
@@ -308,6 +308,17 @@ export class SqliteDurableWorld implements World {
   private readonly stmtListEventsDesc: StatementSync;
   private readonly stmtListEventsAscWithCursor: StatementSync;
   private readonly stmtListEventsAsc: StatementSync;
+  private readonly stmtSelectRun: StatementSync;
+  private readonly stmtInsertRun: StatementSync;
+  private readonly stmtUpdateRunStarted: StatementSync;
+  private readonly stmtUpdateRun: StatementSync;
+  private readonly stmtInsertEvent: StatementSync;
+  private readonly stmtSelectGapEvents: StatementSync;
+  private readonly stmtSelectQueueByIdempotencyKey: StatementSync;
+  private readonly stmtInsertQueueItem: StatementSync;
+  private readonly stmtSelectReadyQueue: StatementSync;
+  private readonly stmtMarkQueueDelivering: StatementSync;
+  private readonly stmtSelectNextPendingQueueAt: StatementSync;
   private closed = false;
   private txCounter = 0;
   private drainErrorStreak = 0;
@@ -424,6 +435,65 @@ export class SqliteDurableWorld implements World {
        WHERE r.run_id = ?
        ORDER BY e.slot ASC
        LIMIT ?`,
+    );
+    this.stmtSelectRun = this.db.prepare(
+      'SELECT run_id, status, next_slot, seq_in_band, spec_version FROM fx_world_runs WHERE run_id = ?',
+    );
+    this.stmtInsertRun = this.db.prepare(
+      `INSERT INTO fx_world_runs (
+        run_id, status, deployment_id, workflow_name, spec_version,
+        next_slot, seq_in_band, created_at, updated_at
+      ) VALUES (?, 'pending', ?, ?, ?, 2, 1, ?, ?)`,
+    );
+    this.stmtUpdateRunStarted = this.db.prepare(
+      `UPDATE fx_world_runs
+       SET status = 'running', next_slot = ?, updated_at = ?
+       WHERE run_id = ?`,
+    );
+    this.stmtUpdateRun = this.db.prepare(
+      `UPDATE fx_world_runs
+       SET status = ?, next_slot = ?, seq_in_band = ?, updated_at = ?
+       WHERE run_id = ?`,
+    );
+    this.stmtInsertEvent = this.db.prepare(
+      `INSERT INTO fx_world_events (
+        run_id, slot, event_id, event_type, correlation_id, spec_version,
+        step_name, input_blob, event_data_json, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    this.stmtSelectGapEvents = this.db.prepare(
+      `SELECT run_id, slot, event_id, event_type, correlation_id, spec_version,
+              step_name, input_blob, event_data_json, created_at
+       FROM fx_world_events
+       WHERE run_id = ? AND slot > ? AND slot < ?
+       ORDER BY slot ASC`,
+    );
+    this.stmtSelectQueueByIdempotencyKey = this.db.prepare(
+      'SELECT message_id, available_at, status FROM fx_world_queue WHERE idempotency_key = ?',
+    );
+    this.stmtInsertQueueItem = this.db.prepare(
+      `INSERT INTO fx_world_queue (
+        message_id, queue_name, idempotency_key, payload_json,
+        status, attempt, available_at, boot_id, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, 'pending', 0, ?, NULL, ?, ?)`,
+    );
+    this.stmtSelectReadyQueue = this.db.prepare(
+      `SELECT seq, message_id, queue_name, idempotency_key, payload_json,
+              status, attempt, available_at, created_at
+       FROM fx_world_queue
+       WHERE status = 'pending' AND available_at <= ?
+       ORDER BY available_at ASC, seq ASC
+       LIMIT 32`,
+    );
+    this.stmtMarkQueueDelivering = this.db.prepare(
+      `UPDATE fx_world_queue
+       SET status = 'delivering', attempt = ?, boot_id = ?, updated_at = ?
+       WHERE seq = ? AND status = 'pending'`,
+    );
+    this.stmtSelectNextPendingQueueAt = this.db.prepare(
+      `SELECT MIN(available_at) AS next_at
+       FROM fx_world_queue
+       WHERE status = 'pending'`,
     );
     this.recoverOrphanedQueueDeliveries();
 
@@ -631,11 +701,7 @@ export class SqliteDurableWorld implements World {
 
     const result = this.runInSavepoint(() => {
       const now = Date.now();
-      const existingRun = this.db
-        .prepare(
-          'SELECT run_id, status, next_slot, seq_in_band, spec_version FROM fx_world_runs WHERE run_id = ?',
-        )
-        .get(runId) as
+      const existingRun = this.stmtSelectRun.get(runId) as
         | {
             run_id: string;
             status: string;
@@ -663,14 +729,7 @@ export class SqliteDurableWorld implements World {
             : 'libfx/session';
 
         slot = 1;
-        this.db
-          .prepare(
-            `INSERT INTO fx_world_runs (
-              run_id, status, deployment_id, workflow_name, spec_version,
-              next_slot, seq_in_band, created_at, updated_at
-            ) VALUES (?, 'pending', ?, ?, ?, 2, 1, ?, ?)`,
-          )
-          .run(runId, deploymentId, workflowName, specVersion, now, now);
+        this.stmtInsertRun.run(runId, deploymentId, workflowName, specVersion, now, now);
       } else {
         if (!existingRun) {
           throw new WorldHttpError(`Workflow run "${runId}" not found`, 404);
@@ -681,13 +740,7 @@ export class SqliteDurableWorld implements World {
             throw new WorldHttpError(`Workflow run "${runId}" already started`, 409);
           }
           slot = existingRun.next_slot;
-          this.db
-            .prepare(
-              `UPDATE fx_world_runs
-               SET status = 'running', next_slot = ?, updated_at = ?
-               WHERE run_id = ?`,
-            )
-            .run(slot + 1, now, runId);
+          this.stmtUpdateRunStarted.run(slot + 1, now, runId);
         } else {
           if (params?.inBand === true && params.expectedSeqInBand !== undefined) {
             if (existingRun.seq_in_band !== params.expectedSeqInBand) {
@@ -715,13 +768,7 @@ export class SqliteDurableWorld implements World {
                   ? 'cancelled'
                   : existingRun.status;
 
-          this.db
-            .prepare(
-              `UPDATE fx_world_runs
-               SET status = ?, next_slot = ?, seq_in_band = ?, updated_at = ?
-               WHERE run_id = ?`,
-            )
-            .run(nextStatus, slot + 1, nextSeqInBand, now, runId);
+          this.stmtUpdateRun.run(nextStatus, slot + 1, nextSeqInBand, now, runId);
         }
       }
 
@@ -747,25 +794,18 @@ export class SqliteDurableWorld implements World {
       }
 
       const eventId = formatEventId(slot);
-      this.db
-        .prepare(
-          `INSERT INTO fx_world_events (
-            run_id, slot, event_id, event_type, correlation_id, spec_version,
-            step_name, input_blob, event_data_json, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          runId,
-          slot,
-          eventId,
-          input.eventType,
-          input.correlationId ?? null,
-          specVersion ?? null,
-          stepName,
-          inputBlob,
-          eventDataJson,
-          now,
-        );
+      this.stmtInsertEvent.run(
+        runId,
+        slot,
+        eventId,
+        input.eventType,
+        input.correlationId ?? null,
+        specVersion ?? null,
+        stepName,
+        inputBlob,
+        eventDataJson,
+        now,
+      );
 
       const storedRow: EventRow = {
         run_id: runId,
@@ -788,15 +828,11 @@ export class SqliteDurableWorld implements World {
         params.eventCount >= 0 &&
         slot > params.eventCount + 1
       ) {
-        const betweenRows = this.db
-          .prepare(
-            `SELECT run_id, slot, event_id, event_type, correlation_id, spec_version,
-                    step_name, input_blob, event_data_json, created_at
-             FROM fx_world_events
-             WHERE run_id = ? AND slot > ? AND slot < ?
-             ORDER BY slot ASC`,
-          )
-          .all(runId, params.eventCount, slot) as unknown as EventRow[];
+        const betweenRows = this.stmtSelectGapEvents.all(
+          runId,
+          params.eventCount,
+          slot,
+        ) as unknown as EventRow[];
 
         return {
           event: createdEvent,
@@ -1226,11 +1262,7 @@ export class SqliteDurableWorld implements World {
     const { messageId, readyInMs } = this.runInSavepoint(() => {
       const now = Date.now();
       if (idempotencyKey !== null) {
-        const existing = this.db
-          .prepare(
-            'SELECT message_id, available_at, status FROM fx_world_queue WHERE idempotency_key = ?',
-          )
-          .get(idempotencyKey) as
+        const existing = this.stmtSelectQueueByIdempotencyKey.get(idempotencyKey) as
           | { message_id: string; available_at: number; status: string }
           | undefined;
         if (existing) {
@@ -1244,14 +1276,15 @@ export class SqliteDurableWorld implements World {
 
       const mintedId = `msg_${createRawRunToken()}`;
       const availableAt = now + delayMs;
-      this.db
-        .prepare(
-          `INSERT INTO fx_world_queue (
-            message_id, queue_name, idempotency_key, payload_json,
-            status, attempt, available_at, boot_id, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, 'pending', 0, ?, NULL, ?, ?)`,
-        )
-        .run(mintedId, queueName, idempotencyKey, payloadJson, availableAt, now, now);
+      this.stmtInsertQueueItem.run(
+        mintedId,
+        queueName,
+        idempotencyKey,
+        payloadJson,
+        availableAt,
+        now,
+        now,
+      );
 
       return { messageId: mintedId, readyInMs: delayMs };
     });
@@ -1429,16 +1462,7 @@ export class SqliteDurableWorld implements World {
     }>;
     try {
       claimed = this.runInSavepoint(() => {
-        const candidates = this.db
-          .prepare(
-            `SELECT seq, message_id, queue_name, idempotency_key, payload_json,
-                    status, attempt, available_at, created_at
-             FROM fx_world_queue
-             WHERE status = 'pending' AND available_at <= ?
-             ORDER BY available_at ASC, seq ASC
-             LIMIT 32`,
-          )
-          .all(now) as unknown as QueueRow[];
+        const candidates = this.stmtSelectReadyQueue.all(now) as unknown as QueueRow[];
 
         const ready: Array<{
           row: QueueRow;
@@ -1446,17 +1470,11 @@ export class SqliteDurableWorld implements World {
           attempt: number;
         }> = [];
 
-        const markDelivering = this.db.prepare(
-          `UPDATE fx_world_queue
-           SET status = 'delivering', attempt = ?, boot_id = ?, updated_at = ?
-           WHERE seq = ? AND status = 'pending'`,
-        );
-
         for (const row of candidates) {
           const handler = this.resolveHandler(row.queue_name);
           if (!handler) continue;
           const nextAttempt = row.attempt + 1;
-          const res = markDelivering.run(nextAttempt, this.bootId, now, row.seq);
+          const res = this.stmtMarkQueueDelivering.run(nextAttempt, this.bootId, now, row.seq);
           if (res.changes > 0) {
             ready.push({ row, handler, attempt: nextAttempt });
           }
@@ -1487,13 +1505,9 @@ export class SqliteDurableWorld implements World {
     // Check if any delayed pending message remains so we schedule a wakeup timer for the earliest one
     let nextPending: { next_at: number | null } | undefined;
     try {
-      nextPending = this.db
-        .prepare(
-          `SELECT MIN(available_at) AS next_at
-           FROM fx_world_queue
-           WHERE status = 'pending'`,
-        )
-        .get() as { next_at: number | null } | undefined;
+      nextPending = this.stmtSelectNextPendingQueueAt.get() as
+        | { next_at: number | null }
+        | undefined;
     } catch (err) {
       this.handleDrainError('peek', err);
       return;

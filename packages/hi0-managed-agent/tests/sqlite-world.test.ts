@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { createFxAgent, type FxFetch } from 'libfx/node';
 import {
@@ -531,7 +532,25 @@ function withProcessErrorGuard(fn: () => Promise<void>): Promise<void> {
 
 test('drainReadyQueue recovers from transient SQLITE_BUSY and SQLITE_IOERR and swallows non-transient errors', async () => {
   await withProcessErrorGuard(async () => {
-    const world = new SqliteDurableWorld({ bootId: 'boot_drain_errors' });
+    const db = new DatabaseSync(':memory:');
+    const origPrepare = db.prepare.bind(db);
+    let ioerrPeekFailuresLeft = 1;
+    db.prepare = ((sql: string) => {
+      const stmt = origPrepare(sql);
+      if (sql.includes('SELECT MIN(available_at)')) {
+        const origGet = stmt.get.bind(stmt);
+        stmt.get = ((...args: unknown[]) => {
+          if (ioerrPeekFailuresLeft > 0) {
+            ioerrPeekFailuresLeft -= 1;
+            throw makeSqliteError('disk I/O error', 10);
+          }
+          return origGet(...(args as Parameters<typeof origGet>));
+        }) as typeof stmt.get;
+      }
+      return stmt;
+    }) as typeof db.prepare;
+
+    const world = new SqliteDurableWorld({ db, bootId: 'boot_drain_errors' });
     const warnings: unknown[][] = [];
     const errors: unknown[][] = [];
     const origWarn = console.warn;
@@ -545,10 +564,8 @@ test('drainReadyQueue recovers from transient SQLITE_BUSY and SQLITE_IOERR and s
 
     try {
       const origExec = world.db.exec.bind(world.db);
-      const origPrepare = world.db.prepare.bind(world.db);
 
       let busyClaimFailuresLeft = 1;
-      let ioerrPeekFailuresLeft = 1;
       let nonTransientClaimFailuresLeft = 0;
 
       world.db.exec = ((sql: string) => {
@@ -562,14 +579,6 @@ test('drainReadyQueue recovers from transient SQLITE_BUSY and SQLITE_IOERR and s
         }
         return origExec(sql);
       }) as typeof world.db.exec;
-
-      world.db.prepare = ((sql: string) => {
-        if (sql.includes('SELECT MIN(available_at)') && ioerrPeekFailuresLeft > 0) {
-          ioerrPeekFailuresLeft -= 1;
-          throw makeSqliteError('disk I/O error', 10);
-        }
-        return origPrepare(sql);
-      }) as typeof world.db.prepare;
 
       const delivered: string[] = [];
       let resolveAll!: () => void;
@@ -631,6 +640,7 @@ test('drainReadyQueue recovers from transient SQLITE_BUSY and SQLITE_IOERR and s
       console.warn = origWarn;
       console.error = origError;
       await world.close();
+      db.close();
     }
   });
 });
@@ -1328,6 +1338,182 @@ test('SqliteDurableWorld preserves cross-connection stream tailing via streamPol
   } finally {
     await readerWorld.close();
     await writerWorld.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('SqliteDurableWorld default 32 KiB stream flush threshold writes 500 JSON chunks (~80 KB) in <= 3 SAVEPOINT flushes while getStream delivers live chunks from memory', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-sqlite-world-32kib-'));
+  const dbPath = join(dir, 'default-32kib.sqlite');
+  const world = new SqliteDurableWorld({ dbPath });
+
+  try {
+    const runId = world.newSessionId();
+    const origExec = world.db.exec.bind(world.db);
+    let savepointCount = 0;
+
+    world.db.exec = ((sql: string) => {
+      if (sql.startsWith('SAVEPOINT')) {
+        savepointCount += 1;
+      }
+      return origExec(sql);
+    }) as typeof world.db.exec;
+
+    const stream = world.streams.get(runId, 'delta_stream', 0) as ReadableStream<Uint8Array>;
+    const reader = stream.getReader();
+
+    const received: string[] = [];
+    const readerTask = (async () => {
+      while (true) {
+        const next = await reader.read();
+        if (next.done) break;
+        received.push(decoder.decode(next.value));
+      }
+    })();
+
+    const expected: string[] = [];
+    let totalBytes = 0;
+    for (let i = 0; i < 500; i += 1) {
+      const chunk = `${JSON.stringify({
+        type: 'text-delta',
+        id: 'msg_0123456789abcdef',
+        seq: i,
+        delta: `token-${String(i).padStart(4, '0')}${' '.repeat(60)}`,
+        ts: 1735200000000 + i,
+      })}\n`;
+      expected.push(chunk);
+      totalBytes += Buffer.byteLength(chunk);
+      await world.streams.write(runId, 'delta_stream', chunk);
+    }
+
+    assert.ok(totalBytes >= 75 * 1024, `Expected ~80 KB payload, got ${totalBytes} bytes`);
+
+    const savepointsBeforeFlush = savepointCount;
+    assert.ok(
+      savepointsBeforeFlush <= 3,
+      `Expected <= 3 SAVEPOINT flushes before flush/closeStream for ~80 KB at 32 KiB threshold, got ${savepointsBeforeFlush}`,
+    );
+
+    // Live reader should receive all 500 chunks from pending memory even before closeStream/flush
+    const waitDeadline = Date.now() + 2_000;
+    while (received.length < 500 && Date.now() < waitDeadline) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.equal(received.length, 500, 'Expected live getStream reader to receive all 500 chunks from memory');
+    assert.deepEqual(received, expected);
+
+    await world.streams.closeStream(runId, 'delta_stream');
+    await readerTask;
+
+    const persisted = (await world.streams.getChunks(runId, 'delta_stream', { limit: 600 })) as {
+      data: Array<{ index: number; data: Uint8Array }>;
+      done: boolean;
+    };
+    assert.equal(persisted.data.length, 500);
+    assert.equal(persisted.done, true);
+    assert.deepEqual(
+      persisted.data.map((c) => decoder.decode(c.data)),
+      expected,
+    );
+  } finally {
+    await world.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('SqliteDurableWorld uses pre-compiled statements with zero inline db.prepare calls during events.create, queue, and drainReadyQueue', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-sqlite-world-cached-stmts-'));
+  const dbPath = join(dir, 'cached-stmts.sqlite');
+  const world = new SqliteDurableWorld({ dbPath });
+
+  try {
+    const origPrepare = world.db.prepare.bind(world.db);
+    let prepareCount = 0;
+
+    world.db.prepare = ((sql: string) => {
+      prepareCount += 1;
+      return origPrepare(sql);
+    }) as typeof world.db.prepare;
+
+    const runId = world.newSessionId();
+
+    // Exercise all 6 cached statements in createEvent:
+    // run lookup, run insert, run_started update, generic run update (with in-band fence),
+    // event insert, and gap-fill event range select.
+    await world.events.create(runId, {
+      eventType: 'run_created',
+      eventData: { deploymentId: 'dep-test', workflowName: 'wf-test' },
+    });
+    await world.events.create(runId, { eventType: 'run_started' });
+    await world.events.create(
+      runId,
+      {
+        eventType: 'step_created',
+        correlationId: 'step_1',
+        eventData: { stepName: 'fx.echo', payload: 'a' },
+      },
+      { inBand: true, expectedSeqInBand: 1 },
+    );
+    const gapRes = (await world.events.create(
+      runId,
+      {
+        eventType: 'step_created',
+        correlationId: 'step_2',
+        eventData: { stepName: 'fx.echo', payload: 'b' },
+      },
+      { eventCount: 1 },
+    )) as { events?: Array<{ eventType: string }> };
+    assert.equal(gapRes.events?.length, 2);
+    await world.events.create(runId, { eventType: 'run_completed' });
+
+    assert.equal(
+      prepareCount,
+      0,
+      `Expected zero db.prepare calls during events.create, got ${prepareCount}`,
+    );
+
+    // Exercise both cached statements in queue: idempotency lookup (miss & hit) and queue insert.
+    const q1 = await world.queue('q.cached', { step: 1 }, { idempotencyKey: 'idem-1' });
+    const q1Dup = await world.queue('q.cached', { step: 1 }, { idempotencyKey: 'idem-1' });
+    assert.equal(q1Dup.messageId, q1.messageId);
+    // Also enqueue a delayed item so drainReadyQueue's MIN(available_at) peek returns a non-null row.
+    await world.queue('q.cached', { step: 2 }, { delaySeconds: 60 });
+
+    assert.equal(
+      prepareCount,
+      0,
+      `Expected zero db.prepare calls during queue(), got ${prepareCount}`,
+    );
+
+    // Exercise all 3 cached statements in drainReadyQueue:
+    // ready candidate select, delivering status update, and next pending MIN(available_at) select.
+    // Hold the handler open until we verify drainReadyQueue itself performed zero db.prepare calls.
+    let releaseHandler!: () => void;
+    const handlerStarted = new Promise<void>((resolve) => {
+      const handlerGate = new Promise<void>((r) => {
+        releaseHandler = r;
+      });
+      const handler = world.createQueueHandler('q.', async () => {
+        resolve();
+        await handlerGate;
+        return { ok: true };
+      });
+      world.registerHandler('q.', handler);
+    });
+
+    await handlerStarted;
+    assert.equal(
+      prepareCount,
+      0,
+      `Expected zero db.prepare calls during drainReadyQueue(), got ${prepareCount}`,
+    );
+
+    // Release handler and let queue completion finish cleanly
+    world.db.prepare = origPrepare;
+    releaseHandler();
+    await world.flush();
+  } finally {
+    await world.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });
