@@ -214,6 +214,10 @@ import {
 } from './stores/hub-status-store';
 import { refreshMcpClients, useMcpClientsLease } from './stores/mcp-clients-store';
 import {
+  shouldFlushQueuedAppLaunch,
+  shouldQueueLaunchOnPausedVm,
+} from './lib/display-lifecycle';
+import {
   WlandStage,
   type ActiveBrowserCanvasSummary,
   type RuntimeAppId,
@@ -918,6 +922,8 @@ export function App() {
   const [restarting, setRestarting] = useState(false);
   const [pausing, setPausing] = useState(false);
   const [resuming, setResuming] = useState(false);
+  const resumingRef = useRef(false);
+  const [pendingResumeAppId, setPendingResumeAppId] = useState<string | null>(null);
   const [onboardingDefaultDir, setOnboardingDefaultDir] = useState<string | null>(null);
   const [desktopRevealing, setDesktopRevealing] = useState(false);
   const autoConnectPromptedRef = useRef(false);
@@ -2075,6 +2081,25 @@ export function App() {
       } catch {
         clearLaunching(id);
       }
+    } else if (
+      shouldQueueLaunchOnPausedVm({
+        vmLifecycleState: hubStatus.vmLifecycleState,
+        resuming: resumingRef.current,
+        waylandReady,
+      })
+    ) {
+      setPendingResumeAppId(id);
+      const appName = entry ? formatAppTitle(entry, locale) : id;
+      pushDesktopToast({
+        id: `launch-resuming-${Date.now()}`,
+        title: t('desktop.launch.resumingForApp', { name: appName }),
+        tone: 'info',
+        createdAt: new Date().toISOString(),
+      });
+      if (!resumingRef.current) {
+        void handleResumeVm();
+      }
+      return;
     } else {
       markLaunching(id);
       try {
@@ -2323,6 +2348,8 @@ export function App() {
   }
 
   async function handleResumeVm() {
+    if (resumingRef.current) return;
+    resumingRef.current = true;
     setResuming(true);
     try {
       const res = await hubFetch('/api/session/resume', { method: 'POST' });
@@ -2331,6 +2358,7 @@ export function App() {
         error?: string;
       };
       if (!res.ok || !data.ok) {
+        setPendingResumeAppId(null);
         pushDesktopToast({
           id: `resume-err-${Date.now()}`,
           title: t('settings.general.resumeFailed'),
@@ -2349,6 +2377,7 @@ export function App() {
         createdAt: new Date().toISOString(),
       });
     } catch {
+      setPendingResumeAppId(null);
       pushDesktopToast({
         id: `resume-net-err-${Date.now()}`,
         title: t('settings.general.resumeFailed'),
@@ -2357,9 +2386,27 @@ export function App() {
         createdAt: new Date().toISOString(),
       });
     } finally {
+      resumingRef.current = false;
       setResuming(false);
     }
   }
+
+  useEffect(() => {
+    if (
+      !shouldFlushQueuedAppLaunch({
+        queuedAppId: pendingResumeAppId,
+        waylandReady,
+        vmLifecycleState: hubStatus.vmLifecycleState,
+      })
+    ) {
+      return;
+    }
+    const appId = pendingResumeAppId;
+    setPendingResumeAppId(null);
+    if (appId) {
+      void launchApp(appId);
+    }
+  }, [pendingResumeAppId, waylandReady, hubStatus.vmLifecycleState]);
 
   async function handleRestartVm() {
     setRestarting(true);
@@ -3717,6 +3764,7 @@ export function App() {
     handleOpenExternalUrl,
     handleOpenWorkspaceOutput,
     handleOpenSpaceFinder,
+    handleResumeVm,
   });
   asyncHandlersRef.current = {
     handleRetryBootstrapFromStage,
@@ -3724,11 +3772,20 @@ export function App() {
     handleOpenExternalUrl,
     handleOpenWorkspaceOutput,
     handleOpenSpaceFinder,
+    handleResumeVm,
   };
 
   const handleStageRetryBootstrap = useCallback(() => {
     void asyncHandlersRef.current.handleRetryBootstrapFromStage();
   }, []);
+
+  const handleStageResumeVm = useCallback(() => {
+    void asyncHandlersRef.current.handleResumeVm();
+  }, []);
+
+  const handleStageOpenMaintenanceSettings = useCallback(() => {
+    openSettingsAt('general/maintenance');
+  }, [openSettingsAt]);
 
   const handleStageChooseSpaceFolder = useCallback(() => {
     if (typeof window.hi0Native?.pickFolder === 'function') {
@@ -4003,6 +4060,9 @@ export function App() {
       <WlandStage
         waylandReady={waylandReady}
         vmLifecycleState={hubStatus.vmLifecycleState}
+        resuming={resuming}
+        onResumeVm={handleStageResumeVm}
+        onOpenMaintenanceSettings={handleStageOpenMaintenanceSettings}
         systemWaking={
           !setupModalOpen &&
           isWaylandSystemWaking({

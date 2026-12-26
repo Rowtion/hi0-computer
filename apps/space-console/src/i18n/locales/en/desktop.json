@@ -102,6 +102,12 @@
   "stage.status.connecting": "Connecting display…",
   "stage.status.reconnect": "Reconnect Display",
   "stage.status.reconnecting": "Reconnecting display…",
+  "stage.paused.title": "Workspace paused",
+  "stage.paused.description": "Your files, installed apps, and settings are saved. Host memory is freed while paused.",
+  "stage.paused.resumeButton": "Resume Workspace",
+  "stage.paused.resuming": "Resuming…",
+  "stage.paused.maintenanceButton": "Maintenance Settings",
+  "stage.paused.announced": "Workspace paused. Activate Resume Workspace to reconnect your desktop.",
   "stage.audio.controlsAria": "Desktop audio controls",
   "stage.audio.mute": "Mute desktop audio",
   "stage.audio.unmute": "Unmute desktop audio",
@@ -114,6 +120,7 @@
   "desktop.launch.waylandIncompatibleTitle": "{{label}} isn’t compatible with this desktop",
   "desktop.launch.openFailed": "Couldn’t open {{name}}",
   "desktop.launch.launchFailed": "Failed to launch app",
+  "desktop.launch.resumingForApp": "Resuming workspace to open {{name}}…",
   "desktop.output.openFailed": "Couldn’t open file in Hi0",
   "desktop.error.serviceUnavailable": "Unable to reach local service",
   "desktop.notifications.aria": "System notifications",
@@ -618,8 +625,8 @@
   "settings.general.restartFailed": "Failed to restart desktop environment",
   "settings.general.resetSuccess": "Desktop environment reset to a clean state",
   "settings.general.resetFailed": "Failed to reset desktop environment",
-  "settings.general.pauseSuccess": "VM paused to free host memory",
-  "settings.general.pauseFailed": "Failed to pause VM",
-  "settings.general.resumeSuccess": "VM resumed",
-  "settings.general.resumeFailed": "Failed to resume VM"
+  "settings.general.pauseSuccess": "Workspace paused to free host memory",
+  "settings.general.pauseFailed": "Failed to pause workspace",
+  "settings.general.resumeSuccess": "Workspace resumed",
+  "settings.general.resumeFailed": "Failed to resume workspace"
 }
