@@ -253,47 +253,6 @@ function formatSpeed(bps: number): string {
   return mbps >= 1 ? `${mbps.toFixed(1)} MB/s` : `${Math.round(bps / 1024)} KB/s`;
 }
 
-type OnboardingQuickProviderId = 'gemini' | 'openai' | 'anthropic' | 'openrouter';
-
-interface OnboardingQuickProviderMeta {
-  readonly id: OnboardingQuickProviderId;
-  readonly name: string;
-  readonly placeholder: string;
-  readonly keyUrl: string;
-  readonly supportsLiveVoice: boolean;
-}
-
-export const ONBOARDING_QUICK_PROVIDERS: readonly OnboardingQuickProviderMeta[] = [
-  {
-    id: 'gemini',
-    name: 'Gemini',
-    placeholder: 'AIzaSy…',
-    keyUrl: 'https://aistudio.google.com/apikey',
-    supportsLiveVoice: true,
-  },
-  {
-    id: 'openai',
-    name: 'OpenAI',
-    placeholder: 'sk-…',
-    keyUrl: 'https://platform.openai.com/api-keys',
-    supportsLiveVoice: false,
-  },
-  {
-    id: 'anthropic',
-    name: 'Anthropic',
-    placeholder: 'sk-ant-…',
-    keyUrl: 'https://console.anthropic.com/settings/keys',
-    supportsLiveVoice: false,
-  },
-  {
-    id: 'openrouter',
-    name: 'OpenRouter',
-    placeholder: 'sk-or-v1-…',
-    keyUrl: 'https://openrouter.ai/keys',
-    supportsLiveVoice: false,
-  },
-];
-
 interface ManagedStatusProbe {
   configured: boolean;
   geminiConfigured: boolean;

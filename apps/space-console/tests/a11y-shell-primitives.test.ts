@@ -53,12 +53,11 @@ register(`data:text/javascript;base64,${Buffer.from(assetLoaderSource, 'utf8').t
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const consoleRoot = resolve(__dirname, '..');
 
-test('src/ui exports VisuallyHidden, StatusBadge, ToggleButton, and ResourceMeter with proper ARIA semantics', async () => {
+test('src/ui exports VisuallyHidden, StatusBadge, and ToggleButton with proper ARIA semantics', async () => {
   const ui = await import('../src/ui');
   assert.equal(typeof ui.VisuallyHidden, 'function');
   assert.equal(typeof ui.StatusBadge, 'function');
   assert.equal(typeof ui.ToggleButton, 'function');
-  assert.equal(typeof ui.ResourceMeter, 'function');
 
   const srH1 = renderToStaticMarkup(
     React.createElement(ui.VisuallyHidden, { as: 'h1' }, 'Hi0 Computer Desktop'),
@@ -86,37 +85,6 @@ test('src/ui exports VisuallyHidden, StatusBadge, ToggleButton, and ResourceMete
     React.createElement(ui.ToggleButton, { pressed: false, className: 'chip' }, 'Inactive'),
   );
   assert.match(unpressedBtn, /aria-pressed="false"/);
-
-  const normalMeter = renderToStaticMarkup(
-    React.createElement(ui.ResourceMeter, {
-      label: 'Memory Usage',
-      value: 55,
-      warn: false,
-      warningText: 'Warning: high usage',
-    }),
-  );
-  assert.match(normalMeter, /role="meter"/);
-  assert.match(normalMeter, /aria-label="Memory Usage"/);
-  assert.match(normalMeter, /aria-valuemin="0"/);
-  assert.match(normalMeter, /aria-valuemax="100"/);
-  assert.match(normalMeter, /aria-valuenow="55"/);
-  assert.match(normalMeter, /aria-valuetext="55%"/);
-  assert.doesNotMatch(normalMeter, /Warning: high usage/);
-
-  const warnMeter = renderToStaticMarkup(
-    React.createElement(ui.ResourceMeter, {
-      label: 'Memory Usage',
-      value: 85,
-      warn: true,
-      warningText: 'Warning: high usage',
-      valueText: '6.80 / 8.00 GB (85%)',
-    }),
-  );
-  assert.match(warnMeter, /role="meter"/);
-  assert.match(warnMeter, /aria-valuenow="85"/);
-  assert.match(warnMeter, /aria-valuetext="6\.80 \/ 8\.00 GB \(85%\) — Warning: high usage"/);
-  assert.match(warnMeter, /data-warn="true"/);
-  assert.match(warnMeter, /class="hi0-resource-meter__warning"[^>]*>Warning: high usage<\/span>/);
 });
 
 test('formatShellTitle and setDocumentTitle produce context-specific titles', async () => {

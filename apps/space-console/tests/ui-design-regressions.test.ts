@@ -288,12 +288,6 @@ test('Hi0Onboarding orders the 6 Tier-1 clients strictly and pre-checks unconnec
 
   // Ready-state v0.4 voice/brain card leads with Gemini Live Voice + optional secondary MCP app picker,
   // preserves accessible role="checkbox" orb toggles, stops 450ms bootstrap poll on isReady, and keeps WebGL wave shader
-  const { ONBOARDING_QUICK_PROVIDERS } = await import('../src/onboarding/Hi0Onboarding');
-  assert.equal(ONBOARDING_QUICK_PROVIDERS[0]?.id, 'gemini');
-  assert.equal(ONBOARDING_QUICK_PROVIDERS[0]?.supportsLiveVoice, true);
-  assert.ok(ONBOARDING_QUICK_PROVIDERS.some((p) => p.id === 'openai'));
-  assert.ok(ONBOARDING_QUICK_PROVIDERS.some((p) => p.id === 'anthropic'));
-  assert.ok(ONBOARDING_QUICK_PROVIDERS.some((p) => p.id === 'openrouter'));
   const onboardingSrc =
     readFileSync(resolve(consoleRoot, 'src/onboarding/Hi0Onboarding.tsx'), 'utf8') +
     '\n' +

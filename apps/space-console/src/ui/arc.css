@@ -77,17 +77,3 @@
   outline: 2px solid var(--hi0-accent, #1868c4);
   outline-offset: 2px;
 }
-
-.hi0-resource-meter {
-  width: 100%;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.hi0-resource-meter__warning {
-  font-size: 11.5px;
-  font-weight: 560;
-  color: var(--hi0-warning);
-  line-height: 1.35;
-}

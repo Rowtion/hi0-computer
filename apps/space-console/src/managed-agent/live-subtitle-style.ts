@@ -163,12 +163,6 @@ export function resetLiveSubtitleStyle(): LiveSubtitleStyle {
   return currentStyle;
 }
 
-export function reloadLiveSubtitleStyleFromStorageForTest(): LiveSubtitleStyle {
-  currentStyle = readStoredSubtitleStyle();
-  emitChange();
-  return currentStyle;
-}
-
 export function subscribeLiveSubtitleStyle(listener: () => void): () => void {
   listeners.add(listener);
   return () => {

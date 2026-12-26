@@ -71,14 +71,12 @@ export {
   VisuallyHidden,
   StatusBadge,
   ToggleButton,
-  ResourceMeter,
   useRovingList,
   type ChromeButtonProps,
   type DisclosureButtonProps,
   type VisuallyHiddenProps,
   type StatusBadgeProps,
   type ToggleButtonProps,
-  type ResourceMeterProps,
 } from "./a11y-primitives";
 
 export function Button(props: ButtonProps) {

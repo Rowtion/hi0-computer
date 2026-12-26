@@ -588,19 +588,6 @@ export function useWallpaper<T>(selector: (s: WallpaperState) => T): T {
   );
 }
 
-/** Apply cached first-paint hint synchronously before React renders to prevent white/black flash. */
-export function applyFirstPaintWallpaperHint(): void {
-  if (typeof document === 'undefined') return;
-  const hint = readHint();
-  if (!hint) return;
-  const root = document.documentElement;
-  root.dataset.wallpaper = hint.light ? 'light' : 'dark';
-  root.dataset.wallpaperCreditTone = hint.creditLight ? 'light' : 'dark';
-  root.dataset.wallpaperKind = hint.kind;
-  root.style.setProperty('--wallpaper-luma', String(hint.luma));
-  root.style.setProperty('--hi0-wp-hint', hint.css);
-}
-
 function applyRootAttributes(writeHint = true): void {
   if (typeof document === 'undefined') return;
   const { shown } = state;

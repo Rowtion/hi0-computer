@@ -2,7 +2,6 @@ import type { LiveWorkspaceOutput } from '../types/activity';
 import type { MessageKey } from '../i18n';
 import { appendViewerTokenToUrl, hubFetch } from './hub-auth';
 import {
-  BINARY_OFFICE_EXTS,
   classifyWorkspaceFile,
   extractFileExtension,
   isImageFile,
@@ -207,13 +206,6 @@ export function filterAndSortGalleryOutputs(
 export function deliverableBoardKind(name: string): Exclude<DeliverableKind, 'code'> {
   const kind = classifyWorkspaceFile(name).deliverableKind;
   return kind === 'code' ? 'doc' : kind;
-}
-
-export function canFetchTextSnippet(name: string): boolean {
-  const ext = extractFileExtension(name);
-  if (BINARY_OFFICE_EXTS.has(ext)) return false;
-  const kind = deliverableBoardKind(name);
-  return kind === 'doc' || kind === 'data';
 }
 
 export function deliverableKindMeta(
