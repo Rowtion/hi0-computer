@@ -618,5 +618,17 @@
   "settings.diagnostics.check.agentSkill.pass": "已安装并就绪",
   "settings.diagnostics.check.agentSkill.warnPartial": "部分 AI 应用已安装，其余仍缺失",
   "settings.diagnostics.check.agentSkill.warnMissing": "尚未安装",
-  "settings.diagnostics.check.agentSkill.advice": "前往「AI 应用与连接」连接 AI 应用时将自动安装技能包。"
+  "settings.diagnostics.check.agentSkill.advice": "前往「AI 应用与连接」连接 AI 应用时将自动安装技能包。",
+  "settings.notifications.sectionTitle": "桌面通知",
+  "settings.notifications.enabled": "启用桌面通知",
+  "settings.notifications.enabledDesc": "即使 Hi0 最小化或在系统托盘中运行，也接收后台 Agent 事件的原生系统通知",
+  "settings.notifications.completions": "任务完成",
+  "settings.notifications.completionsDesc": "后台 Agent 任务完成时通知我",
+  "settings.notifications.errors": "任务失败",
+  "settings.notifications.errorsDesc": "Agent 运行遇到错误时通知我",
+  "settings.notifications.budgetStops": "预算上限暂停",
+  "settings.notifications.budgetStopsDesc": "Agent 达到步数或费用上限并暂停时通知我",
+  "settings.notifications.approvals": "需要审批或确认",
+  "settings.notifications.approvalsDesc": "Agent 需要审批、目录访问授权或人工输入时通知我",
+  "settings.notifications.saveError": "无法更新桌面通知设置"
 }

@@ -60,6 +60,7 @@ import { ConnectorsSettingsSection } from './ConnectorsSettingsSection';
 import { DiagnosticsSettingsSection } from './DiagnosticsSettingsSection';
 import { HI0_DOCS_URL, HI0_ISSUES_URL } from './diagnostics-helpers';
 import { ExternalAgentAccessRow } from './ExternalAgentAccessRow';
+import { NotificationsSettingsSection } from './NotificationsSettingsSection';
 import { ResourcesSettingsSection } from './ResourcesSettingsSection';
 import { VoiceAndOrbSettingsSection } from './VoiceAndOrbSettingsSection';
 import { WallpaperSettingsSection } from './WallpaperSettingsSection';
@@ -1266,6 +1267,12 @@ export function SettingsModal({
                           </div>
                         </SurfaceErrorBoundary>
                       </section>
+
+                      <SurfaceErrorBoundary surfaceName="Settings · Notifications">
+                        <NotificationsSettingsSection
+                          active={open && currentRoute === 'general'}
+                        />
+                      </SurfaceErrorBoundary>
                     </>
                   ) : null}
 

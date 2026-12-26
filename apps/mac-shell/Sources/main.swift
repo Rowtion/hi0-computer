@@ -2,6 +2,7 @@ import AVFoundation
 import Cocoa
 import Darwin
 import Security
+import UserNotifications
 import WebKit
 
 private let hi0MarkSVG = #"""
@@ -206,7 +207,7 @@ private enum ExternalHubAuthKind {
     case mintedViewerToken(token: String, mcpSessionId: String?, bearerToken: String, userId: String)
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, UNUserNotificationCenterDelegate {
     private static let cloudCanvasColor = NSColor(
         srgbRed: 249.0 / 255.0,
         green: 249.0 / 255.0,
@@ -248,6 +249,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var hubStdoutReachedEOF = false
     private var lastWakeSessionKey: String?
     private var dismissedWakeSessionKey: String?
+    private var activeSessionId: String?
+    private var pendingNotificationTarget: NotificationClickTarget?
+    private var userNotificationsAvailable = false
+    private var userNotificationsAuthorized = false
+    private var externalNotificationTask: Task<Void, Never>?
     private var statusItem: NSStatusItem?
     private var statusToggleWindowItem: NSMenuItem?
     private var statusRuntimeItem: NSMenuItem?
@@ -483,6 +489,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
         setupMenu()
         setupStatusItem()
+        setupUserNotifications()
         // Overlap local Hub startup with WKWebView and window construction; any early error
         // or show request is deferred until window and webView finish initializing below.
         ensureHubAndLoad()
@@ -581,6 +588,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             requestAttention: function() {
               try { window.webkit.messageHandlers.hi0RequestAttention.postMessage('attention'); } catch (_) {}
             },
+            setActiveSession: function(sessionId) {
+              try {
+                window.webkit.messageHandlers.hi0SetActiveSession.postMessage(
+                  typeof sessionId === 'string' && sessionId ? sessionId : ''
+                );
+              } catch (_) {}
+            },
+            notifyConsoleReady: function() {
+              try { window.webkit.messageHandlers.hi0ConsoleReady.postMessage('ready'); } catch (_) {}
+            },
             openLogsFolder: function() {
               try { window.webkit.messageHandlers.hi0OpenLogsFolder.postMessage('open'); } catch (_) {}
             }
@@ -608,6 +625,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         userContent.add(self, name: "hi0QuitForUpdate")
         userContent.add(self, name: "hi0Retry")
         userContent.add(self, name: "hi0RequestAttention")
+        userContent.add(self, name: "hi0SetActiveSession")
+        userContent.add(self, name: "hi0ConsoleReady")
         userContent.add(self, name: "hi0OpenLogsFolder")
         userContent.addUserScript(
             WKUserScript(source: bridgeScript, injectionTime: .atDocumentStart, forMainFrameOnly: true)
@@ -813,6 +832,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     func applicationWillTerminate(_ notification: Notification) {
         logShell("applicationWillTerminate")
         isTerminating = true
+        stopExternalHubNotificationStream()
         stopHubLivenessMonitor()
         readinessPollGeneration &+= 1
         cancelPendingHideUnload()
@@ -1086,6 +1106,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             }
             return
         }
+        if message.name == "hi0SetActiveSession" {
+            guard isTrustedHubFrame(message.frameInfo) else { return }
+            let raw = (message.body as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            DispatchQueue.main.async { [weak self] in
+                self?.activeSessionId = raw.isEmpty ? nil : raw
+            }
+            return
+        }
+        if message.name == "hi0ConsoleReady" {
+            guard isTrustedHubFrame(message.frameInfo) else { return }
+            DispatchQueue.main.async { [weak self] in
+                self?.flushPendingNotificationNavigation()
+            }
+            return
+        }
         if message.name == "hi0OpenLogsFolder" {
             guard isTrustedHubFrame(message.frameInfo) else { return }
             DispatchQueue.main.async { [weak self] in
@@ -1318,6 +1353,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             cancelPendingWebViewRetry(resetAttempts: true)
             webViewLoadInFlight = false
             webViewLoadedHub = true
+            flushPendingNotificationNavigation()
         }
         syncFullScreenStateToDOM(window.isTransitioningOrInFullScreen || window.styleMask.contains(.fullScreen))
     }
@@ -1726,6 +1762,218 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         refreshStatusMenuTitles()
     }
 
+    private func setupUserNotifications() {
+        // UNUserNotificationCenter.current() raises an Obj-C exception outside a valid .app bundle.
+        guard Bundle.main.bundleURL.pathExtension.lowercased() == "app" else {
+            userNotificationsAvailable = false
+            userNotificationsAuthorized = false
+            return
+        }
+        userNotificationsAvailable = true
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        center.requestAuthorization(options: [.alert, .sound]) { [weak self] granted, error in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.userNotificationsAuthorized = granted
+                if let error {
+                    self.logShell("UNUserNotificationCenter authorization error: \(error.localizedDescription)")
+                } else {
+                    self.logShell("UNUserNotificationCenter authorization granted=\(granted)")
+                }
+            }
+        }
+    }
+
+    private func isWindowCurrentlyFocusedForNotifications() -> Bool {
+        guard let window else { return false }
+        return NSApp.isActive && window.isVisible && !window.isMiniaturized && window.isKeyWindow
+    }
+
+    private func triggerAttentionFallback() {
+        if !NSApp.isActive {
+            NSApp.requestUserAttention(.informationalRequest)
+        }
+    }
+
+    private func handleShellNotification(_ cmd: ShellNotifyCommand) {
+        guard !isTerminating else { return }
+        if shouldSuppressNativeNotification(
+            isWindowFocused: isWindowCurrentlyFocusedForNotifications(),
+            activeSessionId: activeSessionId,
+            notificationSessionId: cmd.sessionId,
+            targetView: cmd.targetView
+        ) {
+            return
+        }
+
+        guard userNotificationsAvailable else {
+            triggerAttentionFallback()
+            return
+        }
+
+        let center = UNUserNotificationCenter.current()
+        center.getNotificationSettings { [weak self] settings in
+            DispatchQueue.main.async {
+                guard let self, !self.isTerminating else { return }
+                let authorized = settings.authorizationStatus == .authorized
+                    || settings.authorizationStatus == .provisional
+                self.userNotificationsAuthorized = authorized
+                guard authorized else {
+                    self.triggerAttentionFallback()
+                    return
+                }
+                let content = UNMutableNotificationContent()
+                content.title = cmd.title
+                content.body = cmd.body
+                content.sound = .default
+                var userInfo: [AnyHashable: Any] = [
+                    "id": cmd.id,
+                    "kind": cmd.kind,
+                ]
+                if let sessionId = cmd.sessionId, !sessionId.isEmpty {
+                    userInfo["sessionId"] = sessionId
+                }
+                if let approvalId = cmd.approvalId, !approvalId.isEmpty {
+                    userInfo["approvalId"] = approvalId
+                }
+                if let targetView = cmd.targetView, !targetView.isEmpty {
+                    userInfo["targetView"] = targetView
+                }
+                content.userInfo = userInfo
+
+                let request = UNNotificationRequest(
+                    identifier: cmd.id,
+                    content: content,
+                    trigger: nil
+                )
+                center.add(request) { [weak self] error in
+                    if let error {
+                        DispatchQueue.main.async {
+                            self?.logShell("UNUserNotificationCenter add error: \(error.localizedDescription)")
+                            self?.triggerAttentionFallback()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func flushPendingNotificationNavigation() {
+        guard let target = pendingNotificationTarget,
+              let webView,
+              webViewLoadedHub,
+              let script = buildNotificationClickScript(target: target) else {
+            return
+        }
+        pendingNotificationTarget = nil
+        webView.evaluateJavaScript(script, completionHandler: nil)
+    }
+
+    private func handleNotificationClicked(target: NotificationClickTarget) {
+        guard !isTerminating else { return }
+        pendingNotificationTarget = target
+        dismissedWakeSessionKey = nil
+        showMainWindow()
+        flushPendingNotificationNavigation()
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        let userInfo = notification.request.content.userInfo
+        let sessionId = userInfo["sessionId"] as? String
+        let targetView = userInfo["targetView"] as? String
+        DispatchQueue.main.async { [weak self] in
+            guard let self else {
+                completionHandler([])
+                return
+            }
+            if shouldSuppressNativeNotification(
+                isWindowFocused: self.isWindowCurrentlyFocusedForNotifications(),
+                activeSessionId: self.activeSessionId,
+                notificationSessionId: sessionId,
+                targetView: targetView
+            ) {
+                completionHandler([])
+            } else {
+                completionHandler([.banner, .sound])
+            }
+        }
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        let userInfo = response.notification.request.content.userInfo
+        let target = NotificationClickTarget(
+            sessionId: userInfo["sessionId"] as? String,
+            approvalId: userInfo["approvalId"] as? String,
+            targetView: userInfo["targetView"] as? String
+        )
+        DispatchQueue.main.async { [weak self] in
+            self?.handleNotificationClicked(target: target)
+            completionHandler()
+        }
+    }
+
+    private func startExternalHubNotificationStream() {
+        guard isExternalHubMode, !isTerminating else { return }
+        stopExternalHubNotificationStream()
+        guard let baseURL = externalHubConfig?.baseURL else { return }
+        var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
+        comps?.path = "/api/managed/events"
+        comps?.queryItems = [URLQueryItem(name: "notifications", value: "1")]
+        guard let sseURL = comps?.url else { return }
+        var request = URLRequest(url: sseURL)
+        request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        switch externalHubAuth {
+        case .sessionToken(let token):
+            request.setValue(token, forHTTPHeaderField: "X-Hi0-Session-Token")
+        case .inlineViewerToken(let token):
+            request.setValue(token, forHTTPHeaderField: "X-Hi0-Viewer-Token")
+        case .mintedViewerToken(let token, _, _, _):
+            request.setValue(token, forHTTPHeaderField: "X-Hi0-Viewer-Token")
+        case .noAuth, .none:
+            break
+        }
+        externalNotificationTask = Task.detached(priority: .utility) { [weak self] in
+            while !Task.isCancelled {
+                do {
+                    let (bytes, response) = try await URLSession.shared.bytes(for: request)
+                    if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+                        try? await Task.sleep(nanoseconds: 5_000_000_000)
+                        continue
+                    }
+                    for try await line in bytes.lines {
+                        if Task.isCancelled { break }
+                        if line.hasPrefix("data: ") {
+                            let jsonText = String(line.dropFirst("data: ".count))
+                            if let data = jsonText.data(using: .utf8),
+                               let cmd = try? JSONDecoder().decode(ShellNotifyCommand.self, from: data) {
+                                await MainActor.run {
+                                    self?.handleShellNotification(cmd)
+                                }
+                            }
+                        }
+                    }
+                } catch {
+                    if Task.isCancelled { break }
+                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                }
+            }
+        }
+    }
+
+    private func stopExternalHubNotificationStream() {
+        externalNotificationTask?.cancel()
+        externalNotificationTask = nil
+    }
+
     private func cleanupHubStdoutBridge() {
         let sourceToCancel = hubStdoutSource
         let groupToWait = hubStdoutCancelGroup
@@ -1854,19 +2102,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         if let line = String(data: lineData, encoding: .utf8) {
             let trimmed = line.hasSuffix("\r") ? String(line.dropLast()) : line
             if trimmed.hasPrefix(hi0ShellCommandPrefix) {
-                let jsonText = String(trimmed.dropFirst(hi0ShellCommandPrefix.count))
-                if let jsonData = jsonText.data(using: .utf8),
-                   let cmd = try? JSONDecoder().decode(ShellWakeCommand.self, from: jsonData),
-                   cmd.action == "show_window" {
-                    DispatchQueue.main.async { [weak self] in
-                        self?.handleShellWakeWindow(
-                            focus: cmd.focus ?? false,
-                            force: cmd.force ?? false,
-                            sessionKey: cmd.sessionKey,
-                            reason: cmd.reason
-                        )
+                if let controlCmd = decodeShellControlCommand(fromLine: trimmed) {
+                    switch controlCmd {
+                    case .wake(let cmd):
+                        DispatchQueue.main.async { [weak self] in
+                            self?.handleShellWakeWindow(
+                                focus: cmd.focus ?? false,
+                                force: cmd.force ?? false,
+                                sessionKey: cmd.sessionKey,
+                                reason: cmd.reason
+                            )
+                        }
+                        return
+                    case .notify(let cmd):
+                        DispatchQueue.main.async { [weak self] in
+                            self?.handleShellNotification(cmd)
+                        }
+                        return
                     }
-                    return
                 }
             }
             if trimmed.hasPrefix(hi0HubListeningPrefix) {
@@ -3354,6 +3607,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 hubReady = true
                 logShell("external hub ready url=\(hubURL.absoluteString) authRequired=false")
                 refreshStatusMenuTitles()
+                startExternalHubNotificationStream()
                 if window?.isVisible == true || (!userHidWindow && (needsOnboarding || showWindowOnLaunch)) {
                     showMainWindow()
                 }
@@ -3383,6 +3637,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 self.hubReady = true
                 self.logShell("external hub attached url=\(self.hubURL.absoluteString) needsOnboarding=\(needsOnboarding)")
                 self.refreshStatusMenuTitles()
+                self.startExternalHubNotificationStream()
                 if self.window?.isVisible == true || (!self.userHidWindow && (needsOnboarding || self.showWindowOnLaunch)) {
                     self.showMainWindow()
                 }

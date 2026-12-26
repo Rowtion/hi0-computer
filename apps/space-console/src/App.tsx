@@ -3,6 +3,7 @@ import {
   isSettingsRouteId,
   type ActivitySummaryI18n,
   type ControlState,
+  type DesktopNotificationClickTarget,
   type HubServerEvent,
   type RuntimeBootstrapReadiness,
   type SettingsRouteId,
@@ -953,6 +954,73 @@ export function App() {
   }, []);
   const connectedAgentCount = mcpClientsSnap.connectedCount + (managedAgent.configured ? 1 : 0);
   const agentStatusLoaded = mcpClientsLoaded && managedAgent.loaded;
+  const activeManagedSessionId = managedAgent.activeSession?.id ?? null;
+
+  useEffect(() => {
+    if (embedMode) return;
+    const openTarget = (target: DesktopNotificationClickTarget | null | undefined) => {
+      if (!target || typeof target !== 'object') return;
+      const sessionId =
+        typeof target.sessionId === 'string' && target.sessionId.trim()
+          ? target.sessionId.trim()
+          : null;
+      const targetView = typeof target.targetView === 'string' ? target.targetView : null;
+
+      setSettingsOpen(false);
+      setLauncherOpen(false);
+      setActivityDrawerOpen(false);
+
+      if (sessionId) {
+        managedActions.selectSession(sessionId);
+        openNativeApp('activity', `managed:${sessionId}`);
+        return;
+      }
+
+      if (targetView === 'folder_approval' || targetView === 'approval') {
+        return;
+      }
+
+      openNativeApp('activity');
+    };
+
+    window.__hi0OpenNotificationTarget = openTarget;
+    window.hi0Native?.notifyConsoleReady?.();
+    return () => {
+      if (window.__hi0OpenNotificationTarget === openTarget) {
+        delete window.__hi0OpenNotificationTarget;
+      }
+    };
+  }, [embedMode, managedActions, openNativeApp]);
+
+  useEffect(() => {
+    if (embedMode) return;
+    window.hi0Native?.setActiveSession?.(activeManagedSessionId);
+
+    const reportFocus = () => {
+      const focused =
+        typeof document !== 'undefined' &&
+        document.visibilityState === 'visible' &&
+        document.hasFocus();
+      void hubFetch('/api/notifications/focus', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          focused,
+          activeSessionId: focused ? activeManagedSessionId : null,
+        }),
+      }).catch(() => {});
+    };
+
+    reportFocus();
+    window.addEventListener('focus', reportFocus);
+    window.addEventListener('blur', reportFocus);
+    document.addEventListener('visibilitychange', reportFocus);
+    return () => {
+      window.removeEventListener('focus', reportFocus);
+      window.removeEventListener('blur', reportFocus);
+      document.removeEventListener('visibilitychange', reportFocus);
+    };
+  }, [embedMode, activeManagedSessionId]);
 
   const wlandRef = useRef<Wland | null>(null);
   const hostBrowserOpenRef = useRef<((url?: string) => Promise<boolean>) | null>(null);

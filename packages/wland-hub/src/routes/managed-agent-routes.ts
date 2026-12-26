@@ -8,6 +8,7 @@ import {
 } from '@hi0/managed-agent';
 import {
   MANAGED_TASK_PRIORITIES,
+  type DesktopNotificationEvent,
   type ManagedEffortMode,
   type ManagedInputMode,
   type ManagedProviderId,
@@ -63,6 +64,7 @@ export interface ManagedAgentRouteDeps {
   readJsonBody: (req: IncomingMessage) => Promise<Record<string, unknown>>;
   sendJson: (res: ServerResponse, status: number, payload: unknown) => void;
   sseHeartbeatMs?: number;
+  subscribeNotifications?: (listener: (ev: DesktopNotificationEvent) => void) => () => void;
 }
 
 export interface ManagedAgentRouteController {
@@ -1308,8 +1310,58 @@ export function createManagedAgentRouteController(
       }
     }
 
-    // GET /api/managed/events (SSE stream ?sessionId=...&afterSeq=...)
+    // GET /api/managed/events (SSE stream ?sessionId=...&afterSeq=... or ?notifications=1)
     if (method === 'GET' && pathname === '/api/managed/events') {
+      if (url.searchParams.get('notifications') === '1') {
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+          Connection: 'keep-alive',
+          'X-Accel-Buffering': 'no',
+        });
+        res.flushHeaders?.();
+        res.write(`: connected ${' '.repeat(2048)}\n\n`);
+
+        let closed = false;
+        const unsubscribeNotif = deps.subscribeNotifications
+          ? deps.subscribeNotifications((ev) => {
+              if (closed || res.writableEnded || res.destroyed) return;
+              res.write(`id: ${ev.id}\nevent: desktop.notification\ndata: ${JSON.stringify(ev)}\n\n`);
+            })
+          : () => {};
+
+        const heartbeatTimer = setInterval(() => {
+          if (closed || res.writableEnded || res.destroyed) {
+            cleanup();
+            return;
+          }
+          res.write(': ping\n\n');
+        }, heartbeatMs);
+        heartbeatTimer.unref?.();
+
+        const cleanup = (endResponse = false) => {
+          if (closed) return;
+          closed = true;
+          clearInterval(heartbeatTimer);
+          unsubscribeNotif();
+          activeSseCleanups.delete(closeFromServer);
+          req.off('close', onDisconnect);
+          req.off('aborted', onDisconnect);
+          res.off('close', onDisconnect);
+          if (endResponse && !res.writableEnded && !res.destroyed) {
+            res.end();
+          }
+        };
+        const closeFromServer = () => cleanup(true);
+        const onDisconnect = () => cleanup(false);
+
+        activeSseCleanups.add(closeFromServer);
+        req.on('close', onDisconnect);
+        req.on('aborted', onDisconnect);
+        res.on('close', onDisconnect);
+        return true;
+      }
+
       const filterSessionId = url.searchParams.get('sessionId')?.trim() || undefined;
       const rawAfterSeq =
         url.searchParams.get('afterSeq') ??

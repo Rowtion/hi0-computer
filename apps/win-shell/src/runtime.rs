@@ -1208,6 +1208,51 @@ pub struct ShellWakeCommand {
     pub session_key: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShellNotifyCommand {
+    #[serde(default)]
+    pub action: Option<String>,
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub body: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub approval_id: Option<String>,
+    #[serde(default)]
+    pub target_view: Option<String>,
+    #[serde(default)]
+    pub timestamp: Option<u64>,
+    #[serde(default)]
+    pub is_rollup: Option<bool>,
+    #[serde(default)]
+    pub rollup_count: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShellControlCommand {
+    Wake(ShellWakeCommand),
+    Notify(ShellNotifyCommand),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationClickTarget {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_view: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ShellActionEnvelope {
+    action: String,
+}
+
 pub fn parse_shell_wake_command(line: &str) -> Option<ShellWakeCommand> {
     let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
     let json_text = trimmed.strip_prefix(HI0_SHELL_CMD_PREFIX)?;
@@ -1219,6 +1264,85 @@ pub fn parse_shell_wake_command(line: &str) -> Option<ShellWakeCommand> {
     }
 }
 
+pub fn parse_shell_control_command(line: &str) -> Option<ShellControlCommand> {
+    let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+    let json_text = trimmed.strip_prefix(HI0_SHELL_CMD_PREFIX)?;
+    let env = serde_json::from_str::<ShellActionEnvelope>(json_text).ok()?;
+    match env.action.as_str() {
+        "show_window" => serde_json::from_str::<ShellWakeCommand>(json_text)
+            .ok()
+            .map(ShellControlCommand::Wake),
+        "notify" => serde_json::from_str::<ShellNotifyCommand>(json_text)
+            .ok()
+            .map(ShellControlCommand::Notify),
+        _ => None,
+    }
+}
+
+pub fn should_suppress_native_notification(
+    window_visible: bool,
+    window_focused: bool,
+    window_minimized: bool,
+    active_session_id: Option<&str>,
+    notification_session_id: Option<&str>,
+    target_view: Option<&str>,
+) -> bool {
+    if !window_visible || !window_focused || window_minimized {
+        return false;
+    }
+    if matches!(target_view, Some("approval") | Some("folder_approval")) {
+        return true;
+    }
+    match (active_session_id, notification_session_id) {
+        (Some(active), Some(target)) if !active.is_empty() && active == target => true,
+        _ => false,
+    }
+}
+
+pub fn escape_toast_xml(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c if c.is_control() => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+pub fn build_toast_xml(title: &str, body: &str, launch_args: &str) -> String {
+    let esc_launch = escape_toast_xml(launch_args);
+    let esc_title = escape_toast_xml(title);
+    let esc_body = escape_toast_xml(body);
+    format!(
+        r#"<toast launch="{esc_launch}"><visual><binding template="ToastGeneric"><text>{esc_title}</text><text>{esc_body}</text></binding></visual></toast>"#
+    )
+}
+
+pub fn encode_toast_launch_args(target: &NotificationClickTarget) -> String {
+    serde_json::to_string(target).unwrap_or_else(|_| "{}".to_string())
+}
+
+pub fn decode_toast_launch_args(raw: &str) -> NotificationClickTarget {
+    serde_json::from_str::<NotificationClickTarget>(raw).unwrap_or(NotificationClickTarget {
+        session_id: None,
+        approval_id: None,
+        target_view: None,
+    })
+}
+
+pub fn build_notification_click_script(target: &NotificationClickTarget) -> Option<String> {
+    let json = serde_json::to_string(target).ok()?;
+    Some(format!(
+        "if (typeof window.__hi0OpenNotificationTarget === 'function') {{ window.__hi0OpenNotificationTarget({json}); }}"
+    ))
+}
+
 fn pump_hub_stdout_reader<R, W, F>(
     reader_src: R,
     mut log_writer: Option<W>,
@@ -1227,7 +1351,7 @@ fn pump_hub_stdout_reader<R, W, F>(
 ) where
     R: Read,
     W: Write,
-    F: Fn(ShellWakeCommand),
+    F: Fn(ShellControlCommand),
 {
     let mut reader = BufReader::new(reader_src);
     let mut buf = Vec::new();
@@ -1237,7 +1361,7 @@ fn pump_hub_stdout_reader<R, W, F>(
             Ok(0) => break,
             Ok(_) => {
                 if let Ok(line) = std::str::from_utf8(&buf) {
-                    if let Some(cmd) = parse_shell_wake_command(line) {
+                    if let Some(cmd) = parse_shell_control_command(line) {
                         on_command(cmd);
                         continue;
                     }
@@ -1269,7 +1393,7 @@ pub fn attach_hub_stdout_bridge<F>(
     listening_signal: Arc<HubListeningSignal>,
     on_command: F,
 ) where
-    F: Fn(ShellWakeCommand) + Send + 'static,
+    F: Fn(ShellControlCommand) + Send + 'static,
 {
     let hub_log_path = log_dir().join("hi0-hub.log");
     let log_file = open_hub_log_append(&hub_log_path).ok();
@@ -1465,8 +1589,10 @@ mod tests {
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use super::{
-        is_hub_listening_line, open_hub_log_append, pump_hub_stdout_reader, HubListeningSignal,
-        ShellWakeCommand, HI0_SHELL_CMD_PREFIX,
+        build_notification_click_script, build_toast_xml, decode_toast_launch_args,
+        encode_toast_launch_args, is_hub_listening_line, open_hub_log_append,
+        parse_shell_control_command, pump_hub_stdout_reader, should_suppress_native_notification,
+        HubListeningSignal, NotificationClickTarget, ShellControlCommand, HI0_SHELL_CMD_PREFIX,
     };
 
     fn unique_test_dir(label: &str) -> PathBuf {
@@ -1533,7 +1659,7 @@ mod tests {
         );
         let signal = HubListeningSignal::new();
         let mut logged = Vec::<u8>::new();
-        let commands = Mutex::new(Vec::<ShellWakeCommand>::new());
+        let commands = Mutex::new(Vec::<ShellControlCommand>::new());
 
         pump_hub_stdout_reader(
             Cursor::new(input.as_bytes()),
@@ -1550,14 +1676,93 @@ mod tests {
         // Wake command was forwarded and omitted from hi0-hub.log, while listening line was preserved
         let captured = commands.lock().unwrap();
         assert_eq!(captured.len(), 1);
-        assert_eq!(captured[0].action, "show_window");
-        assert!(captured[0].focus);
+        match &captured[0] {
+            ShellControlCommand::Wake(wake) => {
+                assert_eq!(wake.action, "show_window");
+                assert!(wake.focus);
+            }
+            other => panic!("expected Wake command, got {other:?}"),
+        }
 
         let log_text = String::from_utf8(logged).unwrap();
         assert!(log_text.contains("[hi0-hub] booting..."));
         assert!(log_text.contains("[hi0-hub] listening on http://127.0.0.1:1108"));
         assert!(log_text.contains("[hi0-hub] ready"));
         assert!(!log_text.contains(HI0_SHELL_CMD_PREFIX));
+    }
+
+    #[test]
+    fn parses_shell_notify_command_and_escapes_toast_xml() {
+        let line = format!(
+            "{HI0_SHELL_CMD_PREFIX}{{\"action\":\"notify\",\"id\":\"completed:sess-9:1\",\"kind\":\"task_completed\",\"title\":\"Task <done> & ready\",\"body\":\"Report \\\"Q4\\\" finished.\",\"sessionId\":\"sess-9\",\"targetView\":\"session\"}}\n"
+        );
+        let Some(ShellControlCommand::Notify(notify)) = parse_shell_control_command(&line) else {
+            panic!("expected Notify command");
+        };
+        assert_eq!(notify.id, "completed:sess-9:1");
+        assert_eq!(notify.session_id.as_deref(), Some("sess-9"));
+
+        let target = NotificationClickTarget {
+            session_id: notify.session_id.clone(),
+            approval_id: notify.approval_id.clone(),
+            target_view: notify.target_view.clone(),
+        };
+        let encoded = encode_toast_launch_args(&target);
+        let decoded = decode_toast_launch_args(&encoded);
+        assert_eq!(decoded, target);
+
+        let xml = build_toast_xml(&notify.title, &notify.body, &encoded);
+        assert!(xml.contains("Task &lt;done&gt; &amp; ready"));
+        assert!(xml.contains("Report &quot;Q4&quot; finished."));
+        assert!(xml.contains("ToastGeneric"));
+
+        let script = build_notification_click_script(&target).expect("click script");
+        assert!(script.contains("__hi0OpenNotificationTarget"));
+        assert!(script.contains("sess-9"));
+    }
+
+    #[test]
+    fn suppresses_native_notification_only_when_focused_on_matching_target() {
+        assert!(should_suppress_native_notification(
+            true,
+            true,
+            false,
+            Some("sess-1"),
+            Some("sess-1"),
+            Some("session")
+        ));
+        assert!(!should_suppress_native_notification(
+            true,
+            true,
+            false,
+            Some("sess-1"),
+            Some("sess-2"),
+            Some("session")
+        ));
+        assert!(!should_suppress_native_notification(
+            false,
+            true,
+            false,
+            Some("sess-1"),
+            Some("sess-1"),
+            Some("session")
+        ));
+        assert!(!should_suppress_native_notification(
+            true,
+            false,
+            false,
+            Some("sess-1"),
+            Some("sess-1"),
+            Some("session")
+        ));
+        assert!(should_suppress_native_notification(
+            true,
+            true,
+            false,
+            None,
+            None,
+            Some("folder_approval")
+        ));
     }
 
     #[test]
