@@ -259,9 +259,7 @@ ${DOM_DEEP_TRAVERSAL_SNIPPET}
           anchorToken = queryTokens[ti];
         }
       }
-      const ALLOWED_TAGS = new Set(['P', 'SPAN', 'DIV', 'LI', 'TD', 'TH', 'LABEL', 'H4', 'H5', 'H6']);
-      const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE']);
-      const showTextFilter = typeof NodeFilter !== 'undefined' ? NodeFilter.SHOW_TEXT : 4;
+      const anchorRe = new RegExp(anchorToken.replace(/[.*+?^\${}()|[\\]\\\\]/g, '\\\\$&'), 'i');
       let seenEls = null;
       let extraMatches = 0;
       for (const scope of scopes) {
@@ -279,79 +277,36 @@ ${DOM_DEEP_TRAVERSAL_SNIPPET}
             seenEls.add(entries[ei].el);
           }
         }
-        let usedTreeWalker = false;
-        const doc = scope.root.ownerDocument || scope.root || document;
-        if (typeof doc.createTreeWalker === 'function') {
-          let walker = null;
-          try {
-            walker = doc.createTreeWalker(walkRoot, showTextFilter);
-          } catch {}
-          if (walker) {
-            usedTreeWalker = true;
-            const checkedEls = new Set();
-            for (let textNode = walker.nextNode(); textNode; textNode = walker.nextNode()) {
-              if (extraMatches >= 12) break;
-              const parentEl = textNode.parentElement;
-              if (!parentEl) continue;
-              const parentTag = parentEl.tagName ? parentEl.tagName.toUpperCase() : '';
-              if (SKIP_TAGS.has(parentTag)) continue;
-              const nodeVal = textNode.nodeValue;
-              if (!nodeVal) continue;
-              if (!nodeVal.toLowerCase().includes(anchorToken)) {
-                const splitHost =
-                  parentEl.children && parentEl.children.length > 0 && parentEl.children.length <= 2
-                    ? parentEl
-                    : parentEl.parentElement &&
-                        parentEl.parentElement !== walkRoot &&
-                        parentEl.parentElement.children &&
-                        parentEl.parentElement.children.length <= 2
-                      ? parentEl.parentElement
-                      : null;
-                if (!splitHost || !String(splitHost.textContent || '').toLowerCase().includes(anchorToken)) {
-                  continue;
-                }
-              }
-              let cur = parentEl;
-              while (cur && cur !== walkRoot) {
-                if (extraMatches >= 12) break;
-                if (checkedEls.has(cur)) break;
-                checkedEls.add(cur);
-                const curTag = cur.tagName ? cur.tagName.toUpperCase() : '';
-                if (ALLOWED_TAGS.has(curTag) && !seenEls.has(cur) && cur.children.length <= 2) {
-                  const rawText = String(cur.textContent || '').toLowerCase();
-                  if (rawText && queryTokens.every((tok) => rawText.includes(tok))) {
-                    const txt = String(cur.innerText || cur.textContent || '').replace(/\\s+/g, ' ').trim();
-                    if (txt && txt.length <= 180 && txt.toLowerCase().includes(queryNeedle)) {
-                      entries.push({ el: cur, offsetX: scope.offsetX, offsetY: scope.offsetY });
-                      seenEls.add(cur);
-                      extraMatches += 1;
-                    }
-                  }
-                }
-                cur = cur.parentElement;
-              }
-            }
-          }
+        let candidates = [];
+        try {
+          candidates = scope.root.querySelectorAll('p,span,div,li,td,th,label,h4,h5,h6');
+        } catch {
+          continue;
         }
-        if (!usedTreeWalker) {
-          let candidates = [];
-          try {
-            candidates = scope.root.querySelectorAll('p,span,div,li,td,th,label,h4,h5,h6');
-          } catch {
-            continue;
+        for (const candidate of candidates) {
+          if (extraMatches >= 12) break;
+          if (seenEls.has(candidate)) continue;
+          const childCount =
+            typeof candidate.childElementCount === 'number'
+              ? candidate.childElementCount
+              : candidate.children
+                ? candidate.children.length
+                : 0;
+          if (childCount > 2) continue;
+          const raw = candidate.textContent;
+          if (typeof raw !== 'string' || !raw || !anchorRe.test(raw)) continue;
+          if (queryTokens.length > 1) {
+            const rawLower = raw.toLowerCase();
+            if (!queryTokens.every((tok) => rawLower.includes(tok))) continue;
           }
-          for (const candidate of candidates) {
-            if (extraMatches >= 12) break;
-            if (seenEls.has(candidate) || candidate.children.length > 2) continue;
-            const rawText = String(candidate.textContent || '').toLowerCase();
-            if (!rawText || !queryTokens.every((tok) => rawText.includes(tok))) continue;
-            const txt = String(candidate.innerText || candidate.textContent || '').replace(/\\s+/g, ' ').trim();
-            if (!txt || txt.length > 180) continue;
-            if (txt.toLowerCase().includes(queryNeedle)) {
-              entries.push({ el: candidate, offsetX: scope.offsetX, offsetY: scope.offsetY });
-              seenEls.add(candidate);
-              extraMatches += 1;
-            }
+          const innerTextVal = candidate.innerText;
+          const rawVisible = typeof innerTextVal === 'string' ? innerTextVal : raw;
+          const txt = rawVisible.replace(/\\s+/g, ' ').trim();
+          if (!txt || txt.length > 180) continue;
+          if (txt.toLowerCase().includes(queryNeedle)) {
+            entries.push({ el: candidate, offsetX: scope.offsetX, offsetY: scope.offsetY });
+            seenEls.add(candidate);
+            extraMatches += 1;
           }
         }
       }
