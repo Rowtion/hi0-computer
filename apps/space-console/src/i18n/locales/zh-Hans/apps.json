@@ -284,6 +284,7 @@
   "activity.queue.form.priorityLabel": "优先级",
   "activity.queue.form.runAfterLabel": "预约执行时间（可选）",
   "activity.queue.form.enqueueAction": "加入队列",
+  "activity.queue.form.attachAction": "附加文件",
   "activity.queue.form.submitting": "保存中…",
   "activity.queue.empty": "队列中暂无任务",
   "activity.queue.emptyHint": "当已有任务正在执行时提交的新任务，或在此添加的任务，都将按优先级依次执行。",

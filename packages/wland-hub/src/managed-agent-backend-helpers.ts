@@ -1,3 +1,5 @@
+import { lstatSync, readFileSync } from 'node:fs';
+import { extname, posix, resolve, sep } from 'node:path';
 import {
   BUILTIN_DEC_2026_CATALOG_MODELS,
   fetchProviderModels as fetchUpstreamProviderModels,
@@ -6,6 +8,7 @@ import {
   isValidManagedProviderId,
   normalizeRelayProtocol,
   probeProviderConnection,
+  type ManagedInputImage,
   type ManagedOAuthRefreshCoordinator,
 } from '@hi0/managed-agent';
 import {
@@ -18,6 +21,7 @@ import {
   type ManagedProviderPreset,
   type ManagedProviderPublicConfig,
   type ManagedRelayProtocol,
+  type ManagedTaskAttachment,
 } from '@hi0/protocol';
 import type {
   DefaultManagedBackendHooks,
@@ -438,4 +442,185 @@ export function createSharedManagedProviderOps(adapter: SharedManagedProviderAda
       return adapter.getPublicConfig();
     },
   };
+}
+
+const WORKSPACE_INPUT_PREFIX = '/workspace/input/';
+const MAX_TASK_ATTACHMENTS = 6;
+const MAX_DISPATCH_IMAGE_BYTES = 20 * 1024 * 1024; // 20 MiB
+
+const IMAGE_MIME_BY_EXT: Readonly<Record<string, string>> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.bmp': 'image/bmp',
+};
+
+function normalizeSafeWorkspaceInputPath(rawPath: string): string | null {
+  const trimmed = rawPath.trim();
+  if (!trimmed || trimmed.includes('\0') || trimmed.includes('\\')) {
+    return null;
+  }
+  const segments = trimmed.split('/');
+  if (segments.some((seg) => seg === '..')) {
+    return null;
+  }
+  const normalized = posix.normalize(trimmed);
+  if (
+    !normalized.startsWith(WORKSPACE_INPUT_PREFIX) ||
+    normalized.length <= WORKSPACE_INPUT_PREFIX.length ||
+    normalized.endsWith('/')
+  ) {
+    return null;
+  }
+  return normalized;
+}
+
+export function validateTaskAttachmentsInput(
+  raw: unknown,
+):
+  | { ok: true; attachments: ManagedTaskAttachment[] | undefined }
+  | { ok: false; code: string; error: string } {
+  if (raw === undefined) {
+    return { ok: true, attachments: undefined };
+  }
+  if (!Array.isArray(raw)) {
+    return {
+      ok: false,
+      code: 'INVALID_ATTACHMENTS',
+      error: 'attachments must be an array of workspace input file descriptors.',
+    };
+  }
+  if (raw.length > MAX_TASK_ATTACHMENTS) {
+    return {
+      ok: false,
+      code: 'TOO_MANY_ATTACHMENTS',
+      error: `At most ${MAX_TASK_ATTACHMENTS} attachments are allowed per task.`,
+    };
+  }
+  const normalized: ManagedTaskAttachment[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      return {
+        ok: false,
+        code: 'INVALID_ATTACHMENTS',
+        error: 'Each attachment must be an object with a valid /workspace/input/ path.',
+      };
+    }
+    const rec = item as Record<string, unknown>;
+    if (typeof rec.path !== 'string') {
+      return {
+        ok: false,
+        code: 'INVALID_ATTACHMENT_PATH',
+        error: 'Each attachment must include a string path inside /workspace/input/.',
+      };
+    }
+    const safePath = normalizeSafeWorkspaceInputPath(rec.path);
+    if (!safePath) {
+      return {
+        ok: false,
+        code: 'INVALID_ATTACHMENT_PATH',
+        error: `Attachment path must stay inside /workspace/input/: ${rec.path}`,
+      };
+    }
+    if (rec.name !== undefined && typeof rec.name !== 'string') {
+      return {
+        ok: false,
+        code: 'INVALID_ATTACHMENTS',
+        error: 'Attachment name must be a string when provided.',
+      };
+    }
+    if (rec.mimeType !== undefined && typeof rec.mimeType !== 'string') {
+      return {
+        ok: false,
+        code: 'INVALID_ATTACHMENTS',
+        error: 'Attachment mimeType must be a string when provided.',
+      };
+    }
+    const fallbackName = posix.basename(safePath);
+    const name = (typeof rec.name === 'string' ? rec.name.trim() : '') || fallbackName;
+    const mimeType =
+      typeof rec.mimeType === 'string' && rec.mimeType.trim()
+        ? rec.mimeType.trim().slice(0, 128)
+        : undefined;
+    normalized.push({
+      name: name.slice(0, 255),
+      path: safePath,
+      ...(mimeType ? { mimeType } : {}),
+    });
+  }
+  return { ok: true, attachments: normalized };
+}
+
+function inferImageMimeType(attachment: ManagedTaskAttachment): string | null {
+  const explicit = attachment.mimeType?.trim().toLowerCase();
+  if (explicit && explicit.startsWith('image/')) {
+    return explicit;
+  }
+  const ext = extname(attachment.path).toLowerCase();
+  return IMAGE_MIME_BY_EXT[ext] ?? null;
+}
+
+export function resolveQueuedTaskAttachmentsForTurn(
+  prompt: string,
+  attachments: readonly ManagedTaskAttachment[] | undefined,
+  spaceDir: string | undefined,
+): { prompt: string; images: ManagedInputImage[] } {
+  if (!attachments || attachments.length === 0) {
+    return { prompt, images: [] };
+  }
+
+  const validPaths: string[] = [];
+  const missingPaths: string[] = [];
+  const images: ManagedInputImage[] = [];
+  const resolvedInputRoot = spaceDir?.trim() ? resolve(spaceDir, 'input') : null;
+
+  for (const att of attachments.slice(0, MAX_TASK_ATTACHMENTS)) {
+    const safePath = normalizeSafeWorkspaceInputPath(att.path);
+    if (!safePath) continue;
+    validPaths.push(safePath);
+
+    if (!resolvedInputRoot) {
+      continue;
+    }
+
+    const rel = safePath.slice(WORKSPACE_INPUT_PREFIX.length);
+    const hostPath = resolve(resolvedInputRoot, rel);
+    if (!hostPath.startsWith(`${resolvedInputRoot}${sep}`)) {
+      missingPaths.push(safePath);
+      continue;
+    }
+
+    try {
+      const st = lstatSync(hostPath);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        missingPaths.push(safePath);
+        continue;
+      }
+      const imgMime = inferImageMimeType(att);
+      if (imgMime && st.size > 0 && st.size <= MAX_DISPATCH_IMAGE_BYTES) {
+        const bytes = readFileSync(hostPath);
+        images.push({
+          mimeType: imgMime,
+          data: bytes.toString('base64'),
+        });
+      }
+    } catch {
+      missingPaths.push(safePath);
+    }
+  }
+
+  let finalPrompt = prompt;
+  if (validPaths.length > 0) {
+    const missingFromPrompt = validPaths.filter((p) => !finalPrompt.includes(p));
+    if (missingFromPrompt.length > 0) {
+      finalPrompt = `${finalPrompt}\n\n[Workspace input files: ${missingFromPrompt.join(', ')}]`;
+    }
+  }
+  if (missingPaths.length > 0) {
+    finalPrompt = `${finalPrompt}\n\n[Warning: Some attached workspace files were not found on disk at dispatch time: ${missingPaths.join(', ')}]`;
+  }
+
+  return { prompt: finalPrompt, images };
 }

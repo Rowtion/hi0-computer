@@ -40,6 +40,7 @@ import {
   type ManagedSessionSummary,
   type ManagedSidecarStreamEntry,
   type ManagedStreamingTurnState,
+  type ManagedTaskAttachment,
   type ManagedTaskPriority,
   type ManagedTaskSchedule,
   type ManagedTaskScheduleStatus,
@@ -131,6 +132,7 @@ interface ManagedAgentActions {
   enqueueTask: (input: {
     title?: string;
     prompt: string;
+    attachments?: ManagedTaskAttachment[];
     priority?: ManagedTaskPriority;
     sessionId?: string | null;
     scheduledFor?: number | null;
@@ -141,6 +143,7 @@ interface ManagedAgentActions {
     patch: {
       title?: string;
       prompt?: string;
+      attachments?: ManagedTaskAttachment[];
       priority?: ManagedTaskPriority;
       status?: 'queued' | 'paused' | 'cancelled';
       scheduledFor?: number | null;
@@ -150,6 +153,7 @@ interface ManagedAgentActions {
   createSchedule: (input: {
     title?: string;
     prompt: string;
+    attachments?: ManagedTaskAttachment[];
     priority?: ManagedTaskPriority;
     scheduleType: ManagedTaskScheduleType;
     scheduledFor?: number | null;
@@ -163,6 +167,7 @@ interface ManagedAgentActions {
     patch: {
       title?: string;
       prompt?: string;
+      attachments?: ManagedTaskAttachment[];
       priority?: ManagedTaskPriority;
       scheduleType?: ManagedTaskScheduleType;
       scheduledFor?: number | null;
@@ -3506,6 +3511,7 @@ async function enqueueManagedTask(
   input: {
     title?: string;
     prompt: string;
+    attachments?: ManagedTaskAttachment[];
     priority?: ManagedTaskPriority;
     sessionId?: string | null;
     scheduledFor?: number | null;
@@ -3552,6 +3558,7 @@ async function updateManagedQueuedTask(
   patch: {
     title?: string;
     prompt?: string;
+    attachments?: ManagedTaskAttachment[];
     priority?: ManagedTaskPriority;
     status?: 'queued' | 'paused' | 'cancelled';
     scheduledFor?: number | null;
@@ -3617,6 +3624,7 @@ async function createManagedSchedule(
   input: {
     title?: string;
     prompt: string;
+    attachments?: ManagedTaskAttachment[];
     priority?: ManagedTaskPriority;
     scheduleType: ManagedTaskScheduleType;
     scheduledFor?: number | null;
@@ -3666,6 +3674,7 @@ async function updateManagedSchedule(
   patch: {
     title?: string;
     prompt?: string;
+    attachments?: ManagedTaskAttachment[];
     priority?: ManagedTaskPriority;
     scheduleType?: ManagedTaskScheduleType;
     scheduledFor?: number | null;

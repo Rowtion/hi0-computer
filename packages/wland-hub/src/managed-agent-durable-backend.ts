@@ -56,6 +56,7 @@ import {
   formatManagedTurnTitle,
   formatOAuthStartResult,
   isValidManagedEffortMode,
+  resolveQueuedTaskAttachmentsForTurn,
 } from './managed-agent-backend-helpers.js';
 import { redactSecretText } from './redaction.js';
 import type {
@@ -1666,7 +1667,7 @@ export function createDurableManagedAgentBackend(
       return null;
     },
 
-    async startQueuedTaskTurn(sessionId, prompt, taskId) {
+    async startQueuedTaskTurn(sessionId, prompt, taskId, attachments) {
       const existing = store.getSession(sessionId);
       if (!existing) {
         if (taskId) queuedTaskImagesById.delete(taskId);
@@ -1674,6 +1675,15 @@ export function createDurableManagedAgentBackend(
       }
       const queuedImages = taskId ? queuedTaskImagesById.get(taskId) : undefined;
       if (taskId) queuedTaskImagesById.delete(taskId);
+      const resolvedAttachments = resolveQueuedTaskAttachmentsForTurn(
+        prompt,
+        attachments,
+        factoryCtx.getSpaceDir(),
+      );
+      const mergedImages = [
+        ...(queuedImages ?? []),
+        ...resolvedAttachments.images,
+      ];
       store.setActiveSessionId(sessionId);
       const messageId = `mmsg_${randomBytes(12).toString('hex')}`;
       activeTurnSessions.add(sessionId);
@@ -1682,7 +1692,7 @@ export function createDurableManagedAgentBackend(
           id: messageId,
           sessionId,
           role: 'user',
-          text: prompt,
+          text: resolvedAttachments.prompt,
           mode: 'prompt',
         });
         persistedUserMessages.set(messageId, userMsg);
@@ -1694,9 +1704,9 @@ export function createDurableManagedAgentBackend(
           pendingQuestion: null,
           emitEvent: false,
         });
-        const submitted = await fxDriver.submitInput(sessionId, prompt, {
+        const submitted = await fxDriver.submitInput(sessionId, resolvedAttachments.prompt, {
           mode: 'prompt',
-          ...(queuedImages ? { images: queuedImages } : {}),
+          ...(mergedImages.length > 0 ? { images: mergedImages } : {}),
           messageId,
         });
         if (submitted.action === 'started' || submitted.action === 'queued_followup') {

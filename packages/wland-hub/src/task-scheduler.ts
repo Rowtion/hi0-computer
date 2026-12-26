@@ -4,6 +4,7 @@ import type {
   ManagedQueuedTaskStatus,
   ManagedScheduleMisfirePolicy,
   ManagedSessionDetail,
+  ManagedTaskAttachment,
   ManagedTaskPriority,
   ManagedTaskSchedule,
   ManagedTaskScheduleStatus,
@@ -20,6 +21,7 @@ export interface ManagedTaskEnqueueInput {
   scheduleId?: string | null;
   title?: string;
   prompt: string;
+  attachments?: ManagedTaskAttachment[];
   priority?: ManagedTaskPriority;
   scheduledFor?: number | null;
   queuedAt?: number;
@@ -29,6 +31,7 @@ export interface ManagedTaskEnqueueInput {
 export interface ManagedTaskUpdatePatch {
   title?: string;
   prompt?: string;
+  attachments?: ManagedTaskAttachment[];
   priority?: ManagedTaskPriority;
   status?: ManagedQueuedTaskStatus;
   scheduledFor?: number | null;
@@ -42,6 +45,7 @@ export interface ManagedScheduleCreateInput {
   sessionId?: string | null;
   title?: string;
   prompt: string;
+  attachments?: ManagedTaskAttachment[];
   priority?: ManagedTaskPriority;
   scheduleType: ManagedTaskScheduleType;
   scheduledFor?: number | null;
@@ -54,6 +58,7 @@ export interface ManagedScheduleCreateInput {
 export interface ManagedScheduleUpdatePatch {
   title?: string;
   prompt?: string;
+  attachments?: ManagedTaskAttachment[];
   priority?: ManagedTaskPriority;
   scheduleType?: ManagedTaskScheduleType;
   scheduledFor?: number | null;
@@ -116,7 +121,12 @@ export interface ManagedTaskSchedulerBackend {
   getRunningSessionId(): string | null;
   getSession(sessionId: string): ManagedSessionDetail | null;
   createSession(input?: { title?: string }): ManagedSessionDetail;
-  startQueuedTaskTurn(sessionId: string, prompt: string, taskId?: string): Promise<void>;
+  startQueuedTaskTurn(
+    sessionId: string,
+    prompt: string,
+    taskId?: string,
+    attachments?: readonly ManagedTaskAttachment[],
+  ): Promise<void>;
 }
 
 interface ManagedTaskSchedulerOptions {
@@ -348,6 +358,9 @@ export class ManagedTaskScheduler {
           sessionId: sched.sessionId,
           title: sched.title,
           prompt: sched.prompt,
+          ...(sched.attachments && sched.attachments.length > 0
+            ? { attachments: sched.attachments }
+            : {}),
           priority: sched.priority,
           scheduledFor: sched.nextRunAt ?? sched.scheduledFor ?? now,
           queuedAt: now,
@@ -396,6 +409,9 @@ export class ManagedTaskScheduler {
         sessionId: sched.sessionId,
         title: sched.title,
         prompt: sched.prompt,
+        ...(sched.attachments && sched.attachments.length > 0
+          ? { attachments: sched.attachments }
+          : {}),
         priority: sched.priority,
         scheduledFor: scheduledAt,
         queuedAt: now,
@@ -529,7 +545,12 @@ export class ManagedTaskScheduler {
       }
 
       this.runningTaskBySessionId.set(targetSessionId, claimed.id);
-      await this.backend.startQueuedTaskTurn(targetSessionId, claimed.prompt, claimed.id);
+      await this.backend.startQueuedTaskTurn(
+        targetSessionId,
+        claimed.prompt,
+        claimed.id,
+        claimed.attachments,
+      );
       return false;
     } catch (err) {
       if (targetSessionId) {

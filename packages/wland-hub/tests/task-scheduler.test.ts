@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 import { ManagedSessionStore, openManagedSqliteDb } from '@hi0/managed-agent';
-import type { ManagedQueuedTask, ManagedTaskSchedule } from '@hi0/protocol';
+import type { ManagedQueuedTask, ManagedTaskAttachment, ManagedTaskSchedule } from '@hi0/protocol';
 import { InputArbiter, isExplicitPrivacyTakeoverActive } from '../src/arbiter.js';
+import { resolveQueuedTaskAttachmentsForTurn } from '../src/managed-agent-backend-helpers.js';
 import { createDurableManagedAgentBackend } from '../src/managed-agent-durable-backend.js';
 import { createHubServer } from '../src/server.js';
 import { ManagedTaskScheduler, type ManagedTaskSchedulerBackend } from '../src/task-scheduler.js';
@@ -904,5 +905,105 @@ describe('wland-hub SQLite Priority Queue & Cron Scheduler', () => {
     await scheduler.tick();
     assert.deepEqual(dispatched, [`${session2.id}:Subsequent healthy task`]);
     assert.equal(backend.getQueuedTask!(task.id)?.status, 'completed');
+  });
+
+  it('forwards schedule attachments through promotion and passes claimed task attachments into startQueuedTaskTurn', async () => {
+    const dataDir = makeTempDir('attachments-dispatch');
+    const store = new ManagedSessionStore({ dbPath: join(dataDir, 'managed-agent.sqlite') });
+    closers.push(() => store.close());
+
+    const dispatched: Array<{
+      sessionId: string;
+      prompt: string;
+      taskId?: string;
+      attachments?: readonly ManagedTaskAttachment[];
+    }> = [];
+
+    const now = 1_750_000_000_000;
+    const schedAttachments: ManagedTaskAttachment[] = [
+      { name: 'brief.pdf', path: '/workspace/input/brief.pdf', mimeType: 'application/pdf' },
+      { name: 'chart.png', path: '/workspace/input/chart.png', mimeType: 'image/png' },
+    ];
+    store.createSchedule({
+      title: 'Scheduled with files',
+      prompt: 'Review attached files',
+      attachments: schedAttachments,
+      scheduleType: 'once',
+      scheduledFor: now - 1_000,
+    });
+
+    const backend: ManagedTaskSchedulerBackend = {
+      listQueuedTasks: (opts) => store.listQueuedTasks(opts),
+      getQueuedTask: (id) => store.getQueuedTask(id),
+      enqueueTask: (input) => store.enqueueTask(input),
+      updateQueuedTask: (id, patch) => store.updateQueuedTask(id, patch),
+      deleteQueuedTask: (id) => store.deleteQueuedTask(id),
+      claimNextReadyTask: (t) => store.claimNextReadyTask(t),
+      hasPendingTaskForSchedule: (id) => store.hasPendingTaskForSchedule(id),
+      listSchedules: (opts) => store.listSchedules(opts),
+      getSchedule: (id) => store.getSchedule(id),
+      listDueSchedules: (t) => store.listDueSchedules(t),
+      createSchedule: (input) => store.createSchedule(input),
+      updateSchedule: (id, patch) => store.updateSchedule(id, patch),
+      markScheduleDispatched: (id, info) => store.markScheduleDispatched(id, info),
+      promoteSchedule: (id, input) => store.promoteSchedule(id, input),
+      deleteSchedule: (id) => store.deleteSchedule(id),
+      isConfigured: () => true,
+      hasActiveTurn: () => false,
+      getRunningSessionId: () => null,
+      getSession: (id) => store.getSessionDetail(id),
+      createSession: (input) => ({ ...store.createSession(input), messages: [] }),
+      startQueuedTaskTurn: async (sessionId, prompt, taskId, attachments) => {
+        dispatched.push({ sessionId, prompt, taskId, attachments });
+        scheduler.onTurnFinished({ sessionId, hasRemainingActiveTurns: false });
+      },
+    };
+
+    const scheduler = new ManagedTaskScheduler({
+      backend,
+      isHumanLocked: () => false,
+      acquireAgentControlIfUnlocked: () => true,
+      tickIntervalMs: 60_000,
+      now: () => now,
+    });
+    closers.push(() => scheduler.close());
+
+    await scheduler.tick(now);
+    assert.equal(dispatched.length, 1);
+    assert.equal(dispatched[0]!.prompt, 'Review attached files');
+    assert.deepEqual(dispatched[0]!.attachments, schedAttachments);
+  });
+
+  it('resolveQueuedTaskAttachmentsForTurn appends workspace paths, loads image bytes, and handles missing files gracefully', () => {
+    const wsDir = makeTempDir('attachments-resolve-ws');
+    const inputDir = join(wsDir, 'input');
+    mkdirSync(inputDir, { recursive: true });
+    const pngBytes = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+      'base64',
+    );
+    writeFileSync(join(inputDir, 'shot.png'), pngBytes);
+    writeFileSync(join(inputDir, 'report.txt'), 'hello');
+
+    const resolved = resolveQueuedTaskAttachmentsForTurn(
+      'Inspect these files',
+      [
+        { name: 'shot.png', path: '/workspace/input/shot.png', mimeType: 'image/png' },
+        { name: 'report.txt', path: '/workspace/input/report.txt', mimeType: 'text/plain' },
+        { name: 'gone.png', path: '/workspace/input/gone.png', mimeType: 'image/png' },
+      ],
+      wsDir,
+    );
+
+    assert.ok(
+      resolved.prompt.includes(
+        '[Workspace input files: /workspace/input/shot.png, /workspace/input/report.txt, /workspace/input/gone.png]',
+      ),
+    );
+    assert.ok(resolved.prompt.includes('/workspace/input/gone.png'));
+    assert.ok(resolved.prompt.includes('[Warning:'));
+    assert.equal(resolved.images.length, 1);
+    assert.equal(resolved.images[0]!.mimeType, 'image/png');
+    assert.equal(resolved.images[0]!.data, pngBytes.toString('base64'));
   });
 });

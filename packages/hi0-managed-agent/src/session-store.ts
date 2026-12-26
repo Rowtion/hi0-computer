@@ -30,6 +30,7 @@ import {
   type ManagedSessionEventInput,
   type ManagedSessionStatus,
   type ManagedSessionSummary,
+  type ManagedTaskAttachment,
   type ManagedTaskPriority,
   type ManagedTaskSchedule,
   type ManagedTaskScheduleStatus,
@@ -125,6 +126,7 @@ interface RawQueuedTaskRow {
   schedule_id: string | null;
   title: string;
   prompt: string;
+  attachments_json: string | null;
   priority: string;
   status: string;
   queued_at: number;
@@ -141,6 +143,7 @@ interface RawScheduleRow {
   session_id: string | null;
   title: string;
   prompt: string;
+  attachments_json: string | null;
   priority: string;
   schedule_type: string;
   scheduled_for: number | null;
@@ -157,13 +160,59 @@ interface RawScheduleRow {
   updated_at: number;
 }
 
+function normalizeTaskAttachments(
+  attachments?: readonly ManagedTaskAttachment[] | null,
+): ManagedTaskAttachment[] {
+  if (!Array.isArray(attachments) || attachments.length === 0) return [];
+  const out: ManagedTaskAttachment[] = [];
+  for (const item of attachments) {
+    if (!item || typeof item !== 'object') continue;
+    const rawPath = typeof item.path === 'string' ? item.path.trim() : '';
+    if (!rawPath) continue;
+    const rawName = typeof item.name === 'string' ? item.name.trim() : '';
+    const fallbackName = rawPath.split('/').filter(Boolean).pop() || 'file';
+    const name = (rawName || fallbackName).slice(0, 255);
+    const mimeType =
+      typeof item.mimeType === 'string' && item.mimeType.trim()
+        ? item.mimeType.trim().slice(0, 128)
+        : undefined;
+    out.push({
+      name,
+      path: rawPath,
+      ...(mimeType ? { mimeType } : {}),
+    });
+  }
+  return out;
+}
+
+function serializeTaskAttachments(
+  attachments?: readonly ManagedTaskAttachment[] | null,
+): string | null {
+  const normalized = normalizeTaskAttachments(attachments);
+  return normalized.length > 0 ? JSON.stringify(normalized) : null;
+}
+
+function parseTaskAttachmentsJson(raw: string | null | undefined): ManagedTaskAttachment[] | undefined {
+  if (typeof raw !== 'string' || !raw.trim()) return undefined;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return undefined;
+    const normalized = normalizeTaskAttachments(parsed as ManagedTaskAttachment[]);
+    return normalized.length > 0 ? normalized : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function rowToQueuedTask(row: RawQueuedTaskRow): ManagedQueuedTask {
+  const attachments = parseTaskAttachmentsJson(row.attachments_json);
   return {
     id: row.id,
     sessionId: row.session_id ?? null,
     scheduleId: row.schedule_id ?? null,
     title: row.title,
     prompt: row.prompt,
+    ...(attachments ? { attachments } : {}),
     priority: normalizeTaskPriority(row.priority),
     status: row.status as ManagedQueuedTaskStatus,
     queuedAt: Number(row.queued_at),
@@ -177,11 +226,13 @@ function rowToQueuedTask(row: RawQueuedTaskRow): ManagedQueuedTask {
 }
 
 function rowToSchedule(row: RawScheduleRow): ManagedTaskSchedule {
+  const attachments = parseTaskAttachmentsJson(row.attachments_json);
   return {
     id: row.id,
     sessionId: row.session_id ?? null,
     title: row.title,
     prompt: row.prompt,
+    ...(attachments ? { attachments } : {}),
     priority: normalizeTaskPriority(row.priority),
     scheduleType: row.schedule_type === 'cron' ? 'cron' : 'once',
     scheduledFor: row.scheduled_for !== null ? Number(row.scheduled_for) : null,
@@ -600,6 +651,7 @@ export class ManagedSessionStore {
         session_id TEXT REFERENCES managed_sessions(id) ON DELETE SET NULL,
         title TEXT NOT NULL,
         prompt TEXT NOT NULL,
+        attachments_json TEXT,
         priority TEXT NOT NULL DEFAULT 'MEDIUM',
         schedule_type TEXT NOT NULL,
         scheduled_for INTEGER,
@@ -625,6 +677,7 @@ export class ManagedSessionStore {
         schedule_id TEXT REFERENCES managed_task_schedules(id) ON DELETE SET NULL,
         title TEXT NOT NULL,
         prompt TEXT NOT NULL,
+        attachments_json TEXT,
         priority TEXT NOT NULL DEFAULT 'MEDIUM',
         status TEXT NOT NULL DEFAULT 'queued',
         queued_at INTEGER NOT NULL,
@@ -730,6 +783,32 @@ export class ManagedSessionStore {
       if (!existingMsgCols.has(colName)) {
         this.db.exec(`ALTER TABLE managed_messages ADD COLUMN ${colName} ${colType}`);
       }
+    }
+
+    const existingSchedCols = new Set(
+      (
+        this.db.prepare('PRAGMA table_info(managed_task_schedules)').all() as Array<{
+          name?: string;
+        }>
+      )
+        .map((c) => c.name)
+        .filter((n): n is string => typeof n === 'string'),
+    );
+    if (!existingSchedCols.has('attachments_json')) {
+      this.db.exec('ALTER TABLE managed_task_schedules ADD COLUMN attachments_json TEXT');
+    }
+
+    const existingQueueCols = new Set(
+      (
+        this.db.prepare('PRAGMA table_info(managed_task_queue)').all() as Array<{
+          name?: string;
+        }>
+      )
+        .map((c) => c.name)
+        .filter((n): n is string => typeof n === 'string'),
+    );
+    if (!existingQueueCols.has('attachments_json')) {
+      this.db.exec('ALTER TABLE managed_task_queue ADD COLUMN attachments_json TEXT');
     }
   }
 
@@ -3421,6 +3500,7 @@ export class ManagedSessionStore {
     scheduleId?: string | null;
     title?: string;
     prompt: string;
+    attachments?: readonly ManagedTaskAttachment[];
     priority?: ManagedTaskPriority;
     scheduledFor?: number | null;
     queuedAt?: number;
@@ -3436,6 +3516,7 @@ export class ManagedSessionStore {
     const id = input.id ?? `qtask_${randomUUID().replaceAll('-', '')}`;
     const priority = normalizeTaskPriority(input.priority);
     const title = this.scrubString(deriveTaskTitle(input.title, prompt));
+    const attachmentsJson = serializeTaskAttachments(input.attachments);
     const status: ManagedQueuedTaskStatus = input.status === 'paused' ? 'paused' : 'queued';
     const queuedAt =
       typeof input.queuedAt === 'number' && Number.isFinite(input.queuedAt)
@@ -3457,11 +3538,24 @@ export class ManagedSessionStore {
     this.db
       .prepare(
         `INSERT INTO managed_task_queue (
-           id, session_id, schedule_id, title, prompt, priority, status,
+           id, session_id, schedule_id, title, prompt, attachments_json, priority, status,
            queued_at, scheduled_for, started_at, completed_at, error, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?)`,
       )
-      .run(id, sessionId, scheduleId, title, prompt, priority, status, queuedAt, scheduledFor, now, now);
+      .run(
+        id,
+        sessionId,
+        scheduleId,
+        title,
+        prompt,
+        attachmentsJson,
+        priority,
+        status,
+        queuedAt,
+        scheduledFor,
+        now,
+        now,
+      );
 
     return { task: this.getQueuedTask(id)!, now };
   }
@@ -3472,6 +3566,7 @@ export class ManagedSessionStore {
     scheduleId?: string | null;
     title?: string;
     prompt: string;
+    attachments?: readonly ManagedTaskAttachment[];
     priority?: ManagedTaskPriority;
     scheduledFor?: number | null;
     queuedAt?: number;
@@ -3572,6 +3667,7 @@ export class ManagedSessionStore {
     patch: {
       title?: string;
       prompt?: string;
+      attachments?: readonly ManagedTaskAttachment[];
       priority?: ManagedTaskPriority;
       status?: ManagedQueuedTaskStatus;
       scheduledFor?: number | null;
@@ -3595,6 +3691,10 @@ export class ManagedSessionStore {
       patch.title !== undefined
         ? this.scrubString(deriveTaskTitle(patch.title, nextPrompt))
         : existing.title;
+    const nextAttachmentsJson =
+      patch.attachments !== undefined
+        ? serializeTaskAttachments(patch.attachments)
+        : serializeTaskAttachments(existing.attachments);
     const nextPriority =
       patch.priority !== undefined ? normalizeTaskPriority(patch.priority) : existing.priority;
     const nextStatus = patch.status ?? existing.status;
@@ -3618,13 +3718,14 @@ export class ManagedSessionStore {
     this.db
       .prepare(
         `UPDATE managed_task_queue
-         SET title = ?, prompt = ?, priority = ?, status = ?, scheduled_for = ?,
+         SET title = ?, prompt = ?, attachments_json = ?, priority = ?, status = ?, scheduled_for = ?,
              session_id = ?, error = ?, started_at = ?, completed_at = ?, updated_at = ?
          WHERE id = ?`,
       )
       .run(
         nextTitle,
         nextPrompt,
+        nextAttachmentsJson,
         nextPriority,
         nextStatus,
         nextScheduledFor,
@@ -3697,6 +3798,7 @@ export class ManagedSessionStore {
     sessionId?: string | null;
     title?: string;
     prompt: string;
+    attachments?: readonly ManagedTaskAttachment[];
     priority?: ManagedTaskPriority;
     scheduleType: ManagedTaskScheduleType;
     scheduledFor?: number | null;
@@ -3716,6 +3818,7 @@ export class ManagedSessionStore {
     const id = input.id ?? `sched_${randomUUID().replaceAll('-', '')}`;
     const priority = normalizeTaskPriority(input.priority);
     const title = this.scrubString(deriveTaskTitle(input.title, prompt));
+    const attachmentsJson = serializeTaskAttachments(input.attachments);
     const scheduleType: ManagedTaskScheduleType = input.scheduleType === 'cron' ? 'cron' : 'once';
     const timezone = normalizeTimezone(input.timezone);
     const misfirePolicy: ManagedScheduleMisfirePolicy =
@@ -3769,16 +3872,17 @@ export class ManagedSessionStore {
     this.db
       .prepare(
         `INSERT INTO managed_task_schedules (
-           id, session_id, title, prompt, priority, schedule_type, scheduled_for,
+           id, session_id, title, prompt, attachments_json, priority, schedule_type, scheduled_for,
            cron_expression, timezone, misfire_policy, status, next_run_at,
            last_run_at, last_queued_task_id, last_session_id, run_count, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 0, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 0, ?, ?)`,
       )
       .run(
         id,
         sessionId,
         title,
         prompt,
+        attachmentsJson,
         priority,
         scheduleType,
         scheduledFor,
@@ -3848,6 +3952,7 @@ export class ManagedSessionStore {
     patch: {
       title?: string;
       prompt?: string;
+      attachments?: readonly ManagedTaskAttachment[];
       priority?: ManagedTaskPriority;
       scheduleType?: ManagedTaskScheduleType;
       scheduledFor?: number | null;
@@ -3873,6 +3978,10 @@ export class ManagedSessionStore {
       patch.title !== undefined
         ? this.scrubString(deriveTaskTitle(patch.title, nextPrompt))
         : existing.title;
+    const nextAttachmentsJson =
+      patch.attachments !== undefined
+        ? serializeTaskAttachments(patch.attachments)
+        : serializeTaskAttachments(existing.attachments);
     const nextPriority =
       patch.priority !== undefined ? normalizeTaskPriority(patch.priority) : existing.priority;
     const nextType = patch.scheduleType ?? existing.scheduleType;
@@ -3944,7 +4053,7 @@ export class ManagedSessionStore {
     this.db
       .prepare(
         `UPDATE managed_task_schedules
-         SET title = ?, prompt = ?, priority = ?, schedule_type = ?, scheduled_for = ?,
+         SET title = ?, prompt = ?, attachments_json = ?, priority = ?, schedule_type = ?, scheduled_for = ?,
              cron_expression = ?, timezone = ?, misfire_policy = ?, status = ?,
              next_run_at = ?, updated_at = ?
          WHERE id = ?`,
@@ -3952,6 +4061,7 @@ export class ManagedSessionStore {
       .run(
         nextTitle,
         nextPrompt,
+        nextAttachmentsJson,
         nextPriority,
         nextType,
         nextScheduledFor,
@@ -4050,6 +4160,7 @@ export class ManagedSessionStore {
         sessionId?: string | null;
         title?: string;
         prompt: string;
+        attachments?: readonly ManagedTaskAttachment[];
         priority?: ManagedTaskPriority;
         scheduledFor?: number | null;
         queuedAt?: number;
@@ -4070,6 +4181,11 @@ export class ManagedSessionStore {
 
       const { task, now } = this.insertQueuedTaskRow({
         ...input.task,
+        ...(input.task.attachments !== undefined
+          ? { attachments: input.task.attachments }
+          : existing.attachments
+            ? { attachments: existing.attachments }
+            : {}),
         scheduleId,
       });
       const schedule = this.applyScheduleDispatchedRow(existing, {
