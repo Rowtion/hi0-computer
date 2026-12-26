@@ -14,7 +14,7 @@ use serde::Deserialize;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
-use crate::win32::{assign_child_to_job, fill_random_bytes, JobObjectGuard};
+use crate::win32::fill_random_bytes;
 
 /// Resolve `%SystemRoot%` (`C:\Windows`) so system tools are never searched via PATH/CWD.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -1393,7 +1393,6 @@ pub fn spawn_hub_process(
     runtime: &ResolvedRuntime,
     hub_port: u16,
     session_token: &str,
-    job: &Option<JobObjectGuard>,
 ) -> std::io::Result<Child> {
     let hub_log_path = log_dir().join("hi0-hub.log");
 
@@ -1409,7 +1408,6 @@ pub fn spawn_hub_process(
     }
 
     let child = cmd.spawn()?;
-    assign_child_to_job(job, &child);
     log_shell(&format!(
         "started hi0-hub pid={} port={hub_port}",
         child.id()
