@@ -226,16 +226,20 @@
 }
 
 :root[data-theme='dark'] .hi0-ql-photo {
-  background-color: #f3f5f8;
+  background-color: var(--hi0-matte-base);
   background-image:
-    linear-gradient(45deg, #e7ebf0 25%, transparent 25%),
-    linear-gradient(-45deg, #e7ebf0 25%, transparent 25%),
-    linear-gradient(45deg, transparent 75%, #e7ebf0 75%),
-    linear-gradient(-45deg, transparent 75%, #e7ebf0 75%);
+    linear-gradient(45deg, var(--hi0-matte-check) 25%, transparent 25%),
+    linear-gradient(-45deg, var(--hi0-matte-check) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, var(--hi0-matte-check) 75%),
+    linear-gradient(-45deg, transparent 75%, var(--hi0-matte-check) 75%);
   background-size: 16px 16px;
-  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+  background-position:
+    0 0,
+    0 8px,
+    8px -8px,
+    -8px 0;
   box-shadow:
-    inset 0 1px 0 rgba(196, 226, 248, 0.14),
+    inset 0 1px 0 var(--hi0-rim),
     0 20px 56px rgba(0, 0, 0, 0.72),
     0 4px 14px rgba(0, 0, 0, 0.42);
 }

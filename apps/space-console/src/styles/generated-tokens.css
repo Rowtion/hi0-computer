@@ -174,6 +174,9 @@
   --hi0-icon-neutral: #95A5B8;
   --hi0-icon-terminal: #DCE6F2;
   --hi0-icon-fill-opacity: 0.2;
+  /* Transparency Matte Backdrop Tokens (dark) */
+  --hi0-matte-base: #F3F5F8;
+  --hi0-matte-check: #E7EBF0;
   /* Warning Handoff & Approval Banner Tokens (dark) */
   --hi0-handoff-bar-bg: radial-gradient(85% 92% at 50% -26%, rgb(251 191 36 / 15%), transparent 68%), linear-gradient(180deg, #13110D 0%, #0B0A09 100%);
   --hi0-handoff-bar-ink: #FEF3C7;
@@ -245,6 +248,9 @@
   --hi0-icon-neutral: #95A5B8;
   --hi0-icon-terminal: #DCE6F2;
   --hi0-icon-fill-opacity: 0.2;
+  /* Transparency Matte Backdrop Tokens (dark) */
+  --hi0-matte-base: #F3F5F8;
+  --hi0-matte-check: #E7EBF0;
   /* Warning Handoff & Approval Banner Tokens (dark) */
   --hi0-handoff-bar-bg: radial-gradient(85% 92% at 50% -26%, rgb(251 191 36 / 15%), transparent 68%), linear-gradient(180deg, #13110D 0%, #0B0A09 100%);
   --hi0-handoff-bar-ink: #FEF3C7;

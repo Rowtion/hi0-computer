@@ -2592,11 +2592,11 @@ test('Dark-mode Quick Look preserves readable preview canvases and rim-lit float
   assert.ok(iframeBlock, 'space-quick-look.css must define .hi0-ql-iframe');
   assert.match(iframeBlock[1], /background:\s*#ffffff\s*;/i);
 
-  // Dark-mode photo preview uses a light-neutral matte checkerboard so transparent dark-ink diagrams stay legible
+  // Dark-mode photo preview uses a light-neutral matte checkerboard via shared tokens so transparent dark-ink diagrams stay legible
   const darkPhotoBlock = qlCss.match(/:root\[data-theme='dark'\]\s+\.hi0-ql-photo\s*\{([^}]*)\}/);
   assert.ok(darkPhotoBlock, "space-quick-look.css must define :root[data-theme='dark'] .hi0-ql-photo");
-  assert.match(darkPhotoBlock[1], /background-color:\s*#f3f5f8\s*;/i);
-  assert.match(darkPhotoBlock[1], /background-image:\s*[\s\S]*linear-gradient\(/i);
+  assert.match(darkPhotoBlock[1], /background-color:\s*var\(--hi0-matte-base\)\s*;/i);
+  assert.match(darkPhotoBlock[1], /background-image:\s*[\s\S]*linear-gradient\([\s\S]*var\(--hi0-matte-check\)/i);
 
   // All floating Quick Look chrome and preview surfaces define dark rim-lit box-shadow overrides
   for (const selector of [
@@ -2614,10 +2614,34 @@ test('Dark-mode Quick Look preserves readable preview canvases and rim-lit float
     assert.ok(darkBlock, `Missing :root[data-theme='dark'] ${selector} elevation override`);
     assert.match(
       darkBlock[1],
-      /box-shadow:[\s\S]*inset\s+0\s+1px\s+0\s+rgba\(\s*196\s*,\s*226\s*,\s*248\s*,/i,
+      /box-shadow:[\s\S]*inset\s+0\s+1px\s+0\s+(?:var\(--hi0-rim\)|rgba\(\s*196\s*,\s*226\s*,\s*248\s*,)/i,
       `:root[data-theme='dark'] ${selector} must include Cloud & Abyss rim-light inset highlight`,
     );
   }
+});
+
+test('Shared dark-mode transparency matte tokens and Outputs Gallery dark elevation overrides stay wired', () => {
+  const globalCss = readFileSync(resolve(consoleRoot, 'src/styles/global.css'), 'utf8');
+  assert.match(globalCss, /:root\[data-theme='dark'\]\s+\.hi0-transparency-matte/);
+  assert.match(globalCss, /background-color:\s*var\(--hi0-matte-base\)\s*;/);
+  assert.match(globalCss, /var\(--hi0-matte-check\)/);
+
+  const thumbCss = readFileSync(resolve(consoleRoot, 'src/components/output-thumbnail.css'), 'utf8');
+  assert.match(thumbCss, /:root\[data-theme='dark'\]\s+\.hi0-output-thumb\[data-state='loaded'\]/);
+  assert.match(thumbCss, /background-color:\s*var\(--hi0-matte-base\)\s*;/);
+  assert.doesNotMatch(thumbCss, /data-state='loading'[^}]*--hi0-matte-base/s);
+  assert.doesNotMatch(thumbCss, /data-state='error'[^}]*--hi0-matte-base/s);
+
+  const browserCss = readFileSync(resolve(consoleRoot, 'src/components/hi0-browser.css'), 'utf8');
+  assert.match(browserCss, /:root\[data-theme='dark'\]\s+\.hi0-spatial-deliverable__image/);
+  assert.match(browserCss, /background-color:\s*var\(--hi0-matte-base\)\s*;/);
+  assert.match(browserCss, /box-shadow:\s*inset\s+0\s+1px\s+0\s+var\(--hi0-rim\)\s*;/);
+
+  const galleryCss = readFileSync(resolve(consoleRoot, 'src/native-apps/outputs-gallery.css'), 'utf8');
+  assert.match(galleryCss, /:root\[data-theme='dark'\]\s+\.hi0-og-cat-pill\[data-active='true'\][\s\S]*--hi0-control[\s\S]*--hi0-shadow-resting/);
+  assert.match(galleryCss, /:root\[data-theme='dark'\]\s+\.hi0-og-card:hover[\s\S]*--hi0-border-strong[\s\S]*--hi0-shadow-raised/);
+  assert.match(galleryCss, /:root\[data-theme='dark'\]\s+\.hi0-og-card__icon-stage[\s\S]*--hi0-control[\s\S]*--hi0-border[\s\S]*--hi0-rim/);
+  assert.match(galleryCss, /:root\[data-theme='dark'\]\s+\.hi0-og-card__ext[\s\S]*--hi0-control[\s\S]*--hi0-border[\s\S]*--hi0-rim/);
 });
 
 test('prefers-reduced-motion caps CSS animation iterations, stops infinite spinners, wraps root in MotionConfig, and guards Arc transitions', () => {
