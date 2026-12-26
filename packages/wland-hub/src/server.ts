@@ -5328,10 +5328,13 @@ export async function createHubServer(options: HubServerOptions = {}) {
       (!options.vm.isPaused?.() && (knownRunning === true || st?.vmRunning === true));
     if (options.vm.applyNetworkEgressPolicy && (knownRunning === true || st?.vmRunning === true)) {
       try {
-        const applyStatus = await applyAndRecordEgressPolicy({
-          mode: systemPreferences.network.mode,
-          allowedDomains: systemPreferences.network.allowedDomains,
-        });
+        const applyStatus = await applyAndRecordEgressPolicy(
+          {
+            mode: systemPreferences.network.mode,
+            allowedDomains: systemPreferences.network.allowedDomains,
+          },
+          { refreshIfChanged: true, skipRunningCheck: true },
+        );
         if (!applyStatus.ok) {
           const msg = recordDegradedStartup(
             'applyAndRecordEgressPolicy',

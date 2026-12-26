@@ -425,6 +425,7 @@ export class DockerVmDriver extends BaseOciContainerVmDriver {
   }
 
   protected override async stopAndRemoveGuestUnlocked(): Promise<void> {
+    this.invalidateVerifiedEgressPolicy();
     this.invalidateStatusCache();
     this.resetShellDispatcher();
     this.cleanupLauncherSecretFile();
