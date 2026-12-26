@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Check, ChevronUp, Hand, ShieldAlert, Wrench, X } from 'lucide-react';
 import { TechnicalDetailsDisclosure } from '../components/TechnicalDetailsDisclosure';
 import { useI18n } from '../i18n';
@@ -11,10 +11,14 @@ import {
   formatConnectorActionTitle,
   formatConnectorName,
 } from '../lib/human-copy';
-import type { ManagedQuestionItem, ManagedQuestionRequest } from '../managed-agent/types';
+import { isTrustedPhysicalEvent } from '../lib/trusted-event';
+import { ManagedQuestionCard } from '../managed-agent/ManagedQuestionCard';
+import type { ManagedQuestionRequest } from '../managed-agent/types';
 import type { BlockedAgentNotice } from '../types/activity';
-import { Alert, Badge, Button, Input, useLiveAnnouncer } from '../ui';
+import { Alert, Badge, Button, useLiveAnnouncer } from '../ui';
 import { RollingNumber } from './MotionPrimitives';
+
+export { isTrustedPhysicalEvent };
 
 export interface NeedsYouApprovalItem {
   id: string;
@@ -48,24 +52,6 @@ export function countNeedsYouDecisions(input: NeedsYouCountInput): number {
     count += input.pendingApprovals.length;
   }
   return count;
-}
-
-/**
- * Security gate: every human authorization / takeover / firewall / question mutation inside
- * the Needs-You tray requires a physical user gesture (`ev.isTrusted === true`).
- */
-export function isTrustedPhysicalEvent(ev: {
-  isTrusted?: boolean;
-  nativeEvent?: { isTrusted?: boolean };
-}): boolean {
-  if (ev.nativeEvent && typeof ev.nativeEvent.isTrusted === 'boolean') {
-    return ev.nativeEvent.isTrusted === true;
-  }
-  return ev.isTrusted === true;
-}
-
-function questionNeedsFreeform(item: ManagedQuestionItem): boolean {
-  return Boolean(item.allowFreeForm) || !item.options || item.options.length === 0;
 }
 
 export interface NeedsYouTrayProps {
@@ -118,16 +104,8 @@ export function NeedsYouTray({
 }: NeedsYouTrayProps) {
   const { t, locale } = useI18n();
   const { announce } = useLiveAnnouncer();
-  const [selectedByQ, setSelectedByQ] = useState<Record<string, string[]>>({});
-  const [freeformByQ, setFreeformByQ] = useState<Record<string, string>>({});
-  const [submittingQuestion, setSubmittingQuestion] = useState(false);
-  const [questionError, setQuestionError] = useState<string | null>(null);
   const [localDecidingApprovalId, setLocalDecidingApprovalId] = useState<string | null>(null);
   const [approvalErrors, setApprovalErrors] = useState<Record<string, string>>({});
-
-  useEffect(() => {
-    setQuestionError(null);
-  }, [pendingQuestion?.requestId]);
 
   const announcedQuestionIdRef = useRef<string | null>(null);
   const announcedApprovalIdsRef = useRef<Set<string>>(new Set());
@@ -227,80 +205,6 @@ export function NeedsYouTray({
     pendingApprovals,
   });
 
-  const toggleOption = (q: ManagedQuestionItem, optionValue: string) => {
-    setSelectedByQ((prev) => {
-      const cur = prev[q.id] ?? [];
-      if (q.allowMultiple) {
-        const next = cur.includes(optionValue)
-          ? cur.filter((v) => v !== optionValue)
-          : [...cur, optionValue];
-        return { ...prev, [q.id]: next };
-      }
-      return {
-        ...prev,
-        [q.id]: cur[0] === optionValue ? [] : [optionValue],
-      };
-    });
-  };
-
-  const resolvedAnswers = useMemo(() => {
-    const out: Record<string, string | string[]> = {};
-    if (!pendingQuestion) return out;
-    for (const q of pendingQuestion.questions) {
-      const chosen = selectedByQ[q.id] ?? [];
-      const free = (freeformByQ[q.id] ?? '').trim();
-      if (q.allowMultiple) {
-        const merged = free ? [...chosen, free] : chosen;
-        if (merged.length > 0) out[q.id] = merged;
-      } else {
-        const single = free || chosen[0] || '';
-        if (single) out[q.id] = single;
-      }
-    }
-    return out;
-  }, [freeformByQ, pendingQuestion, selectedByQ]);
-
-  const answeredCount = Object.keys(resolvedAnswers).length;
-  const canSubmitQuestion = pendingQuestion
-    ? pendingQuestion.allowPartialAnswers
-      ? answeredCount > 0
-      : answeredCount >= pendingQuestion.questions.length && pendingQuestion.questions.length > 0
-    : false;
-
-  const submitQuestionTrusted = async (
-    ev: React.MouseEvent | React.KeyboardEvent,
-    action: 'answered' | 'declined',
-  ) => {
-    if (!isTrustedPhysicalEvent(ev) || !pendingQuestion || !onAnswerQuestion || submittingQuestion) {
-      return;
-    }
-    if (action === 'answered' && !canSubmitQuestion) return;
-    setSubmittingQuestion(true);
-    setQuestionError(null);
-    const fallbackError = t('managed.question.submitError');
-    try {
-      const result = await Promise.resolve(
-        onAnswerQuestion(
-          pendingQuestion.requestId,
-          action === 'answered' ? resolvedAnswers : {},
-          action,
-        ),
-      );
-      const outcome = normalizeMutationOutcome(result, fallbackError);
-      if (!outcome.ok) {
-        setQuestionError(outcome.error);
-        return;
-      }
-      setSelectedByQ({});
-      setFreeformByQ({});
-    } catch (err) {
-      const msg = err instanceof Error && err.message.trim().length > 0 ? err.message.trim() : '';
-      setQuestionError(msg || fallbackError);
-    } finally {
-      setSubmittingQuestion(false);
-    }
-  };
-
   const effectiveDecidingApprovalId = decidingApprovalId ?? localDecidingApprovalId;
 
   const decideApprovalTrusted = async (
@@ -362,113 +266,20 @@ export function NeedsYouTray({
       <div className="hi0-di-needs-you__cards">
         {/* 1. Structured Agent Clarifying Question (`ask_user_questions`) */}
         {pendingQuestion ? (
-          <section
-            className="hi0-di-decision-card"
-            data-decision-kind="question"
-            aria-label={t('managed.question.cardAria')}
-          >
-            <div className="hi0-di-decision-card__questions">
-              {pendingQuestion.questions.map((q) => {
-                const chosen = selectedByQ[q.id] ?? [];
-                const showFree = questionNeedsFreeform(q);
-                return (
-                  <div key={q.id} className="hi0-di-decision-card__qitem">
-                    <div className="hi0-di-decision-card__qhead">
-                      {q.header ? (
-                        <Badge size="sm" tone="warning">
-                          {q.header}
-                        </Badge>
-                      ) : null}
-                      <span className="hi0-di-decision-card__qtext">{q.question}</span>
-                    </div>
-
-                    {q.options && q.options.length > 0 ? (
-                      <div
-                        className="hi0-di-decision-card__opts"
-                        role="group"
-                        aria-label={q.question}
-                      >
-                        {q.options.map((opt) => {
-                          const val = opt.label || opt.id;
-                          const active = chosen.includes(val);
-                          return (
-                            <Button
-                              key={opt.id}
-                              size="sm"
-                              variant={active ? 'primary' : 'secondary'}
-                              aria-pressed={active}
-                              disabled={submittingQuestion}
-                              onClick={(ev) => {
-                                if (!isTrustedPhysicalEvent(ev)) return;
-                                toggleOption(q, val);
-                              }}
-                            >
-                              {active ? <Check size={12} aria-hidden="true" /> : null}
-                              <span>{opt.label}</span>
-                            </Button>
-                          );
-                        })}
-                      </div>
-                    ) : null}
-
-                    {showFree ? (
-                      <Input
-                        label={t('managed.question.freeformLabel')}
-                        hideLabel={Boolean(q.options && q.options.length > 0)}
-                        placeholder={t('managed.question.freeformPlaceholder')}
-                        value={freeformByQ[q.id] ?? ''}
-                        disabled={submittingQuestion}
-                        onChange={(ev) =>
-                          setFreeformByQ((prev) => ({ ...prev, [q.id]: ev.target.value }))
-                        }
-                        onKeyDown={(ev) => {
-                          if (
-                            ev.key === 'Enter' &&
-                            !ev.nativeEvent.isComposing &&
-                            canSubmitQuestion
-                          ) {
-                            ev.preventDefault();
-                            void submitQuestionTrusted(ev, 'answered');
-                          }
-                        }}
-                      />
-                    ) : null}
-                  </div>
-                );
-              })}
-            </div>
-
-            {questionError ? (
-              <Alert
-                tone="danger"
-                title={questionError}
-                onDismiss={() => setQuestionError(null)}
-              />
-            ) : null}
-
-            <div className="hi0-di-decision-card__actions">
-              <Button
-                size="sm"
-                variant="ghost"
-                disabled={submittingQuestion}
-                data-action="decline-question"
-                onClick={(ev) => void submitQuestionTrusted(ev, 'declined')}
-              >
-                <span>{t('managed.question.decline')}</span>
-              </Button>
-              <Button
-                size="sm"
-                variant="primary"
-                loading={submittingQuestion}
-                disabled={!canSubmitQuestion}
-                data-action="answer-question"
-                onClick={(ev) => void submitQuestionTrusted(ev, 'answered')}
-              >
-                <Check size={12} aria-hidden="true" />
-                <span>{t('managed.question.submit')}</span>
-              </Button>
-            </div>
-          </section>
+          <ManagedQuestionCard
+            variant="tray"
+            request={pendingQuestion}
+            onAnswer={
+              onAnswerQuestion
+                ? (requestId, answers) => onAnswerQuestion(requestId, answers, 'answered')
+                : undefined
+            }
+            onDecline={
+              onAnswerQuestion
+                ? (requestId) => onAnswerQuestion(requestId, {}, 'declined')
+                : undefined
+            }
+          />
         ) : null}
 
         {/* 2. Human Takeover (`human_takeover` / `AWAITING_HUMAN`) */}
