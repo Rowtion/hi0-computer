@@ -22,6 +22,7 @@ import {
   useActivityOutputTail,
   useLiveHierarchies,
 } from '../stores/activity-store';
+import { useClockNow } from '../stores/clock-store';
 import { Tabs } from '../ui';
 import { MorphingLabel, RollingNumber } from './MotionPrimitives';
 import { PhaseKindIcon, PhaseStatusCircle, RunCompletionRing } from './PhaseGlyphs';
@@ -310,6 +311,20 @@ export function ActivityTimeline(props: ActivityTimelineProps) {
   return <FullActivityTimeline {...props} />;
 }
 
+const CompactTimelineElapsedClock = memo(function CompactTimelineElapsedClock({
+  startedAt,
+  elapsedMs,
+  isRunning,
+}: {
+  startedAt: number;
+  elapsedMs: number;
+  isRunning: boolean;
+}) {
+  const nowTick = useClockNow(1000, isRunning);
+  const liveElapsedMs = isRunning ? Math.max(elapsedMs, nowTick - startedAt) : elapsedMs;
+  return <RollingNumber value={formatClockElapsed(liveElapsedMs)} className="hi0-hier__clock" />;
+});
+
 function CompactActivityTimeline({
   hierarchies: hierarchiesProp,
   entries: entriesProp,
@@ -324,17 +339,9 @@ function CompactActivityTimeline({
   const reducedMotion = useReducedMotion() ?? false;
   const [expandedPhaseId, setExpandedPhaseId] = useState<string | null>(null);
   const { copiedKeys: copiedCmds, copyKey: copyCmd } = useKeyedCopyFeedback(1400);
-  const [nowTick, setNowTick] = useState(() => Date.now());
 
   const active = hierarchies[0] ?? null;
   const isRunning = active?.turnStatus === 'running';
-
-  useEffect(() => {
-    if (!isRunning) return;
-    setNowTick(Date.now());
-    const id = window.setInterval(() => setNowTick(Date.now()), 500);
-    return () => window.clearInterval(id);
-  }, [isRunning]);
 
   const activePhase = useMemo(() => {
     if (!active || active.phases.length === 0) return null;
@@ -365,9 +372,6 @@ function CompactActivityTimeline({
   if (!active) return null;
 
   const displayAgent = active.userDisplayName || active.client || 'Agent';
-  const elapsedMs = isRunning
-    ? Math.max(active.turnElapsedMs, nowTick - active.turnStartedAt)
-    : active.turnElapsedMs;
   const activePhaseTitle = activePhase?.title ?? '';
   const heroTitle = isRunning
     ? activePhaseTitle || active.turnTitle || active.traceTitle
@@ -397,7 +401,11 @@ function CompactActivityTimeline({
           <MorphingLabel text={heroTitle} className="hi0-hier__hero-title" title={heroTitle} multiline />
         </div>
         <div className="hi0-hier__hero-right">
-          <RollingNumber value={formatClockElapsed(elapsedMs)} className="hi0-hier__clock" />
+          <CompactTimelineElapsedClock
+            startedAt={active.turnStartedAt}
+            elapsedMs={active.turnElapsedMs}
+            isRunning={isRunning}
+          />
           {isRunning ? (
             <RunCompletionRing
               segments={ringSegments}

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { memo, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { AnimatePresence, LayoutGroup, m, useReducedMotion } from 'motion/react';
 import {
   Activity,
@@ -55,12 +55,52 @@ import {
   useActivityEntries,
   useLiveHierarchies,
 } from '../stores/activity-store';
+import { useClockNow } from '../stores/clock-store';
 import { useMcpClientsLease } from '../stores/mcp-clients-store';
 import {
   formatByteSize,
   formatClockTime,
   selectRegisteredActivityAgents,
 } from './activity-helpers';
+
+const ActivityRunElapsedDisplay = memo(function ActivityRunElapsedDisplay({
+  startedAt,
+  elapsedMs,
+  isRunning,
+  variant,
+}: {
+  startedAt: number;
+  elapsedMs: number;
+  isRunning: boolean;
+  variant: 'primary' | 'history';
+}) {
+  const [cadenceMs, setCadenceMs] = useState<500 | 1000>(() =>
+    Math.max(elapsedMs, Date.now() - startedAt) < 60_000 ? 500 : 1000,
+  );
+  const nowTick = useClockNow(cadenceMs, isRunning);
+  const liveElapsedMs = isRunning ? Math.max(elapsedMs, nowTick - startedAt) : elapsedMs;
+
+  useEffect(() => {
+    if (!isRunning) return;
+    const nextCadence: 500 | 1000 = liveElapsedMs < 60_000 ? 500 : 1000;
+    if (nextCadence !== cadenceMs) {
+      setCadenceMs(nextCadence);
+    }
+  }, [cadenceMs, isRunning, liveElapsedMs]);
+
+  const elapsedText = formatDurationMs(liveElapsedMs, isRunning);
+  if (!elapsedText) return null;
+
+  if (variant === 'primary') {
+    return (
+      <span className="hi0-act-primary__elapsed" data-running={isRunning}>
+        <RollingNumber value={elapsedText} />
+      </span>
+    );
+  }
+
+  return <span className="hi0-act-history-item__time">{elapsedText}</span>;
+});
 
 export interface Hi0ActivityAppProps {
   entries?: readonly LiveActivityEntry[];
@@ -238,7 +278,6 @@ export function Hi0ActivityApp({
   const [expandedHistoryRuns, setExpandedHistoryRuns] = useState<Record<string, boolean>>({});
   const [expandedDeliverableRuns, setExpandedDeliverableRuns] = useState<Record<string, boolean>>({});
   const { copiedKeys, copyKey } = useKeyedCopyFeedback(1500);
-  const [nowTick, setNowTick] = useState(() => Date.now());
 
   const railCollapsed = manualCollapsed ?? autoNarrow;
 
@@ -320,13 +359,6 @@ export function Hi0ActivityApp({
       liveHierarchies.some((h) => h.turnStatus === 'running'),
     [entries, liveHierarchies],
   );
-
-  useEffect(() => {
-    if (!anyRunning) return;
-    setNowTick(Date.now());
-    const timer = window.setInterval(() => setNowTick(Date.now()), 500);
-    return () => window.clearInterval(timer);
-  }, [anyRunning]);
 
   const agents = useMemo(
     () => selectRegisteredActivityAgents(mcpStore.users, entries, mcpStore.clients),
@@ -704,10 +736,6 @@ export function Hi0ActivityApp({
 
   function renderPrimaryRun(story: RunStory): ReactNode {
     const isRunning = story.status === 'running';
-    const liveElapsedMs = isRunning
-      ? Math.max(story.elapsedMs, nowTick - story.startedAt)
-      : story.elapsedMs;
-    const elapsedText = formatDurationMs(liveElapsedMs, isRunning);
     const startClock = formatClockTime(story.startedAt, false);
 
     const ringSegments = computeRingSegments(
@@ -742,11 +770,12 @@ export function Hi0ActivityApp({
           </div>
 
           <div className="hi0-act-primary__status">
-            {elapsedText ? (
-              <span className="hi0-act-primary__elapsed" data-running={isRunning}>
-                <RollingNumber value={elapsedText} />
-              </span>
-            ) : null}
+            <ActivityRunElapsedDisplay
+              startedAt={story.startedAt}
+              elapsedMs={story.elapsedMs}
+              isRunning={isRunning}
+              variant="primary"
+            />
 
             {isRunning ? (
               <RunCompletionRing
@@ -787,10 +816,6 @@ export function Hi0ActivityApp({
   function renderHistoryRun(story: RunStory): ReactNode {
     const isRunning = story.status === 'running';
     const open = isRunning || Boolean(expandedHistoryRuns[story.traceId]);
-    const liveElapsedMs = isRunning
-      ? Math.max(story.elapsedMs, nowTick - story.startedAt)
-      : story.elapsedMs;
-    const elapsedText = formatDurationMs(liveElapsedMs, isRunning);
     const startClock = formatClockTime(story.startedAt, false);
 
     return (
@@ -816,7 +841,12 @@ export function Hi0ActivityApp({
               </span>
             ) : null}
             {startClock ? <span>{startClock}</span> : null}
-            {elapsedText ? <span className="hi0-act-history-item__time">{elapsedText}</span> : null}
+            <ActivityRunElapsedDisplay
+              startedAt={story.startedAt}
+              elapsedMs={story.elapsedMs}
+              isRunning={isRunning}
+              variant="history"
+            />
             <ChevronRight
               size={13.5}
               className="hi0-act-phase__chev"

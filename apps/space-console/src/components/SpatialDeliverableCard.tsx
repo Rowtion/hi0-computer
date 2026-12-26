@@ -11,9 +11,10 @@ import {
   Pin,
   X,
 } from 'lucide-react';
-import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ChromeButton, DropdownMenu, InertLayer } from '../ui';
 import { useI18n } from '../i18n';
+import { useClockNow } from '../stores/clock-store';
 import { useActionFeedback } from '../lib/action-feedback';
 import { useCopyFeedback } from '../lib/clipboard';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
@@ -183,6 +184,57 @@ function formatElapsedClock(totalSeconds: number): string {
   const secs = String(safe % 60).padStart(2, '0');
   return `${mins}:${secs}`;
 }
+
+const DeliverableLivePillLabel = memo(function DeliverableLivePillLabel({
+  livePhaseLabel,
+  isSynthesizingUnfinished,
+  startedAt,
+  synthesizingLabel,
+  streamingLabel,
+}: {
+  livePhaseLabel: string | null;
+  isSynthesizingUnfinished: boolean;
+  startedAt: number;
+  synthesizingLabel: string;
+  streamingLabel: string;
+}) {
+  const nowTick = useClockNow(1000, isSynthesizingUnfinished);
+  const synthElapsedSec =
+    isSynthesizingUnfinished && startedAt > 0
+      ? Math.max(0, Math.floor((nowTick - startedAt) / 1000))
+      : 0;
+  const label = livePhaseLabel
+    ? `${livePhaseLabel}${synthElapsedSec > 0 ? ` ${synthElapsedSec}s` : ''}`
+    : isSynthesizingUnfinished
+      ? `${synthesizingLabel}${synthElapsedSec > 0 ? ` ${synthElapsedSec}s` : ''}`
+      : streamingLabel;
+  return <span className="tabular-nums">{label}</span>;
+});
+
+const DeliverableBuildingStatus = memo(function DeliverableBuildingStatus({
+  livePhaseLabel,
+  isSynthesizingUnfinished,
+  startedAt,
+}: {
+  livePhaseLabel: string | null;
+  isSynthesizingUnfinished: boolean;
+  startedAt: number;
+}) {
+  const { t } = useI18n();
+  const nowTick = useClockNow(1000, isSynthesizingUnfinished);
+  const synthElapsedSec =
+    isSynthesizingUnfinished && startedAt > 0
+      ? Math.max(0, Math.floor((nowTick - startedAt) / 1000))
+      : 0;
+  const elapsedLabel = formatElapsedClock(synthElapsedSec);
+  return (
+    <div className="hi0-spatial-deliverable__building-status tabular-nums">
+      {livePhaseLabel
+        ? `${livePhaseLabel} · ${elapsedLabel}`
+        : t('managed.deliverable.startingTimer', { time: elapsedLabel })}
+    </div>
+  );
+});
 
 type SynthesisPhaseI18nKey =
   | 'managed.deliverable.phaseGeneratingMarkup'
@@ -600,21 +652,20 @@ export function SpatialDeliverableCard({
   );
 
   const isSynthesizingUnfinished = Boolean(deliverable.synthesizing && !hasReadyContent);
-  const [synthElapsedSec, setSynthElapsedSec] = useState<number>(0);
-
-  useEffect(() => {
-    if (!isSynthesizingUnfinished) {
-      setSynthElapsedSec(0);
-      return;
+  const fallbackSynthStartedAtRef = useRef<{ outputId: string; startedAt: number } | null>(null);
+  const explicitSynthStartedAt = deliverable.startedAt || deliverable.updatedAt || 0;
+  if (isSynthesizingUnfinished && !explicitSynthStartedAt) {
+    if (fallbackSynthStartedAtRef.current?.outputId !== deliverable.outputId) {
+      fallbackSynthStartedAtRef.current = {
+        outputId: deliverable.outputId,
+        startedAt: Date.now(),
+      };
     }
-    const startedAt = deliverable.startedAt || deliverable.updatedAt || Date.now();
-    const updateElapsed = () => {
-      setSynthElapsedSec(Math.max(0, Math.floor((Date.now() - startedAt) / 1000)));
-    };
-    updateElapsed();
-    const timer = window.setInterval(updateElapsed, 1000);
-    return () => window.clearInterval(timer);
-  }, [deliverable.outputId, deliverable.startedAt, deliverable.updatedAt, isSynthesizingUnfinished]);
+  } else if (!isSynthesizingUnfinished) {
+    fallbackSynthStartedAtRef.current = null;
+  }
+  const synthStartedAt =
+    explicitSynthStartedAt || fallbackSynthStartedAtRef.current?.startedAt || 0;
 
   const handleStashToOutputs = useCallback(
     (ev: React.MouseEvent) => {
@@ -719,15 +770,9 @@ export function SpatialDeliverableCard({
     return (nonSearch.length > 0 ? nonSearch : deduped).slice(0, 6);
   }, [deliverable.sources, isHtmlApp, liveKeySet]);
 
-  const elapsedLabel = formatElapsedClock(synthElapsedSec);
   const livePhaseKey = resolveSynthesisPhaseKey(deliverable);
   const livePhaseLabel = livePhaseKey ? t(livePhaseKey) : null;
   const liveProgressPercent = resolveSynthesisProgressPercent(deliverable);
-  const livePillLabel = livePhaseLabel
-    ? `${livePhaseLabel}${synthElapsedSec > 0 ? ` ${synthElapsedSec}s` : ''}`
-    : isSynthesizingUnfinished
-      ? `${t('managed.deliverable.synthesizing')}${synthElapsedSec > 0 ? ` ${synthElapsedSec}s` : ''}`
-      : t('managed.iui.streaming');
 
   const overflowMenuContentNode = (
     <DropdownMenu.Content
@@ -863,7 +908,13 @@ export function SpatialDeliverableCard({
           data-phase={deliverable.synthesisPhase}
         >
           <span className="hi0-spatial-deliverable__live-dot" aria-hidden="true" />
-          <span className="tabular-nums">{livePillLabel}</span>
+          <DeliverableLivePillLabel
+            livePhaseLabel={livePhaseLabel}
+            isSynthesizingUnfinished={isSynthesizingUnfinished}
+            startedAt={synthStartedAt}
+            synthesizingLabel={t('managed.deliverable.synthesizing')}
+            streamingLabel={t('managed.iui.streaming')}
+          />
         </span>
       ) : null}
 
@@ -991,7 +1042,13 @@ export function SpatialDeliverableCard({
               data-phase={deliverable.synthesisPhase}
             >
               <span className="hi0-spatial-deliverable__live-dot" aria-hidden="true" />
-              <span className="tabular-nums">{livePillLabel}</span>
+              <DeliverableLivePillLabel
+                livePhaseLabel={livePhaseLabel}
+                isSynthesizingUnfinished={isSynthesizingUnfinished}
+                startedAt={synthStartedAt}
+                synthesizingLabel={t('managed.deliverable.synthesizing')}
+                streamingLabel={t('managed.iui.streaming')}
+              />
             </span>
           ) : null}
           {copiedFeedback || pinnedFeedback ? (
@@ -1280,11 +1337,11 @@ export function SpatialDeliverableCard({
                   >
                     <div className="hi0-spatial-deliverable__building-title">{resolvedTitle}</div>
                     <div className="hi0-spatial-deliverable__building-center">
-                      <div className="hi0-spatial-deliverable__building-status tabular-nums">
-                        {livePhaseLabel
-                          ? `${livePhaseLabel} · ${elapsedLabel}`
-                          : t('managed.deliverable.startingTimer', { time: elapsedLabel })}
-                      </div>
+                      <DeliverableBuildingStatus
+                        livePhaseLabel={livePhaseLabel}
+                        isSynthesizingUnfinished={isSynthesizingUnfinished}
+                        startedAt={synthStartedAt}
+                      />
                       <div
                         className="hi0-spatial-deliverable__building-track"
                         role={liveProgressPercent !== null ? 'progressbar' : undefined}

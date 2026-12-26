@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { lazy, memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   AlertCircle,
@@ -24,9 +24,26 @@ import {
   Terminal,
   X,
 } from 'lucide-react';
+import { useClockNow } from '../stores/clock-store';
 import { AppIcon } from '../AppIcon';
 import { ChromeButton, DropdownMenu } from '../ui';
 import { ModalSuspenseFallback } from './ModalSuspenseFallback';
+
+const SwitcherDeliverableElapsedBadge = memo(function SwitcherDeliverableElapsedBadge({
+  startedAt,
+}: {
+  startedAt: number;
+}) {
+  const nowTick = useClockNow(1000, true);
+  const sec = Math.max(0, Math.floor((nowTick - startedAt) / 1000));
+  const mins = Math.floor(sec / 60);
+  const rem = String(sec % 60).padStart(2, '0');
+  return (
+    <span className="hi0-spatial-switcher-time tabular-nums">
+      {mins}:{rem}
+    </span>
+  );
+});
 import { t, useI18n } from '../i18n';
 import { createRafCoalescer } from '../window-layout';
 import { useActionFeedback } from '../lib/action-feedback';
@@ -607,7 +624,6 @@ export function Hi0BrowserWindow({
   const [isCanvasPanning, setIsCanvasPanning] = useState(false);
   const [focusedDeliverableId, setFocusedDeliverableId] = useState<string | null>(null);
   const [focusedTaskWindow, setFocusedTaskWindow] = useState<boolean>(false);
-  const [switcherClockMs, setSwitcherClockMs] = useState<number>(() => Date.now());
   const [localHoveredSourceUrl, setLocalHoveredSourceUrl] = useState<string | null>(null);
   const [hoveredRecededTabId, setHoveredRecededTabId] = useState<string | null>(null);
   const [measuredStageSize, setMeasuredStageSize] = useState<{
@@ -1272,20 +1288,6 @@ export function Hi0BrowserWindow({
     setPreferredLayout,
     spatialStageMode,
   ]);
-
-  const hasBuildingSwitcherDeliverable = useMemo(
-    () =>
-      focusedDeliverable &&
-      effectiveDeliverables.some((item) => item.synthesizing || item.streaming),
-    [effectiveDeliverables, focusedDeliverable],
-  );
-
-  useEffect(() => {
-    if (!hasBuildingSwitcherDeliverable || typeof window === 'undefined') return;
-    setSwitcherClockMs(Date.now());
-    const timer = window.setInterval(() => setSwitcherClockMs(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [hasBuildingSwitcherDeliverable]);
 
   // Non-passive wheel + macOS WKWebView GestureEvent (`gesturestart`/`gesturechange`/`gestureend`)
   // handler on Spatial Canvas:
@@ -2857,9 +2859,6 @@ export function Hi0BrowserWindow({
                   const isBuilding = item.synthesizing || item.streaming;
                   const label =
                     item.document?.title || item.title || t('managed.deliverable.cardBadge');
-                  const sec = Math.max(0, Math.floor((switcherClockMs - item.startedAt) / 1000));
-                  const mins = Math.floor(sec / 60);
-                  const rem = String(sec % 60).padStart(2, '0');
                   return (
                     <ChromeButton
                       key={item.outputId}
@@ -2881,11 +2880,7 @@ export function Hi0BrowserWindow({
                         <FileText size={12} strokeWidth={2} aria-hidden="true" />
                       )}
                       <span className="hi0-spatial-switcher-label">{label}</span>
-                      {isBuilding ? (
-                        <span className="hi0-spatial-switcher-time tabular-nums">
-                          {mins}:{rem}
-                        </span>
-                      ) : null}
+                      {isBuilding ? <SwitcherDeliverableElapsedBadge startedAt={item.startedAt} /> : null}
                     </ChromeButton>
                   );
                 })}
