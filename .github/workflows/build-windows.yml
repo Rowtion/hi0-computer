@@ -35,8 +35,15 @@ jobs:
             Install-Module -Name PSScriptAnalyzer -RequiredVersion 1.23.0 -Scope CurrentUser -Force -SkipPublisherCheck
           }
           Import-Module PSScriptAnalyzer -RequiredVersion 1.23.0
+          $scripts = @(git ls-files -- '*.ps1')
+          if ($LASTEXITCODE -ne 0) {
+            throw "git ls-files failed with exit code $LASTEXITCODE"
+          }
+          if ($scripts.Count -eq 0) {
+            throw 'No tracked .ps1 files found'
+          }
           $results = @(
-            foreach ($script in @('scripts/build-win.ps1', 'scripts/e2e-win-smoke.ps1')) {
+            foreach ($script in $scripts) {
               Invoke-ScriptAnalyzer -Path $script -Severity Error,Warning
             }
           )

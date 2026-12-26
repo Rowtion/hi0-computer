@@ -51,15 +51,16 @@ jobs:
       - name: Lint shell scripts (ShellCheck)
         shell: bash
         run: |
-          shellcheck \
-            apps/mac-shell/build.sh \
-            container/configs/hi0-profile.sh \
-            container/entrypoint.sh \
-            container/firewall.sh \
-            scripts/build-dmg.sh \
-            scripts/build-preview-mac-app.sh \
-            scripts/e2e-mac-smoke.sh \
-            scripts/export-runtime-image.sh
+          set -euo pipefail
+          scripts=()
+          while IFS= read -r -d '' script; do
+            scripts+=("$script")
+          done < <(git ls-files -z -- '*.sh')
+          if ((${#scripts[@]} == 0)); then
+            echo "No tracked .sh files found" >&2
+            exit 1
+          fi
+          shellcheck -- "${scripts[@]}"
 
       - name: Lint Containerfile (Hadolint)
         shell: bash
