@@ -684,6 +684,7 @@ export function SettingsModal({
       <DialogContent
         layout="sheet"
         hideHeader
+        escapeManaged
         title={t('settings.dialogAria')}
         aria-label={t('settings.dialogAria')}
         overlayClassName="hi0-macset-backdrop"
@@ -1684,6 +1685,7 @@ export function SettingsModal({
                                         key={`inline-restore-confirm-${snap.id}`}
                                         className="hi0-macset__inline-confirm-wrap"
                                         role="alertdialog"
+                                        data-escape-managed="true"
                                         aria-labelledby={`hi0-restore-confirm-title-${snap.id}`}
                                         aria-describedby={`hi0-restore-confirm-desc-${snap.id}`}
                                         initial={

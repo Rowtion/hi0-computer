@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, Trash2 } from 'lucide-react';
 import { Alert, Badge, Button, Input, SegmentedControl } from '../ui';
 import { useI18n, type MessageKey } from '../i18n';
+import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { hubFetch } from '../lib/hub-auth';
 import type { OnboardingSetupStep } from '../onboarding/Hi0Onboarding';
 import { StageModelPopover } from '../managed-agent/StageModelPopover';
@@ -323,6 +324,21 @@ export function AgentModelsSettingsSection({
       (managed.config.activeProvider === 'gemini' && managed.config.hasApiKey),
   );
 
+  useEscapeLayer(
+    active && isByokConfigured && geminiVoiceReady && confirmRemoveVoice,
+    ESCAPE_LAYER_PRIORITY.SETTINGS_CONFIRM,
+    () => {
+      if (!removingVoiceKey) setConfirmRemoveVoice(false);
+    },
+  );
+  useEscapeLayer(
+    active && isByokConfigured && Boolean(confirmRemoveId && connectedById.has(confirmRemoveId)),
+    ESCAPE_LAYER_PRIORITY.SETTINGS_CONFIRM,
+    () => {
+      if (!removingId) setConfirmRemoveId(null);
+    },
+  );
+
   if (!isByokConfigured) {
     return (
       <div className="hi0-macset__group">
@@ -540,6 +556,7 @@ export function AgentModelsSettingsSection({
             <div
               className="hi0-macset__inline-confirm-wrap"
               role="alertdialog"
+              data-escape-managed="true"
               aria-label={t('settings.agent.voiceRemoveConfirmTitle')}
               data-confirm-remove-voice="true"
             >
@@ -660,6 +677,7 @@ export function AgentModelsSettingsSection({
                   <div
                     className="hi0-macset__inline-confirm-wrap"
                     role="alertdialog"
+                    data-escape-managed="true"
                     aria-label={t('settings.agent.removeLastConfirmTitle', {
                       provider: displayName,
                     })}
