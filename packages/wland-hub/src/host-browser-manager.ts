@@ -2122,6 +2122,7 @@ export class HostBrowserManager {
     params?: Record<string, unknown>,
     sessionId?: string,
     timeoutMs = this.commandTimeoutMs,
+    reportedTimeoutMs = timeoutMs,
   ): Promise<unknown> {
     const ws = this.ws;
     if (!ws || ws.readyState !== WebSocket.OPEN) {
@@ -2135,7 +2136,7 @@ export class HostBrowserManager {
     return new Promise<unknown>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error(`CDP command timed out after ${timeoutMs}ms: ${method}`));
+        reject(new Error(`CDP command timed out after ${reportedTimeoutMs}ms: ${method}`));
       }, timeoutMs);
       timer.unref?.();
 
@@ -2893,7 +2894,12 @@ export class HostBrowserManager {
       return Math.max(1, deadlineAt - Date.now());
     };
 
-    await this.ensureExplicitTargetTracked(targetId, remainingBudgetMs());
+    if (this.closingTargets.has(targetId) || this.offscreenProbeTargets.has(targetId)) {
+      throw new Error(`Browser tab ${targetId} not found`);
+    }
+    if (!this.tabs.has(targetId)) {
+      await this.ensureExplicitTargetTracked(targetId, remainingBudgetMs());
+    }
     if (deadlineAt !== undefined && Date.now() >= deadlineAt) {
       throw new Error(`CDP command timed out after ${normalizedTimeoutMs}ms: resolveTarget`);
     }
@@ -3149,7 +3155,13 @@ export class HostBrowserManager {
       this.touchActivity();
       const explicitTargetId = this.normalizeExplicitTargetId(targetId);
       if (!explicitTargetId && isBrowserScopeMethod(method)) {
-        const result = (await this.sendRaw(method, params, undefined, remainingBudgetMs())) as T;
+        const result = (await this.sendRaw(
+          method,
+          params,
+          undefined,
+          remainingBudgetMs(),
+          timeoutMs,
+        )) as T;
         return { ok: true, targetId: null, sessionId: null, result };
       }
       const resolved = await this.resolveActiveOrTargetSession(targetId, remainingBudgetMs());
@@ -3158,6 +3170,7 @@ export class HostBrowserManager {
         params,
         resolved.sessionId,
         remainingBudgetMs(),
+        timeoutMs,
       )) as T;
       return {
         ok: true,
@@ -3219,13 +3232,13 @@ export class HostBrowserManager {
         results = [];
         for (const { cmd, sessionForCmd } of planned) {
           results.push(
-            await this.sendRaw(cmd.method, cmd.params, sessionForCmd, remainingBudgetMs()),
+            await this.sendRaw(cmd.method, cmd.params, sessionForCmd, remainingBudgetMs(), timeoutMs),
           );
         }
       } else {
         const batchBudgetMs = remainingBudgetMs();
         const pending = planned.map(({ cmd, sessionForCmd }) =>
-          this.sendRaw(cmd.method, cmd.params, sessionForCmd, batchBudgetMs),
+          this.sendRaw(cmd.method, cmd.params, sessionForCmd, batchBudgetMs, timeoutMs),
         );
         results = await Promise.all(pending);
       }
