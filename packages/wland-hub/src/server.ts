@@ -658,6 +658,39 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   res.end(body);
 }
 
+export function extractBootstrapReadiness(
+  snap: RuntimeBootstrapSnapshot,
+): RuntimeBootstrapReadiness {
+  return {
+    phase: snap.phase,
+    ready: Boolean(snap.ready),
+    percent: typeof snap.percent === 'number' && Number.isFinite(snap.percent) ? snap.percent : 0,
+    needsReboot: Boolean(snap.needsReboot),
+    error: snap.error ?? null,
+    errorCode: snap.errorCode ?? null,
+    runtimeEngine: snap.runtimeEngine,
+    containerDownloadUrl: snap.containerDownloadUrl,
+  };
+}
+
+export function sameBootstrapReadiness(
+  a: RuntimeBootstrapReadiness | null,
+  b: RuntimeBootstrapReadiness | null,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.phase === b.phase &&
+    a.ready === b.ready &&
+    a.percent === b.percent &&
+    a.needsReboot === b.needsReboot &&
+    a.error === b.error &&
+    a.errorCode === b.errorCode &&
+    a.runtimeEngine === b.runtimeEngine &&
+    a.containerDownloadUrl === b.containerDownloadUrl
+  );
+}
+
 export async function createHubServer(options: HubServerOptions = {}) {
   const host = options.host ?? '127.0.0.1';
   const port = options.port ?? DEFAULT_HI0_HUB_PORT;
@@ -889,17 +922,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
     return { vmRunning, waylandReady, lifecycleState };
   }
 
-  function extractBootstrapReadiness(snap: RuntimeBootstrapSnapshot): RuntimeBootstrapReadiness {
-    return {
-      phase: snap.phase,
-      ready: Boolean(snap.ready),
-      percent: typeof snap.percent === 'number' && Number.isFinite(snap.percent) ? snap.percent : 0,
-      needsReboot: Boolean(snap.needsReboot),
-      error: snap.error ?? null,
-      errorCode: snap.errorCode ?? null,
-    };
-  }
-
   function sameVmReadiness(a: RuntimeVmReadiness | null, b: RuntimeVmReadiness | null): boolean {
     if (a === b) return true;
     if (!a || !b) return false;
@@ -907,22 +929,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
       a.vmRunning === b.vmRunning &&
       a.waylandReady === b.waylandReady &&
       a.lifecycleState === b.lifecycleState
-    );
-  }
-
-  function sameBootstrapReadiness(
-    a: RuntimeBootstrapReadiness | null,
-    b: RuntimeBootstrapReadiness | null,
-  ): boolean {
-    if (a === b) return true;
-    if (!a || !b) return false;
-    return (
-      a.phase === b.phase &&
-      a.ready === b.ready &&
-      a.percent === b.percent &&
-      a.needsReboot === b.needsReboot &&
-      a.error === b.error &&
-      a.errorCode === b.errorCode
     );
   }
 

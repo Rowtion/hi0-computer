@@ -251,6 +251,8 @@ export interface RuntimeBootstrapReadiness {
   needsReboot: boolean;
   error: string | null;
   errorCode: string | null;
+  runtimeEngine?: 'apple-container' | 'wsl2' | 'docker' | 'podman';
+  containerDownloadUrl?: string;
 }
 
 export type HubServerEvent =

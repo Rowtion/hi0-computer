@@ -435,11 +435,12 @@ export function applyHubReadinessPatch(patch: {
     if (patch.bootstrap.phase === 'error' || patch.bootstrap.phase === 'need_container_cli') {
       rawIssue = {
         phase: patch.bootstrap.phase,
-        runtimeEngine: snapshot.bootstrapIssue?.runtimeEngine,
+        runtimeEngine: patch.bootstrap.runtimeEngine ?? snapshot.bootstrapIssue?.runtimeEngine,
         needsReboot: Boolean(patch.bootstrap.needsReboot),
         error: patch.bootstrap.error ?? null,
         errorCode: patch.bootstrap.errorCode ?? null,
-        containerDownloadUrl: snapshot.bootstrapIssue?.containerDownloadUrl,
+        containerDownloadUrl:
+          patch.bootstrap.containerDownloadUrl ?? snapshot.bootstrapIssue?.containerDownloadUrl,
       };
     } else {
       rawIssue = null;
@@ -561,6 +562,15 @@ export function applyHubStatusPayload(
     ? null
     : preservePushedReadiness
       ? snapshot.bootstrapIssue
+        ? {
+            ...snapshot.bootstrapIssue,
+            runtimeEngine:
+              snapshot.bootstrapIssue.runtimeEngine ?? data.bootstrap?.runtimeEngine,
+            containerDownloadUrl:
+              snapshot.bootstrapIssue.containerDownloadUrl ??
+              data.bootstrap?.containerDownloadUrl,
+          }
+        : null
       : data.bootstrap &&
           (data.bootstrap.phase === 'error' || data.bootstrap.phase === 'need_container_cli')
         ? {
