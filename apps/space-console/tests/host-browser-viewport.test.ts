@@ -2621,3 +2621,269 @@ test('createHostBrowserInputCoalescer defers layout reads, coalesces wheel delta
   assert.equal(sent.length, 0, 'non-interactive flush must not send queued wheel events');
 });
 
+test('createHostBrowserFramePresenter caches opaque 2D context, coalesces frames per RAF, and closes bitmaps on replacement/teardown', async () => {
+  const { createHostBrowserFramePresenter } = await import(
+    '../src/components/HostBrowserViewport'
+  );
+
+  interface MockBitmap {
+    id: string;
+    closed: number;
+    close: () => void;
+  }
+
+  const makeBitmap = (id: string): MockBitmap => {
+    const bm: MockBitmap = {
+      id,
+      closed: 0,
+      close() {
+        bm.closed += 1;
+      },
+    };
+    return bm;
+  };
+
+  const makeCanvas = (label: string, throwOnDraw = false) => {
+    const getContextCalls: Array<{
+      contextId: string;
+      options?: CanvasRenderingContext2DSettings;
+    }> = [];
+    const drawn: Array<{ source: unknown; dx: number; dy: number }> = [];
+    const ctx = {
+      drawImage(source: CanvasImageSource, dx: number, dy: number) {
+        if (throwOnDraw) {
+          throw new Error(`draw failure on ${label}`);
+        }
+        drawn.push({ source, dx, dy });
+      },
+    };
+    const canvas = {
+      width: 0,
+      height: 0,
+      getContext(contextId: '2d', options?: CanvasRenderingContext2DSettings) {
+        getContextCalls.push({ contextId, options });
+        return ctx;
+      },
+    };
+    return { canvas, getContextCalls, drawn };
+  };
+
+  let nextRafId = 1;
+  const rafQueue = new Map<number, () => void>();
+  const cancelledRafIds: number[] = [];
+  const runFrames = () => {
+    const entries = Array.from(rafQueue.entries());
+    rafQueue.clear();
+    for (const [, cb] of entries) {
+      cb();
+    }
+  };
+
+  let activeCanvas = makeCanvas('canvas-1');
+  const presentedMetrics: Array<{
+    decodedWidth: number;
+    decodedHeight: number;
+    frameWidth: number;
+    frameHeight: number;
+  }> = [];
+
+  const presenter = createHostBrowserFramePresenter({
+    getCanvas: () => activeCanvas.canvas,
+    onPresented: (metrics) => {
+      presentedMetrics.push(metrics);
+    },
+    requestFrame: (cb) => {
+      const id = nextRafId++;
+      rafQueue.set(id, cb);
+      return id;
+    },
+    cancelFrame: (id) => {
+      cancelledRafIds.push(id);
+      rafQueue.delete(id);
+    },
+  });
+
+  // 1. Burst of 3 decoded bitmaps in one RAF tick coalesces to a single draw of the latest bitmap,
+  //    closes superseded bitmaps immediately, acquires { alpha: false } once, and closes presented bitmap.
+  const bm1 = makeBitmap('bm1');
+  const bm2 = makeBitmap('bm2');
+  const bm3 = makeBitmap('bm3');
+  presenter.enqueue({
+    source: bm1 as unknown as CanvasImageSource,
+    decodedWidth: 1280,
+    decodedHeight: 800,
+    frameWidth: 1280,
+    frameHeight: 800,
+  });
+  presenter.enqueue({
+    source: bm2 as unknown as CanvasImageSource,
+    decodedWidth: 1280,
+    decodedHeight: 800,
+    frameWidth: 1280,
+    frameHeight: 800,
+  });
+  presenter.enqueue({
+    source: bm3 as unknown as CanvasImageSource,
+    decodedWidth: 1440,
+    decodedHeight: 900,
+    frameWidth: 720,
+    frameHeight: 450,
+  });
+
+  assert.equal(rafQueue.size, 1, 'multiple frames in one tick must schedule only one RAF');
+  assert.equal(activeCanvas.drawn.length, 0, 'frames must not draw synchronously before RAF');
+  assert.equal(bm1.closed, 1, 'superseded bitmap 1 must be closed on replacement');
+  assert.equal(bm2.closed, 1, 'superseded bitmap 2 must be closed on replacement');
+  assert.equal(bm3.closed, 0, 'latest pending bitmap must stay open until RAF presentation');
+
+  runFrames();
+  assert.equal(activeCanvas.getContextCalls.length, 1);
+  assert.deepEqual(activeCanvas.getContextCalls[0], {
+    contextId: '2d',
+    options: { alpha: false },
+  });
+  assert.equal(activeCanvas.canvas.width, 1440);
+  assert.equal(activeCanvas.canvas.height, 900);
+  assert.equal(activeCanvas.drawn.length, 1, 'only the latest coalesced frame must be drawn');
+  assert.equal(activeCanvas.drawn[0]?.source, bm3);
+  assert.equal(bm3.closed, 1, 'presented bitmap must be closed in finally after drawImage');
+  assert.deepEqual(presentedMetrics, [
+    { decodedWidth: 1440, decodedHeight: 900, frameWidth: 720, frameHeight: 450 },
+  ]);
+
+  // 2. Subsequent frame (including HTMLImageElement fallback with close hook) reuses cached opaque context
+  let fallbackRevoked = 0;
+  const fallbackImg = { tag: 'img' } as unknown as CanvasImageSource;
+  presenter.enqueue({
+    source: fallbackImg,
+    decodedWidth: 1440,
+    decodedHeight: 900,
+    frameWidth: 720,
+    frameHeight: 450,
+    close: () => {
+      fallbackRevoked += 1;
+    },
+  });
+  runFrames();
+  assert.equal(
+    activeCanvas.getContextCalls.length,
+    1,
+    'cached opaque 2D context must be reused across frames on the same canvas',
+  );
+  assert.equal(activeCanvas.drawn.length, 2);
+  assert.equal(activeCanvas.drawn[1]?.source, fallbackImg);
+  assert.equal(fallbackRevoked, 1, 'fallback close hook must run after presentation');
+
+  // 3. Switching canvas element refreshes the cached opaque context
+  const secondCanvas = makeCanvas('canvas-2');
+  activeCanvas = secondCanvas;
+  const bm4 = makeBitmap('bm4');
+  presenter.enqueue({
+    source: bm4 as unknown as CanvasImageSource,
+    decodedWidth: 800,
+    decodedHeight: 600,
+    frameWidth: 800,
+    frameHeight: 600,
+  });
+  runFrames();
+  assert.equal(secondCanvas.getContextCalls.length, 1);
+  assert.deepEqual(secondCanvas.getContextCalls[0], {
+    contextId: '2d',
+    options: { alpha: false },
+  });
+  assert.equal(secondCanvas.canvas.width, 800);
+  assert.equal(secondCanvas.canvas.height, 600);
+  assert.equal(bm4.closed, 1);
+
+  // 4. drawImage failure still closes bitmap in finally and does not emit metrics
+  const throwingCanvas = makeCanvas('canvas-throw', true);
+  activeCanvas = throwingCanvas;
+  const metricsBeforeThrow = presentedMetrics.length;
+  const bmThrow = makeBitmap('bmThrow');
+  presenter.enqueue({
+    source: bmThrow as unknown as CanvasImageSource,
+    decodedWidth: 640,
+    decodedHeight: 480,
+    frameWidth: 640,
+    frameHeight: 480,
+  });
+  runFrames();
+  assert.equal(bmThrow.closed, 1, 'bitmap must still be closed when drawImage throws');
+  assert.equal(
+    presentedMetrics.length,
+    metricsBeforeThrow,
+    'onPresented must not run when drawImage throws',
+  );
+
+  // 5. cancel() cancels scheduled RAF and closes unpresented bitmap (used in onCloseQuietly)
+  activeCanvas = secondCanvas;
+  const bmCancelled = makeBitmap('bmCancelled');
+  presenter.enqueue({
+    source: bmCancelled as unknown as CanvasImageSource,
+    decodedWidth: 800,
+    decodedHeight: 600,
+    frameWidth: 800,
+    frameHeight: 600,
+  });
+  assert.equal(rafQueue.size, 1);
+  presenter.cancel();
+  assert.equal(rafQueue.size, 0, 'cancel() must cancel scheduled RAF');
+  assert.equal(cancelledRafIds.length, 1);
+  assert.equal(bmCancelled.closed, 1, 'cancel() must close unpresented bitmap');
+  runFrames();
+  assert.equal(secondCanvas.drawn.length, 1, 'cancelled frame must not be drawn');
+
+  // 6. dispose() cancels scheduled RAF, closes unpresented bitmap, and closes any subsequent enqueued bitmaps
+  const bmDisposed = makeBitmap('bmDisposed');
+  presenter.enqueue({
+    source: bmDisposed as unknown as CanvasImageSource,
+    decodedWidth: 800,
+    decodedHeight: 600,
+    frameWidth: 800,
+    frameHeight: 600,
+  });
+  presenter.dispose();
+  assert.equal(rafQueue.size, 0);
+  assert.equal(bmDisposed.closed, 1, 'dispose() must close unpresented bitmap');
+
+  const bmAfterDispose = makeBitmap('bmAfterDispose');
+  presenter.enqueue({
+    source: bmAfterDispose as unknown as CanvasImageSource,
+    decodedWidth: 800,
+    decodedHeight: 600,
+    frameWidth: 800,
+    frameHeight: 600,
+  });
+  assert.equal(rafQueue.size, 0, 'enqueue after dispose must not schedule RAF');
+  assert.equal(bmAfterDispose.closed, 1, 'enqueue after dispose must immediately close bitmap');
+
+  // 7. Fallback environment without requestAnimationFrame draws immediately and closes bitmap
+  const syncCanvas = makeCanvas('canvas-sync');
+  const syncMetrics: Array<{ decodedWidth: number; decodedHeight: number }> = [];
+  const syncPresenter = createHostBrowserFramePresenter({
+    getCanvas: () => syncCanvas.canvas,
+    onPresented: ({ decodedWidth, decodedHeight }) => {
+      syncMetrics.push({ decodedWidth, decodedHeight });
+    },
+    requestFrame: null,
+    cancelFrame: null,
+  });
+  const bmSync = makeBitmap('bmSync');
+  syncPresenter.enqueue({
+    source: bmSync as unknown as CanvasImageSource,
+    decodedWidth: 1024,
+    decodedHeight: 768,
+    frameWidth: 1024,
+    frameHeight: 768,
+  });
+  assert.deepEqual(syncCanvas.getContextCalls, [
+    { contextId: '2d', options: { alpha: false } },
+  ]);
+  assert.equal(syncCanvas.drawn.length, 1);
+  assert.equal(syncCanvas.drawn[0]?.source, bmSync);
+  assert.equal(bmSync.closed, 1);
+  assert.deepEqual(syncMetrics, [{ decodedWidth: 1024, decodedHeight: 768 }]);
+  syncPresenter.dispose();
+});
+
+

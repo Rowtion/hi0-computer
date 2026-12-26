@@ -923,6 +923,185 @@ export function createHostBrowserInputCoalescer(opts: {
   };
 }
 
+interface HostBrowserCanvasContextLike {
+  drawImage(image: CanvasImageSource, dx: number, dy: number): void;
+}
+
+interface HostBrowserCanvasLike {
+  width: number;
+  height: number;
+  getContext(
+    contextId: '2d',
+    options?: CanvasRenderingContext2DSettings,
+  ): HostBrowserCanvasContextLike | null;
+}
+
+interface HostBrowserPresentedFrame {
+  source: CanvasImageSource;
+  decodedWidth: number;
+  decodedHeight: number;
+  frameWidth: number;
+  frameHeight: number;
+  close?: () => void;
+}
+
+/**
+ * Caches an opaque 2D canvas context (`{ alpha: false }`) per canvas element
+ * and aligns decoded JPEG frame presentation to `requestAnimationFrame`.
+ * Coalesces bursts to the latest decoded frame and closes superseded or
+ * unpresented `ImageBitmap` resources on replacement, cancellation, and disposal.
+ */
+export function createHostBrowserFramePresenter(opts: {
+  getCanvas: () => HostBrowserCanvasLike | null;
+  onPresented?: (metrics: {
+    decodedWidth: number;
+    decodedHeight: number;
+    frameWidth: number;
+    frameHeight: number;
+  }) => void;
+  requestFrame?: ((cb: () => void) => number) | null;
+  cancelFrame?: ((id: number) => void) | null;
+}) {
+  const defaultRequestFrame =
+    typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function'
+      ? (cb: () => void) => window.requestAnimationFrame(cb)
+      : typeof globalThis.requestAnimationFrame === 'function'
+        ? (cb: () => void) => globalThis.requestAnimationFrame(cb)
+        : null;
+  const defaultCancelFrame =
+    typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function'
+      ? (id: number) => window.cancelAnimationFrame(id)
+      : typeof globalThis.cancelAnimationFrame === 'function'
+        ? (id: number) => globalThis.cancelAnimationFrame(id)
+        : null;
+
+  const requestFrame =
+    opts.requestFrame !== undefined ? opts.requestFrame : defaultRequestFrame;
+  const cancelFrame =
+    opts.cancelFrame !== undefined ? opts.cancelFrame : defaultCancelFrame;
+
+  let disposed = false;
+  let rafId: number | null = null;
+  let pending: HostBrowserPresentedFrame | null = null;
+  let cachedCanvas: HostBrowserCanvasLike | null = null;
+  let cachedCtx: HostBrowserCanvasContextLike | null = null;
+
+  const closeFrameSource = (frame: HostBrowserPresentedFrame | null): void => {
+    if (!frame) return;
+    if (typeof frame.close === 'function') {
+      frame.close();
+      return;
+    }
+    if (
+      typeof frame.source === 'object' &&
+      frame.source !== null &&
+      'close' in frame.source &&
+      typeof (frame.source as { close?: unknown }).close === 'function'
+    ) {
+      (frame.source as { close: () => void }).close();
+    }
+  };
+
+  const getOpaqueContext = (
+    canvas: HostBrowserCanvasLike,
+  ): HostBrowserCanvasContextLike | null => {
+    if (canvas === cachedCanvas && cachedCtx) {
+      return cachedCtx;
+    }
+    const nextCtx = canvas.getContext('2d', { alpha: false });
+    cachedCanvas = nextCtx ? canvas : null;
+    cachedCtx = nextCtx;
+    return nextCtx;
+  };
+
+  const presentNow = (frame: HostBrowserPresentedFrame): void => {
+    let presented = false;
+    try {
+      const canvas = opts.getCanvas();
+      if (!canvas) return;
+      const ctx = getOpaqueContext(canvas);
+      if (!ctx) return;
+      if (
+        frame.decodedWidth > 0 &&
+        frame.decodedHeight > 0 &&
+        (canvas.width !== frame.decodedWidth || canvas.height !== frame.decodedHeight)
+      ) {
+        canvas.width = frame.decodedWidth;
+        canvas.height = frame.decodedHeight;
+      }
+      ctx.drawImage(frame.source, 0, 0);
+      presented = true;
+    } catch {
+      // Ignore single frame draw failure while still releasing bitmap resources
+    } finally {
+      closeFrameSource(frame);
+    }
+    if (presented) {
+      opts.onPresented?.({
+        decodedWidth: frame.decodedWidth,
+        decodedHeight: frame.decodedHeight,
+        frameWidth: frame.frameWidth,
+        frameHeight: frame.frameHeight,
+      });
+    }
+  };
+
+  const enqueue = (frame: HostBrowserPresentedFrame): void => {
+    if (disposed) {
+      closeFrameSource(frame);
+      return;
+    }
+    if (!requestFrame) {
+      presentNow(frame);
+      return;
+    }
+    if (pending) {
+      closeFrameSource(pending);
+    }
+    pending = frame;
+    if (rafId === null) {
+      rafId = requestFrame(() => {
+        rafId = null;
+        if (disposed) {
+          const stale = pending;
+          pending = null;
+          closeFrameSource(stale);
+          return;
+        }
+        const next = pending;
+        pending = null;
+        if (!next) return;
+        presentNow(next);
+      });
+    }
+  };
+
+  const cancel = (): void => {
+    if (rafId !== null) {
+      cancelFrame?.(rafId);
+      rafId = null;
+    }
+    if (pending) {
+      const stale = pending;
+      pending = null;
+      closeFrameSource(stale);
+    }
+  };
+
+  const dispose = (): void => {
+    disposed = true;
+    cancel();
+    cachedCanvas = null;
+    cachedCtx = null;
+  };
+
+  return {
+    enqueue,
+    cancel,
+    dispose,
+  };
+}
+
 const HOST_BROWSER_IME_SINK_STYLE: React.CSSProperties = {
   position: 'absolute',
   left: 8,
@@ -1234,99 +1413,103 @@ export function HostBrowserViewport({
     let pendingFrame: DecodedHostBrowserFrame | null = null;
     let decoding = false;
 
-    const drawDecodedFrame = async (frame: DecodedHostBrowserFrame) => {
-      const canvas = canvasRef.current;
-      if (!canvas || disposed) return;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return;
+    const syncDecodedFrameMetrics = (
+      decodedWidth: number,
+      decodedHeight: number,
+      frameWidth: number,
+      frameHeight: number,
+    ) => {
+      if (
+        decodedWidth > 0 &&
+        decodedHeight > 0 &&
+        (!lastBitmapSizeRef.current ||
+          lastBitmapSizeRef.current.width !== decodedWidth ||
+          lastBitmapSizeRef.current.height !== decodedHeight)
+      ) {
+        lastBitmapSizeRef.current = { width: decodedWidth, height: decodedHeight };
+        setLastBitmapSize(lastBitmapSizeRef.current);
+      }
+      if (
+        !lastFrameSizeRef.current ||
+        lastFrameSizeRef.current.width !== frameWidth ||
+        lastFrameSizeRef.current.height !== frameHeight
+      ) {
+        lastFrameSizeRef.current = { width: frameWidth, height: frameHeight };
+        setLastFrameSize(lastFrameSizeRef.current);
+      }
+      if (!hasFrameRef.current) {
+        hasFrameRef.current = true;
+        setHasFrame(true);
+      }
+    };
 
-      const syncDecodedFrameMetrics = (decodedWidth: number, decodedHeight: number) => {
-        if (
-          decodedWidth > 0 &&
-          decodedHeight > 0 &&
-          (!lastBitmapSizeRef.current ||
-            lastBitmapSizeRef.current.width !== decodedWidth ||
-            lastBitmapSizeRef.current.height !== decodedHeight)
-        ) {
-          lastBitmapSizeRef.current = { width: decodedWidth, height: decodedHeight };
-          setLastBitmapSize(lastBitmapSizeRef.current);
-        }
-        if (
-          !lastFrameSizeRef.current ||
-          lastFrameSizeRef.current.width !== frame.width ||
-          lastFrameSizeRef.current.height !== frame.height
-        ) {
-          lastFrameSizeRef.current = { width: frame.width, height: frame.height };
-          setLastFrameSize(lastFrameSizeRef.current);
-        }
-        if (!hasFrameRef.current) {
-          hasFrameRef.current = true;
-          setHasFrame(true);
-        }
-      };
+    const framePresenter = createHostBrowserFramePresenter({
+      getCanvas: () => canvasRef.current,
+      onPresented: ({ decodedWidth, decodedHeight, frameWidth, frameHeight }) => {
+        if (disposed) return;
+        syncDecodedFrameMetrics(decodedWidth, decodedHeight, frameWidth, frameHeight);
+      },
+    });
+
+    const drawDecodedFrame = async (frame: DecodedHostBrowserFrame) => {
+      if (!canvasRef.current || disposed) return;
 
       const blob = new Blob([frame.jpegBytes], { type: 'image/jpeg' });
       if (typeof createImageBitmap === 'function') {
         let bitmap: ImageBitmap | null = null;
-        let bmW = 0;
-        let bmH = 0;
         try {
           bitmap = await createImageBitmap(blob);
-          if (disposed) return;
-          bmW = bitmap.width;
-          bmH = bitmap.height;
-          if (canvas.width !== bmW || canvas.height !== bmH) {
-            canvas.width = bmW;
-            canvas.height = bmH;
-          }
-          ctx.drawImage(bitmap, 0, 0);
         } catch {
           // Fallback below if createImageBitmap fails on a platform/browser quirk
           bitmap = null;
-        } finally {
-          bitmap?.close();
         }
         if (bitmap) {
-          syncDecodedFrameMetrics(bmW, bmH);
+          if (disposed) {
+            bitmap.close();
+            return;
+          }
+          framePresenter.enqueue({
+            source: bitmap,
+            decodedWidth: bitmap.width,
+            decodedHeight: bitmap.height,
+            frameWidth: frame.width,
+            frameHeight: frame.height,
+          });
           return;
         }
       }
 
       // Fallback decode path via Blob URL + HTMLImageElement
       const url = URL.createObjectURL(blob);
-      let decodedW = 0;
-      let decodedH = 0;
+      let handedOff = false;
       try {
         await new Promise<void>((resolve, reject) => {
           const img = new Image();
           img.onload = () => {
             if (!disposed && canvasRef.current) {
-              const target = canvasRef.current;
-              const targetCtx = target.getContext('2d');
-              if (targetCtx) {
-                const w = img.naturalWidth || frame.width;
-                const h = img.naturalHeight || frame.height;
-                decodedW = w;
-                decodedH = h;
-                if (target.width !== w || target.height !== h) {
-                  target.width = w;
-                  target.height = h;
-                }
-                targetCtx.drawImage(img, 0, 0);
-              }
+              const w = img.naturalWidth || frame.width;
+              const h = img.naturalHeight || frame.height;
+              handedOff = true;
+              framePresenter.enqueue({
+                source: img,
+                decodedWidth: w,
+                decodedHeight: h,
+                frameWidth: frame.width,
+                frameHeight: frame.height,
+                close: () => URL.revokeObjectURL(url),
+              });
             }
             resolve();
           };
           img.onerror = () => reject(new Error('Host browser frame image decode failed'));
           img.src = url;
         });
-        if (!disposed) {
-          syncDecodedFrameMetrics(decodedW, decodedH);
-        }
       } catch {
         // Ignore single corrupt/aborted frame
       } finally {
-        URL.revokeObjectURL(url);
+        if (!handedOff) {
+          URL.revokeObjectURL(url);
+        }
       }
     };
 
@@ -1452,6 +1635,7 @@ export function HostBrowserViewport({
       },
       onCloseQuietly: () => {
         pendingFrame = null;
+        framePresenter.cancel();
         wsRef.current = null;
       },
       onScheduleReconnect: () => {
@@ -1471,6 +1655,8 @@ export function HostBrowserViewport({
 
     return () => {
       disposed = true;
+      pendingFrame = null;
+      framePresenter.dispose();
       wakeReconnectRef.current = () => {};
       managed.dispose();
     };
