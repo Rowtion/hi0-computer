@@ -57,8 +57,10 @@ import {
 } from './egress-proxy.js';
 import {
   attachServerErrorGuard,
+  broadcastWebSocketSafely,
   guardProxySocket,
   listenServerSafely,
+  sendWebSocketSafely,
   spawnDetachedSafely,
 } from './emitter-lifecycle.js';
 import {
@@ -458,6 +460,13 @@ export interface HubServerOptions {
   allowLoopbackEgressForTest?: boolean;
   /** Test-only DNS lookup override on HostEgressProxy. */
   egressProxyLookupImpl?: DnsLookupFn;
+  /** Test-only hook exposing Hub control/activity WebSocket servers and client sets for fault injection. */
+  onHubWebSocketsForTest?: (ws: {
+    controlWss: WebSocketServer;
+    activityWss: WebSocketServer;
+    controlClients: Set<WebSocket>;
+    activityClients: Set<WebSocket>;
+  }) => void;
   /** Optional sink for native desktop shell control commands (`__HI0_SHELL_CMD__ ...`). */
   onShellCommand?: (line: string) => void;
   openInFinder?: (args: string[]) => Promise<void>;
@@ -832,11 +841,11 @@ export async function createHubServer(options: HubServerOptions = {}) {
 
   function broadcastControlEvent(event: HubServerEvent): void {
     const payload = JSON.stringify(event);
-    for (const client of controlClients) {
-      if (client.readyState === WebSocket.OPEN) {
-        client.send(payload);
-      }
-    }
+    broadcastWebSocketSafely(controlClients, payload, {
+      subsystem: 'hub-server',
+      operation: 'ws.control.broadcast',
+      detail: `event=${event.type}`,
+    });
     if (event.type === 'session.state' && !isExplicitPrivacyTakeoverActive(arbiter)) {
       managedAgentHostRef?.nudgeScheduler();
     }
@@ -844,11 +853,11 @@ export async function createHubServer(options: HubServerOptions = {}) {
 
   function broadcastActivityEvent(event: ActivityStreamEvent): void {
     const payload = JSON.stringify(event);
-    for (const client of activityClients) {
-      if (client.readyState === WebSocket.OPEN) {
-        client.send(payload);
-      }
-    }
+    broadcastWebSocketSafely(activityClients, payload, {
+      subsystem: 'hub-server',
+      operation: 'ws.activity.broadcast',
+      detail: `event=${event.type}`,
+    });
   }
 
   let getExternalTakeoverDeadlineAtRef: (() => number | null) | null = null;
@@ -4850,16 +4859,17 @@ export async function createHubServer(options: HubServerOptions = {}) {
       try {
         const parsed = JSON.parse(raw.toString('utf8')) as { type?: unknown; ts?: unknown };
         if (parsed && typeof parsed === 'object' && parsed.type === 'ping') {
-          if (ws.readyState === WebSocket.OPEN) {
-            ws.send(
-              JSON.stringify({
-                type: 'pong',
-                ...(typeof parsed.ts === 'number' && Number.isFinite(parsed.ts)
-                  ? { ts: parsed.ts }
-                  : {}),
-              }),
-            );
-          }
+          sendWebSocketSafely(
+            ws,
+            JSON.stringify({
+              type: 'pong',
+              ...(typeof parsed.ts === 'number' && Number.isFinite(parsed.ts)
+                ? { ts: parsed.ts }
+                : {}),
+            }),
+            { subsystem: 'hub-server', operation: 'ws.activity.reply.pong' },
+            { clients: activityClients },
+          );
         }
       } catch {
         // Ignore malformed frames on activity stream
@@ -4869,8 +4879,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
     const wsRoot = currentSpaceState.spaceDir || options.workspaceDir;
     void listOutputsWithOwners(wsRoot)
       .then((recentOutputs) => {
-        if (ws.readyState !== WebSocket.OPEN) return;
-        ws.send(
+        sendWebSocketSafely(
+          ws,
           JSON.stringify({
             type: 'activity.snapshot',
             entries: activityLog,
@@ -4880,6 +4890,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
             liveHierarchies: sessionTracker.getLiveHierarchies(),
             shellRuns: shellRuns.listRuns(),
           } satisfies ActivityStreamEvent),
+          { subsystem: 'hub-server', operation: 'ws.activity.handshake.snapshot' },
+          { clients: activityClients },
         );
       })
       .catch(() => {
@@ -4905,14 +4917,38 @@ export async function createHubServer(options: HubServerOptions = {}) {
     ws.on('error', () => {
       controlClients.delete(ws);
     });
+    ws.on('close', () => {
+      controlClients.delete(ws);
+    });
     controlClients.add(ws);
+    if (ws.readyState !== WebSocket.OPEN) {
+      sendWebSocketSafely(
+        ws,
+        '',
+        { subsystem: 'hub-server', operation: 'ws.control.handshake.state' },
+        { clients: controlClients, logWhenNotOpen: true },
+      );
+      return;
+    }
     const initialControlState = consoleBuildId
       ? { ...makeStateEvent(), consoleBuildId }
       : makeStateEvent();
-    ws.send(JSON.stringify(initialControlState));
-    const initialReadiness = makeReadinessEvent();
-    if (initialReadiness && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(initialReadiness));
+    const sentInitialState = sendWebSocketSafely(
+      ws,
+      JSON.stringify(initialControlState),
+      { subsystem: 'hub-server', operation: 'ws.control.handshake.state' },
+      { clients: controlClients, logWhenNotOpen: true },
+    );
+    if (sentInitialState) {
+      const initialReadiness = makeReadinessEvent();
+      if (initialReadiness) {
+        sendWebSocketSafely(
+          ws,
+          JSON.stringify(initialReadiness),
+          { subsystem: 'hub-server', operation: 'ws.control.handshake.readiness' },
+          { clients: controlClients, logWhenNotOpen: true },
+        );
+      }
     }
 
     ws.on('message', async (raw) => {
@@ -4920,55 +4956,59 @@ export async function createHubServer(options: HubServerOptions = {}) {
       try {
         rawObj = JSON.parse(raw.toString('utf8'));
       } catch (err) {
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(
-            JSON.stringify({
-              type: 'error',
-              message: (err as Error).message,
-            }),
-          );
-        }
+        sendWebSocketSafely(
+          ws,
+          JSON.stringify({
+            type: 'error',
+            message: (err as Error).message,
+          }),
+          { subsystem: 'hub-server', operation: 'ws.control.reply.parse-error' },
+          { clients: controlClients },
+        );
         return;
       }
       if (rawObj && typeof rawObj === 'object' && (rawObj as { type?: unknown }).type === 'ping') {
-        if (ws.readyState === WebSocket.OPEN) {
-          const ts = (rawObj as { ts?: unknown }).ts;
-          ws.send(
-            JSON.stringify({
-              type: 'pong',
-              ...(typeof ts === 'number' && Number.isFinite(ts) ? { ts } : {}),
-            }),
-          );
-        }
+        const ts = (rawObj as { ts?: unknown }).ts;
+        sendWebSocketSafely(
+          ws,
+          JSON.stringify({
+            type: 'pong',
+            ...(typeof ts === 'number' && Number.isFinite(ts) ? { ts } : {}),
+          }),
+          { subsystem: 'hub-server', operation: 'ws.control.reply.pong' },
+          { clients: controlClients },
+        );
         return;
       }
       const socketAuth = controlSocketAuth.get(ws);
       if (socketAuth?.kind === 'viewer' && !socketAuth.canControl) {
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(
-            JSON.stringify({
-              type: 'error',
-              message: 'Read-only viewer cannot send desktop control commands.',
-            }),
-          );
-        }
+        sendWebSocketSafely(
+          ws,
+          JSON.stringify({
+            type: 'error',
+            message: 'Read-only viewer cannot send desktop control commands.',
+          }),
+          { subsystem: 'hub-server', operation: 'ws.control.reply.readonly-error' },
+          { clients: controlClients },
+        );
         return;
       }
       try {
         const parsed = HubClientCommandSchema.parse(rawObj);
         if (socketAuth?.kind !== 'session' && !VIEWER_ALLOWED_CONTROL_COMMANDS.has(parsed.type)) {
-          if (ws.readyState === WebSocket.OPEN) {
-            ws.send(
-              JSON.stringify({
-                type: 'error',
-                code: 'SESSION_AUTH_REQUIRED',
-                message:
-                  parsed.type === 'session.reset'
-                    ? 'Full Hub session authentication is required to reset the session.'
-                    : 'Full Hub session authentication is required for this control command.',
-              }),
-            );
-          }
+          sendWebSocketSafely(
+            ws,
+            JSON.stringify({
+              type: 'error',
+              code: 'SESSION_AUTH_REQUIRED',
+              message:
+                parsed.type === 'session.reset'
+                  ? 'Full Hub session authentication is required to reset the session.'
+                  : 'Full Hub session authentication is required for this control command.',
+            }),
+            { subsystem: 'hub-server', operation: 'ws.control.reply.auth-error' },
+            { clients: controlClients },
+          );
           return;
         }
         if (parsed.type === 'control.takeover') {
@@ -4995,20 +5035,24 @@ export async function createHubServer(options: HubServerOptions = {}) {
           broadcastControlEvent(makeStateEvent());
         }
       } catch (err) {
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(
-            JSON.stringify({
-              type: 'error',
-              message: (err as Error).message,
-            }),
-          );
-        }
+        sendWebSocketSafely(
+          ws,
+          JSON.stringify({
+            type: 'error',
+            message: (err as Error).message,
+          }),
+          { subsystem: 'hub-server', operation: 'ws.control.reply.command-error' },
+          { clients: controlClients },
+        );
       }
     });
+  });
 
-    ws.on('close', () => {
-      controlClients.delete(ws);
-    });
+  options.onHubWebSocketsForTest?.({
+    controlWss,
+    activityWss,
+    controlClients,
+    activityClients,
   });
 
   displayWss.on('connection', (clientWs, req) => {
