@@ -62,12 +62,17 @@ export type {
   SelectProps,
   TextareaProps,
 };
+import {
+  ConfirmAlertDialog as BaseConfirmAlertDialog,
+  type ConfirmAlertDialogProps,
+} from "./a11y-primitives";
 export {
   ChromeButton,
   Combobox,
   DisclosureButton,
   InertLayer,
   useInertSubtree,
+  useViewFocusTransition,
   VisuallyHidden,
   StatusBadge,
   ToggleButton,
@@ -83,6 +88,10 @@ export {
 
 export function Button(props: ButtonProps) {
   return <BaseButton {...props} className={["arc-ui", props.className].filter(Boolean).join(" ")} />;
+}
+
+export function ConfirmAlertDialog(props: Omit<ConfirmAlertDialogProps, "ActionButton">) {
+  return <BaseConfirmAlertDialog {...props} ActionButton={Button} />;
 }
 
 export function IconButton(props: IconButtonProps) {

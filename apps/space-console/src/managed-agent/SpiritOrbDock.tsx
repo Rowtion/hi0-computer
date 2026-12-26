@@ -3064,13 +3064,13 @@ export function SpiritOrbDock({
 
       {/* Directly reuse the exact native `.hi0-spirit-capsule` (`⌘K` composer) at its standard bottom dock slot during Act 1 (`abyss`), smoothly yielding on `revealing` */}
       {(bootstrapPhase === 'abyss' || bootstrapPhase === 'revealing') && stage === 'orb' ? (
-        <div
+        <InertLayer
+          active={bootstrapPhase === 'revealing'}
           className="hi0-spirit-dock hi0-spirit-dock--abyss-capsule"
           data-stage="capsule"
           data-abyss-capsule={bootstrapPhase === 'revealing' ? 'exiting' : 'open'}
           data-hi0-theme="dark"
           style={capsuleStyle}
-          aria-hidden={bootstrapPhase === 'revealing' ? 'true' : undefined}
         >
           {showBootstrapProgressRing ? (
             <div className="hi0-spirit-bootstrap-status" role="status" aria-live="polite">
@@ -3105,7 +3105,7 @@ export function SpiritOrbDock({
               {t('onboarding.voice.continueToDesktop')}
             </ChromeButton>
           ) : null}
-        </div>
+        </InertLayer>
       ) : null}
 
       {magneticSnapTargets ? (

@@ -1,7 +1,9 @@
-import { Component, Fragment, type ErrorInfo, type ReactNode } from 'react';
+import { Component, Fragment, useEffect, useId, useRef, type ErrorInfo, type ReactNode } from 'react';
 import { t, type MessageKey, type MessageVars } from '../i18n';
 import { isStaleChunkError, requestAppReload } from '../lib/lazy-with-reload';
 import { copyTextToClipboard } from '../lib/clipboard';
+import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
+import { OverlayDialog } from './arc/dialog/overlay-dialog';
 import { OverlayDragStrip } from './OverlayDragStrip';
 
 export interface SurfaceErrorBoundaryProps {
@@ -189,7 +191,8 @@ export class SurfaceErrorBoundary extends Component<
     const isOverlay = this.props.presentation === 'overlay';
     const hasClose = typeof this.props.onClose === 'function';
 
-    const card = this.state.reloading ? (
+    const renderCard = (ids?: { titleId: string; descId: string }) =>
+      this.state.reloading ? (
       <div
         role="status"
         style={{
@@ -207,7 +210,7 @@ export class SurfaceErrorBoundary extends Component<
       </div>
     ) : (
       <div
-        role="alert"
+        role={isOverlay ? undefined : 'alert'}
         data-surface-error-boundary={this.props.surfaceName}
         style={{
           width: isOverlay ? 'min(420px, calc(100vw - 32px))' : '100%',
@@ -228,7 +231,10 @@ export class SurfaceErrorBoundary extends Component<
         }}
       >
         <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-          <strong style={{ fontSize: '13px', fontWeight: 600, color: 'var(--hi0-ink-strong, #111318)' }}>
+          <strong
+            id={ids?.titleId}
+            style={{ fontSize: '13px', fontWeight: 600, color: 'var(--hi0-ink-strong, #111318)' }}
+          >
             {this.state.isStaleChunk
               ? safeTranslate('errorBoundary.rootStaleTitle', 'Interface updated — reload required')
               : safeTranslate(
@@ -237,7 +243,10 @@ export class SurfaceErrorBoundary extends Component<
                   { surface: this.props.surfaceName },
                 )}
           </strong>
-          <span style={{ color: 'var(--hi0-ink-secondary, #525866)', lineHeight: 1.45 }}>
+          <span
+            id={ids?.descId}
+            style={{ color: 'var(--hi0-ink-secondary, #525866)', lineHeight: 1.45 }}
+          >
             {hasClose
               ? safeTranslate(
                   'errorBoundary.surfaceHint',
@@ -374,20 +383,12 @@ export class SurfaceErrorBoundary extends Component<
 
     if (isOverlay) {
       return (
-        <div
-          style={{
-            position: 'fixed',
-            inset: 0,
-            zIndex: 'var(--z-overlay-error-recovery, 6050)' as unknown as number,
-            display: 'grid',
-            placeItems: 'center',
-            padding: '24px',
-            background: 'rgba(17, 19, 24, 0.32)',
-          }}
-        >
-          <OverlayDragStrip zIndex={6051} />
-          {card}
-        </div>
+        <OverlayErrorDialog
+          hasClose={hasClose}
+          onClose={hasClose ? this.handleClose : undefined}
+          isReloading={this.state.reloading}
+          renderCard={renderCard}
+        />
       );
     }
 
@@ -403,8 +404,140 @@ export class SurfaceErrorBoundary extends Component<
           boxSizing: 'border-box',
         }}
       >
-        {card}
+        {renderCard()}
       </div>
     );
   }
+}
+
+const OVERLAY_BACKDROP_STYLE = {
+  position: 'fixed' as const,
+  inset: 0,
+  zIndex: 'var(--z-overlay-error-recovery, 6050)' as unknown as number,
+  display: 'grid',
+  placeItems: 'center',
+  padding: '24px',
+  background: 'rgba(17, 19, 24, 0.32)',
+};
+
+class OverlayDialogFallbackBoundary extends Component<
+  { fallback: ReactNode; children: ReactNode },
+  { failed: boolean }
+> {
+  override state = { failed: false };
+
+  static getDerivedStateFromError(): { failed: boolean } {
+    return { failed: true };
+  }
+
+  override componentDidCatch(error: Error): void {
+    console.error('[hi0-surface-boundary:overlay-dialog-fallback]', error);
+  }
+
+  override render(): ReactNode {
+    if (this.state.failed) {
+      return this.props.fallback;
+    }
+    return this.props.children;
+  }
+}
+
+interface OverlayErrorDialogProps {
+  hasClose: boolean;
+  onClose?: () => void;
+  isReloading: boolean;
+  renderCard: (ids: { titleId: string; descId: string }) => ReactNode;
+}
+
+function OverlayErrorDialog({
+  hasClose,
+  onClose,
+  isReloading,
+  renderCard,
+}: OverlayErrorDialogProps) {
+  const reactId = useId();
+  const titleId = `hi0-surface-err-title-${reactId}`;
+  const descId = `hi0-surface-err-desc-${reactId}`;
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const capturedFocusRef = useRef(false);
+
+  if (!capturedFocusRef.current) {
+    capturedFocusRef.current = true;
+    const active = typeof document !== 'undefined' ? document.activeElement : null;
+    previousFocusRef.current =
+      typeof HTMLElement !== 'undefined' &&
+      active instanceof HTMLElement &&
+      active !== document.body &&
+      active !== document.documentElement
+        ? active
+        : null;
+  }
+
+  useEffect(() => {
+    return () => {
+      const target = previousFocusRef.current;
+      previousFocusRef.current = null;
+      if (!target || !target.isConnected) return;
+      const restore = () => {
+        if (target.isConnected) {
+          target.focus({ preventScroll: true });
+        }
+      };
+      restore();
+      if (typeof window !== 'undefined') {
+        window.requestAnimationFrame(restore);
+      }
+    };
+  }, []);
+
+  useEscapeLayer(hasClose, ESCAPE_LAYER_PRIORITY.OVERLAY_ERROR_RECOVERY, () => {
+    onClose?.();
+    return true;
+  });
+
+  const card = renderCard({ titleId, descId });
+  const plainFallback = (
+    <div
+      role={isReloading ? 'status' : 'alertdialog'}
+      aria-modal={isReloading ? undefined : 'true'}
+      aria-labelledby={isReloading ? undefined : titleId}
+      aria-describedby={isReloading ? undefined : descId}
+      style={OVERLAY_BACKDROP_STYLE}
+    >
+      <OverlayDragStrip zIndex={6051} />
+      {card}
+    </div>
+  );
+
+  return (
+    <OverlayDialogFallbackBoundary fallback={plainFallback}>
+      <OverlayDialog
+        open
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen && hasClose) {
+            onClose?.();
+          }
+        }}
+        role={isReloading ? 'status' : 'alertdialog'}
+        aria-labelledby={isReloading ? undefined : titleId}
+        aria-describedby={isReloading ? undefined : descId}
+        returnFocusRef={previousFocusRef}
+        onEscapeKeyDown={(ev) => {
+          ev.preventDefault();
+        }}
+        onPointerDownOutside={(ev) => {
+          ev.preventDefault();
+        }}
+        onInteractOutside={(ev) => {
+          ev.preventDefault();
+        }}
+        asChild
+      >
+        <div style={OVERLAY_BACKDROP_STYLE}>
+          <OverlayDragStrip zIndex={6051} />
+          {card}
+        </div>
+      </OverlayDialog>
+    </OverlayDialogFallbackBoundary>
+  );
 }

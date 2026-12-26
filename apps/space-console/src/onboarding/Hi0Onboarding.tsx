@@ -52,11 +52,13 @@ import {
   Badge,
   Button,
   ChromeButton,
+  InertLayer,
   Input,
   OverlayDialog,
   PasswordField,
   Select,
   useLiveAnnouncer,
+  useViewFocusTransition,
 } from '../ui';
 import {
   BUILTIN_AGENT_META,
@@ -2312,6 +2314,16 @@ export function Hi0Onboarding({
       ? t('onboarding.os.ctaRetry')
       : t('onboarding.os.ctaStart');
 
+  const onboardingMainRef = useRef<HTMLElement | null>(null);
+  const onboardingHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const activeViewKey = `${showAct0KeyGate ? 'gate' : isReady ? 'ready' : 'boot'}:${setupStep}`;
+  useViewFocusTransition({
+    active: open,
+    viewKey: activeViewKey,
+    targetRef: onboardingHeadingRef,
+    fallbackRef: onboardingMainRef,
+  });
+
   return (
     <OverlayDialog
       open={open}
@@ -2463,8 +2475,15 @@ export function Hi0Onboarding({
       </header>
 
       {/* Center Stage */}
-      <main id="hi0-onboarding-main" className="hi0-os-ob__center" tabIndex={-1}>
-        <h1 className="hi0-os-ob__title">{headingText}</h1>
+      <main
+        id="hi0-onboarding-main"
+        ref={onboardingMainRef}
+        className="hi0-os-ob__center"
+        tabIndex={-1}
+      >
+        <h1 ref={onboardingHeadingRef} className="hi0-os-ob__title" tabIndex={-1}>
+          {headingText}
+        </h1>
         <p className="hi0-os-ob__subtitle">{subtitleText}</p>
 
         <div
@@ -2790,7 +2809,11 @@ export function Hi0Onboarding({
                           <span className="hi0-os-ob__row-sub">{row0Sub}</span>
                         </div>
 
-                        <div className="hi0-os-ob__inline-wrap" data-open={needsEngineRecovery}>
+                        <InertLayer
+                          active={!needsEngineRecovery}
+                          className="hi0-os-ob__inline-wrap"
+                          data-open={needsEngineRecovery}
+                        >
                           <div className="hi0-os-ob__inline-inner">
                             <div className="hi0-os-ob__inline-box">
                               <p className="hi0-os-ob__inline-desc">
@@ -2830,7 +2853,7 @@ export function Hi0Onboarding({
                               </div>
                             </div>
                           </div>
-                        </div>
+                        </InertLayer>
                       </div>
                     </div>
 
