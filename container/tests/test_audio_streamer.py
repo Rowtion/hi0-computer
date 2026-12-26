@@ -775,8 +775,257 @@ class AudioStreamerTests(unittest.TestCase):
                     stream.read(3840)
                 elapsed = time.monotonic() - t0
                 self.assertLess(elapsed, 1.5)
+
+                buf = bytearray(3840)
+                t1 = time.monotonic()
+                with self.assertRaises(TimeoutError):
+                    stream.readinto(buf)
+                self.assertLess(time.monotonic() - t1, 1.5)
             finally:
                 stream.close()
+
+    def test_pipewire_capture_stream_reuses_selector_across_reads(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fake_pw_cat = os.path.join(tmpdir, "fake-pw-cat")
+            with open(fake_pw_cat, "w", encoding="utf-8") as f:
+                f.write(
+                    f"#!{sys.executable}\n"
+                    "import os, sys\n"
+                    "fd = sys.stdout.fileno()\n"
+                    "os.write(fd, b'\\x01\\x02' * 1920)\n"
+                    "os.write(fd, b'\\x03\\x04' * 1920)\n"
+                    "os.write(fd, b'\\x05\\x06' * 1920)\n"
+                    "os.write(fd, b'\\x07\\x08' * 60)\n"
+                )
+            os.chmod(fake_pw_cat, 0o755)
+
+            orig_selector = audio_streamer.selectors.DefaultSelector
+            with mock.patch.object(
+                audio_streamer.selectors,
+                "DefaultSelector",
+                wraps=orig_selector,
+            ) as selector_spy:
+                stream = audio_streamer.PipeWireCaptureStream(
+                    pw_cat_bin=fake_pw_cat,
+                    read_timeout=2.0,
+                )
+                try:
+                    self.assertEqual(selector_spy.call_count, 1)
+                    first = stream.read(3840)
+                    self.assertEqual(first, b"\x01\x02" * 1920)
+
+                    buf = bytearray(3840)
+                    view = memoryview(buf)
+                    try:
+                        self.assertEqual(stream.readinto(view), 3840)
+                        self.assertEqual(bytes(buf), b"\x03\x04" * 1920)
+
+                        self.assertEqual(stream.readinto(view), 3840)
+                        self.assertEqual(bytes(buf), b"\x05\x06" * 1920)
+
+                        short_n = stream.readinto(view)
+                        self.assertEqual(short_n, 120)
+                        self.assertEqual(bytes(buf[:short_n]), b"\x07\x08" * 60)
+
+                        self.assertEqual(stream.readinto(view), 0)
+                        self.assertEqual(stream.read(3840), b"")
+                    finally:
+                        view.release()
+                    self.assertEqual(selector_spy.call_count, 1)
+                finally:
+                    stream.close()
+                self.assertIsNone(stream._selector)
+                self.assertEqual(stream.read(3840), b"")
+                self.assertEqual(stream.readinto(bytearray(3840)), 0)
+
+    def test_pipewire_capture_stream_concurrent_close_unblocks_readinto(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fake_pw_cat = os.path.join(tmpdir, "fake-pw-cat")
+            with open(fake_pw_cat, "w", encoding="utf-8") as f:
+                f.write(f"#!{sys.executable}\nimport time\ntime.sleep(10)\n")
+            os.chmod(fake_pw_cat, 0o755)
+
+            stream = audio_streamer.PipeWireCaptureStream(
+                pw_cat_bin=fake_pw_cat,
+                read_timeout=2.0,
+            )
+            results: list[int] = []
+            errors: list[Exception] = []
+            started = threading.Event()
+
+            def _reader() -> None:
+                started.set()
+                try:
+                    results.append(stream.readinto(bytearray(3840)))
+                except (TimeoutError, OSError, ValueError, RuntimeError) as exc:
+                    errors.append(exc)
+
+            thread = threading.Thread(target=_reader, daemon=True)
+            t0 = time.monotonic()
+            thread.start()
+            self.assertTrue(started.wait(timeout=1.0))
+            time.sleep(0.05)
+            stream.close()
+            thread.join(timeout=1.5)
+            elapsed = time.monotonic() - t0
+
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(errors, [])
+            self.assertEqual(results, [0])
+            self.assertLess(elapsed, 1.0)
+
+    def test_libopus_encoder_accepts_bytearray_and_memoryview(self) -> None:
+        class _FakeLib:
+            def __init__(self) -> None:
+                self.seen_in_ptrs: list[int] = []
+                self.seen_bytes: list[bytes] = []
+                self.opus_encoder_create = mock.Mock(return_value=0x1234)
+                self.opus_encoder_destroy = mock.Mock()
+                self.opus_encoder_ctl = mock.Mock(return_value=0)
+                self.opus_encode = mock.Mock(side_effect=self._encode)
+
+            def _encode(
+                self,
+                _state: int,
+                in_buf: ctypes.Array[ctypes.c_char],
+                frame_size: int,
+                out_buf: ctypes.Array[ctypes.c_ubyte],
+                _max_out: int,
+            ) -> int:
+                self.seen_in_ptrs.append(ctypes.addressof(in_buf))
+                self.seen_bytes.append(ctypes.string_at(in_buf, frame_size * 4))
+                out_buf[0] = 0xDE
+                out_buf[1] = 0xAD
+                out_buf[2] = 0xBE
+                return 3
+
+        fake_lib = _FakeLib()
+        with (
+            mock.patch.object(ctypes, "CDLL", return_value=fake_lib),
+            mock.patch.object(
+                ctypes,
+                "create_string_buffer",
+                wraps=ctypes.create_string_buffer,
+            ) as create_buf_spy,
+        ):
+            enc = audio_streamer.LibOpusEncoder(sample_rate=48000, channels=2)
+            try:
+                pcm_ba = bytearray(b"\x11\x22" * 1920)
+                pcm_mv_buf = bytearray(b"\x33\x44" * 1920)
+                pcm_short_buf = bytearray(b"\x55\x66" * 16)
+                with (
+                    memoryview(pcm_mv_buf) as full_mv,
+                    memoryview(pcm_short_buf) as short_mv,
+                ):
+                    self.assertEqual(enc.encode(pcm_ba, 960), b"\xde\xad\xbe")
+                    self.assertEqual(enc.encode(full_mv, 960), b"\xde\xad\xbe")
+                    self.assertEqual(enc.encode(short_mv, 960), b"\xde\xad\xbe")
+                self.assertEqual(create_buf_spy.call_count, 1)
+                self.assertEqual(len(set(fake_lib.seen_in_ptrs)), 1)
+                self.assertEqual(fake_lib.seen_bytes[0], bytes(pcm_ba))
+                self.assertEqual(fake_lib.seen_bytes[1], bytes(pcm_mv_buf))
+                self.assertEqual(
+                    fake_lib.seen_bytes[2],
+                    bytes(pcm_short_buf) + b"\x00" * (3840 - len(pcm_short_buf)),
+                )
+            finally:
+                enc.close()
+
+    def test_capture_loop_reuses_readinto_buffer_and_zero_pads_short_final_frame(
+        self,
+    ) -> None:
+        full_frame = b"\x01\x02" * 1920
+        short_frame = b"\x03\x04" * 5
+        seen_buf_ids: list[int] = []
+        read_called = False
+        encoded_inputs: list[bytes] = []
+
+        class _ReadintoCapture:
+            def __init__(self) -> None:
+                self._frames = [full_frame, short_frame]
+                self._idx = 0
+                self._stop = threading.Event()
+
+            def read(self, _size: int) -> bytes:
+                nonlocal read_called
+                read_called = True
+                return b""
+
+            def readinto(self, view: memoryview) -> int:
+                if self._stop.is_set():
+                    return 0
+                if self._idx < len(self._frames):
+                    data = self._frames[self._idx]
+                    self._idx += 1
+                    seen_buf_ids.append(id(view.obj))
+                    view[: len(data)] = data
+                    return len(data)
+                self._stop.wait(timeout=2.0)
+                return 0
+
+            def close(self) -> None:
+                self._stop.set()
+
+        class _FakeLib:
+            def __init__(self) -> None:
+                self.opus_encoder_create = mock.Mock(return_value=0x1234)
+                self.opus_encoder_destroy = mock.Mock()
+                self.opus_encoder_ctl = mock.Mock(return_value=0)
+                self.opus_encode = mock.Mock(side_effect=self._encode)
+
+            def _encode(
+                self,
+                _state: int,
+                in_buf: ctypes.Array[ctypes.c_char],
+                frame_size: int,
+                out_buf: ctypes.Array[ctypes.c_ubyte],
+                _max_out: int,
+            ) -> int:
+                encoded_inputs.append(ctypes.string_at(in_buf, frame_size * 4))
+                out_buf[0] = 0xCA
+                out_buf[1] = 0xFE
+                return 2
+
+        fake_lib = _FakeLib()
+        with mock.patch.object(ctypes, "CDLL", return_value=fake_lib):
+            streamer = audio_streamer.DesktopAudioStreamer(
+                host="127.0.0.1",
+                port=0,
+                encoder_factory=lambda: audio_streamer.LibOpusEncoder(
+                    sample_rate=48000, channels=2
+                ),
+                capture_factory=_ReadintoCapture,
+            )
+            accept_thread = streamer.start_background()
+            try:
+                sock, ws_buf = _ws_connect(streamer.bound_port)
+                try:
+                    sock.settimeout(3.0)
+                    op, _cfg = _ws_read_frame(sock, ws_buf)
+                    self.assertEqual(op, 0x01)
+
+                    for _ in range(2):
+                        bin_op, bin_payload = _ws_read_frame(sock, ws_buf)
+                        self.assertEqual(bin_op, 0x02)
+                        _v, _ch, _c, _f, _seq, _ts, opus_bytes = (
+                            audio_streamer.unpack_audio_frame(bin_payload)
+                        )
+                        self.assertEqual(opus_bytes, b"\xca\xfe")
+                finally:
+                    sock.close()
+            finally:
+                streamer.request_shutdown()
+                accept_thread.join(timeout=2.0)
+
+        self.assertFalse(read_called)
+        self.assertEqual(len(seen_buf_ids), 2)
+        self.assertEqual(len(set(seen_buf_ids)), 1)
+        self.assertEqual(len(encoded_inputs), 2)
+        self.assertEqual(encoded_inputs[0], full_frame)
+        self.assertEqual(
+            encoded_inputs[1],
+            short_frame + b"\x00" * (3840 - len(short_frame)),
+        )
 
     def test_start_background_is_non_blocking_and_retries_sink_setup_async(
         self,
