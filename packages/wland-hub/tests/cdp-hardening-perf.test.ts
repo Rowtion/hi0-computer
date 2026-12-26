@@ -1185,6 +1185,7 @@ type FakeDomEl = {
   href?: string;
   value?: string;
   labels?: FakeDomEl[];
+  firstElementChild?: FakeDomEl | null;
   closest?: (sel: string) => FakeDomEl | null;
   querySelector?: (sel: string) => FakeDomEl | null;
   previousElementSibling?: FakeDomEl | null;
@@ -1229,6 +1230,8 @@ function makeFakeEl(opts: {
   href?: string;
   value?: string;
   labels?: FakeDomEl[];
+  onLabelsRead?: () => void;
+  firstElementChild?: FakeDomEl | null;
   closest?: (sel: string) => FakeDomEl | null;
   querySelector?: (sel: string) => FakeDomEl | null;
   previousElementSibling?: FakeDomEl | null;
@@ -1256,7 +1259,8 @@ function makeFakeEl(opts: {
     ...(opts.contentDocument ? { contentDocument: opts.contentDocument } : {}),
     ...(opts.href !== undefined ? { href: opts.href } : {}),
     ...(opts.value !== undefined ? { value: opts.value } : {}),
-    ...(opts.labels !== undefined ? { labels: opts.labels } : {}),
+    ...(!opts.onLabelsRead && opts.labels !== undefined ? { labels: opts.labels } : {}),
+    ...(opts.firstElementChild !== undefined ? { firstElementChild: opts.firstElementChild } : {}),
     ...(opts.closest !== undefined ? { closest: opts.closest } : {}),
     ...(opts.querySelector !== undefined ? { querySelector: opts.querySelector } : {}),
     ...(opts.previousElementSibling !== undefined ? { previousElementSibling: opts.previousElementSibling } : {}),
@@ -1279,6 +1283,16 @@ function makeFakeEl(opts: {
       return innerTextVal;
     },
   };
+  if (opts.onLabelsRead) {
+    Object.defineProperty(el, 'labels', {
+      enumerable: true,
+      configurable: true,
+      get() {
+        opts.onLabelsRead?.();
+        return opts.labels ?? [];
+      },
+    });
+  }
   return el;
 }
 
@@ -2758,6 +2772,290 @@ test('OBSERVE_EXPRESSION query pre-filter preserves parity for implicit roles, m
 
   const rawSecretRes = runObserveInProcess(topDoc, fakeWindow, 's-sec', 60, 'SuperSecret123');
   assert.equal(rawSecretRes.nodes.length, 0);
+});
+
+test('OBSERVE_EXPRESSION pre-filter short-circuits label and slot DOM queries on non-matching entries while preserving whitespace aria-label fallback and shadow slots', () => {
+  const topDoc = makeFakeRoot({});
+
+  let ariaLabelledLabelsReads = 0;
+  let ariaLabelledClosestCalls = 0;
+  let ariaLabelledSlotQueries = 0;
+  let ariaLabelledRectReads = 0;
+
+  const ariaLabelledBtn = makeFakeEl({
+    tagName: 'button',
+    attrs: { 'aria-label': 'Export CSV' },
+    textContent: 'Export',
+    firstElementChild: null,
+    labels: [
+      makeFakeEl({
+        tagName: 'label',
+        textContent: 'Hidden Label Text',
+        ownerDocument: topDoc,
+      }),
+    ],
+    onLabelsRead: () => {
+      ariaLabelledLabelsReads += 1;
+    },
+    closest: (sel: string) => {
+      if (sel === 'label') ariaLabelledClosestCalls += 1;
+      return null;
+    },
+    querySelector: (sel: string) => {
+      if (sel === 'slot') ariaLabelledSlotQueries += 1;
+      return null;
+    },
+    onRectRead: () => {
+      ariaLabelledRectReads += 1;
+    },
+    ownerDocument: topDoc,
+  });
+
+  // Leaf element without aria-label: still skips querySelector('slot') when firstElementChild is null
+  let leafSlotQueries = 0;
+  let leafRectReads = 0;
+  const leafLink = makeFakeEl({
+    tagName: 'a',
+    href: 'https://example.test/docs',
+    attrs: { href: 'https://example.test/docs' },
+    textContent: 'Documentation',
+    firstElementChild: null,
+    querySelector: (sel: string) => {
+      if (sel === 'slot') leafSlotQueries += 1;
+      return null;
+    },
+    onRectRead: () => {
+      leafRectReads += 1;
+    },
+    ownerDocument: topDoc,
+  });
+
+  // Whitespace-only aria-label must NOT short-circuit el.labels or el.closest('label')
+  let wsForLabelsReads = 0;
+  const wsForLabelEl = makeFakeEl({
+    tagName: 'label',
+    textContent: 'Billing Address',
+    ownerDocument: topDoc,
+  });
+  const wsForLabelInput = makeFakeEl({
+    tagName: 'input',
+    attrs: { type: 'text', 'aria-label': '   \t\n ' },
+    textContent: '',
+    firstElementChild: null,
+    labels: [wsForLabelEl],
+    onLabelsRead: () => {
+      wsForLabelsReads += 1;
+    },
+    ownerDocument: topDoc,
+  });
+
+  let wsWrapClosestCalls = 0;
+  const wsWrapLabelEl = makeFakeEl({
+    tagName: 'label',
+    textContent: 'Enable Notifications',
+    ownerDocument: topDoc,
+  });
+  const wsWrapCheckbox = makeFakeEl({
+    tagName: 'input',
+    attrs: { type: 'checkbox', 'aria-label': '   ' },
+    textContent: '',
+    firstElementChild: null,
+    closest: (sel: string) => {
+      if (sel === 'label') {
+        wsWrapClosestCalls += 1;
+        return wsWrapLabelEl;
+      }
+      return null;
+    },
+    ownerDocument: topDoc,
+  });
+
+  // Non-leaf element with a light-DOM <slot> must still querySelector('slot') and bypass pre-filter
+  let lightSlotQueries = 0;
+  const slotChild = makeFakeEl({
+    tagName: 'slot',
+    textContent: '',
+    ownerDocument: topDoc,
+  });
+  const slottedBtn = makeFakeEl({
+    tagName: 'button',
+    textContent: '',
+    innerText: 'Slotted Confirm',
+    firstElementChild: slotChild,
+    querySelector: (sel: string) => {
+      if (sel === 'slot') {
+        lightSlotQueries += 1;
+        return slotChild;
+      }
+      return null;
+    },
+    ownerDocument: topDoc,
+  });
+
+  // Shadow-DOM slot must bypass pre-filter even when firstElementChild is null and aria-label is non-empty
+  let shadowSlotQueries = 0;
+  const shadowSlotEl = makeFakeEl({
+    tagName: 'slot',
+    textContent: '',
+    ownerDocument: topDoc,
+  });
+  const shadowRoot = makeFakeRoot({ ownerDocument: topDoc });
+  shadowRoot.querySelector = (sel: string) => {
+    if (sel === 'slot') {
+      shadowSlotQueries += 1;
+      return shadowSlotEl;
+    }
+    return null;
+  };
+  const shadowHostBtn = makeFakeEl({
+    tagName: 'button',
+    attrs: { 'aria-label': 'Host Action' },
+    textContent: '',
+    innerText: 'Projected Shadow Action',
+    firstElementChild: null,
+    shadowRoot,
+    ownerDocument: topDoc,
+  });
+
+  const interactive = [
+    ariaLabelledBtn,
+    leafLink,
+    wsForLabelInput,
+    wsWrapCheckbox,
+    slottedBtn,
+    shadowHostBtn,
+  ];
+  topDoc.querySelectorAll = (sel: string) => {
+    if (sel === '*') {
+      topDoc.starQueryCount += 1;
+      return interactive;
+    }
+    if (sel === 'p,span,div,li,td,th,label,h4,h5,h6') {
+      return [];
+    }
+    return interactive;
+  };
+
+  const fakeWindow: Record<string, unknown> = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    getComputedStyle: topDoc.defaultView!.getComputedStyle,
+  };
+
+  // Non-matching query: aria-labelled leaf skips labels, closest('label'), querySelector('slot'), and rect reads
+  const missRes = runObserveInProcess(topDoc, fakeWindow, 's-sc-miss', 60, 'NonExistentQuery');
+  assert.equal(missRes.nodes.length, 0);
+  assert.equal(ariaLabelledLabelsReads, 0);
+  assert.equal(ariaLabelledClosestCalls, 0);
+  assert.equal(ariaLabelledSlotQueries, 0);
+  assert.equal(ariaLabelledRectReads, 0);
+  assert.equal(leafSlotQueries, 0);
+  assert.equal(leafRectReads, 0);
+  assert.ok(wsForLabelsReads > 0);
+  assert.ok(wsWrapClosestCalls > 0);
+  assert.ok(lightSlotQueries > 0);
+  assert.ok(shadowSlotQueries > 0);
+
+  // Matching aria-label succeeds without consulting overridden label text
+  ariaLabelledLabelsReads = 0;
+  ariaLabelledClosestCalls = 0;
+  ariaLabelledSlotQueries = 0;
+  const ariaMatch = runObserveInProcess(topDoc, fakeWindow, 's-sc-aria', 60, 'button export csv');
+  assert.deepEqual(ariaMatch.nodes.map((n) => n.name), ['Export CSV']);
+  assert.equal(ariaLabelledLabelsReads, 0);
+  assert.equal(ariaLabelledClosestCalls, 0);
+  assert.equal(ariaLabelledSlotQueries, 0);
+
+  // Overridden <label> text does not match when non-empty aria-label takes precedence
+  const overriddenLabelRes = runObserveInProcess(topDoc, fakeWindow, 's-sc-overridden', 60, 'Hidden Label Text');
+  assert.equal(overriddenLabelRes.nodes.length, 0);
+
+  // Whitespace-only aria-label falls back to el.labels and el.closest('label')
+  const wsForRes = runObserveInProcess(topDoc, fakeWindow, 's-sc-ws-for', 60, 'billing address');
+  assert.deepEqual(wsForRes.nodes.map((n) => n.name), ['Billing Address']);
+
+  const wsWrapRes = runObserveInProcess(topDoc, fakeWindow, 's-sc-ws-wrap', 60, 'checkbox enable notifications');
+  assert.deepEqual(wsWrapRes.nodes.map((n) => n.name), ['Enable Notifications']);
+
+  // Light-DOM and shadow-DOM slotted buttons bypass pre-filter and match innerText
+  const lightSlotRes = runObserveInProcess(topDoc, fakeWindow, 's-sc-light-slot', 60, 'slotted confirm');
+  assert.deepEqual(lightSlotRes.nodes.map((n) => n.text), ['Slotted Confirm']);
+
+  const shadowSlotRes = runObserveInProcess(topDoc, fakeWindow, 's-sc-shadow-slot', 60, 'projected shadow action');
+  assert.deepEqual(shadowSlotRes.nodes.map((n) => n.text), ['Projected Shadow Action']);
+});
+
+test('OBSERVE_EXPRESSION concatenated quickHay preserves multi-token boundary matches across fields', () => {
+  const topDoc = makeFakeRoot({});
+
+  const multiFieldInput = makeFakeEl({
+    tagName: 'input',
+    id: 'promo-id',
+    attrs: {
+      type: 'text',
+      'aria-label': 'Coupon',
+      placeholder: 'EnterCode',
+      title: 'DiscountField',
+      name: 'voucher_field',
+    },
+    value: 'SAVE20',
+    textContent: '',
+    firstElementChild: null,
+    ownerDocument: topDoc,
+  });
+
+  const multiFieldLink = makeFakeEl({
+    tagName: 'a',
+    id: 'invoice-link',
+    href: 'https://example.test/orders/42',
+    attrs: {
+      href: '/orders/42',
+      title: 'OrderSummary',
+    },
+    textContent: 'DownloadPDF',
+    firstElementChild: null,
+    ownerDocument: topDoc,
+  });
+
+  const interactive = [multiFieldInput, multiFieldLink];
+  topDoc.querySelectorAll = (sel: string) => {
+    if (sel === '*') {
+      topDoc.starQueryCount += 1;
+      return interactive;
+    }
+    if (sel === 'p,span,div,li,td,th,label,h4,h5,h6') {
+      return [];
+    }
+    return interactive;
+  };
+
+  const fakeWindow: Record<string, unknown> = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    getComputedStyle: topDoc.defaultView!.getComputedStyle,
+  };
+
+  // Multi-token across role + aria-label + value + name
+  const inputMatch = runObserveInProcess(topDoc, fakeWindow, 's-qh-1', 60, 'input coupon save20 voucher_field');
+  assert.deepEqual(inputMatch.nodes.map((n) => ({ name: n.name, value: n.value })), [
+    { name: 'Coupon', value: 'SAVE20' },
+  ]);
+
+  // Multi-token across role + title + textContent + href
+  const linkMatch = runObserveInProcess(
+    topDoc,
+    fakeWindow,
+    's-qh-2',
+    60,
+    'link ordersummary downloadpdf https://example.test/orders/42',
+  );
+  assert.deepEqual(linkMatch.nodes.map((n) => ({ name: n.name, text: n.text, href: n.href })), [
+    { name: 'OrderSummary', text: 'DownloadPDF', href: 'https://example.test/orders/42' },
+  ]);
+
+  // Adjacent fields must be space-separated so boundary concatenation does not create false tokens
+  const gluedTokens = runObserveInProcess(topDoc, fakeWindow, 's-qh-3', 60, 'inputcoupon');
+  assert.equal(gluedTokens.nodes.length, 0);
 });
 
 test('all migrated CDP helper keys are deterministic, distinct, version on source changes, and preserve thin wrappers', () => {
