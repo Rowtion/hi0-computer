@@ -273,5 +273,8 @@
   "errors.api.uninstallInProgress": "卸载正在进行中，请等待当前操作完成。",
   "errors.api.uninstallConfirmRequired": "请先确认卸载选项后再继续。",
   "errors.api.uninstallPartialFailure": "部分组件未能清理完成，请关闭相关应用后重试。",
-  "errors.api.uninstallFailed": "卸载未能完成，请重试。"
+  "errors.api.uninstallFailed": "卸载未能完成，请重试。",
+  "errors.managed.contentBlocked": "本次请求触发了模型安全过滤器（偶尔会对正常的科研、代码或安全类问题误判），请换一种表述再试。",
+  "errors.managed.contextOverflow": "当前上下文超出模型上限，已自动精简历史上下文，请再试一次。",
+  "errors.managed.providerRefused": "模型服务拒绝了本次请求，请稍后重试或换一种表述。"
 }

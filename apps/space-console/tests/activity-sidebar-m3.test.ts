@@ -2105,3 +2105,156 @@ test('ActivitySidebar merges multi-turn historical phases chronologically so ear
     'write_file step should register clickable QuickLook output sibling',
   );
 });
+
+test('selectActivityTaskCards splits multiple substantive task turns inside a single continuous personal agent stream into distinct cards while ignoring trivial chat turns', async () => {
+  const { selectActivityTaskCards } = await import('../src/managed-agent/activity-sidebar-store');
+  const now = 1_798_270_900_000;
+
+  const mainSession: ManagedSessionSummary = {
+    id: 'wrun_main_personal_stream',
+    agentId: 'default-operator',
+    title: '帮我打开浏览器访问 Hacker News',
+    status: 'idle',
+    provider: 'gemini',
+    model: 'gemini-4-neon',
+    createdAt: now - 3 * 3600_000,
+    updatedAt: now - 60_000,
+  };
+
+  const detail: ManagedSessionDetail = {
+    ...mainSession,
+    messages: [
+      // Turn 1: HN browse + write_file (substantive)
+      {
+        id: 'm_u1',
+        sessionId: mainSession.id,
+        role: 'user',
+        text: '帮我打开浏览器访问 https://news.ycombinator.com 并保存 hn-top3.md',
+        mode: 'prompt',
+        createdAt: now - 3 * 3600_000,
+      },
+      {
+        id: 'm_a1',
+        sessionId: mainSession.id,
+        role: 'assistant',
+        text: '已保存 hn-top3.md',
+        toolTraces: [
+          {
+            callId: 'call_hn_1',
+            toolName: 'hi0_execute',
+            status: 'completed',
+            startedAt: now - 3 * 3600_000 + 1_000,
+            endedAt: now - 3 * 3600_000 + 3_000,
+          },
+          {
+            callId: 'call_hn_2',
+            toolName: 'write_file',
+            outputPreview: 'Wrote /workspace/hn-top3.md (1200 bytes, 20 lines).',
+            status: 'completed',
+            startedAt: now - 3 * 3600_000 + 4_000,
+            endedAt: now - 3 * 3600_000 + 4_050,
+          },
+        ],
+        createdAt: now - 3 * 3600_000 + 5_000,
+      },
+      // Turn 2: Pure short chat question with 0 tools and 0 outputs (should be excluded)
+      {
+        id: 'm_u2',
+        sessionId: mainSession.id,
+        role: 'user',
+        text: '请用一句话回答：Hi0 v0.4.0 状态如何？',
+        mode: 'prompt',
+        createdAt: now - 2 * 3600_000,
+      },
+      {
+        id: 'm_a2',
+        sessionId: mainSession.id,
+        role: 'assistant',
+        text: 'Hi0 v0.4.0 当前运行正常。',
+        createdAt: now - 2 * 3600_000 + 2_000,
+      },
+      // Turn 3: Artifact publish / HTML demo (substantive)
+      {
+        id: 'm_u3',
+        sessionId: mainSession.id,
+        role: 'user',
+        text: '帮我做一个肺腺癌公共数据集的转录组差异分析',
+        mode: 'prompt',
+        createdAt: now - 120_000,
+      },
+      {
+        id: 'm_a3',
+        sessionId: mainSession.id,
+        role: 'assistant',
+        text: '已完成差异分析并生成交互报告。',
+        toolTraces: [
+          {
+            callId: 'call_luad_1',
+            toolName: 'hi0_artifact_publish',
+            inputPreview: '{"filePath":"out/luad-deg-report.html","title":"LUAD DEG Report"}',
+            outputPreview: 'Published /workspace/out/luad-deg-report.html',
+            status: 'completed',
+            startedAt: now - 90_000,
+            endedAt: now - 60_000,
+          },
+        ],
+        createdAt: now - 60_000,
+      },
+    ],
+  };
+
+  const cards = selectActivityTaskCards({
+    sessions: [mainSession],
+    sessionDetails: { [mainSession.id]: detail },
+    liveHierarchies: [],
+    activityEntries: [],
+    outputs: [
+      {
+        name: 'hn-top3.md',
+        path: 'hn-top3.md',
+        area: 'user',
+        size: 1200,
+        mtimeMs: now - 3 * 3600_000 + 4_050,
+        isDirectory: false,
+        sessionId: mainSession.id,
+      },
+      {
+        name: 'luad-deg-report.html',
+        path: 'out/luad-deg-report.html',
+        area: 'out',
+        size: 8400,
+        mtimeMs: now - 60_000,
+        isDirectory: false,
+        sessionId: mainSession.id,
+      },
+    ],
+    scheduledTasks: [],
+    locale: 'zh-Hans',
+    fallbackUntitled: '未命名任务',
+    defaultAgentLabel: 'Hi0',
+    thinkingLabel: '思考中',
+    completedStepLabel: '已完成',
+    nowMs: now,
+  });
+
+  // 2 substantive turns -> 2 independent task cards (trivial chat turn excluded!)
+  assert.equal(cards.length, 2);
+
+  // Newest card retains `managed:${sessionId}` for deep links & carries its own title/output
+  assert.equal(cards[0]!.key, `managed:${mainSession.id}`);
+  assert.equal(cards[0]!.sessionId, mainSession.id);
+  assert.match(cards[0]!.title, /肺腺癌公共数据集/);
+  assert.deepEqual(
+    cards[0]!.outputs.map((o) => o.path),
+    ['out/luad-deg-report.html'],
+  );
+
+  // Earlier substantive turn gets its own card with its own title & output
+  assert.equal(cards[1]!.key, `managed:${mainSession.id}:turn:m_u1`);
+  assert.equal(cards[1]!.sessionId, mainSession.id);
+  assert.match(cards[1]!.title, /news\.ycombinator\.com/);
+  assert.deepEqual(
+    cards[1]!.outputs.map((o) => o.path),
+    ['hn-top3.md'],
+  );
+});

@@ -273,5 +273,8 @@
   "errors.api.uninstallInProgress": "An uninstall is already in progress. Please wait for it to finish.",
   "errors.api.uninstallConfirmRequired": "Please confirm the uninstall before continuing.",
   "errors.api.uninstallPartialFailure": "Some components couldn’t be removed. Close running apps and try again.",
-  "errors.api.uninstallFailed": "Uninstall couldn’t be completed right now. Please try again."
+  "errors.api.uninstallFailed": "Uninstall couldn’t be completed right now. Please try again.",
+  "errors.managed.contentBlocked": "This request triggered the model provider’s safety filter (which can occasionally mis-trigger on safe research, coding, or security queries). Please rephrase and try again.",
+  "errors.managed.contextOverflow": "Context exceeded the model limit. Earlier context has been compacted—please try again.",
+  "errors.managed.providerRefused": "The model provider refused this request. Please try again or rephrase your prompt."
 }

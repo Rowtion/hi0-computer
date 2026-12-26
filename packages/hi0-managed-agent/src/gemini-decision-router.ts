@@ -22,10 +22,10 @@ export const GOOGLE_AUTO_ROUTING_MODEL_ALIASES: ReadonlySet<string> = new Set([
   'gemini-auto',
 ]);
 
-const DEFAULT_DECISION_TIMEOUT_MS = 300;
-const MIN_FALLBACK_BUDGET_MS = 120;
+const DEFAULT_DECISION_TIMEOUT_MS = 1_500;
+const MIN_FALLBACK_BUDGET_MS = 200;
 const DEFAULT_ENDPOINT_COOLDOWN_MS = 30_000;
-const DEFAULT_ENDPOINT_FAILURE_THRESHOLD = 1;
+const DEFAULT_ENDPOINT_FAILURE_THRESHOLD = 3;
 const DEFAULT_CARBON_WINDOW_MS = 24 * 60 * 60 * 1_000;
 const DEFAULT_MAX_CARBON_TURNS_PER_WINDOW = 12;
 const MAX_TRACKED_SESSIONS = 128;
@@ -186,9 +186,6 @@ const ROUTER_QUESTIONS: Record<string, DecisionNoulQuestionSpec> = {
   },
 };
 
-const HEURISTIC_COMPLEX_TASK_RE =
-  /(?:对比分析|深度分析|全面调研|架构|重构|根因|死锁|内存泄漏|并发|安全审计|形式化|推导|证明|财报|可视化看板|完整应用|可玩|\b(?:architect|architecture|refactor|root\s+cause|deadlock|race\s+condition|memory\s+leak|security\s+audit|formal|derive|prove|compare\s+and\s+analyze|multi[-\s]*step|interactive\s+app|dashboard)\b)/i;
-
 const HEURISTIC_EXPLICIT_DEEP_RE =
   /(?:深度思考|深入思考|穷尽排查|全面安全审计|形式化验证|彻底排查|\b(?:think\s+deeply|think\s+hard|exhaustive\s+(?:security\s+)?audit|formal\s+verification|thorough\s+root[-\s]*cause)\b)/i;
 
@@ -326,26 +323,40 @@ export function evaluateHeuristicGoogleRouting(
       previousModel === GOOGLE_ROUTED_DEEP_MODEL) &&
     trimmed.length <= 64 &&
     HEURISTIC_SHORT_CONTINUATION_RE.test(trimmed);
+  const isTrivialGreeting =
+    imageCount === 0 &&
+    trimmed.length > 0 &&
+    trimmed.length <= 48 &&
+    FAST_PATH_TRIVIAL_PROMPT_RE.test(trimmed);
 
-  const needsFrontier =
+  const highConfidenceFrontier =
     explicitDeep ||
     userCorrection ||
     shortContinuationOnFrontier ||
     hasCodeFenceOrTrace ||
-    HEURISTIC_COMPLEX_TASK_RE.test(trimmed) ||
     trimmed.length >= 480 ||
     imageCount >= 2;
 
-  const deepEffort = explicitDeep || (hasCodeFenceOrTrace && HEURISTIC_COMPLEX_TASK_RE.test(trimmed));
+  const deepEffort = explicitDeep || hasCodeFenceOrTrace;
+
+  // Domain-agnostic fail-safe calibration:
+  // - Pure greetings/acknowledgments stay fast (`helium` / `low`).
+  // - Structural high-complexity signals (`explicitDeep`, `userCorrection`, code traces, long prompts)
+  //   score high confidence frontier.
+  // - Any other non-trivial prompt when `/v1beta/decisions` is unavailable reports genuine low
+  //   confidence (`noul: 0.35, confidence: 0.35`), triggering RouteLLM uncertainty escalation to
+  //   `gemini-4-neon (medium)` instead of blindly downgrading domain queries to `gemini-helium`.
+  const needsFrontierModel: GeminiNoulSignal = highConfidenceFrontier
+    ? { noul: 0.84, confidence: 0.78 }
+    : isTrivialGreeting
+      ? { noul: 0.08, confidence: 0.9 }
+      : { noul: 0.35, confidence: 0.35 };
 
   return {
-    needsFrontierModel: {
-      noul: needsFrontier ? 0.84 : 0.14,
-      confidence: 0.78,
-    },
+    needsFrontierModel,
     needsDeepThinkingEffort: {
-      noul: deepEffort ? 0.82 : 0.2,
-      confidence: 0.76,
+      noul: deepEffort ? 0.82 : isTrivialGreeting ? 0.05 : 0.25,
+      confidence: deepEffort || isTrivialGreeting ? 0.76 : 0.45,
     },
     explicitDeepOrAuditIntent: {
       noul: explicitDeep ? 0.86 : 0.06,

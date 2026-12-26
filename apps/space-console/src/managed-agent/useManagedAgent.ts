@@ -592,6 +592,30 @@ function ensureStreamingState(
 /**
  * Pure deterministic event reducer for Managed Agent SSE frames.
  */
+function formatManagedTurnFailureMessage(code?: string, rawError?: string): string {
+  const upperCode = (code ?? '').trim().toUpperCase();
+  const raw = (rawError ?? '').trim();
+  if (
+    upperCode === 'CONTENT_BLOCKED' ||
+    /blocked by gemini's filters|content_blocked/i.test(raw)
+  ) {
+    return t('errors.managed.contentBlocked');
+  }
+  if (
+    upperCode === 'CONTEXT_OVERFLOW' ||
+    /context limit exceeded|exceeds the maximum number of tokens|request_too_large/i.test(raw)
+  ) {
+    return t('errors.managed.contextOverflow');
+  }
+  if (
+    upperCode === 'PROVIDER_REFUSED' ||
+    /The provider refused a request with \d+ new images?, so fx sent it again/i.test(raw)
+  ) {
+    return t('errors.managed.providerRefused');
+  }
+  return raw || 'Turn failed';
+}
+
 export function applyManagedEventToSnapshot(
   snap: ManagedAgentSnapshot,
   ev: ManagedSessionEvent,
@@ -932,8 +956,8 @@ export function applyManagedEventToSnapshot(
     }
 
     case 'turn.failed': {
-      const errMsg = ev.error || 'Turn failed';
-      const isCancelled = Boolean(ev.cancelled) || /cancel|abort/i.test(errMsg);
+      const errMsg = formatManagedTurnFailureMessage(ev.code, ev.error);
+      const isCancelled = Boolean(ev.cancelled) || /cancel|abort/i.test(ev.error || '');
       const nextStatus: ManagedSessionStatus = isCancelled ? 'cancelled' : 'error';
       const curStream = streamingBySession[sid];
 

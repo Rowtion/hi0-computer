@@ -2,14 +2,17 @@ import { randomBytes } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import {
   AdaptiveEffortPolicy,
+  buildStructuredCompactionSummary,
   classifyRunningInputIntent,
   composeManagedAgentInstructions,
   createSqliteDurability,
   estimateUsageCostUsd,
   EXTERNAL_CATALOG_CACHE_TTL_MS,
   forgetUserProfileFact,
+  formatCompactionHandoffBlock,
   formatUserMemoryContextBlock,
   getManagedProviderPreset,
+  GOOGLE_ROUTED_FAST_MODEL,
   inferPrimarySpokenLanguage,
   isGoogleAutoModelAlias,
   isNativeGoogleGeminiUrl,
@@ -27,6 +30,7 @@ import {
   openManagedSqliteDb,
   readUserProfileEntries,
   rememberUserProfileFact,
+  shouldProactivelyRotateEpoch,
   SqliteDurableWorld,
   syncExternalModelCatalog,
   type FxAgentHostTool,
@@ -710,8 +714,9 @@ export function createDurableManagedAgentBackend(
     return null;
   };
 
-  // Session-pinned user context snapshots so multi-turn libfx sessions never invalidate Prompt Prefix Caching
-  const pinnedUserContextBySession = new Map<string, string>();
+  // Epoch-pinned user context snapshots so multi-turn libfx epochs never invalidate Prompt Prefix Caching,
+  // while cleanly refreshing whenever `fxSessionId` rotates after compaction.
+  const pinnedUserContextBySession = new Map<string, { fxSessionId: string; block: string }>();
 
   // Host-private directory for user profile memory (strictly isolated from guest-writable `/workspace`)
   const resolvePrivateProfileDir = (): string | null => factoryCtx.baseDataDir?.trim() || null;
@@ -728,6 +733,88 @@ export function createDurableManagedAgentBackend(
       primaryLanguage,
       profileEntries,
     });
+  };
+
+  const composeSessionInstructions = (
+    sessionId: string,
+    overrideFxContext?: { fxSessionId: string; compactionSummary: string | null },
+  ): string => {
+    const sess = store.getSession(sessionId);
+    const blueprint = sess ? store.getAgent(sess.agentId) : store.getAgent();
+    const linked = factoryCtx.getLinkedProjectPaths?.() ?? [];
+    const fxCtx = overrideFxContext ?? store.getFxSessionContext(sessionId);
+    const epochKey = fxCtx?.fxSessionId ?? sessionId;
+    let cached = pinnedUserContextBySession.get(sessionId);
+    if (!cached || cached.fxSessionId !== epochKey) {
+      cached = { fxSessionId: epochKey, block: buildCurrentUserContextBlock() };
+      pinnedUserContextBySession.set(sessionId, cached);
+    }
+    const compactionHandoffBlock = formatCompactionHandoffBlock(fxCtx?.compactionSummary);
+    return composeManagedAgentInstructions({
+      workspaceRoot: '/workspace',
+      linkedProjectPaths: linked,
+      ...(cached.block ? { userContextBlock: cached.block } : {}),
+      ...(compactionHandoffBlock ? { compactionHandoffBlock } : {}),
+      ...(blueprint && !blueprint.isBuiltin && blueprint.systemPrompt.trim()
+        ? { extraInstructions: blueprint.systemPrompt }
+        : {}),
+    });
+  };
+
+  const runAuxiliaryGoogleCompactionSummary = async (
+    sessionId: string,
+    summaryPrompt: string,
+  ): Promise<string | null> => {
+    const cfg = resolveSessionProviderConfig(sessionId);
+    const preset = getManagedProviderPreset(cfg.providerId);
+    const rawBaseUrl = (cfg.baseUrl || preset.defaultBaseUrl).trim().replace(/\/+$/, '');
+    if (cfg.providerId !== 'gemini' || !isNativeGoogleGeminiUrl(rawBaseUrl) || !cfg.apiKey?.trim()) {
+      return null;
+    }
+    const endpoint = rawBaseUrl.endsWith('/v1beta')
+      ? `${rawBaseUrl}/interactions`
+      : `${rawBaseUrl}/v1beta/interactions`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8_000);
+    timer.unref?.();
+    const fetchFn = options.fetchImpl ?? globalThis.fetch;
+    try {
+      const res = await fetchFn(endpoint, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-goog-api-key': cfg.apiKey.trim(),
+        },
+        body: JSON.stringify({
+          model: GOOGLE_ROUTED_FAST_MODEL,
+          store: false,
+          input: [{ type: 'user_input', content: [{ type: 'text', text: summaryPrompt }] }],
+          generation_config: { thinking_level: 'low' },
+        }),
+        signal: controller.signal,
+      });
+      if (!res.ok) return null;
+      const json = (await res.json()) as {
+        outputs?: Array<{ type?: string; text?: string; content?: Array<{ type?: string; text?: string }> }>;
+      };
+      const parts: string[] = [];
+      for (const out of json?.outputs ?? []) {
+        if (typeof out.text === 'string' && out.text.trim()) {
+          parts.push(out.text.trim());
+        } else if (Array.isArray(out.content)) {
+          for (const p of out.content) {
+            if (p?.type === 'text' && typeof p.text === 'string' && p.text.trim()) {
+              parts.push(p.text.trim());
+            }
+          }
+        }
+      }
+      return parts.join('\n').trim() || null;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
   };
 
   const wrappedDriverTools: FxAgentHostTool[] = factoryCtx.tools.map((tool) => ({
@@ -795,24 +882,73 @@ export function createDurableManagedAgentBackend(
     resolveProviderConfig: resolveSessionProviderConfig,
     oauthCoordinator,
     onOAuthCredentialsRefreshed: persistRefreshedOAuth,
-    instructions: ({ sessionId }) => {
-      const sess = store.getSession(sessionId);
-      const blueprint = sess ? store.getAgent(sess.agentId) : store.getAgent();
-      const linked = factoryCtx.getLinkedProjectPaths?.() ?? [];
-      let pinnedUserContext = pinnedUserContextBySession.get(sessionId);
-      if (pinnedUserContext === undefined) {
-        pinnedUserContext = buildCurrentUserContextBlock();
-        pinnedUserContextBySession.set(sessionId, pinnedUserContext);
+    resolveFxSessionId: (sessionId) => store.getFxSessionContext(sessionId)?.fxSessionId ?? sessionId,
+    saveFxSessionId: (sessionId, fxSessionId) => {
+      store.setFxSessionId(sessionId, fxSessionId);
+    },
+    maybePrepareCleanEpoch: async (sessionId, reason, ctx) => {
+      const fxCtx = store.getFxSessionContext(sessionId);
+      if (!fxCtx) return null;
+
+      const rawEpochMessages = store.listMessagesWithSeqAfter(
+        sessionId,
+        fxCtx.compactedThroughSeq,
+        240,
+      );
+      const priorMessages = rawEpochMessages.filter(
+        (entry) => entry.message.id !== ctx.currentMessageId && !entry.message.sidecar,
+      );
+      if (priorMessages.length === 0) {
+        return { rotated: false };
       }
-      return composeManagedAgentInstructions({
-        workspaceRoot: '/workspace',
-        linkedProjectPaths: linked,
-        ...(pinnedUserContext ? { userContextBlock: pinnedUserContext } : {}),
-        ...(blueprint && !blueprint.isBuiltin && blueprint.systemPrompt.trim()
-          ? { extraInstructions: blueprint.systemPrompt }
+
+      if (reason === 'proactive') {
+        const priorUserTurns = priorMessages.filter((entry) => entry.message.role === 'user').length;
+        const lastPriorCreatedAt = priorMessages[priorMessages.length - 1]!.message.createdAt;
+        const idleMs = Math.max(0, Date.now() - lastPriorCreatedAt);
+        const decision = shouldProactivelyRotateEpoch({
+          epochTurnCount: priorUserTurns,
+          lastTurnPromptTokens: fxCtx.lastTurnPromptTokens,
+          epochImageStepCount: fxCtx.epochImageStepCount,
+          idleMs,
+        });
+        if (!decision.rotate) {
+          return { rotated: false };
+        }
+      }
+
+      const compactionMode =
+        reason === 'content_blocked' ? 'sanitized_content_blocked' : 'standard';
+      const summaryResult = await buildStructuredCompactionSummary({
+        mode: compactionMode,
+        previousSummary: fxCtx.compactionSummary,
+        messages: priorMessages,
+        ...(compactionMode === 'standard'
+          ? {
+              llmSummarize: (prompt) => runAuxiliaryGoogleCompactionSummary(sessionId, prompt),
+            }
           : {}),
       });
+
+      const nextFxSessionId = await ctx.mintNewFxSessionId();
+      const rotatedCtx = store.rotateFxSessionContext(sessionId, {
+        fxSessionId: nextFxSessionId,
+        compactionSummary: summaryResult.summary,
+        compactedThroughSeq: summaryResult.compactedThroughSeq,
+      });
+      const effectiveSummary = rotatedCtx?.compactionSummary ?? summaryResult.summary;
+      const refreshedInstructions = composeSessionInstructions(sessionId, {
+        fxSessionId: nextFxSessionId,
+        compactionSummary: effectiveSummary,
+      });
+
+      return {
+        rotated: true,
+        fxSessionId: nextFxSessionId,
+        instructions: refreshedInstructions,
+      };
     },
+    instructions: ({ sessionId }) => composeSessionInstructions(sessionId),
     emitEvent: (sessionId, payload) => {
       handleDriverEvent(sessionId, payload);
     },

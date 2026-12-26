@@ -385,6 +385,30 @@ const SESSION_SELECT_COLUMNS = `id, agent_id, title, status, provider, model,
 const MESSAGE_SELECT_COLUMNS = `seq, id, session_id, role, text, thought, mode, is_sidecar,
   query_id, tool_traces_json, usage_json, estimated_cost_usd, stop_reason, created_at`;
 
+export interface ManagedSessionFxContext {
+  sessionId: string;
+  fxSessionId: string;
+  compactionSummary: string | null;
+  compactionCount: number;
+  compactedThroughSeq: number;
+  fxEpochStartedAt: number;
+  lastTurnPromptTokens: number;
+  lastActivityAt: number;
+  epochTurnCount: number;
+  epochImageStepCount: number;
+}
+
+export interface ManagedSequencedMessage {
+  seq: number;
+  message: ManagedMessage;
+}
+
+const IMAGE_BEARING_TOOL_NAMES = new Set<string>([
+  'hi0_screenshot',
+  'hi0_execute',
+  'hi0_artifact_check',
+]);
+
 interface EventRow {
   seq: number;
   session_id: string;
@@ -704,6 +728,12 @@ export class ManagedSessionStore {
       ['step_count', 'INTEGER NOT NULL DEFAULT 0'],
       ['max_steps', 'INTEGER'],
       ['max_spend_usd', 'REAL'],
+      ['fx_session_id', 'TEXT'],
+      ['compaction_summary', 'TEXT'],
+      ['compaction_count', 'INTEGER NOT NULL DEFAULT 0'],
+      ['compacted_through_seq', 'INTEGER NOT NULL DEFAULT 0'],
+      ['fx_epoch_started_at', 'INTEGER'],
+      ['last_turn_prompt_tokens', 'INTEGER NOT NULL DEFAULT 0'],
     ];
     for (const [colName, colType] of addSessCols) {
       if (!existingSessCols.has(colName)) {
@@ -2486,32 +2516,66 @@ export class ManagedSessionStore {
       costDelta !== null
         ? Math.round(((existing.estimated_cost_usd ?? 0) + costDelta) * 1_000_000) / 1_000_000
         : existing.estimated_cost_usd;
+    const turnPromptTokens = normalized
+      ? (normalized.inputTokens ?? 0) +
+        (normalized.cacheReadTokens ?? 0) +
+        (normalized.cacheWriteTokens ?? 0)
+      : 0;
     const now = Date.now();
 
-    this.db
-      .prepare(
-        `UPDATE managed_sessions
-         SET input_tokens = ?,
-             output_tokens = ?,
-             cache_read_tokens = ?,
-             cache_write_tokens = ?,
-             reasoning_tokens = ?,
-             estimated_cost_usd = ?,
-             step_count = ?,
-             updated_at = ?
-         WHERE id = ?`,
-      )
-      .run(
-        nextInput,
-        nextOutput,
-        nextCacheRead,
-        nextCacheWrite,
-        nextReasoning,
-        nextCost,
-        nextSteps,
-        now,
-        sessionId,
-      );
+    if (turnPromptTokens > 0) {
+      this.db
+        .prepare(
+          `UPDATE managed_sessions
+           SET input_tokens = ?,
+               output_tokens = ?,
+               cache_read_tokens = ?,
+               cache_write_tokens = ?,
+               reasoning_tokens = ?,
+               estimated_cost_usd = ?,
+               step_count = ?,
+               last_turn_prompt_tokens = ?,
+               updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          nextInput,
+          nextOutput,
+          nextCacheRead,
+          nextCacheWrite,
+          nextReasoning,
+          nextCost,
+          nextSteps,
+          turnPromptTokens,
+          now,
+          sessionId,
+        );
+    } else {
+      this.db
+        .prepare(
+          `UPDATE managed_sessions
+           SET input_tokens = ?,
+               output_tokens = ?,
+               cache_read_tokens = ?,
+               cache_write_tokens = ?,
+               reasoning_tokens = ?,
+               estimated_cost_usd = ?,
+               step_count = ?,
+               updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          nextInput,
+          nextOutput,
+          nextCacheRead,
+          nextCacheWrite,
+          nextReasoning,
+          nextCost,
+          nextSteps,
+          now,
+          sessionId,
+        );
+    }
 
     const updated = this.getSession(sessionId)!;
     if (delta.emitEvent === true) {
@@ -2925,6 +2989,160 @@ export class ManagedSessionStore {
     ) as unknown as MessageRow[];
     rows.reverse();
     return rows.map((row) => this.hydrateMessageRow(row));
+  }
+
+  listMessagesWithSeqAfter(
+    sessionId: string,
+    afterSeq = 0,
+    limit = 200,
+  ): ManagedSequencedMessage[] {
+    const safeAfter = Math.max(0, Math.floor(afterSeq));
+    const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)));
+    const rows = this.db
+      .prepare(
+        `SELECT ${MESSAGE_SELECT_COLUMNS}
+         FROM managed_messages
+         WHERE session_id = ? AND seq > ?
+         ORDER BY seq ASC
+         LIMIT ?`,
+      )
+      .all(sessionId, safeAfter, safeLimit) as unknown as MessageRow[];
+
+    return rows.map((row) => ({
+      seq: Number(row.seq),
+      message: this.hydrateMessageRow(row),
+    }));
+  }
+
+  getFxSessionContext(sessionId: string): ManagedSessionFxContext | null {
+    const row = this.db
+      .prepare(
+        `SELECT id, fx_session_id, compaction_summary, compaction_count,
+                compacted_through_seq, fx_epoch_started_at, last_turn_prompt_tokens,
+                created_at, updated_at
+         FROM managed_sessions
+         WHERE id = ?`,
+      )
+      .get(sessionId) as
+      | {
+          id: string;
+          fx_session_id: string | null;
+          compaction_summary: string | null;
+          compaction_count: number | null;
+          compacted_through_seq: number | null;
+          fx_epoch_started_at: number | null;
+          last_turn_prompt_tokens: number | null;
+          created_at: number;
+          updated_at: number;
+        }
+      | undefined;
+
+    if (!row) return null;
+
+    const compactedThroughSeq = Math.max(0, Number(row.compacted_through_seq ?? 0));
+    const msgRows = this.db
+      .prepare(
+        `SELECT role, is_sidecar, tool_traces_json, created_at
+         FROM managed_messages
+         WHERE session_id = ? AND seq > ?
+         ORDER BY seq ASC`,
+      )
+      .all(sessionId, compactedThroughSeq) as Array<{
+      role: string;
+      is_sidecar: number | null;
+      tool_traces_json: string | null;
+      created_at: number;
+    }>;
+
+    let epochTurnCount = 0;
+    let epochImageStepCount = 0;
+    let lastMsgAt = 0;
+
+    for (const m of msgRows) {
+      if (m.created_at > lastMsgAt) lastMsgAt = m.created_at;
+      if (m.is_sidecar === 1) continue;
+      if (m.role === 'user') {
+        epochTurnCount += 1;
+      }
+      if (m.tool_traces_json) {
+        try {
+          const traces = JSON.parse(m.tool_traces_json) as Array<{
+            toolName?: string;
+            screenshots?: unknown[];
+          }>;
+          if (Array.isArray(traces)) {
+            for (const tr of traces) {
+              if (
+                (Array.isArray(tr.screenshots) && tr.screenshots.length > 0) ||
+                (typeof tr.toolName === 'string' && IMAGE_BEARING_TOOL_NAMES.has(tr.toolName))
+              ) {
+                epochImageStepCount += 1;
+              }
+            }
+          }
+        } catch {
+          // Ignore malformed JSON
+        }
+      }
+    }
+
+    return {
+      sessionId: row.id,
+      fxSessionId: row.fx_session_id?.trim() || row.id,
+      compactionSummary: row.compaction_summary?.trim() || null,
+      compactionCount: Math.max(0, Number(row.compaction_count ?? 0)),
+      compactedThroughSeq,
+      fxEpochStartedAt: Number(row.fx_epoch_started_at ?? row.created_at),
+      lastTurnPromptTokens: Math.max(0, Number(row.last_turn_prompt_tokens ?? 0)),
+      lastActivityAt: Math.max(Number(row.updated_at), lastMsgAt),
+      epochTurnCount,
+      epochImageStepCount,
+    };
+  }
+
+  setFxSessionId(sessionId: string, fxSessionId: string): void {
+    const cleanFxId = fxSessionId.trim();
+    if (!cleanFxId) return;
+    this.db
+      .prepare(
+        `UPDATE managed_sessions
+         SET fx_session_id = ?,
+             fx_epoch_started_at = COALESCE(fx_epoch_started_at, created_at)
+         WHERE id = ?`,
+      )
+      .run(cleanFxId, sessionId);
+  }
+
+  rotateFxSessionContext(
+    sessionId: string,
+    input: {
+      fxSessionId: string;
+      compactionSummary: string;
+      compactedThroughSeq: number;
+      now?: number;
+    },
+  ): ManagedSessionFxContext | null {
+    const cleanFxId = input.fxSessionId.trim();
+    if (!cleanFxId) return null;
+    const now = input.now ?? Date.now();
+    const safeSummary = this.scrubString(input.compactionSummary).trim();
+    const nextWatermark = Math.max(0, Math.floor(input.compactedThroughSeq));
+
+    const res = this.db
+      .prepare(
+        `UPDATE managed_sessions
+         SET fx_session_id = ?,
+             compaction_summary = ?,
+             compaction_count = COALESCE(compaction_count, 0) + 1,
+             compacted_through_seq = MAX(COALESCE(compacted_through_seq, 0), ?),
+             fx_epoch_started_at = ?,
+             last_turn_prompt_tokens = 0
+         WHERE id = ?`,
+      )
+      .run(cleanFxId, safeSummary || null, nextWatermark, now, sessionId);
+
+    if (Number(res.changes) === 0) return null;
+    return this.getFxSessionContext(sessionId);
   }
 
   private sanitizeEventPayload<T extends ManagedSessionEventInput>(input: T): T {

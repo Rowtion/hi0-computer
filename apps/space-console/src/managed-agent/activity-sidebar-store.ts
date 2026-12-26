@@ -962,6 +962,8 @@ function extractWrittenWorkspaceFileFromEntryOrTrace(
     lowerTool === 'write_file' ||
     lowerTool === 'edit_file' ||
     lowerTool === 'patch_file' ||
+    lowerTool === 'hi0_artifact_publish' ||
+    lowerTool === 'hi0_present' ||
     (lowerTool === 'workspace_files' &&
       Boolean(summary && /^(?:write_file|edit_file|patch_file)\s+/i.test(summary.trim())));
   if (!isWriteLikeTool) return null;
@@ -985,11 +987,17 @@ function extractWrittenWorkspaceFileFromEntryOrTrace(
   if (!rawPath && trimmedIn.startsWith('{')) {
     try {
       const parsed = JSON.parse(trimmedIn) as Record<string, unknown>;
-      if (typeof parsed.path === 'string' && parsed.path.trim()) {
-        rawPath = parsed.path.trim();
+      const candidate =
+        typeof parsed.path === 'string' && parsed.path.trim()
+          ? parsed.path.trim()
+          : typeof parsed.filePath === 'string' && parsed.filePath.trim()
+            ? parsed.filePath.trim()
+            : '';
+      if (candidate) {
+        rawPath = candidate;
       }
     } catch {
-      const m = /"path"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(trimmedIn);
+      const m = /"(?:path|filePath)"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(trimmedIn);
       if (m?.[1] && !m[1].endsWith('…')) {
         rawPath = m[1].replace(/\\"/g, '"').replace(/\\\\/g, '\\').trim();
       }
@@ -1131,6 +1139,8 @@ function coalesceSynthesizedStepsToHierarchy(opts: {
 
 function synthesizeManagedHierarchyAndEntries(opts: {
   sessionId: string;
+  traceIdOverride?: string;
+  turnIdOverride?: string;
   detail: ManagedSessionSummary | ManagedSessionDetail;
   traces: readonly ManagedToolTrace[];
   maxTraceAt: number;
@@ -1148,9 +1158,13 @@ function synthesizeManagedHierarchyAndEntries(opts: {
   completedStepLabel: string;
   latestActivityAt: number;
   nowMs: number;
+  turnStartedAtOverride?: number;
+  turnEndAtOverride?: number;
 }): { hierarchy: LiveActivityHierarchy; entries: LiveActivityEntry[] } {
   const {
     sessionId,
+    traceIdOverride,
+    turnIdOverride,
     detail,
     traces,
     maxTraceAt,
@@ -1168,10 +1182,12 @@ function synthesizeManagedHierarchyAndEntries(opts: {
     completedStepLabel,
     latestActivityAt,
     nowMs,
+    turnStartedAtOverride,
+    turnEndAtOverride,
   } = opts;
 
-  const traceId = `managed-trace:${sessionId}`;
-  const turnId = `managed-turn:${sessionId}`;
+  const traceId = traceIdOverride || `managed-trace:${sessionId}`;
+  const turnId = turnIdOverride || `managed-turn:${sessionId}`;
   const turnTitle = isRunning && liveStatusHint ? liveStatusHint : title;
   const rawSteps: RawSynthesizedStep[] = [];
   const coveredOutputRels = new Set<string>();
@@ -1337,16 +1353,19 @@ function synthesizeManagedHierarchyAndEntries(opts: {
 
   const firstStepAt = rawSteps[0]?.startedAt ?? traces[0]?.startedAt ?? 0;
   const turnStartedAt =
-    streaming?.startedAt ||
-    (lastUserAt > 0 && firstStepAt > 0
-      ? Math.min(lastUserAt, firstStepAt)
-      : lastUserAt || firstStepAt || detail.createdAt || latestActivityAt);
-  const turnEndAt = isRunning
-    ? Math.max(nowMs, turnStartedAt)
-    : Math.max(
-        turnStartedAt,
-        maxTraceAt || lastAssistantAt || detail.updatedAt || turnStartedAt,
-      );
+    turnStartedAtOverride ??
+    (streaming?.startedAt ||
+      (lastUserAt > 0 && firstStepAt > 0
+        ? Math.min(lastUserAt, firstStepAt)
+        : lastUserAt || firstStepAt || detail.createdAt || latestActivityAt));
+  const turnEndAt =
+    turnEndAtOverride ??
+    (isRunning
+      ? Math.max(nowMs, turnStartedAt)
+      : Math.max(
+          turnStartedAt,
+          maxTraceAt || lastAssistantAt || detail.updatedAt || turnStartedAt,
+        ));
 
   if (rawSteps.length === 0) {
     if (isRunning) {
@@ -1483,6 +1502,177 @@ function resolveCardIconKind(opts: {
   return 'check';
 }
 
+interface SegmentedManagedTurnBucket {
+  anchorId: string;
+  userText: string;
+  startedAt: number;
+  endedAt: number;
+  traces: ManagedToolTrace[];
+  outputs: LiveWorkspaceOutput[];
+  hasError: boolean;
+  isLatestBucket: boolean;
+  lastPreview: string;
+}
+
+function segmentManagedSessionIntoSubstantiveTurns(opts: {
+  sessionId: string;
+  detail: ManagedSessionDetail;
+  streaming: ManagedStreamingTurnState | null;
+  isRunning: boolean;
+  linkedOutputs: readonly LiveWorkspaceOutput[];
+  outputsByRel: ReadonlyMap<string, LiveWorkspaceOutput>;
+  locale: 'zh-Hans' | 'en';
+}): SegmentedManagedTurnBucket[] {
+  const { sessionId, detail, streaming, isRunning, linkedOutputs, outputsByRel, locale } = opts;
+  const buckets: SegmentedManagedTurnBucket[] = [];
+  let current: SegmentedManagedTurnBucket | null = null;
+
+  for (const msg of detail.messages) {
+    if (msg.sidecar) continue;
+    if (msg.role === 'user' && msg.mode !== 'steer') {
+      current = {
+        anchorId: msg.id,
+        userText: msg.text.trim(),
+        startedAt: msg.createdAt,
+        endedAt: msg.createdAt,
+        traces: [],
+        outputs: [],
+        hasError: false,
+        isLatestBucket: false,
+        lastPreview: msg.text.trim(),
+      };
+      buckets.push(current);
+      continue;
+    }
+
+    if (!current) {
+      current = {
+        anchorId: msg.id,
+        userText: '',
+        startedAt: msg.createdAt,
+        endedAt: msg.createdAt,
+        traces: [],
+        outputs: [],
+        hasError: false,
+        isLatestBucket: false,
+        lastPreview: msg.text.trim(),
+      };
+      buckets.push(current);
+    }
+
+    if (msg.createdAt > current.endedAt) {
+      current.endedAt = msg.createdAt;
+    }
+    if (msg.role === 'assistant') {
+      if (msg.text.trim()) {
+        current.lastPreview = msg.text.trim();
+      }
+      if (msg.stopReason === 'error') {
+        current.hasError = true;
+      }
+      const seenCallIds = new Set(current.traces.map((t) => t.callId).filter(Boolean));
+      for (const tr of msg.toolTraces ?? []) {
+        if (tr.callId && seenCallIds.has(tr.callId)) continue;
+        if (tr.callId) seenCallIds.add(tr.callId);
+        current.traces.push(tr);
+        const tEnd = tr.endedAt ?? tr.startedAt ?? 0;
+        if (tEnd > current.endedAt) current.endedAt = tEnd;
+      }
+    }
+  }
+
+  if (buckets.length === 0) return [];
+  const latest = buckets[buckets.length - 1]!;
+  latest.isLatestBucket = true;
+  if (streaming?.tools && streaming.tools.length > 0) {
+    const seen = new Set(latest.traces.map((t) => t.callId).filter(Boolean));
+    for (const tr of streaming.tools) {
+      if (tr.callId && seen.has(tr.callId)) {
+        const idx = latest.traces.findIndex((t) => t.callId === tr.callId);
+        if (idx >= 0) latest.traces[idx] = tr;
+      } else {
+        if (tr.callId) seen.add(tr.callId);
+        latest.traces.push(tr);
+      }
+    }
+  }
+
+  // Pass 1: Bind outputs explicitly produced by each turn's tool traces
+  const claimedOutputRels = new Set<string>();
+  for (const bucket of buckets) {
+    const bucketRels = new Set<string>();
+    const pushRel = (rawPath: string | undefined) => {
+      if (!rawPath) return;
+      const rel = normalizeWorkspaceRel(rawPath.replace(/^[+-~?]\s+/, '').trim());
+      if (!rel || bucketRels.has(rel)) return;
+      bucketRels.add(rel);
+      claimedOutputRels.add(rel);
+      const hit = outputsByRel.get(rel);
+      if (hit) {
+        bucket.outputs.push(hit);
+      } else {
+        const area: LiveWorkspaceOutput['area'] = rel.startsWith('out/')
+          ? 'out'
+          : rel.startsWith('downloads/')
+            ? 'downloads'
+            : 'user';
+        bucket.outputs.push({
+          name: rel.split('/').pop() || rel,
+          path: rel,
+          area,
+          size: 0,
+          mtimeMs: bucket.endedAt || bucket.startedAt,
+          isDirectory: false,
+          sessionId,
+        });
+      }
+    };
+
+    for (const tr of bucket.traces) {
+      const parsed = parseManagedToolTrace(tr, outputsByRel, locale);
+      for (const prod of parsed.producedOutputs) {
+        pushRel(prod.path);
+      }
+      if (tr.status !== 'failed' && !tr.isError) {
+        const explicit = extractWrittenWorkspaceFileFromEntryOrTrace(
+          tr.toolName,
+          tr.inputPreview,
+          parsed.summary,
+          tr.outputPreview,
+        );
+        if (explicit) pushRel(explicit);
+      }
+    }
+  }
+
+  // Pass 2: Assign remaining unclaimed session-linked outputs by turn timestamp window
+  for (const out of linkedOutputs) {
+    const rel = normalizeWorkspaceRel(out.path);
+    if (claimedOutputRels.has(rel)) continue;
+    const outMtime = out.mtimeMs ?? 0;
+    let target: SegmentedManagedTurnBucket | null = null;
+    for (let i = buckets.length - 1; i >= 0; i -= 1) {
+      const b = buckets[i]!;
+      const nextStart = i + 1 < buckets.length ? buckets[i + 1]!.startedAt : Number.MAX_SAFE_INTEGER;
+      if (outMtime >= b.startedAt - 2_000 && outMtime < nextStart) {
+        target = b;
+        break;
+      }
+    }
+    const resolvedTarget = target ?? latest;
+    resolvedTarget.outputs.push(out);
+    claimedOutputRels.add(rel);
+  }
+
+  return buckets.filter(
+    (b) =>
+      b.traces.length > 0 ||
+      b.outputs.length > 0 ||
+      (b.isLatestBucket && isRunning) ||
+      b.hasError,
+  );
+}
+
 export function selectActivityTaskCards(
   input: SelectActivityTaskCardsInput,
 ): ActivityTaskCardItem[] {
@@ -1570,6 +1760,144 @@ export function selectActivityTaskCards(
       sess.status === 'waiting_human' ||
       Boolean(streaming) ||
       matchedHierarchy?.turnStatus === 'running';
+
+    // Single-Stream Personal Agent decoupling:
+    // When a continuous session contains multiple substantive task turns, render each
+    // substantive turn as its own ActivitySidebar task card (keeping `managed:${sess.id}`
+    // on the latest turn for deep links while preserving `sessionId` for quote-replies).
+    if ('messages' in detail && Array.isArray(detail.messages) && detail.messages.length > 0) {
+      const turnBuckets = segmentManagedSessionIntoSubstantiveTurns({
+        sessionId: sess.id,
+        detail,
+        streaming,
+        isRunning,
+        linkedOutputs,
+        outputsByRel,
+        locale,
+      });
+
+      if (turnBuckets.length >= 2) {
+        const newestSubstantiveIdx = turnBuckets.length - 1;
+        const liveStatusHint = isRunning ? resolveLiveStatusHint(streaming, heartbeat) : null;
+
+        for (let bIdx = 0; bIdx < turnBuckets.length; bIdx += 1) {
+          const bucket = turnBuckets[bIdx]!;
+          const isNewestCard = bIdx === newestSubstantiveIdx;
+          const cardRunning = bucket.isLatestBucket && isRunning;
+          const cardKey = isNewestCard
+            ? `managed:${sess.id}`
+            : `managed:${sess.id}:turn:${bucket.anchorId}`;
+          const cardTraceId = isNewestCard
+            ? `managed-trace:${sess.id}`
+            : `managed-trace:${sess.id}:${bucket.anchorId}`;
+          const cardTurnId = isNewestCard
+            ? `managed-turn:${sess.id}`
+            : `managed-turn:${sess.id}:${bucket.anchorId}`;
+
+          let maxTraceAt = 0;
+          for (const tr of bucket.traces) {
+            const tEnd = tr.endedAt ?? tr.startedAt ?? 0;
+            if (tEnd > maxTraceAt) maxTraceAt = tEnd;
+          }
+          let maxOutMtime = 0;
+          for (const out of bucket.outputs) {
+            if ((out.mtimeMs ?? 0) > maxOutMtime) maxOutMtime = out.mtimeMs ?? 0;
+          }
+
+          const cardLatestActivityAt = Math.max(
+            bucket.endedAt,
+            bucket.startedAt,
+            maxTraceAt,
+            maxOutMtime,
+            cardRunning ? (streaming?.startedAt || heartbeat?.timestamp || nowMs) : 0,
+          );
+
+          const cleanUserTitle =
+            bucket.userText && !isTrivialVoiceGreetingTitle(bucket.userText)
+              ? (() => {
+                  const oneLine = bucket.userText.replace(/\s+/g, ' ').trim();
+                  return oneLine.length > 56 ? `${oneLine.slice(0, 56)}…` : oneLine;
+                })()
+              : '';
+          const cardTitle =
+            cleanUserTitle ||
+            (bucket.outputs[0] ? cleanOutputTitle(bucket.outputs[0]) : '') ||
+            fallbackUntitled;
+
+          const cardStatus: ActivityTaskCardItem['status'] = cardRunning
+            ? 'running'
+            : bucket.hasError || (bucket.isLatestBucket && sess.status === 'error')
+              ? 'error'
+              : 'ok';
+
+          const scopedEntries = (entriesBySessionId.get(sess.id) ?? []).filter((ent) => {
+            const nextStart =
+              bIdx + 1 < turnBuckets.length
+                ? turnBuckets[bIdx + 1]!.startedAt
+                : Number.MAX_SAFE_INTEGER;
+            return ent.startedAt >= bucket.startedAt - 2_000 && ent.startedAt < nextStart;
+          });
+
+          const synth = synthesizeManagedHierarchyAndEntries({
+            sessionId: sess.id,
+            traceIdOverride: cardTraceId,
+            turnIdOverride: cardTurnId,
+            detail: {
+              ...detail,
+              title: cardTitle,
+              lastMessagePreview: bucket.lastPreview,
+              createdAt: bucket.startedAt,
+              updatedAt: cardLatestActivityAt,
+            },
+            traces: bucket.traces,
+            maxTraceAt,
+            streaming: cardRunning ? streaming : null,
+            liveStatusHint: cardRunning ? liveStatusHint : null,
+            matchedEntries: scopedEntries,
+            linkedOutputs: bucket.outputs,
+            outputsByRel,
+            locale,
+            title: cardTitle,
+            status: cardStatus,
+            isRunning: cardRunning,
+            defaultAgentLabel,
+            thinkingLabel,
+            completedStepLabel,
+            latestActivityAt: cardLatestActivityAt,
+            nowMs,
+            turnStartedAtOverride: bucket.startedAt,
+            turnEndAtOverride: cardRunning ? Math.max(nowMs, bucket.startedAt) : cardLatestActivityAt,
+          });
+
+          const lowCardTitle = cardTitle.trim().toLowerCase();
+          const isScheduledRun =
+            scheduledTitleSet.has(lowCardTitle) || scheduledPromptSet.has(lowCardTitle);
+
+          cards.push({
+            key: cardKey,
+            sessionId: sess.id,
+            traceId: synth.hierarchy.traceId,
+            title: cardTitle,
+            status: cardStatus,
+            iconKind: resolveCardIconKind({
+              status: cardStatus,
+              isScheduledRun,
+              outputs: bucket.outputs,
+              phases: synth.hierarchy.phases,
+            }),
+            isScheduledRun,
+            startedAt: bucket.startedAt,
+            latestActivityAt: cardLatestActivityAt,
+            hierarchy: synth.hierarchy,
+            entries: synth.entries,
+            outputs: bucket.outputs,
+            pendingQuestion:
+              isNewestCard ? (detail.pendingQuestion ?? sess.pendingQuestion ?? null) : null,
+          });
+        }
+        continue;
+      }
+    }
 
     const traces = collectManagedTraces(detail, streaming);
     const hasHierarchyWork = Boolean(

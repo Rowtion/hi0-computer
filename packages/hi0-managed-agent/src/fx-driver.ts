@@ -28,6 +28,7 @@ import {
 import {
   GoogleToolImageRegistry,
   resolveLibfxGoogleModelId,
+  type CapturedGoogleProviderError,
 } from './google-interactions-fetch.js';
 import { buildLibfxAgentOptionsAndSignature } from './libfx-provider-builder.js';
 import type { ManagedOAuthRefreshCoordinator } from './oauth.js';
@@ -245,6 +246,26 @@ export interface ManagedFxDriverOptions {
   /** Optional callback to persist newly minted `fxSessionId` (`wrun_...`) for a Hi0 `sessionId`. */
   saveFxSessionId?: (sessionId: string, fxSessionId: string) => void | Promise<void>;
   /**
+   * Optional Hermes/OpenClaw-aligned context compaction & `fxSessionId` lineage rotation hook.
+   * Invoked proactively before starting a turn (to rotate heavy/stale epochs) and reactively
+   * once on `content_blocked` or `context_overflow` before surfacing an error.
+   */
+  maybePrepareCleanEpoch?: (
+    sessionId: string,
+    reason: 'proactive' | 'content_blocked' | 'context_overflow',
+    ctx: {
+      currentFxSessionId: string;
+      currentMessageId: string;
+      providerId: ManagedProviderId;
+      model: string;
+      mintNewFxSessionId: () => Promise<string>;
+    },
+  ) => Promise<{
+    rotated: boolean;
+    fxSessionId?: string;
+    instructions?: string;
+  } | null>;
+  /**
    * Silent-gap progress heartbeat interval in ms during active turns (defaults to `2500` ms).
    * Whenever `>= heartbeatIntervalMs` elapses with zero `text_delta` / `reasoning_delta` /
    * `tool_start` / `tool_end`, `turn.heartbeat` is emitted. Set `0` to disable.
@@ -288,6 +309,80 @@ export interface ManagedFxDriverOptions {
 
 const PREVIEW_CHAR_LIMIT = 500;
 const WRUN_ID_PATTERN = /^wrun_[0-9A-Za-z]{10,64}$/;
+const LIBFX_REFUSAL_NOTICE_PREFIX = 'The provider refused a request with ';
+const LIBFX_REFUSAL_NOTICE_RE =
+  /^The provider refused a request with \d+ new images?, so fx sent it again without (?:them|the image)\./i;
+const LIBFX_HTTP_REFUSAL_TEXT_RE =
+  /^\s*HTTP\s+[45]\d\d:\s*(?:Gemini|OpenAI|Anthropic|Grok|Provider)\b/i;
+
+function isPotentialLibfxRefusalPrefix(buffer: string): boolean {
+  if (!buffer) return false;
+  if (LIBFX_REFUSAL_NOTICE_RE.test(buffer)) return true;
+  if (buffer.length <= LIBFX_REFUSAL_NOTICE_PREFIX.length) {
+    return LIBFX_REFUSAL_NOTICE_PREFIX.startsWith(buffer);
+  }
+  if (buffer.startsWith(LIBFX_REFUSAL_NOTICE_PREFIX) && buffer.length <= 120) {
+    return true;
+  }
+  const trimmed = buffer.trimStart();
+  if (trimmed.length > 0 && trimmed.length <= 48) {
+    if ('HTTP '.startsWith(trimmed) || /^HTTP\s+[45]\d{0,2}:?\s*$/i.test(trimmed)) {
+      return true;
+    }
+    if (LIBFX_HTTP_REFUSAL_TEXT_RE.test(trimmed)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isConfirmedLibfxRefusalText(buffer: string): boolean {
+  return LIBFX_REFUSAL_NOTICE_RE.test(buffer) || LIBFX_HTTP_REFUSAL_TEXT_RE.test(buffer);
+}
+
+function formatProviderRefusalError(
+  captured?: CapturedGoogleProviderError,
+  fallbackText?: string,
+): { code: string; message: string } {
+  if (captured?.kind === 'content_blocked') {
+    return {
+      code: 'CONTENT_BLOCKED',
+      message: 'Gemini safety filter blocked this request. Please try rephrasing your prompt.',
+    };
+  }
+  if (captured?.kind === 'context_overflow') {
+    return {
+      code: 'CONTEXT_OVERFLOW',
+      message: 'The conversation context exceeded the model limit for this request.',
+    };
+  }
+  if (captured?.kind === 'rate_limit') {
+    return {
+      code: 'RATE_LIMITED',
+      message: captured.message || 'Model provider rate limit reached. Please retry shortly.',
+    };
+  }
+  if (captured?.kind === 'auth_error') {
+    return {
+      code: 'AUTH_ERROR',
+      message: captured.message || 'Model provider rejected the configured API credentials.',
+    };
+  }
+  if (captured?.message) {
+    return {
+      code: captured.code?.toUpperCase() || 'PROVIDER_REFUSED',
+      message: captured.message,
+    };
+  }
+  const cleanedFallback =
+    fallbackText && !LIBFX_REFUSAL_NOTICE_RE.test(fallbackText)
+      ? fallbackText.trim().slice(0, 300)
+      : '';
+  return {
+    code: 'PROVIDER_REFUSED',
+    message: cleanedFallback || 'The model provider refused this request. Please try again.',
+  };
+}
 
 function truncatePreview(raw: unknown): string | undefined {
   if (raw === undefined || raw === null) return undefined;
@@ -460,7 +555,11 @@ export class ManagedFxDriver {
   private readonly activeTurnIds = new Map<string, string>();
   private readonly budgetGateLocks = new Map<string, Promise<void>>();
   private readonly googleToolImages = new GoogleToolImageRegistry();
-  private readonly googleWireModelStorage = new AsyncLocalStorage<string>();
+  private readonly googleTurnContextStorage = new AsyncLocalStorage<{
+    model: string;
+    turnId: string;
+  }>();
+  private readonly latestGoogleErrorByTurn = new Map<string, CapturedGoogleProviderError>();
   private readonly activeGoogleWireModels = new Map<
     string,
     { model: string; startedAt: number }
@@ -490,7 +589,7 @@ export class ManagedFxDriver {
   }
 
   private resolveActiveGoogleWireModel(fallbackModel: string): string {
-    const fromContext = this.googleWireModelStorage.getStore();
+    const fromContext = this.googleTurnContextStorage.getStore()?.model;
     if (fromContext) {
       return fromContext;
     }
@@ -1301,6 +1400,17 @@ export class ManagedFxDriver {
       googleToolImages: this.googleToolImages,
       resolveGoogleRequestedModel: (effectiveDefaultModel) =>
         this.resolveActiveGoogleWireModel(effectiveDefaultModel),
+      onGoogleProviderError: (providerErr) => {
+        const activeTurnId = this.googleTurnContextStorage.getStore()?.turnId;
+        if (activeTurnId) {
+          this.latestGoogleErrorByTurn.set(activeTurnId, providerErr);
+        } else if (this.activeGoogleWireModels.size === 1) {
+          const soleTurnId = this.activeGoogleWireModels.keys().next().value;
+          if (soleTurnId) {
+            this.latestGoogleErrorByTurn.set(soleTurnId, providerErr);
+          }
+        }
+      },
       signaturePrefix: '',
       includeToolKeyInSignature: true,
       customProviderNamePrefix: 'hi0_',
@@ -1711,6 +1821,29 @@ export class ManagedFxDriver {
       if (routingDecision) {
         activeModel = routingDecision.targetModel;
       }
+
+      // Proactive Hermes/OpenClaw-aligned epoch compaction & rotation before starting the turn.
+      if (this.options.maybePrepareCleanEpoch && !setupAbortController.signal.aborted) {
+        try {
+          const proactivePrep = await this.options.maybePrepareCleanEpoch(sessionId, 'proactive', {
+            currentFxSessionId: fxSessionId,
+            currentMessageId,
+            providerId: config.providerId,
+            model: activeModel,
+            mintNewFxSessionId: () => fxAgent.newSessionId(),
+          });
+          if (proactivePrep?.rotated && proactivePrep.fxSessionId?.trim()) {
+            fxSessionId = proactivePrep.fxSessionId.trim();
+            this.fxSessionIds.set(sessionId, fxSessionId);
+            runRecord.fxSessionId = fxSessionId;
+            if (proactivePrep.instructions?.trim()) {
+              instructions = proactivePrep.instructions;
+            }
+          }
+        } catch {
+          // Never block a user turn if proactive compaction preparation fails
+        }
+      }
     } catch (err) {
       setupAbortController.abort();
       const errorMsg = err instanceof Error ? err.message : String(err);
@@ -1849,6 +1982,8 @@ export class ManagedFxDriver {
       return `Thinking (${((now - turnStartedAt) / 1000).toFixed(1)}s)`;
     };
 
+    let didEpochRecovery = false;
+
     for (let attempt = 0; attempt < 3; attempt += 1) {
       let accumulatedText = '';
       let accumulatedThought = '';
@@ -1856,8 +1991,12 @@ export class ManagedFxDriver {
       let hadToolSinceLastThought = false;
       let hadToolError = false;
       let emittedStreamActivity = false;
+      let emittedVisibleText = false;
+      let pendingRefusalProbe = '';
+      let suppressedLibfxRefusal = false;
       const toolStartTimes = new Map<string, number>();
 
+      this.latestGoogleErrorByTurn.delete(turnId);
       runRecord.liveState.accumulatedText = '';
       runRecord.liveState.accumulatedThought = '';
       runRecord.liveState.hadTextSinceBoundary = false;
@@ -1953,51 +2092,77 @@ export class ManagedFxDriver {
         });
         runRecord.fxSession = fxSession;
 
-        const result = await this.googleWireModelStorage.run(activeModel, async () => {
-          const fxTurn = fxSession.prompt(promptInput, {
-            messageId: currentMessageId,
-            signal: runRecord.abortController.signal,
-          });
-
-          // Flush any steers that arrived during the brief async setup window.
-          for (const buffered of drainBufferedSteers()) {
-            fxSession
-              .steer(
-                buffered.text,
-                buffered.messageId ? { messageId: buffered.messageId } : undefined,
-              )
-              .then(buffered.resolve, buffered.reject);
+        const emitVisibleTextDelta = (delta: string) => {
+          if (!delta) return;
+          emittedStreamActivity = true;
+          emittedVisibleText = true;
+          runRecord.liveState.lastStreamActivityAt = Date.now();
+          runRecord.liveState.hadTextSinceBoundary = true;
+          let effectiveDelta = delta;
+          if (hadToolSinceLastText && effectiveDelta.length > 0) {
+            if (
+              accumulatedText.trim().length > 0 &&
+              !accumulatedText.endsWith('\n\n') &&
+              !effectiveDelta.startsWith('\n\n')
+            ) {
+              const sep =
+                accumulatedText.endsWith('\n') || effectiveDelta.startsWith('\n')
+                  ? '\n'
+                  : '\n\n';
+              effectiveDelta = sep + effectiveDelta;
+            }
+            hadToolSinceLastText = false;
           }
+          accumulatedText += effectiveDelta;
+          runRecord.liveState.accumulatedText = accumulatedText;
+          this.emitQueued(sessionId, {
+            type: 'text.delta',
+            turnId,
+            messageId: currentMessageId,
+            delta: effectiveDelta,
+          });
+        };
 
-          for await (const ev of fxTurn) {
-            if (ev.type === 'text_delta' && typeof ev.delta === 'string') {
-              emittedStreamActivity = true;
-              runRecord.liveState.lastStreamActivityAt = Date.now();
-              runRecord.liveState.hadTextSinceBoundary = true;
-              let effectiveDelta = ev.delta;
-              if (hadToolSinceLastText && effectiveDelta.length > 0) {
-                if (
-                  accumulatedText.trim().length > 0 &&
-                  !accumulatedText.endsWith('\n\n') &&
-                  !effectiveDelta.startsWith('\n\n')
-                ) {
-                  const sep =
-                    accumulatedText.endsWith('\n') || effectiveDelta.startsWith('\n')
-                      ? '\n'
-                      : '\n\n';
-                  effectiveDelta = sep + effectiveDelta;
+        const result = await this.googleTurnContextStorage.run(
+          { model: activeModel, turnId },
+          async () => {
+            const fxTurn = fxSession.prompt(promptInput, {
+              messageId: currentMessageId,
+              signal: runRecord.abortController.signal,
+            });
+
+            // Flush any steers that arrived during the brief async setup window.
+            for (const buffered of drainBufferedSteers()) {
+              fxSession
+                .steer(
+                  buffered.text,
+                  buffered.messageId ? { messageId: buffered.messageId } : undefined,
+                )
+                .then(buffered.resolve, buffered.reject);
+            }
+
+            for await (const ev of fxTurn) {
+              if (ev.type === 'text_delta' && typeof ev.delta === 'string') {
+                if (suppressedLibfxRefusal) {
+                  continue;
                 }
-                hadToolSinceLastText = false;
-              }
-              accumulatedText += effectiveDelta;
-              runRecord.liveState.accumulatedText = accumulatedText;
-              this.emitQueued(sessionId, {
-                type: 'text.delta',
-                turnId,
-                messageId: currentMessageId,
-                delta: effectiveDelta,
-              });
-            } else if (ev.type === 'reasoning_delta' && typeof ev.delta === 'string') {
+                if (!emittedVisibleText) {
+                  const candidate = pendingRefusalProbe + ev.delta;
+                  if (isConfirmedLibfxRefusalText(candidate)) {
+                    suppressedLibfxRefusal = true;
+                    pendingRefusalProbe = '';
+                    continue;
+                  }
+                  if (isPotentialLibfxRefusalPrefix(candidate)) {
+                    pendingRefusalProbe = candidate;
+                    continue;
+                  }
+                  pendingRefusalProbe = '';
+                  emitVisibleTextDelta(candidate);
+                } else {
+                  emitVisibleTextDelta(ev.delta);
+                }
+              } else if (ev.type === 'reasoning_delta' && typeof ev.delta === 'string') {
               emittedStreamActivity = true;
               runRecord.liveState.lastStreamActivityAt = Date.now();
               let effectiveThoughtDelta = ev.delta;
@@ -2090,7 +2255,100 @@ export class ManagedFxDriver {
           }
 
           return await fxTurn.result;
-        });
+        },
+        );
+
+        const capturedGoogleError = this.latestGoogleErrorByTurn.get(turnId);
+
+        // Flush any buffered prefix probe only if the turn ended normally (not a libfx refusal).
+        if (
+          !suppressedLibfxRefusal &&
+          pendingRefusalProbe.length > 0 &&
+          result.stopReason !== 'refused' &&
+          result.stopReason !== 'error'
+        ) {
+          emitVisibleTextDelta(pendingRefusalProbe);
+          pendingRefusalProbe = '';
+        }
+
+        // OpenClaw/Hermes-aligned reactive self-healing for `content_blocked` / `context_overflow` /
+        // `libfx` internal refusal notices: never leak raw `"so fx sent it again"` text into the
+        // conversation; rotate to a clean compacted/sanitized `fxSessionId` and retry once.
+        const isProviderRefusalOrOverflow =
+          !emittedVisibleText &&
+          !runRecord.cancelled &&
+          !runRecord.abortController.signal.aborted &&
+          (suppressedLibfxRefusal ||
+            result.stopReason === 'refused' ||
+            (result.stopReason === 'error' &&
+              (capturedGoogleError?.kind === 'content_blocked' ||
+                capturedGoogleError?.kind === 'context_overflow')));
+
+        if (isProviderRefusalOrOverflow) {
+          const recoveryReason: 'content_blocked' | 'context_overflow' =
+            capturedGoogleError?.kind === 'context_overflow'
+              ? 'context_overflow'
+              : 'content_blocked';
+
+          if (!didEpochRecovery && attempt < 2 && this.options.maybePrepareCleanEpoch) {
+            didEpochRecovery = true;
+            try {
+              const recoveryPrep = await this.options.maybePrepareCleanEpoch(
+                sessionId,
+                recoveryReason,
+                {
+                  currentFxSessionId: fxSessionId,
+                  currentMessageId,
+                  providerId: config.providerId,
+                  model: activeModel,
+                  mintNewFxSessionId: () => fxAgent.newSessionId(),
+                },
+              );
+              if (recoveryPrep?.rotated && recoveryPrep.fxSessionId?.trim()) {
+                fxSessionId = recoveryPrep.fxSessionId.trim();
+                this.fxSessionIds.set(sessionId, fxSessionId);
+                runRecord.fxSessionId = fxSessionId;
+                if (recoveryPrep.instructions?.trim()) {
+                  instructions = recoveryPrep.instructions;
+                }
+                currentMessageId = `msg_${randomUUID().replace(/-/g, '')}`;
+                runRecord.messageId = currentMessageId;
+                continue;
+              }
+            } catch {
+              // Fall through to clean structured error below
+            }
+          }
+
+          const formattedRefusal = formatProviderRefusalError(
+            capturedGoogleError,
+            result.error?.message || pendingRefusalProbe,
+          );
+          const normalizedRefusalUsage = normalizeFxUsageToManagedUsage(result.usage);
+          await this.emit(sessionId, {
+            type: 'turn.failed',
+            turnId,
+            messageId: currentMessageId,
+            error: formattedRefusal.message,
+            code: formattedRefusal.code,
+            ...(normalizedRefusalUsage ? { usage: normalizedRefusalUsage } : {}),
+          });
+          await this.emit(sessionId, {
+            type: 'session.updated',
+            status: 'error',
+          });
+          return {
+            sessionId,
+            turnId,
+            messageId: currentMessageId,
+            text: '',
+            thought: accumulatedThought,
+            stopReason: 'error',
+            usage: normalizedRefusalUsage,
+            error: formattedRefusal.message,
+            errorCode: formattedRefusal.code,
+          };
+        }
 
         // Transparent capability downgrade retry for `LIBFX_MODEL_UNSUPPORTED_FAST` / `LIBFX_MODEL_UNSUPPORTED_EFFORT`
         if (
@@ -2284,6 +2542,7 @@ export class ManagedFxDriver {
         };
       } finally {
         this.activeGoogleWireModels.delete(turnId);
+        this.latestGoogleErrorByTurn.delete(turnId);
         attemptActive = false;
         if (heartbeatTimer) {
           clearInterval(heartbeatTimer);

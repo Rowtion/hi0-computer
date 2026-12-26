@@ -5,6 +5,8 @@ export interface ManagedPromptContext {
   containerOnline?: boolean;
   /** Session-pinned user background context (deterministic language + explicit USER_PROFILE.md entries). */
   userContextBlock?: string;
+  /** Epoch-pinned structured compaction handoff block from earlier turns in this continuous stream. */
+  compactionHandoffBlock?: string;
   extraInstructions?: string;
 }
 
@@ -41,6 +43,10 @@ export function composeManagedAgentInstructions(context: ManagedPromptContext = 
     '- Ground UI claims in visible pixels, DOM text, or eval output (`exitCode: 0` is not UI evidence; report `UI_UNCHANGED_AFTER_ACTIONS` honestly).',
     '- Reply concisely in the user’s language. For reports, analyses, or `/workspace/out/` plots, write a freeform HTML report (`<img src="./...">`) and call `hi0_present`. Use `synthesize_intelligent_ui` (or inline ```` ```hi0-ui ```` with **Pin to Desktop**) only for quick cards.',
   ];
+
+  if (context.compactionHandoffBlock?.trim()) {
+    sections.push('', context.compactionHandoffBlock.trim());
+  }
 
   if (context.extraInstructions?.trim()) {
     sections.push('', context.extraInstructions.trim());

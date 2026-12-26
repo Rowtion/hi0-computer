@@ -7,6 +7,11 @@ export * from './sandbox-kernel-tools.js';
 export * from './resilient-fetch.js';
 export * from './anthropic-messages-fetch.js';
 export * from './google-interactions-fetch.js';
+export {
+  buildStructuredCompactionSummary,
+  formatCompactionHandoffBlock,
+  shouldProactivelyRotateEpoch,
+} from './context-compactor.js';
 export * from './model-catalog.js';
 export * from './pricing.js';
 export * from './providers.js';

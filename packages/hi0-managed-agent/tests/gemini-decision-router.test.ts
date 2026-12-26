@@ -620,10 +620,10 @@ describe('Context-aware, Prefix-Cache-clean GeminiDecisionRouter', () => {
         signal?.addEventListener('abort', onAbort, { once: true });
       });
 
-    // Case 1: Slow 404 on primary (100ms) + hanging fallback within 300ms shared budget
+    // Case 1: Slow 404 on primary (100ms) + hanging fallback within 450ms shared budget
     const attemptedModels1: string[] = [];
     const router1 = new GeminiDecisionRouter({
-      timeoutMs: 300,
+      timeoutMs: 450,
       fetchImpl: async (_url: string | URL | Request, init?: RequestInit) => {
         const body = JSON.parse(String(init?.body ?? '{}')) as { model?: string };
         attemptedModels1.push(String(body.model));
@@ -634,7 +634,7 @@ describe('Context-aware, Prefix-Cache-clean GeminiDecisionRouter', () => {
             { status: 404 },
           );
         }
-        // Fallback stalls until aborted by the remaining shared deadline (~200ms)
+        // Fallback stalls until aborted by the remaining shared deadline (~350ms)
         await waitAbortable(2_000, init?.signal);
         return makeDecisionsResponse({ needs_frontier_model: [0.1, 0.9] });
       },
@@ -652,12 +652,18 @@ describe('Context-aware, Prefix-Cache-clean GeminiDecisionRouter', () => {
       GEMINI_DECISION_FALLBACK_MODEL,
     ]);
     assert.equal(res1.source, 'heuristic_fallback');
+    assert.equal(
+      res1.targetModel,
+      GOOGLE_ROUTED_FRONTIER_MODEL,
+      'timeout fallback on non-trivial prompt must fail-safe to frontier Neon instead of downgrading to Helium',
+    );
+    assert.equal(res1.reason, 'uncertainty_escalation');
     assert.ok(
-      elapsed1 < 480,
-      `Expected shared 300ms budget to abort fallback well before 2x timeout (600ms), got ${elapsed1}ms`,
+      elapsed1 < 750,
+      `Expected shared 450ms budget to abort fallback well before 2x timeout (900ms), got ${elapsed1}ms`,
     );
 
-    // Case 2: Slow 404 on primary (220ms) leaves < 120ms remaining -> skips fallback retry altogether
+    // Case 2: Slow 404 on primary (220ms) within 300ms budget leaves < 200ms remaining -> skips fallback retry altogether
     // AND persists `gemini-decision-1` immediately so the next turn skips `gemini-decision-2`.
     const attemptedModels2: string[] = [];
     let shouldDelayPrimary = true;
@@ -699,13 +705,13 @@ describe('Context-aware, Prefix-Cache-clean GeminiDecisionRouter', () => {
     assert.equal(res2Next.decisionModelUsed, GEMINI_DECISION_FALLBACK_MODEL);
   });
 
-  it('opens a short per-endpoint cooldown after a single timeout and resumes API calls after expiry without penalizing caller aborts', async () => {
+  it('opens a short per-endpoint cooldown after 3 consecutive timeouts and resumes API calls after expiry without penalizing caller aborts', async () => {
     let fakeNow = 1_700_000_000_000;
     let shouldStall = true;
     let fetchCalls = 0;
 
     const router = new GeminiDecisionRouter({
-      timeoutMs: 250,
+      timeoutMs: 120,
       now: () => fakeNow,
       fetchImpl: async (_url: string | URL | Request, init?: RequestInit) => {
         fetchCalls += 1;
@@ -730,32 +736,43 @@ describe('Context-aware, Prefix-Cache-clean GeminiDecisionRouter', () => {
       },
     });
 
-    // A single timeout immediately opens the 30s cooldown
-    const fail1 = await router.routeTurn({ apiKey: 'test-key', promptText: 'hi 1' });
+    // First 2 timeouts do NOT trip the circuit breaker (resilient to transient jitter)
+    const fail1 = await router.routeTurn({ apiKey: 'test-key', promptText: 'check report 1' });
     assert.equal(fail1.source, 'heuristic_fallback');
+    assert.equal(fail1.targetModel, GOOGLE_ROUTED_FRONTIER_MODEL);
     assert.equal(fetchCalls, 1);
+
+    const fail2 = await router.routeTurn({ apiKey: 'test-key', promptText: 'check report 2' });
+    assert.equal(fail2.source, 'heuristic_fallback');
+    assert.equal(fetchCalls, 2);
+
+    // 3rd consecutive timeout opens the 30s cooldown
+    const fail3 = await router.routeTurn({ apiKey: 'test-key', promptText: 'check report 3' });
+    assert.equal(fail3.source, 'heuristic_fallback');
+    assert.equal(fetchCalls, 3);
 
     // During cooldown window -> returns heuristic_fallback immediately with 0 network calls
     fakeNow += 10_000;
-    const cooled1 = await router.routeTurn({ apiKey: 'test-key', promptText: 'hi 2' });
+    const cooled1 = await router.routeTurn({ apiKey: 'test-key', promptText: 'check report 4' });
     assert.equal(cooled1.source, 'heuristic_fallback');
-    assert.equal(fetchCalls, 1);
+    assert.equal(cooled1.targetModel, GOOGLE_ROUTED_FRONTIER_MODEL);
+    assert.equal(fetchCalls, 3);
 
     fakeNow += 19_999;
-    const cooled2 = await router.routeTurn({ apiKey: 'test-key', promptText: 'hi 3' });
+    const cooled2 = await router.routeTurn({ apiKey: 'test-key', promptText: 'check report 5' });
     assert.equal(cooled2.source, 'heuristic_fallback');
-    assert.equal(fetchCalls, 1);
+    assert.equal(fetchCalls, 3);
 
     // After 30s cooldown expires -> resumes calling /v1beta/decisions and resets health on success
     shouldStall = false;
     fakeNow += 2;
-    const recovered = await router.routeTurn({ apiKey: 'test-key', promptText: 'hi 4' });
+    const recovered = await router.routeTurn({ apiKey: 'test-key', promptText: 'check report 6' });
     assert.equal(recovered.source, 'decisions_api');
     assert.equal(recovered.targetModel, GOOGLE_ROUTED_FAST_MODEL);
-    assert.equal(fetchCalls, 2);
+    assert.equal(fetchCalls, 4);
 
     // Caller-initiated aborts must NOT trigger endpoint cooldown
-    for (let i = 0; i < 3; i += 1) {
+    for (let i = 0; i < 4; i += 1) {
       const ac = new AbortController();
       ac.abort();
       const aborted = await router.routeTurn({
@@ -765,9 +782,9 @@ describe('Context-aware, Prefix-Cache-clean GeminiDecisionRouter', () => {
       });
       assert.equal(aborted.source, 'heuristic_fallback');
     }
-    const afterAborts = await router.routeTurn({ apiKey: 'test-key', promptText: 'hi 5' });
+    const afterAborts = await router.routeTurn({ apiKey: 'test-key', promptText: 'check report 7' });
     assert.equal(afterAborts.source, 'decisions_api');
-    assert.equal(fetchCalls, 3);
+    assert.equal(fetchCalls, 5);
   });
 
   it('bypasses /v1beta/decisions via local_fast_path for deterministic tool-error escalations, trivial prompts, explicit deep audits, and short frontier continuations', async () => {
@@ -864,9 +881,29 @@ describe('Context-aware, Prefix-Cache-clean GeminiDecisionRouter', () => {
     assert.equal(fetchCalls, 1);
   });
 
-  it('enforces the tighter 300ms default timeout on ambiguous prompts and emits accurate turn.started telemetry for fast-path and remote decisions', async () => {
-    // 1. Default timeout budget (~300ms) on stalling ambiguous prompt
-    const stallingRouter = new GeminiDecisionRouter({
+  it('accommodates real-world ~400ms /v1beta/decisions latency under the 1500ms default budget, fail-safes non-trivial domain queries to Neon on outage, and emits accurate turn.started telemetry', async () => {
+    // 1. Real-world ~400ms latency must succeed under default 1500ms timeout (previously killed by 300ms cap)
+    const realisticLatencyRouter = new GeminiDecisionRouter({
+      fetchImpl: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 380));
+        return makeDecisionsResponse({
+          needs_frontier_model: [0.96, 0.96],
+          needs_deep_thinking_effort: [0.55, 0.85],
+        });
+      },
+    });
+    const realisticResult = await realisticLatencyRouter.routeTurn({
+      apiKey: 'test-google-key',
+      promptText: '帮我做一个肺腺癌公共数据集的转录组差异分析',
+    });
+    assert.equal(realisticResult.source, 'decisions_api');
+    assert.equal(realisticResult.targetModel, GOOGLE_ROUTED_FRONTIER_MODEL);
+    assert.equal(realisticResult.effort, 'medium');
+
+    // 2. When /v1beta/decisions fails/times out, arbitrary domain queries fail-safe to Neon (medium)
+    // without needing any hardcoded discipline keyword regex!
+    const failingRouter = new GeminiDecisionRouter({
+      timeoutMs: 120,
       fetchImpl: async (_url: string | URL | Request, init?: RequestInit) => {
         await new Promise<void>((resolve, reject) => {
           if (init?.signal?.aborted) {
@@ -886,17 +923,14 @@ describe('Context-aware, Prefix-Cache-clean GeminiDecisionRouter', () => {
         return makeDecisionsResponse({ needs_frontier_model: [0.1, 0.9] });
       },
     });
-    const startMs = Date.now();
-    const timedOut = await stallingRouter.routeTurn({
+    const timedOut = await failingRouter.routeTurn({
       apiKey: 'test-google-key',
-      promptText: '帮我看看这段日志是不是正常',
+      promptText: '帮我做一个肺腺癌公共数据集的转录组差异分析',
     });
-    const elapsedMs = Date.now() - startMs;
     assert.equal(timedOut.source, 'heuristic_fallback');
-    assert.ok(
-      elapsedMs < 650,
-      `Expected default 300ms timeout to abort well before old 800ms budget, got ${elapsedMs}ms`,
-    );
+    assert.equal(timedOut.targetModel, GOOGLE_ROUTED_FRONTIER_MODEL);
+    assert.equal(timedOut.effort, 'medium');
+    assert.equal(timedOut.reason, 'uncertainty_escalation');
 
     // 2. End-to-end ManagedFxDriver turn.started telemetry for local_fast_path vs decisions_api
     let decisionCalls = 0;
