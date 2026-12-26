@@ -1084,6 +1084,18 @@ interface LiveConnectMetadata {
   initialExtras: GeminiLiveStageExtras | null;
 }
 
+type CredentialRefreshErrorCode = 'aborted' | 'missing_key' | 'timeout' | 'failed';
+
+class CredentialRefreshError extends Error {
+  readonly code: CredentialRefreshErrorCode;
+
+  constructor(code: CredentialRefreshErrorCode, message: string) {
+    super(message);
+    this.name = 'CredentialRefreshError';
+    this.code = code;
+  }
+}
+
 /**
  * Production Full-Duplex Audio-Visual Transport for Google AI Studio `gemini-live-1`
  * (`/v1beta/interactions/live`), with automatic staggered fallback to `BidiGenerateContent`
@@ -1101,6 +1113,8 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
   >();
   private readonly recentMilestones: GeminiLiveWorkerMilestone[] = [];
   private readonly preConnectAudioQueue: Array<{ pcmBytes: Buffer; sampleRateHz: number }> = [];
+  private readonly seenApiKeys = new Set<string>();
+  private readonly activeCredentialRefreshAborts = new Set<() => void>();
   private preConnectAudioBytes = 0;
 
   private ws: LiveWebSocketLike | null = null;
@@ -1213,6 +1227,151 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
         // Isolate subscriber exceptions so live audio stream never drops
       }
     }
+  }
+
+  private recordSeenApiKey(apiKey?: string): void {
+    const trimmed = apiKey?.trim();
+    if (trimmed) {
+      this.seenApiKeys.add(trimmed);
+    }
+  }
+
+  private scrubTransportSecretText(raw: string, extraApiKey?: string): string {
+    let safe = scrubSecretText(raw, extraApiKey ?? this.activeCreds?.apiKey);
+    if (this.activeCreds?.apiKey && this.activeCreds.apiKey !== extraApiKey) {
+      safe = scrubSecretText(safe, this.activeCreds.apiKey);
+    }
+    for (const key of this.seenApiKeys) {
+      if (key !== extraApiKey && key !== this.activeCreds?.apiKey) {
+        safe = scrubSecretText(safe, key);
+      }
+    }
+    return safe;
+  }
+
+  private abortActiveCredentialRefreshes(): void {
+    for (const cancel of Array.from(this.activeCredentialRefreshAborts)) {
+      this.activeCredentialRefreshAborts.delete(cancel);
+      try {
+        cancel();
+      } catch {
+        // Ignore cancellation errors
+      }
+    }
+  }
+
+  private async refreshActiveCredentials(
+    sessionId: string,
+    opts?: {
+      timeoutMs?: number;
+      signal?: AbortSignal;
+      isAborted?: () => boolean;
+      abortErrorMessage?: string;
+      missingKeyErrorMessage?: string;
+      timeoutErrorMessage?: string | (() => string);
+    },
+  ): Promise<GeminiLiveDuplexCredentials> {
+    const abortMessage = opts?.abortErrorMessage ?? 'Live credential refresh aborted.';
+    const missingKeyMessage =
+      opts?.missingKeyErrorMessage ?? 'Google Gemini API key is not configured on the host.';
+    const checkAborted = (): boolean =>
+      Boolean(opts?.signal?.aborted || this.isTearingDown() || opts?.isAborted?.());
+
+    this.recordSeenApiKey(this.activeCreds?.apiKey);
+    if (checkAborted()) {
+      throw new CredentialRefreshError('aborted', abortMessage);
+    }
+
+    const resolvePromise = Promise.resolve().then(() => this.options.resolveCredentials(sessionId));
+    // Prevent unhandled rejection if the race settles early via abort or timeout
+    resolvePromise.catch(() => {});
+
+    let rawCreds: GeminiLiveDuplexCredentials;
+    try {
+      rawCreds = await new Promise<GeminiLiveDuplexCredentials>((resolve, reject) => {
+        let settled = false;
+        let timer: ReturnType<typeof setTimeout> | null = null;
+
+        const cleanup = () => {
+          if (timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          opts?.signal?.removeEventListener('abort', onAbort);
+          this.activeCredentialRefreshAborts.delete(onAbort);
+        };
+
+        const finishResolve = (creds: GeminiLiveDuplexCredentials) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve(creds);
+        };
+
+        const finishReject = (err: unknown) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(err);
+        };
+
+        const onAbort = () => {
+          finishReject(new CredentialRefreshError('aborted', abortMessage));
+        };
+
+        this.activeCredentialRefreshAborts.add(onAbort);
+        if (opts?.signal) {
+          if (opts.signal.aborted) {
+            onAbort();
+            return;
+          }
+          opts.signal.addEventListener('abort', onAbort, { once: true });
+        }
+
+        if (opts?.timeoutMs !== undefined && Number.isFinite(opts.timeoutMs)) {
+          const budgetMs = Math.max(1, Math.floor(opts.timeoutMs));
+          timer = setTimeout(() => {
+            const msg =
+              typeof opts.timeoutErrorMessage === 'function'
+                ? opts.timeoutErrorMessage()
+                : (opts.timeoutErrorMessage ??
+                  `Live credential resolution timed out after ${budgetMs}ms.`);
+            finishReject(new CredentialRefreshError('timeout', msg));
+          }, budgetMs);
+          timer.unref?.();
+        }
+
+        resolvePromise.then(finishResolve, finishReject);
+      });
+    } catch (err) {
+      if (err instanceof CredentialRefreshError) {
+        throw err;
+      }
+      if (checkAborted()) {
+        throw new CredentialRefreshError('aborted', abortMessage);
+      }
+      const safeMsg = this.scrubTransportSecretText(
+        err instanceof Error ? err.message : String(err),
+      );
+      throw new CredentialRefreshError('failed', safeMsg);
+    }
+
+    const trimmedApiKey = rawCreds?.apiKey?.trim() ?? '';
+    if (trimmedApiKey) {
+      this.recordSeenApiKey(trimmedApiKey);
+    }
+
+    if (checkAborted()) {
+      throw new CredentialRefreshError('aborted', abortMessage);
+    }
+
+    if (!trimmedApiKey) {
+      throw new CredentialRefreshError('missing_key', missingKeyMessage);
+    }
+
+    const updated: GeminiLiveDuplexCredentials = { ...rawCreds, apiKey: trimmedApiKey };
+    this.activeCreds = updated;
+    return updated;
   }
 
   private getEffectiveLiveStageTools(): LiveFunctionToolDeclaration[] {
@@ -1354,15 +1513,17 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     this.currentOutputSampleRateHz =
       options.outputSampleRateHz ?? GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ;
 
-    const creds = await this.options.resolveCredentials(options.sessionId);
-    if (isStaleOrAborted()) {
-      throw new Error('Live WebRTC interaction setup aborted.');
-    }
-    const apiKey = creds.apiKey?.trim() ?? '';
-    if (!apiKey) {
-      throw new Error('Google Gemini API key is not configured on the host.');
-    }
-    this.activeCreds = { ...creds, apiKey };
+    const handshakeStartedAt = Date.now();
+    const handshakeBudgetMs = Math.max(2_500, this.options.handshakeTimeoutMs ?? 10_000);
+    const creds = await this.refreshActiveCredentials(options.sessionId, {
+      timeoutMs: handshakeBudgetMs,
+      signal: attemptSignal,
+      isAborted: isStaleOrAborted,
+      abortErrorMessage: 'Live WebRTC interaction setup aborted.',
+      missingKeyErrorMessage: 'Google Gemini API key is not configured on the host.',
+      timeoutErrorMessage: `Live WebRTC interaction setup timed out after ${handshakeBudgetMs}ms.`,
+    });
+    const apiKey = creds.apiKey;
 
     const [initialSnapshot, initialExtras] = await Promise.all([
       Promise.resolve()
@@ -1384,8 +1545,11 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     const restBase = buildGeminiInteractionsRestBaseUrl(creds.baseUrl);
     const fetchFn = this.options.fetchImpl ?? globalThis.fetch;
 
-    const timeoutMs = Math.max(2_500, this.options.handshakeTimeoutMs ?? 10_000);
-    const linkedAbort = createLinkedTimeoutAbort(timeoutMs, attemptSignal);
+    const remainingTimeoutMs = handshakeBudgetMs - (Date.now() - handshakeStartedAt);
+    if (remainingTimeoutMs <= 0) {
+      throw new Error(`Live WebRTC interaction setup timed out after ${handshakeBudgetMs}ms.`);
+    }
+    const linkedAbort = createLinkedTimeoutAbort(remainingTimeoutMs, attemptSignal);
     this.activeWebRtcAbortController = linkedAbort.controller;
     let res: Response;
     try {
@@ -1418,7 +1582,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
         throw new Error('Live WebRTC interaction setup aborted.');
       }
       throw new Error(
-        scrubSecretText(
+        this.scrubTransportSecretText(
           `Failed to create Live WebRTC interaction: ${err instanceof Error ? err.message : String(err)}`,
           apiKey,
         ),
@@ -1452,7 +1616,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
           ? errObj.message.trim()
           : `HTTP ${res.status}`;
       throw new Error(
-        scrubSecretText(`Live WebRTC interaction creation failed (${errMsg})`, apiKey),
+        this.scrubTransportSecretText(`Live WebRTC interaction creation failed (${errMsg})`, apiKey),
       );
     }
 
@@ -1495,15 +1659,27 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     if (!targetId) {
       throw new Error('No prepared Live WebRTC interaction ID available for SDP exchange.');
     }
-    const apiKey = this.activeCreds?.apiKey?.trim() ?? '';
-    if (!apiKey) {
-      throw new Error('Google Gemini API key is unavailable for WebRTC SDP exchange.');
-    }
-    const restBase = buildGeminiInteractionsRestBaseUrl(this.activeCreds?.baseUrl);
+
+    const handshakeStartedAt = Date.now();
+    const handshakeBudgetMs = Math.max(2_500, this.options.handshakeTimeoutMs ?? 10_000);
+    const activeSessionId = this.attachedOptions?.sessionId ?? '';
+    const creds = await this.refreshActiveCredentials(activeSessionId, {
+      timeoutMs: handshakeBudgetMs,
+      signal: guard?.signal,
+      isAborted: isStaleOrAborted,
+      abortErrorMessage: 'Live WebRTC SDP exchange aborted.',
+      missingKeyErrorMessage: 'Google Gemini API key is unavailable for WebRTC SDP exchange.',
+      timeoutErrorMessage: `Live WebRTC SDP exchange timed out after ${handshakeBudgetMs}ms.`,
+    });
+    const apiKey = creds.apiKey;
+    const restBase = buildGeminiInteractionsRestBaseUrl(creds.baseUrl);
     const fetchFn = this.options.fetchImpl ?? globalThis.fetch;
 
-    const timeoutMs = Math.max(2_500, this.options.handshakeTimeoutMs ?? 10_000);
-    const linkedAbort = createLinkedTimeoutAbort(timeoutMs, guard?.signal);
+    const remainingTimeoutMs = handshakeBudgetMs - (Date.now() - handshakeStartedAt);
+    if (remainingTimeoutMs <= 0) {
+      throw new Error(`Live WebRTC SDP exchange timed out after ${handshakeBudgetMs}ms.`);
+    }
+    const linkedAbort = createLinkedTimeoutAbort(remainingTimeoutMs, guard?.signal);
     this.activeWebRtcAbortController = linkedAbort.controller;
     let res: Response;
     try {
@@ -1517,8 +1693,11 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
         signal: linkedAbort.signal,
       });
     } catch (err) {
+      if (isStaleOrAborted()) {
+        throw new Error('Live WebRTC SDP exchange aborted.');
+      }
       throw new Error(
-        scrubSecretText(
+        this.scrubTransportSecretText(
           `Live WebRTC SDP exchange failed: ${err instanceof Error ? err.message : String(err)}`,
           apiKey,
         ),
@@ -1549,7 +1728,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
           ? errObj.message.trim()
           : `HTTP ${res.status}`;
       throw new Error(
-        scrubSecretText(`Live WebRTC SDP signaling rejected (${errMsg})`, apiKey),
+        this.scrubTransportSecretText(`Live WebRTC SDP signaling rejected (${errMsg})`, apiKey),
       );
     }
 
@@ -1834,28 +2013,61 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       this.abortCleanup = () => options.signal?.removeEventListener('abort', onAbort);
     }
 
-    const creds = await this.options.resolveCredentials(options.sessionId);
-    if (this.isTearingDown() || options.signal?.aborted) {
+    const handshakeStartedAt = Date.now();
+    const handshakeBudgetMs = Math.max(
+      500,
+      this.options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS,
+    );
+    let creds: GeminiLiveDuplexCredentials;
+    try {
+      creds = await this.refreshActiveCredentials(options.sessionId, {
+        timeoutMs: handshakeBudgetMs,
+        signal: options.signal,
+        isAborted: () => this.isTearingDown() || Boolean(options.signal?.aborted),
+        abortErrorMessage: 'Live Duplex Voice attach cancelled.',
+        missingKeyErrorMessage: 'Google Gemini API key is not configured on the host.',
+        timeoutErrorMessage: `Live Duplex Voice attach timed out after ${handshakeBudgetMs}ms.`,
+      });
+    } catch (err) {
       this.clearPreConnectAudioQueue();
-      throw new Error('Live Duplex Voice attach cancelled.');
+      if (err instanceof CredentialRefreshError && err.code === 'aborted') {
+        throw new Error('Live Duplex Voice attach cancelled.');
+      }
+      if (!this.isTearingDown()) {
+        this.lifecycleState = 'closed';
+      }
+      throw new Error(
+        this.scrubTransportSecretText(err instanceof Error ? err.message : String(err)),
+      );
     }
-    const apiKey = creds.apiKey?.trim() ?? '';
-    if (!apiKey) {
-      this.lifecycleState = 'closed';
-      throw new Error('Google Gemini API key is not configured on the host.');
-    }
-    this.activeCreds = { ...creds, apiKey };
+    const apiKey = creds.apiKey;
 
     // Start lightweight metadata loading in parallel with WebSocket dialing;
     // awaited inside `onOpen` right before sending `interaction.create` or `setup`.
     const metadataPromise = this.loadConnectMetadata(options.sessionId, getSnapshot);
 
     const { candidates, cacheKey, preferredMode, cacheHit } =
-      this.buildConnectionCandidates(this.activeCreds);
+      this.buildConnectionCandidates(creds);
 
     if (this.isTearingDown() || options.signal?.aborted) {
       this.clearPreConnectAudioQueue();
       throw new Error('Live Duplex Voice attach cancelled.');
+    }
+
+    const remainingHandshakeMs = handshakeBudgetMs - (Date.now() - handshakeStartedAt);
+    if (remainingHandshakeMs <= 0) {
+      this.clearPreConnectAudioQueue();
+      if (!this.isTearingDown()) {
+        this.lifecycleState = 'closed';
+      }
+      const timeoutErr = `Live Duplex Voice attach timed out after ${handshakeBudgetMs}ms.`;
+      this.emit({
+        type: 'audio.error',
+        sessionId: this.attachedOptions?.sessionId ?? options.sessionId,
+        error: timeoutErr,
+        timestamp: Date.now(),
+      });
+      throw new Error(timeoutErr);
     }
 
     const errors: string[] = [];
@@ -1864,9 +2076,10 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     if (cacheHit && candidates.length > 1) {
       const primary = candidates[0]!;
       try {
-        winner = await this.connectCandidates([primary], this.activeCreds, metadataPromise, {
+        winner = await this.connectCandidates([primary], creds, metadataPromise, {
           stagger: false,
           signal: options.signal,
+          handshakeTimeoutMs: remainingHandshakeMs,
         });
       } catch (err) {
         if (this.isTearingDown() || options.signal?.aborted) {
@@ -1874,20 +2087,25 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
           throw new Error('Live Duplex Voice attach cancelled.');
         }
         verifiedCandidateCache.delete(cacheKey);
-        const safeMsg = scrubSecretText(
+        const safeMsg = this.scrubTransportSecretText(
           err instanceof Error ? err.message : String(err),
           apiKey,
         );
         errors.push(safeMsg);
         if (!isNonRetryableErrorMessage(safeMsg)) {
           try {
+            const fallbackRemainingMs = Math.max(
+              1,
+              handshakeBudgetMs - (Date.now() - handshakeStartedAt),
+            );
             winner = await this.connectCandidates(
               candidates.slice(1),
-              this.activeCreds,
+              creds,
               metadataPromise,
               {
                 stagger: true,
                 signal: options.signal,
+                handshakeTimeoutMs: fallbackRemainingMs,
               },
             );
           } catch (fallbackErr) {
@@ -1896,7 +2114,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
               throw new Error('Live Duplex Voice attach cancelled.');
             }
             errors.push(
-              scrubSecretText(
+              this.scrubTransportSecretText(
                 fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr),
                 apiKey,
               ),
@@ -1906,9 +2124,10 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       }
     } else {
       try {
-        winner = await this.connectCandidates(candidates, this.activeCreds, metadataPromise, {
+        winner = await this.connectCandidates(candidates, creds, metadataPromise, {
           stagger: candidates.length > 1,
           signal: options.signal,
+          handshakeTimeoutMs: remainingHandshakeMs,
         });
       } catch (err) {
         if (this.isTearingDown() || options.signal?.aborted) {
@@ -1916,7 +2135,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
           throw new Error('Live Duplex Voice attach cancelled.');
         }
         errors.push(
-          scrubSecretText(err instanceof Error ? err.message : String(err), apiKey),
+          this.scrubTransportSecretText(err instanceof Error ? err.message : String(err), apiKey),
         );
       }
     }
@@ -3027,7 +3246,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       this.emit({
         type: 'audio.error',
         sessionId,
-        error: scrubSecretText(rawErr, this.activeCreds?.apiKey),
+        error: this.scrubTransportSecretText(rawErr),
         timestamp: Date.now(),
       });
       return;
@@ -3256,10 +3475,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
         isError = true;
         resultPayload = {
           ok: false,
-          error: scrubSecretText(
-            err instanceof Error ? err.message : String(err),
-            this.activeCreds?.apiKey,
-          ),
+          error: this.scrubTransportSecretText(err instanceof Error ? err.message : String(err)),
         };
       }
 
@@ -3941,14 +4157,14 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
           } catch (err) {
             lastOk = false;
             if (!this.isTearingDown()) {
-              const safeErr = scrubSecretText(
+              const safeErr = this.scrubTransportSecretText(
                 err instanceof Error ? err.message : 'Failed to switch Live WebRTC voice',
-                this.activeCreds?.apiKey,
               );
-              if (activeSessionId) {
+              const currentSessionId = this.attachedOptions?.sessionId ?? activeSessionId;
+              if (currentSessionId) {
                 this.emit({
                   type: 'audio.error',
-                  sessionId: activeSessionId,
+                  sessionId: currentSessionId,
                   error: safeErr,
                   timestamp: Date.now(),
                 });
@@ -3981,22 +4197,49 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
         let connectedOk = false;
         let lastConnectErr: unknown = null;
         for (let attempt = 0; attempt < 2 && !this.isTearingDown(); attempt += 1) {
+          const attemptStartedAt = Date.now();
+          const handshakeBudgetMs = Math.max(
+            500,
+            this.options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS,
+          );
+          const currentSessionId = this.attachedOptions?.sessionId ?? activeSessionId;
           try {
+            const refreshedCreds = await this.refreshActiveCredentials(currentSessionId, {
+              timeoutMs: handshakeBudgetMs,
+              isAborted: () => this.isTearingDown() || !this.attachedOptions,
+              abortErrorMessage: 'voice_switch_aborted',
+              missingKeyErrorMessage: 'Google Gemini API key is not configured on the host.',
+              timeoutErrorMessage: `Live voice switch timed out after ${handshakeBudgetMs}ms.`,
+            });
+            if (this.isTearingDown()) {
+              break;
+            }
+            const remainingHandshakeMs = handshakeBudgetMs - (Date.now() - attemptStartedAt);
+            if (remainingHandshakeMs <= 0) {
+              throw new Error(`Live voice switch timed out after ${handshakeBudgetMs}ms.`);
+            }
             await this.connectCandidate(
               this.activeMode,
               this.activeModel,
-              this.activeCreds,
+              refreshedCreds,
               metadataPromise,
+              { handshakeTimeoutMs: remainingHandshakeMs },
             );
             connectedOk = true;
             break;
           } catch (err) {
+            if (err instanceof CredentialRefreshError && err.code === 'aborted') {
+              lastConnectErr = err;
+              break;
+            }
             lastConnectErr = err;
-            const safeMsg = scrubSecretText(
+            const safeMsg = this.scrubTransportSecretText(
               err instanceof Error ? err.message : String(err),
-              this.activeCreds.apiKey,
             );
-            if (isNonRetryableErrorMessage(safeMsg)) {
+            if (
+              (err instanceof CredentialRefreshError && err.code === 'missing_key') ||
+              isNonRetryableErrorMessage(safeMsg)
+            ) {
               break;
             }
           }
@@ -4005,16 +4248,16 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
         if (!connectedOk) {
           lastOk = false;
           if (!this.isTearingDown()) {
-            const safeErr = scrubSecretText(
+            const safeErr = this.scrubTransportSecretText(
               lastConnectErr instanceof Error
                 ? lastConnectErr.message
                 : 'Failed to switch Live voice upstream',
-              this.activeCreds?.apiKey,
             );
-            if (activeSessionId) {
+            const currentSessionId = this.attachedOptions?.sessionId ?? activeSessionId;
+            if (currentSessionId) {
               this.emit({
                 type: 'audio.error',
-                sessionId: activeSessionId,
+                sessionId: currentSessionId,
                 error: safeErr,
                 timestamp: Date.now(),
               });
@@ -4141,6 +4384,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
   ): void {
     const prevSessionId = this.attachedOptions?.sessionId ?? '';
     this.cancelPendingReconnectTimer();
+    this.abortActiveCredentialRefreshes();
     const abortHandshake = this.activeHandshakeAbort;
     this.activeHandshakeAbort = null;
     abortHandshake?.();
@@ -4158,7 +4402,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       this.emit({
         type: 'audio.closed',
         sessionId: prevSessionId,
-        reason: scrubSecretText(reason, this.activeCreds?.apiKey),
+        reason: this.scrubTransportSecretText(reason),
         closeKind,
         ...(code !== undefined ? { code } : {}),
         timestamp: Date.now(),
@@ -4187,19 +4431,8 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     }
     const initialSessionId = this.attachedOptions.sessionId;
     const getCurrentSessionId = () => this.attachedOptions?.sessionId ?? initialSessionId;
-    const seenApiKeys = new Set<string>();
-    if (this.activeCreds.apiKey) {
-      seenApiKeys.add(this.activeCreds.apiKey);
-    }
-    const scrubReconnectError = (raw: string): string => {
-      let safe = scrubSecretText(raw, this.activeCreds?.apiKey);
-      for (const key of seenApiKeys) {
-        if (key !== this.activeCreds?.apiKey) {
-          safe = scrubSecretText(safe, key);
-        }
-      }
-      return safe;
-    };
+    this.recordSeenApiKey(this.activeCreds.apiKey);
+    const scrubReconnectError = (raw: string): string => this.scrubTransportSecretText(raw);
     const safeTriggerReason = scrubReconnectError(triggerReason);
     const maxAttempts = Math.max(
       0,
@@ -4261,48 +4494,36 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       const currentSessionId = getCurrentSessionId();
       const preCredsElapsedMs = Date.now() - startedAt;
       const credsBudgetMs = Math.max(1, maxElapsedMs - preCredsElapsedMs);
-      let credsTimedOut = false;
-      let credsTimer: ReturnType<typeof setTimeout> | null = null;
       try {
-        const freshCreds = await Promise.race([
-          Promise.resolve(this.options.resolveCredentials(currentSessionId)),
-          new Promise<never>((_, reject) => {
-            credsTimer = setTimeout(() => {
-              credsTimedOut = true;
-              const nowElapsed = Date.now() - startedAt;
-              reject(
-                new Error(
-                  `Reconnect time budget exhausted after ${nowElapsed}ms (${lastErrorMessage})`,
-                ),
-              );
-            }, credsBudgetMs);
-            credsTimer.unref?.();
-          }),
-        ]);
-        if (this.isTearingDown() || !this.attachedOptions || !this.snapshotGetter) {
-          return;
-        }
-        const freshApiKey = freshCreds.apiKey?.trim() ?? '';
-        if (!freshApiKey) {
-          lastErrorMessage = 'Google Gemini API key is not configured on the host.';
-          break;
-        }
-        if (this.activeCreds?.apiKey) {
-          seenApiKeys.add(this.activeCreds.apiKey);
-        }
-        seenApiKeys.add(freshApiKey);
-        this.activeCreds = { ...freshCreds, apiKey: freshApiKey };
+        await this.refreshActiveCredentials(currentSessionId, {
+          timeoutMs: credsBudgetMs,
+          isAborted: () => this.isTearingDown() || !this.attachedOptions || !this.snapshotGetter,
+          missingKeyErrorMessage: 'Google Gemini API key is not configured on the host.',
+          timeoutErrorMessage: () =>
+            `Reconnect time budget exhausted after ${Date.now() - startedAt}ms (${lastErrorMessage})`,
+        });
       } catch (err) {
+        if (err instanceof CredentialRefreshError) {
+          if (err.code === 'aborted') {
+            return;
+          }
+          const safeErr = scrubReconnectError(err.message);
+          lastErrorMessage = safeErr;
+          if (
+            err.code === 'missing_key' ||
+            err.code === 'timeout' ||
+            isNonRetryableErrorMessage(safeErr)
+          ) {
+            break;
+          }
+          continue;
+        }
         const safeErr = scrubReconnectError(err instanceof Error ? err.message : String(err));
         lastErrorMessage = safeErr;
-        if (credsTimedOut || isNonRetryableErrorMessage(safeErr)) {
+        if (isNonRetryableErrorMessage(safeErr)) {
           break;
         }
         continue;
-      } finally {
-        if (credsTimer !== null) {
-          clearTimeout(credsTimer);
-        }
       }
 
       const postCredsElapsedMs = Date.now() - startedAt;
@@ -4430,6 +4651,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     const prevSessionId = this.attachedOptions?.sessionId;
     this.lifecycleState = 'detaching';
     this.cancelPendingReconnectTimer();
+    this.abortActiveCredentialRefreshes();
     const abortHandshake = this.activeHandshakeAbort;
     this.activeHandshakeAbort = null;
     abortHandshake?.();
