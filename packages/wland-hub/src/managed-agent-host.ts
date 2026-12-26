@@ -3361,9 +3361,9 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
   let latestCachedStageFrame: { frame: ManagedStageFrame; capturedAt: number } | null = null;
   const codeModeByName = new Map(CODE_MODE_MCP_TOOL_DEFINITIONS.map((d) => [d.name, d]));
   const BUILTIN_HI0_SEARCH_DESCRIPTION =
-    'On-demand Hi0 Computer inspector: query open Wayland windows, installed desktop apps, linked /projects mounts, devPorts, or recipes when unknown. Do NOT call routinely at task start; jump directly to file/shell tools or `hi0_execute` unless you specifically need to discover unknown windows/ports.';
+    'On-demand Hi0 Computer inspector: query open Wayland windows, installed desktop apps, linked /projects mounts, devPorts, or recipes when unknown. Do NOT call routinely at task start; jump directly to `hi0_execute` (Code Mode) for batched Python/data/GUI workflows, `read_file`/`write_file`/`edit_file` for file edits, or `shell` for CLI/package installs.';
   const BUILTIN_HI0_EXECUTE_SDK_HINT =
-    ' Pre-imported `hi0` Python SDK: `hi0.phase`, `hi0.deliver`, `hi0.result`, `hi0.out_path`, `hi0.app.{launch,open_sources,list,window,expose,unexpose}`, `hi0.ui.{snapshot,observe,click,click_text,fill,type,press,pointer,console,network,wait,screenshot,eval}`, `hi0.desktop.{list,pin_ui,pin_widget,remove,clear}`.';
+    ' Preferred Code Mode runner for multi-step Python scripts, data/scientific workflows, and desktop/browser automation in one fast round-trip (always pass `title` and call `hi0.phase("...")` for crisp progress). Pre-imported `hi0` Python SDK: `hi0.phase`, `hi0.deliver`, `hi0.result`, `hi0.out_path`, `hi0.app.{launch,open_sources,list,window,expose,unexpose}`, `hi0.ui.{snapshot,observe,click,click_text,fill,type,press,pointer,console,network,wait,screenshot,eval}`, `hi0.desktop.{list,pin_ui,pin_widget,remove,clear}`.';
 
   const resolveHi0SessionId = (context: FxToolContext): string => {
     if (

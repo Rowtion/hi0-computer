@@ -228,6 +228,89 @@ test('DesktopEntryLayer Scheme A renders Historical Tasks card with smart titles
   assert.equal(truncWrite.summary, 'hn-top3.md');
   assert.doesNotMatch(truncWrite.summary, /^\s*\{/);
 
+  // Shell traces prefer `description`, summarize multiline python / heredocs, and NEVER let stderr overwrite truncated commands with `data’`
+  const shellWithDesc = parseManagedToolTrace(
+    {
+      callId: 'c_shell_desc',
+      toolName: 'shell',
+      status: 'completed',
+      startedAt: 3300,
+      endedAt: 3500,
+      inputPreview: JSON.stringify({
+        command: 'uv pip install numpy pandas scipy',
+        description: '安装 Python 生信依赖包',
+      }),
+      outputPreview: 'Installed 3 packages',
+    },
+    outMap,
+    'zh-Hans',
+  );
+  assert.equal(shellWithDesc.summary, '安装 Python 生信依赖包');
+  assert.equal(shellWithDesc.inputBlock, '$ uv pip install numpy pandas scipy');
+
+  const truncShellStderr = parseManagedToolTrace(
+    {
+      callId: 'c_shell_stderr',
+      toolName: 'shell',
+      status: 'failed',
+      isError: true,
+      startedAt: 3600,
+      endedAt: 3900,
+      inputPreview: '{"command":"mkdir -p /workspace/data /workspace/out && curl -fsSL https://ftp.ncbi.nlm.nih.gov/geo/series/GSE40nnn/GSE40419/...',
+      outputPreview: "exitCode: 1\nmkdir: cannot create directory ‘/workspace/data’: No such file or directory",
+    },
+    outMap,
+    'zh-Hans',
+  );
+  assert.notEqual(truncShellStderr.summary, 'data’');
+  assert.notEqual(truncShellStderr.summary, 'data');
+  assert.match(truncShellStderr.summary, /^mkdir -p \/workspace\/data/);
+
+  const multilinePy = parseManagedToolTrace(
+    {
+      callId: 'c_shell_py',
+      toolName: 'shell',
+      status: 'completed',
+      startedAt: 4000,
+      endedAt: 4500,
+      inputPreview: '{"command":"python3 -c \'\\nimport gzip\\n# 解析 GSE40419 表达矩阵\\nwith gzip.open(\\"/tmp/luad/matrix.gz\\") as f:',
+      outputPreview: 'rows=20000',
+    },
+    outMap,
+    'zh-Hans',
+  );
+  assert.equal(multilinePy.summary, 'Python 脚本（解析 GSE40419 表达矩阵）');
+
+  const bareTruncPy = parseManagedToolTrace(
+    {
+      callId: 'c_shell_py_bare',
+      toolName: 'shell',
+      status: 'completed',
+      startedAt: 4500,
+      endedAt: 4700,
+      inputPreview: '{"command":"python3 -c \'\\nimport urllib.request\\nurls = [\\n"}',
+      outputPreview: 'ok',
+    },
+    outMap,
+    'en',
+  );
+  assert.equal(bareTruncPy.summary, 'Python script');
+
+  const heredocShell = parseManagedToolTrace(
+    {
+      callId: 'c_shell_heredoc',
+      toolName: 'shell',
+      status: 'completed',
+      startedAt: 4700,
+      endedAt: 4900,
+      inputPreview: '{"command":"cat << \'EOF\' > /tmp/luad/run_analysis.py\\nimport pandas as pd\\n',
+      outputPreview: '',
+    },
+    outMap,
+    'zh-Hans',
+  );
+  assert.equal(heredocShell.summary, '写入 run_analysis.py');
+
   // Draggable card clamp & magnetic snap
   assert.deepEqual(
     clampDesktopCardPosition({ x: -100, y: 10 }, { w: 296, h: 214 }, { w: 1440, h: 900 }),

@@ -254,7 +254,7 @@ function humanizeToolAction(toolName: string, locale: string): string {
   return toolName.replace(/_/g, ' ');
 }
 
-const WORKSPACE_PATH_RE = /(?:\/workspace\/|(?<![a-zA-Z0-9_.-])(?:out|downloads)\/)[^\s"'`<>|,)}\\;]+/g;
+const WORKSPACE_PATH_RE = /(?:\/workspace\/|(?<![a-zA-Z0-9_.-])(?:out|downloads)\/)[^\s"'`<>|,)}\\;‘’“”]+/g;
 
 function extractWorkspaceRels(text: string): string[] {
   if (!text) return [];
@@ -309,6 +309,39 @@ function compactWorkspaceFileLabel(rawPath: string): string {
   return parts.length > 0 ? parts[parts.length - 1]! : clean;
 }
 
+function summarizeShellCommand(rawCommand: string, locale: string): string {
+  const isZh = normalizeLocale(locale) === 'zh-Hans';
+  const trimmed = rawCommand.trim();
+  if (!trimmed) return '';
+
+  // Recognize heredoc writes like `cat << 'EOF' > /tmp/luad/run_analysis.py` or `cat > file << 'EOF'`
+  const heredocWrite =
+    trimmed.match(/^cat\s+<<\s*['"]?[A-Za-z0-9_-]+['"]?\s*>{1,2}\s*([^\s\n]+)/) ??
+    trimmed.match(/^cat\s+>{1,2}\s*([^\s\n]+)\s+<<\s*['"]?[A-Za-z0-9_-]+['"]?/);
+  if (heredocWrite?.[1]) {
+    const fileLabel = compactWorkspaceFileLabel(heredocWrite[1]) || heredocWrite[1];
+    return isZh ? `写入 ${fileLabel}` : `Write ${fileLabel}`;
+  }
+
+  // Recognize multiline inline Python scripts whose first line is just `python3 -c '` or `/path/python -c '`
+  const firstLine = firstMeaningfulLine(trimmed, 78);
+  if (/^(?:\S*\/)?python3?(?:\.\d+)?\s+-c\s+['"]?\s*$/.test(firstLine)) {
+    const commentHint = trimmed
+      .split(/\r?\n/)
+      .slice(1)
+      .map((l) => l.trim())
+      .find((l) => l.startsWith('#') && !l.startsWith('#!'))
+      ?.replace(/^#+\s*/, '')
+      .trim();
+    if (commentHint && commentHint.length <= 44) {
+      return isZh ? `Python 脚本（${commentHint}）` : `Python script (${commentHint})`;
+    }
+    return isZh ? 'Python 脚本' : 'Python script';
+  }
+
+  return firstLine;
+}
+
 /**
  * Converts a raw `ManagedToolTrace` (often storing stringified JSON in inputPreview / outputPreview)
  * into clean, human-readable Input, Output, semantic summary, and clickable produced files.
@@ -327,14 +360,22 @@ export function parseManagedToolTrace(
 
   if (parsedIn && typeof parsedIn === 'object' && !Array.isArray(parsedIn)) {
     const rec = parsedIn as Record<string, unknown>;
-    if (typeof rec.title === 'string' && rec.title.trim()) {
+    if (typeof rec.description === 'string' && rec.description.trim()) {
+      summary = rec.description.trim();
+      inputBlock =
+        typeof rec.command === 'string' && rec.command.trim()
+          ? `$ ${rec.command.trim()}`
+          : typeof rec.code === 'string' && rec.code.trim()
+            ? rec.code.trim()
+            : JSON.stringify(rec, null, 2);
+    } else if (typeof rec.title === 'string' && rec.title.trim()) {
       summary = rec.title.trim();
       inputBlock =
         typeof rec.code === 'string' && rec.code.trim()
           ? rec.code.trim()
           : JSON.stringify(rec, null, 2);
     } else if (typeof rec.command === 'string' && rec.command.trim()) {
-      summary = firstMeaningfulLine(rec.command);
+      summary = summarizeShellCommand(rec.command, locale);
       inputBlock = `$ ${rec.command.trim()}`;
     } else if (typeof rec.code === 'string' && rec.code.trim()) {
       summary = extractHi0PhaseTitle(rec.code) || firstMeaningfulLine(rec.code);
@@ -388,21 +429,35 @@ export function parseManagedToolTrace(
     }
   } else if (inputBlock) {
     if (inputBlock.startsWith('{')) {
-      const outputRelFallback =
-        extractWorkspaceRels(trace.outputPreview ?? '')
-          .map((rel) => compactWorkspaceFileLabel(rel))
-          .find(Boolean) ?? '';
-      const extracted = cleanTruncatedJsonDisplay(inputBlock, [
-        'title',
-        'path',
-        'command',
-        'contextNotes',
-        'instruction',
-        'prompt',
-        'query',
-        'url',
-      ]);
+      const lowerTool = trace.toolName.trim().toLowerCase();
+      const isShellLike =
+        lowerTool === 'shell' ||
+        lowerTool === 'shell_exec' ||
+        lowerTool === 'bash' ||
+        lowerTool === 'run_command';
+      const outputRelFallback = isShellLike
+        ? ''
+        : (extractWorkspaceRels(trace.outputPreview ?? '')
+            .map((rel) => compactWorkspaceFileLabel(rel))
+            .find(Boolean) ?? '');
+      const extractedDesc = cleanTruncatedJsonDisplay(inputBlock, ['description', 'title']);
+      const extractedCmd = extractTruncatedJsonField(inputBlock, 'command');
+      const extracted =
+        extractedDesc ||
+        (isShellLike && extractedCmd
+          ? summarizeShellCommand(extractedCmd, locale)
+          : cleanTruncatedJsonDisplay(inputBlock, [
+              'path',
+              'command',
+              'contextNotes',
+              'instruction',
+              'prompt',
+              'query',
+              'url',
+            ]));
       const extractedLooksTruncated =
+        !isShellLike &&
+        !extractedDesc &&
         Boolean(extracted) &&
         (extracted.endsWith('…') || extracted.endsWith('...')) &&
         Boolean(outputRelFallback);
@@ -413,8 +468,10 @@ export function parseManagedToolTrace(
         (extractedLooksTruncated ? outputRelFallback : extracted) ||
         phaseFromCode ||
         outputRelFallback;
-      summary = best ? firstMeaningfulLine(best) : '';
-      if (extracted) {
+      summary = best ? (isShellLike && !extractedDesc ? best : firstMeaningfulLine(best)) : '';
+      if (extractedCmd) {
+        inputBlock = `$ ${extractedCmd}`;
+      } else if (extracted) {
         inputBlock = extracted;
       } else {
         const extractedCode = extractTruncatedJsonField(inputBlock, 'code');

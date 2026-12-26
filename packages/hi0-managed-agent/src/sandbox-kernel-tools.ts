@@ -2243,12 +2243,13 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
 
   const shellTool: FxAgentHostTool<{
     command: string;
+    description?: string;
     cwd?: string;
     timeout_ms?: number;
   }> = {
     name: 'shell',
     description:
-      'Run a shell command strictly inside the isolated Hi0 Linux container VM (/workspace or linked /projects/<name>; never on the host OS). Each call starts a new shell, so cd and export do not carry over. Honors cancellation and enforces a 48 KiB head+tail output cap. To list, find, or read files, use glob_files, grep_files, and read_file, not ls, find, grep, or cat.',
+      'Run a concise CLI command strictly inside the isolated Hi0 Linux container VM (/workspace or linked /projects/<name>; never on the host OS). Best for package/env installs (uv/pip/npm/apt), git, compilers, and quick CLI checks; always pass a brief `description` (2-6 words in the user’s language) for the task timeline. For multi-step Python workflows, data analysis scripts, or browser/GUI automation, prefer `hi0_execute` (Code Mode with `hi0.phase(...)`) to batch steps cleanly. Never use `cat << EOF` or shell redirection to write/edit files—use `write_file`, `edit_file`, `read_file`, `glob_files`, and `grep_files`. Each call starts a new shell, so `cd` and `export` do not carry over. Enforces a 48 KiB head+tail output cap.',
     idempotent: false,
     writes: true,
     inputSchema: {
@@ -2257,6 +2258,11 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
         command: {
           type: 'string',
           description: 'Shell command to execute inside the Hi0 container.',
+        },
+        description: {
+          type: 'string',
+          description:
+            'Brief 2-6 word human-readable summary of this step in the user’s language (e.g. "Install Python packages", "检查 Python/R 环境").',
         },
         cwd: {
           type: 'string',
@@ -2274,7 +2280,11 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
     },
     execute: wrapTool(
       'shell',
-      (input) => `shell ${typeof input.command === 'string' ? input.command.slice(0, 64) : ''}`.trim(),
+      (input) => {
+        const desc = typeof input.description === 'string' ? input.description.trim() : '';
+        if (desc) return desc.slice(0, 80);
+        return `shell ${typeof input.command === 'string' ? input.command.slice(0, 64) : ''}`.trim();
+      },
       async (input, context) => {
         if (typeof input.command !== 'string' || !input.command.trim()) {
           throw new SandboxJailError('INVALID_INPUT', '`command` must be a non-empty string for shell.');

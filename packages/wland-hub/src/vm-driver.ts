@@ -1190,6 +1190,16 @@ export abstract class BaseHttpGuestVmDriver {
         // Non-fatal in read-only test contexts
       }
     }
+    const workspaceMetaDir = join(this.workspaceDir, '.hi0');
+    const workspaceMountIdPath = join(workspaceMetaDir, '.hi0-mount-id');
+    if (!existsSync(workspaceMountIdPath)) {
+      try {
+        mkdirSync(workspaceMetaDir, { recursive: true });
+        writeFileSync(workspaceMountIdPath, `${randomBytes(8).toString('hex')}\n`, 'utf8');
+      } catch {
+        // Non-fatal in read-only test contexts
+      }
+    }
   }
 
   setMappedPorts(displayPort: number, launcherPort: number, audioPort?: number): void {
@@ -3693,18 +3703,24 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
       }
     }
     if (already) {
-      const hostMountIdPath = join(this.appsDir, '.hi0-mount-id');
-      if (existsSync(hostMountIdPath)) {
+      const mountChecks: Array<[string, string]> = [
+        [join(this.appsDir, '.hi0-mount-id'), '/opt/hi0-apps/.hi0-mount-id'],
+        [join(this.workspaceDir, '.hi0', '.hi0-mount-id'), '/workspace/.hi0/.hi0-mount-id'],
+      ];
+      for (const [hostMountIdPath, guestMountIdPath] of mountChecks) {
+        if (!existsSync(hostMountIdPath)) continue;
         try {
           const expectedId = readFileSync(hostMountIdPath, 'utf8').trim();
           const guestId = (
-            await this.execContainerCli(['exec', this.vmName, 'cat', '/opt/hi0-apps/.hi0-mount-id'], 8_000)
+            await this.execContainerCli(['exec', this.vmName, 'cat', guestMountIdPath], 8_000)
           ).trim();
           if (expectedId && guestId !== expectedId) {
             already = false;
+            break;
           }
         } catch {
           already = false;
+          break;
         }
       }
     }

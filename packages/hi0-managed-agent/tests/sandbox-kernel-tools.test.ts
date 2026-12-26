@@ -972,4 +972,59 @@ describe('sandbox-kernel-tools (6 fx coding primitives + strict security jail)',
     assert.equal(isErrorResult(escapeRes), true);
     assert.match(asText(escapeRes), /SANDBOX_SYMLINK_ESCAPED/);
   });
+
+  it('shell exposes optional description for timeline readability, prefers it in onActivity, and guides Code Mode synergy', async () => {
+    const ws = makeTempDir('shell-desc');
+    const events: Array<{ phase: string; toolName: string; summary?: string }> = [];
+    const tools = getToolMap(
+      createSandboxKernelTools({
+        checkControlGate: () => 'AGENT_CONTROL',
+        getWorkspaceRoot: () => ws,
+        isContainerAvailable: () => true,
+        execInContainer: async () => ({ exitCode: 0, stdout: 'ok\n', stderr: '' }),
+        onActivity: (ev) => {
+          events.push({ phase: ev.phase, toolName: ev.toolName, summary: ev.summary });
+        },
+      }),
+    );
+
+    const shellTool = tools.shell!;
+    assert.match(shellTool.description, /hi0_execute/);
+    assert.match(shellTool.description, /write_file/);
+    const schema = shellTool.inputSchema as {
+      properties?: Record<string, unknown>;
+      required?: string[];
+    };
+    assert.ok(schema.properties?.description, 'shell inputSchema must include optional description');
+    assert.equal(schema.required?.includes('description'), false, 'description must remain optional');
+
+    const ctx = makeToolContext();
+    await shellTool.execute(
+      { command: 'uv pip install pandas scipy', description: '安装 Python 数据分析依赖' },
+      ctx,
+    );
+    await shellTool.execute({ command: 'python3 --version' }, ctx);
+
+    assert.equal(events.length, 4);
+    assert.deepEqual(events[0], {
+      phase: 'start',
+      toolName: 'shell',
+      summary: '安装 Python 数据分析依赖',
+    });
+    assert.deepEqual(events[1], {
+      phase: 'done',
+      toolName: 'shell',
+      summary: '安装 Python 数据分析依赖',
+    });
+    assert.deepEqual(events[2], {
+      phase: 'start',
+      toolName: 'shell',
+      summary: 'shell python3 --version',
+    });
+    assert.deepEqual(events[3], {
+      phase: 'done',
+      toolName: 'shell',
+      summary: 'shell python3 --version',
+    });
+  });
 });
