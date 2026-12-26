@@ -5,7 +5,7 @@ from __future__ import annotations
 import ipaddress
 import os
 import re
-import select
+import selectors
 import socket
 import struct
 import time
@@ -253,103 +253,136 @@ def _relay_bidirectional_sockets(
     last_activity = time.monotonic()
 
     try:
-        while True:
-            if a_eof and not buf_a_to_b and not b_shut_wr:
-                b_shut_wr = True
-                try:
-                    sock_b.shutdown(socket.SHUT_WR)
-                except OSError:
-                    pass
-            if b_eof and not buf_b_to_a and not a_shut_wr:
-                a_shut_wr = True
-                try:
-                    sock_a.shutdown(socket.SHUT_WR)
-                except OSError:
-                    pass
-
-            if (a_eof and not buf_a_to_b) and (b_eof and not buf_b_to_a):
-                break
-
-            elapsed = time.monotonic() - last_activity
-            if elapsed >= eff_timeout:
-                break
-
-            rlist: list[socket.socket] = []
-            wlist: list[socket.socket] = []
-            if not a_eof and not b_shut_wr and len(buf_a_to_b) < max_buf_bytes:
-                rlist.append(sock_a)
-            if not b_eof and not a_shut_wr and len(buf_b_to_a) < max_buf_bytes:
-                rlist.append(sock_b)
-            if buf_a_to_b and not b_shut_wr:
-                wlist.append(sock_b)
-            if buf_b_to_a and not a_shut_wr:
-                wlist.append(sock_a)
-
-            if not rlist and not wlist:
-                break
-
-            wait_sec = min(30.0, max(0.001, eff_timeout - elapsed))
-            try:
-                readable, writable, exceptional = select.select(
-                    rlist, wlist, [sock_a, sock_b], wait_sec
-                )
-            except InterruptedError:
-                continue
-            if exceptional:
-                break
-            if not readable and not writable:
-                continue
-
-            if sock_a in readable:
-                try:
-                    chunk = sock_a.recv(65536)
-                    last_activity = time.monotonic()
-                    if not chunk:
-                        a_eof = True
-                    else:
-                        buf_a_to_b.extend(chunk)
-                except (BlockingIOError, InterruptedError):
-                    pass
-                except OSError:
-                    break
-
-            if sock_b in readable:
-                try:
-                    chunk = sock_b.recv(65536)
-                    last_activity = time.monotonic()
-                    if not chunk:
-                        b_eof = True
-                    else:
-                        buf_b_to_a.extend(chunk)
-                except (BlockingIOError, InterruptedError):
-                    pass
-                except OSError:
-                    break
-
-            if buf_a_to_b and (sock_b in writable or sock_a in readable):
-                try:
-                    sent = sock_b.send(memoryview(buf_a_to_b)[:65536])
-                    if sent > 0:
-                        del buf_a_to_b[:sent]
-                        last_activity = time.monotonic()
-                except (BlockingIOError, InterruptedError):
-                    pass
-                except OSError:
-                    buf_a_to_b.clear()
-                    a_eof = True
+        with selectors.DefaultSelector() as sel:
+            reg_a = 0
+            reg_b = 0
+            while True:
+                if a_eof and not buf_a_to_b and not b_shut_wr:
                     b_shut_wr = True
-
-            if buf_b_to_a and (sock_a in writable or sock_b in readable):
-                try:
-                    sent = sock_a.send(memoryview(buf_b_to_a)[:65536])
-                    if sent > 0:
-                        del buf_b_to_a[:sent]
-                        last_activity = time.monotonic()
-                except (BlockingIOError, InterruptedError):
-                    pass
-                except OSError:
-                    buf_b_to_a.clear()
-                    b_eof = True
+                    try:
+                        sock_b.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+                if b_eof and not buf_b_to_a and not a_shut_wr:
                     a_shut_wr = True
-    except OSError:
+                    try:
+                        sock_a.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+
+                if (a_eof and not buf_a_to_b) and (b_eof and not buf_b_to_a):
+                    break
+
+                elapsed = time.monotonic() - last_activity
+                if elapsed >= eff_timeout:
+                    break
+
+                want_a = 0
+                want_b = 0
+                if not a_eof and not b_shut_wr and len(buf_a_to_b) < max_buf_bytes:
+                    want_a |= selectors.EVENT_READ
+                if not b_eof and not a_shut_wr and len(buf_b_to_a) < max_buf_bytes:
+                    want_b |= selectors.EVENT_READ
+                if buf_a_to_b and not b_shut_wr:
+                    want_b |= selectors.EVENT_WRITE
+                if buf_b_to_a and not a_shut_wr:
+                    want_a |= selectors.EVENT_WRITE
+
+                if not want_a and not want_b:
+                    break
+
+                if want_a != reg_a:
+                    if reg_a == 0:
+                        sel.register(sock_a, want_a, "a")
+                    elif want_a == 0:
+                        sel.unregister(sock_a)
+                    else:
+                        sel.modify(sock_a, want_a, "a")
+                    reg_a = want_a
+
+                if want_b != reg_b:
+                    if reg_b == 0:
+                        sel.register(sock_b, want_b, "b")
+                    elif want_b == 0:
+                        sel.unregister(sock_b)
+                    else:
+                        sel.modify(sock_b, want_b, "b")
+                    reg_b = want_b
+
+                wait_sec = min(30.0, max(0.001, eff_timeout - elapsed))
+                try:
+                    events = sel.select(wait_sec)
+                except InterruptedError:
+                    continue
+                if not events:
+                    continue
+
+                a_readable = False
+                b_readable = False
+                a_writable = False
+                b_writable = False
+                for key, mask in events:
+                    if key.data == "a":
+                        if mask & selectors.EVENT_READ:
+                            a_readable = True
+                        if mask & selectors.EVENT_WRITE:
+                            a_writable = True
+                    else:
+                        if mask & selectors.EVENT_READ:
+                            b_readable = True
+                        if mask & selectors.EVENT_WRITE:
+                            b_writable = True
+
+                if a_readable:
+                    try:
+                        chunk = sock_a.recv(65536)
+                        last_activity = time.monotonic()
+                        if not chunk:
+                            a_eof = True
+                        else:
+                            buf_a_to_b.extend(chunk)
+                    except (BlockingIOError, InterruptedError):
+                        pass
+                    except OSError:
+                        break
+
+                if b_readable:
+                    try:
+                        chunk = sock_b.recv(65536)
+                        last_activity = time.monotonic()
+                        if not chunk:
+                            b_eof = True
+                        else:
+                            buf_b_to_a.extend(chunk)
+                    except (BlockingIOError, InterruptedError):
+                        pass
+                    except OSError:
+                        break
+
+                if buf_a_to_b and (b_writable or a_readable):
+                    try:
+                        sent = sock_b.send(memoryview(buf_a_to_b)[:65536])
+                        if sent > 0:
+                            del buf_a_to_b[:sent]
+                            last_activity = time.monotonic()
+                    except (BlockingIOError, InterruptedError):
+                        pass
+                    except OSError:
+                        buf_a_to_b.clear()
+                        a_eof = True
+                        b_shut_wr = True
+
+                if buf_b_to_a and (a_writable or b_readable):
+                    try:
+                        sent = sock_a.send(memoryview(buf_b_to_a)[:65536])
+                        if sent > 0:
+                            del buf_b_to_a[:sent]
+                            last_activity = time.monotonic()
+                    except (BlockingIOError, InterruptedError):
+                        pass
+                    except OSError:
+                        buf_b_to_a.clear()
+                        b_eof = True
+                        a_shut_wr = True
+    except (OSError, ValueError):
         pass

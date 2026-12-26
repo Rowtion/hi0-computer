@@ -221,6 +221,10 @@ class AuthProxyHandler(LiteHTTPRequestHandler):
         client_sock = self.connection
         try:
             with contextlib.suppress(OSError):
+                client_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            with contextlib.suppress(OSError):
+                upstream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            with contextlib.suppress(OSError):
                 client_sock.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 client_sock.settimeout(None)
                 _resolve_dev_ports_symbol("_relay_bidirectional_sockets")(
