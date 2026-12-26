@@ -885,6 +885,26 @@ export function abortUnfinishedSpatialDeliverable(outputId?: string): boolean {
   return changed;
 }
 
+export function dismissSpatialDeliverableByTitle(rawTitle: string): boolean {
+  const query = rawTitle.trim().toLowerCase();
+  if (!query || activeDeliverables.length === 0) return false;
+  const tokens = query
+    .split(/[\s\-_/:：·,，。()（）]+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 2);
+  const matching = activeDeliverables.filter((item) => {
+    const title = `${item.title ?? ''} ${item.document?.title ?? ''}`.trim().toLowerCase();
+    if (!title) return false;
+    if (title.includes(query) || query.includes(title)) return true;
+    return tokens.length > 0 && tokens.some((tok) => title.includes(tok));
+  });
+  if (matching.length === 0) return false;
+  for (const item of matching) {
+    dismissSpatialDeliverable(item.outputId);
+  }
+  return true;
+}
+
 export function dismissSpatialDeliverable(outputId?: string): void {
   if (outputId) {
     clearPendingCompileTimer(outputId);

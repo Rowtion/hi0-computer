@@ -15,15 +15,7 @@ const LEGACY_V2_KEY = 'hi0.wallpaper.v2';
 export const HINT_KEY = 'hi0.wallpaper.hint.v2';
 const CACHE_PREFIX = '/__hi0/wallpaper/photo/';
 
-export type BuiltinWallpaperId =
-  | 'abyss-sea'
-  | 'alpine-mist'
-  | 'amber-dusk'
-  | 'forest-veil'
-  | 'paper-morning'
-  | 'glacier-silk'
-  | 'solid-light'
-  | 'solid-dark';
+export type BuiltinWallpaperId = 'solid-light' | 'solid-dark';
 
 export interface WallpaperPreset {
   id: BuiltinWallpaperId;
@@ -102,74 +94,8 @@ export interface WallpaperState {
   resolvedTheme: 'light' | 'dark';
 }
 
-/** Built-in zero-network studio presets (Apple-grade abstract & atmospheric art, dark & light first-class). */
+/** Minimal matte solid presets used strictly as zero-network first-paint / offline fallbacks. */
 export const WALLPAPER_PRESETS: WallpaperPreset[] = [
-  {
-    id: 'abyss-sea',
-    nameKey: 'wallpaper.preset.abyss-sea',
-    tone: 'dark',
-    image: '/wallpapers/abyss-sea.webp',
-    luma: 0.08,
-    bottomLuma: 0.12,
-    accentDark: '#3888f0',
-    accentLight: '#1868c4',
-    background: 'linear-gradient(180deg, #05080f 0%, #0d1a2a 55%, #070d16 100%)',
-  },
-  {
-    id: 'alpine-mist',
-    nameKey: 'wallpaper.preset.alpine-mist',
-    tone: 'dark',
-    image: '/wallpapers/alpine-mist.webp',
-    luma: 0.14,
-    bottomLuma: 0.44,
-    accentDark: '#5ea3d8',
-    accentLight: '#25689e',
-    background: 'linear-gradient(180deg, #08121f 0%, #2a4660 55%, #5b7892 100%)',
-  },
-  {
-    id: 'amber-dusk',
-    nameKey: 'wallpaper.preset.amber-dusk',
-    tone: 'dark',
-    image: '/wallpapers/amber-dusk.webp',
-    luma: 0.07,
-    bottomLuma: 0.14,
-    accentDark: '#e68a3e',
-    accentLight: '#b85d19',
-    background: 'linear-gradient(180deg, #08070c 0%, #1c1312 58%, #261812 100%)',
-  },
-  {
-    id: 'forest-veil',
-    nameKey: 'wallpaper.preset.forest-veil',
-    tone: 'dark',
-    image: '/wallpapers/forest-veil.webp',
-    luma: 0.08,
-    bottomLuma: 0.14,
-    accentDark: '#3fb98c',
-    accentLight: '#1e825c',
-    background: 'linear-gradient(180deg, #050d0b 0%, #0d241e 58%, #071411 100%)',
-  },
-  {
-    id: 'paper-morning',
-    nameKey: 'wallpaper.preset.paper-morning',
-    tone: 'light',
-    image: '/wallpapers/paper-morning.webp',
-    luma: 0.92,
-    bottomLuma: 0.85,
-    accentDark: '#d49b63',
-    accentLight: '#9c6b3b',
-    background: 'linear-gradient(180deg, #fbf9f5 0%, #f1ebe1 55%, #e4dccf 100%)',
-  },
-  {
-    id: 'glacier-silk',
-    nameKey: 'wallpaper.preset.glacier-silk',
-    tone: 'light',
-    image: '/wallpapers/glacier-silk.webp',
-    luma: 0.89,
-    bottomLuma: 0.84,
-    accentDark: '#58a6eb',
-    accentLight: '#2272b8',
-    background: 'linear-gradient(180deg, #f3f8fd 0%, #e1edf8 55%, #d6e6f5 100%)',
-  },
   {
     id: 'solid-light',
     nameKey: 'wallpaper.preset.solid-light',
@@ -309,7 +235,7 @@ export function getLocalizedWallpaperName(
 }
 
 export function defaultOfflinePreset(theme: 'light' | 'dark'): WallpaperPreset {
-  return findWallpaperPreset(theme === 'light' ? 'paper-morning' : 'alpine-mist');
+  return findWallpaperPreset(theme === 'light' ? 'solid-light' : 'solid-dark');
 }
 
 export function parsePhoto(v: unknown): WallpaperPhoto | null {

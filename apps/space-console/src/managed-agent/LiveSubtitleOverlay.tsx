@@ -345,58 +345,48 @@ export function LiveSubtitleOverlay({
   const visibleTokens = isBrowserMotion ? tokens.slice(0, renderVisibleCount) : tokens;
 
   const overlayNode = (
-    <>
-      {palette.scrimTone !== 'none' ? (
-        <div
-          className="hi0-live-subtitles__scrim"
-          data-placement={style.placement}
-          data-tone={palette.scrimTone}
-          aria-hidden="true"
-        />
-      ) : null}
+    <div
+      className="hi0-live-subtitles"
+      data-placement={style.placement}
+      data-occluded={topOccludedCompact ? 'true' : undefined}
+      data-tone={palette.scrimTone !== 'none' ? palette.scrimTone : wallpaperTone ?? docTheme}
+      data-custom-color={style.color !== 'auto' ? 'true' : undefined}
+      role="region"
+      aria-label={t('managed.subtitles.regionAria')}
+      style={{
+        ...(topOffsetPx !== undefined ? { top: `${topOffsetPx}px` } : {}),
+        ...(bottomOffsetPx !== undefined ? { bottom: `${bottomOffsetPx}px` } : {}),
+      }}
+    >
       <div
-        className="hi0-live-subtitles"
-        data-placement={style.placement}
-        data-occluded={topOccludedCompact ? 'true' : undefined}
-        data-scrim={palette.scrimTone}
-        data-custom-color={style.color !== 'auto' ? 'true' : undefined}
-        role="region"
-        aria-label={t('managed.subtitles.regionAria')}
-        style={{
-          ...(topOffsetPx !== undefined ? { top: `${topOffsetPx}px` } : {}),
-          ...(bottomOffsetPx !== undefined ? { bottom: `${bottomOffsetPx}px` } : {}),
-        }}
+        ref={viewportRef}
+        className="hi0-live-subtitles__viewport"
+        data-scrolled={scrolledTopMask ? 'true' : undefined}
+        style={{ fontSize: `${effectiveFontSizePx}px` }}
       >
-        <div
-          ref={viewportRef}
-          className="hi0-live-subtitles__viewport"
-          data-scrolled={scrolledTopMask ? 'true' : undefined}
-          style={{ fontSize: `${effectiveFontSizePx}px` }}
+        <p
+          className="hi0-live-subtitles__line hi0-live-subtitles__line--primary"
+          data-speaker={aiTrack.speaker}
+          data-final={aiTrack.final ? 'true' : undefined}
+          style={{
+            fontSize: `${effectiveFontSizePx}px`,
+            color: palette.primaryColor,
+            textShadow: palette.textShadow,
+          }}
         >
-          <p
-            className="hi0-live-subtitles__line hi0-live-subtitles__line--primary"
-            data-speaker={aiTrack.speaker}
-            data-final={aiTrack.final ? 'true' : undefined}
-            style={{
-              fontSize: `${effectiveFontSizePx}px`,
-              color: palette.primaryColor,
-              textShadow: palette.textShadow,
-            }}
-          >
-            {isBrowserMotion
-              ? visibleTokens.map((tok, idx) => (
-                  <span
-                    key={`${renderEpoch}:${idx}`}
-                    className="hi0-live-subtitles__token hi0-live-subtitles__token--enter"
-                  >
-                    {tok}
-                  </span>
-                ))
-              : displayText}
-          </p>
-        </div>
+          {isBrowserMotion
+            ? visibleTokens.map((tok, idx) => (
+                <span
+                  key={`${renderEpoch}:${idx}`}
+                  className="hi0-live-subtitles__token hi0-live-subtitles__token--enter"
+                >
+                  {tok}
+                </span>
+              ))
+            : displayText}
+        </p>
       </div>
-    </>
+    </div>
   );
 
   if (usePortal && typeof document !== 'undefined' && document.body) {

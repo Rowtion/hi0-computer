@@ -1099,6 +1099,8 @@ export class HostBrowserManager {
     Promise<{ targetId: string; sessionId: string }>
   >();
   private lastScreencastSelfHealAt = 0;
+  private screencastSelfHealState: { key: string; count: number } = { key: '', count: 0 };
+  private lastWindowBoundsSig = '';
   private deferredAckTimer: ReturnType<typeof setTimeout> | null = null;
   private deferredAck: { ackId: number; sessionId: string; startedAt: number } | null = null;
   private lastActivityAt = Date.now();
@@ -1881,6 +1883,8 @@ export class HostBrowserManager {
     this.sessionToTarget.clear();
     this.sessionReady.clear();
     this.tabViewportSig.clear();
+    this.lastWindowBoundsSig = '';
+    this.screencastSelfHealState = { key: '', count: 0 };
     this.tabSnapshots.clear();
     this.tabSnapshotInFlight.clear();
     this.tabHistoryRefreshInFlight.clear();
@@ -4099,6 +4103,41 @@ export class HostBrowserManager {
     };
   }
 
+  private async syncBrowserWindowBounds(targetId?: string, timeoutMs = 1_500): Promise<void> {
+    if (!this.isRunning()) return;
+    const width = this.viewport.width;
+    const height = this.viewport.height;
+    const boundsSig = `${width}x${height}`;
+    if (this.lastWindowBoundsSig === boundsSig) return;
+    const resolvedTid = targetId || this.activeTabId || undefined;
+    try {
+      const winRes = (await this.sendRaw(
+        'Browser.getWindowForTarget',
+        resolvedTid ? { targetId: resolvedTid } : {},
+        undefined,
+        timeoutMs,
+      )) as { windowId?: number } | null;
+      const windowId = typeof winRes?.windowId === 'number' ? winRes.windowId : null;
+      if (windowId === null) return;
+      await this.sendRaw(
+        'Browser.setWindowBounds',
+        {
+          windowId,
+          bounds: {
+            width,
+            height,
+            windowState: 'normal',
+          },
+        },
+        undefined,
+        timeoutMs,
+      );
+      this.lastWindowBoundsSig = boundsSig;
+    } catch {
+      // Non-fatal: older Chromium/CDP stubs may not expose Browser.getWindowForTarget
+    }
+  }
+
   private async syncTabViewportIfStale(
     targetId: string,
     sessionId: string,
@@ -4108,6 +4147,7 @@ export class HostBrowserManager {
     if (this.tabViewportSig.get(targetId) === targetVpSig) {
       return;
     }
+    await this.syncBrowserWindowBounds(targetId, Math.min(timeoutMs ?? 1_500, 1_500));
     await this.sendRaw(
       'Emulation.setDeviceMetricsOverride',
       {
@@ -4145,8 +4185,11 @@ export class HostBrowserManager {
         deviceScaleFactor: this.viewport.dpr,
         mobile: false,
       };
-      // Apply only to the active tab immediately; background tabs lazily sync on activateTab or captureScreenshot.
+      // Keep the headless OS window bounds aligned with the emulated viewport so Chromium's
+      // screencast compositor surface never leaves a blank right strip or aspect-ratio drift.
       const activeTid = this.activeTabId;
+      await this.syncBrowserWindowBounds(activeTid ?? undefined);
+      // Apply only to the active tab immediately; background tabs lazily sync on activateTab or captureScreenshot.
       if (activeTid) {
         const activeSid = this.targetToSession.get(activeTid);
         if (activeSid) {
@@ -4579,11 +4622,19 @@ export class HostBrowserManager {
         frameWidth = clampViewportDimension(Math.round(jpegDims.width / dpr), 1, 0xffff, width);
         frameHeight = clampViewportDimension(Math.round(jpegDims.height / dpr), 1, 0xffff, height);
         const now = Date.now();
-        if (now - this.lastScreencastSelfHealAt >= 1_500 && this.activeTabId) {
+        const healKey = `${this.activeTabId ?? ''}:${this.currentViewportSig()}`;
+        const prevCount = this.screencastSelfHealState.key === healKey ? this.screencastSelfHealState.count : 0;
+        // Cap self-heal retries per (tab, viewport) signature so Chromium rounding quirks
+        // can never enter an infinite 1.5s screencast-restart jitter loop.
+        if (prevCount < 2 && now - this.lastScreencastSelfHealAt >= 2_500 && this.activeTabId) {
           this.lastScreencastSelfHealAt = now;
+          this.screencastSelfHealState = { key: healKey, count: prevCount + 1 };
+          this.lastWindowBoundsSig = '';
           this.tabViewportSig.delete(this.activeTabId);
           void this.syncScreencast(true);
         }
+      } else if (this.screencastSelfHealState.count > 0) {
+        this.screencastSelfHealState = { key: '', count: 0 };
       }
     }
 

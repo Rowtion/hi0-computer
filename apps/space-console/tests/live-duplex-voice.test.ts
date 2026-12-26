@@ -1200,12 +1200,12 @@ test('Independent Skydive-style LiveSubtitleOverlay voice styling, Q2 minimal ca
     ),
   );
   assert.match(airLightHtml, /data-placement="top"/);
-  assert.match(airLightHtml, /data-scrim="none"/);
+  assert.match(airLightHtml, /data-tone="light"/);
   assert.doesNotMatch(airLightHtml, /hi0-live-subtitles__scrim/);
   assert.doesNotMatch(airLightHtml, /-webkit-text-stroke:/);
   assert.match(airLightHtml, /color:rgb\(14 17 24 \/ 0\.96\)/);
 
-  // Open window behind subtitles -> edge-less top feather scrim matching docTheme, still zero stroke
+  // Open window behind subtitles -> localized tight pill backing with zero full-width top dark curtain
   const occludedDarkHtml = renderToStaticMarkup(
     React.createElement(
       I18nProvider,
@@ -1227,9 +1227,8 @@ test('Independent Skydive-style LiveSubtitleOverlay voice styling, Q2 minimal ca
       }),
     ),
   );
-  assert.match(occludedDarkHtml, /class="hi0-live-subtitles__scrim"/);
+  assert.doesNotMatch(occludedDarkHtml, /hi0-live-subtitles__scrim/);
   assert.match(occludedDarkHtml, /data-tone="dark"/);
-  assert.match(occludedDarkHtml, /data-scrim="dark"/);
   assert.doesNotMatch(occludedDarkHtml, /-webkit-text-stroke:/);
 
   const enlargedRedBottom = patchLiveSubtitleStyle({

@@ -1923,7 +1923,7 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       voice: 'Puck',
       subtitles: { sizeAction: 'increase' },
       theme: 'dark',
-      wallpaper: 'alpine-mist',
+      wallpaper: 'random',
       language: 'zh-Hans',
       orbPreset: 'nebula',
     });
@@ -3329,6 +3329,8 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     assert.match(sysInst, /active_tool: shell/);
     assert.match(sysInst, /open_windows_count: 1/);
     assert.match(sysInst, /User prefers concise technical answers\./);
+    assert.doesNotMatch(sysInst, /Usual language:/i);
+    assert.match(sysInst, /bilingual in Chinese and English/i);
     assert.match(sysInst, /approximate_location: San Francisco, CA/);
 
     // 2. handleRequiresReconnection: parallel metadata + { includeStageFrame: false }

@@ -361,6 +361,8 @@ export type HubServerEvent =
       type: 'ui.stage_control';
       seq: number;
       action: 'dismiss_deliverable' | 'clear_deliverables' | 'set_volume' | 'end_voice';
+      outputId?: string;
+      title?: string;
       volume?: number;
       muted?: boolean;
       source?: string;

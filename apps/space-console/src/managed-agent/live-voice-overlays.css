@@ -341,76 +341,7 @@
   background: var(--hi0-control-hover);
 }
 
-/* ── Independent Frameless Skydive-Style Large Live Subtitles (glassBlur: 0px) ── */
-
-/* Edge-less cinema / iOS Lock Screen feather scrim — only appears when a window sits behind subtitles */
-.hi0-live-subtitles__scrim {
-  position: fixed;
-  left: 0;
-  right: 0;
-  height: min(210px, 28vh);
-  z-index: var(--z-overlay-subtitles-scrim, 4540);
-  pointer-events: none;
-  user-select: none;
-  animation: hi0-subtitle-scrim-in 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
-}
-
-.hi0-live-subtitles__scrim[data-placement='top'] {
-  top: 0;
-}
-
-.hi0-live-subtitles__scrim[data-placement='bottom'] {
-  bottom: 0;
-}
-
-.hi0-live-subtitles__scrim[data-placement='top'][data-tone='dark'] {
-  background: linear-gradient(
-    to bottom,
-    rgb(6 8 12 / 0.72) 0%,
-    rgb(6 8 12 / 0.5) 36%,
-    rgb(6 8 12 / 0.2) 68%,
-    rgb(6 8 12 / 0) 100%
-  );
-}
-
-.hi0-live-subtitles__scrim[data-placement='top'][data-tone='light'] {
-  background: linear-gradient(
-    to bottom,
-    rgb(248 249 252 / 0.86) 0%,
-    rgb(248 249 252 / 0.66) 36%,
-    rgb(248 249 252 / 0.28) 70%,
-    rgb(248 249 252 / 0) 100%
-  );
-}
-
-.hi0-live-subtitles__scrim[data-placement='bottom'][data-tone='dark'] {
-  background: linear-gradient(
-    to top,
-    rgb(6 8 12 / 0.72) 0%,
-    rgb(6 8 12 / 0.5) 36%,
-    rgb(6 8 12 / 0.2) 68%,
-    rgb(6 8 12 / 0) 100%
-  );
-}
-
-.hi0-live-subtitles__scrim[data-placement='bottom'][data-tone='light'] {
-  background: linear-gradient(
-    to top,
-    rgb(248 249 252 / 0.86) 0%,
-    rgb(248 249 252 / 0.66) 36%,
-    rgb(248 249 252 / 0.28) 70%,
-    rgb(248 249 252 / 0) 100%
-  );
-}
-
-@keyframes hi0-subtitle-scrim-in {
-  from {
-    opacity: 0;
-  }
-  to {
-    opacity: 1;
-  }
-}
+/* ── Independent Localized Live Subtitles (glassBlur: 0px, zero full-width dark curtain) ── */
 
 .hi0-live-subtitles {
   position: fixed;
@@ -484,7 +415,12 @@
 
 .hi0-live-subtitles__line {
   margin: 0;
+  display: inline-block;
   max-width: 100%;
+  padding: 5px 15px;
+  border-radius: 14px;
+  background: rgb(9 12 18 / 0.56);
+  box-shadow: 0 2px 12px rgb(0 0 0 / 0.22);
   font-weight: 600;
   line-height: 1.46;
   letter-spacing: -0.015em;
@@ -494,9 +430,15 @@
   word-break: break-word;
   transition:
     color 180ms ease,
+    background-color 180ms ease,
     text-shadow 180ms ease,
     font-size 140ms cubic-bezier(0.22, 1, 0.36, 1),
     opacity 180ms ease;
+}
+
+.hi0-live-subtitles[data-tone='light'] .hi0-live-subtitles__line {
+  background: rgb(248 250 253 / 0.82);
+  box-shadow: 0 2px 10px rgb(15 23 42 / 0.08);
 }
 
 @keyframes hi0-subtitle-token-in {
@@ -519,7 +461,6 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .hi0-live-subtitles__scrim,
   .hi0-live-subtitles__token,
   .hi0-live-subtitles__token--enter {
     opacity: 1;
@@ -643,68 +584,6 @@
 .hi0-spirit-file-chip button:hover {
   color: var(--hi0-ink-strong);
   background: var(--hi0-card);
-}
-
-/* Floating Live Voice Control Pill while full-screen overlays (Settings / Outputs / QuickLook) hide the Orb */
-.hi0-voice-overlay-pill {
-  position: fixed;
-  left: 50%;
-  bottom: 18px;
-  transform: translateX(-50%);
-  z-index: var(--z-overlay-voice-pill, 4560);
-  height: 36px;
-  padding: 0 8px 0 12px;
-  border-radius: 999px;
-  background: var(--hi0-card);
-  border: 1px solid var(--hi0-border-strong);
-  box-shadow: var(--hi0-shadow-float);
-  color: var(--hi0-ink-strong);
-  font-family: var(--font-ui);
-  font-size: 12px;
-  font-weight: 550;
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  -webkit-app-region: no-drag;
-}
-
-.hi0-voice-overlay-pill__dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--hi0-accent);
-  flex-shrink: 0;
-}
-
-.hi0-voice-overlay-pill[data-status='speaking'] .hi0-voice-overlay-pill__dot {
-  background: var(--hi0-success);
-}
-
-.hi0-voice-overlay-pill__btn {
-  width: 26px;
-  height: 26px;
-  padding: 0;
-  border: 0;
-  border-radius: 999px;
-  background: var(--hi0-sunken);
-  color: var(--hi0-ink-strong);
-  display: inline-grid;
-  place-items: center;
-  cursor: pointer;
-}
-
-.hi0-voice-overlay-pill__btn:hover {
-  background: var(--hi0-control-hover);
-}
-
-.hi0-voice-overlay-pill__btn--end {
-  background: var(--hi0-danger-soft);
-  color: var(--hi0-danger);
-}
-
-.hi0-voice-overlay-pill__btn:focus-visible {
-  outline: 2px solid var(--hi0-accent);
-  outline-offset: 1px;
 }
 
 @media (prefers-reduced-motion: reduce) {

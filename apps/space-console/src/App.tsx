@@ -10,10 +10,7 @@ import {
 import type { WindowEntry, Wland } from 'wland/client';
 import {
   ExternalLink,
-  FolderOutput,
   Globe,
-  Layers,
-  LayoutGrid,
   Minimize2,
   MoreHorizontal,
   Pin,
@@ -23,7 +20,6 @@ import {
   RotateCcw,
   Search,
   Settings,
-  Shuffle,
   Terminal,
   Trash2,
   X,
@@ -79,6 +75,7 @@ import {
 } from './managed-agent/live-voice-preferences';
 import {
   dismissSpatialDeliverable,
+  dismissSpatialDeliverableByTitle,
   subscribeSpatialDeliverableCancel,
   upsertSpatialDeliverableFromLiveOutput,
 } from './managed-agent/spatial-deliverable-store';
@@ -309,7 +306,6 @@ import {
   type RuntimeAppId,
 } from './WlandStage';
 import {
-  nextRandomWallpaper,
   resolveWallpaperAmbientAccent,
   selectWallpaper,
   syncCustomWallpaper,
@@ -1438,6 +1434,8 @@ export function App() {
               subtitles?: unknown;
               route?: unknown;
               action?: unknown;
+              outputId?: unknown;
+              title?: unknown;
               volume?: unknown;
               timerId?: unknown;
               label?: unknown;
@@ -1480,8 +1478,31 @@ export function App() {
                 openSettingsAt(ext.route);
               }
             } else if (ext.type === 'ui.stage_control') {
-              if (ext.action === 'dismiss_deliverable' || ext.action === 'clear_deliverables') {
+              if (ext.action === 'clear_deliverables') {
                 dismissSpatialDeliverable();
+                setActiveArtifactWorkbench(null);
+              } else if (ext.action === 'dismiss_deliverable') {
+                const targetId = typeof ext.outputId === 'string' ? ext.outputId.trim() : '';
+                const targetTitle = typeof ext.title === 'string' ? ext.title.trim() : '';
+                if (targetId) {
+                  dismissSpatialDeliverable(targetId);
+                  setActiveArtifactWorkbench((prev) =>
+                    prev && prev.artifactId === targetId ? null : prev,
+                  );
+                } else if (targetTitle) {
+                  const queryLow = targetTitle.toLowerCase();
+                  dismissSpatialDeliverableByTitle(targetTitle);
+                  setActiveArtifactWorkbench((prev) => {
+                    if (!prev) return null;
+                    const wbTitle = (prev.title || '').trim().toLowerCase();
+                    if (!wbTitle) return prev;
+                    const matches = wbTitle.includes(queryLow) || queryLow.includes(wbTitle);
+                    return matches ? null : prev;
+                  });
+                } else {
+                  dismissSpatialDeliverable();
+                  setActiveArtifactWorkbench(null);
+                }
               } else if (
                 ext.action === 'set_volume' &&
                 typeof ext.volume === 'number' &&
@@ -3044,7 +3065,6 @@ export function App() {
       if (controlState === 'AGENT_CONTROL' || controlState === 'AWAITING_HUMAN') {
         return;
       }
-      const pinnedArtifacts = artifactsList.filter((a) => a.pinned && !a.archived);
       setContextMenu({
         x: anchor.x,
         y: anchor.y,
@@ -3053,40 +3073,6 @@ export function App() {
         triggerEl: triggerEl ?? null,
         ariaLabel: t('desktop.menu.openAria'),
         items: [
-          ...(pinnedArtifacts.length > 0
-            ? [
-                ...pinnedArtifacts.slice(0, 6).map((art) => ({
-                  type: 'item' as const,
-                  id: `launch-artifact-${art.id}`,
-                  label: art.title,
-                  icon: <Layers size={14} aria-hidden="true" />,
-                  onSelect: () => openArtifactWorkbench(art.id),
-                })),
-                { type: 'separator' as const, id: 'sep-desktop-pinned-artifacts' },
-              ]
-            : []),
-          {
-            type: 'item',
-            id: 'open-outputs',
-            label: t('dock.outputs.title'),
-            icon: <FolderOutput size={14} aria-hidden="true" />,
-            onSelect: () => {
-              setActivityDrawerOpen(false);
-              setLauncherOpen(false);
-              openNativeApp('activity', ACTIVITY_OUTPUTS_TARGET);
-            },
-          },
-          {
-            type: 'item',
-            id: 'open-launcher',
-            label: t('dock.launchpad'),
-            icon: <LayoutGrid size={14} aria-hidden="true" />,
-            onSelect: () => {
-              setActivityDrawerOpen(false);
-              setLauncherOpen(true);
-            },
-          },
-          { type: 'separator', id: 'sep-desktop-spaces' },
           {
             type: 'item',
             id: 'launch-chromium',
@@ -3110,14 +3096,6 @@ export function App() {
               if (matched.length > 0) matched[0].raise();
               else void launchApp('foot');
             },
-          },
-          { type: 'separator', id: 'sep-desktop-launchers' },
-          {
-            type: 'item',
-            id: 'wallpaper-next',
-            label: t('menu.desktop.nextWallpaper'),
-            icon: <Shuffle size={14} aria-hidden="true" />,
-            onSelect: () => void nextRandomWallpaper(),
           },
           ...(desktopCustom.widgets.length > 0
             ? [
@@ -3164,18 +3142,14 @@ export function App() {
     },
     [
       apps,
-      artifactsList,
       controlState,
       desktopCustom,
-      handleDockAppClick,
       launchApp,
-      nextRandomWallpaper,
-      openArtifactWorkbench,
-      openNativeApp,
       openSettingsAt,
       refreshStatus,
       refreshWallpaper,
       t,
+      windows,
     ],
   );
 
@@ -3659,9 +3633,6 @@ export function App() {
     !onboardingChecking &&
     !hubOffline &&
     !activityFullscreenOpen &&
-    !settingsOpen &&
-    !launcherOpen &&
-    !Boolean(quickLookPath) &&
     !handoffVisible &&
     !folderApprovalVisible &&
     (!Boolean(fullscreenWindow) || dockPeek);
@@ -3670,7 +3641,8 @@ export function App() {
     managedStageBarVisible ||
     voiceBootstrapPhase !== 'inactive' ||
     (setupModalOpen && onboardingHeroSlot !== null);
-  const voicePillActive = liveVoiceActive && !spiritOrbDockVisible;
+  const spiritOrbAboveOverlay = settingsOpen || launcherOpen || Boolean(quickLookPath);
+  const voicePillActive = false;
 
   useEffect(() => {
     if (typeof document === 'undefined') return;
@@ -4528,7 +4500,27 @@ export function App() {
         onOpenExternalUrl={handleStageOpenExternalUrl}
         apps={apps}
         agentIdentity={activeAgentIdentity}
-        actionHighlight={actionHighlight}
+        actionHighlight={
+          actionHighlight ??
+          (managedIsRunning
+            ? {
+                actionId: `managed-worker-stage-${managedAgent.stageSession?.id ?? 'active'}`,
+                x: 760,
+                y: 135,
+                width: 0,
+                height: 0,
+                space: 'viewport_logical',
+                kind: 'move',
+                windowKey: 'stage',
+                userId: 'hi0-builtin',
+                userDisplayName: 'Hi0',
+                userColor: wallpaperAmbientAccent,
+                summary:
+                  managedAgent.stageHeartbeat?.detail?.trim() ||
+                  (locale === 'zh-Hans' ? '正在执行任务' : 'Working on task'),
+              }
+            : null)
+        }
         nativeFocused={focusedNativeApp !== null}
         allocateWindowZ={allocateWindowZ}
         getTopWindowZ={getTopWindowZ}
@@ -5655,6 +5647,7 @@ export function App() {
     <SurfaceErrorBoundary surfaceName="Spirit Orb" resetKey={managedAgent.stageSession?.id ?? null}>
       <SpiritOrbDock
         visible={spiritOrbDockVisible}
+        aboveOverlay={spiritOrbAboveOverlay}
         onLiveVoiceActiveChange={setLiveVoiceActive}
         onboardingHeroSlot={
           setupModalOpen && voiceBootstrapPhase === 'inactive' ? onboardingHeroSlot : null

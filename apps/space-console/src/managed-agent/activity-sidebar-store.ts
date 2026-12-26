@@ -1,6 +1,5 @@
 import { useSyncExternalStore } from 'react';
 import { formatActivitySummary } from '../lib/activity-summary';
-import { classifyWorkspaceFile } from '../lib/file-types';
 import { hubFetch } from '../lib/hub-auth';
 import { normalizeWorkspaceRel } from '../lib/outputs-model';
 import {
@@ -1090,6 +1089,12 @@ function inferPhaseKindFromToolName(
   toolName: string,
 ): LiveActivityHierarchy['phases'][number]['kind'] {
   const low = toolName.trim().toLowerCase();
+  if (low === 'hi0_artifact_check' || low === 'hi0_screenshot') {
+    return 'inspect';
+  }
+  if (low === 'hi0_artifact_publish') {
+    return 'custom';
+  }
   if (low.includes('search') || low.includes('web_fetch') || low.includes('fetch')) {
     return 'search';
   }
@@ -1794,24 +1799,10 @@ function resolveCardIconKind(opts: {
   outputs: readonly LiveWorkspaceOutput[];
   phases: readonly LiveActivityHierarchy['phases'][number][];
 }): ActivityCardIconKind {
+  // Strict visual hierarchy: task card header icon represents pure execution status
+  // (running / error / completed), while deliverables use content-type icons inside the card.
   if (opts.status === 'running') return 'running';
   if (opts.status === 'error') return 'error';
-  if (opts.outputs.length > 0) {
-    const primary = opts.outputs[0]!;
-    const cls = classifyWorkspaceFile(primary.name);
-    if (
-      cls.deliverableKind === 'doc' ||
-      cls.deliverableKind === 'code' ||
-      cls.deliverableKind === 'data' ||
-      cls.deliverableKind === 'web'
-    ) {
-      return 'document';
-    }
-  }
-  if (opts.isScheduledRun) {
-    const hasSearch = opts.phases.some((p) => p.kind === 'search' || p.kind === 'browse');
-    return hasSearch ? 'search' : 'check';
-  }
   return 'check';
 }
 

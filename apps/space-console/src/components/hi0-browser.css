@@ -342,6 +342,15 @@
   font-weight: 430;
 }
 
+.hi0-browser-url-text {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+}
+
 .hi0-browser-url-host {
   color: var(--md-sys-color-on-surface);
   font-weight: 500;

@@ -376,7 +376,11 @@ export function resolveHostBrowserPointerHighlight(opts: {
   if (!opts.isHostBrowserMode || !opts.browserVisible) {
     return null;
   }
-  if (opts.isAgentControl && opts.actionHighlight && !opts.targetsNonBrowserWayland) {
+  if (
+    opts.actionHighlight &&
+    opts.actionHighlight.windowKey !== 'stage' &&
+    !opts.targetsNonBrowserWayland
+  ) {
     return opts.actionHighlight;
   }
   if (opts.hostBrowserCursor) {

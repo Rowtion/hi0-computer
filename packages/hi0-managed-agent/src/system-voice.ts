@@ -220,17 +220,11 @@ export interface Hi0SystemControlPatch {
 }
 
 const WALLPAPER_ALIAS_MAP: ReadonlyArray<{ pattern: RegExp; id: string }> = [
-  { pattern: /^alpine-mist$|alpine|mountain|mist|云海|远山|山脉|雪山|雾山/i, id: 'alpine-mist' },
-  { pattern: /^abyss-sea$|abyss|ocean|sea|深海|海洋|流光/i, id: 'abyss-sea' },
-  { pattern: /^amber-dusk$|amber|dusk|sunset|warm|琥珀|暮色|黄昏|日落|暖色/i, id: 'amber-dusk' },
-  { pattern: /^forest-veil$|forest|pine|woods|green|森林|林间|薄雾|松林/i, id: 'forest-veil' },
-  { pattern: /^glacier-silk$|glacier|ice|silk|冰川|丝绸|极地/i, id: 'glacier-silk' },
-  { pattern: /^paper-morning$|paper|morning|晨纸|清晨|纸感/i, id: 'paper-morning' },
   { pattern: /^solid-dark$|pure[-_\s]?dark|纯黑|纯暗|暗色纯色/i, id: 'solid-dark' },
   { pattern: /^solid-light$|pure[-_\s]?light|纯白|纯亮|浅色纯色/i, id: 'solid-light' },
   {
     pattern:
-      /^random$|^next$|^scenic$|^photo$|^landscape$|shuffle|change|switch|photography|风景|实景|摄影|自然风景|随机|换一张|换壁纸|下一张|换个背景/i,
+      /^random$|^next$|^scenic$|^photo$|^landscape$|shuffle|change|switch|photography|alpine|mountain|mist|abyss|ocean|sea|amber|dusk|sunset|forest|pine|glacier|paper|morning|风景|实景|摄影|自然风景|随机|换一张|换壁纸|下一张|换个背景|云海|远山|山脉|雪山|深海|海洋|森林|日落/i,
     id: 'random',
   },
 ];

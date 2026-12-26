@@ -626,6 +626,8 @@ export interface SpiritOrbDockHandle {
 
 export interface SpiritOrbDockProps {
   visible: boolean;
+  /** Elevates the Spirit Orb above centered modal overlays (Settings, Launcher, QuickLook) so it stays interactive as itself. */
+  aboveOverlay?: boolean;
   /** Decorative hero position on First-Boot Act 1 so the single WebGL Spirit Orb rests above the greeting and awakens in-place. */
   onboardingHeroSlot?: { centerX: number; centerY: number } | null;
   /** Disconnect active live voice only when the host/shell itself is offline or blocked (NOT when browsing Outputs/Settings/QuickLook). */
@@ -712,6 +714,7 @@ export interface SpiritOrbDockProps {
 
 export function SpiritOrbDock({
   visible,
+  aboveOverlay = false,
   onboardingHeroSlot = null,
   suspendVoice = false,
   configured,
@@ -2819,13 +2822,12 @@ export function SpiritOrbDock({
   const showLiveOverheadThinkingPill =
     liveVoiceWorking && !ephemeralReply && !showOverheadSidecarCard;
 
-  const showOverheadThinkingPill =
-    visible &&
-    !isOnboardingHero &&
-    stage !== 'panel' &&
-    !(stage === 'capsule' && configured && isRunning) &&
-    !suppressOverheadThinkingPill &&
-    (showTextOverheadThinkingPill || showLiveOverheadThinkingPill);
+  // Replaced by the unified stage/window AgentPointerOverlay cursor so the bottom Spirit Orb
+  // stays clean without a redundant gray status capsule floating overhead.
+  const showOverheadThinkingPill = false;
+  void showTextOverheadThinkingPill;
+  void showLiveOverheadThinkingPill;
+  void suppressOverheadThinkingPill;
 
   const thinkingStartedAt =
     pendingLocalSubmit?.submittedAt ??
@@ -2931,40 +2933,7 @@ export function SpiritOrbDock({
     : null;
 
   if (!visible) {
-    if (!effectiveLiveVoiceActive) {
-      return voiceRuntimeBridgeNode;
-    }
-    return (
-      <>
-        {voiceRuntimeBridgeNode}
-        <div
-          className="hi0-voice-overlay-pill"
-          role="status"
-          aria-live="polite"
-          data-status={effectiveLiveVoiceStatus}
-        >
-          <span className="hi0-voice-overlay-pill__dot" aria-hidden="true" />
-          <span>
-            {effectiveLiveVoiceStatus === 'speaking'
-              ? t('managed.voice.speaking')
-              : effectiveLiveVoiceStatus === 'connecting'
-                ? t('managed.voice.connecting')
-                : t('managed.voice.listening')}
-          </span>
-          <ChromeButton
-            type="button"
-            className="hi0-voice-overlay-pill__btn hi0-voice-overlay-pill__btn--end"
-            onClick={() => {
-              liveVoice.stop();
-            }}
-            aria-label={t('managed.voice.stopAria')}
-            title={t('managed.voice.stopAria')}
-          >
-            <Square size={11} aria-hidden="true" />
-          </ChromeButton>
-        </div>
-      </>
-    );
+    return voiceRuntimeBridgeNode;
   }
 
   const panelSide = safePoint.panelSide;
@@ -3311,6 +3280,7 @@ export function SpiritOrbDock({
         ref={rootRef}
         className="hi0-spirit-dock"
         data-stage={stage}
+        data-above-overlay={aboveOverlay ? 'true' : undefined}
         data-onboarding-hero={isOnboardingHero ? 'true' : undefined}
         data-bootstrap-phase={bootstrapPhase !== 'inactive' ? bootstrapPhase : undefined}
         data-configured={configured ? 'true' : 'false'}

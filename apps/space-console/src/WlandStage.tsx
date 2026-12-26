@@ -16,7 +16,6 @@ import type { ControlState } from '@hi0/protocol';
 import type { LiveActivityHighlight } from './types/activity';
 import { AgentPointerOverlay } from './components/AgentPointerOverlay';
 import { ModalSuspenseFallback } from './components/ModalSuspenseFallback';
-import { StageAudioControl } from './components/StageAudioControl';
 import { SurfaceErrorBoundary } from './components/SurfaceErrorBoundary';
 import { renderFirstPartyTitlebarIconSvg } from './AppIcon';
 import {
@@ -1174,10 +1173,6 @@ export const WlandStage = memo(function WlandStage({
     desktopAudioRef.current?.setDucked(Boolean(spiritOrbVoiceActive));
   }, [spiritOrbVoiceActive]);
 
-  const unlockDesktopAudio = useCallback(() => {
-    void desktopAudioRef.current?.unlock();
-  }, []);
-
   useEffect(() => {
     if (typeof window === 'undefined' || !waylandReady || desktopAudioState.unlocked) return;
     const onFirstGesture = () => {
@@ -1193,13 +1188,6 @@ export const WlandStage = memo(function WlandStage({
     };
   }, [desktopAudioState.unlocked, waylandReady]);
 
-  const handleToggleDesktopAudioMute = useCallback(() => {
-    desktopAudioRef.current?.toggleMute();
-  }, []);
-
-  const handleDesktopAudioVolumeChange = useCallback((volume: number) => {
-    desktopAudioRef.current?.setVolume(volume);
-  }, []);
   const fileDragDepthRef = useRef(0);
   const onFilesUploadedRef = useRef(onFilesUploaded);
   onFilesUploadedRef.current = onFilesUploaded;
@@ -4082,18 +4070,42 @@ export const WlandStage = memo(function WlandStage({
       }
     }
 
-    if (!isAgentControl || !actionHighlight) return null;
+    if (!actionHighlight) return null;
+    const stageEl = stageRef.current;
+    if (actionHighlight.windowKey === 'stage') {
+      const stageW = Math.max(320, stageEl?.clientWidth || stageViewport.width || 1280);
+      const stageH = Math.max(240, stageEl?.clientHeight || stageViewport.height || 800);
+      return {
+        kind: 'stage' as const,
+        highlight: actionHighlight,
+        box: {
+          left: 0,
+          top: 0,
+          width: stageW,
+          height: stageH,
+        },
+        logicalWin: { x: 0, y: 0, width: 1000, height: 1000 },
+      };
+    }
+
     const wl = wlandRef.current;
-    if (!wl) return null;
-    const allViewWins = wl.view.windows();
+    const allViewWins = wl ? wl.view.windows() : [];
     const targetKey = actionHighlight.windowKey ?? null;
 
-    const stageEl = stageRef.current;
     if (!stageEl) return null;
     const targetVw =
       (targetKey ? allViewWins.find((v) => v.key === targetKey) : undefined) ??
       allViewWins.find((v) => v.element.style.display !== 'none');
-    if (!targetVw) return null;
+    if (!targetVw) {
+      const stageW = Math.max(320, stageEl.clientWidth || stageViewport.width || 1280);
+      const stageH = Math.max(240, stageEl.clientHeight || stageViewport.height || 800);
+      return {
+        kind: 'stage' as const,
+        highlight: actionHighlight,
+        box: { left: 0, top: 0, width: stageW, height: stageH },
+        logicalWin: { x: 0, y: 0, width: stageW, height: stageH },
+      };
+    }
     const stageRect = stageEl.getBoundingClientRect();
     const winRect = targetVw.element.getBoundingClientRect();
     if (winRect.width <= 0 || winRect.height <= 0) return null;
@@ -4310,7 +4322,7 @@ export const WlandStage = memo(function WlandStage({
             width: `${livePointerPlacement.box.width}px`,
             height: `${livePointerPlacement.box.height}px`,
             pointerEvents: 'none',
-            zIndex: 3800,
+            zIndex: 4300,
           }}
         >
           <AgentPointerOverlay highlight={actionHighlight} win={livePointerPlacement.logicalWin} />
@@ -4589,19 +4601,6 @@ export const WlandStage = memo(function WlandStage({
           <span className="hi0-pill-dot" />
           <span>{t('stage.status.reconnecting')}</span>
         </div>
-      ) : null}
-
-      {(waylandReady || hasEverBeenReady) &&
-      (waylandSpatialCards.length > 0 || !unifiedSpatialStage || desktopAudioState.ducked) ? (
-        <StageAudioControl
-          volume={desktopAudioState.volume}
-          muted={desktopAudioState.muted}
-          ducked={desktopAudioState.ducked}
-          unlocked={desktopAudioState.unlocked}
-          onToggleMute={handleToggleDesktopAudioMute}
-          onVolumeChange={handleDesktopAudioVolumeChange}
-          onUserGesture={unlockDesktopAudio}
-        />
       ) : null}
 
       {uploadProgress ? (

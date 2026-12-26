@@ -1046,6 +1046,7 @@ export function HostBrowserViewport({
 
   const serverViewportRef = useRef<HostBrowserViewportSize | null>(remoteViewport);
   const lastSentResizeRef = useRef<HostBrowserViewportSize | null>(null);
+  const lastSentResizeAtRef = useRef<number>(0);
   const lastSentResizeSigRef = useRef<string>('');
   const lastFrameSizeRef = useRef<ViewportSizeLike | null>(null);
   const lastBitmapSizeRef = useRef<ViewportSizeLike | null>(null);
@@ -1157,6 +1158,7 @@ export function HostBrowserViewport({
     if (sendMessage({ type: 'resize', width: target.width, height: target.height, dpr })) {
       lastSentResizeSigRef.current = sig;
       lastSentResizeRef.current = { width: target.width, height: target.height, dpr };
+      lastSentResizeAtRef.current = Date.now();
     }
   };
   const sendCurrentViewportResizeRef = useRef(sendCurrentViewportResize);
@@ -1175,6 +1177,12 @@ export function HostBrowserViewport({
         setContainerSize((prev) =>
           prev.width === rawW && prev.height === rawH ? prev : { width: rawW, height: rawH },
         );
+        // Send the very first resize immediately once connected so Chromium aligns aspect ratio
+        // before streaming frames instead of waiting 80ms and flashing pillarbox bars.
+        if (wsRef.current?.readyState === WebSocket.OPEN && !lastSentResizeSigRef.current) {
+          sendCurrentViewportResizeRef.current(false);
+          return;
+        }
       }
       if (debounceTimer !== null) {
         window.clearTimeout(debounceTimer);
@@ -1344,10 +1352,40 @@ export function HostBrowserViewport({
       }
     };
 
+    let staleAspectTimer: number | null = null;
+    const clearStaleAspectTimer = () => {
+      if (staleAspectTimer !== null) {
+        window.clearTimeout(staleAspectTimer);
+        staleAspectTimer = null;
+      }
+    };
+
     const enqueueBinaryBuffer = (buf: ArrayBuffer) => {
       if (disposed) return;
       const decoded = decodeHostBrowserFrame(buf);
       if (!decoded) return;
+      // Suppress transient pre-resize frames (e.g. default 1280x800) right after sending an initial
+      // viewport resize so the user does not see black pillarbox sidebars flash on open.
+      const desired = lastSentResizeRef.current;
+      const sinceResizeMs = Date.now() - lastSentResizeAtRef.current;
+      if (!hasFrameRef.current && desired && desired.width > 0 && desired.height > 0 && sinceResizeMs < 420) {
+        const frameAr = decoded.width / Math.max(1, decoded.height);
+        const targetAr = desired.width / desired.height;
+        const drift = Math.abs(frameAr - targetAr) / Math.max(frameAr, targetAr);
+        if (drift > 0.04) {
+          pendingFrame = decoded;
+          if (staleAspectTimer === null) {
+            staleAspectTimer = window.setTimeout(() => {
+              staleAspectTimer = null;
+              if (!disposed && pendingFrame && !decoding) {
+                void drainFrames();
+              }
+            }, Math.max(60, 420 - sinceResizeMs));
+          }
+          return;
+        }
+      }
+      clearStaleAspectTimer();
       // Overwrite any queued undecoded frame so slow decoders drop stale frames and stay real-time
       pendingFrame = decoded;
       if (!decoding) {
@@ -1471,6 +1509,7 @@ export function HostBrowserViewport({
 
     return () => {
       disposed = true;
+      clearStaleAspectTimer();
       wakeReconnectRef.current = () => {};
       managed.dispose();
     };

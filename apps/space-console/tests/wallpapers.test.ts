@@ -29,9 +29,13 @@ test('parsePrefs migrates legacy v2 wallpaper keys cleanly', () => {
   const migratedRemoved = parsePrefs(null, 'night-sakura');
   assert.deepEqual(migratedRemoved.selection, { kind: 'random' });
 
-  // Surviving built-in CSS preset is preserved
-  const migratedPreset = parsePrefs(null, 'paper-morning');
-  assert.deepEqual(migratedPreset.selection, { kind: 'preset', id: 'paper-morning' });
+  // Removed legacy studio image presets migrate cleanly to random photography mode
+  const migratedLegacyImage = parsePrefs(null, 'alpine-mist');
+  assert.deepEqual(migratedLegacyImage.selection, { kind: 'random' });
+
+  // Surviving matte solid preset is preserved
+  const migratedPreset = parsePrefs(null, 'solid-light');
+  assert.deepEqual(migratedPreset.selection, { kind: 'preset', id: 'solid-light' });
 
   // Custom uploaded photo preference is preserved
   const migratedCustom = parsePrefs(null, 'custom');
@@ -172,8 +176,10 @@ test('selectCacheEvictions evicts oldest entries while protecting pinned & activ
 });
 
 test('offline presets cover both dark and light themes with zero network assets', () => {
-  assert.equal(defaultOfflinePreset('light').id, 'paper-morning');
-  assert.equal(defaultOfflinePreset('dark').id, 'alpine-mist');
+  assert.equal(defaultOfflinePreset('light').id, 'solid-light');
+  assert.equal(defaultOfflinePreset('dark').id, 'solid-dark');
+  assert.equal(WALLPAPER_PRESETS.length, 2);
+  assert.ok(WALLPAPER_PRESETS.every((p) => !p.image));
   assert.ok(WALLPAPER_PRESETS.some((p) => p.tone === 'light'));
   assert.ok(WALLPAPER_PRESETS.some((p) => p.tone === 'dark'));
 });
@@ -183,16 +189,12 @@ test('resolveWallpaperAmbientAccent harmonizes preset and photo accents across d
   assert.equal(resolveWallpaperAmbientAccent(null, 'light'), '#1868c4');
 
   assert.equal(
-    resolveWallpaperAmbientAccent({ key: 'preset:amber-dusk', kind: 'preset' }, 'dark'),
-    '#e68a3e',
+    resolveWallpaperAmbientAccent({ key: 'preset:solid-dark', kind: 'preset' }, 'dark'),
+    '#3888f0',
   );
   assert.equal(
-    resolveWallpaperAmbientAccent({ key: 'preset:forest-veil', kind: 'preset' }, 'dark'),
-    '#3fb98c',
-  );
-  assert.equal(
-    resolveWallpaperAmbientAccent({ key: 'preset:alpine-mist', kind: 'preset' }, 'light'),
-    '#25689e',
+    resolveWallpaperAmbientAccent({ key: 'preset:solid-light', kind: 'preset' }, 'light'),
+    '#1868c4',
   );
 
   // Neutral grey photo falls back to studio blue
@@ -209,8 +211,8 @@ test('resolveWallpaperAmbientAccent harmonizes preset and photo accents across d
   assert.notEqual(warmDark, '#3888f0');
 });
 
-test('WallpaperLayer mounts static blurred layer only when overviewActive is true for image and CSS presets', async () => {
-  await selectWallpaper({ kind: 'preset', id: 'alpine-mist' });
+test('WallpaperLayer mounts static blurred layer only when overviewActive is true for CSS presets', async () => {
+  await selectWallpaper({ kind: 'preset', id: 'solid-dark' });
 
   const idleHtml = renderToStaticMarkup(
     React.createElement(WallpaperLayer, { theme: 'dark', overviewActive: false }),
@@ -222,16 +224,6 @@ test('WallpaperLayer mounts static blurred layer only when overviewActive is tru
     'Blurred wallpaper layer must not be mounted at rest when overviewActive is false',
   );
 
-  const overviewImageHtml = renderToStaticMarkup(
-    React.createElement(WallpaperLayer, { theme: 'dark', overviewActive: true }),
-  );
-  assert.match(
-    overviewImageHtml,
-    /<div class="hi0-wallpaper__blur" data-visible="true"><img src="\/wallpapers\/alpine-mist\.webp"/,
-    'Blurred wallpaper layer must render active image wallpaper when overviewActive is true',
-  );
-
-  await selectWallpaper({ kind: 'preset', id: 'solid-dark' });
   const overviewCssHtml = renderToStaticMarkup(
     React.createElement(WallpaperLayer, { theme: 'dark', overviewActive: true }),
   );

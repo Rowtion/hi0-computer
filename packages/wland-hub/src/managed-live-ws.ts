@@ -33,7 +33,7 @@ import {
 } from '@hi0/managed-agent';
 import type { ManagedSessionEvent, ManagedSessionStatus, McpToolName } from '@hi0/protocol';
 import WebSocket, { WebSocketServer } from 'ws';
-import type { WorkspaceOutputItem } from './activity.js';
+import type { ActivityStreamEvent, WorkspaceOutputItem } from './activity.js';
 import { isExplicitPrivacyTakeoverActive, type ArbiterSnapshot } from './arbiter.js';
 import {
   createStageVisionLeaseRunner,
@@ -153,6 +153,7 @@ export interface ManagedLiveWebSocketDeps {
     getSnapshot?: () => Pick<ArbiterSnapshot, 'state' | 'locked'>;
     guardMcpTool?: (tool: McpToolName) => unknown;
   };
+  broadcastActivityEvent?: (event: ActivityStreamEvent) => void;
   getVmStatus?: () => Promise<VmStatus | null>;
   listRecentOutputs?: () =>
     | Promise<readonly WorkspaceOutputItem[]>
@@ -236,6 +237,7 @@ export interface ManagedLiveWebSocketController {
   handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, url: URL): boolean;
   switchActiveVoice(nextVoice: string, options?: { announce?: boolean }): Promise<number>;
   notifyActiveSessions(text: string): number;
+  abortSyntheses(filter?: { outputId?: string; title?: string }): number;
   sendStageControl(
     payload: { action: 'set_volume' | 'end_voice'; volume?: number; muted?: boolean },
     sessionId?: string,
@@ -480,6 +482,9 @@ export function createManagedLiveWebSocketController(
     (nextVoice: string, options?: { announce?: boolean }) => Promise<boolean>
   >();
   const activeSessionNotifiers = new Set<(text: string) => boolean>();
+  const activeSynthesisAborters = new Set<
+    (filter?: { outputId?: string; title?: string }) => number
+  >();
   const activeStageControllers = new Set<
     (
       payload: { action: 'set_volume' | 'end_voice'; volume?: number; muted?: boolean },
@@ -1069,6 +1074,79 @@ export function createManagedLiveWebSocketController(
         }
       }
     };
+    const abortMatchingUiSyntheses = (filter?: {
+      outputId?: string;
+      title?: string;
+    }): number => {
+      if (!filter || (!filter.outputId?.trim() && !filter.title?.trim())) {
+        const count = activeUiSyntheses.size;
+        if (count > 0) {
+          abortAllUiSyntheses();
+          emitLiveActivity('idle');
+        }
+        return count;
+      }
+      const targetId = filter.outputId?.trim() || '';
+      if (targetId) {
+        const ok = abortUiSynthesisById(targetId);
+        if (ok && activeUiSyntheses.size === 0) emitLiveActivity('idle');
+        return ok ? 1 : 0;
+      }
+      const query = (filter.title ?? '').trim().toLowerCase();
+      if (!query) return 0;
+      const queryTokens = query
+        .split(/[\s\-_/:：·,，。()（）]+/)
+        .map((t) => t.trim())
+        .filter((t) => t.length >= 2);
+      let aborted = 0;
+      for (const [id, entry] of Array.from(activeUiSyntheses.entries())) {
+        const hay = `${entry.title ?? ''} ${entry.dedupeKey}`.toLowerCase();
+        const directMatch = hay.includes(query) || (entry.title && query.includes(entry.title.toLowerCase()));
+        const tokenMatch = queryTokens.length > 0 && queryTokens.some((tok) => hay.includes(tok));
+        if (directMatch || tokenMatch) {
+          if (abortUiSynthesisById(id)) {
+            aborted += 1;
+          }
+        }
+      }
+      if (aborted > 0 && activeUiSyntheses.size === 0) {
+        emitLiveActivity('idle');
+      }
+      return aborted;
+    };
+    const emitLiveAgentCursor = (opts: {
+      summary: string;
+      tool?: McpToolName;
+      windowKey?: string;
+      x?: number;
+      y?: number;
+      kind?: 'click' | 'move' | 'element';
+      durationMs?: number;
+    }): void => {
+      if (!deps.broadcastActivityEvent) return;
+      const cleanSummary = redactSecretText(opts.summary).replace(/\s+/g, ' ').trim().slice(0, 56);
+      if (!cleanSummary) return;
+      deps.broadcastActivityEvent({
+        type: 'activity.highlight',
+        actionId: `live_cursor_${Date.now()}_${randomUUID().slice(0, 6)}`,
+        userId: 'hi0-builtin',
+        userDisplayName: 'Hi0',
+        userColor: '#3888f0',
+        tier: 'T1',
+        tool: opts.tool ?? 'ui_pointer',
+        summary: cleanSummary,
+        highlight: {
+          x: opts.x ?? 760,
+          y: opts.y ?? 140,
+          width: 0,
+          height: 0,
+          space: 'viewport_logical',
+          kind: opts.kind ?? 'move',
+          windowKey: opts.windowKey ?? 'stage',
+          durationMs: opts.durationMs ?? 2400,
+        },
+      });
+    };
     let streamedOutputState: { id: string; emittedText: string } | null = null;
     let activeCanvasApp: {
       outputId: string;
@@ -1630,6 +1708,32 @@ export function createManagedLiveWebSocketController(
             ? { resultPreview: redactSecretText(telemetry.resultPreview) }
             : {}),
         });
+        if (telemetry.status === 'started') {
+          const isZhUi = deps.getUiLanguage?.() !== 'en';
+          if (telemetry.name === 'dispatch_or_steer_worker') {
+            emitLiveAgentCursor({
+              summary: cleanDetail
+                ? (isZhUi ? `执行 ${cleanDetail}` : `Running ${cleanDetail}`)
+                : (isZhUi ? '正在执行后台任务' : 'Running background task'),
+              tool: 'hi0_execute',
+              windowKey: 'stage',
+              x: 760,
+              y: 135,
+              durationMs: 4200,
+            });
+          } else if (telemetry.name === 'stage_control') {
+            emitLiveAgentCursor({
+              summary: cleanDetail
+                ? (isZhUi ? `整理窗口 · ${cleanDetail}` : `Stage · ${cleanDetail}`)
+                : (isZhUi ? '正在整理桌面窗口' : 'Updating desktop stage'),
+              tool: 'ui_pointer',
+              windowKey: 'stage',
+              x: 740,
+              y: 135,
+              durationMs: 2200,
+            });
+          }
+        }
       },
       workerBridge: {
         openUrlOrApp: async (input) => {
@@ -1637,6 +1741,21 @@ export function createManagedLiveWebSocketController(
             ...(typeof input.url === 'string' && input.url.trim() ? [input.url.trim()] : []),
             ...(Array.isArray(input.urls) ? input.urls.filter((u): u is string => typeof u === 'string' && u.trim().length > 0) : []),
           ];
+          const openLabel =
+            (typeof input.query === 'string' && input.query.trim()) ||
+            (typeof input.app === 'string' && input.app.trim()) ||
+            requestedUrls[0] ||
+            '';
+          emitLiveAgentCursor({
+            summary: openLabel
+              ? (deps.getUiLanguage?.() !== 'en' ? `打开 ${openLabel}` : `Opening ${openLabel}`)
+              : (deps.getUiLanguage?.() !== 'en' ? '打开浏览器' : 'Opening browser'),
+            tool: 'app_launch',
+            windowKey: 'stage',
+            x: 640,
+            y: 140,
+            durationMs: 3200,
+          });
           emitLiveActivity('browsing', { activeUrls: requestedUrls });
           try {
             const out = await reflexActuators.openUrlOrApp(input);
@@ -1669,6 +1788,27 @@ export function createManagedLiveWebSocketController(
         },
         browserAction: async (input) => {
           const activeTid = deps.hostBrowser?.getActiveTabId?.() ?? undefined;
+          const rawInput = input as unknown as Record<string, unknown>;
+          const actName = typeof rawInput.action === 'string' ? rawInput.action : 'interact';
+          const isZhUi = deps.getUiLanguage?.() !== 'en';
+          const bx = typeof rawInput.x === 'number' && Number.isFinite(rawInput.x) ? rawInput.x : 640;
+          const by = typeof rawInput.y === 'number' && Number.isFinite(rawInput.y) ? rawInput.y : 340;
+          emitLiveAgentCursor({
+            summary:
+              actName === 'click'
+                ? (isZhUi ? '点击网页元素' : 'Clicking page')
+                : actName === 'scroll' || actName === 'scroll_down' || actName === 'scroll_up'
+                  ? (isZhUi ? '滚动浏览页面' : 'Scrolling page')
+                  : actName === 'type' || actName === 'fill'
+                    ? (isZhUi ? '输入文字' : 'Typing text')
+                    : (isZhUi ? '操作网页' : `Browser ${actName}`),
+            tool: 'ui_pointer',
+            windowKey: 'host-browser',
+            x: bx,
+            y: by,
+            kind: actName === 'click' ? 'click' : 'move',
+            durationMs: 2600,
+          });
           emitLiveActivity('browsing', activeTid ? { activeTabIds: [activeTid] } : undefined);
           try {
             const out = await reflexActuators.browserAction(input);
@@ -1682,7 +1822,22 @@ export function createManagedLiveWebSocketController(
             }, 650).unref?.();
           }
         },
-        desktopInput: (input) => reflexActuators.desktopInput(input),
+        desktopInput: (input) => {
+          const isZhUi = deps.getUiLanguage?.() !== 'en';
+          const rawInput = input as unknown as Record<string, unknown>;
+          const dx = typeof rawInput.x === 'number' && Number.isFinite(rawInput.x) ? rawInput.x : 640;
+          const dy = typeof rawInput.y === 'number' && Number.isFinite(rawInput.y) ? rawInput.y : 360;
+          emitLiveAgentCursor({
+            summary: isZhUi ? '操作桌面窗口' : 'Interacting with desktop',
+            tool: 'ui_pointer',
+            windowKey: 'stage',
+            x: dx,
+            y: dy,
+            kind: rawInput.action === 'click' ? 'click' : 'move',
+            durationMs: 2400,
+          });
+          return reflexActuators.desktopInput(input);
+        },
         configureSubtitles: async ({ patch }) => {
           const cached = getRecentFastReflex('subtitles');
           if (cached) {
@@ -1708,6 +1863,35 @@ export function createManagedLiveWebSocketController(
           };
         },
         configureSystem: async ({ patch }) => {
+          const isZhUi = deps.getUiLanguage?.() !== 'en';
+          if (patch.wallpaper || patch.wallpaperPath) {
+            emitLiveAgentCursor({
+              summary: isZhUi ? '正在更换壁纸' : 'Changing wallpaper',
+              tool: 'ui_pointer',
+              windowKey: 'stage',
+              x: 780,
+              y: 140,
+              durationMs: 2200,
+            });
+          } else if (patch.openSettings && patch.openSettings !== 'close') {
+            emitLiveAgentCursor({
+              summary: isZhUi ? '打开系统设置' : 'Opening settings',
+              tool: 'ui_pointer',
+              windowKey: 'stage',
+              x: 780,
+              y: 140,
+              durationMs: 2200,
+            });
+          } else if (!patch.inspect) {
+            emitLiveAgentCursor({
+              summary: isZhUi ? '调整系统偏好' : 'Updating preferences',
+              tool: 'ui_pointer',
+              windowKey: 'stage',
+              x: 780,
+              y: 140,
+              durationMs: 2000,
+            });
+          }
           const prevVoice = transport.currentVoiceName ?? voiceName;
           const filteredPatch: Hi0SystemControlPatch = { ...patch };
           const alreadyApplied: Record<string, unknown> = {};
@@ -1891,13 +2075,25 @@ export function createManagedLiveWebSocketController(
           const cleanGoal = redactSecretText(goal).trim();
           const dedupeKey = (cleanTitle || cleanGoal).toLowerCase().replace(/\s+/g, ' ').slice(0, 80);
 
-          // Parallel multi-artifact synthesis: abort an in-flight synthesis only if refining the
-          // exact same `outputId`, re-triggering the exact same title/goal, or exceeding concurrency cap.
+          // Parallel multi-artifact synthesis: abort an in-flight synthesis when refining the
+          // exact same `outputId`, re-triggering the exact same title/goal, when the user just
+          // corrected their recent request ("换成五子棋" / "actually gomoku"), or exceeding concurrency cap.
           if (activeUiSyntheses.has(outputId)) {
             abortUiSynthesisById(outputId);
           }
+          const isCorrectionIntent =
+            !cleanTargetId &&
+            /(?:换成|改成|不是|不要|我要下|我要玩|别画|别做|改为|instead|switch to|change to|actually|make it|rather than)/i.test(
+              latestUserSpeechTranscript,
+            );
+          const nowMsForSynth = Date.now();
           for (const [existingId, existing] of Array.from(activeUiSyntheses.entries())) {
-            if (dedupeKey && existing.dedupeKey === dedupeKey) {
+            const sameGoal = Boolean(dedupeKey && existing.dedupeKey === dedupeKey);
+            const recentSuperseded =
+              isCorrectionIntent &&
+              existing.sessionId === synthesisSessionId &&
+              nowMsForSynth - existing.startedAt < 90_000;
+            if (sameGoal || recentSuperseded) {
               abortUiSynthesisById(existingId);
             }
           }
@@ -1944,6 +2140,18 @@ export function createManagedLiveWebSocketController(
             ...(cleanTitle ? { title: cleanTitle } : {}),
           });
 
+          const startCursorLabel = cleanTitle || cleanGoal.slice(0, 32) || 'Artifact';
+          emitLiveAgentCursor({
+            summary:
+              deps.getUiLanguage?.() !== 'en'
+                ? `正在构建 ${startCursorLabel}`
+                : `Building ${startCursorLabel}`,
+            tool: 'hi0_artifact_publish',
+            windowKey: 'stage',
+            x: 760,
+            y: 130,
+            durationMs: 65_000,
+          });
           emitLiveActivity('synthesizing', {
             activeUrls: synthMode === 'app' ? [] : listEffectiveVisibleSources().map((s) => s.url),
           });
@@ -2183,8 +2391,44 @@ export function createManagedLiveWebSocketController(
                 if (activeUiSyntheses.size === 0) {
                   emitLiveActivity('idle');
                 }
+                emitLiveAgentCursor({
+                  summary: preferZhNotice ? `已就绪 · ${displayLabel}` : `Ready · ${displayLabel}`,
+                  tool: 'hi0_artifact_publish',
+                  windowKey: 'stage',
+                  x: 760,
+                  y: 130,
+                  durationMs: 2_200,
+                });
 
-                // Deliver validated HTML immediately before awaiting disk or SQLite persistence
+                // Publish versioned Artifact (which opens directly in Artifact Workbench) BEFORE
+                // announcing readiness so the user already sees the live interactive surface on screen.
+                const saveGen = (saveGenerationByOutputId.get(outputId) ?? 0) + 1;
+                saveGenerationByOutputId.set(outputId, saveGen);
+                const historyLabel = cleanTitle || cleanGoal.slice(0, 64);
+                const existingArtId = isInPlaceUpdate
+                  ? artifactIdByOutputId.get(outputId)
+                  : undefined;
+                const published = deps.publishLiveHtmlArtifact
+                  ? await withTimeoutOrNull(
+                      deps
+                        .publishLiveHtmlArtifact({
+                          ...(existingArtId ? { artifactId: existingArtId } : {}),
+                          title: cleanTitle || cleanGoal.slice(0, 72),
+                          html: safeHtml,
+                          sessionId: synthesisSessionId,
+                        })
+                        .catch(() => null),
+                      1_500,
+                    )
+                  : null;
+                if (cleanedUp || synthAbort.signal.aborted) return;
+                const publishedArtifactId = published?.artifactId || undefined;
+                const publishedArtifactVersion = published?.version;
+                if (publishedArtifactId) {
+                  artifactIdByOutputId.set(outputId, publishedArtifactId);
+                }
+
+                // Deliver validated HTML + Artifact metadata over WS
                 sendClientJson({
                   type: 'live.output',
                   sessionId: synthesisSessionId,
@@ -2195,33 +2439,20 @@ export function createManagedLiveWebSocketController(
                   delta: '',
                   text: '',
                   html: safeHtml,
+                  ...(published?.previewUrl ? { previewUrl: published.previewUrl } : {}),
+                  ...(publishedArtifactId ? { artifactId: publishedArtifactId } : {}),
+                  ...(publishedArtifactVersion ? { artifactVersion: publishedArtifactVersion } : {}),
                   final: true,
                   timestamp: Date.now(),
                 });
 
                 transport.notifySystemEvent(
                   preferZhNotice
-                    ? `[系统事件] 交互应用「${displayLabel}」(outputId=${outputId}) 已在画布上${isInPlaceUpdate ? '原地更新' : '渲染'}完成并可直接操作（内置的即时引擎会代表你和用户实时配合，应用状态也会持续同步给你）。请用一句简短自然的中文告诉用户已经准备好了。`
-                    : `[System event] Interactive app "${displayLabel}" (outputId=${outputId}) is now ${isInPlaceUpdate ? 'updated in place' : 'rendered'} and ready to interact with on screen (its built-in engine acts on your behalf in real time and syncs updates back to you). Briefly tell the user in one short sentence that it is ready.`,
+                    ? `[系统事件] 交互应用「${displayLabel}」(outputId=${outputId}) 已在 Artifact 工作台${isInPlaceUpdate ? '原地更新' : '打开'}并可直接操作（内置的即时引擎会代表你和用户实时配合，应用状态也会持续同步给你）。请用一句简短自然的中文告诉用户已经准备好了。`
+                    : `[System event] Interactive app "${displayLabel}" (outputId=${outputId}) is now ${isInPlaceUpdate ? 'updated in place' : 'open in the Artifact Workbench'} and ready to interact with on screen (its built-in engine acts on your behalf in real time and syncs updates back to you). Briefly tell the user in one short sentence that it is ready.`,
                 );
 
-                // Persist HTML file, versioned Artifact, and live history asynchronously after delivery
-                const saveGen = (saveGenerationByOutputId.get(outputId) ?? 0) + 1;
-                saveGenerationByOutputId.set(outputId, saveGen);
-                const historyLabel = cleanTitle || cleanGoal.slice(0, 64);
-                const existingArtId = isInPlaceUpdate
-                  ? artifactIdByOutputId.get(outputId)
-                  : undefined;
-                const publishPromise = deps.publishLiveHtmlArtifact
-                  ? deps
-                      .publishLiveHtmlArtifact({
-                        ...(existingArtId ? { artifactId: existingArtId } : {}),
-                        title: cleanTitle || cleanGoal.slice(0, 72),
-                        html: safeHtml,
-                        sessionId: synthesisSessionId,
-                      })
-                      .catch(() => null)
-                  : Promise.resolve(null);
+                // Persist HTML file copy and live history asynchronously after delivery
                 const savePromise = deps.saveLiveOutput
                   ? deps
                       .saveLiveOutput({
@@ -2233,12 +2464,7 @@ export function createManagedLiveWebSocketController(
                       .catch(() => null)
                   : Promise.resolve(null);
 
-                void Promise.all([publishPromise, savePromise]).then(([published, saved]) => {
-                  const publishedArtifactId = published?.artifactId || undefined;
-                  const publishedArtifactVersion = published?.version;
-                  if (publishedArtifactId) {
-                    artifactIdByOutputId.set(outputId, publishedArtifactId);
-                  }
+                void savePromise.then((saved) => {
                   const savedPath = saved?.path || undefined;
                   const previewUrl = published?.previewUrl || saved?.previewUrl || undefined;
                   try {
@@ -2452,13 +2678,16 @@ export function createManagedLiveWebSocketController(
           return {
             ok: true,
             accepted: true,
+            pending: true,
             ready: false,
+            deliveredToUserYet: false,
+            doNotClaimReady: true,
             uiChanged: false,
             mode: synthMode,
             outputId,
             inPlaceUpdate: isInPlaceUpdate,
             status: 'generating_in_background',
-            note: 'Still generating on screen (loading indicator only). Briefly say you are updating/building it now and do NOT claim it is ready yet; wait for the completion system event.',
+            note: 'STILL GENERATING (0% rendered, NOT visible to user yet). Briefly say in one short sentence that you are building it now, and NEVER claim it is loaded or ready until the explicit [系统事件] / [System event] completion message arrives.',
             ...(cleanTitle ? { title: cleanTitle } : {}),
           };
         }),
@@ -2897,6 +3126,7 @@ export function createManagedLiveWebSocketController(
       return true;
     };
     activeSessionNotifiers.add(notifySessionSystemText);
+    activeSynthesisAborters.add(abortMatchingUiSyntheses);
 
     const handleStageControlPush = (
       payload: { action: 'set_volume' | 'end_voice'; volume?: number; muted?: boolean },
@@ -2940,6 +3170,7 @@ export function createManagedLiveWebSocketController(
       activeClientCleanups.delete(teardownClient);
       activeVoiceSwitchers.delete(applyExternalVoiceSwitch);
       activeSessionNotifiers.delete(notifySessionSystemText);
+      activeSynthesisAborters.delete(abortMatchingUiSyntheses);
       activeStageControllers.delete(handleStageControlPush);
       if (stageVisionTimer) {
         clearInterval(stageVisionTimer);
@@ -4386,6 +4617,14 @@ export function createManagedLiveWebSocketController(
       let count = 0;
       for (const fn of Array.from(activeSessionNotifiers)) {
         if (fn(text)) count += 1;
+      }
+      return count;
+    },
+    abortSyntheses(filter?: { outputId?: string; title?: string }): number {
+      if (closed || activeSynthesisAborters.size === 0) return 0;
+      let count = 0;
+      for (const fn of Array.from(activeSynthesisAborters)) {
+        count += fn(filter);
       }
       return count;
     },

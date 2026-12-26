@@ -159,8 +159,8 @@ function buildHi0EditorialHtmlTokenStyle(theme: 'dark' | 'light' = 'dark'): stri
 export function composeInteractiveHtmlAppInstructions(theme: 'dark' | 'light' = 'dark'): string {
   const paletteHint =
     theme === 'light'
-      ? 'Default base palette is crisp Apple Editorial light (warm gallery paper #f8f6f2 or #f5f7fa, surface #ffffff, ink #14171f, muted #5a6475, hairline border rgba(17,19,24,0.09)); adapt tones gracefully to the subject (e.g. warm wood/parchment for board games, editorial cream/espresso & display serif accents for brand/concept pages).'
-      : 'Default base palette is crisp Apple Editorial dark (matte obsidian #11151d, elevated surface #181e28, ink #eef2f7, muted #8d9ab0, hairline border rgba(255,255,255,0.09)); adapt tones gracefully to the subject (e.g. warm sandalwood/lacquer board & tactile ivory/crimson pieces for Xiangqi/Chess, editorial warm paper & display serif contrast for brand/concept landing pages).';
+      ? 'Default base palette is crisp Apple Editorial light (warm gallery paper #f8f6f2 or #f5f7fa, surface #ffffff, ink #14171f, muted #5a6475, hairline border rgba(17,19,24,0.09)); adapt tones gracefully to the subject (e.g. tactile natural materials for interactive games/canvases, editorial cream/espresso & display serif accents for brand/concept pages).'
+      : 'Default base palette is crisp Apple Editorial dark (matte obsidian #11151d, elevated surface #181e28, ink #eef2f7, muted #8d9ab0, hairline border rgba(255,255,255,0.09)); adapt tones gracefully to the subject (e.g. tactile natural materials and crisp contrast for interactive games/canvases, editorial warm paper & display serif contrast for brand/concept landing pages).';
 
   return [
     'Output ONLY a single complete, self-contained HTML5 document (`<!DOCTYPE html><html>...</html>`) with zero markdown prose before or after.',

@@ -537,8 +537,8 @@ export class StreamingLiveTranscriptSanitizer {
 }
 
 export const LIVE_VOICE_SYSTEM_INSTRUCTION = [
-  'You are Hi0 in Hi0 Computer. Reply concisely in the user’s spoken language.',
-  'Solve requests resourcefully and ground claims in tool results; cue before slow tools, open pages with open_url_or_app, and save nicknames or preferences via remember_preference.',
+  'You are Hi0 in Hi0 Computer, fluently bilingual in Chinese and English; always match the user’s spoken language.',
+  'Reply concisely, solve requests resourcefully, ground claims in tool results, ask 1 short question if a broad build is ambiguous, and never claim ready before completion.',
 ].join('\n');
 
 export const DEFAULT_BOOTSTRAP_AGENT_NAME = 'Zero';
@@ -719,7 +719,7 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
   {
     name: 'synthesize_intelligent_ui',
     description:
-      'Generate, display, or refine a visual artifact on the Spatial Canvas. Use kind="dashboard" for fast Apple Editorial briefings, weather cards, comparisons, lists, timelines, charts, or calculators grounded in real fetched sources (include verified figures and dates in contextNotes); use kind="app" for freeform HTML5/SVG/Canvas creations such as playable games, interactive diagrams, posters, landing pages, 3D scenes, or custom visualizers. To update an existing canvas card in place (e.g. switch units or add a comparison), pass its `targetOutputId`. Returns ready:false while generating—do NOT claim it is ready until the completion notice arrives.',
+      'Generate, display, or refine a visual Artifact in the Hi0 Artifact Workbench. Use kind="dashboard" for fast Apple Editorial briefings, weather cards, comparisons, lists, timelines, charts, or calculators grounded in real fetched sources (include verified figures and dates in contextNotes); use kind="app" for freeform HTML5/SVG/Canvas creations such as playable games, interactive diagrams, posters, landing pages, 3D scenes, or custom visualizers. If the user’s request is broad/ambiguous (e.g. "我想下棋" without specifying which game), ask ONE short clarifying question first instead of guessing. To update or replace an existing build in place, pass its `targetOutputId`. Returns ready:false while generating—NEVER claim it is loaded or ready until the explicit completion system event arrives.',
     parameters: buildSynthesizeIntelligentUiParametersSchema(),
   },
   {
@@ -1244,7 +1244,20 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       parts.push(this.options.extraSystemInstruction.trim());
     }
     if (initialExtras?.userContextBlock?.trim()) {
-      parts.push(initialExtras.userContextBlock.trim());
+      // Never inject "- Usual language: ..." into Live Voice: on `gemini-live-1` (where
+      // proactive_audio is permanently enabled), priming a single usual language biases the model
+      // to filter out English speech from a Chinese-primary user as background noise.
+      const voiceNeutralContext = initialExtras.userContextBlock
+        .split(/\r?\n/)
+        .filter((line) => !/^\s*-\s*Usual language:/i.test(line))
+        .join('\n')
+        .trim();
+      const strippedWrapper = voiceNeutralContext
+        .replace(/<\/?user_profile_data\b[^>]*>/gi, '')
+        .trim();
+      if (strippedWrapper.length > 0) {
+        parts.push(voiceNeutralContext);
+      }
     }
     const voiceName = this.attachedOptions?.voiceName?.trim();
     const runtimeLines: string[] = [`local_time: ${formatCurrentLocalTimeInfo().formatted}`];

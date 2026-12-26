@@ -9,6 +9,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Clock,
+  Code2,
   CornerUpLeft,
   FileText,
   History,
@@ -22,6 +23,7 @@ import {
   PlayCircle,
   RotateCw,
   Search,
+  Table2,
   Trash2,
 } from 'lucide-react';
 import { ActivityTimeline } from '../agent-island/ActivityTimeline';
@@ -29,6 +31,7 @@ import { NeedsYouTray } from '../agent-island/NeedsYouTray';
 import type { QuickLookOriginRect } from '../components/quick-look-helpers';
 import { useI18n } from '../i18n';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
+import { classifyWorkspaceFile } from '../lib/file-types';
 import { isImageOutputItem, normalizeWorkspaceRel } from '../lib/outputs-model';
 import type { BlockedAgentNotice, LiveWorkspaceOutput } from '../types/activity';
 import {
@@ -639,6 +642,7 @@ export const ActivitySidebar = memo(function ActivitySidebar({
   const [expandedTaskKey, setExpandedTaskKey] = useState<string | null>(() =>
     initialView.kind === 'task-detail' ? initialView.taskKey : null,
   );
+  const [expandedTraceKeys, setExpandedTraceKeys] = useState<Record<string, boolean>>({});
   const [collapsingTaskKeys, setCollapsingTaskKeys] = useState<Record<string, true>>({});
   const collapseTimersRef = useRef<Map<string, number>>(new Map());
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -1319,26 +1323,16 @@ export const ActivitySidebar = memo(function ActivitySidebar({
                   />
                 ) : null}
 
-                <ActivityTimeline
-                  key={`${card.key}:${card.hierarchy.traceId}:${card.hierarchy.turnId}`}
-                  variant="compact"
-                  embedded
-                  hierarchy={card.hierarchy}
-                  entries={card.entries}
-                  layoutGroupId={`hi0-sidebar-${card.key}`}
-                  maxPhases={64}
-                  onOpenOutput={(rawPath) => {
-                    const rel = normalizeWorkspaceRel(rawPath);
-                    onOpenOutputItem?.(rel, card.outputs);
-                  }}
-                />
-
                 {featuredDeliverables.length > 0 && onOpenOutputItem ? (
                   <div className="hi0-m3-deliverables" data-role="card-deliverables">
                     {featuredDeliverables.map((item) => {
                       const rel = normalizeWorkspaceRel(item.path);
                       const isArtifact = rel.startsWith('artifact:');
                       const isImg = !isArtifact && isImageOutputItem(item);
+                      const cls = isArtifact ? null : classifyWorkspaceFile(item.name || rel);
+                      const isInteractiveWeb = isArtifact || cls?.deliverableKind === 'web';
+                      const isData = !isArtifact && cls?.deliverableKind === 'data';
+                      const isCode = !isArtifact && cls?.deliverableKind === 'code';
                       const label = item.title?.trim() || item.name || rel.split('/').pop() || rel;
                       return (
                         <ChromeButton
@@ -1350,10 +1344,14 @@ export const ActivitySidebar = memo(function ActivitySidebar({
                           onClick={() => onOpenOutputItem(rel, card.outputs)}
                         >
                           <span className="hi0-m3-deliverable-icon" aria-hidden="true">
-                            {isArtifact ? (
+                            {isInteractiveWeb ? (
                               <Layers size={14} strokeWidth={1.85} />
                             ) : isImg ? (
                               <ImageIcon size={14} strokeWidth={1.85} />
+                            ) : isData ? (
+                              <Table2 size={14} strokeWidth={1.85} />
+                            ) : isCode ? (
+                              <Code2 size={14} strokeWidth={1.85} />
                             ) : (
                               <FileText size={14} strokeWidth={1.85} />
                             )}
@@ -1370,6 +1368,59 @@ export const ActivitySidebar = memo(function ActivitySidebar({
                     })}
                   </div>
                 ) : null}
+
+                {(() => {
+                  const phaseCount = card.hierarchy.phases.length;
+                  const canCollapseTrace =
+                    featuredDeliverables.length > 0 &&
+                    card.status !== 'running' &&
+                    phaseCount > 0;
+                  const traceOpen = !canCollapseTrace || Boolean(expandedTraceKeys[card.key]);
+                  return (
+                    <>
+                      {canCollapseTrace ? (
+                        <ChromeButton
+                          type="button"
+                          className="hi0-m3-trace-toggle"
+                          data-action="toggle-card-trace"
+                          data-open={traceOpen ? 'true' : 'false'}
+                          aria-expanded={traceOpen}
+                          onClick={() =>
+                            setExpandedTraceKeys((prev) => ({
+                              ...prev,
+                              [card.key]: !prev[card.key],
+                            }))
+                          }
+                        >
+                          <ChevronRight
+                            size={13}
+                            strokeWidth={2}
+                            className="hi0-m3-trace-toggle__chev"
+                            aria-hidden="true"
+                          />
+                          <span>
+                            {t('activitySidebar.traceToggle' as never, { count: phaseCount })}
+                          </span>
+                        </ChromeButton>
+                      ) : null}
+                      {traceOpen ? (
+                        <ActivityTimeline
+                          key={`${card.key}:${card.hierarchy.traceId}:${card.hierarchy.turnId}`}
+                          variant="compact"
+                          embedded
+                          hierarchy={card.hierarchy}
+                          entries={card.entries}
+                          layoutGroupId={`hi0-sidebar-${card.key}`}
+                          maxPhases={64}
+                          onOpenOutput={(rawPath) => {
+                            const rel = normalizeWorkspaceRel(rawPath);
+                            onOpenOutputItem?.(rel, card.outputs);
+                          }}
+                        />
+                      ) : null}
+                    </>
+                  );
+                })()}
               </div>
             </div>
           </div>

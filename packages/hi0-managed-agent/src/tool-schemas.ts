@@ -94,7 +94,7 @@ export function buildHi0SystemSettingsParametersSchema(
         wallpaper: {
           type: 'string',
           description:
-            'Wallpaper preset ("alpine-mist", "abyss-sea", "amber-dusk", "forest-veil", "glacier-silk", "paper-morning", "solid-dark", "solid-light", "random") or a /workspace image path.',
+            'Wallpaper choice ("random" for curated scenic photography, "solid-dark", "solid-light") or a /workspace image path.',
         },
         wallpaperPath: {
           type: 'string',

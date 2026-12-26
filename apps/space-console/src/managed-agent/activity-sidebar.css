@@ -828,34 +828,21 @@
   opacity: 0.88;
 }
 
-/* Tier 3 — Borderless Monochrome Deliverable Rows (Zero Box-in-Box, Aligned on 28px/52px Card Grid) */
+/* Tier 2 — Primary Deliverable Rows Pinned Directly Under Card Header (Results-First) */
 .hi0-m3-deliverables {
   position: relative;
-  margin-top: var(--space-1);
-  padding-top: var(--space-2);
   display: flex;
   flex-direction: column;
-  gap: 1px;
-}
-
-.hi0-m3-deliverables::before {
-  content: '';
-  position: absolute;
-  top: 0;
-  left: var(--space-1);
-  right: var(--space-1);
-  height: 1px;
-  background: color-mix(in oklab, var(--md-sys-color-outline-variant) 62%, transparent);
-  pointer-events: none;
+  gap: 2px;
 }
 
 .hi0-m3-deliverable-chip {
   width: 100%;
-  min-height: 32px;
-  padding: 5px var(--space-2) 5px var(--space-1);
+  min-height: 36px;
+  padding: 6px var(--space-2) 6px var(--space-1);
   border-radius: var(--md-sys-shape-corner-md);
   border: 0;
-  background: transparent;
+  background: color-mix(in oklab, var(--md-sys-color-on-surface) 4%, transparent);
   color: var(--md-sys-color-on-surface);
   display: flex;
   align-items: center;
@@ -866,7 +853,7 @@
 }
 
 .hi0-m3-deliverable-chip:hover {
-  background: color-mix(in oklab, var(--md-sys-color-on-surface) 7%, transparent);
+  background: color-mix(in oklab, var(--md-sys-color-on-surface) 9%, transparent);
 }
 
 .hi0-m3-deliverable-icon {
@@ -876,14 +863,14 @@
   display: inline-grid;
   place-items: center;
   color: var(--md-sys-color-primary);
-  opacity: 0.88;
+  opacity: 0.92;
 }
 
 .hi0-m3-deliverable-title {
   flex: 1;
   min-width: 0;
   font-size: var(--text-caption);
-  font-weight: 500;
+  font-weight: 550;
   line-height: 1.35;
   color: var(--md-sys-color-on-surface);
   white-space: nowrap;
@@ -894,7 +881,7 @@
 .hi0-m3-deliverable-arrow {
   flex-shrink: 0;
   color: var(--md-sys-color-on-surface-variant);
-  opacity: 0.48;
+  opacity: 0.56;
   transition:
     transform var(--duration-fast) var(--ease-standard),
     color var(--duration-fast) var(--ease-standard),
@@ -903,8 +890,43 @@
 
 .hi0-m3-deliverable-chip:hover .hi0-m3-deliverable-arrow {
   color: var(--md-sys-color-on-surface);
-  opacity: 0.92;
+  opacity: 0.96;
   transform: translate(1px, -1px);
+}
+
+/* Tier 3 — Collapsible Execution Trace Toggle Below Primary Deliverables */
+.hi0-m3-trace-toggle {
+  width: 100%;
+  min-height: 28px;
+  margin-top: 2px;
+  padding: 4px var(--space-2) 4px var(--space-1);
+  border: 0;
+  border-top: 1px solid color-mix(in oklab, var(--md-sys-color-outline-variant) 56%, transparent);
+  border-radius: 0;
+  background: transparent;
+  color: var(--md-sys-color-on-surface-variant);
+  font-family: inherit;
+  font-size: var(--text-caption);
+  font-weight: 450;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  text-align: left;
+  cursor: pointer;
+  transition: color var(--duration-fast) var(--ease-standard);
+}
+
+.hi0-m3-trace-toggle:hover {
+  color: var(--md-sys-color-on-surface);
+}
+
+.hi0-m3-trace-toggle__chev {
+  flex-shrink: 0;
+  transition: transform 160ms var(--ease-standard);
+}
+
+.hi0-m3-trace-toggle[data-open='true'] .hi0-m3-trace-toggle__chev {
+  transform: rotate(90deg);
 }
 
 /* ── Dark-Locked Overflow Menus (`⋯` Task Menu & `⋮` Schedule Menu) ── */

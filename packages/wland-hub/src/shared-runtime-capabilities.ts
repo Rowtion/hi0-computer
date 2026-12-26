@@ -1215,6 +1215,8 @@ export async function executeHostClipboard(
 
 export interface StageControlBroadcastPayload {
   action: 'dismiss_deliverable' | 'clear_deliverables' | 'set_volume' | 'end_voice';
+  outputId?: string;
+  title?: string;
   volume?: number;
   muted?: boolean;
   source?: string;
@@ -1415,25 +1417,41 @@ export async function executeStageControl(
   }
 
   if (input.action === 'close_window') {
-    const titleLow = (input.title ?? '').trim().toLowerCase();
+    const rawTitle = (input.title ?? '').trim();
+    const titleLow = rawTitle.toLowerCase();
     const wantsDeliverableOnly =
-      /棋盘|看板|卡片|交互|应用|canvas|deliverable|card|dashboard|chess|xiangqi|game/.test(titleLow) &&
+      /棋盘|棋|看板|卡片|交互|应用|canvas|deliverable|card|dashboard|artifact|game|chess|xiangqi|gomoku/.test(titleLow) &&
       !items.some((it) => it.title.toLowerCase().includes(titleLow));
 
     if (wantsDeliverableOnly || items.length === 0) {
-      deps.broadcastStageControl?.({ action: 'dismiss_deliverable', source });
+      deps.broadcastStageControl?.({
+        action: 'dismiss_deliverable',
+        ...(rawTitle ? { title: rawTitle } : {}),
+        source,
+      });
       return {
         ok: true,
         action: 'close_window',
         closedKind: 'spatial_deliverable',
+        ...(rawTitle ? { closedTitle: rawTitle } : {}),
         remainingWindows: items.length,
       };
     }
 
     const target = matchStageWindow(items, input);
     if (!target) {
-      deps.broadcastStageControl?.({ action: 'dismiss_deliverable', source });
-      return { ok: true, action: 'close_window', closedKind: 'spatial_deliverable', remainingWindows: 0 };
+      deps.broadcastStageControl?.({
+        action: 'dismiss_deliverable',
+        ...(rawTitle ? { title: rawTitle } : {}),
+        source,
+      });
+      return {
+        ok: true,
+        action: 'close_window',
+        closedKind: 'spatial_deliverable',
+        ...(rawTitle ? { closedTitle: rawTitle } : {}),
+        remainingWindows: 0,
+      };
     }
 
     if (target.kind === 'browser_tab' && hb?.closeTab) {

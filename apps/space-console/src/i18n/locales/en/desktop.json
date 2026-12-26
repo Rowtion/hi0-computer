@@ -630,6 +630,7 @@
   "activitySidebar.emptyTitle": "No activity yet",
   "activitySidebar.taskMenuAria": "Task options",
   "activitySidebar.askAboutTask": "Ask about task",
+  "activitySidebar.traceToggle": "Execution trace · {count} steps",
   "activitySidebar.askTaskPromptPrefix": "Regarding task \"{{title}}\":",
   "activitySidebar.stepRepeated": "{{time}} · {{count}} times",
   "activitySidebar.stepEmpty": "Task completed",

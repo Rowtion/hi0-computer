@@ -1655,17 +1655,19 @@ test('Desktop toasts mount in a dedicated top-level layer above overlays and .hi
     liveVoiceOverlaysCss,
     /\.hi0-voice-ambient\s*\{[^}]*z-index:\s*var\(--z-voice-ambient,\s*4255\);[^}]*pointer-events:\s*none;/s,
   );
-  assert.match(
+  assert.doesNotMatch(
     liveVoiceOverlaysCss,
-    /\.hi0-live-subtitles__scrim\s*\{[^}]*z-index:\s*var\(--z-overlay-subtitles-scrim,\s*4540\);[^}]*pointer-events:\s*none;/s,
+    /\.hi0-live-subtitles__scrim\s*\{/,
+    'Full-width top dark subtitle scrim curtain must be removed in favor of localized text backing',
   );
   assert.match(
     liveVoiceOverlaysCss,
     /\.hi0-live-subtitles\s*\{[^}]*z-index:\s*var\(--z-overlay-subtitles,\s*4550\);[^}]*pointer-events:\s*none;/s,
   );
-  assert.match(
+  assert.doesNotMatch(
     liveVoiceOverlaysCss,
-    /\.hi0-voice-overlay-pill\s*\{[^}]*z-index:\s*var\(--z-overlay-voice-pill,\s*4560\);/s,
+    /\.hi0-voice-overlay-pill\s*\{/,
+    'Legacy green-dot voice overlay pill must be removed; Spirit Orb remains visible above overlays',
   );
   const handoffCss = readFileSync(resolve(consoleRoot, 'src/security/handoff.css'), 'utf8');
   assert.match(
@@ -2864,31 +2866,32 @@ test('Act 1 abyss stage scopes dark surface tokens and orb Fresnel lighting with
   assert.ok(arcFoundationCss.includes('[data-hi0-theme="dark"] .arc-ui'), 'arc/foundation.css must scope dark .arc-ui rules');
 });
 
-test('Live Voice overlay pill reserves bottom clearance for Quick Look and Activity overlays', () => {
+test('Spirit Orb stays visible above Settings/Launcher/QuickLook overlays without morphing into legacy voice pill', () => {
   const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
   const dockSrc = readFileSync(resolve(consoleRoot, 'src/managed-agent/SpiritOrbDock.tsx'), 'utf8');
+  const managedStageCss = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/managed-stage.css'),
+    'utf8',
+  );
   const tokensCss = readFileSync(resolve(consoleRoot, 'src/styles/tokens.css'), 'utf8');
   const quickLookCss = readFileSync(resolve(consoleRoot, 'src/components/space-quick-look.css'), 'utf8');
   const activityCss = readFileSync(resolve(consoleRoot, 'src/native-apps/hi0-activity.css'), 'utf8');
 
-  // 1. App wires onLiveVoiceActiveChange to SpiritOrbDock and syncs data-hi0-voice-pill only when orb is hidden
+  // 1. App wires aboveOverlay & onLiveVoiceActiveChange to SpiritOrbDock and never renders the legacy voice pill
   assert.match(
     appSrc,
-    /<SpiritOrbDock[\s\S]*?visible=\{spiritOrbDockVisible\}[\s\S]*?onLiveVoiceActiveChange=\{setLiveVoiceActive\}/,
-    'App.tsx must pass onLiveVoiceActiveChange={setLiveVoiceActive} to SpiritOrbDock',
+    /<SpiritOrbDock[\s\S]*?visible=\{spiritOrbDockVisible\}[\s\S]*?aboveOverlay=\{spiritOrbAboveOverlay\}[\s\S]*?onLiveVoiceActiveChange=\{setLiveVoiceActive\}/,
+    'App.tsx must pass aboveOverlay={spiritOrbAboveOverlay} and onLiveVoiceActiveChange={setLiveVoiceActive} to SpiritOrbDock',
+  );
+  assert.doesNotMatch(
+    dockSrc,
+    /hi0-voice-overlay-pill/,
+    'SpiritOrbDock must not fall back to the legacy green-dot voice overlay pill',
   );
   assert.match(
-    appSrc,
-    /const voicePillActive = liveVoiceActive && !spiritOrbDockVisible;/,
-    'App.tsx must activate voice pill clearance only when Live Voice is active and SpiritOrbDock is hidden',
-  );
-  assert.ok(
-    appSrc.includes("document.documentElement.dataset.hi0VoicePill = 'active'"),
-    'App.tsx must set data-hi0-voice-pill="active" on documentElement when voicePillActive is true',
-  );
-  assert.ok(
-    appSrc.includes('delete document.documentElement.dataset.hi0VoicePill'),
-    'App.tsx must clear data-hi0-voice-pill when inactive or on unmount',
+    managedStageCss,
+    /\.hi0-spirit-dock\[data-above-overlay='true'\]\s*\{[^}]*z-index:\s*var\(--z-overlay-voice-pill,\s*4560\);/s,
+    'SpiritOrbDock must elevate above centered Settings/Launcher/QuickLook overlays when data-above-overlay="true"',
   );
 
   // 2. SpiritOrbDock clears liveVoiceActive on unmount (e.g., SurfaceErrorBoundary reset)

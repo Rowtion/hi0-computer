@@ -1022,4 +1022,36 @@ describe('Hub shared runtime capabilities', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('forwards targeted title on close_window dismiss_deliverable instead of wiping unrelated items', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'hi0-targeted-dismiss-'));
+    const stageControls: Array<Record<string, unknown>> = [];
+    const bundle = createHubSharedCapabilities({
+      dataDir: dir,
+      getWorkspaceDir: () => dir,
+      resolveGeminiCredentials: () => null,
+      getPlaybackVolume: () => 1,
+      setPlaybackVolume: () => undefined,
+      recallHistory: () => [],
+      rememberPreference: () => ({ ok: true }),
+      enableOsNotification: false,
+      broadcastStageControl: (payload) => {
+        stageControls.push(payload as unknown as Record<string, unknown>);
+      },
+    });
+    try {
+      const res = await bundle.registry.execute(
+        'stage_control',
+        { action: 'close_window', title: '国际象棋对局' },
+        { surface: 'live_voice', sessionId: 'sess_close_targeted' },
+      );
+      assert.equal(res.ok, true);
+      assert.equal(stageControls.length, 1);
+      assert.equal(stageControls[0]?.action, 'dismiss_deliverable');
+      assert.equal(stageControls[0]?.title, '国际象棋对局');
+    } finally {
+      bundle.timerManager.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

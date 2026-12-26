@@ -2448,10 +2448,12 @@ export function Hi0BrowserWindow({
                       <TabFavicon url={activeTab?.url ?? ''} loading={isLoading} size={13} />
                     )}
                   </span>
-                  <span className="hi0-browser-url-host">
-                    {display.kind === 'new-tab' ? t('browser.urlPlaceholder') : display.host}
+                  <span className="hi0-browser-url-text">
+                    <span className="hi0-browser-url-host">
+                      {display.kind === 'new-tab' ? t('browser.urlPlaceholder') : display.host}
+                    </span>
+                    {display.path ? <span className="hi0-browser-url-path">{display.path}</span> : null}
                   </span>
-                  {display.path ? <span className="hi0-browser-url-path">{display.path}</span> : null}
                 </ChromeButton>
               )}
             </div>
@@ -3136,14 +3138,16 @@ export function Hi0BrowserWindow({
                                         />
                                       )}
                                     </span>
-                                    <span className="hi0-browser-url-host">
-                                      {display.kind === 'new-tab'
-                                        ? t('browser.urlPlaceholder')
-                                        : display.host}
+                                    <span className="hi0-browser-url-text">
+                                      <span className="hi0-browser-url-host">
+                                        {display.kind === 'new-tab'
+                                          ? t('browser.urlPlaceholder')
+                                          : display.host}
+                                      </span>
+                                      {display.path ? (
+                                        <span className="hi0-browser-url-path">{display.path}</span>
+                                      ) : null}
                                     </span>
-                                    {display.path ? (
-                                      <span className="hi0-browser-url-path">{display.path}</span>
-                                    ) : null}
                                   </ChromeButton>
                                 )}
                               </div>

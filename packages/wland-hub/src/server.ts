@@ -2825,11 +2825,21 @@ export async function createHubServer(options: HubServerOptions = {}) {
       });
     },
     broadcastStageControl: (payload) => {
+      if (payload.action === 'clear_deliverables') {
+        managedLiveWsRef?.abortSyntheses();
+      } else if (payload.action === 'dismiss_deliverable') {
+        managedLiveWsRef?.abortSyntheses({
+          ...(payload.outputId ? { outputId: payload.outputId } : {}),
+          ...(payload.title ? { title: payload.title } : {}),
+        });
+      }
       seq += 1;
       broadcastControlEvent({
         type: 'ui.stage_control',
         seq,
         action: payload.action,
+        ...(payload.outputId ? { outputId: payload.outputId } : {}),
+        ...(payload.title ? { title: payload.title } : {}),
         ...(payload.volume !== undefined ? { volume: payload.volume } : {}),
         ...(payload.muted !== undefined ? { muted: payload.muted } : {}),
         ...(payload.source ? { source: payload.source } : {}),
@@ -5268,6 +5278,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     authenticateRequest: (req, url) => authenticateHubRequest(req, url),
     ensureVaultReady: () => providerSecretVault.ensureLoadedAsync(),
     arbiter,
+    broadcastActivityEvent,
     getShadow: () => shadow,
     vm: options.vm,
     hostBrowser: hostBrowserRoutes.getRuntimeBridge(),
@@ -5302,7 +5313,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         title: title || 'Interactive App',
         html,
         agent: 'hi0-voice',
-        openOnStage: false,
+        openOnStage: true,
         sessionId,
       });
       return {

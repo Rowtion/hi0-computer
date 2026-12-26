@@ -2765,25 +2765,30 @@ export function useLiveDuplexVoice(
               setLiveCanvasActivity({ phase: 'idle' });
             }
             const now = Date.now();
-            upsertSpatialDeliverableFromLiveOutput({
-              outputId,
-              ...(kind ? { kind } : {}),
-              ...(title ? { title } : {}),
-              ...(fullText ? { text: fullText } : {}),
-              ...(deltaText ? { delta: deltaText } : {}),
-              ...(htmlDoc ? { html: htmlDoc } : {}),
-              ...(previewUrl ? { previewUrl } : {}),
-              ...(outputStatus ? { status: outputStatus } : {}),
-              ...(outputPhase ? { phase: outputPhase } : {}),
-              ...(outputMilestone ? { milestone: outputMilestone } : {}),
-              ...(outputCharsReceived !== undefined ? { charsReceived: outputCharsReceived } : {}),
-              ...(outputAttempt !== undefined ? { attempt: outputAttempt } : {}),
-              ...(outputSources.length > 0 ? { sources: outputSources } : {}),
-              final: isFinal,
-              sessionId,
-              ...(savedOutputPath ? { savedOutputPath } : {}),
-              updatedAt: now,
-            });
+            // Plan B unification: interactive HTML apps published via Live Voice open directly
+            // in the dedicated Artifact Workbench overlay (with Agent Cursor showing live build
+            // progress), rather than spawning dark legacy Niri spatial deliverable cards.
+            if (kind !== 'html') {
+              upsertSpatialDeliverableFromLiveOutput({
+                outputId,
+                ...(kind ? { kind } : {}),
+                ...(title ? { title } : {}),
+                ...(fullText ? { text: fullText } : {}),
+                ...(deltaText ? { delta: deltaText } : {}),
+                ...(htmlDoc ? { html: htmlDoc } : {}),
+                ...(previewUrl ? { previewUrl } : {}),
+                ...(outputStatus ? { status: outputStatus } : {}),
+                ...(outputPhase ? { phase: outputPhase } : {}),
+                ...(outputMilestone ? { milestone: outputMilestone } : {}),
+                ...(outputCharsReceived !== undefined ? { charsReceived: outputCharsReceived } : {}),
+                ...(outputAttempt !== undefined ? { attempt: outputAttempt } : {}),
+                ...(outputSources.length > 0 ? { sources: outputSources } : {}),
+                final: isFinal,
+                sessionId,
+                ...(savedOutputPath ? { savedOutputPath } : {}),
+                updatedAt: now,
+              });
+            }
             liveOutputBatcherRef.current?.enqueue({
               outputId,
               kind,

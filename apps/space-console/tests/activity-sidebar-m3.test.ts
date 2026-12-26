@@ -214,11 +214,11 @@ test('ActivitySidebar store projects 4-tier Dynamic Island hierarchies & entries
     nowMs,
   });
 
-  // Trivial greeting without work is excluded; 2 substantive tasks remain
+  // Trivial greeting without work is excluded; 2 substantive tasks remain (pure status icons on headers)
   assert.equal(cards.length, 2);
   assert.equal(cards[0]!.title, 'Monitor Google frontier model releases');
   assert.equal(cards[0]!.isScheduledRun, true);
-  assert.equal(cards[0]!.iconKind, 'search');
+  assert.equal(cards[0]!.iconKind, 'check');
 
   // Consecutive 3 identical search_web calls coalesce into a single L3 search phase with stepCount = 3 and 3 L4 entries
   const searchPhase = cards[0]!.hierarchy.phases.find((p) => p.kind === 'search');
@@ -226,9 +226,9 @@ test('ActivitySidebar store projects 4-tier Dynamic Island hierarchies & entries
   assert.equal(searchPhase.stepCount, 3);
   assert.equal(cards[0]!.entries.filter((e) => e.phaseId === searchPhase.id).length, 3);
 
-  // Document deliverable task gets document icon and workspaceDiff deliverable chip on its L4 entry
+  // Completed task with deliverables uses pure status 'check' icon on card header while deliverables keep content icons inside
   assert.equal(cards[1]!.title, 'Hi0 外部借鉴改进日志');
-  assert.equal(cards[1]!.iconKind, 'document');
+  assert.equal(cards[1]!.iconKind, 'check');
   assert.ok(
     cards[1]!.entries.some((e) => e.workspaceDiff?.includes('out/hi0-reference-log.md')),
   );
@@ -1506,8 +1506,26 @@ createRoot(document.getElementById('root')).render(<Harness />);
       'Left-docked SpiritOrbDock conversation panel must shift right of open left card stream without overlapping',
     );
 
-    // Click task card -> expands IN-PLACE inside `[data-view="home"]` with chromeless `ActivityTimeline` (zero box-in-box, zero avatar cursor dot, zero username, sibling cards still visible!)
+    // Click task card -> expands IN-PLACE inside `[data-view="home"]` with deliverables pinned at top and collapsible trace below
     await cdp.eval(`document.querySelector('[data-action="open-task-detail"]').click()`);
+    const topDeliverablesReady = await waitForCondition(
+      () =>
+        cdp!.eval<{ hasDeliverables: boolean; hasTraceToggle: boolean; traceOpen: string | null } | null>(`(() => {
+          const card = document.querySelector('.hi0-m3-task-card--expandable[data-expanded="true"]');
+          if (!card) return null;
+          const deliv = card.querySelector('.hi0-m3-deliverables');
+          const toggle = card.querySelector('[data-action="toggle-card-trace"]');
+          if (!deliv || !toggle) return null;
+          return {
+            hasDeliverables: true,
+            hasTraceToggle: true,
+            traceOpen: toggle.getAttribute('data-open'),
+          };
+        })()`),
+      (v) => Boolean(v?.hasDeliverables && v?.hasTraceToggle && v?.traceOpen === 'false'),
+    );
+    assert.ok(topDeliverablesReady, 'Completed card with outputs must pin deliverables at top and collapse trace by default');
+    await cdp.eval(`document.querySelector('[data-action="toggle-card-trace"]').click()`);
     const detailStreamInfo = await waitForCondition(
       () =>
         cdp!.eval<{
