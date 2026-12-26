@@ -86,6 +86,24 @@ export const SPACE_PREVIEW_MIME_TYPES: Readonly<Record<string, string>> = {
   '.wav': 'audio/wav',
 };
 
+function normalizeBaseMimeType(mimeType: string): string {
+  return (mimeType.split(';', 1)[0] ?? '').trim().toLowerCase();
+}
+
+function isTextHtmlMimeType(mimeType: string): boolean {
+  return normalizeBaseMimeType(mimeType) === 'text/html';
+}
+
+function isHtmlOrXhtmlMimeType(mimeType: string): boolean {
+  const base = normalizeBaseMimeType(mimeType);
+  return base === 'text/html' || base === 'application/xhtml+xml';
+}
+
+function isActiveXmlOrSvgMimeType(mimeType: string): boolean {
+  const base = normalizeBaseMimeType(mimeType);
+  return base === 'image/svg+xml' || base === 'application/xml';
+}
+
 const BLOCKED_SENSITIVE_BASENAMES = new Set([
   'credentials.json',
   'secret.json',
@@ -989,18 +1007,30 @@ export function createWorkspacePreviewController(
         'http://localhost:*',
         ...extraAncestors,
       ].join(' ');
-      const isHtmlResponse = resolved.mimeType.startsWith('text/html');
+      const isTextHtmlResponse = isTextHtmlMimeType(resolved.mimeType);
+      const isHtmlOrXhtmlResponse = isHtmlOrXhtmlMimeType(resolved.mimeType);
+      const isActiveXmlOrSvgResponse = isActiveXmlOrSvgMimeType(resolved.mimeType);
       const previewSelfOrigin = boundPort !== null ? `http://127.0.0.1:${boundPort}` : "'self'";
-      // Security Gate (P1-S5): Confine HTML previews strictly to the isolated preview origin
-      // (blocking host internet egress exfiltration while allowing inline scripts + local assets in opaque sandboxed iframes).
-      const cspHeader = isHtmlResponse
-        ? `default-src ${previewSelfOrigin} data: blob:; script-src 'unsafe-inline' ${previewSelfOrigin} blob:; style-src 'unsafe-inline' ${previewSelfOrigin}; img-src ${previewSelfOrigin} data: blob:; font-src ${previewSelfOrigin} data:; media-src ${previewSelfOrigin} data: blob:; connect-src ${previewSelfOrigin}; form-action 'none'; object-src 'none'; base-uri 'self'; frame-ancestors ${frameAncestorsList}`
-        : extraAncestors.length > 0
-          ? `frame-ancestors ${frameAncestorsList}`
-          : null;
+      // Security Gate (P1-S5): Confine HTML/XHTML previews strictly to the isolated preview origin
+      // (blocking host internet egress exfiltration while allowing inline scripts + local assets in opaque sandboxed iframes),
+      // and block embedded script execution + network egress on active SVG/XML documents.
+      let cspHeader: string | null = null;
+      if (isHtmlOrXhtmlResponse) {
+        cspHeader = `default-src ${previewSelfOrigin} data: blob:; script-src 'unsafe-inline' ${previewSelfOrigin} blob:; style-src 'unsafe-inline' ${previewSelfOrigin}; img-src ${previewSelfOrigin} data: blob:; font-src ${previewSelfOrigin} data:; media-src ${previewSelfOrigin} data: blob:; connect-src ${previewSelfOrigin}; form-action 'none'; object-src 'none'; base-uri 'self'; frame-ancestors ${frameAncestorsList}`;
+      } else if (isActiveXmlOrSvgResponse) {
+        const activeXmlSvgBaseCsp = `default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src ${previewSelfOrigin} data: blob:; font-src ${previewSelfOrigin} data:; connect-src 'none'; form-action 'none'; object-src 'none'; base-uri 'none'`;
+        cspHeader =
+          extraAncestors.length > 0
+            ? `${activeXmlSvgBaseCsp}; frame-ancestors ${frameAncestorsList}`
+            : activeXmlSvgBaseCsp;
+      } else if (extraAncestors.length > 0) {
+        cspHeader = `frame-ancestors ${frameAncestorsList}`;
+      }
 
+      // Restrict QuickLook escape bridge injection to text/html only; appending a trailing <script>
+      // after </html> would break strict XML parsing for application/xhtml+xml documents.
       const injectQuickLookEscapeBridge =
-        method === 'GET' && url.searchParams.get('hi0_ql') === '1' && isHtmlResponse;
+        method === 'GET' && url.searchParams.get('hi0_ql') === '1' && isTextHtmlResponse;
       const responseLength =
         file.size + (injectQuickLookEscapeBridge ? QUICKLOOK_ESCAPE_BRIDGE_BUF.byteLength : 0);
 
