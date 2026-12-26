@@ -69,10 +69,6 @@ jobs:
     name: Build Hi0 Windows x64 Installer
     runs-on: windows-latest
     timeout-minutes: 30
-    permissions:
-      contents: read
-      id-token: write
-      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -176,16 +172,6 @@ jobs:
         shell: pwsh
         run: pwsh -File scripts/e2e-win-smoke.ps1
 
-      - name: Attest Windows x64 installer and portable ZIP provenance
-        if: >-
-          github.event_name == 'workflow_dispatch' ||
-          (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')))
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: |
-            dist/Hi0-*-win-x64-setup.exe
-            dist/Hi0-*-win-x64-portable.zip
-
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -196,6 +182,47 @@ jobs:
             dist/SHA256SUMS.txt
           retention-days: 3
           if-no-files-found: error
+
+  attest-windows-x64:
+    name: Attest Hi0 Windows x64 Provenance
+    needs: [package-windows-x64]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')))
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: hi0-windows-x64
+          path: windows-artifacts
+
+      - name: Re-verify Windows artifact checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -lh windows-artifacts
+          test -f windows-artifacts/SHA256SUMS.txt
+          shopt -s nullglob
+          setup_files=(windows-artifacts/Hi0-*-win-x64-setup.exe)
+          portable_files=(windows-artifacts/Hi0-*-win-x64-portable.zip)
+          test "${#setup_files[@]}" -eq 1
+          test "${#portable_files[@]}" -eq 1
+          awk -v f="$(basename "${setup_files[0]}")" '$2 == f { found=1 } END { exit !found }' windows-artifacts/SHA256SUMS.txt
+          awk -v f="$(basename "${portable_files[0]}")" '$2 == f { found=1 } END { exit !found }' windows-artifacts/SHA256SUMS.txt
+          (cd windows-artifacts && sha256sum -c SHA256SUMS.txt)
+
+      - name: Attest Windows x64 installer and portable ZIP provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            windows-artifacts/Hi0-*-win-x64-setup.exe
+            windows-artifacts/Hi0-*-win-x64-portable.zip
 
   test-container:
     name: Container Python Lint, Typecheck & Unit Tests
