@@ -9,6 +9,10 @@
 
 use std::process::Child;
 
+/// Application User Model ID registered for Windows Toast notifications.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const HI0_APP_USER_MODEL_ID: &str = "Hi0.Computer";
+
 /// Physical monitor work-area rectangle (excluding taskbar and docked appbars).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MonitorWorkArea {
@@ -133,11 +137,15 @@ mod imp {
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, WaitNamedPipeW,
         PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
-    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegGetValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+        KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_DWORD,
+    };
     use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
     use windows_sys::Win32::System::Threading::{
         CreateMutexW, GetCurrentProcess, GetCurrentProcessId, OpenProcessToken,
     };
+    use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         FlashWindowEx, GetForegroundWindow, MessageBoxW, ShowWindow, FLASHWINFO, FLASHW_TIMERNOFG,
@@ -621,6 +629,97 @@ mod imp {
         }
     }
 
+    pub fn register_app_user_model_id() {
+        let aumid_wide = to_wide_null(super::HI0_APP_USER_MODEL_ID);
+        unsafe {
+            let _ = SetCurrentProcessExplicitAppUserModelID(aumid_wide.as_ptr());
+            let subkey = to_wide_null(&format!(
+                "Software\\Classes\\AppUserModelId\\{}",
+                super::HI0_APP_USER_MODEL_ID
+            ));
+            let mut hkey: HKEY = std::ptr::null_mut();
+            let status = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                std::ptr::null_mut(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_WRITE,
+                std::ptr::null(),
+                &mut hkey,
+                std::ptr::null_mut(),
+            );
+            if status == ERROR_SUCCESS && !hkey.is_null() {
+                let name = to_wide_null("DisplayName");
+                let value = to_wide_null("Hi0 Computer");
+                let _ = RegSetValueExW(
+                    hkey,
+                    name.as_ptr(),
+                    0,
+                    REG_SZ,
+                    value.as_ptr() as *const u8,
+                    (value.len() * std::mem::size_of::<u16>()) as u32,
+                );
+                let _ = RegCloseKey(hkey);
+            }
+        }
+    }
+
+    pub fn show_windows_toast<F>(
+        toast_xml: &str,
+        fallback_launch_args: String,
+        on_activated: F,
+    ) -> Result<(), String>
+    where
+        F: FnOnce(String) + Send + 'static,
+    {
+        use std::sync::Mutex;
+        use windows::core::{IInspectable, Interface, HSTRING};
+        use windows::Data::Xml::Dom::XmlDocument;
+        use windows::Foundation::TypedEventHandler;
+        use windows::UI::Notifications::{
+            ToastActivatedEventArgs, ToastNotification, ToastNotificationManager,
+        };
+
+        let xml_doc = XmlDocument::new().map_err(|e| format!("XmlDocument::new failed: {e}"))?;
+        xml_doc
+            .LoadXml(&HSTRING::from(toast_xml))
+            .map_err(|e| format!("XmlDocument::LoadXml failed: {e}"))?;
+
+        let toast = ToastNotification::CreateToastNotification(&xml_doc)
+            .map_err(|e| format!("CreateToastNotification failed: {e}"))?;
+
+        let callback = Arc::new(Mutex::new(Some(on_activated)));
+        let cb_clone = Arc::clone(&callback);
+        let handler =
+            TypedEventHandler::<ToastNotification, IInspectable>::new(move |_sender, args| {
+                let arg_str = args
+                    .as_ref()
+                    .and_then(|insp| insp.cast::<ToastActivatedEventArgs>().ok())
+                    .and_then(|toast_args| toast_args.Arguments().ok())
+                    .map(|h| h.to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| fallback_launch_args.clone());
+                if let Ok(mut guard) = cb_clone.lock() {
+                    if let Some(cb) = guard.take() {
+                        cb(arg_str);
+                    }
+                }
+                Ok(())
+            });
+        let _ = toast.Activated(&handler);
+
+        let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(
+            super::HI0_APP_USER_MODEL_ID,
+        ))
+        .map_err(|e| format!("CreateToastNotifierWithId failed: {e}"))?;
+
+        notifier
+            .Show(&toast)
+            .map_err(|e| format!("ToastNotifier::Show failed: {e}"))?;
+        Ok(())
+    }
+
     pub fn fill_random_bytes(buf: &mut [u8]) -> bool {
         unsafe {
             BCryptGenRandom(
@@ -790,6 +889,21 @@ mod imp {
     #[allow(dead_code)]
     pub fn request_window_attention(_hwnd: isize) {}
 
+    #[allow(dead_code)]
+    pub fn register_app_user_model_id() {}
+
+    #[allow(dead_code)]
+    pub fn show_windows_toast<F>(
+        _toast_xml: &str,
+        _fallback_launch_args: String,
+        _on_activated: F,
+    ) -> Result<(), String>
+    where
+        F: FnOnce(String) + Send + 'static,
+    {
+        Err("Windows Toast notifications are only available on Windows".to_string())
+    }
+
     pub fn fill_random_bytes(buf: &mut [u8]) -> bool {
         if let Ok(mut f) = File::open("/dev/urandom") {
             return f.read_exact(buf).is_ok();
@@ -830,8 +944,9 @@ mod imp {
 pub use imp::{
     apply_window_chrome, detect_system_dark_mode, detect_system_locale, dpapi_protect,
     dpapi_unprotect, fill_random_bytes, get_monitor_work_area, install_end_session_handler,
-    request_window_attention, set_window_dark_mode, show_error_yes_no_dialog,
-    show_window_no_activate, JobObjectGuard, SingleInstanceGuard,
+    register_app_user_model_id, request_window_attention, set_window_dark_mode,
+    show_error_yes_no_dialog, show_window_no_activate, show_windows_toast, JobObjectGuard,
+    SingleInstanceGuard,
 };
 
 pub fn assign_child_to_job(job: &Option<JobObjectGuard>, child: &Child) {

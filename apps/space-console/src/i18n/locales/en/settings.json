@@ -618,5 +618,17 @@
   "settings.diagnostics.check.agentSkill.pass": "Installed and ready",
   "settings.diagnostics.check.agentSkill.warnPartial": "Installed for some AI apps, missing in others",
   "settings.diagnostics.check.agentSkill.warnMissing": "Not installed yet",
-  "settings.diagnostics.check.agentSkill.advice": "Open AI Apps & Connections to connect your AI apps and install the skill automatically."
+  "settings.diagnostics.check.agentSkill.advice": "Open AI Apps & Connections to connect your AI apps and install the skill automatically.",
+  "settings.notifications.sectionTitle": "Desktop Notifications",
+  "settings.notifications.enabled": "Enable Desktop Notifications",
+  "settings.notifications.enabledDesc": "Receive native OS alerts for background agent events even when Hi0 is minimized or in the tray",
+  "settings.notifications.completions": "Task Completions",
+  "settings.notifications.completionsDesc": "Notify when a background agent task finishes",
+  "settings.notifications.errors": "Task Failures",
+  "settings.notifications.errorsDesc": "Notify when an agent run encounters an error",
+  "settings.notifications.budgetStops": "Budget Stops",
+  "settings.notifications.budgetStopsDesc": "Notify when an agent pauses after reaching its step or spend cap",
+  "settings.notifications.approvals": "Approvals & Input Needed",
+  "settings.notifications.approvalsDesc": "Notify when an agent needs your approval, folder access, or input",
+  "settings.notifications.saveError": "Couldn’t update notification preferences"
 }

@@ -333,6 +333,117 @@ public struct ShellWakeCommand: Decodable, Equatable, Sendable {
     }
 }
 
+public struct ShellNotifyCommand: Decodable, Equatable, Sendable {
+    public let action: String?
+    public let id: String
+    public let kind: String
+    public let title: String
+    public let body: String
+    public let sessionId: String?
+    public let approvalId: String?
+    public let targetView: String?
+    public let timestamp: Double?
+    public let isRollup: Bool?
+    public let rollupCount: Int?
+
+    public init(
+        action: String? = "notify",
+        id: String,
+        kind: String,
+        title: String,
+        body: String,
+        sessionId: String? = nil,
+        approvalId: String? = nil,
+        targetView: String? = nil,
+        timestamp: Double? = nil,
+        isRollup: Bool? = nil,
+        rollupCount: Int? = nil
+    ) {
+        self.action = action
+        self.id = id
+        self.kind = kind
+        self.title = title
+        self.body = body
+        self.sessionId = sessionId
+        self.approvalId = approvalId
+        self.targetView = targetView
+        self.timestamp = timestamp
+        self.isRollup = isRollup
+        self.rollupCount = rollupCount
+    }
+}
+
+public enum ShellControlCommand: Equatable, Sendable {
+    case wake(ShellWakeCommand)
+    case notify(ShellNotifyCommand)
+}
+
+public struct NotificationClickTarget: Encodable, Equatable, Sendable {
+    public let sessionId: String?
+    public let approvalId: String?
+    public let targetView: String?
+
+    public init(sessionId: String? = nil, approvalId: String? = nil, targetView: String? = nil) {
+        self.sessionId = sessionId
+        self.approvalId = approvalId
+        self.targetView = targetView
+    }
+}
+
+private struct ShellActionEnvelope: Decodable {
+    let action: String
+}
+
+public func decodeShellControlCommand(fromLine line: String) -> ShellControlCommand? {
+    let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard trimmed.hasPrefix(hi0ShellCommandPrefix) else { return nil }
+    let jsonText = String(trimmed.dropFirst(hi0ShellCommandPrefix.count))
+    guard let data = jsonText.data(using: .utf8),
+          let envelope = try? JSONDecoder().decode(ShellActionEnvelope.self, from: data) else {
+        return nil
+    }
+    switch envelope.action {
+    case "show_window":
+        guard let cmd = try? JSONDecoder().decode(ShellWakeCommand.self, from: data) else {
+            return nil
+        }
+        return .wake(cmd)
+    case "notify":
+        guard let cmd = try? JSONDecoder().decode(ShellNotifyCommand.self, from: data) else {
+            return nil
+        }
+        return .notify(cmd)
+    default:
+        return nil
+    }
+}
+
+public func shouldSuppressNativeNotification(
+    isWindowFocused: Bool,
+    activeSessionId: String?,
+    notificationSessionId: String?,
+    targetView: String?
+) -> Bool {
+    guard isWindowFocused else { return false }
+    if targetView == "approval" || targetView == "folder_approval" {
+        return true
+    }
+    if let active = activeSessionId, !active.isEmpty,
+       let target = notificationSessionId, !target.isEmpty,
+       active == target {
+        return true
+    }
+    return false
+}
+
+public func buildNotificationClickScript(target: NotificationClickTarget) -> String? {
+    guard let data = try? JSONEncoder().encode(target),
+          let json = String(data: data, encoding: .utf8) else {
+        return nil
+    }
+    return "if (typeof window.__hi0OpenNotificationTarget === 'function') { window.__hi0OpenNotificationTarget(\(json)); }"
+}
+
 public struct ExternalHubConfig: Equatable, Sendable {
     public let baseURL: URL
     public let host: String

@@ -1,3 +1,7 @@
+import type {
+  DesktopNotificationEventKind,
+  DesktopNotificationTargetView,
+} from '@hi0/protocol';
 import { supportsLiveViewerEntrypoint, type McpAppHostProfile } from './mcp-app.js';
 
 export const HI0_SHELL_CMD_PREFIX = '__HI0_SHELL_CMD__ ';
@@ -12,6 +16,20 @@ export interface ShellWindowWakeCommand {
   force: boolean;
   reason: ShellWakeTrigger;
   sessionKey?: string;
+}
+
+export interface ShellNotifyCommand {
+  action: 'notify';
+  id: string;
+  kind: DesktopNotificationEventKind;
+  title: string;
+  body: string;
+  sessionId?: string;
+  approvalId?: string;
+  targetView?: DesktopNotificationTargetView;
+  timestamp: number;
+  isRollup?: boolean;
+  rollupCount?: number;
 }
 
 /**
@@ -81,6 +99,10 @@ export function formatShellWindowCommand(cmd: ShellWindowWakeCommand): string {
   return `${HI0_SHELL_CMD_PREFIX}${JSON.stringify(cmd)}\n`;
 }
 
+function formatShellNotificationCommand(cmd: ShellNotifyCommand): string {
+  return `${HI0_SHELL_CMD_PREFIX}${JSON.stringify(cmd)}\n`;
+}
+
 export function emitShellWindowWake(
   cmd: ShellWindowWakeCommand,
   options: {
@@ -93,6 +115,26 @@ export function emitShellWindowWake(
     return false;
   }
   const line = formatShellWindowCommand(cmd);
+  if (options.write) {
+    options.write(line);
+  } else {
+    process.stdout.write(line);
+  }
+  return true;
+}
+
+export function emitShellNotification(
+  cmd: ShellNotifyCommand,
+  options: {
+    write?: (line: string) => void;
+    env?: NodeJS.ProcessEnv;
+  } = {},
+): boolean {
+  const env = options.env ?? process.env;
+  if (!options.write && !(env.HI0_SHELL_PID ?? '').trim()) {
+    return false;
+  }
+  const line = formatShellNotificationCommand(cmd);
   if (options.write) {
     options.write(line);
   } else {

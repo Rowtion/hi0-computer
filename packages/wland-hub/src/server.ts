@@ -8,8 +8,10 @@ import { pipeline } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import {
+  DEFAULT_DESKTOP_NOTIFICATION_PREFERENCES,
   DEFAULT_HI0_HUB_PORT,
   HubClientCommandSchema,
+  normalizeDesktopNotificationPreferences,
   type ControlState,
   type HubClientCommand,
   type HubServerEvent,
@@ -43,6 +45,7 @@ import {
   type ExternalAgentIdleYieldContext,
 } from './control-coordinator.js';
 import { DeclaredOutputsStore } from './declared-outputs.js';
+import { DesktopNotificationDispatcher } from './desktop-notifications.js';
 import {
   DevPortProxyManager,
   parsePortlessHost,
@@ -1176,6 +1179,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         cnMirror: false,
       },
       scenes: [],
+      notifications: { ...DEFAULT_DESKTOP_NOTIFICATION_PREFERENCES },
     };
     if (!preferencesStorePath || !existsSync(preferencesStorePath)) return fallback;
     try {
@@ -1216,6 +1220,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
         : undefined;
       const externalAgentAccess =
         typeof raw.externalAgentAccess === 'boolean' ? raw.externalAgentAccess : true;
+      const notifications = normalizeDesktopNotificationPreferences(
+        raw.notifications,
+        fallback.notifications,
+      );
       return {
         language: lang,
         externalAgentAccess,
@@ -1223,6 +1231,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         resourceQuota: { cpuCores: cpu, memoryGb: mem },
         network,
         scenes,
+        notifications,
         ...(wallpaper ? { wallpaper } : {}),
         ...(savedTheme ? { theme: savedTheme } : {}),
         ...(savedThemePref ? { themePreference: savedThemePref } : {}),
@@ -1234,6 +1243,11 @@ export async function createHubServer(options: HubServerOptions = {}) {
   }
 
   let systemPreferences = loadSystemPreferences();
+  const desktopNotifications = new DesktopNotificationDispatcher({
+    getPreferences: () =>
+      systemPreferences.notifications ?? DEFAULT_DESKTOP_NOTIFICATION_PREFERENCES,
+    writeShellCommand: options.onShellCommand,
+  });
   currentTheme = systemPreferences.theme ?? null;
   currentThemePreference = systemPreferences.themePreference ?? null;
   let appliedQuota = { ...systemPreferences.resourceQuota };
@@ -2040,6 +2054,14 @@ export async function createHubServer(options: HubServerOptions = {}) {
         trigger: 'folder_approval',
         sessionKey: req.sessionKey,
       });
+      desktopNotifications.dispatch({
+        id: `folder_approval:${entry.id}`,
+        kind: 'folder_approval',
+        approvalId: entry.id,
+        folderName: entry.name,
+        clientName: entry.client,
+        targetView: 'folder_approval',
+      });
     } else {
       clearTimeout(pendingItem.ttlTimer);
       pendingItem.ttlTimer = scheduleTtl(pendingItem.request.id);
@@ -2475,6 +2497,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     vm: options.vm,
     getSystemPreferences: () => systemPreferences,
     saveSystemPreferences,
+    updateNotificationFocus: (next) => desktopNotifications.updateFocusState(next),
     getExternalAgentAccessStatus: () => collectExternalAgentAccessSnapshot(),
     setExternalAgentAccess: (enabled) => syncExternalAgentAccess(enabled),
     getThemeState: () => ({
@@ -2880,7 +2903,55 @@ export async function createHubServer(options: HubServerOptions = {}) {
   desktopBridgeRef = managedAgentHost;
   connectorSubsystem.bindManagedAgentHost(managedAgentHost);
   const managedAgentRoutes = createManagedAgentRouteController({
-    host: managedAgentHost, readJsonBody: (req) => readJsonBody(req), sendJson, sseHeartbeatMs: options.managedSseHeartbeatMs,
+    host: managedAgentHost,
+    readJsonBody: (req) => readJsonBody(req),
+    sendJson,
+    sseHeartbeatMs: options.managedSseHeartbeatMs,
+    subscribeNotifications: (listener) => desktopNotifications.subscribe(listener),
+  });
+  const unsubscribeManagedNotifications = managedAgentHost.subscribeEvents((ev) => {
+    const getSessionTitle = () => managedAgentHost.getSession(ev.sessionId)?.title;
+    if (ev.type === 'turn.completed') {
+      if (ev.stopReason === 'cancelled') return;
+      const isBudgetStop =
+        ev.stopReason === 'budget_stopped' || ev.stopReason === 'budget_cap';
+      desktopNotifications.dispatch({
+        id: `${isBudgetStop ? 'budget' : 'completed'}:${ev.sessionId}:${ev.turnId ?? ev.seq}`,
+        kind: isBudgetStop ? 'budget_stopped' : 'task_completed',
+        sessionId: ev.sessionId,
+        sessionTitle: getSessionTitle(),
+        targetView: 'session',
+        timestamp: ev.timestamp,
+      });
+      return;
+    }
+    if (ev.type === 'turn.failed') {
+      if (ev.cancelled) return;
+      const isBudgetStop =
+        ev.code === 'BUDGET_STOPPED' || ev.code === 'BUDGET_EXCEEDED';
+      desktopNotifications.dispatch({
+        id: `${isBudgetStop ? 'budget' : 'failed'}:${ev.sessionId}:${ev.turnId ?? ev.seq}`,
+        kind: isBudgetStop ? 'budget_stopped' : 'task_failed',
+        sessionId: ev.sessionId,
+        sessionTitle: getSessionTitle(),
+        targetView: 'session',
+        timestamp: ev.timestamp,
+      });
+      return;
+    }
+    if (ev.type === 'question.asked') {
+      const isBudgetQuestion =
+        ev.question.requestId.startsWith('qreq_budget_') ||
+        ev.question.questions.some((q) => q.id === 'budget_cap_action');
+      desktopNotifications.dispatch({
+        id: `${isBudgetQuestion ? 'budget' : 'question'}:${ev.sessionId}:${ev.question.requestId}`,
+        kind: isBudgetQuestion ? 'budget_stopped' : 'awaiting_human',
+        sessionId: ev.sessionId,
+        sessionTitle: getSessionTitle(),
+        targetView: 'session',
+        timestamp: ev.timestamp,
+      });
+    }
   });
   const geminiKeyRoutes = createGeminiKeyRouteController({
     vault: geminiKeyVault,
@@ -5215,6 +5286,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
     hubSharedCapabilities.timerManager.dispose();
     await managedLiveWs.close().catch(() => undefined);
     await connectorSubsystem.close().catch(() => undefined);
+    unsubscribeManagedNotifications();
+    desktopNotifications.close();
     managedAgentRoutes.close();
     await managedAgentHost.close().catch(() => undefined);
     osUsers.close();
@@ -5427,6 +5500,13 @@ export async function createHubServer(options: HubServerOptions = {}) {
             { name: 'timerManager.dispose', run: () => hubSharedCapabilities.timerManager.dispose() },
             { name: 'managedLiveWs.close', run: () => managedLiveWs.close() },
             { name: 'connectorSubsystem.close', run: () => connectorSubsystem.close() },
+            {
+              name: 'desktopNotifications.close',
+              run: () => {
+                unsubscribeManagedNotifications();
+                desktopNotifications.close();
+              },
+            },
             { name: 'managedAgentRoutes.close', run: () => managedAgentRoutes.close() },
             { name: 'managedAgentHost.close', run: () => managedAgentHost.close() },
             { name: 'osUsers.close', run: () => osUsers.close() },

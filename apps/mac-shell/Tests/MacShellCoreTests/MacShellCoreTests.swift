@@ -270,4 +270,58 @@ final class MacShellCoreTests: XCTestCase {
         XCTAssertNotNil(protectedPortRes.invalidReason)
         XCTAssertTrue(protectedPortRes.invalidReason?.contains("17700") == true)
     }
+
+    func testDecodeShellControlCommandNotifyAndWake() {
+        let notifyLine = "\(hi0ShellCommandPrefix){\"action\":\"notify\",\"id\":\"completed:sess-1:1\",\"kind\":\"task_completed\",\"title\":\"Task completed\",\"body\":\"Report finished.\",\"sessionId\":\"sess-1\",\"targetView\":\"session\",\"timestamp\":1700000000000}\n"
+        guard case .notify(let notify)? = decodeShellControlCommand(fromLine: notifyLine) else {
+            return XCTFail("Expected .notify command")
+        }
+        XCTAssertEqual(notify.id, "completed:sess-1:1")
+        XCTAssertEqual(notify.kind, "task_completed")
+        XCTAssertEqual(notify.sessionId, "sess-1")
+        XCTAssertEqual(notify.targetView, "session")
+
+        let wakeLine = "\(hi0ShellCommandPrefix){\"action\":\"show_window\",\"focus\":true,\"force\":false,\"reason\":\"takeover\"}\n"
+        guard case .wake(let wake)? = decodeShellControlCommand(fromLine: wakeLine) else {
+            return XCTFail("Expected .wake command")
+        }
+        XCTAssertEqual(wake.focus, true)
+        XCTAssertEqual(wake.reason, "takeover")
+
+        XCTAssertNil(decodeShellControlCommand(fromLine: "\(hi0ShellCommandPrefix){\"action\":\"unknown\"}"))
+    }
+
+    func testShouldSuppressNativeNotificationAndClickScript() {
+        XCTAssertTrue(shouldSuppressNativeNotification(
+            isWindowFocused: true,
+            activeSessionId: "sess-1",
+            notificationSessionId: "sess-1",
+            targetView: "session"
+        ))
+        XCTAssertFalse(shouldSuppressNativeNotification(
+            isWindowFocused: true,
+            activeSessionId: "sess-1",
+            notificationSessionId: "sess-2",
+            targetView: "session"
+        ))
+        XCTAssertFalse(shouldSuppressNativeNotification(
+            isWindowFocused: false,
+            activeSessionId: "sess-1",
+            notificationSessionId: "sess-1",
+            targetView: "session"
+        ))
+        XCTAssertTrue(shouldSuppressNativeNotification(
+            isWindowFocused: true,
+            activeSessionId: nil,
+            notificationSessionId: nil,
+            targetView: "folder_approval"
+        ))
+
+        let script = buildNotificationClickScript(
+            target: NotificationClickTarget(sessionId: "sess-42", approvalId: nil, targetView: "session")
+        )
+        XCTAssertNotNil(script)
+        XCTAssertTrue(script?.contains("__hi0OpenNotificationTarget") == true)
+        XCTAssertTrue(script?.contains("sess-42") == true)
+    }
 }

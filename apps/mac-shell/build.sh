@@ -73,6 +73,7 @@ swiftc -O -target arm64-apple-macosx15.0 \
   -framework WebKit \
   -framework AVFoundation \
   -framework Security \
+  -framework UserNotifications \
   "$ROOT_DIR/apps/mac-shell/Sources/MacShellCore/"*.swift \
   "$ROOT_DIR/apps/mac-shell/Sources/LifecycleGuards.swift" \
   "$ROOT_DIR/apps/mac-shell/Sources/main.swift" \

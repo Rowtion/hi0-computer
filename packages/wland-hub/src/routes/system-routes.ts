@@ -16,6 +16,11 @@ import { homedir } from 'node:os';
 import { extname, join } from 'node:path';
 import { pipeline } from 'node:stream';
 import { promisify } from 'node:util';
+import {
+  DEFAULT_DESKTOP_NOTIFICATION_PREFERENCES,
+  normalizeDesktopNotificationPreferences,
+  type DesktopNotificationPreferences,
+} from '@hi0/protocol';
 import { sendApiError } from '../api-error.js';
 import type { MacAppUpdater } from '../app-updater.js';
 import type { DevPortProxyManager } from '../dev-port-proxy.js';
@@ -401,6 +406,7 @@ export interface SystemPreferences {
       placement: 'top' | 'bottom';
     };
   } | null;
+  notifications?: DesktopNotificationPreferences;
 }
 
 export async function saveCustomWallpaperFromBuffer(
@@ -478,6 +484,7 @@ export function createSystemRouteHandler(deps: {
   };
   getSystemPreferences: () => SystemPreferences;
   saveSystemPreferences: (next: SystemPreferences) => void;
+  updateNotificationFocus?: (next: { focused: boolean; sessionId?: string | null }) => void;
   getExternalAgentAccessStatus?: () => ExternalAgentAccessStatus;
   setExternalAgentAccess?: (enabled: boolean) => ExternalAgentAccessStatus;
   getThemeState?: () => {
@@ -1228,6 +1235,18 @@ export function createSystemRouteHandler(deps: {
       const externalAccessChanged =
         hasExternalAccessBody && nextExternalAccess !== (currentPrefs.externalAgentAccess !== false);
 
+      const hasNotificationsBody =
+        body.notifications !== undefined &&
+        body.notifications !== null &&
+        typeof body.notifications === 'object' &&
+        !Array.isArray(body.notifications);
+      const nextNotifications = hasNotificationsBody
+        ? normalizeDesktopNotificationPreferences(
+            body.notifications,
+            currentPrefs.notifications ?? DEFAULT_DESKTOP_NOTIFICATION_PREFERENCES,
+          )
+        : (currentPrefs.notifications ?? { ...DEFAULT_DESKTOP_NOTIFICATION_PREFERENCES });
+
       deps.saveSystemPreferences({
         ...currentPrefs,
         language: nextLang,
@@ -1236,6 +1255,7 @@ export function createSystemRouteHandler(deps: {
         resourceQuota: { cpuCores: nextCpu, memoryGb: nextMem },
         network: nextNetwork,
         scenes: nextScenes,
+        notifications: nextNotifications,
         ...(nextLiveVoice ? { liveVoice: nextLiveVoice } : {}),
       });
 
@@ -1273,6 +1293,55 @@ export function createSystemRouteHandler(deps: {
           hostMemoryGb: deps.hostMemoryGb,
         },
       });
+      return true;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/notifications/preferences') {
+      const currentPrefs = deps.getSystemPreferences();
+      deps.sendJson(res, 200, {
+        ok: true,
+        preferences: normalizeDesktopNotificationPreferences(
+          currentPrefs.notifications,
+          DEFAULT_DESKTOP_NOTIFICATION_PREFERENCES,
+        ),
+      });
+      return true;
+    }
+
+    if (
+      (req.method === 'PATCH' || req.method === 'PUT' || req.method === 'POST') &&
+      url.pathname === '/api/notifications/preferences'
+    ) {
+      const currentPrefs = deps.getSystemPreferences();
+      const body = (await deps.readJsonBody(req).catch(() => ({}))) as Record<string, unknown>;
+      const patchSource =
+        body.preferences && typeof body.preferences === 'object' && !Array.isArray(body.preferences)
+          ? body.preferences
+          : body;
+      const nextNotifications = normalizeDesktopNotificationPreferences(
+        patchSource,
+        currentPrefs.notifications ?? DEFAULT_DESKTOP_NOTIFICATION_PREFERENCES,
+      );
+      deps.saveSystemPreferences({
+        ...currentPrefs,
+        notifications: nextNotifications,
+      });
+      deps.sendJson(res, 200, {
+        ok: true,
+        preferences: nextNotifications,
+      });
+      return true;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/notifications/focus') {
+      const body = (await deps.readJsonBody(req).catch(() => ({}))) as Record<string, unknown>;
+      const focused = Boolean(body.focused);
+      const sessionId =
+        typeof body.sessionId === 'string' && body.sessionId.trim()
+          ? body.sessionId.trim()
+          : null;
+      deps.updateNotificationFocus?.({ focused, sessionId });
+      deps.sendJson(res, 200, { ok: true, focused, sessionId });
       return true;
     }
 

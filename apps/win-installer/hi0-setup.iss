@@ -105,7 +105,7 @@ Type: filesandordirs; Name: "{localappdata}\Programs\Hi0"
 Type: filesandordirs; Name: "{app}\runtime"
 
 [Icons]
-Name: "{group}\Hi0 Computer"; Filename: "{app}\Hi0.exe"; WorkingDir: "{app}"
+Name: "{group}\Hi0 Computer"; Filename: "{app}\Hi0.exe"; WorkingDir: "{app}"; AppUserModelID: "Hi0.Computer"
 Name: "{group}\{cm:UninstallHi0}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\Hi0 Computer"; Filename: "{app}\Hi0.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 

@@ -31,19 +31,23 @@ use tao::platform::windows::WindowExtWindows;
 
 use crate::i18n::ShellStrings;
 use crate::runtime::{
-    attach_hub_stdout_bridge, build_hub_auth_url, clear_pending_update_handoff,
-    consume_pending_update_handoff, consume_show_window_once_marker, flush_shell_logs,
-    is_local_port_available, load_persisted_theme_preference, log_shell, open_logs_folder,
-    open_url_in_browser, pick_free_local_port, prepare_staged_updater_runner, probe_hub_status,
+    attach_hub_stdout_bridge, build_hub_auth_url, build_notification_click_script, build_toast_xml,
+    clear_pending_update_handoff, consume_pending_update_handoff, consume_show_window_once_marker,
+    decode_toast_launch_args, encode_toast_launch_args, flush_shell_logs, is_local_port_available,
+    load_persisted_theme_preference, log_shell, open_logs_folder, open_url_in_browser,
+    pick_free_local_port, prepare_staged_updater_runner, probe_hub_status,
     probe_hub_status_detailed, probe_hub_status_with_timeout, resolve_hub_session_token,
-    resolve_runtime_paths, save_theme_preference, spawn_detached_updater_runner, spawn_hub_process,
-    terminate_stale_hub_on_port, webview_data_dir, HubListeningSignal, HubProbeResult,
-    HubStatusProbe, ShellWakeCommand, ThemePreference, SHELL_LOG_FLUSH_TIMEOUT,
+    resolve_runtime_paths, save_theme_preference, should_suppress_native_notification,
+    spawn_detached_updater_runner, spawn_hub_process, terminate_stale_hub_on_port,
+    webview_data_dir, HubListeningSignal, HubProbeResult, HubStatusProbe, NotificationClickTarget,
+    ShellControlCommand, ShellNotifyCommand, ShellWakeCommand, ThemePreference,
+    SHELL_LOG_FLUSH_TIMEOUT,
 };
 #[cfg(windows)]
 use crate::win32::{
     apply_window_chrome, get_monitor_work_area, install_end_session_handler,
-    request_window_attention, set_window_dark_mode, show_window_no_activate,
+    register_app_user_model_id, request_window_attention, set_window_dark_mode,
+    show_window_no_activate, show_windows_toast,
 };
 use crate::win32::{
     detect_system_dark_mode, detect_system_locale, show_error_yes_no_dialog, EndSessionReason,
@@ -95,6 +99,8 @@ enum UserEvent {
     },
     SingleInstanceWake,
     WakeWindow(ShellWakeCommand),
+    ShowNotification(ShellNotifyCommand),
+    NotificationClicked(NotificationClickTarget),
     Ipc(IpcMessage),
     TrayMenu(String),
     TrayClick,
@@ -503,6 +509,13 @@ enum IpcMessage {
     QuitForUpdate,
     #[serde(rename = "requestAttention")]
     RequestAttention,
+    #[serde(rename = "setActiveSession")]
+    SetActiveSession {
+        #[serde(rename = "sessionId", default)]
+        session_id: Option<String>,
+    },
+    #[serde(rename = "consoleReady")]
+    ConsoleReady,
     #[serde(rename = "openLogsFolder")]
     OpenLogsFolder,
     #[serde(rename = "log")]
@@ -574,6 +587,10 @@ const NATIVE_BRIDGE_INIT_SCRIPT: &str = r#"
     },
     quitForUpdate: function() { post({ type: 'quitForUpdate' }); },
     requestAttention: function() { post({ type: 'requestAttention' }); },
+    setActiveSession: function(sessionId) {
+      post({ type: 'setActiveSession', sessionId: typeof sessionId === 'string' && sessionId ? sessionId : null });
+    },
+    notifyConsoleReady: function() { post({ type: 'consoleReady' }); },
     openLogsFolder: function() { post({ type: 'openLogsFolder' }); }
   };
   var earlyResolvedTheme = null;
@@ -1812,8 +1829,13 @@ fn run_hub_bootstrap(
                 spawn_hub_process(&rt, spawn_port, token, job).map_err(HubSpawnError::Io)
             },
             move |stdout| {
-                attach_hub_stdout_bridge(stdout, stdout_signal, move |cmd| {
-                    let _ = wake_proxy.send_event(UserEvent::WakeWindow(cmd));
+                attach_hub_stdout_bridge(stdout, stdout_signal, move |cmd| match cmd {
+                    ShellControlCommand::Wake(wake) => {
+                        let _ = wake_proxy.send_event(UserEvent::WakeWindow(wake));
+                    }
+                    ShellControlCommand::Notify(notify) => {
+                        let _ = wake_proxy.send_event(UserEvent::ShowNotification(notify));
+                    }
                 });
             },
         );
@@ -2330,6 +2352,8 @@ fn main() {
         };
 
     log_shell("hi0-win-shell starting");
+    #[cfg(windows)]
+    register_app_user_model_id();
     clear_pending_update_handoff();
 
     let initial_locale = ShellStrings::normalize_locale(Some(&detect_system_locale()));
@@ -2523,6 +2547,9 @@ fn main() {
 
     let mut single_instance = Some(single_instance);
     let mut is_window_visible = show_window_on_launch;
+    let mut is_window_focused = show_window_on_launch;
+    let mut active_session_id: Option<String> = None;
+    let mut pending_notification_target: Option<NotificationClickTarget> = None;
     let mut user_hid_window = false;
     let mut last_wake_session_key: Option<String> = None;
     let mut dismissed_wake_session_key: Option<String> = None;
@@ -2721,9 +2748,16 @@ fn main() {
                 }
             }
             Event::WindowEvent {
+                event: WindowEvent::Focused(false),
+                ..
+            } => {
+                is_window_focused = false;
+            }
+            Event::WindowEvent {
                 event: WindowEvent::Focused(true),
                 ..
             } => {
+                is_window_focused = true;
                 // Cancel any pending hide-unload timer and restore if awakened from tray/minimize
                 hide_unload.cancel();
                 user_hid_window = false;
@@ -2846,6 +2880,82 @@ fn main() {
                     }
                     is_window_visible = true;
                     item_toggle.set_text(ShellStrings::for_locale(loc).hide_window);
+                }
+                UserEvent::ShowNotification(cmd) => {
+                    if terminating.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    if should_suppress_native_notification(
+                        is_window_visible,
+                        is_window_focused,
+                        window.is_minimized(),
+                        active_session_id.as_deref(),
+                        cmd.session_id.as_deref(),
+                        cmd.target_view.as_deref(),
+                    ) {
+                        return;
+                    }
+                    let click_target = NotificationClickTarget {
+                        session_id: cmd.session_id.clone(),
+                        approval_id: cmd.approval_id.clone(),
+                        target_view: cmd.target_view.clone(),
+                    };
+                    let launch_args = encode_toast_launch_args(&click_target);
+                    let toast_xml = build_toast_xml(&cmd.title, &cmd.body, &launch_args);
+                    let click_proxy = proxy.clone();
+                    if let Err(err) = show_windows_toast(&toast_xml, launch_args, move |args| {
+                        let target = decode_toast_launch_args(&args);
+                        let _ = click_proxy.send_event(UserEvent::NotificationClicked(target));
+                    }) {
+                        log_shell(&format!(
+                            "native toast failed ({}), falling back to taskbar flash",
+                            err
+                        ));
+                        #[cfg(windows)]
+                        request_window_attention(window.hwnd());
+                    }
+                }
+                UserEvent::NotificationClicked(target) => {
+                    if terminating.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    log_shell(&format!(
+                        "notification clicked session_id={} target_view={}",
+                        target.session_id.as_deref().unwrap_or(""),
+                        target.target_view.as_deref().unwrap_or("")
+                    ));
+                    hide_unload.cancel();
+                    user_hid_window = false;
+                    dismissed_wake_session_key = None;
+                    let loc = *locale_ref.lock().unwrap();
+                    let is_dark = theme_preference.resolve_is_dark(system_dark);
+                    let was_ready =
+                        webview.is_some() && webview_loaded_hub && !webview_invalidated;
+                    ensure_webview_loaded(
+                        &mut webview,
+                        &mut webview_invalidated,
+                        &mut webview_loaded_hub,
+                        &mut webview_factory,
+                        &hub_url,
+                        &mut active_error_page,
+                        loc,
+                        is_dark,
+                    );
+                    window.set_minimized(false);
+                    window.set_visible(true);
+                    window.set_focus();
+                    is_window_visible = true;
+                    item_toggle.set_text(ShellStrings::for_locale(loc).hide_window);
+                    if was_ready {
+                        if let (Some(ref wv), Some(script)) =
+                            (&webview, build_notification_click_script(&target))
+                        {
+                            let _ = wv.evaluate_script(&script);
+                        }
+                        pending_notification_target = None;
+                    } else {
+                        pending_notification_target = Some(target);
+                    }
                 }
                 UserEvent::HubReady {
                     url,
@@ -3250,6 +3360,20 @@ fn main() {
                         #[cfg(windows)]
                         {
                             request_window_attention(window.hwnd());
+                        }
+                    }
+                    IpcMessage::SetActiveSession { session_id } => {
+                        active_session_id = session_id
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                    }
+                    IpcMessage::ConsoleReady => {
+                        if let Some(target) = pending_notification_target.take() {
+                            if let (Some(ref wv), Some(script)) =
+                                (&webview, build_notification_click_script(&target))
+                            {
+                                let _ = wv.evaluate_script(&script);
+                            }
                         }
                     }
                     IpcMessage::OpenLogsFolder => {

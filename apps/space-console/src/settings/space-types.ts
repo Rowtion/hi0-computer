@@ -1,4 +1,7 @@
-import type { PendingHostFolderLinkRequest } from '@hi0/protocol';
+import type {
+  DesktopNotificationClickTarget,
+  PendingHostFolderLinkRequest,
+} from '@hi0/protocol';
 import { t } from '../i18n';
 import { hubFetch } from '../lib/hub-auth';
 
@@ -6,6 +9,7 @@ export type { PendingHostFolderLinkRequest };
 
 declare global {
   interface Window {
+    __hi0OpenNotificationTarget?: (target: DesktopNotificationClickTarget) => void;
     hi0Native?: {
       isDesktopShell?: boolean;
       platform?: 'macos' | 'windows' | 'linux';
@@ -20,6 +24,8 @@ declare global {
       quitForUpdate?: () => void;
       requestAttention?: () => void;
       openLogsFolder?: () => void;
+      setActiveSession?: (sessionId: string | null) => void;
+      notifyConsoleReady?: () => void;
     };
   }
 }
