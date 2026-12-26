@@ -544,6 +544,9 @@ export interface ManagedAgentHostDeps {
       options?: {
         cwd?: string;
         timeoutMs?: number;
+        maxBytes?: number;
+        truncationMode?: 'head' | 'head_tail';
+        tailBytes?: number;
         signal?: AbortSignal;
         onChunk?: (stream: 'stdout' | 'stderr', chunk: string) => void;
       },
@@ -3232,6 +3235,9 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       const res = await deps.vm.execShell(command, {
         cwd: opts.cwd,
         timeoutMs: opts.timeoutMs,
+        ...(typeof opts.maxBytes === 'number' ? { maxBytes: opts.maxBytes } : {}),
+        ...(opts.truncationMode ? { truncationMode: opts.truncationMode } : {}),
+        ...(typeof opts.tailBytes === 'number' ? { tailBytes: opts.tailBytes } : {}),
         signal: opts.signal,
         onChunk: opts.onChunk,
       });
@@ -3239,6 +3245,10 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
         exitCode: res.exitCode,
         stdout: res.stdout,
         stderr: res.stderr,
+        ...(res.stdoutTruncated ? { stdoutTruncated: true } : {}),
+        ...(res.stderrTruncated ? { stderrTruncated: true } : {}),
+        ...(typeof res.stdoutTotalBytes === 'number' ? { stdoutTotalBytes: res.stdoutTotalBytes } : {}),
+        ...(typeof res.stderrTotalBytes === 'number' ? { stderrTotalBytes: res.stderrTotalBytes } : {}),
       };
     },
     onActivity: recordKernelToolActivity,

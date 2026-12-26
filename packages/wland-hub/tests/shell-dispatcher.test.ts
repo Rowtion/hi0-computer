@@ -970,3 +970,211 @@ test('Pre-warmed first execShell() avoids cold-start supervisor boot latency', a
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('ShellDispatcher enforces guest-side head and head_tail caps with exact totalBytes, UTF-8 boundary trimming, and < 10 frames on 20 MiB output', async () => {
+  const dispatcher = new ShellDispatcher(localPythonSpawnSpec, { idleTimeoutMs: 60_000 });
+  let frameCount = 0;
+  let wireBytes = 0;
+
+  try {
+    await dispatcher.warmup();
+    const internal = dispatcher as unknown as {
+      handleFramedLine: (line: string) => void;
+    };
+    const origHandleFramedLine = internal.handleFramedLine.bind(dispatcher);
+    internal.handleFramedLine = (line: string) => {
+      frameCount += 1;
+      wireBytes += Buffer.byteLength(line, 'utf8') + 1;
+      origHandleFramedLine(line);
+    };
+
+    // 1. Non-truncated output (< maxBytes)
+    frameCount = 0;
+    wireBytes = 0;
+    const small = await dispatcher.execute('printf "hello-out"; printf "hello-err" >&2; exit 5', {
+      cwd: '/tmp',
+      timeoutMs: 10_000,
+      maxBytes: 4096,
+    });
+    assert.equal(small.exitCode, 5);
+    assert.equal(small.stdout, 'hello-out');
+    assert.equal(small.stderr, 'hello-err');
+    assert.equal(small.stdoutTruncated, undefined);
+    assert.equal(small.stderrTruncated, undefined);
+    assert.equal(small.stdoutTotalBytes, 9);
+    assert.equal(small.stderrTotalBytes, 9);
+
+    // 2. Exact-boundary output (== maxBytes) must NOT be marked truncated
+    const exact = await dispatcher.execute(
+      `python3 -c 'import sys; sys.stdout.buffer.write(b"B" * 49152); sys.stdout.buffer.flush()'`,
+      {
+        cwd: '/tmp',
+        timeoutMs: 10_000,
+        maxBytes: 49_152,
+      },
+    );
+    assert.equal(exact.exitCode, 0);
+    assert.equal(exact.stdoutTruncated, undefined);
+    assert.equal(exact.stdoutTotalBytes, 49_152);
+    assert.equal(Buffer.byteLength(exact.stdout, 'utf8'), 49_152);
+
+    // 3. 20 MiB stdout in head mode: < 10 frames, < 150 KiB wire traffic, exact exitCode (no SIGPIPE)
+    frameCount = 0;
+    wireBytes = 0;
+    const hugeHead = await dispatcher.execute(
+      `python3 -c 'import sys; chunk = b"X" * 65536; [sys.stdout.buffer.write(chunk) for _ in range(320)]; sys.stdout.buffer.flush(); sys.exit(7)'`,
+      {
+        cwd: '/tmp',
+        timeoutMs: 30_000,
+        maxBytes: 49_152,
+      },
+    );
+    assert.equal(hugeHead.exitCode, 7, 'Must drain child stdout completely without triggering SIGPIPE');
+    assert.equal(hugeHead.stdoutTruncated, true);
+    assert.equal(hugeHead.stderrTruncated, undefined);
+    assert.equal(hugeHead.stdoutTotalBytes, 20 * 1024 * 1024);
+    assert.equal(hugeHead.stderrTotalBytes, 0);
+    assert.equal(Buffer.byteLength(hugeHead.stdout, 'utf8'), 49_152);
+    assert.ok(frameCount < 10, `Expected < 10 frames for 20 MiB head-capped output, got ${frameCount}`);
+    assert.ok(wireBytes < 150 * 1024, `Expected < 150 KiB wire traffic, got ${wireBytes} bytes`);
+
+    // 4. 20 MiB multi-byte UTF-8 stdout in head_tail mode with live onChunk
+    frameCount = 0;
+    wireBytes = 0;
+    const liveChunks: string[] = [];
+    const hugeHeadTail = await dispatcher.execute(
+      `python3 -c 'import sys; head = b"HEAD_START\\n"; tail = b"\\nTAIL_END_MARKER\\n"; unit = "🚀中文ABC".encode("utf-8") * 4096; sys.stdout.buffer.write(head); [sys.stdout.buffer.write(unit) for _ in range(420)]; sys.stdout.buffer.write(tail); sys.stdout.buffer.flush()'`,
+      {
+        cwd: '/tmp',
+        timeoutMs: 30_000,
+        maxBytes: 49_152,
+        truncationMode: 'head_tail',
+        tailBytes: 24_576,
+        onChunk: (stream, chunk) => {
+          if (stream === 'stdout') liveChunks.push(chunk);
+        },
+      },
+    );
+    const expectedTotalBytes =
+      Buffer.byteLength('HEAD_START\n', 'utf8') +
+      Buffer.byteLength('🚀中文ABC', 'utf8') * 4096 * 420 +
+      Buffer.byteLength('\nTAIL_END_MARKER\n', 'utf8');
+    assert.equal(hugeHeadTail.exitCode, 0);
+    assert.equal(hugeHeadTail.stdoutTruncated, true);
+    assert.equal(hugeHeadTail.stdoutTotalBytes, expectedTotalBytes);
+    assert.match(hugeHeadTail.stdout, /^HEAD_START\n/);
+    assert.match(hugeHeadTail.stdout, /truncated \d+ bytes \(head \+ tail preserved\)/);
+    assert.match(hugeHeadTail.stdout, /TAIL_END_MARKER\n$/);
+    assert.equal(hugeHeadTail.stdout.includes('\uFFFD'), false, 'UTF-8 head/tail boundaries must not emit U+FFFD');
+    assert.ok(liveChunks.join('').startsWith('HEAD_START\n'), 'Live onChunk must stream head chunks');
+    assert.ok(frameCount < 10, `Expected < 10 frames for head_tail 20 MiB output, got ${frameCount}`);
+    assert.ok(wireBytes < 150 * 1024, `Expected < 150 KiB wire traffic in head_tail mode, got ${wireBytes} bytes`);
+
+    // 5. head_tail mode where total output is between headBudget and maxBytes (contiguous, NOT truncated)
+    const contiguous = await dispatcher.execute(
+      `python3 -c 'import sys; sys.stdout.buffer.write(("🎉" * 200).encode("utf-8")); sys.stdout.buffer.flush()'`,
+      {
+        cwd: '/tmp',
+        timeoutMs: 10_000,
+        maxBytes: 1_000,
+        truncationMode: 'head_tail',
+        tailBytes: 500,
+      },
+    );
+    assert.equal(contiguous.exitCode, 0);
+    assert.equal(contiguous.stdoutTruncated, undefined);
+    assert.equal(contiguous.stdoutTotalBytes, 800);
+    assert.equal(contiguous.stdout, '🎉'.repeat(200));
+  } finally {
+    dispatcher.close();
+  }
+});
+
+test('ShellDispatcher concurrent short command does not stall behind a verbose 20 MiB command and handleFramedLine skips post-cap base64 decoding', async () => {
+  const dispatcher = new ShellDispatcher(localPythonSpawnSpec, { idleTimeoutMs: 60_000 });
+  try {
+    await dispatcher.warmup();
+
+    // 1. Concurrent short command completes quickly while verbose 20 MiB command drains
+    const verbosePromise = dispatcher.execute(
+      `python3 -c 'import sys, time; chunk = b"V" * 65536; [sys.stdout.buffer.write(chunk) for _ in range(320)]; sys.stdout.buffer.flush()'`,
+      {
+        cwd: '/tmp',
+        timeoutMs: 30_000,
+        maxBytes: 49_152,
+      },
+    );
+    const tShort0 = performance.now();
+    const shortRes = await dispatcher.execute('echo quick-ok', {
+      cwd: '/tmp',
+      timeoutMs: 10_000,
+      maxBytes: 4096,
+    });
+    const shortMs = performance.now() - tShort0;
+    const verboseRes = await verbosePromise;
+
+    assert.equal(shortRes.exitCode, 0);
+    assert.equal(shortRes.stdout.trim(), 'quick-ok');
+    assert.equal(verboseRes.exitCode, 0);
+    assert.equal(verboseRes.stdoutTruncated, true);
+    assert.equal(verboseRes.stdoutTotalBytes, 20 * 1024 * 1024);
+    assert.ok(shortMs < 500, `Expected concurrent short command to stay fast, took ${shortMs.toFixed(2)}ms`);
+
+    // 2. Host-side guard in handleFramedLine skips Buffer.from(..., 'base64') once headBudget is reached and onChunk is absent
+    const internal = dispatcher as unknown as {
+      runs: Map<string, Record<string, unknown>>;
+      handleFramedLine: (line: string) => void;
+    };
+    const fakeRunId = 'sh_fake_guard';
+    const fakeRun = {
+      runId: fakeRunId,
+      cwd: '/tmp',
+      timeoutMs: 10_000,
+      maxBytes: 16,
+      headBudget: 16,
+      tailBytes: 0,
+      truncationMode: 'head',
+      outChunks: [Buffer.alloc(16, 0x41)],
+      errChunks: [],
+      outTailBuf: null,
+      errTailBuf: null,
+      outBytes: 16,
+      errBytes: 0,
+      stdoutTotalBytes: 16,
+      stderrTotalBytes: 0,
+      stdoutTruncated: false,
+      stderrTruncated: false,
+      outDecoder: null,
+      errDecoder: null,
+      onChunk: undefined,
+      timedOut: false,
+      cancelled: false,
+      settled: false,
+      timer: setTimeout(() => {}, 10_000),
+      onAbort: () => {},
+      finish: () => {},
+    };
+    (fakeRun.timer as ReturnType<typeof setTimeout>).unref();
+    internal.runs.set(fakeRunId, fakeRun);
+
+    let base64DecodeCalls = 0;
+    const origBufferFrom = Buffer.from;
+    (Buffer as unknown as { from: typeof Buffer.from }).from = ((...args: unknown[]) => {
+      if (args[1] === 'base64') base64DecodeCalls += 1;
+      return (origBufferFrom as (...a: unknown[]) => Buffer)(...args);
+    }) as typeof Buffer.from;
+    try {
+      internal.handleFramedLine(
+        `__HI0_SH_STDOUT__ ${JSON.stringify({ runId: fakeRunId, dataB64: Buffer.from('extra-bytes').toString('base64') })}`,
+      );
+      assert.equal(base64DecodeCalls, 0, 'handleFramedLine must skip base64 decode after headBudget when onChunk is absent');
+      assert.equal(fakeRun.stdoutTruncated, true);
+    } finally {
+      (Buffer as unknown as { from: typeof Buffer.from }).from = origBufferFrom;
+      clearTimeout(fakeRun.timer as ReturnType<typeof setTimeout>);
+      internal.runs.delete(fakeRunId);
+    }
+  } finally {
+    dispatcher.close();
+  }
+});

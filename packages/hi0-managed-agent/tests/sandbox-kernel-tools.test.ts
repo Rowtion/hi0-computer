@@ -17,6 +17,7 @@ import { createFxAgent, type FxAgentHostTool, type FxToolContext, type FxToolRes
 import { local } from 'libfx/durable-local';
 import {
   createSandboxKernelTools,
+  HeadTailByteRing,
   MAX_GLOB_LISTED_MATCHES,
   MAX_IMAGE_FILE_BYTES,
   MAX_READ_FILE_BYTES,
@@ -971,5 +972,87 @@ describe('sandbox-kernel-tools (6 fx coding primitives + strict security jail)',
     const escapeRes = await tools.read_file!.execute({ path: 'outside_link.txt' }, ctx);
     assert.equal(isErrorResult(escapeRes), true);
     assert.match(asText(escapeRes), /SANDBOX_SYMLINK_ESCAPED/);
+  });
+
+  it('HeadTailByteRing preserves UTF-8 head and tail output across wrap-around without per-chunk Buffer.concat reallocations', () => {
+    const ring = new HeadTailByteRing(4096);
+    const headMarker = 'HEAD_BEGIN_🚀\n';
+    const tailMarker = '\nTAIL_FINISH_中文🔥';
+    ring.append(headMarker);
+
+    // Fill past headCap (2048 bytes)
+    const bodyChunk = '中A🚀1234567890-'.repeat(60); // ~1080 bytes
+    ring.append(bodyChunk);
+    ring.append(bodyChunk);
+    ring.append(bodyChunk);
+
+    // Spy on Buffer.concat while appending 200 more chunks past headCap
+    let concatCallsDuringAppend = 0;
+    const origConcat = Buffer.concat;
+    (Buffer as unknown as { concat: typeof Buffer.concat }).concat = ((...args: unknown[]) => {
+      concatCallsDuringAppend += 1;
+      return (origConcat as (...a: unknown[]) => Buffer)(...args);
+    }) as typeof Buffer.concat;
+
+    try {
+      for (let i = 0; i < 200; i += 1) {
+        ring.append(`line-${i}-🚀中文-payload\n`);
+      }
+      // Also test single chunk larger than tailCap (2048 bytes)
+      ring.append('Z'.repeat(3000) + tailMarker);
+    } finally {
+      (Buffer as unknown as { concat: typeof Buffer.concat }).concat = origConcat;
+    }
+
+    assert.equal(
+      concatCallsDuringAppend,
+      0,
+      'HeadTailByteRing.appendToTail must use O(1) circular Buffer without Buffer.concat reallocations',
+    );
+
+    const rendered = ring.render(4096);
+    assert.ok(Buffer.byteLength(rendered, 'utf8') <= 4096);
+    assert.match(rendered, /^HEAD_BEGIN_🚀\n/);
+    assert.match(rendered, /TAIL_FINISH_中文🔥$/);
+    assert.match(rendered, /truncated \d+ bytes \(head \+ tail preserved\)/);
+    assert.equal(rendered.includes('\uFFFD'), false, 'Rendered head+tail UTF-8 must not contain U+FFFD');
+  });
+
+  it('shell tool forwards maxBytes and head_tail truncationMode to execInContainer and preserves guest-truncated output', async () => {
+    const ws = makeTempDir('shell-guest-cap');
+    const capturedOpts: SandboxShellExecOptions[] = [];
+    const tools = getToolMap(
+      createSandboxKernelTools({
+        checkControlGate: () => 'AGENT_CONTROL',
+        getWorkspaceRoot: () => ws,
+        isContainerAvailable: () => true,
+        execInContainer: async (_cmd, opts): Promise<SandboxShellExecResult> => {
+          capturedOpts.push(opts);
+          opts.onChunk?.('stdout', 'GUEST_HEAD_LINE\n');
+          return {
+            exitCode: 0,
+            stdout: 'GUEST_HEAD_LINE\n... [truncated 20922368 bytes (head + tail preserved)] ...\nGUEST_TAIL_LINE\n',
+            stderr: '',
+            stdoutTruncated: true,
+            stdoutTotalBytes: 20 * 1024 * 1024,
+            stderrTotalBytes: 0,
+          };
+        },
+      }),
+    );
+
+    const res = asText(await tools.shell!.execute({ command: 'emit-20mb' }, makeToolContext()));
+    assert.equal(capturedOpts.length, 1);
+    const receivedOpts = capturedOpts[0]!;
+    assert.equal(receivedOpts.maxBytes, MAX_TOOL_RESULT_BYTES);
+    assert.equal(receivedOpts.truncationMode, 'head_tail');
+    assert.equal(
+      receivedOpts.tailBytes,
+      Math.max(1024, MAX_TOOL_RESULT_BYTES - Math.ceil(MAX_TOOL_RESULT_BYTES * 0.5)),
+    );
+    assert.match(res, /GUEST_HEAD_LINE/);
+    assert.match(res, /truncated 20922368 bytes/);
+    assert.match(res, /GUEST_TAIL_LINE/);
+    assert.ok(Buffer.byteLength(res, 'utf8') <= MAX_TOOL_RESULT_BYTES);
   });
 });

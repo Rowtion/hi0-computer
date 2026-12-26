@@ -724,6 +724,15 @@ export function trimIncompleteUtf8Tail(buf: Buffer): Buffer {
   return actualLen < expectedLen ? buf.subarray(0, leadIdx) : buf;
 }
 
+export function trimIncompleteUtf8Lead(buf: Buffer): Buffer {
+  if (buf.length === 0) return buf;
+  let start = 0;
+  while (start < buf.length && (buf[start]! & 0xc0) === 0x80) {
+    start += 1;
+  }
+  return start === 0 ? buf : buf.subarray(start);
+}
+
 function findAnsiSequenceEnd(text: string, escIdx: number): number {
   const nextIdx = escIdx + 1;
   if (nextIdx >= text.length) return text.length;
