@@ -60,6 +60,7 @@ export interface LiveVoiceRuntimeBridgeProps {
   configured: boolean;
   onOpenAgentSettings?: () => void;
   controllerRef: MutableRefObject<LiveVoiceRuntimeController | null>;
+  preUnlockedAudioCtxRef?: MutableRefObject<AudioContext | null>;
   onStateChange: (next: LiveVoiceRuntimeState) => void;
   onReady: (controller: LiveVoiceRuntimeController) => void;
   visible: boolean;
@@ -72,6 +73,7 @@ export function LiveVoiceRuntimeBridge({
   configured,
   onOpenAgentSettings,
   controllerRef,
+  preUnlockedAudioCtxRef,
   onStateChange,
   onReady,
   visible,
@@ -82,6 +84,7 @@ export function LiveVoiceRuntimeBridge({
     sessionId,
     configured,
     onOpenAgentSettings,
+    preUnlockedAudioCtxRef,
   });
 
   const readyNotifiedRef = useRef(false);
