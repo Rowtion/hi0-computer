@@ -5,7 +5,7 @@ import {
   createWriteStream,
   existsSync,
   mkdirSync,
-  readdirSync,
+  promises as fsp,
   readFileSync,
   renameSync,
   rmSync,
@@ -98,6 +98,54 @@ function isVhdxGzipArchivePath(filePath: string): boolean {
 
 function isVhdxRawArchivePath(filePath: string): boolean {
   return /\.vhdx(?:\.part)?$/i.test(filePath);
+}
+
+const WSL_CGROUP_DIR = `/sys/fs/cgroup${DEFAULT_WSL_CGROUP_PATH}`;
+const WSL_CGROUP_FROZEN_MARKER = 'HI0_CGROUP_FROZEN=1';
+const WSL_CGROUP_THAWED_MARKER = 'HI0_CGROUP_FROZEN=0';
+
+function buildWslCgroupFreezeScript(cgroupDir = WSL_CGROUP_DIR): string {
+  return [
+    `cg='${cgroupDir}'`,
+    'if [ ! -f "$cg/cgroup.freeze" ] || [ ! -f "$cg/cgroup.events" ]; then echo "HI0_CGROUP_FREEZE_UNSUPPORTED"; exit 2; fi',
+    'if ! printf "1\\n" > "$cg/cgroup.freeze" 2>/dev/null; then echo "HI0_CGROUP_FREEZE_UNSUPPORTED"; exit 2; fi',
+    'i=0',
+    'while [ "$i" -lt 100 ]; do',
+    `  if grep -Eq '^frozen[[:space:]]+1$' "$cg/cgroup.events" 2>/dev/null; then echo "${WSL_CGROUP_FROZEN_MARKER}"; exit 0; fi`,
+    '  sleep 0.05',
+    '  i=$((i + 1))',
+    'done',
+    'printf "0\\n" > "$cg/cgroup.freeze" 2>/dev/null || true',
+    'echo "HI0_CGROUP_FREEZE_TIMEOUT"',
+    'exit 3',
+  ].join('\n');
+}
+
+function buildWslCgroupUnfreezeScript(cgroupDir = WSL_CGROUP_DIR): string {
+  return [
+    `cg='${cgroupDir}'`,
+    'if [ ! -f "$cg/cgroup.freeze" ] || [ ! -f "$cg/cgroup.events" ]; then echo "HI0_CGROUP_UNFREEZE_UNSUPPORTED"; exit 2; fi',
+    'if ! printf "0\\n" > "$cg/cgroup.freeze" 2>/dev/null; then echo "HI0_CGROUP_UNFREEZE_FAILED"; exit 2; fi',
+    'i=0',
+    'while [ "$i" -lt 100 ]; do',
+    `  if grep -Eq '^frozen[[:space:]]+0$' "$cg/cgroup.events" 2>/dev/null; then echo "${WSL_CGROUP_THAWED_MARKER}"; exit 0; fi`,
+    '  sleep 0.05',
+    '  i=$((i + 1))',
+    'done',
+    'echo "HI0_CGROUP_UNFREEZE_TIMEOUT"',
+    'exit 3',
+  ].join('\n');
+}
+
+function isWslVhdOptionUnsupportedError(err: unknown): boolean {
+  const e = err as { message?: string; stdout?: string; stderr?: string } | null | undefined;
+  const text = `${e?.message ?? ''}\n${e?.stdout ?? ''}\n${e?.stderr ?? ''}`;
+  return (
+    /invalid\s+command\s+line\s+option|unrecognized\s+option|unknown\s+option|invalid\s+option|not\s+supported|unsupported|E_INVALIDARG|WSL_E_INVALID_USAGE|无效的命令行选项|不支持/i.test(
+      text,
+    ) ||
+    (/--vhd/i.test(text) && /usage:|用法/i.test(text))
+  );
 }
 
 export async function defaultExecWsl(
@@ -766,6 +814,11 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
   private lastImportedArchivePath: string | null = null;
   private pendingIsVmRunning: Promise<boolean> | null = null;
   private launcherKnownClosedUntil = 0;
+  private nativeFreezeUnsupported = false;
+  private vhdxExportUnsupported = false;
+  private wslFrozen = false;
+  private frozenConfigFingerprint: string | null = null;
+  private lastStartedConfigFingerprint: string | null = null;
 
   constructor(options: WslVmDriverOptions = {}) {
     super({
@@ -1312,9 +1365,9 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     this.invalidateProbeCache({ keepEngine: true });
   }
 
-  private removeDirBestEffort(dirPath: string): void {
+  private async removeDirBestEffortAsync(dirPath: string): Promise<void> {
     try {
-      rmSync(dirPath, {
+      await fsp.rm(dirPath, {
         recursive: true,
         force: true,
         maxRetries: 6,
@@ -1327,26 +1380,42 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
 
   private async cleanupFailedStagedImport(stagedDistro: string, stagedDir: string): Promise<void> {
     await this.terminateAndUnregisterDistro(stagedDistro);
-    this.removeDirBestEffort(stagedDir);
+    await this.removeDirBestEffortAsync(stagedDir);
   }
 
-  private cleanupOrphanedInstallDirs(activeDir: string, previousInstallDir?: string): void {
+  private async cleanupOrphanedInstallDirs(
+    activeDir: string,
+    previousInstallDir?: string,
+    protectCurrentActive = true,
+  ): Promise<void> {
+    const isProtected = (candidate: string): boolean => {
+      if (activeDir && this.samePath(candidate, activeDir)) return true;
+      if (
+        protectCurrentActive &&
+        this._activeInstallDir &&
+        this.samePath(candidate, this._activeInstallDir)
+      ) {
+        return true;
+      }
+      return false;
+    };
     const parentDir = dirname(this.baseWslInstallDir);
     if (existsSync(parentDir)) {
       try {
-        for (const entry of readdirSync(parentDir, { withFileTypes: true })) {
+        const entries = await fsp.readdir(parentDir, { withFileTypes: true });
+        for (const entry of entries) {
           if (!entry.isDirectory()) continue;
           if (!this.isManagedInstallDirName(entry.name)) continue;
           const fullPath = join(parentDir, entry.name);
-          if (this.samePath(fullPath, activeDir)) continue;
-          this.removeDirBestEffort(fullPath);
+          if (isProtected(fullPath)) continue;
+          await this.removeDirBestEffortAsync(fullPath);
         }
       } catch {
         // Best-effort cleanup
       }
     }
-    if (previousInstallDir && !this.samePath(previousInstallDir, activeDir)) {
-      this.removeDirBestEffort(previousInstallDir);
+    if (previousInstallDir && !isProtected(previousInstallDir)) {
+      await this.removeDirBestEffortAsync(previousInstallDir);
     }
   }
 
@@ -1610,12 +1679,15 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     existingDistros: string[];
     listSucceeded: boolean;
   }): Promise<void> {
-    // Best-effort retire old managed distros and orphaned timestamped directories
+    // Best-effort retire old managed distros and orphaned timestamped directories.
+    // Always re-check `_activeDistroName` and `_activeInstallDir` so an active distro or directory is never deleted.
     const toRetireMap = new Map<string, string>();
+    const activeLowerAtStart = this._activeDistroName.toLowerCase();
     for (const d of staged.existingDistros) {
       const lower = d.toLowerCase();
       if (
         lower !== staged.stagedDistro.toLowerCase() &&
+        lower !== activeLowerAtStart &&
         this.isManagedDistroName(d) &&
         !toRetireMap.has(lower)
       ) {
@@ -1625,6 +1697,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     if (
       !staged.listSucceeded &&
       staged.previousDistro.toLowerCase() !== staged.stagedDistro.toLowerCase() &&
+      staged.previousDistro.toLowerCase() !== activeLowerAtStart &&
       this.isManagedDistroName(staged.previousDistro) &&
       !toRetireMap.has(staged.previousDistro.toLowerCase())
     ) {
@@ -1632,16 +1705,34 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     }
 
     for (const distro of toRetireMap.values()) {
+      if (distro.toLowerCase() === this._activeDistroName.toLowerCase()) {
+        continue;
+      }
       await this.terminateAndUnregisterDistro(distro);
     }
 
-    this.cleanupOrphanedInstallDirs(staged.stagedInstallDir, staged.previousInstallDir);
+    await this.cleanupOrphanedInstallDirs(
+      this._activeInstallDir || staged.stagedInstallDir,
+      staged.previousInstallDir,
+      true,
+    );
+  }
+
+  private enqueueBackgroundRetirement(staged: {
+    previousDistro: string;
+    previousInstallDir: string;
+    stagedDistro: string;
+    stagedInstallDir: string;
+    existingDistros: string[];
+    listSucceeded: boolean;
+  }): void {
+    this.enqueueBackgroundCleanup(() => this.retireOldDistrosAfterSwap(staged));
   }
 
   async loadImageArchive(archivePath: string, signal?: AbortSignal): Promise<void> {
     if (this.localMode) return;
     const staged = await this.stageImportImageArchive(archivePath, signal);
-    await this.retireOldDistrosAfterSwap(staged);
+    this.enqueueBackgroundRetirement(staged);
   }
 
   private hasActiveGuestEntryProcess(): boolean {
@@ -1801,11 +1892,39 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     ];
   }
 
+  computeWslConfigFingerprint(): string {
+    const payload = {
+      version: 1,
+      distroName: this.distroName,
+      displayPort: this.displayPort,
+      launcherPort: this.launcherPort,
+      audioPort: this.audioPort,
+      cpus: this.cpus,
+      memory: this.memory,
+      shmSize: this.shmSize,
+      workspaceDir: normalizeWindowsDrivePath(this.workspaceDir),
+      linkedFolders: this.linkedFolders.map((f) => ({
+        mountName: f.mountName,
+        hostPath: f.hostPath ? normalizeWindowsDrivePath(f.hostPath) : '',
+        readOnly: Boolean(f.readOnly),
+      })),
+      egressPolicy: this.egressPolicy
+        ? {
+            mode: this.egressPolicy.mode,
+            allowedDomains: [...this.egressPolicy.allowedDomains],
+          }
+        : null,
+      egressProxyEnv: this.buildEgressProxyEnvEntries(),
+    };
+    return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+  }
+
   protected async ensureGuestStartedUnlocked(): Promise<{ recreated: boolean }> {
     const cachedRunning = this.getCachedVmRunning();
     const skipPreLaunchHealthProbe =
-      (cachedRunning === false || this.isProbeCacheFresh(this.launcherKnownClosedUntil)) &&
-      this.activeMappedPorts === null;
+      this.wslFrozen ||
+      ((cachedRunning === false || this.isProbeCacheFresh(this.launcherKnownClosedUntil)) &&
+        this.activeMappedPorts === null);
 
     if (!skipPreLaunchHealthProbe) {
       const health = await this.fetchGuestHealth();
@@ -1822,8 +1941,8 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       }
     }
 
-    // Ensure any stale instance of our distro is terminated cleanly before starting fresh mounts
-    if (cachedRunning !== false && (await this.isVmRunning())) {
+    // Ensure any stale or frozen instance of our distro is terminated cleanly before starting fresh mounts
+    if (this.wslFrozen || (cachedRunning !== false && (await this.isVmRunning()))) {
       this.invalidateProbeCache({ keepEngine: true });
       try {
         await this.execWslFn(['--terminate', this.distroName], 15_000);
@@ -1832,6 +1951,8 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       }
     }
 
+    this.wslFrozen = false;
+    this.frozenConfigFingerprint = null;
     this.invalidateProbeCache({ keepEngine: true });
 
     if (this.guestEntryProc && this.guestEntryProc.exitCode === null) {
@@ -1842,6 +1963,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     this.lastEntryStderr = '';
     this.rotateLauncherToken();
     await this.refreshEgressProxyEndpoint();
+    this.lastStartedConfigFingerprint = this.computeWslConfigFingerprint();
     const args = this.buildEntrypointCommandArgs();
     const proc = this.spawnWslFn(this.activeWslBin(), args, this.wslEnv());
     if (this.launcherToken && proc.stdin) {
@@ -1869,6 +1991,9 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     proc.on('exit', (code) => {
       if (this.guestEntryProc === proc) {
         this.guestEntryProc = null;
+        this.wslFrozen = false;
+        this.frozenConfigFingerprint = null;
+        this.lastStartedConfigFingerprint = null;
         this.clearCachedStatus();
         this.invalidateProbeCache({ keepEngine: true });
         this.resetShellDispatcher();
@@ -1883,27 +2008,139 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
   }
 
   protected async pauseGuestUnlocked(): Promise<void> {
-    await this.stopAndRemoveGuestUnlocked();
+    if (this.nativeFreezeUnsupported) {
+      await this.stopAndRemoveGuestUnlocked();
+      return;
+    }
+    this.clearCachedStatus();
+    this.resetShellDispatcher();
+    const running = await this.isVmRunning({ bypassCache: true });
+    if (!running) {
+      this.wslFrozen = false;
+      this.frozenConfigFingerprint = null;
+      this.lastStartedConfigFingerprint = null;
+      return;
+    }
+    try {
+      const { stdout } = await this.execWslFn(
+        ['-d', this.distroName, '-u', 'root', '--', 'sh', '-c', buildWslCgroupFreezeScript()],
+        15_000,
+      );
+      if (!stdout.includes(WSL_CGROUP_FROZEN_MARKER)) {
+        throw new Error('cgroup.freeze did not confirm frozen 1');
+      }
+      if (this.lastStartedConfigFingerprint === null) {
+        await this.refreshEgressProxyEndpoint();
+        this.lastStartedConfigFingerprint = this.computeWslConfigFingerprint();
+      }
+      this.frozenConfigFingerprint = this.lastStartedConfigFingerprint;
+      this.wslFrozen = true;
+      this.invalidateProbeCache({ keepEngine: true });
+    } catch (err) {
+      this.nativeFreezeUnsupported = true;
+      this.wslFrozen = false;
+      this.frozenConfigFingerprint = null;
+      console.warn(
+        `[hi0-wsl] cgroup.freeze unsupported or failed on ${this.distroName}, falling back to terminate: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      await this.stopAndRemoveGuestUnlocked();
+    }
   }
 
   protected async resumeGuestUnlocked(): Promise<void> {
+    this.clearCachedStatus();
+    if (this.wslFrozen && this.frozenConfigFingerprint !== null) {
+      const running = await this.isVmRunning({ bypassCache: true });
+      if (running) {
+        await this.refreshEgressProxyEndpoint();
+        const currentFingerprint = this.computeWslConfigFingerprint();
+        if (
+          !this.hasPendingQuotaChange() &&
+          this.frozenConfigFingerprint === currentFingerprint
+        ) {
+          try {
+            const { stdout } = await this.execWslFn(
+              [
+                '-d',
+                this.distroName,
+                '-u',
+                'root',
+                '--',
+                'sh',
+                '-c',
+                buildWslCgroupUnfreezeScript(),
+              ],
+              15_000,
+            );
+            if (!stdout.includes(WSL_CGROUP_THAWED_MARKER)) {
+              throw new Error('cgroup.freeze did not confirm frozen 0');
+            }
+            this.wslFrozen = false;
+            this.frozenConfigFingerprint = null;
+            this.appliedCpus = this.cpus;
+            this.appliedMemory = this.memory;
+            this.invalidateProbeCache({ keepEngine: true });
+            return;
+          } catch (err) {
+            console.warn(
+              `[hi0-wsl] cgroup.freeze unfreeze failed on ${this.distroName}, falling back to cold start: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+        }
+      }
+      await this.stopAndRemoveGuestUnlocked();
+      await this.ensureGuestStartedUnlocked();
+      this.appliedCpus = this.cpus;
+      this.appliedMemory = this.memory;
+      return;
+    }
     await this.ensureGuestStartedUnlocked();
+    this.appliedCpus = this.cpus;
+    this.appliedMemory = this.memory;
   }
 
   protected async createRuntimeSnapshotUnlocked(
     _snapshotId: string,
     snapshotDir: string,
   ): Promise<{ artifactType: VmSnapshotArtifactType; artifactRef: string; runtimeBytes: number }> {
-    const archiveFilename = 'distro.tar';
-    const archivePath = join(snapshotDir, archiveFilename);
-    const wasRunning = await this.isVmRunning();
-    if (wasRunning) {
-      await this.pauseGuestUnlocked();
+    const wasRunning = await this.isVmRunning({ bypassCache: true });
+    const wasFrozen = this.wslFrozen;
+    if (wasRunning || wasFrozen) {
+      // Always terminate the distro cleanly before export so ext4 buffers are flushed (never export a cgroup-frozen distro).
+      await this.stopAndRemoveGuestUnlocked();
     }
+    let artifactType: VmSnapshotArtifactType = 'wsl-tar';
+    let archiveFilename = 'distro.tar';
+    let archivePath = join(snapshotDir, archiveFilename);
     try {
-      await this.execWslFn(['--export', this.distroName, archivePath], 300_000);
+      if (this.supportsVhdxImport() && !this.vhdxExportUnsupported) {
+        const vhdxFilename = 'distro.vhdx';
+        const vhdxPath = join(snapshotDir, vhdxFilename);
+        try {
+          await this.execWslFn(['--export', this.distroName, vhdxPath, '--vhd'], 300_000);
+          artifactType = 'wsl-vhdx';
+          archiveFilename = vhdxFilename;
+          archivePath = vhdxPath;
+        } catch (err) {
+          if (!isWslVhdOptionUnsupportedError(err)) {
+            throw err;
+          }
+          try {
+            rmSync(vhdxPath, { force: true });
+          } catch {
+            // Best-effort cleanup of partial file
+          }
+          this.vhdxExportUnsupported = true;
+          console.warn(
+            `[hi0-wsl] wsl.exe --export --vhd unsupported on this host, falling back to wsl-tar: ${err instanceof Error ? err.message : String(err)}`,
+          );
+          await this.execWslFn(['--export', this.distroName, archivePath], 300_000);
+        }
+      } else {
+        await this.execWslFn(['--export', this.distroName, archivePath], 300_000);
+      }
     } finally {
-      if (wasRunning) {
+      if (wasRunning && !wasFrozen) {
         try {
           await this.ensureGuestStartedUnlocked();
         } catch {
@@ -1918,7 +2155,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       runtimeBytes = 0;
     }
     return {
-      artifactType: 'wsl-tar',
+      artifactType,
       artifactRef: archiveFilename,
       runtimeBytes,
     };
@@ -1936,7 +2173,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
         404,
       );
     }
-    const wasRunning = await this.isVmRunning();
+    const wasRunning = await this.isVmRunning({ bypassCache: true });
     // Stage import into a fresh WSL2 distro slot without unregistering the previous distro until commit().
     const staged = await this.stageImportImageArchive(archivePath);
 
@@ -1970,6 +2207,9 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
         this.guestEntryProc = null;
       }
       this.activeMappedPorts = null;
+      this.wslFrozen = false;
+      this.frozenConfigFingerprint = null;
+      this.lastStartedConfigFingerprint = null;
       try {
         await this.execWslFn(['--terminate', staged.previousDistro], 20_000);
       } catch {
@@ -1985,7 +2225,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       commit: async () => {
         if (finalized) return;
         finalized = true;
-        await this.retireOldDistrosAfterSwap(staged);
+        this.enqueueBackgroundRetirement(staged);
       },
       rollback: async () => {
         await performRollback();
@@ -2031,6 +2271,9 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     this.invalidateStatusCache();
     this.resetShellDispatcher();
     this.invalidateProbeCache({ keepEngine: true });
+    this.wslFrozen = false;
+    this.frozenConfigFingerprint = null;
+    this.lastStartedConfigFingerprint = null;
     if (this.guestEntryProc && this.guestEntryProc.exitCode === null) {
       killProcessTree(this.guestEntryProc);
       this.guestEntryProc = null;
@@ -2056,6 +2299,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
    */
   async unregisterDistro(): Promise<void> {
     this.invalidateProbeCache();
+    await this.drainBackgroundWork();
     await this.stopAndRemoveGuestUnlocked();
 
     const toRemoveMap = new Map<string, string>();
@@ -2075,12 +2319,12 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       await this.terminateAndUnregisterDistro(distro);
     }
 
-    this.removeDirBestEffort(this.wslInstallDir);
-    this.cleanupOrphanedInstallDirs('', this.baseWslInstallDir);
+    await this.removeDirBestEffortAsync(this.wslInstallDir);
+    await this.cleanupOrphanedInstallDirs('', this.baseWslInstallDir, false);
     const parentDir = dirname(this.baseWslInstallDir);
     if (basename(parentDir).toLowerCase() === 'wsl') {
       try {
-        rmSync(parentDir, { recursive: true, force: true });
+        await fsp.rm(parentDir, { recursive: true, force: true });
       } catch {
         // Ignore
       }

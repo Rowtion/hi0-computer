@@ -401,6 +401,7 @@ export type VmController = McpVmController & {
   resetShellDispatcher?: () => void;
   warmupShellDispatcher?: () => Promise<void>;
   closeShellDispatcher?: () => void;
+  drainBackgroundWork?: () => Promise<void>;
   isPaused?: () => boolean;
   pause?: () => Promise<VmStatus>;
   resume?: () => Promise<VmStatus>;
@@ -5443,6 +5444,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
             { name: 'abortActiveCodeModeRuns', run: () => abortActiveCodeModeRuns() },
             { name: 'codeModeDispatcher.close', run: () => codeModeDispatcher?.close() },
             { name: 'vm.closeShellDispatcher', run: () => options.vm?.closeShellDispatcher?.() },
+            { name: 'vm.drainBackgroundWork', run: () => options.vm?.drainBackgroundWork?.() },
             { name: 'controlCoordinator.dispose', run: () => controlCoordinator.dispose() },
             {
               name: 'cancelAllPendingFolderLinkRequests',

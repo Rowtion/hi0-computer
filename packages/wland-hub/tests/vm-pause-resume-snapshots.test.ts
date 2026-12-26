@@ -473,7 +473,13 @@ test('WslVmDriver: pause/resume without unregistering, wsl --export snapshot, an
           return { stdout: '', stderr: '' };
         }
         if (args[0] === '--export') {
-          writeFileSync(args[2]!, 'fake-wsl-distro-tar', 'utf8');
+          writeFileSync(args[2]!, 'fake-wsl-distro-vhdx', 'utf8');
+          return { stdout: '', stderr: '' };
+        }
+        if (args[0] === '--import-in-place') {
+          if (failNextImport) {
+            throw new Error('wsl import failed');
+          }
           return { stdout: '', stderr: '' };
         }
         if (args[0] === '--import') {
@@ -526,32 +532,35 @@ test('WslVmDriver: pause/resume without unregistering, wsl --export snapshot, an
     assert.equal(resumed.lifecycleState, 'running');
     assert.equal(wslCalls.some((c) => c[0] === '--import'), false);
 
-    // 3. Create snapshot via wsl --export and verify sizeBytes does not double-count distro.tar
+    // 3. Create snapshot via wsl --export --vhd and verify sizeBytes does not double-count distro.vhdx
     mkdirSync(driver.userStateDir, { recursive: true });
     writeFileSync(join(driver.userStateDir, 'wsl-state.txt'), 'abcde', 'utf8');
     wslCalls.length = 0;
     const snap = await driver.createSnapshot({ name: 'WSL Baseline' });
-    assert.equal(snap.artifactType, 'wsl-tar');
-    assert.equal(snap.artifactRef, 'distro.tar');
+    assert.equal(snap.artifactType, 'wsl-vhdx');
+    assert.equal(snap.artifactRef, 'distro.vhdx');
     assert.equal(
       snap.sizeBytes,
-      Buffer.byteLength('abcde') + Buffer.byteLength('fake-wsl-distro-tar'),
-      'WslVmDriver snapshot sizeBytes must sum host bytes + distro.tar without double-counting',
+      Buffer.byteLength('abcde') + Buffer.byteLength('fake-wsl-distro-vhdx'),
+      'WslVmDriver snapshot sizeBytes must sum host bytes + distro.vhdx without double-counting',
     );
-    assert.ok(wslCalls.some((c) => c[0] === '--export' && c[1] === driver.distroName));
+    assert.ok(
+      wslCalls.some((c) => c[0] === '--export' && c[1] === driver.distroName && c.includes('--vhd')),
+    );
 
-    // 4. Failed staged --import preserves active distro name & VHDX
+    // 4. Failed staged --import-in-place preserves active distro name & VHDX
     failNextImport = true;
     await assert.rejects(() => driver.restoreSnapshot(snap.id), /wsl import failed/);
     assert.equal(driver.distroName, originalDistro);
 
-    // 5. Successful staged --import swaps to new staged distro cleanly
+    // 5. Successful staged --import-in-place swaps to new staged distro cleanly
     failNextImport = false;
     wslCalls.length = 0;
     const restored = await driver.restoreSnapshot(snap.id);
     assert.equal(restored.vmRunning, true);
-    assert.ok(wslCalls.some((c) => c[0] === '--import' && c.includes('--version')));
+    assert.ok(wslCalls.some((c) => c[0] === '--import-in-place'));
     assert.notEqual(driver.distroName, originalDistro);
+    await driver.drainBackgroundWork();
 
     // 6. Delete removes archive and metadata
     await driver.deleteSnapshot(snap.id);
@@ -1273,7 +1282,7 @@ test('WslVmDriver: post-restore guest readiness timeout reverts distroName, rest
       false,
       'previous WSL distro must not be unregistered on failed restore',
     );
-    const importCall = wslCalls.find((c) => c[0] === '--import');
+    const importCall = wslCalls.find((c) => c[0] === '--import-in-place' || c[0] === '--import');
     assert.ok(importCall);
     const stagedDistro = importCall[1]!;
     assert.ok(
@@ -2290,6 +2299,572 @@ test('DockerVmDriver: restart, stopAndRemove, ensureRunning, and restoreSnapshot
     const snapRenameIdx = calls.findIndex((c) => c[0] === 'rename' && c[1] === vm.vmName);
     assert.ok(snapUnpauseIdx >= 0 && snapStopIdx > snapUnpauseIdx && snapRenameIdx > snapStopIdx);
   } finally {
+    await launcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('WslVmDriver: cgroup.freeze pause/resume unfreezes without cold start and unsupported kernels fall back to --terminate', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-wsl-cgroup-freeze-'));
+  let running = true;
+  let guestHealthy = true;
+  let frozen = false;
+  let freezeMode: 'supported' | 'unsupported' | 'timeout' = 'supported';
+  const wslCalls: string[][] = [];
+  let spawnCount = 0;
+  const launcher = await startFakeGuestLauncher(() => guestHealthy && !frozen);
+
+  try {
+    const getLauncherToken = (d: WslVmDriver): string =>
+      (d as unknown as { launcherToken: string }).launcherToken;
+
+    const driver: WslVmDriver = new WslVmDriver({
+      baseDataDir: dir,
+      launcherPort: launcher.port,
+      execWsl: async (args) => {
+        wslCalls.push([...args]);
+        if (args[0] === '--status') return { stdout: 'Default Version: 2\n', stderr: '' };
+        if (args[0] === '--list' && args[1] === '--running') {
+          return { stdout: running ? `${driver.distroName}\n` : '', stderr: '' };
+        }
+        if (args[0] === '--terminate') {
+          running = false;
+          frozen = false;
+          guestHealthy = false;
+          return { stdout: '', stderr: '' };
+        }
+        if (args[0] === '-d' && args.includes('sh') && args.includes('-c')) {
+          const script = args[args.length - 1] ?? '';
+          if (script.includes('HI0_CGROUP_FROZEN=1')) {
+            assert.ok(script.includes('/sys/fs/cgroup/hi0-computer'));
+            assert.ok(script.includes('cgroup.freeze'));
+            assert.ok(script.includes('cgroup.events'));
+            if (freezeMode === 'unsupported') {
+              throw new Error('HI0_CGROUP_FREEZE_UNSUPPORTED');
+            }
+            if (freezeMode === 'timeout') {
+              throw new Error('HI0_CGROUP_FREEZE_TIMEOUT');
+            }
+            frozen = true;
+            return { stdout: 'HI0_CGROUP_FROZEN=1\n', stderr: '' };
+          }
+          if (script.includes('HI0_CGROUP_FROZEN=0')) {
+            frozen = false;
+            return { stdout: 'HI0_CGROUP_FROZEN=0\n', stderr: '' };
+          }
+        }
+        return { stdout: '', stderr: '' };
+      },
+      spawnWsl: () => {
+        spawnCount += 1;
+        running = true;
+        frozen = false;
+        guestHealthy = true;
+        const fakeProc = Object.assign(new EventEmitter(), {
+          exitCode: null,
+          pid: 60000 + spawnCount,
+          stderr: new EventEmitter(),
+          kill: () => true,
+        });
+        return fakeProc as unknown as ReturnType<
+          NonNullable<NonNullable<ConstructorParameters<typeof WslVmDriver>[0]>['spawnWsl']>
+        >;
+      },
+    });
+    driver.applyNetworkEgressPolicy = async (policy) => ({
+      ok: true,
+      firewallActive: true,
+      mode: policy.mode,
+      allowedDomains: policy.allowedDomains,
+      appliedAt: Date.now(),
+    });
+
+    const initialToken = getLauncherToken(driver);
+
+    // 1. Pause freezes /sys/fs/cgroup/hi0-computer without terminating distro
+    const paused = await driver.pause();
+    assert.equal(paused.lifecycleState, 'paused');
+    assert.equal(frozen, true);
+    assert.equal(wslCalls.some((c) => c[0] === '--terminate'), false);
+    assert.equal(getLauncherToken(driver), initialToken);
+
+    // 2. Resume unfreezes cgroup without calling ensureGuestStartedUnlocked() or rotating launcherToken
+    wslCalls.length = 0;
+    const resumed = await driver.resume();
+    assert.equal(resumed.vmRunning, true);
+    assert.equal(resumed.waylandReady, true);
+    assert.equal(resumed.lifecycleState, 'running');
+    assert.equal(frozen, false);
+    assert.equal(spawnCount, 0, 'cgroup unfreeze must not cold-boot the distro');
+    assert.equal(wslCalls.some((c) => c[0] === '--terminate'), false);
+    assert.equal(getLauncherToken(driver), initialToken, 'cgroup unfreeze must keep in-memory launcherToken');
+
+    // 3. Unsupported kernel falls back to --terminate and remembers unsupported for the session
+    freezeMode = 'unsupported';
+    wslCalls.length = 0;
+    const pausedFallback = await driver.pause();
+    assert.equal(pausedFallback.lifecycleState, 'paused');
+    assert.ok(wslCalls.some((c) => c[0] === '--terminate' && c[1] === driver.distroName));
+
+    // Resume after --terminate cold boots
+    const resumedAfterFallback = await driver.resume();
+    assert.equal(resumedAfterFallback.lifecycleState, 'running');
+    assert.equal(spawnCount, 1);
+
+    // Subsequent pause skips cgroup.freeze probe entirely and goes straight to --terminate
+    freezeMode = 'supported';
+    wslCalls.length = 0;
+    await driver.pause();
+    assert.equal(
+      wslCalls.some((c) => c[0] === '-d' && c.includes('sh')),
+      false,
+      'once native freeze is marked unsupported, subsequent pauses must skip cgroup.freeze',
+    );
+    assert.ok(wslCalls.some((c) => c[0] === '--terminate' && c[1] === driver.distroName));
+  } finally {
+    await launcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('WslVmDriver: changing linked folders, ports, quotas, or egress policy while paused forces cold restart with launcherToken rotation', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-wsl-fp-mismatch-'));
+  const linkedDir = join(dir, 'project-a');
+  mkdirSync(linkedDir, { recursive: true });
+  let running = true;
+  let guestHealthy = true;
+  let frozen = false;
+  let spawnCount = 0;
+  const wslCalls: string[][] = [];
+  const launcher = await startFakeGuestLauncher(() => guestHealthy && !frozen);
+
+  try {
+    const getLauncherToken = (d: WslVmDriver): string =>
+      (d as unknown as { launcherToken: string }).launcherToken;
+
+    const driver: WslVmDriver = new WslVmDriver({
+      baseDataDir: dir,
+      launcherPort: launcher.port,
+      cpus: 2,
+      memory: '4G',
+      execWsl: async (args) => {
+        wslCalls.push([...args]);
+        if (args[0] === '--status') return { stdout: 'Default Version: 2\n', stderr: '' };
+        if (args[0] === '--list' && args[1] === '--running') {
+          return { stdout: running ? `${driver.distroName}\n` : '', stderr: '' };
+        }
+        if (args[0] === '--terminate') {
+          running = false;
+          frozen = false;
+          guestHealthy = false;
+          return { stdout: '', stderr: '' };
+        }
+        if (args[0] === '-d' && args.includes('sh') && args.includes('-c')) {
+          const script = args[args.length - 1] ?? '';
+          if (script.includes('HI0_CGROUP_FROZEN=1')) {
+            frozen = true;
+            return { stdout: 'HI0_CGROUP_FROZEN=1\n', stderr: '' };
+          }
+          if (script.includes('HI0_CGROUP_FROZEN=0')) {
+            frozen = false;
+            return { stdout: 'HI0_CGROUP_FROZEN=0\n', stderr: '' };
+          }
+        }
+        return { stdout: '', stderr: '' };
+      },
+      spawnWsl: () => {
+        spawnCount += 1;
+        running = true;
+        frozen = false;
+        guestHealthy = true;
+        const fakeProc = Object.assign(new EventEmitter(), {
+          exitCode: null,
+          pid: 61000 + spawnCount,
+          stderr: new EventEmitter(),
+          kill: () => true,
+        });
+        return fakeProc as unknown as ReturnType<
+          NonNullable<NonNullable<ConstructorParameters<typeof WslVmDriver>[0]>['spawnWsl']>
+        >;
+      },
+    });
+    driver.applyNetworkEgressPolicy = async (policy) => ({
+      ok: true,
+      firewallActive: true,
+      mode: policy.mode,
+      allowedDomains: policy.allowedDomains,
+      appliedAt: Date.now(),
+    });
+
+    let proxyPort = 49100;
+    driver.setEgressProxyEndpointResolver(async () => ({
+      url: `http://127.0.0.1:${proxyPort}`,
+      hostGatewayIp: '127.0.0.1',
+      port: proxyPort,
+      noProxy: 'localhost,127.0.0.1',
+    }));
+
+    const mutations: Array<{ label: string; mutate: () => void }> = [
+      {
+        label: 'linked folders',
+        mutate: () => {
+          driver.linkedFolders = [
+            {
+              id: 'proj-a',
+              name: 'Project A',
+              hostPath: linkedDir,
+              mountName: 'project-a',
+              readOnly: false,
+              addedAt: new Date().toISOString(),
+            },
+          ];
+        },
+      },
+      {
+        label: 'ports',
+        mutate: () => {
+          driver.displayPort = driver.displayPort + 10;
+        },
+      },
+      {
+        label: 'quotas',
+        mutate: () => {
+          driver.setResourceQuota({ cpus: 4, memoryGb: 8 });
+        },
+      },
+      {
+        label: 'egress policy',
+        mutate: () => {
+          driver.setEgressPolicy({ mode: 'allowlist', allowedDomains: ['example.com'] });
+        },
+      },
+      {
+        label: 'proxy endpoint',
+        mutate: () => {
+          proxyPort += 1;
+        },
+      },
+    ];
+
+    for (const { label, mutate } of mutations) {
+      await driver.pause();
+      assert.equal(frozen, true, `distro should be frozen before mutating ${label}`);
+      const tokenBefore = getLauncherToken(driver);
+      const spawnsBefore = spawnCount;
+      wslCalls.length = 0;
+
+      mutate();
+
+      const resumed = await driver.resume();
+      assert.equal(resumed.lifecycleState, 'running', `resume after changing ${label} should succeed`);
+      assert.ok(
+        wslCalls.some((c) => c[0] === '--terminate' && c[1] === driver.distroName),
+        `changing ${label} while paused must terminate frozen distro`,
+      );
+      assert.equal(
+        spawnCount,
+        spawnsBefore + 1,
+        `changing ${label} while paused must cold-start guest`,
+      );
+      assert.notEqual(
+        getLauncherToken(driver),
+        tokenBefore,
+        `changing ${label} while paused must rotate launcherToken on cold restart`,
+      );
+    }
+  } finally {
+    await launcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('WslVmDriver: createSnapshot terminates frozen/running distro before exporting wsl-vhdx, falls back to wsl-tar when --vhd is unsupported, and restores both artifact types', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-wsl-vhdx-tar-snap-'));
+  let running = true;
+  let guestHealthy = true;
+  let frozen = false;
+  let vhdExportSupported = true;
+  const wslCalls: string[][] = [];
+  const launcher = await startFakeGuestLauncher(() => guestHealthy && !frozen);
+
+  try {
+    const driver: WslVmDriver = new WslVmDriver({
+      baseDataDir: dir,
+      launcherPort: launcher.port,
+      execWsl: async (args) => {
+        wslCalls.push([...args]);
+        if (args[0] === '--status') return { stdout: 'Default Version: 2\n', stderr: '' };
+        if (args[0] === '--list' && args[1] === '--running') {
+          return { stdout: running ? `${driver.distroName}\n` : '', stderr: '' };
+        }
+        if (args[0] === '--list' && args[1] === '--quiet') {
+          return { stdout: `${driver.distroName}\n`, stderr: '' };
+        }
+        if (args[0] === '--terminate') {
+          running = false;
+          frozen = false;
+          guestHealthy = false;
+          return { stdout: '', stderr: '' };
+        }
+        if (args[0] === '-d' && args.includes('sh') && args.includes('-c')) {
+          const script = args[args.length - 1] ?? '';
+          if (script.includes('HI0_CGROUP_FROZEN=1')) {
+            frozen = true;
+            return { stdout: 'HI0_CGROUP_FROZEN=1\n', stderr: '' };
+          }
+          if (script.includes('HI0_CGROUP_FROZEN=0')) {
+            frozen = false;
+            return { stdout: 'HI0_CGROUP_FROZEN=0\n', stderr: '' };
+          }
+        }
+        if (args[0] === '--export') {
+          assert.equal(running, false, 'distro must be terminated before wsl --export');
+          assert.equal(frozen, false, 'distro must not be cgroup-frozen during wsl --export');
+          if (args.includes('--vhd')) {
+            if (!vhdExportSupported) {
+              throw new Error('Invalid command line option: --vhd');
+            }
+            writeFileSync(args[2]!, 'vhdx-checkpoint-bytes', 'utf8');
+            return { stdout: '', stderr: '' };
+          }
+          writeFileSync(args[2]!, 'tar-checkpoint-bytes', 'utf8');
+          return { stdout: '', stderr: '' };
+        }
+        if (args[0] === '--import-in-place') {
+          assert.ok(existsSync(args[2]!), 'staged ext4.vhdx must exist before --import-in-place');
+          return { stdout: '', stderr: '' };
+        }
+        if (args[0] === '--import') {
+          mkdirSync(args[2]!, { recursive: true });
+          writeFileSync(join(args[2]!, 'ext4.vhdx'), 'restored-from-tar', 'utf8');
+          return { stdout: '', stderr: '' };
+        }
+        return { stdout: '', stderr: '' };
+      },
+      spawnWsl: () => {
+        running = true;
+        frozen = false;
+        guestHealthy = true;
+        const fakeProc = Object.assign(new EventEmitter(), {
+          exitCode: null,
+          pid: 62000,
+          stderr: new EventEmitter(),
+          kill: () => true,
+        });
+        return fakeProc as unknown as ReturnType<
+          NonNullable<NonNullable<ConstructorParameters<typeof WslVmDriver>[0]>['spawnWsl']>
+        >;
+      },
+    });
+    driver.applyNetworkEgressPolicy = async (policy) => ({
+      ok: true,
+      firewallActive: true,
+      mode: policy.mode,
+      allowedDomains: policy.allowedDomains,
+      appliedAt: Date.now(),
+    });
+
+    // 1. Pause (cgroup freeze) then createSnapshot -> must --terminate before --export --vhd
+    await driver.pause();
+    assert.equal(frozen, true);
+    wslCalls.length = 0;
+    const vhdxSnap = await driver.createSnapshot({ name: 'VHDX Checkpoint' });
+    assert.equal(vhdxSnap.artifactType, 'wsl-vhdx');
+    assert.equal(vhdxSnap.artifactRef, 'distro.vhdx');
+    const termIdx = wslCalls.findIndex((c) => c[0] === '--terminate');
+    const exportIdx = wslCalls.findIndex((c) => c[0] === '--export' && c.includes('--vhd'));
+    assert.ok(termIdx >= 0 && exportIdx > termIdx, 'must terminate before exporting VHDX');
+
+    // 2. When --vhd is unsupported, falls back automatically to distro.tar (wsl-tar)
+    vhdExportSupported = false;
+    running = true;
+    guestHealthy = true;
+    wslCalls.length = 0;
+    const tarSnap = await driver.createSnapshot({ name: 'Tar Fallback Checkpoint' });
+    assert.equal(tarSnap.artifactType, 'wsl-tar');
+    assert.equal(tarSnap.artifactRef, 'distro.tar');
+    assert.ok(wslCalls.some((c) => c[0] === '--export' && c.includes('--vhd')));
+    assert.ok(wslCalls.some((c) => c[0] === '--export' && !c.includes('--vhd')));
+
+    // 3. Restore wsl-vhdx checkpoint via --import-in-place
+    wslCalls.length = 0;
+    const restoredVhdx = await driver.restoreSnapshot(vhdxSnap.id);
+    assert.equal(restoredVhdx.vmRunning, true);
+    assert.ok(wslCalls.some((c) => c[0] === '--import-in-place'));
+    assert.equal(wslCalls.some((c) => c[0] === '--import'), false);
+    await driver.drainBackgroundWork();
+
+    // 4. Restore legacy wsl-tar checkpoint via --import ... --version 2
+    wslCalls.length = 0;
+    const restoredTar = await driver.restoreSnapshot(tarSnap.id);
+    assert.equal(restoredTar.vmRunning, true);
+    assert.ok(wslCalls.some((c) => c[0] === '--import' && c.includes('--version')));
+    assert.equal(wslCalls.some((c) => c[0] === '--import-in-place'), false);
+    await driver.drainBackgroundWork();
+  } finally {
+    await launcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('WslVmDriver: loadImageArchive and restoreSnapshot resolve before background retirement finishes, unregisterDistro drains it, and active state is protected', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-wsl-async-retire-'));
+  let running = true;
+  let guestHealthy = true;
+  let releaseUnregister!: () => void;
+  let unregisterGate = new Promise<void>((resolve) => {
+    releaseUnregister = resolve;
+  });
+  const unregisteredDistros: string[] = [];
+  const launcher = await startFakeGuestLauncher(() => guestHealthy);
+
+  try {
+    const driver: WslVmDriver = new WslVmDriver({
+      baseDataDir: dir,
+      launcherPort: launcher.port,
+      execWsl: async (args) => {
+        if (args[0] === '--status') return { stdout: 'Default Version: 2\n', stderr: '' };
+        if (args[0] === '--list' && args[1] === '--running') {
+          return { stdout: running ? `${driver.distroName}\n` : '', stderr: '' };
+        }
+        if (args[0] === '--list' && args[1] === '--quiet') {
+          return { stdout: `${driver.distroName}\nHi0Computer-1700000000000\n`, stderr: '' };
+        }
+        if (args[0] === '--terminate') {
+          if (args[1] === driver.distroName) {
+            running = false;
+            guestHealthy = false;
+          }
+          return { stdout: '', stderr: '' };
+        }
+        if (args[0] === '--unregister') {
+          await unregisterGate;
+          unregisteredDistros.push(args[1]!);
+          return { stdout: '', stderr: '' };
+        }
+        if (args[0] === '--export') {
+          writeFileSync(args[2]!, 'fake-vhdx-data', 'utf8');
+          return { stdout: '', stderr: '' };
+        }
+        if (args[0] === '--import' || args[0] === '--import-in-place') {
+          return { stdout: '', stderr: '' };
+        }
+        return { stdout: '', stderr: '' };
+      },
+      spawnWsl: () => {
+        running = true;
+        guestHealthy = true;
+        const fakeProc = Object.assign(new EventEmitter(), {
+          exitCode: null,
+          pid: 63000,
+          stderr: new EventEmitter(),
+          kill: () => true,
+        });
+        return fakeProc as unknown as ReturnType<
+          NonNullable<NonNullable<ConstructorParameters<typeof WslVmDriver>[0]>['spawnWsl']>
+        >;
+      },
+    });
+    driver.applyNetworkEgressPolicy = async (policy) => ({
+      ok: true,
+      firewallActive: true,
+      mode: policy.mode,
+      allowedDomains: policy.allowedDomains,
+      appliedAt: Date.now(),
+    });
+
+    const initialDistro = driver.distroName;
+    const initialDir = driver.wslInstallDir;
+    mkdirSync(initialDir, { recursive: true });
+    writeFileSync(join(initialDir, 'ext4.vhdx'), 'v1', 'utf8');
+
+    // 1. loadImageArchive resolves BEFORE blocked --unregister finishes
+    const archivePath = join(dir, 'upgrade.tar');
+    writeFileSync(archivePath, 'fake-tar', 'utf8');
+    await driver.loadImageArchive(archivePath);
+    const afterUpgradeDistro = driver.distroName;
+    assert.notEqual(afterUpgradeDistro, initialDistro);
+    assert.equal(
+      unregisteredDistros.length,
+      0,
+      'loadImageArchive must resolve before background --unregister finishes',
+    );
+    releaseUnregister();
+    await driver.drainBackgroundWork();
+    assert.ok(unregisteredDistros.includes(initialDistro));
+    assert.equal(existsSync(initialDir), false);
+    assert.equal(existsSync(driver.wslInstallDir), true);
+
+    // 2. restoreSnapshot resolves BEFORE blocked --unregister finishes
+    unregisterGate = new Promise<void>((resolve) => {
+      releaseUnregister = resolve;
+    });
+    unregisteredDistros.length = 0;
+    const snap = await driver.createSnapshot({ name: 'Async Commit Snap' });
+    const distroBeforeRestore = driver.distroName;
+    const restored = await driver.restoreSnapshot(snap.id);
+    assert.equal(restored.vmRunning, true);
+    assert.equal(
+      unregisteredDistros.length,
+      0,
+      'restoreSnapshot must resolve before background --unregister finishes',
+    );
+
+    // 3. unregisterDistro() drains in-flight background retirement before clearing managed dirs
+    let unregisterDone = false;
+    const unregPromise = driver.unregisterDistro().then(() => {
+      unregisterDone = true;
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(
+      unregisterDone,
+      false,
+      'unregisterDistro must wait for in-flight background retirement to drain',
+    );
+    releaseUnregister();
+    await unregPromise;
+    assert.equal(unregisterDone, true);
+    assert.ok(unregisteredDistros.includes(distroBeforeRestore));
+
+    // 4. Background retirement never deletes _activeDistroName or _activeInstallDir
+    const protectedDir = join(dir, 'wsl', 'Hi0Computer-protected');
+    mkdirSync(protectedDir, { recursive: true });
+    writeFileSync(join(protectedDir, 'ext4.vhdx'), 'protected-data', 'utf8');
+    const driverAny = driver as unknown as {
+      _activeDistroName: string;
+      _activeInstallDir: string;
+      retireOldDistrosAfterSwap: (staged: {
+        previousDistro: string;
+        previousInstallDir: string;
+        stagedDistro: string;
+        stagedInstallDir: string;
+        existingDistros: string[];
+        listSucceeded: boolean;
+      }) => Promise<void>;
+    };
+    driverAny._activeDistroName = 'Hi0Computer-protected';
+    driverAny._activeInstallDir = protectedDir;
+    unregisteredDistros.length = 0;
+    await driverAny.retireOldDistrosAfterSwap({
+      previousDistro: 'Hi0Computer-protected',
+      previousInstallDir: protectedDir,
+      stagedDistro: 'Hi0Computer-other',
+      stagedInstallDir: join(dir, 'wsl', 'Hi0Computer-other'),
+      existingDistros: ['Hi0Computer-protected'],
+      listSucceeded: true,
+    });
+    assert.equal(
+      unregisteredDistros.includes('Hi0Computer-protected'),
+      false,
+      'background retirement must never unregister the active distro',
+    );
+    assert.equal(
+      existsSync(protectedDir),
+      true,
+      'background retirement must never delete the active install directory',
+    );
+  } finally {
+    releaseUnregister();
     await launcher.close();
     rmSync(dir, { recursive: true, force: true });
   }
