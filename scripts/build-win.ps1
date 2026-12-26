@@ -11,7 +11,7 @@
   Skip Inno Setup installer build and only output dist\Hi0-win-<arch>\ + portable ZIP.
 
 .PARAMETER NodeVersion
-  Standalone Node.js version to embed (default: 22.15.0).
+  Standalone Node.js version to embed (default: 24.24.0).
 
 .PARAMETER SignFile
   Internal helper mode used by Inno Setup SignTool (/S) to Authenticode-sign a single file using
@@ -22,7 +22,7 @@ param(
   [ValidateSet('x64', 'arm64')]
   [string]$Arch = 'x64',
   [switch]$SkipInstaller,
-  [string]$NodeVersion = $(if ($env:HI0_NODE_VERSION) { $env:HI0_NODE_VERSION } else { '22.15.0' }),
+  [string]$NodeVersion = $(if ($env:HI0_NODE_VERSION) { $env:HI0_NODE_VERSION } else { '24.24.0' }),
   [string]$SignFile = ''
 )
 
@@ -33,6 +33,10 @@ if ($PSVersionTable.PSVersion.Major -ge 7) {
 }
 
 $PinnedNodeSha256 = @{
+  '24.24.0' = @{
+    'x64'   = '97cde0e6f2bfc44422cdb37ea507ca06f257b8bd70852ee532d44684e46561fc'
+    'arm64' = 'e182bd1026a6811c5ef22d8380dcc0bbb78006f752ee911f830f9b418e0da22f'
+  }
   '22.15.0' = @{
     'x64'   = '06067d4f0d463f90ed803d5eca5b039a05dec5d70fc7b7cc254803a59bd0e27c'
     'arm64' = '737cd7046d96575c2d6cd36e0355afba54b79296b0f403ef4b3b1b5852b10ab6'
@@ -536,9 +540,9 @@ $RuntimeNode = Join-Path $RuntimeDir 'node.exe'
 Invoke-NativeCommand -FilePath $RuntimeNode -ArgumentList @('-e', $PruneScript, $RuntimeDir) -Description 'Prune external pnpm links'
 
 # Verify embedded node.exe, staged cli.js/hi0-cli.js/stdio.js syntax, and real ESM dependency loading
-$NodeVerOut = Invoke-NativeCommand -FilePath $RuntimeNode -ArgumentList @('--version') -Description 'Bundled node.exe --version'
+Invoke-NativeCommand -FilePath $RuntimeNode -ArgumentList @('--version') -Description 'Bundled node.exe --version'
 $NodeRuntimeFlags = @()
-if ($NodeVerOut.Trim() -match '^v(20|21|22|23|24)\.') {
+if ($NodeVersion -match '^23\.') {
   $NodeRuntimeFlags += '--experimental-wasm-jspi'
 }
 Invoke-NativeCommand -FilePath $RuntimeNode -ArgumentList @('--check', (Join-Path $HubDest 'dist\cli.js')) -Description 'Syntax check wland-hub/dist/cli.js'
@@ -546,7 +550,7 @@ Invoke-NativeCommand -FilePath $RuntimeNode -ArgumentList @('--check', (Join-Pat
 Invoke-NativeCommand -FilePath $RuntimeNode -ArgumentList @('--check', (Join-Path $McpDest 'dist\stdio.js')) -Description 'Syntax check mcp-server/dist/stdio.js'
 $EsmVerifyScript = "const fs = require('node:fs'); const os = require('node:os'); const path = require('node:path'); const { pathToFileURL } = require('node:url'); (async () => { if (typeof WebAssembly.Suspending !== 'function') throw new Error('WebAssembly JSPI (WebAssembly.Suspending) is not enabled for libfx on Windows'); const [srv, , managed] = await Promise.all([import(pathToFileURL(process.argv[1]).href), import(pathToFileURL(process.argv[2]).href), import(pathToFileURL(process.argv[3]).href)]); const ok = await managed.smokeTestInteractiveHtmlApp('<!doctype html><html><body><canvas></canvas><script>1+1</script></body></html>'); if (!ok || !ok.ok) throw new Error('bundled smoke test failed'); const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'hi0-bundle-boot-')); try { const hub = await srv.createHubServer({ port: 0, workspaceDir: path.join(tmpRoot, 'workspace'), baseDataDir: path.join(tmpRoot, 'data'), consoleDistDir: process.argv[4] }); try { const res = await fetch(hub.url + '/api/health'); if (!res.ok) throw new Error('bundled Hub health ' + res.status); } finally { await hub.close(); } } finally { fs.rmSync(tmpRoot, { recursive: true, force: true }); } console.log('Runtime ESM imports, JSPI, sandbox smoke & real Hub boot verified'); })().catch((e) => { console.error(e); process.exit(1); });"
 Invoke-NativeCommand -FilePath $RuntimeNode -ArgumentList ($NodeRuntimeFlags + @('-e', $EsmVerifyScript, (Join-Path $HubDest 'dist\server.js'), (Join-Path $McpDest 'dist\index.js'), (Join-Path $HubDest 'node_modules\@hi0\managed-agent\dist\index.js'), (Join-Path $ConsoleParent 'dist'))) -Description 'Bundled runtime ESM dependency verification'
-Write-Information "Bundled self-contained runtime ($NodeVerOut) into $StageDir"
+Write-Information "Bundled self-contained runtime (v$NodeVersion) into $StageDir"
 
 # 6. Build Portable ZIP archive (prefer Windows built-in bsdtar for fast, junction-safe zipping)
 $DistDir = Join-Path $RootDir 'dist'

@@ -1278,15 +1278,15 @@ pub fn attach_hub_stdout_bridge<F>(
     });
 }
 
-/// Returns `true` when `node --version` output indicates a Node 20..24 runtime where V8 WebAssembly
-/// JSPI (`WebAssembly.Suspending`, required by `libfx` on `win32-x64`) is gated behind
-/// `--experimental-wasm-jspi`. Node 25+ enables JSPI unflagged and removes the CLI option.
+/// Returns `true` when `node --version` output indicates a Node 23 runtime where standardized V8
+/// WebAssembly JSPI (`WebAssembly.Suspending` + `WebAssembly.promising`, required by `libfx` on
+/// `win32-x64`) is gated behind `--experimental-wasm-jspi`. Node 24+ enables JSPI unflagged by default.
 pub fn parse_node_version_needs_jspi_flag(version_stdout: &str) -> bool {
     let trimmed = version_stdout.trim().trim_start_matches('v');
     let Some(major_str) = trimmed.split('.').next() else {
         return false;
     };
-    matches!(major_str.parse::<u32>(), Ok(20..=24))
+    matches!(major_str.parse::<u32>(), Ok(23))
 }
 
 #[cfg(windows)]
@@ -1617,9 +1617,8 @@ mod tests {
 
     #[test]
     fn detects_node_versions_requiring_experimental_wasm_jspi_flag() {
-        assert!(super::parse_node_version_needs_jspi_flag("v22.14.0\r\n"));
-        assert!(super::parse_node_version_needs_jspi_flag("v22.15.0\n"));
-        assert!(super::parse_node_version_needs_jspi_flag("v24.1.0"));
+        assert!(super::parse_node_version_needs_jspi_flag("v23.11.0\r\n"));
+        assert!(!super::parse_node_version_needs_jspi_flag("v24.24.0\n"));
         assert!(!super::parse_node_version_needs_jspi_flag("v25.0.0"));
         assert!(!super::parse_node_version_needs_jspi_flag("v26.15.0"));
         assert!(!super::parse_node_version_needs_jspi_flag(""));

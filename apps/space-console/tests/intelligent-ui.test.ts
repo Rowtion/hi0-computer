@@ -1167,15 +1167,33 @@ window.__widgetThemeHarnessReady = true;
     }
     if (chrome && chrome.exitCode === null) {
       await new Promise<void>((resolveExit) => {
-        const timer = setTimeout(resolveExit, 2000);
+        const timer = setTimeout(() => {
+          if (chrome && chrome.exitCode === null) {
+            try {
+              chrome.kill('SIGKILL');
+            } catch {
+              // ignore
+            }
+          }
+          resolveExit();
+        }, 1500);
         chrome!.once('exit', () => {
           clearTimeout(timer);
           resolveExit();
         });
-        chrome!.kill('SIGKILL');
+        try {
+          chrome!.kill('SIGTERM');
+        } catch {
+          clearTimeout(timer);
+          resolveExit();
+        }
       });
     }
     await vite.close();
-    rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    try {
+      rmSync(userDataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    } catch {
+      // Ignore transient Chromium helper cleanup race on temp profile dir
+    }
   }
 });
