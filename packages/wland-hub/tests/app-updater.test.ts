@@ -615,7 +615,7 @@ test('Hub HTTP endpoints expose update-status, update-download, and update-apply
   }
 });
 
-test('POST /api/system/update-download fails closed with HTTP 400 when an update public key is configured and manifest is unverified or forged, while staying compatible when unconfigured', async () => {
+test('POST /api/system/update-download fails closed with HTTP 400 whenever manifest is unverified or forged, including when HI0_UPDATE_PUBLIC_KEY is unset', async () => {
   const prevEnvKey = process.env.HI0_UPDATE_PUBLIC_KEY;
   const root = mkdtempSync(join(tmpdir(), 'hi0-hub-updater-failclosed-'));
   const targetApp = createFakeAppBundle(root, 'Hi0.app');
@@ -667,7 +667,7 @@ test('POST /api/system/update-download fails closed with HTTP 400 when an update
       };
     };
 
-    // Case 0: While no public key is configured in env or DEFAULT_UPDATE_PUBLIC_KEYS, remain compatible
+    // Case 0: Even when HI0_UPDATE_PUBLIC_KEY is unset, POST /api/system/update-download fails closed
     delete process.env.HI0_UPDATE_PUBLIC_KEY;
     const hubUnconfigured = await createHubServer({
       port: 0,
@@ -699,10 +699,45 @@ test('POST /api/system/update-download fails closed with HTTP 400 when an update
         },
         body: JSON.stringify({}),
       });
-      assert.equal(res.status, 200);
-      assert.equal(startDownloadCalls, 1);
+      assert.equal(res.status, 400);
+      const body = (await res.json()) as { ok: boolean; error?: string };
+      assert.equal(body.ok, false);
+      assert.match(body.error ?? '', /signature verification failed/i);
+      assert.equal(startDownloadCalls, 0);
     } finally {
       await hubUnconfigured.close();
+    }
+
+    // Case 0b: Real checkForHi0Update against forged manifest with HI0_UPDATE_PUBLIC_KEY unset also fails closed
+    clearUpdateCheckCache();
+    const hubUnconfiguredLive = await createHubServer({
+      port: 0,
+      appUpdater: updater,
+      checkForUpdate: (opts) =>
+        checkForHi0Update({
+          ...opts,
+          currentVersion: '0.4.0',
+          manifestUrl,
+          platform: 'darwin',
+          arch: 'arm64',
+        }),
+    });
+    try {
+      const res = await fetch(`http://127.0.0.1:${hubUnconfiguredLive.port}/api/system/update-download`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Hi0-Session-Token': hubUnconfiguredLive.sessionToken,
+        },
+        body: JSON.stringify({}),
+      });
+      assert.equal(res.status, 400);
+      const body = (await res.json()) as { ok: boolean; error?: string };
+      assert.equal(body.ok, false);
+      assert.match(body.error ?? '', /signature/i);
+      assert.equal(startDownloadCalls, 0);
+    } finally {
+      await hubUnconfiguredLive.close();
     }
 
     // Configure an Ed25519 public key so fail-closed enforcement is active

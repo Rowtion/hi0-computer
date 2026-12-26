@@ -331,12 +331,58 @@ test('pnpm release:manifest executes end-to-end with signing key and --require-s
   }
 });
 
-test('release workflow enforces --require-signature and verifies latest.json before publishing', () => {
+test('release workflow enforces --require-signature, pins HI0_UPDATE_PUBLIC_KEY in builds, and verifies DEFAULT_UPDATE_PUBLIC_KEYS parity before publishing', () => {
   const workflow = readFileSync(join(ROOT, '.github/workflows/release.yml'), 'utf8');
   assert.match(workflow, /SHOULD_PUBLISH:\s*\$\{\{\s*needs\.validate\.outputs\.should_publish\s*\}\}/);
   assert.match(workflow, /MANIFEST_ARGS\+=\(--require-signature\)/);
+  assert.match(workflow, /Verify pinned Ed25519 update public key in macOS bundle/);
+  assert.match(workflow, /Verify pinned Ed25519 update public key in Windows bundle/);
+  assert.match(workflow, /Verify pinned DEFAULT_UPDATE_PUBLIC_KEYS parity with signed latest\.json/);
   assert.match(workflow, /Verify latest\.json signature before publishing/);
+  const parityIdx = workflow.indexOf('Verify pinned DEFAULT_UPDATE_PUBLIC_KEYS parity with signed latest.json');
   const verifyIdx = workflow.indexOf('Verify latest.json signature before publishing');
   const publishIdx = workflow.indexOf('Create or update GitHub Release and upload assets');
-  assert.ok(verifyIdx > 0 && publishIdx > verifyIdx);
+  assert.ok(parityIdx > 0 && verifyIdx > parityIdx && publishIdx > verifyIdx);
+});
+
+test('pin-update-keys.mjs pins valid Ed25519 keys (including rotation lists and escaped PEM) and rejects invalid keys', async () => {
+  const pinScriptPath = join(ROOT, 'packages/wland-hub/scripts/pin-update-keys.mjs');
+  const mod = await import(pathToFileURL(pinScriptPath).href);
+  const tmpDir = mkdtempSync(join(tmpdir(), 'hi0-pin-keys-'));
+
+  try {
+    const outFile = join(tmpDir, 'pinned-update-keys.json');
+    const emptyRes = mod.writePinnedUpdateKeys({ outFile, rawPublicKey: '' });
+    assert.deepEqual(emptyRes.keys, []);
+    assert.deepEqual(JSON.parse(readFileSync(outFile, 'utf8')), { keys: [] });
+
+    const kp1 = generateUpdateSigningKeyPair();
+    const kp2 = generateUpdateSigningKeyPair();
+    const pem2 = createPublicKey(
+      createPrivateKey({ key: kp2.privateKeyPem, format: 'pem', type: 'pkcs8' }),
+    )
+      .export({ format: 'pem', type: 'spki' })
+      .toString()
+      .trim()
+      .replace(/\n/g, '\\n');
+
+    const rotatedRes = mod.writePinnedUpdateKeys({
+      outFile,
+      rawPublicKey: `${kp1.publicKeyBase64},${pem2}`,
+      requireKey: true,
+    });
+    assert.equal(rotatedRes.keys.length, 2);
+    const written = JSON.parse(readFileSync(outFile, 'utf8')) as { keys: string[] };
+    assert.equal(written.keys.length, 2);
+
+    assert.throws(
+      () => mod.writePinnedUpdateKeys({ outFile, rawPublicKey: '', requireKey: true }),
+      /require-key|HI0_UPDATE_PUBLIC_KEY/i,
+    );
+    assert.throws(
+      () => mod.writePinnedUpdateKeys({ outFile, rawPublicKey: 'not-a-valid-ed25519-key' }),
+    );
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

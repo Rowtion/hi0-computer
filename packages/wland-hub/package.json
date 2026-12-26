@@ -20,7 +20,7 @@
     }
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json && node scripts/build-mcp-app.mjs",
+    "build": "tsc -p tsconfig.json && node scripts/build-mcp-app.mjs && node scripts/pin-update-keys.mjs",
     "build:mcp-app": "node scripts/build-mcp-app.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.typecheck.json --noEmit && tsc -p tsconfig.mcp-app.json --noEmit",
     "test": "node scripts/run-tests.mjs",
