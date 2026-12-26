@@ -5440,3 +5440,746 @@ test('useLiveDuplexVoice early retry before getUserMedia synchronizes websocket 
       prevCancelAnimationFrame;
   }
 });
+
+test('useLiveDuplexVoice starts speaker sink in parallel with closing AudioContext and getUserMedia on standard WebSocket starts, drains audio early, deduplicates sink, and disposes cleanly on mic denial', async () => {
+  const { I18nProvider } = await import('../src/i18n');
+  const { useLiveDuplexVoice } = await import('../src/managed-agent/useLiveDuplexVoice');
+
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const prevNavigator = (globalThis as { navigator?: unknown }).navigator;
+  const prevWebSocket = (globalThis as { WebSocket?: unknown }).WebSocket;
+  const prevRtcPeerConnection = (globalThis as { RTCPeerConnection?: unknown }).RTCPeerConnection;
+  const prevDocument = (globalThis as { document?: unknown }).document;
+  const prevAudioWorkletNode = (globalThis as { AudioWorkletNode?: unknown }).AudioWorkletNode;
+  const prevCancelAnimationFrame = (globalThis as { cancelAnimationFrame?: unknown })
+    .cancelAnimationFrame;
+
+  const createDeferred = <T,>() => {
+    let resolve!: (value: T) => void;
+    let reject!: (err: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+
+  const waitFor = async (predicate: () => boolean, timeoutMs = 4_000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate()) {
+      if (Date.now() > deadline) {
+        throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
+      }
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  };
+
+  interface FakeWorkletNodeRecord {
+    disconnected: boolean;
+    messages: unknown[];
+    port: {
+      onmessage: ((ev: MessageEvent<{ type?: string; playing?: boolean }>) => void) | null;
+      postMessage: (msg: unknown) => void;
+    };
+  }
+
+  interface FakePcRecord {
+    closed: boolean;
+    connectionState: string;
+    iceConnectionState: string;
+  }
+
+  interface FakeAudioCtxRecord {
+    state: AudioContextState;
+    closed: boolean;
+    addModuleCalls: number;
+    mediaStreamSources: MediaStream[];
+  }
+
+  const activeHooks: Array<ReturnType<typeof useLiveDuplexVoice>> = [];
+
+  const setupHarness = (opts?: {
+    search?: string;
+    deferAddModule?: boolean;
+    deferCloseCtx?: boolean;
+    completeLoopback?: boolean;
+  }) => {
+    const events: string[] = [];
+    const sockets: Array<{
+      url: string;
+      readyState: number;
+      sent: unknown[];
+      simulateOpen: () => void;
+      simulateBinaryMessage: (buf: ArrayBuffer) => void;
+      getAudioDiags: () => Array<{ stage: string; detail?: string; atMs: number }>;
+    }> = [];
+    const audioContexts: FakeAudioCtxRecord[] = [];
+    const workletNodes: FakeWorkletNodeRecord[] = [];
+    const rtcPeerConnections: FakePcRecord[] = [];
+    let rafCalls = 0;
+    let getUserMediaCalls = 0;
+    let getUserMediaDeferred = createDeferred<MediaStream>();
+    let addModuleDeferred = createDeferred<void>();
+    let closeCtxDeferred = createDeferred<void>();
+    const diagEvents: Array<{ stage: string; detail?: string; atMs: number }> = [];
+
+    class FakeWebSocket {
+      static readonly CONNECTING = 0;
+      static readonly OPEN = 1;
+      static readonly CLOSING = 2;
+      static readonly CLOSED = 3;
+
+      url: string;
+      binaryType = 'blob';
+      readyState = FakeWebSocket.CONNECTING;
+      bufferedAmount = 0;
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onclose: (() => void) | null = null;
+      sent: unknown[] = [];
+
+      constructor(url: string) {
+        this.url = url;
+        sockets.push(this);
+      }
+
+      send(data: unknown) {
+        this.sent.push(data);
+        if (typeof data === 'string') {
+          try {
+            const parsed = JSON.parse(data) as { type?: string; stage?: string; detail?: string };
+            if (parsed.type === 'client.audio_diag' && typeof parsed.stage === 'string') {
+              diagEvents.push({
+                stage: parsed.stage,
+                detail: parsed.detail,
+                atMs: performance.now(),
+              });
+            }
+          } catch {
+            // Ignore non-JSON
+          }
+        }
+      }
+
+      close() {
+        this.readyState = FakeWebSocket.CLOSED;
+      }
+
+      simulateOpen() {
+        this.readyState = FakeWebSocket.OPEN;
+        this.onopen?.();
+      }
+
+      simulateBinaryMessage(buf: ArrayBuffer) {
+        this.onmessage?.({ data: buf } as MessageEvent);
+      }
+
+      getAudioDiags() {
+        return diagEvents;
+      }
+    }
+
+    class FakeAudioWorkletNode {
+      readonly record: FakeWorkletNodeRecord;
+      readonly port: FakeWorkletNodeRecord['port'];
+
+      constructor() {
+        const messages: unknown[] = [];
+        const port: FakeWorkletNodeRecord['port'] = {
+          onmessage: null,
+          postMessage: (msg: unknown) => {
+            messages.push(msg);
+          },
+        };
+        this.port = port;
+        this.record = {
+          disconnected: false,
+          messages,
+          port,
+        };
+        workletNodes.push(this.record);
+      }
+
+      connect() {
+        return undefined;
+      }
+
+      disconnect() {
+        this.record.disconnected = true;
+      }
+    }
+
+    class FakeAudioContext {
+      sampleRate = 48_000;
+      currentTime = 1.0;
+      destination = {};
+      onstatechange: (() => void) | null = null;
+      readonly record: FakeAudioCtxRecord;
+      readonly audioWorklet: { addModule: (url: string) => Promise<void> };
+
+      constructor() {
+        const rec: FakeAudioCtxRecord = {
+          state: 'running',
+          closed: false,
+          addModuleCalls: 0,
+          mediaStreamSources: [],
+        };
+        this.record = rec;
+        audioContexts.push(rec);
+        this.audioWorklet = {
+          addModule: (url: string) => {
+            if (url.includes('live-pcm-player')) {
+              rec.addModuleCalls += 1;
+              events.push('sink_addModule_called');
+              if (opts?.deferAddModule) {
+                return addModuleDeferred.promise;
+              }
+            }
+            return Promise.resolve();
+          },
+        };
+      }
+
+      get state(): AudioContextState {
+        return this.record.state;
+      }
+
+      resume() {
+        if (this.record.state !== 'closed') {
+          this.record.state = 'running';
+        }
+        return Promise.resolve();
+      }
+
+      close() {
+        this.record.state = 'closed';
+        this.record.closed = true;
+        if (opts?.deferCloseCtx) {
+          events.push('ctx_close_started');
+          return closeCtxDeferred.promise;
+        }
+        return Promise.resolve();
+      }
+
+      createGain() {
+        return {
+          gain: {
+            value: 1,
+            setValueAtTime: () => undefined,
+            setTargetAtTime: () => undefined,
+            linearRampToValueAtTime: () => undefined,
+            exponentialRampToValueAtTime: () => undefined,
+          },
+          connect: () => undefined,
+          disconnect: () => undefined,
+        };
+      }
+
+      createAnalyser() {
+        return {
+          fftSize: 256,
+          smoothingTimeConstant: 0.5,
+          connect: () => undefined,
+          disconnect: () => undefined,
+          getFloatTimeDomainData: () => undefined,
+        };
+      }
+
+      createMediaStreamSource(stream: MediaStream) {
+        this.record.mediaStreamSources.push(stream);
+        return {
+          connect: () => undefined,
+          disconnect: () => undefined,
+        };
+      }
+
+      createScriptProcessor() {
+        return {
+          onaudioprocess: null,
+          connect: () => undefined,
+          disconnect: () => undefined,
+        };
+      }
+
+      createMediaStreamDestination() {
+        const fakeTrack = { kind: 'audio', stop: () => undefined };
+        return {
+          stream: {
+            getTracks: () => [fakeTrack],
+            getAudioTracks: () => [fakeTrack],
+          },
+          connect: () => undefined,
+          disconnect: () => undefined,
+        };
+      }
+
+      createBuffer(channels: number, length: number, sampleRate: number) {
+        const data = new Float32Array(length);
+        return {
+          numberOfChannels: channels,
+          length,
+          sampleRate,
+          duration: length / sampleRate,
+          getChannelData: () => data,
+        };
+      }
+
+      createBufferSource() {
+        return {
+          buffer: null,
+          onended: null,
+          connect: () => undefined,
+          disconnect: () => undefined,
+          start: () => undefined,
+          stop: () => undefined,
+        };
+      }
+
+      createOscillator() {
+        return {
+          type: 'sine',
+          frequency: { setValueAtTime: () => undefined, exponentialRampToValueAtTime: () => undefined },
+          connect: () => undefined,
+          start: () => undefined,
+          stop: () => undefined,
+        };
+      }
+    }
+
+    const pcInstances: FakeRTCPeerConnection[] = [];
+    class FakeRTCPeerConnection {
+      readonly record: FakePcRecord;
+      localDescription: RTCSessionDescriptionInit | null = null;
+      remoteDescription: RTCSessionDescriptionInit | null = null;
+      onicecandidate: ((ev: RTCPeerConnectionIceEvent) => void) | null = null;
+      ontrack: ((ev: RTCTrackEvent) => void) | null = null;
+      oniceconnectionstatechange: (() => void) | null = null;
+      onconnectionstatechange: (() => void) | null = null;
+      private addedTrack: MediaStreamTrack | null = null;
+      private addedStream: MediaStream | null = null;
+
+      constructor() {
+        this.record = {
+          closed: false,
+          connectionState: 'new',
+          iceConnectionState: 'new',
+        };
+        rtcPeerConnections.push(this.record);
+        pcInstances.push(this);
+      }
+
+      get connectionState() {
+        return this.record.connectionState;
+      }
+      get iceConnectionState() {
+        return this.record.iceConnectionState;
+      }
+
+      addTrack(track: MediaStreamTrack, stream: MediaStream) {
+        this.addedTrack = track;
+        this.addedStream = stream;
+        return {};
+      }
+      addTransceiver() {
+        return {};
+      }
+      createDataChannel(label: string) {
+        return {
+          label,
+          readyState: 'connecting',
+          onopen: null,
+          onmessage: null,
+          onerror: null,
+          onclose: null,
+          send: () => undefined,
+          close: () => undefined,
+        };
+      }
+      async createOffer() {
+        return { type: 'offer' as const, sdp: 'v=0\r\n' };
+      }
+      async createAnswer() {
+        return { type: 'answer' as const, sdp: 'v=0\r\n' };
+      }
+      async setLocalDescription(desc: RTCSessionDescriptionInit) {
+        this.localDescription = desc;
+      }
+      async setRemoteDescription(desc: RTCSessionDescriptionInit) {
+        this.remoteDescription = desc;
+        if (opts?.completeLoopback && desc.type === 'answer') {
+          const peer = pcInstances[pcInstances.length - 1];
+          queueMicrotask(() => {
+            if (this.record.closed || peer?.record.closed) return;
+            this.record.iceConnectionState = 'connected';
+            this.record.connectionState = 'connected';
+            if (peer) {
+              peer.record.iceConnectionState = 'connected';
+              peer.record.connectionState = 'connected';
+              peer.ontrack?.({
+                track: this.addedTrack ?? ({ kind: 'audio' } as MediaStreamTrack),
+                streams: this.addedStream ? [this.addedStream] : [],
+              } as unknown as RTCTrackEvent);
+              peer.oniceconnectionstatechange?.();
+            }
+            this.oniceconnectionstatechange?.();
+          });
+        }
+      }
+      async addIceCandidate() {
+        return undefined;
+      }
+      close() {
+        this.record.closed = true;
+        this.record.connectionState = 'closed';
+        this.record.iceConnectionState = 'closed';
+      }
+    }
+
+    const storage = new Map<string, string>();
+    const fakeLocalStorage = {
+      getItem: (k: string) => storage.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        storage.set(k, v);
+      },
+      removeItem: (k: string) => {
+        storage.delete(k);
+      },
+    };
+
+    (globalThis as { WebSocket?: unknown }).WebSocket = FakeWebSocket;
+    (globalThis as { RTCPeerConnection?: unknown }).RTCPeerConnection = FakeRTCPeerConnection;
+    (globalThis as { AudioWorkletNode?: unknown }).AudioWorkletNode = FakeAudioWorkletNode;
+    (globalThis as { document?: unknown }).document = {
+      body: { appendChild: () => undefined },
+      createElement: () => ({
+        autoplay: false,
+        playsInline: false,
+        muted: false,
+        volume: 1,
+        srcObject: null,
+        style: {},
+        setAttribute: () => undefined,
+        addEventListener: () => undefined,
+        removeEventListener: () => undefined,
+        play: () => Promise.resolve(),
+        pause: () => undefined,
+        remove: () => undefined,
+      }),
+    };
+    const fakeCancelRaf = () => undefined;
+    (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame = fakeCancelRaf;
+    (globalThis as { window?: unknown }).window = {
+      location: { origin: 'http://127.0.0.1:17788', search: opts?.search ?? '' },
+      localStorage: fakeLocalStorage,
+      AudioContext: FakeAudioContext,
+      requestAnimationFrame: () => {
+        rafCalls += 1;
+        return rafCalls;
+      },
+      cancelAnimationFrame: fakeCancelRaf,
+    };
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      writable: true,
+      value: {
+        mediaDevices: {
+          getUserMedia: () => {
+            getUserMediaCalls += 1;
+            events.push('getUserMedia_called');
+            return getUserMediaDeferred.promise;
+          },
+          addEventListener: () => undefined,
+          removeEventListener: () => undefined,
+        },
+      },
+    });
+
+    let capturedHook: ReturnType<typeof useLiveDuplexVoice> | null = null;
+    function Harness() {
+      capturedHook = useLiveDuplexVoice({ sessionId: 'msess_parallel_sink', configured: true });
+      return null;
+    }
+    renderToStaticMarkup(React.createElement(I18nProvider, null, React.createElement(Harness)));
+    assert.ok(capturedHook, 'useLiveDuplexVoice harness must capture hook result');
+    activeHooks.push(capturedHook);
+
+    const createMockStream = () => {
+      let stopped = false;
+      const track = {
+        kind: 'audio',
+        enabled: true,
+        readyState: 'live',
+        onended: null as (() => void) | null,
+        stop: () => {
+          stopped = true;
+          track.readyState = 'ended';
+        },
+      };
+      const stream = {
+        getTracks: () => [track],
+        getAudioTracks: () => [track],
+      } as unknown as MediaStream;
+      return { stream, isStopped: () => stopped };
+    };
+
+    return {
+      hook: capturedHook as ReturnType<typeof useLiveDuplexVoice>,
+      events,
+      sockets,
+      audioContexts,
+      workletNodes,
+      rtcPeerConnections,
+      diagEvents,
+      getRafCalls: () => rafCalls,
+      getUserMediaCalls: () => getUserMediaCalls,
+      resolveMic: (s: MediaStream) => {
+        events.push('getUserMedia_resolved');
+        getUserMediaDeferred.resolve(s);
+      },
+      rejectMic: (err: unknown) => {
+        events.push('getUserMedia_rejected');
+        getUserMediaDeferred.reject(err);
+      },
+      resolveAddModule: () => addModuleDeferred.resolve(),
+      resolveCloseCtx: () => closeCtxDeferred.resolve(),
+      resetMicDeferred: () => {
+        getUserMediaDeferred = createDeferred<MediaStream>();
+      },
+      createMockStream,
+    };
+  };
+
+  try {
+    // 1. Standard WebSocket start runs LoopbackWebRtcPcmSink.init() BEFORE closingAudioCtxPromiseRef and getUserMedia settle,
+    //    drains server audio early while mic acquisition is pending, starts vocal meter on active playback,
+    //    and reuses the same sink when getUserMedia resolves.
+    {
+      const env = setupHarness({ completeLoopback: true, deferCloseCtx: true });
+      // Seed a previous session with a pending close so closingAudioCtxPromiseRef is non-null on restart
+      const firstStart = env.hook.start();
+      const firstMic = env.createMockStream();
+      env.resolveMic(firstMic.stream);
+      await firstStart;
+      env.hook.stop(); // Schedules stop chime & closingAudioCtxRef
+
+      // Reset deferred mic for the second standard WebSocket start
+      env.resetMicDeferred();
+      env.events.length = 0;
+      env.diagEvents.length = 0;
+      const prevAddModules = env.audioContexts.reduce((n, c) => n + c.addModuleCalls, 0);
+      const prevWorklets = env.workletNodes.length;
+      const prevPcs = env.rtcPeerConnections.length;
+      const prevRafs = env.getRafCalls();
+
+      const startAtMs = performance.now();
+      const startPromise = env.hook.start();
+
+      // Sink init MUST begin BEFORE closingAudioCtxPromiseRef resolves and BEFORE getUserMedia is even called
+      await waitFor(
+        () => env.audioContexts.reduce((n, c) => n + c.addModuleCalls, 0) === prevAddModules + 1,
+        1_000,
+      );
+      assert.equal(
+        env.events.indexOf('sink_addModule_called') >= 0,
+        true,
+        'LoopbackWebRtcPcmSink.init() must start immediately on standard WebSocket start',
+      );
+      assert.equal(
+        env.events.includes('getUserMedia_called'),
+        false,
+        'LoopbackWebRtcPcmSink.init() must start before closingAudioCtxPromiseRef finishes and before getUserMedia is called',
+      );
+
+      // Open the new WebSocket and let the speaker sink finish while getUserMedia is still pending
+      const ws = env.sockets[env.sockets.length - 1]!;
+      ws.simulateOpen();
+
+      await waitFor(
+        () => env.diagEvents.some((d) => d.stage === 'fallback_init'),
+        1_500,
+      );
+      const fallbackInitDiag = env.diagEvents.find((d) => d.stage === 'fallback_init')!;
+      assert.match(fallbackInitDiag.detail ?? '', /reason=preferred_websocket/);
+      assert.equal(
+        env.getRafCalls(),
+        prevRafs,
+        'Vocal meter must NOT start before active audio playback or microphone capture is ready',
+      );
+
+      // Incoming server PCM drains immediately before getUserMedia settles
+      const pcmChunk = new Int16Array([1600, -1600, 2000, -2000, 1200, -1200]).buffer;
+      ws.simulateBinaryMessage(pcmChunk);
+      await waitFor(
+        () => env.diagEvents.some((d) => d.stage === 'first_audio_out'),
+        1_000,
+      );
+      const firstAudioDiag = env.diagEvents.find((d) => d.stage === 'first_audio_out')!;
+      const workletNode = env.workletNodes[prevWorklets];
+      assert.ok(workletNode, 'AudioWorkletNode must be created for the parallel speaker sink');
+      assert.ok(
+        workletNode.messages.some((m) => (m as { type?: string })?.type === 'pcm'),
+        'Server PCM chunk must drain into AudioWorkletNode without waiting for getUserMedia',
+      );
+
+      // Active playback starts vocal meter immediately
+      workletNode.port.onmessage?.({ data: { type: 'state', playing: true } } as MessageEvent<{
+        type?: string;
+        playing?: boolean;
+      }>);
+      assert.ok(
+        env.getRafCalls() > prevRafs,
+        'Vocal meter must start once active audio playback begins',
+      );
+
+      // Simulate realistic 120ms getUserMedia latency after releasing previous AudioContext close
+      env.resolveCloseCtx();
+      await new Promise((r) => setTimeout(r, 120));
+      const micResolvedAtMs = performance.now();
+      const secondMic = env.createMockStream();
+      env.resolveMic(secondMic.stream);
+      await startPromise;
+
+      assert.ok(
+        firstAudioDiag.atMs - startAtMs < micResolvedAtMs - startAtMs,
+        'first_audio_out diagnostic must fire before getUserMedia resolves on default WebSocket start',
+      );
+      assert.equal(
+        env.audioContexts.reduce((n, c) => n + c.addModuleCalls, 0),
+        prevAddModules + 1,
+        'finishWebSocketStartup must reuse the in-flight fallbackActivationPromise without creating a second LoopbackWebRtcPcmSink',
+      );
+      assert.equal(
+        env.rtcPeerConnections.length,
+        prevPcs + 2,
+        'Must only create a single loopback RTCPeerConnection pair for the session',
+      );
+      const activeCtx = env.audioContexts[env.audioContexts.length - 1]!;
+      assert.deepEqual(
+        activeCtx.mediaStreamSources,
+        [secondMic.stream],
+        'Microphone stream must be attached to the existing fallback AudioContext once getUserMedia resolves',
+      );
+
+      env.hook.stop();
+      assert.equal(secondMic.isStopped(), true);
+    }
+
+    // 2. Non-bootstrap getUserMedia rejection while LoopbackWebRtcPcmSink.init() is STILL IN FLIGHT:
+    //    releaseAllResources() must cancel and dispose pending sink with zero leaked AudioWorkletNode, RTCPeerConnection, or AudioContext.
+    {
+      const env = setupHarness({ deferAddModule: true, completeLoopback: false });
+      const startPromise = env.hook.start();
+
+      await waitFor(
+        () => env.audioContexts.some((c) => c.addModuleCalls === 1) && env.rtcPeerConnections.length === 2,
+        1_000,
+      );
+
+      env.rejectMic(Object.assign(new Error('Permission denied'), { name: 'NotAllowedError' }));
+      await startPromise;
+
+      // Resolve deferred addModule after rejection to ensure late worklet completion does not leak a node
+      env.resolveAddModule();
+      await new Promise((r) => setTimeout(r, 25));
+
+      assert.equal(
+        env.workletNodes.length,
+        0,
+        'Late-resolving audioWorklet.addModule must not construct an AudioWorkletNode after disposal',
+      );
+      assert.ok(
+        env.rtcPeerConnections.every((pc) => pc.closed),
+        'All in-flight loopback RTCPeerConnections must be closed after getUserMedia rejection',
+      );
+      assert.ok(
+        env.audioContexts.every((ctx) => ctx.closed),
+        'AudioContext must be closed after non-bootstrap getUserMedia rejection',
+      );
+      assert.equal(
+        env.getRafCalls(),
+        0,
+        'Vocal meter must not start when getUserMedia rejects before playback',
+      );
+    }
+
+    // 3. Non-bootstrap getUserMedia rejection AFTER LoopbackWebRtcPcmSink.init() completed:
+    //    releaseAllResources() must dispose completed AudioWorkletNode, RTCPeerConnections, and AudioContext.
+    {
+      const env = setupHarness({ completeLoopback: true });
+      const startPromise = env.hook.start();
+      env.sockets[0]!.simulateOpen();
+
+      await waitFor(() => env.diagEvents.some((d) => d.stage === 'fallback_init'), 1_500);
+      assert.equal(env.workletNodes.length, 1);
+      assert.equal(env.rtcPeerConnections.length, 2);
+
+      env.rejectMic(Object.assign(new Error('Permission denied'), { name: 'NotAllowedError' }));
+      await startPromise;
+
+      assert.equal(
+        env.workletNodes[0]!.disconnected,
+        true,
+        'Completed AudioWorkletNode must be disconnected after getUserMedia rejection',
+      );
+      assert.ok(
+        env.rtcPeerConnections.every((pc) => pc.closed),
+        'Completed loopback RTCPeerConnections must be closed after getUserMedia rejection',
+      );
+      assert.ok(
+        env.audioContexts.every((ctx) => ctx.closed),
+        'AudioContext must be closed after non-bootstrap getUserMedia rejection',
+      );
+    }
+
+    // 4. Silent start skips audio sink setup and microphone prompt; explicit WebRTC primary skips eager WebSocket sink setup.
+    {
+      const silentEnv = setupHarness({ completeLoopback: true });
+      await silentEnv.hook.start(undefined, { silent: true });
+      assert.equal(silentEnv.sockets.length, 1);
+      assert.equal(silentEnv.getUserMediaCalls(), 0, 'Silent start must not call getUserMedia');
+      assert.equal(
+        silentEnv.audioContexts.length,
+        0,
+        'Silent start must not create AudioContext or speaker sink',
+      );
+      silentEnv.hook.stop();
+
+      const webrtcEnv = setupHarness({ search: '?liveTransport=webrtc', completeLoopback: true });
+      const webrtcStart = webrtcEnv.hook.start();
+      assert.equal(webrtcEnv.sockets.length, 1);
+      assert.match(webrtcEnv.sockets[0]!.url, /transport=webrtc/);
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(
+        webrtcEnv.audioContexts.reduce((n, c) => n + c.addModuleCalls, 0),
+        0,
+        'Explicit WebRTC primary start must not eagerly initialize WebSocket speaker sink',
+      );
+      webrtcEnv.hook.stop();
+      webrtcEnv.rejectMic(new Error('cancelled'));
+      await webrtcStart;
+    }
+  } finally {
+    for (const h of activeHooks) {
+      try {
+        h.stop();
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+    (globalThis as { window?: unknown }).window = prevWindow;
+    if (prevNavigator !== undefined) {
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        writable: true,
+        value: prevNavigator,
+      });
+    }
+    (globalThis as { WebSocket?: unknown }).WebSocket = prevWebSocket;
+    (globalThis as { RTCPeerConnection?: unknown }).RTCPeerConnection = prevRtcPeerConnection;
+    (globalThis as { document?: unknown }).document = prevDocument;
+    (globalThis as { AudioWorkletNode?: unknown }).AudioWorkletNode = prevAudioWorkletNode;
+    (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame =
+      prevCancelAnimationFrame;
+  }
+});

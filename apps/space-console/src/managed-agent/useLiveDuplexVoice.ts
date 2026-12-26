@@ -874,6 +874,7 @@ export function useLiveDuplexVoice(
   // Automatic WebSocket + Local WebRTC Loopback AEC3 fallback refs
   const fallbackCtxRef = useRef<AudioContext | null>(null);
   const fallbackSinkRef = useRef<LoopbackWebRtcPcmSink | null>(null);
+  const pendingFallbackSinkRef = useRef<LoopbackWebRtcPcmSink | null>(null);
   const closingAudioCtxRef = useRef<{
     ctx: AudioContext;
     timer: ReturnType<typeof setTimeout>;
@@ -1356,6 +1357,15 @@ export function useLiveDuplexVoice(
         micSourceRef.current = null;
       }
 
+      if (pendingFallbackSinkRef.current) {
+        try {
+          pendingFallbackSinkRef.current.dispose();
+        } catch {
+          // Ignore
+        }
+        pendingFallbackSinkRef.current = null;
+      }
+
       if (fallbackSinkRef.current) {
         try {
           fallbackSinkRef.current.dispose();
@@ -1644,10 +1654,11 @@ export function useLiveDuplexVoice(
 
       // First-boot awakening (`isBootstrapStart`) uses direct TCP/TLS WebSocket + unlocked WebAudio
       // playback so TUN/Fake-IP proxies never stall 4s on UDP STUN/ICE and greeting audio plays immediately.
+      const preferredTransport = resolvePreferredLiveTransport();
       const useWebRtcPrimary =
         !isSilentStart &&
         !isBootstrapStart &&
-        resolvePreferredLiveTransport() === 'webrtc' &&
+        preferredTransport === 'webrtc' &&
         typeof RTCPeerConnection === 'function';
       transportModeRef.current = useWebRtcPrimary ? 'webrtc' : 'websocket';
 
@@ -1738,6 +1749,7 @@ export function useLiveDuplexVoice(
       };
 
       let fallbackActivated = false;
+      let micAcquisitionPending = !isSilentStart;
       let meterLoopStarted = false;
       let openLiveWebSocket!: (transportForAttempt: LiveVoiceTransportMode) => WebSocket;
 
@@ -2007,7 +2019,10 @@ export function useLiveDuplexVoice(
         }
 
         const stream = mediaStreamRef.current;
-        if (!AudioCtxCtor || (!stream && !bootstrapActiveRef.current)) {
+        if (
+          !AudioCtxCtor ||
+          (!micAcquisitionPending && (!stream && !bootstrapActiveRef.current))
+        ) {
           reportTerminalTransportError(
             'webaudio_unavailable',
             'WebAudio fallback is unavailable in this environment.',
@@ -2066,7 +2081,12 @@ export function useLiveDuplexVoice(
         const sink = new LoopbackWebRtcPcmSink({
           audioCtx: ctx,
           initialVolume: readPersistedLiveVoiceVolume(),
-          onPlaybackActiveChange: handlePlaybackActiveTransition,
+          onPlaybackActiveChange: (active) => {
+            if (active) {
+              ensureVocalMeterStarted();
+            }
+            handlePlaybackActiveTransition(active);
+          },
           onPlaybackBlockedChange: (blocked, err) => {
             if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
             if (!blocked && fallbackSinkRef.current !== null && fallbackSinkRef.current !== sink) {
@@ -2086,7 +2106,11 @@ export function useLiveDuplexVoice(
             }
           },
         });
+        pendingFallbackSinkRef.current = sink;
         const route = await sink.init();
+        if (pendingFallbackSinkRef.current === sink) {
+          pendingFallbackSinkRef.current = null;
+        }
         if (startEpochRef.current !== myEpoch || !mountedRef.current) {
           sink.dispose();
           return;
@@ -2775,12 +2799,21 @@ export function useLiveDuplexVoice(
         return;
       }
 
-      // In first-boot awakening (`isBootstrapStart`), initialize speaker playback + vocal RMS meter
-      // immediately at t=0ms BEFORE awaiting `getUserMedia` so the greeting plays out loud and the
-      // Spirit Orb pulses with voice energy even while a browser mic permission prompt is open.
-      if (isBootstrapStart && !useWebRtcPrimary) {
-        ensureVocalMeterStarted();
-        void activateWebSocketFallback('bootstrap_immediate_output', false);
+      if (!useWebRtcPrimary) {
+        if (isBootstrapStart) {
+          // In first-boot awakening (`isBootstrapStart`), initialize speaker playback + vocal RMS meter
+          // immediately at t=0ms BEFORE awaiting `getUserMedia` so the greeting plays out loud and the
+          // Spirit Orb pulses with voice energy even while a browser mic permission prompt is open.
+          ensureVocalMeterStarted();
+          void activateWebSocketFallback('bootstrap_immediate_output', false);
+        } else {
+          // On standard WebSocket starts, initialize the speaker output sink immediately in parallel
+          // with previous AudioContext teardown and `getUserMedia()` so first audio drains without waiting.
+          void activateWebSocketFallback(
+            preferredTransport === 'websocket' ? 'preferred_websocket' : 'webrtc_unsupported',
+            false,
+          );
+        }
       }
 
       // Wait briefly for any previous AudioContext.close() to settle before calling getUserMedia()
@@ -2843,6 +2876,8 @@ export function useLiveDuplexVoice(
         setErrorCode(nextCode);
         setError(resolveLiveVoiceErrorMessage(nextCode));
         return;
+      } finally {
+        micAcquisitionPending = false;
       }
 
       if (
@@ -3117,7 +3152,7 @@ export function useLiveDuplexVoice(
         await finishWebSocketStartup(
           useWebRtcPrimary
             ? 'early_ws_retry_fallback'
-            : resolvePreferredLiveTransport() === 'websocket'
+            : preferredTransport === 'websocket'
               ? 'preferred_websocket'
               : 'webrtc_unsupported',
         );
