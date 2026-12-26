@@ -267,6 +267,22 @@ def connect_guest_loopback(port_num: int, timeout: float = 3.0) -> socket.socket
     raise last_err
 
 
+def _resolve_dev_ports_symbol(name: str):
+    gl_mod = sys.modules.get("guest_launcher")
+    if gl_mod is not None and name in gl_mod.__dict__:
+        return gl_mod.__dict__[name]
+    from hi0_guest import dev_ports
+
+    return getattr(dev_ports, name)
+
+
+def _resolve_connect_guest_loopback():
+    gl_mod = sys.modules.get("guest_launcher")
+    if gl_mod is not None and "_connect_guest_loopback" in gl_mod.__dict__:
+        return gl_mod.__dict__["_connect_guest_loopback"]
+    return connect_guest_loopback
+
+
 def start_shutdown_fd_watcher(
     fd_num: int, server: socketserver.BaseServer
 ) -> threading.Thread:
@@ -619,6 +635,90 @@ class LiteHTTPRequestHandler(socketserver.StreamRequestHandler):
             )
             return False
         return True
+
+    def _read_bounded_body(self) -> tuple[bytes | None, str | None, int]:
+        if (self.headers.get("Transfer-Encoding") or "").strip():
+            self.close_connection = True
+            return None, "Transfer-Encoding is not supported", 501
+        raw_len = (self.headers.get("Content-Length") or "").strip()
+        if not raw_len:
+            return None, None, 200
+        try:
+            length = int(raw_len)
+        except ValueError:
+            self.close_connection = True
+            return None, "Invalid Content-Length header", 400
+        if length < 0:
+            self.close_connection = True
+            return None, "Invalid Content-Length header", 400
+        if length > MAX_JSON_BODY_BYTES:
+            self.close_connection = True
+            return (
+                None,
+                f"Request body too large (max {MAX_JSON_BODY_BYTES} bytes)",
+                413,
+            )
+        if length == 0:
+            return b"", None, 200
+        try:
+            raw = self.rfile.read(length)
+        except TimeoutError:
+            self.close_connection = True
+            return None, "Request body read timed out", 408
+        if len(raw) < length:
+            self.close_connection = True
+            return None, "Incomplete request body", 400
+        return raw, None, 200
+
+    def do_CONNECT(self) -> None:
+        """Loopback-only TCP tunnel (`CONNECT /dev/tunnel/<port>` or `CONNECT 127.0.0.1:<port>`)
+        allowing host wland-hub to proxy any guest dev server (HTTP, WebSocket HMR, DB)
+        over the existing launcherPort without container restarts."""
+        if not self._authorize_request(is_connect=True):
+            return
+        raw_target = (self.path or "").strip()
+        port_num: int | None = None
+        if raw_target.startswith("/dev/tunnel/"):
+            raw_port = (
+                raw_target[len("/dev/tunnel/") :]
+                .split("/", 1)[0]
+                .split("?", 1)[0]
+                .strip()
+            )
+            if raw_port.isdigit():
+                port_num = int(raw_port)
+        elif ":" in raw_target:
+            host_part, _, port_part = raw_target.rpartition(":")
+            if host_part in ("127.0.0.1", "localhost", "[::1]") and port_part.isdigit():
+                port_num = int(port_part)
+
+        if port_num is None or not _resolve_dev_ports_symbol("_is_allowed_dev_port")(
+            port_num
+        ):
+            self.close_connection = True
+            self.send_error(403, "Forbidden tunnel target")
+            return
+
+        upstream: socket.socket | None = None
+        try:
+            upstream = _resolve_connect_guest_loopback()(port_num)
+        except OSError as err:
+            self.close_connection = True
+            self.send_error(502, f"Cannot reach guest port {port_num}: {err}")
+            return
+
+        client_sock = self.connection
+        try:
+            with contextlib.suppress(OSError):
+                client_sock.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                client_sock.settimeout(None)
+                _resolve_dev_ports_symbol("_relay_bidirectional_sockets")(
+                    client_sock, upstream
+                )
+        finally:
+            with contextlib.suppress(OSError):
+                upstream.close()
+            self.close_connection = True
 
 
 class ThreadingHTTPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
