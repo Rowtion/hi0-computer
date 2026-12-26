@@ -33,7 +33,7 @@ import {
   type GuestExecSpec,
   type GuestPythonSpawnOptions,
   type GuestRootSpawnOptions,
-  type RuntimeSnapshotRestoreTransaction,
+  type PreparedRuntimeSnapshotRestore,
   type VmDriverOptions,
   type VmSnapshotArtifactType,
   type VmSnapshotInfo,
@@ -1924,10 +1924,10 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     };
   }
 
-  protected async restoreRuntimeSnapshotUnlocked(
+  protected async prepareRuntimeSnapshotRestoreUnlocked(
     manifest: VmSnapshotInfo,
     snapshotDir: string,
-  ): Promise<RuntimeSnapshotRestoreTransaction> {
+  ): Promise<PreparedRuntimeSnapshotRestore> {
     const archivePath = join(snapshotDir, manifest.artifactRef);
     if (!existsSync(archivePath)) {
       throw new VmLifecycleError(
@@ -1940,20 +1940,49 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     // Stage import into a fresh WSL2 distro slot without unregistering the previous distro until commit().
     const staged = await this.stageImportImageArchive(archivePath);
 
+    // Stop (do not unregister) the previous distro before host directory swaps so it releases
+    // host mounts and launcher ports cleanly.
+    if (this.guestEntryProc && this.guestEntryProc.exitCode === null) {
+      killProcessTree(this.guestEntryProc);
+      this.guestEntryProc = null;
+    }
+    this.activeMappedPorts = null;
+    try {
+      await this.execWslFn(['--terminate', staged.previousDistro], 20_000);
+    } catch {
+      // Ignore if previous distro was already stopped
+    }
+
+    let started = false;
+    let stoppedFailed = false;
     let finalized = false;
-    const performRollback = async (): Promise<void> => {
-      if (finalized) return;
-      finalized = true;
-      try {
-        await this.stopAndRemoveGuestUnlocked();
-      } catch {
-        // Ignore
-      }
+
+    const cleanupStagedAndRestorePointer = async (): Promise<void> => {
       await this.cleanupFailedStagedImport(staged.stagedDistro, staged.stagedInstallDir);
       this.writeActiveDistroPointer(staged.previousDistro, staged.previousInstallDir);
       this._activeDistroName = staged.previousDistro;
       this._activeInstallDir = staged.previousInstallDir;
       this.invalidateProbeCache({ keepEngine: true });
+    };
+
+    const stopFailedRestored = async (): Promise<void> => {
+      if (finalized || stoppedFailed) return;
+      stoppedFailed = true;
+      try {
+        await this.stopAndRemoveGuestUnlocked();
+      } catch {
+        // Ignore
+      }
+      await cleanupStagedAndRestorePointer();
+    };
+
+    const restorePrevious = async (): Promise<void> => {
+      if (finalized) return;
+      finalized = true;
+      if (!stoppedFailed) {
+        stoppedFailed = true;
+        await cleanupStagedAndRestorePointer();
+      }
       if (wasRunning) {
         try {
           await this.ensureGuestStartedUnlocked();
@@ -1963,32 +1992,26 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       }
     };
 
-    try {
-      // Stop (do not unregister) the previous distro so the restored distro binds launcher ports cleanly.
-      if (this.guestEntryProc && this.guestEntryProc.exitCode === null) {
-        killProcessTree(this.guestEntryProc);
-        this.guestEntryProc = null;
-      }
-      this.activeMappedPorts = null;
-      try {
-        await this.execWslFn(['--terminate', staged.previousDistro], 20_000);
-      } catch {
-        // Ignore if previous distro was already stopped
-      }
-      await this.ensureGuestStartedUnlocked();
-    } catch (err) {
-      await performRollback();
-      throw err;
-    }
-
     return {
+      startRestored: async () => {
+        if (finalized || started) return;
+        started = true;
+        await this.ensureGuestStartedUnlocked();
+      },
+      stopFailedRestored,
+      restorePrevious,
+      abortBeforeStart: async () => {
+        if (finalized) return;
+        if (!stoppedFailed) {
+          stoppedFailed = true;
+          await cleanupStagedAndRestorePointer();
+        }
+        await restorePrevious();
+      },
       commit: async () => {
         if (finalized) return;
         finalized = true;
         await this.retireOldDistrosAfterSwap(staged);
-      },
-      rollback: async () => {
-        await performRollback();
       },
     };
   }
