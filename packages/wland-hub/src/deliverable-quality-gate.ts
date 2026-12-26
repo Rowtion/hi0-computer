@@ -1,4 +1,5 @@
-import { readFile, stat } from 'node:fs/promises';
+import type { Stats } from 'node:fs';
+import fsPromises from 'node:fs/promises';
 import { extname } from 'node:path';
 import { redactSecretText } from './redaction.js';
 
@@ -42,13 +43,14 @@ export async function verifyDeliverableFileBeforePresent(
   absPath: string,
   options?: {
     relOrDisplayPath?: string;
+    fileStat?: Pick<Stats, 'isDirectory' | 'size'>;
     verifyHtmlOffscreen?: (absPath: string) => Promise<OffscreenPageVerificationResult | null>;
   },
 ): Promise<DeliverableVerificationResult> {
   const label = options?.relOrDisplayPath || absPath;
   let size = 0;
   try {
-    const st = await stat(absPath);
+    const st = options?.fileStat ?? (await fsPromises.stat(absPath));
     if (st.isDirectory()) {
       return { ok: false, reason: `Deliverable path is a directory: ${label}` };
     }
@@ -79,7 +81,7 @@ export async function verifyDeliverableFileBeforePresent(
 
   let raw = '';
   try {
-    raw = await readFile(absPath, 'utf8');
+    raw = await fsPromises.readFile(absPath, 'utf8');
   } catch {
     return { ok: true };
   }

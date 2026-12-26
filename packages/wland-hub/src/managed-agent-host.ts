@@ -2903,8 +2903,44 @@ function createDefaultInMemoryBackend(
  * - Streams live execution milestones to `ActivitySessionTracker`, `ShellRunRegistry`, and `DeclaredOutputsStore`
  *   so Dynamic Island, `StageLiveStreamStrip`, and Outputs Board light up seamlessly.
  */
+const PRESENT_VERIFY_CONCURRENCY = 4;
+const PRESENT_OFFSCREEN_HTML_CONCURRENCY = 2;
+
+function createConcurrencyLimiter(maxConcurrency: number) {
+  const limit = Math.max(1, Math.floor(maxConcurrency));
+  let active = 0;
+  const queue: Array<() => void> = [];
+  const acquire = (): Promise<void> | void => {
+    if (active < limit) {
+      active += 1;
+      return;
+    }
+    return new Promise<void>((resolve) => {
+      queue.push(resolve);
+    });
+  };
+  const release = (): void => {
+    const next = queue.shift();
+    if (next) {
+      next();
+    } else {
+      active -= 1;
+    }
+  };
+  return async <T>(fn: () => Promise<T>): Promise<T> => {
+    const wait = acquire();
+    if (wait) await wait;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  };
+}
+
 export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgentHost {
   let kernelActionSeq = 0;
+  const runWithHtmlOffscreenLimit = createConcurrencyLimiter(PRESENT_OFFSCREEN_HTML_CONCURRENCY);
   const inflightKernelEntries = new Map<
     string,
     {
@@ -3407,8 +3443,10 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       const client = deps.recordMcpClient(BUILTIN_CLIENT_NAME);
       const tracker = deps.getSessionTracker();
 
-      for (const item of items) {
-        if (wsRoot) {
+      if (wsRoot && items.length > 0) {
+        const verifyItem = async (
+          item: { path: string; title: string },
+        ): Promise<FxToolResult | null> => {
           try {
             const rel = item.path.replace(/^\/workspace\/?/, '').replace(/^\/+/, '');
             const abs = resolveSafeSpacePath(wsRoot, rel, extraRoots);
@@ -3434,8 +3472,12 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
             if (input.skipVerify !== true) {
               const gateRes = await verifyDeliverableFileBeforePresent(abs, {
                 relOrDisplayPath: item.path,
+                fileStat: itemStat,
                 verifyHtmlOffscreen: deps.verifyHtmlDeliverableOffscreen
-                  ? () => deps.verifyHtmlDeliverableOffscreen!(wsRoot, rel)
+                  ? () =>
+                      runWithHtmlOffscreenLimit(() =>
+                        deps.verifyHtmlDeliverableOffscreen!(wsRoot, rel),
+                      )
                   : undefined,
               });
               if (!gateRes.ok) {
@@ -3447,6 +3489,7 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
                 };
               }
             }
+            return null;
           } catch (err) {
             return {
               type: 'libfx.tool-result',
@@ -3455,6 +3498,31 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
               isError: true,
             };
           }
+        };
+
+        const verificationErrors: Array<FxToolResult | null> = new Array(items.length).fill(null);
+        let nextIdx = 0;
+        let earliestErrorIdx = Number.POSITIVE_INFINITY;
+        const workerCount = Math.min(PRESENT_VERIFY_CONCURRENCY, items.length);
+        await Promise.all(
+          Array.from({ length: workerCount }, async () => {
+            while (true) {
+              const idx = nextIdx;
+              if (idx >= items.length || idx >= earliestErrorIdx) return;
+              nextIdx += 1;
+              const errRes = await verifyItem(items[idx]!);
+              if (errRes !== null) {
+                verificationErrors[idx] = errRes;
+                if (idx < earliestErrorIdx) {
+                  earliestErrorIdx = idx;
+                }
+              }
+            }
+          }),
+        );
+        const firstError = verificationErrors.find((err) => err !== null);
+        if (firstError) {
+          return firstError;
         }
       }
 
@@ -3570,12 +3638,27 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
         sessionId: hi0SessionId,
         input,
       });
-      deps.broadcastActivityEvent({
-        type: 'activity.done',
-        entry: { ...actEntry },
-        recentOutputs: await deps.listOutputsWithOwners(wsRoot),
-        ...(completedMeta?.liveHierarchy ? { liveHierarchy: completedMeta.liveHierarchy } : {}),
-      });
+      const emitDone = (recentOutputs: WorkspaceOutputItem[]) => {
+        deps.broadcastActivityEvent({
+          type: 'activity.done',
+          entry: { ...actEntry },
+          recentOutputs,
+          ...(completedMeta?.liveHierarchy ? { liveHierarchy: completedMeta.liveHierarchy } : {}),
+        });
+      };
+      let outputsOrPromise: Promise<WorkspaceOutputItem[]> | WorkspaceOutputItem[];
+      try {
+        outputsOrPromise = deps.listOutputsWithOwners(wsRoot);
+      } catch {
+        outputsOrPromise = [];
+      }
+      if (Array.isArray(outputsOrPromise)) {
+        emitDone(outputsOrPromise);
+      } else {
+        void outputsOrPromise.then(emitDone, () => {
+          emitDone([]);
+        });
+      }
 
       return JSON.stringify({
         ok: true,
