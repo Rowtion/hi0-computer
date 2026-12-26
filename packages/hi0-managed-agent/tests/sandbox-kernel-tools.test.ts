@@ -972,4 +972,212 @@ describe('sandbox-kernel-tools (6 fx coding primitives + strict security jail)',
     assert.equal(isErrorResult(escapeRes), true);
     assert.match(asText(escapeRes), /SANDBOX_SYMLINK_ESCAPED/);
   });
+
+  it('grep_files early-exits with deterministic relPosixPath ordering and explicit truncation footers', async () => {
+    const ws = makeTempDir('grep-early-exit');
+    // Create 32 files (more than GREP_FILE_CONCURRENCY=8) with varying sizes so workers finish out of order
+    for (let i = 0; i < 32; i += 1) {
+      const name = `f_${String(i).padStart(2, '0')}.txt`;
+      const pad = i % 2 === 0 ? 'x'.repeat(32_768) + '\n' : '';
+      writeFileSync(
+        join(ws, name),
+        `${pad}header ${i}\nNEEDLE_TOKEN hit_one_${i} and NEEDLE_TOKEN hit_two_${i}\nfooter ${i}\n`,
+        'utf8',
+      );
+    }
+
+    const tools = getToolMap(
+      createSandboxKernelTools({
+        checkControlGate: () => 'AGENT_CONTROL',
+        getWorkspaceRoot: () => ws,
+      }),
+    );
+
+    // 1. files_with_matches early exit under concurrent invocations must stay deterministic
+    const fwmRuns = await Promise.all(
+      Array.from({ length: 6 }, () =>
+        tools.grep_files!.execute(
+          { pattern: 'NEEDLE_TOKEN', mode: 'files_with_matches', offset: 2, head_limit: 4 },
+          makeToolContext(),
+        ),
+      ),
+    );
+    const expectedFiles = [
+      '/workspace/f_02.txt',
+      '/workspace/f_03.txt',
+      '/workspace/f_04.txt',
+      '/workspace/f_05.txt',
+    ];
+    for (const res of fwmRuns) {
+      const text = asText(res);
+      const listed = text.split('\n').filter((l) => l.startsWith('/workspace/'));
+      assert.deepEqual(listed, expectedFiles);
+      assert.match(text, /\[Showing 4 of 7\+ matching files \(truncated;/);
+    }
+
+    // 2. matches mode early exit with deterministic ordering and truncated footer
+    const matchRuns = await Promise.all(
+      Array.from({ length: 6 }, () =>
+        tools.grep_files!.execute(
+          { pattern: 'NEEDLE_TOKEN', mode: 'matches', offset: 1, head_limit: 3 },
+          makeToolContext(),
+        ),
+      ),
+    );
+    for (const res of matchRuns) {
+      const text = asText(res);
+      const lines = text.split('\n').filter((l) => l.startsWith('/workspace/'));
+      assert.equal(lines.length, 3);
+      assert.match(lines[0]!, /^\/workspace\/f_01\.txt:2: NEEDLE_TOKEN hit_one_1/);
+      assert.match(lines[1]!, /^\/workspace\/f_02\.txt:3: NEEDLE_TOKEN hit_one_2/);
+      assert.match(lines[2]!, /^\/workspace\/f_03\.txt:2: NEEDLE_TOKEN hit_one_3/);
+      assert.match(text, /\[Showing 3 of 5\+ matching lines \(truncated;/);
+    }
+
+    // 3. Full scan (head_limit >= total) emits exact non-truncated footers
+    const fullFilesRes = asText(
+      await tools.grep_files!.execute(
+        { pattern: 'NEEDLE_TOKEN', mode: 'files_with_matches', head_limit: 50 },
+        makeToolContext(),
+      ),
+    );
+    assert.match(fullFilesRes, /\[Showing 32 of 32 matching files\]$/);
+    assert.doesNotMatch(fullFilesRes, /truncated/);
+
+    const fullMatchesRes = asText(
+      await tools.grep_files!.execute(
+        { pattern: 'NEEDLE_TOKEN', mode: 'matches', head_limit: 50 },
+        makeToolContext(),
+      ),
+    );
+    assert.match(
+      fullMatchesRes,
+      /\[Showing 32 of 32 matching lines \(64 occurrences across 32 files\)\]$/,
+    );
+    assert.doesNotMatch(fullMatchesRes, /truncated/);
+
+    // 4. count mode always scans all files and reports exact occurrence totals
+    const countRes = asText(
+      await tools.grep_files!.execute(
+        { pattern: 'NEEDLE_TOKEN', mode: 'count', head_limit: 3, offset: 0 },
+        makeToolContext(),
+      ),
+    );
+    assert.match(countRes, /\/workspace\/f_00\.txt: 2/);
+    assert.match(countRes, /\[Total: 64 matches across 32 files\]$/);
+
+    // 5. Per-file block cap in matches mode on a single file with many matching lines
+    writeFileSync(
+      join(ws, 'many.log'),
+      Array.from({ length: 25 }, (_, i) => `row ${i + 1} MANY_LINE_HIT`).join('\n') + '\n',
+      'utf8',
+    );
+    const cappedSingleRes = asText(
+      await tools.grep_files!.execute(
+        { pattern: 'MANY_LINE_HIT', path: 'many.log', offset: 1, head_limit: 3 },
+        makeToolContext(),
+      ),
+    );
+    assert.match(cappedSingleRes, /\/workspace\/many\.log:2: row 2 MANY_LINE_HIT/);
+    assert.match(cappedSingleRes, /\/workspace\/many\.log:3: row 3 MANY_LINE_HIT/);
+    assert.match(cappedSingleRes, /\/workspace\/many\.log:4: row 4 MANY_LINE_HIT/);
+    assert.match(cappedSingleRes, /\[Showing 3 of 5\+ matching lines \(truncated;/);
+  });
+
+  it('grep_files handles CRLF/LF line numbers, context lines, line clamping, ASCII/non-ASCII case-insensitive search, and newline patterns', async () => {
+    const ws = makeTempDir('grep-edge-cases');
+    // CRLF file with leading empty line, adjacent hits, and trailing CRLF
+    writeFileSync(
+      join(ws, 'crlf.txt'),
+      '\r\nalpha hit_here\r\nbeta hit_here\r\ngamma\r\n',
+      'utf8',
+    );
+    // LF file with long line (> 500 chars) and mixed ASCII/non-ASCII case variants
+    const longLine = `prefix_${'A'.repeat(520)}_LONG_MARKER_tail`;
+    writeFileSync(
+      join(ws, 'unicode.txt'),
+      [
+        'line 1: Café au lait',
+        'line 2: Привет мир',
+        'line 3: İstanbul then UPPER_ASCII_TOKEN',
+        longLine,
+      ].join('\n'),
+      'utf8',
+    );
+
+    const tools = getToolMap(
+      createSandboxKernelTools({
+        checkControlGate: () => 'AGENT_CONTROL',
+        getWorkspaceRoot: () => ws,
+      }),
+    );
+    const ctx = makeToolContext();
+
+    // 1. CRLF line numbers and context_lines (including leading empty line 1 and adjacent ':' markers)
+    const crlfRes = asText(
+      await tools.grep_files!.execute(
+        { pattern: 'hit_here', path: 'crlf.txt', context_lines: 1 },
+        ctx,
+      ),
+    );
+    assert.doesNotMatch(crlfRes, /\r/);
+    assert.ok(crlfRes.includes('/workspace/crlf.txt-1- \n/workspace/crlf.txt:2: alpha hit_here\n/workspace/crlf.txt:3: beta hit_here'));
+    assert.ok(crlfRes.includes('\n--\n'));
+    assert.ok(crlfRes.includes('/workspace/crlf.txt:2: alpha hit_here\n/workspace/crlf.txt:3: beta hit_here\n/workspace/crlf.txt-4- gamma'));
+    assert.match(crlfRes, /\[Showing 2 of 2 matching lines \(2 occurrences across 1 files\)\]/);
+
+    // 2. 500-character line clamping on long LF line
+    const longRes = asText(
+      await tools.grep_files!.execute({ pattern: 'LONG_MARKER', path: 'unicode.txt' }, ctx),
+    );
+    const longMatchLine = longRes.split('\n')[0]!;
+    assert.match(longMatchLine, /^\/workspace\/unicode\.txt:4: prefix_A+/);
+    const textPart = longMatchLine.slice('/workspace/unicode.txt:4: '.length);
+    assert.equal(textPart.length, 500);
+
+    // 3. Case-insensitive ASCII (including line containing length-changing 'İ' before the ASCII match)
+    const asciiCiRes = asText(
+      await tools.grep_files!.execute(
+        { pattern: 'upper_ascii_token', path: 'unicode.txt', case_insensitive: true },
+        ctx,
+      ),
+    );
+    assert.match(asciiCiRes, /\/workspace\/unicode\.txt:3: line 3: İstanbul then UPPER_ASCII_TOKEN/);
+
+    const asciiCiFilesRes = asText(
+      await tools.grep_files!.execute(
+        { pattern: 'upper_ascii_token', case_insensitive: true, mode: 'files_with_matches' },
+        ctx,
+      ),
+    );
+    assert.match(asciiCiFilesRes, /\/workspace\/unicode\.txt/);
+
+    // 4. Case-insensitive non-ASCII (Latin accented + Cyrillic)
+    const cafeRes = asText(
+      await tools.grep_files!.execute(
+        { pattern: 'CAFÉ', case_insensitive: true },
+        ctx,
+      ),
+    );
+    assert.match(cafeRes, /\/workspace\/unicode\.txt:1: line 1: Café au lait/);
+
+    const cyrillicRes = asText(
+      await tools.grep_files!.execute(
+        { pattern: 'привет', case_insensitive: true, mode: 'count' },
+        ctx,
+      ),
+    );
+    assert.match(cyrillicRes, /\/workspace\/unicode\.txt: 1/);
+    assert.match(cyrillicRes, /\[Total: 1 matches across 1 files\]/);
+
+    // 5. Patterns containing \n or \r must return zero matches in all modes
+    for (const badPattern of ['alpha hit_here\nbeta', 'alpha hit_here\r\nbeta', 'gamma\r']) {
+      for (const mode of ['matches', 'files_with_matches', 'count'] as const) {
+        const res = asText(
+          await tools.grep_files!.execute({ pattern: badPattern, mode }, ctx),
+        );
+        assert.match(res, /^No matches found for /);
+      }
+    }
+  });
 });
