@@ -740,10 +740,22 @@ export function createMcpActionRunner(deps: {
       if (result) {
         // Already settled by workspacePath authorization preflight
       } else if (tool === 'hi0_search') {
-        const appListRes = await mcpRuntime.executeTool('app_list', {}, {
+        const appListPromise = mcpRuntime.executeTool('app_list', {}, {
           userId: osUser.id,
           sessionId: meta?.sessionId,
         });
+        let deliverablesPromise: Promise<Awaited<ReturnType<typeof deps.listOutputsWithOwners>>>;
+        try {
+          deliverablesPromise = Promise.resolve(
+            deps.listOutputsWithOwners(currentSpaceState.spaceDir || deps.workspaceDir, 6),
+          );
+        } catch (err) {
+          deliverablesPromise = Promise.reject(err);
+        }
+        // Prevent unhandledRejection if we short-circuit on HUMAN_IN_CONTROL or if app_list throws
+        deliverablesPromise.catch(() => undefined);
+
+        const appListRes = await appListPromise;
         if (!appListRes.ok && appListRes.error?.code === 'HUMAN_IN_CONTROL') {
           result = appListRes;
         } else {
@@ -779,9 +791,7 @@ export function createMcpActionRunner(deps: {
               return { id, ...(title ? { title } : {}), ...(running ? { running } : {}) };
             })
             .filter(Boolean);
-          const recentDeliverables = (
-            await deps.listOutputsWithOwners(currentSpaceState.spaceDir || deps.workspaceDir, 6)
-          )
+          const recentDeliverables = (await deliverablesPromise)
             .slice(0, 6)
             .map((o) => ({ path: o.path, title: o.title || o.name }));
           const rawWindows = Array.isArray(appListData.windows)

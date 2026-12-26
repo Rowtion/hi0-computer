@@ -102,6 +102,7 @@ export interface McpHttpRouteDeps {
   vm?: {
     status: () => Promise<VmStatus>;
     getCachedStatus?: (maxAgeMs?: number) => VmStatus | null;
+    peekCachedStatus?: () => VmStatus | null;
     getEnvironment?: () => Promise<Record<string, unknown>>;
   };
   workspaceDir?: string;
@@ -804,7 +805,11 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
         }
         const resolvedUserId = authenticatedUser.id;
         const resolvedUser = deps.osUsers.get(resolvedUserId) ?? authenticatedUser;
-        const vmSt = deps.vm ? await deps.vm.status().catch(() => null) : null;
+        const vmSt = deps.vm
+          ? (deps.vm.getCachedStatus?.() ??
+              deps.vm.peekCachedStatus?.() ??
+              (await deps.vm.status().catch(() => null)))
+          : null;
         const snap = deps.arbiter.getSnapshot();
         const currentSpaceState = deps.getCurrentSpaceState();
         const result = readUnifiedMcpResource(uri, {
