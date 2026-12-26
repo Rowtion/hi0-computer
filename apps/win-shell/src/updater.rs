@@ -26,15 +26,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::Deserialize;
+use hi0_win_shell::app_data_dir;
+pub use hi0_win_shell::{strip_win_verbatim_prefix, UpdateHandoffManifest};
+#[cfg(windows)]
+use hi0_win_shell::{system_root_dir, to_wide_null, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-#[cfg(windows)]
-const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
 /// Win32 `ERROR_CANCELLED` (1223): returned by `ShellExecuteExW` when the user cancels UAC.
 pub const WIN32_ERROR_CANCELLED: u32 = 1223;
@@ -45,18 +43,6 @@ pub const INSTALLER_WAIT_TIMEOUT_MS: u32 = 300_000;
 pub const WIN32_WAIT_OBJECT_0: u32 = 0x0000_0000;
 /// Win32 `WAIT_TIMEOUT` (0x00000102): waited process did not exit within timeout.
 pub const WIN32_WAIT_TIMEOUT: u32 = 0x0000_0102;
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UpdateHandoffManifest {
-    pub staged_exe_path: String,
-    pub staging_root_dir: String,
-    pub target_install_dir: String,
-    #[serde(default)]
-    pub shell_pid: Option<u32>,
-    #[serde(default)]
-    pub created_at: Option<u64>,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstallerOutcome {
@@ -127,19 +113,6 @@ pub fn classify_installer_wait_result(
     }
 }
 
-/// Strip Windows verbatim prefix (`\\?\` or `\\?\UNC\`) so paths are accepted by
-/// `ShellExecuteExW`, Inno Setup `/DIR="..."`, and `cmd.exe`.
-pub fn strip_win_verbatim_prefix(path: &Path) -> PathBuf {
-    let raw = path.to_string_lossy();
-    if let Some(unc_rest) = raw.strip_prefix(r"\\?\UNC\") {
-        return PathBuf::from(format!(r"\\{unc_rest}"));
-    }
-    if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        return PathBuf::from(rest);
-    }
-    path.to_path_buf()
-}
-
 /// Build Inno Setup silent command-line parameters without pre-elevation.
 pub fn build_inno_setup_parameters(target_install_dir: &str) -> String {
     let normalized = strip_win_verbatim_prefix(Path::new(target_install_dir.trim()));
@@ -152,27 +125,7 @@ pub fn build_inno_setup_parameters(target_install_dir: &str) -> String {
 
 /// Resolve `%LOCALAPPDATA%\Hi0\logs\update.log` with sensible fallbacks.
 pub fn resolve_update_log_path() -> PathBuf {
-    if let Ok(local_app_data) = env::var("LOCALAPPDATA") {
-        let trimmed = local_app_data.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed)
-                .join("Hi0")
-                .join("logs")
-                .join("update.log");
-        }
-    }
-    if let Ok(home) = env::var("USERPROFILE").or_else(|_| env::var("HOME")) {
-        let trimmed = home.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed)
-                .join("AppData")
-                .join("Local")
-                .join("Hi0")
-                .join("logs")
-                .join("update.log");
-        }
-    }
-    env::temp_dir().join("Hi0").join("logs").join("update.log")
+    app_data_dir().join("logs").join("update.log")
 }
 
 /// Format a Unix timestamp in seconds as an ISO-8601 UTC string (`YYYY-MM-DDTHH:MM:SSZ`).
@@ -229,29 +182,6 @@ pub fn parse_manifest_arg(args: &[String]) -> Option<PathBuf> {
         }
     }
     None
-}
-
-#[cfg(windows)]
-fn system_root_dir() -> PathBuf {
-    for key in ["SystemRoot", "WINDIR"] {
-        if let Ok(val) = env::var(key) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return PathBuf::from(trimmed);
-            }
-        }
-    }
-    PathBuf::from(r"C:\Windows")
-}
-
-#[cfg(windows)]
-fn to_wide_null(s: &str) -> Vec<u16> {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
-    OsStr::new(s)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
 }
 
 #[cfg(windows)]
@@ -533,22 +463,6 @@ mod tests {
         assert_eq!(
             verbatim,
             r#"/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /DIR="C:\Program Files\Hi0" /RELAUNCH"#
-        );
-    }
-
-    #[test]
-    fn strips_windows_verbatim_prefixes() {
-        assert_eq!(
-            strip_win_verbatim_prefix(Path::new(r"\\?\C:\Users\alice\AppData\Local\Hi0")),
-            PathBuf::from(r"C:\Users\alice\AppData\Local\Hi0")
-        );
-        assert_eq!(
-            strip_win_verbatim_prefix(Path::new(r"\\?\UNC\server\share\Hi0")),
-            PathBuf::from(r"\\server\share\Hi0")
-        );
-        assert_eq!(
-            strip_win_verbatim_prefix(Path::new(r"C:\Program Files\Hi0")),
-            PathBuf::from(r"C:\Program Files\Hi0")
         );
     }
 

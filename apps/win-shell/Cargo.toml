@@ -6,6 +6,10 @@ rust-version = "1.101.0"
 description = "Lightweight native Windows desktop shell for Hi0 Computer (Edge WebView2)"
 license = "Apache-2.0"
 
+[lib]
+name = "hi0_win_shell"
+path = "src/lib.rs"
+
 [[bin]]
 name = "Hi0"
 path = "src/main.rs"

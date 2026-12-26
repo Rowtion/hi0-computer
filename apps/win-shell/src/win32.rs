@@ -85,8 +85,7 @@ pub fn is_valid_wake_payload(bytes: &[u8]) -> bool {
 #[cfg(windows)]
 mod imp {
     use super::{classify_end_session, EndSessionAction, EndSessionReason, MonitorWorkArea};
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
+    use hi0_win_shell::to_wide_null;
     use std::os::windows::io::AsRawHandle;
     use std::process::Child;
     use std::sync::{
@@ -210,13 +209,6 @@ mod imp {
             }
             true
         }
-    }
-
-    fn to_wide_null(s: &str) -> Vec<u16> {
-        OsStr::new(s)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
     }
 
     fn current_session_id() -> u32 {
