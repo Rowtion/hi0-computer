@@ -2,10 +2,13 @@ import contextlib
 import io
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
+import zipfile
 from unittest import mock
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
@@ -198,6 +201,386 @@ class Hi0AppSlimRegistrarTests(unittest.TestCase):
                 guest_launcher._build_direct_launch_cmd(ai_file, []),
                 [ai_file, "--no-sandbox"],
             )
+
+    def _make_sample_tar_gz(
+        self,
+        tmp: str,
+        filename: str,
+        *,
+        top_dir: str = "DemoApp",
+        bin_name: str | None = "demoapp",
+        marker: bytes = b"v1",
+        extra_files: dict[str, bytes] | None = None,
+    ) -> str:
+        src_root = os.path.join(tmp, f"src-{filename}")
+        app_root = os.path.join(src_root, top_dir)
+        os.makedirs(app_root, exist_ok=True)
+        if bin_name:
+            bin_path = os.path.join(app_root, bin_name)
+            with open(bin_path, "wb") as f:
+                f.write(b"\x7fELF" + marker + b"\x00" * 32)
+            os.chmod(bin_path, 0o755)
+        for rel, data in (extra_files or {}).items():
+            full = os.path.join(app_root, rel)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "wb") as f:
+                f.write(data)
+        archive_path = os.path.join(tmp, filename)
+        with tarfile.open(archive_path, "w:gz") as tf:
+            tf.add(app_root, arcname=top_dir)
+        return archive_path
+
+    def test_install_archive_tar_timeout_cleans_stage_and_preserves_existing(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            v1_archive = self._make_sample_tar_gz(
+                tmp, "DemoApp-1.0.tar.gz", marker=b"v1"
+            )
+            v2_archive = self._make_sample_tar_gz(
+                tmp, "DemoApp-2.0.tar.gz", marker=b"v2"
+            )
+            user_root = os.path.join(tmp, "user")
+
+            res_v1 = hi0_app.install_archive(v1_archive, root=user_root)
+            self.assertTrue(res_v1["ok"], res_v1)
+            bin_v1 = os.path.join(res_v1["installDir"], "demoapp")
+            with open(bin_v1, "rb") as f:
+                orig_bytes = f.read()
+
+            with mock.patch.object(
+                hi0_app.subprocess,
+                "run",
+                side_effect=subprocess.TimeoutExpired(cmd=["tar"], timeout=1.5),
+            ) as mocked_run:
+                res_v2 = hi0_app.install_archive(
+                    v2_archive, app_id="demoapp", root=user_root, timeout=1.5
+                )
+
+            self.assertFalse(res_v2["ok"])
+            self.assertIn("timed out", res_v2["error"].lower())
+            _, kwargs = mocked_run.call_args
+            self.assertTrue(kwargs.get("capture_output"))
+            self.assertTrue(kwargs.get("text"))
+            self.assertEqual(kwargs.get("timeout"), 1.5)
+
+            # Staging directory cleaned up and v1 installation preserved
+            apps_entries = os.listdir(os.path.join(user_root, "apps"))
+            self.assertEqual(apps_entries, ["demoapp"])
+            with open(bin_v1, "rb") as f:
+                self.assertEqual(f.read(), orig_bytes)
+
+    def test_install_archive_corrupt_zip_and_tar_preserve_existing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            v1_archive = self._make_sample_tar_gz(
+                tmp, "DemoApp-1.0.tar.gz", marker=b"v1"
+            )
+            user_root = os.path.join(tmp, "user")
+            res_v1 = hi0_app.install_archive(v1_archive, root=user_root)
+            self.assertTrue(res_v1["ok"], res_v1)
+
+            corrupt_zip = os.path.join(tmp, "DemoApp-corrupt.zip")
+            with open(corrupt_zip, "wb") as f:
+                f.write(b"not a real zip archive")
+
+            corrupt_tar = os.path.join(tmp, "DemoApp-corrupt.tar.gz")
+            with open(corrupt_tar, "wb") as f:
+                f.write(b"not a real tar.gz archive")
+
+            for bad_archive in (corrupt_zip, corrupt_tar):
+                res_bad = hi0_app.install_archive(
+                    bad_archive, app_id="demoapp", root=user_root
+                )
+                self.assertFalse(res_bad["ok"])
+                self.assertTrue(res_bad["error"])
+                self.assertEqual(
+                    os.listdir(os.path.join(user_root, "apps")), ["demoapp"]
+                )
+                self.assertTrue(os.path.isfile(res_v1["wrapper"]))
+                self.assertTrue(os.path.isfile(res_v1["desktopPath"]))
+
+    def test_install_archive_zip_bounds_and_path_traversal_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            user_root = os.path.join(tmp, "user")
+
+            # Valid zip installs cleanly
+            good_zip = os.path.join(tmp, "GoodZip-1.0.zip")
+            with zipfile.ZipFile(good_zip, "w") as zf:
+                zf.writestr("GoodZip/goodzip", b"\x7fELF" + b"\x00" * 32)
+            res_ok = hi0_app.install_archive(good_zip, root=user_root)
+            self.assertTrue(res_ok["ok"], res_ok)
+            self.assertEqual(res_ok["id"], "goodzip")
+
+            # Exceeds member limit
+            many_zip = os.path.join(tmp, "ManyFiles.zip")
+            with zipfile.ZipFile(many_zip, "w") as zf:
+                for i in range(4):
+                    zf.writestr(f"app/file-{i}.txt", b"x")
+            with mock.patch.object(hi0_app, "MAX_ARCHIVE_MEMBERS", 2):
+                res_members = hi0_app.install_archive(many_zip, root=user_root)
+            self.assertFalse(res_members["ok"])
+            self.assertIn("member limit", res_members["error"].lower())
+
+            # Exceeds uncompressed size limit
+            big_zip = os.path.join(tmp, "TooBig.zip")
+            with zipfile.ZipFile(big_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("app/bigbin", b"\x7fELF" + b"A" * 512)
+            with mock.patch.object(hi0_app, "MAX_ARCHIVE_BYTES", 128):
+                res_size = hi0_app.install_archive(big_zip, root=user_root)
+            self.assertFalse(res_size["ok"])
+            self.assertIn("uncompressed size", res_size["error"].lower())
+
+            # Path traversal (Zip Slip) rejected
+            slip_zip = os.path.join(tmp, "Slip.zip")
+            with zipfile.ZipFile(slip_zip, "w") as zf:
+                zf.writestr("../escaped.sh", b"#!/bin/sh\necho pwn\n")
+            res_slip = hi0_app.install_archive(slip_zip, root=user_root)
+            self.assertFalse(res_slip["ok"])
+            self.assertIn("unsafe zip member path", res_slip["error"].lower())
+            self.assertFalse(
+                os.path.exists(os.path.join(user_root, "apps", "escaped.sh"))
+            )
+
+    def test_install_archive_tar_size_limit_preserves_existing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            v1_archive = self._make_sample_tar_gz(
+                tmp, "DemoApp-1.0.tar.gz", marker=b"v1"
+            )
+            big_tar = self._make_sample_tar_gz(
+                tmp,
+                "DemoApp-2.0.tar.gz",
+                marker=b"v2",
+                extra_files={"payload.bin": b"B" * 512},
+            )
+            user_root = os.path.join(tmp, "user")
+            res_v1 = hi0_app.install_archive(v1_archive, root=user_root)
+            self.assertTrue(res_v1["ok"], res_v1)
+
+            with mock.patch.object(hi0_app, "MAX_ARCHIVE_BYTES", 128):
+                res_big = hi0_app.install_archive(
+                    big_tar, app_id="demoapp", root=user_root
+                )
+            self.assertFalse(res_big["ok"])
+            self.assertIn("uncompressed size", res_big["error"].lower())
+            self.assertEqual(os.listdir(os.path.join(user_root, "apps")), ["demoapp"])
+
+    def test_install_archive_upgrade_rollback_on_missing_entrypoint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            v1_archive = self._make_sample_tar_gz(
+                tmp, "DemoApp-1.0.tar.gz", marker=b"v1"
+            )
+            no_bin_archive = self._make_sample_tar_gz(
+                tmp,
+                "DemoApp-2.0.tar.gz",
+                bin_name=None,
+                extra_files={"README.txt": b"no executable here\n"},
+            )
+            user_root = os.path.join(tmp, "user")
+            res_v1 = hi0_app.install_archive(v1_archive, root=user_root)
+            self.assertTrue(res_v1["ok"], res_v1)
+            with open(res_v1["wrapper"], encoding="utf-8") as f:
+                orig_wrapper = f.read()
+            with open(res_v1["desktopPath"], encoding="utf-8") as f:
+                orig_desktop = f.read()
+
+            res_v2 = hi0_app.install_archive(
+                no_bin_archive, app_id="demoapp", root=user_root
+            )
+            self.assertFalse(res_v2["ok"])
+            self.assertIn("no runnable executable", res_v2["error"].lower())
+
+            # Existing app directory, wrapper, and .desktop remain untouched
+            self.assertEqual(os.listdir(os.path.join(user_root, "apps")), ["demoapp"])
+            self.assertTrue(
+                os.path.isfile(os.path.join(res_v1["installDir"], "demoapp"))
+            )
+            with open(res_v1["wrapper"], encoding="utf-8") as f:
+                self.assertEqual(f.read(), orig_wrapper)
+            with open(res_v1["desktopPath"], encoding="utf-8") as f:
+                self.assertEqual(f.read(), orig_desktop)
+
+    def test_install_archive_upgrade_rollback_on_move_and_finalize_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            v1_archive = self._make_sample_tar_gz(
+                tmp, "DemoApp-1.0.tar.gz", marker=b"v1"
+            )
+            v2_archive = self._make_sample_tar_gz(
+                tmp, "DemoApp-2.0.tar.gz", marker=b"v2"
+            )
+            user_root = os.path.join(tmp, "user")
+            res_v1 = hi0_app.install_archive(v1_archive, root=user_root)
+            self.assertTrue(res_v1["ok"], res_v1)
+            bin_path = os.path.join(res_v1["installDir"], "demoapp")
+            with open(bin_path, "rb") as f:
+                v1_bytes = f.read()
+
+            # Fail on second shutil.move (moving new staged dir into final_dir)
+            real_move = shutil.move
+            call_count = {"n": 0}
+
+            def flaky_move(src: str, dst: str) -> str:
+                call_count["n"] += 1
+                if call_count["n"] == 2:
+                    raise OSError("simulated move error")
+                return real_move(src, dst)
+
+            with mock.patch.object(hi0_app.shutil, "move", side_effect=flaky_move):
+                res_move_err = hi0_app.install_archive(
+                    v2_archive, app_id="demoapp", root=user_root
+                )
+            self.assertFalse(res_move_err["ok"])
+            self.assertIn("simulated move error", res_move_err["error"])
+            self.assertEqual(os.listdir(os.path.join(user_root, "apps")), ["demoapp"])
+            with open(bin_path, "rb") as f:
+                self.assertEqual(f.read(), v1_bytes)
+
+            # Fail during finalization (write_desktop_entry)
+            with mock.patch.object(
+                hi0_app,
+                "write_desktop_entry",
+                side_effect=OSError("disk full writing desktop"),
+            ):
+                res_fin_err = hi0_app.install_archive(
+                    v2_archive, app_id="demoapp", root=user_root
+                )
+            self.assertFalse(res_fin_err["ok"])
+            self.assertIn("disk full writing desktop", res_fin_err["error"])
+            self.assertEqual(os.listdir(os.path.join(user_root, "apps")), ["demoapp"])
+            with open(bin_path, "rb") as f:
+                self.assertEqual(f.read(), v1_bytes)
+
+    def test_install_appimage_slug_validation_and_atomic_upgrade_rollback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            v1_src = os.path.join(tmp, "MyTool-1.0.AppImage")
+            with open(v1_src, "wb") as f:
+                f.write(b"\x7fELF" + b"v1-payload")
+            v2_src = os.path.join(tmp, "MyTool-2.0.AppImage")
+            with open(v2_src, "wb") as f:
+                f.write(b"\x7fELF" + b"v2-payload")
+            user_root = os.path.join(tmp, "user")
+
+            # Invalid slug rejected
+            for bad_id in ("../escape", "bad/slug", "", "-leading-dash"):
+                res_bad = hi0_app.install_appimage(
+                    v1_src, app_id=bad_id, root=user_root
+                )
+                self.assertFalse(res_bad["ok"])
+                self.assertIn("invalid app id", res_bad["error"].lower())
+
+            # Valid v1 install
+            res_v1 = hi0_app.install_appimage(v1_src, app_id="mytool", root=user_root)
+            self.assertTrue(res_v1["ok"], res_v1)
+            dest_bin = os.path.join(res_v1["installDir"], "mytool.AppImage")
+            self.assertEqual(os.stat(dest_bin).st_mode & 0o777, 0o755)
+            with open(dest_bin, "rb") as f:
+                self.assertEqual(f.read(), b"\x7fELF" + b"v1-payload")
+
+            # Failed copy during upgrade leaves v1 binary intact and cleans up temp file
+            with mock.patch.object(
+                hi0_app.shutil, "copy2", side_effect=OSError("copy interrupted")
+            ):
+                res_v2 = hi0_app.install_appimage(
+                    v2_src, app_id="mytool", root=user_root
+                )
+            self.assertFalse(res_v2["ok"])
+            self.assertIn("copy interrupted", res_v2["error"])
+            with open(dest_bin, "rb") as f:
+                self.assertEqual(f.read(), b"\x7fELF" + b"v1-payload")
+            self.assertEqual(os.listdir(res_v1["installDir"]), ["mytool.AppImage"])
+
+    def test_unbalanced_quotes_in_exec_and_embedded_desktop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            user_root = os.path.join(tmp, "user")
+            res = hi0_app.register_native_app(
+                name="Broken Quotes",
+                exec_spec='/usr/bin/env "unclosed',
+                root=user_root,
+            )
+            self.assertFalse(res["ok"])
+            self.assertIn("invalid --exec", res["error"].lower())
+
+            # Embedded .desktop with unbalanced quotes falls back to binary detection
+            app_dir = os.path.join(tmp, "staged-app")
+            os.makedirs(app_dir, exist_ok=True)
+            with open(
+                os.path.join(app_dir, "demo.desktop"), "w", encoding="utf-8"
+            ) as f:
+                f.write('[Desktop Entry]\nName=Demo\nExec="/bin/unclosed\n')
+            bin_path = os.path.join(app_dir, "demo")
+            with open(bin_path, "wb") as f:
+                f.write(b"\x7fELF" + b"\x00" * 32)
+            os.chmod(bin_path, 0o755)
+
+            detected = hi0_app.detect_archive_entrypoint(app_dir, hint="demo")
+            self.assertEqual(detected, bin_path)
+
+    def test_main_json_error_boundary_on_exceptions_and_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            user_root = os.path.join(tmp, "user")
+            corrupt_zip = os.path.join(tmp, "broken.zip")
+            with open(corrupt_zip, "wb") as f:
+                f.write(b"corrupt")
+
+            with mock.patch.object(hi0_app, "USER_APPS_ROOT", user_root):
+                # Unbalanced quotes in register --json
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = hi0_app.main(
+                        [
+                            "register",
+                            "--name",
+                            "Bad",
+                            "--exec",
+                            '/bin/echo "unclosed',
+                            "--json",
+                        ]
+                    )
+                self.assertEqual(rc, 1)
+                payload = json.loads(buf.getvalue())
+                self.assertFalse(payload["ok"])
+                self.assertTrue(payload["error"])
+
+                # Corrupt zip in install --json
+                buf2 = io.StringIO()
+                with contextlib.redirect_stdout(buf2):
+                    rc2 = hi0_app.main(["install", corrupt_zip, "--json"])
+                self.assertEqual(rc2, 1)
+                payload2 = json.loads(buf2.getvalue())
+                self.assertFalse(payload2["ok"])
+                self.assertTrue(payload2["error"])
+
+                # Unexpected exception caught by top-level boundary under --json
+                buf3 = io.StringIO()
+                with (
+                    mock.patch.object(
+                        hi0_app,
+                        "install_archive",
+                        side_effect=RuntimeError("unexpected boom"),
+                    ),
+                    contextlib.redirect_stdout(buf3),
+                ):
+                    rc3 = hi0_app.main(["install", corrupt_zip, "--json"])
+                self.assertEqual(rc3, 1)
+                payload3 = json.loads(buf3.getvalue())
+                self.assertFalse(payload3["ok"])
+                self.assertIn("unexpected boom", payload3["error"])
+
+                # Unexpected exception caught by top-level boundary without --json
+                buf_out = io.StringIO()
+                buf_err = io.StringIO()
+                with (
+                    mock.patch.object(
+                        hi0_app,
+                        "remove_user_app",
+                        side_effect=OSError("permission denied"),
+                    ),
+                    contextlib.redirect_stdout(buf_out),
+                    contextlib.redirect_stderr(buf_err),
+                ):
+                    rc4 = hi0_app.main(["remove", "demoapp"])
+                self.assertEqual(rc4, 1)
+                self.assertEqual(buf_out.getvalue(), "")
+                self.assertIn("permission denied", buf_err.getvalue())
 
 
 if __name__ == "__main__":
