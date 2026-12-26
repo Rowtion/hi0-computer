@@ -413,7 +413,7 @@ export function StageModelPopover({
         {query ? (
           <ChromeButton
             type="button"
-            className="hi0-stmp__clear"
+            className="hi0-stmp__clear hi0-icon-hit-24"
             aria-label={t('desktop.launcher.clearSearchAria')}
             onClick={() => {
               setQuery('');
@@ -492,7 +492,7 @@ export function StageModelPopover({
                     {card.authKind !== 'oauth' ? (
                       <ChromeButton
                         type="button"
-                        className="hi0-stmp__refresh"
+                        className="hi0-stmp__refresh hi0-icon-hit-24"
                         data-action="refresh-provider-models"
                         disabled={refreshingProviderId === card.id}
                         aria-label={t('settings.agent.fetchModels')}

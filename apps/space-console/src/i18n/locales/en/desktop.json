@@ -436,6 +436,7 @@
   "managed.orb.pastedTextChip": "Pasted text · {{count}} chars",
   "managed.orb.pastedTextFallback": "Please process the pasted text.",
   "managed.orb.attachFile": "Attach image or file to workspace",
+  "managed.orb.removeAttachmentAria": "Remove attachment {{name}}",
   "managed.orb.dropHint": "Drop files into Hi0 workspace",
   "managed.orb.stagedInWorkspace": "{{count}} file(s) staged in workspace",
   "managed.orb.deliveredAria": "Delivered to Hi0",

@@ -233,7 +233,7 @@ export function StepReplayModal({
             aria-valuemax={Math.max(1, frames.length)}
             aria-valuenow={safeIndex + 1}
             aria-disabled={frames.length <= 1 ? 'true' : undefined}
-            className="hi0-msess-replay__scrubber-track"
+            className="hi0-msess-replay__scrubber"
             onClick={(ev) => {
               if (frames.length <= 1) return;
               const rect = ev.currentTarget.getBoundingClientRect();
@@ -243,24 +243,26 @@ export function StepReplayModal({
               setActiveIndex(Math.round(ratio * (frames.length - 1)));
             }}
           >
-            <div
-              className="hi0-msess-replay__scrubber-fill"
-              style={{
-                width:
-                  frames.length > 1
-                    ? `${(safeIndex / (frames.length - 1)) * 100}%`
-                    : '100%',
-              }}
-            />
-            <span
-              className="hi0-msess-replay__scrubber-knob"
-              style={{
-                left:
-                  frames.length > 1
-                    ? `${(safeIndex / (frames.length - 1)) * 100}%`
-                    : '100%',
-              }}
-            />
+            <div className="hi0-msess-replay__scrubber-track">
+              <div
+                className="hi0-msess-replay__scrubber-fill"
+                style={{
+                  width:
+                    frames.length > 1
+                      ? `${(safeIndex / (frames.length - 1)) * 100}%`
+                      : '100%',
+                }}
+              />
+              <span
+                className="hi0-msess-replay__scrubber-knob"
+                style={{
+                  left:
+                    frames.length > 1
+                      ? `${(safeIndex / (frames.length - 1)) * 100}%`
+                      : '100%',
+                }}
+              />
+            </div>
           </div>
         </div>
 

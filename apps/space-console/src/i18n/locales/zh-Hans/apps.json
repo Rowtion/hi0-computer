@@ -254,7 +254,7 @@
   "activity.managed.exportJson": "导出 JSON (.json)",
   "activity.managed.rerunAction": "重新运行",
   "activity.managed.attachFileAria": "附加图片或文件",
-  "activity.managed.removeAttachmentAria": "移除附件",
+  "activity.managed.removeAttachmentAria": "移除附件 {{name}}",
   "activity.queue.railLabel": "队列与定时",
   "activity.queue.title": "队列与定时任务",
   "activity.queue.subtitle": "持久化优先级队列与一次性 / Cron 周期自动化调度",

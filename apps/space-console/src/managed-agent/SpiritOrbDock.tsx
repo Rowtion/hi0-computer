@@ -3178,7 +3178,7 @@ export function SpiritOrbDock({
             </span>
             <ChromeButton
               type="button"
-              className="hi0-spirit-drop-banner__clear"
+              className="hi0-spirit-drop-banner__clear hi0-icon-hit-24"
               aria-label={t('common.close')}
               onClick={() => {
                 setPendingFiles([]);
@@ -3263,7 +3263,7 @@ export function SpiritOrbDock({
                 ) : null}
                 <ChromeButton
                   type="button"
-                  className="hi0-spirit-live-caption__mute"
+                  className="hi0-spirit-live-caption__mute hi0-icon-hit-24"
                   aria-label={t('common.close')}
                   onClick={() => setDismissedVoiceError(visibleVoiceError)}
                 >
@@ -3292,7 +3292,7 @@ export function SpiritOrbDock({
                   <span className="hi0-spirit-sidecar__q">{latestSidecar.question}</span>
                   <ChromeButton
                     type="button"
-                    className="hi0-spirit-sidecar__close"
+                    className="hi0-spirit-sidecar__close hi0-icon-hit-24"
                     aria-label={t('common.close')}
                     onClick={() => {
                       setDismissedSidecarId(latestSidecar.queryId);
@@ -3341,7 +3341,7 @@ export function SpiritOrbDock({
                 >
                   <ChromeButton
                     type="button"
-                    className="hi0-spirit-ephemeral-reply__close"
+                    className="hi0-spirit-ephemeral-reply__close hi0-icon-hit-24"
                     aria-label={t('common.close')}
                     onClick={() => setDismissedReplyKey(ephemeralReply.key)}
                   >
@@ -3392,12 +3392,13 @@ export function SpiritOrbDock({
                     <img src={img.previewUrl} alt="" />
                     <ChromeButton
                       type="button"
+                      className="hi0-icon-hit-24 hi0-icon-hit-24--pseudo"
                       onClick={() =>
                         setPendingImages((prev) => prev.filter((_, i) => i !== idx))
                       }
-                      aria-label={t('common.close')}
+                      aria-label={t('managed.orb.removeAttachmentAria', { name: img.name })}
                     >
-                      <X size={10} />
+                      <X size={10} aria-hidden="true" />
                     </ChromeButton>
                   </span>
                 ))}
@@ -3415,12 +3416,17 @@ export function SpiritOrbDock({
                     </span>
                     <ChromeButton
                       type="button"
+                      className="hi0-icon-hit-24"
                       onClick={() =>
                         setPendingSnippets((prev) => prev.filter((item) => item.id !== snippet.id))
                       }
-                      aria-label={t('common.close')}
+                      aria-label={t('managed.orb.removeAttachmentAria', {
+                        name: t('managed.orb.pastedTextChip', {
+                          count: formatNumber(snippet.charCount),
+                        }),
+                      })}
                     >
-                      <X size={10} />
+                      <X size={10} aria-hidden="true" />
                     </ChromeButton>
                   </span>
                 ))}
@@ -3435,12 +3441,13 @@ export function SpiritOrbDock({
                     <span className="hi0-spirit-file-chip__name">{file.name}</span>
                     <ChromeButton
                       type="button"
+                      className="hi0-icon-hit-24"
                       onClick={() =>
                         setPendingFiles((prev) => prev.filter((item) => item.id !== file.id))
                       }
-                      aria-label={t('common.close')}
+                      aria-label={t('managed.orb.removeAttachmentAria', { name: file.name })}
                     >
-                      <X size={10} />
+                      <X size={10} aria-hidden="true" />
                     </ChromeButton>
                   </span>
                 ))}
@@ -4050,12 +4057,13 @@ export function SpiritOrbDock({
                           <img src={img.previewUrl} alt="" />
                           <ChromeButton
                             type="button"
+                            className="hi0-icon-hit-24 hi0-icon-hit-24--pseudo"
                             onClick={() =>
                               setPendingImages((prev) => prev.filter((_, i) => i !== idx))
                             }
-                            aria-label={t('common.close')}
+                            aria-label={t('managed.orb.removeAttachmentAria', { name: img.name })}
                           >
-                            <X size={10} />
+                            <X size={10} aria-hidden="true" />
                           </ChromeButton>
                         </span>
                       ))}
@@ -4073,14 +4081,19 @@ export function SpiritOrbDock({
                           </span>
                           <ChromeButton
                             type="button"
+                            className="hi0-icon-hit-24"
                             onClick={() =>
                               setPendingSnippets((prev) =>
                                 prev.filter((item) => item.id !== snippet.id),
                               )
                             }
-                            aria-label={t('common.close')}
+                            aria-label={t('managed.orb.removeAttachmentAria', {
+                              name: t('managed.orb.pastedTextChip', {
+                                count: formatNumber(snippet.charCount),
+                              }),
+                            })}
                           >
-                            <X size={10} />
+                            <X size={10} aria-hidden="true" />
                           </ChromeButton>
                         </span>
                       ))}
@@ -4095,12 +4108,13 @@ export function SpiritOrbDock({
                           <span className="hi0-spirit-file-chip__name">{file.name}</span>
                           <ChromeButton
                             type="button"
+                            className="hi0-icon-hit-24"
                             onClick={() =>
                               setPendingFiles((prev) => prev.filter((item) => item.id !== file.id))
                             }
-                            aria-label={t('common.close')}
+                            aria-label={t('managed.orb.removeAttachmentAria', { name: file.name })}
                           >
-                            <X size={10} />
+                            <X size={10} aria-hidden="true" />
                           </ChromeButton>
                         </span>
                       ))}

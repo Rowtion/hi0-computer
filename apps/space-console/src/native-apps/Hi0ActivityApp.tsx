@@ -991,7 +991,7 @@ export function Hi0ActivityApp({
               {searchQuery ? (
                 <button
                   type="button"
-                  className="hi0-act-rail__search-clear"
+                  className="hi0-act-rail__search-clear hi0-icon-hit-24"
                   aria-label={t('desktop.launcher.clearSearchAria')}
                   onClick={() => setSearchQuery('')}
                 >

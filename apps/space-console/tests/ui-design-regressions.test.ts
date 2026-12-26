@@ -1541,6 +1541,176 @@ test('WCAG 2.2 SC 2.5.8: shared .hi0-icon-hit-24 utility and 24px hit targets co
   );
   const ioCopyMatches = sessionDetailTsx.match(/className="hi0-msess__io-copy hi0-icon-hit-24"/g) ?? [];
   assert.equal(ioCopyMatches.length, 2, 'Both input and output copy buttons must apply hi0-icon-hit-24');
+
+  // 6. Step Replay Modal scrubber (24px hit wrapper around 6px visual rail)
+  const replayTsx = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/StepReplayModal.tsx'),
+    'utf8',
+  );
+  assert.match(
+    replayTsx,
+    /role="slider"[\s\S]*?className="hi0-msess-replay__scrubber"[\s\S]*?<div className="hi0-msess-replay__scrubber-track">/,
+  );
+  assert.match(
+    sessionViewCss,
+    /\.hi0-msess-replay__scrubber\s*\{[^}]*min-width:\s*var\(--hi0-target-min,\s*24px\);[^}]*min-height:\s*var\(--hi0-target-min,\s*24px\);/s,
+  );
+  assert.match(
+    sessionViewCss,
+    /\.hi0-msess-replay__scrubber-track\s*\{[^}]*height:\s*6px;/s,
+  );
+
+  // 7. Session detail composer attachment remove buttons + file-name-qualified aria-labels
+  assert.match(
+    sessionViewCss,
+    /\.hi0-msess__att-remove\s*\{[^}]*min-width:\s*var\(--hi0-target-min,\s*24px\);[^}]*min-height:\s*var\(--hi0-target-min,\s*24px\);/s,
+  );
+  const attRemoveMatches =
+    sessionDetailTsx.match(/className="hi0-msess__att-remove hi0-icon-hit-24"/g) ?? [];
+  assert.equal(
+    attRemoveMatches.length,
+    2,
+    'Both image and file attachment remove buttons in ManagedSessionDetailView must apply hi0-icon-hit-24',
+  );
+  assert.match(
+    sessionDetailTsx,
+    /aria-label=\{t\('activity\.managed\.removeAttachmentAria',\s*\{\s*name:\s*img\.name\s*\}\)\}/,
+  );
+  assert.match(
+    sessionDetailTsx,
+    /aria-label=\{t\('activity\.managed\.removeAttachmentAria',\s*\{\s*name:\s*file\.name\s*\}\)\}/,
+  );
+  const enAppsJson = readFileSync(resolve(consoleRoot, 'src/i18n/locales/en/apps.json'), 'utf8');
+  const zhAppsJson = readFileSync(
+    resolve(consoleRoot, 'src/i18n/locales/zh-Hans/apps.json'),
+    'utf8',
+  );
+  assert.match(enAppsJson, /"activity\.managed\.removeAttachmentAria":\s*"[^"]*\{\{name\}\}[^"]*"/);
+  assert.match(zhAppsJson, /"activity\.managed\.removeAttachmentAria":\s*"[^"]*\{\{name\}\}[^"]*"/);
+
+  // 8. Spirit Orb Dock & Live Voice Overlays
+  const spiritOrbTsx = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/SpiritOrbDock.tsx'),
+    'utf8',
+  );
+  const liveVoiceCss = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/live-voice-overlays.css'),
+    'utf8',
+  );
+  assert.match(spiritOrbTsx, /className="hi0-spirit-drop-banner__clear hi0-icon-hit-24"/);
+  assert.match(spiritOrbTsx, /className="hi0-spirit-live-caption__mute hi0-icon-hit-24"/);
+  assert.match(spiritOrbTsx, /className="hi0-spirit-sidecar__close hi0-icon-hit-24"/);
+  assert.match(spiritOrbTsx, /className="hi0-spirit-ephemeral-reply__close hi0-icon-hit-24"/);
+  const spiritImgPseudoMatches =
+    spiritOrbTsx.match(/className="hi0-icon-hit-24 hi0-icon-hit-24--pseudo"/g) ?? [];
+  assert.equal(
+    spiritImgPseudoMatches.length,
+    2,
+    'Both capsule and panel image remove buttons in SpiritOrbDock must apply hi0-icon-hit-24--pseudo',
+  );
+  const spiritImgAriaMatches =
+    spiritOrbTsx.match(
+      /aria-label=\{t\('managed\.orb\.removeAttachmentAria',\s*\{\s*name:\s*img\.name\s*\}\)\}/g,
+    ) ?? [];
+  assert.equal(
+    spiritImgAriaMatches.length,
+    2,
+    'Both capsule and panel image remove buttons must interpolate img.name in aria-label',
+  );
+  const spiritFileAriaMatches =
+    spiritOrbTsx.match(
+      /aria-label=\{t\('managed\.orb\.removeAttachmentAria',\s*\{\s*name:\s*file\.name\s*\}\)\}/g,
+    ) ?? [];
+  assert.equal(
+    spiritFileAriaMatches.length,
+    2,
+    'Both capsule and panel file remove buttons must interpolate file.name in aria-label',
+  );
+  const enDesktopJson = readFileSync(
+    resolve(consoleRoot, 'src/i18n/locales/en/desktop.json'),
+    'utf8',
+  );
+  const zhDesktopJson = readFileSync(
+    resolve(consoleRoot, 'src/i18n/locales/zh-Hans/desktop.json'),
+    'utf8',
+  );
+  assert.match(enDesktopJson, /"managed\.orb\.removeAttachmentAria":\s*"[^"]*\{\{name\}\}[^"]*"/);
+  assert.match(zhDesktopJson, /"managed\.orb\.removeAttachmentAria":\s*"[^"]*\{\{name\}\}[^"]*"/);
+  assert.match(
+    managedStageCss,
+    /\.hi0-spirit-ephemeral-reply__close\s*\{[^}]*min-width:\s*var\(--hi0-target-min,\s*24px\);[^}]*min-height:\s*var\(--hi0-target-min,\s*24px\);/s,
+  );
+  assert.match(
+    managedStageCss,
+    /\.hi0-spirit-capsule__img-chip\s*\{[^}]*overflow:\s*visible;/s,
+  );
+  assert.match(
+    managedStageCss,
+    /\.hi0-spirit-duplex-switch__btn\s*\{[^}]*min-height:\s*var\(--hi0-target-min,\s*24px\);/s,
+  );
+  assert.match(
+    managedStageCss,
+    /\.hi0-spirit-sidecar__close\s*\{[^}]*min-width:\s*var\(--hi0-target-min,\s*24px\);[^}]*min-height:\s*var\(--hi0-target-min,\s*24px\);/s,
+  );
+  assert.match(
+    liveVoiceCss,
+    /\.hi0-spirit-live-caption__model\s*\{[^}]*min-height:\s*var\(--hi0-target-min,\s*24px\);/s,
+  );
+  assert.match(
+    liveVoiceCss,
+    /\.hi0-spirit-live-caption__mute\s*\{[^}]*min-width:\s*var\(--hi0-target-min,\s*24px\);[^}]*min-height:\s*var\(--hi0-target-min,\s*24px\);/s,
+  );
+  assert.match(
+    liveVoiceCss,
+    /\.hi0-spirit-live-caption__cta\s*\{[^}]*min-height:\s*var\(--hi0-target-min,\s*24px\);/s,
+  );
+  assert.match(
+    liveVoiceCss,
+    /\.hi0-spirit-drop-banner__clear\s*\{[^}]*min-width:\s*var\(--hi0-target-min,\s*24px\);[^}]*min-height:\s*var\(--hi0-target-min,\s*24px\);/s,
+  );
+  assert.match(
+    liveVoiceCss,
+    /\.hi0-spirit-file-chip button\s*\{[^}]*min-width:\s*var\(--hi0-target-min,\s*24px\);[^}]*min-height:\s*var\(--hi0-target-min,\s*24px\);/s,
+  );
+
+  // 9. Stage Model Popover
+  const modelPopoverTsx = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/StageModelPopover.tsx'),
+    'utf8',
+  );
+  assert.match(modelPopoverTsx, /className="hi0-stmp__clear hi0-icon-hit-24"/);
+  assert.match(modelPopoverTsx, /className="hi0-stmp__refresh hi0-icon-hit-24"/);
+  assert.match(
+    managedStageCss,
+    /\.hi0-stmp__clear\s*\{[^}]*min-width:\s*var\(--hi0-target-min,\s*24px\);[^}]*min-height:\s*var\(--hi0-target-min,\s*24px\);/s,
+  );
+  assert.match(
+    managedStageCss,
+    /\.hi0-stmp__more\s*\{[^}]*min-height:\s*var\(--hi0-target-min,\s*24px\);/s,
+  );
+  assert.match(
+    managedStageCss,
+    /\.hi0-stmp__refresh\s*\{[^}]*min-width:\s*var\(--hi0-target-min,\s*24px\);[^}]*min-height:\s*var\(--hi0-target-min,\s*24px\);/s,
+  );
+
+  // 10. Activity Rail Search Clear & Queue Priority Select
+  const activityAppTsx = readFileSync(
+    resolve(consoleRoot, 'src/native-apps/Hi0ActivityApp.tsx'),
+    'utf8',
+  );
+  const activityCss = readFileSync(
+    resolve(consoleRoot, 'src/native-apps/hi0-activity.css'),
+    'utf8',
+  );
+  assert.match(activityAppTsx, /className="hi0-act-rail__search-clear hi0-icon-hit-24"/);
+  assert.match(
+    activityCss,
+    /\.hi0-act-rail__search-clear\s*\{[^}]*min-width:\s*var\(--hi0-target-min,\s*24px\);[^}]*min-height:\s*var\(--hi0-target-min,\s*24px\);/s,
+  );
+  assert.match(
+    activityCss,
+    /\.hi0-qs-priority-select\s*\{[^}]*min-height:\s*var\(--hi0-target-min,\s*24px\);/s,
+  );
 });
 
 test('Desktop toasts mount in a dedicated top-level layer above overlays and .hi0-fs-exit-zone stays below and gated by overlays', async () => {
