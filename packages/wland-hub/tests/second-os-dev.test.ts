@@ -756,3 +756,476 @@ test('DevPortProxyManager destroys proxyReq and upstream tunnel when piped POST 
     await new Promise<void>((r) => guestServer.close(() => r()));
   }
 });
+
+test('DevPortProxyManager reuses pooled keep-alive CONNECT tunnels across sequential GET requests', async () => {
+  const seenConnectionHeaders: Array<string | undefined> = [];
+  const devServer = http.createServer((req, res) => {
+    seenConnectionHeaders.push(req.headers.connection);
+    const body = JSON.stringify({ ok: true, url: req.url });
+    res.writeHead(200, {
+      'Content-Type': 'application/json',
+      'Content-Length': Buffer.byteLength(body),
+    });
+    res.end(body);
+  });
+  await new Promise<void>((r) => devServer.listen(0, '127.0.0.1', r));
+  const devPort = (devServer.address() as net.AddressInfo).port;
+
+  let hubPort = 0;
+  let openCount = 0;
+  const proxy = new DevPortProxyManager({
+    getLauncherPort: () => 48100,
+    getHubPort: () => hubPort,
+    fetchGuestPorts: async () => [
+      {
+        port: devPort,
+        bind: '127.0.0.1',
+        protocol: 'tcp',
+        pid: 401,
+        process: 'vite',
+        cmdline: 'vite',
+        suggestedName: 'pooled',
+      },
+    ],
+    openTunnel: async (port) => {
+      openCount += 1;
+      const socket = await new Promise<net.Socket>((resolveConn, rejectConn) => {
+        const s = net.createConnection({ host: '127.0.0.1', port }, () => resolveConn(s));
+        s.once('error', rejectConn);
+      });
+      return { socket, initialData: Buffer.alloc(0) };
+    },
+  });
+
+  const hostServer = http.createServer((req, res) => {
+    const parsed = parsePortlessHost(req.headers.host);
+    if (!parsed) {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+    void proxy.handlePortlessHttp(req, res, parsed);
+  });
+  await new Promise<void>((r) => hostServer.listen(0, '127.0.0.1', r));
+  hubPort = (hostServer.address() as net.AddressInfo).port;
+
+  try {
+    for (let i = 0; i < 15; i += 1) {
+      const resp = await new Promise<{ status: number; body: string }>((resolveRes, rejectReq) => {
+        const req = http.request(
+          {
+            host: '127.0.0.1',
+            port: hubPort,
+            path: `/asset-${i}.js`,
+            method: 'GET',
+            headers: { Host: `${devPort}.hi0.localhost:${hubPort}` },
+          },
+          (res) => {
+            let body = '';
+            res.setEncoding('utf8');
+            res.on('data', (c) => {
+              body += c;
+            });
+            res.on('end', () => resolveRes({ status: res.statusCode ?? 0, body }));
+          },
+        );
+        req.on('error', rejectReq);
+        req.end();
+      });
+      assert.equal(resp.status, 200);
+      assert.equal(JSON.parse(resp.body).url, `/asset-${i}.js`);
+    }
+    assert.equal(openCount, 1, 'Sequential GET requests must reuse a single pooled CONNECT tunnel');
+    assert.ok(
+      seenConnectionHeaders.every((h) => (h ?? '').toLowerCase() !== 'close'),
+      `Expected HTTP/1.1 keep-alive without forced Connection: close, got: ${JSON.stringify(seenConnectionHeaders)}`,
+    );
+  } finally {
+    await proxy.close();
+    hostServer.closeAllConnections?.();
+    devServer.closeAllConnections?.();
+    await new Promise<void>((r) => hostServer.close(() => r()));
+    await new Promise<void>((r) => devServer.close(() => r()));
+  }
+});
+
+test('DevPortProxyManager enforces maxSockets and maxFreeSockets per port and evicts pools on launcher port change, idle timeout, and close', async () => {
+  const devServer = http.createServer((_req, res) => {
+    setTimeout(() => {
+      res.writeHead(200, { 'Content-Length': '2' });
+      res.end('ok');
+    }, 35);
+  });
+  await new Promise<void>((r) => devServer.listen(0, '127.0.0.1', r));
+  const devPort = (devServer.address() as net.AddressInfo).port;
+
+  let hubPort = 0;
+  let launcherPort = 48101;
+  const openedSockets: net.Socket[] = [];
+  const proxy = new DevPortProxyManager({
+    getLauncherPort: () => launcherPort,
+    getHubPort: () => hubPort,
+    poolMaxSockets: 2,
+    poolMaxFreeSockets: 1,
+    poolIdleTimeoutMs: 120,
+    fetchGuestPorts: async () => [
+      {
+        port: devPort,
+        bind: '127.0.0.1',
+        protocol: 'tcp',
+        pid: 402,
+        process: 'vite',
+        cmdline: 'vite',
+        suggestedName: 'bounded',
+      },
+    ],
+    openTunnel: async (port) => {
+      await new Promise((r) => setTimeout(r, 15));
+      const socket = await new Promise<net.Socket>((resolveConn, rejectConn) => {
+        const s = net.createConnection({ host: '127.0.0.1', port }, () => resolveConn(s));
+        s.once('error', rejectConn);
+      });
+      openedSockets.push(socket);
+      return { socket, initialData: Buffer.alloc(0) };
+    },
+  });
+
+  const hostServer = http.createServer((req, res) => {
+    const parsed = parsePortlessHost(req.headers.host);
+    if (!parsed) {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+    void proxy.handlePortlessHttp(req, res, parsed);
+  });
+  await new Promise<void>((r) => hostServer.listen(0, '127.0.0.1', r));
+  hubPort = (hostServer.address() as net.AddressInfo).port;
+
+  const sendGet = (path: string) =>
+    new Promise<number>((resolveStatus, rejectReq) => {
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port: hubPort,
+          path,
+          method: 'GET',
+          headers: { Host: `${devPort}.hi0.localhost:${hubPort}` },
+        },
+        (res) => {
+          res.resume();
+          res.on('end', () => resolveStatus(res.statusCode ?? 0));
+        },
+      );
+      req.on('error', rejectReq);
+      req.end();
+    });
+
+  try {
+    // 1. Burst of 6 concurrent requests must never open more than maxSockets (2) tunnels
+    const statuses = await Promise.all(Array.from({ length: 6 }, (_, i) => sendGet(`/burst-${i}`)));
+    assert.deepEqual(statuses, [200, 200, 200, 200, 200, 200]);
+    assert.ok(
+      openedSockets.length <= 2,
+      `Expected at most maxSockets=2 tunnels opened, got ${openedSockets.length}`,
+    );
+
+    // 2. After burst settles, at most maxFreeSockets (1) idle tunnel remains open
+    await new Promise((r) => setTimeout(r, 20));
+    const aliveAfterBurst = openedSockets.filter((s) => !s.destroyed);
+    assert.equal(
+      aliveAfterBurst.length,
+      1,
+      `Expected at most maxFreeSockets=1 idle tunnel, got ${aliveAfterBurst.length}`,
+    );
+
+    // 3. Changing launcherPort evicts and destroys previous pooled sockets
+    const beforeRotation = openedSockets.slice();
+    launcherPort = 48102;
+    assert.equal(await sendGet('/after-rotate'), 200);
+    for (const oldSock of beforeRotation) {
+      assert.equal(oldSock.destroyed, true, 'Old pooled socket must be destroyed on launcher port change');
+    }
+    const postRotationSock = openedSockets[openedSockets.length - 1]!;
+    assert.equal(postRotationSock.destroyed, false);
+
+    // 4. Idle agent eviction destroys unused pooled socket after poolIdleTimeoutMs
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(postRotationSock.destroyed, true, 'Idle pooled socket must be destroyed after poolIdleTimeoutMs');
+
+    // 5. DevPortProxyManager.close() destroys any active/idle pooled sockets immediately
+    assert.equal(await sendGet('/before-close'), 200);
+    const beforeCloseSock = openedSockets[openedSockets.length - 1]!;
+    assert.equal(beforeCloseSock.destroyed, false);
+    await proxy.close();
+    assert.equal(beforeCloseSock.destroyed, true, 'Pooled socket must be destroyed on close()');
+  } finally {
+    await proxy.close();
+    hostServer.closeAllConnections?.();
+    devServer.closeAllConnections?.();
+    await new Promise<void>((r) => hostServer.close(() => r()));
+    await new Promise<void>((r) => devServer.close(() => r()));
+  }
+});
+
+test('DevPortProxyManager retries stale pooled tunnel once for GET and HEAD and returns 502 without retrying POST', async () => {
+  // Raw TCP server speaking HTTP/1.1 keep-alive so we can deterministically drop a reused
+  // pooled connection on the next incoming request bytes (simulating a guest dev server restart).
+  let dropNextRequestOnSocket: net.Socket | null = null;
+  let lastAcceptedSocket: net.Socket | null = null;
+  const rawServer = net.createServer((sock) => {
+    lastAcceptedSocket = sock;
+    let buf = Buffer.alloc(0);
+    sock.on('data', (chunk) => {
+      if (dropNextRequestOnSocket === sock) {
+        dropNextRequestOnSocket = null;
+        sock.destroy();
+        return;
+      }
+      buf = Buffer.concat([buf, chunk]);
+      const headerEnd = buf.indexOf('\r\n\r\n');
+      if (headerEnd === -1) return;
+      const reqLine = buf.subarray(0, headerEnd).toString('latin1').split('\r\n', 1)[0] ?? '';
+      const method = reqLine.split(' ')[0] ?? 'GET';
+      buf = buf.subarray(headerEnd + 4);
+      const body = method === 'HEAD' ? '' : JSON.stringify({ ok: true, method });
+      const contentLen = method === 'HEAD' ? 2 : Buffer.byteLength(body);
+      sock.write(
+        `HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${contentLen}\r\nConnection: keep-alive\r\n\r\n${body}`,
+      );
+    });
+    sock.on('error', () => sock.destroy());
+  });
+  await new Promise<void>((r) => rawServer.listen(0, '127.0.0.1', r));
+  const devPort = (rawServer.address() as net.AddressInfo).port;
+
+  let hubPort = 0;
+  let openCount = 0;
+  const proxy = new DevPortProxyManager({
+    getLauncherPort: () => 48103,
+    getHubPort: () => hubPort,
+    fetchGuestPorts: async () => [
+      {
+        port: devPort,
+        bind: '127.0.0.1',
+        protocol: 'tcp',
+        pid: 403,
+        process: 'vite',
+        cmdline: 'vite',
+        suggestedName: 'retryable',
+      },
+    ],
+    openTunnel: async (port) => {
+      openCount += 1;
+      const socket = await new Promise<net.Socket>((resolveConn, rejectConn) => {
+        const s = net.createConnection({ host: '127.0.0.1', port }, () => resolveConn(s));
+        s.once('error', rejectConn);
+      });
+      return { socket, initialData: Buffer.alloc(0) };
+    },
+  });
+
+  const hostServer = http.createServer((req, res) => {
+    const parsed = parsePortlessHost(req.headers.host);
+    if (!parsed) {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+    void proxy.handlePortlessHttp(req, res, parsed);
+  });
+  await new Promise<void>((r) => hostServer.listen(0, '127.0.0.1', r));
+  hubPort = (hostServer.address() as net.AddressInfo).port;
+
+  const sendReq = (method: string, path: string, body?: string) =>
+    new Promise<{ status: number; body: string }>((resolveRes, rejectReq) => {
+      const headers: http.OutgoingHttpHeaders = { Host: `${devPort}.hi0.localhost:${hubPort}` };
+      if (body !== undefined) {
+        headers['Content-Length'] = Buffer.byteLength(body);
+      }
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port: hubPort,
+          path,
+          method,
+          headers,
+        },
+        (res) => {
+          let acc = '';
+          res.setEncoding('utf8');
+          res.on('data', (c) => {
+            acc += c;
+          });
+          res.on('end', () => resolveRes({ status: res.statusCode ?? 0, body: acc }));
+        },
+      );
+      req.on('error', rejectReq);
+      if (body !== undefined) req.write(body);
+      req.end();
+    });
+
+  try {
+    // 1. Prime the pool with an initial GET (opens tunnel #1)
+    assert.equal((await sendReq('GET', '/prime')).status, 200);
+    assert.equal(openCount, 1);
+
+    // 2. Make tunnel #1 drop on next request; GET must retry once on fresh tunnel #2 and succeed
+    dropNextRequestOnSocket = lastAcceptedSocket;
+    const retriedGet = await sendReq('GET', '/after-restart-get');
+    assert.equal(retriedGet.status, 200);
+    assert.equal(openCount, 2, 'GET on stale pooled socket must retry once on a fresh tunnel');
+
+    // 3. Make tunnel #2 drop on next request; HEAD must retry once on fresh tunnel #3 and succeed
+    dropNextRequestOnSocket = lastAcceptedSocket;
+    const retriedHead = await sendReq('HEAD', '/after-restart-head');
+    assert.equal(retriedHead.status, 200);
+    assert.equal(openCount, 3, 'HEAD on stale pooled socket must retry once on a fresh tunnel');
+
+    // 4. Make tunnel #3 drop on next request; POST must NOT retry and must return 502
+    dropNextRequestOnSocket = lastAcceptedSocket;
+    const failedPost = await sendReq('POST', '/mutate', '{"x":1}');
+    assert.equal(failedPost.status, 502, 'POST on stale pooled socket must return 502 without retrying');
+    assert.equal(openCount, 3, 'POST must not automatically retry on a new tunnel');
+  } finally {
+    await proxy.close();
+    hostServer.closeAllConnections?.();
+    await new Promise<void>((r) => hostServer.close(() => r()));
+    await new Promise<void>((r) => rawServer.close(() => r()));
+  }
+});
+
+test('DevPortProxyManager allocates dedicated tunnels for handlePortlessUpgrade and startHostForward', async () => {
+  const tcpServer = net.createServer((sock) => {
+    sock.on('data', (chunk) => {
+      const text = chunk.toString('latin1');
+      if (text.startsWith('GET /ws ')) {
+        sock.write(
+          'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n',
+        );
+      } else if (text.startsWith('GET /http ')) {
+        sock.write('HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok');
+      } else {
+        sock.write(Buffer.concat([Buffer.from('ECHO:'), chunk]));
+      }
+    });
+    sock.on('error', () => sock.destroy());
+  });
+  await new Promise<void>((r) => tcpServer.listen(0, '127.0.0.1', r));
+  const targetPort = (tcpServer.address() as net.AddressInfo).port;
+
+  let hubPort = 0;
+  let openCount = 0;
+  const proxy = new DevPortProxyManager({
+    getLauncherPort: () => 48104,
+    getHubPort: () => hubPort,
+    fetchGuestPorts: async () => [
+      {
+        port: targetPort,
+        bind: '127.0.0.1',
+        protocol: 'tcp',
+        pid: 404,
+        process: 'node',
+        cmdline: 'node',
+        suggestedName: 'dedicated',
+      },
+    ],
+    openTunnel: async (port) => {
+      openCount += 1;
+      const socket = await new Promise<net.Socket>((resolveConn, rejectConn) => {
+        const s = net.createConnection({ host: '127.0.0.1', port }, () => resolveConn(s));
+        s.once('error', rejectConn);
+      });
+      return { socket, initialData: Buffer.alloc(0) };
+    },
+  });
+
+  const hostServer = http.createServer((req, res) => {
+    const parsed = parsePortlessHost(req.headers.host);
+    if (!parsed) {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+    void proxy.handlePortlessHttp(req, res, parsed);
+  });
+  hostServer.on('upgrade', (req, socket, head) => {
+    const parsed = parsePortlessHost(req.headers.host);
+    if (!parsed) {
+      socket.destroy();
+      return;
+    }
+    void proxy.handlePortlessUpgrade(req, socket, head, parsed);
+  });
+  await new Promise<void>((r) => hostServer.listen(0, '127.0.0.1', r));
+  hubPort = (hostServer.address() as net.AddressInfo).port;
+
+  try {
+    // 1. Prime HTTP pool (tunnel #1)
+    await new Promise<void>((resolveReq, rejectReq) => {
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port: hubPort,
+          path: '/http',
+          method: 'GET',
+          headers: { Host: `${targetPort}.hi0.localhost:${hubPort}` },
+        },
+        (res) => {
+          res.resume();
+          res.on('end', () => resolveReq());
+        },
+      );
+      req.on('error', rejectReq);
+      req.end();
+    });
+    assert.equal(openCount, 1);
+
+    // 2. WebSocket upgrade allocates dedicated tunnel #2 (does not reuse HTTP pool)
+    const wsPayload = await new Promise<string>((resolveWs, rejectWs) => {
+      const sock = net.createConnection({ host: '127.0.0.1', port: hubPort }, () => {
+        sock.write(
+          `GET /ws HTTP/1.1\r\nHost: ${targetPort}.hi0.localhost:${hubPort}\r\nOrigin: http://${targetPort}.hi0.localhost:${hubPort}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n`,
+        );
+      });
+      let acc = '';
+      let sent = false;
+      sock.on('data', (c) => {
+        acc += c.toString('latin1');
+        if (!sent && acc.includes('\r\n\r\n')) {
+          sent = true;
+          sock.write('PING_WS');
+        } else if (acc.includes('ECHO:PING_WS')) {
+          sock.destroy();
+          resolveWs(acc);
+        }
+      });
+      sock.once('error', rejectWs);
+    });
+    assert.match(wsPayload, /101 Switching Protocols/);
+    assert.match(wsPayload, /ECHO:PING_WS/);
+    assert.equal(openCount, 2, 'WebSocket upgrade must open a dedicated tunnel');
+
+    // 3. startHostForward allocates dedicated tunnel #3 for raw TCP traffic
+    const fwd = await proxy.startHostForward(targetPort, 0);
+    assert.equal(fwd.ok, true);
+    assert.ok(typeof fwd.hostPort === 'number' && fwd.hostPort > 0);
+    const tcpEcho = await new Promise<string>((resolveTcp, rejectTcp) => {
+      const sock = net.createConnection({ host: '127.0.0.1', port: fwd.hostPort! }, () => {
+        sock.write('RAW_TCP_DATA');
+      });
+      sock.once('data', (c) => {
+        sock.destroy();
+        resolveTcp(c.toString('latin1'));
+      });
+      sock.once('error', rejectTcp);
+    });
+    assert.equal(tcpEcho, 'ECHO:RAW_TCP_DATA');
+    assert.equal(openCount, 3, 'startHostForward must open a dedicated tunnel');
+  } finally {
+    await proxy.close();
+    hostServer.closeAllConnections?.();
+    await new Promise<void>((r) => hostServer.close(() => r()));
+    await new Promise<void>((r) => tcpServer.close(() => r()));
+  }
+});

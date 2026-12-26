@@ -34,6 +34,9 @@ export interface ParsedPortlessHost {
 const PORTLESS_SUFFIX = '.hi0.localhost';
 const VALID_ALIAS_RE = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
 const DEFAULT_PORTLESS_HTTP_TIMEOUT_MS = 30_000;
+const DEFAULT_POOL_MAX_SOCKETS = 16;
+const DEFAULT_POOL_MAX_FREE_SOCKETS = 8;
+const DEFAULT_POOL_IDLE_TIMEOUT_MS = 30_000;
 
 export function isValidDevPort(port: number): boolean {
   return (
@@ -86,6 +89,7 @@ export function openGuestTcpTunnel(
     }
 
     const sock = net.createConnection({ host: '127.0.0.1', port: launcherPort });
+    sock.setNoDelay(true);
     let settled = false;
     let headerBuf = Buffer.alloc(0);
 
@@ -202,6 +206,12 @@ export interface DevPortProxyManagerOptions {
   configFilePath?: string;
   /** Optional timeout in ms for proxied portless HTTP requests (default 30000ms). */
   httpRequestTimeoutMs?: number;
+  /** Optional max concurrent pooled HTTP/1.1 CONNECT tunnels per guest port (default 16). */
+  poolMaxSockets?: number;
+  /** Optional max idle pooled HTTP/1.1 CONNECT tunnels per guest port (default 8). */
+  poolMaxFreeSockets?: number;
+  /** Optional idle timeout in ms for pooled tunnels and per-port agents (default 30000ms). */
+  poolIdleTimeoutMs?: number;
   /** Optional override for unit tests. */
   fetchGuestPorts?: () => Promise<DiscoveredGuestPort[]>;
   /** Optional tunnel opener override for unit tests. */
@@ -215,12 +225,179 @@ interface ActiveHostForward {
   sockets: Set<net.Socket>;
 }
 
+interface QueuedAgentRequest {
+  req: http.ClientRequest;
+  options: http.RequestOptions;
+}
+
+/**
+ * Bounded per-guest-port HTTP/1.1 keep-alive Agent backed by persistent CONNECT tunnels.
+ * Enforces `maxSockets` even while async CONNECT handshakes are in flight.
+ */
+class GuestTunnelAgent extends http.Agent {
+  private readonly guestPort: number;
+  private readonly openTunnelFn: (
+    guestPort: number,
+  ) => Promise<{ socket: net.Socket; initialData: Buffer }>;
+  private pendingDials = 0;
+  private readonly waitQueue: QueuedAgentRequest[] = [];
+  private isDestroyed = false;
+
+  constructor(
+    guestPort: number,
+    openTunnelFn: (guestPort: number) => Promise<{ socket: net.Socket; initialData: Buffer }>,
+    options: http.AgentOptions,
+  ) {
+    super(options);
+    this.guestPort = guestPort;
+    this.openTunnelFn = openTunnelFn;
+    this.on('free', () => {
+      queueMicrotask(() => this.drainWaitQueue());
+    });
+  }
+
+  private countSockets(dict: NodeJS.ReadOnlyDict<net.Socket[]>): number {
+    let count = 0;
+    for (const arr of Object.values(dict)) {
+      if (!arr) continue;
+      for (const s of arr) {
+        if (!s.destroyed) count += 1;
+      }
+    }
+    return count;
+  }
+
+  private hasUsableFreeSocket(): boolean {
+    for (const arr of Object.values(this.freeSockets)) {
+      if (arr && arr.some((s) => !s.destroyed)) return true;
+    }
+    return false;
+  }
+
+  // Node's internal http.Agent calls addRequest(req, options) when scheduling a request.
+  addRequest(req: http.ClientRequest, options: http.RequestOptions): void {
+    if (this.isDestroyed) {
+      req.destroy(new Error('Dev port proxy pool closed'));
+      return;
+    }
+    if (!this.hasUsableFreeSocket()) {
+      const total =
+        this.countSockets(this.sockets) +
+        this.countSockets(this.freeSockets) +
+        this.pendingDials;
+      if (total >= this.maxSockets) {
+        this.waitQueue.push({ req, options });
+        return;
+      }
+    }
+    (
+      http.Agent.prototype as unknown as {
+        addRequest(r: http.ClientRequest, o: http.RequestOptions): void;
+      }
+    ).addRequest.call(this, req, options);
+  }
+
+  private drainWaitQueue(): void {
+    if (this.isDestroyed) return;
+    while (this.waitQueue.length > 0) {
+      const head = this.waitQueue[0];
+      if (!head || head.req.destroyed) {
+        this.waitQueue.shift();
+        continue;
+      }
+      const total =
+        this.countSockets(this.sockets) +
+        this.countSockets(this.freeSockets) +
+        this.pendingDials;
+      if (!this.hasUsableFreeSocket() && total >= this.maxSockets) {
+        break;
+      }
+      this.waitQueue.shift();
+      (
+        http.Agent.prototype as unknown as {
+          addRequest(r: http.ClientRequest, o: http.RequestOptions): void;
+        }
+      ).addRequest.call(this, head.req, head.options);
+    }
+  }
+
+  override createConnection(
+    _options: http.ClientRequestArgs,
+    callback?: (err: Error | null, stream: Duplex) => void,
+  ): Duplex | null | undefined {
+    const cb = callback;
+    if (!cb) return undefined;
+    if (this.isDestroyed) {
+      queueMicrotask(() => cb(new Error('Dev port proxy pool closed'), undefined as unknown as Duplex));
+      return undefined;
+    }
+    this.pendingDials += 1;
+    void this.openTunnelFn(this.guestPort)
+      .then(({ socket, initialData }) => {
+        this.pendingDials = Math.max(0, this.pendingDials - 1);
+        if (this.isDestroyed) {
+          socket.destroy();
+          cb(new Error('Dev port proxy pool closed'), undefined as unknown as Duplex);
+          return;
+        }
+        if (typeof socket.setNoDelay === 'function') {
+          socket.setNoDelay(true);
+        }
+        if (initialData.length > 0) {
+          socket.unshift(initialData);
+        }
+        socket.once('close', () => {
+          queueMicrotask(() => this.drainWaitQueue());
+        });
+        cb(null, socket);
+        queueMicrotask(() => this.drainWaitQueue());
+      })
+      .catch((err: unknown) => {
+        this.pendingDials = Math.max(0, this.pendingDials - 1);
+        const error = err instanceof Error ? err : new Error(String(err));
+        cb(error, undefined as unknown as Duplex);
+        queueMicrotask(() => this.drainWaitQueue());
+      });
+    return undefined;
+  }
+
+  evictFreeSockets(): void {
+    for (const arr of Object.values(this.freeSockets)) {
+      if (!arr) continue;
+      for (const sock of arr.slice()) {
+        sock.destroy();
+      }
+    }
+  }
+
+  override destroy(): void {
+    this.isDestroyed = true;
+    const queued = this.waitQueue.splice(0);
+    for (const { req } of queued) {
+      if (!req.destroyed) {
+        req.destroy(new Error('Dev port proxy pool closed'));
+      }
+    }
+    super.destroy();
+  }
+}
+
+interface PortAgentEntry {
+  agent: GuestTunnelAgent;
+  activeRequests: number;
+  idleTimer: ReturnType<typeof setTimeout> | null;
+  destroyed: boolean;
+}
+
 export class DevPortProxyManager {
   private readonly getLauncherPort: () => number | null;
   private readonly getLauncherAuthHeaders?: () => Record<string, string>;
   private readonly getHubPort: () => number;
   private readonly configFilePath?: string;
   private readonly httpRequestTimeoutMs: number;
+  private readonly poolMaxSockets: number;
+  private readonly poolMaxFreeSockets: number;
+  private readonly poolIdleTimeoutMs: number;
   private readonly fetchGuestPortsOverride?: () => Promise<DiscoveredGuestPort[]>;
   private readonly openTunnelOverride?: (
     guestPort: number,
@@ -229,6 +406,8 @@ export class DevPortProxyManager {
   private readonly aliases = new Map<string, number>();
   private readonly forwards = new Map<number, ActiveHostForward>();
   private readonly oauthCallbacks = new Map<number, number>();
+  private readonly portAgents = new Map<number, PortAgentEntry>();
+  private lastPoolLauncherPort: number | null | undefined = undefined;
   private cachedPorts: { at: number; ports: DiscoveredGuestPort[] } | null = null;
 
   constructor(options: DevPortProxyManagerOptions) {
@@ -242,6 +421,25 @@ export class DevPortProxyManager {
       options.httpRequestTimeoutMs > 0
         ? Math.round(options.httpRequestTimeoutMs)
         : DEFAULT_PORTLESS_HTTP_TIMEOUT_MS;
+    this.poolMaxSockets =
+      typeof options.poolMaxSockets === 'number' &&
+      Number.isFinite(options.poolMaxSockets) &&
+      options.poolMaxSockets >= 1
+        ? Math.floor(options.poolMaxSockets)
+        : DEFAULT_POOL_MAX_SOCKETS;
+    const rawMaxFree =
+      typeof options.poolMaxFreeSockets === 'number' &&
+      Number.isFinite(options.poolMaxFreeSockets) &&
+      options.poolMaxFreeSockets >= 0
+        ? Math.floor(options.poolMaxFreeSockets)
+        : DEFAULT_POOL_MAX_FREE_SOCKETS;
+    this.poolMaxFreeSockets = Math.min(this.poolMaxSockets, rawMaxFree);
+    this.poolIdleTimeoutMs =
+      typeof options.poolIdleTimeoutMs === 'number' &&
+      Number.isFinite(options.poolIdleTimeoutMs) &&
+      options.poolIdleTimeoutMs > 0
+        ? Math.round(options.poolIdleTimeoutMs)
+        : DEFAULT_POOL_IDLE_TIMEOUT_MS;
     this.fetchGuestPortsOverride = options.fetchGuestPorts;
     this.openTunnelOverride = options.openTunnel;
     this.loadPersistedAliases();
@@ -507,9 +705,77 @@ export class DevPortProxyManager {
     return await openGuestTcpTunnel(launcherPort, guestPort, 5_000, this.getLauncherAuthHeaders?.());
   }
 
+  private destroyPortAgentEntry(guestPort: number, entry: PortAgentEntry): void {
+    if (entry.idleTimer) {
+      clearTimeout(entry.idleTimer);
+      entry.idleTimer = null;
+    }
+    entry.destroyed = true;
+    if (this.portAgents.get(guestPort) === entry) {
+      this.portAgents.delete(guestPort);
+    }
+    entry.agent.destroy();
+  }
+
+  private destroyAllPortAgents(): void {
+    for (const [guestPort, entry] of Array.from(this.portAgents.entries())) {
+      this.destroyPortAgentEntry(guestPort, entry);
+    }
+    this.portAgents.clear();
+  }
+
+  private acquirePortAgent(guestPort: number): PortAgentEntry {
+    const currentLauncherPort = this.getLauncherPort();
+    if (
+      this.lastPoolLauncherPort !== undefined &&
+      this.lastPoolLauncherPort !== currentLauncherPort
+    ) {
+      this.destroyAllPortAgents();
+    }
+    this.lastPoolLauncherPort = currentLauncherPort;
+
+    let entry = this.portAgents.get(guestPort);
+    if (!entry || entry.destroyed) {
+      const agent = new GuestTunnelAgent(guestPort, (port) => this.openTunnel(port), {
+        keepAlive: true,
+        maxSockets: this.poolMaxSockets,
+        maxFreeSockets: this.poolMaxFreeSockets,
+        timeout: this.poolIdleTimeoutMs,
+      });
+      entry = {
+        agent,
+        activeRequests: 0,
+        idleTimer: null,
+        destroyed: false,
+      };
+      this.portAgents.set(guestPort, entry);
+    }
+    if (entry.idleTimer) {
+      clearTimeout(entry.idleTimer);
+      entry.idleTimer = null;
+    }
+    entry.activeRequests += 1;
+    return entry;
+  }
+
+  private releasePortAgent(guestPort: number, entry: PortAgentEntry): void {
+    entry.activeRequests = Math.max(0, entry.activeRequests - 1);
+    if (entry.destroyed || entry.activeRequests > 0) return;
+    if (entry.idleTimer) {
+      clearTimeout(entry.idleTimer);
+    }
+    entry.idleTimer = setTimeout(() => {
+      entry.idleTimer = null;
+      if (entry.activeRequests === 0 && !entry.destroyed) {
+        this.destroyPortAgentEntry(guestPort, entry);
+      }
+    }, this.poolIdleTimeoutMs);
+    entry.idleTimer.unref?.();
+  }
+
   /**
    * Proxy an incoming HTTP request targeting `<name|port>.hi0.localhost:<hubPort>`
-   * directly into the guest dev server over the loopback CONNECT tunnel.
+   * directly into the guest dev server over the pooled loopback CONNECT tunnel.
    */
   async handlePortlessHttp(
     req: IncomingMessage,
@@ -525,7 +791,7 @@ export class DevPortProxyManager {
       res.end(body);
       return;
     }
-    // Pause incoming request stream while async port lookup & CONNECT tunnel setup runs
+    // Pause incoming request stream while async port lookup runs
     // so POST/PUT body chunks or GET end events are never lost before piping into proxyReq.
     req.pause();
     const guestPort = await this.resolvePortForHost(parsed);
@@ -549,38 +815,6 @@ export class DevPortProxyManager {
       return;
     }
 
-    let tunnel: { socket: net.Socket; initialData: Buffer };
-    try {
-      tunnel = await this.openTunnel(guestPort);
-    } catch (err) {
-      req.resume();
-      if (req.destroyed || res.destroyed) {
-        return;
-      }
-      const body = JSON.stringify({
-        ok: false,
-        error: `Cannot reach Hi0 dev server on port ${guestPort}: ${(err as Error).message}`,
-      });
-      res.writeHead(502, {
-        'Content-Type': 'application/json; charset=utf-8',
-        'Content-Length': Buffer.byteLength(body),
-        Connection: 'close',
-      });
-      res.end(body);
-      return;
-    }
-
-    if (req.destroyed || res.destroyed) {
-      tunnel.socket.destroy();
-      req.resume();
-      return;
-    }
-
-    const upstream = tunnel.socket;
-    if (tunnel.initialData.length > 0) {
-      upstream.unshift(tunnel.initialData);
-    }
-
     const fwdHeaders: http.OutgoingHttpHeaders = {};
     const origHost = req.headers.host ?? '';
     for (const [k, v] of Object.entries(req.headers)) {
@@ -592,147 +826,179 @@ export class DevPortProxyManager {
       fwdHeaders[k] = v;
     }
     fwdHeaders.host = `localhost:${guestPort}`;
-    fwdHeaders.connection = 'close';
     if (!fwdHeaders['x-forwarded-host'] && origHost) {
       fwdHeaders['x-forwarded-host'] = origHost;
       fwdHeaders['x-forwarded-proto'] = 'http';
     }
 
-    await new Promise<void>((resolveProxy) => {
-      let settled = false;
-      let timedOut = false;
-      let reqErrored = false;
-      let cleanupReqError: (() => void) | null = null;
-      const done = () => {
-        if (settled) return;
-        settled = true;
-        cleanupReqError?.();
-        cleanupReqError = null;
-        resolveProxy();
-      };
+    const method = (req.method ?? 'GET').toUpperCase();
+    const isIdempotent = method === 'GET' || method === 'HEAD';
+    const agentEntry = this.acquirePortAgent(guestPort);
 
-      const proxyReq = http.request(
-        {
-          host: 'localhost',
-          port: guestPort,
-          method: req.method ?? 'GET',
-          path: req.url ?? '/',
-          headers: fwdHeaders,
-          timeout: this.httpRequestTimeoutMs,
-          // NOTE: Do NOT set `agent: false` alongside `createConnection`!
-          // In Node.js, `agent: false` constructs a fresh default http.Agent that ignores
-          // `options.createConnection` and dials host localhost:<guestPort> directly instead of
-          // using the guest container CONNECT tunnel socket `upstream`.
-          createConnection: () => upstream,
-        },
-        (proxyRes) => {
-          const outHeaders: http.OutgoingHttpHeaders = {};
-          const raw = proxyRes.rawHeaders;
-          for (let i = 0; i < raw.length; i += 2) {
-            const key = raw[i];
-            const val = raw[i + 1] ?? '';
-            const low = key.toLowerCase();
-            if (low === 'connection' || low === 'keep-alive' || low === 'proxy-connection') {
-              continue;
-            }
-            const existing = outHeaders[key];
-            if (existing === undefined) {
-              outHeaders[key] = val;
-            } else if (Array.isArray(existing)) {
-              existing.push(val);
-            } else {
-              outHeaders[key] = [String(existing), val];
-            }
-          }
-          res.writeHead(proxyRes.statusCode ?? 502, proxyRes.statusMessage, outHeaders);
-          proxyRes.pipe(res);
-          proxyRes.on('end', () => {
-            upstream.destroy();
-            done();
-          });
-          proxyRes.on('error', () => {
-            if (!res.writableEnded) res.end();
-            upstream.destroy();
-            done();
-          });
-        },
-      );
-
-      // Arm the socket timeout explicitly because `createConnection` returns a pre-connected
-      // tunnel socket synchronously before Node.js applies `options.timeout` to the socket.
-      proxyReq.setTimeout(this.httpRequestTimeoutMs);
-
-      proxyReq.on('timeout', () => {
-        timedOut = true;
-        if (!res.headersSent) {
-          const body = JSON.stringify({
-            ok: false,
-            error: `Upstream dev server timed out on port ${guestPort} after ${this.httpRequestTimeoutMs}ms`,
-          });
-          res.writeHead(504, {
-            'Content-Type': 'application/json; charset=utf-8',
-            'Content-Length': Buffer.byteLength(body),
-            Connection: 'close',
-          });
-          res.end(body);
-        } else if (!res.writableEnded) {
-          res.end();
-        }
-        proxyReq.destroy();
-        upstream.destroy();
-        done();
-      });
-
-      proxyReq.on('error', (err) => {
-        if (timedOut || reqErrored) {
-          upstream.destroy();
-          done();
+    try {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const clientDisconnected =
+          res.destroyed || res.writableEnded || (req.destroyed && !req.readableEnded);
+        if (clientDisconnected) {
+          req.resume();
           return;
         }
-        if (!res.headersSent) {
-          const body = JSON.stringify({
-            ok: false,
-            error: `Upstream dev server error on port ${guestPort}: ${err.message}`,
-          });
-          res.writeHead(502, {
-            'Content-Type': 'application/json; charset=utf-8',
-            'Content-Length': Buffer.byteLength(body),
-          });
-          res.end(body);
-        } else if (!res.writableEnded) {
-          res.end();
-        }
-        upstream.destroy();
-        done();
-      });
 
-      res.on('close', () => {
-        if (!res.writableEnded) {
-          proxyReq.destroy();
-          upstream.destroy();
-        }
-        done();
-      });
+        const shouldRetry = await new Promise<boolean>((resolveAttempt) => {
+          let settled = false;
+          let timedOut = false;
+          let reqErrored = false;
+          let cleanupReqError: (() => void) | null = null;
+          let cleanupResClose: (() => void) | null = null;
+          const finish = (retry: boolean) => {
+            if (settled) return;
+            settled = true;
+            cleanupReqError?.();
+            cleanupReqError = null;
+            cleanupResClose?.();
+            cleanupResClose = null;
+            resolveAttempt(retry);
+          };
 
-      if (req.method === 'GET' || req.method === 'HEAD' || req.readableEnded) {
-        req.resume();
-        proxyReq.end();
-      } else {
-        const onReqError = () => {
-          reqErrored = true;
-          if (!res.writableEnded) {
-            res.end();
+          const proxyReq = http.request(
+            {
+              host: 'localhost',
+              port: guestPort,
+              method,
+              path: req.url ?? '/',
+              headers: fwdHeaders,
+              agent: agentEntry.agent,
+              timeout: this.httpRequestTimeoutMs,
+            },
+            (proxyRes) => {
+              const outHeaders: http.OutgoingHttpHeaders = {};
+              const raw = proxyRes.rawHeaders;
+              for (let i = 0; i < raw.length; i += 2) {
+                const key = raw[i];
+                const val = raw[i + 1] ?? '';
+                const low = key.toLowerCase();
+                if (low === 'connection' || low === 'keep-alive' || low === 'proxy-connection') {
+                  continue;
+                }
+                const existing = outHeaders[key];
+                if (existing === undefined) {
+                  outHeaders[key] = val;
+                } else if (Array.isArray(existing)) {
+                  existing.push(val);
+                } else {
+                  outHeaders[key] = [String(existing), val];
+                }
+              }
+              res.writeHead(proxyRes.statusCode ?? 502, proxyRes.statusMessage, outHeaders);
+              proxyRes.pipe(res);
+              proxyRes.on('end', () => {
+                finish(false);
+              });
+              proxyRes.on('error', () => {
+                if (!res.writableEnded) res.end();
+                proxyReq.destroy();
+                finish(false);
+              });
+            },
+          );
+
+          proxyReq.setTimeout(this.httpRequestTimeoutMs);
+
+          proxyReq.on('timeout', () => {
+            timedOut = true;
+            if (!res.headersSent) {
+              const body = JSON.stringify({
+                ok: false,
+                error: `Upstream dev server timed out on port ${guestPort} after ${this.httpRequestTimeoutMs}ms`,
+              });
+              res.writeHead(504, {
+                'Content-Type': 'application/json; charset=utf-8',
+                'Content-Length': Buffer.byteLength(body),
+                Connection: 'close',
+              });
+              res.end(body);
+            } else if (!res.writableEnded) {
+              res.end();
+            }
+            proxyReq.socket?.destroy();
+            proxyReq.destroy();
+            finish(false);
+          });
+
+          proxyReq.on('error', (err) => {
+            if (timedOut || reqErrored) {
+              proxyReq.socket?.destroy();
+              finish(false);
+              return;
+            }
+            if (
+              attempt === 0 &&
+              isIdempotent &&
+              proxyReq.reusedSocket &&
+              !res.headersSent &&
+              !res.destroyed &&
+              !res.writableEnded &&
+              !(req.destroyed && !req.readableEnded)
+            ) {
+              proxyReq.socket?.destroy();
+              agentEntry.agent.evictFreeSockets();
+              finish(true);
+              return;
+            }
+            if (!res.headersSent) {
+              const body = JSON.stringify({
+                ok: false,
+                error: `Upstream dev server error on port ${guestPort}: ${err.message}`,
+              });
+              res.writeHead(502, {
+                'Content-Type': 'application/json; charset=utf-8',
+                'Content-Length': Buffer.byteLength(body),
+              });
+              res.end(body);
+            } else if (!res.writableEnded) {
+              res.end();
+            }
+            proxyReq.socket?.destroy();
+            finish(false);
+          });
+
+          const onResClose = () => {
+            if (!res.writableEnded) {
+              proxyReq.socket?.destroy();
+              proxyReq.destroy();
+            }
+            finish(false);
+          };
+          res.on('close', onResClose);
+          cleanupResClose = () => res.removeListener('close', onResClose);
+
+          if (method === 'GET' || method === 'HEAD' || req.readableEnded) {
+            req.resume();
+            proxyReq.end();
+          } else {
+            const onReqError = () => {
+              reqErrored = true;
+              if (!res.writableEnded) {
+                res.end();
+              }
+              proxyReq.socket?.destroy();
+              proxyReq.destroy();
+              finish(false);
+            };
+            req.on('error', onReqError);
+            cleanupReqError = () => req.removeListener('error', onReqError);
+            req.pipe(proxyReq);
+            req.resume();
           }
-          proxyReq.destroy();
-          upstream.destroy();
-          done();
-        };
-        req.on('error', onReqError);
-        cleanupReqError = () => req.removeListener('error', onReqError);
-        req.pipe(proxyReq);
-        req.resume();
+        });
+
+        if (!shouldRetry) {
+          break;
+        }
       }
-    });
+    } finally {
+      this.releasePortAgent(guestPort, agentEntry);
+    }
   }
 
   /**
@@ -951,6 +1217,8 @@ export class DevPortProxyManager {
 
   async close(): Promise<void> {
     this.oauthCallbacks.clear();
+    this.destroyAllPortAgents();
+    this.lastPoolLauncherPort = undefined;
     const entries = Array.from(this.forwards.values());
     this.forwards.clear();
     await Promise.all(

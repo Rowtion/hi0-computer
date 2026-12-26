@@ -5198,6 +5198,219 @@ print(json.dumps({{"loaded": loaded, "has_handler": hasattr(auth_proxy, "AuthPro
             guest_launcher.reap_retired_procs()
             orphan_mock.assert_called_once()
 
+    def test_relay_bidirectional_sockets_uses_default_selector_half_close_backpressure_and_idle_timeout(
+        self,
+    ) -> None:
+        import selectors
+        import socket
+        import threading
+        import time
+
+        # 1. Verify _relay_bidirectional_sockets uses selectors.DefaultSelector (not select.select)
+        self.assertFalse(hasattr(dev_ports, "select"))
+        selector_calls = 0
+        real_default_selector = selectors.DefaultSelector
+
+        def _counting_selector() -> selectors.BaseSelector:
+            nonlocal selector_calls
+            selector_calls += 1
+            return real_default_selector()
+
+        # 2. Half-close (SHUT_WR) propagation: client sends + SHUT_WR, server reads EOF then replies
+        a_client, a_relay = socket.socketpair()
+        b_relay, b_server = socket.socketpair()
+        with (
+            a_client,
+            a_relay,
+            b_relay,
+            b_server,
+            mock.patch.object(
+                dev_ports.selectors, "DefaultSelector", _counting_selector
+            ),
+        ):
+            t_relay = threading.Thread(
+                target=dev_ports._relay_bidirectional_sockets,
+                args=(a_relay, b_relay),
+                kwargs={"idle_timeout": 2.0},
+                daemon=True,
+            )
+            t_relay.start()
+
+            a_client.sendall(b"request-payload")
+            a_client.shutdown(socket.SHUT_WR)
+
+            b_server.settimeout(2.0)
+            received_from_a = bytearray()
+            while True:
+                chunk = b_server.recv(4096)
+                if not chunk:
+                    break
+                received_from_a.extend(chunk)
+            self.assertEqual(bytes(received_from_a), b"request-payload")
+
+            # After seeing SHUT_WR EOF from A, B can still send its response back to A
+            b_server.sendall(b"response-after-half-close")
+            b_server.shutdown(socket.SHUT_WR)
+
+            a_client.settimeout(2.0)
+            received_from_b = bytearray()
+            while True:
+                chunk = a_client.recv(4096)
+                if not chunk:
+                    break
+                received_from_b.extend(chunk)
+            self.assertEqual(bytes(received_from_b), b"response-after-half-close")
+            t_relay.join(timeout=2.0)
+            self.assertFalse(t_relay.is_alive())
+            self.assertGreaterEqual(selector_calls, 1)
+
+        # 3. Backpressure with small max_buf_bytes transfers full stream intact without loss
+        a_client2, a_relay2 = socket.socketpair()
+        b_relay2, b_server2 = socket.socketpair()
+        payload = b"Z" * (128 * 1024)
+        received_bp = bytearray()
+        with a_client2, a_relay2, b_relay2, b_server2:
+            t_relay2 = threading.Thread(
+                target=dev_ports._relay_bidirectional_sockets,
+                args=(a_relay2, b_relay2),
+                kwargs={"idle_timeout": 3.0, "max_buf_bytes": 4096},
+                daemon=True,
+            )
+            t_relay2.start()
+
+            def _send_all() -> None:
+                a_client2.sendall(payload)
+                a_client2.shutdown(socket.SHUT_WR)
+
+            t_sender = threading.Thread(target=_send_all, daemon=True)
+            t_sender.start()
+            # Brief pause so relay hits max_buf_bytes backpressure before receiver drains
+            time.sleep(0.05)
+            b_server2.settimeout(3.0)
+            while True:
+                part = b_server2.recv(4096)
+                if not part:
+                    break
+                received_bp.extend(part)
+            b_server2.shutdown(socket.SHUT_WR)
+            t_sender.join(timeout=3.0)
+            t_relay2.join(timeout=3.0)
+            self.assertEqual(bytes(received_bp), payload)
+            self.assertFalse(t_relay2.is_alive())
+
+        # 4. Idle timeout exits promptly on silent sockets
+        a_idle, a_idle_relay = socket.socketpair()
+        b_idle_relay, b_idle = socket.socketpair()
+        with a_idle, a_idle_relay, b_idle_relay, b_idle:
+            t0 = time.monotonic()
+            dev_ports._relay_bidirectional_sockets(
+                a_idle_relay, b_idle_relay, idle_timeout=0.08
+            )
+            elapsed = time.monotonic() - t0
+            self.assertGreaterEqual(elapsed, 0.06)
+            self.assertLess(elapsed, 1.5)
+
+    def test_auth_proxy_do_connect_sets_tcp_nodelay_and_rejects_forbidden_targets(
+        self,
+    ) -> None:
+        import socket
+        import threading
+
+        from hi0_guest import auth_proxy, http_lite
+
+        test_token = "nodelay-sec-token-123456"
+        observed_nodelay: list[tuple[int, int]] = []
+        real_relay = dev_ports._relay_bidirectional_sockets
+
+        def _capture_nodelay(sock_a: socket.socket, sock_b: socket.socket) -> None:
+            observed_nodelay.append(
+                (
+                    sock_a.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY),
+                    sock_b.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY),
+                )
+            )
+            real_relay(sock_a, sock_b, idle_timeout=1.0)
+
+        echo_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        echo_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        echo_srv.bind(("127.0.0.1", 0))
+        echo_srv.listen(4)
+        echo_port = echo_srv.getsockname()[1]
+
+        def _echo_once() -> None:
+            conn, _ = echo_srv.accept()
+            with conn:
+                data = conn.recv(64)
+                if data:
+                    conn.sendall(b"OK:" + data)
+
+        t_echo = threading.Thread(target=_echo_once, daemon=True)
+        t_echo.start()
+
+        server = auth_proxy.AuthProxyHTTPServer(
+            ("127.0.0.1", 0), auth_proxy.AuthProxyHandler
+        )
+        proxy_port = server.server_address[1]
+        t_srv = threading.Thread(target=server.serve_forever, daemon=True)
+        t_srv.start()
+
+        def _raw_connect(target: str, token: str | None) -> tuple[socket.socket, bytes]:
+            s = socket.create_connection(("127.0.0.1", proxy_port), timeout=2.0)
+            hdr = f"CONNECT {target} HTTP/1.1\r\nHost: 127.0.0.1:{proxy_port}\r\n"
+            if token is not None:
+                hdr += f"X-Hi0-Launcher-Token: {token}\r\n"
+            hdr += "\r\n"
+            s.sendall(hdr.encode("ascii"))
+            s.settimeout(2.0)
+            resp = b""
+            while b"\r\n\r\n" not in resp:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                resp += chunk
+            return s, resp
+
+        try:
+            with (
+                mock.patch.object(http_lite, "_LAUNCHER_TOKEN", test_token),
+                mock.patch.object(
+                    dev_ports, "_relay_bidirectional_sockets", _capture_nodelay
+                ),
+            ):
+                # 1. Invalid token rejected with 403
+                bad_tok_sock, bad_tok_head = _raw_connect(
+                    f"/dev/tunnel/{echo_port}", "wrong-token"
+                )
+                with bad_tok_sock:
+                    self.assertIn(b" 403 ", bad_tok_head.splitlines()[0])
+
+                # 2. Reserved/disallowed guest ports rejected with 403
+                for forbidden_port in (48080, 48081, 9222, 9299):
+                    forb_sock, forb_head = _raw_connect(
+                        f"/dev/tunnel/{forbidden_port}", test_token
+                    )
+                    with forb_sock:
+                        self.assertIn(
+                            b" 403 ",
+                            forb_head.splitlines()[0],
+                            f"Port {forbidden_port} must be rejected with 403",
+                        )
+
+                # 3. Valid CONNECT sets TCP_NODELAY on both sockets and relays data
+                ok_sock, ok_head = _raw_connect(f"/dev/tunnel/{echo_port}", test_token)
+                with ok_sock:
+                    self.assertIn(b" 200 ", ok_head.splitlines()[0])
+                    ok_sock.sendall(b"ping")
+                    self.assertEqual(ok_sock.recv(64), b"OK:ping")
+                t_echo.join(timeout=2.0)
+                self.assertEqual(len(observed_nodelay), 1)
+                self.assertNotEqual(observed_nodelay[0][0], 0)
+                self.assertNotEqual(observed_nodelay[0][1], 0)
+        finally:
+            server.shutdown()
+            server.server_close()
+            echo_srv.close()
+
 
 if __name__ == "__main__":
     unittest.main()
