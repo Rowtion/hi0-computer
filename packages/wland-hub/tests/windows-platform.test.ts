@@ -47,10 +47,13 @@ import { createVmDriver, resolveVmRuntimeKind } from '../src/vm-driver-factory.j
 import { createHubServer } from '../src/server.js';
 import { WslRuntimeInstaller } from '../src/wsl-runtime-installer.js';
 import {
+  buildWslElevationLauncherCommand,
   buildWslInstallPowerShellScript,
+  classifyWslElevationLaunchFailure,
   defaultExecWsl,
   evaluateWslInstallOutcome,
   parseWslInstallScriptResult,
+  resolveWindowsSystem32Path,
   toWslDistroName,
   WSL_ACTIVE_DISTRO_FILENAME,
   WSL2_KERNEL_UPDATE_MSI_URL,
@@ -2584,3 +2587,112 @@ test('computeRuntimeDiskPreflightBytes handles zstd streaming and fallback decom
   assert.ok(zstdStreamFresh < zstdFallbackFresh, 'streaming zstd should need less space than temp-file fallback');
   assert.ok(zstdWslUpgrade > zstdStreamFresh, 'side-by-side WSL2 zstd upgrade must reserve VHDX headroom');
 });
+
+test('resolveWindowsSystem32Path resolves SystemRoot, falls back to WINDIR, and defaults to C:\\Windows', () => {
+  assert.equal(
+    resolveWindowsSystem32Path('reg.exe', { SystemRoot: 'D:\\Windows', WINDIR: 'E:\\Win' }),
+    'D:\\Windows\\System32\\reg.exe',
+  );
+  assert.equal(
+    resolveWindowsSystem32Path('reg.exe', { SystemRoot: 'D:\\Windows\\' }),
+    'D:\\Windows\\System32\\reg.exe',
+  );
+  assert.equal(
+    resolveWindowsSystem32Path('reg.exe', { SystemRoot: '   ', WINDIR: 'E:\\Win' }),
+    'E:\\Win\\System32\\reg.exe',
+  );
+  assert.equal(
+    resolveWindowsSystem32Path('reg.exe', {}),
+    'C:\\Windows\\System32\\reg.exe',
+  );
+  assert.equal(
+    resolveWindowsSystem32Path(['WindowsPowerShell', 'v1.0', 'powershell.exe'], {}),
+    'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+  );
+});
+
+test('buildWslInstallPowerShellScript resolves dism.exe and curl.exe from System32 and preserves Invoke-WebRequest fallback', () => {
+  const script = buildWslInstallPowerShellScript({
+    resultPath: 'C:\\Temp\\hi0-wsl-result.json',
+    msiTempPath: 'C:\\Windows\\Temp\\hi0-wsl-update.msi',
+    needsKernelUpdate: false,
+  });
+
+  assert.ok(script.includes('$system32 = Join-Path $env:SystemRoot "System32"'));
+  assert.ok(script.includes('$dismBin = Join-Path $system32 "dism.exe"'));
+  assert.ok(script.includes('$curlBin = Join-Path $system32 "curl.exe"'));
+  assert.ok(script.includes('if (Test-Path -LiteralPath $curlBin)'));
+  assert.ok(script.includes('Invoke-Step ("curl.exe " + $url) $curlBin'));
+  assert.ok(script.includes('Invoke-WebRequest -Uri $url -OutFile $dest -UseBasicParsing'));
+
+  // Never invoke bare curl.exe or dism.exe via PATH
+  assert.doesNotMatch(script, /Get-Command\s+"curl\.exe"/);
+  assert.doesNotMatch(script, /Invoke-Step\s+[^\r\n]+"curl\.exe"/);
+  assert.doesNotMatch(script, /Invoke-Step\s+[^\r\n]+"dism\.exe"/);
+
+  // All three DISM calls use $dismBin
+  const dismCalls = script.match(/Invoke-Step\s+"DISM[^"]+"\s+\$dismBin\b/g);
+  assert.equal(dismCalls?.length, 3);
+});
+
+test('WSL elevation launcher isolates Win32 error 1223 and does not report non-1223 launch failures as UAC cancellation', () => {
+  const psPath = resolveWindowsSystem32Path(['WindowsPowerShell', 'v1.0', 'powershell.exe'], {
+    SystemRoot: 'C:\\Windows',
+  });
+  const launcherCmd = buildWslElevationLauncherCommand(psPath, 'QQBCAA==');
+
+  assert.ok(
+    launcherCmd.includes("-FilePath 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'"),
+  );
+  assert.ok(launcherCmd.includes('$_.Exception.NativeErrorCode'));
+  assert.ok(launcherCmd.includes('$_.Exception.InnerException.NativeErrorCode'));
+  assert.ok(launcherCmd.includes('if ($nativeCode -eq 1223) { exit 1223 }'));
+  assert.match(launcherCmd, /exit 1\s*\}$/);
+  assert.doesNotMatch(launcherCmd, /catch\s*\{\s*\[Console\]::Error\.WriteLine\([^)]+\);\s*exit 1223\s*\}/);
+
+  if (process.platform === 'win32') {
+    const errors = execFileSync(
+      psPath,
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        `$t = $null; $e = $null; [System.Management.Automation.Language.Parser]::ParseInput('${launcherCmd.replace(/'/g, "''")}', [ref]$t, [ref]$e) | Out-Null; if ($e.Count -gt 0) { $e | ForEach-Object { $_.Message }; exit 1 }`,
+      ],
+      { encoding: 'utf8' },
+    );
+    assert.equal(errors.trim(), '');
+  }
+
+  // Genuine UAC cancellation (Win32 ERROR_CANCELLED = 1223)
+  const uacCanceled = classifyWslElevationLaunchFailure({
+    exitCode: 1223,
+    stdout: '',
+    stderr: 'This command cannot be run due to the error: The operation was canceled by the user.',
+  });
+  assert.equal(uacCanceled.ok, false);
+  assert.equal(uacCanceled.needsReboot, false);
+  assert.match(uacCanceled.output, /已取消管理员授权/);
+
+  // Non-1223 host launch failure (e.g. missing binary / access denied / policy error) must NOT report UAC cancellation
+  const hostLaunchErr = classifyWslElevationLaunchFailure({
+    exitCode: 1,
+    stdout: '',
+    stderr: 'This command cannot be run due to the error: The system cannot find the file specified.',
+  });
+  assert.equal(hostLaunchErr.ok, false);
+  assert.equal(hostLaunchErr.needsReboot, false);
+  assert.doesNotMatch(hostLaunchErr.output, /已取消管理员授权/);
+  assert.match(hostLaunchErr.output, /未能获取管理员授权/);
+
+  // Non-1223 spawn ENOENT with exit code 1
+  const spawnEnoent = classifyWslElevationLaunchFailure({
+    exitCode: 1,
+    stdout: '',
+    stderr: 'spawn C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe ENOENT',
+  });
+  assert.equal(spawnEnoent.ok, false);
+  assert.doesNotMatch(spawnEnoent.output, /已取消管理员授权/);
+  assert.match(spawnEnoent.output, /未能获取管理员授权/);
+});
+

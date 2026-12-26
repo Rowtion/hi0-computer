@@ -13,7 +13,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { release, tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, win32 } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { createGunzip } from 'node:zlib';
 import {
@@ -160,9 +160,49 @@ export async function defaultExecWsl(
   }
 }
 
+export function resolveWindowsSystem32Path(
+  subpaths: string | readonly string[],
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const sysRoot = env.SystemRoot?.trim() || env.WINDIR?.trim() || 'C:\\Windows';
+  const parts = Array.isArray(subpaths) ? subpaths : [subpaths];
+  return win32.join(sysRoot, 'System32', ...parts);
+}
+
+export function buildWslElevationLauncherCommand(
+  psExePath: string,
+  encodedBootstrap: string,
+): string {
+  const psBin = escapePsSingleQuote(psExePath);
+  return `try { $p = Start-Process -FilePath '${psBin}' -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-EncodedCommand','${encodedBootstrap}' -WindowStyle Hidden -Verb RunAs -Wait -PassThru -ErrorAction Stop; exit $p.ExitCode } catch { [Console]::Error.WriteLine($_.Exception.Message); $nativeCode = $_.Exception.NativeErrorCode; if ($null -eq $nativeCode -and $null -ne $_.Exception.InnerException) { $nativeCode = $_.Exception.InnerException.NativeErrorCode }; if ($nativeCode -eq 1223) { exit 1223 }; exit 1 }`;
+}
+
+export function classifyWslElevationLaunchFailure(launchOutcome: {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+}): { ok: false; needsReboot: false; output: string } {
+  const rawLaunchErr = launchOutcome.stderr || launchOutcome.stdout;
+  if (
+    launchOutcome.exitCode === 1223 ||
+    /canceled by the user|cancelled by the user|被用户取消|1223/i.test(rawLaunchErr)
+  ) {
+    return {
+      ok: false,
+      needsReboot: false,
+      output: '已取消管理员授权，请在弹出的系统授权框中点击「是」以完成配置。',
+    };
+  }
+  return {
+    ok: false,
+    needsReboot: false,
+    output: '未能获取管理员授权，请重新运行 Hi0 安装程序完成一键配置。',
+  };
+}
+
 function queryWindowsRegistryKeyExists(keyPath: string, timeoutMs = 4_000): Promise<boolean> {
   return new Promise((resolvePromise) => {
-    const child = spawn('reg.exe', ['query', keyPath], {
+    const child = spawn(resolveWindowsSystem32Path('reg.exe'), ['query', keyPath], {
       stdio: ['ignore', 'ignore', 'ignore'],
       windowsHide: true,
     });
@@ -225,8 +265,7 @@ export async function detectWindowsWslRuntime(): Promise<WindowsWslRuntimePreche
   // Legacy Windows 10 (< build 22000) inbox WSL2 kernel (`wsl_update_x64.msi`)
   const buildMatch = release().match(/^\d+\.\d+\.(\d+)/);
   const osBuild = buildMatch ? Number(buildMatch[1]) : 0;
-  const winDir = process.env.WINDIR || 'C:\\Windows';
-  const legacyKernel = join(winDir, 'System32', 'lxss', 'tools', 'kernel');
+  const legacyKernel = resolveWindowsSystem32Path(['lxss', 'tools', 'kernel']);
   const hasLegacyWin10Kernel = osBuild > 0 && osBuild < 22000 && existsSync(legacyKernel);
   return {
     hasModernWsl: false,
@@ -407,10 +446,13 @@ export function buildWslInstallPowerShellScript(options: {
     '  return "wsl.exe"',
     '}',
     '',
+    '$system32 = Join-Path $env:SystemRoot "System32"',
+    '$dismBin = Join-Path $system32 "dism.exe"',
+    '',
     'function Download-FileFast([string]$url, [string]$dest) {',
-    '  $curlExe = Get-Command "curl.exe" -ErrorAction SilentlyContinue',
-    '  if ($null -ne $curlExe) {',
-    '    $c = Invoke-Step ("curl.exe " + $url) "curl.exe" @("-fsSL", "-C", "-", "--retry", "3", "--connect-timeout", "20", "--speed-limit", "10240", "--speed-time", "30", "-o", $dest, $url)',
+    '  $curlBin = Join-Path $system32 "curl.exe"',
+    '  if (Test-Path -LiteralPath $curlBin) {',
+    '    $c = Invoke-Step ("curl.exe " + $url) $curlBin @("-fsSL", "-C", "-", "--retry", "3", "--connect-timeout", "20", "--speed-limit", "10240", "--speed-time", "30", "-o", $dest, $url)',
     '    if ($c.code -eq 0 -and (Test-Path $dest)) { return $true }',
     '  }',
     '  try {',
@@ -425,7 +467,7 @@ export function buildWslInstallPowerShellScript(options: {
     '',
     'try {',
     '  if (-not $kernelOnly) {',
-    '    $pre = Invoke-Step "DISM check features" "dism.exe" @("/online", "/english", "/get-features", "/format:table")',
+    '    $pre = Invoke-Step "DISM check features" $dismBin @("/online", "/english", "/get-features", "/format:table")',
     '    $wslReady = $false',
     '    $vmpReady = $false',
     '    if ($pre.code -eq 0 -and $pre.text) {',
@@ -443,13 +485,13 @@ export function buildWslInstallPowerShellScript(options: {
     '    }',
     '    $wslOk = $wslReady',
     '    if (-not $wslOk) {',
-    '      $r1 = Invoke-Step "DISM enable Microsoft-Windows-Subsystem-Linux" "dism.exe" @("/online", "/enable-feature", "/featurename:Microsoft-Windows-Subsystem-Linux", "/all", "/norestart")',
+    '      $r1 = Invoke-Step "DISM enable Microsoft-Windows-Subsystem-Linux" $dismBin @("/online", "/enable-feature", "/featurename:Microsoft-Windows-Subsystem-Linux", "/all", "/norestart")',
     '      if ($r1.code -eq 0 -or $r1.code -eq 3010) { $wslOk = $true }',
     '      if ($r1.code -eq 3010 -or (Test-RebootText $r1.text)) { $needsReboot = $true }',
     '    }',
     '    $vmpOk = $vmpReady',
     '    if (-not $vmpOk) {',
-    '      $r2 = Invoke-Step "DISM enable VirtualMachinePlatform" "dism.exe" @("/online", "/enable-feature", "/featurename:VirtualMachinePlatform", "/all", "/norestart")',
+    '      $r2 = Invoke-Step "DISM enable VirtualMachinePlatform" $dismBin @("/online", "/enable-feature", "/featurename:VirtualMachinePlatform", "/all", "/norestart")',
     '      if ($r2.code -eq 0 -or $r2.code -eq 3010) { $vmpOk = $true }',
     '      if ($r2.code -eq 3010 -or (Test-RebootText $r2.text)) { $needsReboot = $true }',
     '    }',
@@ -1148,16 +1190,13 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
           '}',
         ].join('; ');
         const encodedBootstrap = Buffer.from(elevatedPs, 'utf16le').toString('base64');
-        const psBin = escapePsSingleQuote(
-          join(sysRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
-        );
-        const launcherCmd =
-          `try { $p = Start-Process -FilePath '${psBin}' -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-EncodedCommand','${encodedBootstrap}' -WindowStyle Hidden -Verb RunAs -Wait -PassThru -ErrorAction Stop; exit $p.ExitCode } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1223 }`;
+        const psExePath = resolveWindowsSystem32Path(['WindowsPowerShell', 'v1.0', 'powershell.exe']);
+        const launcherCmd = buildWslElevationLauncherCommand(psExePath, encodedBootstrap);
 
         const launchOutcome = await new Promise<{ exitCode: number; stdout: string; stderr: string }>(
           (resolvePromise) => {
             execFile(
-              'powershell.exe',
+              psExePath,
               ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', launcherCmd],
               {
                 encoding: 'utf8',
@@ -1174,7 +1213,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
                 resolvePromise({
                   exitCode: code,
                   stdout: (out ?? '').trim(),
-                  stderr: (errOut ?? '').trim(),
+                  stderr: (errOut ?? '').trim() || (err ? err.message : ''),
                 });
               },
             );
@@ -1200,21 +1239,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
         if (rawLaunchErr) {
           console.error(`[hi0-wsl] elevation launcher error (code=${launchOutcome.exitCode}): ${rawLaunchErr}`);
         }
-        if (
-          launchOutcome.exitCode === 1223 ||
-          /canceled by the user|cancelled by the user|被用户取消|1223/i.test(rawLaunchErr)
-        ) {
-          return {
-            ok: false,
-            needsReboot: false,
-            output: '已取消管理员授权，请在弹出的系统授权框中点击「是」以完成配置。',
-          };
-        }
-        return {
-          ok: false,
-          needsReboot: false,
-          output: '未能获取管理员授权，请重新运行 Hi0 安装程序完成一键配置。',
-        };
+        return classifyWslElevationLaunchFailure(launchOutcome);
       } catch (err) {
         const msg = (err as Error)?.message ?? String(err);
         return {
