@@ -218,6 +218,18 @@ function humanizeToolAction(toolName: string, locale: string): string {
   ) {
     return t('taskHistory.action.runCommand', undefined, resolvedLocale);
   }
+  if (lower === 'hi0_artifact_check') {
+    return resolvedLocale === 'en' ? 'Verify artifact' : '视觉验收';
+  }
+  if (lower === 'hi0_artifact_read') {
+    return resolvedLocale === 'en' ? 'Read artifact' : '读取产物';
+  }
+  if (lower === 'hi0_artifact_data') {
+    return resolvedLocale === 'en' ? 'Artifact data' : '读写产物数据';
+  }
+  if (lower === 'hi0_screenshot') {
+    return resolvedLocale === 'en' ? 'Capture screen' : '截取画面';
+  }
   if (
     lower.includes('deliver') ||
     lower.includes('publish') ||
@@ -352,6 +364,8 @@ export function parseManagedToolTrace(
   locale = 'zh-Hans',
 ): ParsedToolStep {
   const actionLabel = humanizeToolAction(trace.toolName, locale);
+  const lowerToolName = trace.toolName.trim().toLowerCase();
+  const isArtifactTool = lowerToolName.startsWith('hi0_artifact_');
   const parsedIn = tryParseJson(trace.inputPreview);
   const parsedOut = tryParseJson(trace.outputPreview);
 
@@ -360,7 +374,24 @@ export function parseManagedToolTrace(
 
   if (parsedIn && typeof parsedIn === 'object' && !Array.isArray(parsedIn)) {
     const rec = parsedIn as Record<string, unknown>;
-    if (typeof rec.description === 'string' && rec.description.trim()) {
+    if (lowerToolName === 'hi0_artifact_publish' && typeof rec.title === 'string' && rec.title.trim()) {
+      summary = rec.title.trim();
+      inputBlock = JSON.stringify(rec, null, 2);
+    } else if (
+      lowerToolName === 'hi0_artifact_read' &&
+      Array.isArray(rec.guide) &&
+      rec.guide.length > 0
+    ) {
+      summary = rec.guide.map((g) => String(g).trim()).filter(Boolean).join(', ');
+      inputBlock = JSON.stringify(rec, null, 2);
+    } else if (
+      lowerToolName === 'hi0_artifact_check' &&
+      typeof rec.version === 'number' &&
+      Number.isFinite(rec.version)
+    ) {
+      summary = `v${rec.version}`;
+      inputBlock = JSON.stringify(rec, null, 2);
+    } else if (typeof rec.description === 'string' && rec.description.trim()) {
       summary = rec.description.trim();
       inputBlock =
         typeof rec.command === 'string' && rec.command.trim()
@@ -435,26 +466,34 @@ export function parseManagedToolTrace(
         lowerTool === 'shell_exec' ||
         lowerTool === 'bash' ||
         lowerTool === 'run_command';
-      const outputRelFallback = isShellLike
-        ? ''
-        : (extractWorkspaceRels(trace.outputPreview ?? '')
-            .map((rel) => compactWorkspaceFileLabel(rel))
-            .find(Boolean) ?? '');
-      const extractedDesc = cleanTruncatedJsonDisplay(inputBlock, ['description', 'title']);
+      const outputRelFallback =
+        isShellLike || isArtifactTool
+          ? ''
+          : (extractWorkspaceRels(trace.outputPreview ?? '')
+              .map((rel) => compactWorkspaceFileLabel(rel))
+              .find(Boolean) ?? '');
+      const extractedDesc = cleanTruncatedJsonDisplay(
+        inputBlock,
+        lowerToolName === 'hi0_artifact_publish'
+          ? ['title', 'label']
+          : ['description', 'title'],
+      );
       const extractedCmd = extractTruncatedJsonField(inputBlock, 'command');
       const extracted =
         extractedDesc ||
         (isShellLike && extractedCmd
           ? summarizeShellCommand(extractedCmd, locale)
-          : cleanTruncatedJsonDisplay(inputBlock, [
-              'path',
-              'command',
-              'contextNotes',
-              'instruction',
-              'prompt',
-              'query',
-              'url',
-            ]));
+          : lowerToolName === 'hi0_artifact_publish'
+            ? ''
+            : cleanTruncatedJsonDisplay(inputBlock, [
+                'path',
+                'command',
+                'contextNotes',
+                'instruction',
+                'prompt',
+                'query',
+                'url',
+              ]));
       const extractedLooksTruncated =
         !isShellLike &&
         !extractedDesc &&
@@ -494,7 +533,15 @@ export function parseManagedToolTrace(
         (typeof dataRec?.title === 'string' && dataRec.title.trim()) ||
         (typeof rec.title === 'string' && rec.title.trim()) ||
         '';
-      if (outTitle) summary = firstMeaningfulLine(outTitle);
+      if (outTitle) {
+        summary = firstMeaningfulLine(outTitle);
+      } else if (
+        lowerToolName === 'hi0_artifact_check' &&
+        typeof dataRec?.version === 'number' &&
+        Number.isFinite(dataRec.version)
+      ) {
+        summary = `v${dataRec.version}`;
+      }
     }
     const chunks: string[] = [];
     if (typeof rec.stdout === 'string' && rec.stdout.trim()) chunks.push(rec.stdout.trim());
@@ -527,18 +574,37 @@ export function parseManagedToolTrace(
     ]);
     if (!summary) {
       const outTitle = cleanTruncatedJsonDisplay(outputBlock, ['title']);
-      if (outTitle) summary = firstMeaningfulLine(outTitle);
+      if (outTitle) {
+        summary = firstMeaningfulLine(outTitle);
+      } else if (lowerToolName === 'hi0_artifact_check') {
+        const verM = /"version"\s*:\s*(\d+)/.exec(outputBlock);
+        if (verM?.[1]) summary = `v${verM[1]}`;
+      }
     }
     if (extracted) {
       outputBlock = extracted;
     }
   }
+  if (!summary && lowerToolName === 'hi0_artifact_publish' && inputBlock.startsWith('{')) {
+    const fallbackDesc = cleanTruncatedJsonDisplay(inputBlock, ['description']);
+    if (fallbackDesc) summary = firstMeaningfulLine(fallbackDesc);
+  }
+  if (lowerToolName === 'hi0_artifact_publish' && summary) {
+    const rawOut = trace.outputPreview ?? '';
+    const verM = /"version"\s*:\s*(\d+)/.exec(rawOut);
+    const verNum = verM?.[1] ? Number(verM[1]) : 0;
+    if (verNum >= 2 && !/\bv\d+\b/i.test(summary)) {
+      summary = `${summary} (v${verNum})`;
+    }
+  }
 
   // Collect clickable previewable workspace outputs mentioned in this step's input or output
-  const candidateRels = [
-    ...extractWorkspaceRels(trace.outputPreview ?? ''),
-    ...extractWorkspaceRels(trace.inputPreview ?? ''),
-  ];
+  const candidateRels = isArtifactTool
+    ? []
+    : [
+        ...extractWorkspaceRels(trace.outputPreview ?? ''),
+        ...extractWorkspaceRels(trace.inputPreview ?? ''),
+      ];
   const producedOutputs: LiveWorkspaceOutput[] = [];
   const seenOut = new Set<string>();
   for (const rel of candidateRels) {

@@ -823,6 +823,8 @@ function extractPresentedDeliverablesFromTrace(
         undefined;
       if (artId) {
         pushItem(`artifact:${artId}`, artTitle);
+      } else if (low === 'hi0_artifact_publish') {
+        if (artTitle) pushItem(undefined, artTitle);
       } else if (typeof parsed.path === 'string' || typeof parsed.title === 'string') {
         pushItem(
           typeof parsed.path === 'string' ? parsed.path : undefined,
@@ -831,18 +833,23 @@ function extractPresentedDeliverablesFromTrace(
       }
     } catch {
       // Handle truncated JSON previews by extracting ordered path/title pairs or artifact id
-      const pairRe =
-        /"path"\s*:\s*"((?:[^"\\]|\\.)*)"\s*,\s*"title"\s*:\s*"((?:[^"\\]|\\.)*)"/g;
-      let m: RegExpExecArray | null;
-      while ((m = pairRe.exec(trimmed)) !== null) {
-        pushItem(
-          m[1]?.replace(/\\"/g, '"').replace(/\\\\/g, '\\'),
-          m[2]?.replace(/\\"/g, '"').replace(/\\\\/g, '\\'),
-        );
+      if (low !== 'hi0_artifact_publish') {
+        const pairRe =
+          /"path"\s*:\s*"((?:[^"\\]|\\.)*)"\s*,\s*"title"\s*:\s*"((?:[^"\\]|\\.)*)"/g;
+        let m: RegExpExecArray | null;
+        while ((m = pairRe.exec(trimmed)) !== null) {
+          pushItem(
+            m[1]?.replace(/\\"/g, '"').replace(/\\\\/g, '\\'),
+            m[2]?.replace(/\\"/g, '"').replace(/\\\\/g, '\\'),
+          );
+        }
       }
       if (results.length === 0) {
         const titleM = /"title"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(trimmed);
-        const pathM = /"path"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(trimmed);
+        const pathM =
+          low === 'hi0_artifact_publish'
+            ? null
+            : /"path"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(trimmed);
         const idM =
           low === 'hi0_artifact_publish'
             ? /"id"\s*:\s*"([a-zA-Z0-9_-]{4,64})"/.exec(trimmed)
@@ -1037,6 +1044,12 @@ function buildConcisePhaseTitle(
   }
   if (low === 'hi0_artifact_data') {
     return isZh ? `读写产物数据 ${summary}` : `Artifact data ${summary}`;
+  }
+  if (low === 'hi0_screenshot') {
+    if (summary.toLowerCase() === 'desktop') {
+      return isZh ? '截取桌面画面' : 'Capture desktop';
+    }
+    return isZh ? `截取画面 ${summary}` : `Capture ${summary}`;
   }
   if (low.includes('timer') || low.includes('reminder') || low.includes('schedule')) {
     return isZh ? `创建计划任务 · ${summary}` : `Schedule · ${summary}`;
@@ -1258,7 +1271,6 @@ function extractWrittenWorkspaceFileFromEntryOrTrace(
     lowerTool === 'write_file' ||
     lowerTool === 'edit_file' ||
     lowerTool === 'patch_file' ||
-    lowerTool === 'hi0_artifact_publish' ||
     lowerTool === 'hi0_present' ||
     (lowerTool === 'workspace_files' &&
       Boolean(summary && /^(?:write_file|edit_file|patch_file)\s+/i.test(summary.trim())));
@@ -1504,6 +1516,13 @@ function synthesizeManagedHierarchyAndEntries(opts: {
       const stepElapsed = Math.max(0, stepEnd - stepStart);
       const phaseTitle = buildConcisePhaseTitle(tr.toolName, parsed, locale);
       const producedPaths = parsed.producedOutputs.map((o) => normalizeWorkspaceRel(o.path));
+      if (stepStatus !== 'error') {
+        for (const presented of extractPresentedDeliverablesFromTrace(tr)) {
+          if (presented.path && !producedPaths.includes(presented.path)) {
+            producedPaths.push(presented.path);
+          }
+        }
+      }
       const explicitPath =
         stepStatus !== 'error'
           ? extractWrittenWorkspaceFileFromEntryOrTrace(

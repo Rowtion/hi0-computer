@@ -2524,8 +2524,8 @@ test('ActivitySidebar surfaces hi0_artifact_publish deliverables as artifact:<id
             status: 'completed',
             startedAt: now - 24_000,
             endedAt: now - 23_900,
-            inputPreview: JSON.stringify({ guide: 'tsx' }),
-            outputPreview: JSON.stringify({ ok: true, data: { guide: 'tsx' } }),
+            inputPreview: JSON.stringify({ guide: ['libs'] }),
+            outputPreview: JSON.stringify({ ok: true, data: { guide: 'libs' } }),
           },
           {
             callId: 'art_pub_1',
@@ -2533,14 +2533,15 @@ test('ActivitySidebar surfaces hi0_artifact_publish deliverables as artifact:<id
             status: 'completed',
             startedAt: now - 22_000,
             endedAt: now - 21_500,
-            // Simulate large tsx payload truncated before title in inputPreview; title must still resolve from outputPreview
-            inputPreview: '{"tsx":"import React from \'react\'; export default function App(){ return <div/>; }...',
+            // Simulate large payload truncated before title in inputPreview; title must resolve from outputPreview (never description or index.html)
+            inputPreview: '{"description":"长描述不应抢占标题","files":{"index.html":{"content":"<div/>..."',
             outputPreview: JSON.stringify({
               ok: true,
               data: {
                 id: 'art_luad_dash',
                 title: '肺腺癌差异基因交互探索看板',
                 version: 1,
+                files: ['index.html', 'data/GSE40419.csv'],
                 url: 'http://art_luad_dash.a.localhost:17789/',
               },
             }),
@@ -2551,15 +2552,44 @@ test('ActivitySidebar surfaces hi0_artifact_publish deliverables as artifact:<id
             status: 'completed',
             startedAt: now - 21_000,
             endedAt: now - 19_000,
-            inputPreview: JSON.stringify({ id: 'art_luad_dash' }),
-            outputPreview: JSON.stringify({ ok: true, data: { passed: true } }),
+            inputPreview: '{"actions":[{"ms":800,"type":"wait"},{"expression":"document.querySelectorAll...',
+            outputPreview: '{"ok":true,"data":{"ok":true,"artifactId":"art_luad_dash","version":1,"previews":[...',
+          },
+          {
+            callId: 'art_shot_1',
+            toolName: 'hi0_screenshot',
+            status: 'completed',
+            startedAt: now - 18_800,
+            endedAt: now - 18_700,
+            inputPreview: JSON.stringify({ target: 'desktop' }),
+            outputPreview: JSON.stringify({ ok: true, data: { width: 1050, height: 660 } }),
+          },
+          {
+            callId: 'art_pub_2',
+            toolName: 'hi0_artifact_publish',
+            status: 'completed',
+            startedAt: now - 18_600,
+            endedAt: now - 18_550,
+            // Real truncated edits payload containing `"path":"index.html"` — must NOT leak `index.html` into phase title or deliverables
+            inputPreview: '{"edits":[{"newText":"bar","oldText":"foo","path":"index.html"},{"newText":"...',
+            outputPreview:
+              '{"ok":true,"data":{"id":"art_luad_dash","title":"肺腺癌差异基因交互探索看板","version":2,"url":"http://art_luad_dash.a.localhost',
+          },
+          {
+            callId: 'art_check_2',
+            toolName: 'hi0_artifact_check',
+            status: 'completed',
+            startedAt: now - 18_500,
+            endedAt: now - 18_450,
+            inputPreview: JSON.stringify({ id: 'art_luad_dash', mode: 'verify', version: 2 }),
+            outputPreview: JSON.stringify({ ok: true, data: { passed: true, version: 2 } }),
           },
           {
             callId: 'art_data_1',
             toolName: 'hi0_artifact_data',
             status: 'completed',
-            startedAt: now - 18_500,
-            endedAt: now - 18_400,
+            startedAt: now - 18_400,
+            endedAt: now - 18_350,
             inputPreview: JSON.stringify({ id: 'art_luad_dash', action: 'get', key: 'filters' }),
             outputPreview: JSON.stringify({ ok: true, data: { value: null } }),
           },
@@ -2586,16 +2616,21 @@ test('ActivitySidebar surfaces hi0_artifact_publish deliverables as artifact:<id
 
   assert.equal(cards.length, 1);
   assert.equal(cards[0]!.title, '肺腺癌差异基因交互探索看板');
+  // Must expose ONLY the artifact:<id> deliverable (never a bogus workspace `index.html` chip)
   assert.deepEqual(
     cards[0]!.outputs.map((o) => ({ path: o.path, title: o.title })),
     [{ path: 'artifact:art_luad_dash', title: '肺腺癌差异基因交互探索看板' }],
   );
+  // Must NOT append a duplicate synthetic trailing row for the covered artifact deliverable
   assert.deepEqual(
     cards[0]!.hierarchy.phases.map((p) => p.title),
     [
-      '读取产物 tsx',
+      '读取产物 libs',
       '发布 肺腺癌差异基因交互探索看板',
-      '视觉验收 art_luad_dash',
+      '视觉验收 v1',
+      '截取桌面画面',
+      '发布 肺腺癌差异基因交互探索看板 (v2)',
+      '视觉验收 v2',
       '读写产物数据 get',
     ],
   );
