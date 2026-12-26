@@ -3712,6 +3712,107 @@ test('Imperative voiceLevelChannel powers ZeroSpiritOrb and LiveVoiceAmbientOver
   );
 });
 
+test('LiveVoiceAmbientOverlay snaps all uniforms under reduced motion and schedules redraws on display prop updates', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { dirname, resolve } = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const { stepAmbientOverlayUniforms } = await import('../src/managed-agent/LiveVoiceAmbientOverlay');
+
+  // 1. Reduced motion snaps presence, spread, voiceMix, speakingMix, and darkMix in a single frame
+  const initialReduced = stepAmbientOverlayUniforms(
+    { presence: 0.12, spread: 0.08, voiceMix: 0, speakingMix: 0, darkMix: 0 },
+    { isActive: true, isSpeaking: true, isDark: true, voiceLevel: 0.72 },
+    0.016,
+    true,
+  );
+  assert.deepEqual(initialReduced, {
+    presence: 1,
+    spread: 1,
+    voiceMix: 0.72,
+    speakingMix: 1,
+    darkMix: 1,
+  });
+
+  // 2. Theme, status, and voice level changes snap immediately on the next single frame
+  const switchedReduced = stepAmbientOverlayUniforms(
+    initialReduced,
+    { isActive: true, isSpeaking: false, isDark: false, voiceLevel: 0.15 },
+    0.016,
+    true,
+  );
+  assert.deepEqual(switchedReduced, {
+    presence: 1,
+    spread: 1,
+    voiceMix: 0.15,
+    speakingMix: 0,
+    darkMix: 0,
+  });
+
+  // 3. Deactivation snaps presence and spread to 0 immediately during the EXIT_COLLAPSE_MS window
+  const deactivatedReduced = stepAmbientOverlayUniforms(
+    switchedReduced,
+    { isActive: false, isSpeaking: false, isDark: false, voiceLevel: 0 },
+    0.016,
+    true,
+  );
+  assert.deepEqual(deactivatedReduced, {
+    presence: 0,
+    spread: 0,
+    voiceMix: 0,
+    speakingMix: 0,
+    darkMix: 0,
+  });
+
+  // 4. Standard motion (isReduced === false) preserves dt-based exponential interpolation
+  const standardStep = stepAmbientOverlayUniforms(
+    { presence: 0.12, spread: 0.08, voiceMix: 0, speakingMix: 0, darkMix: 0 },
+    { isActive: true, isSpeaking: true, isDark: true, voiceLevel: 0.8 },
+    0.016,
+    false,
+  );
+  assert.ok(standardStep.presence > 0.12 && standardStep.presence < 1);
+  assert.ok(standardStep.spread > 0.08 && standardStep.spread < 1);
+  assert.ok(standardStep.voiceMix > 0 && standardStep.voiceMix < 0.8);
+  assert.ok(standardStep.speakingMix > 0 && standardStep.speakingMix < 1);
+  assert.ok(standardStep.darkMix > 0 && standardStep.darkMix < 1);
+
+  // 5. Reduced-motion redraw effect depends on reactive display props and separates channel subscription
+  const here = dirname(fileURLToPath(import.meta.url));
+  const ambientSrc = readFileSync(
+    resolve(here, '../src/managed-agent/LiveVoiceAmbientOverlay.tsx'),
+    'utf8',
+  );
+  const redrawEffectMatch = ambientSrc.match(
+    /useEffect\(\(\) => \{\s*if \(!mounted \|\| !webglReady \|\| !reducedMotion\) return;\s*renderOnceRef\.current\?\.\(\);\s*\}, \[([^\]]+)\]\);/,
+  );
+  assert.ok(
+    redrawEffectMatch,
+    'LiveVoiceAmbientOverlay must have a dedicated reduced-motion display-prop redraw useEffect',
+  );
+  const redrawDeps = redrawEffectMatch[1]!.split(',').map((s) => s.trim());
+  for (const dep of ['mounted', 'webglReady', 'reducedMotion', 'active', 'status', 'docTheme', 'anchor', 'originX', 'voiceLevel']) {
+    assert.ok(
+      redrawDeps.includes(dep),
+      `Reduced-motion redraw effect must include "${dep}" in its dependency array`,
+    );
+  }
+
+  const channelEffectMatch = ambientSrc.match(
+    /useEffect\(\(\) => \{\s*if \(!mounted \|\| !webglReady \|\| !reducedMotion\) return;\s*if \(voiceLevel !== undefined \|\| !voiceLevelChannel\) return;[\s\S]*?voiceLevelChannel\.subscribe\(\(\) => \{\s*renderOnceRef\.current\?\.\(\);\s*\}\);\s*\}, \[([^\]]+)\]\);/,
+  );
+  assert.ok(
+    channelEffectMatch,
+    'LiveVoiceAmbientOverlay must isolate voiceLevelChannel.subscribe in its own reduced-motion effect',
+  );
+  const channelDeps = channelEffectMatch[1]!.split(',').map((s) => s.trim());
+  for (const propDep of ['active', 'status', 'docTheme', 'anchor', 'originX']) {
+    assert.ok(
+      !channelDeps.includes(propDep),
+      `voiceLevelChannel subscription effect should not re-subscribe on "${propDep}" changes`,
+    );
+  }
+});
+
 test('SpatialDeliverableCard displays live synthesis phase labels/progress and preserves srcDoc across async metadata arrival', async () => {
   const { I18nProvider } = await import('../src/i18n');
   const {
