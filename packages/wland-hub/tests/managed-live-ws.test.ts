@@ -7605,4 +7605,614 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     assert.match(String(metaFrame.previewUrl), /^http:\/\/127\.0\.0\.1:59011\/preview\/earlytok\/out\/.*\.html$/);
     assert.equal('html' in metaFrame, false, 'Lightweight metadata update must omit duplicate html');
   });
+
+  it('drops stale dashboard completion, canvas artifact mutation, and voice notice when session.switch or ui.cancel occurs during saveLiveOutput', async () => {
+    const baseDir = makeTempDir('hub-dash-post-save-guard');
+    const workspaceDir = makeTempDir('ws-dash-post-save-guard');
+
+    let upstreamClient: WebSocket | null = null;
+    const upstreamMsgs: Array<Record<string, unknown>> = [];
+    const upstreamHttp = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamHttp });
+    upstreamWss.on('connection', (sock) => {
+      upstreamClient = sock;
+      sock.on('message', (raw) => {
+        const parsed = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        upstreamMsgs.push(parsed);
+        if (parsed.event_type === 'interaction.create') {
+          sock.send(
+            JSON.stringify({
+              interaction_id: 'v1_dash_post_save_guard_01',
+              event_type: 'interaction.created',
+            }),
+          );
+        }
+      });
+    });
+    await new Promise<void>((r) => upstreamHttp.listen(0, '127.0.0.1', r));
+    const upstreamPort = (upstreamHttp.address() as AddressInfo).port;
+    closers.push(
+      () =>
+        new Promise<void>((r) => {
+          upstreamWss.close(() => upstreamHttp.close(() => r()));
+        }),
+    );
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyFakeDashPostSaveGuard_01',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const sessionA = hub.managedAgentHost.createSession({ title: 'Dashboard Session A' });
+    const sessionB = hub.managedAgentHost.createSession({ title: 'Dashboard Session B' });
+
+    const pendingSaves: Array<{ title: string; sessionId?: string; release: () => void }> = [];
+    const rememberedArtifacts: Array<{ outputId: string; title: string; kind: string }> = [];
+    let activeCards: Array<{ outputId: string; title: string; kind: 'html' | 'hi0-ui' }> = [];
+
+    const wrappedHost = Object.create(hub.managedAgentHost) as typeof hub.managedAgentHost;
+    wrappedHost.synthesizeIntelligentUi = async (sid, opts) => ({
+      ok: true,
+      outputId: opts.outputId ?? 'iui_dash_guard',
+      sessionId: sid,
+      mode: 'dashboard',
+      rawText: '```hi0-ui\n{"version":1,"title":"Metrics Board","sections":[{"type":"summary","text":"Fresh metrics"}]}\n```',
+      durationMs: 10,
+      model: 'mock-frontier',
+    });
+
+    const testHttp = createServer();
+    await new Promise<void>((resolve) => testHttp.listen(0, '127.0.0.1', () => resolve()));
+    const livePort = (testHttp.address() as AddressInfo).port;
+    const liveCtrl = createManagedLiveWebSocketController({
+      host: wrappedHost,
+      getServerPort: () => livePort,
+      authenticateRequest: () => ({ kind: 'session', canControl: true }),
+      arbiter: hub.arbiter,
+      sharedCanvasArtifacts: {
+        getArtifact: () => null,
+        rememberArtifact: (entry) => {
+          rememberedArtifacts.push({
+            outputId: entry.outputId,
+            title: entry.title,
+            kind: entry.kind,
+          });
+        },
+        listActiveCards: () => [...activeCards],
+        setActiveCards: (cards) => {
+          activeCards = [...cards];
+        },
+      },
+      saveLiveOutput: async ({ title, sessionId }) => {
+        await new Promise<void>((resolve) => {
+          pendingSaves.push({ title: title ?? '', sessionId, release: resolve });
+        });
+        return {
+          path: `/workspace/out/${title || 'dash'}.md`,
+          relPath: `out/${title || 'dash'}.md`,
+          title: title || 'Dashboard',
+        };
+      },
+    });
+    testHttp.on('upgrade', (req, socket, head) => {
+      const u = new URL(req.url ?? '/', `http://127.0.0.1:${livePort}`);
+      liveCtrl.handleUpgrade(req, socket, head, u);
+    });
+    closers.push(async () => {
+      await liveCtrl.close();
+      await new Promise<void>((resolve) => testHttp.close(() => resolve()));
+    });
+
+    const browserMsgs: Array<Record<string, unknown>> = [];
+    const clientWs = new WebSocket(
+      `ws://127.0.0.1:${livePort}/api/managed/live?sessionId=${encodeURIComponent(sessionA.id)}`,
+      { headers: { Origin: `http://127.0.0.1:${livePort}` } },
+    );
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+    clientWs.on('message', (d, isBinary) => {
+      if (isBinary) return;
+      browserMsgs.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>);
+    });
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.ready') && Boolean(upstreamClient),
+      2_000,
+      'live.ready',
+    );
+
+    const hasSystemEventContaining = (needle: string): boolean =>
+      upstreamMsgs.some((m) => {
+        const serialized = JSON.stringify(m);
+        return serialized.includes('[System event]') && serialized.includes(needle);
+      });
+
+    // Case 1: session.switch during saveLiveOutput
+    upstreamClient!.send(
+      JSON.stringify({
+        event_type: 'function_call',
+        call_id: 'fc_dash_switch',
+        name: 'synthesize_intelligent_ui',
+        arguments: {
+          goal: 'Render quarterly metrics dashboard',
+          kind: 'dashboard',
+          title: 'Switch Guard Dashboard',
+          saveToOutputs: true,
+        },
+      }),
+    );
+
+    await waitForCondition(() => pendingSaves.length === 1, 2_000, 'saveLiveOutput entered for switch case');
+    assert.equal(pendingSaves[0]!.sessionId, sessionA.id);
+
+    clientWs.send(JSON.stringify({ type: 'session.switch', sessionId: sessionB.id }));
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'session.switched' && m.sessionId === sessionB.id),
+      2_000,
+      'switched to sessionB',
+    );
+    const msgsCountAfterSwitch = browserMsgs.length;
+
+    pendingSaves[0]!.release();
+    await new Promise((r) => setTimeout(r, 80));
+
+    assert.equal(
+      browserMsgs.some((m) => m.type === 'live.output' && m.title === 'Switch Guard Dashboard' && m.status === 'completed'),
+      false,
+      'Stale dashboard save after session.switch must not emit completed live.output',
+    );
+    assert.equal(
+      browserMsgs.slice(msgsCountAfterSwitch).some((m) => m.type === 'live.activity' && m.sessionId === sessionB.id),
+      false,
+      'Stale dashboard save after session.switch must not emit live.activity into sessionB',
+    );
+    assert.equal(rememberedArtifacts.length, 0, 'Stale dashboard save after session.switch must not remember artifact');
+    assert.equal(
+      hasSystemEventContaining('Switch Guard Dashboard'),
+      false,
+      'Stale dashboard save after session.switch must not emit voice system event',
+    );
+
+    // Case 2: ui.cancel during saveLiveOutput in sessionB
+    upstreamClient!.send(
+      JSON.stringify({
+        event_type: 'function_call',
+        call_id: 'fc_dash_cancel',
+        name: 'synthesize_intelligent_ui',
+        arguments: {
+          goal: 'Render cancellable dashboard',
+          kind: 'dashboard',
+          title: 'Cancel Guard Dashboard',
+          saveToOutputs: true,
+        },
+      }),
+    );
+
+    await waitForCondition(() => pendingSaves.length === 2, 2_000, 'saveLiveOutput entered for cancel case');
+    const cancelSynthFrame = browserMsgs.find(
+      (m) => m.type === 'live.output' && m.title === 'Cancel Guard Dashboard' && m.status === 'synthesizing',
+    )!;
+    assert.ok(cancelSynthFrame, 'Expected synthesizing frame for Cancel Guard Dashboard');
+
+    clientWs.send(JSON.stringify({ type: 'ui.cancel', outputId: cancelSynthFrame.outputId }));
+    await waitForCondition(
+      () => browserMsgs.slice(msgsCountAfterSwitch).some((m) => m.type === 'live.activity' && m.phase === 'idle'),
+      2_000,
+      'ui.cancel emits idle',
+    );
+
+    pendingSaves[1]!.release();
+    await new Promise((r) => setTimeout(r, 80));
+
+    assert.equal(
+      browserMsgs.some((m) => m.type === 'live.output' && m.title === 'Cancel Guard Dashboard' && m.status === 'completed'),
+      false,
+      'Stale dashboard save after ui.cancel must not emit completed live.output',
+    );
+    assert.equal(rememberedArtifacts.length, 0, 'Stale dashboard save after ui.cancel must not remember artifact');
+    assert.equal(
+      hasSystemEventContaining('Cancel Guard Dashboard'),
+      false,
+      'Stale dashboard save after ui.cancel must not emit voice system event',
+    );
+  });
+
+  it('prevents a late same-outputId dashboard save from deleting a replacement synthesis or emitting premature idle', async () => {
+    const baseDir = makeTempDir('hub-dash-replace-guard');
+    const workspaceDir = makeTempDir('ws-dash-replace-guard');
+
+    let upstreamClient: WebSocket | null = null;
+    const upstreamMsgs: Array<Record<string, unknown>> = [];
+    const upstreamHttp = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamHttp });
+    upstreamWss.on('connection', (sock) => {
+      upstreamClient = sock;
+      sock.on('message', (raw) => {
+        const parsed = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        upstreamMsgs.push(parsed);
+        if (parsed.event_type === 'interaction.create') {
+          sock.send(
+            JSON.stringify({
+              interaction_id: 'v1_dash_replace_guard_01',
+              event_type: 'interaction.created',
+            }),
+          );
+        }
+      });
+    });
+    await new Promise<void>((r) => upstreamHttp.listen(0, '127.0.0.1', r));
+    const upstreamPort = (upstreamHttp.address() as AddressInfo).port;
+    closers.push(
+      () =>
+        new Promise<void>((r) => {
+          upstreamWss.close(() => upstreamHttp.close(() => r()));
+        }),
+    );
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyFakeDashReplaceGuard_01',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    let synthCallCount = 0;
+    let releaseSecondSynth!: () => void;
+    const secondSynthGate = new Promise<void>((resolve) => {
+      releaseSecondSynth = resolve;
+    });
+    let releaseFirstSave!: () => void;
+    const firstSaveGate = new Promise<void>((resolve) => {
+      releaseFirstSave = resolve;
+    });
+    let saveCalls = 0;
+    const rememberedArtifacts: Array<{ outputId: string; title: string; content: string }> = [];
+
+    const wrappedHost = Object.create(hub.managedAgentHost) as typeof hub.managedAgentHost;
+    wrappedHost.synthesizeIntelligentUi = async (sid, opts) => {
+      synthCallCount += 1;
+      const callNum = synthCallCount;
+      if (callNum === 2) {
+        await secondSynthGate;
+      }
+      return {
+        ok: true,
+        outputId: opts.outputId ?? 'iui_replace_1',
+        sessionId: sid,
+        mode: 'dashboard',
+        rawText:
+          callNum === 1
+            ? '```hi0-ui\n{"version":1,"title":"Stale Version 1","sections":[{"type":"summary","text":"Version 1"}]}\n```'
+            : '```hi0-ui\n{"version":1,"title":"Fresh Version 2","sections":[{"type":"summary","text":"Version 2"}]}\n```',
+        durationMs: 10,
+        model: 'mock-frontier',
+      };
+    };
+
+    const testHttp = createServer();
+    await new Promise<void>((resolve) => testHttp.listen(0, '127.0.0.1', () => resolve()));
+    const livePort = (testHttp.address() as AddressInfo).port;
+    const liveCtrl = createManagedLiveWebSocketController({
+      host: wrappedHost,
+      getServerPort: () => livePort,
+      authenticateRequest: () => ({ kind: 'session', canControl: true }),
+      arbiter: hub.arbiter,
+      sharedCanvasArtifacts: {
+        getArtifact: () => null,
+        rememberArtifact: (entry) => {
+          rememberedArtifacts.push({
+            outputId: entry.outputId,
+            title: entry.title,
+            content: entry.content,
+          });
+        },
+        listActiveCards: () => [],
+        setActiveCards: () => undefined,
+      },
+      saveLiveOutput: async ({ title }) => {
+        saveCalls += 1;
+        const callNum = saveCalls;
+        if (callNum === 1) {
+          await firstSaveGate;
+        }
+        return {
+          path: `/workspace/out/replace-${callNum}.md`,
+          relPath: `out/replace-${callNum}.md`,
+          title: title || `Replace ${callNum}`,
+        };
+      },
+    });
+    testHttp.on('upgrade', (req, socket, head) => {
+      const u = new URL(req.url ?? '/', `http://127.0.0.1:${livePort}`);
+      liveCtrl.handleUpgrade(req, socket, head, u);
+    });
+    closers.push(async () => {
+      await liveCtrl.close();
+      await new Promise<void>((resolve) => testHttp.close(() => resolve()));
+    });
+
+    const browserMsgs: Array<Record<string, unknown>> = [];
+    const clientWs = new WebSocket(`ws://127.0.0.1:${livePort}/api/managed/live`, {
+      headers: { Origin: `http://127.0.0.1:${livePort}` },
+    });
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+    clientWs.on('message', (d, isBinary) => {
+      if (isBinary) return;
+      browserMsgs.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>);
+    });
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.ready') && Boolean(upstreamClient),
+      2_000,
+      'live.ready',
+    );
+
+    const sharedOutputId = 'iui_shared_replace';
+    // Trigger synthesis #1 and wait until it is blocked inside saveLiveOutput
+    upstreamClient!.send(
+      JSON.stringify({
+        event_type: 'function_call',
+        call_id: 'fc_replace_1',
+        name: 'synthesize_intelligent_ui',
+        arguments: {
+          goal: 'Build version 1 dashboard',
+          kind: 'dashboard',
+          title: 'Stale Version 1',
+          targetOutputId: sharedOutputId,
+          saveToOutputs: true,
+        },
+      }),
+    );
+    await waitForCondition(() => saveCalls === 1, 2_000, 'first synthesis entered saveLiveOutput');
+
+    // Start replacement synthesis #2 for the exact same outputId while #1 is still saving
+    upstreamClient!.send(
+      JSON.stringify({
+        event_type: 'function_call',
+        call_id: 'fc_replace_2',
+        name: 'synthesize_intelligent_ui',
+        arguments: {
+          goal: 'Build version 2 dashboard',
+          kind: 'dashboard',
+          title: 'Fresh Version 2',
+          targetOutputId: sharedOutputId,
+          saveToOutputs: true,
+        },
+      }),
+    );
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.output' && m.title === 'Fresh Version 2' && m.status === 'synthesizing'),
+      2_000,
+      'replacement synthesis started',
+    );
+    const activityCountBeforeRelease1 = browserMsgs.filter(
+      (m) => m.type === 'live.activity' && m.phase === 'idle',
+    ).length;
+
+    // Resolve stale save #1 while replacement #2 is still running
+    releaseFirstSave();
+    await new Promise((r) => setTimeout(r, 80));
+
+    assert.equal(
+      browserMsgs.some((m) => m.type === 'live.output' && m.title === 'Stale Version 1' && m.status === 'completed'),
+      false,
+      'Stale synthesis #1 must not emit completed live.output after replacement',
+    );
+    assert.equal(
+      browserMsgs.filter((m) => m.type === 'live.activity' && m.phase === 'idle').length,
+      activityCountBeforeRelease1,
+      'Stale synthesis #1 must not emit premature idle while replacement #2 is active',
+    );
+    assert.equal(rememberedArtifacts.length, 0, 'Stale synthesis #1 must not write completed artifact');
+    assert.equal(
+      upstreamMsgs.some((m) => {
+        const serialized = JSON.stringify(m);
+        return serialized.includes('[System event]') && serialized.includes('Stale Version 1');
+      }),
+      false,
+      'Stale synthesis #1 must not emit voice announcement',
+    );
+
+    // Release replacement #2 and verify it completes cleanly and emits idle
+    releaseSecondSynth();
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.output' && m.title === 'Fresh Version 2' && m.status === 'completed'),
+      2_000,
+      'replacement synthesis #2 completed',
+    );
+    assert.equal(rememberedArtifacts.length, 1);
+    assert.equal(rememberedArtifacts[0]!.title, 'Fresh Version 2');
+    assert.equal(
+      browserMsgs.filter((m) => m.type === 'live.activity' && m.phase === 'idle').length,
+      activityCountBeforeRelease1 + 1,
+      'Replacement synthesis #2 must emit idle on completion',
+    );
+  });
+
+  it('rejects delayed HTML savePromise metadata frames after session.switch and rapid A -> B -> A round-trip switches', async () => {
+    const baseDir = makeTempDir('hub-html-epoch-guard');
+    const workspaceDir = makeTempDir('ws-html-epoch-guard');
+
+    let upstreamClient: WebSocket | null = null;
+    const upstreamHttp = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamHttp });
+    upstreamWss.on('connection', (sock) => {
+      upstreamClient = sock;
+      sock.on('message', (raw) => {
+        const parsed = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (parsed.event_type === 'interaction.create') {
+          sock.send(
+            JSON.stringify({
+              interaction_id: 'v1_html_epoch_guard_01',
+              event_type: 'interaction.created',
+            }),
+          );
+        }
+      });
+    });
+    await new Promise<void>((r) => upstreamHttp.listen(0, '127.0.0.1', r));
+    const upstreamPort = (upstreamHttp.address() as AddressInfo).port;
+    closers.push(
+      () =>
+        new Promise<void>((r) => {
+          upstreamWss.close(() => upstreamHttp.close(() => r()));
+        }),
+    );
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyFakeHtmlEpochGuard_01',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const sessionA = hub.managedAgentHost.createSession({ title: 'HTML Session A' });
+    const sessionB = hub.managedAgentHost.createSession({ title: 'HTML Session B' });
+
+    let releaseSave!: () => void;
+    const saveGate = new Promise<void>((resolve) => {
+      releaseSave = resolve;
+    });
+    let saveStarted = false;
+
+    const preSanitized =
+      '<!DOCTYPE html><html><head><style data-hi0-tokens></style></head><body><div id="epoch-app"></div></body></html>';
+
+    const wrappedHost = Object.create(hub.managedAgentHost) as typeof hub.managedAgentHost;
+    wrappedHost.synthesizeIntelligentUi = async (sid, opts) => ({
+      ok: true,
+      outputId: opts.outputId ?? 'iui_html_epoch',
+      sessionId: sid,
+      mode: 'app',
+      rawText: 'RAW',
+      safeHtml: preSanitized,
+      durationMs: 10,
+      model: 'mock-frontier',
+    });
+
+    const testHttp = createServer();
+    await new Promise<void>((resolve) => testHttp.listen(0, '127.0.0.1', () => resolve()));
+    const livePort = (testHttp.address() as AddressInfo).port;
+    const liveCtrl = createManagedLiveWebSocketController({
+      host: wrappedHost,
+      getServerPort: () => livePort,
+      authenticateRequest: () => ({ kind: 'session', canControl: true }),
+      arbiter: hub.arbiter,
+      saveLiveOutput: async ({ title, filename }) => {
+        saveStarted = true;
+        await saveGate;
+        return {
+          path: `/workspace/out/${filename || 'epoch.html'}`,
+          relPath: `out/${filename || 'epoch.html'}`,
+          title: title || 'Epoch App',
+          previewUrl: `http://127.0.0.1:59011/preview/epochtok/out/${filename || 'epoch.html'}`,
+        };
+      },
+    });
+    testHttp.on('upgrade', (req, socket, head) => {
+      const u = new URL(req.url ?? '/', `http://127.0.0.1:${livePort}`);
+      liveCtrl.handleUpgrade(req, socket, head, u);
+    });
+    closers.push(async () => {
+      await liveCtrl.close();
+      await new Promise<void>((resolve) => testHttp.close(() => resolve()));
+    });
+
+    const browserMsgs: Array<Record<string, unknown>> = [];
+    const clientWs = new WebSocket(
+      `ws://127.0.0.1:${livePort}/api/managed/live?sessionId=${encodeURIComponent(sessionA.id)}`,
+      { headers: { Origin: `http://127.0.0.1:${livePort}` } },
+    );
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+    clientWs.on('message', (d, isBinary) => {
+      if (isBinary) return;
+      browserMsgs.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>);
+    });
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.ready') && Boolean(upstreamClient),
+      2_000,
+      'live.ready',
+    );
+
+    upstreamClient!.send(
+      JSON.stringify({
+        event_type: 'function_call',
+        call_id: 'fc_html_epoch',
+        name: 'synthesize_intelligent_ui',
+        arguments: {
+          goal: 'Build interactive epoch test app',
+          kind: 'app',
+          title: 'Epoch HTML App',
+        },
+      }),
+    );
+
+    await waitForCondition(
+      () =>
+        saveStarted &&
+        browserMsgs.some((m) => m.type === 'live.output' && m.status === 'completed' && typeof m.html === 'string'),
+      2_000,
+      'initial HTML delivered and save started',
+    );
+
+    // Rapidly switch A -> B -> A while saveLiveOutput is still pending
+    clientWs.send(JSON.stringify({ type: 'session.switch', sessionId: sessionB.id }));
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'session.switched' && m.sessionId === sessionB.id),
+      2_000,
+      'switched to sessionB',
+    );
+    clientWs.send(JSON.stringify({ type: 'session.switch', sessionId: sessionA.id }));
+    await waitForCondition(
+      () =>
+        browserMsgs.filter((m) => m.type === 'session.switched' && m.sessionId === sessionA.id).length >= 1,
+      2_000,
+      'switched back to sessionA',
+    );
+
+    // Release delayed HTML save after A -> B -> A round-trip
+    releaseSave();
+    await new Promise((r) => setTimeout(r, 80));
+
+    const leakedMetaFrames = browserMsgs.filter(
+      (m) =>
+        m.type === 'live.output' &&
+        m.status === 'completed' &&
+        (typeof m.savedOutputPath === 'string' || typeof m.previewUrl === 'string'),
+    );
+    assert.equal(
+      leakedMetaFrames.length,
+      0,
+      'Delayed HTML savePromise must not emit metadata live.output after A -> B -> A session round-trip',
+    );
+  });
 });
