@@ -330,6 +330,7 @@
   "managed.question.decline": "Decline",
   "managed.question.submitError": "Failed to submit your answer. Please try again.",
   "managed.stage.thinking": "Thinking…",
+  "managed.stage.thinkingElapsed": "{{label}}, {{elapsed}} elapsed",
   "managed.stage.running": "Working…",
   "managed.activity.searching": "Searching the web…",
   "managed.activity.craftingUi": "Crafting visual card…",

@@ -330,6 +330,7 @@
   "managed.question.decline": "跳过",
   "managed.question.submitError": "提交回答失败，请重试。",
   "managed.stage.thinking": "思考中…",
+  "managed.stage.thinkingElapsed": "{{label}}，已耗时 {{elapsed}}",
   "managed.stage.running": "执行中…",
   "managed.activity.searching": "正在联网查证…",
   "managed.activity.craftingUi": "正在生成画报卡片…",

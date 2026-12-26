@@ -45,6 +45,8 @@ export { motionTokens } from "../components/arc/motion-tokens";
 export {
   LiveAnnouncerProvider,
   useLiveAnnouncer,
+  useMilestoneAnnouncer,
+  resolveElapsedMilestone,
   type AnnounceOptions,
   type AnnouncePoliteness,
 } from "./live-announcer";

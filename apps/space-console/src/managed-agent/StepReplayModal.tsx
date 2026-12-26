@@ -1,6 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Pause, Play, X } from 'lucide-react';
-import { Badge, ChromeButton, Dialog, DialogContent, IconButton } from '../ui';
+import {
+  Badge,
+  ChromeButton,
+  Dialog,
+  DialogContent,
+  IconButton,
+  useLiveAnnouncer,
+  useMilestoneAnnouncer,
+} from '../ui';
 import { useI18n } from '../i18n';
 import { formatClockTime } from '../native-apps/activity-helpers';
 import type { SessionReplayFrame } from './session-export';
@@ -21,56 +29,111 @@ export function StepReplayModal({
   initialIndex = 0,
 }: StepReplayModalProps) {
   const { t } = useI18n();
+  const { announce } = useLiveAnnouncer();
+  const milestones = useMilestoneAnnouncer();
   const [activeIndex, setActiveIndex] = useState(0);
   const [playing, setPlaying] = useState(false);
   const filmstripRef = useRef<HTMLDivElement | null>(null);
+  const activeIndexRef = useRef(0);
 
   useEffect(() => {
     if (open) {
       const clamped = Math.max(0, Math.min(initialIndex, Math.max(0, frames.length - 1)));
       setActiveIndex(clamped);
+      activeIndexRef.current = clamped;
       setPlaying(false);
+      milestones.reset();
     } else {
       setPlaying(false);
+      milestones.reset();
     }
-  }, [open, initialIndex, frames.length]);
+  }, [open, initialIndex, frames.length, milestones]);
 
   const safeIndex = Math.max(0, Math.min(activeIndex, Math.max(0, frames.length - 1)));
+  activeIndexRef.current = safeIndex;
   const current = frames[safeIndex] ?? null;
 
+  const announceManualFrame = useCallback(
+    (nextIndex: number) => {
+      const frame = frames[nextIndex];
+      if (!frame) return;
+      const statusLabel =
+        frame.trace.status === 'failed' || frame.trace.isError
+          ? t('managed.status.error')
+          : frame.trace.status === 'running'
+            ? t('managed.status.running')
+            : t('managed.status.completed');
+      milestones.announceTransition(
+        `frame:${nextIndex}`,
+        t('activity.managed.replayFrameAnnouncement', {
+          current: nextIndex + 1,
+          total: frames.length,
+          status: statusLabel,
+          action: frame.parsed.actionLabel,
+        }),
+        {
+          group: 'replay-frame',
+          politeness: 'polite',
+          dedupeKey: 'replay:frame',
+          debounceMs: 180,
+        },
+      );
+    },
+    [frames, milestones, t],
+  );
+
+  const stepToFrame = useCallback(
+    (targetIndex: number) => {
+      if (frames.length === 0) return;
+      const clamped = Math.max(0, Math.min(frames.length - 1, targetIndex));
+      setPlaying(false);
+      setActiveIndex(clamped);
+      activeIndexRef.current = clamped;
+      announceManualFrame(clamped);
+    },
+    [announceManualFrame, frames.length],
+  );
+
   const stepPrev = useCallback(() => {
-    setPlaying(false);
-    setActiveIndex((prev) => Math.max(0, prev - 1));
-  }, []);
+    stepToFrame(activeIndexRef.current - 1);
+  }, [stepToFrame]);
 
   const stepNext = useCallback(() => {
-    setPlaying(false);
-    setActiveIndex((prev) => Math.min(Math.max(0, frames.length - 1), prev + 1));
-  }, [frames.length]);
+    stepToFrame(activeIndexRef.current + 1);
+  }, [stepToFrame]);
 
   const togglePlay = useCallback(() => {
     if (frames.length <= 1) return;
-    setPlaying((prev) => {
-      if (!prev && safeIndex >= frames.length - 1) {
-        setActiveIndex(0);
-      }
-      return !prev;
-    });
-  }, [frames.length, safeIndex]);
+    const nextPlaying = !playing;
+    if (nextPlaying && safeIndex >= frames.length - 1) {
+      setActiveIndex(0);
+      activeIndexRef.current = 0;
+    }
+    setPlaying(nextPlaying);
+    milestones.reset('replay-frame');
+    announce(
+      nextPlaying ? t('activity.managed.replayStarted') : t('activity.managed.replayPaused'),
+      { politeness: 'polite', dedupeKey: 'replay:playback' },
+    );
+  }, [announce, frames.length, milestones, playing, safeIndex, t]);
 
   useEffect(() => {
     if (!open || !playing || frames.length <= 1) return;
     const timer = window.setInterval(() => {
-      setActiveIndex((prev) => {
-        if (prev >= frames.length - 1) {
-          setPlaying(false);
-          return prev;
-        }
-        return prev + 1;
-      });
+      if (activeIndexRef.current >= frames.length - 1) {
+        setPlaying(false);
+        announce(t('activity.managed.replayEnded'), {
+          politeness: 'polite',
+          dedupeKey: 'replay:playback',
+        });
+        return;
+      }
+      const next = activeIndexRef.current + 1;
+      activeIndexRef.current = next;
+      setActiveIndex(next);
     }, 1200);
     return () => window.clearInterval(timer);
-  }, [open, playing, frames.length]);
+  }, [announce, open, playing, frames.length, t]);
 
   useEffect(() => {
     if (!open) return;
@@ -89,17 +152,15 @@ export function StepReplayModal({
         togglePlay();
       } else if (ev.key === 'Home') {
         ev.preventDefault();
-        setPlaying(false);
-        setActiveIndex(0);
+        stepToFrame(0);
       } else if (ev.key === 'End') {
         ev.preventDefault();
-        setPlaying(false);
-        setActiveIndex(Math.max(0, frames.length - 1));
+        stepToFrame(Math.max(0, frames.length - 1));
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, frames.length, stepPrev, stepNext, togglePlay]);
+  }, [open, frames.length, stepPrev, stepNext, stepToFrame, togglePlay]);
 
   useEffect(() => {
     if (!open || !filmstripRef.current) return;
@@ -239,8 +300,7 @@ export function StepReplayModal({
               const rect = ev.currentTarget.getBoundingClientRect();
               if (rect.width <= 0) return;
               const ratio = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
-              setPlaying(false);
-              setActiveIndex(Math.round(ratio * (frames.length - 1)));
+              stepToFrame(Math.round(ratio * (frames.length - 1)));
             }}
           >
             <div
@@ -282,8 +342,7 @@ export function StepReplayModal({
                 className="hi0-msess-replay__thumb"
                 title={`${frame.frameIndex + 1}. ${frame.parsed.actionLabel}`}
                 onClick={() => {
-                  setPlaying(false);
-                  setActiveIndex(frame.frameIndex);
+                  stepToFrame(frame.frameIndex);
                 }}
               >
                 <img src={frame.imageUrl} alt="" loading="lazy" />

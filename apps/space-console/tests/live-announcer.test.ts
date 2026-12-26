@@ -433,3 +433,311 @@ test('NeedsYouTray, SpiritOrbDock, DiagnosticsSettingsSection, and OutputsGaller
   assert.match(gallerySrc, /dedupeKey:\s*'outputs-gallery:selection'/);
   assert.match(gallerySrc, /dedupeKey:\s*'outputs-gallery:empty-filter'/);
 });
+
+test('resolveElapsedMilestone maps 1Hz elapsed ticks to coarse milestones without intermediate noise', async () => {
+  const { resolveElapsedMilestone } = await import('../src/ui');
+  const milestones = [15, 30, 60] as const;
+
+  assert.equal(resolveElapsedMilestone(-1, milestones), null);
+  assert.equal(resolveElapsedMilestone(Number.NaN, milestones), null);
+  assert.equal(resolveElapsedMilestone(0, milestones), null);
+  assert.equal(resolveElapsedMilestone(14, milestones), null);
+  assert.equal(resolveElapsedMilestone(15, milestones), 15);
+  assert.equal(resolveElapsedMilestone(29, milestones), 15);
+  assert.equal(resolveElapsedMilestone(30, milestones), 30);
+  assert.equal(resolveElapsedMilestone(59, milestones), 30);
+  assert.equal(resolveElapsedMilestone(60, milestones), 60);
+  assert.equal(resolveElapsedMilestone(125, milestones), 60);
+  assert.equal(resolveElapsedMilestone(20, []), null);
+});
+
+test('createMilestoneAnnouncer gates transitions, debounces manual steps, forwards throttling, and resets cleanly', async () => {
+  const { createLiveAnnouncerController, createMilestoneAnnouncer } = await import(
+    '../src/ui/live-announcer'
+  );
+  const events: Array<{ politeness: string; message: string }> = [];
+  let clock = 1000;
+  const timers = new Map<number, { cb: () => void; delayMs: number }>();
+  let nextTimerHandle = 1;
+
+  const liveController = createLiveAnnouncerController({
+    now: () => clock,
+    onChange: (politeness, message) => {
+      events.push({ politeness, message });
+    },
+    scheduleFrame: (cb) => {
+      cb();
+      return 1;
+    },
+    cancelFrame: () => {},
+  });
+
+  const milestones = createMilestoneAnnouncer(liveController.announce, {
+    scheduleTimer: (cb, delayMs) => {
+      const handle = nextTimerHandle++;
+      timers.set(handle, { cb, delayMs });
+      return handle;
+    },
+    cancelTimer: (handle) => {
+      timers.delete(handle);
+    },
+  });
+
+  // 1. Transition gating: repeated identical keys (e.g. 1Hz ticks) emit zero announcements
+  assert.equal(
+    milestones.announceTransition('started', 'Please complete sign-in', {
+      group: 'handoff',
+      politeness: 'polite',
+      dedupeKey: 'handoff:start',
+    }),
+    true,
+  );
+  assert.equal(
+    milestones.announceTransition('started', 'Please complete sign-in', {
+      group: 'handoff',
+      politeness: 'polite',
+      dedupeKey: 'handoff:start',
+    }),
+    false,
+  );
+  assert.deepEqual(events, [{ politeness: 'polite', message: 'Please complete sign-in' }]);
+
+  // 2. Independent groups do not collide; throttling forwards to LiveAnnouncerController
+  assert.equal(
+    milestones.announceTransition('act-1', 'Searching the web…', {
+      group: 'activity',
+      politeness: 'polite',
+      dedupeKey: 'spirit:activity',
+      throttleMs: 1200,
+    }),
+    true,
+  );
+  clock += 400;
+  assert.equal(
+    milestones.announceTransition('act-2', 'Reading page…', {
+      group: 'activity',
+      politeness: 'polite',
+      dedupeKey: 'spirit:activity',
+      throttleMs: 1200,
+    }),
+    false,
+    'throttled transition within throttleMs must be suppressed',
+  );
+  clock += 900;
+  assert.equal(
+    milestones.announceTransition('act-3', 'Opening file…', {
+      group: 'activity',
+      politeness: 'polite',
+      dedupeKey: 'spirit:activity',
+      throttleMs: 1200,
+    }),
+    true,
+  );
+  assert.equal(events.length, 3);
+  assert.equal(events[2]?.message, 'Opening file…');
+
+  // 3. Debounced transitions coalesce rapid manual steps into one announcement
+  assert.equal(
+    milestones.announceTransition('frame:1', 'Frame 2 of 5, Completed: Click', {
+      group: 'replay-frame',
+      politeness: 'polite',
+      dedupeKey: 'replay:frame',
+      debounceMs: 180,
+    }),
+    true,
+  );
+  assert.equal(timers.size, 1);
+  assert.equal(
+    milestones.announceTransition('frame:2', 'Frame 3 of 5, Completed: Type', {
+      group: 'replay-frame',
+      politeness: 'polite',
+      dedupeKey: 'replay:frame',
+      debounceMs: 180,
+    }),
+    true,
+  );
+  assert.equal(timers.size, 1, 'subsequent debounced step must cancel the previous pending timer');
+  assert.equal(events.length, 3, 'debounced step must not fire synchronously');
+
+  for (const [handle, entry] of Array.from(timers.entries())) {
+    timers.delete(handle);
+    entry.cb();
+  }
+  assert.equal(events.length, 4);
+  assert.equal(events[3]?.message, 'Frame 3 of 5, Completed: Type');
+
+  // 4. Reset allows re-announcing a previously seen milestone key on a new cycle
+  milestones.reset('handoff');
+  assert.equal(
+    milestones.announceTransition('started', 'Please complete sign-in', {
+      group: 'handoff',
+      politeness: 'polite',
+      dedupeKey: 'handoff:start',
+    }),
+    true,
+  );
+  assert.equal(events[events.length - 1]?.message, 'Please complete sign-in');
+
+  // 5. Dispose cancels pending debounced timers
+  milestones.announceTransition('frame:3', 'Frame 4 of 5, Completed: Scroll', {
+    group: 'replay-frame',
+    politeness: 'polite',
+    debounceMs: 180,
+  });
+  assert.equal(timers.size, 1);
+  milestones.dispose();
+  assert.equal(timers.size, 0);
+  liveController.dispose();
+});
+
+test('HandoffBanner removes outer live role, uses semantic <time> without span aria-label, and routes milestones through LiveAnnouncer', async () => {
+  const { HandoffBanner } = await import('../src/security/HandoffBanner');
+  const { I18nProvider } = await import('../src/i18n');
+  const { LiveAnnouncerProvider } = await import('../src/ui');
+
+  const activeHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(
+        LiveAnnouncerProvider,
+        null,
+        React.createElement(HandoffBanner, {
+          controlState: 'AWAITING_HUMAN',
+          takeoverReason: 'Sign in to continue',
+          deadlineAt: Date.now() + 90_000,
+          onResumed: () => {},
+        }),
+      ),
+    ),
+  );
+
+  assert.match(activeHtml, /class="hi0-handoff-cluster arc-ui"/);
+  assert.doesNotMatch(
+    activeHtml,
+    /hi0-handoff-cluster[^>]*role="status"/,
+    'HandoffBanner outer container must not carry role="status"',
+  );
+  assert.doesNotMatch(
+    activeHtml,
+    /hi0-handoff-cluster[^>]*aria-live=/,
+    'HandoffBanner outer container must not carry aria-live',
+  );
+  assert.match(
+    activeHtml,
+    /<time class="hi0-handoff-bar__timer" dateTime="PT\d+S">|<time class="hi0-handoff-bar__timer" datetime="PT\d+S">/,
+    'HandoffBanner countdown must use a semantic <time> element',
+  );
+  assert.doesNotMatch(
+    activeHtml,
+    /<span[^>]*aria-label=/,
+    'HandoffBanner must not place aria-label on any generic <span> element',
+  );
+
+  const handoffSrc = readFileSync(resolve(consoleRoot, 'src/security/HandoffBanner.tsx'), 'utf8');
+  assert.match(handoffSrc, /useLiveAnnouncer\(\)/);
+  assert.match(handoffSrc, /useMilestoneAnnouncer\(\)/);
+  assert.match(handoffSrc, /dedupeKey:\s*'handoff:start'/);
+  assert.match(handoffSrc, /dedupeKey:\s*'handoff:warning'/);
+  assert.match(handoffSrc, /dedupeKey:\s*'handoff:expired'/);
+  assert.match(handoffSrc, /politeness:\s*'assertive',\s*dedupeKey:\s*'handoff:error'/);
+  assert.doesNotMatch(
+    handoffSrc,
+    /hi0-handoff-bar__error[^>]*role="alert"/,
+    'HandoffBanner inline error must not duplicate role="alert" alongside assertive announce()',
+  );
+});
+
+test('SpiritOrbDock removes inline live roles from thinking pill and streaming reply and announces via milestones', () => {
+  const orbSrc = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/SpiritOrbDock.tsx'),
+    'utf8',
+  );
+
+  assert.match(orbSrc, /useMilestoneAnnouncer\(\)/);
+  assert.match(orbSrc, /resolveElapsedMilestone\(thinkingElapsedSec,\s*\[15,\s*30,\s*60\]\)/);
+  assert.match(orbSrc, /dedupeKey:\s*`spirit:thinking-elapsed:\$\{elapsedMilestone\}`/);
+  assert.match(orbSrc, /dedupeKey:\s*'spirit:thinking-activity'/);
+  assert.match(orbSrc, /if\s*\(ephemeralReply\.streaming\)\s*\{\s*return;\s*\}/);
+  assert.match(orbSrc, /dedupeKey:\s*`spirit:reply-error:\$\{ephemeralReply\.key\}`/);
+  assert.match(orbSrc, /dedupeKey:\s*`spirit:reply:\$\{ephemeralReply\.key\}`/);
+
+  const thinkingPillMatch = orbSrc.match(
+    /key="spirit-thinking-pill"[\s\S]{0,260}/,
+  );
+  assert.ok(thinkingPillMatch, 'SpiritOrbDock must render spirit-thinking-pill');
+  assert.doesNotMatch(
+    thinkingPillMatch[0],
+    /role="status"|aria-live=/,
+    'hi0-spirit-thinking-pill must not carry role="status" or aria-live',
+  );
+
+  const replyMatch = orbSrc.match(
+    /key="spirit-ephemeral-reply"[\s\S]{0,260}/,
+  );
+  assert.ok(replyMatch, 'SpiritOrbDock must render spirit-ephemeral-reply');
+  assert.doesNotMatch(
+    replyMatch[0],
+    /role=/,
+    'hi0-spirit-ephemeral-reply must not carry inline role="status" or role="alert"',
+  );
+});
+
+test('SpaceQuickLookOverlay routes image and PDF loading/error mediaStatus through LiveAnnouncer without duplicate inline role=status', () => {
+  const qlSrc = readFileSync(
+    resolve(consoleRoot, 'src/components/SpaceQuickLookOverlay.tsx'),
+    'utf8',
+  );
+
+  assert.match(qlSrc, /useMilestoneAnnouncer\(\)/);
+  assert.match(qlSrc, /isMediaKind\s*&&\s*mediaStatus === 'loading'/);
+  assert.match(qlSrc, /isMediaKind\s*&&\s*mediaStatus === 'error'/);
+  assert.match(qlSrc, /politeness:\s*'assertive'/);
+  assert.doesNotMatch(
+    qlSrc,
+    /className="hi0-ql-card hi0-ql-card--media"[\s\S]{0,80}role="status"/,
+    'image loading container must not duplicate role="status"',
+  );
+  assert.doesNotMatch(
+    qlSrc,
+    /className="hi0-ql-empty-state hi0-ql-frame-loading"[\s\S]{0,80}role="status"/,
+    'PDF loading container must not duplicate role="status"',
+  );
+});
+
+test('SettingsModal announces VM checkpoint create, restore, and delete outcomes via LiveAnnouncer without duplicate role=alert', () => {
+  const settingsSrc = readFileSync(
+    resolve(consoleRoot, 'src/settings/SettingsModal.tsx'),
+    'utf8',
+  );
+
+  assert.match(settingsSrc, /settings\.general\.checkpointSaving[\s\S]{0,90}politeness:\s*'polite'/);
+  assert.match(settingsSrc, /settings\.general\.checkpointCreated[\s\S]{0,90}politeness:\s*'polite'/);
+  assert.match(settingsSrc, /settings\.general\.checkpointRestoring[\s\S]{0,90}politeness:\s*'polite'/);
+  assert.match(settingsSrc, /settings\.general\.checkpointRestored[\s\S]{0,90}politeness:\s*'polite'/);
+  assert.match(settingsSrc, /settings\.general\.checkpointDeleting[\s\S]{0,90}politeness:\s*'polite'/);
+  assert.match(settingsSrc, /settings\.general\.checkpointDeleted[\s\S]{0,90}politeness:\s*'polite'/);
+  assert.match(settingsSrc, /politeness:\s*'assertive',\s*dedupeKey:\s*'settings:checkpoint-error'/);
+  assert.doesNotMatch(
+    settingsSrc,
+    /hi0-macset__row-error[^>]*role="alert"/,
+    'checkpoint inline error must not duplicate role="alert" alongside assertive announce()',
+  );
+});
+
+test('StepReplayModal announces playback toggles, playback end, and debounced manual frame steps via LiveAnnouncer', () => {
+  const replaySrc = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/StepReplayModal.tsx'),
+    'utf8',
+  );
+
+  assert.match(replaySrc, /useLiveAnnouncer\(\)/);
+  assert.match(replaySrc, /useMilestoneAnnouncer\(\)/);
+  assert.match(replaySrc, /activity\.managed\.replayStarted/);
+  assert.match(replaySrc, /activity\.managed\.replayPaused/);
+  assert.match(replaySrc, /activity\.managed\.replayEnded/);
+  assert.match(replaySrc, /activity\.managed\.replayFrameAnnouncement/);
+  assert.match(replaySrc, /debounceMs:\s*180/);
+  assert.match(replaySrc, /dedupeKey:\s*'replay:playback'/);
+  assert.match(replaySrc, /dedupeKey:\s*'replay:frame'/);
+});
