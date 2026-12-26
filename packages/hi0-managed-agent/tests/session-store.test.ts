@@ -2419,3 +2419,118 @@ test('ManagedSessionStore FTS5 queries use indexed rowid lookups instead of unin
     store.close();
   }
 });
+
+test('ManagedSessionStore.migrateLegacyPlaintextSecrets migrates and scrubs once secretStore transitions to ready and is idempotent', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-session-deferred-migrate-'));
+  const dbPath = join(dir, 'legacy-deferred.sqlite');
+  const legacyApiKey = 'sk-deferred-plaintext-openai-1234';
+  const legacyOAuthAccess = 'deferred_plaintext_oauth_access_5678';
+  const legacyOAuthRefresh = 'deferred_plaintext_oauth_refresh_9012';
+
+  try {
+    // 1. Seed legacy plaintext rows without a secret store
+    const unvaulted = new ManagedSessionStore({ dbPath });
+    try {
+      unvaulted.updateProviderConfig({ provider: 'openai', apiKey: legacyApiKey, setActive: true });
+      unvaulted.setOAuthCredentials('codex', {
+        accessToken: legacyOAuthAccess,
+        refreshToken: legacyOAuthRefresh,
+        accountLabel: 'deferred@example.com',
+        setActive: false,
+      });
+    } finally {
+      unvaulted.close();
+    }
+
+    // 2. Open store while secretStore.isReady() is false (simulating in-flight async DPAPI warmup)
+    let ready = false;
+    const vaultedApiKeys = new Map<string, string>();
+    const vaultedOAuth = new Map<string, { accessToken: string; refreshToken?: string }>();
+    const deferredSecretStore = {
+      isPersistent: true,
+      isReady: () => ready,
+      handles: () => true,
+      get: (providerId: string) => vaultedApiKeys.get(providerId) ?? null,
+      set: (providerId: string, secret: string) => {
+        vaultedApiKeys.set(providerId, secret);
+      },
+      delete: (providerId: string) => {
+        vaultedApiKeys.delete(providerId);
+      },
+      getOAuth: (providerId: string) => vaultedOAuth.get(providerId) ?? null,
+      setOAuth: (providerId: string, tokens: { accessToken: string; refreshToken?: string }) => {
+        vaultedOAuth.set(providerId, { ...tokens });
+      },
+      deleteOAuth: (providerId: string) => {
+        vaultedOAuth.delete(providerId);
+      },
+      listSecrets: () => [
+        ...vaultedApiKeys.values(),
+        ...[...vaultedOAuth.values()].flatMap((p) =>
+          [p.accessToken, p.refreshToken].filter((v): v is string => Boolean(v)),
+        ),
+      ],
+    };
+
+    const store = new ManagedSessionStore({
+      dbPath,
+      secretStore: deferredSecretStore,
+    });
+    try {
+      // Constructor skipped migration because secretStore was not ready yet
+      assert.equal(vaultedApiKeys.size, 0);
+      assert.equal(vaultedOAuth.size, 0);
+      assert.equal(store.migrateLegacyPlaintextSecrets(), false);
+
+      const preRows = store.db
+        .prepare(
+          'SELECT provider_id, api_key, oauth_access_token, oauth_refresh_token FROM provider_credentials',
+        )
+        .all() as Array<{
+        provider_id: string;
+        api_key: string | null;
+        oauth_access_token: string | null;
+        oauth_refresh_token: string | null;
+      }>;
+      assert.equal(
+        preRows.find((r) => r.provider_id === 'openai')?.api_key,
+        legacyApiKey,
+        'legacy plaintext key should remain intact while vault is not ready',
+      );
+
+      // 3. Vault warmup completes -> trigger public migrateLegacyPlaintextSecrets()
+      ready = true;
+      assert.equal(store.migrateLegacyPlaintextSecrets(), true);
+      assert.equal(vaultedApiKeys.get('openai'), legacyApiKey);
+      assert.equal(vaultedOAuth.get('codex')?.accessToken, legacyOAuthAccess);
+      assert.equal(vaultedOAuth.get('codex')?.refreshToken, legacyOAuthRefresh);
+
+      const postRows = store.db
+        .prepare(
+          'SELECT provider_id, api_key, oauth_access_token, oauth_refresh_token FROM provider_credentials',
+        )
+        .all() as Array<{
+        provider_id: string;
+        api_key: string | null;
+        oauth_access_token: string | null;
+        oauth_refresh_token: string | null;
+      }>;
+      for (const row of postRows) {
+        assert.equal(row.api_key, null);
+        assert.equal(row.oauth_access_token, null);
+        assert.equal(row.oauth_refresh_token, null);
+      }
+
+      // 4. Subsequent calls are idempotent no-ops
+      assert.equal(store.migrateLegacyPlaintextSecrets(), false);
+    } finally {
+      store.close();
+    }
+
+    // 5. Calling after close() is a safe no-op
+    assert.equal(store.migrateLegacyPlaintextSecrets(), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+

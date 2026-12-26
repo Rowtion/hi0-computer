@@ -494,6 +494,8 @@ export interface HubServerOptions {
   connectorOptions?: Omit<CreateConnectorSubsystemOptions, 'dataDir' | 'getWorkspaceDir'>;
   /** Optional GeminiKeyVault overrides (e.g. native helper path or masterKey in tests). */
   geminiKeyVaultOptions?: Omit<GeminiKeyVaultOptions, 'baseDataDir'>;
+  /** Optional bounded timeout (ms) for credential status routes awaiting in-flight vault warmup (defaults to 4000ms). */
+  vaultWarmupWaitTimeoutMs?: number;
   /** Optional fetch override for `/api/gemini/key` validation in isolated tests. */
   geminiFetchImpl?: typeof fetch;
 }
@@ -2833,8 +2835,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
     geminiKeyVault,
     ...options.geminiKeyVaultOptions,
   });
-  void geminiKeyVault.warmupAsync();
-  void providerSecretVault.warmupAsync();
+  const vaultWarmupWaitTimeoutMs = options.vaultWarmupWaitTimeoutMs ?? 4_000;
+  const geminiWarmupPromise = geminiKeyVault.warmupAsync();
+  const providerWarmupPromise = providerSecretVault.warmupAsync();
 
   const managedAgentHost = createManagedAgentHost({
     baseDataDir: options.baseDataDir, workspaceDir: options.workspaceDir, autoYieldOnAgentTask,
@@ -2876,11 +2879,28 @@ export async function createHubServer(options: HubServerOptions = {}) {
     sharedCapabilities: hubSharedCapabilities.registry,
     extraTools: [...connectorSubsystem.agentTools, hi0SystemSettingsTool],
   });
+  let closePromise: Promise<void> | null = null;
   managedAgentHostRef = managedAgentHost;
   desktopBridgeRef = managedAgentHost;
   connectorSubsystem.bindManagedAgentHost(managedAgentHost);
+  void Promise.all([geminiWarmupPromise, providerWarmupPromise])
+    .then(() => {
+      if (closePromise) return;
+      if (!providerSecretVault.isLoaded()) return;
+      managedAgentHost.migrateLegacyPlaintextSecrets();
+    })
+    .catch((err) => {
+      console.warn(
+        '[wland-hub] Post-warmup legacy secret migration failed:',
+        err instanceof Error ? err.message : String(err),
+      );
+    });
   const managedAgentRoutes = createManagedAgentRouteController({
-    host: managedAgentHost, readJsonBody: (req) => readJsonBody(req), sendJson, sseHeartbeatMs: options.managedSseHeartbeatMs,
+    host: managedAgentHost,
+    readJsonBody: (req) => readJsonBody(req),
+    sendJson,
+    sseHeartbeatMs: options.managedSseHeartbeatMs,
+    waitForVaultReady: () => providerSecretVault.waitForReady(vaultWarmupWaitTimeoutMs),
   });
   const geminiKeyRoutes = createGeminiKeyRouteController({
     vault: geminiKeyVault,
@@ -2888,6 +2908,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     readJsonBody: (req) => readJsonBody(req),
     sendJson,
     fetchImpl: options.geminiFetchImpl,
+    vaultWarmupWaitTimeoutMs,
   });
   const connectorRoutes = createConnectorRouteController({
     connectors: connectorSubsystem,
@@ -3057,6 +3078,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     }
 
     if (req.method === 'GET' && url.pathname === '/api/status') {
+      const vaultReadyPromise = providerSecretVault.waitForReady(vaultWarmupWaitTimeoutMs);
       const hostPlatform = getHostPlatform();
       const defaultRuntime: VmRuntimeKind =
         hostPlatform === 'win32' ? 'wsl2' : hostPlatform === 'darwin' ? 'apple-container' : 'docker';
@@ -3122,6 +3144,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         }
         return vm;
       })();
+      await vaultReadyPromise;
       const degradedSubsystems = getDegradedSubsystems();
       const agentConfigured = Boolean(
         managedAgentHostRef?.isConfigured() ||
@@ -5402,8 +5425,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
   if (startupVmKnownRunning) {
     void options.vm?.warmupShellDispatcher?.();
   }
-
-  let closePromise: Promise<void> | null = null;
 
   return {
     host,

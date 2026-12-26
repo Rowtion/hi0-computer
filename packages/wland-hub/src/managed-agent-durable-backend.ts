@@ -1752,6 +1752,11 @@ export function createDurableManagedAgentBackend(
       }
     },
 
+    migrateLegacyPlaintextSecrets() {
+      if (closed || storeClosed) return;
+      store.migrateLegacyPlaintextSecrets();
+    },
+
     async close() {
       if (closed) return;
       closed = true;

@@ -618,6 +618,72 @@ export class ProviderSecretVault {
     return this.refreshAsync().catch(() => {});
   }
 
+  /**
+   * Awaits any in-flight (or needed) async refresh for both this vault and its
+   * delegated `GeminiKeyVault` up to `timeoutMs` so HTTP credential status
+   * endpoints observe hydrated state on cold start without hanging on stalled
+   * native helpers. Never rejects; returns whether all backing vaults are loaded.
+   */
+  async waitForReady(timeoutMs = 4_000): Promise<boolean> {
+    if (this.isLoaded()) {
+      return true;
+    }
+
+    const boundedTimeoutMs = Math.max(0, Math.floor(timeoutMs));
+
+    const waitOwn = async (): Promise<boolean> => {
+      if (this.loaded) {
+        return true;
+      }
+      if (!this.nativeHelperPath) {
+        this.ensureLoaded();
+        return this.loaded;
+      }
+
+      let pending = this.inFlightRefresh;
+      if (!pending) {
+        if (this.consecutiveReadFailures > 0 && Date.now() < this.nextRetryAtMs) {
+          return false;
+        }
+        pending = this.refreshAsync();
+      }
+
+      if (boundedTimeoutMs === 0) {
+        return this.loaded;
+      }
+
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        const outcome = await Promise.race<'settled' | 'timeout'>([
+          pending.then(
+            () => 'settled',
+            () => 'settled',
+          ),
+          new Promise<'timeout'>((resolveTimeout) => {
+            timer = setTimeout(() => resolveTimeout('timeout'), boundedTimeoutMs);
+          }),
+        ]);
+        if (outcome === 'timeout' && !this.loaded) {
+          console.warn(
+            `[hi0-vault] Timed out waiting for ProviderSecretVault warmup after ${boundedTimeoutMs}ms; returning current vault status.`,
+          );
+        }
+      } finally {
+        if (timer !== null) {
+          clearTimeout(timer);
+        }
+      }
+      return this.loaded;
+    };
+
+    await Promise.all([
+      waitOwn(),
+      this.geminiKeyVault ? this.geminiKeyVault.waitForReady(boundedTimeoutMs) : Promise.resolve(true),
+    ]);
+
+    return this.isLoaded();
+  }
+
   private ensureLoaded(options: { forMutation?: boolean } = {}): void {
     if (this.loaded) return;
 

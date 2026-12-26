@@ -700,6 +700,58 @@ export class GeminiKeyVault {
     return this.refreshAsync().catch(() => {});
   }
 
+  /**
+   * Awaits any in-flight (or needed) async vault refresh up to `timeoutMs` so
+   * HTTP credential status endpoints observe hydrated state on cold start
+   * without blocking indefinitely if the native vault helper stalls.
+   * Never rejects; returns whether the vault is loaded.
+   */
+  async waitForReady(timeoutMs = 4_000): Promise<boolean> {
+    if (this.loaded) {
+      return true;
+    }
+    if (!this.nativeHelperPath) {
+      this.ensureLoaded();
+      return this.loaded;
+    }
+
+    let pending = this.inFlightRefresh;
+    if (!pending) {
+      if (this.consecutiveReadFailures > 0 && Date.now() < this.nextRetryAtMs) {
+        return false;
+      }
+      pending = this.refreshAsync();
+    }
+
+    const boundedTimeoutMs = Math.max(0, Math.floor(timeoutMs));
+    if (boundedTimeoutMs === 0) {
+      return this.loaded;
+    }
+
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      const outcome = await Promise.race<'settled' | 'timeout'>([
+        pending.then(
+          () => 'settled',
+          () => 'settled',
+        ),
+        new Promise<'timeout'>((resolveTimeout) => {
+          timer = setTimeout(() => resolveTimeout('timeout'), boundedTimeoutMs);
+        }),
+      ]);
+      if (outcome === 'timeout' && !this.loaded) {
+        console.warn(
+          `[hi0-vault] Timed out waiting for GeminiKeyVault warmup after ${boundedTimeoutMs}ms; returning current vault status.`,
+        );
+      }
+    } finally {
+      if (timer !== null) {
+        clearTimeout(timer);
+      }
+    }
+    return this.loaded;
+  }
+
   private ensureLoaded(): void {
     if (this.loaded) return;
 

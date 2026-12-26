@@ -621,3 +621,241 @@ if (action === 'get') {
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('ProviderSecretVault.waitForReady awaits both provider and delegated GeminiKeyVault warmup with bounded timeout', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-provider-wait-ready-'));
+  const helperPath = join(root, 'dual-delayed-helper.mjs');
+  const statePath = join(root, 'state.json');
+
+  const geminiSecret = 'AIzaSyDualWaitReadyGeminiKey123456';
+  const openaiSecret = 'sk-dual-wait-ready-openai-7890';
+  const providerPayload = JSON.stringify({
+    apiKeys: { openai: openaiSecret },
+    oauth: {},
+  });
+
+  writeFileSync(
+    helperPath,
+    `#!/usr/bin/env node
+import { readFileSync } from 'node:fs';
+const state = JSON.parse(readFileSync(${JSON.stringify(statePath)}, 'utf8'));
+const action = process.argv[3];
+const account = process.argv[4] || '';
+if (action === 'get') {
+  const delay = account === 'gemini-api-key' ? state.geminiDelayMs : state.providerDelayMs;
+  setTimeout(() => {
+    if (account === 'gemini-api-key') {
+      process.stdout.write(state.geminiSecret);
+      process.exit(0);
+    }
+    process.stdout.write(state.providerPayload);
+    process.exit(0);
+  }, delay || 0);
+} else {
+  process.exit(0);
+}
+`,
+    'utf8',
+  );
+  chmodSync(helperPath, 0o755);
+
+  try {
+    writeFileSync(
+      statePath,
+      JSON.stringify({ geminiDelayMs: 120, providerDelayMs: 80, geminiSecret, providerPayload }),
+      'utf8',
+    );
+    const geminiVault = new GeminiKeyVault({
+      baseDataDir: join(root, 'data'),
+      nativeHelperPath: helperPath,
+      nativeBackend: 'windows-dpapi',
+    });
+    const providerVault = new ProviderSecretVault({
+      baseDataDir: join(root, 'data'),
+      geminiKeyVault: geminiVault,
+      nativeHelperPath: helperPath,
+      nativeBackend: 'windows-dpapi',
+    });
+
+    void geminiVault.warmupAsync();
+    void providerVault.warmupAsync();
+    assert.equal(providerVault.isLoaded(), false);
+
+    const ready = await providerVault.waitForReady(2_000);
+    assert.equal(ready, true);
+    assert.equal(providerVault.getApiKey('gemini'), geminiSecret);
+    assert.equal(providerVault.getApiKey('openai'), openaiSecret);
+
+    // Timeout fallback when delegated vault is slow
+    writeFileSync(
+      statePath,
+      JSON.stringify({ geminiDelayMs: 500, providerDelayMs: 20, geminiSecret, providerPayload }),
+      'utf8',
+    );
+    const slowGemini = new GeminiKeyVault({
+      baseDataDir: join(root, 'data-slow'),
+      nativeHelperPath: helperPath,
+      nativeBackend: 'windows-dpapi',
+    });
+    const slowProvider = new ProviderSecretVault({
+      baseDataDir: join(root, 'data-slow'),
+      geminiKeyVault: slowGemini,
+      nativeHelperPath: helperPath,
+      nativeBackend: 'windows-dpapi',
+    });
+    const gWarmup = slowGemini.warmupAsync();
+    const pWarmup = slowProvider.warmupAsync();
+    const timedReady = await slowProvider.waitForReady(60);
+    assert.equal(timedReady, false);
+    await Promise.all([gWarmup, pWarmup]);
+    assert.equal(slowProvider.isLoaded(), true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Hub startup automatically runs post-warmup legacy plaintext secret migration into native vault and scrubs SQLite columns', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-hub-post-warmup-migrate-'));
+  const dataDir = join(root, 'data');
+  const workspaceDir = join(root, 'workspace');
+  const dbPath = join(dataDir, 'managed-agent', 'managed-agent.sqlite');
+  const helperPath = join(root, 'dpapi-store-helper.mjs');
+  const statePath = join(root, 'dpapi-state.json');
+
+  const legacyOpenaiKey = 'sk-legacy-post-warmup-openai-4242';
+  const legacyCodexAccess = 'legacy_post_warmup_codex_access_4343';
+  const legacyCodexRefresh = 'legacy_post_warmup_codex_refresh_4444';
+
+  // 1. Pre-populate legacy plaintext SQLite secrets before hub starts
+  const legacyStore = new ManagedSessionStore({ dbPath });
+  try {
+    legacyStore.updateProviderConfig({
+      provider: 'openai',
+      apiKey: legacyOpenaiKey,
+      setActive: true,
+    });
+    legacyStore.setOAuthCredentials('codex', {
+      accessToken: legacyCodexAccess,
+      refreshToken: legacyCodexRefresh,
+      accountLabel: 'legacy-win@example.com',
+      setActive: false,
+    });
+  } finally {
+    legacyStore.close();
+  }
+
+  // 2. Native helper simulates delayed Windows DPAPI cold start (empty initially, persists set calls)
+  writeFileSync(statePath, JSON.stringify({ delayMs: 120, records: {} }), 'utf8');
+  writeFileSync(
+    helperPath,
+    `#!/usr/bin/env node
+import { readFileSync, writeFileSync } from 'node:fs';
+const statePath = ${JSON.stringify(statePath)};
+const state = JSON.parse(readFileSync(statePath, 'utf8'));
+const action = process.argv[3];
+const account = process.argv[4] || '';
+if (action === 'get') {
+  setTimeout(() => {
+    const val = state.records[account];
+    if (!val) process.exit(2);
+    process.stdout.write(val);
+    process.exit(0);
+  }, state.delayMs || 0);
+} else if (action === 'set') {
+  state.records[account] = readFileSync(0, 'utf8').trim();
+  writeFileSync(statePath, JSON.stringify(state));
+  process.exit(0);
+} else if (action === 'delete') {
+  delete state.records[account];
+  writeFileSync(statePath, JSON.stringify(state));
+  process.exit(0);
+} else {
+  process.exit(1);
+}
+`,
+    'utf8',
+  );
+  chmodSync(helperPath, 0o755);
+
+  const sessionToken = 'd'.repeat(48);
+  const hub = await createHubServer({
+    port: 0,
+    baseDataDir: dataDir,
+    workspaceDir,
+    sessionToken,
+    geminiKeyVaultOptions: {
+      nativeHelperPath: helperPath,
+      nativeBackend: 'windows-dpapi',
+    },
+    vaultWarmupWaitTimeoutMs: 3_000,
+  });
+
+  try {
+    // Querying /api/status awaits warmup; give the post-warmup microtask a brief turn to finish migration
+    const statusRes = await fetch(`${hub.url}/api/status`, {
+      headers: { 'x-hi0-session-token': sessionToken },
+    });
+    assert.equal(statusRes.status, 200);
+    const statusBody = (await statusRes.json()) as { ok: boolean; agentConfigured: boolean };
+    assert.equal(statusBody.ok, true);
+    assert.equal(statusBody.agentConfigured, true);
+
+    // Poll briefly until post-warmup migration writes to DPAPI state file
+    const deadline = Date.now() + 2_000;
+    let migratedRecords: Record<string, string> = {};
+    while (Date.now() < deadline) {
+      migratedRecords = (
+        JSON.parse(readFileSync(statePath, 'utf8')) as { records: Record<string, string> }
+      ).records;
+      if (migratedRecords['provider-secrets-v1']) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+
+    assert.ok(
+      migratedRecords['provider-secrets-v1'],
+      'post-warmup migration must persist legacy secrets into native DPAPI vault',
+    );
+    const parsedVault = JSON.parse(migratedRecords['provider-secrets-v1']) as {
+      apiKeys?: Record<string, string>;
+      oauth?: Record<string, { accessToken?: string; refreshToken?: string }>;
+    };
+    assert.equal(parsedVault.apiKeys?.openai, legacyOpenaiKey);
+    assert.equal(parsedVault.oauth?.codex?.accessToken, legacyCodexAccess);
+    assert.equal(parsedVault.oauth?.codex?.refreshToken, legacyCodexRefresh);
+  } finally {
+    await hub.close();
+  }
+
+  // Verify SQLite plaintext columns were scrubbed to NULL
+  const verifyDb = new DatabaseSync(dbPath);
+  try {
+    const rows = verifyDb
+      .prepare(
+        'SELECT provider_id, api_key, oauth_access_token, oauth_refresh_token FROM provider_credentials',
+      )
+      .all() as Array<{
+      provider_id: string;
+      api_key: string | null;
+      oauth_access_token: string | null;
+      oauth_refresh_token: string | null;
+    }>;
+    assert.ok(rows.length >= 2);
+    for (const row of rows) {
+      assert.equal(row.api_key, null, `api_key for ${row.provider_id} must be scrubbed to NULL`);
+      assert.equal(
+        row.oauth_access_token,
+        null,
+        `oauth_access_token for ${row.provider_id} must be scrubbed to NULL`,
+      );
+      assert.equal(
+        row.oauth_refresh_token,
+        null,
+        `oauth_refresh_token for ${row.provider_id} must be scrubbed to NULL`,
+      );
+    }
+  } finally {
+    verifyDb.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+

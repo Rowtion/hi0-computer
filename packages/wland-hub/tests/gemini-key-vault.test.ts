@@ -1046,3 +1046,246 @@ if (action === 'get') {
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('GeminiKeyVault.waitForReady awaits in-flight warmup, returns fast once loaded, and falls back cleanly on timeout or error', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-gemini-wait-ready-'));
+  const helperPath = join(root, 'delayed-helper.mjs');
+  const statePath = join(root, 'state.json');
+  const secret = 'AIzaSyWaitForReadyHydratedKey123456';
+
+  writeFileSync(
+    helperPath,
+    `#!/usr/bin/env node
+import { readFileSync } from 'node:fs';
+const state = JSON.parse(readFileSync(${JSON.stringify(statePath)}, 'utf8'));
+const action = process.argv[3];
+if (action === 'get') {
+  setTimeout(() => {
+    if (state.mode === 'ok') {
+      process.stdout.write(state.secret);
+      process.exit(0);
+    }
+    process.exit(1);
+  }, state.delayMs || 0);
+} else {
+  process.exit(0);
+}
+`,
+    'utf8',
+  );
+  chmodSync(helperPath, 0o755);
+
+  try {
+    // 1. Awaits in-flight warmup and hydrates key
+    writeFileSync(statePath, JSON.stringify({ mode: 'ok', delayMs: 120, secret }), 'utf8');
+    const vault = new GeminiKeyVault({
+      baseDataDir: join(root, 'data-ok'),
+      nativeHelperPath: helperPath,
+      nativeBackend: 'windows-dpapi',
+    });
+    void vault.warmupAsync();
+    assert.equal(vault.isLoaded(), false);
+    const ready = await vault.waitForReady(2_000);
+    assert.equal(ready, true);
+    assert.equal(vault.getStatus().configured, true);
+    assert.equal(vault.getKey(), secret);
+
+    // Fast path once loaded
+    const fastStart = performance.now();
+    assert.equal(await vault.waitForReady(2_000), true);
+    assert.ok(performance.now() - fastStart < 20, 'waitForReady after loaded must return immediately');
+
+    // 2. Timeout fallback does not reject or hang
+    writeFileSync(statePath, JSON.stringify({ mode: 'ok', delayMs: 500, secret }), 'utf8');
+    const slowVault = new GeminiKeyVault({
+      baseDataDir: join(root, 'data-slow'),
+      nativeHelperPath: helperPath,
+      nativeBackend: 'windows-dpapi',
+    });
+    const slowWarmup = slowVault.warmupAsync();
+    const timedStart = performance.now();
+    const timedReady = await slowVault.waitForReady(60);
+    const elapsed = performance.now() - timedStart;
+    assert.equal(timedReady, false);
+    assert.ok(elapsed < 350, `waitForReady should time out promptly, took ${elapsed}ms`);
+    assert.equal(slowVault.getStatus().configured, false);
+    await slowWarmup;
+    assert.equal(slowVault.getStatus().configured, true);
+
+    // 3. Failure fallback resolves to false without throwing
+    writeFileSync(statePath, JSON.stringify({ mode: 'fail', delayMs: 40, secret }), 'utf8');
+    const failVault = new GeminiKeyVault({
+      baseDataDir: join(root, 'data-fail'),
+      nativeHelperPath: helperPath,
+      nativeBackend: 'windows-dpapi',
+    });
+    void failVault.warmupAsync();
+    assert.equal(await failVault.waitForReady(2_000), false);
+    assert.equal(failVault.getStatus().configured, false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Cold-start /api/status, /api/gemini/key, and /api/managed/status await delayed vault warmup while /api/health stays zero-I/O, with bounded timeout fallback', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-hub-coldstart-warmup-'));
+  const helperPath = join(root, 'delayed-dpapi-helper.mjs');
+  const statePath = join(root, 'state.json');
+  const geminiKey = 'AIzaSyColdStartDpapiHydratedKey987654';
+
+  writeFileSync(
+    helperPath,
+    `#!/usr/bin/env node
+import { readFileSync, writeFileSync } from 'node:fs';
+const statePath = ${JSON.stringify(statePath)};
+const state = JSON.parse(readFileSync(statePath, 'utf8'));
+const action = process.argv[3];
+const account = process.argv[4] || '';
+if (action === 'get') {
+  setTimeout(() => {
+    if (state.mode === 'fail') {
+      process.exit(1);
+    }
+    if (account === 'gemini-api-key' && state.geminiKey) {
+      process.stdout.write(state.geminiKey);
+      process.exit(0);
+    }
+    process.exit(2);
+  }, state.delayMs || 0);
+} else if (action === 'set') {
+  if (account === 'gemini-api-key') {
+    state.geminiKey = readFileSync(0, 'utf8').trim();
+    writeFileSync(statePath, JSON.stringify(state));
+  }
+  process.exit(0);
+} else {
+  process.exit(0);
+}
+`,
+    'utf8',
+  );
+  chmodSync(helperPath, 0o755);
+
+  const sessionToken = 'c'.repeat(48);
+  const authHeaders = { 'x-hi0-session-token': sessionToken };
+  const hydratedDataDir = join(root, 'data-hydrated');
+  const hydratedWorkspaceDir = join(root, 'workspace-hydrated');
+
+  try {
+    // Seed a returning user's saved Gemini key & active provider in DPAPI + SQLite
+    writeFileSync(statePath, JSON.stringify({ mode: 'ok', delayMs: 0, geminiKey: null }), 'utf8');
+    const seedHub = await createHubServer({
+      port: 0,
+      baseDataDir: hydratedDataDir,
+      workspaceDir: hydratedWorkspaceDir,
+      sessionToken,
+      geminiKeyVaultOptions: {
+        nativeHelperPath: helperPath,
+        nativeBackend: 'windows-dpapi',
+      },
+    });
+    try {
+      const saveRes = await fetch(`${seedHub.url}/api/gemini/key`, {
+        method: 'POST',
+        headers: { ...authHeaders, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ apiKey: geminiKey, validate: false, setActive: true }),
+      });
+      assert.equal(saveRes.status, 200);
+    } finally {
+      await seedHub.close();
+    }
+
+    // Phase 1: Delayed DPAPI warmup (180ms) on cold restart — /api/health is immediate, status endpoints await hydration
+    writeFileSync(statePath, JSON.stringify({ mode: 'ok', delayMs: 180, geminiKey }), 'utf8');
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: hydratedDataDir,
+      workspaceDir: hydratedWorkspaceDir,
+      sessionToken,
+      geminiKeyVaultOptions: {
+        nativeHelperPath: helperPath,
+        nativeBackend: 'windows-dpapi',
+      },
+      vaultWarmupWaitTimeoutMs: 3_000,
+    });
+
+    try {
+      const healthStart = performance.now();
+      const healthRes = await fetch(`${hub.url}/api/health`);
+      const healthElapsed = performance.now() - healthStart;
+      assert.equal(healthRes.status, 200);
+      assert.ok(healthElapsed < 140, `/api/health must stay zero-I/O and fast, took ${healthElapsed}ms`);
+
+      const [statusRes, geminiRes, managedRes] = await Promise.all([
+        fetch(`${hub.url}/api/status`, { headers: authHeaders }),
+        fetch(`${hub.url}/api/gemini/key`, { headers: authHeaders }),
+        fetch(`${hub.url}/api/managed/status`, { headers: authHeaders }),
+      ]);
+
+      assert.equal(statusRes.status, 200);
+      assert.equal(geminiRes.status, 200);
+      assert.equal(managedRes.status, 200);
+
+      const statusBody = (await statusRes.json()) as { ok: boolean; agentConfigured: boolean };
+      const geminiBody = (await geminiRes.json()) as {
+        ok: boolean;
+        configured: boolean;
+        maskedKey?: string;
+        storageBackend: string;
+      };
+      const managedBody = (await managedRes.json()) as { ok: boolean; configured: boolean };
+
+      assert.equal(statusBody.ok, true);
+      assert.equal(statusBody.agentConfigured, true);
+      assert.equal(geminiBody.ok, true);
+      assert.equal(geminiBody.configured, true);
+      assert.equal(geminiBody.storageBackend, 'windows-dpapi');
+      assert.ok(geminiBody.maskedKey && !geminiBody.maskedKey.includes(geminiKey));
+      assert.equal(managedBody.ok, true);
+      assert.equal(managedBody.configured, true);
+    } finally {
+      await hub.close();
+    }
+
+    // Phase 2: Stalled DPAPI warmup exceeding vaultWarmupWaitTimeoutMs returns 200 without hanging
+    writeFileSync(statePath, JSON.stringify({ mode: 'ok', delayMs: 600, geminiKey }), 'utf8');
+    const stalledHub = await createHubServer({
+      port: 0,
+      baseDataDir: join(root, 'data-stalled'),
+      workspaceDir: join(root, 'workspace-stalled'),
+      sessionToken,
+      geminiKeyVaultOptions: {
+        nativeHelperPath: helperPath,
+        nativeBackend: 'windows-dpapi',
+      },
+      vaultWarmupWaitTimeoutMs: 60,
+    });
+
+    try {
+      const start = performance.now();
+      const [statusRes, geminiRes, managedRes] = await Promise.all([
+        fetch(`${stalledHub.url}/api/status`, { headers: authHeaders }),
+        fetch(`${stalledHub.url}/api/gemini/key`, { headers: authHeaders }),
+        fetch(`${stalledHub.url}/api/managed/status`, { headers: authHeaders }),
+      ]);
+      const elapsed = performance.now() - start;
+
+      assert.equal(statusRes.status, 200);
+      assert.equal(geminiRes.status, 200);
+      assert.equal(managedRes.status, 200);
+      assert.ok(elapsed < 450, `stalled warmup must fall back at bounded timeout, took ${elapsed}ms`);
+
+      const statusBody = (await statusRes.json()) as { ok: boolean; agentConfigured: boolean };
+      const geminiBody = (await geminiRes.json()) as { ok: boolean; configured: boolean };
+      const managedBody = (await managedRes.json()) as { ok: boolean; configured: boolean };
+      assert.equal(statusBody.ok, true);
+      assert.equal(geminiBody.ok, true);
+      assert.equal(managedBody.ok, true);
+    } finally {
+      await stalledHub.close();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+

@@ -63,6 +63,7 @@ export interface ManagedAgentRouteDeps {
   readJsonBody: (req: IncomingMessage) => Promise<Record<string, unknown>>;
   sendJson: (res: ServerResponse, status: number, payload: unknown) => void;
   sseHeartbeatMs?: number;
+  waitForVaultReady?: () => Promise<unknown>;
 }
 
 export interface ManagedAgentRouteController {
@@ -220,6 +221,13 @@ export function createManagedAgentRouteController(
 
     // GET /api/managed/status
     if (method === 'GET' && pathname === '/api/managed/status') {
+      if (deps.waitForVaultReady) {
+        try {
+          await deps.waitForVaultReady();
+        } catch {
+          // Best-effort warmup wait; fall through to current host status
+        }
+      }
       sendJson(res, 200, host.getStatus());
       return true;
     }
