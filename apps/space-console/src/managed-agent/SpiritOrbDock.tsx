@@ -888,9 +888,21 @@ export function SpiritOrbDock({
       setDraft(requestedStage.prefillDraft);
     }
     if (typeof window !== 'undefined' && nextStage === 'capsule') {
-      window.requestAnimationFrame(() => {
-        capsuleInputRef.current?.focus({ preventScroll: true });
-      });
+      const focusComposer = () => {
+        const el = capsuleInputRef.current;
+        if (!el) return;
+        el.focus({ preventScroll: true });
+        const len = el.value.length;
+        try {
+          el.setSelectionRange(len, len);
+        } catch {
+          // Ignore selection errors on unsupported elements
+        }
+      };
+      window.requestAnimationFrame(focusComposer);
+      // Re-assert focus after Radix DropdownMenu onCloseAutoFocus settles when opened from a menu action
+      const timerId = window.setTimeout(focusComposer, 90);
+      return () => window.clearTimeout(timerId);
     }
   }, [requestedStage, setStage]);
 

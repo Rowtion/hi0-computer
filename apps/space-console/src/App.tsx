@@ -3666,15 +3666,13 @@ export function App() {
       if (typeof window !== 'undefined' && window.innerWidth < 820) {
         setActivitySidebarOpen(false);
       }
+      const askPrefix = `${t('activitySidebar.askTaskPromptPrefix', { title: card.title })} `;
       if (card.sessionId) {
         managedActions.reopenStageSession(card.sessionId);
-        requestOrbStage('capsule', '');
+        requestOrbStage('capsule', askPrefix);
       } else {
         void managedActions.createNewSession();
-        requestOrbStage(
-          'capsule',
-          `${t('activitySidebar.askTaskPromptPrefix', { title: card.title })} `,
-        );
+        requestOrbStage('capsule', askPrefix);
       }
     },
     [managedActions, requestOrbStage, t],

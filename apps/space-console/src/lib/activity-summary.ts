@@ -24,14 +24,28 @@ const KNOWN_MCP_TOOLS = new Set([
   'workspace_files',
 ]);
 
+const MCP_TOOL_ALIASES: Readonly<Record<string, string>> = {
+  write_file: 'workspace_files',
+  read_file: 'workspace_files',
+  edit_file: 'workspace_files',
+  patch_file: 'workspace_files',
+  list_files: 'workspace_files',
+  delete_file: 'workspace_files',
+  shell: 'shell_exec',
+  bash: 'shell_exec',
+  run_command: 'shell_exec',
+  execute_code: 'hi0_execute',
+};
+
 /**
  * Formats an MCP protocol tool name into a concise localized label.
  */
 export function formatMcpToolName(tool: string | null | undefined, locale?: LocaleId): string {
   const clean = (tool ?? '').trim();
   if (!clean) return '';
-  if (KNOWN_MCP_TOOLS.has(clean)) {
-    return tDynamic(`mcpTool.${clean}`, clean, undefined, locale);
+  const canonical = MCP_TOOL_ALIASES[clean] ?? clean;
+  if (KNOWN_MCP_TOOLS.has(canonical)) {
+    return tDynamic(`mcpTool.${canonical}`, clean, undefined, locale);
   }
   return clean;
 }

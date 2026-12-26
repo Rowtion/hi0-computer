@@ -551,11 +551,10 @@
 
 .hi0-hier__l4-head {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: 6px;
 }
 .hi0-hier__l4-tool {
-  margin-top: 1px;
   font-family: var(--font-mono, ui-monospace, SFMono-Regular, monospace);
   font-size: 10.5px;
   padding: 1px 5px;
@@ -574,7 +573,6 @@
   color: var(--hi0-ink, #1c1f26);
 }
 .hi0-hier__l4-ms {
-  margin-top: 2px;
   font-family: var(--font-mono, ui-monospace, SFMono-Regular, monospace);
   font-size: 10.5px;
   color: var(--hi0-ink-tertiary, #616775);
