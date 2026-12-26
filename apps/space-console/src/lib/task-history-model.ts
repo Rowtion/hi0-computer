@@ -208,7 +208,14 @@ function firstMeaningfulLine(text: string, maxLen = 78): string {
 function humanizeToolAction(toolName: string, locale: string): string {
   const resolvedLocale = normalizeLocale(locale) ?? undefined;
   const lower = toolName.trim().toLowerCase();
-  if (lower === 'shell' || lower === 'shell_exec' || lower === 'bash' || lower === 'run_command') {
+  if (
+    lower === 'shell' ||
+    lower === 'shell_exec' ||
+    lower === 'bash' ||
+    lower === 'run_command' ||
+    lower === 'hi0_execute' ||
+    lower === 'execute_code'
+  ) {
     return t('taskHistory.action.runCommand', undefined, resolvedLocale);
   }
   if (
@@ -279,7 +286,24 @@ function cleanTruncatedJsonDisplay(raw: string, preferredFields: readonly string
     const val = extractTruncatedJsonField(raw, field);
     if (val) return val;
   }
-  return raw;
+  return '';
+}
+
+function extractHi0PhaseTitle(codeText: string): string {
+  if (!codeText) return '';
+  const exact = codeText.match(/hi0\.phase\(\s*["']([^"'\n]{2,120})["']/);
+  if (exact?.[1]?.trim()) return exact[1].trim();
+  // Handle truncated preview right inside hi0.phase("打开浏览器访...
+  const partial = codeText.match(/hi0\.phase\(\s*["']([^"'\n]{2,120})$/);
+  if (partial?.[1]?.trim()) return `${partial[1].trim().replace(/\\+$/, '')}…`;
+  return '';
+}
+
+function compactWorkspaceFileLabel(rawPath: string): string {
+  const clean = normalizeWorkspaceRel(rawPath).replace(/^\/+/, '');
+  if (!clean) return '';
+  const parts = clean.split('/').filter(Boolean);
+  return parts.length > 0 ? parts[parts.length - 1]! : clean;
 }
 
 /**
@@ -300,24 +324,27 @@ export function parseManagedToolTrace(
 
   if (parsedIn && typeof parsedIn === 'object' && !Array.isArray(parsedIn)) {
     const rec = parsedIn as Record<string, unknown>;
-    if (typeof rec.command === 'string' && rec.command.trim()) {
+    if (typeof rec.title === 'string' && rec.title.trim()) {
+      summary = rec.title.trim();
+      inputBlock =
+        typeof rec.code === 'string' && rec.code.trim()
+          ? rec.code.trim()
+          : JSON.stringify(rec, null, 2);
+    } else if (typeof rec.command === 'string' && rec.command.trim()) {
       summary = firstMeaningfulLine(rec.command);
       inputBlock = `$ ${rec.command.trim()}`;
     } else if (typeof rec.code === 'string' && rec.code.trim()) {
-      summary = firstMeaningfulLine(rec.code);
+      summary = extractHi0PhaseTitle(rec.code) || firstMeaningfulLine(rec.code);
       inputBlock = rec.code.trim();
+    } else if (typeof rec.path === 'string' && rec.path.trim()) {
+      summary = compactWorkspaceFileLabel(rec.path) || rec.path.trim();
+      inputBlock = JSON.stringify(rec, null, 2);
     } else if (typeof rec.query === 'string' && rec.query.trim()) {
       summary = firstMeaningfulLine(rec.query);
       inputBlock = rec.query.trim();
     } else if (typeof rec.url === 'string' && rec.url.trim()) {
       summary = firstMeaningfulLine(rec.url);
       inputBlock = rec.url.trim();
-    } else if (typeof rec.title === 'string' && rec.title.trim()) {
-      summary = rec.title.trim();
-      inputBlock = JSON.stringify(rec, null, 2);
-    } else if (typeof rec.path === 'string' && rec.path.trim()) {
-      summary = rec.path.trim();
-      inputBlock = JSON.stringify(rec, null, 2);
     } else if (typeof rec.pattern === 'string' && rec.pattern.trim()) {
       summary = rec.pattern.trim();
       inputBlock = JSON.stringify(rec, null, 2);
@@ -359,17 +386,32 @@ export function parseManagedToolTrace(
   } else if (inputBlock) {
     if (inputBlock.startsWith('{')) {
       const extracted = cleanTruncatedJsonDisplay(inputBlock, [
-        'command',
         'title',
+        'path',
+        'command',
         'contextNotes',
         'instruction',
         'prompt',
         'query',
         'url',
-        'path',
       ]);
-      summary = firstMeaningfulLine(extracted);
-      inputBlock = extracted === inputBlock ? inputBlock : extracted;
+      const phaseFromCode = extracted
+        ? ''
+        : extractHi0PhaseTitle(extractTruncatedJsonField(inputBlock, 'code'));
+      const outputRelFallback =
+        extracted || phaseFromCode
+          ? ''
+          : extractWorkspaceRels(trace.outputPreview ?? '')
+              .map((rel) => compactWorkspaceFileLabel(rel))
+              .find(Boolean) ?? '';
+      const best = extracted || phaseFromCode || outputRelFallback;
+      summary = best ? firstMeaningfulLine(best) : '';
+      if (extracted) {
+        inputBlock = extracted;
+      } else {
+        const extractedCode = extractTruncatedJsonField(inputBlock, 'code');
+        if (extractedCode) inputBlock = extractedCode;
+      }
     } else {
       summary = firstMeaningfulLine(inputBlock);
     }
@@ -404,7 +446,7 @@ export function parseManagedToolTrace(
       'savedOutputPath',
       'error',
     ]);
-    if (extracted !== outputBlock) {
+    if (extracted) {
       outputBlock = extracted;
     }
   }

@@ -1350,11 +1350,36 @@ function createDefaultInMemoryBackend(
       let assistantThought = '';
       const toolTraces: ManagedToolTrace[] = [];
 
+      const serializeToolInputPreview = (rawInput: unknown): string => {
+        if (rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput)) {
+          const rec = rawInput as Record<string, unknown>;
+          const priorityKeys = [
+            'title',
+            'path',
+            'command',
+            'url',
+            'query',
+            'action',
+            'app',
+            'language',
+          ];
+          const ordered: Record<string, unknown> = {};
+          for (const key of priorityKeys) {
+            if (key in rec) ordered[key] = rec[key];
+          }
+          for (const [key, val] of Object.entries(rec)) {
+            if (!(key in ordered)) ordered[key] = val;
+          }
+          return JSON.stringify(ordered).slice(0, 240);
+        }
+        return JSON.stringify(rawInput ?? {}).slice(0, 240);
+      };
+
       const wrappedTools: FxAgentHostTool[] = factoryCtx.tools.map((tool) => ({
         ...tool,
         execute: async (toolInput: unknown, toolCtx: FxToolContext) => {
           const callId = toolCtx?.executionId || `call_${randomBytes(6).toString('hex')}`;
-          const inputPreview = JSON.stringify(toolInput ?? {}).slice(0, 240);
+          const inputPreview = serializeToolInputPreview(toolInput);
           const trace: ManagedToolTrace = {
             callId,
             toolName: tool.name,
@@ -3044,7 +3069,33 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
         tool: mappedTool,
         summary: safeSummary,
         ...(commandText ? { command: commandText, cwd: cwdText } : {}),
-        ...(ev.input ? { inputPreview: redactSecretText(JSON.stringify(ev.input).slice(0, 240)) } : {}),
+        ...(ev.input
+          ? {
+              inputPreview: redactSecretText(
+                (() => {
+                  const rec = ev.input as Record<string, unknown>;
+                  const priorityKeys = [
+                    'title',
+                    'path',
+                    'command',
+                    'url',
+                    'query',
+                    'action',
+                    'app',
+                    'language',
+                  ];
+                  const ordered: Record<string, unknown> = {};
+                  for (const key of priorityKeys) {
+                    if (key in rec) ordered[key] = rec[key];
+                  }
+                  for (const [key, val] of Object.entries(rec)) {
+                    if (!(key in ordered)) ordered[key] = val;
+                  }
+                  return JSON.stringify(ordered).slice(0, 240);
+                })(),
+              ),
+            }
+          : {}),
         status: 'running',
         startedAt: now,
         outputTail: '',

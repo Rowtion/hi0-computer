@@ -193,6 +193,41 @@ test('DesktopEntryLayer Scheme A renders Historical Tasks card with smart titles
   assert.equal(parsed.producedOutputs.length, 1);
   assert.equal(parsed.producedOutputs[0].name, 'fig1_volcano.png');
 
+  // Truncated persisted hi0_execute & write_file previews must NEVER leak raw `{"code":...` or `{"content":...` JSON into titles
+  const truncExec = parseManagedToolTrace(
+    {
+      callId: 'c_trunc_exec',
+      toolName: 'hi0_execute',
+      status: 'completed',
+      startedAt: 2000,
+      endedAt: 3100,
+      inputPreview: '{"code":"import time\\n\\nhi0.phase(\\"导航到 Hacker News\\")\\nhi0.app.launch(\\"chromium\\")',
+      outputPreview: '{"ok":true}',
+    },
+    outMap,
+    'zh-Hans',
+  );
+  assert.equal(truncExec.actionLabel, '运行命令');
+  assert.equal(truncExec.summary, '导航到 Hacker News');
+  assert.doesNotMatch(truncExec.summary, /^\s*\{/);
+
+  const truncWrite = parseManagedToolTrace(
+    {
+      callId: 'c_trunc_write',
+      toolName: 'write_file',
+      status: 'completed',
+      startedAt: 3200,
+      endedAt: 3205,
+      inputPreview: '{"content":"# Hacker News 今日排名前 3 的帖子\\n\\n来源：https://news.ycombinator.com/',
+      outputPreview: 'Wrote /workspace/hn-top3.md (1298 bytes, 27 lines).',
+    },
+    outMap,
+    'zh-Hans',
+  );
+  assert.equal(truncWrite.actionLabel, '读写文件');
+  assert.equal(truncWrite.summary, 'hn-top3.md');
+  assert.doesNotMatch(truncWrite.summary, /^\s*\{/);
+
   // Draggable card clamp & magnetic snap
   assert.deepEqual(
     clampDesktopCardPosition({ x: -100, y: 10 }, { w: 296, h: 214 }, { w: 1440, h: 900 }),
