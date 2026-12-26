@@ -65,7 +65,12 @@ import { VoiceAndOrbSettingsSection } from './VoiceAndOrbSettingsSection';
 import { WallpaperSettingsSection } from './WallpaperSettingsSection';
 import { UninstallSection } from './UninstallSection';
 import thirdPartyNoticesRaw from '../../../../THIRD_PARTY_NOTICES.md?raw';
-import type { VmLifecycleState } from '../stores/hub-status-store';
+import {
+  applyHubReadinessPatch,
+  setHubRestartingRuntimeUpdate,
+  useHubStatusSelector,
+  type VmLifecycleState,
+} from '../stores/hub-status-store';
 import './settings-macos.css';
 
 interface VmSnapshotItem {
@@ -191,6 +196,7 @@ export interface SettingsModalProps {
   initialUpdateInfo?: Hi0UpdateInfo | null;
   initialBootstrapSnapshot?: RuntimeBootstrapSnapshot | null;
   onUpdateInfoChange?: (info: Hi0UpdateInfo | null) => void;
+  onRestartStagedRuntime?: () => Promise<void> | void;
   onUninstalled?: (opts: { removedRuntime: boolean; removedAppData: boolean }) => void;
 }
 
@@ -227,6 +233,7 @@ export function SettingsModal({
   initialUpdateInfo = null,
   initialBootstrapSnapshot = null,
   onUpdateInfoChange,
+  onRestartStagedRuntime,
   onUninstalled,
 }: SettingsModalProps) {
   const { t, locale, setLocale, locales, formatDate } = useI18n();
@@ -258,7 +265,15 @@ export function SettingsModal({
   const [bootstrapSnapshot, setBootstrapSnapshot] = useState<RuntimeBootstrapSnapshot | null>(
     initialBootstrapSnapshot,
   );
-  const [restartingRuntimeUpdate, setRestartingRuntimeUpdate] = useState(false);
+  const storeStagedUpdateReady = useHubStatusSelector((s) => s.stagedUpdateReady);
+  const storeStagedUpdateVersion = useHubStatusSelector((s) => s.stagedUpdateVersion);
+  const storeRestartingRuntimeUpdate = useHubStatusSelector((s) => s.restartingRuntimeUpdate);
+  const [localRestartingRuntimeUpdate, setLocalRestartingRuntimeUpdate] = useState(false);
+  const restartingRuntimeUpdate = storeRestartingRuntimeUpdate || localRestartingRuntimeUpdate;
+  const setRestartingRuntimeUpdate = useCallback((next: boolean) => {
+    setLocalRestartingRuntimeUpdate(next);
+    setHubRestartingRuntimeUpdate(next);
+  }, []);
   const reducedMotion = useReducedMotion() ?? false;
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const clearBrowserTriggerRef = useRef<HTMLButtonElement | null>(null);
@@ -485,6 +500,18 @@ export function SettingsModal({
           : null;
       if (next) {
         setBootstrapSnapshot(next);
+        applyHubReadinessPatch({
+          bootstrap: {
+            phase: next.phase,
+            ready: Boolean(next.ready),
+            percent: typeof next.percent === 'number' && Number.isFinite(next.percent) ? next.percent : 0,
+            needsReboot: Boolean(next.needsReboot),
+            error: next.error ?? null,
+            errorCode: next.errorCode ?? null,
+            stagedUpdateReady: Boolean(next.stagedUpdateReady),
+            stagedUpdateVersion: next.stagedUpdateVersion?.trim() || null,
+          },
+        });
       }
       return next;
     } catch {
@@ -497,8 +524,32 @@ export function SettingsModal({
     void fetchBootstrapSnapshot();
   }, [open, fetchBootstrapSnapshot]);
 
-  const stagedUpdateReady = Boolean(bootstrapSnapshot?.stagedUpdateReady);
-  const stagedUpdateVersion = bootstrapSnapshot?.stagedUpdateVersion?.trim() || null;
+  useEffect(() => {
+    if (!open) return;
+    setBootstrapSnapshot((prev) => {
+      if (!prev) return prev;
+      if (
+        Boolean(prev.stagedUpdateReady) === storeStagedUpdateReady &&
+        (prev.stagedUpdateVersion?.trim() || null) === storeStagedUpdateVersion
+      ) {
+        return prev;
+      }
+      return {
+        ...prev,
+        stagedUpdateReady: storeStagedUpdateReady,
+        stagedUpdateVersion: storeStagedUpdateVersion,
+      };
+    });
+  }, [open, storeStagedUpdateReady, storeStagedUpdateVersion]);
+
+  const stagedUpdateReady =
+    bootstrapSnapshot?.stagedUpdateReady !== undefined
+      ? Boolean(bootstrapSnapshot.stagedUpdateReady)
+      : storeStagedUpdateReady;
+  const stagedUpdateVersion =
+    bootstrapSnapshot?.stagedUpdateReady !== undefined
+      ? bootstrapSnapshot.stagedUpdateVersion?.trim() || null
+      : storeStagedUpdateVersion;
   const backgroundUpdateStatus: RuntimeBackgroundUpdateStatus | undefined =
     bootstrapSnapshot?.backgroundUpdateStatus;
   const isBootstrapTransitioning =
@@ -544,6 +595,11 @@ export function SettingsModal({
   ]);
 
   const handleRestartStagedRuntime = useCallback(async () => {
+    if (restartingRuntimeUpdate) return;
+    if (onRestartStagedRuntime) {
+      await onRestartStagedRuntime();
+      return;
+    }
     setRestartingRuntimeUpdate(true);
     announce(t('settings.update.runtimeApplying'), { politeness: 'polite' });
     const result = await requestBootstrapStart(
@@ -557,12 +613,34 @@ export function SettingsModal({
     }
     if (result.bootstrap) {
       setBootstrapSnapshot(result.bootstrap);
+      applyHubReadinessPatch({
+        bootstrap: {
+          phase: result.bootstrap.phase,
+          ready: Boolean(result.bootstrap.ready),
+          percent:
+            typeof result.bootstrap.percent === 'number' && Number.isFinite(result.bootstrap.percent)
+              ? result.bootstrap.percent
+              : 0,
+          needsReboot: Boolean(result.bootstrap.needsReboot),
+          error: result.bootstrap.error ?? null,
+          errorCode: result.bootstrap.errorCode ?? null,
+          stagedUpdateReady: Boolean(result.bootstrap.stagedUpdateReady),
+          stagedUpdateVersion: result.bootstrap.stagedUpdateVersion?.trim() || null,
+        },
+      });
       if (result.bootstrap.phase === 'ready' && !result.bootstrap.stagedUpdateReady) {
         setRestartingRuntimeUpdate(false);
         announce(t('settings.update.runtimeRestartSuccess'), { politeness: 'polite' });
       }
     }
-  }, [announce, notifyWarning, t]);
+  }, [
+    announce,
+    notifyWarning,
+    onRestartStagedRuntime,
+    restartingRuntimeUpdate,
+    setRestartingRuntimeUpdate,
+    t,
+  ]);
 
   useEscapeLayer(
     open && clearBrowserConfirmOpen,

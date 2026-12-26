@@ -770,6 +770,100 @@
   white-space: nowrap;
 }
 
+.hi0-di-runtime-pill {
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  width: min(560px, calc(100vw - 32px));
+  padding: 10px 14px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--hi0-border-strong);
+  background: var(--hi0-card);
+  box-shadow: var(--hi0-shadow-overlay);
+  color: var(--hi0-ink);
+  box-sizing: border-box;
+  will-change: transform, opacity;
+}
+
+.hi0-di-runtime-pill__lead {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.hi0-di-runtime-pill__dot {
+  width: 8px;
+  height: 8px;
+  border-radius: var(--radius-pill);
+  flex-shrink: 0;
+  background: var(--hi0-accent);
+}
+
+.hi0-di-runtime-pill__copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.hi0-di-runtime-pill__heading {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.hi0-di-runtime-pill__title {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--hi0-ink-strong);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hi0-di-runtime-pill__version {
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.hi0-di-runtime-pill__desc {
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--hi0-ink-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hi0-di-runtime-pill__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+@media (max-width: 600px) {
+  .hi0-di-runtime-pill {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .hi0-di-runtime-pill__desc {
+    white-space: normal;
+  }
+
+  .hi0-di-runtime-pill__actions {
+    justify-content: flex-end;
+  }
+}
+
 /* ── Light · Cloud Mode (first-class porcelain surface matching Hi0 Cloud Dock) ── */
 :root[data-theme='light'] .hi0-di-shell {
   background: var(--hi0-overlay);
@@ -998,6 +1092,13 @@
 
 :root[data-theme='light'] .hi0-di-toast__body {
   color: var(--hi0-ink-secondary);
+}
+
+:root[data-theme='light'] .hi0-di-runtime-pill {
+  background: var(--hi0-overlay);
+  border-color: var(--hi0-border-strong);
+  box-shadow: var(--hi0-shadow-overlay);
+  color: var(--hi0-ink);
 }
 
 

@@ -897,6 +897,11 @@ export async function createHubServer(options: HubServerOptions = {}) {
       needsReboot: Boolean(snap.needsReboot),
       error: snap.error ?? null,
       errorCode: snap.errorCode ?? null,
+      stagedUpdateReady: Boolean(snap.stagedUpdateReady),
+      stagedUpdateVersion:
+        typeof snap.stagedUpdateVersion === 'string' && snap.stagedUpdateVersion.trim()
+          ? snap.stagedUpdateVersion.trim()
+          : null,
     };
   }
 
@@ -922,7 +927,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
       a.percent === b.percent &&
       a.needsReboot === b.needsReboot &&
       a.error === b.error &&
-      a.errorCode === b.errorCode
+      a.errorCode === b.errorCode &&
+      Boolean(a.stagedUpdateReady) === Boolean(b.stagedUpdateReady) &&
+      (a.stagedUpdateVersion ?? null) === (b.stagedUpdateVersion ?? null)
     );
   }
 
