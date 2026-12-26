@@ -2439,16 +2439,22 @@ class Handler(LiteHTTPRequestHandler):
                 self._send_json(500, {"ok": False, "error": str(err), "ports": []})
             return
         if path == "/health":
-            self._send_json(200, status_payload())
+            try:
+                self._send_json(200, status_payload())
+            except (OSError, ValueError, RuntimeError) as err:
+                self._send_json(500, {"ok": False, "error": str(err)})
             return
         if path == "/launch/issues":
             import urllib.parse
 
-            qs = urllib.parse.parse_qs(query_str)
-            req_app = (qs.get("app") or [""])[0].strip() or None
-            self._send_json(
-                200, {"ok": True, "issues": get_recent_launch_issues(req_app)}
-            )
+            try:
+                qs = urllib.parse.parse_qs(query_str)
+                req_app = (qs.get("app") or [""])[0].strip() or None
+                self._send_json(
+                    200, {"ok": True, "issues": get_recent_launch_issues(req_app)}
+                )
+            except (OSError, ValueError, RuntimeError) as err:
+                self._send_json(500, {"ok": False, "error": str(err), "issues": []})
             return
         if path == "/env":
             try:
@@ -2670,13 +2676,19 @@ class Handler(LiteHTTPRequestHandler):
             if not isinstance(text, str):
                 self._send_json(400, {"ok": False, "error": "Missing text string"})
                 return
-            res = set_clipboard(text)
-            self._send_json(200 if res.get("ok") else 500, res)
+            try:
+                res = set_clipboard(text)
+                self._send_json(200 if res.get("ok") else 500, res)
+            except (OSError, ValueError, RuntimeError) as err:
+                self._send_json(500, {"ok": False, "error": str(err)})
             return
         if path == "/theme":
             mode = str(body.get("theme") or "dark")
-            res = _load_hi0_guest_symbol("apply_theme")(mode)
-            self._send_json(200 if res.get("ok") else 500, res)
+            try:
+                res = _load_hi0_guest_symbol("apply_theme")(mode)
+                self._send_json(200 if res.get("ok") else 500, res)
+            except (OSError, ValueError, RuntimeError) as err:
+                self._send_json(500, {"ok": False, "error": str(err)})
             return
         self._send_json(404, {"ok": False, "error": "Not found"})
 

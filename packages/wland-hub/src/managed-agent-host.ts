@@ -611,6 +611,8 @@ export interface ManagedAgentHostDeps {
   getUiLanguage?: () => string | null | undefined;
   /** Optional external OS-vault secret store for provider API keys (e.g. GeminiKeyVault). */
   secretStore?: ProviderSecretStore;
+  /** Optional bounded async warmup hook for OS secret vaults before cold-boot checks. */
+  ensureVaultReady?: () => Promise<boolean>;
   /** Optional scheduler tick interval override (ms), primarily for tests. */
   schedulerTickIntervalMs?: number;
 }
@@ -618,6 +620,7 @@ export interface ManagedAgentHostDeps {
 export interface ManagedAgentHost {
   readonly tools: readonly FxAgentHostTool[];
   isConfigured(): boolean;
+  ensureVaultReady?(): Promise<boolean>;
   migrateLegacyPlaintextSecrets(): void;
   getStatus(): ManagedAgentStatusResponse;
   getProviders(): {
@@ -4297,6 +4300,7 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       backend: schedulerBackend,
       isHumanLocked: () => isExplicitPrivacyTakeoverActive(deps.arbiter),
       acquireAgentControlIfUnlocked,
+      ensureVaultReady: deps.ensureVaultReady,
       tickIntervalMs: deps.schedulerTickIntervalMs,
     });
   }
@@ -4317,6 +4321,13 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     isConfigured(): boolean {
       return backend.isConfigured();
     },
+    ...(deps.ensureVaultReady
+      ? {
+          ensureVaultReady(): Promise<boolean> {
+            return deps.ensureVaultReady!();
+          },
+        }
+      : {}),
     migrateLegacyPlaintextSecrets(): void {
       backend.migrateLegacyPlaintextSecrets?.();
     },

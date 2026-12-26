@@ -24,6 +24,7 @@ import {
   DEFAULT_CONNECTOR_HTTP_TIMEOUT_MS,
   fetchWithConnectorTimeout,
 } from './connector-http.js';
+import { reportConnectorError, type ConnectorErrorReporter } from './connector-telemetry.js';
 import {
   buildBotGitAuthor,
   normalizeAllowlistRepos,
@@ -37,6 +38,20 @@ export const DEFAULT_GITHUB_WEB_BASE = 'https://github.com';
 const MANIFEST_FLOW_TTL_MS = 10 * 60 * 1000;
 const MAX_PENDING_FLOWS = 64;
 const TOKEN_EXPIRY_BUFFER_MS = 5 * 60 * 1000;
+const DEFAULT_GITHUB_POLLER_BACKOFF_MAX_MS = 60_000;
+const PERMANENT_GITHUB_AUTH_ERRORS = ['bad credentials', 'invalid_token', 'token_revoked'];
+
+function isPermanentGitHubAuthError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const typed = err as { code?: unknown; statusCode?: unknown; message?: unknown };
+  if (typed.code === 'GITHUB_NOT_CONNECTED') return true;
+  if (typed.statusCode === 401) return true;
+  if (typed.statusCode === 403 && typeof typed.message === 'string') {
+    const msg = typed.message.toLowerCase();
+    return PERMANENT_GITHUB_AUTH_ERRORS.some((token) => msg.includes(token));
+  }
+  return false;
+}
 
 export { ConnectorHttpError };
 
@@ -358,9 +373,11 @@ export interface GitHubAppConnectorOptions {
   gitRemoteBase?: string;
   fetchImpl?: typeof fetch;
   httpTimeoutMs?: number;
+  pollerBackoffMaxMs?: number;
   gitExecImpl?: GitPushExecFn;
   getWorkspaceDir?: () => string | undefined;
-  onInboundNotifications?: (items: GitHubNotificationPollResult['items']) => void;
+  onInboundNotifications?: (items: GitHubNotificationPollResult['items']) => Promise<void> | void;
+  onError?: ConnectorErrorReporter;
 }
 
 export class GitHubAppConnector {
@@ -370,9 +387,13 @@ export class GitHubAppConnector {
   private gitRemoteBase: string;
   private readonly fetchImpl: typeof fetch;
   private readonly httpTimeoutMs: number;
+  private readonly pollerBackoffMaxMs: number;
   private readonly gitExecImpl: GitPushExecFn;
   private readonly getWorkspaceDir?: () => string | undefined;
-  private readonly onInboundNotifications?: (items: GitHubNotificationPollResult['items']) => void;
+  private readonly onInboundNotifications?: (
+    items: GitHubNotificationPollResult['items'],
+  ) => Promise<void> | void;
+  private readonly onError?: ConnectorErrorReporter;
 
   private readonly pendingTickets = new Map<string, PendingManifestTicket>();
   private readonly pendingStates = new Map<string, PendingManifestState>();
@@ -380,11 +401,13 @@ export class GitHubAppConnector {
   private readonly etagByEndpoint = new Map<string, string>();
   private readonly seenNotificationIds = new Set<string>();
   private readonly notificationListeners = new Set<
-    (items: GitHubNotificationPollResult['items']) => void
+    (items: GitHubNotificationPollResult['items']) => Promise<void> | void
   >();
-  private pollerTimer: ReturnType<typeof setInterval> | null = null;
+  private pollerTimer: ReturnType<typeof setTimeout> | null = null;
   private pollerAbortController: AbortController | null = null;
   private pollerInFlight = false;
+  private pollerGeneration = 0;
+  private pollerConsecutiveFailures = 0;
 
   constructor(options: GitHubAppConnectorOptions) {
     this.vault = options.vault;
@@ -396,13 +419,36 @@ export class GitHubAppConnector {
       1,
       Math.floor(options.httpTimeoutMs ?? DEFAULT_CONNECTOR_HTTP_TIMEOUT_MS),
     );
+    this.pollerBackoffMaxMs = Math.max(
+      10,
+      Math.floor(options.pollerBackoffMaxMs ?? DEFAULT_GITHUB_POLLER_BACKOFF_MAX_MS),
+    );
     this.gitExecImpl = options.gitExecImpl ?? defaultGitExec;
     this.getWorkspaceDir = options.getWorkspaceDir;
     this.onInboundNotifications = options.onInboundNotifications;
+    this.onError = options.onError;
+  }
+
+  private reportError(
+    operation: string,
+    err: unknown,
+    fallbackCode: string,
+    options?: { isDispatch?: boolean; fatal?: boolean },
+  ): void {
+    reportConnectorError({
+      vault: this.vault,
+      connector: 'github',
+      operation,
+      err,
+      fallbackCode,
+      isDispatch: options?.isDispatch,
+      fatal: options?.fatal,
+      onError: this.onError,
+    });
   }
 
   subscribeNotifications(
-    listener: (items: GitHubNotificationPollResult['items']) => void,
+    listener: (items: GitHubNotificationPollResult['items']) => Promise<void> | void,
   ): () => void {
     this.notificationListeners.add(listener);
     return () => {
@@ -1077,22 +1123,33 @@ export class GitHubAppConnector {
       headers['If-None-Match'] = prevEtag;
     }
 
-    const res = await fetchWithConnectorTimeout(
-      this.fetchImpl,
-      `${this.githubApiBase}${endpointPath}`,
-      {
-        method: 'GET',
-        headers,
-      },
-      {
-        timeoutMs: this.httpTimeoutMs,
-        signal: options?.signal,
-        label: `GitHub notifications poll (${endpointPath})`,
-        errorCode: 'GITHUB_HTTP_TIMEOUT',
-      },
-    );
+    let res: Response;
+    try {
+      res = await fetchWithConnectorTimeout(
+        this.fetchImpl,
+        `${this.githubApiBase}${endpointPath}`,
+        {
+          method: 'GET',
+          headers,
+        },
+        {
+          timeoutMs: this.httpTimeoutMs,
+          signal: options?.signal,
+          label: `GitHub notifications poll (${endpointPath})`,
+          errorCode: 'GITHUB_HTTP_TIMEOUT',
+        },
+      );
+    } catch (err) {
+      if (!options?.signal?.aborted) {
+        this.reportError('poll.notifications', err, 'GITHUB_POLL_FAILED', {
+          fatal: isPermanentGitHubAuthError(err),
+        });
+      }
+      throw err;
+    }
 
     if (res.status === 304) {
+      this.vault.clearRuntimeConsecutiveErrors('github');
       return {
         ok: true,
         status: 304,
@@ -1109,19 +1166,20 @@ export class GitHubAppConnector {
         payload && typeof payload === 'object' && 'message' in payload
           ? String((payload as { message?: unknown }).message)
           : `GitHub notifications poll failed with HTTP ${res.status}`;
-      throw new ConnectorHttpError('GITHUB_POLL_FAILED', res.status, redactSecretText(msg));
+      const httpErr = new ConnectorHttpError('GITHUB_POLL_FAILED', res.status, redactSecretText(msg));
+      if (!options?.signal?.aborted) {
+        this.reportError('poll.notifications', httpErr, 'GITHUB_POLL_FAILED', {
+          fatal: isPermanentGitHubAuthError(httpErr),
+        });
+      }
+      throw httpErr;
     }
 
     const nextEtag = res.headers.get('etag')?.trim() || prevEtag || null;
-    if (nextEtag) {
-      this.etagByEndpoint.set(endpointPath, nextEtag);
-      if (endpointPath === '/notifications') {
-        this.vault.updateGitHubMetadata({ lastEtag: nextEtag });
-      }
-    }
 
     const rawItems = Array.isArray(payload) ? payload : [];
     const freshItems: GitHubNotificationPollResult['items'] = [];
+    const batchIds = new Set<string>();
     for (const raw of rawItems) {
       if (!raw || typeof raw !== 'object') continue;
       const obj = raw as Record<string, unknown>;
@@ -1156,31 +1214,51 @@ export class GitHubAppConnector {
         latestCommentUrl:
           typeof subject?.latest_comment_url === 'string' ? subject.latest_comment_url : null,
       };
-      if (!this.seenNotificationIds.has(id)) {
-        this.seenNotificationIds.add(id);
-        if (this.seenNotificationIds.size > 1024) {
-          const first = this.seenNotificationIds.values().next().value;
-          if (first) this.seenNotificationIds.delete(first);
-        }
+      if (!this.seenNotificationIds.has(id) && !batchIds.has(id)) {
+        batchIds.add(id);
         freshItems.push(item);
       }
     }
 
+    let dispatchFailed = false;
     if (freshItems.length > 0) {
       if (this.onInboundNotifications) {
         try {
-          this.onInboundNotifications(freshItems);
-        } catch {
-          // Isolate notification callback failure
+          await this.onInboundNotifications(freshItems);
+        } catch (err) {
+          dispatchFailed = true;
+          this.reportError('notifications.dispatch', err, 'GITHUB_NOTIFICATION_DISPATCH_FAILED', {
+            isDispatch: true,
+          });
         }
       }
-      for (const listener of this.notificationListeners) {
+      for (const listener of Array.from(this.notificationListeners)) {
         try {
-          listener(freshItems);
-        } catch {
-          // Isolate subscriber errors
+          await listener(freshItems);
+        } catch (err) {
+          dispatchFailed = true;
+          this.reportError('notifications.listener', err, 'GITHUB_NOTIFICATION_LISTENER_FAILED', {
+            isDispatch: true,
+          });
         }
       }
+    }
+
+    if (!dispatchFailed) {
+      for (const item of freshItems) {
+        this.seenNotificationIds.add(item.id);
+        if (this.seenNotificationIds.size > 1024) {
+          const first = this.seenNotificationIds.values().next().value;
+          if (first) this.seenNotificationIds.delete(first);
+        }
+      }
+      if (nextEtag) {
+        this.etagByEndpoint.set(endpointPath, nextEtag);
+        if (endpointPath === '/notifications') {
+          this.vault.updateGitHubMetadata({ lastEtag: nextEtag });
+        }
+      }
+      this.vault.clearRuntimeConsecutiveErrors('github');
     }
 
     return {
@@ -1188,7 +1266,7 @@ export class GitHubAppConnector {
       status: 200,
       modified: true,
       rateLimitCost: 1,
-      etag: nextEtag,
+      etag: dispatchFailed ? prevEtag ?? null : nextEtag,
       items: freshItems,
     };
   }
@@ -1196,27 +1274,59 @@ export class GitHubAppConnector {
   startPoller(intervalMs = 15_000): void {
     this.stopPoller();
     const safeInterval = Math.max(10, Math.floor(intervalMs));
+    const maxBackoffMs = Math.max(safeInterval, this.pollerBackoffMaxMs);
+    this.pollerGeneration += 1;
+    const gen = this.pollerGeneration;
     const ac = new AbortController();
     this.pollerAbortController = ac;
     this.pollerInFlight = false;
-    this.pollerTimer = setInterval(() => {
-      if (ac.signal.aborted || this.pollerInFlight) return;
-      if (!this.vault.getPublicSnapshot().github.connected) return;
-      this.pollerInFlight = true;
-      void this.pollNotificationsOnce({ signal: ac.signal })
-        .catch(() => undefined)
-        .finally(() => {
-          if (this.pollerAbortController === ac) {
-            this.pollerInFlight = false;
-          }
-        });
-    }, safeInterval);
-    this.pollerTimer.unref?.();
+    this.pollerConsecutiveFailures = 0;
+
+    const scheduleNext = (delayMs: number): void => {
+      if (ac.signal.aborted || this.pollerGeneration !== gen) return;
+      this.pollerTimer = setTimeout(() => {
+        this.pollerTimer = null;
+        if (ac.signal.aborted || this.pollerGeneration !== gen || this.pollerInFlight) return;
+        if (!this.vault.getPublicSnapshot().github.connected) {
+          scheduleNext(safeInterval);
+          return;
+        }
+        this.pollerInFlight = true;
+        void this.pollNotificationsOnce({ signal: ac.signal })
+          .then(() => {
+            this.pollerConsecutiveFailures = 0;
+            if (this.pollerAbortController === ac) {
+              this.pollerInFlight = false;
+            }
+            scheduleNext(safeInterval);
+          })
+          .catch((err) => {
+            if (this.pollerAbortController === ac) {
+              this.pollerInFlight = false;
+            }
+            if (ac.signal.aborted || this.pollerGeneration !== gen) {
+              return;
+            }
+            if (isPermanentGitHubAuthError(err)) {
+              this.stopPoller();
+              return;
+            }
+            this.pollerConsecutiveFailures += 1;
+            const exp = Math.min(this.pollerConsecutiveFailures, 16);
+            const nextDelay = Math.min(maxBackoffMs, safeInterval * 2 ** exp);
+            scheduleNext(nextDelay);
+          });
+      }, delayMs);
+      this.pollerTimer.unref?.();
+    };
+
+    scheduleNext(safeInterval);
   }
 
   stopPoller(): void {
+    this.pollerGeneration += 1;
     if (this.pollerTimer) {
-      clearInterval(this.pollerTimer);
+      clearTimeout(this.pollerTimer);
       this.pollerTimer = null;
     }
     if (this.pollerAbortController) {
@@ -1224,6 +1334,7 @@ export class GitHubAppConnector {
       this.pollerAbortController = null;
     }
     this.pollerInFlight = false;
+    this.pollerConsecutiveFailures = 0;
   }
 
   /**

@@ -47,6 +47,8 @@ import {
   subscribeSpatialDeliverableCancel,
   updateSpatialDeliverableSources,
   upsertSpatialDeliverableFromLiveOutput,
+  type SpatialDeliverableItem,
+  type UpsertLiveDeliverableInput,
 } from './spatial-deliverable-store';
 
 import {
@@ -159,7 +161,13 @@ interface LiveOutputUpdatePayload {
   htmlDoc?: string;
   previewUrl?: string;
   outputStatus?: string;
+  phase?: 'generating' | 'validating' | 'repairing' | 'revalidating';
+  milestone?: 'markup' | 'styles' | 'logic';
+  charsReceived?: number;
+  attempt?: number;
+  sources?: readonly LiveVoiceStageSource[];
   final: boolean;
+  sessionId?: string | null;
   savedOutputPath?: string;
   updatedAt: number;
 }
@@ -282,6 +290,316 @@ export class LiveOutputFrameBatcher {
       this.rafId = null;
     }
     this.pending = [];
+  }
+}
+
+export function coalesceLiveOutputUpdates(
+  updates: readonly LiveOutputUpdatePayload[],
+): LiveOutputUpdatePayload[] {
+  if (updates.length <= 1) {
+    return updates.slice();
+  }
+  const byOutputId = new Map<string, LiveOutputUpdatePayload>();
+  for (const next of updates) {
+    const key = next.outputId.trim() || next.outputId;
+    const acc = byOutputId.get(key);
+    if (!acc) {
+      byOutputId.set(key, { ...next });
+      continue;
+    }
+    let fullText: string;
+    let deltaText: string;
+    if (next.fullText.length > 0) {
+      fullText = next.fullText;
+      deltaText = '';
+    } else if (acc.fullText.length > 0) {
+      fullText = `${acc.fullText}${next.deltaText}`;
+      deltaText = '';
+    } else {
+      fullText = '';
+      deltaText = `${acc.deltaText}${next.deltaText}`;
+    }
+    const htmlChanged = Boolean(next.htmlDoc && next.htmlDoc !== acc.htmlDoc);
+    const nextPhase = next.phase ?? acc.phase;
+    const nextMilestone =
+      next.phase && next.phase !== acc.phase
+        ? next.milestone
+        : (next.milestone ?? acc.milestone);
+    byOutputId.set(key, {
+      outputId: acc.outputId,
+      kind: next.kind ?? acc.kind,
+      title: next.title || acc.title,
+      fullText,
+      deltaText,
+      htmlDoc: next.htmlDoc ?? acc.htmlDoc,
+      previewUrl: next.previewUrl ?? (htmlChanged ? undefined : acc.previewUrl),
+      outputStatus: next.outputStatus ?? acc.outputStatus,
+      phase: nextPhase,
+      milestone: nextMilestone,
+      charsReceived: next.charsReceived ?? acc.charsReceived,
+      attempt: next.attempt ?? acc.attempt,
+      sources: next.sources && next.sources.length > 0 ? next.sources : acc.sources,
+      final: Boolean(acc.final || next.final),
+      sessionId: next.sessionId !== undefined ? next.sessionId : acc.sessionId,
+      savedOutputPath: next.savedOutputPath ?? (htmlChanged ? undefined : acc.savedOutputPath),
+      updatedAt: next.updatedAt,
+    });
+  }
+  return Array.from(byOutputId.values());
+}
+
+function toSpatialDeliverableUpsertInput(
+  update: LiveOutputUpdatePayload,
+): UpsertLiveDeliverableInput {
+  return {
+    outputId: update.outputId,
+    ...(update.kind ? { kind: update.kind } : {}),
+    ...(update.title ? { title: update.title } : {}),
+    ...(update.fullText ? { text: update.fullText } : {}),
+    ...(update.deltaText ? { delta: update.deltaText } : {}),
+    ...(update.htmlDoc ? { html: update.htmlDoc } : {}),
+    ...(update.previewUrl ? { previewUrl: update.previewUrl } : {}),
+    ...(update.outputStatus ? { status: update.outputStatus } : {}),
+    ...(update.phase ? { phase: update.phase } : {}),
+    ...(update.milestone ? { milestone: update.milestone } : {}),
+    ...(update.charsReceived !== undefined ? { charsReceived: update.charsReceived } : {}),
+    ...(update.attempt !== undefined ? { attempt: update.attempt } : {}),
+    ...(update.sources && update.sources.length > 0 ? { sources: update.sources } : {}),
+    final: update.final,
+    ...(update.sessionId !== undefined ? { sessionId: update.sessionId } : {}),
+    ...(update.savedOutputPath ? { savedOutputPath: update.savedOutputPath } : {}),
+    updatedAt: update.updatedAt,
+  };
+}
+
+interface LiveAppContextCardPayload {
+  outputId: string;
+  kind: SpatialDeliverableItem['kind'];
+  title: string;
+}
+
+type LiveAppContextPayload =
+  | {
+      type: 'app.context';
+      active: true;
+      outputId: string;
+      kind: SpatialDeliverableItem['kind'];
+      title: string;
+      cards: LiveAppContextCardPayload[];
+    }
+  | {
+      type: 'app.context';
+      active: false;
+      cards: [];
+    };
+
+export function buildActiveDeliverableContextPayload(
+  deliverables: readonly SpatialDeliverableItem[],
+): { payload: LiveAppContextPayload; fingerprint: string } {
+  const ready = deliverables.filter((d) => Boolean(d.previewUrl || d.html || d.document));
+  const cur = ready[ready.length - 1] ?? null;
+  if (cur) {
+    const payload: LiveAppContextPayload = {
+      type: 'app.context',
+      active: true,
+      outputId: cur.outputId,
+      kind: cur.kind,
+      title: cur.title || cur.document?.title || t('managed.deliverable.fallbackAppTitle'),
+      cards: ready.map((d) => ({
+        outputId: d.outputId,
+        kind: d.kind,
+        title: d.title || d.document?.title || t('managed.deliverable.fallbackCardTitle'),
+      })),
+    };
+    const fingerprint = JSON.stringify({
+      active: payload.active,
+      outputId: payload.outputId,
+      kind: payload.kind,
+      title: payload.title,
+      cards: payload.cards,
+    });
+    return { payload, fingerprint };
+  }
+  const payload: LiveAppContextPayload = { type: 'app.context', active: false, cards: [] };
+  const fingerprint = JSON.stringify({
+    active: false,
+    cards: [],
+  });
+  return { payload, fingerprint };
+}
+
+export class ActiveDeliverableContextSync {
+  private lastSentFingerprint: string | null = null;
+
+  reset(): void {
+    this.lastSentFingerprint = null;
+  }
+
+  sendIfChanged(
+    deliverables: readonly SpatialDeliverableItem[],
+    sendFrame: (serialized: string) => boolean,
+  ): boolean {
+    const { payload, fingerprint } = buildActiveDeliverableContextPayload(deliverables);
+    if (fingerprint === this.lastSentFingerprint) {
+      return false;
+    }
+    const sent = sendFrame(JSON.stringify(payload));
+    if (sent) {
+      this.lastSentFingerprint = fingerprint;
+    }
+    return sent;
+  }
+}
+
+interface PendingTranscriptFlush {
+  turnTranscript: {
+    userText?: string;
+    assistantText?: string;
+    clearAssistantText: boolean;
+    updatedAt: number;
+  } | null;
+  userCaption: { text: string; isFinal: boolean } | null;
+  assistantCaption: { text: string; isFinal: boolean } | null;
+  finalizeAssistant: boolean;
+  lastCaptionSpeaker: 'user' | 'assistant' | null;
+}
+
+export class LiveTranscriptFrameBatcher {
+  private pending: PendingTranscriptFlush | null = null;
+  private rafId: number | null = null;
+  private readonly onFlush: (batch: PendingTranscriptFlush) => void;
+  private readonly scheduleFrame: ((cb: () => void) => number) | null;
+  private readonly cancelFrame: ((id: number) => void) | null;
+  private readonly hasCustomScheduler: boolean;
+
+  constructor(opts: {
+    onFlush: (batch: PendingTranscriptFlush) => void;
+    scheduleFrame?: ((cb: () => void) => number) | null;
+    cancelFrame?: ((id: number) => void) | null;
+  }) {
+    this.onFlush = opts.onFlush;
+    this.hasCustomScheduler = opts.scheduleFrame !== undefined;
+    this.scheduleFrame = opts.scheduleFrame ?? null;
+    this.cancelFrame = opts.cancelFrame ?? null;
+  }
+
+  private ensurePending(): PendingTranscriptFlush {
+    if (!this.pending) {
+      this.pending = {
+        turnTranscript: null,
+        userCaption: null,
+        assistantCaption: null,
+        finalizeAssistant: false,
+        lastCaptionSpeaker: null,
+      };
+    }
+    return this.pending;
+  }
+
+  private scheduleOrFlush(immediate: boolean): void {
+    if (immediate) {
+      this.flush();
+      return;
+    }
+    if (this.rafId !== null) {
+      return;
+    }
+    const scheduler = this.hasCustomScheduler
+      ? this.scheduleFrame
+      : typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function'
+        ? (cb: () => void) => window.requestAnimationFrame(() => cb())
+        : null;
+    if (!scheduler) {
+      this.flush();
+      return;
+    }
+    this.rafId = scheduler(() => {
+      this.rafId = null;
+      this.flush();
+    });
+  }
+
+  enqueueInput(update: {
+    userText?: string;
+    clearAssistantText?: boolean;
+    captionText?: string;
+    isFinal: boolean;
+    updatedAt: number;
+  }): void {
+    const p = this.ensurePending();
+    if (update.userText) {
+      const prevTt = p.turnTranscript;
+      p.turnTranscript = {
+        userText: update.userText,
+        assistantText: update.clearAssistantText ? undefined : prevTt?.assistantText,
+        clearAssistantText: Boolean(update.clearAssistantText || prevTt?.clearAssistantText),
+        updatedAt: update.updatedAt,
+      };
+    }
+    if (update.captionText) {
+      p.userCaption = { text: update.captionText, isFinal: update.isFinal };
+      p.lastCaptionSpeaker = 'user';
+    }
+    this.scheduleOrFlush(update.isFinal);
+  }
+
+  enqueueOutput(update: {
+    assistantText?: string;
+    captionText?: string;
+    isFinal: boolean;
+    updatedAt: number;
+  }): void {
+    const p = this.ensurePending();
+    if (update.assistantText) {
+      const prevTt = p.turnTranscript;
+      p.turnTranscript = {
+        userText: prevTt?.userText,
+        assistantText: update.assistantText,
+        clearAssistantText: false,
+        updatedAt: update.updatedAt,
+      };
+    }
+    if (update.captionText) {
+      p.assistantCaption = { text: update.captionText, isFinal: update.isFinal };
+      p.finalizeAssistant = false;
+      p.lastCaptionSpeaker = 'assistant';
+    } else if (update.isFinal) {
+      if (p.assistantCaption) {
+        p.assistantCaption = { ...p.assistantCaption, isFinal: true };
+      } else {
+        p.finalizeAssistant = true;
+      }
+    }
+    this.scheduleOrFlush(update.isFinal);
+  }
+
+  flush(): void {
+    if (this.rafId !== null) {
+      const id = this.rafId;
+      this.rafId = null;
+      if (this.hasCustomScheduler) {
+        this.cancelFrame?.(id);
+      } else if (typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(id);
+      }
+    }
+    if (!this.pending) return;
+    const batch = this.pending;
+    this.pending = null;
+    this.onFlush(batch);
+  }
+
+  cancel(): void {
+    if (this.rafId !== null) {
+      const id = this.rafId;
+      this.rafId = null;
+      if (this.hasCustomScheduler) {
+        this.cancelFrame?.(id);
+      } else if (typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(id);
+      }
+    }
+    this.pending = null;
   }
 }
 
@@ -890,6 +1208,7 @@ export function useLiveDuplexVoice(
   // Automatic WebSocket + Local WebRTC Loopback AEC3 fallback refs
   const fallbackCtxRef = useRef<AudioContext | null>(null);
   const fallbackSinkRef = useRef<LoopbackWebRtcPcmSink | null>(null);
+  const pendingFallbackSinkRef = useRef<LoopbackWebRtcPcmSink | null>(null);
   const closingAudioCtxRef = useRef<{
     ctx: AudioContext;
     timer: ReturnType<typeof setTimeout>;
@@ -945,10 +1264,36 @@ export function useLiveDuplexVoice(
     liveOutputBatcherRef.current = new LiveOutputFrameBatcher({
       onFlush: (updates) => {
         if (!mountedRef.current) return;
+        const coalesced = coalesceLiveOutputUpdates(updates);
+        for (const update of coalesced) {
+          // Plan B unification: interactive HTML apps published via Live Voice open directly
+          // in the dedicated Artifact Workbench overlay, never spawning legacy dark Niri cards.
+          if (update.kind !== 'html') {
+            upsertSpatialDeliverableFromLiveOutput(toSpatialDeliverableUpsertInput(update));
+          }
+        }
         setLiveOutput((prev) => updates.reduce(applyLiveOutputUpdate, prev));
       },
     });
   }
+  const appContextSyncRef = useRef<ActiveDeliverableContextSync | null>(null);
+  if (!appContextSyncRef.current) {
+    appContextSyncRef.current = new ActiveDeliverableContextSync();
+  }
+  const sendActiveDeliverableContext = useCallback(() => {
+    const sock = wsRef.current;
+    if (!sock || sock.readyState !== WebSocket.OPEN) return;
+    appContextSyncRef.current?.sendIfChanged(getSpatialDeliverables(), (serialized) => {
+      const activeSock = wsRef.current;
+      if (!activeSock || activeSock.readyState !== WebSocket.OPEN) return false;
+      try {
+        activeSock.send(serialized);
+        return true;
+      } catch {
+        return false;
+      }
+    });
+  }, []);
   const assistantTurnFinalRef = useRef<boolean>(false);
   const assistantTranscriptStateRef = useRef<AssistantTranscriptAccumulatorState>({
     queryId: '',
@@ -1077,6 +1422,51 @@ export function useLiveDuplexVoice(
     },
     [scheduleAssistantFadeTimer],
   );
+
+  const transcriptBatcherRef = useRef<LiveTranscriptFrameBatcher | null>(null);
+  if (!transcriptBatcherRef.current) {
+    transcriptBatcherRef.current = new LiveTranscriptFrameBatcher({
+      onFlush: (batch) => {
+        if (!mountedRef.current) return;
+        if (batch.turnTranscript) {
+          const tt = batch.turnTranscript;
+          setTurnTranscript((prev) => ({
+            userText: tt.userText !== undefined ? tt.userText : (prev?.userText ?? ''),
+            assistantText:
+              tt.assistantText !== undefined
+                ? tt.assistantText
+                : tt.clearAssistantText
+                  ? ''
+                  : (prev?.assistantText ?? ''),
+            updatedAt: tt.updatedAt,
+          }));
+        }
+        const applyUser = () => {
+          if (batch.userCaption) {
+            updateUserCaption(batch.userCaption.text, batch.userCaption.isFinal);
+          }
+        };
+        const applyAssistant = () => {
+          if (batch.assistantCaption) {
+            updateAssistantCaption(
+              'assistant',
+              batch.assistantCaption.text,
+              batch.assistantCaption.isFinal,
+            );
+          } else if (batch.finalizeAssistant) {
+            finalizeAssistantCaption();
+          }
+        };
+        if (batch.lastCaptionSpeaker === 'user') {
+          applyAssistant();
+          applyUser();
+        } else {
+          applyUser();
+          applyAssistant();
+        }
+      },
+    });
+  }
 
   const handlePlaybackActiveTransition = useCallback(
     (isActive: boolean) => {
@@ -1342,6 +1732,7 @@ export function useLiveDuplexVoice(
         meterRafRef.current = 0;
       }
       liveOutputBatcherRef.current?.cancel();
+      transcriptBatcherRef.current?.cancel();
       if (audioDiagRef.current.tickTimer) {
         clearTimeout(audioDiagRef.current.tickTimer);
         audioDiagRef.current.tickTimer = null;
@@ -1373,6 +1764,15 @@ export function useLiveDuplexVoice(
           // Ignore
         }
         micSourceRef.current = null;
+      }
+
+      if (pendingFallbackSinkRef.current) {
+        try {
+          pendingFallbackSinkRef.current.dispose();
+        } catch {
+          // Ignore
+        }
+        pendingFallbackSinkRef.current = null;
       }
 
       if (fallbackSinkRef.current) {
@@ -1414,6 +1814,7 @@ export function useLiveDuplexVoice(
       if (wsRef.current) {
         const sock = wsRef.current;
         wsRef.current = null;
+        appContextSyncRef.current?.reset();
         try {
           sock.onopen = null;
           sock.onmessage = null;
@@ -1477,6 +1878,7 @@ export function useLiveDuplexVoice(
     if (!mountedRef.current) return;
     setStatus('idle');
     voiceLevelChannel.set(0);
+    transcriptBatcherRef.current?.cancel();
     setCaption(null);
     setUserCaption(null);
     setAssistantCaption(null);
@@ -1497,6 +1899,7 @@ export function useLiveDuplexVoice(
     if (!mountedRef.current) return;
     setStatus('idle');
     voiceLevelChannel.set(0);
+    transcriptBatcherRef.current?.cancel();
     setCaption(null);
     setUserCaption(null);
     setAssistantCaption(null);
@@ -1742,6 +2145,7 @@ export function useLiveDuplexVoice(
       }
       setError(null);
       setErrorCode(null);
+      transcriptBatcherRef.current?.cancel();
       setCaption(null);
       setUserCaption(null);
       setAssistantCaption(null);
@@ -1803,10 +2207,11 @@ export function useLiveDuplexVoice(
 
       // First-boot awakening (`isBootstrapStart`) uses direct TCP/TLS WebSocket + unlocked WebAudio
       // playback so TUN/Fake-IP proxies never stall 4s on UDP STUN/ICE and greeting audio plays immediately.
+      const preferredTransport = resolvePreferredLiveTransport();
       const useWebRtcPrimary =
         !isSilentStart &&
         !isBootstrapStart &&
-        resolvePreferredLiveTransport() === 'webrtc' &&
+        preferredTransport === 'webrtc' &&
         typeof RTCPeerConnection === 'function';
       transportModeRef.current = useWebRtcPrimary ? 'webrtc' : 'websocket';
 
@@ -1852,29 +2257,6 @@ export function useLiveDuplexVoice(
         preOpenMicBufferRef.current.drainTo(trySendSocketChunk);
       };
 
-      const sendActiveDeliverableContext = () => {
-        const ready = getSpatialDeliverables().filter((d) =>
-          Boolean(d.previewUrl || d.html || d.document),
-        );
-        const cur = ready[ready.length - 1] ?? null;
-        if (cur) {
-          sendJsonSafe({
-            type: 'app.context',
-            active: true,
-            outputId: cur.outputId,
-            kind: cur.kind,
-            title: cur.title || cur.document?.title || t('managed.deliverable.fallbackAppTitle'),
-            cards: ready.map((d) => ({
-              outputId: d.outputId,
-              kind: d.kind,
-              title: d.title || d.document?.title || t('managed.deliverable.fallbackCardTitle'),
-            })),
-          });
-        } else {
-          sendJsonSafe({ type: 'app.context', active: false, cards: [] });
-        }
-      };
-
       const wsReadiness = new WebSocketReadinessTracker();
       wsReadinessRef.current = wsReadiness;
       let activeWsAttempt = 0;
@@ -1897,6 +2279,7 @@ export function useLiveDuplexVoice(
       };
 
       let fallbackActivated = false;
+      let micAcquisitionPending = !isSilentStart;
       let meterLoopStarted = false;
       let openLiveWebSocket!: (transportForAttempt: LiveVoiceTransportMode) => WebSocket;
 
@@ -2058,6 +2441,7 @@ export function useLiveDuplexVoice(
           const stalledAttempt = activeWsAttempt;
           if (stalledSock) {
             wsRef.current = null;
+            appContextSyncRef.current?.reset();
             try {
               stalledSock.onopen = null;
               stalledSock.onmessage = null;
@@ -2179,7 +2563,10 @@ export function useLiveDuplexVoice(
         }
 
         const stream = mediaStreamRef.current;
-        if (!AudioCtxCtor || (!stream && !bootstrapActiveRef.current)) {
+        if (
+          !AudioCtxCtor ||
+          (!micAcquisitionPending && (!stream && !bootstrapActiveRef.current))
+        ) {
           reportTerminalTransportError(
             'webaudio_unavailable',
             'WebAudio fallback is unavailable in this environment.',
@@ -2237,7 +2624,12 @@ export function useLiveDuplexVoice(
         const sink = new LoopbackWebRtcPcmSink({
           audioCtx: ctx,
           initialVolume: readPersistedLiveVoiceVolume(),
-          onPlaybackActiveChange: handlePlaybackActiveTransition,
+          onPlaybackActiveChange: (active) => {
+            if (active) {
+              ensureVocalMeterStarted();
+            }
+            handlePlaybackActiveTransition(active);
+          },
           onPlaybackBlockedChange: (blocked, err) => {
             if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
             if (!blocked && fallbackSinkRef.current !== null && fallbackSinkRef.current !== sink) {
@@ -2258,7 +2650,11 @@ export function useLiveDuplexVoice(
             }
           },
         });
+        pendingFallbackSinkRef.current = sink;
         const route = await sink.init();
+        if (pendingFallbackSinkRef.current === sink) {
+          pendingFallbackSinkRef.current = null;
+        }
         if (startEpochRef.current !== myEpoch || !mountedRef.current) {
           sink.dispose();
           return;
@@ -2287,6 +2683,7 @@ export function useLiveDuplexVoice(
         if (wsRef.current) {
           const prevSock = wsRef.current;
           wsRef.current = null;
+          appContextSyncRef.current?.reset();
           try {
             prevSock.onopen = null;
             prevSock.onmessage = null;
@@ -2317,6 +2714,7 @@ export function useLiveDuplexVoice(
         const nextWs = new WebSocket(wsUrl);
         nextWs.binaryType = 'arraybuffer';
         wsRef.current = nextWs;
+        appContextSyncRef.current?.reset();
         const attempt = wsReadiness.beginAttempt();
         activeWsAttempt = attempt;
         supervisor.beginWsOpenDeadline();
@@ -2360,6 +2758,7 @@ export function useLiveDuplexVoice(
               audioBase64: queuedWav,
             });
           }
+          appContextSyncRef.current?.reset();
           sendActiveDeliverableContext();
         };
 
@@ -2543,6 +2942,7 @@ export function useLiveDuplexVoice(
               }
             }
             const now = Date.now();
+            transcriptBatcherRef.current?.flush();
             if (now - lastBargeInAppliedAtRef.current >= 250) {
               lastBargeInAppliedAtRef.current = now;
               audioDiagRef.current.bargeInCount += 1;
@@ -2561,8 +2961,9 @@ export function useLiveDuplexVoice(
             const rawInput = typeof msg.text === 'string' ? msg.text : '';
             const isFinal = Boolean(msg.final);
             const cleanFull = normalizeLiveSpeechTranscript(rawInput);
+            let clearCompletedPrevAssistant = false;
             if (cleanFull) {
-              const clearCompletedPrevAssistant = assistantTurnFinalRef.current;
+              clearCompletedPrevAssistant = assistantTurnFinalRef.current;
               if (clearCompletedPrevAssistant) {
                 assistantTurnFinalRef.current = false;
                 assistantTranscriptStateRef.current = {
@@ -2571,16 +2972,18 @@ export function useLiveDuplexVoice(
                   turnFinal: false,
                 };
               }
-              const now = Date.now();
-              setTurnTranscript((prev) => ({
-                userText: cleanFull,
-                assistantText: clearCompletedPrevAssistant ? '' : (prev?.assistantText ?? ''),
-                updatedAt: now,
-              }));
             }
             const text = formatRollingLiveCaption(rawInput);
-            if (text) {
-              updateUserCaption(text, isFinal);
+            if (cleanFull || text) {
+              transcriptBatcherRef.current?.enqueueInput({
+                userText: cleanFull || undefined,
+                clearAssistantText: clearCompletedPrevAssistant,
+                captionText: text || undefined,
+                isFinal,
+                updatedAt: Date.now(),
+              });
+            } else if (isFinal) {
+              transcriptBatcherRef.current?.flush();
             }
             if (isFinal && cleanFull && bootstrapActiveRef.current) {
               const stripped = cleanFull.replace(/[\s\p{P}]/gu, '');
@@ -2608,20 +3011,15 @@ export function useLiveDuplexVoice(
               );
             assistantTranscriptStateRef.current = nextState;
             assistantTurnFinalRef.current = isFinal;
-            if (turnAssistantText) {
-              const now = Date.now();
-              setTurnTranscript((prev) => ({
-                userText: prev?.userText ?? '',
-                assistantText: turnAssistantText,
-                updatedAt: now,
-              }));
-            }
             // Keep full multi-sentence turn intact (900 display units ≈ ~500 CJK chars) so
             // LiveSubtitleOverlay rolls smoothly line-by-line instead of abruptly erasing earlier words.
-            if (captionText) {
-              updateAssistantCaption('assistant', captionText, isFinal);
-            } else if (isFinal) {
-              finalizeAssistantCaption();
+            if (turnAssistantText || captionText || isFinal) {
+              transcriptBatcherRef.current?.enqueueOutput({
+                assistantText: turnAssistantText || undefined,
+                captionText: captionText || undefined,
+                isFinal,
+                updatedAt: Date.now(),
+              });
             }
             if (isFinal && bootstrapActiveRef.current) {
               setBootstrapSignal((prev) => ({
@@ -2765,30 +3163,6 @@ export function useLiveDuplexVoice(
               setLiveCanvasActivity({ phase: 'idle' });
             }
             const now = Date.now();
-            // Plan B unification: interactive HTML apps published via Live Voice open directly
-            // in the dedicated Artifact Workbench overlay (with Agent Cursor showing live build
-            // progress), rather than spawning dark legacy Niri spatial deliverable cards.
-            if (kind !== 'html') {
-              upsertSpatialDeliverableFromLiveOutput({
-                outputId,
-                ...(kind ? { kind } : {}),
-                ...(title ? { title } : {}),
-                ...(fullText ? { text: fullText } : {}),
-                ...(deltaText ? { delta: deltaText } : {}),
-                ...(htmlDoc ? { html: htmlDoc } : {}),
-                ...(previewUrl ? { previewUrl } : {}),
-                ...(outputStatus ? { status: outputStatus } : {}),
-                ...(outputPhase ? { phase: outputPhase } : {}),
-                ...(outputMilestone ? { milestone: outputMilestone } : {}),
-                ...(outputCharsReceived !== undefined ? { charsReceived: outputCharsReceived } : {}),
-                ...(outputAttempt !== undefined ? { attempt: outputAttempt } : {}),
-                ...(outputSources.length > 0 ? { sources: outputSources } : {}),
-                final: isFinal,
-                sessionId,
-                ...(savedOutputPath ? { savedOutputPath } : {}),
-                updatedAt: now,
-              });
-            }
             liveOutputBatcherRef.current?.enqueue({
               outputId,
               kind,
@@ -2798,7 +3172,13 @@ export function useLiveDuplexVoice(
               htmlDoc,
               previewUrl,
               outputStatus,
+              ...(outputPhase ? { phase: outputPhase } : {}),
+              ...(outputMilestone ? { milestone: outputMilestone } : {}),
+              ...(outputCharsReceived !== undefined ? { charsReceived: outputCharsReceived } : {}),
+              ...(outputAttempt !== undefined ? { attempt: outputAttempt } : {}),
+              ...(outputSources.length > 0 ? { sources: outputSources } : {}),
               final: isFinal,
+              sessionId,
               savedOutputPath,
               updatedAt: now,
             });
@@ -2850,6 +3230,7 @@ export function useLiveDuplexVoice(
               typeof msg.summary === 'string' ? msg.summary : '',
             );
             if (summary) {
+              transcriptBatcherRef.current?.flush();
               updateAssistantCaption('milestone', summary, true);
             }
             return;
@@ -2934,6 +3315,7 @@ export function useLiveDuplexVoice(
             return;
           }
           wsRef.current = null;
+          appContextSyncRef.current?.reset();
           const closeReason = ev.reason || `Live voice disconnected (${ev.code})`;
           const outcome = supervisor.handleWebSocketDisconnect({
             code: ev.code,
@@ -2976,12 +3358,21 @@ export function useLiveDuplexVoice(
         return;
       }
 
-      // In first-boot awakening (`isBootstrapStart`), initialize speaker playback + vocal RMS meter
-      // immediately at t=0ms BEFORE awaiting `getUserMedia` so the greeting plays out loud and the
-      // Spirit Orb pulses with voice energy even while a browser mic permission prompt is open.
-      if (isBootstrapStart && !useWebRtcPrimary) {
-        ensureVocalMeterStarted();
-        void activateWebSocketFallback('bootstrap_immediate_output', false);
+      if (!useWebRtcPrimary) {
+        if (isBootstrapStart) {
+          // In first-boot awakening (`isBootstrapStart`), initialize speaker playback + vocal RMS meter
+          // immediately at t=0ms BEFORE awaiting `getUserMedia` so the greeting plays out loud and the
+          // Spirit Orb pulses with voice energy even while a browser mic permission prompt is open.
+          ensureVocalMeterStarted();
+          void activateWebSocketFallback('bootstrap_immediate_output', false);
+        } else if (AudioCtxCtor) {
+          // On standard WebSocket starts, initialize the speaker output sink immediately in parallel
+          // with previous AudioContext teardown and `getUserMedia()` so first audio drains without waiting.
+          void activateWebSocketFallback(
+            preferredTransport === 'websocket' ? 'preferred_websocket' : 'webrtc_unsupported',
+            false,
+          );
+        }
       }
 
       // Wait briefly for any previous AudioContext.close() to settle before calling getUserMedia()
@@ -3044,6 +3435,8 @@ export function useLiveDuplexVoice(
         setErrorCode(nextCode);
         setError(resolveLiveVoiceErrorMessage(nextCode));
         return;
+      } finally {
+        micAcquisitionPending = false;
       }
 
       if (
@@ -3233,6 +3626,7 @@ export function useLiveDuplexVoice(
               remoteSpeakingRef.current = false;
               handlePlaybackActiveTransition(false);
             }
+            transcriptBatcherRef.current?.flush();
             if (now - lastBargeInAppliedAtRef.current >= 250) {
               lastBargeInAppliedAtRef.current = now;
               audioDiagRef.current.bargeInCount += 1;
@@ -3324,7 +3718,7 @@ export function useLiveDuplexVoice(
         await finishWebSocketStartup(
           useWebRtcPrimary
             ? 'early_ws_retry_fallback'
-            : resolvePreferredLiveTransport() === 'websocket'
+            : preferredTransport === 'websocket'
               ? 'preferred_websocket'
               : 'webrtc_unsupported',
         );
@@ -3345,6 +3739,7 @@ export function useLiveDuplexVoice(
       preferredModel,
       releaseAllResources,
       sampleCurrentSpeakerRms,
+      sendActiveDeliverableContext,
       sendClientAudioDiag,
       sessionId,
       status,
@@ -3358,34 +3753,7 @@ export function useLiveDuplexVoice(
   // Keep active Live Voice socket synced with open Spatial Canvas interactive apps & live app events
   useEffect(() => {
     const syncContext = () => {
-      const sock = wsRef.current;
-      if (!sock || sock.readyState !== WebSocket.OPEN) return;
-      const ready = getSpatialDeliverables().filter((d) =>
-        Boolean(d.previewUrl || d.html || d.document),
-      );
-      const cur = ready[ready.length - 1] ?? null;
-      try {
-        if (cur) {
-          sock.send(
-            JSON.stringify({
-              type: 'app.context',
-              active: true,
-              outputId: cur.outputId,
-              kind: cur.kind,
-              title: cur.title || cur.document?.title || t('managed.deliverable.fallbackAppTitle'),
-              cards: ready.map((d) => ({
-                outputId: d.outputId,
-                kind: d.kind,
-                title: d.title || d.document?.title || t('managed.deliverable.fallbackCardTitle'),
-              })),
-            }),
-          );
-        } else {
-          sock.send(JSON.stringify({ type: 'app.context', active: false, cards: [] }));
-        }
-      } catch {
-        // Ignore send race
-      }
+      sendActiveDeliverableContext();
     };
     const unsubDeliverable = subscribeSpatialDeliverable(syncContext);
     const unsubAppEvents = subscribeSpatialAppEvents((ev) => {
@@ -3419,7 +3787,7 @@ export function useLiveDuplexVoice(
       unsubAppEvents();
       unsubCancel();
     };
-  }, []);
+  }, [sendActiveDeliverableContext]);
 
   const setPreferredModel = useCallback(
     (nextModel: PreferredLiveVoiceModel) => {

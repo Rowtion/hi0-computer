@@ -6,6 +6,7 @@ import {
   DEFAULT_CONNECTOR_HTTP_TIMEOUT_MS,
   fetchWithConnectorTimeout,
 } from './connector-http.js';
+import { reportConnectorError, type ConnectorErrorReporter } from './connector-telemetry.js';
 import type {
   ConnectorApprovalPolicy,
   HostConnectorVault,
@@ -143,6 +144,7 @@ export interface SlackSocketConnectorOptions {
   wsHandshakeTimeoutMs?: number;
   randomFn?: () => number;
   createWebSocket?: (url: string) => WebSocket;
+  onError?: ConnectorErrorReporter;
 }
 
 function addBoundedKey(set: Set<string>, key: string): boolean {
@@ -179,6 +181,7 @@ export class SlackSocketConnector {
   private readonly wsHandshakeTimeoutMs: number;
   private readonly randomFn: () => number;
   private readonly createWebSocket: (url: string) => WebSocket;
+  private readonly onError?: ConnectorErrorReporter;
 
   private ws: WebSocket | null = null;
   private connectingSocket: WebSocket | null = null;
@@ -215,6 +218,25 @@ export class SlackSocketConnector {
     );
     this.randomFn = options.randomFn ?? Math.random;
     this.createWebSocket = options.createWebSocket ?? ((url) => new WebSocket(url));
+    this.onError = options.onError;
+  }
+
+  private reportError(
+    operation: string,
+    err: unknown,
+    fallbackCode: string,
+    options?: { isDispatch?: boolean; fatal?: boolean },
+  ): void {
+    reportConnectorError({
+      vault: this.vault,
+      connector: 'slack',
+      operation,
+      err,
+      fallbackCode,
+      isDispatch: options?.isDispatch,
+      fatal: options?.fatal,
+      onError: this.onError,
+    });
   }
 
   setEndpoints(endpoints: { slackApiBase?: string }): void {
@@ -342,7 +364,11 @@ export class SlackSocketConnector {
 
     // Best-effort auth.test so we know our own botUserId for self-message filtering
     if (!this.vault.getPublicSnapshot().slack.botUserId) {
-      await this.verifyBotIdentity(signal).catch(() => undefined);
+      await this.verifyBotIdentity(signal).catch((err) => {
+        if (!signal?.aborted) {
+          this.reportError('auth.verify', err, 'SLACK_VERIFY_FAILED');
+        }
+      });
     }
     if (this.closing || this.connectionGeneration !== myGen) {
       throw new ConnectorHttpError(
@@ -425,6 +451,7 @@ export class SlackSocketConnector {
             `Slack Socket Mode WebSocket handshake timed out after ${this.wsHandshakeTimeoutMs}ms.`,
           ),
         );
+        this.reportError('socket.handshake', timeoutErr, 'SLACK_WS_HANDSHAKE_TIMEOUT');
         if (!this.closing && this.autoReconnect && this.vault.getPublicSnapshot().slack.connected) {
           this.scheduleReconnect(timeoutErr);
         }
@@ -456,6 +483,7 @@ export class SlackSocketConnector {
         this.ws = socket;
         this.reconnectAttempts = 0;
         this.vault.setRuntimeSlackSocketConnected(true);
+        this.vault.clearRuntimeConsecutiveErrors('slack');
         resolve();
       };
 
@@ -474,6 +502,7 @@ export class SlackSocketConnector {
           return;
         }
         // Post-open socket error: keep listener persistent so Node never throws an uncaught error event.
+        this.reportError('socket.error', redactedErr, 'SLACK_WS_ERROR');
         if (this.ws === socket && socket.readyState !== WebSocket.OPEN) {
           this.vault.setRuntimeSlackSocketConnected(false);
         }
@@ -551,10 +580,21 @@ export class SlackSocketConnector {
         return;
       }
       void this.connectSocketMode().catch((connectErr) => {
+        this.reportError('socket.reconnect', connectErr, 'SLACK_RECONNECT_FAILED', {
+          fatal: isPermanentSlackAuthError(connectErr),
+        });
         this.scheduleReconnect(connectErr);
       });
     }, delayMs);
     this.reconnectTimer.unref?.();
+  }
+
+  private handleSocketAckError(socket: WebSocket, err: unknown): void {
+    this.reportError('socket.ack', err, 'SLACK_WS_ACK_FAILED');
+    if (this.ws === socket) {
+      this.vault.setRuntimeSlackSocketConnected(false);
+    }
+    this.scheduleReconnect(err);
   }
 
   private handleSocketFrame(socket: WebSocket, rawText: string): void {
@@ -570,7 +610,16 @@ export class SlackSocketConnector {
     // 1. Immediately ACK every frame carrying an `envelope_id` before any async dispatch!
     const envelopeId = typeof frame.envelope_id === 'string' ? frame.envelope_id.trim() : '';
     if (envelopeId && socket.readyState === WebSocket.OPEN) {
-      socket.send(JSON.stringify({ envelope_id: envelopeId }));
+      try {
+        socket.send(JSON.stringify({ envelope_id: envelopeId }), (sendErr) => {
+          if (sendErr) {
+            this.handleSocketAckError(socket, sendErr);
+          }
+        });
+      } catch (sendErr) {
+        this.handleSocketAckError(socket, sendErr);
+        return;
+      }
     }
 
     // 2. Handle Slack graceful rotation disconnect request
@@ -679,13 +728,18 @@ export class SlackSocketConnector {
         }),
     };
 
-    void this.dispatchInboundTask(task);
+    void this.dispatchInboundTask(task, dedupEventKey);
   }
 
-  private async dispatchInboundTask(task: SlackInboundTask): Promise<void> {
+  private async dispatchInboundTask(
+    task: SlackInboundTask,
+    dedupEventKey: string,
+  ): Promise<void> {
     if (!this.onInboundTask) return;
+    let handoffCompleted = false;
     try {
       const res = await this.onInboundTask(task);
+      handoffCompleted = true;
       const autoReply =
         typeof res === 'string'
           ? res.trim()
@@ -699,8 +753,17 @@ export class SlackSocketConnector {
           text: autoReply,
         });
       }
-    } catch {
-      // Never crash WebSocket loop on downstream task error
+    } catch (err) {
+      if (!handoffCompleted) {
+        this.seenEnvelopeIds.delete(task.envelopeId);
+        this.seenEventKeys.delete(dedupEventKey);
+      }
+      this.reportError(
+        handoffCompleted ? 'dispatch.reply' : 'dispatch.inbound',
+        err,
+        handoffCompleted ? 'SLACK_REPLY_FAILED' : 'SLACK_DISPATCH_FAILED',
+        { isDispatch: true },
+      );
     }
   }
 

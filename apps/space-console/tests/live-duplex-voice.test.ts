@@ -5963,3 +5963,1587 @@ test('useLiveDuplexVoice early retry before getUserMedia synchronizes websocket 
       prevCancelAnimationFrame;
   }
 });
+
+test('useLiveDuplexVoice starts speaker sink in parallel with closing AudioContext and getUserMedia on standard WebSocket starts, drains audio early, deduplicates sink, and disposes cleanly on mic denial', async () => {
+  const { I18nProvider } = await import('../src/i18n');
+  const { useLiveDuplexVoice } = await import('../src/managed-agent/useLiveDuplexVoice');
+
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const prevNavigator = (globalThis as { navigator?: unknown }).navigator;
+  const prevWebSocket = (globalThis as { WebSocket?: unknown }).WebSocket;
+  const prevRtcPeerConnection = (globalThis as { RTCPeerConnection?: unknown }).RTCPeerConnection;
+  const prevDocument = (globalThis as { document?: unknown }).document;
+  const prevAudioWorkletNode = (globalThis as { AudioWorkletNode?: unknown }).AudioWorkletNode;
+  const prevCancelAnimationFrame = (globalThis as { cancelAnimationFrame?: unknown })
+    .cancelAnimationFrame;
+
+  const createDeferred = <T,>() => {
+    let resolve!: (value: T) => void;
+    let reject!: (err: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+
+  const waitFor = async (predicate: () => boolean, timeoutMs = 4_000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate()) {
+      if (Date.now() > deadline) {
+        throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
+      }
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  };
+
+  interface FakeWorkletNodeRecord {
+    disconnected: boolean;
+    messages: unknown[];
+    port: {
+      onmessage: ((ev: MessageEvent<{ type?: string; playing?: boolean }>) => void) | null;
+      postMessage: (msg: unknown) => void;
+    };
+  }
+
+  interface FakePcRecord {
+    closed: boolean;
+    connectionState: string;
+    iceConnectionState: string;
+  }
+
+  interface FakeAudioCtxRecord {
+    state: AudioContextState;
+    closed: boolean;
+    addModuleCalls: number;
+    mediaStreamSources: MediaStream[];
+  }
+
+  const activeHooks: Array<ReturnType<typeof useLiveDuplexVoice>> = [];
+
+  const setupHarness = (opts?: {
+    search?: string;
+    deferAddModule?: boolean;
+    deferCloseCtx?: boolean;
+    completeLoopback?: boolean;
+  }) => {
+    const events: string[] = [];
+    const sockets: Array<{
+      url: string;
+      readyState: number;
+      sent: unknown[];
+      simulateOpen: () => void;
+      simulateBinaryMessage: (buf: ArrayBuffer) => void;
+      getAudioDiags: () => Array<{ stage: string; detail?: string; atMs: number }>;
+    }> = [];
+    const audioContexts: FakeAudioCtxRecord[] = [];
+    const workletNodes: FakeWorkletNodeRecord[] = [];
+    const rtcPeerConnections: FakePcRecord[] = [];
+    let rafCalls = 0;
+    let getUserMediaCalls = 0;
+    let getUserMediaDeferred = createDeferred<MediaStream>();
+    let addModuleDeferred = createDeferred<void>();
+    let closeCtxDeferred = createDeferred<void>();
+    const diagEvents: Array<{ stage: string; detail?: string; atMs: number }> = [];
+
+    class FakeWebSocket {
+      static readonly CONNECTING = 0;
+      static readonly OPEN = 1;
+      static readonly CLOSING = 2;
+      static readonly CLOSED = 3;
+
+      url: string;
+      binaryType = 'blob';
+      readyState = FakeWebSocket.CONNECTING;
+      bufferedAmount = 0;
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onclose: (() => void) | null = null;
+      sent: unknown[] = [];
+
+      constructor(url: string) {
+        this.url = url;
+        sockets.push(this);
+      }
+
+      send(data: unknown) {
+        this.sent.push(data);
+        if (typeof data === 'string') {
+          try {
+            const parsed = JSON.parse(data) as { type?: string; stage?: string; detail?: string };
+            if (parsed.type === 'client.audio_diag' && typeof parsed.stage === 'string') {
+              diagEvents.push({
+                stage: parsed.stage,
+                detail: parsed.detail,
+                atMs: performance.now(),
+              });
+            }
+          } catch {
+            // Ignore non-JSON
+          }
+        }
+      }
+
+      close() {
+        this.readyState = FakeWebSocket.CLOSED;
+      }
+
+      simulateOpen() {
+        this.readyState = FakeWebSocket.OPEN;
+        this.onopen?.();
+      }
+
+      simulateBinaryMessage(buf: ArrayBuffer) {
+        this.onmessage?.({ data: buf } as MessageEvent);
+      }
+
+      getAudioDiags() {
+        return diagEvents;
+      }
+    }
+
+    class FakeAudioWorkletNode {
+      readonly record: FakeWorkletNodeRecord;
+      readonly port: FakeWorkletNodeRecord['port'];
+
+      constructor() {
+        const messages: unknown[] = [];
+        const port: FakeWorkletNodeRecord['port'] = {
+          onmessage: null,
+          postMessage: (msg: unknown) => {
+            messages.push(msg);
+          },
+        };
+        this.port = port;
+        this.record = {
+          disconnected: false,
+          messages,
+          port,
+        };
+        workletNodes.push(this.record);
+      }
+
+      connect() {
+        return undefined;
+      }
+
+      disconnect() {
+        this.record.disconnected = true;
+      }
+    }
+
+    class FakeAudioContext {
+      sampleRate = 48_000;
+      currentTime = 1.0;
+      destination = {};
+      onstatechange: (() => void) | null = null;
+      readonly record: FakeAudioCtxRecord;
+      readonly audioWorklet: { addModule: (url: string) => Promise<void> };
+
+      constructor() {
+        const rec: FakeAudioCtxRecord = {
+          state: 'running',
+          closed: false,
+          addModuleCalls: 0,
+          mediaStreamSources: [],
+        };
+        this.record = rec;
+        audioContexts.push(rec);
+        this.audioWorklet = {
+          addModule: (url: string) => {
+            if (url.includes('live-pcm-player')) {
+              rec.addModuleCalls += 1;
+              events.push('sink_addModule_called');
+              if (opts?.deferAddModule) {
+                return addModuleDeferred.promise;
+              }
+            }
+            return Promise.resolve();
+          },
+        };
+      }
+
+      get state(): AudioContextState {
+        return this.record.state;
+      }
+
+      resume() {
+        if (this.record.state !== 'closed') {
+          this.record.state = 'running';
+        }
+        return Promise.resolve();
+      }
+
+      close() {
+        this.record.state = 'closed';
+        this.record.closed = true;
+        if (opts?.deferCloseCtx) {
+          events.push('ctx_close_started');
+          return closeCtxDeferred.promise;
+        }
+        return Promise.resolve();
+      }
+
+      createGain() {
+        return {
+          gain: {
+            value: 1,
+            setValueAtTime: () => undefined,
+            setTargetAtTime: () => undefined,
+            linearRampToValueAtTime: () => undefined,
+            exponentialRampToValueAtTime: () => undefined,
+          },
+          connect: () => undefined,
+          disconnect: () => undefined,
+        };
+      }
+
+      createAnalyser() {
+        return {
+          fftSize: 256,
+          smoothingTimeConstant: 0.5,
+          connect: () => undefined,
+          disconnect: () => undefined,
+          getFloatTimeDomainData: () => undefined,
+        };
+      }
+
+      createMediaStreamSource(stream: MediaStream) {
+        this.record.mediaStreamSources.push(stream);
+        return {
+          connect: () => undefined,
+          disconnect: () => undefined,
+        };
+      }
+
+      createScriptProcessor() {
+        return {
+          onaudioprocess: null,
+          connect: () => undefined,
+          disconnect: () => undefined,
+        };
+      }
+
+      createMediaStreamDestination() {
+        const fakeTrack = { kind: 'audio', stop: () => undefined };
+        return {
+          stream: {
+            getTracks: () => [fakeTrack],
+            getAudioTracks: () => [fakeTrack],
+          },
+          connect: () => undefined,
+          disconnect: () => undefined,
+        };
+      }
+
+      createBuffer(channels: number, length: number, sampleRate: number) {
+        const data = new Float32Array(length);
+        return {
+          numberOfChannels: channels,
+          length,
+          sampleRate,
+          duration: length / sampleRate,
+          getChannelData: () => data,
+        };
+      }
+
+      createBufferSource() {
+        return {
+          buffer: null,
+          onended: null,
+          connect: () => undefined,
+          disconnect: () => undefined,
+          start: () => undefined,
+          stop: () => undefined,
+        };
+      }
+
+      createOscillator() {
+        return {
+          type: 'sine',
+          frequency: { setValueAtTime: () => undefined, exponentialRampToValueAtTime: () => undefined },
+          connect: () => undefined,
+          start: () => undefined,
+          stop: () => undefined,
+        };
+      }
+    }
+
+    const pcInstances: FakeRTCPeerConnection[] = [];
+    class FakeRTCPeerConnection {
+      readonly record: FakePcRecord;
+      localDescription: RTCSessionDescriptionInit | null = null;
+      remoteDescription: RTCSessionDescriptionInit | null = null;
+      onicecandidate: ((ev: RTCPeerConnectionIceEvent) => void) | null = null;
+      ontrack: ((ev: RTCTrackEvent) => void) | null = null;
+      oniceconnectionstatechange: (() => void) | null = null;
+      onconnectionstatechange: (() => void) | null = null;
+      private addedTrack: MediaStreamTrack | null = null;
+      private addedStream: MediaStream | null = null;
+
+      constructor() {
+        this.record = {
+          closed: false,
+          connectionState: 'new',
+          iceConnectionState: 'new',
+        };
+        rtcPeerConnections.push(this.record);
+        pcInstances.push(this);
+      }
+
+      get connectionState() {
+        return this.record.connectionState;
+      }
+      get iceConnectionState() {
+        return this.record.iceConnectionState;
+      }
+
+      addTrack(track: MediaStreamTrack, stream: MediaStream) {
+        this.addedTrack = track;
+        this.addedStream = stream;
+        return {};
+      }
+      addTransceiver() {
+        return {};
+      }
+      createDataChannel(label: string) {
+        return {
+          label,
+          readyState: 'connecting',
+          onopen: null,
+          onmessage: null,
+          onerror: null,
+          onclose: null,
+          send: () => undefined,
+          close: () => undefined,
+        };
+      }
+      async createOffer() {
+        return { type: 'offer' as const, sdp: 'v=0\r\n' };
+      }
+      async createAnswer() {
+        return { type: 'answer' as const, sdp: 'v=0\r\n' };
+      }
+      async setLocalDescription(desc: RTCSessionDescriptionInit) {
+        this.localDescription = desc;
+      }
+      async setRemoteDescription(desc: RTCSessionDescriptionInit) {
+        this.remoteDescription = desc;
+        if (opts?.completeLoopback && desc.type === 'answer') {
+          const peer = pcInstances[pcInstances.length - 1];
+          queueMicrotask(() => {
+            if (this.record.closed || peer?.record.closed) return;
+            this.record.iceConnectionState = 'connected';
+            this.record.connectionState = 'connected';
+            if (peer) {
+              peer.record.iceConnectionState = 'connected';
+              peer.record.connectionState = 'connected';
+              peer.ontrack?.({
+                track: this.addedTrack ?? ({ kind: 'audio' } as MediaStreamTrack),
+                streams: this.addedStream ? [this.addedStream] : [],
+              } as unknown as RTCTrackEvent);
+              peer.oniceconnectionstatechange?.();
+            }
+            this.oniceconnectionstatechange?.();
+          });
+        }
+      }
+      async addIceCandidate() {
+        return undefined;
+      }
+      close() {
+        this.record.closed = true;
+        this.record.connectionState = 'closed';
+        this.record.iceConnectionState = 'closed';
+      }
+    }
+
+    const storage = new Map<string, string>();
+    const fakeLocalStorage = {
+      getItem: (k: string) => storage.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        storage.set(k, v);
+      },
+      removeItem: (k: string) => {
+        storage.delete(k);
+      },
+    };
+
+    (globalThis as { WebSocket?: unknown }).WebSocket = FakeWebSocket;
+    (globalThis as { RTCPeerConnection?: unknown }).RTCPeerConnection = FakeRTCPeerConnection;
+    (globalThis as { AudioWorkletNode?: unknown }).AudioWorkletNode = FakeAudioWorkletNode;
+    (globalThis as { document?: unknown }).document = {
+      body: { appendChild: () => undefined },
+      createElement: () => ({
+        autoplay: false,
+        playsInline: false,
+        muted: false,
+        volume: 1,
+        srcObject: null,
+        style: {},
+        setAttribute: () => undefined,
+        addEventListener: () => undefined,
+        removeEventListener: () => undefined,
+        play: () => Promise.resolve(),
+        pause: () => undefined,
+        remove: () => undefined,
+      }),
+    };
+    const fakeCancelRaf = () => undefined;
+    (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame = fakeCancelRaf;
+    (globalThis as { window?: unknown }).window = {
+      location: { origin: 'http://127.0.0.1:17788', search: opts?.search ?? '' },
+      localStorage: fakeLocalStorage,
+      AudioContext: FakeAudioContext,
+      requestAnimationFrame: () => {
+        rafCalls += 1;
+        return rafCalls;
+      },
+      cancelAnimationFrame: fakeCancelRaf,
+    };
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      writable: true,
+      value: {
+        mediaDevices: {
+          getUserMedia: () => {
+            getUserMediaCalls += 1;
+            events.push('getUserMedia_called');
+            return getUserMediaDeferred.promise;
+          },
+          addEventListener: () => undefined,
+          removeEventListener: () => undefined,
+        },
+      },
+    });
+
+    let capturedHook: ReturnType<typeof useLiveDuplexVoice> | null = null;
+    function Harness() {
+      capturedHook = useLiveDuplexVoice({ sessionId: 'msess_parallel_sink', configured: true });
+      return null;
+    }
+    renderToStaticMarkup(React.createElement(I18nProvider, null, React.createElement(Harness)));
+    assert.ok(capturedHook, 'useLiveDuplexVoice harness must capture hook result');
+    activeHooks.push(capturedHook);
+
+    const createMockStream = () => {
+      let stopped = false;
+      const track = {
+        kind: 'audio',
+        enabled: true,
+        readyState: 'live',
+        onended: null as (() => void) | null,
+        stop: () => {
+          stopped = true;
+          track.readyState = 'ended';
+        },
+      };
+      const stream = {
+        getTracks: () => [track],
+        getAudioTracks: () => [track],
+      } as unknown as MediaStream;
+      return { stream, isStopped: () => stopped };
+    };
+
+    return {
+      hook: capturedHook as ReturnType<typeof useLiveDuplexVoice>,
+      events,
+      sockets,
+      audioContexts,
+      workletNodes,
+      rtcPeerConnections,
+      diagEvents,
+      getRafCalls: () => rafCalls,
+      getUserMediaCalls: () => getUserMediaCalls,
+      resolveMic: (s: MediaStream) => {
+        events.push('getUserMedia_resolved');
+        getUserMediaDeferred.resolve(s);
+      },
+      rejectMic: (err: unknown) => {
+        events.push('getUserMedia_rejected');
+        getUserMediaDeferred.reject(err);
+      },
+      resolveAddModule: () => addModuleDeferred.resolve(),
+      resolveCloseCtx: () => closeCtxDeferred.resolve(),
+      resetMicDeferred: () => {
+        getUserMediaDeferred = createDeferred<MediaStream>();
+      },
+      createMockStream,
+    };
+  };
+
+  try {
+    // 1. Standard WebSocket start runs LoopbackWebRtcPcmSink.init() BEFORE closingAudioCtxPromiseRef and getUserMedia settle,
+    //    drains server audio early while mic acquisition is pending, starts vocal meter on active playback,
+    //    and reuses the same sink when getUserMedia resolves.
+    {
+      const env = setupHarness({ completeLoopback: true, deferCloseCtx: true });
+      // Seed a previous session with a pending close so closingAudioCtxPromiseRef is non-null on restart
+      const firstStart = env.hook.start();
+      const firstMic = env.createMockStream();
+      env.resolveMic(firstMic.stream);
+      await firstStart;
+      env.hook.stop(); // Schedules stop chime & closingAudioCtxRef
+
+      // Reset deferred mic for the second standard WebSocket start
+      env.resetMicDeferred();
+      env.events.length = 0;
+      env.diagEvents.length = 0;
+      const prevAddModules = env.audioContexts.reduce((n, c) => n + c.addModuleCalls, 0);
+      const prevWorklets = env.workletNodes.length;
+      const prevPcs = env.rtcPeerConnections.length;
+      const prevRafs = env.getRafCalls();
+
+      const startAtMs = performance.now();
+      const startPromise = env.hook.start();
+
+      // Sink init MUST begin BEFORE closingAudioCtxPromiseRef resolves and BEFORE getUserMedia is even called
+      await waitFor(
+        () => env.audioContexts.reduce((n, c) => n + c.addModuleCalls, 0) === prevAddModules + 1,
+        1_000,
+      );
+      assert.equal(
+        env.events.indexOf('sink_addModule_called') >= 0,
+        true,
+        'LoopbackWebRtcPcmSink.init() must start immediately on standard WebSocket start',
+      );
+      assert.equal(
+        env.events.includes('getUserMedia_called'),
+        false,
+        'LoopbackWebRtcPcmSink.init() must start before closingAudioCtxPromiseRef finishes and before getUserMedia is called',
+      );
+
+      // Open the new WebSocket and let the speaker sink finish while getUserMedia is still pending
+      const ws = env.sockets[env.sockets.length - 1]!;
+      ws.simulateOpen();
+
+      await waitFor(
+        () => env.diagEvents.some((d) => d.stage === 'fallback_init'),
+        1_500,
+      );
+      const fallbackInitDiag = env.diagEvents.find((d) => d.stage === 'fallback_init')!;
+      assert.match(fallbackInitDiag.detail ?? '', /reason=preferred_websocket/);
+      assert.equal(
+        env.getRafCalls(),
+        prevRafs,
+        'Vocal meter must NOT start before active audio playback or microphone capture is ready',
+      );
+
+      // Incoming server PCM drains immediately before getUserMedia settles
+      const pcmChunk = new Int16Array([1600, -1600, 2000, -2000, 1200, -1200]).buffer;
+      ws.simulateBinaryMessage(pcmChunk);
+      await waitFor(
+        () => env.diagEvents.some((d) => d.stage === 'first_audio_out'),
+        1_000,
+      );
+      const firstAudioDiag = env.diagEvents.find((d) => d.stage === 'first_audio_out')!;
+      const workletNode = env.workletNodes[prevWorklets];
+      assert.ok(workletNode, 'AudioWorkletNode must be created for the parallel speaker sink');
+      assert.ok(
+        workletNode.messages.some((m) => (m as { type?: string })?.type === 'pcm'),
+        'Server PCM chunk must drain into AudioWorkletNode without waiting for getUserMedia',
+      );
+
+      // Active playback starts vocal meter immediately
+      workletNode.port.onmessage?.({ data: { type: 'state', playing: true } } as MessageEvent<{
+        type?: string;
+        playing?: boolean;
+      }>);
+      assert.ok(
+        env.getRafCalls() > prevRafs,
+        'Vocal meter must start once active audio playback begins',
+      );
+
+      // Simulate realistic 120ms getUserMedia latency after releasing previous AudioContext close
+      env.resolveCloseCtx();
+      await new Promise((r) => setTimeout(r, 120));
+      const micResolvedAtMs = performance.now();
+      const secondMic = env.createMockStream();
+      env.resolveMic(secondMic.stream);
+      await startPromise;
+
+      assert.ok(
+        firstAudioDiag.atMs - startAtMs < micResolvedAtMs - startAtMs,
+        'first_audio_out diagnostic must fire before getUserMedia resolves on default WebSocket start',
+      );
+      assert.equal(
+        env.audioContexts.reduce((n, c) => n + c.addModuleCalls, 0),
+        prevAddModules + 1,
+        'finishWebSocketStartup must reuse the in-flight fallbackActivationPromise without creating a second LoopbackWebRtcPcmSink',
+      );
+      assert.equal(
+        env.rtcPeerConnections.length,
+        prevPcs + 2,
+        'Must only create a single loopback RTCPeerConnection pair for the session',
+      );
+      const activeCtx = env.audioContexts[env.audioContexts.length - 1]!;
+      assert.deepEqual(
+        activeCtx.mediaStreamSources,
+        [secondMic.stream],
+        'Microphone stream must be attached to the existing fallback AudioContext once getUserMedia resolves',
+      );
+
+      env.hook.stop();
+      assert.equal(secondMic.isStopped(), true);
+    }
+
+    // 2. Non-bootstrap getUserMedia rejection while LoopbackWebRtcPcmSink.init() is STILL IN FLIGHT:
+    //    releaseAllResources() must cancel and dispose pending sink with zero leaked AudioWorkletNode, RTCPeerConnection, or AudioContext.
+    {
+      const env = setupHarness({ deferAddModule: true, completeLoopback: false });
+      const startPromise = env.hook.start();
+
+      await waitFor(
+        () => env.audioContexts.some((c) => c.addModuleCalls === 1) && env.rtcPeerConnections.length === 2,
+        1_000,
+      );
+
+      env.rejectMic(Object.assign(new Error('Permission denied'), { name: 'NotAllowedError' }));
+      await startPromise;
+
+      // Resolve deferred addModule after rejection to ensure late worklet completion does not leak a node
+      env.resolveAddModule();
+      await new Promise((r) => setTimeout(r, 25));
+
+      assert.equal(
+        env.workletNodes.length,
+        0,
+        'Late-resolving audioWorklet.addModule must not construct an AudioWorkletNode after disposal',
+      );
+      assert.ok(
+        env.rtcPeerConnections.every((pc) => pc.closed),
+        'All in-flight loopback RTCPeerConnections must be closed after getUserMedia rejection',
+      );
+      assert.ok(
+        env.audioContexts.every((ctx) => ctx.closed),
+        'AudioContext must be closed after non-bootstrap getUserMedia rejection',
+      );
+      assert.equal(
+        env.getRafCalls(),
+        0,
+        'Vocal meter must not start when getUserMedia rejects before playback',
+      );
+    }
+
+    // 3. Non-bootstrap getUserMedia rejection AFTER LoopbackWebRtcPcmSink.init() completed:
+    //    releaseAllResources() must dispose completed AudioWorkletNode, RTCPeerConnections, and AudioContext.
+    {
+      const env = setupHarness({ completeLoopback: true });
+      const startPromise = env.hook.start();
+      env.sockets[0]!.simulateOpen();
+
+      await waitFor(() => env.diagEvents.some((d) => d.stage === 'fallback_init'), 1_500);
+      assert.equal(env.workletNodes.length, 1);
+      assert.equal(env.rtcPeerConnections.length, 2);
+
+      env.rejectMic(Object.assign(new Error('Permission denied'), { name: 'NotAllowedError' }));
+      await startPromise;
+
+      assert.equal(
+        env.workletNodes[0]!.disconnected,
+        true,
+        'Completed AudioWorkletNode must be disconnected after getUserMedia rejection',
+      );
+      assert.ok(
+        env.rtcPeerConnections.every((pc) => pc.closed),
+        'Completed loopback RTCPeerConnections must be closed after getUserMedia rejection',
+      );
+      assert.ok(
+        env.audioContexts.every((ctx) => ctx.closed),
+        'AudioContext must be closed after non-bootstrap getUserMedia rejection',
+      );
+    }
+
+    // 4. Silent start skips audio sink setup and microphone prompt; explicit WebRTC primary skips eager WebSocket sink setup.
+    {
+      const silentEnv = setupHarness({ completeLoopback: true });
+      await silentEnv.hook.start(undefined, { silent: true });
+      assert.equal(silentEnv.sockets.length, 1);
+      assert.equal(silentEnv.getUserMediaCalls(), 0, 'Silent start must not call getUserMedia');
+      assert.equal(
+        silentEnv.audioContexts.length,
+        0,
+        'Silent start must not create AudioContext or speaker sink',
+      );
+      silentEnv.hook.stop();
+
+      const webrtcEnv = setupHarness({ search: '?liveTransport=webrtc', completeLoopback: true });
+      const webrtcStart = webrtcEnv.hook.start();
+      assert.equal(webrtcEnv.sockets.length, 1);
+      assert.match(webrtcEnv.sockets[0]!.url, /transport=webrtc/);
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(
+        webrtcEnv.audioContexts.reduce((n, c) => n + c.addModuleCalls, 0),
+        0,
+        'Explicit WebRTC primary start must not eagerly initialize WebSocket speaker sink',
+      );
+      webrtcEnv.hook.stop();
+      webrtcEnv.rejectMic(new Error('cancelled'));
+      await webrtcStart;
+    }
+  } finally {
+    for (const h of activeHooks) {
+      try {
+        h.stop();
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+    (globalThis as { window?: unknown }).window = prevWindow;
+    if (prevNavigator !== undefined) {
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        writable: true,
+        value: prevNavigator,
+      });
+    }
+    (globalThis as { WebSocket?: unknown }).WebSocket = prevWebSocket;
+    (globalThis as { RTCPeerConnection?: unknown }).RTCPeerConnection = prevRtcPeerConnection;
+    (globalThis as { document?: unknown }).document = prevDocument;
+    (globalThis as { AudioWorkletNode?: unknown }).AudioWorkletNode = prevAudioWorkletNode;
+    (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame =
+      prevCancelAnimationFrame;
+  }
+});
+
+test('useLiveDuplexVoice batches live.output spatial deliverable upserts per rAF, preserves delta order, and flushes synchronously on terminal updates', async () => {
+  const { I18nProvider } = await import('../src/i18n');
+  const {
+    coalesceLiveOutputUpdates,
+    LiveOutputFrameBatcher,
+    useLiveDuplexVoice,
+  } = await import('../src/managed-agent/useLiveDuplexVoice');
+  const {
+    getSpatialDeliverables,
+    resetSpatialDeliverableForTest,
+    subscribeSpatialDeliverable,
+    upsertSpatialDeliverableFromLiveOutput,
+  } = await import('../src/managed-agent/spatial-deliverable-store');
+
+  resetSpatialDeliverableForTest();
+
+  // 1. Direct coalescing test: 20 delta chunks for the same hi0-ui outputId preserve exact concatenation order
+  //    and carry phase, milestone, charsReceived, attempt, sources, and sessionId
+  const twentyDeltas = Array.from({ length: 20 }, (_, i) => ({
+    outputId: 'out_coalesce_1',
+    kind: 'hi0-ui' as const,
+    title: i === 0 ? 'Streaming Chart' : undefined,
+    fullText: '',
+    deltaText: `[${i}]`,
+    outputStatus: i === 0 ? 'synthesizing' : 'streaming',
+    phase: i < 10 ? ('generating' as const) : ('validating' as const),
+    milestone: i < 10 ? ('markup' as const) : ('logic' as const),
+    charsReceived: (i + 1) * 64,
+    attempt: i < 15 ? 1 : 2,
+    sources:
+      i === 5
+        ? [{ label: 'Docs', url: 'https://example.com/docs', domain: 'example.com' }]
+        : undefined,
+    final: false,
+    sessionId: 'msess_coalesce',
+    updatedAt: 1000 + i,
+  }));
+  const coalesced = coalesceLiveOutputUpdates(twentyDeltas);
+  assert.equal(coalesced.length, 1);
+  assert.equal(coalesced[0]!.deltaText, twentyDeltas.map((d) => d.deltaText).join(''));
+  assert.equal(coalesced[0]!.title, 'Streaming Chart');
+  assert.equal(coalesced[0]!.phase, 'validating');
+  assert.equal(coalesced[0]!.milestone, 'logic');
+  assert.equal(coalesced[0]!.charsReceived, 20 * 64);
+  assert.equal(coalesced[0]!.attempt, 2);
+  assert.equal(coalesced[0]!.sources?.length, 1);
+  assert.equal(coalesced[0]!.sessionId, 'msess_coalesce');
+
+  // 2. End-to-end hook WebSocket test: 20 non-final live.output frames in one rAF trigger 1 store emission
+  //    (down from 20 synchronous emissions before batching), and terminal updates flush synchronously
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const prevNavigator = (globalThis as { navigator?: unknown }).navigator;
+  const prevWebSocket = (globalThis as { WebSocket?: unknown }).WebSocket;
+  const prevDocument = (globalThis as { document?: unknown }).document;
+  const prevCancelAnimationFrame = (globalThis as { cancelAnimationFrame?: unknown })
+    .cancelAnimationFrame;
+
+  const rafQueue: Array<{ id: number; cb: () => void }> = [];
+  let nextRafId = 1;
+  const sockets: Array<{
+    url: string;
+    readyState: number;
+    sent: string[];
+    onopen: (() => void) | null;
+    onmessage: ((ev: MessageEvent) => void) | null;
+    onerror: (() => void) | null;
+    onclose: ((ev: CloseEvent) => void) | null;
+    simulateOpen: () => void;
+    simulateJsonMessage: (payload: Record<string, unknown>) => void;
+    simulateClose: (code?: number, reason?: string) => void;
+  }> = [];
+
+  class FakeWebSocket {
+    static readonly CONNECTING = 0;
+    static readonly OPEN = 1;
+    static readonly CLOSING = 2;
+    static readonly CLOSED = 3;
+
+    url: string;
+    binaryType = 'blob';
+    readyState = FakeWebSocket.CONNECTING;
+    bufferedAmount = 0;
+    sent: string[] = [];
+    onopen: (() => void) | null = null;
+    onmessage: ((ev: MessageEvent) => void) | null = null;
+    onerror: (() => void) | null = null;
+    onclose: ((ev: CloseEvent) => void) | null = null;
+
+    constructor(url: string) {
+      this.url = url;
+      sockets.push(this);
+    }
+    send(data: string | ArrayBuffer) {
+      if (typeof data === 'string') {
+        this.sent.push(data);
+      }
+    }
+    close() {
+      this.readyState = FakeWebSocket.CLOSED;
+    }
+    simulateOpen() {
+      this.readyState = FakeWebSocket.OPEN;
+      this.onopen?.();
+    }
+    simulateJsonMessage(payload: Record<string, unknown>) {
+      this.onmessage?.({ data: JSON.stringify(payload) } as MessageEvent);
+    }
+    simulateClose(code = 1006, reason = 'Socket dropped') {
+      this.readyState = FakeWebSocket.CLOSED;
+      this.onclose?.({ code, reason } as CloseEvent);
+    }
+  }
+
+  let capturedHook: ReturnType<typeof useLiveDuplexVoice> | null = null;
+  let storeEmissions = 0;
+  const unsubStore = subscribeSpatialDeliverable(() => {
+    storeEmissions += 1;
+  });
+
+  try {
+    const storage = new Map<string, string>();
+    const fakeLocalStorage = {
+      getItem: (k: string) => storage.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        storage.set(k, v);
+      },
+      removeItem: (k: string) => {
+        storage.delete(k);
+      },
+    };
+    const fakeCancelRaf = (id: number) => {
+      const idx = rafQueue.findIndex((entry) => entry.id === id);
+      if (idx >= 0) rafQueue.splice(idx, 1);
+    };
+    (globalThis as { WebSocket?: unknown }).WebSocket = FakeWebSocket;
+    (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame = fakeCancelRaf;
+    (globalThis as { document?: unknown }).document = {
+      body: { appendChild: () => undefined },
+      createElement: () => ({
+        autoplay: false,
+        playsInline: false,
+        muted: false,
+        volume: 1,
+        srcObject: null,
+        style: {},
+        setAttribute: () => undefined,
+        play: () => Promise.resolve(),
+        pause: () => undefined,
+        remove: () => undefined,
+      }),
+    };
+    (globalThis as { window?: unknown }).window = {
+      location: { origin: 'http://127.0.0.1:17788', search: '?liveTransport=websocket' },
+      localStorage: fakeLocalStorage,
+      requestAnimationFrame: (cb: () => void) => {
+        const id = nextRafId++;
+        rafQueue.push({ id, cb });
+        return id;
+      },
+      cancelAnimationFrame: fakeCancelRaf,
+    };
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      writable: true,
+      value: {
+        mediaDevices: {
+          getUserMedia: () => new Promise(() => undefined),
+          addEventListener: () => undefined,
+          removeEventListener: () => undefined,
+        },
+      },
+    });
+
+    function Harness() {
+      capturedHook = useLiveDuplexVoice({ sessionId: 'msess_batch_test', configured: true });
+      return null;
+    }
+    renderToStaticMarkup(React.createElement(I18nProvider, null, React.createElement(Harness)));
+    assert.ok(capturedHook);
+    const hook = capturedHook as ReturnType<typeof useLiveDuplexVoice>;
+
+    void hook.start();
+    assert.equal(sockets.length, 1);
+    const sock = sockets[0]!;
+    sock.simulateOpen();
+
+    // Send 20 non-final hi0-ui synthesis chunks within one animation frame
+    for (let i = 0; i < 20; i += 1) {
+      sock.simulateJsonMessage({
+        type: 'live.output',
+        outputId: 'out_hi0ui_burst',
+        kind: 'hi0-ui',
+        title: 'Interactive Dashboard',
+        delta: i === 0 ? '```hi0-ui\n{"title":"Interactive Dashboard","blocks":[' : `{"type":"text","text":"c${i}"},`,
+        status: i === 0 ? 'synthesizing' : 'streaming',
+        phase: i < 10 ? 'generating' : 'validating',
+        milestone: i < 10 ? 'markup' : 'logic',
+        charsReceived: (i + 1) * 250,
+        attempt: 1,
+        final: false,
+      });
+    }
+
+    assert.equal(
+      storeEmissions,
+      0,
+      'Non-final live.output burst must NOT synchronously emit to spatial-deliverable-store before rAF',
+    );
+    assert.equal(rafQueue.length, 1, '20 non-final chunks must schedule exactly one rAF');
+
+    const frame = rafQueue.shift();
+    assert.ok(frame);
+    frame.cb();
+
+    assert.equal(
+      storeEmissions,
+      1,
+      'Flushing 20 coalesced non-final chunks must trigger exactly 1 spatial-deliverable-store emission',
+    );
+    const afterBurst = getSpatialDeliverables().find((d) => d.outputId === 'out_hi0ui_burst');
+    assert.ok(afterBurst);
+    assert.equal(afterBurst.kind, 'hi0-ui');
+    assert.equal(afterBurst.title, 'Interactive Dashboard');
+    assert.ok(afterBurst.rawText.startsWith('```hi0-ui\n'));
+    assert.ok(afterBurst.rawText.includes('"c19"'));
+    assert.equal(afterBurst.sessionId, 'msess_batch_test');
+    assert.equal(afterBurst.final, false);
+
+    // Queue 3 more non-final chunks, then send final: true -> must flush synchronously without rAF
+    for (let i = 0; i < 3; i += 1) {
+      sock.simulateJsonMessage({
+        type: 'live.output',
+        outputId: 'out_hi0ui_burst',
+        kind: 'hi0-ui',
+        delta: `{"type":"text","text":"tail${i}"},`,
+        status: 'streaming',
+        charsReceived: 5_500 + i * 100,
+        final: false,
+      });
+    }
+    assert.equal(storeEmissions, 1);
+    assert.equal(rafQueue.length, 1);
+
+    sock.simulateJsonMessage({
+      type: 'live.output',
+      outputId: 'out_hi0ui_burst',
+      kind: 'hi0-ui',
+      title: 'Interactive Dashboard',
+      text: '```hi0-ui\n{"title":"Ready","blocks":[]}\n```',
+      status: 'completed',
+      final: true,
+    });
+
+    assert.equal(
+      storeEmissions,
+      2,
+      'Terminal final: true message must flush pending chunks synchronously to spatial-deliverable-store',
+    );
+    assert.equal(rafQueue.length, 0, 'Immediate terminal flush must cancel queued rAF');
+    const afterFinal = getSpatialDeliverables().find((d) => d.outputId === 'out_hi0ui_burst');
+    assert.ok(afterFinal);
+    assert.equal(afterFinal.final, true);
+    assert.equal(afterFinal.kind, 'hi0-ui');
+
+    // Terminal outputStatus ('completed', 'cancelled', 'error') with final: false also flushes synchronously
+    for (const terminalStatus of ['completed', 'cancelled', 'error'] as const) {
+      const before: number = storeEmissions;
+      sock.simulateJsonMessage({
+        type: 'live.output',
+        outputId: `out_term_${terminalStatus}`,
+        kind: 'hi0-ui',
+        title: `Card ${terminalStatus}`,
+        status: 'synthesizing',
+        final: false,
+      });
+      assert.equal(storeEmissions, before);
+      sock.simulateJsonMessage({
+        type: 'live.output',
+        outputId: `out_term_${terminalStatus}`,
+        kind: 'hi0-ui',
+        title: `Card ${terminalStatus}`,
+        text: `\`\`\`hi0-ui\n{"title":"${terminalStatus}","blocks":[]}\n\`\`\``,
+        status: terminalStatus,
+        final: false,
+      });
+      assert.equal(
+        storeEmissions,
+        before + 1,
+        `Terminal outputStatus "${terminalStatus}" must flush synchronously without waiting for rAF`,
+      );
+      assert.equal(rafQueue.length, 0);
+    }
+
+    // Plan B guard: kind: 'html' live.output must NOT spawn a legacy spatial deliverable card
+    const beforeHtml = storeEmissions;
+    sock.simulateJsonMessage({
+      type: 'live.output',
+      outputId: 'out_html_plan_b_ignored',
+      kind: 'html',
+      title: 'HTML Artifact Only',
+      html: '<html><body>Workbench</body></html>',
+      status: 'completed',
+      final: true,
+    });
+    assert.equal(storeEmissions, beforeHtml, 'Plan B: kind=html must not upsert into spatial-deliverable-store');
+    assert.equal(
+      getSpatialDeliverables().find((d) => d.outputId === 'out_html_plan_b_ignored'),
+      undefined,
+    );
+
+    // Verify LiveOutputFrameBatcher.cancel() drops pending chunks cleanly
+    const cancelRafs: Array<{ id: number; cb: () => void }> = [];
+    let cancelBatchFlushes = 0;
+    const cancelBatcher = new LiveOutputFrameBatcher({
+      onFlush: (updates) => {
+        cancelBatchFlushes += 1;
+        for (const u of coalesceLiveOutputUpdates(updates)) {
+          upsertSpatialDeliverableFromLiveOutput({
+            outputId: u.outputId,
+            kind: u.kind,
+            title: u.title,
+            delta: u.deltaText,
+            status: u.outputStatus,
+            final: u.final,
+            updatedAt: u.updatedAt,
+          });
+        }
+      },
+      scheduleFrame: (cb) => {
+        const id = cancelRafs.length + 1;
+        cancelRafs.push({ id, cb });
+        return id;
+      },
+      cancelFrame: (id) => {
+        const idx = cancelRafs.findIndex((r) => r.id === id);
+        if (idx >= 0) cancelRafs.splice(idx, 1);
+      },
+    });
+    cancelBatcher.enqueue({
+      outputId: 'out_cancelled_before_flush',
+      kind: 'html',
+      title: 'Never Flushed',
+      fullText: '',
+      deltaText: '',
+      outputStatus: 'synthesizing',
+      final: false,
+      updatedAt: 9_000,
+    });
+    assert.equal(cancelRafs.length, 1);
+    cancelBatcher.cancel();
+    assert.equal(cancelRafs.length, 0);
+    assert.equal(cancelBatchFlushes, 0);
+  } finally {
+    unsubStore();
+    (capturedHook as ReturnType<typeof useLiveDuplexVoice> | null)?.stop();
+    resetSpatialDeliverableForTest();
+    (globalThis as { window?: unknown }).window = prevWindow;
+    if (prevNavigator !== undefined) {
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        writable: true,
+        value: prevNavigator,
+      });
+    }
+    (globalThis as { WebSocket?: unknown }).WebSocket = prevWebSocket;
+    (globalThis as { document?: unknown }).document = prevDocument;
+    (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame =
+      prevCancelAnimationFrame;
+  }
+});
+
+test('ActiveDeliverableContextSync deduplicates unchanged app.context frames during streaming and resets on WebSocket reconnect', async () => {
+  const {
+    ActiveDeliverableContextSync,
+    buildActiveDeliverableContextPayload,
+  } = await import('../src/managed-agent/useLiveDuplexVoice');
+  const {
+    dismissSpatialDeliverable,
+    getSpatialDeliverables,
+    resetSpatialDeliverableForTest,
+    subscribeSpatialDeliverable,
+    upsertSpatialDeliverableFromLiveOutput,
+  } = await import('../src/managed-agent/spatial-deliverable-store');
+
+  resetSpatialDeliverableForTest();
+
+  const sentFrames: Array<Record<string, unknown>> = [];
+  let socketOpen = true;
+  const sync = new ActiveDeliverableContextSync();
+  const sendContext = () => {
+    sync.sendIfChanged(getSpatialDeliverables(), (serialized) => {
+      if (!socketOpen) return false;
+      sentFrames.push(JSON.parse(serialized) as Record<string, unknown>);
+      return true;
+    });
+  };
+
+  let storeEmissions = 0;
+  const unsub = subscribeSpatialDeliverable(() => {
+    storeEmissions += 1;
+    sendContext();
+  });
+
+  try {
+    // 1. Initial socket open with no ready cards sends 1 inactive app.context frame
+    sendContext();
+    assert.equal(sentFrames.length, 1);
+    assert.deepEqual(sentFrames[0], { type: 'app.context', active: false, cards: [] });
+
+    // Non-ready synthesizing card does NOT change ready card metadata -> 0 extra app.context frames
+    upsertSpatialDeliverableFromLiveOutput({
+      outputId: 'card_1',
+      kind: 'html',
+      title: 'Sales Dashboard',
+      status: 'synthesizing',
+      charsReceived: 0,
+      final: false,
+    });
+    assert.equal(storeEmissions, 1);
+    assert.equal(sentFrames.length, 1, 'Synthesizing card without html/previewUrl/document must not send duplicate inactive app.context');
+
+    // 2. Completing / making card_1 ready sends exactly 1 updated app.context frame
+    upsertSpatialDeliverableFromLiveOutput({
+      outputId: 'card_1',
+      kind: 'html',
+      title: 'Sales Dashboard',
+      html: '<html><body>v1</body></html>',
+      status: 'completed',
+      final: true,
+    });
+    assert.equal(sentFrames.length, 2);
+    assert.deepEqual(sentFrames[1], {
+      type: 'app.context',
+      active: true,
+      outputId: 'card_1',
+      kind: 'html',
+      title: 'Sales Dashboard',
+      cards: [{ outputId: 'card_1', kind: 'html', title: 'Sales Dashboard' }],
+    });
+
+    // 3. Streaming synthesisChars updates on an already-ready card trigger store emissions
+    //    but send ZERO app.context frames when outputId, kind, title, and cards are unchanged
+    const emissionsBeforeStream = storeEmissions;
+    for (let i = 1; i <= 15; i += 1) {
+      upsertSpatialDeliverableFromLiveOutput({
+        outputId: 'card_1',
+        kind: 'html',
+        title: 'Sales Dashboard',
+        status: 'streaming',
+        phase: 'generating',
+        charsReceived: i * 100,
+        final: false,
+      });
+    }
+    assert.ok(
+      storeEmissions > emissionsBeforeStream,
+      'Store must have emitted for synthesisChars updates',
+    );
+    assert.equal(
+      sentFrames.length,
+      2,
+      'Streaming synthesisChars on an already-ready card with unchanged metadata must send 0 app.context frames',
+    );
+
+    // 4. Renaming a ready card sends exactly 1 updated app.context frame
+    upsertSpatialDeliverableFromLiveOutput({
+      outputId: 'card_1',
+      kind: 'html',
+      title: 'Q4 Sales Dashboard',
+      status: 'completed',
+      final: true,
+    });
+    assert.equal(sentFrames.length, 3);
+    assert.equal(sentFrames[2]!.title, 'Q4 Sales Dashboard');
+
+    // 5. Adding a second ready card sends exactly 1 updated app.context frame with ordered cards
+    upsertSpatialDeliverableFromLiveOutput({
+      outputId: 'card_2',
+      kind: 'html',
+      title: 'Budget Planner',
+      html: '<html><body>budget</body></html>',
+      status: 'completed',
+      final: true,
+    });
+    assert.equal(sentFrames.length, 4);
+    assert.deepEqual(sentFrames[3], {
+      type: 'app.context',
+      active: true,
+      outputId: 'card_2',
+      kind: 'html',
+      title: 'Budget Planner',
+      cards: [
+        { outputId: 'card_1', kind: 'html', title: 'Q4 Sales Dashboard' },
+        { outputId: 'card_2', kind: 'html', title: 'Budget Planner' },
+      ],
+    });
+
+    // 6. Dismissing a ready card sends exactly 1 updated app.context frame
+    dismissSpatialDeliverable('card_2');
+    assert.equal(sentFrames.length, 5);
+    assert.deepEqual(sentFrames[4], {
+      type: 'app.context',
+      active: true,
+      outputId: 'card_1',
+      kind: 'html',
+      title: 'Q4 Sales Dashboard',
+      cards: [{ outputId: 'card_1', kind: 'html', title: 'Q4 Sales Dashboard' }],
+    });
+
+    // 7. Reconnecting WebSocket resets fingerprint and sends 1 initial app.context frame
+    //    even though open cards did not change since the prior socket
+    sync.reset();
+    sendContext();
+    assert.equal(sentFrames.length, 6);
+    assert.deepEqual(sentFrames[5], sentFrames[4]);
+
+    // Subsequent duplicate call after reconnect is still suppressed
+    sendContext();
+    assert.equal(sentFrames.length, 6);
+
+    // 8. Failed send (socket closed) does NOT record fingerprint so next open send succeeds
+    sync.reset();
+    socketOpen = false;
+    sendContext();
+    assert.equal(sentFrames.length, 6);
+    socketOpen = true;
+    sendContext();
+    assert.equal(sentFrames.length, 7);
+
+    // Verify fingerprint helper changes when card order or metadata changes
+    const snapA = buildActiveDeliverableContextPayload(getSpatialDeliverables());
+    assert.equal(snapA.payload.active, true);
+    assert.ok(snapA.fingerprint.includes('card_1'));
+  } finally {
+    unsub();
+    resetSpatialDeliverableForTest();
+  }
+});
+
+test('LiveTranscriptFrameBatcher coalesces burst transcript deltas per animation frame, flushes immediately on final/barge-in/no-rAF, and cancels cleanly', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { dirname, resolve } = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const {
+    accumulateAssistantTranscriptOutput,
+    LiveTranscriptFrameBatcher,
+  } = await import('../src/managed-agent/useLiveDuplexVoice');
+
+  const rafQueue: Array<{ id: number; cb: () => void }> = [];
+  const cancelledIds: number[] = [];
+  let nextRafId = 1;
+
+  let assistantCaptionCommits = 0;
+  let userCaptionCommits = 0;
+  let turnTranscriptCommits = 0;
+  let finalizeOnlyCalls = 0;
+  const stateBox: {
+    assistantCaption: { text: string; isFinal: boolean } | null;
+    userCaption: { text: string; isFinal: boolean } | null;
+    turnTranscript: { userText: string; assistantText: string; updatedAt: number } | null;
+  } = {
+    assistantCaption: null,
+    userCaption: null,
+    turnTranscript: null,
+  };
+
+  const batcher = new LiveTranscriptFrameBatcher({
+    onFlush: (batch) => {
+      if (batch.turnTranscript) {
+        turnTranscriptCommits += 1;
+        const tt = batch.turnTranscript;
+        stateBox.turnTranscript = {
+          userText:
+            tt.userText !== undefined ? tt.userText : (stateBox.turnTranscript?.userText ?? ''),
+          assistantText:
+            tt.assistantText !== undefined
+              ? tt.assistantText
+              : tt.clearAssistantText
+                ? ''
+                : (stateBox.turnTranscript?.assistantText ?? ''),
+          updatedAt: tt.updatedAt,
+        };
+      }
+      if (batch.userCaption) {
+        userCaptionCommits += 1;
+        stateBox.userCaption = batch.userCaption;
+      }
+      if (batch.assistantCaption) {
+        assistantCaptionCommits += 1;
+        stateBox.assistantCaption = batch.assistantCaption;
+      } else if (batch.finalizeAssistant) {
+        finalizeOnlyCalls += 1;
+      }
+    },
+    scheduleFrame: (cb) => {
+      const id = nextRafId++;
+      rafQueue.push({ id, cb });
+      return id;
+    },
+    cancelFrame: (id) => {
+      cancelledIds.push(id);
+      const idx = rafQueue.findIndex((entry) => entry.id === id);
+      if (idx >= 0) rafQueue.splice(idx, 1);
+    },
+  });
+
+  // 1. Burst of 50 non-final transcript.output deltas within one frame -> 1 rAF -> 1 setAssistantCaption & 1 setTurnTranscript commit
+  let accState = { queryId: '', rawText: '', turnFinal: false };
+  for (let i = 0; i < 50; i += 1) {
+    const res = accumulateAssistantTranscriptOutput(accState, {
+      queryId: 'q_burst',
+      delta: `word${i} `,
+      final: false,
+    });
+    accState = res.nextState;
+    batcher.enqueueOutput({
+      assistantText: res.turnAssistantText || undefined,
+      captionText: res.captionText || undefined,
+      isFinal: res.isFinal,
+      updatedAt: 1000 + i,
+    });
+  }
+
+  assert.equal(assistantCaptionCommits, 0, 'non-final deltas must buffer until animation frame');
+  assert.equal(turnTranscriptCommits, 0, 'turnTranscript must buffer until animation frame');
+  assert.equal(rafQueue.length, 1, '50 deltas in one frame must schedule at most one rAF');
+
+  rafQueue.shift()!.cb();
+  assert.equal(assistantCaptionCommits, 1, 'burst must coalesce into one assistantCaption commit');
+  assert.equal(turnTranscriptCommits, 1, 'burst must coalesce into one turnTranscript commit');
+  assert.equal(stateBox.assistantCaption?.isFinal, false);
+  assert.ok(stateBox.assistantCaption?.text.includes('word0'));
+  assert.ok(stateBox.assistantCaption?.text.includes('word49'));
+  assert.ok(stateBox.turnTranscript?.assistantText.includes('word49'));
+
+  // 2. Pending non-final delta followed by final: true flushes immediately without waiting for rAF
+  batcher.enqueueOutput({
+    assistantText: 'part one',
+    captionText: 'part one',
+    isFinal: false,
+    updatedAt: 2000,
+  });
+  assert.equal(rafQueue.length, 1);
+  const queuedId = rafQueue[0]!.id;
+
+  batcher.enqueueOutput({
+    assistantText: 'part one complete.',
+    captionText: 'part one complete.',
+    isFinal: true,
+    updatedAt: 2001,
+  });
+  assert.equal(assistantCaptionCommits, 2, 'final: true must flush immediately');
+  assert.equal(turnTranscriptCommits, 2);
+  assert.equal(rafQueue.length, 0, 'immediate final flush must cancel queued rAF');
+  assert.ok(cancelledIds.includes(queuedId));
+  assert.equal(stateBox.assistantCaption?.isFinal, true);
+  assert.equal(stateBox.assistantCaption?.text, 'part one complete.');
+
+  // 3. Final frame with empty captionText upgrades pending non-final assistantCaption in one commit
+  batcher.enqueueOutput({
+    assistantText: 'buffered tail',
+    captionText: 'buffered tail',
+    isFinal: false,
+    updatedAt: 2500,
+  });
+  batcher.enqueueOutput({
+    isFinal: true,
+    updatedAt: 2501,
+  });
+  assert.equal(assistantCaptionCommits, 3);
+  assert.equal(finalizeOnlyCalls, 0);
+  assert.equal(stateBox.assistantCaption?.text, 'buffered tail');
+  assert.equal(stateBox.assistantCaption?.isFinal, true);
+
+  // 4. transcript.input burst coalesces and preserves sticky clearAssistantText across deltas
+  batcher.enqueueInput({
+    userText: 'Hel',
+    clearAssistantText: true,
+    captionText: 'Hel',
+    isFinal: false,
+    updatedAt: 3000,
+  });
+  batcher.enqueueInput({
+    userText: 'Hello world',
+    clearAssistantText: false,
+    captionText: 'Hello world',
+    isFinal: false,
+    updatedAt: 3001,
+  });
+  assert.equal(rafQueue.length, 1);
+  rafQueue.shift()!.cb();
+  assert.equal(userCaptionCommits, 1);
+  assert.equal(stateBox.userCaption?.text, 'Hello world');
+  assert.equal(stateBox.turnTranscript?.userText, 'Hello world');
+  assert.equal(
+    stateBox.turnTranscript?.assistantText,
+    '',
+    'sticky clearAssistantText must survive subsequent input deltas in the same frame',
+  );
+
+  // 5. Explicit flush() (barge-in path) flushes immediately and cancels queued rAF
+  batcher.enqueueOutput({
+    assistantText: 'interrupted sentence',
+    captionText: 'interrupted sentence',
+    isFinal: false,
+    updatedAt: 4000,
+  });
+  assert.equal(rafQueue.length, 1);
+  const bargeInRafId = rafQueue[0]!.id;
+  batcher.flush();
+  assert.equal(rafQueue.length, 0);
+  assert.ok(cancelledIds.includes(bargeInRafId));
+  assert.equal(stateBox.assistantCaption?.text, 'interrupted sentence');
+
+  // 6. cancel() drops pending deltas without flushing
+  const commitsBeforeCancel = assistantCaptionCommits;
+  batcher.enqueueOutput({
+    assistantText: 'dropped on stop',
+    captionText: 'dropped on stop',
+    isFinal: false,
+    updatedAt: 5000,
+  });
+  assert.equal(rafQueue.length, 1);
+  batcher.cancel();
+  assert.equal(rafQueue.length, 0);
+  assert.equal(assistantCaptionCommits, commitsBeforeCancel);
+
+  // 7. Unavailable requestAnimationFrame flushes synchronously immediately
+  let syncFlushes = 0;
+  const noRafBatcher = new LiveTranscriptFrameBatcher({
+    onFlush: () => {
+      syncFlushes += 1;
+    },
+    scheduleFrame: null,
+  });
+  noRafBatcher.enqueueOutput({
+    assistantText: 'sync fallback',
+    captionText: 'sync fallback',
+    isFinal: false,
+    updatedAt: 6000,
+  });
+  assert.equal(syncFlushes, 1, 'missing requestAnimationFrame must flush immediately');
+
+  // 8. Structural verification that useLiveDuplexVoice wires transcriptBatcherRef on deltas, barge-in, and teardown
+  const here = dirname(fileURLToPath(import.meta.url));
+  const voiceSrc = readFileSync(
+    resolve(here, '../src/managed-agent/useLiveDuplexVoice.ts'),
+    'utf8',
+  );
+  assert.ok(voiceSrc.includes('transcriptBatcherRef.current?.enqueueInput('));
+  assert.ok(voiceSrc.includes('transcriptBatcherRef.current?.enqueueOutput('));
+  assert.ok(voiceSrc.includes('transcriptBatcherRef.current?.flush()'));
+  assert.ok(voiceSrc.includes('transcriptBatcherRef.current?.cancel()'));
+});
+
+test('LiveVoiceRuntimeBridge isolates caption strings from SpiritOrbDock state and exposes boolean hasAssistantCaption', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { dirname, resolve } = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const { accumulateAssistantTranscriptOutput } = await import(
+    '../src/managed-agent/useLiveDuplexVoice'
+  );
+
+  const here = dirname(fileURLToPath(import.meta.url));
+  const bridgeSrc = readFileSync(
+    resolve(here, '../src/managed-agent/LiveVoiceRuntimeBridge.tsx'),
+    'utf8',
+  );
+  const dockSrc = readFileSync(
+    resolve(here, '../src/managed-agent/SpiritOrbDock.tsx'),
+    'utf8',
+  );
+
+  // 1. Regression gate: LiveVoiceRuntimeState must NOT contain caption strings and MUST expose hasAssistantCaption
+  const stateInterfaceMatch = bridgeSrc.match(
+    /export interface LiveVoiceRuntimeState\s*\{([\s\S]*?)\}/,
+  );
+  assert.ok(stateInterfaceMatch, 'LiveVoiceRuntimeState interface must exist');
+  const stateBody = stateInterfaceMatch[1]!;
+  assert.match(stateBody, /\bhasAssistantCaption:\s*boolean\b/);
+  assert.doesNotMatch(
+    stateBody,
+    /\bcaption\s*:/,
+    'caption must not return to LiveVoiceRuntimeState',
+  );
+  assert.doesNotMatch(
+    stateBody,
+    /\buserCaption\s*:/,
+    'userCaption must not return to LiveVoiceRuntimeState',
+  );
+  assert.doesNotMatch(
+    stateBody,
+    /\bassistantCaption\s*:/,
+    'assistantCaption must not return to LiveVoiceRuntimeState',
+  );
+
+  // 2. LiveVoiceRuntimeBridge onStateChange effect must depend on hasAssistantCaption, not caption strings
+  assert.ok(bridgeSrc.includes('const hasAssistantCaption = Boolean(liveVoice.assistantCaption?.text);'));
+  assert.doesNotMatch(bridgeSrc, /onStateChangeRef\.current\(\{[\s\S]*?caption:\s*liveVoice\.caption/);
+  assert.doesNotMatch(
+    bridgeSrc,
+    /onStateChangeRef\.current\(\{[\s\S]*?assistantCaption:\s*liveVoice\.assistantCaption/,
+  );
+
+  // 3. LiveVoiceRuntimeBridge passes live captions directly to LiveSubtitleOverlay while honoring overrides
+  assert.ok(bridgeSrc.includes('subtitleProps.userCaption !== undefined ? subtitleProps.userCaption : liveVoice.userCaption'));
+  assert.ok(bridgeSrc.includes('subtitleProps.assistantCaption !== undefined'));
+  assert.ok(bridgeSrc.includes(': liveVoice.assistantCaption'));
+  assert.ok(bridgeSrc.includes('subtitleProps.fallbackCaption !== undefined'));
+  assert.ok(bridgeSrc.includes(': liveVoice.caption'));
+
+  // 4. SpiritOrbDock uses liveVoice.hasAssistantCaption for bootstrap speech detection and never reads caption strings
+  assert.ok(dockSrc.includes('liveVoice.hasAssistantCaption'));
+  assert.equal(dockSrc.includes('liveVoice.caption'), false);
+  assert.equal(dockSrc.includes('liveVoice.userCaption'), false);
+  assert.equal(dockSrc.includes('liveVoice.assistantCaption'), false);
+
+  // 5. Simulate 50 transcript.output deltas: hasAssistantCaption flips false -> true at most once
+  let accState = { queryId: '', rawText: '', turnFinal: false };
+  let prevHasAssistantCaption = false;
+  let stateChangeCount = 0;
+  for (let i = 0; i < 50; i += 1) {
+    const res = accumulateAssistantTranscriptOutput(accState, {
+      queryId: 'q_50_deltas',
+      delta: `token-${i} `,
+      final: i === 49,
+    });
+    accState = res.nextState;
+    const nextHasAssistantCaption = Boolean(res.captionText);
+    if (nextHasAssistantCaption !== prevHasAssistantCaption) {
+      prevHasAssistantCaption = nextHasAssistantCaption;
+      stateChangeCount += 1;
+    }
+  }
+  assert.equal(
+    stateChangeCount,
+    1,
+    '50 transcript.output deltas must trigger at most one hasAssistantCaption state change (false -> true)',
+  );
+});

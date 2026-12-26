@@ -843,6 +843,8 @@ export class GeminiKeyVault {
    */
   toProviderSecretStore(): ProviderSecretStore {
     return {
+      isPersistent: this.storageBackend !== 'memory',
+      isReady: () => this.isLoaded(),
       handles: (providerId) => providerId === 'gemini',
       get: (providerId) => (providerId === 'gemini' ? this.getKey() : null),
       set: (providerId, secret) => {

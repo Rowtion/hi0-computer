@@ -15,6 +15,7 @@ import {
   DEFAULT_CONNECTOR_HTTP_TIMEOUT_MS,
   fetchWithConnectorTimeout,
 } from './connector-http.js';
+import { reportConnectorError, type ConnectorErrorReporter } from './connector-telemetry.js';
 
 export const DEFAULT_TELEGRAM_API_BASE = 'https://api.telegram.org';
 export const DEFAULT_TELEGRAM_POLL_TIMEOUT_SEC = 20;
@@ -79,6 +80,7 @@ export interface TelegramPollingConnectorOptions {
   captureStagePhoto?: () => Promise<Buffer | null>;
   onInboundTask?: TelegramInboundTaskHandler;
   isActiveReplyChatForSession?: (sessionId: string | null, chatId: string) => boolean;
+  onError?: ConnectorErrorReporter;
 }
 
 interface ActivePairingTicket {
@@ -224,6 +226,7 @@ export class TelegramPollingConnector {
   private readonly captureStagePhoto?: () => Promise<Buffer | null>;
   private onInboundTask?: TelegramInboundTaskHandler;
   private isActiveReplyChatForSession?: (sessionId: string | null, chatId: string) => boolean;
+  private readonly onError?: ConnectorErrorReporter;
 
   private activePairing: ActivePairingTicket | null = null;
   private pollAbortController: AbortController | null = null;
@@ -253,6 +256,25 @@ export class TelegramPollingConnector {
     this.captureStagePhoto = options.captureStagePhoto;
     this.onInboundTask = options.onInboundTask;
     this.isActiveReplyChatForSession = options.isActiveReplyChatForSession;
+    this.onError = options.onError;
+  }
+
+  private reportError(
+    operation: string,
+    err: unknown,
+    fallbackCode: string,
+    options?: { isDispatch?: boolean; fatal?: boolean },
+  ): void {
+    reportConnectorError({
+      vault: this.vault,
+      connector: 'telegram',
+      operation,
+      err,
+      fallbackCode,
+      isDispatch: options?.isDispatch,
+      fatal: options?.fatal,
+      onError: this.onError,
+    });
   }
 
   setEndpoints(endpoints: { telegramApiBase?: string }): void {
@@ -784,6 +806,8 @@ export class TelegramPollingConnector {
       .sort((a, b) => Number(a.update_id ?? 0) - Number(b.update_id ?? 0));
 
     let nextOffset = currentOffset;
+    let offsetBlocked = false;
+    let hadDispatchFailure = false;
     let acceptedCount = 0;
     let pairedCount = 0;
     let rejectedCount = 0;
@@ -791,10 +815,10 @@ export class TelegramPollingConnector {
     for (const upd of updates) {
       const updateId = Number(upd.update_id);
       if (!Number.isInteger(updateId) || updateId < 0) continue;
-      if (updateId + 1 > nextOffset) {
-        nextOffset = updateId + 1;
-      }
       if (this.seenUpdateIds.has(updateId)) {
+        if (!offsetBlocked && updateId + 1 > nextOffset) {
+          nextOffset = updateId + 1;
+        }
         continue;
       }
       this.seenUpdateIds.add(updateId);
@@ -806,6 +830,15 @@ export class TelegramPollingConnector {
       }
 
       const outcome = await this.processSingleUpdate(updateId, upd);
+      if (outcome === 'failed') {
+        this.seenUpdateIds.delete(updateId);
+        offsetBlocked = true;
+        hadDispatchFailure = true;
+        continue;
+      }
+      if (!offsetBlocked && updateId + 1 > nextOffset) {
+        nextOffset = updateId + 1;
+      }
       if (outcome === 'accepted') acceptedCount += 1;
       else if (outcome === 'paired') pairedCount += 1;
       else if (outcome === 'rejected') rejectedCount += 1;
@@ -813,6 +846,9 @@ export class TelegramPollingConnector {
 
     if (nextOffset > currentOffset) {
       this.vault.updateTelegramMetadata({ lastUpdateOffset: nextOffset });
+    }
+    if (!hadDispatchFailure) {
+      this.vault.clearRuntimeConsecutiveErrors('telegram');
     }
 
     return {
@@ -828,7 +864,7 @@ export class TelegramPollingConnector {
   private async processSingleUpdate(
     updateId: number,
     upd: Record<string, unknown>,
-  ): Promise<'accepted' | 'paired' | 'rejected' | 'ignored'> {
+  ): Promise<'accepted' | 'paired' | 'rejected' | 'ignored' | 'failed'> {
     this.prunePairingIfExpired();
 
     const msg =
@@ -887,7 +923,9 @@ export class TelegramPollingConnector {
           chatId: normalizedChatId,
           text: `Paired with Hi0 Computer. Chat ${normalizedChatId} is now allowlisted.`,
           ...(messageId > 0 ? { replyToMessageId: messageId } : {}),
-        }).catch(() => undefined);
+        }).catch((err) => {
+          this.reportError('pairing.reply', err, 'TELEGRAM_REPLY_FAILED', { isDispatch: true });
+        });
 
         return 'paired';
       }
@@ -933,14 +971,16 @@ export class TelegramPollingConnector {
         }),
     };
 
-    void this.dispatchInboundTask(task);
-    return 'accepted';
+    const dispatched = await this.dispatchInboundTask(task);
+    return dispatched ? 'accepted' : 'failed';
   }
 
-  private async dispatchInboundTask(task: TelegramInboundTask): Promise<void> {
-    if (!this.onInboundTask) return;
+  private async dispatchInboundTask(task: TelegramInboundTask): Promise<boolean> {
+    if (!this.onInboundTask) return true;
+    let handoffCompleted = false;
     try {
       const res = await this.onInboundTask(task);
+      handoffCompleted = true;
       const autoReply =
         typeof res === 'string'
           ? res.trim()
@@ -954,8 +994,15 @@ export class TelegramPollingConnector {
           ...(task.messageId > 0 ? { replyToMessageId: task.messageId } : {}),
         });
       }
-    } catch {
-      // Never crash outbound polling loop on downstream handler errors
+      return true;
+    } catch (err) {
+      this.reportError(
+        handoffCompleted ? 'dispatch.reply' : 'dispatch.inbound',
+        err,
+        handoffCompleted ? 'TELEGRAM_REPLY_FAILED' : 'TELEGRAM_DISPATCH_FAILED',
+        { isDispatch: true },
+      );
+      return handoffCompleted;
     }
   }
 
@@ -995,7 +1042,14 @@ export class TelegramPollingConnector {
           }
           const statusCode = (err as { statusCode?: number })?.statusCode;
           // Stop hammering Telegram if token was revoked or unauthorized (401/404)
-          if (statusCode === 401 || statusCode === 404) {
+          const isPermanentAuth = statusCode === 401 || statusCode === 404;
+          this.reportError(
+            isPermanentAuth ? 'poll.auth_stopped' : 'poll.updates',
+            err,
+            isPermanentAuth ? 'TELEGRAM_POLL_AUTH_STOPPED' : 'TELEGRAM_POLL_FAILED',
+            { fatal: isPermanentAuth },
+          );
+          if (isPermanentAuth) {
             break;
           }
           await abortableSleep(backoffMs, ac.signal);

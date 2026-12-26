@@ -112,6 +112,7 @@ export interface ManagedTaskSchedulerBackend {
   ): ManagedSchedulePromoteResult | null;
   deleteSchedule(scheduleId: string): boolean;
   isConfigured?(): boolean;
+  ensureVaultReady?(): Promise<boolean>;
   hasActiveTurn(): boolean;
   getRunningSessionId(): string | null;
   getSession(sessionId: string): ManagedSessionDetail | null;
@@ -123,6 +124,7 @@ interface ManagedTaskSchedulerOptions {
   backend: ManagedTaskSchedulerBackend;
   isHumanLocked: () => boolean;
   acquireAgentControlIfUnlocked: () => boolean;
+  ensureVaultReady?: () => Promise<boolean>;
   tickIntervalMs?: number;
   maxBackoffMs?: number;
   now?: () => number;
@@ -141,6 +143,7 @@ export class ManagedTaskScheduler {
   private readonly backend: ManagedTaskSchedulerBackend;
   private readonly isHumanLocked: () => boolean;
   private readonly acquireAgentControlIfUnlocked: () => boolean;
+  private readonly ensureVaultReady?: () => Promise<boolean>;
   private readonly tickIntervalMs: number;
   private readonly maxBackoffMs: number;
   private readonly nowFn: () => number;
@@ -157,6 +160,7 @@ export class ManagedTaskScheduler {
     this.backend = options.backend;
     this.isHumanLocked = options.isHumanLocked;
     this.acquireAgentControlIfUnlocked = options.acquireAgentControlIfUnlocked;
+    this.ensureVaultReady = options.ensureVaultReady;
     this.tickIntervalMs = Math.max(50, Math.floor(options.tickIntervalMs ?? DEFAULT_TICK_INTERVAL_MS));
     this.maxBackoffMs = Math.max(
       this.tickIntervalMs,
@@ -482,6 +486,10 @@ export class ManagedTaskScheduler {
       return false;
     }
     const orphanFailure = this.reconcileOrphanedRunningTasks(now);
+    const ensureReady = this.ensureVaultReady ?? this.backend.ensureVaultReady?.bind(this.backend);
+    if (ensureReady) {
+      await ensureReady().catch(() => false);
+    }
     if (this.backend.isConfigured && !this.backend.isConfigured()) {
       return orphanFailure;
     }

@@ -2153,6 +2153,206 @@ test('DockerVmDriver: pending quota change while paused recreates container on r
   }
 });
 
+test('DockerVmDriver: failed unpause on resume logs warning and falls back to cold restart', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-docker-unpause-fallback-'));
+  let guestHealthy = true;
+  let containerExists = true;
+  let containerRunning = true;
+  let containerPaused = false;
+  const calls: string[][] = [];
+  const warnings: string[] = [];
+  const launcher = await startFakeGuestLauncher(() => guestHealthy);
+
+  t.mock.method(console, 'warn', (...args: unknown[]) => {
+    warnings.push(args.map(String).join(' '));
+  });
+
+  try {
+    const vm: DockerVmDriver = new DockerVmDriver({
+      baseDataDir: dir,
+      launcherPort: launcher.port,
+      cpus: 4,
+      memory: '4G',
+      execCli: async (args): Promise<string> => {
+        calls.push([...args]);
+        if (args[0] === 'info') return '27.0.0';
+        if (args[0] === 'inspect') {
+          if (!containerExists) {
+            throw Object.assign(new Error('Command failed'), {
+              stderr: `Error: No such object: ${vm.vmName}`,
+            });
+          }
+          return JSON.stringify([
+            {
+              State: {
+                Running: containerRunning,
+                Paused: containerPaused,
+                Status: containerPaused ? 'paused' : containerRunning ? 'running' : 'exited',
+              },
+              NetworkSettings: {
+                Ports: {
+                  '48080/tcp': [{ HostPort: String(vm.displayPort) }],
+                  '48081/tcp': [{ HostPort: String(vm.launcherPort) }],
+                },
+              },
+            },
+          ]);
+        }
+        if (args[0] === 'pause') {
+          containerPaused = true;
+          guestHealthy = false;
+          return '';
+        }
+        if (args[0] === 'unpause') {
+          throw Object.assign(new Error('Command failed'), {
+            stderr: 'Error response from daemon: cannot unpause container: cgroup freezer error',
+          });
+        }
+        if (args[0] === 'rm') {
+          containerExists = false;
+          containerRunning = false;
+          containerPaused = false;
+          guestHealthy = false;
+          return '';
+        }
+        if (args[0] === 'run') {
+          containerExists = true;
+          containerRunning = true;
+          containerPaused = false;
+          guestHealthy = true;
+          return '';
+        }
+        return '';
+      },
+    });
+    vm.applyNetworkEgressPolicy = async (policy) => ({
+      ok: true,
+      firewallActive: true,
+      mode: policy.mode,
+      allowedDomains: policy.allowedDomains,
+      appliedAt: Date.now(),
+    });
+
+    const paused = await vm.pause();
+    assert.equal(paused.lifecycleState, 'paused');
+
+    calls.length = 0;
+    warnings.length = 0;
+    const resumed = await vm.resume();
+    assert.equal(resumed.lifecycleState, 'running');
+    assert.equal(
+      calls.filter((c) => c[0] === 'unpause').length,
+      1,
+      'failed unpause must be attempted once without retrying inside ensureGuestStartedUnlocked',
+    );
+    const unpauseIdx = calls.findIndex((c) => c[0] === 'unpause' && c[1] === vm.vmName);
+    const rmIdx = calls.findIndex((c) => c.join(' ') === `rm -f ${vm.vmName}`);
+    const runIdx = calls.findIndex((c) => c[0] === 'run');
+    assert.ok(unpauseIdx >= 0, 'unpause must be attempted first');
+    assert.ok(rmIdx > unpauseIdx, 'fallback must rm -f the paused container after unpause fails');
+    assert.ok(runIdx > rmIdx, 'fallback must recreate the container with run after rm -f');
+    assert.ok(
+      warnings.some(
+        (w) => w.includes('[hi0-vm]') && w.includes('unpause') && w.includes('cgroup freezer error'),
+      ),
+      'failed unpause must log a [hi0-vm] warning with the CLI error detail',
+    );
+  } finally {
+    await launcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('DockerVmDriver: failed unpause propagates error when cold restart fallback also fails', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-docker-unpause-fallback-fail-'));
+  let guestHealthy = true;
+  let containerExists = true;
+  let containerRunning = true;
+  let containerPaused = false;
+  const calls: string[][] = [];
+  const launcher = await startFakeGuestLauncher(() => guestHealthy);
+
+  t.mock.method(console, 'warn', () => {});
+
+  try {
+    const vm: DockerVmDriver = new DockerVmDriver({
+      baseDataDir: dir,
+      launcherPort: launcher.port,
+      cpus: 4,
+      memory: '4G',
+      execCli: async (args): Promise<string> => {
+        calls.push([...args]);
+        if (args[0] === 'info') return '27.0.0';
+        if (args[0] === 'inspect') {
+          if (!containerExists) {
+            throw Object.assign(new Error('Command failed'), {
+              stderr: `Error: No such object: ${vm.vmName}`,
+            });
+          }
+          return JSON.stringify([
+            {
+              State: {
+                Running: containerRunning,
+                Paused: containerPaused,
+                Status: containerPaused ? 'paused' : containerRunning ? 'running' : 'exited',
+              },
+              NetworkSettings: {
+                Ports: {
+                  '48080/tcp': [{ HostPort: String(vm.displayPort) }],
+                  '48081/tcp': [{ HostPort: String(vm.launcherPort) }],
+                },
+              },
+            },
+          ]);
+        }
+        if (args[0] === 'pause') {
+          containerPaused = true;
+          guestHealthy = false;
+          return '';
+        }
+        if (args[0] === 'unpause') {
+          throw Object.assign(new Error('unpause failed'), {
+            stderr: 'Error response from daemon: cannot unpause container',
+          });
+        }
+        if (args[0] === 'rm') {
+          containerExists = false;
+          containerRunning = false;
+          containerPaused = false;
+          guestHealthy = false;
+          return '';
+        }
+        if (args[0] === 'run') {
+          throw Object.assign(new Error('docker run failed'), {
+            stderr: 'Error response from daemon: unable to start container',
+          });
+        }
+        return '';
+      },
+    });
+    vm.applyNetworkEgressPolicy = async (policy) => ({
+      ok: true,
+      firewallActive: true,
+      mode: policy.mode,
+      allowedDomains: policy.allowedDomains,
+      appliedAt: Date.now(),
+    });
+
+    const paused = await vm.pause();
+    assert.equal(paused.lifecycleState, 'paused');
+
+    calls.length = 0;
+    await assert.rejects(() => vm.resume(), /docker run failed/);
+    assert.equal(calls.filter((c) => c[0] === 'unpause').length, 1);
+    assert.ok(calls.some((c) => c.join(' ') === `rm -f ${vm.vmName}`));
+    assert.ok(calls.some((c) => c[0] === 'run'));
+    assert.equal((await vm.status()).lifecycleState, 'paused');
+  } finally {
+    await launcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('DockerVmDriver: restart, stopAndRemove, ensureRunning, and restoreSnapshot succeed while paused', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hi0-docker-paused-ops-'));
   let guestHealthy = true;
