@@ -132,9 +132,13 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Lint Swift mac-shell formatting
+        shell: bash
+        run: swift format lint --strict --recursive --configuration apps/mac-shell/.swift-format apps/mac-shell/Sources apps/mac-shell/Tests
+
       - name: Test Swift mac-shell unit tests
         shell: bash
-        run: swift test --package-path apps/mac-shell
+        run: swift test --package-path apps/mac-shell -Xswiftc -warnings-as-errors
 
       - name: Configure optional macOS Developer ID signing & notarization
         shell: bash

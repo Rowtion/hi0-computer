@@ -20,6 +20,33 @@ Notes:
 - Format code with `cargo fmt --all` inside `apps/win-shell` so `cargo fmt --all -- --check` exits with code 0.
 - Do not suppress `clippy` warnings globally; fix reported lints directly.
 
+## Swift (`apps/mac-shell`)
+
+Run the full macOS Swift check suite (identical to CI) before pushing Swift changes:
+
+```bash
+pnpm mac:check
+```
+
+Or run each check individually using the preinstalled Swift toolchain:
+
+```bash
+# Formatting & lint check (strict)
+swift format lint --strict --recursive --configuration apps/mac-shell/.swift-format apps/mac-shell/Sources apps/mac-shell/Tests
+
+# Unit tests with warnings as errors
+swift test --package-path apps/mac-shell -Xswiftc -warnings-as-errors
+
+# Build Hi0.app without bundling runtime (invokes swiftc with -warnings-as-errors)
+HI0_BUNDLE_RUNTIME=0 pnpm mac:build
+```
+
+To auto-format Swift files under `apps/mac-shell/`:
+
+```bash
+swift format format --in-place --recursive --configuration apps/mac-shell/.swift-format apps/mac-shell/Sources apps/mac-shell/Tests
+```
+
 ## Container Python Checks (`container/`)
 
 The guest runtime and tests under `container/` target Python 3.13 (matching `debian:trixie-slim` in `container/Containerfile`) and are configured in the root `pyproject.toml`.

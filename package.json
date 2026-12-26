@@ -33,6 +33,7 @@
     "release:manifest": "node --import tsx scripts/generate-release-manifest.mjs",
     "verify:fx": "node scripts/verify-fx.mjs",
     "verify:managed": "node scripts/verify-fx.mjs --mode managed",
+    "mac:check": "swift format lint --strict --recursive --configuration apps/mac-shell/.swift-format apps/mac-shell/Sources apps/mac-shell/Tests && swift test --package-path apps/mac-shell -Xswiftc -warnings-as-errors && HI0_BUNDLE_RUNTIME=0 pnpm mac:build",
     "mac:build": "bash apps/mac-shell/build.sh",
     "preview:mac-app": "bash scripts/build-preview-mac-app.sh",
     "mac:dmg": "bash scripts/build-dmg.sh",

@@ -5,11 +5,11 @@ import Security
 import WebKit
 
 private let hi0MarkSVG = #"""
-<svg xmlns="http://www.w3.org/2000/svg" width="38" height="38" viewBox="132 132 760 760" fill="none" aria-hidden="true"><path fill="currentColor" fill-rule="evenodd" d="M 452.5 184.1 A 27.0 27.0 0 0 1 472.4 181.9 L 753.9 259.7 A 26.0 26.0 0 0 1 773.0 284.8 L 773.0 304.6 A 6.0 6.0 0 0 0 777.2 310.3 L 800.0 317.6 A 20.0 20.0 0 0 1 814.0 336.6 L 814.0 524.6 A 22.0 22.0 0 0 1 804.7 542.6 L 772.1 565.5 A 5.0 5.0 0 0 0 770.0 569.6 L 770.0 573.3 A 5.0 5.0 0 0 0 773.6 578.1 L 799.7 585.8 A 20.0 20.0 0 0 1 814.0 604.9 L 814.0 664.4 A 22.0 22.0 0 0 1 804.4 682.5 L 576.2 838.0 A 26.0 26.0 0 0 1 554.1 841.4 L 227.1 743.1 A 24.0 24.0 0 0 1 210.0 720.2 L 210.0 695.0 A 22.0 22.0 0 0 1 216.3 679.6 L 296.7 597.4 A 22.0 22.0 0 0 1 316.6 591.2 L 351.1 597.9 A 5.0 5.0 0 0 0 357.0 592.9 L 357.0 584.7 A 5.0 5.0 0 0 0 353.5 579.9 L 320.5 569.5 A 25.0 25.0 0 0 1 303.0 545.7 L 303.0 278.4 A 24.0 24.0 0 0 1 315.7 257.2 Z M 374.5 322.8 C 420.2 328.0 526.8 360.0 572.5 382.2 C 589.9 387.4 600.5 401.2 600.5 418.6 C 606.0 453.7 606.0 542.8 600.5 574.6 C 600.5 592.0 589.9 599.4 572.5 594.2 C 526.8 589.0 420.2 557.0 374.5 534.8 C 357.1 529.6 346.5 515.8 346.5 498.4 C 341.0 463.3 341.0 374.2 346.5 342.4 C 346.5 325.0 357.1 317.6 374.5 322.8 Z M 318.3 689.3 A 7.5 7.5 0 0 1 325.9 687.3 L 465.1 729.1 A 6.6 6.6 0 0 1 467.9 740.0 L 462.2 745.9 A 7.5 7.5 0 0 1 454.6 747.9 L 315.4 706.1 A 6.6 6.6 0 0 1 312.6 695.2 Z M 559.2 694.9 A 5.5 5.5 0 0 1 564.7 693.5 L 586.8 700.1 A 5.5 5.5 0 0 1 589.2 709.2 L 576.8 721.9 A 5.5 5.5 0 0 1 571.3 723.3 L 549.2 716.7 A 5.5 5.5 0 0 1 546.8 707.6 Z M 432.0 425.8 L 432.0 464.8 C 432.0 475.2 423.5 481.2 413.0 478.1 C 402.5 474.9 394.0 463.8 394.0 453.3 L 394.0 414.3 C 394.0 403.9 402.5 397.9 413.0 401.1 C 423.5 404.2 432.0 415.3 432.0 425.8 Z M 544.5 459.5 L 544.5 498.5 C 544.5 509.0 536.0 514.9 525.5 511.8 C 515.0 508.7 506.5 497.6 506.5 487.1 L 506.5 448.1 C 506.5 437.6 515.0 431.7 525.5 434.8 C 536.0 437.9 544.5 449.0 544.5 459.5 Z" /></svg>
-"""#
+    <svg xmlns="http://www.w3.org/2000/svg" width="38" height="38" viewBox="132 132 760 760" fill="none" aria-hidden="true"><path fill="currentColor" fill-rule="evenodd" d="M 452.5 184.1 A 27.0 27.0 0 0 1 472.4 181.9 L 753.9 259.7 A 26.0 26.0 0 0 1 773.0 284.8 L 773.0 304.6 A 6.0 6.0 0 0 0 777.2 310.3 L 800.0 317.6 A 20.0 20.0 0 0 1 814.0 336.6 L 814.0 524.6 A 22.0 22.0 0 0 1 804.7 542.6 L 772.1 565.5 A 5.0 5.0 0 0 0 770.0 569.6 L 770.0 573.3 A 5.0 5.0 0 0 0 773.6 578.1 L 799.7 585.8 A 20.0 20.0 0 0 1 814.0 604.9 L 814.0 664.4 A 22.0 22.0 0 0 1 804.4 682.5 L 576.2 838.0 A 26.0 26.0 0 0 1 554.1 841.4 L 227.1 743.1 A 24.0 24.0 0 0 1 210.0 720.2 L 210.0 695.0 A 22.0 22.0 0 0 1 216.3 679.6 L 296.7 597.4 A 22.0 22.0 0 0 1 316.6 591.2 L 351.1 597.9 A 5.0 5.0 0 0 0 357.0 592.9 L 357.0 584.7 A 5.0 5.0 0 0 0 353.5 579.9 L 320.5 569.5 A 25.0 25.0 0 0 1 303.0 545.7 L 303.0 278.4 A 24.0 24.0 0 0 1 315.7 257.2 Z M 374.5 322.8 C 420.2 328.0 526.8 360.0 572.5 382.2 C 589.9 387.4 600.5 401.2 600.5 418.6 C 606.0 453.7 606.0 542.8 600.5 574.6 C 600.5 592.0 589.9 599.4 572.5 594.2 C 526.8 589.0 420.2 557.0 374.5 534.8 C 357.1 529.6 346.5 515.8 346.5 498.4 C 341.0 463.3 341.0 374.2 346.5 342.4 C 346.5 325.0 357.1 317.6 374.5 322.8 Z M 318.3 689.3 A 7.5 7.5 0 0 1 325.9 687.3 L 465.1 729.1 A 6.6 6.6 0 0 1 467.9 740.0 L 462.2 745.9 A 7.5 7.5 0 0 1 454.6 747.9 L 315.4 706.1 A 6.6 6.6 0 0 1 312.6 695.2 Z M 559.2 694.9 A 5.5 5.5 0 0 1 564.7 693.5 L 586.8 700.1 A 5.5 5.5 0 0 1 589.2 709.2 L 576.8 721.9 A 5.5 5.5 0 0 1 571.3 723.3 L 549.2 716.7 A 5.5 5.5 0 0 1 546.8 707.6 Z M 432.0 425.8 L 432.0 464.8 C 432.0 475.2 423.5 481.2 413.0 478.1 C 402.5 474.9 394.0 463.8 394.0 453.3 L 394.0 414.3 C 394.0 403.9 402.5 397.9 413.0 401.1 C 423.5 404.2 432.0 415.3 432.0 425.8 Z M 544.5 459.5 L 544.5 498.5 C 544.5 509.0 536.0 514.9 525.5 511.8 C 515.0 508.7 506.5 497.6 506.5 487.1 L 506.5 448.1 C 506.5 437.6 515.0 431.7 525.5 434.8 C 536.0 437.9 544.5 449.0 544.5 459.5 Z" /></svg>
+    """#
 
-private extension SingleInstanceLock {
-    static func acquireOrFocusExisting() -> SingleInstanceLock? {
+extension SingleInstanceLock {
+    fileprivate static func acquireOrFocusExisting() -> SingleInstanceLock? {
         SingleInstanceLock.acquire(in: resolveHi0DataDir()) { lockPath, existingPid in
             notifyAndFocusExisting(lockPath: lockPath, existingPid: existingPid)
         }
@@ -25,13 +25,14 @@ private extension SingleInstanceLock {
         )
         let selfPid = ProcessInfo.processInfo.processIdentifier
         if let pid = existingPid, pid != selfPid,
-           let running = NSRunningApplication(processIdentifier: pid) {
+            let running = NSRunningApplication(processIdentifier: pid)
+        {
             running.activate(options: [.activateAllWindows])
             return
         }
         let bundleId = resolveAppBundleId()
         for running in NSRunningApplication.runningApplications(withBundleIdentifier: bundleId)
-            where running.processIdentifier != selfPid {
+        where running.processIdentifier != selfPid {
             running.activate(options: [.activateAllWindows])
             break
         }
@@ -206,7 +207,9 @@ private enum ExternalHubAuthKind {
     case mintedViewerToken(token: String, mcpSessionId: String?, bearerToken: String, userId: String)
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate, WKNavigationDelegate,
+    WKUIDelegate, WKScriptMessageHandler
+{
     private static let cloudCanvasColor = NSColor(
         srgbRed: 249.0 / 255.0,
         green: 249.0 / 255.0,
@@ -313,7 +316,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let env = ProcessInfo.processInfo.environment
         if let envToken = env["HI0_HUB_SESSION_TOKEN"]?
             .trimmingCharacters(in: .whitespacesAndNewlines),
-           !envToken.isEmpty {
+            !envToken.isEmpty
+        {
             self.hubSessionToken = envToken
             self.hasExternalSessionToken = true
         } else {
@@ -347,19 +351,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     ) -> Int {
         var requestedPort: Int?
         if let rawPort = environment["HI0_PORT"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !rawPort.isEmpty,
-           let parsed = Int(rawPort) {
+            !rawPort.isEmpty,
+            let parsed = Int(rawPort)
+        {
             requestedPort = parsed
         } else if let rawHubPort = environment["HI0_HUB_PORT"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !rawHubPort.isEmpty,
-                  let parsed = Int(rawHubPort) {
+            !rawHubPort.isEmpty,
+            let parsed = Int(rawHubPort)
+        {
             requestedPort = parsed
         } else if let plistNum = Bundle.main.object(forInfoDictionaryKey: "HI0Port") as? NSNumber {
             requestedPort = plistNum.intValue
         } else if let plistStr = (Bundle.main.object(forInfoDictionaryKey: "HI0Port") as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines),
-                  !plistStr.isEmpty,
-                  let parsed = Int(plistStr) {
+            !plistStr.isEmpty,
+            let parsed = Int(plistStr)
+        {
             requestedPort = parsed
         }
 
@@ -455,14 +462,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         if let rawShow = environment["HI0_SHOW_WINDOW"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased(),
-           !rawShow.isEmpty {
+            !rawShow.isEmpty
+        {
             if rawShow == "0" || rawShow == "false" { return false }
             if rawShow == "1" || rawShow == "true" { return true }
         }
         if let rawHidden = environment["HI0_START_HIDDEN"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased(),
-           rawHidden == "1" || rawHidden == "true" {
+            rawHidden == "1" || rawHidden == "true"
+        {
             return false
         }
         return true
@@ -490,115 +499,115 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let config = WKWebViewConfiguration()
         config.mediaTypesRequiringUserActionForPlayback = []
         #if DEBUG
-        config.preferences.setValue(true, forKey: "developerExtrasEnabled")
+            config.preferences.setValue(true, forKey: "developerExtrasEnabled")
         #else
-        config.preferences.setValue(false, forKey: "developerExtrasEnabled")
+            config.preferences.setValue(false, forKey: "developerExtrasEnabled")
         #endif
 
         let bridgeScript = """
-        (function() {
-          if (window !== window.top) return;
-          function send(kind, msg) {
-            try {
-              window.webkit.messageHandlers.hi0Log.postMessage(kind + ': ' + String(msg));
-            } catch (_) {}
-          }
-          var origErr = console.error;
-          console.error = function() {
-            send('console.error', Array.prototype.slice.call(arguments).map(String).join(' '));
-            return origErr.apply(console, arguments);
-          };
-          window.addEventListener('error', function(e) {
-            send('window.error', (e && e.message) || e);
-          });
-          window.addEventListener('unhandledrejection', function(e) {
-            send('unhandledrejection', (e && e.reason && (e.reason.stack || e.reason.message)) || e.reason);
-          });
-        })();
-        """
-        let nativeBridgeScript = """
-        (function() {
-          if (window !== window.top) return;
-          var nextId = 1;
-          var pending = Object.create(null);
-          window.__hi0ResolvePickFolder = function(id, path) {
-            var entry = pending[id];
-            if (!entry) return;
-            delete pending[id];
-            entry.resolve(typeof path === 'string' ? path : null);
-          };
-          window.__hi0RejectPickFolder = function(id, reason) {
-            var entry = pending[id];
-            if (!entry) return;
-            delete pending[id];
-            entry.reject(new Error(reason || 'pickFolder failed'));
-          };
-          window.hi0Native = {
-            isDesktopShell: true,
-            platform: 'macos',
-            secretStorageBackend: 'macos-keychain',
-            startWindowDrag: function() {
-              try { window.webkit.messageHandlers.hi0WindowDrag.postMessage('drag'); } catch (_) {}
-            },
-            toggleWindowZoom: function() {
-              try { window.webkit.messageHandlers.hi0WindowDrag.postMessage('zoom'); } catch (_) {}
-            },
-            minimizeWindow: function() {
-              try { window.webkit.messageHandlers.hi0WindowDrag.postMessage('minimize'); } catch (_) {}
-            },
-            closeWindow: function() {
-              try { window.webkit.messageHandlers.hi0WindowDrag.postMessage('close'); } catch (_) {}
-            },
-            pickFolder: function() {
-              return new Promise(function(resolve, reject) {
-                var id = String(nextId++);
-                pending[id] = { resolve: resolve, reject: reject };
+            (function() {
+              if (window !== window.top) return;
+              function send(kind, msg) {
                 try {
-                  window.webkit.messageHandlers.hi0PickFolder.postMessage({ id: id });
-                } catch (err) {
-                  delete pending[id];
-                  reject(err);
-                }
-              });
-            },
-            setLocale: function(locale) {
-              try {
-                if (typeof locale === 'string' && locale) {
-                  window.webkit.messageHandlers.hi0SetLocale.postMessage(locale);
-                }
-              } catch (_) {}
-            },
-            setTheme: function(theme) {
-              try {
-                if (typeof theme === 'string' && theme) {
-                  window.webkit.messageHandlers.hi0SetTheme.postMessage(theme);
-                }
-              } catch (_) {}
-            },
-            quitForUpdate: function() {
-              try { window.webkit.messageHandlers.hi0QuitForUpdate.postMessage('apply'); } catch (_) {}
-            },
-            requestAttention: function() {
-              try { window.webkit.messageHandlers.hi0RequestAttention.postMessage('attention'); } catch (_) {}
-            },
-            openLogsFolder: function() {
-              try { window.webkit.messageHandlers.hi0OpenLogsFolder.postMessage('open'); } catch (_) {}
-            }
-          };
-          var markShell = function() {
-            var root = document.documentElement;
-            if (root) {
-              root.dataset.hi0Shell = 'macos';
-              if (!root.dataset.hi0Fullscreen) {
-                root.dataset.hi0Fullscreen = 'false';
-                root.style.setProperty('--hi0-macos-titlebar-inset', '28px');
+                  window.webkit.messageHandlers.hi0Log.postMessage(kind + ': ' + String(msg));
+                } catch (_) {}
               }
-            }
-          };
-          markShell();
-          document.addEventListener('DOMContentLoaded', markShell, { once: true });
-        })();
-        """
+              var origErr = console.error;
+              console.error = function() {
+                send('console.error', Array.prototype.slice.call(arguments).map(String).join(' '));
+                return origErr.apply(console, arguments);
+              };
+              window.addEventListener('error', function(e) {
+                send('window.error', (e && e.message) || e);
+              });
+              window.addEventListener('unhandledrejection', function(e) {
+                send('unhandledrejection', (e && e.reason && (e.reason.stack || e.reason.message)) || e.reason);
+              });
+            })();
+            """
+        let nativeBridgeScript = """
+            (function() {
+              if (window !== window.top) return;
+              var nextId = 1;
+              var pending = Object.create(null);
+              window.__hi0ResolvePickFolder = function(id, path) {
+                var entry = pending[id];
+                if (!entry) return;
+                delete pending[id];
+                entry.resolve(typeof path === 'string' ? path : null);
+              };
+              window.__hi0RejectPickFolder = function(id, reason) {
+                var entry = pending[id];
+                if (!entry) return;
+                delete pending[id];
+                entry.reject(new Error(reason || 'pickFolder failed'));
+              };
+              window.hi0Native = {
+                isDesktopShell: true,
+                platform: 'macos',
+                secretStorageBackend: 'macos-keychain',
+                startWindowDrag: function() {
+                  try { window.webkit.messageHandlers.hi0WindowDrag.postMessage('drag'); } catch (_) {}
+                },
+                toggleWindowZoom: function() {
+                  try { window.webkit.messageHandlers.hi0WindowDrag.postMessage('zoom'); } catch (_) {}
+                },
+                minimizeWindow: function() {
+                  try { window.webkit.messageHandlers.hi0WindowDrag.postMessage('minimize'); } catch (_) {}
+                },
+                closeWindow: function() {
+                  try { window.webkit.messageHandlers.hi0WindowDrag.postMessage('close'); } catch (_) {}
+                },
+                pickFolder: function() {
+                  return new Promise(function(resolve, reject) {
+                    var id = String(nextId++);
+                    pending[id] = { resolve: resolve, reject: reject };
+                    try {
+                      window.webkit.messageHandlers.hi0PickFolder.postMessage({ id: id });
+                    } catch (err) {
+                      delete pending[id];
+                      reject(err);
+                    }
+                  });
+                },
+                setLocale: function(locale) {
+                  try {
+                    if (typeof locale === 'string' && locale) {
+                      window.webkit.messageHandlers.hi0SetLocale.postMessage(locale);
+                    }
+                  } catch (_) {}
+                },
+                setTheme: function(theme) {
+                  try {
+                    if (typeof theme === 'string' && theme) {
+                      window.webkit.messageHandlers.hi0SetTheme.postMessage(theme);
+                    }
+                  } catch (_) {}
+                },
+                quitForUpdate: function() {
+                  try { window.webkit.messageHandlers.hi0QuitForUpdate.postMessage('apply'); } catch (_) {}
+                },
+                requestAttention: function() {
+                  try { window.webkit.messageHandlers.hi0RequestAttention.postMessage('attention'); } catch (_) {}
+                },
+                openLogsFolder: function() {
+                  try { window.webkit.messageHandlers.hi0OpenLogsFolder.postMessage('open'); } catch (_) {}
+                }
+              };
+              var markShell = function() {
+                var root = document.documentElement;
+                if (root) {
+                  root.dataset.hi0Shell = 'macos';
+                  if (!root.dataset.hi0Fullscreen) {
+                    root.dataset.hi0Fullscreen = 'false';
+                    root.style.setProperty('--hi0-macos-titlebar-inset', '28px');
+                  }
+                }
+              };
+              markShell();
+              document.addEventListener('DOMContentLoaded', markShell, { once: true });
+            })();
+            """
         let userContent = WKUserContentController()
         userContent.add(self, name: "hi0Log")
         userContent.add(self, name: "hi0PickFolder")
@@ -705,13 +714,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let fsLiteral = isFullScreen ? "true" : "false"
         let insetLiteral = isFullScreen ? "0px" : "28px"
         let js = """
-        (function() {
-          var r = document.documentElement;
-          if (!r) return;
-          r.dataset.hi0Fullscreen = '\(fsLiteral)';
-          r.style.setProperty('--hi0-macos-titlebar-inset', '\(insetLiteral)');
-        })();
-        """
+            (function() {
+              var r = document.documentElement;
+              if (!r) return;
+              r.dataset.hi0Fullscreen = '\(fsLiteral)';
+              r.style.setProperty('--hi0-macos-titlebar-inset', '\(insetLiteral)');
+            })();
+            """
         webView?.evaluateJavaScript(js, completionHandler: nil)
     }
 
@@ -908,17 +917,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         var i = 0
         func hexVal(_ b: UInt8) -> UInt8? {
             switch b {
-            case 48...57: return b - 48       // 0-9
+            case 48...57: return b - 48  // 0-9
             case 65...70: return b - 65 + 10  // A-F
-            case 97...102: return b - 97 + 10 // a-f
+            case 97...102: return b - 97 + 10  // a-f
             default: return nil
             }
         }
         while i < bytes.count {
-            if bytes[i] == 37 { // '%'
+            if bytes[i] == 37 {  // '%'
                 guard i + 2 < bytes.count,
-                      let hi = hexVal(bytes[i + 1]),
-                      let lo = hexVal(bytes[i + 2]) else {
+                    let hi = hexVal(bytes[i + 1]),
+                    let lo = hexVal(bytes[i + 2])
+                else {
                     return nil
                 }
                 let decoded = (hi << 4) | lo
@@ -956,7 +966,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private func rawPercentEncodedPath(for url: URL?) -> String {
         guard let url else { return "/" }
         if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
-           !comps.percentEncodedPath.isEmpty {
+            !comps.percentEncodedPath.isEmpty
+        {
             return comps.percentEncodedPath
         }
         return url.path.isEmpty ? "/" : url.path
@@ -1023,7 +1034,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 self.stopManagedHubProcess(reason: "user retry") { [weak self] in
                     guard let self, !self.isTerminating else { return }
                     if !self.isLocalPortAvailable(self.hubPort),
-                       let freePort = self.pickNonReservedFreeLocalPort() {
+                        let freePort = self.pickNonReservedFreeLocalPort()
+                    {
                         self.logShell("port \(self.hubPort) occupied during retry; switching to \(freePort)")
                         self.hubPort = freePort
                     }
@@ -1168,8 +1180,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     private func jsonStringLiteral(_ value: String) -> String? {
         guard let data = try? JSONSerialization.data(withJSONObject: [value]),
-              let encoded = String(data: data, encoding: .utf8),
-              encoded.count >= 2 else {
+            let encoded = String(data: data, encoding: .utf8),
+            encoded.count >= 2
+        else {
             return nil
         }
         return String(encoded.dropFirst().dropLast())
@@ -1286,12 +1299,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             logShell("scheduling webView reload retry attempt=\(attempt)/\(maxWebViewLoadRetryAttempts) in \(delay)s")
             let work = DispatchWorkItem { [weak self] in
                 guard let self,
-                      !self.isTerminating,
-                      self.window.isVisible,
-                      !self.window.isMiniaturized,
-                      self.hubReady,
-                      !self.webViewLoadedHub,
-                      !self.webViewLoadInFlight else {
+                    !self.isTerminating,
+                    self.window.isVisible,
+                    !self.window.isMiniaturized,
+                    self.hubReady,
+                    !self.webViewLoadedHub,
+                    !self.webViewLoadInFlight
+                else {
                     return
                 }
                 self.webViewRetryWorkItem = nil
@@ -1303,10 +1317,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
 
         webViewLoadRetryAttempts = 0
-        let title = currentLocale.hasPrefix("en")
+        let title =
+            currentLocale.hasPrefix("en")
             ? "Unable to Load \(appDisplayName)"
             : "无法加载 \(appDisplayName) 界面"
-        let detail = currentLocale.hasPrefix("en")
+        let detail =
+            currentLocale.hasPrefix("en")
             ? "The workspace view failed to load (\(error.localizedDescription)). Click Retry to reconnect."
             : "工作区界面加载失败（\(error.localizedDescription)）。请点击重试重新连接。"
         showStartupErrorPage(title: title, detail: detail)
@@ -1341,11 +1357,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             return
         }
         guard webViewCrashTracker.recordAndShouldReload() else {
-            logShell("webContentProcessDidTerminate exceeded crash budget (3 reloads in 30s); showing startup error page")
-            let title = currentLocale.hasPrefix("en")
+            logShell(
+                "webContentProcessDidTerminate exceeded crash budget (3 reloads in 30s); showing startup error page")
+            let title =
+                currentLocale.hasPrefix("en")
                 ? "\(appDisplayName) Renderer Crashed"
                 : "\(appDisplayName) 界面渲染异常"
-            let detail = currentLocale.hasPrefix("en")
+            let detail =
+                currentLocale.hasPrefix("en")
                 ? "WebView content process exited repeatedly. Click Retry to reload the interface."
                 : "界面渲染进程多次意外退出。请点击重试恢复界面。"
             showStartupErrorPage(title: title, detail: detail)
@@ -1378,12 +1397,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             return nil
         }
         if let url = navigationAction.request.url,
-           let scheme = url.scheme?.lowercased(),
-           scheme == "https" || scheme == "http" {
+            let scheme = url.scheme?.lowercased(),
+            scheme == "https" || scheme == "http"
+        {
             let host = url.host?.lowercased() ?? ""
             let port = url.port ?? (scheme == "https" ? 443 : 80)
             if scheme == "http" && isLocalHubHost(host) && port == hubPort
-                && isUntrustedHubApiPath(rawPercentEncodedPath(for: url)) {
+                && isUntrustedHubApiPath(rawPercentEncodedPath(for: url))
+            {
                 logShell("blocked popup targeting Hub /api/* path")
                 return nil
             }
@@ -1511,97 +1532,189 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
             let p = CGMutablePath()
             p.move(to: CGPoint(x: 452.5, y: 184.1))
-            p.addCurve(to: CGPoint(x: 472.4, y: 181.9), control1: CGPoint(x: 458.6, y: 180.8), control2: CGPoint(x: 465.7, y: 180.1))
+            p.addCurve(
+                to: CGPoint(x: 472.4, y: 181.9), control1: CGPoint(x: 458.6, y: 180.8),
+                control2: CGPoint(x: 465.7, y: 180.1))
             p.addLine(to: CGPoint(x: 753.9, y: 259.7))
-            p.addCurve(to: CGPoint(x: 773.0, y: 284.8), control1: CGPoint(x: 765.2, y: 262.8), control2: CGPoint(x: 773.0, y: 273.1))
+            p.addCurve(
+                to: CGPoint(x: 773.0, y: 284.8), control1: CGPoint(x: 765.2, y: 262.8),
+                control2: CGPoint(x: 773.0, y: 273.1))
             p.addLine(to: CGPoint(x: 773.0, y: 304.6))
-            p.addCurve(to: CGPoint(x: 777.2, y: 310.3), control1: CGPoint(x: 773.0, y: 307.2), control2: CGPoint(x: 774.7, y: 309.5))
+            p.addCurve(
+                to: CGPoint(x: 777.2, y: 310.3), control1: CGPoint(x: 773.0, y: 307.2),
+                control2: CGPoint(x: 774.7, y: 309.5))
             p.addLine(to: CGPoint(x: 800.0, y: 317.6))
-            p.addCurve(to: CGPoint(x: 814.0, y: 336.6), control1: CGPoint(x: 808.3, y: 320.2), control2: CGPoint(x: 814.0, y: 327.9))
+            p.addCurve(
+                to: CGPoint(x: 814.0, y: 336.6), control1: CGPoint(x: 808.3, y: 320.2),
+                control2: CGPoint(x: 814.0, y: 327.9))
             p.addLine(to: CGPoint(x: 814.0, y: 524.6))
-            p.addCurve(to: CGPoint(x: 804.7, y: 542.6), control1: CGPoint(x: 814.0, y: 531.8), control2: CGPoint(x: 810.5, y: 538.5))
+            p.addCurve(
+                to: CGPoint(x: 804.7, y: 542.6), control1: CGPoint(x: 814.0, y: 531.8),
+                control2: CGPoint(x: 810.5, y: 538.5))
             p.addLine(to: CGPoint(x: 772.1, y: 565.5))
-            p.addCurve(to: CGPoint(x: 770.0, y: 569.6), control1: CGPoint(x: 770.8, y: 566.4), control2: CGPoint(x: 770.0, y: 568.0))
+            p.addCurve(
+                to: CGPoint(x: 770.0, y: 569.6), control1: CGPoint(x: 770.8, y: 566.4),
+                control2: CGPoint(x: 770.0, y: 568.0))
             p.addLine(to: CGPoint(x: 770.0, y: 573.3))
-            p.addCurve(to: CGPoint(x: 773.6, y: 578.1), control1: CGPoint(x: 770.0, y: 575.5), control2: CGPoint(x: 771.5, y: 577.5))
+            p.addCurve(
+                to: CGPoint(x: 773.6, y: 578.1), control1: CGPoint(x: 770.0, y: 575.5),
+                control2: CGPoint(x: 771.5, y: 577.5))
             p.addLine(to: CGPoint(x: 799.7, y: 585.8))
-            p.addCurve(to: CGPoint(x: 814.0, y: 604.9), control1: CGPoint(x: 808.2, y: 588.3), control2: CGPoint(x: 814.0, y: 596.1))
+            p.addCurve(
+                to: CGPoint(x: 814.0, y: 604.9), control1: CGPoint(x: 808.2, y: 588.3),
+                control2: CGPoint(x: 814.0, y: 596.1))
             p.addLine(to: CGPoint(x: 814.0, y: 664.4))
-            p.addCurve(to: CGPoint(x: 804.4, y: 682.5), control1: CGPoint(x: 814.0, y: 671.6), control2: CGPoint(x: 810.4, y: 678.4))
+            p.addCurve(
+                to: CGPoint(x: 804.4, y: 682.5), control1: CGPoint(x: 814.0, y: 671.6),
+                control2: CGPoint(x: 810.4, y: 678.4))
             p.addLine(to: CGPoint(x: 576.2, y: 838.0))
-            p.addCurve(to: CGPoint(x: 554.1, y: 841.4), control1: CGPoint(x: 569.7, y: 842.4), control2: CGPoint(x: 561.6, y: 843.7))
+            p.addCurve(
+                to: CGPoint(x: 554.1, y: 841.4), control1: CGPoint(x: 569.7, y: 842.4),
+                control2: CGPoint(x: 561.6, y: 843.7))
             p.addLine(to: CGPoint(x: 227.1, y: 743.1))
-            p.addCurve(to: CGPoint(x: 210.0, y: 720.2), control1: CGPoint(x: 217.0, y: 740.1), control2: CGPoint(x: 210.0, y: 730.8))
+            p.addCurve(
+                to: CGPoint(x: 210.0, y: 720.2), control1: CGPoint(x: 217.0, y: 740.1),
+                control2: CGPoint(x: 210.0, y: 730.8))
             p.addLine(to: CGPoint(x: 210.0, y: 695.0))
-            p.addCurve(to: CGPoint(x: 216.3, y: 679.6), control1: CGPoint(x: 210.0, y: 689.2), control2: CGPoint(x: 212.3, y: 683.7))
+            p.addCurve(
+                to: CGPoint(x: 216.3, y: 679.6), control1: CGPoint(x: 210.0, y: 689.2),
+                control2: CGPoint(x: 212.3, y: 683.7))
             p.addLine(to: CGPoint(x: 296.7, y: 597.4))
-            p.addCurve(to: CGPoint(x: 316.6, y: 591.2), control1: CGPoint(x: 301.9, y: 592.1), control2: CGPoint(x: 309.3, y: 589.8))
+            p.addCurve(
+                to: CGPoint(x: 316.6, y: 591.2), control1: CGPoint(x: 301.9, y: 592.1),
+                control2: CGPoint(x: 309.3, y: 589.8))
             p.addLine(to: CGPoint(x: 351.1, y: 597.9))
-            p.addCurve(to: CGPoint(x: 355.2, y: 596.8), control1: CGPoint(x: 352.6, y: 598.2), control2: CGPoint(x: 354.1, y: 597.8))
-            p.addCurve(to: CGPoint(x: 357.0, y: 592.9), control1: CGPoint(x: 356.4, y: 595.8), control2: CGPoint(x: 357.0, y: 594.4))
+            p.addCurve(
+                to: CGPoint(x: 355.2, y: 596.8), control1: CGPoint(x: 352.6, y: 598.2),
+                control2: CGPoint(x: 354.1, y: 597.8))
+            p.addCurve(
+                to: CGPoint(x: 357.0, y: 592.9), control1: CGPoint(x: 356.4, y: 595.8),
+                control2: CGPoint(x: 357.0, y: 594.4))
             p.addLine(to: CGPoint(x: 357.0, y: 584.7))
-            p.addCurve(to: CGPoint(x: 353.5, y: 579.9), control1: CGPoint(x: 357.0, y: 582.5), control2: CGPoint(x: 355.6, y: 580.6))
+            p.addCurve(
+                to: CGPoint(x: 353.5, y: 579.9), control1: CGPoint(x: 357.0, y: 582.5),
+                control2: CGPoint(x: 355.6, y: 580.6))
             p.addLine(to: CGPoint(x: 320.5, y: 569.5))
-            p.addCurve(to: CGPoint(x: 303.0, y: 545.7), control1: CGPoint(x: 310.1, y: 566.2), control2: CGPoint(x: 303.0, y: 556.6))
+            p.addCurve(
+                to: CGPoint(x: 303.0, y: 545.7), control1: CGPoint(x: 310.1, y: 566.2),
+                control2: CGPoint(x: 303.0, y: 556.6))
             p.addLine(to: CGPoint(x: 303.0, y: 278.4))
-            p.addCurve(to: CGPoint(x: 315.7, y: 257.2), control1: CGPoint(x: 303.0, y: 269.5), control2: CGPoint(x: 307.9, y: 261.4))
+            p.addCurve(
+                to: CGPoint(x: 315.7, y: 257.2), control1: CGPoint(x: 303.0, y: 269.5),
+                control2: CGPoint(x: 307.9, y: 261.4))
             p.closeSubpath()
 
             // Barrel-curved CRT screen cutout
             p.move(to: CGPoint(x: 374.5, y: 322.8))
-            p.addCurve(to: CGPoint(x: 572.5, y: 382.2), control1: CGPoint(x: 420.2, y: 328.0), control2: CGPoint(x: 526.8, y: 360.0))
-            p.addCurve(to: CGPoint(x: 600.5, y: 418.6), control1: CGPoint(x: 589.9, y: 387.4), control2: CGPoint(x: 600.5, y: 401.2))
-            p.addCurve(to: CGPoint(x: 600.5, y: 574.6), control1: CGPoint(x: 606.0, y: 453.7), control2: CGPoint(x: 606.0, y: 542.8))
-            p.addCurve(to: CGPoint(x: 572.5, y: 594.2), control1: CGPoint(x: 600.5, y: 592.0), control2: CGPoint(x: 589.9, y: 599.4))
-            p.addCurve(to: CGPoint(x: 374.5, y: 534.8), control1: CGPoint(x: 526.8, y: 589.0), control2: CGPoint(x: 420.2, y: 557.0))
-            p.addCurve(to: CGPoint(x: 346.5, y: 498.4), control1: CGPoint(x: 357.1, y: 529.6), control2: CGPoint(x: 346.5, y: 515.8))
-            p.addCurve(to: CGPoint(x: 346.5, y: 342.4), control1: CGPoint(x: 341.0, y: 463.3), control2: CGPoint(x: 341.0, y: 374.2))
-            p.addCurve(to: CGPoint(x: 374.5, y: 322.8), control1: CGPoint(x: 346.5, y: 325.0), control2: CGPoint(x: 357.1, y: 317.6))
+            p.addCurve(
+                to: CGPoint(x: 572.5, y: 382.2), control1: CGPoint(x: 420.2, y: 328.0),
+                control2: CGPoint(x: 526.8, y: 360.0))
+            p.addCurve(
+                to: CGPoint(x: 600.5, y: 418.6), control1: CGPoint(x: 589.9, y: 387.4),
+                control2: CGPoint(x: 600.5, y: 401.2))
+            p.addCurve(
+                to: CGPoint(x: 600.5, y: 574.6), control1: CGPoint(x: 606.0, y: 453.7),
+                control2: CGPoint(x: 606.0, y: 542.8))
+            p.addCurve(
+                to: CGPoint(x: 572.5, y: 594.2), control1: CGPoint(x: 600.5, y: 592.0),
+                control2: CGPoint(x: 589.9, y: 599.4))
+            p.addCurve(
+                to: CGPoint(x: 374.5, y: 534.8), control1: CGPoint(x: 526.8, y: 589.0),
+                control2: CGPoint(x: 420.2, y: 557.0))
+            p.addCurve(
+                to: CGPoint(x: 346.5, y: 498.4), control1: CGPoint(x: 357.1, y: 529.6),
+                control2: CGPoint(x: 346.5, y: 515.8))
+            p.addCurve(
+                to: CGPoint(x: 346.5, y: 342.4), control1: CGPoint(x: 341.0, y: 463.3),
+                control2: CGPoint(x: 341.0, y: 374.2))
+            p.addCurve(
+                to: CGPoint(x: 374.5, y: 322.8), control1: CGPoint(x: 346.5, y: 325.0),
+                control2: CGPoint(x: 357.1, y: 317.6))
             p.closeSubpath()
 
             // Floppy slot cutout
             p.move(to: CGPoint(x: 318.3, y: 689.3))
-            p.addCurve(to: CGPoint(x: 325.9, y: 687.3), control1: CGPoint(x: 320.3, y: 687.3), control2: CGPoint(x: 323.2, y: 686.5))
+            p.addCurve(
+                to: CGPoint(x: 325.9, y: 687.3), control1: CGPoint(x: 320.3, y: 687.3),
+                control2: CGPoint(x: 323.2, y: 686.5))
             p.addLine(to: CGPoint(x: 465.1, y: 729.1))
-            p.addCurve(to: CGPoint(x: 469.6, y: 733.8), control1: CGPoint(x: 467.3, y: 729.8), control2: CGPoint(x: 469.0, y: 731.5))
-            p.addCurve(to: CGPoint(x: 467.9, y: 740.0), control1: CGPoint(x: 470.1, y: 736.0), control2: CGPoint(x: 469.5, y: 738.4))
+            p.addCurve(
+                to: CGPoint(x: 469.6, y: 733.8), control1: CGPoint(x: 467.3, y: 729.8),
+                control2: CGPoint(x: 469.0, y: 731.5))
+            p.addCurve(
+                to: CGPoint(x: 467.9, y: 740.0), control1: CGPoint(x: 470.1, y: 736.0),
+                control2: CGPoint(x: 469.5, y: 738.4))
             p.addLine(to: CGPoint(x: 462.2, y: 745.9))
-            p.addCurve(to: CGPoint(x: 454.6, y: 747.9), control1: CGPoint(x: 460.2, y: 747.9), control2: CGPoint(x: 457.3, y: 748.7))
+            p.addCurve(
+                to: CGPoint(x: 454.6, y: 747.9), control1: CGPoint(x: 460.2, y: 747.9),
+                control2: CGPoint(x: 457.3, y: 748.7))
             p.addLine(to: CGPoint(x: 315.4, y: 706.1))
-            p.addCurve(to: CGPoint(x: 310.9, y: 701.4), control1: CGPoint(x: 313.2, y: 705.4), control2: CGPoint(x: 311.5, y: 703.7))
-            p.addCurve(to: CGPoint(x: 312.6, y: 695.2), control1: CGPoint(x: 310.4, y: 699.2), control2: CGPoint(x: 311.0, y: 696.8))
+            p.addCurve(
+                to: CGPoint(x: 310.9, y: 701.4), control1: CGPoint(x: 313.2, y: 705.4),
+                control2: CGPoint(x: 311.5, y: 703.7))
+            p.addCurve(
+                to: CGPoint(x: 312.6, y: 695.2), control1: CGPoint(x: 310.4, y: 699.2),
+                control2: CGPoint(x: 311.0, y: 696.8))
             p.closeSubpath()
 
             // Power indicator cutout
             p.move(to: CGPoint(x: 559.2, y: 694.9))
-            p.addCurve(to: CGPoint(x: 564.7, y: 693.5), control1: CGPoint(x: 560.6, y: 693.5), control2: CGPoint(x: 562.7, y: 692.9))
+            p.addCurve(
+                to: CGPoint(x: 564.7, y: 693.5), control1: CGPoint(x: 560.6, y: 693.5),
+                control2: CGPoint(x: 562.7, y: 692.9))
             p.addLine(to: CGPoint(x: 586.8, y: 700.1))
-            p.addCurve(to: CGPoint(x: 590.6, y: 704.0), control1: CGPoint(x: 588.6, y: 700.6), control2: CGPoint(x: 590.1, y: 702.1))
-            p.addCurve(to: CGPoint(x: 589.2, y: 709.2), control1: CGPoint(x: 591.1, y: 705.8), control2: CGPoint(x: 590.5, y: 707.8))
+            p.addCurve(
+                to: CGPoint(x: 590.6, y: 704.0), control1: CGPoint(x: 588.6, y: 700.6),
+                control2: CGPoint(x: 590.1, y: 702.1))
+            p.addCurve(
+                to: CGPoint(x: 589.2, y: 709.2), control1: CGPoint(x: 591.1, y: 705.8),
+                control2: CGPoint(x: 590.5, y: 707.8))
             p.addLine(to: CGPoint(x: 576.8, y: 721.9))
-            p.addCurve(to: CGPoint(x: 571.3, y: 723.3), control1: CGPoint(x: 575.4, y: 723.3), control2: CGPoint(x: 573.3, y: 723.9))
+            p.addCurve(
+                to: CGPoint(x: 571.3, y: 723.3), control1: CGPoint(x: 575.4, y: 723.3),
+                control2: CGPoint(x: 573.3, y: 723.9))
             p.addLine(to: CGPoint(x: 549.2, y: 716.7))
-            p.addCurve(to: CGPoint(x: 545.4, y: 712.8), control1: CGPoint(x: 547.4, y: 716.2), control2: CGPoint(x: 545.9, y: 714.7))
-            p.addCurve(to: CGPoint(x: 546.8, y: 707.6), control1: CGPoint(x: 544.9, y: 711.0), control2: CGPoint(x: 545.5, y: 709.0))
+            p.addCurve(
+                to: CGPoint(x: 545.4, y: 712.8), control1: CGPoint(x: 547.4, y: 716.2),
+                control2: CGPoint(x: 545.9, y: 714.7))
+            p.addCurve(
+                to: CGPoint(x: 546.8, y: 707.6), control1: CGPoint(x: 544.9, y: 711.0),
+                control2: CGPoint(x: 545.5, y: 709.0))
             p.closeSubpath()
 
             // Two isometric pill eyes
             p.move(to: CGPoint(x: 432.0, y: 425.8))
             p.addLine(to: CGPoint(x: 432.0, y: 464.8))
-            p.addCurve(to: CGPoint(x: 413.0, y: 478.1), control1: CGPoint(x: 432.0, y: 475.2), control2: CGPoint(x: 423.5, y: 481.2))
-            p.addCurve(to: CGPoint(x: 394.0, y: 453.3), control1: CGPoint(x: 402.5, y: 474.9), control2: CGPoint(x: 394.0, y: 463.8))
+            p.addCurve(
+                to: CGPoint(x: 413.0, y: 478.1), control1: CGPoint(x: 432.0, y: 475.2),
+                control2: CGPoint(x: 423.5, y: 481.2))
+            p.addCurve(
+                to: CGPoint(x: 394.0, y: 453.3), control1: CGPoint(x: 402.5, y: 474.9),
+                control2: CGPoint(x: 394.0, y: 463.8))
             p.addLine(to: CGPoint(x: 394.0, y: 414.3))
-            p.addCurve(to: CGPoint(x: 413.0, y: 401.1), control1: CGPoint(x: 394.0, y: 403.9), control2: CGPoint(x: 402.5, y: 397.9))
-            p.addCurve(to: CGPoint(x: 432.0, y: 425.8), control1: CGPoint(x: 423.5, y: 404.2), control2: CGPoint(x: 432.0, y: 415.3))
+            p.addCurve(
+                to: CGPoint(x: 413.0, y: 401.1), control1: CGPoint(x: 394.0, y: 403.9),
+                control2: CGPoint(x: 402.5, y: 397.9))
+            p.addCurve(
+                to: CGPoint(x: 432.0, y: 425.8), control1: CGPoint(x: 423.5, y: 404.2),
+                control2: CGPoint(x: 432.0, y: 415.3))
             p.closeSubpath()
 
             p.move(to: CGPoint(x: 544.5, y: 459.5))
             p.addLine(to: CGPoint(x: 544.5, y: 498.5))
-            p.addCurve(to: CGPoint(x: 525.5, y: 511.8), control1: CGPoint(x: 544.5, y: 509.0), control2: CGPoint(x: 536.0, y: 514.9))
-            p.addCurve(to: CGPoint(x: 506.5, y: 487.1), control1: CGPoint(x: 515.0, y: 508.7), control2: CGPoint(x: 506.5, y: 497.6))
+            p.addCurve(
+                to: CGPoint(x: 525.5, y: 511.8), control1: CGPoint(x: 544.5, y: 509.0),
+                control2: CGPoint(x: 536.0, y: 514.9))
+            p.addCurve(
+                to: CGPoint(x: 506.5, y: 487.1), control1: CGPoint(x: 515.0, y: 508.7),
+                control2: CGPoint(x: 506.5, y: 497.6))
             p.addLine(to: CGPoint(x: 506.5, y: 448.1))
-            p.addCurve(to: CGPoint(x: 525.5, y: 434.8), control1: CGPoint(x: 506.5, y: 437.6), control2: CGPoint(x: 515.0, y: 431.7))
-            p.addCurve(to: CGPoint(x: 544.5, y: 459.5), control1: CGPoint(x: 536.0, y: 437.9), control2: CGPoint(x: 544.5, y: 449.0))
+            p.addCurve(
+                to: CGPoint(x: 525.5, y: 434.8), control1: CGPoint(x: 506.5, y: 437.6),
+                control2: CGPoint(x: 515.0, y: 431.7))
+            p.addCurve(
+                to: CGPoint(x: 544.5, y: 459.5), control1: CGPoint(x: 536.0, y: 437.9),
+                control2: CGPoint(x: 544.5, y: 449.0))
             p.closeSubpath()
 
             ctx.addPath(p)
@@ -1697,9 +1810,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 return
             }
             if userHidWindow,
-               let key = sessionKey,
-               !key.isEmpty,
-               dismissedWakeSessionKey == key {
+                let key = sessionKey,
+                !key.isEmpty,
+                dismissedWakeSessionKey == key
+            {
                 return
             }
         }
@@ -1856,8 +1970,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             if trimmed.hasPrefix(hi0ShellCommandPrefix) {
                 let jsonText = String(trimmed.dropFirst(hi0ShellCommandPrefix.count))
                 if let jsonData = jsonText.data(using: .utf8),
-                   let cmd = try? JSONDecoder().decode(ShellWakeCommand.self, from: jsonData),
-                   cmd.action == "show_window" {
+                    let cmd = try? JSONDecoder().decode(ShellWakeCommand.self, from: jsonData),
+                    cmd.action == "show_window"
+                {
                     DispatchQueue.main.async { [weak self] in
                         self?.handleShellWakeWindow(
                             focus: cmd.focus ?? false,
@@ -1981,10 +2096,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         if webViewLoadedHub {
             let work = DispatchWorkItem { [weak self] in
                 guard let self,
-                      !self.isTerminating,
-                      self.userHidWindow,
-                      !self.window.isVisible,
-                      self.webViewLoadedHub else {
+                    !self.isTerminating,
+                    self.userHidWindow,
+                    !self.window.isVisible,
+                    self.webViewLoadedHub
+                else {
                     return
                 }
                 self.webViewLoadedHub = false
@@ -2115,106 +2231,106 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let starting = escapeHTML(s.bootStarting)
         let titleText = escapeHTML(appDisplayName)
         let html = """
-        <!doctype html>
-        <html lang="\(currentLocale)">
-        <head>
-        <meta charset="utf-8" />
-        <style>
-          *, *::before, *::after { box-sizing: border-box; }
-          :root {
-            color-scheme: light dark;
-            --bg: #F9F9FA;
-            --card: #FFFFFF;
-            --ink-strong: #111318;
-            --ink: #1C1F26;
-            --sub: #525866;
-            --border: rgba(17, 19, 24, 0.085);
-            --rim: rgba(255, 255, 255, 0.92);
-            --accent: #1868C4;
-            --spinner-track: #D8D8DF;
-          }
-          @media (prefers-color-scheme: dark) {
-            :root {
-              --bg: #05070A;
-              --card: #0B0E13;
-              --ink-strong: #FFFFFF;
-              --ink: #EAF0F7;
-              --sub: #92A2B4;
-              --border: rgba(196, 226, 248, 0.08);
-              --rim: rgba(196, 226, 248, 0.14);
-              --accent: #3888F0;
-              --spinner-track: #222936;
-            }
-          }
-          html, body {
-            height: 100%; margin: 0; display: grid; place-items: center;
-            font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
-            background: var(--bg); color: var(--ink);
-            user-select: none; -webkit-user-select: none;
-          }
-          .drag-strip {
-            position: fixed; top: 0; left: 0; right: 0; height: 38px;
-          }
-          .boot {
-            display: flex; flex-direction: column; align-items: center; gap: 14px;
-            text-align: center;
-          }
-          .mark {
-            width: 60px; height: 60px; border-radius: 16px;
-            background: var(--card); border: 1px solid var(--border);
-            box-shadow: inset 0 1px 0 var(--rim), 0 1px 3px rgba(17, 19, 24, 0.04);
-            display: flex; align-items: center; justify-content: center;
-            color: var(--ink-strong);
-          }
-          .title {
-            margin: 0; font-size: 18px; font-weight: 600;
-            letter-spacing: -0.01em; color: var(--ink-strong);
-          }
-          .status {
-            display: inline-flex; align-items: center; gap: 8px;
-            font-size: 13px; color: var(--sub);
-          }
-          .spinner {
-            width: 14px; height: 14px; border-radius: 9999px;
-            border: 2px solid var(--spinner-track);
-            border-top-color: var(--accent);
-            animation: hi0Spin 0.85s linear infinite;
-          }
-          @keyframes hi0Spin { to { transform: rotate(360deg); } }
-          @media (prefers-reduced-motion: reduce) {
-            .spinner { animation: none; border-color: var(--accent); opacity: 0.65; }
-          }
-        </style>
-        </head>
-        <body>
-          <div class="drag-strip" id="hi0-drag-strip"></div>
-          <main class="boot" role="status" aria-live="polite">
-            <div class="mark">\(hi0MarkSVG)</div>
-            <h1 class="title">\(titleText)</h1>
-            <div class="status">
-              <span class="spinner" aria-hidden="true"></span>
-              <span>\(starting)</span>
-            </div>
-          </main>
-          <script>
-            (function() {
-              var strip = document.getElementById('hi0-drag-strip');
-              if (!strip) return;
-              strip.addEventListener('mousedown', function(e) {
-                if (e.button === 0 && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.hi0WindowDrag) {
-                  window.webkit.messageHandlers.hi0WindowDrag.postMessage('drag');
+            <!doctype html>
+            <html lang="\(currentLocale)">
+            <head>
+            <meta charset="utf-8" />
+            <style>
+              *, *::before, *::after { box-sizing: border-box; }
+              :root {
+                color-scheme: light dark;
+                --bg: #F9F9FA;
+                --card: #FFFFFF;
+                --ink-strong: #111318;
+                --ink: #1C1F26;
+                --sub: #525866;
+                --border: rgba(17, 19, 24, 0.085);
+                --rim: rgba(255, 255, 255, 0.92);
+                --accent: #1868C4;
+                --spinner-track: #D8D8DF;
+              }
+              @media (prefers-color-scheme: dark) {
+                :root {
+                  --bg: #05070A;
+                  --card: #0B0E13;
+                  --ink-strong: #FFFFFF;
+                  --ink: #EAF0F7;
+                  --sub: #92A2B4;
+                  --border: rgba(196, 226, 248, 0.08);
+                  --rim: rgba(196, 226, 248, 0.14);
+                  --accent: #3888F0;
+                  --spinner-track: #222936;
                 }
-              });
-              strip.addEventListener('dblclick', function() {
-                if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.hi0WindowDrag) {
-                  window.webkit.messageHandlers.hi0WindowDrag.postMessage('zoom');
-                }
-              });
-            })();
-          </script>
-        </body>
-        </html>
-        """
+              }
+              html, body {
+                height: 100%; margin: 0; display: grid; place-items: center;
+                font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+                background: var(--bg); color: var(--ink);
+                user-select: none; -webkit-user-select: none;
+              }
+              .drag-strip {
+                position: fixed; top: 0; left: 0; right: 0; height: 38px;
+              }
+              .boot {
+                display: flex; flex-direction: column; align-items: center; gap: 14px;
+                text-align: center;
+              }
+              .mark {
+                width: 60px; height: 60px; border-radius: 16px;
+                background: var(--card); border: 1px solid var(--border);
+                box-shadow: inset 0 1px 0 var(--rim), 0 1px 3px rgba(17, 19, 24, 0.04);
+                display: flex; align-items: center; justify-content: center;
+                color: var(--ink-strong);
+              }
+              .title {
+                margin: 0; font-size: 18px; font-weight: 600;
+                letter-spacing: -0.01em; color: var(--ink-strong);
+              }
+              .status {
+                display: inline-flex; align-items: center; gap: 8px;
+                font-size: 13px; color: var(--sub);
+              }
+              .spinner {
+                width: 14px; height: 14px; border-radius: 9999px;
+                border: 2px solid var(--spinner-track);
+                border-top-color: var(--accent);
+                animation: hi0Spin 0.85s linear infinite;
+              }
+              @keyframes hi0Spin { to { transform: rotate(360deg); } }
+              @media (prefers-reduced-motion: reduce) {
+                .spinner { animation: none; border-color: var(--accent); opacity: 0.65; }
+              }
+            </style>
+            </head>
+            <body>
+              <div class="drag-strip" id="hi0-drag-strip"></div>
+              <main class="boot" role="status" aria-live="polite">
+                <div class="mark">\(hi0MarkSVG)</div>
+                <h1 class="title">\(titleText)</h1>
+                <div class="status">
+                  <span class="spinner" aria-hidden="true"></span>
+                  <span>\(starting)</span>
+                </div>
+              </main>
+              <script>
+                (function() {
+                  var strip = document.getElementById('hi0-drag-strip');
+                  if (!strip) return;
+                  strip.addEventListener('mousedown', function(e) {
+                    if (e.button === 0 && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.hi0WindowDrag) {
+                      window.webkit.messageHandlers.hi0WindowDrag.postMessage('drag');
+                    }
+                  });
+                  strip.addEventListener('dblclick', function() {
+                    if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.hi0WindowDrag) {
+                      window.webkit.messageHandlers.hi0WindowDrag.postMessage('zoom');
+                    }
+                  });
+                })();
+              </script>
+            </body>
+            </html>
+            """
         webView.loadHTMLString(html, baseURL: nil)
     }
 
@@ -2248,71 +2364,71 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let safeDetail = escapeHTML(detail)
         let retryLabel = currentLocale.hasPrefix("en") ? "Retry" : "重试启动"
         let html = """
-        <!doctype html>
-        <html lang="\(currentLocale)">
-        <head>
-        <meta charset="utf-8" />
-        <style>
-          :root { color-scheme: light dark; }
-          html, body {
-            height: 100%; margin: 0; display: grid; place-items: center;
-            font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
-            background: #F9F9FA; color: #1C1F26;
-          }
-          .drag-strip {
-            position: fixed; top: 0; left: 0; right: 0; height: 38px;
-          }
-          .card {
-            max-width: 440px; padding: 24px 28px; border-radius: 16px;
-            background: #FFFFFF; border: 1px solid rgba(17,19,24,0.085);
-            text-align: center; box-shadow: inset 0 1px 0 rgba(255,255,255,0.92), 0 3px 8px rgba(17,19,24,0.04), 0 22px 56px rgba(17,19,24,0.068);
-          }
-          h1 { margin: 0 0 8px; font-size: 18px; font-weight: 600; color: #111318; }
-          .detail { margin: 0 0 20px; font-size: 13px; line-height: 1.55; color: #525866; word-break: break-word; }
-          button {
-            appearance: none; border: 0; border-radius: 8px;
-            background: #1868C4; color: #FFFFFF; font-size: 13px; font-weight: 560;
-            height: 36px; padding: 0 20px; cursor: pointer;
-          }
-          button:hover { background: #1459AC; }
-          button:focus-visible { outline: 2px solid #1868C4; outline-offset: 2px; }
-          @media (prefers-color-scheme: dark) {
-            html, body { background: #05070A; color: #EAF0F7; }
-            .card { background: #0B0E13; border-color: rgba(196,226,248,0.08); box-shadow: inset 0 1px 0 rgba(196,226,248,0.14), 0 12px 34px rgba(0,0,0,0.84); }
-            h1 { color: #FFFFFF; }
-            .detail { color: #92A2B4; }
-            button { background: #2474DB; }
-            button:hover { background: #3888F0; }
-            button:focus-visible { outline-color: #58A0F8; }
-          }
-        </style>
-        </head>
-        <body>
-          <div class="drag-strip" id="hi0-drag-strip"></div>
-          <div class="card">
-            <h1>\(safeTitle)</h1>
-            <p class="detail">\(safeDetail)</p>
-            <button type="button" onclick="window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.hi0Retry && window.webkit.messageHandlers.hi0Retry.postMessage('retry')">\(retryLabel)</button>
-          </div>
-          <script>
-            (function() {
-              var strip = document.getElementById('hi0-drag-strip');
-              if (!strip) return;
-              strip.addEventListener('mousedown', function(e) {
-                if (e.button === 0 && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.hi0WindowDrag) {
-                  window.webkit.messageHandlers.hi0WindowDrag.postMessage('drag');
-                }
-              });
-              strip.addEventListener('dblclick', function() {
-                if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.hi0WindowDrag) {
-                  window.webkit.messageHandlers.hi0WindowDrag.postMessage('zoom');
-                }
-              });
-            })();
-          </script>
-        </body>
-        </html>
-        """
+            <!doctype html>
+            <html lang="\(currentLocale)">
+            <head>
+            <meta charset="utf-8" />
+            <style>
+              :root { color-scheme: light dark; }
+              html, body {
+                height: 100%; margin: 0; display: grid; place-items: center;
+                font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+                background: #F9F9FA; color: #1C1F26;
+              }
+              .drag-strip {
+                position: fixed; top: 0; left: 0; right: 0; height: 38px;
+              }
+              .card {
+                max-width: 440px; padding: 24px 28px; border-radius: 16px;
+                background: #FFFFFF; border: 1px solid rgba(17,19,24,0.085);
+                text-align: center; box-shadow: inset 0 1px 0 rgba(255,255,255,0.92), 0 3px 8px rgba(17,19,24,0.04), 0 22px 56px rgba(17,19,24,0.068);
+              }
+              h1 { margin: 0 0 8px; font-size: 18px; font-weight: 600; color: #111318; }
+              .detail { margin: 0 0 20px; font-size: 13px; line-height: 1.55; color: #525866; word-break: break-word; }
+              button {
+                appearance: none; border: 0; border-radius: 8px;
+                background: #1868C4; color: #FFFFFF; font-size: 13px; font-weight: 560;
+                height: 36px; padding: 0 20px; cursor: pointer;
+              }
+              button:hover { background: #1459AC; }
+              button:focus-visible { outline: 2px solid #1868C4; outline-offset: 2px; }
+              @media (prefers-color-scheme: dark) {
+                html, body { background: #05070A; color: #EAF0F7; }
+                .card { background: #0B0E13; border-color: rgba(196,226,248,0.08); box-shadow: inset 0 1px 0 rgba(196,226,248,0.14), 0 12px 34px rgba(0,0,0,0.84); }
+                h1 { color: #FFFFFF; }
+                .detail { color: #92A2B4; }
+                button { background: #2474DB; }
+                button:hover { background: #3888F0; }
+                button:focus-visible { outline-color: #58A0F8; }
+              }
+            </style>
+            </head>
+            <body>
+              <div class="drag-strip" id="hi0-drag-strip"></div>
+              <div class="card">
+                <h1>\(safeTitle)</h1>
+                <p class="detail">\(safeDetail)</p>
+                <button type="button" onclick="window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.hi0Retry && window.webkit.messageHandlers.hi0Retry.postMessage('retry')">\(retryLabel)</button>
+              </div>
+              <script>
+                (function() {
+                  var strip = document.getElementById('hi0-drag-strip');
+                  if (!strip) return;
+                  strip.addEventListener('mousedown', function(e) {
+                    if (e.button === 0 && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.hi0WindowDrag) {
+                      window.webkit.messageHandlers.hi0WindowDrag.postMessage('drag');
+                    }
+                  });
+                  strip.addEventListener('dblclick', function() {
+                    if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.hi0WindowDrag) {
+                      window.webkit.messageHandlers.hi0WindowDrag.postMessage('zoom');
+                    }
+                  });
+                })();
+              </script>
+            </body>
+            </html>
+            """
         DispatchQueue.main.async { [weak self] in
             self?.webView.loadHTMLString(html, baseURL: nil)
         }
@@ -2373,7 +2489,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         candidates.append(contentsOf: [
             "/opt/homebrew/bin/node",
             "/usr/local/bin/node",
-            "/usr/bin/node",
+            "/usr/bin/node"
         ])
         for candidate in candidates {
             if FileManager.default.isExecutableFile(atPath: candidate) {
@@ -2410,7 +2526,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         // 2. Explicit HI0_ROOT or workspace walk-up (local developer builds)
         var workspaceRoot: String?
         if let envRoot = ProcessInfo.processInfo.environment["HI0_ROOT"],
-           fm.fileExists(atPath: envRoot + "/packages/wland-hub/dist/cli.js") {
+            fm.fileExists(atPath: envRoot + "/packages/wland-hub/dist/cli.js")
+        {
             workspaceRoot = envRoot
         } else {
             var current = URL(fileURLWithPath: Bundle.main.bundlePath)
@@ -2425,7 +2542,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
 
         guard let root = workspaceRoot,
-              let nodeBin = resolveNodeExecutable(bundledRuntimeDir: nil) else {
+            let nodeBin = resolveNodeExecutable(bundledRuntimeDir: nil)
+        else {
             return nil
         }
         let devStatic = root + "/apps/space-console/dist"
@@ -2549,7 +2667,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     private func terminateStaleHubOnPort(_ port: Int) {
         let selfPid = ProcessInfo.processInfo.processIdentifier
-        guard let lsofOut = runQuickCommand("/usr/sbin/lsof", arguments: ["-nP", "-iTCP:\(port)", "-sTCP:LISTEN", "-t"]) else {
+        guard
+            let lsofOut = runQuickCommand("/usr/sbin/lsof", arguments: ["-nP", "-iTCP:\(port)", "-sTCP:LISTEN", "-t"])
+        else {
             logShell("could not inspect stale Hi0 Hub PID on port \(port) via lsof")
             return
         }
@@ -2756,7 +2876,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             if trimmed.hasPrefix("data:") {
                 let slice = trimmed.dropFirst(5).trimmingCharacters(in: .whitespaces)
                 if let lineData = slice.data(using: .utf8),
-                   let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] {
+                    let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any]
+                {
                     return obj
                 }
             }
@@ -2766,7 +2887,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     private func revokeMintedExternalMcpSessionSync() {
         guard case .mintedViewerToken(_, let sid?, let bearer, let userId) = externalHubAuth,
-              !sid.isEmpty else {
+            !sid.isEmpty
+        else {
             return
         }
         var comps = URLComponents(url: hubURL.appendingPathComponent("mcp"), resolvingAgainstBaseURL: false)
@@ -2811,8 +2933,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         ]
         for raw in rawSessionCandidates {
             if let tok = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !tok.isEmpty,
-               !candidateSessionTokens.contains(tok) {
+                !tok.isEmpty,
+                !candidateSessionTokens.contains(tok)
+            {
                 candidateSessionTokens.append(tok)
             }
         }
@@ -2837,8 +2960,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
         let usersURL = dataDir.appendingPathComponent("users.json")
         if let usersData = try? Data(contentsOf: usersURL),
-           let root = try? JSONSerialization.jsonObject(with: usersData) as? [String: Any],
-           let rawUsers = root["users"] as? [[String: Any]] {
+            let root = try? JSONSerialization.jsonObject(with: usersData) as? [String: Any],
+            let rawUsers = root["users"] as? [[String: Any]]
+        {
             struct CandidateMcpUser {
                 let id: String
                 let token: String
@@ -2850,10 +2974,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 let enabled = (u["enabled"] as? Bool) ?? true
                 let readonly = (u["readonly"] as? Bool) ?? false
                 guard enabled && !readonly,
-                      let id = (u["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                      !id.isEmpty,
-                      let tok = (u["token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                      !tok.isEmpty else {
+                    let id = (u["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                    !id.isEmpty,
+                    let tok = (u["token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                    !tok.isEmpty
+                else {
                     continue
                 }
                 let role = (u["role"] as? String)?.lowercased() ?? ""
@@ -2894,12 +3019,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                         ]
                     ]
                 ]
-                guard let initRes = sendSyncJSONPost(
-                    session: session,
-                    url: mcpURL,
-                    headers: initHeaders,
-                    body: initBody
-                ), initRes.statusCode == 200 else {
+                guard
+                    let initRes = sendSyncJSONPost(
+                        session: session,
+                        url: mcpURL,
+                        headers: initHeaders,
+                        body: initBody
+                    ), initRes.statusCode == 200
+                else {
                     continue
                 }
 
@@ -2924,19 +3051,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                         "arguments": [String: Any]()
                     ]
                 ]
-                guard let callRes = sendSyncJSONPost(
-                    session: session,
-                    url: mcpURL,
-                    headers: callHeaders,
-                    body: callBody
-                ), callRes.statusCode == 200,
-                      let rpcObj = decodeJSONOrSSEObject(callRes.data),
-                      let resultObj = rpcObj["result"] as? [String: Any],
-                      let metaObj = resultObj["_meta"] as? [String: Any],
-                      let viewerObj = metaObj["hi0/viewer"] as? [String: Any],
-                      let viewerToken = (viewerObj["token"] as? String)?
+                guard
+                    let callRes = sendSyncJSONPost(
+                        session: session,
+                        url: mcpURL,
+                        headers: callHeaders,
+                        body: callBody
+                    ), callRes.statusCode == 200,
+                    let rpcObj = decodeJSONOrSSEObject(callRes.data),
+                    let resultObj = rpcObj["result"] as? [String: Any],
+                    let metaObj = resultObj["_meta"] as? [String: Any],
+                    let viewerObj = metaObj["hi0/viewer"] as? [String: Any],
+                    let viewerToken = (viewerObj["token"] as? String)?
                         .trimmingCharacters(in: .whitespacesAndNewlines),
-                      !viewerToken.isEmpty else {
+                    !viewerToken.isEmpty
+                else {
                     continue
                 }
 
@@ -2958,9 +3087,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             guard let self else { return }
             let next = self.resolveExternalHubAuthSynchronously()
             if next != nil,
-               case .mintedViewerToken(_, let oldSid?, let oldBearer, let oldUser) = priorAuth,
-               !oldSid.isEmpty {
-                var comps = URLComponents(url: self.hubURL.appendingPathComponent("mcp"), resolvingAgainstBaseURL: false)
+                case .mintedViewerToken(_, let oldSid?, let oldBearer, let oldUser) = priorAuth,
+                !oldSid.isEmpty
+            {
+                var comps = URLComponents(
+                    url: self.hubURL.appendingPathComponent("mcp"), resolvingAgainstBaseURL: false)
                 comps?.queryItems = [URLQueryItem(name: "user", value: oldUser)]
                 if let mcpURL = comps?.url {
                     var req = URLRequest(url: mcpURL)
@@ -2985,7 +3116,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         guard let runtime = resolveRuntimePaths() else {
             logShell("runtime or node executable missing")
             showStartupErrorPage(
-                title: currentLocale.hasPrefix("en") ? "\(appDisplayName) Runtime Missing" : "未找到 \(appDisplayName) 运行组件",
+                title: currentLocale.hasPrefix("en")
+                    ? "\(appDisplayName) Runtime Missing" : "未找到 \(appDisplayName) 运行组件",
                 detail: currentLocale.hasPrefix("en")
                     ? "The bundled \(appDisplayName) runtime or Node.js (>=22.12) executable could not be found. Reinstall the app or install Node.js and retry."
                     : "未检测到内置运行组件或 Node.js（>=22.12）。请重新安装完整版应用，或安装 Node.js 后点击重试。"
@@ -3020,7 +3152,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             }
         }
         if let appVer = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
-           !appVer.isEmpty {
+            !appVer.isEmpty
+        {
             env["HI0_APP_VERSION"] = appVer
         }
         if let staticDir = runtime.staticDir {
@@ -3058,7 +3191,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             DispatchQueue.main.async {
                 guard let self, !self.isTerminating else { return }
                 guard self.hubProcess === terminated else {
-                    self.logShell("ignoring stale hi0-hub exit pid=\(terminated.processIdentifier) status=\(terminated.terminationStatus)")
+                    self.logShell(
+                        "ignoring stale hi0-hub exit pid=\(terminated.processIdentifier) status=\(terminated.terminationStatus)"
+                    )
                     return
                 }
                 self.logShell("hi0-hub exited unexpectedly status=\(terminated.terminationStatus)")
@@ -3077,7 +3212,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                     self.webViewLoadInFlight = false
                     self.loadingStarted = false
                     DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                        guard let self, !self.isTerminating, self.readinessPollGeneration == restartGeneration else { return }
+                        guard let self, !self.isTerminating, self.readinessPollGeneration == restartGeneration else {
+                            return
+                        }
                         self.ensureHubAndLoad()
                     }
                 } else {
@@ -3087,7 +3224,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                     self.webViewLoadInFlight = false
                     self.loadingStarted = false
                     self.showStartupErrorPage(
-                        title: self.currentLocale.hasPrefix("en") ? "\(self.appDisplayName) Service Stopped" : "\(self.appDisplayName) 本地服务意外停止",
+                        title: self.currentLocale.hasPrefix("en")
+                            ? "\(self.appDisplayName) Service Stopped" : "\(self.appDisplayName) 本地服务意外停止",
                         detail: self.currentLocale.hasPrefix("en")
                             ? "Local runtime exited (code \(terminated.terminationStatus)). Check \(displayHubLogPath) and click Retry."
                             : "本地服务异常退出（退出码 \(terminated.terminationStatus)）。可查看 \(displayHubLogPath) 并点击重试。"
@@ -3158,7 +3296,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             cleanupHubStdoutBridge()
             logShell("failed to start hi0-hub: \(error.localizedDescription)")
             showStartupErrorPage(
-                title: currentLocale.hasPrefix("en") ? "Failed to Launch \(appDisplayName)" : "无法启动 \(appDisplayName) 服务",
+                title: currentLocale.hasPrefix("en")
+                    ? "Failed to Launch \(appDisplayName)" : "无法启动 \(appDisplayName) 服务",
                 detail: error.localizedDescription
             )
             return false
@@ -3174,11 +3313,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     private func startHubLivenessMonitor(for process: Process) {
         guard !isExternalHubMode,
-              !isTerminating,
-              shellOwnsHub,
-              let activeProcess = hubProcess,
-              activeProcess === process,
-              process.isRunning else {
+            !isTerminating,
+            shellOwnsHub,
+            let activeProcess = hubProcess,
+            activeProcess === process,
+            process.isRunning
+        else {
             return
         }
         stopHubLivenessMonitor()
@@ -3199,12 +3339,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     private func runHubLivenessProbe(for process: Process) {
         guard !isExternalHubMode,
-              !isTerminating,
-              shellOwnsHub,
-              hubReady,
-              let activeProcess = hubProcess,
-              activeProcess === process,
-              process.isRunning else {
+            !isTerminating,
+            shellOwnsHub,
+            hubReady,
+            let activeProcess = hubProcess,
+            activeProcess === process,
+            process.isRunning
+        else {
             stopHubLivenessMonitor()
             return
         }
@@ -3216,13 +3357,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             guard let self else { return }
             self.hubLivenessProbeInFlight = false
             guard !self.isExternalHubMode,
-                  !self.isTerminating,
-                  self.shellOwnsHub,
-                  self.hubReady,
-                  let process,
-                  let activeProcess = self.hubProcess,
-                  activeProcess === process,
-                  process.isRunning else {
+                !self.isTerminating,
+                self.shellOwnsHub,
+                self.hubReady,
+                let process,
+                let activeProcess = self.hubProcess,
+                activeProcess === process,
+                process.isRunning
+            else {
                 return
             }
 
@@ -3240,9 +3382,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                     self.logShell("hi0-hub healthy for 60s; reset hubRestartAttempts to 0")
                 }
             case .probeFailed(let consecutiveFailures):
-                self.logShell("hi0-hub liveness probe failed (\(consecutiveFailures)/\(HubLivenessTracker.failureThreshold)) on port \(self.hubPort)")
+                self.logShell(
+                    "hi0-hub liveness probe failed (\(consecutiveFailures)/\(HubLivenessTracker.failureThreshold)) on port \(self.hubPort)"
+                )
             case .hung:
-                self.logShell("hi0-hub unresponsive after \(HubLivenessTracker.failureThreshold) consecutive liveness probe failures; terminating hung process pid=\(process.processIdentifier)")
+                self.logShell(
+                    "hi0-hub unresponsive after \(HubLivenessTracker.failureThreshold) consecutive liveness probe failures; terminating hung process pid=\(process.processIdentifier)"
+                )
                 self.stopHubLivenessMonitor()
                 self.terminateHungHubProcess(process)
             }
@@ -3251,11 +3397,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     private func terminateHungHubProcess(_ process: Process) {
         guard !isExternalHubMode,
-              !isTerminating,
-              shellOwnsHub,
-              let activeProcess = hubProcess,
-              activeProcess === process,
-              process.isRunning else {
+            !isTerminating,
+            shellOwnsHub,
+            let activeProcess = hubProcess,
+            activeProcess === process,
+            process.isRunning
+        else {
             return
         }
         if let pipe = hubStdinPipe {
@@ -3266,10 +3413,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         process.terminate()
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self, weak process] in
             guard let self,
-                  !self.isTerminating,
-                  let process,
-                  self.hubProcess === process,
-                  process.isRunning else {
+                !self.isTerminating,
+                let process,
+                self.hubProcess === process,
+                process.isRunning
+            else {
                 return
             }
             self.logShell("force-killing hung hi0-hub pid=\(pid)")
@@ -3286,13 +3434,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         URLSession.shared.dataTask(with: req) { [weak self] data, response, _ in
             var result: HubStatusProbeResult = .unavailable
             if (response as? HTTPURLResponse)?.statusCode == 200,
-               let data,
-               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               (json["ok"] as? Bool) == true,
-               (json["control"] != nil || json["degradedSubsystems"] != nil) {
-                let foundVersion = (json["appVersion"] as? String)?
+                let data,
+                let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                (json["ok"] as? Bool) == true,
+                json["control"] != nil || json["degradedSubsystems"] != nil
+            {
+                let foundVersion =
+                    (json["appVersion"] as? String)?
                     .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                if let expectedVersion, (foundVersion != expectedVersion || json["control"] == nil) {
+                if let expectedVersion, foundVersion != expectedVersion || json["control"] == nil {
                     result = .staleVersion(foundVersion: foundVersion.isEmpty ? "unknown" : foundVersion)
                 } else if json["control"] != nil {
                     let authRequired = (json["authRequired"] as? Bool) ?? false
@@ -3304,19 +3454,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                         spaceUninitialized = self?.isFirstRunUninitialized() ?? false
                     }
                     let vmObj = json["vm"] as? [String: Any]
-                    let vmWaylandReady = (json["vmWaylandReady"] as? Bool)
+                    let vmWaylandReady =
+                        (json["vmWaylandReady"] as? Bool)
                         ?? (vmObj?["waylandReady"] as? Bool)
                         ?? false
                     if spaceUninitialized {
                         needsOnboarding = true
                     } else if !vmWaylandReady,
-                              let bootstrap = json["bootstrap"] as? [String: Any],
-                              let ready = bootstrap["ready"] as? Bool,
-                              !ready {
+                        let bootstrap = json["bootstrap"] as? [String: Any],
+                        let ready = bootstrap["ready"] as? Bool,
+                        !ready
+                    {
                         let phase = (bootstrap["phase"] as? String ?? "").lowercased()
                         // Auto-open the standalone window for fresh-install idle (!ready) and real setup/error phases,
                         // never for normal returning-user transient boot phases (checking/starting_engine/starting_vm).
-                        if phase == "idle" || phase == "need_container_cli" || phase == "downloading" || phase == "verifying" || phase == "importing" || phase == "error" {
+                        if phase == "idle" || phase == "need_container_cli" || phase == "downloading"
+                            || phase == "verifying" || phase == "importing" || phase == "error"
+                        {
                             needsOnboarding = true
                         }
                     }
@@ -3381,9 +3535,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 self.externalHubAuth = resolvedAuth
                 self.loadingStarted = true
                 self.hubReady = true
-                self.logShell("external hub attached url=\(self.hubURL.absoluteString) needsOnboarding=\(needsOnboarding)")
+                self.logShell(
+                    "external hub attached url=\(self.hubURL.absoluteString) needsOnboarding=\(needsOnboarding)")
                 self.refreshStatusMenuTitles()
-                if self.window?.isVisible == true || (!self.userHidWindow && (needsOnboarding || self.showWindowOnLaunch)) {
+                if self.window?.isVisible == true
+                    || (!self.userHidWindow && (needsOnboarding || self.showWindowOnLaunch))
+                {
                     self.showMainWindow()
                 }
             }
@@ -3473,7 +3630,9 @@ private enum MacKeychainVault {
     private static let service = "app.hi0.space.secrets"
 
     private static func isValidAccount(_ account: String) -> Bool {
-        guard !account.isEmpty, account.count <= 128, !account.hasPrefix("."), !account.contains("..") else { return false }
+        guard !account.isEmpty, account.count <= 128, !account.hasPrefix("."), !account.contains("..") else {
+            return false
+        }
         return account.unicodeScalars.allSatisfy { scalar in
             CharacterSet.alphanumerics.contains(scalar) || scalar == "-" || scalar == "_" || scalar == "."
         }
@@ -3492,14 +3651,15 @@ private enum MacKeychainVault {
             kSecAttrService: service,
             kSecAttrAccount: account,
             kSecReturnData: kCFBooleanTrue as Any,
-            kSecMatchLimit: kSecMatchLimitOne,
+            kSecMatchLimit: kSecMatchLimitOne
         ]
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         if status == errSecItemNotFound {
             return .notFound
         }
-        guard status == errSecSuccess, let data = result as? Data, let secret = String(data: data, encoding: .utf8) else {
+        guard status == errSecSuccess, let data = result as? Data, let secret = String(data: data, encoding: .utf8)
+        else {
             return .error(status)
         }
         return .found(secret)
@@ -3510,11 +3670,11 @@ private enum MacKeychainVault {
         let query: [CFString: Any] = [
             kSecClass: kSecClassGenericPassword,
             kSecAttrService: service,
-            kSecAttrAccount: account,
+            kSecAttrAccount: account
         ]
         let attributes: [CFString: Any] = [
             kSecValueData: data,
-            kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+            kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         ]
         let updateStatus = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
         if updateStatus == errSecSuccess {
@@ -3534,7 +3694,7 @@ private enum MacKeychainVault {
         let query: [CFString: Any] = [
             kSecClass: kSecClassGenericPassword,
             kSecAttrService: service,
-            kSecAttrAccount: account,
+            kSecAttrAccount: account
         ]
         let status = SecItemDelete(query as CFDictionary)
         return status == errSecSuccess || status == errSecItemNotFound
