@@ -1,4 +1,4 @@
-import { t, type LocaleId, type MessageKey } from '../i18n';
+import { tSettings, type LocaleId, type MessageKey, type SettingsScopedMessageKey } from '../i18n';
 
 export interface HubApiError {
   status: number;
@@ -148,9 +148,9 @@ export function normalizeHubNetworkError(err: unknown): HubApiError {
  */
 export function resolveHubErrorMessage(
   error: HubApiError,
-  fallbackKey: MessageKey,
+  fallbackKey: SettingsScopedMessageKey,
   localeOverride?: LocaleId,
 ): string {
   const mappedKey = ERROR_CODE_TO_KEY[error.errorCode];
-  return t(mappedKey ?? fallbackKey, undefined, localeOverride);
+  return tSettings(mappedKey ?? fallbackKey, undefined, localeOverride);
 }

@@ -1,4 +1,4 @@
-import type { MessageKey, MessageVars } from '../i18n';
+import type { MessageVars, SettingsMessageKey, SettingsScopedMessageKey } from '../i18n';
 
 export type DoctorCheckStatus = 'pass' | 'warn' | 'fail';
 
@@ -14,11 +14,11 @@ export interface DoctorCheckItem {
 }
 
 interface DoctorCodeKeys {
-  detail: MessageKey;
-  advice?: MessageKey;
+  detail: SettingsMessageKey;
+  advice?: SettingsMessageKey;
 }
 
-const DOCTOR_CHECK_LABEL_KEYS: Record<string, MessageKey> = {
+const DOCTOR_CHECK_LABEL_KEYS: Record<string, SettingsMessageKey> = {
   'node-version': 'settings.diagnostics.check.nodeVersion.label',
   'vm-runtime': 'settings.diagnostics.check.vmRuntime.label',
   'hub-health': 'settings.diagnostics.check.hubHealth.label',
@@ -126,7 +126,7 @@ interface LocalizedDoctorCheck {
  */
 export function localizeDoctorCheck(
   item: DoctorCheckItem,
-  translate: (key: MessageKey, vars?: MessageVars) => string,
+  translate: (key: SettingsScopedMessageKey, vars?: MessageVars) => string,
 ): LocalizedDoctorCheck {
   const vars: MessageVars | undefined = item.params;
   const labelKey = DOCTOR_CHECK_LABEL_KEYS[item.id];

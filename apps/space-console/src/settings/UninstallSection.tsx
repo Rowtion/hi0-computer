@@ -65,7 +65,7 @@ export interface UninstallSectionProps {
 }
 
 export function UninstallSection({ disabled = false, onUninstalled }: UninstallSectionProps) {
-  const { t, tp, locale } = useI18n();
+  const { t, tp, locale } = useI18n('settings');
   const { announce } = useLiveAnnouncer();
   const reducedMotion = useReducedMotion();
 

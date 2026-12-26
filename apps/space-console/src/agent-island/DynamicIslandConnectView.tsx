@@ -65,7 +65,7 @@ export function DynamicIslandConnectView({
   onAgentChanged,
   hideHeaderBar = false,
 }: DynamicIslandConnectViewProps) {
-  const { t, tp, locale } = useI18n();
+  const { t, tp, locale } = useI18n('settings');
   const { announce } = useLiveAnnouncer();
 
   const [subView, setSubView] = useState<'grid' | 'custom'>('grid');

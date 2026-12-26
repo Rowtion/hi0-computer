@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, Trash2 } from 'lucide-react';
 import { Alert, Badge, Button, Input, SegmentedControl } from '../ui';
-import { useI18n, type MessageKey } from '../i18n';
+import { useI18n, type SettingsMessageKey } from '../i18n';
 import { hubFetch } from '../lib/hub-auth';
 import type { OnboardingSetupStep } from '../onboarding/Hi0Onboarding';
 import { StageModelPopover } from '../managed-agent/StageModelPopover';
@@ -33,7 +33,7 @@ export interface AgentModelsSettingsSectionProps {
   onOpenOnboarding?: (step: OnboardingSetupStep) => void;
 }
 
-const PROVIDER_I18N_KEYS: Partial<Record<ManagedBuiltinProviderId, MessageKey>> = {
+const PROVIDER_I18N_KEYS: Partial<Record<ManagedBuiltinProviderId, SettingsMessageKey>> = {
   anthropic: 'settings.agent.provider.anthropic',
   openai: 'settings.agent.provider.openai',
   gemini: 'settings.agent.provider.gemini',
@@ -55,7 +55,7 @@ export function AgentModelsSettingsSection({
   onChanged,
   onOpenOnboarding,
 }: AgentModelsSettingsSectionProps) {
-  const { t } = useI18n();
+  const { t } = useI18n('settings');
   const managed = useManagedAgent(active);
 
   const presets = useMemo(

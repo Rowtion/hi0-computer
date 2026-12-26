@@ -175,7 +175,7 @@ export function ConnectorsSettingsSection({
   active,
   onChanged,
 }: ConnectorsSettingsSectionProps) {
-  const { t } = useI18n();
+  const { t } = useI18n('settings');
 
   const [github, setGithub] = useState<GitHubConnectorStatus>(DEFAULT_GITHUB);
   const [slack, setSlack] = useState<SlackConnectorStatus>(DEFAULT_SLACK);

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { loadI18nNamespace, t } from '../src/i18n/index.js';
+import { loadI18nNamespace, tSettings } from '../src/i18n/index.js';
 import { formatCrashDetails } from '../src/lib/crash-report.js';
 import {
   buildPrefilledIssueUrl,
@@ -156,9 +156,10 @@ test('localizeDoctorCheck translates all five doctor checks in zh-Hans/en, prese
     },
   ];
 
-  const zhT = (key: Parameters<typeof t>[0], vars?: Parameters<typeof t>[1]) =>
-    t(key, vars, 'zh-Hans');
-  const enT = (key: Parameters<typeof t>[0], vars?: Parameters<typeof t>[1]) => t(key, vars, 'en');
+  const zhT = (key: Parameters<typeof tSettings>[0], vars?: Parameters<typeof tSettings>[1]) =>
+    tSettings(key, vars, 'zh-Hans');
+  const enT = (key: Parameters<typeof tSettings>[0], vars?: Parameters<typeof tSettings>[1]) =>
+    tSettings(key, vars, 'en');
 
   const hanRe = /[\u4e00-\u9fff]/;
   for (const item of sampleChecks) {

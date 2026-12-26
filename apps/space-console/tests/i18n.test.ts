@@ -8,10 +8,12 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import {
   DEFAULT_LOCALE,
   SUPPORTED_LOCALES,
+  __i18nTestHooks,
   applyHostSuggestedLocale,
   formatDuration,
   formatNumber,
   getLocale,
+  handleLocaleStorageEvent,
   isI18nNamespaceLoaded,
   loadI18nNamespace,
   normalizeLocale,
@@ -19,6 +21,7 @@ import {
   setLocale,
   shouldApplyHostSuggestedLocale,
   t,
+  tSettings,
   tp,
   type LocaleId,
 } from '../src/i18n';
@@ -502,6 +505,228 @@ test('static i18n bypass guardrails: zero inline getLocale()/startsWith(zh) bran
   );
 });
 
+const SETTINGS_NAMESPACE_GUARD_RE = /\b(?:loadI18nNamespace|useI18nNamespace|useI18n)\(\s*['"]settings['"]\s*\)/;
+const SETTINGS_ONLY_PURE_HELPERS = new Set<string>(['lib/diagnostics-copy.ts']);
+
+function findUnguardedLazySettingsKeyCallers(
+  files: ReadonlyArray<{ rel: string; content: string }>,
+  lazySettingsKeys: ReadonlySet<string>,
+): string[] {
+  const violations: string[] = [];
+  for (const { rel, content } of files) {
+    if (rel.startsWith('i18n/') || rel.startsWith('settings/')) continue;
+    if (SETTINGS_ONLY_PURE_HELPERS.has(rel)) continue;
+
+    const referencedKeys = new Set<string>();
+    for (const match of content.matchAll(/['"`]([a-zA-Z0-9_.-]+)['"`]/g)) {
+      const candidate = match[1];
+      if (candidate && lazySettingsKeys.has(candidate)) {
+        referencedKeys.add(candidate);
+      }
+    }
+    if (referencedKeys.size > 0 && !SETTINGS_NAMESPACE_GUARD_RE.test(content)) {
+      violations.push(`${rel} (${[...referencedKeys].slice(0, 3).join(', ')})`);
+    }
+  }
+  return violations;
+}
+
+test('static lazy settings namespace guardrail: every non-settings caller of settings.json keys loads or subscribes to settings', () => {
+  const srcRoot = join(__dirname, '../src');
+  const eagerKeys = new Set<string>([
+    ...Object.keys(readNamespace('en', 'core')),
+    ...Object.keys(readNamespace('en', 'desktop')),
+    ...Object.keys(readNamespace('en', 'apps')),
+  ]);
+  const lazySettingsKeys = new Set<string>(
+    Object.keys(readNamespace('en', 'settings')).filter((key) => !eagerKeys.has(key)),
+  );
+  assert.ok(lazySettingsKeys.has('settings.cat.mcp'), 'settings.cat.mcp should remain in the lazy settings bundle');
+
+  const files = walkSourceFiles(srcRoot).map((file) => ({
+    rel: relative(srcRoot, file).replace(/\\/g, '/'),
+    content: readFileSync(file, 'utf8'),
+  }));
+
+  const violations = findUnguardedLazySettingsKeyCallers(files, lazySettingsKeys);
+  assert.deepEqual(
+    violations,
+    [],
+    `Lazy settings.json keys used outside src/settings/ without loadI18nNamespace('settings'), useI18nNamespace('settings'), or useI18n('settings'): ${violations.join(', ')}`,
+  );
+
+  // Pure settings-only helpers in the allowlist must only be imported from src/settings/
+  for (const helperRel of SETTINGS_ONLY_PURE_HELPERS) {
+    const helperStem = helperRel.replace(/\.(ts|tsx)$/, '');
+    const nonSettingsImporters = files
+      .filter(({ rel, content }) => !rel.startsWith('settings/') && rel !== helperRel && content.includes(helperStem))
+      .map(({ rel }) => rel);
+    assert.deepEqual(
+      nonSettingsImporters,
+      [],
+      `Settings-only helper ${helperRel} must only be imported from src/settings/: ${nonSettingsImporters.join(', ')}`,
+    );
+  }
+
+  // NativeAppManager must preload the settings namespace alongside Hi0ActivityApp
+  const nativeAppManagerSrc = readFileSync(join(srcRoot, 'native-apps/NativeAppManager.tsx'), 'utf8');
+  assert.match(
+    nativeAppManagerSrc,
+    /Promise\.all\(\[\s*import\('\.\/Hi0ActivityApp'\),\s*loadI18nNamespace\('settings'\),?\s*\]\)/,
+  );
+
+  // Negative fixture: an unguarded t('settings.cat.mcp') outside src/settings/ must fail cleanly
+  const fixtureViolations = findUnguardedLazySettingsKeyCallers(
+    [
+      {
+        rel: 'native-apps/UnguardedFixture.tsx',
+        content: [
+          "import { useI18n } from '../i18n';",
+          'export function UnguardedFixture() {',
+          '  const { t } = useI18n();',
+          "  return t('settings.cat.mcp');",
+          '}',
+        ].join('\n'),
+      },
+    ],
+    lazySettingsKeys,
+  );
+  assert.equal(fixtureViolations.length, 1);
+  assert.match(fixtureViolations[0]!, /native-apps\/UnguardedFixture\.tsx.*settings\.cat\.mcp/);
+});
+
+test('lazy settings namespace syncs on cross-tab storage events, host locale hints, and rapid out-of-order locale switches', async () => {
+  const originalLocale = getLocale();
+  const prevWindowDesc = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const prevNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const hooks = __i18nTestHooks();
+  const storage = new Map<string, string>();
+  const enSettingsDict = readNamespace('en', 'settings');
+  const zhSettingsDict = readNamespace('zh-Hans', 'settings');
+
+  try {
+    Object.defineProperty(globalThis, 'window', {
+      value: {
+        localStorage: {
+          getItem: (k: string) => storage.get(k) ?? null,
+          setItem: (k: string, v: string) => {
+            storage.set(k, v);
+          },
+          removeItem: (k: string) => {
+            storage.delete(k);
+          },
+        },
+      },
+      configurable: true,
+    });
+    Object.defineProperty(globalThis, 'navigator', {
+      value: { language: 'en-US', languages: ['en-US'] },
+      configurable: true,
+    });
+
+    // 1. Fresh session: loading settings for Activity resolves settings.cat.mcp in both en and zh-Hans
+    hooks.resetLazyNamespaces();
+    await setLocale('en', { persist: false, syncStorage: false });
+    assert.equal(isI18nNamespaceLoaded('settings', 'en'), false);
+    await loadI18nNamespace('settings', 'en');
+    assert.equal(tSettings('settings.cat.mcp'), 'AI Apps & Connections');
+
+    // 2. Cross-tab storage event after settings was requested loads zh-Hans/settings.json before switching
+    assert.equal(isI18nNamespaceLoaded('settings', 'zh-Hans'), false);
+    const syncedLocale = await handleLocaleStorageEvent({
+      key: 'hi0.locale',
+      newValue: 'zh-Hans',
+    });
+    assert.equal(syncedLocale, 'zh-Hans');
+    assert.equal(getLocale(), 'zh-Hans');
+    assert.equal(isI18nNamespaceLoaded('settings', 'zh-Hans'), true);
+    assert.equal(tSettings('settings.cat.mcp'), zhSettingsDict['settings.cat.mcp']);
+    assert.ok(HAN_CHAR_RE.test(tSettings('settings.cat.mcp')));
+
+    // 3. applyHostSuggestedLocale after settings was requested loads target settings.json without writing localStorage
+    hooks.resetLazyNamespaces();
+    storage.clear();
+    await setLocale('en', { persist: false, syncStorage: false });
+    await loadI18nNamespace('settings', 'en');
+    assert.equal(isI18nNamespaceLoaded('settings', 'zh-Hans'), false);
+
+    let resolveHostZh!: (value: { default: Record<string, string> }) => void;
+    hooks.setNamespaceLoader((_ns, loc) => {
+      if (loc === 'zh-Hans') {
+        return new Promise((resolve) => {
+          resolveHostZh = resolve;
+        });
+      }
+      return Promise.resolve({ default: enSettingsDict });
+    });
+
+    const suggested = applyHostSuggestedLocale('zh-CN');
+    assert.equal(suggested, 'zh-Hans');
+    // Locale must not commit before the requested lazy settings namespace finishes loading
+    assert.equal(getLocale(), 'en');
+    assert.equal(storage.has('hi0.locale'), false);
+
+    resolveHostZh({ default: zhSettingsDict });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    assert.equal(getLocale(), 'zh-Hans');
+    assert.equal(isI18nNamespaceLoaded('settings', 'zh-Hans'), true);
+    assert.equal(tSettings('settings.cat.mcp'), zhSettingsDict['settings.cat.mcp']);
+    assert.equal(storage.has('hi0.locale'), false);
+
+    // 4. Rapid consecutive locale changes: slow older load cannot overwrite newer locale selection
+    hooks.resetLazyNamespaces();
+    await setLocale('en', { persist: false, syncStorage: false });
+    await loadI18nNamespace('settings', 'en');
+    hooks.resetLazyNamespaces();
+    // Request settings in en, then reset loaded status for both locales by using a deferred loader
+    let resolveSlowZh!: (value: { default: Record<string, string> }) => void;
+    let resolveFastEn!: (value: { default: Record<string, string> }) => void;
+    hooks.setNamespaceLoader((_ns, loc) => {
+      if (loc === 'zh-Hans') {
+        return new Promise((resolve) => {
+          resolveSlowZh = resolve;
+        });
+      }
+      return new Promise((resolve) => {
+        resolveFastEn = resolve;
+      });
+    });
+
+    // Mark settings as requested without resolving it yet
+    const primeEn = loadI18nNamespace('settings', 'en');
+    resolveFastEn({ default: enSettingsDict });
+    await primeEn;
+
+    // Now fire slow zh-Hans transition, then immediately switch back to en (already loaded)
+    const slowZhTransition = setLocale('zh-Hans', { persist: false, syncStorage: false });
+    const fastEnTransition = setLocale('en', { persist: false, syncStorage: false });
+    await fastEnTransition;
+    assert.equal(getLocale(), 'en');
+    assert.equal(tSettings('settings.cat.mcp'), enSettingsDict['settings.cat.mcp']);
+
+    // Resolving the stale zh-Hans namespace load later must NOT overwrite current locale ('en')
+    resolveSlowZh({ default: zhSettingsDict });
+    await slowZhTransition;
+    assert.equal(getLocale(), 'en');
+    assert.equal(tSettings('settings.cat.mcp'), enSettingsDict['settings.cat.mcp']);
+  } finally {
+    hooks.setNamespaceLoader(null);
+    hooks.resetLazyNamespaces();
+    if (prevWindowDesc) {
+      Object.defineProperty(globalThis, 'window', prevWindowDesc);
+    } else {
+      delete (globalThis as { window?: unknown }).window;
+    }
+    if (prevNavDesc) {
+      Object.defineProperty(globalThis, 'navigator', prevNavDesc);
+    } else {
+      delete (globalThis as { navigator?: unknown }).navigator;
+    }
+    await setLocale(originalLocale || DEFAULT_LOCALE, { persist: false, syncStorage: false });
+  }
+});
+
 test('voice error codes, deliverable fallback titles, onboarding/picker/orb labels, and formatNumber localize cleanly across en and zh-Hans', async () => {
   const originalLocale = getLocale();
   try {
@@ -544,10 +769,10 @@ test('voice error codes, deliverable fallback titles, onboarding/picker/orb labe
     ]);
     assert.equal(isI18nNamespaceLoaded('settings', 'en'), true);
     assert.equal(isI18nNamespaceLoaded('settings', 'zh-Hans'), true);
-    assert.ok(HAN_CHAR_RE.test(t('settings.connectors.slack.xappLabel', undefined, 'zh-Hans')));
-    assert.ok(HAN_CHAR_RE.test(t('settings.connectors.slack.xoxbLabel', undefined, 'zh-Hans')));
-    assert.ok(HAN_CHAR_RE.test(t('settings.agent.modelSourceLive', undefined, 'zh-Hans')));
-    assert.equal(t('settings.agent.modelSourceLive', undefined, 'en'), 'Live');
+    assert.ok(HAN_CHAR_RE.test(tSettings('settings.connectors.slack.xappLabel', undefined, 'zh-Hans')));
+    assert.ok(HAN_CHAR_RE.test(tSettings('settings.connectors.slack.xoxbLabel', undefined, 'zh-Hans')));
+    assert.ok(HAN_CHAR_RE.test(tSettings('settings.agent.modelSourceLive', undefined, 'zh-Hans')));
+    assert.equal(tSettings('settings.agent.modelSourceLive', undefined, 'en'), 'Live');
 
     // formatNumber respects explicit locale
     assert.equal(formatNumber(12345, undefined, 'en'), '12,345');

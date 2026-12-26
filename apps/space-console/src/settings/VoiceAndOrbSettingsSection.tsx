@@ -1,6 +1,6 @@
 import { Check, RotateCcw } from 'lucide-react';
 import { Button, RadioGroup, SegmentedControl, Switch } from '../ui';
-import { useI18n, type MessageKey } from '../i18n';
+import { useI18n, type SettingsMessageKey } from '../i18n';
 import { hubFetch } from '../lib/hub-auth';
 import { perceivedLuma } from '../managed-agent/orb-style';
 import {
@@ -25,7 +25,7 @@ function persistLiveVoicePreferences(liveVoice: Record<string, unknown>): void {
   }).catch(() => null);
 }
 
-const VOICE_LABEL_KEYS: Record<Hi0ClientVoiceId, MessageKey> = {
+const VOICE_LABEL_KEYS: Record<Hi0ClientVoiceId, SettingsMessageKey> = {
   Zephyr: 'settings.appearance.voice.Zephyr',
   Aoede: 'settings.appearance.voice.Aoede',
   Kore: 'settings.appearance.voice.Kore',
@@ -36,7 +36,7 @@ const VOICE_LABEL_KEYS: Record<Hi0ClientVoiceId, MessageKey> = {
   Fenrir: 'settings.appearance.voice.Fenrir',
 };
 
-const SUBTITLE_SIZE_OPTIONS: ReadonlyArray<{ value: string; px: number; labelKey: MessageKey }> = [
+const SUBTITLE_SIZE_OPTIONS: ReadonlyArray<{ value: string; px: number; labelKey: SettingsMessageKey }> = [
   { value: '20', px: 20, labelKey: 'settings.appearance.subtitlesSizeSm' },
   { value: '24', px: 24, labelKey: 'settings.appearance.subtitlesSizeMd' },
   { value: '28', px: 28, labelKey: 'settings.appearance.subtitlesSizeLg' },
@@ -71,7 +71,7 @@ interface VoiceAndOrbSettingsSectionProps {
 }
 
 export function VoiceAndOrbSettingsSection({ theme }: VoiceAndOrbSettingsSectionProps) {
-  const { t } = useI18n();
+  const { t } = useI18n('settings');
   const preferredVoice = usePreferredLiveVoice();
   const orbDefaultInteraction = useOrbDefaultInteraction();
   const subtitleStyle = useLiveSubtitleStyle();

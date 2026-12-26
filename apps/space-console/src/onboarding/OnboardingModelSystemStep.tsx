@@ -41,7 +41,7 @@ export function OnboardingModelSystemStep({
   onFinish,
   onChanged,
 }: OnboardingModelSystemStepProps) {
-  const { t } = useI18n();
+  const { t } = useI18n('settings');
   const managed = useManagedAgent(active);
 
   const presets = useMemo(
