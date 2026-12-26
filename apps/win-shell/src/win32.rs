@@ -7,7 +7,181 @@
 //! - CSPRNG random bytes (`BCryptGenRandom`)
 //! - System UI locale detection
 
+use serde::Deserialize;
 use std::process::Child;
+use std::sync::Mutex;
+
+/// Logical CSS height (px) of the frameless top titlebar drag strip.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const TITLEBAR_DRAG_STRIP_LOGICAL_HEIGHT: f64 = 36.0;
+
+/// Logical CSS width (px) reserved on the right for Windows caption controls
+/// (minimize, maximize, close).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const WINDOWS_CAPTION_CONTROLS_LOGICAL_WIDTH: f64 = 138.0;
+
+/// Maximum number of interactive exclusion rectangles accepted from the WebView.
+pub const MAX_TITLEBAR_EXCLUSION_RECTS: usize = 64;
+
+/// Interactive DOM control rectangle in logical CSS pixels (top-left client origin)
+/// that must be excluded from native titlebar `HTCAPTION` hit-testing.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+pub struct TitlebarExclusionRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// Sanitize a list of logical exclusion rectangles received from the WebView.
+pub fn sanitize_titlebar_exclusions(
+    rects: Vec<TitlebarExclusionRect>,
+) -> Vec<TitlebarExclusionRect> {
+    rects
+        .into_iter()
+        .filter(|r| {
+            r.x.is_finite()
+                && r.y.is_finite()
+                && r.width.is_finite()
+                && r.height.is_finite()
+                && r.width > 0.0
+                && r.height > 0.0
+        })
+        .take(MAX_TITLEBAR_EXCLUSION_RECTS)
+        .collect()
+}
+
+/// Shared hit-testing state synchronized between the `tao` event loop, the host
+/// window's `WM_NCHITTEST` subclass, and WebView2 child window subclasses.
+pub struct TitlebarHitTestState {
+    inner: Mutex<TitlebarHitTestInner>,
+}
+
+struct TitlebarHitTestInner {
+    scale_factor: f64,
+    is_fullscreen: bool,
+    exclusions: Vec<TitlebarExclusionRect>,
+}
+
+impl TitlebarHitTestState {
+    pub fn new(scale_factor: f64) -> Self {
+        let valid_scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+            scale_factor
+        } else {
+            1.0
+        };
+        Self {
+            inner: Mutex::new(TitlebarHitTestInner {
+                scale_factor: valid_scale,
+                is_fullscreen: false,
+                exclusions: Vec::new(),
+            }),
+        }
+    }
+
+    pub fn set_scale_factor(&self, scale_factor: f64) {
+        if !scale_factor.is_finite() || scale_factor <= 0.0 {
+            return;
+        }
+        if let Ok(mut g) = self.inner.lock() {
+            g.scale_factor = scale_factor;
+        }
+    }
+
+    pub fn set_fullscreen(&self, is_fullscreen: bool) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.is_fullscreen = is_fullscreen;
+        }
+    }
+
+    pub fn set_exclusions(&self, rects: Vec<TitlebarExclusionRect>) {
+        let sanitized = sanitize_titlebar_exclusions(rects);
+        if let Ok(mut g) = self.inner.lock() {
+            g.exclusions = sanitized;
+        }
+    }
+
+    pub fn clear_exclusions(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.exclusions.clear();
+        }
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn should_hit_test_drag(
+        &self,
+        client_x: i32,
+        client_y: i32,
+        client_width: i32,
+        client_height: i32,
+    ) -> bool {
+        let Ok(g) = self.inner.lock() else {
+            return false;
+        };
+        should_hit_test_titlebar_drag_physical(
+            client_x,
+            client_y,
+            client_width,
+            client_height,
+            g.scale_factor,
+            g.is_fullscreen,
+            &g.exclusions,
+        )
+    }
+}
+
+/// Extract signed 16-bit screen `(x, y)` coordinates from a Win32 `WM_NCHITTEST` `lParam`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn unpack_nchittest_screen_point(lparam: isize) -> (i32, i32) {
+    let raw = lparam as u32;
+    let x = (raw & 0xFFFF) as i16 as i32;
+    let y = ((raw >> 16) & 0xFFFF) as i16 as i32;
+    (x, y)
+}
+
+/// Pure physical-pixel hit-test predicate for the Windows frameless top drag strip.
+///
+/// Returns `true` when `(client_x, client_y)` lies inside the DPI-scaled top 36 logical px
+/// drag strip, outside the right-hand 138 logical px Windows caption controls, and outside
+/// every registered interactive exclusion rectangle.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn should_hit_test_titlebar_drag_physical(
+    client_x: i32,
+    client_y: i32,
+    client_width: i32,
+    client_height: i32,
+    scale_factor: f64,
+    is_fullscreen: bool,
+    exclusions: &[TitlebarExclusionRect],
+) -> bool {
+    if is_fullscreen || client_width <= 0 || client_height <= 0 {
+        return false;
+    }
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let strip_height_px = (TITLEBAR_DRAG_STRIP_LOGICAL_HEIGHT * scale).round() as i32;
+    if client_y < 0 || client_y >= strip_height_px || client_y >= client_height {
+        return false;
+    }
+    let caption_width_px = (WINDOWS_CAPTION_CONTROLS_LOGICAL_WIDTH * scale).round() as i32;
+    let drag_right_px = client_width.saturating_sub(caption_width_px);
+    if client_x < 0 || client_x >= drag_right_px {
+        return false;
+    }
+    for rect in exclusions {
+        let left = (rect.x * scale).floor() as i32;
+        let top = (rect.y * scale).floor() as i32;
+        let right = ((rect.x + rect.width) * scale).ceil() as i32;
+        let bottom = ((rect.y + rect.height) * scale).ceil() as i32;
+        if client_x >= left && client_x < right && client_y >= top && client_y < bottom {
+            return false;
+        }
+    }
+    true
+}
 
 /// Physical monitor work-area rectangle (excluding taskbar and docked appbars).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,7 +258,10 @@ pub fn is_valid_wake_payload(bytes: &[u8]) -> bool {
 
 #[cfg(windows)]
 mod imp {
-    use super::{classify_end_session, EndSessionAction, EndSessionReason, MonitorWorkArea};
+    use super::{
+        classify_end_session, unpack_nchittest_screen_point, EndSessionAction, EndSessionReason,
+        MonitorWorkArea, TitlebarHitTestState,
+    };
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::AsRawHandle;
@@ -95,10 +272,11 @@ mod imp {
     };
     use std::thread;
     use std::time::Duration;
+    use windows_sys::core::BOOL;
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, LocalFree, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND,
         ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_SUCCESS, GENERIC_WRITE, HANDLE, HWND,
-        INVALID_HANDLE_VALUE, LPARAM, LRESULT, WPARAM,
+        INVALID_HANDLE_VALUE, LPARAM, LRESULT, POINT, RECT, WPARAM,
     };
     use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
     use windows_sys::Win32::Graphics::Dwm::{
@@ -106,7 +284,7 @@ mod imp {
         DWMWCP_ROUND,
     };
     use windows_sys::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        GetMonitorInfoW, MonitorFromWindow, ScreenToClient, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
     use windows_sys::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -138,11 +316,14 @@ mod imp {
     use windows_sys::Win32::System::Threading::{
         CreateMutexW, GetCurrentProcess, GetCurrentProcessId, OpenProcessToken,
     };
-    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+    use windows_sys::Win32::UI::Shell::{
+        DefSubclassProc, GetWindowSubclass, RemoveWindowSubclass, SetWindowSubclass,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FlashWindowEx, GetForegroundWindow, MessageBoxW, ShowWindow, FLASHWINFO, FLASHW_TIMERNOFG,
-        FLASHW_TRAY, IDYES, MB_ICONERROR, MB_YESNO, SW_SHOWNOACTIVATE, WM_ENDSESSION, WM_NCDESTROY,
-        WM_QUERYENDSESSION,
+        EnumChildWindows, FlashWindowEx, GetClientRect, GetForegroundWindow, MessageBoxW,
+        ShowWindow, FLASHWINFO, FLASHW_TIMERNOFG, FLASHW_TRAY, HTCAPTION, HTCLIENT, HTTRANSPARENT,
+        IDYES, MB_ICONERROR, MB_YESNO, SW_SHOWNOACTIVATE, WM_ACTIVATE, WM_CREATE, WM_ENDSESSION,
+        WM_NCDESTROY, WM_NCHITTEST, WM_PARENTNOTIFY, WM_QUERYENDSESSION,
     };
 
     use super::{
@@ -150,7 +331,151 @@ mod imp {
     };
 
     const END_SESSION_SUBCLASS_ID: usize = 0x4869_3001;
+    const WEBVIEW_CHILD_NCHITTEST_SUBCLASS_ID: usize = 0x4869_3002;
     type EndSessionCallback = Box<dyn Fn(EndSessionReason) + Send + 'static>;
+
+    struct HostWindowSubclassContext {
+        on_end_session: EndSessionCallback,
+        titlebar_state: Arc<TitlebarHitTestState>,
+    }
+
+    struct ChildHitTestContext {
+        host_hwnd: HWND,
+        titlebar_state: Arc<TitlebarHitTestState>,
+    }
+
+    unsafe fn should_hit_test_drag_for_host_hwnd(
+        host_hwnd: HWND,
+        lparam: LPARAM,
+        state: &TitlebarHitTestState,
+    ) -> bool {
+        let mut client_rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if GetClientRect(host_hwnd, &mut client_rect) == 0 {
+            return false;
+        }
+        let (screen_x, screen_y) = unpack_nchittest_screen_point(lparam);
+        let mut pt = POINT {
+            x: screen_x,
+            y: screen_y,
+        };
+        if ScreenToClient(host_hwnd, &mut pt) == 0 {
+            return false;
+        }
+        let width = client_rect.right.saturating_sub(client_rect.left);
+        let height = client_rect.bottom.saturating_sub(client_rect.top);
+        state.should_hit_test_drag(pt.x, pt.y, width, height)
+    }
+
+    unsafe extern "system" fn webview_child_nchittest_subclass_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        subclass_id: usize,
+        ref_data: usize,
+    ) -> LRESULT {
+        match msg {
+            WM_NCHITTEST => {
+                if ref_data != 0 {
+                    let ctx = &*(ref_data as *const ChildHitTestContext);
+                    if should_hit_test_drag_for_host_hwnd(
+                        ctx.host_hwnd,
+                        lparam,
+                        &ctx.titlebar_state,
+                    ) {
+                        // Delegate hit-testing up to the host HWND so it can return HTCAPTION
+                        // (or preserve tao's top resize border).
+                        return HTTRANSPARENT as LRESULT;
+                    }
+                }
+                DefSubclassProc(hwnd, msg, wparam, lparam)
+            }
+            WM_NCDESTROY => {
+                let _ = RemoveWindowSubclass(
+                    hwnd,
+                    Some(webview_child_nchittest_subclass_proc),
+                    subclass_id,
+                );
+                if ref_data != 0 {
+                    drop(Box::from_raw(ref_data as *mut ChildHitTestContext));
+                }
+                DefSubclassProc(hwnd, msg, wparam, lparam)
+            }
+            _ => DefSubclassProc(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    struct EnumChildSyncParam<'a> {
+        host_hwnd: HWND,
+        titlebar_state: &'a Arc<TitlebarHitTestState>,
+    }
+
+    unsafe extern "system" fn enum_child_install_nchittest_proc(
+        child_hwnd: HWND,
+        lparam: LPARAM,
+    ) -> BOOL {
+        if child_hwnd.is_null() || lparam == 0 {
+            return 1;
+        }
+        let param = &*(lparam as *const EnumChildSyncParam<'_>);
+        let mut existing_ref: usize = 0;
+        let already_installed = GetWindowSubclass(
+            child_hwnd,
+            Some(webview_child_nchittest_subclass_proc),
+            WEBVIEW_CHILD_NCHITTEST_SUBCLASS_ID,
+            &mut existing_ref,
+        ) != 0;
+        if !already_installed {
+            let ctx = Box::new(ChildHitTestContext {
+                host_hwnd: param.host_hwnd,
+                titlebar_state: Arc::clone(param.titlebar_state),
+            });
+            let raw_ptr = Box::into_raw(ctx) as usize;
+            let ok = SetWindowSubclass(
+                child_hwnd,
+                Some(webview_child_nchittest_subclass_proc),
+                WEBVIEW_CHILD_NCHITTEST_SUBCLASS_ID,
+                raw_ptr,
+            );
+            if ok == 0 {
+                drop(Box::from_raw(raw_ptr as *mut ChildHitTestContext));
+            }
+        }
+        1
+    }
+
+    unsafe fn sync_webview_child_nchittest_subclasses_hwnd(
+        host_hwnd: HWND,
+        titlebar_state: &Arc<TitlebarHitTestState>,
+    ) {
+        if host_hwnd.is_null() {
+            return;
+        }
+        let param = EnumChildSyncParam {
+            host_hwnd,
+            titlebar_state,
+        };
+        let _ = EnumChildWindows(
+            host_hwnd,
+            Some(enum_child_install_nchittest_proc),
+            (&param as *const EnumChildSyncParam<'_>) as LPARAM,
+        );
+    }
+
+    pub fn sync_webview_child_nchittest_subclasses(
+        hwnd: isize,
+        titlebar_state: &Arc<TitlebarHitTestState>,
+    ) {
+        let host_hwnd = hwnd as HWND;
+        unsafe {
+            sync_webview_child_nchittest_subclasses_hwnd(host_hwnd, titlebar_state);
+        }
+    }
 
     unsafe extern "system" fn end_session_subclass_proc(
         hwnd: HWND,
@@ -161,6 +486,31 @@ mod imp {
         ref_data: usize,
     ) -> LRESULT {
         match msg {
+            WM_NCHITTEST => {
+                // Preserve tao's frameless resize borders (HTTOP/HTLEFT/HTRIGHT/corners) first.
+                let base = DefSubclassProc(hwnd, msg, wparam, lparam);
+                if base == HTCLIENT as LRESULT && ref_data != 0 {
+                    let ctx = &*(ref_data as *const HostWindowSubclassContext);
+                    if should_hit_test_drag_for_host_hwnd(hwnd, lparam, &ctx.titlebar_state) {
+                        return HTCAPTION as LRESULT;
+                    }
+                }
+                base
+            }
+            WM_PARENTNOTIFY => {
+                if ((wparam as u32) & 0xFFFF) == WM_CREATE && ref_data != 0 {
+                    let ctx = &*(ref_data as *const HostWindowSubclassContext);
+                    sync_webview_child_nchittest_subclasses_hwnd(hwnd, &ctx.titlebar_state);
+                }
+                DefSubclassProc(hwnd, msg, wparam, lparam)
+            }
+            WM_ACTIVATE => {
+                if ref_data != 0 {
+                    let ctx = &*(ref_data as *const HostWindowSubclassContext);
+                    sync_webview_child_nchittest_subclasses_hwnd(hwnd, &ctx.titlebar_state);
+                }
+                DefSubclassProc(hwnd, msg, wparam, lparam)
+            }
             WM_QUERYENDSESSION => {
                 // Return TRUE (1) so Windows Restart Manager / OS shutdown proceeds to WM_ENDSESSION.
                 1
@@ -170,8 +520,8 @@ mod imp {
                     classify_end_session(wparam != 0, lparam as usize)
                 {
                     if ref_data != 0 {
-                        let cb = &*(ref_data as *const EndSessionCallback);
-                        cb(reason);
+                        let ctx = &*(ref_data as *const HostWindowSubclassContext);
+                        (ctx.on_end_session)(reason);
                     }
                 }
                 0
@@ -179,7 +529,7 @@ mod imp {
             WM_NCDESTROY => {
                 let _ = RemoveWindowSubclass(hwnd, Some(end_session_subclass_proc), subclass_id);
                 if ref_data != 0 {
-                    drop(Box::from_raw(ref_data as *mut EndSessionCallback));
+                    drop(Box::from_raw(ref_data as *mut HostWindowSubclassContext));
                 }
                 DefSubclassProc(hwnd, msg, wparam, lparam)
             }
@@ -187,7 +537,11 @@ mod imp {
         }
     }
 
-    pub fn install_end_session_handler<F>(hwnd: isize, on_end_session: F) -> bool
+    pub fn install_end_session_handler<F>(
+        hwnd: isize,
+        titlebar_state: Arc<TitlebarHitTestState>,
+        on_end_session: F,
+    ) -> bool
     where
         F: Fn(EndSessionReason) + Send + 'static,
     {
@@ -195,8 +549,11 @@ mod imp {
         if hwnd_ptr.is_null() {
             return false;
         }
-        let boxed: Box<EndSessionCallback> = Box::new(Box::new(on_end_session));
-        let raw_ptr = Box::into_raw(boxed) as usize;
+        let ctx = Box::new(HostWindowSubclassContext {
+            on_end_session: Box::new(on_end_session),
+            titlebar_state,
+        });
+        let raw_ptr = Box::into_raw(ctx) as usize;
         unsafe {
             let ok = SetWindowSubclass(
                 hwnd_ptr,
@@ -205,7 +562,7 @@ mod imp {
                 raw_ptr,
             );
             if ok == 0 {
-                drop(Box::from_raw(raw_ptr as *mut EndSessionCallback));
+                drop(Box::from_raw(raw_ptr as *mut HostWindowSubclassContext));
                 return false;
             }
             true
@@ -810,11 +1167,22 @@ mod imp {
     }
 
     #[allow(dead_code)]
-    pub fn install_end_session_handler<F>(_hwnd: isize, _on_end_session: F) -> bool
+    pub fn install_end_session_handler<F>(
+        _hwnd: isize,
+        _titlebar_state: Arc<super::TitlebarHitTestState>,
+        _on_end_session: F,
+    ) -> bool
     where
         F: Fn(super::EndSessionReason) + Send + 'static,
     {
         false
+    }
+
+    #[allow(dead_code)]
+    pub fn sync_webview_child_nchittest_subclasses(
+        _hwnd: isize,
+        _titlebar_state: &Arc<super::TitlebarHitTestState>,
+    ) {
     }
 
     pub fn dpapi_protect(_plaintext: &[u8]) -> Result<Vec<u8>, String> {
@@ -831,7 +1199,8 @@ pub use imp::{
     apply_window_chrome, detect_system_dark_mode, detect_system_locale, dpapi_protect,
     dpapi_unprotect, fill_random_bytes, get_monitor_work_area, install_end_session_handler,
     request_window_attention, set_window_dark_mode, show_error_yes_no_dialog,
-    show_window_no_activate, JobObjectGuard, SingleInstanceGuard,
+    show_window_no_activate, sync_webview_child_nchittest_subclasses, JobObjectGuard,
+    SingleInstanceGuard,
 };
 
 pub fn assign_child_to_job(job: &Option<JobObjectGuard>, child: &Child) {

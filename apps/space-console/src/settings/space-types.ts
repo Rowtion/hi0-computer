@@ -4,13 +4,22 @@ import { hubFetch } from '../lib/hub-auth';
 
 export type { PendingHostFolderLinkRequest };
 
+export interface TitlebarExclusionRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 declare global {
   interface Window {
     hi0Native?: {
       isDesktopShell?: boolean;
       platform?: 'macos' | 'windows' | 'linux';
+      nativeTitlebarDrag?: boolean;
       secretStorageBackend?: string;
       startWindowDrag?: () => void;
+      setTitlebarExclusionRects?: (rects: TitlebarExclusionRect[]) => void;
       toggleWindowZoom?: () => void;
       minimizeWindow?: () => void;
       closeWindow?: () => void;

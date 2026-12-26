@@ -1,4 +1,5 @@
 import { isWindowsDesktopShell } from '../lib/host-platform';
+import { useNativeTitlebarExclusions } from '../lib/titlebar-exclusions';
 import { t } from '../i18n';
 import { ChromeButton } from '../ui/a11y-primitives';
 
@@ -16,6 +17,7 @@ export function ShellWindowChrome({
   showDragStrip = true,
   windowsShell = isWindowsDesktopShell(),
 }: ShellWindowChromeProps) {
+  useNativeTitlebarExclusions();
   const captionControls = [
     {
       id: 'minimize',
@@ -74,10 +76,11 @@ export function ShellWindowChrome({
             className="hi0-shell-drag-strip"
             aria-hidden="true"
             onMouseDown={(ev) => {
-              if (ev.button !== 0) return;
+              if (ev.button !== 0 || window.hi0Native?.nativeTitlebarDrag) return;
               window.hi0Native?.startWindowDrag?.();
             }}
             onDoubleClick={() => {
+              if (window.hi0Native?.nativeTitlebarDrag) return;
               window.hi0Native?.toggleWindowZoom?.();
             }}
           />
