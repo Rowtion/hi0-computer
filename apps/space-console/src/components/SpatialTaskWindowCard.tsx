@@ -46,6 +46,7 @@ import { OutputFileIcon } from './OutputFileIcon';
 import { OutputThumbnail } from './OutputThumbnail';
 import type { SpatialWindowPlacement } from './spatial-browser-canvas';
 import { ManagedLiveThought } from '../managed-agent/ManagedLiveThought';
+import { useActivityEntries, useLiveHierarchies } from '../stores/activity-store';
 import { InertLayer } from '../ui';
 import '../native-apps/hi0-activity.css';
 
@@ -63,8 +64,6 @@ export interface SpatialTaskWindowData {
   finishedAt?: number | null;
   controlState: ControlState;
   controlLocked?: boolean;
-  entries: readonly LiveActivityEntry[];
-  liveHierarchies: readonly LiveActivityHierarchy[];
   recentOutputs: readonly LiveWorkspaceOutput[];
   pendingQuestion?: ManagedQuestionRequest | null;
   onAnswerQuestion?: (
@@ -96,6 +95,10 @@ export interface SpatialTaskWindowData {
 
 export interface SpatialTaskWindowCardProps {
   task: SpatialTaskWindowData;
+  /** Optional fixture override for unit tests; defaults to live `useActivityEntries()` store. */
+  entries?: readonly LiveActivityEntry[];
+  /** Optional fixture override for unit tests; defaults to live `useLiveHierarchies()` store. */
+  liveHierarchies?: readonly LiveActivityHierarchy[];
   placement: SpatialWindowPlacement;
   screenTransform?: string | null;
   stripFocused: boolean;
@@ -130,6 +133,8 @@ function collectEntryFilePaths(step: LiveActivityEntry): Array<{ rawPath: string
 
 export function SpatialTaskWindowCard({
   task,
+  entries: entriesProp,
+  liveHierarchies: liveHierarchiesProp,
   placement,
   screenTransform = null,
   stripFocused,
@@ -138,6 +143,10 @@ export function SpatialTaskWindowCard({
   onToggleWide,
 }: SpatialTaskWindowCardProps) {
   const { t, tp, locale } = useI18n();
+  const storeEntries = useActivityEntries();
+  const storeHierarchies = useLiveHierarchies();
+  const entries = entriesProp ?? storeEntries;
+  const liveHierarchies = liveHierarchiesProp ?? storeHierarchies;
   const reducedMotion = useReducedMotion() ?? false;
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
   const { copiedKeys, copyKey } = useKeyedCopyFeedback(1600);
@@ -160,11 +169,11 @@ export function SpatialTaskWindowCard({
   const primaryRun = useMemo(() => {
     const cutoff = task.startedAt - 2_000;
     const activeHierarchy =
-      task.liveHierarchies.find((h) => h.turnStatus === 'running') ??
-      task.liveHierarchies.find((h) => (h.turnStartedAt ?? 0) >= cutoff) ??
+      liveHierarchies.find((h) => h.turnStatus === 'running') ??
+      liveHierarchies.find((h) => (h.turnStartedAt ?? 0) >= cutoff) ??
       null;
 
-    const recentRunEntries = task.entries
+    const recentRunEntries = entries
       .filter((e) => e.startedAt >= cutoff || e.status === 'running')
       .sort((a, b) => a.startedAt - b.startedAt);
 
@@ -174,7 +183,7 @@ export function SpatialTaskWindowCard({
     let matchedSteps: LiveActivityEntry[] = recentRunEntries;
 
     if (activeHierarchy) {
-      const hierarchySteps = task.entries
+      const hierarchySteps = entries
         .filter((e) => {
           if (e.traceId && e.traceId === activeHierarchy.traceId) {
             if (e.turnId && activeHierarchy.turnId && e.turnId !== activeHierarchy.turnId) {
@@ -281,7 +290,7 @@ export function SpatialTaskWindowCard({
       stepCount: Math.max(activeHierarchy?.stepCount ?? 0, matchedSteps.length),
       deliverables: deliverables.slice(0, 8),
     };
-  }, [t, task.entries, task.liveHierarchies, task.recentOutputs, task.runId, task.startedAt, task.title]);
+  }, [entries, liveHierarchies, t, task.recentOutputs, task.runId, task.startedAt, task.title]);
 
   const activateButtonRef = useRef<HTMLButtonElement | null>(null);
 

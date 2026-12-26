@@ -333,8 +333,6 @@ test('SpatialTaskWindowCard forwards egress and connector approval controls to e
         statusSummary: 'Waiting on approval',
         startedAt: Date.now() - 84_000,
         controlState: 'AGENT_CONTROL',
-        entries: [],
-        liveHierarchies: [],
         recentOutputs: [],
         blockedEgressDomain: 'api.stripe.com',
         allowingDomain: true,

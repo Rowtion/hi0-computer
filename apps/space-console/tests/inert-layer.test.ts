@@ -480,8 +480,6 @@ test('SpatialTaskWindowCard marks body content inert when unfocused while keepin
       startedAt: 1_700_000_000_000,
       finishedAt: 1_700_000_010_000,
       controlState: 'HUMAN_TAKEOVER' as const,
-      entries: [],
-      liveHierarchies: [],
       recentOutputs: [
         {
           path: 'out/report.md',

@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { register } from 'node:module';
+import { dirname, resolve } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { LiveActivityEntry, LiveActivityHierarchy } from '../src/types/activity';
@@ -12,11 +15,14 @@ import {
   applyActivitySnapshot,
   applyActivityStart,
   getActivityEntriesSnapshot,
+  getActivityLatestRunSnapshot,
   getActivityOutputTail,
+  getActivityShellSliceSnapshot,
   getActivitySummaryMetaSnapshot,
   getLiveHierarchiesSnapshot,
   resetActivityStore,
   subscribeActivityOutput,
+  subscribeActivityShellSlice,
   subscribeActivityStructural,
 } from '../src/stores/activity-store';
 import {
@@ -371,6 +377,366 @@ test('memoized boundaries, closed overlay shells, and live leaf output views wor
     }),
   );
   assert.match(fullTimelineHtml, /Streaming chunk 42/);
+
+  resetActivityStore();
+});
+
+const consoleRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+
+test('App.tsx subscribes only to coarse useActivityShellSlice and pushes activity list/hierarchy reads to leaf components', () => {
+  const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
+  const taskCardSrc = readFileSync(
+    resolve(consoleRoot, 'src/components/SpatialTaskWindowCard.tsx'),
+    'utf8',
+  );
+  const desktopEntrySrc = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/DesktopEntryLayer.tsx'),
+    'utf8',
+  );
+  const idleHomeSrc = readFileSync(
+    resolve(consoleRoot, 'src/components/SpaceIdleHome.tsx'),
+    'utf8',
+  );
+  const liveStreamSrc = readFileSync(
+    resolve(consoleRoot, 'src/components/StageLiveStreamStrip.tsx'),
+    'utf8',
+  );
+
+  // Root App must NEVER re-subscribe to structural activity lists, hierarchies, or broad summary meta
+  assert.doesNotMatch(appSrc, /\buseActivityEntries\b/);
+  assert.doesNotMatch(appSrc, /\buseLiveHierarchies\b/);
+  assert.doesNotMatch(appSrc, /\buseActivitySummaryMeta\b/);
+  assert.match(appSrc, /\buseActivityShellSlice\s*\(/);
+  assert.match(appSrc, /\bgetLiveHierarchiesSnapshot\s*\(/);
+
+  // App must not thread entries/liveHierarchies through WlandStage/Hi0BrowserWindow or DesktopEntryLayer/SpaceIdleHome
+  assert.doesNotMatch(appSrc, /entries:\s*activityEntries/);
+  assert.doesNotMatch(appSrc, /liveHierarchies=\{liveHierarchies\}/);
+
+  // Leaf components subscribe directly
+  assert.match(taskCardSrc, /\buseActivityEntries\s*\(/);
+  assert.match(taskCardSrc, /\buseLiveHierarchies\s*\(/);
+  assert.match(desktopEntrySrc, /\buseLiveHierarchies\s*\(/);
+  assert.match(idleHomeSrc, /\buseActivityLatestRun\s*\(/);
+  assert.match(liveStreamSrc, /\buseActivityRunningEntry\s*\(/);
+});
+
+test('ActivityShellSlice triggers zero notifications across tool start/done bursts when coarse shell state is unchanged', () => {
+  resetActivityStore();
+
+  // Seed initial built-in agent state so coarse shell identity is established
+  applyActivityStart(
+    makeEntry({
+      actionId: 'seed-0',
+      client: 'hi0-builtin',
+      userId: 'hi0-builtin',
+      userDisplayName: 'Hi0 Agent',
+      userColor: '#2563eb',
+      status: 'ok',
+      finishedAt: 1_699_999_999_900,
+    }),
+    makeHierarchy({
+      client: 'hi0-builtin',
+      userId: 'hi0-builtin',
+      userDisplayName: 'Hi0 Agent',
+      stepCount: 1,
+    }),
+  );
+
+  const initialShellSlice = getActivityShellSliceSnapshot();
+  assert.equal(initialShellSlice.hasEntries, true);
+  assert.equal(initialShellSlice.hasRunningExternalMcpClient, false);
+  assert.equal(initialShellSlice.latestClient, 'hi0-builtin');
+  assert.equal(initialShellSlice.latestUserDisplayName, 'Hi0 Agent');
+  assert.equal(initialShellSlice.latestUserColor, '#2563eb');
+
+  let shellSliceNotifies = 0;
+  let structuralNotifies = 0;
+  const unsubShell = subscribeActivityShellSlice(() => {
+    shellSliceNotifies += 1;
+  });
+  const unsubStructural = subscribeActivityStructural(() => {
+    structuralNotifies += 1;
+  });
+
+  try {
+    // Dispatch a burst of 20 activity.start + 20 activity.done frames (40 lifecycle events)
+    const burstPairs = 20;
+    for (let i = 1; i <= burstPairs; i += 1) {
+      const actionId = `burst-step-${i}`;
+      applyActivityStart(
+        makeEntry({
+          actionId,
+          client: 'hi0-builtin',
+          userId: 'hi0-builtin',
+          userDisplayName: 'Hi0 Agent',
+          userColor: '#2563eb',
+          summary: `Step ${i} running`,
+          status: 'running',
+          startedAt: 1_700_000_000_000 + i * 100,
+        }),
+        makeHierarchy({
+          client: 'hi0-builtin',
+          userId: 'hi0-builtin',
+          userDisplayName: 'Hi0 Agent',
+          stepCount: i + 1,
+        }),
+      );
+      applyActivityDone(
+        makeEntry({
+          actionId,
+          client: 'hi0-builtin',
+          userId: 'hi0-builtin',
+          userDisplayName: 'Hi0 Agent',
+          userColor: '#2563eb',
+          summary: `Step ${i} finished`,
+          status: 'ok',
+          startedAt: 1_700_000_000_000 + i * 100,
+          finishedAt: 1_700_000_000_050 + i * 100,
+        }),
+        makeHierarchy({
+          client: 'hi0-builtin',
+          userId: 'hi0-builtin',
+          userDisplayName: 'Hi0 Agent',
+          stepCount: i + 1,
+          turnStatus: i === burstPairs ? 'ok' : 'running',
+        }),
+      );
+    }
+
+    // Before-and-after reconciliation benchmark metrics:
+    // Legacy root App subscription received every structural event (40 notifications),
+    // cascading into App + SpiritOrbDock + DesktopWidgetLayer + WlandStage + Hi0BrowserWindow (5 * 40 = 200 reconciliations).
+    // With coarse ActivityShellSlice, root App and memoized shell/stage boundaries receive 0 notifications (0 reconciliations).
+    const beforeRootNotifications = structuralNotifies;
+    const afterRootNotifications = shellSliceNotifies;
+    const shellBoundaryCount = 5; // App, SpiritOrbDock, DesktopWidgetLayer, WlandStage, Hi0BrowserWindow
+    const beforeShellReconciliations = beforeRootNotifications * shellBoundaryCount;
+    const afterShellReconciliations = afterRootNotifications * shellBoundaryCount;
+
+    assert.equal(beforeRootNotifications, burstPairs * 2);
+    assert.equal(afterRootNotifications, 0, 'Coarse shell slice must emit 0 notifications during unchanged-identity tool bursts');
+    assert.equal(afterShellReconciliations, 0);
+    assert.ok(
+      beforeShellReconciliations > afterShellReconciliations,
+      `Expected reduced shell reconciliations (${beforeShellReconciliations} -> ${afterShellReconciliations})`,
+    );
+    assert.equal(
+      getActivityShellSliceSnapshot(),
+      initialShellSlice,
+      'ActivityShellSlice snapshot reference must remain identical across tool bursts',
+    );
+    assert.equal(getActivityLatestRunSnapshot()?.stepCount, burstPairs + 1);
+
+    // Coarse boolean/identity transitions MUST notify shell slice subscribers
+    applyActivityStart(
+      makeEntry({
+        actionId: 'ext-mcp-1',
+        client: 'claude-code',
+        userId: 'claude-code',
+        userDisplayName: 'Claude Code',
+        userColor: '#d97706',
+        status: 'running',
+      }),
+    );
+    assert.equal(shellSliceNotifies, 1);
+    const extSlice = getActivityShellSliceSnapshot();
+    assert.notEqual(extSlice, initialShellSlice);
+    assert.equal(extSlice.hasRunningExternalMcpClient, true);
+    assert.equal(extSlice.latestClient, 'claude-code');
+    assert.equal(extSlice.latestUserDisplayName, 'Claude Code');
+    assert.equal(extSlice.latestUserColor, '#d97706');
+
+    applyActivityDone(
+      makeEntry({
+        actionId: 'ext-mcp-1',
+        client: 'claude-code',
+        userId: 'claude-code',
+        userDisplayName: 'Claude Code',
+        userColor: '#d97706',
+        status: 'ok',
+        finishedAt: 1_700_000_010_000,
+      }),
+    );
+    assert.equal(shellSliceNotifies, 2);
+    assert.equal(getActivityShellSliceSnapshot().hasRunningExternalMcpClient, false);
+    assert.equal(getActivityShellSliceSnapshot().latestClient, 'claude-code');
+  } finally {
+    unsubShell();
+    unsubStructural();
+    resetActivityStore();
+  }
+});
+
+test('Leaf consumers (SpatialTaskWindowCard, DesktopEntryLayer, SpaceIdleHome, StageLiveStreamStrip) render live data directly from activity-store', async () => {
+  resetActivityStore();
+  const [
+    { SpatialTaskWindowCard },
+    { DesktopEntryLayer },
+    { SpaceIdleHome },
+    { StageLiveStreamStrip },
+    { I18nProvider },
+  ] = await Promise.all([
+    import('../src/components/SpatialTaskWindowCard'),
+    import('../src/managed-agent/DesktopEntryLayer'),
+    import('../src/components/SpaceIdleHome'),
+    import('../src/components/StageLiveStreamStrip'),
+    import('../src/i18n'),
+  ]);
+
+  const startedAt = 1_700_000_000_000;
+  const step1 = makeEntry({
+    actionId: 'leaf-step-1',
+    tool: 'shell_exec',
+    summary: 'Compile TypeScript workspace',
+    command: 'pnpm build',
+    status: 'running',
+    startedAt: startedAt + 500,
+    outputTail: 'Building @hi0/space-console...\n',
+  });
+  const hierarchy = makeHierarchy({
+    traceTitle: 'Ship leaf activity subscriptions',
+    turnTitle: 'Verify console build',
+    turnStartedAt: startedAt,
+    stepCount: 3,
+    turnStatus: 'running',
+  });
+  applyActivityStart(step1, hierarchy);
+  appendActivityChunk('leaf-step-1', 'Leaf stream line 99\n');
+
+  // 1) SpatialTaskWindowCard renders live steps & hierarchy directly from store (no entries/liveHierarchies on task)
+  const taskCardHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(SpatialTaskWindowCard, {
+        task: {
+          runId: 'run-leaf-1',
+          title: 'Ship leaf activity subscriptions',
+          running: true,
+          startedAt,
+          controlState: 'AGENT_CONTROL',
+          recentOutputs: [],
+          onOpenOutput: () => undefined,
+          onMinimize: () => undefined,
+          onClose: () => undefined,
+        },
+        placement: {
+          tabId: '__hi0_task__:active',
+          index: 0,
+          row: 0,
+          col: 0,
+          x: 0,
+          y: 0,
+          width: 720,
+          height: 640,
+          headerHeight: 44,
+          bodyY: 44,
+          bodyWidth: 720,
+          bodyHeight: 596,
+        },
+        stripFocused: true,
+        onFocusCard: () => undefined,
+      }),
+    ),
+  );
+  assert.match(taskCardHtml, /Ship leaf activity subscriptions/);
+  assert.match(taskCardHtml, /Run build/);
+
+  // 2) DesktopEntryLayer renders live hierarchy directly from store when liveHierarchies prop is omitted
+  const desktopHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(DesktopEntryLayer, {
+        visible: true,
+        wallpaperTone: 'dark',
+        outputs: [],
+        unseenOutputsCount: 0,
+        apps: [],
+        onOpenTaskHistory: () => undefined,
+        onOpenLaunchpad: () => undefined,
+      }),
+    ),
+  );
+  assert.match(desktopHtml, /Ship leaf activity subscriptions/);
+
+  // 3) SpaceIdleHome renders live hierarchy when visible=true, and renders nothing when visible=false
+  const idleVisibleHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(SpaceIdleHome, {
+        visible: true,
+        embedMode: false,
+        connectedAgents: [],
+        mcpClientsLoaded: true,
+        onOpenActivity: () => undefined,
+        onOpenMcpSettings: () => undefined,
+        onOpenServiceUrl: () => undefined,
+      }),
+    ),
+  );
+  assert.match(idleVisibleHtml, /Ship leaf activity subscriptions/);
+
+  const idleHiddenHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(SpaceIdleHome, {
+        visible: false,
+        embedMode: false,
+        connectedAgents: [],
+        mcpClientsLoaded: true,
+        onOpenActivity: () => undefined,
+        onOpenMcpSettings: () => undefined,
+        onOpenServiceUrl: () => undefined,
+      }),
+    ),
+  );
+  assert.equal(idleHiddenHtml, '');
+
+  // 4) StageLiveStreamStrip reads running shell_exec entry directly from store when entry prop is omitted
+  const streamStripHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(StageLiveStreamStrip, {
+        visible: true,
+        onOpenActivity: () => undefined,
+      }),
+    ),
+  );
+  assert.match(streamStripHtml, /Leaf stream line 99/);
+
+  // 5) SpaceIdleHome falls back to activityEntries[0] when liveHierarchies is empty
+  applyActivitySnapshot(
+    [
+      makeEntry({
+        actionId: 'fallback-entry-1',
+        traceTitle: 'Fallback entry run title',
+        status: 'ok',
+        finishedAt: startedAt + 2_000,
+      }),
+    ],
+    [],
+  );
+  const idleFallbackHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(SpaceIdleHome, {
+        visible: true,
+        embedMode: false,
+        connectedAgents: [],
+        mcpClientsLoaded: true,
+        onOpenActivity: () => undefined,
+        onOpenMcpSettings: () => undefined,
+        onOpenServiceUrl: () => undefined,
+      }),
+    ),
+  );
+  assert.match(idleFallbackHtml, /Fallback entry run title/);
 
   resetActivityStore();
 });

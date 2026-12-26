@@ -11,6 +11,30 @@ export interface ActivitySummaryMeta {
   hasEntries: boolean;
 }
 
+/**
+ * Coarse shell-level slice subscribed by root `App`. Changes ONLY on boolean or
+ * agent-identity transitions so tool start/done bursts never re-render the shell.
+ */
+export interface ActivityShellSlice {
+  hasEntries: boolean;
+  hasRunningExternalMcpClient: boolean;
+  latestUserId: string;
+  latestClient: string;
+  latestUserDisplayName: string;
+  latestUserColor: string;
+}
+
+/**
+ * Narrow latest-run slice consumed by `SpaceIdleHome` only when `visible` is true.
+ */
+export interface ActivityLatestRunSlice {
+  source: 'hierarchy' | 'entry';
+  hierarchyTitle: string;
+  entry: LiveActivityEntry | null;
+  stepCount: number;
+  status: 'running' | 'ok';
+}
+
 const EMPTY_ENTRIES: readonly LiveActivityEntry[] = [];
 const EMPTY_HIERARCHIES: readonly LiveActivityHierarchy[] = [];
 
@@ -24,7 +48,19 @@ let summaryMeta: ActivitySummaryMeta = {
   hasEntries: false,
 };
 
+let shellSlice: ActivityShellSlice = {
+  hasEntries: false,
+  hasRunningExternalMcpClient: false,
+  latestUserId: '',
+  latestClient: '',
+  latestUserDisplayName: '',
+  latestUserColor: '',
+};
+
+let latestRunSlice: ActivityLatestRunSlice | null = null;
+
 const structuralListeners = new Set<() => void>();
+const shellSliceListeners = new Set<() => void>();
 const outputListeners = new Map<string, Set<() => void>>();
 
 function truncateTail(raw: string | undefined): string {
@@ -38,6 +74,12 @@ function emitStructural(): void {
   }
 }
 
+function emitShellSlice(): void {
+  for (const listener of shellSliceListeners) {
+    listener();
+  }
+}
+
 function emitOutput(actionId: string): void {
   const listeners = outputListeners.get(actionId);
   if (!listeners || listeners.size === 0) return;
@@ -46,22 +88,96 @@ function emitOutput(actionId: string): void {
   }
 }
 
-function recomputeSummaryMeta(): void {
+function recomputeSummaryMeta(): boolean {
   const nextRunning = structuralEntries.find((entry) => entry.status === 'running') ?? null;
   const nextLatest = nextRunning ?? structuralEntries[0] ?? null;
   const nextHasEntries = structuralEntries.length > 0;
   if (
-    summaryMeta.runningActivityEntry === nextRunning &&
-    summaryMeta.latestActivityEntry === nextLatest &&
-    summaryMeta.hasEntries === nextHasEntries
+    summaryMeta.runningActivityEntry !== nextRunning ||
+    summaryMeta.latestActivityEntry !== nextLatest ||
+    summaryMeta.hasEntries !== nextHasEntries
   ) {
-    return;
+    summaryMeta = {
+      runningActivityEntry: nextRunning,
+      latestActivityEntry: nextLatest,
+      hasEntries: nextHasEntries,
+    };
   }
-  summaryMeta = {
-    runningActivityEntry: nextRunning,
-    latestActivityEntry: nextLatest,
-    hasEntries: nextHasEntries,
-  };
+
+  const nextHasRunningExternalMcpClient = Boolean(
+    nextRunning && nextRunning.client && nextRunning.client !== 'hi0-builtin',
+  );
+  const nextLatestUserId = nextLatest?.userId?.trim() || '';
+  const nextLatestClient = nextLatest?.client?.trim() || '';
+  const nextLatestUserDisplayName = nextLatest?.userDisplayName?.trim() || '';
+  const nextLatestUserColor = nextLatest?.userColor?.trim() || '';
+
+  let shellSliceChanged = false;
+  if (
+    shellSlice.hasEntries !== nextHasEntries ||
+    shellSlice.hasRunningExternalMcpClient !== nextHasRunningExternalMcpClient ||
+    shellSlice.latestUserId !== nextLatestUserId ||
+    shellSlice.latestClient !== nextLatestClient ||
+    shellSlice.latestUserDisplayName !== nextLatestUserDisplayName ||
+    shellSlice.latestUserColor !== nextLatestUserColor
+  ) {
+    shellSlice = {
+      hasEntries: nextHasEntries,
+      hasRunningExternalMcpClient: nextHasRunningExternalMcpClient,
+      latestUserId: nextLatestUserId,
+      latestClient: nextLatestClient,
+      latestUserDisplayName: nextLatestUserDisplayName,
+      latestUserColor: nextLatestUserColor,
+    };
+    shellSliceChanged = true;
+  }
+
+  const topHierarchy = liveHierarchies[0] ?? null;
+  const topEntry = structuralEntries[0] ?? null;
+  let nextLatestRun: ActivityLatestRunSlice | null = null;
+  if (topHierarchy) {
+    const hierarchyTitle =
+      topHierarchy.traceTitle?.trim() ||
+      topHierarchy.turnTitle?.trim() ||
+      topHierarchy.phases[topHierarchy.phases.length - 1]?.title ||
+      '';
+    nextLatestRun = {
+      source: 'hierarchy',
+      hierarchyTitle,
+      entry: null,
+      stepCount: topHierarchy.stepCount,
+      status: topHierarchy.turnStatus === 'running' ? 'running' : 'ok',
+    };
+  } else if (topEntry) {
+    nextLatestRun = {
+      source: 'entry',
+      hierarchyTitle: '',
+      entry: topEntry,
+      stepCount: structuralEntries.length,
+      status: topEntry.status === 'running' ? 'running' : 'ok',
+    };
+  }
+
+  if (
+    latestRunSlice === null &&
+    nextLatestRun === null
+  ) {
+    // unchanged
+  } else if (
+    latestRunSlice !== null &&
+    nextLatestRun !== null &&
+    latestRunSlice.source === nextLatestRun.source &&
+    latestRunSlice.hierarchyTitle === nextLatestRun.hierarchyTitle &&
+    latestRunSlice.entry === nextLatestRun.entry &&
+    latestRunSlice.stepCount === nextLatestRun.stepCount &&
+    latestRunSlice.status === nextLatestRun.status
+  ) {
+    // unchanged
+  } else {
+    latestRunSlice = nextLatestRun;
+  }
+
+  return shellSliceChanged;
 }
 
 function pruneOutputTails(entries: readonly LiveActivityEntry[]): void {
@@ -119,8 +235,11 @@ export function applyActivitySnapshot(
     }
   }
 
-  recomputeSummaryMeta();
+  const shellChanged = recomputeSummaryMeta();
   emitStructural();
+  if (shellChanged) {
+    emitShellSlice();
+  }
   for (const actionId of changedOutputIds) {
     emitOutput(actionId);
   }
@@ -148,8 +267,11 @@ export function applyActivityStart(
   outputTails.set(entry.actionId, nextTail);
   pruneOutputTails(structuralEntries);
 
-  recomputeSummaryMeta();
+  const shellChanged = recomputeSummaryMeta();
   emitStructural();
+  if (shellChanged) {
+    emitShellSlice();
+  }
   if (prevTail !== nextTail) {
     emitOutput(entry.actionId);
   }
@@ -195,8 +317,11 @@ export function applyActivityDone(
   outputTails.set(entry.actionId, nextTail);
   pruneOutputTails(structuralEntries);
 
-  recomputeSummaryMeta();
+  const shellChanged = recomputeSummaryMeta();
   emitStructural();
+  if (shellChanged) {
+    emitShellSlice();
+  }
   if (prevTail !== nextTail) {
     emitOutput(entry.actionId);
   }
@@ -210,12 +335,11 @@ export function resetActivityStore(): void {
   structuralEntries = EMPTY_ENTRIES;
   liveHierarchies = EMPTY_HIERARCHIES;
   outputTails.clear();
-  summaryMeta = {
-    runningActivityEntry: null,
-    latestActivityEntry: null,
-    hasEntries: false,
-  };
+  const shellChanged = recomputeSummaryMeta();
   emitStructural();
+  if (shellChanged) {
+    emitShellSlice();
+  }
   for (const actionId of prevIds) {
     emitOutput(actionId);
   }
@@ -225,6 +349,13 @@ export function subscribeActivityStructural(listener: () => void): () => void {
   structuralListeners.add(listener);
   return () => {
     structuralListeners.delete(listener);
+  };
+}
+
+export function subscribeActivityShellSlice(listener: () => void): () => void {
+  shellSliceListeners.add(listener);
+  return () => {
+    shellSliceListeners.delete(listener);
   };
 }
 
@@ -259,6 +390,22 @@ export function getActivitySummaryMetaSnapshot(): ActivitySummaryMeta {
   return summaryMeta;
 }
 
+export function getActivityShellSliceSnapshot(): ActivityShellSlice {
+  return shellSlice;
+}
+
+export function getActivityLatestRunSnapshot(): ActivityLatestRunSlice | null {
+  return latestRunSlice;
+}
+
+function getRunningEntrySnapshot(): LiveActivityEntry | null {
+  return summaryMeta.runningActivityEntry;
+}
+
+function getNullSnapshot(): null {
+  return null;
+}
+
 export function getActivityOutputTail(actionId: string, fallbackTail = ''): string {
   if (outputTails.has(actionId)) {
     return outputTails.get(actionId) ?? '';
@@ -282,11 +429,35 @@ export function useLiveHierarchies(): readonly LiveActivityHierarchy[] {
   );
 }
 
-export function useActivitySummaryMeta(): ActivitySummaryMeta {
+export function useActivityShellSlice(): ActivityShellSlice {
   return useSyncExternalStore(
-    subscribeActivityStructural,
-    getActivitySummaryMetaSnapshot,
-    getActivitySummaryMetaSnapshot,
+    subscribeActivityShellSlice,
+    getActivityShellSliceSnapshot,
+    getActivityShellSliceSnapshot,
+  );
+}
+
+/**
+ * Subscribes to the narrow latest-run slice only when `enabled` is true.
+ * Pass `false` when the consumer (e.g. `SpaceIdleHome`) is hidden or overridden.
+ */
+export function useActivityLatestRun(enabled = true): ActivityLatestRunSlice | null {
+  return useSyncExternalStore(
+    enabled ? subscribeActivityStructural : noopSubscribe,
+    enabled ? getActivityLatestRunSnapshot : getNullSnapshot,
+    enabled ? getActivityLatestRunSnapshot : getNullSnapshot,
+  );
+}
+
+/**
+ * Subscribes to the currently running activity entry only when `enabled` is true.
+ * Pass `false` when the consumer (e.g. `StageLiveStreamStrip`) is hidden or overridden.
+ */
+export function useActivityRunningEntry(enabled = true): LiveActivityEntry | null {
+  return useSyncExternalStore(
+    enabled ? subscribeActivityStructural : noopSubscribe,
+    enabled ? getRunningEntrySnapshot : getNullSnapshot,
+    enabled ? getRunningEntrySnapshot : getNullSnapshot,
   );
 }
 
