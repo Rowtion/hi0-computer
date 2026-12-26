@@ -2753,7 +2753,10 @@ export function useLiveDuplexVoice(
             return;
           }
           if (outcome === 'fatal') {
-            reportTerminalTransportError('live_error', closeReason);
+            reportTerminalTransportError(
+              ev.code === 4400 ? 'gemini_api_key_required' : 'live_error',
+              closeReason,
+            );
             return;
           }
           releaseAllResources();

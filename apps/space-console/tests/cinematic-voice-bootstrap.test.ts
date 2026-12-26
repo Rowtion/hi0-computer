@@ -4,6 +4,8 @@ import { register } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import {
   BOOTSTRAP_TRY_MISSIONS,
   DAWN_ABYSS_GREETING_BEAT_MS,
@@ -12,11 +14,15 @@ import {
   evaluateAbyssBootstrapPoll,
   hasCompletedBootstrapFirstTurn,
   isAct0EngineCheckPending,
+  isTerminalBootstrapVoiceFailure,
   resolveBootstrapCapsuleSubmitAction,
   resolveBootstrapEscapeAction,
+  shouldShowBootstrapProgressRing,
   shouldTriggerDawnReveal,
   stripOnboardingQueryParam,
 } from '../src/onboarding/voice-bootstrap-state';
+
+(globalThis as { React?: unknown }).React = React;
 
 const assetLoaderSource = `
 export async function load(url, context, nextLoad) {
@@ -619,4 +625,234 @@ test('Inactive-voice bottom capsule submit exits abyss, and recovery controls & 
     /await activateWebSocketFallback\(\s*'bootstrap_mic_denied',\s*transportModeRef\.current === 'webrtc',?\s*\)/,
   );
   assert.ok(dockSrc.includes('liveVoice.bootstrapSignal.micDeniedAt !== null'));
+});
+
+test('shouldTriggerDawnReveal, shouldShowBootstrapProgressRing, and isTerminalBootstrapVoiceFailure support silent bootstrap and terminal Live Voice fallback', () => {
+  // Silent bootstrap never unveils before runtimeReady, but unveils immediately once runtimeReady is true
+  assert.equal(
+    shouldTriggerDawnReveal({
+      phase: 'abyss',
+      runtimeReady: false,
+      greetingBeatElapsed: false,
+      firstTurnCompleted: false,
+      identitySaved: false,
+      dawnApplied: false,
+      silentBootstrap: true,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldTriggerDawnReveal({
+      phase: 'abyss',
+      runtimeReady: true,
+      greetingBeatElapsed: false,
+      firstTurnCompleted: false,
+      identitySaved: false,
+      dawnApplied: false,
+      silentBootstrap: true,
+    }),
+    true,
+  );
+
+  // Terminal Live Voice failure (`voiceUnavailable`) never unveils before runtimeReady, but unveils immediately once runtimeReady is true
+  assert.equal(
+    shouldTriggerDawnReveal({
+      phase: 'abyss',
+      runtimeReady: false,
+      greetingBeatElapsed: false,
+      firstTurnCompleted: false,
+      identitySaved: false,
+      dawnApplied: false,
+      voiceUnavailable: true,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldTriggerDawnReveal({
+      phase: 'abyss',
+      runtimeReady: true,
+      greetingBeatElapsed: false,
+      firstTurnCompleted: false,
+      identitySaved: false,
+      dawnApplied: false,
+      voiceUnavailable: true,
+    }),
+    true,
+  );
+
+  // Progress ring shows immediately in silent mode or on voiceUnavailable while !runtimeReady,
+  // but stays hidden during normal voice greeting until firstTurnCompleted
+  assert.equal(
+    shouldShowBootstrapProgressRing({
+      phase: 'abyss',
+      runtimeReady: false,
+      firstTurnCompleted: false,
+      silentBootstrap: true,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldShowBootstrapProgressRing({
+      phase: 'abyss',
+      runtimeReady: false,
+      firstTurnCompleted: false,
+      voiceUnavailable: true,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldShowBootstrapProgressRing({
+      phase: 'abyss',
+      runtimeReady: false,
+      firstTurnCompleted: false,
+      silentBootstrap: false,
+      voiceUnavailable: false,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldShowBootstrapProgressRing({
+      phase: 'abyss',
+      runtimeReady: false,
+      firstTurnCompleted: true,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldShowBootstrapProgressRing({
+      phase: 'abyss',
+      runtimeReady: true,
+      firstTurnCompleted: true,
+      silentBootstrap: true,
+      voiceUnavailable: true,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldShowBootstrapProgressRing({
+      phase: 'revealing',
+      runtimeReady: false,
+      firstTurnCompleted: true,
+      silentBootstrap: true,
+    }),
+    false,
+  );
+
+  // Terminal Live Voice failure detector catches error status, gemini_api_key_required, and close code 4400
+  assert.equal(isTerminalBootstrapVoiceFailure({ status: 'error' }), true);
+  assert.equal(
+    isTerminalBootstrapVoiceFailure({ status: 'idle', errorCode: 'gemini_api_key_required' }),
+    true,
+  );
+  assert.equal(isTerminalBootstrapVoiceFailure({ status: 'idle', closeCode: 4400 }), true);
+  assert.equal(isTerminalBootstrapVoiceFailure({ status: 'connecting' }), false);
+  assert.equal(isTerminalBootstrapVoiceFailure({ status: 'speaking' }), false);
+  assert.equal(isTerminalBootstrapVoiceFailure({ status: 'listening' }), false);
+  assert.equal(isTerminalBootstrapVoiceFailure({ status: 'idle' }), false);
+});
+
+test('SpiritOrbDock renders WSL2 progress ring immediately in silent bootstrap, non-Gemini mode, and terminal Live Voice failure, and skips doomed Live Voice WS', async () => {
+  const { SpiritOrbDock } = await import('../src/managed-agent/SpiritOrbDock');
+
+  const baseProps = {
+    visible: true,
+    configured: true,
+    bootstrapPhase: 'abyss' as const,
+    bootstrapRuntimeReady: false,
+    session: null,
+    lastError: null,
+    onSendPrompt: () => undefined,
+    onCancel: () => Promise.resolve(),
+    onAnswerQuestion: () => Promise.resolve(),
+    onCreateNewSession: () => Promise.resolve(),
+    onOpenFullActivitySession: () => undefined,
+    onOpenAgentSettings: () => undefined,
+  };
+
+  // 1. Silent bootstrap (e.g. Act 0 skip or wake-silent) renders progress ring & status immediately
+  const silentHtml = renderToStaticMarkup(
+    React.createElement(SpiritOrbDock, {
+      ...baseProps,
+      configured: false,
+      bootstrapSilent: true,
+      bootstrapRuntimePercent: 38,
+    }),
+  );
+  assert.ok(silentHtml.includes('hi0-spirit-bootstrap-ring'));
+  assert.ok(silentHtml.includes('hi0-spirit-bootstrap-status'));
+  assert.ok(silentHtml.includes('38%'));
+
+  // 2. Non-Gemini provider configured (`geminiKeyConfigured: false`) renders progress ring immediately
+  const nonGeminiHtml = renderToStaticMarkup(
+    React.createElement(SpiritOrbDock, {
+      ...baseProps,
+      geminiKeyConfigured: false,
+      bootstrapRuntimePercent: 45,
+    }),
+  );
+  assert.ok(nonGeminiHtml.includes('hi0-spirit-bootstrap-ring'));
+  assert.ok(nonGeminiHtml.includes('45%'));
+
+  // 3. Voice-enabled bootstrap with terminal Live Voice error unlocks progress ring immediately
+  const voiceErrorHtml = renderToStaticMarkup(
+    React.createElement(SpiritOrbDock, {
+      ...baseProps,
+      bootstrapSilent: false,
+      geminiKeyConfigured: true,
+      liveVoiceStatus: 'error',
+      bootstrapRuntimePercent: 62,
+    }),
+  );
+  assert.ok(voiceErrorHtml.includes('hi0-spirit-bootstrap-ring'));
+  assert.ok(voiceErrorHtml.includes('62%'));
+
+  // 4. Normal voice-enabled bootstrap keeps progress ring hidden while opening greeting plays
+  const normalVoiceHtml = renderToStaticMarkup(
+    React.createElement(SpiritOrbDock, {
+      ...baseProps,
+      bootstrapSilent: false,
+      geminiKeyConfigured: true,
+      liveVoiceStatus: 'speaking',
+      bootstrapRuntimePercent: 25,
+    }),
+  );
+  assert.equal(normalVoiceHtml.includes('hi0-spirit-bootstrap-ring'), false);
+
+  // 5. Wiring invariants across Hi0Onboarding, App, SpiritOrbDock, and useLiveDuplexVoice
+  const onboardingSrc = readFileSync(resolve(SRC, 'onboarding/Hi0Onboarding.tsx'), 'utf8');
+  const appSrc = readFileSync(resolve(SRC, 'App.tsx'), 'utf8');
+  const dockSrc = readFileSync(resolve(SRC, 'managed-agent/SpiritOrbDock.tsx'), 'utf8');
+  const voiceSrc = readFileSync(resolve(SRC, 'managed-agent/useLiveDuplexVoice.ts'), 'utf8');
+
+  // Non-Gemini save and Act 0 skip enter silent Act 1 when runtime is not ready
+  const brainSavedIdx = onboardingSrc.indexOf('const handleAct0BrainSaved = useCallback(');
+  const skipIdx = onboardingSrc.indexOf('const handleSkipAct0 = useCallback(');
+  assert.ok(brainSavedIdx >= 0 && skipIdx > brainSavedIdx);
+  assert.ok(
+    onboardingSrc
+      .slice(brainSavedIdx, skipIdx)
+      .includes('onStartVoiceBootstrap({ runtimeReady: false, silent: true })'),
+  );
+  assert.ok(
+    onboardingSrc
+      .slice(skipIdx, skipIdx + 360)
+      .includes('onStartVoiceBootstrap({ runtimeReady: false, silent: true })'),
+  );
+
+  // App derives silentBootstrap from opts.silent or missing Gemini key and passes bootstrapSilent + geminiKeyConfigured
+  assert.ok(appSrc.includes('isManagedProviderConfigured('));
+  assert.ok(appSrc.includes('bootstrapSilent={voiceBootstrapSilent}'));
+  assert.ok(appSrc.includes('geminiKeyConfigured={'));
+
+  // SpiritOrbDock.startBootstrapVoice returns early before liveStartVoice when silent or geminiKeyConfigured === false
+  const startBootstrapIdx = dockSrc.indexOf('startBootstrapVoice: (opts?: { silent?: boolean }) => {');
+  const launchMissionIdx = dockSrc.indexOf('launchBootstrapMission: (instruction: string', startBootstrapIdx);
+  assert.ok(startBootstrapIdx >= 0 && launchMissionIdx > startBootstrapIdx);
+  const startBootstrapSlice = dockSrc.slice(startBootstrapIdx, launchMissionIdx);
+  assert.ok(startBootstrapSlice.includes('geminiKeyConfiguredRef.current === false'));
+  assert.ok(startBootstrapSlice.includes('if (silent) {'));
+  assert.ok(startBootstrapSlice.indexOf('return;') < startBootstrapSlice.indexOf('liveStartVoice('));
+
+  // useLiveDuplexVoice preserves gemini_api_key_required on close code 4400
+  assert.ok(voiceSrc.includes("ev.code === 4400 ? 'gemini_api_key_required' : 'live_error'"));
 });

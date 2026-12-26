@@ -41,8 +41,10 @@ import {
   DAWN_REVEAL_DURATION_MS,
   DOCKED_QUIET_PAUSE_MS,
   hasCompletedBootstrapFirstTurn,
+  isTerminalBootstrapVoiceFailure,
   resolveBootstrapCapsuleSubmitAction,
   resolveBootstrapEscapeAction,
+  shouldShowBootstrapProgressRing,
   shouldTriggerDawnReveal,
   type VoiceBootstrapPhase,
 } from '../onboarding/voice-bootstrap-state';
@@ -680,8 +682,12 @@ export interface SpiritOrbDockProps {
   /** Disconnect active live voice only when the host/shell itself is offline or blocked (NOT when browsing Outputs/Settings/QuickLook). */
   suspendVoice?: boolean;
   configured: boolean;
+  /** Whether a Gemini API key is configured for Live Voice (when explicitly false, Act 1 uses silent visual bootstrap). */
+  geminiKeyConfigured?: boolean;
   /** Single-orb first-boot voice awakening phase managed by App.tsx. */
   bootstrapPhase?: VoiceBootstrapPhase;
+  /** When true, Act 1 (`abyss`) runs in silent visual bootstrap mode without opening a Gemini Live Voice socket. */
+  bootstrapSilent?: boolean;
   /** Whether the underlying isolated VM/container runtime is ready for desktop dawn reveal. */
   bootstrapRuntimeReady?: boolean;
   /** Real bootstrap progress percentage (0-100) shown on the 1px SVG ring if runtime isn't ready after turn 1. */
@@ -763,7 +769,9 @@ export function SpiritOrbDock({
   visible,
   suspendVoice = false,
   configured,
+  geminiKeyConfigured,
   bootstrapPhase = 'inactive',
+  bootstrapSilent = false,
   bootstrapRuntimeReady = true,
   bootstrapRuntimePercent = 100,
   onBootstrapPhaseChange,
@@ -1193,6 +1201,10 @@ export function SpiritOrbDock({
   // First-boot single-orb voice awakening progression state (zero blind 4.2s timers)
   const [bootstrapFirstTurnDone, setBootstrapFirstTurnDone] = useState(false);
   const [bootstrapGreetingBeatElapsed, setBootstrapGreetingBeatElapsed] = useState(false);
+  const [bootstrapSilentMode, setBootstrapSilentMode] = useState(Boolean(bootstrapSilent));
+  const [bootstrapVoiceUnavailable, setBootstrapVoiceUnavailable] = useState(false);
+  const geminiKeyConfiguredRef = useRef<boolean | undefined>(geminiKeyConfigured);
+  geminiKeyConfiguredRef.current = geminiKeyConfigured;
   const bootstrapHasSpokenRef = useRef(false);
   const bootstrapDawnTriggeredRef = useRef(false);
   const bootstrapQuietPauseSentRef = useRef(false);
@@ -1202,33 +1214,42 @@ export function SpiritOrbDock({
     dockHandleRef,
     () => ({
       prepareBootstrapAudio: (opts?: { silent?: boolean }) => {
+        if (opts?.silent || geminiKeyConfiguredRef.current === false) return;
         livePrepareBootstrapAudio(opts);
       },
       cancelBootstrapAudioPrep: () => {
         liveCancelBootstrapAudioPrep();
       },
       startBootstrapVoice: (opts?: { silent?: boolean }) => {
-        const silent = Boolean(opts?.silent);
+        const silent = Boolean(opts?.silent || geminiKeyConfiguredRef.current === false);
         bootstrapHasSpokenRef.current = false;
         bootstrapDawnTriggeredRef.current = false;
         bootstrapQuietPauseSentRef.current = false;
         lastSentBootstrapReadyRef.current = null;
         setBootstrapFirstTurnDone(false);
         setBootstrapGreetingBeatElapsed(false);
+        setBootstrapSilentMode(silent);
+        setBootstrapVoiceUnavailable(false);
         setStage('orb');
-        if (!silent) {
-          livePrewarmMic({ force: true, ttlMs: 6_000 });
+        if (silent) {
+          // Silent visual bootstrap mode: bypass Live Voice WebSocket & mic prewarm so non-Gemini
+          // or Act 0 skip paths show immediate WSL2 progress without opening a doomed socket.
+          liveCancelBootstrapAudioPrep();
+          return;
         }
+        livePrewarmMic({ force: true, ttlMs: 6_000 });
         void liveStartVoice(undefined, {
           bootstrap: true,
           locale: locale === 'zh-Hans' ? 'zh-Hans' : 'en',
-          silent,
+          silent: false,
         });
       },
       launchBootstrapMission: (instruction: string, label?: string) =>
         liveLaunchBootstrapMission(instruction, label),
       completeBootstrap: () => liveCompleteBootstrap(),
       stopBootstrapVoice: () => {
+        setBootstrapSilentMode(false);
+        setBootstrapVoiceUnavailable(false);
         liveCompleteBootstrap();
         liveStopVoice();
       },
@@ -1261,6 +1282,8 @@ export function SpiritOrbDock({
       lastSentBootstrapReadyRef.current = null;
       setBootstrapFirstTurnDone(false);
       setBootstrapGreetingBeatElapsed(false);
+      setBootstrapSilentMode(false);
+      setBootstrapVoiceUnavailable(false);
     } else if (bootstrapPhase === 'abyss') {
       bootstrapDawnTriggeredRef.current = false;
       bootstrapQuietPauseSentRef.current = false;
@@ -1276,6 +1299,29 @@ export function SpiritOrbDock({
       }
     }
   }, [bootstrapPhase, liveCompleteBootstrap, setStage]);
+
+  const effectiveBootstrapSilent = Boolean(
+    bootstrapSilent || bootstrapSilentMode || geminiKeyConfigured === false,
+  );
+  const bootstrapLiveVoiceStatus: LiveVoiceStatus =
+    controlledLiveVoiceStatus ?? liveVoice.status;
+  const bootstrapLiveVoiceFailed =
+    bootstrapPhase === 'abyss' &&
+    isTerminalBootstrapVoiceFailure({
+      status: bootstrapLiveVoiceStatus,
+      errorCode: liveVoice.errorCode,
+    });
+  const effectiveBootstrapVoiceUnavailable =
+    bootstrapVoiceUnavailable || bootstrapLiveVoiceFailed;
+
+  // Latch terminal Live Voice failures for the current Act 1 (`abyss`) bootstrap run so the
+  // progress ring unlocks immediately and dawn reveal never stalls once runtimeReady is true.
+  useEffect(() => {
+    if (bootstrapPhase !== 'abyss') return;
+    if (bootstrapLiveVoiceFailed) {
+      setBootstrapVoiceUnavailable(true);
+    }
+  }, [bootstrapLiveVoiceFailed, bootstrapPhase]);
 
   // Report real runtime readiness to the Live Voice backend during abyss awakening (deduplicated)
   useEffect(() => {
@@ -1339,7 +1385,7 @@ export function SpiritOrbDock({
     return () => window.clearTimeout(timer);
   }, [bootstrapPhase, bootstrapSpeechStarted]);
 
-  // Gate Act 1 (`abyss`) -> Act 2 (`revealing`) on runtimeReady + opening greeting beat
+  // Gate Act 1 (`abyss`) -> Act 2 (`revealing`) on runtimeReady + opening greeting beat (or silent/voice-unavailable fallback)
   useEffect(() => {
     if (bootstrapDawnTriggeredRef.current) return;
     const readyForDawn = shouldTriggerDawnReveal({
@@ -1349,6 +1395,8 @@ export function SpiritOrbDock({
       firstTurnCompleted: bootstrapFirstTurnDone,
       identitySaved: liveVoice.bootstrapSignal.identitySavedAt !== null,
       dawnApplied: liveVoice.bootstrapSignal.dawnAppliedAt !== null,
+      silentBootstrap: effectiveBootstrapSilent,
+      voiceUnavailable: effectiveBootstrapVoiceUnavailable,
     });
     if (!readyForDawn) return;
     bootstrapDawnTriggeredRef.current = true;
@@ -1369,6 +1417,8 @@ export function SpiritOrbDock({
     bootstrapGreetingBeatElapsed,
     bootstrapPhase,
     bootstrapRuntimeReady,
+    effectiveBootstrapSilent,
+    effectiveBootstrapVoiceUnavailable,
     liveVoice.bootstrapSignal.dawnAppliedAt,
     liveVoice.bootstrapSignal.identitySavedAt,
     onBootstrapPhaseChange,
@@ -2979,8 +3029,13 @@ export function SpiritOrbDock({
         ? '2'
         : '1';
 
-  const showBootstrapProgressRing =
-    bootstrapPhase === 'abyss' && !bootstrapRuntimeReady && bootstrapFirstTurnDone;
+  const showBootstrapProgressRing = shouldShowBootstrapProgressRing({
+    phase: bootstrapPhase,
+    runtimeReady: bootstrapRuntimeReady,
+    firstTurnCompleted: bootstrapFirstTurnDone,
+    silentBootstrap: effectiveBootstrapSilent,
+    voiceUnavailable: effectiveBootstrapVoiceUnavailable,
+  });
   const clampedBootstrapPercent = Math.max(
     4,
     Math.min(99, Math.round(bootstrapRuntimePercent || 0)),

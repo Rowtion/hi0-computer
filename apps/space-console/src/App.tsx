@@ -70,6 +70,7 @@ import {
 import { useDesktopCustomization } from './managed-agent/useDesktopCustomization';
 import {
   getManagedAgentShellSnapshot,
+  isManagedProviderConfigured,
   useManagedAgentActions,
   useManagedAgentShell,
 } from './managed-agent/useManagedAgent';
@@ -420,6 +421,7 @@ export function App() {
 
   // Single-orb first-boot voice awakening state (Zero Duplicate Orb / Zero Duplicate Voice Hook)
   const [voiceBootstrapPhase, setVoiceBootstrapPhase] = useState<VoiceBootstrapPhase>('inactive');
+  const [voiceBootstrapSilent, setVoiceBootstrapSilent] = useState(false);
   const [liveVoiceActive, setLiveVoiceActive] = useState(false);
   const [voiceBootstrapRuntime, setVoiceBootstrapRuntime] = useState<{
     ready: boolean;
@@ -3054,6 +3056,7 @@ export function App() {
     }
     spiritOrbDockRef.current?.stopBootstrapVoice();
     setVoiceBootstrapPhase('inactive');
+    setVoiceBootstrapSilent(false);
     setVoiceBootstrapRuntime({ ready: false, percent: 0 });
     setOnboardingStepReq((prev) => ({ ...prev, seq: prev.seq + 1, reconfigure: false }));
     setOsOnboardingOpen(true);
@@ -3158,6 +3161,7 @@ export function App() {
 
   const handleCompleteVoiceBootstrap = useCallback(() => {
     setVoiceBootstrapPhase('inactive');
+    setVoiceBootstrapSilent(false);
     spiritOrbDockRef.current?.completeBootstrap();
     if (waylandReady || voiceBootstrapRuntime.ready) {
       try {
@@ -3186,11 +3190,19 @@ export function App() {
   const handleStartVoiceBootstrap = useCallback(
     (opts: { runtimeReady: boolean; silent?: boolean }) => {
       const readyNow = Boolean(opts.runtimeReady || waylandReady);
+      const latestManaged = getManagedAgentShellSnapshot();
+      const hasGeminiKey = isManagedProviderConfigured(
+        latestManaged.config,
+        latestManaged.presets,
+        'gemini',
+      );
+      const silentBootstrap = Boolean(opts.silent || (latestManaged.loaded && !hasGeminiKey));
       setVoiceBootstrapRuntime({ ready: readyNow, percent: readyNow ? 100 : 12 });
+      setVoiceBootstrapSilent(silentBootstrap);
       setOnboardingStepReq((prev) => ({ ...prev, reconfigure: false }));
       setVoiceBootstrapPhase('abyss');
-      // Synchronously start single-orb live voice inside the originating user click stack
-      spiritOrbDockRef.current?.startBootstrapVoice({ silent: Boolean(opts.silent) });
+      // Synchronously start single-orb live voice (or silent visual bootstrap) inside the originating click stack
+      spiritOrbDockRef.current?.startBootstrapVoice({ silent: silentBootstrap });
       // Allow Hi0Onboarding's `data-waking="true"` theater-dim dissolve (560ms) to crossfade
       // smoothly into `#05070B` before unmounting, avoiding an abrupt 0ms white-to-black flash.
       if (onboardingWakeExitTimerRef.current !== null) {
@@ -3216,12 +3228,20 @@ export function App() {
   );
 
   const handleReplayVoiceBootstrap = useCallback(() => {
+    const latestManaged = getManagedAgentShellSnapshot();
+    const hasGeminiKey = isManagedProviderConfigured(
+      latestManaged.config,
+      latestManaged.presets,
+      'gemini',
+    );
+    const silentBootstrap = Boolean(latestManaged.loaded && !hasGeminiKey);
     setSettingsOpen(false);
     setActivityDrawerOpen(false);
     setLauncherOpen(false);
     setVoiceBootstrapRuntime({ ready: Boolean(waylandReady), percent: waylandReady ? 100 : 12 });
+    setVoiceBootstrapSilent(silentBootstrap);
     setVoiceBootstrapPhase('abyss');
-    spiritOrbDockRef.current?.startBootstrapVoice({ silent: false });
+    spiritOrbDockRef.current?.startBootstrapVoice({ silent: silentBootstrap });
   }, [waylandReady]);
 
   const handleLaunchBootstrapMission = useCallback(
@@ -4306,7 +4326,13 @@ export function App() {
             : embedMode || setupModalOpen || onboardingChecking || hubOffline
         }
         configured={managedAgent.configured}
+        geminiKeyConfigured={
+          managedAgent.loaded
+            ? isManagedProviderConfigured(managedAgent.config, managedAgent.presets, 'gemini')
+            : undefined
+        }
         bootstrapPhase={voiceBootstrapPhase}
+        bootstrapSilent={voiceBootstrapSilent}
         bootstrapRuntimeReady={Boolean(waylandReady || voiceBootstrapRuntime.ready)}
         bootstrapRuntimePercent={waylandReady ? 100 : voiceBootstrapRuntime.percent}
         onBootstrapPhaseChange={setVoiceBootstrapPhase}

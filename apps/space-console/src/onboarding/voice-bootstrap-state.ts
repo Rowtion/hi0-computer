@@ -19,6 +19,8 @@ interface DawnReadinessInput {
   firstTurnCompleted: boolean;
   identitySaved: boolean;
   dawnApplied: boolean;
+  silentBootstrap?: boolean;
+  voiceUnavailable?: boolean;
 }
 
 /**
@@ -26,16 +28,51 @@ interface DawnReadinessInput {
  * Once `runtimeReady` is true and the opening greeting has played for its initial abyss beat
  * (or finished / triggered `dawn_applied` / `identity_saved`), smoothly lifts the black veil
  * and docks the orb to the bottom bar without interrupting ongoing speech.
+ * When Live Voice is bypassed (`silentBootstrap`) or terminally unavailable (`voiceUnavailable`),
+ * `runtimeReady` alone immediately unlocks `'revealing'`.
  */
 export function shouldTriggerDawnReveal(input: DawnReadinessInput): boolean {
   if (input.phase !== 'abyss') return false;
   if (!input.runtimeReady) return false;
   return (
+    Boolean(input.silentBootstrap) ||
+    Boolean(input.voiceUnavailable) ||
     input.greetingBeatElapsed ||
     input.firstTurnCompleted ||
     input.identitySaved ||
     input.dawnApplied
   );
+}
+
+/**
+ * Shows the Act 1 (`abyss`) WSL2/runtime progress ring & status pill while `!runtimeReady`
+ * once the opening greeting finishes, OR immediately when in silent visual bootstrap mode
+ * or after a terminal Live Voice failure.
+ */
+export function shouldShowBootstrapProgressRing(input: {
+  phase: VoiceBootstrapPhase;
+  runtimeReady: boolean;
+  firstTurnCompleted: boolean;
+  silentBootstrap?: boolean;
+  voiceUnavailable?: boolean;
+}): boolean {
+  if (input.phase !== 'abyss' || input.runtimeReady) return false;
+  return Boolean(input.firstTurnCompleted || input.silentBootstrap || input.voiceUnavailable);
+}
+
+/**
+ * Detects terminal Live Voice failures during Act 1 (`abyss`) so SpiritOrbDock can mark voice
+ * unavailable for the current bootstrap run, reveal the progress ring, and never stall dawn reveal.
+ */
+export function isTerminalBootstrapVoiceFailure(input: {
+  status: 'idle' | 'connecting' | 'listening' | 'speaking' | 'error';
+  errorCode?: string | null;
+  closeCode?: number | null;
+}): boolean {
+  if (input.status === 'error') return true;
+  if (input.closeCode === 4400) return true;
+  if (input.errorCode === 'gemini_api_key_required') return true;
+  return false;
 }
 
 interface FirstTurnCompletionInput {
