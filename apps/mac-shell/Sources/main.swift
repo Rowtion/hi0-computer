@@ -375,33 +375,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         return 1108
     }
 
+    private enum LoopbackPortBindResult {
+        case bound(Int)
+        case socketFailed
+        case bindFailed
+    }
+
+    private static func bindLoopbackPort(_ port: Int) -> LoopbackPortBindResult {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return .socketFailed }
+        defer { close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port == 0 ? 0 : in_port_t(port).bigEndian
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let bindRes = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindRes == 0 else { return .bindFailed }
+        guard port == 0 else { return .bound(port) }
+        var boundAddr = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let nameRes = withUnsafeMutablePointer(to: &boundAddr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(fd, $0, &len)
+            }
+        }
+        guard nameRes == 0 else { return .bindFailed }
+        return .bound(Int(UInt16(bigEndian: boundAddr.sin_port)))
+    }
+
     private static func pickIsolatedFreeLocalPort() -> Int? {
         for _ in 0..<8 {
-            let fd = socket(AF_INET, SOCK_STREAM, 0)
-            guard fd >= 0 else { return nil }
-            defer { close(fd) }
-            var addr = sockaddr_in()
-            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-            addr.sin_family = sa_family_t(AF_INET)
-            addr.sin_port = 0
-            addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
-            let bindRes = withUnsafePointer(to: &addr) {
-                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            switch bindLoopbackPort(0) {
+            case .socketFailed:
+                return nil
+            case .bindFailed:
+                continue
+            case .bound(let candidate):
+                if candidate > 0 && candidate != 17700 && candidate != 1108 {
+                    return candidate
                 }
-            }
-            guard bindRes == 0 else { continue }
-            var boundAddr = sockaddr_in()
-            var len = socklen_t(MemoryLayout<sockaddr_in>.size)
-            let nameRes = withUnsafeMutablePointer(to: &boundAddr) {
-                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    getsockname(fd, $0, &len)
-                }
-            }
-            guard nameRes == 0 else { continue }
-            let candidate = Int(UInt16(bigEndian: boundAddr.sin_port))
-            if candidate > 0 && candidate != 17700 && candidate != 1108 {
-                return candidate
             }
         }
         return nil
@@ -790,7 +807,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         syncFullScreenStateToDOM(false)
     }
 
-    func windowDidExitFullScreen(_ notification: Notification) {
+    private func restoreStandardChromeAfterFullScreen() {
         window.isTransitioningOrInFullScreen = false
         if window.toolbar == nil, let toolbar = unifiedToolbar {
             window.toolbar = toolbar
@@ -800,14 +817,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         enforceFullBleedChrome(fullScreen: false)
     }
 
+    func windowDidExitFullScreen(_ notification: Notification) {
+        restoreStandardChromeAfterFullScreen()
+    }
+
     func windowDidFailToEnterFullScreen(_ window: NSWindow) {
-        self.window.isTransitioningOrInFullScreen = false
-        if self.window.toolbar == nil, let toolbar = unifiedToolbar {
-            self.window.toolbar = toolbar
-            self.window.toolbarStyle = .unified
-        }
-        self.window.toolbar?.isVisible = true
-        enforceFullBleedChrome(fullScreen: false)
+        restoreStandardChromeAfterFullScreen()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -826,6 +841,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         stopManagedHubProcess(reason: "application terminating", synchronous: true)
         singleInstanceLock.release()
         logger.flush()
+    }
+
+    private static func waitForProcessExitOrForceKill(
+        _ proc: Process,
+        pid: pid_t,
+        reason: String,
+        gracefulTimeout: TimeInterval,
+        log: (String) -> Void
+    ) {
+        let deadline = ProcessInfo.processInfo.systemUptime + gracefulTimeout
+        while proc.isRunning && ProcessInfo.processInfo.systemUptime < deadline {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        if proc.isRunning {
+            log("force-killing hi0-hub pid=\(pid) (\(reason))")
+            kill(pid, SIGKILL)
+            let killDeadline = ProcessInfo.processInfo.systemUptime + 0.5
+            while proc.isRunning && ProcessInfo.processInfo.systemUptime < killDeadline {
+                Thread.sleep(forTimeInterval: 0.02)
+            }
+        }
     }
 
     private func stopManagedHubProcess(
@@ -860,36 +896,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         proc.terminate()
 
         if synchronous {
-            let deadline = ProcessInfo.processInfo.systemUptime + gracefulTimeout
-            while proc.isRunning && ProcessInfo.processInfo.systemUptime < deadline {
-                Thread.sleep(forTimeInterval: 0.05)
-            }
-            if proc.isRunning {
-                logShell("force-killing hi0-hub pid=\(pid) (\(reason))")
-                kill(pid, SIGKILL)
-                let killDeadline = ProcessInfo.processInfo.systemUptime + 0.5
-                while proc.isRunning && ProcessInfo.processInfo.systemUptime < killDeadline {
-                    Thread.sleep(forTimeInterval: 0.02)
-                }
-            }
+            AppDelegate.waitForProcessExitOrForceKill(
+                proc,
+                pid: pid,
+                reason: reason,
+                gracefulTimeout: gracefulTimeout,
+                log: { self.logShell($0) }
+            )
             cleanupHubStdoutBridge()
             completion?()
             return
         }
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let deadline = ProcessInfo.processInfo.systemUptime + gracefulTimeout
-            while proc.isRunning && ProcessInfo.processInfo.systemUptime < deadline {
-                Thread.sleep(forTimeInterval: 0.05)
-            }
-            if proc.isRunning {
-                self?.logShell("force-killing hi0-hub pid=\(pid) (\(reason))")
-                kill(pid, SIGKILL)
-                let killDeadline = ProcessInfo.processInfo.systemUptime + 0.5
-                while proc.isRunning && ProcessInfo.processInfo.systemUptime < killDeadline {
-                    Thread.sleep(forTimeInterval: 0.02)
-                }
-            }
+            AppDelegate.waitForProcessExitOrForceKill(
+                proc,
+                pid: pid,
+                reason: reason,
+                gracefulTimeout: gracefulTimeout,
+                log: { self?.logShell($0) }
+            )
             DispatchQueue.main.async {
                 self?.cleanupHubStdoutBridge()
                 completion?()
@@ -1823,31 +1849,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         hubStdoutDiscardingOversizedLine = false
     }
 
-    private func drainHubStdoutFDOnQueue(_ readFD: Int32, maxBytes: Int = 1024 * 1024) {
+    @discardableResult
+    private func drainHubStdoutFDOnQueue(_ readFD: Int32, maxBytes: Int? = 1024 * 1024) -> Bool {
         var buffer = [UInt8](repeating: 0, count: 8192)
         var totalRead = 0
-        while totalRead < maxBytes {
+        while maxBytes.map({ totalRead < $0 }) ?? true {
             let bytesRead = Darwin.read(readFD, &buffer, buffer.count)
             if bytesRead > 0 {
-                totalRead += bytesRead
+                if maxBytes != nil {
+                    totalRead += bytesRead
+                }
                 ingestHubStdoutChunkOnQueue(Data(bytes: buffer, count: bytesRead))
             } else if bytesRead == 0 {
                 hubStdoutReachedEOF = true
                 flushHubStdoutTailOnQueue()
-                break
+                return true
             } else {
                 let err = errno
                 if err == EINTR {
                     continue
                 }
                 if err == EAGAIN || err == EWOULDBLOCK {
-                    break
+                    return false
                 }
                 hubStdoutReachedEOF = true
                 flushHubStdoutTailOnQueue()
-                break
+                return true
             }
         }
+        return false
     }
 
     private func processHubStdoutLine(_ lineData: Data, logHandle: FileHandle?) {
@@ -2319,46 +2349,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func isLocalPortAvailable(_ port: Int) -> Bool {
-        let fd = socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { return false }
-        defer { close(fd) }
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = in_port_t(port).bigEndian
-        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
-        let res = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
+        if case .bound = AppDelegate.bindLoopbackPort(port) {
+            return true
         }
-        return res == 0
+        return false
     }
 
     private func pickFreeLocalPort() -> Int? {
-        let fd = socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { return nil }
-        defer { close(fd) }
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = 0
-        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
-        let bindRes = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
+        if case .bound(let port) = AppDelegate.bindLoopbackPort(0) {
+            return port
         }
-        guard bindRes == 0 else { return nil }
-        var boundAddr = sockaddr_in()
-        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
-        let nameRes = withUnsafeMutablePointer(to: &boundAddr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                getsockname(fd, $0, &len)
-            }
-        }
-        guard nameRes == 0 else { return nil }
-        return Int(UInt16(bigEndian: boundAddr.sin_port))
+        return nil
     }
 
     private func resolveNodeExecutable(bundledRuntimeDir: String?) -> String? {
@@ -2764,14 +2765,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         return nil
     }
 
-    private func revokeMintedExternalMcpSessionSync() {
-        guard case .mintedViewerToken(_, let sid?, let bearer, let userId) = externalHubAuth,
-              !sid.isEmpty else {
-            return
-        }
+    private func makeExternalMcpRevokeRequest(
+        sessionId: String,
+        bearerToken: String,
+        userId: String,
+        timeoutInterval: TimeInterval? = nil
+    ) -> URLRequest? {
         var comps = URLComponents(url: hubURL.appendingPathComponent("mcp"), resolvingAgainstBaseURL: false)
         comps?.queryItems = [URLQueryItem(name: "user", value: userId)]
-        guard let mcpURL = comps?.url else { return }
+        guard let mcpURL = comps?.url else { return nil }
+
+        var req = URLRequest(url: mcpURL)
+        req.httpMethod = "DELETE"
+        if let timeoutInterval {
+            req.timeoutInterval = timeoutInterval
+        }
+        req.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+        req.setValue(sessionId, forHTTPHeaderField: "Mcp-Session-Id")
+        req.setValue(hubURL.absoluteString, forHTTPHeaderField: "Origin")
+        return req
+    }
+
+    private func revokeMintedExternalMcpSessionSync() {
+        guard case .mintedViewerToken(_, let sid?, let bearer, let userId) = externalHubAuth,
+              !sid.isEmpty,
+              let req = makeExternalMcpRevokeRequest(sessionId: sid, bearerToken: bearer, userId: userId) else {
+            return
+        }
 
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 1.0
@@ -2779,11 +2799,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let session = URLSession(configuration: cfg)
         defer { session.finishTasksAndInvalidate() }
 
-        var req = URLRequest(url: mcpURL)
-        req.httpMethod = "DELETE"
-        req.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
-        req.setValue(sid, forHTTPHeaderField: "Mcp-Session-Id")
-        req.setValue(hubURL.absoluteString, forHTTPHeaderField: "Origin")
         let sem = DispatchSemaphore(value: 0)
         session.dataTask(with: req) { _, _, _ in sem.signal() }.resume()
         _ = sem.wait(timeout: .now() + 1.0)
@@ -2959,18 +2974,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             let next = self.resolveExternalHubAuthSynchronously()
             if next != nil,
                case .mintedViewerToken(_, let oldSid?, let oldBearer, let oldUser) = priorAuth,
-               !oldSid.isEmpty {
-                var comps = URLComponents(url: self.hubURL.appendingPathComponent("mcp"), resolvingAgainstBaseURL: false)
-                comps?.queryItems = [URLQueryItem(name: "user", value: oldUser)]
-                if let mcpURL = comps?.url {
-                    var req = URLRequest(url: mcpURL)
-                    req.httpMethod = "DELETE"
-                    req.timeoutInterval = 1.5
-                    req.setValue("Bearer \(oldBearer)", forHTTPHeaderField: "Authorization")
-                    req.setValue(oldSid, forHTTPHeaderField: "Mcp-Session-Id")
-                    req.setValue(self.hubURL.absoluteString, forHTTPHeaderField: "Origin")
-                    URLSession.shared.dataTask(with: req).resume()
-                }
+               !oldSid.isEmpty,
+               let req = self.makeExternalMcpRevokeRequest(
+                   sessionId: oldSid,
+                   bearerToken: oldBearer,
+                   userId: oldUser,
+                   timeoutInterval: 1.5
+               ) {
+                URLSession.shared.dataTask(with: req).resume()
             }
             DispatchQueue.main.async {
                 completion(next)
@@ -3113,29 +3124,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                     source.cancel()
                     return
                 }
-                var buffer = [UInt8](repeating: 0, count: 8192)
-                while true {
-                    let bytesRead = Darwin.read(readFD, &buffer, buffer.count)
-                    if bytesRead > 0 {
-                        self.ingestHubStdoutChunkOnQueue(Data(bytes: buffer, count: bytesRead))
-                    } else if bytesRead == 0 {
-                        self.hubStdoutReachedEOF = true
-                        self.flushHubStdoutTailOnQueue()
-                        source.cancel()
-                        break
-                    } else {
-                        let err = errno
-                        if err == EINTR {
-                            continue
-                        }
-                        if err == EAGAIN || err == EWOULDBLOCK {
-                            break
-                        }
-                        self.hubStdoutReachedEOF = true
-                        self.flushHubStdoutTailOnQueue()
-                        source.cancel()
-                        break
-                    }
+                if self.drainHubStdoutFDOnQueue(readFD, maxBytes: nil) {
+                    source.cancel()
                 }
             }
             source.setCancelHandler { [weak self] in
