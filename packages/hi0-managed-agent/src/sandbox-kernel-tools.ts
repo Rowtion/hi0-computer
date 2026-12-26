@@ -13,6 +13,8 @@ import type { FxAgentHostTool, FxToolContext, FxToolImage, FxToolResult } from '
 export const DEFAULT_READ_LINE_COUNT = 250;
 export const MAX_READ_LINE_COUNT = 1_000;
 export const MAX_READ_FILE_BYTES = 128 * 1024;
+const READ_FILE_CHUNK_BYTES = 64 * 1024;
+const MAX_RAW_TEXT_SCAN_BYTES = 16 * 1024 * 1024;
 /** 3.75 MiB raw image cap -> <= 5 MiB base64 inside libfx's out-of-band SHA-256 image store. */
 export const MAX_IMAGE_FILE_BYTES = Math.floor(3.75 * 1024 * 1024); // 3,932,160 bytes
 export const MAX_GLOB_LISTED_MATCHES = 200;
@@ -676,13 +678,296 @@ async function readBytesFromHandle(
   const toRead = Math.max(0, length);
   if (toRead === 0) return Buffer.alloc(0);
   const buf = Buffer.allocUnsafe(toRead);
+  const bytesRead = await readChunkIntoBuffer(handle, buf, startOffset, toRead);
+  return bytesRead === toRead ? buf : buf.subarray(0, bytesRead);
+}
+
+async function readChunkIntoBuffer(
+  handle: FileHandle,
+  buf: Buffer,
+  startOffset: number,
+  length: number,
+): Promise<number> {
+  const toRead = Math.min(buf.length, Math.max(0, length));
   let offset = 0;
   while (offset < toRead) {
     const { bytesRead } = await handle.read(buf, offset, toRead - offset, startOffset + offset);
     if (bytesRead <= 0) break;
     offset += bytesRead;
   }
-  return offset === toRead ? buf : buf.subarray(0, offset);
+  return offset;
+}
+
+function decodeUtf8TrimmingIncompleteTail(buf: Buffer): string {
+  if (buf.length === 0) return '';
+  let end = buf.length;
+  let i = end - 1;
+  let contCount = 0;
+  while (i >= 0 && contCount < 3 && (buf[i]! & 0xc0) === 0x80) {
+    i -= 1;
+    contCount += 1;
+  }
+  if (i >= 0) {
+    const lead = buf[i]!;
+    let expectedLen = 1;
+    if ((lead & 0x80) === 0x00) expectedLen = 1;
+    else if ((lead & 0xe0) === 0xc0) expectedLen = 2;
+    else if ((lead & 0xf0) === 0xe0) expectedLen = 3;
+    else if ((lead & 0xf8) === 0xf0) expectedLen = 4;
+    else {
+      end = i;
+    }
+    if (i + expectedLen > end) {
+      end = i;
+    }
+  }
+  return buf.subarray(0, Math.max(0, end)).toString('utf8');
+}
+
+interface StreamReadLinesResult {
+  selectedLines: string[];
+  clippedSingleLine: boolean;
+  lastIncludedLine: number;
+  scannedLines: number;
+  bytesScanned: number;
+  reachedEof: boolean;
+  hitByteCap: boolean;
+}
+
+async function streamReadFileLines(options: {
+  handle: FileHandle;
+  chunkBuf: Buffer;
+  firstChunkLen: number;
+  totalFileBytes: number;
+  startLine: number;
+  lineCount: number;
+  contentBudget: number;
+}): Promise<StreamReadLinesResult> {
+  const {
+    handle,
+    chunkBuf,
+    firstChunkLen,
+    totalFileBytes,
+    startLine,
+    lineCount,
+    contentBudget,
+  } = options;
+  const targetEndLine = startLine + lineCount - 1;
+  const maxScanBytes = Math.min(totalFileBytes, MAX_RAW_TEXT_SCAN_BYTES);
+  const maxPadWidth = String(targetEndLine).length;
+  const estimatedPrefixBytes = maxPadWidth + 2;
+
+  const selectedLines: string[] = [];
+  let clippedSingleLine = false;
+  let usedBytes = 0;
+  let lastIncludedLine = startLine - 1;
+  let hitByteCap = false;
+  let reachedEof = false;
+  let currentLineNo = 1;
+  let scannedLines = 0;
+  let bytesScanned = 0;
+  let fileOffset = 0;
+  let currentChunkLen = firstChunkLen;
+  let currentLineChunks: Buffer[] = [];
+  let currentLineBytes = 0;
+  let hasDataOnCurrentLine = false;
+  let lastByteWasNewline = false;
+
+  const buildCurrentLineBuffer = (finalSeg: Buffer | null, stripTrailingCr: boolean): Buffer => {
+    if (currentLineChunks.length === 0) {
+      if (!finalSeg || finalSeg.length === 0) return Buffer.alloc(0);
+      if (stripTrailingCr && finalSeg[finalSeg.length - 1] === 0x0d) {
+        return finalSeg.subarray(0, finalSeg.length - 1);
+      }
+      return finalSeg;
+    }
+    const parts = finalSeg && finalSeg.length > 0 ? [...currentLineChunks, finalSeg] : currentLineChunks;
+    const totalLen = currentLineBytes + (finalSeg ? finalSeg.length : 0);
+    const combined = Buffer.concat(parts, totalLen);
+    if (stripTrailingCr && combined.length > 0 && combined[combined.length - 1] === 0x0d) {
+      return combined.subarray(0, combined.length - 1);
+    }
+    return combined;
+  };
+
+  const emitLine = (lineBuf: Buffer, cutAtScanCap: boolean): boolean => {
+    const rawLine = cutAtScanCap
+      ? decodeUtf8TrimmingIncompleteTail(lineBuf)
+      : lineBuf.toString('utf8');
+    const lineBytes = estimatedPrefixBytes + Buffer.byteLength(rawLine, 'utf8') + 1;
+
+    if (usedBytes + lineBytes > contentBudget) {
+      if (selectedLines.length === 0) {
+        const prefix = `${currentLineNo}| `;
+        const remain = Math.max(64, contentBudget - Buffer.byteLength(prefix, 'utf8') - 32);
+        const clipped = trimUtf8HeadBuffer(lineBuf, remain);
+        selectedLines.push(`${clipped} ... [line truncated at 128 KiB cap]`);
+        clippedSingleLine = true;
+        lastIncludedLine = currentLineNo;
+      }
+      hitByteCap = true;
+      return false;
+    }
+
+    selectedLines.push(rawLine);
+    usedBytes += lineBytes;
+    lastIncludedLine = currentLineNo;
+    return true;
+  };
+
+  let done = false;
+  while (!done) {
+    if (currentChunkLen <= 0) {
+      reachedEof = true;
+      break;
+    }
+
+    const chunkStartOffset = fileOffset;
+    const chunk = chunkBuf.subarray(0, currentChunkLen);
+    fileOffset += currentChunkLen;
+    let pos = 0;
+
+    while (pos < currentChunkLen) {
+      const nlIdx = chunk.indexOf(0x0a, pos);
+
+      if (currentLineNo < startLine) {
+        if (nlIdx === -1) {
+          if (pos < currentChunkLen) {
+            hasDataOnCurrentLine = true;
+          }
+          pos = currentChunkLen;
+          bytesScanned = chunkStartOffset + pos;
+          lastByteWasNewline = false;
+          break;
+        }
+        pos = nlIdx + 1;
+        bytesScanned = chunkStartOffset + pos;
+        scannedLines = currentLineNo;
+        currentLineNo += 1;
+        hasDataOnCurrentLine = false;
+        lastByteWasNewline = true;
+        continue;
+      }
+
+      if (nlIdx === -1) {
+        const seg = chunk.subarray(pos, currentChunkLen);
+        const nextLineBytes = currentLineBytes + seg.length;
+
+        if (selectedLines.length === 0) {
+          if (nextLineBytes > contentBudget) {
+            const needed = Math.max(0, contentBudget + 4 - currentLineBytes);
+            if (needed > 0) {
+              currentLineChunks.push(Buffer.from(seg.subarray(0, Math.min(seg.length, needed))));
+              currentLineBytes += Math.min(seg.length, needed);
+            }
+            const prefix = `${currentLineNo}| `;
+            const remain = Math.max(64, contentBudget - Buffer.byteLength(prefix, 'utf8') - 32);
+            const combined = buildCurrentLineBuffer(null, false);
+            const clipped = trimUtf8HeadBuffer(combined, remain);
+            selectedLines.push(`${clipped} ... [line truncated at 128 KiB cap]`);
+            clippedSingleLine = true;
+            lastIncludedLine = currentLineNo;
+            scannedLines = currentLineNo;
+            bytesScanned = chunkStartOffset + pos + Math.min(seg.length, needed);
+            hitByteCap = true;
+            done = true;
+            break;
+          }
+        } else {
+          const minPrefixBytes = String(currentLineNo).length + 2;
+          if (usedBytes + minPrefixBytes + nextLineBytes > contentBudget) {
+            bytesScanned = chunkStartOffset + pos;
+            hitByteCap = true;
+            done = true;
+            break;
+          }
+        }
+
+        if (seg.length > 0) {
+          currentLineChunks.push(Buffer.from(seg));
+          currentLineBytes += seg.length;
+          hasDataOnCurrentLine = true;
+        }
+        pos = currentChunkLen;
+        bytesScanned = chunkStartOffset + pos;
+        lastByteWasNewline = false;
+        break;
+      }
+
+      // Found '\n' within current chunk for a selected line
+      const seg = chunk.subarray(pos, nlIdx);
+      const lineBuf = buildCurrentLineBuffer(seg, true);
+      currentLineChunks = [];
+      currentLineBytes = 0;
+
+      const accepted = emitLine(lineBuf, false);
+      if (!accepted) {
+        bytesScanned = chunkStartOffset + pos;
+        if (clippedSingleLine) {
+          scannedLines = currentLineNo;
+        }
+        done = true;
+        break;
+      }
+
+      pos = nlIdx + 1;
+      bytesScanned = chunkStartOffset + pos;
+      scannedLines = currentLineNo;
+      hasDataOnCurrentLine = false;
+      lastByteWasNewline = true;
+
+      if (currentLineNo >= targetEndLine) {
+        if (bytesScanned >= totalFileBytes) {
+          // Consumed the final byte of the file and it was '\n': match split(/\r?\n/) trailing empty line count.
+          reachedEof = true;
+          scannedLines = currentLineNo + 1;
+        }
+        done = true;
+        break;
+      }
+
+      currentLineNo += 1;
+    }
+
+    if (done) break;
+
+    if (fileOffset >= maxScanBytes) {
+      if (fileOffset >= totalFileBytes) {
+        reachedEof = true;
+      }
+      break;
+    }
+
+    const toRead = Math.min(chunkBuf.length, maxScanBytes - fileOffset);
+    currentChunkLen = await readChunkIntoBuffer(handle, chunkBuf, fileOffset, toRead);
+  }
+
+  // Finalize any trailing line at EOF or at MAX_RAW_TEXT_SCAN_BYTES
+  if (!done) {
+    const cutAtScanCap = !reachedEof && bytesScanned < totalFileBytes;
+    const hasTrailingLine = hasDataOnCurrentLine || lastByteWasNewline;
+    if (hasTrailingLine) {
+      if (currentLineNo < startLine) {
+        scannedLines = currentLineNo;
+      } else if (currentLineNo <= targetEndLine) {
+        const lineBuf = buildCurrentLineBuffer(null, false);
+        const accepted = emitLine(lineBuf, cutAtScanCap);
+        scannedLines = accepted || clippedSingleLine ? currentLineNo : currentLineNo - 1;
+      } else {
+        scannedLines = currentLineNo;
+      }
+    }
+  }
+
+  return {
+    selectedLines,
+    clippedSingleLine,
+    lastIncludedLine,
+    scannedLines,
+    bytesScanned,
+    reachedEof,
+    hitByteCap,
+  };
 }
 
 async function readRegularFileBytes(
@@ -1567,27 +1852,51 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
           `"${resolved.virtualPath}" is a directory. Use glob_files to list files inside a directory.`,
         );
 
-        let rawBuf: Buffer;
-        let totalFileBytes: number;
+        const totalFileBytes = fst.size;
+        let scanResult: StreamReadLinesResult;
+        const startLine = clampInt(input.start_line, 1, 1, Number.MAX_SAFE_INTEGER);
+        const lineCount = clampInt(
+          input.line_count,
+          DEFAULT_READ_LINE_COUNT,
+          1,
+          MAX_READ_LINE_COUNT,
+        );
+        const footerReserveBytes = 192;
+        const contentBudget = MAX_READ_FILE_BYTES - footerReserveBytes;
+
         try {
-          const headerBuf = await readBytesFromHandle(handle, 0, Math.min(fst.size, 32));
-          const imageMime = detectImageMimeType(resolved.hostPath, headerBuf);
+          if (totalFileBytes === 0) {
+            return `${resolved.virtualPath} (empty file, 0 lines)`;
+          }
+
+          const firstReadLen = Math.min(totalFileBytes, READ_FILE_CHUNK_BYTES);
+          const chunkBuf = Buffer.allocUnsafe(firstReadLen);
+          const firstChunkLen = await readChunkIntoBuffer(handle, chunkBuf, 0, firstReadLen);
+          if (firstChunkLen === 0) {
+            return `${resolved.virtualPath} (empty file, 0 lines)`;
+          }
+          const firstChunk = chunkBuf.subarray(0, firstChunkLen);
+
+          const imageMime = detectImageMimeType(
+            resolved.hostPath,
+            firstChunk.subarray(0, Math.min(firstChunk.length, 32)),
+          );
           if (imageMime) {
-            if (fst.size > MAX_IMAGE_FILE_BYTES) {
+            if (totalFileBytes > MAX_IMAGE_FILE_BYTES) {
               throw new SandboxJailError(
                 'IMAGE_TOO_LARGE',
-                `Image "${resolved.virtualPath}" is ${fst.size} bytes, exceeding the 3.75 MiB (${MAX_IMAGE_FILE_BYTES} bytes) multimodal attachment limit.`,
+                `Image "${resolved.virtualPath}" is ${totalFileBytes} bytes, exceeding the 3.75 MiB (${MAX_IMAGE_FILE_BYTES} bytes) multimodal attachment limit.`,
               );
             }
-            const remainingLen = Math.max(0, fst.size - headerBuf.length);
+            const remainingLen = Math.max(0, totalFileBytes - firstChunk.length);
             const restBuf =
               remainingLen > 0
-                ? await readBytesFromHandle(handle, headerBuf.length, remainingLen)
+                ? await readBytesFromHandle(handle, firstChunk.length, remainingLen)
                 : Buffer.alloc(0);
             const data =
               restBuf.length > 0
-                ? Buffer.concat([headerBuf, restBuf], headerBuf.length + restBuf.length)
-                : headerBuf;
+                ? Buffer.concat([firstChunk, restBuf], firstChunk.length + restBuf.length)
+                : firstChunk;
             const base64 = data.toString('base64');
             const img: SandboxImageAttachment = {
               type: 'image',
@@ -1602,87 +1911,48 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
             };
           }
 
-          // Read text file (cap raw disk read so multi-GB files never exhaust memory)
-          const MAX_RAW_TEXT_SCAN_BYTES = 16 * 1024 * 1024;
-          const targetReadBytes = Math.min(fst.size, MAX_RAW_TEXT_SCAN_BYTES);
-          const remainingLen = Math.max(0, targetReadBytes - headerBuf.length);
-          const restBuf =
-            remainingLen > 0
-              ? await readBytesFromHandle(handle, headerBuf.length, remainingLen)
-              : Buffer.alloc(0);
-          rawBuf =
-            restBuf.length > 0
-              ? Buffer.concat([headerBuf, restBuf], headerBuf.length + restBuf.length)
-              : headerBuf;
-          totalFileBytes = fst.size;
+          if (isProbablyBinary(firstChunk)) {
+            throw new SandboxJailError(
+              'BINARY_FILE',
+              `"${resolved.virtualPath}" (${totalFileBytes} bytes) is a binary file and cannot be read as UTF-8 text.`,
+            );
+          }
+
+          scanResult = await streamReadFileLines({
+            handle,
+            chunkBuf,
+            firstChunkLen,
+            totalFileBytes,
+            startLine,
+            lineCount,
+            contentBudget,
+          });
         } finally {
           await handle.close();
         }
-        if (isProbablyBinary(rawBuf)) {
-          throw new SandboxJailError(
-            'BINARY_FILE',
-            `"${resolved.virtualPath}" (${totalFileBytes} bytes) is a binary file and cannot be read as UTF-8 text.`,
-          );
+
+        const {
+          selectedLines,
+          lastIncludedLine,
+          scannedLines,
+          bytesScanned,
+          reachedEof,
+          hitByteCap,
+        } = scanResult;
+
+        if (startLine > scannedLines && selectedLines.length === 0) {
+          return `${resolved.virtualPath}: start_line ${startLine} is past end of file (${scannedLines} total lines).`;
         }
 
-        const text =
-          rawBuf.length < totalFileBytes
-            ? trimUtf8HeadBuffer(rawBuf, rawBuf.length)
-            : rawBuf.toString('utf8');
-
-        if (text.length === 0 && totalFileBytes === 0) {
-          return `${resolved.virtualPath} (empty file, 0 lines)`;
-        }
-
-        const allLines = text.split(/\r?\n/);
-        const totalLines = allLines.length;
-        const startLine = clampInt(input.start_line, 1, 1, Math.max(1, totalLines + 1));
-        const lineCount = clampInt(
-          input.line_count,
-          DEFAULT_READ_LINE_COUNT,
-          1,
-          MAX_READ_LINE_COUNT,
+        const padWidth = String(lastIncludedLine).length;
+        const outputLines = selectedLines.map(
+          (lineText, idx) => `${String(startLine + idx).padStart(padWidth, ' ')}| ${lineText}`,
         );
 
-        if (startLine > totalLines) {
-          return `${resolved.virtualPath}: start_line ${startLine} is past end of file (${totalLines} total lines).`;
-        }
-
-        const maxEndLine = Math.min(totalLines, startLine + lineCount - 1);
-        const padWidth = String(maxEndLine).length;
-        const outputLines: string[] = [];
-        const footerReserveBytes = 192;
-        const contentBudget = MAX_READ_FILE_BYTES - footerReserveBytes;
-        let usedBytes = 0;
-        let lastIncludedLine = startLine - 1;
-        let hitByteCap = false;
-
-        for (let lineNo = startLine; lineNo <= maxEndLine; lineNo += 1) {
-          const rawLine = allLines[lineNo - 1] ?? '';
-          const prefix = `${String(lineNo).padStart(padWidth, ' ')}| `;
-          const formatted = `${prefix}${rawLine}`;
-          const lineBytes = Buffer.byteLength(formatted, 'utf8') + 1;
-
-          if (usedBytes + lineBytes > contentBudget) {
-            if (outputLines.length === 0) {
-              // Single ultra-long line (e.g. minified bundle): clip cleanly within byte budget
-              const remain = Math.max(64, contentBudget - Buffer.byteLength(prefix, 'utf8') - 32);
-              const clipped = trimUtf8HeadBuffer(Buffer.from(rawLine, 'utf8'), remain);
-              outputLines.push(`${prefix}${clipped} ... [line truncated at 128 KiB cap]`);
-              lastIncludedLine = lineNo;
-            }
-            hitByteCap = true;
-            break;
-          }
-
-          outputLines.push(formatted);
-          usedBytes += lineBytes;
-          lastIncludedLine = lineNo;
-        }
-
-        const moreLinesRemain = lastIncludedLine < totalLines || rawBuf.length < totalFileBytes;
+        const scannedPartial = !reachedEof && bytesScanned < totalFileBytes;
+        const moreLinesRemain = lastIncludedLine < scannedLines || scannedPartial;
         const footerParts = [
-          `[${resolved.virtualPath}: lines ${startLine}-${lastIncludedLine} of ${totalLines}${rawBuf.length < totalFileBytes ? '+' : ''}]`,
+          `[${resolved.virtualPath}: lines ${startLine}-${lastIncludedLine} of ${scannedLines}${scannedPartial ? '+' : ''}]`,
         ];
         if (hitByteCap) {
           footerParts.push(
