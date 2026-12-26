@@ -109,7 +109,7 @@ export function createEscapeStack(
       if (
         top.priority < 5000 &&
         document.querySelector(
-          '[role="dialog"]:not(.hi0-macset-shell):not(.hi0-macset__confirm-modal):not(.hi0-ql-backdrop):not(.hi0-stmp__popover):not(.hi0-os-ob-dialog), [role="alertdialog"]:not(.hi0-macset__confirm-modal)',
+          '[role="dialog"]:not([data-escape-managed="true"]):not([aria-modal="false"]), [role="alertdialog"]:not([data-escape-managed="true"]):not([aria-modal="false"])',
         )
       ) {
         return;

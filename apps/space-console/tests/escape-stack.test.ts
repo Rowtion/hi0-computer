@@ -7,6 +7,7 @@ import {
   createEscapeStack,
   ESCAPE_LAYER_PRIORITY,
 } from '../src/lib/escape-stack';
+import { shouldCloseQuickLookFromMessage } from '../src/components/quick-look-helpers';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const consoleRoot = resolve(__dirname, '..');
@@ -557,4 +558,296 @@ test('All five newly migrated components use useEscapeLayer with zero raw window
   assert.match(browserSrc, /if \(k === 'l'\)/);
   assert.match(browserSrc, /ev\.code === 'ArrowLeft'/);
   assert.match(dockSrc, /keyLower === 'k' \|\| keyLower === 'j'/);
+});
+
+interface FakeDialogNode {
+  role: 'dialog' | 'alertdialog';
+  escapeManaged?: string;
+  ariaModal?: string;
+}
+
+function matchesSingleDialogSelector(node: FakeDialogNode, rawSelector: string): boolean {
+  const selector = rawSelector.trim();
+  const roleMatch = selector.match(/^\[role="(dialog|alertdialog)"\]/);
+  if (!roleMatch || roleMatch[1] !== node.role) return false;
+  let rest = selector.slice(roleMatch[0].length);
+  while (rest.length > 0) {
+    const notMatch = rest.match(/^:not\(\[([a-z-]+)="([^"]+)"\]\)/);
+    if (!notMatch) {
+      throw new Error(`Unsupported selector fragment in test matcher: ${rest}`);
+    }
+    const [, attr, value] = notMatch;
+    const actual =
+      attr === 'data-escape-managed'
+        ? node.escapeManaged
+        : attr === 'aria-modal'
+          ? node.ariaModal
+          : undefined;
+    if (actual === value) return false;
+    rest = rest.slice(notMatch[0].length);
+  }
+  return true;
+}
+
+function withFakeDocument(nodes: FakeDialogNode[], fn: () => void): void {
+  const prevDocument = (globalThis as { document?: unknown }).document;
+  (globalThis as { document?: unknown }).document = {
+    activeElement: null,
+    querySelector(selector: string) {
+      if (selector.includes('[data-radix-popper-content-wrapper]')) {
+        return null;
+      }
+      const parts = selector.split(',');
+      return nodes.find((node) => parts.some((part) => matchesSingleDialogSelector(node, part))) ?? null;
+    },
+  };
+  try {
+    fn();
+  } finally {
+    if (prevDocument === undefined) {
+      delete (globalThis as { document?: unknown }).document;
+    } else {
+      (globalThis as { document?: unknown }).document = prevDocument;
+    }
+  }
+}
+
+test('escape-stack uses declarative data-escape-managed selector with no hardcoded .hi0-* classes', () => {
+  const escapeStackSrc = readFileSync(resolve(consoleRoot, 'src/lib/escape-stack.ts'), 'utf8');
+  assert.doesNotMatch(
+    escapeStackSrc,
+    /\.hi0-/,
+    'escape-stack.ts must not reference hardcoded .hi0-* CSS classes in its dialog bailout selector',
+  );
+  assert.match(
+    escapeStackSrc,
+    /\[role="dialog"\]:not\(\[data-escape-managed="true"\]\):not\(\[aria-modal="false"\]\)/,
+  );
+  assert.match(
+    escapeStackSrc,
+    /\[role="alertdialog"\]:not\(\[data-escape-managed="true"\]\):not\(\[aria-modal="false"\]\)/,
+  );
+});
+
+test('createEscapeStack skips bailout for data-escape-managed and non-modal dialogs, and yields for unmanaged dialogs below 5000', () => {
+  // 1. Managed desktop overlays (Task History, Dynamic Island, Launcher, Settings, inline confirmations)
+  //    and non-modal alertdialogs (HostFolderApprovalBanner) must NOT block Escape below 5000.
+  withFakeDocument(
+    [
+      { role: 'dialog', escapeManaged: 'true', ariaModal: 'true' },
+      { role: 'alertdialog', escapeManaged: 'true', ariaModal: 'true' },
+      { role: 'alertdialog', ariaModal: 'false' },
+    ],
+    () => {
+      const target = new FakeEventTarget();
+      const stack = createEscapeStack(target);
+      const dismissed: string[] = [];
+
+      const unsubSettings = stack.register(ESCAPE_LAYER_PRIORITY.SETTINGS_MODAL, () => {
+        dismissed.push('settings');
+        unsubSettings();
+      });
+      const unsubConfirm = stack.register(ESCAPE_LAYER_PRIORITY.SETTINGS_CONFIRM, () => {
+        dismissed.push('inline-confirm');
+        unsubConfirm();
+      });
+      const unsubPopover = stack.register(ESCAPE_LAYER_PRIORITY.LAUNCHER + 20, () => {
+        dismissed.push('stage-model-popover');
+        unsubPopover();
+      });
+
+      assert.equal(dispatchKey(target, 'Escape').defaultPrevented, true);
+      assert.equal(dispatchKey(target, 'Escape').defaultPrevented, true);
+      assert.equal(dispatchKey(target, 'Escape').defaultPrevented, true);
+      assert.deepEqual(dismissed, ['stage-model-popover', 'inline-confirm', 'settings']);
+    },
+  );
+
+  // 2. Genuine unmanaged [role="dialog"] without data-escape-managed="true" causes bailout when priority < 5000
+  withFakeDocument([{ role: 'dialog' }], () => {
+    const target = new FakeEventTarget();
+    const stack = createEscapeStack(target);
+    let dismissed = 0;
+
+    const unsub = stack.register(ESCAPE_LAYER_PRIORITY.SETTINGS_MODAL, () => {
+      dismissed += 1;
+    });
+
+    const res = dispatchKey(target, 'Escape');
+    assert.equal(res.defaultPrevented, false);
+    assert.equal(dismissed, 0);
+    unsub();
+  });
+
+  // 3. Genuine unmanaged [role="alertdialog"] without data-escape-managed="true" also yields when priority < 5000
+  withFakeDocument([{ role: 'alertdialog', ariaModal: 'true' }], () => {
+    const target = new FakeEventTarget();
+    const stack = createEscapeStack(target);
+    let dismissed = 0;
+
+    const unsub = stack.register(ESCAPE_LAYER_PRIORITY.LAUNCHER + 20, () => {
+      dismissed += 1;
+    });
+
+    const res = dispatchKey(target, 'Escape');
+    assert.equal(res.defaultPrevented, false);
+    assert.equal(dismissed, 0);
+    unsub();
+  });
+
+  // 4. Priority >= 5000 (e.g. Onboarding / SystemContextMenu) still handles Escape over unmanaged dialogs
+  withFakeDocument([{ role: 'dialog' }], () => {
+    const target = new FakeEventTarget();
+    const stack = createEscapeStack(target);
+    let dismissed = 0;
+
+    const unsub = stack.register(ESCAPE_LAYER_PRIORITY.ONBOARDING, () => {
+      dismissed += 1;
+      unsub();
+    });
+
+    const res = dispatchKey(target, 'Escape');
+    assert.equal(res.defaultPrevented, true);
+    assert.equal(dismissed, 1);
+  });
+});
+
+test('Managed overlay dialogs declare data-escape-managed="true" while non-modal approval banner stays aria-modal="false"', () => {
+  const dialogSrc = readFileSync(resolve(consoleRoot, 'src/components/arc/dialog/dialog.tsx'), 'utf8');
+  const settingsSrc = readFileSync(resolve(consoleRoot, 'src/settings/SettingsModal.tsx'), 'utf8');
+  const agentModelsSrc = readFileSync(
+    resolve(consoleRoot, 'src/settings/AgentModelsSettingsSection.tsx'),
+    'utf8',
+  );
+  const bannerSrc = readFileSync(
+    resolve(consoleRoot, 'src/security/HostFolderApprovalBanner.tsx'),
+    'utf8',
+  );
+
+  // OverlayDialog defaults escapeManaged=true; DialogContent defaults escapeManaged=false
+  assert.match(dialogSrc, /escapeManaged = true,/);
+  assert.match(dialogSrc, /escapeManaged = false,/);
+  assert.match(dialogSrc, /data-escape-managed=\{escapeManaged \? "true" : undefined\}/);
+
+  // SettingsModal marks DialogContent with escapeManaged and inline restore alertdialog with data-escape-managed="true"
+  assert.match(settingsSrc, /<DialogContent[\s\S]*?escapeManaged[\s\S]*?onEscapeKeyDown=/);
+  assert.match(
+    settingsSrc,
+    /className="hi0-macset__inline-confirm-wrap"[\s\S]*?role="alertdialog"[\s\S]*?data-escape-managed="true"/,
+  );
+
+  // AgentModelsSettingsSection coordinates voice & provider removal confirmations via useEscapeLayer and marks both alertdialogs
+  assert.match(
+    agentModelsSrc,
+    /useEscapeLayer\([\s\S]*?confirmRemoveVoice[\s\S]*?ESCAPE_LAYER_PRIORITY\.SETTINGS_CONFIRM/,
+  );
+  assert.match(
+    agentModelsSrc,
+    /useEscapeLayer\([\s\S]*?confirmRemoveId[\s\S]*?ESCAPE_LAYER_PRIORITY\.SETTINGS_CONFIRM/,
+  );
+  const managedAlertMatches = agentModelsSrc.match(
+    /role="alertdialog"\s+data-escape-managed="true"/g,
+  );
+  assert.equal(managedAlertMatches?.length, 2);
+
+  // HostFolderApprovalBanner remains non-modal (excluded by :not([aria-modal="false"]))
+  assert.match(bannerSrc, /role="alertdialog"[\s\S]*?aria-modal="false"/);
+});
+
+test('SpaceQuickLookOverlay postMessage Escape guard requires mounted iframe window, !deleteConfirmOpen, and no higher Escape layer', () => {
+  const fakeIframeWindow = {} as Window;
+  const otherWindow = {} as Window;
+  const escapePayload = { type: 'hi0-quicklook-escape' };
+
+  // Valid message from mounted HTML preview iframe with no blockers closes Quick Look
+  assert.equal(
+    shouldCloseQuickLookFromMessage({
+      data: escapePayload,
+      source: fakeIframeWindow,
+      iframeContentWindow: fakeIframeWindow,
+      deleteConfirmOpen: false,
+      higherEscapeLayerActive: false,
+    }),
+    true,
+  );
+
+  // Ignored when delete confirmation dialog is open
+  assert.equal(
+    shouldCloseQuickLookFromMessage({
+      data: escapePayload,
+      source: fakeIframeWindow,
+      iframeContentWindow: fakeIframeWindow,
+      deleteConfirmOpen: true,
+      higherEscapeLayerActive: false,
+    }),
+    false,
+  );
+
+  // Ignored when a higher Escape layer (e.g. Settings or Launcher) is active
+  assert.equal(
+    shouldCloseQuickLookFromMessage({
+      data: escapePayload,
+      source: fakeIframeWindow,
+      iframeContentWindow: fakeIframeWindow,
+      deleteConfirmOpen: false,
+      higherEscapeLayerActive: true,
+    }),
+    false,
+  );
+
+  // Ignored when no HTML preview iframe is mounted (null or undefined)
+  assert.equal(
+    shouldCloseQuickLookFromMessage({
+      data: escapePayload,
+      source: null,
+      iframeContentWindow: null,
+      deleteConfirmOpen: false,
+      higherEscapeLayerActive: false,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldCloseQuickLookFromMessage({
+      data: escapePayload,
+      source: otherWindow,
+      iframeContentWindow: undefined,
+      deleteConfirmOpen: false,
+      higherEscapeLayerActive: false,
+    }),
+    false,
+  );
+
+  // Ignored when ev.source does not strictly match the mounted iframe contentWindow
+  assert.equal(
+    shouldCloseQuickLookFromMessage({
+      data: escapePayload,
+      source: otherWindow,
+      iframeContentWindow: fakeIframeWindow,
+      deleteConfirmOpen: false,
+      higherEscapeLayerActive: false,
+    }),
+    false,
+  );
+
+  // Ignored for unrelated message payloads
+  assert.equal(
+    shouldCloseQuickLookFromMessage({
+      data: { type: 'other-message' },
+      source: fakeIframeWindow,
+      iframeContentWindow: fakeIframeWindow,
+      deleteConfirmOpen: false,
+      higherEscapeLayerActive: false,
+    }),
+    false,
+  );
+
+  // Verify SpaceQuickLookOverlay wires all three guards into shouldCloseQuickLookFromMessage
+  const quickLookSrc = readFileSync(
+    resolve(consoleRoot, 'src/components/SpaceQuickLookOverlay.tsx'),
+    'utf8',
+  );
+  assert.match(
+    quickLookSrc,
+    /shouldCloseQuickLookFromMessage\(\{[\s\S]*?iframeContentWindow:\s*htmlIframeRef\.current\?\.contentWindow,[\s\S]*?deleteConfirmOpen,[\s\S]*?higherEscapeLayerActive:\s*hasHigherEscapeLayer\(ESCAPE_LAYER_PRIORITY\.QUICK_LOOK\),[\s\S]*?\}\)/,
+  );
 });

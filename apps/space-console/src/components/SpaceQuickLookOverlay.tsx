@@ -44,6 +44,7 @@ import { Button, Dialog, DialogContent, OverlayDialog, Tabs, useLiveAnnouncer } 
 import { OverlayDragStrip } from './OverlayDragStrip';
 import {
   isIsolatedPreviewOriginUrl,
+  shouldCloseQuickLookFromMessage,
   shouldIgnoreQuickLookArrowKey,
   type QuickLookOriginRect,
 } from './quick-look-helpers';
@@ -655,15 +656,13 @@ function SpaceQuickLookOverlayBody({
     window.addEventListener('keydown', onKeyDown, true);
     const onMessage = (ev: MessageEvent) => {
       if (
-        htmlIframeRef.current?.contentWindow &&
-        ev.source !== htmlIframeRef.current.contentWindow
-      ) {
-        return;
-      }
-      if (
-        ev.data &&
-        typeof ev.data === 'object' &&
-        (ev.data as { type?: unknown }).type === 'hi0-quicklook-escape'
+        shouldCloseQuickLookFromMessage({
+          data: ev.data,
+          source: ev.source,
+          iframeContentWindow: htmlIframeRef.current?.contentWindow,
+          deleteConfirmOpen,
+          higherEscapeLayerActive: hasHigherEscapeLayer(ESCAPE_LAYER_PRIORITY.QUICK_LOOK),
+        })
       ) {
         onClose();
       }

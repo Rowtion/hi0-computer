@@ -40,6 +40,8 @@ export interface DialogContentProps extends ComponentPropsWithoutRef<typeof Dial
   children: ReactNode;
   /** Localized accessible name for the close control. */
   closeLabel?: string;
+  /** Whether Escape dismissal is coordinated by `escape-stack` (`useEscapeLayer`). Defaults to false. */
+  escapeManaged?: boolean;
 }
 
 const fade: Transition = { duration: motionTokens.duration.instant };
@@ -65,6 +67,7 @@ export function DialogContent({
   children,
   className,
   closeLabel = "Close dialog",
+  escapeManaged = false,
   onPointerDownOutside,
   ...props
 }: DialogContentProps) {
@@ -120,7 +123,7 @@ export function DialogContent({
     <>
       {showOverlay ? <DialogPrimitive.Overlay className={`${overlayClasses} ${styles.keyframes}`}/> : null}
       {showOverlay ? <OverlayDragStrip zIndex={dragStripZIndex} /> : null}
-      <DialogPrimitive.Content {...props} onPointerDownOutside={pressOutside} className={`${classes} ${styles.keyframes}`}>{inner}</DialogPrimitive.Content>
+      <DialogPrimitive.Content {...props} data-escape-managed={escapeManaged ? "true" : undefined} onPointerDownOutside={pressOutside} className={`${classes} ${styles.keyframes}`}>{inner}</DialogPrimitive.Content>
     </>,
   );
   const isFullscreen = layout === "fullscreen";
@@ -130,7 +133,7 @@ export function DialogContent({
       <>
         {showOverlay ? <DialogPrimitive.Overlay asChild forceMount><m.div className={overlayClasses} initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0, transition: reduced ? fade : leave }} transition={reduced ? fade : { duration: motionTokens.duration.standard, ease: [...motionTokens.ease.enter] }}/></DialogPrimitive.Overlay> : null}
         {showOverlay ? <OverlayDragStrip zIndex={dragStripZIndex} /> : null}
-        <DialogPrimitive.Content {...props} onPointerDownOutside={pressOutside} asChild forceMount>
+        <DialogPrimitive.Content {...props} data-escape-managed={escapeManaged ? "true" : undefined} onPointerDownOutside={pressOutside} asChild forceMount>
           <m.div
             className={classes}
             initial={reduced || isFullscreen ? { opacity: 0 } : { opacity: 0, y: 8, scale: .96 }}
@@ -160,6 +163,8 @@ export interface OverlayDialogProps
   returnFocusRef?: RefObject<HTMLElement | null>;
   /** Keep content mounted during AnimatePresence exit transitions. Defaults to true. */
   forceMount?: true;
+  /** Whether Escape dismissal is coordinated by `escape-stack` (`useEscapeLayer`). Defaults to true. */
+  escapeManaged?: boolean;
   children: ReactNode;
 }
 
@@ -177,6 +182,7 @@ export function OverlayDialog({
   returnFocusRef,
   asChild = false,
   forceMount = true,
+  escapeManaged = true,
   onOpenAutoFocus,
   onCloseAutoFocus,
   onPointerDownOutside,
@@ -227,6 +233,7 @@ export function OverlayDialog({
     <DialogPrimitive.Content
       {...props}
       aria-modal={modal ? true : undefined}
+      data-escape-managed={escapeManaged ? "true" : undefined}
       onOpenAutoFocus={onOpenAutoFocus}
       onCloseAutoFocus={handleCloseAutoFocus}
       onPointerDownOutside={handlePointerDownOutside}

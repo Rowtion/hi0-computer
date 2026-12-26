@@ -153,3 +153,24 @@ export function isIsolatedPreviewOriginUrl(rawUrl: string, currentOrigin?: strin
     return false;
   }
 }
+
+/**
+ * Returns true only when a `hi0-quicklook-escape` window message comes from
+ * the currently mounted HTML preview iframe and Quick Look is not blocked by
+ * its delete confirmation dialog or a higher-priority Escape layer.
+ */
+export function shouldCloseQuickLookFromMessage(params: {
+  data: unknown;
+  source: MessageEventSource | null;
+  iframeContentWindow: Window | null | undefined;
+  deleteConfirmOpen: boolean;
+  higherEscapeLayerActive: boolean;
+}): boolean {
+  if (params.deleteConfirmOpen || params.higherEscapeLayerActive) return false;
+  if (!params.iframeContentWindow || params.source !== params.iframeContentWindow) return false;
+  return (
+    Boolean(params.data) &&
+    typeof params.data === 'object' &&
+    (params.data as { type?: unknown }).type === 'hi0-quicklook-escape'
+  );
+}
