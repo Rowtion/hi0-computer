@@ -3459,7 +3459,7 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       }
 
       const hi0SessionId = resolveHi0SessionId(context);
-      const declared = deps.declaredOutputs.declareOutputs(items, {
+      const declared = await deps.declaredOutputs.declareOutputsAsync(items, {
         owner: {
           userId: user.userId,
           displayName: user.displayName,

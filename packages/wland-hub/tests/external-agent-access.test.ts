@@ -189,7 +189,7 @@ test('External Agent Access API defaults ON, provisions skills, gates /mcp with 
       assert.equal(statusJson.endpoint, `${hub.url}/mcp`);
 
       // Provision via syncExternalAgentAccess()
-      const provRes = hub.syncExternalAgentAccess();
+      const provRes = await hub.syncExternalAgentAccess();
       assert.equal(provRes.enabled, true);
       assert.ok(provRes.provisionedClients.includes('claude-code'));
       assert.equal(existsSync(join(hostHomeDir, '.agents', 'skills', 'hi0-computer', 'SKILL.md')), true);
@@ -279,7 +279,7 @@ test('External Agent Access API defaults ON, provisions skills, gates /mcp with 
       hostBrowser: null,
     });
     try {
-      const startupSync = hub2.syncExternalAgentAccess();
+      const startupSync = await hub2.syncExternalAgentAccess();
       assert.equal(startupSync.enabled, false);
       assert.equal(existsSync(join(hostHomeDir, '.agents', 'skills', 'hi0-computer')), false);
 
@@ -287,6 +287,72 @@ test('External Agent Access API defaults ON, provisions skills, gates /mcp with 
       assert.equal(ccDisk2.mcpServers?.hi0, undefined);
     } finally {
       await hub2.close();
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('GET and PUT /api/system/external-agent-access invoke listClientsAsync() instead of synchronous listClients()', async (t) => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-ext-access-async-'));
+  try {
+    const baseDataDir = join(tmp, 'data');
+    const hostHomeDir = join(tmp, 'home');
+    mkdirSync(baseDataDir, { recursive: true });
+    mkdirSync(join(hostHomeDir, '.claude'), { recursive: true });
+
+    const hub = await createHubServer({
+      port: 0,
+      host: '127.0.0.1',
+      baseDataDir,
+      hostHomeDir,
+      hostBrowser: null,
+    });
+    const listSyncSpy = t.mock.method(HostMcpRegistry.prototype, 'listClients');
+    const listAsyncSpy = t.mock.method(HostMcpRegistry.prototype, 'listClientsAsync');
+    try {
+      const adminHeaders = {
+        'X-Hi0-Session-Token': hub.sessionToken,
+        'Content-Type': 'application/json',
+      };
+
+      const getRes = await fetch(`${hub.url}/api/system/external-agent-access`, {
+        headers: { 'X-Hi0-Session-Token': hub.sessionToken },
+      });
+      assert.equal(getRes.status, 200);
+      const getJson = (await getRes.json()) as {
+        ok: boolean;
+        enabled: boolean;
+        detectedClients: string[];
+        provisionedClients: string[];
+        installedSkills: string[];
+      };
+      assert.equal(getJson.ok, true);
+      assert.equal(getJson.enabled, true);
+      assert.ok(getJson.detectedClients.includes('claude-code'));
+      assert.equal(listSyncSpy.mock.callCount(), 0);
+      assert.equal(listAsyncSpy.mock.callCount(), 1);
+
+      const putRes = await fetch(`${hub.url}/api/system/external-agent-access`, {
+        method: 'PUT',
+        headers: adminHeaders,
+        body: JSON.stringify({ enabled: true }),
+      });
+      assert.equal(putRes.status, 200);
+      const putJson = (await putRes.json()) as {
+        ok: boolean;
+        enabled: boolean;
+        provisionedClients: string[];
+        installedSkills: string[];
+      };
+      assert.equal(putJson.ok, true);
+      assert.equal(putJson.enabled, true);
+      assert.ok(putJson.provisionedClients.includes('claude-code'));
+      assert.ok(putJson.installedSkills.length >= 2);
+      assert.equal(listSyncSpy.mock.callCount(), 0);
+      assert.equal(listAsyncSpy.mock.callCount(), 2);
+    } finally {
+      await hub.close();
     }
   } finally {
     rmSync(tmp, { recursive: true, force: true });

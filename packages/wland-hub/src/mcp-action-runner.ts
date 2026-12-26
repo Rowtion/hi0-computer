@@ -1063,7 +1063,7 @@ export function createMcpActionRunner(deps: {
                     const normalizedPath = rawPath.startsWith('/')
                       ? rawPath
                       : posix.join(execCwd || '/workspace', rawPath);
-                    const declared = deps.declaredOutputs.declareOutputs(
+                    const declared = await deps.declaredOutputs.declareOutputsAsync(
                       [{ path: normalizedPath, title: rawTitle }],
                       {
                         owner: {
@@ -2714,7 +2714,7 @@ export function createMcpActionRunner(deps: {
 
     const declaredDeliverables =
       workDeclaration?.outputs && workDeclaration.outputs.length > 0 && result!.ok
-        ? deps.declaredOutputs.declareOutputs(workDeclaration.outputs, {
+        ? await deps.declaredOutputs.declareOutputsAsync(workDeclaration.outputs, {
             owner: { userId: osUser.id, displayName: osUser.displayName, color: osUser.color },
             sessionId: recordedMeta?.traceId ?? entry.traceId,
             turnId: recordedMeta?.turnId ?? entry.turnId,

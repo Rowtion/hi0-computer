@@ -16,6 +16,7 @@ import {
   resolveExistingSafeSpacePathAsync,
   resolveExistingSafeSpacePathSync,
   resolveSafeSpacePath,
+  resolveSafeSpacePathAsync,
   type LinkedHostFolder,
 } from './space-config.js';
 
@@ -119,6 +120,9 @@ function deriveFallbackTitle(fileName: string): string {
 export class DeclaredOutputsStore {
   private readonly records = new Map<string, DeclaredOutputRecord>();
   private loadedSpaceDir: string | null | undefined = undefined;
+  private spaceGeneration = 0;
+  private syncPersistVersion = 0;
+  private persistQueue: Promise<void> = Promise.resolve();
   private readonly getSpaceDir: () => string | undefined;
 
   constructor(options: { getSpaceDir: () => string | undefined }) {
@@ -160,6 +164,24 @@ export class DeclaredOutputsStore {
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return null;
       return null;
+    }
+    return storeFile;
+  }
+
+  private async getWritableStoreFilePathAsync(dir: string): Promise<string | null> {
+    const hi0Dir = join(dir, '.hi0');
+    const storeFile = join(hi0Dir, 'outputs.json');
+    try {
+      const hi0Stat = await fsPromises.lstat(hi0Dir);
+      if (hi0Stat.isSymbolicLink()) return null;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') return null;
+    }
+    try {
+      const fileStat = await fsPromises.lstat(storeFile);
+      if (fileStat.isSymbolicLink()) return null;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') return null;
     }
     return storeFile;
   }
@@ -210,6 +232,7 @@ export class DeclaredOutputsStore {
     const normalizedDir = this.getNormalizedSpaceDir();
     if (normalizedDir === this.loadedSpaceDir) return;
     this.loadedSpaceDir = normalizedDir;
+    this.spaceGeneration += 1;
     this.records.clear();
     if (!normalizedDir) return;
     const target = this.getStoreFilePath();
@@ -253,13 +276,25 @@ export class DeclaredOutputsStore {
     }
 
     this.loadedSpaceDir = normalizedDir;
+    this.spaceGeneration += 1;
     this.records.clear();
     for (const rec of parsed) {
       this.records.set(rec.relPath, rec);
     }
   }
 
+  private buildPersistedPayload(): PersistedDeclaredOutputsFile {
+    const ordered = Array.from(this.records.values())
+      .sort((a, b) => b.updatedAtMs - a.updatedAtMs)
+      .slice(0, MAX_DECLARED_OUTPUTS);
+    return {
+      version: 1,
+      items: ordered,
+    };
+  }
+
   private persist(): void {
+    this.syncPersistVersion += 1;
     const target = this.getStoreFilePath();
     if (!target) return;
     let tmpPath: string | null = null;
@@ -267,13 +302,7 @@ export class DeclaredOutputsStore {
       const parentDir = dirname(target);
       mkdirSync(parentDir, { recursive: true });
       if (lstatSync(parentDir).isSymbolicLink()) return;
-      const ordered = Array.from(this.records.values())
-        .sort((a, b) => b.updatedAtMs - a.updatedAtMs)
-        .slice(0, MAX_DECLARED_OUTPUTS);
-      const payload: PersistedDeclaredOutputsFile = {
-        version: 1,
-        items: ordered,
-      };
+      const payload = this.buildPersistedPayload();
       // Atomic temp-file + rename never follows a symlink planted at outputs.json
       tmpPath = `${target}.${randomBytes(6).toString('hex')}.tmp`;
       writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, { encoding: 'utf8', flag: 'wx' });
@@ -289,6 +318,76 @@ export class DeclaredOutputsStore {
       }
       // Non-fatal persistence error
     }
+  }
+
+  private isPersistTargetStillCurrent(
+    expectedSpaceDir: string,
+    expectedGeneration: number,
+    expectedSyncPersistVersion: number,
+  ): boolean {
+    return (
+      this.spaceGeneration === expectedGeneration &&
+      this.syncPersistVersion === expectedSyncPersistVersion &&
+      this.loadedSpaceDir === expectedSpaceDir &&
+      this.getNormalizedSpaceDir() === expectedSpaceDir
+    );
+  }
+
+  private async persistAsync(
+    expectedSpaceDir: string,
+    expectedGeneration: number,
+    expectedSyncPersistVersion: number,
+    payload: PersistedDeclaredOutputsFile,
+  ): Promise<void> {
+    if (!this.isPersistTargetStillCurrent(expectedSpaceDir, expectedGeneration, expectedSyncPersistVersion)) {
+      return;
+    }
+    const target = await this.getWritableStoreFilePathAsync(expectedSpaceDir);
+    if (!target) return;
+    if (!this.isPersistTargetStillCurrent(expectedSpaceDir, expectedGeneration, expectedSyncPersistVersion)) {
+      return;
+    }
+    let tmpPath: string | null = null;
+    try {
+      const parentDir = dirname(target);
+      await fsPromises.mkdir(parentDir, { recursive: true });
+      if ((await fsPromises.lstat(parentDir)).isSymbolicLink()) return;
+      if (!this.isPersistTargetStillCurrent(expectedSpaceDir, expectedGeneration, expectedSyncPersistVersion)) {
+        return;
+      }
+      // Atomic temp-file + rename never follows a symlink planted at outputs.json
+      tmpPath = `${target}.${randomBytes(6).toString('hex')}.tmp`;
+      await fsPromises.writeFile(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, {
+        encoding: 'utf8',
+        flag: 'wx',
+      });
+      if (!this.isPersistTargetStillCurrent(expectedSpaceDir, expectedGeneration, expectedSyncPersistVersion)) {
+        await fsPromises.rm(tmpPath, { force: true }).catch(() => {});
+        tmpPath = null;
+        return;
+      }
+      await fsPromises.rename(tmpPath, target);
+      tmpPath = null;
+    } catch {
+      if (tmpPath) {
+        await fsPromises.rm(tmpPath, { force: true }).catch(() => {});
+      }
+      // Non-fatal persistence error
+    }
+  }
+
+  private enqueuePersistAsync(): Promise<void> {
+    const expectedSpaceDir = this.loadedSpaceDir;
+    if (!expectedSpaceDir) return Promise.resolve();
+    const expectedGeneration = this.spaceGeneration;
+    const expectedSyncPersistVersion = this.syncPersistVersion;
+    const payload = this.buildPersistedPayload();
+    const next = this.persistQueue.then(
+      () => this.persistAsync(expectedSpaceDir, expectedGeneration, expectedSyncPersistVersion, payload),
+      () => this.persistAsync(expectedSpaceDir, expectedGeneration, expectedSyncPersistVersion, payload),
+    );
+    this.persistQueue = next;
+    return next;
   }
 
   /**
@@ -389,6 +488,127 @@ export class DeclaredOutputsStore {
   }
 
   /**
+   * Asynchronously upsert one or more Agent-declared deliverables.
+   * Re-declaring the same path preserves `createdAtMs` and updates `title` & `updatedAtMs`.
+   * Disk writes are serialized through an in-class Promise queue and guarded against space switches.
+   */
+  async declareOutputsAsync(
+    inputs: readonly DeclaredOutputInput[],
+    meta: {
+      owner?: OutputOwnerInfo;
+      sessionId?: string;
+      turnId?: string;
+      now?: number;
+      wsRoot?: string;
+      extraRoots?: readonly LinkedHostFolder[];
+    } = {},
+  ): Promise<DeclaredOutputRecord[]> {
+    await this.ensureLoadedAsync();
+    const initialSpaceDir = this.loadedSpaceDir;
+    const now = meta.now ?? Date.now();
+    const canonicalRootCache = meta.wsRoot ? new Map<string, Promise<string | null>>() : undefined;
+
+    const validated: Array<{
+      norm: NonNullable<ReturnType<typeof normalizeDeclaredOutputPath>>;
+      item: DeclaredOutputInput;
+      diskMtimeMs: number;
+    }> = [];
+
+    for (const item of inputs) {
+      if (!item || typeof item.path !== 'string') continue;
+      const norm = normalizeDeclaredOutputPath(item.path);
+      if (!norm) continue;
+
+      let diskMtimeMs = 0;
+      if (meta.wsRoot) {
+        try {
+          const abs = await resolveSafeSpacePathAsync(
+            meta.wsRoot,
+            norm.relPath,
+            meta.extraRoots ?? [],
+            canonicalRootCache,
+          );
+          try {
+            const st = await fsPromises.stat(abs);
+            if (st.isDirectory()) continue; // Outputs Library holds deliverable files, not folders
+            diskMtimeMs = st.mtimeMs;
+          } catch (statErr) {
+            if ((statErr as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+              continue;
+            }
+          }
+        } catch {
+          // Reject unsafe escaping paths
+          continue;
+        }
+      }
+
+      validated.push({ norm, item, diskMtimeMs });
+    }
+
+    if (validated.length === 0) return [];
+
+    await this.ensureLoadedAsync();
+    if (this.loadedSpaceDir !== initialSpaceDir) {
+      // Space directory switched while awaiting path validation; do not mutate the new space
+      return [];
+    }
+
+    const recorded: DeclaredOutputRecord[] = [];
+    for (const { norm, item, diskMtimeMs } of validated) {
+      const name = basename(norm.relPath);
+      const cleanTitle =
+        typeof item.title === 'string' && item.title.trim()
+          ? item.title.replace(/\s+/g, ' ').trim().slice(0, 96)
+          : deriveFallbackTitle(name);
+
+      const existing = this.records.get(norm.relPath);
+      const createdAtMs = existing?.createdAtMs ?? now;
+      const updatedAtMs = Math.max(now, diskMtimeMs || 0);
+
+      const next: DeclaredOutputRecord = {
+        relPath: norm.relPath,
+        path: norm.canonicalPath,
+        name,
+        title: cleanTitle,
+        createdAtMs,
+        updatedAtMs,
+        ...(meta.owner?.userId
+          ? {
+              ownerUserId: meta.owner.userId,
+              ownerDisplayName: meta.owner.displayName,
+              ownerColor: meta.owner.color,
+            }
+          : existing?.ownerUserId
+            ? {
+                ownerUserId: existing.ownerUserId,
+                ownerDisplayName: existing.ownerDisplayName,
+                ownerColor: existing.ownerColor,
+              }
+            : {}),
+        ...(meta.sessionId ? { sessionId: meta.sessionId } : existing?.sessionId ? { sessionId: existing.sessionId } : {}),
+        ...(meta.turnId ? { turnId: meta.turnId } : existing?.turnId ? { turnId: existing.turnId } : {}),
+      };
+
+      this.records.set(norm.relPath, next);
+      recorded.push(next);
+    }
+
+    if (recorded.length > 0) {
+      if (this.records.size > MAX_DECLARED_OUTPUTS) {
+        const sorted = Array.from(this.records.values()).sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+        this.records.clear();
+        for (const rec of sorted.slice(0, MAX_DECLARED_OUTPUTS)) {
+          this.records.set(rec.relPath, rec);
+        }
+      }
+      await this.enqueuePersistAsync();
+    }
+
+    return recorded;
+  }
+
+  /**
    * Remove a deliverable from the Outputs Library display registry (never deletes the disk file).
    */
   remove(rawPath: string): boolean {
@@ -403,6 +623,20 @@ export class DeclaredOutputsStore {
   }
 
   /**
+   * Asynchronously remove a deliverable from the Outputs Library display registry (never deletes the disk file).
+   */
+  async removeAsync(rawPath: string): Promise<boolean> {
+    await this.ensureLoadedAsync();
+    const norm = normalizeDeclaredOutputPath(rawPath);
+    if (!norm) return false;
+    const deleted = this.records.delete(norm.relPath);
+    if (deleted) {
+      await this.enqueuePersistAsync();
+    }
+    return deleted;
+  }
+
+  /**
    * Clear all declared deliverables from the registry.
    */
   clear(): void {
@@ -410,6 +644,16 @@ export class DeclaredOutputsStore {
     if (this.records.size === 0) return;
     this.records.clear();
     this.persist();
+  }
+
+  /**
+   * Asynchronously clear all declared deliverables from the registry.
+   */
+  async clearAsync(): Promise<void> {
+    await this.ensureLoadedAsync();
+    if (this.records.size === 0) return;
+    this.records.clear();
+    await this.enqueuePersistAsync();
   }
 
   private buildOutputItem(

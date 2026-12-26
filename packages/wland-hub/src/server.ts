@@ -1,6 +1,15 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { createReadStream, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import {
+  createReadStream,
+  existsSync,
+  mkdirSync,
+  promises as fsPromises,
+  readFileSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { cpus as osCpus, homedir as osHomedir, tmpdir as osTmpdir, totalmem as osTotalmem } from 'node:os';
 import { dirname, extname, join, normalize, relative, resolve } from 'node:path';
@@ -103,7 +112,7 @@ import {
   buildMcpAppResourceDescriptors,
   createMcpAppLiveController,
   McpViewerGrantStore,
-  readHi0McpAppResourceByUri,
+  readHi0McpAppResourceByUriAsync,
   type McpAppHostProfile,
   type McpViewerGrant,
 } from './mcp-app.js';
@@ -1491,18 +1500,30 @@ export async function createHubServer(options: HubServerOptions = {}) {
     return null;
   }
 
-  function collectExternalAgentAccessSnapshot(extra?: {
+  async function collectExternalAgentAccessSnapshot(extra?: {
     removedClients?: string[];
     removedSkills?: string[];
-  }): ExternalAgentAccessStatus {
+  }): Promise<ExternalAgentAccessStatus> {
     const enabled = systemPreferences.externalAgentAccess !== false;
     const hubBase = `http://${host}:${actualPort ?? port}`;
     const homeDir = options.hostHomeDir ?? osHomedir();
-    const clients = getHostMcpRegistry().listClients();
+    const skillTargets = resolveSkillInstallTargets(homeDir);
+    const [clients, skillChecks] = await Promise.all([
+      getHostMcpRegistry().listClientsAsync(),
+      Promise.all(
+        skillTargets.map(async (dir) => {
+          try {
+            await fsPromises.access(join(dir, 'SKILL.md'));
+            return dir;
+          } catch {
+            return null;
+          }
+        }),
+      ),
+    ]);
     const detectedClients = clients.filter((c) => c.detected).map((c) => c.id);
     const provisionedClients = clients.filter((c) => c.configured).map((c) => c.id);
-    const skillTargets = resolveSkillInstallTargets(homeDir);
-    const installedSkills = skillTargets.filter((dir) => existsSync(join(dir, 'SKILL.md')));
+    const installedSkills = skillChecks.filter((dir): dir is string => dir !== null);
     return {
       enabled,
       endpoint: `${hubBase}/mcp`,
@@ -1516,7 +1537,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     };
   }
 
-  function syncExternalAgentAccess(enabledOverride?: boolean): ExternalAgentAccessStatus {
+  async function syncExternalAgentAccess(enabledOverride?: boolean): Promise<ExternalAgentAccessStatus> {
     const nextEnabled =
       typeof enabledOverride === 'boolean'
         ? enabledOverride
@@ -2362,7 +2383,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       buildResourceDescriptors: () =>
         buildMcpAppResourceDescriptors(getMcpAppHttpOrigin(), getMcpAppExtraFrameOrigins()),
       readAppResource: (uri) =>
-        readHi0McpAppResourceByUri(uri, getMcpAppHttpOrigin(), getMcpAppExtraFrameOrigins()),
+        readHi0McpAppResourceByUriAsync(uri, getMcpAppHttpOrigin(), getMcpAppExtraFrameOrigins()),
       handleEntrypointLaunch: mcpAppLive.handleEntrypointLaunch,
       revokeSession: (sid) => {
         mcpViewerGrants.revokeSession(sid);
@@ -3771,7 +3792,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       const body = (await readJsonBody(req).catch(() => ({}))) as Record<string, unknown>;
       const uri = typeof body.uri === 'string' ? body.uri.trim() : '';
       if (isMcpAppUiResourceUri(uri)) {
-        const appRes = readHi0McpAppResourceByUri(
+        const appRes = await readHi0McpAppResourceByUriAsync(
           uri,
           getMcpAppHttpOrigin(),
           getMcpAppExtraFrameOrigins(),
@@ -4559,7 +4580,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         sendJson(res, 400, { ok: false, error: 'Missing path parameter' });
         return;
       }
-      const removed = declaredOutputs.remove(targetPath);
+      const removed = await declaredOutputs.removeAsync(targetPath);
       const wsRoot = currentSpaceState.spaceDir || options.workspaceDir;
       const updatedOutputs = await listOutputsWithOwners(wsRoot);
       if (removed) {
