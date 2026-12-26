@@ -3410,3 +3410,260 @@ test('runtime-bootstrap.ts and vm-driver.ts configure 1 MB highWaterMark on arch
     'Expected AppleContainerVmDriver.loadImageArchive to set 1 MB highWaterMark',
   );
 });
+
+test('runBackgroundFreshnessCheck tracks parallel Range chunk progress to auto-resume and stops when zero new chunks finish', async () => {
+  const CHUNK_SIZE = 8 * 1024 * 1024;
+  // 16 MiB + 1 byte triggers downloadParallelRanges (>= 16 MiB) with 3 chunks: [8 MiB, 8 MiB, 1 byte]
+  const payload = Buffer.alloc(16 * 1024 * 1024 + 1, 0x5a);
+  payload[0] = 0x11;
+  payload[CHUNK_SIZE - 1] = 0x22;
+  payload[CHUNK_SIZE] = 0x33;
+  payload[2 * CHUNK_SIZE - 1] = 0x44;
+  payload[payload.byteLength - 1] = 0x66;
+  const sha = createHash('sha256').update(payload).digest('hex');
+
+  const manifestUrl = 'https://dl.hi0.app/runtime/v1/manifest.json';
+  const archiveUrl = 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-arm64.tar';
+
+  const makeDriver = (): RuntimeBootstrapDriver => ({
+    image: 'hi0-runtime:v1',
+    runtime: 'apple-container',
+    guestArch: 'arm64',
+    imageFormat: 'oci',
+    async checkContainerCli() {
+      return true;
+    },
+    async ensureSystemStarted() {},
+    async hasImage() {
+      return true;
+    },
+    async loadImageArchive() {},
+    async ensureRunning() {
+      return { vmRunning: true, waylandReady: true };
+    },
+  });
+
+  const waitForByteOnDisk = async (
+    filePath: string,
+    offset: number,
+    expectedByte: number,
+    signal?: AbortSignal | null,
+  ): Promise<void> => {
+    const deadline = Date.now() + 5_000;
+    const oneByte = Buffer.alloc(1);
+    while (Date.now() < deadline && !signal?.aborted) {
+      if (existsSync(filePath)) {
+        let fd: number | null = null;
+        try {
+          fd = fs.openSync(filePath, 'r');
+          const n = fs.readSync(fd, oneByte, 0, 1, offset);
+          if (n === 1 && oneByte[0] === expectedByte) {
+            // Allow downloadOneChunk to finish marking completedSet.add(chunkIdx) after fh.write resolves
+            await new Promise((r) => setTimeout(r, 30));
+            return;
+          }
+        } catch {
+          // Retry until file/offset is readable
+        } finally {
+          if (fd !== null) fs.closeSync(fd);
+        }
+      }
+      await new Promise((r) => setTimeout(r, 15));
+    }
+  };
+
+  // Scenario 1: Attempt 1 completes chunk 0, Attempt 2 completes chunk 1 (despite pre-allocated partPath size),
+  // Attempt 3 completes chunk 2 and stages the verified update.
+  const dirSuccess = mkdtempSync(join(tmpdir(), 'hi0-bs-bg-parallel-resume-'));
+  try {
+    const partPath = join(dirSuccess, 'hi0-runtime_v1-arm64.staged.tar.part');
+    let headCount = 0;
+    const requestedChunksByAttempt = new Map<number, number[]>();
+
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url === manifestUrl) {
+        return new Response(
+          JSON.stringify({
+            image: 'hi0-runtime:v1',
+            arch: 'arm64',
+            format: 'oci',
+            version: '1.2.0',
+            url: archiveUrl,
+            sizeBytes: payload.byteLength,
+            sha256: sha,
+            compression: 'none',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url === archiveUrl) {
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (method === 'HEAD') {
+          headCount += 1;
+          requestedChunksByAttempt.set(headCount, []);
+          return new Response(null, {
+            status: 200,
+            headers: {
+              'accept-ranges': 'bytes',
+              'content-length': String(payload.byteLength),
+            },
+          });
+        }
+        const headers = init?.headers as Record<string, string> | undefined;
+        const range = headers?.Range ?? headers?.range ?? '';
+        const match = range.match(/^bytes=(\d+)-(\d+)$/);
+        assert.ok(match, `Expected Range header, got: ${range}`);
+        const start = Number(match[1]);
+        const end = Number(match[2]);
+        const chunkIdx = Math.floor(start / CHUNK_SIZE);
+        const attempt = headCount;
+        requestedChunksByAttempt.get(attempt)?.push(chunkIdx);
+
+        // Attempt 1 succeeds only on chunk 0; Attempt 2 succeeds only on chunk 1; Attempt 3 succeeds on chunk 2.
+        const allowedChunkForAttempt = attempt - 1;
+        if (chunkIdx === allowedChunkForAttempt) {
+          const slice = payload.subarray(start, end + 1);
+          return new Response(slice, {
+            status: 206,
+            headers: {
+              'content-length': String(slice.byteLength),
+              'content-range': `bytes ${start}-${end}/${payload.byteLength}`,
+            },
+          });
+        }
+
+        // Wait for the allowed chunk of this attempt to finish writing before failing fast via RedirectValidationError
+        if (attempt === 1) {
+          await waitForByteOnDisk(partPath, CHUNK_SIZE - 1, payload[CHUNK_SIZE - 1]!, init?.signal);
+        } else if (attempt === 2) {
+          await waitForByteOnDisk(partPath, 2 * CHUNK_SIZE - 1, payload[2 * CHUNK_SIZE - 1]!, init?.signal);
+        }
+        return new Response(null, {
+          status: 302,
+          headers: { location: 'http://127.0.0.1/disallowed-drop' },
+        });
+      }
+      return new Response(null, { status: 404 });
+    };
+
+    const mgr = new RuntimeBootstrapManager({
+      driver: makeDriver(),
+      cacheDir: dirSuccess,
+      manifestUrl,
+      fetchFn: fakeFetch,
+      checkRemoteFreshness: true,
+    });
+
+    const boot = await mgr.start();
+    assert.equal(boot.phase, 'ready');
+    await mgr.waitForBackgroundUpdate();
+
+    const snap = mgr.getSnapshot();
+    assert.equal(headCount, 3, 'Expected 3 parallel download attempts (auto-resuming on attempts 2 and 3)');
+    assert.equal(snap.backgroundUpdateStatus, 'staged');
+    assert.equal(snap.stagedUpdateReady, true);
+    assert.equal(snap.stagedUpdateVersion, '1.2.0');
+    assert.equal(snap.stagedUpdateSha256, sha);
+    assert.equal(
+      requestedChunksByAttempt.get(2)?.includes(0),
+      false,
+      'Attempt 2 must not re-fetch already completed chunk 0',
+    );
+    assert.deepEqual(
+      requestedChunksByAttempt.get(3),
+      [2],
+      'Attempt 3 must only fetch remaining chunk 2',
+    );
+    const stagedPath = join(dirSuccess, 'hi0-runtime_v1-arm64.staged.tar');
+    assert.equal(existsSync(stagedPath), true);
+    assert.equal(Buffer.compare(readFileSync(stagedPath), payload), 0);
+  } finally {
+    rmSync(dirSuccess, { recursive: true, force: true });
+  }
+
+  // Scenario 2: Attempt 1 completes chunk 0, Attempt 2 completes 0 new chunks -> must stop without Attempt 3.
+  const dirStall = mkdtempSync(join(tmpdir(), 'hi0-bs-bg-parallel-stall-'));
+  try {
+    const partPath = join(dirStall, 'hi0-runtime_v1-arm64.staged.tar.part');
+    let headCount = 0;
+
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url === manifestUrl) {
+        return new Response(
+          JSON.stringify({
+            image: 'hi0-runtime:v1',
+            arch: 'arm64',
+            format: 'oci',
+            version: '1.2.0',
+            url: archiveUrl,
+            sizeBytes: payload.byteLength,
+            sha256: sha,
+            compression: 'none',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url === archiveUrl) {
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (method === 'HEAD') {
+          headCount += 1;
+          return new Response(null, {
+            status: 200,
+            headers: {
+              'accept-ranges': 'bytes',
+              'content-length': String(payload.byteLength),
+            },
+          });
+        }
+        const headers = init?.headers as Record<string, string> | undefined;
+        const range = headers?.Range ?? headers?.range ?? '';
+        const match = range.match(/^bytes=(\d+)-(\d+)$/);
+        assert.ok(match, `Expected Range header, got: ${range}`);
+        const start = Number(match[1]);
+        const end = Number(match[2]);
+        const chunkIdx = Math.floor(start / CHUNK_SIZE);
+
+        if (headCount === 1 && chunkIdx === 0) {
+          const slice = payload.subarray(start, end + 1);
+          return new Response(slice, {
+            status: 206,
+            headers: {
+              'content-length': String(slice.byteLength),
+              'content-range': `bytes ${start}-${end}/${payload.byteLength}`,
+            },
+          });
+        }
+
+        if (headCount === 1) {
+          await waitForByteOnDisk(partPath, CHUNK_SIZE - 1, payload[CHUNK_SIZE - 1]!, init?.signal);
+        }
+        return new Response(null, {
+          status: 302,
+          headers: { location: 'http://127.0.0.1/disallowed-drop' },
+        });
+      }
+      return new Response(null, { status: 404 });
+    };
+
+    const mgr = new RuntimeBootstrapManager({
+      driver: makeDriver(),
+      cacheDir: dirStall,
+      manifestUrl,
+      fetchFn: fakeFetch,
+      checkRemoteFreshness: true,
+    });
+
+    const boot = await mgr.start();
+    assert.equal(boot.phase, 'ready');
+    await mgr.waitForBackgroundUpdate();
+
+    const snap = mgr.getSnapshot();
+    assert.equal(headCount, 2, 'Must stop retrying after attempt 2 makes zero chunk progress');
+    assert.equal(snap.backgroundUpdateStatus, 'error');
+    assert.equal(snap.stagedUpdateReady, false);
+  } finally {
+    rmSync(dirStall, { recursive: true, force: true });
+  }
+});
