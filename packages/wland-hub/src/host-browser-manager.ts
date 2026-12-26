@@ -2801,6 +2801,9 @@ export class HostBrowserManager {
 
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline && this.isRunning()) {
+      if (this.closingTargets.has(targetId)) {
+        throw new Error(`Browser tab ${targetId} not found`);
+      }
       const sid = this.targetToSession.get(targetId);
       if (sid) {
         const ready = this.sessionReady.get(sid);
@@ -2808,6 +2811,10 @@ export class HostBrowserManager {
         return sid;
       }
       await new Promise((r) => setTimeout(r, 20));
+    }
+
+    if (this.closingTargets.has(targetId)) {
+      throw new Error(`Browser tab ${targetId} not found`);
     }
 
     // Fallback: explicitly attach if auto-attach raced
@@ -2848,11 +2855,66 @@ export class HostBrowserManager {
     return undefined;
   }
 
-  private async resolveActiveOrTargetSession(
-    targetId?: string,
+  private normalizeExplicitTargetId(targetId?: string): string {
+    return typeof targetId === 'string' ? targetId.trim() : '';
+  }
+
+  private async ensureExplicitTargetTracked(
+    targetId: string,
+    timeoutMs?: number,
+  ): Promise<void> {
+    if (this.closingTargets.has(targetId) || this.offscreenProbeTargets.has(targetId)) {
+      throw new Error(`Browser tab ${targetId} not found`);
+    }
+    if (!this.tabs.has(targetId)) {
+      await this.reconcileAndListTabs(undefined, {
+        timeoutMs,
+        refreshHistory: false,
+      });
+    }
+    if (
+      this.closingTargets.has(targetId) ||
+      this.offscreenProbeTargets.has(targetId) ||
+      !this.tabs.has(targetId)
+    ) {
+      throw new Error(`Browser tab ${targetId} not found`);
+    }
+  }
+
+  private async resolveExplicitTargetSession(
+    targetId: string,
     timeoutMs?: number,
   ): Promise<{ targetId: string; sessionId: string }> {
-    let tid = targetId && targetId.trim() ? targetId.trim() : this.activeTabId;
+    const normalizedTimeoutMs = this.normalizeOptionalTimeoutMs(timeoutMs);
+    const deadlineAt =
+      normalizedTimeoutMs !== undefined ? Date.now() + normalizedTimeoutMs : undefined;
+    const remainingBudgetMs = (): number | undefined => {
+      if (deadlineAt === undefined) return undefined;
+      return Math.max(1, deadlineAt - Date.now());
+    };
+
+    await this.ensureExplicitTargetTracked(targetId, remainingBudgetMs());
+    if (deadlineAt !== undefined && Date.now() >= deadlineAt) {
+      throw new Error(`CDP command timed out after ${normalizedTimeoutMs}ms: resolveTarget`);
+    }
+    const sessionId = await this.waitForTargetSession(targetId, remainingBudgetMs());
+    if (
+      this.closingTargets.has(targetId) ||
+      this.offscreenProbeTargets.has(targetId) ||
+      !this.tabs.has(targetId)
+    ) {
+      throw new Error(`Browser tab ${targetId} not found`);
+    }
+    if (deadlineAt === undefined || Date.now() < deadlineAt) {
+      await this.syncTabViewportIfStale(targetId, sessionId, remainingBudgetMs());
+    }
+    return { targetId, sessionId };
+  }
+
+  private async resolveImplicitActiveSession(
+    timeoutMs?: number,
+  ): Promise<{ targetId: string; sessionId: string }> {
+    let tid = this.activeTabId;
     if (!tid || !this.tabs.has(tid)) {
       tid = (this.tabs.keys().next().value as string | undefined) ?? null;
     }
@@ -2872,6 +2934,17 @@ export class HostBrowserManager {
     const sessionId = await this.waitForTargetSession(tid, timeoutMs);
     await this.syncTabViewportIfStale(tid, sessionId, timeoutMs);
     return { targetId: tid, sessionId };
+  }
+
+  private async resolveActiveOrTargetSession(
+    targetId?: string,
+    timeoutMs?: number,
+  ): Promise<{ targetId: string; sessionId: string }> {
+    const explicitTargetId = this.normalizeExplicitTargetId(targetId);
+    if (explicitTargetId) {
+      return this.resolveExplicitTargetSession(explicitTargetId, timeoutMs);
+    }
+    return this.resolveImplicitActiveSession(timeoutMs);
   }
 
   private markTabHistoryDirty(tab: TrackedTab): void {
@@ -3074,7 +3147,8 @@ export class HostBrowserManager {
     try {
       await this.ensureStarted();
       this.touchActivity();
-      if (!targetId && isBrowserScopeMethod(method)) {
+      const explicitTargetId = this.normalizeExplicitTargetId(targetId);
+      if (!explicitTargetId && isBrowserScopeMethod(method)) {
         const result = (await this.sendRaw(method, params, undefined, remainingBudgetMs())) as T;
         return { ok: true, targetId: null, sessionId: null, result };
       }
@@ -3106,6 +3180,15 @@ export class HostBrowserManager {
     options?: CdpCallOptions,
   ): Promise<CdpBatchResult> {
     const timeoutMs = this.normalizeOptionalTimeoutMs(options?.timeoutMs);
+    const deadlineAt = timeoutMs !== undefined ? Date.now() + timeoutMs : undefined;
+    const remainingBudgetMs = (): number | undefined => {
+      if (deadlineAt === undefined) return undefined;
+      const rem = deadlineAt - Date.now();
+      if (rem <= 0) {
+        throw new Error(`CDP batch timed out after ${timeoutMs}ms`);
+      }
+      return rem;
+    };
     for (const cmd of commands) {
       const check = validateHostBrowserCdpCommand(cmd.method, cmd.params, {
         isAllowedLoopbackUrl: this.isAllowedLoopbackUrl,
@@ -3121,11 +3204,12 @@ export class HostBrowserManager {
     try {
       await this.ensureStarted();
       this.touchActivity();
-      const resolved = await this.resolveActiveOrTargetSession(targetId, timeoutMs);
+      const explicitTargetId = this.normalizeExplicitTargetId(targetId);
+      const resolved = await this.resolveActiveOrTargetSession(targetId, remainingBudgetMs());
       const planned = commands.map((cmd) => ({
         cmd,
         sessionForCmd:
-          !targetId && isBrowserScopeMethod(cmd.method) ? undefined : resolved.sessionId,
+          !explicitTargetId && isBrowserScopeMethod(cmd.method) ? undefined : resolved.sessionId,
       }));
       const hasMixedSessions =
         planned.length > 1 &&
@@ -3134,11 +3218,14 @@ export class HostBrowserManager {
       if (hasMixedSessions) {
         results = [];
         for (const { cmd, sessionForCmd } of planned) {
-          results.push(await this.sendRaw(cmd.method, cmd.params, sessionForCmd, timeoutMs));
+          results.push(
+            await this.sendRaw(cmd.method, cmd.params, sessionForCmd, remainingBudgetMs()),
+          );
         }
       } else {
+        const batchBudgetMs = remainingBudgetMs();
         const pending = planned.map(({ cmd, sessionForCmd }) =>
-          this.sendRaw(cmd.method, cmd.params, sessionForCmd, timeoutMs),
+          this.sendRaw(cmd.method, cmd.params, sessionForCmd, batchBudgetMs),
         );
         results = await Promise.all(pending);
       }
@@ -3170,6 +3257,7 @@ export class HostBrowserManager {
 
   private async reconcileAndListTabs(
     prefetchedTargets?: CdpTarget[],
+    options?: { timeoutMs?: number; refreshHistory?: boolean },
   ): Promise<HostBrowserTabsResponse> {
     if (!this.isRunning()) {
       return {
@@ -3182,9 +3270,9 @@ export class HostBrowserManager {
 
     // Reconcile metadata & dirty history flags against live targets
     try {
-      const liveTargets = (prefetchedTargets ?? (await this.fetchLiveCdpTargets())).filter(
-        (t) => !this.closingTargets.has(t.targetId),
-      );
+      const liveTargets = (
+        prefetchedTargets ?? (await this.fetchLiveCdpTargets(options?.timeoutMs))
+      ).filter((t) => !this.closingTargets.has(t.targetId));
       const liveIds = new Set(liveTargets.map((t) => t.targetId));
       for (const tid of [...this.tabs.keys()]) {
         if (!liveIds.has(tid)) {
@@ -3215,11 +3303,13 @@ export class HostBrowserManager {
       if (this.activeTabId && !this.tabs.has(this.activeTabId)) {
         this.activeTabId = (this.tabs.keys().next().value as string | undefined) ?? null;
       }
-      const tabsToRefresh = [...this.tabs.entries()]
-        .filter(([tid, tab]) => tab.historyDirty || this.tabHistoryRefreshInFlight.has(tid))
-        .map(([tid]) => tid);
-      if (tabsToRefresh.length > 0) {
-        await Promise.all(tabsToRefresh.map((tid) => this.refreshTabHistoryFlags(tid)));
+      if (options?.refreshHistory !== false) {
+        const tabsToRefresh = [...this.tabs.entries()]
+          .filter(([tid, tab]) => tab.historyDirty || this.tabHistoryRefreshInFlight.has(tid))
+          .map(([tid]) => tid);
+        if (tabsToRefresh.length > 0) {
+          await Promise.all(tabsToRefresh.map((tid) => this.refreshTabHistoryFlags(tid)));
+        }
       }
     } catch {
       // Use cached state if reconciling races with close
@@ -3502,26 +3592,42 @@ export class HostBrowserManager {
       };
     }
 
+    const explicitTargetId = this.normalizeExplicitTargetId(targetId);
     if (!this.isRunning()) {
-      if (targetId) {
+      if (explicitTargetId) {
         return {
           ok: false,
           backend: 'host-cdp',
-          tabId: targetId,
+          tabId: explicitTargetId,
           error: 'Host browser is not running',
         };
       }
       await this.ensureStarted();
     }
 
-    const resolvedTid = targetId && this.tabs.has(targetId) ? targetId : this.activeTabId;
-    if (!resolvedTid || !this.tabs.has(resolvedTid)) {
-      return {
-        ok: false,
-        backend: 'host-cdp',
-        tabId: targetId,
-        error: `Browser tab ${targetId} not found`,
-      };
+    let resolvedTid: string | null;
+    if (explicitTargetId) {
+      try {
+        await this.ensureExplicitTargetTracked(explicitTargetId);
+      } catch (err) {
+        return {
+          ok: false,
+          backend: 'host-cdp',
+          tabId: explicitTargetId,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+      resolvedTid = explicitTargetId;
+    } else {
+      resolvedTid = this.activeTabId;
+      if (!resolvedTid || !this.tabs.has(resolvedTid)) {
+        return {
+          ok: false,
+          backend: 'host-cdp',
+          tabId: targetId,
+          error: `Browser tab ${targetId} not found`,
+        };
+      }
     }
 
     try {
@@ -3578,14 +3684,30 @@ export class HostBrowserManager {
         error: 'Host browser is not running',
       };
     }
-    const resolvedTid = targetId && this.tabs.has(targetId) ? targetId : this.activeTabId;
-    if (!resolvedTid || !this.tabs.has(resolvedTid)) {
-      return {
-        ok: false,
-        backend: 'host-cdp',
-        action,
-        error: `Browser tab ${targetId} not found`,
-      };
+    const explicitTargetId = this.normalizeExplicitTargetId(targetId);
+    let resolvedTid: string | null;
+    if (explicitTargetId) {
+      try {
+        await this.ensureExplicitTargetTracked(explicitTargetId);
+      } catch (err) {
+        return {
+          ok: false,
+          backend: 'host-cdp',
+          action,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+      resolvedTid = explicitTargetId;
+    } else {
+      resolvedTid = this.activeTabId;
+      if (!resolvedTid || !this.tabs.has(resolvedTid)) {
+        return {
+          ok: false,
+          backend: 'host-cdp',
+          action,
+          error: `Browser tab ${targetId} not found`,
+        };
+      }
     }
 
     try {
@@ -4204,13 +4326,25 @@ export class HostBrowserManager {
     failedSessionId: string,
     requestedTargetId?: string,
   ): Promise<{ targetId: string; sessionId: string }> {
-    const existing = this.inputRecoveryInFlight.get(failedTargetId);
+    const explicitTargetId = this.normalizeExplicitTargetId(requestedTargetId);
+    if (
+      explicitTargetId &&
+      (this.closingTargets.has(explicitTargetId) ||
+        this.offscreenProbeTargets.has(explicitTargetId))
+    ) {
+      return Promise.reject(new Error(`Browser tab ${explicitTargetId} not found`));
+    }
+
+    const recoveryKey = explicitTargetId ? `explicit:${explicitTargetId}` : failedTargetId;
+    const existing = this.inputRecoveryInFlight.get(recoveryKey);
     if (existing) {
       return existing;
     }
     const currentSid = this.targetToSession.get(failedTargetId);
     if (currentSid && currentSid !== failedSessionId) {
-      return this.resolveActiveOrTargetSession(requestedTargetId);
+      return explicitTargetId
+        ? this.resolveExplicitTargetSession(explicitTargetId)
+        : this.resolveImplicitActiveSession();
     }
     const recovery = (async () => {
       if (this.targetToSession.get(failedTargetId) === failedSessionId) {
@@ -4218,13 +4352,32 @@ export class HostBrowserManager {
       }
       this.sessionToTarget.delete(failedSessionId);
       this.sessionReady.delete(failedSessionId);
-      return await this.resolveActiveOrTargetSession(requestedTargetId);
+      if (explicitTargetId) {
+        await this.reconcileAndListTabs(undefined, { refreshHistory: false });
+        if (
+          this.closingTargets.has(explicitTargetId) ||
+          this.offscreenProbeTargets.has(explicitTargetId) ||
+          !this.tabs.has(explicitTargetId)
+        ) {
+          throw new Error(`Browser tab ${explicitTargetId} not found`);
+        }
+        const recovered = await this.resolveExplicitTargetSession(explicitTargetId);
+        if (
+          recovered.targetId !== explicitTargetId ||
+          this.closingTargets.has(explicitTargetId) ||
+          !this.tabs.has(explicitTargetId)
+        ) {
+          throw new Error(`Browser tab ${explicitTargetId} not found`);
+        }
+        return recovered;
+      }
+      return await this.resolveImplicitActiveSession();
     })().finally(() => {
-      if (this.inputRecoveryInFlight.get(failedTargetId) === recovery) {
-        this.inputRecoveryInFlight.delete(failedTargetId);
+      if (this.inputRecoveryInFlight.get(recoveryKey) === recovery) {
+        this.inputRecoveryInFlight.delete(recoveryKey);
       }
     });
-    this.inputRecoveryInFlight.set(failedTargetId, recovery);
+    this.inputRecoveryInFlight.set(recoveryKey, recovery);
     return recovery;
   }
 
@@ -4233,6 +4386,7 @@ export class HostBrowserManager {
     params: Record<string, unknown>,
     targetId?: string,
   ): Promise<void> {
+    const explicitTargetId = this.normalizeExplicitTargetId(targetId);
     let resolved!: { targetId: string; sessionId: string };
     let sendPromise!: Promise<unknown>;
 
@@ -4240,8 +4394,11 @@ export class HostBrowserManager {
     // inputs preserve strict FIFO wire order and pause while stale-session recovery runs.
     const gate = this.inputSendGate.then(async () => {
       while (true) {
-        const checkTid = targetId && targetId.trim() ? targetId.trim() : this.activeTabId;
-        const pendingRecovery = checkTid ? this.inputRecoveryInFlight.get(checkTid) : undefined;
+        const checkTid = explicitTargetId || this.activeTabId;
+        const pendingRecovery = checkTid
+          ? (this.inputRecoveryInFlight.get(`explicit:${checkTid}`) ??
+            this.inputRecoveryInFlight.get(checkTid))
+          : undefined;
         if (!pendingRecovery) break;
         await pendingRecovery.catch(() => undefined);
       }
@@ -4264,6 +4421,14 @@ export class HostBrowserManager {
         resolved.sessionId,
         targetId,
       );
+      if (
+        explicitTargetId &&
+        (retried.targetId !== explicitTargetId ||
+          this.closingTargets.has(explicitTargetId) ||
+          !this.tabs.has(explicitTargetId))
+      ) {
+        throw new Error(`Browser tab ${explicitTargetId} not found`);
+      }
       await this.sendRaw(method, params, retried.sessionId);
     }
   }
