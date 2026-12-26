@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, type KeyboardEvent, type MouseEvent } from 'react';
 import { Check } from 'lucide-react';
-import { isTrustedPhysicalEvent } from '../agent-island/NeedsYouTray';
+import { isTrustedPhysicalEvent } from '../lib/trusted-event';
 import { normalizeMutationOutcome } from '../lib/hub-mutation';
 import { Alert, Badge, Button, Input } from '../ui';
 import { useI18n } from '../i18n';
@@ -10,11 +10,12 @@ export interface ManagedQuestionCardProps {
   request: ManagedQuestionRequest;
   submitting?: boolean;
   inline?: boolean;
-  onAnswer: (
+  variant?: 'floating' | 'inline' | 'tray';
+  onAnswer?: (
     requestId: string,
     answers: Record<string, string | string[]>,
   ) => void | Promise<unknown>;
-  onDecline: (requestId: string) => void | Promise<unknown>;
+  onDecline?: (requestId: string) => void | Promise<unknown>;
 }
 
 function questionNeedsFreeform(item: ManagedQuestionItem): boolean {
@@ -25,10 +26,13 @@ export function ManagedQuestionCard({
   request,
   submitting = false,
   inline = false,
+  variant,
   onAnswer,
   onDecline,
 }: ManagedQuestionCardProps) {
   const { t } = useI18n();
+  const resolvedVariant = variant ?? (inline ? 'inline' : 'floating');
+  const isTray = resolvedVariant === 'tray';
 
   const [selectedByQ, setSelectedByQ] = useState<Record<string, string[]>>({});
   const [freeformByQ, setFreeformByQ] = useState<Record<string, string>>({});
@@ -36,6 +40,8 @@ export function ManagedQuestionCard({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   useEffect(() => {
+    setSelectedByQ({});
+    setFreeformByQ({});
     setErrorMessage(null);
   }, [request.requestId]);
 
@@ -83,7 +89,7 @@ export function ManagedQuestionCard({
     : answeredCount >= request.questions.length && request.questions.length > 0;
 
   const handleSubmit = async (ev: MouseEvent | KeyboardEvent) => {
-    if (!isTrustedPhysicalEvent(ev) || !canSubmit || isSubmitting) return;
+    if (!isTrustedPhysicalEvent(ev) || !onAnswer || !canSubmit || isSubmitting) return;
     setLocalSubmitting(true);
     setErrorMessage(null);
     const fallbackError = t('managed.question.submitError');
@@ -92,7 +98,10 @@ export function ManagedQuestionCard({
       const outcome = normalizeMutationOutcome(result, fallbackError);
       if (!outcome.ok) {
         setErrorMessage(outcome.error);
+        return;
       }
+      setSelectedByQ({});
+      setFreeformByQ({});
     } catch (err) {
       const msg = err instanceof Error && err.message.trim().length > 0 ? err.message.trim() : '';
       setErrorMessage(msg || fallbackError);
@@ -102,7 +111,7 @@ export function ManagedQuestionCard({
   };
 
   const handleDecline = async (ev: MouseEvent) => {
-    if (!isTrustedPhysicalEvent(ev) || isSubmitting) return;
+    if (!isTrustedPhysicalEvent(ev) || !onDecline || isSubmitting) return;
     setLocalSubmitting(true);
     setErrorMessage(null);
     const fallbackError = t('managed.question.submitError');
@@ -111,7 +120,10 @@ export function ManagedQuestionCard({
       const outcome = normalizeMutationOutcome(result, fallbackError);
       if (!outcome.ok) {
         setErrorMessage(outcome.error);
+        return;
       }
+      setSelectedByQ({});
+      setFreeformByQ({});
     } catch (err) {
       const msg = err instanceof Error && err.message.trim().length > 0 ? err.message.trim() : '';
       setErrorMessage(msg || fallbackError);
@@ -120,28 +132,43 @@ export function ManagedQuestionCard({
     }
   };
 
+  const cardClassName = isTray
+    ? 'hi0-di-decision-card'
+    : resolvedVariant === 'inline'
+      ? 'hi0-mqcard hi0-mqcard--inline'
+      : 'hi0-mqcard';
+
   return (
     <section
-      className={inline ? 'hi0-mqcard hi0-mqcard--inline' : 'hi0-mqcard'}
+      className={cardClassName}
+      data-decision-kind={isTray ? 'question' : undefined}
       aria-label={t('managed.question.cardAria')}
     >
-      <div className="hi0-mqcard__list">
+      <div className={isTray ? 'hi0-di-decision-card__questions' : 'hi0-mqcard__list'}>
         {request.questions.map((q) => {
           const chosen = selectedByQ[q.id] ?? [];
           const showFree = questionNeedsFreeform(q);
           return (
-            <div key={q.id} className="hi0-mqcard__item">
-              <div className="hi0-mqcard__qhead">
+            <div key={q.id} className={isTray ? 'hi0-di-decision-card__qitem' : 'hi0-mqcard__item'}>
+              <div className={isTray ? 'hi0-di-decision-card__qhead' : 'hi0-mqcard__qhead'}>
                 {q.header ? (
-                  <Badge size="sm" tone="info">
+                  <Badge size="sm" tone={isTray ? 'warning' : 'info'}>
                     {q.header}
                   </Badge>
                 ) : null}
-                <p className="hi0-mqcard__question">{q.question}</p>
+                {isTray ? (
+                  <span className="hi0-di-decision-card__qtext">{q.question}</span>
+                ) : (
+                  <p className="hi0-mqcard__question">{q.question}</p>
+                )}
               </div>
 
               {q.options && q.options.length > 0 ? (
-                <div className="hi0-mqcard__options" role="group" aria-label={q.question}>
+                <div
+                  className={isTray ? 'hi0-di-decision-card__opts' : 'hi0-mqcard__options'}
+                  role="group"
+                  aria-label={q.question}
+                >
                   {q.options.map((opt) => {
                     const value = opt.label || opt.id;
                     const active = chosen.includes(value);
@@ -197,11 +224,12 @@ export function ManagedQuestionCard({
         />
       ) : null}
 
-      <div className="hi0-mqcard__footer">
+      <div className={isTray ? 'hi0-di-decision-card__actions' : 'hi0-mqcard__footer'}>
         <Button
           size="sm"
           variant="ghost"
           disabled={isSubmitting}
+          data-action={isTray ? 'decline-question' : undefined}
           onClick={(ev) => {
             if (!isTrustedPhysicalEvent(ev)) return;
             void handleDecline(ev);
@@ -214,9 +242,10 @@ export function ManagedQuestionCard({
           variant="primary"
           loading={isSubmitting}
           disabled={!canSubmit}
+          data-action={isTray ? 'answer-question' : undefined}
           onClick={(ev) => void handleSubmit(ev)}
         >
-          <Check size={13} aria-hidden="true" />
+          <Check size={isTray ? 12 : 13} aria-hidden="true" />
           <span>{t('managed.question.submit')}</span>
         </Button>
       </div>

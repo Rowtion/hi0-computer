@@ -360,7 +360,7 @@ test('custom-html desktop widgets enforce strict CSP, referrerPolicy=no-referrer
     resolve(consoleRoot, 'src/managed-agent/ManagedQuestionCard.tsx'),
     'utf8',
   );
-  assert.match(qCardSrc, /import\s*\{\s*isTrustedPhysicalEvent\s*\}\s*from '\.\.\/agent-island\/NeedsYouTray'/);
+  assert.match(qCardSrc, /import\s*\{\s*isTrustedPhysicalEvent\s*\}\s*from '\.\.\/lib\/trusted-event'/);
   const guardMatches = qCardSrc.match(/isTrustedPhysicalEvent\(/g) ?? [];
   assert.ok(
     guardMatches.length >= 4,

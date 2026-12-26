@@ -312,8 +312,11 @@ test('ConnectorsSettingsSection, AgentActivityDrawer, NeedsYouTray, ManagedQuest
     'utf8',
   );
   assert.match(traySrc, /normalizeMutationOutcome/);
-  assert.match(traySrc, /if \(!outcome\.ok\) \{\s*setQuestionError\(outcome\.error\);\s*return;\s*\}/);
-  assert.match(traySrc, /<Alert[\s\S]*?title=\{questionError\}/);
+  assert.match(traySrc, /<ManagedQuestionCard[\s\S]*?variant="tray"/);
+  assert.doesNotMatch(
+    traySrc,
+    /\b(?:questionNeedsFreeform|toggleOption|resolvedAnswers|canSubmitQuestion|submitQuestionTrusted)\b/,
+  );
   assert.match(traySrc, /<Alert[\s\S]*?title=\{cardError\}/);
   assert.match(traySrc, /isTrustedPhysicalEvent\(ev\)/);
 
@@ -322,6 +325,8 @@ test('ConnectorsSettingsSection, AgentActivityDrawer, NeedsYouTray, ManagedQuest
     'utf8',
   );
   assert.match(qCardSrc, /normalizeMutationOutcome/);
+  assert.match(qCardSrc, /if \(!outcome\.ok\) \{\s*setErrorMessage\(outcome\.error\);\s*return;\s*\}/);
+  assert.match(qCardSrc, /setSelectedByQ\(\{\}\);\s*setFreeformByQ\(\{\}\);/);
   assert.match(qCardSrc, /<Alert[\s\S]*?title=\{errorMessage\}/);
 
   const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
