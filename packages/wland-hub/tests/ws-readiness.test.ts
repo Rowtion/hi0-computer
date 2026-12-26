@@ -5,7 +5,11 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { WebSocket } from 'ws';
 import { DockerVmDriver } from '../src/docker-vm-driver.ts';
-import { RuntimeBootstrapManager, type RuntimeBootstrapDriver } from '../src/runtime-bootstrap.ts';
+import {
+  RuntimeBootstrapManager,
+  type RuntimeBootstrapDriver,
+  type RuntimeBootstrapSnapshot,
+} from '../src/runtime-bootstrap.ts';
 import { createHubServer, type VmController } from '../src/server.ts';
 import { type VmStatus } from '../src/vm-driver.ts';
 
@@ -337,6 +341,130 @@ test('Hub /ws/control sends initial runtime.readiness snapshot, broadcasts dedup
   } finally {
     await hub.close();
     assert.equal(vmListeners.size, 0, 'Hub close should unsubscribe VM status listener');
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Hub /ws/control broadcasts runtime.readiness when stagedUpdateReady and stagedUpdateVersion change', async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'hi0-ws-staged-update-'));
+  const bootstrapListeners = new Set<(snap: RuntimeBootstrapSnapshot) => void>();
+
+  let currentBootstrapSnap: RuntimeBootstrapSnapshot = {
+    phase: 'ready',
+    ready: true,
+    image: 'hi0-runtime:v1',
+    hostPlatform: 'linux',
+    hostArch: 'x64',
+    runtimeEngine: 'docker',
+    runtimeImageFormat: 'oci',
+    guestArch: 'amd64',
+    needsReboot: false,
+    containerCliInstalled: true,
+    imagePresent: true,
+    downloadedBytes: 0,
+    totalBytes: 0,
+    percent: 100,
+    speedBps: 0,
+    etaSec: null,
+    sourceUrl: null,
+    containerDownloadUrl: 'https://example.invalid',
+    error: null,
+    errorCode: null,
+    canRetry: false,
+    backgroundUpdateStatus: 'idle',
+    stagedUpdateReady: false,
+    stagedUpdateVersion: null,
+    stagedUpdateSha256: null,
+    updatedAt: Date.now(),
+  };
+
+  const emitBootstrap = (patch: Partial<RuntimeBootstrapSnapshot>) => {
+    currentBootstrapSnap = {
+      ...currentBootstrapSnap,
+      ...patch,
+      updatedAt: Date.now(),
+    };
+    for (const listener of bootstrapListeners) {
+      listener(currentBootstrapSnap);
+    }
+  };
+
+  const mockBootstrap = {
+    getSnapshot: () => currentBootstrapSnap,
+    subscribe: (listener: (snap: RuntimeBootstrapSnapshot) => void) => {
+      bootstrapListeners.add(listener);
+      return () => {
+        bootstrapListeners.delete(listener);
+      };
+    },
+    start: async () => currentBootstrapSnap,
+  } as unknown as RuntimeBootstrapManager;
+
+  const hub = await createHubServer({
+    port: 0,
+    workspaceDir: tmpDir,
+    baseDataDir: tmpDir,
+    bootstrap: mockBootstrap,
+  });
+
+  try {
+    const conn = await connectWs(
+      `ws://127.0.0.1:${hub.port}/ws/control?sessionToken=${encodeURIComponent(hub.sessionToken)}`,
+      { Origin: hub.url },
+    );
+
+    try {
+      const first = await conn.nextJson();
+      assert.equal(first.type, 'session.state');
+
+      const initialReadiness = await conn.nextJson();
+      assert.equal(initialReadiness.type, 'runtime.readiness');
+      assert.equal((initialReadiness.bootstrap as Record<string, unknown>).stagedUpdateReady, false);
+      assert.equal((initialReadiness.bootstrap as Record<string, unknown>).stagedUpdateVersion, null);
+
+      const stagedPromise = conn.nextJson(
+        (m) =>
+          m.type === 'runtime.readiness' &&
+          (m.bootstrap as Record<string, unknown> | undefined)?.stagedUpdateReady === true,
+      );
+      emitBootstrap({
+        backgroundUpdateStatus: 'staged',
+        stagedUpdateReady: true,
+        stagedUpdateVersion: '0.4.1',
+      });
+      const stagedEvent = await stagedPromise;
+      assert.equal((stagedEvent.bootstrap as Record<string, unknown>).stagedUpdateReady, true);
+      assert.equal((stagedEvent.bootstrap as Record<string, unknown>).stagedUpdateVersion, '0.4.1');
+
+      // Deduplication: emitting identical staged state must not send a duplicate event
+      const countBeforeDup = conn.messages.length;
+      emitBootstrap({
+        backgroundUpdateStatus: 'staged',
+        stagedUpdateReady: true,
+        stagedUpdateVersion: '0.4.1',
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(conn.messages.length, countBeforeDup);
+
+      // Clearing staged update after restart broadcasts stagedUpdateReady: false
+      const clearedPromise = conn.nextJson(
+        (m) =>
+          m.type === 'runtime.readiness' &&
+          (m.bootstrap as Record<string, unknown> | undefined)?.stagedUpdateReady === false,
+      );
+      emitBootstrap({
+        backgroundUpdateStatus: 'up_to_date',
+        stagedUpdateReady: false,
+        stagedUpdateVersion: null,
+      });
+      const clearedEvent = await clearedPromise;
+      assert.equal((clearedEvent.bootstrap as Record<string, unknown>).stagedUpdateReady, false);
+      assert.equal((clearedEvent.bootstrap as Record<string, unknown>).stagedUpdateVersion, null);
+    } finally {
+      conn.close();
+    }
+  } finally {
+    await hub.close();
     rmSync(tmpDir, { recursive: true, force: true });
   }
 });

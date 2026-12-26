@@ -266,3 +266,51 @@ test('fresh HTTP /api/status started after push reconciles waylandReady back to 
     }
   }
 });
+
+test('hub-status-store stores stagedUpdateReady and stagedUpdateVersion from WS readiness and GET /api/status', () => {
+  resetStoreBaseline();
+  assert.equal(getHubStatusSnapshot().stagedUpdateReady, false);
+  assert.equal(getHubStatusSnapshot().stagedUpdateVersion, null);
+
+  applyHubStatusPayload({
+    ok: true,
+    bootstrap: {
+      phase: 'ready',
+      ready: true,
+      stagedUpdateReady: true,
+      stagedUpdateVersion: '0.4.1',
+    },
+  });
+  assert.equal(getHubStatusSnapshot().stagedUpdateReady, true);
+  assert.equal(getHubStatusSnapshot().stagedUpdateVersion, '0.4.1');
+
+  applyHubReadinessPatch({
+    bootstrap: {
+      phase: 'ready',
+      ready: true,
+      percent: 100,
+      needsReboot: false,
+      error: null,
+      errorCode: null,
+      stagedUpdateReady: true,
+      stagedUpdateVersion: '0.4.2',
+    },
+  });
+  assert.equal(getHubStatusSnapshot().stagedUpdateReady, true);
+  assert.equal(getHubStatusSnapshot().stagedUpdateVersion, '0.4.2');
+
+  applyHubReadinessPatch({
+    bootstrap: {
+      phase: 'ready',
+      ready: true,
+      percent: 100,
+      needsReboot: false,
+      error: null,
+      errorCode: null,
+      stagedUpdateReady: false,
+      stagedUpdateVersion: null,
+    },
+  });
+  assert.equal(getHubStatusSnapshot().stagedUpdateReady, false);
+  assert.equal(getHubStatusSnapshot().stagedUpdateVersion, null);
+});

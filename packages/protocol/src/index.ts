@@ -251,6 +251,8 @@ export interface RuntimeBootstrapReadiness {
   needsReboot: boolean;
   error: string | null;
   errorCode: string | null;
+  stagedUpdateReady?: boolean;
+  stagedUpdateVersion?: string | null;
 }
 
 export type HubServerEvent =

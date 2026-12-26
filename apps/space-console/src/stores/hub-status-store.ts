@@ -60,6 +60,8 @@ export interface HubStatusPayload {
     error?: string | null;
     errorCode?: string | null;
     containerDownloadUrl?: string;
+    stagedUpdateReady?: boolean;
+    stagedUpdateVersion?: string | null;
   };
   egressMode?: NetworkEgressMode;
 }
@@ -84,6 +86,9 @@ export interface HubStatusSnapshot {
   bootstrapIssue: StageBootstrapIssue | null;
   needsOnboardingReset: boolean;
   recentLaunchIssues: readonly LaunchCompatibilityIssue[];
+  stagedUpdateReady: boolean;
+  stagedUpdateVersion: string | null;
+  restartingRuntimeUpdate: boolean;
 }
 
 export interface HubStatusAppSlice {
@@ -104,6 +109,9 @@ export interface HubStatusAppSlice {
   bootstrapIssue: StageBootstrapIssue | null;
   needsOnboardingReset: boolean;
   recentLaunchIssues: readonly LaunchCompatibilityIssue[];
+  stagedUpdateReady: boolean;
+  stagedUpdateVersion: string | null;
+  restartingRuntimeUpdate: boolean;
 }
 
 const ACTIVE_BOOTSTRAP_PHASES = new Set([
@@ -153,6 +161,9 @@ let snapshot: HubStatusSnapshot = {
   bootstrapIssue: null,
   needsOnboardingReset: false,
   recentLaunchIssues: [],
+  stagedUpdateReady: false,
+  stagedUpdateVersion: null,
+  restartingRuntimeUpdate: false,
 };
 
 let appSliceSnapshot: HubStatusAppSlice = {
@@ -173,6 +184,9 @@ let appSliceSnapshot: HubStatusAppSlice = {
   bootstrapIssue: snapshot.bootstrapIssue,
   needsOnboardingReset: snapshot.needsOnboardingReset,
   recentLaunchIssues: snapshot.recentLaunchIssues,
+  stagedUpdateReady: snapshot.stagedUpdateReady,
+  stagedUpdateVersion: snapshot.stagedUpdateVersion,
+  restartingRuntimeUpdate: snapshot.restartingRuntimeUpdate,
 };
 
 function syncAppSliceSnapshot(): void {
@@ -193,7 +207,10 @@ function syncAppSliceSnapshot(): void {
     appSliceSnapshot.apps === snapshot.apps &&
     appSliceSnapshot.bootstrapIssue === snapshot.bootstrapIssue &&
     appSliceSnapshot.needsOnboardingReset === snapshot.needsOnboardingReset &&
-    appSliceSnapshot.recentLaunchIssues === snapshot.recentLaunchIssues
+    appSliceSnapshot.recentLaunchIssues === snapshot.recentLaunchIssues &&
+    appSliceSnapshot.stagedUpdateReady === snapshot.stagedUpdateReady &&
+    appSliceSnapshot.stagedUpdateVersion === snapshot.stagedUpdateVersion &&
+    appSliceSnapshot.restartingRuntimeUpdate === snapshot.restartingRuntimeUpdate
   ) {
     return;
   }
@@ -215,6 +232,9 @@ function syncAppSliceSnapshot(): void {
     bootstrapIssue: snapshot.bootstrapIssue,
     needsOnboardingReset: snapshot.needsOnboardingReset,
     recentLaunchIssues: snapshot.recentLaunchIssues,
+    stagedUpdateReady: snapshot.stagedUpdateReady,
+    stagedUpdateVersion: snapshot.stagedUpdateVersion,
+    restartingRuntimeUpdate: snapshot.restartingRuntimeUpdate,
   };
 }
 
@@ -360,6 +380,16 @@ export function setHubBootstrapIssue(issue: StageBootstrapIssue | null): void {
   emit();
 }
 
+function normalizeStagedUpdateVersion(raw: unknown): string | null {
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : null;
+}
+
+export function setHubRestartingRuntimeUpdate(restarting: boolean): void {
+  if (snapshot.restartingRuntimeUpdate === restarting) return;
+  snapshot = { ...snapshot, restartingRuntimeUpdate: restarting };
+  emit();
+}
+
 export function setHubApps(nextApps: GuestAppInfo[]): void {
   if (shallowEqualApps(snapshot.apps, nextApps)) return;
   snapshot = { ...snapshot, apps: nextApps };
@@ -427,6 +457,16 @@ export function applyHubReadinessPatch(patch: {
         ? patch.bootstrap.phase
         : null
       : snapshot.bootstrapPhase;
+  const nextStagedUpdateReady =
+    patch.bootstrap?.stagedUpdateReady !== undefined
+      ? Boolean(patch.bootstrap.stagedUpdateReady)
+      : snapshot.stagedUpdateReady;
+  const nextStagedUpdateVersion =
+    patch.bootstrap?.stagedUpdateVersion !== undefined
+      ? normalizeStagedUpdateVersion(patch.bootstrap.stagedUpdateVersion)
+      : patch.bootstrap?.stagedUpdateReady === false
+        ? null
+        : snapshot.stagedUpdateVersion;
 
   let rawIssue: StageBootstrapIssue | null = snapshot.bootstrapIssue;
   if (nextWaylandReady) {
@@ -458,7 +498,9 @@ export function applyHubReadinessPatch(patch: {
     snapshot.waylandReady !== nextWaylandReady ||
     snapshot.vmLifecycleState !== nextVmLifecycleState ||
     snapshot.bootstrapPhase !== nextBootstrapPhase ||
-    snapshot.bootstrapIssue !== nextBootstrapIssue;
+    snapshot.bootstrapIssue !== nextBootstrapIssue ||
+    snapshot.stagedUpdateReady !== nextStagedUpdateReady ||
+    snapshot.stagedUpdateVersion !== nextStagedUpdateVersion;
 
   if (changed) {
     snapshot = {
@@ -468,6 +510,8 @@ export function applyHubReadinessPatch(patch: {
       vmLifecycleState: nextVmLifecycleState,
       bootstrapPhase: nextBootstrapPhase,
       bootstrapIssue: nextBootstrapIssue,
+      stagedUpdateReady: nextStagedUpdateReady,
+      stagedUpdateVersion: nextStagedUpdateVersion,
     };
     emit();
   }
@@ -529,6 +573,22 @@ export function applyHubStatusPayload(
         ? data.bootstrap.phase
         : null
       : snapshot.bootstrapPhase;
+  const nextStagedUpdateReady = preservePushedReadiness
+    ? snapshot.stagedUpdateReady
+    : data.bootstrap !== undefined
+      ? data.bootstrap.stagedUpdateReady !== undefined
+        ? Boolean(data.bootstrap.stagedUpdateReady)
+        : false
+      : snapshot.stagedUpdateReady;
+  const nextStagedUpdateVersion = preservePushedReadiness
+    ? snapshot.stagedUpdateVersion
+    : data.bootstrap !== undefined
+      ? data.bootstrap.stagedUpdateVersion !== undefined
+        ? normalizeStagedUpdateVersion(data.bootstrap.stagedUpdateVersion)
+        : nextStagedUpdateReady
+          ? snapshot.stagedUpdateVersion
+          : null
+      : snapshot.stagedUpdateVersion;
   const nextWorkspaceDir =
     typeof vm?.workspaceDir === 'string' && vm.workspaceDir ? vm.workspaceDir : snapshot.workspaceDir;
   const nextFirewallActive =
@@ -615,7 +675,9 @@ export function applyHubStatusPayload(
     snapshot.apps !== nextApps ||
     snapshot.bootstrapIssue !== nextBootstrapIssue ||
     snapshot.needsOnboardingReset !== nextNeedsOnboardingReset ||
-    snapshot.recentLaunchIssues !== nextLaunchIssues;
+    snapshot.recentLaunchIssues !== nextLaunchIssues ||
+    snapshot.stagedUpdateReady !== nextStagedUpdateReady ||
+    snapshot.stagedUpdateVersion !== nextStagedUpdateVersion;
 
   if (!changed) return;
 
@@ -639,6 +701,9 @@ export function applyHubStatusPayload(
     bootstrapIssue: nextBootstrapIssue,
     needsOnboardingReset: nextNeedsOnboardingReset,
     recentLaunchIssues: nextLaunchIssues,
+    stagedUpdateReady: nextStagedUpdateReady,
+    stagedUpdateVersion: nextStagedUpdateVersion,
+    restartingRuntimeUpdate: snapshot.restartingRuntimeUpdate,
   };
   emit();
 }

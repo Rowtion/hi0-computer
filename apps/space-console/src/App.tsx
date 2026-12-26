@@ -17,6 +17,7 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  Settings,
   Shuffle,
   Trash2,
   X,
@@ -208,10 +209,19 @@ import {
   setHubApps,
   setHubBootstrapIssue,
   setHubControlPatch,
+  setHubRestartingRuntimeUpdate,
   setHubWorkspaceDir,
   useHubStatusAppSlice,
   useHubStatusPollingLifecycle,
 } from './stores/hub-status-store';
+import {
+  computeUpdateBadgeSummary,
+  getStagedUpdateVersionToken,
+  readDismissedStagedUpdateToken,
+  shouldShowStagedRuntimePill,
+  writeDismissedStagedUpdateToken,
+} from './lib/staged-runtime-update';
+import { requestBootstrapStart } from './onboarding/bootstrap-start';
 import { refreshMcpClients, useMcpClientsLease } from './stores/mcp-clients-store';
 import {
   WlandStage,
@@ -393,9 +403,13 @@ export function App() {
   }, []);
   const [updateInfo, setUpdateInfo] = useState<Hi0UpdateInfo | null>(null);
   const updateCheckedOnBootRef = useRef(false);
-  const hasUpdateAvailable = Boolean(
+  const hasAppUpdateAvailable = Boolean(
     updateInfo?.ok && updateInfo.updateAvailable && updateInfo.latestVersion,
   );
+  const [dismissedStagedUpdateToken, setDismissedStagedUpdateToken] = useState<string | null>(() =>
+    readDismissedStagedUpdateToken(),
+  );
+  const restartingStagedRuntimeRef = useRef(false);
 
   const [onboardingGate, setOnboardingGate] = useState<OnboardingGateState>(() => {
     try {
@@ -515,6 +529,61 @@ export function App() {
   const needsOnboardingReset = hubStatus.needsOnboardingReset;
   const recentLaunchIssues = hubStatus.recentLaunchIssues;
   const egressMode = hubStatus.egressMode;
+  const stagedUpdateReady = hubStatus.stagedUpdateReady;
+  const stagedUpdateVersion = hubStatus.stagedUpdateVersion;
+  const restartingRuntimeUpdate = hubStatus.restartingRuntimeUpdate;
+  const updateBadgeSummary = useMemo(
+    () =>
+      computeUpdateBadgeSummary({
+        hasAppUpdate: hasAppUpdateAvailable,
+        appLatestVersion: updateInfo?.latestVersion ?? null,
+        hasStagedRuntimeUpdate: stagedUpdateReady,
+        stagedRuntimeVersion: stagedUpdateVersion,
+      }),
+    [hasAppUpdateAvailable, updateInfo?.latestVersion, stagedUpdateReady, stagedUpdateVersion],
+  );
+  const updateBadgeLabel =
+    updateBadgeSummary.count === 1
+      ? t('dock.settings.updateAvailable')
+      : t('dock.settings.updatesAvailable', { count: updateBadgeSummary.count });
+  const settingsTooltipContent = useMemo(() => {
+    const title = t('catalog.app.settings');
+    if (!updateBadgeSummary.hasAnyUpdate) return title;
+    if (updateBadgeSummary.count > 1) {
+      return `${title} · ${updateBadgeLabel}`;
+    }
+    if (updateBadgeSummary.hasAppUpdate && updateBadgeSummary.appLatestVersion) {
+      return `${title} · v${updateBadgeSummary.appLatestVersion}`;
+    }
+    if (updateBadgeSummary.hasStagedRuntimeUpdate) {
+      return updateBadgeSummary.stagedRuntimeVersion
+        ? `${title} · ${t('desktop.runtimeUpdate.versionShort', { version: updateBadgeSummary.stagedRuntimeVersion })}`
+        : `${title} · ${t('desktop.runtimeUpdate.title')}`;
+    }
+    return `${title} · ${updateBadgeLabel}`;
+  }, [t, updateBadgeLabel, updateBadgeSummary]);
+  const desktopMenuAriaLabel = updateBadgeSummary.hasAnyUpdate
+    ? updateBadgeSummary.count === 1
+      ? t('dock.settings.updateAvailableAria', { title: t('desktop.menu.openAria') })
+      : t('desktop.menu.updatesAvailableAria', {
+          title: t('desktop.menu.openAria'),
+          count: updateBadgeSummary.count,
+        })
+    : t('desktop.menu.openAria');
+  const dockSettingsAriaLabel = updateBadgeSummary.hasAnyUpdate
+    ? updateBadgeSummary.count === 1
+      ? t('dock.settings.updateAvailableAria', { title: t('catalog.app.settings') })
+      : t('dock.settings.updatesAvailableAria', {
+          title: t('catalog.app.settings'),
+          count: updateBadgeSummary.count,
+        })
+    : t('catalog.app.settings');
+
+  const handleDismissStagedRuntimePill = useCallback(() => {
+    const token = getStagedUpdateVersionToken(stagedUpdateVersion);
+    setDismissedStagedUpdateToken(token);
+    writeDismissedStagedUpdateToken(token);
+  }, [stagedUpdateVersion]);
 
   useApprovalsPollingLifecycle({
     enabled: !embedMode,
@@ -2816,6 +2885,19 @@ export function App() {
         items: [
           {
             type: 'item',
+            id: 'open-settings',
+            label: updateBadgeSummary.hasAnyUpdate
+              ? t('desktop.menu.settingsWithUpdate', {
+                  title: t('catalog.app.settings'),
+                  badge: updateBadgeLabel,
+                })
+              : t('catalog.app.settings'),
+            icon: <Settings size={14} aria-hidden="true" />,
+            onSelect: () => openSettingsAt('general'),
+          },
+          { type: 'separator', id: 'sep-desktop-settings' },
+          {
+            type: 'item',
             id: 'wallpaper-next',
             label: t('menu.desktop.nextWallpaper'),
             icon: <Shuffle size={14} aria-hidden="true" />,
@@ -2853,9 +2935,12 @@ export function App() {
       controlState,
       desktopCustom,
       nextRandomWallpaper,
+      openSettingsAt,
       refreshStatus,
       refreshWallpaper,
       t,
+      updateBadgeLabel,
+      updateBadgeSummary.hasAnyUpdate,
     ],
   );
 
@@ -3572,6 +3657,76 @@ export function App() {
   const ambientDynamicIslandHidden = !embedMode && !hasActiveExternalMcpClient;
 
   const { announce } = useLiveAnnouncer();
+
+  const handleRestartStagedRuntime = useCallback(async () => {
+    if (restartingStagedRuntimeRef.current || getHubStatusSnapshot().restartingRuntimeUpdate) {
+      return;
+    }
+    restartingStagedRuntimeRef.current = true;
+    setHubRestartingRuntimeUpdate(true);
+    announce(t('desktop.runtimeUpdate.applying'), { politeness: 'polite' });
+    const result = await requestBootstrapStart(
+      hubFetch,
+      t('desktop.runtimeUpdate.restartFailed'),
+    );
+    if (!result.ok) {
+      restartingStagedRuntimeRef.current = false;
+      setHubRestartingRuntimeUpdate(false);
+      notifyWarning(t('desktop.runtimeUpdate.restartFailed'), result.error);
+      return;
+    }
+    if (result.bootstrap) {
+      applyHubReadinessPatch({
+        bootstrap: {
+          phase: result.bootstrap.phase,
+          ready: Boolean(result.bootstrap.ready),
+          percent:
+            typeof result.bootstrap.percent === 'number' && Number.isFinite(result.bootstrap.percent)
+              ? result.bootstrap.percent
+              : 0,
+          needsReboot: Boolean(result.bootstrap.needsReboot),
+          error: result.bootstrap.error ?? null,
+          errorCode: result.bootstrap.errorCode ?? null,
+          stagedUpdateReady: Boolean(result.bootstrap.stagedUpdateReady),
+          stagedUpdateVersion: result.bootstrap.stagedUpdateVersion?.trim() || null,
+        },
+      });
+      if (result.bootstrap.phase === 'ready' && !result.bootstrap.stagedUpdateReady) {
+        restartingStagedRuntimeRef.current = false;
+        setHubRestartingRuntimeUpdate(false);
+        announce(t('desktop.runtimeUpdate.restartSuccess'), { politeness: 'polite' });
+      }
+    }
+  }, [announce, notifyWarning, t]);
+
+  useEffect(() => {
+    if (!restartingRuntimeUpdate) {
+      restartingStagedRuntimeRef.current = false;
+      return;
+    }
+    if (hubStatus.bootstrapPhase === 'ready' && !stagedUpdateReady) {
+      restartingStagedRuntimeRef.current = false;
+      setHubRestartingRuntimeUpdate(false);
+      announce(t('desktop.runtimeUpdate.restartSuccess'), { politeness: 'polite' });
+      return;
+    }
+    if (hubStatus.bootstrapPhase === 'error') {
+      restartingStagedRuntimeRef.current = false;
+      setHubRestartingRuntimeUpdate(false);
+      notifyWarning(
+        t('desktop.runtimeUpdate.restartFailed'),
+        hubStatus.bootstrapIssue?.error || t('desktop.error.serviceUnavailable'),
+      );
+    }
+  }, [
+    announce,
+    hubStatus.bootstrapIssue?.error,
+    hubStatus.bootstrapPhase,
+    notifyWarning,
+    restartingRuntimeUpdate,
+    stagedUpdateReady,
+    t,
+  ]);
   const fallbackActivityPillVisible =
     !ambientDynamicIslandHidden &&
     !handoffVisible &&
@@ -4212,6 +4367,23 @@ export function App() {
           toasts={toasts}
           topBarOffset={toastTopOffset}
           onDismissToast={dismissToast}
+          stagedRuntimeUpdate={
+            shouldShowStagedRuntimePill({
+              stagedUpdateReady,
+              stagedUpdateVersion,
+              restartingRuntimeUpdate,
+              dismissedToken: dismissedStagedUpdateToken,
+              suppressed: Boolean(embedMode || osOnboardingOpen || fullscreenWindow),
+            })
+              ? {
+                  version: stagedUpdateVersion,
+                  restarting: restartingRuntimeUpdate,
+                  disabled: restarting || resetting,
+                  onRestart: () => void handleRestartStagedRuntime(),
+                  onDismiss: handleDismissStagedRuntimePill,
+                }
+              : null
+          }
         />
       ) : null}
       {/* Fallback quiet activity pill only when activity drawer has no entries yet */}
@@ -4429,9 +4601,10 @@ export function App() {
       {!agentStageMode && !fullscreenWindow && !setupModalOpen ? (
         <ChromeButton
           className="hi0-desktop-menu-btn"
-          aria-label={t('desktop.menu.openAria')}
+          data-has-badge={updateBadgeSummary.hasAnyUpdate ? 'true' : 'false'}
+          aria-label={desktopMenuAriaLabel}
           aria-haspopup="menu"
-          title={t('desktop.menu.openAria')}
+          title={updateBadgeSummary.hasAnyUpdate ? settingsTooltipContent : t('desktop.menu.openAria')}
           onClick={(ev) => {
             const bounds = ev.currentTarget.getBoundingClientRect();
             openDesktopContextMenu(
@@ -4441,6 +4614,14 @@ export function App() {
           }}
         >
           <MoreHorizontal size={15} strokeWidth={2} aria-hidden="true" />
+          {updateBadgeSummary.hasAnyUpdate ? (
+            <StatusBadge
+              className="hi0-desktop-menu-btn__badge"
+              label={updateBadgeLabel}
+            >
+              {updateBadgeSummary.count}
+            </StatusBadge>
+          ) : null}
         </ChromeButton>
       ) : null}
 
@@ -4555,37 +4736,27 @@ export function App() {
           );
         })}
 
-        <Tooltip
-          content={
-            hasUpdateAvailable && updateInfo?.latestVersion
-              ? `${t('catalog.app.settings')} · v${updateInfo.latestVersion}`
-              : t('catalog.app.settings')
-          }
-        >
+        <Tooltip content={settingsTooltipContent}>
           <button
             type="button"
             className="hi0-dock__item"
             data-open={settingsOpen}
             data-active={settingsOpen}
-            aria-label={
-              hasUpdateAvailable
-                ? t('dock.settings.updateAvailableAria', { title: t('catalog.app.settings') })
-                : t('catalog.app.settings')
-            }
+            aria-label={dockSettingsAriaLabel}
             onClick={() => {
-              if (!settingsOpen && hasUpdateAvailable) {
+              if (!settingsOpen && updateBadgeSummary.hasAnyUpdate) {
                 setSettingsRequestedRoute({ route: 'general', seq: Date.now() });
               }
               setSettingsOpen((prev) => !prev);
             }}
           >
             <SystemSettingsIcon size={26} />
-            {hasUpdateAvailable ? (
+            {updateBadgeSummary.hasAnyUpdate ? (
               <StatusBadge
                 className="hi0-dock__badge"
-                label={t('dock.settings.updateAvailable')}
+                label={updateBadgeLabel}
               >
-                1
+                {updateBadgeSummary.count}
               </StatusBadge>
             ) : null}
             <span className="hi0-dock__dot" data-open={settingsOpen} aria-hidden="true" />
@@ -4952,6 +5123,7 @@ export function App() {
             onChangeSpaceDir={() => void handleChangeSpaceDir()}
             initialUpdateInfo={updateInfo}
             onUpdateInfoChange={setUpdateInfo}
+            onRestartStagedRuntime={handleRestartStagedRuntime}
             onUninstalled={({ removedRuntime, removedAppData }) => {
               setSettingsOpen(false);
               autoConnectPromptedRef.current = false;

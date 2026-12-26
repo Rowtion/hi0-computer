@@ -985,9 +985,34 @@
   color: var(--hi0-ink);
   display: inline-grid;
   place-items: center;
+  overflow: visible;
   cursor: pointer;
   opacity: 0.72;
   transition: opacity 140ms ease, background-color 140ms ease, border-color 140ms ease;
+}
+
+.hi0-desktop-menu-btn[data-has-badge='true'] {
+  opacity: 1;
+}
+
+.hi0-desktop-menu-btn__badge {
+  position: absolute;
+  top: -5px;
+  right: -5px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: var(--radius-pill);
+  background: var(--hi0-danger);
+  color: var(--hi0-accent-on);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 16px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  border: 1.5px solid var(--hi0-card);
+  pointer-events: none;
+  z-index: 2;
 }
 
 .hi0-desktop-menu-btn:hover,
