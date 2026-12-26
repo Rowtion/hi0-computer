@@ -585,41 +585,53 @@ ${DOM_IDENTITY_HELPERS_SNIPPET}
       const walkRoot = (root, depth) => {
         if (!root || depth > MAX_TRAVERSE_DEPTH || visitedRoots.has(root) || totalLen >= 4200) return;
         visitedRoots.add(root);
-        const doc = root.ownerDocument || (root.nodeType === 9 ? root : document);
-        const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, {
-          acceptNode(node) {
-            if (node.nodeType === Node.ELEMENT_NODE) {
-              if (skipTags.has(node.tagName)) return NodeFilter.FILTER_REJECT;
-              if (
-                node.hasAttribute('data-hi0-secret') ||
-                node.getAttribute('data-secret') === 'true'
-              ) {
-                return NodeFilter.FILTER_REJECT;
+        let cur = root.firstChild;
+        while (cur && totalLen < 4200) {
+          const nt = cur.nodeType;
+          if (nt === 1) {
+            const tag = cur.tagName;
+            if (
+              !skipTags.has(tag) &&
+              !cur.hasAttribute('data-hi0-secret') &&
+              cur.getAttribute('data-secret') !== 'true'
+            ) {
+              if (cur.shadowRoot) {
+                walkRoot(cur.shadowRoot, depth + 1);
               }
-              return NodeFilter.FILTER_ACCEPT;
+              if (tag === 'IFRAME' || tag === 'FRAME') {
+                try {
+                  const fdoc = cur.contentDocument;
+                  const fbody = fdoc && (fdoc.body || fdoc.documentElement);
+                  if (fbody) walkRoot(fbody, depth + 1);
+                } catch {}
+              }
+              if (totalLen >= 4200) break;
+              const child = cur.firstChild;
+              if (child) {
+                cur = child;
+                continue;
+              }
             }
-            return NodeFilter.FILTER_ACCEPT;
-          },
-        });
-        let n;
-        while ((n = walker.nextNode())) {
-          if (totalLen >= 4200) break;
-          if (n.nodeType === Node.ELEMENT_NODE) {
-            if (n.shadowRoot) {
-              walkRoot(n.shadowRoot, depth + 1);
+          } else if (nt === 3) {
+            const val = cur.nodeValue;
+            if (val) {
+              const s = val.replace(/\\s+/g, ' ').trim();
+              if (s) {
+                parts.push(s);
+                totalLen += s.length + 1;
+                if (totalLen >= 4200) break;
+              }
             }
-            if (n.tagName === 'IFRAME' || n.tagName === 'FRAME') {
-              try {
-                const fbody = n.contentDocument && (n.contentDocument.body || n.contentDocument.documentElement);
-                if (fbody) walkRoot(fbody, depth + 1);
-              } catch {}
-            }
-            continue;
           }
-          const s = (n.nodeValue || '').replace(/\\s+/g, ' ').trim();
-          if (!s) continue;
-          parts.push(s);
-          totalLen += s.length + 1;
+          while (cur && cur !== root) {
+            const next = cur.nextSibling;
+            if (next) {
+              cur = next;
+              break;
+            }
+            cur = cur.parentNode;
+          }
+          if (!cur || cur === root) break;
         }
       };
       walkRoot(rootEl, 0);

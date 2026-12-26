@@ -991,7 +991,7 @@ test('HostBrowserManager.hasTrackedTarget and runtimeBridge enforce running, clo
 
 test('OBSERVE_EXPRESSION gates collectRedactedBodyText and textSample on includeTextSample while preserving empty-page fallback', () => {
   const createObserveHarness = (opts: { interactiveNodes: boolean; bodyText: string }) => {
-    let treeWalkerCalls = 0;
+    let bodyWalkCalls = 0;
 
     const fakeButton = {
       tagName: 'BUTTON',
@@ -1004,10 +1004,23 @@ test('OBSERVE_EXPRESSION gates collectRedactedBodyText and textSample on include
       children: [],
     };
 
-    const fakeBody = {
+    const fakeBody: Record<string, unknown> = {
+      nodeType: 1,
       tagName: 'BODY',
       getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 800, right: 1280, bottom: 800 }),
     };
+    const fakeTextNode = {
+      nodeType: 3,
+      nodeValue: opts.bodyText,
+      nextSibling: null,
+      parentNode: fakeBody,
+    };
+    Object.defineProperty(fakeBody, 'firstChild', {
+      get() {
+        bodyWalkCalls += 1;
+        return fakeTextNode;
+      },
+    });
 
     const fakeWindow = {
       innerWidth: 1280,
@@ -1026,17 +1039,6 @@ test('OBSERVE_EXPRESSION gates collectRedactedBodyText and textSample on include
       },
       querySelector: () => null,
       getElementById: () => null,
-      createTreeWalker: () => {
-        treeWalkerCalls += 1;
-        let done = false;
-        return {
-          nextNode: () => {
-            if (done) return null;
-            done = true;
-            return { nodeType: 3, nodeValue: opts.bodyText };
-          },
-        };
-      },
     };
 
     const runObserve = new Function(
@@ -1066,27 +1068,27 @@ test('OBSERVE_EXPRESSION gates collectRedactedBodyText and textSample on include
       nodes: Array<{ role: string; name: string; text: string }>;
     };
 
-    return { runObserve, getTreeWalkerCalls: () => treeWalkerCalls };
+    return { runObserve, getBodyWalkCalls: () => bodyWalkCalls };
   };
 
   // 1. Default 3-argument call collects body text and returns textSample
   const defaultHarness = createObserveHarness({ interactiveNodes: true, bodyText: 'Visible page body content' });
   const defaultRes = defaultHarness.runObserve('s1', 60, '');
-  assert.equal(defaultHarness.getTreeWalkerCalls(), 1);
+  assert.equal(defaultHarness.getBodyWalkCalls(), 1);
   assert.equal(defaultRes.textSample, 'Visible page body content');
   assert.equal(defaultRes.nodes.length, 1);
 
   // 2. Explicit includeTextSample = true collects body text and returns textSample
   const explicitTrueHarness = createObserveHarness({ interactiveNodes: true, bodyText: 'Explicit full sample' });
   const explicitTrueRes = explicitTrueHarness.runObserve('s2', 60, '', true);
-  assert.equal(explicitTrueHarness.getTreeWalkerCalls(), 1);
+  assert.equal(explicitTrueHarness.getBodyWalkCalls(), 1);
   assert.equal(explicitTrueRes.textSample, 'Explicit full sample');
   assert.equal(explicitTrueRes.nodes.length, 1);
 
-  // 3. includeTextSample = false with interactive nodes skips TreeWalker and omits textSample
+  // 3. includeTextSample = false with interactive nodes skips body traversal and omits textSample
   const compactWithNodes = createObserveHarness({ interactiveNodes: true, bodyText: 'Should not be walked' });
   const compactWithNodesRes = compactWithNodes.runObserve('s3', 60, '', false);
-  assert.equal(compactWithNodes.getTreeWalkerCalls(), 0);
+  assert.equal(compactWithNodes.getBodyWalkCalls(), 0);
   assert.equal('textSample' in compactWithNodesRes, false);
   assert.equal(compactWithNodesRes.nodes.length, 1);
   assert.equal(compactWithNodesRes.nodes[0].name, 'Continue');
@@ -1095,12 +1097,212 @@ test('OBSERVE_EXPRESSION gates collectRedactedBodyText and textSample on include
   const longBody = 'A'.repeat(600);
   const compactEmpty = createObserveHarness({ interactiveNodes: false, bodyText: longBody });
   const compactEmptyRes = compactEmpty.runObserve('s4', 60, '', false);
-  assert.equal(compactEmpty.getTreeWalkerCalls(), 1);
+  assert.equal(compactEmpty.getBodyWalkCalls(), 1);
   assert.equal('textSample' in compactEmptyRes, false);
   assert.equal(compactEmptyRes.nodes.length, 1);
   assert.equal(compactEmptyRes.nodes[0].role, 'document');
   assert.equal(compactEmptyRes.nodes[0].text.length, 400);
   assert.equal(compactEmptyRes.nodes[0].text, 'A'.repeat(400));
+});
+
+test('OBSERVE_EXPRESSION collectRedactedBodyText iterative traversal preserves tag skipping, redaction, shadowRoot, iframe, cap, and deep nesting parity', () => {
+  interface MockDomNode {
+    nodeType: number;
+    tagName?: string;
+    nodeValue?: string;
+    attrs?: Record<string, string>;
+    firstChild: MockDomNode | null;
+    nextSibling: MockDomNode | null;
+    parentNode: MockDomNode | null;
+    shadowRoot?: MockDomNode;
+    contentDocument?: { body?: MockDomNode; documentElement?: MockDomNode };
+    hasAttribute: (name: string) => boolean;
+    getAttribute: (name: string) => string | null;
+    getBoundingClientRect?: () => { left: number; top: number; width: number; height: number; right: number; bottom: number };
+  }
+
+  const makeEl = (
+    tagName: string,
+    opts: {
+      attrs?: Record<string, string>;
+      children?: MockDomNode[];
+      shadowRoot?: MockDomNode;
+      contentDocument?: { body?: MockDomNode; documentElement?: MockDomNode };
+      throwOnContentDocument?: boolean;
+    } = {},
+  ): MockDomNode => {
+    const attrs = opts.attrs ?? {};
+    const el: MockDomNode = {
+      nodeType: 1,
+      tagName,
+      attrs,
+      firstChild: null,
+      nextSibling: null,
+      parentNode: null,
+      shadowRoot: opts.shadowRoot,
+      hasAttribute: (name: string) => Object.prototype.hasOwnProperty.call(attrs, name),
+      getAttribute: (name: string) => (Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name] : null),
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 800, right: 1280, bottom: 800 }),
+    };
+    if (opts.throwOnContentDocument) {
+      Object.defineProperty(el, 'contentDocument', {
+        get() {
+          throw new Error('SecurityError: blocked cross-origin frame');
+        },
+      });
+    } else if (opts.contentDocument) {
+      el.contentDocument = opts.contentDocument;
+    }
+    const children = opts.children ?? [];
+    for (let i = 0; i < children.length; i += 1) {
+      children[i].parentNode = el;
+      children[i].nextSibling = i + 1 < children.length ? children[i + 1] : null;
+    }
+    el.firstChild = children[0] ?? null;
+    return el;
+  };
+
+  const makeText = (value: string): MockDomNode => ({
+    nodeType: 3,
+    nodeValue: value,
+    firstChild: null,
+    nextSibling: null,
+    parentNode: null,
+    hasAttribute: () => false,
+    getAttribute: () => null,
+  });
+
+  const makeComment = (value: string): MockDomNode => ({
+    nodeType: 8,
+    nodeValue: value,
+    firstChild: null,
+    nextSibling: null,
+    parentNode: null,
+    hasAttribute: () => false,
+    getAttribute: () => null,
+  });
+
+  const makeShadowRoot = (children: MockDomNode[]): MockDomNode => {
+    const root: MockDomNode = {
+      nodeType: 11,
+      firstChild: null,
+      nextSibling: null,
+      parentNode: null,
+      hasAttribute: () => false,
+      getAttribute: () => null,
+    };
+    for (let i = 0; i < children.length; i += 1) {
+      children[i].parentNode = root;
+      children[i].nextSibling = i + 1 < children.length ? children[i + 1] : null;
+    }
+    root.firstChild = children[0] ?? null;
+    return root;
+  };
+
+  const runOnBody = (body: MockDomNode) => {
+    const fakeWindow = {
+      innerWidth: 1280,
+      innerHeight: 800,
+      __hi0Refs: {} as Record<string, Record<string, unknown>>,
+      getComputedStyle: () => ({ visibility: 'visible', display: 'block', opacity: '1' }),
+    };
+    const fakeDocument = {
+      title: 'Parity Test',
+      body,
+      documentElement: body,
+      querySelectorAll: () => [],
+      querySelector: () => null,
+      getElementById: () => null,
+    };
+    const runObserve = new Function(
+      'window',
+      'document',
+      'location',
+      'Node',
+      'NodeFilter',
+      'CSS',
+      `return (${OBSERVE_EXPRESSION});`,
+    )(
+      fakeWindow,
+      fakeDocument,
+      { href: 'https://example.com/parity', pathname: '/parity' },
+      { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+      { SHOW_TEXT: 4, SHOW_ELEMENT: 1, FILTER_ACCEPT: 1, FILTER_REJECT: 2 },
+      { escape: (s: string) => s },
+    ) as (snapId: string, maxNodes: number, rawQuery: string, includeTextSample?: boolean) => { textSample?: string };
+    return runObserve('parity', 60, '', true).textSample ?? '';
+  };
+
+  // 1. Tag skipping, secret redaction, shadowRoot, same-origin iframe, cross-origin iframe, whitespace & comments
+  const shadow = makeShadowRoot([
+    makeEl('SPAN', { children: [makeText('  Shadow   Text  ')] }),
+    makeEl('DIV', { attrs: { 'data-hi0-secret': '' }, children: [makeText('SHADOW_SECRET')] }),
+  ]);
+  const secretHostShadow = makeShadowRoot([makeText('HOST_SECRET_SHADOW')]);
+  const iframeBody = makeEl('BODY', {
+    children: [
+      makeText('Iframe Visible'),
+      makeEl('SCRIPT', { children: [makeText('iframeScript()')] }),
+      makeEl('DIV', { attrs: { 'data-secret': 'true' }, children: [makeText('IFRAME_SECRET')] }),
+    ],
+  });
+
+  const body = makeEl('BODY', {
+    children: [
+      makeText('  Hello\n\tWorld  '),
+      makeComment('ignored comment'),
+      makeEl('SCRIPT', { children: [makeText('const secret = 1;')] }),
+      makeEl('STYLE', { children: [makeText('.hidden { display: none; }')] }),
+      makeEl('NOSCRIPT', { children: [makeText('Enable JS')] }),
+      makeEl('TEMPLATE', { children: [makeText('Template text')] }),
+      makeEl('DIV', { attrs: { 'data-hi0-secret': '' }, children: [makeEl('SPAN', { children: [makeText('TOP_SECRET_1')] })] }),
+      makeEl('DIV', { attrs: { 'data-secret': 'true' }, children: [makeText('TOP_SECRET_2')] }),
+      makeEl('DIV', { attrs: { 'data-secret': 'false' }, children: [makeText('AllowedAttr')] }),
+      makeEl('DIV', { attrs: { 'data-hi0-secret': '' }, shadowRoot: secretHostShadow, children: [makeText('HOST_SECRET_LIGHT')] }),
+      makeEl('DIV', { shadowRoot: shadow, children: [makeText('Slotted Light')] }),
+      makeEl('IFRAME', { contentDocument: { body: iframeBody } }),
+      makeEl('IFRAME', { throwOnContentDocument: true }),
+      makeText('   '),
+      makeEl('P', { children: [makeText('After Cross Origin')] }),
+    ],
+  });
+
+  assert.equal(
+    runOnBody(body),
+    'Hello World AllowedAttr Shadow Text Slotted Light Iframe Visible After Cross Origin',
+  );
+
+  // 2. 4200-character early-exit cap stops visiting subsequent sibling nodes
+  let visitedAfterCap = 0;
+  const chunk = 'X'.repeat(1000);
+  const tailText = makeText('SHOULD_NOT_BE_VISITED');
+  Object.defineProperty(tailText, 'nodeValue', {
+    get() {
+      visitedAfterCap += 1;
+      return 'SHOULD_NOT_BE_VISITED';
+    },
+  });
+  const cappedBody = makeEl('BODY', {
+    children: [
+      makeText(chunk),
+      makeText(chunk),
+      makeText(chunk),
+      makeText(chunk),
+      makeText('Y'.repeat(300)),
+      tailText,
+    ],
+  });
+  const cappedSample = runOnBody(cappedBody);
+  assert.equal(cappedSample.length, 4000);
+  assert.equal(visitedAfterCap, 0);
+
+  // 3. Deeply nested light DOM (5000 levels) completes iteratively without stack overflow
+  let deepNode: MockDomNode = makeText('Deep Leaf Text');
+  for (let i = 0; i < 5000; i += 1) {
+    deepNode = makeEl('DIV', { children: [deepNode] });
+  }
+  const deepBody = makeEl('BODY', { children: [deepNode, makeText('Trailing Sibling')] });
+  assert.equal(runOnBody(deepBody), 'Deep Leaf Text Trailing Sibling');
 });
 
 test('ui_observe passes includeTextSample=false in compact mode and preserves redacted textSample in full mode', async () => {
@@ -1198,6 +1400,7 @@ type FakeDomEl = {
 type FakeWalkRoot = {
   textContent: string | null;
   textNodes?: FakeTextNode[];
+  firstChild?: { nodeType: number; nodeValue?: string; nextSibling?: unknown; parentNode?: unknown } | null;
   getBoundingClientRect?: () => { left: number; top: number; right: number; bottom: number; width: number; height: number };
 };
 
@@ -1787,6 +1990,12 @@ test('OBSERVE_EXPRESSION uses scope text pre-check and text TreeWalker across li
 
   topDoc.body = {
     textContent: 'Proceed to Checkout Standard catalog description Express Checkout available',
+    firstChild: {
+      nodeType: 3,
+      nodeValue: 'Proceed to Checkout Standard catalog description Express Checkout available',
+      nextSibling: null,
+      parentNode: null,
+    },
     getBoundingClientRect: () => ({ left: 0, top: 0, right: 1280, bottom: 800, width: 1280, height: 800 }),
     textNodes: [
       { nodeValue: checkoutBtn.textContent, parentElement: checkoutBtn },
