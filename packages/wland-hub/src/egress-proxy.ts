@@ -704,11 +704,13 @@ export class HostEgressProxy {
   private readonly violations = new EgressViolationStore(100);
   private server: Server | null = null;
   private boundPort: number | null = null;
+  private startPromise: Promise<{ port: number; url: string }> | null = null;
   private gatewayServer: Server | null = null;
   private gatewayBindHost: string | null = null;
   private gatewayBoundPort: number | null = null;
   private browserServer: Server | null = null;
   private browserBoundPort: number | null = null;
+  private browserStartPromise: Promise<{ port: number; url: string }> | null = null;
   private readonly activeSockets = new Set<Duplex>();
   private cachedAllowlistSnapshot: string[] | null = null;
   private cachedCompiledAllowlist: CompiledAllowlist | null = null;
@@ -755,18 +757,30 @@ export class HostEgressProxy {
     if (this.server && this.boundPort !== null) {
       return { port: this.boundPort, url: `http://${this.bindHost}:${this.boundPort}` };
     }
+    if (this.startPromise) {
+      return this.startPromise;
+    }
 
-    const server = this.createListenerServer('container');
+    const startJob = (async () => {
+      const server = this.createListenerServer('container');
 
-    await listenServerSafely(server, this.requestedPort, this.bindHost, {
-      subsystem: 'egress-proxy',
-      operation: 'container-listener',
+      await listenServerSafely(server, this.requestedPort, this.bindHost, {
+        subsystem: 'egress-proxy',
+        operation: 'container-listener',
+      });
+
+      const addr = server.address();
+      this.server = server;
+      this.boundPort = typeof addr === 'object' && addr ? addr.port : this.requestedPort;
+      return { port: this.boundPort, url: `http://${this.bindHost}:${this.boundPort}` };
+    })().finally(() => {
+      if (this.startPromise === startJob) {
+        this.startPromise = null;
+      }
     });
 
-    const addr = server.address();
-    this.server = server;
-    this.boundPort = typeof addr === 'object' && addr ? addr.port : this.requestedPort;
-    return { port: this.boundPort, url: `http://${this.bindHost}:${this.boundPort}` };
+    this.startPromise = startJob;
+    return startJob;
   }
 
   /**
@@ -780,19 +794,33 @@ export class HostEgressProxy {
     if (this.browserServer && this.browserBoundPort !== null) {
       return { port: this.browserBoundPort, url: `http://127.0.0.1:${this.browserBoundPort}` };
     }
+    if (port === undefined && this.browserStartPromise) {
+      return this.browserStartPromise;
+    }
 
     const listenPort = port ?? this.requestedBrowserPort;
-    const server = this.createListenerServer('browser');
+    const startJob = (async () => {
+      const server = this.createListenerServer('browser');
 
-    await listenServerSafely(server, listenPort, '127.0.0.1', {
-      subsystem: 'egress-proxy',
-      operation: 'browser-listener',
+      await listenServerSafely(server, listenPort, '127.0.0.1', {
+        subsystem: 'egress-proxy',
+        operation: 'browser-listener',
+      });
+
+      const addr = server.address();
+      this.browserServer = server;
+      this.browserBoundPort = typeof addr === 'object' && addr ? addr.port : listenPort;
+      return { port: this.browserBoundPort, url: `http://127.0.0.1:${this.browserBoundPort}` };
+    })().finally(() => {
+      if (this.browserStartPromise === startJob) {
+        this.browserStartPromise = null;
+      }
     });
 
-    const addr = server.address();
-    this.browserServer = server;
-    this.browserBoundPort = typeof addr === 'object' && addr ? addr.port : listenPort;
-    return { port: this.browserBoundPort, url: `http://127.0.0.1:${this.browserBoundPort}` };
+    if (port === undefined) {
+      this.browserStartPromise = startJob;
+    }
+    return startJob;
   }
 
   /**
@@ -906,6 +934,7 @@ export class HostEgressProxy {
     const srv = this.browserServer;
     this.browserServer = null;
     this.browserBoundPort = null;
+    this.browserStartPromise = null;
     if (!srv) return;
     await new Promise<void>((resolve) => {
       srv.close(() => resolve());
@@ -918,11 +947,13 @@ export class HostEgressProxy {
     const browserSrv = this.browserServer;
     this.server = null;
     this.boundPort = null;
+    this.startPromise = null;
     this.gatewayServer = null;
     this.gatewayBindHost = null;
     this.gatewayBoundPort = null;
     this.browserServer = null;
     this.browserBoundPort = null;
+    this.browserStartPromise = null;
     for (const sock of this.activeSockets) {
       try {
         sock.destroy();

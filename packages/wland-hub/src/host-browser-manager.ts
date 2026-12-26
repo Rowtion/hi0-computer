@@ -929,6 +929,8 @@ export interface HostBrowserManagerOptions {
   screencastQuality?: number;
   /** Optional pinned Chrome for Testing installer used before falling back to system Chrome/Edge. */
   cftInstaller?: CftInstallerLike | null;
+  /** Optional hook awaited before launching a browser on profileDir (e.g. background orphan reaping). */
+  waitForProfileReady?: () => Promise<void>;
   launchImpl?: typeof launchHostBrowser;
 }
 
@@ -1044,6 +1046,7 @@ export class HostBrowserManager {
   private normalizedUaOverride: NormalizedUserAgentOverride | null = null;
   private lastLaunchFailed = false;
   private readonly cftInstaller: CftInstallerLike | null;
+  private readonly waitForProfileReady?: () => Promise<void>;
   private readonly launchImpl: typeof launchHostBrowser;
 
   private viewport: HostBrowserViewport;
@@ -1142,6 +1145,7 @@ export class HostBrowserManager {
     this.defaultNewTabUrlFn = options.defaultNewTabUrl;
     this.colorScheme = options.initialColorScheme ?? null;
     this.cftInstaller = options.cftInstaller ?? null;
+    this.waitForProfileReady = options.waitForProfileReady;
     this.launchImpl = options.launchImpl ?? launchHostBrowser;
     this.viewport = {
       width: clampViewportDimension(options.viewport?.width ?? 1280, 100, 4096, 1280),
@@ -1705,6 +1709,9 @@ export class HostBrowserManager {
       throw new Error('Host browser binary is unavailable or disabled');
     }
     const egressBrowserPort = await this.resolveEgressBrowserPort();
+    if (this.waitForProfileReady) {
+      await this.waitForProfileReady().catch(() => undefined);
+    }
 
     const launched = await this.launchImpl({
       profileDir: this.profileDir,
