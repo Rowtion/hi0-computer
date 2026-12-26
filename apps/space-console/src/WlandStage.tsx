@@ -111,7 +111,6 @@ import {
 import type { ContextMenuState } from './SystemContextMenu';
 import {
   dismissSpatialDeliverable,
-  useSpatialDeliverableFocusRequest,
   useSpatialDeliverables,
 } from './managed-agent/spatial-deliverable-store';
 
@@ -1609,8 +1608,6 @@ export const WlandStage = memo(function WlandStage({
   const [browserPreferredLayout, setBrowserPreferredLayout] =
     useState<BrowserStageLayoutMode | null>(null);
   const spatialDeliverables = useSpatialDeliverables();
-  const spatialDeliverableFocusRequest = useSpatialDeliverableFocusRequest();
-  const lastHandledDeliverableFocusSeqRef = useRef(0);
   const spatialDeliverable =
     spatialDeliverables.length > 0
       ? (spatialDeliverables[spatialDeliverables.length - 1] ?? null)
@@ -3533,16 +3530,6 @@ export const WlandStage = memo(function WlandStage({
       browserMinimizedRef.current = false;
     }
   }, [spatialDeliverables]);
-
-  useEffect(() => {
-    if (!spatialDeliverableFocusRequest) return;
-    if (spatialDeliverableFocusRequest.seq === lastHandledDeliverableFocusSeqRef.current) return;
-    lastHandledDeliverableFocusSeqRef.current = spatialDeliverableFocusRequest.seq;
-    if (browserMinimizedRef.current) {
-      setBrowserMinimized(false);
-      browserMinimizedRef.current = false;
-    }
-  }, [spatialDeliverableFocusRequest]);
 
   const hasTaskWindow = Boolean(spatialTaskWindow);
   const lastRevealedTaskRunIdRef = useRef<string | null>(null);

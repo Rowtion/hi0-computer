@@ -531,14 +531,23 @@ function buildArtifactRuntimeInjectionHtml(config: ArtifactRuntimeInjectConfig):
     return parts.join(" > ") || "body";
   }
 
+  function hideHoverBox() {
+    if (hoverBox) {
+      hoverBox.style.display = "none";
+    }
+  }
+
   function setAnnotateMode(on) {
     annotateActive = Boolean(on);
     document.documentElement.style.cursor = annotateActive ? "crosshair" : "";
-    if (!annotateActive && hoverBox) {
-      hoverBox.style.display = "none";
+    if (!annotateActive) {
+      hideHoverBox();
       dragStart = null;
     }
   }
+
+  window.addEventListener("resize", hideHoverBox, { passive: true });
+  window.addEventListener("scroll", hideHoverBox, { capture: true, passive: true });
 
   window.addEventListener("pointermove", function (e) {
     if (!annotateActive) return;
@@ -561,10 +570,27 @@ function buildArtifactRuntimeInjectionHtml(config: ArtifactRuntimeInjectConfig):
     box.style.display = "block";
   }, true);
 
+  window.addEventListener("mousedown", function (e) {
+    if (!annotateActive || e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.stopImmediatePropagation();
+  }, true);
+
+  var suppressNextClick = false;
+  window.addEventListener("click", function (e) {
+    if (!annotateActive && !suppressNextClick) return;
+    suppressNextClick = false;
+    e.preventDefault();
+    e.stopPropagation();
+    e.stopImmediatePropagation();
+  }, true);
+
   window.addEventListener("pointerdown", function (e) {
     if (!annotateActive || e.button !== 0) return;
     e.preventDefault();
     e.stopPropagation();
+    e.stopImmediatePropagation();
     dragStart = { x: e.clientX, y: e.clientY, target: document.elementFromPoint(e.clientX, e.clientY) };
   }, true);
 
@@ -572,8 +598,12 @@ function buildArtifactRuntimeInjectionHtml(config: ArtifactRuntimeInjectConfig):
     if (!annotateActive || !dragStart) return;
     e.preventDefault();
     e.stopPropagation();
+    e.stopImmediatePropagation();
+    suppressNextClick = true;
+    window.setTimeout(function () { suppressNextClick = false; }, 120);
     var start = dragStart;
     dragStart = null;
+    hideHoverBox();
     var dx = Math.abs(e.clientX - start.x);
     var dy = Math.abs(e.clientY - start.y);
     var target = start.target || document.elementFromPoint(e.clientX, e.clientY);
@@ -583,6 +613,7 @@ function buildArtifactRuntimeInjectionHtml(config: ArtifactRuntimeInjectConfig):
     var anchor = dx >= 12 || dy >= 12
       ? { selector: selector, x: Math.min(start.x, e.clientX), y: Math.min(start.y, e.clientY), w: dx, h: dy, label: label, quote: quote }
       : { selector: selector, x: e.clientX, y: e.clientY, label: label, quote: quote };
+    setAnnotateMode(false);
     try {
       window.parent.postMessage({ type: "hi0-artifact-anchor-picked", artifactId: CFG.id, version: CFG.version, anchor: anchor }, "*");
     } catch (_) {}

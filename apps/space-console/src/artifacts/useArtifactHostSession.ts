@@ -17,6 +17,7 @@ export interface UseArtifactHostSessionOptions {
   basePreviewUrl?: string | null;
   iframeRef: RefObject<HTMLIFrameElement | null>;
   onAnchorPicked?: (anchor: ArtifactCommentAnchor) => void;
+  onEscapeFromIframe?: () => void;
 }
 
 export function useArtifactHostSession({
@@ -24,6 +25,7 @@ export function useArtifactHostSession({
   basePreviewUrl,
   iframeRef,
   onAnchorPicked,
+  onEscapeFromIframe,
 }: UseArtifactHostSessionOptions) {
   const [detail, setDetail] = useState<ArtifactDetailResponse | null>(null);
   const [selectedVersion, setSelectedVersion] = useState<number | null>(null);
@@ -101,6 +103,16 @@ export function useArtifactHostSession({
         return;
       }
 
+      if (data.type === 'hi0-artifact-annotate-exited') {
+        setAnnotateMode(false);
+        return;
+      }
+
+      if (data.type === 'hi0-quicklook-escape') {
+        onEscapeFromIframe?.();
+        return;
+      }
+
       if (data.type === 'hi0-artifact-anchor-picked') {
         const rawAnchor = (data.anchor ?? {}) as ArtifactCommentAnchor;
         setAnnotateMode(false);
@@ -112,7 +124,7 @@ export function useArtifactHostSession({
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, [artifactId, annotateMode, iframeRef, onAnchorPicked, refreshDetail]);
+  }, [artifactId, annotateMode, iframeRef, onAnchorPicked, onEscapeFromIframe, refreshDetail]);
 
   const versions = detail?.artifact.versions ?? [];
   const latestVersion = versions[versions.length - 1]?.n ?? 1;

@@ -5,51 +5,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 const consoleRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-
-test('openArtifactOnStage re-opens dismissed artifacts on Niri stage and emits focus requests', async () => {
-  const {
-    dismissSpatialDeliverable,
-    getSpatialDeliverableFocusRequest,
-    getSpatialDeliverables,
-    openArtifactOnStage,
-    resetSpatialDeliverableForTest,
-  } = await import('../src/managed-agent/spatial-deliverable-store');
-
-  resetSpatialDeliverableForTest();
-
-  const opened = openArtifactOnStage({
-    artifactId: 'florq7v52isd7xzb5c46kl5cfc',
-    title: 'LUAD Explorer',
-    previewUrl: 'http://florq7v52isd7xzb5c46kl5cfc.a.localhost:17789/a/florq7v52isd7xzb5c46kl5cfc/',
-    version: 2,
-  });
-  assert.ok(opened);
-  assert.equal(opened.outputId, 'art_florq7v52isd7xzb5c46kl5cfc');
-  assert.equal(opened.artifactId, 'florq7v52isd7xzb5c46kl5cfc');
-  assert.equal(opened.artifactVersion, 2);
-  assert.equal(getSpatialDeliverables().length, 1);
-
-  const req1 = getSpatialDeliverableFocusRequest();
-  assert.ok(req1);
-  assert.equal(req1.outputId, 'art_florq7v52isd7xzb5c46kl5cfc');
-
-  // Dismissing then re-opening via openArtifactOnStage clears dismissal and increments focus seq
-  dismissSpatialDeliverable('art_florq7v52isd7xzb5c46kl5cfc');
-  assert.equal(getSpatialDeliverables().length, 0);
-
-  const reopened = openArtifactOnStage({
-    artifactId: 'florq7v52isd7xzb5c46kl5cfc',
-    title: 'LUAD Explorer',
-    previewUrl: 'http://florq7v52isd7xzb5c46kl5cfc.a.localhost:17789/a/florq7v52isd7xzb5c46kl5cfc/',
-    version: 2,
-  });
-  assert.ok(reopened);
-  assert.equal(getSpatialDeliverables().length, 1);
-  const req2 = getSpatialDeliverableFocusRequest();
-  assert.ok(req2 && req2.seq > req1.seq);
-
-  resetSpatialDeliverableForTest();
-});
+const repoRoot = resolve(consoleRoot, '../..');
 
 test('artifacts-list-store supports optimistic pin toggle and local deletion', async () => {
   const {
@@ -77,25 +33,64 @@ test('artifacts-list-store supports optimistic pin toggle and local deletion', a
   assert.equal(getArtifactsListSnapshot().length, 0);
 });
 
-test('Outputs + Artifact convergence: Artifact clicks launch Stage windows, QuickLook is static-only with upgrade bridge, and Gallery/Launcher are unified', () => {
+test('Plan B Architecture: Artifacts open in Human-First ArtifactWorkbenchOverlay below Spirit Orb while Niri strip stays pure for Agent execution', () => {
   const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
-  const qlSrc = readFileSync(resolve(consoleRoot, 'src/components/SpaceQuickLookOverlay.tsx'), 'utf8');
-  const cardSrc = readFileSync(resolve(consoleRoot, 'src/components/SpatialDeliverableCard.tsx'), 'utf8');
-  const gallerySrc = readFileSync(resolve(consoleRoot, 'src/native-apps/OutputsGalleryView.tsx'), 'utf8');
+  const workbenchSrc = readFileSync(
+    resolve(consoleRoot, 'src/artifacts/ArtifactWorkbenchOverlay.tsx'),
+    'utf8',
+  );
+  const inspectorSrc = readFileSync(
+    resolve(consoleRoot, 'src/artifacts/ArtifactInspectorDrawer.tsx'),
+    'utf8',
+  );
+  const toolbarSrc = readFileSync(
+    resolve(consoleRoot, 'src/artifacts/ArtifactToolbarExtras.tsx'),
+    'utf8',
+  );
+  const qlSrc = readFileSync(
+    resolve(consoleRoot, 'src/components/SpaceQuickLookOverlay.tsx'),
+    'utf8',
+  );
+  const gallerySrc = readFileSync(
+    resolve(consoleRoot, 'src/native-apps/OutputsGalleryView.tsx'),
+    'utf8',
+  );
+  const activitySrc = readFileSync(
+    resolve(consoleRoot, 'src/native-apps/Hi0ActivityApp.tsx'),
+    'utf8',
+  );
+  const runtimeSrc = readFileSync(
+    resolve(repoRoot, 'packages/wland-hub/src/artifacts/artifact-runtime-client.ts'),
+    'utf8',
+  );
 
-  // 1. App.tsx intercepts artifact:<id> clicks and routes them to openArtifactWindowOnStage
+  // 1. App.tsx lazy-loads ArtifactWorkbenchOverlay and routes both artifact:<id> clicks & ws artifact publishes to it (NOT Niri strip)
+  assert.match(appSrc, /const\s+ArtifactWorkbenchOverlay\s*=\s*lazyWithReload\(/);
   assert.match(appSrc, /if\s*\(cleanTarget\.startsWith\('artifact:'\)\)/);
-  assert.match(appSrc, /openArtifactWindowOnStage/);
-  // 2. App.tsx surfaces pinned Artifacts directly in Launcher (`Install as app`)
+  assert.match(appSrc, /openArtifactWorkbench/);
+  assert.match(appSrc, /if\s*\(deliv\.source === 'artifact' && publishedArtifactId\)/);
   assert.match(appSrc, /__hi0_artifact__:/);
-  // 3. SpaceQuickLookOverlay no longer bolts Artifact drawers/toolbars onto static file preview
+
+  // 2. ArtifactWorkbenchOverlay & ArtifactInspectorDrawer use ordered Escape layers strictly below Spirit Orb (4260)
+  assert.match(workbenchSrc, /ESCAPE_LAYER_PRIORITY\.ARTIFACT_WORKBENCH/);
+  assert.match(workbenchSrc, /overlayMode=\{useOverlayInspector\}/);
+  assert.match(inspectorSrc, /ESCAPE_LAYER_PRIORITY\.ARTIFACT_INSPECTOR/);
+  assert.match(inspectorSrc, /artifact\.closeInspector/);
+
+  // 3. Version pill opens a real dedicated version switcher popover
+  assert.match(toolbarSrc, /hi0-art-version-popover/);
+  assert.match(toolbarSrc, /role="menuitemradio"/);
+
+  // 4. Annotate runtime blocks click/mousedown propagation and clears hoverBox on resize/pointerup
+  assert.match(runtimeSrc, /addEventListener\("click"/);
+  assert.match(runtimeSrc, /addEventListener\("mousedown"/);
+  assert.match(runtimeSrc, /addEventListener\("resize",\s*hideHoverBox/);
+
+  // 5. SpaceQuickLookOverlay stays static-only with upgrade bridge; Outputs gallery & sidebar counter stay unified
   assert.doesNotMatch(qlSrc, /ArtifactToolbarExtras/);
   assert.doesNotMatch(qlSrc, /ArtifactInspectorDrawer/);
-  assert.doesNotMatch(qlSrc, /ArtifactLanShareDialog/);
   assert.match(qlSrc, /data-action="ql-upgrade-artifact"/);
-  // 4. SpatialDeliverableCard hides legacy file overflow menu when rendering an Artifact
-  assert.match(cardSrc, /!resolvedArtifactId && hasExportableContent \? renderOverflowMenu\(\) : null/);
-  // 5. OutputsGalleryView unifies Artifacts into the single grid without standalone ArtifactGallerySection
   assert.doesNotMatch(gallerySrc, /ArtifactGallerySection/);
   assert.match(gallerySrc, /useArtifactsList/);
+  assert.match(activitySrc, /activeArtifactsCount/);
 });

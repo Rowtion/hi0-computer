@@ -80,22 +80,25 @@ export function ArtifactToolbarExtras({
   const { t } = useI18n();
   useI18nNamespace('artifacts');
   const [menuOpen, setMenuOpen] = useState(false);
+  const [versionMenuOpen, setVersionMenuOpen] = useState(false);
   const { copied: linkCopied, copy: copyLink } = useCopyFeedback(1600);
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const latestVersion = versions[versions.length - 1]?.n ?? 1;
   const activeVersion = selectedVersion ?? latestVersion;
 
   useEffect(() => {
-    if (!menuOpen) return;
+    if (!menuOpen && !versionMenuOpen) return;
     const onPointerDown = (ev: PointerEvent) => {
       if (wrapRef.current && !wrapRef.current.contains(ev.target as Node)) {
         setMenuOpen(false);
+        setVersionMenuOpen(false);
       }
     };
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === 'Escape') {
         ev.stopPropagation();
         setMenuOpen(false);
+        setVersionMenuOpen(false);
       }
     };
     window.addEventListener('pointerdown', onPointerDown, true);
@@ -104,7 +107,7 @@ export function ArtifactToolbarExtras({
       window.removeEventListener('pointerdown', onPointerDown, true);
       window.removeEventListener('keydown', onKeyDown, true);
     };
-  }, [menuOpen]);
+  }, [menuOpen, versionMenuOpen]);
 
   const openInspector = (tab: ArtifactInspectorTab) => {
     if (onOpenInspectorTab) {
@@ -129,14 +132,77 @@ export function ArtifactToolbarExtras({
       onClick={(ev) => ev.stopPropagation()}
     >
       {versions.length > 1 ? (
-        <ChromeButton
-          className="hi0-art-version-pill tabular-nums"
-          title={t('artifact.versions')}
-          aria-label={`${t('artifact.versions')} v${activeVersion}`}
-          onClick={() => setMenuOpen((v) => !v)}
-        >
-          <span>{t('artifact.versionLabel', { version: activeVersion })}</span>
-        </ChromeButton>
+        <div className="hi0-art-menu-wrap">
+          <ChromeButton
+            className="hi0-art-version-pill tabular-nums"
+            data-open={versionMenuOpen ? 'true' : 'false'}
+            title={t('artifact.versions')}
+            aria-label={`${t('artifact.versions')} v${activeVersion}`}
+            aria-expanded={versionMenuOpen}
+            aria-haspopup="menu"
+            onClick={() => {
+              setMenuOpen(false);
+              setVersionMenuOpen((v) => !v);
+            }}
+          >
+            <span>{t('artifact.versionLabel', { version: activeVersion })}</span>
+          </ChromeButton>
+          {versionMenuOpen ? (
+            <div
+              className="hi0-art-menu-popover hi0-art-version-popover"
+              data-align={menuAlign}
+              role="menu"
+              aria-label={t('artifact.versions')}
+            >
+              <div className="hi0-art-menu-section">
+                <div className="hi0-art-menu-label">{t('artifact.versions')}</div>
+                <ChromeButton
+                  role="menuitemradio"
+                  aria-checked={selectedVersion === null}
+                  className="hi0-art-menu-item"
+                  data-active={selectedVersion === null ? 'true' : 'false'}
+                  onClick={() => {
+                    onSelectVersion(null);
+                    setVersionMenuOpen(false);
+                  }}
+                >
+                  <span>{`${t('artifact.latest')} (v${latestVersion})`}</span>
+                </ChromeButton>
+                {[...versions].reverse().map((v) => (
+                  <ChromeButton
+                    key={v.n}
+                    role="menuitemradio"
+                    aria-checked={selectedVersion === v.n}
+                    className="hi0-art-menu-item"
+                    data-active={selectedVersion === v.n ? 'true' : 'false'}
+                    onClick={() => {
+                      onSelectVersion(v.n);
+                      setVersionMenuOpen(false);
+                    }}
+                  >
+                    <span className="tabular-nums">
+                      {v.label ? `v${v.n} · ${v.label.slice(0, 22)}` : `v${v.n}`}
+                    </span>
+                  </ChromeButton>
+                ))}
+              </div>
+              <div className="hi0-art-menu-divider" />
+              <div className="hi0-art-menu-section">
+                <ChromeButton
+                  role="menuitem"
+                  className="hi0-art-menu-item"
+                  onClick={() => {
+                    setVersionMenuOpen(false);
+                    openInspector('diff');
+                  }}
+                >
+                  <GitCompare size={14} aria-hidden="true" />
+                  <span>{t('artifact.tabs.diff')}</span>
+                </ChromeButton>
+              </div>
+            </div>
+          ) : null}
+        </div>
       ) : null}
 
       {!hideAnnotate ? (
@@ -160,7 +226,10 @@ export function ArtifactToolbarExtras({
           aria-expanded={menuOpen}
           aria-haspopup="menu"
           title={t('artifact.more')}
-          onClick={() => setMenuOpen((v) => !v)}
+          onClick={() => {
+            setVersionMenuOpen(false);
+            setMenuOpen((v) => !v);
+          }}
         >
           <MoreHorizontal size={15} aria-hidden="true" />
         </ChromeButton>

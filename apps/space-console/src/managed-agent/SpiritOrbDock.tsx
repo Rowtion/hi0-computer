@@ -2224,7 +2224,8 @@ export function SpiritOrbDock({
     visible,
   ]);
 
-  // Click outside on desktop collapses `capsule` -> `orb` cleanly (blurs input & arms voice cooldown guard)
+  // Click outside on desktop (or clicking into a cross-origin Artifact iframe when draft is empty)
+  // collapses `capsule` -> `orb` cleanly (blurs input & arms voice cooldown guard)
   useEffect(() => {
     if (stage !== 'capsule') return;
     const onPointerDown = (ev: PointerEvent) => {
@@ -2234,9 +2235,23 @@ export function SpiritOrbDock({
       capsuleInputRef.current?.blur();
       setStage('orb');
     };
+    const onWindowBlur = () => {
+      if (
+        typeof document !== 'undefined' &&
+        document.activeElement instanceof HTMLIFrameElement &&
+        !draft.trim()
+      ) {
+        capsuleInputRef.current?.blur();
+        setStage('orb');
+      }
+    };
     window.addEventListener('pointerdown', onPointerDown, true);
-    return () => window.removeEventListener('pointerdown', onPointerDown, true);
-  }, [setStage, stage]);
+    window.addEventListener('blur', onWindowBlur);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('blur', onWindowBlur);
+    };
+  }, [draft, setStage, stage]);
 
   const ingestIncomingFiles = useCallback(
     (files: FileList | File[], opts?: { expandIfRestingOrb?: boolean }) => {

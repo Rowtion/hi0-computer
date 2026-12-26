@@ -57,6 +57,7 @@ import {
   useLiveHierarchies,
 } from '../stores/activity-store';
 import { useMcpClientsLease } from '../stores/mcp-clients-store';
+import { useArtifactsList } from '../artifacts/artifacts-list-store';
 import {
   formatByteSize,
   formatClockTime,
@@ -226,6 +227,11 @@ export function Hi0ActivityApp({
 
   const mcpStore = useMcpClientsLease(true);
   const managed = useManagedAgent(true);
+  const artifacts = useArtifactsList();
+  const activeArtifactsCount = useMemo(
+    () => artifacts.filter((a) => !a.archived).length,
+    [artifacts],
+  );
 
   const [selectedUserId, setSelectedUserId] = useState<string | null>(null);
   const [managedViewId, setManagedViewId] = useState<string | null>(() => initialManagedSessionId);
@@ -1055,7 +1061,7 @@ export function Hi0ActivityApp({
               key: 'outputs-gallery',
               active: galleryViewActive,
               icon: <FolderOutput size={15} strokeWidth={1.9} aria-hidden="true" />,
-              label: `${t('apps.files')}${outputByRel.size > 0 ? ` (${outputByRel.size})` : ''}`,
+              label: `${t('apps.files')}${outputByRel.size + activeArtifactsCount > 0 ? ` (${outputByRel.size + activeArtifactsCount})` : ''}`,
               onClick: () => {
                 setQueueViewActive(false);
                 setGalleryViewActive(true);

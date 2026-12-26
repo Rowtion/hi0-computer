@@ -76,6 +76,8 @@
   "artifact.unpinFromLauncher": "从启动台取消固定",
   "artifact.pinnedToLauncher": "已固定到启动台",
   "artifact.deleteArtifact": "删除作品",
+  "artifact.closeInspector": "关闭检视器",
+  "artifact.closeWorkbench": "关闭作品工作台 (Esc)",
   "artifact.notFound": "未找到该作品。",
   "artifact.loading": "正在加载作品…"
 }

@@ -76,6 +76,8 @@
   "artifact.unpinFromLauncher": "Unpin from Launcher",
   "artifact.pinnedToLauncher": "Pinned to Launcher",
   "artifact.deleteArtifact": "Delete Artifact",
+  "artifact.closeInspector": "Close Inspector",
+  "artifact.closeWorkbench": "Close Artifact Workbench (Esc)",
   "artifact.notFound": "Artifact not found.",
   "artifact.loading": "Loading artifact…"
 }

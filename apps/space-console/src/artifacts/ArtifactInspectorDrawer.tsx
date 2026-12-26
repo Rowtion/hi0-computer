@@ -13,6 +13,7 @@ import {
 import { useCallback, useEffect, useState } from 'react';
 import { useI18n, useI18nNamespace } from '../i18n';
 import { useCopyFeedback } from '../lib/clipboard';
+import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { Badge, Button, ChromeButton, Select, Textarea } from '../ui';
 import {
   createArtifactComment,
@@ -42,6 +43,7 @@ export interface ArtifactInspectorDrawerProps {
   initialTab?: ArtifactInspectorTab;
   pendingAnchor?: ArtifactCommentAnchor | null;
   onClearPendingAnchor?: () => void;
+  overlayMode?: boolean;
   onClose: () => void;
 }
 
@@ -52,11 +54,21 @@ export function ArtifactInspectorDrawer({
   initialTab = 'source',
   pendingAnchor = null,
   onClearPendingAnchor,
+  overlayMode = false,
   onClose,
 }: ArtifactInspectorDrawerProps) {
   const { t } = useI18n();
   useI18nNamespace('artifacts');
   const [tab, setTab] = useState<ArtifactInspectorTab>(initialTab);
+
+  useEscapeLayer(
+    true,
+    ESCAPE_LAYER_PRIORITY.ARTIFACT_INSPECTOR,
+    () => {
+      onClose();
+      return true;
+    },
+  );
 
   // Source state
   const [sourceFiles, setSourceFiles] = useState<ArtifactSourceFile[]>([]);
@@ -189,7 +201,11 @@ export function ArtifactInspectorDrawer({
   };
 
   return (
-    <aside className="hi0-art-drawer" aria-label={t('artifact.inspect')}>
+    <aside
+      className="hi0-art-drawer"
+      data-overlay={overlayMode ? 'true' : undefined}
+      aria-label={t('artifact.inspect')}
+    >
       <div className="hi0-art-drawer__head">
         <div className="hi0-art-drawer__tabs" role="tablist">
           <ChromeButton
@@ -236,7 +252,8 @@ export function ArtifactInspectorDrawer({
 
         <ChromeButton
           className="hi0-art-vp-btn"
-          aria-label={t('common.close')}
+          aria-label={t('artifact.closeInspector')}
+          title={t('artifact.closeInspector')}
           onClick={onClose}
         >
           <X size={14} aria-hidden="true" />

@@ -79,10 +79,8 @@ import {
 } from './managed-agent/live-voice-preferences';
 import {
   dismissSpatialDeliverable,
-  openArtifactOnStage,
   subscribeSpatialDeliverableCancel,
   upsertSpatialDeliverableFromLiveOutput,
-  useSpatialDeliverables,
 } from './managed-agent/spatial-deliverable-store';
 import {
   buildAuthenticatedArtifactThumbUrl,
@@ -243,6 +241,11 @@ const Hi0Onboarding = lazyWithReload(() =>
 );
 const SpaceQuickLookOverlay = lazyWithReload(() =>
   import('./components/SpaceQuickLookOverlay').then((m) => ({ default: m.SpaceQuickLookOverlay })),
+);
+const ArtifactWorkbenchOverlay = lazyWithReload(() =>
+  import('./artifacts/ArtifactWorkbenchOverlay').then((m) => ({
+    default: m.ArtifactWorkbenchOverlay,
+  })),
 );
 import type { Hi0UpdateInfo } from './lib/use-in-app-updater';
 import {
@@ -700,53 +703,35 @@ export function App() {
   }, [quickLookPath]);
 
   const artifactsList = useArtifactsList();
-  const activeSpatialDeliverables = useSpatialDeliverables();
+  const [activeArtifactWorkbench, setActiveArtifactWorkbench] = useState<{
+    artifactId: string;
+    title?: string;
+    previewUrl?: string | null;
+  } | null>(null);
 
-  const openArtifactWindowOnStage = useCallback(async (artifactId: string) => {
-    const cleanId = artifactId.trim();
-    if (!cleanId) return;
-    wlandRef.current?.input.blur();
-    setLauncherOpen(false);
-    setSearchQuery('');
-    setQuickLookPath(null);
-    setNativeApps((prev) =>
-      prev.activity.open
-        ? { ...prev, activity: { ...prev.activity, open: false, minimized: false } }
-        : prev,
-    );
-
-    const cached = getArtifactsListSnapshot().find((a) => a.id === cleanId);
-    if (cached?.previewUrl) {
-      openArtifactOnStage({
-        artifactId: cached.id,
-        title: cached.title,
-        previewUrl: cached.previewUrl,
-        version: cached.latestVersion,
+  const openArtifactWorkbench = useCallback(
+    (artifactId: string, meta?: { title?: string; previewUrl?: string | null }) => {
+      const cleanId = artifactId.trim();
+      if (!cleanId) return;
+      wlandRef.current?.input.blur();
+      setLauncherOpen(false);
+      setSearchQuery('');
+      setQuickLookPath(null);
+      setActivitySidebarOpen(false);
+      setNativeApps((prev) =>
+        prev.activity.open
+          ? { ...prev, activity: { ...prev.activity, open: false, minimized: false } }
+          : prev,
+      );
+      const cached = getArtifactsListSnapshot().find((a) => a.id === cleanId);
+      setActiveArtifactWorkbench({
+        artifactId: cleanId,
+        title: cached?.title ?? meta?.title,
+        previewUrl: cached?.previewUrl ?? meta?.previewUrl ?? null,
       });
-      return;
-    }
-
-    try {
-      const res = await hubFetch(`/api/artifacts/${encodeURIComponent(cleanId)}`);
-      const body = (await res.json().catch(() => null)) as {
-        ok?: boolean;
-        artifact?: { id: string; title: string; versions?: Array<{ n: number }> };
-        previewUrl?: string | null;
-      } | null;
-      if (res.ok && body?.ok && body.artifact && body.previewUrl) {
-        const latestN = body.artifact.versions?.[body.artifact.versions.length - 1]?.n ?? 1;
-        openArtifactOnStage({
-          artifactId: body.artifact.id,
-          title: body.artifact.title,
-          previewUrl: body.previewUrl,
-          version: latestN,
-        });
-        notifyArtifactsChanged();
-      }
-    } catch {
-      // Non-fatal network error while loading artifact detail
-    }
-  }, []);
+    },
+    [],
+  );
 
   const openQuickLook = useCallback(
     (
@@ -759,7 +744,7 @@ export function App() {
       if (cleanTarget.startsWith('artifact:')) {
         const artId = cleanTarget.slice('artifact:'.length).trim();
         if (artId) {
-          void openArtifactWindowOnStage(artId);
+          openArtifactWorkbench(artId);
           return;
         }
       }
@@ -778,7 +763,7 @@ export function App() {
         setQuickLookPath(normalizeWorkspaceRel(fallbackOutput.path));
       }
     },
-    [openArtifactWindowOnStage],
+    [openArtifactWorkbench],
   );
 
   const openNativeApp = useCallback(
@@ -1550,7 +1535,18 @@ export function App() {
                 timestamp?: unknown;
               };
               const outputId = typeof deliv.outputId === 'string' ? deliv.outputId.trim() : '';
-              if (outputId) {
+              const publishedArtifactId =
+                typeof deliv.artifactId === 'string' && deliv.artifactId.trim()
+                  ? deliv.artifactId.trim()
+                  : '';
+              if (deliv.source === 'artifact' && publishedArtifactId) {
+                // Plan B: Artifacts belong to the dedicated Human Workbench (never clutter the Agent's Niri strip)
+                notifyArtifactsChanged();
+                openArtifactWorkbench(publishedArtifactId, {
+                  title: typeof deliv.title === 'string' ? deliv.title.trim() : undefined,
+                  previewUrl: typeof deliv.previewUrl === 'string' ? deliv.previewUrl : null,
+                });
+              } else if (outputId) {
                 const rawSources = Array.isArray(deliv.sources)
                   ? deliv.sources
                       .map((rawItem) => {
@@ -1630,7 +1626,7 @@ export function App() {
                     ? { updatedAt: deliv.timestamp }
                     : {}),
                 });
-                if (deliv.source === 'artifact' || typeof deliv.artifactId === 'string') {
+                if (publishedArtifactId) {
                   notifyArtifactsChanged();
                 }
               }
@@ -3064,7 +3060,7 @@ export function App() {
                   id: `launch-artifact-${art.id}`,
                   label: art.title,
                   icon: <Layers size={14} aria-hidden="true" />,
-                  onSelect: () => void openArtifactWindowOnStage(art.id),
+                  onSelect: () => openArtifactWorkbench(art.id),
                 })),
                 { type: 'separator' as const, id: 'sep-desktop-pinned-artifacts' },
               ]
@@ -3174,7 +3170,7 @@ export function App() {
       handleDockAppClick,
       launchApp,
       nextRandomWallpaper,
-      openArtifactWindowOnStage,
+      openArtifactWorkbench,
       openNativeApp,
       openSettingsAt,
       refreshStatus,
@@ -3346,11 +3342,6 @@ export function App() {
         pinnedInDock: false,
       });
     }
-    const openArtifactIds = new Set(
-      activeSpatialDeliverables
-        .map((d) => d.artifactId)
-        .filter((id): id is string => Boolean(id)),
-    );
     const pinnedArtifactEntries: GuestAppInfo[] = [];
     for (const art of artifactsList) {
       if (!art.pinned || art.archived) continue;
@@ -3369,14 +3360,14 @@ export function App() {
         url: buildAuthenticatedArtifactThumbUrl(art) ?? undefined,
         installed: true,
         preinstalled: true,
-        running: openArtifactIds.has(art.id),
+        running: activeArtifactWorkbench?.artifactId === art.id,
         pid: null,
         pinnedInDock: false,
       });
     }
     return [...pinnedArtifactEntries, ...base, ...systemEntries];
   }, [
-    activeSpatialDeliverables,
+    activeArtifactWorkbench,
     activitySidebarOpen,
     apps,
     artifactsList,
@@ -3394,7 +3385,7 @@ export function App() {
       if (appId.startsWith('__hi0_artifact__:')) {
         const artId = appId.slice('__hi0_artifact__:'.length).trim();
         if (artId) {
-          void openArtifactWindowOnStage(artId);
+          openArtifactWorkbench(artId);
         }
         return;
       }
@@ -3412,7 +3403,7 @@ export function App() {
       }
       void launchApp(appId);
     },
-    [controlState, launchApp, openArtifactWindowOnStage, requestOpenActivitySidebar],
+    [controlState, launchApp, openArtifactWorkbench, requestOpenActivitySidebar],
   );
 
   const handleAbortVoiceBootstrapToOnboarding = useCallback(() => {
@@ -5355,6 +5346,25 @@ export function App() {
           onOpenMcpSettings={openDynamicIslandConnect}
           onOpenAgentSettings={handleNativeOpenAgentSettings}
         />
+      </SurfaceErrorBoundary>
+
+      {/* Human-First Artifact Workbench (floating cleanly above Niri Agent Stage & strictly below Spirit Orb) */}
+      <SurfaceErrorBoundary
+        surfaceName="Artifact Workbench"
+        presentation="overlay"
+        resetKey={activeArtifactWorkbench?.artifactId ?? ''}
+        onClose={() => setActiveArtifactWorkbench(null)}
+      >
+        {activeArtifactWorkbench ? (
+          <Suspense fallback={<ModalSuspenseFallback />}>
+            <ArtifactWorkbenchOverlay
+              artifactId={activeArtifactWorkbench.artifactId}
+              initialTitle={activeArtifactWorkbench.title}
+              initialPreviewUrl={activeArtifactWorkbench.previewUrl}
+              onClose={() => setActiveArtifactWorkbench(null)}
+            />
+          </Suspense>
+        ) : null}
       </SurfaceErrorBoundary>
 
       {/* Unified Desktop Quick Look Overlay (standalone & Task History instant preview) */}
