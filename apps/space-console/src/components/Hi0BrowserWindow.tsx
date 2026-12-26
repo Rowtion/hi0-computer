@@ -2601,7 +2601,6 @@ export function Hi0BrowserWindow({
             side="bottom"
             align="start"
             collisionPadding={10}
-            style={{ zIndex: 5300 }}
             onCloseAutoFocus={(ev) => {
               ev.preventDefault();
               contextMenuPriorFocusRef.current?.focus?.({ preventScroll: true });

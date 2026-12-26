@@ -271,7 +271,6 @@ export function ExternalAgentAccessRow({
       align="end"
       sideOffset={6}
       collisionPadding={10}
-      style={{ zIndex: 5400 }}
     >
       <DropdownMenu.Item
         className="hi0-macset__copy-item"
