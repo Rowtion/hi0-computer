@@ -1,0 +1,341 @@
+import {
+  Check,
+  Code2,
+  Crosshair,
+  Database,
+  ExternalLink,
+  FileArchive,
+  FileCode2,
+  GitCompare,
+  Link2,
+  Maximize2,
+  MessageSquare,
+  Monitor,
+  MoreHorizontal,
+  Share2,
+  Smartphone,
+  Tablet,
+} from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { useI18n } from '../i18n';
+import { useCopyFeedback } from '../lib/clipboard';
+import { ChromeButton, ToggleButton } from '../ui';
+import {
+  getArtifactExportUrl,
+  getArtifactStandaloneUrl,
+  type ArtifactVersionSummary,
+  type ArtifactViewportPreset,
+} from './artifact-api';
+import type { ArtifactInspectorTab } from './ArtifactInspectorDrawer';
+import './artifact-shell.css';
+
+export interface ArtifactToolbarExtrasProps {
+  artifactId: string;
+  versions: readonly ArtifactVersionSummary[];
+  selectedVersion: number | null;
+  onSelectVersion: (version: number | null) => void;
+  viewport: ArtifactViewportPreset;
+  onSelectViewport: (vp: ArtifactViewportPreset) => void;
+  inspectorOpen: boolean;
+  onToggleInspector: () => void;
+  onOpenInspectorTab?: (tab: ArtifactInspectorTab) => void;
+  annotateMode: boolean;
+  onToggleAnnotate: () => void;
+  lanShared?: boolean;
+  onOpenLanShare: () => void;
+  previewUrl?: string | null;
+  compact?: boolean;
+  hideAnnotate?: boolean;
+  menuAlign?: 'left' | 'right';
+}
+
+export function ArtifactToolbarExtras({
+  artifactId,
+  versions,
+  selectedVersion,
+  onSelectVersion,
+  viewport,
+  onSelectViewport,
+  inspectorOpen,
+  onToggleInspector,
+  onOpenInspectorTab,
+  annotateMode,
+  onToggleAnnotate,
+  lanShared = false,
+  onOpenLanShare,
+  previewUrl,
+  compact = false,
+  hideAnnotate = false,
+  menuAlign = 'right',
+}: ArtifactToolbarExtrasProps) {
+  const { t } = useI18n();
+  const [menuOpen, setMenuOpen] = useState(false);
+  const { copied: linkCopied, copy: copyLink } = useCopyFeedback(1600);
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const latestVersion = versions[versions.length - 1]?.n ?? 1;
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onPointerDown = (ev: PointerEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(ev.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        ev.stopPropagation();
+        setMenuOpen(false);
+      }
+    };
+    window.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [menuOpen]);
+
+  const openInspector = (tab: ArtifactInspectorTab) => {
+    if (onOpenInspectorTab) {
+      onOpenInspectorTab(tab);
+    } else if (!inspectorOpen) {
+      onToggleInspector();
+    }
+    setMenuOpen(false);
+  };
+
+  const fullViewerHref = getArtifactStandaloneUrl(artifactId);
+  const shareableLink =
+    typeof window !== 'undefined'
+      ? new URL(fullViewerHref, window.location.origin).href
+      : fullViewerHref;
+
+  return (
+    <div
+      ref={wrapRef}
+      className="hi0-art-toolbar"
+      onPointerDown={(ev) => ev.stopPropagation()}
+      onClick={(ev) => ev.stopPropagation()}
+    >
+      {!hideAnnotate ? (
+        <ToggleButton
+          pressed={annotateMode}
+          className="hi0-art-icon-btn"
+          data-active={annotateMode ? 'true' : 'false'}
+          title={annotateMode ? t('artifact.annotateActive') : t('artifact.annotate')}
+          onClick={onToggleAnnotate}
+        >
+          <Crosshair size={13} aria-hidden="true" />
+          {!compact ? <span>{t('artifact.annotate')}</span> : null}
+        </ToggleButton>
+      ) : null}
+
+      <div className="hi0-art-menu-wrap">
+        <ChromeButton
+          className="hi0-art-menu-trigger"
+          data-open={menuOpen ? 'true' : 'false'}
+          aria-label={t('artifact.more')}
+          aria-expanded={menuOpen}
+          aria-haspopup="menu"
+          title={t('artifact.more')}
+          onClick={() => setMenuOpen((v) => !v)}
+        >
+          <MoreHorizontal size={15} aria-hidden="true" />
+        </ChromeButton>
+
+        {menuOpen ? (
+          <div
+            className="hi0-art-menu-popover"
+            data-align={menuAlign}
+            role="menu"
+            aria-label={t('artifact.more')}
+          >
+            {versions.length > 0 ? (
+              <div className="hi0-art-menu-section">
+                <div className="hi0-art-menu-label">{t('artifact.versions')}</div>
+                <select
+                  className="hi0-art-version-select hi0-art-menu-select"
+                  aria-label={t('artifact.versions')}
+                  value={selectedVersion ?? ''}
+                  onChange={(ev) => {
+                    const val = ev.target.value;
+                    onSelectVersion(val ? Number(val) : null);
+                  }}
+                >
+                  <option value="">{`${t('artifact.latest')} (v${latestVersion})`}</option>
+                  {[...versions].reverse().map((v) => (
+                    <option key={v.n} value={v.n}>
+                      {v.label ? `v${v.n} · ${v.label.slice(0, 24)}` : `v${v.n}`}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ) : null}
+
+            <div className="hi0-art-menu-section">
+              <div className="hi0-art-menu-label">{t('artifact.menu.viewport')}</div>
+              <div className="hi0-art-viewport-group hi0-art-viewport-group--menu" role="group">
+                <ChromeButton
+                  className="hi0-art-vp-btn"
+                  data-active={viewport === 'full' ? 'true' : 'false'}
+                  title={t('artifact.viewport.full')}
+                  aria-label={t('artifact.viewport.full')}
+                  onClick={() => onSelectViewport('full')}
+                >
+                  <Maximize2 size={12.5} aria-hidden="true" />
+                </ChromeButton>
+                <ChromeButton
+                  className="hi0-art-vp-btn"
+                  data-active={viewport === 1280 ? 'true' : 'false'}
+                  title={t('artifact.viewport.desktop')}
+                  aria-label={t('artifact.viewport.desktop')}
+                  onClick={() => onSelectViewport(1280)}
+                >
+                  <Monitor size={12.5} aria-hidden="true" />
+                </ChromeButton>
+                <ChromeButton
+                  className="hi0-art-vp-btn"
+                  data-active={viewport === 768 ? 'true' : 'false'}
+                  title={t('artifact.viewport.tablet')}
+                  aria-label={t('artifact.viewport.tablet')}
+                  onClick={() => onSelectViewport(768)}
+                >
+                  <Tablet size={12.5} aria-hidden="true" />
+                </ChromeButton>
+                <ChromeButton
+                  className="hi0-art-vp-btn"
+                  data-active={viewport === 400 ? 'true' : 'false'}
+                  title={t('artifact.viewport.mobile')}
+                  aria-label={t('artifact.viewport.mobile')}
+                  onClick={() => onSelectViewport(400)}
+                >
+                  <Smartphone size={12.5} aria-hidden="true" />
+                </ChromeButton>
+              </div>
+            </div>
+
+            <div className="hi0-art-menu-divider" />
+
+            <div className="hi0-art-menu-section">
+              <div className="hi0-art-menu-label">{t('artifact.menu.inspect')}</div>
+              <ChromeButton
+                role="menuitem"
+                className="hi0-art-menu-item"
+                onClick={() => openInspector('source')}
+              >
+                <Code2 size={14} aria-hidden="true" />
+                <span>{t('artifact.tabs.source')}</span>
+              </ChromeButton>
+              <ChromeButton
+                role="menuitem"
+                className="hi0-art-menu-item"
+                onClick={() => openInspector('diff')}
+              >
+                <GitCompare size={14} aria-hidden="true" />
+                <span>{t('artifact.tabs.diff')}</span>
+              </ChromeButton>
+              <ChromeButton
+                role="menuitem"
+                className="hi0-art-menu-item"
+                onClick={() => openInspector('comments')}
+              >
+                <MessageSquare size={14} aria-hidden="true" />
+                <span>{t('artifact.tabs.comments')}</span>
+              </ChromeButton>
+              <ChromeButton
+                role="menuitem"
+                className="hi0-art-menu-item"
+                onClick={() => openInspector('db')}
+              >
+                <Database size={14} aria-hidden="true" />
+                <span>{t('artifact.tabs.db')}</span>
+              </ChromeButton>
+            </div>
+
+            <div className="hi0-art-menu-divider" />
+
+            <div className="hi0-art-menu-section">
+              <ChromeButton
+                role="menuitem"
+                className="hi0-art-menu-item"
+                onClick={() => {
+                  void copyLink(shareableLink);
+                }}
+              >
+                {linkCopied ? (
+                  <Check size={14} aria-hidden="true" />
+                ) : (
+                  <Link2 size={14} aria-hidden="true" />
+                )}
+                <span>{linkCopied ? t('artifact.linkCopied') : t('artifact.copyLink')}</span>
+              </ChromeButton>
+              {previewUrl ? (
+                <a
+                  role="menuitem"
+                  className="hi0-art-menu-item"
+                  href={previewUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={() => setMenuOpen(false)}
+                >
+                  <ExternalLink size={14} aria-hidden="true" />
+                  <span>{t('artifact.openRawPage')}</span>
+                </a>
+              ) : (
+                <a
+                  role="menuitem"
+                  className="hi0-art-menu-item"
+                  href={fullViewerHref}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={() => setMenuOpen(false)}
+                >
+                  <ExternalLink size={14} aria-hidden="true" />
+                  <span>{t('artifact.openFullViewer')}</span>
+                </a>
+              )}
+              <ChromeButton
+                role="menuitem"
+                className="hi0-art-menu-item"
+                data-active={lanShared ? 'true' : 'false'}
+                onClick={() => {
+                  setMenuOpen(false);
+                  onOpenLanShare();
+                }}
+              >
+                <Share2 size={14} aria-hidden="true" />
+                <span>{t('artifact.shareLan')}</span>
+              </ChromeButton>
+            </div>
+
+            <div className="hi0-art-menu-divider" />
+
+            <div className="hi0-art-menu-section">
+              <div className="hi0-art-menu-label">{t('artifact.menu.export')}</div>
+              <a
+                role="menuitem"
+                className="hi0-art-menu-item"
+                href={getArtifactExportUrl(artifactId, 'html', selectedVersion)}
+                download
+                onClick={() => setMenuOpen(false)}
+              >
+                <FileCode2 size={14} aria-hidden="true" />
+                <span>{t('artifact.exportHtml')}</span>
+              </a>
+              <a
+                role="menuitem"
+                className="hi0-art-menu-item"
+                href={getArtifactExportUrl(artifactId, 'zip', selectedVersion)}
+                download
+                onClick={() => setMenuOpen(false)}
+              >
+                <FileArchive size={14} aria-hidden="true" />
+                <span>{t('artifact.exportZip')}</span>
+              </a>
+            </div>
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+}

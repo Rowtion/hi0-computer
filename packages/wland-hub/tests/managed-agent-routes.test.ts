@@ -853,6 +853,10 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
         'connector_search_tools',
         'connector_call',
         'hi0_system_settings',
+        'hi0_artifact_publish',
+        'hi0_artifact_read',
+        'hi0_artifact_check',
+        'hi0_artifact_data',
       ],
     );
 

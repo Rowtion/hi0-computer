@@ -74,6 +74,27 @@ The container image contains unmodified upstream packages from Debian Trixie (`m
 - **Schibsted Grotesk** — Copyright 2022 Schibsted Media Group (https://github.com/schibsted/Schibsted-Grotesk), licensed under **SIL OFL 1.1** (used in `@hi0/website`).
 - **Fragment Mono** — Copyright 2022 The Fragment Mono Project Authors (https://github.com/weiweihuanghuang/fragment-mono), licensed under **SIL OFL 1.1** (used in `@hi0/website`).
 - **Geist / Geist Mono** — Copyright Vercel Inc. (https://vercel.com/font), licensed under **SIL OFL 1.1** (used in `@hi0/float-surface` demo).
+- **Inter** (`v4.0`) — Copyright 2016 The Inter Project Authors (https://github.com/rsms/inter), licensed under **SIL OFL 1.1** (bundled offline for Hi0 Artifacts).
+- **DM Sans** (`v4.0`) — Copyright 2014 The DM Sans Project Authors (https://github.com/googlefonts/dm-fonts), licensed under **SIL OFL 1.1** (bundled offline for Hi0 Artifacts).
+- **Space Grotesk** (`v2.0`) — Copyright 2020 The Space Grotesk Project Authors (https://github.com/floriankarsten/space-grotesk), licensed under **SIL OFL 1.1** (bundled offline for Hi0 Artifacts).
+
+### Offline Artifact Runtime Libraries (`packages/wland-hub/assets/artifact-libs/`)
+Bundled locally for zero-CDN, offline-first rendering of interactive Hi0 Artifacts:
+- **React & ReactDOM** (`v18.3.1`) — MIT License (Meta Platforms, Inc.)
+- **Sucrase** (`v3.35.0`) — MIT License (Alan Pierce)
+- **Twind** (`v1.0.8`) — MIT License (Twind Contributors)
+- **Lucide** (`v0.469.0`) — ISC License (Lucide Contributors; portions MIT Feather)
+- **Chart.js** (`v4.5.0`) — MIT License (Chart.js Contributors)
+- **Recharts** (`v2.15.1`, with `prop-types` `v15.8.1`) — MIT License (Recharts Group / Facebook, Inc.)
+- **D3** (`v7.9.0`) — ISC License (Mike Bostock)
+- **Three.js** (`r188`) — MIT License (three.js authors)
+- **Mermaid** (`v11.17.2`) — MIT License (Knut Sveidqvist / Mermaid Contributors)
+- **Pele** (`v1.13.0`) — MIT License (kepano; includes ISC Lucide icon)
+- **KaTeX** (`v0.16.21`) — MIT License (Khan Academy and contributors)
+- **Grid.js** (`v5.0.2`) — MIT License (Afshin Mehrabani)
+- **Marked** (`v15.0.12`) — MIT License (MarkedJS / Christopher Jeffrey)
+- **PapaParse** (`v5.5.2`) — MIT License (Matthew Holt)
+- **Lodash** (`v4.17.21`) — MIT License (OpenJS Foundation and contributors)
 
 ---
 

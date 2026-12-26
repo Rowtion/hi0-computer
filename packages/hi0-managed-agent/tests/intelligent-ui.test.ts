@@ -417,4 +417,18 @@ test('freeform HTML track unlocks creative visual intents, injects Hi0 editorial
   });
   assert.equal(timeline?.type, 'timeline');
   assert.equal(timeline?.weight, 1);
+
+  // Offline /__hi0_libs/ assets are preserved by HTML sanitizer while external https:// CDNs are stripped
+  const withLibsHtml =
+    '<!DOCTYPE html><html><head>' +
+    '<link rel="stylesheet" href="/__hi0_libs/fonts.css">' +
+    '<script src="/__hi0_libs/chart.js"></script>' +
+    '<script src="https://cdn.example.com/evil.js"></script>' +
+    '<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter">' +
+    '</head><body><canvas id="c"></canvas></body></html>';
+  const sanitizedLibs = sanitizeInteractiveHtmlApp(withLibsHtml, 'dark');
+  assert.match(sanitizedLibs, /\/__hi0_libs\/fonts\.css/);
+  assert.match(sanitizedLibs, /\/__hi0_libs\/chart\.js/);
+  assert.equal(sanitizedLibs.includes('cdn.example.com'), false);
+  assert.equal(sanitizedLibs.includes('fonts.googleapis.com'), false);
 });

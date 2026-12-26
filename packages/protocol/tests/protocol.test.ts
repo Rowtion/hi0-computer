@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   ALL_MCP_TOOL_NAMES,
+  ARTIFACT_TOOL_NAMES,
   CODE_MODE_TOOL_NAMES,
   HubClientCommandSchema,
   MCP_TOOL_NAMES,
@@ -68,8 +69,12 @@ test('MCP_TOOL_NAMES, CODE_MODE_TOOL_NAMES, and ALL_MCP_TOOL_NAMES satisfy set a
   );
   assert.deepEqual(overlap, ['human_takeover']);
 
-  const expectedUnion = new Set<string>([...MCP_TOOL_NAMES, ...CODE_MODE_TOOL_NAMES]);
-  assert.equal(ALL_MCP_TOOL_NAMES.length, 15);
+  const expectedUnion = new Set<string>([
+    ...MCP_TOOL_NAMES,
+    ...CODE_MODE_TOOL_NAMES,
+    ...ARTIFACT_TOOL_NAMES,
+  ]);
+  assert.equal(ALL_MCP_TOOL_NAMES.length, 19);
   assert.deepEqual(new Set<string>(ALL_MCP_TOOL_NAMES), expectedUnion);
 });
 

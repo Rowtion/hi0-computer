@@ -103,10 +103,19 @@ test('MCP stdio server speaks initialize, tools/list (4 Code Mode tools), and en
     const listed = (await rpc(2, 'tools/list')) as {
       result?: { tools?: Array<{ name: string; description?: string }> };
     };
-    assert.equal(listed.result?.tools?.length, 4);
+    assert.equal(listed.result?.tools?.length, 8);
     assert.deepEqual(
       listed.result?.tools?.map((t) => t.name),
-      ['hi0_search', 'hi0_execute', 'hi0_screenshot', 'human_takeover'],
+      [
+        'hi0_search',
+        'hi0_execute',
+        'hi0_screenshot',
+        'human_takeover',
+        'hi0_artifact_publish',
+        'hi0_artifact_read',
+        'hi0_artifact_check',
+        'hi0_artifact_data',
+      ],
     );
     const execTool = listed.result?.tools?.find((t) => t.name === 'hi0_execute');
     assert.match(execTool?.description ?? '', /hi0\.deliver|Code Mode/i);
@@ -252,7 +261,16 @@ test('MCP stdio server negotiates single-stack SEP-1865 MCP Apps (zero hi0_app_*
       result?: { tools?: Array<{ name: string; _meta?: Record<string, unknown> }> };
     };
     const names = listRes.result?.tools?.map((t) => t.name) ?? [];
-    assert.deepEqual(names, ['hi0_search', 'hi0_execute', 'hi0_screenshot', 'human_takeover']);
+    assert.deepEqual(names, [
+      'hi0_search',
+      'hi0_execute',
+      'hi0_screenshot',
+      'human_takeover',
+      'hi0_artifact_publish',
+      'hi0_artifact_read',
+      'hi0_artifact_check',
+      'hi0_artifact_data',
+    ]);
     assert.equal(names.includes('hi0_app_frame'), false);
     assert.equal(names.includes('hi0_app_control'), false);
     assert.equal(names.includes('hi0_app_input'), false);
@@ -498,7 +516,7 @@ test('P0-7: stdio dispatches ping and tools/list out-of-band without deadlocking
     assert.deepEqual(pingRes.result, {});
 
     const listRes = (await rpc(5, 'tools/list', {}, 2000)) as { result?: { tools?: unknown[] } };
-    assert.equal(listRes.result?.tools?.length, 4);
+    assert.equal(listRes.result?.tools?.length, 8);
 
     // Embedded space-console viewer hands control back via /api/control/handback using viewerToken
     const handbackRes = await fetch(`${hub.url}/api/control/handback`, {

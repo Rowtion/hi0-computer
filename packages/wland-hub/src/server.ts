@@ -28,7 +28,14 @@ import { MacAppUpdater } from './app-updater.js';
 import { AppleContainerInstaller } from './apple-container-installer.js';
 import { describeControlContext, InputArbiter } from './arbiter.js';
 import { CodeModeDispatcher } from './code-mode-bridge.js';
-import { CODE_MODE_MCP_TOOL_DEFINITIONS } from './code-mode-mcp.js';
+import {
+  ALL_EXTERNAL_MCP_TOOL_DEFINITIONS,
+} from './code-mode-mcp.js';
+import {
+  ArtifactService,
+  createArtifactAgentTools,
+  createArtifactHubRouteHandler,
+} from './artifacts/index.js';
 import type { CftInstallerLike } from './cft-installer.js';
 import {
   computeExternalAgentIdleYieldMs,
@@ -128,7 +135,13 @@ import {
   type GuestArch,
   type VmRuntimeKind,
 } from './platform.js';
-import { createManagedAgentHost, type DefaultManagedBackendHooks, type ManagedAgentBackend, type ManagedAgentBackendFactoryContext } from './managed-agent-host.js';
+import {
+  convertMcpToolResponseToFxResult,
+  createManagedAgentHost,
+  type DefaultManagedBackendHooks,
+  type ManagedAgentBackend,
+  type ManagedAgentBackendFactoryContext,
+} from './managed-agent-host.js';
 import {
   createConnectorSubsystem,
   type CreateConnectorSubsystemOptions,
@@ -274,6 +287,9 @@ export function isAllowedViewerApiRoute(
   }
   if (pathname === '/api/outputs' || pathname.startsWith('/api/outputs/')) {
     return isRead || (m === 'POST' && pathname === '/api/outputs' && canControl);
+  }
+  if (pathname === '/api/artifacts' || pathname.startsWith('/api/artifacts/')) {
+    return isRead || canControl;
   }
   if (m === 'POST' && pathname === '/api/workspace/input') {
     return canControl;
@@ -758,7 +774,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     });
 
   const arbiter = new InputArbiter();
-  const activeMcpToolDefinitions = CODE_MODE_MCP_TOOL_DEFINITIONS;
+  const activeMcpToolDefinitions = ALL_EXTERNAL_MCP_TOOL_DEFINITIONS;
   const activeCodeModeAborts = new Set<AbortController>();
   const resolveCodeModeSpawnSpec = () =>
     options.codeModeSpawnSpec ??
@@ -1136,10 +1152,15 @@ export async function createHubServer(options: HubServerOptions = {}) {
     }
   }
 
+  let artifactServiceRef: ArtifactService | null = null;
   const workspacePreview = createWorkspacePreviewController({
     getWorkspaceDir: () => currentSpaceState.spaceDir || options.workspaceDir || null,
     getTheme: () => currentTheme ?? 'dark',
     getLocale: () => (systemPreferences.language === 'zh-Hans' ? 'zh-Hans' : 'en'),
+    handleArtifactHttp: (req, res, url) =>
+      artifactServiceRef ? artifactServiceRef.handlePreviewHttp(req, res, url) : false,
+    isAllowedArtifactPathname: (rawPathname) =>
+      artifactServiceRef ? artifactServiceRef.isAllowedPreviewPathname(rawPathname) : false,
   });
 
   let devPortProxyRef: DevPortProxyManager | null = null;
@@ -2056,6 +2077,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     activityLog,
     activeCodeModeAborts,
     getMcpRuntime: () => mcpRuntime,
+    getArtifactService: () => artifactServiceRef,
     getHostBrowser: () => hostBrowserInstance,
     getHostBrowserBridge: () => hostBrowserRoutes.getRuntimeBridge(),
     getDevPortProxy: () => devPortProxyRef,
@@ -2671,6 +2693,120 @@ export async function createHubServer(options: HubServerOptions = {}) {
     ...options.geminiKeyVaultOptions,
   });
 
+  const artifactService = new ArtifactService({
+    getSpaceDir: () => currentSpaceState.spaceDir || options.workspaceDir,
+    resolveAllowedSourceFile: (rawPath) => {
+      const wsRoot = currentSpaceState.spaceDir || options.workspaceDir;
+      if (!wsRoot) return null;
+      const normalized = rawPath.replace(/^\/workspace\/?/, '').trim();
+      if (!normalized) return null;
+      return resolveSafeSpacePath(wsRoot, normalized, getEffectiveSpaceRoots());
+    },
+    getPreviewOrigin: () => workspacePreview.getOrigin(),
+    getTheme: () => currentTheme ?? 'dark',
+    inspectOffscreenPageUrl: async (url, inspectOpts) => {
+      if (
+        !hostBrowserRoutes.isEnabled() ||
+        !hostBrowserInstance ||
+        typeof hostBrowserInstance.inspectOffscreenPageUrl !== 'function' ||
+        !hostBrowserInstance.isAvailable()
+      ) {
+        return null;
+      }
+      return hostBrowserInstance.inspectOffscreenPageUrl(url, inspectOpts);
+    },
+    runSample: async (sampleReq) => {
+      if (!managedAgentHostRef) {
+        throw new Error('Managed Agent host is unavailable for Artifact AI sampling.');
+      }
+      return managedAgentHostRef.sampleArtifactText({
+        input: sampleReq.input,
+        system: sampleReq.system,
+        modelTier: sampleReq.modelTier,
+        json: sampleReq.json,
+        onDelta: (delta) => sampleReq.onDelta(delta),
+        signal: sampleReq.signal,
+      });
+    },
+    execInContainer: options.vm?.execShell
+      ? async (command, execOpts) => {
+          const r = await options.vm!.execShell!(command, {
+            cwd: '/workspace',
+            timeoutMs: execOpts?.timeoutMs ?? 15_000,
+          });
+          return { exitCode: r.exitCode, stdout: r.stdout, stderr: r.stderr };
+        }
+      : undefined,
+    openGuestTunnel: (guestPort) => devPortProxy.openTunnel(guestPort),
+    isContainerOnline: () => Boolean(options.vm && options.vm.getCachedVmRunning?.() !== false),
+    onBroadcastSpatialArtifact: (payload) => {
+      seq += 1;
+      broadcastControlEvent({
+        type: 'ui.spatial_deliverable',
+        seq,
+        ...(payload.sessionId ? { sessionId: payload.sessionId } : {}),
+        outputId: `art_${payload.artifactId}`,
+        kind: 'html',
+        title: payload.title,
+        status: 'completed',
+        previewUrl: payload.previewUrl,
+        artifactId: payload.artifactId,
+        artifactVersion: payload.version,
+        final: true,
+        timestamp: Date.now(),
+        source: 'artifact',
+      });
+    },
+  });
+  artifactServiceRef = artifactService;
+
+  const artifactAgentTools = createArtifactAgentTools({
+    runMcpTool,
+    convertResult: convertMcpToolResponseToFxResult,
+    getWorkspaceDir: () => currentSpaceState.spaceDir || options.workspaceDir,
+  });
+
+  const handleArtifactRoutes = createArtifactHubRouteHandler({
+    service: artifactService,
+    readJsonBody: (req) => readJsonBody(req),
+    sendJson,
+    dispatchRefinementToManagedAgent: async ({ artifactId, version, instruction, anchor }) => {
+      if (!managedAgentHostRef) {
+        return { ok: false, error: 'Managed Agent host is not available.' };
+      }
+      if (!managedAgentHostRef.getStatus().configured) {
+        return { ok: false, error: 'Please configure an AI model provider in Hi0 Settings first.' };
+      }
+      const existing = managedAgentHostRef.listSessions(1).sessions[0];
+      const session =
+        existing && existing.status !== 'running'
+          ? existing
+          : managedAgentHostRef.createSession({ title: `Refine Artifact ${artifactId}` });
+      const anchorLines = anchor
+        ? [
+            anchor.selector ? `- CSS selector: \`${anchor.selector}\`` : '',
+            anchor.label ? `- Element label: \`${anchor.label}\`` : '',
+            anchor.quote ? `- Selected text: "${anchor.quote}"` : '',
+            anchor.x !== undefined && anchor.y !== undefined
+              ? `- Region: x=${anchor.x}, y=${anchor.y}, w=${anchor.w ?? 0}, h=${anchor.h ?? 0}`
+              : '',
+          ]
+            .filter(Boolean)
+            .join('\n')
+        : '';
+      const prompt = [
+        `The user requested a targeted refinement to Hi0 Artifact \`${artifactId}\` (currently v${version}).`,
+        anchorLines ? `Pinned UI target:\n${anchorLines}` : '',
+        `User request: ${instruction}`,
+        `Steps: 1) Call \`hi0_artifact_read({ id: "${artifactId}", includeSource: true, includeComments: true })\`. 2) Apply focused changes via \`hi0_artifact_publish({ id: "${artifactId}", baseVersion: ${version}, edits: [...] })\` (or full updated HTML/TSX if structural). 3) Verify visually with \`hi0_artifact_check({ id: "${artifactId}", captureScreenshot: true })\`.`,
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+      await managedAgentHostRef.submitInput(session.id, prompt);
+      return { ok: true, sessionId: session.id, message: 'Refinement dispatched to Hi0 Agent.' };
+    },
+  });
+
   const managedAgentHost = createManagedAgentHost({
     baseDataDir: options.baseDataDir, workspaceDir: options.workspaceDir, autoYieldOnAgentTask,
     arbiter, osUsers, shellRuns, declaredOutputs, activityLog, vm: options.vm,
@@ -2709,7 +2845,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     backend: options.managedAgentBackend, defaultBackendHooks: options.managedAgentHooks,
     secretStore: geminiKeyVault.toProviderSecretStore(),
     sharedCapabilities: hubSharedCapabilities.registry,
-    extraTools: [...connectorSubsystem.agentTools, hi0SystemSettingsTool],
+    extraTools: [...connectorSubsystem.agentTools, hi0SystemSettingsTool, ...artifactAgentTools],
   });
   managedAgentHostRef = managedAgentHost;
   desktopBridgeRef = managedAgentHost;
@@ -4186,6 +4322,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
       return;
     }
 
+    if (await handleArtifactRoutes(req, res, url, hubAuth?.canControl ?? false)) {
+      return;
+    }
+
     if (await geminiKeyRoutes.handleRequest(req, res, url)) return;
 
     if (await managedAgentRoutes.handleRequest(req, res, url)) return;
@@ -4632,6 +4772,22 @@ export async function createHubServer(options: HubServerOptions = {}) {
       ? { outputStreamIntervalMs: options.outputStreamIntervalMs }
       : {}),
     saveLiveOutput: saveCanvasOutput,
+    publishLiveHtmlArtifact: async ({ artifactId, title, html, sessionId }) => {
+      const pub = await artifactService.publish({
+        ...(artifactId ? { id: artifactId } : {}),
+        title: title || 'Interactive App',
+        html,
+        agent: 'hi0-voice',
+        openOnStage: false,
+        sessionId,
+      });
+      return {
+        artifactId: pub.artifact.id,
+        version: pub.version.n,
+        ...(pub.previewUrl ? { previewUrl: pub.previewUrl } : {}),
+        title: pub.artifact.title,
+      };
+    },
     saveLiveAudioClip: async ({ pcmBytes, sampleRateHz, label }) => {
       const wsRoot = currentSpaceState.spaceDir || options.workspaceDir;
       return saveLiveAudioClipToWorkspaceInput({
@@ -4944,6 +5100,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
             { name: 'osUsers.close', run: () => osUsers.close() },
             { name: 'hostBrowserRoutes.close', run: () => hostBrowserRoutes.close() },
             { name: 'workspacePreview.close', run: () => workspacePreview.close() },
+            { name: 'artifactService.close', run: () => artifactService.close() },
             { name: 'egressProxy.stop', run: () => egressProxy.stop() },
             { name: 'abortActiveCodeModeRuns', run: () => abortActiveCodeModeRuns() },
             { name: 'codeModeDispatcher.close', run: () => codeModeDispatcher?.close() },

@@ -3509,7 +3509,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     assert.equal(finalFrame.status, 'completed');
     const renderedHtml = String(finalFrame.html ?? '');
     assert.match(renderedHtml, /Content-Security-Policy/);
-    assert.match(renderedHtml, /connect-src 'none'/);
+    assert.match(renderedHtml, /connect-src '(?:self|none)'/);
     assert.match(renderedHtml, /<style data-hi0-tokens>/, 'Sandboxed HTML app must receive pre-injected Hi0 editorial CSS tokens');
     assert.match(renderedHtml, /--hi0-font-display:/);
     assert.doesNotMatch(renderedHtml, /evil\.invalid/);
@@ -3523,7 +3523,9 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     // Must return an isolated separate-origin previewUrl so inline <script> executes cleanly
     // without inheriting the console index.html strict `script-src 'self'` CSP!
     const previewUrl = String(finalFrame.previewUrl ?? '');
-    assert.match(previewUrl, /^http:\/\/127\.0\.0\.1:\d+\/preview\/[a-f0-9]+\/out\/.*\.html$/);
+    assert.match(previewUrl, /^http:\/\/(?:127\.0\.0\.1|[a-z2-7]{26}\.a\.localhost):\d+\/(?:a\/[a-zA-Z0-9_-]+\/|preview\/[a-f0-9]+\/out\/.*\.html)$/);
+    assert.ok(typeof finalFrame.artifactId === 'string' && finalFrame.artifactId.length > 0);
+    assert.equal(finalFrame.artifactVersion, 1);
     assert.notEqual(new URL(previewUrl).port, String(hub.port));
     const previewRes = await fetch(previewUrl);
     assert.equal(previewRes.status, 200);

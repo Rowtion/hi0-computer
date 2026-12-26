@@ -2,12 +2,34 @@ import { readFileSync, statSync } from 'node:fs';
 import { extname } from 'node:path';
 import { redactSecretText } from './redaction.js';
 
+interface OffscreenPageActionResult {
+  action: string;
+  ok: boolean;
+  value?: unknown;
+  error?: string;
+}
+
 export interface OffscreenPageVerificationResult {
   ok: boolean;
   exceptions: string[];
+  consoleErrors?: string[];
+  failedRequests?: Array<{ url: string; status?: number; errorText?: string }>;
+  brokenImages?: string[];
+  horizontalOverflow?: boolean;
+  zeroSizeVisuals?: number;
   visibleTextLength: number;
   visualElementCount: number;
   bodyHeight: number;
+  width?: number;
+  theme?: 'light' | 'dark';
+  canvasCount?: number;
+  nonBlankCanvasCount?: number;
+  webgpuAvailable?: boolean;
+  webglAvailable?: boolean;
+  measuredFps?: number;
+  screenshotBase64?: string;
+  extraScreenshotsBase64?: string[];
+  actionResults?: OffscreenPageActionResult[];
   reason?: string;
 }
 

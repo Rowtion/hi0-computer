@@ -685,6 +685,17 @@ export class OsUserManager {
     if (tool === 'human_takeover' && isReadonly) {
       return { allowed: false, reason: `只读用户「${user.displayName}」不能触发人类接管` };
     }
+    if (tool === 'hi0_artifact_publish' && isReadonly) {
+      return { allowed: false, reason: `只读用户「${user.displayName}」不能发布或修改 Artifact` };
+    }
+    if (
+      tool === 'hi0_artifact_data' &&
+      isReadonly &&
+      typeof input?.op === 'string' &&
+      ['set', 'update', 'add', 'delete', 'batch'].includes(input.op)
+    ) {
+      return { allowed: false, reason: `只读用户「${user.displayName}」禁止写入 Artifact 数据库` };
+    }
     if (
       (tool === 'app_launch' ||
         tool === 'app_window' ||

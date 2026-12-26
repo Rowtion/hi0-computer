@@ -4,6 +4,7 @@ import {
   resolveInlineHi0UiScopeKey,
   type Hi0UiDocument,
 } from './intelligent-ui-compiler';
+import { extractArtifactIdFromPreviewUrl } from '../artifacts/artifact-api';
 import type { LiveVoiceStageSource } from './useLiveDuplexVoice';
 
 const SPATIAL_DELIVERABLE_CARD_ID = '__hi0_deliverable__';
@@ -24,6 +25,8 @@ export interface SpatialDeliverableItem {
   document: Hi0UiDocument | null;
   html?: string;
   previewUrl?: string;
+  artifactId?: string;
+  artifactVersion?: number;
   naturalWidth?: number;
   naturalHeight?: number;
   synthesizing: boolean;
@@ -415,6 +418,8 @@ export interface UpsertLiveDeliverableInput {
   delta?: string;
   html?: string;
   previewUrl?: string;
+  artifactId?: string;
+  artifactVersion?: number;
   status?: string;
   final: boolean;
   sessionId?: string | null;
@@ -484,6 +489,11 @@ function buildUpdatedDeliverable(
     }
     const resolvedTitle = input.title?.trim() || prevForId?.title;
     const resolvedSavedPath = input.savedOutputPath?.trim() || prevForId?.savedOutputPath;
+    const parsedFromUrl = extractArtifactIdFromPreviewUrl(resolvedPreviewUrl);
+    const resolvedArtifactId =
+      input.artifactId?.trim() || parsedFromUrl?.artifactId || prevForId?.artifactId;
+    const resolvedArtifactVersion =
+      input.artifactVersion ?? parsedFromUrl?.version ?? prevForId?.artifactVersion;
     return {
       outputId,
       scopeKey: prevForId?.scopeKey ?? `spatial:${outputId}`,
@@ -494,6 +504,8 @@ function buildUpdatedDeliverable(
       document: null,
       ...(resolvedHtml ? { html: resolvedHtml } : {}),
       ...(resolvedPreviewUrl ? { previewUrl: resolvedPreviewUrl } : {}),
+      ...(resolvedArtifactId ? { artifactId: resolvedArtifactId } : {}),
+      ...(resolvedArtifactVersion ? { artifactVersion: resolvedArtifactVersion } : {}),
       synthesizing: Boolean(!hasReadyHtml && !input.final),
       streaming: !input.final,
       final: input.final,

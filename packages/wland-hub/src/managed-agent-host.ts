@@ -31,6 +31,8 @@ import {
   type ManagedHistoryRecallItem,
   type ManagedLiveExecutionSnapshot,
   type ManagedLiveToolActivitySnapshot,
+  type ManagedSidecarSampleInput,
+  type ManagedSidecarSampleResult,
   type ManagedSidecarUiSynthesisResult,
   type ManagedStageFrame,
   type ProviderSecretStore,
@@ -351,6 +353,9 @@ export interface ManagedAgentBackend {
     sessionId: string,
     options: ManagedSynthesizeUiOptions,
   ): Promise<ManagedSidecarUiSynthesisResult>;
+  sampleArtifactText?(
+    input: ManagedSidecarSampleInput,
+  ): Promise<ManagedSidecarSampleResult>;
   appendLiveMessage?(
     sessionId: string,
     input: {
@@ -618,6 +623,9 @@ export interface ManagedAgentHost {
     sessionId: string,
     options?: { includeStageFrame?: boolean },
   ): Promise<ManagedLiveExecutionSnapshot>;
+  sampleArtifactText(
+    input: ManagedSidecarSampleInput,
+  ): Promise<ManagedSidecarSampleResult>;
   synthesizeIntelligentUi(
     sessionId: string,
     options: ManagedSynthesizeUiOptions,
@@ -3266,6 +3274,12 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
         durationMs: 1,
         model: 'hi0-grounded-fallback',
       };
+    },
+    async sampleArtifactText(input) {
+      if (backend.sampleArtifactText) {
+        return await backend.sampleArtifactText(input);
+      }
+      throw new Error('Artifact AI sampling requires a configured Managed Agent provider.');
     },
     appendLiveMessage(sessionId, input) {
       backend.appendLiveMessage?.(sessionId, input);

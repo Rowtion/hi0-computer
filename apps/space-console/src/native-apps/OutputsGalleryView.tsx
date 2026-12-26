@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { OutputFileIcon } from '../components/OutputFileIcon';
 import type { QuickLookOriginRect } from '../components/SpaceQuickLookOverlay';
+import { ArtifactGallerySection } from '../artifacts/ArtifactGallerySection';
 import { useI18n } from '../i18n';
 import { extractFileExtension } from '../lib/file-types';
 import { hubFetch } from '../lib/hub-auth';
@@ -420,6 +421,10 @@ export function OutputsGalleryView({
       </div>
 
       <div className="hi0-og-scroll">
+        <ArtifactGallerySection
+          query={filters.query}
+          onOpenArtifact={(path, originRect) => onOpenOutput(path, [], originRect)}
+        />
         {totalNonDir === 0 ? (
           <div className="hi0-og-empty">
             <EmptyState

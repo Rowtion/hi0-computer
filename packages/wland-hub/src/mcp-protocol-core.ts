@@ -64,6 +64,54 @@ export function formatToolCallJsonRpcResult(
       : null;
 
   if (
+    toolName === 'hi0_artifact_check' &&
+    dataObj &&
+    (Array.isArray(dataObj.screenshots) || typeof dataObj.screenshotBase64 === 'string')
+  ) {
+    const imageBlocks: Array<Record<string, unknown>> = [];
+    if (Array.isArray(dataObj.screenshots)) {
+      for (const item of dataObj.screenshots) {
+        if (
+          item &&
+          typeof item === 'object' &&
+          typeof (item as { data?: unknown }).data === 'string' &&
+          (item as { data: string }).data.length > 0
+        ) {
+          imageBlocks.push({
+            type: 'image',
+            data: (item as { data: string }).data,
+            mimeType:
+              typeof (item as { mimeType?: unknown }).mimeType === 'string'
+                ? (item as { mimeType: string }).mimeType
+                : 'image/png',
+          });
+        }
+      }
+    } else if (typeof dataObj.screenshotBase64 === 'string' && dataObj.screenshotBase64.length > 0) {
+      imageBlocks.push({
+        type: 'image',
+        data: dataObj.screenshotBase64,
+        mimeType:
+          typeof dataObj.screenshotMimeType === 'string' ? dataObj.screenshotMimeType : 'image/png',
+      });
+    }
+    if (imageBlocks.length > 0) {
+      const sanitizedData = { ...dataObj };
+      delete sanitizedData.screenshots;
+      delete sanitizedData.screenshotBase64;
+      delete sanitizedData.screenshotMimeType;
+      return {
+        isError: !envelope.ok,
+        content: [
+          ...imageBlocks,
+          { type: 'text', text: JSON.stringify({ ...cleanBody, data: sanitizedData }) },
+        ],
+        ...(resultMeta ? { _meta: resultMeta } : {}),
+      };
+    }
+  }
+
+  if (
     envelope.ok &&
     toolName === 'hi0_execute' &&
     dataObj &&
@@ -143,9 +191,19 @@ export function isConcurrentReadOnlyMcpRequest(msg: {
       toolName === 'hi0_search' ||
       toolName === 'ui_observe' ||
       toolName === 'ui_screenshot' ||
-      toolName === 'hi0_screenshot'
+      toolName === 'hi0_screenshot' ||
+      toolName === 'hi0_artifact_read' ||
+      toolName === 'hi0_artifact_check'
     ) {
       return true;
+    }
+    if (toolName === 'hi0_artifact_data') {
+      const args =
+        msg.params?.arguments && typeof msg.params.arguments === 'object'
+          ? (msg.params.arguments as Record<string, unknown>)
+          : {};
+      const op = typeof args.op === 'string' ? args.op : '';
+      return op === 'get' || op === 'list' || op === 'query' || op === 'stats';
     }
     if (toolName === 'hi0_execute') {
       const args =

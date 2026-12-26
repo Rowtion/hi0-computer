@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
+  ARTIFACT_TOOL_NAMES,
   CODE_MODE_TOOL_NAMES,
   type McpToolName,
   type ToolResponse,
@@ -43,7 +44,10 @@ interface HttpMcpSessionMeta {
   mcpAppHostProfile?: McpAppHostProfile;
 }
 
-const ACTIVE_CODE_MODE_TOOL_SET = new Set<string>(CODE_MODE_TOOL_NAMES);
+const ACTIVE_CODE_MODE_TOOL_SET = new Set<string>([
+  ...CODE_MODE_TOOL_NAMES,
+  ...ARTIFACT_TOOL_NAMES,
+]);
 
 export function canUserControlDesktop(user: OsUser): boolean {
   if (!user.enabled) return false;
@@ -333,7 +337,7 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
         kind: 'error',
         status: 400,
         code: 'ACTION_BLOCKED',
-        message: `Tool "${toolName}" is not exposed on the external Code Mode MCP surface. Use hi0_search, hi0_execute (with hi0.* SDK), hi0_screenshot, or human_takeover.`,
+        message: `Tool "${toolName}" is not exposed on the external MCP surface. Use hi0_search, hi0_execute (with hi0.* SDK), hi0_screenshot, human_takeover, or hi0_artifact_*.`,
       };
     }
 

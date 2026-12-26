@@ -158,6 +158,12 @@ export interface ManagedLiveWebSocketDeps {
     filename?: string;
     sessionId: string;
   }) => Promise<{ path: string; relPath: string; title: string; previewUrl?: string } | null>;
+  publishLiveHtmlArtifact?: (input: {
+    artifactId?: string;
+    title?: string;
+    html: string;
+    sessionId: string;
+  }) => Promise<{ artifactId: string; version: number; previewUrl?: string; title: string } | null>;
   saveLiveAudioClip?: (input: {
     pcmBytes: Buffer;
     sampleRateHz: number;
@@ -1016,6 +1022,7 @@ export function createManagedLiveWebSocketController(
       title: string;
       kind: 'html' | 'hi0-ui';
     }> = [];
+    const artifactIdByOutputId = new Map<string, string>();
     const completedCanvasArtifacts = new Map<
       string,
       {
@@ -2016,6 +2023,29 @@ export function createManagedLiveWebSocketController(
               if (safeHtml) {
                 let savedPath: string | undefined;
                 let previewUrl: string | undefined;
+                let publishedArtifactId: string | undefined;
+                let publishedArtifactVersion: number | undefined;
+                if (deps.publishLiveHtmlArtifact) {
+                  const existingArtId = isInPlaceUpdate
+                    ? artifactIdByOutputId.get(outputId)
+                    : undefined;
+                  const published = await deps
+                    .publishLiveHtmlArtifact({
+                      ...(existingArtId ? { artifactId: existingArtId } : {}),
+                      title: cleanTitle || cleanGoal.slice(0, 72),
+                      html: safeHtml,
+                      sessionId: synthesisSessionId,
+                    })
+                    .catch(() => null);
+                  if (published?.artifactId) {
+                    publishedArtifactId = published.artifactId;
+                    publishedArtifactVersion = published.version;
+                    artifactIdByOutputId.set(outputId, published.artifactId);
+                    if (published.previewUrl) {
+                      previewUrl = published.previewUrl;
+                    }
+                  }
+                }
                 if (deps.saveLiveOutput) {
                   const saved = await deps
                     .saveLiveOutput({
@@ -2028,7 +2058,7 @@ export function createManagedLiveWebSocketController(
                   if (saved?.path) {
                     savedPath = saved.path;
                   }
-                  if (saved?.previewUrl) {
+                  if (!previewUrl && saved?.previewUrl) {
                     previewUrl = saved.previewUrl;
                   }
                 }
@@ -2037,9 +2067,11 @@ export function createManagedLiveWebSocketController(
                   const historyLabel = cleanTitle || cleanGoal.slice(0, 64);
                   deps.host.appendLiveMessage?.(synthesisSessionId, {
                     role: 'assistant',
-                    text: savedPath
-                      ? `Interactive app ready on canvas: ${historyLabel} (${savedPath})`
-                      : `Interactive app ready on canvas: ${historyLabel}`,
+                    text: publishedArtifactId
+                      ? `Interactive artifact ready on canvas: ${historyLabel} (${publishedArtifactId}@v${publishedArtifactVersion ?? 1})`
+                      : savedPath
+                        ? `Interactive app ready on canvas: ${historyLabel} (${savedPath})`
+                        : `Interactive app ready on canvas: ${historyLabel}`,
                     titleHint: historyLabel,
                   });
                 } catch {
@@ -2076,6 +2108,8 @@ export function createManagedLiveWebSocketController(
                   text: '',
                   html: safeHtml,
                   ...(previewUrl ? { previewUrl } : {}),
+                  ...(publishedArtifactId ? { artifactId: publishedArtifactId } : {}),
+                  ...(publishedArtifactVersion ? { artifactVersion: publishedArtifactVersion } : {}),
                   final: true,
                   ...(savedPath ? { savedOutputPath: savedPath } : {}),
                   timestamp: Date.now(),
