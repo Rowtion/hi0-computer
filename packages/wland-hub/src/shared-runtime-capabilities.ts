@@ -3,31 +3,25 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import {
-  buildGroundedFallbackHi0UiDocument,
   buildSynthesizeIntelligentUiParametersSchema,
   createCoreSharedCapabilities,
-  extractInteractiveHtmlFromStream,
-  extractRawHi0UiJsonFromStream,
   formatCurrentLocalTimeInfo,
-  inferIntelligentUiSynthesisMode,
   isNativeGoogleGeminiUrl,
-  normalizeHi0UiDocument,
   parseTimerScheduleInput,
-  sanitizeInteractiveHtmlApp,
-  shouldAutoGroundDashboardGoal,
-  stripVoiceChatbotButtons,
-  wrapCanonicalHi0UiMarkdownFence,
   type ForgetUserProfileResult,
   type IntelligentUiSynthesisRequest,
   type ManagedHistoryRecallItem,
   type RememberUserProfileResult,
   type SharedCapabilityContext,
   type SharedCapabilityRegistry,
-  type SynthesizableStageSource,
   type UiSynthesisMilestone,
   type UiSynthesisPhase,
   type UiSynthesisProgressEvent,
 } from '@hi0/managed-agent';
+import {
+  prepareIntelligentUiSynthesis,
+  runIntelligentUiSynthesisPipeline,
+} from './intelligent-ui-synthesis.js';
 import type { LiveReflexHostBrowserLike } from './managed-live-reflex.js';
 import { redactSecretText } from './redaction.js';
 import type { ShadowCompositor } from './shadow-compositor.js';
@@ -1814,47 +1808,32 @@ export function createHubSharedCapabilities(
         if (!rawGoal) {
           return { ok: false, error: 'missing_synthesis_goal' };
         }
-        const cleanGoal = redactSecretText(rawGoal).trim();
-        const rawTarget =
-          typeof rawArgs.targetOutputId === 'string' &&
-          /^[a-zA-Z0-9_-]{4,64}$/.test(rawArgs.targetOutputId.trim())
-            ? rawArgs.targetOutputId.trim()
-            : '';
-        const previousArtifact = rawTarget ? canvasArtifacts.getArtifact(rawTarget) : null;
-        const isInPlaceUpdate = Boolean(rawTarget);
-        const outputId = rawTarget || `iui_${randomUUID().slice(0, 8)}`;
-        const cleanTitle =
-          (typeof rawArgs.title === 'string' && rawArgs.title.trim()
-            ? redactSecretText(rawArgs.title).trim()
-            : undefined) ?? previousArtifact?.title;
         const rawKind =
           typeof rawArgs.kind === 'string' ? rawArgs.kind.trim().toLowerCase() : '';
         const explicitKind: 'auto' | 'app' | 'dashboard' | undefined =
           rawKind === 'app' || rawKind === 'dashboard' || rawKind === 'auto'
             ? rawKind
             : undefined;
-        const effectiveKind: 'auto' | 'app' | 'dashboard' | undefined =
-          explicitKind && explicitKind !== 'auto'
-            ? explicitKind
-            : previousArtifact
-              ? previousArtifact.kind === 'html'
-                ? 'app'
-                : 'dashboard'
-              : explicitKind;
-        const contextNotes =
-          typeof rawArgs.contextNotes === 'string' && rawArgs.contextNotes.trim()
-            ? redactSecretText(rawArgs.contextNotes).trim()
-            : undefined;
         const saveToOutputs =
           typeof rawArgs.saveToOutputs === 'boolean' ? rawArgs.saveToOutputs : true;
         const theme = deps.getCurrentTheme?.() === 'light' ? 'light' : 'dark';
-        const synthMode = inferIntelligentUiSynthesisMode({
-          goal: cleanGoal,
-          ...(effectiveKind ? { kind: effectiveKind } : {}),
-          ...(cleanTitle ? { title: cleanTitle } : {}),
-          ...(contextNotes ? { contextNotes } : {}),
+        const plan = prepareIntelligentUiSynthesis({
+          goal: rawGoal,
+          ...(typeof rawArgs.title === 'string' && rawArgs.title.trim()
+            ? { title: rawArgs.title }
+            : {}),
+          ...(explicitKind ? { kind: explicitKind } : {}),
+          ...(typeof rawArgs.targetOutputId === 'string'
+            ? { targetOutputId: rawArgs.targetOutputId }
+            : {}),
+          ...(typeof rawArgs.contextNotes === 'string' && rawArgs.contextNotes.trim()
+            ? { contextNotes: rawArgs.contextNotes }
+            : {}),
+          theme,
+          saveToOutputs,
+          getPreviousArtifact: (id) => canvasArtifacts.getArtifact(id),
         });
-        const deliverableKind: 'html' | 'hi0-ui' = synthMode === 'app' ? 'html' : 'hi0-ui';
+        const { outputId } = plan;
 
         cancelCanvasSynthesis(outputId);
         const synthAbort = new AbortController();
@@ -1869,338 +1848,47 @@ export function createHubSharedCapabilities(
         const synthesize = deps.synthesizeIntelligentUi!;
 
         try {
-          broadcast({
-            sessionId: ctx.sessionId,
-            outputId,
-            kind: deliverableKind,
-            ...(cleanTitle ? { title: cleanTitle } : {}),
-            status: 'synthesizing',
-            delta: '',
-            text: '',
-            final: false,
-            timestamp: Date.now(),
-            source: 'text-agent',
-          });
-
-          let recentSearches: CachedWebSearchRecord[] =
-            synthMode === 'app' ? [] : [...getRecentWebSearches(ctx.sessionId, 10 * 60 * 1000)];
-          if (
-            synthMode === 'dashboard' &&
-            recentSearches.length === 0 &&
-            shouldAutoGroundDashboardGoal(cleanGoal, cleanTitle)
-          ) {
-            const autoQuery =
-              cleanTitle && cleanTitle.length >= 4 && !cleanGoal.includes(cleanTitle)
-                ? `${cleanTitle} ${cleanGoal}`.slice(0, 180)
-                : cleanGoal.slice(0, 180);
-            const autoRecord = await runWebSearch(autoQuery, ctx.sessionId, 5, {
-              signal: synthAbort.signal,
-              timeoutMs:
-                deps.dashboardAutoGroundingTimeoutMs ?? DASHBOARD_AUTO_GROUNDING_TIMEOUT_MS,
-            }).catch(() => null);
-            if (autoRecord) recentSearches = [autoRecord];
-          }
-
-          if (synthAbort.signal.aborted) {
-            return { ok: false, aborted: true, outputId };
-          }
-
-          const stageSources: SynthesizableStageSource[] = [];
-          const seenUrl = new Set<string>();
-          const searchFactSections: string[] = [];
-          for (const rec of recentSearches.slice(-3)) {
-            if (rec.answer) {
-              searchFactSections.push(
-                `[Verified Web Lookup: "${redactSecretText(rec.query).slice(0, 120)}"]\n${redactSecretText(rec.answer).slice(0, 1400)}`,
-              );
-            }
-            for (const src of rec.sources.slice(0, 5)) {
-              if (!src.url || seenUrl.has(src.url)) continue;
-              seenUrl.add(src.url);
-              const cleanDomain = resolveCleanSearchSourceDomain(src.url, src.title);
-              stageSources.push({
-                url: src.url,
-                domain: cleanDomain,
-                title: redactSecretText(src.title || cleanDomain).slice(0, 140),
-                ...(src.snippet
-                  ? { textPreview: redactSecretText(src.snippet).slice(0, 420) }
-                  : rec.answer
-                    ? { textPreview: redactSecretText(rec.answer).slice(0, 420) }
-                    : {}),
-              });
-            }
-          }
-
-          const cardSources = stageSources.slice(0, 6).map((s) => ({
-            label: (s.title || s.domain).slice(0, 84),
-            url: s.url,
-            domain: s.domain,
-          }));
-          const combinedContextNotes = [contextNotes ?? '', ...searchFactSections]
-            .filter(Boolean)
-            .join('\n\n')
-            .slice(0, 2400);
-          const displayLabel = cleanTitle || cleanGoal.slice(0, 48) || 'Interactive UI';
-
-          const synthReq: IntelligentUiSynthesisRequest = {
-            goal: cleanGoal,
-            kind: synthMode,
-            theme,
-            ...(cleanTitle ? { title: cleanTitle } : {}),
-            ...(combinedContextNotes ? { contextNotes: combinedContextNotes } : {}),
-            ...(previousArtifact?.content ? { previousContent: previousArtifact.content } : {}),
-            stageSources: stageSources.slice(0, 8),
-            saveToOutputs,
-          };
-
-          if (synthMode === 'app') {
-            let safeHtml = '';
-            try {
-              const synthRes = await synthesize(ctx.sessionId, {
-                ...synthReq,
-                outputId,
+          const result = await runIntelligentUiSynthesisPipeline(ctx.sessionId, plan, {
+            signal: synthAbort.signal,
+            synthesize,
+            saveGenerationByOutputId,
+            resolveSourceDomain: resolveCleanSearchSourceDomain,
+            isStopped: () => synthAbort.signal.aborted,
+            isOutputOpen: () => !synthAbort.signal.aborted,
+            emitFrame: (frame) => {
+              broadcast({ ...frame, source: 'text-agent' });
+            },
+            getRecentWebSearches,
+            runAutoGroundWebSearch: (query) =>
+              runWebSearch(query, ctx.sessionId, 5, {
                 signal: synthAbort.signal,
-                onProgress: (progress) => {
-                  if (synthAbort.signal.aborted) return;
-                  broadcast({
-                    sessionId: ctx.sessionId,
-                    outputId,
-                    kind: 'html',
-                    ...(cleanTitle ? { title: cleanTitle } : {}),
-                    status: 'streaming',
-                    phase: progress.phase,
-                    ...(progress.milestone ? { milestone: progress.milestone } : {}),
-                    ...(typeof progress.charsReceived === 'number'
-                      ? { charsReceived: progress.charsReceived }
-                      : {}),
-                    ...(typeof progress.attempt === 'number' ? { attempt: progress.attempt } : {}),
-                    delta: '',
-                    final: false,
-                    timestamp: Date.now(),
-                    source: 'text-agent',
-                  });
-                },
-              });
-              if (synthAbort.signal.aborted) {
-                return { ok: false, aborted: true, outputId };
-              }
-              const preSanitized =
-                typeof synthRes.safeHtml === 'string' ? synthRes.safeHtml : undefined;
-              if (preSanitized !== undefined) {
-                if (/<(?:div|canvas|svg|main|section|body|script|table)\b/i.test(preSanitized)) {
-                  safeHtml = preSanitized;
-                }
-              } else {
-                const extractedHtml = extractInteractiveHtmlFromStream(synthRes.rawText).html;
-                if (extractedHtml) {
-                  const hardened = sanitizeInteractiveHtmlApp(extractedHtml, theme);
-                  if (/<(?:div|canvas|svg|main|section|body|script|table)\b/i.test(hardened)) {
-                    safeHtml = hardened;
-                  }
-                }
-              }
-            } catch {
-              safeHtml = '';
-            }
-
-            if (synthAbort.signal.aborted) {
-              return { ok: false, aborted: true, outputId };
-            }
-
-            if (safeHtml) {
-              canvasArtifacts.rememberArtifact({
-                outputId,
-                kind: 'html',
-                title: displayLabel,
-                content: safeHtml,
-              });
-              // Broadcast validated HTML immediately before awaiting disk persistence
-              broadcast({
-                sessionId: ctx.sessionId,
-                outputId,
-                kind: 'html',
-                ...(cleanTitle ? { title: cleanTitle } : {}),
-                status: 'completed',
-                delta: '',
-                text: '',
-                html: safeHtml,
-                final: true,
-                timestamp: Date.now(),
-                source: 'text-agent',
-              });
-
-              if (saveToOutputs && deps.saveCanvasOutput) {
-                const saveGen = (saveGenerationByOutputId.get(outputId) ?? 0) + 1;
-                saveGenerationByOutputId.set(outputId, saveGen);
-                const safeSlug =
-                  displayLabel
-                    .toLowerCase()
-                    .replace(/[^a-z0-9\u4e00-\u9fff]+/g, '-')
-                    .replace(/^-+|-+$/g, '')
-                    .slice(0, 40) || outputId;
-                void deps
-                  .saveCanvasOutput({
-                    title: displayLabel,
-                    content: safeHtml,
-                    filename: `${outputId}_${safeSlug}.html`,
-                    sessionId: ctx.sessionId,
-                  })
-                  .then((saved) => {
-                    if (
-                      synthAbort.signal.aborted ||
-                      activeTextSyntheses.has(outputId) ||
-                      saveGenerationByOutputId.get(outputId) !== saveGen
-                    ) {
-                      return;
-                    }
-                    const savedPath = saved?.path || undefined;
-                    const previewUrl = saved?.previewUrl || undefined;
-                    if (savedPath || previewUrl) {
-                      broadcast({
-                        sessionId: ctx.sessionId,
-                        outputId,
-                        kind: 'html',
-                        ...(cleanTitle ? { title: cleanTitle } : {}),
-                        status: 'completed',
-                        delta: '',
-                        ...(previewUrl ? { previewUrl } : {}),
-                        ...(savedPath ? { savedOutputPath: savedPath } : {}),
-                        final: true,
-                        timestamp: Date.now(),
-                        source: 'text-agent',
-                      });
-                    }
-                  })
-                  .catch(() => {
-                    // Non-fatal persistence safeguard
-                  });
-              }
-
-              return {
-                ok: true,
-                ready: true,
-                renderedOnCanvas: true,
-                outputId,
-                mode: 'app',
-                inPlaceUpdate: isInPlaceUpdate,
-                title: displayLabel,
-              };
-            }
-          }
-
-          let lastFencedText = '';
-          let lastEmitMs = 0;
-          let finalFencedText = '';
-          try {
-            const synthRes = await synthesize(ctx.sessionId, {
-              ...synthReq,
-              kind: 'dashboard',
-              outputId,
-              signal: synthAbort.signal,
-              onDelta: (_delta, accumulated) => {
-                if (synthAbort.signal.aborted) return;
-                const nowMs = Date.now();
-                if (nowMs - lastEmitMs < 110) return;
-                const fenced = redactSecretText(
-                  wrapCanonicalHi0UiMarkdownFence(accumulated, false),
-                );
-                if (!fenced || fenced === lastFencedText) return;
-                lastEmitMs = nowMs;
-                const deltaChunk = fenced.startsWith(lastFencedText)
-                  ? fenced.slice(lastFencedText.length)
-                  : fenced;
-                lastFencedText = fenced;
-                broadcast({
-                  sessionId: ctx.sessionId,
-                  outputId,
-                  kind: 'hi0-ui',
-                  ...(cleanTitle ? { title: cleanTitle } : {}),
-                  status: 'streaming',
-                  delta: deltaChunk,
-                  text: fenced,
-                  ...(cardSources.length > 0 ? { sources: cardSources } : {}),
-                  final: false,
-                  timestamp: nowMs,
-                  source: 'text-agent',
-                });
-              },
-            });
-            if (synthAbort.signal.aborted) {
-              return { ok: false, aborted: true, outputId };
-            }
-            const { jsonBody } = extractRawHi0UiJsonFromStream(synthRes.rawText);
-            if (jsonBody) {
-              try {
-                const normalized = normalizeHi0UiDocument(JSON.parse(jsonBody));
-                const cleaned = normalized ? stripVoiceChatbotButtons(normalized) : null;
-                if (cleaned) {
-                  finalFencedText = redactSecretText(
-                    `\`\`\`hi0-ui\n${JSON.stringify(cleaned, null, 2)}\n\`\`\``,
-                  );
-                }
-              } catch {
-                // Fall back cleanly below
-              }
-            }
-          } catch {
-            // Fall back cleanly below if not aborted
-          }
-
-          if (synthAbort.signal.aborted) {
-            return { ok: false, aborted: true, outputId };
-          }
-
-          if (!finalFencedText) {
-            const fallbackDoc = buildGroundedFallbackHi0UiDocument(synthReq);
-            finalFencedText = redactSecretText(
-              `\`\`\`hi0-ui\n${JSON.stringify(fallbackDoc, null, 2)}\n\`\`\``,
-            );
-          }
-
-          let savedPath: string | undefined;
-          if (saveToOutputs && deps.saveCanvasOutput) {
-            const saved = await deps
-              .saveCanvasOutput({
-                title: displayLabel,
-                content: finalFencedText,
-                sessionId: ctx.sessionId,
-              })
-              .catch(() => null);
-            if (saved?.path) savedPath = saved.path;
-          }
-
-          canvasArtifacts.rememberArtifact({
-            outputId,
-            kind: 'hi0-ui',
-            title: displayLabel,
-            content: finalFencedText,
-          });
-          broadcast({
-            sessionId: ctx.sessionId,
-            outputId,
-            kind: 'hi0-ui',
-            ...(cleanTitle ? { title: cleanTitle } : {}),
-            status: 'completed',
-            delta: finalFencedText.startsWith(lastFencedText)
-              ? finalFencedText.slice(lastFencedText.length)
-              : finalFencedText,
-            text: finalFencedText,
-            ...(cardSources.length > 0 ? { sources: cardSources } : {}),
-            ...(savedPath ? { savedOutputPath: savedPath } : {}),
-            final: true,
-            timestamp: Date.now(),
-            source: 'text-agent',
+                timeoutMs:
+                  deps.dashboardAutoGroundingTimeoutMs ?? DASHBOARD_AUTO_GROUNDING_TIMEOUT_MS,
+              }),
+            includeSourcesOnStreaming: true,
+            rememberArtifact: (entry) => canvasArtifacts.rememberArtifact(entry),
+            ...(deps.saveCanvasOutput
+              ? { saveOutput: (input) => deps.saveCanvasOutput!(input) }
+              : {}),
+            canEmitSavedHtmlMetadata: (id, saveGen) =>
+              !synthAbort.signal.aborted &&
+              !activeTextSyntheses.has(id) &&
+              saveGenerationByOutputId.get(id) === saveGen,
+            fallbackAppToDashboardSynthesis: true,
           });
 
+          if (result.status === 'aborted') {
+            return { ok: false, aborted: true, outputId: result.outputId };
+          }
           return {
             ok: true,
             ready: true,
             renderedOnCanvas: true,
-            outputId,
-            mode: 'dashboard',
-            inPlaceUpdate: isInPlaceUpdate,
-            title: displayLabel,
-            ...(savedPath ? { savedOutputPath: savedPath } : {}),
+            outputId: result.outputId,
+            mode: result.mode,
+            inPlaceUpdate: result.inPlaceUpdate,
+            title: result.title,
+            ...(result.savedOutputPath ? { savedOutputPath: result.savedOutputPath } : {}),
           };
         } finally {
           activeTextSyntheses.delete(outputId);
