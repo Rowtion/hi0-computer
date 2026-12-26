@@ -108,6 +108,10 @@ export interface OnboardingByokBrainFormProps {
   onSavedBrain: (summary: SavedBrainSummary) => void;
   /** Optional custom panel rendered in place of the default auth fields when Gemini is selected. */
   renderGeminiPanel?: () => ReactNode;
+  /** Disables form submission (both button click and Enter-key submit) when true. */
+  submitDisabled?: boolean;
+  /** Displays the pending engine-check status row above the primary submit button when true. */
+  engineCheckPending?: boolean;
 }
 
 function chooseAutoRecommendedModel(params: {
@@ -161,6 +165,8 @@ export function OnboardingByokBrainForm({
   active,
   onSavedBrain,
   renderGeminiPanel,
+  submitDisabled,
+  engineCheckPending,
 }: OnboardingByokBrainFormProps) {
   const { t } = useI18n();
   const managed = useManagedAgent(active);
@@ -466,7 +472,7 @@ export function OnboardingByokBrainForm({
   };
 
   const handleVerifyAndContinue = useCallback(async () => {
-    if (saving) return;
+    if (saving || submitDisabled) return;
     setSaveError(null);
 
     if (currentPreset.authKind === 'oauth' && !isRelay) {
@@ -632,6 +638,7 @@ export function OnboardingByokBrainForm({
     savedOauthConnected,
     saving,
     selectedProviderId,
+    submitDisabled,
     t,
   ]);
 
@@ -941,11 +948,26 @@ export function OnboardingByokBrainForm({
         <Alert tone="danger" title={saveError} />
       ) : null}
 
+      {engineCheckPending ? (
+        <div
+          className="hi0-os-ob__wake-checking"
+          data-status="engine-checking"
+          role="status"
+          aria-live="polite"
+        >
+          <svg className="hi0-os-ob__spinner" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+            <circle cx="9" cy="9" r="6.5" stroke="currentColor" strokeOpacity="0.22" strokeWidth="2" />
+            <path d="M9 2.5A6.5 6.5 0 0 1 15.5 9" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+          </svg>
+          <span>{t('onboarding.os.subChecking')}</span>
+        </div>
+      ) : null}
+
       {/* 4. Primary Verify & Continue Action */}
       <button
         type="submit"
         className="hi0-os-ob__email-submit"
-        disabled={saving}
+        disabled={saving || Boolean(submitDisabled)}
         data-action="save-onboarding-brain"
       >
         {saving ? t('onboarding.os.authVerifying') : t('onboarding.os.authVerifyContinue')}

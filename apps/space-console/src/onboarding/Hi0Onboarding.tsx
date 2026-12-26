@@ -78,7 +78,11 @@ import {
 } from './bootstrap-start';
 import { saveOnboardingGeminiKey } from './gemini-key-save';
 import { resolveGeminiModelFromDiscovered } from './gemini-model-resolver';
-import { canStartDirectWake, isAct0EngineCheckPending } from './voice-bootstrap-state';
+import {
+  canStartDirectWake,
+  isAct0EngineCheckPending,
+  resolveAct0PendingWakeAction,
+} from './voice-bootstrap-state';
 import { OnboardingByokBrainForm, type SavedBrainSummary } from './OnboardingByokBrainForm';
 import { OnboardingModelSystemStep } from './OnboardingModelSystemStep';
 import '../settings/agent-models.css';
@@ -802,6 +806,7 @@ export function Hi0Onboarding({
   const [startingAction, setStartingAction] = useState(false);
   const [exiting, setExiting] = useState(false);
   const [wakingToAbyss, setWakingToAbyss] = useState(false);
+  const [pendingAct0WakeAfterSave, setPendingAct0WakeAfterSave] = useState(false);
   const exitTimerRef = useRef<number | null>(null);
   const [bootstrap, setBootstrap] = useState<RuntimeBootstrapSnapshot | null>(() =>
     reconfigureMode
@@ -938,6 +943,7 @@ export function Hi0Onboarding({
     if (!open) return;
     setSetupStep(initialStep);
     setWakingToAbyss(false);
+    setPendingAct0WakeAfterSave(false);
     setCloudSoonNotice(false);
     if (reconfigureMode) {
       setConfirmed(true);
@@ -1627,6 +1633,13 @@ export function Hi0Onboarding({
     wslNeedsReboot: wsl.needsReboot,
   });
 
+  const directWakeAllowedRef = useRef(directWakeAllowed);
+  directWakeAllowedRef.current = directWakeAllowed;
+  const isReadyRef = useRef(isReady);
+  isReadyRef.current = isReady;
+  const openRef = useRef(open);
+  openRef.current = open;
+
   const showAct0KeyGate =
     !isNeedEngine &&
     !bootstrap?.needsReboot &&
@@ -1719,6 +1732,7 @@ export function Hi0Onboarding({
     if (!open) {
       setExiting(false);
       setWakingToAbyss(false);
+      setPendingAct0WakeAfterSave(false);
       setBootstrapStartError(null);
       setConnectingClients(false);
       setConnectError(null);
@@ -1785,13 +1799,13 @@ export function Hi0Onboarding({
         activeModelLabel: summary.model,
       }));
       await awaitAgentChangedRefresh(onAgentChanged);
-      if (isError) {
-        void triggerBootstrapStart({ recordStartError: false });
-      }
-      if (!reconfigureMode && !directWakeAllowed) {
+      if (!openRef.current) return;
+      if (isError) void triggerBootstrapStart({ recordStartError: false });
+      if (!reconfigureMode && !directWakeAllowedRef.current) {
+        setPendingAct0WakeAfterSave(true);
         return;
       }
-      if (!reconfigureMode && !isReady && onStartVoiceBootstrap) {
+      if (!reconfigureMode && !isReadyRef.current && onStartVoiceBootstrap) {
         setWakingToAbyss(true);
         onStartVoiceBootstrap({ runtimeReady: false, silent: true });
         return;
@@ -1799,16 +1813,59 @@ export function Hi0Onboarding({
       handleEnterDesktop();
     },
     [
-      directWakeAllowed,
       handleEnterDesktop,
       isError,
-      isReady,
       onAgentChanged,
       onStartVoiceBootstrap,
       reconfigureMode,
       triggerBootstrapStart,
     ],
   );
+
+  useEffect(() => {
+    const inEngineRecovery =
+      isNeedEngine ||
+      isError ||
+      Boolean(bootstrap?.needsReboot) ||
+      Boolean(wsl.needsReboot) ||
+      bootstrap?.phase === 'need_container_cli' ||
+      bootstrap?.phase === 'error';
+    const action = resolveAct0PendingWakeAction({
+      open,
+      pendingWakeAfterSave: pendingAct0WakeAfterSave,
+      reconfigureMode,
+      directWakeAllowed,
+      isReady,
+      hasVoiceBootstrap: Boolean(onStartVoiceBootstrap),
+      inEngineRecovery,
+      wakingToAbyss,
+    });
+    if (action === 'noop' || action === 'wait') return;
+    setPendingAct0WakeAfterSave(false);
+    if (action === 'clear') return;
+    if (action === 'wake_abyss' && onStartVoiceBootstrap) {
+      setWakingToAbyss(true);
+      onStartVoiceBootstrap({ runtimeReady: false, silent: true });
+      return;
+    }
+    if (action === 'enter_desktop') {
+      handleEnterDesktop();
+    }
+  }, [
+    bootstrap?.needsReboot,
+    bootstrap?.phase,
+    directWakeAllowed,
+    handleEnterDesktop,
+    isError,
+    isNeedEngine,
+    isReady,
+    onStartVoiceBootstrap,
+    open,
+    pendingAct0WakeAfterSave,
+    reconfigureMode,
+    wakingToAbyss,
+    wsl.needsReboot,
+  ]);
 
   const handleSkipAct0 = useCallback(() => {
     if (exiting || wakingToAbyss) return;
@@ -2541,6 +2598,8 @@ export function Hi0Onboarding({
                   <OnboardingByokBrainForm
                     active={open && showAct0KeyGate && setupStep === 'login'}
                     onSavedBrain={(summary) => void handleAct0BrainSaved(summary)}
+                    engineCheckPending={engineCheckPending}
+                    submitDisabled={exiting || (!reconfigureMode && !directWakeAllowed)}
                     renderGeminiPanel={() =>
                       geminiVoiceAlreadyReady ? (
                         <div className="hi0-os-ob__wake-ready">

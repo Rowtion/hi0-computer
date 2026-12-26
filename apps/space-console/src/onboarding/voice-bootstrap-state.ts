@@ -131,6 +131,39 @@ export function canStartDirectWake(input: {
   return true;
 }
 
+type Act0PendingWakeAction = 'clear' | 'noop' | 'wait' | 'wake_abyss' | 'enter_desktop';
+
+/**
+ * Resolves what to do when an Act 0 BYOK save completed while `directWakeAllowed` was still false.
+ * Clears the pending flag if the modal closes, onboarding switches to engine recovery, or wake
+ * is already in progress; otherwise waits until `directWakeAllowed` becomes true and triggers
+ * either the abyss voice bootstrap or desktop transition.
+ */
+export function resolveAct0PendingWakeAction(input: {
+  open: boolean;
+  pendingWakeAfterSave: boolean;
+  reconfigureMode: boolean;
+  directWakeAllowed: boolean;
+  isReady: boolean;
+  hasVoiceBootstrap: boolean;
+  inEngineRecovery: boolean;
+  wakingToAbyss?: boolean;
+}): Act0PendingWakeAction {
+  if (!input.open || input.inEngineRecovery || input.wakingToAbyss) {
+    return input.pendingWakeAfterSave ? 'clear' : 'noop';
+  }
+  if (!input.pendingWakeAfterSave) {
+    return 'noop';
+  }
+  if (!input.reconfigureMode && !input.directWakeAllowed) {
+    return 'wait';
+  }
+  if (!input.reconfigureMode && !input.isReady && input.hasVoiceBootstrap) {
+    return 'wake_abyss';
+  }
+  return 'enter_desktop';
+}
+
 type AbyssBootstrapPollOutcome =
   | { kind: 'recover'; reason: 'need_container_cli' | 'needs_reboot' | 'error' }
   | { kind: 'progress'; ready: boolean; percent: number };
