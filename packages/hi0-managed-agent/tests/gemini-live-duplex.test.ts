@@ -42,6 +42,7 @@ import {
   resolveHi0VoiceSelection,
   sanitizeInteractiveHtmlApp,
   sanitizeLiveTranscriptText,
+  SharedCapabilityRegistry,
   smokeTestInteractiveHtmlApp,
   splitProgressiveOutputDeltas,
   warmSmokeTestWorkerPool,
@@ -3944,6 +3945,209 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     );
 
     await transport.detach();
+  });
+
+  it('propagates per-call AbortSignal to sharedCapabilities on toolCallCancellation and suppresses toolResponse', async () => {
+    const upstreamPayloads: Record<string, unknown>[] = [];
+    const telemetry: GeminiLiveToolCallTelemetry[] = [];
+    let peerRef: MockWsPeer | null = null;
+    let markSlowStarted!: () => void;
+    const slowStarted = new Promise<void>((r) => {
+      markSlowStarted = r;
+    });
+
+    const receivedSignals = new Map<string, AbortSignal | undefined>();
+    let abortEventFired = false;
+
+    const sharedCapabilities = new SharedCapabilityRegistry();
+    sharedCapabilities.register({
+      name: 'slow_shared_tool',
+      description: 'Test shared capability that honors AbortSignal',
+      parameters: {
+        type: 'object',
+        properties: { mode: { type: 'string' } },
+      },
+      exposure: 'both',
+      execute: async (args, ctx) => {
+        const mode = String(args.mode ?? '');
+        receivedSignals.set(mode, ctx.signal);
+        if (mode === 'cancel') {
+          markSlowStarted();
+          await new Promise<void>((_resolve, reject) => {
+            if (ctx.signal?.aborted) {
+              abortEventFired = true;
+              reject(new Error('aborted'));
+              return;
+            }
+            ctx.signal?.addEventListener(
+              'abort',
+              () => {
+                abortEventFired = true;
+                reject(new Error('aborted'));
+              },
+              { once: true },
+            );
+          });
+        }
+        return { ok: true, mode };
+      },
+    });
+
+    const server = await startMockWsServer((peer, hooks) => {
+      peerRef = peer;
+      hooks.onJson((msg) => {
+        upstreamPayloads.push(msg);
+        if ('setup' in msg) {
+          peer.sendJson({ setupComplete: {} });
+        }
+      });
+    });
+    cleanups.push(() => server.close());
+
+    const transport = new GeminiLiveDuplexTransport({
+      model: 'models/gemini-4-live',
+      sharedCapabilities,
+      onToolCall: (t) => telemetry.push(t),
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyFakeSharedCancelKey',
+        baseUrl: server.baseUrl,
+      }),
+    });
+
+    await transport.attach(
+      { sessionId: 'sess_shared_cancel', inputSampleRateHz: 16000, outputSampleRateHz: 24000 },
+      () => ({ sessionId: 'sess_shared_cancel', isRunning: false, recentMessages: [] }),
+    );
+    const activePeer = peerRef as MockWsPeer | null;
+    assert.ok(activePeer);
+
+    activePeer.sendJson({
+      toolCall: {
+        functionCalls: [
+          { id: 'call_shared_cancel', name: 'slow_shared_tool', args: { mode: 'cancel' } },
+          { id: 'call_shared_keep', name: 'slow_shared_tool', args: { mode: 'keep' } },
+        ],
+      },
+    });
+
+    await slowStarted;
+    const cancelSignal = receivedSignals.get('cancel');
+    assert.ok(cancelSignal instanceof AbortSignal, 'shared capability should receive an AbortSignal');
+    assert.equal(cancelSignal.aborted, false);
+
+    activePeer.sendJson({ toolCallCancellation: { ids: ['call_shared_cancel'] } });
+    await new Promise((r) => setTimeout(r, 40));
+
+    assert.equal(cancelSignal.aborted, true, 'ctx.signal.aborted must turn true on toolCallCancellation');
+    assert.equal(abortEventFired, true, 'abort event must fire on cancelled shared capability signal');
+
+    const keepSignal = receivedSignals.get('keep');
+    assert.ok(keepSignal instanceof AbortSignal);
+    assert.equal(keepSignal.aborted, false);
+
+    const toolResponses = upstreamPayloads.filter((m) => 'toolResponse' in m);
+    const responseIds = toolResponses.flatMap((m) => {
+      const tr = m.toolResponse as { functionResponses?: Array<{ id?: string }> };
+      return (tr.functionResponses ?? []).map((fr) => fr.id);
+    });
+    assert.deepEqual(
+      responseIds,
+      ['call_shared_keep'],
+      'Cancelled shared capability must not emit a toolResponse frame',
+    );
+    assert.equal(
+      telemetry.some((t) => t.callId === 'call_shared_cancel' && t.status !== 'started'),
+      false,
+      'Cancelled shared capability must not emit completed or error telemetry after abort',
+    );
+
+    await transport.detach();
+  });
+
+  it('aborts in-flight sharedCapabilities AbortSignal on detach and suppresses toolResponse', async () => {
+    const upstreamPayloads: Record<string, unknown>[] = [];
+    let peerRef: MockWsPeer | null = null;
+    let markStarted!: () => void;
+    const started = new Promise<void>((r) => {
+      markStarted = r;
+    });
+
+    let capturedSignal: AbortSignal | undefined;
+    let abortEventFired = false;
+
+    const sharedCapabilities = new SharedCapabilityRegistry();
+    sharedCapabilities.register({
+      name: 'slow_detach_tool',
+      description: 'Test shared capability aborted on detach',
+      parameters: { type: 'object', properties: {} },
+      exposure: 'both',
+      execute: async (_args, ctx) => {
+        capturedSignal = ctx.signal;
+        markStarted();
+        await new Promise<void>((resolve) => {
+          if (ctx.signal?.aborted) {
+            abortEventFired = true;
+            resolve();
+            return;
+          }
+          ctx.signal?.addEventListener(
+            'abort',
+            () => {
+              abortEventFired = true;
+              resolve();
+            },
+            { once: true },
+          );
+        });
+        return { ok: true };
+      },
+    });
+
+    const server = await startMockWsServer((peer, hooks) => {
+      peerRef = peer;
+      hooks.onJson((msg) => {
+        upstreamPayloads.push(msg);
+        if ('setup' in msg) {
+          peer.sendJson({ setupComplete: {} });
+        }
+      });
+    });
+    cleanups.push(() => server.close());
+
+    const transport = new GeminiLiveDuplexTransport({
+      model: 'models/gemini-4-live',
+      sharedCapabilities,
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyFakeSharedDetachKey',
+        baseUrl: server.baseUrl,
+      }),
+    });
+
+    await transport.attach(
+      { sessionId: 'sess_shared_detach', inputSampleRateHz: 16000, outputSampleRateHz: 24000 },
+      () => ({ sessionId: 'sess_shared_detach', isRunning: false, recentMessages: [] }),
+    );
+    const activePeer = peerRef as MockWsPeer | null;
+    assert.ok(activePeer);
+
+    activePeer.sendJson({
+      toolCall: {
+        functionCalls: [{ id: 'call_shared_detach', name: 'slow_detach_tool', args: {} }],
+      },
+    });
+
+    await started;
+    assert.ok(capturedSignal instanceof AbortSignal, 'shared capability should receive an AbortSignal');
+    assert.equal(capturedSignal.aborted, false);
+
+    await transport.detach();
+    await new Promise((r) => setTimeout(r, 40));
+
+    assert.equal(capturedSignal.aborted, true, 'ctx.signal.aborted must turn true on detach');
+    assert.equal(abortEventFired, true, 'abort event must fire on detach');
+
+    const toolResponses = upstreamPayloads.filter((m) => 'toolResponse' in m);
+    assert.equal(toolResponses.length, 0, 'No toolResponse may be sent after detach aborts the call');
   });
 
   it('reconciles non-prefix Bidi inputTranscription revisions without duplicating words', async () => {

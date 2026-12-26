@@ -3251,7 +3251,12 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       let resultPayload: Record<string, unknown>;
       let isError = false;
       try {
-        resultPayload = await this.invokeBuiltinLiveTool(sessionId, name, args);
+        resultPayload = await this.invokeBuiltinLiveTool(
+          sessionId,
+          name,
+          args,
+          callState.abort.signal,
+        );
       } catch (err) {
         isError = true;
         resultPayload = {
@@ -3357,12 +3362,18 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     sessionId: string,
     name: string,
     args: Record<string, unknown>,
+    signal?: AbortSignal,
   ): Promise<Record<string, unknown>> {
+    if (signal?.aborted) {
+      return { ok: false, error: 'cancelled' };
+    }
+
     const sharedSpec = this.options.sharedCapabilities?.get(name);
     if (sharedSpec && sharedSpec.exposure !== 'worker_only') {
       return this.options.sharedCapabilities!.execute(name, args, {
         surface: 'live_voice',
         sessionId,
+        signal,
       });
     }
 
