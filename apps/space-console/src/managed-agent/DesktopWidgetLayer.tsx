@@ -12,10 +12,11 @@ import {
   Terminal,
   X,
 } from 'lucide-react';
-import { Suspense, useCallback, useEffect, useMemo, useState } from 'react';
+import { memo, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import { sanitizeCustomWidgetHtml } from '@hi0/protocol';
 import { SurfaceErrorBoundary } from '../components/SurfaceErrorBoundary';
-import { useI18n, type MessageKey } from '../i18n';
+import { useI18n, type LocaleId, type MessageKey } from '../i18n';
+import { useClockNow } from '../stores/clock-store';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { lazyWithReload } from '../lib/lazy-with-reload';
 import { DropdownMenu, InertLayer } from '../ui';
@@ -30,6 +31,39 @@ import {
 const LazyIntelligentUiDesktopWidget = lazyWithReload(() =>
   import('./IntelligentUiRenderer').then((m) => ({ default: m.IntelligentUiDesktopWidget })),
 );
+
+const DesktopClockWidgetCard = memo(function DesktopClockWidgetCard({
+  locale,
+  title,
+  subtitle,
+}: {
+  locale: LocaleId;
+  title?: string;
+  subtitle?: string;
+}) {
+  const nowMs = useClockNow(15000, true);
+  const now = new Date(nowMs);
+  const timeStr = now.toLocaleTimeString(locale === 'zh-Hans' ? 'zh-CN' : 'en-US', {
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  });
+  const dateStr = now.toLocaleDateString(locale === 'zh-Hans' ? 'zh-CN' : 'en-US', {
+    weekday: 'short',
+    month: 'short',
+    day: 'numeric',
+  });
+  return (
+    <div className="hi0-dwidget__clock">
+      <div className="hi0-dwidget__clock-time tabular-nums">{timeStr}</div>
+      <div className="hi0-dwidget__clock-date">
+        <Clock size={12} aria-hidden="true" />
+        <span>{title || dateStr}</span>
+      </div>
+      {subtitle ? <p className="hi0-dwidget__subtitle">{subtitle}</p> : null}
+    </div>
+  );
+});
 
 export interface DesktopWidgetLayerProps {
   widgets: readonly DesktopWidgetItem[];
@@ -131,7 +165,6 @@ export function DesktopWidgetLayer({
   onOpenUrl,
 }: DesktopWidgetLayerProps) {
   const { t, locale } = useI18n();
-  const [now, setNow] = useState(() => new Date());
   const [slotPickerWidgetId, setSlotPickerWidgetId] = useState<string | null>(null);
   const [docTheme, setDocTheme] = useState<'light' | 'dark'>(() => readDocumentTheme());
 
@@ -146,14 +179,6 @@ export function DesktopWidgetLayer({
     });
     return () => obs.disconnect();
   }, []);
-
-  const hasClock = useMemo(() => widgets.some((w) => w.kind === 'clock-card'), [widgets]);
-
-  useEffect(() => {
-    if (!hasClock) return;
-    const timer = window.setInterval(() => setNow(new Date()), 15_000);
-    return () => window.clearInterval(timer);
-  }, [hasClock]);
 
   useEscapeLayer(Boolean(slotPickerWidgetId), ESCAPE_LAYER_PRIORITY.WIDGET_SLOT_PICKER, () => {
     setSlotPickerWidgetId(null);
@@ -409,26 +434,7 @@ export function DesktopWidgetLayer({
       }
 
       case 'clock-card': {
-        const timeStr = now.toLocaleTimeString(locale === 'zh-Hans' ? 'zh-CN' : 'en-US', {
-          hour: '2-digit',
-          minute: '2-digit',
-          hour12: false,
-        });
-        const dateStr = now.toLocaleDateString(locale === 'zh-Hans' ? 'zh-CN' : 'en-US', {
-          weekday: 'short',
-          month: 'short',
-          day: 'numeric',
-        });
-        return (
-          <div className="hi0-dwidget__clock">
-            <div className="hi0-dwidget__clock-time tabular-nums">{timeStr}</div>
-            <div className="hi0-dwidget__clock-date">
-              <Clock size={12} aria-hidden="true" />
-              <span>{w.title || dateStr}</span>
-            </div>
-            {w.subtitle ? <p className="hi0-dwidget__subtitle">{w.subtitle}</p> : null}
-          </div>
-        );
+        return <DesktopClockWidgetCard locale={locale} title={w.title} subtitle={w.subtitle} />;
       }
 
       case 'custom-html': {

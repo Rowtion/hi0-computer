@@ -47,6 +47,7 @@ import {
   type VoiceBootstrapPhase,
 } from '../onboarding/voice-bootstrap-state';
 import { ensureScenicWallpaperLoaded, getWallpaperState, nextRandomWallpaper } from '../wallpapers';
+import { useClockNow } from '../stores/clock-store';
 import { AgentAvatar } from './AgentAvatar';
 import {
   useLiveSubtitleStyle,
@@ -571,6 +572,21 @@ export function formatCompactElapsedClock(elapsedSeconds: number): string {
   return `${mins}:${secs}`;
 }
 
+const SpiritThinkingElapsedClock = memo(function SpiritThinkingElapsedClock({
+  startedAt,
+}: {
+  startedAt: number | null | undefined;
+}) {
+  const nowTick = useClockNow(1000, Boolean(startedAt));
+  const elapsedSec = startedAt ? Math.max(0, Math.floor((nowTick - startedAt) / 1000)) : 0;
+  if (elapsedSec < 2) return null;
+  return (
+    <span className="hi0-spirit-thinking-pill__clock tabular-nums">
+      {formatCompactElapsedClock(elapsedSec)}
+    </span>
+  );
+});
+
 function readPersistedRail(): SpiritOrbRailPosition {
   try {
     if (typeof localStorage === 'undefined') return { ...DEFAULT_ORB_RAIL };
@@ -860,7 +876,6 @@ export function SpiritOrbDock({
   const [pendingSnippets, setPendingSnippets] = useState<
     Array<{ id: string; text: string; charCount: number; preview: string }>
   >([]);
-  const [thinkingClockMs, setThinkingClockMs] = useState<number>(() => Date.now());
   const [fileDropActive, setFileDropActive] = useState(false);
   const [dragOffset, setDragOffset] = useState<{ x: number; y: number } | null>(null);
   const [sentBubble, setSentBubble] = useState<{
@@ -2785,14 +2800,6 @@ export function SpiritOrbDock({
     }
   }, [ephemeralReply, sentBubble]);
 
-  // Lightweight 1Hz elapsed clock ONLY while the overhead thinking pill is visible
-  useEffect(() => {
-    if (!showOverheadThinkingPill || typeof window === 'undefined') return;
-    setThinkingClockMs(Date.now());
-    const timer = window.setInterval(() => setThinkingClockMs(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [showOverheadThinkingPill]);
-
   const voiceRuntimeBridgeNode = voiceRuntimeMounted
     ? (() => {
         const RegisteredBridge = getRegisteredLiveVoiceRuntimeBridge();
@@ -2955,10 +2962,6 @@ export function SpiritOrbDock({
   const humanActivityLabel = liveActivityDetail
     ? `${baseHumanActivityLabel} · ${liveActivityDetail}`
     : baseHumanActivityLabel;
-  const thinkingElapsedSec =
-    showOverheadThinkingPill && thinkingStartedAt
-      ? Math.max(0, Math.floor((thinkingClockMs - thinkingStartedAt) / 1000))
-      : 0;
 
   const bubbleLiftDir = safePoint.verticalZone === 'top' ? -1 : 1;
 
@@ -3376,11 +3379,7 @@ export function SpiritOrbDock({
                     <span />
                   </span>
                   <span className="hi0-spirit-thinking-pill__label">{humanActivityLabel}</span>
-                  {thinkingElapsedSec >= 2 ? (
-                    <span className="hi0-spirit-thinking-pill__clock tabular-nums">
-                      {formatCompactElapsedClock(thinkingElapsedSec)}
-                    </span>
-                  ) : null}
+                  <SpiritThinkingElapsedClock startedAt={thinkingStartedAt} />
                 </m.div>
               ) : null}
             </AnimatePresence>
