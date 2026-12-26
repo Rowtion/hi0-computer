@@ -25,12 +25,7 @@ if _SELF_DIR not in sys.path:
 from hi0_guest.http_lite import (
     CLIENT_SOCKET_TIMEOUT_SEC,
     DEFAULT_LAUNCHER_BACKEND_SOCKET,
-    DEFAULT_LAUNCHER_TOKEN_FILE,  # noqa: F401
-    HTTP_KEEPALIVE_TIMEOUT_SEC,  # noqa: F401
     MAX_JSON_BODY_BYTES,
-    UNIX_BACKEND_TIMEOUT_SEC,  # noqa: F401
-    UNIX_POOL_IDLE_TTL_SEC,  # noqa: F401
-    UNIX_POOL_MAX_SIZE,  # noqa: F401
     LiteHTTPRequestHandler,
     ThreadingHTTPServer,
     ThreadingUnixStreamHTTPServer,
@@ -41,19 +36,7 @@ from hi0_guest.http_lite import (
     connect_guest_loopback as _connect_guest_loopback,
 )
 from hi0_guest.http_lite import (
-    get_expected_launcher_token as _get_expected_launcher_token,  # noqa: F401
-)
-from hi0_guest.http_lite import (
-    get_unix_peer_uid as _get_unix_peer_uid,  # noqa: F401
-)
-from hi0_guest.http_lite import (
-    read_token_fd as _read_token_fd,  # noqa: F401
-)
-from hi0_guest.http_lite import (
     read_token_file_no_symlink as _read_token_file_no_symlink,  # noqa: F401
-)
-from hi0_guest.http_lite import (
-    start_shutdown_fd_watcher as _start_shutdown_fd_watcher,  # noqa: F401
 )
 
 WAYLAND_PROBE_TIMEOUT_SEC = 0.25
@@ -64,9 +47,6 @@ RUNTIME_DIR = "/run/hi0-gui"
 WAYLAND_SOCKET = os.path.join(RUNTIME_DIR, "wayland-0")
 GPU_STATUS_PATH = os.path.join(RUNTIME_DIR, "gpu.json")
 WORKSPACE_DIR = "/workspace"
-INPUT_DIR = os.path.join(WORKSPACE_DIR, "input")
-DOWNLOADS_DIR = os.path.join(WORKSPACE_DIR, "downloads")
-OUT_DIR = os.path.join(WORKSPACE_DIR, "out")
 LOG_DIR = "/tmp"
 
 DEFAULT_THEMES_DIR = "/usr/local/lib/hi0/themes"
@@ -2380,9 +2360,7 @@ class Handler(LiteHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = CLIENT_SOCKET_TIMEOUT_SEC
 
-    def _read_json_body(
-        self, allow_empty: bool = False
-    ) -> tuple[dict | None, str | None, int]:
+    def _read_json_body(self) -> tuple[dict | None, str | None, int]:
         if (self.headers.get("Transfer-Encoding") or "").strip():
             self.close_connection = True
             return None, "Transfer-Encoding is not supported", 501
@@ -2742,7 +2720,7 @@ class Handler(LiteHTTPRequestHandler):
         query = urllib.parse.parse_qs(query_str)
         app_id = (query.get("id") or [""])[0]
         if not app_id:
-            body, err, err_status = self._read_json_body(allow_empty=True)
+            body, err, err_status = self._read_json_body()
             if err is not None or body is None:
                 self._send_json(
                     err_status, {"ok": False, "error": err or "Invalid JSON"}

@@ -20,7 +20,6 @@ import threading
 
 MAX_JSON_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB request body cap
 CLIENT_SOCKET_TIMEOUT_SEC = 15.0
-HTTP_KEEPALIVE_TIMEOUT_SEC = 30.0
 UNIX_POOL_MAX_SIZE = 16
 UNIX_POOL_IDLE_TTL_SEC = 20.0
 UNIX_BACKEND_TIMEOUT_SEC = 60.0
@@ -102,10 +101,6 @@ class HeaderMap:
 
     def get(self, name: str, default: str | None = None) -> str | None:
         return self._first.get(name.lower(), default)
-
-    def get_all(self, name: str) -> list[str]:
-        target = name.lower()
-        return [v for k, v in self._pairs if k.lower() == target]
 
     def items(self) -> list[tuple[str, str]]:
         return list(self._pairs)
