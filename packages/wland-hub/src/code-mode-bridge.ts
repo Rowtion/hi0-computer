@@ -84,9 +84,11 @@ function appendTail(current: string, chunk: string): string {
 }
 
 function killChildHard(child: ChildProcess, sendAbort = true): void {
-  if (sendAbort && child.stdin && !child.stdin.destroyed && child.stdin.writable) {
+  if (sendAbort && child.stdin && !child.stdin.destroyed && child.stdin.writable && !child.stdin.writableEnded) {
     try {
-      child.stdin.write(`${JSON.stringify({ type: 'abort' })}\n`);
+      child.stdin.write(`${JSON.stringify({ type: 'abort' })}\n`, () => {
+        // Ignore async broken pipe during teardown
+      });
     } catch {
       // Ignore broken pipe
     }
@@ -187,6 +189,9 @@ interface DispatcherRunState {
   timeoutMs: number;
   maxRpcCalls: number;
   settled: boolean;
+  hasOutput: boolean;
+  retried: boolean;
+  child: ChildProcess | null;
   stdoutTail: string;
   stderrTail: string;
   rpcCount: number;
@@ -201,6 +206,7 @@ interface DispatcherRunState {
   timer: ReturnType<typeof setTimeout>;
   abortFallbackTimer?: ReturnType<typeof setTimeout>;
   onAbort: () => void;
+  retryAfterStdinError: () => void;
   finish: (exitCode: number | null, errObj?: { code: string; message: string }) => void;
 }
 
@@ -262,13 +268,57 @@ export class CodeModeDispatcher {
     this.idleTimer.unref();
   }
 
-  private writeStdin(payload: Record<string, unknown>): boolean {
-    if (!this.child || !this.child.stdin || this.child.stdin.destroyed) return false;
+  private writeStdin(
+    payload: Record<string, unknown>,
+    onAsyncError?: (err: Error) => void,
+  ): boolean {
+    const child = this.child;
+    const stdin = child?.stdin;
+    if (
+      !child ||
+      child.exitCode !== null ||
+      child.signalCode !== null ||
+      !stdin ||
+      stdin.destroyed ||
+      !stdin.writable ||
+      stdin.writableEnded
+    ) {
+      return false;
+    }
     try {
-      this.child.stdin.write(`${JSON.stringify(payload)}\n`);
+      stdin.write(`${JSON.stringify(payload)}\n`, (err) => {
+        if (!err) return;
+        if (onAsyncError) {
+          onAsyncError(err);
+        } else if (this.child === child) {
+          this.handleStdinError(child, err);
+        }
+      });
       return true;
     } catch {
       return false;
+    }
+  }
+
+  private handleStdinError(child: ChildProcess, err: Error): void {
+    if (this.child !== child) return;
+    const retryableRuns: DispatcherRunState[] = [];
+    for (const run of Array.from(this.runs.values())) {
+      if (run.settled || run.child !== child) continue;
+      if (run.timedOut || run.aborted) {
+        run.finish(null);
+        continue;
+      }
+      if (!run.hasOutput && !run.retried) {
+        run.retried = true;
+        run.child = null;
+        this.runs.delete(run.runId);
+        retryableRuns.push(run);
+      }
+    }
+    this.teardownChild(`Code Mode dispatcher stdin error: ${err.message}`);
+    for (const run of retryableRuns) {
+      run.retryAfterStdinError();
     }
   }
 
@@ -290,9 +340,11 @@ export class CodeModeDispatcher {
     }
     this.runs.clear();
     if (child) {
-      if (child.stdin && !child.stdin.destroyed && child.stdin.writable) {
+      if (child.stdin && !child.stdin.destroyed && child.stdin.writable && !child.stdin.writableEnded) {
         try {
-          child.stdin.write(`${JSON.stringify({ type: 'shutdown' })}\n`);
+          child.stdin.write(`${JSON.stringify({ type: 'shutdown' })}\n`, () => {
+            // Ignore async broken pipe during teardown
+          });
         } catch {
           // Ignore
         }
@@ -327,6 +379,7 @@ export class CodeModeDispatcher {
       if (reqId && runId) {
         const run = this.runs.get(runId);
         if (run && !run.settled) {
+          run.hasOutput = true;
           this.writeStdin({
             type: 'rpc_reply',
             runId,
@@ -353,6 +406,7 @@ export class CodeModeDispatcher {
         (this.runs.size === 1 ? this.runs.keys().next().value : undefined);
       const run = runId ? this.runs.get(runId) : undefined;
       if (run && !run.settled) {
+        run.hasOutput = true;
         const note = '\n[output line exceeded 4 MiB frame cap and was truncated]\n';
         if (headSample.startsWith(CODE_MODE_STDERR_PREFIX)) {
           run.stderrTail = appendTail(run.stderrTail, note);
@@ -424,6 +478,7 @@ export class CodeModeDispatcher {
         };
         const run = obj.runId ? this.runs.get(obj.runId) : undefined;
         if (run && obj.chunk) {
+          run.hasOutput = true;
           run.stdoutTail = appendTail(run.stdoutTail, obj.chunk);
           run.options.onOutputChunk?.('stdout', obj.chunk);
         }
@@ -441,6 +496,7 @@ export class CodeModeDispatcher {
         };
         const run = obj.runId ? this.runs.get(obj.runId) : undefined;
         if (run && obj.chunk) {
+          run.hasOutput = true;
           run.stderrTail = appendTail(run.stderrTail, obj.chunk);
           run.options.onOutputChunk?.('stderr', obj.chunk);
         }
@@ -487,6 +543,7 @@ export class CodeModeDispatcher {
       }
       const run = this.runs.get(req.runId);
       if (!run || run.settled) return;
+      run.hasOutput = true;
 
       const sendReply = (resp: CodeModeRpcResponse) => {
         if (run.settled) return;
@@ -619,11 +676,34 @@ export class CodeModeDispatcher {
   }
 
   private abortRun(run: DispatcherRunState): void {
-    this.writeStdin({ type: 'abort', runId: run.runId });
+    if (run.settled) return;
+    const child = run.child;
+    if (!child) {
+      run.finish(null);
+      return;
+    }
+    const handleAbortWriteFailure = () => {
+      if (!run.settled) {
+        run.finish(null);
+      }
+      if (this.child === child) {
+        this.teardownChild('Failed to write abort frame to Code Mode dispatcher stdin');
+      }
+    };
+    const sent = this.writeStdin({ type: 'abort', runId: run.runId }, () => {
+      handleAbortWriteFailure();
+    });
+    if (!sent) {
+      handleAbortWriteFailure();
+      return;
+    }
     if (!run.abortFallbackTimer) {
       run.abortFallbackTimer = setTimeout(() => {
         if (!run.settled) {
           run.finish(null);
+          if (this.child === child) {
+            this.teardownChild('Code Mode dispatcher did not respond to abort');
+          }
         }
       }, 900);
       run.abortFallbackTimer.unref();
@@ -666,7 +746,10 @@ export class CodeModeDispatcher {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
-    child.stdin?.on('error', () => {});
+    child.stdin?.on('error', (err) => {
+      if (this.child !== child) return;
+      this.handleStdinError(child, err);
+    });
     this.child = child;
     this.spawnCount += 1;
 
@@ -707,6 +790,7 @@ export class CodeModeDispatcher {
       if (this.runs.size >= 1) {
         for (const activeRun of this.runs.values()) {
           if (!activeRun.settled) {
+            activeRun.hasOutput = true;
             activeRun.stderrTail = appendTail(activeRun.stderrTail, text);
             activeRun.options.onOutputChunk?.('stderr', text);
           }
@@ -799,6 +883,9 @@ export class CodeModeDispatcher {
         timeoutMs,
         maxRpcCalls,
         settled: false,
+        hasOutput: false,
+        retried: false,
+        child: null,
         stdoutTail: '',
         stderrTail: '',
         rpcCount: 0,
@@ -816,6 +903,18 @@ export class CodeModeDispatcher {
           run.aborted = true;
           run.abortedReason = 'Human takeover / lock interrupted running Code Mode script';
           this.abortRun(run);
+        },
+        retryAfterStdinError: () => {
+          void this.ensureReady()
+            .then(() => {
+              dispatchToCurrentChild();
+            })
+            .catch((err) => {
+              run.finish(null, {
+                code: 'EXEC_FAILED',
+                message: err instanceof Error ? err.message : String(err),
+              });
+            });
         },
         finish: (exitCode, errObj) => {
           if (run.settled) return;
@@ -874,18 +973,41 @@ export class CodeModeDispatcher {
         options.signal.addEventListener('abort', run.onAbort, { once: true });
       }
 
-      this.runs.set(runId, run);
-      const sent = this.writeStdin({
+      const dispatchPayload = {
         type: 'run',
         runId,
         language: options.language,
         code: options.code,
         cwd: options.cwd,
         ...(options.extraEnv && Object.keys(options.extraEnv).length > 0 ? { extraEnv: options.extraEnv } : {}),
-      });
-      if (!sent) {
-        run.finish(null, { code: 'EXEC_FAILED', message: 'Failed to dispatch Code Mode run' });
-      }
+      };
+      const dispatchToCurrentChild = () => {
+        if (run.settled) return;
+        const child = this.child;
+        this.runs.set(runId, run);
+        run.child = child;
+        const sent = this.writeStdin(dispatchPayload);
+        if (!sent) {
+          if (!run.retried && !run.hasOutput && !run.settled) {
+            // Channel died right before dispatch: respawn once and retry sending this run.
+            run.retried = true;
+            run.child = null;
+            this.runs.delete(runId);
+            if (this.child === child) {
+              this.teardownChild('Code Mode dispatcher stdin closed before dispatch');
+            }
+            run.retryAfterStdinError();
+            return;
+          }
+          const failMsg = 'Failed to dispatch Code Mode run after respawn';
+          if (this.child === child) {
+            this.teardownChild(failMsg);
+          }
+          run.finish(null, { code: 'EXEC_FAILED', message: failMsg });
+        }
+      };
+
+      dispatchToCurrentChild();
     });
   }
 }

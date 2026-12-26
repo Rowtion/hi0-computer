@@ -2993,3 +2993,294 @@ test('hub.close() unsubscribes bootstrap listener so later readiness events do n
   }
 });
 
+function unresponsiveAbortCodeModeSupervisorSpec(pidFile: string) {
+  const script = `
+import json, os, sys
+with open(${JSON.stringify(pidFile)}, "w", encoding="utf-8") as f:
+    f.write(str(os.getpid()))
+    f.flush()
+while True:
+    line = sys.stdin.readline()
+    if not line:
+        break
+    try:
+        msg = json.loads(line)
+    except Exception:
+        continue
+    t = msg.get("type")
+    if t == "init":
+        sys.stdout.write("__HI0_READY__ {}\\n")
+        sys.stdout.flush()
+    elif t == "abort":
+        # Intentionally ignore abort frames to simulate a wedged supervisor
+        continue
+    elif t == "run":
+        continue
+`;
+  return {
+    command: 'python3',
+    args: ['-u', '-c', script],
+    env: process.env,
+  };
+}
+
+async function waitForPidDead(pid: number, timeoutMs = 3_000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      process.kill(pid, 0);
+    } catch {
+      return true;
+    }
+    await new Promise((r) => setTimeout(r, 40));
+  }
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+test('CodeModeDispatcher tears down unresponsive supervisor on abort fallback and recovers on next execute', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-abort-teardown-'));
+  const pidFile1 = join(tmp, 'wedged-1.pid');
+  const pidFile2 = join(tmp, 'wedged-2.pid');
+  let spawnNum = 0;
+
+  const dispatcher = new CodeModeDispatcher((runnerPyCode, cwd) => {
+    spawnNum += 1;
+    if (spawnNum === 1) return unresponsiveAbortCodeModeSupervisorSpec(pidFile1);
+    if (spawnNum === 3) return unresponsiveAbortCodeModeSupervisorSpec(pidFile2);
+    return localPythonSpawnSpec(runnerPyCode, cwd);
+  });
+
+  try {
+    // 1. Timeout on wedged supervisor -> settles with TIMEOUT, kills child, clears readyPromise
+    const timeoutRes = await dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 1_000,
+      code: 'import time\ntime.sleep(30)',
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    assert.equal(timeoutRes.ok, false);
+    assert.equal(timeoutRes.timedOut, true);
+    assert.equal(timeoutRes.error?.code, 'TIMEOUT');
+    assert.equal(dispatcher.stats().alive, false);
+    assert.equal((dispatcher as unknown as { readyPromise: unknown }).readyPromise, null);
+    const wedgedPid1 = Number(readFileSync(pidFile1, 'utf8').trim());
+    assert.equal(await waitForPidDead(wedgedPid1), true, 'Wedged Code Mode supervisor must be killed');
+
+    // 2. Next execution spawns fresh supervisor and succeeds
+    const recovered1 = await dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 10_000,
+      code: 'hi0.result({"recovered": "timeout"})',
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    assert.equal(recovered1.ok, true, recovered1.stderrTail);
+    assert.deepEqual(recovered1.result, { recovered: 'timeout' });
+    assert.equal(dispatcher.stats().spawns, 2);
+
+    // 3. AbortSignal on wedged supervisor -> settles with HUMAN_IN_CONTROL, kills child, and recovers
+    dispatcher.reset();
+    await dispatcher.warmup();
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 100);
+    const abortRes = await dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 15_000,
+      signal: ac.signal,
+      code: 'import time\ntime.sleep(30)',
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    assert.equal(abortRes.ok, false);
+    assert.equal(abortRes.aborted, true);
+    assert.equal(abortRes.error?.code, 'HUMAN_IN_CONTROL');
+    assert.equal(dispatcher.stats().alive, false);
+    const wedgedPid2 = Number(readFileSync(pidFile2, 'utf8').trim());
+    assert.equal(await waitForPidDead(wedgedPid2), true, 'Second wedged Code Mode supervisor must be killed');
+
+    const recovered2 = await dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 10_000,
+      code: 'hi0.result({"recovered": "abort"})',
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    assert.equal(recovered2.ok, true, recovered2.stderrTail);
+    assert.deepEqual(recovered2.result, { recovered: 'abort' });
+    assert.equal(dispatcher.stats().spawns, 4);
+  } finally {
+    dispatcher.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('CodeModeDispatcher settles and tears down immediately when writing abort frame fails without waiting for fallback timer', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-abort-immediate-'));
+  const dispatcher = new CodeModeDispatcher(localPythonSpawnSpec);
+
+  try {
+    await dispatcher.warmup();
+    const ac = new AbortController();
+    const runPromise = dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 15_000,
+      signal: ac.signal,
+      code: 'import time\ntime.sleep(30)',
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+
+    await new Promise((r) => setTimeout(r, 100));
+    const internal = dispatcher as unknown as {
+      child: { stdin: { end: () => void } } | null;
+    };
+    assert.ok(internal.child?.stdin);
+    internal.child.stdin.end();
+
+    const t0 = Date.now();
+    ac.abort();
+    const res = await runPromise;
+    const elapsedMs = Date.now() - t0;
+
+    assert.equal(res.ok, false);
+    assert.equal(res.aborted, true);
+    assert.equal(res.error?.code, 'HUMAN_IN_CONTROL');
+    assert.ok(elapsedMs < 500, `Expected immediate abort settlement (<500ms), got ${elapsedMs}ms`);
+    assert.equal(dispatcher.stats().alive, false);
+
+    const next = await dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 10_000,
+      code: 'hi0.result({"ok": True})',
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    assert.equal(next.ok, true, next.stderrTail);
+    assert.deepEqual(next.result, { ok: true });
+    assert.equal(dispatcher.stats().spawns, 2);
+  } finally {
+    dispatcher.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('CodeModeDispatcher recovers once from sync and async stdin EPIPE failures, skips retry after RPC/output, and settles cleanly when respawn also fails', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-stdin-recover-'));
+  const dispatcher = new CodeModeDispatcher(localPythonSpawnSpec);
+  const internal = dispatcher as unknown as {
+    child: {
+      stdin: {
+        end: () => void;
+        write: (chunk: unknown, cb?: (err?: Error | null) => void) => boolean;
+        emit: (event: string, err: Error) => boolean;
+      };
+    } | null;
+  };
+
+  try {
+    // 1. Synchronous stdin failure (writableEnded = true) -> teardown, respawn once, succeed
+    await dispatcher.warmup();
+    assert.equal(dispatcher.stats().spawns, 1);
+    assert.ok(internal.child?.stdin);
+    internal.child.stdin.end();
+
+    const syncRes = await dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 10_000,
+      code: 'hi0.result({"mode": "sync-recovered"})',
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    assert.equal(syncRes.ok, true, syncRes.stderrTail);
+    assert.deepEqual(syncRes.result, { mode: 'sync-recovered' });
+    assert.equal(dispatcher.stats().spawns, 2);
+
+    // 2. Asynchronous EPIPE from stdin.write callback -> teardown, respawn once, succeed
+    assert.ok(internal.child?.stdin);
+    const stdin2 = internal.child.stdin;
+    stdin2.write = (_chunk: unknown, cb?: (err?: Error | null) => void) => {
+      process.nextTick(() => {
+        const err = Object.assign(new Error('write EPIPE'), { code: 'EPIPE' });
+        cb?.(err);
+        stdin2.emit('error', err);
+      });
+      return true;
+    };
+
+    const asyncRes = await dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 10_000,
+      code: 'hi0.result({"mode": "async-epipe-recovered"})',
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    assert.equal(asyncRes.ok, true, asyncRes.stderrTail);
+    assert.deepEqual(asyncRes.result, { mode: 'async-epipe-recovered' });
+    assert.equal(dispatcher.stats().spawns, 3);
+
+    // 3. No retry after RPC frame has already been received
+    let rpcCalls = 0;
+    let resolveRpcSeen!: () => void;
+    const rpcSeen = new Promise<void>((r) => {
+      resolveRpcSeen = r;
+    });
+    const noRetryPromise = dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 10_000,
+      code: 'import time\nhi0.phase("started")\ntime.sleep(30)',
+      onRpcCall: async (req) => {
+        rpcCalls += 1;
+        resolveRpcSeen();
+        return { id: req.id, ok: true, data: {} };
+      },
+    });
+    await rpcSeen;
+    assert.ok(internal.child?.stdin);
+    internal.child.stdin.emit('error', Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }));
+    const noRetryRes = await noRetryPromise;
+    assert.equal(noRetryRes.ok, false);
+    assert.equal(noRetryRes.error?.code, 'EXEC_FAILED');
+    assert.equal(rpcCalls, 1, 'Must not re-execute script after RPC frame was received');
+    assert.equal(dispatcher.stats().spawns, 3);
+  } finally {
+    dispatcher.close();
+  }
+
+  // 4. When single respawn attempt also fails, settle cleanly with EXEC_FAILED without looping
+  let attempt = 0;
+  const brokenRespawn = new CodeModeDispatcher((runnerPyCode, cwd) => {
+    attempt += 1;
+    if (attempt === 1) return localPythonSpawnSpec(runnerPyCode, cwd);
+    return { command: '/nonexistent/hi0-cm-respawn-fail', args: [], env: process.env };
+  });
+  try {
+    await brokenRespawn.warmup();
+    const brokenInternal = brokenRespawn as unknown as {
+      child: { stdin: { end: () => void } } | null;
+    };
+    brokenInternal.child?.stdin.end();
+
+    const failRes = await brokenRespawn.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 10_000,
+      code: 'hi0.result({"ok": True})',
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    assert.equal(failRes.ok, false);
+    assert.equal(failRes.error?.code, 'EXEC_FAILED');
+    assert.equal(brokenRespawn.stats().spawns, 2, 'Must limit respawn retry to a single attempt');
+  } finally {
+    brokenRespawn.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+
