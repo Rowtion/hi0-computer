@@ -244,14 +244,31 @@ _LIVE_PROXY_ENV_KEYS = frozenset(
 )
 
 
+PROXY_ENV_PATH = "/run/hi0-proxy.env"
+_GUI_ENV_CACHE_LOCK = threading.Lock()
+_GUI_ENV_CACHE_KEY: tuple | None = None
+_GUI_ENV_CACHE_VALUE: dict[str, str] | None = None
+
+
+def _stat_cache_key(
+    path: str, *, follow_symlinks: bool = True
+) -> tuple[str, int, int, int, int] | tuple[str, None]:
+    try:
+        st = os.stat(path) if follow_symlinks else os.lstat(path)
+    except OSError:
+        return (path, None)
+    return (path, st.st_mode, st.st_ino, st.st_mtime_ns, st.st_size)
+
+
 def _overlay_live_proxy_env(
-    env: dict[str, str], proxy_env_path: str = "/run/hi0-proxy.env"
+    env: dict[str, str], proxy_env_path: str | None = None
 ) -> dict[str, str]:
     """Refresh proxy env vars from /run/hi0-proxy.env so GUI apps and terminals follow Hub restarts."""
+    target_path = PROXY_ENV_PATH if proxy_env_path is None else proxy_env_path
     try:
-        if not os.path.isfile(proxy_env_path) or os.path.islink(proxy_env_path):
+        if not os.path.isfile(target_path) or os.path.islink(target_path):
             return env
-        with open(proxy_env_path, encoding="utf-8", errors="ignore") as f:
+        with open(target_path, encoding="utf-8", errors="ignore") as f:
             for raw_line in f:
                 line = raw_line.strip()
                 if not line or line.startswith("#"):
@@ -276,10 +293,30 @@ def _overlay_live_proxy_env(
 
 def _gui_env(wayland_display: str = "wayland-0") -> dict[str, str]:
     """Build consistent Wayland, XDG theme, locale, and AT-SPI2 environment for GUI apps."""
-    env = _overlay_live_proxy_env(os.environ.copy())
+    global _GUI_ENV_CACHE_KEY, _GUI_ENV_CACHE_VALUE
+    base_env = os.environ.copy()
     # Never leak the Hub<->launcher auth token or token-loader metadata into child GUI applications
     for _tok_key in _LAUNCHER_TOKEN_ENV_KEYS:
-        env.pop(_tok_key, None)
+        base_env.pop(_tok_key, None)
+
+    cache_key = (
+        wayland_display,
+        CURRENT_THEME,
+        RUNTIME_DIR,
+        DRI_GLOB_PATTERN,
+        base_env.get("HI0_GPU", ""),
+        _stat_cache_key(PROXY_ENV_PATH, follow_symlinks=False),
+        _stat_cache_key(GPU_STATUS_PATH, follow_symlinks=True),
+        tuple(sorted(base_env.items())),
+    )
+    with _GUI_ENV_CACHE_LOCK:
+        if _GUI_ENV_CACHE_KEY == cache_key and _GUI_ENV_CACHE_VALUE is not None:
+            cached_copy = dict(_GUI_ENV_CACHE_VALUE)
+            for _tok_key in _LAUNCHER_TOKEN_ENV_KEYS:
+                cached_copy.pop(_tok_key, None)
+            return cached_copy
+
+    env = _overlay_live_proxy_env(base_env, PROXY_ENV_PATH)
     user_paths = "/opt/hi0-apps/user/bin:/opt/hi0-apps/user/python/bin:/opt/hi0-apps/user/npm-global/bin:/opt/hi0-apps/user/bun/bin:/home/guiuser/.local/bin:/usr/games"
     base_path = env.get("PATH", "/usr/local/bin:/usr/bin:/bin")
     env.update(
@@ -326,7 +363,14 @@ def _gui_env(wayland_display: str = "wayland-0") -> dict[str, str]:
     )
     if not _has_system_dri():
         env["GSK_RENDERER"] = "cairo"
-    return _apply_gpu_env(env)
+    env = _apply_gpu_env(env)
+    for _tok_key in _LAUNCHER_TOKEN_ENV_KEYS:
+        env.pop(_tok_key, None)
+
+    with _GUI_ENV_CACHE_LOCK:
+        _GUI_ENV_CACHE_KEY = cache_key
+        _GUI_ENV_CACHE_VALUE = dict(env)
+    return dict(env)
 
 
 INSTALL_LOCK = threading.Lock()
@@ -1595,7 +1639,7 @@ def launch_app(app: str, args: list[str] | None = None) -> dict:
             return direct
         return {"ok": False, "error": f"Unknown app: {app}"}
 
-    reap_retired_procs()
+    reap_retired_procs(scan_orphans=False)
 
     if not is_entry_installed(entry):
         return {"ok": False, "error": f"App {app} is not installed yet"}
@@ -1618,7 +1662,6 @@ def launch_app(app: str, args: list[str] | None = None) -> dict:
         ensure_workspace_subdirs()
         cmd = build_app_cmd(app, clean_args, entry=entry)
         env = _gui_env()
-        _apply_gpu_env(env)
         import subprocess
 
         with open(os.path.join(LOG_DIR, f"hi0-{app}.log"), "ab") as log_file:
@@ -1643,7 +1686,6 @@ def launch_app(app: str, args: list[str] | None = None) -> dict:
 
     cmd = build_app_cmd(app, clean_args or None, entry=entry)
     env = _gui_env()
-    _apply_gpu_env(env)
     launch_cwd = (
         entry.get("cwd")
         if isinstance(entry.get("cwd"), str) and os.path.isdir(entry["cwd"])
@@ -1720,6 +1762,7 @@ def uninstall_app(app_id: str) -> dict:
             shutil.rmtree(cache_dir, ignore_errors=True)
 
         invalidate_app_discovery_caches()
+        invalidate_env_cache()
 
     payload = status_payload()
     return {
@@ -1788,6 +1831,128 @@ def _scan_running_gui_comms(target_uid: int | None = None) -> dict[str, int]:
         if comm_val:
             found.setdefault(comm_val[:15], int(pid_str))
     return found
+
+
+def _read_system_processes(
+    uptime_sec: float, mem_total_kb: int, limit: int = 20
+) -> list[dict]:
+    """Read top processes from `/proc/<pid>/{stat,status}` in-process without spawning `ps`."""
+    proc_root = PROC_ROOT
+    if not os.path.isdir(proc_root) or limit <= 0:
+        return []
+    try:
+        pid_names = [n for n in os.listdir(proc_root) if n.isdigit()]
+    except OSError:
+        return []
+
+    try:
+        clk_tck = float(os.sysconf("SC_CLK_TCK"))
+        if clk_tck <= 0:
+            clk_tck = 100.0
+    except (OSError, ValueError, AttributeError):
+        clk_tck = 100.0
+
+    try:
+        page_size_kb = os.sysconf("SC_PAGE_SIZE") / 1024.0
+        if page_size_kb <= 0:
+            page_size_kb = 4.0
+    except (OSError, ValueError, AttributeError):
+        page_size_kb = 4.0
+
+    uid_cache: dict[int, str] = {}
+    rows: list[tuple[float, float, int, dict]] = []
+    for pid_str in pid_names:
+        pid_dir = os.path.join(proc_root, pid_str)
+        try:
+            with open(
+                os.path.join(pid_dir, "stat"), encoding="utf-8", errors="replace"
+            ) as sf:
+                stat_text = sf.read()
+        except OSError:
+            continue
+        lparen = stat_text.find("(")
+        rparen = stat_text.rfind(")")
+        if lparen == -1 or rparen <= lparen:
+            continue
+        comm = stat_text[lparen + 1 : rparen]
+        fields = stat_text[rparen + 2 :].split()
+        if len(fields) < 22:
+            continue
+        try:
+            utime = int(fields[11])
+            stime = int(fields[12])
+            starttime = int(fields[19])
+            rss_pages = int(fields[21])
+        except ValueError:
+            continue
+
+        proc_uid: int | None = None
+        rss_kb: float | None = None
+        try:
+            with open(
+                os.path.join(pid_dir, "status"), encoding="utf-8", errors="ignore"
+            ) as stf:
+                for line in stf:
+                    if line.startswith("Uid:"):
+                        parts = line.split()
+                        if len(parts) >= 3:
+                            with contextlib.suppress(ValueError):
+                                proc_uid = int(parts[2])
+                        elif len(parts) >= 2:
+                            with contextlib.suppress(ValueError):
+                                proc_uid = int(parts[1])
+                    elif line.startswith("VmRSS:"):
+                        parts = line.split()
+                        if len(parts) >= 2:
+                            with contextlib.suppress(ValueError):
+                                rss_kb = float(parts[1])
+                    if proc_uid is not None and rss_kb is not None:
+                        break
+        except OSError:
+            continue
+
+        if proc_uid is None:
+            user_str = ""
+        elif proc_uid in uid_cache:
+            user_str = uid_cache[proc_uid]
+        else:
+            if pwd is not None:
+                try:
+                    user_str = pwd.getpwuid(proc_uid).pw_name
+                except KeyError:
+                    user_str = str(proc_uid)
+            else:
+                user_str = str(proc_uid)
+            uid_cache[proc_uid] = user_str
+
+        elapsed_sec = uptime_sec - (starttime / clk_tck)
+        if elapsed_sec > 0.0:
+            cpu_pct = max(0.0, ((utime + stime) / clk_tck / elapsed_sec) * 100.0)
+        else:
+            cpu_pct = 0.0
+
+        eff_rss_kb = rss_kb if rss_kb is not None else max(0, rss_pages) * page_size_kb
+        mem_pct = (
+            max(0.0, (eff_rss_kb / mem_total_kb) * 100.0) if mem_total_kb > 0 else 0.0
+        )
+        pid_int = int(pid_str)
+        rows.append(
+            (
+                cpu_pct,
+                mem_pct,
+                pid_int,
+                {
+                    "pid": pid_int,
+                    "user": user_str,
+                    "cpu": f"{cpu_pct:.1f}",
+                    "mem": f"{mem_pct:.1f}",
+                    "command": comm,
+                },
+            )
+        )
+
+    rows.sort(key=lambda item: (-item[0], -item[1], item[2]))
+    return [item[3] for item in rows[:limit]]
 
 
 def is_running(
@@ -2091,8 +2256,50 @@ def _collect_cli_tools() -> list[dict]:
     return cli_tools
 
 
-def inspect_environment() -> dict:
-    """Return a rich live inventory of Python libraries, CLI tools, listening services, and system packages."""
+ENV_CACHE_TTL_SEC = CLI_TOOLS_CACHE_TTL_SEC
+_ENV_PY_CACHE_LOCK = threading.Lock()
+_ENV_PY_CACHE_KEY: tuple | None = None
+_ENV_PY_CACHE_TS: float = 0.0
+_ENV_PY_CACHE_VALUE: list[dict] | None = None
+
+
+def invalidate_env_cache() -> None:
+    """Clear cached Python package and CLI tool inventories used by inspect_environment()."""
+    global _ENV_PY_CACHE_KEY, _ENV_PY_CACHE_TS, _ENV_PY_CACHE_VALUE
+    global _CLI_TOOLS_CACHE_KEY, _CLI_TOOLS_CACHE_TS, _CLI_TOOLS_CACHE_VALUE
+    with _ENV_PY_CACHE_LOCK:
+        _ENV_PY_CACHE_KEY = None
+        _ENV_PY_CACHE_TS = 0.0
+        _ENV_PY_CACHE_VALUE = None
+    with _CLI_TOOLS_CACHE_LOCK:
+        _CLI_TOOLS_CACHE_KEY = None
+        _CLI_TOOLS_CACHE_TS = 0.0
+        _CLI_TOOLS_CACHE_VALUE = []
+
+
+def _collect_python_packages(venvs: list[dict]) -> list[dict]:
+    global _ENV_PY_CACHE_KEY, _ENV_PY_CACHE_TS, _ENV_PY_CACHE_VALUE
+    venv_sig: list[tuple[str, str, tuple[tuple, ...]]] = []
+    for v in venvs:
+        sp_sig = tuple(
+            _stat_cache_key(sp_dir, follow_symlinks=True)
+            for sp_dir in _find_venv_site_packages_dirs(v["path"])
+        )
+        venv_sig.append((str(v["name"]), str(v["path"]), sp_sig))
+    cache_key = (
+        WORKSPACE_DIR,
+        _stat_cache_key(DPKG_STATUS_PATH, follow_symlinks=True),
+        tuple(venv_sig),
+    )
+    now = time.monotonic()
+    with _ENV_PY_CACHE_LOCK:
+        if (
+            _ENV_PY_CACHE_KEY == cache_key
+            and _ENV_PY_CACHE_VALUE is not None
+            and (now - _ENV_PY_CACHE_TS) < ENV_CACHE_TTL_SEC
+        ):
+            return [dict(item) for item in _ENV_PY_CACHE_VALUE]
+
     by_pkg: dict[str, dict] = {}
     with contextlib.suppress(OSError, ValueError, KeyError, AttributeError):
         import importlib.metadata
@@ -2109,7 +2316,6 @@ def inspect_environment() -> dict:
                 "source": "system",
             }
 
-    venvs = _discover_python_venvs()
     for v in venvs:
         for item in _collect_venv_packages(v["path"], v["name"]):
             key = str(item.get("name", "")).lower()
@@ -2119,6 +2325,17 @@ def inspect_environment() -> dict:
     python_packages = sorted(
         by_pkg.values(), key=lambda x: str(x.get("name", "")).lower()
     )
+    with _ENV_PY_CACHE_LOCK:
+        _ENV_PY_CACHE_KEY = cache_key
+        _ENV_PY_CACHE_TS = time.monotonic()
+        _ENV_PY_CACHE_VALUE = [dict(item) for item in python_packages]
+    return [dict(item) for item in python_packages]
+
+
+def inspect_environment() -> dict:
+    """Return a rich live inventory of Python libraries, CLI tools, listening services, and system packages."""
+    venvs = _discover_python_venvs()
+    python_packages = _collect_python_packages(venvs)
 
     cli_tools = _collect_cli_tools()
 
@@ -2244,7 +2461,7 @@ def set_clipboard(text: str) -> dict:
     import subprocess
 
     env = _gui_env()
-    reap_retired_procs()
+    reap_retired_procs(scan_orphans=False)
     try:
         proc = subprocess.Popen(
             ["wl-copy"],
@@ -2484,26 +2701,26 @@ class Handler(LiteHTTPRequestHandler):
                 self._send_json(200, {"ok": True, "text": "", "note": str(err)})
             return
         if path == "/system/status":
-            import subprocess
-
             try:
                 uptime_sec = 0.0
                 with (
                     contextlib.suppress(OSError, ValueError, IndexError),
-                    open("/proc/uptime", encoding="utf-8") as f,
+                    open(os.path.join(PROC_ROOT, "uptime"), encoding="utf-8") as f,
                 ):
                     uptime_sec = float(f.read().split()[0])
-                mem_total_mb = 0
-                mem_avail_mb = 0
+                mem_total_kb = 0
+                mem_avail_kb = 0
                 with (
                     contextlib.suppress(OSError, ValueError, IndexError),
-                    open("/proc/meminfo", encoding="utf-8") as f,
+                    open(os.path.join(PROC_ROOT, "meminfo"), encoding="utf-8") as f,
                 ):
                     for line in f:
                         if line.startswith("MemTotal:"):
-                            mem_total_mb = int(line.split()[1]) // 1024
+                            mem_total_kb = int(line.split()[1])
                         elif line.startswith("MemAvailable:"):
-                            mem_avail_mb = int(line.split()[1]) // 1024
+                            mem_avail_kb = int(line.split()[1])
+                mem_total_mb = mem_total_kb // 1024
+                mem_avail_mb = mem_avail_kb // 1024
                 load_avg = list(os.getloadavg()) if hasattr(os, "getloadavg") else []
                 import shutil
 
@@ -2512,27 +2729,11 @@ class Handler(LiteHTTPRequestHandler):
                     if os.path.isdir(WORKSPACE_DIR)
                     else None
                 )
-                ps_proc = subprocess.run(
-                    ["ps", "-eo", "pid,user,pcpu,pmem,comm", "--sort=-pcpu"],
-                    check=False,
-                    capture_output=True,
-                    text=True,
-                    timeout=2.5,
+                processes = _read_system_processes(
+                    uptime_sec=uptime_sec,
+                    mem_total_kb=mem_total_kb,
+                    limit=20,
                 )
-                processes = []
-                if ps_proc.returncode == 0:
-                    for raw_line in ps_proc.stdout.splitlines()[1:21]:
-                        parts = raw_line.split(None, 4)
-                        if len(parts) == 5:
-                            processes.append(
-                                {
-                                    "pid": int(parts[0]),
-                                    "user": parts[1],
-                                    "cpu": parts[2],
-                                    "mem": parts[3],
-                                    "command": parts[4],
-                                }
-                            )
                 self._send_json(
                     200,
                     {
@@ -2559,7 +2760,6 @@ class Handler(LiteHTTPRequestHandler):
                 OSError,
                 ValueError,
                 RuntimeError,
-                subprocess.SubprocessError,
             ) as err:
                 self._send_json(500, {"ok": False, "error": str(err)})
             return

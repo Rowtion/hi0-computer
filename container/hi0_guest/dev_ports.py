@@ -101,11 +101,14 @@ def _map_inodes_to_processes(target_inodes: set[int]) -> dict[int, dict]:
         return {}
     proc_root = str(launcher_attr("PROC_ROOT", "/proc"))
     mapping: dict[int, dict] = {}
+    remaining = set(target_inodes)
     try:
         pids = [name for name in os.listdir(proc_root) if name.isdigit()]
     except OSError:
         return mapping
     for pid_str in pids:
+        if not remaining:
+            break
         fd_dir = os.path.join(proc_root, pid_str, "fd")
         try:
             fds = os.listdir(fd_dir)
@@ -122,8 +125,11 @@ def _map_inodes_to_processes(target_inodes: set[int]) -> dict[int, dict]:
                     ino = int(link[8:-1])
                 except ValueError:
                     continue
-                if ino in target_inodes:
+                if ino in remaining:
                     matched.append(ino)
+                    remaining.discard(ino)
+                    if not remaining:
+                        break
         if not matched:
             continue
         pid = int(pid_str)
@@ -159,6 +165,8 @@ def _map_inodes_to_processes(target_inodes: set[int]) -> dict[int, dict]:
         info = {"pid": pid, "process": comm, "cmdline": cmdline, "cwdName": cwd_name}
         for ino in matched:
             mapping[ino] = info
+        if not remaining:
+            break
     return mapping
 
 
