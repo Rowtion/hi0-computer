@@ -46,8 +46,8 @@ use crate::win32::{
     request_window_attention, set_window_dark_mode, show_window_no_activate,
 };
 use crate::win32::{
-    detect_system_dark_mode, detect_system_locale, show_error_yes_no_dialog, EndSessionReason,
-    JobObjectGuard, MonitorWorkArea, SingleInstanceGuard,
+    assign_child_to_job, detect_system_dark_mode, detect_system_locale, show_error_yes_no_dialog,
+    EndSessionReason, JobObjectGuard, MonitorWorkArea, SingleInstanceGuard,
 };
 
 const WINDOW_TITLE: &str = "Hi0 Computer";
@@ -1214,6 +1214,7 @@ struct HubMonitorContext {
     proxy: EventLoopProxy<UserEvent>,
     hub_state: Arc<Mutex<HubState>>,
     bootstrap_lock: Arc<Mutex<()>>,
+    spawn_lock: Arc<Mutex<()>>,
     locale_ref: Arc<Mutex<&'static str>>,
     terminating: Arc<AtomicBool>,
 }
@@ -1256,6 +1257,7 @@ fn dispatch_hub_crash_recovery(
                 ctx.proxy.clone(),
                 Arc::clone(&ctx.hub_state),
                 Arc::clone(&ctx.bootstrap_lock),
+                Arc::clone(&ctx.spawn_lock),
                 Arc::clone(&ctx.locale_ref),
                 Arc::clone(&ctx.terminating),
             );
@@ -1289,6 +1291,7 @@ fn spawn_hub_crash_monitor(
     proxy: EventLoopProxy<UserEvent>,
     hub_state: Arc<Mutex<HubState>>,
     bootstrap_lock: Arc<Mutex<()>>,
+    spawn_lock: Arc<Mutex<()>>,
     locale_ref: Arc<Mutex<&'static str>>,
     terminating: Arc<AtomicBool>,
 ) {
@@ -1296,6 +1299,7 @@ fn spawn_hub_crash_monitor(
         proxy,
         hub_state,
         bootstrap_lock,
+        spawn_lock,
         locale_ref,
         terminating,
     };
@@ -1539,59 +1543,101 @@ fn stop_hub_for_restart_if_generation(
     Some(next_gen)
 }
 
-/// Hold a single synchronized `HubState` critical section across checking `guard.child`,
-/// re-checking port availability, spawning the hub process, incrementing `hub_generation`, and
-/// recording the new child handle so concurrent bootstrap triggers never spawn duplicate processes.
+/// Serialize hub process creation via `spawn_lock` while keeping `hub_state` unlocked across
+/// port probing, runtime discovery, subprocess creation, and stdout bridge setup so UI and
+/// WebView2 readers never stall during startup or crash recovery.
+///
+/// Lock order across callers is strictly `bootstrap_lock` -> `spawn_lock` -> `hub_state`.
 fn ensure_hub_child_started<F, O>(
     hub_state: &Arc<Mutex<HubState>>,
+    spawn_lock: &Mutex<()>,
     terminating: &AtomicBool,
     expected_gen: Option<u64>,
     spawn_fn: F,
     on_stdout: O,
 ) -> Result<HubSpawnTransition, HubSpawnError>
 where
-    F: FnOnce(u16, &str, &Option<JobObjectGuard>) -> Result<Child, HubSpawnError>,
+    F: FnOnce(u16, &str) -> Result<Child, HubSpawnError>,
     O: FnOnce(std::process::ChildStdout),
 {
-    let mut guard = hub_state.lock().unwrap();
-    if terminating.load(Ordering::SeqCst) {
-        return Ok(HubSpawnTransition::Aborted);
-    }
-    if let Some(expected) = expected_gen {
-        if guard.hub_generation != expected {
+    let spawn_guard = spawn_lock.lock().unwrap();
+
+    // Phase 1: briefly lock `hub_state` to validate generation/termination, reuse an already
+    // running child if present, and snapshot port/token/generation before releasing the lock.
+    let (snapshot_gen, current_port, session_token) = {
+        let mut guard = hub_state.lock().unwrap();
+        if terminating.load(Ordering::SeqCst) {
             return Ok(HubSpawnTransition::Aborted);
         }
-    }
-
-    if let Some(ref mut ch) = guard.child {
-        if matches!(ch.try_wait(), Ok(None)) {
-            return Ok(HubSpawnTransition::ReusedRunning {
-                generation: guard.hub_generation,
-                port: guard.port,
-                session_token: guard.session_token.clone(),
-            });
+        if let Some(expected) = expected_gen {
+            if guard.hub_generation != expected {
+                return Ok(HubSpawnTransition::Aborted);
+            }
         }
-        guard.child = None;
-        guard.shell_owns_hub = false;
+
+        if let Some(ref mut ch) = guard.child {
+            if matches!(ch.try_wait(), Ok(None)) {
+                return Ok(HubSpawnTransition::ReusedRunning {
+                    generation: guard.hub_generation,
+                    port: guard.port,
+                    session_token: guard.session_token.clone(),
+                });
+            }
+            guard.child = None;
+            guard.shell_owns_hub = false;
+        }
+
+        (
+            guard.hub_generation,
+            guard.port,
+            guard.session_token.clone(),
+        )
+    };
+
+    // Phase 2: perform port probing, runtime discovery, and subprocess creation with `hub_state`
+    // unlocked while `spawn_guard` prevents concurrent duplicate spawns.
+    let port = select_available_hub_port(current_port);
+    let mut child = spawn_fn(port, &session_token)?;
+
+    // Phase 3: briefly re-acquire `hub_state` to re-verify termination/generation, bind the child
+    // to `guard.job`, and commit the new process metadata.
+    let commit_result = {
+        let mut guard = hub_state.lock().unwrap();
+        let superseded = terminating.load(Ordering::SeqCst)
+            || guard.hub_generation != snapshot_gen
+            || expected_gen.is_some_and(|expected| guard.hub_generation != expected);
+        if superseded {
+            Err(child)
+        } else {
+            let stdout = child.stdout.take();
+            assign_child_to_job(&guard.job, &child);
+            guard.port = port;
+            guard.hub_generation = guard.hub_generation.wrapping_add(1);
+            let generation = guard.hub_generation;
+            guard.child = Some(child);
+            guard.shell_owns_hub = true;
+            Ok((generation, stdout))
+        }
+    };
+
+    drop(spawn_guard);
+
+    match commit_result {
+        Ok((generation, stdout)) => {
+            if let Some(stdout) = stdout {
+                on_stdout(stdout);
+            }
+            Ok(HubSpawnTransition::Spawned {
+                generation,
+                port,
+                session_token,
+            })
+        }
+        Err(aborted_child) => {
+            stop_child_process(aborted_child);
+            Ok(HubSpawnTransition::Aborted)
+        }
     }
-
-    let port = select_available_hub_port(guard.port);
-    guard.port = port;
-
-    let mut child = spawn_fn(port, &guard.session_token, &guard.job)?;
-    if let Some(stdout) = child.stdout.take() {
-        on_stdout(stdout);
-    }
-    guard.hub_generation = guard.hub_generation.wrapping_add(1);
-    let generation = guard.hub_generation;
-    guard.child = Some(child);
-    guard.shell_owns_hub = true;
-
-    Ok(HubSpawnTransition::Spawned {
-        generation,
-        port,
-        session_token: guard.session_token.clone(),
-    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1699,6 +1745,7 @@ fn run_hub_bootstrap(
     proxy: EventLoopProxy<UserEvent>,
     hub_state: Arc<Mutex<HubState>>,
     bootstrap_lock: Arc<Mutex<()>>,
+    spawn_lock: Arc<Mutex<()>>,
     locale_ref: Arc<Mutex<&'static str>>,
     terminating: Arc<AtomicBool>,
     force_restart_gen: Option<u64>,
@@ -1803,13 +1850,14 @@ fn run_hub_bootstrap(
         let stdout_signal = Arc::clone(&listening_signal);
         let transition = ensure_hub_child_started(
             &hub_state,
+            &spawn_lock,
             &terminating,
             expected_gen,
-            |spawn_port, token, job| {
+            |spawn_port, token| {
                 let Some(rt) = resolve_runtime_paths() else {
                     return Err(HubSpawnError::RuntimeMissing);
                 };
-                spawn_hub_process(&rt, spawn_port, token, job).map_err(HubSpawnError::Io)
+                spawn_hub_process(&rt, spawn_port, token).map_err(HubSpawnError::Io)
             },
             move |stdout| {
                 attach_hub_stdout_bridge(stdout, stdout_signal, move |cmd| {
@@ -1829,6 +1877,7 @@ fn run_hub_bootstrap(
                     proxy.clone(),
                     Arc::clone(&hub_state),
                     Arc::clone(&bootstrap_lock),
+                    Arc::clone(&spawn_lock),
                     Arc::clone(&locale_ref),
                     Arc::clone(&terminating),
                 );
@@ -1951,6 +2000,7 @@ fn kick_hub_bootstrap(
     proxy: EventLoopProxy<UserEvent>,
     hub_state: Arc<Mutex<HubState>>,
     bootstrap_lock: Arc<Mutex<()>>,
+    spawn_lock: Arc<Mutex<()>>,
     locale_ref: Arc<Mutex<&'static str>>,
     terminating: Arc<AtomicBool>,
 ) {
@@ -1959,6 +2009,7 @@ fn kick_hub_bootstrap(
             proxy,
             hub_state,
             bootstrap_lock,
+            spawn_lock,
             locale_ref,
             terminating,
             None,
@@ -1971,6 +2022,7 @@ fn kick_hub_restart(
     proxy: EventLoopProxy<UserEvent>,
     hub_state: Arc<Mutex<HubState>>,
     bootstrap_lock: Arc<Mutex<()>>,
+    spawn_lock: Arc<Mutex<()>>,
     locale_ref: Arc<Mutex<&'static str>>,
     terminating: Arc<AtomicBool>,
 ) {
@@ -1979,6 +2031,7 @@ fn kick_hub_restart(
             proxy,
             hub_state,
             bootstrap_lock,
+            spawn_lock,
             locale_ref,
             terminating,
             Some(request_gen),
@@ -2359,6 +2412,7 @@ fn main() {
         listening_signal: Arc::new(HubListeningSignal::new()),
     }));
     let bootstrap_lock = Arc::new(Mutex::new(()));
+    let spawn_lock = Arc::new(Mutex::new(()));
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
@@ -2376,6 +2430,7 @@ fn main() {
         proxy.clone(),
         Arc::clone(&hub_state),
         Arc::clone(&bootstrap_lock),
+        Arc::clone(&spawn_lock),
         Arc::clone(&locale_ref),
         Arc::clone(&terminating),
     );
@@ -2989,6 +3044,7 @@ fn main() {
                                             proxy.clone(),
                                             Arc::clone(&hub_state),
                                             Arc::clone(&bootstrap_lock),
+                                            Arc::clone(&spawn_lock),
                                             Arc::clone(&locale_ref),
                                             Arc::clone(&terminating),
                                         );
@@ -3057,6 +3113,7 @@ fn main() {
                                 proxy.clone(),
                                 Arc::clone(&hub_state),
                                 Arc::clone(&bootstrap_lock),
+                                Arc::clone(&spawn_lock),
                                 Arc::clone(&locale_ref),
                                 Arc::clone(&terminating),
                             );
@@ -3297,6 +3354,7 @@ fn main() {
                             proxy.clone(),
                             Arc::clone(&hub_state),
                             Arc::clone(&bootstrap_lock),
+                            Arc::clone(&spawn_lock),
                             Arc::clone(&locale_ref),
                             Arc::clone(&terminating),
                         );
@@ -3482,6 +3540,7 @@ fn main() {
                                 proxy.clone(),
                                 Arc::clone(&hub_state),
                                 Arc::clone(&bootstrap_lock),
+                                Arc::clone(&spawn_lock),
                                 Arc::clone(&locale_ref),
                                 Arc::clone(&terminating),
                             );
@@ -4734,13 +4793,15 @@ mod tests {
     #[test]
     fn stop_hub_for_restart_terminates_child_and_preserves_job_object() {
         let hub_state = make_test_hub_state(18124);
+        let spawn_lock = Mutex::new(());
         let terminating = AtomicBool::new(false);
 
         let transition = ensure_hub_child_started(
             &hub_state,
+            &spawn_lock,
             &terminating,
             None,
-            |_port, _token, _job| Ok(spawn_dummy_long_lived_child()),
+            |_port, _token| Ok(spawn_dummy_long_lived_child()),
             |_stdout| {},
         )
         .expect("initial spawn should succeed");
@@ -4792,6 +4853,7 @@ mod tests {
         };
         hub_state.lock().unwrap().port = free_port;
 
+        let spawn_lock = Arc::new(Mutex::new(()));
         let terminating = Arc::new(AtomicBool::new(false));
         let spawn_count = Arc::new(AtomicUsize::new(0));
         let barrier = Arc::new(Barrier::new(2));
@@ -4799,6 +4861,7 @@ mod tests {
         let mut handles = Vec::new();
         for _ in 0..2 {
             let state = Arc::clone(&hub_state);
+            let s_lock = Arc::clone(&spawn_lock);
             let term = Arc::clone(&terminating);
             let count = Arc::clone(&spawn_count);
             let bar = Arc::clone(&barrier);
@@ -4806,9 +4869,10 @@ mod tests {
                 bar.wait();
                 ensure_hub_child_started(
                     &state,
+                    &s_lock,
                     &term,
                     None,
-                    |_port, _token, _job| {
+                    |_port, _token| {
                         count.fetch_add(1, Ordering::SeqCst);
                         // Hold briefly inside the synchronized spawn to widen any potential race
                         thread::sleep(Duration::from_millis(50));
@@ -4845,14 +4909,16 @@ mod tests {
         let occupied_port = blocker.local_addr().unwrap().port();
 
         let hub_state = make_test_hub_state(occupied_port);
+        let spawn_lock = Mutex::new(());
         let terminating = AtomicBool::new(false);
 
         // Start an initial child, then force a restart while `occupied_port` is held
         let first = ensure_hub_child_started(
             &hub_state,
+            &spawn_lock,
             &terminating,
             None,
-            |_port, _token, _job| Ok(spawn_dummy_long_lived_child()),
+            |_port, _token| Ok(spawn_dummy_long_lived_child()),
             |_stdout| {},
         )
         .expect("initial spawn should succeed");
@@ -4869,9 +4935,10 @@ mod tests {
 
         let second = ensure_hub_child_started(
             &hub_state,
+            &spawn_lock,
             &terminating,
             Some(after_stop_gen),
-            |port, _token, _job| {
+            |port, _token| {
                 assert_ne!(port, occupied_port);
                 Ok(spawn_dummy_long_lived_child())
             },
@@ -4892,6 +4959,244 @@ mod tests {
 
         drop(blocker);
         shutdown_hub(&hub_state);
+    }
+
+    fn spawn_dummy_long_lived_child_with_stderr(stderr: Stdio) -> Child {
+        #[cfg(windows)]
+        {
+            Command::new(system32_exe("ping.exe"))
+                .args(["-n", "30", "127.0.0.1"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(stderr)
+                .spawn()
+                .expect("failed to spawn dummy ping child")
+        }
+        #[cfg(not(windows))]
+        {
+            Command::new("sh")
+                .args(["-c", "cat >/dev/null"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(stderr)
+                .spawn()
+                .expect("failed to spawn dummy sh child")
+        }
+    }
+
+    #[test]
+    fn hub_state_remains_unlocked_during_in_flight_spawn() {
+        let hub_state = make_test_hub_state(0);
+        let free_port = {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        hub_state.lock().unwrap().port = free_port;
+
+        let spawn_lock = Arc::new(Mutex::new(()));
+        let terminating = Arc::new(AtomicBool::new(false));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let stdout_saw_unlocked = Arc::new(AtomicBool::new(false));
+
+        let state_bg = Arc::clone(&hub_state);
+        let s_lock_bg = Arc::clone(&spawn_lock);
+        let term_bg = Arc::clone(&terminating);
+        let state_for_stdout = Arc::clone(&hub_state);
+        let stdout_unlocked_flag = Arc::clone(&stdout_saw_unlocked);
+
+        let handle = thread::spawn(move || {
+            ensure_hub_child_started(
+                &state_bg,
+                &s_lock_bg,
+                &term_bg,
+                None,
+                |_port, _token| {
+                    let _ = entered_tx.send(());
+                    thread::sleep(Duration::from_millis(120));
+                    Ok(spawn_dummy_long_lived_child())
+                },
+                |_stdout| {
+                    // `on_stdout` must run after `hub_state` is released.
+                    if let Ok(_guard) = state_for_stdout.try_lock() {
+                        stdout_unlocked_flag.store(true, Ordering::SeqCst);
+                    }
+                },
+            )
+            .expect("spawn should succeed")
+        });
+
+        // Wait until `spawn_fn` is actively sleeping, then verify a UI-like reader acquires
+        // `hub_state.lock()` immediately (< 10ms) instead of stalling for the 120ms spawn.
+        entered_rx.recv().unwrap();
+        let started = Instant::now();
+        let guard = hub_state.lock().unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(guard.port, free_port);
+        drop(guard);
+
+        assert!(
+            elapsed < Duration::from_millis(10),
+            "hub_state.lock() stalled for {:?} while spawn_fn was running",
+            elapsed
+        );
+        println!("hub_state.lock() latency during 120ms spawn_fn: {elapsed:?}");
+
+        let transition = handle.join().unwrap();
+        assert!(matches!(transition, HubSpawnTransition::Spawned { .. }));
+        assert!(
+            stdout_saw_unlocked.load(Ordering::SeqCst),
+            "on_stdout was invoked while hub_state was still locked"
+        );
+
+        shutdown_hub(&hub_state);
+    }
+
+    #[test]
+    fn abort_in_flight_spawn_terminates_child_when_generation_advances_or_terminating() {
+        use std::io::Read;
+
+        // Case 1: `hub_generation` advances (e.g. Retry / restart) while `spawn_fn` is in flight.
+        {
+            let hub_state = make_test_hub_state(0);
+            let free_port = {
+                let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+                listener.local_addr().unwrap().port()
+            };
+            hub_state.lock().unwrap().port = free_port;
+
+            let spawn_lock = Arc::new(Mutex::new(()));
+            let terminating = Arc::new(AtomicBool::new(false));
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+            let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+            let (mut pipe_rx, pipe_tx) = std::io::pipe().unwrap();
+            let stdout_called = Arc::new(AtomicBool::new(false));
+
+            let state_bg = Arc::clone(&hub_state);
+            let s_lock_bg = Arc::clone(&spawn_lock);
+            let term_bg = Arc::clone(&terminating);
+            let stdout_flag = Arc::clone(&stdout_called);
+
+            let handle = thread::spawn(move || {
+                ensure_hub_child_started(
+                    &state_bg,
+                    &s_lock_bg,
+                    &term_bg,
+                    None,
+                    |_port, _token| {
+                        let _ = entered_tx.send(());
+                        resume_rx.recv().unwrap();
+                        Ok(spawn_dummy_long_lived_child_with_stderr(Stdio::from(
+                            pipe_tx,
+                        )))
+                    },
+                    |_stdout| {
+                        stdout_flag.store(true, Ordering::SeqCst);
+                    },
+                )
+                .expect("spawn should return Ok(Aborted)")
+            });
+
+            entered_rx.recv().unwrap();
+            let new_gen = stop_hub_for_restart_if_generation(&hub_state, None)
+                .expect("restart should advance generation while spawn is in flight");
+            let _ = resume_tx.send(());
+
+            let transition = handle.join().unwrap();
+            assert_eq!(transition, HubSpawnTransition::Aborted);
+            assert!(
+                !stdout_called.load(Ordering::SeqCst),
+                "on_stdout must not run for an aborted spawn"
+            );
+            {
+                let g = hub_state.lock().unwrap();
+                assert!(g.child.is_none());
+                assert!(!g.shell_owns_hub);
+                assert_eq!(g.hub_generation, new_gen);
+            }
+
+            // Confirm the aborted child process actually exited (write end of stderr pipe closed).
+            let (eof_tx, eof_rx) = std::sync::mpsc::channel::<()>();
+            let reader = thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe_rx.read_to_end(&mut buf);
+                let _ = eof_tx.send(());
+            });
+            eof_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("aborted child process should be terminated and close stderr pipe");
+            reader.join().unwrap();
+            shutdown_hub(&hub_state);
+        }
+
+        // Case 2: `terminating` becomes true while `spawn_fn` is in flight.
+        {
+            let hub_state = make_test_hub_state(0);
+            let free_port = {
+                let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+                listener.local_addr().unwrap().port()
+            };
+            hub_state.lock().unwrap().port = free_port;
+
+            let spawn_lock = Arc::new(Mutex::new(()));
+            let terminating = Arc::new(AtomicBool::new(false));
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+            let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+            let (mut pipe_rx, pipe_tx) = std::io::pipe().unwrap();
+            let stdout_called = Arc::new(AtomicBool::new(false));
+
+            let state_bg = Arc::clone(&hub_state);
+            let s_lock_bg = Arc::clone(&spawn_lock);
+            let term_bg = Arc::clone(&terminating);
+            let stdout_flag = Arc::clone(&stdout_called);
+
+            let handle = thread::spawn(move || {
+                ensure_hub_child_started(
+                    &state_bg,
+                    &s_lock_bg,
+                    &term_bg,
+                    None,
+                    |_port, _token| {
+                        let _ = entered_tx.send(());
+                        resume_rx.recv().unwrap();
+                        Ok(spawn_dummy_long_lived_child_with_stderr(Stdio::from(
+                            pipe_tx,
+                        )))
+                    },
+                    |_stdout| {
+                        stdout_flag.store(true, Ordering::SeqCst);
+                    },
+                )
+                .expect("spawn should return Ok(Aborted)")
+            });
+
+            entered_rx.recv().unwrap();
+            terminating.store(true, Ordering::SeqCst);
+            let _ = resume_tx.send(());
+
+            let transition = handle.join().unwrap();
+            assert_eq!(transition, HubSpawnTransition::Aborted);
+            assert!(
+                !stdout_called.load(Ordering::SeqCst),
+                "on_stdout must not run for an aborted spawn"
+            );
+            {
+                let g = hub_state.lock().unwrap();
+                assert!(g.child.is_none());
+                assert!(!g.shell_owns_hub);
+            }
+
+            let (eof_tx, eof_rx) = std::sync::mpsc::channel::<()>();
+            let reader = thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe_rx.read_to_end(&mut buf);
+                let _ = eof_tx.send(());
+            });
+            eof_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("aborted child process should be terminated on shutdown");
+            reader.join().unwrap();
+            shutdown_hub(&hub_state);
+        }
     }
 
     #[test]
@@ -5033,12 +5338,14 @@ mod tests {
     #[test]
     fn readiness_wait_wakes_on_listening_signal_and_falls_back_to_polling() {
         let hub_state = make_test_hub_state(18125);
+        let spawn_lock = Mutex::new(());
         let terminating = AtomicBool::new(false);
         let transition = ensure_hub_child_started(
             &hub_state,
+            &spawn_lock,
             &terminating,
             None,
-            |_port, _token, _job| Ok(spawn_dummy_long_lived_child()),
+            |_port, _token| Ok(spawn_dummy_long_lived_child()),
             |_stdout| {},
         )
         .expect("spawn should succeed");
@@ -5109,12 +5416,14 @@ mod tests {
     #[test]
     fn readiness_wait_cancels_immediately_on_shutdown_or_generation_change() {
         let hub_state = make_test_hub_state(18126);
+        let spawn_lock = Mutex::new(());
         let terminating = Arc::new(AtomicBool::new(false));
         let transition = ensure_hub_child_started(
             &hub_state,
+            &spawn_lock,
             &terminating,
             None,
-            |_port, _token, _job| Ok(spawn_dummy_long_lived_child()),
+            |_port, _token| Ok(spawn_dummy_long_lived_child()),
             |_stdout| {},
         )
         .expect("spawn should succeed");
@@ -5150,9 +5459,10 @@ mod tests {
         // Shutdown cancels an active waiter immediately via terminating + signal notify
         let transition2 = ensure_hub_child_started(
             &hub_state,
+            &spawn_lock,
             &terminating,
             None,
-            |_port, _token, _job| Ok(spawn_dummy_long_lived_child()),
+            |_port, _token| Ok(spawn_dummy_long_lived_child()),
             |_stdout| {},
         )
         .expect("second spawn should succeed");
