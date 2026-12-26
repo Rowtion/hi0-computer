@@ -14,21 +14,14 @@ use serde::Deserialize;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
-use crate::win32::{assign_child_to_job, fill_random_bytes, JobObjectGuard};
+pub use hi0_win_shell::{
+    app_data_dir, strip_win_verbatim_prefix, system_root_dir,
+    UpdateHandoffManifest as PendingUpdateHandoff,
+};
+#[cfg(windows)]
+use hi0_win_shell::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
 
-/// Resolve `%SystemRoot%` (`C:\Windows`) so system tools are never searched via PATH/CWD.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub fn system_root_dir() -> PathBuf {
-    for key in ["SystemRoot", "WINDIR"] {
-        if let Ok(val) = env::var(key) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return PathBuf::from(trimmed);
-            }
-        }
-    }
-    PathBuf::from(r"C:\Windows")
-}
+use crate::win32::{assign_child_to_job, fill_random_bytes, JobObjectGuard};
 
 /// Resolve an absolute executable path inside `%SystemRoot%\System32`.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -46,10 +39,6 @@ pub fn system_powershell_exe() -> PathBuf {
         .join("powershell.exe")
 }
 
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-#[cfg(windows)]
-const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 #[cfg(windows)]
 const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
 
@@ -119,23 +108,6 @@ pub fn build_hub_auth_url(host: &str, port: u16, session_token: &str) -> String 
     } else {
         format!("http://{host}:{port}/?sessionToken={trimmed}")
     }
-}
-
-pub fn app_data_dir() -> PathBuf {
-    if let Ok(local_app_data) = env::var("LOCALAPPDATA") {
-        if !local_app_data.trim().is_empty() {
-            return PathBuf::from(local_app_data).join("Hi0");
-        }
-    }
-    if let Ok(home) = env::var("USERPROFILE").or_else(|_| env::var("HOME")) {
-        if !home.trim().is_empty() {
-            return PathBuf::from(home)
-                .join("AppData")
-                .join("Local")
-                .join("Hi0");
-        }
-    }
-    env::temp_dir().join("Hi0")
 }
 
 pub fn log_dir() -> PathBuf {
@@ -576,27 +548,6 @@ pub fn resolve_updates_root_dir(hi0_data_dir: Option<&str>, fallback_app_data: &
 pub fn windows_updates_root_dir() -> PathBuf {
     let env_dir = env::var("HI0_DATA_DIR").ok();
     resolve_updates_root_dir(env_dir.as_deref(), &app_data_dir())
-}
-
-pub fn strip_win_verbatim_prefix(path: &Path) -> PathBuf {
-    let raw = path.to_string_lossy();
-    if let Some(unc_rest) = raw.strip_prefix(r"\\?\UNC\") {
-        return PathBuf::from(format!(r"\\{unc_rest}"));
-    }
-    if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        return PathBuf::from(rest);
-    }
-    path.to_path_buf()
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PendingUpdateHandoff {
-    pub staged_exe_path: String,
-    pub staging_root_dir: String,
-    pub target_install_dir: String,
-    pub shell_pid: Option<u32>,
-    pub created_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
