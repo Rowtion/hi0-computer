@@ -76,7 +76,10 @@ import {
   type BootstrapStartResult,
   type RuntimeBootstrapSnapshot,
 } from './bootstrap-start';
-import { saveOnboardingGeminiKey } from './gemini-key-save';
+import {
+  runDirectWakeWithGeminiActivation,
+  saveOnboardingGeminiKey,
+} from './gemini-key-save';
 import { resolveGeminiModelFromDiscovered } from './gemini-model-resolver';
 import { canStartDirectWake, isAct0EngineCheckPending } from './voice-bootstrap-state';
 import { OnboardingByokBrainForm, type SavedBrainSummary } from './OnboardingByokBrainForm';
@@ -182,6 +185,7 @@ export const ONBOARDING_QUICK_PROVIDERS: readonly OnboardingQuickProviderMeta[] 
 
 interface ManagedStatusProbe {
   configured: boolean;
+  activeProviderConfigured: boolean;
   geminiConfigured: boolean;
   activeProviderLabel: string;
   activeModelLabel: string;
@@ -795,7 +799,7 @@ export function Hi0Onboarding({
 
   // Prefetch managed agent status so voice & brain steps reflect existing credentials
   useEffect(() => {
-    if (!open || (!confirmed && !reconfigureMode)) return;
+    if (!open) return;
     let cancelled = false;
     void hubFetch('/api/managed/status', { cache: 'no-store' })
       .then((r) => (r.ok ? r.json() : null))
@@ -821,8 +825,9 @@ export function Hi0Onboarding({
             entries.gemini?.hasApiKey ||
               (data.config?.activeProvider === 'gemini' && data.config?.hasApiKey),
           );
+          const activeProviderConfigured = Boolean(data.configured);
           const anyConfigured = Boolean(
-            data.configured ||
+            activeProviderConfigured ||
               data.config?.hasApiKey ||
               data.config?.oauthConnected ||
               Object.values(entries).some((c) => Boolean(c?.hasApiKey || c?.oauthConnected)),
@@ -830,6 +835,7 @@ export function Hi0Onboarding({
           const activeId = data.config?.activeProvider || (geminiConfigured ? 'gemini' : '');
           setManagedProbe({
             configured: anyConfigured,
+            activeProviderConfigured,
             geminiConfigured,
             activeProviderLabel: PROVIDER_DISPLAY_NAMES[activeId] ?? (activeId || 'AI'),
             activeModelLabel: data.config?.model || '',
@@ -1297,6 +1303,7 @@ export function Hi0Onboarding({
       setSavedBrain(summary);
       setManagedProbe((prev) => ({
         configured: true,
+        activeProviderConfigured: true,
         geminiConfigured: summary.includesLiveVoice || Boolean(prev?.geminiConfigured),
         activeProviderLabel: summary.providerLabel,
         activeModelLabel: summary.model,
@@ -1312,6 +1319,7 @@ export function Hi0Onboarding({
       setSavedBrain(summary);
       setManagedProbe((prev) => ({
         configured: true,
+        activeProviderConfigured: true,
         geminiConfigured: summary.includesLiveVoice || Boolean(prev?.geminiConfigured),
         activeProviderLabel: summary.providerLabel,
         activeModelLabel: summary.model,
@@ -1368,6 +1376,9 @@ export function Hi0Onboarding({
   // Act 0 Gemini API Key verification: unlocks audio + prewarms mic SYNCHRONOUSLY inside the user's
   // click stack before async Hub key validation, resolves the best Gemini model from discovered
   // models, persists provider config, and transitions straight into abyss awakening in a SINGLE click.
+  const geminiVoiceAlreadyReady =
+    Boolean(geminiVaultStatus?.configured || managedProbe?.geminiConfigured) && !editingVoiceKey;
+
   const handleVerifyGeminiKeyAndWake = useCallback(
     async (opts?: { silent?: boolean }) => {
       if (exiting || savingVoiceKey) return;
@@ -1456,6 +1467,7 @@ export function Hi0Onboarding({
         }));
         setManagedProbe({
           configured: true,
+          activeProviderConfigured: true,
           geminiConfigured: true,
           activeProviderLabel: 'Gemini',
           activeModelLabel: resolvedModel,
@@ -1505,32 +1517,83 @@ export function Hi0Onboarding({
   );
 
   const handleDirectWakeClick = useCallback(
-    (silent: boolean) => {
+    async (silent: boolean) => {
       if (!directWakeAllowed) return;
-      if (wakingToAbyss) return;
-      if (reconfigureMode) {
+      if (exiting || savingVoiceKey || wakingToAbyss) return;
+
+      const proceedToWake = () => {
+        if (reconfigureMode) {
+          handleEnterDesktop();
+          return;
+        }
+        if (onStartVoiceBootstrap) {
+          setWakingToAbyss(true);
+          // Synchronously invoke inside the click stack so SpiritOrbDock resumes AudioContext & prewarms mic immediately
+          onStartVoiceBootstrap({ runtimeReady: isReady, silent });
+          return;
+        }
+        if (!silent && onStartVoiceSession) {
+          onStartVoiceSession();
+          return;
+        }
         handleEnterDesktop();
-        return;
-      }
-      if (onStartVoiceBootstrap) {
-        setWakingToAbyss(true);
-        // Synchronously invoke inside the click stack so SpiritOrbDock resumes AudioContext & prewarms mic immediately
-        onStartVoiceBootstrap({ runtimeReady: isReady, silent });
-        return;
-      }
-      if (!silent && onStartVoiceSession) {
-        onStartVoiceSession();
-        return;
-      }
-      handleEnterDesktop();
+      };
+
+      await runDirectWakeWithGeminiActivation({
+        silent,
+        reconfigureMode,
+        geminiVoiceAlreadyReady,
+        activeProviderConfigured: Boolean(managedProbe?.activeProviderConfigured),
+        onPrepareVoiceBootstrap,
+        onCancelVoiceBootstrapPrep,
+        onStartSaving: () => {
+          setSavingVoiceKey(true);
+          setVoiceKeyError(null);
+          setVoiceKeyErrorCode(null);
+        },
+        onFinishSaving: () => {
+          setSavingVoiceKey(false);
+        },
+        onError: (error, code) => {
+          setVoiceKeyErrorCode(code ?? null);
+          setVoiceKeyError(error);
+        },
+        fetchModels: () => fetchManagedProviderModels({ providerId: 'gemini' }),
+        fetchFn: hubFetch,
+        fallbackError: t('onboarding.os.voiceSaveError'),
+        networkError: t('onboarding.os.voiceErrNetwork'),
+        onActivated: async (resolvedModel) => {
+          setManagedProbe({
+            configured: true,
+            activeProviderConfigured: true,
+            geminiConfigured: true,
+            activeProviderLabel: 'Gemini',
+            activeModelLabel: resolvedModel,
+          });
+          void refreshManagedProviders();
+          void refreshManagedStatus();
+          void refreshGeminiVaultStatus();
+          await awaitAgentChangedRefresh(onAgentChanged);
+        },
+        onProceed: proceedToWake,
+      });
     },
     [
       directWakeAllowed,
+      exiting,
+      geminiVoiceAlreadyReady,
       handleEnterDesktop,
       isReady,
+      managedProbe?.activeProviderConfigured,
+      onAgentChanged,
+      onCancelVoiceBootstrapPrep,
+      onPrepareVoiceBootstrap,
       onStartVoiceBootstrap,
       onStartVoiceSession,
       reconfigureMode,
+      refreshGeminiVaultStatus,
+      savingVoiceKey,
+      t,
       wakingToAbyss,
     ],
   );
@@ -1586,6 +1649,7 @@ export function Hi0Onboarding({
       });
       setManagedProbe((prev) => ({
         configured: true,
+        activeProviderConfigured: Boolean(prev?.activeProviderConfigured),
         geminiConfigured: true,
         activeProviderLabel: prev?.activeProviderLabel || 'Gemini',
         activeModelLabel: prev?.activeModelLabel || '',
@@ -1807,8 +1871,6 @@ export function Hi0Onboarding({
     }
   }, [connectingClients, exiting, handleEnterDesktop, hostClients, onAgentChanged, pendingSelectedClients, t]);
 
-  const geminiVoiceAlreadyReady =
-    Boolean(geminiVaultStatus?.configured || managedProbe?.geminiConfigured) && !editingVoiceKey;
   const hasVoiceDraft = voiceKeyDraft.trim().length > 0;
   const hostPlatform =
     typeof document !== 'undefined' ? document.documentElement.dataset.hi0Shell : undefined;
@@ -2107,6 +2169,17 @@ export function Hi0Onboarding({
                         </ChromeButton>
                       </div>
 
+                      {voiceKeyError ? (
+                        <div
+                          id={geminiKeyErrorId}
+                          className="hi0-os-ob__connect-err hi0-os-ob__key-err"
+                          role="alert"
+                          data-error-code={voiceKeyErrorCode ?? undefined}
+                        >
+                          {voiceKeyError}
+                        </div>
+                      ) : null}
+
                       {engineCheckPending ? (
                         <div
                           className="hi0-os-ob__wake-checking"
@@ -2124,18 +2197,26 @@ export function Hi0Onboarding({
                           type="button"
                           className="hi0-os-ob__wake-primary-pill"
                           data-action="wake-with-voice"
-                          disabled={!directWakeAllowed}
-                          onClick={() => handleDirectWakeClick(false)}
+                          disabled={!directWakeAllowed || savingVoiceKey || exiting || wakingToAbyss}
+                          onClick={() => {
+                            void handleDirectWakeClick(false);
+                          }}
                         >
                           <Mic size={15} strokeWidth={2.1} aria-hidden="true" />
-                          <span>{t('onboarding.voice.wakeCta')}</span>
+                          <span>
+                            {savingVoiceKey
+                              ? t('onboarding.os.authVerifying')
+                              : t('onboarding.voice.wakeCta')}
+                          </span>
                         </ChromeButton>
                         <ChromeButton
                           type="button"
                           className="hi0-os-ob__wake-silent-pill"
                           data-action="wake-silent"
-                          disabled={!directWakeAllowed}
-                          onClick={() => handleDirectWakeClick(true)}
+                          disabled={!directWakeAllowed || savingVoiceKey || exiting || wakingToAbyss}
+                          onClick={() => {
+                            void handleDirectWakeClick(true);
+                          }}
                         >
                           {t('onboarding.voice.silentCta')}
                         </ChromeButton>
