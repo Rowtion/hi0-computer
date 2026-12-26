@@ -756,29 +756,33 @@ test('DesktopEntryLayer caches drag dimensions, drags via CSS transforms without
   assert.match(beginDragBlock[1], /lastPoint:\s*null/);
 
   // flushMove applies translate3d(..., 0) scale(1.018), records lastPoint, and avoids setLayout / pingCardGlass
-  const flushMoveBlock = layerSrc.match(/const flushMove = \(\) => \{([\s\S]*?)\n    \};/);
+  const flushMoveBlock = layerSrc.match(/const flushMove = \(\) => \{([\s\S]*?)\n      \};/);
   assert.ok(flushMoveBlock, 'flushMove handler must exist');
   assert.match(flushMoveBlock[1], /sess\.lastPoint\s*=\s*nextPoint/);
   assert.match(flushMoveBlock[1], /slotEl\.style\.transform\s*=\s*`translate3d\(\$\{tx\}px,\s*\$\{ty\}px,\s*0\)\s*scale\(1\.018\)`/);
   assert.doesNotMatch(flushMoveBlock[1], /\bsetLayout\s*\(/);
   assert.doesNotMatch(flushMoveBlock[1], /\bpingCardGlass\s*\(/);
 
-  // onPointerMove uses cached sizes/viewport instead of reading offsetWidth/offsetHeight per move
-  const pointerMoveBlock = layerSrc.match(/const onPointerMove = \(ev: PointerEvent\) => \{([\s\S]*?)\n    \};/);
-  assert.ok(pointerMoveBlock, 'onPointerMove handler must exist');
+  // onMove uses cached sizes/viewport instead of reading offsetWidth/offsetHeight per move
+  const pointerMoveBlock = layerSrc.match(/onMove:\s*\(\{\s*dx,\s*dy\s*\}\)\s*=>\s*\{([\s\S]*?)\n        \},/);
+  assert.ok(pointerMoveBlock, 'onMove handler must exist');
   assert.match(pointerMoveBlock[1], /sess\.sizes\[sess\.id\]/);
   assert.match(pointerMoveBlock[1], /sess\.sizes\[siblingId\]/);
   assert.match(pointerMoveBlock[1], /sess\.viewport/);
   assert.doesNotMatch(pointerMoveBlock[1], /offsetWidth|offsetHeight|getCardSize|getCurrentCardSizes/);
 
-  // finishDrag clears inline transform, uses pending ?? lastPoint, commits once, and refreshes glass on drop
-  const finishDragBlock = layerSrc.match(/const finishDrag = \(ev: PointerEvent\) => \{([\s\S]*?)\n    \};/);
-  assert.ok(finishDragBlock, 'finishDrag handler must exist');
-  assert.match(finishDragBlock[1], /const finalPoint = sess\.pending \?\? sess\.lastPoint/);
-  assert.match(finishDragBlock[1], /slotEl\.style\.transform = ''/);
-  assert.match(finishDragBlock[1], /setLayout\(nextLayout\)/);
-  assert.match(finishDragBlock[1], /persistLayout\(nextLayout\)/);
-  assert.match(finishDragBlock[1], /pingCardGlass\(\)/);
+  // resetVisualDragState clears inline transform; onCommit uses pending ?? lastPoint, commits once, and refreshes glass on drop
+  const resetVisualBlock = layerSrc.match(/const resetVisualDragState = \([\s\S]*?\) => \{([\s\S]*?)\n      \};/);
+  assert.ok(resetVisualBlock, 'resetVisualDragState helper must exist');
+  assert.match(resetVisualBlock[1], /slotEl\.style\.transform = ''/);
+
+  const commitDragBlock = layerSrc.match(/onCommit:\s*\(\{\s*moved\s*\}\)\s*=>\s*\{([\s\S]*?)\n        \},/);
+  assert.ok(commitDragBlock, 'onCommit handler must exist');
+  assert.match(commitDragBlock[1], /const finalPoint = sess\.pending \?\? sess\.lastPoint/);
+  assert.match(commitDragBlock[1], /resetVisualDragState\(true\)/);
+  assert.match(commitDragBlock[1], /setLayout\(nextLayout\)/);
+  assert.match(commitDragBlock[1], /persistLayout\(nextLayout\)/);
+  assert.match(commitDragBlock[1], /pingCardGlass\(\)/);
 });
 
 function findChromeBinary(): string | null {
