@@ -1456,8 +1456,8 @@ export function SpiritOrbDock({
       bootstrapPhase,
       bootstrapRuntimeReady,
     });
-    if (action === 'return_to_onboarding' && onAbortVoiceBootstrapToOnboarding) {
-      onAbortVoiceBootstrapToOnboarding();
+    if (action === 'return_to_onboarding') {
+      onAbortVoiceBootstrapToOnboarding?.();
       return;
     }
     onCompleteVoiceBootstrap?.();

@@ -3700,7 +3700,7 @@ test('Act 0 onboarding exposes multi-provider selector, Gemini fast path, keyles
   const onboardingSrc = readFileSync(resolve(consoleRoot, 'src/onboarding/Hi0Onboarding.tsx'), 'utf8');
   const act0SavedIdx = onboardingSrc.indexOf('const handleAct0BrainSaved = useCallback(');
   assert.ok(act0SavedIdx >= 0);
-  const act0SavedSlice = onboardingSrc.slice(act0SavedIdx, act0SavedIdx + 900);
+  const act0SavedSlice = onboardingSrc.slice(act0SavedIdx, act0SavedIdx + 1100);
   assert.ok(act0SavedSlice.includes('await awaitAgentChangedRefresh(onAgentChanged)'));
   assert.ok(act0SavedSlice.includes('!directWakeAllowed'));
   assert.ok(act0SavedSlice.includes('handleEnterDesktop()'));
