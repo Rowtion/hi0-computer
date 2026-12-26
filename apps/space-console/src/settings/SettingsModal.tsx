@@ -15,18 +15,18 @@ import {
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AnimatePresence, m, useReducedMotion } from 'motion/react';
+import { m, useReducedMotion } from 'motion/react';
 import { isSettingsRouteId, type SettingsRouteId } from '@hi0/protocol';
 import {
   Badge,
   Button,
   Checkbox,
   ChromeButton,
+  ConfirmDialog,
   Dialog,
   DialogContent,
+  InlineConfirm,
   Input,
-  motionTokens,
-  OverlayDialog,
   RadioGroup,
   SegmentedControl,
   Select,
@@ -251,7 +251,11 @@ export function SettingsModal({
   const [snapshotCreating, setSnapshotCreating] = useState(false);
   const [snapshotRestoringId, setSnapshotRestoringId] = useState<string | null>(null);
   const [snapshotDeletingId, setSnapshotDeletingId] = useState<string | null>(null);
-  const [restoreConfirmSnapshotId, setRestoreConfirmSnapshotId] = useState<string | null>(null);
+  const [checkpointConfirm, setCheckpointConfirm] = useState<{
+    id: string;
+    kind: 'restore' | 'delete';
+  } | null>(null);
+  const [checkpointConfirmError, setCheckpointConfirmError] = useState<string | null>(null);
   const [snapshotError, setSnapshotError] = useState<string | null>(null);
   const [updateInfo, setUpdateInfo] = useState<Hi0UpdateInfo | null>(initialUpdateInfo);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -263,20 +267,12 @@ export function SettingsModal({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const clearBrowserTriggerRef = useRef<HTMLButtonElement | null>(null);
   const resetTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const checkpointReturnFocusRef = useRef<HTMLButtonElement | null>(null);
 
   const snapshotBusy =
     snapshotCreating || snapshotRestoringId !== null || snapshotDeletingId !== null;
   const maintenanceBusy = resetting || restarting || pausing || resuming || snapshotBusy;
 
-  useEscapeLayer(
-    open && restoreConfirmSnapshotId !== null,
-    ESCAPE_LAYER_PRIORITY.SETTINGS_CONFIRM,
-    () => {
-      if (maintenanceBusy) return true;
-      setRestoreConfirmSnapshotId(null);
-      return true;
-    },
-  );
   const isLocalMode = Boolean(snapshotLimits?.localMode);
   const snapshotCapReached = Boolean(
     snapshotLimits &&
@@ -322,7 +318,8 @@ export function SettingsModal({
     if (maintenanceBusy || isLocalMode || snapshotCapReached) return;
     setSnapshotCreating(true);
     setSnapshotError(null);
-    setRestoreConfirmSnapshotId(null);
+    setCheckpointConfirm(null);
+    setCheckpointConfirmError(null);
     try {
       const res = await hubFetch('/api/session/snapshots', {
         method: 'POST',
@@ -358,40 +355,51 @@ export function SettingsModal({
     }
   };
 
-  const handleRestoreSnapshot = async (id: string) => {
+  const handleRestoreSnapshot = async (snap: VmSnapshotItem) => {
     if (maintenanceBusy || isLocalMode) return;
-    setSnapshotRestoringId(id);
+    setSnapshotRestoringId(snap.id);
     setSnapshotError(null);
-    setRestoreConfirmSnapshotId(null);
+    setCheckpointConfirmError(null);
     try {
-      const res = await hubFetch(`/api/session/snapshots/${encodeURIComponent(id)}/restore`, {
-        method: 'POST',
-      });
+      const res = await hubFetch(
+        `/api/session/snapshots/${encodeURIComponent(snap.id)}/restore`,
+        {
+          method: 'POST',
+        },
+      );
       const data = (await res.json().catch(() => ({ ok: false }))) as {
         ok?: boolean;
         error?: string;
       };
       if (!res.ok || !data.ok) {
-        setSnapshotError(data.error ?? t('settings.general.checkpointRestoreError'));
+        const errMsg = data.error ?? t('settings.general.checkpointRestoreError');
+        setSnapshotError(errMsg);
+        setCheckpointConfirmError(errMsg);
+        announce(errMsg, { politeness: 'assertive' });
         return;
       }
+      setCheckpointConfirm(null);
+      announce(t('settings.general.checkpointRestoredAnnounce', { name: snap.name }), {
+        politeness: 'polite',
+      });
       onSnapshotRestored?.();
     } catch {
-      setSnapshotError(t('settings.general.checkpointRestoreError'));
+      const errMsg = t('settings.general.checkpointRestoreError');
+      setSnapshotError(errMsg);
+      setCheckpointConfirmError(errMsg);
+      announce(errMsg, { politeness: 'assertive' });
     } finally {
       setSnapshotRestoringId(null);
     }
   };
 
-  const handleDeleteSnapshot = async (id: string) => {
+  const handleDeleteSnapshot = async (snap: VmSnapshotItem) => {
     if (maintenanceBusy || isLocalMode) return;
-    setSnapshotDeletingId(id);
+    setSnapshotDeletingId(snap.id);
     setSnapshotError(null);
-    if (restoreConfirmSnapshotId === id) {
-      setRestoreConfirmSnapshotId(null);
-    }
+    setCheckpointConfirmError(null);
     try {
-      const res = await hubFetch(`/api/session/snapshots/${encodeURIComponent(id)}`, {
+      const res = await hubFetch(`/api/session/snapshots/${encodeURIComponent(snap.id)}`, {
         method: 'DELETE',
       });
       const data = (await res.json().catch(() => ({ ok: false }))) as {
@@ -401,19 +409,29 @@ export function SettingsModal({
         error?: string;
       };
       if (!res.ok || !data.ok) {
-        setSnapshotError(data.error ?? t('settings.general.checkpointDeleteError'));
+        const errMsg = data.error ?? t('settings.general.checkpointDeleteError');
+        setSnapshotError(errMsg);
+        setCheckpointConfirmError(errMsg);
+        announce(errMsg, { politeness: 'assertive' });
         return;
       }
+      setCheckpointConfirm(null);
       if (Array.isArray(data.snapshots)) {
         setSnapshots(data.snapshots);
       } else {
-        setSnapshots((prev) => prev.filter((item) => item.id !== id));
+        setSnapshots((prev) => prev.filter((item) => item.id !== snap.id));
       }
       if (data.limits) {
         setSnapshotLimits(data.limits);
       }
+      announce(t('settings.general.checkpointDeletedAnnounce', { name: snap.name }), {
+        politeness: 'polite',
+      });
     } catch {
-      setSnapshotError(t('settings.general.checkpointDeleteError'));
+      const errMsg = t('settings.general.checkpointDeleteError');
+      setSnapshotError(errMsg);
+      setCheckpointConfirmError(errMsg);
+      announce(errMsg, { politeness: 'assertive' });
     } finally {
       setSnapshotDeletingId(null);
     }
@@ -1348,88 +1366,29 @@ export function SettingsModal({
                         </div>
                       </div>
 
-                      <OverlayDialog
+                      <ConfirmDialog
                         open={clearBrowserConfirmOpen}
                         onOpenChange={(nextOpen) => {
-                          if (!clearingBrowserData) setClearBrowserConfirmOpen(nextOpen);
+                          setClearBrowserConfirmOpen(nextOpen);
+                          if (!nextOpen && browserClearStatus === 'error') {
+                            setBrowserClearStatus('idle');
+                          }
                         }}
-                        role="alertdialog"
-                        aria-labelledby="hi0-clear-browser-confirm-title"
-                        aria-describedby="hi0-clear-browser-confirm-desc"
+                        title={t('settings.general.clearBrowserConfirmTitle')}
+                        description={t('settings.general.clearBrowserConfirmWarning')}
+                        cancelLabel={t('common.cancel')}
+                        confirmLabel={t('settings.general.clearBrowserConfirmAction')}
+                        confirmLoadingLabel={t('settings.general.clearingBrowserData')}
+                        confirmIcon={<Trash2 size={13} aria-hidden="true" />}
+                        loading={clearingBrowserData}
+                        error={
+                          browserClearStatus === 'error'
+                            ? t('settings.general.browserDataClearError')
+                            : null
+                        }
                         returnFocusRef={clearBrowserTriggerRef}
-                        asChild
-                      >
-                        <m.div
-                          key="overlay-clear-browser-confirm"
-                          className="hi0-macset__confirm-overlay arc-ui"
-                          initial={{ opacity: 0 }}
-                          animate={{ opacity: 1 }}
-                          exit={{ opacity: 0 }}
-                          transition={{ duration: reducedMotion ? 0 : motionTokens.duration.fast }}
-                          onPointerDown={(ev) => {
-                            if (ev.target === ev.currentTarget && !clearingBrowserData) {
-                              setClearBrowserConfirmOpen(false);
-                            }
-                          }}
-                        >
-                          <m.div
-                            className="hi0-macset__confirm-dialog hi0-macset__inline-confirm"
-                            initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 8, scale: 0.97 }}
-                            animate={{ opacity: 1, y: 0, scale: 1 }}
-                            exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 4, scale: 0.98 }}
-                            transition={
-                              reducedMotion
-                                ? { duration: 0 }
-                                : {
-                                    default: motionTokens.spring.smooth,
-                                    opacity: {
-                                      duration: motionTokens.duration.fast,
-                                      ease: [...motionTokens.ease.enter],
-                                    },
-                                  }
-                            }
-                          >
-                            <div className="hi0-macset__inline-confirm-head">
-                              <span className="hi0-macset__inline-confirm-ico" aria-hidden="true">
-                                <AlertTriangle size={15} />
-                              </span>
-                              <div className="hi0-macset__inline-confirm-copy">
-                                <strong
-                                  id="hi0-clear-browser-confirm-title"
-                                  className="hi0-macset__inline-confirm-title"
-                                >
-                                  {t('settings.general.clearBrowserConfirmTitle')}
-                                </strong>
-                                <p
-                                  id="hi0-clear-browser-confirm-desc"
-                                  className="hi0-macset__inline-confirm-desc"
-                                >
-                                  {t('settings.general.clearBrowserConfirmWarning')}
-                                </p>
-                              </div>
-                            </div>
-                            <div className="hi0-macset__inline-confirm-actions">
-                              <Button
-                                size="sm"
-                                variant="secondary"
-                                disabled={clearingBrowserData}
-                                onClick={() => setClearBrowserConfirmOpen(false)}
-                              >
-                                {t('common.cancel')}
-                              </Button>
-                              <Button
-                                size="sm"
-                                variant="danger"
-                                loading={clearingBrowserData}
-                                onClick={() => void handleClearBrowserData()}
-                              >
-                                <Trash2 size={13} aria-hidden="true" />
-                                <span>{t('settings.general.clearBrowserConfirmAction')}</span>
-                              </Button>
-                            </div>
-                          </m.div>
-                        </m.div>
-                      </OverlayDialog>
+                        onConfirm={() => void handleClearBrowserData()}
+                      />
 
                       {onPauseVm || onResumeVm ? (
                         <div className="hi0-macset__row" data-row="vm-pause-resume">
@@ -1479,7 +1438,8 @@ export function SettingsModal({
                                 data-action="resume-vm"
                                 onClick={() => {
                                   setResetConfirmOpen(false);
-                                  setRestoreConfirmSnapshotId(null);
+                                  setCheckpointConfirm(null);
+                                  setCheckpointConfirmError(null);
                                   onResumeVm();
                                 }}
                               >
@@ -1499,7 +1459,8 @@ export function SettingsModal({
                                 data-action="pause-vm"
                                 onClick={() => {
                                   setResetConfirmOpen(false);
-                                  setRestoreConfirmSnapshotId(null);
+                                  setCheckpointConfirm(null);
+                                  setCheckpointConfirmError(null);
                                   onPauseVm();
                                 }}
                               >
@@ -1610,9 +1571,16 @@ export function SettingsModal({
                         ) : (
                           <div className="hi0-macset__checkpoint-list" role="list">
                             {snapshots.map((snap) => {
-                              const confirmingRestore = restoreConfirmSnapshotId === snap.id;
+                              const confirmingRestore =
+                                checkpointConfirm?.id === snap.id &&
+                                checkpointConfirm.kind === 'restore';
+                              const confirmingDelete =
+                                checkpointConfirm?.id === snap.id &&
+                                checkpointConfirm.kind === 'delete';
                               const isRestoringThis = snapshotRestoringId === snap.id;
                               const isDeletingThis = snapshotDeletingId === snap.id;
+                              const activeConfirmError =
+                                checkpointConfirm?.id === snap.id ? checkpointConfirmError : null;
                               return (
                                 <div
                                   key={snap.id}
@@ -1646,12 +1614,17 @@ export function SettingsModal({
                                         variant="secondary"
                                         loading={isRestoringThis}
                                         disabled={maintenanceBusy || isLocalMode}
+                                        aria-expanded={confirmingRestore}
                                         data-action="restore-checkpoint"
-                                        onClick={() =>
-                                          setRestoreConfirmSnapshotId((prev) =>
-                                            prev === snap.id ? null : snap.id,
-                                          )
-                                        }
+                                        onClick={(ev) => {
+                                          checkpointReturnFocusRef.current = ev.currentTarget;
+                                          setCheckpointConfirmError(null);
+                                          setCheckpointConfirm((prev) =>
+                                            prev?.id === snap.id && prev.kind === 'restore'
+                                              ? null
+                                              : { id: snap.id, kind: 'restore' },
+                                          );
+                                        }}
                                       >
                                         <RotateCcw size={13} aria-hidden="true" />
                                         <span>
@@ -1665,8 +1638,17 @@ export function SettingsModal({
                                         variant="danger"
                                         loading={isDeletingThis}
                                         disabled={maintenanceBusy || isLocalMode}
+                                        aria-expanded={confirmingDelete}
                                         data-action="delete-checkpoint"
-                                        onClick={() => void handleDeleteSnapshot(snap.id)}
+                                        onClick={(ev) => {
+                                          checkpointReturnFocusRef.current = ev.currentTarget;
+                                          setCheckpointConfirmError(null);
+                                          setCheckpointConfirm((prev) =>
+                                            prev?.id === snap.id && prev.kind === 'delete'
+                                              ? null
+                                              : { id: snap.id, kind: 'delete' },
+                                          );
+                                        }}
                                       >
                                         <Trash2 size={13} aria-hidden="true" />
                                         <span>
@@ -1678,98 +1660,58 @@ export function SettingsModal({
                                     </div>
                                   </div>
 
-                                  <AnimatePresence initial={false}>
-                                    {confirmingRestore ? (
-                                      <m.div
-                                        key={`inline-restore-confirm-${snap.id}`}
-                                        className="hi0-macset__inline-confirm-wrap"
-                                        role="alertdialog"
-                                        aria-labelledby={`hi0-restore-confirm-title-${snap.id}`}
-                                        aria-describedby={`hi0-restore-confirm-desc-${snap.id}`}
-                                        initial={
-                                          reducedMotion ? { opacity: 0 } : { height: 0, opacity: 0 }
-                                        }
-                                        animate={
-                                          reducedMotion
-                                            ? { opacity: 1 }
-                                            : { height: 'auto', opacity: 1 }
-                                        }
-                                        exit={
-                                          reducedMotion ? { opacity: 0 } : { height: 0, opacity: 0 }
-                                        }
-                                        transition={
-                                          reducedMotion
-                                            ? { duration: 0.1 }
-                                            : {
-                                                height: {
-                                                  type: 'spring',
-                                                  stiffness: 380,
-                                                  damping: 34,
-                                                  mass: 0.8,
-                                                },
-                                                opacity: {
-                                                  duration: 0.16,
-                                                  ease: [0.16, 1, 0.3, 1],
-                                                },
-                                              }
-                                        }
-                                      >
-                                        <div className="hi0-macset__inline-confirm">
-                                          <div className="hi0-macset__inline-confirm-head">
-                                            <span
-                                              className="hi0-macset__inline-confirm-ico"
-                                              aria-hidden="true"
-                                            >
-                                              <AlertTriangle size={15} />
-                                            </span>
-                                            <div className="hi0-macset__inline-confirm-copy">
-                                              <strong
-                                                id={`hi0-restore-confirm-title-${snap.id}`}
-                                                className="hi0-macset__inline-confirm-title"
-                                              >
-                                                {t('settings.general.checkpointRestoreConfirmTitle', {
-                                                  name: snap.name,
-                                                })}
-                                              </strong>
-                                              <p
-                                                id={`hi0-restore-confirm-desc-${snap.id}`}
-                                                className="hi0-macset__inline-confirm-desc"
-                                              >
-                                                {t(
-                                                  'settings.general.checkpointRestoreConfirmWarning',
-                                                )}
-                                              </p>
-                                            </div>
-                                          </div>
-                                          <div className="hi0-macset__inline-confirm-actions">
-                                            <Button
-                                              size="sm"
-                                              variant="secondary"
-                                              disabled={maintenanceBusy}
-                                              onClick={() => setRestoreConfirmSnapshotId(null)}
-                                            >
-                                              {t('common.cancel')}
-                                            </Button>
-                                            <Button
-                                              size="sm"
-                                              variant="danger"
-                                              loading={isRestoringThis}
-                                              disabled={maintenanceBusy}
-                                              data-action="confirm-restore-checkpoint"
-                                              onClick={() => void handleRestoreSnapshot(snap.id)}
-                                            >
-                                              <RotateCcw size={13} aria-hidden="true" />
-                                              <span>
-                                                {t(
-                                                  'settings.general.checkpointRestoreConfirmAction',
-                                                )}
-                                              </span>
-                                            </Button>
-                                          </div>
-                                        </div>
-                                      </m.div>
-                                    ) : null}
-                                  </AnimatePresence>
+                                  <InlineConfirm
+                                    open={confirmingRestore}
+                                    title={t('settings.general.checkpointRestoreConfirmTitle', {
+                                      name: snap.name,
+                                    })}
+                                    description={t(
+                                      'settings.general.checkpointRestoreConfirmWarning',
+                                    )}
+                                    cancelLabel={t('common.cancel')}
+                                    confirmLabel={t(
+                                      'settings.general.checkpointRestoreConfirmAction',
+                                    )}
+                                    confirmLoadingLabel={t('settings.general.checkpointRestoring')}
+                                    confirmIcon={<RotateCcw size={13} aria-hidden="true" />}
+                                    confirmDataAction="confirm-restore-checkpoint"
+                                    loading={isRestoringThis}
+                                    confirmDisabled={maintenanceBusy}
+                                    error={confirmingRestore ? activeConfirmError : null}
+                                    returnFocusRef={checkpointReturnFocusRef}
+                                    onCancel={() => {
+                                      setCheckpointConfirm(null);
+                                      setCheckpointConfirmError(null);
+                                    }}
+                                    onConfirm={() => void handleRestoreSnapshot(snap)}
+                                  />
+
+                                  <InlineConfirm
+                                    open={confirmingDelete}
+                                    title={t('settings.general.checkpointDeleteConfirmTitle', {
+                                      name: snap.name,
+                                    })}
+                                    description={t(
+                                      'settings.general.checkpointDeleteConfirmWarning',
+                                      { size: formatCheckpointBytes(snap.sizeBytes) },
+                                    )}
+                                    cancelLabel={t('common.cancel')}
+                                    confirmLabel={t(
+                                      'settings.general.checkpointDeleteConfirmAction',
+                                    )}
+                                    confirmLoadingLabel={t('settings.general.checkpointDeleting')}
+                                    confirmIcon={<Trash2 size={13} aria-hidden="true" />}
+                                    confirmDataAction="confirm-delete-checkpoint"
+                                    loading={isDeletingThis}
+                                    confirmDisabled={maintenanceBusy}
+                                    error={confirmingDelete ? activeConfirmError : null}
+                                    returnFocusRef={checkpointReturnFocusRef}
+                                    onCancel={() => {
+                                      setCheckpointConfirm(null);
+                                      setCheckpointConfirmError(null);
+                                    }}
+                                    onConfirm={() => void handleDeleteSnapshot(snap)}
+                                  />
                                 </div>
                               );
                             })}
@@ -1795,7 +1737,8 @@ export function SettingsModal({
                               disabled={maintenanceBusy}
                               onClick={() => {
                                 setResetConfirmOpen(false);
-                                setRestoreConfirmSnapshotId(null);
+                                setCheckpointConfirm(null);
+                                setCheckpointConfirmError(null);
                                 onRestartVm();
                               }}
                             >
@@ -1837,91 +1780,22 @@ export function SettingsModal({
                         </div>
                       </div>
 
-                      <OverlayDialog
+                      <ConfirmDialog
                         open={resetConfirmOpen}
-                        onOpenChange={(nextOpen) => {
-                          if (!resetting) setResetConfirmOpen(nextOpen);
-                        }}
-                        role="alertdialog"
-                        aria-labelledby="hi0-reset-confirm-title"
-                        aria-describedby="hi0-reset-confirm-desc"
+                        onOpenChange={setResetConfirmOpen}
+                        title={t('settings.general.resetConfirmTitle')}
+                        description={t('settings.general.resetConfirmWarning')}
+                        cancelLabel={t('common.cancel')}
+                        confirmLabel={t('settings.general.resetConfirmAction')}
+                        confirmLoadingLabel={t('settings.general.resetting')}
+                        confirmIcon={<RotateCcw size={13} aria-hidden="true" />}
+                        loading={resetting}
                         returnFocusRef={resetTriggerRef}
-                        asChild
-                      >
-                        <m.div
-                          key="overlay-reset-confirm"
-                          className="hi0-macset__confirm-overlay arc-ui"
-                          initial={{ opacity: 0 }}
-                          animate={{ opacity: 1 }}
-                          exit={{ opacity: 0 }}
-                          transition={{ duration: reducedMotion ? 0 : motionTokens.duration.fast }}
-                          onPointerDown={(ev) => {
-                            if (ev.target === ev.currentTarget && !resetting) {
-                              setResetConfirmOpen(false);
-                            }
-                          }}
-                        >
-                          <m.div
-                            className="hi0-macset__confirm-dialog hi0-macset__inline-confirm"
-                            initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 8, scale: 0.97 }}
-                            animate={{ opacity: 1, y: 0, scale: 1 }}
-                            exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 4, scale: 0.98 }}
-                            transition={
-                              reducedMotion
-                                ? { duration: 0 }
-                                : {
-                                    default: motionTokens.spring.smooth,
-                                    opacity: {
-                                      duration: motionTokens.duration.fast,
-                                      ease: [...motionTokens.ease.enter],
-                                    },
-                                  }
-                            }
-                          >
-                            <div className="hi0-macset__inline-confirm-head">
-                              <span className="hi0-macset__inline-confirm-ico" aria-hidden="true">
-                                <AlertTriangle size={15} />
-                              </span>
-                              <div className="hi0-macset__inline-confirm-copy">
-                                <strong
-                                  id="hi0-reset-confirm-title"
-                                  className="hi0-macset__inline-confirm-title"
-                                >
-                                  {t('settings.general.resetConfirmTitle')}
-                                </strong>
-                                <p
-                                  id="hi0-reset-confirm-desc"
-                                  className="hi0-macset__inline-confirm-desc"
-                                >
-                                  {t('settings.general.resetConfirmWarning')}
-                                </p>
-                              </div>
-                            </div>
-                            <div className="hi0-macset__inline-confirm-actions">
-                              <Button
-                                size="sm"
-                                variant="secondary"
-                                disabled={resetting}
-                                onClick={() => setResetConfirmOpen(false)}
-                              >
-                                {t('common.cancel')}
-                              </Button>
-                              <Button
-                                size="sm"
-                                variant="danger"
-                                loading={resetting}
-                                onClick={() => {
-                                  setResetConfirmOpen(false);
-                                  onResetVm();
-                                }}
-                              >
-                                <RotateCcw size={13} aria-hidden="true" />
-                                <span>{t('settings.general.resetConfirmAction')}</span>
-                              </Button>
-                            </div>
-                          </m.div>
-                        </m.div>
-                      </OverlayDialog>
+                        onConfirm={() => {
+                          setResetConfirmOpen(false);
+                          onResetVm();
+                        }}
+                      />
 
                       <UninstallSection disabled={maintenanceBusy} onUninstalled={onUninstalled} />
                     </div>

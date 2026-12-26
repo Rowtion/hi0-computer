@@ -1280,6 +1280,7 @@ export function Hi0ActivityApp({
                         void managed.selectSession(nextFirst.id);
                       }
                     }
+                    return ok;
                   }}
                   onSendPrompt={(text, mode, sid, images) =>
                     managed.sendPrompt(text, mode, {

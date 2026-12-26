@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent } from 'react';
+import { useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   ArrowUpRight,
   CalendarClock,
@@ -12,7 +12,16 @@ import {
   Trash2,
   XCircle,
 } from 'lucide-react';
-import { Button, IconButton, Input, Select, Textarea, type SelectOption } from '../ui';
+import {
+  Button,
+  IconButton,
+  InlineConfirm,
+  Input,
+  Select,
+  Textarea,
+  useLiveAnnouncer,
+  type SelectOption,
+} from '../ui';
 import { useI18n } from '../i18n';
 import type {
   ManagedQueuedTask,
@@ -197,11 +206,18 @@ export function ManagedQueueScheduleView({
   onOpenSession,
 }: ManagedQueueScheduleViewProps) {
   const { t, tp, formatDate } = useI18n();
+  const { announce } = useLiveAnnouncer();
   const [activeTab, setActiveTab] = useState<'queue' | 'schedules'>('queue');
   const [refreshing, setRefreshing] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [busyIds, setBusyIds] = useState<Record<string, boolean>>({});
+  const [confirmDeleteTaskId, setConfirmDeleteTaskId] = useState<string | null>(null);
+  const [deleteTaskError, setDeleteTaskError] = useState<string | null>(null);
+  const taskDeleteReturnFocusRef = useRef<HTMLButtonElement | null>(null);
+  const [confirmDeleteScheduleId, setConfirmDeleteScheduleId] = useState<string | null>(null);
+  const [deleteScheduleError, setDeleteScheduleError] = useState<string | null>(null);
+  const scheduleDeleteReturnFocusRef = useRef<HTMLButtonElement | null>(null);
 
   // Queue form state
   const [queueTitle, setQueueTitle] = useState('');
@@ -693,10 +709,16 @@ export function ManagedQueueScheduleView({
                             className="hi0-qs-icon-btn hi0-qs-icon-btn--danger"
                             disabled={isBusy}
                             aria-label={t('activity.queue.delete')}
+                            aria-expanded={confirmDeleteTaskId === task.id}
                             title={t('activity.queue.delete')}
-                            onClick={() =>
-                              void runWithBusy(task.id, () => onDeleteQueuedTask(task.id))
-                            }
+                            data-action="delete-queued-task"
+                            onClick={(ev) => {
+                              taskDeleteReturnFocusRef.current = ev.currentTarget;
+                              setDeleteTaskError(null);
+                              setConfirmDeleteTaskId((prev) =>
+                                prev === task.id ? null : task.id,
+                              );
+                            }}
                           >
                             <Trash2 size={13} aria-hidden="true" />
                           </IconButton>
@@ -724,6 +746,48 @@ export function ManagedQueueScheduleView({
                       ) : null}
                       {task.error ? <span className="hi0-qs-card__error">{task.error}</span> : null}
                     </div>
+
+                    <InlineConfirm
+                      open={confirmDeleteTaskId === task.id}
+                      title={t('activity.queue.deleteTaskConfirmTitle', { title: task.title })}
+                      description={t('activity.queue.deleteTaskConfirmWarning')}
+                      cancelLabel={t('common.cancel')}
+                      confirmLabel={t('activity.queue.deleteTaskConfirmAction')}
+                      confirmLoadingLabel={t('activity.queue.deleting')}
+                      confirmIcon={<Trash2 size={13} aria-hidden="true" />}
+                      confirmDataAction="confirm-delete-queued-task"
+                      loading={isBusy}
+                      error={confirmDeleteTaskId === task.id ? deleteTaskError : null}
+                      returnFocusRef={taskDeleteReturnFocusRef}
+                      onCancel={() => {
+                        setConfirmDeleteTaskId(null);
+                        setDeleteTaskError(null);
+                      }}
+                      onConfirm={() => {
+                        if (isBusy) return;
+                        void runWithBusy(task.id, async () => {
+                          setDeleteTaskError(null);
+                          try {
+                            const ok = await onDeleteQueuedTask(task.id);
+                            if (!ok) {
+                              const errMsg = t('activity.queue.deleteTaskError');
+                              setDeleteTaskError(errMsg);
+                              announce(errMsg, { politeness: 'assertive' });
+                              return;
+                            }
+                            setConfirmDeleteTaskId(null);
+                            announce(
+                              t('activity.queue.taskDeletedAnnounce', { title: task.title }),
+                              { politeness: 'polite' },
+                            );
+                          } catch {
+                            const errMsg = t('activity.queue.deleteTaskError');
+                            setDeleteTaskError(errMsg);
+                            announce(errMsg, { politeness: 'assertive' });
+                          }
+                        });
+                      }}
+                    />
                   </article>
                 );
               })}
@@ -991,10 +1055,16 @@ export function ManagedQueueScheduleView({
                           className="hi0-qs-icon-btn hi0-qs-icon-btn--danger"
                           disabled={isBusy}
                           aria-label={t('activity.queue.delete')}
+                          aria-expanded={confirmDeleteScheduleId === sched.id}
                           title={t('activity.queue.delete')}
-                          onClick={() =>
-                            void runWithBusy(sched.id, () => onDeleteSchedule(sched.id))
-                          }
+                          data-action="delete-schedule"
+                          onClick={(ev) => {
+                            scheduleDeleteReturnFocusRef.current = ev.currentTarget;
+                            setDeleteScheduleError(null);
+                            setConfirmDeleteScheduleId((prev) =>
+                              prev === sched.id ? null : sched.id,
+                            );
+                          }}
                         >
                           <Trash2 size={13} aria-hidden="true" />
                         </IconButton>
@@ -1023,6 +1093,48 @@ export function ManagedQueueScheduleView({
                       ) : null}
                       <span>{tp('activity.queue.runCount', sched.runCount)}</span>
                     </div>
+
+                    <InlineConfirm
+                      open={confirmDeleteScheduleId === sched.id}
+                      title={t('activity.queue.deleteScheduleConfirmTitle', { title: sched.title })}
+                      description={t('activity.queue.deleteScheduleConfirmWarning')}
+                      cancelLabel={t('common.cancel')}
+                      confirmLabel={t('activity.queue.deleteScheduleConfirmAction')}
+                      confirmLoadingLabel={t('activity.queue.deleting')}
+                      confirmIcon={<Trash2 size={13} aria-hidden="true" />}
+                      confirmDataAction="confirm-delete-schedule"
+                      loading={isBusy}
+                      error={confirmDeleteScheduleId === sched.id ? deleteScheduleError : null}
+                      returnFocusRef={scheduleDeleteReturnFocusRef}
+                      onCancel={() => {
+                        setConfirmDeleteScheduleId(null);
+                        setDeleteScheduleError(null);
+                      }}
+                      onConfirm={() => {
+                        if (isBusy) return;
+                        void runWithBusy(sched.id, async () => {
+                          setDeleteScheduleError(null);
+                          try {
+                            const ok = await onDeleteSchedule(sched.id);
+                            if (!ok) {
+                              const errMsg = t('activity.queue.deleteScheduleError');
+                              setDeleteScheduleError(errMsg);
+                              announce(errMsg, { politeness: 'assertive' });
+                              return;
+                            }
+                            setConfirmDeleteScheduleId(null);
+                            announce(
+                              t('activity.queue.scheduleDeletedAnnounce', { title: sched.title }),
+                              { politeness: 'polite' },
+                            );
+                          } catch {
+                            const errMsg = t('activity.queue.deleteScheduleError');
+                            setDeleteScheduleError(errMsg);
+                            announce(errMsg, { politeness: 'assertive' });
+                          }
+                        });
+                      }}
+                    />
                   </article>
                 );
               })}

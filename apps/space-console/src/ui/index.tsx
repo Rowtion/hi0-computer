@@ -48,6 +48,7 @@ export {
   type AnnounceOptions,
   type AnnouncePoliteness,
 } from "./live-announcer";
+export { InlineConfirm, ConfirmDialog } from "./destructive-confirm";
 export { Tabs } from "../components/arc/tabs/tabs";
 export { RadioGroup } from "../components/arc/radio-group/radio-group";
 export { DropdownMenu } from "../components/arc/dropdown-menu/dropdown-menu";

@@ -1,0 +1,170 @@
+/* Hi0 Design System v2 — Shared Two-Tier Destructive Confirmation Primitives */
+
+/* Tier 1: InlineConfirm — Scoped single-item destructive confirmation strip */
+.hi0-inline-confirm-wrap {
+  overflow: hidden;
+  will-change: height, opacity;
+}
+
+.hi0-inline-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--hi0-danger) 28%, transparent);
+  background: color-mix(in srgb, var(--hi0-danger) 7%, var(--hi0-card));
+}
+
+.hi0-inline-confirm__head {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  min-width: 0;
+  flex: 1 1 260px;
+}
+
+.hi0-inline-confirm__ico {
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-xs);
+  background: var(--hi0-danger-soft);
+  color: var(--hi0-danger);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.hi0-inline-confirm__copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.hi0-inline-confirm__title {
+  font-size: var(--text-control);
+  font-weight: 600;
+  line-height: var(--leading-ui);
+  color: var(--hi0-ink-strong);
+  overflow-wrap: anywhere;
+}
+
+.hi0-inline-confirm__desc {
+  margin: 0;
+  font-size: var(--text-caption);
+  line-height: 1.45;
+  color: var(--hi0-ink-secondary);
+}
+
+.hi0-inline-confirm__error {
+  margin: var(--space-1) 0 0;
+  font-size: var(--text-caption);
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--hi0-danger);
+}
+
+.hi0-inline-confirm__actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
+/* Tier 2: ConfirmDialog — Blocking modal confirmation for space-wide destructive actions */
+.hi0-confirm-dialog__overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 4460;
+  display: grid;
+  place-items: center;
+  padding: var(--space-5);
+  background: var(
+    --hi0-overlay-scrim,
+    color-mix(in srgb, var(--hi0-ink-strong) 45%, transparent)
+  );
+}
+
+.hi0-confirm-dialog__panel {
+  width: min(440px, calc(100vw - 32px));
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--hi0-border-strong);
+  background: color-mix(in srgb, var(--hi0-danger) 5%, var(--hi0-overlay));
+  box-shadow: var(--hi0-shadow-float);
+}
+
+.hi0-confirm-dialog__panel--wide {
+  width: min(500px, calc(100vw - 32px));
+}
+
+.hi0-confirm-dialog__head {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+}
+
+.hi0-confirm-dialog__ico {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-sm);
+  background: var(--hi0-danger-soft);
+  color: var(--hi0-danger);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.hi0-confirm-dialog__copy {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.hi0-confirm-dialog__title {
+  font-size: var(--text-control);
+  font-weight: 600;
+  line-height: var(--leading-ui);
+  color: var(--hi0-ink-strong);
+}
+
+.hi0-confirm-dialog__desc {
+  margin: 0;
+  font-size: var(--text-caption);
+  line-height: 1.5;
+  color: var(--hi0-ink-secondary);
+}
+
+.hi0-confirm-dialog__body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.hi0-confirm-dialog__error {
+  margin: 0;
+  font-size: var(--text-caption);
+  font-weight: 500;
+  line-height: 1.45;
+  color: var(--hi0-danger);
+}
+
+.hi0-confirm-dialog__actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}

@@ -1,5 +1,4 @@
-import { AlertTriangle, Loader2, RotateCw, Trash2 } from 'lucide-react';
-import { m, useReducedMotion } from 'motion/react';
+import { Loader2, RotateCw, Trash2 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   TechnicalDetailsDisclosure,
@@ -15,7 +14,7 @@ import {
   resolveHubErrorMessage,
   type HubApiError,
 } from '../lib/hub-response';
-import { Button, Checkbox, motionTokens, OverlayDialog, useLiveAnnouncer } from '../ui';
+import { Button, Checkbox, ConfirmDialog, useLiveAnnouncer } from '../ui';
 
 interface UninstallPlanResponse {
   ok: boolean;
@@ -67,7 +66,6 @@ export interface UninstallSectionProps {
 export function UninstallSection({ disabled = false, onUninstalled }: UninstallSectionProps) {
   const { t, tp, locale } = useI18n();
   const { announce } = useLiveAnnouncer();
-  const reducedMotion = useReducedMotion();
 
   const [open, setOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
@@ -300,249 +298,176 @@ export function UninstallSection({ disabled = false, onUninstalled }: UninstallS
         </div>
       </div>
 
-      <OverlayDialog
+      <ConfirmDialog
         open={open}
-        onOpenChange={(nextOpen) => {
-          if (!submitting) setOpen(nextOpen);
-        }}
-        role="alertdialog"
-        aria-labelledby="hi0-uninstall-confirm-title"
+        onOpenChange={setOpen}
+        title={t('settings.general.uninstallConfirmTitle')}
+        size="wide"
+        cancelLabel={t('common.cancel')}
+        confirmLabel={t('settings.general.uninstallConfirmAction')}
+        confirmLoadingLabel={t('settings.general.uninstallRunning')}
+        confirmIcon={<Trash2 size={13} aria-hidden="true" />}
+        confirmDisabled={!plan || !anySelected}
+        loading={submitting}
         returnFocusRef={triggerRef}
-        asChild
+        onConfirm={() => void handleConfirm()}
       >
-        <m.div
-          key="overlay-uninstall-confirm"
-          className="hi0-macset__confirm-overlay arc-ui"
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          transition={{ duration: reducedMotion ? 0 : motionTokens.duration.fast }}
-          onPointerDown={(ev) => {
-            if (ev.target === ev.currentTarget && !submitting) {
-              setOpen(false);
-            }
-          }}
-        >
-          <m.div
-            className="hi0-macset__confirm-dialog hi0-macset__confirm-dialog--wide hi0-macset__inline-confirm"
-            initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 8, scale: 0.97 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 4, scale: 0.98 }}
-            transition={
-              reducedMotion
-                ? { duration: 0 }
-                : {
-                    default: motionTokens.spring.smooth,
-                    opacity: {
-                      duration: motionTokens.duration.fast,
-                      ease: [...motionTokens.ease.enter],
-                    },
-                  }
-            }
-          >
-              <div className="hi0-macset__inline-confirm-head">
-                <span className="hi0-macset__inline-confirm-ico" aria-hidden="true">
-                  <AlertTriangle size={15} />
-                </span>
-                <div className="hi0-macset__inline-confirm-copy">
-                  <strong
-                    id="hi0-uninstall-confirm-title"
-                    className="hi0-macset__inline-confirm-title"
-                  >
-                    {t('settings.general.uninstallConfirmTitle')}
-                  </strong>
-                </div>
-              </div>
-
-              {loadingPlan && !plan && !planError ? (
-                <div className="hi0-macset__uninstall-status">
-                  <Loader2 size={13} className="hi0-spin" aria-hidden="true" />
-                  <span>{t('settings.general.uninstallLoading')}</span>
-                </div>
-              ) : planError ? (
-                <div className="hi0-macset__uninstall-error-block">
-                  <div className="hi0-macset__uninstall-error-row">
-                    <span className="hi0-macset__uninstall-error">
-                      {resolveHubErrorMessage(planError, 'errors.api.uninstallPlanFailed')}
-                    </span>
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      loading={loadingPlan}
-                      disabled={loadingPlan}
-                      onClick={() => void fetchPlan()}
-                    >
-                      <RotateCw size={12} aria-hidden="true" />
-                      <span>{t('errorBoundary.retry')}</span>
-                    </Button>
-                  </div>
-                  <TechnicalDetailsDisclosure
-                    compact
-                    details={planErrorFormatted?.technicalDetail ?? planError.detail}
-                  />
-                </div>
-              ) : plan ? (
-                <>
-                  <div className="hi0-macset__uninstall-list">
-                    <div className="hi0-macset__uninstall-item">
-                      <Checkbox
-                        tone="danger"
-                        checked={removeRuntime}
-                        disabled={submitting}
-                        onCheckedChange={setRemoveRuntime}
-                        label={
-                          <span className="hi0-macset__uninstall-item-label">
-                            {t('settings.general.uninstallOptRuntime')}
-                          </span>
-                        }
-                        description={
-                          <span className="hi0-macset__uninstall-item-meta">
-                            {runtimeSummary}
-                          </span>
-                        }
-                      />
-                    </div>
-
-                    <div className="hi0-macset__uninstall-item">
-                      <Checkbox
-                        tone="danger"
-                        checked={removeMcpAndSkills}
-                        disabled={submitting}
-                        onCheckedChange={setRemoveMcpAndSkills}
-                        label={
-                          <span className="hi0-macset__uninstall-item-label">
-                            {t('settings.general.uninstallOptMcp')}
-                          </span>
-                        }
-                        description={
-                          <span className="hi0-macset__uninstall-item-meta">{mcpSummary}</span>
-                        }
-                      />
-                    </div>
-
-                    <div className="hi0-macset__uninstall-item">
-                      <Checkbox
-                        tone="danger"
-                        checked={removeAppData}
-                        disabled={submitting}
-                        onCheckedChange={setRemoveAppData}
-                        label={
-                          <span className="hi0-macset__uninstall-item-label">
-                            {t('settings.general.uninstallOptData')}
-                          </span>
-                        }
-                        description={
-                          <span className="hi0-macset__uninstall-item-meta hi0-macset__mono">
-                            {dataSummary}
-                          </span>
-                        }
-                      />
-                    </div>
-
-                    {plan.workspaceDir ? (
-                      <div
-                        className={`hi0-macset__uninstall-item${
-                          plan.workspaceProtectedReason || !plan.workspaceExists
-                            ? ' hi0-macset__uninstall-item--disabled'
-                            : ''
-                        }`}
-                      >
-                        <Checkbox
-                          tone="danger"
-                          checked={removeWorkspace}
-                          disabled={
-                            submitting ||
-                            Boolean(plan.workspaceProtectedReason) ||
-                            !plan.workspaceExists
-                          }
-                          onCheckedChange={setRemoveWorkspace}
-                          label={
-                            <span className="hi0-macset__uninstall-item-label">
-                              {t('settings.general.uninstallOptWorkspace')}
-                            </span>
-                          }
-                          description={
-                            <span className="hi0-macset__uninstall-item-meta">
-                              {plan.workspaceProtectedReason
-                                ? plan.workspaceProtectedReason
-                                : t('settings.general.uninstallWorkspaceSize', {
-                                    size: formatSize(plan.workspaceBytes),
-                                  })}
-                            </span>
-                          }
-                        />
-                      </div>
-                    ) : null}
-
-                    {plan.appleContainerInstalled ? (
-                      <div className="hi0-macset__uninstall-item">
-                        <Checkbox
-                          tone="danger"
-                          checked={stopContainerEngine}
-                          disabled={submitting}
-                          onCheckedChange={setStopContainerEngine}
-                          label={
-                            <span className="hi0-macset__uninstall-item-label">
-                              {t('settings.general.uninstallOptStopEngine')}
-                            </span>
-                          }
-                          description={
-                            <span className="hi0-macset__uninstall-item-meta">
-                              {t('settings.general.uninstallStopEngineMeta')}
-                            </span>
-                          }
-                        />
-                      </div>
-                    ) : null}
-                  </div>
-                  <TechnicalDetailsDisclosure compact details={planTechnicalDetails} />
-                </>
-              ) : null}
-
-              {execError ? (
-                <div className="hi0-macset__uninstall-error-block">
-                  <div className="hi0-macset__uninstall-error">
-                    {resolveHubErrorMessage(execError, 'errors.api.uninstallFailed')}
-                  </div>
-                  <TechnicalDetailsDisclosure
-                    compact
-                    details={execErrorFormatted?.technicalDetail ?? execError.detail}
-                  />
-                </div>
-              ) : null}
-              {doneMessage ? (
-                <div className="hi0-macset__uninstall-done">
-                  {doneMessage}
-                </div>
-              ) : null}
-
-              <div className="hi0-macset__inline-confirm-actions">
-                <Button
-                  size="sm"
-                  variant="secondary"
+        {loadingPlan && !plan && !planError ? (
+          <div className="hi0-macset__uninstall-status">
+            <Loader2 size={13} className="hi0-spin" aria-hidden="true" />
+            <span>{t('settings.general.uninstallLoading')}</span>
+          </div>
+        ) : planError ? (
+          <div className="hi0-macset__uninstall-error-block">
+            <div className="hi0-macset__uninstall-error-row">
+              <span className="hi0-macset__uninstall-error">
+                {resolveHubErrorMessage(planError, 'errors.api.uninstallPlanFailed')}
+              </span>
+              <Button
+                size="sm"
+                variant="secondary"
+                loading={loadingPlan}
+                disabled={loadingPlan}
+                onClick={() => void fetchPlan()}
+              >
+                <RotateCw size={12} aria-hidden="true" />
+                <span>{t('errorBoundary.retry')}</span>
+              </Button>
+            </div>
+            <TechnicalDetailsDisclosure
+              compact
+              details={planErrorFormatted?.technicalDetail ?? planError.detail}
+            />
+          </div>
+        ) : plan ? (
+          <>
+            <div className="hi0-macset__uninstall-list">
+              <div className="hi0-macset__uninstall-item">
+                <Checkbox
+                  tone="danger"
+                  checked={removeRuntime}
                   disabled={submitting}
-                  onClick={() => setOpen(false)}
-                >
-                  {t('common.cancel')}
-                </Button>
-                <Button
-                  size="sm"
-                  variant="danger"
-                  loading={submitting}
-                  disabled={!plan || !anySelected || submitting}
-                  onClick={() => void handleConfirm()}
-                >
-                  <Trash2 size={13} aria-hidden="true" />
-                  <span>
-                    {submitting
-                      ? t('settings.general.uninstallRunning')
-                      : t('settings.general.uninstallConfirmAction')}
-                  </span>
-                </Button>
+                  onCheckedChange={setRemoveRuntime}
+                  label={
+                    <span className="hi0-macset__uninstall-item-label">
+                      {t('settings.general.uninstallOptRuntime')}
+                    </span>
+                  }
+                  description={
+                    <span className="hi0-macset__uninstall-item-meta">{runtimeSummary}</span>
+                  }
+                />
               </div>
-          </m.div>
-        </m.div>
-      </OverlayDialog>
+
+              <div className="hi0-macset__uninstall-item">
+                <Checkbox
+                  tone="danger"
+                  checked={removeMcpAndSkills}
+                  disabled={submitting}
+                  onCheckedChange={setRemoveMcpAndSkills}
+                  label={
+                    <span className="hi0-macset__uninstall-item-label">
+                      {t('settings.general.uninstallOptMcp')}
+                    </span>
+                  }
+                  description={
+                    <span className="hi0-macset__uninstall-item-meta">{mcpSummary}</span>
+                  }
+                />
+              </div>
+
+              <div className="hi0-macset__uninstall-item">
+                <Checkbox
+                  tone="danger"
+                  checked={removeAppData}
+                  disabled={submitting}
+                  onCheckedChange={setRemoveAppData}
+                  label={
+                    <span className="hi0-macset__uninstall-item-label">
+                      {t('settings.general.uninstallOptData')}
+                    </span>
+                  }
+                  description={
+                    <span className="hi0-macset__uninstall-item-meta hi0-macset__mono">
+                      {dataSummary}
+                    </span>
+                  }
+                />
+              </div>
+
+              {plan.workspaceDir ? (
+                <div
+                  className={`hi0-macset__uninstall-item${
+                    plan.workspaceProtectedReason || !plan.workspaceExists
+                      ? ' hi0-macset__uninstall-item--disabled'
+                      : ''
+                  }`}
+                >
+                  <Checkbox
+                    tone="danger"
+                    checked={removeWorkspace}
+                    disabled={
+                      submitting ||
+                      Boolean(plan.workspaceProtectedReason) ||
+                      !plan.workspaceExists
+                    }
+                    onCheckedChange={setRemoveWorkspace}
+                    label={
+                      <span className="hi0-macset__uninstall-item-label">
+                        {t('settings.general.uninstallOptWorkspace')}
+                      </span>
+                    }
+                    description={
+                      <span className="hi0-macset__uninstall-item-meta">
+                        {plan.workspaceProtectedReason
+                          ? plan.workspaceProtectedReason
+                          : t('settings.general.uninstallWorkspaceSize', {
+                              size: formatSize(plan.workspaceBytes),
+                            })}
+                      </span>
+                    }
+                  />
+                </div>
+              ) : null}
+
+              {plan.appleContainerInstalled ? (
+                <div className="hi0-macset__uninstall-item">
+                  <Checkbox
+                    tone="danger"
+                    checked={stopContainerEngine}
+                    disabled={submitting}
+                    onCheckedChange={setStopContainerEngine}
+                    label={
+                      <span className="hi0-macset__uninstall-item-label">
+                        {t('settings.general.uninstallOptStopEngine')}
+                      </span>
+                    }
+                    description={
+                      <span className="hi0-macset__uninstall-item-meta">
+                        {t('settings.general.uninstallStopEngineMeta')}
+                      </span>
+                    }
+                  />
+                </div>
+              ) : null}
+            </div>
+            <TechnicalDetailsDisclosure compact details={planTechnicalDetails} />
+          </>
+        ) : null}
+
+        {execError ? (
+          <div className="hi0-macset__uninstall-error-block">
+            <div className="hi0-macset__uninstall-error">
+              {resolveHubErrorMessage(execError, 'errors.api.uninstallFailed')}
+            </div>
+            <TechnicalDetailsDisclosure
+              compact
+              details={execErrorFormatted?.technicalDetail ?? execError.detail}
+            />
+          </div>
+        ) : null}
+        {doneMessage ? <div className="hi0-macset__uninstall-done">{doneMessage}</div> : null}
+      </ConfirmDialog>
     </>
   );
 }

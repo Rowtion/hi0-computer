@@ -1,4 +1,4 @@
-import { memo, useCallback, useId, useMemo, useState } from 'react';
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpRight,
   Bot,
@@ -31,9 +31,11 @@ import {
   DropdownMenu,
   EmptyState,
   IconButton,
+  InlineConfirm,
   Input,
   SegmentedControl,
   Textarea,
+  useLiveAnnouncer,
 } from '../ui';
 import type { QuickLookOriginRect } from '../components/SpaceQuickLookOverlay';
 import { OutputThumbnail } from '../components/OutputThumbnail';
@@ -606,7 +608,18 @@ export function ManagedSessionDetailView({
   onOpenAgentSettings,
 }: ManagedSessionDetailViewProps) {
   const { t, tp, locale } = useI18n();
+  const { announce } = useLiveAnnouncer();
   const [draft, setDraft] = useState('');
+  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
+  const [deletingSession, setDeletingSession] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const deleteTriggerRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    setDeleteConfirmOpen(false);
+    setDeletingSession(false);
+    setDeleteError(null);
+  }, [session?.id]);
   const [liveMode, setLiveMode] = useState<'steer' | 'followup'>('steer');
   const [openThoughts, setOpenThoughts] = useState<Record<string, boolean>>({});
   const [submittingQuestion, setSubmittingQuestion] = useState(false);
@@ -668,6 +681,16 @@ export function ManagedSessionDetailView({
     setOpenThoughts((prev) => ({ ...prev, [msgId]: !prev[msgId] }));
   }, []);
 
+  const messages =
+    session && 'messages' in session && Array.isArray(session.messages)
+      ? session.messages
+      : EMPTY_DETAIL_MESSAGES;
+
+  const firstUserPrompt = useMemo(() => {
+    const firstUser = messages.find((m) => m.role === 'user' && m.text.trim().length > 0);
+    return firstUser?.text.trim() ?? '';
+  }, [messages]);
+
   if (!session) {
     return (
       <div className="hi0-msess__empty-wrap">
@@ -696,10 +719,6 @@ export function ManagedSessionDetailView({
     session.status === 'waiting_question' ||
     session.status === 'waiting_human';
 
-  const messages =
-    'messages' in session && Array.isArray(session.messages)
-      ? session.messages
-      : EMPTY_DETAIL_MESSAGES;
   const updatedClock = formatClockTime(session.updatedAt, false);
   const displayTitle = resolveTaskDisplayTitle(
     session,
@@ -730,11 +749,6 @@ export function ManagedSessionDetailView({
             : session.status === 'cancelled'
               ? t('managed.status.cancelled')
               : t('managed.status.completed');
-
-  const firstUserPrompt = useMemo(() => {
-    const firstUser = messages.find((m) => m.role === 'user' && m.text.trim().length > 0);
-    return firstUser?.text.trim() ?? '';
-  }, [messages]);
 
   const hasPendingAttachments = pendingImages.length > 0 || pendingFiles.length > 0;
   const canSubmitIdle =
@@ -973,12 +987,67 @@ export function ManagedSessionDetailView({
             <Plus size={13} aria-hidden="true" />
             <span>{t('activity.managed.newSession')}</span>
           </Button>
-          <Button size="sm" variant="ghost" onClick={() => void onDeleteSession(session.id)}>
+          <Button
+            ref={deleteTriggerRef}
+            size="sm"
+            variant="ghost"
+            disabled={deletingSession}
+            aria-expanded={deleteConfirmOpen}
+            data-action="delete-session"
+            onClick={() => {
+              setDeleteError(null);
+              setDeleteConfirmOpen((prev) => !prev);
+            }}
+          >
             <Trash2 size={13} aria-hidden="true" />
             <span>{t('activity.managed.deleteAction')}</span>
           </Button>
         </div>
       </header>
+
+      <InlineConfirm
+        open={deleteConfirmOpen}
+        title={t('activity.managed.deleteConfirmTitle', { title: displayTitle })}
+        description={t('activity.managed.deleteConfirmWarning')}
+        cancelLabel={t('common.cancel')}
+        confirmLabel={t('activity.managed.deleteConfirmAction')}
+        confirmLoadingLabel={t('activity.managed.deleting')}
+        confirmIcon={<Trash2 size={13} aria-hidden="true" />}
+        confirmDataAction="confirm-delete-session"
+        loading={deletingSession}
+        error={deleteError}
+        returnFocusRef={deleteTriggerRef}
+        onCancel={() => {
+          setDeleteConfirmOpen(false);
+          setDeleteError(null);
+        }}
+        onConfirm={() => {
+          if (deletingSession) return;
+          void (async () => {
+            setDeletingSession(true);
+            setDeleteError(null);
+            try {
+              const result = await onDeleteSession(session.id);
+              if (result === false) {
+                const errMsg = t('activity.managed.deleteError');
+                setDeleteError(errMsg);
+                announce(errMsg, { politeness: 'assertive' });
+                return;
+              }
+              setDeleteConfirmOpen(false);
+              announce(t('activity.managed.deletedAnnounce', { title: displayTitle }), {
+                politeness: 'polite',
+              });
+            } catch {
+              const errMsg = t('activity.managed.deleteError');
+              setDeleteError(errMsg);
+              announce(errMsg, { politeness: 'assertive' });
+            } finally {
+              setDeletingSession(false);
+            }
+          })();
+        }}
+      />
 
       {budgetOpen && onUpdateBudget ? (
         <section className="hi0-msess__budget-panel" aria-label={t('managed.budget.title')}>

@@ -169,23 +169,25 @@ test('OverlayDialog primitive is exported from src/ui and adopted by all Space C
     'src/native-apps/NativeAppManager.tsx',
     'src/agent-island/AgentActivityDrawer.tsx',
     'src/components/SpaceQuickLookOverlay.tsx',
-    'src/settings/SettingsModal.tsx',
-    'src/settings/UninstallSection.tsx',
+    'src/ui/destructive-confirm.tsx',
   ];
   for (const rel of migratedFiles) {
     const src = readFileSync(resolve(consoleRoot, rel), 'utf8');
     assert.match(src, /<OverlayDialog\b/, `${rel} must render OverlayDialog`);
   }
 
-  // SettingsModal and UninstallSection destructive confirmations use OverlayDialog with role="alertdialog"
+  // ConfirmDialog builds on OverlayDialog with role="alertdialog", and SettingsModal/UninstallSection use ConfirmDialog
+  const confirmSrc = readFileSync(resolve(consoleRoot, 'src/ui/destructive-confirm.tsx'), 'utf8');
+  assert.match(confirmSrc, /<OverlayDialog[\s\S]*?role="alertdialog"/);
+
   const settingsSrc = readFileSync(resolve(consoleRoot, 'src/settings/SettingsModal.tsx'), 'utf8');
-  assert.match(settingsSrc, /<OverlayDialog[\s\S]*?role="alertdialog"/);
+  assert.match(settingsSrc, /<ConfirmDialog\b/);
   assert.match(settingsSrc, /returnFocusRef=\{clearBrowserTriggerRef\}/);
   assert.match(settingsSrc, /returnFocusRef=\{resetTriggerRef\}/);
   assert.doesNotMatch(settingsSrc, /<div[^>]*hi0-settings-confirm-box[^>]*role="alertdialog"/);
 
   const uninstallSrc = readFileSync(resolve(consoleRoot, 'src/settings/UninstallSection.tsx'), 'utf8');
-  assert.match(uninstallSrc, /<OverlayDialog[\s\S]*?role="alertdialog"/);
+  assert.match(uninstallSrc, /<ConfirmDialog\b/);
   assert.match(uninstallSrc, /returnFocusRef=\{triggerRef\}/);
   assert.doesNotMatch(uninstallSrc, /<div[^>]*hi0-settings-confirm-box[^>]*role="alertdialog"/);
 
