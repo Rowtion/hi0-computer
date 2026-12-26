@@ -6,8 +6,8 @@ import { deliverableBoardKind, isImageOutputItem, normalizeWorkspaceRel } from '
 
 const TRIVIAL_VOICE_PATTERNS: RegExp[] = [
   /^live\s*voice$/i,
-  /^(?:你好|您好|哈喽|哈罗|喂|在吗|嗨|嘿|早安|早上好|下午好|晚上好|谢谢|好的|收到|停一下|别说了|听得到吗|测试|测试一下)+$/i,
-  /^(?:hello|hi|hey|halo|hallo|test|testing|ok|okay|yes|no|thanks|thank you|good morning|good evening|ué|uh|um)+$/i,
+  /^(?:你好|您好|哈喽|哈罗|喂|在吗|嗨|嘿|早安|早上好|下午好|晚上好|谢谢|好的|收到|停一下|别说了|听得到吗|测试|测试一下|嗯|嗯嗯|啊|呃|哦|啥|什么|等一下|算了)+$/i,
+  /^(?:hello|hi|hey|halo|hallo|test|testing|ok|okay|yes|no|yeah|yep|nope|what|huh|hmm|mhm|wait|sorry|thanks|thank you|good morning|good evening|ué|uh|um)+$/i,
 ];
 
 function stripGreetingPunctuation(raw: string): string {
@@ -121,6 +121,25 @@ export function isSubstantiveTask(
   }
   if ('messages' in session && Array.isArray(session.messages)) {
     if (session.messages.some((m) => (m.toolTraces?.length ?? 0) > 0)) return true;
+    // An idle session with zero tools, zero outputs, and zero non-empty assistant replies
+    // (e.g. an orphaned Live Voice ASR glitch like "what" or an abandoned turn) is NEVER a completed task.
+    const hasAssistantReply = session.messages.some(
+      (m) => m.role === 'assistant' && m.text.trim().length > 0,
+    );
+    if (!hasAssistantReply) return false;
+    // Pure ephemeral Live Voice chatter (every message is `mmsg_live_*`) without any tool call
+    // or deliverable belongs to voice conversation, not a completed desktop task card.
+    const allLiveTranscripts =
+      session.messages.length > 0 &&
+      session.messages.every((m) => m.id.startsWith('mmsg_live_'));
+    if (allLiveTranscripts) return false;
+  } else if (
+    session.status === 'idle' &&
+    session.usage !== undefined &&
+    (session.stepCount ?? 0) === 0 &&
+    (session.usage.outputTokens ?? 0) === 0
+  ) {
+    return false;
   }
   const rawTitle = session.title?.trim() ?? '';
   if (rawTitle && !isTrivialVoiceGreetingTitle(rawTitle)) {

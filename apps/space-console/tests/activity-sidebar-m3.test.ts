@@ -2650,3 +2650,145 @@ test('ActivitySidebar surfaces hi0_artifact_publish deliverables as artifact:<id
   assert.match(expandedHtml, /data-path="artifact:art_luad_dash"/);
   assert.match(expandedHtml, /肺腺癌差异基因交互探索看板/);
 });
+
+test('selectActivityTaskCards rejects orphaned Live Voice ASR glitches and pure voice chatter without tools/outputs', async () => {
+  const { selectActivityTaskCards } = await import('../src/managed-agent/activity-sidebar-store');
+  const { isSubstantiveTask } = await import('../src/lib/task-history-model');
+  const now = Date.now();
+
+  const orphanedVoiceSession = {
+    id: 'wrun_orphan_what',
+    agentId: 'default-operator',
+    title: 'what',
+    status: 'idle' as const,
+    provider: 'gemini' as const,
+    model: 'auto',
+    lastMessagePreview: 'what',
+    createdAt: now - 35 * 60_000,
+    updatedAt: now - 35 * 60_000 + 4,
+    stepCount: 0,
+    usage: { inputTokens: 0, outputTokens: 0 },
+  };
+
+  const orphanedVoiceDetail = {
+    ...orphanedVoiceSession,
+    messages: [
+      {
+        id: 'mmsg_live_orphan_1',
+        sessionId: 'wrun_orphan_what',
+        role: 'user' as const,
+        text: 'what',
+        createdAt: now - 35 * 60_000,
+      },
+    ],
+  };
+
+  const pureVoiceChatterSession = {
+    id: 'wrun_voice_chatter',
+    agentId: 'default-operator',
+    title: '帮我听一下现在安静吗',
+    status: 'idle' as const,
+    provider: 'gemini' as const,
+    model: 'auto',
+    lastMessagePreview: '现在很安静。',
+    createdAt: now - 10 * 60_000,
+    updatedAt: now - 10 * 60_000 + 800,
+    stepCount: 0,
+    usage: { inputTokens: 0, outputTokens: 0 },
+  };
+
+  const pureVoiceChatterDetail = {
+    ...pureVoiceChatterSession,
+    messages: [
+      {
+        id: 'mmsg_live_chat_1',
+        sessionId: 'wrun_voice_chatter',
+        role: 'user' as const,
+        text: '帮我听一下现在安静吗',
+        createdAt: now - 10 * 60_000,
+      },
+      {
+        id: 'mmsg_live_chat_2',
+        sessionId: 'wrun_voice_chatter',
+        role: 'assistant' as const,
+        text: '现在很安静。',
+        createdAt: now - 10 * 60_000 + 800,
+      },
+    ],
+  };
+
+  const substantiveVoiceSession = {
+    id: 'wrun_voice_real_task',
+    agentId: 'default-operator',
+    title: '检查磁盘空间',
+    status: 'idle' as const,
+    provider: 'gemini' as const,
+    model: 'auto',
+    lastMessagePreview: '已检查磁盘空间',
+    createdAt: now - 5 * 60_000,
+    updatedAt: now - 5 * 60_000 + 2500,
+    stepCount: 1,
+    usage: { inputTokens: 1200, outputTokens: 150 },
+  };
+
+  const substantiveVoiceDetail = {
+    ...substantiveVoiceSession,
+    messages: [
+      {
+        id: 'mmsg_live_task_1',
+        sessionId: 'wrun_voice_real_task',
+        role: 'user' as const,
+        text: '帮我检查磁盘空间',
+        createdAt: now - 5 * 60_000,
+      },
+      {
+        id: 'asst_task_1',
+        sessionId: 'wrun_voice_real_task',
+        role: 'assistant' as const,
+        text: '已检查磁盘空间。',
+        createdAt: now - 5 * 60_000 + 2500,
+        toolTraces: [
+          {
+            callId: 'call_df',
+            toolName: 'hi0_execute',
+            status: 'completed' as const,
+            startedAt: now - 5 * 60_000 + 300,
+            endedAt: now - 5 * 60_000 + 1800,
+            inputPreview: JSON.stringify({ code: 'hi0.phase("检查磁盘空间")' }),
+            outputPreview: JSON.stringify({ ok: true }),
+          },
+        ],
+      },
+    ],
+  };
+
+  assert.equal(isSubstantiveTask(orphanedVoiceSession, []), false);
+  assert.equal(isSubstantiveTask(orphanedVoiceDetail, []), false);
+  assert.equal(isSubstantiveTask(pureVoiceChatterDetail, []), false);
+  assert.equal(isSubstantiveTask(substantiveVoiceDetail, []), true);
+
+  const cards = selectActivityTaskCards({
+    sessions: [orphanedVoiceSession, pureVoiceChatterSession, substantiveVoiceSession],
+    sessionDetails: {
+      wrun_orphan_what: orphanedVoiceDetail,
+      wrun_voice_chatter: pureVoiceChatterDetail,
+      wrun_voice_real_task: substantiveVoiceDetail,
+    },
+    streamingBySession: {},
+    heartbeatsBySession: {},
+    liveHierarchies: [],
+    activityEntries: [],
+    outputs: [],
+    locale: 'zh-Hans',
+    fallbackUntitled: '未命名任务',
+    defaultAgentLabel: 'Hi0',
+    thinkingLabel: '思考中',
+    completedStepLabel: '已完成',
+    nowMs: now,
+  });
+
+  assert.deepEqual(
+    cards.map((c) => c.sessionId),
+    ['wrun_voice_real_task'],
+  );
+});

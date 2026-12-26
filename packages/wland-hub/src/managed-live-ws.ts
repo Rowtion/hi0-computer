@@ -860,6 +860,7 @@ export function createManagedLiveWebSocketController(
     // - Otherwise (previous session is `idle` with old turns, `cancelled`, or `error`),
     //   attach to a currently running session if `sessionId` wasn't specified, or reuse/create
     //   a clean `'Live Voice'` session so stale prior conversations never bleed in.
+    let ephemeralLiveSessionId: string | null = null;
     const resolveCleanOrIdleEmptySessionId = (): string => {
       const listed = deps.host.listSessions(10);
       const emptyIdle = listed.sessions.find((s) => {
@@ -867,7 +868,11 @@ export function createManagedLiveWebSocketController(
         const detail = deps.host.getSession(s.id);
         return Boolean(detail && detail.messages.length === 0);
       });
-      return emptyIdle ? emptyIdle.id : deps.host.createSession({ title: 'Live Voice' }).id;
+      const resolvedId = emptyIdle
+        ? emptyIdle.id
+        : deps.host.createSession({ title: 'Live Voice' }).id;
+      ephemeralLiveSessionId = resolvedId;
+      return resolvedId;
     };
 
     const requestedSessionId = url.searchParams.get('sessionId')?.trim() ?? '';
@@ -2946,6 +2951,24 @@ export function createManagedLiveWebSocketController(
       if (unsubscribeTransport) {
         unsubscribeTransport();
         unsubscribeTransport = null;
+      }
+      if (ephemeralLiveSessionId) {
+        const pruneId = ephemeralLiveSessionId;
+        ephemeralLiveSessionId = null;
+        try {
+          const detail = deps.host.getSession(pruneId);
+          if (detail && detail.status === 'idle') {
+            const hasTools = detail.messages.some((m) => (m.toolTraces?.length ?? 0) > 0);
+            const hasAssistant = detail.messages.some(
+              (m) => m.role === 'assistant' && m.text.trim().length > 0,
+            );
+            if (!hasTools && !hasAssistant) {
+              void deps.host.deleteSession(pruneId).catch(() => {});
+            }
+          }
+        } catch {
+          // Best-effort cleanup of empty/orphaned Live Voice sessions
+        }
       }
       rollingOutputByQuery.clear();
       rollingMicChunks.length = 0;

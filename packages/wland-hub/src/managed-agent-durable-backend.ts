@@ -1697,8 +1697,14 @@ export function createDurableManagedAgentBackend(
           .replace(/\s+/g, ' ')
           .trim();
       const candidateTitle = redactSecretText(rawTitleHint).trim().slice(0, 64);
+      const isTrivialVoiceTitle =
+        candidateTitle.replace(/[。，,！？!?、.…~～\s]+/g, '').length <= 2 ||
+        /^(?:what|huh|hmm|mhm|uh|um|oh|ah|eh|hi|hey|hello|ok|okay|yes|no|yeah|yep|nope|wait|test|嗯|嗯嗯|啊|呃|哦|啥|喂|嗨|嘿|你好|在吗)[。，,！？!?、.…~～\s]*$/i.test(
+          candidateTitle,
+        );
       if (
         candidateTitle &&
+        !isTrivialVoiceTitle &&
         (existing.title === 'Live Voice' || existing.title === 'New Session' || !existing.title.trim())
       ) {
         store.renameSession(sessionId, candidateTitle);
