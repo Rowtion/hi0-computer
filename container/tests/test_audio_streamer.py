@@ -18,7 +18,9 @@ if CONTAINER_DIR not in sys.path:
     sys.path.insert(0, CONTAINER_DIR)
 
 import guest_launcher
-from hi0_guest import audio_streamer, session_supervisor
+from hi0_guest import audio_streamer, dev_ports, http_lite, session_supervisor
+
+_TEST_AUTH_TOKEN = "test-audio-launcher-token"
 
 
 class _FakeEncoder:
@@ -62,12 +64,18 @@ class _FakeCapture:
         self._closed_flag.set()
 
 
-def _ws_connect(port: int) -> tuple[socket.socket, bytearray]:
+def _ws_raw_handshake(
+    port: int,
+    *,
+    headers: dict[str, str] | None = None,
+) -> tuple[socket.socket, bytes, bytearray]:
     sock = socket.create_connection(("127.0.0.1", port), timeout=3.0)
     key = base64.b64encode(b"0123456789abcdef").decode("ascii")
+    extra_lines = "".join(f"{k}: {v}\r\n" for k, v in (headers or {}).items())
     req = (
         "GET /ws HTTP/1.1\r\n"
         f"Host: 127.0.0.1:{port}\r\n"
+        f"{extra_lines}"
         "Upgrade: websocket\r\n"
         "Connection: Upgrade\r\n"
         f"Sec-WebSocket-Key: {key}\r\n"
@@ -81,9 +89,25 @@ def _ws_connect(port: int) -> tuple[socket.socket, bytearray]:
             raise AssertionError("Unexpected EOF during WS handshake")
         resp += chunk
     header_part, leftover = resp.split(b"\r\n\r\n", 1)
+    return sock, header_part, bytearray(leftover)
+
+
+def _ws_connect(
+    port: int,
+    *,
+    headers: dict[str, str] | None = None,
+    auth_token: str | None = _TEST_AUTH_TOKEN,
+) -> tuple[socket.socket, bytearray]:
+    req_headers: dict[str, str] = {}
+    if auth_token:
+        req_headers["Authorization"] = f"Bearer {auth_token}"
+    if headers:
+        req_headers.update(headers)
+    sock, header_part, leftover = _ws_raw_handshake(port, headers=req_headers)
     if b"101 Switching Protocols" not in header_part:
+        sock.close()
         raise AssertionError(f"Expected 101 response, got: {header_part!r}")
-    return sock, bytearray(leftover)
+    return sock, leftover
 
 
 def _recv_exact(sock: socket.socket, buf: bytearray, count: int) -> bytes:
@@ -109,6 +133,16 @@ def _ws_read_frame(sock: socket.socket, buf: bytearray) -> tuple[int, bytes]:
 
 
 class AudioStreamerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        http_lite.reset_launcher_token_cache()
+        env_patch = mock.patch.dict(
+            os.environ, {"HI0_LAUNCHER_TOKEN": _TEST_AUTH_TOKEN}, clear=False
+        )
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        self.addCleanup(http_lite.reset_launcher_token_cache)
+
     def test_pack_unpack_audio_frame_roundtrip(self) -> None:
         raw = audio_streamer.pack_audio_frame(
             b"\xaa\xbb\xcc",
@@ -949,6 +983,117 @@ class AudioStreamerTests(unittest.TestCase):
             timeout=10.0,
         )
         self.assertEqual(res.stdout.strip(), "[]")
+
+    def test_handshake_enforces_token_auth_and_rejects_origin(self) -> None:
+        capture_started = threading.Event()
+        capture_closed = threading.Event()
+        streamer = audio_streamer.DesktopAudioStreamer(
+            host="127.0.0.1",
+            port=0,
+            auth_token="secret-audio-token-123",
+            encoder_factory=_FakeEncoder,
+            capture_factory=lambda: _FakeCapture(
+                frame_bytes=3840,
+                active_flag=capture_started,
+                closed_flag=capture_closed,
+            ),
+        )
+        accept_thread = streamer.start_background()
+        try:
+            # 1. Missing token -> 401 Unauthorized
+            sock, hdr, _ = _ws_raw_handshake(streamer.bound_port)
+            sock.close()
+            self.assertTrue(hdr.startswith(b"HTTP/1.1 401 Unauthorized"))
+
+            # 2. Invalid Bearer token -> 401 Unauthorized
+            sock, hdr, _ = _ws_raw_handshake(
+                streamer.bound_port,
+                headers={"Authorization": "Bearer wrong-token"},
+            )
+            sock.close()
+            self.assertTrue(hdr.startswith(b"HTTP/1.1 401 Unauthorized"))
+
+            # 3. Non-empty Origin header -> 403 Forbidden (even with valid token)
+            sock, hdr, _ = _ws_raw_handshake(
+                streamer.bound_port,
+                headers={
+                    "Origin": "https://untrusted.example",
+                    "Authorization": "Bearer secret-audio-token-123",
+                },
+            )
+            sock.close()
+            self.assertTrue(hdr.startswith(b"HTTP/1.1 403 Forbidden"))
+
+            # 4. Unauthenticated cross-origin request -> 403 Forbidden
+            sock, hdr, _ = _ws_raw_handshake(
+                streamer.bound_port,
+                headers={"Origin": "https://untrusted.example"},
+            )
+            sock.close()
+            self.assertTrue(hdr.startswith(b"HTTP/1.1 403 Forbidden"))
+            self.assertEqual(streamer.client_count, 0)
+
+            # 5. Valid Bearer token without Origin -> 101 Switching Protocols
+            sock, buf = _ws_connect(
+                streamer.bound_port,
+                auth_token="secret-audio-token-123",
+            )
+            try:
+                opcode, payload = _ws_read_frame(sock, buf)
+                self.assertEqual(opcode, 0x01)
+                self.assertEqual(
+                    json.loads(payload.decode("utf-8"))["type"], "audio.config"
+                )
+            finally:
+                sock.close()
+
+            # 6. Valid X-Hi0-Launcher-Token without Origin -> 101 Switching Protocols
+            sock2, buf2 = _ws_connect(
+                streamer.bound_port,
+                auth_token=None,
+                headers={"X-Hi0-Launcher-Token": "secret-audio-token-123"},
+            )
+            try:
+                opcode2, payload2 = _ws_read_frame(sock2, buf2)
+                self.assertEqual(opcode2, 0x01)
+                self.assertEqual(
+                    json.loads(payload2.decode("utf-8"))["type"], "audio.config"
+                )
+            finally:
+                sock2.close()
+        finally:
+            streamer.request_shutdown()
+            accept_thread.join(timeout=2.0)
+
+    def test_handshake_fails_closed_when_token_not_configured(self) -> None:
+        streamer = audio_streamer.DesktopAudioStreamer(
+            host="127.0.0.1",
+            port=0,
+            auth_token="",
+            encoder_factory=_FakeEncoder,
+            capture_factory=lambda: _FakeCapture(
+                frame_bytes=3840,
+                active_flag=threading.Event(),
+                closed_flag=threading.Event(),
+            ),
+        )
+        accept_thread = streamer.start_background()
+        try:
+            sock, hdr, _ = _ws_raw_handshake(
+                streamer.bound_port,
+                headers={"Authorization": "Bearer anything"},
+            )
+            sock.close()
+            self.assertTrue(hdr.startswith(b"HTTP/1.1 401 Unauthorized"))
+        finally:
+            streamer.request_shutdown()
+            accept_thread.join(timeout=2.0)
+
+    def test_dev_ports_blocks_audio_port_48082_and_custom_audio_port(self) -> None:
+        self.assertFalse(dev_ports._is_allowed_dev_port(48082))
+        self.assertTrue(dev_ports._is_allowed_dev_port(5173))
+        with mock.patch.dict(os.environ, {"HI0_AUDIO_PORT": "49282"}, clear=False):
+            self.assertFalse(dev_ports._is_allowed_dev_port(49282))
 
 
 if __name__ == "__main__":
