@@ -104,6 +104,8 @@ export type HostBrowserErrorCode =
 export interface HostBrowserLike {
   isAvailable(): boolean;
   isRunning(): boolean;
+  getViewport?(): HostBrowserViewport;
+  getActiveTabUrl?(): string | null;
   getStatus(): HostBrowserStatus;
   ensureStarted(): Promise<void>;
   stop(graceMs?: number): Promise<void>;
@@ -169,6 +171,8 @@ export interface HostBrowserRuntimeBridge {
   isRunning(): boolean;
   getActiveSurface(): HostBrowserActiveSurface;
   getActiveTabId?(): string | null;
+  getActiveTabUrl?(): string | null;
+  getViewport?(): HostBrowserViewport | null;
   listTabs?(): Promise<HostBrowserTabsResponse | null>;
   launchApp(app: string, args?: string[]): Promise<LaunchAppResult | null>;
   openTab?(url: string, options?: { background?: boolean }): Promise<HostBrowserTabsResponse | null>;
@@ -1897,6 +1901,18 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     getActiveTabId: () => {
       if (!isEnabled() || !hostBrowser || !hostBrowser.isRunning()) return null;
       return hostBrowser.getStatus().activeTabId;
+    },
+    getActiveTabUrl: () => {
+      if (!isEnabled() || !hostBrowser || !hostBrowser.isRunning()) return null;
+      return hostBrowser.getActiveTabUrl?.() ?? null;
+    },
+    getViewport: () => {
+      if (!isEnabled() || !hostBrowser) return null;
+      if (hostBrowser.getViewport) {
+        return hostBrowser.getViewport();
+      }
+      const vp = hostBrowser.getStatus().viewport;
+      return vp ? { ...vp } : null;
     },
     listTabs: async () => {
       if (!isEnabled() || !hostBrowser) return null;

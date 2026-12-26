@@ -81,6 +81,125 @@ const GEMINI_PREROLL_TRANSCRIBE_MODEL = 'gemini-transcribe-1';
 /** Rolling 30s @ 16 kHz mono Int16LE in-memory ring buffer (`960,000 bytes`) for on-demand `capture_live_audio_clip` DSP inspection. */
 const MAX_ROLLING_MIC_CLIP_BYTES = 30 * GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ * 2;
 
+export interface StageVisionCdpLadderRung {
+  readonly logicalScale: number;
+  readonly quality: number;
+}
+
+/**
+ * Adaptive CDP screenshot ladder matching the Wayland ShadowCompositor logical scales
+ * (0.5x primary, 0.36x fallback) plus a compact 0.28x safety rung so dense Retina pages
+ * stay within `GEMINI_LIVE_MAX_VIDEO_FRAME_BYTES` (45,056 bytes).
+ */
+export const STAGE_VISION_CDP_LADDER: readonly StageVisionCdpLadderRung[] = [
+  { logicalScale: 0.5, quality: 40 },
+  { logicalScale: 0.36, quality: 28 },
+  { logicalScale: 0.28, quality: 24 },
+];
+
+const STAGE_VISION_RUNG_CACHE_MAX_ENTRIES = 32;
+
+export function buildStageVisionViewportSignature(
+  viewport: { width: number; height: number; dpr: number } | null | undefined,
+): string {
+  if (
+    !viewport ||
+    !Number.isFinite(viewport.width) ||
+    !Number.isFinite(viewport.height) ||
+    viewport.width <= 0 ||
+    viewport.height <= 0
+  ) {
+    return 'unknown';
+  }
+  const safeDpr =
+    Number.isFinite(viewport.dpr) && viewport.dpr > 0
+      ? Math.max(0.5, Math.min(4, viewport.dpr))
+      : 1;
+  return `${Math.round(viewport.width)}x${Math.round(viewport.height)}@${safeDpr}`;
+}
+
+export function buildStageVisionCaptureParams(
+  rung: StageVisionCdpLadderRung,
+  viewport: { width: number; height: number; dpr: number } | null | undefined,
+): Record<string, unknown> {
+  const params: Record<string, unknown> = {
+    format: 'jpeg',
+    quality: rung.quality,
+    fromSurface: true,
+    optimizeForSpeed: true,
+  };
+  if (
+    viewport &&
+    Number.isFinite(viewport.width) &&
+    Number.isFinite(viewport.height) &&
+    viewport.width > 0 &&
+    viewport.height > 0
+  ) {
+    const safeDpr =
+      Number.isFinite(viewport.dpr) && viewport.dpr > 0
+        ? Math.max(0.5, Math.min(4, viewport.dpr))
+        : 1;
+    const scale = Math.max(0.05, Number((rung.logicalScale / safeDpr).toFixed(4)));
+    params.clip = {
+      x: 0,
+      y: 0,
+      width: Math.round(viewport.width),
+      height: Math.round(viewport.height),
+      scale,
+    };
+  }
+  return params;
+}
+
+interface StageVisionRungCacheEntry {
+  rungIndex: number;
+  viewportSig: string;
+  url: string | null;
+}
+
+export class StageVisionRungCache {
+  private readonly entries = new Map<string, StageVisionRungCacheEntry>();
+
+  getStartRungIndex(
+    tabId: string | null | undefined,
+    viewportSig: string,
+    url: string | null | undefined,
+  ): number {
+    const key = tabId?.trim() || '__default__';
+    const normalizedUrl = url ?? null;
+    const existing = this.entries.get(key);
+    if (!existing) return 0;
+    if (existing.viewportSig !== viewportSig || existing.url !== normalizedUrl) {
+      this.entries.delete(key);
+      return 0;
+    }
+    return Math.max(0, Math.min(STAGE_VISION_CDP_LADDER.length - 1, existing.rungIndex));
+  }
+
+  recordWorkingRung(
+    tabId: string | null | undefined,
+    viewportSig: string,
+    url: string | null | undefined,
+    rungIndex: number,
+  ): void {
+    const key = tabId?.trim() || '__default__';
+    const clampedIndex = Math.max(0, Math.min(STAGE_VISION_CDP_LADDER.length - 1, rungIndex));
+    if (this.entries.has(key)) {
+      this.entries.delete(key);
+    } else if (this.entries.size >= STAGE_VISION_RUNG_CACHE_MAX_ENTRIES) {
+      const oldestKey = this.entries.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.entries.delete(oldestKey);
+      }
+    }
+    this.entries.set(key, {
+      rungIndex: clampedIndex,
+      viewportSig,
+      url: url ?? null,
+    });
+  }
+}
+
 async function transcribePreRollWavWithGemini(
   wavBase64: string,
   creds: { apiKey: string; baseUrl?: string },
@@ -569,6 +688,8 @@ export function createManagedLiveWebSocketController(
     heartbeatTimer.unref?.();
   }
 
+  const stageVisionRungCache = new StageVisionRungCache();
+
   const captureCompactStageJpeg = async (
     sessionId: string,
   ): Promise<ManagedStageFrame | null> => {
@@ -597,14 +718,25 @@ export function createManagedLiveWebSocketController(
         : visibleWaylandWins.length === 0);
 
     if (preferHostBrowser && deps.hostBrowser) {
-      for (const quality of [36, 22]) {
+      const activeTabId = deps.hostBrowser.getActiveTabId?.() ?? null;
+      const activeTabUrl = deps.hostBrowser.getActiveTabUrl?.() ?? null;
+      const viewport = deps.hostBrowser.getViewport?.() ?? null;
+      const viewportSig = buildStageVisionViewportSignature(viewport);
+      const startRungIndex = stageVisionRungCache.getStartRungIndex(
+        activeTabId,
+        viewportSig,
+        activeTabUrl,
+      );
+      for (
+        let rungIndex = startRungIndex;
+        rungIndex < STAGE_VISION_CDP_LADDER.length;
+        rungIndex += 1
+      ) {
+        const rung = STAGE_VISION_CDP_LADDER[rungIndex]!;
         const cdpShotOutcome = await raceWithTimeout(
           deps.hostBrowser.cdpCommand<{ data?: string }>(
             'Page.captureScreenshot',
-            {
-              format: 'jpeg',
-              quality,
-            },
+            buildStageVisionCaptureParams(rung, viewport),
             undefined,
             { timeoutMs: stageVisionCdpTimeoutMs },
           ),
@@ -614,11 +746,19 @@ export function createManagedLiveWebSocketController(
           break;
         }
         const cdpShot = cdpShotOutcome.status === 'resolved' ? cdpShotOutcome.value : null;
-        const b64 =
-          cdpShot?.ok && typeof cdpShot.result?.data === 'string' ? cdpShot.result.data : '';
+        if (!cdpShot?.ok) {
+          break;
+        }
+        const b64 = typeof cdpShot.result?.data === 'string' ? cdpShot.result.data : '';
         if (b64) {
           const byteLen = Buffer.byteLength(b64, 'base64');
           if (byteLen > 0 && byteLen <= GEMINI_LIVE_MAX_VIDEO_FRAME_BYTES) {
+            stageVisionRungCache.recordWorkingRung(
+              activeTabId,
+              viewportSig,
+              activeTabUrl,
+              rungIndex,
+            );
             return {
               mimeType: 'image/jpeg',
               data: b64,
