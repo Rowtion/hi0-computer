@@ -1,0 +1,1544 @@
+openapi: 3.1.0
+info:
+  title: Hi0 Computer Local Hub API
+  version: 0.4.0
+  description: |
+    Local HTTP REST and Server-Sent Events (SSE) API served by Hi0 Hub (`packages/wland-hub`)
+    for headless desktop automation, managed agent sessions, task queuing, recurring schedules,
+    live event streaming, and workspace file uploads.
+
+    All `/api/*` endpoints listed in this specification require Hub session authentication
+    (`hasValidHubSession`) via one of:
+    - `X-Hi0-Session-Token: <token>` header (recommended for CLI and scripts)
+    - `Authorization: Bearer <token>` header
+    - `hi0_session=<token>` HttpOnly cookie
+
+    The local Hub writes its per-boot session token to an owner-only `0600` file
+    `<baseDataDir>/hub-session.token` outside the guest-writable `/workspace` directory.
+  license:
+    name: Apache-2.0
+    url: https://www.apache.org/licenses/LICENSE-2.0
+servers:
+  - url: http://127.0.0.1:1108
+    description: Default local Hi0 Hub instance
+security:
+  - HubSessionToken: []
+  - BearerAuth: []
+  - HubSessionCookie: []
+tags:
+  - name: Sessions
+    description: Create, list, inspect, prompt, steer, ask, answer, and cancel managed agent sessions.
+  - name: Events
+    description: Server-Sent Events (SSE) live stream for managed agent sessions and desktop updates.
+  - name: Queue
+    description: Manage the prioritized managed-agent task queue.
+  - name: Schedules
+    description: Manage one-shot and recurring cron task schedules.
+  - name: Space
+    description: Upload local files into the Hi0 workspace.
+  - name: Providers
+    description: Inspect and configure managed-agent model providers, catalog, and OAuth flows.
+  - name: Status
+    description: Managed agent status and desktop customization endpoints.
+
+paths:
+  /api/managed/status:
+    get:
+      tags: [Status]
+      summary: Get managed agent status
+      description: Returns current managed agent configuration, active session, and recent sessions.
+      responses:
+        '200':
+          description: Managed agent status payload
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean, const: true }
+                  configured: { type: boolean }
+                  activeSession:
+                    oneOf:
+                      - $ref: '#/components/schemas/ManagedSessionSummary'
+                      - { type: 'null' }
+                  recentSessions:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ManagedSessionSummary'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/managed/desktop:
+    get:
+      tags: [Status]
+      summary: Get desktop customization state
+      responses:
+        '200':
+          description: Current desktop customization state
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean, const: true }
+                  state: { type: object, additionalProperties: true }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    put:
+      tags: [Status]
+      summary: Update desktop customization state
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: Updated desktop customization state
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean, const: true }
+                  state: { type: object, additionalProperties: true }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [Status]
+      summary: Update desktop customization state (POST alias)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: Updated desktop customization state
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean, const: true }
+                  state: { type: object, additionalProperties: true }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/managed/desktop/events:
+    get:
+      tags: [Events]
+      summary: Stream desktop customization SSE events
+      responses:
+        '200':
+          description: Server-Sent Events stream for desktop customization updates
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/managed/catalog:
+    get:
+      tags: [Providers]
+      summary: Get provider and model catalog
+      parameters:
+        - name: refresh
+          in: query
+          schema: { type: string, enum: ['1'] }
+      responses:
+        '200':
+          description: Provider and model catalog
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [Providers]
+      summary: Refresh provider and model catalog
+      responses:
+        '200':
+          description: Refreshed provider and model catalog
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/managed/catalog/refresh:
+    post:
+      tags: [Providers]
+      summary: Force refresh provider and model catalog
+      responses:
+        '200':
+          description: Refreshed catalog
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/managed/providers:
+    get:
+      tags: [Providers]
+      summary: List configured providers and capabilities
+      responses:
+        '200':
+          description: Provider configuration summary
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/managed/providers/config:
+    put:
+      tags: [Providers]
+      summary: Update active managed-agent provider configuration
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                provider: { type: string }
+                model: { type: string }
+                apiKey: { type: string }
+                baseUrl: { type: string }
+                effort: { type: string }
+      responses:
+        '200':
+          description: Updated provider configuration
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [Providers]
+      summary: Update active managed-agent provider configuration (POST alias)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: Updated provider configuration
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/managed/providers/models:
+    get:
+      tags: [Providers]
+      summary: List models for a provider
+      parameters:
+        - name: provider
+          in: query
+          schema: { type: string }
+      responses:
+        '200':
+          description: Available models
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [Providers]
+      summary: Probe available models for a provider
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: Available models
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/managed/providers/test:
+    post:
+      tags: [Providers]
+      summary: Test provider connectivity and inference
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: Provider test result
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/managed/providers/profiles:
+    get:
+      tags: [Providers]
+      summary: List custom relay provider profiles
+      responses:
+        '200':
+          description: Custom relay profiles
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [Providers]
+      summary: Create a custom relay provider profile
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '201':
+          description: Created custom relay profile
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/managed/providers/profiles/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string }
+    patch:
+      tags: [Providers]
+      summary: Update a custom relay provider profile
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: Updated custom relay profile
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      tags: [Providers]
+      summary: Delete a custom relay provider profile
+      responses:
+        '200':
+          description: Deleted custom relay profile
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/managed/providers/{id}:
+    delete:
+      tags: [Providers]
+      summary: Disconnect a provider or delete its stored API key
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Provider disconnected
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/managed/oauth/start:
+    post:
+      tags: [Providers]
+      summary: Start OAuth login flow for a managed provider
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                provider: { type: string, enum: [codex, grok] }
+      responses:
+        '200':
+          description: OAuth flow started
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/managed/oauth/complete:
+    post:
+      tags: [Providers]
+      summary: Complete OAuth login flow
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: OAuth login completed
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/managed/oauth/logout:
+    post:
+      tags: [Providers]
+      summary: Log out of an OAuth provider
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                provider: { type: string, enum: [codex, grok] }
+      responses:
+        '200':
+          description: Logged out
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/managed/sessions:
+    get:
+      tags: [Sessions]
+      summary: List managed agent sessions
+      parameters:
+        - name: limit
+          in: query
+          description: Maximum number of sessions to return (1..200).
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+      responses:
+        '200':
+          description: List of managed sessions
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean, const: true }
+                  sessions:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ManagedSessionSummary'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [Sessions]
+      summary: Create a managed agent session (and optionally start an initial prompt or ask)
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                title: { type: string }
+                agentId: { type: string }
+                provider: { type: string }
+                model: { type: string }
+                priority:
+                  $ref: '#/components/schemas/ManagedTaskPriority'
+                scheduledFor:
+                  oneOf:
+                    - { type: integer }
+                    - { type: string }
+                    - { type: 'null' }
+                budget:
+                  $ref: '#/components/schemas/ManagedSessionBudget'
+                prompt:
+                  oneOf:
+                    - { type: string }
+                    - type: object
+                      properties:
+                        text: { type: string }
+                        mode:
+                          $ref: '#/components/schemas/ManagedInputMode'
+                        priority:
+                          $ref: '#/components/schemas/ManagedTaskPriority'
+                        scheduledFor:
+                          oneOf:
+                            - { type: integer }
+                            - { type: string }
+                            - { type: 'null' }
+                        autoRouteAsk: { type: boolean }
+                        includeStageFrame: { type: boolean }
+                ask:
+                  oneOf:
+                    - { type: string }
+                    - type: object
+                      properties:
+                        text: { type: string }
+                        question: { type: string }
+                        includeStageFrame: { type: boolean }
+      responses:
+        '201':
+          description: Session created (and prompt/ask submitted if provided)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean, const: true }
+                  session:
+                    $ref: '#/components/schemas/ManagedSessionSummary'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/managed/sessions/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [Sessions]
+      summary: Get managed session detail including messages
+      responses:
+        '200':
+          description: Session detail
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean, const: true }
+                  session:
+                    $ref: '#/components/schemas/ManagedSessionDetail'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    patch:
+      tags: [Sessions]
+      summary: Rename session or update session budget
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                title: { type: string }
+                budget:
+                  oneOf:
+                    - $ref: '#/components/schemas/ManagedSessionBudget'
+                    - { type: 'null' }
+      responses:
+        '200':
+          description: Updated session
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean, const: true }
+                  session:
+                    $ref: '#/components/schemas/ManagedSessionSummary'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      tags: [Sessions]
+      summary: Delete a managed session
+      responses:
+        '200':
+          description: Session deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean, const: true }
+                  deleted: { type: boolean, const: true }
+                  id: { type: string }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/managed/sessions/{id}/prompt:
+    post:
+      tags: [Sessions]
+      summary: Submit a prompt, steer, or followup message to a session
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                text: { type: string }
+                mode:
+                  $ref: '#/components/schemas/ManagedInputMode'
+                priority:
+                  $ref: '#/components/schemas/ManagedTaskPriority'
+                scheduledFor:
+                  oneOf:
+                    - { type: integer }
+                    - { type: string }
+                    - { type: 'null' }
+                autoRouteAsk: { type: boolean }
+                includeStageFrame: { type: boolean }
+      responses:
+        '200':
+          description: Prompt accepted
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/managed/sessions/{id}/steer:
+    post:
+      tags: [Sessions]
+      summary: Steer an active managed session turn
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [text]
+              properties:
+                text: { type: string }
+      responses:
+        '200':
+          description: Steer accepted
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/managed/sessions/{id}/ask:
+    post:
+      tags: [Sessions]
+      summary: Ask a read-only sidecar question in session context
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                text: { type: string }
+                question: { type: string }
+                includeStageFrame: { type: boolean }
+      responses:
+        '200':
+          description: Sidecar answer
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/managed/sessions/{id}/cancel:
+    post:
+      tags: [Sessions]
+      summary: Cancel an active managed session
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Session cancelled
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean, const: true }
+                  cancelled: { type: boolean, const: true }
+                  session:
+                    $ref: '#/components/schemas/ManagedSessionSummary'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/managed/sessions/{id}/answer:
+    post:
+      tags: [Sessions]
+      summary: Answer or decline a pending question asked by the agent
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [requestId]
+              properties:
+                requestId: { type: string }
+                action: { type: string, enum: [answered, declined], default: answered }
+                answers:
+                  type: object
+                  additionalProperties:
+                    oneOf:
+                      - { type: string }
+                      - { type: array, items: { type: string } }
+      responses:
+        '200':
+          description: Question resolved
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean, const: true }
+                  resolved: { type: boolean, const: true }
+                  session:
+                    $ref: '#/components/schemas/ManagedSessionSummary'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/BadRequest'
+
+  /api/managed/sessions/{id}/screenshots/{filename}:
+    get:
+      tags: [Sessions]
+      summary: Fetch a step screenshot captured during a managed session
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: filename
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Image binary
+          content:
+            image/png:
+              schema: { type: string, format: binary }
+            image/jpeg:
+              schema: { type: string, format: binary }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/managed/events:
+    get:
+      tags: [Events]
+      summary: Stream managed agent events over SSE
+      description: |
+        Streams `ManagedSessionEvent` JSON frames in `text/event-stream` format.
+        Each event includes `id: <seq>` and `data: <json>`. Supports replay and
+        lossless resume via `afterSeq` query parameter or `Last-Event-ID` header.
+      parameters:
+        - name: sessionId
+          in: query
+          description: Filter events to a specific managed session ID.
+          schema: { type: string }
+        - name: afterSeq
+          in: query
+          description: Replay events with `seq > afterSeq` before streaming live events.
+          schema: { type: integer, minimum: 0 }
+        - name: namedEvents
+          in: query
+          description: Set to `1` to include `event: <type>` lines in SSE frames.
+          schema: { type: string, enum: ['1'] }
+        - name: Last-Event-ID
+          in: header
+          description: Standard SSE resume cursor (used when `afterSeq` query param is omitted).
+          schema: { type: string }
+      responses:
+        '200':
+          description: Live SSE event stream
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/managed/queue:
+    get:
+      tags: [Queue]
+      summary: Get managed task queue snapshot
+      responses:
+        '200':
+          description: Queue snapshot including queued tasks and schedules
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ManagedQueueSnapshot'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [Queue]
+      summary: Enqueue a new task
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [prompt]
+              properties:
+                prompt: { type: string }
+                title: { type: string }
+                sessionId: { type: string }
+                priority:
+                  $ref: '#/components/schemas/ManagedTaskPriority'
+                scheduledFor:
+                  oneOf:
+                    - { type: integer }
+                    - { type: string }
+                    - { type: 'null' }
+                status:
+                  type: string
+                  enum: [queued, paused]
+      responses:
+        '201':
+          description: Enqueued task
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean, const: true }
+                  task:
+                    $ref: '#/components/schemas/ManagedQueuedTask'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/managed/queue/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string }
+    patch:
+      tags: [Queue]
+      summary: Update a queued task
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                title: { type: string }
+                prompt: { type: string }
+                priority:
+                  $ref: '#/components/schemas/ManagedTaskPriority'
+                status: { type: string, enum: [queued, paused, cancelled] }
+                scheduledFor:
+                  oneOf:
+                    - { type: integer }
+                    - { type: string }
+                    - { type: 'null' }
+      responses:
+        '200':
+          description: Updated queued task
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean, const: true }
+                  task:
+                    $ref: '#/components/schemas/ManagedQueuedTask'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      tags: [Queue]
+      summary: Delete a queued task
+      responses:
+        '200':
+          description: Task deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean, const: true }
+                  deleted: { type: boolean, const: true }
+                  id: { type: string }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/managed/queue/{id}/pause:
+    post:
+      tags: [Queue]
+      summary: Pause a queued task
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Task paused
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean, const: true }
+                  task:
+                    $ref: '#/components/schemas/ManagedQueuedTask'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/managed/queue/{id}/resume:
+    post:
+      tags: [Queue]
+      summary: Resume a paused queued task
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Task resumed
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean, const: true }
+                  task:
+                    $ref: '#/components/schemas/ManagedQueuedTask'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/managed/queue/{id}/cancel:
+    post:
+      tags: [Queue]
+      summary: Cancel a queued task
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Task cancelled
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean, const: true }
+                  task:
+                    $ref: '#/components/schemas/ManagedQueuedTask'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/managed/schedules:
+    get:
+      tags: [Schedules]
+      summary: List configured task schedules
+      responses:
+        '200':
+          description: List of schedules
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean, const: true }
+                  schedules:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ManagedTaskSchedule'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [Schedules]
+      summary: Create a one-shot or recurring cron schedule
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [prompt]
+              properties:
+                prompt: { type: string }
+                title: { type: string }
+                sessionId: { type: string }
+                priority:
+                  $ref: '#/components/schemas/ManagedTaskPriority'
+                scheduleType: { type: string, enum: [once, cron] }
+                cronExpression: { type: string, example: '0 9 * * 1-5' }
+                scheduledFor:
+                  oneOf:
+                    - { type: integer }
+                    - { type: string }
+                    - { type: 'null' }
+                timezone: { type: string, example: 'UTC' }
+                misfirePolicy: { type: string, enum: [coalesce, skip] }
+                status: { type: string, enum: [active, paused] }
+      responses:
+        '201':
+          description: Schedule created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean, const: true }
+                  schedule:
+                    $ref: '#/components/schemas/ManagedTaskSchedule'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/managed/schedules/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string }
+    patch:
+      tags: [Schedules]
+      summary: Update a schedule
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                title: { type: string }
+                prompt: { type: string }
+                priority:
+                  $ref: '#/components/schemas/ManagedTaskPriority'
+                scheduleType: { type: string, enum: [once, cron] }
+                cronExpression:
+                  oneOf:
+                    - { type: string }
+                    - { type: 'null' }
+                scheduledFor:
+                  oneOf:
+                    - { type: integer }
+                    - { type: string }
+                    - { type: 'null' }
+                timezone: { type: string }
+                misfirePolicy: { type: string, enum: [coalesce, skip] }
+                status: { type: string, enum: [active, paused, cancelled] }
+      responses:
+        '200':
+          description: Updated schedule
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean, const: true }
+                  schedule:
+                    $ref: '#/components/schemas/ManagedTaskSchedule'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      tags: [Schedules]
+      summary: Delete a schedule
+      responses:
+        '200':
+          description: Schedule deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean, const: true }
+                  deleted: { type: boolean, const: true }
+                  id: { type: string }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/managed/schedules/{id}/pause:
+    post:
+      tags: [Schedules]
+      summary: Pause a schedule
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Schedule paused
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean, const: true }
+                  schedule:
+                    $ref: '#/components/schemas/ManagedTaskSchedule'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/managed/schedules/{id}/resume:
+    post:
+      tags: [Schedules]
+      summary: Resume a paused schedule
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Schedule resumed
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean, const: true }
+                  schedule:
+                    $ref: '#/components/schemas/ManagedTaskSchedule'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/managed/schedules/{id}/cancel:
+    post:
+      tags: [Schedules]
+      summary: Cancel a schedule
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Schedule cancelled
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean, const: true }
+                  schedule:
+                    $ref: '#/components/schemas/ManagedTaskSchedule'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/space/upload:
+    post:
+      tags: [Space]
+      summary: Upload a binary file into the Hi0 workspace
+      description: |
+        Streams raw bytes into the configured Hi0 workspace directory.
+        `Content-Type` MUST be `application/octet-stream` (CSRF protection).
+        Provide the target filename via the `X-Hi0-Filename` header (URL-encoded)
+        or the `filename` query parameter.
+      parameters:
+        - name: X-Hi0-Filename
+          in: header
+          description: URL-encoded filename for the uploaded file.
+          schema: { type: string, example: 'report.csv' }
+        - name: filename
+          in: query
+          description: Alternative query parameter for the target filename.
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        '200':
+          description: File uploaded successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SpaceUploadResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '413':
+          description: File exceeds maximum allowed upload size
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '415':
+          description: Content-Type is not application/octet-stream
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+
+components:
+  securitySchemes:
+    HubSessionToken:
+      type: apiKey
+      in: header
+      name: X-Hi0-Session-Token
+      description: Per-boot Hub session token from HI0_HUB_SESSION_TOKEN or <baseDataDir>/hub-session.token (0600).
+    BearerAuth:
+      type: http
+      scheme: bearer
+      description: Hub session token passed as a Bearer token.
+    HubSessionCookie:
+      type: apiKey
+      in: cookie
+      name: hi0_session
+      description: HttpOnly SameSite=Strict session cookie set by the Hub.
+
+  responses:
+    BadRequest:
+      description: Invalid request parameters or payload
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+    Unauthorized:
+      description: Missing or invalid Hub session authentication
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+    NotFound:
+      description: Requested resource was not found
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+
+  schemas:
+    ApiError:
+      type: object
+      required: [ok, error]
+      properties:
+        ok: { type: boolean, const: false }
+        code: { type: string }
+        error: { type: string }
+        maxBytes: { type: integer }
+
+    ManagedSessionStatus:
+      type: string
+      enum: [idle, running, waiting_human, waiting_question, cancelled, error]
+
+    ManagedInputMode:
+      type: string
+      enum: [auto, prompt, steer, followup, ask]
+
+    ManagedTaskPriority:
+      type: string
+      enum: [URGENT, HIGH, MEDIUM, LOW]
+
+    ManagedSessionBudget:
+      type: object
+      properties:
+        maxSteps:
+          oneOf:
+            - { type: integer, minimum: 1 }
+            - { type: 'null' }
+        maxSpendUsd:
+          oneOf:
+            - { type: number, exclusiveMinimum: 0 }
+            - { type: 'null' }
+
+    ManagedSessionSummary:
+      type: object
+      required: [id, agentId, title, status, provider, model, createdAt, updatedAt]
+      properties:
+        id: { type: string }
+        agentId: { type: string }
+        title: { type: string }
+        status:
+          $ref: '#/components/schemas/ManagedSessionStatus'
+        provider: { type: string }
+        model: { type: string }
+        lastMessagePreview: { type: string }
+        stepCount: { type: integer }
+        estimatedCostUsd:
+          oneOf:
+            - { type: number }
+            - { type: 'null' }
+        budget:
+          $ref: '#/components/schemas/ManagedSessionBudget'
+        createdAt: { type: integer }
+        updatedAt: { type: integer }
+
+    ManagedSessionDetail:
+      allOf:
+        - $ref: '#/components/schemas/ManagedSessionSummary'
+        - type: object
+          required: [messages]
+          properties:
+            messages:
+              type: array
+              items:
+                type: object
+                additionalProperties: true
+
+    ManagedQueuedTask:
+      type: object
+      required: [id, title, prompt, priority, status, queuedAt, createdAt, updatedAt]
+      properties:
+        id: { type: string }
+        sessionId:
+          oneOf:
+            - { type: string }
+            - { type: 'null' }
+        scheduleId:
+          oneOf:
+            - { type: string }
+            - { type: 'null' }
+        title: { type: string }
+        prompt: { type: string }
+        priority:
+          $ref: '#/components/schemas/ManagedTaskPriority'
+        status:
+          type: string
+          enum: [queued, paused, running, completed, failed, cancelled]
+        queuedAt: { type: integer }
+        scheduledFor:
+          oneOf:
+            - { type: integer }
+            - { type: 'null' }
+        startedAt:
+          oneOf:
+            - { type: integer }
+            - { type: 'null' }
+        completedAt:
+          oneOf:
+            - { type: integer }
+            - { type: 'null' }
+        error:
+          oneOf:
+            - { type: string }
+            - { type: 'null' }
+        createdAt: { type: integer }
+        updatedAt: { type: integer }
+
+    ManagedTaskSchedule:
+      type: object
+      required: [id, title, prompt, priority, scheduleType, timezone, misfirePolicy, status, runCount, createdAt, updatedAt]
+      properties:
+        id: { type: string }
+        sessionId:
+          oneOf:
+            - { type: string }
+            - { type: 'null' }
+        title: { type: string }
+        prompt: { type: string }
+        priority:
+          $ref: '#/components/schemas/ManagedTaskPriority'
+        scheduleType: { type: string, enum: [once, cron] }
+        scheduledFor:
+          oneOf:
+            - { type: integer }
+            - { type: 'null' }
+        cronExpression:
+          oneOf:
+            - { type: string }
+            - { type: 'null' }
+        timezone: { type: string }
+        misfirePolicy: { type: string, enum: [coalesce, skip] }
+        status: { type: string, enum: [active, paused, completed, cancelled] }
+        nextRunAt:
+          oneOf:
+            - { type: integer }
+            - { type: 'null' }
+        lastRunAt:
+          oneOf:
+            - { type: integer }
+            - { type: 'null' }
+        lastQueuedTaskId:
+          oneOf:
+            - { type: string }
+            - { type: 'null' }
+        lastSessionId:
+          oneOf:
+            - { type: string }
+            - { type: 'null' }
+        runCount: { type: integer }
+        createdAt: { type: integer }
+        updatedAt: { type: integer }
+
+    ManagedQueueSnapshot:
+      type: object
+      required: [ok, tasks, schedules, runningSessionId, blockedByHumanLock]
+      properties:
+        ok: { type: boolean, const: true }
+        tasks:
+          type: array
+          items:
+            $ref: '#/components/schemas/ManagedQueuedTask'
+        schedules:
+          type: array
+          items:
+            $ref: '#/components/schemas/ManagedTaskSchedule'
+        runningSessionId:
+          oneOf:
+            - { type: string }
+            - { type: 'null' }
+        blockedByHumanLock: { type: boolean }
+
+    SpaceUploadResponse:
+      type: object
+      required: [ok, name, relPath, path, size, byteLength]
+      properties:
+        ok: { type: boolean, const: true }
+        name: { type: string }
+        relPath: { type: string }
+        path: { type: string }
+        size: { type: integer }
+        byteLength: { type: integer }

@@ -24,6 +24,7 @@ import {
   type HostMcpClientStatus,
 } from './host-mcp.js';
 import { getDefaultBaseDataDir, type VmRuntimeKind } from './platform.js';
+import { runOperationalCliCommand } from './hi0-cli-ops.js';
 import { OsUserManager } from './users.js';
 import {
   executeUninstall,
@@ -120,6 +121,11 @@ export interface Hi0CliDeps {
   appBundlePath?: string | null;
   shellPid?: number | null;
   spawnDetachedCleanupFn?: UninstallerDeps['spawnDetachedCleanupFn'];
+  stdoutWrite?: (chunk: string) => void;
+  stderrWrite?: (chunk: string) => void;
+  signal?: AbortSignal;
+  sseIdleTimeoutMs?: number;
+  sseReconnectDelayMs?: number;
 }
 
 const DEFAULT_HUB_URL = DEFAULT_HI0_HUB_URL;
@@ -1028,6 +1034,32 @@ export function formatHelpText(): string {
     `Hi0 Computer CLI v${CURRENT_HI0_VERSION}`,
     '',
     'Usage:',
+    '  Operational commands (authenticated against local Hi0 Hub):',
+    '  hi0 run <prompt> [--wait] [--title <title>] [--provider <id>] [--model <id>] [--mode <mode>] [--priority <level>] [--max-steps <n>] [--max-spend <usd>] [--timeout <ms>] [--url <hubUrl>] [--token <token>] [--json]',
+    '      Create a managed agent session and run a task (add --wait to stream until completion).',
+    '',
+    '  hi0 sessions list [--limit <n>] [--url <hubUrl>] [--token <token>] [--json]',
+    '  hi0 sessions get <sessionId> [--url <hubUrl>] [--token <token>] [--json]',
+    '  hi0 sessions cancel <sessionId> [--url <hubUrl>] [--token <token>] [--json]',
+    '      List, inspect, or cancel managed agent sessions.',
+    '',
+    '  hi0 logs [sessionId] [--follow|-f] [--after-seq <n>] [--timeout <ms>] [--url <hubUrl>] [--token <token>] [--json]',
+    '      Replay or live-stream managed agent SSE events (NDJSON with --json).',
+    '',
+    '  hi0 queue list [--url <hubUrl>] [--token <token>] [--json]',
+    '  hi0 queue add <prompt> [--title <title>] [--session <id>] [--priority <URGENT|HIGH|MEDIUM|LOW>] [--at <iso|ms>] [--paused] [--url <hubUrl>] [--token <token>] [--json]',
+    '  hi0 queue pause|resume|cancel <taskId> [--url <hubUrl>] [--token <token>] [--json]',
+    '      Inspect and manage the Hub task queue.',
+    '',
+    '  hi0 schedule list [--url <hubUrl>] [--token <token>] [--json]',
+    '  hi0 schedule add <prompt> [--cron "<expr>"] [--at <iso|ms>] [--tz <iana>] [--title <title>] [--session <id>] [--priority <level>] [--misfire <coalesce|skip>] [--paused] [--url <hubUrl>] [--token <token>] [--json]',
+    '  hi0 schedule pause|resume|cancel <scheduleId> [--url <hubUrl>] [--token <token>] [--json]',
+    '      Inspect and manage one-shot or recurring cron schedules.',
+    '',
+    '  hi0 upload <filePath> [--name <filename>] [--url <hubUrl>] [--token <token>] [--json]',
+    '      Stream a local file into the Hi0 workspace via POST /api/space/upload.',
+    '',
+    '  Setup & maintenance commands:',
     '  hi0 doctor [--url <hubUrl>] [--verbose] [--json] [--strict]',
     '      Diagnose Node.js, VM runtime, Hub health, connected MCP clients, and Agent Skill.',
     '',
@@ -1050,6 +1082,7 @@ export function formatHelpText(): string {
     '      Cleanly remove Hi0 containers, runtime images, MCP configs, skills, and app caches.',
     '      Runs in preview mode unless --yes is passed.',
     '',
+    'Auth resolution order: --token -> HI0_HUB_SESSION_TOKEN -> <dataDir>/hub-session.token (0600)',
     `Supported client IDs: ${HOST_MCP_CLIENT_IDS.join(', ')}`,
   ].join('\n');
 }
@@ -1058,6 +1091,7 @@ export interface ParsedCliArgs {
   command: string;
   positionals: string[];
   url?: string;
+  token?: string;
   clients?: string[];
   json: boolean;
   verbose: boolean;
@@ -1078,6 +1112,25 @@ export interface ParsedCliArgs {
   externalUninstall: boolean;
   privateKey?: string;
   outPath?: string;
+  wait: boolean;
+  follow: boolean;
+  afterSeq?: number;
+  name?: string;
+  title?: string;
+  provider?: string;
+  model?: string;
+  mode?: string;
+  priority?: string;
+  limit?: number;
+  sessionId?: string;
+  cron?: string;
+  scheduledFor?: string;
+  timezone?: string;
+  misfirePolicy?: string;
+  paused: boolean;
+  maxSteps?: number;
+  maxSpendUsd?: number;
+  timeoutMs?: number;
 }
 
 export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
@@ -1101,6 +1154,9 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     stopEngine: false,
     removeApp: false,
     externalUninstall: false,
+    wait: false,
+    follow: false,
+    paused: false,
   };
 
   let positionalSet = false;
@@ -1145,6 +1201,180 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     }
     if (arg === '--full') {
       result.full = true;
+      continue;
+    }
+    if (arg === '--wait') {
+      result.wait = true;
+      continue;
+    }
+    if (arg === '--follow' || arg === '-f') {
+      result.follow = true;
+      continue;
+    }
+    if (arg === '--paused') {
+      result.paused = true;
+      continue;
+    }
+    if (arg === '--token' && argv[i + 1]) {
+      result.token = argv[++i];
+      continue;
+    }
+    if (arg.startsWith('--token=')) {
+      result.token = arg.slice('--token='.length);
+      continue;
+    }
+    if (arg === '--after-seq' && argv[i + 1]) {
+      const n = Number(argv[++i]);
+      if (Number.isFinite(n) && n >= 0) result.afterSeq = Math.floor(n);
+      continue;
+    }
+    if (arg.startsWith('--after-seq=')) {
+      const n = Number(arg.slice('--after-seq='.length));
+      if (Number.isFinite(n) && n >= 0) result.afterSeq = Math.floor(n);
+      continue;
+    }
+    if (arg === '--name' && argv[i + 1]) {
+      result.name = argv[++i];
+      continue;
+    }
+    if (arg.startsWith('--name=')) {
+      result.name = arg.slice('--name='.length);
+      continue;
+    }
+    if (arg === '--title' && argv[i + 1]) {
+      result.title = argv[++i];
+      continue;
+    }
+    if (arg.startsWith('--title=')) {
+      result.title = arg.slice('--title='.length);
+      continue;
+    }
+    if (arg === '--provider' && argv[i + 1]) {
+      result.provider = argv[++i];
+      continue;
+    }
+    if (arg.startsWith('--provider=')) {
+      result.provider = arg.slice('--provider='.length);
+      continue;
+    }
+    if (arg === '--model' && argv[i + 1]) {
+      result.model = argv[++i];
+      continue;
+    }
+    if (arg.startsWith('--model=')) {
+      result.model = arg.slice('--model='.length);
+      continue;
+    }
+    if (arg === '--mode' && argv[i + 1]) {
+      result.mode = argv[++i];
+      continue;
+    }
+    if (arg.startsWith('--mode=')) {
+      result.mode = arg.slice('--mode='.length);
+      continue;
+    }
+    if (arg === '--priority' && argv[i + 1]) {
+      result.priority = argv[++i];
+      continue;
+    }
+    if (arg.startsWith('--priority=')) {
+      result.priority = arg.slice('--priority='.length);
+      continue;
+    }
+    if (arg === '--limit' && argv[i + 1]) {
+      const n = Number(argv[++i]);
+      if (Number.isFinite(n) && n > 0) result.limit = Math.floor(n);
+      continue;
+    }
+    if (arg.startsWith('--limit=')) {
+      const n = Number(arg.slice('--limit='.length));
+      if (Number.isFinite(n) && n > 0) result.limit = Math.floor(n);
+      continue;
+    }
+    if ((arg === '--session' || arg === '--session-id') && argv[i + 1]) {
+      result.sessionId = argv[++i];
+      continue;
+    }
+    if (arg.startsWith('--session=')) {
+      result.sessionId = arg.slice('--session='.length);
+      continue;
+    }
+    if (arg.startsWith('--session-id=')) {
+      result.sessionId = arg.slice('--session-id='.length);
+      continue;
+    }
+    if (arg === '--cron' && argv[i + 1]) {
+      result.cron = argv[++i];
+      continue;
+    }
+    if (arg.startsWith('--cron=')) {
+      result.cron = arg.slice('--cron='.length);
+      continue;
+    }
+    if ((arg === '--at' || arg === '--scheduled-for') && argv[i + 1]) {
+      result.scheduledFor = argv[++i];
+      continue;
+    }
+    if (arg.startsWith('--at=')) {
+      result.scheduledFor = arg.slice('--at='.length);
+      continue;
+    }
+    if (arg.startsWith('--scheduled-for=')) {
+      result.scheduledFor = arg.slice('--scheduled-for='.length);
+      continue;
+    }
+    if ((arg === '--tz' || arg === '--timezone') && argv[i + 1]) {
+      result.timezone = argv[++i];
+      continue;
+    }
+    if (arg.startsWith('--tz=')) {
+      result.timezone = arg.slice('--tz='.length);
+      continue;
+    }
+    if (arg.startsWith('--timezone=')) {
+      result.timezone = arg.slice('--timezone='.length);
+      continue;
+    }
+    if ((arg === '--misfire' || arg === '--misfire-policy') && argv[i + 1]) {
+      result.misfirePolicy = argv[++i];
+      continue;
+    }
+    if (arg.startsWith('--misfire=')) {
+      result.misfirePolicy = arg.slice('--misfire='.length);
+      continue;
+    }
+    if (arg.startsWith('--misfire-policy=')) {
+      result.misfirePolicy = arg.slice('--misfire-policy='.length);
+      continue;
+    }
+    if (arg === '--max-steps' && argv[i + 1]) {
+      const n = Number(argv[++i]);
+      if (Number.isFinite(n) && n > 0) result.maxSteps = Math.floor(n);
+      continue;
+    }
+    if (arg.startsWith('--max-steps=')) {
+      const n = Number(arg.slice('--max-steps='.length));
+      if (Number.isFinite(n) && n > 0) result.maxSteps = Math.floor(n);
+      continue;
+    }
+    if (arg === '--max-spend' && argv[i + 1]) {
+      const n = Number(argv[++i]);
+      if (Number.isFinite(n) && n > 0) result.maxSpendUsd = n;
+      continue;
+    }
+    if (arg.startsWith('--max-spend=')) {
+      const n = Number(arg.slice('--max-spend='.length));
+      if (Number.isFinite(n) && n > 0) result.maxSpendUsd = n;
+      continue;
+    }
+    if (arg === '--timeout' && argv[i + 1]) {
+      const n = Number(argv[++i]);
+      if (Number.isFinite(n) && n > 0) result.timeoutMs = Math.floor(n);
+      continue;
+    }
+    if (arg.startsWith('--timeout=')) {
+      const n = Number(arg.slice('--timeout='.length));
+      if (Number.isFinite(n) && n > 0) result.timeoutMs = Math.floor(n);
       continue;
     }
     if (arg === '--private-key' && argv[i + 1]) {
@@ -1244,6 +1474,23 @@ export async function runCli(
   }
   if (parsed.command === 'help') {
     return { exitCode: 0, stdout: `${formatHelpText()}\n`, stderr: '' };
+  }
+
+  const operationalResult = await runOperationalCliCommand(parsed, {
+    platform: mergedDeps.platform,
+    homeDir: mergedDeps.homeDir,
+    env: mergedDeps.env,
+    hubUrl: normalizeHubUrl(mergedDeps.hubUrl ?? mergedDeps.env?.HI0_HUB_URL ?? process.env.HI0_HUB_URL),
+    baseDataDir: mergedDeps.baseDataDir,
+    fetchFn: mergedDeps.fetchFn,
+    stdoutWrite: mergedDeps.stdoutWrite,
+    stderrWrite: mergedDeps.stderrWrite,
+    signal: mergedDeps.signal,
+    sseIdleTimeoutMs: mergedDeps.sseIdleTimeoutMs,
+    sseReconnectDelayMs: mergedDeps.sseReconnectDelayMs,
+  });
+  if (operationalResult !== null) {
+    return operationalResult;
   }
 
   if (parsed.command === 'doctor' || parsed.command === 'status') {
@@ -1440,13 +1687,32 @@ const isMainModule =
   resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
 
 if (isMainModule) {
-  runCli(process.argv.slice(2))
+  const abortController = new AbortController();
+  const onSigint = () => {
+    abortController.abort();
+  };
+  process.on('SIGINT', onSigint);
+  process.on('SIGTERM', onSigint);
+
+  runCli(process.argv.slice(2), {
+    stdoutWrite: (chunk) => {
+      process.stdout.write(chunk);
+    },
+    stderrWrite: (chunk) => {
+      process.stderr.write(chunk);
+    },
+    signal: abortController.signal,
+  })
     .then(({ exitCode, stdout, stderr }) => {
+      process.off('SIGINT', onSigint);
+      process.off('SIGTERM', onSigint);
       if (stdout) process.stdout.write(stdout);
       if (stderr) process.stderr.write(stderr);
       process.exitCode = exitCode;
     })
     .catch((err) => {
+      process.off('SIGINT', onSigint);
+      process.off('SIGTERM', onSigint);
       process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
       process.exitCode = 1;
     });
