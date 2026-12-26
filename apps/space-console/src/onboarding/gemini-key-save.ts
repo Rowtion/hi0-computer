@@ -1,3 +1,6 @@
+import type { ManagedModelInfo } from '../managed-agent/types';
+import { resolveGeminiModelFromDiscovered } from './gemini-model-resolver';
+
 interface OnboardingGeminiKeySaveResponse {
   ok: boolean;
   json: () => Promise<unknown>;
@@ -15,6 +18,29 @@ type OnboardingGeminiKeyFetch = (
 type OnboardingGeminiKeySaveResult =
   | { ok: true }
   | { ok: false; error: string };
+
+interface DirectWakeModelProbeResult {
+  ok: boolean;
+  models: readonly Pick<ManagedModelInfo, 'id'>[];
+}
+
+interface RunDirectWakeWithGeminiActivationOptions {
+  silent: boolean;
+  reconfigureMode: boolean;
+  geminiVoiceAlreadyReady: boolean;
+  activeProviderConfigured: boolean;
+  onPrepareVoiceBootstrap?: (opts?: { silent?: boolean }) => void;
+  onCancelVoiceBootstrapPrep?: () => void;
+  onStartSaving: () => void;
+  onFinishSaving: () => void;
+  onError: (error: string, code?: string | null) => void;
+  fetchModels: () => Promise<DirectWakeModelProbeResult>;
+  fetchFn: OnboardingGeminiKeyFetch;
+  fallbackError: string;
+  networkError: string;
+  onActivated: (resolvedModel: string) => Promise<void> | void;
+  onProceed: () => void;
+}
 
 /**
  * Activates Gemini with the resolved model during Act 0 onboarding via a single
@@ -49,4 +75,77 @@ export async function saveOnboardingGeminiKey(
     };
   }
   return { ok: true };
+}
+
+/**
+ * Runs the Act 0 direct-wake flow when Gemini is already present in the vault.
+ * If the active managed provider is already configured, proceeds immediately
+ * without overwriting `active_provider`. Otherwise, unlocks audio/mic
+ * synchronously before the first await, discovers a public-compatible Gemini
+ * model using the Hub's stored key (never sending a raw `apiKey`), activates
+ * Gemini, refreshes state, and proceeds to wake or desktop.
+ */
+export async function runDirectWakeWithGeminiActivation(
+  options: RunDirectWakeWithGeminiActivationOptions,
+): Promise<boolean> {
+  const {
+    silent,
+    reconfigureMode,
+    geminiVoiceAlreadyReady,
+    activeProviderConfigured,
+    onPrepareVoiceBootstrap,
+    onCancelVoiceBootstrapPrep,
+    onStartSaving,
+    onFinishSaving,
+    onError,
+    fetchModels,
+    fetchFn,
+    fallbackError,
+    networkError,
+    onActivated,
+    onProceed,
+  } = options;
+
+  if (!geminiVoiceAlreadyReady || activeProviderConfigured) {
+    onProceed();
+    return true;
+  }
+
+  // Synchronously unlock WebAudio & kick off mic prewarm inside the live user click gesture BEFORE any await!
+  if (!reconfigureMode) {
+    onPrepareVoiceBootstrap?.({ silent });
+  }
+
+  onStartSaving();
+  try {
+    const probeRes = await fetchModels();
+    const { model: resolvedModel } = resolveGeminiModelFromDiscovered(
+      probeRes.ok ? probeRes.models : [],
+    );
+
+    const saveResult = await saveOnboardingGeminiKey(
+      resolvedModel,
+      fetchFn,
+      fallbackError,
+    );
+    if (!saveResult.ok) {
+      if (!reconfigureMode) {
+        onCancelVoiceBootstrapPrep?.();
+      }
+      onError(saveResult.error, null);
+      return false;
+    }
+
+    await onActivated(resolvedModel);
+    onProceed();
+    return true;
+  } catch {
+    if (!reconfigureMode) {
+      onCancelVoiceBootstrapPrep?.();
+    }
+    onError(networkError, 'NETWORK_ERROR');
+    return false;
+  } finally {
+    onFinishSaving();
+  }
 }
