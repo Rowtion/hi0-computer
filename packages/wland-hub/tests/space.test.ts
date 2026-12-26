@@ -873,3 +873,213 @@ test(
     }
   }),
 );
+
+test(
+  'SpaceConfigManager.updateLinkedFolder updates readOnly in place without losing metadata',
+  withTempDir((dir) => {
+    const baseDataDir = join(dir, 'app-support');
+    const spaceDir = join(dir, 'workspace');
+    const sharedDir = join(dir, 'api-service');
+    mkdirSync(sharedDir, { recursive: true });
+
+    const mgr = new SpaceConfigManager(baseDataDir);
+    mgr.selectSpace(spaceDir);
+    const added = mgr.addLinkedFolder(sharedDir, {
+      name: 'api-service',
+      readOnly: false,
+      addedBy: 'Claude Code',
+    });
+    assert.ok(added.folder);
+    const original = added.folder;
+
+    // Toggle false -> true
+    const toRo = mgr.updateLinkedFolder(original.id, { readOnly: true });
+    assert.equal(toRo.changed, true);
+    assert.ok(toRo.folder);
+    assert.equal(toRo.folder.id, original.id);
+    assert.equal(toRo.folder.mountName, original.mountName);
+    assert.equal(toRo.folder.name, original.name);
+    assert.equal(toRo.folder.addedAt, original.addedAt);
+    assert.equal(toRo.folder.addedBy, 'Claude Code');
+    assert.equal(toRo.folder.readOnly, true);
+    assert.equal(toRo.state.linkedFolders.length, 1);
+
+    // No-op update when readOnly is already true
+    const noop = mgr.updateLinkedFolder(original.id, { readOnly: true });
+    assert.equal(noop.changed, false);
+    assert.equal(noop.folder?.readOnly, true);
+
+    // Toggle true -> false
+    const toRw = mgr.updateLinkedFolder(original.id, { readOnly: false });
+    assert.equal(toRw.changed, true);
+    assert.ok(toRw.folder);
+    assert.equal(toRw.folder.id, original.id);
+    assert.equal(toRw.folder.mountName, original.mountName);
+    assert.equal(toRw.folder.addedAt, original.addedAt);
+    assert.equal(toRw.folder.addedBy, 'Claude Code');
+    assert.equal(toRw.folder.readOnly, undefined);
+
+    // Verify persisted in space.json without duplicates
+    const reloaded = new SpaceConfigManager(baseDataDir).getState();
+    assert.equal(reloaded.linkedFolders.length, 1);
+    assert.equal(reloaded.linkedFolders[0].id, original.id);
+    assert.equal(reloaded.linkedFolders[0].addedAt, original.addedAt);
+    assert.equal(reloaded.linkedFolders[0].readOnly, undefined);
+
+    // Unknown id returns folder: null
+    const missing = mgr.updateLinkedFolder('does-not-exist', { readOnly: true });
+    assert.equal(missing.folder, null);
+    assert.equal(missing.changed, false);
+  }),
+);
+
+test(
+  'hub PATCH /api/space/linked-folders/:id toggles readOnly, syncs VM, and validates input',
+  withTempDir(async (dir) => {
+    const baseDataDir = join(dir, 'app-support');
+    const agentDir = join(baseDataDir, 'agent');
+    const spaceDir = join(dir, 'workspace');
+    const hostProjectDir = join(dir, 'design-system');
+    mkdirSync(hostProjectDir, { recursive: true });
+
+    const spaceConfig = new SpaceConfigManager(baseDataDir);
+    spaceConfig.selectSpace(spaceDir);
+
+    const vmLinkedSnapshots: Array<Array<{ id: string; readOnly?: boolean }>> = [];
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir,
+      spaceConfig,
+      agentDir,
+      workspaceDir: spaceDir,
+      initialControlState: 'AGENT_CONTROL',
+      vm: {
+        status: async () => ({
+          runtime: 'apple-container',
+          vmName: 'hi0-computer',
+          image: 'hi0-runtime:v1',
+          vmRunning: true,
+          waylandReady: true,
+          workspaceDir: spaceDir,
+          apps: [],
+        }),
+        ensureRunning: async () => {
+          throw new Error('unused');
+        },
+        launchApp: async () => ({ ok: true }),
+        reset: async () => {
+          throw new Error('unused');
+        },
+        setLinkedFolders: async (folders) => {
+          vmLinkedSnapshots.push(folders.map((f) => ({ id: f.id, readOnly: f.readOnly })));
+          return { changed: true, recreated: true };
+        },
+      },
+    });
+
+    try {
+      const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
+
+      // 1. Mount folder as read-only via POST
+      const postRes = await fetch(`${hub.url}/api/space/linked-folders`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        body: JSON.stringify({
+          hostPath: hostProjectDir,
+          name: 'design-system',
+          readOnly: true,
+        }),
+      });
+      assert.equal(postRes.status, 200);
+      const postBody = (await postRes.json()) as {
+        ok: boolean;
+        reloaded: boolean;
+        folder: { id: string; mountName: string; readOnly?: boolean; addedAt: string };
+        linkedFolders: Array<{ id: string; readOnly?: boolean }>;
+      };
+      assert.equal(postBody.ok, true);
+      assert.equal(postBody.reloaded, true);
+      assert.equal(postBody.folder.readOnly, true);
+      assert.equal(postBody.linkedFolders.length, 1);
+
+      // 2. PATCH with missing boolean -> 400
+      const badPatchRes = await fetch(
+        `${hub.url}/api/space/linked-folders/${encodeURIComponent(postBody.folder.id)}`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
+          body: JSON.stringify({}),
+        },
+      );
+      assert.equal(badPatchRes.status, 400);
+
+      // 3. PATCH unknown id -> 404
+      const notFoundPatchRes = await fetch(`${hub.url}/api/space/linked-folders/unknown-folder`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        body: JSON.stringify({ readOnly: false }),
+      });
+      assert.equal(notFoundPatchRes.status, 404);
+
+      // 4. PATCH valid id readOnly: false -> updates in place and reloads VM
+      const patchRes = await fetch(
+        `${hub.url}/api/space/linked-folders/${encodeURIComponent(postBody.folder.id)}`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
+          body: JSON.stringify({ readOnly: false }),
+        },
+      );
+      assert.equal(patchRes.status, 200);
+      const patchBody = (await patchRes.json()) as {
+        ok: boolean;
+        changed: boolean;
+        reloaded: boolean;
+        folder: { id: string; mountName: string; readOnly?: boolean; addedAt: string };
+        linkedFolders: Array<{ id: string; readOnly?: boolean }>;
+      };
+      assert.equal(patchBody.ok, true);
+      assert.equal(patchBody.changed, true);
+      assert.equal(patchBody.reloaded, true);
+      assert.equal(patchBody.folder.id, postBody.folder.id);
+      assert.equal(patchBody.folder.mountName, postBody.folder.mountName);
+      assert.equal(patchBody.folder.addedAt, postBody.folder.addedAt);
+      assert.equal(patchBody.folder.readOnly, undefined);
+      assert.equal(patchBody.linkedFolders.length, 1);
+
+      // 5. GET reflects updated entry
+      const getRes = await fetch(`${hub.url}/api/space/linked-folders`, { headers: authHeaders });
+      assert.equal(getRes.status, 200);
+      const getBody = (await getRes.json()) as {
+        ok: boolean;
+        linkedFolders: Array<{ id: string; readOnly?: boolean }>;
+      };
+      assert.equal(getBody.linkedFolders.length, 1);
+      assert.equal(getBody.linkedFolders[0].readOnly, undefined);
+
+      // 6. DELETE removes folder and syncs VM
+      const delRes = await fetch(
+        `${hub.url}/api/space/linked-folders/${encodeURIComponent(postBody.folder.id)}`,
+        { method: 'DELETE', headers: authHeaders },
+      );
+      assert.equal(delRes.status, 200);
+      const delBody = (await delRes.json()) as {
+        ok: boolean;
+        reloaded: boolean;
+        linkedFolders: unknown[];
+      };
+      assert.equal(delBody.ok, true);
+      assert.equal(delBody.reloaded, true);
+      assert.equal(delBody.linkedFolders.length, 0);
+
+      assert.deepEqual(vmLinkedSnapshots, [
+        [{ id: 'design-system', readOnly: true }],
+        [{ id: 'design-system', readOnly: undefined }],
+        [],
+      ]);
+    } finally {
+      await hub.close();
+    }
+  }),
+);
+

@@ -1798,6 +1798,55 @@ export class SpaceConfigManager {
     };
   }
 
+  updateLinkedFolder(
+    idOrHostPath: string,
+    patch: { readOnly?: boolean },
+  ): {
+    state: SpaceState;
+    folder: LinkedHostFolder | null;
+    changed: boolean;
+  } {
+    const prev = this.getState();
+    const needle = idOrHostPath.trim();
+    const resolvedNeedle = needle ? resolve(expandUserPath(needle)) : '';
+    const idx = prev.linkedFolders.findIndex(
+      (f) => f.id === needle || f.mountName === needle || f.hostPath === resolvedNeedle,
+    );
+    if (idx < 0) {
+      return { state: prev, folder: null, changed: false };
+    }
+    const existing = prev.linkedFolders[idx];
+    const nextReadOnly =
+      typeof patch.readOnly === 'boolean' ? patch.readOnly : Boolean(existing.readOnly);
+    const changed = Boolean(existing.readOnly) !== nextReadOnly;
+    if (!changed) {
+      return { state: prev, folder: existing, changed: false };
+    }
+    const updated: LinkedHostFolder = {
+      id: existing.id,
+      name: existing.name,
+      hostPath: existing.hostPath,
+      mountName: existing.mountName,
+      ...(nextReadOnly ? { readOnly: true } : {}),
+      addedAt: existing.addedAt,
+      ...(existing.addedBy ? { addedBy: existing.addedBy } : {}),
+    };
+    const nextLinked = prev.linkedFolders.map((f, i) => (i === idx ? updated : f));
+    this.writeState({
+      initialized: prev.initialized,
+      spaceDir: prev.spaceDir,
+      linkedFolders: nextLinked,
+      ...(prev.voiceBootstrapCompletedAt !== undefined
+        ? { voiceBootstrapCompletedAt: prev.voiceBootstrapCompletedAt }
+        : {}),
+    });
+    return {
+      state: { ...prev, linkedFolders: nextLinked },
+      folder: updated,
+      changed: true,
+    };
+  }
+
   removeLinkedFolder(idOrHostPath: string): {
     state: SpaceState;
     removed: LinkedHostFolder | null;
