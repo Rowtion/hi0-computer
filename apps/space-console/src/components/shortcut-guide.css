@@ -1,0 +1,191 @@
+/* Hi0 Space Console — Keyboard Shortcuts Guide & Settings Catalog */
+
+.hi0-shortcut-guide-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-overlay-shortcut-guide, 4530);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-4);
+  background: color-mix(in srgb, var(--hi0-canvas) 62%, transparent);
+}
+
+.hi0-shortcut-guide {
+  width: min(600px, calc(100vw - 32px));
+  max-height: min(640px, calc(100vh - 80px));
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: var(--radius-lg);
+  background: var(--hi0-card);
+  border: 1px solid var(--hi0-border-strong);
+  box-shadow: var(--hi0-shadow-float);
+  color: var(--hi0-ink);
+  font-family: var(--font-ui);
+}
+
+.hi0-shortcut-guide:focus {
+  outline: none;
+}
+
+.hi0-shortcut-guide__header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-4) var(--space-5);
+  border-bottom: 1px solid var(--hi0-border-subtle);
+}
+
+.hi0-shortcut-guide__heading {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.hi0-shortcut-guide__title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: var(--text-title);
+  font-weight: 600;
+  line-height: var(--leading-tight);
+  color: var(--hi0-ink-strong);
+}
+
+.hi0-shortcut-guide__subtitle {
+  margin: 0;
+  font-size: var(--text-caption);
+  color: var(--hi0-ink-secondary);
+}
+
+.hi0-shortcut-guide__close {
+  min-width: 28px;
+  min-height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--hi0-ink-secondary);
+  cursor: pointer;
+}
+
+.hi0-shortcut-guide__close:hover {
+  background: var(--hi0-control-hover);
+  color: var(--hi0-ink-strong);
+}
+
+.hi0-shortcut-guide__close:focus-visible {
+  outline: var(--hi0-focus-ring-width) solid var(--hi0-focus-ring);
+  outline-offset: 2px;
+}
+
+.hi0-shortcut-guide__body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--space-4) var(--space-5);
+}
+
+.hi0-shortcut-guide__footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-5);
+  background: var(--hi0-sunken);
+  border-top: 1px solid var(--hi0-border-subtle);
+  font-size: var(--text-caption);
+  color: var(--hi0-ink-tertiary);
+}
+
+.hi0-shortcut-guide__footer-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.hi0-shortcut-catalog {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+}
+
+.hi0-shortcut-catalog__group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.hi0-shortcut-catalog__heading {
+  margin: 0;
+  font-size: var(--text-eyebrow);
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--hi0-ink-tertiary);
+}
+
+.hi0-shortcut-catalog__list {
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--radius-md);
+  background: var(--hi0-sunken);
+  border: 1px solid var(--hi0-border-subtle);
+  overflow: hidden;
+}
+
+.hi0-shortcut-catalog__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  min-height: 40px;
+}
+
+.hi0-shortcut-catalog__row + .hi0-shortcut-catalog__row {
+  border-top: 1px solid var(--hi0-border-subtle);
+}
+
+.hi0-shortcut-catalog__label {
+  font-size: var(--text-small);
+  color: var(--hi0-ink);
+}
+
+.hi0-shortcut-catalog__keys {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-shrink: 0;
+}
+
+.hi0-shortcut-catalog__combo {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.hi0-shortcut-catalog__or {
+  font-size: var(--text-eyebrow);
+  color: var(--hi0-ink-tertiary);
+}
+
+.hi0-shortcut-catalog__kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  height: 24px;
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-xs);
+  background: var(--hi0-card);
+  border: 1px solid var(--hi0-border);
+  font-family: var(--font-mono);
+  font-size: var(--text-eyebrow);
+  font-weight: 500;
+  line-height: 1;
+  color: var(--hi0-ink-strong);
+}

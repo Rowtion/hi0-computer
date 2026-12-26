@@ -618,5 +618,8 @@
   "settings.diagnostics.check.agentSkill.pass": "已安装并就绪",
   "settings.diagnostics.check.agentSkill.warnPartial": "部分 AI 应用已安装，其余仍缺失",
   "settings.diagnostics.check.agentSkill.warnMissing": "尚未安装",
-  "settings.diagnostics.check.agentSkill.advice": "前往「AI 应用与连接」连接 AI 应用时将自动安装技能包。"
+  "settings.diagnostics.check.agentSkill.advice": "前往「AI 应用与连接」连接 AI 应用时将自动安装技能包。",
+  "settings.route.generalShortcuts": "键盘快捷键",
+  "settings.general.shortcutsTitle": "键盘快捷键",
+  "settings.general.shortcutsDesc": "命令面板、窗口吸附与空间导航快捷键一览"
 }

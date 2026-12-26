@@ -33,6 +33,7 @@ import {
   useLiveAnnouncer,
 } from '../ui';
 import { Hi0ComputerMark } from '../components/Hi0BootLogo';
+import { ShortcutCatalogList } from '../components/ShortcutGuideModal';
 import { SurfaceErrorBoundary } from '../components/SurfaceErrorBoundary';
 import { RollingNumber } from '../agent-island';
 import { useActionFeedback } from '../lib/action-feedback';
@@ -131,6 +132,7 @@ const ROUTE_TITLE_KEYS: Record<SettingsRouteId, MessageKey> = {
   'general/diagnostics': 'settings.route.generalDiagnostics',
   'general/licenses': 'settings.route.generalLicenses',
   'general/maintenance': 'settings.route.generalMaintenance',
+  'general/shortcuts': 'settings.route.generalShortcuts',
   appearance: 'settings.route.appearance',
   voice: 'settings.route.voice',
   agent: 'settings.route.agent',
@@ -1245,6 +1247,24 @@ export function SettingsModal({
                         </span>
                       </button>
 
+                      <ChromeButton
+                        className="hi0-macset__row hi0-macset__row--drill"
+                        data-route-link="general/shortcuts"
+                        onClick={() => navigate('general/shortcuts')}
+                      >
+                        <span className="hi0-macset__row-text">
+                          <span className="hi0-macset__row-title">
+                            {t('settings.general.shortcutsTitle')}
+                          </span>
+                          <span className="hi0-macset__row-sub">
+                            {t('settings.general.shortcutsDesc')}
+                          </span>
+                        </span>
+                        <span className="hi0-macset__row-right">
+                          <ChevronRight size={14} aria-hidden="true" />
+                        </span>
+                      </ChromeButton>
+
                       <button
                         type="button"
                         className="hi0-macset__row hi0-macset__row--drill"
@@ -1276,6 +1296,13 @@ export function SettingsModal({
                     restarting={restarting}
                     onRestartVm={onRestartVm}
                   />
+                ) : null}
+
+                {/* General -> Keyboard Shortcuts */}
+                {currentRoute === 'general/shortcuts' ? (
+                  <section className="hi0-macset__section" data-section="general-shortcuts">
+                    <ShortcutCatalogList />
+                  </section>
                 ) : null}
 
                 {/* General -> Reset & Maintenance */}

@@ -465,6 +465,7 @@ test('SETTINGS_ROUTES and SETTINGS_OPEN_TARGETS define the shared active Setting
     'general/diagnostics',
     'general/licenses',
     'general/maintenance',
+    'general/shortcuts',
     'appearance',
     'voice',
     'connectors',

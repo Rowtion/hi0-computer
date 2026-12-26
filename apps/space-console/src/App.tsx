@@ -158,6 +158,18 @@ const Hi0Onboarding = lazyWithReload(() =>
 const SpaceQuickLookOverlay = lazyWithReload(() =>
   import('./components/SpaceQuickLookOverlay').then((m) => ({ default: m.SpaceQuickLookOverlay })),
 );
+const CommandPalette = lazyWithReload(() =>
+  import('./components/CommandPalette').then((m) => ({ default: m.CommandPalette })),
+);
+const ShortcutGuideModal = lazyWithReload(() =>
+  import('./components/ShortcutGuideModal').then((m) => ({ default: m.ShortcutGuideModal })),
+);
+import {
+  getKeybinding,
+  matchesKeybinding,
+  shouldSuppressGlobalShortcut,
+  type KeybindingId,
+} from './lib/keybindings';
 import type { Hi0UpdateInfo } from './lib/use-in-app-updater';
 import {
   openInFinder,
@@ -753,6 +765,8 @@ export function App() {
   const [fsBarPeek, setFsBarPeek] = useState(false);
   const dockNavRef = useRef<HTMLElement>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [shortcutGuideOpen, setShortcutGuideOpen] = useState(false);
   const [settingsRequestedRoute, setSettingsRequestedRoute] = useState<{
     route: SettingsRouteId;
     seq: number;
@@ -1670,16 +1684,47 @@ export function App() {
         if (settingsOpen) return;
         ev.preventDefault();
         setLauncherOpen((prev) => !prev);
+        return;
+      }
+
+      if (embedMode) return;
+
+      if (
+        shouldSuppressGlobalShortcut({
+          event: ev,
+          activeElement: typeof document !== 'undefined' ? document.activeElement : null,
+          controlState,
+          interactionBlocked: launcherInteractionBlocked,
+        })
+      ) {
+        return;
+      }
+
+      if (matchesKeybinding(ev, 'command-palette')) {
+        ev.preventDefault();
+        setShortcutGuideOpen(false);
+        setCommandPaletteOpen((prev) => !prev);
+        return;
+      }
+
+      if (matchesKeybinding(ev, 'shortcut-guide')) {
+        ev.preventDefault();
+        setCommandPaletteOpen(false);
+        setShortcutGuideOpen((prev) => !prev);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [launcherInteractionBlocked, embedMode, settingsOpen]);
+  }, [controlState, launcherInteractionBlocked, embedMode, settingsOpen]);
 
   useEffect(() => {
-    if (controlState !== 'AGENT_CONTROL') return;
-    setLauncherOpen(false);
-    setContextMenu(null);
+    if (controlState !== 'AGENT_CONTROL' && controlState !== 'AWAITING_HUMAN') return;
+    setCommandPaletteOpen(false);
+    setShortcutGuideOpen(false);
+    if (controlState === 'AGENT_CONTROL') {
+      setLauncherOpen(false);
+      setContextMenu(null);
+    }
   }, [controlState]);
 
   const handoffVisible = controlState === 'AWAITING_HUMAN';
@@ -4901,6 +4946,69 @@ export function App() {
           </Suspense>
         ) : null}
       </SurfaceErrorBoundary>
+
+      {/* Command Palette (Cmd/Ctrl+Shift+P, Cmd/Ctrl+P in desktop mode) */}
+      {!embedMode && commandPaletteOpen ? (
+        <SurfaceErrorBoundary
+          surfaceName={t('commandPalette.dialogAria')}
+          presentation="overlay"
+          onClose={() => setCommandPaletteOpen(false)}
+        >
+          <Suspense fallback={<ModalSuspenseFallback />}>
+            <CommandPalette
+              open={commandPaletteOpen}
+              onClose={() => setCommandPaletteOpen(false)}
+              apps={apps}
+              vmLifecycleState={hubStatus.vmLifecycleState}
+              pausing={pausing}
+              resuming={resuming}
+              restarting={restarting}
+              onLaunchApp={(app) => handleDockAppClick(app)}
+              onOpenSettings={(route) => openSettingsAt(route)}
+              onOpenShortcutGuide={() => setShortcutGuideOpen(true)}
+              onOpenSpiritOrb={() => requestOrbStage('capsule')}
+              onPauseVm={() => void handlePauseVm()}
+              onResumeVm={() => void handleResumeVm()}
+              onRestartVm={() => void handleRestartVm()}
+              onResetVm={() => openSettingsAt('general/maintenance')}
+              onDispatchKeybinding={(id: KeybindingId) => {
+                const entry = getKeybinding(id);
+                requestAnimationFrame(() => {
+                  window.dispatchEvent(
+                    new KeyboardEvent('keydown', {
+                      key: entry.combo.key,
+                      code: entry.combo.code,
+                      altKey: Boolean(entry.combo.alt),
+                      shiftKey: Boolean(entry.combo.shift),
+                      ctrlKey: Boolean(entry.combo.ctrl),
+                      metaKey: Boolean(entry.combo.meta),
+                      bubbles: true,
+                      cancelable: true,
+                    }),
+                  );
+                });
+              }}
+            />
+          </Suspense>
+        </SurfaceErrorBoundary>
+      ) : null}
+
+      {/* Keyboard Shortcuts Guide Overlay (Cmd/Ctrl+/ or ?) */}
+      {!embedMode && shortcutGuideOpen ? (
+        <SurfaceErrorBoundary
+          surfaceName={t('shortcutGuide.dialogAria')}
+          presentation="overlay"
+          onClose={() => setShortcutGuideOpen(false)}
+        >
+          <Suspense fallback={<ModalSuspenseFallback />}>
+            <ShortcutGuideModal
+              open={shortcutGuideOpen}
+              onClose={() => setShortcutGuideOpen(false)}
+              onOpenSettingsShortcuts={() => openSettingsAt('general/shortcuts')}
+            />
+          </Suspense>
+        </SurfaceErrorBoundary>
+      ) : null}
 
       {/* System Settings Window (General + Appearance & Wallpaper + AI Apps + Resources & Network) */}
       {settingsOpen ? (

@@ -4,6 +4,7 @@ export const SETTINGS_ROUTES = [
   'general/diagnostics',
   'general/licenses',
   'general/maintenance',
+  'general/shortcuts',
   'appearance',
   'voice',
   'connectors',
