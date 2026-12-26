@@ -532,6 +532,7 @@ export class ManagedDuplexSidecar {
   private idleReclaimTimer: ReturnType<typeof setTimeout> | null = null;
   private latestConfig: ManagedResolvedProviderConfig | null = null;
   private agentLock: Promise<void> = Promise.resolve();
+  private invocationSeq = 0;
   private closed = false;
   private audioTransport: ManagedDuplexAudioTransport | null;
   private readonly unsubscribeOAuth?: () => void;
@@ -581,6 +582,11 @@ export class ManagedDuplexSidecar {
 
   attachAudioTransport(transport: ManagedDuplexAudioTransport | null): void {
     this.audioTransport = transport;
+  }
+
+  private nextInvocationKey(kind: 'ask' | 'ui'): string {
+    this.invocationSeq += 1;
+    return `${kind}:${this.invocationSeq}`;
   }
 
   private capabilityKey(providerId: ManagedProviderId, model: string): string {
@@ -880,6 +886,7 @@ export class ManagedDuplexSidecar {
 
     const startedAt = Date.now();
     const queryId = input.queryId?.trim() || `ask_${randomUUID().replace(/-/g, '')}`;
+    const invocationKey = this.nextInvocationKey('ask');
     const abortController = new AbortController();
     const onParentAbort = () => abortController.abort();
     if (input.signal) {
@@ -889,7 +896,7 @@ export class ManagedDuplexSidecar {
         input.signal.addEventListener('abort', onParentAbort, { once: true });
       }
     }
-    this.activeQueries.set(queryId, abortController);
+    this.activeQueries.set(invocationKey, abortController);
 
     let emittedStarted = false;
     let emittedCompleted = false;
@@ -999,7 +1006,7 @@ export class ManagedDuplexSidecar {
 
         try {
           if (isNativeGoogle) {
-            this.activeGoogleWireModels.set(queryId, {
+            this.activeGoogleWireModels.set(invocationKey, {
               model: activeModel,
               startedAt: Date.now(),
             });
@@ -1147,8 +1154,8 @@ export class ManagedDuplexSidecar {
       if (acquiredAgent) {
         this.releaseAgent(acquiredAgent);
       }
-      this.activeGoogleWireModels.delete(queryId);
-      this.activeQueries.delete(queryId);
+      this.activeGoogleWireModels.delete(invocationKey);
+      this.activeQueries.delete(invocationKey);
       if (input.signal) {
         input.signal.removeEventListener('abort', onParentAbort);
       }
@@ -1173,6 +1180,7 @@ export class ManagedDuplexSidecar {
 
     const startedAt = Date.now();
     const outputId = input.outputId?.trim() || `iui_${randomUUID().slice(0, 8)}`;
+    const invocationKey = this.nextInvocationKey('ui');
     const abortController = new AbortController();
     const onParentAbort = () => abortController.abort();
     if (input.signal) {
@@ -1182,7 +1190,7 @@ export class ManagedDuplexSidecar {
         input.signal.addEventListener('abort', onParentAbort, { once: true });
       }
     }
-    this.activeQueries.set(outputId, abortController);
+    this.activeQueries.set(invocationKey, abortController);
     let acquiredAgent: FxAgent | null = null;
 
     try {
@@ -1207,8 +1215,14 @@ export class ManagedDuplexSidecar {
 
       const sidecarAgent = await this.ensureSidecarAgent(config);
       acquiredAgent = sidecarAgent;
+      if (this.closed) {
+        throw new Error('ManagedDuplexSidecar is closed.');
+      }
+      if (abortController.signal.aborted) {
+        throw new Error('Intelligent UI synthesis cancelled.');
+      }
       const synthesisMode = inferIntelligentUiSynthesisMode(input);
-      if (synthesisMode === 'app' && !this.closed && !abortController.signal.aborted) {
+      if (synthesisMode === 'app') {
         warmSmokeTestWorkerPool();
       }
       const synthesisInstructions =
@@ -1283,7 +1297,7 @@ export class ManagedDuplexSidecar {
 
         try {
           if (isNativeGoogle) {
-            this.activeGoogleWireModels.set(outputId, {
+            this.activeGoogleWireModels.set(invocationKey, {
               model: activeModel,
               startedAt: Date.now(),
             });
@@ -1508,8 +1522,8 @@ export class ManagedDuplexSidecar {
       if (acquiredAgent) {
         this.releaseAgent(acquiredAgent);
       }
-      this.activeGoogleWireModels.delete(outputId);
-      this.activeQueries.delete(outputId);
+      this.activeGoogleWireModels.delete(invocationKey);
+      this.activeQueries.delete(invocationKey);
       if (input.signal) {
         input.signal.removeEventListener('abort', onParentAbort);
       }
@@ -1525,6 +1539,7 @@ export class ManagedDuplexSidecar {
       ctrl.abort();
     }
     this.activeQueries.clear();
+    this.activeGoogleWireModels.clear();
 
     await this.runWithAgentLock(async () => {
       if (this.audioTransport) {
