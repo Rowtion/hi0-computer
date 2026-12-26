@@ -288,48 +288,6 @@ if (-not (Test-Path $UpdaterExe)) {
   throw "Expected built updater binary not found at $UpdaterExe"
 }
 
-function Invoke-AuthenticodeSign {
-  param(
-    [Parameter(Mandatory = $true)]
-    [string]$FilePath
-  )
-
-  $pfxPath = $env:HI0_WIN_SIGN_PFX
-  $certSha1 = $env:HI0_WIN_SIGN_CERT_SHA1
-  if (-not $pfxPath -and -not $certSha1) {
-    return
-  }
-
-  $signtool = $env:HI0_SIGNTOOL_BIN
-  if (-not $signtool) {
-    $cmd = Get-Command signtool.exe -ErrorAction SilentlyContinue
-    if ($cmd -and $cmd.Source) {
-      $signtool = $cmd.Source
-    }
-  }
-  if (-not $signtool -or -not (Test-Path $signtool)) {
-    throw "Authenticode signing requested but signtool.exe was not found. Set HI0_SIGNTOOL_BIN or add Windows SDK bin directory to PATH."
-  }
-
-  $timestampUrl = if ($env:HI0_WIN_SIGN_TIMESTAMP_URL) { $env:HI0_WIN_SIGN_TIMESTAMP_URL } else { 'http://timestamp.digicert.com' }
-  $signArgs = @('sign', '/fd', 'SHA256', '/tr', $timestampUrl, '/td', 'SHA256')
-  if ($pfxPath) {
-    $signArgs += @('/f', $pfxPath)
-    if ($env:HI0_WIN_SIGN_PFX_PASSWORD) {
-      $signArgs += @('/p', $env:HI0_WIN_SIGN_PFX_PASSWORD)
-    }
-  } else {
-    $signArgs += @('/sha1', $certSha1)
-  }
-  $signArgs += $FilePath
-
-  Write-Information "Authenticode signing $FilePath..."
-  & $signtool @signArgs
-  if ($LASTEXITCODE -ne 0) {
-    throw "signtool.exe failed for $FilePath with exit code $LASTEXITCODE"
-  }
-}
-
 # 3. Prepare staging layout
 if (Test-Path $StageDir) {
   Remove-Item -Recurse -Force $StageDir
