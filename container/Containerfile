@@ -215,9 +215,11 @@ RUN install -D -m 0644 /tmp/hi0-configs/fonts-local.conf /etc/fonts/local.conf \
 
 COPY guest_launcher.py hi0_app.py /usr/local/lib/hi0/
 COPY hi0_guest /usr/local/lib/hi0/hi0_guest
+COPY configs/hi0-gui-session.sh /usr/local/lib/hi0/hi0-gui-session.sh
 COPY firewall.sh /usr/local/bin/hi0-firewall.sh
 COPY entrypoint.sh /usr/local/bin/hi0-entrypoint.sh
-RUN chmod 0755 /usr/local/bin/hi0-entrypoint.sh /usr/local/bin/hi0-firewall.sh /usr/local/lib/hi0/hi0_app.py \
+RUN chmod 0755 /usr/local/bin/hi0-entrypoint.sh /usr/local/bin/hi0-firewall.sh /usr/local/lib/hi0/hi0_app.py /usr/local/lib/hi0/hi0-gui-session.sh \
+ && install -D -m 0755 /usr/local/lib/hi0/hi0-gui-session.sh /run/hi0-gui-session.sh \
  && ln -sfn /usr/local/lib/hi0/hi0_app.py /usr/local/bin/hi0-app \
  && python3 -m compileall -q /usr/local/lib/hi0
 
