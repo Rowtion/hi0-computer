@@ -36,6 +36,7 @@ export { trimIncompleteUtf8Tail };
 import {
   ensureSpaceSubdirs,
   isSafeNewOrExistingSpaceDir,
+  validateExistingSpaceDirForSwitch,
   type LinkedHostFolder,
 } from './space-config.js';
 import { ensureAppleContainerKernelFromMirror } from './apple-container-installer.js';
@@ -749,6 +750,7 @@ export interface VmDriverOptions {
   cpus?: number;
   baseDataDir?: string;
   workspaceDir?: string;
+  userStateDir?: string;
   linkedFolders?: LinkedHostFolder[];
   egressPolicy?: NetworkEgressPolicy;
   /** Optional container-reachable HostEgressProxy endpoint (`http://<hostGatewayIp>:<port>`). */
@@ -947,7 +949,7 @@ export abstract class BaseHttpGuestVmDriver {
   egressProxyEndpoint: ContainerEgressProxyEndpoint | null;
   private resolveEgressProxyEndpointFn: (() => Promise<ContainerEgressProxyEndpoint | null>) | null;
   readonly appsDir: string;
-  readonly userStateDir: string;
+  userStateDir: string;
   readonly localMode: boolean;
 
   private static readonly DEFAULT_PROBE_CACHE_TTL_MS = 5_000;
@@ -1010,7 +1012,9 @@ export abstract class BaseHttpGuestVmDriver {
     this.egressProxyEndpoint = options.egressProxyEndpoint ?? null;
     this.resolveEgressProxyEndpointFn = options.resolveEgressProxyEndpoint ?? null;
     this.appsDir = join(this.baseDataDir, 'apps');
-    this.userStateDir = join(this.baseDataDir, 'user-state');
+    this.userStateDir = options.userStateDir
+      ? resolve(options.userStateDir)
+      : join(this.baseDataDir, 'user-state');
     this.localMode = Boolean(options.localMode);
     this.statusCacheTtlMs =
       typeof options.statusCacheTtlMs === 'number' && Number.isFinite(options.statusCacheTtlMs)
@@ -1594,6 +1598,99 @@ export abstract class BaseHttpGuestVmDriver {
       }
       await this.removeStoppedGuestUnlocked();
       return { changed: true, recreated: false };
+    });
+  }
+
+  /**
+   * Cleanly stop the active Space VM slot without deleting host workspace or user state.
+   */
+  async stop(): Promise<VmStatus> {
+    return this.runSerializedLifecycle(async () => {
+      if (this.localMode) {
+        throw new VmLifecycleError(
+          'VM stop is disabled in cloud local mode',
+          'LOCAL_MODE_UNSUPPORTED',
+          400,
+        );
+      }
+      this.invalidateStatusCache();
+      this.resetShellDispatcher();
+      this.invalidateProbeCache({ keepEngine: true });
+      await this.stopAndRemoveGuestUnlocked();
+      this.setPausedState(false);
+      this.setCachedVmRunning(false);
+      return this.refreshStatus();
+    });
+  }
+
+  /**
+   * Start the active Space VM slot (reusing the single `hi0-computer` VM slot).
+   */
+  async start(): Promise<VmStatus> {
+    return this.runSerializedLifecycle(async () => {
+      if (this.paused) {
+        this.setPausedState(false);
+      }
+      return this.ensureRunningUnlocked();
+    });
+  }
+
+  /**
+   * Atomically cold-switch the single `hi0-computer` VM slot to a different Space profile.
+   * Pre-validates target directory accessibility BEFORE stopping the running VM so a
+   * missing/unreadable target aborts cleanly without disturbing the current Space.
+   */
+  async switchSpaceProfile(target: {
+    workspaceDir: string;
+    linkedFolders: readonly LinkedHostFolder[];
+    userStateDir?: string;
+    egressPolicy?: NetworkEgressPolicy;
+    startAfterSwitch?: boolean;
+  }): Promise<VmStatus> {
+    return this.runSerializedLifecycle(async () => {
+      const nextWorkspaceDir = validateExistingSpaceDirForSwitch(target.workspaceDir);
+      const nextUserStateDir = target.userStateDir
+        ? resolve(target.userStateDir)
+        : this.userStateDir;
+      const nextLinkedFolders = target.linkedFolders.map((f) => ({ ...f }));
+      const nextEgressPolicy = target.egressPolicy
+        ? normalizeNetworkEgressPolicy(target.egressPolicy)
+        : this.egressPolicy;
+
+      const prevWorkspaceDir = this.workspaceDir;
+      const prevUserStateDir = this.userStateDir;
+      const prevLinkedFolders = this.linkedFolders;
+      const prevEgressPolicy = this.egressPolicy;
+
+      this.invalidateStatusCache();
+      this.resetShellDispatcher();
+      this.invalidateProbeCache({ keepEngine: true });
+
+      if (!this.localMode) {
+        await this.stopAndRemoveGuestUnlocked();
+      }
+      this.setPausedState(false);
+      this.setCachedVmRunning(false);
+
+      this.workspaceDir = nextWorkspaceDir;
+      this.userStateDir = nextUserStateDir;
+      this.linkedFolders = nextLinkedFolders;
+      this.egressPolicy = nextEgressPolicy;
+
+      try {
+        this.ensureHostDirs();
+      } catch (err) {
+        this.workspaceDir = prevWorkspaceDir;
+        this.userStateDir = prevUserStateDir;
+        this.linkedFolders = prevLinkedFolders;
+        this.egressPolicy = prevEgressPolicy;
+        throw err;
+      }
+
+      if (target.startAfterSwitch === false) {
+        return this.refreshStatus();
+      }
+      return this.ensureRunningUnlocked();
     });
   }
 

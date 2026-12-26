@@ -34,11 +34,48 @@ interface LinkedHostFolder {
   addedBy?: string;
 }
 
+export type SpaceNetworkEgressMode = 'all' | 'allowlist' | 'none';
+
+export interface SpaceProfileNetworkEgress {
+  mode: SpaceNetworkEgressMode;
+  allowedDomains: string[];
+}
+
+export interface SpaceProfile {
+  id: string;
+  name: string;
+  spaceDir: string;
+  linkedFolders: LinkedHostFolder[];
+  networkEgress: SpaceProfileNetworkEgress;
+  preferredModelProvider: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SpacesListResponse {
+  ok: boolean;
+  activeSpaceId?: string;
+  activeSpace?: SpaceProfile;
+  spaces?: SpaceProfile[];
+  switching?: boolean;
+  code?: string;
+  busyReasons?: string[];
+  error?: string;
+}
+
+export interface SpaceMutationResponse extends SpacesListResponse {
+  space?: SpaceProfile;
+  deletedId?: string;
+}
+
 export interface SpaceStatusResponse {
   ok: boolean;
   initialized: boolean;
   spaceDir: string;
   defaultSpaceDir: string;
+  activeSpaceId?: string;
+  activeSpace?: SpaceProfile;
+  spaces?: SpaceProfile[];
   voiceBootstrapCompletedAt?: string | null;
   linkedFolders?: LinkedHostFolder[];
   pendingFolderLinkRequests?: PendingHostFolderLinkRequest[];
@@ -64,12 +101,148 @@ export async function selectSpaceDir(spaceDir: string): Promise<SpaceSelectRespo
   return data;
 }
 
-export async function openInFinder(relPath?: string, mode: 'reveal' | 'open' = 'reveal'): Promise<boolean> {
+export async function fetchSpaces(): Promise<SpacesListResponse> {
   try {
+    const res = await hubFetch('/api/spaces');
+    const data = (await res.json().catch(() => ({ ok: false }))) as SpacesListResponse;
+    if (!res.ok && !data.error) {
+      return { ok: false, error: t('space.connectError') };
+    }
+    return data;
+  } catch {
+    return { ok: false, error: t('space.connectError') };
+  }
+}
+
+export async function createSpaceProfile(input: {
+  name: string;
+  spaceDir: string;
+  networkEgress?: SpaceProfileNetworkEgress;
+  preferredModelProvider?: string | null;
+}): Promise<SpaceMutationResponse> {
+  try {
+    const res = await hubFetch('/api/spaces', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(input),
+    });
+    const data = (await res.json().catch(() => ({ ok: false }))) as SpaceMutationResponse;
+    if (!res.ok && !data.error) {
+      return { ok: false, error: t('space.switchError') };
+    }
+    return data;
+  } catch {
+    return { ok: false, error: t('space.connectError') };
+  }
+}
+
+export async function updateSpaceProfile(
+  id: string,
+  patch: {
+    name?: string;
+    spaceDir?: string;
+    networkEgress?: SpaceProfileNetworkEgress;
+    preferredModelProvider?: string | null;
+  },
+): Promise<SpaceMutationResponse> {
+  try {
+    const res = await hubFetch(`/api/spaces/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+    const data = (await res.json().catch(() => ({ ok: false }))) as SpaceMutationResponse;
+    if (!res.ok && !data.error) {
+      return { ok: false, error: t('space.switchError') };
+    }
+    return data;
+  } catch {
+    return { ok: false, error: t('space.connectError') };
+  }
+}
+
+export async function deleteSpaceProfile(id: string): Promise<SpaceMutationResponse> {
+  try {
+    const res = await hubFetch(`/api/spaces/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+    const data = (await res.json().catch(() => ({ ok: false }))) as SpaceMutationResponse;
+    if (!res.ok && !data.error) {
+      return { ok: false, error: t('space.switchError') };
+    }
+    return data;
+  } catch {
+    return { ok: false, error: t('space.connectError') };
+  }
+}
+
+export async function switchSpaceProfile(
+  id: string,
+  opts?: { force?: boolean },
+): Promise<SpaceMutationResponse> {
+  try {
+    const res = await hubFetch(`/api/spaces/${encodeURIComponent(id)}/switch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ force: Boolean(opts?.force) }),
+    });
+    const data = (await res.json().catch(() => ({ ok: false }))) as SpaceMutationResponse;
+    if (!res.ok && !data.error) {
+      return { ok: false, error: t('space.switchError') };
+    }
+    return data;
+  } catch {
+    return { ok: false, error: t('space.connectError') };
+  }
+}
+
+export async function stopActiveSpace(opts?: { force?: boolean }): Promise<SpaceMutationResponse> {
+  try {
+    const res = await hubFetch('/api/spaces/stop', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ force: Boolean(opts?.force) }),
+    });
+    const data = (await res.json().catch(() => ({ ok: false }))) as SpaceMutationResponse;
+    if (!res.ok && !data.error) {
+      return { ok: false, error: t('space.switchError') };
+    }
+    return data;
+  } catch {
+    return { ok: false, error: t('space.connectError') };
+  }
+}
+
+export async function startActiveSpace(): Promise<SpaceMutationResponse> {
+  try {
+    const res = await hubFetch('/api/spaces/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    const data = (await res.json().catch(() => ({ ok: false }))) as SpaceMutationResponse;
+    if (!res.ok && !data.error) {
+      return { ok: false, error: t('space.switchError') };
+    }
+    return data;
+  } catch {
+    return { ok: false, error: t('space.connectError') };
+  }
+}
+
+export async function openInFinder(
+  relPath?: string,
+  mode: 'reveal' | 'open' = 'reveal',
+  spaceId?: string,
+): Promise<boolean> {
+  try {
+    const payload: Record<string, string> = { mode };
+    if (relPath) payload.path = relPath;
+    if (spaceId) payload.spaceId = spaceId;
     const res = await hubFetch('/api/space/open-finder', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(relPath ? { path: relPath, mode } : { mode }),
+      body: JSON.stringify(payload),
     });
     if (!res.ok) return false;
     const data = (await res.json().catch(() => ({ ok: false }))) as { ok?: boolean };

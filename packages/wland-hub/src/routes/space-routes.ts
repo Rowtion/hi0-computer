@@ -29,14 +29,18 @@ import type { HandbackWaitResolution } from '../control-coordinator.js';
 import type { HostFolderLinkApprovalResult } from '../mcp-runtime.js';
 import { isUnsafeDirectOpenTarget } from '../platform.js';
 import type { RuntimeBootstrapManager } from '../runtime-bootstrap.js';
+import type { NetworkEgressPolicy } from '../network-egress.js';
 import {
   DEFAULT_MAX_SPACE_UPLOAD_BYTES,
   resolveSafeSpacePath,
   safeOpenRegularFileNoFollow,
   safeStreamWriteSpaceUpload,
+  SpaceProfileError,
   validateAndPrepareSpaceDir,
+  validateExistingSpaceDirForSwitch,
   type LinkedHostFolder,
   type SpaceConfigManager,
+  type SpaceProfile,
   type SpaceState,
 } from '../space-config.js';
 import { normalizeSpaceRelPath, readSafeSpaceText } from '../space-fs.js';
@@ -349,6 +353,19 @@ export function createSpaceRouteHandler(deps: {
   bootstrap?: RuntimeBootstrapManager;
   vm?: {
     setWorkspaceDir?: (dir: string) => Promise<{ changed: boolean; recreated: boolean } | void>;
+    setLinkedFolders?: (
+      folders: readonly LinkedHostFolder[],
+    ) => Promise<{ changed: boolean; recreated: boolean } | void>;
+    stop?: () => Promise<VmStatus>;
+    start?: () => Promise<VmStatus>;
+    ensureRunning?: () => Promise<VmStatus>;
+    switchSpaceProfile?: (target: {
+      workspaceDir: string;
+      linkedFolders: readonly LinkedHostFolder[];
+      userStateDir?: string;
+      egressPolicy?: NetworkEgressPolicy;
+      startAfterSwitch?: boolean;
+    }) => Promise<VmStatus>;
     status: () => Promise<VmStatus>;
   };
   issueFilePreviewUrl: (spaceDir: string, relPath: string) => string | null;
@@ -387,7 +404,9 @@ export function createSpaceRouteHandler(deps: {
     note?: string,
   ) => Promise<{ clipboardCleared: boolean }>;
   getLastHumanClientId: () => string;
-  onSpaceSelected: (spaceDir: string) => Promise<void> | void;
+  onSpaceSelected: (spaceDir: string, profile?: SpaceProfile) => Promise<void> | void;
+  onActiveSpaceEgressChanged?: (policy: NetworkEgressPolicy) => Promise<void> | void;
+  getSpaceBusyReasons?: () => string[];
   openInFinder: (args: string[]) => Promise<void>;
   runSips?: (args: string[], options: { timeout: number }) => Promise<void>;
   makeStateEvent: () => HubServerEvent;
@@ -399,6 +418,64 @@ export function createSpaceRouteHandler(deps: {
   sendJson: (res: ServerResponse, status: number, payload: unknown) => void;
   maxUploadBytes?: number;
 }) {
+  let activeSpaceUploads = 0;
+  let spaceLifecycleInFlight = false;
+  let spaceLifecycleQueue: Promise<unknown> = Promise.resolve();
+
+  function runSerializedSpaceLifecycle<T>(task: () => Promise<T>): Promise<T> {
+    const next = spaceLifecycleQueue.then(async () => {
+      spaceLifecycleInFlight = true;
+      try {
+        return await task();
+      } finally {
+        spaceLifecycleInFlight = false;
+      }
+    });
+    spaceLifecycleQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  function collectBusyReasons(): string[] {
+    const reasons: string[] = [];
+    if (activeSpaceUploads > 0) {
+      reasons.push('file_transfer');
+    }
+    const external = deps.getSpaceBusyReasons?.() ?? [];
+    for (const r of external) {
+      if (r && !reasons.includes(r)) {
+        reasons.push(r);
+      }
+    }
+    return reasons;
+  }
+
+  function sendSpaceError(res: ServerResponse, err: unknown): void {
+    if (err instanceof SpaceProfileError) {
+      deps.sendJson(res, err.statusCode, {
+        ok: false,
+        code: err.code,
+        error: err.message,
+      });
+      return;
+    }
+    const statusCode =
+      typeof (err as { statusCode?: unknown })?.statusCode === 'number'
+        ? (err as { statusCode: number }).statusCode
+        : 400;
+    const code =
+      typeof (err as { code?: unknown })?.code === 'string'
+        ? (err as { code: string }).code
+        : undefined;
+    deps.sendJson(res, statusCode, {
+      ok: false,
+      ...(code ? { code } : {}),
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+
   return async function handleSpaceRoute(
     req: IncomingMessage,
     res: ServerResponse,
@@ -410,6 +487,331 @@ export function createSpaceRouteHandler(deps: {
 
     const currentSpaceState = deps.getCurrentSpaceState();
 
+    if (req.method === 'GET' && url.pathname === '/api/spaces') {
+      deps.sendJson(res, 200, {
+        ok: true,
+        activeSpaceId: currentSpaceState.activeSpaceId,
+        activeSpace: currentSpaceState.activeSpace,
+        spaces: currentSpaceState.spaces,
+        switching: spaceLifecycleInFlight,
+      });
+      return true;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/spaces') {
+      if (!deps.spaceConfig) {
+        deps.sendJson(res, 400, {
+          ok: false,
+          code: 'SPACE_PROFILES_UNAVAILABLE',
+          error: 'Named Space profiles are not available in this mode',
+        });
+        return true;
+      }
+      try {
+        const body = await deps.readJsonBody(req);
+        const name = typeof body.name === 'string' ? body.name : '';
+        const spaceDir = typeof body.spaceDir === 'string' ? body.spaceDir : '';
+        const networkEgress =
+          body.networkEgress && typeof body.networkEgress === 'object'
+            ? (body.networkEgress as Partial<NetworkEgressPolicy>)
+            : undefined;
+        const preferredModelProvider =
+          typeof body.preferredModelProvider === 'string'
+            ? body.preferredModelProvider
+            : body.preferredModelProvider === null
+              ? null
+              : undefined;
+        const linkedFolders = Array.isArray(body.linkedFolders)
+          ? (body.linkedFolders as LinkedHostFolder[])
+          : undefined;
+
+        const created = deps.spaceConfig.createSpace({
+          name,
+          spaceDir,
+          linkedFolders,
+          networkEgress,
+          preferredModelProvider,
+        });
+        deps.setCurrentSpaceState(created.state);
+        deps.sendJson(res, 201, {
+          ok: true,
+          space: created.space,
+          activeSpaceId: created.state.activeSpaceId,
+          activeSpace: created.state.activeSpace,
+          spaces: created.state.spaces,
+        });
+      } catch (err) {
+        sendSpaceError(res, err);
+      }
+      return true;
+    }
+
+    if (req.method === 'POST' && (url.pathname === '/api/spaces/stop' || /^\/api\/spaces\/[^/]+\/stop$/.test(url.pathname))) {
+      try {
+        const body = await deps.readJsonBody(req).catch(() => ({}) as Record<string, unknown>);
+        const force = body.force === true;
+        const busyReasons = collectBusyReasons();
+        if (busyReasons.length > 0 && !force) {
+          deps.sendJson(res, 409, {
+            ok: false,
+            code: 'SPACE_BUSY',
+            busyReasons,
+            error:
+              'A file transfer or agent command is currently running. Confirm to stop the active Space.',
+          });
+          return true;
+        }
+        const vmStatus = await runSerializedSpaceLifecycle(async () => {
+          if (!deps.vm?.stop) {
+            return deps.vm ? await deps.vm.status().catch(() => null) : null;
+          }
+          deps.bootstrap?.setVmReconfiguring?.(true);
+          try {
+            const stopped = await deps.vm.stop();
+            deps.bootstrap?.reconcileVmStatus?.(stopped);
+            return stopped;
+          } finally {
+            deps.bootstrap?.setVmReconfiguring?.(false);
+          }
+        });
+        const latestState = deps.getCurrentSpaceState();
+        deps.sendJson(res, 200, {
+          ok: true,
+          activeSpaceId: latestState.activeSpaceId,
+          activeSpace: latestState.activeSpace,
+          spaces: latestState.spaces,
+          ...(vmStatus ? { vm: vmStatus } : {}),
+        });
+      } catch (err) {
+        sendSpaceError(res, err);
+      }
+      return true;
+    }
+
+    if (req.method === 'POST' && (url.pathname === '/api/spaces/start' || /^\/api\/spaces\/[^/]+\/start$/.test(url.pathname))) {
+      try {
+        const vmStatus = await runSerializedSpaceLifecycle(async () => {
+          const latestState = deps.getCurrentSpaceState();
+          validateExistingSpaceDirForSwitch(latestState.spaceDir);
+          if (!deps.vm) return null;
+          deps.bootstrap?.setVmReconfiguring?.(true);
+          try {
+            const started = deps.vm.start
+              ? await deps.vm.start()
+              : deps.vm.ensureRunning
+                ? await deps.vm.ensureRunning()
+                : await deps.vm.status();
+            if (latestState.activeSpace?.networkEgress) {
+              await Promise.resolve(
+                deps.onActiveSpaceEgressChanged?.(latestState.activeSpace.networkEgress),
+              );
+            }
+            deps.bootstrap?.reconcileVmStatus?.(started);
+            return started;
+          } finally {
+            deps.bootstrap?.setVmReconfiguring?.(false);
+          }
+        });
+        const latestState = deps.getCurrentSpaceState();
+        deps.sendJson(res, 200, {
+          ok: true,
+          activeSpaceId: latestState.activeSpaceId,
+          activeSpace: latestState.activeSpace,
+          spaces: latestState.spaces,
+          ...(vmStatus ? { vm: vmStatus } : {}),
+        });
+      } catch (err) {
+        sendSpaceError(res, err);
+      }
+      return true;
+    }
+
+    const switchMatch = /^\/api\/spaces\/([^/]+)\/switch$/.exec(url.pathname);
+    if (req.method === 'POST' && switchMatch) {
+      if (!deps.spaceConfig) {
+        deps.sendJson(res, 400, {
+          ok: false,
+          code: 'SPACE_PROFILES_UNAVAILABLE',
+          error: 'Named Space profiles are not available in this mode',
+        });
+        return true;
+      }
+      const targetId = decodeURIComponent(switchMatch[1]);
+      try {
+        const body = await deps.readJsonBody(req).catch(() => ({}) as Record<string, unknown>);
+        const force = body.force === true;
+        const target = deps.spaceConfig.getSpaceById(targetId);
+        if (!target) {
+          throw new SpaceProfileError(`Space "${targetId}" not found`, 'SPACE_NOT_FOUND', 404);
+        }
+        // Pre-flight directory check BEFORE stopping the active VM
+        validateExistingSpaceDirForSwitch(target.spaceDir);
+
+        const busyReasons = collectBusyReasons();
+        if (busyReasons.length > 0 && !force) {
+          deps.sendJson(res, 409, {
+            ok: false,
+            code: 'SPACE_BUSY',
+            busyReasons,
+            error:
+              'A file transfer or agent command is currently running. Confirm to stop the current Space and switch.',
+          });
+          return true;
+        }
+
+        const result = await runSerializedSpaceLifecycle(async () => {
+          const freshTarget = deps.spaceConfig!.getSpaceById(targetId);
+          if (!freshTarget) {
+            throw new SpaceProfileError(`Space "${targetId}" not found`, 'SPACE_NOT_FOUND', 404);
+          }
+          validateExistingSpaceDirForSwitch(freshTarget.spaceDir);
+
+          let latestVm: VmStatus | null = null;
+          if (deps.vm) {
+            deps.bootstrap?.setVmReconfiguring?.(true);
+            try {
+              if (deps.vm.switchSpaceProfile) {
+                latestVm = await deps.vm.switchSpaceProfile({
+                  workspaceDir: freshTarget.spaceDir,
+                  linkedFolders: freshTarget.linkedFolders,
+                  userStateDir: deps.spaceConfig!.getUserStateDirForSpace(freshTarget.id),
+                  egressPolicy: freshTarget.networkEgress,
+                  startAfterSwitch: true,
+                });
+              } else {
+                if (deps.vm.stop) {
+                  await deps.vm.stop();
+                }
+                if (deps.vm.setWorkspaceDir) {
+                  await deps.vm.setWorkspaceDir(freshTarget.spaceDir);
+                }
+                if (deps.vm.setLinkedFolders) {
+                  await deps.vm.setLinkedFolders(freshTarget.linkedFolders);
+                }
+                latestVm = deps.vm.start
+                  ? await deps.vm.start()
+                  : deps.vm.ensureRunning
+                    ? await deps.vm.ensureRunning()
+                    : await deps.vm.status();
+              }
+            } finally {
+              deps.bootstrap?.setVmReconfiguring?.(false);
+            }
+          }
+
+          const activated = deps.spaceConfig!.setActiveSpace(freshTarget.id);
+          deps.setCurrentSpaceState(activated.state);
+          await Promise.resolve(deps.onSpaceSelected(activated.state.spaceDir, activated.state.activeSpace));
+          if (activated.state.activeSpace) {
+            await Promise.resolve(
+              deps.onActiveSpaceEgressChanged?.(activated.state.activeSpace.networkEgress),
+            );
+          }
+          if (latestVm) {
+            deps.bootstrap?.reconcileVmStatus?.(latestVm);
+          }
+          return { state: activated.state, vm: latestVm };
+        });
+
+        deps.sendJson(res, 200, {
+          ok: true,
+          activeSpaceId: result.state.activeSpaceId,
+          activeSpace: result.state.activeSpace,
+          spaces: result.state.spaces,
+          ...(result.vm ? { vm: result.vm } : {}),
+        });
+      } catch (err) {
+        sendSpaceError(res, err);
+      }
+      return true;
+    }
+
+    const spaceItemMatch = /^\/api\/spaces\/([^/]+)$/.exec(url.pathname);
+    if (spaceItemMatch && (req.method === 'PATCH' || req.method === 'PUT')) {
+      if (!deps.spaceConfig) {
+        deps.sendJson(res, 400, {
+          ok: false,
+          code: 'SPACE_PROFILES_UNAVAILABLE',
+          error: 'Named Space profiles are not available in this mode',
+        });
+        return true;
+      }
+      const targetId = decodeURIComponent(spaceItemMatch[1]);
+      try {
+        const body = await deps.readJsonBody(req);
+        const updated = deps.spaceConfig.updateSpace(targetId, {
+          ...(typeof body.name === 'string' ? { name: body.name } : {}),
+          ...(typeof body.spaceDir === 'string' ? { spaceDir: body.spaceDir } : {}),
+          ...(Array.isArray(body.linkedFolders)
+            ? { linkedFolders: body.linkedFolders as LinkedHostFolder[] }
+            : {}),
+          ...(body.networkEgress && typeof body.networkEgress === 'object'
+            ? { networkEgress: body.networkEgress as Partial<NetworkEgressPolicy> }
+            : {}),
+          ...(body.preferredModelProvider !== undefined
+            ? {
+                preferredModelProvider:
+                  typeof body.preferredModelProvider === 'string'
+                    ? body.preferredModelProvider
+                    : null,
+              }
+            : {}),
+        });
+        deps.setCurrentSpaceState(updated.state);
+        const isActive = updated.space.id === updated.state.activeSpaceId;
+        if (isActive && updated.spaceDirChanged) {
+          await Promise.resolve(deps.onSpaceSelected(updated.space.spaceDir, updated.space));
+          if (deps.vm?.setWorkspaceDir) {
+            deps.bootstrap?.setVmReconfiguring?.(true);
+            try {
+              await deps.vm.setWorkspaceDir(updated.space.spaceDir);
+            } finally {
+              deps.bootstrap?.setVmReconfiguring?.(false);
+            }
+          }
+        }
+        if (isActive && updated.egressChanged) {
+          await Promise.resolve(deps.onActiveSpaceEgressChanged?.(updated.space.networkEgress));
+        }
+        deps.sendJson(res, 200, {
+          ok: true,
+          space: updated.space,
+          activeSpaceId: updated.state.activeSpaceId,
+          activeSpace: updated.state.activeSpace,
+          spaces: updated.state.spaces,
+        });
+      } catch (err) {
+        sendSpaceError(res, err);
+      }
+      return true;
+    }
+
+    if (spaceItemMatch && req.method === 'DELETE') {
+      if (!deps.spaceConfig) {
+        deps.sendJson(res, 400, {
+          ok: false,
+          code: 'SPACE_PROFILES_UNAVAILABLE',
+          error: 'Named Space profiles are not available in this mode',
+        });
+        return true;
+      }
+      const targetId = decodeURIComponent(spaceItemMatch[1]);
+      try {
+        const deleted = deps.spaceConfig.deleteSpace(targetId);
+        deps.setCurrentSpaceState(deleted.state);
+        deps.sendJson(res, 200, {
+          ok: true,
+          deletedId: deleted.deleted.id,
+          activeSpaceId: deleted.state.activeSpaceId,
+          activeSpace: deleted.state.activeSpace,
+          spaces: deleted.state.spaces,
+        });
+      } catch (err) {
+        sendSpaceError(res, err);
+      }
+      return true;
+    }
+
     if (req.method === 'GET' && url.pathname === '/api/space') {
       deps.sendJson(res, 200, {
         ok: true,
@@ -417,6 +819,9 @@ export function createSpaceRouteHandler(deps: {
         spaceDir: currentSpaceState.spaceDir,
         defaultSpaceDir: currentSpaceState.defaultSpaceDir,
         linkedFolders: currentSpaceState.linkedFolders,
+        activeSpaceId: currentSpaceState.activeSpaceId,
+        activeSpace: currentSpaceState.activeSpace,
+        spaces: currentSpaceState.spaces,
         voiceBootstrapCompletedAt: currentSpaceState.voiceBootstrapCompletedAt ?? null,
         pendingFolderLinkRequests: deps.listPendingFolderLinkRequests(),
       });
@@ -658,19 +1063,41 @@ export function createSpaceRouteHandler(deps: {
             spaceDir: selected.spaceDir,
             defaultSpaceDir: selected.defaultSpaceDir,
             linkedFolders: selected.linkedFolders ?? [],
+            voiceBootstrapCompletedAt: selected.voiceBootstrapCompletedAt ?? null,
+            activeSpaceId: selected.activeSpaceId,
+            activeSpace: selected.activeSpace,
+            spaces: selected.spaces,
           };
         } else {
           const resolved = validateAndPrepareSpaceDir(requestedDir);
+          const updatedActive = currentSpaceState.activeSpace
+            ? {
+                ...currentSpaceState.activeSpace,
+                spaceDir: resolved,
+              }
+            : undefined;
           nextState = {
             initialized: true,
             spaceDir: resolved,
             defaultSpaceDir: currentSpaceState.defaultSpaceDir || resolved,
             linkedFolders: currentSpaceState.linkedFolders ?? [],
+            voiceBootstrapCompletedAt: currentSpaceState.voiceBootstrapCompletedAt ?? null,
+            ...(currentSpaceState.activeSpaceId
+              ? { activeSpaceId: currentSpaceState.activeSpaceId }
+              : {}),
+            ...(updatedActive ? { activeSpace: updatedActive } : {}),
+            ...(currentSpaceState.spaces && updatedActive
+              ? {
+                  spaces: currentSpaceState.spaces.map((s) =>
+                    s.id === currentSpaceState.activeSpaceId ? updatedActive : s,
+                  ),
+                }
+              : {}),
           };
         }
 
         deps.setCurrentSpaceState(nextState);
-        await Promise.resolve(deps.onSpaceSelected(nextState.spaceDir));
+        await Promise.resolve(deps.onSpaceSelected(nextState.spaceDir, nextState.activeSpace));
 
         if (deps.vm?.setWorkspaceDir && prevSpaceDir !== nextState.spaceDir) {
           deps.bootstrap?.setVmReconfiguring?.(true);
@@ -697,17 +1124,22 @@ export function createSpaceRouteHandler(deps: {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/space/open-finder') {
-      if (!currentSpaceState.spaceDir) {
-        deps.sendJson(res, 400, { ok: false, error: 'Space directory is not configured' });
-        return true;
-      }
       try {
         const body = await deps.readJsonBody(req);
+        const requestedSpaceId = typeof body.spaceId === 'string' ? body.spaceId.trim() : '';
+        const targetSpace = requestedSpaceId
+          ? currentSpaceState.spaces?.find((s) => s.id === requestedSpaceId)
+          : currentSpaceState.activeSpace;
+        const effectiveSpaceDir = targetSpace?.spaceDir || currentSpaceState.spaceDir;
+        if (!effectiveSpaceDir) {
+          deps.sendJson(res, 400, { ok: false, error: 'Space directory is not configured' });
+          return true;
+        }
         const rel = typeof body.path === 'string' ? body.path.trim() : '';
         const target = resolveSafeSpacePath(
-          currentSpaceState.spaceDir,
+          effectiveSpaceDir,
           rel,
-          deps.getEffectiveSpaceRoots(),
+          requestedSpaceId ? (targetSpace?.linkedFolders ?? []) : deps.getEffectiveSpaceRoots(),
         );
         let lst: Stats;
         try {
@@ -1133,6 +1565,7 @@ export function createSpaceRouteHandler(deps: {
         return true;
       }
 
+      activeSpaceUploads += 1;
       try {
         const saved = await safeStreamWriteSpaceUpload({
           spaceDir: spaceRoot,
@@ -1179,6 +1612,8 @@ export function createSpaceRouteHandler(deps: {
           ok: false,
           error: (err as Error).message || 'Upload failed',
         });
+      } finally {
+        activeSpaceUploads = Math.max(0, activeSpaceUploads - 1);
       }
       return true;
     }

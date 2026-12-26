@@ -1,0 +1,311 @@
+/* Hi0 Computer — Space Switcher Header & Settings Spaces Section (Matte Surface Tokens Only) */
+
+.hi0-space-bar {
+  position: fixed;
+  top: 12px;
+  left: 16px;
+  z-index: 4260;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100vw - 32px);
+  pointer-events: auto;
+}
+
+.hi0-space-bar--macos {
+  left: 84px;
+}
+
+.hi0-space-bar__pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-radius: var(--radius-pill);
+  background: var(--hi0-card);
+  border: 1px solid var(--hi0-border-strong);
+  color: var(--hi0-ink);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 18px;
+  box-shadow: var(--hi0-shadow-sm);
+  cursor: pointer;
+  transition:
+    background-color 140ms var(--ease-standard),
+    border-color 140ms var(--ease-standard);
+}
+
+.hi0-space-bar__pill:hover {
+  background: var(--hi0-control-hover);
+}
+
+.hi0-space-bar__dot {
+  width: 8px;
+  height: 8px;
+  border-radius: var(--radius-pill);
+  flex: 0 0 auto;
+  background: var(--hi0-ink-tertiary);
+}
+
+.hi0-space-bar__dot--active {
+  background: var(--hi0-accent);
+}
+
+.hi0-space-bar__label {
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hi0-space-bar__action {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: var(--radius-pill);
+  background: var(--hi0-card);
+  border: 1px solid var(--hi0-border-strong);
+  color: var(--hi0-ink-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 18px;
+  box-shadow: var(--hi0-shadow-sm);
+  cursor: pointer;
+  transition:
+    background-color 140ms var(--ease-standard),
+    color 140ms var(--ease-standard);
+}
+
+.hi0-space-bar__action:hover:not(:disabled) {
+  background: var(--hi0-control-hover);
+  color: var(--hi0-ink);
+}
+
+.hi0-space-bar__action:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.hi0-space-bar__banner {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: var(--radius-pill);
+  background: var(--hi0-accent-soft);
+  border: 1px solid var(--hi0-border-strong);
+  color: var(--hi0-accent-text);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 16px;
+}
+
+.hi0-space-menu {
+  min-width: 244px;
+  padding: 6px 0;
+  border-radius: var(--radius-panel);
+  background: var(--hi0-card);
+  border: 1px solid var(--hi0-border-strong);
+  box-shadow: var(--hi0-shadow-float);
+  z-index: 4600;
+}
+
+.hi0-space-menu__heading {
+  padding: 6px 12px 4px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--hi0-ink-tertiary);
+}
+
+.hi0-space-menu__item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px;
+  font-size: 13px;
+  color: var(--hi0-ink);
+  cursor: pointer;
+  outline: none;
+  transition: background-color 120ms var(--ease-standard);
+}
+
+.hi0-space-menu__item:hover,
+.hi0-space-menu__item[data-highlighted] {
+  background: var(--hi0-control-hover);
+}
+
+.hi0-space-menu__item-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.hi0-space-menu__item-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hi0-space-menu__status {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--hi0-ink-tertiary);
+  flex: 0 0 auto;
+}
+
+.hi0-space-menu__status--active {
+  color: var(--hi0-accent-text);
+}
+
+.hi0-space-menu__sep {
+  height: 1px;
+  margin: 4px 0;
+  background: var(--hi0-border);
+}
+
+/* Settings Modal — Spaces Section */
+
+.hi0-spaces-section__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.hi0-spaces-section__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 14px 16px;
+}
+
+.hi0-spaces-section__row + .hi0-spaces-section__row {
+  border-top: 1px solid var(--hi0-border);
+}
+
+.hi0-spaces-section__meta {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.hi0-spaces-section__title-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.hi0-spaces-section__name {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--hi0-ink-strong);
+}
+
+.hi0-spaces-section__sub-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+}
+
+.hi0-spaces-section__path {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--hi0-ink-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 240px;
+}
+
+.hi0-spaces-section__provider {
+  font-size: 12px;
+  color: var(--hi0-ink-secondary);
+}
+
+.hi0-spaces-section__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+.hi0-spaces-section__note {
+  margin: 8px 2px 0;
+  font-size: 12px;
+  line-height: 17px;
+  color: var(--hi0-ink-secondary);
+}
+
+.hi0-spaces-section__progress {
+  margin-bottom: 10px;
+  padding: 8px 12px;
+  border-radius: var(--radius-control);
+  background: var(--hi0-accent-soft);
+  border: 1px solid var(--hi0-border-strong);
+  color: var(--hi0-accent-text);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.hi0-spaces-section__error {
+  margin-bottom: 10px;
+  padding: 8px 12px;
+  border-radius: var(--radius-control);
+  background: var(--hi0-sunken);
+  border: 1px solid var(--hi0-danger);
+  color: var(--hi0-danger);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.hi0-spaces-dialog {
+  width: min(460px, calc(100vw - 32px));
+}
+
+.hi0-spaces-dialog__fields {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.hi0-spaces-dialog__folder-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.hi0-spaces-dialog__folder-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.hi0-spaces-dialog__blocked-note {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--hi0-ink-secondary);
+}
+
+.hi0-spaces-dialog__footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 18px;
+}
+
+.hi0-spaces-dialog__footer-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}

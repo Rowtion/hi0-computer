@@ -359,6 +359,15 @@ export type VmController = McpVmController & {
   setLinkedFolders?: (
     folders: readonly LinkedHostFolder[],
   ) => Promise<{ changed: boolean; recreated: boolean } | void>;
+  stop?: () => Promise<VmStatus>;
+  start?: () => Promise<VmStatus>;
+  switchSpaceProfile?: (target: {
+    workspaceDir: string;
+    linkedFolders: readonly LinkedHostFolder[];
+    userStateDir?: string;
+    egressPolicy?: NetworkEgressPolicy;
+    startAfterSwitch?: boolean;
+  }) => Promise<VmStatus>;
   uninstallApp?: (
     id: string,
   ) => Promise<{ ok: boolean; uninstalled?: string; apps?: GuestAppInfo[]; error?: string }>;
@@ -768,15 +777,32 @@ export async function createHubServer(options: HubServerOptions = {}) {
   const spaceConfig =
     options.spaceConfig ??
     (options.baseDataDir ? new SpaceConfigManager(options.baseDataDir, options.workspaceDir) : null);
+  spaceConfig?.migrateIfNeeded();
+
+  const fallbackSpaceDir = options.workspaceDir ? resolve(options.workspaceDir) : '';
+  const fallbackNow = new Date().toISOString();
+  const fallbackDefaultProfile = {
+    id: 'default',
+    name: 'Default',
+    spaceDir: fallbackSpaceDir,
+    linkedFolders: [] as LinkedHostFolder[],
+    networkEgress: { mode: 'all' as const, allowedDomains: [] as string[] },
+    preferredModelProvider: null,
+    createdAt: fallbackNow,
+    updatedAt: fallbackNow,
+  };
 
   let currentSpaceState: SpaceState = spaceConfig
     ? spaceConfig.getState()
     : {
         initialized: Boolean(options.workspaceDir),
-        spaceDir: options.workspaceDir ? resolve(options.workspaceDir) : '',
-        defaultSpaceDir: options.workspaceDir ? resolve(options.workspaceDir) : '',
+        spaceDir: fallbackSpaceDir,
+        defaultSpaceDir: fallbackSpaceDir,
         linkedFolders: [],
         voiceBootstrapCompletedAt: null,
+        activeSpaceId: fallbackDefaultProfile.id,
+        activeSpace: fallbackDefaultProfile,
+        spaces: [fallbackDefaultProfile],
       };
 
   const openInFinder =
@@ -2409,13 +2435,14 @@ export async function createHubServer(options: HubServerOptions = {}) {
     resolveHandbackWaiters,
     performHumanHandback,
     getLastHumanClientId,
-    onSpaceSelected: async (spaceDir) => {
+    onSpaceSelected: async (spaceDir, profile) => {
       seedSpaceDirectory(spaceDir);
       syncWorkspaceLocaleFile(systemPreferences.language);
-      syncWorkspaceEgressPolicyFile({
+      const effectiveNetwork = profile?.networkEgress ?? {
         mode: systemPreferences.network.mode,
         allowedDomains: systemPreferences.network.allowedDomains,
-      });
+      };
+      syncWorkspaceEgressPolicyFile(effectiveNetwork);
       mcpRuntime.close();
       mcpRuntime = buildMcpRuntime(spaceDir);
       const nextProfileDir = resolveSpaceBrowserProfileDir(spaceDir);
@@ -2427,6 +2454,30 @@ export async function createHubServer(options: HubServerOptions = {}) {
         join(spaceDir, 'downloads'),
         spaceDir,
       );
+    },
+    onActiveSpaceEgressChanged: async (policy) => {
+      const normalized = normalizeNetworkPrefs(policy, systemPreferences.network);
+      saveSystemPreferences({
+        ...systemPreferences,
+        network: normalized,
+      });
+      await applyAndRecordEgressPolicy({
+        mode: normalized.mode,
+        allowedDomains: normalized.allowedDomains,
+      });
+    },
+    getSpaceBusyReasons: () => {
+      const reasons: string[] = [];
+      if (activeCodeModeAborts.size > 0) {
+        reasons.push('agent_command');
+      }
+      if (shellRuns.listRuns().some((r) => r.status === 'running')) {
+        reasons.push('shell_command');
+      }
+      if (managedAgentHostRef?.getStatus()?.activeSession?.status === 'running') {
+        reasons.push('managed_agent');
+      }
+      return reasons;
     },
     openInFinder,
     runSips: options.runSips,
@@ -2487,7 +2538,19 @@ export async function createHubServer(options: HubServerOptions = {}) {
     getAppliedQuota: () => appliedQuota,
     getLastEgressStatus: () => lastEgressStatus,
     isQuotaRestartRequired,
-    applyAndRecordEgressPolicy: (policy) => applyAndRecordEgressPolicy(policy),
+    applyAndRecordEgressPolicy: async (policy) => {
+      if (spaceConfig && currentSpaceState.activeSpaceId) {
+        try {
+          const updated = spaceConfig.updateSpace(currentSpaceState.activeSpaceId, {
+            networkEgress: policy,
+          });
+          currentSpaceState = updated.state;
+        } catch {
+          // Ignore if space config is unavailable
+        }
+      }
+      return applyAndRecordEgressPolicy(policy);
+    },
     buildUninstallerDeps,
     abortActiveCodeModeRuns,
     setCurrentSpaceState: (next) => {
@@ -3135,6 +3198,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
         authRequired: true,
         appVersion: process.env.HI0_APP_VERSION || '0.4.0',
         spaceInitialized: Boolean(currentSpaceState.initialized),
+        activeSpaceId: currentSpaceState.activeSpaceId,
+        activeSpace: currentSpaceState.activeSpace,
+        spaces: currentSpaceState.spaces,
         agentConfigured,
         onboardingCompleted: Boolean(currentSpaceState.voiceBootstrapCompletedAt),
         hostPlatform,
