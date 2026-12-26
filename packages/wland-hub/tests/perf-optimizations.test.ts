@@ -2782,3 +2782,548 @@ test('pre-encode RGBA masking + single JPEG pass beats legacy PNG encode + redac
     shutdownPngWorker();
   }
 });
+
+test('__hi0_browser_open_sources__ runs bounded concurrent tab ops across all 4 phases with cached tab state (<=3 listTabsNow calls) and preserves ordering/semantics', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-concurrent-open-sources-'));
+  const profileDir = join(root, 'profile');
+  const downloadsDir = join(root, 'downloads');
+  mkdirSync(profileDir, { recursive: true });
+  mkdirSync(downloadsDir, { recursive: true });
+
+  const CDP_DELAY_MS = 60;
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise<void>((r) => wss.once('listening', () => r()));
+  const cdpPort = (wss.address() as AddressInfo).port;
+
+  const targets = new Map<string, { targetId: string; title: string; url: string }>();
+  targets.set('T1', {
+    targetId: 'T1',
+    title: 'Existing Match',
+    url: 'https://existing-match.example/',
+  });
+  targets.set('T2', {
+    targetId: 'T2',
+    title: 'New Tab',
+    url: 'about:blank',
+  });
+  let targetCounter = 2;
+
+  const serpOrganicLinks = new Map<string, string[]>();
+  const stats = {
+    createInFlight: 0,
+    maxCreateInFlight: 0,
+    createCalls: 0,
+    navInFlight: 0,
+    maxNavInFlight: 0,
+    navCalls: 0,
+    organicNavInFlight: 0,
+    maxOrganicNavInFlight: 0,
+    closeInFlight: 0,
+    maxCloseInFlight: 0,
+    closeCalls: 0,
+    reset() {
+      this.createInFlight = 0;
+      this.maxCreateInFlight = 0;
+      this.createCalls = 0;
+      this.navInFlight = 0;
+      this.maxNavInFlight = 0;
+      this.navCalls = 0;
+      this.organicNavInFlight = 0;
+      this.maxOrganicNavInFlight = 0;
+      this.closeInFlight = 0;
+      this.maxCloseInFlight = 0;
+      this.closeCalls = 0;
+    },
+  };
+
+  wss.on('connection', (ws) => {
+    ws.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString('utf8')) as {
+        id?: number;
+        method?: string;
+        sessionId?: string;
+        params?: Record<string, unknown>;
+      };
+      if (msg.method === 'Target.getTargets') {
+        const infos = [...targets.values()].map((t) => ({
+          targetId: t.targetId,
+          type: 'page',
+          title: t.title,
+          url: t.url,
+        }));
+        ws.send(JSON.stringify({ id: msg.id, result: { targetInfos: infos } }));
+        return;
+      }
+      if (msg.method === 'Target.attachToTarget') {
+        const tid = String(msg.params?.targetId ?? 'T1');
+        ws.send(JSON.stringify({ id: msg.id, result: { sessionId: `S-${tid}` } }));
+        return;
+      }
+      if (msg.method === 'Target.createTarget') {
+        stats.createCalls += 1;
+        stats.createInFlight += 1;
+        stats.maxCreateInFlight = Math.max(stats.maxCreateInFlight, stats.createInFlight);
+        setTimeout(() => {
+          stats.createInFlight -= 1;
+          targetCounter += 1;
+          const tid = `T${targetCounter}`;
+          const sid = `S-${tid}`;
+          targets.set(tid, { targetId: tid, title: `Tab ${targetCounter}`, url: 'about:blank' });
+          if (ws.readyState === ws.OPEN) {
+            ws.send(JSON.stringify({ id: msg.id, result: { targetId: tid } }));
+            ws.send(
+              JSON.stringify({
+                method: 'Target.attachedToTarget',
+                params: {
+                  sessionId: sid,
+                  targetInfo: {
+                    targetId: tid,
+                    type: 'page',
+                    title: `Tab ${targetCounter}`,
+                    url: 'about:blank',
+                  },
+                  waitingForDebugger: false,
+                },
+              }),
+            );
+          }
+        }, CDP_DELAY_MS);
+        return;
+      }
+      if (msg.method === 'Page.navigate') {
+        const tid = msg.sessionId?.replace(/^S-/, '') ?? '';
+        const nextUrl = String(msg.params?.url ?? 'about:blank');
+        const isOrganic = !nextUrl.includes('duckduckgo.com') && nextUrl !== 'about:blank';
+        stats.navCalls += 1;
+        stats.navInFlight += 1;
+        stats.maxNavInFlight = Math.max(stats.maxNavInFlight, stats.navInFlight);
+        if (isOrganic) {
+          stats.organicNavInFlight += 1;
+          stats.maxOrganicNavInFlight = Math.max(
+            stats.maxOrganicNavInFlight,
+            stats.organicNavInFlight,
+          );
+        }
+        setTimeout(() => {
+          stats.navInFlight -= 1;
+          if (isOrganic) {
+            stats.organicNavInFlight -= 1;
+          }
+          const entry = targets.get(tid);
+          if (entry) {
+            entry.url = nextUrl;
+            entry.title = `Title ${nextUrl}`;
+          }
+          if (ws.readyState === ws.OPEN) {
+            ws.send(JSON.stringify({ id: msg.id, result: { frameId: `F-${tid}` } }));
+          }
+        }, CDP_DELAY_MS);
+        return;
+      }
+      if (msg.method === 'Target.closeTarget') {
+        const tid = String(msg.params?.targetId ?? '');
+        stats.closeCalls += 1;
+        stats.closeInFlight += 1;
+        stats.maxCloseInFlight = Math.max(stats.maxCloseInFlight, stats.closeInFlight);
+        setTimeout(() => {
+          stats.closeInFlight -= 1;
+          targets.delete(tid);
+          if (ws.readyState === ws.OPEN) {
+            ws.send(JSON.stringify({ id: msg.id, result: { success: true } }));
+            ws.send(JSON.stringify({ method: 'Target.targetDestroyed', params: { targetId: tid } }));
+          }
+        }, CDP_DELAY_MS);
+        return;
+      }
+      if (msg.method === 'Page.getNavigationHistory') {
+        const tid = msg.sessionId?.replace(/^S-/, '') ?? 'T1';
+        const url = targets.get(tid)?.url ?? 'about:blank';
+        ws.send(
+          JSON.stringify({
+            id: msg.id,
+            result: {
+              currentIndex: 0,
+              entries: [{ id: 1, url, title: targets.get(tid)?.title ?? '' }],
+            },
+          }),
+        );
+        return;
+      }
+      if (msg.method === 'Runtime.evaluate') {
+        const tid = msg.sessionId?.replace(/^S-/, '') ?? 'T1';
+        const entry = targets.get(tid);
+        const url = entry?.url ?? 'about:blank';
+        const organicLinks = serpOrganicLinks.get(url) ?? [];
+        ws.send(
+          JSON.stringify({
+            id: msg.id,
+            result: {
+              result: {
+                value: {
+                  url,
+                  title: entry?.title ?? 'Page',
+                  readyState: 'complete',
+                  headings: [`Heading for ${url}`],
+                  topItems: [`Item for ${url}`],
+                  organicLinks,
+                  textPreview: `Content for ${url}`,
+                },
+              },
+            },
+          }),
+        );
+        return;
+      }
+      ws.send(JSON.stringify({ id: msg.id, result: {} }));
+    });
+  });
+
+  let fakeAlive = true;
+  const mgr = new HostBrowserManager({
+    profileDir,
+    downloadsDir,
+    spaceDir: join(root, 'space'),
+    egressBrowserPort: 19999,
+    binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+    viewport: { width: 1280, height: 800, dpr: 1 },
+    launchImpl: async (opts) => {
+      fakeAlive = true;
+      return {
+        binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+        pid: 33449,
+        wsUrl: `ws://127.0.0.1:${cdpPort}`,
+        debugPort: cdpPort,
+        profileDir: opts.profileDir,
+        process: {} as unknown as import('node:child_process').ChildProcess,
+        isAlive: () => fakeAlive,
+        stop: async () => {
+          fakeAlive = false;
+        },
+        onExit: () => () => undefined,
+      };
+    },
+  });
+
+  const dispatcher = new CodeModeDispatcher(localPythonSpawnSpec, { idleTimeoutMs: 60_000 });
+  const controlEvents: HubServerEvent[] = [];
+  let directListTabsCalls = 0;
+  let failOpenUrl: string | null = null;
+
+  const trackedBrowser = new Proxy(mgr, {
+    get(target, prop, receiver) {
+      if (prop === 'listTabs') {
+        return () => {
+          directListTabsCalls += 1;
+          return target.listTabs();
+        };
+      }
+      if (prop === 'newTab') {
+        return async (url?: string, options?: { background?: boolean }) => {
+          if (failOpenUrl && url === failOpenUrl) {
+            return {
+              ok: false,
+              backend: 'host-cdp' as const,
+              activeTabId: null,
+              tabs: [],
+              error: `Simulated blocked open for ${url}`,
+            };
+          }
+          return target.newTab(url, options);
+        };
+      }
+      const val = Reflect.get(target, prop, receiver);
+      return typeof val === 'function' ? val.bind(target) : val;
+    },
+  });
+
+  try {
+    await mgr.ensureStarted();
+    await mgr.listTabs();
+
+    const { runMcpTool } = createMcpActionRunner({
+      autoYieldOnAgentTask: false,
+      workspaceDir: root,
+      arbiter: new InputArbiter({ initialState: 'AGENT_CONTROL' }),
+      osUsers: new OsUserManager(),
+      shellRuns: new ShellRunRegistry(),
+      declaredOutputs: new DeclaredOutputsStore({ getSpaceDir: () => root }),
+      outputOwners: new Map(),
+      activityLog: [],
+      activeCodeModeAborts: new Set(),
+      getMcpRuntime: () =>
+        ({
+          execute: async () => ({
+            ok: true,
+            data: {},
+            epoch: 0,
+            controlState: 'AGENT_CONTROL' as const,
+            disposition: { delivery: 'confirmed' as const, retry: 'safe' as const },
+          }),
+        }) as unknown as ReturnType<typeof createMcpRuntime>,
+      getHostBrowser: () => trackedBrowser,
+      getShadow: () => undefined,
+      getSessionTracker: () => null,
+      getCurrentSpaceState: () => ({
+        initialized: true,
+        spaceDir: root,
+        defaultSpaceDir: root,
+        linkedFolders: [],
+      }),
+      getEffectiveSpaceRoots: () => [],
+      getNetworkEgressPolicy: () => ({ mode: 'all', allowedDomains: [] }),
+      getOrCreateCodeModeDispatcher: () => dispatcher,
+      recordMcpClient: () => 'test-client',
+      listOutputsWithOwners: async () => [],
+      findLinkedFolderForHostPath: () => ({ approved: false }),
+      requestHostFolderLinkFromMcp: async () => ({ approved: false, reason: 'denied' }),
+      isFolderApprovalTakeoverActive: () => false,
+      setFolderApprovalTakeoverActive: () => {},
+      hasPendingFolderLinkRequests: () => false,
+      cancelAllPendingFolderLinkRequests: () => {},
+      getLastHumanClientId: () => 'human',
+      setLastHumanClientId: () => {},
+      clearExternalAgentIdleTimer: () => {},
+      incrementActiveExternalAgentTools: () => {},
+      decrementActiveExternalAgentTools: () => 0,
+      scheduleExternalAgentIdleYield: () => {},
+      nextSeq: () => controlEvents.length + 1,
+      makeStateEvent: () => ({
+        type: 'session.state',
+        seq: 1,
+        state: 'AGENT_CONTROL',
+        epoch: 0,
+        controllerClientId: null,
+        locked: false,
+      }),
+      broadcastControlEvent: (ev) => {
+        controlEvents.push(ev);
+      },
+      broadcastActivityEvent: () => {},
+    });
+
+    // Warm up CodeModeDispatcher so worker spawn latency does not skew the wall-clock benchmark.
+    const warmupRes = await runMcpTool(
+      'hi0_execute',
+      { language: 'javascript', code: 'return 1;' },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+    assert.equal(warmupRes.ok, true);
+
+    // Scenario A: 6 search URLs exercising Phase 1 (reusableBlankTab + 5 background opens
+    // capped at concurrency 4), Phase 2 (3 concurrent organic navigations + 1 reuse_tab close +
+    // usedHosts deduplication), and Phase 4 (2 concurrent leftover SERP tab closes).
+    const sixSearchUrls = [
+      'https://duckduckgo.com/?q=topic%20zero',
+      'https://duckduckgo.com/?q=topic%20one',
+      'https://duckduckgo.com/?q=topic%20two',
+      'https://duckduckgo.com/?q=topic%20three',
+      'https://duckduckgo.com/?q=topic%20four',
+      'https://duckduckgo.com/?q=topic%20five',
+    ];
+    serpOrganicLinks.set(sixSearchUrls[0]!, [
+      'https://alpha.example/article-1',
+      'https://existing-match.example/',
+    ]);
+    serpOrganicLinks.set(sixSearchUrls[1]!, [
+      'https://existing-match.example/',
+    ]);
+    serpOrganicLinks.set(sixSearchUrls[2]!, [
+      'https://alpha.example/duplicate-host',
+      'https://beta.example/story-2',
+    ]);
+    serpOrganicLinks.set(sixSearchUrls[3]!, [
+      'https://gamma.example/story-3',
+    ]);
+    // Already-used host links let SERP DOM readiness finish immediately while still leaving
+    // slots 4 and 5 unpenetrated so Phase 4 closes both leftover SERP tabs concurrently.
+    serpOrganicLinks.set(sixSearchUrls[4]!, ['https://alpha.example/already-used-4']);
+    serpOrganicLinks.set(sixSearchUrls[5]!, ['https://beta.example/already-used-5']);
+
+    directListTabsCalls = 0;
+    stats.reset();
+    const tA0 = performance.now();
+    const resA = await runMcpTool(
+      'hi0_execute',
+      {
+        language: 'javascript',
+        code: `return await hi0.app.openSources(${JSON.stringify(sixSearchUrls)});`,
+      },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+    const elapsedAMs = performance.now() - tA0;
+    assert.equal(resA.ok, true, JSON.stringify(resA));
+    const dataA = (resA.data as { result?: Record<string, unknown> })?.result as {
+      mode: string;
+      discoveredUrls: string[];
+      sources: Array<{ url: string; mode: string; targetId: string }>;
+    };
+
+    // Sequential lower bound: (5 createTarget + 9 Page.navigate + 3 Target.closeTarget) * 60ms = 1020ms
+    const sequentialFloorAMs =
+      (stats.createCalls + stats.navCalls + stats.closeCalls) * CDP_DELAY_MS;
+    console.log(
+      `[bench:concurrent-open-sources-6] elapsedMs=${elapsedAMs.toFixed(1)} sequentialFloorMs=${sequentialFloorAMs} directListTabsCalls=${directListTabsCalls} maxCreate=${stats.maxCreateInFlight} maxOrganicNav=${stats.maxOrganicNavInFlight} maxClose=${stats.maxCloseInFlight}`,
+    );
+
+    assert.ok(
+      directListTabsCalls <= 3,
+      `Expected <= 3 direct listTabsNow() calls across Phase 1+2+3+4, got ${directListTabsCalls}`,
+    );
+    assert.ok(
+      stats.maxCreateInFlight >= 2 && stats.maxCreateInFlight <= 4,
+      `Expected Phase 1 Target.createTarget concurrency in [2, 4], got ${stats.maxCreateInFlight}`,
+    );
+    assert.ok(
+      stats.maxOrganicNavInFlight >= 2,
+      `Expected Phase 2 organic Page.navigate concurrency >= 2, got ${stats.maxOrganicNavInFlight}`,
+    );
+    assert.ok(
+      stats.maxCloseInFlight >= 2,
+      `Expected Phase 4 Target.closeTarget concurrency >= 2, got ${stats.maxCloseInFlight}`,
+    );
+    assert.ok(
+      elapsedAMs < sequentialFloorAMs * 0.75,
+      `Expected concurrent openSources (${elapsedAMs.toFixed(1)}ms) to beat sequential floor (${sequentialFloorAMs}ms)`,
+    );
+    assert.equal(dataA.mode, 'multi_source_parallel');
+    assert.deepEqual(dataA.discoveredUrls, [
+      'https://alpha.example/article-1',
+      'https://existing-match.example/',
+      'https://beta.example/story-2',
+      'https://gamma.example/story-3',
+    ]);
+    assert.deepEqual(
+      dataA.sources.map((s) => s.url),
+      [
+        'https://alpha.example/article-1',
+        'https://existing-match.example/',
+        'https://beta.example/story-2',
+        'https://gamma.example/story-3',
+      ],
+    );
+    assert.equal(dataA.sources[1]?.mode, 'reuse_tab');
+    assert.equal(dataA.sources[1]?.targetId, 'T1');
+    const remainingUrlsAfterA = [...targets.values()].map((t) => t.url);
+    assert.ok(
+      !remainingUrlsAfterA.some((u) => u.includes('duckduckgo.com')),
+      `Expected zero leftover search tabs after Phase 4 cleanup, got ${JSON.stringify(remainingUrlsAfterA)}`,
+    );
+
+    // Scenario B: Single search query with 3 organic links -> Phase 2 replaces slot 0 and
+    // Phase 3 opens 2 bonus tabs concurrently, still bounded to <= 3 listTabsNow() calls.
+    serpOrganicLinks.set('https://duckduckgo.com/?q=bonus%20parallel%20query', [
+      'https://bonus-0.example/post',
+      'https://bonus-1.example/post',
+      'https://bonus-2.example/post',
+    ]);
+    directListTabsCalls = 0;
+    stats.reset();
+    const resB = await runMcpTool(
+      'hi0_execute',
+      {
+        language: 'javascript',
+        code: `return await hi0.app.openSources({ queries: ['bonus parallel query'] });`,
+      },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+    assert.equal(resB.ok, true, JSON.stringify(resB));
+    const dataB = (resB.data as { result?: Record<string, unknown> })?.result as {
+      mode: string;
+      discoveredUrls: string[];
+      sources: Array<{ url: string; mode: string }>;
+    };
+    assert.ok(
+      directListTabsCalls <= 3,
+      `Expected <= 3 direct listTabsNow() calls for single-query + 2 bonus tabs, got ${directListTabsCalls}`,
+    );
+    assert.equal(
+      stats.maxCreateInFlight,
+      2,
+      `Expected Phase 3 bonus openTab calls to run concurrently (maxCreateInFlight=2), got ${stats.maxCreateInFlight}`,
+    );
+    assert.equal(dataB.mode, 'search_multi_source');
+    assert.deepEqual(dataB.discoveredUrls, [
+      'https://bonus-0.example/post',
+      'https://bonus-1.example/post',
+      'https://bonus-2.example/post',
+    ]);
+    assert.deepEqual(
+      dataB.sources.map((s) => s.url),
+      [
+        'https://bonus-0.example/post',
+        'https://bonus-1.example/post',
+        'https://bonus-2.example/post',
+      ],
+    );
+
+    // Scenario C1: reusableBlankTab assigned to at most one slot (slot 1 when slot 0 is reuse_tab)
+    const blankTid = `T${++targetCounter}`;
+    targets.set(blankTid, { targetId: blankTid, title: 'Blank', url: 'about:blank' });
+    await mgr.listTabs();
+    directListTabsCalls = 0;
+    const resC1 = await runMcpTool(
+      'hi0_execute',
+      {
+        language: 'javascript',
+        code: `return await hi0.app.openSources(['https://existing-match.example/', 'https://blank-slot-1.example/', 'https://new-slot-2.example/']);`,
+      },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+    assert.equal(resC1.ok, true, JSON.stringify(resC1));
+    const dataC1 = (resC1.data as { result?: Record<string, unknown> })?.result as {
+      sources: Array<{ url: string; mode: string; targetId: string }>;
+    };
+    assert.deepEqual(
+      dataC1.sources.map((s) => ({ url: s.url, mode: s.mode })),
+      [
+        { url: 'https://existing-match.example/', mode: 'reuse_tab' },
+        { url: 'https://blank-slot-1.example/', mode: 'fast_navigate' },
+        { url: 'https://new-slot-2.example/', mode: 'new_tab' },
+      ],
+    );
+    assert.equal(dataC1.sources[1]?.targetId, blankTid);
+
+    // Scenario C2: replaceActive navigates the active tab in-place for slot 0 and skips SERP replacement
+    const beforeReplace = await mgr.listTabs();
+    const expectedActiveId = beforeReplace.activeTabId;
+    const resC2 = await runMcpTool(
+      'hi0_execute',
+      {
+        language: 'javascript',
+        code: `return await hi0.app.openSources(['https://replaced-active.example/'], { replaceActive: true });`,
+      },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+    assert.equal(resC2.ok, true, JSON.stringify(resC2));
+    const dataC2 = (resC2.data as { result?: Record<string, unknown> })?.result as {
+      mode: string;
+      sources: Array<{ url: string; mode: string; targetId: string }>;
+    };
+    assert.equal(dataC2.mode, 'fast_navigate');
+    assert.equal(dataC2.sources[0]?.targetId, expectedActiveId);
+    assert.equal(dataC2.sources[0]?.url, 'https://replaced-active.example/');
+
+    // Scenario C3: Background openTab failure surfaces ACTION_BLOCKED cleanly
+    failOpenUrl = 'https://blocked-bg.example/';
+    const resC3 = await runMcpTool(
+      'hi0_execute',
+      {
+        language: 'javascript',
+        code: `return await hi0.app.openSources(['https://ok-fg.example/', 'https://blocked-bg.example/']);`,
+      },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+    failOpenUrl = null;
+    assert.equal(resC3.ok, false, `Expected failure for blocked background tab, got ${JSON.stringify(resC3)}`);
+    assert.match(
+      JSON.stringify(resC3),
+      /ACTION_BLOCKED|Simulated blocked open/,
+    );
+  } finally {
+    dispatcher.close();
+    await mgr.stop();
+    await new Promise<void>((r) => wss.close(() => r()));
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+

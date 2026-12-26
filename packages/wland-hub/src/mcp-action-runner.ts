@@ -58,6 +58,28 @@ import type { ShellWakeTrigger } from './shell-wake.js';
 import type { LinkedHostFolder, SpaceState } from './space-config.js';
 import type { OsUser, OsUserManager } from './users.js';
 
+const OPEN_SOURCES_TAB_CONCURRENCY = 4;
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  const workerCount = Math.min(Math.max(1, limit), items.length);
+  let nextIndex = 0;
+  const runWorker = async () => {
+    while (nextIndex < items.length) {
+      const idx = nextIndex;
+      nextIndex += 1;
+      results[idx] = await worker(items[idx]!, idx);
+    }
+  };
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  return results;
+}
+
 const MAX_OUTPUT_TAIL_CHARS = 16_000;
 const MAX_ACTIVITY_ENTRIES = 500;
 
@@ -1350,15 +1372,18 @@ export function createMcpActionRunner(deps: {
                       let reusableBlankTab =
                         before.tabs.find((item) => isBlankOrNewTabPageUrl(item.url)) ?? null;
 
-                      const openedTargets: Array<{
+                      type OpenedTargetSlot = {
                         targetId: string | null;
                         url: string;
                         mode: 'reuse_tab' | 'fast_navigate' | 'new_tab';
                         previousUrl?: string;
-                      }> = [];
+                      };
+                      const openedTargets: OpenedTargetSlot[] = new Array(deduped.length);
 
-                      for (let i = 0; i < deduped.length; i += 1) {
-                        const targetUrl = deduped[i]!;
+                      // Phase 1a: Process slot 0 first so lazy browser startup, replaceActive,
+                      // and foreground activation complete before background tab calls start.
+                      if (deduped.length > 0) {
+                        const targetUrl = deduped[0]!;
                         const targetKey = normalizeComparableUrl(targetUrl);
                         const exactExisting = latest.tabs.find(
                           (item) =>
@@ -1368,125 +1393,262 @@ export function createMcpActionRunner(deps: {
 
                         if (exactExisting) {
                           const tid = exactExisting.targetId || exactExisting.id;
-                          if (i === 0) {
-                            const activated = bridge?.activateTab
-                              ? await bridge.activateTab(tid)
-                              : browser
-                                ? await browser.activateTab(tid)
-                                : null;
-                            if (activated?.ok && Array.isArray(activated.tabs)) {
-                              latest = {
-                                ...activated,
-                                tabs: activated.tabs.map((item) => ({ ...item })),
-                              };
-                            } else {
-                              latest.activeTabId = tid;
-                            }
+                          const activated = bridge?.activateTab
+                            ? await bridge.activateTab(tid)
+                            : browser
+                              ? await browser.activateTab(tid)
+                              : null;
+                          if (activated?.ok && Array.isArray(activated.tabs)) {
+                            latest = {
+                              ...activated,
+                              tabs: activated.tabs.map((item) => ({ ...item })),
+                            };
+                          } else {
+                            latest.activeTabId = tid;
                           }
-                          openedTargets.push({
+                          openedTargets[0] = {
                             targetId: tid,
                             url: targetUrl,
                             mode: 'reuse_tab',
                             previousUrl: exactExisting.url,
-                          });
-                          continue;
-                        }
+                          };
+                        } else {
+                          const inPlaceTarget =
+                            replaceActive && activeTab ? activeTab : reusableBlankTab;
 
-                        const inPlaceTarget =
-                          i === 0 && replaceActive && activeTab
-                            ? activeTab
-                            : reusableBlankTab;
-
-                        if (inPlaceTarget) {
-                          if (reusableBlankTab && inPlaceTarget.id === reusableBlankTab.id) {
-                            reusableBlankTab = null;
-                          }
-                          const tid = inPlaceTarget.targetId || inPlaceTarget.id;
-                          if (i === 0 && latest.activeTabId && latest.activeTabId !== tid) {
-                            const activated = bridge?.activateTab
-                              ? await bridge.activateTab(tid)
-                              : browser
-                                ? await browser.activateTab(tid)
-                                : null;
-                            if (activated?.ok && Array.isArray(activated.tabs)) {
-                              latest = {
-                                ...activated,
-                                tabs: activated.tabs.map((item) => ({ ...item })),
-                              };
-                            } else {
-                              latest.activeTabId = tid;
+                          if (inPlaceTarget) {
+                            if (reusableBlankTab && inPlaceTarget.id === reusableBlankTab.id) {
+                              reusableBlankTab = null;
                             }
-                          }
-                          const navRes = bridge?.navigateTab
-                            ? await bridge.navigateTab(tid, targetUrl)
-                            : browser
-                              ? await browser.navigate(tid, targetUrl)
-                              : null;
-                          if (!navRes || !navRes.ok) {
-                            return {
-                              id: rpcReq.id,
-                              ok: false,
-                              error: {
-                                code: 'ACTION_BLOCKED',
-                                message: navRes?.error ?? `Failed to navigate to ${targetUrl}`,
-                              },
+                            const tid = inPlaceTarget.targetId || inPlaceTarget.id;
+                            if (latest.activeTabId && latest.activeTabId !== tid) {
+                              const activated = bridge?.activateTab
+                                ? await bridge.activateTab(tid)
+                                : browser
+                                  ? await browser.activateTab(tid)
+                                  : null;
+                              if (activated?.ok && Array.isArray(activated.tabs)) {
+                                latest = {
+                                  ...activated,
+                                  tabs: activated.tabs.map((item) => ({ ...item })),
+                                };
+                              } else {
+                                latest.activeTabId = tid;
+                              }
+                            }
+                            const navRes = bridge?.navigateTab
+                              ? await bridge.navigateTab(tid, targetUrl)
+                              : browser
+                                ? await browser.navigate(tid, targetUrl)
+                                : null;
+                            if (!navRes || !navRes.ok) {
+                              return {
+                                id: rpcReq.id,
+                                ok: false,
+                                error: {
+                                  code: 'ACTION_BLOCKED',
+                                  message: navRes?.error ?? `Failed to navigate to ${targetUrl}`,
+                                },
+                              };
+                            }
+                            const matched = latest.tabs.find(
+                              (item) => item.targetId === tid || item.id === tid,
+                            );
+                            if (matched) {
+                              matched.url = targetUrl;
+                            }
+                            openedTargets[0] = {
+                              targetId: tid,
+                              url: targetUrl,
+                              mode: 'fast_navigate',
+                              previousUrl: inPlaceTarget.url,
+                            };
+                          } else {
+                            const prevIds = new Set(
+                              latest.tabs.map((item) => item.targetId || item.id),
+                            );
+                            const created = bridge?.openTab
+                              ? await bridge.openTab(targetUrl, { background: false })
+                              : browser
+                                ? await browser.newTab(targetUrl, { background: false })
+                                : null;
+                            if (!created || !created.ok) {
+                              return {
+                                id: rpcReq.id,
+                                ok: false,
+                                error: {
+                                  code: 'ACTION_BLOCKED',
+                                  message:
+                                    created?.error ?? `Failed to open tab for ${targetUrl}`,
+                                },
+                              };
+                            }
+                            const added =
+                              created.tab ??
+                              created.tabs.find(
+                                (item) => !prevIds.has(item.targetId || item.id),
+                              ) ??
+                              created.tabs[created.tabs.length - 1];
+                            if (Array.isArray(created.tabs) && created.tabs.length > 0) {
+                              latest = {
+                                ...created,
+                                tabs: created.tabs.map((item) => ({ ...item })),
+                              };
+                            } else if (added) {
+                              latest = {
+                                ...latest,
+                                activeTabId: created.activeTabId ?? latest.activeTabId,
+                                tabs: [...latest.tabs, { ...added }],
+                              };
+                            }
+                            openedTargets[0] = {
+                              targetId: added ? added.targetId || added.id : created.activeTabId,
+                              url: targetUrl,
+                              mode: 'new_tab',
                             };
                           }
+                        }
+                      }
+
+                      // Phase 1b: Synchronously plan slots 1..N-1 against the updated latest.tabs
+                      // cache, assigning at most one reusableBlankTab in index order.
+                      type Phase1BgPlan =
+                        | {
+                            kind: 'fast_navigate';
+                            index: number;
+                            targetId: string;
+                            targetUrl: string;
+                            previousUrl: string;
+                          }
+                        | {
+                            kind: 'new_tab';
+                            index: number;
+                            targetUrl: string;
+                          };
+                      const bgPlans: Phase1BgPlan[] = [];
+                      for (let i = 1; i < deduped.length; i += 1) {
+                        const targetUrl = deduped[i]!;
+                        const targetKey = normalizeComparableUrl(targetUrl);
+                        const exactExisting = latest.tabs.find(
+                          (item) =>
+                            !isBlankOrNewTabPageUrl(item.url) &&
+                            normalizeComparableUrl(item.url) === targetKey,
+                        );
+                        if (exactExisting) {
+                          const tid = exactExisting.targetId || exactExisting.id;
+                          openedTargets[i] = {
+                            targetId: tid,
+                            url: targetUrl,
+                            mode: 'reuse_tab',
+                            previousUrl: exactExisting.url,
+                          };
+                          continue;
+                        }
+                        if (reusableBlankTab) {
+                          const blankTab = reusableBlankTab;
+                          reusableBlankTab = null;
+                          const tid = blankTab.targetId || blankTab.id;
                           const matched = latest.tabs.find(
                             (item) => item.targetId === tid || item.id === tid,
                           );
                           if (matched) {
                             matched.url = targetUrl;
                           }
-                          openedTargets.push({
+                          bgPlans.push({
+                            kind: 'fast_navigate',
+                            index: i,
                             targetId: tid,
-                            url: targetUrl,
-                            mode: 'fast_navigate',
-                            previousUrl: inPlaceTarget.url,
+                            targetUrl,
+                            previousUrl: blankTab.url,
                           });
                         } else {
-                          const prevIds = new Set(
-                            latest.tabs.map((item) => item.targetId || item.id),
-                          );
-                          const created = bridge?.openTab
-                            ? await bridge.openTab(targetUrl, { background: i > 0 })
-                            : browser
-                              ? await browser.newTab(targetUrl, { background: i > 0 })
-                              : null;
-                          if (!created || !created.ok) {
+                          bgPlans.push({
+                            kind: 'new_tab',
+                            index: i,
+                            targetUrl,
+                          });
+                        }
+                      }
+
+                      // Run independent background tab operations with bounded concurrency (cap 4)
+                      // and assemble openedTargets in original deduped index order.
+                      const bgResults = await mapWithConcurrency(
+                        bgPlans,
+                        OPEN_SOURCES_TAB_CONCURRENCY,
+                        async (
+                          plan,
+                        ): Promise<
+                          | { ok: true; index: number; slot: OpenedTargetSlot }
+                          | { ok: false; errorMessage: string }
+                        > => {
+                          if (plan.kind === 'fast_navigate') {
+                            const navRes = bridge?.navigateTab
+                              ? await bridge.navigateTab(plan.targetId, plan.targetUrl)
+                              : browser
+                                ? await browser.navigate(plan.targetId, plan.targetUrl)
+                                : null;
+                            if (!navRes || !navRes.ok) {
+                              return {
+                                ok: false,
+                                errorMessage:
+                                  navRes?.error ?? `Failed to navigate to ${plan.targetUrl}`,
+                              };
+                            }
                             return {
-                              id: rpcReq.id,
-                              ok: false,
-                              error: {
-                                code: 'ACTION_BLOCKED',
-                                message: created?.error ?? `Failed to open tab for ${targetUrl}`,
+                              ok: true,
+                              index: plan.index,
+                              slot: {
+                                targetId: plan.targetId,
+                                url: plan.targetUrl,
+                                mode: 'fast_navigate',
+                                previousUrl: plan.previousUrl,
                               },
                             };
                           }
+
+                          const created = bridge?.openTab
+                            ? await bridge.openTab(plan.targetUrl, { background: true })
+                            : browser
+                              ? await browser.newTab(plan.targetUrl, { background: true })
+                              : null;
+                          if (!created || !created.ok) {
+                            return {
+                              ok: false,
+                              errorMessage:
+                                created?.error ?? `Failed to open tab for ${plan.targetUrl}`,
+                            };
+                          }
+                          const targetKey = normalizeComparableUrl(plan.targetUrl);
                           const added =
                             created.tab ??
                             created.tabs.find(
-                              (item) => !prevIds.has(item.targetId || item.id),
+                              (item) => normalizeComparableUrl(item.url) === targetKey,
                             ) ??
                             created.tabs[created.tabs.length - 1];
-                          if (Array.isArray(created.tabs) && created.tabs.length > 0) {
-                            latest = {
-                              ...created,
-                              tabs: created.tabs.map((item) => ({ ...item })),
-                            };
-                          } else if (added) {
-                            latest = {
-                              ...latest,
-                              activeTabId: created.activeTabId ?? latest.activeTabId,
-                              tabs: [...latest.tabs, { ...added }],
-                            };
-                          }
-                          openedTargets.push({
-                            targetId: added ? added.targetId || added.id : created.activeTabId,
-                            url: targetUrl,
-                            mode: 'new_tab',
-                          });
+                          return {
+                            ok: true,
+                            index: plan.index,
+                            slot: {
+                              targetId: added ? added.targetId || added.id : created.activeTabId,
+                              url: plan.targetUrl,
+                              mode: 'new_tab',
+                            },
+                          };
+                        },
+                      );
+
+                      for (const bgRes of bgResults) {
+                        if (!bgRes.ok) {
+                          return {
+                            id: rpcReq.id,
+                            ok: false,
+                            error: {
+                              code: 'ACTION_BLOCKED',
+                              message: bgRes.errorMessage,
+                            },
+                          };
                         }
+                        openedTargets[bgRes.index] = bgRes.slot;
                       }
 
                       const cdpEval = bridge?.cdpCommand
@@ -1651,6 +1813,60 @@ export function createMcpActionRunner(deps: {
                           previousUrl?: string;
                         }> = [];
 
+                        // Fetch current tab list once before Phase 2 and share a mutable in-memory
+                        // tab map across both Phase 2 (SERP replacement) and Phase 3 (bonus tabs).
+                        const curState = await listTabsNow();
+                        const cachedTabsById = new Map<
+                          string,
+                          { id: string; targetId?: string; url: string }
+                        >();
+                        for (const item of curState.tabs) {
+                          const key = item.targetId || item.id;
+                          if (key) {
+                            cachedTabsById.set(key, {
+                              id: item.id,
+                              ...(item.targetId ? { targetId: item.targetId } : {}),
+                              url: item.url,
+                            });
+                          }
+                        }
+                        const findCachedComparableTab = (targetUrl: string, excludeTid?: string) => {
+                          const targetKey = normalizeComparableUrl(targetUrl);
+                          for (const item of cachedTabsById.values()) {
+                            const itemTid = item.targetId || item.id;
+                            if (excludeTid && itemTid === excludeTid) continue;
+                            if (
+                              !isBlankOrNewTabPageUrl(item.url) &&
+                              normalizeComparableUrl(item.url) === targetKey
+                            ) {
+                              return item;
+                            }
+                          }
+                          return undefined;
+                        };
+
+                        // Phase 2: Plan SERP replacements synchronously in index order so
+                        // usedHosts deduplication, replacedSlots order, and discoveredUrls order
+                        // stay deterministic, then run independent close/navigate calls concurrently.
+                        type Phase2Plan =
+                          | {
+                              kind: 'reuse_and_close';
+                              sourceIndex: number;
+                              closeTid: string;
+                              reuseTid: string;
+                              nextRealUrl: string;
+                              previousUrl: string;
+                            }
+                          | {
+                              kind: 'navigate';
+                              sourceIndex: number;
+                              tid: string;
+                              nextRealUrl: string;
+                              previousUrl: string;
+                              hadCachedEntry: boolean;
+                              previousCachedUrl?: string;
+                            };
+                        const phase2Plans: Phase2Plan[] = [];
                         for (let i = 0; i < sources.length; i += 1) {
                           const src = sources[i]!;
                           const slot = openedTargets[i]!;
@@ -1661,87 +1877,195 @@ export function createMcpActionRunner(deps: {
                           const tid = src.targetId ?? slot.targetId;
                           if (!nextRealUrl || !tid) continue;
 
-                          const curState = await listTabsNow();
-                          const existingComp = curState.tabs.find(
-                            (item) =>
-                              (item.targetId || item.id) !== tid &&
-                              !isBlankOrNewTabPageUrl(item.url) &&
-                              normalizeComparableUrl(item.url) ===
-                                normalizeComparableUrl(nextRealUrl),
-                          );
+                          const existingComp = findCachedComparableTab(nextRealUrl, tid);
                           if (existingComp) {
-                            await closeSlotTarget(tid);
-                            discoveredUrls.push(nextRealUrl);
-                            replacedSlots.push({
+                            cachedTabsById.delete(tid);
+                            phase2Plans.push({
+                              kind: 'reuse_and_close',
                               sourceIndex: i,
-                              targetId: existingComp.targetId || existingComp.id,
-                              url: nextRealUrl,
-                              mode: 'reuse_tab',
+                              closeTid: tid,
+                              reuseTid: existingComp.targetId || existingComp.id,
+                              nextRealUrl,
                               previousUrl: existingComp.url,
                             });
-                            continue;
-                          }
-
-                          const navRes = bridge?.navigateTab
-                            ? await bridge.navigateTab(tid, nextRealUrl)
-                            : browser
-                              ? await browser.navigate(tid, nextRealUrl)
-                              : null;
-                          if (navRes?.ok) {
-                            discoveredUrls.push(nextRealUrl);
-                            replacedSlots.push({
+                          } else {
+                            const cached = cachedTabsById.get(tid);
+                            const hadCachedEntry = Boolean(cached);
+                            const previousCachedUrl = cached?.url;
+                            if (cached) {
+                              cached.url = nextRealUrl;
+                            } else {
+                              cachedTabsById.set(tid, {
+                                id: tid,
+                                targetId: tid,
+                                url: nextRealUrl,
+                              });
+                            }
+                            phase2Plans.push({
+                              kind: 'navigate',
                               sourceIndex: i,
-                              targetId: tid,
-                              url: nextRealUrl,
-                              mode: 'fast_navigate',
+                              tid,
+                              nextRealUrl,
                               previousUrl: src.url,
+                              hadCachedEntry,
+                              previousCachedUrl,
                             });
                           }
                         }
 
+                        const phase2Results = await mapWithConcurrency(
+                          phase2Plans,
+                          OPEN_SOURCES_TAB_CONCURRENCY,
+                          async (plan) => {
+                            if (plan.kind === 'reuse_and_close') {
+                              await closeSlotTarget(plan.closeTid);
+                              return { ok: true as const, plan };
+                            }
+                            const navRes = bridge?.navigateTab
+                              ? await bridge.navigateTab(plan.tid, plan.nextRealUrl)
+                              : browser
+                                ? await browser.navigate(plan.tid, plan.nextRealUrl)
+                                : null;
+                            if (!navRes?.ok) {
+                              if (plan.hadCachedEntry && plan.previousCachedUrl !== undefined) {
+                                const cached = cachedTabsById.get(plan.tid);
+                                if (cached) cached.url = plan.previousCachedUrl;
+                              } else {
+                                cachedTabsById.delete(plan.tid);
+                              }
+                              return { ok: false as const, plan };
+                            }
+                            return { ok: true as const, plan };
+                          },
+                        );
+
+                        for (const res of phase2Results) {
+                          if (!res.ok) continue;
+                          const { plan } = res;
+                          if (plan.kind === 'reuse_and_close') {
+                            discoveredUrls.push(plan.nextRealUrl);
+                            replacedSlots.push({
+                              sourceIndex: plan.sourceIndex,
+                              targetId: plan.reuseTid,
+                              url: plan.nextRealUrl,
+                              mode: 'reuse_tab',
+                              previousUrl: plan.previousUrl,
+                            });
+                          } else {
+                            discoveredUrls.push(plan.nextRealUrl);
+                            replacedSlots.push({
+                              sourceIndex: plan.sourceIndex,
+                              targetId: plan.tid,
+                              url: plan.nextRealUrl,
+                              mode: 'fast_navigate',
+                              previousUrl: plan.previousUrl,
+                            });
+                          }
+                        }
+
+                        // Phase 3: Plan bonus organic tabs synchronously in index order against the
+                        // updated cached tab map, then run independent background openTab calls
+                        // concurrently while updating cachedTabsById.
+                        type Phase3Plan =
+                          | {
+                              kind: 'reuse_tab';
+                              bonusUrl: string;
+                              targetId: string;
+                              previousUrl: string;
+                            }
+                          | {
+                              kind: 'new_tab';
+                              bonusUrl: string;
+                            };
+                        const phase3Plans: Phase3Plan[] = [];
                         const maxBonusTabs =
                           deduped.length === 1 ? 2 : Math.max(0, 3 - sources.length);
                         for (let b = 0; b < maxBonusTabs; b += 1) {
                           const bonusUrl = takeNextFreshOrganic(undefined);
                           if (!bonusUrl) break;
-                          const curState = await listTabsNow();
-                          const existingComp = curState.tabs.find(
-                            (item) =>
-                              !isBlankOrNewTabPageUrl(item.url) &&
-                              normalizeComparableUrl(item.url) === normalizeComparableUrl(bonusUrl),
-                          );
+                          const existingComp = findCachedComparableTab(bonusUrl);
                           if (existingComp) {
-                            discoveredUrls.push(bonusUrl);
-                            extraSlots.push({
+                            phase3Plans.push({
+                              kind: 'reuse_tab',
+                              bonusUrl,
                               targetId: existingComp.targetId || existingComp.id,
-                              url: bonusUrl,
-                              mode: 'reuse_tab',
                               previousUrl: existingComp.url,
                             });
-                            continue;
+                          } else {
+                            phase3Plans.push({
+                              kind: 'new_tab',
+                              bonusUrl,
+                            });
                           }
-                          const prevIds = new Set(
-                            curState.tabs.map((item) => item.targetId || item.id),
-                          );
-                          const created = bridge?.openTab
-                            ? await bridge.openTab(bonusUrl, { background: true })
-                            : browser
-                              ? await browser.newTab(bonusUrl, { background: true })
-                              : null;
-                          if (created?.ok) {
+                        }
+
+                        const phase3Results = await mapWithConcurrency(
+                          phase3Plans,
+                          OPEN_SOURCES_TAB_CONCURRENCY,
+                          async (
+                            plan,
+                          ): Promise<
+                            | {
+                                ok: true;
+                                bonusUrl: string;
+                                slot: {
+                                  targetId: string | null;
+                                  url: string;
+                                  mode: 'reuse_tab' | 'fast_navigate' | 'new_tab';
+                                  previousUrl?: string;
+                                };
+                              }
+                            | { ok: false }
+                          > => {
+                            if (plan.kind === 'reuse_tab') {
+                              return {
+                                ok: true,
+                                bonusUrl: plan.bonusUrl,
+                                slot: {
+                                  targetId: plan.targetId,
+                                  url: plan.bonusUrl,
+                                  mode: 'reuse_tab',
+                                  previousUrl: plan.previousUrl,
+                                },
+                              };
+                            }
+                            const created = bridge?.openTab
+                              ? await bridge.openTab(plan.bonusUrl, { background: true })
+                              : browser
+                                ? await browser.newTab(plan.bonusUrl, { background: true })
+                                : null;
+                            if (!created?.ok) {
+                              return { ok: false };
+                            }
+                            const targetKey = normalizeComparableUrl(plan.bonusUrl);
                             const added =
                               created.tab ??
                               created.tabs.find(
-                                (item) => !prevIds.has(item.targetId || item.id),
+                                (item) => normalizeComparableUrl(item.url) === targetKey,
                               ) ??
                               created.tabs[created.tabs.length - 1];
-                            discoveredUrls.push(bonusUrl);
-                            extraSlots.push({
-                              targetId: added ? added.targetId || added.id : created.activeTabId,
-                              url: bonusUrl,
-                              mode: 'new_tab',
-                            });
-                          }
+                            const addedTid = added
+                              ? added.targetId || added.id
+                              : created.activeTabId;
+                            if (added && addedTid) {
+                              cachedTabsById.set(addedTid, { ...added });
+                            }
+                            return {
+                              ok: true,
+                              bonusUrl: plan.bonusUrl,
+                              slot: {
+                                targetId: addedTid,
+                                url: plan.bonusUrl,
+                                mode: 'new_tab',
+                              },
+                            };
+                          },
+                        );
+
+                        for (const res of phase3Results) {
+                          if (!res.ok) continue;
+                          discoveredUrls.push(res.bonusUrl);
+                          extraSlots.push(res.slot);
                         }
 
                         if (replacedSlots.length > 0 || extraSlots.length > 0) {
@@ -1778,13 +2102,21 @@ export function createMcpActionRunner(deps: {
                         );
                         if (hasAnyRealDestination) {
                           const cleanedSources: typeof sources = [];
+                          const leftoverCloseTargets: string[] = [];
                           for (let i = 0; i < sources.length; i += 1) {
                             const item = sources[i]!;
                             if (isSearchEnginePageUrl(item.url)) {
-                              await closeSlotTarget(item.targetId ?? openedTargets[i]?.targetId);
+                              const tid = item.targetId ?? openedTargets[i]?.targetId;
+                              if (tid) leftoverCloseTargets.push(tid);
                               continue;
                             }
                             cleanedSources.push(item);
+                          }
+                          if (leftoverCloseTargets.length > 0) {
+                            const uniqueTargets = Array.from(new Set(leftoverCloseTargets));
+                            await Promise.allSettled(
+                              uniqueTargets.map((tid) => closeSlotTarget(tid)),
+                            );
                           }
                           if (cleanedSources.length > 0) {
                             sources = cleanedSources;

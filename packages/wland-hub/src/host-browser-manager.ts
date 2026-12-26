@@ -1072,6 +1072,8 @@ export class HostBrowserManager {
     Promise<{ buffer: Buffer; seq: number } | null>
   >();
   private readonly tabHistoryRefreshInFlight = new Map<string, Promise<void>>();
+  private readonly pendingInitialNavTargets = new Set<string>();
+  private pendingTargetCreates = 0;
   private readonly tabSnapshotSettleTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private nextSnapshotSeq = 1;
   private activeTabId: string | null = null;
@@ -1883,6 +1885,8 @@ export class HostBrowserManager {
     this.tabSnapshots.clear();
     this.tabSnapshotInFlight.clear();
     this.tabHistoryRefreshInFlight.clear();
+    this.pendingInitialNavTargets.clear();
+    this.pendingTargetCreates = 0;
     this.clearAllTabSnapshotSettleTimers();
     this.neutralizingTargets.clear();
     this.closingTargets.clear();
@@ -3182,6 +3186,8 @@ export class HostBrowserManager {
 
     // Reconcile metadata & dirty history flags against live targets
     try {
+      const hadPendingCreatesBeforeFetch = this.pendingTargetCreates > 0;
+      const pendingBeforeFetch = new Set(this.pendingInitialNavTargets);
       const liveTargets = (prefetchedTargets ?? (await this.fetchLiveCdpTargets())).filter(
         (t) => !this.closingTargets.has(t.targetId),
       );
@@ -3195,6 +3201,19 @@ export class HostBrowserManager {
       for (const target of liveTargets) {
         const existing = this.tabs.get(target.targetId);
         if (existing) {
+          if (this.pendingInitialNavTargets.has(target.targetId)) {
+            if (target.title && !existing.title) existing.title = target.title;
+            continue;
+          }
+          if (
+            (!target.url || target.url === 'about:blank') &&
+            (pendingBeforeFetch.has(target.targetId) || hadPendingCreatesBeforeFetch) &&
+            existing.url &&
+            existing.url !== 'about:blank'
+          ) {
+            if (target.title && !existing.title) existing.title = target.title;
+            continue;
+          }
           if (target.url !== existing.url) {
             this.markTabHistoryDirty(existing);
           }
@@ -3216,7 +3235,12 @@ export class HostBrowserManager {
         this.activeTabId = (this.tabs.keys().next().value as string | undefined) ?? null;
       }
       const tabsToRefresh = [...this.tabs.entries()]
-        .filter(([tid, tab]) => tab.historyDirty || this.tabHistoryRefreshInFlight.has(tid))
+        .filter(
+          ([tid, tab]) =>
+            !this.pendingInitialNavTargets.has(tid) &&
+            !(this.pendingTargetCreates > 0 && (!tab.url || tab.url === 'about:blank')) &&
+            (tab.historyDirty || this.tabHistoryRefreshInFlight.has(tid)),
+        )
         .map(([tid]) => tid);
       if (tabsToRefresh.length > 0) {
         await Promise.all(tabsToRefresh.map((tid) => this.refreshTabHistoryFlags(tid)));
@@ -3308,14 +3332,23 @@ export class HostBrowserManager {
       const createParams: Record<string, unknown> = openInBackground
         ? { url: 'about:blank', background: true }
         : { url: 'about:blank' };
-      const created = (await this.sendRaw('Target.createTarget', createParams).catch(async () =>
-        openInBackground
-          ? this.sendRaw('Target.createTarget', { url: 'about:blank' })
-          : Promise.reject(new Error('Target.createTarget failed')),
-      )) as {
-        targetId: string;
-      };
-      targetId = created.targetId;
+      this.pendingTargetCreates += 1;
+      let created: { targetId: string };
+      try {
+        created = (await this.sendRaw('Target.createTarget', createParams).catch(async () =>
+          openInBackground
+            ? this.sendRaw('Target.createTarget', { url: 'about:blank' })
+            : Promise.reject(new Error('Target.createTarget failed')),
+        )) as {
+          targetId: string;
+        };
+        targetId = created.targetId;
+        if (targetUrl !== 'about:blank') {
+          this.pendingInitialNavTargets.add(targetId);
+        }
+      } finally {
+        this.pendingTargetCreates = Math.max(0, this.pendingTargetCreates - 1);
+      }
       if (!this.tabs.has(targetId)) {
         this.tabs.set(targetId, {
           targetId,
@@ -3327,14 +3360,18 @@ export class HostBrowserManager {
           historyRevision: 1,
         });
       }
-      const sessionId = await this.waitForTargetSession(targetId);
-      if (targetUrl !== 'about:blank') {
-        await this.sendRaw('Page.navigate', { url: targetUrl }, sessionId);
-        const tab = this.tabs.get(targetId);
-        if (tab) {
-          tab.url = targetUrl;
-          this.markTabHistoryDirty(tab);
+      try {
+        const sessionId = await this.waitForTargetSession(targetId);
+        if (targetUrl !== 'about:blank') {
+          await this.sendRaw('Page.navigate', { url: targetUrl }, sessionId);
+          const tab = this.tabs.get(targetId);
+          if (tab) {
+            tab.url = targetUrl;
+            this.markTabHistoryDirty(tab);
+          }
         }
+      } finally {
+        this.pendingInitialNavTargets.delete(targetId);
       }
     }
 
