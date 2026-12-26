@@ -943,9 +943,10 @@ test('UX P0-4, P0-5, and P1/P2 fixes: frameless shell chrome, settings <=720px m
     'Settings must replace per-brand external client switchboard with single-row External Agent Access toggle',
   );
   assert.match(settingsModalSrc, /<ResourcesSettingsSection\b/);
-  assert.doesNotMatch(settingsModalSrc, /settings\.cat\.resources/, 'Separate Compute & Network sidebar item is retired in favor of automatic dynamic VM ceiling');
+  assert.match(settingsModalSrc, /settings\.cat\.resources/, 'Settings exposes the Resources route');
   const resourcesSectionSrc = readFileSync(resolve(consoleRoot, 'src/settings/ResourcesSettingsSection.tsx'), 'utf8');
-  assert.doesNotMatch(resourcesSectionSrc, /resourceQuota|workspaceDisk|memoryUsage|containerVcpu/, 'Manual CPU/RAM/disk quota UI is retired');
+  assert.match(resourcesSectionSrc, /resourceQuota/, 'ResourcesSettingsSection wires CPU/memory resourceQuota controls');
+  assert.doesNotMatch(resourcesSectionSrc, /workspaceDisk/, 'Disk quota resizing remains out of scope');
 
   const { shallowEqualApps } = await import('../src/stores/hub-status-store');
   const appA = [{ id: 'chromium', title: 'Chromium', kind: 'builtin' as const, installed: true, preinstalled: true, running: false, pid: null }];
@@ -2679,10 +2680,11 @@ test('SettingsModal exposes Personalization & Integrations drill-in rows (Appear
   for (const route of SETTINGS_ROUTES) {
     assert.equal(resolveVisibleRoute(route), route);
   }
-  assert.equal(resolveVisibleRoute('resources'), 'general');
+  assert.equal(resolveVisibleRoute('resources'), 'resources');
+  assert.equal(isSettingsRouteId('resources'), true);
   assert.equal(isSettingsRouteId('network'), true);
   assert.equal(isSettingsRouteId('voice'), true);
-  assert.equal(isSettingsRouteId('resources'), false);
+  assert.equal(isSettingsRouteId('general/language'), false);
 
   const baseProps = {
     open: true,

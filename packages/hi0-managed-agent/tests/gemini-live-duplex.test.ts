@@ -1682,8 +1682,8 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     const openSettingsEnum: readonly unknown[] | undefined = openSettingsProp?.enum;
     assert.equal(
       openSettingsEnum?.includes('resources'),
-      false,
-      'configure_system.openSettings must not advertise retired resources route',
+      true,
+      'configure_system.openSettings must advertise resources route',
     );
     assert.ok(toolNames.includes('synthesize_intelligent_ui'));
     const synthTool = toolSpecs.find((t) => t.name === 'synthesize_intelligent_ui');

@@ -60,6 +60,7 @@ import { ConnectorsSettingsSection } from './ConnectorsSettingsSection';
 import { DiagnosticsSettingsSection } from './DiagnosticsSettingsSection';
 import { HI0_DOCS_URL, HI0_ISSUES_URL } from './diagnostics-helpers';
 import { ExternalAgentAccessRow } from './ExternalAgentAccessRow';
+import { NetworkSettingsSection } from './NetworkSettingsSection';
 import { ResourcesSettingsSection } from './ResourcesSettingsSection';
 import { VoiceAndOrbSettingsSection } from './VoiceAndOrbSettingsSection';
 import { WallpaperSettingsSection } from './WallpaperSettingsSection';
@@ -136,6 +137,7 @@ const ROUTE_TITLE_KEYS: Record<SettingsRouteId, MessageKey> = {
   agent: 'settings.route.agent',
   connectors: 'settings.route.connectors',
   mcp: 'settings.cat.mcp',
+  resources: 'settings.route.resources',
   network: 'settings.route.network',
 };
 
@@ -152,6 +154,7 @@ function isDetailSettingsRoute(route: SettingsRouteId): boolean {
     route === 'appearance' ||
     route === 'voice' ||
     route === 'connectors' ||
+    route === 'resources' ||
     route === 'network'
   );
 }
@@ -905,6 +908,24 @@ export function SettingsModal({
                         </div>
                       </div>
 
+                      <ChromeButton
+                        className="hi0-macset__row hi0-macset__row--drill"
+                        data-route-link="resources"
+                        onClick={() => navigate('resources')}
+                      >
+                        <span className="hi0-macset__row-text">
+                          <span className="hi0-macset__row-title">
+                            {t('settings.cat.resources')}
+                          </span>
+                          <span className="hi0-macset__row-sub">
+                            {t('settings.resources.desc')}
+                          </span>
+                        </span>
+                        <span className="hi0-macset__row-right">
+                          <ChevronRight size={14} aria-hidden="true" />
+                        </span>
+                      </ChromeButton>
+
                       <button
                         type="button"
                         className="hi0-macset__row hi0-macset__row--drill"
@@ -1269,9 +1290,18 @@ export function SettingsModal({
                     </>
                   ) : null}
 
+                {/* Resources (Compute, Display & Network) */}
+                {currentRoute === 'resources' ? (
+                  <ResourcesSettingsSection
+                    active={open && currentRoute === 'resources'}
+                    restarting={restarting}
+                    onRestartVm={onRestartVm}
+                  />
+                ) : null}
+
                 {/* Network & Firewall */}
                 {currentRoute === 'network' ? (
-                  <ResourcesSettingsSection
+                  <NetworkSettingsSection
                     active={open && currentRoute === 'network'}
                     restarting={restarting}
                     onRestartVm={onRestartVm}

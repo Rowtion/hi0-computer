@@ -470,13 +470,14 @@ test('SETTINGS_ROUTES and SETTINGS_OPEN_TARGETS define the shared active Setting
     'connectors',
     'agent',
     'mcp',
+    'resources',
     'network',
   ]);
   assert.deepEqual([...SETTINGS_OPEN_TARGETS], [...SETTINGS_ROUTES, 'close']);
   for (const route of SETTINGS_ROUTES) {
     assert.equal(isSettingsRouteId(route), true, `expected ${route} to be a valid SettingsRouteId`);
   }
-  for (const retired of ['resources', 'general/language', 'close', '', null, undefined, 123]) {
+  for (const retired of ['general/language', 'close', '', null, undefined, 123]) {
     assert.equal(isSettingsRouteId(retired), false, `expected ${String(retired)} to be rejected`);
   }
 });
