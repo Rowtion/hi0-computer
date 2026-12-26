@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
-import { trimIncompleteUtf8Tail } from './platform.js';
+import { trimIncompleteUtf8Lead, trimIncompleteUtf8Tail } from './platform.js';
 import type { GuestExecSpec, ShellExecResult } from './vm-driver.js';
 
 export const SHELL_READY_PREFIX = '__HI0_SH_READY__ ';
@@ -47,6 +47,8 @@ export interface ShellDispatcherExecOptions {
   cwd: string;
   timeoutMs: number;
   maxBytes: number;
+  truncationMode?: 'head' | 'head_tail';
+  tailBytes?: number;
   stdin?: string | Buffer;
   signal?: AbortSignal;
   onChunk?: (stream: 'stdout' | 'stderr', chunk: string) => void;
@@ -250,17 +252,106 @@ def _abort_run_async(state):
         _terminate_proc_group(proc, grace_sec=0.4)
 
 
-def _run_job(run_id, command, cwd, has_stdin, state, base_env, proxy_env_path):
-    def stream_pipe(pipe, prefix):
+def _run_job(run_id, command, cwd, has_stdin, max_bytes, truncation_mode, tail_bytes, state, base_env, proxy_env_path):
+    if max_bytes is None:
+        head_budget = None
+        tail_cap = 0
+    elif truncation_mode == "head_tail":
+        if tail_bytes is not None and tail_bytes >= 0:
+            tail_cap = min(tail_bytes, max_bytes)
+        else:
+            tail_cap = max(0, max_bytes - ((max_bytes + 1) // 2))
+        head_budget = max(0, max_bytes - tail_cap)
+    else:
+        head_budget = max_bytes
+        tail_cap = 0
+
+    out_stats = {"totalBytes": 0, "truncated": False, "tailData": b""}
+    err_stats = {"totalBytes": 0, "truncated": False, "tailData": b""}
+
+    def stream_pipe(pipe, prefix, stream_stats):
+        total_bytes = 0
+        emitted_bytes = 0
+        truncated = False
+        use_tail = truncation_mode == "head_tail" and tail_cap > 0
+        tail_buf = bytearray(tail_cap) if use_tail else None
+        tail_pos = 0
+        tail_len = 0
+
+        def append_tail(data):
+            nonlocal tail_pos, tail_len
+            n = len(data)
+            if n == 0:
+                return
+            if n >= tail_cap:
+                tail_buf[:] = data[n - tail_cap :]
+                tail_pos = 0
+                tail_len = tail_cap
+                return
+            first = min(n, tail_cap - tail_pos)
+            tail_buf[tail_pos : tail_pos + first] = data[:first]
+            rem = n - first
+            if rem > 0:
+                tail_buf[0:rem] = data[first:]
+            tail_pos = (tail_pos + n) % tail_cap
+            tail_len = min(tail_cap, tail_len + n)
+
         try:
             fd = pipe.fileno()
             while True:
+                if head_budget is not None and emitted_bytes >= head_budget:
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
+                        break
+                    total_bytes += len(chunk)
+                    if use_tail:
+                        append_tail(chunk)
+                    else:
+                        truncated = True
+                    continue
+
                 chunk = os.read(fd, 16384)
                 if not chunk:
                     break
-                emit(prefix, {"runId": run_id, "dataB64": base64.b64encode(chunk).decode("ascii")})
+                chunk_len = len(chunk)
+                total_bytes += chunk_len
+                if head_budget is None:
+                    emit(prefix, {"runId": run_id, "dataB64": base64.b64encode(chunk).decode("ascii")})
+                    emitted_bytes += chunk_len
+                    continue
+
+                remaining = head_budget - emitted_bytes
+                if chunk_len <= remaining:
+                    emit(prefix, {"runId": run_id, "dataB64": base64.b64encode(chunk).decode("ascii")})
+                    emitted_bytes += chunk_len
+                else:
+                    if remaining > 0:
+                        head_part = chunk[:remaining]
+                        emit(prefix, {"runId": run_id, "dataB64": base64.b64encode(head_part).decode("ascii")})
+                        emitted_bytes += remaining
+                    overflow = chunk[remaining:]
+                    if use_tail:
+                        append_tail(overflow)
+                    else:
+                        truncated = True
         except Exception:
             pass
+        finally:
+            tail_data = b""
+            if use_tail and tail_len > 0:
+                if tail_len < tail_cap:
+                    tail_data = bytes(tail_buf[:tail_len])
+                elif tail_pos == 0:
+                    tail_data = bytes(tail_buf)
+                else:
+                    tail_data = bytes(tail_buf[tail_pos:]) + bytes(tail_buf[:tail_pos])
+                if total_bytes > emitted_bytes + tail_len:
+                    truncated = True
+            elif head_budget is not None and total_bytes > head_budget:
+                truncated = True
+            stream_stats["totalBytes"] = total_bytes
+            stream_stats["truncated"] = truncated
+            stream_stats["tailData"] = tail_data
 
     def feed_stdin(pipe):
         q = state["stdin_queue"]
@@ -320,8 +411,8 @@ def _run_job(run_id, command, cwd, has_stdin, state, base_env, proxy_env_path):
             t_in = threading.Thread(target=feed_stdin, args=(proc.stdin,), daemon=True)
             t_in.start()
 
-        t_out = threading.Thread(target=stream_pipe, args=(proc.stdout, STDOUT_PREFIX), daemon=True)
-        t_err = threading.Thread(target=stream_pipe, args=(proc.stderr, STDERR_PREFIX), daemon=True)
+        t_out = threading.Thread(target=stream_pipe, args=(proc.stdout, STDOUT_PREFIX, out_stats), daemon=True)
+        t_err = threading.Thread(target=stream_pipe, args=(proc.stderr, STDERR_PREFIX, err_stats), daemon=True)
         t_out.start()
         t_err.start()
 
@@ -331,8 +422,29 @@ def _run_job(run_id, command, cwd, has_stdin, state, base_env, proxy_env_path):
         if t_in is not None:
             state["stdin_queue"].put(None)
             t_in.join(timeout=1.0)
+        if not t_out.is_alive() and out_stats["tailData"]:
+            emit(
+                STDOUT_PREFIX,
+                {
+                    "runId": run_id,
+                    "dataB64": base64.b64encode(out_stats["tailData"]).decode("ascii"),
+                    "tail": True,
+                    "truncated": out_stats["truncated"],
+                },
+            )
+        if not t_err.is_alive() and err_stats["tailData"]:
+            emit(
+                STDERR_PREFIX,
+                {
+                    "runId": run_id,
+                    "dataB64": base64.b64encode(err_stats["tailData"]).decode("ascii"),
+                    "tail": True,
+                    "truncated": err_stats["truncated"],
+                },
+            )
     except Exception as exc:
         err_bytes = (str(exc) + "\n").encode("utf-8", errors="replace")
+        err_stats["totalBytes"] += len(err_bytes)
         emit(STDERR_PREFIX, {"runId": run_id, "dataB64": base64.b64encode(err_bytes).decode("ascii")})
         exit_code = 1
     finally:
@@ -341,7 +453,17 @@ def _run_job(run_id, command, cwd, has_stdin, state, base_env, proxy_env_path):
             _terminate_proc_group(proc, grace_sec=0.2)
         with runs_lock:
             runs.pop(run_id, None)
-        emit(EXIT_PREFIX, {"runId": run_id, "exitCode": exit_code})
+        emit(
+            EXIT_PREFIX,
+            {
+                "runId": run_id,
+                "exitCode": exit_code,
+                "stdoutTotalBytes": out_stats["totalBytes"],
+                "stderrTotalBytes": err_stats["totalBytes"],
+                "stdoutTruncated": out_stats["truncated"],
+                "stderrTruncated": err_stats["truncated"],
+            },
+        )
 
 
 def main():
@@ -381,6 +503,19 @@ def main():
                 command = str(msg.get("command") or "")
                 cwd = str(msg.get("cwd") or "/workspace")
                 has_stdin = bool(msg.get("hasStdin"))
+                raw_max_bytes = msg.get("maxBytes")
+                max_bytes = (
+                    int(raw_max_bytes)
+                    if isinstance(raw_max_bytes, (int, float)) and not isinstance(raw_max_bytes, bool) and raw_max_bytes >= 0
+                    else None
+                )
+                truncation_mode = "head_tail" if msg.get("truncationMode") == "head_tail" else "head"
+                raw_tail_bytes = msg.get("tailBytes")
+                tail_bytes = (
+                    int(raw_tail_bytes)
+                    if isinstance(raw_tail_bytes, (int, float)) and not isinstance(raw_tail_bytes, bool) and raw_tail_bytes >= 0
+                    else None
+                )
                 state = {
                     "proc": None,
                     "aborted": False,
@@ -390,7 +525,18 @@ def main():
                     runs[run_id] = state
                 threading.Thread(
                     target=_run_job,
-                    args=(run_id, command, cwd, has_stdin, state, base_env, proxy_env_path),
+                    args=(
+                        run_id,
+                        command,
+                        cwd,
+                        has_stdin,
+                        max_bytes,
+                        truncation_mode,
+                        tail_bytes,
+                        state,
+                        base_env,
+                        proxy_env_path,
+                    ),
                     daemon=True,
                 ).start()
             elif mtype == "stdin":
@@ -476,10 +622,17 @@ interface ShellRunState {
   cwd: string;
   timeoutMs: number;
   maxBytes: number;
+  headBudget: number;
+  tailBytes: number;
+  truncationMode: 'head' | 'head_tail';
   outChunks: Buffer[];
   errChunks: Buffer[];
+  outTailBuf: Buffer | null;
+  errTailBuf: Buffer | null;
   outBytes: number;
   errBytes: number;
+  stdoutTotalBytes: number;
+  stderrTotalBytes: number;
   stdoutTruncated: boolean;
   stderrTruncated: boolean;
   outDecoder: StringDecoder | null;
@@ -551,7 +704,7 @@ export class ShellDispatcher {
   private syncChildRef(): void {
     const child = this.child;
     if (!child) return;
-    if (this.runs.size > 0) {
+    if (this.runs.size > 0 || this.resolveReady !== null) {
       child.ref();
       (child.stdin as unknown as RefableHandle | null)?.ref?.();
       (child.stdout as unknown as RefableHandle | null)?.ref?.();
@@ -628,11 +781,12 @@ export class ShellDispatcher {
   private appendRunBytes(run: ShellRunState, stream: 'stdout' | 'stderr', buf: Buffer): void {
     if (run.settled || buf.length === 0) return;
     if (stream === 'stdout') {
-      if (run.outBytes < run.maxBytes) {
-        const remaining = run.maxBytes - run.outBytes;
+      run.stdoutTotalBytes += buf.length;
+      if (run.outBytes < run.headBudget) {
+        const remaining = run.headBudget - run.outBytes;
         if (buf.length > remaining) {
           run.outChunks.push(buf.subarray(0, remaining));
-          run.outBytes = run.maxBytes;
+          run.outBytes = run.headBudget;
           run.stdoutTruncated = true;
         } else {
           run.outChunks.push(buf);
@@ -646,11 +800,12 @@ export class ShellDispatcher {
         if (text) run.onChunk?.('stdout', text);
       }
     } else {
-      if (run.errBytes < run.maxBytes) {
-        const remaining = run.maxBytes - run.errBytes;
+      run.stderrTotalBytes += buf.length;
+      if (run.errBytes < run.headBudget) {
+        const remaining = run.headBudget - run.errBytes;
         if (buf.length > remaining) {
           run.errChunks.push(buf.subarray(0, remaining));
-          run.errBytes = run.maxBytes;
+          run.errBytes = run.headBudget;
           run.stderrTruncated = true;
         } else {
           run.errChunks.push(buf);
@@ -662,6 +817,43 @@ export class ShellDispatcher {
       if (run.errDecoder) {
         const text = run.errDecoder.write(buf);
         if (text) run.onChunk?.('stderr', text);
+      }
+    }
+  }
+
+  private appendRunTailBytes(
+    run: ShellRunState,
+    stream: 'stdout' | 'stderr',
+    buf: Buffer,
+    truncated: boolean,
+  ): void {
+    if (run.settled || buf.length === 0) return;
+    const bounded = run.tailBytes > 0 && buf.length > run.tailBytes
+      ? buf.subarray(buf.length - run.tailBytes)
+      : buf;
+    if (stream === 'stdout') {
+      run.outTailBuf = bounded;
+      if (truncated) {
+        run.stdoutTruncated = true;
+        run.outDecoder = null;
+      } else {
+        run.stdoutTotalBytes += bounded.length;
+        if (run.outDecoder) {
+          const text = run.outDecoder.write(bounded);
+          if (text) run.onChunk?.('stdout', text);
+        }
+      }
+    } else {
+      run.errTailBuf = bounded;
+      if (truncated) {
+        run.stderrTruncated = true;
+        run.errDecoder = null;
+      } else {
+        run.stderrTotalBytes += bounded.length;
+        if (run.errDecoder) {
+          const text = run.errDecoder.write(bounded);
+          if (text) run.onChunk?.('stderr', text);
+        }
       }
     }
   }
@@ -716,10 +908,18 @@ export class ShellDispatcher {
         const obj = JSON.parse(line.slice(SHELL_STDOUT_PREFIX.length)) as {
           runId?: string;
           dataB64?: string;
+          tail?: boolean;
+          truncated?: boolean;
         };
         const run = obj.runId ? this.runs.get(obj.runId) : undefined;
-        if (run && typeof obj.dataB64 === 'string' && obj.dataB64.length > 0) {
-          this.appendRunBytes(run, 'stdout', Buffer.from(obj.dataB64, 'base64'));
+        if (run && !run.settled && typeof obj.dataB64 === 'string' && obj.dataB64.length > 0) {
+          if (obj.tail === true) {
+            this.appendRunTailBytes(run, 'stdout', Buffer.from(obj.dataB64, 'base64'), obj.truncated === true);
+          } else if (run.outBytes >= run.headBudget && !run.onChunk) {
+            run.stdoutTruncated = true;
+          } else {
+            this.appendRunBytes(run, 'stdout', Buffer.from(obj.dataB64, 'base64'));
+          }
         }
       } catch {
         // Ignore malformed frame
@@ -732,10 +932,18 @@ export class ShellDispatcher {
         const obj = JSON.parse(line.slice(SHELL_STDERR_PREFIX.length)) as {
           runId?: string;
           dataB64?: string;
+          tail?: boolean;
+          truncated?: boolean;
         };
         const run = obj.runId ? this.runs.get(obj.runId) : undefined;
-        if (run && typeof obj.dataB64 === 'string' && obj.dataB64.length > 0) {
-          this.appendRunBytes(run, 'stderr', Buffer.from(obj.dataB64, 'base64'));
+        if (run && !run.settled && typeof obj.dataB64 === 'string' && obj.dataB64.length > 0) {
+          if (obj.tail === true) {
+            this.appendRunTailBytes(run, 'stderr', Buffer.from(obj.dataB64, 'base64'), obj.truncated === true);
+          } else if (run.errBytes >= run.headBudget && !run.onChunk) {
+            run.stderrTruncated = true;
+          } else {
+            this.appendRunBytes(run, 'stderr', Buffer.from(obj.dataB64, 'base64'));
+          }
         }
       } catch {
         // Ignore malformed frame
@@ -748,9 +956,25 @@ export class ShellDispatcher {
         const obj = JSON.parse(line.slice(SHELL_EXIT_PREFIX.length)) as {
           runId?: string;
           exitCode?: number;
+          stdoutTotalBytes?: number;
+          stderrTotalBytes?: number;
+          stdoutTruncated?: boolean;
+          stderrTruncated?: boolean;
         };
         const run = obj.runId ? this.runs.get(obj.runId) : undefined;
         if (run) {
+          if (typeof obj.stdoutTotalBytes === 'number' && Number.isFinite(obj.stdoutTotalBytes) && obj.stdoutTotalBytes >= 0) {
+            run.stdoutTotalBytes = Math.max(run.stdoutTotalBytes, Math.floor(obj.stdoutTotalBytes));
+          }
+          if (typeof obj.stderrTotalBytes === 'number' && Number.isFinite(obj.stderrTotalBytes) && obj.stderrTotalBytes >= 0) {
+            run.stderrTotalBytes = Math.max(run.stderrTotalBytes, Math.floor(obj.stderrTotalBytes));
+          }
+          if (obj.stdoutTruncated === true) {
+            run.stdoutTruncated = true;
+          }
+          if (obj.stderrTruncated === true) {
+            run.stderrTruncated = true;
+          }
           run.finish(typeof obj.exitCode === 'number' ? obj.exitCode : null);
         }
       } catch {
@@ -814,7 +1038,6 @@ export class ShellDispatcher {
     this.spawnCount += 1;
     registerShellDispatcherExitHook();
     activeShellDispatchers.add(this);
-    this.syncChildRef();
 
     const readyPromise = new Promise<void>((resolve, reject) => {
       const bootTimer = setTimeout(() => {
@@ -834,6 +1057,7 @@ export class ShellDispatcher {
       };
     });
     this.readyPromise = readyPromise;
+    this.syncChildRef();
 
     child.stdout?.on('data', (chunk: Buffer) => {
       if (this.child !== child) return;
@@ -939,24 +1163,72 @@ export class ShellDispatcher {
 
     const runId = `sh_${++this.nextRunSeq}`;
     const hasStdin = options.stdin !== undefined;
+    const maxBytes = Math.max(0, Math.floor(options.maxBytes));
+    const truncationMode: 'head' | 'head_tail' = options.truncationMode === 'head_tail' ? 'head_tail' : 'head';
+    const tailBytes =
+      truncationMode === 'head_tail'
+        ? Math.min(
+            maxBytes,
+            Math.max(
+              0,
+              Math.floor(
+                typeof options.tailBytes === 'number' && Number.isFinite(options.tailBytes)
+                  ? options.tailBytes
+                  : maxBytes - Math.ceil(maxBytes * 0.5),
+              ),
+            ),
+          )
+        : 0;
+    const headBudget = truncationMode === 'head_tail' ? Math.max(0, maxBytes - tailBytes) : maxBytes;
 
     return await new Promise<ShellExecResult>((resolveResult) => {
+      const decodeStream = (
+        chunks: Buffer[],
+        tailBuf: Buffer | null,
+        truncated: boolean,
+        totalBytes: number,
+        decoder: StringDecoder | null,
+        stream: 'stdout' | 'stderr',
+        onChunk?: (stream: 'stdout' | 'stderr', chunk: string) => void,
+      ): string => {
+        if (decoder && !truncated) {
+          const rem = decoder.end();
+          if (rem) onChunk?.(stream, rem);
+        }
+        const rawHead = Buffer.concat(chunks);
+        if (tailBuf && tailBuf.length > 0) {
+          if (!truncated) {
+            return Buffer.concat([rawHead, tailBuf]).toString('utf8');
+          }
+          const safeHead = trimIncompleteUtf8Tail(rawHead);
+          const safeTail = trimIncompleteUtf8Lead(tailBuf);
+          const omitted = Math.max(0, totalBytes - safeHead.length - safeTail.length);
+          return `${safeHead.toString('utf8')}\n... [truncated ${omitted} bytes (head + tail preserved)] ...\n${safeTail.toString('utf8')}`;
+        }
+        const safeHead = truncated ? trimIncompleteUtf8Tail(rawHead) : rawHead;
+        return safeHead.toString('utf8');
+      };
+
       const decodeCollected = (run: ShellRunState) => {
-        if (run.outDecoder) {
-          const rem = run.outDecoder.end();
-          if (rem) run.onChunk?.('stdout', rem);
-        }
-        if (run.errDecoder) {
-          const rem = run.errDecoder.end();
-          if (rem) run.onChunk?.('stderr', rem);
-        }
-        const rawOut = Buffer.concat(run.outChunks);
-        const rawErr = Buffer.concat(run.errChunks);
-        const safeOut = run.stdoutTruncated ? trimIncompleteUtf8Tail(rawOut) : rawOut;
-        const safeErr = run.stderrTruncated ? trimIncompleteUtf8Tail(rawErr) : rawErr;
         return {
-          stdout: safeOut.toString('utf8'),
-          stderr: safeErr.toString('utf8'),
+          stdout: decodeStream(
+            run.outChunks,
+            run.outTailBuf,
+            run.stdoutTruncated,
+            run.stdoutTotalBytes,
+            run.outDecoder,
+            'stdout',
+            run.onChunk,
+          ),
+          stderr: decodeStream(
+            run.errChunks,
+            run.errTailBuf,
+            run.stderrTruncated,
+            run.stderrTotalBytes,
+            run.errDecoder,
+            'stderr',
+            run.onChunk,
+          ),
         };
       };
 
@@ -964,11 +1236,18 @@ export class ShellDispatcher {
         runId,
         cwd: options.cwd,
         timeoutMs: options.timeoutMs,
-        maxBytes: options.maxBytes,
+        maxBytes,
+        headBudget,
+        tailBytes,
+        truncationMode,
         outChunks: [],
         errChunks: [],
+        outTailBuf: null,
+        errTailBuf: null,
         outBytes: 0,
         errBytes: 0,
+        stdoutTotalBytes: 0,
+        stderrTotalBytes: 0,
         stdoutTruncated: false,
         stderrTruncated: false,
         outDecoder: options.onChunk ? new StringDecoder('utf8') : null,
@@ -1018,6 +1297,8 @@ export class ShellDispatcher {
             stderr: resolvedStderr,
             ...(run.stdoutTruncated ? { stdoutTruncated: true } : {}),
             ...(run.stderrTruncated ? { stderrTruncated: true } : {}),
+            stdoutTotalBytes: run.stdoutTotalBytes,
+            stderrTotalBytes: run.stderrTotalBytes,
             cwd: options.cwd,
             user: 'guiuser',
           });
@@ -1042,6 +1323,9 @@ export class ShellDispatcher {
         command,
         cwd: options.cwd,
         hasStdin,
+        maxBytes,
+        truncationMode,
+        ...(truncationMode === 'head_tail' ? { tailBytes } : {}),
       };
       let sent = this.writeStdin(dispatchPayload);
       if (!sent) {

@@ -62,6 +62,9 @@ export type SandboxControlGateResult =
 export interface SandboxShellExecOptions {
   cwd: string;
   timeoutMs: number;
+  maxBytes?: number;
+  truncationMode?: 'head' | 'head_tail';
+  tailBytes?: number;
   signal?: AbortSignal;
   onChunk?: (stream: 'stdout' | 'stderr', chunk: string) => void;
 }
@@ -70,6 +73,10 @@ export interface SandboxShellExecResult {
   exitCode: number;
   stdout: string;
   stderr: string;
+  stdoutTruncated?: boolean;
+  stderrTruncated?: boolean;
+  stdoutTotalBytes?: number;
+  stderrTotalBytes?: number;
   timedOut?: boolean;
   aborted?: boolean;
 }
@@ -985,24 +992,30 @@ export function truncateHeadTailUtf8(text: string, maxBytes: number): {
 /**
  * Bounded head + tail ring buffer used while streaming large container stdout/stderr
  * so memory never grows unbounded even if a command emits hundreds of megabytes.
+ * Uses a preallocated O(1) circular buffer for the tail to avoid per-chunk reallocations.
  */
-class HeadTailByteRing {
+export class HeadTailByteRing {
   private readonly headCap: number;
   private readonly tailCap: number;
   private headChunks: Buffer[] = [];
   private headBytes = 0;
-  private tailBuf: Buffer = Buffer.alloc(0);
+  private readonly tailRing: Buffer;
+  private tailWritePos = 0;
+  private tailLen = 0;
   private totalBytes = 0;
+  private preformattedText: string | null = null;
 
   constructor(maxKeptBytes: number) {
     this.headCap = Math.ceil(maxKeptBytes * 0.5);
     this.tailCap = Math.max(1024, maxKeptBytes - this.headCap);
+    this.tailRing = Buffer.allocUnsafe(this.tailCap);
   }
 
   append(chunk: string): void {
     if (!chunk) return;
     const buf = Buffer.from(chunk, 'utf8');
     if (buf.length === 0) return;
+    this.preformattedText = null;
     this.totalBytes += buf.length;
 
     if (this.headBytes < this.headCap) {
@@ -1022,17 +1035,47 @@ class HeadTailByteRing {
   }
 
   private appendToTail(buf: Buffer): void {
-    if (buf.length >= this.tailCap) {
-      this.tailBuf = Buffer.from(buf.subarray(buf.length - this.tailCap));
+    const n = buf.length;
+    if (n === 0) return;
+    if (n >= this.tailCap) {
+      buf.copy(this.tailRing, 0, n - this.tailCap, n);
+      this.tailWritePos = 0;
+      this.tailLen = this.tailCap;
       return;
     }
-    const combinedLen = this.tailBuf.length + buf.length;
-    if (combinedLen <= this.tailCap) {
-      this.tailBuf = Buffer.concat([this.tailBuf, buf], combinedLen);
-      return;
+    const first = Math.min(n, this.tailCap - this.tailWritePos);
+    buf.copy(this.tailRing, this.tailWritePos, 0, first);
+    const rem = n - first;
+    if (rem > 0) {
+      buf.copy(this.tailRing, 0, first, n);
     }
-    const keepOld = this.tailCap - buf.length;
-    this.tailBuf = Buffer.concat([this.tailBuf.subarray(this.tailBuf.length - keepOld), buf], this.tailCap);
+    this.tailWritePos = (this.tailWritePos + n) % this.tailCap;
+    this.tailLen = Math.min(this.tailCap, this.tailLen + n);
+  }
+
+  private materializeTail(): Buffer {
+    if (this.tailLen === 0) return Buffer.alloc(0);
+    if (this.tailLen < this.tailCap) {
+      return this.tailRing.subarray(0, this.tailLen);
+    }
+    if (this.tailWritePos === 0) {
+      return this.tailRing;
+    }
+    const out = Buffer.allocUnsafe(this.tailCap);
+    const tailPartLen = this.tailCap - this.tailWritePos;
+    this.tailRing.copy(out, 0, this.tailWritePos, this.tailCap);
+    this.tailRing.copy(out, tailPartLen, 0, this.tailWritePos);
+    return out;
+  }
+
+  replacePreformatted(text: string, totalBytes?: number): void {
+    this.preformattedText = text;
+    const textBytes = Buffer.byteLength(text, 'utf8');
+    if (typeof totalBytes === 'number' && Number.isFinite(totalBytes) && totalBytes >= 0) {
+      this.totalBytes = Math.max(textBytes, Math.floor(totalBytes));
+    } else {
+      this.totalBytes = Math.max(this.totalBytes, textBytes);
+    }
   }
 
   getTotalBytes(): number {
@@ -1040,12 +1083,19 @@ class HeadTailByteRing {
   }
 
   render(budgetBytes: number): string {
+    if (this.preformattedText !== null) {
+      if (Buffer.byteLength(this.preformattedText, 'utf8') <= budgetBytes) {
+        return this.preformattedText;
+      }
+      return truncateHeadTailUtf8(this.preformattedText, budgetBytes).text;
+    }
     const headRaw = Buffer.concat(this.headChunks, this.headBytes);
-    if (this.tailBuf.length === 0 && headRaw.length <= budgetBytes) {
+    if (this.tailLen === 0 && headRaw.length <= budgetBytes) {
       return headRaw.toString('utf8');
     }
-    if (this.totalBytes <= this.headBytes + this.tailBuf.length) {
-      const full = Buffer.concat([headRaw, this.tailBuf], headRaw.length + this.tailBuf.length);
+    const tailBuf = this.materializeTail();
+    if (this.totalBytes <= this.headBytes + tailBuf.length) {
+      const full = Buffer.concat([headRaw, tailBuf], headRaw.length + tailBuf.length);
       return truncateHeadTailUtf8(full.toString('utf8'), budgetBytes).text;
     }
     const reserve = 88;
@@ -1054,9 +1104,9 @@ class HeadTailByteRing {
     }
     const payloadBudget = budgetBytes - reserve;
     const hBudget = Math.min(headRaw.length, Math.ceil(payloadBudget * 0.5));
-    const tBudget = Math.min(this.tailBuf.length, payloadBudget - hBudget);
+    const tBudget = Math.min(tailBuf.length, payloadBudget - hBudget);
     const headStr = trimUtf8HeadBuffer(headRaw, hBudget);
-    const tailStr = trimUtf8TailBuffer(this.tailBuf, tBudget);
+    const tailStr = trimUtf8TailBuffer(tailBuf, tBudget);
     const omitted = Math.max(
       0,
       this.totalBytes - Buffer.byteLength(headStr, 'utf8') - Buffer.byteLength(tailStr, 'utf8'),
@@ -2348,12 +2398,16 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
           );
         });
 
+        const tailBytes = Math.max(1024, MAX_TOOL_RESULT_BYTES - Math.ceil(MAX_TOOL_RESULT_BYTES * 0.5));
         let execRes: SandboxShellExecResult;
         try {
           execRes = await Promise.race([
             backend.execInContainer(input.command, {
               cwd: containerCwd,
               timeoutMs,
+              maxBytes: MAX_TOOL_RESULT_BYTES,
+              truncationMode: 'head_tail',
+              tailBytes,
               signal: execController.signal,
               onChunk: (stream, chunk) => {
                 if (!chunk) return;
@@ -2381,10 +2435,14 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
           context.signal?.removeEventListener('abort', onCallerAbort);
         }
 
-        if (!streamedStdout && execRes.stdout) {
+        if (execRes.stdoutTruncated && execRes.stdout) {
+          stdoutRing.replacePreformatted(execRes.stdout, execRes.stdoutTotalBytes);
+        } else if (!streamedStdout && execRes.stdout) {
           stdoutRing.append(execRes.stdout);
         }
-        if (!streamedStderr && execRes.stderr) {
+        if (execRes.stderrTruncated && execRes.stderr) {
+          stderrRing.replacePreformatted(execRes.stderr, execRes.stderrTotalBytes);
+        } else if (!streamedStderr && execRes.stderr) {
           stderrRing.append(execRes.stderr);
         }
 

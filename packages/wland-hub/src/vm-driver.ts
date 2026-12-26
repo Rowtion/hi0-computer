@@ -220,6 +220,8 @@ export interface ShellExecResult {
   stderr: string;
   stdoutTruncated?: boolean;
   stderrTruncated?: boolean;
+  stdoutTotalBytes?: number;
+  stderrTotalBytes?: number;
   cwd: string;
   user: 'guiuser';
 }
@@ -2170,6 +2172,8 @@ export abstract class BaseHttpGuestVmDriver {
       cwd?: string;
       timeoutMs?: number;
       maxBytes?: number;
+      truncationMode?: 'head' | 'head_tail';
+      tailBytes?: number;
       stdin?: string | Buffer;
       signal?: AbortSignal;
       onChunk?: (stream: 'stdout' | 'stderr', chunk: string) => void;
@@ -2188,6 +2192,8 @@ export abstract class BaseHttpGuestVmDriver {
           cwd: resolvedCwd,
           timeoutMs,
           maxBytes,
+          ...(options.truncationMode ? { truncationMode: options.truncationMode } : {}),
+          ...(typeof options.tailBytes === 'number' ? { tailBytes: options.tailBytes } : {}),
           stdin: options.stdin,
           signal: options.signal,
           onChunk: options.onChunk,
