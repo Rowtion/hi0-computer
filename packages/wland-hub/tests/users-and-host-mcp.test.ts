@@ -1470,3 +1470,110 @@ test('Settings-provisioned per-client Bearer token passes POST /mcp initialize w
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('POST /api/mcp/clients/:id/manual-config provisions a real token without writing disk configs, and install re-enables disabled externalAgentAccess for live /test verification', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-mcp-manual-and-reenable-'));
+  const hubHome = join(tmp, 'hub-home');
+  mkdirSync(hubHome, { recursive: true });
+  try {
+    const hub = await createHubServer({
+      port: 0,
+      host: '127.0.0.1',
+      hostHomeDir: hubHome,
+      usersStorePath: join(tmp, 'users.json'),
+      baseDataDir: tmp,
+      hostBrowser: null,
+    });
+    const auth = { 'X-Hi0-Session-Token': hub.sessionToken };
+    try {
+      // 1. POST /api/mcp/clients/claude-code/manual-config returns a real Bearer token without creating ~/.claude.json
+      const manualRes = await fetch(`${hub.url}/api/mcp/clients/claude-code/manual-config`, {
+        method: 'POST',
+        headers: auth,
+      });
+      assert.equal(manualRes.status, 200);
+      const manualJson = (await manualRes.json()) as {
+        ok: boolean;
+        manualCommand: string;
+        client?: { configured?: boolean };
+      };
+      assert.equal(manualJson.ok, true);
+      assert.doesNotMatch(manualJson.manualCommand, /<YOUR_HI0_TOKEN>/);
+      assert.match(manualJson.manualCommand, /Authorization: Bearer hi0_u_/);
+      assert.equal(existsSync(join(hubHome, '.claude.json')), false);
+
+      // 2. Also verify stdio client (antigravity) gets HI0_TOKEN injected without touching mcp_config.json
+      const agyManualRes = await fetch(`${hub.url}/api/mcp/clients/antigravity/manual-config`, {
+        method: 'POST',
+        headers: auth,
+      });
+      assert.equal(agyManualRes.status, 200);
+      const agyManualJson = (await agyManualRes.json()) as { ok: boolean; manualCommand: string };
+      assert.equal(agyManualJson.ok, true);
+      assert.match(agyManualJson.manualCommand, /"HI0_TOKEN":\s*"hi0_u_/);
+      assert.equal(existsSync(join(hubHome, '.gemini', 'config', 'mcp_config.json')), false);
+
+      // 3. Disable master External Agent Access switch, then click 1-click install on claude-code -> auto re-enables externalAgentAccess
+      const disableRes = await fetch(`${hub.url}/api/system/external-agent-access`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', ...auth },
+        body: JSON.stringify({ enabled: false }),
+      });
+      assert.equal(disableRes.status, 200);
+
+      const installRes = await fetch(`${hub.url}/api/mcp/clients/claude-code/install`, {
+        method: 'POST',
+        headers: auth,
+      });
+      assert.equal(installRes.status, 200);
+
+      const statusRes = await fetch(`${hub.url}/api/system/external-agent-access`, { headers: auth });
+      const statusJson = (await statusRes.json()) as { ok: boolean; enabled: boolean };
+      assert.equal(statusJson.enabled, true);
+
+      // 4. POST /api/mcp/clients/claude-code/test succeeds with real /mcp JSON-RPC ping
+      const testRes = await fetch(`${hub.url}/api/mcp/clients/claude-code/test`, {
+        method: 'POST',
+        headers: auth,
+      });
+      assert.equal(testRes.status, 200);
+      const testJson = (await testRes.json()) as {
+        ok: boolean;
+        externalAccessEnabled: boolean;
+        userReady: boolean;
+        configWritten: boolean;
+        mcpReachable: boolean;
+        latencyMs: number;
+      };
+      assert.equal(testJson.ok, true);
+      assert.equal(testJson.externalAccessEnabled, true);
+      assert.equal(testJson.userReady, true);
+      assert.equal(testJson.configWritten, true);
+      assert.equal(testJson.mcpReachable, true);
+      assert.ok(testJson.latencyMs >= 1);
+
+      // 5. Turning External Agent Access OFF causes /test to report externalAccessEnabled: false clearly
+      await fetch(`${hub.url}/api/system/external-agent-access`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', ...auth },
+        body: JSON.stringify({ enabled: false }),
+      });
+      const disabledTestRes = await fetch(`${hub.url}/api/mcp/clients/claude-code/test`, {
+        method: 'POST',
+        headers: auth,
+      });
+      const disabledTestJson = (await disabledTestRes.json()) as {
+        ok: boolean;
+        externalAccessEnabled: boolean;
+        error?: string;
+      };
+      assert.equal(disabledTestJson.ok, false);
+      assert.equal(disabledTestJson.externalAccessEnabled, false);
+      assert.match(disabledTestJson.error ?? '', /External Agent Access is disabled/i);
+    } finally {
+      await hub.close();
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

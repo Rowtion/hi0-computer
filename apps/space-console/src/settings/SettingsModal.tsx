@@ -71,6 +71,7 @@ import { ConnectorsSettingsSection } from './ConnectorsSettingsSection';
 import { DiagnosticsSettingsSection } from './DiagnosticsSettingsSection';
 import { HI0_DOCS_URL, HI0_ISSUES_URL } from './diagnostics-helpers';
 import { ExternalAgentAccessRow } from './ExternalAgentAccessRow';
+import { ExternalMcpSettingsSection } from './ExternalMcpSettingsSection';
 import { NetworkSettingsSection } from './NetworkSettingsSection';
 import { VoiceAndOrbSettingsSection } from './VoiceAndOrbSettingsSection';
 import { WallpaperSettingsSection } from './WallpaperSettingsSection';
@@ -163,6 +164,7 @@ function isDetailSettingsRoute(route: SettingsRouteId): boolean {
     route === 'appearance' ||
     route === 'voice' ||
     route === 'connectors' ||
+    route === 'mcp' ||
     route === 'network'
   );
 }
@@ -230,7 +232,6 @@ export function SettingsModal({
   workspaceDir = '',
   egressMode = 'all',
   onAgentChanged,
-  onOpenMcpConnect,
   onOpenSpaceFinder,
   onChangeSpaceDir,
   initialUpdateInfo = null,
@@ -855,14 +856,7 @@ export function SettingsModal({
                             <ExternalAgentAccessRow
                               active={open && !isDetailRoute}
                               onChanged={onAgentChanged}
-                              onOpenConnectApps={
-                                onOpenMcpConnect
-                                  ? () => {
-                                      onOpenChange(false);
-                                      onOpenMcpConnect();
-                                    }
-                                  : undefined
-                              }
+                              onOpenConnectApps={() => navigate('mcp')}
                             />
                           </div>
                         </SurfaceErrorBoundary>
@@ -1734,7 +1728,7 @@ export function SettingsModal({
                   {currentRoute === 'general/diagnostics' ? (
                     <DiagnosticsSettingsSection
                       active={open && currentRoute === 'general/diagnostics'}
-                      onOpenMcpSettings={onOpenMcpConnect ?? (() => setRoute('general'))}
+                      onOpenMcpSettings={() => navigate('mcp')}
                     />
                   ) : null}
 
@@ -2196,6 +2190,14 @@ export function SettingsModal({
                   {/* ==================== Voice ==================== */}
                   {currentRoute === 'voice' ? (
                     <VoiceAndOrbSettingsSection theme={theme} />
+                  ) : null}
+
+                  {/* ==================== External AI Apps (MCP) ==================== */}
+                  {currentRoute === 'mcp' ? (
+                    <ExternalMcpSettingsSection
+                      active={open && currentRoute === 'mcp'}
+                      onChanged={onAgentChanged}
+                    />
                   ) : null}
 
                   {/* ==================== Connectors (deferred from root nav for Composio migration) ==================== */}

@@ -3927,6 +3927,12 @@ export async function createHubServer(options: HubServerOptions = {}) {
         return;
       }
       try {
+        if (systemPreferences.externalAgentAccess === false) {
+          saveSystemPreferences({
+            ...systemPreferences,
+            externalAgentAccess: true,
+          });
+        }
         const user = osUsers.resolveOrCreate(clientId, 'mcp-host');
         const registry = getHostMcpRegistry();
         const installed = registry.install(clientId as HostMcpClientId, { token: user.token });
@@ -3950,6 +3956,33 @@ export async function createHubServer(options: HubServerOptions = {}) {
           client: installed.client,
           user: toPublicOsUser(user),
           skillsInstalled,
+          clients: await registry.listClientsAsync(),
+          users: osUsers.list(),
+        });
+      } catch (err) {
+        sendJson(res, 500, { ok: false, error: (err as Error).message });
+      }
+      return;
+    }
+
+    const mcpClientManualConfigMatch = url.pathname.match(/^\/api\/mcp\/clients\/([^/]+)\/manual-config$/);
+    if (req.method === 'POST' && mcpClientManualConfigMatch) {
+      const clientId = decodeURIComponent(mcpClientManualConfigMatch[1]);
+      if (!isHostMcpClientId(clientId)) {
+        sendJson(res, 400, { ok: false, error: `Unsupported host MCP client: ${clientId}` });
+        return;
+      }
+      try {
+        const user = osUsers.resolveOrCreate(clientId, 'mcp-host');
+        const registry = getHostMcpRegistry();
+        const client = registry.getClient(clientId as HostMcpClientId);
+        sendJson(res, 200, {
+          ok: true,
+          client,
+          user: toPublicOsUser(user),
+          manualCommand: client?.manualCommand ?? '',
+          endpoint: client?.endpoint ?? '',
+          configPath: client?.configPath ?? '',
           clients: await registry.listClientsAsync(),
           users: osUsers.list(),
         });
@@ -4096,10 +4129,12 @@ export async function createHubServer(options: HubServerOptions = {}) {
         mcpReachable = false;
       }
 
-      const ok = userReady && configWritten && mcpReachable;
+      const externalAccessEnabled = systemPreferences.externalAgentAccess !== false;
+      const ok = externalAccessEnabled && userReady && configWritten && mcpReachable;
       const liveHandshake = Boolean(user?.lastSeenAt);
       sendJson(res, 200, {
         ok,
+        externalAccessEnabled,
         userReady,
         configWritten,
         mcpReachable,
@@ -4113,11 +4148,13 @@ export async function createHubServer(options: HubServerOptions = {}) {
         ...(ok
           ? {}
           : {
-              error: !userReady
-                ? 'Agent user is not created or has been disabled'
-                : !configWritten
-                  ? 'Client MCP configuration has not been written yet'
-                  : 'Local MCP server is unreachable',
+              error: !externalAccessEnabled
+                ? 'External Agent Access is disabled in Hi0 Computer Settings'
+                : !userReady
+                  ? 'Agent user is not created or has been disabled'
+                  : !configWritten
+                    ? 'Client MCP configuration has not been written yet'
+                    : 'Local MCP server is unreachable',
             }),
       });
       return;

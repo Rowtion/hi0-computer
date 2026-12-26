@@ -2865,3 +2865,116 @@ test('Live Voice overlay pill reserves bottom clearance for Quick Look and Activ
     '.hi0-act-fullscreen__body must add --hi0-voice-pill-clearance to bottom padding',
   );
 });
+
+test('External AI Apps (MCP) has prominent 1-click entry + dedicated M3 settings page, and wl-clipboard utility surfaces stay hidden', async () => {
+  const { setLocale } = await import('../src/i18n');
+  await setLocale('zh-Hans', { persist: false });
+
+  const { ExternalAgentAccessRow } = await import('../src/settings/ExternalAgentAccessRow');
+  const { ExternalMcpSettingsSection } = await import('../src/settings/ExternalMcpSettingsSection');
+  const { SettingsModal } = await import('../src/settings/SettingsModal');
+  const { applyMcpClientsPayload } = await import('../src/stores/mcp-clients-store');
+
+  // 1. Settings root ExternalAgentAccessRow shows visible 1-click drill-in button when onOpenConnectApps is wired
+  const rootRowHtml = renderToStaticMarkup(
+    React.createElement(ExternalAgentAccessRow, {
+      active: true,
+      onOpenConnectApps: () => undefined,
+    }),
+  );
+  assert.match(rootRowHtml, /data-action="manage-external-ai-apps"/);
+  assert.match(rootRowHtml, /一键连接/);
+
+  // 2. ExternalMcpSettingsSection renders detected + other Tier-1 clients, test-connection on configured rows, and manual copy
+  const sampleMcpClients: Array<import('../src/onboarding/ai-agents').HostMcpClientStatus> = [
+    {
+      id: 'claude-code',
+      name: 'Claude Code',
+      userId: 'claude-code',
+      transport: 'http',
+      detected: true,
+      configured: true,
+      connected: true,
+      liveHandshake: false,
+      lastSeenAt: null,
+      serverName: 'hi0',
+      configPath: '/Users/dev/.claude.json',
+      endpoint: 'http://127.0.0.1:1108/mcp?user=claude-code',
+      manualCommand: 'claude mcp add hi0',
+    },
+    {
+      id: 'cursor',
+      name: 'Cursor',
+      userId: 'cursor',
+      transport: 'http',
+      detected: true,
+      configured: false,
+      connected: false,
+      liveHandshake: false,
+      lastSeenAt: null,
+      serverName: 'hi0',
+      configPath: '/Users/dev/.cursor/mcp.json',
+      endpoint: 'http://127.0.0.1:1108/mcp?user=cursor',
+      manualCommand: '{"mcpServers":{"hi0":{"url":"http://127.0.0.1:1108/mcp"}}}',
+    },
+    {
+      id: 'claude-desktop',
+      name: 'Claude Desktop',
+      userId: 'claude-desktop',
+      transport: 'stdio',
+      detected: false,
+      configured: false,
+      connected: false,
+      liveHandshake: false,
+      lastSeenAt: null,
+      serverName: 'hi0',
+      configPath: '/Users/dev/Library/Application Support/Claude/claude_desktop_config.json',
+      endpoint: 'http://127.0.0.1:1108/mcp?user=claude-desktop',
+      manualCommand: '{"mcpServers":{"hi0":{"command":"node"}}}',
+    },
+  ];
+  applyMcpClientsPayload({
+    clients: sampleMcpClients,
+    users: [],
+  });
+
+  const mcpPageHtml = renderToStaticMarkup(
+    React.createElement(ExternalMcpSettingsSection, { active: true }),
+  );
+  assert.match(mcpPageHtml, /data-section="mcp-clients-detected"/);
+  assert.match(mcpPageHtml, /data-mcp-client-row="claude-code"/);
+  assert.match(mcpPageHtml, /data-action="test-mcp-client"/);
+  assert.match(mcpPageHtml, /data-action="open-mcp-client"/);
+  assert.match(mcpPageHtml, /data-action="disconnect-mcp-client"/);
+  assert.match(mcpPageHtml, /data-mcp-client-row="cursor"/);
+  assert.match(mcpPageHtml, /data-action="connect-mcp-client"/);
+  assert.match(mcpPageHtml, /data-section="mcp-clients-other"/);
+  assert.match(mcpPageHtml, /data-mcp-client-row="claude-desktop"/);
+
+  // 3. SettingsModal renders ExternalMcpSettingsSection when opened directly at route 'mcp'
+  const settingsMcpHtml = renderToStaticMarkup(
+    React.createElement(SettingsModal, {
+      open: true,
+      onOpenChange: () => undefined,
+      requestedRoute: { route: 'mcp', seq: 1 },
+      theme: 'dark',
+      onThemeChange: () => undefined,
+      customWallpaperUrl: null,
+      uploadingWallpaper: false,
+      onUploadWallpaper: () => undefined,
+      onRemoveCustomWallpaper: () => undefined,
+      resetting: false,
+      onResetVm: () => undefined,
+    }),
+  );
+  assert.match(settingsMcpHtml, /data-section="mcp-clients-detected"/);
+
+  // 4. Desktop "..." menu exposes direct AI client connect entry and WlandStage filters wl-clipboard utility windows
+  const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
+  assert.match(appSrc, /id:\s*'open-mcp-connect'[\s\S]*?onSelect:\s*\(\) => openSettingsAt\('mcp'\)/);
+
+  const wlandStageSrc = readFileSync(resolve(consoleRoot, 'src/WlandStage.tsx'), 'utf8');
+  assert.match(wlandStageSrc, /function isInternalWaylandUtilitySurface/);
+  assert.match(wlandStageSrc, /appId === 'wl-clipboard'/);
+  assert.match(wlandStageSrc, /title === 'wl-clipboard'/);
+});

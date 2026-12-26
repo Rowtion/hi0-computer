@@ -1725,3 +1725,63 @@
   justify-content: space-between;
   gap: 8px;
 }
+
+/* External AI Apps (MCP) drill-in rows */
+.hi0-macset__mcp-row-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  flex-wrap: nowrap;
+}
+
+.hi0-macset__mcp-row-main .hi0-macset__row-left {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.hi0-macset__mcp-row-main .hi0-macset__row-text {
+  min-width: 0;
+  overflow: hidden;
+}
+
+.hi0-macset__mcp-row-main .hi0-macset__row-right {
+  flex-shrink: 0;
+}
+
+.hi0-macset__mcp-path {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.hi0-macset__mcp-brand-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: var(--md-sys-shape-corner-full);
+  background: var(--md-sys-color-surface-container-highest);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.hi0-macset__mcp-brand-img {
+  width: 18px;
+  height: 18px;
+  display: block;
+  object-fit: contain;
+}
+
+:root[data-theme='dark'] .hi0-macset__mcp-brand-img--invert {
+  filter: invert(1);
+}
+
+.hi0-macset__mcp-hint {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--md-sys-color-tertiary);
+}

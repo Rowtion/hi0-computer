@@ -806,6 +806,19 @@ function snapWindowByKey(
   applyWindowRect(wl, viewWin, computeSnapRect(side, viewport));
 }
 
+function isInternalWaylandUtilitySurface(entry: Pick<WindowEntry, 'appId' | 'title'>): boolean {
+  const appId = entry.appId.trim().toLowerCase();
+  const title = entry.title.trim().toLowerCase();
+  return (
+    appId === 'wl-clipboard' ||
+    appId === 'wl-copy' ||
+    appId === 'wl-paste' ||
+    title === 'wl-clipboard' ||
+    title === 'wl-copy' ||
+    title === 'wl-paste'
+  );
+}
+
 function syncAllWindows(
   wl: Wland,
   apps: readonly GuestAppInfo[],
@@ -823,7 +836,11 @@ function syncAllWindows(
   onOpenWindowMenu?: (key: string, anchor: { x: number; y: number }, triggerEl: HTMLElement | null) => void,
   isUnifiedSpatialStage = false,
 ): WindowEntry[] {
-  const entries = wl.windows();
+  const allEntries = wl.windows();
+  const utilityKeys = new Set(
+    allEntries.filter(isInternalWaylandUtilitySurface).map((e) => e.key),
+  );
+  const entries = allEntries.filter((e) => !utilityKeys.has(e.key));
   const activeKeys = new Set(entries.map((e) => e.key));
   for (const key of hiddenKeys) {
     if (!activeKeys.has(key)) hiddenKeys.delete(key);
@@ -964,6 +981,12 @@ function syncAllWindows(
   const standaloneWindows: Array<{ vw: ViewWindow; isHidden: boolean; isFocused: boolean; effectiveZ: number }> = [];
 
   for (const vw of wl.view.windows()) {
+    if (utilityKeys.has(vw.key)) {
+      vw.element.style.display = 'none';
+      vw.element.style.pointerEvents = 'none';
+      vw.element.dataset.minimized = 'true';
+      continue;
+    }
     const raw = entries.find((e) => e.key === vw.key);
     if (hostEl && vw.element.parentElement !== hostEl) {
       hostEl.appendChild(vw.element);
@@ -2110,7 +2133,7 @@ export const WlandStage = memo(function WlandStage({
     browserFocusedRef.current = false;
     const wl = wlandRef.current;
     if (wl) {
-      const candidates = wl.windows();
+      const candidates = wl.windows().filter((w) => !isInternalWaylandUtilitySurface(w));
       const target =
         candidates.find((w) => !w.minimized && !hiddenKeysRef.current.has(w.key) && w.focused) ??
         candidates.find((w) => !w.minimized && !hiddenKeysRef.current.has(w.key)) ??
@@ -2874,7 +2897,7 @@ export const WlandStage = memo(function WlandStage({
         active === null;
       if (!onCanvas) return;
 
-      const entries = wl.windows();
+      const entries = wl.windows().filter((e) => !isInternalWaylandUtilitySurface(e));
       const visible = entries.filter((e) => !e.minimized && !hiddenKeysRef.current.has(e.key));
       const target =
         visible.find((e) => e.focused) ??

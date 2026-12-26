@@ -15,6 +15,7 @@ import {
   MoreHorizontal,
   Pin,
   PinOff,
+  Plug,
   RefreshCw,
   RotateCcw,
   Search,
@@ -3031,6 +3032,13 @@ export function App() {
             },
           },
           { type: 'separator', id: 'sep-desktop-settings' },
+          {
+            type: 'item',
+            id: 'open-mcp-connect',
+            label: t('drawer.connect.title'),
+            icon: <Plug size={14} aria-hidden="true" />,
+            onSelect: () => openSettingsAt('mcp'),
+          },
           {
             type: 'item',
             id: 'open-settings',
