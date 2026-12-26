@@ -1,6 +1,7 @@
 import { chmodSync, lstatSync, mkdirSync, rmSync, type Stats } from 'node:fs';
 import { BlockList, isIP } from 'node:net';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { Worker } from 'node:worker_threads';
 import WebSocket, { type RawData } from 'ws';
 import type { CftInstallerLike, CftInstallSnapshot } from './cft-installer.js';
 import type { OffscreenPageVerificationResult } from './deliverable-quality-gate.js';
@@ -47,6 +48,24 @@ export type {
   HostBrowserNetworkResult,
 };
 import { isPathEqualOrInside, normalizeComparablePath, realpathCanonical } from './platform.js';
+import {
+  HOST_BROWSER_FRAME_CODEC_JPEG,
+  HOST_BROWSER_FRAME_HEADER_BYTES,
+  HOST_BROWSER_FRAME_MAGIC,
+  clampViewportDimension,
+  decodeScreencastFrameBuffer,
+  inspectRawScreencastFrame,
+  parseJpegDimensions,
+  writeHostBrowserFrameHeader,
+  type DecodedScreencastPacket,
+  type RawScreencastPrecheck,
+} from './screencast-frame.js';
+import {
+  copyToTransferableBuffer,
+  createSingletonWorkerPool,
+  type SingletonWorkerPool,
+  type WorkerReplyBase,
+} from './singleton-worker-pool.js';
 import type {
   CdpBatchCommand,
   CdpBatchResult,
@@ -55,9 +74,12 @@ import type {
   CdpTarget,
 } from './vm-driver.js';
 
-export const HOST_BROWSER_FRAME_MAGIC = 0x48; // 'H'
-export const HOST_BROWSER_FRAME_CODEC_JPEG = 0x01;
-export const HOST_BROWSER_FRAME_HEADER_BYTES = 10;
+export {
+  HOST_BROWSER_FRAME_CODEC_JPEG,
+  HOST_BROWSER_FRAME_HEADER_BYTES,
+  HOST_BROWSER_FRAME_MAGIC,
+  parseJpegDimensions,
+};
 /**
  * Idle auto-shutdown is disabled by default (0) so users never lose open tabs or
  * in-memory Session Cookies while Hi0's window is hidden (screencast frames already stop
@@ -67,6 +89,19 @@ export const HOST_BROWSER_FRAME_HEADER_BYTES = 10;
 export const DEFAULT_HOST_BROWSER_IDLE_MS = 0;
 export const DEFAULT_HOST_BROWSER_SCREENCAST_QUALITY = 82;
 const SCREENCAST_RESTART_DEBOUNCE_MS = 100;
+const MAX_IN_FLIGHT_SCREENCAST_DECODES = 2;
+
+interface ScreencastWorkerReply extends WorkerReplyBase {
+  empty?: boolean;
+  packetBuffer?: ArrayBuffer;
+  packetLength?: number;
+  width?: number;
+  height?: number;
+  seq?: number;
+  aspectDrift?: boolean;
+}
+
+type ScreencastDecodeOutcome = DecodedScreencastPacket | { empty: true };
 
 export interface NormalizedUserAgentOverride {
   userAgent: string;
@@ -337,22 +372,6 @@ export function validateHostBrowserCdpCommand(
   return { ok: true };
 }
 
-function writeHostBrowserFrameHeader(
-  target: Buffer,
-  width: number,
-  height: number,
-  seq: number,
-): void {
-  const w = Math.max(0, Math.min(0xffff, Math.round(Number.isFinite(width) ? width : 0)));
-  const h = Math.max(0, Math.min(0xffff, Math.round(Number.isFinite(height) ? height : 0)));
-  const s = Math.floor(Number.isFinite(seq) ? seq : 0) >>> 0;
-  target[0] = HOST_BROWSER_FRAME_MAGIC;
-  target[1] = HOST_BROWSER_FRAME_CODEC_JPEG;
-  target.writeUInt16BE(w, 2);
-  target.writeUInt16BE(h, 4);
-  target.writeUInt32BE(s, 6);
-}
-
 /**
  * Encode a JPEG screencast frame into the frozen `/ws/host-browser` binary wire packet:
  * Byte 0: 0x48 ('H')
@@ -617,36 +636,6 @@ export interface HostBrowserFrameEvent {
   /** Pre-encoded binary packet matching /ws/host-browser wire contract. */
   packet: Buffer;
   timestamp: number;
-}
-
-export function parseJpegDimensions(buf: Uint8Array): { width: number; height: number } | null {
-  if (!buf || buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) {
-    return null;
-  }
-  let offset = 2;
-  while (offset + 4 <= buf.length) {
-    if (buf[offset] !== 0xff) break;
-    while (offset < buf.length && buf[offset] === 0xff) {
-      offset += 1;
-    }
-    if (offset >= buf.length) break;
-    const marker = buf[offset]!;
-    offset += 1;
-    if (marker === 0xd9 || marker === 0xda) break; // EOI / SOS
-    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue; // standalone markers
-    if (offset + 2 > buf.length) break;
-    const segLen = (buf[offset]! << 8) | buf[offset + 1]!;
-    if (segLen < 2 || offset + segLen > buf.length) break;
-    // SOF0 / SOF1 / SOF2 / SOF3 baseline & progressive frame headers
-    if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2 || marker === 0xc3) {
-      if (segLen < 7) return null;
-      const height = (buf[offset + 3]! << 8) | buf[offset + 4]!;
-      const width = (buf[offset + 5]! << 8) | buf[offset + 6]!;
-      return width > 0 && height > 0 ? { width, height } : null;
-    }
-    offset += segLen;
-  }
-  return null;
 }
 
 export interface HostBrowserStateEvent {
@@ -930,6 +919,8 @@ export interface HostBrowserManagerOptions {
   /** Optional pinned Chrome for Testing installer used before falling back to system Chrome/Edge. */
   cftInstaller?: CftInstallerLike | null;
   launchImpl?: typeof launchHostBrowser;
+  /** Optional worker factory override for deterministic screencast worker lifecycle tests. */
+  screencastWorkerFactory?: (workerUrl: URL) => Worker;
 }
 
 interface CdpTargetInfo {
@@ -979,11 +970,6 @@ const BROWSER_SCOPE_METHODS = new Set([
 function isBrowserScopeMethod(method: string): boolean {
   if (BROWSER_SCOPE_METHODS.has(method)) return true;
   return BROWSER_SCOPE_PREFIXES.some((prefix) => method.startsWith(prefix));
-}
-
-function clampViewportDimension(val: number, min: number, max: number, fallback: number): number {
-  if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
-  return Math.max(min, Math.min(max, Math.round(val)));
 }
 
 function clampDpr(val: number | undefined, fallback: number): number {
@@ -1103,6 +1089,11 @@ export class HostBrowserManager {
   private lastActivityAt = Date.now();
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private frameSeq = 0;
+  private readonly screencastWorkerPool: SingletonWorkerPool<ScreencastDecodeOutcome>;
+  private screencastDecodeInFlight = 0;
+  private screencastDecodeSeq = 0;
+  private lastDeliveredDecodeSeq = 0;
+  private screencastGeneration = 0;
 
   constructor(options: HostBrowserManagerOptions) {
     if (!options.profileDir || !options.profileDir.trim()) {
@@ -1148,6 +1139,37 @@ export class HostBrowserManager {
       height: clampViewportDimension(options.viewport?.height ?? 800, 100, 4096, 800),
       dpr: clampDpr(options.viewport?.dpr, 2),
     };
+    this.screencastWorkerPool = createSingletonWorkerPool<
+      ScreencastWorkerReply,
+      ScreencastDecodeOutcome
+    >({
+      label: 'Screencast',
+      scriptName: 'screencast-worker.js',
+      createWorker:
+        options.screencastWorkerFactory ?? ((workerUrl: URL) => new Worker(workerUrl, { execArgv: [] })),
+      parseReply: (msg) => {
+        if (msg.empty) {
+          return { empty: true };
+        }
+        if (
+          msg.packetBuffer instanceof ArrayBuffer &&
+          typeof msg.packetLength === 'number' &&
+          typeof msg.width === 'number' &&
+          typeof msg.height === 'number' &&
+          typeof msg.seq === 'number'
+        ) {
+          return {
+            packetBuffer: msg.packetBuffer,
+            packetLength: msg.packetLength,
+            width: msg.width,
+            height: msg.height,
+            seq: msg.seq,
+            aspectDrift: Boolean(msg.aspectDrift),
+          };
+        }
+        return null;
+      },
+    });
   }
 
   private resolveBinary(): HostBrowserBinary | null {
@@ -1863,6 +1885,8 @@ export class HostBrowserManager {
     this.clearScreencastRestartTimer();
     this.screencastSyncPending = false;
     this.screencastForceRestartPending = false;
+    this.screencastGeneration += 1;
+    this.lastDeliveredDecodeSeq = 0;
     this.inputRecoveryInFlight.clear();
     this.normalizedUaOverride = null;
     this.ws = null;
@@ -2085,6 +2109,8 @@ export class HostBrowserManager {
     this.clearIdleTimer();
     this.clearDeferredScreencastAck();
     this.clearScreencastRestartTimer();
+    this.screencastGeneration += 1;
+    this.screencastWorkerPool.shutdown();
     if (this.stopPromise) return this.stopPromise;
     this.stopPromise = (async () => {
       const ws = this.ws;
@@ -2160,6 +2186,15 @@ export class HostBrowserManager {
   }
 
   private handleWsMessage(raw: RawData): void {
+    // Fast-path pre-check: screen raw Page.screencastFrame buffers before full UTF-8
+    // conversion or JSON.parse so backpressured frames cost near-zero main-loop CPU
+    // and active frames offload JSON parsing + base64 JPEG decoding to a worker thread.
+    const precheck = inspectRawScreencastFrame(raw);
+    if (precheck) {
+      this.handleFastPathScreencastFrame(precheck);
+      return;
+    }
+
     let msg: {
       id?: number;
       method?: string;
@@ -3873,7 +3908,12 @@ export class HostBrowserManager {
   ): () => void {
     const wasEmpty = this.frameSubscribers.size === 0;
     this.frameSubscribers.set(cb, options ?? {});
+    this.screencastGeneration += 1;
     this.clearIdleTimer();
+
+    if (wasEmpty && this.isRunning()) {
+      this.warmupScreencastWorker();
+    }
 
     if (
       (wasEmpty || !this.screencastSessionId || this.screencastTargetId !== this.activeTabId) &&
@@ -3888,6 +3928,7 @@ export class HostBrowserManager {
       if (unsubscribed) return;
       unsubscribed = true;
       this.frameSubscribers.delete(cb);
+      this.screencastGeneration += 1;
       if (this.frameSubscribers.size === 0) {
         if (!this.hasActiveUiSubscribers()) {
           this.clearAllTabSnapshotSettleTimers();
@@ -3898,6 +3939,14 @@ export class HostBrowserManager {
         }
       }
     };
+  }
+
+  private warmupScreencastWorker(): void {
+    void this.screencastWorkerPool
+      .run((id) => ({
+        message: { id, warmup: true },
+      }))
+      .catch(() => undefined);
   }
 
   /**
@@ -4039,6 +4088,7 @@ export class HostBrowserManager {
       this.clearDeferredScreencastAck();
       this.screencastSessionId = null;
       this.screencastTargetId = null;
+      this.screencastGeneration += 1;
       if (oldSid && this.isRunning()) {
         await this.sendRaw('Page.stopScreencast', {}, oldSid, 2_000).catch(() => undefined);
       }
@@ -4057,19 +4107,15 @@ export class HostBrowserManager {
 
     this.clearScreencastRestartTimer();
     const oldSid = this.screencastSessionId;
-    if (oldSid) {
-      this.clearDeferredScreencastAck();
-      this.screencastSessionId = null;
-      this.screencastTargetId = null;
-      await this.sendRaw('Page.stopScreencast', {}, oldSid, 2_000).catch(() => undefined);
-    }
+    const isSameSessionRestart =
+      oldSid !== null && oldSid === desiredSid && this.screencastTargetId === desiredTargetId;
 
-    if (!this.isRunning() || this.frameSubscribers.size === 0) return;
-
-    this.screencastSessionId = desiredSid;
-    this.screencastTargetId = desiredTargetId;
-
+    // Overlap restart: keep the current screencastSessionId active during viewport sync
+    // and restart handshake so in-flight frames are forwarded without a blank transition gap.
     await this.syncTabViewportIfStale(desiredTargetId, desiredSid, 3_000);
+    if (!this.isRunning() || this.frameSubscribers.size === 0 || this.activeTabId !== desiredTargetId) {
+      return;
+    }
 
     // Symmetric DPR-aware cap (4096px @ 1x, 5120px @ 2x, 6144px @ 3x) so narrow tall sidebars
     // never get downscaled/blurred by an artificial 2560px height ceiling.
@@ -4077,24 +4123,207 @@ export class HostBrowserManager {
     const maxWidth = Math.min(dprCap, Math.max(1, Math.round(this.viewport.width * this.viewport.dpr)));
     const maxHeight = Math.min(dprCap, Math.max(1, Math.round(this.viewport.height * this.viewport.dpr)));
 
-    await this.sendRaw('Page.bringToFront', {}, desiredSid, 2_000).catch(() => undefined);
-    await this.sendRaw(
-      'Page.startScreencast',
-      {
-        format: 'jpeg',
-        quality: this.screencastQuality,
-        maxWidth,
-        maxHeight,
-        everyNthFrame: 1,
-      },
-      desiredSid,
-      5_000,
-    ).catch(() => {
-      if (this.screencastSessionId === desiredSid) {
+    // Skip redundant Page.bringToFront when restarting screencast on the already-active tab.
+    if (!isSameSessionRestart) {
+      await this.sendRaw('Page.bringToFront', {}, desiredSid, 2_000).catch(() => undefined);
+      if (
+        !this.isRunning() ||
+        this.frameSubscribers.size === 0 ||
+        this.activeTabId !== desiredTargetId
+      ) {
+        return;
+      }
+    }
+
+    const startParams = {
+      format: 'jpeg',
+      quality: this.screencastQuality,
+      maxWidth,
+      maxHeight,
+      everyNthFrame: 1,
+    };
+
+    if (isSameSessionRestart) {
+      this.clearDeferredScreencastAck();
+      // Pipeline stop + start on the same ordered CDP session while keeping
+      // screencastSessionId active so frames arriving in the gap are never dropped.
+      const stopPromise = this.sendRaw('Page.stopScreencast', {}, desiredSid, 2_000).catch(
+        () => undefined,
+      );
+      const startPromise = this.sendRaw('Page.startScreencast', startParams, desiredSid, 5_000)
+        .then(() => true)
+        .catch(() => false);
+      const [, started] = await Promise.all([stopPromise, startPromise]);
+      if (!started && this.screencastSessionId === desiredSid) {
         this.screencastSessionId = null;
         this.screencastTargetId = null;
+        this.screencastGeneration += 1;
       }
-    });
+      return;
+    }
+
+    this.clearDeferredScreencastAck();
+    this.screencastSessionId = desiredSid;
+    this.screencastTargetId = desiredTargetId;
+    this.screencastGeneration += 1;
+
+    const stopOldPromise = oldSid
+      ? this.sendRaw('Page.stopScreencast', {}, oldSid, 2_000).catch(() => undefined)
+      : Promise.resolve();
+    const startNewPromise = this.sendRaw('Page.startScreencast', startParams, desiredSid, 5_000)
+      .then(() => true)
+      .catch(() => false);
+    const [, started] = await Promise.all([stopOldPromise, startNewPromise]);
+    if (!started && this.screencastSessionId === desiredSid) {
+      this.screencastSessionId = null;
+      this.screencastTargetId = null;
+      this.screencastGeneration += 1;
+    }
+  }
+
+  private handleFastPathScreencastFrame(precheck: RawScreencastPrecheck): void {
+    const { buffer, cdpSessionId, ackId } = precheck;
+
+    if (this.frameSubscribers.size === 0 || cdpSessionId !== this.screencastSessionId) {
+      this.sendScreencastAck(ackId, cdpSessionId);
+      return;
+    }
+
+    // Backpressure: skip full UTF-8 conversion, JSON.parse, and worker dispatch completely.
+    if (this.areAllFrameSubscribersBackpressured()) {
+      this.scheduleDeferredScreencastAck(ackId, cdpSessionId);
+      return;
+    }
+
+    // Consumer is ready: immediately ACK the screencast frame so Chromium's compositor stays smooth.
+    this.sendScreencastAck(ackId, cdpSessionId);
+
+    // Bound in-flight worker decode jobs so a slow worker cannot accumulate unbounded memory.
+    if (this.screencastDecodeInFlight >= MAX_IN_FLIGHT_SCREENCAST_DECODES) {
+      return;
+    }
+
+    const dispatchGeneration = this.screencastGeneration;
+    const dispatchSessionId = this.screencastSessionId;
+    const dispatchActiveTabId = this.activeTabId;
+    const dispatchTargetId = this.screencastTargetId ?? this.activeTabId ?? '';
+    const dispatchSubscriberCount = this.frameSubscribers.size;
+    const viewportWidth = this.viewport.width;
+    const viewportHeight = this.viewport.height;
+    const viewportDpr = this.viewport.dpr;
+    const orderSeq = ++this.screencastDecodeSeq;
+    const frameSeq = ++this.frameSeq;
+
+    const canTransferDirect =
+      buffer.byteOffset === 0 &&
+      buffer.byteLength === buffer.buffer.byteLength &&
+      buffer.buffer instanceof ArrayBuffer;
+
+    this.screencastDecodeInFlight += 1;
+
+    void this.screencastWorkerPool
+      .run((id) => {
+        const transferable = canTransferDirect
+          ? (buffer.buffer as ArrayBuffer)
+          : copyToTransferableBuffer(buffer);
+        return {
+          message: {
+            id,
+            buffer: transferable,
+            viewportWidth,
+            viewportHeight,
+            viewportDpr,
+            seq: frameSeq,
+          },
+          transferList: [transferable],
+        };
+      })
+      .then((outcome) => {
+        this.screencastDecodeInFlight = Math.max(0, this.screencastDecodeInFlight - 1);
+        if ('empty' in outcome) {
+          return;
+        }
+        if (
+          !this.isRunning() ||
+          this.frameSubscribers.size === 0 ||
+          this.frameSubscribers.size !== dispatchSubscriberCount ||
+          this.activeTabId !== dispatchActiveTabId ||
+          this.screencastSessionId !== dispatchSessionId ||
+          this.screencastGeneration !== dispatchGeneration ||
+          orderSeq <= this.lastDeliveredDecodeSeq
+        ) {
+          return;
+        }
+        this.lastDeliveredDecodeSeq = orderSeq;
+        this.deliverDecodedScreencastPacket(outcome, dispatchTargetId);
+      })
+      .catch(() => {
+        this.screencastDecodeInFlight = Math.max(0, this.screencastDecodeInFlight - 1);
+        // If the worker script was unavailable before transfer detached the buffer,
+        // fall back synchronously so streaming still works in unbuilt environments.
+        if (
+          buffer.byteLength > 0 &&
+          this.isRunning() &&
+          this.frameSubscribers.size > 0 &&
+          this.frameSubscribers.size === dispatchSubscriberCount &&
+          this.activeTabId === dispatchActiveTabId &&
+          this.screencastSessionId === dispatchSessionId &&
+          this.screencastGeneration === dispatchGeneration &&
+          orderSeq > this.lastDeliveredDecodeSeq
+        ) {
+          try {
+            const decoded = decodeScreencastFrameBuffer(buffer, {
+              viewportWidth,
+              viewportHeight,
+              viewportDpr,
+              seq: frameSeq,
+            });
+            if (decoded) {
+              this.lastDeliveredDecodeSeq = orderSeq;
+              this.deliverDecodedScreencastPacket(decoded, dispatchTargetId);
+            }
+          } catch {
+            // Ignore malformed frame fallback errors
+          }
+        }
+      });
+  }
+
+  private deliverDecodedScreencastPacket(
+    decoded: DecodedScreencastPacket,
+    targetId: string,
+  ): void {
+    if (decoded.aspectDrift) {
+      const now = Date.now();
+      if (now - this.lastScreencastSelfHealAt >= 1_500 && this.activeTabId) {
+        this.lastScreencastSelfHealAt = now;
+        this.tabViewportSig.delete(this.activeTabId);
+        void this.syncScreencast(true);
+      }
+    }
+
+    const packet = Buffer.from(decoded.packetBuffer, 0, decoded.packetLength);
+    const jpeg = packet.subarray(HOST_BROWSER_FRAME_HEADER_BYTES);
+    if (targetId) {
+      this.recordTabSnapshot(targetId, jpeg);
+    }
+    const event: HostBrowserFrameEvent = {
+      targetId,
+      width: decoded.width,
+      height: decoded.height,
+      seq: decoded.seq,
+      jpeg,
+      packet,
+      timestamp: Date.now(),
+    };
+
+    for (const cb of this.frameSubscribers.keys()) {
+      try {
+        cb(event);
+      } catch {
+        // Ignore subscriber errors
+      }
+    }
   }
 
   private handleScreencastFrame(params: Record<string, unknown>, cdpSessionId?: string): void {
