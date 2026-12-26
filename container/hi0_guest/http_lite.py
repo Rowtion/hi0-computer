@@ -18,7 +18,21 @@ import struct
 import sys
 import threading
 
+
+def _default_max_response_body_bytes() -> int:
+    raw = (os.environ.get("HI0_MAX_RESPONSE_BODY_BYTES") or "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return 32 * 1024 * 1024  # 32 MiB response body cap
+
+
 MAX_JSON_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB request body cap
+MAX_RESPONSE_BODY_BYTES = _default_max_response_body_bytes()
 CLIENT_SOCKET_TIMEOUT_SEC = 15.0
 HTTP_KEEPALIVE_TIMEOUT_SEC = 30.0
 UNIX_POOL_MAX_SIZE = 16
@@ -87,6 +101,23 @@ class RemoteDisconnected(HTTPException):
 
 class BadStatusLine(HTTPException):
     """Raised when a remote HTTP response starts with a malformed status line."""
+
+
+class IncompleteRead(HTTPException):
+    """Raised when a remote HTTP response hits EOF before framing completes."""
+
+    def __init__(self, partial: bytes, expected: int | None = None) -> None:
+        self.partial = partial
+        self.expected = expected
+        if expected is None:
+            msg = f"IncompleteRead({len(partial)} bytes read)"
+        else:
+            msg = f"IncompleteRead({len(partial)} bytes read, {expected} more expected)"
+        super().__init__(msg)
+
+
+class ResponseTooLarge(HTTPException):
+    """Raised when a remote HTTP response body exceeds MAX_RESPONSE_BODY_BYTES."""
 
 
 class HeaderMap:
@@ -375,6 +406,7 @@ class LiteHTTPRequestHandler(socketserver.StreamRequestHandler):
         self.request_version = "HTTP/1.1"
         self.headers = HeaderMap()
         self._headers_buffer: list[bytes] = []
+        self._headers_sent = False
         self._body_tracker: _BodyTrackingReader | None = None
         if self.connection.family in (socket.AF_INET, socket.AF_INET6):
             with contextlib.suppress(OSError):
@@ -395,6 +427,7 @@ class LiteHTTPRequestHandler(socketserver.StreamRequestHandler):
             self.handle_one_request()
 
     def handle_one_request(self) -> None:
+        self._headers_sent = False
         try:
             raw_requestline = self.rfile.readline(MAX_HTTP_LINE_BYTES + 1)
         except (TimeoutError, OSError):
@@ -501,6 +534,12 @@ class LiteHTTPRequestHandler(socketserver.StreamRequestHandler):
 
         try:
             method_fn()
+        except Exception as err:  # noqa: BLE001
+            self.close_connection = True
+            if not self._headers_sent:
+                self._send_json(
+                    500, {"ok": False, "error": f"Internal server error: {err}"}
+                )
         finally:
             if self._body_tracker is not None and self._body_tracker.remaining > 0:
                 self.close_connection = True
@@ -543,6 +582,7 @@ class LiteHTTPRequestHandler(socketserver.StreamRequestHandler):
         self._headers_buffer.append(b"\r\n")
         payload = b"".join(self._headers_buffer)
         self._headers_buffer = []
+        self._headers_sent = True
         self.wfile.write(payload)
 
     def send_error(self, code: int, message: str | None = None) -> None:
@@ -553,10 +593,12 @@ class LiteHTTPRequestHandler(socketserver.StreamRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         if self.close_connection:
             self.send_header("Connection", "close")
-        self.end_headers()
-        if self.command != "HEAD" and code not in (204, 304):
-            with contextlib.suppress(OSError):
+        try:
+            self.end_headers()
+            if self.command != "HEAD" and code not in (204, 304):
                 self.wfile.write(body)
+        except OSError:
+            self.close_connection = True
 
     def _has_unread_request_body(self) -> bool:
         if (self.headers.get("Transfer-Encoding") or "").strip():
@@ -576,8 +618,11 @@ class LiteHTTPRequestHandler(socketserver.StreamRequestHandler):
         self.send_header("Content-Length", str(len(raw)))
         if self.close_connection:
             self.send_header("Connection", "close")
-        self.end_headers()
-        self.wfile.write(raw)
+        try:
+            self.end_headers()
+            self.wfile.write(raw)
+        except OSError:
+            self.close_connection = True
 
     def _reject_forbidden(self, message: str, *, is_connect: bool = False) -> None:
         if is_connect:
@@ -706,35 +751,81 @@ class UnixHTTPResponse:
             chunk = self._rfile.read(remaining)
             if not chunk:
                 self.will_close = True
-                break
+                raise IncompleteRead(b"".join(chunks), remaining)
             chunks.append(chunk)
             remaining -= len(chunk)
         return b"".join(chunks)
 
-    def _read_chunked(self) -> bytes:
+    def _read_chunked(self, limit: int) -> bytes:
         out: list[bytes] = []
+        total = 0
         while True:
             line = self._rfile.readline(MAX_HTTP_LINE_BYTES + 1)
             if not line:
                 self.will_close = True
-                break
+                raise IncompleteRead(b"".join(out))
+            if len(line) > MAX_HTTP_LINE_BYTES:
+                self.will_close = True
+                raise HTTPException("Chunk size line too long")
+            if not line.endswith(b"\n"):
+                self.will_close = True
+                raise IncompleteRead(b"".join(out))
             size_str = line.split(b";", 1)[0].strip()
             try:
                 size = int(size_str, 16)
             except ValueError as err:
                 self.will_close = True
                 raise HTTPException(f"Invalid chunk size: {line!r}") from err
+            if size < 0:
+                self.will_close = True
+                raise HTTPException(f"Invalid chunk size: {line!r}")
             if size == 0:
                 while True:
                     trailer = self._rfile.readline(MAX_HTTP_LINE_BYTES + 1)
-                    if trailer in (b"\r\n", b"\n", b""):
+                    if len(trailer) > MAX_HTTP_LINE_BYTES:
+                        self.will_close = True
+                        raise HTTPException("Chunk trailer line too long")
+                    if trailer in (b"\r\n", b"\n"):
                         break
+                    if not trailer:
+                        self.will_close = True
+                        raise IncompleteRead(b"".join(out))
                 break
-            out.append(self._read_exact(size))
-            _ = self._rfile.readline(MAX_HTTP_LINE_BYTES + 1)
+            if size > limit - total:
+                self.will_close = True
+                raise ResponseTooLarge(
+                    f"Chunked response body exceeds limit ({total + size} > {limit} bytes)"
+                )
+            try:
+                chunk_data = self._read_exact(size)
+            except IncompleteRead as err:
+                raise IncompleteRead(b"".join(out) + err.partial, err.expected) from err
+            out.append(chunk_data)
+            total += len(chunk_data)
+            crlf = self._rfile.readline(MAX_HTTP_LINE_BYTES + 1)
+            if crlf not in (b"\r\n", b"\n"):
+                self.will_close = True
+                if not crlf:
+                    raise IncompleteRead(b"".join(out))
+                raise HTTPException(f"Malformed chunk terminator: {crlf!r}")
         return b"".join(out)
 
-    def read(self) -> bytes:
+    def _read_until_eof(self, limit: int) -> bytes:
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            to_read = min(65536, max(1, limit - total + 1))
+            chunk = self._rfile.read(to_read)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                self.will_close = True
+                raise ResponseTooLarge(f"Response body exceeds limit (>{limit} bytes)")
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+    def read(self, max_bytes: int | None = None) -> bytes:
         if self._body_consumed:
             return b""
         self._body_consumed = True
@@ -744,15 +835,23 @@ class UnixHTTPResponse:
             if self.will_close:
                 self._conn.close()
             return b""
-        if self._chunked:
-            data = self._read_chunked()
-        elif self._length is not None:
-            data = self._read_exact(self._length)
-        else:
-            data = self._rfile.read()
-        if self.will_close:
-            self._conn.close()
-        return data
+        limit = MAX_RESPONSE_BODY_BYTES if max_bytes is None else max_bytes
+        try:
+            if self._chunked:
+                data = self._read_chunked(limit)
+            elif self._length is not None:
+                if self._length > limit:
+                    self.will_close = True
+                    raise ResponseTooLarge(
+                        f"Response body exceeds limit ({self._length} > {limit} bytes)"
+                    )
+                data = self._read_exact(self._length)
+            else:
+                data = self._read_until_eof(limit)
+            return data
+        finally:
+            if self.will_close:
+                self._conn.close()
 
 
 class UnixHTTPConnection:

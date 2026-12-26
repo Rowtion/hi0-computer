@@ -26,8 +26,10 @@ from hi0_guest.http_lite import (
     UNIX_POOL_MAX_SIZE,
     BadStatusLine,
     HTTPException,
+    IncompleteRead,
     LiteHTTPRequestHandler,
     RemoteDisconnected,
+    ResponseTooLarge,
     ThreadingHTTPServer,
     UnixHTTPConnection,
     UnixHTTPResponse,
@@ -353,13 +355,39 @@ class AuthProxyHandler(LiteHTTPRequestHandler):
                 resp_headers.append((k, v))
             resp_body = resp.read()
             reusable = (not resp.will_close) and (conn.sock is not None)
-        except (OSError, HTTPException) as err:
+        except (IncompleteRead, ResponseTooLarge, BadStatusLine) as err:
+            if conn is not None:
+                with contextlib.suppress(OSError, HTTPException):
+                    conn.close()
+                conn = None
+            self._send_json(
+                502,
+                {
+                    "ok": False,
+                    "error": f"Invalid response from launcher backend: {err}",
+                },
+            )
+            return
+        except (OSError, RemoteDisconnected) as err:
             if conn is not None:
                 with contextlib.suppress(OSError, HTTPException):
                     conn.close()
                 conn = None
             self._send_json(
                 503, {"ok": False, "error": f"Launcher backend unavailable: {err}"}
+            )
+            return
+        except HTTPException as err:
+            if conn is not None:
+                with contextlib.suppress(OSError, HTTPException):
+                    conn.close()
+                conn = None
+            self._send_json(
+                502,
+                {
+                    "ok": False,
+                    "error": f"Invalid response from launcher backend: {err}",
+                },
             )
             return
         finally:
