@@ -22,7 +22,7 @@ import {
   useActivityOutputTail,
   useLiveHierarchies,
 } from '../stores/activity-store';
-import { Tabs } from '../ui';
+import { ChromeButton, Tabs } from '../ui';
 import { MorphingLabel, RollingNumber } from './MotionPrimitives';
 import { PhaseKindIcon, PhaseStatusCircle, RunCompletionRing } from './PhaseGlyphs';
 import './activity-hierarchy.css';
@@ -77,22 +77,22 @@ const ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
 const ANSI_OTHER_RE = /\x1b\[[0-9;?]*[A-LN-Za-z]/g;
 
 const ANSI_VAR_MAP: Record<number, string> = {
-  30: 'var(--hi0-ink-tertiary, #616775)',
-  31: 'var(--hi0-danger, #c93838)',
-  32: 'var(--hi0-success, #16803f)',
-  33: 'var(--hi0-warning, #b5660a)',
-  34: 'var(--hi0-accent, #1868c4)',
-  35: '#8b5cf6',
-  36: '#0891b2',
-  37: 'var(--hi0-ink, #1c1f26)',
-  90: 'var(--hi0-ink-tertiary, #616775)',
-  91: 'var(--hi0-danger, #e5484d)',
-  92: 'var(--hi0-success, #2bc268)',
-  93: 'var(--hi0-warning, #d97706)',
-  94: 'var(--hi0-accent, #3888f0)',
-  95: '#a78bfa',
-  96: '#06b6d4',
-  97: 'var(--hi0-ink-strong, #111318)',
+  30: 'var(--hi0-ink-tertiary)',
+  31: 'var(--hi0-danger)',
+  32: 'var(--hi0-success)',
+  33: 'var(--hi0-warning)',
+  34: 'var(--hi0-accent-text)',
+  35: 'var(--hi0-accent-text)',
+  36: 'var(--hi0-success)',
+  37: 'var(--hi0-ink)',
+  90: 'var(--hi0-ink-tertiary)',
+  91: 'var(--hi0-danger)',
+  92: 'var(--hi0-success)',
+  93: 'var(--hi0-warning)',
+  94: 'var(--hi0-accent-text)',
+  95: 'var(--hi0-accent-text)',
+  96: 'var(--hi0-success)',
+  97: 'var(--hi0-ink-strong)',
 };
 
 function parseAnsiSpans(input: string): AnsiSpan[] {
@@ -178,7 +178,7 @@ export function SpamSafeCopyButton({
   onCopy: () => void;
 }) {
   return (
-    <button
+    <ChromeButton
       type="button"
       className={compact ? 'hi0-act-copy-btn hi0-act-copy-btn--compact' : 'hi0-act-copy-btn'}
       data-copied={copied}
@@ -236,7 +236,7 @@ export function SpamSafeCopyButton({
         )}
       </AnimatePresence>
       {label ? <span>{label}</span> : null}
-    </button>
+    </ChromeButton>
   );
 }
 
@@ -270,7 +270,7 @@ function AgentAvatarSmall({
         width: 10,
         height: 10,
         borderRadius: 999,
-        backgroundColor: color || 'var(--hi0-accent, #1868c4)',
+        backgroundColor: color || 'var(--hi0-accent)',
         display: 'block',
       }}
       aria-hidden="true"
@@ -437,7 +437,7 @@ function CompactActivityTimeline({
           aria-label={t('activity.run.phaseProgressAria')}
         >
           {segmentPhases.map((p) => (
-            <button
+            <ChromeButton
               key={p.id}
               type="button"
               className="hi0-hier__segment"
@@ -448,7 +448,7 @@ function CompactActivityTimeline({
               onClick={() => setExpandedPhaseId((cur) => (cur === p.id ? null : p.id))}
             >
               <span className="hi0-hier__segment-track" aria-hidden="true" />
-            </button>
+            </ChromeButton>
           ))}
         </div>
       ) : (
@@ -478,7 +478,7 @@ function CompactActivityTimeline({
                 data-expanded={isExp}
                 data-status={phase.status}
               >
-                <button
+                <ChromeButton
                   type="button"
                   className="hi0-hier__phase-btn"
                   data-status={phase.status}
@@ -514,7 +514,7 @@ function CompactActivityTimeline({
                     data-open={isExp}
                     aria-hidden="true"
                   />
-                </button>
+                </ChromeButton>
 
                 <AnimatePresence initial={false}>
                   {isExp ? (
@@ -567,7 +567,7 @@ function CompactActivityTimeline({
                               {step.command ? (
                                 <div className="hi0-hier__l4-cmd">
                                   <code>{step.command}</code>
-                                  <button
+                                  <ChromeButton
                                     type="button"
                                     className="hi0-hier__copy-btn"
                                     aria-label={t('activity.copyCommand')}
@@ -581,7 +581,7 @@ function CompactActivityTimeline({
                                     ) : (
                                       <Copy size={11} aria-hidden="true" />
                                     )}
-                                  </button>
+                                  </ChromeButton>
                                 </div>
                               ) : null}
                               {step.workspaceDiff && step.workspaceDiff.length > 0 ? (
@@ -589,7 +589,7 @@ function CompactActivityTimeline({
                                   {step.workspaceDiff.slice(0, 4).map((rawPath) => {
                                     const cleanPath = rawPath.replace(/^[+-~?]\s+/, '').trim();
                                     return (
-                                      <button
+                                      <ChromeButton
                                         key={rawPath}
                                         type="button"
                                         className="hi0-hier__l4-file"
@@ -600,7 +600,7 @@ function CompactActivityTimeline({
                                       >
                                         <FileText size={10.5} aria-hidden="true" />
                                         <span>{cleanPath.split('/').pop() || cleanPath}</span>
-                                      </button>
+                                      </ChromeButton>
                                     );
                                   })}
                                 </div>
@@ -631,14 +631,14 @@ function CompactActivityTimeline({
           {tp('activity.run.steps', active.stepCount)}
         </span>
         {onOpenRun ? (
-          <button
+          <ChromeButton
             type="button"
             className="hi0-hier__open-run"
             onClick={() => onOpenRun(active.traceId)}
           >
             <span>{t('activity.run.openRun')}</span>
             <ArrowUpRight size={13} aria-hidden="true" />
-          </button>
+          </ChromeButton>
         ) : null}
       </div>
     </div>
@@ -1022,7 +1022,7 @@ function FullActivityTimeline({
           {phases.slice(-12).map((p) => {
             const open = isPhaseOpen(p);
             return (
-              <button
+              <ChromeButton
                 key={p.id}
                 type="button"
                 className="hi0-act-segment"
@@ -1032,7 +1032,7 @@ function FullActivityTimeline({
                 onClick={() => togglePhase(p, open)}
               >
                 <span className="hi0-act-segment__track" aria-hidden="true" />
-              </button>
+              </ChromeButton>
             );
           })}
         </div>
@@ -1053,7 +1053,7 @@ function FullActivityTimeline({
                 data-status={phase.status}
                 data-open={open}
               >
-                <button
+                <ChromeButton
                   type="button"
                   className="hi0-act-phase__row"
                   aria-expanded={open}
@@ -1092,7 +1092,7 @@ function FullActivityTimeline({
                       aria-hidden="true"
                     />
                   </span>
-                </button>
+                </ChromeButton>
 
                 <AnimatePresence initial={false}>
                   {open ? (

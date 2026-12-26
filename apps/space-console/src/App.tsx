@@ -27,6 +27,7 @@ import {
   Dialog,
   DialogContent,
   EmptyState,
+  Input,
   OverlayDialog,
   StatusBadge,
   ToggleButton,
@@ -3192,7 +3193,7 @@ export function App() {
       // Synchronously start single-orb live voice inside the originating user click stack
       spiritOrbDockRef.current?.startBootstrapVoice({ silent: Boolean(opts.silent) });
       // Allow Hi0Onboarding's `data-waking="true"` theater-dim dissolve (560ms) to crossfade
-      // smoothly into `#05070B` before unmounting, avoiding an abrupt 0ms white-to-black flash.
+      // smoothly into the abyss canvas before unmounting, avoiding an abrupt 0ms white-to-black flash.
       if (onboardingWakeExitTimerRef.current !== null) {
         window.clearTimeout(onboardingWakeExitTimerRef.current);
       }
@@ -3663,7 +3664,8 @@ export function App() {
       latestActivityEntry?.client?.trim() ||
       '';
     const rawColor = latestActivityEntry?.userColor || actionHighlight?.userColor || '';
-    const isMutedGrey = rawColor.toLowerCase() === '#64748b';
+    const isMutedGrey =
+      rawColor.toLowerCase().endsWith('64748b') || rawColor === 'var(--hi0-ink-tertiary)';
     const color =
       rawColor && !isMutedGrey
         ? rawColor
@@ -3845,7 +3847,7 @@ export function App() {
           <div className="hi0-hub-offline__card" role="status" aria-live="polite">
             <h1 className="hi0-hub-offline__label">{t('hub.offline.title')}</h1>
             <p className="hi0-hub-offline__hint">{t('hub.offline.hint')}</p>
-            <button
+            <ChromeButton
               type="button"
               className="hi0-hub-offline__retry"
               disabled={retryingOffline}
@@ -3853,7 +3855,7 @@ export function App() {
             >
               <RefreshCw size={13.5} className={retryingOffline ? 'hi0-spin' : undefined} aria-hidden="true" />
               <span>{t('stage.status.retry')}</span>
-            </button>
+            </ChromeButton>
           </div>
         </main>
       </>
@@ -4285,12 +4287,13 @@ export function App() {
         }}
       />
 
-      {/* Pure black abyss veil (#05070B, zero blur, opacity-only 900ms fade) sitting ABOVE desktop & BELOW the single SpiritOrbDock */}
+      {/* Pure dark abyss veil (zero blur, opacity-only 900ms fade) sitting ABOVE desktop & BELOW the single SpiritOrbDock */}
       {voiceBootstrapPhase === 'abyss' || voiceBootstrapPhase === 'revealing' ? (
         <div
           className="hi0-abyss-veil"
+          data-hi0-scope="dark-obsidian"
           data-revealing={voiceBootstrapPhase === 'revealing' ? 'true' : undefined}
-          style={{ '--hi0-abyss-bg': '#05070B' } as React.CSSProperties}
+          style={{ '--hi0-abyss-bg': 'var(--hi0-canvas)' } as React.CSSProperties}
           aria-hidden="true"
         />
       ) : null}
@@ -4399,21 +4402,21 @@ export function App() {
                 >
                   {dockPeek ? t('desktop.fullscreen.hideDock') : t('desktop.fullscreen.showDock')}
                 </ToggleButton>
-                <button
+                <ChromeButton
                   type="button"
                   className="hi0-fs-exit-pill__btn"
                   onClick={() => fullscreenWindow.setFullscreen(false)}
                 >
                   {t('desktop.fullscreen.exit')}
-                </button>
-                <button
+                </ChromeButton>
+                <ChromeButton
                   type="button"
                   className="hi0-fs-exit-pill__close"
                   aria-label={t('desktop.fullscreen.closeAria')}
                   onClick={() => fullscreenWindow.close()}
                 >
                   <X size={13} aria-hidden="true" />
-                </button>
+                </ChromeButton>
               </div>
             </div>
           ) : null}
@@ -4476,7 +4479,7 @@ export function App() {
       >
         {/* Section 1 (Left): Pinned Apps — Launchpad, Core & User-Pinned Apps, Settings */}
         <Tooltip content={t('dock.launchpad')}>
-          <button
+          <ChromeButton
             type="button"
             className="hi0-dock__item"
             data-active={launcherOpen}
@@ -4485,7 +4488,7 @@ export function App() {
             onClick={() => setLauncherOpen((prev) => !prev)}
           >
             <SystemLauncherIcon size={26} />
-          </button>
+          </ChromeButton>
         </Tooltip>
 
         {pinnedDockItems.map((item) => {
@@ -4504,7 +4507,7 @@ export function App() {
           return (
             <span key={item.id} className="hi0-dock__slot">
               <Tooltip content={title}>
-                <button
+                <ChromeButton
                   type="button"
                   className="hi0-dock__item"
                   data-app={item.id}
@@ -4531,7 +4534,7 @@ export function App() {
                 >
                   <AppIcon app={item} size={26} />
                   <span className="hi0-dock__dot" data-open={isOpen} aria-hidden="true" />
-                </button>
+                </ChromeButton>
               </Tooltip>
               <ChromeButton
                 className="hi0-dock__item-menu hi0-icon-hit-24"
@@ -4562,7 +4565,7 @@ export function App() {
               : t('catalog.app.settings')
           }
         >
-          <button
+          <ChromeButton
             type="button"
             className="hi0-dock__item"
             data-open={settingsOpen}
@@ -4589,7 +4592,7 @@ export function App() {
               </StatusBadge>
             ) : null}
             <span className="hi0-dock__dot" data-open={settingsOpen} aria-hidden="true" />
-          </button>
+          </ChromeButton>
         </Tooltip>
 
         {/* Section 2 (Middle): Transient Running Apps (unpinned Linux and native apps) */}
@@ -4621,7 +4624,7 @@ export function App() {
               data-exiting={exiting}
             >
               <Tooltip content={title}>
-                <button
+                <ChromeButton
                   type="button"
                   className="hi0-dock__item"
                   data-app={item.id}
@@ -4649,7 +4652,7 @@ export function App() {
                 >
                   <AppIcon app={item} size={26} />
                   <span className="hi0-dock__dot" data-open={isOpen} aria-hidden="true" />
-                </button>
+                </ChromeButton>
               </Tooltip>
               {!exiting ? (
                 <ChromeButton
@@ -4737,9 +4740,11 @@ export function App() {
                 }}
               >
                 <Search size={18} strokeWidth={2.1} className="hi0-launcher__spotlight-icon" aria-hidden="true" />
-                <input
+                <Input
                   ref={searchInputRef}
                   type="text"
+                  label={t('desktop.launcher.searchAria')}
+                  hideLabel
                   className="hi0-launcher__spotlight-input"
                   aria-label={t('desktop.launcher.searchAria')}
                   placeholder={t('common.search')}
@@ -4747,14 +4752,14 @@ export function App() {
                   onChange={(ev) => setSearchQuery(ev.target.value)}
                 />
                 {searchQuery ? (
-                  <button
+                  <ChromeButton
                     type="button"
                     className="hi0-launcher__spotlight-clear"
                     aria-label={t('desktop.launcher.clearSearchAria')}
                     onClick={() => setSearchQuery('')}
                   >
                     <X size={13} aria-hidden="true" />
-                  </button>
+                  </ChromeButton>
                 ) : null}
               </form>
             </div>
@@ -4791,7 +4796,7 @@ export function App() {
                       const title = isBuiltinModal ? (item.title ?? item.id) : formatAppTitle(item, locale);
                       return (
                         <div key={item.id} className="hi0-launcher__tile-wrap" data-app={item.id}>
-                          <button
+                          <ChromeButton
                             type="button"
                             className="hi0-launcher__tile"
                             data-app={item.id}
@@ -4807,10 +4812,10 @@ export function App() {
                             </span>
                             <span className="hi0-launcher__name">{title}</span>
                             {isRunning ? <span className="hi0-launcher__dot" aria-hidden="true" /> : null}
-                          </button>
+                          </ChromeButton>
 
                           {hasTileMenu ? (
-                            <button
+                            <ChromeButton
                               type="button"
                               className="hi0-launcher__tile-menu"
                               aria-label={t('desktop.launcher.manageTileAria', { title })}
@@ -4824,7 +4829,7 @@ export function App() {
                               }}
                             >
                               <MoreHorizontal size={13} strokeWidth={2.1} aria-hidden="true" />
-                            </button>
+                            </ChromeButton>
                           ) : null}
                         </div>
                       );

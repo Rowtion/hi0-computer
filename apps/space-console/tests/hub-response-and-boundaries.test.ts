@@ -1,11 +1,23 @@
 import assert from 'node:assert/strict';
+import { register } from 'node:module';
 import test from 'node:test';
-import { formatBoundaryDiagnostics } from '../src/components/SurfaceErrorBoundary';
 import {
   normalizeHubNetworkError,
   parseHubJsonResponse,
   resolveHubErrorMessage,
 } from '../src/lib/hub-response';
+
+const cssLoaderSource = `
+export async function load(url, context, nextLoad) {
+  if (/\\.css(\\?.*)?$/i.test(url)) {
+    return { format: 'module', shortCircuit: true, source: 'export default {};' };
+  }
+  return nextLoad(url, context);
+}
+`;
+register(`data:text/javascript;base64,${Buffer.from(cssLoaderSource, 'utf8').toString('base64')}`);
+
+const { formatBoundaryDiagnostics } = await import('../src/components/SurfaceErrorBoundary');
 
 test('parseHubJsonResponse handles HTTP 502 HTML page without throwing SyntaxError', async () => {
   const htmlRes = new Response('<html><body><h1>502 Bad Gateway</h1></body></html>', {

@@ -253,6 +253,7 @@
   "activity.managed.exportMarkdown": "导出 Markdown (.md)",
   "activity.managed.exportJson": "导出 JSON (.json)",
   "activity.managed.rerunAction": "重新运行",
+  "activity.managed.moreActionsAria": "更多会话操作",
   "activity.managed.attachFileAria": "附加图片或文件",
   "activity.managed.removeAttachmentAria": "移除附件",
   "activity.queue.railLabel": "队列与定时",

@@ -2,6 +2,7 @@ import { Component, Fragment, type ErrorInfo, type ReactNode } from 'react';
 import { t, type MessageKey, type MessageVars } from '../i18n';
 import { isStaleChunkError, requestAppReload } from '../lib/lazy-with-reload';
 import { copyTextToClipboard } from '../lib/clipboard';
+import { Button } from '../ui';
 import { OverlayDragStrip } from './OverlayDragStrip';
 
 export interface SurfaceErrorBoundaryProps {
@@ -190,45 +191,21 @@ export class SurfaceErrorBoundary extends Component<
     const hasClose = typeof this.props.onClose === 'function';
 
     const card = this.state.reloading ? (
-      <div
-        role="status"
-        style={{
-          padding: '14px 18px',
-          borderRadius: '12px',
-          background: 'var(--hi0-card, #ffffff)',
-          border: '1px solid var(--hi0-border-strong, rgba(17, 19, 24, 0.14))',
-          boxShadow: 'var(--hi0-shadow-resting)',
-          color: 'var(--hi0-ink-secondary, #525866)',
-          fontFamily: 'var(--font-ui, -apple-system, BlinkMacSystemFont, system-ui, sans-serif)',
-          fontSize: '13px',
-        }}
-      >
+      <div role="status" className="hi0-err-card hi0-err-card--reloading">
         {safeTranslate('errorBoundary.rootRefreshing', 'Refreshing interface…')}
       </div>
     ) : (
       <div
         role="alert"
         data-surface-error-boundary={this.props.surfaceName}
-        style={{
-          width: isOverlay ? 'min(420px, calc(100vw - 32px))' : '100%',
-          maxWidth: isOverlay ? '420px' : '460px',
-          minWidth: 0,
-          boxSizing: 'border-box',
-          padding: '14px 16px',
-          borderRadius: '12px',
-          background: 'var(--hi0-card, #ffffff)',
-          border: '1px solid var(--hi0-border-strong, rgba(17, 19, 24, 0.14))',
-          boxShadow: isOverlay ? 'var(--hi0-shadow-floating, var(--hi0-shadow-resting))' : 'var(--hi0-shadow-resting)',
-          color: 'var(--hi0-ink, #111318)',
-          fontFamily: 'var(--font-ui, -apple-system, BlinkMacSystemFont, system-ui, sans-serif)',
-          fontSize: '12.5px',
-          display: 'flex',
-          flexDirection: 'column',
-          gap: '10px',
-        }}
+        className={
+          isOverlay
+            ? 'hi0-err-card hi0-err-card--surface-overlay'
+            : 'hi0-err-card hi0-err-card--surface-inline'
+        }
       >
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-          <strong style={{ fontSize: '13px', fontWeight: 600, color: 'var(--hi0-ink-strong, #111318)' }}>
+        <div className="hi0-err-header">
+          <strong className="hi0-err-title hi0-err-title--surface">
             {this.state.isStaleChunk
               ? safeTranslate('errorBoundary.rootStaleTitle', 'Interface updated — reload required')
               : safeTranslate(
@@ -237,7 +214,7 @@ export class SurfaceErrorBoundary extends Component<
                   { surface: this.props.surfaceName },
                 )}
           </strong>
-          <span style={{ color: 'var(--hi0-ink-secondary, #525866)', lineHeight: 1.45 }}>
+          <span className="hi0-err-hint">
             {hasClose
               ? safeTranslate(
                   'errorBoundary.surfaceHint',
@@ -250,121 +227,41 @@ export class SurfaceErrorBoundary extends Component<
           </span>
         </div>
 
-        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '8px' }}>
+        <div className="hi0-err-actions">
           {this.state.isStaleChunk ? (
-            <button
-              type="button"
-              onClick={() => requestAppReload(true)}
-              style={{
-                height: '28px',
-                padding: '0 12px',
-                borderRadius: '8px',
-                border: 'none',
-                background: 'var(--hi0-accent, #1868c4)',
-                color: 'var(--hi0-accent-on, #ffffff)',
-                fontSize: '12px',
-                fontWeight: 560,
-                cursor: 'pointer',
-              }}
-            >
+            <Button size="sm" variant="primary" onClick={() => requestAppReload(true)}>
               {safeTranslate('errorBoundary.reload', 'Reload')}
-            </button>
+            </Button>
           ) : (
-            <button
-              type="button"
-              onClick={this.handleRetry}
-              style={{
-                height: '28px',
-                padding: '0 12px',
-                borderRadius: '8px',
-                border: 'none',
-                background: 'var(--hi0-accent, #1868c4)',
-                color: 'var(--hi0-accent-on, #ffffff)',
-                fontSize: '12px',
-                fontWeight: 560,
-                cursor: 'pointer',
-              }}
-            >
+            <Button size="sm" variant="primary" onClick={this.handleRetry}>
               {safeTranslate('errorBoundary.retry', 'Retry')}
-            </button>
+            </Button>
           )}
 
           {hasClose ? (
-            <button
-              type="button"
-              onClick={this.handleClose}
-              style={{
-                height: '28px',
-                padding: '0 12px',
-                borderRadius: '8px',
-                border: '1px solid var(--hi0-border-strong, rgba(17, 19, 24, 0.14))',
-                background: 'var(--hi0-control, transparent)',
-                color: 'var(--hi0-ink-strong, #111318)',
-                fontSize: '12px',
-                fontWeight: 540,
-                cursor: 'pointer',
-              }}
-            >
+            <Button size="sm" variant="secondary" onClick={this.handleClose}>
               {safeTranslate('common.close', 'Close')}
-            </button>
+            </Button>
           ) : null}
 
-          <button
-            type="button"
+          <Button
+            size="sm"
+            variant="ghost"
+            className="hi0-err-actions__push"
             onClick={this.handleCopyDetails}
-            style={{
-              height: '28px',
-              padding: '0 10px',
-              borderRadius: '8px',
-              border: '1px solid var(--hi0-border, rgba(17, 19, 24, 0.1))',
-              background: 'transparent',
-              color: 'var(--hi0-ink-secondary, #525866)',
-              fontSize: '11.5px',
-              fontWeight: 520,
-              cursor: 'pointer',
-              marginLeft: 'auto',
-            }}
           >
             {this.state.copied
               ? safeTranslate('common.copied', 'Copied')
               : safeTranslate('errorBoundary.copyDetails', 'Copy details')}
-          </button>
+          </Button>
         </div>
 
         {this.state.diagnosticText ? (
-          <details
-            style={{
-              borderTop: '1px solid var(--hi0-border, rgba(17, 19, 24, 0.085))',
-              paddingTop: '8px',
-            }}
-          >
-            <summary
-              style={{
-                fontSize: '11.5px',
-                color: 'var(--hi0-ink-secondary, #525866)',
-                cursor: 'pointer',
-                userSelect: 'none',
-              }}
-            >
+          <details className="hi0-err-details hi0-err-details--surface">
+            <summary className="hi0-err-summary">
               {safeTranslate('errorBoundary.detailsShow', 'Technical details')}
             </summary>
-            <pre
-              style={{
-                margin: '8px 0 0',
-                padding: '8px 10px',
-                borderRadius: '8px',
-                background: 'var(--hi0-canvas, #f5f6f8)',
-                border: '1px solid var(--hi0-border, rgba(17, 19, 24, 0.085))',
-                color: 'var(--hi0-ink-secondary, #525866)',
-                fontFamily: 'var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace)',
-                fontSize: '11px',
-                lineHeight: 1.45,
-                maxHeight: '140px',
-                overflow: 'auto',
-                whiteSpace: 'pre-wrap',
-                wordBreak: 'break-word',
-              }}
-            >
+            <pre className="hi0-err-pre hi0-err-pre--surface">
               {this.state.diagnosticText}
             </pre>
           </details>
@@ -375,15 +272,8 @@ export class SurfaceErrorBoundary extends Component<
     if (isOverlay) {
       return (
         <div
-          style={{
-            position: 'fixed',
-            inset: 0,
-            zIndex: 'var(--z-overlay-error-recovery, 6050)' as unknown as number,
-            display: 'grid',
-            placeItems: 'center',
-            padding: '24px',
-            background: 'rgba(17, 19, 24, 0.32)',
-          }}
+          className="hi0-err-surface-overlay"
+          style={{ zIndex: 'var(--z-overlay-error-recovery, 6050)' as unknown as number }}
         >
           <OverlayDragStrip zIndex={6051} />
           {card}
@@ -392,17 +282,7 @@ export class SurfaceErrorBoundary extends Component<
     }
 
     return (
-      <div
-        style={{
-          display: 'grid',
-          placeItems: 'center',
-          width: '100%',
-          minWidth: 0,
-          height: '100%',
-          padding: '12px',
-          boxSizing: 'border-box',
-        }}
-      >
+      <div className="hi0-err-surface-inline">
         {card}
       </div>
     );

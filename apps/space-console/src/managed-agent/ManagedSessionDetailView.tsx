@@ -8,10 +8,10 @@ import {
   ChevronRight,
   Copy,
   CornerDownLeft,
-  Download,
   FileCode2,
   FileText,
   KeyRound,
+  MoreHorizontal,
   Paperclip,
   Play,
   Plus,
@@ -115,13 +115,6 @@ export interface ManagedSessionDetailViewProps {
   onOpenAgentSettings?: () => void;
 }
 
-function formatTraceDuration(trace: ManagedToolTrace): string {
-  if (!trace.endedAt || !trace.startedAt || trace.endedAt < trace.startedAt) return '';
-  const ms = Math.round(trace.endedAt - trace.startedAt);
-  if (ms < 1000) return `${ms} ms`;
-  return `${(ms / 1000).toFixed(1)} s`;
-}
-
 function cleanOutputTitle(item: LiveWorkspaceOutput): string {
   const explicit = item.title?.trim();
   if (explicit) return explicit;
@@ -149,7 +142,7 @@ function DeliverablePreviewChip({
   const badge = deliverableMicroBadge(item.name);
 
   return (
-    <button
+    <ChromeButton
       type="button"
       className={compact ? 'hi0-msess__out-chip hi0-msess__out-chip--compact' : 'hi0-msess__out-chip'}
       data-kind={badge.kind}
@@ -188,7 +181,7 @@ function DeliverablePreviewChip({
       </span>
 
       <ArrowUpRight size={12.5} className="hi0-msess__out-arrow" aria-hidden="true" />
-    </button>
+    </ChromeButton>
   );
 }
 
@@ -213,7 +206,7 @@ const ToolTracesList = memo(function ToolTracesList({
   ) => void;
   onOpenReplayAt?: (frameIndex: number) => void;
 }) {
-  const { t, tp, locale } = useI18n();
+  const { t, tp, locale, formatDuration } = useI18n();
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const { copiedKeys, copyKey } = useKeyedCopyFeedback(1400);
 
@@ -236,7 +229,10 @@ const ToolTracesList = memo(function ToolTracesList({
             shots.length > 0,
         );
         const isOpen = Boolean(expandedIds[tr.callId]);
-        const dur = formatTraceDuration(tr);
+        const dur =
+          tr.endedAt && tr.startedAt && tr.endedAt >= tr.startedAt
+            ? formatDuration(Math.round(tr.endedAt - tr.startedAt))
+            : '';
         const statusKey =
           tr.status === 'running'
             ? 'running'
@@ -254,7 +250,7 @@ const ToolTracesList = memo(function ToolTracesList({
             data-status={statusKey}
             data-open={isOpen ? 'true' : 'false'}
           >
-            <button
+            <ChromeButton
               type="button"
               className="hi0-msess__step-bar"
               disabled={!hasDetails}
@@ -291,7 +287,7 @@ const ToolTracesList = memo(function ToolTracesList({
                   )
                 ) : null}
               </span>
-            </button>
+            </ChromeButton>
 
             {/* Inline step screenshot thumbnails — click any thumbnail to open Replay at that frame */}
             {!isOpen && shots.length > 0 ? (
@@ -473,7 +469,7 @@ const ManagedHistoryTurnItem = memo(function ManagedHistoryTurnItem({
   ) => void;
   onOpenReplayAt?: (frameIndex: number) => void;
 }) {
-  const { t, tp } = useI18n();
+  const { t, tp, locale } = useI18n();
   const thoughtPanelId = useId();
   const roleLabel =
     msg.role === 'user'
@@ -487,21 +483,21 @@ const ManagedHistoryTurnItem = memo(function ManagedHistoryTurnItem({
     if (!msg.usage || turnTotalTokens <= 0) return '';
     const parts: string[] = [
       t('managed.usage.turnSummary', {
-        in: formatTokenCount(msg.usage.inputTokens ?? 0),
-        out: formatTokenCount(msg.usage.outputTokens ?? 0),
+        in: formatTokenCount(msg.usage.inputTokens ?? 0, locale),
+        out: formatTokenCount(msg.usage.outputTokens ?? 0, locale),
       }),
     ];
     if (msg.usage.cacheReadTokens) {
-      parts.push(t('managed.usage.cacheRead', { tokens: formatTokenCount(msg.usage.cacheReadTokens) }));
+      parts.push(t('managed.usage.cacheRead', { tokens: formatTokenCount(msg.usage.cacheReadTokens, locale) }));
     }
     if (msg.usage.cacheWriteTokens) {
-      parts.push(t('managed.usage.cacheWrite', { tokens: formatTokenCount(msg.usage.cacheWriteTokens) }));
+      parts.push(t('managed.usage.cacheWrite', { tokens: formatTokenCount(msg.usage.cacheWriteTokens, locale) }));
     }
     if (msg.usage.reasoningTokens) {
-      parts.push(t('managed.usage.reasoning', { tokens: formatTokenCount(msg.usage.reasoningTokens) }));
+      parts.push(t('managed.usage.reasoning', { tokens: formatTokenCount(msg.usage.reasoningTokens, locale) }));
     }
     return parts.join(' · ');
-  }, [msg.usage, turnTotalTokens, t]);
+  }, [msg.usage, turnTotalTokens, t, locale]);
 
   return (
     <article className="hi0-msess__turn" data-role={msg.role}>
@@ -521,11 +517,11 @@ const ManagedHistoryTurnItem = memo(function ManagedHistoryTurnItem({
         ) : null}
         {msg.role === 'assistant' && turnTotalTokens > 0 ? (
           <span className="hi0-msess__turn-usage" title={turnUsageBreakdown}>
-            <span>{t('managed.usage.tokens', { tokens: formatTokenCount(turnTotalTokens) })}</span>
+            <span>{t('managed.usage.tokens', { tokens: formatTokenCount(turnTotalTokens, locale) })}</span>
             <span>·</span>
             <span>
               {typeof msg.estimatedCostUsd === 'number'
-                ? t('managed.usage.estCost', { cost: formatEstimatedUsd(msg.estimatedCostUsd) })
+                ? t('managed.usage.estCost', { cost: formatEstimatedUsd(msg.estimatedCostUsd, locale) })
                 : t('managed.usage.costUnavailable')}
             </span>
           </span>
@@ -790,22 +786,22 @@ export function ManagedSessionDetailView({
   const sessionUsageTitle = session.usage
     ? [
         t('managed.usage.turnSummary', {
-          in: formatTokenCount(session.usage.inputTokens ?? 0),
-          out: formatTokenCount(session.usage.outputTokens ?? 0),
+          in: formatTokenCount(session.usage.inputTokens ?? 0, locale),
+          out: formatTokenCount(session.usage.outputTokens ?? 0, locale),
         }),
         session.usage.cacheReadTokens
           ? t('managed.usage.cacheRead', {
-              tokens: formatTokenCount(session.usage.cacheReadTokens),
+              tokens: formatTokenCount(session.usage.cacheReadTokens, locale),
             })
           : null,
         session.usage.cacheWriteTokens
           ? t('managed.usage.cacheWrite', {
-              tokens: formatTokenCount(session.usage.cacheWriteTokens),
+              tokens: formatTokenCount(session.usage.cacheWriteTokens, locale),
             })
           : null,
         session.usage.reasoningTokens
           ? t('managed.usage.reasoning', {
-              tokens: formatTokenCount(session.usage.reasoningTokens),
+              tokens: formatTokenCount(session.usage.reasoningTokens, locale),
             })
           : null,
       ]
@@ -854,50 +850,63 @@ export function ManagedSessionDetailView({
     }
   };
 
+  const hasSecondaryMetrics = Boolean(
+    sessionTotalTokens > 0 ||
+      session.budget?.maxSteps ||
+      session.budget?.maxSpendUsd ||
+      mutableTaskOutputs.length > 0,
+  );
+
   return (
     <div className="hi0-msess">
       <header className="hi0-msess__header">
         <div className="hi0-msess__heading">
           <h1 className="hi0-msess__title">{displayTitle}</h1>
           <div className="hi0-msess__meta">
-            <Badge size="sm" tone={statusTone}>
-              {statusLabel}
-            </Badge>
-            <Badge size="sm" tone="neutral">
-              {session.model || session.provider}
-            </Badge>
-            {sessionTotalTokens > 0 ? (
-              <span className="hi0-msess__usage-pill" title={sessionUsageTitle}>
-                <span>{t('managed.usage.tokens', { tokens: formatTokenCount(sessionTotalTokens) })}</span>
-                <span>·</span>
-                <span>
-                  {typeof session.estimatedCostUsd === 'number'
-                    ? t('managed.usage.estCost', {
-                        cost: formatEstimatedUsd(session.estimatedCostUsd),
-                      })
-                    : t('managed.usage.costUnavailable')}
-                </span>
-              </span>
-            ) : null}
-            {session.budget?.maxSteps ? (
-              <Badge size="sm" tone="neutral">
-                {t('managed.budget.stepsProgress', {
-                  used: session.stepCount ?? 0,
-                  cap: session.budget.maxSteps,
-                })}
+            <div className="hi0-msess__meta-primary">
+              <Badge size="sm" tone={statusTone}>
+                {statusLabel}
               </Badge>
-            ) : null}
-            {session.budget?.maxSpendUsd ? (
               <Badge size="sm" tone="neutral">
-                {t('managed.budget.spendProgress', {
-                  spent: formatEstimatedUsd(session.estimatedCostUsd ?? 0),
-                  cap: formatEstimatedUsd(session.budget.maxSpendUsd),
-                })}
+                {session.model || session.provider}
               </Badge>
-            ) : null}
-            {updatedClock ? <span>{updatedClock}</span> : null}
-            {mutableTaskOutputs.length > 0 ? (
-              <span>· {tp('activity.run.deliverables', mutableTaskOutputs.length)}</span>
+              {updatedClock ? <span>{updatedClock}</span> : null}
+            </div>
+            {hasSecondaryMetrics ? (
+              <div className="hi0-msess__meta-metrics">
+                {sessionTotalTokens > 0 ? (
+                  <span className="hi0-msess__usage-pill" title={sessionUsageTitle}>
+                    <span>{t('managed.usage.tokens', { tokens: formatTokenCount(sessionTotalTokens, locale) })}</span>
+                    <span>·</span>
+                    <span>
+                      {typeof session.estimatedCostUsd === 'number'
+                        ? t('managed.usage.estCost', {
+                            cost: formatEstimatedUsd(session.estimatedCostUsd, locale),
+                          })
+                        : t('managed.usage.costUnavailable')}
+                    </span>
+                  </span>
+                ) : null}
+                {session.budget?.maxSteps ? (
+                  <Badge size="sm" tone="neutral">
+                    {t('managed.budget.stepsProgress', {
+                      used: session.stepCount ?? 0,
+                      cap: session.budget.maxSteps,
+                    })}
+                  </Badge>
+                ) : null}
+                {session.budget?.maxSpendUsd ? (
+                  <Badge size="sm" tone="neutral">
+                    {t('managed.budget.spendProgress', {
+                      spent: formatEstimatedUsd(session.estimatedCostUsd ?? 0, locale),
+                      cap: formatEstimatedUsd(session.budget.maxSpendUsd, locale),
+                    })}
+                  </Badge>
+                ) : null}
+                {mutableTaskOutputs.length > 0 ? (
+                  <span>· {tp('activity.run.deliverables', mutableTaskOutputs.length)}</span>
+                ) : null}
+              </div>
             ) : null}
           </div>
         </div>
@@ -915,12 +924,20 @@ export function ManagedSessionDetailView({
             </Button>
           ) : null}
 
+          <Button size="sm" variant="secondary" onClick={() => void onCreateSession()}>
+            <Plus size={13} aria-hidden="true" />
+            <span>{t('activity.managed.newSession')}</span>
+          </Button>
+
           <DropdownMenu.Root>
             <DropdownMenu.Trigger asChild>
-              <Button size="sm" variant="secondary">
-                <Download size={12.5} aria-hidden="true" />
-                <span>{t('activity.managed.exportAction')}</span>
-              </Button>
+              <IconButton
+                size="sm"
+                variant={budgetOpen ? 'primary' : 'secondary'}
+                aria-label={t('activity.managed.moreActionsAria')}
+              >
+                <MoreHorizontal size={14} aria-hidden="true" />
+              </IconButton>
             </DropdownMenu.Trigger>
             <DropdownMenu.Portal>
               <DropdownMenu.Content
@@ -942,41 +959,36 @@ export function ManagedSessionDetailView({
                   <FileCode2 size={13} aria-hidden="true" />
                   <span>{t('activity.managed.exportJson')}</span>
                 </DropdownMenu.Item>
+                {onRerunSession && firstUserPrompt ? (
+                  <DropdownMenu.Item
+                    className="hi0-msess__export-item"
+                    disabled={sending}
+                    onSelect={handleRerun}
+                  >
+                    <RotateCcw size={13} aria-hidden="true" />
+                    <span>{t('activity.managed.rerunAction')}</span>
+                  </DropdownMenu.Item>
+                ) : null}
+                {onUpdateBudget ? (
+                  <DropdownMenu.Item
+                    className="hi0-msess__export-item"
+                    onSelect={handleToggleBudget}
+                  >
+                    <SlidersHorizontal size={13} aria-hidden="true" />
+                    <span>{t('managed.budget.button')}</span>
+                  </DropdownMenu.Item>
+                ) : null}
+                <DropdownMenu.Separator className="hi0-msess__export-sep" />
+                <DropdownMenu.Item
+                  className="hi0-msess__export-item hi0-msess__export-item--danger"
+                  onSelect={() => void onDeleteSession(session.id)}
+                >
+                  <Trash2 size={13} aria-hidden="true" />
+                  <span>{t('activity.managed.deleteAction')}</span>
+                </DropdownMenu.Item>
               </DropdownMenu.Content>
             </DropdownMenu.Portal>
           </DropdownMenu.Root>
-
-          {onRerunSession && firstUserPrompt ? (
-            <Button
-              size="sm"
-              variant="secondary"
-              disabled={sending}
-              onClick={handleRerun}
-            >
-              <RotateCcw size={12.5} aria-hidden="true" />
-              <span>{t('activity.managed.rerunAction')}</span>
-            </Button>
-          ) : null}
-
-          {onUpdateBudget ? (
-            <Button
-              size="sm"
-              variant={hasBudgetCap || budgetOpen ? 'primary' : 'secondary'}
-              aria-expanded={budgetOpen}
-              onClick={handleToggleBudget}
-            >
-              <SlidersHorizontal size={12.5} aria-hidden="true" />
-              <span>{t('managed.budget.button')}</span>
-            </Button>
-          ) : null}
-          <Button size="sm" variant="secondary" onClick={() => void onCreateSession()}>
-            <Plus size={13} aria-hidden="true" />
-            <span>{t('activity.managed.newSession')}</span>
-          </Button>
-          <Button size="sm" variant="ghost" onClick={() => void onDeleteSession(session.id)}>
-            <Trash2 size={13} aria-hidden="true" />
-            <span>{t('activity.managed.deleteAction')}</span>
-          </Button>
         </div>
       </header>
 

@@ -1,14 +1,27 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { register } from 'node:module';
 import { join, dirname, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+
+const cssLoaderSource = `
+export async function load(url, context, nextLoad) {
+  if (/\\.css(\\?.*)?$/i.test(url)) {
+    return { format: 'module', shortCircuit: true, source: 'export default {};' };
+  }
+  return nextLoad(url, context);
+}
+`;
+register(`data:text/javascript;base64,${Buffer.from(cssLoaderSource, 'utf8').toString('base64')}`);
 import {
   DEFAULT_LOCALE,
   SUPPORTED_LOCALES,
   applyHostSuggestedLocale,
+  formatCompactNumber,
+  formatCurrency,
   formatDuration,
   formatNumber,
   getLocale,
@@ -629,3 +642,29 @@ test('formatDuration, custom-agent-prompt, AppErrorBoundaryFallback, and catalog
     await setLocale(originalLocale || DEFAULT_LOCALE, { persist: false });
   }
 });
+
+test('formatCompactNumber, formatCurrency, and managed-agent formatters are locale-aware in en and zh-Hans', async () => {
+  const { formatTokenCount, formatEstimatedUsd } = await import('../src/managed-agent/types');
+
+  // Direct Intl-backed helpers
+  assert.equal(formatCompactNumber(1500, { maximumFractionDigits: 1 }, 'en'), '1.5K');
+  assert.equal(formatCompactNumber(24500, { maximumFractionDigits: 1 }, 'en'), '24.5K');
+  const zhCompact = formatCompactNumber(24500, { maximumFractionDigits: 1 }, 'zh-Hans');
+  assert.ok(zhCompact.includes('万'), `expected Chinese compact unit in "${zhCompact}"`);
+
+  assert.equal(formatCurrency(0.25, undefined, 'en'), '$0.25');
+  assert.equal(formatCurrency(1.5, { minimumFractionDigits: 2, maximumFractionDigits: 2 }, 'en'), '$1.50');
+  const zhUsd = formatCurrency(1.5, { minimumFractionDigits: 2, maximumFractionDigits: 2 }, 'zh-Hans');
+  assert.ok(zhUsd.includes('US$') || zhUsd.includes('$'), `expected USD symbol in "${zhUsd}"`);
+
+  // Managed-agent delegated helpers
+  assert.equal(formatTokenCount(24500, 'en'), '24.5K');
+  assert.equal(formatTokenCount(500, 'en'), '500');
+  assert.ok(formatTokenCount(24500, 'zh-Hans').includes('万'));
+  assert.equal(formatEstimatedUsd(0.0042, 'en'), '$0.0042');
+  assert.equal(formatEstimatedUsd(0.0005, 'en'), '$0.0005');
+  assert.equal(formatEstimatedUsd(0.25, 'en'), '$0.250');
+  assert.equal(formatEstimatedUsd(1.25, 'en'), '$1.25');
+  assert.ok(formatEstimatedUsd(0.25, 'zh-Hans').includes('0.250'));
+});
+

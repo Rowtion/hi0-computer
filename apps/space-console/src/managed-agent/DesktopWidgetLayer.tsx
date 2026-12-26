@@ -18,7 +18,7 @@ import { SurfaceErrorBoundary } from '../components/SurfaceErrorBoundary';
 import { useI18n, type MessageKey } from '../i18n';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { lazyWithReload } from '../lib/lazy-with-reload';
-import { DropdownMenu, InertLayer } from '../ui';
+import { ChromeButton, DropdownMenu, InertLayer } from '../ui';
 import { getRegisteredHi0UiRenderers } from './hi0-ui-compiler-registry';
 import type { Hi0UiHostActionHandlers } from './intelligent-ui-actions';
 import {
@@ -347,7 +347,7 @@ export function DesktopWidgetLayer({
               {appIds.map((appId) => {
                 const meta = quickActionMeta(appId);
                 return (
-                  <button
+                  <ChromeButton
                     key={appId}
                     type="button"
                     className="hi0-dwidget__app-btn"
@@ -355,7 +355,7 @@ export function DesktopWidgetLayer({
                   >
                     <span className="hi0-dwidget__app-icon">{meta.icon}</span>
                     <span className="hi0-dwidget__app-label">{meta.label}</span>
-                  </button>
+                  </ChromeButton>
                 );
               })}
             </div>
@@ -377,7 +377,7 @@ export function DesktopWidgetLayer({
                 {list.map((item, idx) => (
                   <li key={`${idx}-${item.label}`} className="hi0-dwidget__feed-item">
                     {item.url ? (
-                      <button
+                      <ChromeButton
                         type="button"
                         className="hi0-dwidget__feed-link"
                         data-highlight={item.highlight || undefined}
@@ -388,7 +388,7 @@ export function DesktopWidgetLayer({
                           {item.meta ? <span className="tabular-nums">{item.meta}</span> : null}
                           <ExternalLink size={11} aria-hidden="true" />
                         </span>
-                      </button>
+                      </ChromeButton>
                     ) : (
                       <div
                         className="hi0-dwidget__feed-static"
@@ -489,7 +489,7 @@ export function DesktopWidgetLayer({
                       modal={false}
                     >
                       <DropdownMenu.Trigger asChild>
-                        <button
+                        <ChromeButton
                           type="button"
                           className="hi0-dwidget__slot-btn hi0-icon-hit-24"
                           data-action="move-widget-slot"
@@ -498,7 +498,7 @@ export function DesktopWidgetLayer({
                           title={t('managed.widgets.moveSlotAria')}
                         >
                           <LayoutGrid size={11.5} aria-hidden="true" />
-                        </button>
+                        </ChromeButton>
                       </DropdownMenu.Trigger>
                       {(() => {
                         const slotMenuContent = (
@@ -539,7 +539,7 @@ export function DesktopWidgetLayer({
                         );
                       })()}
                     </DropdownMenu.Root>
-                    <button
+                    <ChromeButton
                       type="button"
                       className="hi0-dwidget__remove hi0-icon-hit-24"
                       onClick={() => onRemoveWidget(w.id)}
@@ -547,7 +547,7 @@ export function DesktopWidgetLayer({
                       title={t('managed.widgets.removeAria')}
                     >
                       <X size={12} aria-hidden="true" />
-                    </button>
+                    </ChromeButton>
                   </div>
 
                   <SurfaceErrorBoundary
@@ -564,7 +564,7 @@ export function DesktopWidgetLayer({
       })}
 
       {onClearWidgets ? (
-        <button
+        <ChromeButton
           type="button"
           className="hi0-dwidget-reset-pill"
           data-action="reset-pure-desktop"
@@ -572,7 +572,7 @@ export function DesktopWidgetLayer({
         >
           <RotateCcw size={11.5} aria-hidden="true" />
           <span>{t('managed.widgets.resetPureDesktop')}</span>
-        </button>
+        </ChromeButton>
       ) : null}
     </InertLayer>
   );

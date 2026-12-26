@@ -16,7 +16,7 @@ import { Hi0ComputerMark } from '../components/Hi0BootLogo';
 import { useI18n } from '../i18n';
 import { useCopyFeedback } from '../lib/clipboard';
 import { hubFetch } from '../lib/hub-auth';
-import { Button, useLiveAnnouncer } from '../ui';
+import { Button, ChromeButton, useLiveAnnouncer } from '../ui';
 import { registerDynamicIslandConnectView } from './connect-view-registry';
 import {
   applyMcpClientsPayload,
@@ -354,7 +354,7 @@ export function DynamicIslandConnectView({
     return (
       <div className="hi0-di-custom">
         <div className="hi0-di-connect__bar">
-          <button
+          <ChromeButton
             type="button"
             className="hi0-di-connect__back"
             onClick={() => {
@@ -365,16 +365,16 @@ export function DynamicIslandConnectView({
           >
             <ChevronLeft size={14} strokeWidth={2} aria-hidden="true" />
             <span>{t('drawer.connect.customBack')}</span>
-          </button>
+          </ChromeButton>
           {!hideHeaderBar ? (
-            <button
+            <ChromeButton
               type="button"
               className="hi0-di-micro-btn"
               aria-label={t('common.close')}
               onClick={onClose}
             >
               <X size={12.5} aria-hidden="true" />
-            </button>
+            </ChromeButton>
           ) : (
             <span />
           )}
@@ -409,7 +409,7 @@ export function DynamicIslandConnectView({
               </span>
               {!customHandshakeConnected ? (
                 customToken ? (
-                  <button
+                  <ChromeButton
                     type="button"
                     className="hi0-di-custom__copy"
                     onClick={handleCopySnippet}
@@ -420,9 +420,9 @@ export function DynamicIslandConnectView({
                       <Copy size={11} aria-hidden="true" />
                     )}
                     <span>{copiedJson ? t('common.copied') : t('drawer.connect.customCopyJson')}</span>
-                  </button>
+                  </ChromeButton>
                 ) : activeCustomUserId ? (
-                  <button
+                  <ChromeButton
                     type="button"
                     className="hi0-di-custom__copy"
                     disabled={creatingCustom || discardingCustom}
@@ -434,7 +434,7 @@ export function DynamicIslandConnectView({
                       <RotateCw size={11} aria-hidden="true" />
                     )}
                     <span>{t('drawer.connect.customRegenerate')}</span>
-                  </button>
+                  </ChromeButton>
                 ) : null
               ) : null}
             </div>
@@ -464,7 +464,7 @@ export function DynamicIslandConnectView({
 
         <div className="hi0-di-connect__foot">
           {!customHandshakeConnected && activeCustomUserId ? (
-            <button
+            <ChromeButton
               type="button"
               className="hi0-di-custom__discard"
               data-action="discard-custom-slot"
@@ -477,7 +477,7 @@ export function DynamicIslandConnectView({
                 <Trash2 size={11} aria-hidden="true" />
               )}
               <span>{t('drawer.connect.customDiscard')}</span>
-            </button>
+            </ChromeButton>
           ) : onManageInSettings ? (
             <Button
               variant="ghost"
@@ -494,14 +494,14 @@ export function DynamicIslandConnectView({
           ) : (
             <span />
           )}
-          <button
+          <ChromeButton
             type="button"
             className="hi0-di-connect__done"
             data-variant={hasAnyAgent ? 'done' : 'skip'}
             onClick={onClose}
           >
             {hasAnyAgent ? t('drawer.connect.done') : t('drawer.connect.skip')}
-          </button>
+          </ChromeButton>
         </div>
       </div>
     );
@@ -527,14 +527,14 @@ export function DynamicIslandConnectView({
                   : t('drawer.state.unconnected')}
             </span>
           </span>
-          <button
+          <ChromeButton
             type="button"
             className="hi0-di-micro-btn"
             aria-label={t('common.close')}
             onClick={onClose}
           >
             <X size={12.5} aria-hidden="true" />
-          </button>
+          </ChromeButton>
         </div>
       ) : null}
 
@@ -587,7 +587,7 @@ export function DynamicIslandConnectView({
                   ? t('settings.mcp.status.awaitingHandshake')
                   : t('settings.mcp.status.notConnected');
             return (
-              <button
+              <ChromeButton
                 key={client.id}
                 type="button"
                 className="hi0-di-orb-item"
@@ -647,7 +647,7 @@ export function DynamicIslandConnectView({
                     {t('settings.mcp.status.awaitingHandshake')}
                   </span>
                 ) : null}
-              </button>
+              </ChromeButton>
             );
           })}
 
@@ -656,7 +656,7 @@ export function DynamicIslandConnectView({
             const state: AgentConnectionState = isConnected ? 'connected' : 'awaiting_handshake';
             const isAwaiting = state === 'awaiting_handshake';
             return (
-              <button
+              <ChromeButton
                 key={u.id}
                 type="button"
                 className="hi0-di-orb-item"
@@ -689,11 +689,11 @@ export function DynamicIslandConnectView({
                     {t('settings.mcp.status.awaitingHandshake')}
                   </span>
                 ) : null}
-              </button>
+              </ChromeButton>
             );
           })}
 
-          <button
+          <ChromeButton
             type="button"
             className="hi0-di-orb-item"
             disabled={creatingCustom}
@@ -703,7 +703,7 @@ export function DynamicIslandConnectView({
               <Plus size={19} strokeWidth={2} />
             </span>
             <span className="hi0-di-orb-name">{t('drawer.connect.customOrb')}</span>
-          </button>
+          </ChromeButton>
         </div>
       </div>
 
@@ -730,14 +730,14 @@ export function DynamicIslandConnectView({
         ) : (
           <span />
         )}
-        <button
+        <ChromeButton
           type="button"
           className="hi0-di-connect__done"
           data-variant={hasAnyAgent ? 'done' : 'skip'}
           onClick={onClose}
         >
           {hasAnyAgent ? t('drawer.connect.done') : t('drawer.connect.skip')}
-        </button>
+        </ChromeButton>
       </div>
     </div>
   );

@@ -49,12 +49,19 @@
 
 .hi0-msess__meta {
   display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
+  flex-direction: column;
+  gap: 6px;
   font-size: 12px;
   color: var(--hi0-ink-secondary);
   font-variant-numeric: tabular-nums;
+}
+
+.hi0-msess__meta-primary,
+.hi0-msess__meta-metrics {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .hi0-msess__actions {
@@ -62,6 +69,7 @@
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
+  flex-wrap: wrap;
 }
 
 .hi0-msess__usage-pill {
@@ -679,6 +687,27 @@
 .hi0-msess__export-item[data-highlighted] {
   background: var(--hi0-control-hover);
   color: var(--hi0-ink-strong);
+}
+
+.hi0-msess__export-item[data-disabled] {
+  opacity: 0.45;
+  pointer-events: none;
+}
+
+.hi0-msess__export-item--danger {
+  color: var(--hi0-danger);
+}
+
+.hi0-msess__export-item--danger:hover,
+.hi0-msess__export-item--danger[data-highlighted] {
+  background: var(--hi0-danger-soft);
+  color: var(--hi0-danger);
+}
+
+.hi0-msess__export-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--hi0-border-subtle);
 }
 
 /* ── Step Screenshot Thumbnails ─────────────────────────────────────────── */

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { register } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -11,7 +12,18 @@ import {
   type UseWindowDragOptions,
   type WindowDragHandlers,
 } from '../src/components/OverlayDragStrip';
-import { SurfaceErrorBoundary } from '../src/components/SurfaceErrorBoundary';
+
+const cssLoaderSource = `
+export async function load(url, context, nextLoad) {
+  if (/\\.css(\\?.*)?$/i.test(url)) {
+    return { format: 'module', shortCircuit: true, source: 'export default {};' };
+  }
+  return nextLoad(url, context);
+}
+`;
+register(`data:text/javascript;base64,${Buffer.from(cssLoaderSource, 'utf8').toString('base64')}`);
+
+const { SurfaceErrorBoundary } = await import('../src/components/SurfaceErrorBoundary');
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const consoleRoot = resolve(__dirname, '..');

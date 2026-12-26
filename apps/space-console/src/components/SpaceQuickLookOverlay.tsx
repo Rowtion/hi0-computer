@@ -40,7 +40,7 @@ import {
 } from '../managed-agent/intelligent-ui-compiler';
 import { extractHi0UiCodeFromDeliverableText } from '../managed-agent/spatial-deliverable-store';
 import { renderHighlightedCode, renderMarkdownDocument } from '../native-apps/editor-render';
-import { Button, Dialog, DialogContent, OverlayDialog, Tabs, useLiveAnnouncer } from '../ui';
+import { ChromeButton, Button, Dialog, DialogContent, OverlayDialog, Tabs, useLiveAnnouncer } from '../ui';
 import { OverlayDragStrip } from './OverlayDragStrip';
 import {
   isIsolatedPreviewOriginUrl,
@@ -906,18 +906,18 @@ function SpaceQuickLookOverlayBody({
       <OverlayDragStrip zIndex={4321} />
 
           {/* Close button */}
-          <button
+          <ChromeButton
             type="button"
             className="hi0-ql-close"
             aria-label={t('quickLook.closeAria')}
             onClick={onClose}
           >
             <X size={15} aria-hidden="true" />
-          </button>
+          </ChromeButton>
 
           {/* Optional Prev / Next navigation arrows */}
           {canStepPrev && onSelectPath ? (
-            <button
+            <ChromeButton
               type="button"
               className="hi0-ql-nav hi0-ql-nav--prev"
               aria-label={t('quickLook.prevAria')}
@@ -927,11 +927,11 @@ function SpaceQuickLookOverlayBody({
               }}
             >
               <ChevronLeft size={18} aria-hidden="true" />
-            </button>
+            </ChromeButton>
           ) : null}
 
           {canStepNext && onSelectPath ? (
-            <button
+            <ChromeButton
               type="button"
               className="hi0-ql-nav hi0-ql-nav--next"
               aria-label={t('quickLook.nextAria')}
@@ -941,7 +941,7 @@ function SpaceQuickLookOverlayBody({
               }}
             >
               <ChevronRight size={18} aria-hidden="true" />
-            </button>
+            </ChromeButton>
           ) : null}
 
           {/* Unified Preview Layout: Centered Floating File Info Card ABOVE Standalone Content */}
@@ -1368,7 +1368,7 @@ function SpaceQuickLookOverlayBody({
               <span>{t('quickLook.download')}</span>
             </a>
             {isTextReadableQuickLookFile(activeMeta.name, activeMeta.kind) ? (
-              <button
+              <ChromeButton
                 type="button"
                 className="hi0-ql-tool-btn"
                 data-action="ql-copy-content"
@@ -1415,9 +1415,9 @@ function SpaceQuickLookOverlayBody({
                   <ClipboardCopy size={13} aria-hidden="true" />
                 )}
                 <span>{copiedContent ? t('common.copied') : t('quickLook.copyContent')}</span>
-              </button>
+              </ChromeButton>
             ) : null}
-            <button
+            <ChromeButton
               type="button"
               className="hi0-ql-tool-btn"
               onClick={() => {
@@ -1430,8 +1430,8 @@ function SpaceQuickLookOverlayBody({
             >
               <FolderOpen size={13} aria-hidden="true" />
               <span>{revealLabel}</span>
-            </button>
-            <button
+            </ChromeButton>
+            <ChromeButton
               type="button"
               className="hi0-ql-tool-btn"
               onClick={() => {
@@ -1448,9 +1448,9 @@ function SpaceQuickLookOverlayBody({
                 <Copy size={13} aria-hidden="true" />
               )}
               <span>{copiedPath ? t('common.copied') : t('outputs.copyPath')}</span>
-            </button>
+            </ChromeButton>
             {activeMeta.kind === 'html' ? (
-              <button
+              <ChromeButton
                 type="button"
                 className="hi0-ql-tool-btn"
                 onClick={() => {
@@ -1467,9 +1467,9 @@ function SpaceQuickLookOverlayBody({
               >
                 <ExternalLink size={13} aria-hidden="true" />
                 <span>{t('quickLook.openBrowser')}</span>
-              </button>
+              </ChromeButton>
             ) : null}
-            <button
+            <ChromeButton
               type="button"
               className="hi0-ql-tool-btn"
               data-tone="danger"
@@ -1481,7 +1481,7 @@ function SpaceQuickLookOverlayBody({
             >
               <Trash2 size={13} aria-hidden="true" />
               <span>{t('quickLook.delete')}</span>
-            </button>
+            </ChromeButton>
           </m.div>
           <Dialog
             open={deleteConfirmOpen}

@@ -946,7 +946,7 @@ export function DesktopEntryLayer({
           data-unseen={unseenOutputsCount > 0 ? 'true' : undefined}
         >
           <div className="hi0-dcard__head-row">
-            <button
+            <ChromeButton
               type="button"
               className="hi0-dcard__head"
               data-action="open-tasks"
@@ -970,7 +970,7 @@ export function DesktopEntryLayer({
                 className="hi0-dcard__chev"
                 aria-hidden="true"
               />
-            </button>
+            </ChromeButton>
             <ChromeButton
               ref={(el) => {
                 placementTriggerRefs.current.tasks = el;
@@ -1044,7 +1044,7 @@ export function DesktopEntryLayer({
                     className="hi0-dcard__task"
                     data-status={task.status}
                   >
-                    <button
+                    <ChromeButton
                       type="button"
                       className="hi0-dcard__task-main"
                       aria-label={t('activity.historyPanel.openTaskAria', { title: task.title })}
@@ -1069,7 +1069,7 @@ export function DesktopEntryLayer({
                           ) : null}
                         </span>
                       </span>
-                    </button>
+                    </ChromeButton>
 
                     {thumbs.length > 0 ? (
                       <div className="hi0-dcard__task-thumbs">
@@ -1079,7 +1079,7 @@ export function DesktopEntryLayer({
                           const showImage = isImageOutputItem(outItem) && !failedThumbs[rel];
                           const badge = deliverableMicroBadge(outItem.name);
                           return (
-                            <button
+                            <ChromeButton
                               key={rel}
                               type="button"
                               className="hi0-dcard__thumb-chip"
@@ -1120,7 +1120,7 @@ export function DesktopEntryLayer({
                                   <span className="hi0-dcard__thumb-name">{title}</span>
                                 </span>
                               )}
-                            </button>
+                            </ChromeButton>
                           );
                         })}
                       </div>
@@ -1130,7 +1130,7 @@ export function DesktopEntryLayer({
               })}
             </div>
           ) : (
-            <button
+            <ChromeButton
               type="button"
               className="hi0-dcard__tasks-empty"
               onClick={() => {
@@ -1139,7 +1139,7 @@ export function DesktopEntryLayer({
               }}
             >
               {t('activity.historyPanel.desktopCardEmpty')}
-            </button>
+            </ChromeButton>
           )}
         </GlassCard>
       </div>
@@ -1165,7 +1165,7 @@ export function DesktopEntryLayer({
           data-entry="apps"
         >
           <div className="hi0-dcard__head-row">
-            <button
+            <ChromeButton
               type="button"
               className="hi0-dcard__head"
               data-action="open-launchpad"
@@ -1187,7 +1187,7 @@ export function DesktopEntryLayer({
                 className="hi0-dcard__chev"
                 aria-hidden="true"
               />
-            </button>
+            </ChromeButton>
             <ChromeButton
               ref={(el) => {
                 placementTriggerRefs.current.apps = el;
@@ -1252,7 +1252,7 @@ export function DesktopEntryLayer({
             {visibleApps.map((app) => {
               const title = formatAppTitle(app, locale);
               return (
-                <button
+                <ChromeButton
                   key={app.id}
                   type="button"
                   className="hi0-dcard__app"
@@ -1273,12 +1273,12 @@ export function DesktopEntryLayer({
                     {app.running ? <span className="hi0-dcard__app-pip" /> : null}
                   </span>
                   <span className="hi0-dcard__app-name">{title}</span>
-                </button>
+                </ChromeButton>
               );
             })}
 
             {hasMoreApps || visibleApps.length === 0 ? (
-              <button
+              <ChromeButton
                 type="button"
                 className="hi0-dcard__app hi0-dcard__app--more"
                 aria-label={launchpadLabel}
@@ -1291,7 +1291,7 @@ export function DesktopEntryLayer({
                   <LayoutGrid size={17} strokeWidth={1.85} />
                 </span>
                 <span className="hi0-dcard__app-name">{launchpadLabel}</span>
-              </button>
+              </ChromeButton>
             ) : null}
           </div>
         </GlassCard>

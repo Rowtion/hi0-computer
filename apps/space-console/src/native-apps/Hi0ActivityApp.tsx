@@ -12,7 +12,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { Button, Tooltip } from '../ui';
+import { ChromeButton, Button, Tooltip } from '../ui';
 import type { QuickLookOriginRect } from '../components/quick-look-helpers';
 import { ManagedSessionDetailView } from '../managed-agent/ManagedSessionDetailView';
 import { useManagedAgent } from '../managed-agent/useManagedAgent';
@@ -641,7 +641,7 @@ export function Hi0ActivityApp({
     return (
       <div className="hi0-act-deliverables">
         {visibleDeliverables.map((item) => (
-          <button
+          <ChromeButton
             key={item.relPath}
             type="button"
             className="hi0-act-deliverable"
@@ -676,7 +676,7 @@ export function Hi0ActivityApp({
               ) : null}
             </span>
             <ArrowUpRight size={13} className="hi0-act-deliverable__arrow" aria-hidden="true" />
-          </button>
+          </ChromeButton>
         ))}
         {hiddenDeliverablesCount > 0 ? (
           <Button
@@ -795,7 +795,7 @@ export function Hi0ActivityApp({
 
     return (
       <div key={story.traceId} className="hi0-act-history-item" data-open={open}>
-        <button
+        <ChromeButton
           type="button"
           className="hi0-act-history-item__bar"
           aria-expanded={open}
@@ -824,7 +824,7 @@ export function Hi0ActivityApp({
               aria-hidden="true"
             />
           </span>
-        </button>
+        </ChromeButton>
 
         <AnimatePresence initial={false}>
           {open ? (
@@ -914,7 +914,7 @@ export function Hi0ActivityApp({
     live?: boolean;
     onClick: () => void;
   }) => (
-    <button
+    <ChromeButton
       key={opts.key}
       type="button"
       className="hi0-act-rail__item"
@@ -963,7 +963,7 @@ export function Hi0ActivityApp({
           </m.span>
         ) : null}
       </AnimatePresence>
-    </button>
+    </ChromeButton>
   );
 
   return (
@@ -989,20 +989,20 @@ export function Hi0ActivityApp({
                 onChange={(ev) => setSearchQuery(ev.target.value)}
               />
               {searchQuery ? (
-                <button
+                <ChromeButton
                   type="button"
                   className="hi0-act-rail__search-clear"
                   aria-label={t('desktop.launcher.clearSearchAria')}
                   onClick={() => setSearchQuery('')}
                 >
                   <X size={12} aria-hidden="true" />
-                </button>
+                </ChromeButton>
               ) : null}
             </div>
 
             <div className="hi0-act-rail__filter-bar">
               <div className="hi0-act-rail__seg" role="tablist">
-                <button
+                <ChromeButton
                   type="button"
                   role="tab"
                   aria-selected={taskFilter === 'tasks'}
@@ -1016,8 +1016,8 @@ export function Hi0ActivityApp({
                       {substantiveCount}
                     </span>
                   ) : null}
-                </button>
-                <button
+                </ChromeButton>
+                <ChromeButton
                   type="button"
                   role="tab"
                   aria-selected={taskFilter === 'all'}
@@ -1031,18 +1031,18 @@ export function Hi0ActivityApp({
                       {enrichedSessions.length}
                     </span>
                   ) : null}
-                </button>
+                </ChromeButton>
               </div>
 
               <Tooltip content={t('activity.managed.newSession')}>
-                <button
+                <ChromeButton
                   type="button"
                   className="hi0-act-rail__new-btn"
                   aria-label={t('activity.managed.newSession')}
                   onClick={() => void handleCreateManagedSession()}
                 >
                   <Plus size={14} aria-hidden="true" />
-                </button>
+                </ChromeButton>
               </Tooltip>
             </div>
           </div>
@@ -1099,7 +1099,7 @@ export function Hi0ActivityApp({
                           : 'idle';
 
                     return (
-                      <button
+                      <ChromeButton
                         key={`task-${sess.id}`}
                         type="button"
                         className="hi0-act-task-row"
@@ -1139,7 +1139,7 @@ export function Hi0ActivityApp({
                             </span>
                           </span>
                         ) : null}
-                      </button>
+                      </ChromeButton>
                     );
                   })}
                 </div>
@@ -1315,7 +1315,7 @@ export function Hi0ActivityApp({
                   <p className="hi0-act-empty__title">{t('activity.historyPanel.emptyTasks')}</p>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', justifyContent: 'center' }}>
                     {onUploadFiles ? (
-                      <button
+                      <ChromeButton
                         type="button"
                         className="hi0-act-empty__action"
                         disabled={uploadingFiles}
@@ -1323,17 +1323,17 @@ export function Hi0ActivityApp({
                       >
                         <Upload size={14} aria-hidden="true" />
                         <span>{t('outputs.upload.button')}</span>
-                      </button>
+                      </ChromeButton>
                     ) : null}
                     {mcpStore.connectedCount === 0 && onOpenMcpSettings ? (
-                      <button
+                      <ChromeButton
                         type="button"
                         className="hi0-act-empty__action"
                         onClick={onOpenMcpSettings}
                       >
                         <PlugZap size={14} aria-hidden="true" />
                         <span>{t('settings.cat.mcp')}</span>
-                      </button>
+                      </ChromeButton>
                     ) : null}
                   </div>
                 </div>

@@ -1,4 +1,10 @@
 import {
+  formatCompactNumber,
+  formatCurrency,
+  formatNumber,
+  type LocaleId,
+} from '../i18n';
+import {
   MANAGED_PROVIDER_PRESETS,
   enrichModelInfo,
   inferModelCapabilities,
@@ -434,21 +440,59 @@ export function sumTurnTokens(usage?: ManagedTurnUsage | null): number {
   );
 }
 
-export function formatTokenCount(tokens: number): string {
-  if (!Number.isFinite(tokens) || tokens <= 0) return '0';
+export function formatTokenCount(tokens: number, localeOverride?: LocaleId): string {
+  if (!Number.isFinite(tokens) || tokens <= 0) {
+    return formatNumber(0, { maximumFractionDigits: 0 }, localeOverride);
+  }
   if (tokens >= 1_000_000) {
-    return `${(tokens / 1_000_000).toFixed(tokens >= 10_000_000 ? 1 : 2)}M`;
+    return formatCompactNumber(
+      tokens,
+      { maximumFractionDigits: tokens >= 10_000_000 ? 1 : 2 },
+      localeOverride,
+    );
   }
   if (tokens >= 1_000) {
-    return `${(tokens / 1_000).toFixed(tokens >= 100_000 ? 0 : 1)}k`;
+    return formatCompactNumber(
+      tokens,
+      { maximumFractionDigits: tokens >= 100_000 ? 0 : 1 },
+      localeOverride,
+    );
   }
-  return String(Math.round(tokens));
+  return formatNumber(Math.round(tokens), { maximumFractionDigits: 0 }, localeOverride);
 }
 
-export function formatEstimatedUsd(usd: number): string {
-  if (!Number.isFinite(usd) || usd < 0) return '$0.00';
-  if (usd > 0 && usd < 0.0001) return '<$0.0001';
-  if (usd < 0.01) return `$${usd.toFixed(4)}`;
-  if (usd < 1) return `$${usd.toFixed(3)}`;
-  return `$${usd.toFixed(2)}`;
+export function formatEstimatedUsd(usd: number, localeOverride?: LocaleId): string {
+  if (!Number.isFinite(usd) || usd < 0) {
+    return formatCurrency(
+      0,
+      { currency: 'USD', minimumFractionDigits: 2, maximumFractionDigits: 2 },
+      localeOverride,
+    );
+  }
+  if (usd > 0 && usd < 0.0001) {
+    return `<${formatCurrency(
+      0.0001,
+      { currency: 'USD', minimumFractionDigits: 4, maximumFractionDigits: 4 },
+      localeOverride,
+    )}`;
+  }
+  if (usd < 0.01) {
+    return formatCurrency(
+      usd,
+      { currency: 'USD', minimumFractionDigits: 4, maximumFractionDigits: 4 },
+      localeOverride,
+    );
+  }
+  if (usd < 1) {
+    return formatCurrency(
+      usd,
+      { currency: 'USD', minimumFractionDigits: 3, maximumFractionDigits: 3 },
+      localeOverride,
+    );
+  }
+  return formatCurrency(
+    usd,
+    { currency: 'USD', minimumFractionDigits: 2, maximumFractionDigits: 2 },
+    localeOverride,
+  );
 }

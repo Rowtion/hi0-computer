@@ -173,9 +173,9 @@ test('Single-Orb / Single-Voice-Hook architecture invariants hold across App, Sp
   assert.ok(orbSrc.includes('syncBackingSizeRef.current?.()'));
   assert.ok(dockSrc.includes('renderScale={isAbyssOrRevealing ? 2.5 : 1}'));
 
-  // Pure #05070B abyss veil with opacity transition and ZERO backdrop-filter
+  // Pure dark abyss veil with opacity transition and ZERO backdrop-filter
   assert.ok(appSrc.includes('className="hi0-abyss-veil"'));
-  assert.ok(appSrc.includes('#05070B'));
+  assert.ok(appSrc.includes("'--hi0-abyss-bg': 'var(--hi0-canvas)'"));
   const abyssRuleIdx = stageCss.indexOf('.hi0-abyss-veil');
   assert.ok(abyssRuleIdx >= 0);
   const abyssSection = stageCss.slice(abyssRuleIdx, abyssRuleIdx + 900);

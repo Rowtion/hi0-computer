@@ -147,6 +147,37 @@ const TSX_COLOR_EXEMPT_PATHS = new Set([
   'apps/space-console/src/managed-agent/ProviderBrandIcon.tsx',
 ]);
 
+const HARDCODED_DURATION_UNIT_RE = /`\s*\$\{[^}]+\}\s+(?:ms|s)\s*`/g;
+const HARDCODED_COMPACT_SUFFIX_RE =
+  /`\s*\$\{[^}]+\}\s*k\s*`|`\s*\$\{[^}]*\/\s*1[_0]+[^}]*\}\s*[kKMB]\s*`/g;
+const HARDCODED_CURRENCY_RE = /`[^`]*\$\$\{[^}]+\}[^`]*`|['"]<?\$\d+\.\d+['"]/g;
+
+export function findHardcodedIntlFormatViolations(src) {
+  const violations = [];
+  const lines = src.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (trimmed.startsWith('//') || trimmed.startsWith('*')) continue;
+    for (const [kind, re] of [
+      ['duration unit', HARDCODED_DURATION_UNIT_RE],
+      ['compact number suffix', HARDCODED_COMPACT_SUFFIX_RE],
+      ['currency string', HARDCODED_CURRENCY_RE],
+    ]) {
+      re.lastIndex = 0;
+      const match = re.exec(line);
+      if (match) {
+        violations.push({
+          line: i + 1,
+          kind,
+          snippet: match[0],
+        });
+      }
+    }
+  }
+  return violations;
+}
+
 function isRatchetExemptPath(relPath) {
   return (
     relPath === 'apps/space-console/src/styles/generated-tokens.css' ||
@@ -894,6 +925,23 @@ export function runDesignSystemChecks(opts = {}) {
           failures.push(`[I18N PARITY] zh-Hans/${ns}.json missing key "${k}" present in en/${ns}.json`);
         }
       }
+    }
+  }
+
+  // 8b. Enforce locale-aware Intl formatting (no hardcoded duration units, compact suffixes, or USD currency outside i18n/index.tsx)
+  for (const full of walkFiles(consoleSrcRoot, ['.ts', '.tsx']).sort()) {
+    const relPath = relative(repoRoot, full).replace(/\\/g, '/');
+    if (
+      relPath === 'apps/space-console/src/i18n/index.tsx' ||
+      relPath.startsWith('apps/space-console/src/vendor/arc/')
+    ) {
+      continue;
+    }
+    const src = readFileSync(full, 'utf8');
+    for (const v of findHardcodedIntlFormatViolations(src)) {
+      failures.push(
+        `[I18N FORMAT] ${relPath}:${v.line} uses hardcoded ${v.kind} (${v.snippet}). Use useI18n() Intl formatters in apps/space-console/src/i18n/index.tsx.`,
+      );
     }
   }
 

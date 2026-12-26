@@ -6,6 +6,7 @@ import { isStaleChunkError, requestAppReload } from '../lib/lazy-with-reload';
 import { useDocumentTitle } from '../lib/use-document-title';
 import { openUpdateExternalUrl } from '../lib/use-in-app-updater';
 import { HI0_ISSUES_URL } from '../settings/diagnostics-links';
+import { Button } from '../ui';
 import { ShellWindowChrome } from './ShellWindowChrome';
 
 const HI0_APP_VERSION = '0.4.0';
@@ -66,20 +67,10 @@ export function AppErrorBoundaryFallback({
         <main
           id="hi0-main-content"
           tabIndex={-1}
-          style={{
-            position: 'fixed',
-            inset: 0,
-            display: 'grid',
-            placeItems: 'center',
-            background: 'var(--hi0-canvas, #f9f9fa)',
-            color: 'var(--hi0-ink-secondary, #525866)',
-            fontFamily: 'var(--font-ui, -apple-system, BlinkMacSystemFont, system-ui, sans-serif)',
-            fontSize: 13,
-            outline: 'none',
-          }}
+          className="hi0-err-root hi0-err-root--reloading"
         >
           <div role="status" aria-live="polite">
-            <h1 style={{ margin: 0, fontSize: 'inherit', fontWeight: 'inherit' }}>
+            <h1 className="hi0-err-reloading-title">
               {t('errorBoundary.refreshing')}
             </h1>
           </div>
@@ -100,18 +91,6 @@ export function AppErrorBoundaryFallback({
         })
       : '';
 
-  const secondaryButtonStyle = {
-    height: 30,
-    padding: '0 10px',
-    borderRadius: 8,
-    border: '1px solid var(--hi0-border-strong, rgba(17, 19, 24, 0.14))',
-    background: 'var(--hi0-control, #f3f4f6)',
-    color: 'var(--hi0-ink, #111318)',
-    fontSize: 12.5,
-    fontWeight: 520,
-    cursor: 'pointer',
-  } as const;
-
   const canTryAgain = !isStaleChunk && typeof onTryAgain === 'function';
 
   return (
@@ -128,147 +107,50 @@ export function AppErrorBoundaryFallback({
         id="hi0-main-content"
         tabIndex={-1}
         data-app-error-boundary="true"
-        style={{
-          position: 'fixed',
-          inset: 0,
-          display: 'grid',
-          placeItems: 'center',
-          padding: 24,
-          background: 'var(--hi0-canvas, #f9f9fa)',
-          color: 'var(--hi0-ink, #111318)',
-          fontFamily: 'var(--font-ui, -apple-system, BlinkMacSystemFont, system-ui, sans-serif)',
-          outline: 'none',
-        }}
+        className="hi0-err-root"
       >
-        <div
-          role="alert"
-          style={{
-            width: 'min(440px, calc(100vw - 32px))',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 12,
-            padding: '16px 18px',
-            borderRadius: 12,
-            background: 'var(--hi0-card, #ffffff)',
-            border: '1px solid var(--hi0-border-strong, rgba(17, 19, 24, 0.12))',
-            boxShadow: 'var(--hi0-shadow-resting)',
-            fontSize: 13,
-          }}
-        >
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-            <h1
-              style={{
-                margin: 0,
-                fontSize: 14,
-                fontWeight: 600,
-                color: 'var(--hi0-ink-strong, #111318)',
-              }}
-            >
-              {title}
-            </h1>
+        <div role="alert" className="hi0-err-card">
+          <div className="hi0-err-header">
+            <h1 className="hi0-err-title">{title}</h1>
             {!isStaleChunk ? (
-              <span
-                style={{ fontSize: 12.5, color: 'var(--hi0-ink-secondary, #525866)', lineHeight: 1.45 }}
-              >
-                {hint}
-              </span>
+              <span className="hi0-err-hint">{hint}</span>
             ) : null}
           </div>
 
-          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+          <div className="hi0-err-actions">
             {canTryAgain ? (
-              <button
-                type="button"
-                onClick={onTryAgain}
-                style={{
-                  height: 30,
-                  padding: '0 13px',
-                  borderRadius: 8,
-                  border: 'none',
-                  background: 'var(--hi0-accent, #1868c4)',
-                  color: 'var(--hi0-accent-on, #ffffff)',
-                  fontSize: 12.5,
-                  fontWeight: 560,
-                  cursor: 'pointer',
-                }}
-              >
+              <Button size="sm" variant="primary" onClick={onTryAgain}>
                 {t('errorBoundary.tryAgain')}
-              </button>
+              </Button>
             ) : null}
 
-            <button
-              type="button"
+            <Button
+              size="sm"
+              variant={canTryAgain ? 'secondary' : 'primary'}
               onClick={() => requestAppReload(true)}
-              style={{
-                height: 30,
-                padding: '0 13px',
-                borderRadius: 8,
-                border: canTryAgain
-                  ? '1px solid var(--hi0-border-strong, rgba(17, 19, 24, 0.14))'
-                  : 'none',
-                background: canTryAgain
-                  ? 'var(--hi0-control, transparent)'
-                  : 'var(--hi0-accent, #1868c4)',
-                color: canTryAgain
-                  ? 'var(--hi0-ink-strong, #111318)'
-                  : 'var(--hi0-accent-on, #ffffff)',
-                fontSize: 12.5,
-                fontWeight: 550,
-                cursor: 'pointer',
-              }}
             >
               {t('errorBoundary.reload')}
-            </button>
+            </Button>
 
-            <button
-              type="button"
+            <Button
+              size="sm"
+              variant="secondary"
               onClick={() => onCopyDetails?.(locale)}
-              style={secondaryButtonStyle}
             >
               {copied ? t('errorBoundary.copiedDetails') : t('errorBoundary.copyDetails')}
-            </button>
+            </Button>
 
-            <button type="button" onClick={onReportIssue} style={secondaryButtonStyle}>
+            <Button size="sm" variant="secondary" onClick={onReportIssue}>
               {t('errorBoundary.reportIssue')}
-            </button>
+            </Button>
           </div>
 
           {diagnosticText ? (
-            <details
-              style={{
-                borderTop: '1px solid var(--hi0-border, rgba(17, 19, 24, 0.085))',
-                paddingTop: 10,
-              }}
-            >
-              <summary
-                style={{
-                  fontSize: 12,
-                  color: 'var(--hi0-ink-secondary, #525866)',
-                  cursor: 'pointer',
-                  userSelect: 'none',
-                }}
-              >
+            <details className="hi0-err-details">
+              <summary className="hi0-err-summary">
                 {t('errorBoundary.detailsShow')}
               </summary>
-              <pre
-                style={{
-                  margin: '8px 0 0',
-                  padding: '8px 10px',
-                  borderRadius: 8,
-                  background: 'var(--hi0-canvas, #f5f6f8)',
-                  border: '1px solid var(--hi0-border, rgba(17, 19, 24, 0.085))',
-                  color: 'var(--hi0-ink-secondary, #525866)',
-                  fontFamily: 'var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace)',
-                  fontSize: 11,
-                  lineHeight: 1.45,
-                  maxHeight: 160,
-                  overflow: 'auto',
-                  whiteSpace: 'pre-wrap',
-                  wordBreak: 'break-word',
-                }}
-              >
-                {diagnosticText}
-              </pre>
+              <pre className="hi0-err-pre">{diagnosticText}</pre>
             </details>
           ) : null}
         </div>

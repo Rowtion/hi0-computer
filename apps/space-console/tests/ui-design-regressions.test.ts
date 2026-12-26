@@ -1079,7 +1079,7 @@ test('Unified Task History panel, Quick Look metadata card, XLSX preview, and La
   // Launcher tile "..." button is gated behind secondary actions beyond Open
   const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
   assert.match(appSrc, /const hasTileMenu\s*=/);
-  assert.match(appSrc, /\{hasTileMenu \? \(\s*<button[\s\S]*?hi0-launcher__tile-menu/);
+  assert.match(appSrc, /\{hasTileMenu \? \(\s*<(?:button|ChromeButton)[\s\S]*?hi0-launcher__tile-menu/);
 
   // In-place Agent Stage takeover invariants:
   // 1) AWAITING_HUMAN stays in dock-free agentStageMode while .hi0-agent-control-shield stays AGENT_CONTROL-only

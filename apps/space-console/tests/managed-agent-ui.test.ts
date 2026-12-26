@@ -674,7 +674,7 @@ test('Managed Agent REST store actions (including live model fetch, 1-click quic
 });
 
 test('Pure Stage First UI, ModelPickerCombobox, CC Switch Provider Cards, and StageModelPopover render cleanly across zh-Hans/en and strictly obey Cloud & Abyss v2.2 matte CSS rules', async () => {
-  const { loadI18nNamespace, setLocale } = await import('../src/i18n');
+  const { formatDuration, loadI18nNamespace, setLocale } = await import('../src/i18n');
   await Promise.all([
     loadI18nNamespace('settings', 'en'),
     loadI18nNamespace('settings', 'zh-Hans'),
@@ -1148,7 +1148,10 @@ test('Pure Stage First UI, ModelPickerCombobox, CC Switch Provider Cards, and St
     }),
   );
   assert.match(detailZhHtml, /分析构建耗时/);
-  assert.match(detailZhHtml, /42 ms/);
+  assert.ok(
+    detailZhHtml.includes(formatDuration(42, undefined, 'zh-Hans')),
+    'Expected locale-aware zh-Hans tool trace duration',
+  );
   assert.match(detailZhHtml, /已完成扫描，共 5 个工作区包。/);
   assert.match(detailZhHtml, /新建会话/);
 
@@ -3131,7 +3134,7 @@ test('useManagedAgent accumulates usage and estimated cost on turn.completed and
       session: snap.sessionDetails.s_usage!,
     }),
   );
-  assert.ok(pricedHtml.includes('24.5k tokens'), 'Expected cumulative formatted token count');
+  assert.ok(pricedHtml.includes('24.5K tokens'), 'Expected cumulative formatted token count');
   assert.ok(pricedHtml.includes('Est. $0.102'), 'Expected estimated USD cost label');
   assert.ok(pricedHtml.includes('Steps 1/10'), 'Expected active step cap progress badge');
   assert.ok(pricedHtml.includes('Est. $0.102/$0.500'), 'Expected active spend cap progress badge');
@@ -3139,7 +3142,14 @@ test('useManagedAgent accumulates usage and estimated cost on turn.completed and
     pricedHtml.includes('hi0-msess__turn-usage') && pricedHtml.includes('Est. $0.083'),
     'Expected per-turn usage and cost estimate on assistant message',
   );
-  assert.ok(pricedHtml.includes('Budget'), 'Expected Budget control button');
+  assert.ok(
+    pricedHtml.includes('hi0-msess__meta-primary') && pricedHtml.includes('hi0-msess__meta-metrics'),
+    'Expected two-tier session metadata rows',
+  );
+  assert.ok(
+    pricedHtml.includes('More session actions'),
+    'Expected overflow DropdownMenu trigger for secondary session actions',
+  );
 
   // Render unpriced custom-relay session -> must show "Cost est. unavailable" instead of guessing
   const unpricedHtml = renderToStaticMarkup(
@@ -3168,7 +3178,7 @@ test('useManagedAgent accumulates usage and estimated cost on turn.completed and
       },
     }),
   );
-  assert.ok(unpricedHtml.includes('6.0k tokens'), 'Expected token count for unpriced model');
+  assert.ok(unpricedHtml.includes('6K tokens'), 'Expected token count for unpriced model');
   assert.ok(
     unpricedHtml.includes('Cost est. unavailable'),
     'Expected Cost est. unavailable notice for unpriced model',
