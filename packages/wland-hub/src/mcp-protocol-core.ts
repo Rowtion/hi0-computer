@@ -169,6 +169,28 @@ export function isConcurrentReadOnlyMcpRequest(msg: {
 }
 
 /**
+ * Classifies MCP JSON-RPC requests that can dispatch concurrently off the stdio
+ * `writeChain` queue. Includes all read-only requests plus `hi0_execute` (whose
+ * nested desktop-mutating steps remain guarded server-side by Hub `InputArbiter`),
+ * while keeping single-step GUI-driving and filesystem-mutating tools serialized.
+ */
+export function isConcurrentDispatchMcpRequest(msg: {
+  method?: string;
+  params?: Record<string, unknown>;
+}): boolean {
+  if (isConcurrentReadOnlyMcpRequest(msg)) {
+    return true;
+  }
+  if (msg.method === 'tools/call') {
+    const toolName = typeof msg.params?.name === 'string' ? msg.params.name : '';
+    if (toolName === 'hi0_execute') {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Shared RBAC enforcement across `/api/mcp/call` and `/mcp`.
  */
 export function checkMcpToolRbac(

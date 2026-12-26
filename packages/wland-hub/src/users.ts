@@ -1,4 +1,4 @@
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { maskSecretToken } from '@hi0/managed-agent';
@@ -111,6 +111,17 @@ export function generateUserToken(): string {
   return `hi0_u_${randomBytes(12).toString('hex')}`;
 }
 
+interface TokenIndexEntry {
+  userId: string;
+  tokenBuf: Buffer;
+}
+
+const DUMMY_TOKEN_BUF = Buffer.from('hi0_u_000000000000000000000000', 'utf8');
+
+function hashTokenDigest(token: string): string {
+  return createHash('sha256').update(token, 'utf8').digest('hex');
+}
+
 export function maskUserToken(token: string): string {
   return (
     maskSecretToken(token, {
@@ -207,8 +218,20 @@ export class OsUserManager {
   private readonly storePath: string | null;
   private readonly touchFlushMs: number;
   private users = new Map<string, OsUser>();
+  private tokenIndex = new Map<string, TokenIndexEntry>();
   private dirtyTouch = false;
   private touchFlushTimer: ReturnType<typeof setTimeout> | null = null;
+
+  private indexUserToken(user: OsUser): void {
+    this.tokenIndex.set(hashTokenDigest(user.token), {
+      userId: user.id,
+      tokenBuf: Buffer.from(user.token, 'utf8'),
+    });
+  }
+
+  private unindexUserToken(token: string): void {
+    this.tokenIndex.delete(hashTokenDigest(token));
+  }
 
   constructor(options: { storePath?: string | null; touchFlushMs?: number } = {}) {
     this.storePath = options.storePath ?? null;
@@ -221,6 +244,7 @@ export class OsUserManager {
 
   private load(): void {
     this.users.clear();
+    this.tokenIndex.clear();
     if (this.storePath && existsSync(this.storePath)) {
       try {
         const raw = JSON.parse(readFileSync(this.storePath, 'utf8')) as {
@@ -305,6 +329,9 @@ export class OsUserManager {
 
     if (!this.users.has('admin')) {
       this.users.set('admin', makeDefaultAdmin());
+    }
+    for (const user of this.users.values()) {
+      this.indexUserToken(user);
     }
   }
 
@@ -418,22 +445,32 @@ export class OsUserManager {
     const clean = (rawToken || '').trim();
     if (!clean || !clean.startsWith('hi0_u_')) return null;
     const cleanBuf = Buffer.from(clean, 'utf8');
-    let matchedId: string | null = null;
-    for (const user of this.users.values()) {
-      const userBuf = Buffer.from(user.token, 'utf8');
-      if (userBuf.length === cleanBuf.length && timingSafeEqual(userBuf, cleanBuf)) {
-        matchedId = user.id;
-      }
+    const entry = this.tokenIndex.get(hashTokenDigest(clean));
+    if (!entry) {
+      const dummy =
+        cleanBuf.length === DUMMY_TOKEN_BUF.length ? DUMMY_TOKEN_BUF : Buffer.alloc(cleanBuf.length);
+      timingSafeEqual(cleanBuf, dummy);
+      return null;
     }
-    return matchedId ? this.get(matchedId) : null;
+    if (entry.tokenBuf.length !== cleanBuf.length) {
+      const dummy = Buffer.alloc(cleanBuf.length);
+      timingSafeEqual(cleanBuf, dummy);
+      return null;
+    }
+    if (!timingSafeEqual(entry.tokenBuf, cleanBuf)) {
+      return null;
+    }
+    return this.get(entry.userId);
   }
 
   rotateToken(userId: string): { user: PublicOsUser; token: string } | null {
     const existing = this.users.get(userId);
     if (!existing) return null;
+    this.unindexUserToken(existing.token);
     const nextToken = generateUserToken();
     existing.token = nextToken;
     existing.tokenPreview = maskUserToken(nextToken);
+    this.indexUserToken(existing);
     this.save();
     return { user: toPublicOsUser(existing), token: nextToken };
   }
@@ -512,6 +549,7 @@ export class OsUserManager {
       actionCount: 0,
     };
     this.users.set(user.id, user);
+    this.indexUserToken(user);
     this.save();
     return this.get(user.id)!;
   }
@@ -647,9 +685,11 @@ export class OsUserManager {
     if (userId === 'admin') {
       return { ok: false, error: 'Cannot delete built-in admin user' };
     }
-    if (!this.users.has(userId)) {
+    const existing = this.users.get(userId);
+    if (!existing) {
       return { ok: false, error: `User not found: ${userId}` };
     }
+    this.unindexUserToken(existing.token);
     this.users.delete(userId);
     this.save();
     return { ok: true };

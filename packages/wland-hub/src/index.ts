@@ -44,6 +44,7 @@ export {
   checkMcpToolRbac,
   formatToolCallJsonRpcResult,
   getUnifiedMcpPrompt,
+  isConcurrentDispatchMcpRequest,
   isConcurrentReadOnlyMcpRequest,
   isMcpAppUiResourceUri,
   listUnifiedMcpPrompts,
