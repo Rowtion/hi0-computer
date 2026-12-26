@@ -1,5 +1,12 @@
 export const REDACTED_VALUE = '[redacted]';
 
+/**
+ * Static version identifier for the regex rule set in `buildSecretPatterns`.
+ * Bump whenever redaction patterns are added or broadened so persisted rows
+ * stamped with older markers automatically fall back to read-time re-scrubbing.
+ */
+export const SECRET_REDACTION_RULES_VERSION = 'v1';
+
 const DEFAULT_PRIVATE_KEY_PLACEHOLDER = '[redacted-private-key]';
 
 export interface RedactSecretTextOptions {
