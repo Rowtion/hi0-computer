@@ -141,8 +141,8 @@ test('AppleContainerVmDriver: cold start deduplicates probes, persists fingerpri
     assert.equal(existsSync(fingerprintFile), true, 'config fingerprint must be persisted after run -d');
     assert.equal(egressAppliedCount, 1, 'host-authoritative egress firewall must be pushed on boot');
 
-    // Verify no duplicate list/engine/image subprocesses during boot 1
-    assert.equal(calls.filter((c) => c[0] === 'list').length, 1, 'container list must run once per boot');
+    // Verify no duplicate list/engine/image subprocesses during boot 1 (1 pre-boot inspectRunningMappedPorts + 1 live ensureGuestStartedUnlocked)
+    assert.equal(calls.filter((c) => c[0] === 'list').length, 2, 'container list must run once pre-boot and once live on startup');
     assert.equal(
       calls.filter((c) => c[0] === 'image' && c[1] === 'inspect').length,
       1,
@@ -173,7 +173,7 @@ test('AppleContainerVmDriver: cold start deduplicates probes, persists fingerpri
     assert.equal(snap2.phase, 'ready');
     assert.equal(snap2.ready, true);
 
-    assert.equal(calls.filter((c) => c[0] === 'list').length, 1, 'second cold start must list containers once');
+    assert.equal(calls.filter((c) => c[0] === 'list').length, 2, 'second cold start must list containers once pre-boot and once live on startup');
     assert.equal(calls.filter((c) => c[0] === 'start').length, 1, 'matching stopped container must resume via start');
     assert.equal(calls.filter((c) => c[0] === 'delete').length, 0, 'matching stopped container must not be deleted');
     assert.equal(calls.filter((c) => c[0] === 'run').length, 0, 'matching stopped container must not run -d');
@@ -296,7 +296,7 @@ test('DockerVmDriver: reuses stopped container when fingerprint matches, recreat
     assert.equal(await vmBase.inspectRunningMappedPorts(), null);
     const st1 = await vmBase.ensureRunning();
     assert.equal(st1.waylandReady, true);
-    assert.equal(calls.filter((c) => c[0] === 'inspect').length, 1);
+    assert.equal(calls.filter((c) => c[0] === 'inspect').length, 2);
     assert.equal(calls.filter((c) => c[0] === 'info').length, 0, 'daemon-responded inspect avoids duplicate docker info');
     assert.equal(calls.filter((c) => c[0] === 'run').length, 1);
 
