@@ -1062,6 +1062,20 @@ export class HostBrowserManager {
   private readonly targetToSession = new Map<string, string>();
   private readonly sessionToTarget = new Map<string, string>();
   private readonly sessionReady = new Map<string, Promise<void>>();
+  private readonly targetSessionWaiters = new Map<
+    string,
+    Set<{
+      resolve: (sessionId: string | null) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }>
+  >();
+  private readonly targetDestroyWaiters = new Map<
+    string,
+    Set<{
+      resolve: () => void;
+      timer: ReturnType<typeof setTimeout>;
+    }>
+  >();
   private readonly tabViewportSig = new Map<string, string>();
   private readonly tabSnapshots = new Map<
     string,
@@ -1879,6 +1893,20 @@ export class HostBrowserManager {
     this.targetToSession.clear();
     this.sessionToTarget.clear();
     this.sessionReady.clear();
+    for (const waiters of this.targetSessionWaiters.values()) {
+      for (const waiter of waiters) {
+        clearTimeout(waiter.timer);
+        waiter.resolve(null);
+      }
+    }
+    this.targetSessionWaiters.clear();
+    for (const waiters of this.targetDestroyWaiters.values()) {
+      for (const waiter of waiters) {
+        clearTimeout(waiter.timer);
+        waiter.resolve();
+      }
+    }
+    this.targetDestroyWaiters.clear();
     this.tabViewportSig.clear();
     this.tabSnapshots.clear();
     this.tabSnapshotInFlight.clear();
@@ -2370,6 +2398,8 @@ export class HostBrowserManager {
         if (tid) {
           this.closingTargets.delete(tid);
           this.offscreenProbeTargets.delete(tid);
+          this.resolveTargetDestroyWaiters(tid);
+          this.resolveTargetSessionWaiters(tid, null);
         }
         if (tid && this.tabs.has(tid)) {
           const doomed = this.tabs.get(tid);
@@ -2637,6 +2667,9 @@ export class HostBrowserManager {
     if (!sessionId || !info?.targetId) return;
 
     if (this.sessionReady.has(sessionId)) {
+      if (this.targetToSession.get(info.targetId) === sessionId) {
+        this.resolveTargetSessionWaiters(info.targetId, sessionId);
+      }
       if (params.waitingForDebugger) {
         void this.sendRaw('Runtime.runIfWaitingForDebugger', {}, sessionId).catch(() => undefined);
       }
@@ -2682,6 +2715,7 @@ export class HostBrowserManager {
     );
     this.sessionReady.set(sessionId, ready);
     if (info.type === 'page' && !info.url?.startsWith('devtools://')) {
+      this.resolveTargetSessionWaiters(targetId, sessionId);
       void ready.then(() => {
         if (
           this.isRunning() &&
@@ -2791,6 +2825,54 @@ export class HostBrowserManager {
     }
   }
 
+  private resolveTargetSessionWaiters(targetId: string, sessionId: string | null): void {
+    const waiters = this.targetSessionWaiters.get(targetId);
+    if (!waiters) return;
+    this.targetSessionWaiters.delete(targetId);
+    for (const waiter of waiters) {
+      clearTimeout(waiter.timer);
+      waiter.resolve(sessionId);
+    }
+  }
+
+  private resolveTargetDestroyWaiters(targetId: string): void {
+    const waiters = this.targetDestroyWaiters.get(targetId);
+    if (!waiters) return;
+    this.targetDestroyWaiters.delete(targetId);
+    for (const waiter of waiters) {
+      clearTimeout(waiter.timer);
+      waiter.resolve();
+    }
+  }
+
+  private waitForTargetDestroyed(targetId: string, timeoutMs = 600): Promise<void> {
+    if (!this.closingTargets.has(targetId) || !this.isRunning()) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      const entry = {
+        resolve,
+        timer: setTimeout(() => {
+          const set = this.targetDestroyWaiters.get(targetId);
+          if (set) {
+            set.delete(entry);
+            if (set.size === 0) {
+              this.targetDestroyWaiters.delete(targetId);
+            }
+          }
+          this.closingTargets.delete(targetId);
+          resolve();
+        }, timeoutMs),
+      };
+      let set = this.targetDestroyWaiters.get(targetId);
+      if (!set) {
+        set = new Set();
+        this.targetDestroyWaiters.set(targetId, set);
+      }
+      set.add(entry);
+    });
+  }
+
   private async waitForTargetSession(targetId: string, timeoutMs = 5_000): Promise<string> {
     const existing = this.targetToSession.get(targetId);
     if (existing) {
@@ -2799,15 +2881,41 @@ export class HostBrowserManager {
       return existing;
     }
 
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline && this.isRunning()) {
-      const sid = this.targetToSession.get(targetId);
-      if (sid) {
-        const ready = this.sessionReady.get(sid);
+    if (this.isRunning() && timeoutMs > 0) {
+      const awaitedSid = await new Promise<string | null>((resolve) => {
+        const entry = {
+          resolve,
+          timer: setTimeout(() => {
+            const set = this.targetSessionWaiters.get(targetId);
+            if (set) {
+              set.delete(entry);
+              if (set.size === 0) {
+                this.targetSessionWaiters.delete(targetId);
+              }
+            }
+            resolve(null);
+          }, timeoutMs),
+        };
+        let set = this.targetSessionWaiters.get(targetId);
+        if (!set) {
+          set = new Set();
+          this.targetSessionWaiters.set(targetId, set);
+        }
+        set.add(entry);
+      });
+
+      if (awaitedSid) {
+        const ready = this.sessionReady.get(awaitedSid);
         if (ready) await ready;
-        return sid;
+        return awaitedSid;
       }
-      await new Promise((r) => setTimeout(r, 20));
+    }
+
+    const afterWait = this.targetToSession.get(targetId);
+    if (afterWait) {
+      const ready = this.sessionReady.get(afterWait);
+      if (ready) await ready;
+      return afterWait;
     }
 
     // Fallback: explicitly attach if auto-attach raced
@@ -3162,15 +3270,33 @@ export class HostBrowserManager {
   // ---------------------------------------------------------------------------
 
   /**
+   * Return the current in-memory tab snapshot without issuing a live `Target.getTargets` CDP call.
+   */
+  getTabsSnapshot(): HostBrowserTabsResponse {
+    if (!this.isRunning()) {
+      return {
+        ok: true,
+        backend: 'host-cdp',
+        activeTabId: null,
+        tabs: [],
+      };
+    }
+    return {
+      ok: true,
+      backend: 'host-cdp',
+      activeTabId: this.activeTabId,
+      tabs: this.snapshotTabs(),
+    };
+  }
+
+  /**
    * Return current tabs without forcing a browser launch when idle.
    */
   async listTabs(): Promise<HostBrowserTabsResponse> {
     return this.reconcileAndListTabs();
   }
 
-  private async reconcileAndListTabs(
-    prefetchedTargets?: CdpTarget[],
-  ): Promise<HostBrowserTabsResponse> {
+  private async reconcileAndListTabs(): Promise<HostBrowserTabsResponse> {
     if (!this.isRunning()) {
       return {
         ok: true,
@@ -3182,7 +3308,7 @@ export class HostBrowserManager {
 
     // Reconcile metadata & dirty history flags against live targets
     try {
-      const liveTargets = (prefetchedTargets ?? (await this.fetchLiveCdpTargets())).filter(
+      const liveTargets = (await this.fetchLiveCdpTargets()).filter(
         (t) => !this.closingTargets.has(t.targetId),
       );
       const liveIds = new Set(liveTargets.map((t) => t.targetId));
@@ -3294,10 +3420,15 @@ export class HostBrowserManager {
       targetId = this.tabs.keys().next().value as string;
       const sessionId = await this.waitForTargetSession(targetId);
       if (targetUrl !== 'about:blank') {
-        await this.sendRaw('Page.navigate', { url: targetUrl }, sessionId);
+        const navRes = (await this.sendRaw('Page.navigate', { url: targetUrl }, sessionId)) as {
+          frameId?: string;
+        };
         const tab = this.tabs.get(targetId);
         if (tab) {
           tab.url = targetUrl;
+          if (navRes?.frameId) {
+            tab.mainFrameId = navRes.frameId;
+          }
           this.markTabHistoryDirty(tab);
         }
       }
@@ -3329,10 +3460,15 @@ export class HostBrowserManager {
       }
       const sessionId = await this.waitForTargetSession(targetId);
       if (targetUrl !== 'about:blank') {
-        await this.sendRaw('Page.navigate', { url: targetUrl }, sessionId);
+        const navRes = (await this.sendRaw('Page.navigate', { url: targetUrl }, sessionId)) as {
+          frameId?: string;
+        };
         const tab = this.tabs.get(targetId);
         if (tab) {
           tab.url = targetUrl;
+          if (navRes?.frameId) {
+            tab.mainFrameId = navRes.frameId;
+          }
           this.markTabHistoryDirty(tab);
         }
       }
@@ -3341,32 +3477,29 @@ export class HostBrowserManager {
     if (!openInBackground) {
       this.activeTabId = targetId;
       await this.sendRaw('Target.activateTarget', { targetId }).catch(() => undefined);
-      const sid = this.targetToSession.get(targetId);
-      if (sid) {
-        await this.sendRaw('Page.bringToFront', {}, sid).catch(() => undefined);
-      }
-
       if (this.frameSubscribers.size > 0) {
         await this.syncScreencast();
+      } else {
+        const sid = this.targetToSession.get(targetId);
+        if (sid) {
+          await this.sendRaw('Page.bringToFront', {}, sid).catch(() => undefined);
+        }
       }
     }
 
-    const list = await this.listTabs();
-    const tab = list.tabs.find((t) => t.targetId === targetId);
-    if (targetUrl !== 'about:blank' && tab && (!tab.url || tab.url === 'about:blank')) {
-      tab.url = targetUrl;
-      const tracked = this.tabs.get(targetId);
-      if (tracked && (!tracked.url || tracked.url === 'about:blank')) {
-        tracked.url = targetUrl;
-      }
+    const tracked = this.tabs.get(targetId);
+    if (targetUrl !== 'about:blank' && tracked && (!tracked.url || tracked.url === 'about:blank')) {
+      tracked.url = targetUrl;
     }
+    const tabs = this.snapshotTabs();
+    const tab = tabs.find((t) => t.targetId === targetId);
     this.emitState();
     return {
       ok: true,
       backend: 'host-cdp',
       tab,
-      activeTabId: list.activeTabId,
-      tabs: list.tabs,
+      activeTabId: this.activeTabId,
+      tabs,
     };
   }
 
@@ -3399,13 +3532,17 @@ export class HostBrowserManager {
     const sid = await this.waitForTargetSession(targetId).catch(() => null);
     if (sid) {
       await this.syncTabViewportIfStale(targetId, sid);
-      await this.sendRaw('Page.bringToFront', {}, sid).catch(() => undefined);
     }
 
     if (this.frameSubscribers.size > 0) {
+      if (sid && this.screencastSessionId === sid) {
+        await this.sendRaw('Page.bringToFront', {}, sid).catch(() => undefined);
+      }
       await this.syncScreencast();
+    } else if (sid) {
+      await this.sendRaw('Page.bringToFront', {}, sid).catch(() => undefined);
     }
-    const list = await this.listTabs();
+    const list = this.getTabsSnapshot();
     this.emitState();
     return list;
   }
@@ -3470,21 +3607,11 @@ export class HostBrowserManager {
       }
     }
 
-    // Wait briefly for Chromium to finish destroying the closed target so subsequent
-    // Target.getTargets reconciliations do not briefly see a dying target.
-    const destroyDeadline = Date.now() + 600;
-    let finalTargets: CdpTarget[] | null = null;
-    while (this.closingTargets.has(targetId) && Date.now() < destroyDeadline) {
-      const currentTargets = await this.fetchLiveCdpTargets().catch(() => null);
-      if (!currentTargets || !currentTargets.some((t) => t.targetId === targetId)) {
-        finalTargets = currentTargets;
-        this.closingTargets.delete(targetId);
-        break;
-      }
-      await new Promise((r) => setTimeout(r, 40));
-    }
+    // Wait briefly for Chromium to emit Target.targetDestroyed for the closed target
+    // (with a bounded 600 ms timeout fallback if the destroy event is missed).
+    await this.waitForTargetDestroyed(targetId, 600);
 
-    const list = await this.reconcileAndListTabs(finalTargets ?? undefined);
+    const list = this.getTabsSnapshot();
     this.emitState();
     return list;
   }
