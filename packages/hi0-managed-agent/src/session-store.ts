@@ -6,7 +6,6 @@ import {
   MANAGED_EFFORT_MODES,
   MANAGED_SESSION_STATUSES,
   MANAGED_TASK_PRIORITIES,
-  type ManagedAgentStatusResponse,
   type ManagedAuthKind,
   type ManagedConfiguredProviderSummary,
   type ManagedCustomProfileId,
@@ -871,53 +870,6 @@ export class ManagedSessionStore {
     };
   }
 
-  listAgents(): AgentBlueprintRecord[] {
-    const rows = this.db
-      .prepare(
-        'SELECT id, name, description, system_prompt, is_builtin, created_at, updated_at FROM agents ORDER BY is_builtin DESC, created_at ASC',
-      )
-      .all() as unknown as Array<{
-      id: string;
-      name: string;
-      description: string;
-      system_prompt: string;
-      is_builtin: number;
-      created_at: number;
-      updated_at: number;
-    }>;
-
-    return rows.map((row) => ({
-      id: row.id,
-      name: row.name,
-      description: row.description,
-      systemPrompt: row.system_prompt,
-      isBuiltin: row.is_builtin === 1,
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-    }));
-  }
-
-  upsertAgent(input: {
-    id: string;
-    name: string;
-    description: string;
-    systemPrompt: string;
-  }): AgentBlueprintRecord {
-    const now = Date.now();
-    this.db
-      .prepare(
-        `INSERT INTO agents (id, name, description, system_prompt, is_builtin, created_at, updated_at)
-         VALUES (?, ?, ?, ?, 0, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET
-           name = excluded.name,
-           description = excluded.description,
-           system_prompt = excluded.system_prompt,
-           updated_at = excluded.updated_at`,
-      )
-      .run(input.id, input.name, input.description, input.systemPrompt, now, now);
-    return this.getAgent(input.id)!;
-  }
-
   private getSetting(key: string): string | null {
     const row = this.db
       .prepare('SELECT value FROM managed_settings WHERE key = ?')
@@ -1500,10 +1452,6 @@ export class ManagedSessionStore {
       configuredProviders,
       customProfiles,
     };
-  }
-
-  listCustomProfiles(): ManagedCustomRelayProfile[] {
-    return this.getPublicConfig().customProfiles ?? [];
   }
 
   /**
@@ -2783,121 +2731,6 @@ export class ManagedSessionStore {
     return this.runInSavepoint(() => inputs.map((input) => this.appendMessage(input)));
   }
 
-  updateMessage(
-    messageId: string,
-    patch: {
-      text?: string;
-      thought?: string | null;
-      toolTraces?: ManagedToolTrace[] | null;
-      usage?: ManagedTurnUsage | null;
-      estimatedCostUsd?: number | null;
-      stopReason?: string | null;
-    },
-  ): ManagedMessage | null {
-    const existing = this.db
-      .prepare(
-        `SELECT ${MESSAGE_SELECT_COLUMNS}
-         FROM managed_messages
-         WHERE id = ?`,
-      )
-      .get(messageId) as MessageRow | undefined;
-
-    if (!existing) return null;
-
-    const nextText = patch.text !== undefined ? this.scrubString(patch.text) : existing.text;
-    const nextThought =
-      patch.thought === undefined
-        ? existing.thought
-        : patch.thought === null
-          ? null
-          : this.scrubString(patch.thought);
-    const nextToolTracesJson =
-      patch.toolTraces === undefined
-        ? existing.tool_traces_json
-        : patch.toolTraces === null
-          ? null
-          : JSON.stringify(this.scrubStructured(patch.toolTraces));
-    const nextUsageJson =
-      patch.usage === undefined
-        ? existing.usage_json
-        : patch.usage === null
-          ? null
-          : (() => {
-              const norm = normalizeTurnUsage(patch.usage);
-              return norm ? JSON.stringify(norm) : null;
-            })();
-    const nextEstimatedCostUsd =
-      patch.estimatedCostUsd === undefined
-        ? existing.estimated_cost_usd
-        : patch.estimatedCostUsd === null
-          ? null
-          : Number.isFinite(patch.estimatedCostUsd) && patch.estimatedCostUsd >= 0
-            ? patch.estimatedCostUsd
-            : null;
-    const nextStopReason =
-      patch.stopReason === undefined ? existing.stop_reason : patch.stopReason;
-    const now = Date.now();
-
-    this.runInSavepoint(() => {
-      this.db
-        .prepare(
-          `UPDATE managed_messages
-           SET text = ?, thought = ?, tool_traces_json = ?, usage_json = ?, estimated_cost_usd = ?, stop_reason = ?
-           WHERE id = ?`,
-        )
-        .run(
-          nextText,
-          nextThought,
-          nextToolTracesJson,
-          nextUsageJson,
-          nextEstimatedCostUsd,
-          nextStopReason,
-          messageId,
-        );
-
-      if (patch.text !== undefined && !existing.is_sidecar && this.fts5Enabled) {
-        this.db.prepare('DELETE FROM managed_messages_fts WHERE rowid = ?').run(existing.seq);
-        const indexed = tokenizeForCjkFts(nextText);
-        if (indexed) {
-          this.db
-            .prepare(
-              `INSERT INTO managed_messages_fts (rowid, indexed_text, message_seq, session_id, role, created_at)
-               VALUES (?, ?, ?, ?, ?, ?)`,
-            )
-            .run(
-              existing.seq,
-              indexed,
-              existing.seq,
-              existing.session_id,
-              existing.role,
-              existing.created_at,
-            );
-        }
-      }
-
-      const preview = summarizePreview(nextText);
-      if (preview) {
-        this.db
-          .prepare(
-            `UPDATE managed_sessions
-             SET last_message_preview = ?, updated_at = ?
-             WHERE id = ?`,
-          )
-          .run(preview, now, existing.session_id);
-      }
-    });
-
-    const updatedRow = this.db
-      .prepare(
-        `SELECT ${MESSAGE_SELECT_COLUMNS}
-         FROM managed_messages
-         WHERE id = ?`,
-      )
-      .get(messageId) as unknown as MessageRow;
-
-    return this.hydrateMessageRow(updatedRow);
-  }
-
   listMessages(sessionId: string): ManagedMessage[] {
     const rows = this.db
       .prepare(
@@ -3224,19 +3057,6 @@ export class ManagedSessionStore {
         timestamp: row.timestamp,
       } as ManagedSessionEvent);
     });
-  }
-
-  getLatestEventSeq(sessionId?: string): number {
-    this.flushPendingDeltas(sessionId);
-    const row = sessionId
-      ? (this.db
-          .prepare('SELECT MAX(seq) AS max_seq FROM managed_events WHERE session_id = ?')
-          .get(sessionId) as { max_seq: number | null } | undefined)
-      : (this.db
-          .prepare('SELECT MAX(seq) AS max_seq FROM managed_events')
-          .get() as { max_seq: number | null } | undefined);
-
-    return row?.max_seq ?? 0;
   }
 
   subscribe(
@@ -4121,17 +3941,6 @@ export class ManagedSessionStore {
       return true;
     }
     return false;
-  }
-
-  getStatusResponse(recentLimit = 20): ManagedAgentStatusResponse {
-    const config = this.getPublicConfig();
-    return {
-      ok: true,
-      configured: this.isProviderConfigured(config.activeProvider),
-      config,
-      activeSession: this.getActiveSession(),
-      recentSessions: this.listSessions({ limit: recentLimit }),
-    };
   }
 
   close(): void {
