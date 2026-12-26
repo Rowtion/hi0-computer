@@ -248,6 +248,9 @@ function humanizeToolAction(toolName: string, locale: string): string {
   if (lower.includes('dispatch') || lower.includes('worker') || lower.includes('steer')) {
     return t('taskHistory.action.dispatchTask', undefined, resolvedLocale);
   }
+  if (lower.includes('timer') || lower.includes('reminder') || lower.includes('schedule')) {
+    return t('activitySidebar.scheduledTitle', undefined, resolvedLocale);
+  }
   return toolName.replace(/_/g, ' ');
 }
 
@@ -385,6 +388,10 @@ export function parseManagedToolTrace(
     }
   } else if (inputBlock) {
     if (inputBlock.startsWith('{')) {
+      const outputRelFallback =
+        extractWorkspaceRels(trace.outputPreview ?? '')
+          .map((rel) => compactWorkspaceFileLabel(rel))
+          .find(Boolean) ?? '';
       const extracted = cleanTruncatedJsonDisplay(inputBlock, [
         'title',
         'path',
@@ -395,16 +402,17 @@ export function parseManagedToolTrace(
         'query',
         'url',
       ]);
+      const extractedLooksTruncated =
+        Boolean(extracted) &&
+        (extracted.endsWith('…') || extracted.endsWith('...')) &&
+        Boolean(outputRelFallback);
       const phaseFromCode = extracted
         ? ''
         : extractHi0PhaseTitle(extractTruncatedJsonField(inputBlock, 'code'));
-      const outputRelFallback =
-        extracted || phaseFromCode
-          ? ''
-          : extractWorkspaceRels(trace.outputPreview ?? '')
-              .map((rel) => compactWorkspaceFileLabel(rel))
-              .find(Boolean) ?? '';
-      const best = extracted || phaseFromCode || outputRelFallback;
+      const best =
+        (extractedLooksTruncated ? outputRelFallback : extracted) ||
+        phaseFromCode ||
+        outputRelFallback;
       summary = best ? firstMeaningfulLine(best) : '';
       if (extracted) {
         inputBlock = extracted;

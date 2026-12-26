@@ -955,6 +955,7 @@ function extractWrittenWorkspaceFileFromEntryOrTrace(
   toolName: string,
   inputPreview?: string,
   summary?: string,
+  outputPreview?: string,
 ): string | null {
   const lowerTool = toolName.trim().toLowerCase();
   const isWriteLikeTool =
@@ -966,8 +967,22 @@ function extractWrittenWorkspaceFileFromEntryOrTrace(
   if (!isWriteLikeTool) return null;
 
   let rawPath = '';
+  const trimmedOut = (outputPreview ?? '').trim();
+  if (trimmedOut) {
+    const wsMatch = /\/workspace\/([^\s"'`<>|,)}\\;]+)/.exec(trimmedOut);
+    if (wsMatch?.[1]) {
+      rawPath = wsMatch[1].replace(/[.,;:!?)'"]+$/, '');
+    } else {
+      const wroteMatch = /^(?:Wrote|Edited|Updated|Created)\s+([^\s"'`<>|,)}\\;]+)/i.exec(
+        trimmedOut,
+      );
+      if (wroteMatch?.[1]) {
+        rawPath = wroteMatch[1].replace(/[.,;:!?)'"]+$/, '');
+      }
+    }
+  }
   const trimmedIn = (inputPreview ?? '').trim();
-  if (trimmedIn.startsWith('{')) {
+  if (!rawPath && trimmedIn.startsWith('{')) {
     try {
       const parsed = JSON.parse(trimmedIn) as Record<string, unknown>;
       if (typeof parsed.path === 'string' && parsed.path.trim()) {
@@ -975,14 +990,14 @@ function extractWrittenWorkspaceFileFromEntryOrTrace(
       }
     } catch {
       const m = /"path"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(trimmedIn);
-      if (m?.[1]) {
+      if (m?.[1] && !m[1].endsWith('…')) {
         rawPath = m[1].replace(/\\"/g, '"').replace(/\\\\/g, '\\').trim();
       }
     }
   }
   if (!rawPath && summary) {
     const m = /^(?:write_file|edit_file|patch_file)\s+([^\s]+)$/i.exec(summary.trim());
-    if (m?.[1]) rawPath = m[1].trim();
+    if (m?.[1] && !m[1].endsWith('…')) rawPath = m[1].trim();
   }
   if (!rawPath) return null;
   const rel = normalizeWorkspaceRel(rawPath).replace(/^\/+/, '');
@@ -1181,7 +1196,12 @@ function synthesizeManagedHierarchyAndEntries(opts: {
       const producedPaths = parsed.producedOutputs.map((o) => normalizeWorkspaceRel(o.path));
       const explicitPath =
         stepStatus !== 'error'
-          ? extractWrittenWorkspaceFileFromEntryOrTrace(tr.toolName, tr.inputPreview, parsed.summary)
+          ? extractWrittenWorkspaceFileFromEntryOrTrace(
+              tr.toolName,
+              tr.inputPreview,
+              parsed.summary,
+              tr.outputPreview,
+            )
           : null;
       if (explicitPath && !producedPaths.includes(explicitPath)) {
         producedPaths.push(explicitPath);
@@ -1241,7 +1261,12 @@ function synthesizeManagedHierarchyAndEntries(opts: {
       }
       const explicitEntryPath =
         ent.status !== 'error'
-          ? extractWrittenWorkspaceFileFromEntryOrTrace(ent.tool, ent.inputPreview, ent.summary)
+          ? extractWrittenWorkspaceFileFromEntryOrTrace(
+              ent.tool,
+              ent.inputPreview,
+              ent.summary,
+              ent.resultPreview || ent.outputTail,
+            )
           : null;
       if (explicitEntryPath && !outPaths.includes(explicitEntryPath)) {
         outPaths.push(explicitEntryPath);
@@ -1753,6 +1778,7 @@ export function selectActivityTaskCards(
           ent.tool,
           ent.inputPreview,
           ent.summary,
+          ent.resultPreview || ent.outputTail,
         );
         return explicitPath ? { ...ent, savedPath: explicitPath, workspaceDiff: [explicitPath] } : ent;
       });
