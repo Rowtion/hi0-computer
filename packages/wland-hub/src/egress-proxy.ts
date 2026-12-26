@@ -1387,8 +1387,10 @@ export class HostEgressProxy {
     const method = (req.method ?? 'GET').toUpperCase();
     const rawReqUrl = req.url ?? '';
     const hostLower = targetUrl.hostname.toLowerCase();
+    const isArtifactSubdomainHost = /^[a-z2-7]{26}\.a\.localhost$/i.test(hostLower);
     const isPreviewLoopbackCandidate =
-      (method === 'GET' || method === 'HEAD') && hostLower === '127.0.0.1';
+      (method === 'GET' || method === 'HEAD') &&
+      (hostLower === '127.0.0.1' || isArtifactSubdomainHost);
     const isDevPortHostCandidate = DEV_PORT_HOST_RE.test(hostLower);
     const isAllowedBrowserLoopback =
       source === 'browser' &&
@@ -1466,7 +1468,7 @@ export class HostEgressProxy {
     outHeaders.host = browserRewrite
       ? browserRewrite.forwardHostHeader
       : isAllowedBrowserLoopback
-        ? isPreviewLoopbackCandidate
+        ? isPreviewLoopbackCandidate && !isArtifactSubdomainHost
           ? `127.0.0.1:${port}`
           : `${hostLower}:${port}`
         : targetUrl.host;

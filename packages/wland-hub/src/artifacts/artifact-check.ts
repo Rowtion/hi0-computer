@@ -222,6 +222,17 @@ export async function checkArtifactWithBrowser(
     }
   }
 
+  const firstShot = previews.find(
+    (p) => typeof p.screenshotBase64 === 'string' && p.screenshotBase64.length > 0,
+  )?.screenshotBase64;
+  if (firstShot) {
+    try {
+      deps.store.writeThumbnail(options.id, Buffer.from(firstShot, 'base64'));
+    } catch {
+      // Non-fatal thumbnail caching error
+    }
+  }
+
   const allPreviewsOk = previews.every((p) => p.ok);
   return {
     ok: staticCheck.ok && allPreviewsOk,

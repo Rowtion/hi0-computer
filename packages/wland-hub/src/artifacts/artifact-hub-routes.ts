@@ -51,11 +51,19 @@ export function createArtifactHubRouteHandler(deps: ArtifactHubRouteDeps) {
         const assetStats = service.assets.list(art.id).usage;
         const lan = service.lanShare.getState(art.id);
         const comments = service.comments.list(art.id, { includeVisitors: true });
+        const hasThumbnail = service.store.hasThumbnail(art.id);
+        const latestVersion = latest?.n ?? 0;
+        const thumbUrl =
+          hasThumbnail || service.canCaptureThumbnail()
+            ? `/api/artifacts/${encodeURIComponent(art.id)}/thumb?v=${latestVersion || 1}&t=${art.updatedAt}`
+            : null;
         return {
           ...art,
-          latestVersion: latest?.n ?? 0,
+          latestVersion,
           capabilities: Object.keys(latest?.capabilities ?? {}),
           previewUrl: service.getPreviewUrl(art.id),
+          hasThumbnail,
+          thumbUrl,
           dbDocs: dbStats.docs,
           dbBytes: dbStats.bytes,
           assetFiles: assetStats.files,
@@ -163,6 +171,28 @@ export function createArtifactHubRouteHandler(deps: ArtifactHubRouteDeps) {
       }
       const deleted = await service.deleteArtifact(id);
       sendJson(res, 200, { ok: true, deleted });
+      return true;
+    }
+
+    // GET/HEAD /api/artifacts/<id>/thumb — cached or lazily captured cover thumbnail
+    if (action === 'thumb' && (method === 'GET' || method === 'HEAD')) {
+      const thumb = await service.ensureThumbnail(id);
+      if (!thumb) {
+        sendJson(res, 404, { ok: false, error: 'Thumbnail unavailable.' });
+        return true;
+      }
+      const isPng =
+        thumb.data.byteLength >= 4 &&
+        thumb.data[0] === 0x89 &&
+        thumb.data[1] === 0x50 &&
+        thumb.data[2] === 0x4e &&
+        thumb.data[3] === 0x47;
+      res.writeHead(200, {
+        'Content-Type': isPng ? 'image/png' : 'image/jpeg',
+        'Content-Length': String(thumb.data.byteLength),
+        'Cache-Control': 'private, max-age=120',
+      });
+      res.end(method === 'HEAD' ? undefined : thumb.data);
       return true;
     }
 

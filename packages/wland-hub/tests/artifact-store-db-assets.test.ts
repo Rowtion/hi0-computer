@@ -318,3 +318,35 @@ test('ArtifactAssetManager sanitizes SVGs, enforces MIME allowlist & sniffing, a
     rmSync(spaceDir, { recursive: true, force: true });
   }
 });
+
+test('ArtifactStore persists cover thumbnails and invalidates stale thumbnails on new version publish', () => {
+  const spaceDir = mkdtempSync(join(tmpdir(), 'hi0-art-thumb-'));
+  try {
+    const store = new ArtifactStore({ getSpaceDir: () => spaceDir });
+    const pub = store.publish({
+      title: 'Cover Test',
+      html: '<html><body><h1>v1</h1></body></html>',
+    });
+    const id = pub.artifact.id;
+
+    assert.equal(store.hasThumbnail(id), false);
+    assert.equal(store.readThumbnail(id), null);
+
+    const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
+    assert.equal(store.writeThumbnail(id, fakeJpeg), true);
+    assert.equal(store.hasThumbnail(id), true);
+    const read = store.readThumbnail(id);
+    assert.ok(read);
+    assert.deepEqual(read.data, fakeJpeg);
+
+    // Publishing v2 invalidates stale v1 cover thumbnail so the next view captures fresh UI
+    store.publish({
+      id,
+      html: '<html><body><h1>v2</h1></body></html>',
+    });
+    assert.equal(store.hasThumbnail(id), false);
+    assert.equal(store.readThumbnail(id), null);
+  } finally {
+    rmSync(spaceDir, { recursive: true, force: true });
+  }
+});

@@ -9,6 +9,7 @@ import {
   Download,
   ExternalLink,
   FolderOpen,
+  Layers,
   RotateCw,
   Trash2,
   X,
@@ -40,7 +41,7 @@ import {
 } from '../managed-agent/intelligent-ui-compiler';
 import { extractHi0UiCodeFromDeliverableText } from '../managed-agent/spatial-deliverable-store';
 import { renderHighlightedCode, renderMarkdownDocument } from '../native-apps/editor-render';
-import { Button, Dialog, DialogContent, OverlayDialog, Tabs, useLiveAnnouncer } from '../ui';
+import { Button, ChromeButton, Dialog, DialogContent, OverlayDialog, Tabs, useLiveAnnouncer } from '../ui';
 import { OverlayDragStrip } from './OverlayDragStrip';
 import {
   isIsolatedPreviewOriginUrl,
@@ -48,17 +49,6 @@ import {
   shouldIgnoreQuickLookArrowKey,
   type QuickLookOriginRect,
 } from './quick-look-helpers';
-import {
-  ARTIFACT_IFRAME_ALLOW,
-  getArtifactIframeSandbox,
-  isArtifactQuickLookPath,
-  isDedicatedArtifactSubdomainUrl,
-  parseArtifactQuickLookPath,
-} from '../artifacts/artifact-api';
-import { ArtifactInspectorDrawer } from '../artifacts/ArtifactInspectorDrawer';
-import { ArtifactLanShareDialog } from '../artifacts/ArtifactLanShareDialog';
-import { ArtifactToolbarExtras } from '../artifacts/ArtifactToolbarExtras';
-import { useArtifactHostSession } from '../artifacts/useArtifactHostSession';
 import './space-quick-look.css';
 
 export { type QuickLookOriginRect };
@@ -75,6 +65,8 @@ export interface SpaceQuickLookOverlayProps {
   onClose: () => void;
   onSelectPath?: (relPath: string) => void;
   onOutputDeleted?: (relPath: string, mode: 'gallery' | 'disk') => void;
+  /** Optional one-click bridge to turn a static data/doc file into an interactive Artifact window. */
+  onUpgradeToArtifact?: (relPath: string, title: string) => void;
 }
 
 // Fast critically damped spring matching Kites Motion moodboard spec (response ~0.35s, zero overshoot)
@@ -252,15 +244,9 @@ export const SpaceQuickLookOverlay = memo(function SpaceQuickLookOverlay(
   props: SpaceQuickLookOverlayProps,
 ) {
   const { t } = useI18n();
-  const normRel = props.filePath
-    ? isArtifactQuickLookPath(props.filePath)
-      ? props.filePath.trim()
-      : normalizeWorkspaceRel(props.filePath)
-    : null;
+  const normRel = props.filePath ? normalizeWorkspaceRel(props.filePath) : null;
   const dialogLabel = useMemo(() => {
     if (!normRel) return t('quickLook.closeAria');
-    const artifactId = parseArtifactQuickLookPath(normRel);
-    if (artifactId) return `${t('artifact.badge')} · ${artifactId}`;
     const matched = props.recentOutputs?.find((o) => normalizeWorkspaceRel(o.path) === normRel);
     return matched?.title || normRel.split('/').pop() || normRel;
   }, [normRel, props.recentOutputs, t]);
@@ -299,6 +285,7 @@ function SpaceQuickLookOverlayBody({
   onClose,
   onSelectPath,
   onOutputDeleted,
+  onUpgradeToArtifact,
   filePath: _filePath,
   ref,
   ...dialogProps
@@ -367,42 +354,22 @@ function SpaceQuickLookOverlayBody({
   });
   const mediaImgRef = useRef<HTMLImageElement | null>(null);
   const htmlIframeRef = useRef<HTMLIFrameElement | null>(null);
-  const artifactId = parseArtifactQuickLookPath(normRel);
-  const artifactSession = useArtifactHostSession({
-    artifactId,
-    iframeRef: htmlIframeRef,
-  });
 
   const browsableList = useMemo(
     () =>
       recentOutputs
-        .filter((o) => !o.isDirectory)
+        .filter((o) => !o.isDirectory && !normalizeWorkspaceRel(o.path).startsWith('artifact:'))
         .map((o) => ({ item: o, rel: normalizeWorkspaceRel(o.path) })),
     [recentOutputs],
   );
 
   const currentIdx = useMemo(() => {
-    if (!normRel || artifactId) return -1;
+    if (!normRel) return -1;
     return browsableList.findIndex((x) => x.rel === normRel);
-  }, [browsableList, normRel, artifactId]);
+  }, [browsableList, normRel]);
 
   const activeMeta = useMemo(() => {
     if (!normRel) return null;
-    if (artifactId) {
-      const art = artifactSession.detail?.artifact;
-      return {
-        rel: normRel,
-        name: `${artifactId}.html`,
-        title: art?.title || artifactId,
-        extBadge: t('artifact.versionLabel', { version: artifactSession.activeVersion }),
-        kind: 'html' as QuickLookKind,
-        displayPath: `artifact://${artifactId}`,
-        size: 0,
-        mtimeMs: art?.updatedAt ?? 0,
-        ownerDisplayName: undefined,
-        ownerColor: undefined,
-      };
-    }
     const matched = currentIdx >= 0 ? browsableList[currentIdx].item : null;
     const name = matched?.name || normRel.split('/').pop() || normRel;
     const title = matched?.title?.trim() || name;
@@ -421,7 +388,7 @@ function SpaceQuickLookOverlayBody({
       ownerDisplayName: matched?.ownerDisplayName,
       ownerColor: matched?.ownerColor,
     };
-  }, [normRel, artifactId, artifactSession.activeVersion, artifactSession.detail, browsableList, currentIdx, t]);
+  }, [normRel, browsableList, currentIdx]);
 
   const activeRel = activeMeta?.rel ?? null;
   const activeKind = activeMeta?.kind ?? null;
@@ -441,7 +408,7 @@ function SpaceQuickLookOverlayBody({
   // Request an isolated separate-origin URL from Hub's workspace-preview server for HTML files.
   // Never renders untrusted HTML on Hub's console origin; falls back cleanly to plain source/download.
   useEffect(() => {
-    if (!activeRel || activeKind !== 'html' || artifactId) return;
+    if (!activeRel || activeKind !== 'html') return;
     let cancelled = false;
     setHtmlPreview({
       path: activeRel,
@@ -723,11 +690,6 @@ function SpaceQuickLookOverlayBody({
     };
   }, [activeRel, activeKind, docRetrySeq, mediaFileUrl]);
   const isolatedHtmlUrl = useMemo(() => {
-    if (artifactId) {
-      const artUrl = artifactSession.effectivePreviewUrl;
-      if (!artUrl || !isIsolatedPreviewOriginUrl(artUrl)) return null;
-      return artUrl;
-    }
     if (activeMeta?.kind !== 'html' || htmlPreview.path !== activeMeta.rel || !htmlPreview.url) {
       return null;
     }
@@ -738,7 +700,7 @@ function SpaceQuickLookOverlayBody({
     } catch {
       return htmlPreview.url;
     }
-  }, [activeMeta, artifactId, artifactSession.effectivePreviewUrl, htmlPreview.path, htmlPreview.url]);
+  }, [activeMeta, htmlPreview.path, htmlPreview.url]);
 
   const inlineHi0UiCardSize = useMemo(() => {
     if (activeMeta?.kind !== 'markdown' || docState.path !== activeMeta.rel || !docState.text) {
@@ -1136,49 +1098,16 @@ function SpaceQuickLookOverlayBody({
                   transition={reducedMotion ? { duration: 0.12 } : QL_ZOOM_SPRING}
                   onClick={(ev) => ev.stopPropagation()}
                 >
-                  {(!artifactId && htmlPreview.loading && htmlPreview.path === activeMeta.rel) ||
-                  (artifactId && !isolatedHtmlUrl) ? (
+                  {htmlPreview.loading && htmlPreview.path === activeMeta.rel ? (
                     <div className="hi0-ql-empty-state">{t('quickLook.loading')}</div>
                   ) : isolatedHtmlUrl ? (
-                    <div className="hi0-art-stage-split">
-                      <div className="hi0-art-viewport-canvas">
-                        <div
-                          className="hi0-art-viewport-frame-wrap"
-                          data-constrained={
-                            artifactId && artifactSession.viewport !== 'full' ? 'true' : 'false'
-                          }
-                          style={
-                            artifactId && artifactSession.viewport !== 'full'
-                              ? { width: `${artifactSession.viewport}px` }
-                              : undefined
-                          }
-                        >
-                          <iframe
-                            ref={htmlIframeRef}
-                            src={isolatedHtmlUrl}
-                            title={activeMeta.name}
-                            sandbox={getArtifactIframeSandbox(isolatedHtmlUrl)}
-                            allow={
-                              isDedicatedArtifactSubdomainUrl(isolatedHtmlUrl)
-                                ? ARTIFACT_IFRAME_ALLOW
-                                : undefined
-                            }
-                            className="hi0-ql-iframe"
-                          />
-                        </div>
-                      </div>
-                      {artifactId && artifactSession.inspectorOpen ? (
-                        <ArtifactInspectorDrawer
-                          artifactId={artifactId}
-                          activeVersion={artifactSession.activeVersion}
-                          versions={artifactSession.versions}
-                          initialTab={artifactSession.inspectorTab}
-                          pendingAnchor={artifactSession.pendingAnchor}
-                          onClearPendingAnchor={() => artifactSession.setPendingAnchor(null)}
-                          onClose={() => artifactSession.setInspectorOpen(false)}
-                        />
-                      ) : null}
-                    </div>
+                    <iframe
+                      ref={htmlIframeRef}
+                      src={isolatedHtmlUrl}
+                      title={activeMeta.name}
+                      sandbox="allow-scripts allow-forms allow-modals allow-popups allow-downloads"
+                      className="hi0-ql-iframe"
+                    />
                   ) : htmlPreview.fallbackText !== null && htmlPreview.path === activeMeta.rel ? (
                     <div className="hi0-ql-card__body">
                       <pre className="hi0-ql-code">
@@ -1384,39 +1313,39 @@ function SpaceQuickLookOverlayBody({
             transition={reducedMotion ? { duration: 0.12 } : QL_CHROME_SPRING}
             onClick={(ev) => ev.stopPropagation()}
           >
-            {artifactId ? (
-              <ArtifactToolbarExtras
-                artifactId={artifactId}
-                versions={artifactSession.versions}
-                selectedVersion={artifactSession.selectedVersion}
-                onSelectVersion={artifactSession.setSelectedVersion}
-                viewport={artifactSession.viewport}
-                onSelectViewport={artifactSession.setViewport}
-                inspectorOpen={artifactSession.inspectorOpen}
-                onToggleInspector={() => artifactSession.setInspectorOpen((v) => !v)}
-                onOpenInspectorTab={(tab) => {
-                  artifactSession.setInspectorTab(tab);
-                  artifactSession.setInspectorOpen(true);
-                }}
-                annotateMode={artifactSession.annotateMode}
-                onToggleAnnotate={() => artifactSession.setAnnotateMode((v) => !v)}
-                lanShared={Boolean(artifactSession.lanState?.shared)}
-                onOpenLanShare={() => artifactSession.setLanDialogOpen(true)}
-                previewUrl={isolatedHtmlUrl}
-              />
-            ) : (
+            {onUpgradeToArtifact &&
+            (activeMeta.kind === 'data' ||
+              activeMeta.kind === 'spreadsheet' ||
+              activeMeta.kind === 'markdown') ? (
+              <ChromeButton
+                type="button"
+                className="hi0-ql-tool-btn"
+                data-tone="primary"
+                data-action="ql-upgrade-artifact"
+                onClick={() => onUpgradeToArtifact(activeMeta.rel, activeMeta.title)}
+              >
+                <Layers size={13} aria-hidden="true" />
+                <span>{t('quickLook.upgradeToArtifact')}</span>
+              </ChromeButton>
+            ) : null}
             <a
               href={downloadUrl}
               download={activeMeta.name}
               className="hi0-ql-tool-btn"
-              data-tone="primary"
+              data-tone={
+                onUpgradeToArtifact &&
+                (activeMeta.kind === 'data' ||
+                  activeMeta.kind === 'spreadsheet' ||
+                  activeMeta.kind === 'markdown')
+                  ? undefined
+                  : 'primary'
+              }
               data-action="ql-download"
               style={{ textDecoration: 'none' }}
             >
               <Download size={13} aria-hidden="true" />
               <span>{t('quickLook.download')}</span>
             </a>
-            )}
             {isTextReadableQuickLookFile(activeMeta.name, activeMeta.kind) ? (
               <button
                 type="button"
@@ -1533,15 +1462,6 @@ function SpaceQuickLookOverlayBody({
               <span>{t('quickLook.delete')}</span>
             </button>
           </m.div>
-          {artifactId ? (
-            <ArtifactLanShareDialog
-              artifactId={artifactId}
-              open={artifactSession.lanDialogOpen}
-              initialState={artifactSession.lanState}
-              onOpenChange={artifactSession.setLanDialogOpen}
-              onStateChange={artifactSession.setLanState}
-            />
-          ) : null}
           <Dialog
             open={deleteConfirmOpen}
             onOpenChange={(nextOpen) => {

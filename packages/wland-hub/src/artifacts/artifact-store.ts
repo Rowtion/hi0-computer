@@ -17,6 +17,8 @@ import { basename, dirname, extname, join, posix, resolve } from 'node:path';
 import { wrapStandaloneReactArtifact } from './artifact-jsx.js';
 
 export const ARTIFACT_PAGE_FILE = 'index.html';
+const THUMB_FILENAME = 'thumb.jpg';
+const MAX_ARTIFACT_THUMB_BYTES = 1024 * 1024;
 const MAX_ARTIFACT_PAGE_BYTES = 16 * 1024 * 1024;
 const MAX_ARTIFACT_FILE_BYTES = 128 * 1024 * 1024;
 const MAX_ARTIFACT_VERSION_BYTES = 512 * 1024 * 1024;
@@ -467,6 +469,50 @@ export class ArtifactStore {
     const artDir = this.getArtifactDir(id);
     if (!artDir || !Number.isInteger(version) || version < 1) return null;
     return join(artDir, `v${version}`);
+  }
+
+  hasThumbnail(id: string): boolean {
+    const artDir = this.getArtifactDir(id);
+    if (!artDir) return false;
+    return existsSync(join(artDir, THUMB_FILENAME));
+  }
+
+  readThumbnail(id: string): { data: Buffer; mtimeMs: number } | null {
+    const artDir = this.getArtifactDir(id);
+    if (!artDir) return null;
+    const thumbPath = join(artDir, THUMB_FILENAME);
+    if (!existsSync(thumbPath)) return null;
+    try {
+      const st = statSync(thumbPath);
+      if (!st.isFile() || st.size <= 0 || st.size > MAX_ARTIFACT_THUMB_BYTES) return null;
+      return { data: readFileSync(thumbPath), mtimeMs: st.mtimeMs };
+    } catch {
+      return null;
+    }
+  }
+
+  writeThumbnail(id: string, data: Buffer): boolean {
+    const artDir = this.getArtifactDir(id);
+    if (!artDir || !existsSync(artDir)) return false;
+    if (!Buffer.isBuffer(data) || data.byteLength === 0 || data.byteLength > MAX_ARTIFACT_THUMB_BYTES) {
+      return false;
+    }
+    try {
+      atomicWriteFile(join(artDir, THUMB_FILENAME), data);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  clearThumbnail(id: string): void {
+    const artDir = this.getArtifactDir(id);
+    if (!artDir) return;
+    try {
+      rmSync(join(artDir, THUMB_FILENAME), { force: true });
+    } catch {
+      // Non-fatal
+    }
   }
 
   get(id: string): ArtifactMeta | null {
@@ -1127,6 +1173,7 @@ export class ArtifactStore {
     };
 
     atomicWriteFile(join(artDir, META_FILENAME), `${JSON.stringify(nextMeta, null, 2)}\n`);
+    this.clearThumbnail(id);
     return {
       artifact: nextMeta,
       version: versionRec,

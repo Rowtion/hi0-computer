@@ -71,6 +71,11 @@
   "artifact.menu.viewport": "Viewport",
   "artifact.menu.inspect": "Inspect",
   "artifact.menu.export": "Export",
+  "artifact.menu.manage": "Manage",
+  "artifact.pinToLauncher": "Pin to Launcher",
+  "artifact.unpinFromLauncher": "Unpin from Launcher",
+  "artifact.pinnedToLauncher": "Pinned to Launcher",
+  "artifact.deleteArtifact": "Delete Artifact",
   "artifact.notFound": "Artifact not found.",
   "artifact.loading": "Loading artifact…"
 }

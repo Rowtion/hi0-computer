@@ -10,7 +10,10 @@ import {
 import type { WindowEntry, Wland } from 'wland/client';
 import {
   ExternalLink,
+  FolderOutput,
   Globe,
+  Layers,
+  LayoutGrid,
   Minimize2,
   MoreHorizontal,
   Pin,
@@ -76,9 +79,17 @@ import {
 } from './managed-agent/live-voice-preferences';
 import {
   dismissSpatialDeliverable,
+  openArtifactOnStage,
   subscribeSpatialDeliverableCancel,
   upsertSpatialDeliverableFromLiveOutput,
+  useSpatialDeliverables,
 } from './managed-agent/spatial-deliverable-store';
+import {
+  buildAuthenticatedArtifactThumbUrl,
+  getArtifactsListSnapshot,
+  notifyArtifactsChanged,
+  useArtifactsList,
+} from './artifacts/artifacts-list-store';
 import { useDesktopCustomization } from './managed-agent/useDesktopCustomization';
 import {
   getManagedAgentShellSnapshot,
@@ -688,6 +699,55 @@ export function App() {
     if (quickLookPath) setQuickLookMounted(true);
   }, [quickLookPath]);
 
+  const artifactsList = useArtifactsList();
+  const activeSpatialDeliverables = useSpatialDeliverables();
+
+  const openArtifactWindowOnStage = useCallback(async (artifactId: string) => {
+    const cleanId = artifactId.trim();
+    if (!cleanId) return;
+    wlandRef.current?.input.blur();
+    setLauncherOpen(false);
+    setSearchQuery('');
+    setQuickLookPath(null);
+    setNativeApps((prev) =>
+      prev.activity.open
+        ? { ...prev, activity: { ...prev.activity, open: false, minimized: false } }
+        : prev,
+    );
+
+    const cached = getArtifactsListSnapshot().find((a) => a.id === cleanId);
+    if (cached?.previewUrl) {
+      openArtifactOnStage({
+        artifactId: cached.id,
+        title: cached.title,
+        previewUrl: cached.previewUrl,
+        version: cached.latestVersion,
+      });
+      return;
+    }
+
+    try {
+      const res = await hubFetch(`/api/artifacts/${encodeURIComponent(cleanId)}`);
+      const body = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        artifact?: { id: string; title: string; versions?: Array<{ n: number }> };
+        previewUrl?: string | null;
+      } | null;
+      if (res.ok && body?.ok && body.artifact && body.previewUrl) {
+        const latestN = body.artifact.versions?.[body.artifact.versions.length - 1]?.n ?? 1;
+        openArtifactOnStage({
+          artifactId: body.artifact.id,
+          title: body.artifact.title,
+          previewUrl: body.previewUrl,
+          version: latestN,
+        });
+        notifyArtifactsChanged();
+      }
+    } catch {
+      // Non-fatal network error while loading artifact detail
+    }
+  }, []);
+
   const openQuickLook = useCallback(
     (
       targetPath?: string | null,
@@ -696,6 +756,13 @@ export function App() {
     ) => {
       wlandRef.current?.input.blur();
       const cleanTarget = targetPath ? normalizeWorkspaceRel(targetPath) : '';
+      if (cleanTarget.startsWith('artifact:')) {
+        const artId = cleanTarget.slice('artifact:'.length).trim();
+        if (artId) {
+          void openArtifactWindowOnStage(artId);
+          return;
+        }
+      }
       if (cleanTarget) {
         quickLookAutoOpenedRef.current = false;
         setQuickLookSiblings(previewSiblings ?? null);
@@ -711,7 +778,7 @@ export function App() {
         setQuickLookPath(normalizeWorkspaceRel(fallbackOutput.path));
       }
     },
-    [],
+    [openArtifactWindowOnStage],
   );
 
   const openNativeApp = useCallback(
@@ -1474,6 +1541,9 @@ export function App() {
                 text?: unknown;
                 html?: unknown;
                 previewUrl?: unknown;
+                artifactId?: unknown;
+                artifactVersion?: unknown;
+                source?: unknown;
                 savedOutputPath?: unknown;
                 sources?: unknown;
                 final?: unknown;
@@ -1542,6 +1612,12 @@ export function App() {
                   ...(typeof deliv.previewUrl === 'string'
                     ? { previewUrl: deliv.previewUrl }
                     : {}),
+                  ...(typeof deliv.artifactId === 'string' && deliv.artifactId.trim()
+                    ? { artifactId: deliv.artifactId.trim() }
+                    : {}),
+                  ...(typeof deliv.artifactVersion === 'number' && deliv.artifactVersion > 0
+                    ? { artifactVersion: deliv.artifactVersion }
+                    : {}),
                   ...(typeof deliv.savedOutputPath === 'string'
                     ? { savedOutputPath: deliv.savedOutputPath }
                     : {}),
@@ -1554,6 +1630,9 @@ export function App() {
                     ? { updatedAt: deliv.timestamp }
                     : {}),
                 });
+                if (deliv.source === 'artifact' || typeof deliv.artifactId === 'string') {
+                  notifyArtifactsChanged();
+                }
               }
             }
           }
@@ -2969,6 +3048,7 @@ export function App() {
       if (controlState === 'AGENT_CONTROL' || controlState === 'AWAITING_HUMAN') {
         return;
       }
+      const pinnedArtifacts = artifactsList.filter((a) => a.pinned && !a.archived);
       setContextMenu({
         x: anchor.x,
         y: anchor.y,
@@ -2977,6 +3057,40 @@ export function App() {
         triggerEl: triggerEl ?? null,
         ariaLabel: t('desktop.menu.openAria'),
         items: [
+          ...(pinnedArtifacts.length > 0
+            ? [
+                ...pinnedArtifacts.slice(0, 6).map((art) => ({
+                  type: 'item' as const,
+                  id: `launch-artifact-${art.id}`,
+                  label: art.title,
+                  icon: <Layers size={14} aria-hidden="true" />,
+                  onSelect: () => void openArtifactWindowOnStage(art.id),
+                })),
+                { type: 'separator' as const, id: 'sep-desktop-pinned-artifacts' },
+              ]
+            : []),
+          {
+            type: 'item',
+            id: 'open-outputs',
+            label: t('dock.outputs.title'),
+            icon: <FolderOutput size={14} aria-hidden="true" />,
+            onSelect: () => {
+              setActivityDrawerOpen(false);
+              setLauncherOpen(false);
+              openNativeApp('activity', ACTIVITY_OUTPUTS_TARGET);
+            },
+          },
+          {
+            type: 'item',
+            id: 'open-launcher',
+            label: t('dock.launchpad'),
+            icon: <LayoutGrid size={14} aria-hidden="true" />,
+            onSelect: () => {
+              setActivityDrawerOpen(false);
+              setLauncherOpen(true);
+            },
+          },
+          { type: 'separator', id: 'sep-desktop-spaces' },
           {
             type: 'item',
             id: 'launch-chromium',
@@ -3054,11 +3168,15 @@ export function App() {
     },
     [
       apps,
+      artifactsList,
       controlState,
       desktopCustom,
       handleDockAppClick,
       launchApp,
       nextRandomWallpaper,
+      openArtifactWindowOnStage,
+      openNativeApp,
+      openSettingsAt,
       refreshStatus,
       refreshWallpaper,
       t,
@@ -3228,12 +3346,56 @@ export function App() {
         pinnedInDock: false,
       });
     }
-    return [...base, ...systemEntries];
-  }, [activitySidebarOpen, apps, searchQuery, settingsOpen, nativeApps.activity.open, t]);
+    const openArtifactIds = new Set(
+      activeSpatialDeliverables
+        .map((d) => d.artifactId)
+        .filter((id): id is string => Boolean(id)),
+    );
+    const pinnedArtifactEntries: GuestAppInfo[] = [];
+    for (const art of artifactsList) {
+      if (!art.pinned || art.archived) continue;
+      if (
+        q &&
+        !art.title.toLowerCase().includes(q) &&
+        !(art.description ?? '').toLowerCase().includes(q)
+      ) {
+        continue;
+      }
+      pinnedArtifactEntries.push({
+        id: `__hi0_artifact__:${art.id}`,
+        title: art.title,
+        category: 'utility',
+        kind: 'builtin',
+        url: buildAuthenticatedArtifactThumbUrl(art) ?? undefined,
+        installed: true,
+        preinstalled: true,
+        running: openArtifactIds.has(art.id),
+        pid: null,
+        pinnedInDock: false,
+      });
+    }
+    return [...pinnedArtifactEntries, ...base, ...systemEntries];
+  }, [
+    activeSpatialDeliverables,
+    activitySidebarOpen,
+    apps,
+    artifactsList,
+    searchQuery,
+    settingsOpen,
+    nativeApps.activity.open,
+    t,
+  ]);
 
   const handleLauncherItemActivate = useCallback(
     (appId: string) => {
       if (controlState === 'AGENT_CONTROL') {
+        return;
+      }
+      if (appId.startsWith('__hi0_artifact__:')) {
+        const artId = appId.slice('__hi0_artifact__:'.length).trim();
+        if (artId) {
+          void openArtifactWindowOnStage(artId);
+        }
         return;
       }
       if (appId === '__hi0_activity__') {
@@ -3250,7 +3412,7 @@ export function App() {
       }
       void launchApp(appId);
     },
-    [controlState, launchApp, requestOpenActivitySidebar],
+    [controlState, launchApp, openArtifactWindowOnStage, requestOpenActivitySidebar],
   );
 
   const handleAbortVoiceBootstrapToOnboarding = useCallback(() => {
@@ -5087,7 +5249,9 @@ export function App() {
                     <div className="hi0-launcher__grid-wrap">
                   {(() => {
                     const renderTile = (item: GuestAppInfo) => {
+                      const isPinnedArtifact = item.id.startsWith('__hi0_artifact__:');
                       const isBuiltinModal =
+                        isPinnedArtifact ||
                         item.id === '__hi0_activity__' ||
                         item.id === '__hi0_settings__';
                       const matched = !isBuiltinModal ? findMatchingWindows(windows, item) : [];
@@ -5209,6 +5373,18 @@ export function App() {
               canvasBackdrop={activityFullscreenOpen}
               onClose={handleQuickLookClose}
               onSelectPath={handleQuickLookSelectPath}
+              onUpgradeToArtifact={(relPath, title) => {
+                setQuickLookPath(null);
+                setNativeApps((prev) =>
+                  prev.activity.open ? { ...prev, activity: { ...prev.activity, open: false } } : prev,
+                );
+                const fullPath = relPath.startsWith('/') ? relPath : `/workspace/${relPath}`;
+                const prompt =
+                  locale === 'en'
+                    ? `Build an interactive offline dashboard Artifact from \`${fullPath}\` (${title}) using \`hi0_artifact_publish\` and verify it with \`hi0_artifact_check\`.`
+                    : `基于 \`${fullPath}\`（${title}）用 \`hi0_artifact_publish\` 发布一个可交互的离线探索看板 Artifact，并用 \`hi0_artifact_check\` 做真浏览器视觉验收。`;
+                void managedActions.sendPrompt(prompt);
+              }}
             />
           </Suspense>
         ) : null}

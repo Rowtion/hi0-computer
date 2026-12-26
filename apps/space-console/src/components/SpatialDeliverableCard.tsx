@@ -54,10 +54,17 @@ import { type SpatialWindowPlacement } from './spatial-browser-canvas';
 import { isIsolatedPreviewOriginUrl } from './quick-look-helpers';
 import {
   ARTIFACT_IFRAME_ALLOW,
+  deleteArtifactById,
   extractArtifactIdFromPreviewUrl,
   getArtifactIframeSandbox,
   isDedicatedArtifactSubdomainUrl,
+  patchArtifactMeta,
 } from '../artifacts/artifact-api';
+import {
+  notifyArtifactsChanged,
+  patchArtifactPinnedLocally,
+  removeArtifactLocally,
+} from '../artifacts/artifacts-list-store';
 import { useArtifactHostSession } from '../artifacts/useArtifactHostSession';
 
 const LazyArtifactInspectorDrawer = lazyWithReload(() =>
@@ -918,6 +925,28 @@ export function SpatialDeliverableCard({
             lanShared={Boolean(artifactSession.lanState?.shared)}
             onOpenLanShare={() => artifactSession.setLanDialogOpen(true)}
             previewUrl={effectiveHtmlIframeUrl}
+            pinned={Boolean(artifactSession.detail?.artifact.pinned)}
+            onTogglePin={() => {
+              const nextPinned = !artifactSession.detail?.artifact.pinned;
+              patchArtifactPinnedLocally(resolvedArtifactId, nextPinned);
+              void patchArtifactMeta(resolvedArtifactId, { pinned: nextPinned }).then((res) => {
+                if (res.ok) {
+                  void artifactSession.refreshDetail();
+                  notifyArtifactsChanged();
+                } else {
+                  patchArtifactPinnedLocally(resolvedArtifactId, !nextPinned);
+                }
+              });
+            }}
+            onDelete={() => {
+              void deleteArtifactById(resolvedArtifactId).then((ok) => {
+                if (ok) {
+                  removeArtifactLocally(resolvedArtifactId);
+                  notifyArtifactsChanged();
+                  onDismiss();
+                }
+              });
+            }}
           />
         </Suspense>
       ) : null}
@@ -942,7 +971,7 @@ export function SpatialDeliverableCard({
         </span>
       ) : null}
 
-      {hasExportableContent ? renderOverflowMenu() : null}
+      {!resolvedArtifactId && hasExportableContent ? renderOverflowMenu() : null}
 
       <ChromeButton
         type="button"
@@ -1070,6 +1099,28 @@ export function SpatialDeliverableCard({
                 lanShared={Boolean(artifactSession.lanState?.shared)}
                 onOpenLanShare={() => artifactSession.setLanDialogOpen(true)}
                 previewUrl={effectiveHtmlIframeUrl}
+                pinned={Boolean(artifactSession.detail?.artifact.pinned)}
+                onTogglePin={() => {
+                  const nextPinned = !artifactSession.detail?.artifact.pinned;
+                  patchArtifactPinnedLocally(resolvedArtifactId, nextPinned);
+                  void patchArtifactMeta(resolvedArtifactId, { pinned: nextPinned }).then((res) => {
+                    if (res.ok) {
+                      void artifactSession.refreshDetail();
+                      notifyArtifactsChanged();
+                    } else {
+                      patchArtifactPinnedLocally(resolvedArtifactId, !nextPinned);
+                    }
+                  });
+                }}
+                onDelete={() => {
+                  void deleteArtifactById(resolvedArtifactId).then((ok) => {
+                    if (ok) {
+                      removeArtifactLocally(resolvedArtifactId);
+                      notifyArtifactsChanged();
+                      onDismiss();
+                    }
+                  });
+                }}
                 compact
               />
             </Suspense>
@@ -1092,7 +1143,7 @@ export function SpatialDeliverableCard({
               </span>
             </span>
           ) : null}
-          {hasExportableContent ? renderOverflowMenu() : null}
+          {!resolvedArtifactId && hasExportableContent ? renderOverflowMenu() : null}
           {onToggleWide ? (
             <ChromeButton
               type="button"

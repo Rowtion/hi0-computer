@@ -61,6 +61,7 @@ import type {
 import {
   makeSpatialDeliverableCardId,
   useLiveCanvasActivity,
+  useSpatialDeliverableFocusRequest,
   type SpatialDeliverableItem,
 } from '../managed-agent/spatial-deliverable-store';
 import {
@@ -616,6 +617,8 @@ export function Hi0BrowserWindow({
     height: number;
   } | null>(null);
   const liveCanvasActivity = useLiveCanvasActivity();
+  const deliverableFocusRequest = useSpatialDeliverableFocusRequest();
+  const lastAppliedDeliverableFocusSeqRef = useRef<number>(0);
 
   const effectiveDeliverables = useMemo<readonly SpatialDeliverableItem[]>(() => {
     if (spatialDeliverables && spatialDeliverables.length > 0) return spatialDeliverables;
@@ -1067,6 +1070,17 @@ export function Hi0BrowserWindow({
     },
     [canvasCardIds, focusStripCardById, focusedStripCardId],
   );
+
+  useEffect(() => {
+    if (!deliverableFocusRequest) return;
+    if (deliverableFocusRequest.seq === lastAppliedDeliverableFocusSeqRef.current) return;
+    const matched = effectiveDeliverables.find(
+      (d) => d.outputId === deliverableFocusRequest.outputId,
+    );
+    if (!matched) return;
+    lastAppliedDeliverableFocusSeqRef.current = deliverableFocusRequest.seq;
+    focusStripCardById(makeSpatialDeliverableCardId(matched.outputId));
+  }, [deliverableFocusRequest, effectiveDeliverables, focusStripCardById]);
 
   const resolveAdjacentRemainingCardId = useCallback(
     (closingCardId: string): string | null => {

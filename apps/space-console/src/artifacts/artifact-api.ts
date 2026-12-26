@@ -1,8 +1,6 @@
 import { appendViewerTokenToUrl, hubFetch } from '../lib/hub-auth';
 export { extractArtifactIdFromPreviewUrl } from './artifact-url-helpers';
 
-const ARTIFACT_QUICKLOOK_PREFIX = 'artifact:';
-
 export interface ArtifactVersionSummary {
   n: number;
   createdAt: number;
@@ -10,29 +8,6 @@ export interface ArtifactVersionSummary {
   label?: string;
   files: string[];
   capabilities?: Record<string, unknown>;
-}
-
-export interface ArtifactListItem {
-  id: string;
-  title: string;
-  description?: string;
-  icon?: string;
-  folder?: string;
-  pinned?: boolean;
-  archived?: boolean;
-  createdAt: number;
-  updatedAt: number;
-  versions: ArtifactVersionSummary[];
-  latestVersion: number;
-  capabilities: string[];
-  previewUrl: string | null;
-  dbDocs: number;
-  dbBytes: number;
-  assetFiles: number;
-  assetBytes: number;
-  openComments: number;
-  lanShared: boolean;
-  lanUrl: string | null;
 }
 
 export interface ArtifactDetailResponse {
@@ -162,20 +137,6 @@ export function buildArtifactVersionPreviewUrl(
   }
 }
 
-export function isArtifactQuickLookPath(rawPath: string | null | undefined): boolean {
-  return typeof rawPath === 'string' && rawPath.startsWith(ARTIFACT_QUICKLOOK_PREFIX);
-}
-
-export function parseArtifactQuickLookPath(rawPath: string | null | undefined): string | null {
-  if (!isArtifactQuickLookPath(rawPath)) return null;
-  const id = rawPath!.slice(ARTIFACT_QUICKLOOK_PREFIX.length).trim();
-  return id || null;
-}
-
-export function makeArtifactQuickLookPath(artifactId: string): string {
-  return `${ARTIFACT_QUICKLOOK_PREFIX}${artifactId}`;
-}
-
 export function getCurrentConsoleTheme(): 'light' | 'dark' {
   if (typeof document === 'undefined') return 'dark';
   const attr = document.documentElement.getAttribute('data-theme');
@@ -206,23 +167,6 @@ export function postAnnotateModeToArtifactIframe(iframe: HTMLIFrameElement | nul
   }
 }
 
-export async function listArtifacts(query?: string): Promise<{
-  artifacts: ArtifactListItem[];
-}> {
-  const qs = query?.trim() ? `?query=${encodeURIComponent(query.trim())}` : '';
-  const res = await hubFetch(`/api/artifacts${qs}`);
-  const body = (await res.json().catch(() => null)) as {
-    ok?: boolean;
-    artifacts?: ArtifactListItem[];
-  } | null;
-  if (!res.ok || !body?.ok) {
-    return { artifacts: [] };
-  }
-  return {
-    artifacts: Array.isArray(body.artifacts) ? body.artifacts : [],
-  };
-}
-
 export async function getArtifactDetail(
   id: string,
   version?: number,
@@ -234,25 +178,35 @@ export async function getArtifactDetail(
   return body;
 }
 
+export async function patchArtifactMeta(
+  id: string,
+  patch: {
+    title?: string;
+    description?: string;
+    icon?: string;
+    folder?: string | null;
+    pinned?: boolean;
+    archived?: boolean;
+  },
+): Promise<{ ok: boolean; pinned?: boolean }> {
+  const res = await hubFetch(`/api/artifacts/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  });
+  const body = (await res.json().catch(() => null)) as {
+    ok?: boolean;
+    artifact?: { pinned?: boolean };
+  } | null;
+  return res.ok && body?.ok ? { ok: true, pinned: body.artifact?.pinned } : { ok: false };
+}
+
 export async function deleteArtifactById(id: string): Promise<boolean> {
   const res = await hubFetch(`/api/artifacts/${encodeURIComponent(id)}`, {
     method: 'DELETE',
   });
   const body = (await res.json().catch(() => null)) as { ok?: boolean } | null;
   return Boolean(res.ok && body?.ok);
-}
-
-export async function duplicateArtifactById(id: string): Promise<{ ok: boolean; id?: string }> {
-  const res = await hubFetch(`/api/artifacts/${encodeURIComponent(id)}/duplicate`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({}),
-  });
-  const body = (await res.json().catch(() => null)) as {
-    ok?: boolean;
-    artifact?: { id: string };
-  } | null;
-  return body?.ok ? { ok: true, id: body.artifact?.id } : { ok: false };
 }
 
 export async function fetchArtifactSources(

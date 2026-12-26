@@ -71,6 +71,11 @@
   "artifact.menu.viewport": "视口宽度",
   "artifact.menu.inspect": "检视器",
   "artifact.menu.export": "导出",
+  "artifact.menu.manage": "管理",
+  "artifact.pinToLauncher": "固定到启动台",
+  "artifact.unpinFromLauncher": "从启动台取消固定",
+  "artifact.pinnedToLauncher": "已固定到启动台",
+  "artifact.deleteArtifact": "删除作品",
   "artifact.notFound": "未找到该作品。",
   "artifact.loading": "正在加载作品…"
 }

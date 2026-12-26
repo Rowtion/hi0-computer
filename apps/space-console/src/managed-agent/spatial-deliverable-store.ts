@@ -104,6 +104,72 @@ const IDLE_LIVE_ACTIVITY: LiveCanvasActivityState = {
 let activeDeliverables: readonly SpatialDeliverableItem[] = [];
 let lastStashedDeliverable: SpatialDeliverableItem | null = null;
 let stashPulseSeq = 0;
+let focusRequestSeq = 0;
+let lastFocusRequest: { outputId: string; seq: number } | null = null;
+const focusListeners = new Set<() => void>();
+
+function emitFocusRequest(): void {
+  for (const listener of focusListeners) {
+    listener();
+  }
+}
+
+function requestFocusSpatialDeliverable(outputId: string): void {
+  const clean = outputId.trim();
+  if (!clean) return;
+  focusRequestSeq += 1;
+  lastFocusRequest = { outputId: clean, seq: focusRequestSeq };
+  emitFocusRequest();
+}
+
+export function getSpatialDeliverableFocusRequest(): { outputId: string; seq: number } | null {
+  return lastFocusRequest;
+}
+
+export function useSpatialDeliverableFocusRequest(): { outputId: string; seq: number } | null {
+  return useSyncExternalStore(
+    (listener) => {
+      focusListeners.add(listener);
+      return () => {
+        focusListeners.delete(listener);
+      };
+    },
+    getSpatialDeliverableFocusRequest,
+    getSpatialDeliverableFocusRequest,
+  );
+}
+
+/**
+ * Opens (or brings to focus) a persisted Hi0 Artifact directly as a first-class interactive window
+ * on the Niri Spatial Stage instead of trapping it inside a static QuickLook file modal.
+ */
+export function openArtifactOnStage(input: {
+  artifactId: string;
+  title: string;
+  previewUrl: string;
+  version?: number;
+  sessionId?: string | null;
+}): SpatialDeliverableItem | null {
+  const cleanId = input.artifactId.trim();
+  const cleanUrl = input.previewUrl.trim();
+  if (!cleanId || !cleanUrl) return null;
+  const outputId = `art_${cleanId}`;
+  dismissedOutputIds.delete(outputId);
+  const item = upsertSpatialDeliverableFromLiveOutput({
+    outputId,
+    kind: 'html',
+    title: input.title.trim() || cleanId,
+    previewUrl: cleanUrl,
+    artifactId: cleanId,
+    ...(typeof input.version === 'number' && input.version > 0
+      ? { artifactVersion: input.version }
+      : {}),
+    final: true,
+    sessionId: input.sessionId ?? null,
+  });
+  requestFocusSpatialDeliverable(outputId);
+  return item;
+}
 let cachedStageSources: readonly LiveVoiceStageSource[] = [];
 let liveCanvasActivity: LiveCanvasActivityState = IDLE_LIVE_ACTIVITY;
 const dismissedOutputIds = new Set<string>();
@@ -919,7 +985,10 @@ export function resetSpatialDeliverableForTest(): void {
   liveCanvasActivity = IDLE_LIVE_ACTIVITY;
   dismissedOutputIds.clear();
   stashPulseSeq = 0;
+  focusRequestSeq = 0;
+  lastFocusRequest = null;
   updateStashedSnapshot(null, false);
+  emitFocusRequest();
   emitActivityChange();
   emitChange();
 }

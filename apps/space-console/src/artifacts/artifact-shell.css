@@ -24,6 +24,27 @@
   background: var(--hi0-control-hover);
 }
 
+.hi0-art-version-pill {
+  display: inline-flex;
+  align-items: center;
+  height: var(--hi0-control-h-sm);
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--hi0-border-subtle);
+  background: var(--hi0-control);
+  color: var(--hi0-ink-secondary);
+  font-family: var(--font-mono);
+  font-size: var(--text-caption);
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.hi0-art-version-pill:hover {
+  background: var(--hi0-control-hover);
+  color: var(--hi0-ink-strong);
+}
+
 .hi0-art-icon-btn {
   display: inline-flex;
   align-items: center;
@@ -659,6 +680,15 @@
   border: 0;
   display: block;
   background: var(--hi0-canvas);
+}
+
+.hi0-art-menu-item--danger {
+  color: var(--hi0-danger);
+}
+
+.hi0-art-menu-item--danger:hover {
+  background: var(--hi0-danger-soft);
+  color: var(--hi0-danger);
 }
 
 .hi0-art-viewer__empty {

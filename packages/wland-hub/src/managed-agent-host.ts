@@ -783,7 +783,7 @@ export interface ManagedAgentHost {
 const HI0_PRESENT_SCHEMA: McpToolSchemaDescriptor = {
   name: 'hi0_present',
   description:
-    'Publish one or more final user-facing deliverables from /workspace (or linked /projects/<name>) into Hi0 Outputs Board and directly showcase HTML reports (supporting relative ./figure.png sibling images & inline JS/SVG/Canvas) or featured plots as a live window on Hi0’s Spatial Canvas.',
+    'Publish one or more static file deliverables from /workspace (or linked /projects/<name>) into Hi0 Outputs (PNG/JPG plots, Markdown reports, CSV/XLSX datasets, PDFs). For interactive web pages, dashboards, charts, rich visual reports, or tools, use `hi0_artifact_publish` + `hi0_artifact_check` instead so they launch as versioned interactive Spatial Stage windows.',
   inputSchema: {
     type: 'object',
     properties: {

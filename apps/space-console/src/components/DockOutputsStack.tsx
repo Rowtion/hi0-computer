@@ -9,7 +9,12 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import { AnimatePresence, m, useReducedMotion } from 'motion/react';
+import { Layers } from 'lucide-react';
 import type { LiveWorkspaceOutput } from '../types/activity';
+import {
+  buildAuthenticatedArtifactThumbUrl,
+  useArtifactsList,
+} from '../artifacts/artifacts-list-store';
 import { useI18n } from '../i18n';
 import { buildOutputThumbUrl, isImageOutputItem } from '../lib/outputs-model';
 import { OutputFileIcon } from './OutputFileIcon';
@@ -120,8 +125,52 @@ export function DockOutputsStack({
   const [suppressExit, setSuppressExit] = useState(false);
   const [peekAnchor, setPeekAnchor] = useState<{ left: number; top: number } | null>(null);
 
-  const topImage = useMemo(() => outputs.find((item) => isImageOutputItem(item)) ?? null, [outputs]);
-  const peekItems = useMemo(() => outputs.slice(0, 3), [outputs]);
+  const artifacts = useArtifactsList();
+
+  const mergedPeekItems = useMemo(() => {
+    type DockPeekItem = {
+      key: string;
+      name: string;
+      mtimeMs: number;
+      isDirectory: boolean;
+      thumbSrc: string | null;
+      isArtifact: boolean;
+    };
+    const combined: DockPeekItem[] = [];
+    for (const art of artifacts) {
+      if (art.archived) continue;
+      combined.push({
+        key: `artifact:${art.id}`,
+        name: `${art.title || art.id}.html`,
+        mtimeMs: art.updatedAt || art.createdAt,
+        isDirectory: false,
+        thumbSrc: buildAuthenticatedArtifactThumbUrl(art),
+        isArtifact: true,
+      });
+    }
+    for (const item of outputs) {
+      if (item.isDirectory) continue;
+      const isImg = isImageOutputItem(item);
+      combined.push({
+        key: item.path,
+        name: item.name,
+        mtimeMs: item.mtimeMs || item.createdAtMs || 0,
+        isDirectory: false,
+        thumbSrc: isImg
+          ? buildOutputThumbUrl(item.previewPath || item.path, item.mtimeMs, 160)
+          : null,
+        isArtifact: false,
+      });
+    }
+    combined.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    return combined;
+  }, [artifacts, outputs]);
+
+  const topThumbUrl = useMemo(
+    () => mergedPeekItems.find((item) => Boolean(item.thumbSrc))?.thumbSrc ?? null,
+    [mergedPeekItems],
+  );
+  const peekItems = useMemo(() => mergedPeekItems.slice(0, 3), [mergedPeekItems]);
   const isDockHidden = dockHidden || dockDomHidden;
   const peekEnabled = !isDockHidden && !windowOpen && peekItems.length > 0 && !reducedMotion;
 
@@ -226,7 +275,6 @@ export function DockOutputsStack({
                 style={{ left: peekAnchor.left, top: peekAnchor.top }}
               >
                 {peekItems.map((item, idx) => {
-                  const isImg = isImageOutputItem(item);
                   const count = peekItems.length;
                   const offset = count === 1 ? 0 : idx - (count - 1) / 2;
                   const targetX = offset * 15;
@@ -234,7 +282,7 @@ export function DockOutputsStack({
                   const targetRot = offset * 10;
                   return (
                     <m.span
-                      key={item.path}
+                      key={item.key}
                       className="hi0-dock-stack-peek__card"
                       initial={{ opacity: 0, x: 0, y: 6, scale: 0.72, rotate: 0 }}
                       animate={{ opacity: 1, x: targetX, y: targetY, scale: 1, rotate: targetRot }}
@@ -246,13 +294,20 @@ export function DockOutputsStack({
                         delay: idx * 0.025,
                       }}
                     >
-                      {isImg ? (
+                      {item.thumbSrc ? (
                         <OutputThumbnail
-                          src={buildOutputThumbUrl(item.previewPath || item.path, item.mtimeMs, 160)}
+                          src={item.thumbSrc}
                           name={item.name}
                           isDirectory={item.isDirectory}
+                          fallbackIcon={
+                            item.isArtifact ? (
+                              <Layers size={18} strokeWidth={1.7} aria-hidden="true" />
+                            ) : undefined
+                          }
                           iconSize={18}
                         />
+                      ) : item.isArtifact ? (
+                        <Layers size={18} strokeWidth={1.7} aria-hidden="true" />
                       ) : (
                         <OutputFileIcon name={item.name} isDirectory={item.isDirectory} size={18} />
                       )}
@@ -298,14 +353,7 @@ export function DockOutputsStack({
         aria-expanded={windowOpen}
         onClick={onToggleOutputs}
       >
-        <DockOutputsSculptedIcon
-          size={26}
-          thumbUrl={
-            topImage
-              ? buildOutputThumbUrl(topImage.previewPath || topImage.path, topImage.mtimeMs, 160)
-              : null
-          }
-        />
+        <DockOutputsSculptedIcon size={26} thumbUrl={topThumbUrl} />
         <span className="hi0-dock__dot" data-open={windowOpen} aria-hidden="true" />
         {unseenCount > 0 ? (
           <StatusBadge

@@ -12,9 +12,12 @@ import {
   MessageSquare,
   Monitor,
   MoreHorizontal,
+  Pin,
+  PinOff,
   Share2,
   Smartphone,
   Tablet,
+  Trash2,
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { useI18n, useI18nNamespace } from '../i18n';
@@ -44,6 +47,9 @@ export interface ArtifactToolbarExtrasProps {
   lanShared?: boolean;
   onOpenLanShare: () => void;
   previewUrl?: string | null;
+  pinned?: boolean;
+  onTogglePin?: () => void;
+  onDelete?: () => void;
   compact?: boolean;
   hideAnnotate?: boolean;
   menuAlign?: 'left' | 'right';
@@ -64,6 +70,9 @@ export function ArtifactToolbarExtras({
   lanShared = false,
   onOpenLanShare,
   previewUrl,
+  pinned = false,
+  onTogglePin,
+  onDelete,
   compact = false,
   hideAnnotate = false,
   menuAlign = 'right',
@@ -74,6 +83,7 @@ export function ArtifactToolbarExtras({
   const { copied: linkCopied, copy: copyLink } = useCopyFeedback(1600);
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const latestVersion = versions[versions.length - 1]?.n ?? 1;
+  const activeVersion = selectedVersion ?? latestVersion;
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -118,6 +128,17 @@ export function ArtifactToolbarExtras({
       onPointerDown={(ev) => ev.stopPropagation()}
       onClick={(ev) => ev.stopPropagation()}
     >
+      {versions.length > 1 ? (
+        <ChromeButton
+          className="hi0-art-version-pill tabular-nums"
+          title={t('artifact.versions')}
+          aria-label={`${t('artifact.versions')} v${activeVersion}`}
+          onClick={() => setMenuOpen((v) => !v)}
+        >
+          <span>{t('artifact.versionLabel', { version: activeVersion })}</span>
+        </ChromeButton>
+      ) : null}
+
       {!hideAnnotate ? (
         <ToggleButton
           pressed={annotateMode}
@@ -335,6 +356,50 @@ export function ArtifactToolbarExtras({
                 <span>{t('artifact.exportZip')}</span>
               </a>
             </div>
+
+            {onTogglePin || onDelete ? (
+              <>
+                <div className="hi0-art-menu-divider" />
+                <div className="hi0-art-menu-section">
+                  <div className="hi0-art-menu-label">{t('artifact.menu.manage')}</div>
+                  {onTogglePin ? (
+                    <ChromeButton
+                      role="menuitem"
+                      className="hi0-art-menu-item"
+                      data-active={pinned ? 'true' : 'false'}
+                      data-action="artifact-toggle-pin"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        onTogglePin();
+                      }}
+                    >
+                      {pinned ? (
+                        <PinOff size={14} aria-hidden="true" />
+                      ) : (
+                        <Pin size={14} aria-hidden="true" />
+                      )}
+                      <span>
+                        {pinned ? t('artifact.unpinFromLauncher') : t('artifact.pinToLauncher')}
+                      </span>
+                    </ChromeButton>
+                  ) : null}
+                  {onDelete ? (
+                    <ChromeButton
+                      role="menuitem"
+                      className="hi0-art-menu-item hi0-art-menu-item--danger"
+                      data-action="artifact-delete"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        onDelete();
+                      }}
+                    >
+                      <Trash2 size={14} aria-hidden="true" />
+                      <span>{t('artifact.deleteArtifact')}</span>
+                    </ChromeButton>
+                  ) : null}
+                </div>
+              </>
+            ) : null}
           </div>
         ) : null}
       </div>

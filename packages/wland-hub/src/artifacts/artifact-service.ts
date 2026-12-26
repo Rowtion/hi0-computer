@@ -79,6 +79,7 @@ export class ArtifactService {
   readonly lanShare: ArtifactLanShareManager;
   readonly http: ArtifactHttpController;
   private readonly options: ArtifactServiceOptions;
+  private readonly pendingThumbnails = new Map<string, Promise<{ data: Buffer; mtimeMs: number } | null>>();
 
   constructor(options: ArtifactServiceOptions) {
     this.options = options;
@@ -177,6 +178,51 @@ export class ArtifactService {
       },
       options,
     );
+  }
+
+  canCaptureThumbnail(): boolean {
+    return Boolean(this.options.inspectOffscreenPageUrl && this.options.getPreviewOrigin());
+  }
+
+  async ensureThumbnail(id: string): Promise<{ data: Buffer; mtimeMs: number } | null> {
+    const existing = this.store.readThumbnail(id);
+    if (existing) return existing;
+    if (!this.options.inspectOffscreenPageUrl) return null;
+    const meta = this.store.get(id);
+    if (!meta) return null;
+    const previewUrl = this.getPreviewUrl(id);
+    if (!previewUrl) return null;
+
+    const latestN = this.store.getLatestVersion(meta)?.n ?? 1;
+    const inflightKey = `${id}@${latestN}`;
+    const inflight = this.pendingThumbnails.get(inflightKey);
+    if (inflight) return inflight;
+
+    const task = (async () => {
+      try {
+        const res = await this.options.inspectOffscreenPageUrl!(previewUrl, {
+          width: 1200,
+          height: 780,
+          theme: this.options.getTheme(),
+          captureScreenshot: true,
+          actions: [{ type: 'wait', ms: 1200 }],
+          timeoutMs: 12_000,
+        });
+        const b64 = res?.screenshotBase64;
+        if (!b64) return null;
+        const data = Buffer.from(b64, 'base64');
+        if (data.byteLength === 0) return null;
+        this.store.writeThumbnail(id, data);
+        return { data, mtimeMs: Date.now() };
+      } catch {
+        return null;
+      } finally {
+        this.pendingThumbnails.delete(inflightKey);
+      }
+    })();
+
+    this.pendingThumbnails.set(inflightKey, task);
+    return task;
   }
 
   exportZip(id: string, versionNum?: number): { filename: string; buffer: Buffer } {
