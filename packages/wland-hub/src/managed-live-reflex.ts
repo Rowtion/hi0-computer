@@ -45,6 +45,8 @@ export interface LiveReflexHostBrowserLike {
   isEnabled(): boolean;
   isRunning(): boolean;
   getActiveTabId?(): string | null;
+  getActiveTabUrl?(): string | null;
+  getViewport?(): { width: number; height: number; dpr: number } | null;
   shouldPreferForDesktopScreenshot?(visibleWaylandWindowCount: number): boolean;
   markWaylandActive?(): void;
   launchApp(app: string, args?: string[]): Promise<LaunchAppResult | null>;

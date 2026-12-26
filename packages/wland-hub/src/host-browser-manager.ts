@@ -1398,6 +1398,15 @@ export class HostBrowserManager {
     );
   }
 
+  getViewport(): HostBrowserViewport {
+    return { ...this.viewport };
+  }
+
+  getActiveTabUrl(): string | null {
+    if (!this.isRunning() || !this.activeTabId) return null;
+    return this.tabs.get(this.activeTabId)?.url ?? null;
+  }
+
   getStatus(): HostBrowserStatus {
     const bin = this.resolveBinary();
     const cftSnap = this.cftInstaller ? this.cftInstaller.getSnapshot() : undefined;
