@@ -427,3 +427,72 @@ public func resolveExternalHubSetting(
         nil
     )
 }
+
+public struct TitlebarRect: Equatable, Sendable {
+    public let x: Double
+    public let y: Double
+    public let width: Double
+    public let height: Double
+
+    public init(x: Double, y: Double, width: Double, height: Double) {
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+    }
+
+    public func contains(x px: Double, y py: Double) -> Bool {
+        guard width > 0, height > 0 else { return false }
+        return px >= x && px < (x + width) && py >= y && py < (y + height)
+    }
+}
+
+public enum TitlebarHitTest {
+    public static let dragStripHeight: Double = 36.0
+    public static let macTrafficLightInset: Double = 78.0
+    public static let maxExclusionRects: Int = 64
+
+    public static func shouldInterceptDrag(
+        xFromLeft: Double,
+        yFromTop: Double,
+        windowWidth: Double,
+        isFullScreen: Bool,
+        exclusionRects: [TitlebarRect]
+    ) -> Bool {
+        guard !isFullScreen else { return false }
+        guard xFromLeft.isFinite, yFromTop.isFinite, windowWidth.isFinite, windowWidth > 0 else {
+            return false
+        }
+        guard yFromTop >= 0, yFromTop < dragStripHeight else { return false }
+        guard xFromLeft >= macTrafficLightInset, xFromLeft < windowWidth else { return false }
+        return !exclusionRects.contains { $0.contains(x: xFromLeft, y: yFromTop) }
+    }
+
+    public static func parseExclusionRects(from raw: Any) -> [TitlebarRect] {
+        guard let items = raw as? [[String: Any]] else { return [] }
+        var parsed: [TitlebarRect] = []
+        parsed.reserveCapacity(min(items.count, maxExclusionRects))
+
+        func extractDouble(_ value: Any?) -> Double? {
+            guard let value, !(value is Bool) else { return nil }
+            if let d = value as? Double { return d }
+            if let n = value as? NSNumber { return n.doubleValue }
+            return nil
+        }
+
+        for item in items {
+            if parsed.count >= maxExclusionRects { break }
+            guard let x = extractDouble(item["x"]),
+                  let y = extractDouble(item["y"]),
+                  let width = extractDouble(item["width"]),
+                  let height = extractDouble(item["height"]),
+                  x.isFinite, y.isFinite, width.isFinite, height.isFinite,
+                  width > 0, height > 0 else {
+                continue
+            }
+            parsed.append(TitlebarRect(x: x, y: y, width: width, height: height))
+        }
+        return parsed
+    }
+}
+

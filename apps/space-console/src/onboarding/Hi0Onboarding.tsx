@@ -2373,10 +2373,11 @@ export function Hi0Onboarding({
         className="hi0-os-ob__drag-strip"
         aria-hidden="true"
         onMouseDown={(ev) => {
-          if (ev.button !== 0) return;
+          if (ev.button !== 0 || window.hi0Native?.nativeTitlebarDrag) return;
           window.hi0Native?.startWindowDrag?.();
         }}
         onDoubleClick={() => {
+          if (window.hi0Native?.nativeTitlebarDrag) return;
           window.hi0Native?.toggleWindowZoom?.();
         }}
       />

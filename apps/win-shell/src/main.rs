@@ -44,10 +44,12 @@ use crate::runtime::{
 use crate::win32::{
     apply_window_chrome, get_monitor_work_area, install_end_session_handler,
     request_window_attention, set_window_dark_mode, show_window_no_activate,
+    sync_webview_child_nchittest_subclasses,
 };
 use crate::win32::{
     detect_system_dark_mode, detect_system_locale, show_error_yes_no_dialog, EndSessionReason,
-    JobObjectGuard, MonitorWorkArea, SingleInstanceGuard,
+    JobObjectGuard, MonitorWorkArea, SingleInstanceGuard, TitlebarExclusionRect,
+    TitlebarHitTestState,
 };
 
 const WINDOW_TITLE: &str = "Hi0 Computer";
@@ -485,6 +487,8 @@ fn should_show_window_on_launch(
 enum IpcMessage {
     #[serde(rename = "drag")]
     Drag,
+    #[serde(rename = "setTitlebarExclusions")]
+    SetTitlebarExclusions { rects: Vec<TitlebarExclusionRect> },
     #[serde(rename = "zoom")]
     Zoom,
     #[serde(rename = "minimize")]
@@ -513,7 +517,13 @@ impl IpcMessage {
     fn is_allowed_on_shell_surface(&self) -> bool {
         matches!(
             self,
-            Self::Drag | Self::Zoom | Self::Minimize | Self::Close | Self::Retry | Self::Log { .. }
+            Self::Drag
+                | Self::SetTitlebarExclusions { .. }
+                | Self::Zoom
+                | Self::Minimize
+                | Self::Close
+                | Self::Retry
+                | Self::Log { .. }
         )
     }
 }
@@ -545,8 +555,14 @@ const NATIVE_BRIDGE_INIT_SCRIPT: &str = r#"
   window.hi0Native = {
     isDesktopShell: true,
     platform: 'windows',
+    nativeTitlebarDrag: true,
     secretStorageBackend: 'windows-dpapi',
     startWindowDrag: function() { post({ type: 'drag' }); },
+    setTitlebarExclusionRects: function(rects) {
+      if (Array.isArray(rects)) {
+        post({ type: 'setTitlebarExclusions', rects: rects });
+      }
+    },
     toggleWindowZoom: function() { post({ type: 'zoom' }); },
     minimizeWindow: function() { post({ type: 'minimize' }); },
     closeWindow: function() { post({ type: 'close' }); },
@@ -955,15 +971,6 @@ const FRAMELESS_TOPBAR_SCRIPT: &str = r#"
           window.ipc.postMessage(JSON.stringify({ type: type }));
         }
       } catch (_) {}
-    }
-    var bar = document.getElementById('hi0-shell-topbar');
-    if (bar) {
-      bar.addEventListener('mousedown', function(e) {
-        if (e.button === 0 && !e.target.closest('button')) send('drag');
-      });
-      bar.addEventListener('dblclick', function(e) {
-        if (!e.target.closest('button')) send('zoom');
-      });
     }
     var minBtn = document.getElementById('hi0-win-min');
     if (minBtn) minBtn.addEventListener('click', function() { send('minimize'); });
@@ -2184,6 +2191,7 @@ struct WebViewFactory {
     proxy: EventLoopProxy<UserEvent>,
     hub_state: Arc<Mutex<HubState>>,
     terminating: Arc<AtomicBool>,
+    titlebar_state: Arc<TitlebarHitTestState>,
 }
 
 impl WebViewFactory {
@@ -2191,12 +2199,14 @@ impl WebViewFactory {
         proxy: EventLoopProxy<UserEvent>,
         hub_state: Arc<Mutex<HubState>>,
         terminating: Arc<AtomicBool>,
+        titlebar_state: Arc<TitlebarHitTestState>,
     ) -> Self {
         Self {
             web_context: WebContext::new(Some(webview_data_dir())),
             proxy,
             hub_state,
             terminating,
+            titlebar_state,
         }
     }
 
@@ -2207,9 +2217,11 @@ impl WebViewFactory {
         initial_html: Option<&str>,
         initial_url: Option<&str>,
     ) -> Result<wry::WebView, wry::Error> {
+        self.titlebar_state.clear_exclusions();
         let ipc_proxy = self.proxy.clone();
         let ipc_hub_state = Arc::clone(&self.hub_state);
         let nav_hub_state = Arc::clone(&self.hub_state);
+        let nav_titlebar_state = Arc::clone(&self.titlebar_state);
         let popup_hub_state = Arc::clone(&self.hub_state);
 
         let mut builder = WebViewBuilder::new_with_web_context(&mut self.web_context)
@@ -2231,7 +2243,10 @@ impl WebViewFactory {
                     policy
                 };
                 match policy {
-                    MainFrameNavPolicy::Allow => true,
+                    MainFrameNavPolicy::Allow => {
+                        nav_titlebar_state.clear_exclusions();
+                        true
+                    }
                     MainFrameNavPolicy::OpenExternal => {
                         open_url_in_browser(&uri);
                         false
@@ -2285,6 +2300,8 @@ impl WebViewFactory {
         let webview = builder.build(window)?;
         attach_webview2_crash_handler(&webview, self.proxy.clone(), Arc::clone(&self.terminating));
         attach_webview2_permission_handler(&webview, Arc::clone(&self.hub_state));
+        #[cfg(windows)]
+        sync_webview_child_nchittest_subclasses(window.hwnd(), &self.titlebar_state);
         Ok(webview)
     }
 }
@@ -2451,11 +2468,13 @@ fn main() {
         window.set_outer_position(bounds.outer_position);
     }
 
+    let titlebar_state = Arc::new(TitlebarHitTestState::new(window.scale_factor()));
+
     #[cfg(windows)]
     {
         apply_window_chrome(window.hwnd(), initial_is_dark);
         let end_session_proxy = proxy.clone();
-        if !install_end_session_handler(window.hwnd(), move |reason| {
+        if !install_end_session_handler(window.hwnd(), Arc::clone(&titlebar_state), move |reason| {
             let _ = end_session_proxy.send_event(UserEvent::EndSession(reason));
         }) {
             log_shell("warning: failed to install Win32 WM_ENDSESSION subclass handler");
@@ -2470,6 +2489,7 @@ fn main() {
         proxy.clone(),
         Arc::clone(&hub_state),
         Arc::clone(&terminating),
+        Arc::clone(&titlebar_state),
     );
     let initial_boot = boot_html(initial_locale, initial_is_dark);
     let mut webview: Option<wry::WebView> =
@@ -2690,6 +2710,8 @@ fn main() {
                 event: WindowEvent::Resized(_),
                 ..
             } => {
+                titlebar_state.set_scale_factor(window.scale_factor());
+                titlebar_state.set_fullscreen(window.fullscreen().is_some());
                 let loc = *locale_ref.lock().unwrap();
                 let s = ShellStrings::for_locale(loc);
                 item_toggle.set_text(if should_label_hide(is_window_visible, window.is_minimized()) {
@@ -2697,6 +2719,12 @@ fn main() {
                 } else {
                     s.open_space
                 });
+            }
+            Event::WindowEvent {
+                event: WindowEvent::ScaleFactorChanged { scale_factor, .. },
+                ..
+            } => {
+                titlebar_state.set_scale_factor(scale_factor);
             }
             Event::WindowEvent {
                 event: WindowEvent::ThemeChanged(new_theme),
@@ -3161,6 +3189,11 @@ fn main() {
                 UserEvent::Ipc(msg) => match msg {
                     IpcMessage::Drag => {
                         let _ = window.drag_window();
+                    }
+                    IpcMessage::SetTitlebarExclusions { rects } => {
+                        titlebar_state.set_exclusions(rects);
+                        #[cfg(windows)]
+                        sync_webview_child_nchittest_subclasses(window.hwnd(), &titlebar_state);
                     }
                     IpcMessage::Zoom => {
                         window.set_maximized(!window.is_maximized());
@@ -5478,5 +5511,172 @@ mod tests {
         assert_eq!(data_ok.as_deref(), Some(b"AIzaSyValid".as_slice()));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn native_titlebar_hit_test_scales_with_dpi_and_respects_caption_and_exclusions() {
+        use crate::win32::{
+            sanitize_titlebar_exclusions, should_hit_test_titlebar_drag_physical,
+            unpack_nchittest_screen_point, TitlebarExclusionRect,
+        };
+
+        // 100% DPI (1.0x): 1200x800 client, drag strip y in [0, 36), x in [0, 1062)
+        let exclusions = sanitize_titlebar_exclusions(vec![
+            TitlebarExclusionRect {
+                x: 880.0,
+                y: 4.0,
+                width: 140.0,
+                height: 28.0,
+            },
+            // Invalid rects must be filtered out
+            TitlebarExclusionRect {
+                x: 10.0,
+                y: 0.0,
+                width: 0.0,
+                height: 20.0,
+            },
+            TitlebarExclusionRect {
+                x: f64::NAN,
+                y: 0.0,
+                width: 40.0,
+                height: 20.0,
+            },
+        ]);
+        assert_eq!(exclusions.len(), 1);
+
+        assert!(should_hit_test_titlebar_drag_physical(
+            200,
+            18,
+            1200,
+            800,
+            1.0,
+            false,
+            &exclusions
+        ));
+        // Below 36px strip
+        assert!(!should_hit_test_titlebar_drag_physical(
+            200,
+            36,
+            1200,
+            800,
+            1.0,
+            false,
+            &exclusions
+        ));
+        // Inside right-hand 138px Windows caption controls (x >= 1062)
+        assert!(!should_hit_test_titlebar_drag_physical(
+            1062,
+            18,
+            1200,
+            800,
+            1.0,
+            false,
+            &exclusions
+        ));
+        assert!(should_hit_test_titlebar_drag_physical(
+            1061,
+            18,
+            1200,
+            800,
+            1.0,
+            false,
+            &exclusions
+        ));
+        // Inside exclusion rect (880..1020, 4..32)
+        assert!(!should_hit_test_titlebar_drag_physical(
+            900,
+            16,
+            1200,
+            800,
+            1.0,
+            false,
+            &exclusions
+        ));
+        // Fullscreen disables titlebar drag
+        assert!(!should_hit_test_titlebar_drag_physical(
+            200,
+            18,
+            1200,
+            800,
+            1.0,
+            true,
+            &exclusions
+        ));
+
+        // 150% DPI (1.5x): 1800x1200 physical client -> strip height 54px, caption width 207px (drag_right = 1593)
+        // Exclusion rect scales to x in [1320, 1530), y in [6, 48)
+        assert!(should_hit_test_titlebar_drag_physical(
+            300,
+            53,
+            1800,
+            1200,
+            1.5,
+            false,
+            &exclusions
+        ));
+        assert!(!should_hit_test_titlebar_drag_physical(
+            300,
+            54,
+            1800,
+            1200,
+            1.5,
+            false,
+            &exclusions
+        ));
+        assert!(!should_hit_test_titlebar_drag_physical(
+            1593,
+            20,
+            1800,
+            1200,
+            1.5,
+            false,
+            &exclusions
+        ));
+        assert!(!should_hit_test_titlebar_drag_physical(
+            1400,
+            24,
+            1800,
+            1200,
+            1.5,
+            false,
+            &exclusions
+        ));
+        assert!(should_hit_test_titlebar_drag_physical(
+            1319,
+            24,
+            1800,
+            1200,
+            1.5,
+            false,
+            &exclusions
+        ));
+
+        // Negative multi-monitor screen coordinates unpack cleanly from Win32 lParam
+        let neg_x: i16 = -420;
+        let neg_y: i16 = -12;
+        let packed = ((neg_y as u16 as u32) << 16) | (neg_x as u16 as u32);
+        assert_eq!(unpack_nchittest_screen_point(packed as isize), (-420, -12));
+    }
+
+    #[test]
+    fn frameless_topbar_relies_on_native_nchittest_and_accepts_exclusion_ipc() {
+        use super::FRAMELESS_TOPBAR_SCRIPT;
+
+        assert!(
+            !FRAMELESS_TOPBAR_SCRIPT.contains("mousedown"),
+            "boot/error topbar must inherit native WM_NCHITTEST dragging instead of DOM mousedown IPC"
+        );
+        assert!(
+            !FRAMELESS_TOPBAR_SCRIPT.contains("dblclick"),
+            "boot/error topbar must inherit native WM_NCHITTEST double-click maximize instead of DOM dblclick IPC"
+        );
+        assert!(NATIVE_BRIDGE_INIT_SCRIPT.contains("nativeTitlebarDrag: true"));
+        assert!(NATIVE_BRIDGE_INIT_SCRIPT.contains("setTitlebarExclusionRects:"));
+
+        let parsed: IpcMessage = serde_json::from_str(
+            r#"{"type":"setTitlebarExclusions","rects":[{"x":12,"y":4,"width":80,"height":28}]}"#,
+        )
+        .expect("setTitlebarExclusions IPC payload must deserialize");
+        assert!(parsed.is_allowed_on_shell_surface());
     }
 }

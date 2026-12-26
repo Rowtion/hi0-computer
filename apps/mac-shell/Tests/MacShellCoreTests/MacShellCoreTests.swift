@@ -270,4 +270,102 @@ final class MacShellCoreTests: XCTestCase {
         XCTAssertNotNil(protectedPortRes.invalidReason)
         XCTAssertTrue(protectedPortRes.invalidReason?.contains("17700") == true)
     }
+
+    // MARK: - TitlebarHitTest
+
+    func testTitlebarHitTestBoundsTrafficLightsAndFullScreen() {
+        // Inside drag strip (y in [0, 36), x in [78, 1200))
+        XCTAssertTrue(
+            TitlebarHitTest.shouldInterceptDrag(
+                xFromLeft: 78.0,
+                yFromTop: 0.0,
+                windowWidth: 1200.0,
+                isFullScreen: false,
+                exclusionRects: []
+            )
+        )
+        XCTAssertTrue(
+            TitlebarHitTest.shouldInterceptDrag(
+                xFromLeft: 600.0,
+                yFromTop: 35.9,
+                windowWidth: 1200.0,
+                isFullScreen: false,
+                exclusionRects: []
+            )
+        )
+
+        // Traffic light inset (x < 78) must never be intercepted
+        XCTAssertFalse(
+            TitlebarHitTest.shouldInterceptDrag(
+                xFromLeft: 77.9,
+                yFromTop: 18.0,
+                windowWidth: 1200.0,
+                isFullScreen: false,
+                exclusionRects: []
+            )
+        )
+
+        // Below 36 pt band or outside window width
+        XCTAssertFalse(
+            TitlebarHitTest.shouldInterceptDrag(
+                xFromLeft: 200.0,
+                yFromTop: 36.0,
+                windowWidth: 1200.0,
+                isFullScreen: false,
+                exclusionRects: []
+            )
+        )
+        XCTAssertFalse(
+            TitlebarHitTest.shouldInterceptDrag(
+                xFromLeft: 1200.0,
+                yFromTop: 12.0,
+                windowWidth: 1200.0,
+                isFullScreen: false,
+                exclusionRects: []
+            )
+        )
+
+        // Disabled whenever fullscreen is active or transitioning
+        XCTAssertFalse(
+            TitlebarHitTest.shouldInterceptDrag(
+                xFromLeft: 400.0,
+                yFromTop: 18.0,
+                windowWidth: 1200.0,
+                isFullScreen: true,
+                exclusionRects: []
+            )
+        )
+    }
+
+    func testTitlebarHitTestRespectsExclusionRectsAndSanitizesPayload() {
+        let rawPayload: [[String: Any]] = [
+            ["x": 920.0, "y": 4.0, "width": 160.0, "height": 28.0],
+            ["x": 100.0, "y": 0.0, "width": 0.0, "height": 20.0],
+            ["x": Double.nan, "y": 0.0, "width": 50.0, "height": 20.0],
+            ["x": true, "y": 0.0, "width": 50.0, "height": 20.0],
+        ]
+        let rects = TitlebarHitTest.parseExclusionRects(from: rawPayload)
+        XCTAssertEqual(rects, [TitlebarRect(x: 920.0, y: 4.0, width: 160.0, height: 28.0)])
+
+        // Inside exclusion rect -> pass through to WebView
+        XCTAssertFalse(
+            TitlebarHitTest.shouldInterceptDrag(
+                xFromLeft: 950.0,
+                yFromTop: 18.0,
+                windowWidth: 1200.0,
+                isFullScreen: false,
+                exclusionRects: rects
+            )
+        )
+        // Adjacent empty drag strip -> intercept for native drag
+        XCTAssertTrue(
+            TitlebarHitTest.shouldInterceptDrag(
+                xFromLeft: 919.0,
+                yFromTop: 18.0,
+                windowWidth: 1200.0,
+                isFullScreen: false,
+                exclusionRects: rects
+            )
+        )
+    }
 }

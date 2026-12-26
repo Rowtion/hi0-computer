@@ -160,12 +160,42 @@ private final class FullBleedWindow: NSWindow {
 }
 
 private final class FullBleedWebView: WKWebView {
+    var titlebarExclusionRects: [TitlebarRect] = []
+
     override var safeAreaInsets: NSEdgeInsets {
         NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
     }
 
     override var safeAreaRect: NSRect {
         bounds
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard let window = self.window, !event.modifierFlags.contains(.control) else {
+            super.mouseDown(with: event)
+            return
+        }
+        let pointInView = convert(event.locationInWindow, from: nil)
+        let xFromLeft = Double(pointInView.x)
+        let yFromTop = Double(isFlipped ? pointInView.y : bounds.height - pointInView.y)
+        let isFullScreen = (window as? FullBleedWindow)?.isTransitioningOrInFullScreen == true
+            || window.styleMask.contains(.fullScreen)
+
+        if TitlebarHitTest.shouldInterceptDrag(
+            xFromLeft: xFromLeft,
+            yFromTop: yFromTop,
+            windowWidth: Double(bounds.width),
+            isFullScreen: isFullScreen,
+            exclusionRects: titlebarExclusionRects
+        ) {
+            if event.clickCount == 2 {
+                window.performZoom(nil)
+            } else {
+                window.performDrag(with: event)
+            }
+            return
+        }
+        super.mouseDown(with: event)
     }
 }
 
@@ -536,9 +566,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
           window.hi0Native = {
             isDesktopShell: true,
             platform: 'macos',
+            nativeTitlebarDrag: true,
             secretStorageBackend: 'macos-keychain',
             startWindowDrag: function() {
               try { window.webkit.messageHandlers.hi0WindowDrag.postMessage('drag'); } catch (_) {}
+            },
+            setTitlebarExclusionRects: function(rects) {
+              try {
+                if (Array.isArray(rects)) {
+                  window.webkit.messageHandlers.hi0SetTitlebarExclusions.postMessage(rects);
+                }
+              } catch (_) {}
             },
             toggleWindowZoom: function() {
               try { window.webkit.messageHandlers.hi0WindowDrag.postMessage('zoom'); } catch (_) {}
@@ -603,6 +641,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         userContent.add(self, name: "hi0Log")
         userContent.add(self, name: "hi0PickFolder")
         userContent.add(self, name: "hi0WindowDrag")
+        userContent.add(self, name: "hi0SetTitlebarExclusions")
         userContent.add(self, name: "hi0SetLocale")
         userContent.add(self, name: "hi0SetTheme")
         userContent.add(self, name: "hi0QuitForUpdate")
@@ -1096,7 +1135,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         if message.name == "hi0WindowDrag" {
             guard isTrustedBootOrHubFrame(message.frameInfo) else { return }
             let action = message.body as? String ?? "drag"
-            DispatchQueue.main.async { [weak self] in
+            let handleAction = { [weak self] in
                 guard let self else { return }
                 switch action {
                 case "zoom":
@@ -1109,6 +1148,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                     if let event = NSApp.currentEvent {
                         self.window.performDrag(with: event)
                     }
+                }
+            }
+            if Thread.isMainThread {
+                handleAction()
+            } else {
+                DispatchQueue.main.async(execute: handleAction)
+            }
+            return
+        }
+        if message.name == "hi0SetTitlebarExclusions" {
+            guard isTrustedBootOrHubFrame(message.frameInfo) else { return }
+            let rects = TitlebarHitTest.parseExclusionRects(from: message.body)
+            if Thread.isMainThread {
+                self.webView?.titlebarExclusionRects = rects
+            } else {
+                DispatchQueue.main.async { [weak self] in
+                    self?.webView?.titlebarExclusionRects = rects
                 }
             }
             return
@@ -1310,6 +1366,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             ? "The workspace view failed to load (\(error.localizedDescription)). Click Retry to reconnect."
             : "工作区界面加载失败（\(error.localizedDescription)）。请点击重试重新连接。"
         showStartupErrorPage(title: title, detail: detail)
+    }
+
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        (webView as? FullBleedWebView)?.titlebarExclusionRects = []
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -2109,6 +2169,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     private func showBootPage() {
         guard webView != nil else { return }
+        webView.titlebarExclusionRects = []
         webViewLoadInFlight = false
         webViewLoadedHub = false
         let s = shellStrings
@@ -2196,22 +2257,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
               <span>\(starting)</span>
             </div>
           </main>
-          <script>
-            (function() {
-              var strip = document.getElementById('hi0-drag-strip');
-              if (!strip) return;
-              strip.addEventListener('mousedown', function(e) {
-                if (e.button === 0 && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.hi0WindowDrag) {
-                  window.webkit.messageHandlers.hi0WindowDrag.postMessage('drag');
-                }
-              });
-              strip.addEventListener('dblclick', function() {
-                if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.hi0WindowDrag) {
-                  window.webkit.messageHandlers.hi0WindowDrag.postMessage('zoom');
-                }
-              });
-            })();
-          </script>
         </body>
         </html>
         """
@@ -2294,26 +2339,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             <p class="detail">\(safeDetail)</p>
             <button type="button" onclick="window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.hi0Retry && window.webkit.messageHandlers.hi0Retry.postMessage('retry')">\(retryLabel)</button>
           </div>
-          <script>
-            (function() {
-              var strip = document.getElementById('hi0-drag-strip');
-              if (!strip) return;
-              strip.addEventListener('mousedown', function(e) {
-                if (e.button === 0 && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.hi0WindowDrag) {
-                  window.webkit.messageHandlers.hi0WindowDrag.postMessage('drag');
-                }
-              });
-              strip.addEventListener('dblclick', function() {
-                if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.hi0WindowDrag) {
-                  window.webkit.messageHandlers.hi0WindowDrag.postMessage('zoom');
-                }
-              });
-            })();
-          </script>
         </body>
         </html>
         """
         DispatchQueue.main.async { [weak self] in
+            self?.webView.titlebarExclusionRects = []
             self?.webView.loadHTMLString(html, baseURL: nil)
         }
     }
