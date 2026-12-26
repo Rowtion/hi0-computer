@@ -187,6 +187,7 @@ export interface ManagedProviderPublicConfig {
   protocol?: ManagedRelayProtocol;
   label?: string;
   effortMode: ManagedEffortMode;
+  askBeforeRiskyActions?: boolean;
   hasApiKey: boolean;
   maskedApiKey?: string;
   oauthConnected: boolean;
@@ -484,6 +485,7 @@ export interface ManagedProviderConfigUpdate {
   apiKey?: string;
   clearApiKey?: boolean;
   effortMode?: ManagedEffortMode;
+  askBeforeRiskyActions?: boolean;
   setActive?: boolean;
 }
 

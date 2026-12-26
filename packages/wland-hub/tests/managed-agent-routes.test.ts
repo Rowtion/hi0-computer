@@ -2405,4 +2405,75 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
     assert.equal(fullStatusRes.status, 200);
     assert.equal(getStatusCalls, 1);
   });
+
+  it('exposes /api/managed/risky-actions routes and persists askBeforeRiskyActions toggle', async () => {
+    const baseDataDir = makeTempDir('risky-routes-data');
+    const workspaceDir = makeTempDir('risky-routes-ws');
+
+    const hub = await createHubServer({
+      host: '127.0.0.1',
+      port: 0,
+      baseDataDir,
+      workspaceDir,
+    });
+    closers.push(() => hub.close());
+
+    const authHeaders = {
+      'Content-Type': 'application/json',
+      'X-Hi0-Session-Token': hub.sessionToken,
+    };
+
+    // 1. Toggle defaults to true and persists false/true via PUT /api/managed/providers/config
+    const initialCfgRes = await fetch(`${hub.url}/api/managed/providers`, { headers: authHeaders });
+    assert.equal(initialCfgRes.status, 200);
+    const initialCfg = (await initialCfgRes.json()) as { config: { askBeforeRiskyActions?: boolean } };
+    assert.equal(initialCfg.config.askBeforeRiskyActions, true);
+
+    const disableRes = await fetch(`${hub.url}/api/managed/providers/config`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({ askBeforeRiskyActions: false }),
+    });
+    assert.equal(disableRes.status, 200);
+    const disabledCfg = (await disableRes.json()) as {
+      ok: boolean;
+      config: { askBeforeRiskyActions?: boolean };
+    };
+    assert.equal(disabledCfg.config.askBeforeRiskyActions, false);
+
+    // Re-enable toggle
+    const enableRes = await fetch(`${hub.url}/api/managed/providers/config`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({ askBeforeRiskyActions: true }),
+    });
+    assert.equal(enableRes.status, 200);
+    const enabledCfg = (await enableRes.json()) as {
+      ok: boolean;
+      config: { askBeforeRiskyActions?: boolean };
+    };
+    assert.equal(enabledCfg.config.askBeforeRiskyActions, true);
+
+    // 2. GET /api/managed/risky-actions starts empty
+    const emptyRes = await fetch(`${hub.url}/api/managed/risky-actions`, { headers: authHeaders });
+    assert.equal(emptyRes.status, 200);
+    const emptyBody = (await emptyRes.json()) as { ok: boolean; pending: unknown[] };
+    assert.equal(emptyBody.ok, true);
+    assert.deepEqual(emptyBody.pending, []);
+
+    // 3. Invalid decision returns 400 and unknown id returns 404
+    const badDecisionRes = await fetch(`${hub.url}/api/managed/risky-actions/missing/decision`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ decision: 'invalid' }),
+    });
+    assert.equal(badDecisionRes.status, 400);
+
+    const notFoundRes = await fetch(`${hub.url}/api/managed/risky-actions/missing/decision`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ decision: 'deny' }),
+    });
+    assert.equal(notFoundRes.status, 404);
+  });
 });

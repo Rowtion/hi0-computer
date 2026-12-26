@@ -2419,3 +2419,29 @@ test('ManagedSessionStore FTS5 queries use indexed rowid lookups instead of unin
     store.close();
   }
 });
+
+test('ManagedSessionStore persists askBeforeRiskyActions toggle across restarts (enabled by default)', () => {
+  const rootDir = mkdtempSync(join(tmpdir(), 'hi0-session-store-risky-toggle-'));
+  const dbPath = join(rootDir, 'managed-agent.sqlite');
+
+  const store1 = new ManagedSessionStore({ dbPath });
+  try {
+    assert.equal(store1.getPublicConfig().askBeforeRiskyActions, true);
+    const updatedOff = store1.updateProviderConfig({ askBeforeRiskyActions: false });
+    assert.equal(updatedOff.askBeforeRiskyActions, false);
+    assert.equal(store1.getPublicConfig().askBeforeRiskyActions, false);
+  } finally {
+    store1.close();
+  }
+
+  const store2 = new ManagedSessionStore({ dbPath });
+  try {
+    assert.equal(store2.getPublicConfig().askBeforeRiskyActions, false);
+    const updatedOn = store2.updateProviderConfig({ askBeforeRiskyActions: true });
+    assert.equal(updatedOn.askBeforeRiskyActions, true);
+    assert.equal(store2.getPublicConfig().askBeforeRiskyActions, true);
+  } finally {
+    store2.close();
+    rmSync(rootDir, { recursive: true, force: true });
+  }
+});

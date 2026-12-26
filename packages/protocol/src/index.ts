@@ -238,6 +238,26 @@ export interface PendingHostFolderLinkRequest {
   requestedAt: number;
 }
 
+export type RiskyActionDecision = 'allow_once' | 'deny' | 'pause_agent';
+
+export interface PendingRiskyActionRequest {
+  id: string;
+  sessionId: string;
+  callId: string;
+  toolName: 'shell' | 'edit_file' | 'write_file';
+  category: string;
+  label: string;
+  reason: string;
+  target: string;
+  command?: string;
+  cwd?: string;
+  path?: string;
+  argsHash: string;
+  client: string;
+  requestedAt: number;
+  expiresAt?: number;
+}
+
 export interface RuntimeVmReadiness {
   vmRunning: boolean;
   waylandReady: boolean;

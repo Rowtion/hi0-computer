@@ -4877,6 +4877,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
             recentOutputs,
             recentClients: listRecentClients(),
             pendingFolderLinkRequests: listPendingFolderLinkRequests(),
+            pendingRiskyActionRequests: managedAgentHost.listPendingRiskyActions(),
             liveHierarchies: sessionTracker.getLiveHierarchies(),
             shellRuns: shellRuns.listRuns(),
           } satisfies ActivityStreamEvent),

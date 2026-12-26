@@ -261,6 +261,57 @@ test('HostFolderApprovalBanner wires aria-describedby to hostPath and pending co
   );
 });
 
+test('RiskyActionApprovalBanner renders alertdialog, escapes HTML, and exposes Deny, Pause agent, and Allow once', async () => {
+  const { RiskyActionApprovalBanner } = await import('../src/security/RiskyActionApprovalBanner');
+  const { I18nProvider } = await import('../src/i18n');
+
+  const html = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(RiskyActionApprovalBanner, {
+        pending: [
+          {
+            id: 'risk-1',
+            sessionId: 'sess-1',
+            callId: 'call-1',
+            toolName: 'shell',
+            category: 'recursive_delete',
+            label: 'Risky shell command',
+            reason: 'Recursive delete in linked folder',
+            target: 'rm -rf /projects/hi0-web/dist && echo <script>alert(1)</script>',
+            command: 'rm -rf /projects/hi0-web/dist && echo <script>alert(1)</script>',
+            cwd: '/projects/hi0-web',
+            argsHash: 'abc123',
+            client: 'Managed Agent',
+            requestedAt: Date.now(),
+          },
+        ],
+        onResolved: () => {},
+      }),
+    ),
+  );
+
+  assert.match(html, /role="alertdialog"/);
+  assert.match(html, /aria-labelledby="hi0-risky-approval-title"/);
+  assert.match(html, /aria-describedby="hi0-risky-approval-target hi0-risky-approval-reason"/);
+  assert.match(html, /Managed Agent · Risky shell command/);
+  assert.match(html, /Recursive delete in linked folder/);
+  assert.match(html, /data-action="deny-risky-action"/);
+  assert.match(html, /data-action="pause-risky-action"/);
+  assert.match(html, /data-action="allow-risky-action"/);
+  assert.doesNotMatch(html, /<script>alert\(1\)<\/script>/);
+  assert.match(html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+
+  const bannerSrc = readFileSync(
+    resolve(consoleRoot, 'src/security/RiskyActionApprovalBanner.tsx'),
+    'utf8',
+  );
+  assert.match(bannerSrc, /useLiveAnnouncer/);
+  assert.match(bannerSrc, /requestAttention/);
+  assert.doesNotMatch(bannerSrc, /dangerouslySetInnerHTML/);
+});
+
 test('StageLiveStreamStrip omits role=status and aria-live from streaming pre wrapper', async () => {
   const { StageLiveStreamStrip } = await import('../src/components/StageLiveStreamStrip');
   const { I18nProvider } = await import('../src/i18n');

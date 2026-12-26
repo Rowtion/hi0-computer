@@ -1634,6 +1634,7 @@ export async function quickSwitchManagedModel(
     baseUrl?: string;
     protocol?: ManagedRelayProtocol;
     effortMode?: ManagedEffortMode;
+    askBeforeRiskyActions?: boolean;
   },
   fetchImpl?: typeof fetch,
 ): Promise<{ ok: boolean; error?: string }> {
@@ -1648,6 +1649,9 @@ export async function quickSwitchManagedModel(
     ...(params.baseUrl?.trim() ? { baseUrl: params.baseUrl.trim() } : {}),
     ...(params.protocol ? { protocol: params.protocol } : {}),
     ...(params.effortMode ? { effortMode: params.effortMode } : {}),
+    ...(typeof params.askBeforeRiskyActions === 'boolean'
+      ? { askBeforeRiskyActions: params.askBeforeRiskyActions }
+      : {}),
     setActive: true,
   };
 
@@ -1660,6 +1664,9 @@ export async function quickSwitchManagedModel(
       ...(params.baseUrl?.trim() ? { baseUrl: params.baseUrl.trim() } : {}),
       ...(params.protocol ? { protocol: params.protocol } : {}),
       ...(params.effortMode ? { effortMode: params.effortMode } : {}),
+      ...(typeof params.askBeforeRiskyActions === 'boolean'
+        ? { askBeforeRiskyActions: params.askBeforeRiskyActions }
+        : {}),
     },
   }));
 

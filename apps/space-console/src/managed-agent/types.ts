@@ -418,6 +418,7 @@ export const DEFAULT_MANAGED_PUBLIC_CONFIG: ManagedProviderPublicConfig = {
   model: 'claude-sonnet-5-5',
   baseUrl: 'https://api.anthropic.com/v1',
   effortMode: 'auto_fast',
+  askBeforeRiskyActions: true,
   hasApiKey: false,
   oauthConnected: false,
   configuredProviders: {},

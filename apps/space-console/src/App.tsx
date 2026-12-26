@@ -114,6 +114,7 @@ import {
   type ContextMenuState,
 } from './SystemContextMenu';
 import { HostFolderApprovalBanner } from './security/HostFolderApprovalBanner';
+import { RiskyActionApprovalBanner } from './security/RiskyActionApprovalBanner';
 import { HandoffBanner } from './security/HandoffBanner';
 import {
   ACTIVITY_OUTPUTS_TARGET,
@@ -735,6 +736,9 @@ export function App() {
   const highlightTimerRef = useRef<number | null>(null);
   const [takeoverReason, setTakeoverReason] = useState<string | null>(null);
   const [pendingFolderLinks, setPendingFolderLinks] = useState<PendingHostFolderLinkRequest[]>([]);
+  const [pendingRiskyActions, setPendingRiskyActions] = useState<
+    import('@hi0/protocol').PendingRiskyActionRequest[]
+  >([]);
   const [launcherOpen, setLauncherOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [uninstallingAppId, setUninstallingAppId] = useState<string | null>(null);
@@ -1507,6 +1511,7 @@ export function App() {
                 recentOutputs: LiveWorkspaceOutput[];
                 recentClients: Array<{ name: string; lastSeenAt: number }>;
                 pendingFolderLinkRequests?: PendingHostFolderLinkRequest[];
+                pendingRiskyActionRequests?: import('@hi0/protocol').PendingRiskyActionRequest[];
                 liveHierarchies?: LiveActivityHierarchy[];
               }
             | { type: 'activity.start'; entry: LiveActivityEntry; liveHierarchy?: LiveActivityHierarchy }
@@ -1546,6 +1551,15 @@ export function App() {
                 type: 'space.folder_link.resolved';
                 id: string;
                 decision: 'allow' | 'deny';
+              }
+            | {
+                type: 'agent.risky_action.requested';
+                request: import('@hi0/protocol').PendingRiskyActionRequest;
+              }
+            | {
+                type: 'agent.risky_action.resolved';
+                id: string;
+                decision: import('@hi0/protocol').RiskyActionDecision | 'timeout';
               };
 
           if (msg.type === 'activity.snapshot') {
@@ -1578,6 +1592,9 @@ export function App() {
             if (Array.isArray(msg.pendingFolderLinkRequests)) {
               setPendingFolderLinks(msg.pendingFolderLinkRequests);
             }
+            if (Array.isArray(msg.pendingRiskyActionRequests)) {
+              setPendingRiskyActions(msg.pendingRiskyActionRequests);
+            }
           } else if (msg.type === 'space.folder_link.requested') {
             setPendingFolderLinks((prev) => [
               ...prev.filter((r) => r.id !== msg.request.id),
@@ -1586,6 +1603,16 @@ export function App() {
           } else if (msg.type === 'space.folder_link.resolved') {
             setPendingFolderLinks((prev) => prev.filter((r) => r.id !== msg.id));
             if (msg.decision === 'allow') {
+              void refreshStatus();
+            }
+          } else if (msg.type === 'agent.risky_action.requested') {
+            setPendingRiskyActions((prev) => [
+              ...prev.filter((r) => r.id !== msg.request.id),
+              msg.request,
+            ]);
+          } else if (msg.type === 'agent.risky_action.resolved') {
+            setPendingRiskyActions((prev) => prev.filter((r) => r.id !== msg.id));
+            if (msg.decision === 'pause_agent') {
               void refreshStatus();
             }
           } else if (msg.type === 'activity.start') {
@@ -1684,6 +1711,7 @@ export function App() {
 
   const handoffVisible = controlState === 'AWAITING_HUMAN';
   const folderApprovalVisible = pendingFolderLinks.length > 0;
+  const riskyActionApprovalVisible = pendingRiskyActions.length > 0;
 
   useEffect(() => {
     if (!handoffVisible) {
@@ -4050,7 +4078,7 @@ export function App() {
           : null;
         return (
           <>
-            {!folderApprovalVisible ? (
+            {!folderApprovalVisible && !riskyActionApprovalVisible ? (
               <HandoffBanner
                 controlState={controlState}
                 takeoverReason={takeoverReason}
@@ -4105,6 +4133,18 @@ export function App() {
                 }
               }}
             />
+
+            {!folderApprovalVisible ? (
+              <RiskyActionApprovalBanner
+                pending={pendingRiskyActions}
+                onResolved={(id, decision) => {
+                  setPendingRiskyActions((prev) => prev.filter((r) => r.id !== id));
+                  if (decision === 'pause_agent') {
+                    void refreshStatus();
+                  }
+                }}
+              />
+            ) : null}
           </>
         );
       })()}
@@ -4154,7 +4194,7 @@ export function App() {
           <AgentActivityDrawer
             embedMode={embedMode}
             ambientHidden={ambientDynamicIslandHidden}
-            suppressed={voiceBootstrapPhase === 'abyss'}
+            suppressed={voiceBootstrapPhase === 'abyss' || riskyActionApprovalVisible}
             handoffActive={handoffVisible}
             fullscreenOverlayActive={activityFullscreenOpen || Boolean(quickLookPath)}
             open={activityDrawerOpen}

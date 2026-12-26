@@ -30,6 +30,7 @@ import {
   RadioGroup,
   SegmentedControl,
   Select,
+  Switch,
   useLiveAnnouncer,
 } from '../ui';
 import { Hi0ComputerMark } from '../components/Hi0BootLogo';
@@ -49,6 +50,7 @@ import {
   useOrbDefaultInteraction,
   usePreferredLiveVoice,
 } from '../managed-agent/live-subtitle-style';
+import { quickSwitchManagedModel, useManagedAgent } from '../managed-agent/useManagedAgent';
 import {
   requestBootstrapStart,
   type RuntimeBackgroundUpdateStatus,
@@ -235,6 +237,9 @@ export function SettingsModal({
   const { notifyWarning } = useActionFeedback();
   const preferredVoice = usePreferredLiveVoice();
   const orbDefaultInteraction = useOrbDefaultInteraction();
+  const managedAgent = useManagedAgent(open);
+  const askBeforeRiskyActions = managedAgent.config.askBeforeRiskyActions !== false;
+  const [savingRiskyActionsToggle, setSavingRiskyActionsToggle] = useState(false);
   const [route, setRoute] = useState<SettingsRouteId>(() =>
     resolveVisibleRoute(requestedRoute?.route),
   );
@@ -766,6 +771,51 @@ export function SettingsModal({
                             }}
                           />
                         </SurfaceErrorBoundary>
+                      </section>
+
+                      {/* 1b. Execution Safety */}
+                      <section className="hi0-macset__section">
+                        <h3 className="hi0-macset__section-label">
+                          {t('settings.agent.executionSafety')}
+                        </h3>
+                        <div className="hi0-macset__group">
+                          <div
+                            className="hi0-macset__row"
+                            data-setting-row="ask-before-risky-actions"
+                          >
+                            <div className="hi0-macset__row-text">
+                              <span className="hi0-macset__row-title">
+                                {t('settings.agent.askBeforeRiskyActions')}
+                              </span>
+                              <span className="hi0-macset__row-sub">
+                                {t('settings.agent.askBeforeRiskyActionsDesc')}
+                              </span>
+                            </div>
+                            <div className="hi0-macset__row-right">
+                              <Switch
+                                aria-label={t('settings.agent.askBeforeRiskyActions')}
+                                checked={askBeforeRiskyActions}
+                                disabled={savingRiskyActionsToggle}
+                                onCheckedChange={(checked) => {
+                                  if (savingRiskyActionsToggle) return;
+                                  setSavingRiskyActionsToggle(true);
+                                  void quickSwitchManagedModel({
+                                    askBeforeRiskyActions: checked,
+                                  }).then((res) => {
+                                    setSavingRiskyActionsToggle(false);
+                                    if (res.ok) {
+                                      onAgentChanged?.();
+                                    } else {
+                                      notifyWarning(
+                                        res.error ?? t('security.approval.handleFailed'),
+                                      );
+                                    }
+                                  });
+                                }}
+                              />
+                            </div>
+                          </div>
+                        </div>
                       </section>
 
                       {/* 2. Personalization & Integrations */}
