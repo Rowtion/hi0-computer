@@ -13,9 +13,12 @@ import {
   translateOpenAIChatToAnthropicMessages,
 } from '../src/anthropic-messages-fetch.js';
 import {
+  createResilientFetch,
   LlmFetchTimeoutError,
   type ResilientFetchDiagnosticEvent,
 } from '../src/resilient-fetch.js';
+import { buildLibfxAgentOptionsAndSignature } from '../src/libfx-provider-builder.js';
+import { GoogleToolImageRegistry } from '../src/google-interactions-fetch.js';
 import { buildCustomProviderModelsMap } from '../src/providers.js';
 
 const TINY_PNG_BASE64 =
@@ -1376,5 +1379,709 @@ describe('anthropic-messages-fetch fidelity bridge with real libfx@0.0.20', () =
     assert.equal(fullText.includes('"finish_reason":"stop"'), true);
     assert.equal(fullText.includes('data: [DONE]'), true);
     assert.equal(diagnostics.length, 0);
+  });
+
+  it('arms at most one idle watchdog timer per chunk on Anthropic SSE streams built through buildLibfxAgentOptionsAndSignature', async () => {
+    const encoder = new TextEncoder();
+    const SENTINEL_TIMEOUT_MS = 12_345;
+    const deltaCount = 25;
+    const chunks: Uint8Array[] = [
+      encoder.encode(
+        `event: message_start\ndata: ${JSON.stringify({
+          type: 'message_start',
+          message: {
+            id: 'msg_single_watchdog',
+            type: 'message',
+            role: 'assistant',
+            model: 'claude-sonnet-5-5',
+            content: [],
+            stop_reason: null,
+            usage: { input_tokens: 10, output_tokens: 1 },
+          },
+        })}\n\n` +
+          `event: content_block_start\ndata: ${JSON.stringify({
+            type: 'content_block_start',
+            index: 0,
+            content_block: { type: 'text', text: '' },
+          })}\n\n`,
+      ),
+    ];
+    for (let i = 0; i < deltaCount; i += 1) {
+      chunks.push(
+        encoder.encode(
+          `event: content_block_delta\ndata: ${JSON.stringify({
+            type: 'content_block_delta',
+            index: 0,
+            delta: { type: 'text_delta', text: `tok_${i} ` },
+          })}\n\n`,
+        ),
+      );
+    }
+    chunks.push(
+      encoder.encode(
+        `event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n` +
+          `event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":${deltaCount}}}\n\n` +
+          `event: message_stop\ndata: {"type":"message_stop"}\n\n`,
+      ),
+    );
+
+    const config = {
+      providerId: 'anthropic' as const,
+      model: 'claude-sonnet-5-5',
+      baseUrl: 'https://api.anthropic.com/v1',
+      apiKey: 'sk-ant-test',
+      effortMode: 'auto_fast' as const,
+    };
+    const { agentOptions } = buildLibfxAgentOptionsAndSignature({
+      config,
+      agentName: 'test-single-watchdog',
+      durability: memory(),
+      tools: [],
+      fetchImpl: async () => {
+        let idx = 0;
+        const body = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (idx < chunks.length) {
+              controller.enqueue(chunks[idx++]);
+            } else {
+              controller.close();
+            }
+          },
+        });
+        return new Response(body, {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+        });
+      },
+      resilientFetch: {
+        streamIdleTimeoutMs: SENTINEL_TIMEOUT_MS,
+      },
+      getLatestConfig: () => config,
+      googleToolImages: new GoogleToolImageRegistry(),
+      resolveGoogleRequestedModel: (m) => m,
+      includeToolKeyInSignature: false,
+      customProviderNamePrefix: 'hi0_',
+    });
+
+    assert.ok(agentOptions.fetch, 'Expected custom fetch on Anthropic agentOptions');
+    const origSetTimeout = globalThis.setTimeout;
+    let idleTimerArms = 0;
+    globalThis.setTimeout = ((...args: Parameters<typeof setTimeout>) => {
+      if (args[1] === SENTINEL_TIMEOUT_MS) {
+        idleTimerArms += 1;
+      }
+      return origSetTimeout(...args);
+    }) as typeof setTimeout;
+
+    try {
+      const res = await agentOptions.fetch('https://api.anthropic.com/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          model: 'claude-sonnet-5-5',
+          stream: true,
+          messages: [{ role: 'user', content: 'stream tokens' }],
+        }),
+      });
+      assert.equal(res.status, 200);
+      const text = await res.text();
+      assert.equal(text.includes('tok_0 '), true);
+      assert.equal(text.includes(`tok_${deltaCount - 1} `), true);
+      assert.equal(text.includes('data: [DONE]'), true);
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
+    }
+
+    // One idle watchdog read per chunk plus one final EOF read; never double-wrapped (2x).
+    assert.equal(
+      idleTimerArms,
+      chunks.length + 1,
+      `Expected single-layer watchdog (${chunks.length + 1} timer arms), got ${idleTimerArms}`,
+    );
+  });
+
+  it('emits exactly one stream_idle_timeout diagnostic event and rejects with LlmFetchTimeoutError when an upstream SSE stream stalls through buildLibfxAgentOptionsAndSignature or explicit timeout override', async () => {
+    const encoder = new TextEncoder();
+
+    // Case 1: built through buildLibfxAgentOptionsAndSignature (already-resilient upstreamFetch)
+    {
+      const diagnostics: ResilientFetchDiagnosticEvent[] = [];
+      let upstreamCancelled = false;
+      const config = {
+        providerId: 'anthropic' as const,
+        model: 'claude-sonnet-5-5',
+        baseUrl: 'https://api.anthropic.com/v1',
+        apiKey: 'sk-ant-test',
+        effortMode: 'auto_fast' as const,
+      };
+      const { agentOptions } = buildLibfxAgentOptionsAndSignature({
+        config,
+        agentName: 'test-single-timeout',
+        durability: memory(),
+        tools: [],
+        fetchImpl: async () => {
+          const stalledBody = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(
+                encoder.encode(
+                  `event: message_start\ndata: ${JSON.stringify({
+                    type: 'message_start',
+                    message: {
+                      id: 'msg_stall_builder',
+                      type: 'message',
+                      role: 'assistant',
+                      model: 'claude-sonnet-5-5',
+                      content: [],
+                      stop_reason: null,
+                      usage: { input_tokens: 5, output_tokens: 1 },
+                    },
+                  })}\n\n`,
+                ),
+              );
+            },
+            cancel() {
+              upstreamCancelled = true;
+            },
+          });
+          return new Response(stalledBody, {
+            status: 200,
+            headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+          });
+        },
+        resilientFetch: {
+          streamIdleTimeoutMs: 40,
+          onDiagnostic: (ev) => diagnostics.push(ev),
+        },
+        getLatestConfig: () => config,
+        googleToolImages: new GoogleToolImageRegistry(),
+        resolveGoogleRequestedModel: (m) => m,
+        includeToolKeyInSignature: false,
+        customProviderNamePrefix: 'hi0_',
+      });
+
+      assert.ok(agentOptions.fetch);
+      const res = await agentOptions.fetch('https://api.anthropic.com/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          model: 'claude-sonnet-5-5',
+          stream: true,
+          messages: [{ role: 'user', content: 'hello' }],
+        }),
+      });
+      assert.equal(res.status, 200);
+      assert.ok(res.body);
+      const reader = res.body.getReader();
+      assert.equal((await reader.read()).done, false);
+
+      const keepAlive = setInterval(() => {}, 50);
+      try {
+        await assert.rejects(
+          () => reader.read(),
+          (err: unknown) => {
+            assert.ok(err instanceof LlmFetchTimeoutError);
+            assert.equal(err.kind, 'stream_idle');
+            assert.equal(err.timeoutMs, 40);
+            return true;
+          },
+        );
+      } finally {
+        clearInterval(keepAlive);
+      }
+      assert.equal(upstreamCancelled, true);
+      assert.equal(
+        diagnostics.filter((d) => d.type === 'stream_idle_timeout').length,
+        1,
+      );
+    }
+
+    // Case 2: explicit streamIdleTimeoutMs override on createAnthropicMessagesFetch with already-resilient upstreamFetch
+    {
+      const diagnostics: ResilientFetchDiagnosticEvent[] = [];
+      let upstreamCancelled = false;
+      const outerResilient = createResilientFetch(
+        async () => {
+          const stalledBody = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(
+                encoder.encode(
+                  `event: message_start\ndata: ${JSON.stringify({
+                    type: 'message_start',
+                    message: {
+                      id: 'msg_stall_override',
+                      type: 'message',
+                      role: 'assistant',
+                      model: 'claude-sonnet-5-5',
+                      content: [],
+                      stop_reason: null,
+                      usage: { input_tokens: 5, output_tokens: 1 },
+                    },
+                  })}\n\n`,
+                ),
+              );
+            },
+            cancel() {
+              upstreamCancelled = true;
+            },
+          });
+          return new Response(stalledBody, {
+            status: 200,
+            headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+          });
+        },
+        {
+          streamIdleTimeoutMs: 30_000,
+          onDiagnostic: (ev) => diagnostics.push(ev),
+        },
+      );
+      const bridgeFetch = createAnthropicMessagesFetch({
+        baseUrl: 'https://api.anthropic.com/v1',
+        apiKey: 'sk-ant-test',
+        upstreamFetch: outerResilient,
+        streamIdleTimeoutMs: 35,
+      });
+
+      const res = await bridgeFetch('https://api.anthropic.com/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          model: 'claude-sonnet-5-5',
+          stream: true,
+          messages: [{ role: 'user', content: 'hello' }],
+        }),
+      });
+      assert.ok(res.body);
+      const reader = res.body.getReader();
+      assert.equal((await reader.read()).done, false);
+
+      const keepAlive = setInterval(() => {}, 50);
+      try {
+        await assert.rejects(
+          () => reader.read(),
+          (err: unknown) => {
+            assert.ok(err instanceof LlmFetchTimeoutError);
+            assert.equal(err.kind, 'stream_idle');
+            assert.equal(err.timeoutMs, 35);
+            return true;
+          },
+        );
+      } finally {
+        clearInterval(keepAlive);
+      }
+      assert.equal(upstreamCancelled, true);
+      assert.equal(
+        diagnostics.filter((d) => d.type === 'stream_idle_timeout').length,
+        1,
+      );
+    }
+  });
+
+  it('reuses cached tool schemas and image blocks across consecutive steps without re-running base64 whitespace regex replacement', async () => {
+    const capturedBodies: string[] = [];
+    const bridgeFetch = createAnthropicMessagesFetch({
+      baseUrl: 'https://api.anthropic.com/v1',
+      apiKey: 'sk-ant-test',
+      upstreamFetch: async (_input: string | URL | Request, init?: RequestInit) => {
+        if (typeof init?.body === 'string') {
+          capturedBodies.push(init.body);
+        }
+        return new Response(
+          JSON.stringify({
+            id: `msg_step_${capturedBodies.length}`,
+            type: 'message',
+            role: 'assistant',
+            model: 'claude-sonnet-5-5',
+            content: [{ type: 'text', text: 'ok' }],
+            stop_reason: 'end_turn',
+            usage: { input_tokens: 10, output_tokens: 2 },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      },
+    });
+
+    // Base64 payload with embedded newline so whitespace regex replacement would run if uncached.
+    const rawBase64WithWhitespace = `${'ABCD'.repeat(500)}\n${'EFGH'.repeat(500)}`;
+    const expectedCleanBase64 = `${'ABCD'.repeat(500)}${'EFGH'.repeat(500)}`;
+    const tools = [
+      {
+        type: 'function',
+        function: {
+          name: 'click_point',
+          description: 'Click at coordinates',
+          parameters: {
+            type: 'object',
+            properties: { x: { type: 'number' }, y: { type: 'number' } },
+            required: ['x', 'y'],
+          },
+        },
+      },
+      {
+        type: 'function',
+        function: {
+          name: 'take_screenshot',
+          description: 'Capture screen',
+          parameters: { properties: {} },
+        },
+      },
+    ];
+
+    const step1Payload = {
+      model: 'claude-sonnet-5-5',
+      stream: false,
+      tools,
+      messages: [
+        { role: 'system', content: 'You are a computer-use agent.' },
+        { role: 'user', content: 'Inspect screen' },
+        {
+          role: 'assistant',
+          content: 'Taking screenshot.',
+          tool_calls: [
+            { id: 'toolu_1', type: 'function', function: { name: 'take_screenshot', arguments: '{}' } },
+          ],
+        },
+        {
+          role: 'tool',
+          tool_call_id: 'toolu_1',
+          content: [
+            { type: 'text', text: '{"ok":true}' },
+            {
+              type: 'image_url',
+              image_url: { url: `data:image/png;base64,${rawBase64WithWhitespace}` },
+            },
+          ],
+        },
+      ],
+    };
+
+    const step2Payload = {
+      ...step1Payload,
+      messages: [
+        ...step1Payload.messages,
+        {
+          role: 'assistant',
+          content: 'Clicking button.',
+          tool_calls: [
+            {
+              id: 'toolu_2',
+              type: 'function',
+              function: { name: 'click_point', arguments: '{"x":10,"y":20}' },
+            },
+          ],
+        },
+        {
+          role: 'tool',
+          tool_call_id: 'toolu_2',
+          content: [{ type: 'text', text: '{"clicked":true}' }],
+        },
+      ],
+    };
+
+    const origReplace = String.prototype.replace;
+    let base64ReplaceCount = 0;
+    String.prototype.replace = function (
+      this: string,
+      searchValue: string | RegExp,
+      replaceValue: string | ((substring: string, ...args: unknown[]) => string),
+    ): string {
+      if (this.length >= 2000 && searchValue instanceof RegExp && searchValue.source === '\\s+') {
+        base64ReplaceCount += 1;
+      }
+      return origReplace.call(this, searchValue as never, replaceValue as never);
+    } as typeof String.prototype.replace;
+
+    try {
+      await bridgeFetch('https://api.anthropic.com/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(step1Payload),
+      });
+      assert.equal(base64ReplaceCount, 1, 'Expected initial base64 whitespace strip on step 1');
+
+      await bridgeFetch('https://api.anthropic.com/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(step2Payload),
+      });
+      assert.equal(
+        base64ReplaceCount,
+        1,
+        'Expected retained screenshot on step 2 to reuse cached image block without re-running base64 regex',
+      );
+    } finally {
+      String.prototype.replace = origReplace;
+    }
+
+    assert.equal(capturedBodies.length, 2);
+    const parsedStep2 = JSON.parse(capturedBodies[1]) as {
+      tools: Array<{ name: string; input_schema: { type: string }; cache_control?: unknown }>;
+      messages: Array<{ role: string; content: Array<Record<string, unknown>> }>;
+    };
+    assert.equal(parsedStep2.tools.length, 2);
+    assert.equal(parsedStep2.tools[1].input_schema.type, 'object');
+    assert.deepEqual(parsedStep2.tools[1].cache_control, { type: 'ephemeral' });
+    const step1ToolResult = parsedStep2.messages[2]?.content[0] as {
+      content: Array<{ type: string; source?: { data?: string } }>;
+      cache_control?: unknown;
+    };
+    assert.equal(step1ToolResult.content[1]?.source?.data, expectedCleanBase64);
+    assert.equal(
+      step1ToolResult.cache_control,
+      undefined,
+      'Previous step cache_control breakpoint must not leak onto historical cached blocks',
+    );
+  });
+
+  it('produces byte-for-byte identical Anthropic request JSON and OpenAI SSE output before and after caching across multi-step turns with eviction and cache_control movement', async () => {
+    const encoder = new TextEncoder();
+    const capturedCachedBodies: string[] = [];
+    const cachedSseOutputs: string[] = [];
+    const uncachedSseOutputs: string[] = [];
+
+    const makeSseEventsForStep = (step: number) =>
+      `event: message_start\ndata: ${JSON.stringify({
+        type: 'message_start',
+        message: {
+          id: `msg_eq_${step}`,
+          type: 'message',
+          role: 'assistant',
+          model: 'claude-sonnet-5-5',
+          content: [],
+          stop_reason: null,
+          usage: { input_tokens: 50 + step, output_tokens: 1, cache_read_input_tokens: 20 },
+        },
+      })}\n\n` +
+      `event: content_block_start\ndata: ${JSON.stringify({
+        type: 'content_block_start',
+        index: 0,
+        content_block: { type: 'thinking', thinking: '' },
+      })}\n\n` +
+      `event: content_block_delta\ndata: ${JSON.stringify({
+        type: 'content_block_delta',
+        index: 0,
+        delta: { type: 'thinking_delta', thinking: `Reasoning step ${step}` },
+      })}\n\n` +
+      `event: content_block_delta\ndata: ${JSON.stringify({
+        type: 'content_block_delta',
+        index: 0,
+        delta: { type: 'signature_delta', signature: `sig_step_${step}` },
+      })}\n\n` +
+      `event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n` +
+      `event: content_block_start\ndata: ${JSON.stringify({
+        type: 'content_block_start',
+        index: 1,
+        content_block: {
+          type: 'tool_use',
+          id: `toolu_eq_${step}`,
+          name: 'hi0_screenshot',
+          input: {},
+        },
+      })}\n\n` +
+      `event: content_block_delta\ndata: ${JSON.stringify({
+        type: 'content_block_delta',
+        index: 1,
+        delta: { type: 'input_json_delta', partial_json: `{"step":${step}}` },
+      })}\n\n` +
+      `event: content_block_stop\ndata: {"type":"content_block_stop","index":1}\n\n` +
+      `event: message_delta\ndata: ${JSON.stringify({
+        type: 'message_delta',
+        delta: { stop_reason: 'tool_use' },
+        usage: { output_tokens: 12 },
+      })}\n\n` +
+      `event: message_stop\ndata: {"type":"message_stop"}\n\n`;
+
+    const retention = { maxInlineToolScreenshots: 2 };
+    let cachedCall = 0;
+    const cachedBridge = createAnthropicMessagesFetch({
+      baseUrl: 'https://api.anthropic.com/v1',
+      apiKey: 'sk-ant-test',
+      screenshotRetention: retention,
+      upstreamFetch: async (_input: string | URL | Request, init?: RequestInit) => {
+        cachedCall += 1;
+        if (typeof init?.body === 'string') capturedCachedBodies.push(init.body);
+        const sse = makeSseEventsForStep(cachedCall);
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(encoder.encode(sse));
+              controller.close();
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'text/event-stream; charset=utf-8' } },
+        );
+      },
+    });
+
+    const tools = [
+      {
+        type: 'function',
+        function: {
+          name: 'hi0_screenshot',
+          description: 'Capture stage screenshot',
+          parameters: {
+            type: 'object',
+            properties: { step: { type: 'number' } },
+          },
+        },
+      },
+    ];
+
+    const history: Array<Record<string, unknown>> = [
+      { role: 'system', content: 'System prompt.' },
+      { role: 'user', content: 'Run 4 visual steps.' },
+    ];
+
+    for (let step = 1; step <= 4; step += 1) {
+      const openAiReq = {
+        model: 'claude-sonnet-5-5',
+        stream: true,
+        reasoning_effort: 'high',
+        tools,
+        messages: history,
+      };
+      const reqBodyStr = JSON.stringify(openAiReq);
+
+      // Run through persistent cached bridge (reuses incremental message/tool/image caches across steps)
+      const cachedRes = await cachedBridge('https://api.anthropic.com/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: reqBodyStr,
+      });
+      const cachedSse = await cachedRes.text();
+      cachedSseOutputs.push(cachedSse);
+
+      // Compare against a fresh uncached translation baseline (with equivalent ThinkingSignatureCache state via a cold bridge for step 1, or direct compare on non-signature fields + exact signature match)
+      const freshBodies: string[] = [];
+      const coldBridge = createAnthropicMessagesFetch({
+        baseUrl: 'https://api.anthropic.com/v1',
+        apiKey: 'sk-ant-test',
+        screenshotRetention: retention,
+        upstreamFetch: async (_input: string | URL | Request, init?: RequestInit) => {
+          if (typeof init?.body === 'string') freshBodies.push(init.body);
+          const sse = makeSseEventsForStep(step);
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(encoder.encode(sse));
+                controller.close();
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'text/event-stream; charset=utf-8' } },
+          );
+        },
+      });
+
+      // Normalize `created` timestamp in SSE chunks before comparing byte-for-byte
+      const coldRes = await coldBridge('https://api.anthropic.com/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: reqBodyStr,
+      });
+      uncachedSseOutputs.push(await coldRes.text());
+      assert.equal(
+        cachedSseOutputs[step - 1].replace(/"created":\d+/g, '"created":0'),
+        uncachedSseOutputs[step - 1].replace(/"created":\d+/g, '"created":0'),
+        `SSE output mismatch on step ${step}`,
+      );
+
+      // Verify exact byte-for-byte request JSON equivalence against direct uncached translateOpenAIChatToAnthropicMessages
+      // (on step 1 no prior signatures exist yet; on steps 2..4 verify exact messages, cache_control, tools, and screenshot eviction)
+      if (step === 1) {
+        const directUncached = translateOpenAIChatToAnthropicMessages(
+          JSON.parse(reqBodyStr) as Record<string, unknown>,
+          { isOfficialAnthropic: true, screenshotRetention: retention },
+        );
+        assert.equal(capturedCachedBodies[0], JSON.stringify(directUncached.body));
+      } else {
+        const parsedCached = JSON.parse(capturedCachedBodies[step - 1]) as {
+          messages: Array<{ role: string; content: Array<Record<string, unknown>> }>;
+          tools: Array<Record<string, unknown>>;
+        };
+        const parsedFresh = JSON.parse(freshBodies[0]) as {
+          messages: Array<{ role: string; content: Array<Record<string, unknown>> }>;
+          tools: Array<Record<string, unknown>>;
+        };
+        // Tools must be byte-for-byte identical
+        assert.equal(JSON.stringify(parsedCached.tools), JSON.stringify(parsedFresh.tools));
+
+        // Verify signed thinking blocks were preserved on assistant messages in cachedBridge
+        const assistantMsgs = parsedCached.messages.filter((m) => m.role === 'assistant');
+        for (let a = 0; a < assistantMsgs.length; a += 1) {
+          assert.deepEqual(assistantMsgs[a].content[0], {
+            type: 'thinking',
+            thinking: `Reasoning step ${a + 1}`,
+            signature: `sig_step_${a + 1}`,
+          });
+        }
+
+        // Strip thinking blocks (which only cachedBridge recorded from prior SSE responses) and assert byte-for-byte equality on all messages, cache_control breakpoints, and evicted screenshot placeholders!
+        const stripThinking = (msgs: typeof parsedCached.messages) =>
+          msgs.map((m) => ({
+            ...m,
+            content: m.content.filter((b) => b.type !== 'thinking'),
+          }));
+        assert.equal(
+          JSON.stringify(stripThinking(parsedCached.messages)),
+          JSON.stringify(stripThinking(parsedFresh.messages)),
+          `Request JSON mismatch on step ${step}`,
+        );
+      }
+
+      // Append assistant tool call + tool screenshot for the next step
+      history.push({
+        role: 'assistant',
+        content: `Step ${step}`,
+        reasoning_content: `Reasoning step ${step}`,
+        tool_calls: [
+          {
+            id: `toolu_eq_${step}`,
+            type: 'function',
+            function: { name: 'hi0_screenshot', arguments: `{"step":${step}}` },
+          },
+        ],
+      });
+      history.push({
+        role: 'tool',
+        tool_call_id: `toolu_eq_${step}`,
+        content: [
+          { type: 'text', text: `{"ok":true,"step":${step}}` },
+          {
+            type: 'image_url',
+            image_url: {
+              url: `data:image/png;base64,${String.fromCharCode(64 + step).repeat(120)}`,
+            },
+          },
+        ],
+      });
+    }
+
+    // Confirm step 4 evicted step 1's screenshot and retained steps 2 and 3
+    const finalReq = JSON.parse(capturedCachedBodies[3]) as {
+      messages: Array<{ role: string; content: Array<Record<string, unknown>> }>;
+    };
+    const toolResults = finalReq.messages.flatMap((m) =>
+      m.content.filter((b) => b.type === 'tool_result'),
+    );
+    assert.equal(toolResults.length, 3);
+    assert.equal(
+      JSON.stringify(toolResults[0].content).includes('Historical tool screenshot omitted'),
+      true,
+      'Step 1 screenshot should be evicted by step 4',
+    );
+    assert.equal(
+      JSON.stringify(toolResults[1].content).includes('B'.repeat(120)),
+      true,
+      'Step 2 screenshot should be retained on step 4',
+    );
+    assert.equal(
+      JSON.stringify(toolResults[2].content).includes('C'.repeat(120)),
+      true,
+      'Step 3 screenshot should be retained on step 4',
+    );
+    // Only the final block of the final message should carry cache_control
+    const blocksWithCacheControl = finalReq.messages.flatMap((m) =>
+      m.content.filter((b) => b.cache_control !== undefined),
+    );
+    assert.equal(blocksWithCacheControl.length, 1);
   });
 });
