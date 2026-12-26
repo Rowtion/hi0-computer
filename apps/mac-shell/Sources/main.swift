@@ -3553,7 +3553,11 @@ private enum MacKeychainVault {
             switch get(account: account) {
             case .found(let secret):
                 if let out = secret.data(using: .utf8) {
-                    FileHandle.standardOutput.write(out)
+                    do {
+                        try FileHandle.standardOutput.write(contentsOf: out)
+                    } catch {
+                        return 1
+                    }
                 }
                 return 0
             case .notFound:
@@ -3562,7 +3566,12 @@ private enum MacKeychainVault {
                 return 1
             }
         case "set":
-            let stdinData = FileHandle.standardInput.readDataToEndOfFile()
+            let stdinData: Data
+            do {
+                stdinData = try FileHandle.standardInput.readToEnd() ?? Data()
+            } catch {
+                return 1
+            }
             let secret = (String(data: stdinData, encoding: .utf8) ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !secret.isEmpty else {
