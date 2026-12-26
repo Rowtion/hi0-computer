@@ -253,6 +253,8 @@
   "activity.managed.exportMarkdown": "Export Markdown (.md)",
   "activity.managed.exportJson": "Export JSON (.json)",
   "activity.managed.rerunAction": "Re-run",
+  "activity.managed.openInActivity": "Open in Activity",
+  "activity.managed.postRunActionsAria": "Post-run session actions",
   "activity.managed.attachFileAria": "Attach image or file",
   "activity.managed.removeAttachmentAria": "Remove attachment",
   "activity.queue.railLabel": "Queue & Schedules",

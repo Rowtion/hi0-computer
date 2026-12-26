@@ -1645,6 +1645,46 @@
 
 .hi0-spatial-task-window__bar {
   gap: 8px;
+  container-type: inline-size;
+}
+
+.hi0-spatial-task-window__activity-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--hi0-border);
+  background: var(--hi0-card);
+  color: var(--hi0-ink);
+  font-size: 12px;
+  font-weight: 550;
+  white-space: nowrap;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.hi0-spatial-task-window__activity-btn:hover {
+  background: var(--hi0-control-hover);
+  border-color: var(--hi0-border-strong);
+  color: var(--hi0-ink-strong);
+}
+
+.hi0-spatial-task-window__activity-btn:focus-visible {
+  outline: 2px solid var(--hi0-accent);
+  outline-offset: 1px;
+}
+
+@container (max-width: 390px) {
+  .hi0-spatial-task-window__activity-btn {
+    padding: 0 7px;
+  }
+
+  .hi0-spatial-task-window__activity-btn-label {
+    display: none;
+  }
 }
 
 .hi0-spatial-task-window__glyph {
@@ -1689,6 +1729,7 @@
   display: flex;
   flex-direction: column;
   background: var(--hi0-card);
+  container-type: inline-size;
 }
 
 .hi0-spatial-task-window__content {
@@ -1716,6 +1757,12 @@
   margin: 0 auto;
   padding: 28px 34px 40px;
   box-sizing: border-box;
+}
+
+@container (max-width: 440px) {
+  .hi0-spatial-task-window__sheet {
+    padding: 20px 16px 28px;
+  }
 }
 
 .hi0-spatial-task-window .hi0-act-console__body {
@@ -1762,6 +1809,35 @@
   color: var(--hi0-ink);
   font-size: 13.5px;
   line-height: 1.6;
+}
+
+.hi0-spatial-task-window__post-run {
+  margin-top: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.hi0-spatial-task-window__post-run-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.hi0-spatial-task-window__post-run-actions {
+  flex: 1 1 auto;
+}
+
+.hi0-spatial-task-window__budget-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
 }
 
 .hi0-spatial-deliverable[data-spotlight-hero='true'] {
