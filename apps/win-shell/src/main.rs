@@ -2006,6 +2006,27 @@ fn shutdown_hub(hub_state: &Arc<Mutex<HubState>>) {
     hub_state.lock().unwrap().job = None;
 }
 
+/// Synchronously runs bounded Hub shutdown and shell log flushing for `WM_ENDSESSION`.
+///
+/// Atomically claims `terminating` so teardown runs at most once even if `WM_ENDSESSION` fires
+/// multiple times, races with tray quit, or is followed by the queued `UserEvent::EndSession`.
+fn run_end_session_teardown(
+    reason: EndSessionReason,
+    hub_state: &Arc<Mutex<HubState>>,
+    terminating: &AtomicBool,
+) -> bool {
+    if terminating.swap(true, Ordering::SeqCst) {
+        return false;
+    }
+    log_shell(&format!(
+        "graceful shutdown via WM_ENDSESSION (close_app={}, logoff={}, critical={}, flags=0x{:x})",
+        reason.close_app, reason.logoff, reason.critical, reason.raw_flags
+    ));
+    shutdown_hub(hub_state);
+    flush_shell_logs(SHELL_LOG_FLUSH_TIMEOUT);
+    true
+}
+
 fn is_valid_vault_account(account: &str) -> bool {
     !account.is_empty()
         && account.len() <= 128
@@ -2455,7 +2476,10 @@ fn main() {
     {
         apply_window_chrome(window.hwnd(), initial_is_dark);
         let end_session_proxy = proxy.clone();
+        let end_session_hub_state = Arc::clone(&hub_state);
+        let end_session_terminating = Arc::clone(&terminating);
         if !install_end_session_handler(window.hwnd(), move |reason| {
+            run_end_session_teardown(reason, &end_session_hub_state, &end_session_terminating);
             let _ = end_session_proxy.send_event(UserEvent::EndSession(reason));
         }) {
             log_shell("warning: failed to install Win32 WM_ENDSESSION subclass handler");
@@ -3501,22 +3525,10 @@ fn main() {
                     _ => {}
                 },
                 UserEvent::EndSession(reason) => {
-                    if terminating.swap(true, Ordering::SeqCst) {
-                        drop(tray.take());
-                        drop(webview.take());
-                        single_instance.take();
-                        flush_shell_logs(SHELL_LOG_FLUSH_TIMEOUT);
-                        *control_flow = ControlFlow::Exit;
-                        return;
-                    }
-                    log_shell(&format!(
-                        "graceful shutdown via WM_ENDSESSION (close_app={}, logoff={}, critical={}, flags=0x{:x})",
-                        reason.close_app, reason.logoff, reason.critical, reason.raw_flags
-                    ));
+                    run_end_session_teardown(reason, &hub_state, &terminating);
                     hide_unload.cancel();
                     drop(tray.take());
                     drop(webview.take());
-                    shutdown_hub(&hub_state);
                     single_instance.take();
                     flush_shell_logs(SHELL_LOG_FLUSH_TIMEOUT);
                     *control_flow = ControlFlow::Exit;
@@ -3555,13 +3567,13 @@ mod tests {
         compute_initial_window_bounds, decide_pre_spawn_hub_action, ensure_hub_child_started,
         is_allowed_ipc_request, is_trusted_ipc_sender_uri, is_trusted_media_permission_uri,
         plan_ensure_webview_loaded, plan_hub_crash_recovery, plan_webview_failure_action,
-        should_apply_shell_wake, should_label_hide, should_reclaim_existing_hub,
-        should_show_window_on_launch, shutdown_hub, startup_error_html,
-        stop_hub_for_restart_if_generation, wait_for_hub_readiness, ActiveErrorPage,
-        EnsureWebViewAction, HideUnloadScheduler, HubCrashAction, HubReadinessOutcome,
-        HubSpawnTransition, HubState, InitialWindowBounds, IpcMessage, MainFrameNavPolicy,
-        NewWindowPolicy, PreSpawnHubAction, WebViewCrashTracker, WebViewFailureAction,
-        HIDE_UNLOAD_GRACE, NATIVE_BRIDGE_INIT_SCRIPT,
+        run_end_session_teardown, should_apply_shell_wake, should_label_hide,
+        should_reclaim_existing_hub, should_show_window_on_launch, shutdown_hub,
+        startup_error_html, stop_hub_for_restart_if_generation, wait_for_hub_readiness,
+        ActiveErrorPage, EnsureWebViewAction, HideUnloadScheduler, HubCrashAction,
+        HubReadinessOutcome, HubSpawnTransition, HubState, InitialWindowBounds, IpcMessage,
+        MainFrameNavPolicy, NewWindowPolicy, PreSpawnHubAction, WebViewCrashTracker,
+        WebViewFailureAction, HIDE_UNLOAD_GRACE, NATIVE_BRIDGE_INIT_SCRIPT,
     };
     use crate::runtime::{
         build_hub_auth_url, build_hub_process_command, build_terminate_stale_hub_ps_script,
@@ -4662,6 +4674,117 @@ mod tests {
                 raw_flags: 0,
             })
         );
+    }
+
+    #[test]
+    fn end_session_teardown_shuts_down_hub_once_and_is_idempotent() {
+        use crate::win32::{EndSessionReason, ENDSESSION_CLOSEAPP_FLAG};
+
+        let hub_state = make_test_hub_state(18129);
+        let terminating = AtomicBool::new(false);
+
+        let transition = ensure_hub_child_started(
+            &hub_state,
+            &terminating,
+            None,
+            |_port, _token, _job| Ok(spawn_dummy_long_lived_child()),
+            |_stdout| {},
+        )
+        .expect("initial spawn should succeed");
+        let gen1 = match transition {
+            HubSpawnTransition::Spawned { generation, .. } => generation,
+            other => panic!("expected Spawned, got {other:?}"),
+        };
+        {
+            let mut g = hub_state.lock().unwrap();
+            g.loaded = true;
+            assert!(g.child.is_some());
+            assert!(g.job.is_some());
+            assert!(g.shell_owns_hub);
+        }
+
+        let reason = EndSessionReason {
+            close_app: true,
+            critical: false,
+            logoff: false,
+            raw_flags: ENDSESSION_CLOSEAPP_FLAG,
+        };
+
+        // First call claims termination, stops the Hub child, and drops the Job Object
+        assert!(run_end_session_teardown(reason, &hub_state, &terminating));
+        assert!(terminating.load(Ordering::SeqCst));
+        let gen_after_first = {
+            let g = hub_state.lock().unwrap();
+            assert!(g.child.is_none());
+            assert!(g.job.is_none());
+            assert!(!g.loaded);
+            assert!(!g.shell_owns_hub);
+            assert_eq!(g.hub_generation, gen1.wrapping_add(1));
+            g.hub_generation
+        };
+
+        // Duplicate call (e.g. queued UserEvent::EndSession or repeated WM_ENDSESSION) is a no-op
+        assert!(!run_end_session_teardown(reason, &hub_state, &terminating));
+        assert_eq!(hub_state.lock().unwrap().hub_generation, gen_after_first);
+    }
+
+    #[test]
+    fn end_session_teardown_is_noop_when_already_terminating() {
+        use crate::win32::{EndSessionReason, ENDSESSION_LOGOFF_FLAG};
+
+        let hub_state = make_test_hub_state(18130);
+        let terminating = AtomicBool::new(true);
+        let initial_gen = hub_state.lock().unwrap().hub_generation;
+
+        let reason = EndSessionReason {
+            close_app: false,
+            critical: false,
+            logoff: true,
+            raw_flags: ENDSESSION_LOGOFF_FLAG,
+        };
+
+        assert!(!run_end_session_teardown(reason, &hub_state, &terminating));
+        assert!(terminating.load(Ordering::SeqCst));
+        assert_eq!(hub_state.lock().unwrap().hub_generation, initial_gen);
+    }
+
+    #[test]
+    fn end_session_wparam_zero_ignores_and_keeps_hub_running() {
+        use crate::win32::{classify_end_session, EndSessionAction, ENDSESSION_CLOSEAPP_FLAG};
+
+        let hub_state = make_test_hub_state(18131);
+        let terminating = AtomicBool::new(false);
+
+        let transition = ensure_hub_child_started(
+            &hub_state,
+            &terminating,
+            None,
+            |_port, _token, _job| Ok(spawn_dummy_long_lived_child()),
+            |_stdout| {},
+        )
+        .expect("initial spawn should succeed");
+        let gen1 = match transition {
+            HubSpawnTransition::Spawned { generation, .. } => generation,
+            other => panic!("expected Spawned, got {other:?}"),
+        };
+
+        // Simulate WM_ENDSESSION with wParam == 0 (aborted session end)
+        let action = classify_end_session(false, ENDSESSION_CLOSEAPP_FLAG);
+        assert_eq!(action, EndSessionAction::Ignore);
+        if let EndSessionAction::GracefulShutdown(reason) = action {
+            run_end_session_teardown(reason, &hub_state, &terminating);
+        }
+
+        assert!(!terminating.load(Ordering::SeqCst));
+        {
+            let g = hub_state.lock().unwrap();
+            assert!(g.child.is_some());
+            assert!(g.job.is_some());
+            assert_eq!(g.hub_generation, gen1);
+        }
+
+        // Clean up dummy child before test finishes
+        shutdown_hub(&hub_state);
     }
 
     fn spawn_dummy_long_lived_child() -> Child {
