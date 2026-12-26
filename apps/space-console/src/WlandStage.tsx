@@ -10,6 +10,7 @@ import {
   type ViewWindow,
   type WindowEntry,
   type Wland,
+  type WlandOptions,
 } from 'wland/client';
 import wasmUrl from 'wland/wland.wasm?url';
 import type { ControlState } from '@hi0/protocol';
@@ -74,9 +75,11 @@ import {
   type DesktopAudioState,
 } from './lib/desktop-audio-player';
 import {
+  computeWaylandReconnectDelayMs,
   isWaylandDisplayPaused,
   shouldConnectWaylandDisplay,
 } from './lib/display-lifecycle';
+import { createWlandWithPreloadedWasm, preloadWlandWasm } from './lib/wland-wasm';
 import type { VmLifecycleState } from './stores/hub-status-store';
 import { lazyWithReload } from './lib/lazy-with-reload';
 
@@ -86,6 +89,14 @@ const Hi0BrowserWindow = lazyWithReload(() =>
 const HostBrowserViewport = lazyWithReload(() =>
   import('./components/HostBrowserViewport').then((mod) => ({ default: mod.HostBrowserViewport })),
 );
+
+if (
+  typeof window !== 'undefined' &&
+  typeof fetch === 'function' &&
+  typeof WebAssembly !== 'undefined'
+) {
+  void preloadWlandWasm(wasmUrl).catch(() => {});
+}
 import { t, useI18n } from './i18n';
 import {
   appendViewerTokenToUrl,
@@ -1530,7 +1541,13 @@ export const WlandStage = memo(function WlandStage({
   const [takenOver, setTakenOver] = useState(false);
   const [reconnectTick, setReconnectTick] = useState(0);
   const retryCountRef = useRef(0);
+  const hasSyncedOnceRef = useRef(false);
   const [dragSnapZone, setDragSnapZone] = useState<DragSnapZone>(null);
+
+  useEffect(() => {
+    if (typeof fetch !== 'function' || typeof WebAssembly === 'undefined') return;
+    void preloadWlandWasm(wasmUrl).catch(() => {});
+  }, []);
 
   // Hi0 Host GPU Browser window state (single clean browser, zero container-Wayland tab reparenting)
   const browserViewportRef = useRef<HTMLDivElement | null>(null);
@@ -2988,7 +3005,10 @@ export const WlandStage = memo(function WlandStage({
       // Show quiet 'reconnecting' for transient blips (hub restart / Mac wake);
       // only escalate to the action pill after several failed attempts, while STILL retrying in background.
       setLinkStatus(retryCountRef.current >= 5 ? 'error' : 'reconnecting');
-      const delayMs = Math.min(3000, 600 + (retryCountRef.current - 1) * 500);
+      const delayMs = computeWaylandReconnectDelayMs({
+        retryCount: retryCountRef.current,
+        hasSyncedOnce: hasSyncedOnceRef.current,
+      });
       retryTimer = window.setTimeout(() => {
         retryTimer = undefined;
         if (!cancelled) setReconnectTick((n) => n + 1);
@@ -3029,81 +3049,88 @@ export const WlandStage = memo(function WlandStage({
       reportWindowsToHub(list);
     };
 
-    void createWland({
-      container: el,
-      wasm: wasmUrl,
-      link: createWsLink(wsUrl),
-      webgl: 'auto',
-      decorations: 'server',
-      manageDisplay: false,
-      // Keep Wayland clipboard isolated from focus-triggered navigator.clipboard.readText()
-      // polling (which repeatedly triggers browser clipboard-read permission popups);
-      // explicit user paste gestures are bridged cleanly via the DOM `paste` event below.
-      clipboard: false,
-      dnd: true,
-      onWindowsChange() {
-        if (!instance || cancelled) return;
-        applyPendingAgentLayouts(instance);
-        publish(instance);
-      },
-      onFocusChange() {
-        if (!instance || cancelled) return;
-        publish(instance);
-      },
-      onEvent(ev) {
-        if (cancelled) return;
-        if (ev.type === 'open') {
-          setTakenOver(false);
-          setLinkStatus('connecting');
-        } else if (ev.type === 'synced') {
-          retryCountRef.current = 0;
-          setTakenOver(false);
-          setLinkStatus('synced');
-          if (instance) {
-            syncBounds(instance);
-            publish(instance);
-            if (!isAgentControlRef.current) {
-              hydrateManualLayouts(instance);
-            }
-          }
-        } else if (ev.type === 'commit') {
-          if (ev.role === ROLE_TOPLEVEL && ev.logicalWidth > 0 && ev.logicalHeight > 0) {
-            const key = `${ev.conn}:${ev.surface}`;
-            const sig = `${ev.logicalWidth}x${ev.logicalHeight}`;
-            if (surfaceLogicalSizes.get(key) !== sig) {
-              surfaceLogicalSizes.set(key, sig);
-              if (instance && !commitRefitRaf) {
-                commitRefitRaf = requestAnimationFrame(() => {
-                  commitRefitRaf = 0;
-                  if (!cancelled && instance) publish(instance);
-                });
+    void createWlandWithPreloadedWasm(
+      createWland,
+      (wasm): WlandOptions => ({
+        container: el,
+        wasm,
+        link: createWsLink(wsUrl),
+        webgl: 'auto',
+        decorations: 'server',
+        manageDisplay: false,
+        // Keep Wayland clipboard isolated from focus-triggered navigator.clipboard.readText()
+        // polling (which repeatedly triggers browser clipboard-read permission popups);
+        // explicit user paste gestures are bridged cleanly via the DOM `paste` event below.
+        clipboard: false,
+        dnd: true,
+        onWindowsChange() {
+          if (!instance || cancelled) return;
+          applyPendingAgentLayouts(instance);
+          publish(instance);
+        },
+        onFocusChange() {
+          if (!instance || cancelled) return;
+          publish(instance);
+        },
+        onEvent(ev) {
+          if (cancelled) return;
+          if (ev.type === 'open') {
+            setTakenOver(false);
+            setLinkStatus('connecting');
+          } else if (ev.type === 'synced') {
+            hasSyncedOnceRef.current = true;
+            retryCountRef.current = 0;
+            setTakenOver(false);
+            setLinkStatus('synced');
+            if (instance) {
+              syncBounds(instance);
+              publish(instance);
+              if (!isAgentControlRef.current) {
+                hydrateManualLayouts(instance);
               }
             }
-          }
-        } else if (ev.type === 'maximize' || ev.type === 'fullscreen') {
-          if (instance) {
-            const vw = instance.view.window(ev.conn, ev.surface);
-            if (vw && !vw.maximized && !vw.fullscreen) {
-              const pendingSide = pendingSnapsRef.current.get(vw.key);
-              if (pendingSide) {
-                pendingSnapsRef.current.delete(vw.key);
-                applyWindowRect(instance, vw, computeSnapRect(pendingSide, getStageViewport(el)));
+          } else if (ev.type === 'commit') {
+            if (ev.role === ROLE_TOPLEVEL && ev.logicalWidth > 0 && ev.logicalHeight > 0) {
+              const key = `${ev.conn}:${ev.surface}`;
+              const sig = `${ev.logicalWidth}x${ev.logicalHeight}`;
+              if (surfaceLogicalSizes.get(key) !== sig) {
+                surfaceLogicalSizes.set(key, sig);
+                if (instance && !commitRefitRaf) {
+                  commitRefitRaf = requestAnimationFrame(() => {
+                    commitRefitRaf = 0;
+                    if (!cancelled && instance) publish(instance);
+                  });
+                }
               }
             }
-          }
-        } else if (ev.type === 'close') {
-          if (ev.takenOver) {
-            setTakenOver(true);
-            setLinkStatus('error');
-          } else {
+          } else if (ev.type === 'maximize' || ev.type === 'fullscreen') {
+            if (instance) {
+              const vw = instance.view.window(ev.conn, ev.surface);
+              if (vw && !vw.maximized && !vw.fullscreen) {
+                const pendingSide = pendingSnapsRef.current.get(vw.key);
+                if (pendingSide) {
+                  pendingSnapsRef.current.delete(vw.key);
+                  applyWindowRect(instance, vw, computeSnapRect(pendingSide, getStageViewport(el)));
+                }
+              }
+            }
+          } else if (ev.type === 'close') {
+            if (ev.takenOver) {
+              setTakenOver(true);
+              setLinkStatus('error');
+            } else {
+              scheduleReconnect();
+            }
+          } else if (ev.type === 'error') {
             scheduleReconnect();
           }
-        } else if (ev.type === 'error') {
-          scheduleReconnect();
-        }
-      },
-    })
+        },
+      }),
+      wasmUrl,
+      { isCancelled: () => cancelled },
+    )
       .then((wl) => {
+        if (!wl) return;
         if (cancelled) {
           wl.dispose();
           return;

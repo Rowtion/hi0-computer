@@ -1935,3 +1935,157 @@ test('DisplayMux backpressure-checks deferred shadow FRAME_ACK up to 320ms ceili
     await new Promise<void>((r) => mockUpstream.close(() => r()));
   }
 });
+
+test('DisplayMux retries transient pre-sync boot handoff closes without closing viewers, while preserving 4000 and exhaustion 1001', async () => {
+  // 1. Transient pre-sync close (1001) on first upstream attempt retries transparently and delivers SYNCED
+  {
+    let upstreamAttempts = 0;
+    const mockUpstream = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+    await new Promise<void>((r) => mockUpstream.once('listening', r));
+    const upPort = (mockUpstream.address() as net.AddressInfo).port;
+
+    mockUpstream.on('connection', (ws) => {
+      upstreamAttempts += 1;
+      const attempt = upstreamAttempts;
+      ws.on('message', (data) => {
+        const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
+        for (const f of splitStreamV2Frames(buf)) {
+          if (f[0] === FRAME_CALL && f.readUInt16LE(1) === 1) {
+            if (attempt === 1) {
+              // Simulate brief compositor restart before sending any frames
+              ws.close(1001, 'boot handoff reset');
+            } else {
+              ws.send(Buffer.concat([encodeFeature(4), encodeEvent(13)]), { binary: true });
+            }
+          }
+        }
+      });
+    });
+
+    const mux = new DisplayMux({
+      upstreamWsUrl: `ws://127.0.0.1:${upPort}/ws`,
+      canForwardInput: () => true,
+      maxBootHandoffRetries: 2,
+      bootHandoffRetryDelayMs: 20,
+    });
+
+    const frontWss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+    await new Promise<void>((r) => frontWss.once('listening', r));
+    const frontPort = (frontWss.address() as net.AddressInfo).port;
+    frontWss.on('connection', (ws) => mux.attachViewer(ws, 'local-console'));
+
+    let viewerClosed = false;
+    const viewer = new WebSocket(`ws://127.0.0.1:${frontPort}`);
+    viewer.on('close', () => {
+      viewerClosed = true;
+    });
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const guard = setTimeout(() => reject(new Error('Viewer did not receive SYNCED after boot handoff retry')), 2000);
+        viewer.on('open', () => viewer.send(encodeCall(1, Buffer.alloc(12)), { binary: true }));
+        viewer.on('message', (d) => {
+          const b = Buffer.isBuffer(d) ? d : Buffer.from(d as ArrayBuffer);
+          if (splitStreamV2Frames(b).some((f) => f[0] === FRAME_EVENT && f.readUInt16LE(1) === 13)) {
+            clearTimeout(guard);
+            resolve();
+          }
+        });
+      });
+
+      assert.equal(upstreamAttempts, 2, 'DisplayMux must transparently retry upstream once during boot handoff');
+      assert.equal(viewerClosed, false, 'Viewer must stay open across transient pre-sync boot handoff');
+    } finally {
+      viewer.close();
+      mux.close();
+      await new Promise<void>((r) => frontWss.close(() => r()));
+      await new Promise<void>((r) => mockUpstream.close(() => r()));
+    }
+  }
+
+  // 2. Close code 4000 (takenOver) before sync must NOT be retried and must propagate 4000 immediately
+  {
+    let upstreamAttempts = 0;
+    const mockUpstream = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+    await new Promise<void>((r) => mockUpstream.once('listening', r));
+    const upPort = (mockUpstream.address() as net.AddressInfo).port;
+
+    mockUpstream.on('connection', (ws) => {
+      upstreamAttempts += 1;
+      ws.close(4000, 'takenOver');
+    });
+
+    const mux = new DisplayMux({
+      upstreamWsUrl: `ws://127.0.0.1:${upPort}/ws`,
+      canForwardInput: () => true,
+      maxBootHandoffRetries: 2,
+      bootHandoffRetryDelayMs: 20,
+    });
+
+    const frontWss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+    await new Promise<void>((r) => frontWss.once('listening', r));
+    const frontPort = (frontWss.address() as net.AddressInfo).port;
+    frontWss.on('connection', (ws) => mux.attachViewer(ws, 'local-console'));
+
+    const viewer = new WebSocket(`ws://127.0.0.1:${frontPort}`);
+    try {
+      const closeCode = await new Promise<number>((resolve, reject) => {
+        const guard = setTimeout(() => reject(new Error('Viewer did not receive 4000 close')), 2000);
+        viewer.once('close', (code) => {
+          clearTimeout(guard);
+          resolve(code);
+        });
+      });
+      assert.equal(closeCode, 4000, '4000 takenOver must be propagated immediately');
+      assert.equal(upstreamAttempts, 1, '4000 takenOver must never trigger boot handoff retries');
+    } finally {
+      viewer.terminate();
+      mux.close();
+      await new Promise<void>((r) => frontWss.close(() => r()));
+      await new Promise<void>((r) => mockUpstream.close(() => r()));
+    }
+  }
+
+  // 3. Exhausting maxBootHandoffRetries closes viewer cleanly with 1001
+  {
+    let upstreamAttempts = 0;
+    const mockUpstream = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+    await new Promise<void>((r) => mockUpstream.once('listening', r));
+    const upPort = (mockUpstream.address() as net.AddressInfo).port;
+
+    mockUpstream.on('connection', (ws) => {
+      upstreamAttempts += 1;
+      ws.close(1011, 'upstream unavailable');
+    });
+
+    const mux = new DisplayMux({
+      upstreamWsUrl: `ws://127.0.0.1:${upPort}/ws`,
+      canForwardInput: () => true,
+      maxBootHandoffRetries: 2,
+      bootHandoffRetryDelayMs: 15,
+    });
+
+    const frontWss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+    await new Promise<void>((r) => frontWss.once('listening', r));
+    const frontPort = (frontWss.address() as net.AddressInfo).port;
+    frontWss.on('connection', (ws) => mux.attachViewer(ws, 'local-console'));
+
+    const viewer = new WebSocket(`ws://127.0.0.1:${frontPort}`);
+    try {
+      const closeCode = await new Promise<number>((resolve, reject) => {
+        const guard = setTimeout(() => reject(new Error('Viewer did not close after retry exhaustion')), 2000);
+        viewer.once('close', (code) => {
+          clearTimeout(guard);
+          resolve(code);
+        });
+      });
+      assert.equal(closeCode, 1001, 'Exhausted boot handoff retries must close viewer with 1001');
+      assert.equal(upstreamAttempts, 3, 'Initial attempt + 2 boot handoff retries = 3 total attempts');
+    } finally {
+      viewer.terminate();
+      mux.close();
+      await new Promise<void>((r) => frontWss.close(() => r()));
+      await new Promise<void>((r) => mockUpstream.close(() => r()));
+    }
+  }
+});

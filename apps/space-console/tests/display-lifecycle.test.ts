@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import test from 'node:test';
 import {
+  computeWaylandReconnectDelayMs,
   isWaylandDisplayPaused,
   shouldConnectWaylandDisplay,
 } from '../src/lib/display-lifecycle';
@@ -215,4 +216,26 @@ test('App passes vmLifecycleState and WlandStage gates /ws/display, retry state,
     /if \(ev\.takenOver\) \{\s*setTakenOver\(true\);\s*setLinkStatus\('error'\);/,
     'WlandStage must preserve takenOver handling',
   );
+});
+
+test('computeWaylandReconnectDelayMs uses fast boot retries before first synced and transitions to 600-3000ms steady-state backoff', () => {
+  // Boot phase (before first synced): first two retries use fast tier (100ms, 150ms), then 600..3000ms
+  assert.equal(computeWaylandReconnectDelayMs({ retryCount: 1, hasSyncedOnce: false }), 100);
+  assert.equal(computeWaylandReconnectDelayMs({ retryCount: 2, hasSyncedOnce: false }), 150);
+  assert.equal(computeWaylandReconnectDelayMs({ retryCount: 3, hasSyncedOnce: false }), 600);
+  assert.equal(computeWaylandReconnectDelayMs({ retryCount: 4, hasSyncedOnce: false }), 1100);
+  assert.equal(computeWaylandReconnectDelayMs({ retryCount: 5, hasSyncedOnce: false }), 1600);
+  assert.equal(computeWaylandReconnectDelayMs({ retryCount: 6, hasSyncedOnce: false }), 2100);
+  assert.equal(computeWaylandReconnectDelayMs({ retryCount: 7, hasSyncedOnce: false }), 2600);
+  assert.equal(computeWaylandReconnectDelayMs({ retryCount: 8, hasSyncedOnce: false }), 3000);
+  assert.equal(computeWaylandReconnectDelayMs({ retryCount: 12, hasSyncedOnce: false }), 3000);
+
+  // Steady state (after first synced): existing 600ms -> 3000ms linear backoff
+  assert.equal(computeWaylandReconnectDelayMs({ retryCount: 1, hasSyncedOnce: true }), 600);
+  assert.equal(computeWaylandReconnectDelayMs({ retryCount: 2, hasSyncedOnce: true }), 1100);
+  assert.equal(computeWaylandReconnectDelayMs({ retryCount: 3, hasSyncedOnce: true }), 1600);
+  assert.equal(computeWaylandReconnectDelayMs({ retryCount: 4, hasSyncedOnce: true }), 2100);
+  assert.equal(computeWaylandReconnectDelayMs({ retryCount: 5, hasSyncedOnce: true }), 2600);
+  assert.equal(computeWaylandReconnectDelayMs({ retryCount: 6, hasSyncedOnce: true }), 3000);
+  assert.equal(computeWaylandReconnectDelayMs({ retryCount: 10, hasSyncedOnce: true }), 3000);
 });
