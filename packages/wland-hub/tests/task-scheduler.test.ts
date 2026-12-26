@@ -905,4 +905,90 @@ describe('wland-hub SQLite Priority Queue & Cron Scheduler', () => {
     assert.deepEqual(dispatched, [`${session2.id}:Subsequent healthy task`]);
     assert.equal(backend.getQueuedTask!(task.id)?.status, 'completed');
   });
+
+  it('persists budget caps on queued tasks and schedules and applies them to dispatched sessions', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'hi0-sched-budget-'));
+    tempDirs.push(dir);
+    const dbPath = join(dir, 'managed.sqlite');
+    const store1 = new ManagedSessionStore({ dbPath });
+
+    const nowMs = 1_770_000_000_000;
+    const sched = store1.createSchedule({
+      title: 'Nightly capped audit',
+      prompt: 'Audit dependencies',
+      priority: 'HIGH',
+      scheduleType: 'once',
+      scheduledFor: nowMs - 1_000,
+      budget: { maxSteps: 25, maxSpendUsd: 1.5 },
+    });
+    assert.deepEqual(sched.budget, { maxSteps: 25, maxSpendUsd: 1.5 });
+
+    const updatedSched = store1.updateSchedule(sched.id, {
+      budget: { maxSteps: 30, maxSpendUsd: 2.0 },
+    });
+    assert.deepEqual(updatedSched?.budget, { maxSteps: 30, maxSpendUsd: 2.0 });
+
+    const qtask = store1.enqueueTask({
+      title: 'Queued capped task',
+      prompt: 'Check build logs',
+      priority: 'LOW',
+      budget: { maxSteps: 10, maxSpendUsd: 0.75 },
+    });
+    assert.deepEqual(qtask.budget, { maxSteps: 10, maxSpendUsd: 0.75 });
+
+    // Reopen SQLite to confirm persistence across restarts
+    store1.close();
+    const store2 = new ManagedSessionStore({ dbPath });
+    closers.push(() => store2.close());
+
+    assert.deepEqual(store2.getSchedule(sched.id)?.budget, { maxSteps: 30, maxSpendUsd: 2.0 });
+    assert.deepEqual(store2.getQueuedTask(qtask.id)?.budget, { maxSteps: 10, maxSpendUsd: 0.75 });
+
+    const createdBudgets: Array<{ title?: string; budget?: { maxSteps?: number | null; maxSpendUsd?: number | null } }> = [];
+    const { scheduler } = createStoreBackedSchedulerHarness({
+      store: store2,
+      now: () => nowMs,
+      runTask: async () => {},
+      backendOverrides: {
+        createSession: (opts) => {
+          createdBudgets.push({ title: opts?.title, budget: opts?.budget });
+          const created = store2.createSession(opts);
+          return store2.getSessionDetail(created.id) ?? { ...created, messages: [] };
+        },
+      },
+    });
+    closers.push(() => scheduler.close());
+
+    // First tick promotes the HIGH-priority schedule and dispatches it with { maxSteps: 30, maxSpendUsd: 2.0 }
+    await scheduler.tick(nowMs);
+    await waitForCondition(
+      () => store2.listQueuedTasks().some((t) => t.scheduleId === sched.id && t.status === 'completed'),
+      5_000,
+      'scheduled task completion',
+    );
+
+    const promotedTask = store2.listQueuedTasks().find((t) => t.scheduleId === sched.id);
+    assert.ok(promotedTask?.sessionId);
+    assert.deepEqual(promotedTask.budget, { maxSteps: 30, maxSpendUsd: 2.0 });
+    assert.deepEqual(store2.getSessionDetail(promotedTask.sessionId)?.budget, {
+      maxSteps: 30,
+      maxSpendUsd: 2.0,
+    });
+
+    // Second tick dispatches the LOW-priority queued task with { maxSteps: 10, maxSpendUsd: 0.75 }
+    await scheduler.tick(nowMs + 1_000);
+    await waitForCondition(
+      () => store2.getQueuedTask(qtask.id)?.status === 'completed',
+      5_000,
+      'queued task completion',
+    );
+
+    const finishedQTask = store2.getQueuedTask(qtask.id);
+    assert.ok(finishedQTask?.sessionId);
+    assert.deepEqual(store2.getSessionDetail(finishedQTask.sessionId)?.budget, {
+      maxSteps: 10,
+      maxSpendUsd: 0.75,
+    });
+    assert.equal(createdBudgets.length, 2);
+  });
 });

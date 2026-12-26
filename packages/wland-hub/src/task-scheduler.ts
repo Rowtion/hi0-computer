@@ -3,7 +3,9 @@ import type {
   ManagedQueuedTask,
   ManagedQueuedTaskStatus,
   ManagedScheduleMisfirePolicy,
+  ManagedSessionBudget,
   ManagedSessionDetail,
+  ManagedSessionSummary,
   ManagedTaskPriority,
   ManagedTaskSchedule,
   ManagedTaskScheduleStatus,
@@ -24,6 +26,7 @@ export interface ManagedTaskEnqueueInput {
   scheduledFor?: number | null;
   queuedAt?: number;
   status?: 'queued' | 'paused';
+  budget?: ManagedSessionBudget | null;
 }
 
 export interface ManagedTaskUpdatePatch {
@@ -36,6 +39,7 @@ export interface ManagedTaskUpdatePatch {
   error?: string | null;
   startedAt?: number | null;
   completedAt?: number | null;
+  budget?: ManagedSessionBudget | null;
 }
 
 export interface ManagedScheduleCreateInput {
@@ -49,6 +53,7 @@ export interface ManagedScheduleCreateInput {
   timezone?: string;
   misfirePolicy?: ManagedScheduleMisfirePolicy;
   status?: 'active' | 'paused';
+  budget?: ManagedSessionBudget | null;
 }
 
 export interface ManagedScheduleUpdatePatch {
@@ -62,6 +67,7 @@ export interface ManagedScheduleUpdatePatch {
   misfirePolicy?: ManagedScheduleMisfirePolicy;
   status?: ManagedTaskScheduleStatus;
   nextRunAt?: number | null;
+  budget?: ManagedSessionBudget | null;
 }
 
 export interface ManagedScheduleDispatchInfo {
@@ -115,7 +121,14 @@ export interface ManagedTaskSchedulerBackend {
   hasActiveTurn(): boolean;
   getRunningSessionId(): string | null;
   getSession(sessionId: string): ManagedSessionDetail | null;
-  createSession(input?: { title?: string }): ManagedSessionDetail;
+  createSession(input?: {
+    title?: string;
+    budget?: ManagedSessionBudget;
+  }): ManagedSessionDetail;
+  updateSessionBudget?(
+    sessionId: string,
+    budget: ManagedSessionBudget,
+  ): ManagedSessionSummary | null;
   startQueuedTaskTurn(sessionId: string, prompt: string, taskId?: string): Promise<void>;
 }
 
@@ -351,6 +364,7 @@ export class ManagedTaskScheduler {
           priority: sched.priority,
           scheduledFor: sched.nextRunAt ?? sched.scheduledFor ?? now,
           queuedAt: now,
+          ...(sched.budget ? { budget: sched.budget } : {}),
         },
         dispatch: {
           dispatchedAt: now,
@@ -399,6 +413,7 @@ export class ManagedTaskScheduler {
         priority: sched.priority,
         scheduledFor: scheduledAt,
         queuedAt: now,
+        ...(sched.budget ? { budget: sched.budget } : {}),
       },
       dispatch: {
         dispatchedAt: now,
@@ -509,9 +524,18 @@ export class ManagedTaskScheduler {
 
       targetSessionId = claimed.sessionId;
       if (!targetSessionId || !this.backend.getSession(targetSessionId)) {
-        const created = this.backend.createSession({ title: claimed.title });
+        const created = this.backend.createSession({
+          title: claimed.title,
+          ...(claimed.budget ? { budget: claimed.budget } : {}),
+        });
         targetSessionId = created.id;
         this.backend.updateQueuedTask(claimed.id, { sessionId: targetSessionId });
+      } else if (
+        claimed.budget &&
+        (claimed.budget.maxSteps != null || claimed.budget.maxSpendUsd != null) &&
+        this.backend.updateSessionBudget
+      ) {
+        this.backend.updateSessionBudget(targetSessionId, claimed.budget);
       }
 
       if (claimed.scheduleId) {

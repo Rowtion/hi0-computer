@@ -132,6 +132,8 @@ interface RawQueuedTaskRow {
   started_at: number | null;
   completed_at: number | null;
   error: string | null;
+  max_steps: number | null;
+  max_spend_usd: number | null;
   created_at: number;
   updated_at: number;
 }
@@ -153,11 +155,35 @@ interface RawScheduleRow {
   last_queued_task_id: string | null;
   last_session_id: string | null;
   run_count: number;
+  max_steps: number | null;
+  max_spend_usd: number | null;
   created_at: number;
   updated_at: number;
 }
 
+function normalizeStoredBudget(
+  maxStepsRaw: number | null | undefined,
+  maxSpendUsdRaw: number | null | undefined,
+): ManagedSessionBudget | undefined {
+  const maxSteps =
+    typeof maxStepsRaw === 'number' && Number.isFinite(maxStepsRaw) && maxStepsRaw > 0
+      ? Math.floor(maxStepsRaw)
+      : undefined;
+  const maxSpendUsd =
+    typeof maxSpendUsdRaw === 'number' && Number.isFinite(maxSpendUsdRaw) && maxSpendUsdRaw > 0
+      ? maxSpendUsdRaw
+      : undefined;
+  if (maxSteps === undefined && maxSpendUsd === undefined) {
+    return undefined;
+  }
+  return {
+    ...(maxSteps !== undefined ? { maxSteps } : {}),
+    ...(maxSpendUsd !== undefined ? { maxSpendUsd } : {}),
+  };
+}
+
 function rowToQueuedTask(row: RawQueuedTaskRow): ManagedQueuedTask {
+  const budget = normalizeStoredBudget(row.max_steps, row.max_spend_usd);
   return {
     id: row.id,
     sessionId: row.session_id ?? null,
@@ -171,12 +197,14 @@ function rowToQueuedTask(row: RawQueuedTaskRow): ManagedQueuedTask {
     startedAt: row.started_at !== null ? Number(row.started_at) : null,
     completedAt: row.completed_at !== null ? Number(row.completed_at) : null,
     error: row.error ?? null,
+    ...(budget ? { budget } : {}),
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at),
   };
 }
 
 function rowToSchedule(row: RawScheduleRow): ManagedTaskSchedule {
+  const budget = normalizeStoredBudget(row.max_steps, row.max_spend_usd);
   return {
     id: row.id,
     sessionId: row.session_id ?? null,
@@ -194,6 +222,7 @@ function rowToSchedule(row: RawScheduleRow): ManagedTaskSchedule {
     lastQueuedTaskId: row.last_queued_task_id ?? null,
     lastSessionId: row.last_session_id ?? null,
     runCount: Number(row.run_count ?? 0),
+    ...(budget ? { budget } : {}),
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at),
   };
@@ -612,6 +641,8 @@ export class ManagedSessionStore {
         last_queued_task_id TEXT,
         last_session_id TEXT,
         run_count INTEGER NOT NULL DEFAULT 0,
+        max_steps INTEGER,
+        max_spend_usd REAL,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
@@ -632,6 +663,8 @@ export class ManagedSessionStore {
         started_at INTEGER,
         completed_at INTEGER,
         error TEXT,
+        max_steps INTEGER,
+        max_spend_usd REAL,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
@@ -729,6 +762,40 @@ export class ManagedSessionStore {
     for (const [colName, colType] of addMsgCols) {
       if (!existingMsgCols.has(colName)) {
         this.db.exec(`ALTER TABLE managed_messages ADD COLUMN ${colName} ${colType}`);
+      }
+    }
+
+    const existingScheduleCols = new Set(
+      (
+        this.db.prepare('PRAGMA table_info(managed_task_schedules)').all() as Array<{
+          name?: string;
+        }>
+      )
+        .map((c) => c.name)
+        .filter((n): n is string => typeof n === 'string'),
+    );
+    const addBudgetCols: Array<[string, string]> = [
+      ['max_steps', 'INTEGER'],
+      ['max_spend_usd', 'REAL'],
+    ];
+    for (const [colName, colType] of addBudgetCols) {
+      if (!existingScheduleCols.has(colName)) {
+        this.db.exec(`ALTER TABLE managed_task_schedules ADD COLUMN ${colName} ${colType}`);
+      }
+    }
+
+    const existingQueueCols = new Set(
+      (
+        this.db.prepare('PRAGMA table_info(managed_task_queue)').all() as Array<{
+          name?: string;
+        }>
+      )
+        .map((c) => c.name)
+        .filter((n): n is string => typeof n === 'string'),
+    );
+    for (const [colName, colType] of addBudgetCols) {
+      if (!existingQueueCols.has(colName)) {
+        this.db.exec(`ALTER TABLE managed_task_queue ADD COLUMN ${colName} ${colType}`);
       }
     }
   }
@@ -3425,6 +3492,7 @@ export class ManagedSessionStore {
     scheduledFor?: number | null;
     queuedAt?: number;
     status?: 'queued' | 'paused';
+    budget?: ManagedSessionBudget | null;
   }): { task: ManagedQueuedTask; now: number } {
     const prompt = this.scrubString(input.prompt).trim();
     if (!prompt) {
@@ -3453,15 +3521,42 @@ export class ManagedSessionStore {
       typeof input.scheduleId === 'string' && input.scheduleId.trim()
         ? input.scheduleId.trim()
         : null;
+    const maxSteps =
+      typeof input.budget?.maxSteps === 'number' &&
+      Number.isFinite(input.budget.maxSteps) &&
+      input.budget.maxSteps > 0
+        ? Math.floor(input.budget.maxSteps)
+        : null;
+    const maxSpendUsd =
+      typeof input.budget?.maxSpendUsd === 'number' &&
+      Number.isFinite(input.budget.maxSpendUsd) &&
+      input.budget.maxSpendUsd > 0
+        ? input.budget.maxSpendUsd
+        : null;
 
     this.db
       .prepare(
         `INSERT INTO managed_task_queue (
            id, session_id, schedule_id, title, prompt, priority, status,
-           queued_at, scheduled_for, started_at, completed_at, error, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?)`,
+           queued_at, scheduled_for, started_at, completed_at, error,
+           max_steps, max_spend_usd, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?)`,
       )
-      .run(id, sessionId, scheduleId, title, prompt, priority, status, queuedAt, scheduledFor, now, now);
+      .run(
+        id,
+        sessionId,
+        scheduleId,
+        title,
+        prompt,
+        priority,
+        status,
+        queuedAt,
+        scheduledFor,
+        maxSteps,
+        maxSpendUsd,
+        now,
+        now,
+      );
 
     return { task: this.getQueuedTask(id)!, now };
   }
@@ -3476,6 +3571,7 @@ export class ManagedSessionStore {
     scheduledFor?: number | null;
     queuedAt?: number;
     status?: 'queued' | 'paused';
+    budget?: ManagedSessionBudget | null;
   }): ManagedQueuedTask {
     const { task, now } = this.insertQueuedTaskRow(input);
     this.appendEvent({
@@ -3579,6 +3675,7 @@ export class ManagedSessionStore {
       error?: string | null;
       startedAt?: number | null;
       completedAt?: number | null;
+      budget?: ManagedSessionBudget | null;
     },
   ): ManagedQueuedTask | null {
     const existing = this.getQueuedTask(taskId);
@@ -3614,12 +3711,36 @@ export class ManagedSessionStore {
         : nextStatus === 'completed' || nextStatus === 'failed' || nextStatus === 'cancelled'
           ? (existing.completedAt ?? now)
           : existing.completedAt;
+    let nextMaxSteps: number | null = existing.budget?.maxSteps ?? null;
+    let nextMaxSpendUsd: number | null = existing.budget?.maxSpendUsd ?? null;
+    if (patch.budget === null) {
+      nextMaxSteps = null;
+      nextMaxSpendUsd = null;
+    } else if (patch.budget !== undefined) {
+      if (patch.budget.maxSteps !== undefined) {
+        nextMaxSteps =
+          typeof patch.budget.maxSteps === 'number' &&
+          Number.isFinite(patch.budget.maxSteps) &&
+          patch.budget.maxSteps > 0
+            ? Math.floor(patch.budget.maxSteps)
+            : null;
+      }
+      if (patch.budget.maxSpendUsd !== undefined) {
+        nextMaxSpendUsd =
+          typeof patch.budget.maxSpendUsd === 'number' &&
+          Number.isFinite(patch.budget.maxSpendUsd) &&
+          patch.budget.maxSpendUsd > 0
+            ? patch.budget.maxSpendUsd
+            : null;
+      }
+    }
 
     this.db
       .prepare(
         `UPDATE managed_task_queue
          SET title = ?, prompt = ?, priority = ?, status = ?, scheduled_for = ?,
-             session_id = ?, error = ?, started_at = ?, completed_at = ?, updated_at = ?
+             session_id = ?, error = ?, started_at = ?, completed_at = ?,
+             max_steps = ?, max_spend_usd = ?, updated_at = ?
          WHERE id = ?`,
       )
       .run(
@@ -3632,6 +3753,8 @@ export class ManagedSessionStore {
         nextError,
         nextStartedAt,
         nextCompletedAt,
+        nextMaxSteps,
+        nextMaxSpendUsd,
         now,
         taskId,
       );
@@ -3705,6 +3828,7 @@ export class ManagedSessionStore {
     misfirePolicy?: ManagedScheduleMisfirePolicy;
     status?: 'active' | 'paused';
     nextRunAt?: number | null;
+    budget?: ManagedSessionBudget | null;
   }): ManagedTaskSchedule {
     const prompt = this.scrubString(input.prompt).trim();
     if (!prompt) {
@@ -3766,13 +3890,27 @@ export class ManagedSessionStore {
       cronExpression = expr;
     }
 
+    const maxSteps =
+      typeof input.budget?.maxSteps === 'number' &&
+      Number.isFinite(input.budget.maxSteps) &&
+      input.budget.maxSteps > 0
+        ? Math.floor(input.budget.maxSteps)
+        : null;
+    const maxSpendUsd =
+      typeof input.budget?.maxSpendUsd === 'number' &&
+      Number.isFinite(input.budget.maxSpendUsd) &&
+      input.budget.maxSpendUsd > 0
+        ? input.budget.maxSpendUsd
+        : null;
+
     this.db
       .prepare(
         `INSERT INTO managed_task_schedules (
            id, session_id, title, prompt, priority, schedule_type, scheduled_for,
            cron_expression, timezone, misfire_policy, status, next_run_at,
-           last_run_at, last_queued_task_id, last_session_id, run_count, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 0, ?, ?)`,
+           last_run_at, last_queued_task_id, last_session_id, run_count,
+           max_steps, max_spend_usd, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 0, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -3787,6 +3925,8 @@ export class ManagedSessionStore {
         misfirePolicy,
         status,
         nextRunAt,
+        maxSteps,
+        maxSpendUsd,
         now,
         now,
       );
@@ -3856,6 +3996,7 @@ export class ManagedSessionStore {
       misfirePolicy?: ManagedScheduleMisfirePolicy;
       status?: ManagedTaskScheduleStatus;
       nextRunAt?: number | null;
+      budget?: ManagedSessionBudget | null;
     },
   ): ManagedTaskSchedule | null {
     const existing = this.getSchedule(scheduleId);
@@ -3941,12 +4082,36 @@ export class ManagedSessionStore {
       }
     }
 
+    let nextMaxSteps: number | null = existing.budget?.maxSteps ?? null;
+    let nextMaxSpendUsd: number | null = existing.budget?.maxSpendUsd ?? null;
+    if (patch.budget === null) {
+      nextMaxSteps = null;
+      nextMaxSpendUsd = null;
+    } else if (patch.budget !== undefined) {
+      if (patch.budget.maxSteps !== undefined) {
+        nextMaxSteps =
+          typeof patch.budget.maxSteps === 'number' &&
+          Number.isFinite(patch.budget.maxSteps) &&
+          patch.budget.maxSteps > 0
+            ? Math.floor(patch.budget.maxSteps)
+            : null;
+      }
+      if (patch.budget.maxSpendUsd !== undefined) {
+        nextMaxSpendUsd =
+          typeof patch.budget.maxSpendUsd === 'number' &&
+          Number.isFinite(patch.budget.maxSpendUsd) &&
+          patch.budget.maxSpendUsd > 0
+            ? patch.budget.maxSpendUsd
+            : null;
+      }
+    }
+
     this.db
       .prepare(
         `UPDATE managed_task_schedules
          SET title = ?, prompt = ?, priority = ?, schedule_type = ?, scheduled_for = ?,
              cron_expression = ?, timezone = ?, misfire_policy = ?, status = ?,
-             next_run_at = ?, updated_at = ?
+             next_run_at = ?, max_steps = ?, max_spend_usd = ?, updated_at = ?
          WHERE id = ?`,
       )
       .run(
@@ -3960,6 +4125,8 @@ export class ManagedSessionStore {
         nextMisfirePolicy,
         nextStatus,
         nextRunAt,
+        nextMaxSteps,
+        nextMaxSpendUsd,
         now,
         scheduleId,
       );
@@ -4054,6 +4221,7 @@ export class ManagedSessionStore {
         scheduledFor?: number | null;
         queuedAt?: number;
         status?: 'queued' | 'paused';
+        budget?: ManagedSessionBudget | null;
       };
       dispatch: {
         dispatchedAt: number;

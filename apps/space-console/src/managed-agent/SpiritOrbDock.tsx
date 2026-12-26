@@ -61,6 +61,8 @@ import { ManagedMarkdown } from './ManagedMarkdown';
 import { ManagedQuestionCard } from './ManagedQuestionCard';
 import { PlacementMenu } from './PlacementMenu';
 import { getRegisteredStageModelPopover } from './stage-model-popover-registry';
+import { BudgetCapPopover, hasActiveBudgetCap } from './BudgetCapPopover';
+import type { ManagedSessionBudget } from './types';
 import {
   DEFAULT_ORB_STYLE,
   perceivedLuma,
@@ -745,6 +747,7 @@ export interface SpiritOrbDockProps {
       sessionId?: string | null;
       forceNewSession?: boolean;
       images?: readonly ManagedPromptImageAttachment[];
+      budget?: ManagedSessionBudget | null;
     },
   ) => Promise<unknown> | void;
   onCancel: () => Promise<unknown> | void;
@@ -753,7 +756,11 @@ export interface SpiritOrbDockProps {
     answers: Record<string, string | string[]>,
     action?: 'answered' | 'declined',
   ) => Promise<unknown> | void;
-  onCreateNewSession: () => Promise<unknown> | void;
+  onCreateNewSession: (budget?: ManagedSessionBudget | null) => Promise<unknown> | void;
+  onUpdateSessionBudget?: (
+    sessionId: string,
+    budget: ManagedSessionBudget | null,
+  ) => Promise<unknown> | void;
   onOpenFullActivitySession: (sessionId: string) => void;
   onOpenAgentSettings: () => void;
   onOpenSystemSettings?: () => void;
@@ -805,6 +812,7 @@ export function SpiritOrbDock({
   onCancel,
   onAnswerQuestion,
   onCreateNewSession,
+  onUpdateSessionBudget,
   onOpenFullActivitySession,
   onOpenAgentSettings,
   onOpenSystemSettings,
@@ -849,6 +857,7 @@ export function SpiritOrbDock({
   const [orbHovered, setOrbHovered] = useState(false);
   const [composerFocused, setComposerFocused] = useState(false);
   const [draft, setDraft] = useState('');
+  const [draftBudget, setDraftBudget] = useState<ManagedSessionBudget | null>(null);
   const [runningMode, setRunningMode] = useState<'ask' | 'steer'>('ask');
   const [dismissedSidecarId, setDismissedSidecarId] = useState<string | null>(null);
   const [pendingImages, setPendingImages] = useState<
@@ -2456,6 +2465,7 @@ export function SpiritOrbDock({
       void onSendPrompt(finalPromptText, resolvedMode, {
         sessionId: session?.id ?? null,
         ...(imgs.length > 0 ? { images: imgs } : {}),
+        ...(!session && hasActiveBudgetCap(draftBudget) ? { budget: draftBudget } : {}),
       });
       if (
         bootstrapPhase === 'abyss' &&
@@ -2469,6 +2479,7 @@ export function SpiritOrbDock({
       bootstrapPhase,
       configured,
       draft,
+      draftBudget,
       isRunning,
       latestAssistantMsg?.id,
       liveVoice,
@@ -3899,6 +3910,20 @@ export function SpiritOrbDock({
                           );
                         })()
                       : null}
+                    {configured ? (
+                      <BudgetCapPopover
+                        compact
+                        placement="bottom"
+                        budget={session ? (session.budget ?? null) : draftBudget}
+                        onSave={async (next) => {
+                          if (session && onUpdateSessionBudget) {
+                            await onUpdateSessionBudget(session.id, next);
+                          } else {
+                            setDraftBudget(next);
+                          }
+                        }}
+                      />
+                    ) : null}
                     <ChromeButton
                       type="button"
                       className="hi0-spirit-panel__tool-btn hi0-spirit-voice-btn"
@@ -3925,7 +3950,7 @@ export function SpiritOrbDock({
                     <ChromeButton
                       type="button"
                       className="hi0-spirit-panel__tool-btn"
-                      onClick={() => void onCreateNewSession()}
+                      onClick={() => void onCreateNewSession(draftBudget)}
                       aria-label={t('managed.orb.newSession')}
                       title={t('managed.orb.newSession')}
                     >
