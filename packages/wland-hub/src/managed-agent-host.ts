@@ -830,12 +830,14 @@ export async function convertMcpToolResponseToFxResult(
   }
 
   let text = textParts.join('\n') || JSON.stringify(rawResult);
-  if (Buffer.byteLength(text, 'utf8') > TOOL_RESULT_INLINE_MAX_BYTES) {
+  const textBytes = Buffer.byteLength(text, 'utf8');
+  if (textBytes > TOOL_RESULT_INLINE_MAX_BYTES) {
     const spillId =
       options?.spillId || `${toolName}_${Date.now().toString(36)}_${randomBytes(4).toString('hex')}`;
     const descriptor = await spillJsonPayloadToWorkspace(text, {
       workspaceDir: options?.workspaceDir,
       runId: spillId,
+      totalBytes: textBytes,
     });
     const safeError = rawResult.error
       ? {
