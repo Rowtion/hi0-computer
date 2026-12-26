@@ -116,7 +116,11 @@ export interface Hi0OnboardingProps {
   onComplete: () => void;
   onPrepareVoiceBootstrap?: (opts?: { silent?: boolean }) => void;
   onCancelVoiceBootstrapPrep?: () => void;
-  onStartVoiceBootstrap?: (opts: { runtimeReady: boolean; silent?: boolean }) => void;
+  onStartVoiceBootstrap?: (opts: {
+    runtimeReady: boolean;
+    silent?: boolean;
+    skipLiveVoice?: boolean;
+  }) => void;
   onStartVoiceSession?: () => void;
   onClose?: () => void;
 }
@@ -1793,7 +1797,11 @@ export function Hi0Onboarding({
       }
       if (!reconfigureMode && !isReady && onStartVoiceBootstrap) {
         setWakingToAbyss(true);
-        onStartVoiceBootstrap({ runtimeReady: false, silent: true });
+        onStartVoiceBootstrap({
+          runtimeReady: false,
+          silent: true,
+          skipLiveVoice: !summary.includesLiveVoice,
+        });
         return;
       }
       handleEnterDesktop();
@@ -1815,7 +1823,7 @@ export function Hi0Onboarding({
     if (!reconfigureMode && !directWakeAllowed) return;
     if (!reconfigureMode && !isReady && onStartVoiceBootstrap) {
       setWakingToAbyss(true);
-      onStartVoiceBootstrap({ runtimeReady: false, silent: true });
+      onStartVoiceBootstrap({ runtimeReady: false, silent: true, skipLiveVoice: true });
       return;
     }
     handleEnterDesktop();

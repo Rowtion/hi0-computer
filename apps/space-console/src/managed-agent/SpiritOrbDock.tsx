@@ -38,6 +38,7 @@ import { ChromeButton, InertLayer, Textarea, useLiveAnnouncer } from '../ui';
 import {
   BOOTSTRAP_TRY_MISSIONS,
   DAWN_ABYSS_GREETING_BEAT_MS,
+  DAWN_ABYSS_VOICE_FALLBACK_TIMEOUT_MS,
   DAWN_REVEAL_DURATION_MS,
   DOCKED_QUIET_PAUSE_MS,
   hasCompletedBootstrapFirstTurn,
@@ -666,7 +667,7 @@ export interface SpiritOrbDockHandle {
   /** Cancels any pre-unlocked audio/mic prewarm if async key verification fails. */
   cancelBootstrapAudioPrep: () => void;
   /** Synchronously unlocks audio, prewarms mic (unless silent), and starts bootstrap live voice in the single SpiritOrbDock. */
-  startBootstrapVoice: (opts?: { silent?: boolean }) => void;
+  startBootstrapVoice: (opts?: { silent?: boolean; skipLiveVoice?: boolean }) => void;
   /** Deterministically launches a try-me mission via the Live WS server (dispatches worker FIRST, then notifies voice). */
   launchBootstrapMission: (instruction: string, label?: string) => boolean;
   /** Marks first-boot awakening complete on the active Live Voice hook & WS so reconnects never re-enter bootstrap. */
@@ -1193,6 +1194,8 @@ export function SpiritOrbDock({
   // First-boot single-orb voice awakening progression state (zero blind 4.2s timers)
   const [bootstrapFirstTurnDone, setBootstrapFirstTurnDone] = useState(false);
   const [bootstrapGreetingBeatElapsed, setBootstrapGreetingBeatElapsed] = useState(false);
+  const [bootstrapSkipLiveVoice, setBootstrapSkipLiveVoice] = useState(false);
+  const [bootstrapVoiceFallbackReady, setBootstrapVoiceFallbackReady] = useState(false);
   const bootstrapHasSpokenRef = useRef(false);
   const bootstrapDawnTriggeredRef = useRef(false);
   const bootstrapQuietPauseSentRef = useRef(false);
@@ -1207,15 +1210,21 @@ export function SpiritOrbDock({
       cancelBootstrapAudioPrep: () => {
         liveCancelBootstrapAudioPrep();
       },
-      startBootstrapVoice: (opts?: { silent?: boolean }) => {
+      startBootstrapVoice: (opts?: { silent?: boolean; skipLiveVoice?: boolean }) => {
         const silent = Boolean(opts?.silent);
+        const skipLiveVoice = Boolean(opts?.skipLiveVoice);
         bootstrapHasSpokenRef.current = false;
         bootstrapDawnTriggeredRef.current = false;
         bootstrapQuietPauseSentRef.current = false;
         lastSentBootstrapReadyRef.current = null;
         setBootstrapFirstTurnDone(false);
         setBootstrapGreetingBeatElapsed(false);
+        setBootstrapSkipLiveVoice(skipLiveVoice);
+        setBootstrapVoiceFallbackReady(skipLiveVoice);
         setStage('orb');
+        if (skipLiveVoice) {
+          return;
+        }
         if (!silent) {
           livePrewarmMic({ force: true, ttlMs: 6_000 });
         }
@@ -1261,6 +1270,8 @@ export function SpiritOrbDock({
       lastSentBootstrapReadyRef.current = null;
       setBootstrapFirstTurnDone(false);
       setBootstrapGreetingBeatElapsed(false);
+      setBootstrapSkipLiveVoice(false);
+      setBootstrapVoiceFallbackReady(false);
     } else if (bootstrapPhase === 'abyss') {
       bootstrapDawnTriggeredRef.current = false;
       bootstrapQuietPauseSentRef.current = false;
@@ -1339,7 +1350,25 @@ export function SpiritOrbDock({
     return () => window.clearTimeout(timer);
   }, [bootstrapPhase, bootstrapSpeechStarted]);
 
-  // Gate Act 1 (`abyss`) -> Act 2 (`revealing`) on runtimeReady + opening greeting beat
+  // Allow non-speech dawn reveal immediately in no-voice mode or on Live Voice error,
+  // or after a bounded startup timeout if Live Voice never starts speaking during `abyss`.
+  const hasBootstrapVoiceError =
+    Boolean(controlledLiveVoiceError !== undefined ? controlledLiveVoiceError : liveVoice.error) ||
+    liveVoice.status === 'error';
+  useEffect(() => {
+    if (bootstrapPhase !== 'abyss') return;
+    if (bootstrapSkipLiveVoice || hasBootstrapVoiceError) {
+      setBootstrapVoiceFallbackReady(true);
+      return;
+    }
+    if (bootstrapSpeechStarted) return;
+    const timer = window.setTimeout(() => {
+      setBootstrapVoiceFallbackReady(true);
+    }, DAWN_ABYSS_VOICE_FALLBACK_TIMEOUT_MS);
+    return () => window.clearTimeout(timer);
+  }, [bootstrapPhase, bootstrapSkipLiveVoice, bootstrapSpeechStarted, hasBootstrapVoiceError]);
+
+  // Gate Act 1 (`abyss`) -> Act 2 (`revealing`) on runtimeReady + opening greeting beat (or voice fallback)
   useEffect(() => {
     if (bootstrapDawnTriggeredRef.current) return;
     const readyForDawn = shouldTriggerDawnReveal({
@@ -1349,6 +1378,7 @@ export function SpiritOrbDock({
       firstTurnCompleted: bootstrapFirstTurnDone,
       identitySaved: liveVoice.bootstrapSignal.identitySavedAt !== null,
       dawnApplied: liveVoice.bootstrapSignal.dawnAppliedAt !== null,
+      voiceFallbackReady: bootstrapVoiceFallbackReady,
     });
     if (!readyForDawn) return;
     bootstrapDawnTriggeredRef.current = true;
@@ -1369,6 +1399,7 @@ export function SpiritOrbDock({
     bootstrapGreetingBeatElapsed,
     bootstrapPhase,
     bootstrapRuntimeReady,
+    bootstrapVoiceFallbackReady,
     liveVoice.bootstrapSignal.dawnAppliedAt,
     liveVoice.bootstrapSignal.identitySavedAt,
     onBootstrapPhaseChange,
@@ -1398,19 +1429,26 @@ export function SpiritOrbDock({
     return () => window.clearTimeout(timer);
   }, [bootstrapPhase, liveSendBootstrapStageCue, liveVoice.active, liveVoice.status]);
 
-  // Escape key returns to Hi0Onboarding if pressed during `abyss` before runtime readiness,
-  // or exits bootstrap cleanly while keeping live voice online once ready.
-  useEscapeLayer(isBootstrapActive, ESCAPE_LAYER_PRIORITY.VOICE_BOOTSTRAP, () => {
+  const handleBootstrapExitAction = useCallback(() => {
     const action = resolveBootstrapEscapeAction({
       bootstrapPhase,
       bootstrapRuntimeReady,
     });
-    if (action === 'return_to_onboarding' && onAbortVoiceBootstrapToOnboarding) {
-      onAbortVoiceBootstrapToOnboarding();
+    if (action === 'return_to_onboarding') {
+      onAbortVoiceBootstrapToOnboarding?.();
       return;
     }
     onCompleteVoiceBootstrap?.();
-  });
+  }, [
+    bootstrapPhase,
+    bootstrapRuntimeReady,
+    onAbortVoiceBootstrapToOnboarding,
+    onCompleteVoiceBootstrap,
+  ]);
+
+  // Escape key returns to Hi0Onboarding if pressed during `abyss` before runtime readiness,
+  // or exits bootstrap cleanly while keeping live voice online once ready.
+  useEscapeLayer(isBootstrapActive, ESCAPE_LAYER_PRIORITY.VOICE_BOOTSTRAP, handleBootstrapExitAction);
 
   // Focus the native bottom capsule input when entering silent abyss mode or when mic is denied
   useEffect(() => {
@@ -2980,7 +3018,12 @@ export function SpiritOrbDock({
         : '1';
 
   const showBootstrapProgressRing =
-    bootstrapPhase === 'abyss' && !bootstrapRuntimeReady && bootstrapFirstTurnDone;
+    bootstrapPhase === 'abyss' &&
+    !bootstrapRuntimeReady &&
+    (bootstrapFirstTurnDone ||
+      bootstrapSkipLiveVoice ||
+      Boolean(visibleVoiceError) ||
+      bootstrapVoiceFallbackReady);
   const clampedBootstrapPercent = Math.max(
     4,
     Math.min(99, Math.round(bootstrapRuntimePercent || 0)),
@@ -3090,17 +3133,7 @@ export function SpiritOrbDock({
             <ChromeButton
               type="button"
               className="hi0-spirit-bootstrap-exit"
-              onClick={() => {
-                const action = resolveBootstrapEscapeAction({
-                  bootstrapPhase,
-                  bootstrapRuntimeReady,
-                });
-                if (action === 'return_to_onboarding' && onAbortVoiceBootstrapToOnboarding) {
-                  onAbortVoiceBootstrapToOnboarding();
-                  return;
-                }
-                onCompleteVoiceBootstrap?.();
-              }}
+              onClick={handleBootstrapExitAction}
             >
               {t('onboarding.voice.continueToDesktop')}
             </ChromeButton>
@@ -3252,11 +3285,12 @@ export function SpiritOrbDock({
                 >
                   {t('managed.voice.retry')}
                 </ChromeButton>
-                {isBootstrapActive && onCompleteVoiceBootstrap ? (
+                {isBootstrapActive &&
+                (onCompleteVoiceBootstrap || onAbortVoiceBootstrapToOnboarding) ? (
                   <ChromeButton
                     type="button"
                     className="hi0-spirit-live-caption__cta"
-                    onClick={onCompleteVoiceBootstrap}
+                    onClick={handleBootstrapExitAction}
                   >
                     {t('onboarding.voice.continueToDesktop')}
                   </ChromeButton>

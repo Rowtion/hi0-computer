@@ -3184,13 +3184,16 @@ export function App() {
   }, [voiceBootstrapRuntime.ready, waylandReady]);
 
   const handleStartVoiceBootstrap = useCallback(
-    (opts: { runtimeReady: boolean; silent?: boolean }) => {
+    (opts: { runtimeReady: boolean; silent?: boolean; skipLiveVoice?: boolean }) => {
       const readyNow = Boolean(opts.runtimeReady || waylandReady);
       setVoiceBootstrapRuntime({ ready: readyNow, percent: readyNow ? 100 : 12 });
       setOnboardingStepReq((prev) => ({ ...prev, reconfigure: false }));
       setVoiceBootstrapPhase('abyss');
       // Synchronously start single-orb live voice inside the originating user click stack
-      spiritOrbDockRef.current?.startBootstrapVoice({ silent: Boolean(opts.silent) });
+      spiritOrbDockRef.current?.startBootstrapVoice({
+        silent: Boolean(opts.silent),
+        skipLiveVoice: Boolean(opts.skipLiveVoice),
+      });
       // Allow Hi0Onboarding's `data-waking="true"` theater-dim dissolve (560ms) to crossfade
       // smoothly into `#05070B` before unmounting, avoiding an abrupt 0ms white-to-black flash.
       if (onboardingWakeExitTimerRef.current !== null) {

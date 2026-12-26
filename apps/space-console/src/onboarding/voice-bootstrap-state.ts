@@ -9,6 +9,9 @@ export const DAWN_REVEAL_DURATION_MS = 1_050;
 /** Brief opening-speech beat in the dark abyss before unveiling smoothly mid-greeting once runtime is ready (ms). */
 export const DAWN_ABYSS_GREETING_BEAT_MS = 3_200;
 
+/** Bounded wait in `abyss` before allowing non-speech dawn reveal if Live Voice never starts speaking (ms). */
+export const DAWN_ABYSS_VOICE_FALLBACK_TIMEOUT_MS = 8_000;
+
 /** Quiet pause in `docked_missions` before gently hinting at the try-me mission capsules (ms). */
 export const DOCKED_QUIET_PAUSE_MS = 6_500;
 
@@ -19,13 +22,14 @@ interface DawnReadinessInput {
   firstTurnCompleted: boolean;
   identitySaved: boolean;
   dawnApplied: boolean;
+  voiceFallbackReady?: boolean;
 }
 
 /**
  * Pure gate controlling the Act 1 (`abyss`) -> Act 2 (`revealing`) dawn transition.
  * Once `runtimeReady` is true and the opening greeting has played for its initial abyss beat
- * (or finished / triggered `dawn_applied` / `identity_saved`), smoothly lifts the black veil
- * and docks the orb to the bottom bar without interrupting ongoing speech.
+ * (or finished / triggered `dawn_applied` / `identity_saved` / `voiceFallbackReady`), smoothly
+ * lifts the black veil and docks the orb to the bottom bar without interrupting ongoing speech.
  */
 export function shouldTriggerDawnReveal(input: DawnReadinessInput): boolean {
   if (input.phase !== 'abyss') return false;
@@ -34,7 +38,8 @@ export function shouldTriggerDawnReveal(input: DawnReadinessInput): boolean {
     input.greetingBeatElapsed ||
     input.firstTurnCompleted ||
     input.identitySaved ||
-    input.dawnApplied
+    input.dawnApplied ||
+    Boolean(input.voiceFallbackReady)
   );
 }
 
