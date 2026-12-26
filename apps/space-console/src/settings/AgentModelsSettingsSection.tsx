@@ -987,7 +987,7 @@ export function AgentModelsSettingsSection({
               </div>
               <div className="hi0-macset__row-right">
                 <Switch
-                  label={t('settings.agent.autoRoutingTitle')}
+                  aria-label={t('settings.agent.autoRoutingTitle')}
                   checked={isGoogleAutoRoute}
                   onCheckedChange={(enabled) => {
                     const nextModel = enabled
