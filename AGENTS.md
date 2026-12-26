@@ -59,15 +59,16 @@ Run the exact CI infrastructure linters before committing changes to shell scrip
 ### Shell Scripts (`shellcheck` v0.10.0)
 
 ```bash
-shellcheck \
-  apps/mac-shell/build.sh \
-  container/configs/hi0-profile.sh \
-  container/entrypoint.sh \
-  container/firewall.sh \
-  scripts/build-dmg.sh \
-  scripts/build-preview-mac-app.sh \
-  scripts/e2e-mac-smoke.sh \
-  scripts/export-runtime-image.sh
+set -euo pipefail
+scripts=()
+while IFS= read -r -d '' script; do
+  scripts+=("$script")
+done < <(git ls-files -z -- '*.sh')
+if ((${#scripts[@]} == 0)); then
+  echo "No tracked .sh files found" >&2
+  exit 1
+fi
+shellcheck -- "${scripts[@]}"
 ```
 
 ### Containerfile (`hadolint` v2.12.0)
@@ -85,12 +86,20 @@ actionlint -shellcheck "$(command -v shellcheck)" .github/workflows/*.yml
 ### PowerShell Scripts (`PSScriptAnalyzer` 1.23.0)
 
 ```powershell
+$ErrorActionPreference = 'Stop'
 if (-not (Get-Module -ListAvailable -Name PSScriptAnalyzer | Where-Object { $_.Version -eq [version]'1.23.0' })) {
   Install-Module -Name PSScriptAnalyzer -RequiredVersion 1.23.0 -Scope CurrentUser -Force -SkipPublisherCheck
 }
 Import-Module PSScriptAnalyzer -RequiredVersion 1.23.0
+$scripts = @(git ls-files -- '*.ps1')
+if ($LASTEXITCODE -ne 0) {
+  throw "git ls-files failed with exit code $LASTEXITCODE"
+}
+if ($scripts.Count -eq 0) {
+  throw 'No tracked .ps1 files found'
+}
 $results = @(
-  foreach ($script in @('scripts/build-win.ps1', 'scripts/e2e-win-smoke.ps1')) {
+  foreach ($script in $scripts) {
     Invoke-ScriptAnalyzer -Path $script -Severity Error,Warning
   }
 )
