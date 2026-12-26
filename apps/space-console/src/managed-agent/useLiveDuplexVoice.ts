@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from 'react';
 import { t, useI18n, type LocaleId, type MessageKey } from '../i18n';
 import { appendViewerTokenToUrl } from '../lib/hub-auth';
 import { GeminiLiveWebRtcClient } from './gemini-live-webrtc-client';
@@ -147,6 +147,7 @@ export interface UseLiveDuplexVoiceOptions {
   sessionId: string | null;
   configured: boolean;
   onOpenAgentSettings?: () => void;
+  preUnlockedAudioCtxRef?: MutableRefObject<AudioContext | null>;
 }
 
 interface LiveOutputUpdatePayload {
@@ -341,7 +342,8 @@ const WEBRTC_REMOTE_SPEECH_HANGOVER_MS = 360;
 /**
  * Pure gate controlling when the browser sends `bootstrap.audio_ready` to the hub.
  * On WebRTC, defers emission until BOTH `live.ready` and `onReadyToListen` (`interaction.connected`)
- * have fired (and skips renegotiation). On WebSocket, emits once `live.ready` arrives.
+ * have fired (and skips renegotiation). On non-silent WebSocket, requires playback not to be blocked
+ * and the playback `AudioContext` to be `running` when an audio context state is provided.
  */
 export function shouldSendBootstrapAudioReady(input: {
   bootstrapActive: boolean;
@@ -349,12 +351,26 @@ export function shouldSendBootstrapAudioReady(input: {
   liveReady: boolean;
   webrtcReadyToListen: boolean;
   renegotiated?: boolean;
+  playbackBlocked?: boolean;
+  silentMode?: boolean;
+  audioContextState?: AudioContextState | null;
 }): boolean {
-  if (!input.bootstrapActive || !input.liveReady || input.renegotiated) {
+  if (
+    !input.bootstrapActive ||
+    !input.liveReady ||
+    input.renegotiated ||
+    input.playbackBlocked
+  ) {
     return false;
   }
   if (input.transport === 'webrtc') {
     return input.webrtcReadyToListen;
+  }
+  if (input.silentMode) {
+    return true;
+  }
+  if (input.audioContextState !== undefined) {
+    return input.audioContextState === 'running';
   }
   return true;
 }
@@ -892,7 +908,10 @@ export function useLiveDuplexVoice(
     cancelled: boolean;
     expiryTimer: ReturnType<typeof setTimeout> | null;
   } | null>(null);
-  const preUnlockedAudioCtxRef = useRef<AudioContext | null>(null);
+  const internalPreUnlockedAudioCtxRef = useRef<AudioContext | null>(null);
+  const preUnlockedAudioCtxRef =
+    options.preUnlockedAudioCtxRef ?? internalPreUnlockedAudioCtxRef;
+  const bootstrapAudioReadySentEpochRef = useRef<number>(-1);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const micDisconnectCleanupRef = useRef<(() => void) | null>(null);
 
@@ -1468,7 +1487,43 @@ export function useLiveDuplexVoice(
     setPlaybackBlocked(false);
   }, [releaseAllResources, voiceLevelChannel]);
 
+  const maybeSendDeferredBootstrapAudioReady = useCallback((epoch: number): boolean => {
+    if (
+      epoch !== startEpochRef.current ||
+      !mountedRef.current ||
+      bootstrapAudioReadySentEpochRef.current === epoch
+    ) {
+      return false;
+    }
+    const sock = wsRef.current;
+    if (!sock || sock.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    const transport = transportModeRef.current;
+    if (
+      !shouldSendBootstrapAudioReady({
+        bootstrapActive: bootstrapActiveRef.current,
+        transport,
+        liveReady: transport === 'websocket' ? true : upstreamReadyRef.current,
+        webrtcReadyToListen: webrtcReadyToListenRef.current,
+        playbackBlocked: playbackBlockedRef.current,
+        silentMode: silentModeRef.current,
+        audioContextState: fallbackCtxRef.current?.state ?? null,
+      })
+    ) {
+      return false;
+    }
+    try {
+      sock.send(JSON.stringify({ type: 'bootstrap.audio_ready' }));
+      bootstrapAudioReadySentEpochRef.current = epoch;
+      return true;
+    } catch {
+      return false;
+    }
+  }, []);
+
   const resumeBlockedAudio = useCallback(async (): Promise<boolean> => {
+    const epoch = startEpochRef.current;
     const played = await resumeBlockedVoicePlayback({
       webrtcSink: webrtcSinkRef.current,
       fallbackSink: fallbackSinkRef.current,
@@ -1477,9 +1532,10 @@ export function useLiveDuplexVoice(
     if (played && mountedRef.current) {
       playbackBlockedRef.current = false;
       setPlaybackBlocked(false);
+      maybeSendDeferredBootstrapAudioReady(epoch);
     }
     return played;
-  }, []);
+  }, [maybeSendDeferredBootstrapAudioReady]);
 
   stopVoiceRef.current = stop;
 
@@ -1571,10 +1627,11 @@ export function useLiveDuplexVoice(
           claimedPrewarm.expiryTimer = null;
         }
       }
-      const claimedUnlockedCtx = isSilentStart ? null : preUnlockedAudioCtxRef.current;
+      const existingPreUnlockedCtx = preUnlockedAudioCtxRef.current;
       preUnlockedAudioCtxRef.current = null;
-      if (isSilentStart && preUnlockedAudioCtxRef.current) {
-        closeAudioContextTracked(preUnlockedAudioCtxRef.current);
+      const claimedUnlockedCtx = isSilentStart ? null : existingPreUnlockedCtx;
+      if (isSilentStart && existingPreUnlockedCtx) {
+        closeAudioContextTracked(existingPreUnlockedCtx);
       }
       releaseAllResources();
       if (claimedUnlockedCtx && claimedUnlockedCtx.state !== 'closed') {
@@ -1628,13 +1685,26 @@ export function useLiveDuplexVoice(
       // so Safari/WebKit/Chromium autoplay policies never stall first-boot voice playback.
       if (!isSilentStart && AudioCtxCtor) {
         try {
-          if (fallbackCtxRef.current && fallbackCtxRef.current.state === 'suspended') {
-            void fallbackCtxRef.current.resume().catch(() => undefined);
-          } else if (!fallbackCtxRef.current || fallbackCtxRef.current.state === 'closed') {
-            const unlockedCtx = new AudioCtxCtor();
-            fallbackCtxRef.current = unlockedCtx;
-            if (unlockedCtx.state === 'suspended') {
-              void unlockedCtx.resume().catch(() => undefined);
+          let targetCtx = fallbackCtxRef.current;
+          if (!targetCtx || targetCtx.state === 'closed') {
+            targetCtx = new AudioCtxCtor();
+            fallbackCtxRef.current = targetCtx;
+          }
+          if (targetCtx.state === 'suspended' || (targetCtx.state as string) === 'interrupted') {
+            const resumePromise = targetCtx.resume();
+            if (resumePromise && typeof resumePromise.then === 'function') {
+              void resumePromise
+                .then(() => {
+                  if (
+                    startEpochRef.current !== myEpoch ||
+                    !mountedRef.current ||
+                    fallbackCtxRef.current !== targetCtx
+                  ) {
+                    return;
+                  }
+                  maybeSendDeferredBootstrapAudioReady(myEpoch);
+                })
+                .catch(() => undefined);
             }
           }
         } catch {
@@ -2045,14 +2115,13 @@ export function useLiveDuplexVoice(
             fallbackCtxRef.current === ctx,
           onStateChange: (state) => {
             sendClientAudioDiag('ctx_state');
-            if (
-              state === 'running' &&
-              !fallbackSinkRef.current?.isPlaybackBlocked &&
-              playbackBlockedRef.current
-            ) {
-              playbackBlockedRef.current = false;
-              setPlaybackBlocked(false);
-              sendClientAudioDiag('audio_playback_resumed');
+            if (state === 'running') {
+              if (!fallbackSinkRef.current?.isPlaybackBlocked && playbackBlockedRef.current) {
+                playbackBlockedRef.current = false;
+                setPlaybackBlocked(false);
+                sendClientAudioDiag('audio_playback_resumed');
+              }
+              maybeSendDeferredBootstrapAudioReady(myEpoch);
             }
           },
         });
@@ -2083,6 +2152,7 @@ export function useLiveDuplexVoice(
               sendClientAudioDiag('audio_playback_blocked', detail);
             } else {
               sendClientAudioDiag('audio_playback_resumed');
+              maybeSendDeferredBootstrapAudioReady(myEpoch);
             }
           },
         });
@@ -2161,7 +2231,22 @@ export function useLiveDuplexVoice(
             sendJsonSafe({ type: 'audio.mute_output', muted: true });
           }
           if (bootstrapActiveRef.current && transportModeRef.current !== 'webrtc') {
-            sendJsonSafe({ type: 'bootstrap.audio_ready' });
+            if (
+              bootstrapAudioReadySentEpochRef.current !== myEpoch &&
+              shouldSendBootstrapAudioReady({
+                bootstrapActive: bootstrapActiveRef.current,
+                transport: transportModeRef.current,
+                liveReady: true,
+                webrtcReadyToListen: webrtcReadyToListenRef.current,
+                playbackBlocked: playbackBlockedRef.current,
+                silentMode: silentModeRef.current,
+                audioContextState: fallbackCtxRef.current?.state ?? null,
+              })
+            ) {
+              if (sendJsonSafe({ type: 'bootstrap.audio_ready' })) {
+                bootstrapAudioReadySentEpochRef.current = myEpoch;
+              }
+            }
           }
           if (transportModeRef.current === 'websocket') {
             flushPreOpenMicBuffer();
@@ -2313,14 +2398,20 @@ export function useLiveDuplexVoice(
             }
             sendClientAudioDiag('live_ready', `transport=${confirmedTransport}`);
             if (
+              bootstrapAudioReadySentEpochRef.current !== myEpoch &&
               shouldSendBootstrapAudioReady({
                 bootstrapActive: bootstrapActiveRef.current,
                 transport: confirmedTransport,
                 liveReady: upstreamReadyRef.current,
                 webrtcReadyToListen: webrtcReadyToListenRef.current,
+                playbackBlocked: playbackBlockedRef.current,
+                silentMode: silentModeRef.current,
+                audioContextState: fallbackCtxRef.current?.state ?? null,
               })
             ) {
-              sendJsonSafe({ type: 'bootstrap.audio_ready' });
+              if (sendJsonSafe({ type: 'bootstrap.audio_ready' })) {
+                bootstrapAudioReadySentEpochRef.current = myEpoch;
+              }
             }
             return;
           }
@@ -3061,15 +3152,21 @@ export function useLiveDuplexVoice(
             );
             if (renegotiated) return;
             if (
+              bootstrapAudioReadySentEpochRef.current !== myEpoch &&
               shouldSendBootstrapAudioReady({
                 bootstrapActive: bootstrapActiveRef.current,
                 transport: transportModeRef.current,
                 liveReady: upstreamReadyRef.current,
                 webrtcReadyToListen: webrtcReadyToListenRef.current,
                 renegotiated,
+                playbackBlocked: playbackBlockedRef.current,
+                silentMode: silentModeRef.current,
+                audioContextState: fallbackCtxRef.current?.state ?? null,
               })
             ) {
-              sendJsonSafe({ type: 'bootstrap.audio_ready' });
+              if (sendJsonSafe({ type: 'bootstrap.audio_ready' })) {
+                bootstrapAudioReadySentEpochRef.current = myEpoch;
+              }
             }
             const bridge = webrtcPreRollBridgeRef.current;
             if (!bridge) return;
@@ -3133,6 +3230,7 @@ export function useLiveDuplexVoice(
       finalizeAssistantCaption,
       handlePlaybackActiveTransition,
       isOutputCurrentlyActive,
+      maybeSendDeferredBootstrapAudioReady,
       onOpenAgentSettings,
       preferredModel,
       releaseAllResources,
@@ -3272,10 +3370,15 @@ export function useLiveDuplexVoice(
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      const unclaimedCtx = preUnlockedAudioCtxRef.current;
+      preUnlockedAudioCtxRef.current = null;
+      if (unclaimedCtx) {
+        closeAudioContextTracked(unclaimedCtx);
+      }
       releaseAllResources({ closeAudioContext: true });
       voiceLevelChannel.clearListeners();
     };
-  }, [releaseAllResources, voiceLevelChannel]);
+  }, [closeAudioContextTracked, preUnlockedAudioCtxRef, releaseAllResources, voiceLevelChannel]);
 
   const sendTextTurn = useCallback(
     (text: string, opts?: { muteReplyAudio?: boolean }): boolean => {

@@ -99,6 +99,10 @@ import {
   type PreferredLiveVoiceModel,
 } from './live-voice-preferences';
 import { resolveZeroOrbState, ZeroSpiritOrb, type ZeroOrbState } from './ZeroSpiritOrb';
+import {
+  disposePreUnlockedAudioContext,
+  preUnlockAudioContext,
+} from './live-audio-preunlock';
 import { getRegisteredLiveVoiceRuntimeBridge } from './live-voice-bridge-registry';
 
 const LazyLiveVoiceRuntimeBridge = lazyWithReload(() =>
@@ -974,7 +978,14 @@ export function SpiritOrbDock({
     INITIAL_LIVE_VOICE_STATE,
   );
   const voiceControllerRef = useRef<LiveVoiceRuntimeController | null>(null);
+  const preUnlockedAudioCtxRef = useRef<AudioContext | null>(null);
   const pendingVoiceCommandsRef = useRef<QueuedVoiceCommand[]>([]);
+
+  useEffect(() => {
+    return () => {
+      disposePreUnlockedAudioContext(preUnlockedAudioCtxRef);
+    };
+  }, []);
 
   useEffect(() => {
     if (controlledLiveVoiceActive || autoStartVoiceSeq > 0 || bootstrapPhase !== 'inactive') {
@@ -1020,6 +1031,11 @@ export function SpiritOrbDock({
       controller.prepareBootstrapAudio(opts);
       return;
     }
+    if (opts?.silent) {
+      disposePreUnlockedAudioContext(preUnlockedAudioCtxRef);
+    } else {
+      preUnlockAudioContext(preUnlockedAudioCtxRef);
+    }
     pendingVoiceCommandsRef.current.push({ type: 'prepareBootstrapAudio', opts });
     setVoiceRuntimeMounted(true);
   }, []);
@@ -1028,7 +1044,12 @@ export function SpiritOrbDock({
     pendingVoiceCommandsRef.current = pendingVoiceCommandsRef.current.filter(
       (cmd) => cmd.type !== 'prepareBootstrapAudio',
     );
-    voiceControllerRef.current?.cancelBootstrapAudioPrep();
+    const controller = voiceControllerRef.current;
+    if (controller) {
+      controller.cancelBootstrapAudioPrep();
+    } else {
+      disposePreUnlockedAudioContext(preUnlockedAudioCtxRef);
+    }
   }, []);
 
   const livePrewarmMic = useCallback((opts?: { force?: boolean; ttlMs?: number }) => {
@@ -1055,6 +1076,11 @@ export function SpiritOrbDock({
         await controller.start(overrideModel, startOpts);
         return;
       }
+      if (startOpts?.silent) {
+        disposePreUnlockedAudioContext(preUnlockedAudioCtxRef);
+      } else {
+        preUnlockAudioContext(preUnlockedAudioCtxRef);
+      }
       pendingVoiceCommandsRef.current.push({ type: 'start', overrideModel, startOpts });
       setVoiceRuntimeMounted(true);
     },
@@ -1069,6 +1095,7 @@ export function SpiritOrbDock({
         cmd.type !== 'prewarmMic' &&
         cmd.type !== 'prepareBootstrapAudio',
     );
+    disposePreUnlockedAudioContext(preUnlockedAudioCtxRef);
     voiceControllerRef.current?.stop();
   }, []);
 
@@ -1078,6 +1105,7 @@ export function SpiritOrbDock({
       controller.toggle();
       return;
     }
+    preUnlockAudioContext(preUnlockedAudioCtxRef);
     pendingVoiceCommandsRef.current.push({ type: 'toggle' });
     setVoiceRuntimeMounted(true);
   }, []);
@@ -2803,6 +2831,7 @@ export function SpiritOrbDock({
             configured={configured}
             onOpenAgentSettings={onOpenAgentSettings}
             controllerRef={voiceControllerRef}
+            preUnlockedAudioCtxRef={preUnlockedAudioCtxRef}
             onStateChange={setLiveVoiceState}
             onReady={handleVoiceBridgeReady}
             visible={visible}
