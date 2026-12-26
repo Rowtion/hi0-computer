@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   ChevronDown,
@@ -179,6 +179,8 @@ export function StageModelPopover({
     [config, presets, managed.discoveredModelsByProvider, managed.latencyByProvider],
   );
 
+  const dialogId = useId();
+  const listboxBaseId = useId();
   const rootRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
@@ -355,9 +357,11 @@ export function StageModelPopover({
 
   let runningItemIndex = 0;
   const canPortal = typeof document !== 'undefined';
+  const groupListboxIds = filteredGroups.map(({ card }) => `${listboxBaseId}-${card.id}`).join(' ');
 
   const popoverNode = (
     <OverlayDialog
+      id={dialogId}
       open={open}
       onOpenChange={setOpen}
       modal={false}
@@ -402,6 +406,7 @@ export function StageModelPopover({
         <Search size={13.5} className="hi0-stmp__search-ico" aria-hidden="true" />
         <Combobox.Input
           ref={searchRef}
+          controlsId={groupListboxIds || undefined}
           className="hi0-stmp__search-input"
           value={query}
           placeholder={t('managed.switcher.searchPlaceholder')}
@@ -425,14 +430,17 @@ export function StageModelPopover({
         ) : null}
       </div>
 
-      <Combobox.List
+      <div
         className="hi0-stmp__groups"
         ref={groupsRef}
-        label={t('managed.switcher.dialogAria')}
         style={portalPos ? { maxHeight: `${portalPos.groupsMaxHeight}px` } : undefined}
       >
         {filteredGroups.length === 0 ? (
-          <div className="hi0-stmp__empty">{t('managed.switcher.noMatch')}</div>
+          <Combobox.List className="hi0-stmp__items" label={t('managed.switcher.dialogAria')}>
+            <div className="hi0-stmp__empty" role="status">
+              {t('managed.switcher.noMatch')}
+            </div>
+          </Combobox.List>
         ) : (
           filteredGroups.map(({ card, providerTitle, models }) => {
             const shouldCompactGroup =
@@ -442,12 +450,14 @@ export function StageModelPopover({
               models.length > 3;
             const visibleModels = shouldCompactGroup ? models.slice(0, 3) : models;
             const hiddenCount = models.length - visibleModels.length;
+            const groupListboxId = `${listboxBaseId}-${card.id}`;
+            const refreshAriaLabel = t('managed.modelPopover.refreshModelsAria', {
+              provider: providerTitle,
+            });
 
             return (
               <div
                 key={card.id}
-                role="group"
-                aria-label={providerTitle}
                 className="hi0-stmp__group"
                 data-provider-group={card.id as ManagedProviderId}
               >
@@ -476,6 +486,7 @@ export function StageModelPopover({
                     {hiddenCount > 0 ? (
                       <DisclosureButton
                         expanded={false}
+                        controlsId={groupListboxId}
                         className="hi0-stmp__more hi0-stmp__tabular"
                         aria-label={t('managed.modelPopover.showMoreModelsAria', {
                           count: hiddenCount,
@@ -495,8 +506,8 @@ export function StageModelPopover({
                         className="hi0-stmp__refresh"
                         data-action="refresh-provider-models"
                         disabled={refreshingProviderId === card.id}
-                        aria-label={t('settings.agent.fetchModels')}
-                        title={t('settings.agent.fetchModels')}
+                        aria-label={refreshAriaLabel}
+                        title={refreshAriaLabel}
                         onClick={() => void handleRefreshGroupModels(card)}
                       >
                         <RefreshCw
@@ -511,7 +522,11 @@ export function StageModelPopover({
                   </span>
                 </div>
 
-                <div className="hi0-stmp__items">
+                <Combobox.List
+                  id={groupListboxId}
+                  className="hi0-stmp__items"
+                  label={providerTitle}
+                >
                   {visibleModels.map((m) => {
                     const itemIdx = runningItemIndex++;
                     const isSelected = card.isActive && m.id === config.model;
@@ -552,12 +567,12 @@ export function StageModelPopover({
                       </Combobox.Option>
                     );
                   })}
-                </div>
+                </Combobox.List>
               </div>
             );
           })
         )}
-      </Combobox.List>
+      </div>
 
       <div className="hi0-stmp__footer">
         <div className="hi0-stmp__effort-row">
@@ -619,6 +634,7 @@ export function StageModelPopover({
         <Combobox.Trigger
           ref={triggerRef}
           ariaHasPopup="dialog"
+          controlsId={dialogId}
           className="hi0-stmp__pill"
           data-action="stage-model-trigger"
           data-open={open ? 'true' : 'false'}

@@ -148,7 +148,7 @@
       "pixelRadii": 49
     },
     "apps/space-console/src/native-apps/Hi0ActivityApp.tsx": {
-      "rawButtons": 10,
+      "rawButtons": 8,
       "rawInputs": 1
     },
     "apps/space-console/src/native-apps/NativeAppManager.tsx": {

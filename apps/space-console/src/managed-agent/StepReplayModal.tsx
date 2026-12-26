@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Pause, Play, X } from 'lucide-react';
-import { Badge, ChromeButton, Dialog, DialogContent, IconButton } from '../ui';
+import { Badge, ChromeButton, Dialog, DialogContent, IconButton, useRovingList } from '../ui';
 import { useI18n } from '../i18n';
 import { formatClockTime } from '../native-apps/activity-helpers';
 import type { SessionReplayFrame } from './session-export';
@@ -21,21 +21,39 @@ export function StepReplayModal({
   initialIndex = 0,
 }: StepReplayModalProps) {
   const { t } = useI18n();
-  const [activeIndex, setActiveIndex] = useState(0);
   const [playing, setPlaying] = useState(false);
   const filmstripRef = useRef<HTMLDivElement | null>(null);
+  const clampedInitial = Math.max(0, Math.min(initialIndex, Math.max(0, frames.length - 1)));
+
+  const focusThumb = useCallback((index: number) => {
+    const thumb = filmstripRef.current?.querySelector<HTMLButtonElement>(
+      `[data-frame-index="${index}"]`,
+    );
+    thumb?.focus({ preventScroll: true });
+  }, []);
+
+  const {
+    activeIndex: safeIndex,
+    setActiveIndex,
+    getOptionId,
+    getTabIndex,
+    handleKeyDown: handleFilmstripKeyDown,
+  } = useRovingList({
+    count: frames.length,
+    open,
+    initialIndex: clampedInitial,
+    loop: false,
+    orientation: 'horizontal',
+    onActiveIndexChange: (nextIndex) => {
+      setPlaying(false);
+      focusThumb(nextIndex);
+    },
+  });
 
   useEffect(() => {
-    if (open) {
-      const clamped = Math.max(0, Math.min(initialIndex, Math.max(0, frames.length - 1)));
-      setActiveIndex(clamped);
-      setPlaying(false);
-    } else {
-      setPlaying(false);
-    }
+    setPlaying(false);
   }, [open, initialIndex, frames.length]);
 
-  const safeIndex = Math.max(0, Math.min(activeIndex, Math.max(0, frames.length - 1)));
   const current = frames[safeIndex] ?? null;
 
   const stepPrev = useCallback(() => {
@@ -75,7 +93,7 @@ export function StepReplayModal({
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+      if (ev.defaultPrevented || ev.metaKey || ev.ctrlKey || ev.altKey) return;
       if (ev.key === 'ArrowLeft') {
         ev.preventDefault();
         stepPrev();
@@ -268,26 +286,39 @@ export function StepReplayModal({
           ref={filmstripRef}
           className="hi0-msess-replay__filmstrip"
           role="listbox"
-          aria-label={t('activity.managed.replayScrubberAria')}
+          aria-orientation="horizontal"
+          aria-label={t('activity.managed.replayFilmstripAria')}
+          onKeyDown={(ev) => {
+            if (handleFilmstripKeyDown(ev)) {
+              ev.stopPropagation();
+            }
+          }}
         >
-          {frames.map((frame) => {
-            const selected = frame.frameIndex === safeIndex;
+          {frames.map((frame, idx) => {
+            const selected = idx === safeIndex;
+            const stepLabel = t('activity.managed.replayThumbAria', {
+              step: frame.frameIndex + 1,
+              action: frame.parsed.actionLabel,
+            });
             return (
               <ChromeButton
                 key={frame.key}
+                id={getOptionId(idx)}
                 role="option"
+                tabIndex={getTabIndex(idx)}
                 aria-selected={selected}
-                data-frame-index={frame.frameIndex}
+                aria-label={stepLabel}
+                data-frame-index={idx}
                 data-active={selected ? 'true' : 'false'}
                 className="hi0-msess-replay__thumb"
-                title={`${frame.frameIndex + 1}. ${frame.parsed.actionLabel}`}
+                title={stepLabel}
                 onClick={() => {
                   setPlaying(false);
-                  setActiveIndex(frame.frameIndex);
+                  setActiveIndex(idx);
                 }}
               >
                 <img src={frame.imageUrl} alt="" loading="lazy" />
-                <span className="hi0-msess-replay__thumb-idx tabular-nums">
+                <span className="hi0-msess-replay__thumb-idx tabular-nums" aria-hidden="true">
                   {frame.frameIndex + 1}
                 </span>
               </ChromeButton>

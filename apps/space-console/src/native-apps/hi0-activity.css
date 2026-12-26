@@ -225,6 +225,23 @@
   user-select: none;
 }
 
+.hi0-act-rail__tabs {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+.hi0-act-rail__tasks-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.hi0-act-rail__tasks-panel[hidden] {
+  display: none;
+}
+
 .hi0-act-rail__group {
   display: flex;
   flex-direction: column;
@@ -2102,6 +2119,10 @@
   display: flex;
   flex-direction: column;
   gap: 16px;
+}
+
+.hi0-qs-body[hidden] {
+  display: none;
 }
 
 .hi0-qs-form {

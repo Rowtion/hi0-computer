@@ -549,6 +549,7 @@
   "managed.sendFollowupAria": "Send follow-up",
   "managed.desktopCard.openAppsAria": "{{apps}} — Open {{launchpad}}",
   "managed.modelPopover.showMoreModelsAria": "+{{count}} more {{provider}} models",
+  "managed.modelPopover.refreshModelsAria": "Refresh {{provider}} models",
   "humanCopy.connector.github": "GitHub",
   "humanCopy.connector.slack": "Slack",
   "humanCopy.connector.telegram": "Telegram",

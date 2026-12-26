@@ -2,7 +2,7 @@ import { memo } from 'react';
 import { Volume1, Volume2, VolumeX } from 'lucide-react';
 import { Slider } from 'radix-ui';
 import { useI18n } from '../i18n';
-import { ToggleButton } from '../ui';
+import { StatusBadge, ToggleButton } from '../ui';
 
 interface StageAudioControlProps {
   volume: number;
@@ -27,7 +27,7 @@ export const StageAudioControl = memo(function StageAudioControl({
   const percent = Math.round(Math.min(1, Math.max(0, volume)) * 100);
   const isSilent = muted || percent === 0;
   const Icon = isSilent ? VolumeX : percent < 50 ? Volume1 : Volume2;
-  const muteLabel = isSilent ? t('stage.audio.unmute') : t('stage.audio.mute');
+  const muteLabel = t('stage.audio.mute');
   const displayPercent = isSilent ? 0 : percent;
 
   return (
@@ -77,10 +77,11 @@ export const StageAudioControl = memo(function StageAudioControl({
         />
       </Slider.Root>
       {ducked ? (
-        <span
+        <StatusBadge
+          role="status"
           className="hi0-stage-audio-ducked-dot"
           title={t('stage.audio.duckedHint')}
-          aria-hidden="true"
+          label={t('stage.audio.duckedHint')}
         />
       ) : null}
     </div>
