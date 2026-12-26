@@ -126,6 +126,10 @@ const MAX_BACKPRESSURE_ACK_RETRIES = 10;
 const DEFAULT_UPSTREAM_HANDSHAKE_TIMEOUT_MS = 5_000;
 const DEFAULT_MAX_PENDING_UPSTREAM_FRAMES = 256;
 const DEFAULT_MAX_PENDING_UPSTREAM_BYTES = 4 * 1024 * 1024;
+const DEFAULT_MAX_BOOT_HANDOFF_RETRIES = 2;
+const DEFAULT_BOOT_HANDOFF_RETRY_DELAY_MS = 50;
+const MAX_BOOT_REPLAY_FRAMES = 64;
+const MAX_BOOT_REPLAY_BYTES = 256 * 1024;
 
 function buildSetSuspendedCallFrame(suspended: boolean): Buffer {
   const buf = Buffer.alloc(11);
@@ -378,6 +382,14 @@ export interface DisplayMuxOptions {
    * Prevents occluded/App-Napped macOS WKWebView tabs from throttling Wayland to <1 FPS (default 32ms).
    */
   deferredShadowAckDeadlineMs?: number;
+  /**
+   * Max transparent upstream retries during brief boot handoffs before any upstream frame has arrived (default 2).
+   */
+  maxBootHandoffRetries?: number;
+  /**
+   * Delay in ms before retrying upstream during a pre-sync boot handoff (default 50ms).
+   */
+  bootHandoffRetryDelayMs?: number;
 }
 
 export class DisplayMux {
@@ -389,6 +401,8 @@ export class DisplayMux {
   private readonly maxPendingUpstreamFrames: number;
   private readonly maxPendingUpstreamBytes: number;
   private readonly deferredShadowAckDeadlineMs: number;
+  private readonly maxBootHandoffRetries: number;
+  private readonly bootHandoffRetryDelayMs: number;
 
   private upstream: WebSocket | null = null;
   private upstreamInitSent = false;
@@ -396,6 +410,11 @@ export class DisplayMux {
   private upstreamSuspended = false;
   private pendingUpstream: Buffer[] = [];
   private pendingUpstreamBytes = 0;
+  private bootHandoffRetries = 0;
+  private bootHandoffRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private bootReplayFrames: Buffer[] = [];
+  private bootReplayBytes = 0;
+  private bootReplayHasInit = false;
   private ledger = new DisplayProtocolLedger();
   private viewers = new Map<number, ViewerRecord>();
   private activeViewportViewerId: number | null = null;
@@ -440,6 +459,16 @@ export class DisplayMux {
       Number.isFinite(options.deferredShadowAckDeadlineMs)
         ? Math.max(0, Math.round(options.deferredShadowAckDeadlineMs))
         : 32;
+    this.maxBootHandoffRetries =
+      typeof options.maxBootHandoffRetries === 'number' &&
+      Number.isFinite(options.maxBootHandoffRetries)
+        ? Math.max(0, Math.floor(options.maxBootHandoffRetries))
+        : DEFAULT_MAX_BOOT_HANDOFF_RETRIES;
+    this.bootHandoffRetryDelayMs =
+      typeof options.bootHandoffRetryDelayMs === 'number' &&
+      Number.isFinite(options.bootHandoffRetryDelayMs)
+        ? Math.max(0, Math.round(options.bootHandoffRetryDelayMs))
+        : DEFAULT_BOOT_HANDOFF_RETRY_DELAY_MS;
   }
 
   viewerCount(): number {
@@ -477,7 +506,7 @@ export class DisplayMux {
     // If upstream is already synced, replay full ledger immediately to the late-joining viewer!
     if (this.upstream && this.ledger.isSynced()) {
       this.replayLedgerTo(viewer);
-    } else if (!this.upstream) {
+    } else if (!this.upstream && !this.bootHandoffRetryTimer) {
       this.openUpstream();
     }
 
@@ -734,10 +763,50 @@ export class DisplayMux {
     this.ledger.reset();
   }
 
+  private clearBootHandoffState(): void {
+    if (this.bootHandoffRetryTimer) {
+      clearTimeout(this.bootHandoffRetryTimer);
+      this.bootHandoffRetryTimer = null;
+    }
+    this.bootHandoffRetries = 0;
+    this.bootReplayFrames = [];
+    this.bootReplayBytes = 0;
+    this.bootReplayHasInit = false;
+  }
+
+  private recordBootReplayFrames(frames: Buffer[]): void {
+    if (this.upstreamFramesReceived || this.ledger.isSynced()) return;
+    for (const frame of frames) {
+      if (frame.length === 0) continue;
+      if (
+        this.bootReplayFrames.length >= MAX_BOOT_REPLAY_FRAMES ||
+        this.bootReplayBytes + frame.byteLength > MAX_BOOT_REPLAY_BYTES
+      ) {
+        break;
+      }
+      if (frame[0] === FRAME_CALL && frame.length >= 7 && frame.readUInt16LE(1) === 1) {
+        this.bootReplayHasInit = true;
+      }
+      const copy = Buffer.from(frame);
+      this.bootReplayFrames.push(copy);
+      this.bootReplayBytes += copy.byteLength;
+    }
+  }
+
   private openUpstream(): void {
     if (this.upstream || this.closing) return;
+    if (this.bootHandoffRetryTimer) {
+      clearTimeout(this.bootHandoffRetryTimer);
+      this.bootHandoffRetryTimer = null;
+    }
     this.resetUpstreamState();
+    if (this.bootHandoffRetries > 0 && this.bootReplayFrames.length > 0) {
+      this.pendingUpstream = [...this.bootReplayFrames];
+      this.pendingUpstreamBytes = this.bootReplayBytes;
+      this.upstreamInitSent = this.bootReplayHasInit;
+    }
 
+    let upstreamHandshakeTimedOut = false;
     const up = this.createUpstream(this.upstreamWsUrl);
     this.upstream = up;
 
@@ -754,7 +823,10 @@ export class DisplayMux {
     up.on('message', (data, isBinary) => {
       if (this.upstream !== up || !isBinary) return;
       const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
-      this.upstreamFramesReceived = true;
+      if (!this.upstreamFramesReceived) {
+        this.upstreamFramesReceived = true;
+        this.clearBootHandoffState();
+      }
       this.ledger.ingest(buf, { immutable: true });
       const nowSynced = this.ledger.isSynced();
 
@@ -808,8 +880,37 @@ export class DisplayMux {
     up.on('close', (code, reason) => {
       if (this.upstream !== up) return;
       this.log(`[hi0-mux] upstream closed code=${code} reason=${reason.toString()}`);
+      const hadFrames = this.upstreamFramesReceived;
+      const wasSynced = this.ledger.isSynced();
       this.upstream = null;
       this.resetUpstreamState();
+
+      // Avoid tearing down attached viewers during brief boot handoffs where upstream has not yet
+      // delivered any frames or synced, while preserving 4000 (takenOver) and handshake-timeout closes.
+      const canRetryBootHandoff =
+        !this.closing &&
+        code !== 4000 &&
+        !hadFrames &&
+        !wasSynced &&
+        !upstreamHandshakeTimedOut &&
+        this.viewers.size > 0 &&
+        this.bootHandoffRetries < this.maxBootHandoffRetries;
+      if (canRetryBootHandoff) {
+        this.bootHandoffRetries += 1;
+        this.log(
+          `[hi0-mux] transient pre-sync upstream close code=${code}; retrying upstream (${this.bootHandoffRetries}/${this.maxBootHandoffRetries}) in ${this.bootHandoffRetryDelayMs}ms`,
+        );
+        this.bootHandoffRetryTimer = setTimeout(() => {
+          this.bootHandoffRetryTimer = null;
+          if (!this.closing && this.viewers.size > 0 && !this.upstream) {
+            this.openUpstream();
+          }
+        }, this.bootHandoffRetryDelayMs);
+        this.bootHandoffRetryTimer.unref?.();
+        return;
+      }
+
+      this.clearBootHandoffState();
 
       // Notify viewers cleanly so they reconnect if still open (never propagate 4000 takenOver unless real)
       const safeCode = code === 4000 ? 4000 : 1001;
@@ -828,6 +929,9 @@ export class DisplayMux {
 
     up.on('error', (err) => {
       if (this.upstream !== up) return;
+      if (/handshake|timed?\s*out/i.test(err.message)) {
+        upstreamHandshakeTimedOut = true;
+      }
       this.log(`[hi0-mux] upstream error: ${err.message}`);
       try {
         up.terminate();
@@ -840,6 +944,7 @@ export class DisplayMux {
   private closeUpstream(): void {
     const up = this.upstream;
     this.upstream = null;
+    this.clearBootHandoffState();
     this.resetUpstreamState();
     if (up) {
       try {
@@ -1024,6 +1129,7 @@ export class DisplayMux {
     }
 
     if (outFrames.length > 0) {
+      this.recordBootReplayFrames(outFrames);
       this.sendToUpstream(outFrames.length === 1 ? outFrames[0] : Buffer.concat(outFrames));
     }
   }

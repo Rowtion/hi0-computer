@@ -152,6 +152,22 @@ test('production dist bundle keeps entry chunk under 500 kB and defers lazy chun
     `Expected entry chunk ${entryFile} to be < 500 kB, got ${entryBytes} bytes`,
   );
 
+  const wasmAsset = assets.find((name) => /^wland[^/]*\.wasm$/i.test(name));
+  assert.ok(wasmAsset, 'Expected emitted wland*.wasm asset in dist/assets');
+  const preloadLinkMatch = indexHtml.match(
+    new RegExp(`<link\\b[^>]*rel="preload"[^>]*href="/assets/${wasmAsset.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"[^>]*>`),
+  );
+  assert.ok(
+    preloadLinkMatch,
+    `Expected dist/index.html to emit a rel="preload" link for /assets/${wasmAsset}`,
+  );
+  assert.match(preloadLinkMatch[0], /\bas="fetch"/, 'wland.wasm preload link must use as="fetch"');
+  assert.match(
+    preloadLinkMatch[0],
+    /\bcrossorigin="anonymous"/,
+    'wland.wasm preload link must use crossorigin="anonymous"',
+  );
+
   for (const prefix of ['vendor-react-', 'vendor-motion-', 'vendor-wland-', 'vendor-ui-']) {
     const match = assets.find((name) => name.startsWith(prefix) && name.endsWith('.js'));
     assert.ok(match, `Expected dedicated vendor chunk matching ${prefix}*.js`);

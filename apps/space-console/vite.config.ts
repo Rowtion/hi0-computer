@@ -139,6 +139,37 @@ export default defineConfig({
   },
   plugins: [
     {
+      name: 'hi0-preload-wland-wasm',
+      apply: 'build',
+      transformIndexHtml: {
+        order: 'post',
+        handler(html, ctx) {
+          if (!ctx.bundle) return html;
+          const wasmAsset = Object.values(ctx.bundle).find(
+            (item) => item.type === 'asset' && /(?:^|\/)wland[^/]*\.wasm$/i.test(item.fileName),
+          );
+          if (!wasmAsset) return html;
+          const href = `/${wasmAsset.fileName.replace(/^\/+/, '')}`;
+          return {
+            html,
+            tags: [
+              {
+                tag: 'link',
+                attrs: {
+                  rel: 'preload',
+                  href,
+                  as: 'fetch',
+                  type: 'application/wasm',
+                  crossorigin: 'anonymous',
+                },
+                injectTo: 'head',
+              },
+            ],
+          };
+        },
+      },
+    },
+    {
       name: 'hi0-dev-session-handoff',
       configureServer(server) {
         server.middlewares.use(async (req, res, next) => {
