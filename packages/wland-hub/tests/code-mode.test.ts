@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import test from 'node:test';
 import { MAX_TOOL_RESULT_BYTES, type FxToolResult } from '@hi0/managed-agent';
 import { InputArbiter } from '../src/arbiter.js';
@@ -2653,6 +2653,253 @@ return { argv1: process.argv[1] };
       assert.match((coldRes.result as { argv1: string }).argv1, /script\.mjs$/);
     } finally {
       coldDispatcher.close();
+    }
+  } finally {
+    dispatcher.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+function listStandbyWorkerPids(scriptNeedle: string): number[] {
+  if (process.platform === 'win32') return [];
+  const out = execFileSync('ps', ['-eo', 'pid=,args='], { encoding: 'utf8' });
+  const pids: number[] = [];
+  for (const line of out.split('\n')) {
+    if (!line.includes(scriptNeedle)) continue;
+    const match = line.trim().match(/^(\d+)\s+/);
+    if (match) pids.push(Number(match[1]));
+  }
+  return pids;
+}
+
+test('CodeModeDispatcher Node standby pool scales up under burst load and decays back to baseline after idle timeout', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-js-burst-'));
+  const dispatcher = new CodeModeDispatcher(
+    (runnerPyCode) => ({
+      command: 'python3',
+      args: ['-u', '-c', runnerPyCode],
+      env: {
+        ...process.env,
+        HI0_NODE_STANDBY_POOL_SIZE: '2',
+        HI0_NODE_STANDBY_BURST_POOL_SIZE: '6',
+        HI0_NODE_STANDBY_IDLE_DECAY_SEC: '0.6',
+      },
+    }),
+    { idleTimeoutMs: 60_000 },
+  );
+  try {
+    await dispatcher.warmup();
+    await waitForStandbyWorkers(2);
+
+    // Probe to discover this dispatcher's unique standby_node.mjs path
+    const probe = await dispatcher.execute({
+      language: 'javascript',
+      cwd: tmp,
+      timeoutMs: 15_000,
+      code: `return { argv1: process.argv[1] };`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    assert.equal(probe.ok, true, probe.stderrTail);
+    const standbyScriptPath = (probe.result as { argv1: string }).argv1;
+    assert.match(standbyScriptPath, /standby_node\.mjs$/);
+
+    // Trigger a sequential burst to expand target pool size above baseline (2 -> up to 6)
+    const burstPids = new Set<number>();
+    for (let i = 0; i < 6; i += 1) {
+      const res = await dispatcher.execute({
+        language: 'javascript',
+        cwd: tmp,
+        timeoutMs: 15_000,
+        code: `console.log('burst-${i}'); return { i: ${i}, pid: process.pid, argv1: process.argv[1] };`,
+        onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+      });
+      assert.equal(res.ok, true, `Burst call ${i} failed: ${res.stderrTail}`);
+      assert.equal(res.stdoutTail.trim(), `burst-${i}`);
+      assert.doesNotMatch(res.stdoutTail, /__HI0_STANDBY_READY__/);
+      const data = res.result as { i: number; pid: number; argv1: string };
+      assert.equal(data.i, i);
+      burstPids.add(data.pid);
+    }
+    assert.equal(burstPids.size, 6, 'Each burst JS call must run in a distinct OS process');
+
+    if (process.platform !== 'win32') {
+      // Wait for burst replenishment to push active standby worker count above the 2-process baseline
+      let peakCount = 0;
+      const expandDeadline = Date.now() + 2_500;
+      while (Date.now() < expandDeadline) {
+        const count = listStandbyWorkerPids(standbyScriptPath).length;
+        if (count > peakCount) peakCount = count;
+        if (peakCount >= 4) break;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      assert.ok(
+        peakCount >= 4 && peakCount <= 6,
+        `Expected burst pool to scale between 4 and 6 workers, observed peak ${peakCount}`,
+      );
+
+      // Wait past the 0.6s idle decay window and verify surplus workers exit cleanly back to baseline (2)
+      let decayedCount = peakCount;
+      const decayDeadline = Date.now() + 3_500;
+      while (Date.now() < decayDeadline) {
+        decayedCount = listStandbyWorkerPids(standbyScriptPath).length;
+        if (decayedCount === 2) break;
+        await new Promise((r) => setTimeout(r, 60));
+      }
+      assert.equal(
+        decayedCount,
+        2,
+        `Expected idle standby pool to decay back to baseline 2 workers, found ${decayedCount}`,
+      );
+    }
+  } finally {
+    dispatcher.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('CodeModeDispatcher creates 0o700 NODE_COMPILE_CACHE inside tpl_dir and removes it on close()', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-js-cache-'));
+  const dispatcher = new CodeModeDispatcher(localPythonSpawnSpec, { idleTimeoutMs: 60_000 });
+  try {
+    await dispatcher.warmup();
+    await waitForStandbyWorkers(2);
+
+    const res = await dispatcher.execute({
+      language: 'javascript',
+      cwd: tmp,
+      timeoutMs: 15_000,
+      code: `
+return {
+  cacheDir: process.env.NODE_COMPILE_CACHE ?? '',
+  argv1: process.argv[1],
+};
+`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    assert.equal(res.ok, true, res.stderrTail);
+    const { cacheDir, argv1 } = res.result as { cacheDir: string; argv1: string };
+    assert.ok(cacheDir.length > 0, 'Expected NODE_COMPILE_CACHE to be configured');
+    assert.match(argv1, /standby_node\.mjs$/);
+    const tplDir = dirname(argv1);
+    assert.equal(dirname(cacheDir), tplDir, `Expected NODE_COMPILE_CACHE (${cacheDir}) inside tpl_dir (${tplDir})`);
+    assert.equal(existsSync(cacheDir), true, `Expected NODE_COMPILE_CACHE directory ${cacheDir} to exist`);
+    if (process.platform !== 'win32') {
+      const mode = statSync(cacheDir).mode & 0o777;
+      assert.equal(mode, 0o700, `Expected NODE_COMPILE_CACHE mode 0o700, got 0o${mode.toString(8)}`);
+    }
+
+    dispatcher.close();
+
+    // Wait briefly for Python dispatcher finally block to rmtree(tpl_dir)
+    const cleanupDeadline = Date.now() + 2_500;
+    while (Date.now() < cleanupDeadline && (existsSync(cacheDir) || existsSync(tplDir))) {
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    assert.equal(existsSync(cacheDir), false, `Expected NODE_COMPILE_CACHE (${cacheDir}) to be deleted on close()`);
+    assert.equal(existsSync(tplDir), false, `Expected tpl_dir (${tplDir}) to be deleted on close()`);
+  } finally {
+    dispatcher.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('CodeModeDispatcher aborting a JS run during a burst kills full process group via os.killpg and leaves no orphan standby processes', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-js-burst-abort-'));
+  const dispatcher = new CodeModeDispatcher(localPythonSpawnSpec, { idleTimeoutMs: 60_000 });
+  try {
+    await dispatcher.warmup();
+    await waitForStandbyWorkers(3);
+
+    // Seed burst activity and capture unique standby_node.mjs path
+    const seed = await Promise.all(
+      [0, 1, 2].map((i) =>
+        dispatcher.execute({
+          language: 'javascript',
+          cwd: tmp,
+          timeoutMs: 15_000,
+          code: `return { i: ${i}, argv1: process.argv[1] };`,
+          onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+        }),
+      ),
+    );
+    for (const r of seed) {
+      assert.equal(r.ok, true, r.stderrTail);
+    }
+    const standbyScriptPath = (seed[0].result as { argv1: string }).argv1;
+    assert.match(standbyScriptPath, /standby_node\.mjs$/);
+
+    // Run a long JS job that spawns a sleeping grandchild in the same process group, alongside quick burst calls
+    const grandPidFile = join(tmp, 'js-grandchild.pid');
+    const ac = new AbortController();
+    const abortRunPromise = dispatcher.execute({
+      language: 'javascript',
+      cwd: tmp,
+      timeoutMs: 15_000,
+      signal: ac.signal,
+      code: `
+const { spawn } = await import('node:child_process');
+const { writeFileSync } = await import('node:fs');
+const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore' });
+writeFileSync(${JSON.stringify(grandPidFile)}, String(child.pid), 'utf8');
+await new Promise((r) => setTimeout(r, 30000));
+`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+
+    // Wait until the grandchild PID file is written, then abort mid-burst
+    const pidDeadline = Date.now() + 3_000;
+    while (Date.now() < pidDeadline && !existsSync(grandPidFile)) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(existsSync(grandPidFile), true, 'Expected JS run to spawn grandchild and write its PID');
+    const grandPid = Number(readFileSync(grandPidFile, 'utf8').trim());
+    assert.ok(Number.isInteger(grandPid) && grandPid > 0);
+
+    // Dispatch a concurrent quick JS call while aborting the long run
+    const quickPromise = dispatcher.execute({
+      language: 'javascript',
+      cwd: tmp,
+      timeoutMs: 15_000,
+      code: `return { ok: true };`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    ac.abort();
+
+    const [abortRes, quickRes] = await Promise.all([abortRunPromise, quickPromise]);
+    assert.equal(abortRes.ok, false);
+    assert.equal(abortRes.aborted, true);
+    assert.equal(abortRes.error?.code, 'HUMAN_IN_CONTROL');
+    assert.equal(quickRes.ok, true, quickRes.stderrTail);
+    assert.deepEqual(quickRes.result, { ok: true });
+
+    // Verify grandchild process in the aborted JS process group was killed by os.killpg
+    if (process.platform !== 'win32') {
+      let alive = true;
+      for (let i = 0; i < 20; i += 1) {
+        try {
+          process.kill(grandPid, 0);
+          await new Promise((r) => setTimeout(r, 30));
+        } catch {
+          alive = false;
+          break;
+        }
+      }
+      assert.equal(alive, false, `Expected JS grandchild PID ${grandPid} to be killed by os.killpg`);
+    }
+
+    // Closing dispatcher must leave zero orphan standby workers
+    dispatcher.close();
+    if (process.platform !== 'win32') {
+      let remaining = listStandbyWorkerPids(standbyScriptPath);
+      for (let i = 0; i < 40 && remaining.length > 0; i += 1) {
+        await new Promise((r) => setTimeout(r, 50));
+        remaining = listStandbyWorkerPids(standbyScriptPath);
+      }
+      assert.deepEqual(
+        remaining,
+        [],
+        `Expected zero orphan standby workers after close(), found PIDs: ${remaining.join(', ')}`,
+      );
     }
   } finally {
     dispatcher.close();
