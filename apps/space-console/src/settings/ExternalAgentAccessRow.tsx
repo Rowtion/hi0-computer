@@ -1,4 +1,4 @@
-import { Check, ChevronDown, Code2, Copy, FileJson, Link2, LoaderCircle, PlugZap } from 'lucide-react';
+import { Check, ChevronDown, Code2, Copy, FileCode, FileJson, Link2, LoaderCircle, PlugZap } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { TechnicalDetailsDisclosure } from '../components/TechnicalDetailsDisclosure';
 import { useI18n } from '../i18n';
@@ -311,6 +311,48 @@ export function ExternalAgentAccessRow({
           </span>
           <span className="hi0-macset__copy-item-sub">
             {t('settings.externalAgent.copyVsCodeDesc')}
+          </span>
+        </span>
+      </DropdownMenu.Item>
+
+      <DropdownMenu.Item
+        className="hi0-macset__copy-item"
+        data-action="copy-mcp-zed"
+        disabled={provisioning}
+        onSelect={() => {
+          void handleCopySnippet('zed');
+        }}
+      >
+        <span className="hi0-macset__copy-item-icon" aria-hidden="true">
+          <FileJson size={14} strokeWidth={1.85} />
+        </span>
+        <span className="hi0-macset__copy-item-body">
+          <span className="hi0-macset__copy-item-title">
+            {t('settings.externalAgent.copyZedLabel')}
+          </span>
+          <span className="hi0-macset__copy-item-sub">
+            {t('settings.externalAgent.copyZedDesc')}
+          </span>
+        </span>
+      </DropdownMenu.Item>
+
+      <DropdownMenu.Item
+        className="hi0-macset__copy-item"
+        data-action="copy-mcp-goose"
+        disabled={provisioning}
+        onSelect={() => {
+          void handleCopySnippet('goose');
+        }}
+      >
+        <span className="hi0-macset__copy-item-icon" aria-hidden="true">
+          <FileCode size={14} strokeWidth={1.85} />
+        </span>
+        <span className="hi0-macset__copy-item-body">
+          <span className="hi0-macset__copy-item-title">
+            {t('settings.externalAgent.copyGooseLabel')}
+          </span>
+          <span className="hi0-macset__copy-item-sub">
+            {t('settings.externalAgent.copyGooseDesc')}
           </span>
         </span>
       </DropdownMenu.Item>

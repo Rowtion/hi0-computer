@@ -212,7 +212,7 @@ test('HostMcpRegistry.listClientsAsync coalesces concurrent refreshes, caches Wi
       stdioScriptPath: '/opt/hi0/stdio.js',
     });
     const missingClients = await missingReg.listClientsAsync();
-    assert.equal(missingClients.length, 9);
+    assert.equal(missingClients.length, 14);
     assert.equal(missingClients.every((c) => c.configured === false), true);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });

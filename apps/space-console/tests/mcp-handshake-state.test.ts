@@ -244,6 +244,35 @@ test('Settings MCP snippet copy builds authenticated standard and VS Code JSON a
     },
   });
 
+  const zedRaw = buildAuthenticatedMcpSnippet(
+    'zed',
+    'http://127.0.0.1:1108/mcp',
+    'hi0_u_test_token_789',
+  );
+  const zedJson = JSON.parse(zedRaw) as {
+    context_servers: { hi0: { url: string; headers: { Authorization: string } } };
+  };
+  assert.deepEqual(zedJson, {
+    context_servers: {
+      hi0: {
+        url: 'http://127.0.0.1:1108/mcp',
+        headers: {
+          Authorization: 'Bearer hi0_u_test_token_789',
+        },
+      },
+    },
+  });
+
+  const gooseRaw = buildAuthenticatedMcpSnippet(
+    'goose',
+    'http://127.0.0.1:1108/mcp',
+    'hi0_u_test_token_goose',
+  );
+  assert.match(gooseRaw, /^extensions:\n  hi0:/);
+  assert.match(gooseRaw, /type: streamable_http/);
+  assert.match(gooseRaw, /uri: "http:\/\/127\.0\.0\.1:1108\/mcp"/);
+  assert.match(gooseRaw, /Authorization: "Bearer hi0_u_test_token_goose"/);
+
   const extRowSrc = readFileSync(
     resolve(consoleRoot, 'src/settings/ExternalAgentAccessRow.tsx'),
     'utf8',
@@ -253,6 +282,8 @@ test('Settings MCP snippet copy builds authenticated standard and VS Code JSON a
   assert.match(extRowSrc, /\/rotate-token/);
   assert.match(extRowSrc, /data-action="copy-mcp-standard"/);
   assert.match(extRowSrc, /data-action="copy-mcp-vscode"/);
+  assert.match(extRowSrc, /data-action="copy-mcp-zed"/);
+  assert.match(extRowSrc, /data-action="copy-mcp-goose"/);
   assert.match(extRowSrc, /data-action="copy-mcp-bare-url"/);
   assert.match(extRowSrc, /data-action="open-connect-ai-apps"/);
   assert.doesNotMatch(extRowSrc, /console\.log|console\.info|console\.debug/);

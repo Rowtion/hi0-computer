@@ -136,7 +136,7 @@ test('Hi0Onboarding shows numeric % ONLY during downloading when real byte progr
   );
 });
 
-test('Hi0Onboarding orders the 6 Tier-1 clients strictly and pre-checks unconnected Antigravity & ChatGPT · Codex', async () => {
+test('Hi0Onboarding orders the 14 Tier-1 clients strictly and pre-checks unconnected Antigravity & ChatGPT · Codex', async () => {
   const {
     selectOnboardingClients,
     computeDefaultSelectedClientIds,
@@ -154,6 +154,11 @@ test('Hi0Onboarding orders the 6 Tier-1 clients strictly and pre-checks unconnec
     'windsurf',
     'vscode',
     'opencode',
+    'zed',
+    'cline',
+    'copilot-cli',
+    'goose',
+    'kiro',
   ]);
   assert.equal(BUILTIN_AGENT_META.cursor.name, 'Cursor');
   assert.equal(BUILTIN_AGENT_META['gemini-cli'].name, 'Gemini CLI');
@@ -162,6 +167,11 @@ test('Hi0Onboarding orders the 6 Tier-1 clients strictly and pre-checks unconnec
   assert.equal(BUILTIN_AGENT_META.windsurf.name, 'Windsurf');
   assert.equal(BUILTIN_AGENT_META.vscode.name, 'VS Code');
   assert.equal(BUILTIN_AGENT_META.opencode.name, 'OpenCode');
+  assert.equal(BUILTIN_AGENT_META.zed.name, 'Zed');
+  assert.equal(BUILTIN_AGENT_META.cline.name, 'Cline');
+  assert.equal(BUILTIN_AGENT_META['copilot-cli'].name, 'GitHub Copilot CLI');
+  assert.equal(BUILTIN_AGENT_META.goose.name, 'Goose');
+  assert.equal(BUILTIN_AGENT_META.kiro.name, 'Kiro');
 
   const makeClient = (
     id: string,
@@ -184,7 +194,12 @@ test('Hi0Onboarding orders the 6 Tier-1 clients strictly and pre-checks unconnec
     makeClient('windsurf', true, false),
     makeClient('vscode', true, false),
     makeClient('opencode', true, false),
+    makeClient('zed', true, false),
+    makeClient('cline', true, false),
+    makeClient('copilot-cli', true, false),
+    makeClient('goose', true, false),
     makeClient('kiro', true, false),
+    makeClient('unknown-client', true, false),
     makeClient('gemini-cli', true, false),
     makeClient('claude-code', true, false),
     makeClient('cursor', false, false),
@@ -206,6 +221,11 @@ test('Hi0Onboarding orders the 6 Tier-1 clients strictly and pre-checks unconnec
       'windsurf',
       'vscode',
       'opencode',
+      'zed',
+      'cline',
+      'copilot-cli',
+      'goose',
+      'kiro',
     ],
   );
 
@@ -220,8 +240,62 @@ test('Hi0Onboarding orders the 6 Tier-1 clients strictly and pre-checks unconnec
 
   // Non-Tier-1 clients are filtered out cleanly
   assert.deepEqual(
-    selectOnboardingClients(filterTier1Clients([makeClient('kiro', true, false), makeClient('goose', true, false)])),
+    selectOnboardingClients(
+      filterTier1Clients([makeClient('unknown-client', true, false), makeClient('custom-agent', true, false)]),
+    ),
     [],
+  );
+
+  // All four Settings MCP snippet formats emit valid authenticated payloads
+  const { buildAuthenticatedMcpSnippet } = await import('../src/settings/mcp-snippet');
+  const standardSnippet = JSON.parse(
+    buildAuthenticatedMcpSnippet('standard', 'http://127.0.0.1:1108/mcp', 'tok_std'),
+  );
+  assert.deepEqual(standardSnippet, {
+    mcpServers: {
+      hi0: {
+        type: 'http',
+        url: 'http://127.0.0.1:1108/mcp',
+        headers: { Authorization: 'Bearer tok_std' },
+      },
+    },
+  });
+  const vscodeSnippet = JSON.parse(
+    buildAuthenticatedMcpSnippet('vscode', 'http://127.0.0.1:1108/mcp', 'tok_vs'),
+  );
+  assert.deepEqual(vscodeSnippet, {
+    servers: {
+      hi0: {
+        type: 'http',
+        url: 'http://127.0.0.1:1108/mcp',
+        headers: { Authorization: 'Bearer tok_vs' },
+      },
+    },
+  });
+  const zedSnippet = JSON.parse(
+    buildAuthenticatedMcpSnippet('zed', 'http://127.0.0.1:1108/mcp', 'tok_zed'),
+  );
+  assert.deepEqual(zedSnippet, {
+    context_servers: {
+      hi0: {
+        url: 'http://127.0.0.1:1108/mcp',
+        headers: { Authorization: 'Bearer tok_zed' },
+      },
+    },
+  });
+  const gooseSnippet = buildAuthenticatedMcpSnippet('goose', 'http://127.0.0.1:1108/mcp', 'tok_goose');
+  assert.equal(
+    gooseSnippet,
+    [
+      'extensions:',
+      '  hi0:',
+      '    name: hi0',
+      '    type: streamable_http',
+      '    uri: "http://127.0.0.1:1108/mcp"',
+      '    enabled: true',
+      '    headers:',
+      '      Authorization: "Bearer tok_goose"',
+    ].join('\n'),
   );
 
   // Only detected & unconnected pre-check hosts (or any client needing upgrade) are pre-checked
