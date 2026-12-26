@@ -44,6 +44,7 @@ export function createGeminiKeyRouteController(
 
     // GET /api/gemini/key — check status (masked key + storage backend, never raw secret)
     if (method === 'GET') {
+      await vault.awaitPendingRefresh?.();
       const status = vault.getStatus();
       sendJson(res, 200, {
         ok: true,

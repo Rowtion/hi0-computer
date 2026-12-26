@@ -112,6 +112,7 @@ export interface ManagedTaskSchedulerBackend {
   ): ManagedSchedulePromoteResult | null;
   deleteSchedule(scheduleId: string): boolean;
   isConfigured?(): boolean;
+  awaitSecretStoreRefresh?(): Promise<void>;
   hasActiveTurn(): boolean;
   getRunningSessionId(): string | null;
   getSession(sessionId: string): ManagedSessionDetail | null;
@@ -482,8 +483,11 @@ export class ManagedTaskScheduler {
       return false;
     }
     const orphanFailure = this.reconcileOrphanedRunningTasks(now);
-    if (this.backend.isConfigured && !this.backend.isConfigured()) {
-      return orphanFailure;
+    if (this.backend.isConfigured) {
+      await this.backend.awaitSecretStoreRefresh?.();
+      if (!this.backend.isConfigured()) {
+        return orphanFailure;
+      }
     }
     if (this.isHumanLocked()) {
       return orphanFailure;

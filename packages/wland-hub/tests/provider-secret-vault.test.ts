@@ -621,3 +621,306 @@ if (action === 'get') {
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('Hub startup awaits bounded vault warmup so first GET /api/gemini/key and GET /api/status report configured and migrate legacy plaintext rows', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-hub-warmup-ready-'));
+  const dataDir = join(root, 'data');
+  const workspaceDir = join(root, 'workspace');
+  const helperPath = join(root, 'delayed-vault-helper.mjs');
+  const statePath = join(root, 'helper-state.json');
+
+  const geminiKey = 'AIzaSyDelayedWarmupKey1234567890abcd';
+  const legacyOpenAiKey = 'sk-openai-legacy-startup-migration-9999';
+
+  // Seed SQLite with a legacy plaintext OpenAI row so we verify migration runs on startup once warmed up
+  const sqlitePath = join(dataDir, 'managed-agent', 'managed-agent.sqlite');
+  const seedStore = new ManagedSessionStore({ dbPath: sqlitePath });
+  try {
+    seedStore.updateProviderConfig({
+      provider: 'openai',
+      apiKey: legacyOpenAiKey,
+      activeProvider: 'openai',
+    });
+  } finally {
+    seedStore.close();
+  }
+
+  writeFileSync(
+    statePath,
+    JSON.stringify({
+      delayMs: 120,
+      accounts: {
+        'gemini-api-key': geminiKey,
+      },
+    }),
+    'utf8',
+  );
+  writeFileSync(
+    helperPath,
+    `#!/usr/bin/env node
+import { readFileSync, writeFileSync } from 'node:fs';
+const statePath = ${JSON.stringify(statePath)};
+const state = JSON.parse(readFileSync(statePath, 'utf8'));
+const action = process.argv[3];
+const account = process.argv[4];
+if (action === 'get') {
+  setTimeout(() => {
+    const val = state.accounts?.[account];
+    if (!val) process.exit(2);
+    process.stdout.write(val);
+    process.exit(0);
+  }, state.delayMs || 0);
+} else if (action === 'set') {
+  state.accounts = state.accounts || {};
+  state.accounts[account] = readFileSync(0, 'utf8').trim();
+  writeFileSync(statePath, JSON.stringify(state));
+  process.exit(0);
+} else if (action === 'delete') {
+  if (state.accounts) delete state.accounts[account];
+  writeFileSync(statePath, JSON.stringify(state));
+  process.exit(0);
+} else {
+  process.exit(1);
+}
+`,
+    'utf8',
+  );
+  chmodSync(helperPath, 0o755);
+
+  const hub = await createHubServer({
+    baseDataDir: dataDir,
+    workspaceDir,
+    port: 0,
+    hostBrowser: null,
+    geminiKeyVaultOptions: {
+      nativeHelperPath: helperPath,
+      nativeBackend: 'macos-keychain',
+      nativeHelperTimeoutMs: 2_000,
+    },
+  });
+
+  try {
+    const headers = { 'X-Hi0-Session-Token': hub.sessionToken };
+    const [geminiRes, statusRes] = await Promise.all([
+      fetch(`${hub.url}/api/gemini/key`, { headers }),
+      fetch(`${hub.url}/api/status`, { headers }),
+    ]);
+    assert.equal(geminiRes.status, 200);
+    assert.equal(statusRes.status, 200);
+
+    const geminiJson = (await geminiRes.json()) as {
+      ok: boolean;
+      configured: boolean;
+      storageBackend: string;
+    };
+    const statusJson = (await statusRes.json()) as {
+      ok: boolean;
+      agentConfigured: boolean;
+    };
+
+    assert.equal(geminiJson.ok, true);
+    assert.equal(geminiJson.configured, true);
+    assert.equal(geminiJson.storageBackend, 'macos-keychain');
+    assert.equal(statusJson.ok, true);
+    assert.equal(statusJson.agentConfigured, true);
+
+    // Verify legacy plaintext OpenAI key was migrated into native helper and scrubbed from SQLite
+    const rawDb = new DatabaseSync(sqlitePath, { readOnly: true });
+    try {
+      const row = rawDb
+        .prepare("SELECT api_key FROM provider_credentials WHERE provider_id = 'openai'")
+        .get() as { api_key: string | null } | undefined;
+      assert.equal(row?.api_key, null);
+    } finally {
+      rawDb.close();
+    }
+    const persisted = JSON.parse(readFileSync(statePath, 'utf8')) as {
+      accounts: Record<string, string>;
+    };
+    assert.ok(persisted.accounts['provider-secrets-v1']);
+    assert.equal(
+      JSON.parse(persisted.accounts['provider-secrets-v1']!).apiKeys.openai,
+      legacyOpenAiKey,
+    );
+  } finally {
+    await hub.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Hub startup bounds warmup wait on locked/hung keychain, preserves backoff, and runs deferred migration when unlocked', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-hub-warmup-degraded-'));
+  const dataDir = join(root, 'data');
+  const workspaceDir = join(root, 'workspace');
+  const helperPath = join(root, 'switchable-hub-helper.mjs');
+  const statePath = join(root, 'helper-state.json');
+  const callsLogPath = join(root, 'helper-get-calls.log');
+
+  const geminiKey = 'AIzaSyUnlockedLaterKey1234567890abcd';
+  const legacyOpenAiKey = 'sk-openai-legacy-unlocked-later-7777';
+
+  // Seed legacy plaintext row in SQLite
+  const sqlitePath = join(dataDir, 'managed-agent', 'managed-agent.sqlite');
+  const seedStore = new ManagedSessionStore({ dbPath: sqlitePath });
+  try {
+    seedStore.updateProviderConfig({
+      provider: 'openai',
+      apiKey: legacyOpenAiKey,
+      activeProvider: 'openai',
+    });
+  } finally {
+    seedStore.close();
+  }
+
+  writeFileSync(
+    statePath,
+    JSON.stringify({
+      failGet: true,
+      delayMs: 30,
+      accounts: {
+        'gemini-api-key': geminiKey,
+      },
+    }),
+    'utf8',
+  );
+  writeFileSync(callsLogPath, '', 'utf8');
+  writeFileSync(
+    helperPath,
+    `#!/usr/bin/env node
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+const statePath = ${JSON.stringify(statePath)};
+const callsLogPath = ${JSON.stringify(callsLogPath)};
+const state = JSON.parse(readFileSync(statePath, 'utf8'));
+const action = process.argv[3];
+const account = process.argv[4];
+if (action === 'get') {
+  appendFileSync(callsLogPath, account + '\\n');
+  setTimeout(() => {
+    if (state.failGet) process.exit(1);
+    const val = state.accounts?.[account];
+    if (!val) process.exit(2);
+    process.stdout.write(val);
+    process.exit(0);
+  }, state.delayMs || 0);
+} else if (action === 'set') {
+  state.accounts = state.accounts || {};
+  state.accounts[account] = readFileSync(0, 'utf8').trim();
+  writeFileSync(statePath, JSON.stringify(state));
+  process.exit(0);
+} else {
+  process.exit(0);
+}
+`,
+    'utf8',
+  );
+  chmodSync(helperPath, 0o755);
+
+  const readState = () =>
+    JSON.parse(readFileSync(statePath, 'utf8')) as {
+      failGet: boolean;
+      delayMs: number;
+      accounts: Record<string, string>;
+    };
+  const readGetCalls = () =>
+    readFileSync(callsLogPath, 'utf8')
+      .split('\n')
+      .filter((line) => line.trim().length > 0);
+
+  const bootStartedAt = performance.now();
+  const hub = await createHubServer({
+    baseDataDir: dataDir,
+    workspaceDir,
+    port: 0,
+    hostBrowser: null,
+    vaultWarmupTimeoutMs: 150,
+    geminiKeyVaultOptions: {
+      nativeHelperPath: helperPath,
+      nativeBackend: 'macos-keychain',
+      nativeHelperTimeoutMs: 2_000,
+      failureBackoffBaseMs: 1_000,
+      failureBackoffMaxMs: 2_000,
+    },
+  });
+  const bootElapsedMs = performance.now() - bootStartedAt;
+
+  try {
+    assert.ok(bootElapsedMs < 1_500, `Expected bounded degraded startup, took ${bootElapsedMs}ms`);
+    const headers = { 'X-Hi0-Session-Token': hub.sessionToken };
+
+    // Await completion of any still-in-flight startup warmup before snapshotting call count
+    const firstStatusRes = await fetch(`${hub.url}/api/status`, { headers });
+    assert.equal(firstStatusRes.status, 200);
+    const callsAfterWarmup = readGetCalls();
+    assert.equal(
+      callsAfterWarmup.length,
+      2,
+      `Expected exactly 2 startup warmup helper calls (gemini + provider), got ${JSON.stringify(callsAfterWarmup)}`,
+    );
+
+    // Inside failure backoff window: repeated GET /api/gemini/key must not spawn extra helper calls
+    for (let i = 0; i < 4; i++) {
+      const res = await fetch(`${hub.url}/api/gemini/key`, { headers });
+      assert.equal(res.status, 200);
+      const body = (await res.json()) as { configured: boolean };
+      assert.equal(body.configured, false);
+    }
+    assert.equal(
+      readGetCalls().length,
+      callsAfterWarmup.length,
+      'GET /api/gemini/key inside backoff window must not spawn native helper',
+    );
+
+    // Legacy plaintext row is still intact while vault is locked
+    const beforeUnlockDb = new DatabaseSync(sqlitePath, {
+      readOnly: true,
+    });
+    try {
+      const row = beforeUnlockDb
+        .prepare("SELECT api_key FROM provider_credentials WHERE provider_id = 'openai'")
+        .get() as { api_key: string | null } | undefined;
+      assert.equal(row?.api_key, legacyOpenAiKey);
+    } finally {
+      beforeUnlockDb.close();
+    }
+
+    // Unlock native keychain and wait for backoff expiry
+    const unlocked = readState();
+    unlocked.failGet = false;
+    unlocked.delayMs = 20;
+    writeFileSync(statePath, JSON.stringify(unlocked), 'utf8');
+    await new Promise((r) => setTimeout(r, 1_080));
+
+    // Next GET /api/status awaits post-backoff refreshAsync(), reports configured, and triggers deferred migration!
+    const statusRes = await fetch(`${hub.url}/api/status`, { headers });
+    assert.equal(statusRes.status, 200);
+    const statusJson = (await statusRes.json()) as { agentConfigured: boolean };
+    assert.equal(statusJson.agentConfigured, true);
+
+    const geminiRes = await fetch(`${hub.url}/api/gemini/key`, { headers });
+    assert.equal(geminiRes.status, 200);
+    const geminiJson = (await geminiRes.json()) as { configured: boolean };
+    assert.equal(geminiJson.configured, true);
+
+    // Verify deferred migration scrubbed the legacy plaintext row from SQLite
+    const afterUnlockDb = new DatabaseSync(sqlitePath, {
+      readOnly: true,
+    });
+    try {
+      const row = afterUnlockDb
+        .prepare("SELECT api_key FROM provider_credentials WHERE provider_id = 'openai'")
+        .get() as { api_key: string | null } | undefined;
+      assert.equal(row?.api_key, null);
+    } finally {
+      afterUnlockDb.close();
+    }
+    const finalState = readState();
+    assert.equal(
+      JSON.parse(finalState.accounts['provider-secrets-v1']!).apiKeys.openai,
+      legacyOpenAiKey,
+    );
+  } finally {
+    await hub.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+

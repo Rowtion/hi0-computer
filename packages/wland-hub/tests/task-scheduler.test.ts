@@ -905,4 +905,43 @@ describe('wland-hub SQLite Priority Queue & Cron Scheduler', () => {
     assert.deepEqual(dispatched, [`${session2.id}:Subsequent healthy task`]);
     assert.equal(backend.getQueuedTask!(task.id)?.status, 'completed');
   });
+
+  it('awaits backend.awaitSecretStoreRefresh before checking isConfigured() in dispatchNextReadyTask', async () => {
+    const dataDir = makeTempDir('refresh-before-configured');
+    const store = new ManagedSessionStore({ dbPath: join(dataDir, 'managed.sqlite') });
+    closers.push(() => store.close());
+
+    let configured = false;
+    let refreshCalls = 0;
+    const dispatched: string[] = [];
+
+    const { scheduler } = createStoreBackedSchedulerHarness({
+      store,
+      runTask: async (prompt) => {
+        dispatched.push(prompt);
+      },
+      backendOverrides: {
+        isConfigured: () => configured,
+        awaitSecretStoreRefresh: async () => {
+          refreshCalls += 1;
+          await new Promise((r) => setTimeout(r, 25));
+          configured = true;
+        },
+      },
+    });
+    closers.push(() => scheduler.close());
+
+    const task = store.enqueueTask({
+      title: 'Delayed vault task',
+      prompt: 'Run once vault refresh finishes',
+      priority: 'HIGH',
+    });
+
+    await scheduler.tick();
+    await waitForCondition(() => dispatched.length === 1, 2_000, 'task dispatched after refresh');
+    assert.ok(refreshCalls >= 1, `Expected awaitSecretStoreRefresh to be called at least once, got ${refreshCalls}`);
+    assert.deepEqual(dispatched, ['Run once vault refresh finishes']);
+    assert.equal(store.getQueuedTask(task.id)?.status, 'completed');
+  });
 });
+

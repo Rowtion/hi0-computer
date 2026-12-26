@@ -324,6 +324,7 @@ export interface ManagedAgentBackend {
   getPresets(): readonly ManagedProviderPreset[];
   getPublicConfig(): ManagedProviderPublicConfig;
   isConfigured(): boolean;
+  awaitSecretStoreRefresh?(): Promise<void>;
   updateProviderConfig(patch: ManagedProviderConfigPatch): Promise<ManagedProviderPublicConfig>;
   upsertCustomProfile(input: ManagedCustomProfileUpsert): Promise<{
     profile: ManagedCustomRelayProfile;
@@ -609,6 +610,7 @@ export interface ManagedAgentHostDeps {
 export interface ManagedAgentHost {
   readonly tools: readonly FxAgentHostTool[];
   isConfigured(): boolean;
+  awaitSecretStoreRefresh?(): Promise<void>;
   getStatus(): ManagedAgentStatusResponse;
   getProviders(): {
     ok: true;
@@ -3947,6 +3949,9 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     tools: hybridTools,
     isConfigured(): boolean {
       return backend.isConfigured();
+    },
+    async awaitSecretStoreRefresh(): Promise<void> {
+      await backend.awaitSecretStoreRefresh?.();
     },
     getStatus(): ManagedAgentStatusResponse {
       return {

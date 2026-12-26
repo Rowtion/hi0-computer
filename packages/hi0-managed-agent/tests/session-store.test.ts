@@ -2419,3 +2419,170 @@ test('ManagedSessionStore FTS5 queries use indexed rowid lookups instead of unin
     store.close();
   }
 });
+
+test('ManagedSessionStore defers legacy plaintext migration until secretStore.onReady fires and unsubscribes on close', () => {
+  const rootDir = mkdtempSync(join(tmpdir(), 'hi0-deferred-migration-'));
+  const dbPath = join(rootDir, 'managed-agent.sqlite');
+  const legacyOpenAiKey = 'sk-openai-legacy-deferred-1234567890';
+  const legacyCodexAccess = 'codex-legacy-access-deferred-1234567890';
+  const legacyCodexRefresh = 'codex-legacy-refresh-deferred-0987654321';
+
+  try {
+    // 1. Seed legacy plaintext rows without a secretStore
+    const seedStore = new ManagedSessionStore({ dbPath });
+    try {
+      seedStore.updateProviderConfig({
+        provider: 'openai',
+        apiKey: legacyOpenAiKey,
+        activeProvider: 'openai',
+      });
+      seedStore.setOAuthCredentials('codex', {
+        accessToken: legacyCodexAccess,
+        refreshToken: legacyCodexRefresh,
+        expiresAt: Date.now() + 3600_000,
+        setActive: false,
+      });
+    } finally {
+      seedStore.close();
+    }
+
+    // 2. Reopen with a secretStore that starts NOT ready and exposes onReady()
+    let ready = false;
+    let setCallsWhileNotReady = 0;
+    let setOAuthCallsWhileNotReady = 0;
+    const keys = new Map<string, string>();
+    const oauth = new Map<string, ProviderOAuthSecretPair>();
+    const listeners = new Set<() => void>();
+
+    const deferredSecretStore: ProviderSecretStore = {
+      isPersistent: true,
+      isReady: () => ready,
+      onReady: (listener) => {
+        if (ready) {
+          listener();
+          return () => {};
+        }
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+        };
+      },
+      handles: () => true,
+      get: (pid) => (ready ? (keys.get(pid) ?? null) : null),
+      set: (pid, secret) => {
+        if (!ready) {
+          setCallsWhileNotReady += 1;
+          throw new Error('Vault not ready');
+        }
+        keys.set(pid, secret);
+      },
+      delete: (pid) => {
+        keys.delete(pid);
+      },
+      getOAuth: (pid) => (ready ? (oauth.get(pid) ?? null) : null),
+      setOAuth: (pid, tokens) => {
+        if (!ready) {
+          setOAuthCallsWhileNotReady += 1;
+          throw new Error('Vault not ready');
+        }
+        oauth.set(pid, tokens);
+      },
+      deleteOAuth: (pid) => {
+        oauth.delete(pid);
+      },
+    };
+
+    const store = new ManagedSessionStore({ dbPath, secretStore: deferredSecretStore });
+    try {
+      // Before readiness: plaintext rows remain intact, listener is registered, and reads do not trigger vault writes
+      assert.equal(listeners.size, 1);
+      assert.equal(keys.size, 0);
+      assert.equal(oauth.size, 0);
+      assert.equal(store.isProviderConfigured('openai'), true);
+      assert.equal(store.isProviderConfigured('codex'), true);
+      assert.equal(setCallsWhileNotReady, 0);
+      assert.equal(setOAuthCallsWhileNotReady, 0);
+      const beforeRows = store.db
+        .prepare(
+          'SELECT provider_id, api_key, oauth_access_token, oauth_refresh_token FROM provider_credentials',
+        )
+        .all() as Array<{
+        provider_id: string;
+        api_key: string | null;
+        oauth_access_token: string | null;
+        oauth_refresh_token: string | null;
+      }>;
+      assert.equal(
+        beforeRows.find((r) => r.provider_id === 'openai')?.api_key,
+        legacyOpenAiKey,
+      );
+      assert.equal(
+        beforeRows.find((r) => r.provider_id === 'codex')?.oauth_access_token,
+        legacyCodexAccess,
+      );
+
+      // Transition vault to ready and notify subscribers
+      ready = true;
+      for (const listener of [...listeners]) {
+        listeners.delete(listener);
+        listener();
+      }
+
+      // Legacy plaintext rows must now be migrated into secretStore and scrubbed to NULL
+      assert.equal(keys.get('openai'), legacyOpenAiKey);
+      assert.deepEqual(oauth.get('codex'), {
+        accessToken: legacyCodexAccess,
+        refreshToken: legacyCodexRefresh,
+      });
+      const afterRows = store.db
+        .prepare(
+          'SELECT provider_id, api_key, oauth_access_token, oauth_refresh_token FROM provider_credentials',
+        )
+        .all() as Array<{
+        provider_id: string;
+        api_key: string | null;
+        oauth_access_token: string | null;
+        oauth_refresh_token: string | null;
+      }>;
+      for (const row of afterRows) {
+        assert.equal(row.api_key, null);
+        assert.equal(row.oauth_access_token, null);
+        assert.equal(row.oauth_refresh_token, null);
+      }
+      assert.equal(store.isProviderConfigured('openai'), true);
+    } finally {
+      store.close();
+    }
+
+    // 3. Verify close() unsubscribes before readiness so firing onReady later is a safe no-op
+    let ready2 = false;
+    const listeners2 = new Set<() => void>();
+    const store2 = new ManagedSessionStore({
+      dbPath,
+      secretStore: {
+        isPersistent: true,
+        isReady: () => ready2,
+        onReady: (listener) => {
+          listeners2.add(listener);
+          return () => {
+            listeners2.delete(listener);
+          };
+        },
+        handles: () => true,
+        get: () => null,
+        set: () => {},
+        delete: () => {},
+      },
+    });
+    assert.equal(listeners2.size, 1);
+    store2.close();
+    assert.equal(listeners2.size, 0);
+    ready2 = true;
+    assert.doesNotThrow(() => {
+      for (const listener of listeners2) listener();
+    });
+  } finally {
+    rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
