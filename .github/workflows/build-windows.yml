@@ -24,17 +24,42 @@ jobs:
     name: Typecheck & Unit Tests (Windows x64)
     runs-on: windows-latest
     timeout-minutes: 20
+    env:
+      PSSCRIPTANALYZER_VERSION: '1.23.0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Cache PSScriptAnalyzer module
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/Documents/PowerShell/Modules/PSScriptAnalyzer/${{ env.PSSCRIPTANALYZER_VERSION }}
+          key: psscriptanalyzer-${{ runner.os }}-${{ env.PSSCRIPTANALYZER_VERSION }}
 
       - name: Lint PowerShell scripts (PSScriptAnalyzer)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          if (-not (Get-Module -ListAvailable -Name PSScriptAnalyzer | Where-Object { $_.Version -eq [version]'1.23.0' })) {
-            Install-Module -Name PSScriptAnalyzer -RequiredVersion 1.23.0 -Scope CurrentUser -Force -SkipPublisherCheck
+          $requiredVersion = [version]$env:PSSCRIPTANALYZER_VERSION
+          if (-not (Get-Module -ListAvailable -Name PSScriptAnalyzer | Where-Object { $_.Version -eq $requiredVersion })) {
+            Install-Module -Name PSScriptAnalyzer -RequiredVersion $env:PSSCRIPTANALYZER_VERSION -Repository PSGallery -Scope CurrentUser -Force
           }
-          Import-Module PSScriptAnalyzer -RequiredVersion 1.23.0
+          $module = Get-Module -ListAvailable -Name PSScriptAnalyzer |
+            Where-Object { $_.Version -eq $requiredVersion } |
+            Select-Object -First 1
+          if (-not $module) {
+            throw "PSScriptAnalyzer $($env:PSSCRIPTANALYZER_VERSION) not found after installation"
+          }
+          foreach ($signedFile in @(
+            $module.Path,
+            (Join-Path $module.ModuleBase 'PSScriptAnalyzer.psm1'),
+            (Join-Path $module.ModuleBase 'PSv7\Microsoft.Windows.PowerShell.ScriptAnalyzer.dll')
+          )) {
+            $sig = Get-AuthenticodeSignature -FilePath $signedFile
+            if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notlike '*O=Microsoft Corporation*') {
+              throw "Authenticode signature verification failed for ${signedFile}: status=$($sig.Status), signer=$($sig.SignerCertificate.Subject)"
+            }
+          }
+          Import-Module PSScriptAnalyzer -RequiredVersion $env:PSSCRIPTANALYZER_VERSION
           $results = @(
             foreach ($script in @('scripts/build-win.ps1', 'scripts/e2e-win-smoke.ps1')) {
               Invoke-ScriptAnalyzer -Path $script -Severity Error,Warning
