@@ -1,5 +1,15 @@
 import assert from 'node:assert/strict';
-import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -9,6 +19,7 @@ import {
   GeminiVaultError,
   validateGeminiApiKey,
 } from '../src/gemini-key-vault.js';
+import { resolveNativeBackend } from '../src/native-secret-vault-transport.js';
 
 function collectAllFilesRecursive(dir: string): string[] {
   const results: string[] = [];
@@ -1044,5 +1055,106 @@ if (action === 'get') {
     assert.equal(vault2.getKey(), writtenSecret, 'stale in-flight warmup must not overwrite newer setKey()');
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('GeminiKeyVault re-hardens pre-existing vault directory (0o700) and master key file (0o600) on POSIX systems', () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-gemini-vault-chmod-'));
+  const dataDir = join(root, 'data');
+  const vaultDir = join(dataDir, 'vault');
+  const masterKeyPath = join(vaultDir, 'gemini-key.master.key');
+  const secret = 'AIzaSyRehardenPermissionsTestKey123456';
+
+  try {
+    mkdirSync(vaultDir, { recursive: true, mode: 0o755 });
+    writeFileSync(masterKeyPath, randomBytes(32).toString('base64'), { mode: 0o644 });
+    if (process.platform !== 'win32') {
+      chmodSync(vaultDir, 0o755);
+      chmodSync(masterKeyPath, 0o644);
+      assert.equal(statSync(vaultDir).mode & 0o777, 0o755);
+      assert.equal(statSync(masterKeyPath).mode & 0o777, 0o644);
+    }
+
+    const vault = new GeminiKeyVault({ baseDataDir: dataDir });
+    vault.setKey(secret);
+
+    if (process.platform !== 'win32') {
+      assert.equal(
+        statSync(vaultDir).mode & 0o777,
+        0o700,
+        'existing vault directory must be re-hardened to 0o700',
+      );
+      assert.equal(
+        statSync(masterKeyPath).mode & 0o777,
+        0o600,
+        'existing master key file must be re-hardened to 0o600',
+      );
+      assert.equal(
+        statSync(join(vaultDir, 'gemini-key.enc.json')).mode & 0o777,
+        0o600,
+        'encrypted envelope must be written with 0o600',
+      );
+    }
+
+    const reloaded = new GeminiKeyVault({ baseDataDir: dataDir });
+    assert.equal(reloaded.getKey(), secret);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('GeminiKeyVault cleans up .tmp files when atomic envelope write fails', () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-gemini-vault-tmp-cleanup-'));
+  const dataDir = join(root, 'data');
+  const vaultDir = join(dataDir, 'vault');
+  const envelopePath = join(vaultDir, 'gemini-key.enc.json');
+  const secret = 'AIzaSyTmpCleanupFailureSecret12345678';
+
+  const origWarn = console.warn;
+  console.warn = () => {};
+
+  try {
+    // Create a directory at the target envelope path so renameSync fails during writeAtomicSecure
+    mkdirSync(envelopePath, { recursive: true });
+
+    const vault = new GeminiKeyVault({ baseDataDir: dataDir });
+    assert.throws(
+      () => vault.setKey(secret),
+      (err: unknown) => err instanceof GeminiVaultError && err.code === 'VAULT_WRITE_FAILED',
+    );
+
+    const remainingTmpFiles = readdirSync(vaultDir).filter((name) => name.endsWith('.tmp'));
+    assert.deepEqual(
+      remainingTmpFiles,
+      [],
+      'failed writeAtomicSecure must remove temporary .tmp files',
+    );
+  } finally {
+    console.warn = origWarn;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('resolveNativeBackend honors explicit backend, environment override, and platform default', () => {
+  const prevBackend = process.env.HI0_SECRET_VAULT_BACKEND;
+  try {
+    assert.equal(resolveNativeBackend('macos-keychain'), 'macos-keychain');
+    assert.equal(resolveNativeBackend('windows-dpapi'), 'windows-dpapi');
+
+    process.env.HI0_SECRET_VAULT_BACKEND = 'windows-dpapi';
+    assert.equal(resolveNativeBackend(), 'windows-dpapi');
+    assert.equal(resolveNativeBackend('macos-keychain'), 'macos-keychain');
+
+    process.env.HI0_SECRET_VAULT_BACKEND = 'macos-keychain';
+    assert.equal(resolveNativeBackend(), 'macos-keychain');
+
+    delete process.env.HI0_SECRET_VAULT_BACKEND;
+    assert.equal(
+      resolveNativeBackend(),
+      process.platform === 'win32' ? 'windows-dpapi' : 'macos-keychain',
+    );
+  } finally {
+    if (prevBackend === undefined) delete process.env.HI0_SECRET_VAULT_BACKEND;
+    else process.env.HI0_SECRET_VAULT_BACKEND = prevBackend;
   }
 });
