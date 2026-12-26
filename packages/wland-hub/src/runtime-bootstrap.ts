@@ -689,6 +689,38 @@ export function isRuntimeImageOutdated(
   return false;
 }
 
+function readPartProgressBytes(partPath: string, chunksMetaPath: string): number {
+  if (existsSync(chunksMetaPath)) {
+    try {
+      const saved = JSON.parse(readFileSync(chunksMetaPath, 'utf8')) as {
+        totalBytes?: number;
+        chunkSize?: number;
+        done?: number[];
+      };
+      if (
+        typeof saved.totalBytes === 'number' &&
+        saved.totalBytes > 0 &&
+        typeof saved.chunkSize === 'number' &&
+        saved.chunkSize > 0 &&
+        Array.isArray(saved.done)
+      ) {
+        let bytes = 0;
+        for (const idx of saved.done) {
+          if (Number.isInteger(idx) && idx >= 0) {
+            const start = idx * saved.chunkSize;
+            const end = Math.min(saved.totalBytes - 1, start + saved.chunkSize - 1);
+            if (end >= start) bytes += end - start + 1;
+          }
+        }
+        return bytes;
+      }
+    } catch {
+      // Fall back to raw file size below
+    }
+  }
+  return existsSync(partPath) ? statSync(partPath).size : 0;
+}
+
 export class RuntimeBootstrapManager {
   private readonly driver: RuntimeBootstrapDriver;
   private readonly cacheDir: string;
@@ -1751,38 +1783,6 @@ export class RuntimeBootstrapManager {
         }
       }
 
-      const readPartProgressBytes = (): number => {
-        if (existsSync(chunksMetaPath)) {
-          try {
-            const saved = JSON.parse(readFileSync(chunksMetaPath, 'utf8')) as {
-              totalBytes?: number;
-              chunkSize?: number;
-              done?: number[];
-            };
-            if (
-              typeof saved.totalBytes === 'number' &&
-              saved.totalBytes > 0 &&
-              typeof saved.chunkSize === 'number' &&
-              saved.chunkSize > 0 &&
-              Array.isArray(saved.done)
-            ) {
-              let bytes = 0;
-              for (const idx of saved.done) {
-                if (Number.isInteger(idx) && idx >= 0) {
-                  const start = idx * saved.chunkSize;
-                  const end = Math.min(saved.totalBytes - 1, start + saved.chunkSize - 1);
-                  if (end >= start) bytes += end - start + 1;
-                }
-              }
-              return bytes;
-            }
-          } catch {
-            // Fall back to raw file size below
-          }
-        }
-        return existsSync(partPath) ? statSync(partPath).size : 0;
-      };
-
       const expectedSha = manifest.sha256?.trim().toLowerCase() || '';
       let downloaded = false;
       let verifiedCachedPart = false;
@@ -1828,7 +1828,7 @@ export class RuntimeBootstrapManager {
           if (isStale()) return this.getSnapshot();
           for (let attempt = 1; attempt <= MAX_URL_AUTO_RESUMES; attempt += 1) {
             if (isStale() || signal.aborted) break;
-            const beforeBytes = readPartProgressBytes();
+            const beforeBytes = readPartProgressBytes(partPath, chunksMetaPath);
             try {
               inlineSha256 = undefined;
               inlineDownloadedBytes = 0;
@@ -1846,7 +1846,7 @@ export class RuntimeBootstrapManager {
             } catch (err) {
               lastDownloadError = err as Error;
               if (signal.aborted || isStale()) break;
-              const afterBytes = readPartProgressBytes();
+              const afterBytes = readPartProgressBytes(partPath, chunksMetaPath);
               const madeProgress = afterBytes > beforeBytes;
               // Silently auto-resume on transient mid-stream EOF/disconnects when progress was made
               // (or once when there is no alternate mirror to fail over to).
@@ -2468,7 +2468,7 @@ export class RuntimeBootstrapManager {
         if (isBgStale()) return;
         for (let attempt = 1; attempt <= MAX_URL_AUTO_RESUMES; attempt += 1) {
           if (isBgStale()) return;
-          const beforeBytes = existsSync(partPath) ? statSync(partPath).size : 0;
+          const beforeBytes = readPartProgressBytes(partPath, chunksMetaPath);
           try {
             inlineSha256 = undefined;
             inlineDownloadedBytes = 0;
@@ -2512,7 +2512,7 @@ export class RuntimeBootstrapManager {
             break;
           } catch {
             if (isBgStale()) return;
-            const afterBytes = existsSync(partPath) ? statSync(partPath).size : 0;
+            const afterBytes = readPartProgressBytes(partPath, chunksMetaPath);
             const madeProgress = afterBytes > beforeBytes;
             if (
               attempt < MAX_URL_AUTO_RESUMES &&
