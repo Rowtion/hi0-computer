@@ -1,3 +1,10 @@
+import {
+  decodeHostBrowserFrame,
+  encodeHostBrowserFrame,
+  type HostBrowserStateEvent,
+  type HostBrowserTabItem,
+  type HostBrowserViewport,
+} from '@hi0/protocol';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createServer as createHttpServer } from 'node:http';
@@ -8,15 +15,10 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { InputArbiter } from '../src/arbiter.js';
 import { detectHostBrowser } from '../src/host-browser-launcher.js';
 import {
-  decodeHostBrowserFrame,
-  encodeHostBrowserFrame,
   HostBrowserManager,
   validateHostBrowserNavigationUrl,
   type HostBrowserFrameEvent,
   type HostBrowserInputEvent,
-  type HostBrowserStateEvent,
-  type HostBrowserTabItem,
-  type HostBrowserViewport,
 } from '../src/host-browser-manager.js';
 import {
   createHostBrowserRouteController,
@@ -963,7 +965,7 @@ test('/ws/host-browser enforces origin/host auth, streams binary JPEG frames, an
     assert.equal(decoded.width, 1280);
     assert.equal(decoded.height, 800);
     assert.equal(decoded.seq, 1);
-    assert.deepEqual(decoded.jpeg, sampleJpeg);
+    assert.deepEqual(Buffer.from(decoded.jpegBytes), sampleJpeg);
 
     // 4. Late-joining second viewer immediately receives cached last binary frame
     const ws2 = new WebSocket(`${wsBase}?clientId=console-2&${sessionQs}`, {
@@ -977,7 +979,7 @@ test('/ws/host-browser enforces origin/host auth, streams binary JPEG frames, an
     const cachedFrame = await cachedFramePromise;
     const decodedCached = decodeHostBrowserFrame(cachedFrame.data);
     assert.ok(decodedCached);
-    assert.deepEqual(decodedCached.jpeg, sampleJpeg);
+    assert.deepEqual(Buffer.from(decodedCached.jpegBytes), sampleJpeg);
 
     // 5. AGENT_CONTROL gating: mouse, wheel, key MUST be blocked; narrow (<1024px) resizes from read-only viewers
     //    MUST be rejected while aspect-matched desktop resizes (>=1024px, height clamped [640, 1800]) succeed!
@@ -1347,8 +1349,8 @@ test('Live Hub + real HostBrowserManager integration (isolated port:0, lazy star
     const frameMsg = await frameP;
     const decoded = decodeHostBrowserFrame(frameMsg.data);
     assert.ok(decoded, 'Expected valid H+0x01 binary frame header');
-    assert.equal(decoded.jpeg[0], 0xff);
-    assert.equal(decoded.jpeg[1], 0xd8);
+    assert.equal(decoded.jpegBytes[0], 0xff);
+    assert.equal(decoded.jpegBytes[1], 0xd8);
 
     // 4. Reject file:///etc/hosts navigation at REST layer
     const fileRes = await fetch(`${hub.url}/api/browser/tabs/navigate`, {
@@ -1764,7 +1766,7 @@ test('/ws/host-browser delivers a fallback seed JPEG frame on static pages when 
     const decoded = decodeHostBrowserFrame(seedMsg.data);
     assert.ok(decoded, 'Expected valid binary host-browser frame packet');
     assert.equal(decoded.seq, 0);
-    assert.ok(decoded.jpeg.length > 0);
+    assert.ok(decoded.jpegBytes.byteLength > 0);
     ws.close();
   } finally {
     await hub.close();
@@ -2411,7 +2413,7 @@ test('host-browser-routes: signals notifyFrameSubscriberReady on send completion
       readyState: WebSocket.OPEN,
       bufferedAmount: 0,
       send: (payload: unknown) => {
-        if (Buffer.isBuffer(payload)) {
+        if (payload instanceof Uint8Array) {
           throw new Error('simulated send failure');
         }
       },

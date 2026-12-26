@@ -1,16 +1,12 @@
+import type { HostBrowserTabItem } from '@hi0/protocol';
 import type { GuestAppInfo } from '../app-catalog';
 import { appendViewerTokenToUrl } from '../lib/hub-auth';
 
-export interface BrowserTabItem {
-  id: string;
-  appId: string;
+export interface BrowserTabItem
+  extends Omit<HostBrowserTabItem, 'targetId' | 'canGoBack' | 'canGoForward'> {
   targetId?: string | null;
-  title: string;
-  url: string;
   canGoBack?: boolean;
   canGoForward?: boolean;
-  loading?: boolean;
-  snapshotSeq?: number;
 }
 
 export type BrowserStageLayoutMode = 'overview' | 'single' | 'strip';

@@ -1,3 +1,8 @@
+import type {
+  HostBrowserStateEvent,
+  HostBrowserTabItem,
+  HostBrowserViewport,
+} from '@hi0/protocol';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, request as httpRequest } from 'node:http';
@@ -12,9 +17,6 @@ import { detectHostBrowser } from '../src/host-browser-launcher.js';
 import {
   validateHostBrowserCdpCommand,
   validateHostBrowserNavigationUrl,
-  type HostBrowserStateEvent,
-  type HostBrowserTabItem,
-  type HostBrowserViewport,
 } from '../src/host-browser-manager.js';
 import {
   createHostBrowserRouteController,

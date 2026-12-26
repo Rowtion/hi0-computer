@@ -49,9 +49,9 @@ function encodeTestFrame(
 test('decodeHostBrowserFrame decodes valid binary JPEG frames and rejects invalid headers', async () => {
   const {
     decodeHostBrowserFrame,
-    HOST_BROWSER_FRAME_FORMAT_JPEG,
+    HOST_BROWSER_FRAME_CODEC_JPEG,
     HOST_BROWSER_FRAME_MAGIC,
-  } = await import('../src/components/HostBrowserViewport');
+  } = await import('@hi0/protocol');
 
   const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0xff, 0xd9]);
   const highSeq = 0xf0000042; // > 2^31 unsigned uint32BE
@@ -60,7 +60,7 @@ test('decodeHostBrowserFrame decodes valid binary JPEG frames and rejects invali
   const decoded = decodeHostBrowserFrame(buf);
   assert.ok(decoded, 'valid binary frame must decode');
   assert.equal(decoded.magic, HOST_BROWSER_FRAME_MAGIC);
-  assert.equal(decoded.format, HOST_BROWSER_FRAME_FORMAT_JPEG);
+  assert.equal(decoded.codec, HOST_BROWSER_FRAME_CODEC_JPEG);
   assert.equal(decoded.width, 1280);
   assert.equal(decoded.height, 800);
   assert.equal(decoded.seq, highSeq);
@@ -80,7 +80,7 @@ test('decodeHostBrowserFrame decodes valid binary JPEG frames and rejects invali
   assert.equal(decodeHostBrowserFrame(new ArrayBuffer(0)), null);
   assert.equal(decodeHostBrowserFrame(new ArrayBuffer(10)), null, 'header without JPEG bytes must fail');
   assert.equal(decodeHostBrowserFrame(encodeTestFrame(1280, 800, 1, jpeg, 0x47, 0x01)), null, 'bad magic');
-  assert.equal(decodeHostBrowserFrame(encodeTestFrame(1280, 800, 1, jpeg, 0x48, 0x02)), null, 'bad format');
+  assert.equal(decodeHostBrowserFrame(encodeTestFrame(1280, 800, 1, jpeg, 0x48, 0x02)), null, 'bad codec');
   assert.equal(decodeHostBrowserFrame(encodeTestFrame(0, 800, 1, jpeg)), null, 'zero width');
   assert.equal(decodeHostBrowserFrame(encodeTestFrame(1280, 0, 1, jpeg)), null, 'zero height');
 });

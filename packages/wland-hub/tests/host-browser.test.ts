@@ -1,3 +1,10 @@
+import {
+  HOST_BROWSER_FRAME_CODEC_JPEG,
+  HOST_BROWSER_FRAME_HEADER_BYTES,
+  HOST_BROWSER_FRAME_MAGIC,
+  decodeHostBrowserFrame,
+  encodeHostBrowserFrame,
+} from '@hi0/protocol';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -24,14 +31,9 @@ import {
   writeHostBrowserPidFile,
 } from '../src/host-browser-launcher.js';
 import {
-  decodeHostBrowserFrame,
   DEFAULT_HOST_BROWSER_IDLE_MS,
   DEFAULT_HOST_BROWSER_SCREENCAST_QUALITY,
-  encodeHostBrowserFrame,
   HOST_BROWSER_BLOCKED_FETCH_PATTERNS,
-  HOST_BROWSER_FRAME_CODEC_JPEG,
-  HOST_BROWSER_FRAME_HEADER_BYTES,
-  HOST_BROWSER_FRAME_MAGIC,
   HostBrowserManager,
   isForbiddenHostBrowserTargetUrl,
   parseJpegDimensions,
@@ -388,14 +390,15 @@ test('encodeHostBrowserFrame and decodeHostBrowserFrame conform to 10-byte wire 
   const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0xff, 0xd9]);
   const seq = 0x8000002a; // > 2^31 to validate unsigned uint32BE encoding
   const packet = encodeHostBrowserFrame(1280, 800, seq, fakeJpeg);
+  const view = new DataView(packet.buffer, packet.byteOffset, packet.byteLength);
 
-  assert.equal(packet.length, HOST_BROWSER_FRAME_HEADER_BYTES + fakeJpeg.length);
+  assert.equal(packet.byteLength, HOST_BROWSER_FRAME_HEADER_BYTES + fakeJpeg.length);
   assert.equal(packet[0], HOST_BROWSER_FRAME_MAGIC); // 0x48 ('H')
   assert.equal(packet[1], HOST_BROWSER_FRAME_CODEC_JPEG); // 0x01
-  assert.equal(packet.readUInt16BE(2), 1280);
-  assert.equal(packet.readUInt16BE(4), 800);
-  assert.equal(packet.readUInt32BE(6), seq);
-  assert.deepEqual(packet.subarray(10), fakeJpeg);
+  assert.equal(view.getUint16(2, false), 1280);
+  assert.equal(view.getUint16(4, false), 800);
+  assert.equal(view.getUint32(6, false), seq);
+  assert.deepEqual(Buffer.from(packet.subarray(10)), fakeJpeg);
 
   const decoded = decodeHostBrowserFrame(packet);
   assert.ok(decoded);
@@ -404,10 +407,13 @@ test('encodeHostBrowserFrame and decodeHostBrowserFrame conform to 10-byte wire 
   assert.equal(decoded.width, 1280);
   assert.equal(decoded.height, 800);
   assert.equal(decoded.seq, seq);
-  assert.deepEqual(decoded.jpeg, fakeJpeg);
+  assert.deepEqual(Buffer.from(decoded.jpegBytes), fakeJpeg);
 
-  // Invalid / truncated packets return null
+  // Invalid / truncated / empty / zero-dimension packets return null
   assert.equal(decodeHostBrowserFrame(Buffer.alloc(9)), null);
+  assert.equal(decodeHostBrowserFrame(encodeHostBrowserFrame(1280, 800, 1, new Uint8Array(0))), null);
+  assert.equal(decodeHostBrowserFrame(encodeHostBrowserFrame(0, 800, 1, fakeJpeg)), null);
+  assert.equal(decodeHostBrowserFrame(encodeHostBrowserFrame(1280, 0, 1, fakeJpeg)), null);
   const badMagic = Buffer.from(packet);
   badMagic[0] = 0x47;
   assert.equal(decodeHostBrowserFrame(badMagic), null);
@@ -979,7 +985,7 @@ test(
         assert.equal(decoded.width, f.width);
         assert.equal(decoded.height, f.height);
         assert.equal(decoded.seq, f.seq);
-        assert.deepEqual(decoded.jpeg, f.jpeg);
+        assert.deepEqual(Buffer.from(decoded.jpegBytes), f.jpeg);
       }
 
       // Multi-tab lifecycle + auto-attach fence + screencast auto-switch to newly activated tab
@@ -2970,18 +2976,18 @@ test('HostBrowserManager: notifyFrameSubscriberReady wakes deferred CDP ACKs imm
     );
     assert.deepEqual(frame.jpeg, sampleJpeg);
     const expectedPacket = encodeHostBrowserFrame(frame.width, frame.height, frame.seq, sampleJpeg);
-    assert.deepEqual(frame.packet, expectedPacket, 'Single-buffer packet must match encodeHostBrowserFrame byte-for-byte');
+    assert.deepEqual(Buffer.from(frame.packet), Buffer.from(expectedPacket), 'Single-buffer packet must match encodeHostBrowserFrame byte-for-byte');
     const decoded = decodeHostBrowserFrame(frame.packet);
     assert.ok(decoded);
     assert.equal(decoded.width, frame.width);
     assert.equal(decoded.height, frame.height);
     assert.equal(decoded.seq, frame.seq);
-    assert.deepEqual(decoded.jpeg, sampleJpeg);
+    assert.deepEqual(Buffer.from(decoded.jpegBytes), sampleJpeg);
 
     const snapshot = await mgr.getTabSnapshot(frame.targetId, { maxAgeMs: 60_000 });
     assert.ok(snapshot, 'Expected cached tab snapshot from screencast frame');
     assert.deepEqual(snapshot.buffer, sampleJpeg);
-    assert.deepEqual(frame.packet, expectedPacket, 'Cached snapshot must not mutate packet bytes');
+    assert.deepEqual(Buffer.from(frame.packet), Buffer.from(expectedPacket), 'Cached snapshot must not mutate packet bytes');
 
     // 4. Stale session edge case: tab switch invalidates deferred ACK on old session
     backpressured = true;

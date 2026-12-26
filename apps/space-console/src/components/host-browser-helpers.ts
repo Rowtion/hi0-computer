@@ -1,3 +1,12 @@
+import type {
+  HostBrowserActiveSurface,
+  HostBrowserCursorMessage,
+  HostBrowserDownloadNotice,
+  HostBrowserStateEvent,
+  HostBrowserStatusWireResponse,
+  HostBrowserUnavailableReason,
+  HostBrowserViewport,
+} from '@hi0/protocol';
 import { useEffect, useRef, useState } from 'react';
 import type { WindowEntry } from 'wland/client';
 import type { BrowserTabItem } from './hi0-browser-helpers';
@@ -10,65 +19,11 @@ import {
   requestMcpViewerTokenRefresh,
 } from '../lib/hub-auth';
 
-export type BrowserBackendKind = 'host-cdp';
-export type HostBrowserActiveSurface = 'host-browser' | 'wayland' | null;
-export type HostBrowserUnavailableReason =
-  | 'no_host_browser'
-  | 'disabled'
-  | 'launch_failed';
-
-export interface HostBrowserViewportSize {
-  width: number;
-  height: number;
-  dpr: number;
-}
-
-export interface HostBrowserDownloadNotice {
-  id: string;
-  filename: string;
-  completedAt: number;
-}
-
 export interface HostBrowserContextRequest {
   clientX: number;
   clientY: number;
   viewportX: number;
   viewportY: number;
-}
-
-export interface HostBrowserStatusResponse {
-  ok: boolean;
-  backend: BrowserBackendKind | string;
-  available: boolean;
-  unavailableReason?: HostBrowserUnavailableReason | null;
-  previewOrigin?: string | null;
-  newTabUrl?: string | null;
-  running: boolean;
-  activeTabId: string | null;
-  tabCount: number;
-  viewport: HostBrowserViewportSize;
-  lastDownload?: HostBrowserDownloadNotice | null;
-  activeSurface?: HostBrowserActiveSurface;
-}
-
-export interface HostBrowserStateMessage {
-  type: 'state';
-  backend: 'host-cdp';
-  running: boolean;
-  tabs: BrowserTabItem[];
-  activeTabId: string | null;
-  viewport: HostBrowserViewportSize;
-  lastDownload?: HostBrowserDownloadNotice | null;
-  activeSurface?: HostBrowserActiveSurface;
-  hasDesktopViewer?: boolean;
-}
-
-export interface HostBrowserCursorMessage {
-  type: 'cursor';
-  x: number;
-  y: number;
-  action?: string;
-  ts: number;
 }
 
 export interface ContainedRect {
@@ -651,7 +606,7 @@ export interface UseHostBrowserControllerOptions {
 export function useHostBrowserController(opts: UseHostBrowserControllerOptions) {
   const [available, setAvailable] = useState(false);
   const [unavailableReason, setUnavailableReason] = useState<HostBrowserUnavailableReason | null>(null);
-  const [viewport, setViewport] = useState<HostBrowserViewportSize>({
+  const [viewport, setViewport] = useState<HostBrowserViewport>({
     width: 1280,
     height: 800,
     dpr: 2,
@@ -689,7 +644,7 @@ export function useHostBrowserController(opts: UseHostBrowserControllerOptions) 
     setUnavailableReason(null);
   };
 
-  const updateViewport = (next?: HostBrowserViewportSize | null) => {
+  const updateViewport = (next?: HostBrowserViewport | null) => {
     if (!next || next.width <= 0 || next.height <= 0) return;
     setViewport((prev) =>
       prev.width === next.width && prev.height === next.height && prev.dpr === next.dpr
@@ -707,7 +662,7 @@ export function useHostBrowserController(opts: UseHostBrowserControllerOptions) 
         return false;
       }
       if (!res.ok) return false;
-      const data = (await res.json()) as Partial<HostBrowserStatusResponse>;
+      const data = (await res.json()) as Partial<HostBrowserStatusWireResponse>;
       if (!data.ok) return false;
       if (data.available) {
         markHostBrowserMode();
@@ -745,7 +700,7 @@ export function useHostBrowserController(opts: UseHostBrowserControllerOptions) 
     }
   };
 
-  const handleStateChangeRef = useRef<(state: HostBrowserStateMessage) => void>(() => {});
+  const handleStateChangeRef = useRef<(state: HostBrowserStateEvent) => void>(() => {});
 
   useEffect(() => {
     void refreshStatusRef.current();
@@ -773,7 +728,7 @@ export function useHostBrowserController(opts: UseHostBrowserControllerOptions) 
         try {
           const parsed = JSON.parse(ev.data) as Record<string, unknown>;
           if (parsed.type === 'state' && parsed.backend === 'host-cdp') {
-            handleStateChangeRef.current(parsed as unknown as HostBrowserStateMessage);
+            handleStateChangeRef.current(parsed as unknown as HostBrowserStateEvent);
           }
         } catch {
           // Ignore malformed JSON control frame
@@ -798,7 +753,7 @@ export function useHostBrowserController(opts: UseHostBrowserControllerOptions) 
     };
   }, []);
 
-  const handleStateChange = (state: HostBrowserStateMessage) => {
+  const handleStateChange = (state: HostBrowserStateEvent) => {
     updateViewport(state.viewport);
     if (state.lastDownload) {
       setLastDownload((prev) =>

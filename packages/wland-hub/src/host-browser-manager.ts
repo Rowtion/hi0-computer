@@ -1,3 +1,17 @@
+import {
+  HOST_BROWSER_FRAME_HEADER_BYTES,
+  writeHostBrowserFrameHeader,
+  type HostBrowserDownloadNotice,
+  type HostBrowserKeyMessage,
+  type HostBrowserMouseButton,
+  type HostBrowserMouseMessage,
+  type HostBrowserStateEvent,
+  type HostBrowserStatusWireResponse,
+  type HostBrowserTabItem,
+  type HostBrowserUnavailableReason,
+  type HostBrowserViewport,
+  type HostBrowserWheelMessage,
+} from '@hi0/protocol';
 import { chmodSync, lstatSync, mkdirSync, rmSync, type Stats } from 'node:fs';
 import { BlockList, isIP } from 'node:net';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -55,9 +69,6 @@ import type {
   CdpTarget,
 } from './vm-driver.js';
 
-export const HOST_BROWSER_FRAME_MAGIC = 0x48; // 'H'
-export const HOST_BROWSER_FRAME_CODEC_JPEG = 0x01;
-export const HOST_BROWSER_FRAME_HEADER_BYTES = 10;
 /**
  * Idle auto-shutdown is disabled by default (0) so users never lose open tabs or
  * in-memory Session Cookies while Hi0's window is hidden (screencast frames already stop
@@ -337,55 +348,6 @@ export function validateHostBrowserCdpCommand(
   return { ok: true };
 }
 
-function writeHostBrowserFrameHeader(
-  target: Buffer,
-  width: number,
-  height: number,
-  seq: number,
-): void {
-  const w = Math.max(0, Math.min(0xffff, Math.round(Number.isFinite(width) ? width : 0)));
-  const h = Math.max(0, Math.min(0xffff, Math.round(Number.isFinite(height) ? height : 0)));
-  const s = Math.floor(Number.isFinite(seq) ? seq : 0) >>> 0;
-  target[0] = HOST_BROWSER_FRAME_MAGIC;
-  target[1] = HOST_BROWSER_FRAME_CODEC_JPEG;
-  target.writeUInt16BE(w, 2);
-  target.writeUInt16BE(h, 4);
-  target.writeUInt32BE(s, 6);
-}
-
-/**
- * Encode a JPEG screencast frame into the frozen `/ws/host-browser` binary wire packet:
- * Byte 0: 0x48 ('H')
- * Byte 1: 0x01 (JPEG)
- * Bytes 2-3: uint16BE width
- * Bytes 4-5: uint16BE height
- * Bytes 6-9: uint32BE seq
- * Bytes 10..end: JPEG bytes
- */
-export function encodeHostBrowserFrame(
-  width: number,
-  height: number,
-  seq: number,
-  jpegBuf: Buffer | Uint8Array,
-): Buffer {
-  const body = Buffer.isBuffer(jpegBuf)
-    ? jpegBuf
-    : Buffer.from(jpegBuf.buffer, jpegBuf.byteOffset, jpegBuf.byteLength);
-  const out = Buffer.allocUnsafe(HOST_BROWSER_FRAME_HEADER_BYTES + body.length);
-  writeHostBrowserFrameHeader(out, width, height, seq);
-  body.copy(out, HOST_BROWSER_FRAME_HEADER_BYTES);
-  return out;
-}
-
-export interface DecodedHostBrowserFrame {
-  magic: number;
-  codec: number;
-  width: number;
-  height: number;
-  seq: number;
-  jpeg: Buffer;
-}
-
 /**
  * Map standard primary-modifier editing shortcuts (`Meta`/`Control` + `a/c/v/x/z/y`,
  * without `Alt`) to Chromium Blink editor command names for CDP `Input.dispatchKeyEvent`.
@@ -414,23 +376,6 @@ export function resolveCdpEditCommands(
   if (low === 'a') return ['SelectAll'];
   if (low === 'y' && (modifiers & 2) !== 0) return ['Redo'];
   return undefined;
-}
-
-export function decodeHostBrowserFrame(packet: Buffer | Uint8Array): DecodedHostBrowserFrame | null {
-  const buf = Buffer.isBuffer(packet)
-    ? packet
-    : Buffer.from(packet.buffer, packet.byteOffset, packet.byteLength);
-  if (buf.length < HOST_BROWSER_FRAME_HEADER_BYTES) return null;
-  const magic = buf[0]!;
-  const codec = buf[1]!;
-  if (magic !== HOST_BROWSER_FRAME_MAGIC || codec !== HOST_BROWSER_FRAME_CODEC_JPEG) {
-    return null;
-  }
-  const width = buf.readUInt16BE(2);
-  const height = buf.readUInt16BE(4);
-  const seq = buf.readUInt32BE(6);
-  const jpeg = buf.subarray(HOST_BROWSER_FRAME_HEADER_BYTES);
-  return { magic, codec, width, height, seq, jpeg };
 }
 
 /**
@@ -511,25 +456,6 @@ export function validateHostBrowserNavigationUrl(
   return { ok: true, url: parsed.toString() };
 }
 
-export interface HostBrowserTabItem {
-  id: string;
-  appId: string;
-  targetId: string;
-  title: string;
-  url: string;
-  canGoBack: boolean;
-  canGoForward: boolean;
-  loading?: boolean;
-  /** Monotonic preview revision incremented whenever a fresh JPEG column snapshot is cached. */
-  snapshotSeq?: number;
-}
-
-export interface HostBrowserDownloadNotice {
-  id: string;
-  filename: string;
-  completedAt: number;
-}
-
 export type HostBrowserHistoryAction = 'back' | 'forward' | 'reload' | 'stop';
 
 export interface HostBrowserContextInfo {
@@ -540,30 +466,9 @@ export interface HostBrowserContextInfo {
   error?: string;
 }
 
-export interface HostBrowserViewport {
-  width: number;
-  height: number;
-  dpr: number;
-}
-
-export type HostBrowserActiveSurface = 'host-browser' | 'wayland' | null;
-
-export type HostBrowserUnavailableReason =
-  | 'no_host_browser'
-  | 'disabled'
-  | 'launch_failed';
-
-export interface HostBrowserStatus {
+export interface HostBrowserStatus extends HostBrowserStatusWireResponse {
   ok: true;
-  backend: 'host-cdp';
-  available: boolean;
   unavailableReason?: HostBrowserUnavailableReason;
-  running: boolean;
-  activeTabId: string | null;
-  tabCount: number;
-  viewport: HostBrowserViewport;
-  lastDownload?: HostBrowserDownloadNotice | null;
-  activeSurface?: HostBrowserActiveSurface;
   binary: { name: string; kind: HostBrowserKind; path: string; source?: HostBrowserBinary['source'] } | null;
   cft?: CftInstallSnapshot;
   pid: number | null;
@@ -615,7 +520,7 @@ export interface HostBrowserFrameEvent {
   seq: number;
   jpeg: Buffer;
   /** Pre-encoded binary packet matching /ws/host-browser wire contract. */
-  packet: Buffer;
+  packet: Uint8Array;
   timestamp: number;
 }
 
@@ -649,18 +554,6 @@ export function parseJpegDimensions(buf: Uint8Array): { width: number; height: n
   return null;
 }
 
-export interface HostBrowserStateEvent {
-  type: 'state';
-  backend: 'host-cdp';
-  running: boolean;
-  tabs: HostBrowserTabItem[];
-  activeTabId: string | null;
-  viewport: HostBrowserViewport;
-  lastDownload?: HostBrowserDownloadNotice | null;
-  activeSurface?: HostBrowserActiveSurface;
-  hasDesktopViewer?: boolean;
-}
-
 export interface HostBrowserNavigationEvent {
   type: 'navigation';
   /** Target ID whose execution context/frame was invalidated, or omitted when all targets were invalidated (e.g. browser stop/restart). */
@@ -675,8 +568,6 @@ export interface HostBrowserNavigationEvent {
   url?: string;
 }
 
-export type HostBrowserMouseButton = 'none' | 'left' | 'middle' | 'right' | 'back' | 'forward';
-
 export type HostBrowserInputEvent =
   | {
       type: 'mouseMoved' | 'mousePressed' | 'mouseReleased';
@@ -687,16 +578,7 @@ export type HostBrowserInputEvent =
       clickCount?: number;
       modifiers?: number;
     }
-  | {
-      type: 'mouse';
-      eventType: 'mouseMoved' | 'mousePressed' | 'mouseReleased';
-      x: number;
-      y: number;
-      button?: HostBrowserMouseButton;
-      buttons?: number;
-      clickCount?: number;
-      modifiers?: number;
-    }
+  | HostBrowserMouseMessage
   | {
       type: 'mouseWheel';
       x: number;
@@ -705,14 +587,7 @@ export type HostBrowserInputEvent =
       deltaY: number;
       modifiers?: number;
     }
-  | {
-      type: 'wheel';
-      x: number;
-      y: number;
-      deltaX: number;
-      deltaY: number;
-      modifiers?: number;
-    }
+  | HostBrowserWheelMessage
   | {
       type: 'keyDown' | 'keyUp' | 'char';
       key?: string;
@@ -725,19 +600,7 @@ export type HostBrowserInputEvent =
       autoRepeat?: boolean;
       isKeypad?: boolean;
     }
-  | {
-      type: 'key';
-      eventType: 'keyDown' | 'keyUp' | 'char';
-      key?: string;
-      code?: string;
-      text?: string;
-      unmodifiedText?: string;
-      windowsVirtualKeyCode?: number;
-      nativeVirtualKeyCode?: number;
-      modifiers?: number;
-      autoRepeat?: boolean;
-      isKeypad?: boolean;
-    };
+  | HostBrowserKeyMessage;
 
 /**
  * Resolve and validate a Host GPU Browser `downloadsDir` against `spaceDir` (defaulting to
