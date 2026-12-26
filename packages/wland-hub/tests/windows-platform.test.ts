@@ -958,6 +958,97 @@ test('WslRuntimeInstaller downloads via parallel HTTP Range, verifies SHA-256, r
   }
 });
 
+test('WslRuntimeInstaller commits success state before MSI cleanup and retries transient EBUSY errors', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-wsl-ebusy-'));
+  try {
+    const payload = Buffer.from('wsl-msi-ebusy-test-payload');
+    const sha256 = createHash('sha256').update(payload).digest('hex');
+
+    let removeAttempts = 0;
+    let phaseDuringFirstCleanup: string | null = null;
+    let msiPathDuringFirstCleanup: string | null = 'unset';
+    let installedPath = '';
+
+    const installer = new WslRuntimeInstaller({
+      cacheDir: dir,
+      expectedSha256: sha256,
+      expectedSizeBytes: payload.length,
+      fetchFn: async () => new Response(payload, { status: 200 }),
+      installMsiFn: async (msiPath) => {
+        installedPath = msiPath;
+        return { ok: true, needsReboot: false, output: 'installed' };
+      },
+      cleanupRetryDelaysMs: [1, 1, 1],
+      removeFileFn: async (targetPath) => {
+        removeAttempts += 1;
+        if (removeAttempts === 1) {
+          const midSnap = installer.getSnapshot();
+          phaseDuringFirstCleanup = midSnap.phase;
+          msiPathDuringFirstCleanup = midSnap.msiPath;
+        }
+        if (removeAttempts <= 2) {
+          const err = new Error('resource busy or locked') as NodeJS.ErrnoException;
+          err.code = 'EBUSY';
+          throw err;
+        }
+        rmSync(targetPath, { force: true });
+      },
+    });
+
+    const snap = await installer.installAndWait();
+    assert.equal(phaseDuringFirstCleanup, 'done');
+    assert.equal(msiPathDuringFirstCleanup, null);
+    assert.equal(removeAttempts, 3);
+    assert.equal(snap.phase, 'done');
+    assert.equal(snap.needsReboot, false);
+    assert.equal(snap.msiPath, null);
+    assert.equal(snap.error, null);
+    assert.equal(existsSync(installedPath), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('WslRuntimeInstaller preserves done and needs_reboot state when MSI cleanup fails with persistent EPERM', async () => {
+  for (const needsReboot of [false, true]) {
+    const dir = mkdtempSync(join(tmpdir(), 'hi0-wsl-eperm-'));
+    try {
+      const payload = Buffer.from(`wsl-msi-eperm-test-${needsReboot}`);
+      const sha256 = createHash('sha256').update(payload).digest('hex');
+      const retryDelays = [1, 1, 1];
+      let removeAttempts = 0;
+
+      const installer = new WslRuntimeInstaller({
+        cacheDir: dir,
+        expectedSha256: sha256,
+        expectedSizeBytes: payload.length,
+        fetchFn: async () => new Response(payload, { status: 200 }),
+        installMsiFn: async () => ({
+          ok: true,
+          needsReboot,
+          output: needsReboot ? 'reboot required' : 'installed',
+        }),
+        cleanupRetryDelaysMs: retryDelays,
+        removeFileFn: async () => {
+          removeAttempts += 1;
+          const err = new Error('operation not permitted') as NodeJS.ErrnoException;
+          err.code = 'EPERM';
+          throw err;
+        },
+      });
+
+      const snap = await installer.installAndWait();
+      assert.equal(removeAttempts, 1 + retryDelays.length);
+      assert.equal(snap.phase, needsReboot ? 'needs_reboot' : 'done');
+      assert.equal(snap.needsReboot, needsReboot);
+      assert.equal(snap.msiPath, null);
+      assert.equal(snap.error, null);
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  }
+});
+
 test('Hub exposes GET /api/system/bootstrap/wsl and async POST /api/system/bootstrap/install-wsl', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hi0-wsl-hub-'));
   const installer = new WslRuntimeInstaller({
