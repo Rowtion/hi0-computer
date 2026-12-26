@@ -361,3 +361,204 @@ test('parseXlsxBuffer & readSafeSpaceSpreadsheet reject encrypted or malformed w
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+function buildSingleSheetXlsx(sheetXml: string, stylesXml?: string, sharedStringsXml?: string): Buffer {
+  const entries: Array<{ name: string; data: string }> = [
+    {
+      name: 'xl/workbook.xml',
+      data: '<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>',
+    },
+    {
+      name: 'xl/_rels/workbook.xml.rels',
+      data: '<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>',
+    },
+    {
+      name: 'xl/worksheets/sheet1.xml',
+      data: sheetXml,
+    },
+  ];
+  if (stylesXml) {
+    entries.push({ name: 'xl/styles.xml', data: stylesXml });
+  }
+  if (sharedStringsXml) {
+    entries.push({ name: 'xl/sharedStrings.xml', data: sharedStringsXml });
+  }
+  return buildSyntheticZip(entries);
+}
+
+test('parseXlsxBuffer short-circuits at 200 rows with <dimension>, without <dimension>, and handles blank trailing rows', () => {
+  const buildNumericRows = (start: number, end: number, colCount: number): string => {
+    const colLetters = ['A', 'B', 'C', 'D'];
+    const parts: string[] = [];
+    for (let r = start; r <= end; r += 1) {
+      const cells = [];
+      for (let c = 0; c < colCount; c += 1) {
+        cells.push(`<c r="${colLetters[c]}${r}"><v>${r * 10 + c}</v></c>`);
+      }
+      parts.push(`<row r="${r}">${cells.join('')}</row>`);
+    }
+    return parts.join('');
+  };
+
+  // 1. Workbook WITH <dimension> exceeding 200 rows
+  const withDimBuf = buildSingleSheetXlsx(
+    `<worksheet><dimension ref="A1:D250"/><sheetData>${buildNumericRows(1, 250, 4)}</sheetData></worksheet>`,
+  );
+  const [withDim] = parseXlsxBuffer(withDimBuf);
+  assert.equal(withDim.rows.length, 200);
+  assert.equal(withDim.totalRows, 250);
+  assert.equal(withDim.totalCols, 4);
+  assert.equal(withDim.truncatedRows, true);
+  assert.equal(withDim.truncatedCols, false);
+  assert.deepEqual(withDim.rows[0], ['10', '11', '12', '13']);
+  assert.deepEqual(withDim.rows[199], ['2000', '2001', '2002', '2003']);
+
+  // 2. Workbook WITHOUT <dimension> exceeding 200 rows (with empty rows interspersed after row 200)
+  const noDimRows =
+    buildNumericRows(1, 200, 3) +
+    '<row r="201"/>' +
+    '<row r="202"><c r="A202" s="1"/></row>' +
+    buildNumericRows(203, 237, 3) +
+    '<row r="238"><c r="A238"><v></v></c></row>';
+  const noDimBuf = buildSingleSheetXlsx(
+    `<worksheet><sheetData>${noDimRows}</sheetData></worksheet>`,
+  );
+  const [noDim] = parseXlsxBuffer(noDimBuf);
+  assert.equal(noDim.rows.length, 200);
+  assert.equal(noDim.totalRows, 235);
+  assert.equal(noDim.totalCols, 3);
+  assert.equal(noDim.truncatedRows, true);
+  assert.equal(noDim.truncatedCols, false);
+  assert.deepEqual(noDim.rows[0], ['10', '11', '12']);
+  assert.deepEqual(noDim.rows[199], ['2000', '2001', '2002']);
+
+  // 3. Workbook with stale/undersized <dimension> does not under-report rows or columns
+  const staleDimBuf = buildSingleSheetXlsx(
+    `<worksheet><dimension ref="A1:B50"/><sheetData>${buildNumericRows(1, 225, 4)}</sheetData></worksheet>`,
+  );
+  const [staleDim] = parseXlsxBuffer(staleDimBuf);
+  assert.equal(staleDim.rows.length, 200);
+  assert.equal(staleDim.totalRows, 225);
+  assert.equal(staleDim.totalCols, 4);
+  assert.equal(staleDim.truncatedRows, true);
+  assert.equal(staleDim.truncatedCols, false);
+
+  // 4. Workbook WITH <dimension> but ONLY blank trailing rows after row 200
+  const blankTrailingRows =
+    buildNumericRows(1, 200, 4) +
+    '<row r="201"/>' +
+    '<row r="202"></row>' +
+    '<row r="203"><c r="A203" s="1"/></row>' +
+    '<row r="204"><c r="A204"><v></v></c></row>' +
+    '<row r="205"><c r="A205"><f>   </f></c></row>' +
+    '<row r="206"><c r="A206" t="inlineStr"><is><t></t></is></c></row>';
+  const blankTrailingBuf = buildSingleSheetXlsx(
+    `<worksheet><dimension ref="A1:D260"/><sheetData>${blankTrailingRows}</sheetData></worksheet>`,
+  );
+  const [blankTrailing] = parseXlsxBuffer(blankTrailingBuf);
+  assert.equal(blankTrailing.rows.length, 200);
+  assert.equal(blankTrailing.totalRows, 200);
+  assert.equal(blankTrailing.totalCols, 4);
+  assert.equal(blankTrailing.truncatedRows, false);
+  assert.equal(blankTrailing.truncatedCols, false);
+});
+
+test('parseXlsxBuffer handles sparse columns past column 40 without decoding excess cells', () => {
+  // AU is column index 46 (47th column); AZ is column index 51 (52nd column, empty here)
+  const sparseBuf = buildSingleSheetXlsx(
+    '<worksheet><sheetData>' +
+      '<row r="1">' +
+      '<c r="A1" t="inlineStr"><is><t>First</t></is></c>' +
+      '<c r="AN1"><v>40</v></c>' +
+      '<c r="AU1"><v>999999</v></c>' +
+      '<c r="AZ1" s="1"/>' +
+      '</row>' +
+      '<row r="2">' +
+      '<c r="A2"><v>1</v></c>' +
+      '<c r="B2"><v>2</v></c>' +
+      '</row>' +
+      '</sheetData></worksheet>',
+  );
+  const [sparse] = parseXlsxBuffer(sparseBuf);
+  assert.equal(sparse.rows.length, 2);
+  assert.equal(sparse.rows[0].length, 40);
+  assert.equal(sparse.rows[1].length, 40);
+  assert.equal(sparse.rows[0][0], 'First');
+  assert.equal(sparse.rows[0][39], '40');
+  assert.equal(sparse.totalRows, 2);
+  assert.equal(sparse.totalCols, 47);
+  assert.equal(sparse.truncatedRows, false);
+  assert.equal(sparse.truncatedCols, true);
+
+  // Empty styled cell past column 40 must NOT trigger truncatedCols
+  const emptyExcessBuf = buildSingleSheetXlsx(
+    '<worksheet><sheetData>' +
+      '<row r="1"><c r="A1"><v>1</v></c><c r="AU1" s="1"/><c r="AV1"><v></v></c></row>' +
+      '</sheetData></worksheet>',
+  );
+  const [emptyExcess] = parseXlsxBuffer(emptyExcessBuf);
+  assert.equal(emptyExcess.totalCols, 1);
+  assert.equal(emptyExcess.truncatedCols, false);
+  assert.deepEqual(emptyExcess.rows, [['1']]);
+});
+
+test('parseXlsxBuffer preserves currency, grouping, percentage, and fixed-decimal formatting with cached Intl.NumberFormat', () => {
+  const stylesXml =
+    '<styleSheet>' +
+    '<numFmts>' +
+    '<numFmt numFmtId="164" formatCode="$#,##0"/>' +
+    '<numFmt numFmtId="165" formatCode="€#,##0.00"/>' +
+    '<numFmt numFmtId="166" formatCode="0.0%"/>' +
+    '<numFmt numFmtId="167" formatCode="0.000"/>' +
+    '<numFmt numFmtId="168" formatCode="0"/>' +
+    '</numFmts>' +
+    '<cellXfs>' +
+    '<xf numFmtId="0"/>' + // s=0 General
+    '<xf numFmtId="164"/>' + // s=1 $#,##0
+    '<xf numFmtId="165"/>' + // s=2 €#,##0.00
+    '<xf numFmtId="3"/>' + // s=3 built-in #,##0
+    '<xf numFmtId="4"/>' + // s=4 built-in #,##0.00
+    '<xf numFmtId="9"/>' + // s=5 built-in 0%
+    '<xf numFmtId="10"/>' + // s=6 built-in 0.00%
+    '<xf numFmtId="166"/>' + // s=7 custom 0.0%
+    '<xf numFmtId="2"/>' + // s=8 built-in 0.00
+    '<xf numFmtId="167"/>' + // s=9 custom 0.000
+    '<xf numFmtId="168"/>' + // s=10 custom integer 0
+    '</cellXfs>' +
+    '</styleSheet>';
+
+  const sheetXml =
+    '<worksheet><sheetData>' +
+    '<row r="1">' +
+    '<c r="A1" s="1"><v>125000</v></c>' +
+    '<c r="B1" s="2"><v>-1234.5</v></c>' +
+    '<c r="C1" s="3"><v>9876543</v></c>' +
+    '<c r="D1" s="4"><v>1234.5</v></c>' +
+    '<c r="E1" s="5"><v>0.25</v></c>' +
+    '<c r="F1" s="6"><v>0.1234</v></c>' +
+    '<c r="G1" s="7"><v>0.185</v></c>' +
+    '<c r="H1" s="8"><v>12.3</v></c>' +
+    '<c r="I1" s="9"><v>3.1</v></c>' +
+    '<c r="J1" s="10"><v>42.6</v></c>' +
+    '</row>' +
+    // Second row reusing the exact same cached formatters
+    '<row r="2">' +
+    '<c r="A2" s="1"><v>-5000</v></c>' +
+    '<c r="B2" s="2"><v>42</v></c>' +
+    '<c r="C2" s="3"><v>1000</v></c>' +
+    '<c r="D2" s="4"><v>-9876.543</v></c>' +
+    '<c r="E2" s="5"><v>1</v></c>' +
+    '<c r="F2" s="6"><v>0.05</v></c>' +
+    '<c r="G2" s="7"><v>0.5</v></c>' +
+    '<c r="H2" s="8"><v>1000.5</v></c>' +
+    '<c r="I2" s="9"><v>0.125</v></c>' +
+    '<c r="J2" s="10"><v>1000.2</v></c>' +
+    '</row>' +
+    '</sheetData></worksheet>';
+
+  const [sheet] = parseXlsxBuffer(buildSingleSheetXlsx(sheetXml, stylesXml));
+  assert.deepEqual(sheet.rows, [
+    ['$125,000', '-€1,234.50', '9,876,543', '1,234.50', '25%', '12.34%', '18.5%', '12.30', '3.100', '43'],
+    ['-$5,000', '€42.00', '1,000', '-9,876.54', '100%', '5%', '50%', '1000.50', '0.125', '1000'],
+  ]);
+});
