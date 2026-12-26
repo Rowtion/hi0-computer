@@ -1158,3 +1158,293 @@ test('downloadVerifiedFile skips computeFileSha256 on fresh parallel downloads a
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('downloadParallelRanges buffers Range writes across fresh, spilled, resumed, and partial-write paths', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-dm-buffered-writes-'));
+  try {
+    const makePiecewiseStream = (slice: Buffer, pieceBytes: number): ReadableStream<Uint8Array> =>
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (let off = 0; off < slice.length; off += pieceBytes) {
+            controller.enqueue(new Uint8Array(slice.subarray(off, Math.min(slice.length, off + pieceBytes))));
+          }
+          controller.close();
+        },
+      });
+
+    const realOpen = fsPromises.open.bind(fsPromises);
+    let writeCalls: Array<{ length: number; position: number | null }> = [];
+    let maxBytesPerWrite = Number.POSITIVE_INFINITY;
+
+    t.mock.method(fsPromises, 'open', async (...args: Parameters<typeof fsPromises.open>) => {
+      const fh = await realOpen(...args);
+      const realWrite = fh.write.bind(fh);
+      fh.write = (async (
+        buffer: NodeJS.ArrayBufferView | string,
+        offset?: number | null,
+        length?: number | null,
+        position?: number | null,
+      ) => {
+        if (typeof buffer === 'string') {
+          return realWrite(buffer, offset as number | undefined);
+        }
+        const bufOffset = offset ?? 0;
+        const reqLen = length ?? buffer.byteLength - bufOffset;
+        const cappedLen = Math.min(reqLen, maxBytesPerWrite);
+        writeCalls.push({ length: cappedLen, position: position ?? null });
+        return realWrite(buffer, bufOffset, cappedLen, position);
+      }) as typeof fh.write;
+      return fh;
+    });
+
+    // 1. Fresh parallel download with chunkBuffer allocated: 4 chunks x 1024 B streamed in 64 B pieces (64 network reads -> 4 disk writes)
+    const freshPayload = Buffer.alloc(4096);
+    for (let i = 0; i < freshPayload.length; i += 1) freshPayload[i] = (i * 29 + 7) & 0xff;
+    const freshDest = join(dir, 'fresh.bin.part');
+    writeCalls = [];
+    maxBytesPerWrite = Number.POSITIVE_INFINITY;
+
+    const freshRes = await downloadParallelRanges({
+      url: 'https://dl.hi0.app/fresh.bin',
+      destPath: freshDest,
+      expectedSizeBytes: freshPayload.length,
+      minParallelBytes: 1024,
+      chunkSizeBytes: 1024,
+      concurrency: 2,
+      fetchFn: async (_input, init) => {
+        if ((init?.method ?? 'GET').toUpperCase() === 'HEAD') {
+          return new Response(null, {
+            status: 200,
+            headers: { 'accept-ranges': 'bytes', 'content-length': String(freshPayload.length) },
+          });
+        }
+        const m = ((init?.headers as Record<string, string>)?.Range ?? '').match(/^bytes=(\d+)-(\d+)$/);
+        assert.ok(m);
+        const start = Number(m[1]);
+        const end = Number(m[2]);
+        const slice = freshPayload.subarray(start, end + 1);
+        return new Response(makePiecewiseStream(slice, 64), {
+          status: 206,
+          headers: {
+            'content-length': String(slice.length),
+            'content-range': `bytes ${start}-${end}/${freshPayload.length}`,
+          },
+        });
+      },
+    });
+    assert.equal(freshRes.completed, true);
+    assert.equal(freshRes.sha256, sha256Hex(freshPayload));
+    assert.equal(Buffer.compare(readFileSync(freshDest), freshPayload), 0);
+    assert.equal(writeCalls.length, 4, 'Fresh path should flush once per Range chunk');
+
+    // 2. Spilled chunks (chunkBuffer === null due to tight maxInlineHashBufferBytes): 5 full + 1 trailing chunk
+    const spilledPayload = Buffer.alloc(5 * 1024 + 333);
+    for (let i = 0; i < spilledPayload.length; i += 1) spilledPayload[i] = (i * 37 + 11) & 0xff;
+    const spilledDest = join(dir, 'spilled.bin.part');
+    writeCalls = [];
+
+    const spilledRes = await downloadParallelRanges({
+      url: 'https://dl.hi0.app/spilled.bin',
+      destPath: spilledDest,
+      expectedSizeBytes: spilledPayload.length,
+      minParallelBytes: 1024,
+      chunkSizeBytes: 1024,
+      concurrency: 4,
+      maxInlineHashBufferBytes: 1024,
+      fetchFn: async (_input, init) => {
+        if ((init?.method ?? 'GET').toUpperCase() === 'HEAD') {
+          return new Response(null, {
+            status: 200,
+            headers: { 'accept-ranges': 'bytes', 'content-length': String(spilledPayload.length) },
+          });
+        }
+        const m = ((init?.headers as Record<string, string>)?.Range ?? '').match(/^bytes=(\d+)-(\d+)$/);
+        assert.ok(m);
+        const start = Number(m[1]);
+        const end = Number(m[2]);
+        if (start === 0) {
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        const slice = spilledPayload.subarray(start, end + 1);
+        return new Response(makePiecewiseStream(slice, 64), {
+          status: 206,
+          headers: {
+            'content-length': String(slice.length),
+            'content-range': `bytes ${start}-${end}/${spilledPayload.length}`,
+          },
+        });
+      },
+    });
+    assert.equal(spilledRes.completed, true);
+    assert.equal(spilledRes.sha256, sha256Hex(spilledPayload));
+    assert.equal(Buffer.compare(readFileSync(spilledDest), spilledPayload), 0);
+    assert.equal(writeCalls.length, 6, 'Spilled path should buffer small reads into one write per chunk');
+
+    // 3. Resumed download (chunkBuffer === null because openExisting === true)
+    const resumedDest = join(dir, 'resumed.bin.part');
+    const partialFile = Buffer.alloc(freshPayload.length, 0);
+    freshPayload.subarray(0, 1024).copy(partialFile, 0);
+    writeFileSync(resumedDest, partialFile);
+    writeFileSync(
+      `${resumedDest}.chunks.json`,
+      JSON.stringify({
+        url: 'https://dl.hi0.app/fresh.bin',
+        totalBytes: freshPayload.length,
+        chunkSize: 1024,
+        done: [0],
+      }),
+    );
+    writeCalls = [];
+
+    const resumedRes = await downloadParallelRanges({
+      url: 'https://dl.hi0.app/fresh.bin',
+      destPath: resumedDest,
+      expectedSizeBytes: freshPayload.length,
+      minParallelBytes: 1024,
+      chunkSizeBytes: 1024,
+      concurrency: 2,
+      fetchFn: async (_input, init) => {
+        if ((init?.method ?? 'GET').toUpperCase() === 'HEAD') {
+          return new Response(null, {
+            status: 200,
+            headers: { 'accept-ranges': 'bytes', 'content-length': String(freshPayload.length) },
+          });
+        }
+        const m = ((init?.headers as Record<string, string>)?.Range ?? '').match(/^bytes=(\d+)-(\d+)$/);
+        assert.ok(m);
+        const start = Number(m[1]);
+        const end = Number(m[2]);
+        const slice = freshPayload.subarray(start, end + 1);
+        return new Response(makePiecewiseStream(slice, 64), {
+          status: 206,
+          headers: {
+            'content-length': String(slice.length),
+            'content-range': `bytes ${start}-${end}/${freshPayload.length}`,
+          },
+        });
+      },
+    });
+    assert.equal(resumedRes.completed, true);
+    assert.equal(resumedRes.sha256, undefined);
+    assert.equal(Buffer.compare(readFileSync(resumedDest), freshPayload), 0);
+    assert.equal(writeCalls.length, 3, 'Resumed path should flush once per remaining Range chunk');
+
+    // 4. Partial-write path: fh.write returns at most 300 bytes per call (both fresh and spilled)
+    for (const [label, maxHashBytes] of [
+      ['partial-fresh', 4096],
+      ['partial-spilled', 0],
+    ] as const) {
+      const partialDest = join(dir, `${label}.bin.part`);
+      writeCalls = [];
+      maxBytesPerWrite = 300;
+      const partialRes = await downloadParallelRanges({
+        url: `https://dl.hi0.app/${label}.bin`,
+        destPath: partialDest,
+        expectedSizeBytes: freshPayload.length,
+        minParallelBytes: 1024,
+        chunkSizeBytes: 1024,
+        concurrency: 2,
+        maxInlineHashBufferBytes: maxHashBytes,
+        fetchFn: async (_input, init) => {
+          if ((init?.method ?? 'GET').toUpperCase() === 'HEAD') {
+            return new Response(null, {
+              status: 200,
+              headers: { 'accept-ranges': 'bytes', 'content-length': String(freshPayload.length) },
+            });
+          }
+          const m = ((init?.headers as Record<string, string>)?.Range ?? '').match(/^bytes=(\d+)-(\d+)$/);
+          assert.ok(m);
+          const start = Number(m[1]);
+          const end = Number(m[2]);
+          const slice = freshPayload.subarray(start, end + 1);
+          return new Response(makePiecewiseStream(slice, 128), {
+            status: 206,
+            headers: {
+              'content-length': String(slice.length),
+              'content-range': `bytes ${start}-${end}/${freshPayload.length}`,
+            },
+          });
+        },
+      });
+      assert.equal(partialRes.completed, true);
+      assert.equal(partialRes.sha256, sha256Hex(freshPayload));
+      assert.equal(Buffer.compare(readFileSync(partialDest), freshPayload), 0);
+      assert.equal(
+        writeCalls.length,
+        16,
+        `${label}: 4 chunks x ceil(1024/300) = 16 looped writes expected`,
+      );
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('downloadParallelRanges rejects oversized Range responses without overwriting adjacent ranges', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-dm-oversized-range-'));
+  try {
+    const chunkSize = 1024;
+    const totalBytes = chunkSize * 2;
+    const destPath = join(dir, 'oversized.bin.part');
+    const sentinel = Buffer.alloc(chunkSize, 0xaa);
+
+    // Pre-seed chunk 1 with sentinel bytes and resume so chunk 0 runs with chunkBuffer === null as well
+    for (const resumeMode of [false, true]) {
+      const targetPath = resumeMode ? join(dir, 'oversized-resumed.bin.part') : destPath;
+      if (resumeMode) {
+        const seed = Buffer.alloc(totalBytes, 0);
+        sentinel.copy(seed, chunkSize);
+        writeFileSync(targetPath, seed);
+        writeFileSync(
+          `${targetPath}.chunks.json`,
+          JSON.stringify({
+            url: 'https://dl.hi0.app/oversized.bin',
+            totalBytes,
+            chunkSize,
+            done: [1],
+          }),
+        );
+      }
+
+      await assert.rejects(
+        () =>
+          downloadParallelRanges({
+            url: 'https://dl.hi0.app/oversized.bin',
+            destPath: targetPath,
+            expectedSizeBytes: totalBytes,
+            minParallelBytes: chunkSize,
+            chunkSizeBytes: chunkSize,
+            concurrency: 1,
+            maxChunkRetries: 1,
+            fetchFn: async (_input, init) => {
+              if ((init?.method ?? 'GET').toUpperCase() === 'HEAD') {
+                return new Response(null, {
+                  status: 200,
+                  headers: { 'accept-ranges': 'bytes', 'content-length': String(totalBytes) },
+                });
+              }
+              const oversized = Buffer.alloc(chunkSize + 128, 0x55);
+              return new Response(oversized, {
+                status: 206,
+                headers: {
+                  'content-length': String(oversized.length),
+                  'content-range': `bytes 0-${chunkSize - 1}/${totalBytes}`,
+                },
+              });
+            },
+          }),
+        /Oversized chunk length/i,
+      );
+
+      const onDisk = readFileSync(targetPath);
+      const expectedAdjacent = resumeMode ? sentinel : Buffer.alloc(chunkSize, 0);
+      assert.equal(
+        Buffer.compare(onDisk.subarray(chunkSize, totalBytes), expectedAdjacent),
+        0,
+        'Oversized chunk 0 must not overwrite adjacent chunk 1',
+      );
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

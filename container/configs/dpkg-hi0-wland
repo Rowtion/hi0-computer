@@ -4,3 +4,4 @@ path-exclude /usr/lib/*/libz3.so*
 path-exclude /usr/lib/*/dri/*
 path-exclude /usr/lib/*/gbm/*
 path-exclude /usr/share/icons/Adwaita/cursors/*
+path-exclude /usr/share/fonts/opentype/noto/NotoSerifCJK-*.ttc
