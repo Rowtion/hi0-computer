@@ -2419,3 +2419,92 @@ test('ManagedSessionStore FTS5 queries use indexed rowid lookups instead of unin
     store.close();
   }
 });
+
+test('ManagedSessionStore supports agent blueprint CRUD, default_agent_id persistence, 16k limit, and FK-safe deletion', () => {
+  const rootDir = mkdtempSync(join(tmpdir(), 'hi0-session-store-agents-'));
+  const dbPath = join(rootDir, 'managed-agent.sqlite');
+  const store = new ManagedSessionStore({ dbPath });
+  try {
+    // 1. Default blueprint is seeded and active by default
+    assert.equal(store.getDefaultAgentId(), DEFAULT_AGENT_BLUEPRINT_ID);
+    const initialList = store.listAgents();
+    assert.equal(initialList.length, 1);
+    assert.equal(initialList[0]?.id, DEFAULT_AGENT_BLUEPRINT_ID);
+    assert.equal(initialList[0]?.isBuiltin, true);
+
+    // 2. Rejects empty name and >16,000 char systemPrompt
+    assert.throws(
+      () => store.upsertAgent({ id: 'agent_empty', name: '   ', description: '', systemPrompt: 'hi' }),
+      /name is required/i,
+    );
+    assert.throws(
+      () =>
+        store.upsertAgent({
+          id: 'agent_long',
+          name: 'Too Long',
+          description: '',
+          systemPrompt: 'x'.repeat(16_001),
+        }),
+      /exceed the maximum length/i,
+    );
+
+    // 3. Create custom blueprint & set as default
+    const coder = store.upsertAgent({
+      id: 'agent_code_reviewer',
+      name: 'Code Reviewer',
+      description: 'Focus on security and edge cases',
+      systemPrompt: 'Always review diffs carefully and highlight security issues.',
+    });
+    assert.equal(coder.isBuiltin, false);
+    assert.equal(coder.name, 'Code Reviewer');
+    assert.equal(coder.description, 'Focus on security and edge cases');
+    assert.equal(coder.systemPrompt, 'Always review diffs carefully and highlight security issues.');
+
+    store.setDefaultAgentId(coder.id);
+    assert.equal(store.getDefaultAgentId(), coder.id);
+
+    // 4. New sessions inherit default_agent_id when omitted, or fall back when unknown
+    const inheritedSession = store.createSession({ title: 'Inherited Profile Session' });
+    assert.equal(inheritedSession.agentId, coder.id);
+
+    const fallbackSession = store.createSession({
+      title: 'Unknown Profile Session',
+      agentId: 'non-existent-blueprint-id',
+    });
+    assert.equal(fallbackSession.agentId, coder.id);
+
+    // 5. Update custom blueprint preserves id and updates fields
+    const updated = store.upsertAgent({
+      id: coder.id,
+      name: 'Strict Reviewer',
+      description: 'Updated description',
+      systemPrompt: 'Check every invariant.',
+    });
+    assert.equal(updated.id, coder.id);
+    assert.equal(updated.name, 'Strict Reviewer');
+    assert.equal(updated.systemPrompt, 'Check every invariant.');
+
+    // 6. Built-in default-operator cannot be deleted (statusCode 400)
+    assert.throws(
+      () => store.deleteAgent(DEFAULT_AGENT_BLUEPRINT_ID),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.equal((err as Error & { statusCode?: number }).statusCode, 400);
+        return true;
+      },
+    );
+
+    // 7. Deleting custom blueprint reassigns existing sessions to default-operator & resets default_agent_id
+    const deleted = store.deleteAgent(coder.id);
+    assert.equal(deleted, true);
+    assert.equal(store.getAgent(coder.id), null);
+    assert.equal(store.getDefaultAgentId(), DEFAULT_AGENT_BLUEPRINT_ID);
+
+    const reloadedSession = store.getSession(inheritedSession.id);
+    assert.ok(reloadedSession);
+    assert.equal(reloadedSession.agentId, DEFAULT_AGENT_BLUEPRINT_ID);
+  } finally {
+    store.close();
+    rmSync(rootDir, { recursive: true, force: true });
+  }
+});

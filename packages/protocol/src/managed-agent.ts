@@ -531,3 +531,28 @@ const VOICE_BOOTSTRAP_PHASES = [
 ] as const;
 
 export type VoiceBootstrapPhase = (typeof VOICE_BOOTSTRAP_PHASES)[number];
+
+export interface ManagedAgentBlueprint {
+  id: string;
+  name: string;
+  description: string;
+  systemPrompt: string;
+  isBuiltin: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ManagedAgentsListResponse {
+  ok: true;
+  agents: ManagedAgentBlueprint[];
+  defaultAgentId: string;
+  maxSystemPromptChars: number;
+}
+
+export interface ManagedUserProfileResponse {
+  ok: true;
+  entries: string[];
+  maxEntries: number;
+  maxFactChars: number;
+  path: string;
+}

@@ -1,13 +1,19 @@
+import { randomBytes } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
+  DEFAULT_AGENT_BLUEPRINT_ID,
   isValidScreenshotFilename,
   isValidScreenshotSessionId,
+  MAX_AGENT_SYSTEM_PROMPT_CHARS,
+  MAX_USER_PROFILE_ENTRIES,
+  MAX_USER_PROFILE_FACT_CHARS,
   mintCustomProfileId,
   normalizeRelayProtocol,
   type DesktopCustomizationPatch,
 } from '@hi0/managed-agent';
 import {
   MANAGED_TASK_PRIORITIES,
+  type ManagedAgentsListResponse,
   type ManagedEffortMode,
   type ManagedInputMode,
   type ManagedProviderId,
@@ -222,6 +228,250 @@ export function createManagedAgentRouteController(
     if (method === 'GET' && pathname === '/api/managed/status') {
       sendJson(res, 200, host.getStatus());
       return true;
+    }
+
+    // GET / POST /api/managed/agents
+    if (pathname === '/api/managed/agents') {
+      if (method === 'GET') {
+        const payload: ManagedAgentsListResponse = {
+          ok: true,
+          agents: host.listAgents(),
+          defaultAgentId: host.getDefaultAgentId(),
+          maxSystemPromptChars: MAX_AGENT_SYSTEM_PROMPT_CHARS,
+        };
+        sendJson(res, 200, payload);
+        return true;
+      }
+      if (method === 'POST') {
+        try {
+          const body = await readJsonBody(req);
+          const name = typeof body.name === 'string' ? body.name.trim() : '';
+          const description = typeof body.description === 'string' ? body.description.trim() : '';
+          const systemPrompt = typeof body.systemPrompt === 'string' ? body.systemPrompt : '';
+          if (!name) {
+            sendJson(res, 400, { ok: false, error: 'Agent profile name is required.' });
+            return true;
+          }
+          if (systemPrompt.length > MAX_AGENT_SYSTEM_PROMPT_CHARS) {
+            sendJson(res, 400, {
+              ok: false,
+              error: `System instructions exceed the maximum length of ${MAX_AGENT_SYSTEM_PROMPT_CHARS} characters.`,
+            });
+            return true;
+          }
+          const rawId = typeof body.id === 'string' ? body.id.trim() : '';
+          const slug = name
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, '-')
+            .replace(/^-+|-+$/g, '')
+            .slice(0, 32);
+          const id = rawId || `agent_${slug || 'profile'}_${randomBytes(3).toString('hex')}`;
+          if (id === DEFAULT_AGENT_BLUEPRINT_ID) {
+            sendJson(res, 400, {
+              ok: false,
+              error: 'Cannot overwrite the built-in default-operator blueprint.',
+            });
+            return true;
+          }
+          const agent = host.upsertAgent({ id, name, description, systemPrompt });
+          if (body.setDefault === true) {
+            host.setDefaultAgentId(agent.id);
+          }
+          sendJson(res, 201, {
+            ok: true,
+            agent,
+            defaultAgentId: host.getDefaultAgentId(),
+          });
+        } catch (err) {
+          sendErrorFromException(sendJson, res, err);
+        }
+        return true;
+      }
+    }
+
+    // PUT / DELETE / GET /api/managed/agents/:id
+    const agentMatch = /^\/api\/managed\/agents\/([^/]+)$/.exec(pathname);
+    if (agentMatch) {
+      const agentId = decodeURIComponent(agentMatch[1]);
+      if (method === 'GET') {
+        const agent = host.getAgent(agentId);
+        if (!agent) {
+          sendJson(res, 404, { ok: false, error: `Agent profile not found: ${agentId}` });
+          return true;
+        }
+        sendJson(res, 200, {
+          ok: true,
+          agent,
+          defaultAgentId: host.getDefaultAgentId(),
+        });
+        return true;
+      }
+      if (method === 'PUT') {
+        try {
+          const existing = host.getAgent(agentId);
+          if (!existing) {
+            sendJson(res, 404, { ok: false, error: `Agent profile not found: ${agentId}` });
+            return true;
+          }
+          const body = await readJsonBody(req);
+          if (existing.isBuiltin || agentId === DEFAULT_AGENT_BLUEPRINT_ID) {
+            const wantsFieldEdit =
+              (typeof body.name === 'string' && body.name.trim() !== existing.name) ||
+              (typeof body.description === 'string' &&
+                body.description.trim() !== existing.description) ||
+              (typeof body.systemPrompt === 'string' &&
+                body.systemPrompt !== existing.systemPrompt);
+            if (wantsFieldEdit) {
+              sendJson(res, 400, {
+                ok: false,
+                error: 'Cannot modify the built-in default-operator blueprint.',
+              });
+              return true;
+            }
+            if (body.setDefault === true) {
+              host.setDefaultAgentId(existing.id);
+            }
+            sendJson(res, 200, {
+              ok: true,
+              agent: existing,
+              defaultAgentId: host.getDefaultAgentId(),
+            });
+            return true;
+          }
+          const name = typeof body.name === 'string' ? body.name.trim() : existing.name;
+          const description =
+            typeof body.description === 'string' ? body.description.trim() : existing.description;
+          const systemPrompt =
+            typeof body.systemPrompt === 'string' ? body.systemPrompt : existing.systemPrompt;
+          if (!name) {
+            sendJson(res, 400, { ok: false, error: 'Agent profile name is required.' });
+            return true;
+          }
+          if (systemPrompt.length > MAX_AGENT_SYSTEM_PROMPT_CHARS) {
+            sendJson(res, 400, {
+              ok: false,
+              error: `System instructions exceed the maximum length of ${MAX_AGENT_SYSTEM_PROMPT_CHARS} characters.`,
+            });
+            return true;
+          }
+          const agent = host.upsertAgent({
+            id: agentId,
+            name,
+            description,
+            systemPrompt,
+          });
+          if (body.setDefault === true) {
+            host.setDefaultAgentId(agent.id);
+          }
+          sendJson(res, 200, {
+            ok: true,
+            agent,
+            defaultAgentId: host.getDefaultAgentId(),
+          });
+        } catch (err) {
+          sendErrorFromException(sendJson, res, err);
+        }
+        return true;
+      }
+      if (method === 'DELETE') {
+        try {
+          if (agentId === DEFAULT_AGENT_BLUEPRINT_ID) {
+            sendJson(res, 400, {
+              ok: false,
+              error: 'Cannot delete the built-in default-operator blueprint.',
+            });
+            return true;
+          }
+          const deleted = host.deleteAgent(agentId);
+          if (!deleted) {
+            sendJson(res, 404, { ok: false, error: `Agent profile not found: ${agentId}` });
+            return true;
+          }
+          sendJson(res, 200, {
+            ok: true,
+            deleted: true,
+            defaultAgentId: host.getDefaultAgentId(),
+          });
+        } catch (err) {
+          sendErrorFromException(sendJson, res, err);
+        }
+        return true;
+      }
+    }
+
+    // GET / POST / DELETE /api/managed/user-profile
+    if (pathname === '/api/managed/user-profile') {
+      if (method === 'GET') {
+        sendJson(res, 200, host.getUserProfile());
+        return true;
+      }
+      if (method === 'POST') {
+        try {
+          const body = await readJsonBody(req);
+          const rawFact = typeof body.fact === 'string' ? body.fact.trim() : '';
+          if (!rawFact) {
+            sendJson(res, 400, { ok: false, error: 'Preference text is required.' });
+            return true;
+          }
+          if (rawFact.length > MAX_USER_PROFILE_FACT_CHARS) {
+            sendJson(res, 400, {
+              ok: false,
+              error: `Preference exceeds the maximum length of ${MAX_USER_PROFILE_FACT_CHARS} characters.`,
+            });
+            return true;
+          }
+          const result = host.updateUserProfile?.({ action: 'remember', fact: rawFact });
+          if (!result || !result.ok) {
+            sendJson(res, 400, {
+              ok: false,
+              error: 'Unable to save preference. Ensure the entry is non-empty.',
+            });
+            return true;
+          }
+          const added = 'added' in result ? result.added : false;
+          sendJson(res, added ? 201 : 200, {
+            ok: true,
+            added,
+            ...('fact' in result && result.fact ? { fact: result.fact } : {}),
+            entries: result.entries,
+            maxEntries: MAX_USER_PROFILE_ENTRIES,
+            maxFactChars: MAX_USER_PROFILE_FACT_CHARS,
+            path: result.path,
+          });
+        } catch (err) {
+          sendErrorFromException(sendJson, res, err);
+        }
+        return true;
+      }
+      if (method === 'DELETE') {
+        try {
+          let rawFact = url.searchParams.get('fact')?.trim() ?? '';
+          if (!rawFact) {
+            const body = await readJsonBody(req).catch(() => ({} as Record<string, unknown>));
+            rawFact = typeof body.fact === 'string' ? body.fact.trim() : '';
+          }
+          if (!rawFact) {
+            sendJson(res, 400, { ok: false, error: 'Preference text to delete is required.' });
+            return true;
+          }
+          const result = host.updateUserProfile?.({ action: 'forget', fact: rawFact });
+          if (!result || !result.ok) {
+            sendJson(res, 400, { ok: false, error: 'Unable to delete preference.' });
+            return true;
+          }
+          sendJson(res, 200, {
+            ok: true,
+            removed: 'removed' in result ? result.removed : [],
+            entries: result.entries,
+            maxEntries: MAX_USER_PROFILE_ENTRIES,
+            maxFactChars: MAX_USER_PROFILE_FACT_CHARS,
+            path: result.path,
+          });
+        } catch (err) {
+          sendErrorFromException(sendJson, res, err);
+        }
+        return true;
+      }
     }
 
     // GET /api/managed/desktop

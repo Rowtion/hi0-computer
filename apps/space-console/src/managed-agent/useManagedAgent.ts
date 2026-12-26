@@ -16,6 +16,7 @@ import {
   mergeProviderModelInfos,
   mergeProviderPresets,
   normalizeRelayProtocol,
+  type ManagedAgentBlueprint,
   type ManagedAgentStatusResponse,
   type ManagedAuthKind,
   type ManagedCustomRelayProfile,
@@ -75,6 +76,9 @@ interface ManagedAgentShellSnapshot {
   configured: boolean;
   config: ManagedProviderPublicConfig;
   presets: readonly ManagedProviderPreset[];
+  agents: readonly ManagedAgentBlueprint[];
+  defaultAgentId: string;
+  selectedAgentId: string;
   discoveredModelsByProvider: Readonly<Record<string, readonly ManagedModelInfo[]>>;
   latencyByProvider: Readonly<Record<string, number>>;
   sessions: readonly ManagedSessionSummary[];
@@ -107,6 +111,7 @@ interface ManagedAgentActions {
     opts?: {
       sessionId?: string | null;
       forceNewSession?: boolean;
+      agentId?: string | null;
       images?: readonly ManagedPromptImageAttachment[];
     },
   ) => Promise<ManagedSessionDetail | null>;
@@ -119,7 +124,9 @@ interface ManagedAgentActions {
     sessionId?: string | null,
   ) => Promise<HubMutationResult<Record<string, unknown>>>;
   selectSession: (id: string | null, openOnStage?: boolean) => void;
-  createNewSession: (title?: string) => Promise<ManagedSessionSummary | null>;
+  createNewSession: (title?: string, agentId?: string | null) => Promise<ManagedSessionSummary | null>;
+  setSelectedAgentId: (id: string) => void;
+  refreshAgents: () => Promise<void>;
   renameSession: (id: string, title: string) => Promise<ManagedSessionSummary | null>;
   updateSessionBudget: (
     id: string,
@@ -184,6 +191,9 @@ export interface ManagedAgentSnapshot {
   configured: boolean;
   config: ManagedProviderPublicConfig;
   presets: readonly ManagedProviderPreset[];
+  agents: readonly ManagedAgentBlueprint[];
+  defaultAgentId: string;
+  selectedAgentId: string;
   discoveredModelsByProvider: Readonly<Record<string, readonly ManagedModelInfo[]>>;
   latencyByProvider: Readonly<Record<string, number>>;
   sessions: readonly ManagedSessionSummary[];
@@ -234,6 +244,9 @@ const INITIAL_SNAPSHOT: ManagedAgentSnapshot = {
   configured: false,
   config: DEFAULT_MANAGED_PUBLIC_CONFIG,
   presets: DEFAULT_MANAGED_PROVIDER_PRESETS,
+  agents: [],
+  defaultAgentId: 'default-operator',
+  selectedAgentId: 'default-operator',
   discoveredModelsByProvider: {},
   latencyByProvider: {},
   sessions: [],
@@ -1214,6 +1227,9 @@ function buildShellSnapshot(snap: ManagedAgentSnapshot): ManagedAgentShellSnapsh
     configured: snap.configured,
     config: snap.config,
     presets: snap.presets,
+    agents: snap.agents,
+    defaultAgentId: snap.defaultAgentId,
+    selectedAgentId: snap.selectedAgentId,
     discoveredModelsByProvider: snap.discoveredModelsByProvider,
     latencyByProvider: snap.latencyByProvider,
     sessions: snap.sessions,
@@ -1252,6 +1268,9 @@ function hasShellSnapshotChanged(
     prev.configured !== next.configured ||
     prev.config !== next.config ||
     prev.presets !== next.presets ||
+    prev.agents !== next.agents ||
+    prev.defaultAgentId !== next.defaultAgentId ||
+    prev.selectedAgentId !== next.selectedAgentId ||
     prev.discoveredModelsByProvider !== next.discoveredModelsByProvider ||
     prev.latencyByProvider !== next.latencyByProvider ||
     prev.sessions !== next.sessions ||
@@ -1940,17 +1959,64 @@ export async function selectManagedSession(
   return fetchManagedSessionDetail(id, opts?.fetchImpl);
 }
 
+export async function refreshManagedAgents(fetchImpl?: typeof fetch): Promise<void> {
+  try {
+    const res = await hubFetch('/api/managed/agents', { cache: 'no-store' }, fetchImpl);
+    if (!res.ok) return;
+    const data = (await res.json()) as {
+      ok?: boolean;
+      agents?: ManagedAgentBlueprint[];
+      defaultAgentId?: string;
+    };
+    if (!data.ok || !Array.isArray(data.agents)) return;
+    const nextAgents = data.agents;
+    const nextDefault =
+      typeof data.defaultAgentId === 'string' && data.defaultAgentId.trim()
+        ? data.defaultAgentId.trim()
+        : 'default-operator';
+    setSnapshot((prev) => {
+      const prevSelectedStillExists = nextAgents.some((a) => a.id === prev.selectedAgentId);
+      const shouldAdoptDefault =
+        !prevSelectedStillExists ||
+        (prev.agents.length === 0 && prev.selectedAgentId === 'default-operator');
+      return {
+        ...prev,
+        agents: nextAgents,
+        defaultAgentId: nextDefault,
+        selectedAgentId: shouldAdoptDefault ? nextDefault : prev.selectedAgentId,
+      };
+    });
+  } catch {
+    // Best-effort refresh; keep existing profiles intact
+  }
+}
+
+function setSelectedManagedAgentId(id: string): void {
+  const trimmed = id.trim() || 'default-operator';
+  setSnapshot((prev) =>
+    prev.selectedAgentId === trimmed ? prev : { ...prev, selectedAgentId: trimmed },
+  );
+}
+
 export async function createManagedSession(
   title?: string,
-  fetchImpl?: typeof fetch,
+  fetchOrOpts?: typeof fetch | { agentId?: string | null; fetchImpl?: typeof fetch },
 ): Promise<ManagedSessionSummary | null> {
+  const fetchImpl = typeof fetchOrOpts === 'function' ? fetchOrOpts : fetchOrOpts?.fetchImpl;
+  const agentId =
+    typeof fetchOrOpts === 'object' && fetchOrOpts !== null && fetchOrOpts.agentId
+      ? fetchOrOpts.agentId.trim()
+      : snapshot.selectedAgentId || undefined;
   try {
+    const payload: Record<string, unknown> = {};
+    if (title?.trim()) payload.title = title.trim();
+    if (agentId) payload.agentId = agentId;
     const res = await hubFetch(
       '/api/managed/sessions',
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(title?.trim() ? { title: title.trim() } : {}),
+        body: JSON.stringify(payload),
       },
       fetchImpl,
     );
@@ -2182,6 +2248,7 @@ export async function askManagedSession(
   opts?: {
     sessionId?: string | null;
     forceNewSession?: boolean;
+    agentId?: string | null;
     images?: readonly ManagedPromptImageAttachment[];
     includeStageFrame?: boolean;
     fetchImpl?: typeof fetch;
@@ -2321,12 +2388,14 @@ export async function askManagedSession(
 
   try {
     if (isNewSession) {
+      const effectiveAgentId = opts?.agentId?.trim() || snapshot.selectedAgentId || undefined;
       const createRes = await hubFetch(
         '/api/managed/sessions',
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
+            ...(effectiveAgentId ? { agentId: effectiveAgentId } : {}),
             ask: {
               text,
               ...(images ? { images } : {}),
@@ -2518,6 +2587,7 @@ export async function sendManagedPrompt(
   opts?: {
     sessionId?: string | null;
     forceNewSession?: boolean;
+    agentId?: string | null;
     images?: readonly ManagedPromptImageAttachment[];
     fetchImpl?: typeof fetch;
   },
@@ -2526,6 +2596,7 @@ export async function sendManagedPrompt(
     await askManagedSession(rawText, {
       sessionId: opts?.sessionId,
       forceNewSession: opts?.forceNewSession,
+      agentId: opts?.agentId,
       images: opts?.images,
       fetchImpl: opts?.fetchImpl,
     });
@@ -2710,12 +2781,14 @@ export async function sendManagedPrompt(
     }
 
     if (isCreatingNewSession) {
+      const effectiveAgentId = opts?.agentId?.trim() || snapshot.selectedAgentId || undefined;
       const createRes = await hubFetch(
         '/api/managed/sessions',
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
+            ...(effectiveAgentId ? { agentId: effectiveAgentId } : {}),
             prompt: {
               text,
               mode,
@@ -3748,6 +3821,7 @@ function acquireLease(): () => void {
   if (activeLeases === 1 && typeof window !== 'undefined') {
     void refreshManagedProviders();
     void refreshManagedStatus();
+    void refreshManagedAgents();
     void refreshManagedQueue();
     startManagedSseStream();
 
@@ -3755,6 +3829,7 @@ function acquireLease(): () => void {
       stopManagedSseStream();
       sseReconnectAttempt = 0;
       void refreshManagedStatus();
+      void refreshManagedAgents();
       void refreshManagedQueue();
       startManagedSseStream();
     });
@@ -3795,7 +3870,9 @@ export const MANAGED_AGENT_ACTIONS: ManagedAgentActions = Object.freeze<ManagedA
   answerQuestion: (requestId, answers, action = 'answered', sessionId) =>
     answerManagedQuestionWithResult(requestId, answers, action, { sessionId }),
   selectSession: (id, openOnStage = false) => selectManagedSession(id, { openOnStage }),
-  createNewSession: (title) => createManagedSession(title),
+  createNewSession: (title, agentId) => createManagedSession(title, { agentId }),
+  setSelectedAgentId: (id) => setSelectedManagedAgentId(id),
+  refreshAgents: () => refreshManagedAgents(),
   renameSession: (id, title) => renameManagedSession(id, title),
   updateSessionBudget: (id, budget) => updateManagedSessionBudget(id, budget),
   deleteSession: (id) => deleteManagedSession(id),

@@ -57,6 +57,7 @@ import {
 import type { OnboardingSetupStep, ThemePreference } from '../onboarding/Hi0Onboarding';
 import { AgentModelsSettingsSection } from './AgentModelsSettingsSection';
 import { ConnectorsSettingsSection } from './ConnectorsSettingsSection';
+import { CustomInstructionsSettingsSection } from './CustomInstructionsSettingsSection';
 import { DiagnosticsSettingsSection } from './DiagnosticsSettingsSection';
 import { HI0_DOCS_URL, HI0_ISSUES_URL } from './diagnostics-helpers';
 import { ExternalAgentAccessRow } from './ExternalAgentAccessRow';
@@ -133,6 +134,7 @@ const ROUTE_TITLE_KEYS: Record<SettingsRouteId, MessageKey> = {
   'general/maintenance': 'settings.route.generalMaintenance',
   appearance: 'settings.route.appearance',
   voice: 'settings.route.voice',
+  instructions: 'settings.route.instructions',
   agent: 'settings.route.agent',
   connectors: 'settings.route.connectors',
   mcp: 'settings.cat.mcp',
@@ -151,6 +153,7 @@ function isDetailSettingsRoute(route: SettingsRouteId): boolean {
     route.includes('/') ||
     route === 'appearance' ||
     route === 'voice' ||
+    route === 'instructions' ||
     route === 'connectors' ||
     route === 'network'
   );
@@ -814,6 +817,24 @@ export function SettingsModal({
                                 <span>
                                   {preferredVoice} · {orbModeLabel}
                                 </span>
+                                <ChevronRight size={14} aria-hidden="true" />
+                              </span>
+                            </ChromeButton>
+
+                            <ChromeButton
+                              className="hi0-macset__row hi0-macset__row--drill"
+                              data-route-link="instructions"
+                              onClick={() => navigate('instructions')}
+                            >
+                              <span className="hi0-macset__row-text">
+                                <span className="hi0-macset__row-title">
+                                  {t('settings.instructions.rowTitle')}
+                                </span>
+                                <span className="hi0-macset__row-sub">
+                                  {t('settings.instructions.rowDesc')}
+                                </span>
+                              </span>
+                              <span className="hi0-macset__row-right">
                                 <ChevronRight size={14} aria-hidden="true" />
                               </span>
                             </ChromeButton>
@@ -2095,6 +2116,14 @@ export function SettingsModal({
                 {/* ==================== Voice & Orb ==================== */}
                 {currentRoute === 'voice' ? (
                   <VoiceAndOrbSettingsSection theme={theme} />
+                ) : null}
+
+                {/* ==================== Custom Instructions & Profiles ==================== */}
+                {currentRoute === 'instructions' ? (
+                  <CustomInstructionsSettingsSection
+                    active={open && currentRoute === 'instructions'}
+                    onChanged={onAgentChanged}
+                  />
                 ) : null}
 
                 {/* ==================== Connectors ==================== */}

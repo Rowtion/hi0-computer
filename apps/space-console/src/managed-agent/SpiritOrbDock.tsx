@@ -48,6 +48,7 @@ import {
 } from '../onboarding/voice-bootstrap-state';
 import { ensureScenicWallpaperLoaded, getWallpaperState, nextRandomWallpaper } from '../wallpapers';
 import { AgentAvatar } from './AgentAvatar';
+import { AgentProfileSelector } from './AgentProfileSelector';
 import {
   useLiveSubtitleStyle,
   useOrbDefaultInteraction,
@@ -73,6 +74,7 @@ import {
   useSpatialDeliverables,
 } from './spatial-deliverable-store';
 import type {
+  ManagedAgentBlueprint,
   ManagedInputMode,
   ManagedMessage,
   ManagedSessionDetail,
@@ -744,6 +746,7 @@ export interface SpiritOrbDockProps {
     opts?: {
       sessionId?: string | null;
       forceNewSession?: boolean;
+      agentId?: string | null;
       images?: readonly ManagedPromptImageAttachment[];
     },
   ) => Promise<unknown> | void;
@@ -753,10 +756,15 @@ export interface SpiritOrbDockProps {
     answers: Record<string, string | string[]>,
     action?: 'answered' | 'declined',
   ) => Promise<unknown> | void;
-  onCreateNewSession: () => Promise<unknown> | void;
+  onCreateNewSession: (agentId?: string | null) => Promise<unknown> | void;
   onOpenFullActivitySession: (sessionId: string) => void;
   onOpenAgentSettings: () => void;
+  onOpenInstructionsSettings?: () => void;
   onOpenSystemSettings?: () => void;
+  agents?: readonly ManagedAgentBlueprint[];
+  defaultAgentId?: string;
+  selectedAgentId?: string;
+  onSelectAgentId?: (id: string) => void;
 }
 
 export function SpiritOrbDock({
@@ -807,7 +815,12 @@ export function SpiritOrbDock({
   onCreateNewSession,
   onOpenFullActivitySession,
   onOpenAgentSettings,
+  onOpenInstructionsSettings,
   onOpenSystemSettings,
+  agents,
+  defaultAgentId,
+  selectedAgentId,
+  onSelectAgentId,
 }: SpiritOrbDockProps) {
   const { t, locale, formatNumber } = useI18n();
   const dormantTipId = useId();
@@ -2453,8 +2466,15 @@ export function SpiritOrbDock({
         }
       }
 
+      const switchedProfile =
+        !isRunning &&
+        Boolean(selectedAgentId) &&
+        Boolean(session?.agentId) &&
+        selectedAgentId !== session?.agentId;
       void onSendPrompt(finalPromptText, resolvedMode, {
-        sessionId: session?.id ?? null,
+        sessionId: switchedProfile ? null : (session?.id ?? null),
+        ...(switchedProfile ? { forceNewSession: true } : {}),
+        ...(selectedAgentId ? { agentId: selectedAgentId } : {}),
         ...(imgs.length > 0 ? { images: imgs } : {}),
       });
       if (
@@ -2479,6 +2499,7 @@ export function SpiritOrbDock({
       pendingImages,
       pendingSnippets,
       runningMode,
+      selectedAgentId,
       session,
       stage,
       t,
@@ -3009,6 +3030,18 @@ export function SpiritOrbDock({
         >
           <Plus size={16} strokeWidth={2} aria-hidden="true" />
         </ChromeButton>
+      ) : null}
+
+      {configured && onSelectAgentId ? (
+        <AgentProfileSelector
+          compact
+          agents={agents ?? []}
+          selectedAgentId={selectedAgentId ?? defaultAgentId ?? 'default-operator'}
+          defaultAgentId={defaultAgentId}
+          onSelectAgentId={onSelectAgentId}
+          onOpenManageProfiles={onOpenInstructionsSettings}
+          disabled={isRunning}
+        />
       ) : null}
 
       {configured ? (
@@ -4153,6 +4186,17 @@ export function SpiritOrbDock({
                     >
                       <Plus size={15.5} strokeWidth={2} aria-hidden="true" />
                     </ChromeButton>
+                    {configured && onSelectAgentId ? (
+                      <AgentProfileSelector
+                        compact
+                        agents={agents ?? []}
+                        selectedAgentId={selectedAgentId ?? defaultAgentId ?? 'default-operator'}
+                        defaultAgentId={defaultAgentId}
+                        onSelectAgentId={onSelectAgentId}
+                        onOpenManageProfiles={onOpenInstructionsSettings}
+                        disabled={isRunning}
+                      />
+                    ) : null}
                     <Textarea
                       ref={panelInputRef}
                       label={t('managed.orb.askPlaceholder')}

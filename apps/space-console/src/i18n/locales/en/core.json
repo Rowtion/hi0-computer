@@ -269,5 +269,8 @@
   "errors.api.uninstallInProgress": "An uninstall is already in progress. Please wait for it to finish.",
   "errors.api.uninstallConfirmRequired": "Please confirm the uninstall before continuing.",
   "errors.api.uninstallPartialFailure": "Some components couldn’t be removed. Close running apps and try again.",
-  "errors.api.uninstallFailed": "Uninstall couldn’t be completed right now. Please try again."
+  "errors.api.uninstallFailed": "Uninstall couldn’t be completed right now. Please try again.",
+  "managed.profile.selectorAria": "Select agent profile",
+  "managed.profile.defaultTag": "Default",
+  "managed.profile.manageLink": "Manage Profiles..."
 }
