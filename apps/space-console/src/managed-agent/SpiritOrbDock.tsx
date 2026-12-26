@@ -116,9 +116,7 @@ const INITIAL_LIVE_VOICE_STATE: LiveVoiceRuntimeState = {
   active: false,
   status: 'idle',
   voiceLevelChannel: createVoiceLevelChannel(0),
-  caption: null,
-  userCaption: null,
-  assistantCaption: null,
+  hasAssistantCaption: false,
   error: null,
   errorCode: null,
   playbackBlocked: false,
@@ -1296,7 +1294,7 @@ export function SpiritOrbDock({
     }
     if (
       liveVoice.status === 'speaking' ||
-      Boolean(liveVoice.assistantCaption?.text) ||
+      liveVoice.hasAssistantCaption ||
       liveVoice.bootstrapSignal.assistantTurnCompletedCount >= 1
     ) {
       bootstrapHasSpokenRef.current = true;
@@ -1321,7 +1319,7 @@ export function SpiritOrbDock({
     }
   }, [
     bootstrapPhase,
-    liveVoice.assistantCaption?.text,
+    liveVoice.hasAssistantCaption,
     liveVoice.bootstrapSignal.assistantTurnCompletedCount,
     liveVoice.status,
   ]);
@@ -1480,20 +1478,21 @@ export function SpiritOrbDock({
   const effectiveLiveVoiceStatus: LiveVoiceStatus =
     controlledLiveVoiceStatus ??
     (effectiveLiveVoiceActive && liveVoice.status === 'idle' ? 'listening' : liveVoice.status);
-  const effectiveLiveCaption =
-    controlledLiveCaption !== undefined ? controlledLiveCaption : liveVoice.caption;
   const hasExplicitDualProps =
     controlledLiveUserCaption !== undefined || controlledLiveAssistantCaption !== undefined;
-  const effectiveUserCaption = hasExplicitDualProps
-    ? (controlledLiveUserCaption ?? null)
+  const controlledSubtitleOverrides = hasExplicitDualProps
+    ? {
+        userCaption: controlledLiveUserCaption ?? null,
+        assistantCaption: controlledLiveAssistantCaption ?? null,
+        fallbackCaption: controlledLiveCaption ?? null,
+      }
     : controlledLiveCaption !== undefined
-      ? null
-      : liveVoice.userCaption;
-  const effectiveAssistantCaption = hasExplicitDualProps
-    ? (controlledLiveAssistantCaption ?? null)
-    : controlledLiveCaption !== undefined
-      ? null
-      : liveVoice.assistantCaption;
+      ? {
+          userCaption: null,
+          assistantCaption: null,
+          fallbackCaption: controlledLiveCaption,
+        }
+      : {};
   const effectiveLiveVoiceError =
     controlledLiveVoiceError !== undefined ? controlledLiveVoiceError : liveVoice.error;
   const effectivePlaybackBlocked =
@@ -2829,9 +2828,7 @@ export function SpiritOrbDock({
                     docTheme: isAbyssOrRevealing ? 'dark' : docTheme,
                     wallpaperTone: isAbyssOrRevealing ? 'dark' : wallpaperTone,
                     backdropOccluded: isAbyssOrRevealing ? false : effectiveBackdropOccluded,
-                    userCaption: effectiveUserCaption,
-                    assistantCaption: effectiveAssistantCaption,
-                    fallbackCaption: effectiveLiveCaption,
+                    ...controlledSubtitleOverrides,
                     topBannerVisible: isAbyssOrRevealing ? false : topBannerVisible,
                     orbAnchor: safePoint.anchor,
                     extraBottomOffsetPx:
@@ -2848,9 +2845,7 @@ export function SpiritOrbDock({
                     docTheme,
                     wallpaperTone,
                     backdropOccluded: effectiveBackdropOccluded,
-                    userCaption: effectiveUserCaption,
-                    assistantCaption: effectiveAssistantCaption,
-                    fallbackCaption: effectiveLiveCaption,
+                    ...controlledSubtitleOverrides,
                     topBannerVisible,
                     orbAnchor: safePoint.anchor,
                     usePortal: useSubtitlePortal,

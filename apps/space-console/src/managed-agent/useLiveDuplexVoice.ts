@@ -284,6 +284,158 @@ export class LiveOutputFrameBatcher {
   }
 }
 
+interface PendingTranscriptFlush {
+  turnTranscript: {
+    userText?: string;
+    assistantText?: string;
+    clearAssistantText: boolean;
+    updatedAt: number;
+  } | null;
+  userCaption: { text: string; isFinal: boolean } | null;
+  assistantCaption: { text: string; isFinal: boolean } | null;
+  finalizeAssistant: boolean;
+  lastCaptionSpeaker: 'user' | 'assistant' | null;
+}
+
+export class LiveTranscriptFrameBatcher {
+  private pending: PendingTranscriptFlush | null = null;
+  private rafId: number | null = null;
+  private readonly onFlush: (batch: PendingTranscriptFlush) => void;
+  private readonly scheduleFrame: ((cb: () => void) => number) | null;
+  private readonly cancelFrame: ((id: number) => void) | null;
+  private readonly hasCustomScheduler: boolean;
+
+  constructor(opts: {
+    onFlush: (batch: PendingTranscriptFlush) => void;
+    scheduleFrame?: ((cb: () => void) => number) | null;
+    cancelFrame?: ((id: number) => void) | null;
+  }) {
+    this.onFlush = opts.onFlush;
+    this.hasCustomScheduler = opts.scheduleFrame !== undefined;
+    this.scheduleFrame = opts.scheduleFrame ?? null;
+    this.cancelFrame = opts.cancelFrame ?? null;
+  }
+
+  private ensurePending(): PendingTranscriptFlush {
+    if (!this.pending) {
+      this.pending = {
+        turnTranscript: null,
+        userCaption: null,
+        assistantCaption: null,
+        finalizeAssistant: false,
+        lastCaptionSpeaker: null,
+      };
+    }
+    return this.pending;
+  }
+
+  private scheduleOrFlush(immediate: boolean): void {
+    if (immediate) {
+      this.flush();
+      return;
+    }
+    if (this.rafId !== null) {
+      return;
+    }
+    const scheduler = this.hasCustomScheduler
+      ? this.scheduleFrame
+      : typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function'
+        ? (cb: () => void) => window.requestAnimationFrame(() => cb())
+        : null;
+    if (!scheduler) {
+      this.flush();
+      return;
+    }
+    this.rafId = scheduler(() => {
+      this.rafId = null;
+      this.flush();
+    });
+  }
+
+  enqueueInput(update: {
+    userText?: string;
+    clearAssistantText?: boolean;
+    captionText?: string;
+    isFinal: boolean;
+    updatedAt: number;
+  }): void {
+    const p = this.ensurePending();
+    if (update.userText) {
+      const prevTt = p.turnTranscript;
+      p.turnTranscript = {
+        userText: update.userText,
+        assistantText: update.clearAssistantText ? undefined : prevTt?.assistantText,
+        clearAssistantText: Boolean(update.clearAssistantText || prevTt?.clearAssistantText),
+        updatedAt: update.updatedAt,
+      };
+    }
+    if (update.captionText) {
+      p.userCaption = { text: update.captionText, isFinal: update.isFinal };
+      p.lastCaptionSpeaker = 'user';
+    }
+    this.scheduleOrFlush(update.isFinal);
+  }
+
+  enqueueOutput(update: {
+    assistantText?: string;
+    captionText?: string;
+    isFinal: boolean;
+    updatedAt: number;
+  }): void {
+    const p = this.ensurePending();
+    if (update.assistantText) {
+      const prevTt = p.turnTranscript;
+      p.turnTranscript = {
+        userText: prevTt?.userText,
+        assistantText: update.assistantText,
+        clearAssistantText: false,
+        updatedAt: update.updatedAt,
+      };
+    }
+    if (update.captionText) {
+      p.assistantCaption = { text: update.captionText, isFinal: update.isFinal };
+      p.finalizeAssistant = false;
+      p.lastCaptionSpeaker = 'assistant';
+    } else if (update.isFinal) {
+      if (p.assistantCaption) {
+        p.assistantCaption = { ...p.assistantCaption, isFinal: true };
+      } else {
+        p.finalizeAssistant = true;
+      }
+    }
+    this.scheduleOrFlush(update.isFinal);
+  }
+
+  flush(): void {
+    if (this.rafId !== null) {
+      const id = this.rafId;
+      this.rafId = null;
+      if (this.hasCustomScheduler) {
+        this.cancelFrame?.(id);
+      } else if (typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(id);
+      }
+    }
+    if (!this.pending) return;
+    const batch = this.pending;
+    this.pending = null;
+    this.onFlush(batch);
+  }
+
+  cancel(): void {
+    if (this.rafId !== null) {
+      const id = this.rafId;
+      this.rafId = null;
+      if (this.hasCustomScheduler) {
+        this.cancelFrame?.(id);
+      } else if (typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(id);
+      }
+    }
+    this.pending = null;
+  }
+}
+
 export interface UseLiveDuplexVoiceResult {
   status: LiveVoiceStatus;
   active: boolean;
@@ -1059,6 +1211,51 @@ export function useLiveDuplexVoice(
     [scheduleAssistantFadeTimer],
   );
 
+  const transcriptBatcherRef = useRef<LiveTranscriptFrameBatcher | null>(null);
+  if (!transcriptBatcherRef.current) {
+    transcriptBatcherRef.current = new LiveTranscriptFrameBatcher({
+      onFlush: (batch) => {
+        if (!mountedRef.current) return;
+        if (batch.turnTranscript) {
+          const tt = batch.turnTranscript;
+          setTurnTranscript((prev) => ({
+            userText: tt.userText !== undefined ? tt.userText : (prev?.userText ?? ''),
+            assistantText:
+              tt.assistantText !== undefined
+                ? tt.assistantText
+                : tt.clearAssistantText
+                  ? ''
+                  : (prev?.assistantText ?? ''),
+            updatedAt: tt.updatedAt,
+          }));
+        }
+        const applyUser = () => {
+          if (batch.userCaption) {
+            updateUserCaption(batch.userCaption.text, batch.userCaption.isFinal);
+          }
+        };
+        const applyAssistant = () => {
+          if (batch.assistantCaption) {
+            updateAssistantCaption(
+              'assistant',
+              batch.assistantCaption.text,
+              batch.assistantCaption.isFinal,
+            );
+          } else if (batch.finalizeAssistant) {
+            finalizeAssistantCaption();
+          }
+        };
+        if (batch.lastCaptionSpeaker === 'user') {
+          applyAssistant();
+          applyUser();
+        } else {
+          applyUser();
+          applyAssistant();
+        }
+      },
+    });
+  }
+
   const handlePlaybackActiveTransition = useCallback(
     (isActive: boolean) => {
       if (!mountedRef.current) return;
@@ -1323,6 +1520,7 @@ export function useLiveDuplexVoice(
         meterRafRef.current = 0;
       }
       liveOutputBatcherRef.current?.cancel();
+      transcriptBatcherRef.current?.cancel();
       if (audioDiagRef.current.tickTimer) {
         clearTimeout(audioDiagRef.current.tickTimer);
         audioDiagRef.current.tickTimer = null;
@@ -1458,6 +1656,7 @@ export function useLiveDuplexVoice(
     if (!mountedRef.current) return;
     setStatus('idle');
     voiceLevelChannel.set(0);
+    transcriptBatcherRef.current?.cancel();
     setCaption(null);
     setUserCaption(null);
     setAssistantCaption(null);
@@ -1596,6 +1795,7 @@ export function useLiveDuplexVoice(
       }
       setError(null);
       setErrorCode(null);
+      transcriptBatcherRef.current?.cancel();
       setCaption(null);
       setUserCaption(null);
       setAssistantCaption(null);
@@ -2350,6 +2550,7 @@ export function useLiveDuplexVoice(
               }
             }
             const now = Date.now();
+            transcriptBatcherRef.current?.flush();
             if (now - lastBargeInAppliedAtRef.current >= 250) {
               lastBargeInAppliedAtRef.current = now;
               audioDiagRef.current.bargeInCount += 1;
@@ -2368,8 +2569,9 @@ export function useLiveDuplexVoice(
             const rawInput = typeof msg.text === 'string' ? msg.text : '';
             const isFinal = Boolean(msg.final);
             const cleanFull = normalizeLiveSpeechTranscript(rawInput);
+            let clearCompletedPrevAssistant = false;
             if (cleanFull) {
-              const clearCompletedPrevAssistant = assistantTurnFinalRef.current;
+              clearCompletedPrevAssistant = assistantTurnFinalRef.current;
               if (clearCompletedPrevAssistant) {
                 assistantTurnFinalRef.current = false;
                 assistantTranscriptStateRef.current = {
@@ -2378,16 +2580,18 @@ export function useLiveDuplexVoice(
                   turnFinal: false,
                 };
               }
-              const now = Date.now();
-              setTurnTranscript((prev) => ({
-                userText: cleanFull,
-                assistantText: clearCompletedPrevAssistant ? '' : (prev?.assistantText ?? ''),
-                updatedAt: now,
-              }));
             }
             const text = formatRollingLiveCaption(rawInput);
-            if (text) {
-              updateUserCaption(text, isFinal);
+            if (cleanFull || text) {
+              transcriptBatcherRef.current?.enqueueInput({
+                userText: cleanFull || undefined,
+                clearAssistantText: clearCompletedPrevAssistant,
+                captionText: text || undefined,
+                isFinal,
+                updatedAt: Date.now(),
+              });
+            } else if (isFinal) {
+              transcriptBatcherRef.current?.flush();
             }
             if (isFinal && cleanFull && bootstrapActiveRef.current) {
               const stripped = cleanFull.replace(/[\s\p{P}]/gu, '');
@@ -2415,20 +2619,15 @@ export function useLiveDuplexVoice(
               );
             assistantTranscriptStateRef.current = nextState;
             assistantTurnFinalRef.current = isFinal;
-            if (turnAssistantText) {
-              const now = Date.now();
-              setTurnTranscript((prev) => ({
-                userText: prev?.userText ?? '',
-                assistantText: turnAssistantText,
-                updatedAt: now,
-              }));
-            }
             // Keep full multi-sentence turn intact (900 display units ≈ ~500 CJK chars) so
             // LiveSubtitleOverlay rolls smoothly line-by-line instead of abruptly erasing earlier words.
-            if (captionText) {
-              updateAssistantCaption('assistant', captionText, isFinal);
-            } else if (isFinal) {
-              finalizeAssistantCaption();
+            if (turnAssistantText || captionText || isFinal) {
+              transcriptBatcherRef.current?.enqueueOutput({
+                assistantText: turnAssistantText || undefined,
+                captionText: captionText || undefined,
+                isFinal,
+                updatedAt: Date.now(),
+              });
             }
             if (isFinal && bootstrapActiveRef.current) {
               setBootstrapSignal((prev) => ({
@@ -2652,6 +2851,7 @@ export function useLiveDuplexVoice(
               typeof msg.summary === 'string' ? msg.summary : '',
             );
             if (summary) {
+              transcriptBatcherRef.current?.flush();
               updateAssistantCaption('milestone', summary, true);
             }
             return;
@@ -3032,6 +3232,7 @@ export function useLiveDuplexVoice(
               remoteSpeakingRef.current = false;
               handlePlaybackActiveTransition(false);
             }
+            transcriptBatcherRef.current?.flush();
             if (now - lastBargeInAppliedAtRef.current >= 250) {
               lastBargeInAppliedAtRef.current = now;
               audioDiagRef.current.bargeInCount += 1;

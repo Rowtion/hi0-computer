@@ -97,6 +97,8 @@ export function LiveSubtitleOverlay({
   const revealedRef = useRef(0);
   const lastStepAtRef = useRef(0);
   const rafIdRef = useRef(0);
+  const scrollRafIdRef = useRef(0);
+  const lastScrollMaxRef = useRef(0);
   const lastAnnouncedSubtitleRef = useRef('');
   const subtitleDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
@@ -116,6 +118,10 @@ export function LiveSubtitleOverlay({
       if (rafIdRef.current) {
         window.cancelAnimationFrame(rafIdRef.current);
         rafIdRef.current = 0;
+      }
+      if (scrollRafIdRef.current) {
+        window.cancelAnimationFrame(scrollRafIdRef.current);
+        scrollRafIdRef.current = 0;
       }
       if (subtitleDebounceRef.current !== null) {
         clearTimeout(subtitleDebounceRef.current);
@@ -283,29 +289,50 @@ export function LiveSubtitleOverlay({
   const renderVisibleCount = isSameSentence ? Math.min(revealState.count, prefixMatch) : 0;
   const renderEpoch = isSameSentence ? revealState.epoch : revealState.epoch + 1;
 
-  // Smoothly roll the 3-line subtitle viewport upward line-by-line as long utterances wrap,
-  // like macOS Live Captions / Chrome Live Caption — never abruptly deleting earlier sentences.
+  // Roll the 3-line subtitle viewport upward line-by-line as long utterances wrap,
+  // coalesced into a single animation-frame pass to avoid per-token layout thrashing.
   useEffect(() => {
     const vp = viewportRef.current;
     if (!vp) return;
     if (!displayText || renderVisibleCount === 0) {
+      if (scrollRafIdRef.current) {
+        window.cancelAnimationFrame(scrollRafIdRef.current);
+        scrollRafIdRef.current = 0;
+      }
       vp.scrollTop = 0;
+      lastScrollMaxRef.current = 0;
       setScrolledTopMask(false);
       return;
     }
-    const maxScroll = Math.max(0, vp.scrollHeight - vp.clientHeight);
-    if (maxScroll <= 2) {
-      if (vp.scrollTop !== 0) vp.scrollTop = 0;
-      setScrolledTopMask(false);
+    if (
+      scrollRafIdRef.current !== 0 ||
+      typeof window === 'undefined' ||
+      typeof window.requestAnimationFrame !== 'function'
+    ) {
       return;
     }
-    setScrolledTopMask(true);
-    if (typeof vp.scrollTo === 'function' && isBrowserMotion) {
-      vp.scrollTo({ top: maxScroll, behavior: 'smooth' });
-    } else {
-      vp.scrollTop = maxScroll;
-    }
-  }, [displayText, renderVisibleCount, renderEpoch, isBrowserMotion]);
+    scrollRafIdRef.current = window.requestAnimationFrame(() => {
+      scrollRafIdRef.current = 0;
+      const currentVp = viewportRef.current;
+      if (!currentVp) return;
+      const maxScroll = Math.max(0, currentVp.scrollHeight - currentVp.clientHeight);
+      if (maxScroll <= 2) {
+        if (currentVp.scrollTop !== 0) currentVp.scrollTop = 0;
+        lastScrollMaxRef.current = 0;
+        setScrolledTopMask(false);
+        return;
+      }
+      setScrolledTopMask(true);
+      if (
+        Math.abs(currentVp.scrollTop - maxScroll) <= 1 &&
+        lastScrollMaxRef.current === maxScroll
+      ) {
+        return;
+      }
+      lastScrollMaxRef.current = maxScroll;
+      currentVp.scrollTop = maxScroll;
+    });
+  }, [displayText, renderVisibleCount, renderEpoch]);
 
   if (!aiTrack || !displayText) {
     return null;

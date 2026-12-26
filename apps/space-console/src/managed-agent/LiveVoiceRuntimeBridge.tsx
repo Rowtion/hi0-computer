@@ -21,9 +21,7 @@ export interface LiveVoiceRuntimeState {
   active: boolean;
   status: LiveVoiceStatus;
   voiceLevelChannel: LiveVoiceLevelChannel;
-  caption: LiveVoiceCaption | null;
-  userCaption: LiveVoiceCaption | null;
-  assistantCaption: LiveVoiceCaption | null;
+  hasAssistantCaption: boolean;
   error: string | null;
   errorCode: string | null;
   playbackBlocked: boolean;
@@ -64,7 +62,14 @@ export interface LiveVoiceRuntimeBridgeProps {
   onReady: (controller: LiveVoiceRuntimeController) => void;
   visible: boolean;
   ambientProps: LiveVoiceAmbientOverlayProps;
-  subtitleProps: LiveSubtitleOverlayProps;
+  subtitleProps: Omit<
+    LiveSubtitleOverlayProps,
+    'userCaption' | 'assistantCaption' | 'fallbackCaption'
+  > & {
+    userCaption?: LiveVoiceCaption | null;
+    assistantCaption?: LiveVoiceCaption | null;
+    fallbackCaption?: LiveVoiceCaption | null;
+  };
 }
 
 export function LiveVoiceRuntimeBridge({
@@ -117,14 +122,14 @@ export function LiveVoiceRuntimeBridge({
     };
   }, [controllerRef]);
 
+  const hasAssistantCaption = Boolean(liveVoice.assistantCaption?.text);
+
   useEffect(() => {
     onStateChangeRef.current({
       active: liveVoice.active,
       status: liveVoice.status,
       voiceLevelChannel: liveVoice.voiceLevelChannel,
-      caption: liveVoice.caption,
-      userCaption: liveVoice.userCaption,
-      assistantCaption: liveVoice.assistantCaption,
+      hasAssistantCaption,
       error: liveVoice.error,
       errorCode: liveVoice.errorCode,
       playbackBlocked: liveVoice.playbackBlocked,
@@ -137,9 +142,7 @@ export function LiveVoiceRuntimeBridge({
     liveVoice.active,
     liveVoice.status,
     liveVoice.voiceLevelChannel,
-    liveVoice.caption,
-    liveVoice.userCaption,
-    liveVoice.assistantCaption,
+    hasAssistantCaption,
     liveVoice.error,
     liveVoice.errorCode,
     liveVoice.playbackBlocked,
@@ -149,15 +152,29 @@ export function LiveVoiceRuntimeBridge({
     liveVoice.bootstrapSignal,
   ]);
 
+  const resolvedSubtitleProps: LiveSubtitleOverlayProps = {
+    ...subtitleProps,
+    userCaption:
+      subtitleProps.userCaption !== undefined ? subtitleProps.userCaption : liveVoice.userCaption,
+    assistantCaption:
+      subtitleProps.assistantCaption !== undefined
+        ? subtitleProps.assistantCaption
+        : liveVoice.assistantCaption,
+    fallbackCaption:
+      subtitleProps.fallbackCaption !== undefined
+        ? subtitleProps.fallbackCaption
+        : liveVoice.caption,
+  };
+
   if (!visible) {
-    if (!subtitleProps.active) return null;
-    return <LiveSubtitleOverlay {...subtitleProps} />;
+    if (!resolvedSubtitleProps.active) return null;
+    return <LiveSubtitleOverlay {...resolvedSubtitleProps} />;
   }
 
   return (
     <>
       <LiveVoiceAmbientOverlay {...ambientProps} />
-      <LiveSubtitleOverlay {...subtitleProps} />
+      <LiveSubtitleOverlay {...resolvedSubtitleProps} />
     </>
   );
 }
