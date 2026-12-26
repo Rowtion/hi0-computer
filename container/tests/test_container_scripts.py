@@ -15,6 +15,7 @@ if CONTAINER_DIR not in sys.path:
 from hi0_guest import boot_setup
 
 CONTAINERFILE = os.path.join(CONTAINER_DIR, "Containerfile")
+DPKG_HI0_WLAND = os.path.join(CONTAINER_DIR, "configs", "dpkg-hi0-wland")
 ENTRYPOINT_SH = os.path.join(CONTAINER_DIR, "entrypoint.sh")
 BOOT_SETUP_PY = os.path.join(CONTAINER_DIR, "hi0_guest", "boot_setup.py")
 FIREWALL_SH = os.path.join(CONTAINER_DIR, "firewall.sh")
@@ -855,6 +856,28 @@ class TestContainerScriptsHardening(unittest.TestCase):
                 (os.path.join(src_dir, "settings.ini"), 1000, 1000),
                 chowned,
             )
+
+    def test_noto_serif_cjk_excluded_for_arm64_and_amd64(self) -> None:
+        exclude_rule = "path-exclude /usr/share/fonts/opentype/noto/NotoSerifCJK-*.ttc"
+        with open(DPKG_HI0_WLAND, encoding="utf-8") as f:
+            dpkg_cfg = f.read()
+        self.assertIn(exclude_rule, dpkg_cfg.splitlines())
+
+        with open(CONTAINERFILE, encoding="utf-8") as f:
+            containerfile = f.read()
+        amd64_block_match = re.search(
+            r'if \[\[ "\$arch" == "amd64" \|\| "\$arch" == "x86_64" \]\]; then(.*?)fi;',
+            containerfile,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(amd64_block_match)
+        assert amd64_block_match is not None
+        self.assertIn(exclude_rule, amd64_block_match.group(1))
+        self.assertRegex(containerfile, r"(?m)^\s+fonts-noto-cjk\s*\\?$")
+        self.assertRegex(
+            containerfile,
+            r"rm -rf /var/lib/apt/lists/\*\s+/etc/dpkg/dpkg\.cfg\.d/hi0-wland",
+        )
 
 
 if __name__ == "__main__":

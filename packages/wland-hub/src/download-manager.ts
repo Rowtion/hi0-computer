@@ -6,7 +6,7 @@ import fs, {
   renameSync,
   statSync,
 } from 'node:fs';
-import fsPromises, { open as fsOpen, writeFile as fsWriteFile } from 'node:fs/promises';
+import fsPromises, { writeFile as fsWriteFile } from 'node:fs/promises';
 import { isIP } from 'node:net';
 import { dirname } from 'node:path';
 import { Readable } from 'node:stream';
@@ -17,6 +17,31 @@ const CLEANUP_RETRY_DELAYS_MS = [25, 50, 100, 150];
 const DEFAULT_MAX_REDIRECTS = 5;
 const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
 const CROSS_ORIGIN_SAFE_HEADERS = new Set(['range', 'accept']);
+const PARALLEL_FALLBACK_WRITE_BUFFER_BYTES = 2 * 1024 * 1024;
+
+async function writeAllAt(
+  fh: fsPromises.FileHandle,
+  buffer: Uint8Array,
+  offset: number,
+  length: number,
+  position: number,
+): Promise<void> {
+  let totalWritten = 0;
+  while (totalWritten < length) {
+    const { bytesWritten } = await fh.write(
+      buffer,
+      offset + totalWritten,
+      length - totalWritten,
+      position + totalWritten,
+    );
+    if (bytesWritten <= 0) {
+      throw new Error(
+        `Short write at offset ${position + totalWritten} (${totalWritten}/${length} bytes written)`,
+      );
+    }
+    totalWritten += bytesWritten;
+  }
+}
 
 class RedirectValidationError extends Error {
   constructor(message: string) {
@@ -778,7 +803,7 @@ export async function downloadParallelRanges(
     completedSet.size > 0 &&
     existsSync(options.destPath) &&
     statSync(options.destPath).size === totalBytes;
-  const fh = await fsOpen(options.destPath, openExisting ? 'r+' : 'w+');
+  const fh = await fsPromises.open(options.destPath, openExisting ? 'r+' : 'w+');
 
   // Compute SHA-256 inline strictly in chunk-index order for fresh non-resumed downloads.
   // Resumed downloads omit sha256 so callers verify the full file from disk.
@@ -955,7 +980,11 @@ export async function downloadParallelRanges(
             throw new Error(`Range HTTP ${res.status}`);
           }
           const reader = (res.body as ReadableStream<Uint8Array>).getReader();
-          let offset = start;
+          const writeBuf = chunkBuffer
+            ? null
+            : Buffer.allocUnsafe(Math.min(expectedLen, PARALLEL_FALLBACK_WRITE_BUFFER_BYTES));
+          let writeBufLen = 0;
+          let fileOffset = start;
           let written = 0;
           try {
             for (;;) {
@@ -963,17 +992,35 @@ export async function downloadParallelRanges(
               if (done) break;
               if (!value || value.byteLength === 0) continue;
               resetChunkStallTimer(`Range chunk ${chunkIdx} stalled`);
-              await fh.write(value, 0, value.byteLength, offset);
+              if (written + value.byteLength > expectedLen) {
+                throw new Error(
+                  `Oversized chunk length (${written + value.byteLength}/${expectedLen})`,
+                );
+              }
               if (chunkBuffer) {
-                if (written + value.byteLength <= expectedLen) {
-                  chunkBuffer.set(value, written);
-                } else {
-                  bufferedBytes -= reservedBytes;
-                  reservedBytes = 0;
-                  chunkBuffer = null;
+                chunkBuffer.set(value, written);
+              } else {
+                let srcOffset = 0;
+                while (srcOffset < value.byteLength) {
+                  const remainingInValue = value.byteLength - srcOffset;
+                  const freeSpace = writeBuf!.byteLength - writeBufLen;
+                  if (writeBufLen === 0 && remainingInValue >= writeBuf!.byteLength) {
+                    await writeAllAt(fh, value, srcOffset, remainingInValue, fileOffset);
+                    fileOffset += remainingInValue;
+                    srcOffset += remainingInValue;
+                  } else {
+                    const toCopy = Math.min(remainingInValue, freeSpace);
+                    writeBuf!.set(value.subarray(srcOffset, srcOffset + toCopy), writeBufLen);
+                    writeBufLen += toCopy;
+                    srcOffset += toCopy;
+                    if (writeBufLen >= writeBuf!.byteLength) {
+                      await writeAllAt(fh, writeBuf!, 0, writeBufLen, fileOffset);
+                      fileOffset += writeBufLen;
+                      writeBufLen = 0;
+                    }
+                  }
                 }
               }
-              offset += value.byteLength;
               written += value.byteLength;
               inFlightBytes.set(chunkIdx, written);
               emitProgress();
@@ -987,6 +1034,13 @@ export async function downloadParallelRanges(
           }
           if (written !== expectedLen) {
             throw new Error(`Incomplete chunk length (${written}/${expectedLen})`);
+          }
+          if (chunkBuffer) {
+            await writeAllAt(fh, chunkBuffer, 0, expectedLen, start);
+          } else if (writeBufLen > 0) {
+            await writeAllAt(fh, writeBuf!, 0, writeBufLen, fileOffset);
+            fileOffset += writeBufLen;
+            writeBufLen = 0;
           }
           inFlightBytes.delete(chunkIdx);
           completedSet.add(chunkIdx);

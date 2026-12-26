@@ -20,6 +20,7 @@ RUN set -euo pipefail; \
     if [[ "$arch" == "amd64" || "$arch" == "x86_64" ]]; then \
       printf '%s\n' \
         'path-exclude /usr/share/icons/Adwaita/cursors/*' \
+        'path-exclude /usr/share/fonts/opentype/noto/NotoSerifCJK-*.ttc' \
         > /etc/dpkg/dpkg.cfg.d/hi0-wland; \
       gpu_pkgs=(libgl1-mesa-dri libegl-mesa0 libglx-mesa0); \
     fi; \
