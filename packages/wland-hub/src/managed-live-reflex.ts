@@ -469,6 +469,92 @@ function isCdpTimeoutError(message: string | undefined): boolean {
   return typeof message === 'string' && /timed?\s*out|aborted|timeout/i.test(message);
 }
 
+function isStaleCdpTargetError(message: string | undefined): boolean {
+  if (typeof message !== 'string' || !message) return false;
+  return /no target with given id|target.*(?:not found|closed|destroyed)|session.*not found|browser tab .* not found|not attached/i.test(
+    message,
+  );
+}
+
+function normalizeDesktopClickCoords(
+  rawX: number,
+  rawY: number,
+  viewportW: number,
+  viewportH: number,
+): { x: number; y: number } {
+  let x = rawX;
+  let y = rawY;
+  // Normalize [0..1] ratio or out-of-viewport [0..1000] normalized coordinates to CSS pixels
+  if (x > 0 && x <= 1 && y > 0 && y <= 1) {
+    x *= viewportW;
+    y *= viewportH;
+  } else if ((x > viewportW || y > viewportH) && x <= 1000 && y <= 1000) {
+    x = (x / 1000) * viewportW;
+    y = (y / 1000) * viewportH;
+  }
+  return {
+    x: Math.max(0, Math.min(viewportW - 1, Math.round(x))),
+    y: Math.max(0, Math.min(viewportH - 1, Math.round(y))),
+  };
+}
+
+function buildDesktopClickPrecheckExpr(rawX: number, rawY: number): string {
+  return `(() => {
+    const probe = ${PROBE_INTERACTIVE_STATE_EXPR};
+    const vw = (probe && probe.viewportW) || 1280;
+    const vh = (probe && probe.viewportH) || 800;
+    let x = ${JSON.stringify(rawX)};
+    let y = ${JSON.stringify(rawY)};
+    if (x > 0 && x <= 1 && y > 0 && y <= 1) {
+      x *= vw;
+      y *= vh;
+    } else if ((x > vw || y > vh) && x <= 1000 && y <= 1000) {
+      x = (x / 1000) * vw;
+      y = (y / 1000) * vh;
+    }
+    x = Math.max(0, Math.min(vw - 1, Math.round(x)));
+    y = Math.max(0, Math.min(vh - 1, Math.round(y)));
+    const el = document.elementFromPoint(x, y);
+    let hitInfo = null;
+    if (el) {
+      const interactive = typeof el.closest === 'function'
+        ? (el.closest('button, a, [role="button"], input[type="submit"], input[type="button"]') || el)
+        : el;
+      const txt = String(
+        interactive.innerText ||
+        interactive.textContent ||
+        interactive.getAttribute('aria-label') ||
+        interactive.getAttribute('value') ||
+        ''
+      ).replace(/\\s+/g, ' ').trim().slice(0, 120);
+      hitInfo = { tag: interactive.tagName.toLowerCase(), text: txt };
+    }
+    return { probe, hitInfo, x, y };
+  })()`;
+}
+
+function buildDesktopTypePrecheckExpr(): string {
+  return `(() => {
+    const probe = ${PROBE_INTERACTIVE_STATE_EXPR};
+    const secretField = ${buildDetectDomSecretFieldExpr()};
+    return { probe, secretField };
+  })()`;
+}
+
+function buildDesktopKeyPrecheckExpr(): string {
+  return `(() => {
+    const probe = ${PROBE_INTERACTIVE_STATE_EXPR};
+    if (typeof window.focus === 'function') window.focus();
+    const a = document.activeElement;
+    if (!a || a === document.documentElement) {
+      const c = document.querySelector('canvas, [tabindex]');
+      if (c && typeof c.focus === 'function') c.focus({ preventScroll: true });
+      else if (document.body && typeof document.body.focus === 'function') document.body.focus({ preventScroll: true });
+    }
+    return { probe, focused: true };
+  })()`;
+}
+
 async function evalCdpJsonWithTimeout<T = unknown>(
   cdpCommand: <R = unknown>(
     method: string,
@@ -1211,6 +1297,145 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
       ...(lastRes.error ? { error: lastRes.error } : {}),
     };
   };
+  const resolveActiveTargetId = async (
+    getActiveTabId: () => string | null | undefined,
+    cdpTargets: (options?: CdpCallOptions) => Promise<CdpTarget[]>,
+    options?: { forceRefresh?: boolean; staleTargetId?: string },
+  ): Promise<
+    | { ok: true; targetId: string | undefined; fromCache: boolean }
+    | { ok: false; timedOut: boolean; error: string }
+  > => {
+    const rawActive = getActiveTabId();
+    const cleanActive = typeof rawActive === 'string' ? rawActive.trim() : '';
+    if (!options?.forceRefresh && cleanActive) {
+      return { ok: true, targetId: cleanActive, fromCache: true };
+    }
+    const targetsRes = await runCdpTargets(cdpTargets);
+    if (!targetsRes.ok && targetsRes.timedOut) {
+      return targetsRes;
+    }
+    const targets = targetsRes.ok ? targetsRes.targets : [];
+    const preferredActive =
+      cleanActive && cleanActive !== options?.staleTargetId ? cleanActive : null;
+    const targetId = pickActiveOrPrimaryPageTarget(targets, preferredActive)?.targetId;
+    return { ok: true, targetId, fromCache: false };
+  };
+
+  const runWithTargetRetry = async (
+    backend: {
+      getActiveTabId: () => string | null | undefined;
+      cdpTargets: (options?: CdpCallOptions) => Promise<CdpTarget[]>;
+      cdpCommand: <T = unknown>(
+        method: string,
+        params?: Record<string, unknown>,
+        targetId?: string,
+        options?: CdpCallOptions,
+      ) => Promise<CdpCommandResult<T>>;
+      cdpBatch?: (
+        commands: readonly CdpBatchCommand[],
+        targetId?: string,
+        options?: CdpCallOptions,
+      ) => Promise<CdpBatchResult>;
+    },
+    onTargetTimeout: (error: string) => Record<string, unknown>,
+    execute: (ctx: {
+      targetId: string | undefined;
+      fromCache: boolean;
+      hasStaleTargetError: () => boolean;
+      cdpCommand: <T = unknown>(
+        method: string,
+        params?: Record<string, unknown>,
+        targetId?: string,
+        options?: CdpCallOptions,
+      ) => Promise<CdpCommandResult<T>>;
+      batchTarget: {
+        cdpCommand: <T = unknown>(
+          method: string,
+          params?: Record<string, unknown>,
+          targetId?: string,
+          options?: CdpCallOptions,
+        ) => Promise<CdpCommandResult<T>>;
+        cdpBatch?: (
+          commands: readonly CdpBatchCommand[],
+          targetId?: string,
+          options?: CdpCallOptions,
+        ) => Promise<CdpBatchResult>;
+      };
+    }) => Promise<Record<string, unknown>>,
+  ): Promise<Record<string, unknown>> => {
+    let staleTargetId: string | undefined;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const resolved = await resolveActiveTargetId(
+        backend.getActiveTabId,
+        backend.cdpTargets,
+        attempt > 0 ? { forceRefresh: true, staleTargetId } : undefined,
+      );
+      if (!resolved.ok) {
+        return onTargetTimeout(resolved.error);
+      }
+      let sawStaleTargetError = false;
+      const monitoredCdpCommand = async <T = unknown>(
+        method: string,
+        params?: Record<string, unknown>,
+        tid?: string,
+        opts?: CdpCallOptions,
+      ): Promise<CdpCommandResult<T>> => {
+        try {
+          const res = await backend.cdpCommand<T>(method, params, tid, opts);
+          if (!res.ok && isStaleCdpTargetError(res.error)) {
+            sawStaleTargetError = true;
+          }
+          return res;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (isStaleCdpTargetError(msg)) {
+            sawStaleTargetError = true;
+          }
+          throw err;
+        }
+      };
+      const monitoredCdpBatch =
+        typeof backend.cdpBatch === 'function'
+          ? async (
+              commands: readonly CdpBatchCommand[],
+              tid?: string,
+              opts?: CdpCallOptions,
+            ): Promise<CdpBatchResult> => {
+              try {
+                const res = await backend.cdpBatch!(commands, tid, opts);
+                if (!res.ok && isStaleCdpTargetError(res.error)) {
+                  sawStaleTargetError = true;
+                }
+                return res;
+              } catch (err) {
+                const msg = err instanceof Error ? err.message : String(err);
+                if (isStaleCdpTargetError(msg)) {
+                  sawStaleTargetError = true;
+                }
+                throw err;
+              }
+            }
+          : undefined;
+      const batchTarget = {
+        cdpCommand: monitoredCdpCommand,
+        ...(monitoredCdpBatch ? { cdpBatch: monitoredCdpBatch } : {}),
+      };
+      const result = await execute({
+        targetId: resolved.targetId,
+        fromCache: resolved.fromCache,
+        hasStaleTargetError: () => sawStaleTargetError,
+        cdpCommand: monitoredCdpCommand,
+        batchTarget,
+      });
+      if (attempt === 0 && resolved.fromCache && sawStaleTargetError && result.ok === false) {
+        staleTargetId = resolved.targetId;
+        continue;
+      }
+      return result;
+    }
+    return { ok: false, error: 'cdp_target_retry_exhausted' };
+  };
+
   const evalCdpJson = <T = unknown>(
     cdpCommand: <R = unknown>(
       method: string,
@@ -2150,403 +2375,412 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
         };
       }
 
-      const targetsRes = await runCdpTargets(cdpBackend.cdpTargets);
-      if (!targetsRes.ok && targetsRes.timedOut) {
-        return {
+      return runWithTargetRetry(
+        cdpBackend,
+        (error) => ({
           ok: false,
           actionSeq,
           action: input.action,
-          error: redactSecretText(targetsRes.error),
+          error: redactSecretText(error),
           elapsedMs: Date.now() - startedAt,
-        };
-      }
-      const targets = targetsRes.ok ? targetsRes.targets : [];
-      const targetId = pickActiveOrPrimaryPageTarget(
-        targets,
-        cdpBackend.getActiveTabId(),
-      )?.targetId;
-
-      if (input.action === 'read_page') {
-        const [raw, interactive] = await Promise.all([
-          evalCdpJson<RawDomPageSummary>(
-            cdpBackend.cdpCommand,
-            READ_PAGE_SUMMARY_EXPR,
-            targetId,
-          ),
-          probeInteractivePage(cdpBackend.cdpCommand, targetId),
-        ]);
-        if (!raw) {
-          return {
-            ok: false,
-            actionSeq,
-            action: 'read_page',
-            error: 'no_active_page',
-            elapsedMs: Date.now() - startedAt,
-          };
-        }
-        const clean = sanitizeCompactPageSummary(raw);
-        const grounded = formatGroundedProbeFields(null, interactive);
-        delete grounded.uiChanged;
-        return {
-          ok: true,
-          actionSeq,
-          action: 'read_page',
-          elapsedMs: Date.now() - startedAt,
-          url: clean.url,
-          title: clean.title,
-          headings: clean.headings,
-          topItems: clean.topItems,
-          ...(clean.textPreview ? { textPreview: clean.textPreview } : {}),
-          ...grounded,
-        };
-      }
-
-      if (input.action === 'scroll') {
-        const dir = input.direction === 'up' ? 'up' : 'down';
-        const mag = Math.max(40, Math.min(4_000, Math.round(input.amount || 560)));
-        const delta = dir === 'up' ? -mag : mag;
-        const scrollExpr = `(() => {
-          const prevScrollY = Math.round(window.scrollY || 0);
-          window.scrollBy({ top: ${delta}, behavior: 'instant' });
-          const scrollY = Math.round(window.scrollY || 0);
-          return {
-            url: location.href || '',
-            title: String(document.title || '').replace(/\\s+/g, ' ').trim().slice(0, 160),
-            prevScrollY,
-            scrollY,
-            maxScrollY: Math.max(0, Math.round((document.documentElement?.scrollHeight || 0) - window.innerHeight)),
-          };
-        })()`;
-        const scrolled = await evalCdpJson<{
-          url: string;
-          title: string;
-          prevScrollY?: number;
-          scrollY: number;
-          maxScrollY: number;
-        }>(cdpBackend.cdpCommand, scrollExpr, targetId);
-        void notifyVisualMutation();
-        if (!scrolled) {
-          return {
-            ok: false,
-            actionSeq,
-            action: 'scroll',
-            error: 'scroll_eval_failed',
-            elapsedMs: Date.now() - startedAt,
-          };
-        }
-        const uiChanged =
-          typeof scrolled.prevScrollY === 'number'
-            ? scrolled.scrollY !== scrolled.prevScrollY
-            : true;
-        return {
-          ok: true,
-          actionSeq,
-          action: 'scroll',
-          direction: dir,
-          scrollY: scrolled.scrollY,
-          maxScrollY: scrolled.maxScrollY,
-          uiChanged,
-          url: redactSecretText(scrolled.url).slice(0, 320),
-          title: redactSecretText(scrolled.title).slice(0, 160),
-          elapsedMs: Date.now() - startedAt,
-        };
-      }
-
-      if (input.action === 'click_text') {
-        const query = (input.text ?? '').trim();
-        if (!query) {
-          return {
-            ok: false,
-            actionSeq,
-            action: 'click_text',
-            error: 'missing_text',
-            elapsedMs: Date.now() - startedAt,
-          };
-        }
-
-        const beforeProbe = await probeInteractivePage(cdpBackend.cdpCommand, targetId);
-        void runCdpCommand(cdpBackend.cdpCommand, 'Page.bringToFront', {}, targetId);
-
-        const resolveExpr = `((needleRaw) => {
-          const needle = String(needleRaw || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-          if (!needle) return { found: false };
-          const isVisible = (el) => {
-            if (!el || typeof el.getBoundingClientRect !== 'function') return false;
-            const r = el.getBoundingClientRect();
-            if (r.width < 2 || r.height < 2) return false;
-            const st = window.getComputedStyle(el);
-            return st.visibility !== 'hidden' && st.display !== 'none' && Number(st.opacity || '1') > 0.04;
-          };
-          const primarySelector = 'a, button, [role="button"], [role="link"], input[type="submit"], input[type="button"], summary';
-          const candidates = Array.from(document.querySelectorAll(primarySelector));
-          for (const el of document.querySelectorAll('div, span, label')) {
-            if (el.children.length > 2 || !isVisible(el)) continue;
-            if (window.getComputedStyle(el).cursor === 'pointer') {
-              candidates.push(el);
+        }),
+        async ({ targetId, fromCache, hasStaleTargetError, cdpCommand, batchTarget }) => {
+          if (input.action === 'read_page') {
+            const [raw, interactive] = await Promise.all([
+              evalCdpJson<RawDomPageSummary>(cdpCommand, READ_PAGE_SUMMARY_EXPR, targetId),
+              probeInteractivePage(cdpCommand, targetId),
+            ]);
+            if (!raw) {
+              return {
+                ok: false,
+                actionSeq,
+                action: 'read_page',
+                error: 'no_active_page',
+                elapsedMs: Date.now() - startedAt,
+              };
             }
-          }
-          let best = null;
-          let bestScore = 999;
-          let bestLabel = '';
-          for (const el of candidates) {
-            if (!isVisible(el)) continue;
-            const rawLabel =
-              el.innerText ||
-              el.textContent ||
-              el.getAttribute('aria-label') ||
-              el.getAttribute('value') ||
-              '';
-            const label = String(rawLabel).replace(/\\s+/g, ' ').trim();
-            if (!label || label.length > 140) continue;
-            const lower = label.toLowerCase();
-            let rank = 99;
-            if (lower === needle) rank = 0;
-            else if (lower.startsWith(needle)) rank = 2;
-            else if (lower.includes(needle)) rank = 4;
-            if (rank >= 99) continue;
-            const inDialog = Boolean(el.closest('dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]'));
-            const score = rank - (inDialog ? 1 : 0);
-            if (score < bestScore) {
-              best = el;
-              bestScore = score;
-              bestLabel = label;
-              if (score <= -1) break;
-            }
-          }
-          if (!best) return { found: false };
-          best.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
-          const rect = best.getBoundingClientRect();
-          const cx = Math.round(rect.left + rect.width / 2);
-          const cy = Math.round(rect.top + rect.height / 2);
-          return {
-            found: true,
-            matchedText: bestLabel.slice(0, 160),
-            prevUrl: location.href || '',
-            cx,
-            cy,
-          };
-        })(${JSON.stringify(query)})`;
-
-        const resolvedTarget = await evalCdpJson<{
-          found: boolean;
-          matchedText?: string;
-          prevUrl?: string;
-          cx?: number;
-          cy?: number;
-        }>(cdpBackend.cdpCommand, resolveExpr, targetId);
-
-        if (!resolvedTarget?.found) {
-          const grounded = formatGroundedProbeFields(null, beforeProbe);
-          delete grounded.uiChanged;
-          return {
-            ok: false,
-            actionSeq,
-            action: 'click_text',
-            error: 'target_text_not_found',
-            elapsedMs: Date.now() - startedAt,
-            ...grounded,
-          };
-        }
-
-        const matchedLabel = resolvedTarget.matchedText ?? query;
-        const commitment =
-          input.confirm === true ? null : classifyIrreversibleControlCommitment(matchedLabel);
-        if (commitment) {
-          return {
-            ok: false,
-            actionSeq,
-            action: 'click_text',
-            error: 'confirmation_required',
-            confirmationRequired: true,
-            commitmentKind: commitment.kind,
-            targetControl: redactSecretText(matchedLabel).slice(0, 140),
-            consequence: commitment.consequence,
-            elapsedMs: Date.now() - startedAt,
-          };
-        }
-
-        await evalCdpJson(
-          cdpBackend.cdpCommand,
-          `((pt) => {
-            const el = document.elementFromPoint(pt.x, pt.y);
-            if (el && typeof el.click === 'function') el.click();
-            return true;
-          })(${JSON.stringify({ x: resolvedTarget.cx ?? 0, y: resolvedTarget.cy ?? 0 })})`,
-          targetId,
-        );
-        const clicked = {
-          found: true,
-          clickedText: matchedLabel,
-          prevUrl: resolvedTarget.prevUrl,
-          cx: resolvedTarget.cx,
-          cy: resolvedTarget.cy,
-        };
-
-        if (beforeProbe && settleDelayMs > 0) {
-          await sleep(settleDelayMs);
-        }
-
-        let afterProbe = beforeProbe
-          ? await probeInteractivePage(cdpBackend.cdpCommand, targetId)
-          : null;
-
-        // If synthetic `.click()` did not change UI (e.g. React/Canvas PointerEvent handler),
-        // dispatch real CDP mouse press/release at `(cx, cy)` and re-probe!
-        if (
-          beforeProbe &&
-          afterProbe &&
-          beforeProbe.stateSig === afterProbe.stateSig &&
-          typeof clicked.cx === 'number' &&
-          typeof clicked.cy === 'number'
-        ) {
-          const fallbackClick = await dispatchCdpBatch(
-            cdpBackend,
-            [
-              {
-                method: 'Input.dispatchMouseEvent',
-                params: { type: 'mouseMoved', x: clicked.cx, y: clicked.cy },
-              },
-              {
-                method: 'Input.dispatchMouseEvent',
-                params: {
-                  type: 'mousePressed',
-                  x: clicked.cx,
-                  y: clicked.cy,
-                  button: 'left',
-                  clickCount: 1,
-                },
-              },
-              {
-                method: 'Input.dispatchMouseEvent',
-                params: {
-                  type: 'mouseReleased',
-                  x: clicked.cx,
-                  y: clicked.cy,
-                  button: 'left',
-                  clickCount: 1,
-                },
-              },
-            ],
-            targetId,
-          );
-          if (!fallbackClick.ok && isCdpTimeoutError(fallbackClick.error)) {
+            const clean = sanitizeCompactPageSummary(raw);
+            const grounded = formatGroundedProbeFields(null, interactive);
+            delete grounded.uiChanged;
             return {
-              ok: false,
+              ok: true,
               actionSeq,
-              action: 'click_text',
-              error: redactSecretText(fallbackClick.error ?? 'cdp_timeout'),
+              action: 'read_page',
+              elapsedMs: Date.now() - startedAt,
+              url: clean.url,
+              title: clean.title,
+              headings: clean.headings,
+              topItems: clean.topItems,
+              ...(clean.textPreview ? { textPreview: clean.textPreview } : {}),
+              ...grounded,
+            };
+          }
+
+          if (input.action === 'scroll') {
+            const dir = input.direction === 'up' ? 'up' : 'down';
+            const mag = Math.max(40, Math.min(4_000, Math.round(input.amount || 560)));
+            const delta = dir === 'up' ? -mag : mag;
+            const scrollExpr = `(() => {
+              const prevScrollY = Math.round(window.scrollY || 0);
+              window.scrollBy({ top: ${delta}, behavior: 'instant' });
+              const scrollY = Math.round(window.scrollY || 0);
+              return {
+                url: location.href || '',
+                title: String(document.title || '').replace(/\\s+/g, ' ').trim().slice(0, 160),
+                prevScrollY,
+                scrollY,
+                maxScrollY: Math.max(0, Math.round((document.documentElement?.scrollHeight || 0) - window.innerHeight)),
+              };
+            })()`;
+            const scrolled = await evalCdpJson<{
+              url: string;
+              title: string;
+              prevScrollY?: number;
+              scrollY: number;
+              maxScrollY: number;
+            }>(cdpCommand, scrollExpr, targetId);
+            if (!scrolled) {
+              if (!fromCache || !hasStaleTargetError()) {
+                void notifyVisualMutation();
+              }
+              return {
+                ok: false,
+                actionSeq,
+                action: 'scroll',
+                error: 'scroll_eval_failed',
+                elapsedMs: Date.now() - startedAt,
+              };
+            }
+            void notifyVisualMutation();
+            const uiChanged =
+              typeof scrolled.prevScrollY === 'number'
+                ? scrolled.scrollY !== scrolled.prevScrollY
+                : true;
+            return {
+              ok: true,
+              actionSeq,
+              action: 'scroll',
+              direction: dir,
+              scrollY: scrolled.scrollY,
+              maxScrollY: scrolled.maxScrollY,
+              uiChanged,
+              url: redactSecretText(scrolled.url).slice(0, 320),
+              title: redactSecretText(scrolled.title).slice(0, 160),
               elapsedMs: Date.now() - startedAt,
             };
           }
-          if (settleDelayMs > 0) {
-            await sleep(settleDelayMs);
-          }
-          afterProbe = await probeInteractivePage(cdpBackend.cdpCommand, targetId);
-        }
 
-        // Wait up to 320ms total if navigation is in progress
-        let finalUrl = afterProbe?.url || clicked.prevUrl || '';
-        let finalTitle = afterProbe?.title || '';
-        const deadline = startedAt + 360;
-        while (Date.now() < deadline) {
-          const probe = await evalCdpJson<{ readyState: string; url: string; title: string }>(
-            cdpBackend.cdpCommand,
-            `({ readyState: document.readyState || 'complete', url: location.href || '', title: String(document.title || '').replace(/\\s+/g, ' ').trim().slice(0, 180) })`,
-            targetId,
-          );
-          if (probe) {
-            finalUrl = probe.url || finalUrl;
-            finalTitle = probe.title || finalTitle;
-            if (
-              probe.readyState !== 'loading' &&
-              (finalUrl !== clicked.prevUrl || Date.now() - startedAt >= 45)
-            ) {
-              break;
+          if (input.action === 'click_text') {
+            const query = (input.text ?? '').trim();
+            if (!query) {
+              return {
+                ok: false,
+                actionSeq,
+                action: 'click_text',
+                error: 'missing_text',
+                elapsedMs: Date.now() - startedAt,
+              };
             }
+
+            const beforeProbe = await probeInteractivePage(cdpCommand, targetId);
+            if (fromCache && hasStaleTargetError()) {
+              return {
+                ok: false,
+                actionSeq,
+                action: 'click_text',
+                error: 'stale_target',
+                elapsedMs: Date.now() - startedAt,
+              };
+            }
+            void runCdpCommand(cdpCommand, 'Page.bringToFront', {}, targetId);
+
+            const resolveExpr = `((needleRaw) => {
+              const needle = String(needleRaw || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+              if (!needle) return { found: false };
+              const isVisible = (el) => {
+                if (!el || typeof el.getBoundingClientRect !== 'function') return false;
+                const r = el.getBoundingClientRect();
+                if (r.width < 2 || r.height < 2) return false;
+                const st = window.getComputedStyle(el);
+                return st.visibility !== 'hidden' && st.display !== 'none' && Number(st.opacity || '1') > 0.04;
+              };
+              const primarySelector = 'a, button, [role="button"], [role="link"], input[type="submit"], input[type="button"], summary';
+              const candidates = Array.from(document.querySelectorAll(primarySelector));
+              for (const el of document.querySelectorAll('div, span, label')) {
+                if (el.children.length > 2 || !isVisible(el)) continue;
+                if (window.getComputedStyle(el).cursor === 'pointer') {
+                  candidates.push(el);
+                }
+              }
+              let best = null;
+              let bestScore = 999;
+              let bestLabel = '';
+              for (const el of candidates) {
+                if (!isVisible(el)) continue;
+                const rawLabel =
+                  el.innerText ||
+                  el.textContent ||
+                  el.getAttribute('aria-label') ||
+                  el.getAttribute('value') ||
+                  '';
+                const label = String(rawLabel).replace(/\\s+/g, ' ').trim();
+                if (!label || label.length > 140) continue;
+                const lower = label.toLowerCase();
+                let rank = 99;
+                if (lower === needle) rank = 0;
+                else if (lower.startsWith(needle)) rank = 2;
+                else if (lower.includes(needle)) rank = 4;
+                if (rank >= 99) continue;
+                const inDialog = Boolean(el.closest('dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]'));
+                const score = rank - (inDialog ? 1 : 0);
+                if (score < bestScore) {
+                  best = el;
+                  bestScore = score;
+                  bestLabel = label;
+                  if (score <= -1) break;
+                }
+              }
+              if (!best) return { found: false };
+              best.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+              const rect = best.getBoundingClientRect();
+              const cx = Math.round(rect.left + rect.width / 2);
+              const cy = Math.round(rect.top + rect.height / 2);
+              return {
+                found: true,
+                matchedText: bestLabel.slice(0, 160),
+                prevUrl: location.href || '',
+                cx,
+                cy,
+              };
+            })(${JSON.stringify(query)})`;
+
+            const resolvedTarget = await evalCdpJson<{
+              found: boolean;
+              matchedText?: string;
+              prevUrl?: string;
+              cx?: number;
+              cy?: number;
+            }>(cdpCommand, resolveExpr, targetId);
+
+            if (!resolvedTarget?.found) {
+              const grounded = formatGroundedProbeFields(null, beforeProbe);
+              delete grounded.uiChanged;
+              return {
+                ok: false,
+                actionSeq,
+                action: 'click_text',
+                error: 'target_text_not_found',
+                elapsedMs: Date.now() - startedAt,
+                ...grounded,
+              };
+            }
+
+            const matchedLabel = resolvedTarget.matchedText ?? query;
+            const commitment =
+              input.confirm === true ? null : classifyIrreversibleControlCommitment(matchedLabel);
+            if (commitment) {
+              return {
+                ok: false,
+                actionSeq,
+                action: 'click_text',
+                error: 'confirmation_required',
+                confirmationRequired: true,
+                commitmentKind: commitment.kind,
+                targetControl: redactSecretText(matchedLabel).slice(0, 140),
+                consequence: commitment.consequence,
+                elapsedMs: Date.now() - startedAt,
+              };
+            }
+
+            await evalCdpJson(
+              cdpCommand,
+              `((pt) => {
+                const el = document.elementFromPoint(pt.x, pt.y);
+                if (el && typeof el.click === 'function') el.click();
+                return true;
+              })(${JSON.stringify({ x: resolvedTarget.cx ?? 0, y: resolvedTarget.cy ?? 0 })})`,
+              targetId,
+            );
+            const clicked = {
+              found: true,
+              clickedText: matchedLabel,
+              prevUrl: resolvedTarget.prevUrl,
+              cx: resolvedTarget.cx,
+              cy: resolvedTarget.cy,
+            };
+
+            if (beforeProbe && settleDelayMs > 0) {
+              await sleep(settleDelayMs);
+            }
+
+            let afterProbe = beforeProbe
+              ? await probeInteractivePage(cdpCommand, targetId)
+              : null;
+
+            // If synthetic `.click()` did not change UI (e.g. React/Canvas PointerEvent handler),
+            // dispatch real CDP mouse press/release at `(cx, cy)` and re-probe!
+            if (
+              beforeProbe &&
+              afterProbe &&
+              beforeProbe.stateSig === afterProbe.stateSig &&
+              typeof clicked.cx === 'number' &&
+              typeof clicked.cy === 'number'
+            ) {
+              const fallbackClick = await dispatchCdpBatch(
+                batchTarget,
+                [
+                  {
+                    method: 'Input.dispatchMouseEvent',
+                    params: { type: 'mouseMoved', x: clicked.cx, y: clicked.cy },
+                  },
+                  {
+                    method: 'Input.dispatchMouseEvent',
+                    params: {
+                      type: 'mousePressed',
+                      x: clicked.cx,
+                      y: clicked.cy,
+                      button: 'left',
+                      clickCount: 1,
+                    },
+                  },
+                  {
+                    method: 'Input.dispatchMouseEvent',
+                    params: {
+                      type: 'mouseReleased',
+                      x: clicked.cx,
+                      y: clicked.cy,
+                      button: 'left',
+                      clickCount: 1,
+                    },
+                  },
+                ],
+                targetId,
+              );
+              if (!fallbackClick.ok && isCdpTimeoutError(fallbackClick.error)) {
+                return {
+                  ok: false,
+                  actionSeq,
+                  action: 'click_text',
+                  error: redactSecretText(fallbackClick.error ?? 'cdp_timeout'),
+                  elapsedMs: Date.now() - startedAt,
+                };
+              }
+              if (settleDelayMs > 0) {
+                await sleep(settleDelayMs);
+              }
+              afterProbe = await probeInteractivePage(cdpCommand, targetId);
+            }
+
+            // Wait up to 320ms total if navigation is in progress
+            let finalUrl = afterProbe?.url || clicked.prevUrl || '';
+            let finalTitle = afterProbe?.title || '';
+            const deadline = startedAt + 360;
+            while (Date.now() < deadline) {
+              const probe = await evalCdpJson<{ readyState: string; url: string; title: string }>(
+                cdpCommand,
+                `({ readyState: document.readyState || 'complete', url: location.href || '', title: String(document.title || '').replace(/\\s+/g, ' ').trim().slice(0, 180) })`,
+                targetId,
+              );
+              if (probe) {
+                finalUrl = probe.url || finalUrl;
+                finalTitle = probe.title || finalTitle;
+                if (
+                  probe.readyState !== 'loading' &&
+                  (finalUrl !== clicked.prevUrl || Date.now() - startedAt >= 45)
+                ) {
+                  break;
+                }
+              }
+              if (Date.now() + 45 >= deadline) break;
+              await sleep(45);
+            }
+
+            if (beforeProbe && finalUrl !== afterProbe?.url) {
+              afterProbe = await probeInteractivePage(cdpCommand, targetId);
+            }
+
+            await notifyVisualMutation();
+
+            return {
+              ok: true,
+              actionSeq,
+              action: 'click_text',
+              clickedText: redactSecretText(clicked.clickedText ?? query).slice(0, 160),
+              url: redactSecretText(finalUrl).slice(0, 320),
+              title: redactSecretText(finalTitle).slice(0, 180),
+              elapsedMs: Date.now() - startedAt,
+              ...formatGroundedProbeFields(beforeProbe, afterProbe),
+            };
           }
-          if (Date.now() + 45 >= deadline) break;
-          await sleep(45);
-        }
 
-        if (beforeProbe && finalUrl !== afterProbe?.url) {
-          afterProbe = await probeInteractivePage(cdpBackend.cdpCommand, targetId);
-        }
+          if (input.action === 'reload') {
+            const res = await runCdpCommand(cdpCommand, 'Page.reload', {}, targetId);
+            if (res.ok || !fromCache || !hasStaleTargetError()) {
+              await notifyVisualMutation();
+            }
+            return {
+              ok: res.ok,
+              actionSeq,
+              action: 'reload',
+              elapsedMs: Date.now() - startedAt,
+              ...(res.error ? { error: redactSecretText(res.error) } : {}),
+            };
+          }
 
-        await notifyVisualMutation();
+          if (input.action === 'back' || input.action === 'forward') {
+            const hist = await runCdpCommand<{
+              currentIndex?: number;
+              entries?: Array<{ id: number; url?: string; title?: string }>;
+            }>(cdpCommand, 'Page.getNavigationHistory', {}, targetId);
+            if (!hist.ok || !Array.isArray(hist.result?.entries)) {
+              return {
+                ok: false,
+                actionSeq,
+                action: input.action,
+                error: redactSecretText(hist.error ?? 'history_unavailable'),
+                elapsedMs: Date.now() - startedAt,
+              };
+            }
+            const curIdx =
+              typeof hist.result.currentIndex === 'number' ? hist.result.currentIndex : 0;
+            const targetEntry = hist.result.entries[curIdx + (input.action === 'back' ? -1 : 1)];
+            if (!targetEntry) {
+              return {
+                ok: false,
+                actionSeq,
+                action: input.action,
+                error: 'history_boundary_reached',
+                elapsedMs: Date.now() - startedAt,
+              };
+            }
+            const nav = await runCdpCommand(
+              cdpCommand,
+              'Page.navigateToHistoryEntry',
+              { entryId: targetEntry.id },
+              targetId,
+            );
+            if (nav.ok || !fromCache || !hasStaleTargetError()) {
+              await notifyVisualMutation();
+            }
+            return {
+              ok: nav.ok,
+              actionSeq,
+              action: input.action,
+              url: redactSecretText(targetEntry.url ?? '').slice(0, 320),
+              title: redactSecretText(targetEntry.title ?? '').slice(0, 180),
+              elapsedMs: Date.now() - startedAt,
+              ...(nav.error ? { error: redactSecretText(nav.error) } : {}),
+            };
+          }
 
-        return {
-          ok: true,
-          actionSeq,
-          action: 'click_text',
-          clickedText: redactSecretText(clicked.clickedText ?? query).slice(0, 160),
-          url: redactSecretText(finalUrl).slice(0, 320),
-          title: redactSecretText(finalTitle).slice(0, 180),
-          elapsedMs: Date.now() - startedAt,
-          ...formatGroundedProbeFields(beforeProbe, afterProbe),
-        };
-      }
-
-      if (input.action === 'reload') {
-        const res = await runCdpCommand(cdpBackend.cdpCommand, 'Page.reload', {}, targetId);
-        await notifyVisualMutation();
-        return {
-          ok: res.ok,
-          actionSeq,
-          action: 'reload',
-          elapsedMs: Date.now() - startedAt,
-          ...(res.error ? { error: redactSecretText(res.error) } : {}),
-        };
-      }
-
-      if (input.action === 'back' || input.action === 'forward') {
-        const hist = await runCdpCommand<{
-          currentIndex?: number;
-          entries?: Array<{ id: number; url?: string; title?: string }>;
-        }>(cdpBackend.cdpCommand, 'Page.getNavigationHistory', {}, targetId);
-        if (!hist.ok || !Array.isArray(hist.result?.entries)) {
           return {
             ok: false,
             actionSeq,
-            action: input.action,
-            error: redactSecretText(hist.error ?? 'history_unavailable'),
+            error: 'unsupported_browser_action',
             elapsedMs: Date.now() - startedAt,
           };
-        }
-        const curIdx = typeof hist.result.currentIndex === 'number' ? hist.result.currentIndex : 0;
-        const targetEntry = hist.result.entries[curIdx + (input.action === 'back' ? -1 : 1)];
-        if (!targetEntry) {
-          return {
-            ok: false,
-            actionSeq,
-            action: input.action,
-            error: 'history_boundary_reached',
-            elapsedMs: Date.now() - startedAt,
-          };
-        }
-        const nav = await runCdpCommand(
-          cdpBackend.cdpCommand,
-          'Page.navigateToHistoryEntry',
-          { entryId: targetEntry.id },
-          targetId,
-        );
-        await notifyVisualMutation();
-        return {
-          ok: nav.ok,
-          actionSeq,
-          action: input.action,
-          url: redactSecretText(targetEntry.url ?? '').slice(0, 320),
-          title: redactSecretText(targetEntry.title ?? '').slice(0, 180),
-          elapsedMs: Date.now() - startedAt,
-          ...(nav.error ? { error: redactSecretText(nav.error) } : {}),
-        };
-      }
-
-      return {
-        ok: false,
-        actionSeq,
-        error: 'unsupported_browser_action',
-        elapsedMs: Date.now() - startedAt,
-      };
+        },
+      );
     },
 
     async desktopInput(input: GeminiLiveDesktopInput): Promise<Record<string, unknown>> {
@@ -2570,34 +2804,11 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
           ? deps.hostBrowser.shouldPreferForDesktopScreenshot(visibleWaylandWins.length)
           : visibleWaylandWins.length === 0);
 
-      if (routeToHostBrowser && deps.hostBrowser) {
-        const hb = deps.hostBrowser;
-        const hbCdpTargets = (opts?: CdpCallOptions) => hb.cdpTargets(opts);
-        const hbCdpCommand = <R = unknown>(
-          method: string,
-          params?: Record<string, unknown>,
-          tid?: string,
-          opts?: CdpCallOptions,
-        ) => hb.cdpCommand<R>(method, params, tid, opts);
-
-        const targetsRes = await runCdpTargets(hbCdpTargets);
-        if (!targetsRes.ok && targetsRes.timedOut) {
-          return {
-            ok: false,
-            actionSeq,
-            action: input.action,
-            error: redactSecretText(targetsRes.error),
-            elapsedMs: Date.now() - startedAt,
-          };
-        }
-        const targets = targetsRes.ok ? targetsRes.targets : [];
-        const targetId = pickActiveOrPrimaryPageTarget(
-          targets,
-          hb.getActiveTabId?.(),
-        )?.targetId;
-        const beforeProbe = await probeInteractivePage(hbCdpCommand, targetId);
-        void runCdpCommand(hbCdpCommand, 'Page.bringToFront', {}, targetId);
-
+      if (
+        routeToHostBrowser &&
+        deps.hostBrowser &&
+        (input.action === 'click' || input.action === 'type' || input.action === 'key')
+      ) {
         if (input.action === 'click') {
           if (typeof input.x !== 'number' || typeof input.y !== 'number') {
             return {
@@ -2608,114 +2819,7 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
               elapsedMs: Date.now() - startedAt,
             };
           }
-          const vw = beforeProbe?.viewportW ?? 1280;
-          const vh = beforeProbe?.viewportH ?? 800;
-          let x = input.x;
-          let y = input.y;
-          // Normalize [0..1] ratio or out-of-viewport [0..1000] normalized coordinates to CSS pixels
-          if (x > 0 && x <= 1 && y > 0 && y <= 1) {
-            x *= vw;
-            y *= vh;
-          } else if ((x > vw || y > vh) && x <= 1000 && y <= 1000) {
-            x = (x / 1000) * vw;
-            y = (y / 1000) * vh;
-          }
-          x = Math.max(0, Math.min(vw - 1, Math.round(x)));
-          y = Math.max(0, Math.min(vh - 1, Math.round(y)));
-
-          const hitInfo = beforeProbe
-            ? await evalCdpJson<{ tag: string; text: string } | null>(
-                deps.hostBrowser.cdpCommand,
-                `(() => {
-                  const el = document.elementFromPoint(${x}, ${y});
-                  if (!el) return null;
-                  const interactive = typeof el.closest === 'function'
-                    ? (el.closest('button, a, [role="button"], input[type="submit"], input[type="button"]') || el)
-                    : el;
-                  const txt = String(
-                    interactive.innerText ||
-                    interactive.textContent ||
-                    interactive.getAttribute('aria-label') ||
-                    interactive.getAttribute('value') ||
-                    ''
-                  ).replace(/\\s+/g, ' ').trim().slice(0, 120);
-                  return { tag: interactive.tagName.toLowerCase(), text: txt };
-                })()`,
-                targetId,
-              )
-            : null;
-          const hitLabel = hitInfo
-            ? `${hitInfo.tag}${hitInfo.text ? `:${hitInfo.text.slice(0, 60)}` : ''}`
-            : null;
-          const clickCommitment =
-            input.confirm === true || !hitInfo?.text
-              ? null
-              : classifyIrreversibleControlCommitment(hitInfo.text);
-          if (clickCommitment) {
-            return {
-              ok: false,
-              actionSeq,
-              action: 'click',
-              x,
-              y,
-              error: 'confirmation_required',
-              confirmationRequired: true,
-              commitmentKind: clickCommitment.kind,
-              targetControl: redactSecretText(hitInfo!.text).slice(0, 140),
-              consequence: clickCommitment.consequence,
-              elapsedMs: Date.now() - startedAt,
-            };
-          }
-
-          const clickRes = await dispatchCdpBatch(
-            deps.hostBrowser,
-            [
-              { method: 'Input.dispatchMouseEvent', params: { type: 'mouseMoved', x, y } },
-              {
-                method: 'Input.dispatchMouseEvent',
-                params: { type: 'mousePressed', x, y, button: 'left', clickCount: 1 },
-              },
-              {
-                method: 'Input.dispatchMouseEvent',
-                params: { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 },
-              },
-            ],
-            targetId,
-          );
-          if (!clickRes.ok && isCdpTimeoutError(clickRes.error)) {
-            return {
-              ok: false,
-              actionSeq,
-              action: 'click',
-              x,
-              y,
-              error: redactSecretText(clickRes.error ?? 'cdp_timeout'),
-              elapsedMs: Date.now() - startedAt,
-            };
-          }
-
-          if (beforeProbe && settleDelayMs > 0) {
-            await sleep(settleDelayMs);
-          }
-          const afterProbe = beforeProbe
-            ? await probeInteractivePage(hbCdpCommand, targetId)
-            : null;
-          await notifyVisualMutation();
-
-          return {
-            ok: clickRes.ok,
-            actionSeq,
-            action: 'click',
-            x,
-            y,
-            ...(hitLabel ? { clickedElement: redactSecretText(hitLabel).slice(0, 80) } : {}),
-            ...(clickRes.error ? { error: redactSecretText(clickRes.error) } : {}),
-            elapsedMs: Date.now() - startedAt,
-            ...formatGroundedProbeFields(beforeProbe, afterProbe),
-          };
-        }
-
-        if (input.action === 'type') {
+        } else if (input.action === 'type') {
           if (!input.text) {
             return {
               ok: false,
@@ -2725,48 +2829,9 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
               elapsedMs: Date.now() - startedAt,
             };
           }
-          const secretField = await evalCdpJson<{
-            protected?: boolean;
-            kind?: 'password' | 'payment_card';
-          }>(deps.hostBrowser.cdpCommand, buildDetectDomSecretFieldExpr(), targetId);
-          if (secretField?.protected) {
-            return {
-              ok: false,
-              actionSeq,
-              action: 'type',
-              error: 'secret_field_protected',
-              fieldKind: secretField.kind ?? 'password',
-              message:
-                'Password and payment card fields cannot be filled by AI. Ask the user to type their credentials directly.',
-              elapsedMs: Date.now() - startedAt,
-            };
-          }
-          const ins = await runCdpCommand(
-            hbCdpCommand,
-            'Input.insertText',
-            { text: input.text },
-            targetId,
-          );
-          if (beforeProbe && settleDelayMs > 0) {
-            await sleep(settleDelayMs);
-          }
-          const afterProbe = beforeProbe
-            ? await probeInteractivePage(hbCdpCommand, targetId)
-            : null;
-          await notifyVisualMutation();
-          return {
-            ok: ins.ok,
-            actionSeq,
-            action: 'type',
-            ...(ins.error ? { error: redactSecretText(ins.error) } : {}),
-            elapsedMs: Date.now() - startedAt,
-            ...formatGroundedProbeFields(beforeProbe, afterProbe),
-          };
-        }
-
-        if (input.action === 'key') {
-          const rawKey = (input.key ?? '').trim();
-          if (!rawKey) {
+        } else if (input.action === 'key') {
+          const rawKeyCheck = (input.key ?? '').trim();
+          if (!rawKeyCheck) {
             return {
               ok: false,
               actionSeq,
@@ -2775,97 +2840,390 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
               elapsedMs: Date.now() - startedAt,
             };
           }
+        }
 
-          // Ensure document/game surface holds keyboard focus before dispatching key events
-          if (beforeProbe) {
-            await evalCdpJson(
-              deps.hostBrowser.cdpCommand,
-              `(() => {
-                if (typeof window.focus === 'function') window.focus();
-                const a = document.activeElement;
-                if (!a || a === document.documentElement) {
-                  const c = document.querySelector('canvas, [tabindex]');
-                  if (c && typeof c.focus === 'function') c.focus({ preventScroll: true });
-                  else if (document.body && typeof document.body.focus === 'function') document.body.focus({ preventScroll: true });
+        const hb = deps.hostBrowser;
+        const hbBackend = {
+          getActiveTabId: () => hb.getActiveTabId?.() ?? null,
+          cdpTargets: (opts?: CdpCallOptions) => hb.cdpTargets(opts),
+          cdpCommand: <R = unknown>(
+            method: string,
+            params?: Record<string, unknown>,
+            tid?: string,
+            opts?: CdpCallOptions,
+          ) => hb.cdpCommand<R>(method, params, tid, opts),
+          ...(typeof hb.cdpBatch === 'function'
+            ? {
+                cdpBatch: (
+                  commands: readonly CdpBatchCommand[],
+                  tid?: string,
+                  opts?: CdpCallOptions,
+                ) => hb.cdpBatch!(commands, tid, opts),
+              }
+            : {}),
+        };
+
+        return runWithTargetRetry(
+          hbBackend,
+          (error) => ({
+            ok: false,
+            actionSeq,
+            action: input.action,
+            error: redactSecretText(error),
+            elapsedMs: Date.now() - startedAt,
+          }),
+          async ({ targetId, fromCache, hasStaleTargetError, cdpCommand, batchTarget }) => {
+            if (input.action === 'click') {
+              const rawClickX = input.x as number;
+              const rawClickY = input.y as number;
+              type ClickPrecheckResult =
+                | {
+                    probe?: RawInteractiveProbe | null;
+                    hitInfo?: { tag: string; text: string } | null;
+                    x?: number;
+                    y?: number;
+                  }
+                | RawInteractiveProbe
+                | { tag: string; text: string };
+              const rawPrecheck = await evalCdpJson<ClickPrecheckResult>(
+                cdpCommand,
+                buildDesktopClickPrecheckExpr(rawClickX, rawClickY),
+                targetId,
+              );
+              if (fromCache && hasStaleTargetError()) {
+                return {
+                  ok: false,
+                  actionSeq,
+                  action: 'click',
+                  error: 'stale_target',
+                  elapsedMs: Date.now() - startedAt,
+                };
+              }
+              let beforeProbe: RawInteractiveProbe | null = null;
+              let hitInfo: { tag: string; text: string } | null = null;
+              if (rawPrecheck && typeof rawPrecheck === 'object') {
+                if ('probe' in rawPrecheck) {
+                  beforeProbe =
+                    rawPrecheck.probe && rawPrecheck.probe.__hi0InteractiveProbe
+                      ? rawPrecheck.probe
+                      : null;
+                  hitInfo = rawPrecheck.hitInfo ?? null;
+                } else if ('__hi0InteractiveProbe' in rawPrecheck && rawPrecheck.__hi0InteractiveProbe) {
+                  beforeProbe = rawPrecheck;
+                } else if ('tag' in rawPrecheck && typeof rawPrecheck.tag === 'string') {
+                  hitInfo = rawPrecheck;
                 }
-                return true;
-              })()`,
+              }
+
+              const vw = beforeProbe?.viewportW ?? 1280;
+              const vh = beforeProbe?.viewportH ?? 800;
+              const { x, y } = normalizeDesktopClickCoords(rawClickX, rawClickY, vw, vh);
+
+              const hitLabel = hitInfo
+                ? `${hitInfo.tag}${hitInfo.text ? `:${hitInfo.text.slice(0, 60)}` : ''}`
+                : null;
+              const clickCommitment =
+                input.confirm === true || !hitInfo?.text
+                  ? null
+                  : classifyIrreversibleControlCommitment(hitInfo.text);
+              if (clickCommitment) {
+                return {
+                  ok: false,
+                  actionSeq,
+                  action: 'click',
+                  x,
+                  y,
+                  error: 'confirmation_required',
+                  confirmationRequired: true,
+                  commitmentKind: clickCommitment.kind,
+                  targetControl: redactSecretText(hitInfo!.text).slice(0, 140),
+                  consequence: clickCommitment.consequence,
+                  elapsedMs: Date.now() - startedAt,
+                };
+              }
+
+              const clickRes = await dispatchCdpBatch(
+                batchTarget,
+                [
+                  { method: 'Page.bringToFront', params: {} },
+                  { method: 'Input.dispatchMouseEvent', params: { type: 'mouseMoved', x, y } },
+                  {
+                    method: 'Input.dispatchMouseEvent',
+                    params: { type: 'mousePressed', x, y, button: 'left', clickCount: 1 },
+                  },
+                  {
+                    method: 'Input.dispatchMouseEvent',
+                    params: { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 },
+                  },
+                ],
+                targetId,
+              );
+              if (!clickRes.ok && isCdpTimeoutError(clickRes.error)) {
+                return {
+                  ok: false,
+                  actionSeq,
+                  action: 'click',
+                  x,
+                  y,
+                  error: redactSecretText(clickRes.error ?? 'cdp_timeout'),
+                  elapsedMs: Date.now() - startedAt,
+                };
+              }
+              if (!clickRes.ok && fromCache && hasStaleTargetError()) {
+                return {
+                  ok: false,
+                  actionSeq,
+                  action: 'click',
+                  x,
+                  y,
+                  error: redactSecretText(clickRes.error ?? 'stale_target'),
+                  elapsedMs: Date.now() - startedAt,
+                };
+              }
+
+              if (beforeProbe && settleDelayMs > 0) {
+                await sleep(settleDelayMs);
+              }
+              const afterProbe = beforeProbe
+                ? await probeInteractivePage(cdpCommand, targetId)
+                : null;
+              await notifyVisualMutation();
+
+              return {
+                ok: clickRes.ok,
+                actionSeq,
+                action: 'click',
+                x,
+                y,
+                ...(hitLabel ? { clickedElement: redactSecretText(hitLabel).slice(0, 80) } : {}),
+                ...(clickRes.error ? { error: redactSecretText(clickRes.error) } : {}),
+                elapsedMs: Date.now() - startedAt,
+                ...formatGroundedProbeFields(beforeProbe, afterProbe),
+              };
+            }
+
+            if (input.action === 'type') {
+              const textToType = input.text as string;
+              type SecretFieldCheck = {
+                protected?: boolean;
+                kind?: 'password' | 'payment_card';
+              };
+              type TypePrecheckResult =
+                | {
+                    probe?: RawInteractiveProbe | null;
+                    secretField?: SecretFieldCheck | null;
+                  }
+                | RawInteractiveProbe
+                | SecretFieldCheck;
+              const rawPrecheck = await evalCdpJson<TypePrecheckResult>(
+                cdpCommand,
+                buildDesktopTypePrecheckExpr(),
+                targetId,
+              );
+              if (fromCache && hasStaleTargetError()) {
+                return {
+                  ok: false,
+                  actionSeq,
+                  action: 'type',
+                  error: 'stale_target',
+                  elapsedMs: Date.now() - startedAt,
+                };
+              }
+              let beforeProbe: RawInteractiveProbe | null = null;
+              let secretField: SecretFieldCheck | null = null;
+              if (rawPrecheck && typeof rawPrecheck === 'object') {
+                if ('probe' in rawPrecheck || 'secretField' in rawPrecheck) {
+                  const wrapped = rawPrecheck as {
+                    probe?: RawInteractiveProbe | null;
+                    secretField?: SecretFieldCheck | null;
+                  };
+                  beforeProbe =
+                    wrapped.probe && wrapped.probe.__hi0InteractiveProbe ? wrapped.probe : null;
+                  secretField = wrapped.secretField ?? null;
+                } else if (
+                  '__hi0InteractiveProbe' in rawPrecheck &&
+                  rawPrecheck.__hi0InteractiveProbe
+                ) {
+                  beforeProbe = rawPrecheck;
+                } else if ('protected' in rawPrecheck) {
+                  secretField = rawPrecheck;
+                }
+              }
+
+              if (secretField?.protected) {
+                return {
+                  ok: false,
+                  actionSeq,
+                  action: 'type',
+                  error: 'secret_field_protected',
+                  fieldKind: secretField.kind ?? 'password',
+                  message:
+                    'Password and payment card fields cannot be filled by AI. Ask the user to type their credentials directly.',
+                  elapsedMs: Date.now() - startedAt,
+                };
+              }
+              const ins = await dispatchCdpBatch(
+                batchTarget,
+                [
+                  { method: 'Page.bringToFront', params: {} },
+                  { method: 'Input.insertText', params: { text: textToType } },
+                ],
+                targetId,
+              );
+              if (!ins.ok && isCdpTimeoutError(ins.error)) {
+                return {
+                  ok: false,
+                  actionSeq,
+                  action: 'type',
+                  error: redactSecretText(ins.error ?? 'cdp_timeout'),
+                  elapsedMs: Date.now() - startedAt,
+                };
+              }
+              if (!ins.ok && fromCache && hasStaleTargetError()) {
+                return {
+                  ok: false,
+                  actionSeq,
+                  action: 'type',
+                  error: redactSecretText(ins.error ?? 'stale_target'),
+                  elapsedMs: Date.now() - startedAt,
+                };
+              }
+              if (beforeProbe && settleDelayMs > 0) {
+                await sleep(settleDelayMs);
+              }
+              const afterProbe = beforeProbe
+                ? await probeInteractivePage(cdpCommand, targetId)
+                : null;
+              await notifyVisualMutation();
+              return {
+                ok: ins.ok,
+                actionSeq,
+                action: 'type',
+                ...(ins.error ? { error: redactSecretText(ins.error) } : {}),
+                elapsedMs: Date.now() - startedAt,
+                ...formatGroundedProbeFields(beforeProbe, afterProbe),
+              };
+            }
+
+            // input.action === 'key'
+            const rawKey = (input.key ?? '').trim();
+            type KeyPrecheckResult =
+              | { probe?: RawInteractiveProbe | null; focused?: boolean }
+              | RawInteractiveProbe;
+            const rawPrecheck = await evalCdpJson<KeyPrecheckResult>(
+              cdpCommand,
+              buildDesktopKeyPrecheckExpr(),
               targetId,
             );
-          }
+            if (fromCache && hasStaleTargetError()) {
+              return {
+                ok: false,
+                actionSeq,
+                action: 'key',
+                key: rawKey,
+                error: 'stale_target',
+                elapsedMs: Date.now() - startedAt,
+              };
+            }
+            let beforeProbe: RawInteractiveProbe | null = null;
+            if (rawPrecheck && typeof rawPrecheck === 'object') {
+              if ('probe' in rawPrecheck) {
+                beforeProbe =
+                  rawPrecheck.probe && rawPrecheck.probe.__hi0InteractiveProbe
+                    ? rawPrecheck.probe
+                    : null;
+              } else if (
+                '__hi0InteractiveProbe' in rawPrecheck &&
+                rawPrecheck.__hi0InteractiveProbe
+              ) {
+                beforeProbe = rawPrecheck;
+              }
+            }
 
-          const mapped =
-            CDP_KEY_MAP[rawKey.toLowerCase()] ??
-            (rawKey.length === 1
-              ? {
-                  key: rawKey,
-                  code: /^[a-z]$/i.test(rawKey) ? `Key${rawKey.toUpperCase()}` : '',
-                  vk: rawKey.toUpperCase().charCodeAt(0),
-                  text: rawKey,
-                }
-              : { key: rawKey, code: rawKey, vk: 0 });
-          const keyCommands: CdpBatchCommand[] = [
-            {
-              method: 'Input.dispatchKeyEvent',
-              params: {
-                type: mapped.text ? 'rawKeyDown' : 'keyDown',
-                key: mapped.key,
-                ...(mapped.code ? { code: mapped.code } : {}),
-                ...(mapped.vk
-                  ? { windowsVirtualKeyCode: mapped.vk, nativeVirtualKeyCode: mapped.vk }
-                  : {}),
+            const mapped =
+              CDP_KEY_MAP[rawKey.toLowerCase()] ??
+              (rawKey.length === 1
+                ? {
+                    key: rawKey,
+                    code: /^[a-z]$/i.test(rawKey) ? `Key${rawKey.toUpperCase()}` : '',
+                    vk: rawKey.toUpperCase().charCodeAt(0),
+                    text: rawKey,
+                  }
+                : { key: rawKey, code: rawKey, vk: 0 });
+            const keyCommands: CdpBatchCommand[] = [
+              { method: 'Page.bringToFront', params: {} },
+              {
+                method: 'Input.dispatchKeyEvent',
+                params: {
+                  type: mapped.text ? 'rawKeyDown' : 'keyDown',
+                  key: mapped.key,
+                  ...(mapped.code ? { code: mapped.code } : {}),
+                  ...(mapped.vk
+                    ? { windowsVirtualKeyCode: mapped.vk, nativeVirtualKeyCode: mapped.vk }
+                    : {}),
+                },
               },
-            },
-            ...(mapped.text
-              ? [
-                  {
-                    method: 'Input.dispatchKeyEvent',
-                    params: { type: 'char', text: mapped.text, key: mapped.key },
-                  },
-                ]
-              : []),
-            {
-              method: 'Input.dispatchKeyEvent',
-              params: {
-                type: 'keyUp',
-                key: mapped.key,
-                ...(mapped.code ? { code: mapped.code } : {}),
-                ...(mapped.vk
-                  ? { windowsVirtualKeyCode: mapped.vk, nativeVirtualKeyCode: mapped.vk }
-                  : {}),
+              ...(mapped.text
+                ? [
+                    {
+                      method: 'Input.dispatchKeyEvent',
+                      params: { type: 'char', text: mapped.text, key: mapped.key },
+                    },
+                  ]
+                : []),
+              {
+                method: 'Input.dispatchKeyEvent',
+                params: {
+                  type: 'keyUp',
+                  key: mapped.key,
+                  ...(mapped.code ? { code: mapped.code } : {}),
+                  ...(mapped.vk
+                    ? { windowsVirtualKeyCode: mapped.vk, nativeVirtualKeyCode: mapped.vk }
+                    : {}),
+                },
               },
-            },
-          ];
-          const keyRes = await dispatchCdpBatch(deps.hostBrowser, keyCommands, targetId);
-          if (!keyRes.ok && isCdpTimeoutError(keyRes.error)) {
+            ];
+            const keyRes = await dispatchCdpBatch(batchTarget, keyCommands, targetId);
+            if (!keyRes.ok && isCdpTimeoutError(keyRes.error)) {
+              return {
+                ok: false,
+                actionSeq,
+                action: 'key',
+                key: rawKey,
+                error: redactSecretText(keyRes.error ?? 'cdp_timeout'),
+                elapsedMs: Date.now() - startedAt,
+              };
+            }
+            if (!keyRes.ok && fromCache && hasStaleTargetError()) {
+              return {
+                ok: false,
+                actionSeq,
+                action: 'key',
+                key: rawKey,
+                error: redactSecretText(keyRes.error ?? 'stale_target'),
+                elapsedMs: Date.now() - startedAt,
+              };
+            }
+
+            if (beforeProbe && settleDelayMs > 0) {
+              await sleep(settleDelayMs);
+            }
+            const afterProbe = beforeProbe
+              ? await probeInteractivePage(cdpCommand, targetId)
+              : null;
+            await notifyVisualMutation();
+
             return {
-              ok: false,
+              ok: keyRes.ok,
               actionSeq,
               action: 'key',
               key: rawKey,
-              error: redactSecretText(keyRes.error ?? 'cdp_timeout'),
+              ...(keyRes.error ? { error: redactSecretText(keyRes.error) } : {}),
               elapsedMs: Date.now() - startedAt,
+              ...formatGroundedProbeFields(beforeProbe, afterProbe),
             };
-          }
-
-          if (beforeProbe && settleDelayMs > 0) {
-            await sleep(settleDelayMs);
-          }
-          const afterProbe = beforeProbe
-            ? await probeInteractivePage(hbCdpCommand, targetId)
-            : null;
-          await notifyVisualMutation();
-
-          return {
-            ok: keyRes.ok,
-            actionSeq,
-            action: 'key',
-            key: rawKey,
-            ...(keyRes.error ? { error: redactSecretText(keyRes.error) } : {}),
-            elapsedMs: Date.now() - startedAt,
-            ...formatGroundedProbeFields(beforeProbe, afterProbe),
-          };
-        }
+          },
+        );
       }
 
       if (!shadow) {
