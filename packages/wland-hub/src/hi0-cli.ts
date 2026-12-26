@@ -498,11 +498,15 @@ async function checkHubStatus(
       control?: { state?: string; locked?: boolean };
       vmRunning?: boolean;
       waylandReady?: boolean;
+      vm?: {
+        vmRunning?: boolean;
+        waylandReady?: boolean;
+      };
       runtimeKind?: string;
     };
     const controlState = data.control?.state ?? 'unknown';
-    const vmRunning = Boolean(data.vmRunning);
-    const waylandReady = Boolean(data.waylandReady);
+    const vmRunning = Boolean(data.vmRunning ?? data.vm?.vmRunning);
+    const waylandReady = Boolean(data.waylandReady ?? data.vm?.waylandReady);
     if (!vmRunning || !waylandReady) {
       return {
         id: 'hub-health',

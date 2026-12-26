@@ -469,9 +469,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     let showWindowOnLaunch: Bool = AppDelegate.resolveShowWindowOnLaunch()
+    /// Prevents macOS App Nap and idle system sleep from suspending running Agent tasks while the screen is locked.
+    private var backgroundWorkActivity: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         logShell("applicationDidFinishLaunching")
+        backgroundWorkActivity = ProcessInfo.processInfo.beginActivity(
+            options: [.idleSystemSleepDisabled, .suddenTerminationDisabled],
+            reason: "Keep Hi0 Computer background agent and isolated Linux desktop active while screen is locked"
+        )
         activateObserver = DistributedNotificationCenter.default().addObserver(
             forName: SingleInstanceLock.activateNotificationName,
             object: singleInstanceLock.lockPath,
@@ -824,6 +830,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
         revokeMintedExternalMcpSessionSync()
         stopManagedHubProcess(reason: "application terminating", synchronous: true)
+        if let activity = backgroundWorkActivity {
+            ProcessInfo.processInfo.endActivity(activity)
+            backgroundWorkActivity = nil
+        }
         singleInstanceLock.release()
         logger.flush()
     }

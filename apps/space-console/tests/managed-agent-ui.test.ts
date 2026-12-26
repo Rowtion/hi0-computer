@@ -1092,12 +1092,15 @@ test('Pure Stage First UI, ModelPickerCombobox, CC Switch Provider Cards, and St
   assert.match(settingsCardsHtml, /Default Model/);
   assert.match(settingsCardsHtml, /Live Voice/);
   assert.match(settingsCardsHtml, /Active/);
-  assert.match(settingsCardsHtml, /Add provider/);
+  assert.doesNotMatch(
+    settingsCardsHtml,
+    /data-action="toggle-add-provider"/,
+    'v0.4.0 hides + Add provider once Google Gemini is configured so built-in Personal Agent stays unified',
+  );
   assert.match(settingsCardsHtml, /data-action="stage-model-trigger"/);
   assert.match(settingsCardsHtml, />Auto</);
   assert.match(settingsCardsHtml, />Standard</);
   assert.match(settingsCardsHtml, />Deep</);
-  assert.match(settingsCardsHtml, /data-action="toggle-add-provider"/);
   assert.doesNotMatch(
     settingsCardsHtml,
     /open-onboarding-byok|open-onboarding-voice|remove-gemini-voice-key/,

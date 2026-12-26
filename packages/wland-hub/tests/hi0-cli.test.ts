@@ -230,6 +230,33 @@ test('runDoctor reports pass when runtime, hub, clients, and skill are healthy',
     const parsed = JSON.parse(cliJson.stdout) as { ok: boolean; checks: Array<{ status: string }> };
     assert.equal(parsed.ok, true);
     assert.equal(parsed.checks.length, 5);
+
+    // Also verify the real production `/api/status` shape where `vmRunning` and `waylandReady` live under `data.vm`
+    const nestedStatusFetch = (async () =>
+      new Response(
+        JSON.stringify({
+          ok: true,
+          control: { state: 'HUMAN_TAKEOVER', locked: false },
+          vm: {
+            vmRunning: true,
+            waylandReady: true,
+            lifecycleState: 'running',
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )) as unknown as typeof fetch;
+    const nestedReport = await runDoctor({
+      platform: 'darwin',
+      arch: 'arm64',
+      nodeVersion: 'v22.14.0',
+      homeDir: home,
+      env: {},
+      execFn: mockExec,
+      fetchFn: nestedStatusFetch,
+    });
+    const nestedHubCheck = nestedReport.checks.find((c) => c.id === 'hub-health');
+    assert.equal(nestedHubCheck?.status, 'pass');
+    assert.equal(nestedHubCheck?.code, 'hub_ready');
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

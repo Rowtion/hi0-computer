@@ -2978,3 +2978,55 @@ test('External AI Apps (MCP) has prominent 1-click entry + dedicated M3 settings
   assert.match(wlandStageSrc, /appId === 'wl-clipboard'/);
   assert.match(wlandStageSrc, /title === 'wl-clipboard'/);
 });
+
+test('v0.4.0 pre-release polish: single Help & Support location, neutral optional MCP check, simplified maintenance without checkpoints, Gemini-focused providers, and macOS idle-sleep assertion', async () => {
+  const { setLocale } = await import('../src/i18n');
+  await setLocale('zh-Hans', { persist: false });
+
+  const { SettingsModal } = await import('../src/settings/SettingsModal');
+  const diagSrc = readFileSync(
+    resolve(consoleRoot, 'src/settings/DiagnosticsSettingsSection.tsx'),
+    'utf8',
+  );
+  const modelsSrc = readFileSync(
+    resolve(consoleRoot, 'src/settings/AgentModelsSettingsSection.tsx'),
+    'utf8',
+  );
+  const macShellSrc = readFileSync(
+    resolve(consoleRoot, '../mac-shell/Sources/main.swift'),
+    'utf8',
+  );
+
+  // 1. Diagnostics removes duplicate Help & Support section (kept solely in About) and treats unconnected MCP as neutral rather than warning
+  assert.doesNotMatch(diagSrc, /settings\.diagnostics\.sectionSupport|HI0_DOCS_URL/);
+  assert.match(diagSrc, /function isOptionalMcpUnconnectedCheck/);
+
+  // 2. Maintenance omits vm-checkpoints form and unifies Pause Desktop terminology
+  const maintHtml = renderToStaticMarkup(
+    React.createElement(SettingsModal, {
+      open: true,
+      onOpenChange: () => undefined,
+      requestedRoute: { route: 'general/maintenance', seq: 1 },
+      theme: 'dark',
+      onThemeChange: () => undefined,
+      customWallpaperUrl: null,
+      uploadingWallpaper: false,
+      onUploadWallpaper: () => undefined,
+      onRemoveCustomWallpaper: () => undefined,
+      onRestartVm: () => undefined,
+      onPauseVm: () => undefined,
+      resetting: false,
+      onResetVm: () => undefined,
+    }),
+  );
+  assert.doesNotMatch(maintHtml, /data-section="vm-checkpoints"/);
+  assert.match(maintHtml, /暂停桌面环境/);
+  assert.doesNotMatch(maintHtml, /暂停虚拟机/);
+
+  // 3. Built-in Agent provider catalog focuses v0.4.0 on Google Gemini
+  assert.match(modelsSrc, /CATALOG_PROVIDER_ORDER[^=]*=\s*\['gemini'\]/);
+
+  // 4. mac-shell holds ProcessInfo idleSystemSleepDisabled activity while active and releases on terminate
+  assert.match(macShellSrc, /beginActivity\([\s\S]*?\.idleSystemSleepDisabled/);
+  assert.match(macShellSrc, /endActivity\(activity\)/);
+});

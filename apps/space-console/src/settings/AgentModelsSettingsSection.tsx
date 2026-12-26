@@ -81,22 +81,8 @@ const PROVIDER_I18N_KEYS: Partial<Record<ManagedBuiltinProviderId, MessageKey>> 
   grok: 'settings.agent.provider.grok',
 };
 
-const CATALOG_PROVIDER_ORDER: readonly ManagedBuiltinProviderId[] = [
-  'gemini',
-  'anthropic',
-  'openai',
-  'openrouter',
-  'deepseek',
-  'qwen',
-  'moonshot',
-  'zai',
-  'gateway',
-  'ollama',
-  'lmstudio',
-  'codex',
-  'grok',
-  'custom',
-];
+// v0.4.0 focuses built-in Personal Agent on Google Gemini so voice, vision, and desktop control stay unified.
+const CATALOG_PROVIDER_ORDER: readonly ManagedBuiltinProviderId[] = ['gemini'];
 
 const PROVIDER_KEY_URLS: Partial<Record<string, string>> = {
   gemini: 'https://aistudio.google.com/apikey',
@@ -331,11 +317,8 @@ export function AgentModelsSettingsSection({
       setFormError(null);
       return;
     }
-    const defaultAddId: ManagedProviderId = connectedById.has('gemini')
-      ? (CATALOG_PROVIDER_ORDER.find((id) => !connectedById.has(id)) ?? 'custom')
-      : 'gemini';
     setConfirmRemoveId(null);
-    hydrateDraftForProvider(defaultAddId);
+    hydrateDraftForProvider('gemini');
     setEditorTarget('add');
   };
 
@@ -771,7 +754,7 @@ export function AgentModelsSettingsSection({
       className="hi0-agset__editor"
       data-provider-editor={mode}
     >
-      {mode === 'add' ? (
+      {mode === 'add' && providerSelectOptions.length > 1 ? (
         <div className="hi0-agset__editor-field">
           <Select
             label={t('settings.agent.providerSelectLabel')}
@@ -1038,7 +1021,7 @@ export function AgentModelsSettingsSection({
           <h3 className="hi0-macset__section-label">
             {t('settings.agent.providersSectionTitle')}
           </h3>
-          {isByokConfigured ? (
+          {isByokConfigured && !connectedById.has('gemini') ? (
             <Button
               size="sm"
               variant="secondary"
