@@ -16,9 +16,12 @@ import test from 'node:test';
 import {
   HOST_MCP_CLIENT_IDS,
   HostMcpRegistry,
+  inspectYamlMcpServer,
   removeTomlMcpServer,
+  removeYamlMcpServer,
   upsertTomlHttpMcpServer,
   upsertTomlStdioMcpServer,
+  upsertYamlMcpServer,
 } from '../src/host-mcp.js';
 import { getAppSupportDir } from '../src/platform.js';
 import { createHubServer, type VmController } from '../src/server.js';
@@ -157,7 +160,7 @@ test('OsUserManager writes 0600 users.json, debounces touch() in memory, and enf
   }
 });
 
-test('HostMcpRegistry strictly converges to 9 Tier-1 clients, creates zero .hi0.bak files, and injects Bearer tokens in manualCommand', () => {
+test('HostMcpRegistry strictly converges to 14 Tier-1 clients, creates zero .hi0.bak files, and injects Bearer tokens in manualCommand', () => {
   const tmp = mkdtempSync(join(tmpdir(), 'hi0-host-mcp-'));
   try {
     assert.deepEqual([...HOST_MCP_CLIENT_IDS], [
@@ -170,6 +173,11 @@ test('HostMcpRegistry strictly converges to 9 Tier-1 clients, creates zero .hi0.
       'windsurf',
       'vscode',
       'opencode',
+      'zed',
+      'cline',
+      'copilot-cli',
+      'goose',
+      'kiro',
     ]);
 
     writeFileSync(
@@ -221,6 +229,64 @@ test('HostMcpRegistry strictly converges to 9 Tier-1 clients, creates zero .hi0.
       join(tmp, '.config', 'opencode', 'opencode.json'),
       JSON.stringify({ mcp: { existingOc: { type: 'remote', url: 'http://localhost:9002' } } }),
     );
+    const zedSettingsPath =
+      process.platform === 'win32'
+        ? join(getAppSupportDir(tmp), 'Zed', 'settings.json')
+        : join(tmp, '.config', 'zed', 'settings.json');
+    mkdirSync(dirname(zedSettingsPath), { recursive: true });
+    writeFileSync(
+      zedSettingsPath,
+      [
+        '{',
+        '  // Zed JSONC comment',
+        '  "theme": "One Dark",',
+        '  /* multiline comment */',
+        '  "buffer_font_size": 14,',
+        '  "context_servers": {',
+        '    "existingZed": { "url": "http://localhost:9003" },',
+        '  },',
+        '}',
+      ].join('\n'),
+    );
+    const clineSettingsDir = join(
+      getAppSupportDir(tmp),
+      'Code',
+      'User',
+      'globalStorage',
+      'saoudrizwan.claude-dev',
+      'settings',
+    );
+    mkdirSync(clineSettingsDir, { recursive: true });
+    writeFileSync(
+      join(clineSettingsDir, 'cline_mcp_settings.json'),
+      JSON.stringify({ mcpServers: { existingCline: { url: 'http://localhost:9004' } } }),
+    );
+    mkdirSync(join(tmp, '.copilot'), { recursive: true });
+    writeFileSync(
+      join(tmp, '.copilot', 'mcp-config.json'),
+      JSON.stringify({ mcpServers: { existingCopilot: { url: 'http://localhost:9005' } } }),
+    );
+    mkdirSync(join(tmp, '.config', 'goose'), { recursive: true });
+    writeFileSync(
+      join(tmp, '.config', 'goose', 'config.yaml'),
+      [
+        '# keep top goose comment',
+        'GOOSE_PROVIDER: anthropic',
+        '',
+        'extensions:',
+        '  # keep sibling extension comment',
+        '  developer:',
+        '    name: developer',
+        '    type: builtin',
+        '    enabled: true',
+        '',
+      ].join('\n'),
+    );
+    mkdirSync(join(tmp, '.kiro', 'settings'), { recursive: true });
+    writeFileSync(
+      join(tmp, '.kiro', 'settings', 'mcp.json'),
+      JSON.stringify({ mcpServers: { existingKiro: { url: 'http://localhost:9006' } } }),
+    );
 
     const tokenByClient: Record<string, string> = {
       'claude-code': 'hi0_u_secret_cc',
@@ -229,6 +295,11 @@ test('HostMcpRegistry strictly converges to 9 Tier-1 clients, creates zero .hi0.
       windsurf: 'hi0_u_secret_ws',
       vscode: 'hi0_u_secret_vs',
       opencode: 'hi0_u_secret_oc',
+      zed: 'hi0_u_secret_zed',
+      cline: 'hi0_u_secret_cline',
+      'copilot-cli': 'hi0_u_secret_copilot',
+      goose: 'hi0_u_secret_goose',
+      kiro: 'hi0_u_secret_kiro',
     };
     const reg = new HostMcpRegistry({
       homeDir: tmp,
@@ -240,7 +311,7 @@ test('HostMcpRegistry strictly converges to 9 Tier-1 clients, creates zero .hi0.
     });
 
     const initial = reg.listClients();
-    assert.equal(initial.length, 9);
+    assert.equal(initial.length, 14);
     const byId = new Map(initial.map((c) => [c.id, c]));
     assert.equal(byId.get('codex')?.name, 'ChatGPT · Codex');
     assert.equal(byId.get('cursor')?.name, 'Cursor');
@@ -248,12 +319,17 @@ test('HostMcpRegistry strictly converges to 9 Tier-1 clients, creates zero .hi0.
     assert.equal(byId.get('windsurf')?.name, 'Windsurf');
     assert.equal(byId.get('vscode')?.name, 'VS Code');
     assert.equal(byId.get('opencode')?.name, 'OpenCode');
+    assert.equal(byId.get('zed')?.name, 'Zed');
+    assert.equal(byId.get('cline')?.name, 'Cline');
+    assert.equal(byId.get('copilot-cli')?.name, 'GitHub Copilot CLI');
+    assert.equal(byId.get('goose')?.name, 'Goose');
+    assert.equal(byId.get('kiro')?.name, 'Kiro');
     for (const id of HOST_MCP_CLIENT_IDS) {
       assert.equal(byId.get(id)?.detected, true, `${id} should be detected`);
       assert.equal(byId.get(id)?.connected, false, `${id} should not be connected yet`);
     }
 
-    // Install all 9 with tokens -> zero .hi0.bak litter created
+    // Install all 14 with tokens -> zero .hi0.bak litter created
     for (const id of HOST_MCP_CLIENT_IDS) {
       const token = `hi0_u_test_${id.replace(/-/g, '')}`;
       const res = reg.install(id, { token });
@@ -278,6 +354,21 @@ test('HostMcpRegistry strictly converges to 9 Tier-1 clients, creates zero .hi0.
     const opencodeClient = reg.getClient('opencode')!;
     assert.match(opencodeClient.manualCommand, /"mcp"/);
     assert.match(opencodeClient.manualCommand, /Authorization.*Bearer hi0_u_secret_oc/);
+    const zedClient = reg.getClient('zed')!;
+    assert.match(zedClient.manualCommand, /"context_servers"/);
+    assert.match(zedClient.manualCommand, /Authorization.*Bearer hi0_u_secret_zed/);
+    const clineClient = reg.getClient('cline')!;
+    assert.match(clineClient.manualCommand, /"disabled": false/);
+    assert.match(clineClient.manualCommand, /Authorization.*Bearer hi0_u_secret_cline/);
+    const copilotClient = reg.getClient('copilot-cli')!;
+    assert.match(copilotClient.manualCommand, /"tools": \[\s*"\*"\s*\]/);
+    assert.match(copilotClient.manualCommand, /Authorization.*Bearer hi0_u_secret_copilot/);
+    const gooseClient = reg.getClient('goose')!;
+    assert.match(gooseClient.manualCommand, /^extensions:\n  hi0:/);
+    assert.match(gooseClient.manualCommand, /Authorization: "Bearer hi0_u_secret_goose"/);
+    const kiroClient = reg.getClient('kiro')!;
+    assert.match(kiroClient.manualCommand, /"mcpServers"/);
+    assert.match(kiroClient.manualCommand, /Authorization.*Bearer hi0_u_secret_kiro/);
 
     const windsurfJson = JSON.parse(
       readFileSync(join(tmp, '.codeium', 'windsurf', 'mcp_config.json'), 'utf8'),
@@ -307,6 +398,68 @@ test('HostMcpRegistry strictly converges to 9 Tier-1 clients, creates zero .hi0.
       headers: { Authorization: 'Bearer hi0_u_test_opencode' },
     });
 
+    const zedJson = JSON.parse(readFileSync(zedSettingsPath, 'utf8'));
+    assert.equal(zedJson.theme, 'One Dark');
+    assert.equal(zedJson.buffer_font_size, 14);
+    assert.ok(zedJson.context_servers.existingZed);
+    assert.deepEqual(zedJson.context_servers.hi0, {
+      url: 'http://127.0.0.1:1108/mcp?user=zed',
+      headers: { Authorization: 'Bearer hi0_u_test_zed' },
+    });
+
+    const clineJson = JSON.parse(
+      readFileSync(join(clineSettingsDir, 'cline_mcp_settings.json'), 'utf8'),
+    );
+    assert.ok(clineJson.mcpServers.existingCline);
+    assert.deepEqual(clineJson.mcpServers.hi0, {
+      type: 'streamableHttp',
+      url: 'http://127.0.0.1:1108/mcp?user=cline',
+      disabled: false,
+      headers: { Authorization: 'Bearer hi0_u_test_cline' },
+    });
+
+    const copilotJson = JSON.parse(
+      readFileSync(join(tmp, '.copilot', 'mcp-config.json'), 'utf8'),
+    );
+    assert.ok(copilotJson.mcpServers.existingCopilot);
+    assert.deepEqual(copilotJson.mcpServers.hi0, {
+      type: 'http',
+      url: 'http://127.0.0.1:1108/mcp?user=copilot-cli',
+      tools: ['*'],
+      headers: { Authorization: 'Bearer hi0_u_test_copilotcli' },
+    });
+
+    const gooseYaml = readFileSync(join(tmp, '.config', 'goose', 'config.yaml'), 'utf8');
+    assert.ok(gooseYaml.includes('# keep top goose comment'));
+    assert.ok(gooseYaml.includes('# keep sibling extension comment'));
+    assert.ok(gooseYaml.includes('GOOSE_PROVIDER: anthropic'));
+    assert.ok(gooseYaml.includes('  developer:'));
+    assert.ok(gooseYaml.includes('  hi0:'));
+    assert.ok(gooseYaml.includes('uri: "http://127.0.0.1:1108/mcp?user=goose"'));
+    assert.ok(gooseYaml.includes('Authorization: "Bearer hi0_u_test_goose"'));
+
+    const kiroJson = JSON.parse(
+      readFileSync(join(tmp, '.kiro', 'settings', 'mcp.json'), 'utf8'),
+    );
+    assert.ok(kiroJson.mcpServers.existingKiro);
+    assert.deepEqual(kiroJson.mcpServers.hi0, {
+      url: 'http://127.0.0.1:1108/mcp?user=kiro',
+      headers: { Authorization: 'Bearer hi0_u_test_kiro' },
+    });
+
+    // Token sync updates all 5 new clients in-place without losing sibling entries or YAML comments
+    for (const id of ['zed', 'cline', 'copilot-cli', 'goose', 'kiro'] as const) {
+      const rotated = `hi0_u_rotated_${id.replace(/-/g, '')}`;
+      tokenByClient[id] = rotated;
+      assert.equal(reg.syncClientTokenIfLocal(id, rotated), true);
+      assert.equal(reg.getClient(id)?.connected, true);
+    }
+    const gooseAfterSync = readFileSync(join(tmp, '.config', 'goose', 'config.yaml'), 'utf8');
+    assert.ok(gooseAfterSync.includes('# keep top goose comment'));
+    assert.ok(gooseAfterSync.includes('# keep sibling extension comment'));
+    assert.ok(gooseAfterSync.includes('Authorization: "Bearer hi0_u_rotated_goose"'));
+    assert.equal(gooseAfterSync.includes('hi0_u_test_goose'), false);
+
     const claudeJson = JSON.parse(readFileSync(join(tmp, '.claude.json'), 'utf8'));
     assert.equal(claudeJson.theme, 'dark');
     assert.ok(claudeJson.mcpServers.existing);
@@ -329,7 +482,7 @@ test('HostMcpRegistry strictly converges to 9 Tier-1 clients, creates zero .hi0.
     assert.equal(agyJson.mcpServers.hi0.env.HI0_USER, 'antigravity');
     assert.equal(agyJson.mcpServers.hi0.env.HI0_TOKEN, 'hi0_u_test_antigravity');
 
-    // Uninstall all 5 cleanly (still zero .hi0.bak files)
+    // Uninstall all 14 cleanly (still zero .hi0.bak files)
     for (const id of HOST_MCP_CLIENT_IDS) {
       const res = reg.uninstall(id);
       assert.equal(res.client.connected, false);
@@ -338,6 +491,56 @@ test('HostMcpRegistry strictly converges to 9 Tier-1 clients, creates zero .hi0.
     const codexAfter = readFileSync(join(tmp, '.codex', 'config.toml'), 'utf8');
     assert.ok(codexAfter.includes('[mcp_servers.pencil]'));
     assert.ok(!codexAfter.includes('[mcp_servers.hi0]'));
+
+    const gooseAfterUninstall = readFileSync(join(tmp, '.config', 'goose', 'config.yaml'), 'utf8');
+    assert.ok(gooseAfterUninstall.includes('# keep top goose comment'));
+    assert.ok(gooseAfterUninstall.includes('# keep sibling extension comment'));
+    assert.ok(gooseAfterUninstall.includes('  developer:'));
+    assert.ok(!gooseAfterUninstall.includes('  hi0:'));
+
+    const zedAfterUninstall = JSON.parse(readFileSync(zedSettingsPath, 'utf8'));
+    assert.equal(zedAfterUninstall.theme, 'One Dark');
+    assert.ok(zedAfterUninstall.context_servers.existingZed);
+    assert.equal(zedAfterUninstall.context_servers.hi0, undefined);
+
+    // Standalone YAML helper idempotency, missing extensions section, and comment preservation
+    const yaml1 = upsertYamlMcpServer('', 'hi0', {
+      url: 'http://127.0.0.1:1108/mcp?user=goose',
+      token: 'tok_yaml_1',
+    });
+    const yaml2 = upsertYamlMcpServer(yaml1, 'hi0', {
+      url: 'http://127.0.0.1:1108/mcp?user=goose',
+      token: 'tok_yaml_1',
+    });
+    assert.equal(yaml1, yaml2);
+    assert.deepEqual(inspectYamlMcpServer(yaml1, ['hi0']), {
+      present: true,
+      hasCommand: false,
+      hasUrl: true,
+      url: 'http://127.0.0.1:1108/mcp?user=goose',
+      token: 'tok_yaml_1',
+    });
+    assert.equal(removeYamlMcpServer(yaml2, ['hi0']).trim(), '');
+
+    const yamlNoExtensions = '# user header\nGOOSE_MODEL: claude-sonnet-4\n';
+    const yamlAdded = upsertYamlMcpServer(yamlNoExtensions, 'hi0', {
+      url: 'http://127.0.0.1:1108/mcp?user=goose',
+      token: 'tok_yaml_2',
+    });
+    assert.ok(yamlAdded.includes('# user header'));
+    assert.ok(yamlAdded.includes('GOOSE_MODEL: claude-sonnet-4'));
+    assert.equal(inspectYamlMcpServer(yamlAdded, ['hi0']).token, 'tok_yaml_2');
+    assert.equal(removeYamlMcpServer(yamlAdded, ['hi0']), yamlNoExtensions);
+
+    const yamlEmptyExt = 'GOOSE_PROVIDER: openai\nextensions: {}\n';
+    const yamlFromEmpty = upsertYamlMcpServer(yamlEmptyExt, 'hi0', {
+      url: 'http://127.0.0.1:1108/mcp?user=goose',
+    });
+    assert.equal(inspectYamlMcpServer(yamlFromEmpty, ['hi0']).present, true);
+    assert.equal(
+      inspectYamlMcpServer(yamlFromEmpty, ['hi0']).url,
+      'http://127.0.0.1:1108/mcp?user=goose',
+    );
 
     // Standalone TOML helper idempotency
     const toml1 = upsertTomlHttpMcpServer('', 'hi0', 'http://127.0.0.1:1108/mcp?user=codex');

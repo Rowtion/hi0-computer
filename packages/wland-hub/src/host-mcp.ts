@@ -15,6 +15,11 @@ export const HOST_MCP_CLIENT_IDS = [
   'windsurf',
   'vscode',
   'opencode',
+  'zed',
+  'cline',
+  'copilot-cli',
+  'goose',
+  'kiro',
 ] as const;
 
 export type HostMcpClientId = (typeof HOST_MCP_CLIENT_IDS)[number];
@@ -352,6 +357,392 @@ export function upsertTomlStdioMcpServer(
   return `${cleaned}\n\n${block}`;
 }
 
+function getYamlLineIndent(line: string): number {
+  let indent = 0;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (ch === ' ') indent += 1;
+    else if (ch === '\t') indent += 2;
+    else break;
+  }
+  return indent;
+}
+
+function parseYamlScalarValue(rawValue: string): string | undefined {
+  const trimmed = rawValue.trim();
+  if (!trimmed || trimmed.startsWith('#')) return undefined;
+  const quote = trimmed[0];
+  if (quote === '"') {
+    let out = '';
+    let escape = false;
+    for (let i = 1; i < trimmed.length; i += 1) {
+      const ch = trimmed[i];
+      if (escape) {
+        if (ch === 'n') out += '\n';
+        else if (ch === 'r') out += '\r';
+        else if (ch === 't') out += '\t';
+        else out += ch;
+        escape = false;
+        continue;
+      }
+      if (ch === '\\') {
+        escape = true;
+        continue;
+      }
+      if (ch === '"') {
+        return out;
+      }
+      out += ch;
+    }
+    return undefined;
+  }
+  if (quote === "'") {
+    let out = '';
+    for (let i = 1; i < trimmed.length; i += 1) {
+      const ch = trimmed[i];
+      if (ch === "'") {
+        if (trimmed[i + 1] === "'") {
+          out += "'";
+          i += 1;
+          continue;
+        }
+        return out;
+      }
+      out += ch;
+    }
+    return undefined;
+  }
+  const commentMatch = trimmed.match(/\s+#/);
+  const bare = (commentMatch && commentMatch.index !== undefined
+    ? trimmed.slice(0, commentMatch.index)
+    : trimmed
+  ).trim();
+  if (!bare || bare === 'null' || bare === '~') return undefined;
+  return bare;
+}
+
+function parseYamlMappingLine(
+  line: string,
+): { indent: number; key: string; rawValue: string } | null {
+  const trimmed = line.trim();
+  if (!trimmed || trimmed.startsWith('#') || trimmed === '-' || trimmed.startsWith('- ')) {
+    return null;
+  }
+  const match = line.match(/^([ \t]*)("(?:\\.|[^"])*"|'[^']*'|[^#:\s][^:]*?)\s*:(.*)$/);
+  if (!match) return null;
+  const indent = getYamlLineIndent(match[1]);
+  const rawKey = match[2].trim();
+  const key =
+    (rawKey.startsWith('"') && rawKey.endsWith('"')) ||
+    (rawKey.startsWith("'") && rawKey.endsWith("'"))
+      ? rawKey.slice(1, -1)
+      : rawKey;
+  if (!key) return null;
+  return { indent, key, rawValue: match[3] };
+}
+
+/**
+ * Surgically remove `extensions.<name>` blocks from a Goose YAML config while preserving
+ * all comments, unrelated top-level keys, and sibling extensions byte-for-byte.
+ */
+export function removeYamlMcpServer(content: string, serverNames: readonly string[]): string {
+  const lines = content.split(/\r?\n/);
+  const targets = new Set(serverNames.map((n) => n.toLowerCase()));
+  const out: string[] = [];
+
+  let inExtensions = false;
+  let extensionsHeaderOutIdx = -1;
+  let extensionsHadRemainingChild = false;
+  let extensionsRemovedAny = false;
+  let extChildIndent: number | null = null;
+  let skipping = false;
+  let skipIndent = 0;
+
+  const finalizeExtensions = () => {
+    if (
+      inExtensions &&
+      extensionsRemovedAny &&
+      !extensionsHadRemainingChild &&
+      extensionsHeaderOutIdx >= 0 &&
+      extensionsHeaderOutIdx < out.length
+    ) {
+      out.splice(extensionsHeaderOutIdx, 1);
+    }
+    inExtensions = false;
+    extensionsHeaderOutIdx = -1;
+    extensionsHadRemainingChild = false;
+    extensionsRemovedAny = false;
+    extChildIndent = null;
+    skipping = false;
+  };
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    const isBlank = trimmed.length === 0;
+    const isComment = trimmed.startsWith('#');
+    const lineIndent = getYamlLineIndent(line);
+
+    if (skipping) {
+      if (isBlank) {
+        continue;
+      }
+      if (lineIndent > skipIndent) {
+        continue;
+      }
+      skipping = false;
+    }
+
+    if (!isBlank && !isComment && lineIndent === 0) {
+      finalizeExtensions();
+      const mapping = parseYamlMappingLine(line);
+      if (mapping && mapping.key.toLowerCase() === 'extensions') {
+        inExtensions = true;
+        extensionsHeaderOutIdx = out.length;
+      }
+      out.push(line);
+      continue;
+    }
+
+    if (inExtensions) {
+      if (!isBlank && !isComment) {
+        const mapping = parseYamlMappingLine(line);
+        if (mapping) {
+          if (extChildIndent === null) {
+            extChildIndent = mapping.indent;
+          }
+          if (mapping.indent === extChildIndent && targets.has(mapping.key.toLowerCase())) {
+            skipping = true;
+            skipIndent = mapping.indent;
+            extensionsRemovedAny = true;
+            continue;
+          }
+        }
+        extensionsHadRemainingChild = true;
+      }
+      out.push(line);
+      continue;
+    }
+
+    out.push(line);
+  }
+
+  finalizeExtensions();
+  const joined = out.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd();
+  return joined ? `${joined}\n` : '';
+}
+
+export function inspectYamlMcpServer(
+  content: string,
+  serverNames: readonly string[],
+): {
+  present: boolean;
+  hasCommand: boolean;
+  hasUrl: boolean;
+  command?: string;
+  scriptPath?: string;
+  url?: string;
+  hubUrl?: string;
+  token?: string;
+} {
+  const lines = content.split(/\r?\n/);
+  const targets = new Set(serverNames.map((n) => n.toLowerCase()));
+  let present = false;
+  let hasCommand = false;
+  let hasUrl = false;
+  let command: string | undefined;
+  let scriptPath: string | undefined;
+  let url: string | undefined;
+  let hubUrl: string | undefined;
+  let token: string | undefined;
+
+  let inExtensions = false;
+  let extChildIndent: number | null = null;
+  let inTarget = false;
+  let targetIndent = 0;
+  let propIndent: number | null = null;
+  let subSection: 'none' | 'headers' | 'env' | 'args' = 'none';
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const lineIndent = getYamlLineIndent(line);
+
+    if (lineIndent === 0) {
+      const mapping = parseYamlMappingLine(line);
+      inExtensions = Boolean(mapping && mapping.key.toLowerCase() === 'extensions');
+      extChildIndent = null;
+      inTarget = false;
+      propIndent = null;
+      subSection = 'none';
+      continue;
+    }
+
+    if (!inExtensions) continue;
+
+    if (inTarget && lineIndent <= targetIndent) {
+      inTarget = false;
+      propIndent = null;
+      subSection = 'none';
+    }
+
+    if (!inTarget) {
+      const mapping = parseYamlMappingLine(line);
+      if (!mapping) continue;
+      if (extChildIndent === null) {
+        extChildIndent = mapping.indent;
+      }
+      if (mapping.indent === extChildIndent && targets.has(mapping.key.toLowerCase())) {
+        present = true;
+        inTarget = true;
+        targetIndent = mapping.indent;
+        propIndent = null;
+        subSection = 'none';
+      }
+      continue;
+    }
+
+    if (propIndent === null) {
+      propIndent = lineIndent;
+    }
+
+    if (lineIndent === propIndent) {
+      subSection = 'none';
+      const mapping = parseYamlMappingLine(line);
+      if (!mapping) continue;
+      const keyLower = mapping.key.toLowerCase();
+      const val = parseYamlScalarValue(mapping.rawValue);
+      if (keyLower === 'uri' || keyLower === 'url') {
+        hasUrl = true;
+        if (val) url = val;
+      } else if (keyLower === 'cmd' || keyLower === 'command') {
+        hasCommand = true;
+        if (val) command = val;
+      } else if (keyLower === 'args') {
+        const trimmedVal = mapping.rawValue.trim();
+        if (trimmedVal.startsWith('[')) {
+          const firstArg = parseYamlScalarValue(trimmedVal.slice(1).split(',')[0] ?? '');
+          if (firstArg) scriptPath = firstArg;
+        } else {
+          subSection = 'args';
+        }
+      } else if (keyLower === 'headers') {
+        subSection = 'headers';
+      } else if (keyLower === 'env' || keyLower === 'envs') {
+        subSection = 'env';
+      }
+      continue;
+    }
+
+    if (lineIndent > propIndent) {
+      if (subSection === 'args') {
+        if (!scriptPath && trimmed.startsWith('- ')) {
+          const arg = parseYamlScalarValue(trimmed.slice(2));
+          if (arg) scriptPath = arg;
+        }
+        continue;
+      }
+      const mapping = parseYamlMappingLine(line);
+      if (!mapping) continue;
+      const keyLower = mapping.key.toLowerCase();
+      const val = parseYamlScalarValue(mapping.rawValue);
+      if (subSection === 'headers') {
+        if (keyLower === 'authorization' && val) {
+          token = token ?? extractBearerHeaderToken(val);
+        }
+      } else if (subSection === 'env') {
+        if (keyLower === 'hi0_hub_url' && val) hubUrl = val;
+        else if (keyLower === 'hi0_token' && val) token = val;
+      }
+    }
+  }
+
+  return {
+    present,
+    hasCommand,
+    hasUrl,
+    ...(command ? { command } : {}),
+    ...(scriptPath ? { scriptPath } : {}),
+    ...(url ? { url } : {}),
+    ...(hubUrl ? { hubUrl } : {}),
+    ...(token ? { token } : {}),
+  };
+}
+
+export function upsertYamlMcpServer(
+  content: string,
+  serverName: string,
+  opts: { url: string; token?: string },
+): string {
+  const cleaned = removeYamlMcpServer(content, LEGACY_SERVER_KEYS);
+  const buildEntryLines = (indentUnit: string): string[] => {
+    const ind1 = indentUnit;
+    const ind2 = `${indentUnit}${indentUnit}`;
+    const ind3 = `${indentUnit}${indentUnit}${indentUnit}`;
+    const entryLines = [
+      `${ind1}${serverName}:`,
+      `${ind2}name: ${serverName}`,
+      `${ind2}type: streamable_http`,
+      `${ind2}uri: ${JSON.stringify(opts.url)}`,
+      `${ind2}enabled: true`,
+    ];
+    if (opts.token) {
+      entryLines.push(
+        `${ind2}headers:`,
+        `${ind3}Authorization: ${JSON.stringify(`Bearer ${opts.token}`)}`,
+      );
+    }
+    return entryLines;
+  };
+
+  if (!cleaned.trim()) {
+    return `${['extensions:', ...buildEntryLines('  ')].join('\n')}\n`;
+  }
+
+  const lines = cleaned.replace(/\n$/, '').split(/\r?\n/);
+  let extIdx = -1;
+  let extRawValue = '';
+  for (let i = 0; i < lines.length; i += 1) {
+    const mapping = parseYamlMappingLine(lines[i]);
+    if (mapping && mapping.indent === 0 && mapping.key.toLowerCase() === 'extensions') {
+      extIdx = i;
+      extRawValue = mapping.rawValue;
+      break;
+    }
+  }
+
+  if (extIdx === -1) {
+    return `${cleaned.trimEnd()}\n\nextensions:\n${buildEntryLines('  ').join('\n')}\n`;
+  }
+
+  const strippedVal = extRawValue.replace(/\s+#.*$/, '').trim();
+  if (strippedVal === '{}' || strippedVal === 'null' || strippedVal === '~') {
+    lines[extIdx] = 'extensions:';
+    lines.splice(extIdx + 1, 0, ...buildEntryLines('  '));
+    return `${lines.join('\n').trimEnd()}\n`;
+  }
+
+  let insertAfter = extIdx;
+  let indentUnit = '  ';
+  let foundIndent = false;
+  for (let i = extIdx + 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const lineIndent = getYamlLineIndent(line);
+    if (!trimmed.startsWith('#') && lineIndent === 0) {
+      break;
+    }
+    if (!foundIndent && !trimmed.startsWith('#') && lineIndent > 0) {
+      indentUnit = ' '.repeat(lineIndent);
+      foundIndent = true;
+    }
+    insertAfter = i;
+  }
+
+  lines.splice(insertAfter + 1, 0, ...buildEntryLines(indentUnit));
+  return `${lines.join('\n').trimEnd()}\n`;
+}
+
 function writeFileAtomic(filePath: string, content: string): void {
   const dir = dirname(filePath);
   if (!fs.existsSync(dir)) {
@@ -650,7 +1041,7 @@ interface HostMcpClientDef {
   id: HostMcpClientId;
   name: string;
   transport: 'http' | 'stdio';
-  format: 'json' | 'toml';
+  format: 'json' | 'toml' | 'yaml';
   jsonKeyPath?: readonly string[];
   altJsonKeyPaths?: readonly (readonly string[])[];
   openApps: readonly string[];
@@ -974,6 +1365,186 @@ const CLIENT_DEFS: readonly HostMcpClientDef[] = [
               { type: 'remote', url: endpoint, enabled: true },
               token ?? '<YOUR_HI0_TOKEN>',
             ),
+          },
+        },
+        null,
+        2,
+      ),
+  },
+  {
+    id: 'zed',
+    name: 'Zed',
+    transport: 'http',
+    format: 'json',
+    jsonKeyPath: ['context_servers'],
+    openApps: ['Zed'],
+    winExecutables: (home, platform) => winProgramPaths(home, ['Zed\\Zed.exe'], platform),
+    resolveConfigPath: (home, _checkExists, platform) =>
+      platform === 'win32'
+        ? join(getAppSupportDir(home, platform), 'Zed', 'settings.json')
+        : join(getXdgConfigDir(home), 'zed', 'settings.json'),
+    detectPaths: (home, platform) => [
+      join(getXdgConfigDir(home), 'zed'),
+      join(getXdgConfigDir(home), 'zed', 'settings.json'),
+      ...(platform === 'win32' ? [join(getAppSupportDir(home, platform), 'Zed')] : []),
+      '/Applications/Zed.app',
+      '/opt/homebrew/bin/zed',
+      '/usr/local/bin/zed',
+      '/usr/bin/zed',
+      join(home, '.local', 'bin', 'zed'),
+      ...winProgramPaths(home, ['Zed\\Zed.exe'], platform),
+      ...winCliPaths(home, 'zed'),
+    ],
+    buildJsonEntry: ({ endpoint, token }) => withHttpBearerHeader({ url: endpoint }, token),
+    buildManualCommand: ({ endpoint, token }) =>
+      JSON.stringify(
+        {
+          context_servers: {
+            [SERVER_KEY]: withHttpBearerHeader({ url: endpoint }, token ?? '<YOUR_HI0_TOKEN>'),
+          },
+        },
+        null,
+        2,
+      ),
+  },
+  {
+    id: 'cline',
+    name: 'Cline',
+    transport: 'http',
+    format: 'json',
+    jsonKeyPath: ['mcpServers'],
+    openApps: ['Visual Studio Code'],
+    winExecutables: (home, platform) =>
+      winProgramPaths(home, ['Microsoft VS Code\\Code.exe'], platform),
+    resolveConfigPath: (home, _checkExists, platform) =>
+      join(
+        getAppSupportDir(home, platform),
+        'Code',
+        'User',
+        'globalStorage',
+        'saoudrizwan.claude-dev',
+        'settings',
+        'cline_mcp_settings.json',
+      ),
+    detectPaths: (home, platform) => [
+      join(
+        getAppSupportDir(home, platform),
+        'Code',
+        'User',
+        'globalStorage',
+        'saoudrizwan.claude-dev',
+      ),
+      join(
+        getAppSupportDir(home, platform),
+        'Code',
+        'User',
+        'globalStorage',
+        'saoudrizwan.claude-dev',
+        'settings',
+        'cline_mcp_settings.json',
+      ),
+    ],
+    buildJsonEntry: ({ endpoint, token }) =>
+      withHttpBearerHeader({ type: 'streamableHttp', url: endpoint, disabled: false }, token),
+    buildManualCommand: ({ endpoint, token }) =>
+      JSON.stringify(
+        {
+          mcpServers: {
+            [SERVER_KEY]: withHttpBearerHeader(
+              { type: 'streamableHttp', url: endpoint, disabled: false },
+              token ?? '<YOUR_HI0_TOKEN>',
+            ),
+          },
+        },
+        null,
+        2,
+      ),
+  },
+  {
+    id: 'copilot-cli',
+    name: 'GitHub Copilot CLI',
+    transport: 'http',
+    format: 'json',
+    jsonKeyPath: ['mcpServers'],
+    openApps: ['iTerm', 'Terminal'],
+    resolveConfigPath: (home) => join(home, '.copilot', 'mcp-config.json'),
+    detectPaths: (home) => [
+      join(home, '.copilot'),
+      join(home, '.copilot', 'mcp-config.json'),
+      '/opt/homebrew/bin/copilot',
+      '/usr/local/bin/copilot',
+      '/usr/bin/copilot',
+      join(home, '.local', 'bin', 'copilot'),
+      join(home, '.npm-global', 'bin', 'copilot'),
+      ...winCliPaths(home, 'copilot'),
+    ],
+    buildJsonEntry: ({ endpoint, token }) =>
+      withHttpBearerHeader({ type: 'http', url: endpoint, tools: ['*'] }, token),
+    buildManualCommand: ({ endpoint, token }) =>
+      JSON.stringify(
+        {
+          mcpServers: {
+            [SERVER_KEY]: withHttpBearerHeader(
+              { type: 'http', url: endpoint, tools: ['*'] },
+              token ?? '<YOUR_HI0_TOKEN>',
+            ),
+          },
+        },
+        null,
+        2,
+      ),
+  },
+  {
+    id: 'goose',
+    name: 'Goose',
+    transport: 'http',
+    format: 'yaml',
+    openApps: ['Goose', 'iTerm', 'Terminal'],
+    winExecutables: (home, platform) => winProgramPaths(home, ['Goose\\Goose.exe'], platform),
+    resolveConfigPath: (home) => join(getXdgConfigDir(home), 'goose', 'config.yaml'),
+    detectPaths: (home, platform) => [
+      join(getXdgConfigDir(home), 'goose'),
+      join(getXdgConfigDir(home), 'goose', 'config.yaml'),
+      '/Applications/Goose.app',
+      '/opt/homebrew/bin/goose',
+      '/usr/local/bin/goose',
+      '/usr/bin/goose',
+      join(home, '.local', 'bin', 'goose'),
+      ...winProgramPaths(home, ['Goose\\Goose.exe'], platform),
+      ...winCliPaths(home, 'goose'),
+    ],
+    buildManualCommand: ({ endpoint, token }) =>
+      upsertYamlMcpServer('', SERVER_KEY, {
+        url: endpoint,
+        token: token ?? '<YOUR_HI0_TOKEN>',
+      }).trim(),
+  },
+  {
+    id: 'kiro',
+    name: 'Kiro',
+    transport: 'http',
+    format: 'json',
+    jsonKeyPath: ['mcpServers'],
+    openApps: ['Kiro'],
+    winExecutables: (home, platform) => winProgramPaths(home, ['Kiro\\Kiro.exe'], platform),
+    resolveConfigPath: (home) => join(home, '.kiro', 'settings', 'mcp.json'),
+    detectPaths: (home, platform) => [
+      join(home, '.kiro'),
+      join(home, '.kiro', 'settings', 'mcp.json'),
+      '/Applications/Kiro.app',
+      '/opt/homebrew/bin/kiro',
+      '/usr/local/bin/kiro',
+      '/usr/bin/kiro',
+      join(home, '.local', 'bin', 'kiro'),
+      ...winProgramPaths(home, ['Kiro\\Kiro.exe'], platform),
+      ...winCliPaths(home, 'kiro'),
+    ],
+    buildJsonEntry: ({ endpoint, token }) => withHttpBearerHeader({ url: endpoint }, token),
+    buildManualCommand: ({ endpoint, token }) =>
+      JSON.stringify(
+        {
+          mcpServers: {
+            [SERVER_KEY]: withHttpBearerHeader({ url: endpoint }, token ?? '<YOUR_HI0_TOKEN>'),
           },
         },
         null,
@@ -1314,6 +1885,12 @@ export class HostMcpRegistry {
       } catch {
         inspected = { present: false, hasCommand: false, hasUrl: false };
       }
+    } else if (def.format === 'yaml') {
+      try {
+        inspected = inspectYamlMcpServer(raw, LEGACY_SERVER_KEYS);
+      } catch {
+        inspected = { present: false, hasCommand: false, hasUrl: false };
+      }
     } else {
       const keyPaths: Array<readonly string[]> = [];
       if (def.jsonKeyPath) keyPaths.push(def.jsonKeyPath);
@@ -1504,6 +2081,12 @@ export class HostMcpRegistry {
       if (def.format === 'toml') {
         try {
           inspected = inspectTomlMcpServer(fs.readFileSync(cfg, 'utf8'), LEGACY_SERVER_KEYS);
+        } catch {
+          continue;
+        }
+      } else if (def.format === 'yaml') {
+        try {
+          inspected = inspectYamlMcpServer(fs.readFileSync(cfg, 'utf8'), LEGACY_SERVER_KEYS);
         } catch {
           continue;
         }
@@ -1821,6 +2404,13 @@ export class HostMcpRegistry {
             })
           : upsertTomlHttpMcpServer(prev, SERVER_KEY, ctx.endpoint, ctx.token);
       writeFileAtomic(cfg, next);
+    } else if (def.format === 'yaml') {
+      const prev = fs.existsSync(cfg) ? fs.readFileSync(cfg, 'utf8') : '';
+      const next = upsertYamlMcpServer(prev, SERVER_KEY, {
+        url: ctx.endpoint,
+        token: ctx.token,
+      });
+      writeFileAtomic(cfg, next);
     } else {
       const obj = readJsonObject(cfg);
       const keyPath = def.jsonKeyPath ?? ['mcpServers'];
@@ -1858,6 +2448,10 @@ export class HostMcpRegistry {
       if (def.format === 'toml') {
         const prev = fs.readFileSync(cfg, 'utf8');
         const next = removeTomlMcpServer(prev, LEGACY_SERVER_KEYS);
+        writeFileAtomic(cfg, next);
+      } else if (def.format === 'yaml') {
+        const prev = fs.readFileSync(cfg, 'utf8');
+        const next = removeYamlMcpServer(prev, LEGACY_SERVER_KEYS);
         writeFileAtomic(cfg, next);
       } else {
         const obj = readJsonObject(cfg);
