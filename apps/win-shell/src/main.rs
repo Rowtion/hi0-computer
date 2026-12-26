@@ -420,6 +420,44 @@ fn should_label_hide(is_window_visible: bool, is_minimized: bool) -> bool {
     is_window_visible && !is_minimized
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TrayToggleLabelState {
+    is_hide: bool,
+    locale: &'static str,
+}
+
+impl TrayToggleLabelState {
+    fn new(is_hide: bool, locale: &'static str) -> Self {
+        Self { is_hide, locale }
+    }
+
+    fn label_for(is_hide: bool, locale: &'static str) -> &'static str {
+        let s = ShellStrings::for_locale(locale);
+        if is_hide {
+            s.hide_window
+        } else {
+            s.open_space
+        }
+    }
+
+    fn current_label(&self) -> &'static str {
+        Self::label_for(self.is_hide, self.locale)
+    }
+
+    fn is_hide_changed(&self, is_hide: bool) -> bool {
+        self.is_hide != is_hide
+    }
+
+    fn update(&mut self, is_hide: bool, locale: &'static str) -> Option<&'static str> {
+        if self.is_hide == is_hide && self.locale == locale {
+            return None;
+        }
+        self.is_hide = is_hide;
+        self.locale = locale;
+        Some(self.current_label())
+    }
+}
+
 fn should_apply_shell_wake(
     cmd: &ShellWakeCommand,
     is_window_visible: bool,
@@ -2487,14 +2525,12 @@ fn main() {
 
     // Build native Windows system tray menu
     let s = ShellStrings::for_locale(initial_locale);
+    let mut tray_toggle_label_state =
+        TrayToggleLabelState::new(show_window_on_launch, initial_locale);
     let tray_menu = Menu::new();
     let item_toggle = MenuItem::with_id(
         "toggle",
-        if show_window_on_launch {
-            s.hide_window
-        } else {
-            s.open_space
-        },
+        tray_toggle_label_state.current_label(),
         true,
         None,
     );
@@ -2633,6 +2669,13 @@ fn main() {
             }
         };
 
+        let sync_tray_toggle_label =
+            |state: &mut TrayToggleLabelState, is_hide: bool, loc: &'static str| {
+                if let Some(label) = state.update(is_hide, loc) {
+                    item_toggle.set_text(label);
+                }
+            };
+
         let restore_and_focus_window = |webview: &mut Option<wry::WebView>,
                                         webview_invalidated: &mut bool,
                                         webview_loaded_hub: &mut bool,
@@ -2642,7 +2685,8 @@ fn main() {
                                         user_hid_window: &mut bool,
                                         dismissed_wake_session_key: &mut Option<String>,
                                         is_window_visible: &mut bool,
-                                        loc: &str,
+                                        tray_toggle_label_state: &mut TrayToggleLabelState,
+                                        loc: &'static str,
                                         is_dark: bool| {
             hide_unload.cancel();
             *user_hid_window = false;
@@ -2663,7 +2707,7 @@ fn main() {
             #[cfg(windows)]
             request_window_attention(window.hwnd());
             *is_window_visible = true;
-            item_toggle.set_text(ShellStrings::for_locale(loc).hide_window);
+            sync_tray_toggle_label(tray_toggle_label_state, true, loc);
         };
 
         match event {
@@ -2683,20 +2727,20 @@ fn main() {
                         HIDE_UNLOAD_GRACE,
                     );
                 }
-                let loc = *locale_ref.lock().unwrap();
-                item_toggle.set_text(ShellStrings::for_locale(loc).open_space);
+                if tray_toggle_label_state.is_hide_changed(false) {
+                    let loc = *locale_ref.lock().unwrap();
+                    sync_tray_toggle_label(&mut tray_toggle_label_state, false, loc);
+                }
             }
             Event::WindowEvent {
                 event: WindowEvent::Resized(_),
                 ..
             } => {
-                let loc = *locale_ref.lock().unwrap();
-                let s = ShellStrings::for_locale(loc);
-                item_toggle.set_text(if should_label_hide(is_window_visible, window.is_minimized()) {
-                    s.hide_window
-                } else {
-                    s.open_space
-                });
+                let is_hide = should_label_hide(is_window_visible, window.is_minimized());
+                if tray_toggle_label_state.is_hide_changed(is_hide) {
+                    let loc = *locale_ref.lock().unwrap();
+                    sync_tray_toggle_label(&mut tray_toggle_label_state, is_hide, loc);
+                }
             }
             Event::WindowEvent {
                 event: WindowEvent::ThemeChanged(new_theme),
@@ -2729,14 +2773,13 @@ fn main() {
                 user_hid_window = false;
                 dismissed_wake_session_key = None;
                 is_window_visible = true;
-                let loc = *locale_ref.lock().unwrap();
-                let s = ShellStrings::for_locale(loc);
-                item_toggle.set_text(if should_label_hide(is_window_visible, window.is_minimized()) {
-                    s.hide_window
-                } else {
-                    s.open_space
-                });
+                let is_hide = should_label_hide(is_window_visible, window.is_minimized());
+                if tray_toggle_label_state.is_hide_changed(is_hide) {
+                    let loc = *locale_ref.lock().unwrap();
+                    sync_tray_toggle_label(&mut tray_toggle_label_state, is_hide, loc);
+                }
                 if !webview_loaded_hub || webview.is_none() || webview_invalidated {
+                    let loc = *locale_ref.lock().unwrap();
                     let is_dark = theme_preference.resolve_is_dark(system_dark);
                     ensure_webview_loaded(
                         &mut webview,
@@ -2784,6 +2827,7 @@ fn main() {
                         &mut user_hid_window,
                         &mut dismissed_wake_session_key,
                         &mut is_window_visible,
+                        &mut tray_toggle_label_state,
                         loc,
                         is_dark,
                     );
@@ -2845,7 +2889,7 @@ fn main() {
                         }
                     }
                     is_window_visible = true;
-                    item_toggle.set_text(ShellStrings::for_locale(loc).hide_window);
+                    sync_tray_toggle_label(&mut tray_toggle_label_state, true, loc);
                 }
                 UserEvent::HubReady {
                     url,
@@ -2893,7 +2937,7 @@ fn main() {
                             window.set_visible(true);
                             window.set_focus();
                             is_window_visible = true;
-                            item_toggle.set_text(s.hide_window);
+                            sync_tray_toggle_label(&mut tray_toggle_label_state, true, loc);
                         }
                     }
                 }
@@ -3143,7 +3187,7 @@ fn main() {
                     window.set_visible(true);
                     window.set_focus();
                     is_window_visible = true;
-                    item_toggle.set_text(ShellStrings::for_locale(loc).hide_window);
+                    sync_tray_toggle_label(&mut tray_toggle_label_state, true, loc);
                 }
                 UserEvent::ResolvePickFolder { id, path } => {
                     let id_json = serde_json::to_string(&id).unwrap_or_else(|_| "\"\"".to_string());
@@ -3167,8 +3211,10 @@ fn main() {
                     }
                     IpcMessage::Minimize => {
                         window.set_minimized(true);
-                        let loc = *locale_ref.lock().unwrap();
-                        item_toggle.set_text(ShellStrings::for_locale(loc).open_space);
+                        if tray_toggle_label_state.is_hide_changed(false) {
+                            let loc = *locale_ref.lock().unwrap();
+                            sync_tray_toggle_label(&mut tray_toggle_label_state, false, loc);
+                        }
                     }
                     IpcMessage::Close => {
                         user_hid_window = true;
@@ -3182,8 +3228,10 @@ fn main() {
                                 HIDE_UNLOAD_GRACE,
                             );
                         }
-                        let loc = *locale_ref.lock().unwrap();
-                        item_toggle.set_text(ShellStrings::for_locale(loc).open_space);
+                        if tray_toggle_label_state.is_hide_changed(false) {
+                            let loc = *locale_ref.lock().unwrap();
+                            sync_tray_toggle_label(&mut tray_toggle_label_state, false, loc);
+                        }
                     }
                     IpcMessage::PickFolder { id } => {
                         let pick_proxy = proxy.clone();
@@ -3207,12 +3255,10 @@ fn main() {
                                 let g = hub_state.lock().unwrap();
                                 (g.loaded, g.port)
                             };
-                            item_toggle.set_text(
-                                if should_label_hide(is_window_visible, window.is_minimized()) {
-                                    s.hide_window
-                                } else {
-                                    s.open_space
-                                },
+                            sync_tray_toggle_label(
+                                &mut tray_toggle_label_state,
+                                should_label_hide(is_window_visible, window.is_minimized()),
+                                next,
                             );
                             item_runtime.set_text(if loaded {
                                 format!("{} · :{port}", s.runtime_running)
@@ -3353,6 +3399,7 @@ fn main() {
                         &mut user_hid_window,
                         &mut dismissed_wake_session_key,
                         &mut is_window_visible,
+                        &mut tray_toggle_label_state,
                         loc,
                         is_dark,
                     );
@@ -3360,7 +3407,6 @@ fn main() {
                 UserEvent::TrayMenu(id) => match id.as_str() {
                     "toggle" => {
                         let loc = *locale_ref.lock().unwrap();
-                        let s = ShellStrings::for_locale(loc);
                         if should_label_hide(is_window_visible, window.is_minimized()) {
                             user_hid_window = true;
                             dismissed_wake_session_key = last_wake_session_key.clone();
@@ -3373,7 +3419,7 @@ fn main() {
                                     HIDE_UNLOAD_GRACE,
                                 );
                             }
-                            item_toggle.set_text(s.open_space);
+                            sync_tray_toggle_label(&mut tray_toggle_label_state, false, loc);
                         } else {
                             let is_dark = theme_preference.resolve_is_dark(system_dark);
                             restore_and_focus_window(
@@ -3386,6 +3432,7 @@ fn main() {
                                 &mut user_hid_window,
                                 &mut dismissed_wake_session_key,
                                 &mut is_window_visible,
+                                &mut tray_toggle_label_state,
                                 loc,
                                 is_dark,
                             );
@@ -3420,7 +3467,7 @@ fn main() {
                         window.set_visible(true);
                         window.set_focus();
                         is_window_visible = true;
-                        item_toggle.set_text(s.hide_window);
+                        sync_tray_toggle_label(&mut tray_toggle_label_state, true, loc);
                         if loaded {
                             let target = build_hub_auth_url("127.0.0.1", port, &token);
                             hub_url = Some(target.clone());
@@ -3560,9 +3607,10 @@ mod tests {
         stop_hub_for_restart_if_generation, wait_for_hub_readiness, ActiveErrorPage,
         EnsureWebViewAction, HideUnloadScheduler, HubCrashAction, HubReadinessOutcome,
         HubSpawnTransition, HubState, InitialWindowBounds, IpcMessage, MainFrameNavPolicy,
-        NewWindowPolicy, PreSpawnHubAction, WebViewCrashTracker, WebViewFailureAction,
-        HIDE_UNLOAD_GRACE, NATIVE_BRIDGE_INIT_SCRIPT,
+        NewWindowPolicy, PreSpawnHubAction, TrayToggleLabelState, WebViewCrashTracker,
+        WebViewFailureAction, HIDE_UNLOAD_GRACE, NATIVE_BRIDGE_INIT_SCRIPT,
     };
+    use crate::i18n::ShellStrings;
     use crate::runtime::{
         build_hub_auth_url, build_hub_process_command, build_terminate_stale_hub_ps_script,
         classify_hub_status_probe, generate_hub_session_token,
@@ -3744,6 +3792,58 @@ mod tests {
         assert!(should_label_hide(true, false));
         assert!(!should_label_hide(true, true));
         assert!(!should_label_hide(false, false));
+    }
+
+    #[test]
+    fn caches_tray_toggle_label_state_and_skips_redundant_updates() {
+        let mut state = TrayToggleLabelState::new(true, "en");
+        assert_eq!(
+            state.current_label(),
+            ShellStrings::for_locale("en").hide_window
+        );
+
+        // Repeated resize ticks with unchanged visible/unminimized state skip updates
+        let visible_is_hide = should_label_hide(true, false);
+        assert!(!state.is_hide_changed(visible_is_hide));
+        assert_eq!(state.update(visible_is_hide, "en"), None);
+
+        // Minimize transition flips is_hide and returns the "Open" label once
+        let minimized_is_hide = should_label_hide(true, true);
+        assert!(state.is_hide_changed(minimized_is_hide));
+        assert_eq!(
+            state.update(minimized_is_hide, "en"),
+            Some(ShellStrings::for_locale("en").open_space)
+        );
+        assert!(!state.is_hide_changed(minimized_is_hide));
+        assert_eq!(state.update(minimized_is_hide, "en"), None);
+
+        // Restore and subsequent focus gains update once, then short-circuit
+        assert!(state.is_hide_changed(visible_is_hide));
+        assert_eq!(
+            state.update(visible_is_hide, "en"),
+            Some(ShellStrings::for_locale("en").hide_window)
+        );
+        assert!(!state.is_hide_changed(visible_is_hide));
+        assert_eq!(state.update(visible_is_hide, "en"), None);
+
+        // Locale updates refresh the label even when visibility state is unchanged
+        assert_eq!(
+            state.update(visible_is_hide, "zh-Hans"),
+            Some(ShellStrings::for_locale("zh-Hans").hide_window)
+        );
+        assert_eq!(state.update(visible_is_hide, "zh-Hans"), None);
+
+        // Hide/locale transition keeps cache synchronized
+        let hidden_is_hide = should_label_hide(false, false);
+        assert!(state.is_hide_changed(hidden_is_hide));
+        assert_eq!(
+            state.update(hidden_is_hide, "zh-Hans"),
+            Some(ShellStrings::for_locale("zh-Hans").open_space)
+        );
+        assert_eq!(
+            state.update(hidden_is_hide, "en"),
+            Some(ShellStrings::for_locale("en").open_space)
+        );
     }
 
     #[test]
