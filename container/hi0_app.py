@@ -14,9 +14,29 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import zipfile
+import zlib
 
 USER_APPS_ROOT = os.environ.get("HI0_USER_APPS_DIR", "/opt/hi0-apps/user")
+
+
+def _parse_positive_float_env(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+        return val if val > 0 else default
+    except ValueError:
+        return default
+
+
+TAR_EXTRACT_TIMEOUT_SECONDS = _parse_positive_float_env(
+    "HI0_APP_EXTRACT_TIMEOUT", 120.0
+)
+MAX_ARCHIVE_MEMBERS = 50_000
+MAX_ARCHIVE_BYTES = 2 * 1024 * 1024 * 1024
 ARCHIVE_SUFFIXES = (
     ".tar.gz",
     ".tgz",
@@ -97,6 +117,12 @@ def slugify_app_id(raw: str) -> str:
     ].rstrip("-")
 
 
+def _resolve_slug(app_id: str | None, fallback: str) -> str:
+    if app_id is not None:
+        return app_id.strip()
+    return slugify_app_id(fallback)
+
+
 def humanize_title(raw: str) -> str:
     return (
         " ".join(w.capitalize() for w in slugify_app_id(raw).split("-") if w) or "App"
@@ -143,14 +169,18 @@ def detect_archive_entrypoint(app_dir: str, hint: str = "") -> str | None:
     hint_tokens = {t for t in hint_slug.split("-") if len(t) >= 2}
     embedded_exec = _parse_embedded_desktop(app_dir).get("exec", "")
     if embedded_exec:
-        exe = (shlex.split(embedded_exec) or [""])[0]
-        for cand in (
-            exe if os.path.isabs(exe) else os.path.join(app_dir, exe),
-            os.path.join(app_dir, os.path.basename(exe)),
-            os.path.join(app_dir, "bin", os.path.basename(exe)),
-        ):
-            if os.path.isfile(cand) and _is_elf_or_script(cand):
-                return cand
+        try:
+            exe = (shlex.split(embedded_exec) or [""])[0]
+        except ValueError:
+            exe = ""
+        if exe:
+            for cand in (
+                exe if os.path.isabs(exe) else os.path.join(app_dir, exe),
+                os.path.join(app_dir, os.path.basename(exe)),
+                os.path.join(app_dir, "bin", os.path.basename(exe)),
+            ):
+                if os.path.isfile(cand) and _is_elf_or_script(cand):
+                    return cand
     scored: list[tuple[int, str]] = []
     for d, base in ((app_dir, 40), (os.path.join(app_dir, "bin"), 25)):
         if not os.path.isdir(d):
@@ -230,6 +260,30 @@ def detect_archive_icon(app_dir: str, hint: str = "") -> str | None:
     return min(scored, key=lambda p: (-p[0], len(p[1])))[1] if scored else None
 
 
+def _atomic_write_text(path: str, content: str, mode: int) -> None:
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(
+        prefix=f".{os.path.basename(path)}.",
+        suffix=".tmp",
+        dir=parent,
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            if os.path.lexists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
 def _copy_icon_to_store(icon_src: str | None, slug: str, icons_dir: str) -> str | None:
     if not icon_src or not os.path.isfile(icon_src):
         return icon_src
@@ -238,7 +292,22 @@ def _copy_icon_to_store(icon_src: str | None, slug: str, icons_dir: str) -> str 
         return None
     target = os.path.join(icons_dir, f"{slug}{ext}")
     if os.path.abspath(icon_src) != os.path.abspath(target):
-        shutil.copy2(icon_src, target)
+        fd, tmp_path = tempfile.mkstemp(
+            prefix=f".{slug}.",
+            suffix=f"{ext}.tmp",
+            dir=icons_dir,
+        )
+        os.close(fd)
+        try:
+            shutil.copy2(icon_src, tmp_path)
+            os.replace(tmp_path, target)
+        except Exception:
+            try:
+                if os.path.lexists(tmp_path):
+                    os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
     return target
 
 
@@ -262,9 +331,7 @@ def write_wrapper_script(
         *([f"cd {shlex.quote(cwd)}"] if cwd else []),
         f'exec {" ".join(shlex.quote(t) for t in cmd)} "$@"',
     ]
-    with open(wrapper_path, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines) + "\n")
-    os.chmod(wrapper_path, 0o755)
+    _atomic_write_text(wrapper_path, "\n".join(lines) + "\n", 0o755)
 
 
 def write_desktop_entry(
@@ -299,9 +366,7 @@ def write_desktop_entry(
         )
         if v
     )
-    with open(desktop_path, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines) + "\n")
-    os.chmod(desktop_path, 0o644)
+    _atomic_write_text(desktop_path, "\n".join(lines) + "\n", 0o644)
 
 
 def _finalize_app(
@@ -352,6 +417,117 @@ def _finalize_app(
     }
 
 
+def _validate_zip_members(zf: zipfile.ZipFile, stage: str) -> str | None:
+    infos = zf.infolist()
+    if len(infos) > MAX_ARCHIVE_MEMBERS:
+        return f"Archive exceeds maximum member limit ({len(infos)} > {MAX_ARCHIVE_MEMBERS})"
+    stage_real = os.path.realpath(stage)
+    total_bytes = 0
+    for info in infos:
+        raw_name = info.filename
+        if "\x00" in raw_name:
+            return f"Unsafe zip member path: {raw_name!r}"
+        normalized = raw_name.replace("\\", "/")
+        parts = [p for p in normalized.split("/") if p]
+        if (
+            normalized.startswith("/")
+            or os.path.isabs(raw_name)
+            or ".." in parts
+            or (parts and ":" in parts[0])
+        ):
+            return f"Unsafe zip member path: {raw_name}"
+        target_real = os.path.realpath(os.path.join(stage_real, normalized))
+        try:
+            in_stage = os.path.commonpath([stage_real, target_real]) == stage_real
+        except ValueError:
+            in_stage = False
+        if not in_stage:
+            return f"Unsafe zip member path: {raw_name}"
+        if info.file_size < 0:
+            return f"Invalid zip member size for: {raw_name}"
+        total_bytes += info.file_size
+        if total_bytes > MAX_ARCHIVE_BYTES:
+            return f"Archive exceeds maximum uncompressed size ({total_bytes} > {MAX_ARCHIVE_BYTES} bytes)"
+    return None
+
+
+def _validate_staged_tree(stage: str) -> str | None:
+    members = 0
+    total_bytes = 0
+    for root, dirs, files in os.walk(stage):
+        members += len(dirs) + len(files)
+        if members > MAX_ARCHIVE_MEMBERS:
+            return f"Archive exceeds maximum member limit ({members} > {MAX_ARCHIVE_MEMBERS})"
+        for fname in files:
+            full = os.path.join(root, fname)
+            try:
+                if not os.path.islink(full):
+                    total_bytes += os.path.getsize(full)
+            except OSError:
+                continue
+            if total_bytes > MAX_ARCHIVE_BYTES:
+                return f"Archive exceeds maximum uncompressed size ({total_bytes} > {MAX_ARCHIVE_BYTES} bytes)"
+    return None
+
+
+def _extract_archive_to_stage(
+    abs_archive: str,
+    stage: str,
+    base_hint: str,
+    *,
+    timeout: float,
+) -> str | None:
+    if abs_archive.lower().endswith(".zip"):
+        try:
+            with zipfile.ZipFile(abs_archive, "r") as zf:
+                err = _validate_zip_members(zf, stage)
+                if err:
+                    return err
+                zf.extractall(stage)
+        except (
+            zipfile.BadZipFile,
+            zipfile.LargeZipFile,
+            zlib.error,
+            OSError,
+            RuntimeError,
+        ) as exc:
+            return f"Failed to extract zip archive {base_hint}: {exc}"
+        return None
+
+    try:
+        subprocess.run(
+            [
+                "tar",
+                *(
+                    ["--use-compress-program=unzstd", "-xf"]
+                    if abs_archive.lower().endswith(".tar.zst")
+                    else ["-xf"]
+                ),
+                abs_archive,
+                "-C",
+                stage,
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return f"Archive extraction timed out after {timeout:g}s: {base_hint}"
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or exc.stdout or "").strip()
+        if len(detail) > 400:
+            detail = detail[:400] + "..."
+        return (
+            f"Failed to extract archive {base_hint}: {detail}"
+            if detail
+            else f"Failed to extract archive {base_hint} (exit code {exc.returncode})"
+        )
+    except OSError as exc:
+        return f"Failed to extract archive {base_hint}: {exc}"
+    return _validate_staged_tree(stage)
+
+
 def install_archive(
     archive_path: str,
     *,
@@ -360,89 +536,148 @@ def install_archive(
     explicit_exec: str | None = None,
     icon_path: str | None = None,
     root: str | None = None,
+    timeout: float | None = None,
 ) -> dict:
     abs_archive = os.path.abspath(archive_path)
     if not os.path.isfile(abs_archive):
         return {"ok": False, "error": f"Archive not found: {archive_path}"}
     dirs, base_hint = ensure_user_app_dirs(root), os.path.basename(abs_archive)
-    slug = slugify_app_id(app_id or name or base_hint)
+    slug = _resolve_slug(app_id, name or base_hint)
     if not SAFE_SLUG_RE.match(slug):
         return {"ok": False, "error": f"Invalid app id: {slug}"}
+    effective_timeout = (
+        TAR_EXTRACT_TIMEOUT_SECONDS if timeout is None else float(timeout)
+    )
     stage, final_dir = (
         os.path.join(dirs["apps"], f".stage-{slug}-{os.getpid()}"),
         os.path.join(dirs["apps"], slug),
     )
+    backup_dir = os.path.join(dirs["apps"], f".backup-{slug}-{os.getpid()}")
     shutil.rmtree(stage, ignore_errors=True)
     os.makedirs(stage, exist_ok=True)
     try:
-        if abs_archive.lower().endswith(".zip"):
-            with zipfile.ZipFile(abs_archive, "r") as zf:
-                zf.extractall(stage)
-        else:
-            subprocess.run(
-                [
-                    "tar",
-                    *(
-                        ["--use-compress-program=unzstd", "-xf"]
-                        if abs_archive.lower().endswith(".tar.zst")
-                        else ["-xf"]
-                    ),
-                    abs_archive,
-                    "-C",
-                    stage,
-                ],
-                check=True,
-            )
+        extract_err = _extract_archive_to_stage(
+            abs_archive, stage, base_hint, timeout=effective_timeout
+        )
+        if extract_err:
+            return {"ok": False, "error": extract_err}
+
         entries = [e for e in os.listdir(stage) if e != "__MACOSX"]
+        if not entries:
+            return {"ok": False, "error": f"Archive is empty: {base_hint}"}
         src_root = (
             os.path.join(stage, entries[0])
             if len(entries) == 1 and os.path.isdir(os.path.join(stage, entries[0]))
             else stage
         )
-        shutil.rmtree(final_dir, ignore_errors=True)
-        shutil.move(src_root, final_dir)
+
+        # Validate entrypoint, desktop metadata, and icon on staged files before touching final_dir.
+        embedded = _parse_embedded_desktop(src_root)
+        if explicit_exec:
+            if os.path.isabs(explicit_exec):
+                staged_entry: str | None = explicit_exec
+                final_entry_bin = explicit_exec
+            else:
+                src_real = os.path.realpath(src_root)
+                cand_entry = os.path.join(src_root, explicit_exec)
+                cand_real = os.path.realpath(cand_entry)
+                try:
+                    in_src = os.path.commonpath([src_real, cand_real]) == src_real
+                except ValueError:
+                    in_src = False
+                if not in_src:
+                    return {
+                        "ok": False,
+                        "error": f"Invalid --exec path outside archive root: {explicit_exec}",
+                    }
+                staged_entry = cand_entry
+                final_entry_bin = os.path.join(
+                    final_dir, os.path.relpath(cand_entry, src_root)
+                )
+        else:
+            staged_entry = detect_archive_entrypoint(src_root, hint=name or base_hint)
+            final_entry_bin = (
+                os.path.join(final_dir, os.path.relpath(staged_entry, src_root))
+                if staged_entry
+                else ""
+            )
+
+        if not staged_entry or not os.path.isfile(staged_entry):
+            return {
+                "ok": False,
+                "error": f"No runnable executable was auto-detected in {base_hint}. Re-run with --exec <relative-binary>.",
+            }
+
+        try:
+            os.chmod(
+                staged_entry,
+                os.stat(staged_entry).st_mode
+                | stat.S_IXUSR
+                | stat.S_IXGRP
+                | stat.S_IXOTH,
+            )
+        except OSError:
+            pass
+
+        electron = is_electron_dir(src_root)
+        title = name or embedded.get("name") or humanize_title(slug)
+        detected_icon = (
+            detect_archive_icon(src_root, hint=slug) if not icon_path else None
+        )
+        final_icon_src = (
+            icon_path
+            if icon_path
+            else (
+                os.path.join(final_dir, os.path.relpath(detected_icon, src_root))
+                if detected_icon
+                else None
+            )
+        )
+
+        # Swap existing installation to a sibling backup so we can roll back on any failure.
+        shutil.rmtree(backup_dir, ignore_errors=True)
+        had_existing = os.path.lexists(final_dir)
+        moved_new = False
+        try:
+            if had_existing:
+                shutil.move(final_dir, backup_dir)
+            shutil.move(src_root, final_dir)
+            moved_new = True
+            result = _finalize_app(
+                dirs,
+                slug,
+                title,
+                [final_entry_bin],
+                cwd=final_dir,
+                icon_src=final_icon_src,
+                comment=embedded.get("comment") or f"Installed from {base_hint}",
+                source_kind="archive",
+                install_dir=final_dir,
+                electron=electron,
+                extra={"electron": electron, "entrypoint": final_entry_bin},
+            )
+        except (OSError, shutil.Error) as exc:
+            if moved_new and os.path.lexists(final_dir):
+                shutil.rmtree(final_dir, ignore_errors=True)
+            if (
+                had_existing
+                and os.path.lexists(backup_dir)
+                and not os.path.lexists(final_dir)
+            ):
+                try:
+                    os.rename(backup_dir, final_dir)
+                except OSError:
+                    shutil.move(backup_dir, final_dir)
+            return {
+                "ok": False,
+                "error": f"Failed to install archive {base_hint}: {exc}",
+            }
+        else:
+            if had_existing:
+                shutil.rmtree(backup_dir, ignore_errors=True)
+            return result
     finally:
         shutil.rmtree(stage, ignore_errors=True)
-    embedded = _parse_embedded_desktop(final_dir)
-    entry_bin = (
-        (
-            explicit_exec
-            if os.path.isabs(explicit_exec)
-            else os.path.join(final_dir, explicit_exec)
-        )
-        if explicit_exec
-        else detect_archive_entrypoint(final_dir, hint=name or base_hint)
-    )
-    if not entry_bin or not os.path.isfile(entry_bin):
-        return {
-            "ok": False,
-            "error": f"Extracted to {final_dir}, but no runnable executable was auto-detected. Re-run with --exec <relative-binary>.",
-            "extractedDir": final_dir,
-        }
-    try:
-        os.chmod(
-            entry_bin,
-            os.stat(entry_bin).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH,
-        )
-    except OSError:
-        pass
-    electron, title = (
-        is_electron_dir(final_dir),
-        name or embedded.get("name") or humanize_title(slug),
-    )
-    return _finalize_app(
-        dirs,
-        slug,
-        title,
-        [entry_bin],
-        cwd=final_dir,
-        icon_src=icon_path or detect_archive_icon(final_dir, hint=slug),
-        comment=embedded.get("comment") or f"Installed from {base_hint}",
-        source_kind="archive",
-        install_dir=final_dir,
-        electron=electron,
-        extra={"electron": electron, "entrypoint": entry_bin},
-    )
 
 
 def install_appimage(
@@ -457,13 +692,35 @@ def install_appimage(
     if not os.path.isfile(abs_src):
         return {"ok": False, "error": f"AppImage not found: {appimage_path}"}
     dirs, base_hint = ensure_user_app_dirs(root), os.path.basename(abs_src)
-    slug = slugify_app_id(app_id or name or base_hint)
+    slug = _resolve_slug(app_id, name or base_hint)
+    if not SAFE_SLUG_RE.match(slug):
+        return {"ok": False, "error": f"Invalid app id: {slug}"}
     app_dir = os.path.join(dirs["apps"], slug)
     os.makedirs(app_dir, exist_ok=True)
     dest_bin = os.path.join(app_dir, f"{slug}.AppImage")
     if os.path.abspath(abs_src) != os.path.abspath(dest_bin):
-        shutil.copy2(abs_src, dest_bin)
-    os.chmod(dest_bin, 0o755)
+        fd, tmp_bin = tempfile.mkstemp(
+            prefix=f".{slug}.",
+            suffix=".AppImage.tmp",
+            dir=app_dir,
+        )
+        os.close(fd)
+        try:
+            shutil.copy2(abs_src, tmp_bin)
+            os.chmod(tmp_bin, 0o755)
+            os.replace(tmp_bin, dest_bin)
+        except (OSError, shutil.Error) as exc:
+            try:
+                if os.path.lexists(tmp_bin):
+                    os.unlink(tmp_bin)
+            except OSError:
+                pass
+            return {
+                "ok": False,
+                "error": f"Failed to install AppImage {base_hint}: {exc}",
+            }
+    else:
+        os.chmod(dest_bin, 0o755)
     return _finalize_app(
         dirs,
         slug,
@@ -494,13 +751,16 @@ def register_native_app(
             "ok": False,
             "error": "Missing --name" if not clean_name else "Missing --exec",
         }
-    dirs, slug, tokens = (
-        ensure_user_app_dirs(root),
-        slugify_app_id(app_id or clean_name),
-        shlex.split(clean_exec),
-    )
+    slug = _resolve_slug(app_id, clean_name)
+    if not SAFE_SLUG_RE.match(slug):
+        return {"ok": False, "error": f"Invalid app id: {slug}"}
+    try:
+        tokens = shlex.split(clean_exec)
+    except ValueError as exc:
+        return {"ok": False, "error": f"Invalid --exec command: {exc}"}
     if not tokens:
         return {"ok": False, "error": "Invalid --exec command"}
+    dirs = ensure_user_app_dirs(root)
     abs_first = os.path.abspath(tokens[0]) if os.path.exists(tokens[0]) else tokens[0]
     resolved_cwd = (
         os.path.abspath(cwd)
@@ -594,60 +854,63 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    if args.command == "register":
-        res, ok_msg, err = (
-            register_native_app(
+    err = {
+        "register": "Register failed",
+        "remove": "Remove failed",
+    }.get(args.command, "Install failed")
+    ok_msg = ""
+    try:
+        if args.command == "register":
+            res = register_native_app(
                 name=args.name,
                 exec_spec=args.exec_cmd,
                 app_id=args.id,
                 cwd=args.cwd,
                 icon_path=args.icon,
                 description=args.description or "",
-            ),
-            f"[hi0-app] Registered: {args.name}",
-            "Register failed",
-        )
-    elif args.command == "remove":
-        res, ok_msg, err = (
-            remove_user_app(args.app_id),
-            f"[hi0-app] Removed: {args.app_id}",
-            "Remove failed",
-        )
-    else:
-        src = args.source.strip()
-        if src.lower().endswith(".deb"):
-            res = {
-                "ok": False,
-                "error": f"Install .deb packages directly via `sudo apt-get install -y {shlex.quote(os.path.abspath(src))}`",
-            }
-        elif src.lower().endswith(".appimage"):
-            res = install_appimage(
-                src, name=args.name, app_id=args.id, icon_path=args.icon
             )
-        elif is_archive_path(src):
-            res = install_archive(
-                src,
-                name=args.name,
-                app_id=args.id,
-                explicit_exec=args.exec_bin,
-                icon_path=args.icon,
-            )
-        elif os.path.isfile(src):
-            res = register_native_app(
-                name=args.name or humanize_title(os.path.basename(src)),
-                exec_spec=os.path.abspath(src),
-                app_id=args.id,
-                icon_path=args.icon,
-            )
+            ok_msg = f"[hi0-app] Registered: {args.name}"
+        elif args.command == "remove":
+            res = remove_user_app(args.app_id)
+            ok_msg = f"[hi0-app] Removed: {args.app_id}"
         else:
-            res = {
-                "ok": False,
-                "error": f"Local archive, AppImage, or executable not found: {src} (for APT packages, use `sudo apt-get install -y {src}`)",
-            }
-        ok_msg, err = (
-            f"[hi0-app] Installed: {res.get('title')} (id={res.get('id')})",
-            "Install failed",
-        )
+            src = args.source.strip()
+            if src.lower().endswith(".deb"):
+                res = {
+                    "ok": False,
+                    "error": f"Install .deb packages directly via `sudo apt-get install -y {shlex.quote(os.path.abspath(src))}`",
+                }
+            elif src.lower().endswith(".appimage"):
+                res = install_appimage(
+                    src, name=args.name, app_id=args.id, icon_path=args.icon
+                )
+            elif is_archive_path(src):
+                res = install_archive(
+                    src,
+                    name=args.name,
+                    app_id=args.id,
+                    explicit_exec=args.exec_bin,
+                    icon_path=args.icon,
+                )
+            elif os.path.isfile(src):
+                res = register_native_app(
+                    name=args.name or humanize_title(os.path.basename(src)),
+                    exec_spec=os.path.abspath(src),
+                    app_id=args.id,
+                    icon_path=args.icon,
+                )
+            else:
+                res = {
+                    "ok": False,
+                    "error": f"Local archive, AppImage, or executable not found: {src} (for APT packages, use `sudo apt-get install -y {src}`)",
+                }
+            ok_msg = f"[hi0-app] Installed: {res.get('title')} (id={res.get('id')})"
+    except Exception as exc:  # noqa: BLE001
+        res = {"ok": False, "error": str(exc) or exc.__class__.__name__}
+
+    if not res.get("ok") and not res.get("error"):
+        res = {**res, "ok": False, "error": "Unknown error"}
+
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))
     elif res.get("ok"):
