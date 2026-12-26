@@ -1368,7 +1368,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     if (compression === 'gzip' || isVhdxGzipArchivePath(archivePath)) {
       await pipeline(
         createReadStream(archivePath, { highWaterMark: 1024 * 1024 }),
-        createGunzip(),
+        createGunzip({ chunkSize: 1024 * 1024 }),
         createWriteStream(targetVhdxPath, { highWaterMark: 1024 * 1024 }),
         { signal },
       );
