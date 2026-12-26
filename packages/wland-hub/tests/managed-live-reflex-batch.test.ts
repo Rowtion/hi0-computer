@@ -31,23 +31,34 @@ function makeProbeValue(overrides: Record<string, unknown> = {}) {
 interface MockCdpRecorder {
   commands: Array<{ method: string; params?: Record<string, unknown>; targetId?: string }>;
   batches: Array<{ commands: CdpBatchCommand[]; targetId?: string }>;
+  getTargetsCount: () => number;
   hostBrowser: LiveReflexHostBrowserLike;
 }
 
 function createMockHostBrowser(options: {
   includeCdpBatch: boolean;
   includeActivateTab?: boolean;
+  activeTabId?: string | null;
   cdpRttMs?: number;
   batchOk?: boolean;
   finalCommandOk?: boolean;
   probeStateSig?: string;
+  viewportW?: number;
+  viewportH?: number;
   clickTextCoords?: { cx: number; cy: number; matchedText?: string };
   hitElement?: { tag: string; text: string } | null;
+  secretField?: { protected: boolean; kind?: 'password' | 'payment_card' };
 }): MockCdpRecorder {
   const commands: MockCdpRecorder['commands'] = [];
   const batches: MockCdpRecorder['batches'] = [];
+  let targetsCount = 0;
   const rttMs = options.cdpRttMs ?? 0;
-  const activeTabId = 'tab-active';
+  const activeTabId = options.activeTabId === undefined ? 'tab-active' : options.activeTabId;
+  const probeOverrides: Record<string, unknown> = {
+    ...(options.probeStateSig ? { textDigest: options.probeStateSig } : {}),
+    ...(options.viewportW !== undefined ? { viewportW: options.viewportW } : {}),
+    ...(options.viewportH !== undefined ? { viewportH: options.viewportH } : {}),
+  };
 
   const cdpCommand = async <T = unknown>(
     method: string,
@@ -60,6 +71,49 @@ function createMockHostBrowser(options: {
     }
     if (method === 'Runtime.evaluate') {
       const expr = String(params?.expression ?? '');
+      if (expr.includes('__hi0InteractiveProbe') && expr.includes('secretField')) {
+        return {
+          ok: true,
+          result: {
+            result: {
+              value: {
+                probe: makeProbeValue(probeOverrides),
+                secretField: options.secretField ?? { protected: false },
+              },
+            },
+          } as T,
+        };
+      }
+      if (
+        expr.includes('__hi0InteractiveProbe') &&
+        expr.includes('document.elementFromPoint') &&
+        expr.includes('closest(')
+      ) {
+        return {
+          ok: true,
+          result: {
+            result: {
+              value: {
+                probe: makeProbeValue(probeOverrides),
+                hitInfo: options.hitElement === undefined ? { tag: 'button', text: 'Play' } : options.hitElement,
+              },
+            },
+          } as T,
+        };
+      }
+      if (expr.includes('__hi0InteractiveProbe') && expr.includes('window.focus')) {
+        return {
+          ok: true,
+          result: {
+            result: {
+              value: {
+                probe: makeProbeValue(probeOverrides),
+                focused: true,
+              },
+            },
+          } as T,
+        };
+      }
       if (expr.includes('document.elementFromPoint') && expr.includes('closest(')) {
         return {
           ok: true,
@@ -82,6 +136,22 @@ function createMockHostBrowser(options: {
           } as T,
         };
       }
+      if (expr.includes('window.scrollBy')) {
+        return {
+          ok: true,
+          result: {
+            result: {
+              value: {
+                url: 'https://example.com/app',
+                title: 'Example App',
+                prevScrollY: 0,
+                scrollY: 560,
+                maxScrollY: 2000,
+              },
+            },
+          } as T,
+        };
+      }
       if (expr.includes('readyState:')) {
         return {
           ok: true,
@@ -96,14 +166,41 @@ function createMockHostBrowser(options: {
           } as T,
         };
       }
+      if (expr.includes('topItems') && expr.includes('headings')) {
+        return {
+          ok: true,
+          result: {
+            result: {
+              value: {
+                readyState: 'complete',
+                url: 'https://example.com/app',
+                title: 'Example App',
+                headings: ['Example Heading'],
+                topItems: ['Item 1'],
+                organicLinks: [],
+              },
+            },
+          } as T,
+        };
+      }
       return {
         ok: true,
         result: {
           result: {
-            value: makeProbeValue(
-              options.probeStateSig ? { textDigest: options.probeStateSig } : undefined,
-            ),
+            value: makeProbeValue(probeOverrides),
           },
+        } as T,
+      };
+    }
+    if (method === 'Page.getNavigationHistory') {
+      return {
+        ok: true,
+        result: {
+          currentIndex: 1,
+          entries: [
+            { id: 1, url: 'https://example.com/prev', title: 'Prev' },
+            { id: 2, url: 'https://example.com/app', title: 'Example App' },
+          ],
         } as T,
       };
     }
@@ -137,14 +234,17 @@ function createMockHostBrowser(options: {
     getActiveTabId: () => activeTabId,
     shouldPreferForDesktopScreenshot: () => true,
     launchApp: async () => ({ ok: true }),
-    cdpTargets: async () => [
-      {
-        targetId: activeTabId,
-        type: 'page',
-        title: 'Example App',
-        url: 'https://example.com/app',
-      },
-    ],
+    cdpTargets: async () => {
+      targetsCount += 1;
+      return [
+        {
+          targetId: activeTabId ?? 'tab-discovered',
+          type: 'page',
+          title: 'Example App',
+          url: 'https://example.com/app',
+        },
+      ];
+    },
     cdpCommand,
     ...(options.includeCdpBatch ? { cdpBatch } : {}),
     ...(options.includeActivateTab
@@ -154,7 +254,7 @@ function createMockHostBrowser(options: {
       : {}),
   };
 
-  return { commands, batches, hostBrowser };
+  return { commands, batches, getTargetsCount: () => targetsCount, hostBrowser };
 }
 
 describe('managed-live-reflex cdpBatch input pipelining and fallbacks', () => {
@@ -173,9 +273,11 @@ describe('managed-live-reflex cdpBatch input pipelining and fallbacks', () => {
     });
 
     assert.equal(res.ok, true);
+    assert.equal(rec.getTargetsCount(), 0, 'Must skip cdpTargets when getActiveTabId() is populated');
     assert.equal(rec.batches.length, 1, 'Expected exactly one cdpBatch call for click');
     assert.equal(rec.batches[0]!.targetId, 'tab-active');
     assert.deepEqual(rec.batches[0]!.commands, [
+      { method: 'Page.bringToFront', params: {} },
       { method: 'Input.dispatchMouseEvent', params: { type: 'mouseMoved', x: 320, y: 240 } },
       {
         method: 'Input.dispatchMouseEvent',
@@ -186,6 +288,11 @@ describe('managed-live-reflex cdpBatch input pipelining and fallbacks', () => {
         params: { type: 'mouseReleased', x: 320, y: 240, button: 'left', clickCount: 1 },
       },
     ]);
+    assert.equal(
+      rec.commands.filter((c) => c.method === 'Page.bringToFront').length,
+      0,
+      'Must not dispatch standalone Page.bringToFront when cdpBatch is available',
+    );
     assert.equal(
       rec.commands.filter((c) => c.method === 'Input.dispatchMouseEvent').length,
       0,
@@ -334,9 +441,11 @@ describe('managed-live-reflex cdpBatch input pipelining and fallbacks', () => {
       key: 'a',
     });
     assert.equal(charRes.ok, true);
+    assert.equal(rec.getTargetsCount(), 0, 'Must skip cdpTargets when getActiveTabId() is populated');
     assert.equal(rec.batches.length, 1);
     assert.equal(rec.batches[0]!.targetId, 'tab-active');
     assert.deepEqual(rec.batches[0]!.commands, [
+      { method: 'Page.bringToFront', params: {} },
       {
         method: 'Input.dispatchKeyEvent',
         params: {
@@ -363,7 +472,7 @@ describe('managed-live-reflex cdpBatch input pipelining and fallbacks', () => {
       },
     ]);
 
-    // Non-character key -> keyDown, keyUp
+    // Non-character key -> Page.bringToFront, keyDown, keyUp
     rec.batches.length = 0;
     const escRes = await reflex.desktopInput({
       sessionId: 'sess-key-esc',
@@ -373,6 +482,7 @@ describe('managed-live-reflex cdpBatch input pipelining and fallbacks', () => {
     assert.equal(escRes.ok, true);
     assert.equal(rec.batches.length, 1);
     assert.deepEqual(rec.batches[0]!.commands, [
+      { method: 'Page.bringToFront', params: {} },
       {
         method: 'Input.dispatchKeyEvent',
         params: {
@@ -394,6 +504,11 @@ describe('managed-live-reflex cdpBatch input pipelining and fallbacks', () => {
         },
       },
     ]);
+    assert.equal(
+      rec.commands.filter((c) => c.method === 'Page.bringToFront').length,
+      0,
+      'Must not dispatch standalone Page.bringToFront when cdpBatch is available',
+    );
     assert.equal(
       rec.commands.filter((c) => c.method === 'Input.dispatchKeyEvent').length,
       0,
@@ -687,5 +802,295 @@ describe('managed-live-reflex cdpBatch input pipelining and fallbacks', () => {
       `Expected batched key (${batchKeyAvgMs.toFixed(1)}ms) to be significantly faster than sequential (${seqKeyAvgMs.toFixed(1)}ms)`,
     );
     assert.equal(batchRec.batches.length, iterations * 2);
+  });
+
+  it('browserAction and desktopInput issue zero cdpTargets calls when getActiveTabId() is populated', async () => {
+    const rec = createMockHostBrowser({ includeCdpBatch: true, activeTabId: 'tab-tracked-1' });
+    const reflex = createLiveReflexActuators({
+      hostBrowser: rec.hostBrowser,
+      postActionSettleMs: 0,
+    });
+
+    const readRes = await reflex.browserAction({ sessionId: 's-active', action: 'read_page' });
+    const scrollRes = await reflex.browserAction({ sessionId: 's-active', action: 'scroll', direction: 'down', amount: 300 });
+    const reloadRes = await reflex.browserAction({ sessionId: 's-active', action: 'reload' });
+    const backRes = await reflex.browserAction({ sessionId: 's-active', action: 'back' });
+    const clickTextRes = await reflex.browserAction({ sessionId: 's-active', action: 'click_text', text: 'Start Game' });
+    const clickRes = await reflex.desktopInput({ sessionId: 's-active', action: 'click', x: 250, y: 180 });
+    const typeRes = await reflex.desktopInput({ sessionId: 's-active', action: 'type', text: 'hello' });
+    const keyRes = await reflex.desktopInput({ sessionId: 's-active', action: 'key', key: 'Enter' });
+
+    assert.equal(readRes.ok, true);
+    assert.equal(scrollRes.ok, true);
+    assert.equal(reloadRes.ok, true);
+    assert.equal(backRes.ok, true);
+    assert.equal(clickTextRes.ok, true);
+    assert.equal(clickRes.ok, true);
+    assert.equal(typeRes.ok, true);
+    assert.equal(keyRes.ok, true);
+    assert.equal(
+      rec.getTargetsCount(),
+      0,
+      'Expected zero cdpTargets calls across all browserAction and desktopInput calls when activeTabId is known',
+    );
+    assert.ok(
+      rec.commands.every((c) => c.targetId === 'tab-tracked-1'),
+      'All CDP commands must target the tracked activeTabId',
+    );
+    assert.ok(
+      rec.batches.every((b) => b.targetId === 'tab-tracked-1'),
+      'All CDP batches must target the tracked activeTabId',
+    );
+  });
+
+  it('desktopInput pipelines combined pre-action Runtime.evaluate and batched Page.bringToFront + input for click, type, and key', async () => {
+    // 1. click: 1 pre-action Runtime.evaluate (probe + elementFromPoint), 1 cdpBatch (Page.bringToFront + 3 mouse events), 1 afterProbe
+    const clickRec = createMockHostBrowser({ includeCdpBatch: true });
+    const clickReflex = createLiveReflexActuators({
+      hostBrowser: clickRec.hostBrowser,
+      postActionSettleMs: 0,
+    });
+    const clickRes = await clickReflex.desktopInput({
+      sessionId: 's-pipe-click',
+      action: 'click',
+      x: 0.5,
+      y: 0.25,
+    });
+    assert.equal(clickRes.ok, true);
+    assert.equal(clickRes.x, 640);
+    assert.equal(clickRes.y, 200);
+    assert.equal(clickRes.clickedElement, 'button:Play');
+    assert.equal(clickRec.getTargetsCount(), 0);
+    assert.equal(clickRec.commands.filter((c) => c.method === 'Page.bringToFront').length, 0);
+    const clickEvals = clickRec.commands.filter((c) => c.method === 'Runtime.evaluate');
+    assert.equal(clickEvals.length, 2, 'Expected 1 combined pre-action eval + 1 afterProbe eval');
+    assert.ok(
+      String(clickEvals[0]!.params?.expression ?? '').includes('__hi0InteractiveProbe') &&
+        String(clickEvals[0]!.params?.expression ?? '').includes('document.elementFromPoint'),
+      'First eval must combine interactive probe and elementFromPoint hit test',
+    );
+    assert.equal(clickRec.batches.length, 1);
+    assert.deepEqual(
+      clickRec.batches[0]!.commands.map((c) => c.method),
+      ['Page.bringToFront', 'Input.dispatchMouseEvent', 'Input.dispatchMouseEvent', 'Input.dispatchMouseEvent'],
+    );
+
+    // 2. type: 1 pre-action Runtime.evaluate (probe + secret field), 1 cdpBatch (Page.bringToFront + Input.insertText), 1 afterProbe
+    const typeRec = createMockHostBrowser({ includeCdpBatch: true });
+    const typeReflex = createLiveReflexActuators({
+      hostBrowser: typeRec.hostBrowser,
+      postActionSettleMs: 0,
+    });
+    const typeRes = await typeReflex.desktopInput({
+      sessionId: 's-pipe-type',
+      action: 'type',
+      text: 'search query',
+    });
+    assert.equal(typeRes.ok, true);
+    assert.equal(typeRec.getTargetsCount(), 0);
+    assert.equal(typeRec.commands.filter((c) => c.method === 'Page.bringToFront').length, 0);
+    assert.equal(typeRec.commands.filter((c) => c.method === 'Input.insertText').length, 0);
+    const typeEvals = typeRec.commands.filter((c) => c.method === 'Runtime.evaluate');
+    assert.equal(typeEvals.length, 2, 'Expected 1 combined pre-action eval + 1 afterProbe eval');
+    assert.ok(
+      String(typeEvals[0]!.params?.expression ?? '').includes('__hi0InteractiveProbe') &&
+        String(typeEvals[0]!.params?.expression ?? '').includes('current-password'),
+      'First eval must combine interactive probe and secret field detection',
+    );
+    assert.equal(typeRec.batches.length, 1);
+    assert.deepEqual(typeRec.batches[0]!.commands, [
+      { method: 'Page.bringToFront', params: {} },
+      { method: 'Input.insertText', params: { text: 'search query' } },
+    ]);
+
+    // 3. key: 1 pre-action Runtime.evaluate (probe + window.focus), 1 cdpBatch (Page.bringToFront + key events), 1 afterProbe
+    const keyRec = createMockHostBrowser({ includeCdpBatch: true });
+    const keyReflex = createLiveReflexActuators({
+      hostBrowser: keyRec.hostBrowser,
+      postActionSettleMs: 0,
+    });
+    const keyRes = await keyReflex.desktopInput({
+      sessionId: 's-pipe-key',
+      action: 'key',
+      key: 'Escape',
+    });
+    assert.equal(keyRes.ok, true);
+    assert.equal(keyRec.getTargetsCount(), 0);
+    assert.equal(keyRec.commands.filter((c) => c.method === 'Page.bringToFront').length, 0);
+    const keyEvals = keyRec.commands.filter((c) => c.method === 'Runtime.evaluate');
+    assert.equal(keyEvals.length, 2, 'Expected 1 combined pre-action eval + 1 afterProbe eval');
+    assert.ok(
+      String(keyEvals[0]!.params?.expression ?? '').includes('__hi0InteractiveProbe') &&
+        String(keyEvals[0]!.params?.expression ?? '').includes('window.focus'),
+      'First eval must combine interactive probe and window.focus()',
+    );
+    assert.equal(keyRec.batches.length, 1);
+    assert.deepEqual(
+      keyRec.batches[0]!.commands.map((c) => c.method),
+      ['Page.bringToFront', 'Input.dispatchKeyEvent', 'Input.dispatchKeyEvent'],
+    );
+  });
+
+  it('desktopInput preserves confirmation_required and secret_field_protected blocks before dispatching any batch', async () => {
+    // 1. Irreversible click blocked before cdpBatch
+    const confirmRec = createMockHostBrowser({
+      includeCdpBatch: true,
+      hitElement: { tag: 'button', text: 'Delete account permanently' },
+    });
+    const confirmReflex = createLiveReflexActuators({
+      hostBrowser: confirmRec.hostBrowser,
+      postActionSettleMs: 0,
+    });
+    const blockedClick = await confirmReflex.desktopInput({
+      sessionId: 's-guard-click',
+      action: 'click',
+      x: 300,
+      y: 220,
+    });
+    assert.equal(blockedClick.ok, false);
+    assert.equal(blockedClick.error, 'confirmation_required');
+    assert.equal(blockedClick.confirmationRequired, true);
+    assert.equal(confirmRec.batches.length, 0, 'Must not dispatch cdpBatch when confirmation is required');
+
+    // 2. Password/payment-card field blocked before cdpBatch
+    const secretRec = createMockHostBrowser({
+      includeCdpBatch: true,
+      secretField: { protected: true, kind: 'payment_card' },
+    });
+    const secretReflex = createLiveReflexActuators({
+      hostBrowser: secretRec.hostBrowser,
+      postActionSettleMs: 0,
+    });
+    const blockedType = await secretReflex.desktopInput({
+      sessionId: 's-guard-type',
+      action: 'type',
+      text: '4111-1111-1111-1111',
+    });
+    assert.equal(blockedType.ok, false);
+    assert.equal(blockedType.error, 'secret_field_protected');
+    assert.equal(blockedType.fieldKind, 'payment_card');
+    assert.equal(secretRec.batches.length, 0, 'Must not dispatch cdpBatch when secret field is focused');
+  });
+
+  it('falls back to cdpTargets when getActiveTabId() is null and retries once when a cached active tab closed', async () => {
+    // 1. Null activeTabId falls back to cdpTargets
+    const nullRec = createMockHostBrowser({ includeCdpBatch: true, activeTabId: null });
+    const nullReflex = createLiveReflexActuators({
+      hostBrowser: nullRec.hostBrowser,
+      postActionSettleMs: 0,
+    });
+    const nullClick = await nullReflex.desktopInput({
+      sessionId: 's-null-tab',
+      action: 'click',
+      x: 120,
+      y: 140,
+    });
+    assert.equal(nullClick.ok, true);
+    assert.equal(nullRec.getTargetsCount(), 1);
+    assert.equal(nullRec.batches[0]!.targetId, 'tab-discovered');
+
+    // 2. Stale cached activeTabId retries once with fresh cdpTargets for both browserAction and desktopInput
+    let targetsCalls = 0;
+    const batchTargets: Array<string | undefined> = [];
+    const staleHostBrowser: LiveReflexHostBrowserLike = {
+      isEnabled: () => true,
+      isRunning: () => true,
+      getActiveTabId: () => 'tab-closed',
+      shouldPreferForDesktopScreenshot: () => true,
+      launchApp: async () => ({ ok: true }),
+      cdpTargets: async () => {
+        targetsCalls += 1;
+        return [
+          {
+            targetId: 'tab-surviving',
+            type: 'page',
+            title: 'Surviving Tab',
+            url: 'https://example.com/surviving',
+          },
+        ];
+      },
+      cdpCommand: async <T = unknown>(
+        method: string,
+        params?: Record<string, unknown>,
+        targetId?: string,
+      ): Promise<CdpCommandResult<T>> => {
+        if (targetId === 'tab-closed') {
+          return { ok: false, targetId, error: 'No target with given id found' };
+        }
+        if (method === 'Runtime.evaluate') {
+          const expr = String(params?.expression ?? '');
+          if (expr.includes('document.elementFromPoint') && expr.includes('closest(')) {
+            return {
+              ok: true,
+              result: {
+                result: {
+                  value: {
+                    probe: makeProbeValue({ url: 'https://example.com/surviving' }),
+                    hitInfo: { tag: 'button', text: 'Continue' },
+                  },
+                },
+              } as T,
+            };
+          }
+          if (expr.includes('topItems') && expr.includes('headings')) {
+            return {
+              ok: true,
+              result: {
+                result: {
+                  value: {
+                    readyState: 'complete',
+                    url: 'https://example.com/surviving',
+                    title: 'Surviving Tab',
+                    headings: ['Recovered'],
+                    topItems: ['Item'],
+                    organicLinks: [],
+                  },
+                },
+              } as T,
+            };
+          }
+          return {
+            ok: true,
+            result: { result: { value: makeProbeValue({ url: 'https://example.com/surviving' }) } } as T,
+          };
+        }
+        return { ok: true, result: {} as T };
+      },
+      cdpBatch: async (cmds, targetId) => {
+        batchTargets.push(targetId);
+        if (targetId === 'tab-closed') {
+          return { ok: false, targetId, error: 'Target closed' };
+        }
+        return { ok: true, targetId, results: cmds.map(() => ({})) };
+      },
+    };
+
+    const staleReflex = createLiveReflexActuators({
+      hostBrowser: staleHostBrowser,
+      postActionSettleMs: 0,
+    });
+
+    const recoveredRead = await staleReflex.browserAction({
+      sessionId: 's-stale-read',
+      action: 'read_page',
+    });
+    assert.equal(recoveredRead.ok, true);
+    assert.equal(recoveredRead.url, 'https://example.com/surviving');
+    assert.equal(targetsCalls, 1, 'Expected one fallback cdpTargets call on stale browserAction');
+
+    const recoveredClick = await staleReflex.desktopInput({
+      sessionId: 's-stale-click',
+      action: 'click',
+      x: 200,
+      y: 200,
+    });
+    assert.equal(recoveredClick.ok, true);
+    assert.equal(recoveredClick.clickedElement, 'button:Continue');
+    assert.equal(targetsCalls, 2, 'Expected one fallback cdpTargets call on stale desktopInput');
+    assert.deepEqual(
+      batchTargets,
+      ['tab-surviving'],
+      'Must abort stale pre-check before dispatching batch to closed target and dispatch only to surviving target',
+    );
   });
 });
