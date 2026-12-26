@@ -3,9 +3,10 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   computeFileSha256,
+  createHttpsReleaseUrlValidator,
   downloadSingleStream,
-  downloadVerifiedFile,
 } from './download-manager.js';
+import { VerifiedInstallerRunner } from './installer-state-machine.js';
 import { execHostCommand } from './platform.js';
 
 export const APPLE_CONTAINER_VERSION = '1.7.1';
@@ -24,28 +25,9 @@ export const APPLE_CONTAINER_KERNEL_BINARY_NAME = 'vmlinux-6.18.56-208-debug';
 export const APPLE_CONTAINER_KERNEL_BINARY_SHA256 =
   '98a1005f8cc395e99b85775b9dce2b239190520b102bf549f4225104dcd7f511';
 
-const ALLOWED_APPLE_CONTAINER_DOWNLOAD_HOSTS = new Set([
-  'dl.hi0.app',
-  'objects.githubusercontent.com',
-  'release-assets.githubusercontent.com',
-]);
-
-function isAllowedAppleContainerDownloadUrl(rawUrl: string): boolean {
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl.trim());
-  } catch {
-    return false;
-  }
-  if (parsed.protocol !== 'https:') return false;
-  if (parsed.username || parsed.password) return false;
-  const host = parsed.hostname.toLowerCase();
-  if (ALLOWED_APPLE_CONTAINER_DOWNLOAD_HOSTS.has(host)) return true;
-  if (host === 'github.com' && /^\/apple\/container\/releases\/download\//i.test(parsed.pathname)) {
-    return true;
-  }
-  return false;
-}
+const isAllowedAppleContainerDownloadUrl = createHttpsReleaseUrlValidator(
+  /^\/apple\/container\/releases\/download\//i,
+);
 
 export type AppleContainerInstallPhase =
   | 'idle'
@@ -111,140 +93,44 @@ async function defaultExtractTarGz(
 }
 
 export class AppleContainerInstaller {
-  private readonly cacheDir: string;
-  private readonly version: string;
-  private readonly pkgFilename: string;
-  private readonly mirrorUrl: string;
-  private readonly upstreamUrl: string;
-  private readonly expectedSha256: string;
-  private readonly expectedSizeBytes: number;
-  private readonly fetchFn: typeof fetch;
-  private readonly openPkgFn: (pkgPath: string) => Promise<void>;
-  private readonly stallTimeoutMs: number;
-  private readonly minParallelBytes: number;
-  private readonly chunkSizeBytes: number;
-  private readonly parallelConcurrency: number;
-  private inFlight: Promise<AppleContainerInstallSnapshot> | null = null;
-  private snapshot: AppleContainerInstallSnapshot;
+  private readonly runner: VerifiedInstallerRunner<AppleContainerInstallSnapshot>;
 
   constructor(options: AppleContainerInstallerOptions) {
-    this.cacheDir = options.cacheDir;
-    this.version = options.version ?? APPLE_CONTAINER_VERSION;
-    this.pkgFilename = options.pkgFilename ?? APPLE_CONTAINER_PKG_FILENAME;
-    this.mirrorUrl = options.mirrorUrl ?? APPLE_CONTAINER_PKG_MIRROR_URL;
-    this.upstreamUrl = options.upstreamUrl ?? APPLE_CONTAINER_PKG_UPSTREAM_URL;
-    this.expectedSha256 = (options.expectedSha256 ?? APPLE_CONTAINER_PKG_SHA256).toLowerCase();
-    this.expectedSizeBytes = options.expectedSizeBytes ?? APPLE_CONTAINER_PKG_SIZE_BYTES;
-    this.fetchFn = options.fetchFn ?? fetch;
-    this.openPkgFn = options.openPkgFn ?? defaultOpenPkg;
-    this.stallTimeoutMs = options.stallTimeoutMs ?? 30_000;
-    this.minParallelBytes = options.minParallelBytes ?? 16 * 1024 * 1024;
-    this.chunkSizeBytes = options.chunkSizeBytes ?? 8 * 1024 * 1024;
-    this.parallelConcurrency = Math.max(1, options.parallelConcurrency ?? 6);
-    this.snapshot = {
-      phase: 'idle',
-      version: this.version,
-      downloadedBytes: 0,
-      totalBytes: this.expectedSizeBytes,
-      percent: 0,
-      speedBps: 0,
-      sourceUrl: null,
-      pkgPath: null,
-      error: null,
-      updatedAt: Date.now(),
-    };
+    const openPkgFn = options.openPkgFn ?? defaultOpenPkg;
+    this.runner = new VerifiedInstallerRunner<AppleContainerInstallSnapshot>({
+      cacheDir: options.cacheDir,
+      filename: options.pkgFilename ?? APPLE_CONTAINER_PKG_FILENAME,
+      version: options.version ?? APPLE_CONTAINER_VERSION,
+      mirrorUrl: options.mirrorUrl ?? APPLE_CONTAINER_PKG_MIRROR_URL,
+      upstreamUrl: options.upstreamUrl ?? APPLE_CONTAINER_PKG_UPSTREAM_URL,
+      expectedSha256: options.expectedSha256 ?? APPLE_CONTAINER_PKG_SHA256,
+      expectedSizeBytes: options.expectedSizeBytes ?? APPLE_CONTAINER_PKG_SIZE_BYTES,
+      fetchFn: options.fetchFn,
+      stallTimeoutMs: options.stallTimeoutMs,
+      minParallelBytes: options.minParallelBytes,
+      chunkSizeBytes: options.chunkSizeBytes,
+      parallelConcurrency: options.parallelConcurrency,
+      validateRedirectUrl: isAllowedAppleContainerDownloadUrl,
+      label: 'Apple Container installer',
+      initialExtra: { pkgPath: null },
+      onCacheVerifying: (pkgPath) => ({ pkgPath }),
+      onDownloaded: async (pkgPath, update) => {
+        await openPkgFn(pkgPath);
+        update({ phase: 'opened', pkgPath, percent: 100, speedBps: 0, error: null });
+      },
+    });
   }
 
   getSnapshot(): AppleContainerInstallSnapshot {
-    return { ...this.snapshot };
-  }
-
-  private update(patch: Partial<AppleContainerInstallSnapshot>): void {
-    this.snapshot = {
-      ...this.snapshot,
-      ...patch,
-      updatedAt: Date.now(),
-    };
+    return this.runner.getSnapshot();
   }
 
   startInstall(): AppleContainerInstallSnapshot {
-    if (!this.inFlight) {
-      this.update({
-        phase: 'downloading',
-        downloadedBytes: 0,
-        totalBytes: this.expectedSizeBytes,
-        percent: 0,
-        speedBps: 0,
-        error: null,
-      });
-      this.inFlight = this.runInstall().finally(() => {
-        this.inFlight = null;
-      });
-    }
-    return this.getSnapshot();
+    return this.runner.startInstall();
   }
 
   async installAndOpen(): Promise<AppleContainerInstallSnapshot> {
-    if (!this.inFlight) {
-      this.startInstall();
-    }
-    return this.inFlight!;
-  }
-
-  private async runInstall(): Promise<AppleContainerInstallSnapshot> {
-    const pkgPath = join(this.cacheDir, this.pkgFilename);
-
-    try {
-      await downloadVerifiedFile({
-        urls: [this.mirrorUrl, this.upstreamUrl],
-        destPath: pkgPath,
-        expectedSha256: this.expectedSha256,
-        expectedSizeBytes: this.expectedSizeBytes,
-        fetchFn: this.fetchFn,
-        stallTimeoutMs: this.stallTimeoutMs,
-        validateRedirectUrl: isAllowedAppleContainerDownloadUrl,
-        maxRedirects: 5,
-        parallel: {
-          minParallelBytes: this.minParallelBytes,
-          chunkSizeBytes: this.chunkSizeBytes,
-          concurrency: this.parallelConcurrency,
-        },
-        label: 'Apple Container installer',
-        onSourceSelected: ({ url, totalBytes }) =>
-          this.update({
-            phase: 'downloading',
-            sourceUrl: url,
-            downloadedBytes: 0,
-            totalBytes,
-            percent: 0,
-            speedBps: 0,
-            error: null,
-          }),
-        onProgress: ({ downloadedBytes, totalBytes, percent, speedBps }) =>
-          this.update({ phase: 'downloading', downloadedBytes, totalBytes, percent, speedBps }),
-        onVerifying: ({ source, downloadedBytes, totalBytes }) =>
-          this.update({
-            phase: 'verifying',
-            downloadedBytes,
-            totalBytes,
-            percent: 100,
-            speedBps: 0,
-            ...(source === 'cache' ? { pkgPath } : {}),
-          }),
-      });
-
-      await this.openPkgFn(pkgPath);
-      this.update({ phase: 'opened', pkgPath, percent: 100, speedBps: 0, error: null });
-      return this.getSnapshot();
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      this.update({
-        phase: 'error',
-        speedBps: 0,
-        error: message,
-      });
-      return this.getSnapshot();
-    }
+    return this.runner.installAndWait();
   }
 }
 

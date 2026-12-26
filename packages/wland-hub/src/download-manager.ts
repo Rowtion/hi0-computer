@@ -17,6 +17,101 @@ const CLEANUP_RETRY_DELAYS_MS = [25, 50, 100, 150];
 const DEFAULT_MAX_REDIRECTS = 5;
 const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
 const CROSS_ORIGIN_SAFE_HEADERS = new Set(['range', 'accept']);
+const DEFAULT_RELEASE_DOWNLOAD_HOSTS: ReadonlySet<string> = new Set([
+  'dl.hi0.app',
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+]);
+
+/**
+ * Create an HTTPS-only release URL allowlist validator that rejects embedded
+ * credentials, accepts official release CDN hosts, and allows `github.com`
+ * release download paths matching `githubReleasePathPattern`.
+ */
+export function createHttpsReleaseUrlValidator(
+  githubReleasePathPattern: RegExp,
+  allowedHosts: ReadonlySet<string> = DEFAULT_RELEASE_DOWNLOAD_HOSTS,
+): (rawUrl: string) => boolean {
+  return (rawUrl: string): boolean => {
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl.trim());
+    } catch {
+      return false;
+    }
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password) return false;
+    const host = parsed.hostname.toLowerCase();
+    if (allowedHosts.has(host)) return true;
+    if (host === 'github.com' && githubReleasePathPattern.test(parsed.pathname)) {
+      return true;
+    }
+    return false;
+  };
+}
+
+export class ChecksumMismatchError extends Error {
+  readonly expected: string;
+  readonly actual: string | null;
+  readonly url: string;
+
+  constructor(
+    label: string,
+    expected: string,
+    actual: string | null,
+    url: string,
+    cause?: unknown,
+  ) {
+    const detail =
+      actual === null
+        ? `verification failed: ${cause instanceof Error ? cause.message : String(cause)}`
+        : `mismatch (expected ${expected.slice(0, 12)}, got ${actual.slice(0, 12)})`;
+    super(`${label} checksum ${detail}`);
+    this.name = 'ChecksumMismatchError';
+    this.expected = expected;
+    this.actual = actual;
+    this.url = url;
+  }
+}
+
+export class DownloadStaleError extends Error {
+  constructor() {
+    super('Download superseded by a newer run');
+    this.name = 'DownloadStaleError';
+  }
+}
+
+function readPartProgressBytes(partPath: string, chunksMetaPath: string): number {
+  if (existsSync(chunksMetaPath)) {
+    try {
+      const saved = JSON.parse(readFileSync(chunksMetaPath, 'utf8')) as {
+        totalBytes?: number;
+        chunkSize?: number;
+        done?: number[];
+      };
+      if (
+        typeof saved.totalBytes === 'number' &&
+        saved.totalBytes > 0 &&
+        typeof saved.chunkSize === 'number' &&
+        saved.chunkSize > 0 &&
+        Array.isArray(saved.done)
+      ) {
+        let bytes = 0;
+        for (const idx of saved.done) {
+          if (Number.isInteger(idx) && idx >= 0) {
+            const start = idx * saved.chunkSize;
+            const end = Math.min(saved.totalBytes - 1, start + saved.chunkSize - 1);
+            if (end >= start) bytes += end - start + 1;
+          }
+        }
+        return bytes;
+      }
+    } catch {
+      // Fall back to raw file size below
+    }
+  }
+  return existsSync(partPath) ? statSync(partPath).size : 0;
+}
 
 class RedirectValidationError extends Error {
   constructor(message: string) {
@@ -260,11 +355,22 @@ export interface DownloadParallelRangesResult {
 export interface DownloadVerifiedFileOptions {
   urls: string[];
   destPath: string;
-  expectedSha256: string;
+  /** Optional temporary download path (defaults to `${destPath}.part`). Set equal to `destPath` to download in-place without a post-verification rename. */
+  partPath?: string;
+  /** Expected lowercase/uppercase hex SHA-256 digest, or `null` to skip cache reuse and SHA-256 verification. */
+  expectedSha256: string | null;
   expectedSizeBytes?: number;
   fetchFn?: typeof fetch;
   stallTimeoutMs?: number;
   signal?: AbortSignal;
+  /** Enable single-stream HTTP Range resume from an existing partial file. */
+  resume?: boolean;
+  /** Maximum attempts per candidate URL with progress-aware backoff (defaults to 1). */
+  maxUrlAutoResumes?: number;
+  /** Preserve `.part` and `.chunks.json` across transient download errors/failover (still cleaned on checksum mismatch). */
+  preservePartOnError?: boolean;
+  /** Optional staleness predicate checked between attempts and before/after verification. */
+  isStale?: () => boolean;
   /** Optional redirect validator forwarded to both parallel and single-stream downloads. */
   validateRedirectUrl?: (nextUrl: string) => boolean;
   maxRedirects?: number;
@@ -1102,11 +1208,20 @@ export async function downloadVerifiedFile(
   options: DownloadVerifiedFileOptions,
 ): Promise<DownloadVerifiedFileResult> {
   mkdirSync(dirname(options.destPath), { recursive: true });
-  const expectedSha256 = options.expectedSha256.toLowerCase();
+  const expectedSha256 = options.expectedSha256?.trim().toLowerCase() || null;
   const expectedSizeBytes = options.expectedSizeBytes ?? 0;
-  const partPath = `${options.destPath}.part`;
+  const partPath = options.partPath ?? `${options.destPath}.part`;
+  const inPlace = partPath === options.destPath;
   const chunksMetaPath = `${partPath}.chunks.json`;
   const label = options.label ?? 'File';
+  const resume = Boolean(options.resume);
+  const preservePartOnError = Boolean(options.preservePartOnError);
+  const maxUrlAutoResumes = Math.max(1, options.maxUrlAutoResumes ?? 1);
+  const checkStale = (): void => {
+    if (options.isStale?.()) {
+      throw new DownloadStaleError();
+    }
+  };
   const cleanupPart = async () => {
     let firstErr: unknown = null;
     for (const target of [partPath, chunksMetaPath]) {
@@ -1128,19 +1243,31 @@ export async function downloadVerifiedFile(
     }
   };
 
-  if (existsSync(options.destPath)) {
+  checkStale();
+
+  if (expectedSha256 && existsSync(options.destPath)) {
     const size = statSync(options.destPath).size;
-    options.onVerifying?.({
-      source: 'cache',
-      filePath: options.destPath,
-      downloadedBytes: size,
-      totalBytes: size || expectedSizeBytes,
-    });
-    const actual = await computeFileSha256(options.destPath);
-    if (actual === expectedSha256) {
-      return { filePath: options.destPath, fromCache: true, sourceUrl: null, sizeBytes: size, sha256: actual };
+    const shouldCheckCache = !inPlace || (size > 0 && (!expectedSizeBytes || size === expectedSizeBytes));
+    if (shouldCheckCache) {
+      options.onVerifying?.({
+        source: 'cache',
+        filePath: options.destPath,
+        downloadedBytes: size,
+        totalBytes: size || expectedSizeBytes,
+      });
+      const actual = await computeFileSha256(options.destPath);
+      checkStale();
+      if (actual === expectedSha256) {
+        return { filePath: options.destPath, fromCache: true, sourceUrl: null, sizeBytes: size, sha256: actual };
+      }
+      if (inPlace) {
+        if (expectedSizeBytes > 0 && size === expectedSizeBytes) {
+          await cleanupPartBestEffort();
+        }
+      } else if (!preservePartOnError) {
+        await removeFileWithRetry(options.destPath);
+      }
     }
-    await removeFileWithRetry(options.destPath);
   }
 
   const candidates = Array.from(new Set(options.urls.filter(Boolean)));
@@ -1150,60 +1277,118 @@ export async function downloadVerifiedFile(
   };
 
   for (const url of candidates) {
-    await cleanupPartBestEffort();
+    checkStale();
+    if (!preservePartOnError) {
+      await cleanupPartBestEffort();
+    }
     options.onSourceSelected?.({ url, totalBytes: expectedSizeBytes });
 
-    try {
-      const common = {
-        url,
-        destPath: partPath,
-        fetchFn: options.fetchFn,
-        stallTimeoutMs: options.stallTimeoutMs,
-        signal: options.signal,
-        expectedSizeBytes,
-        validateRedirectUrl: options.validateRedirectUrl,
-        maxRedirects: options.maxRedirects,
-        onProgress,
-      };
-      let inlineSha256: string | undefined;
-      let inlineBytes = 0;
-      const parallelRes = options.parallel
-        ? await downloadParallelRanges({ ...common, ...options.parallel })
-        : null;
-      if (parallelRes?.completed) {
-        inlineSha256 = parallelRes.sha256;
-        inlineBytes = parallelRes.downloadedBytes;
-      } else {
-        await cleanupPart();
-        const streamRes = await downloadSingleStream(common);
-        inlineSha256 = streamRes.sha256;
-        inlineBytes = streamRes.downloadedBytes;
+    for (let attempt = 1; attempt <= maxUrlAutoResumes; attempt += 1) {
+      checkStale();
+      if (options.signal?.aborted) {
+        throw lastError ?? new Error('Download aborted');
       }
+      const beforeBytes = maxUrlAutoResumes > 1 ? readPartProgressBytes(partPath, chunksMetaPath) : 0;
 
-      const finalSize = statSync(partPath).size;
-      options.onVerifying?.({
-        source: 'download',
-        filePath: partPath,
-        downloadedBytes: finalSize,
-        totalBytes: finalSize || expectedSizeBytes,
-      });
+      try {
+        const common = {
+          url,
+          destPath: partPath,
+          fetchFn: options.fetchFn,
+          stallTimeoutMs: options.stallTimeoutMs,
+          signal: options.signal,
+          expectedSizeBytes,
+          validateRedirectUrl: options.validateRedirectUrl,
+          maxRedirects: options.maxRedirects,
+          onProgress,
+        };
+        let inlineSha256: string | undefined;
+        let inlineBytes = 0;
+        const parallelRes = options.parallel
+          ? await downloadParallelRanges({ ...common, ...options.parallel })
+          : null;
+        if (parallelRes?.completed) {
+          inlineSha256 = parallelRes.sha256;
+          inlineBytes = parallelRes.downloadedBytes;
+        } else {
+          if (!resume && !preservePartOnError) {
+            await cleanupPart();
+          }
+          const streamRes = await downloadSingleStream({ ...common, resume });
+          if (resume && streamRes.totalBytes > 0 && streamRes.downloadedBytes < streamRes.totalBytes) {
+            throw new Error(`Incomplete download (${streamRes.downloadedBytes}/${streamRes.totalBytes})`);
+          }
+          inlineSha256 = streamRes.sha256;
+          inlineBytes = streamRes.downloadedBytes;
+        }
 
-      const actualSha =
-        inlineSha256 && finalSize === inlineBytes ? inlineSha256 : await computeFileSha256(partPath);
-      if (actualSha !== expectedSha256) {
-        throw new Error(
-          `${label} checksum mismatch (expected ${expectedSha256.slice(0, 12)}, got ${actualSha.slice(0, 12)})`,
-        );
+        checkStale();
+
+        const finalSize = statSync(partPath).size;
+        let actualSha = '';
+        if (expectedSha256) {
+          options.onVerifying?.({
+            source: 'download',
+            filePath: partPath,
+            downloadedBytes: finalSize,
+            totalBytes: finalSize || expectedSizeBytes,
+          });
+
+          try {
+            const verifiedSize = statSync(partPath).size;
+            actualSha =
+              inlineSha256 && verifiedSize === inlineBytes
+                ? inlineSha256
+                : await computeFileSha256(partPath);
+          } catch (verifyErr) {
+            checkStale();
+            throw new ChecksumMismatchError(label, expectedSha256, null, url, verifyErr);
+          }
+          checkStale();
+          if (actualSha !== expectedSha256) {
+            await cleanupPartBestEffort();
+            throw new ChecksumMismatchError(label, expectedSha256, actualSha, url);
+          }
+        } else {
+          actualSha = inlineSha256 ?? '';
+        }
+
+        if (!inPlace) {
+          await removeFileWithRetry(options.destPath);
+          renameSync(partPath, options.destPath);
+          await removeFileWithRetry(chunksMetaPath);
+        }
+        return { filePath: options.destPath, fromCache: false, sourceUrl: url, sizeBytes: finalSize, sha256: actualSha };
+      } catch (err) {
+        if (err instanceof DownloadStaleError || options.isStale?.()) {
+          throw err instanceof DownloadStaleError ? err : new DownloadStaleError();
+        }
+        lastError = err instanceof Error ? err : new Error(String(err));
+        if (err instanceof ChecksumMismatchError) {
+          if (!preservePartOnError) {
+            await cleanupPartBestEffort();
+          }
+          break;
+        }
+        if (options.signal?.aborted) {
+          if (!preservePartOnError) {
+            await cleanupPartBestEffort();
+          }
+          throw lastError;
+        }
+        if (attempt < maxUrlAutoResumes) {
+          const afterBytes = readPartProgressBytes(partPath, chunksMetaPath);
+          const madeProgress = afterBytes > beforeBytes;
+          if (madeProgress || (candidates.length === 1 && attempt === 1)) {
+            await new Promise((r) => setTimeout(r, 400 * attempt));
+            continue;
+          }
+        }
+        if (!preservePartOnError) {
+          await cleanupPartBestEffort();
+        }
+        break;
       }
-
-      await removeFileWithRetry(options.destPath);
-      renameSync(partPath, options.destPath);
-      await removeFileWithRetry(chunksMetaPath);
-      return { filePath: options.destPath, fromCache: false, sourceUrl: url, sizeBytes: finalSize, sha256: actualSha };
-    } catch (err) {
-      await cleanupPartBestEffort();
-      lastError = err instanceof Error ? err : new Error(String(err));
-      if (options.signal?.aborted) throw lastError;
     }
   }
 

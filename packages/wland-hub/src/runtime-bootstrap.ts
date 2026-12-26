@@ -15,10 +15,11 @@ import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { createGunzip } from 'node:zlib';
 import {
+  ChecksumMismatchError,
   computeFileSha256,
-  downloadParallelRanges,
-  downloadSingleStream,
-  type DownloadParallelRangesResult,
+  createHttpsReleaseUrlValidator,
+  DownloadStaleError,
+  downloadVerifiedFile,
 } from './download-manager.js';
 import { proxyFetch } from './proxy-fetch.js';
 import {
@@ -208,31 +209,9 @@ export interface RuntimeBootstrapManagerOptions {
 
 export const DEFAULT_RUNTIME_MANIFEST_URL = 'https://dl.hi0.app/runtime/v1/manifest.json';
 
-const ALLOWED_RUNTIME_DOWNLOAD_HOSTS = new Set([
-  'dl.hi0.app',
-  'objects.githubusercontent.com',
-  'release-assets.githubusercontent.com',
-]);
-
-function isAllowedRuntimeDownloadUrl(rawUrl: string): boolean {
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl.trim());
-  } catch {
-    return false;
-  }
-  if (parsed.protocol !== 'https:') return false;
-  if (parsed.username || parsed.password) return false;
-  const host = parsed.hostname.toLowerCase();
-  if (ALLOWED_RUNTIME_DOWNLOAD_HOSTS.has(host)) return true;
-  if (
-    host === 'github.com' &&
-    /^\/rowtion\/hi0(?:-computer)?\/releases\/download\//i.test(parsed.pathname)
-  ) {
-    return true;
-  }
-  return false;
-}
+const isAllowedRuntimeDownloadUrl = createHttpsReleaseUrlValidator(
+  /^\/rowtion\/hi0(?:-computer)?\/releases\/download\//i,
+);
 export const RUNTIME_IMAGE_STATE_FILENAME = 'runtime-image-state.json';
 export const STAGED_RUNTIME_UPDATE_FILENAME = 'runtime-staged-update.json';
 export const MIN_RECOMMENDED_RUNTIME_VERSION = '1.1.0';
@@ -1733,147 +1712,79 @@ export class RuntimeBootstrapManager {
         }
       }
 
-      const readPartProgressBytes = (): number => {
-        if (existsSync(chunksMetaPath)) {
-          try {
-            const saved = JSON.parse(readFileSync(chunksMetaPath, 'utf8')) as {
-              totalBytes?: number;
-              chunkSize?: number;
-              done?: number[];
-            };
-            if (
-              typeof saved.totalBytes === 'number' &&
-              saved.totalBytes > 0 &&
-              typeof saved.chunkSize === 'number' &&
-              saved.chunkSize > 0 &&
-              Array.isArray(saved.done)
-            ) {
-              let bytes = 0;
-              for (const idx of saved.done) {
-                if (Number.isInteger(idx) && idx >= 0) {
-                  const start = idx * saved.chunkSize;
-                  const end = Math.min(saved.totalBytes - 1, start + saved.chunkSize - 1);
-                  if (end >= start) bytes += end - start + 1;
-                }
-              }
-              return bytes;
-            }
-          } catch {
-            // Fall back to raw file size below
-          }
-        }
-        return existsSync(partPath) ? statSync(partPath).size : 0;
-      };
-
       const expectedSha = manifest.sha256?.trim().toLowerCase() || '';
-      let downloaded = false;
-      let verifiedCachedPart = false;
-      let inlineSha256: string | undefined;
-      let inlineDownloadedBytes = 0;
-      let lastDownloadError: Error | null = null;
-
-      // Reuse an already-downloaded and SHA-256-verified cached archive on retry without network fetches
-      if (expectedSha && existsSync(partPath)) {
-        try {
-          const partSize = statSync(partPath).size;
-          if (partSize > 0 && (!manifest.sizeBytes || partSize === manifest.sizeBytes)) {
+      let activeSourceUrl: string | null = null;
+      try {
+        const result = await downloadVerifiedFile({
+          urls: candidateUrls,
+          destPath: partPath,
+          partPath,
+          expectedSha256: expectedSha || null,
+          expectedSizeBytes: manifest.sizeBytes ?? 0,
+          fetchFn: this.fetchFn,
+          stallTimeoutMs: this.stallTimeoutMs,
+          signal,
+          resume: true,
+          maxUrlAutoResumes: 4,
+          preservePartOnError: true,
+          isStale,
+          validateRedirectUrl: this.validateDownloadUrl,
+          maxRedirects: 5,
+          parallel: {
+            minParallelBytes: 16 * 1024 * 1024,
+            chunkSizeBytes: 8 * 1024 * 1024,
+            concurrency: 6,
+            maxChunkRetries: 6,
+            matchUrlInMeta: false,
+          },
+          label: 'Runtime image',
+          onSourceSelected: ({ url }) => {
+            activeSourceUrl = url;
+          },
+          onProgress: ({ downloadedBytes, totalBytes, percent, speedBps, etaSec }) => {
+            this.patch({
+              phase: 'downloading',
+              ...(activeSourceUrl ? { sourceUrl: activeSourceUrl } : {}),
+              downloadedBytes,
+              totalBytes,
+              percent,
+              speedBps,
+              etaSec,
+            });
+          },
+          onVerifying: ({ source, downloadedBytes, totalBytes }) => {
             this.patch({
               phase: 'verifying',
-              downloadedBytes: partSize,
-              totalBytes: manifest.sizeBytes || partSize,
-              percent: 100,
+              ...(source === 'cache'
+                ? { downloadedBytes, totalBytes, percent: 100 }
+                : {}),
               speedBps: 0,
               etaSec: null,
             });
-            const existingSha = (await computeFileSha256(partPath)).toLowerCase();
-            if (isStale()) return this.getSnapshot();
-            if (existingSha === expectedSha) {
-              downloaded = true;
-              verifiedCachedPart = true;
-            } else if (manifest.sizeBytes && partSize === manifest.sizeBytes) {
-              try {
-                rmSync(partPath, { force: true });
-                rmSync(chunksMetaPath, { force: true });
-              } catch {
-                // Ignore cleanup failure
-              }
-            }
-          }
-        } catch {
-          // Fall back to download loop below
-        }
-      }
-
-      const MAX_URL_AUTO_RESUMES = 4;
-      if (!downloaded) {
-        for (const url of candidateUrls) {
-          if (isStale()) return this.getSnapshot();
-          for (let attempt = 1; attempt <= MAX_URL_AUTO_RESUMES; attempt += 1) {
-            if (isStale() || signal.aborted) break;
-            const beforeBytes = readPartProgressBytes();
-            try {
-              inlineSha256 = undefined;
-              inlineDownloadedBytes = 0;
-              const parallelRes = await this.tryDownloadParallel(url, partPath, manifest.sizeBytes ?? 0, signal);
-              if (parallelRes.completed) {
-                inlineSha256 = parallelRes.sha256;
-                inlineDownloadedBytes = parallelRes.downloadedBytes;
-              } else {
-                const streamRes = await this.downloadWithResume(url, partPath, manifest.sizeBytes ?? 0, signal);
-                inlineSha256 = streamRes.sha256;
-                inlineDownloadedBytes = streamRes.downloadedBytes;
-              }
-              downloaded = true;
-              break;
-            } catch (err) {
-              lastDownloadError = err as Error;
-              if (signal.aborted || isStale()) break;
-              const afterBytes = readPartProgressBytes();
-              const madeProgress = afterBytes > beforeBytes;
-              // Silently auto-resume on transient mid-stream EOF/disconnects when progress was made
-              // (or once when there is no alternate mirror to fail over to).
-              if (attempt < MAX_URL_AUTO_RESUMES && (madeProgress || (candidateUrls.length === 1 && attempt === 1))) {
-                await new Promise((r) => setTimeout(r, 400 * attempt));
-                continue;
-              }
-              break;
-            }
-          }
-          if (downloaded) break;
-        }
-      }
-
-      if (isStale()) return this.getSnapshot();
-      if (!downloaded) {
-        this.patch({
-          phase: 'error',
-          error: `镜像下载中断：${lastDownloadError?.message ?? '网络连接异常'}（支持断点续传）`,
-          errorCode: 'DOWNLOAD_FAILED',
-          canRetry: true,
-          speedBps: 0,
-          etaSec: null,
+          },
         });
-        return this.getSnapshot();
-      }
-
-      // 5. Verify SHA-256 checksum
-      if (expectedSha && !verifiedCachedPart) {
-        this.patch({ phase: 'verifying', speedBps: 0, etaSec: null });
-        let actualSha: string;
-        try {
-          if (inlineSha256 && statSync(partPath).size === inlineDownloadedBytes) {
-            actualSha = inlineSha256;
-          } else {
-            actualSha = (await computeFileSha256(partPath)).toLowerCase();
-          }
-        } catch (err) {
-          if (isStale()) return this.getSnapshot();
+        if (isStale()) return this.getSnapshot();
+        if (!result.fromCache) {
+          this.patch({
+            downloadedBytes: result.sizeBytes,
+            totalBytes: manifest.sizeBytes || result.sizeBytes,
+            percent: 100,
+            speedBps: 0,
+            etaSec: 0,
+          });
+        }
+      } catch (err) {
+        if (err instanceof DownloadStaleError || isStale()) return this.getSnapshot();
+        if (err instanceof ChecksumMismatchError) {
           this.patch({
             phase: 'error',
             ready: false,
             downloadedBytes: 0,
             percent: 0,
-            error: `镜像完整性校验失败：${formatErrorMessage(err)}`,
+            error:
+              err.actual === null
+                ? `镜像完整性校验失败：${err.message}`
+                : '镜像完整性校验失败（SHA-256 不匹配），已清除损坏缓存，请点击重试。',
             errorCode: 'CHECKSUM_MISMATCH',
             canRetry: true,
             speedBps: 0,
@@ -1881,24 +1792,16 @@ export class RuntimeBootstrapManager {
           });
           return this.getSnapshot();
         }
-        if (isStale()) return this.getSnapshot();
-        if (actualSha !== expectedSha) {
-          try {
-            rmSync(partPath, { force: true });
-            rmSync(chunksMetaPath, { force: true });
-          } catch {
-            // Ignore cleanup failure
-          }
-          this.patch({
-            phase: 'error',
-            downloadedBytes: 0,
-            percent: 0,
-            error: '镜像完整性校验失败（SHA-256 不匹配），已清除损坏缓存，请点击重试。',
-            errorCode: 'CHECKSUM_MISMATCH',
-            canRetry: true,
-          });
-          return this.getSnapshot();
-        }
+        const message = err instanceof Error ? err.message : String(err);
+        this.patch({
+          phase: 'error',
+          error: `镜像下载中断：${message || '网络连接异常'}（支持断点续传）`,
+          errorCode: 'DOWNLOAD_FAILED',
+          canRetry: true,
+          speedBps: 0,
+          etaSec: null,
+        });
+        return this.getSnapshot();
       }
 
       // 6. Decompress (if compressed and driver does not accept that format directly) & import into container/VM store
@@ -2143,86 +2046,6 @@ export class RuntimeBootstrapManager {
     };
   }
 
-  private async tryDownloadParallel(
-    url: string,
-    partPath: string,
-    manifestSizeBytes: number,
-    outerSignal: AbortSignal,
-  ): Promise<DownloadParallelRangesResult> {
-    return downloadParallelRanges({
-      url,
-      destPath: partPath,
-      fetchFn: this.fetchFn,
-      stallTimeoutMs: this.stallTimeoutMs,
-      signal: outerSignal,
-      expectedSizeBytes: manifestSizeBytes,
-      minParallelBytes: 16 * 1024 * 1024,
-      chunkSizeBytes: 8 * 1024 * 1024,
-      concurrency: 6,
-      maxChunkRetries: 6,
-      matchUrlInMeta: false,
-      validateRedirectUrl: this.validateDownloadUrl,
-      maxRedirects: 5,
-      onProgress: ({ downloadedBytes, totalBytes, speedBps, etaSec }) => {
-        const percent = totalBytes > 0 ? Math.min(100, Math.round((downloadedBytes / totalBytes) * 100)) : 0;
-        this.patch({
-          phase: 'downloading',
-          sourceUrl: url,
-          downloadedBytes,
-          totalBytes,
-          percent,
-          speedBps,
-          etaSec,
-        });
-      },
-    });
-  }
-
-  private async downloadWithResume(
-    url: string,
-    partPath: string,
-    manifestSizeBytes: number,
-    outerSignal: AbortSignal,
-  ): Promise<{ downloadedBytes: number; sha256?: string }> {
-    const res = await downloadSingleStream({
-      url,
-      destPath: partPath,
-      fetchFn: this.fetchFn,
-      stallTimeoutMs: this.stallTimeoutMs,
-      signal: outerSignal,
-      expectedSizeBytes: manifestSizeBytes,
-      resume: true,
-      validateRedirectUrl: this.validateDownloadUrl,
-      maxRedirects: 5,
-      onProgress: ({ downloadedBytes, totalBytes, speedBps, etaSec }) => {
-        const percent = totalBytes > 0 ? Math.min(100, Math.round((downloadedBytes / totalBytes) * 100)) : 0;
-        this.patch({
-          phase: 'downloading',
-          sourceUrl: url,
-          downloadedBytes,
-          totalBytes,
-          percent,
-          speedBps,
-          etaSec,
-        });
-      },
-    });
-    if (res.totalBytes > 0 && res.downloadedBytes < res.totalBytes) {
-      throw new Error(`下载未完成（${res.downloadedBytes}/${res.totalBytes} 字节）`);
-    }
-    this.patch({
-      downloadedBytes: res.downloadedBytes,
-      totalBytes: res.totalBytes || res.downloadedBytes,
-      percent: 100,
-      speedBps: 0,
-      etaSec: 0,
-    });
-    return {
-      downloadedBytes: res.downloadedBytes,
-      ...(res.sha256 ? { sha256: res.sha256 } : {}),
-    };
-  }
-
   private startBackgroundFreshnessCheck(opts: RuntimeBootstrapStartOptions): void {
     this.cancelBackgroundUpdate();
     const bgGen = ++this.backgroundUpdateGeneration;
@@ -2352,7 +2175,6 @@ export class RuntimeBootstrapManager {
       const stagedFilename = `${stem}.staged.${ext}`;
       const stagedPath = join(this.cacheDir, stagedFilename);
       const partPath = `${stagedPath}.part`;
-      const chunksMetaPath = `${partPath}.chunks.json`;
       const supportsGzipArchive = Boolean(this.driver.supportsGzipArchive);
       const supportsZstdArchive = Boolean(this.driver.supportsZstdArchive);
 
@@ -2385,111 +2207,44 @@ export class RuntimeBootstrapManager {
       if (isBgStale()) return;
       this.patch({ backgroundUpdateStatus: 'downloading' });
 
-      let downloaded = false;
-      let inlineSha256: string | undefined;
-      let inlineDownloadedBytes = 0;
-      const MAX_URL_AUTO_RESUMES = 4;
-      for (const url of candidateUrls) {
-        if (isBgStale()) return;
-        for (let attempt = 1; attempt <= MAX_URL_AUTO_RESUMES; attempt += 1) {
-          if (isBgStale()) return;
-          const beforeBytes = existsSync(partPath) ? statSync(partPath).size : 0;
-          try {
-            inlineSha256 = undefined;
-            inlineDownloadedBytes = 0;
-            const parallelRes = await downloadParallelRanges({
-              url,
-              destPath: partPath,
-              fetchFn: this.fetchFn,
-              stallTimeoutMs: this.stallTimeoutMs,
-              signal,
-              expectedSizeBytes: remoteManifest.sizeBytes ?? 0,
-              minParallelBytes: 16 * 1024 * 1024,
-              chunkSizeBytes: 8 * 1024 * 1024,
-              concurrency: 6,
-              maxChunkRetries: 6,
-              matchUrlInMeta: false,
-              validateRedirectUrl: this.validateDownloadUrl,
-              maxRedirects: 5,
-            });
-            if (parallelRes.completed) {
-              inlineSha256 = parallelRes.sha256;
-              inlineDownloadedBytes = parallelRes.downloadedBytes;
-            } else {
-              const res = await downloadSingleStream({
-                url,
-                destPath: partPath,
-                fetchFn: this.fetchFn,
-                stallTimeoutMs: this.stallTimeoutMs,
-                signal,
-                expectedSizeBytes: remoteManifest.sizeBytes ?? 0,
-                resume: true,
-                validateRedirectUrl: this.validateDownloadUrl,
-                maxRedirects: 5,
-              });
-              if (res.totalBytes > 0 && res.downloadedBytes < res.totalBytes) {
-                throw new Error(`Incomplete background download (${res.downloadedBytes}/${res.totalBytes})`);
-              }
-              inlineSha256 = res.sha256;
-              inlineDownloadedBytes = res.downloadedBytes;
-            }
-            downloaded = true;
-            break;
-          } catch {
-            if (isBgStale()) return;
-            const afterBytes = existsSync(partPath) ? statSync(partPath).size : 0;
-            const madeProgress = afterBytes > beforeBytes;
-            if (
-              attempt < MAX_URL_AUTO_RESUMES &&
-              (madeProgress || (candidateUrls.length === 1 && attempt === 1))
-            ) {
-              await new Promise((r) => setTimeout(r, 400 * attempt));
-              continue;
-            }
-            break;
-          }
-        }
-        if (downloaded) break;
-      }
-
-      if (isBgStale()) return;
-      if (!downloaded) {
-        restoreOrIdle('error');
-        return;
-      }
-
-      this.patch({ backgroundUpdateStatus: 'verifying' });
-      let actualSha = '';
       try {
-        if (inlineSha256 && statSync(partPath).size === inlineDownloadedBytes) {
-          actualSha = inlineSha256;
-        } else {
-          actualSha = (await computeFileSha256(partPath)).toLowerCase();
-        }
-      } catch {
-        actualSha = '';
-      }
-      if (isBgStale()) return;
-
-      if (!actualSha || actualSha !== expectedSha) {
-        try {
-          rmSync(partPath, { force: true });
-          rmSync(chunksMetaPath, { force: true });
-        } catch {
-          // Ignore cleanup failure
-        }
+        await downloadVerifiedFile({
+          urls: candidateUrls,
+          destPath: stagedPath,
+          expectedSha256: expectedSha,
+          expectedSizeBytes: remoteManifest.sizeBytes ?? 0,
+          fetchFn: this.fetchFn,
+          stallTimeoutMs: this.stallTimeoutMs,
+          signal,
+          resume: true,
+          maxUrlAutoResumes: 4,
+          preservePartOnError: true,
+          isStale: isBgStale,
+          validateRedirectUrl: this.validateDownloadUrl,
+          maxRedirects: 5,
+          parallel: {
+            minParallelBytes: 16 * 1024 * 1024,
+            chunkSizeBytes: 8 * 1024 * 1024,
+            concurrency: 6,
+            maxChunkRetries: 6,
+            matchUrlInMeta: false,
+          },
+          label: 'Background runtime update',
+          onVerifying: () => {
+            if (!isBgStale()) {
+              this.patch({ backgroundUpdateStatus: 'verifying' });
+            }
+          },
+        });
+      } catch (err) {
+        if (err instanceof DownloadStaleError || isBgStale()) return;
         restoreOrIdle('error');
         return;
       }
 
-      // Atomically promote verified .part file to staged archive and write metadata
+      if (isBgStale()) return;
+
       const previousArchiveFilename = existingStaged?.archiveFilename ?? null;
-      renameSync(partPath, stagedPath);
-      try {
-        rmSync(chunksMetaPath, { force: true });
-      } catch {
-        // Ignore cleanup failure
-      }
 
       const stagedRecord: StagedRuntimeUpdateState = {
         image: remoteManifest.image || this.driver.image,
