@@ -177,9 +177,35 @@ test('tool screenshots persist to disk, serve over Hub route, reject traversal, 
     );
     assert.equal(okRes.status, 200);
     assert.equal(okRes.headers.get('content-type'), 'image/png');
+    assert.equal(okRes.headers.get('cache-control'), 'private, max-age=3600');
     assert.equal(okRes.headers.get('x-content-type-options'), 'nosniff');
     const bodyBuf = Buffer.from(await okRes.arrayBuffer());
     assert.deepEqual(bodyBuf, Buffer.from(TINY_PNG_BASE64, 'base64'));
+    assert.equal(okRes.headers.get('content-length'), String(bodyBuf.length));
+
+    // 1b. Concurrent GET requests serve identical binary payloads without blocking timer ticks
+    let timerTicks = 0;
+    const timer = setInterval(() => {
+      timerTicks += 1;
+    }, 1);
+    try {
+      const concurrentResponses = await Promise.all(
+        Array.from({ length: 12 }, () =>
+          fetch(
+            `${baseUrl}/api/managed/sessions/${encodeURIComponent(created.id)}/screenshots/${encodeURIComponent(filename)}`,
+          ),
+        ),
+      );
+      for (const res of concurrentResponses) {
+        assert.equal(res.status, 200);
+        assert.equal(res.headers.get('content-type'), 'image/png');
+        const buf = Buffer.from(await res.arrayBuffer());
+        assert.deepEqual(buf, bodyBuf);
+      }
+    } finally {
+      clearInterval(timer);
+    }
+    assert.ok(timerTicks > 0, `expected timer ticks during concurrent fetches, got ${timerTicks}`);
 
     // 2. Traversal attempt returns 400
     const badRes = await fetch(

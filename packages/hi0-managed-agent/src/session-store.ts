@@ -2547,7 +2547,10 @@ export class ManagedSessionStore {
     });
   }
 
-  deleteSession(sessionId: string): boolean {
+  deleteSession(
+    sessionId: string,
+    options?: { skipScreenshotDirDelete?: boolean },
+  ): boolean {
     this.discardPendingDeltas(sessionId);
     const pendingDeletedTaskIds: string[] = [];
     const cancelledSchedules: ManagedTaskSchedule[] = [];
@@ -2633,7 +2636,9 @@ export class ManagedSessionStore {
         });
       }
     }
-    deleteSessionScreenshotsDir(this.screenshotsDir, sessionId);
+    if (!options?.skipScreenshotDirDelete) {
+      deleteSessionScreenshotsDir(this.screenshotsDir, sessionId);
+    }
     return deleted;
   }
 

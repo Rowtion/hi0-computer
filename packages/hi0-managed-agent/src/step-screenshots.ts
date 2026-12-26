@@ -1,14 +1,6 @@
 import { randomBytes } from 'node:crypto';
-import {
-  chmodSync,
-  existsSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from 'node:fs';
+import { rmSync } from 'node:fs';
+import fsPromises from 'node:fs/promises';
 import { basename, extname, join, resolve, sep } from 'node:path';
 import type { ManagedToolScreenshot } from '@hi0/protocol';
 
@@ -114,27 +106,28 @@ function resolveScreenshotFilePath(
   return candidate;
 }
 
-function measureSessionDirectoryUsage(sessionDir: string): { count: number; bytes: number } {
-  if (!existsSync(sessionDir)) {
+async function measureSessionDirectoryUsageAsync(
+  sessionDir: string,
+): Promise<{ count: number; bytes: number }> {
+  let entries: string[];
+  try {
+    entries = await fsPromises.readdir(sessionDir);
+  } catch {
     return { count: 0, bytes: 0 };
   }
   let count = 0;
   let bytes = 0;
-  try {
-    for (const entry of readdirSync(sessionDir)) {
-      if (!isValidScreenshotFilename(entry)) continue;
-      try {
-        const st = statSync(join(sessionDir, entry));
-        if (st.isFile()) {
-          count += 1;
-          bytes += st.size;
-        }
-      } catch {
-        // Ignore racing deletions
+  for (const entry of entries) {
+    if (!isValidScreenshotFilename(entry)) continue;
+    try {
+      const st = await fsPromises.stat(join(sessionDir, entry));
+      if (st.isFile()) {
+        count += 1;
+        bytes += st.size;
       }
+    } catch {
+      // Ignore racing deletions
     }
-  } catch {
-    return { count: 0, bytes: 0 };
   }
   return { count, bytes };
 }
@@ -150,6 +143,20 @@ export function deleteSessionScreenshotsDir(rootDir: string | null | undefined, 
   }
 }
 
+export async function deleteSessionScreenshotsDirAsync(
+  rootDir: string | null | undefined,
+  sessionId: string,
+): Promise<void> {
+  if (!rootDir) return;
+  const sessionDir = resolveSessionScreenshotDir(rootDir, sessionId);
+  if (!sessionDir) return;
+  try {
+    await fsPromises.rm(sessionDir, { recursive: true, force: true });
+  } catch {
+    // Best-effort cleanup
+  }
+}
+
 /**
  * Disk-backed, session-scoped step screenshot store with per-session file count
  * and byte caps plus strict path-traversal guards.
@@ -159,6 +166,13 @@ export class ManagedStepScreenshotStore {
   private readonly maxScreenshotsPerSession: number;
   private readonly maxBytesPerSession: number;
   private readonly maxSingleScreenshotBytes: number;
+  private readonly usageCache = new Map<string, { count: number; bytes: number }>();
+  private readonly usageHydrationInFlight = new Map<
+    string,
+    Promise<{ count: number; bytes: number }>
+  >();
+  private readonly createdSessionDirs = new Set<string>();
+  private readonly sessionGeneration = new Map<string, number>();
 
   constructor(options: ManagedStepScreenshotStoreOptions) {
     this.rootDir = resolve(options.rootDir);
@@ -176,17 +190,53 @@ export class ManagedStepScreenshotStore {
     );
   }
 
-  saveStepScreenshots(
+  private async getOrHydrateSessionUsage(
+    sessionId: string,
+    sessionDir: string,
+  ): Promise<{ count: number; bytes: number }> {
+    const cached = this.usageCache.get(sessionId);
+    if (cached) {
+      return cached;
+    }
+
+    const inflight = this.usageHydrationInFlight.get(sessionId);
+    if (inflight) {
+      return await inflight;
+    }
+
+    const generation = this.sessionGeneration.get(sessionId) ?? 0;
+    const hydrationPromise = measureSessionDirectoryUsageAsync(sessionDir).then((measured) => {
+      if ((this.sessionGeneration.get(sessionId) ?? 0) === generation) {
+        const existing = this.usageCache.get(sessionId);
+        if (existing) {
+          return existing;
+        }
+        this.usageCache.set(sessionId, measured);
+        return measured;
+      }
+      return measured;
+    });
+    this.usageHydrationInFlight.set(sessionId, hydrationPromise);
+    try {
+      return await hydrationPromise;
+    } finally {
+      if (this.usageHydrationInFlight.get(sessionId) === hydrationPromise) {
+        this.usageHydrationInFlight.delete(sessionId);
+      }
+    }
+  }
+
+  async saveStepScreenshots(
     sessionId: string,
     callId: string,
     images: readonly StepScreenshotImageInput[],
     capturedAt = Date.now(),
-  ): ManagedToolScreenshot[] {
+  ): Promise<ManagedToolScreenshot[]> {
     if (!images || images.length === 0) return [];
     const sessionDir = resolveSessionScreenshotDir(this.rootDir, sessionId);
     if (!sessionDir) return [];
 
-    let usage = measureSessionDirectoryUsage(sessionDir);
+    const usage = await this.getOrHydrateSessionUsage(sessionId, sessionDir);
     if (
       usage.count >= this.maxScreenshotsPerSession ||
       usage.bytes >= this.maxBytesPerSession
@@ -196,7 +246,6 @@ export class ManagedStepScreenshotStore {
 
     const saved: ManagedToolScreenshot[] = [];
     const callFrag = sanitizeCallIdFragment(callId);
-    let ensuredDir = false;
 
     for (let idx = 0; idx < images.length; idx += 1) {
       if (usage.count >= this.maxScreenshotsPerSession) break;
@@ -223,18 +272,19 @@ export class ManagedStepScreenshotStore {
       const targetPath = resolveScreenshotFilePath(this.rootDir, sessionId, filename);
       if (!targetPath) continue;
 
+      usage.count += 1;
+      usage.bytes += buf.length;
       try {
-        if (!ensuredDir) {
-          mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
+        if (!this.createdSessionDirs.has(sessionId)) {
+          await fsPromises.mkdir(sessionDir, { recursive: true, mode: 0o700 });
           try {
-            chmodSync(sessionDir, 0o700);
+            await fsPromises.chmod(sessionDir, 0o700);
           } catch {
             // Ignore chmod errors on platforms/filesystems that don't support POSIX modes
           }
-          ensuredDir = true;
+          this.createdSessionDirs.add(sessionId);
         }
-        writeFileSync(targetPath, buf, { mode: 0o600 });
-        usage = { count: usage.count + 1, bytes: usage.bytes + buf.length };
+        await fsPromises.writeFile(targetPath, buf, { mode: 0o600 });
         saved.push({
           id,
           filename,
@@ -242,7 +292,12 @@ export class ManagedStepScreenshotStore {
           bytes: buf.length,
           capturedAt,
         });
-      } catch {
+      } catch (err) {
+        usage.count = Math.max(0, usage.count - 1);
+        usage.bytes = Math.max(0, usage.bytes - buf.length);
+        if ((err as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
+          this.createdSessionDirs.delete(sessionId);
+        }
         // Ignore transient write failures so tool execution is never disrupted
       }
     }
@@ -250,15 +305,18 @@ export class ManagedStepScreenshotStore {
     return saved;
   }
 
-  readStepScreenshot(sessionId: string, filename: string): ManagedStepScreenshotFile | null {
+  async readStepScreenshot(
+    sessionId: string,
+    filename: string,
+  ): Promise<ManagedStepScreenshotFile | null> {
     const filePath = resolveScreenshotFilePath(this.rootDir, sessionId, filename);
     if (!filePath) return null;
     try {
-      const st = statSync(filePath);
+      const st = await fsPromises.stat(filePath);
       if (!st.isFile() || st.size <= 0 || st.size > this.maxSingleScreenshotBytes) {
         return null;
       }
-      const data = readFileSync(filePath);
+      const data = await fsPromises.readFile(filePath);
       return {
         data,
         mimeType: mimeTypeFromFilename(filename),
@@ -269,7 +327,11 @@ export class ManagedStepScreenshotStore {
     }
   }
 
-  deleteSessionScreenshots(sessionId: string): void {
-    deleteSessionScreenshotsDir(this.rootDir, sessionId);
+  async deleteSessionScreenshots(sessionId: string): Promise<void> {
+    this.sessionGeneration.set(sessionId, (this.sessionGeneration.get(sessionId) ?? 0) + 1);
+    this.usageCache.delete(sessionId);
+    this.usageHydrationInFlight.delete(sessionId);
+    this.createdSessionDirs.delete(sessionId);
+    await deleteSessionScreenshotsDirAsync(this.rootDir, sessionId);
   }
 }
