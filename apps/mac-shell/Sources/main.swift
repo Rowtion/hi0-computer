@@ -139,8 +139,6 @@ private final class RotatingFileLogger: @unchecked Sendable {
     }
 }
 
-private let hi0HubListeningPrefix = "[hi0-hub] listening"
-
 private final class FullBleedWindow: NSWindow {
     var isTransitioningOrInFullScreen = false
 
@@ -238,14 +236,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var webView: FullBleedWebView!
     private var hubProcess: Process?
     private var hubStdinPipe: Pipe?
-    private var hubStdoutSource: DispatchSourceRead?
-    private var hubStdoutCancelGroup: DispatchGroup?
-    private var hubLogHandle: FileHandle?
+    private var hubStdoutBridge: HubStdoutBridge?
     private let hubStdoutQueue = DispatchQueue(label: "com.hi0.hub-stdout")
-    private let hubStdoutMaxLineBufferBytes = 64 * 1024
-    private var hubStdoutLineBuffer = Data()
-    private var hubStdoutDiscardingOversizedLine = false
-    private var hubStdoutReachedEOF = false
     private var lastWakeSessionKey: String?
     private var dismissedWakeSessionKey: String?
     private var statusItem: NSStatusItem?
@@ -850,7 +842,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         proc?.terminationHandler = nil
 
         guard owned, let proc, proc.isRunning else {
-            cleanupHubStdoutBridge()
+            cleanupHubStdoutBridge(synchronous: synchronous)
             completion?()
             return
         }
@@ -872,11 +864,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                     Thread.sleep(forTimeInterval: 0.02)
                 }
             }
-            cleanupHubStdoutBridge()
+            cleanupHubStdoutBridge(synchronous: synchronous)
             completion?()
             return
         }
 
+        let bridgeForStoppedProcess = hubStdoutBridge
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let deadline = ProcessInfo.processInfo.systemUptime + gracefulTimeout
             while proc.isRunning && ProcessInfo.processInfo.systemUptime < deadline {
@@ -891,8 +884,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 }
             }
             DispatchQueue.main.async {
-                self?.cleanupHubStdoutBridge()
-                completion?()
+                if let self {
+                    if self.hubStdoutBridge === bridgeForStoppedProcess {
+                        self.cleanupHubStdoutBridge(synchronous: false)
+                    } else {
+                        bridgeForStoppedProcess?.teardown(synchronous: false)
+                    }
+                    completion?()
+                } else {
+                    bridgeForStoppedProcess?.teardown(synchronous: false)
+                }
             }
         }
     }
@@ -1726,160 +1727,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         refreshStatusMenuTitles()
     }
 
-    private func cleanupHubStdoutBridge() {
-        let sourceToCancel = hubStdoutSource
-        let groupToWait = hubStdoutCancelGroup
-        hubStdoutSource = nil
-        hubStdoutCancelGroup = nil
-        if let sourceToCancel {
-            sourceToCancel.cancel()
-        }
-        if let groupToWait {
-            _ = groupToWait.wait(timeout: .now() + 2.0)
-        }
-        hubStdoutQueue.sync {
-            if !hubStdoutLineBuffer.isEmpty, let handle = hubLogHandle {
-                try? handle.write(contentsOf: hubStdoutLineBuffer)
-            }
-            hubStdoutLineBuffer.removeAll(keepingCapacity: false)
-            hubStdoutDiscardingOversizedLine = false
-            hubStdoutReachedEOF = false
-            if let handle = hubLogHandle {
-                try? handle.close()
-                hubLogHandle = nil
-            }
-        }
-    }
-
-    /// Scans only newly read bytes in a single O(N) forward pass (bytes already in
-    /// `hubStdoutLineBuffer` are guaranteed newline-free) and flushes oversized lines
-    /// directly to `hubLogHandle` so `hubStdoutLineBuffer` stays capped at `hubStdoutMaxLineBufferBytes`.
-    private func ingestHubStdoutChunkOnQueue(_ chunk: Data) {
-        var chunkStart = chunk.startIndex
-        if hubStdoutDiscardingOversizedLine {
-            if let nlIdx = chunk[chunkStart...].firstIndex(of: 0x0A) {
-                if let handle = hubLogHandle {
-                    try? handle.write(contentsOf: chunk[chunkStart...nlIdx])
-                }
-                hubStdoutDiscardingOversizedLine = false
-                chunkStart = nlIdx + 1
-            } else {
-                if let handle = hubLogHandle {
-                    try? handle.write(contentsOf: chunk[chunkStart...])
-                }
-                return
-            }
-        }
-
-        while chunkStart < chunk.endIndex {
-            if let nlIdx = chunk[chunkStart...].firstIndex(of: 0x0A) {
-                let segmentLen = nlIdx - chunkStart
-                if hubStdoutLineBuffer.count + segmentLen > hubStdoutMaxLineBufferBytes {
-                    if !hubStdoutLineBuffer.isEmpty {
-                        if let handle = hubLogHandle {
-                            try? handle.write(contentsOf: hubStdoutLineBuffer)
-                        }
-                        hubStdoutLineBuffer.removeAll(keepingCapacity: true)
-                    }
-                    if let handle = hubLogHandle {
-                        try? handle.write(contentsOf: chunk[chunkStart...nlIdx])
-                    }
-                } else if hubStdoutLineBuffer.isEmpty {
-                    processHubStdoutLine(Data(chunk[chunkStart..<nlIdx]), logHandle: hubLogHandle)
-                } else {
-                    hubStdoutLineBuffer.append(chunk[chunkStart..<nlIdx])
-                    let lineData = hubStdoutLineBuffer
-                    hubStdoutLineBuffer.removeAll(keepingCapacity: true)
-                    processHubStdoutLine(lineData, logHandle: hubLogHandle)
-                }
-                chunkStart = nlIdx + 1
-            } else {
-                let remainingCount = chunk.endIndex - chunkStart
-                if hubStdoutLineBuffer.count + remainingCount > hubStdoutMaxLineBufferBytes {
-                    if !hubStdoutLineBuffer.isEmpty {
-                        if let handle = hubLogHandle {
-                            try? handle.write(contentsOf: hubStdoutLineBuffer)
-                        }
-                        hubStdoutLineBuffer.removeAll(keepingCapacity: true)
-                    }
-                    if let handle = hubLogHandle {
-                        try? handle.write(contentsOf: chunk[chunkStart...])
-                    }
-                    hubStdoutDiscardingOversizedLine = true
-                } else {
-                    hubStdoutLineBuffer.append(chunk[chunkStart...])
-                }
-                break
-            }
-        }
-    }
-
-    private func flushHubStdoutTailOnQueue() {
-        if !hubStdoutLineBuffer.isEmpty {
-            let tail = hubStdoutLineBuffer
-            hubStdoutLineBuffer.removeAll(keepingCapacity: false)
-            processHubStdoutLine(tail, logHandle: hubLogHandle)
-        }
-        hubStdoutDiscardingOversizedLine = false
-    }
-
-    private func drainHubStdoutFDOnQueue(_ readFD: Int32, maxBytes: Int = 1024 * 1024) {
-        var buffer = [UInt8](repeating: 0, count: 8192)
-        var totalRead = 0
-        while totalRead < maxBytes {
-            let bytesRead = Darwin.read(readFD, &buffer, buffer.count)
-            if bytesRead > 0 {
-                totalRead += bytesRead
-                ingestHubStdoutChunkOnQueue(Data(bytes: buffer, count: bytesRead))
-            } else if bytesRead == 0 {
-                hubStdoutReachedEOF = true
-                flushHubStdoutTailOnQueue()
-                break
-            } else {
-                let err = errno
-                if err == EINTR {
-                    continue
-                }
-                if err == EAGAIN || err == EWOULDBLOCK {
-                    break
-                }
-                hubStdoutReachedEOF = true
-                flushHubStdoutTailOnQueue()
-                break
-            }
-        }
-    }
-
-    private func processHubStdoutLine(_ lineData: Data, logHandle: FileHandle?) {
-        if let line = String(data: lineData, encoding: .utf8) {
-            let trimmed = line.hasSuffix("\r") ? String(line.dropLast()) : line
-            if trimmed.hasPrefix(hi0ShellCommandPrefix) {
-                let jsonText = String(trimmed.dropFirst(hi0ShellCommandPrefix.count))
-                if let jsonData = jsonText.data(using: .utf8),
-                   let cmd = try? JSONDecoder().decode(ShellWakeCommand.self, from: jsonData),
-                   cmd.action == "show_window" {
-                    DispatchQueue.main.async { [weak self] in
-                        self?.handleShellWakeWindow(
-                            focus: cmd.focus ?? false,
-                            force: cmd.force ?? false,
-                            sessionKey: cmd.sessionKey,
-                            reason: cmd.reason
-                        )
-                    }
-                    return
-                }
-            }
-            if trimmed.hasPrefix(hi0HubListeningPrefix) {
-                DispatchQueue.main.async { [weak self] in
-                    self?.handleHubListeningSignal()
-                }
-            }
-        }
-        if let logHandle {
-            var out = lineData
-            out.append(0x0A)
-            try? logHandle.write(contentsOf: out)
-        }
+    private func cleanupHubStdoutBridge(synchronous: Bool = false) {
+        guard let bridge = hubStdoutBridge else { return }
+        hubStdoutBridge = nil
+        bridge.teardown(synchronous: synchronous)
     }
 
     @objc private func toggleMainWindow() {
@@ -3035,23 +2886,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         proc.standardInput = stdinPipe
         hubStdinPipe = stdinPipe
 
-        cleanupHubStdoutBridge()
+        cleanupHubStdoutBridge(synchronous: false)
         let logDir = resolveHi0LogDir()
         try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
         let logFile = logDir.appendingPathComponent("hi0-hub.log")
         FileManager.default.createFile(atPath: logFile.path, contents: nil)
         let logHandle = try? FileHandle(forWritingTo: logFile)
-        hubStdoutQueue.sync {
-            self.hubLogHandle = logHandle
-            self.hubStdoutLineBuffer.removeAll(keepingCapacity: false)
-            self.hubStdoutDiscardingOversizedLine = false
-            self.hubStdoutReachedEOF = false
-        }
         if let logHandle {
             proc.standardError = logHandle
         }
         let stdoutPipe = Pipe()
         proc.standardOutput = stdoutPipe
+        let stdoutBridge = HubStdoutBridge(
+            readHandle: stdoutPipe.fileHandleForReading,
+            logHandle: logHandle,
+            queue: hubStdoutQueue,
+            onWakeCommand: { [weak self] cmd in
+                DispatchQueue.main.async {
+                    self?.handleShellWakeWindow(
+                        focus: cmd.focus ?? false,
+                        force: cmd.force ?? false,
+                        sessionKey: cmd.sessionKey,
+                        reason: cmd.reason
+                    )
+                }
+            },
+            onListeningSignal: { [weak self] in
+                DispatchQueue.main.async {
+                    self?.handleHubListeningSignal()
+                }
+            }
+        )
+        hubStdoutBridge = stdoutBridge
 
         let displayHubLogPath = formatPathForUserDisplay(logFile)
         proc.terminationHandler = { [weak self] terminated in
@@ -3099,63 +2965,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         do {
             stopHubLivenessMonitor()
             try proc.run()
-            let readHandle = stdoutPipe.fileHandleForReading
-            let readFD = readHandle.fileDescriptor
-            let currentFlags = Darwin.fcntl(readFD, F_GETFL)
-            if currentFlags != -1 {
-                _ = Darwin.fcntl(readFD, F_SETFL, currentFlags | O_NONBLOCK)
-            }
-            let source = DispatchSource.makeReadSource(fileDescriptor: readFD, queue: hubStdoutQueue)
-            let cancelGroup = DispatchGroup()
-            cancelGroup.enter()
-            source.setEventHandler { [weak self] in
-                guard let self else {
-                    source.cancel()
-                    return
-                }
-                var buffer = [UInt8](repeating: 0, count: 8192)
-                while true {
-                    let bytesRead = Darwin.read(readFD, &buffer, buffer.count)
-                    if bytesRead > 0 {
-                        self.ingestHubStdoutChunkOnQueue(Data(bytes: buffer, count: bytesRead))
-                    } else if bytesRead == 0 {
-                        self.hubStdoutReachedEOF = true
-                        self.flushHubStdoutTailOnQueue()
-                        source.cancel()
-                        break
-                    } else {
-                        let err = errno
-                        if err == EINTR {
-                            continue
-                        }
-                        if err == EAGAIN || err == EWOULDBLOCK {
-                            break
-                        }
-                        self.hubStdoutReachedEOF = true
-                        self.flushHubStdoutTailOnQueue()
-                        source.cancel()
-                        break
-                    }
-                }
-            }
-            source.setCancelHandler { [weak self] in
-                if let self, !self.hubStdoutReachedEOF {
-                    self.drainHubStdoutFDOnQueue(readFD)
-                }
-                try? readHandle.close()
-                cancelGroup.leave()
-            }
-            hubStdoutSource = source
-            hubStdoutCancelGroup = cancelGroup
-            source.resume()
+            stdoutBridge.start()
 
             hubProcess = proc
             shellOwnsHub = true
             logShell("started hi0-hub pid=\(proc.processIdentifier) port=\(hubPort)")
             return true
         } catch {
-            try? stdoutPipe.fileHandleForReading.close()
-            cleanupHubStdoutBridge()
+            cleanupHubStdoutBridge(synchronous: false)
             logShell("failed to start hi0-hub: \(error.localizedDescription)")
             showStartupErrorPage(
                 title: currentLocale.hasPrefix("en") ? "Failed to Launch \(appDisplayName)" : "无法启动 \(appDisplayName) 服务",
