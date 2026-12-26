@@ -114,7 +114,13 @@ export interface Hi0CliDeps {
   skillSourceDir?: string | null;
   pathExists?: (p: string) => boolean;
   fetchFn?: typeof fetch;
-  execFn?: (file: string, args: string[], timeoutMs?: number) => Promise<ExecResult>;
+  execFn?: (
+    file: string,
+    args: string[],
+    timeoutMs?: number,
+    signal?: AbortSignal,
+  ) => Promise<ExecResult>;
+  signal?: AbortSignal;
   baseDataDir?: string;
   workspaceDir?: string | null;
   appBundlePath?: string | null;
@@ -124,8 +130,13 @@ export interface Hi0CliDeps {
 
 const DEFAULT_HUB_URL = DEFAULT_HI0_HUB_URL;
 
-function defaultExecFn(file: string, args: string[], timeoutMs = 5_000): Promise<ExecResult> {
-  return execFileAsync(file, args, { timeout: timeoutMs, windowsHide: true })
+function defaultExecFn(
+  file: string,
+  args: string[],
+  timeoutMs = 5_000,
+  signal?: AbortSignal,
+): Promise<ExecResult> {
+  return execFileAsync(file, args, { timeout: timeoutMs, windowsHide: true, signal })
     .then(({ stdout, stderr }) => ({
       ok: true,
       stdout: String(stdout ?? '').trim(),
@@ -348,12 +359,42 @@ export function removeHi0Skills(homeDir: string): {
   return { removed, errors };
 }
 
+function createDoctorAbortError(signal: AbortSignal): Error {
+  if (signal.reason instanceof Error) {
+    return signal.reason;
+  }
+  const err = new Error(
+    typeof signal.reason === 'string' && signal.reason.trim().length > 0
+      ? signal.reason
+      : 'Doctor diagnostics aborted',
+  );
+  err.name = 'AbortError';
+  return err;
+}
+
 async function checkVmRuntime(
   runtimeKind: VmRuntimeKind,
-  execFn: (file: string, args: string[], timeoutMs?: number) => Promise<ExecResult>,
+  execFn: (
+    file: string,
+    args: string[],
+    timeoutMs?: number,
+    signal?: AbortSignal,
+  ) => Promise<ExecResult>,
+  signal?: AbortSignal,
 ): Promise<DoctorCheckItem> {
+  const abortedItem = (label: string, runtime: string): DoctorCheckItem => ({
+    id: 'vm-runtime',
+    label,
+    status: 'warn',
+    detail: 'VM runtime check aborted',
+    code: 'vm_check_aborted',
+    params: { runtime },
+  });
+
   if (runtimeKind === 'apple-container') {
-    const ver = await execFn('container', ['--version'], 5_000);
+    if (signal?.aborted) return abortedItem('VM Runtime (Apple container)', 'Apple container');
+    const ver = await execFn('container', ['--version'], 5_000, signal);
+    if (signal?.aborted) return abortedItem('VM Runtime (Apple container)', 'Apple container');
     if (!ver.ok) {
       return {
         id: 'vm-runtime',
@@ -365,7 +406,8 @@ async function checkVmRuntime(
         params: { runtime: 'Apple container' },
       };
     }
-    const imgs = await execFn('container', ['image', 'ls'], 5_000);
+    const imgs = await execFn('container', ['image', 'ls'], 5_000, signal);
+    if (signal?.aborted) return abortedItem('VM Runtime (Apple container)', 'Apple container');
     const hasImage = imgs.ok && /hi0-runtime/i.test(imgs.stdout);
     const versionLine = ver.stdout.split(/\r?\n/)[0] || 'installed';
     if (!imgs.ok) {
@@ -401,7 +443,9 @@ async function checkVmRuntime(
   }
 
   if (runtimeKind === 'wsl2') {
-    const st = await execFn('wsl.exe', ['--status'], 5_000);
+    if (signal?.aborted) return abortedItem('VM Runtime (WSL 2)', 'WSL 2');
+    const st = await execFn('wsl.exe', ['--status'], 5_000, signal);
+    if (signal?.aborted) return abortedItem('VM Runtime (WSL 2)', 'WSL 2');
     if (!st.ok) {
       return {
         id: 'vm-runtime',
@@ -413,7 +457,8 @@ async function checkVmRuntime(
         params: { runtime: 'WSL 2' },
       };
     }
-    const list = await execFn('wsl.exe', ['-l', '-q'], 5_000);
+    const list = await execFn('wsl.exe', ['-l', '-q'], 5_000, signal);
+    if (signal?.aborted) return abortedItem('VM Runtime (WSL 2)', 'WSL 2');
     const hasDistro = list.ok && /(?:hi0-computer|hi0computer)/i.test(list.stdout.replace(/\0/g, ''));
     return hasDistro
       ? {
@@ -436,7 +481,9 @@ async function checkVmRuntime(
   }
 
   const bin = runtimeKind === 'podman' ? 'podman' : 'docker';
-  const ver = await execFn(bin, ['--version'], 5_000);
+  if (signal?.aborted) return abortedItem(`VM Runtime (${bin})`, bin);
+  const ver = await execFn(bin, ['--version'], 5_000, signal);
+  if (signal?.aborted) return abortedItem(`VM Runtime (${bin})`, bin);
   if (!ver.ok) {
     return {
       id: 'vm-runtime',
@@ -448,7 +495,8 @@ async function checkVmRuntime(
       params: { runtime: bin, bin },
     };
   }
-  const info = await execFn(bin, ['info'], 5_000);
+  const info = await execFn(bin, ['info'], 5_000, signal);
+  if (signal?.aborted) return abortedItem(`VM Runtime (${bin})`, bin);
   const versionLine = ver.stdout.split(/\r?\n/)[0] || 'installed';
   if (!info.ok) {
     return {
@@ -474,13 +522,28 @@ async function checkVmRuntime(
 async function checkHubStatus(
   hubUrl: string,
   fetchFn: typeof fetch,
+  signal?: AbortSignal,
 ): Promise<DoctorCheckItem> {
+  if (signal?.aborted) {
+    return {
+      id: 'hub-health',
+      label: 'Hi0 Computer Hub',
+      status: 'warn',
+      detail: `Not running at ${hubUrl} (aborted)`,
+      advice: 'Launch Hi0.app or run `pnpm hub:start` before connecting MCP clients.',
+      code: 'hub_unreachable',
+      params: { hubUrl },
+    };
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 2_500);
+  const effectiveSignal = signal
+    ? AbortSignal.any([controller.signal, signal])
+    : controller.signal;
   try {
     const res = await fetchFn(`${hubUrl}/api/status`, {
       method: 'GET',
-      signal: controller.signal,
+      signal: effectiveSignal,
     });
     if (!res.ok) {
       return {
@@ -541,6 +604,10 @@ async function checkHubStatus(
 }
 
 export async function runDoctor(deps: Hi0CliDeps = {}): Promise<DoctorReport> {
+  const signal = deps.signal;
+  if (signal?.aborted) {
+    throw createDoctorAbortError(signal);
+  }
   const platform = deps.platform ?? process.platform;
   const arch = deps.arch ?? process.arch;
   const nodeVersion = deps.nodeVersion ?? process.version;
@@ -582,9 +649,12 @@ export async function runDoctor(deps: Hi0CliDeps = {}): Promise<DoctorReport> {
 
   // 2. VM runtime + 3. Hub health (parallel)
   const [vmCheck, hubCheck] = await Promise.all([
-    checkVmRuntime(runtimeKind, execFn),
-    checkHubStatus(hubUrl, fetchFn),
+    checkVmRuntime(runtimeKind, execFn, signal),
+    checkHubStatus(hubUrl, fetchFn, signal),
   ]);
+  if (signal?.aborted) {
+    throw createDoctorAbortError(signal);
+  }
   checks.push(vmCheck, hubCheck);
 
   // 4. Host MCP clients

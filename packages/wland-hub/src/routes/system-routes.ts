@@ -20,7 +20,7 @@ import { sendApiError } from '../api-error.js';
 import type { MacAppUpdater } from '../app-updater.js';
 import type { DevPortProxyManager } from '../dev-port-proxy.js';
 import type { HostEgressProxy } from '../egress-proxy.js';
-import { runDoctor, type Hi0CliDeps } from '../hi0-cli.js';
+import { runDoctor, type DoctorReport, type Hi0CliDeps } from '../hi0-cli.js';
 import type {
   NetworkEgressApplyStatus,
   NetworkEgressMode,
@@ -464,6 +464,7 @@ export function createSystemRouteHandler(deps: {
   checkForUpdate?: typeof checkForHi0Update;
   runDoctor?: typeof runDoctor;
   getDoctorDeps?: () => Hi0CliDeps;
+  doctorTimeoutMs?: number;
   logsDir?: string | null;
   egressProxy: HostEgressProxy | null;
   spaceConfig: SpaceConfigManager | null;
@@ -529,6 +530,48 @@ export function createSystemRouteHandler(deps: {
   sendJson: (res: ServerResponse, status: number, payload: unknown) => void;
 }) {
   let uninstallInFlight = false;
+  let doctorInFlight: Promise<DoctorReport> | null = null;
+
+  const executeDoctorWithTimeout = (): Promise<DoctorReport> => {
+    if (doctorInFlight) {
+      return doctorInFlight;
+    }
+
+    const controller = new AbortController();
+    const doctorFn = deps.runDoctor ?? runDoctor;
+    const baseDoctorDeps = deps.getDoctorDeps?.() ?? {};
+    const doctorDeps: Hi0CliDeps = {
+      ...baseDoctorDeps,
+      signal: baseDoctorDeps.signal
+        ? AbortSignal.any([baseDoctorDeps.signal, controller.signal])
+        : controller.signal,
+    };
+
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const timeoutMs = deps.doctorTimeoutMs ?? DOCTOR_TIMEOUT_MS;
+
+    const runPromise = Promise.resolve().then(() => doctorFn(doctorDeps));
+    // Absorb late rejections if the timeout wins Promise.race.
+    runPromise.catch(() => {});
+
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        const timeoutErr = new Error('Doctor diagnostics timed out');
+        controller.abort(timeoutErr);
+        reject(timeoutErr);
+      }, timeoutMs);
+    });
+
+    const inFlight = Promise.race([runPromise, timeoutPromise]).finally(() => {
+      if (timer) clearTimeout(timer);
+      if (doctorInFlight === inFlight) {
+        doctorInFlight = null;
+      }
+    });
+
+    doctorInFlight = inFlight;
+    return inFlight;
+  };
 
   return async function handleSystemRoute(
     req: IncomingMessage,
@@ -746,24 +789,6 @@ export function createSystemRouteHandler(deps: {
       }
       return true;
     }
-
-    const executeDoctorWithTimeout = async () => {
-      let timer: ReturnType<typeof setTimeout> | null = null;
-      try {
-        const doctorFn = deps.runDoctor ?? runDoctor;
-        const doctorDeps = deps.getDoctorDeps?.() ?? {};
-        return await Promise.race([
-          doctorFn(doctorDeps),
-          new Promise<never>((_, reject) => {
-            timer = setTimeout(() => {
-              reject(new Error('Doctor diagnostics timed out'));
-            }, DOCTOR_TIMEOUT_MS);
-          }),
-        ]);
-      } finally {
-        if (timer) clearTimeout(timer);
-      }
-    };
 
     if (req.method === 'GET' && url.pathname === '/api/system/doctor') {
       try {
