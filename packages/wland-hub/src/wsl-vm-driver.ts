@@ -91,7 +91,6 @@ function isLoopbackPortOpen(port: number, timeoutMs = LAUNCHER_TCP_PROBE_TIMEOUT
     const socket = createConnection({ host: '127.0.0.1', port });
     socket.unref();
     const timer = setTimeout(() => finish(false), timeoutMs);
-    timer.unref();
     socket.once('connect', () => finish(true));
     socket.once('error', () => finish(false));
   });

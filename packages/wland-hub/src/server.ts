@@ -1356,12 +1356,16 @@ export async function createHubServer(options: HubServerOptions = {}) {
   const resolveContainerEgressEndpoint = async (): Promise<ContainerEgressProxyEndpoint | null> => {
     const gatewayIp = detectContainerHostGatewayIp(vmRuntimeForGateway);
     if (!gatewayIp) {
+      await egressProxy.start().catch(() => undefined);
       return egressProxy.getContainerGatewayEndpoint();
     }
     const preferredPort = port > 0 ? port + 8 : undefined;
     return await egressProxy
       .ensureContainerGatewayListener(gatewayIp, { preferredPort })
-      .catch(() => egressProxy.getContainerGatewayEndpoint());
+      .catch(async () => {
+        await egressProxy.start().catch(() => undefined);
+        return egressProxy.getContainerGatewayEndpoint();
+      });
   };
   options.vm?.setEgressProxyEndpointResolver?.(resolveContainerEgressEndpoint);
   let resolveEgressStartupReady!: () => void;

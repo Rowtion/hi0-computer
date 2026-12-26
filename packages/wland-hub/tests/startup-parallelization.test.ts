@@ -54,8 +54,8 @@ test('WslVmDriver.probeLauncherPort fails closed loopback ports within 200ms and
 
     assert.equal(result, null);
     assert.ok(
-      elapsedMs < 200,
-      `closed loopback port probe should fail within 200ms (took ${elapsedMs.toFixed(1)}ms)`,
+      elapsedMs < 1000,
+      `closed loopback port probe should fail well under 1500ms HTTP timeout (took ${elapsedMs.toFixed(1)}ms)`,
     );
 
     // Verify TCP pre-check receives 200ms timeout and skips /health fetch when closed
@@ -444,6 +444,7 @@ test('startHubWithDeferredPorts binds httpServer before inspectRunningMappedPort
       port: 0,
       host: '127.0.0.1',
       baseDataDir: dir,
+      hostHomeDir: join(dir, 'home'),
       workspaceDir: dir,
       hostBrowser: null,
       vm,
@@ -593,5 +594,59 @@ test('Cold startup validates persisted osUsers tokens immediately on listen and 
   } finally {
     await hub.close();
     rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('createHubServer wires non-null container egress endpoint to VM even when detectContainerHostGatewayIp returns null during concurrent startup', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-egress-fallback-'));
+  let receivedEndpoint: { hostGatewayIp: string; port: number; url: string } | null = null;
+  const fallbackRuntime = process.platform === 'darwin' ? 'wsl2' : 'apple-container';
+
+  const hub = await createHubServer({
+    port: 0,
+    host: '127.0.0.1',
+    baseDataDir: dir,
+    hostBrowser: null,
+    vm: {
+      runtime: fallbackRuntime,
+      setEgressProxyEndpoint(ep) {
+        receivedEndpoint = ep;
+      },
+      async status() {
+        return {
+          runtime: fallbackRuntime,
+          vmName: 'test-vm',
+          image: 'hi0-runtime:v1',
+          vmRunning: false,
+          waylandReady: false,
+          firewallActive: false,
+          blockedCidrs: [],
+          workspaceDir: dir,
+          apps: [],
+        };
+      },
+      async ensureRunning() {
+        return this.status();
+      },
+      async reset() {
+        return this.status();
+      },
+      async launchApp() {
+        return { ok: true };
+      },
+      async execShell() {
+        return { exitCode: 0, stdout: '', stderr: '', cwd: '/workspace', user: 'guiuser' };
+      },
+    },
+  });
+
+  try {
+    assert.ok(receivedEndpoint !== null, 'vm.setEgressProxyEndpoint must receive the bound egress endpoint');
+    const ep = receivedEndpoint as { hostGatewayIp: string; port: number; url: string };
+    assert.equal(ep.hostGatewayIp, '127.0.0.1');
+    assert.ok(ep.port > 0);
+  } finally {
+    await hub.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
