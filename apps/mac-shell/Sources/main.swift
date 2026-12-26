@@ -291,6 +291,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var readinessPollGeneration: UInt64 = 0
     private var hubRestartAttempts = 0
     private var webViewCrashTracker = WebViewCrashTracker()
+    private var webViewRevealGuard = WebViewRevealGuard()
+    private var webViewRevealFailsafeWorkItem: DispatchWorkItem?
     private var hubLivenessTimer: DispatchSourceTimer?
     private var hubLivenessTracker = HubLivenessTracker()
     private var hubLivenessProbeInFlight = false
@@ -631,6 +633,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         webView.autoresizingMask = [.width, .height]
         webView.wantsLayer = true
         webView.underPageBackgroundColor = AppDelegate.dynamicShellBgColor
+        webView.isHidden = webViewRevealGuard.isWebViewHidden
 
         containerView = FullBleedContainerView(frame: initialRect)
         containerView.wantsLayer = true
@@ -824,6 +827,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         cancelPendingHideUnload()
         cancelPendingHubWait()
         cancelPendingWebViewRetry(resetAttempts: true)
+        cancelWebViewRevealFailsafe()
         if let observer = activateObserver {
             DistributedNotificationCenter.default().removeObserver(observer)
             activateObserver = nil
@@ -1268,6 +1272,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
     }
 
+    private func cancelWebViewRevealFailsafe() {
+        webViewRevealFailsafeWorkItem?.cancel()
+        webViewRevealFailsafeWorkItem = nil
+    }
+
+    private func armWebViewRevealFailsafeIfNeeded() {
+        guard !isTerminating, webView != nil, webViewRevealGuard.shouldArmFailsafe else { return }
+        guard webViewRevealFailsafeWorkItem == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.webViewRevealFailsafeWorkItem = nil
+            guard !self.isTerminating, self.webView != nil else { return }
+            if self.webViewRevealGuard.markFailsafeTriggered() || self.webView.isHidden {
+                self.webView.isHidden = false
+                self.logShell("revealed webView via failsafe timeout")
+            }
+        }
+        webViewRevealFailsafeWorkItem = work
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + WebViewRevealGuard.failsafeTimeoutSeconds,
+            execute: work
+        )
+    }
+
+    private func hideWebViewUntilNextCommit() {
+        cancelWebViewRevealFailsafe()
+        webViewRevealGuard.markRendererTerminated()
+        webView?.isHidden = true
+    }
+
+    private func revealWebViewIfNeeded(trigger: String, didFinish: Bool = false) {
+        cancelWebViewRevealFailsafe()
+        let transitioned = didFinish
+            ? webViewRevealGuard.markNavigationFinished()
+            : webViewRevealGuard.markNavigationCommitted()
+        if transitioned || webView?.isHidden == true {
+            webView?.isHidden = false
+            logShell("revealed webView on \(trigger)")
+        }
+    }
+
     private func handleWebViewNavigationFailure(stage: String, error: Error) {
         let nsError = error as NSError
         if AppDelegate.isBenignNavigationCancellation(error) {
@@ -1286,6 +1331,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
         guard hubReady else {
             webViewLoadRetryAttempts = 0
+            if webView.isHidden {
+                armWebViewRevealFailsafeIfNeeded()
+            }
             return
         }
 
@@ -1294,6 +1342,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             let attempt = webViewLoadRetryAttempts
             let delay = Double(attempt) * 0.6
             logShell("scheduling webView reload retry attempt=\(attempt)/\(maxWebViewLoadRetryAttempts) in \(delay)s")
+            if webView.isHidden {
+                armWebViewRevealFailsafeIfNeeded()
+            }
             let work = DispatchWorkItem { [weak self] in
                 guard let self,
                       !self.isTerminating,
@@ -1322,6 +1373,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         showStartupErrorPage(title: title, detail: detail)
     }
 
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        revealWebViewIfNeeded(trigger: "didCommit")
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         logShell("didFinish url=\(redactedURLForLog(webView.url))")
         if isTrustedHubURL(webView.url) {
@@ -1329,6 +1384,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             webViewLoadInFlight = false
             webViewLoadedHub = true
         }
+        revealWebViewIfNeeded(trigger: "didFinish", didFinish: true)
         syncFullScreenStateToDOM(window.isTransitioningOrInFullScreen || window.styleMask.contains(.fullScreen))
     }
 
@@ -1345,6 +1401,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         cancelPendingWebViewRetry(resetAttempts: true)
         webViewLoadInFlight = false
         webViewLoadedHub = false
+        hideWebViewUntilNextCommit()
         guard !isTerminating else { return }
         guard window.isVisible else {
             logShell("webContentProcessDidTerminate while hidden — deferring reload until window shown")
@@ -1361,6 +1418,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             showStartupErrorPage(title: title, detail: detail)
             return
         }
+        armWebViewRevealFailsafeIfNeeded()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
             guard let self, !self.isTerminating else { return }
             guard self.window.isVisible else {
@@ -1677,6 +1735,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             NSApp.setActivationPolicy(.regular)
         }
         loadHubIntoWindowIfNeeded()
+        if webView.isHidden {
+            armWebViewRevealFailsafeIfNeeded()
+        }
         if window.isMiniaturized {
             window.deminiaturize(nil)
         }
@@ -1729,6 +1790,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             NSApp.setActivationPolicy(.regular)
         }
         loadHubIntoWindowIfNeeded()
+        if webView.isHidden {
+            armWebViewRevealFailsafeIfNeeded()
+        }
         if window.isMiniaturized {
             window.deminiaturize(nil)
         }
@@ -1985,6 +2049,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         dismissedWakeSessionKey = lastWakeSessionKey
         cancelPendingHideUnload()
         cancelPendingWebViewRetry(resetAttempts: true)
+        cancelWebViewRevealFailsafe()
         window.orderOut(nil)
         // D13: Keep hidden WebView warm for a 60s grace window so quick menu-bar toggles never flash
         // or drop UI state, then unload to about:blank to release idle RAM/GPU once hidden past 60s.
@@ -2042,6 +2107,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         readinessPollGeneration &+= 1
         cancelPendingHideUnload()
         cancelPendingWebViewRetry(resetAttempts: true)
+        cancelWebViewRevealFailsafe()
         NSApp.terminate(nil)
     }
 
@@ -2247,13 +2313,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             return
         }
         pendingStartupError = nil
-        if NSApp.activationPolicy() != .regular {
-            NSApp.setActivationPolicy(.regular)
-        }
-        if !window.isVisible {
-            window.makeKeyAndOrderFront(nil)
-            NSApp.activate()
-        }
         let safeTitle = escapeHTML(title)
         let safeDetail = escapeHTML(detail)
         let retryLabel = currentLocale.hasPrefix("en") ? "Retry" : "重试启动"
@@ -2323,8 +2382,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         </body>
         </html>
         """
-        DispatchQueue.main.async { [weak self] in
-            self?.webView.loadHTMLString(html, baseURL: nil)
+        webView.loadHTMLString(html, baseURL: nil)
+        if webView.isHidden {
+            armWebViewRevealFailsafeIfNeeded()
+        }
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+        }
+        if !window.isVisible {
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate()
         }
     }
 
