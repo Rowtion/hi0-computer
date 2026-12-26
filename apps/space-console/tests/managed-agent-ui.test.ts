@@ -3534,3 +3534,90 @@ test('Act 0 onboarding exposes multi-provider selector, Gemini fast path, keyles
   resetManagedAgentStoreForTest();
 });
 
+test('StepReplayModal supports pointer-drag scrubbing, resilient stage image fallbacks, and SurfaceErrorBoundary isolation in ManagedSessionDetailView', async () => {
+  const { buildStageImageUrl, computeScrubberFrameIndex } = await import(
+    '../src/managed-agent/StepReplayModal'
+  );
+
+  // 1. Scrubber position helper clamps cleanly and disables single-frame or zero-width tracks
+  assert.equal(computeScrubberFrameIndex(50, 0, 200, 1), null);
+  assert.equal(computeScrubberFrameIndex(50, 0, 0, 5), null);
+  assert.equal(computeScrubberFrameIndex(-40, 10, 200, 5), 0);
+  assert.equal(computeScrubberFrameIndex(10, 10, 200, 5), 0);
+  assert.equal(computeScrubberFrameIndex(110, 10, 200, 5), 2);
+  assert.equal(computeScrubberFrameIndex(210, 10, 200, 5), 4);
+  assert.equal(computeScrubberFrameIndex(450, 10, 200, 5), 4);
+
+  // 2. Stage image retry URL helper appends cache-busting query param cleanly
+  assert.equal(buildStageImageUrl('', 1), '');
+  assert.equal(
+    buildStageImageUrl('/api/managed/sessions/s1/screenshots/a.png', 0),
+    '/api/managed/sessions/s1/screenshots/a.png',
+  );
+  assert.equal(
+    buildStageImageUrl('/api/managed/sessions/s1/screenshots/a.png', 1),
+    '/api/managed/sessions/s1/screenshots/a.png?retry=1',
+  );
+  assert.equal(
+    buildStageImageUrl('/api/managed/sessions/s1/screenshots/a.png?viewer_token=abc', 2),
+    '/api/managed/sessions/s1/screenshots/a.png?viewer_token=abc&retry=2',
+  );
+
+  // 3. StepReplayModal binds pointer drag handlers with pointer capture and stage fallback UI
+  const replaySrc = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/StepReplayModal.tsx'),
+    'utf8',
+  );
+  assert.match(replaySrc, /onPointerDown=\{handleScrubberPointerDown\}/);
+  assert.match(replaySrc, /onPointerMove=\{handleScrubberPointerMove\}/);
+  assert.match(replaySrc, /onPointerUp=\{handleScrubberPointerEnd\}/);
+  assert.match(replaySrc, /onPointerCancel=\{handleScrubberPointerEnd\}/);
+  assert.match(replaySrc, /setPointerCapture\?\.\(ev\.pointerId\)/);
+  assert.match(replaySrc, /releasePointerCapture\(ev\.pointerId\)/);
+  assert.match(replaySrc, /hi0-msess-replay__stage-placeholder/);
+  assert.match(replaySrc, /hi0-msess-replay__stage-error/);
+  assert.match(replaySrc, /role="alert"/);
+
+  // 4. CSS configures touch-action, user-select, grab/grabbing cursors, and reduced-motion rules
+  const css = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/managed-session-view.css'),
+    'utf8',
+  );
+  assert.match(
+    css,
+    /\.hi0-msess-replay__scrubber-track\s*\{[\s\S]*?touch-action:\s*none;[\s\S]*?user-select:\s*none;/,
+  );
+  assert.match(
+    css,
+    /\.hi0-msess-replay__scrubber-track\[data-dragging='true'\]\s*\{[\s\S]*?cursor:\s*grabbing;/,
+  );
+  assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)/);
+
+  // 5. ManagedSessionDetailView isolates StepReplayModal inside SurfaceErrorBoundary (overlay presentation)
+  const detailSrc = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/ManagedSessionDetailView.tsx'),
+    'utf8',
+  );
+  assert.match(
+    detailSrc,
+    /<SurfaceErrorBoundary[\s\S]*?surfaceName=\{t\('activity\.managed\.replayTitle'\)\}[\s\S]*?presentation="overlay"[\s\S]*?resetKey=\{[\s\S]*?\}[\s\S]*?onClose=\{\(\) => setReplayOpen\(false\)\}[\s\S]*?>[\s\S]*?<StepReplayModal/,
+  );
+
+  // 6. Both English and Simplified Chinese locales define the replay image fallback keys
+  for (const locale of ['en', 'zh-Hans'] as const) {
+    const appsLocale = JSON.parse(
+      readFileSync(resolve(consoleRoot, `src/i18n/locales/${locale}/apps.json`), 'utf8'),
+    ) as Record<string, string>;
+    for (const key of [
+      'activity.managed.replayImageLoading',
+      'activity.managed.replayImageLoadFailed',
+      'activity.managed.replayImageRetry',
+    ]) {
+      assert.ok(
+        typeof appsLocale[key] === 'string' && appsLocale[key].trim().length > 0,
+        `Missing locale key ${key} in ${locale}/apps.json`,
+      );
+    }
+  }
+});
+

@@ -54,13 +54,14 @@ test('OutputThumbnail renders loading placeholder for valid src and OutputFileIc
   assert.doesNotMatch(errorHtml, /<img/);
 });
 
-test('OutputThumbnail is wired into Activity, OutputsGalleryView, Dock peek cards, SpatialTaskWindowCard, and ManagedSessionDetailView', () => {
+test('OutputThumbnail is wired into Activity, OutputsGalleryView, Dock peek cards, SpatialTaskWindowCard, ManagedSessionDetailView, and StepReplayModal', () => {
   const targets = [
     'src/native-apps/Hi0ActivityApp.tsx',
     'src/native-apps/OutputsGalleryView.tsx',
     'src/components/DockOutputsStack.tsx',
     'src/components/SpatialTaskWindowCard.tsx',
     'src/managed-agent/ManagedSessionDetailView.tsx',
+    'src/managed-agent/StepReplayModal.tsx',
   ];
   for (const rel of targets) {
     const src = readFileSync(resolve(consoleRoot, rel), 'utf8');
@@ -75,6 +76,35 @@ test('OutputThumbnail is wired into Activity, OutputsGalleryView, Dock peek card
     /failedThumbs/,
     'OutputsGalleryView must not latch failedThumbs by path',
   );
+
+  // ManagedSessionDetailView step screenshot thumbnails must use OutputThumbnail instead of bare <img>
+  const detailSrc = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/ManagedSessionDetailView.tsx'),
+    'utf8',
+  );
+  assert.doesNotMatch(
+    detailSrc,
+    /<img[\s\S]*?buildStepScreenshotUrl/,
+    'ManagedSessionDetailView must not render bare <img> tags for step screenshots',
+  );
+  assert.match(
+    detailSrc,
+    /<OutputThumbnail[\s\S]*?src=\{buildStepScreenshotUrl\(sessionId, shot\.filename\)\}/,
+  );
+
+  // StepReplayModal stage tracks loading/loaded/error with img.complete check and Retry fallback; filmstrip uses OutputThumbnail
+  const replaySrc = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/StepReplayModal.tsx'),
+    'utf8',
+  );
+  assert.match(replaySrc, /stageStatus === 'loading'/);
+  assert.match(replaySrc, /stageStatus === 'error'/);
+  assert.match(replaySrc, /img\.complete/);
+  assert.match(replaySrc, /onLoad=\{\(\) => setStageLoad\(\{ key: stageKey, status: 'loaded' \}\)\}/);
+  assert.match(replaySrc, /onError=\{\(\) => setStageLoad\(\{ key: stageKey, status: 'error' \}\)\}/);
+  assert.match(replaySrc, /activity\.managed\.replayImageLoadFailed/);
+  assert.match(replaySrc, /activity\.managed\.replayImageRetry/);
+  assert.match(replaySrc, /<OutputThumbnail[\s\S]*?src=\{frame\.imageUrl\}/);
 });
 
 test('ModalSuspenseFallback enforces 150ms reveal delay and renders accessible role="status" for modal and inline variants', async () => {
