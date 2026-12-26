@@ -479,6 +479,7 @@ if ($BundledImgFile -and (Test-Path $BundledImgFile)) {
   $ResolvedWinArchive = $BundledImgFile
 } elseif (Test-Path $BundledImgSrcDir) {
   foreach ($candName in @(
+    "hi0-runtime-v1-$GuestArch.vhdx.zst",
     "hi0-runtime-v1-$GuestArch.vhdx.gz",
     "hi0-runtime-v1-$GuestArch.vhdx",
     "hi0-runtime-v1-$GuestArch-rootfs.tar.zst",

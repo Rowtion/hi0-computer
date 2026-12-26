@@ -7,8 +7,8 @@ ARCH="${HI0_RUNTIME_ARCH:-arm64}"
 # Format: oci | wsl-rootfs | wsl-vhdx | both | all (default: oci on macOS Apple container)
 ENGINE="${HI0_EXPORT_ENGINE:-auto}"
 FORMAT="${HI0_EXPORT_FORMAT:-oci}"
-# Archive compression for OCI & WSL2 rootfs: gzip (default, v0.4.0 compatible) | zstd | none
-OCI_COMPRESSION="${HI0_OCI_COMPRESSION:-gzip}"
+# Archive compression for OCI, WSL2 rootfs & WSL2 VHDX: zstd (default) | gzip | none
+OCI_COMPRESSION="${HI0_OCI_COMPRESSION:-zstd}"
 # Virtual disk size in MiB for dynamic ext4.vhdx (sparse on disk)
 VHDX_SIZE_MB="${HI0_VHDX_SIZE_MB:-32768}"
 VERSION="${HI0_RUNTIME_VERSION:-1.1.0}"
@@ -39,20 +39,13 @@ if ! command -v python3 >/dev/null 2>&1; then
   exit 1
 fi
 
-if [[ "$FORMAT" == "oci" || "$FORMAT" == "wsl-rootfs" || "$FORMAT" == "both" || "$FORMAT" == "all" ]]; then
+if [[ "$FORMAT" == "oci" || "$FORMAT" == "wsl-rootfs" || "$FORMAT" == "wsl-vhdx" || "$FORMAT" == "both" || "$FORMAT" == "all" ]]; then
   if [[ "$OCI_COMPRESSION" == "gzip" ]] && ! command -v gzip >/dev/null 2>&1; then
     echo "Error: required command 'gzip' not found in PATH." >&2
     exit 1
   fi
   if [[ "$OCI_COMPRESSION" == "zstd" ]] && ! command -v zstd >/dev/null 2>&1; then
     echo "Error: required command 'zstd' not found in PATH." >&2
-    exit 1
-  fi
-fi
-
-if [[ "$FORMAT" == "wsl-vhdx" || "$FORMAT" == "all" ]]; then
-  if ! command -v gzip >/dev/null 2>&1; then
-    echo "Error: required command 'gzip' not found in PATH." >&2
     exit 1
   fi
 fi
@@ -284,10 +277,17 @@ export_wsl_vhdx() {
     exit 1
   fi
 
-  local vhdx_gz_name="${SAFE_STEM}-${ARCH}.vhdx.gz"
-  local vhdx_gz_path="$OUT_DIR/$vhdx_gz_name"
-  local sha_path="$OUT_DIR/${vhdx_gz_name}.sha256"
-  local tmp_vhdx_gz="$OUT_DIR/.${vhdx_gz_name}.tmp.$$"
+  local ext="vhdx.zst"
+  if [[ "$OCI_COMPRESSION" == "gzip" ]]; then
+    ext="vhdx.gz"
+  elif [[ "$OCI_COMPRESSION" == "none" ]]; then
+    ext="vhdx"
+  fi
+
+  local vhdx_name="${SAFE_STEM}-${ARCH}.${ext}"
+  local vhdx_path="$OUT_DIR/$vhdx_name"
+  local sha_path="$OUT_DIR/${vhdx_name}.sha256"
+  local tmp_vhdx_out="$OUT_DIR/.${vhdx_name}.tmp.$$"
   local work_dir rootfs_dir raw_img tmp_vhdx cid=""
   work_dir="$(mktemp -d "${TMPDIR:-/tmp}/hi0-vhdx-export.XXXXXX")"
   rootfs_dir="$work_dir/rootfs"
@@ -295,10 +295,10 @@ export_wsl_vhdx() {
   tmp_vhdx="$work_dir/ext4.vhdx"
   mkdir -p "$rootfs_dir"
 
-  CLEANUP_TMP_TAR="$tmp_vhdx_gz"
+  CLEANUP_TMP_TAR="$tmp_vhdx_out"
   CLEANUP_VHDX_WORK_DIR="$work_dir"
 
-  echo "==> Exporting sparse WSL2 ext4.vhdx.gz ($IMAGE_REF, linux/$ARCH)"
+  echo "==> Exporting sparse WSL2 ext4.${ext} ($IMAGE_REF, linux/$ARCH, compression=$OCI_COMPRESSION)"
   cid="$(docker create --platform "linux/$ARCH" "$IMAGE_REF" /bin/true)"
   CLEANUP_CONTAINER_ID="$cid"
   docker export "$cid" | run_root tar --numeric-owner -xpf - -C "$rootfs_dir"
@@ -327,20 +327,27 @@ export_wsl_vhdx() {
 
   local uncompressed_size_bytes size_bytes sha256 created_at
   uncompressed_size_bytes="$(file_size_bytes "$tmp_vhdx")"
-  gzip -6 -c "$tmp_vhdx" > "$tmp_vhdx_gz"
-  rm -f "$tmp_vhdx"
+  if [[ "$OCI_COMPRESSION" == "zstd" ]]; then
+    zstd -T0 -6 -c "$tmp_vhdx" > "$tmp_vhdx_out"
+    rm -f "$tmp_vhdx"
+  elif [[ "$OCI_COMPRESSION" == "gzip" ]]; then
+    gzip -6 -c "$tmp_vhdx" > "$tmp_vhdx_out"
+    rm -f "$tmp_vhdx"
+  else
+    mv -f "$tmp_vhdx" "$tmp_vhdx_out"
+  fi
 
-  size_bytes="$(file_size_bytes "$tmp_vhdx_gz")"
-  sha256="$(compute_sha256 "$tmp_vhdx_gz")"
+  size_bytes="$(file_size_bytes "$tmp_vhdx_out")"
+  sha256="$(compute_sha256 "$tmp_vhdx_out")"
   created_at="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
-  printf '%s  %s\n' "$sha256" "$vhdx_gz_name" > "$sha_path"
-  mv -f "$tmp_vhdx_gz" "$vhdx_gz_path"
+  printf '%s  %s\n' "$sha256" "$vhdx_name" > "$sha_path"
+  mv -f "$tmp_vhdx_out" "$vhdx_path"
   CLEANUP_TMP_TAR=""
   rm -rf "$work_dir"
   CLEANUP_VHDX_WORK_DIR=""
 
-  update_manifest "linux/${ARCH}:wsl-vhdx" "$ARCH" "wsl-vhdx" "gzip" "${BASE_URL%/}/${vhdx_gz_name}" "$size_bytes" "$sha256" "$created_at" "$uncompressed_size_bytes"
-  echo "  WSL2 VHDX   : $vhdx_gz_path ($(awk "BEGIN { printf \"%.1f MB\", $size_bytes / 1048576 }"), uncompressed $(awk "BEGIN { printf \"%.1f MB\", $uncompressed_size_bytes / 1048576 }"))"
+  update_manifest "linux/${ARCH}:wsl-vhdx" "$ARCH" "wsl-vhdx" "$OCI_COMPRESSION" "${BASE_URL%/}/${vhdx_name}" "$size_bytes" "$sha256" "$created_at" "$uncompressed_size_bytes"
+  echo "  WSL2 VHDX   : $vhdx_path ($(awk "BEGIN { printf \"%.1f MB\", $size_bytes / 1048576 }"), uncompressed $(awk "BEGIN { printf \"%.1f MB\", $uncompressed_size_bytes / 1048576 }"))"
   echo "  WSL2 SHA-256: $sha256"
 }
 

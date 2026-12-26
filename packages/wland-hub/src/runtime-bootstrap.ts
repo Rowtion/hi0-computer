@@ -325,7 +325,9 @@ function archiveExtensionForCompression(
 }
 
 function createArchiveDecompressor(compression: 'gzip' | 'zstd'): NodeJS.ReadWriteStream {
-  return compression === 'zstd' ? createZstdDecompressorStream() : createGunzip();
+  return compression === 'zstd'
+    ? createZstdDecompressorStream()
+    : createGunzip({ chunkSize: 1024 * 1024 });
 }
 
 function selectManifestPlatformEntry(
@@ -496,6 +498,7 @@ export function discoverBundledRuntimeImage(opts: {
     for (const stem of stems) {
       if (opts.format === 'wsl-vhdx') {
         names.push(
+          `${stem}-${opts.arch}.vhdx.zst`,
           `${stem}-${opts.arch}.vhdx.gz`,
           `${stem}-${opts.arch}.vhdx`,
           `${stem}-${opts.arch}-rootfs.tar.zst`,

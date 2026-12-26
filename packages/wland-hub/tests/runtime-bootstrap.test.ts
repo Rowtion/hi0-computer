@@ -17,7 +17,7 @@ import {
   type RuntimeBootstrapDriver,
 } from '../src/runtime-bootstrap.js';
 import { createHubServer } from '../src/server.js';
-import { AppleContainerVmDriver } from '../src/vm-driver.js';
+import { AppleContainerVmDriver, createZstdDecompressorStream } from '../src/vm-driver.js';
 import { WslVmDriver } from '../src/wsl-vm-driver.js';
 
 async function startFixtureServer(payload: Buffer, opts?: { overrideSha256?: string }): Promise<{
@@ -1131,7 +1131,7 @@ test('RuntimeBootstrapManager aborts AbortSignal passed to ensureSystemStarted a
   }
 });
 
-test('DockerVmDriver sets supportsGzipArchive=true and imports verified .tar.gz without creating uncompressed .tar on disk', async () => {
+test('DockerVmDriver sets supportsGzipArchive=true and streams verified .tar.gz via stdin without creating uncompressed .tar on disk, and keeps -i for uncompressed .tar', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-docker-gz-'));
   try {
     const rawTar = Buffer.from('fake-docker-oci-tar-payload-'.repeat(1024), 'utf8');
@@ -1141,23 +1141,34 @@ test('DockerVmDriver sets supportsGzipArchive=true and imports verified .tar.gz 
     const archiveUrl = 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-amd64.tar.gz';
 
     const tarPath = join(dir, 'hi0-runtime_v1-amd64.tar');
-    let loadArgs: string[] = [];
+    const capturedPath = join(dir, 'captured-docker-gz-stdin.tar');
+    let spawnedArgs: string[] = [];
     let tarExistedDuringImport = true;
+    const execCalls: string[][] = [];
 
     const dockerDriver = new DockerVmDriver({
       baseDataDir: join(dir, 'data'),
       guestArch: 'amd64',
       execCli: async (args) => {
+        execCalls.push(args);
         if (args[0] === 'info') return '27.0.0\n';
         if (args[0] === 'image' && args[1] === 'inspect') {
           throw new Error('No such image');
         }
-        if (args[0] === 'load') {
-          loadArgs = args;
-          tarExistedDuringImport = existsSync(tarPath);
-          return 'Loaded image: hi0-runtime:v1\n';
-        }
-        return '';
+        return 'Loaded image: hi0-runtime:v1\n';
+      },
+      spawnCli: (args) => {
+        spawnedArgs = args;
+        tarExistedDuringImport = existsSync(tarPath);
+        return spawn(
+          process.execPath,
+          [
+            '-e',
+            'const fs=require("node:fs"); const out=fs.createWriteStream(process.argv[1]); process.stdin.pipe(out); out.on("finish",()=>process.exit(0));',
+            capturedPath,
+          ],
+          { stdio: ['pipe', 'pipe', 'pipe'] },
+        );
       },
     });
     assert.equal(dockerDriver.supportsGzipArchive, true);
@@ -1202,11 +1213,16 @@ test('DockerVmDriver sets supportsGzipArchive=true and imports verified .tar.gz 
 
     const snap = await mgr.start();
     assert.equal(snap.phase, 'ready');
-    assert.equal(loadArgs[0], 'load');
-    assert.equal(loadArgs[1], '-i');
-    assert.match(loadArgs[2] ?? '', /\.tar\.gz\.part$/);
+    assert.deepEqual(spawnedArgs, ['load']);
     assert.equal(tarExistedDuringImport, false, 'uncompressed .tar must never be created for DockerVmDriver');
     assert.equal(existsSync(tarPath), false);
+    assert.equal(Buffer.compare(readFileSync(capturedPath), rawTar), 0);
+
+    // Uncompressed .tar still uses `docker load -i <tarPath>`
+    const rawTarFile = join(dir, 'plain.tar');
+    writeFileSync(rawTarFile, rawTar);
+    await dockerDriver.loadImageArchive(rawTarFile);
+    assert.ok(execCalls.some((args) => args[0] === 'load' && args[1] === '-i' && args[2] === rawTarFile));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -1355,7 +1371,7 @@ test('RuntimeBootstrapManager rejects corrupted resumed download with CHECKSUM_M
   }
 });
 
-test('scripts/export-runtime-image.sh produces backward-compatible gzip archives by default and supports HI0_OCI_COMPRESSION=zstd', () => {
+test('scripts/export-runtime-image.sh produces zstd archives by default and supports HI0_OCI_COMPRESSION=gzip', () => {
   if (process.platform === 'win32') return;
   const dir = mkdtempSync(join(tmpdir(), 'hi0-export-oci-test-'));
   try {
@@ -1425,14 +1441,15 @@ input.pipe(zlib.createZstdCompress()).pipe(process.stdout);
 
     const scriptPath = resolve(import.meta.dirname, '../../../scripts/export-runtime-image.sh');
 
-    // 1. Explicit HI0_OCI_COMPRESSION=zstd produces .tar.zst for both OCI and WSL2 rootfs
+    // 1. Default HI0_OCI_COMPRESSION (zstd) produces .tar.zst for both OCI and WSL2 rootfs
+    const cleanEnv = { ...process.env };
+    delete cleanEnv.HI0_OCI_COMPRESSION;
     execFileSync('bash', [scriptPath], {
       env: {
-        ...process.env,
+        ...cleanEnv,
         PATH: `${fakeBin}:${process.env.PATH ?? '/usr/bin:/bin'}`,
         HI0_EXPORT_ENGINE: 'docker',
         HI0_EXPORT_FORMAT: 'both',
-        HI0_OCI_COMPRESSION: 'zstd',
         HI0_RUNTIME_ARCH: 'amd64',
         HI0_VM_IMAGE: 'hi0-runtime:v1',
         HI0_RELEASE_OUT_DIR: outDirZstd,
@@ -1479,15 +1496,14 @@ input.pipe(zlib.createZstdCompress()).pipe(process.stdout);
       /hi0-runtime-v1-amd64-rootfs\.tar\.zst$/,
     );
 
-    // 2. Default HI0_OCI_COMPRESSION (gzip) produces backward-compatible .tar.gz archives and manifest
-    const cleanEnv = { ...process.env };
-    delete cleanEnv.HI0_OCI_COMPRESSION;
+    // 2. Explicit HI0_OCI_COMPRESSION=gzip produces backward-compatible .tar.gz archives and manifest
     execFileSync('bash', [scriptPath], {
       env: {
         ...cleanEnv,
         PATH: `${fakeBin}:${process.env.PATH ?? '/usr/bin:/bin'}`,
         HI0_EXPORT_ENGINE: 'docker',
         HI0_EXPORT_FORMAT: 'oci',
+        HI0_OCI_COMPRESSION: 'gzip',
         HI0_RUNTIME_ARCH: 'arm64',
         HI0_VM_IMAGE: 'hi0-runtime:v1',
         HI0_RELEASE_OUT_DIR: outDirGzip,
@@ -1579,10 +1595,28 @@ cp "$src" "$dst"
     );
     chmodSync(stubQemuImg, 0o755);
 
+    const stubZstd = join(fakeBin, 'zstd');
+    writeFileSync(
+      stubZstd,
+      `#!${process.execPath}
+const fs = require('node:fs');
+const zlib = require('node:zlib');
+const args = process.argv.slice(2).filter((a) => !a.startsWith('-'));
+const input = args.length > 0 ? fs.createReadStream(args[0]) : process.stdin;
+input.pipe(zlib.createZstdCompress()).pipe(process.stdout);
+`,
+      'utf8',
+    );
+    chmodSync(stubZstd, 0o755);
+
     const scriptPath = resolve(import.meta.dirname, '../../../scripts/export-runtime-image.sh');
+    const cleanVhdxEnv = { ...process.env };
+    delete cleanVhdxEnv.HI0_OCI_COMPRESSION;
+
+    // 1. Default HI0_OCI_COMPRESSION (zstd) produces .vhdx.zst with matching sidecar & manifest
     execFileSync('bash', [scriptPath], {
       env: {
-        ...process.env,
+        ...cleanVhdxEnv,
         PATH: `${fakeBin}:${process.env.PATH ?? '/usr/bin:/bin:/sbin:/usr/sbin'}`,
         HI0_TEST_ROOTFS_DIR: rootfsFixture,
         HI0_ALLOW_UNPRIVILEGED_VHDX_TEST: '1',
@@ -1596,14 +1630,14 @@ cp "$src" "$dst"
       stdio: 'pipe',
     });
 
-    const vhdxGzPath = join(outDir, 'hi0-runtime-v1-amd64.vhdx.gz');
-    const shaPath = `${vhdxGzPath}.sha256`;
+    const vhdxZstPath = join(outDir, 'hi0-runtime-v1-amd64.vhdx.zst');
+    const shaPath = `${vhdxZstPath}.sha256`;
     const manifestPath = join(outDir, 'manifest.json');
-    assert.equal(existsSync(vhdxGzPath), true, 'expected hi0-runtime-v1-amd64.vhdx.gz');
-    assert.equal(existsSync(shaPath), true, 'expected .vhdx.gz.sha256 sidecar');
-    const gzBytes = readFileSync(vhdxGzPath);
-    const expectedSha = createHash('sha256').update(gzBytes).digest('hex');
-    assert.equal(readFileSync(shaPath, 'utf8').trim(), `${expectedSha}  hi0-runtime-v1-amd64.vhdx.gz`);
+    assert.equal(existsSync(vhdxZstPath), true, 'expected hi0-runtime-v1-amd64.vhdx.zst');
+    assert.equal(existsSync(shaPath), true, 'expected .vhdx.zst.sha256 sidecar');
+    const zstBytes = readFileSync(vhdxZstPath);
+    const expectedSha = createHash('sha256').update(zstBytes).digest('hex');
+    assert.equal(readFileSync(shaPath, 'utf8').trim(), `${expectedSha}  hi0-runtime-v1-amd64.vhdx.zst`);
 
     const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
       platforms?: Record<
@@ -1621,13 +1655,41 @@ cp "$src" "$dst"
     const entry = manifest.platforms?.['linux/amd64:wsl-vhdx'];
     assert.ok(entry, 'manifest must contain linux/amd64:wsl-vhdx');
     assert.equal(entry.format, 'wsl-vhdx');
-    assert.equal(entry.compression, 'gzip');
+    assert.equal(entry.compression, 'zstd');
     assert.equal(entry.sha256, expectedSha);
-    assert.equal(entry.sizeBytes, gzBytes.byteLength);
+    assert.equal(entry.sizeBytes, zstBytes.byteLength);
     assert.ok(typeof entry.uncompressedSizeBytes === 'number' && entry.uncompressedSizeBytes > 0);
-    assert.match(entry.url ?? '', /hi0-runtime-v1-amd64\.vhdx\.gz$/);
+    assert.equal(zstdDecompressSync(zstBytes).byteLength, entry.uncompressedSizeBytes);
+    assert.match(entry.url ?? '', /hi0-runtime-v1-amd64\.vhdx\.zst$/);
 
-    // Tamper /etc/wsl.conf so automount is enabled and verify export fails before publishing
+    // 2. Explicit HI0_OCI_COMPRESSION=gzip still produces .vhdx.gz for rollback/backward compatibility
+    const gzOutDir = join(dir, 'gz-out');
+    mkdirSync(gzOutDir, { recursive: true });
+    execFileSync('bash', [scriptPath], {
+      env: {
+        ...cleanVhdxEnv,
+        PATH: `${fakeBin}:${process.env.PATH ?? '/usr/bin:/bin:/sbin:/usr/sbin'}`,
+        HI0_TEST_ROOTFS_DIR: rootfsFixture,
+        HI0_ALLOW_UNPRIVILEGED_VHDX_TEST: '1',
+        HI0_EXPORT_ENGINE: 'docker',
+        HI0_EXPORT_FORMAT: 'wsl-vhdx',
+        HI0_OCI_COMPRESSION: 'gzip',
+        HI0_RUNTIME_ARCH: 'amd64',
+        HI0_VM_IMAGE: 'hi0-runtime:v1',
+        HI0_VHDX_SIZE_MB: '8',
+        HI0_RELEASE_OUT_DIR: gzOutDir,
+      },
+      stdio: 'pipe',
+    });
+    const vhdxGzPath = join(gzOutDir, 'hi0-runtime-v1-amd64.vhdx.gz');
+    assert.equal(existsSync(vhdxGzPath), true, 'expected hi0-runtime-v1-amd64.vhdx.gz');
+    const gzManifest = JSON.parse(readFileSync(join(gzOutDir, 'manifest.json'), 'utf8')) as {
+      platforms?: Record<string, { compression?: string; url?: string }>;
+    };
+    assert.equal(gzManifest.platforms?.['linux/amd64:wsl-vhdx']?.compression, 'gzip');
+    assert.match(gzManifest.platforms?.['linux/amd64:wsl-vhdx']?.url ?? '', /hi0-runtime-v1-amd64\.vhdx\.gz$/);
+
+    // 3. Tamper /etc/wsl.conf so automount is enabled and verify export fails before publishing
     writeFileSync(
       join(rootfsFixture, 'etc', 'wsl.conf'),
       '[automount]\nenabled = true\n\n[interop]\nenabled = false\nappendWindowsPath = false\n',
@@ -1638,10 +1700,10 @@ cp "$src" "$dst"
     assert.throws(() => {
       execFileSync('bash', [scriptPath], {
         env: {
-          ...process.env,
+          ...cleanVhdxEnv,
           PATH: `${fakeBin}:${process.env.PATH ?? '/usr/bin:/bin:/sbin:/usr/sbin'}`,
           HI0_TEST_ROOTFS_DIR: rootfsFixture,
-        HI0_ALLOW_UNPRIVILEGED_VHDX_TEST: '1',
+          HI0_ALLOW_UNPRIVILEGED_VHDX_TEST: '1',
           HI0_EXPORT_ENGINE: 'docker',
           HI0_EXPORT_FORMAT: 'wsl-vhdx',
           HI0_RUNTIME_ARCH: 'amd64',
@@ -1652,13 +1714,13 @@ cp "$src" "$dst"
         stdio: 'pipe',
       });
     }, /automount|enabled/i);
-    assert.equal(existsSync(join(badOutDir, 'hi0-runtime-v1-amd64.vhdx.gz')), false);
+    assert.equal(existsSync(join(badOutDir, 'hi0-runtime-v1-amd64.vhdx.zst')), false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test('.github/workflows/build-windows.yml aligns runtime-amd64 jobs with backward-compatible gzip OCI/WSL2 rootfs and VHDX archive filenames', () => {
+test('.github/workflows/build-windows.yml aligns runtime-amd64 jobs with zstd OCI/WSL2 rootfs and VHDX archive filenames', () => {
   const workflowPath = resolve(import.meta.dirname, '../../../.github/workflows/build-windows.yml');
   const workflow = readFileSync(workflowPath, 'utf8').replace(/\r\n/g, '\n');
 
@@ -1673,33 +1735,34 @@ test('.github/workflows/build-windows.yml aligns runtime-amd64 jobs with backwar
   const buildJob = extractJobSection('build-runtime-amd64');
   const publishJob = extractJobSection('publish-runtime-amd64');
 
-  // Pin gzip OCI compression + all formats explicitly in the export step for v0.4.0 manifest compatibility
+  // Install zstd and pin zstd compression + all formats explicitly in the export step
+  assert.match(buildJob, /apt-get install -y --no-install-recommends e2fsprogs qemu-utils zstd\b/);
   assert.match(buildJob, /^\s+HI0_EXPORT_FORMAT:\s*all$/m);
-  assert.match(buildJob, /^\s+HI0_OCI_COMPRESSION:\s*gzip$/m);
+  assert.match(buildJob, /^\s+HI0_OCI_COMPRESSION:\s*zstd$/m);
 
-  // build-runtime-amd64 verifies and uploads .tar.gz, -rootfs.tar.gz, and .vhdx.gz
+  // build-runtime-amd64 verifies and uploads .tar.zst, -rootfs.tar.zst, and .vhdx.zst
   assert.match(
     buildJob,
-    /sha256sum -c hi0-runtime-v1-amd64\.tar\.gz\.sha256 hi0-runtime-v1-amd64-rootfs\.tar\.gz\.sha256 hi0-runtime-v1-amd64\.vhdx\.gz\.sha256\b/,
+    /sha256sum -c hi0-runtime-v1-amd64\.tar\.zst\.sha256 hi0-runtime-v1-amd64-rootfs\.tar\.zst\.sha256 hi0-runtime-v1-amd64\.vhdx\.zst\.sha256\b/,
   );
-  assert.match(buildJob, /"linux\/amd64:oci",\s*"hi0-runtime-v1-amd64\.tar\.gz"/);
-  assert.match(buildJob, /"linux\/amd64:wsl-rootfs",\s*"hi0-runtime-v1-amd64-rootfs\.tar\.gz"/);
-  assert.match(buildJob, /"linux\/amd64:wsl-vhdx",\s*"hi0-runtime-v1-amd64\.vhdx\.gz"/);
+  assert.match(buildJob, /"linux\/amd64:oci",\s*"hi0-runtime-v1-amd64\.tar\.zst",\s*"zstd"/);
+  assert.match(buildJob, /"linux\/amd64:wsl-rootfs",\s*"hi0-runtime-v1-amd64-rootfs\.tar\.zst",\s*"zstd"/);
+  assert.match(buildJob, /"linux\/amd64:wsl-vhdx",\s*"hi0-runtime-v1-amd64\.vhdx\.zst",\s*"zstd"/);
 
-  // publish-runtime-amd64 verifies, attests, and publishes .tar.gz, -rootfs.tar.gz, and .vhdx.gz
-  assert.match(publishJob, /"linux\/amd64:oci":\s*"hi0-runtime-v1-amd64\.tar\.gz"/);
-  assert.match(publishJob, /"linux\/amd64:wsl-rootfs":\s*"hi0-runtime-v1-amd64-rootfs\.tar\.gz"/);
-  assert.match(publishJob, /"linux\/amd64:wsl-vhdx":\s*"hi0-runtime-v1-amd64\.vhdx\.gz"/);
+  // publish-runtime-amd64 verifies, attests, and publishes .tar.zst, -rootfs.tar.zst, and .vhdx.zst
+  assert.match(publishJob, /"linux\/amd64:oci":\s*"hi0-runtime-v1-amd64\.tar\.zst"/);
+  assert.match(publishJob, /"linux\/amd64:wsl-rootfs":\s*"hi0-runtime-v1-amd64-rootfs\.tar\.zst"/);
+  assert.match(publishJob, /"linux\/amd64:wsl-vhdx":\s*"hi0-runtime-v1-amd64\.vhdx\.zst"/);
 
   // Neither job may reference uncompressed hi0-runtime-v1-amd64.tar
   assert.doesNotMatch(
     buildJob,
-    /hi0-runtime-v1-amd64\.tar(?!\.gz)/,
+    /hi0-runtime-v1-amd64\.tar(?!\.zst)/,
     'build-runtime-amd64 must not reference uncompressed hi0-runtime-v1-amd64.tar',
   );
   assert.doesNotMatch(
     publishJob,
-    /hi0-runtime-v1-amd64\.tar(?!\.gz)/,
+    /hi0-runtime-v1-amd64\.tar(?!\.zst)/,
     'publish-runtime-amd64 must not reference uncompressed hi0-runtime-v1-amd64.tar',
   );
 });
@@ -2893,7 +2956,7 @@ test('RuntimeBootstrapManager rejects corrupted .tar.zst with CHECKSUM_MISMATCH 
   }
 });
 
-test('DockerVmDriver imports .tar.zst via fallback zstd decompression and cleans up temporary .tar on success and error', async () => {
+test('DockerVmDriver sets supportsZstdArchive=true and streams .tar.zst and .tar.gz via stdin without intermediate .tar', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-docker-zst-'));
   try {
     const rawTar = Buffer.from('fake-docker-zstd-oci-tar-'.repeat(1024), 'utf8');
@@ -2904,20 +2967,34 @@ test('DockerVmDriver imports .tar.zst via fallback zstd decompression and cleans
 
     const cacheOk = join(dir, 'cache-ok');
     const tarPathOk = join(cacheOk, 'hi0-runtime_v1-amd64.tar');
-    let loadedBytes: Buffer | null = null;
+    const capturedZstPath = join(dir, 'captured-docker-zst.tar');
+    let spawnedArgs: string[] = [];
+    let tarExistedDuringImport = true;
     const dockerOk = new DockerVmDriver({
       baseDataDir: join(dir, 'data-ok'),
       guestArch: 'amd64',
       execCli: async (args) => {
         if (args[0] === 'info') return '27.0.0\n';
         if (args[0] === 'image' && args[1] === 'inspect') throw new Error('No such image');
-        if (args[0] === 'load') {
-          loadedBytes = readFileSync(args[2]!);
-          return 'Loaded image: hi0-runtime:v1\n';
-        }
+        if (args[0] === 'load') throw new Error('compressed archive must stream via stdin, not load -i');
         return '';
       },
+      spawnCli: (args) => {
+        spawnedArgs = args;
+        tarExistedDuringImport = existsSync(tarPathOk);
+        return spawn(
+          process.execPath,
+          [
+            '-e',
+            'const fs=require("node:fs"); const out=fs.createWriteStream(process.argv[1]); process.stdin.pipe(out); out.on("finish",()=>process.exit(0));',
+            capturedZstPath,
+          ],
+          { stdio: ['pipe', 'pipe', 'pipe'] },
+        );
+      },
     });
+    assert.equal(dockerOk.supportsZstdArchive, true);
+    assert.equal(dockerOk.supportsGzipArchive, true);
     dockerOk.checkContainerCli = async () => true;
     dockerOk.ensureRunning = async () => ({
       runtime: 'docker',
@@ -2959,34 +3036,89 @@ test('DockerVmDriver imports .tar.zst via fallback zstd decompression and cleans
     });
     const snapOk = await mgrOk.start();
     assert.equal(snapOk.phase, 'ready');
-    assert.ok(loadedBytes);
-    assert.equal(Buffer.compare(loadedBytes, rawTar), 0);
-    assert.equal(existsSync(tarPathOk), false, 'temporary decompressed .tar must be deleted after import');
+    assert.deepEqual(spawnedArgs, ['load']);
+    assert.equal(tarExistedDuringImport, false, 'uncompressed .tar must never be created for DockerVmDriver');
+    assert.equal(existsSync(tarPathOk), false);
+    assert.equal(Buffer.compare(readFileSync(capturedZstPath), rawTar), 0);
 
-    // Error path: temporary .tar is still cleaned up in finally
-    const cacheErr = join(dir, 'cache-err');
-    const tarPathErr = join(cacheErr, 'hi0-runtime_v1-amd64.tar');
+    // Gzip streaming via podman load stdin
+    const gzArchivePath = join(dir, 'legacy-image.tar.gz');
+    writeFileSync(gzArchivePath, gzipSync(rawTar));
+    const capturedGzPath = join(dir, 'captured-podman-gz.tar');
+    let podmanArgs: string[] = [];
+    const podmanDriver = new DockerVmDriver({
+      cliBin: 'podman',
+      baseDataDir: join(dir, 'data-podman'),
+      guestArch: 'amd64',
+      spawnCli: (args) => {
+        podmanArgs = args;
+        return spawn(
+          process.execPath,
+          [
+            '-e',
+            'const fs=require("node:fs"); const out=fs.createWriteStream(process.argv[1]); process.stdin.pipe(out); out.on("finish",()=>process.exit(0));',
+            capturedGzPath,
+          ],
+          { stdio: ['pipe', 'pipe', 'pipe'] },
+        );
+      },
+    });
+    await podmanDriver.loadImageArchive(gzArchivePath);
+    assert.deepEqual(podmanArgs, ['load']);
+    assert.equal(Buffer.compare(readFileSync(capturedGzPath), rawTar), 0);
+
+    // Non-zero exit code surfaces stderr cleanly
+    const zstFile = join(dir, 'err-image.tar.zst');
+    writeFileSync(zstFile, zstPayload);
     const dockerErr = new DockerVmDriver({
       baseDataDir: join(dir, 'data-err'),
       guestArch: 'amd64',
-      execCli: async (args) => {
-        if (args[0] === 'info') return '27.0.0\n';
-        if (args[0] === 'image' && args[1] === 'inspect') throw new Error('No such image');
-        if (args[0] === 'load') throw new Error('simulated docker load failure');
-        return '';
-      },
+      spawnCli: () =>
+        spawn(
+          process.execPath,
+          ['-e', 'process.stderr.write("simulated docker load failure\\n"); process.exit(2);'],
+          { stdio: ['pipe', 'pipe', 'pipe'] },
+        ),
     });
-    dockerErr.checkContainerCli = async () => true;
-    const mgrErr = new RuntimeBootstrapManager({
-      driver: dockerErr,
-      cacheDir: cacheErr,
-      manifestUrl,
-      fetchFn: fetchZstd,
+    await assert.rejects(
+      () => dockerErr.loadImageArchive(zstFile),
+      /docker load failed: simulated docker load failure/,
+    );
+
+    // AbortSignal cancels streaming load and cleans up child process
+    const abortController = new AbortController();
+    const dockerAbort = new DockerVmDriver({
+      baseDataDir: join(dir, 'data-abort'),
+      guestArch: 'amd64',
+      spawnCli: () =>
+        spawn(
+          process.execPath,
+          ['-e', 'process.stdin.resume(); setInterval(() => {}, 1000);'],
+          { stdio: ['pipe', 'pipe', 'pipe'] },
+        ),
     });
-    const snapErr = await mgrErr.start();
-    assert.equal(snapErr.phase, 'error');
-    assert.equal(snapErr.errorCode, 'IMPORT_FAILED');
-    assert.equal(existsSync(tarPathErr), false, 'temporary decompressed .tar must be deleted on import failure');
+    setTimeout(() => abortController.abort(), 50);
+    await assert.rejects(
+      () => dockerAbort.loadImageArchive(zstFile, abortController.signal),
+      (err: unknown) => err instanceof Error && err.name === 'AbortError',
+    );
+
+    // Timeout terminates hung streaming load cleanly
+    const dockerTimeout = new DockerVmDriver({
+      baseDataDir: join(dir, 'data-timeout'),
+      guestArch: 'amd64',
+      imageLoadTimeoutMs: 80,
+      spawnCli: () =>
+        spawn(
+          process.execPath,
+          ['-e', 'process.stdin.resume(); setInterval(() => {}, 1000);'],
+          { stdio: ['pipe', 'pipe', 'pipe'] },
+        ),
+    });
+    await assert.rejects(
+      () => dockerTimeout.loadImageArchive(zstFile),
+      /docker load timed out after 80ms/,
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -3397,6 +3529,8 @@ test('RuntimeBootstrapManager skips computeFileSha256 on fresh foreground and ba
 test('runtime-bootstrap.ts and vm-driver.ts configure 1 MB highWaterMark on archive read streams', () => {
   const bootstrapSrc = readFileSync(resolve(import.meta.dirname, '../src/runtime-bootstrap.ts'), 'utf8');
   const vmDriverSrc = readFileSync(resolve(import.meta.dirname, '../src/vm-driver.ts'), 'utf8');
+  const wslDriverSrc = readFileSync(resolve(import.meta.dirname, '../src/wsl-vm-driver.ts'), 'utf8');
+  const dockerDriverSrc = readFileSync(resolve(import.meta.dirname, '../src/docker-vm-driver.ts'), 'utf8');
 
   const bootstrapMatches = bootstrapSrc.match(/createReadStream\([^)]+highWaterMark:\s*1024\s*\*\s*1024/g) ?? [];
   assert.equal(
@@ -3409,4 +3543,110 @@ test('runtime-bootstrap.ts and vm-driver.ts configure 1 MB highWaterMark on arch
     /createReadStream\(tarPath,\s*\{\s*highWaterMark:\s*1024\s*\*\s*1024\s*\}\)/,
     'Expected AppleContainerVmDriver.loadImageArchive to set 1 MB highWaterMark',
   );
+  assert.match(
+    dockerDriverSrc,
+    /createReadStream\(tarPath,\s*\{\s*highWaterMark:\s*1024\s*\*\s*1024\s*\}\)/,
+    'Expected DockerVmDriver.loadImageArchive to set 1 MB highWaterMark',
+  );
+
+  // Verify createZstdDecompressorStream and all createGunzip call sites pass 1 MiB chunkSize
+  const zstdStream = createZstdDecompressorStream() as unknown as { _chunkSize?: number };
+  assert.equal(
+    zstdStream._chunkSize,
+    1024 * 1024,
+    'Expected createZstdDecompressorStream to configure 1 MiB chunkSize',
+  );
+  assert.match(
+    vmDriverSrc,
+    /createGunzip\(\{\s*chunkSize:\s*1024\s*\*\s*1024\s*\}\)/,
+    'Expected vm-driver.ts createGunzip to pass 1 MiB chunkSize',
+  );
+  assert.match(
+    wslDriverSrc,
+    /createGunzip\(\{\s*chunkSize:\s*1024\s*\*\s*1024\s*\}\)/,
+    'Expected wsl-vm-driver.ts createGunzip to pass 1 MiB chunkSize',
+  );
+  assert.match(
+    bootstrapSrc,
+    /createGunzip\(\{\s*chunkSize:\s*1024\s*\*\s*1024\s*\}\)/,
+    'Expected runtime-bootstrap.ts createGunzip to pass 1 MiB chunkSize',
+  );
+  assert.match(
+    dockerDriverSrc,
+    /createGunzip\(\{\s*chunkSize:\s*1024\s*\*\s*1024\s*\}\)/,
+    'Expected docker-vm-driver.ts createGunzip to pass 1 MiB chunkSize',
+  );
+});
+
+test('discoverBundledRuntimeImage prefers .vhdx.zst over .vhdx.gz and verifies SHA-256 before import', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-bundled-vhdx-zst-'));
+  try {
+    const bundledDir = join(dir, 'bundled');
+    mkdirSync(bundledDir, { recursive: true });
+    const rawVhdx = Buffer.from('vhdx-raw-payload-'.repeat(256), 'utf8');
+    const zstPayload = zstdCompressSync(rawVhdx);
+    const gzPayload = gzipSync(rawVhdx);
+    const zstSha = createHash('sha256').update(zstPayload).digest('hex');
+
+    const zstPath = join(bundledDir, 'hi0-runtime-v1-amd64.vhdx.zst');
+    const gzPath = join(bundledDir, 'hi0-runtime-v1-amd64.vhdx.gz');
+    writeFileSync(zstPath, zstPayload);
+    writeFileSync(`${zstPath}.sha256`, `${zstSha}  hi0-runtime-v1-amd64.vhdx.zst\n`);
+    writeFileSync(gzPath, gzPayload);
+
+    const discovered = discoverBundledRuntimeImage({
+      image: 'hi0-runtime:v1',
+      arch: 'amd64',
+      format: 'wsl-vhdx',
+      bundledImageDir: bundledDir,
+      searchDefaultDirs: false,
+    });
+    assert.ok(discovered);
+    assert.equal(discovered.archivePath, zstPath);
+    assert.equal(discovered.compression, 'zstd');
+    assert.equal(discovered.manifest.format, 'wsl-vhdx');
+    assert.equal(discovered.manifest.sha256, zstSha);
+
+    // Tamper sidecar SHA-256 and confirm RuntimeBootstrapManager rejects before loadImageArchive
+    writeFileSync(`${zstPath}.sha256`, `${'0'.repeat(64)}  hi0-runtime-v1-amd64.vhdx.zst\n`);
+    let loadCalled = false;
+    const driver: RuntimeBootstrapDriver = {
+      image: 'hi0-runtime:v1',
+      runtime: 'wsl2',
+      guestArch: 'amd64',
+      imageFormat: 'wsl-vhdx',
+      supportsGzipArchive: true,
+      supportsZstdArchive: true,
+      async checkContainerCli() {
+        return true;
+      },
+      async ensureSystemStarted() {},
+      async hasImage() {
+        return false;
+      },
+      async loadImageArchive() {
+        loadCalled = true;
+      },
+      async ensureRunning() {
+        return { vmRunning: true, waylandReady: true };
+      },
+    };
+    const mgr = new RuntimeBootstrapManager({
+      driver,
+      cacheDir: join(dir, 'cache'),
+      bundledImageDir: bundledDir,
+    });
+    const snap = await mgr.start();
+    assert.equal(snap.phase, 'error');
+    assert.equal(snap.errorCode, 'CHECKSUM_MISMATCH');
+    assert.equal(loadCalled, false, 'tampered bundled .vhdx.zst must never reach loadImageArchive');
+
+    // Verify scripts/build-win.ps1 also lists .vhdx.zst ahead of .vhdx.gz
+    const ps1Src = readFileSync(resolve(import.meta.dirname, '../../../scripts/build-win.ps1'), 'utf8');
+    const zstIdx = ps1Src.indexOf('hi0-runtime-v1-$GuestArch.vhdx.zst');
+    const gzIdx = ps1Src.indexOf('hi0-runtime-v1-$GuestArch.vhdx.gz');
+    assert.ok(zstIdx !== -1 && gzIdx !== -1 && zstIdx < gzIdx, 'build-win.ps1 must list .vhdx.zst before .vhdx.gz');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
