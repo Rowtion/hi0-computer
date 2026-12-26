@@ -19,10 +19,11 @@ test('tool screenshots persist to disk, serve over Hub route, reject traversal, 
   const workspaceDir = join(baseDataDir, 'workspace');
   let server: ReturnType<typeof createServer> | null = null;
   let routeCtrl: ReturnType<typeof createManagedAgentRouteController> | null = null;
+  let host: ReturnType<typeof createManagedAgentHost> | null = null;
 
   try {
     let seq = 0;
-    const host = createManagedAgentHost({
+    host = createManagedAgentHost({
       workspaceDir,
       baseDataDir,
       getCurrentSpaceState: () => ({
@@ -208,6 +209,7 @@ test('tool screenshots persist to disk, serve over Hub route, reject traversal, 
     if (server) {
       await new Promise<void>((resolve) => server!.close(() => resolve()));
     }
+    await host?.close();
     rmSync(baseDataDir, { recursive: true, force: true });
   }
 });
