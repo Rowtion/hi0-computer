@@ -52,6 +52,136 @@ register(`data:text/javascript;base64,${Buffer.from(assetLoaderSource, 'utf8').t
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const consoleRoot = resolve(__dirname, '..');
 
+test('Cold-start SpiritOrbDock unlocks AudioContext synchronously without pre-importing LiveVoiceRuntimeBridge', async () => {
+  const { getRegisteredLiveVoiceRuntimeBridge } = await import(
+    '../src/managed-agent/live-voice-bridge-registry.js'
+  );
+  assert.equal(
+    getRegisteredLiveVoiceRuntimeBridge(),
+    null,
+    'Cold-start UI test must run before LiveVoiceRuntimeBridge is imported',
+  );
+
+  const { SpiritOrbDock } = await import('../src/managed-agent/SpiritOrbDock.js');
+  const { I18nProvider } = await import('../src/i18n/index.js');
+  const { disposePreUnlockedAudioContext, preUnlockAudioContext } = await import(
+    '../src/managed-agent/live-audio-preunlock.js'
+  );
+
+  // 1. Cold render of SpiritOrbDock must not eagerly import/register LiveVoiceRuntimeBridge
+  const noop = () => {};
+  const coldHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(SpiritOrbDock, {
+        visible: true,
+        configured: true,
+        session: null,
+        streaming: null,
+        lastError: null,
+        liveVoiceActive: false,
+        bootstrapPhase: 'inactive',
+        onSendPrompt: noop,
+        onCancel: noop,
+        onAnswerQuestion: noop,
+        onCreateNewSession: noop,
+        onOpenFullActivitySession: noop,
+        onOpenAgentSettings: noop,
+      }),
+    ),
+  );
+  assert.match(coldHtml, /hi0-spirit-orb-btn/);
+  assert.equal(
+    getRegisteredLiveVoiceRuntimeBridge(),
+    null,
+    'Cold-start SpiritOrbDock render must leave LiveVoiceRuntimeBridge unloaded',
+  );
+
+  // 2. Verify pre-unlock helper has zero React or voice-runtime imports (protects bundle splitting)
+  const preUnlockSrc = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/live-audio-preunlock.ts'),
+    'utf8',
+  );
+  assert.equal(
+    /^\s*import\b/m.test(preUnlockSrc),
+    false,
+    'live-audio-preunlock.ts must have zero runtime or React imports',
+  );
+
+  // 3. Verify SpiritOrbDock synchronously unlocks/disposes AudioContext and hands off preUnlockedAudioCtxRef to Bridge
+  const dockSrc = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/SpiritOrbDock.tsx'),
+    'utf8',
+  );
+  assert.ok(
+    dockSrc.includes('preUnlockedAudioCtxRef = useRef<AudioContext | null>(null)'),
+    'SpiritOrbDock must own preUnlockedAudioCtxRef in a component ref (not a module singleton)',
+  );
+  assert.ok(
+    dockSrc.includes('preUnlockedAudioCtxRef={preUnlockedAudioCtxRef}'),
+    'SpiritOrbDock must pass preUnlockedAudioCtxRef to the lazy LiveVoiceRuntimeBridge',
+  );
+  for (const fnName of ['livePrepareBootstrapAudio', 'liveStartVoice', 'liveToggleVoice']) {
+    const startIdx = dockSrc.indexOf(`const ${fnName} =`);
+    const queueIdx = dockSrc.indexOf('pendingVoiceCommandsRef.current.push(', startIdx);
+    const unlockIdx = dockSrc.indexOf('preUnlockAudioContext(preUnlockedAudioCtxRef)', startIdx);
+    assert.ok(
+      startIdx >= 0 && unlockIdx > startIdx && unlockIdx < queueIdx,
+      `${fnName} must synchronously pre-unlock AudioContext before queuing commands`,
+    );
+  }
+  assert.ok(
+    dockSrc.includes('disposePreUnlockedAudioContext(preUnlockedAudioCtxRef)'),
+    'SpiritOrbDock must dispose unclaimed pre-unlocked AudioContext on cancel/stop/unmount',
+  );
+
+  // 4. Exercise synchronous unlock & disposal while LiveVoiceRuntimeBridge remains unloaded
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  try {
+    let createdCount = 0;
+    let resumeCount = 0;
+    let closeCount = 0;
+    class ColdMockAudioContext {
+      state: AudioContextState = 'suspended';
+      constructor() {
+        createdCount += 1;
+      }
+      resume() {
+        resumeCount += 1;
+        this.state = 'running';
+        return Promise.resolve();
+      }
+      close() {
+        closeCount += 1;
+        this.state = 'closed';
+        return Promise.resolve();
+      }
+    }
+    (globalThis as { window?: unknown }).window = {
+      AudioContext: ColdMockAudioContext,
+    };
+
+    const ref: { current: AudioContext | null } = { current: null };
+    const ctx = preUnlockAudioContext(ref);
+    assert.ok(ctx);
+    assert.equal(createdCount, 1);
+    assert.equal(resumeCount, 1);
+    assert.equal(ctx.state, 'running');
+
+    disposePreUnlockedAudioContext(ref);
+    assert.equal(ref.current, null);
+    assert.equal(closeCount, 1);
+    assert.equal(
+      getRegisteredLiveVoiceRuntimeBridge(),
+      null,
+      'LiveVoiceRuntimeBridge must still be unloaded after cold pre-unlock test',
+    );
+  } finally {
+    (globalThis as { window?: unknown }).window = prevWindow;
+  }
+});
+
 test('December 2026 frontier presets, capability inference, latency tone, and relay slug helpers are accurate and free of stale 2024/2025 defaults', async () => {
   const {
     classifyLatencyTone,

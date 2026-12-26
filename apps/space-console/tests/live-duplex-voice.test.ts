@@ -20,6 +20,529 @@ export async function load(url, context, nextLoad) {
 `;
 register(`data:text/javascript;base64,${Buffer.from(cssStubLoader, 'utf8').toString('base64')}`);
 
+test('Cold-start SpiritOrbDock AudioContext pre-unlock, handoff, silent-start cleanup, and bootstrap.audio_ready gating work without pre-importing LiveVoiceRuntimeBridge', async () => {
+  const { getRegisteredLiveVoiceRuntimeBridge } = await import(
+    '../src/managed-agent/live-voice-bridge-registry'
+  );
+  assert.equal(
+    getRegisteredLiveVoiceRuntimeBridge(),
+    null,
+    'Cold-start test must run before LiveVoiceRuntimeBridge is imported',
+  );
+
+  const { SpiritOrbDock } = await import('../src/managed-agent/SpiritOrbDock');
+  const { I18nProvider } = await import('../src/i18n');
+  const { disposePreUnlockedAudioContext, preUnlockAudioContext } = await import(
+    '../src/managed-agent/live-audio-preunlock'
+  );
+
+  // Importing and rendering SpiritOrbDock on a cold desktop/onboarding session must not eagerly load LiveVoiceRuntimeBridge
+  const noop = () => {};
+  renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(SpiritOrbDock, {
+        visible: true,
+        configured: true,
+        session: null,
+        streaming: null,
+        lastError: null,
+        liveVoiceActive: false,
+        bootstrapPhase: 'inactive',
+        onSendPrompt: noop,
+        onCancel: noop,
+        onAnswerQuestion: noop,
+        onCreateNewSession: noop,
+        onOpenFullActivitySession: noop,
+        onOpenAgentSettings: noop,
+      }),
+    ),
+  );
+  assert.equal(
+    getRegisteredLiveVoiceRuntimeBridge(),
+    null,
+    'SpiritOrbDock cold render must keep LiveVoiceRuntimeBridge lazy-loaded',
+  );
+
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const prevDocument = (globalThis as { document?: unknown }).document;
+  const prevWebSocket = (globalThis as { WebSocket?: unknown }).WebSocket;
+  const prevCancelRaf = (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame;
+  const prevNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+
+  type Deferred<T> = {
+    promise: Promise<T>;
+    resolve: (value: T) => void;
+    reject: (reason?: unknown) => void;
+  };
+  const createDeferred = <T,>(): Deferred<T> => {
+    let resolve!: (value: T) => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+
+  const activeHooks: Array<{ stop: () => void }> = [];
+
+  try {
+    // 1. Synchronous pre-unlock helper creates/reuses AudioContext (and webkitAudioContext) and disposes cleanly
+    {
+      const created: Array<{
+        state: AudioContextState;
+        resumeCalls: number;
+        closeCalls: number;
+        resume: () => Promise<void>;
+        close: () => Promise<void>;
+      }> = [];
+      class MockSyncAudioContext {
+        state: AudioContextState = 'suspended';
+        resumeCalls = 0;
+        closeCalls = 0;
+        constructor() {
+          created.push(this);
+        }
+        resume = () => {
+          this.resumeCalls += 1;
+          this.state = 'running';
+          return Promise.resolve();
+        };
+        close = () => {
+          this.closeCalls += 1;
+          this.state = 'closed';
+          return Promise.resolve();
+        };
+      }
+
+      (globalThis as { window?: unknown }).window = {
+        webkitAudioContext: MockSyncAudioContext,
+      };
+      const ref: { current: AudioContext | null } = { current: null };
+      const first = preUnlockAudioContext(ref);
+      assert.ok(first, 'preUnlockAudioContext must support webkitAudioContext fallback');
+      assert.equal(created.length, 1);
+      assert.equal(created[0]!.resumeCalls, 1, 'must invoke resume() synchronously');
+      assert.equal(ref.current, first);
+
+      const second = preUnlockAudioContext(ref);
+      assert.equal(second, first, 'subsequent pre-unlock must reuse the live AudioContext');
+      assert.equal(created.length, 1);
+
+      disposePreUnlockedAudioContext(ref);
+      assert.equal(ref.current, null);
+      assert.equal(created[0]!.closeCalls, 1, 'dispose must close unclaimed AudioContext');
+    }
+
+    // 2. End-to-end handoff, silent-start cleanup, and bootstrap.audio_ready gating in useLiveDuplexVoice
+    const { shouldSendBootstrapAudioReady, useLiveDuplexVoice } = await import(
+      '../src/managed-agent/useLiveDuplexVoice'
+    );
+
+    // Pure gate unit checks for playbackBlocked, silentMode, and audioContextState
+    assert.equal(
+      shouldSendBootstrapAudioReady({
+        bootstrapActive: true,
+        transport: 'websocket',
+        liveReady: true,
+        webrtcReadyToListen: false,
+        playbackBlocked: true,
+        audioContextState: 'running',
+      }),
+      false,
+      'must not send bootstrap.audio_ready when playbackBlocked is true',
+    );
+    assert.equal(
+      shouldSendBootstrapAudioReady({
+        bootstrapActive: true,
+        transport: 'websocket',
+        liveReady: true,
+        webrtcReadyToListen: false,
+        playbackBlocked: false,
+        silentMode: false,
+        audioContextState: 'suspended',
+      }),
+      false,
+      'must not send bootstrap.audio_ready when non-silent WebSocket AudioContext is suspended',
+    );
+    assert.equal(
+      shouldSendBootstrapAudioReady({
+        bootstrapActive: true,
+        transport: 'websocket',
+        liveReady: true,
+        webrtcReadyToListen: false,
+        playbackBlocked: false,
+        silentMode: false,
+        audioContextState: null,
+      }),
+      false,
+      'must not send bootstrap.audio_ready when non-silent WebSocket AudioContext is null',
+    );
+    assert.equal(
+      shouldSendBootstrapAudioReady({
+        bootstrapActive: true,
+        transport: 'websocket',
+        liveReady: true,
+        webrtcReadyToListen: false,
+        playbackBlocked: false,
+        silentMode: false,
+        audioContextState: 'running',
+      }),
+      true,
+      'must send bootstrap.audio_ready when non-silent WebSocket AudioContext is running and unblocked',
+    );
+    assert.equal(
+      shouldSendBootstrapAudioReady({
+        bootstrapActive: true,
+        transport: 'websocket',
+        liveReady: true,
+        webrtcReadyToListen: false,
+        playbackBlocked: false,
+        silentMode: true,
+        audioContextState: null,
+      }),
+      true,
+      'silent WebSocket bootstrap does not require a running AudioContext',
+    );
+
+    const setupVoiceHarness = (opts: {
+      resumeMode: 'immediate' | 'deferred' | 'blockedUntilGesture';
+    }) => {
+      const sockets: FakeWs[] = [];
+      const audioContexts: FakeAudioCtx[] = [];
+      let pendingResume: Deferred<void> | null = null;
+      let allowResume = opts.resumeMode === 'immediate';
+
+      class FakeWs {
+        static readonly CONNECTING = 0;
+        static readonly OPEN = 1;
+        static readonly CLOSING = 2;
+        static readonly CLOSED = 3;
+        readonly url: string;
+        binaryType = 'blob';
+        readyState = FakeWs.CONNECTING;
+        bufferedAmount = 0;
+        onopen: (() => void) | null = null;
+        onmessage: ((ev: MessageEvent) => void) | null = null;
+        onerror: (() => void) | null = null;
+        onclose: ((ev: CloseEvent) => void) | null = null;
+        readonly sentJson: Array<Record<string, unknown>> = [];
+
+        constructor(url: string) {
+          this.url = url;
+          sockets.push(this);
+        }
+        send(data: string | ArrayBuffer) {
+          if (typeof data === 'string') {
+            this.sentJson.push(JSON.parse(data) as Record<string, unknown>);
+          }
+        }
+        close() {
+          this.readyState = FakeWs.CLOSED;
+        }
+        emitOpen() {
+          this.readyState = FakeWs.OPEN;
+          this.onopen?.();
+        }
+        emitJson(payload: Record<string, unknown>) {
+          this.onmessage?.({ data: JSON.stringify(payload) } as MessageEvent);
+        }
+      }
+
+      class FakeAudioCtx {
+        state: AudioContextState = 'suspended';
+        sampleRate = 48_000;
+        currentTime = 0;
+        destination = {};
+        onstatechange: (() => void) | null = null;
+        resumeCalls = 0;
+        closeCalls = 0;
+        constructor() {
+          audioContexts.push(this);
+        }
+        resume = () => {
+          this.resumeCalls += 1;
+          if (opts.resumeMode === 'immediate') {
+            this.state = 'running';
+            return Promise.resolve();
+          }
+          if (opts.resumeMode === 'blockedUntilGesture') {
+            if (allowResume) {
+              this.state = 'running';
+            }
+            return Promise.resolve();
+          }
+          if (!pendingResume) {
+            pendingResume = createDeferred<void>();
+          }
+          return pendingResume.promise;
+        };
+        close = () => {
+          this.closeCalls += 1;
+          this.state = 'closed';
+          return Promise.resolve();
+        };
+        createGain = () => ({
+          gain: { value: 1, setValueAtTime: () => undefined, setTargetAtTime: () => undefined },
+          connect: () => undefined,
+          disconnect: () => undefined,
+        });
+        createAnalyser = () => ({
+          fftSize: 256,
+          smoothingTimeConstant: 0.5,
+          connect: () => undefined,
+          disconnect: () => undefined,
+          getFloatTimeDomainData: () => undefined,
+        });
+        createBuffer = (channels: number, length: number, sampleRate: number) => ({
+          numberOfChannels: channels,
+          length,
+          sampleRate,
+          duration: length / sampleRate,
+          getChannelData: () => new Float32Array(length),
+        });
+        createBufferSource = () => ({
+          buffer: null,
+          connect: () => undefined,
+          start: () => undefined,
+          stop: () => undefined,
+          disconnect: () => undefined,
+          onended: null as (() => void) | null,
+        });
+      }
+
+      const storage = new Map<string, string>();
+      const fakeLocalStorage = {
+        getItem: (k: string) => storage.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          storage.set(k, v);
+        },
+        removeItem: (k: string) => {
+          storage.delete(k);
+        },
+      };
+
+      (globalThis as { WebSocket?: unknown }).WebSocket = FakeWs;
+      (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame = () => undefined;
+      (globalThis as { document?: unknown }).document = {
+        body: { appendChild: () => undefined },
+        createElement: () => ({
+          autoplay: false,
+          playsInline: false,
+          muted: false,
+          volume: 1,
+          srcObject: null,
+          style: {},
+          setAttribute: () => undefined,
+          play: () => Promise.resolve(),
+          pause: () => undefined,
+          remove: () => undefined,
+        }),
+      };
+      (globalThis as { window?: unknown }).window = {
+        location: { origin: 'http://127.0.0.1:17788', search: '' },
+        localStorage: fakeLocalStorage,
+        AudioContext: FakeAudioCtx,
+        requestAnimationFrame: () => 1,
+        cancelAnimationFrame: () => undefined,
+      };
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        writable: true,
+        value: {
+          mediaDevices: {
+            getUserMedia: () => new Promise(() => undefined),
+            addEventListener: () => undefined,
+            removeEventListener: () => undefined,
+          },
+        },
+      });
+
+      const sharedPreUnlockedRef: { current: AudioContext | null } = { current: null };
+      let capturedHook: ReturnType<typeof useLiveDuplexVoice> | null = null;
+      function Harness() {
+        capturedHook = useLiveDuplexVoice({
+          sessionId: null,
+          configured: true,
+          preUnlockedAudioCtxRef: sharedPreUnlockedRef,
+        });
+        return null;
+      }
+
+      const mountHook = () => {
+        renderToStaticMarkup(React.createElement(I18nProvider, null, React.createElement(Harness)));
+        assert.ok(capturedHook, 'expected useLiveDuplexVoice hook to be captured');
+        activeHooks.push(capturedHook);
+        return capturedHook;
+      };
+
+      return {
+        sharedPreUnlockedRef,
+        mountHook,
+        sockets,
+        audioContexts,
+        allowGestureResume: () => {
+          allowResume = true;
+        },
+        resolveDeferredResume: () => {
+          const ctx = audioContexts[0];
+          if (ctx) {
+            ctx.state = 'running';
+          }
+          pendingResume?.resolve();
+        },
+      };
+    };
+
+    // 2a. Synchronous pre-unlock before bridge mounts -> handoff into useLiveDuplexVoice.start() with zero duplicate AudioContext
+    {
+      const env = setupVoiceHarness({ resumeMode: 'immediate' });
+      const preUnlocked = preUnlockAudioContext(env.sharedPreUnlockedRef);
+      assert.ok(preUnlocked);
+      assert.equal(env.audioContexts.length, 1);
+      assert.equal(env.audioContexts[0]!.state, 'running');
+
+      const hook = env.mountHook();
+      hook.prepareBootstrapAudio();
+      assert.equal(
+        env.audioContexts.length,
+        1,
+        'replayed prepareBootstrapAudio must reuse pre-unlocked AudioContext',
+      );
+
+      void hook.start(undefined, { bootstrap: true });
+      assert.equal(env.sharedPreUnlockedRef.current, null, 'start() must claim preUnlockedAudioCtxRef');
+      assert.equal(
+        env.audioContexts.length,
+        1,
+        'start() must adopt handed-off running AudioContext without creating a second context',
+      );
+
+      assert.equal(env.sockets.length, 1);
+      env.sockets[0]!.emitOpen();
+      env.sockets[0]!.emitJson({ type: 'live.ready', transport: 'websocket', outputSampleRateHz: 24_000 });
+      const readyMessages = env.sockets[0]!.sentJson.filter((m) => m.type === 'bootstrap.audio_ready');
+      assert.equal(
+        readyMessages.length,
+        1,
+        'running bootstrap AudioContext must send bootstrap.audio_ready exactly once per epoch',
+      );
+      hook.stop();
+    }
+
+    // 2b. Silent bootstrap start after prepareBootstrapAudio closes the pre-unlocked AudioContext cleanly
+    {
+      const env = setupVoiceHarness({ resumeMode: 'immediate' });
+      const hook = env.mountHook();
+      hook.prepareBootstrapAudio();
+      assert.equal(env.audioContexts.length, 1);
+      assert.ok(env.sharedPreUnlockedRef.current);
+
+      void hook.start(undefined, { bootstrap: true, silent: true });
+      assert.equal(
+        env.sharedPreUnlockedRef.current,
+        null,
+        'silent start must clear preUnlockedAudioCtxRef',
+      );
+      assert.equal(
+        env.audioContexts[0]!.closeCalls,
+        1,
+        'silent start must close previously pre-unlocked AudioContext via closeAudioContextTracked',
+      );
+      assert.equal(env.audioContexts.length, 1, 'silent start must not construct a new AudioContext');
+      env.sockets[0]!.emitOpen();
+      assert.equal(
+        env.sockets[0]!.sentJson.filter((m) => m.type === 'bootstrap.audio_ready').length,
+        1,
+        'silent bootstrap start should still send bootstrap.audio_ready once',
+      );
+      hook.stop();
+    }
+
+    // 2c. Suspended AudioContext withholds bootstrap.audio_ready until resume() transitions it to running (sent once)
+    {
+      const env = setupVoiceHarness({ resumeMode: 'deferred' });
+      const hook = env.mountHook();
+      void hook.start(undefined, { bootstrap: true });
+      assert.equal(env.audioContexts.length, 1);
+      assert.equal(env.audioContexts[0]!.state, 'suspended');
+
+      env.sockets[0]!.emitOpen();
+      env.sockets[0]!.emitJson({ type: 'live.ready', transport: 'websocket', outputSampleRateHz: 24_000 });
+      assert.equal(
+        env.sockets[0]!.sentJson.filter((m) => m.type === 'bootstrap.audio_ready').length,
+        0,
+        'must withhold bootstrap.audio_ready while bootstrap AudioContext is suspended',
+      );
+
+      env.resolveDeferredResume();
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.equal(
+        env.sockets[0]!.sentJson.filter((m) => m.type === 'bootstrap.audio_ready').length,
+        1,
+        'must emit bootstrap.audio_ready once suspended AudioContext resumes to running',
+      );
+
+      // Subsequent statechange or resumeBlockedAudio in the same epoch must not duplicate bootstrap.audio_ready
+      env.audioContexts[0]!.onstatechange?.();
+      await hook.resumeBlockedAudio();
+      assert.equal(
+        env.sockets[0]!.sentJson.filter((m) => m.type === 'bootstrap.audio_ready').length,
+        1,
+        'must guard bootstrap.audio_ready against duplicate sends within the same session epoch',
+      );
+      hook.stop();
+    }
+
+    // 2d. User tap-to-unmute (resumeBlockedAudio) emits deferred bootstrap.audio_ready once when context transitions to running
+    {
+      const env = setupVoiceHarness({ resumeMode: 'blockedUntilGesture' });
+      const hook = env.mountHook();
+      void hook.start(undefined, { bootstrap: true });
+      await Promise.resolve();
+      assert.equal(env.audioContexts[0]!.state, 'suspended');
+
+      env.sockets[0]!.emitOpen();
+      env.sockets[0]!.emitJson({ type: 'live.ready', transport: 'websocket', outputSampleRateHz: 24_000 });
+      assert.equal(
+        env.sockets[0]!.sentJson.filter((m) => m.type === 'bootstrap.audio_ready').length,
+        0,
+        'must withhold bootstrap.audio_ready when initial resume leaves AudioContext suspended',
+      );
+
+      env.allowGestureResume();
+      const resumed = await hook.resumeBlockedAudio();
+      assert.equal(resumed, true);
+      assert.equal(
+        env.sockets[0]!.sentJson.filter((m) => m.type === 'bootstrap.audio_ready').length,
+        1,
+        'resumeBlockedAudio must emit bootstrap.audio_ready once AudioContext reaches running',
+      );
+      hook.stop();
+    }
+  } finally {
+    for (const h of activeHooks) {
+      try {
+        h.stop();
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+    (globalThis as { window?: unknown }).window = prevWindow;
+    (globalThis as { document?: unknown }).document = prevDocument;
+    (globalThis as { WebSocket?: unknown }).WebSocket = prevWebSocket;
+    (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame = prevCancelRaf;
+    if (prevNavigatorDesc) {
+      Object.defineProperty(globalThis, 'navigator', prevNavigatorDesc);
+    } else {
+      delete (globalThis as { navigator?: unknown }).navigator;
+    }
+  }
+});
+
 test('useLiveDuplexVoice DSP helpers: 48kHz -> 16kHz PCM16 downsampling, 24kHz PCM16 decode, vocal RMS smoothing, and binary=1 WS URL builder', async () => {
   const { setMcpViewerTokenForTest } = await import('../src/lib/hub-auth');
   const {
