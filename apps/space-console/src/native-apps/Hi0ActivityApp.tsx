@@ -885,10 +885,10 @@ export function Hi0ActivityApp({
       ? (managed.streamingBySession[managedViewId] ?? null)
       : null;
 
-  const handleCreateManagedSession = async () => {
+  const handleCreateManagedSession = async (agentId?: string) => {
     setGalleryViewActive(false);
     setQueueViewActive(false);
-    const created = await managed.createNewSession();
+    const created = await managed.createNewSession(undefined, agentId ?? managed.selectedAgentId);
     if (created) {
       setManagedViewId(created.id);
     } else {
@@ -1263,10 +1263,17 @@ export function Hi0ActivityApp({
                   outputsByRel={outputByRel}
                   sending={managed.sending}
                   lastError={managed.lastError}
+                  agents={managed.agents}
+                  defaultAgentId={managed.defaultAgentId}
+                  selectedAgentId={managed.selectedAgentId}
+                  onSelectAgentId={(id) => managed.setSelectedAgentId(id)}
                   onOpenOutput={onOpenOutput}
                   onCreateSession={handleCreateManagedSession}
                   onRerunSession={async (promptText) => {
-                    const created = await managed.createNewSession();
+                    const created = await managed.createNewSession(
+                      undefined,
+                      managed.selectedAgentId,
+                    );
                     if (!created) return;
                     setManagedViewId(created.id);
                     void managed.sendPrompt(promptText, 'prompt', { sessionId: created.id });
@@ -1281,9 +1288,11 @@ export function Hi0ActivityApp({
                       }
                     }
                   }}
-                  onSendPrompt={(text, mode, sid, images) =>
+                  onSendPrompt={(text, mode, sid, images, agentId, forceNewSession) =>
                     managed.sendPrompt(text, mode, {
                       sessionId: sid,
+                      ...(forceNewSession ? { forceNewSession: true } : {}),
+                      ...(agentId ? { agentId } : {}),
                       ...(images && images.length > 0 ? { images } : {}),
                     })
                   }

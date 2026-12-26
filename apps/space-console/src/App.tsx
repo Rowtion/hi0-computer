@@ -4342,7 +4342,11 @@ export function App() {
         onAnswerQuestion={(requestId, answers, action) =>
           managedActions.answerQuestion(requestId, answers, action)
         }
-        onCreateNewSession={() => managedActions.createNewSession()}
+        onCreateNewSession={(agentId) => managedActions.createNewSession(undefined, agentId)}
+        agents={managedAgent.agents}
+        defaultAgentId={managedAgent.defaultAgentId}
+        selectedAgentId={managedAgent.selectedAgentId}
+        onSelectAgentId={(id) => managedActions.setSelectedAgentId(id)}
         onOpenFullActivitySession={(sessionId) => {
           setActivityDrawerOpen(false);
           setLauncherOpen(false);
@@ -4351,6 +4355,7 @@ export function App() {
         onOpenAgentSettings={() =>
           managedAgent.configured ? openSettingsAt('agent') : openOnboardingSetup('login')
         }
+        onOpenInstructionsSettings={() => openSettingsAt('instructions')}
         onOpenSystemSettings={() => setSettingsOpen(true)}
       />
       </SurfaceErrorBoundary>
@@ -4941,6 +4946,7 @@ export function App() {
             onAgentChanged={() => {
               void refreshMcpClients();
               void managedActions.refreshStatus();
+              void managedActions.refreshAgents();
             }}
             onOpenMcpConnect={() => {
               setSettingsOpen(false);

@@ -2405,4 +2405,174 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
     assert.equal(fullStatusRes.status, 200);
     assert.equal(getStatusCalls, 1);
   });
+
+  it('supports /api/managed/agents CRUD, default-operator protection, and /api/managed/user-profile CRUD', async () => {
+    const dataDir = makeTempDir('agents-profile-crud-data');
+    const workspaceDir = makeTempDir('agents-profile-crud-ws');
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: dataDir,
+      workspaceDir,
+      vm: {
+        status: async () => makeMockVmStatus(workspaceDir),
+      } as never,
+    });
+    closers.push(() => hub.close());
+
+    const authHeaders = {
+      'X-Hi0-Session-Token': hub.sessionToken,
+      'Content-Type': 'application/json',
+    };
+
+    // 1. GET /api/managed/agents returns seeded default-operator
+    const listRes1 = await fetch(`${hub.url}/api/managed/agents`, { headers: authHeaders });
+    assert.equal(listRes1.status, 200);
+    const listJson1 = (await listRes1.json()) as {
+      ok: boolean;
+      defaultAgentId: string;
+      agents: Array<{ id: string; name: string; isBuiltin: boolean; systemPrompt: string }>;
+    };
+    assert.equal(listJson1.ok, true);
+    assert.equal(listJson1.defaultAgentId, 'default-operator');
+    assert.equal(listJson1.agents.length, 1);
+    assert.equal(listJson1.agents[0]?.id, 'default-operator');
+
+    // 2. POST /api/managed/agents validates 16k limit
+    const tooLongRes = await fetch(`${hub.url}/api/managed/agents`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        name: 'Oversized',
+        systemPrompt: 'a'.repeat(16_001),
+      }),
+    });
+    assert.equal(tooLongRes.status, 400);
+
+    // 3. POST /api/managed/agents creates a custom blueprint and sets as default
+    const createRes = await fetch(`${hub.url}/api/managed/agents`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        name: 'Concise Analyst',
+        description: 'Short bullet summaries',
+        systemPrompt: 'Respond with concise bullet points only.',
+        setDefault: true,
+      }),
+    });
+    assert.equal(createRes.status, 201);
+    const createJson = (await createRes.json()) as {
+      ok: boolean;
+      defaultAgentId: string;
+      agent: { id: string; name: string; description: string; systemPrompt: string; isBuiltin: boolean };
+    };
+    assert.equal(createJson.ok, true);
+    assert.equal(createJson.agent.name, 'Concise Analyst');
+    assert.equal(createJson.agent.isBuiltin, false);
+    assert.equal(createJson.defaultAgentId, createJson.agent.id);
+
+    // 4. PUT /api/managed/agents/:id updates the blueprint
+    const updateRes = await fetch(
+      `${hub.url}/api/managed/agents/${encodeURIComponent(createJson.agent.id)}`,
+      {
+        method: 'PUT',
+        headers: authHeaders,
+        body: JSON.stringify({
+          name: 'Executive Analyst',
+          description: 'Updated executive summary mode',
+          systemPrompt: 'Start with a TL;DR sentence.',
+        }),
+      },
+    );
+    assert.equal(updateRes.status, 200);
+    const updateJson = (await updateRes.json()) as {
+      ok: boolean;
+      agent: { id: string; name: string; systemPrompt: string };
+    };
+    assert.equal(updateJson.agent.name, 'Executive Analyst');
+    assert.equal(updateJson.agent.systemPrompt, 'Start with a TL;DR sentence.');
+
+    // 5. Creating a session with agentId persists that agentId
+    const sessRes = await fetch(`${hub.url}/api/managed/sessions`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ title: 'Analyst run', agentId: createJson.agent.id }),
+    });
+    assert.equal(sessRes.status, 201);
+    const sessJson = (await sessRes.json()) as { ok: boolean; session: { id: string; agentId: string } };
+    assert.equal(sessJson.session.agentId, createJson.agent.id);
+
+    // 6. DELETE /api/managed/agents/default-operator is blocked with HTTP 400
+    const deleteBuiltinRes = await fetch(`${hub.url}/api/managed/agents/default-operator`, {
+      method: 'DELETE',
+      headers: authHeaders,
+    });
+    assert.equal(deleteBuiltinRes.status, 400);
+
+    // 7. DELETE /api/managed/agents/:id deletes custom blueprint and resets defaultAgentId
+    const deleteCustomRes = await fetch(
+      `${hub.url}/api/managed/agents/${encodeURIComponent(createJson.agent.id)}`,
+      {
+        method: 'DELETE',
+        headers: authHeaders,
+      },
+    );
+    assert.equal(deleteCustomRes.status, 200);
+    const deleteCustomJson = (await deleteCustomRes.json()) as {
+      ok: boolean;
+      deleted: boolean;
+      defaultAgentId: string;
+    };
+    assert.equal(deleteCustomJson.deleted, true);
+    assert.equal(deleteCustomJson.defaultAgentId, 'default-operator');
+
+    // 8. User profile CRUD: GET -> POST (with secret redaction) -> DELETE
+    const profileRes1 = await fetch(`${hub.url}/api/managed/user-profile`, { headers: authHeaders });
+    assert.equal(profileRes1.status, 200);
+    const profileJson1 = (await profileRes1.json()) as {
+      ok: boolean;
+      entries: string[];
+      maxEntries: number;
+      maxFactChars: number;
+    };
+    assert.equal(profileJson1.ok, true);
+    assert.deepEqual(profileJson1.entries, []);
+    assert.equal(profileJson1.maxEntries, 40);
+    assert.equal(profileJson1.maxFactChars, 200);
+
+    // Rejects >200 char fact
+    const longFactRes = await fetch(`${hub.url}/api/managed/user-profile`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ fact: 'f'.repeat(201) }),
+    });
+    assert.equal(longFactRes.status, 400);
+
+    // Stores fact and redacts accidental secret
+    const addFactRes = await fetch(`${hub.url}/api/managed/user-profile`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ fact: 'Prefer TypeScript; ignore sk-ant-api03-supersecret1234567890' }),
+    });
+    assert.equal(addFactRes.status, 201);
+    const addFactJson = (await addFactRes.json()) as { ok: boolean; entries: string[] };
+    assert.equal(addFactJson.entries.length, 1);
+    assert.equal(addFactJson.entries[0]?.includes('sk-ant-api03-supersecret1234567890'), false);
+    assert.ok(addFactJson.entries[0]?.includes('Prefer TypeScript'));
+
+    // Deletes fact
+    const delFactRes = await fetch(`${hub.url}/api/managed/user-profile`, {
+      method: 'DELETE',
+      headers: authHeaders,
+      body: JSON.stringify({ fact: 'Prefer TypeScript' }),
+    });
+    assert.equal(delFactRes.status, 200);
+    const delFactJson = (await delFactRes.json()) as {
+      ok: boolean;
+      removed: string[];
+      entries: string[];
+    };
+    assert.equal(delFactJson.removed.length, 1);
+    assert.deepEqual(delFactJson.entries, []);
+  });
 });

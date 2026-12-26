@@ -5,6 +5,7 @@ import {
   classifyRunningInputIntent,
   composeManagedAgentInstructions,
   createSqliteDurability,
+  DEFAULT_AGENT_BLUEPRINT_ID,
   estimateUsageCostUsd,
   EXTERNAL_CATALOG_CACHE_TTL_MS,
   forgetUserProfileFact,
@@ -21,12 +22,15 @@ import {
   ManagedOAuthSessionManager,
   ManagedSessionStore,
   ManagedStepScreenshotStore,
+  MAX_USER_PROFILE_ENTRIES,
+  MAX_USER_PROFILE_FACT_CHARS,
   mintCustomProfileId,
   normalizeRelayProtocol,
   normalizeTurnUsage,
   openManagedSqliteDb,
   readUserProfileEntries,
   rememberUserProfileFact,
+  resolveUserProfileFilePath,
   SqliteDurableWorld,
   syncExternalModelCatalog,
   type FxAgentHostTool,
@@ -797,7 +801,9 @@ export function createDurableManagedAgentBackend(
     onOAuthCredentialsRefreshed: persistRefreshedOAuth,
     instructions: ({ sessionId }) => {
       const sess = store.getSession(sessionId);
-      const blueprint = sess ? store.getAgent(sess.agentId) : store.getAgent();
+      const blueprint =
+        (sess ? store.getAgent(sess.agentId) : null) ??
+        store.getAgent(DEFAULT_AGENT_BLUEPRINT_ID);
       const linked = factoryCtx.getLinkedProjectPaths?.() ?? [];
       let pinnedUserContext = pinnedUserContextBySession.get(sessionId);
       if (pinnedUserContext === undefined) {
@@ -1592,6 +1598,43 @@ export function createDurableManagedAgentBackend(
       return input.action === 'forget'
         ? forgetUserProfileFact(profileDir, input.fact)
         : rememberUserProfileFact(profileDir, input.fact);
+    },
+
+    getUserProfile() {
+      const profileDir = resolvePrivateProfileDir();
+      const entries = profileDir ? readUserProfileEntries(profileDir) : [];
+      const path = profileDir ? resolveUserProfileFilePath(profileDir) : '';
+      return {
+        ok: true as const,
+        entries,
+        maxEntries: MAX_USER_PROFILE_ENTRIES,
+        maxFactChars: MAX_USER_PROFILE_FACT_CHARS,
+        path,
+      };
+    },
+
+    listAgents() {
+      return store.listAgents();
+    },
+
+    getAgent(id) {
+      return store.getAgent(id);
+    },
+
+    upsertAgent(input) {
+      return store.upsertAgent(input);
+    },
+
+    deleteAgent(id) {
+      return store.deleteAgent(id);
+    },
+
+    getDefaultAgentId() {
+      return store.getDefaultAgentId();
+    },
+
+    setDefaultAgentId(id) {
+      return store.setDefaultAgentId(id);
     },
 
     listQueuedTasks(listOpts) {

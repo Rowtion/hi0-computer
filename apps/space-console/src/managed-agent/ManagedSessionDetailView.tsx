@@ -47,6 +47,7 @@ import {
 } from '../lib/task-history-model';
 import { formatByteSize, formatClockTime } from '../native-apps/activity-helpers';
 import type { LiveWorkspaceOutput } from '../types/activity';
+import { AgentProfileSelector } from './AgentProfileSelector';
 import { ManagedMarkdown } from './ManagedMarkdown';
 import { ManagedQuestionCard } from './ManagedQuestionCard';
 import {
@@ -59,6 +60,7 @@ import {
   formatEstimatedUsd,
   formatTokenCount,
   sumTurnTokens,
+  type ManagedAgentBlueprint,
   type ManagedInputMode,
   type ManagedMessage,
   type ManagedSessionBudget,
@@ -86,7 +88,11 @@ export interface ManagedSessionDetailViewProps {
   outputsByRel?: ReadonlyMap<string, LiveWorkspaceOutput>;
   sending?: boolean;
   lastError?: string | null;
-  onCreateSession: () => void | Promise<unknown>;
+  agents?: readonly ManagedAgentBlueprint[];
+  defaultAgentId?: string;
+  selectedAgentId?: string;
+  onSelectAgentId?: (id: string) => void;
+  onCreateSession: (agentId?: string) => void | Promise<unknown>;
   onDeleteSession: (sessionId: string) => void | Promise<unknown>;
   onRerunSession?: (promptText: string) => void | Promise<unknown>;
   onOpenOutput?: (
@@ -99,6 +105,8 @@ export interface ManagedSessionDetailViewProps {
     mode?: ManagedInputMode,
     sessionId?: string | null,
     images?: readonly ManagedPromptImageAttachment[],
+    agentId?: string | null,
+    forceNewSession?: boolean,
   ) => void | Promise<unknown>;
   onSteer: (text: string, sessionId?: string | null) => void | Promise<unknown>;
   onCancel: (sessionId?: string | null) => void | Promise<unknown>;
@@ -604,6 +612,10 @@ export function ManagedSessionDetailView({
   onAnswerQuestion,
   onUpdateBudget,
   onOpenAgentSettings,
+  agents = [],
+  defaultAgentId = 'default-operator',
+  selectedAgentId,
+  onSelectAgentId,
 }: ManagedSessionDetailViewProps) {
   const { t, tp, locale } = useI18n();
   const [draft, setDraft] = useState('');
@@ -682,10 +694,24 @@ export function ManagedSessionDetailView({
             <span>{t('activity.managed.configureAction')}</span>
           </Button>
         ) : (
-          <Button size="sm" variant="primary" onClick={() => void onCreateSession()}>
-            <Plus size={13} aria-hidden="true" />
-            <span>{t('activity.managed.newSession')}</span>
-          </Button>
+          <div className="hi0-msess__empty-actions">
+            {onSelectAgentId ? (
+              <AgentProfileSelector
+                agents={agents ?? []}
+                selectedAgentId={selectedAgentId ?? defaultAgentId ?? 'default-operator'}
+                defaultAgentId={defaultAgentId}
+                onSelectAgentId={onSelectAgentId}
+              />
+            ) : null}
+            <Button
+              size="sm"
+              variant="primary"
+              onClick={() => void onCreateSession(selectedAgentId)}
+            >
+              <Plus size={13} aria-hidden="true" />
+              <span>{t('activity.managed.newSession')}</span>
+            </Button>
+          </div>
         )}
       </div>
     );
@@ -778,11 +804,17 @@ export function ManagedSessionDetailView({
     if (!payload) return;
     setDraft('');
     clearAttachments();
+    const switchedProfile =
+      Boolean(selectedAgentId) &&
+      Boolean(session.agentId) &&
+      selectedAgentId !== session.agentId;
     void onSendPrompt(
       payload.text,
       'prompt',
-      session.id,
+      switchedProfile ? null : session.id,
       payload.images.length > 0 ? payload.images : undefined,
+      selectedAgentId ?? null,
+      switchedProfile,
     );
   };
 
@@ -1264,15 +1296,27 @@ export function ManagedSessionDetailView({
               }}
             />
             <div className="hi0-msess__composer-row">
-              <IconButton
-                size="sm"
-                variant="ghost"
-                disabled={sending}
-                aria-label={t('activity.managed.attachFileAria')}
-                onClick={() => openWorkspaceFilePicker(ingestFiles)}
-              >
-                <Paperclip size={14} aria-hidden="true" />
-              </IconButton>
+              <div className="hi0-msess__composer-left">
+                <IconButton
+                  size="sm"
+                  variant="ghost"
+                  disabled={sending}
+                  aria-label={t('activity.managed.attachFileAria')}
+                  onClick={() => openWorkspaceFilePicker(ingestFiles)}
+                >
+                  <Paperclip size={14} aria-hidden="true" />
+                </IconButton>
+                {onSelectAgentId ? (
+                  <AgentProfileSelector
+                    compact
+                    agents={agents ?? []}
+                    selectedAgentId={selectedAgentId ?? defaultAgentId ?? 'default-operator'}
+                    defaultAgentId={defaultAgentId}
+                    onSelectAgentId={onSelectAgentId}
+                    disabled={sending}
+                  />
+                ) : null}
+              </div>
               <Button
                 size="sm"
                 variant="primary"

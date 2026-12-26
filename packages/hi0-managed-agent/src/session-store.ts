@@ -68,6 +68,7 @@ import {
 } from './user-memory.js';
 
 export const DEFAULT_AGENT_BLUEPRINT_ID = 'default-operator';
+export const MAX_AGENT_SYSTEM_PROMPT_CHARS = 16_000;
 
 export interface AgentBlueprintRecord {
   id: string;
@@ -903,6 +904,35 @@ export class ManagedSessionStore {
     description: string;
     systemPrompt: string;
   }): AgentBlueprintRecord {
+    const id = input.id.trim();
+    if (!id) {
+      const err = new Error('Agent blueprint id is required.') as Error & { statusCode?: number };
+      err.statusCode = 400;
+      throw err;
+    }
+    const existing = this.getAgent(id);
+    if (existing?.isBuiltin || id === DEFAULT_AGENT_BLUEPRINT_ID) {
+      const err = new Error('Cannot modify the built-in default-operator blueprint.') as Error & {
+        statusCode?: number;
+      };
+      err.statusCode = 400;
+      throw err;
+    }
+    const name = input.name.trim();
+    if (!name) {
+      const err = new Error('Agent profile name is required.') as Error & { statusCode?: number };
+      err.statusCode = 400;
+      throw err;
+    }
+    const description = input.description.trim();
+    const systemPrompt = input.systemPrompt;
+    if (systemPrompt.length > MAX_AGENT_SYSTEM_PROMPT_CHARS) {
+      const err = new Error(
+        `System instructions exceed the maximum length of ${MAX_AGENT_SYSTEM_PROMPT_CHARS} characters.`,
+      ) as Error & { statusCode?: number };
+      err.statusCode = 400;
+      throw err;
+    }
     const now = Date.now();
     this.db
       .prepare(
@@ -914,8 +944,69 @@ export class ManagedSessionStore {
            system_prompt = excluded.system_prompt,
            updated_at = excluded.updated_at`,
       )
-      .run(input.id, input.name, input.description, input.systemPrompt, now, now);
-    return this.getAgent(input.id)!;
+      .run(id, name, description, systemPrompt, now, now);
+    return this.getAgent(id)!;
+  }
+
+  deleteAgent(id: string): boolean {
+    const trimmed = id.trim();
+    if (!trimmed || trimmed === DEFAULT_AGENT_BLUEPRINT_ID) {
+      const err = new Error('Cannot delete the built-in default-operator blueprint.') as Error & {
+        statusCode?: number;
+      };
+      err.statusCode = 400;
+      throw err;
+    }
+    const existing = this.getAgent(trimmed);
+    if (!existing) {
+      return false;
+    }
+    if (existing.isBuiltin) {
+      const err = new Error('Cannot delete a built-in agent blueprint.') as Error & {
+        statusCode?: number;
+      };
+      err.statusCode = 400;
+      throw err;
+    }
+    let deleted = false;
+    this.runInSavepoint(() => {
+      this.db
+        .prepare('UPDATE managed_sessions SET agent_id = ? WHERE agent_id = ?')
+        .run(DEFAULT_AGENT_BLUEPRINT_ID, trimmed);
+      if (this.getSetting('default_agent_id') === trimmed) {
+        this.setSetting('default_agent_id', null);
+      }
+      const res = this.db
+        .prepare('DELETE FROM agents WHERE id = ? AND is_builtin = 0')
+        .run(trimmed);
+      deleted = Number(res.changes ?? 0) > 0;
+    });
+    return deleted;
+  }
+
+  getDefaultAgentId(): string {
+    const stored = this.getSetting('default_agent_id')?.trim();
+    if (stored && this.getAgent(stored)) {
+      return stored;
+    }
+    return DEFAULT_AGENT_BLUEPRINT_ID;
+  }
+
+  setDefaultAgentId(id: string): string {
+    const trimmed = id.trim();
+    if (!trimmed || !this.getAgent(trimmed)) {
+      const err = new Error(`Unknown agent blueprint "${trimmed}"`) as Error & {
+        statusCode?: number;
+      };
+      err.statusCode = 404;
+      throw err;
+    }
+    if (trimmed === DEFAULT_AGENT_BLUEPRINT_ID) {
+      this.setSetting('default_agent_id', null);
+    } else {
+      this.setSetting('default_agent_id', trimmed);
+    }
+    return trimmed;
   }
 
   private getSetting(key: string): string | null {
@@ -2208,7 +2299,11 @@ export class ManagedSessionStore {
   }): ManagedSessionSummary {
     const publicCfg = this.getPublicConfig();
     const id = input?.id ?? createDurableSessionId();
-    const agentId = input?.agentId ?? DEFAULT_AGENT_BLUEPRINT_ID;
+    const requestedAgentId = input?.agentId?.trim();
+    const agentId =
+      requestedAgentId && this.getAgent(requestedAgentId)
+        ? requestedAgentId
+        : this.getDefaultAgentId();
     const provider = input?.provider ?? publicCfg.activeProvider;
     const model =
       input?.model ??

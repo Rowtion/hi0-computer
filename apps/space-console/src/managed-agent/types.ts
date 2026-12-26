@@ -5,6 +5,7 @@ import {
   isCustomRelayProviderId,
   normalizeRelayProtocol,
   slugifyRelayProfileId,
+  type ManagedAgentBlueprint,
   type ManagedAgentStatusResponse,
   type ManagedAuthKind,
   type ManagedBuiltinProviderId,
@@ -54,6 +55,7 @@ export {
 };
 
 export type {
+  ManagedAgentBlueprint,
   ManagedAgentStatusResponse,
   ManagedAuthKind,
   ManagedBuiltinProviderId,

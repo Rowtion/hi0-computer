@@ -269,5 +269,8 @@
   "errors.api.uninstallInProgress": "卸载正在进行中，请等待当前操作完成。",
   "errors.api.uninstallConfirmRequired": "请先确认卸载选项后再继续。",
   "errors.api.uninstallPartialFailure": "部分组件未能清理完成，请关闭相关应用后重试。",
-  "errors.api.uninstallFailed": "卸载未能完成，请重试。"
+  "errors.api.uninstallFailed": "卸载未能完成，请重试。",
+  "managed.profile.selectorAria": "选择智能体角色",
+  "managed.profile.defaultTag": "默认",
+  "managed.profile.manageLink": "管理角色与指令…"
 }

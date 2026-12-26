@@ -6,6 +6,7 @@ export const SETTINGS_ROUTES = [
   'general/maintenance',
   'appearance',
   'voice',
+  'instructions',
   'connectors',
   'agent',
   'mcp',

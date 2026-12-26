@@ -5,14 +5,17 @@ import { readdir, readFile, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { extname, join, posix, resolve } from 'node:path';
 import {
+  BUILTIN_DEFAULT_OPERATOR_BLUEPRINT,
   classifyRunningInputIntent,
   computeNextCronRunAt,
   createCoreSharedCapabilities,
   createDesktopCustomizationTools,
   createSandboxKernelTools,
+  DEFAULT_AGENT_BLUEPRINT_ID,
   DesktopCustomizationStore,
   estimateUsageCostUsd,
   forgetUserProfileFact,
+  type AgentBlueprintRecord,
   type DesktopCustomizationPatch,
   type DesktopCustomizationState,
   type ForgetUserProfileResult,
@@ -24,13 +27,18 @@ import {
   MANAGED_PROVIDER_PRESETS,
   ManagedStepScreenshotStore,
   maskSecretToken,
+  MAX_AGENT_SYSTEM_PROMPT_CHARS,
   MAX_IMAGE_FILE_BYTES,
+  MAX_USER_PROFILE_ENTRIES,
+  MAX_USER_PROFILE_FACT_CHARS,
   mergeTurnUsage,
   mintCustomProfileId,
   normalizeRelayProtocol,
   normalizeTimezone,
   normalizeTurnUsage,
+  readUserProfileEntries,
   rememberUserProfileFact,
+  resolveUserProfileFilePath,
   syncExternalModelCatalog,
   type FxAgentHostTool,
   type FxToolContext,
@@ -52,6 +60,7 @@ import {
 } from '@hi0/managed-agent';
 import type {
   HubServerEvent,
+  ManagedAgentBlueprint,
   ManagedAgentStatusResponse,
   ManagedAskResponse,
   ManagedCatalogResponse,
@@ -82,6 +91,7 @@ import type {
   ManagedTaskSchedule,
   ManagedToolTrace,
   ManagedTurnUsage,
+  ManagedUserProfileResponse,
   McpToolName,
   ToolResponse,
 } from '@hi0/protocol';
@@ -410,6 +420,18 @@ export interface ManagedAgentBackend {
     action: 'remember' | 'forget';
     fact: string;
   }): RememberUserProfileResult | ForgetUserProfileResult;
+  getUserProfile?(): ManagedUserProfileResponse;
+  listAgents?(): AgentBlueprintRecord[];
+  getAgent?(id?: string): AgentBlueprintRecord | null;
+  upsertAgent?(input: {
+    id: string;
+    name: string;
+    description: string;
+    systemPrompt: string;
+  }): AgentBlueprintRecord;
+  deleteAgent?(id: string): boolean;
+  getDefaultAgentId?(): string;
+  setDefaultAgentId?(id: string): string;
   listQueuedTasks?(options?: {
     statuses?: readonly ManagedQueuedTaskStatus[];
     limit?: number;
@@ -726,6 +748,18 @@ export interface ManagedAgentHost {
     action: 'remember' | 'forget';
     fact: string;
   }): RememberUserProfileResult | ForgetUserProfileResult;
+  getUserProfile(): ManagedUserProfileResponse;
+  listAgents(): ManagedAgentBlueprint[];
+  getAgent(id?: string): ManagedAgentBlueprint | null;
+  upsertAgent(input: {
+    id: string;
+    name: string;
+    description: string;
+    systemPrompt: string;
+  }): ManagedAgentBlueprint;
+  deleteAgent(id: string): boolean;
+  getDefaultAgentId(): string;
+  setDefaultAgentId(id: string): string;
   getQueueSnapshot(): ManagedQueueSnapshot;
   enqueueTask(input: ManagedTaskEnqueueInput): ManagedQueuedTask;
   updateQueuedTask(
@@ -942,6 +976,18 @@ function createDefaultInMemoryBackend(
   let activeSessionId: string | null = null;
 
   const sessions = new Map<string, InternalSessionRecord>();
+  const nowInit = Date.now();
+  const agents = new Map<string, AgentBlueprintRecord>([
+    [
+      DEFAULT_AGENT_BLUEPRINT_ID,
+      {
+        ...BUILTIN_DEFAULT_OPERATOR_BLUEPRINT,
+        createdAt: nowInit,
+        updatedAt: nowInit,
+      },
+    ],
+  ]);
+  let defaultAgentId = DEFAULT_AGENT_BLUEPRINT_ID;
   const activeTurns = new Map<string, ActiveTurnHandle>();
   const queuedTasks = new Map<string, ManagedQueuedTask>();
   const taskSchedules = new Map<string, ManagedTaskSchedule>();
@@ -1879,6 +1925,98 @@ function createDefaultInMemoryBackend(
       return { deleted, config: getPublicConfig() };
     },
     ...sharedProviderOps,
+    listAgents() {
+      return Array.from(agents.values()).sort((a, b) =>
+        a.isBuiltin === b.isBuiltin ? a.createdAt - b.createdAt : a.isBuiltin ? -1 : 1,
+      );
+    },
+    getAgent(id = DEFAULT_AGENT_BLUEPRINT_ID) {
+      return agents.get(id) ?? null;
+    },
+    upsertAgent(input) {
+      const id = input.id.trim();
+      if (!id) {
+        const err = new Error('Agent blueprint id is required.') as Error & { statusCode?: number };
+        err.statusCode = 400;
+        throw err;
+      }
+      const existing = agents.get(id);
+      if (existing?.isBuiltin || id === DEFAULT_AGENT_BLUEPRINT_ID) {
+        const err = new Error('Cannot modify the built-in default-operator blueprint.') as Error & {
+          statusCode?: number;
+        };
+        err.statusCode = 400;
+        throw err;
+      }
+      const name = input.name.trim();
+      if (!name) {
+        const err = new Error('Agent profile name is required.') as Error & { statusCode?: number };
+        err.statusCode = 400;
+        throw err;
+      }
+      if (input.systemPrompt.length > MAX_AGENT_SYSTEM_PROMPT_CHARS) {
+        const err = new Error(
+          `System instructions exceed the maximum length of ${MAX_AGENT_SYSTEM_PROMPT_CHARS} characters.`,
+        ) as Error & { statusCode?: number };
+        err.statusCode = 400;
+        throw err;
+      }
+      const now = Date.now();
+      const record: AgentBlueprintRecord = {
+        id,
+        name,
+        description: input.description.trim(),
+        systemPrompt: input.systemPrompt,
+        isBuiltin: false,
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now,
+      };
+      agents.set(id, record);
+      return record;
+    },
+    deleteAgent(id) {
+      const trimmed = id.trim();
+      if (!trimmed || trimmed === DEFAULT_AGENT_BLUEPRINT_ID) {
+        const err = new Error('Cannot delete the built-in default-operator blueprint.') as Error & {
+          statusCode?: number;
+        };
+        err.statusCode = 400;
+        throw err;
+      }
+      const existing = agents.get(trimmed);
+      if (!existing) return false;
+      if (existing.isBuiltin) {
+        const err = new Error('Cannot delete a built-in agent blueprint.') as Error & {
+          statusCode?: number;
+        };
+        err.statusCode = 400;
+        throw err;
+      }
+      for (const rec of sessions.values()) {
+        if (rec.agentId === trimmed) {
+          rec.agentId = DEFAULT_AGENT_BLUEPRINT_ID;
+        }
+      }
+      if (defaultAgentId === trimmed) {
+        defaultAgentId = DEFAULT_AGENT_BLUEPRINT_ID;
+      }
+      return agents.delete(trimmed);
+    },
+    getDefaultAgentId() {
+      return agents.has(defaultAgentId) ? defaultAgentId : DEFAULT_AGENT_BLUEPRINT_ID;
+    },
+    setDefaultAgentId(id) {
+      const trimmed = id.trim();
+      if (!trimmed || !agents.has(trimmed)) {
+        const err = new Error(`Unknown agent blueprint "${trimmed}"`) as Error & {
+          statusCode?: number;
+        };
+        err.statusCode = 404;
+        throw err;
+      }
+      defaultAgentId = trimmed;
+      return trimmed;
+    },
     listSessions(limit = 50) {
       const ordered = Array.from(sessions.values())
         .sort((a, b) => b.updatedAt - a.updatedAt)
@@ -1915,9 +2053,16 @@ function createDefaultInMemoryBackend(
         input.budget.maxSpendUsd > 0
           ? input.budget.maxSpendUsd
           : undefined;
+      const requestedAgentId = input?.agentId?.trim();
+      const resolvedAgentId =
+        requestedAgentId && agents.has(requestedAgentId)
+          ? requestedAgentId
+          : agents.has(defaultAgentId)
+            ? defaultAgentId
+            : DEFAULT_AGENT_ID;
       const rec: InternalSessionRecord = {
         id,
-        agentId: input?.agentId?.trim() || DEFAULT_AGENT_ID,
+        agentId: resolvedAgentId,
         title: scrubbedTitle || 'New Session',
         status: 'idle',
         provider,
@@ -4161,6 +4306,67 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       return input.action === 'forget'
         ? forgetUserProfileFact(privateDir, input.fact)
         : rememberUserProfileFact(privateDir, input.fact);
+    },
+    getUserProfile(): ManagedUserProfileResponse {
+      if (backend.getUserProfile) {
+        return backend.getUserProfile();
+      }
+      const privateDir = resolvePrivateHostDataDir();
+      const entries = privateDir ? readUserProfileEntries(privateDir) : [];
+      const path = privateDir ? resolveUserProfileFilePath(privateDir) : '';
+      return {
+        ok: true,
+        entries,
+        maxEntries: MAX_USER_PROFILE_ENTRIES,
+        maxFactChars: MAX_USER_PROFILE_FACT_CHARS,
+        path,
+      };
+    },
+    listAgents(): ManagedAgentBlueprint[] {
+      if (backend.listAgents) {
+        return backend.listAgents();
+      }
+      const now = Date.now();
+      return [{ ...BUILTIN_DEFAULT_OPERATOR_BLUEPRINT, createdAt: now, updatedAt: now }];
+    },
+    getAgent(id): ManagedAgentBlueprint | null {
+      if (backend.getAgent) {
+        return backend.getAgent(id);
+      }
+      if (!id || id === DEFAULT_AGENT_BLUEPRINT_ID) {
+        const now = Date.now();
+        return { ...BUILTIN_DEFAULT_OPERATOR_BLUEPRINT, createdAt: now, updatedAt: now };
+      }
+      return null;
+    },
+    upsertAgent(input): ManagedAgentBlueprint {
+      if (!backend.upsertAgent) {
+        const err = new Error('Agent blueprints are not supported by this backend.') as Error & {
+          statusCode?: number;
+        };
+        err.statusCode = 501;
+        throw err;
+      }
+      return backend.upsertAgent(input);
+    },
+    deleteAgent(id): boolean {
+      if (!backend.deleteAgent) {
+        const err = new Error('Agent blueprints are not supported by this backend.') as Error & {
+          statusCode?: number;
+        };
+        err.statusCode = 501;
+        throw err;
+      }
+      return backend.deleteAgent(id);
+    },
+    getDefaultAgentId(): string {
+      return backend.getDefaultAgentId?.() ?? DEFAULT_AGENT_BLUEPRINT_ID;
+    },
+    setDefaultAgentId(id): string {
+      if (!backend.setDefaultAgentId) {
+        return DEFAULT_AGENT_BLUEPRINT_ID;
+      }
+      return backend.setDefaultAgentId(id);
     },
     getQueueSnapshot(): ManagedQueueSnapshot {
       return {
