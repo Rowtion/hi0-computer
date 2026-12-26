@@ -3140,7 +3140,7 @@ Exec={plain_bin} --foo %U
         FakeAcc, make_atspi = self._make_atspi_stubs()
         fake_acc_base: Any = FakeAcc
 
-        class InstrumentedAcc(fake_acc_base):  # type: ignore[valid-type, misc]
+        class InstrumentedAcc(fake_acc_base):
             def __init__(
                 self, counter: dict[str, int], *args, delay_sec: float = 0.0, **kwargs
             ):
@@ -3527,7 +3527,7 @@ Exec={plain_bin} --foo %U
         FakeAcc, make_atspi = self._make_atspi_stubs()
         fake_acc_base: Any = FakeAcc
 
-        class CountingAcc(fake_acc_base):  # type: ignore[valid-type, misc]
+        class CountingAcc(fake_acc_base):
             def __init__(self, counter: dict[str, int], *args, **kwargs):
                 super().__init__(*args, **kwargs)
                 self._counter = counter
