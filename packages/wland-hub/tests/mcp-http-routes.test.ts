@@ -986,7 +986,7 @@ test('POST /mcp initialize always generates a fresh server-side Mcp-Session-Id a
   }
 });
 
-test('MCP HTTP initialize and static resource discovery never block on vm.status(), use cached status hints when warm, and keep live vm.status() for resources/read', async () => {
+test('MCP HTTP initialize, static resource discovery, and warm resources/read never block on vm.status(), with cold-cache fallback for resources/read', async () => {
   let liveStatusCalls = 0;
   let cachedStatus: VmStatus | null = null;
   let releaseDelayedStatus = () => {};
@@ -1162,9 +1162,9 @@ test('MCP HTTP initialize and static resource discovery never block on vm.status
     });
     assert.equal(liveStatusCalls, 0, 'Static resource discovery must not call vm.status()');
 
-    // 4. resources/read for hi0://space/overview still queries live vm.status()
-    shouldDelayStatus = false;
-    const readRes = await fetch(`${baseUrl}/mcp`, {
+    // 4. Warm cache: resources/read for hi0://space/overview serves cached status without awaiting vm.status()
+    const warmReadStart = Date.now();
+    const warmReadRes = await fetch(`${baseUrl}/mcp`, {
       method: 'POST',
       headers: { ...authHeaders, 'Mcp-Session-Id': sid },
       body: JSON.stringify({
@@ -1174,23 +1174,67 @@ test('MCP HTTP initialize and static resource discovery never block on vm.status
         params: { uri: 'hi0://space/overview' },
       }),
     });
-    assert.equal(readRes.status, 200);
-    assert.equal(liveStatusCalls, 1, 'resources/read for hi0://space/overview must query live vm.status()');
-    const readJson = (await readRes.json()) as {
+    const warmReadElapsedMs = Date.now() - warmReadStart;
+    assert.equal(warmReadRes.status, 200);
+    assert.ok(
+      warmReadElapsedMs < 500,
+      `Warm resources/read must return immediately, took ${warmReadElapsedMs}ms`,
+    );
+    assert.equal(
+      liveStatusCalls,
+      0,
+      'Warm resources/read for hi0://space/overview must not block on live vm.status()',
+    );
+    const warmReadJson = (await warmReadRes.json()) as {
       result: { contents: Array<{ uri: string; text: string }> };
     };
-    const overview = JSON.parse(readJson.result.contents[0]?.text ?? '{}') as {
+    const warmOverview = JSON.parse(warmReadJson.result.contents[0]?.text ?? '{}') as {
       vmRunning: boolean;
       waylandReady: boolean;
       resources?: { cpuCores?: number; memoryTotalMb?: number; diskFreeGb?: number };
       installedApps?: Array<{ id: string }>;
     };
-    assert.equal(overview.vmRunning, true);
-    assert.equal(overview.waylandReady, true);
-    assert.equal(overview.resources?.cpuCores, 4);
-    assert.equal(overview.resources?.memoryTotalMb, 4096);
-    assert.equal(overview.resources?.diskFreeGb, 42);
-    assert.ok(overview.installedApps?.some((a) => a.id === 'chromium'));
+    assert.equal(warmOverview.vmRunning, true);
+    assert.equal(warmOverview.waylandReady, true);
+    assert.equal(warmOverview.resources?.cpuCores, 4);
+    assert.equal(warmOverview.resources?.memoryTotalMb, 4096);
+    assert.equal(warmOverview.resources?.diskFreeGb, 42);
+    assert.ok(warmOverview.installedApps?.some((a) => a.id === 'chromium'));
+
+    // 5. Cold cache: resources/read for hi0://space/overview falls back to live vm.status()
+    cachedStatus = null;
+    shouldDelayStatus = false;
+    const coldReadRes = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Mcp-Session-Id': sid },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 6,
+        method: 'resources/read',
+        params: { uri: 'hi0://space/overview' },
+      }),
+    });
+    assert.equal(coldReadRes.status, 200);
+    assert.equal(
+      liveStatusCalls,
+      1,
+      'Cold resources/read for hi0://space/overview must fall back to live vm.status()',
+    );
+    const coldReadJson = (await coldReadRes.json()) as {
+      result: { contents: Array<{ uri: string; text: string }> };
+    };
+    const coldOverview = JSON.parse(coldReadJson.result.contents[0]?.text ?? '{}') as {
+      vmRunning: boolean;
+      waylandReady: boolean;
+      resources?: { cpuCores?: number; memoryTotalMb?: number; diskFreeGb?: number };
+      installedApps?: Array<{ id: string }>;
+    };
+    assert.equal(coldOverview.vmRunning, true);
+    assert.equal(coldOverview.waylandReady, true);
+    assert.equal(coldOverview.resources?.cpuCores, 4);
+    assert.equal(coldOverview.resources?.memoryTotalMb, 4096);
+    assert.equal(coldOverview.resources?.diskFreeGb, 42);
+    assert.ok(coldOverview.installedApps?.some((a) => a.id === 'chromium'));
   } finally {
     releaseDelayedStatus();
     server.closeAllConnections?.();

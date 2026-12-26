@@ -3788,7 +3788,11 @@ export async function createHubServer(options: HubServerOptions = {}) {
       }
       const userId =
         typeof req.headers['x-hi0-user'] === 'string' ? req.headers['x-hi0-user'].trim() : undefined;
-      const vmSt = options.vm ? await options.vm.status().catch(() => null) : null;
+      const vmSt = options.vm
+        ? (options.vm.getCachedStatus?.() ??
+            options.vm.peekCachedStatus?.() ??
+            (await options.vm.status().catch(() => null)))
+        : null;
       const resolvedUser = userId ? osUsers.get(userId) : null;
       const snap = arbiter.getSnapshot();
       const result = readUnifiedMcpResource(uri, {

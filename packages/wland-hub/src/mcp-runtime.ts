@@ -2157,10 +2157,8 @@ export function createMcpRuntime(options: {
           listCdpTargets().catch(() => []),
           getCachedAtspiApps(),
           options.listDevPorts ? options.listDevPorts().catch(() => []) : Promise.resolve([]),
+          shadow ? shadow.ensureConnected().catch(() => null) : Promise.resolve(null),
         ]);
-        if (shadow) {
-          await shadow.ensureConnected().catch(() => null);
-        }
         const liveWindows = shadow?.windows() ?? [];
         const hasCdpTargets = targets.length > 0;
         const atspiNames = new Set(atspiApps.map((a) => a.name.toLowerCase()));
