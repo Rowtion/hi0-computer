@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import fs, { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { PassThrough, Writable } from 'node:stream';
 import test from 'node:test';
 import { gunzipSync, gzipSync, zstdCompressSync, zstdDecompressSync } from 'node:zlib';
 import { DockerVmDriver } from '../src/docker-vm-driver.js';
@@ -1305,6 +1307,161 @@ test('AppleContainerVmDriver streams gunzipped .tar.gz via stdin without creatin
     await appleDriver.loadImageArchive(plainTarPath);
     assert.deepEqual(execCalls.at(-1), ['image', 'load', '-i', plainTarPath]);
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('AppleContainerVmDriver.loadImageArchive handles async spawn ENOENT without unhandledRejection and tears down streams', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-apple-spawn-enoent-'));
+  const unhandledRejections: unknown[] = [];
+  const onUnhandledRejection = (reason: unknown) => {
+    unhandledRejections.push(reason);
+  };
+  process.on('unhandledRejection', onUnhandledRejection);
+
+  try {
+    const gzPath = join(dir, 'hi0-runtime-v1-arm64.tar.gz');
+    const rawTar = Buffer.from('fake-apple-oci-tar-payload-'.repeat(4096), 'utf8');
+    writeFileSync(gzPath, gzipSync(rawTar));
+
+    const spawnErr = Object.assign(new Error('spawn container ENOENT'), {
+      code: 'ENOENT',
+      errno: -2,
+      syscall: 'spawn container',
+      path: 'container',
+    });
+
+    const captured: { stdin: Writable | null } = { stdin: null };
+    const appleDriver = new AppleContainerVmDriver({
+      baseDataDir: join(dir, 'data'),
+      guestArch: 'arm64',
+      spawnContainer: () => {
+        const fakeChild = new EventEmitter() as EventEmitter & {
+          stdin: Writable;
+          stdout: PassThrough;
+          stderr: PassThrough;
+          exitCode: number | null;
+          signalCode: NodeJS.Signals | null;
+          killed: boolean;
+          pid: number | undefined;
+          kill: () => boolean;
+        };
+        let scheduledError = false;
+        fakeChild.stdin = new Writable({
+          write(_chunk, _encoding, callback) {
+            if (!scheduledError) {
+              scheduledError = true;
+              // Emit async ENOENT while pipeline is actively waiting on stdin backpressure
+              setTimeout(() => {
+                fakeChild.emit('error', spawnErr);
+              }, 10);
+            }
+            // Intentionally hold callback so pipeline stays active until aborted by child 'error'
+            void callback;
+          },
+        });
+        captured.stdin = fakeChild.stdin;
+        fakeChild.stdout = new PassThrough();
+        fakeChild.stderr = new PassThrough();
+        fakeChild.exitCode = null;
+        fakeChild.signalCode = null;
+        fakeChild.killed = false;
+        fakeChild.pid = undefined;
+        fakeChild.kill = () => {
+          fakeChild.killed = true;
+          return true;
+        };
+        return fakeChild as unknown as ChildProcess;
+      },
+    });
+
+    await assert.rejects(
+      () => appleDriver.loadImageArchive(gzPath),
+      (err: unknown) => {
+        assert.equal(err, spawnErr);
+        return true;
+      },
+    );
+
+    // Yield a macrotask so any deferred unhandledRejection would fire before asserting
+    await new Promise((resolveTick) => setTimeout(resolveTick, 20));
+    assert.equal(unhandledRejections.length, 0, 'must not emit process unhandledRejection');
+    assert.equal(captured.stdin?.destroyed, true, 'pipeline must destroy child.stdin on early spawn error');
+  } finally {
+    process.off('unhandledRejection', onUnhandledRejection);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('AppleContainerVmDriver.loadImageArchive preserves AbortError when caller signal aborts mid-stream', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-apple-abort-'));
+  const unhandledRejections: unknown[] = [];
+  const onUnhandledRejection = (reason: unknown) => {
+    unhandledRejections.push(reason);
+  };
+  process.on('unhandledRejection', onUnhandledRejection);
+
+  try {
+    const gzPath = join(dir, 'hi0-runtime-v1-arm64.tar.gz');
+    const rawTar = Buffer.from('fake-apple-oci-tar-payload-'.repeat(4096), 'utf8');
+    writeFileSync(gzPath, gzipSync(rawTar));
+
+    const ac = new AbortController();
+    const appleDriver = new AppleContainerVmDriver({
+      baseDataDir: join(dir, 'data'),
+      guestArch: 'arm64',
+      spawnContainer: () => {
+        const fakeChild = new EventEmitter() as EventEmitter & {
+          stdin: Writable;
+          stdout: PassThrough;
+          stderr: PassThrough;
+          exitCode: number | null;
+          signalCode: NodeJS.Signals | null;
+          killed: boolean;
+          pid: number | undefined;
+          kill: () => boolean;
+        };
+        let aborted = false;
+        fakeChild.stdin = new Writable({
+          write(_chunk, _encoding, callback) {
+            if (!aborted) {
+              aborted = true;
+              setTimeout(() => ac.abort(), 10);
+            }
+            void callback;
+          },
+        });
+        fakeChild.stdout = new PassThrough();
+        fakeChild.stderr = new PassThrough();
+        fakeChild.exitCode = null;
+        fakeChild.signalCode = null;
+        fakeChild.killed = false;
+        fakeChild.pid = undefined;
+        fakeChild.kill = () => {
+          if (!fakeChild.killed) {
+            fakeChild.killed = true;
+            fakeChild.signalCode = 'SIGTERM';
+            setImmediate(() => fakeChild.emit('close', null, 'SIGTERM'));
+          }
+          return true;
+        };
+        return fakeChild as unknown as ChildProcess;
+      },
+    });
+
+    await assert.rejects(
+      () => appleDriver.loadImageArchive(gzPath, ac.signal),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.equal(err.name, 'AbortError');
+        return true;
+      },
+    );
+
+    await new Promise((resolveTick) => setTimeout(resolveTick, 20));
+    assert.equal(unhandledRejections.length, 0, 'must not emit process unhandledRejection on caller abort');
+  } finally {
+    process.off('unhandledRejection', onUnhandledRejection);
     rmSync(dir, { recursive: true, force: true });
   }
 });
