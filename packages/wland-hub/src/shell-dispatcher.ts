@@ -1,5 +1,5 @@
-import { spawn, type ChildProcess } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
+import { PersistentGuestSupervisor } from './guest-supervisor.js';
 import { trimIncompleteUtf8Tail } from './platform.js';
 import type { GuestExecSpec, ShellExecResult } from './vm-driver.js';
 
@@ -11,26 +11,7 @@ export const SHELL_EXIT_PREFIX = '__HI0_SH_EXIT__ ';
 const DEFAULT_IDLE_TIMEOUT_MS = 30 * 60_000;
 const DEFAULT_BOOT_TIMEOUT_MS = 12_000;
 const DEFAULT_PROXY_ENV_PATH = '/run/hi0-proxy.env';
-const MAX_LINE_BUF_CHARS = 4 * 1024 * 1024;
 const STDIN_CHUNK_BYTES = 64 * 1024;
-
-interface RefableHandle {
-  ref?: () => void;
-  unref?: () => void;
-}
-
-const activeShellDispatchers = new Set<ShellDispatcher>();
-let shellExitHookRegistered = false;
-
-function registerShellDispatcherExitHook(): void {
-  if (shellExitHookRegistered) return;
-  shellExitHookRegistered = true;
-  process.once('exit', () => {
-    for (const disp of Array.from(activeShellDispatchers)) {
-      disp.close();
-    }
-  });
-}
 
 export interface ShellDispatcherOptions {
   /** Idle inactivity timeout before reaping the persistent supervisor (default: 30 minutes). */
@@ -431,46 +412,6 @@ if __name__ == "__main__":
     main()
 `;
 
-function killSupervisorHard(child: ChildProcess): void {
-  if (child.stdin && !child.stdin.destroyed && child.stdin.writable) {
-    try {
-      child.stdin.write(`${JSON.stringify({ type: 'shutdown' })}\n`);
-    } catch {
-      // Ignore broken pipe
-    }
-  }
-  try {
-    child.stdin?.end();
-  } catch {
-    // Ignore
-  }
-  setTimeout(() => {
-    try {
-      if (child.exitCode === null && child.signalCode === null) {
-        if (process.platform === 'win32' && child.pid) {
-          spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
-            stdio: 'ignore',
-            windowsHide: true,
-          }).unref();
-        } else {
-          child.kill('SIGTERM');
-        }
-      }
-    } catch {
-      // Ignore
-    }
-  }, 150).unref();
-  setTimeout(() => {
-    try {
-      if (child.exitCode === null && child.signalCode === null) {
-        child.kill('SIGKILL');
-      }
-    } catch {
-      // Ignore
-    }
-  }, 650).unref();
-}
-
 interface ShellRunState {
   runId: string;
   cwd: string;
@@ -501,128 +442,65 @@ interface ShellRunState {
  * group for every shell command.
  */
 export class ShellDispatcher {
-  private readonly buildSpawnSpec: (runnerPyCode: string) => GuestExecSpec;
   private readonly idleTimeoutMs: number;
-  private readonly bootTimeoutMs: number;
-  private readonly proxyEnvPath: string;
-  private readonly onFailure?: (reason: string) => void;
-
-  private child: ChildProcess | null = null;
-  private readyPromise: Promise<void> | null = null;
-  private resolveReady: (() => void) | null = null;
-  private rejectReady: ((err: Error) => void) | null = null;
-  private lineBuf = '';
-  private discardingOversizedLine = false;
-  private stdoutDecoder = new StringDecoder('utf8');
-  private stderrDecoder = new StringDecoder('utf8');
-  private idleTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly supervisor: PersistentGuestSupervisor;
   private runs = new Map<string, ShellRunState>();
   private nextRunSeq = 0;
-  private spawnCount = 0;
   private execCount = 0;
-  private closed = false;
 
   constructor(
     buildSpawnSpec: (runnerPyCode: string) => GuestExecSpec,
     opts?: ShellDispatcherOptions,
   ) {
-    this.buildSpawnSpec = buildSpawnSpec;
     this.idleTimeoutMs = opts?.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
-    this.bootTimeoutMs = opts?.bootTimeoutMs ?? DEFAULT_BOOT_TIMEOUT_MS;
-    this.proxyEnvPath = opts?.proxyEnvPath ?? DEFAULT_PROXY_ENV_PATH;
-    this.onFailure = opts?.onFailure;
+    const proxyEnvPath = opts?.proxyEnvPath ?? DEFAULT_PROXY_ENV_PATH;
+    this.supervisor = new PersistentGuestSupervisor({
+      name: 'Shell dispatcher',
+      subsystem: 'shell-dispatcher',
+      readyPrefix: SHELL_READY_PREFIX,
+      idleTimeoutMs: this.idleTimeoutMs,
+      bootTimeoutMs: opts?.bootTimeoutMs ?? DEFAULT_BOOT_TIMEOUT_MS,
+      buildSpawnSpec: () => buildSpawnSpec(SHELL_DISPATCHER_PY),
+      createInitPayload: () => ({
+        type: 'init',
+        proxyEnvPath,
+      }),
+      createBootError: (message) => new ShellDispatcherBootError(message),
+      hasActiveRuns: () => this.runs.size > 0,
+      onFramedLine: (line) => this.handleFramedLine(line),
+      onStderrText: (text) => {
+        if (this.runs.size === 1) {
+          const onlyRun = this.runs.values().next().value;
+          if (onlyRun && !onlyRun.settled) {
+            this.appendRunBytes(onlyRun, 'stderr', Buffer.from(text, 'utf8'));
+          }
+        }
+      },
+      onTeardown: (reason) => {
+        for (const run of Array.from(this.runs.values())) {
+          run.finish(null, reason);
+        }
+        this.runs.clear();
+      },
+      onFailure: opts?.onFailure,
+    });
   }
 
   stats(): ShellDispatcherStats {
+    const sup = this.supervisor.stats();
     return {
-      spawns: this.spawnCount,
+      spawns: sup.spawns,
       executions: this.execCount,
-      alive: this.child !== null && this.child.exitCode === null && this.child.signalCode === null,
+      alive: sup.alive,
     };
   }
 
-  private clearIdleTimer(): void {
-    if (this.idleTimer) {
-      clearTimeout(this.idleTimer);
-      this.idleTimer = null;
-    }
-  }
-
-  private syncChildRef(): void {
-    const child = this.child;
-    if (!child) return;
-    if (this.runs.size > 0) {
-      child.ref();
-      (child.stdin as unknown as RefableHandle | null)?.ref?.();
-      (child.stdout as unknown as RefableHandle | null)?.ref?.();
-      (child.stderr as unknown as RefableHandle | null)?.ref?.();
-    } else {
-      child.unref();
-      (child.stdin as unknown as RefableHandle | null)?.unref?.();
-      (child.stdout as unknown as RefableHandle | null)?.unref?.();
-      (child.stderr as unknown as RefableHandle | null)?.unref?.();
-    }
-  }
-
-  private scheduleIdleReap(): void {
-    this.clearIdleTimer();
-    this.syncChildRef();
-    if (this.closed || this.runs.size > 0 || !this.child || this.idleTimeoutMs <= 0) return;
-    this.idleTimer = setTimeout(() => {
-      if (this.runs.size === 0) {
-        this.teardownChild('Idle timeout reached', false);
-      }
-    }, this.idleTimeoutMs);
-    this.idleTimer.unref();
-  }
-
-  private writeStdin(payload: Record<string, unknown>): boolean {
-    if (!this.child || !this.child.stdin || this.child.stdin.destroyed || !this.child.stdin.writable) {
-      return false;
-    }
-    try {
-      this.child.stdin.write(`${JSON.stringify(payload)}\n`);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  private teardownChild(reason: string, isFailure: boolean): void {
-    this.clearIdleTimer();
-    const child = this.child;
-    this.child = null;
-    this.lineBuf = '';
-    this.discardingOversizedLine = false;
-    const rej = this.rejectReady;
-    this.readyPromise = null;
-    this.resolveReady = null;
-    this.rejectReady = null;
-    if (rej) {
-      rej(new ShellDispatcherBootError(reason));
-    }
-    for (const run of Array.from(this.runs.values())) {
-      run.finish(null, reason);
-    }
-    this.runs.clear();
-    if (isFailure) {
-      this.onFailure?.(reason);
-    }
-    if (child) {
-      killSupervisorHard(child);
-    }
-    if (!this.child) {
-      activeShellDispatchers.delete(this);
-    }
-  }
-
   reset(): void {
-    this.teardownChild('Shell dispatcher reset', false);
+    this.supervisor.reset();
   }
 
   close(): void {
-    this.closed = true;
-    this.teardownChild('Shell dispatcher closed', false);
+    this.supervisor.close();
   }
 
   private appendRunBytes(run: ShellRunState, stream: 'stdout' | 'stderr', buf: Buffer): void {
@@ -666,51 +544,7 @@ export class ShellDispatcher {
     }
   }
 
-  private consumeStdoutText(text: string): void {
-    let incoming = text;
-    while (incoming.length > 0) {
-      if (this.discardingOversizedLine) {
-        const nl = incoming.indexOf('\n');
-        if (nl === -1) {
-          return;
-        }
-        this.discardingOversizedLine = false;
-        incoming = incoming.slice(nl + 1);
-        continue;
-      }
-
-      const nl = incoming.indexOf('\n');
-      if (nl !== -1) {
-        if (this.lineBuf.length + nl > MAX_LINE_BUF_CHARS) {
-          this.lineBuf = '';
-          incoming = incoming.slice(nl + 1);
-          continue;
-        }
-        const line = (this.lineBuf + incoming.slice(0, nl)).replace(/\r$/, '');
-        this.lineBuf = '';
-        this.handleFramedLine(line);
-        incoming = incoming.slice(nl + 1);
-        continue;
-      }
-
-      this.lineBuf += incoming;
-      incoming = '';
-      if (this.lineBuf.length > MAX_LINE_BUF_CHARS) {
-        this.lineBuf = '';
-        this.discardingOversizedLine = true;
-      }
-    }
-  }
-
   private handleFramedLine(line: string): void {
-    if (line.startsWith(SHELL_READY_PREFIX)) {
-      const res = this.resolveReady;
-      this.resolveReady = null;
-      this.rejectReady = null;
-      res?.();
-      return;
-    }
-
     if (line.startsWith(SHELL_STDOUT_PREFIX)) {
       try {
         const obj = JSON.parse(line.slice(SHELL_STDOUT_PREFIX.length)) as {
@@ -760,7 +594,7 @@ export class ShellDispatcher {
   }
 
   private abortRun(run: ShellRunState): void {
-    this.writeStdin({ type: 'abort', runId: run.runId });
+    this.supervisor.writeStdin({ type: 'abort', runId: run.runId });
     if (!run.abortFallbackTimer) {
       run.abortFallbackTimer = setTimeout(() => {
         if (!run.settled) {
@@ -777,141 +611,19 @@ export class ShellDispatcher {
    * warmup never crashes the hub.
    */
   async warmup(): Promise<void> {
-    if (this.closed) return;
-    try {
-      await this.ensureReady();
-      if (!this.closed && this.runs.size === 0) {
-        this.scheduleIdleReap();
-      }
-    } catch {
-      // Non-fatal: next execute() will retry ensureReady() on demand
-    }
-  }
-
-  private async ensureReady(): Promise<void> {
-    if (this.closed) {
-      throw new ShellDispatcherBootError('Shell dispatcher is closed');
-    }
-    if (this.child && this.child.exitCode === null && this.child.signalCode === null && this.readyPromise) {
-      return this.readyPromise;
-    }
-
-    const spec = this.buildSpawnSpec(SHELL_DISPATCHER_PY);
-    this.lineBuf = '';
-    this.discardingOversizedLine = false;
-    this.stdoutDecoder = new StringDecoder('utf8');
-    this.stderrDecoder = new StringDecoder('utf8');
-
-    const child = spawn(spec.command, spec.args, {
-      env: spec.env ?? process.env,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-    });
-    child.stdin?.on('error', () => {
-      // Ignore async EPIPE on broken supervisor stdin
-    });
-    this.child = child;
-    this.spawnCount += 1;
-    registerShellDispatcherExitHook();
-    activeShellDispatchers.add(this);
-    this.syncChildRef();
-
-    const readyPromise = new Promise<void>((resolve, reject) => {
-      const bootTimer = setTimeout(() => {
-        if (this.rejectReady) {
-          this.teardownChild('Shell dispatcher timed out during startup', true);
-        }
-      }, this.bootTimeoutMs);
-      bootTimer.unref();
-
-      this.resolveReady = () => {
-        clearTimeout(bootTimer);
-        resolve();
-      };
-      this.rejectReady = (err: Error) => {
-        clearTimeout(bootTimer);
-        reject(err);
-      };
-    });
-    this.readyPromise = readyPromise;
-
-    child.stdout?.on('data', (chunk: Buffer) => {
-      if (this.child !== child) return;
-      const decoded = this.stdoutDecoder.write(chunk);
-      if (decoded) {
-        this.consumeStdoutText(decoded);
-      }
-    });
-
-    child.stderr?.on('data', (chunk: Buffer) => {
-      if (this.child !== child) return;
-      const text = this.stderrDecoder.write(chunk);
-      if (!text) return;
-      if (this.runs.size === 1) {
-        const onlyRun = this.runs.values().next().value;
-        if (onlyRun && !onlyRun.settled) {
-          this.appendRunBytes(onlyRun, 'stderr', Buffer.from(text, 'utf8'));
-        }
-      }
-    });
-
-    child.on('error', (err) => {
-      if (this.child !== child) return;
-      this.teardownChild(`Shell dispatcher error: ${err.message}`, true);
-    });
-
-    child.on('close', (code) => {
-      if (this.child !== child) return;
-      const rem = this.stdoutDecoder.end();
-      if (rem) {
-        this.consumeStdoutText(rem);
-      }
-      if (!this.discardingOversizedLine && this.lineBuf.trim()) {
-        this.handleFramedLine(this.lineBuf.trim());
-      }
-      this.lineBuf = '';
-      this.discardingOversizedLine = false;
-      this.child = null;
-      this.clearIdleTimer();
-      const rej = this.rejectReady;
-      this.readyPromise = null;
-      this.resolveReady = null;
-      this.rejectReady = null;
-
-      const reason = `Shell dispatcher exited unexpectedly (code ${code ?? 'null'})`;
-      if (rej) {
-        rej(new ShellDispatcherBootError(reason));
-      }
-      for (const run of Array.from(this.runs.values())) {
-        run.finish(null, reason);
-      }
-      this.runs.clear();
-      if (!this.closed) {
-        this.onFailure?.(reason);
-      }
-    });
-
-    const sent = this.writeStdin({
-      type: 'init',
-      proxyEnvPath: this.proxyEnvPath,
-    });
-    if (!sent) {
-      this.teardownChild('Failed to initialize shell dispatcher stdin', true);
-    }
-
-    return readyPromise;
+    await this.supervisor.warmup();
   }
 
   private sendStdinPayload(runId: string, stdin: string | Buffer): void {
     const buf = Buffer.isBuffer(stdin) ? stdin : Buffer.from(String(stdin), 'utf8');
     if (buf.length === 0) {
-      this.writeStdin({ type: 'stdin', runId, eof: true });
+      this.supervisor.writeStdin({ type: 'stdin', runId, eof: true });
       return;
     }
     for (let offset = 0; offset < buf.length; offset += STDIN_CHUNK_BYTES) {
       const slice = buf.subarray(offset, Math.min(buf.length, offset + STDIN_CHUNK_BYTES));
       const isLast = offset + STDIN_CHUNK_BYTES >= buf.length;
-      const ok = this.writeStdin({
+      const ok = this.supervisor.writeStdin({
         type: 'stdin',
         runId,
         dataB64: slice.toString('base64'),
@@ -933,9 +645,9 @@ export class ShellDispatcher {
     }
 
     this.execCount += 1;
-    this.clearIdleTimer();
+    this.supervisor.clearIdleTimer();
 
-    await this.ensureReady();
+    await this.supervisor.ensureReady();
 
     const runId = `sh_${++this.nextRunSeq}`;
     const hasStdin = options.stdin !== undefined;
@@ -994,7 +706,7 @@ export class ShellDispatcher {
             options.signal.removeEventListener('abort', run.onAbort);
           }
           this.runs.delete(runId);
-          this.scheduleIdleReap();
+          this.supervisor.scheduleIdleReap();
 
           const { stdout, stderr } = decodeCollected(run);
           const resolvedExitCode = run.cancelled
@@ -1035,7 +747,7 @@ export class ShellDispatcher {
       }
 
       this.runs.set(runId, run);
-      this.syncChildRef();
+      this.supervisor.syncChildRef();
       const dispatchPayload = {
         type: 'run',
         runId,
@@ -1043,17 +755,18 @@ export class ShellDispatcher {
         cwd: options.cwd,
         hasStdin,
       };
-      let sent = this.writeStdin(dispatchPayload);
+      let sent = this.supervisor.writeStdin(dispatchPayload);
       if (!sent) {
         // Channel died right before dispatch: respawn once and retry sending this run.
         this.runs.delete(runId);
-        this.teardownChild('Shell dispatcher stdin closed before dispatch', true);
-        void this.ensureReady()
+        this.supervisor.teardown('Shell dispatcher stdin closed before dispatch', true);
+        void this.supervisor
+          .ensureReady()
           .then(() => {
             if (run.settled) return;
             this.runs.set(runId, run);
-            this.syncChildRef();
-            sent = this.writeStdin(dispatchPayload);
+            this.supervisor.syncChildRef();
+            sent = this.supervisor.writeStdin(dispatchPayload);
             if (!sent) {
               run.finish(null, 'Failed to dispatch shell command after respawn');
               return;
