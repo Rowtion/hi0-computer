@@ -615,6 +615,7 @@ export const ActivitySidebar = memo(function ActivitySidebar({
   const toggleBtnRef = useRef<HTMLButtonElement | null>(null);
   const hydratedSessionsRef = useRef<Set<string>>(new Set());
   const lastFocusSeqRef = useRef<number | null>(requestedFocus?.seq ?? null);
+  const suppressMenuCloseFocusRef = useRef(false);
 
   const [view, setView] = useState<ActivitySidebarView>(() =>
     initialView.kind === 'task-detail' ? { kind: 'home' } : initialView,
@@ -1230,11 +1231,20 @@ export const ActivitySidebar = memo(function ActivitySidebar({
                   align="end"
                   sideOffset={6}
                   collisionPadding={12}
+                  onCloseAutoFocus={(e) => {
+                    if (suppressMenuCloseFocusRef.current) {
+                      suppressMenuCloseFocusRef.current = false;
+                      e.preventDefault();
+                    }
+                  }}
                 >
                   <DropdownMenu.Item
                     className="hi0-m3-menu__item"
                     data-action="ask-about-task"
-                    onSelect={() => onAskAboutTask(card)}
+                    onSelect={() => {
+                      suppressMenuCloseFocusRef.current = true;
+                      onAskAboutTask(card);
+                    }}
                   >
                     <CornerUpLeft size={16} strokeWidth={1.9} aria-hidden="true" />
                     <span>{t('activitySidebar.askAboutTask')}</span>
