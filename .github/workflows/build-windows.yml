@@ -410,8 +410,10 @@ jobs:
           name: hi0-runtime-linux-amd64-release-assets
           path: release-assets
 
-      - name: Verify SHA-256 checksums against manifest.json
+      - name: Verify SHA-256 checksums and sidecars against manifest.json
+        shell: bash
         run: |
+          set -euo pipefail
           python3 - <<'PY'
           import hashlib, json, os
 
@@ -444,13 +446,42 @@ jobs:
               assert actual_sha == expected_sha, (
                   f"SHA-256 mismatch for {filename}: expected {expected_sha}, got {actual_sha}"
               )
+
+              sidecar_path = os.path.join(asset_dir, f"{filename}.sha256")
+              assert os.path.isfile(sidecar_path), f"missing sidecar file {sidecar_path}"
+              with open(sidecar_path, "r", encoding="utf-8") as sf:
+                  sidecar_lines = sf.read().strip().splitlines()
+              assert len(sidecar_lines) == 1, (
+                  f"expected single line in {sidecar_path}, got {len(sidecar_lines)}"
+              )
+              parts = sidecar_lines[0].split()
+              assert len(parts) == 2, (
+                  f"unexpected sidecar format in {sidecar_path}: {sidecar_lines[0]!r}"
+              )
+              sidecar_sha, sidecar_name = parts
+              assert sidecar_name == filename, (
+                  f"sidecar filename mismatch in {sidecar_path}: {sidecar_name!r} != {filename!r}"
+              )
+              assert sidecar_sha == expected_sha, (
+                  f"sidecar SHA-256 mismatch against manifest.json for {filename}: "
+                  f"sidecar={sidecar_sha} != manifest={expected_sha}"
+              )
+              assert sidecar_sha == actual_sha, (
+                  f"sidecar SHA-256 mismatch against archive for {filename}: "
+                  f"sidecar={sidecar_sha} != archive={actual_sha}"
+              )
+
               expected_size = entry.get("sizeBytes")
-              if expected_size is not None:
-                  actual_size = os.path.getsize(file_path)
-                  assert actual_size == expected_size, (
-                      f"Size mismatch for {filename}: expected {expected_size}, got {actual_size}"
-                  )
-              print(f"Verified {filename} ({platform_key}): sha256={actual_sha}")
+              assert (
+                  isinstance(expected_size, int)
+                  and not isinstance(expected_size, bool)
+                  and expected_size > 0
+              ), f"missing or invalid sizeBytes for {platform_key}: {expected_size!r}"
+              actual_size = os.path.getsize(file_path)
+              assert actual_size == expected_size, (
+                  f"Size mismatch for {filename}: expected {expected_size}, got {actual_size}"
+              )
+              print(f"Verified {filename} and sidecar ({platform_key}): sha256={actual_sha} size={actual_size}")
           PY
 
       - name: Attest Linux amd64 runtime build provenance
@@ -461,17 +492,186 @@ jobs:
             release-assets/hi0-runtime-v1-amd64-rootfs.tar.gz
             release-assets/hi0-runtime-v1-amd64.vhdx.gz
 
-      - name: Publish amd64 runtime mirror to GitHub Release
+      - name: Publish and reconcile amd64 runtime mirror on GitHub Release
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release upload runtime-v1-amd64 \
+          set -euo pipefail
+          RELEASE_TAG="runtime-v1-amd64"
+          EXPECTED_ASSETS=(
+            "hi0-runtime-v1-amd64.vhdx.gz"
+            "hi0-runtime-v1-amd64.vhdx.gz.sha256"
+            "hi0-runtime-v1-amd64-rootfs.tar.gz"
+            "hi0-runtime-v1-amd64-rootfs.tar.gz.sha256"
+            "hi0-runtime-v1-amd64.tar.gz"
+            "hi0-runtime-v1-amd64.tar.gz.sha256"
+            "manifest.json"
+          )
+
+          UPLOAD_PATHS=()
+          for asset in "${EXPECTED_ASSETS[@]}"; do
+            UPLOAD_PATHS+=("release-assets/${asset}")
+          done
+
+          if ! gh release view "$RELEASE_TAG" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "Creating GitHub Release ${RELEASE_TAG}..."
+            gh release create "$RELEASE_TAG" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
+              --title "Hi0 Runtime v1 (linux/amd64)" \
+              --notes "Rolling linux/amd64 runtime archives and manifest."
+          fi
+
+          gh release upload "$RELEASE_TAG" \
             --repo "${GITHUB_REPOSITORY}" \
-            release-assets/hi0-runtime-v1-amd64.vhdx.gz \
-            release-assets/hi0-runtime-v1-amd64.vhdx.gz.sha256 \
-            release-assets/hi0-runtime-v1-amd64-rootfs.tar.gz \
-            release-assets/hi0-runtime-v1-amd64-rootfs.tar.gz.sha256 \
-            release-assets/hi0-runtime-v1-amd64.tar.gz \
-            release-assets/hi0-runtime-v1-amd64.tar.gz.sha256 \
-            release-assets/manifest.json \
+            "${UPLOAD_PATHS[@]}" \
             --clobber
+
+          LIVE_ASSETS_JSON="$(gh release view "$RELEASE_TAG" --repo "${GITHUB_REPOSITORY}" --json assets)"
+          STALE_ASSETS=()
+          while IFS= read -r asset_name; do
+            if [[ -n "$asset_name" ]]; then
+              STALE_ASSETS+=("$asset_name")
+            fi
+          done < <(
+            LIVE_ASSETS_JSON="$LIVE_ASSETS_JSON" python3 - "${EXPECTED_ASSETS[@]}" <<'PY'
+          import json, os, sys
+
+          expected = set(sys.argv[1:])
+          data = json.loads(os.environ["LIVE_ASSETS_JSON"])
+          for asset in data.get("assets") or []:
+              name = asset.get("name")
+              if isinstance(name, str) and name not in expected:
+                  print(name)
+          PY
+          )
+
+          if (( ${#STALE_ASSETS[@]} > 0 )); then
+            for stale_asset in "${STALE_ASSETS[@]}"; do
+              echo "Pruning unlisted release asset: ${stale_asset}"
+              gh release delete-asset "$RELEASE_TAG" "$stale_asset" \
+                --repo "${GITHUB_REPOSITORY}" \
+                --yes
+            done
+          else
+            echo "No unlisted release assets to prune on ${RELEASE_TAG}"
+          fi
+
+      - name: Verify published runtime-v1-amd64 release assets and sidecars
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          RELEASE_TAG="runtime-v1-amd64"
+          VERIFY_DIR="$(mktemp -d)"
+          trap 'rm -rf "$VERIFY_DIR"' EXIT
+
+          gh release download "$RELEASE_TAG" \
+            --repo "${GITHUB_REPOSITORY}" \
+            -p "manifest.json" \
+            -p "hi0-runtime-v1-amd64.tar.gz.sha256" \
+            -p "hi0-runtime-v1-amd64-rootfs.tar.gz.sha256" \
+            -p "hi0-runtime-v1-amd64.vhdx.gz.sha256" \
+            -D "$VERIFY_DIR" \
+            --clobber
+
+          LIVE_RELEASE_JSON="$(gh release view "$RELEASE_TAG" --repo "${GITHUB_REPOSITORY}" --json assets)"
+
+          LIVE_RELEASE_JSON="$LIVE_RELEASE_JSON" VERIFY_DIR="$VERIFY_DIR" LOCAL_DIR="release-assets" python3 - <<'PY'
+          import json, os
+
+          verify_dir = os.environ["VERIFY_DIR"]
+          local_dir = os.environ["LOCAL_DIR"]
+          live_release = json.loads(os.environ["LIVE_RELEASE_JSON"])
+
+          expected_archives = {
+              "linux/amd64:oci": "hi0-runtime-v1-amd64.tar.gz",
+              "linux/amd64:wsl-rootfs": "hi0-runtime-v1-amd64-rootfs.tar.gz",
+              "linux/amd64:wsl-vhdx": "hi0-runtime-v1-amd64.vhdx.gz",
+          }
+          expected_asset_names = {
+              "manifest.json",
+              *expected_archives.values(),
+              *(f"{name}.sha256" for name in expected_archives.values()),
+          }
+
+          live_assets = live_release.get("assets") or []
+          live_asset_by_name = {}
+          for asset in live_assets:
+              name = asset.get("name")
+              assert isinstance(name, str) and name, f"invalid live asset entry: {asset!r}"
+              assert name not in live_asset_by_name, f"duplicate live asset name: {name}"
+              live_asset_by_name[name] = asset
+
+          extra_assets = sorted(set(live_asset_by_name) - expected_asset_names)
+          missing_assets = sorted(expected_asset_names - set(live_asset_by_name))
+          assert not extra_assets and not missing_assets, (
+              f"live release asset set mismatch: extra={extra_assets}, missing={missing_assets}"
+          )
+
+          with open(os.path.join(local_dir, "manifest.json"), "r", encoding="utf-8") as f:
+              local_manifest = json.load(f)
+          with open(os.path.join(verify_dir, "manifest.json"), "r", encoding="utf-8") as f:
+              live_manifest = json.load(f)
+
+          local_platforms = local_manifest.get("platforms") or {}
+          live_platforms = live_manifest.get("platforms") or {}
+
+          for platform_key, filename in expected_archives.items():
+              local_entry = local_platforms.get(platform_key)
+              live_entry = live_platforms.get(platform_key)
+              assert isinstance(local_entry, dict), f"missing {platform_key} in local manifest.json"
+              assert isinstance(live_entry, dict), f"missing {platform_key} in live manifest.json"
+
+              local_sha = local_entry.get("sha256")
+              live_sha = live_entry.get("sha256")
+              assert isinstance(local_sha, str) and len(local_sha) == 64, (
+                  f"invalid local sha256 for {platform_key}"
+              )
+              assert live_sha == local_sha, (
+                  f"live manifest digest mismatch for {filename} ({platform_key}): "
+                  f"live={live_sha} != local={local_sha}"
+              )
+
+              sidecar_path = os.path.join(verify_dir, f"{filename}.sha256")
+              assert os.path.isfile(sidecar_path), f"missing downloaded live sidecar {sidecar_path}"
+              with open(sidecar_path, "r", encoding="utf-8") as sf:
+                  sidecar_lines = sf.read().strip().splitlines()
+              assert len(sidecar_lines) == 1, (
+                  f"expected single line in live sidecar {sidecar_path}, got {len(sidecar_lines)}"
+              )
+              parts = sidecar_lines[0].split()
+              assert len(parts) == 2, (
+                  f"unexpected live sidecar format in {sidecar_path}: {sidecar_lines[0]!r}"
+              )
+              sidecar_sha, sidecar_name = parts
+              assert sidecar_name == filename, (
+                  f"live sidecar filename mismatch in {sidecar_path}: {sidecar_name!r} != {filename!r}"
+              )
+              assert sidecar_sha == live_sha, (
+                  f"live sidecar mismatch against live manifest.json for {filename}: "
+                  f"sidecar={sidecar_sha} != manifest={live_sha}"
+              )
+              assert sidecar_sha == local_sha, (
+                  f"live sidecar mismatch against local build digest for {filename}: "
+                  f"sidecar={sidecar_sha} != local={local_sha}"
+              )
+
+              manifest_size = live_entry.get("sizeBytes")
+              assert (
+                  isinstance(manifest_size, int)
+                  and not isinstance(manifest_size, bool)
+                  and manifest_size > 0
+              ), f"missing or invalid sizeBytes in live manifest.json for {platform_key}: {manifest_size!r}"
+              live_asset_size = live_asset_by_name[filename].get("size")
+              assert live_asset_size == manifest_size, (
+                  f"live release asset size mismatch for {filename}: "
+                  f"release_size={live_asset_size} != manifest_sizeBytes={manifest_size}"
+              )
+              print(
+                  f"Verified live release asset {filename} ({platform_key}): "
+                  f"sha256={sidecar_sha} size={live_asset_size}"
+              )
+          PY
