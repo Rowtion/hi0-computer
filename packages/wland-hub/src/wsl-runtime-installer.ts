@@ -1,4 +1,4 @@
-import { rmSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { downloadVerifiedFile } from './download-manager.js';
 import {
@@ -10,6 +10,13 @@ import {
 
 export const WSL2_MODERN_MSI_VERSION = '2.7.14.0';
 export const WSL2_MODERN_MSI_FILENAME = `wsl-${WSL2_MODERN_MSI_VERSION}-x64.msi`;
+
+const RETRYABLE_CLEANUP_ERROR_CODES = new Set(['EBUSY', 'EPERM']);
+const DEFAULT_MSI_CLEANUP_RETRY_DELAYS_MS = [100, 200, 300, 300, 300, 300] as const;
+
+const defaultRemoveMsiFile = async (targetPath: string): Promise<void> => {
+  await rm(targetPath, { force: true });
+};
 
 const ALLOWED_WSL_DOWNLOAD_HOSTS = new Set([
   'dl.hi0.app',
@@ -73,6 +80,8 @@ export interface WslRuntimeInstallerOptions {
   expectedSizeBytes?: number;
   fetchFn?: typeof fetch;
   installMsiFn: (msiPath: string) => Promise<WslMsiInstallResult>;
+  removeFileFn?: (targetPath: string) => Promise<void> | void;
+  cleanupRetryDelaysMs?: readonly number[];
   stallTimeoutMs?: number;
   minParallelBytes?: number;
   chunkSizeBytes?: number;
@@ -89,6 +98,8 @@ export class WslRuntimeInstaller {
   private readonly expectedSizeBytes: number;
   private readonly fetchFn: typeof fetch;
   private readonly installMsiFn: (msiPath: string) => Promise<WslMsiInstallResult>;
+  private readonly removeFileFn: (targetPath: string) => Promise<void> | void;
+  private readonly cleanupRetryDelaysMs: readonly number[];
   private readonly stallTimeoutMs: number;
   private readonly minParallelBytes: number;
   private readonly chunkSizeBytes: number;
@@ -106,6 +117,10 @@ export class WslRuntimeInstaller {
     this.expectedSizeBytes = options.expectedSizeBytes ?? WSL2_MODERN_MSI_SIZE_BYTES;
     this.fetchFn = options.fetchFn ?? fetch;
     this.installMsiFn = options.installMsiFn;
+    this.removeFileFn = options.removeFileFn ?? defaultRemoveMsiFile;
+    this.cleanupRetryDelaysMs = options.cleanupRetryDelaysMs
+      ? [...options.cleanupRetryDelaysMs]
+      : DEFAULT_MSI_CLEANUP_RETRY_DELAYS_MS;
     this.stallTimeoutMs = options.stallTimeoutMs ?? 30_000;
     this.minParallelBytes = options.minParallelBytes ?? 16 * 1024 * 1024;
     this.chunkSizeBytes = options.chunkSizeBytes ?? 8 * 1024 * 1024;
@@ -225,13 +240,13 @@ export class WslRuntimeInstaller {
     });
     const res = await this.installMsiFn(msiPath);
     if (res.ok) {
-      rmSync(msiPath, { force: true });
       this.update({
         phase: res.needsReboot ? 'needs_reboot' : 'done',
         msiPath: null,
         needsReboot: Boolean(res.needsReboot),
         error: null,
       });
+      await this.removeMsiBestEffort(msiPath);
       return this.getSnapshot();
     }
     this.update({
@@ -241,5 +256,25 @@ export class WslRuntimeInstaller {
       error: res.output || 'WSL 2 installation failed',
     });
     return this.getSnapshot();
+  }
+
+  private async removeMsiBestEffort(msiPath: string): Promise<void> {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        await this.removeFileFn(msiPath);
+        return;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | null)?.code;
+        if (
+          !code ||
+          !RETRYABLE_CLEANUP_ERROR_CODES.has(code) ||
+          attempt >= this.cleanupRetryDelaysMs.length
+        ) {
+          return;
+        }
+        const delayMs = Math.max(0, this.cleanupRetryDelaysMs[attempt] ?? 0);
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+    }
   }
 }
