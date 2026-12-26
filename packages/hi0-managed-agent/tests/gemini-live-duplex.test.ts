@@ -5102,4 +5102,317 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       process.off('uncaughtException', onUncaught);
     }
   });
+
+  const trackAbortListeners = (ac: AbortController) => {
+    let added = 0;
+    let removed = 0;
+    const origAdd = ac.signal.addEventListener.bind(ac.signal);
+    const origRemove = ac.signal.removeEventListener.bind(ac.signal);
+    ac.signal.addEventListener = ((...args: Parameters<AbortSignal['addEventListener']>) => {
+      if (args[0] === 'abort') added += 1;
+      return origAdd(...args);
+    }) as typeof ac.signal.addEventListener;
+    ac.signal.removeEventListener = ((...args: Parameters<AbortSignal['removeEventListener']>) => {
+      if (args[0] === 'abort') removed += 1;
+      return origRemove(...args);
+    }) as typeof ac.signal.removeEventListener;
+    return {
+      get added() {
+        return added;
+      },
+      get removed() {
+        return removed;
+      },
+    };
+  };
+
+  it('attach() transitions to closed and cleans up abort listener, audio queue, and voice switch when resolveCredentials rejects', async () => {
+    const ac = new AbortController();
+    const abortTracker = trackAbortListeners(ac);
+
+    let rejectCreds!: (err: Error) => void;
+    const credsPromise = new Promise<{ apiKey: string }>((_, reject) => {
+      rejectCreds = reject;
+    });
+
+    const transport = new GeminiLiveDuplexTransport({
+      preferredMode: 'interactions_live',
+      resolveCredentials: () => credsPromise,
+    });
+    cleanups.push(() => transport.detach());
+
+    const attachPromise = transport.attach(
+      { sessionId: 'msess_creds_reject', signal: ac.signal },
+      () => ({ sessionId: 'msess_creds_reject', isRunning: false, recentMessages: [] }),
+    );
+
+    assert.equal(transport.state, 'connecting');
+    transport.sendAudioFrame({ pcm16: new Uint8Array(320), sampleRateHz: 16000, channels: 1, timestamp: Date.now() });
+    assert.equal(await transport.switchVoice('Puck'), true);
+
+    rejectCreds(new Error('credential_store_unavailable'));
+    await assert.rejects(attachPromise, /credential_store_unavailable/);
+
+    assert.equal(transport.state, 'closed');
+    assert.equal(abortTracker.added, 1);
+    assert.equal(abortTracker.removed, 1);
+
+    const internal = transport as unknown as {
+      preConnectAudioQueue: unknown[];
+      pendingVoiceSwitch: unknown;
+    };
+    assert.equal(internal.preConnectAudioQueue.length, 0);
+    assert.equal(internal.pendingVoiceSwitch, null);
+
+    // Subsequent audio frames and voice switches must not buffer or queue on a dead transport
+    transport.sendAudioFrame({ pcm16: new Uint8Array(320), sampleRateHz: 16000, channels: 1, timestamp: Date.now() });
+    assert.equal(internal.preConnectAudioQueue.length, 0);
+    assert.equal(await transport.switchVoice('Aoede'), false);
+    assert.equal(internal.pendingVoiceSwitch, null);
+
+    ac.abort();
+  });
+
+  it('attach() cleans up abort listener and queued state when resolveCredentials returns an empty API key', async () => {
+    const ac = new AbortController();
+    const abortTracker = trackAbortListeners(ac);
+
+    let resolveCreds!: (creds: { apiKey: string }) => void;
+    const credsPromise = new Promise<{ apiKey: string }>((resolve) => {
+      resolveCreds = resolve;
+    });
+
+    const transport = new GeminiLiveDuplexTransport({
+      preferredMode: 'interactions_live',
+      resolveCredentials: () => credsPromise,
+    });
+    cleanups.push(() => transport.detach());
+
+    const attachPromise = transport.attach(
+      { sessionId: 'msess_empty_key', signal: ac.signal },
+      () => ({ sessionId: 'msess_empty_key', isRunning: false, recentMessages: [] }),
+    );
+
+    transport.sendAudioFrame({ pcm16: new Uint8Array(320), sampleRateHz: 16000, channels: 1, timestamp: Date.now() });
+    assert.equal(await transport.switchVoice('Puck'), true);
+
+    resolveCreds({ apiKey: '   ' });
+    await assert.rejects(attachPromise, /Google Gemini API key is not configured/);
+
+    assert.equal(transport.state, 'closed');
+    assert.equal(abortTracker.added, 1);
+    assert.equal(abortTracker.removed, 1);
+
+    const internal = transport as unknown as {
+      preConnectAudioQueue: unknown[];
+      pendingVoiceSwitch: unknown;
+    };
+    assert.equal(internal.preConnectAudioQueue.length, 0);
+    assert.equal(internal.pendingVoiceSwitch, null);
+    assert.equal(await transport.switchVoice('Aoede'), false);
+  });
+
+  it('attach() cleans up abort listener and queued state when all connection candidates are exhausted', async () => {
+    const ac = new AbortController();
+    const abortTracker = trackAbortListeners(ac);
+
+    const events: ManagedDuplexAudioEvent[] = [];
+    const transport = new GeminiLiveDuplexTransport({
+      preferredMode: 'interactions_live',
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyCandidateExhausted_01',
+        baseUrl: 'https://mock.local/v1beta',
+      }),
+      createWebSocket: () => {
+        const listeners = new Map<string, Set<(ev: unknown) => void>>();
+        const emit = (type: string, ev: unknown) => {
+          for (const fn of [...(listeners.get(type) ?? [])]) {
+            fn(ev);
+          }
+        };
+        const sock = {
+          readyState: 0,
+          binaryType: 'arraybuffer',
+          addEventListener(type: 'open' | 'message' | 'close' | 'error', fn: (ev: unknown) => void) {
+            if (!listeners.has(type)) listeners.set(type, new Set());
+            listeners.get(type)!.add(fn);
+          },
+          removeEventListener(type: 'open' | 'message' | 'close' | 'error', fn: (ev: unknown) => void) {
+            listeners.get(type)?.delete(fn);
+          },
+          send() {
+            // no-op
+          },
+          close() {
+            sock.readyState = 3;
+          },
+        };
+        queueMicrotask(() => {
+          sock.readyState = 3;
+          emit('close', { code: 1008, reason: 'policy violation' });
+        });
+        return sock;
+      },
+    });
+    cleanups.push(() => transport.detach());
+    transport.subscribe((ev) => events.push(ev));
+
+    const attachPromise = transport.attach(
+      { sessionId: 'msess_exhausted', signal: ac.signal },
+      () => ({ sessionId: 'msess_exhausted', isRunning: false, recentMessages: [] }),
+    );
+    transport.sendAudioFrame({ pcm16: new Uint8Array(320), sampleRateHz: 16000, channels: 1, timestamp: Date.now() });
+    assert.equal(await transport.switchVoice('Puck'), true);
+
+    await assert.rejects(attachPromise);
+
+    assert.equal(transport.state, 'closed');
+    assert.equal(abortTracker.added, 1);
+    assert.equal(abortTracker.removed, 1);
+
+    const internal = transport as unknown as {
+      preConnectAudioQueue: unknown[];
+      pendingVoiceSwitch: unknown;
+    };
+    assert.equal(internal.preConnectAudioQueue.length, 0);
+    assert.equal(internal.pendingVoiceSwitch, null);
+
+    const errEvents = events.filter((e) => e.type === 'audio.error');
+    assert.equal(errEvents.length, 1);
+    assert.equal(errEvents[0]!.sessionId, 'msess_exhausted');
+    assert.equal(await transport.switchVoice('Aoede'), false);
+  });
+
+  it('transitionToClosed() on terminal upstream close cancels in-flight tool calls, removes abort listener, scrubs close reason, and stays idempotent with detach()', async () => {
+    const ac = new AbortController();
+    const abortTracker = trackAbortListeners(ac);
+
+    let peerRef: MockWsPeer | null = null;
+    let releaseTool!: () => void;
+    const toolGate = new Promise<void>((resolve) => {
+      releaseTool = resolve;
+    });
+
+    const server = await startMockWsServer((peer, hooks) => {
+      peerRef = peer;
+      hooks.onJson((msg) => {
+        if ('setup' in msg) {
+          peer.sendJson({ setupComplete: {} });
+        }
+      });
+    });
+    cleanups.push(() => server.close());
+
+    const secretApiKey = 'AIzaSyTerminalCloseSecret_99';
+    const events: ManagedDuplexAudioEvent[] = [];
+    const toolTelemetries: GeminiLiveToolCallTelemetry[] = [];
+
+    const transport = new GeminiLiveDuplexTransport({
+      model: 'models/gemini-4-live',
+      resolveCredentials: () => ({
+        apiKey: secretApiKey,
+        baseUrl: server.baseUrl,
+      }),
+      onToolCall: (t) => toolTelemetries.push(t),
+      workerBridge: {
+        dispatchOrSteer: async () => {
+          await toolGate;
+          return {
+            accepted: true,
+            sessionId: 'msess_terminal_close',
+            action: 'dispatched',
+            status: 'running',
+          };
+        },
+        stopWorker: async () => ({
+          stopped: true,
+          sessionId: 'msess_terminal_close',
+          status: 'cancelled',
+        }),
+      },
+    });
+    cleanups.push(() => transport.detach());
+    transport.subscribe((ev) => events.push(ev));
+
+    await transport.attach(
+      { sessionId: 'msess_terminal_close', signal: ac.signal },
+      () => ({ sessionId: 'msess_terminal_close', isRunning: false, recentMessages: [] }),
+    );
+    assert.equal(abortTracker.added, 1);
+
+    const activePeer = peerRef as MockWsPeer | null;
+    assert.ok(activePeer);
+
+    // Populate Bidi transcript buffer and start an in-flight tool call
+    activePeer.sendJson({
+      serverContent: {
+        inputTranscription: { text: 'working on it' },
+      },
+    });
+    activePeer.sendJson({
+      toolCall: {
+        functionCalls: [
+          {
+            id: 'call_terminal_close_1',
+            name: 'dispatch_or_steer_worker',
+            args: { instruction: 'long-running-task' },
+          },
+        ],
+      },
+    });
+
+    await waitForCondition(
+      () => toolTelemetries.some((t) => t.callId === 'call_terminal_close_1' && t.status === 'started'),
+      1000,
+      'in-flight tool call started',
+    );
+
+    // Non-retryable close code (1008) triggers transitionToClosed()
+    activePeer.close(1008, `policy violation for ${secretApiKey}`);
+
+    await waitForCondition(
+      () => transport.state === 'closed',
+      1000,
+      'transport transitioned to closed after terminal upstream close',
+    );
+
+    assert.equal(abortTracker.removed, 1);
+    const closedEvents = events.filter((e) => e.type === 'audio.closed');
+    assert.equal(closedEvents.length, 1);
+    assert.equal(closedEvents[0]!.sessionId, 'msess_terminal_close');
+    assert.equal(closedEvents[0]!.closeKind, 'abnormal');
+    assert.equal(closedEvents[0]!.code, 1008);
+    assert.ok(
+      !(closedEvents[0]!.reason ?? '').includes(secretApiKey),
+      'close reason must scrub API key',
+    );
+
+    const internal = transport as unknown as {
+      activeToolCalls: Map<string, unknown>;
+      bidiUserTranscriptBuf: string;
+      bidiModelTranscriptBuf: string;
+      transcripts: Map<string, unknown>;
+      pendingVoiceSwitch: unknown;
+    };
+    assert.equal(internal.activeToolCalls.size, 0);
+    assert.equal(internal.bidiUserTranscriptBuf, '');
+    assert.equal(internal.bidiModelTranscriptBuf, '');
+    assert.equal(internal.transcripts.size, 0);
+    assert.equal(internal.pendingVoiceSwitch, null);
+
+    // Resolving the in-flight tool call after terminal close must not emit completion telemetry
+    releaseTool();
+    await new Promise((r) => setTimeout(r, 50));
+    assert.deepEqual(
+      toolTelemetries.map((t) => t.status),
+      ['started'],
+    );
+
+    // Explicit detach() after transitionToClosed() must be idempotent with no duplicate audio.closed
+    await transport.detach();
+    assert.equal(
+      events.filter((e) => e.type === 'audio.closed').length,
+      1,
+    );
+  });
 });

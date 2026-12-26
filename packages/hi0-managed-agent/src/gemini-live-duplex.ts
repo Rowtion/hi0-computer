@@ -1826,6 +1826,13 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     this.currentOutputSampleRateHz =
       options.outputSampleRateHz ?? GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ;
 
+    const cleanupFailedAttach = () => {
+      this.teardownSessionState();
+      if (!this.isTearingDown()) {
+        this.lifecycleState = 'closed';
+      }
+    };
+
     if (options.signal) {
       const onAbort = () => {
         void this.detach();
@@ -1834,14 +1841,20 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       this.abortCleanup = () => options.signal?.removeEventListener('abort', onAbort);
     }
 
-    const creds = await this.options.resolveCredentials(options.sessionId);
+    let creds: GeminiLiveDuplexCredentials;
+    try {
+      creds = await this.options.resolveCredentials(options.sessionId);
+    } catch (err) {
+      cleanupFailedAttach();
+      throw err;
+    }
     if (this.isTearingDown() || options.signal?.aborted) {
-      this.clearPreConnectAudioQueue();
+      cleanupFailedAttach();
       throw new Error('Live Duplex Voice attach cancelled.');
     }
     const apiKey = creds.apiKey?.trim() ?? '';
     if (!apiKey) {
-      this.lifecycleState = 'closed';
+      cleanupFailedAttach();
       throw new Error('Google Gemini API key is not configured on the host.');
     }
     this.activeCreds = { ...creds, apiKey };
@@ -1854,7 +1867,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       this.buildConnectionCandidates(this.activeCreds);
 
     if (this.isTearingDown() || options.signal?.aborted) {
-      this.clearPreConnectAudioQueue();
+      cleanupFailedAttach();
       throw new Error('Live Duplex Voice attach cancelled.');
     }
 
@@ -1870,7 +1883,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
         });
       } catch (err) {
         if (this.isTearingDown() || options.signal?.aborted) {
-          this.clearPreConnectAudioQueue();
+          cleanupFailedAttach();
           throw new Error('Live Duplex Voice attach cancelled.');
         }
         verifiedCandidateCache.delete(cacheKey);
@@ -1892,7 +1905,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
             );
           } catch (fallbackErr) {
             if (this.isTearingDown() || options.signal?.aborted) {
-              this.clearPreConnectAudioQueue();
+              cleanupFailedAttach();
               throw new Error('Live Duplex Voice attach cancelled.');
             }
             errors.push(
@@ -1912,7 +1925,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
         });
       } catch (err) {
         if (this.isTearingDown() || options.signal?.aborted) {
-          this.clearPreConnectAudioQueue();
+          cleanupFailedAttach();
           throw new Error('Live Duplex Voice attach cancelled.');
         }
         errors.push(
@@ -1940,14 +1953,12 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       return;
     }
 
-    this.clearPreConnectAudioQueue();
-    if (!this.isTearingDown()) {
-      this.lifecycleState = 'closed';
-    }
+    const failedSessionId = this.attachedOptions?.sessionId ?? options.sessionId;
+    cleanupFailedAttach();
     const combinedError = errors.join(' | ') || 'Failed to connect Gemini Live Duplex transport.';
     this.emit({
       type: 'audio.error',
-      sessionId: this.attachedOptions?.sessionId ?? options.sessionId,
+      sessionId: failedSessionId,
       error: combinedError,
       timestamp: Date.now(),
     });
@@ -4134,12 +4145,34 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     });
   }
 
+  private teardownSessionState(): void {
+    const abortCleanup = this.abortCleanup;
+    this.abortCleanup = null;
+    abortCleanup?.();
+    this.pendingVoiceSwitch = null;
+    this.clearPreConnectAudioQueue();
+    for (const active of this.activeToolCalls.values()) {
+      active.cancelled = true;
+      active.abort.abort();
+    }
+    this.activeToolCalls.clear();
+    this.transcripts.clear();
+    this.bidiUserTranscriptBuf = '';
+    this.bidiUserTurnDone = false;
+    this.bidiModelTranscriptBuf = '';
+    this.bidiModelQueryId = '';
+    this.activeVisualOutput = null;
+    this.attachedOptions = null;
+    this.snapshotGetter = null;
+  }
+
   private transitionToClosed(
     reason: string,
     closeKind: ManagedDuplexAudioCloseKind,
     code?: number,
   ): void {
     const prevSessionId = this.attachedOptions?.sessionId ?? '';
+    const prevApiKey = this.activeCreds?.apiKey;
     this.cancelPendingReconnectTimer();
     const abortHandshake = this.activeHandshakeAbort;
     this.activeHandshakeAbort = null;
@@ -4148,9 +4181,9 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     this.activeWebRtcAbortController?.abort();
     this.activeWebRtcAbortController = null;
     this.cleanupSocketOnly();
-    this.clearPreConnectAudioQueue();
     this.clearPendingWebRtcAnnounce();
     this.externalEventSender = null;
+    this.teardownSessionState();
     this.lifecycleState = 'closed';
 
     if (!this.closedEventEmitted && prevSessionId) {
@@ -4158,7 +4191,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       this.emit({
         type: 'audio.closed',
         sessionId: prevSessionId,
-        reason: scrubSecretText(reason, this.activeCreds?.apiKey),
+        reason: scrubSecretText(reason, prevApiKey),
         closeKind,
         ...(code !== undefined ? { code } : {}),
         timestamp: Date.now(),
@@ -4436,7 +4469,6 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     this.abortActiveProbes();
     this.activeWebRtcAbortController?.abort();
     this.activeWebRtcAbortController = null;
-    this.pendingVoiceSwitch = null;
     this.clearPendingWebRtcAnnounce();
     if (this.externalEventSender) {
       try {
@@ -4447,26 +4479,9 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       this.externalEventSender = null;
     }
     this.activeTransportKind = 'websocket';
-    if (this.abortCleanup) {
-      this.abortCleanup();
-      this.abortCleanup = null;
-    }
     this.abortActiveProbes();
     this.cleanupSocketOnly();
-    for (const active of this.activeToolCalls.values()) {
-      active.cancelled = true;
-      active.abort.abort();
-    }
-    this.activeToolCalls.clear();
-    this.clearPreConnectAudioQueue();
-    this.transcripts.clear();
-    this.bidiUserTranscriptBuf = '';
-    this.bidiUserTurnDone = false;
-    this.bidiModelTranscriptBuf = '';
-    this.bidiModelQueryId = '';
-    this.activeVisualOutput = null;
-    this.attachedOptions = null;
-    this.snapshotGetter = null;
+    this.teardownSessionState();
     this.lifecycleState = 'closed';
     if (
       (prevState === 'connected' || prevState === 'reconnecting') &&
