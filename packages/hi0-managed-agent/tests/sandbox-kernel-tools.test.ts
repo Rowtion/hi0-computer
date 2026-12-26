@@ -8,6 +8,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import fsPromises from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
@@ -971,5 +972,101 @@ describe('sandbox-kernel-tools (6 fx coding primitives + strict security jail)',
     const escapeRes = await tools.read_file!.execute({ path: 'outside_link.txt' }, ctx);
     assert.equal(isErrorResult(escapeRes), true);
     assert.match(asText(escapeRes), /SANDBOX_SYMLINK_ESCAPED/);
+  });
+
+  it('skips per-directory fsPromises.realpath on regular subdirectories in glob_files and grep_files', async (t) => {
+    const ws = makeTempDir('walk-skip-realpath');
+    const outside = makeTempDir('walk-skip-realpath-outside');
+    writeFileSync(join(outside, 'secret.ts'), 'export const secret = "OUTSIDE_SECRET";\n', 'utf8');
+
+    // Create 20+ nested regular subdirectories
+    const subdirs: string[] = [];
+    for (let i = 0; i < 4; i += 1) {
+      for (let j = 0; j < 5; j += 1) {
+        const dir = join(ws, `pkg_${i}`, `nested_${j}`, 'leaf');
+        mkdirSync(dir, { recursive: true });
+        subdirs.push(join(ws, `pkg_${i}`), join(ws, `pkg_${i}`, `nested_${j}`), dir);
+        writeFileSync(
+          join(dir, 'mod.ts'),
+          `export const marker = "REGULAR_DIR_MARKER_${i}_${j}";\n`,
+          'utf8',
+        );
+      }
+    }
+
+    const tools = getToolMap(
+      createSandboxKernelTools({
+        checkControlGate: () => 'AGENT_CONTROL',
+        getWorkspaceRoot: () => ws,
+      }),
+    );
+    const ctx = makeToolContext();
+    const realWs = await fsPromises.realpath(ws);
+
+    const realpathSpy = t.mock.method(fsPromises, 'realpath');
+
+    const assertNoSubdirRealpathCalls = (label: string) => {
+      const calledPaths = realpathSpy.mock.calls.map((c) => String(c.arguments[0]));
+      for (const called of calledPaths) {
+        const isRoot = called === ws || called === realWs;
+        assert.equal(
+          isRoot,
+          true,
+          `${label}: unexpected fsPromises.realpath call on non-root path "${called}"`,
+        );
+      }
+      assert.ok(
+        calledPaths.length <= 4,
+        `${label}: expected constant root-only realpath calls, got ${calledPaths.length}`,
+      );
+    };
+
+    // 1. glob_files over nested regular directories must not call realpath per subdirectory
+    const globRes = asText(await tools.glob_files!.execute({ pattern: '**/*.ts', mode: 'count' }, ctx));
+    assert.match(globRes, /20 matching files/);
+    assertNoSubdirRealpathCalls('glob_files');
+
+    // 2. grep_files over nested regular directories must not call realpath per subdirectory
+    realpathSpy.mock.resetCalls();
+    const grepRes = asText(
+      await tools.grep_files!.execute({ pattern: 'REGULAR_DIR_MARKER_', mode: 'count' }, ctx),
+    );
+    assert.match(grepRes, /Total: 20 matches across 20 files/);
+    assertNoSubdirRealpathCalls('grep_files');
+
+    // 3. Adding an internal symlink (visiting a regular subdir early) + escaping symlink
+    // still confines symlinks via realpath and deduplicates via visitedDirs without re-walking
+    symlinkSync(join(ws, 'pkg_0', 'nested_0'), join(ws, '00_alias_nested_0'));
+    symlinkSync(outside, join(ws, '01_escape_dir'));
+
+    realpathSpy.mock.resetCalls();
+    const globWithSymlinks = asText(await tools.glob_files!.execute({ pattern: '**/*.ts' }, ctx));
+    assert.doesNotMatch(globWithSymlinks, /secret\.ts/);
+    const listedFiles = globWithSymlinks
+      .split('\n')
+      .filter((line) => line.startsWith('/workspace/'));
+    assert.equal(
+      listedFiles.length,
+      20,
+      `Expected 20 unique files (no duplicate traversal via internal symlink), got ${listedFiles.length}`,
+    );
+
+    const symlinkWalkRealpathCalls = realpathSpy.mock.calls.map((c) => String(c.arguments[0]));
+    assert.ok(
+      symlinkWalkRealpathCalls.some((p) => p.endsWith('00_alias_nested_0')),
+      'Expected realpath to be called for internal symlink',
+    );
+    assert.ok(
+      symlinkWalkRealpathCalls.some((p) => p.endsWith('01_escape_dir')),
+      'Expected realpath to be called for escaping symlink',
+    );
+    for (const sub of subdirs) {
+      const realSub = sub.replace(ws, realWs);
+      assert.equal(
+        symlinkWalkRealpathCalls.includes(sub) || symlinkWalkRealpathCalls.includes(realSub),
+        false,
+        `Unexpected realpath call on regular subdirectory ${sub}`,
+      );
+    }
   });
 });

@@ -4,8 +4,7 @@ import {
   type Dirent,
   type Stats,
 } from 'node:fs';
-import * as fsPromises from 'node:fs/promises';
-import type { FileHandle } from 'node:fs/promises';
+import fsPromises, { type FileHandle } from 'node:fs/promises';
 import { basename, dirname, extname, join, posix, relative, resolve, sep } from 'node:path';
 import type { ControlState, ErrorCode } from '@hi0/protocol';
 import type { FxAgentHostTool, FxToolContext, FxToolImage, FxToolResult } from 'libfx';
@@ -1274,18 +1273,10 @@ async function walkConfinedFiles(params: {
       }
 
       if (entry.isDirectory()) {
-        let dirReal: string;
-        try {
-          dirReal = await fsPromises.realpath(childPath);
-        } catch {
-          continue;
-        }
-        if (signal?.aborted || files.length >= maxFiles) return;
-        if (!isInsideAllowedRoots(dirReal, allowedRoots, false)) continue;
-        const normKey = normalizeComparableHostPath(dirReal);
+        const normKey = normalizeComparableHostPath(childPath);
         if (visitedDirs.has(normKey)) continue;
         visitedDirs.add(normKey);
-        queue.push({ hostDir: dirReal, relPrefix: relPosix });
+        queue.push({ hostDir: childPath, relPrefix: relPosix });
         wakeOne();
       } else if (entry.isFile()) {
         if (files.length >= maxFiles) return;
