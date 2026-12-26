@@ -1441,14 +1441,15 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
   flex-shrink: 0;
 }
 
 .hi0-spirit-panel__identity {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 8px;
+  flex: 1 1 96px;
   min-width: 0;
 }
 
@@ -1461,6 +1462,7 @@
 .hi0-spirit-panel__titles {
   display: flex;
   flex-direction: column;
+  flex: 1 1 auto;
   min-width: 0;
 }
 
@@ -1475,6 +1477,11 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  max-width: 100%;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-size: 11.5px;
   color: var(--hi0-ink-secondary);
 }
@@ -1482,8 +1489,16 @@
 .hi0-spirit-panel__dot {
   width: 6px;
   height: 6px;
+  flex-shrink: 0;
   border-radius: 50%;
   background: var(--hi0-success);
+}
+
+.hi0-spirit-panel__status-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .hi0-spirit-panel__status[data-busy='true'] .hi0-spirit-panel__dot {
@@ -1493,22 +1508,29 @@
 .hi0-spirit-panel__tools {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  gap: 2px;
   min-width: 0;
-  flex-shrink: 0;
+  flex: 0 1 auto;
+  flex-shrink: 1;
 }
 
 .hi0-spirit-panel__header .hi0-stmp--compact {
-  margin-right: 2px;
+  margin-right: 0;
+  min-width: 0;
+  flex: 0 1 auto;
+  flex-shrink: 1;
 }
 
 .hi0-spirit-panel__header .hi0-stmp--compact .hi0-stmp__pill {
-  max-width: 142px;
+  min-width: min(68px, 100%);
+  max-width: 100px;
+  width: 100%;
 }
 
 .hi0-spirit-panel__tool-btn {
   width: 28px;
   height: 28px;
+  flex-shrink: 0;
   padding: 0;
   border: 0;
   border-radius: 7px;

@@ -3866,9 +3866,13 @@ export function SpiritOrbDock({
                     </span>
                     <div className="hi0-spirit-panel__titles">
                       <strong className="hi0-spirit-panel__name">Hi0</strong>
-                      <span className="hi0-spirit-panel__status" data-busy={isRunning}>
+                      <span
+                        className="hi0-spirit-panel__status"
+                        data-busy={isRunning}
+                        title={isRunning ? humanActivityLabel : t('managed.orb.ready')}
+                      >
                         <span className="hi0-spirit-panel__dot" aria-hidden="true" />
-                        <span>
+                        <span className="hi0-spirit-panel__status-text">
                           {isRunning ? humanActivityLabel : t('managed.orb.ready')}
                         </span>
                       </span>

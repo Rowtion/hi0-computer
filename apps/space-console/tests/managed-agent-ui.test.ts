@@ -3300,6 +3300,112 @@ test('SpiritOrbDock mounts StageModelPopover in panel header, clamps popover wit
   );
   assert.doesNotMatch(panelUnconfiguredHtml, /data-action="stage-model-trigger"/);
 
+  // 4b. SpiritOrbDock panel header preserves full running multi-word status in title and single-line truncation CSS
+  const panelRunningHtml = renderToStaticMarkup(
+    React.createElement(SpiritOrbDock, {
+      visible: true,
+      configured: true,
+      initialStage: 'panel',
+      session: {
+        id: 'sess_panel_running',
+        agentId: 'default',
+        title: 'Inspect desktop state',
+        status: 'running',
+        provider: 'anthropic',
+        model: 'claude-sonnet-5-5',
+        createdAt: 2900,
+        updatedAt: 3000,
+        messages: [],
+      },
+      streaming: {
+        sessionId: 'sess_panel_running',
+        text: '',
+        thought: 'Inspecting desktop windows',
+        tools: [
+          {
+            callId: 't_panel_1',
+            toolName: 'hi0_execute',
+            status: 'running',
+            startedAt: 2910,
+          },
+        ],
+        startedAt: 2900,
+      },
+      lastError: null,
+      onSendPrompt: () => undefined,
+      onCancel: () => undefined,
+      onAnswerQuestion: () => undefined,
+      onCreateNewSession: () => undefined,
+      onOpenFullActivitySession: () => undefined,
+      onOpenAgentSettings: () => undefined,
+    }),
+  );
+  const runningStatusMatch = panelRunningHtml.match(
+    /<span class="hi0-spirit-panel__status" data-busy="true" title="([^"]+)"><span class="hi0-spirit-panel__dot" aria-hidden="true"><\/span><span class="hi0-spirit-panel__status-text">([^<]+)<\/span><\/span>/,
+  );
+  assert.ok(
+    runningStatusMatch,
+    'Spirit Panel running header must render .hi0-spirit-panel__status with title tooltip, dot, and .hi0-spirit-panel__status-text',
+  );
+  assert.equal(runningStatusMatch[1], runningStatusMatch[2]);
+  assert.ok(
+    runningStatusMatch[2].trim().length > 0,
+    'Running Spirit Panel status label should be non-empty',
+  );
+
+  const stageCss = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/managed-stage.css'),
+    'utf8',
+  );
+  const cssBlock = (selector: string): string => {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const match = stageCss.match(new RegExp(`${escaped}\\s*\\{([^}]*)\\}`));
+    assert.ok(match, `Expected CSS block for ${selector} in managed-stage.css`);
+    return match[1];
+  };
+
+  const identityRule = cssBlock('.hi0-spirit-panel__identity');
+  assert.match(identityRule, /flex:\s*1\s+1\s+(?:auto|\d+px);/);
+  assert.match(identityRule, /min-width:\s*0;/);
+
+  const statusRule = cssBlock('.hi0-spirit-panel__status');
+  assert.match(statusRule, /max-width:\s*100%;/);
+  assert.match(statusRule, /min-width:\s*0;/);
+  assert.match(statusRule, /white-space:\s*nowrap;/);
+  assert.match(statusRule, /overflow:\s*hidden;/);
+  assert.match(statusRule, /text-overflow:\s*ellipsis;/);
+
+  const dotRule = cssBlock('.hi0-spirit-panel__dot');
+  assert.match(dotRule, /flex-shrink:\s*0;/);
+
+  const statusTextRule = cssBlock('.hi0-spirit-panel__status-text');
+  assert.match(statusTextRule, /min-width:\s*0;/);
+  assert.match(statusTextRule, /overflow:\s*hidden;/);
+  assert.match(statusTextRule, /text-overflow:\s*ellipsis;/);
+  assert.match(statusTextRule, /white-space:\s*nowrap;/);
+
+  const toolsRule = cssBlock('.hi0-spirit-panel__tools');
+  assert.match(toolsRule, /min-width:\s*0;/);
+  assert.match(toolsRule, /flex-shrink:\s*1;/);
+
+  const compactPopoverRule = cssBlock('.hi0-spirit-panel__header .hi0-stmp--compact');
+  assert.match(compactPopoverRule, /min-width:\s*0;/);
+  assert.match(compactPopoverRule, /flex-shrink:\s*1;/);
+
+  const compactPillRule = cssBlock('.hi0-spirit-panel__header .hi0-stmp--compact .hi0-stmp__pill');
+  const pillMaxWidthMatch = compactPillRule.match(/max-width:\s*(\d+)px;/);
+  assert.ok(pillMaxWidthMatch, 'Spirit Panel model pill must declare a pixel max-width');
+  assert.ok(
+    Number(pillMaxWidthMatch[1]) <= 104,
+    `Spirit Panel model pill max-width (${pillMaxWidthMatch[1]}px) must be <= 104px`,
+  );
+  assert.match(compactPillRule, /min-width:\s*(?:\d+px|min\(\d+px,\s*100%\));/);
+
+  const toolBtnRule = cssBlock('.hi0-spirit-panel__tool-btn');
+  assert.match(toolBtnRule, /width:\s*28px;/);
+  assert.match(toolBtnRule, /height:\s*28px;/);
+  assert.match(toolBtnRule, /flex-shrink:\s*0;/);
+
   // 5. AgentModelsSettingsSection renders single connected provider card with Test & Remove + inline model & effort controls
   const singleSettingsHtml = renderToStaticMarkup(
     React.createElement(AgentModelsSettingsSection, {
