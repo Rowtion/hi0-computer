@@ -970,6 +970,9 @@ export function SpiritOrbDock({
     () =>
       Boolean(controlledLiveVoiceActive || autoStartVoiceSeq > 0 || bootstrapPhase !== 'inactive'),
   );
+  const [VoiceRuntimeBridge] = useState(
+    () => getRegisteredLiveVoiceRuntimeBridge() ?? LazyLiveVoiceRuntimeBridge,
+  );
   const [liveVoiceState, setLiveVoiceState] = useState<LiveVoiceRuntimeState>(
     INITIAL_LIVE_VOICE_STATE,
   );
@@ -2793,74 +2796,69 @@ export function SpiritOrbDock({
     return () => window.clearInterval(timer);
   }, [showOverheadThinkingPill]);
 
-  const voiceRuntimeBridgeNode = voiceRuntimeMounted
-    ? (() => {
-        const RegisteredBridge = getRegisteredLiveVoiceRuntimeBridge();
-        const Bridge = RegisteredBridge ?? LazyLiveVoiceRuntimeBridge;
-        const bridgeEl = (
-          <Bridge
-            sessionId={session?.id ?? null}
-            configured={configured}
-            onOpenAgentSettings={onOpenAgentSettings}
-            controllerRef={voiceControllerRef}
-            onStateChange={setLiveVoiceState}
-            onReady={handleVoiceBridgeReady}
-            visible={visible}
-            ambientProps={{
-              active: effectiveLiveVoiceActive && !isAbyssOrRevealing,
-              status: effectiveLiveVoiceStatus,
-              voiceLevel: controlledVoiceLevel,
-              voiceLevelChannel: liveVoiceLevelChannel,
-              originX: safePoint.x + (dragOffset?.x ?? 0),
-              originY:
-                bootstrapPhase === 'abyss'
-                  ? Math.round(viewport.height * 0.5)
-                  : safePoint.y + (dragOffset?.y ?? 0),
-              anchor: safePoint.anchor,
-              wakePulseSeq: voiceWakePulseSeq,
-              docTheme: isAbyssOrRevealing ? 'dark' : docTheme,
-              usePortal: useSubtitlePortal,
-            }}
-            subtitleProps={
-              visible
-                ? {
-                    active: effectiveLiveVoiceActive,
-                    style: bootstrapSubtitleStyle,
-                    docTheme: isAbyssOrRevealing ? 'dark' : docTheme,
-                    wallpaperTone: isAbyssOrRevealing ? 'dark' : wallpaperTone,
-                    backdropOccluded: isAbyssOrRevealing ? false : effectiveBackdropOccluded,
-                    userCaption: effectiveUserCaption,
-                    assistantCaption: effectiveAssistantCaption,
-                    fallbackCaption: effectiveLiveCaption,
-                    topBannerVisible: isAbyssOrRevealing ? false : topBannerVisible,
-                    orbAnchor: safePoint.anchor,
-                    extraBottomOffsetPx:
-                      showOverheadThinkingPill &&
-                      effectiveLiveVoiceActive &&
-                      safePoint.verticalZone === 'bottom'
-                        ? 40
-                        : 0,
-                    usePortal: useSubtitlePortal,
-                  }
-                : {
-                    active: effectiveLiveVoiceActive,
-                    style: effectiveSubtitleStyle,
-                    docTheme,
-                    wallpaperTone,
-                    backdropOccluded: effectiveBackdropOccluded,
-                    userCaption: effectiveUserCaption,
-                    assistantCaption: effectiveAssistantCaption,
-                    fallbackCaption: effectiveLiveCaption,
-                    topBannerVisible,
-                    orbAnchor: safePoint.anchor,
-                    usePortal: useSubtitlePortal,
-                  }
-            }
-          />
-        );
-        return RegisteredBridge ? bridgeEl : <Suspense fallback={null}>{bridgeEl}</Suspense>;
-      })()
-    : null;
+  const voiceRuntimeBridgeNode = voiceRuntimeMounted ? (
+    <Suspense fallback={null}>
+      <VoiceRuntimeBridge
+        sessionId={session?.id ?? null}
+        configured={configured}
+        onOpenAgentSettings={onOpenAgentSettings}
+        controllerRef={voiceControllerRef}
+        onStateChange={setLiveVoiceState}
+        onReady={handleVoiceBridgeReady}
+        visible={visible}
+        ambientProps={{
+          active: effectiveLiveVoiceActive && !isAbyssOrRevealing,
+          status: effectiveLiveVoiceStatus,
+          voiceLevel: controlledVoiceLevel,
+          voiceLevelChannel: liveVoiceLevelChannel,
+          originX: safePoint.x + (dragOffset?.x ?? 0),
+          originY:
+            bootstrapPhase === 'abyss'
+              ? Math.round(viewport.height * 0.5)
+              : safePoint.y + (dragOffset?.y ?? 0),
+          anchor: safePoint.anchor,
+          wakePulseSeq: voiceWakePulseSeq,
+          docTheme: isAbyssOrRevealing ? 'dark' : docTheme,
+          usePortal: useSubtitlePortal,
+        }}
+        subtitleProps={
+          visible
+            ? {
+                active: effectiveLiveVoiceActive,
+                style: bootstrapSubtitleStyle,
+                docTheme: isAbyssOrRevealing ? 'dark' : docTheme,
+                wallpaperTone: isAbyssOrRevealing ? 'dark' : wallpaperTone,
+                backdropOccluded: isAbyssOrRevealing ? false : effectiveBackdropOccluded,
+                userCaption: effectiveUserCaption,
+                assistantCaption: effectiveAssistantCaption,
+                fallbackCaption: effectiveLiveCaption,
+                topBannerVisible: isAbyssOrRevealing ? false : topBannerVisible,
+                orbAnchor: safePoint.anchor,
+                extraBottomOffsetPx:
+                  showOverheadThinkingPill &&
+                  effectiveLiveVoiceActive &&
+                  safePoint.verticalZone === 'bottom'
+                    ? 40
+                    : 0,
+                usePortal: useSubtitlePortal,
+              }
+            : {
+                active: effectiveLiveVoiceActive,
+                style: effectiveSubtitleStyle,
+                docTheme,
+                wallpaperTone,
+                backdropOccluded: effectiveBackdropOccluded,
+                userCaption: effectiveUserCaption,
+                assistantCaption: effectiveAssistantCaption,
+                fallbackCaption: effectiveLiveCaption,
+                topBannerVisible,
+                orbAnchor: safePoint.anchor,
+                usePortal: useSubtitlePortal,
+              }
+        }
+      />
+    </Suspense>
+  ) : null;
 
   if (!visible) {
     if (!effectiveLiveVoiceActive) {
