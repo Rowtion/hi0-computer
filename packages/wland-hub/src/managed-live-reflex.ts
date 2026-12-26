@@ -267,11 +267,60 @@ export const READ_PAGE_SUMMARY_EXPR = `(() => {
   }
   let textPreview = '';
   if (headings.length === 0 && topItems.length < 3 && document.body) {
-    const clone = document.body.cloneNode(true);
-    for (const bad of clone.querySelectorAll('script, style, noscript, template, svg, header, nav, footer, aside, [role="navigation"], [role="banner"], [role="contentinfo"]')) {
-      bad.remove();
-    }
-    const stripped = clean(clone.innerText || clone.textContent, 1100);
+    const excludedTags = new Set([
+      'SCRIPT',
+      'STYLE',
+      'NOSCRIPT',
+      'TEMPLATE',
+      'SVG',
+      'HEADER',
+      'NAV',
+      'FOOTER',
+      'ASIDE',
+    ]);
+    const excludedRoles = new Set(['navigation', 'banner', 'contentinfo']);
+    const isExcludedPreviewNode = (el) => {
+      if (!el) return false;
+      if (excludedTags.has(String(el.tagName || '').toUpperCase())) return true;
+      const role = typeof el.getAttribute === 'function' ? el.getAttribute('role') : null;
+      return Boolean(role && excludedRoles.has(role));
+    };
+    const collectBoundedBodyText = (root, maxChars) => {
+      const chunks = [];
+      let len = 0;
+      let node = root.firstChild;
+      while (node && len < maxChars) {
+        let descend = false;
+        if (node.nodeType === 3) {
+          const chunk = String(node.nodeValue || '').replace(/\\s+/g, ' ').trim();
+          if (chunk) {
+            const sep = chunks.length > 0 ? 1 : 0;
+            const remaining = maxChars - len - sep;
+            if (remaining <= 0) break;
+            const piece = chunk.length > remaining ? chunk.slice(0, remaining) : chunk;
+            chunks.push(piece);
+            len += sep + piece.length;
+          }
+        } else if (node.nodeType === 1 && !isExcludedPreviewNode(node)) {
+          descend = true;
+        }
+        if (len >= maxChars) break;
+        if (descend && node.firstChild) {
+          node = node.firstChild;
+          continue;
+        }
+        while (node && node !== root) {
+          if (node.nextSibling) {
+            node = node.nextSibling;
+            break;
+          }
+          node = node.parentNode;
+        }
+        if (!node || node === root) break;
+      }
+      return chunks.join(' ');
+    };
+    const stripped = clean(collectBoundedBodyText(document.body, 1100), 1100);
     if (stripped && !/<meta\\b|function\\s+\\w+\\s*\\(/i.test(stripped)) {
       textPreview = stripped;
     } else {
