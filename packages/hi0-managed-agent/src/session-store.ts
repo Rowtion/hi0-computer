@@ -55,6 +55,11 @@ import {
   normalizeRelayProtocol,
 } from './providers.js';
 import {
+  FLUSH_MAX_TRANSIENT_RETRIES,
+  computeTransientBackoffMs,
+  isTransientSqliteError,
+} from './sqlite-retry.js';
+import {
   createDurableSessionId,
   hardenSqliteFilePermissions,
   openManagedSqliteDb,
@@ -310,6 +315,7 @@ interface PendingSessionDeltas {
   entries: PendingDeltaEntry[];
   bytes: number;
   timer: ReturnType<typeof setTimeout> | null;
+  retryCount: number;
 }
 
 interface ProviderCredentialRow {
@@ -423,6 +429,7 @@ export class ManagedSessionStore {
   private readonly deltaCoalesceWindowMs: number;
   private readonly liveDeltaCoalesceWindowMs: number;
   private readonly deltaCoalesceMaxBytes: number;
+  private readonly maxPendingDeltaBytes: number;
   private readonly stmtGetSession: StatementSync;
   private readonly stmtInsertEvent: StatementSync;
   private readonly stmtListRecentMessages: StatementSync;
@@ -446,6 +453,7 @@ export class ManagedSessionStore {
       1,
       options.deltaCoalesceMaxBytes ?? DEFAULT_DELTA_COALESCE_MAX_BYTES,
     );
+    this.maxPendingDeltaBytes = Math.max(this.deltaCoalesceMaxBytes * 64, 512 * 1024);
     if (!options.db && !options.dbPath) {
       this.db = openManagedSqliteDb(':memory:');
       this.dbPath = null;
@@ -2966,9 +2974,23 @@ export class ManagedSessionStore {
     } as ManagedSessionEvent;
   }
 
+  private emitChannelSafely(channel: string, fullEvent: ManagedSessionEvent): void {
+    const listeners = this.emitter.listeners(channel);
+    for (const listener of listeners) {
+      try {
+        (listener as (event: ManagedSessionEvent) => void)(fullEvent);
+      } catch (err) {
+        console.error(
+          `[hi0-session-store] event subscriber threw on channel "${channel}" for session ${fullEvent.sessionId} (seq=${fullEvent.seq}):`,
+          err,
+        );
+      }
+    }
+  }
+
   private emitPersistedEvent(fullEvent: ManagedSessionEvent): void {
-    this.emitter.emit('event', fullEvent);
-    this.emitter.emit(`session:${fullEvent.sessionId}`, fullEvent);
+    this.emitChannelSafely('event', fullEvent);
+    this.emitChannelSafely(`session:${fullEvent.sessionId}`, fullEvent);
   }
 
   private discardPendingDeltas(sessionId: string): void {
@@ -3070,16 +3092,16 @@ export class ManagedSessionStore {
         (isOutsideCooldown && !this.endsWithPartialSecretPrefix(deltaEvent.delta));
 
       if (canLeadingEdgeFlush) {
-        this.lastDeltaFlushAtBySession.set(sessionId, now);
         const persisted = this.persistEventRow({
           ...deltaEvent,
           timestamp,
         });
+        this.lastDeltaFlushAtBySession.set(sessionId, now);
         this.emitPersistedEvent(persisted);
         return;
       }
 
-      bucket = { entries: [], bytes: 0, timer: null };
+      bucket = { entries: [], bytes: 0, timer: null, retryCount: 0 };
       this.pendingDeltasBySession.set(sessionId, bucket);
     }
 
@@ -3101,18 +3123,60 @@ export class ManagedSessionStore {
     }
     bucket.bytes += deltaBytes;
 
-    if (windowMs <= 0 || bucket.bytes >= this.deltaCoalesceMaxBytes) {
+    if (bucket.bytes > this.maxPendingDeltaBytes) {
+      while (bucket.bytes > this.maxPendingDeltaBytes && bucket.entries.length > 1) {
+        const dropped = bucket.entries.shift()!;
+        bucket.bytes = Math.max(0, bucket.bytes - Buffer.byteLength(dropped.event.delta, 'utf8'));
+      }
+      console.warn(
+        `[hi0-session-store] pending delta buffer for session ${sessionId} exceeded ${this.maxPendingDeltaBytes} bytes; trimmed oldest buffered deltas`,
+      );
+    }
+
+    if (
+      windowMs <= 0 ||
+      (bucket.bytes >= this.deltaCoalesceMaxBytes && bucket.retryCount === 0)
+    ) {
       this.flushPendingDeltas(sessionId);
       return;
     }
 
-    if (bucket.timer === null) {
-      bucket.timer = setTimeout(() => {
-        if (this.closed) return;
+    this.scheduleDeltaFlush(sessionId, bucket, windowMs);
+  }
+
+  private scheduleDeltaFlush(
+    sessionId: string,
+    bucket: PendingSessionDeltas,
+    delayMs: number,
+  ): void {
+    if (this.closed || bucket.timer !== null) return;
+    bucket.timer = setTimeout(() => {
+      bucket.timer = null;
+      if (this.closed) return;
+      try {
         this.flushPendingDeltas(sessionId);
-      }, windowMs);
-      bucket.timer.unref?.();
-    }
+      } catch (err) {
+        if (this.closed) return;
+        const current = this.pendingDeltasBySession.get(sessionId);
+        if (!current || current.entries.length === 0) return;
+        if (isTransientSqliteError(err) && current.retryCount < FLUSH_MAX_TRANSIENT_RETRIES) {
+          const retryDelayMs = computeTransientBackoffMs(current.retryCount);
+          current.retryCount += 1;
+          console.warn(
+            `[hi0-session-store] transient SQLite error flushing pending deltas for session ${sessionId} (retry ${current.retryCount}/${FLUSH_MAX_TRANSIENT_RETRIES}); retrying in ${retryDelayMs}ms:`,
+            err,
+          );
+          this.scheduleDeltaFlush(sessionId, current, retryDelayMs);
+          return;
+        }
+        console.error(
+          `[hi0-session-store] failed to flush pending deltas for session ${sessionId}; dropping ${current.entries.length} buffered delta(s) (${current.bytes} bytes):`,
+          err,
+        );
+        this.discardPendingDeltas(sessionId);
+      }
+    }, delayMs);
+    bucket.timer.unref?.();
   }
 
   /**
@@ -3122,29 +3186,33 @@ export class ManagedSessionStore {
   flushPendingDeltas(sessionId?: string): ManagedSessionEvent[] {
     if (this.closed) return [];
 
+    const snapshots: Array<{
+      sid: string;
+      bucket: PendingSessionDeltas;
+      count: number;
+      bytes: number;
+    }> = [];
     const toFlush: PendingDeltaEntry[] = [];
     const flushAt = Date.now();
     if (sessionId !== undefined) {
       const bucket = this.pendingDeltasBySession.get(sessionId);
       if (!bucket || bucket.entries.length === 0) return [];
-      if (bucket.timer !== null) {
-        clearTimeout(bucket.timer);
-        bucket.timer = null;
+      const count = bucket.entries.length;
+      const bytes = bucket.bytes;
+      snapshots.push({ sid: sessionId, bucket, count, bytes });
+      for (let i = 0; i < count; i += 1) {
+        toFlush.push(bucket.entries[i]!);
       }
-      this.pendingDeltasBySession.delete(sessionId);
-      this.lastDeltaFlushAtBySession.set(sessionId, flushAt);
-      toFlush.push(...bucket.entries);
     } else {
       if (this.pendingDeltasBySession.size === 0) return [];
       for (const [sid, bucket] of [...this.pendingDeltasBySession.entries()]) {
-        if (bucket.timer !== null) {
-          clearTimeout(bucket.timer);
-          bucket.timer = null;
-        }
-        this.pendingDeltasBySession.delete(sid);
         if (bucket.entries.length > 0) {
-          this.lastDeltaFlushAtBySession.set(sid, flushAt);
-          toFlush.push(...bucket.entries);
+          const count = bucket.entries.length;
+          const bytes = bucket.bytes;
+          snapshots.push({ sid, bucket, count, bytes });
+          for (let i = 0; i < count; i += 1) {
+            toFlush.push(bucket.entries[i]!);
+          }
         }
       }
       if (toFlush.length === 0) return [];
@@ -3154,6 +3222,24 @@ export class ManagedSessionStore {
       toFlush.length === 1
         ? [this.persistEventRow(toFlush[0]!.event)]
         : this.runInSavepoint(() => toFlush.map((entry) => this.persistEventRow(entry.event)));
+
+    // Commit succeeded: remove only the committed snapshot from pendingDeltasBySession.
+    for (const { sid, bucket, count, bytes } of snapshots) {
+      if (this.pendingDeltasBySession.get(sid) === bucket) {
+        if (bucket.entries.length <= count) {
+          if (bucket.timer !== null) {
+            clearTimeout(bucket.timer);
+            bucket.timer = null;
+          }
+          this.pendingDeltasBySession.delete(sid);
+        } else {
+          bucket.entries.splice(0, count);
+          bucket.bytes = Math.max(0, bucket.bytes - bytes);
+          bucket.retryCount = 0;
+        }
+      }
+      this.lastDeltaFlushAtBySession.set(sid, flushAt);
+    }
 
     for (const ev of persisted) {
       this.emitPersistedEvent(ev);
