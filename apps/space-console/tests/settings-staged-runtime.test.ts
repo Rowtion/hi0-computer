@@ -25,9 +25,13 @@ function makeBootstrapSnapshot(
 ): RuntimeBootstrapSnapshot {
   return {
     phase: 'ready',
+    image: 'hi0-computer:latest',
     ready: true,
     hostPlatform: 'linux',
+    hostArch: 'x64',
     runtimeEngine: 'docker',
+    runtimeImageFormat: 'oci',
+    guestArch: 'amd64',
     needsReboot: false,
     containerCliInstalled: true,
     imagePresent: true,
@@ -35,14 +39,19 @@ function makeBootstrapSnapshot(
     totalBytes: 0,
     percent: 100,
     speedBps: 0,
+    etaSec: null,
+    sourceUrl: null,
+    containerDownloadUrl: 'https://docs.docker.com/engine/install/',
     error: null,
     errorCode: null,
+    canRetry: true,
     installedImageVersion: '1.3.0',
     installedImageSha256: 'a'.repeat(64),
     backgroundUpdateStatus: 'staged',
     stagedUpdateReady: true,
     stagedUpdateVersion: '1.4.0',
     stagedUpdateSha256: 'b'.repeat(64),
+    updatedAt: 0,
     ...overrides,
   };
 }

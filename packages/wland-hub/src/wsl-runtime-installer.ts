@@ -1,5 +1,6 @@
 import { rmSync } from 'node:fs';
 import { join } from 'node:path';
+import type { WslInstallPhase, WslInstallSnapshot } from '@hi0/protocol';
 import { downloadVerifiedFile } from './download-manager.js';
 import {
   WSL2_MODERN_MSI_GITHUB_URL,
@@ -34,28 +35,7 @@ function isAllowedWslDownloadUrl(rawUrl: string): boolean {
   return false;
 }
 
-export type WslInstallPhase =
-  | 'idle'
-  | 'downloading'
-  | 'verifying'
-  | 'installing'
-  | 'done'
-  | 'needs_reboot'
-  | 'error';
-
-export interface WslInstallSnapshot {
-  phase: WslInstallPhase;
-  version: string;
-  downloadedBytes: number;
-  totalBytes: number;
-  percent: number;
-  speedBps: number;
-  sourceUrl: string | null;
-  msiPath: string | null;
-  needsReboot: boolean;
-  error: string | null;
-  updatedAt: number;
-}
+export type { WslInstallPhase, WslInstallSnapshot };
 
 export interface WslMsiInstallResult {
   ok: boolean;

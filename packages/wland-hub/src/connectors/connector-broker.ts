@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import type { FxAgentHostTool } from '@hi0/managed-agent';
+import type { ConnectorApprovalItem, ConnectorApprovalStatus } from '@hi0/protocol';
 import { REDACTED_VALUE, redactSecretText, redactStructuredValue } from '../redaction.js';
 import type {
   ConnectorApprovalPolicy,
@@ -55,28 +56,7 @@ export interface ConnectorToolSearchHit {
   inputSchema: ConnectorToolSchema;
 }
 
-export type ConnectorApprovalStatus =
-  | 'pending'
-  | 'approved'
-  | 'consumed'
-  | 'denied'
-  | 'invalidated';
-
-export interface ConnectorApprovalItem {
-  id: string;
-  connector: ConnectorId;
-  tool: string;
-  summary: string;
-  args: Record<string, unknown>;
-  argsPreview: string;
-  argHash: string;
-  sessionId: string | null;
-  status: ConnectorApprovalStatus;
-  createdAt: number;
-  decidedAt: number | null;
-  consumedAt: number | null;
-  reason?: string;
-}
+export type { ConnectorApprovalItem, ConnectorApprovalStatus };
 
 export type ConnectorCallOutcome =
   | {

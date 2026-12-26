@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import type { AppleContainerInstallSnapshot } from '@hi0/protocol';
 import { useReducedMotion } from 'motion/react';
 import {
   ArrowLeft,
@@ -95,13 +96,6 @@ export type OnboardingSetupStep =
   | 'byok-brain'
   | 'byok-models'
   | 'byok-voice';
-
-interface AppleContainerInstallSnapshot {
-  phase: 'idle' | 'downloading' | 'verifying' | 'opened' | 'error';
-  percent: number;
-  speedBps: number;
-  error: string | null;
-}
 
 export interface Hi0OnboardingProps {
   open: boolean;
@@ -375,7 +369,7 @@ export interface OnboardingEngineState {
 }
 
 export function resolveOnboardingEngineState(
-  bootstrap: Pick<RuntimeBootstrapSnapshot, 'runtimeEngine' | 'hostPlatform'> | null,
+  bootstrap: Partial<Pick<RuntimeBootstrapSnapshot, 'runtimeEngine' | 'hostPlatform'>> | null,
 ): OnboardingEngineState {
   const runtimeEngine =
     bootstrap?.runtimeEngine ??
@@ -746,6 +740,31 @@ function CheckBadge() {
   );
 }
 
+const READY_BOOTSTRAP_SNAPSHOT: RuntimeBootstrapSnapshot = {
+  phase: 'ready',
+  image: '',
+  ready: true,
+  hostPlatform: 'linux',
+  hostArch: '',
+  runtimeEngine: 'docker',
+  runtimeImageFormat: 'oci',
+  guestArch: 'amd64',
+  needsReboot: false,
+  containerCliInstalled: true,
+  imagePresent: true,
+  downloadedBytes: 0,
+  totalBytes: 0,
+  percent: 100,
+  speedBps: 0,
+  etaSec: null,
+  sourceUrl: null,
+  containerDownloadUrl: '',
+  error: null,
+  errorCode: null,
+  canRetry: false,
+  updatedAt: 0,
+};
+
 export function Hi0Onboarding({
   open,
   workspaceDir,
@@ -804,17 +823,7 @@ export function Hi0Onboarding({
   const [wakingToAbyss, setWakingToAbyss] = useState(false);
   const exitTimerRef = useRef<number | null>(null);
   const [bootstrap, setBootstrap] = useState<RuntimeBootstrapSnapshot | null>(() =>
-    reconfigureMode
-      ? {
-          phase: 'ready',
-          ready: true,
-          downloadedBytes: 0,
-          totalBytes: 0,
-          percent: 100,
-          speedBps: 0,
-          error: null,
-        }
-      : null,
+    reconfigureMode ? READY_BOOTSTRAP_SNAPSHOT : null,
   );
   const [bootstrapStartError, setBootstrapStartError] = useState<string | null>(null);
   const [appleInstaller, setAppleInstaller] = useState<AppleContainerInstallSnapshot | null>(null);
@@ -941,19 +950,7 @@ export function Hi0Onboarding({
     setCloudSoonNotice(false);
     if (reconfigureMode) {
       setConfirmed(true);
-      setBootstrap((prev) =>
-        prev?.ready
-          ? prev
-          : {
-              phase: 'ready',
-              ready: true,
-              downloadedBytes: 0,
-              totalBytes: 0,
-              percent: 100,
-              speedBps: 0,
-              error: null,
-            },
-      );
+      setBootstrap((prev) => (prev?.ready ? prev : READY_BOOTSTRAP_SNAPSHOT));
     }
   }, [open, initialStep, stepSeq, reconfigureMode]);
 
@@ -1119,15 +1116,7 @@ export function Hi0Onboarding({
               ? base
               : { ...base, phase: 'ready', ready: true };
           }
-          return {
-            phase: 'ready',
-            ready: true,
-            downloadedBytes: 0,
-            totalBytes: 0,
-            percent: 100,
-            speedBps: 0,
-            error: null,
-          };
+          return READY_BOOTSTRAP_SNAPSHOT;
         });
         setWsError(null);
         setBootstrapStartError(null);

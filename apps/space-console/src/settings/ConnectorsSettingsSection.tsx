@@ -1,4 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import type {
+  ConnectorApprovalItem,
+  ConnectorApprovalPolicy,
+  ConnectorApprovalStatus,
+  GitHubConnectorPublicStatus,
+  SlackConnectorPublicStatus,
+  TelegramConnectorPublicStatus,
+} from '@hi0/protocol';
 import {
   Check,
   ChevronDown,
@@ -26,87 +34,11 @@ import { hubFetch } from '../lib/hub-auth';
 import { hubMutate } from '../lib/hub-mutation';
 import { openUpdateExternalUrl } from '../lib/use-in-app-updater';
 
-interface BotGitAuthor {
-  name: string;
-  email: string;
-}
-
-interface GitHubConnectorStatus {
-  id: 'github';
-  connected: boolean;
-  actorType: 'agent';
-  identityLabel: string | null;
-  appId: number | null;
-  appSlug: string | null;
-  htmlUrl: string | null;
-  gitAuthor: BotGitAuthor | null;
-  installationId: number | null;
-  allowedRepos: string[];
-  etagPollerEnabled: boolean;
-  autoTriageMentions: boolean;
-  processedMentionIds?: string[];
-  lastEtag: string | null;
-  lastVerifiedAt: number | null;
-  updatedAt: number | null;
-}
-
-interface SlackConnectorStatus {
-  id: 'slack';
-  connected: boolean;
-  actorType: 'agent';
-  identityLabel: string | null;
-  botUserId: string | null;
-  teamName: string | null;
-  socketConnected: boolean;
-  allowedChannels: string[];
-  lastVerifiedAt: number | null;
-  updatedAt: number | null;
-}
-
-interface TelegramConnectorStatus {
-  id: 'telegram';
-  connected: boolean;
-  actorType: 'agent';
-  identityLabel: string | null;
-  botUsername: string | null;
-  botId: number | null;
-  allowedChatIds: string[];
-  pollingActive: boolean;
-  lastUpdateOffset: number;
-  pairingCodeExpiresAt: number | null;
-  lastVerifiedAt: number | null;
-  updatedAt: number | null;
-}
-
-interface ConnectorApprovalPolicy {
-  requireApprovalForMergePr: boolean;
-  requireApprovalForPushBranch: boolean;
-  requireApprovalForUninvitedChannel: boolean;
-  requireApprovalForAllWrites: boolean;
-}
-
-type ConnectorApprovalStatus =
-  | 'pending'
-  | 'approved'
-  | 'consumed'
-  | 'denied'
-  | 'invalidated';
-
-interface ConnectorApprovalItem {
-  id: string;
-  connector: 'github' | 'slack' | 'telegram';
-  tool: string;
-  summary: string;
-  argHash: string;
-  status: ConnectorApprovalStatus;
-  createdAt: number;
-}
-
 interface ConnectorsStatusPayload {
   ok: boolean;
-  github: GitHubConnectorStatus;
-  slack: SlackConnectorStatus;
-  telegram?: TelegramConnectorStatus;
+  github: GitHubConnectorPublicStatus;
+  slack: SlackConnectorPublicStatus;
+  telegram?: TelegramConnectorPublicStatus;
   policy: ConnectorApprovalPolicy;
   pendingApprovalsCount: number;
   approvals: ConnectorApprovalItem[];
@@ -118,7 +50,7 @@ export interface ConnectorsSettingsSectionProps {
   onChanged?: () => void;
 }
 
-const DEFAULT_GITHUB: GitHubConnectorStatus = {
+const DEFAULT_GITHUB: GitHubConnectorPublicStatus = {
   id: 'github',
   connected: false,
   actorType: 'agent',
@@ -131,12 +63,13 @@ const DEFAULT_GITHUB: GitHubConnectorStatus = {
   allowedRepos: [],
   etagPollerEnabled: false,
   autoTriageMentions: false,
+  processedMentionIds: [],
   lastEtag: null,
   lastVerifiedAt: null,
   updatedAt: null,
 };
 
-const DEFAULT_SLACK: SlackConnectorStatus = {
+const DEFAULT_SLACK: SlackConnectorPublicStatus = {
   id: 'slack',
   connected: false,
   actorType: 'agent',
@@ -149,7 +82,7 @@ const DEFAULT_SLACK: SlackConnectorStatus = {
   updatedAt: null,
 };
 
-const DEFAULT_TELEGRAM: TelegramConnectorStatus = {
+const DEFAULT_TELEGRAM: TelegramConnectorPublicStatus = {
   id: 'telegram',
   connected: false,
   actorType: 'agent',
@@ -177,9 +110,9 @@ export function ConnectorsSettingsSection({
 }: ConnectorsSettingsSectionProps) {
   const { t } = useI18n();
 
-  const [github, setGithub] = useState<GitHubConnectorStatus>(DEFAULT_GITHUB);
-  const [slack, setSlack] = useState<SlackConnectorStatus>(DEFAULT_SLACK);
-  const [telegram, setTelegram] = useState<TelegramConnectorStatus>(DEFAULT_TELEGRAM);
+  const [github, setGithub] = useState<GitHubConnectorPublicStatus>(DEFAULT_GITHUB);
+  const [slack, setSlack] = useState<SlackConnectorPublicStatus>(DEFAULT_SLACK);
+  const [telegram, setTelegram] = useState<TelegramConnectorPublicStatus>(DEFAULT_TELEGRAM);
   const [policy, setPolicy] = useState<ConnectorApprovalPolicy>(DEFAULT_POLICY);
   const [savingPolicy, setSavingPolicy] = useState(false);
   const policyMutationSeqRef = useRef(0);
@@ -337,7 +270,7 @@ export function ConnectorsSettingsSection({
       });
       const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
-        github?: GitHubConnectorStatus;
+        github?: GitHubConnectorPublicStatus;
         error?: string;
       };
       if (!res.ok || !data.ok || !data.github) {
@@ -368,7 +301,7 @@ export function ConnectorsSettingsSection({
       });
       const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
-        github?: GitHubConnectorStatus;
+        github?: GitHubConnectorPublicStatus;
         error?: string;
       };
       if (!res.ok || !data.ok || !data.github) {
@@ -395,7 +328,7 @@ export function ConnectorsSettingsSection({
       });
       const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
-        github?: GitHubConnectorStatus;
+        github?: GitHubConnectorPublicStatus;
         error?: string;
       };
       if (!res.ok || !data.ok || !data.github) {
@@ -436,7 +369,7 @@ export function ConnectorsSettingsSection({
         ok?: boolean;
         latencyMs?: number;
         error?: string;
-        github?: GitHubConnectorStatus;
+        github?: GitHubConnectorPublicStatus;
       };
       if (data.github) setGithub({ ...DEFAULT_GITHUB, ...data.github });
       setGhTestFeedback({
@@ -456,7 +389,7 @@ export function ConnectorsSettingsSection({
     setGhTestFeedback(null);
     setErrorBanner(null);
     try {
-      const result = await hubMutate<{ ok?: boolean; github?: GitHubConnectorStatus }>(
+      const result = await hubMutate<{ ok?: boolean; github?: GitHubConnectorPublicStatus }>(
         '/api/connectors/github',
         {
           init: { method: 'DELETE' },
@@ -519,7 +452,7 @@ export function ConnectorsSettingsSection({
       });
       const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
-        slack?: SlackConnectorStatus;
+        slack?: SlackConnectorPublicStatus;
         error?: string;
       };
       if (!res.ok || !data.ok || !data.slack) {
@@ -546,7 +479,7 @@ export function ConnectorsSettingsSection({
         ok?: boolean;
         latencyMs?: number;
         error?: string;
-        slack?: SlackConnectorStatus;
+        slack?: SlackConnectorPublicStatus;
       };
       if (data.slack) setSlack({ ...DEFAULT_SLACK, ...data.slack });
       setSlackTestFeedback({
@@ -566,7 +499,7 @@ export function ConnectorsSettingsSection({
     setSlackTestFeedback(null);
     setErrorBanner(null);
     try {
-      const result = await hubMutate<{ ok?: boolean; slack?: SlackConnectorStatus }>(
+      const result = await hubMutate<{ ok?: boolean; slack?: SlackConnectorPublicStatus }>(
         '/api/connectors/slack',
         {
           init: { method: 'DELETE' },
@@ -600,7 +533,7 @@ export function ConnectorsSettingsSection({
       });
       const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
-        telegram?: TelegramConnectorStatus;
+        telegram?: TelegramConnectorPublicStatus;
         error?: string;
       };
       if (!res.ok || !data.ok || !data.telegram) {
@@ -630,7 +563,7 @@ export function ConnectorsSettingsSection({
         ok?: boolean;
         code?: string;
         expiresAt?: number;
-        telegram?: TelegramConnectorStatus;
+        telegram?: TelegramConnectorPublicStatus;
         error?: string;
       };
       if (!res.ok || !data.ok || !data.code || !data.expiresAt) {
@@ -663,7 +596,7 @@ export function ConnectorsSettingsSection({
       });
       const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
-        telegram?: TelegramConnectorStatus;
+        telegram?: TelegramConnectorPublicStatus;
         error?: string;
       };
       if (!res.ok || !data.ok || !data.telegram) {
@@ -704,7 +637,7 @@ export function ConnectorsSettingsSection({
         ok?: boolean;
         latencyMs?: number;
         error?: string;
-        telegram?: TelegramConnectorStatus;
+        telegram?: TelegramConnectorPublicStatus;
       };
       if (data.telegram) setTelegram({ ...DEFAULT_TELEGRAM, ...data.telegram });
       setTgTestFeedback({
@@ -724,7 +657,7 @@ export function ConnectorsSettingsSection({
     setTgTestFeedback(null);
     setErrorBanner(null);
     try {
-      const result = await hubMutate<{ ok?: boolean; telegram?: TelegramConnectorStatus }>(
+      const result = await hubMutate<{ ok?: boolean; telegram?: TelegramConnectorPublicStatus }>(
         '/api/connectors/telegram/disconnect',
         {
           init: { method: 'POST' },

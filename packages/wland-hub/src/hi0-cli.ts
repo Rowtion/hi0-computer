@@ -15,13 +15,18 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { DEFAULT_HI0_HUB_PORT, DEFAULT_HI0_HUB_URL } from '@hi0/protocol';
+import {
+  DEFAULT_HI0_HUB_PORT,
+  DEFAULT_HI0_HUB_URL,
+  type DoctorCheckItem,
+  type DoctorCheckStatus,
+  type DoctorReport,
+} from '@hi0/protocol';
 import {
   HOST_MCP_CLIENT_IDS,
   HostMcpRegistry,
   isHostMcpClientId,
   type HostMcpClientId,
-  type HostMcpClientStatus,
 } from './host-mcp.js';
 import { getDefaultBaseDataDir, type VmRuntimeKind } from './platform.js';
 import { OsUserManager } from './users.js';
@@ -42,33 +47,7 @@ import { resolveVmRuntimeKind } from './vm-driver-factory.js';
 
 const execFileAsync = promisify(execFile);
 
-export type DoctorCheckStatus = 'pass' | 'warn' | 'fail';
-
-export interface DoctorCheckItem {
-  id: string;
-  label: string;
-  status: DoctorCheckStatus;
-  detail: string;
-  advice?: string;
-  code?: string;
-  params?: Record<string, string | number | boolean>;
-  meta?: Record<string, unknown>;
-}
-
-export interface DoctorReport {
-  ok: boolean;
-  version: string;
-  platform: NodeJS.Platform;
-  arch: string;
-  runtimeKind: VmRuntimeKind;
-  hubUrl: string;
-  checks: DoctorCheckItem[];
-  clients: {
-    detected: number;
-    connected: number;
-    items: HostMcpClientStatus[];
-  };
-}
+export type { DoctorCheckItem, DoctorCheckStatus, DoctorReport };
 
 export interface SkillInstallTargetResult {
   targetDir: string;

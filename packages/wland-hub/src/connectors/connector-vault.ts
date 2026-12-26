@@ -9,76 +9,27 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join, resolve } from 'node:path';
+import type {
+  BotGitAuthor,
+  ConnectorActorType,
+  ConnectorApprovalPolicy,
+  ConnectorId,
+  ConnectorPublicSnapshot,
+  GitHubConnectorPublicStatus,
+  SlackConnectorPublicStatus,
+  TelegramConnectorPublicStatus,
+} from '@hi0/protocol';
 
-export type ConnectorId = 'github' | 'slack' | 'telegram';
-
-export type ConnectorActorType = 'agent';
-
-export interface BotGitAuthor {
-  name: string;
-  email: string;
-}
-
-export interface GitHubConnectorPublicStatus {
-  id: 'github';
-  connected: boolean;
-  actorType: ConnectorActorType;
-  identityLabel: string | null;
-  appId: number | null;
-  appSlug: string | null;
-  htmlUrl: string | null;
-  gitAuthor: BotGitAuthor | null;
-  installationId: number | null;
-  allowedRepos: string[];
-  etagPollerEnabled: boolean;
-  autoTriageMentions: boolean;
-  processedMentionIds: string[];
-  lastEtag: string | null;
-  lastVerifiedAt: number | null;
-  updatedAt: number | null;
-}
-
-export interface SlackConnectorPublicStatus {
-  id: 'slack';
-  connected: boolean;
-  actorType: ConnectorActorType;
-  identityLabel: string | null;
-  botUserId: string | null;
-  teamName: string | null;
-  socketConnected: boolean;
-  allowedChannels: string[];
-  lastVerifiedAt: number | null;
-  updatedAt: number | null;
-}
-
-export interface TelegramConnectorPublicStatus {
-  id: 'telegram';
-  connected: boolean;
-  actorType: ConnectorActorType;
-  identityLabel: string | null;
-  botUsername: string | null;
-  botId: number | null;
-  allowedChatIds: string[];
-  pollingActive: boolean;
-  lastUpdateOffset: number;
-  pairingCodeExpiresAt: number | null;
-  lastVerifiedAt: number | null;
-  updatedAt: number | null;
-}
-
-export interface ConnectorApprovalPolicy {
-  requireApprovalForMergePr: boolean;
-  requireApprovalForPushBranch: boolean;
-  requireApprovalForUninvitedChannel: boolean;
-  requireApprovalForAllWrites: boolean;
-}
-
-export interface ConnectorPublicSnapshot {
-  github: GitHubConnectorPublicStatus;
-  slack: SlackConnectorPublicStatus;
-  telegram: TelegramConnectorPublicStatus;
-  policy: ConnectorApprovalPolicy;
-}
+export type {
+  BotGitAuthor,
+  ConnectorActorType,
+  ConnectorApprovalPolicy,
+  ConnectorId,
+  ConnectorPublicSnapshot,
+  GitHubConnectorPublicStatus,
+  SlackConnectorPublicStatus,
+  TelegramConnectorPublicStatus,
+};
 
 export interface GitHubConnectorSecrets {
   pem: string;

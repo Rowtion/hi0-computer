@@ -4,13 +4,12 @@ import { realpath as realpathAsync } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { delimiter, dirname, join, resolve, win32 } from 'node:path';
 import { promisify } from 'node:util';
+import type { GuestArch, HostPlatform, VmRuntimeKind } from '@hi0/protocol';
 import { spawnDetachedSafely } from './emitter-lifecycle.js';
 
 const execFileAsync = promisify(execFile);
 
-export type HostPlatform = 'darwin' | 'win32' | 'linux';
-export type GuestArch = 'arm64' | 'amd64';
-export type VmRuntimeKind = 'apple-container' | 'wsl2' | 'docker' | 'podman';
+export type { GuestArch, HostPlatform, VmRuntimeKind };
 
 export function getHostPlatform(platform: NodeJS.Platform = process.platform): HostPlatform {
   if (platform === 'darwin') return 'darwin';

@@ -14,6 +14,12 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { createGunzip } from 'node:zlib';
+import type {
+  RuntimeBackgroundUpdateStatus,
+  RuntimeBootstrapErrorCode,
+  RuntimeBootstrapPhase,
+  RuntimeBootstrapSnapshot,
+} from '@hi0/protocol';
 import {
   computeFileSha256,
   downloadParallelRanges,
@@ -25,7 +31,6 @@ import {
   getDefaultGuestArch,
   getHostPlatform,
   type GuestArch,
-  type HostPlatform,
   type VmRuntimeKind,
 } from './platform.js';
 import {
@@ -34,26 +39,12 @@ import {
   type RuntimeImageFormat,
 } from './vm-driver.js';
 
-export type RuntimeBootstrapPhase =
-  | 'idle'
-  | 'checking'
-  | 'need_container_cli'
-  | 'starting_engine'
-  | 'downloading'
-  | 'verifying'
-  | 'importing'
-  | 'starting_vm'
-  | 'ready'
-  | 'error';
-
-export type RuntimeBootstrapErrorCode =
-  | 'CONTAINER_CLI_MISSING'
-  | 'ENGINE_START_FAILED'
-  | 'MANIFEST_FETCH_FAILED'
-  | 'DOWNLOAD_FAILED'
-  | 'CHECKSUM_MISMATCH'
-  | 'IMPORT_FAILED'
-  | 'VM_START_FAILED';
+export type {
+  RuntimeBackgroundUpdateStatus,
+  RuntimeBootstrapErrorCode,
+  RuntimeBootstrapPhase,
+  RuntimeBootstrapSnapshot,
+};
 
 type RuntimeArchiveCompression = 'none' | 'gzip' | 'zstd';
 
@@ -80,49 +71,6 @@ interface BundledRuntimeImageSpec {
   manifest: RuntimeImageManifest;
   compression: RuntimeArchiveCompression;
   isGzip: boolean;
-}
-
-export type RuntimeBackgroundUpdateStatus =
-  | 'idle'
-  | 'checking'
-  | 'downloading'
-  | 'verifying'
-  | 'staged'
-  | 'up_to_date'
-  | 'error';
-
-export interface RuntimeBootstrapSnapshot {
-  phase: RuntimeBootstrapPhase;
-  image: string;
-  ready: boolean;
-  vmPaused?: boolean;
-  hostPlatform: HostPlatform;
-  hostArch: string;
-  runtimeEngine: VmRuntimeKind;
-  runtimeImageFormat: RuntimeImageFormat;
-  guestArch: GuestArch;
-  needsReboot: boolean;
-  containerCliInstalled: boolean | null;
-  imagePresent: boolean | null;
-  bundledImageAvailable?: boolean;
-  sourceKind?: 'bundled' | 'remote' | 'local' | null;
-  downloadedBytes: number;
-  totalBytes: number;
-  percent: number;
-  speedBps: number;
-  etaSec: number | null;
-  sourceUrl: string | null;
-  containerDownloadUrl: string;
-  error: string | null;
-  errorCode: RuntimeBootstrapErrorCode | null;
-  canRetry: boolean;
-  installedImageVersion?: string | null;
-  installedImageSha256?: string | null;
-  backgroundUpdateStatus?: RuntimeBackgroundUpdateStatus;
-  stagedUpdateReady?: boolean;
-  stagedUpdateVersion?: string | null;
-  stagedUpdateSha256?: string | null;
-  updatedAt: number;
 }
 
 export interface InstalledRuntimeImageState {

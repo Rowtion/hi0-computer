@@ -1,46 +1,14 @@
-export type RuntimeBootstrapPhase =
-  | 'idle'
-  | 'checking'
-  | 'need_container_cli'
-  | 'starting_engine'
-  | 'downloading'
-  | 'verifying'
-  | 'importing'
-  | 'starting_vm'
-  | 'ready'
-  | 'error';
+import type {
+  RuntimeBackgroundUpdateStatus,
+  RuntimeBootstrapPhase,
+  RuntimeBootstrapSnapshot,
+} from '@hi0/protocol';
 
-export type RuntimeBackgroundUpdateStatus =
-  | 'idle'
-  | 'checking'
-  | 'downloading'
-  | 'verifying'
-  | 'staged'
-  | 'up_to_date'
-  | 'error';
-
-export interface RuntimeBootstrapSnapshot {
-  phase: RuntimeBootstrapPhase;
-  ready: boolean;
-  hostPlatform?: string;
-  runtimeEngine?: 'apple-container' | 'wsl2' | 'docker' | 'podman';
-  needsReboot?: boolean;
-  containerCliInstalled?: boolean | null;
-  imagePresent?: boolean | null;
-  downloadedBytes: number;
-  totalBytes: number;
-  percent: number;
-  speedBps: number;
-  containerDownloadUrl?: string;
-  error: string | null;
-  errorCode?: string | null;
-  installedImageVersion?: string | null;
-  installedImageSha256?: string | null;
-  backgroundUpdateStatus?: RuntimeBackgroundUpdateStatus;
-  stagedUpdateReady?: boolean;
-  stagedUpdateVersion?: string | null;
-  stagedUpdateSha256?: string | null;
-}
+export type {
+  RuntimeBackgroundUpdateStatus,
+  RuntimeBootstrapPhase,
+  RuntimeBootstrapSnapshot,
+};
 
 export type BootstrapStartResult =
   | { ok: true; bootstrap: RuntimeBootstrapSnapshot | null }

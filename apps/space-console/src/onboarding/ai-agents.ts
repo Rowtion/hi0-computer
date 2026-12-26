@@ -6,47 +6,22 @@ import geminiColorIconUrl from '../assets/ai-icons/gemini-color.svg';
 import windsurfIconUrl from '../assets/ai-icons/windsurf.svg';
 import vscodeIconUrl from '../assets/ai-icons/vscode.svg';
 import opencodeIconUrl from '../assets/ai-icons/opencode.svg';
+import {
+  HOST_MCP_CLIENT_IDS,
+  type HostMcpClientId,
+  type HostMcpClientStatus,
+} from '@hi0/protocol';
 import type { MessageKey } from '../i18n';
 
 /**
  * 9 Tier-1 verified external AI clients supported for one-click MCP setup.
  * All other MCP clients connect cleanly via "Other Clients / Copy Standard MCP Config".
  */
-export const TIER1_AGENT_IDS = [
-  'antigravity',
-  'codex',
-  'claude-desktop',
-  'cursor',
-  'claude-code',
-  'gemini-cli',
-  'windsurf',
-  'vscode',
-  'opencode',
-] as const;
+export const TIER1_AGENT_IDS = HOST_MCP_CLIENT_IDS;
 
-export type BuiltinClientId = (typeof TIER1_AGENT_IDS)[number];
+export type BuiltinClientId = HostMcpClientId;
 
-export interface HostMcpClientStatus {
-  id: BuiltinClientId;
-  name: string;
-  userId: string;
-  transport: 'http' | 'stdio';
-  detected: boolean;
-  /** True when the local client config file has a valid hi0 MCP entry matching this Hub. */
-  configured?: boolean;
-  /** Backward-compatible alias for `configured` (local config file installed). */
-  connected: boolean;
-  /** True when the Hub has recorded a live MCP handshake (`lastSeenAt` present). */
-  liveHandshake?: boolean;
-  /** Epoch ms timestamp of the last live MCP request from this client, or null. */
-  lastSeenAt?: number | null;
-  needsUpgrade?: boolean;
-  configuredHubUrl?: string;
-  serverName: string;
-  configPath: string;
-  endpoint: string;
-  manualCommand: string;
-}
+export type { HostMcpClientStatus };
 
 export type AgentConnectionState = 'not_connected' | 'awaiting_handshake' | 'connected';
 
