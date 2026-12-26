@@ -114,6 +114,16 @@ pnpm deadcode:check
 Notes:
 - `pnpm typecheck:only` skips rebuilding core workspace packages when `pnpm build` has already run (matching CI); `pnpm typecheck` and `pnpm test` remain self-contained for standalone local runs.
 - `pnpm design:check` runs the design-system token and ratchet verification standalone (`pnpm test` only runs `@hi0/design-system` unit tests).
+- Set `HI0_WLAND_TEST_CONCURRENCY=2` when running `pnpm test` or `pnpm -r test` (matching Linux, Windows, and scheduled macOS CI) to cap concurrent `@hi0/wland-hub` test processes.
+
+### macOS Native Shell (`apps/mac-shell`)
+
+Run these checks locally on macOS when modifying Swift sources or macOS bundle scripts:
+
+```bash
+swift test --package-path apps/mac-shell
+HI0_BUNDLE_RUNTIME=0 pnpm mac:build
+```
 
 ### Dead-Code Ratchet (`pnpm deadcode:check`)
 
