@@ -605,6 +605,162 @@ class SessionSupervisorTests(unittest.TestCase):
         )
         self.assertEqual(res.stdout.strip(), "[]")
 
+    def test_defers_audio_daemons_until_backend_socket_ready(self) -> None:
+        wayland_sock = os.path.join(self.tmp.name, "wayland-0")
+        backend_sock = os.path.join(self.tmp.name, "backend.sock")
+        wlandr_marker = os.path.join(self.tmp.name, "wlandr.pids")
+        backend_ready_marker = os.path.join(self.tmp.name, "backend.ready")
+        pw_marker = os.path.join(self.tmp.name, "pw.pids")
+        as_marker = os.path.join(self.tmp.name, "as.pids")
+
+        delayed_launcher_code = (
+            "import os, signal, socket, time\n"
+            f"sock_path = {backend_sock!r}\n"
+            f"ready_marker = {backend_ready_marker!r}\n"
+            "stop = False\n"
+            "def _h(_s, _f):\n"
+            "    global stop\n"
+            "    stop = True\n"
+            "signal.signal(signal.SIGTERM, _h)\n"
+            "time.sleep(0.18)\n"
+            "srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+            "srv.bind(sock_path)\n"
+            "srv.listen(4)\n"
+            "srv.settimeout(0.05)\n"
+            "with open(ready_marker, 'w', encoding='utf-8') as f:\n"
+            "    f.write(f'{time.monotonic():.6f}\\n')\n"
+            "try:\n"
+            "    while not stop:\n"
+            "        try:\n"
+            "            conn, _ = srv.accept()\n"
+            "            conn.close()\n"
+            "        except TimeoutError:\n"
+            "            pass\n"
+            "finally:\n"
+            "    srv.close()\n"
+        )
+
+        sup = session_supervisor.SessionSupervisor(
+            wayland_socket=wayland_sock,
+            wlandr_cmd=_fake_wlandr_script(wayland_sock, wlandr_marker),
+            guest_launcher_cmd=[sys.executable, "-c", delayed_launcher_code],
+            atspi_cmd=None,
+            pipewire_cmd=_fake_sleep_daemon(pw_marker),
+            audio_streamer_cmd=_fake_sleep_daemon(as_marker),
+            wlandr_log=os.path.join(self.tmp.name, "wlandr.log"),
+            pipewire_log=os.path.join(self.tmp.name, "pw.log"),
+            audio_streamer_log=os.path.join(self.tmp.name, "as.log"),
+            backend_socket=backend_sock,
+            backend_ready_timeout=2.0,
+            wayland_ready_timeout=5.0,
+            poll_interval=0.05,
+            shutdown_timeout=3.0,
+        )
+
+        audio_started_when_backend_ready: list[bool] = []
+        orig_start = session_supervisor.ManagedDaemon.start
+
+        def tracked_start(
+            daemon: session_supervisor.ManagedDaemon,
+        ) -> subprocess.Popen[bytes]:
+            if daemon.name in ("pipewire", "audio-streamer"):
+                audio_started_when_backend_ready.append(
+                    session_supervisor.probe_unix_socket(backend_sock)
+                )
+            return orig_start(daemon)
+
+        result: list[int] = []
+        t0 = time.monotonic()
+        with mock.patch.object(
+            session_supervisor.ManagedDaemon, "start", tracked_start
+        ):
+            t = threading.Thread(target=lambda: result.append(sup.run()), daemon=True)
+            t.start()
+            try:
+                self.assertEqual(len(_wait_for_lines(as_marker, 1, timeout=5.0)), 1)
+                elapsed = time.monotonic() - t0
+            finally:
+                sup.request_shutdown(signal.SIGTERM)
+                t.join(timeout=5.0)
+
+        self.assertEqual(result, [0])
+        self.assertEqual(audio_started_when_backend_ready, [True, True])
+        # Started promptly once backend bound (~0.18s), well before 2.0s timeout
+        self.assertLess(elapsed, 1.5)
+
+    def test_starts_audio_daemons_after_backend_ready_timeout_expires(self) -> None:
+        wayland_sock = os.path.join(self.tmp.name, "wayland-0")
+        backend_sock = os.path.join(self.tmp.name, "backend-never.sock")
+        wlandr_marker = os.path.join(self.tmp.name, "wlandr.pids")
+        launcher_marker = os.path.join(self.tmp.name, "launcher.pids")
+        as_marker = os.path.join(self.tmp.name, "as.pids")
+
+        sup = session_supervisor.SessionSupervisor(
+            wayland_socket=wayland_sock,
+            wlandr_cmd=_fake_wlandr_script(wayland_sock, wlandr_marker),
+            guest_launcher_cmd=_fake_sleep_daemon(launcher_marker),
+            atspi_cmd=None,
+            audio_streamer_cmd=_fake_sleep_daemon(as_marker),
+            wlandr_log=os.path.join(self.tmp.name, "wlandr.log"),
+            audio_streamer_log=os.path.join(self.tmp.name, "as.log"),
+            backend_socket=backend_sock,
+            backend_ready_timeout=0.2,
+            wayland_ready_timeout=5.0,
+            poll_interval=0.05,
+            shutdown_timeout=3.0,
+        )
+
+        start_times: dict[str, float] = {}
+        orig_start = session_supervisor.ManagedDaemon.start
+
+        def tracked_start(
+            daemon: session_supervisor.ManagedDaemon,
+        ) -> subprocess.Popen[bytes]:
+            start_times[daemon.name] = time.monotonic()
+            return orig_start(daemon)
+
+        result: list[int] = []
+        with mock.patch.object(
+            session_supervisor.ManagedDaemon, "start", tracked_start
+        ):
+            t = threading.Thread(target=lambda: result.append(sup.run()), daemon=True)
+            t.start()
+            try:
+                self.assertEqual(len(_wait_for_lines(as_marker, 1, timeout=5.0)), 1)
+            finally:
+                sup.request_shutdown(signal.SIGTERM)
+                t.join(timeout=5.0)
+
+        self.assertEqual(result, [0])
+        self.assertIn("guest-launcher", start_times)
+        self.assertIn("audio-streamer", start_times)
+        self.assertGreaterEqual(
+            start_times["audio-streamer"] - start_times["guest-launcher"], 0.16
+        )
+
+    def test_main_passes_unix_socket_as_backend_socket(self) -> None:
+        fake_sup = mock.Mock()
+        fake_sup._atspi = None
+        fake_sup.run.return_value = 0
+        with (
+            mock.patch.object(
+                session_supervisor, "SessionSupervisor", return_value=fake_sup
+            ) as mock_cls,
+            mock.patch.object(session_supervisor.signal, "signal"),
+        ):
+            rc = session_supervisor.main(
+                [
+                    "--unix-socket",
+                    "/tmp/custom-backend.sock",
+                    "--atspi-bin",
+                    "/nonexistent/atspi",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            mock_cls.call_args.kwargs["backend_socket"], "/tmp/custom-backend.sock"
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

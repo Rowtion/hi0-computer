@@ -40,6 +40,7 @@ DEFAULT_WIREPLUMBER_LOG = "/tmp/hi0-wireplumber.log"
 DEFAULT_AUDIO_STREAMER_LOG = "/tmp/hi0-audio-streamer.log"
 
 DEFAULT_WAYLAND_READY_TIMEOUT_SEC = 10.0
+DEFAULT_BACKEND_READY_TIMEOUT_SEC = 1.5
 DEFAULT_POLL_INTERVAL_SEC = 0.1
 DEFAULT_MAX_RESTARTS = 5
 DEFAULT_INITIAL_BACKOFF_SEC = 0.5
@@ -233,6 +234,8 @@ class SessionSupervisor:
         wireplumber_log: str | None = DEFAULT_WIREPLUMBER_LOG,
         audio_streamer_cmd: list[str] | None = None,
         audio_streamer_log: str | None = DEFAULT_AUDIO_STREAMER_LOG,
+        backend_socket: str | None = None,
+        backend_ready_timeout: float = DEFAULT_BACKEND_READY_TIMEOUT_SEC,
         wayland_ready_timeout: float = DEFAULT_WAYLAND_READY_TIMEOUT_SEC,
         poll_interval: float = DEFAULT_POLL_INTERVAL_SEC,
         max_restarts: int = DEFAULT_MAX_RESTARTS,
@@ -243,6 +246,8 @@ class SessionSupervisor:
         auth_proxy_watch_fd: int | None = None,
     ) -> None:
         self.wayland_socket = wayland_socket
+        self.backend_socket = backend_socket
+        self.backend_ready_timeout = backend_ready_timeout
         self.wayland_ready_timeout = wayland_ready_timeout
         self.poll_interval = poll_interval
         self.shutdown_timeout = shutdown_timeout
@@ -374,6 +379,25 @@ class SessionSupervisor:
             )
         return False
 
+    def _wait_for_backend_ready(self) -> bool:
+        if not self.backend_socket or self.backend_ready_timeout <= 0:
+            return False
+        deadline = time.monotonic() + self.backend_ready_timeout
+        step = min(self.poll_interval, 0.025)
+        while not self._shutdown_event.is_set():
+            if self.is_auth_proxy_dead():
+                return False
+            proc = self._guest_launcher.proc
+            if proc is None or proc.poll() is not None:
+                return False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if probe_unix_socket(self.backend_socket, timeout=min(0.25, remaining)):
+                return True
+            self._shutdown_event.wait(min(step, max(0.005, remaining)))
+        return False
+
     def _stop_all(self) -> None:
         # Terminate in reverse startup order: audio daemons, guest-launcher, wlandr, at-spi-bus-launcher.
         active = [
@@ -437,13 +461,17 @@ class SessionSupervisor:
             self._daemons.append(self._guest_launcher)
             self._guest_launcher.start()
 
-            for audio_daemon in self._audio_daemons:
-                self._daemons.append(audio_daemon)
-                audio_daemon.start()
+            if self._audio_daemons or self._audio_streamer is not None:
+                if self.backend_socket:
+                    self._wait_for_backend_ready()
+                if not self._shutdown_event.is_set() and not self.is_auth_proxy_dead():
+                    for audio_daemon in self._audio_daemons:
+                        self._daemons.append(audio_daemon)
+                        audio_daemon.start()
 
-            if self._audio_streamer is not None:
-                self._daemons.append(self._audio_streamer)
-                self._audio_streamer.start()
+                    if self._audio_streamer is not None:
+                        self._daemons.append(self._audio_streamer)
+                        self._audio_streamer.start()
 
             while not self._shutdown_event.is_set():
                 if self.is_auth_proxy_dead():
@@ -767,6 +795,7 @@ def main(argv: list[str] | None = None) -> int:
         pipewire_pulse_cmd=pipewire_pulse_cmd,
         wireplumber_cmd=wireplumber_cmd,
         audio_streamer_cmd=audio_streamer_cmd,
+        backend_socket=args.unix_socket,
         wayland_ready_timeout=args.wayland_ready_timeout,
         auth_proxy_watch_fd=watch_fd,
     )

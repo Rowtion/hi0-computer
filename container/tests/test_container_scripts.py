@@ -19,6 +19,7 @@ ENTRYPOINT_SH = os.path.join(CONTAINER_DIR, "entrypoint.sh")
 BOOT_SETUP_PY = os.path.join(CONTAINER_DIR, "hi0_guest", "boot_setup.py")
 FIREWALL_SH = os.path.join(CONTAINER_DIR, "firewall.sh")
 PROFILE_SH = os.path.join(CONTAINER_DIR, "configs", "hi0-profile.sh")
+GUI_SESSION_SH = os.path.join(CONTAINER_DIR, "configs", "hi0-gui-session.sh")
 GTK3_INI = os.path.join(CONTAINER_DIR, "configs", "gtk-settings.ini")
 GTK4_INI = os.path.join(CONTAINER_DIR, "configs", "gtk-4.0-settings.ini")
 GTK4_DARK_CSS = os.path.join(CONTAINER_DIR, "configs", "gtk-4.0-dark.css")
@@ -330,8 +331,25 @@ class TestContainerScriptsHardening(unittest.TestCase):
             res.returncode, 0, f"entrypoint.sh syntax check failed: {res.stderr}"
         )
 
+        res_session = subprocess.run(
+            ["sh", "-n", GUI_SESSION_SH],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(
+            res_session.returncode,
+            0,
+            f"hi0-gui-session.sh syntax check failed: {res_session.stderr}",
+        )
+
         with open(ENTRYPOINT_SH, encoding="utf-8") as f:
             text = f.read()
+        with open(GUI_SESSION_SH, encoding="utf-8") as f:
+            session_text = f.read()
+        with open(CONTAINERFILE, encoding="utf-8") as f:
+            cf_text = f.read()
         with open(BOOT_SETUP_PY, encoding="utf-8") as f:
             boot_text = f.read()
         with open(FIREWALL_SH, encoding="utf-8") as f:
@@ -378,12 +396,32 @@ class TestContainerScriptsHardening(unittest.TestCase):
             boot_text,
         )
 
+        # Pre-baked /run/hi0-gui-session.sh in Containerfile with tmpfs-only restore in entrypoint.sh
+        self.assertNotIn("HI0_GUI_SESSION_EOF", text)
+        self.assertIn(
+            "if [ ! -f /run/hi0-gui-session.sh ] || [ -L /run/hi0-gui-session.sh ]; then",
+            text,
+        )
+        self.assertIn(
+            "cp /usr/local/lib/hi0/hi0-gui-session.sh /run/hi0-gui-session.sh", text
+        )
+        self.assertIn(
+            "COPY configs/hi0-gui-session.sh /usr/local/lib/hi0/hi0-gui-session.sh",
+            cf_text,
+        )
+        self.assertIn(
+            "install -D -m 0755 /usr/local/lib/hi0/hi0-gui-session.sh /run/hi0-gui-session.sh",
+            cf_text,
+        )
+        self.assertNotIn("ls -A /usr/lib/*/dri", session_text)
+        self.assertIn("for _hi0_dri_entry in /usr/lib/*/dri/*; do", session_text)
+
         # Unified PYTHONUSERBASE=/opt/hi0-apps/user/python
-        self.assertIn("export PYTHONUSERBASE=/opt/hi0-apps/user/python", text)
-        self.assertIn("/opt/hi0-apps/user/python/bin", text)
+        self.assertIn("export PYTHONUSERBASE=/opt/hi0-apps/user/python", session_text)
+        self.assertIn("/opt/hi0-apps/user/python/bin", session_text)
 
         # Proxy propagation owned by firewall.sh and sourced in /run/hi0-gui-session.sh
-        self.assertIn("/run/hi0-proxy.env", text)
+        self.assertIn("/run/hi0-proxy.env", session_text)
         self.assertIn("HI0_EGRESS_PROXY_URL", fw_text)
         self.assertIn("/etc/environment", fw_text)
         self.assertIn("/run/hi0-proxy.env", fw_text)
@@ -423,7 +461,9 @@ class TestContainerScriptsHardening(unittest.TestCase):
         )
         self.assertIn(f"{expected_setpriv_prefix}python3 -c '", text)
         self.assertIn("os.killpg(child.pid, sig)", text)
-        self.assertIn("/usr/local/lib/hi0/hi0_guest/session_supervisor.py", text)
+        self.assertIn(
+            "/usr/local/lib/hi0/hi0_guest/session_supervisor.py", session_text
+        )
         self.assertIn("HI0_AUTH_PROXY_SHUTDOWN_FD=5", text)
         self.assertIn("export HI0_AUTH_PROXY_WATCH_FD=4", text)
         # UID 1000 PID 1 exec setpriv lines MUST NOT set --no-new-privs (so sudo works)
@@ -460,6 +500,8 @@ class TestContainerScriptsHardening(unittest.TestCase):
 
         with open(ENTRYPOINT_SH, encoding="utf-8") as f:
             ep_text = f.read()
+        with open(GUI_SESSION_SH, encoding="utf-8") as f:
+            session_text = f.read()
         with open(BOOT_SETUP_PY, encoding="utf-8") as f:
             boot_text = f.read()
 
@@ -489,7 +531,7 @@ class TestContainerScriptsHardening(unittest.TestCase):
         self.assertIn("/usr/local/lib/hi0/hi0_guest/auth_proxy.py", ep_text)
         self.assertIn(
             "--unix-socket /run/hi0-launcher/backend.sock --allowed-peer-uid 1001",
-            ep_text,
+            session_text,
         )
 
         # Live behavioral test of stage_launcher_token: refuses symlink secret, unlinks symlink dest, atomic 0600 write
@@ -666,7 +708,7 @@ class TestContainerScriptsHardening(unittest.TestCase):
         with (
             mock.patch.object(os, "getgrouplist", return_value=[1000, 44]),
             mock.patch.object(boot_setup.grp, "getgrgid") as mock_getgrgid,
-            mock.patch.object(boot_setup.subprocess, "run") as mock_sub_run,
+            mock.patch.object(subprocess, "run") as mock_sub_run,
         ):
             mock_sub_run.return_value = subprocess.CompletedProcess([], 0)
             mock_getgrgid.return_value = mock.Mock(gr_name="hi0host_2000")
@@ -855,6 +897,290 @@ class TestContainerScriptsHardening(unittest.TestCase):
                 (os.path.join(src_dir, "settings.ini"), 1000, 1000),
                 chowned,
             )
+
+    def test_boot_setup_cold_import_defers_heavy_stdlib_modules(self) -> None:
+        code = (
+            "import sys\n"
+            f"sys.path.insert(0, {CONTAINER_DIR!r})\n"
+            "import hi0_guest.boot_setup\n"
+            "heavy = ['re', 'shutil', 'subprocess', 'typing', 'base64', 'glob', 'json']\n"
+            "loaded = [m for m in heavy if m in sys.modules]\n"
+            "print(','.join(loaded))\n"
+        )
+        res = subprocess.run(
+            [sys.executable, "-I", "-c", code],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+        )
+        self.assertEqual(res.stdout.strip(), "")
+
+    def test_boot_setup_posix_fast_path_and_acl_fallback(self) -> None:
+        def _fake_stat(mode: int, uid: int, gid: int) -> os.stat_result:
+            return os.stat_result((mode, 0, 0, 1, uid, gid, 0, 0, 0, 0))
+
+        rw_vfs = mock.Mock(f_flag=0)
+        ro_vfs = mock.Mock(f_flag=getattr(os, "ST_RDONLY", 1))
+
+        # 1. Unit tests for _guiuser_posix_has_access across owner/group/other/parent/symlink/ro-mount
+        stat_map = {
+            "/": _fake_stat(stat.S_IFDIR | 0o755, 0, 0),
+            "/workspace": _fake_stat(stat.S_IFDIR | 0o755, 0, 0),
+            "/workspace/owner": _fake_stat(stat.S_IFDIR | 0o700, 1000, 1000),
+            "/workspace/group": _fake_stat(stat.S_IFDIR | 0o770, 0, 2000),
+            "/workspace/other_rx": _fake_stat(stat.S_IFDIR | 0o755, 0, 0),
+            "/workspace/acl_only": _fake_stat(stat.S_IFDIR | 0o700, 0, 0),
+            "/workspace/link": _fake_stat(stat.S_IFLNK | 0o777, 1000, 1000),
+            "/locked": _fake_stat(stat.S_IFDIR | 0o700, 0, 0),
+            "/locked/child": _fake_stat(stat.S_IFDIR | 0o777, 1000, 1000),
+        }
+
+        def _mock_lstat(path: str) -> os.stat_result:
+            if path in stat_map:
+                return stat_map[path]
+            raise FileNotFoundError(path)
+
+        with (
+            mock.patch.object(os, "lstat", side_effect=_mock_lstat),
+            mock.patch.object(os, "statvfs", return_value=rw_vfs),
+        ):
+            gids = {1000, 2000}
+            self.assertTrue(
+                boot_setup._guiuser_posix_has_access(
+                    "/workspace/owner",
+                    read=True,
+                    write=True,
+                    execute=True,
+                    gui_gids=gids,
+                )
+            )
+            self.assertTrue(
+                boot_setup._guiuser_posix_has_access(
+                    "/workspace/group",
+                    read=True,
+                    write=True,
+                    execute=True,
+                    gui_gids=gids,
+                )
+            )
+            self.assertTrue(
+                boot_setup._guiuser_posix_has_access(
+                    "/workspace/other_rx",
+                    read=True,
+                    execute=True,
+                    gui_gids=gids,
+                )
+            )
+            self.assertFalse(
+                boot_setup._guiuser_posix_has_access(
+                    "/workspace/other_rx",
+                    read=True,
+                    write=True,
+                    execute=True,
+                    gui_gids=gids,
+                )
+            )
+            # ACL-only root-owned 0700 dir fails POSIX fast path so caller falls back to setpriv
+            self.assertFalse(
+                boot_setup._guiuser_posix_has_access(
+                    "/workspace/acl_only",
+                    read=True,
+                    write=True,
+                    execute=True,
+                    gui_gids=gids,
+                )
+            )
+            # Symlink leaf rejected
+            self.assertFalse(
+                boot_setup._guiuser_posix_has_access(
+                    "/workspace/link",
+                    read=True,
+                    write=True,
+                    execute=True,
+                    gui_gids=gids,
+                )
+            )
+            # Non-traversable ancestor directory rejected
+            self.assertFalse(
+                boot_setup._guiuser_posix_has_access(
+                    "/locked/child",
+                    read=True,
+                    write=True,
+                    execute=True,
+                    gui_gids=gids,
+                )
+            )
+
+        # Read-only mount rejects write fast path while still permitting read+execute
+        with (
+            mock.patch.object(os, "lstat", side_effect=_mock_lstat),
+            mock.patch.object(os, "statvfs", return_value=ro_vfs),
+        ):
+            self.assertFalse(
+                boot_setup._guiuser_posix_has_access(
+                    "/workspace/owner",
+                    read=True,
+                    write=True,
+                    execute=True,
+                    gui_gids={1000},
+                )
+            )
+            self.assertTrue(
+                boot_setup._guiuser_posix_has_access(
+                    "/workspace/owner",
+                    read=True,
+                    execute=True,
+                    gui_gids={1000},
+                )
+            )
+
+        # 2. align_workspace_groups_and_permissions skips _run_as_guiuser when POSIX fast path succeeds
+        ws_ok_map = {
+            "/": _fake_stat(stat.S_IFDIR | 0o755, 0, 0),
+            "/workspace": _fake_stat(stat.S_IFDIR | 0o755, 0, 0),
+            "/workspace/downloads": _fake_stat(stat.S_IFDIR | 0o755, 1000, 1000),
+            "/workspace/out": _fake_stat(stat.S_IFDIR | 0o775, 0, 2000),
+            "/workspace/input": _fake_stat(stat.S_IFDIR | 0o755, 0, 0),
+        }
+        with (
+            mock.patch.object(
+                os,
+                "lstat",
+                side_effect=lambda p: (
+                    ws_ok_map[p]
+                    if p in ws_ok_map
+                    else (_ for _ in ()).throw(FileNotFoundError(p))
+                ),
+            ),
+            mock.patch.object(os, "statvfs", return_value=rw_vfs),
+            mock.patch.object(os, "getgrouplist", return_value=[1000, 2000]),
+            mock.patch.object(boot_setup, "ensure_host_groups", return_value=[]),
+            mock.patch.object(boot_setup, "_run_as_guiuser") as mock_run_as,
+        ):
+            boot_setup.align_workspace_groups_and_permissions()
+            mock_run_as.assert_not_called()
+
+        # 3. align_workspace_groups_and_permissions falls back to _run_as_guiuser on ACL-backed dirs
+        ws_acl_map = dict(ws_ok_map)
+        ws_acl_map["/workspace/downloads"] = _fake_stat(stat.S_IFDIR | 0o700, 0, 0)
+        with (
+            mock.patch.object(
+                os,
+                "lstat",
+                side_effect=lambda p: (
+                    ws_acl_map[p]
+                    if p in ws_acl_map
+                    else (_ for _ in ()).throw(FileNotFoundError(p))
+                ),
+            ),
+            mock.patch.object(os, "statvfs", return_value=rw_vfs),
+            mock.patch.object(os, "getgrouplist", return_value=[1000, 2000]),
+            mock.patch.object(boot_setup, "ensure_host_groups", return_value=[]),
+            mock.patch.object(
+                boot_setup, "_run_as_guiuser", return_value=0
+            ) as mock_run_as,
+        ):
+            boot_setup.align_workspace_groups_and_permissions()
+            mock_run_as.assert_called_once()
+
+        # 4. detect_gpu_and_write_json skips _run_as_guiuser when /dev/dxg POSIX mode grants rw,
+        #    and falls back to _run_as_guiuser when mode bits do not confirm access (e.g. ACL).
+        with tempfile.TemporaryDirectory() as tmp:
+            real_tmp = os.path.realpath(tmp)
+            fake_dxg = os.path.join(real_tmp, "dxg")
+            with open(fake_dxg, "w", encoding="utf-8") as df:
+                df.write("")
+            os.chmod(fake_dxg, 0o666)
+            wsl_lib = os.path.join(real_tmp, "wsl-lib")
+            os.makedirs(wsl_lib, exist_ok=True)
+            with open(
+                os.path.join(wsl_lib, "libd3d12.so"), "w", encoding="utf-8"
+            ) as lf:
+                lf.write("")
+
+            with (
+                mock.patch.object(
+                    boot_setup, "_guiuser_posix_has_access", return_value=True
+                ),
+                mock.patch.object(boot_setup, "_run_as_guiuser") as mock_run_as,
+                mock.patch(
+                    "glob.glob", return_value=["/usr/lib/x86_64/dri/d3d12_dri.so"]
+                ),
+            ):
+                payload_fast = boot_setup.detect_gpu_and_write_json(
+                    "auto",
+                    gpu_dir=real_tmp,
+                    dxg_path=fake_dxg,
+                    wsl_lib_dir=wsl_lib,
+                )
+                self.assertTrue(payload_fast["available"])
+                self.assertTrue(payload_fast["active"])
+                mock_run_as.assert_not_called()
+
+            with (
+                mock.patch.object(
+                    boot_setup, "_guiuser_posix_has_access", return_value=False
+                ),
+                mock.patch.object(
+                    boot_setup, "_run_as_guiuser", return_value=0
+                ) as mock_run_as,
+                mock.patch(
+                    "glob.glob", return_value=["/usr/lib/x86_64/dri/d3d12_dri.so"]
+                ),
+            ):
+                payload_acl = boot_setup.detect_gpu_and_write_json(
+                    "auto",
+                    gpu_dir=real_tmp,
+                    dxg_path=fake_dxg,
+                    wsl_lib_dir=wsl_lib,
+                )
+                self.assertTrue(payload_acl["available"])
+                self.assertTrue(payload_acl["active"])
+                mock_run_as.assert_called_once()
+
+    def test_prebaked_gui_session_script_dri_glob_check(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dri_dir = os.path.join(tmp, "x86_64-linux-gnu", "dri")
+            os.makedirs(dri_dir, exist_ok=True)
+            glob_expr = os.path.join(tmp, "*", "dri", "*")
+            snippet = (
+                "set -eu\n"
+                "_hi0_has_dri=0\n"
+                f"for _hi0_dri_entry in {glob_expr}; do\n"
+                '  if [ -e "$_hi0_dri_entry" ]; then\n'
+                "    _hi0_has_dri=1\n"
+                "    break\n"
+                "  fi\n"
+                "done\n"
+                'if [ "$_hi0_has_dri" -eq 0 ]; then\n'
+                "  export GSK_RENDERER=cairo\n"
+                "fi\n"
+                'printf "%s" "${GSK_RENDERER:-}"\n'
+            )
+            empty_res = subprocess.run(
+                ["sh", "-c", snippet],
+                check=True,
+                capture_output=True,
+                text=True,
+                env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+                timeout=10,
+            )
+            self.assertEqual(empty_res.stdout, "cairo")
+
+            with open(
+                os.path.join(dri_dir, "d3d12_dri.so"), "w", encoding="utf-8"
+            ) as f:
+                f.write("")
+            present_res = subprocess.run(
+                ["sh", "-c", snippet],
+                check=True,
+                capture_output=True,
+                text=True,
+                env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+                timeout=10,
+            )
+            self.assertEqual(present_res.stdout, "")
 
 
 if __name__ == "__main__":

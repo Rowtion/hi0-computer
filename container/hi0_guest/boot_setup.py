@@ -7,19 +7,12 @@ multiple cold-started Python helpers with a single precompiled module.
 
 from __future__ import annotations
 
-import base64
 import errno
-import glob
 import grp
-import json
 import os
 import pwd
-import re
-import shutil
 import stat
-import subprocess
 from collections.abc import Iterable
-from typing import Any
 
 GUI_UID = 1000
 GUI_GID = 1000
@@ -27,8 +20,6 @@ LAUNCHER_UID = 1001
 LAUNCHER_GID = 1001
 
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
-_OPT_APP_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
-_MOUNT_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 _ROOT_SYS_DIRS = (
     "/opt/hi0-apps",
@@ -529,6 +520,8 @@ def seed_and_link_persist_dir(
         if stat.S_ISLNK(st.st_mode):
             _replace_symlink(src_clean, dst_clean)
         elif stat.S_ISDIR(st.st_mode) and path_has_no_symlinks(dst_clean):
+            import shutil
+
             try:
                 if not os.listdir(src_clean) and os.listdir(dst_clean):
                     shutil.copytree(
@@ -673,6 +666,8 @@ def _migrate_legacy_gui_dotfiles() -> None:
     ):
         try:
             if not os.listdir(new_ssh):
+                import shutil
+
                 shutil.copytree(legacy_ssh, new_ssh, symlinks=True, dirs_exist_ok=True)
                 _chown_recursive_nofollow(new_ssh, GUI_UID, GUI_GID)
         except OSError:
@@ -683,6 +678,8 @@ def setup_wsl_mounts() -> None:
     """Mount explicitly authorized Windows host directories via drvfs in WSL2 mode."""
     if os.environ.get("HI0_WSL_MODE") != "1":
         return
+
+    import subprocess
 
     shm_size = (os.environ.get("HI0_SHM_SIZE") or "").strip()
     if shm_size and os.path.isdir("/dev/shm"):
@@ -699,6 +696,8 @@ def setup_wsl_mounts() -> None:
         os.makedirs("/workspace", exist_ok=True)
         ws_path = ""
         if ws_b64:
+            import base64
+
             try:
                 ws_path = base64.b64decode(ws_b64).decode("utf-8").strip()
             except (ValueError, UnicodeDecodeError):
@@ -742,13 +741,19 @@ def setup_wsl_mounts() -> None:
 
     projects_b64 = os.environ.get("HI0_MOUNT_PROJECTS_B64") or ""
     if projects_b64:
+        import base64
+        import json
+
         os.makedirs("/projects", exist_ok=True)
         try:
             raw = base64.b64decode(projects_b64).decode("utf-8")
             items = json.loads(raw)
         except (ValueError, UnicodeDecodeError):
             items = []
-        if isinstance(items, list):
+        if isinstance(items, list) and items:
+            import re
+
+            mount_name_re = re.compile(r"^[A-Za-z0-9._-]+$")
             for item in items:
                 if not isinstance(item, dict):
                     continue
@@ -758,7 +763,7 @@ def setup_wsl_mounts() -> None:
                 if (
                     not win_path
                     or not mount_name
-                    or not _MOUNT_NAME_RE.match(mount_name)
+                    or not mount_name_re.match(mount_name)
                 ):
                     continue
                 target = os.path.join("/projects", mount_name)
@@ -856,26 +861,30 @@ def setup_filesystem() -> None:
         entries = os.listdir(opt_root)
     except OSError:
         entries = []
-    for opt_name in entries:
-        if not _OPT_APP_NAME_RE.match(opt_name):
-            continue
-        opt_dir = os.path.join(opt_root, opt_name)
-        try:
-            st = os.lstat(opt_dir)
-        except OSError:
-            continue
-        if not stat.S_ISDIR(st.st_mode):
-            continue
-        dst = os.path.join("/opt", opt_name)
-        try:
-            dst_st = os.lstat(dst)
-        except FileNotFoundError:
-            _replace_symlink(opt_dir, dst)
-        except OSError:
-            continue
-        else:
-            if stat.S_ISLNK(dst_st.st_mode):
+    if entries:
+        import re
+
+        opt_app_name_re = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+        for opt_name in entries:
+            if not opt_app_name_re.match(opt_name):
+                continue
+            opt_dir = os.path.join(opt_root, opt_name)
+            try:
+                st = os.lstat(opt_dir)
+            except OSError:
+                continue
+            if not stat.S_ISDIR(st.st_mode):
+                continue
+            dst = os.path.join("/opt", opt_name)
+            try:
+                dst_st = os.lstat(dst)
+            except FileNotFoundError:
                 _replace_symlink(opt_dir, dst)
+            except OSError:
+                continue
+            else:
+                if stat.S_ISLNK(dst_st.st_mode):
+                    _replace_symlink(opt_dir, dst)
 
     safe_chmod(
         0o700,
@@ -998,6 +1007,8 @@ def ensure_host_groups(
     for gid in candidate_gids:
         if gid in current_gids:
             continue
+        import subprocess
+
         grp_name = ""
         try:
             grp_name = grp.getgrgid(gid).gr_name
@@ -1026,7 +1037,90 @@ def ensure_host_groups(
     return added
 
 
+def _get_guiuser_gids(
+    username: str = "guiuser", primary_gid: int = GUI_GID
+) -> set[int]:
+    try:
+        return set(os.getgrouplist(username, primary_gid))
+    except (OSError, PermissionError):
+        return {primary_gid}
+
+
+def _stat_mode_grants(
+    st: os.stat_result, required_bits: int, uid: int, gids: set[int]
+) -> bool:
+    mode = stat.S_IMODE(st.st_mode)
+    if st.st_uid == uid:
+        effective = (mode >> 6) & 0o7
+    elif st.st_gid in gids:
+        effective = (mode >> 3) & 0o7
+    else:
+        effective = mode & 0o7
+    return (effective & required_bits) == required_bits
+
+
+def _guiuser_posix_has_access(
+    path: str,
+    *,
+    read: bool = False,
+    write: bool = False,
+    execute: bool = False,
+    gui_gids: set[int] | None = None,
+) -> bool:
+    """Fast in-process POSIX DAC check for guiuser without spawning setpriv.
+
+    Returns True only when ``path`` has no symlink components, POSIX owner/group/other
+    mode bits confirm access (including execute traversal on ancestor directories),
+    and write checks are not on a read-only mount. Returns False conservatively so
+    callers fall back to ``_run_as_guiuser`` (handling POSIX ACLs or non-standard
+    UID mappings).
+    """
+    p = _strip_trailing_slashes(path)
+    if not p or not path_has_no_symlinks(p):
+        return False
+    try:
+        st = os.lstat(p)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return False
+
+    gids = _get_guiuser_gids() if gui_gids is None else gui_gids
+    required = (0o4 if read else 0) | (0o2 if write else 0) | (0o1 if execute else 0)
+    if not _stat_mode_grants(st, required, GUI_UID, gids):
+        return False
+
+    # Verify execute traversal permission on all ancestor directories up to root.
+    cur = p
+    while cur and cur not in ("/", "."):
+        parent = resolve_parent_dir(cur)
+        if not parent or parent == cur:
+            break
+        try:
+            pst = os.lstat(parent)
+        except OSError:
+            return False
+        if not stat.S_ISDIR(pst.st_mode):
+            return False
+        if not _stat_mode_grants(pst, 0o1, GUI_UID, gids):
+            return False
+        cur = parent
+
+    if write:
+        try:
+            vfs = os.statvfs(p)
+        except OSError:
+            return False
+        if vfs.f_flag & getattr(os, "ST_RDONLY", 1):
+            return False
+
+    return True
+
+
 def _run_as_guiuser(cmd: list[str]) -> int:
+    import shutil
+    import subprocess
+
     if shutil.which("setpriv"):
         full = [
             "setpriv",
@@ -1045,6 +1139,8 @@ def _run_as_guiuser(cmd: list[str]) -> int:
 
 
 def _can_rw_dir(path: str) -> bool:
+    if _guiuser_posix_has_access(path, read=True, write=True, execute=True):
+        return True
     return (
         _run_as_guiuser(
             [
@@ -1060,6 +1156,8 @@ def _can_rw_dir(path: str) -> bool:
 
 
 def _can_rx_dir(path: str) -> bool:
+    if _guiuser_posix_has_access(path, read=True, execute=True):
+        return True
     return (
         _run_as_guiuser(["/bin/sh", "-c", 'test -r "$1" && test -x "$1"', "--", path])
         == 0
@@ -1101,6 +1199,40 @@ def align_workspace_groups_and_permissions() -> None:
     if not (ws_dl_ok or ws_out_ok or ws_in_ok):
         return
 
+    gui_gids = _get_guiuser_gids()
+    if (
+        (
+            not ws_dl_ok
+            or _guiuser_posix_has_access(
+                "/workspace/downloads",
+                read=True,
+                write=True,
+                execute=True,
+                gui_gids=gui_gids,
+            )
+        )
+        and (
+            not ws_out_ok
+            or _guiuser_posix_has_access(
+                "/workspace/out",
+                read=True,
+                write=True,
+                execute=True,
+                gui_gids=gui_gids,
+            )
+        )
+        and (
+            not ws_in_ok
+            or _guiuser_posix_has_access(
+                "/workspace/input",
+                read=True,
+                execute=True,
+                gui_gids=gui_gids,
+            )
+        )
+    ):
+        return
+
     fast_script = (
         'if [ "$1" = "1" ]; then test -r /workspace/downloads && test -w /workspace/downloads && test -x /workspace/downloads || exit 1; fi\n'
         'if [ "$2" = "1" ]; then test -r /workspace/out && test -w /workspace/out && test -x /workspace/out || exit 1; fi\n'
@@ -1119,6 +1251,8 @@ def align_workspace_groups_and_permissions() -> None:
     )
     if fast_rc == 0:
         return
+
+    import shutil
 
     has_setfacl = bool(shutil.which("setfacl"))
     for ws_dir, present in (
@@ -1140,6 +1274,8 @@ def align_workspace_groups_and_permissions() -> None:
             except OSError:
                 pass
         if not _can_rw_dir(ws_dir) and has_setfacl:
+            import subprocess
+
             subprocess.run(
                 ["setfacl", "-m", "u:guiuser:rwx", ws_dir],
                 stdout=subprocess.DEVNULL,
@@ -1210,6 +1346,8 @@ def ensure_wsl_ldconfig(
             needs_run = True
 
     if needs_run:
+        import subprocess
+
         subprocess.run(
             ldconfig_cmd or ["ldconfig"],
             stdout=subprocess.DEVNULL,
@@ -1226,8 +1364,10 @@ def detect_gpu_and_write_json(
     gpu_dir: str = "/run/hi0-gui",
     dxg_path: str = "/dev/dxg",
     wsl_lib_dir: str = "/usr/lib/wsl/lib",
-) -> dict[str, Any]:
+) -> dict[str, object]:
     """Detect WSL2 vGPU/CUDA and atomically persist ``/run/hi0-gui/gpu.json``."""
+    import glob
+
     norm_mode = mode if mode is not None else os.environ.get("HI0_GPU") or "auto"
     norm_mode = norm_mode.strip().lower() or "auto"
     has_dxg = os.path.exists(dxg_path)
@@ -1249,7 +1389,7 @@ def detect_gpu_and_write_json(
     )
     gui_can_access = False
     if has_dxg:
-        gui_can_access = (
+        gui_can_access = _guiuser_posix_has_access(dxg_path, read=True, write=True) or (
             _run_as_guiuser(
                 ["/bin/sh", "-c", 'test -r "$1" && test -w "$1"', "--", dxg_path]
             )
@@ -1278,7 +1418,7 @@ def detect_gpu_and_write_json(
         elif not gui_can_access:
             reason = "guiuser lacks read/write access to /dev/dxg"
 
-    payload: dict[str, Any] = {
+    payload: dict[str, object] = {
         "mode": norm_mode,
         "available": available,
         "active": active,
@@ -1296,6 +1436,8 @@ def detect_gpu_and_write_json(
         and not os.path.islink(gpu_dir)
         and path_has_no_symlinks(gpu_dir)
     ):
+        import json
+
         tmp_path = os.path.join(gpu_dir, f".gpu.json.{os.getpid()}.tmp")
         try:
             os.unlink(tmp_path)
@@ -1345,6 +1487,8 @@ def _ensure_hi0launcher_user() -> None:
         return
     except KeyError:
         pass
+    import subprocess
+
     subprocess.run(
         ["groupadd", "--gid", str(LAUNCHER_GID), "hi0launcher"],
         stdout=subprocess.DEVNULL,
