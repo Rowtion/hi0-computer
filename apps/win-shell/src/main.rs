@@ -2310,6 +2310,253 @@ fn show_webview2_error_dialog(locale: &str, detail: &str) {
     }
 }
 
+enum WebViewInitialContent<'a> {
+    Url(&'a str),
+    Html(&'a str),
+}
+
+struct WebViewRebuildLog<'a> {
+    success: Option<&'a str>,
+    error_prefix: &'a str,
+    dialog_detail: Option<&'a str>,
+}
+
+struct ShellController {
+    window: Window,
+    webview: Option<wry::WebView>,
+    webview_factory: WebViewFactory,
+    webview_invalidated: bool,
+    webview_loaded_hub: bool,
+    hub_url: Option<String>,
+    active_error_page: Option<ActiveErrorPage>,
+    tray: Option<TrayIcon>,
+    item_toggle: MenuItem,
+    item_runtime: MenuItem,
+    is_window_visible: bool,
+    user_hid_window: bool,
+    last_wake_session_key: Option<String>,
+    dismissed_wake_session_key: Option<String>,
+    hide_unload: HideUnloadScheduler,
+    single_instance: Option<SingleInstanceGuard>,
+    hub_state: Arc<Mutex<HubState>>,
+    terminating: Arc<AtomicBool>,
+    proxy: EventLoopProxy<UserEvent>,
+}
+
+impl ShellController {
+    fn needs_webview_rebuild(&self) -> bool {
+        self.webview.is_none() || self.webview_invalidated
+    }
+
+    fn rebuild_webview(
+        &mut self,
+        content: WebViewInitialContent<'_>,
+        loads_hub: bool,
+        loc: &str,
+        is_dark: bool,
+        log: WebViewRebuildLog<'_>,
+    ) -> bool {
+        self.webview = None;
+        let (initial_html, initial_url) = match content {
+            WebViewInitialContent::Html(html) => (Some(html), None),
+            WebViewInitialContent::Url(url) => (None, Some(url)),
+        };
+        match self
+            .webview_factory
+            .build(&self.window, is_dark, initial_html, initial_url)
+        {
+            Ok(new_wv) => {
+                apply_native_theme(&self.window, &new_wv, is_dark);
+                self.webview = Some(new_wv);
+                self.webview_invalidated = false;
+                self.webview_loaded_hub = loads_hub;
+                if let Some(msg) = log.success {
+                    log_shell(msg);
+                }
+                true
+            }
+            Err(err) => {
+                self.webview_loaded_hub = false;
+                log_shell(&format!("{}: {err}", log.error_prefix));
+                let err_detail;
+                let detail = match log.dialog_detail {
+                    Some(custom) => custom,
+                    None => {
+                        err_detail = err.to_string();
+                        &err_detail
+                    }
+                };
+                show_webview2_error_dialog(loc, detail);
+                false
+            }
+        }
+    }
+
+    fn ensure_webview_loaded(&mut self, loc: &str, is_dark: bool) {
+        let needs_rebuild = self.needs_webview_rebuild();
+        let in_process_log = WebViewRebuildLog {
+            success: Some("rebuilt WebView2 controller in-process"),
+            error_prefix: "failed to rebuild WebView2",
+            dialog_detail: None,
+        };
+        match plan_ensure_webview_loaded(
+            needs_rebuild,
+            self.webview_loaded_hub,
+            self.hub_url.as_deref(),
+            self.active_error_page.as_ref(),
+        ) {
+            EnsureWebViewAction::NoOp => {}
+            EnsureWebViewAction::RebuildWithHubUrl(url) => {
+                self.rebuild_webview(
+                    WebViewInitialContent::Url(&url),
+                    true,
+                    loc,
+                    is_dark,
+                    in_process_log,
+                );
+            }
+            EnsureWebViewAction::RebuildWithErrorPage { title, detail } => {
+                let err_html = startup_error_html(loc, is_dark, &title, &detail);
+                let rebuilt = self.rebuild_webview(
+                    WebViewInitialContent::Html(&err_html),
+                    false,
+                    loc,
+                    is_dark,
+                    in_process_log,
+                );
+                if let Some(ref mut err) = self.active_error_page {
+                    err.loaded = rebuilt;
+                }
+            }
+            EnsureWebViewAction::RebuildWithBootHtml => {
+                let boot = boot_html(loc, is_dark);
+                self.rebuild_webview(
+                    WebViewInitialContent::Html(&boot),
+                    false,
+                    loc,
+                    is_dark,
+                    in_process_log,
+                );
+            }
+            EnsureWebViewAction::LoadErrorPage { title, detail } => {
+                if let Some(ref wv) = self.webview {
+                    self.webview_loaded_hub = false;
+                    let _ = wv.load_html(&startup_error_html(loc, is_dark, &title, &detail));
+                    if let Some(ref mut err) = self.active_error_page {
+                        err.loaded = true;
+                    }
+                }
+            }
+            EnsureWebViewAction::LoadHubUrl(url) => {
+                if let Some(ref wv) = self.webview {
+                    self.webview_loaded_hub = true;
+                    let _ = wv.load_url(&url);
+                }
+            }
+            EnsureWebViewAction::LoadBootHtml => {
+                if let Some(ref wv) = self.webview {
+                    let _ = wv.load_html(&boot_html(loc, is_dark));
+                }
+            }
+        }
+    }
+
+    fn restore_and_focus_window(&mut self, loc: &str, is_dark: bool) {
+        self.hide_unload.cancel();
+        self.user_hid_window = false;
+        self.dismissed_wake_session_key = None;
+        self.ensure_webview_loaded(loc, is_dark);
+        self.window.set_minimized(false);
+        self.window.set_visible(true);
+        self.window.set_focus();
+        #[cfg(windows)]
+        request_window_attention(self.window.hwnd());
+        self.is_window_visible = true;
+        self.item_toggle
+            .set_text(ShellStrings::for_locale(loc).hide_window);
+    }
+
+    fn hide_to_tray(&mut self, loc: &str) {
+        self.user_hid_window = true;
+        self.dismissed_wake_session_key = self.last_wake_session_key.clone();
+        self.window.set_visible(false);
+        self.is_window_visible = false;
+        if self.webview_loaded_hub {
+            self.hide_unload.schedule(
+                self.proxy.clone(),
+                Arc::clone(&self.terminating),
+                HIDE_UNLOAD_GRACE,
+            );
+        }
+        self.item_toggle
+            .set_text(ShellStrings::for_locale(loc).open_space);
+    }
+
+    fn release_ui_handles(&mut self) {
+        drop(self.tray.take());
+        drop(self.webview.take());
+    }
+
+    fn begin_shutdown(&mut self) {
+        self.terminating.store(true, Ordering::SeqCst);
+        self.hide_unload.cancel();
+        self.release_ui_handles();
+    }
+
+    fn shutdown_hub_and_release_instance(&mut self) {
+        shutdown_hub(&self.hub_state);
+        self.single_instance.take();
+    }
+
+    fn shutdown_full(&mut self) {
+        self.begin_shutdown();
+        self.shutdown_hub_and_release_instance();
+        flush_shell_logs(SHELL_LOG_FLUSH_TIMEOUT);
+    }
+
+    fn shutdown_for_update(&mut self) {
+        log_shell("quitting for in-app update");
+        self.begin_shutdown();
+        let pending_handoff = consume_pending_update_handoff();
+        let prepared_runner =
+            pending_handoff.and_then(|handoff| match prepare_staged_updater_runner(&handoff) {
+                Ok(prepared) => Some(prepared),
+                Err(err) => {
+                    log_shell(&format!("failed to prepare staged updater runner: {err}"));
+                    None
+                }
+            });
+        self.shutdown_hub_and_release_instance();
+        if let Some(prepared) = prepared_runner {
+            match spawn_detached_updater_runner(&prepared) {
+                Ok(()) => log_shell(&format!(
+                    "spawned detached updater runner {}",
+                    prepared.runner_exe_path.display()
+                )),
+                Err(err) => log_shell(&format!(
+                    "failed to spawn detached updater runner {}: {err}",
+                    prepared.runner_exe_path.display()
+                )),
+            }
+        }
+        flush_shell_logs(SHELL_LOG_FLUSH_TIMEOUT);
+    }
+
+    fn shutdown_for_end_session(&mut self, reason: EndSessionReason) {
+        if self.terminating.swap(true, Ordering::SeqCst) {
+            self.release_ui_handles();
+            self.single_instance.take();
+            flush_shell_logs(SHELL_LOG_FLUSH_TIMEOUT);
+            return;
+        }
+        log_shell(&format!(
+            "graceful shutdown via WM_ENDSESSION (close_app={}, logoff={}, critical={}, flags=0x{:x})",
+            reason.close_app, reason.logoff, reason.critical, reason.raw_flags
+        ));
+        self.shutdown_full();
+    }
+}
+
 fn main() {
     let cli_args: Vec<String> = env::args().collect();
 
@@ -2472,7 +2719,7 @@ fn main() {
         Arc::clone(&terminating),
     );
     let initial_boot = boot_html(initial_locale, initial_is_dark);
-    let mut webview: Option<wry::WebView> =
+    let webview: Option<wry::WebView> =
         match webview_factory.build(&window, initial_is_dark, Some(&initial_boot), None) {
             Ok(wv) => Some(wv),
             Err(err) => {
@@ -2514,157 +2761,38 @@ fn main() {
         &item_quit,
     ]);
 
-    let mut tray: Option<TrayIcon> = TrayIconBuilder::new()
+    let tray: Option<TrayIcon> = TrayIconBuilder::new()
         .with_tooltip(WINDOW_TITLE)
         .with_icon(load_tray_icon())
         .with_menu(Box::new(tray_menu))
         .build()
         .ok();
 
-    let mut single_instance = Some(single_instance);
-    let mut is_window_visible = show_window_on_launch;
-    let mut user_hid_window = false;
-    let mut last_wake_session_key: Option<String> = None;
-    let mut dismissed_wake_session_key: Option<String> = None;
-    let mut webview_loaded_hub = false;
-    let mut webview_invalidated = false;
-    let mut hub_url: Option<String> = None;
-    let mut active_error_page: Option<ActiveErrorPage> = None;
+    let mut shell = ShellController {
+        window,
+        webview,
+        webview_factory,
+        webview_invalidated: false,
+        webview_loaded_hub: false,
+        hub_url: None,
+        active_error_page: None,
+        tray,
+        item_toggle,
+        item_runtime,
+        is_window_visible: show_window_on_launch,
+        user_hid_window: false,
+        last_wake_session_key: None,
+        dismissed_wake_session_key: None,
+        hide_unload,
+        single_instance: Some(single_instance),
+        hub_state,
+        terminating,
+        proxy,
+    };
     let mut webview_crash_tracker = WebViewCrashTracker::new();
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
-
-        let ensure_webview_loaded = |webview: &mut Option<wry::WebView>,
-                                     webview_invalidated: &mut bool,
-                                     webview_loaded_hub: &mut bool,
-                                     webview_factory: &mut WebViewFactory,
-                                     hub_url: &Option<String>,
-                                     active_error_page: &mut Option<ActiveErrorPage>,
-                                     loc: &str,
-                                     is_dark: bool| {
-            let needs_rebuild = webview.is_none() || *webview_invalidated;
-            match plan_ensure_webview_loaded(
-                needs_rebuild,
-                *webview_loaded_hub,
-                hub_url.as_deref(),
-                active_error_page.as_ref(),
-            ) {
-                EnsureWebViewAction::NoOp => {}
-                EnsureWebViewAction::RebuildWithHubUrl(url) => {
-                    *webview = None;
-                    match webview_factory.build(&window, is_dark, None, Some(&url)) {
-                        Ok(new_wv) => {
-                            apply_native_theme(&window, &new_wv, is_dark);
-                            *webview = Some(new_wv);
-                            *webview_invalidated = false;
-                            *webview_loaded_hub = true;
-                            log_shell("rebuilt WebView2 controller in-process");
-                        }
-                        Err(err) => {
-                            *webview_loaded_hub = false;
-                            log_shell(&format!("failed to rebuild WebView2: {err}"));
-                            show_webview2_error_dialog(loc, &err.to_string());
-                        }
-                    }
-                }
-                EnsureWebViewAction::RebuildWithErrorPage { title, detail } => {
-                    *webview = None;
-                    let err_html = startup_error_html(loc, is_dark, &title, &detail);
-                    match webview_factory.build(&window, is_dark, Some(&err_html), None) {
-                        Ok(new_wv) => {
-                            apply_native_theme(&window, &new_wv, is_dark);
-                            *webview = Some(new_wv);
-                            *webview_invalidated = false;
-                            *webview_loaded_hub = false;
-                            if let Some(ref mut err) = active_error_page {
-                                err.loaded = true;
-                            }
-                            log_shell("rebuilt WebView2 controller in-process");
-                        }
-                        Err(err) => {
-                            *webview_loaded_hub = false;
-                            if let Some(ref mut err) = active_error_page {
-                                err.loaded = false;
-                            }
-                            log_shell(&format!("failed to rebuild WebView2: {err}"));
-                            show_webview2_error_dialog(loc, &err.to_string());
-                        }
-                    }
-                }
-                EnsureWebViewAction::RebuildWithBootHtml => {
-                    *webview = None;
-                    let boot = boot_html(loc, is_dark);
-                    match webview_factory.build(&window, is_dark, Some(&boot), None) {
-                        Ok(new_wv) => {
-                            apply_native_theme(&window, &new_wv, is_dark);
-                            *webview = Some(new_wv);
-                            *webview_invalidated = false;
-                            *webview_loaded_hub = false;
-                            log_shell("rebuilt WebView2 controller in-process");
-                        }
-                        Err(err) => {
-                            *webview_loaded_hub = false;
-                            log_shell(&format!("failed to rebuild WebView2: {err}"));
-                            show_webview2_error_dialog(loc, &err.to_string());
-                        }
-                    }
-                }
-                EnsureWebViewAction::LoadErrorPage { title, detail } => {
-                    if let Some(ref wv) = webview {
-                        *webview_loaded_hub = false;
-                        let _ = wv.load_html(&startup_error_html(loc, is_dark, &title, &detail));
-                        if let Some(ref mut err) = active_error_page {
-                            err.loaded = true;
-                        }
-                    }
-                }
-                EnsureWebViewAction::LoadHubUrl(url) => {
-                    if let Some(ref wv) = webview {
-                        *webview_loaded_hub = true;
-                        let _ = wv.load_url(&url);
-                    }
-                }
-                EnsureWebViewAction::LoadBootHtml => {
-                    if let Some(ref wv) = webview {
-                        let _ = wv.load_html(&boot_html(loc, is_dark));
-                    }
-                }
-            }
-        };
-
-        let restore_and_focus_window = |webview: &mut Option<wry::WebView>,
-                                        webview_invalidated: &mut bool,
-                                        webview_loaded_hub: &mut bool,
-                                        webview_factory: &mut WebViewFactory,
-                                        hub_url: &Option<String>,
-                                        active_error_page: &mut Option<ActiveErrorPage>,
-                                        user_hid_window: &mut bool,
-                                        dismissed_wake_session_key: &mut Option<String>,
-                                        is_window_visible: &mut bool,
-                                        loc: &str,
-                                        is_dark: bool| {
-            hide_unload.cancel();
-            *user_hid_window = false;
-            *dismissed_wake_session_key = None;
-            ensure_webview_loaded(
-                webview,
-                webview_invalidated,
-                webview_loaded_hub,
-                webview_factory,
-                hub_url,
-                active_error_page,
-                loc,
-                is_dark,
-            );
-            window.set_minimized(false);
-            window.set_visible(true);
-            window.set_focus();
-            #[cfg(windows)]
-            request_window_attention(window.hwnd());
-            *is_window_visible = true;
-            item_toggle.set_text(ShellStrings::for_locale(loc).hide_window);
-        };
 
         match event {
             Event::WindowEvent {
@@ -2672,19 +2800,8 @@ fn main() {
                 ..
             } => {
                 // Hide to system tray with 60s grace window before unloading hidden WebView (D13)
-                user_hid_window = true;
-                dismissed_wake_session_key = last_wake_session_key.clone();
-                window.set_visible(false);
-                is_window_visible = false;
-                if webview_loaded_hub {
-                    hide_unload.schedule(
-                        proxy.clone(),
-                        Arc::clone(&terminating),
-                        HIDE_UNLOAD_GRACE,
-                    );
-                }
                 let loc = *locale_ref.lock().unwrap();
-                item_toggle.set_text(ShellStrings::for_locale(loc).open_space);
+                shell.hide_to_tray(loc);
             }
             Event::WindowEvent {
                 event: WindowEvent::Resized(_),
@@ -2692,11 +2809,13 @@ fn main() {
             } => {
                 let loc = *locale_ref.lock().unwrap();
                 let s = ShellStrings::for_locale(loc);
-                item_toggle.set_text(if should_label_hide(is_window_visible, window.is_minimized()) {
-                    s.hide_window
-                } else {
-                    s.open_space
-                });
+                shell.item_toggle.set_text(
+                    if should_label_hide(shell.is_window_visible, shell.window.is_minimized()) {
+                        s.hide_window
+                    } else {
+                        s.open_space
+                    },
+                );
             }
             Event::WindowEvent {
                 event: WindowEvent::ThemeChanged(new_theme),
@@ -2705,18 +2824,18 @@ fn main() {
                 system_dark = matches!(new_theme, WindowTheme::Dark);
                 let is_dark = theme_preference.resolve_is_dark(system_dark);
                 if theme_preference == ThemePreference::System {
-                    if let Some(ref wv) = webview {
-                        apply_native_theme(&window, wv, is_dark);
+                    if let Some(ref wv) = shell.webview {
+                        apply_native_theme(&shell.window, wv, is_dark);
                     } else {
                         #[cfg(windows)]
                         {
-                            set_window_dark_mode(window.hwnd(), is_dark);
+                            set_window_dark_mode(shell.window.hwnd(), is_dark);
                         }
                     }
                 } else {
                     #[cfg(windows)]
                     {
-                        set_window_dark_mode(window.hwnd(), is_dark);
+                        set_window_dark_mode(shell.window.hwnd(), is_dark);
                     }
                 }
             }
@@ -2725,84 +2844,65 @@ fn main() {
                 ..
             } => {
                 // Cancel any pending hide-unload timer and restore if awakened from tray/minimize
-                hide_unload.cancel();
-                user_hid_window = false;
-                dismissed_wake_session_key = None;
-                is_window_visible = true;
+                shell.hide_unload.cancel();
+                shell.user_hid_window = false;
+                shell.dismissed_wake_session_key = None;
+                shell.is_window_visible = true;
                 let loc = *locale_ref.lock().unwrap();
                 let s = ShellStrings::for_locale(loc);
-                item_toggle.set_text(if should_label_hide(is_window_visible, window.is_minimized()) {
-                    s.hide_window
-                } else {
-                    s.open_space
-                });
-                if !webview_loaded_hub || webview.is_none() || webview_invalidated {
+                shell.item_toggle.set_text(
+                    if should_label_hide(shell.is_window_visible, shell.window.is_minimized()) {
+                        s.hide_window
+                    } else {
+                        s.open_space
+                    },
+                );
+                if !shell.webview_loaded_hub || shell.needs_webview_rebuild() {
                     let is_dark = theme_preference.resolve_is_dark(system_dark);
-                    ensure_webview_loaded(
-                        &mut webview,
-                        &mut webview_invalidated,
-                        &mut webview_loaded_hub,
-                        &mut webview_factory,
-                        &hub_url,
-                        &mut active_error_page,
-                        loc,
-                        is_dark,
-                    );
+                    shell.ensure_webview_loaded(loc, is_dark);
                 }
             }
             Event::UserEvent(user_event) => match user_event {
                 UserEvent::UnloadHiddenWebView { generation } => {
-                    if !terminating.load(Ordering::SeqCst)
-                        && hide_unload.should_execute(
+                    if !shell.terminating.load(Ordering::SeqCst)
+                        && shell.hide_unload.should_execute(
                             generation,
-                            is_window_visible,
-                            user_hid_window,
-                            webview_loaded_hub,
+                            shell.is_window_visible,
+                            shell.user_hid_window,
+                            shell.webview_loaded_hub,
                         )
                     {
-                        webview_loaded_hub = false;
-                        if let Some(ref wv) = webview {
+                        shell.webview_loaded_hub = false;
+                        if let Some(ref wv) = shell.webview {
                             let _ = wv.load_url("about:blank");
                         }
                         log_shell("unloaded hidden WebView after 60s grace window");
                     }
                 }
                 UserEvent::SingleInstanceWake => {
-                    if terminating.load(Ordering::SeqCst) {
+                    if shell.terminating.load(Ordering::SeqCst) {
                         return;
                     }
                     log_shell("single-instance IPC wake received; restoring window");
                     let loc = *locale_ref.lock().unwrap();
                     let is_dark = theme_preference.resolve_is_dark(system_dark);
-                    restore_and_focus_window(
-                        &mut webview,
-                        &mut webview_invalidated,
-                        &mut webview_loaded_hub,
-                        &mut webview_factory,
-                        &hub_url,
-                        &mut active_error_page,
-                        &mut user_hid_window,
-                        &mut dismissed_wake_session_key,
-                        &mut is_window_visible,
-                        loc,
-                        is_dark,
-                    );
+                    shell.restore_and_focus_window(loc, is_dark);
                 }
                 UserEvent::WakeWindow(cmd) => {
-                    if terminating.load(Ordering::SeqCst) {
+                    if shell.terminating.load(Ordering::SeqCst) {
                         return;
                     }
                     if let Some(ref key) = cmd.session_key {
                         if !key.is_empty() {
-                            last_wake_session_key = Some(key.clone());
+                            shell.last_wake_session_key = Some(key.clone());
                         }
                     }
                     if !should_apply_shell_wake(
                         &cmd,
-                        is_window_visible,
-                        window.is_minimized(),
-                        user_hid_window,
-                        dismissed_wake_session_key.as_deref(),
+                        shell.is_window_visible,
+                        shell.window.is_minimized(),
+                        shell.user_hid_window,
+                        shell.dismissed_wake_session_key.as_deref(),
                     ) {
                         return;
                     }
@@ -2812,103 +2912,94 @@ fn main() {
                         cmd.force,
                         cmd.reason.as_deref().unwrap_or("unknown")
                     ));
-                    hide_unload.cancel();
-                    user_hid_window = false;
+                    shell.hide_unload.cancel();
+                    shell.user_hid_window = false;
                     if cmd.force || cmd.focus {
-                        dismissed_wake_session_key = None;
+                        shell.dismissed_wake_session_key = None;
                     }
                     let loc = *locale_ref.lock().unwrap();
                     let is_dark = theme_preference.resolve_is_dark(system_dark);
-                    ensure_webview_loaded(
-                        &mut webview,
-                        &mut webview_invalidated,
-                        &mut webview_loaded_hub,
-                        &mut webview_factory,
-                        &hub_url,
-                        &mut active_error_page,
-                        loc,
-                        is_dark,
-                    );
+                    shell.ensure_webview_loaded(loc, is_dark);
                     if cmd.focus {
-                        window.set_minimized(false);
-                        window.set_visible(true);
-                        window.set_focus();
+                        shell.window.set_minimized(false);
+                        shell.window.set_visible(true);
+                        shell.window.set_focus();
                         #[cfg(windows)]
-                        request_window_attention(window.hwnd());
+                        request_window_attention(shell.window.hwnd());
                     } else {
                         #[cfg(windows)]
-                        show_window_no_activate(window.hwnd());
+                        show_window_no_activate(shell.window.hwnd());
                         #[cfg(not(windows))]
                         {
-                            window.set_minimized(false);
-                            window.set_visible(true);
+                            shell.window.set_minimized(false);
+                            shell.window.set_visible(true);
                         }
                     }
-                    is_window_visible = true;
-                    item_toggle.set_text(ShellStrings::for_locale(loc).hide_window);
+                    shell.is_window_visible = true;
+                    shell
+                        .item_toggle
+                        .set_text(ShellStrings::for_locale(loc).hide_window);
                 }
                 UserEvent::HubReady {
                     url,
                     needs_onboarding,
                 } => {
-                    active_error_page = None;
-                    hub_url = Some(url.clone());
+                    shell.active_error_page = None;
+                    shell.hub_url = Some(url.clone());
                     let loc = *locale_ref.lock().unwrap();
                     let s = ShellStrings::for_locale(loc);
                     let port = {
-                        let mut g = hub_state.lock().unwrap();
+                        let mut g = shell.hub_state.lock().unwrap();
                         g.webview_showing_error = false;
                         g.port
                     };
-                    item_runtime.set_text(format!("{} · :{port}", s.runtime_running));
-                    if is_window_visible
-                        || (!user_hid_window && (needs_onboarding || show_window_on_launch))
+                    shell
+                        .item_runtime
+                        .set_text(format!("{} · :{port}", s.runtime_running));
+                    if shell.is_window_visible
+                        || (!shell.user_hid_window && (needs_onboarding || show_window_on_launch))
                     {
-                        hide_unload.cancel();
+                        shell.hide_unload.cancel();
                         let is_dark = theme_preference.resolve_is_dark(system_dark);
-                        if webview.is_none() || webview_invalidated {
-                            webview = None;
-                            match webview_factory.build(&window, is_dark, None, Some(&url)) {
-                                Ok(new_wv) => {
-                                    apply_native_theme(&window, &new_wv, is_dark);
-                                    webview = Some(new_wv);
-                                    webview_invalidated = false;
-                                    webview_loaded_hub = true;
-                                }
-                                Err(err) => {
-                                    webview_loaded_hub = false;
-                                    log_shell(&format!(
-                                        "failed to rebuild WebView2 on HubReady: {err}"
-                                    ));
-                                    show_webview2_error_dialog(loc, &err.to_string());
-                                    return;
-                                }
+                        if shell.needs_webview_rebuild() {
+                            if !shell.rebuild_webview(
+                                WebViewInitialContent::Url(&url),
+                                true,
+                                loc,
+                                is_dark,
+                                WebViewRebuildLog {
+                                    success: None,
+                                    error_prefix: "failed to rebuild WebView2 on HubReady",
+                                    dialog_detail: None,
+                                },
+                            ) {
+                                return;
                             }
-                        } else if let Some(ref wv) = webview {
-                            webview_loaded_hub = true;
+                        } else if let Some(ref wv) = shell.webview {
+                            shell.webview_loaded_hub = true;
                             let _ = wv.load_url(&url);
                         }
-                        if !is_window_visible || window.is_minimized() {
-                            window.set_minimized(false);
-                            window.set_visible(true);
-                            window.set_focus();
-                            is_window_visible = true;
-                            item_toggle.set_text(s.hide_window);
+                        if !shell.is_window_visible || shell.window.is_minimized() {
+                            shell.window.set_minimized(false);
+                            shell.window.set_visible(true);
+                            shell.window.set_focus();
+                            shell.is_window_visible = true;
+                            shell.item_toggle.set_text(s.hide_window);
                         }
                     }
                 }
                 UserEvent::HubRestarting { attempt } => {
-                    hide_unload.cancel();
-                    active_error_page = None;
-                    hub_state.lock().unwrap().webview_showing_error = false;
-                    webview_loaded_hub = false;
-                    hub_url = None;
+                    shell.hide_unload.cancel();
+                    shell.active_error_page = None;
+                    shell.hub_state.lock().unwrap().webview_showing_error = false;
+                    shell.webview_loaded_hub = false;
+                    shell.hub_url = None;
                     let loc = *locale_ref.lock().unwrap();
                     let s = ShellStrings::for_locale(loc);
-                    item_runtime.set_text(s.runtime_starting);
-                    if is_window_visible {
+                    shell.item_runtime.set_text(s.runtime_starting);
+                    if shell.is_window_visible {
                         let is_dark = theme_preference.resolve_is_dark(system_dark);
-                        if let Some(ref wv) = webview {
+                        if let Some(ref wv) = shell.webview {
                             let _ = wv.load_html(&boot_html(loc, is_dark));
                         }
                     }
@@ -2920,16 +3011,16 @@ fn main() {
                     kind_code,
                     is_fatal_browser,
                 } => {
-                    if terminating.load(Ordering::SeqCst) {
+                    if shell.terminating.load(Ordering::SeqCst) {
                         return;
                     }
-                    let within_budget = if is_window_visible {
+                    let within_budget = if shell.is_window_visible {
                         webview_crash_tracker.record_and_should_reload(Instant::now())
                     } else {
                         false
                     };
                     let action = plan_webview_failure_action(
-                        is_window_visible,
+                        shell.is_window_visible,
                         is_fatal_browser,
                         within_budget,
                     );
@@ -2937,10 +3028,10 @@ fn main() {
                     let is_dark = theme_preference.resolve_is_dark(system_dark);
                     match action {
                         WebViewFailureAction::InvalidateHidden => {
-                            webview = None;
-                            webview_invalidated = true;
-                            webview_loaded_hub = false;
-                            if let Some(ref mut err) = active_error_page {
+                            shell.webview = None;
+                            shell.webview_invalidated = true;
+                            shell.webview_loaded_hub = false;
+                            if let Some(ref mut err) = shell.active_error_page {
                                 err.loaded = false;
                             }
                             log_shell(&format!(
@@ -2948,65 +3039,76 @@ fn main() {
                             ));
                         }
                         WebViewFailureAction::MarkUnloadedHidden => {
-                            webview_loaded_hub = false;
-                            if let Some(ref mut err) = active_error_page {
+                            shell.webview_loaded_hub = false;
+                            if let Some(ref mut err) = shell.active_error_page {
                                 err.loaded = false;
                             }
                         }
                         WebViewFailureAction::RebuildInProcess => {
                             // Drop dead WebView2 controller and rebuild in-process without restarting local Hub
-                            active_error_page = None;
-                            webview = None;
-                            webview_invalidated = true;
-                            webview_loaded_hub = false;
+                            shell.active_error_page = None;
+                            shell.webview = None;
+                            shell.webview_invalidated = true;
+                            shell.webview_loaded_hub = false;
                             let hub_loaded = {
-                                let mut g = hub_state.lock().unwrap();
+                                let mut g = shell.hub_state.lock().unwrap();
                                 g.webview_showing_error = false;
                                 g.loaded
                             };
-                            let target_url = if hub_loaded { hub_url.clone() } else { None };
-                            let boot = boot_html(loc, is_dark);
-                            let build_res = if let Some(ref url) = target_url {
-                                webview_factory.build(&window, is_dark, None, Some(url))
+                            let target_url = if hub_loaded {
+                                shell.hub_url.clone()
                             } else {
-                                webview_factory.build(&window, is_dark, Some(&boot), None)
+                                None
                             };
-                            match build_res {
-                                Ok(new_wv) => {
-                                    apply_native_theme(&window, &new_wv, is_dark);
-                                    webview = Some(new_wv);
-                                    webview_invalidated = false;
-                                    if target_url.is_some() {
-                                        webview_loaded_hub = true;
-                                        log_shell(&format!(
-                                            "rebuilt WebView2 in-process after fatal browser exit kind={kind_code}"
-                                        ));
-                                    } else {
-                                        log_shell(&format!(
-                                            "rebuilt WebView2 to boot view after fatal browser exit kind={kind_code}"
-                                        ));
-                                        kick_hub_bootstrap(
-                                            proxy.clone(),
-                                            Arc::clone(&hub_state),
-                                            Arc::clone(&bootstrap_lock),
-                                            Arc::clone(&locale_ref),
-                                            Arc::clone(&terminating),
-                                        );
-                                    }
-                                }
-                                Err(err) => {
-                                    log_shell(&format!(
-                                        "failed to rebuild WebView2 after fatal browser exit kind={kind_code}: {err}"
-                                    ));
-                                    show_webview2_error_dialog(loc, &err.to_string());
+                            let error_prefix = format!(
+                                "failed to rebuild WebView2 after fatal browser exit kind={kind_code}"
+                            );
+                            if let Some(ref url) = target_url {
+                                let success_log = format!(
+                                    "rebuilt WebView2 in-process after fatal browser exit kind={kind_code}"
+                                );
+                                shell.rebuild_webview(
+                                    WebViewInitialContent::Url(url),
+                                    true,
+                                    loc,
+                                    is_dark,
+                                    WebViewRebuildLog {
+                                        success: Some(&success_log),
+                                        error_prefix: &error_prefix,
+                                        dialog_detail: None,
+                                    },
+                                );
+                            } else {
+                                let boot = boot_html(loc, is_dark);
+                                let success_log = format!(
+                                    "rebuilt WebView2 to boot view after fatal browser exit kind={kind_code}"
+                                );
+                                if shell.rebuild_webview(
+                                    WebViewInitialContent::Html(&boot),
+                                    false,
+                                    loc,
+                                    is_dark,
+                                    WebViewRebuildLog {
+                                        success: Some(&success_log),
+                                        error_prefix: &error_prefix,
+                                        dialog_detail: None,
+                                    },
+                                ) {
+                                    kick_hub_bootstrap(
+                                        shell.proxy.clone(),
+                                        Arc::clone(&shell.hub_state),
+                                        Arc::clone(&bootstrap_lock),
+                                        Arc::clone(&locale_ref),
+                                        Arc::clone(&shell.terminating),
+                                    );
                                 }
                             }
                         }
                         WebViewFailureAction::ShowNativeErrorDialog => {
-                            webview = None;
-                            webview_invalidated = true;
-                            webview_loaded_hub = false;
-                            if let Some(ref mut err) = active_error_page {
+                            shell.webview = None;
+                            shell.webview_invalidated = true;
+                            shell.webview_loaded_hub = false;
+                            if let Some(ref mut err) = shell.active_error_page {
                                 err.loaded = false;
                             }
                             log_shell(&format!(
@@ -3018,51 +3120,42 @@ fn main() {
                             show_webview2_error_dialog(loc, &detail);
                         }
                         WebViewFailureAction::ReloadInPlace => {
-                            active_error_page = None;
+                            shell.active_error_page = None;
                             let hub_loaded = {
-                                let mut g = hub_state.lock().unwrap();
+                                let mut g = shell.hub_state.lock().unwrap();
                                 g.webview_showing_error = false;
                                 g.loaded
                             };
-                            if webview.is_none() || webview_invalidated {
-                                ensure_webview_loaded(
-                                    &mut webview,
-                                    &mut webview_invalidated,
-                                    &mut webview_loaded_hub,
-                                    &mut webview_factory,
-                                    &hub_url,
-                                    &mut active_error_page,
-                                    loc,
-                                    is_dark,
-                                );
+                            if shell.needs_webview_rebuild() {
+                                shell.ensure_webview_loaded(loc, is_dark);
                                 return;
                             }
                             if hub_loaded {
-                                if let Some(ref url) = hub_url {
-                                    webview_loaded_hub = true;
+                                if let Some(ref url) = shell.hub_url {
+                                    shell.webview_loaded_hub = true;
                                     log_shell(&format!(
                                         "reloading WebView2 after ProcessFailed kind={kind_code}"
                                     ));
-                                    if let Some(ref wv) = webview {
+                                    if let Some(ref wv) = shell.webview {
                                         let _ = wv.load_url(url);
                                     }
                                     return;
                                 }
                             }
-                            webview_loaded_hub = false;
-                            if let Some(ref wv) = webview {
+                            shell.webview_loaded_hub = false;
+                            if let Some(ref wv) = shell.webview {
                                 let _ = wv.load_html(&boot_html(loc, is_dark));
                             }
                             kick_hub_bootstrap(
-                                proxy.clone(),
-                                Arc::clone(&hub_state),
+                                shell.proxy.clone(),
+                                Arc::clone(&shell.hub_state),
                                 Arc::clone(&bootstrap_lock),
                                 Arc::clone(&locale_ref),
-                                Arc::clone(&terminating),
+                                Arc::clone(&shell.terminating),
                             );
                         }
                         WebViewFailureAction::ShowErrorPage => {
-                            webview_loaded_hub = false;
+                            shell.webview_loaded_hub = false;
                             let (title, detail) = if loc.starts_with("en") {
                                 (
                                     "Hi0 Computer Renderer Crashed".to_string(),
@@ -3078,7 +3171,7 @@ fn main() {
                                     ),
                                 )
                             };
-                            let loaded = if let Some(ref wv) = webview {
+                            let loaded = if let Some(ref wv) = shell.webview {
                                 let _ = wv.load_html(&startup_error_html(
                                     loc,
                                     is_dark,
@@ -3090,60 +3183,57 @@ fn main() {
                                 show_webview2_error_dialog(loc, &detail);
                                 false
                             };
-                            active_error_page = Some(ActiveErrorPage {
+                            shell.active_error_page = Some(ActiveErrorPage {
                                 title,
                                 detail,
                                 loaded,
                             });
-                            hub_state.lock().unwrap().webview_showing_error = true;
+                            shell.hub_state.lock().unwrap().webview_showing_error = true;
                         }
                     }
                 }
                 UserEvent::ShowStartupError { title, detail } => {
-                    hide_unload.cancel();
+                    shell.hide_unload.cancel();
                     {
-                        let mut g = hub_state.lock().unwrap();
+                        let mut g = shell.hub_state.lock().unwrap();
                         g.loaded = false;
                         g.webview_showing_error = true;
                     }
-                    webview_loaded_hub = false;
-                    hub_url = None;
+                    shell.webview_loaded_hub = false;
+                    shell.hub_url = None;
                     let loc = *locale_ref.lock().unwrap();
                     let is_dark = theme_preference.resolve_is_dark(system_dark);
                     let err_html = startup_error_html(loc, is_dark, &title, &detail);
-                    let loaded = if webview.is_none() || webview_invalidated {
-                        webview = None;
-                        match webview_factory.build(&window, is_dark, Some(&err_html), None) {
-                            Ok(new_wv) => {
-                                apply_native_theme(&window, &new_wv, is_dark);
-                                webview = Some(new_wv);
-                                webview_invalidated = false;
-                                true
-                            }
-                            Err(err) => {
-                                log_shell(&format!(
-                                    "failed to rebuild WebView2 for startup error view: {err}"
-                                ));
-                                show_webview2_error_dialog(loc, &detail);
-                                false
-                            }
-                        }
-                    } else if let Some(ref wv) = webview {
+                    let loaded = if shell.needs_webview_rebuild() {
+                        shell.rebuild_webview(
+                            WebViewInitialContent::Html(&err_html),
+                            false,
+                            loc,
+                            is_dark,
+                            WebViewRebuildLog {
+                                success: None,
+                                error_prefix: "failed to rebuild WebView2 for startup error view",
+                                dialog_detail: Some(&detail),
+                            },
+                        )
+                    } else if let Some(ref wv) = shell.webview {
                         let _ = wv.load_html(&err_html);
                         true
                     } else {
                         false
                     };
-                    active_error_page = Some(ActiveErrorPage {
+                    shell.active_error_page = Some(ActiveErrorPage {
                         title,
                         detail,
                         loaded,
                     });
-                    window.set_minimized(false);
-                    window.set_visible(true);
-                    window.set_focus();
-                    is_window_visible = true;
-                    item_toggle.set_text(ShellStrings::for_locale(loc).hide_window);
+                    shell.window.set_minimized(false);
+                    shell.window.set_visible(true);
+                    shell.window.set_focus();
+                    shell.is_window_visible = true;
+                    shell
+                        .item_toggle
+                        .set_text(ShellStrings::for_locale(loc).hide_window);
                 }
                 UserEvent::ResolvePickFolder { id, path } => {
                     let id_json = serde_json::to_string(&id).unwrap_or_else(|_| "\"\"".to_string());
@@ -3154,39 +3244,30 @@ fn main() {
                     let script = format!(
                         "window.__hi0ResolvePickFolder && window.__hi0ResolvePickFolder({id_json}, {path_json});"
                     );
-                    if let Some(ref wv) = webview {
+                    if let Some(ref wv) = shell.webview {
                         let _ = wv.evaluate_script(&script);
                     }
                 }
                 UserEvent::Ipc(msg) => match msg {
                     IpcMessage::Drag => {
-                        let _ = window.drag_window();
+                        let _ = shell.window.drag_window();
                     }
                     IpcMessage::Zoom => {
-                        window.set_maximized(!window.is_maximized());
+                        shell.window.set_maximized(!shell.window.is_maximized());
                     }
                     IpcMessage::Minimize => {
-                        window.set_minimized(true);
+                        shell.window.set_minimized(true);
                         let loc = *locale_ref.lock().unwrap();
-                        item_toggle.set_text(ShellStrings::for_locale(loc).open_space);
+                        shell
+                            .item_toggle
+                            .set_text(ShellStrings::for_locale(loc).open_space);
                     }
                     IpcMessage::Close => {
-                        user_hid_window = true;
-                        dismissed_wake_session_key = last_wake_session_key.clone();
-                        window.set_visible(false);
-                        is_window_visible = false;
-                        if webview_loaded_hub {
-                            hide_unload.schedule(
-                                proxy.clone(),
-                                Arc::clone(&terminating),
-                                HIDE_UNLOAD_GRACE,
-                            );
-                        }
                         let loc = *locale_ref.lock().unwrap();
-                        item_toggle.set_text(ShellStrings::for_locale(loc).open_space);
+                        shell.hide_to_tray(loc);
                     }
                     IpcMessage::PickFolder { id } => {
-                        let pick_proxy = proxy.clone();
+                        let pick_proxy = shell.proxy.clone();
                         thread::spawn(move || {
                             let picked = rfd::FileDialog::new()
                                 .pick_folder()
@@ -3204,17 +3285,20 @@ fn main() {
                             *loc_guard = next;
                             let s = ShellStrings::for_locale(next);
                             let (loaded, port) = {
-                                let g = hub_state.lock().unwrap();
+                                let g = shell.hub_state.lock().unwrap();
                                 (g.loaded, g.port)
                             };
-                            item_toggle.set_text(
-                                if should_label_hide(is_window_visible, window.is_minimized()) {
+                            shell.item_toggle.set_text(
+                                if should_label_hide(
+                                    shell.is_window_visible,
+                                    shell.window.is_minimized(),
+                                ) {
                                     s.hide_window
                                 } else {
                                     s.open_space
                                 },
                             );
-                            item_runtime.set_text(if loaded {
+                            shell.item_runtime.set_text(if loaded {
                                 format!("{} · :{port}", s.runtime_running)
                             } else {
                                 s.runtime_starting.to_string()
@@ -3236,12 +3320,12 @@ fn main() {
                                 system_dark = detect_system_dark_mode();
                             }
                             let is_dark = theme_preference.resolve_is_dark(system_dark);
-                            if let Some(ref wv) = webview {
-                                apply_native_theme(&window, wv, is_dark);
+                            if let Some(ref wv) = shell.webview {
+                                apply_native_theme(&shell.window, wv, is_dark);
                             } else {
                                 #[cfg(windows)]
                                 {
-                                    set_window_dark_mode(window.hwnd(), is_dark);
+                                    set_window_dark_mode(shell.window.hwnd(), is_dark);
                                 }
                             }
                         }
@@ -3249,91 +3333,60 @@ fn main() {
                     IpcMessage::RequestAttention => {
                         #[cfg(windows)]
                         {
-                            request_window_attention(window.hwnd());
+                            request_window_attention(shell.window.hwnd());
                         }
                     }
                     IpcMessage::OpenLogsFolder => {
                         open_logs_folder();
                     }
                     IpcMessage::Retry => {
-                        hide_unload.cancel();
+                        shell.hide_unload.cancel();
                         webview_crash_tracker.reset();
-                        active_error_page = None;
+                        shell.active_error_page = None;
                         let request_gen = {
-                            let mut g = hub_state.lock().unwrap();
+                            let mut g = shell.hub_state.lock().unwrap();
                             g.loaded = false;
                             g.webview_showing_error = false;
                             g.restart_attempts = 0;
                             g.hub_generation = g.hub_generation.wrapping_add(1);
                             g.hub_generation
                         };
-                        webview_loaded_hub = false;
-                        hub_url = None;
+                        shell.webview_loaded_hub = false;
+                        shell.hub_url = None;
                         let loc = *locale_ref.lock().unwrap();
                         let is_dark = theme_preference.resolve_is_dark(system_dark);
-                        item_runtime.set_text(ShellStrings::for_locale(loc).runtime_starting);
+                        shell
+                            .item_runtime
+                            .set_text(ShellStrings::for_locale(loc).runtime_starting);
                         let boot = boot_html(loc, is_dark);
-                        if webview.is_none() || webview_invalidated {
-                            webview = None;
-                            match webview_factory.build(&window, is_dark, Some(&boot), None) {
-                                Ok(new_wv) => {
-                                    apply_native_theme(&window, &new_wv, is_dark);
-                                    webview = Some(new_wv);
-                                    webview_invalidated = false;
-                                }
-                                Err(err) => {
-                                    log_shell(&format!(
-                                        "failed to rebuild WebView2 on IPC Retry: {err}"
-                                    ));
-                                    show_webview2_error_dialog(loc, &err.to_string());
-                                    return;
-                                }
+                        if shell.needs_webview_rebuild() {
+                            if !shell.rebuild_webview(
+                                WebViewInitialContent::Html(&boot),
+                                false,
+                                loc,
+                                is_dark,
+                                WebViewRebuildLog {
+                                    success: None,
+                                    error_prefix: "failed to rebuild WebView2 on IPC Retry",
+                                    dialog_detail: None,
+                                },
+                            ) {
+                                return;
                             }
-                        } else if let Some(ref wv) = webview {
+                        } else if let Some(ref wv) = shell.webview {
                             let _ = wv.load_html(&boot);
                         }
                         kick_hub_restart(
                             request_gen,
-                            proxy.clone(),
-                            Arc::clone(&hub_state),
+                            shell.proxy.clone(),
+                            Arc::clone(&shell.hub_state),
                             Arc::clone(&bootstrap_lock),
                             Arc::clone(&locale_ref),
-                            Arc::clone(&terminating),
+                            Arc::clone(&shell.terminating),
                         );
                     }
                     IpcMessage::QuitForUpdate => {
-                        log_shell("quitting for in-app update");
-                        terminating.store(true, Ordering::SeqCst);
-                        hide_unload.cancel();
-                        drop(tray.take());
-                        drop(webview.take());
-                        let pending_handoff = consume_pending_update_handoff();
-                        let prepared_runner = pending_handoff.and_then(|handoff| {
-                            match prepare_staged_updater_runner(&handoff) {
-                                Ok(prepared) => Some(prepared),
-                                Err(err) => {
-                                    log_shell(&format!(
-                                        "failed to prepare staged updater runner: {err}"
-                                    ));
-                                    None
-                                }
-                            }
-                        });
-                        shutdown_hub(&hub_state);
-                        single_instance.take();
-                        if let Some(prepared) = prepared_runner {
-                            match spawn_detached_updater_runner(&prepared) {
-                                Ok(()) => log_shell(&format!(
-                                    "spawned detached updater runner {}",
-                                    prepared.runner_exe_path.display()
-                                )),
-                                Err(err) => log_shell(&format!(
-                                    "failed to spawn detached updater runner {}: {err}",
-                                    prepared.runner_exe_path.display()
-                                )),
-                            }
-                        }
-                        flush_shell_logs(SHELL_LOG_FLUSH_TIMEOUT);
+                        shell.shutdown_for_update();
                         *control_flow = ControlFlow::Exit;
                     }
                     IpcMessage::Log { message } => {
@@ -3343,57 +3396,21 @@ fn main() {
                 UserEvent::TrayClick => {
                     let loc = *locale_ref.lock().unwrap();
                     let is_dark = theme_preference.resolve_is_dark(system_dark);
-                    restore_and_focus_window(
-                        &mut webview,
-                        &mut webview_invalidated,
-                        &mut webview_loaded_hub,
-                        &mut webview_factory,
-                        &hub_url,
-                        &mut active_error_page,
-                        &mut user_hid_window,
-                        &mut dismissed_wake_session_key,
-                        &mut is_window_visible,
-                        loc,
-                        is_dark,
-                    );
+                    shell.restore_and_focus_window(loc, is_dark);
                 }
                 UserEvent::TrayMenu(id) => match id.as_str() {
                     "toggle" => {
                         let loc = *locale_ref.lock().unwrap();
-                        let s = ShellStrings::for_locale(loc);
-                        if should_label_hide(is_window_visible, window.is_minimized()) {
-                            user_hid_window = true;
-                            dismissed_wake_session_key = last_wake_session_key.clone();
-                            window.set_visible(false);
-                            is_window_visible = false;
-                            if webview_loaded_hub {
-                                hide_unload.schedule(
-                                    proxy.clone(),
-                                    Arc::clone(&terminating),
-                                    HIDE_UNLOAD_GRACE,
-                                );
-                            }
-                            item_toggle.set_text(s.open_space);
+                        if should_label_hide(shell.is_window_visible, shell.window.is_minimized()) {
+                            shell.hide_to_tray(loc);
                         } else {
                             let is_dark = theme_preference.resolve_is_dark(system_dark);
-                            restore_and_focus_window(
-                                &mut webview,
-                                &mut webview_invalidated,
-                                &mut webview_loaded_hub,
-                                &mut webview_factory,
-                                &hub_url,
-                                &mut active_error_page,
-                                &mut user_hid_window,
-                                &mut dismissed_wake_session_key,
-                                &mut is_window_visible,
-                                loc,
-                                is_dark,
-                            );
+                            shell.restore_and_focus_window(loc, is_dark);
                         }
                     }
                     "browser" => {
                         let (port, token) = {
-                            let g = hub_state.lock().unwrap();
+                            let g = shell.hub_state.lock().unwrap();
                             (g.port, g.session_token.clone())
                         };
                         open_url_in_browser(&build_hub_auth_url("127.0.0.1", port, &token));
@@ -3402,134 +3419,97 @@ fn main() {
                         open_logs_folder();
                     }
                     "reload" => {
-                        hide_unload.cancel();
+                        shell.hide_unload.cancel();
                         webview_crash_tracker.reset();
-                        active_error_page = None;
-                        user_hid_window = false;
-                        dismissed_wake_session_key = None;
+                        shell.active_error_page = None;
+                        shell.user_hid_window = false;
+                        shell.dismissed_wake_session_key = None;
                         let loc = *locale_ref.lock().unwrap();
                         let is_dark = theme_preference.resolve_is_dark(system_dark);
                         let s = ShellStrings::for_locale(loc);
                         let (loaded, port, token) = {
-                            let mut g = hub_state.lock().unwrap();
+                            let mut g = shell.hub_state.lock().unwrap();
                             g.webview_showing_error = false;
                             (g.loaded, g.port, g.session_token.clone())
                         };
                         // Mirror macOS reloadPage(): reveal window if hidden/minimized instead of loading invisibly
-                        window.set_minimized(false);
-                        window.set_visible(true);
-                        window.set_focus();
-                        is_window_visible = true;
-                        item_toggle.set_text(s.hide_window);
+                        shell.window.set_minimized(false);
+                        shell.window.set_visible(true);
+                        shell.window.set_focus();
+                        shell.is_window_visible = true;
+                        shell.item_toggle.set_text(s.hide_window);
                         if loaded {
                             let target = build_hub_auth_url("127.0.0.1", port, &token);
-                            hub_url = Some(target.clone());
-                            if webview.is_none() || webview_invalidated {
-                                webview = None;
-                                match webview_factory.build(&window, is_dark, None, Some(&target)) {
-                                    Ok(new_wv) => {
-                                        apply_native_theme(&window, &new_wv, is_dark);
-                                        webview = Some(new_wv);
-                                        webview_invalidated = false;
-                                        webview_loaded_hub = true;
-                                        log_shell("rebuilt WebView2 on tray reload");
-                                    }
-                                    Err(err) => {
-                                        webview_loaded_hub = false;
-                                        log_shell(&format!(
-                                            "failed to rebuild WebView2 on tray reload: {err}"
-                                        ));
-                                        show_webview2_error_dialog(loc, &err.to_string());
-                                    }
-                                }
-                            } else if let Some(ref wv) = webview {
-                                webview_loaded_hub = true;
+                            shell.hub_url = Some(target.clone());
+                            if shell.needs_webview_rebuild() {
+                                shell.rebuild_webview(
+                                    WebViewInitialContent::Url(&target),
+                                    true,
+                                    loc,
+                                    is_dark,
+                                    WebViewRebuildLog {
+                                        success: Some("rebuilt WebView2 on tray reload"),
+                                        error_prefix: "failed to rebuild WebView2 on tray reload",
+                                        dialog_detail: None,
+                                    },
+                                );
+                            } else if let Some(ref wv) = shell.webview {
+                                shell.webview_loaded_hub = true;
                                 let _ = wv.load_url(&target);
                             }
                         } else {
                             let request_gen = {
-                                let mut g = hub_state.lock().unwrap();
+                                let mut g = shell.hub_state.lock().unwrap();
                                 g.loaded = false;
                                 g.restart_attempts = 0;
                                 g.hub_generation = g.hub_generation.wrapping_add(1);
                                 g.hub_generation
                             };
-                            webview_loaded_hub = false;
-                            hub_url = None;
-                            item_runtime.set_text(s.runtime_starting);
+                            shell.webview_loaded_hub = false;
+                            shell.hub_url = None;
+                            shell.item_runtime.set_text(s.runtime_starting);
                             let boot = boot_html(loc, is_dark);
-                            if webview.is_none() || webview_invalidated {
-                                webview = None;
-                                match webview_factory.build(&window, is_dark, Some(&boot), None) {
-                                    Ok(new_wv) => {
-                                        apply_native_theme(&window, &new_wv, is_dark);
-                                        webview = Some(new_wv);
-                                        webview_invalidated = false;
-                                    }
-                                    Err(err) => {
-                                        log_shell(&format!(
-                                            "failed to rebuild WebView2 on tray reload: {err}"
-                                        ));
-                                        show_webview2_error_dialog(loc, &err.to_string());
-                                        return;
-                                    }
+                            if shell.needs_webview_rebuild() {
+                                if !shell.rebuild_webview(
+                                    WebViewInitialContent::Html(&boot),
+                                    false,
+                                    loc,
+                                    is_dark,
+                                    WebViewRebuildLog {
+                                        success: None,
+                                        error_prefix: "failed to rebuild WebView2 on tray reload",
+                                        dialog_detail: None,
+                                    },
+                                ) {
+                                    return;
                                 }
-                            } else if let Some(ref wv) = webview {
+                            } else if let Some(ref wv) = shell.webview {
                                 let _ = wv.load_html(&boot);
                             }
                             kick_hub_restart(
                                 request_gen,
-                                proxy.clone(),
-                                Arc::clone(&hub_state),
+                                shell.proxy.clone(),
+                                Arc::clone(&shell.hub_state),
                                 Arc::clone(&bootstrap_lock),
                                 Arc::clone(&locale_ref),
-                                Arc::clone(&terminating),
+                                Arc::clone(&shell.terminating),
                             );
                         }
                     }
                     "quit" => {
                         log_shell("quitting Hi0 via tray");
-                        terminating.store(true, Ordering::SeqCst);
-                        hide_unload.cancel();
-                        drop(tray.take());
-                        drop(webview.take());
-                        shutdown_hub(&hub_state);
-                        single_instance.take();
-                        flush_shell_logs(SHELL_LOG_FLUSH_TIMEOUT);
+                        shell.shutdown_full();
                         *control_flow = ControlFlow::Exit;
                     }
                     _ => {}
                 },
                 UserEvent::EndSession(reason) => {
-                    if terminating.swap(true, Ordering::SeqCst) {
-                        drop(tray.take());
-                        drop(webview.take());
-                        single_instance.take();
-                        flush_shell_logs(SHELL_LOG_FLUSH_TIMEOUT);
-                        *control_flow = ControlFlow::Exit;
-                        return;
-                    }
-                    log_shell(&format!(
-                        "graceful shutdown via WM_ENDSESSION (close_app={}, logoff={}, critical={}, flags=0x{:x})",
-                        reason.close_app, reason.logoff, reason.critical, reason.raw_flags
-                    ));
-                    hide_unload.cancel();
-                    drop(tray.take());
-                    drop(webview.take());
-                    shutdown_hub(&hub_state);
-                    single_instance.take();
-                    flush_shell_logs(SHELL_LOG_FLUSH_TIMEOUT);
+                    shell.shutdown_for_end_session(reason);
                     *control_flow = ControlFlow::Exit;
                 }
             },
             Event::LoopDestroyed => {
-                terminating.store(true, Ordering::SeqCst);
-                hide_unload.cancel();
-                drop(tray.take());
-                drop(webview.take());
-                shutdown_hub(&hub_state);
-                single_instance.take();
-                flush_shell_logs(SHELL_LOG_FLUSH_TIMEOUT);
+                shell.shutdown_full();
             }
             _ => {}
         }
