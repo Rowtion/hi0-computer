@@ -691,7 +691,7 @@ export function OnboardingByokBrainForm({
         })}
       </RadioGroup.Root>
 
-      <div className="hi0-os-ob__more-wrap" data-active={isMoreSelected || undefined}>
+      <div className="hi0-os-ob__more-wrap hi0-focus-ring-within" data-active={isMoreSelected || undefined}>
         {isMoreSelected ? (
           <ProviderBrandIcon
             providerId={selectedProviderId}

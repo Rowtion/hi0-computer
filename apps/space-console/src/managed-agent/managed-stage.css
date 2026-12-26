@@ -1121,7 +1121,7 @@
 
 .hi0-spirit-orb-anchor-cell:focus-visible,
 .hi0-dwidget__slot-cell:focus-visible {
-  outline: 2px solid var(--hi0-accent);
+  outline: var(--hi0-focus-ring-width, 2px) solid var(--hi0-focus-ring, var(--hi0-accent));
   outline-offset: 1px;
 }
 
@@ -1202,7 +1202,6 @@
 .hi0-spirit-orb-btn:hover,
 .hi0-spirit-orb-btn:focus-visible {
   transform: translateY(-2px) scale(1.05);
-  outline: none;
 }
 
 .hi0-spirit-orb-btn:focus-visible::after {
@@ -1311,16 +1310,10 @@
   min-width: 0;
   height: 34px;
   border: 0;
-  outline: none;
   background: transparent;
   color: var(--hi0-ink-strong);
   font-family: var(--font-ui);
   font-size: 14px;
-}
-
-.hi0-spirit-capsule__input:focus,
-.hi0-spirit-capsule__input:focus-visible {
-  outline: none;
 }
 
 .hi0-spirit-capsule__input::placeholder {
@@ -1644,7 +1637,6 @@
   min-height: 0;
   max-height: 96px;
   border: 0;
-  outline: none;
   box-shadow: none;
   resize: none;
   background: transparent;
@@ -1657,7 +1649,6 @@
 
 .hi0-spirit-panel__textarea:focus,
 .hi0-spirit-panel__textarea:focus-visible {
-  outline: none;
   border-color: transparent;
   background: transparent;
   box-shadow: none;
@@ -2062,7 +2053,6 @@
 .hi0-dwidget__slot-cell:focus-visible {
   background: var(--hi0-control-hover);
   color: var(--hi0-ink-strong);
-  outline: none;
 }
 
 .hi0-dwidget__slot-cell[data-active='true'] {
@@ -2593,11 +2583,15 @@
   border-color: var(--hi0-border-strong);
 }
 
-.hi0-stmp__pill[data-open='true'],
-.hi0-stmp__pill:focus-visible {
-  outline: none;
+.hi0-stmp__pill[data-open='true'] {
   border-color: var(--hi0-accent);
   box-shadow: 0 0 0 2px var(--hi0-accent-soft);
+}
+
+.hi0-stmp__pill:focus-visible {
+  border-color: var(--hi0-accent);
+  outline: var(--hi0-focus-ring-width, 2px) solid var(--hi0-focus-ring, var(--hi0-accent));
+  outline-offset: var(--hi0-focus-ring-offset, 2px);
 }
 
 .hi0-stmp__pill-ico {
@@ -2707,6 +2701,7 @@
   padding: 0 11px;
   background: var(--hi0-overlay);
   border-bottom: 1px solid var(--hi0-border);
+  --hi0-focus-ring-offset: -2px;
 }
 
 .hi0-stmp__search-ico {
@@ -2719,7 +2714,6 @@
   min-width: 0;
   height: 100%;
   border: 0;
-  outline: none;
   background: transparent;
   font-family: var(--font-ui);
   font-size: 12.5px;

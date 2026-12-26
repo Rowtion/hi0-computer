@@ -35,7 +35,7 @@
       "pixelRadii": 19
     },
     "apps/space-console/src/agent-island/dynamic-island-morph.css": {
-      "hardcodedColors": 264,
+      "hardcodedColors": 262,
       "pixelRadii": 5
     },
     "apps/space-console/src/agent-island/motion-primitives.css": {

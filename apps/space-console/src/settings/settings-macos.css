@@ -106,7 +106,7 @@
     0 42px 96px rgb(0 0 0 / 88%);
 }
 
-.hi0-macset-shell:focus {
+.hi0-macset-shell:focus:not(:focus-visible) {
   outline: none;
 }
 
@@ -783,9 +783,13 @@
   color: var(--hi0-ink-strong);
   text-align: left;
   cursor: pointer;
-  outline: none;
   user-select: none;
   transition: background-color 110ms ease;
+}
+
+.hi0-macset__copy-item:focus-visible {
+  outline: var(--hi0-focus-ring-width, 2px) solid var(--hi0-focus-ring, var(--hi0-accent));
+  outline-offset: -2px;
 }
 
 .hi0-macset__copy-item[data-highlighted],
@@ -1162,7 +1166,6 @@
   gap: 5px;
   text-align: left;
   cursor: pointer;
-  outline: none;
 }
 
 .hi0-macset__wp-thumb {
@@ -1251,12 +1254,11 @@
   transform: translateY(-1px);
   border-color: var(--hi0-border-strong);
   box-shadow: 0 4px 12px rgb(0 0 0 / 22%);
-  outline: none;
 }
 
 .hi0-macset__wp-photo-tile:focus-visible:not(:disabled) {
-  outline: 2px solid var(--hi0-accent);
-  outline-offset: 2px;
+  outline: var(--hi0-focus-ring-width, 2px) solid var(--hi0-focus-ring, var(--hi0-accent));
+  outline-offset: var(--hi0-focus-ring-offset, 2px);
 }
 
 .hi0-macset__wp-photo-tile[data-selected='true'] {
@@ -1848,7 +1850,6 @@
   border: 0;
   background: transparent;
   cursor: pointer;
-  outline: none;
 }
 
 .hi0-macset__theme-preview {

@@ -1,16 +1,23 @@
 /* Hi0 HIG 2.0 Switch — 36×20px desktop track, 16px thumb, 28px minimum row height */
 .switch { display: inline-flex; min-height: var(--control-height-sm, 28px); align-items: center; gap: 10px; padding: 0; border: 0; color: var(--hi0-ink, var(--foreground)); background: transparent; font: inherit; font-size: var(--text-control, 13px); cursor: pointer; -webkit-tap-highlight-color: transparent; }
 .switch:disabled { cursor: not-allowed; opacity: .5; }
-.track { position: relative; box-sizing: border-box; display: flex; flex: 0 0 auto; width: 36px; height: 20px; align-items: center; padding: 2px; border-radius: var(--radius-pill); background: var(--control-track); isolation: isolate; transition: background-color var(--duration-fast) var(--ease-standard); }
-.track::before { content: ""; position: absolute; inset: 0; z-index: -1; border-radius: inherit; background: var(--hi0-accent, var(--control-on)); opacity: 0; transition: opacity var(--duration-fast) var(--ease-standard); }
+.track { position: relative; box-sizing: border-box; display: flex; flex: 0 0 auto; width: 36px; height: 20px; align-items: center; padding: 1px; border: 1px solid transparent; border-radius: var(--radius-pill); background: var(--control-track); isolation: isolate; transition: background-color var(--duration-fast) var(--ease-standard); }
+.track::before { content: ""; position: absolute; inset: -1px; z-index: -1; border-radius: inherit; background: var(--hi0-accent, var(--control-on)); opacity: 0; transition: opacity var(--duration-fast) var(--ease-standard); }
 .switch[data-state="checked"] .track::before { opacity: 1; }
-.thumb { flex: 0 0 auto; width: 16px; height: 16px; border-radius: var(--radius-pill); background: var(--control-thumb); box-shadow: var(--control-thumb-shadow); will-change: transform; transition: background-color var(--duration-fast) var(--ease-standard); }
+.thumb { box-sizing: border-box; flex: 0 0 auto; width: 16px; height: 16px; border: 1px solid transparent; border-radius: var(--radius-pill); background: var(--control-thumb); box-shadow: var(--control-thumb-shadow); will-change: transform; transition: background-color var(--duration-fast) var(--ease-standard); }
 .switch[data-state="checked"] .thumb { background: var(--control-thumb-on); }
 @media (hover: hover) and (pointer: fine) {
   .switch[data-state="unchecked"]:hover:not(:disabled) .track { background: var(--control-track-hover); }
   .switch[data-state="checked"]:hover:not(:disabled) .track::before { background: var(--hi0-accent-hover, var(--accent-strong)); }
 }
 .switch:focus-visible { outline: none; }
-.switch:focus-visible .track { outline: 2px solid var(--hi0-accent, var(--focus-ring)); outline-offset: 2px; }
+.switch:focus-visible .track { outline: var(--hi0-focus-ring-width, 2px) solid var(--hi0-focus-ring, var(--focus-ring)); outline-offset: var(--hi0-focus-ring-offset, 2px); }
 .label { line-height: var(--leading-body); }
+@media (forced-colors: active) {
+  .track { border-color: CanvasText; }
+  .track::before { inset: 0; }
+  .thumb { border-color: CanvasText; background: CanvasText; }
+  .switch[data-state="checked"] .thumb { border-color: Highlight; background: Highlight; }
+  .switch:focus-visible .track { outline: var(--hi0-focus-ring-width, 2px) solid Highlight; outline-offset: var(--hi0-focus-ring-offset, 2px); }
+}
 @media (prefers-reduced-motion: reduce) { .track, .track::before, .thumb { transition: none; } }

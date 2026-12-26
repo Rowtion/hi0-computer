@@ -671,7 +671,6 @@
   font-size: 12.5px;
   color: var(--hi0-ink);
   cursor: pointer;
-  outline: none;
   user-select: none;
 }
 
@@ -679,6 +678,11 @@
 .hi0-msess__export-item[data-highlighted] {
   background: var(--hi0-control-hover);
   color: var(--hi0-ink-strong);
+}
+
+.hi0-msess__export-item:focus-visible {
+  outline: var(--hi0-focus-ring-width, 2px) solid var(--hi0-focus-ring, var(--hi0-accent));
+  outline-offset: -2px;
 }
 
 /* ── Step Screenshot Thumbnails ─────────────────────────────────────────── */

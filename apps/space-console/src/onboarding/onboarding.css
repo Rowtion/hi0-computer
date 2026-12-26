@@ -272,7 +272,6 @@
   font-weight: 460;
   text-align: left;
   cursor: pointer;
-  outline: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -918,7 +917,6 @@
   color: var(--ob-ink-strong);
   font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
   font-size: 13.5px;
-  outline: none;
   user-select: text;
   transition: border-color 140ms ease, background-color 140ms ease;
 }
@@ -1299,7 +1297,6 @@
   color: var(--ob-ink);
   font-family: inherit;
   text-align: center;
-  outline: none;
   opacity: 0.88;
   transition: opacity 160ms ease;
 }
@@ -2035,7 +2032,6 @@
   color: var(--ob-ink-strong);
   font-family: inherit;
   font-size: 13px;
-  outline: none;
   box-sizing: border-box;
   user-select: text;
   transition: border-color 130ms ease;
@@ -2675,7 +2671,6 @@
   color: var(--ob-ink-strong);
   font-family: var(--font-mono);
   font-size: 13.5px;
-  outline: none;
   transition: border-color 150ms ease;
 }
 

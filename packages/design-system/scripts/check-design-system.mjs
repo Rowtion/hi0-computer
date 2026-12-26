@@ -11,6 +11,7 @@
  *   5. Cloud & Abyss v2.2 MUST rules: zero `backdrop-filter: blur(...)` (`glassBlur: 0px`), zero `Sparkles` / literal `✨`.
  *   6. Bilingual i18n MUST rules: strictly `zh-Hans` & `en` locale directories with 1:1 namespace key parity.
  *   7. Dark-capable CSS foreground declarations (`color`, `--badge-foreground`, `--badge-color`) use `--hi0-accent-text` (or `--hi0-accent-on`), never fill-only `--hi0-accent`.
+ *   8. Zero unapproved `outline: none` / `outline: 0` declarations across feature CSS and `apps/space-console/src/components/arc/` (WCAG 2.2 SC 2.4.7 / F78).
  */
 
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -345,6 +346,117 @@ export function findAccentForegroundViolations(css) {
   return violations;
 }
 
+const OUTLINE_NONE_VALUE_RE = /^(?:none|0(?:[a-z%]+)?)(?:\s+(?:none|0(?:[a-z%]+)?))*(?:\s*!important)?$/i;
+const OUTLINE_STYLE_NONE_RE = /^none(?:\s*!important)?$/i;
+const OUTLINE_WIDTH_ZERO_RE = /^0(?:[a-z%]+)?(?:\s*!important)?$/i;
+const FOCUS_NOT_VISIBLE_RE = /:focus:not\(\s*:focus-visible\s*\)/i;
+const FOCUS_RING_WITHIN_INNER_RE = /\.hi0-focus-ring-within\b.*:focus-visible/i;
+
+function isOutlineSuppressionDeclaration(prop, value) {
+  if (prop === 'outline') return OUTLINE_NONE_VALUE_RE.test(value);
+  if (prop === 'outline-style') return OUTLINE_STYLE_NONE_RE.test(value);
+  if (prop === 'outline-width') return OUTLINE_WIDTH_ZERO_RE.test(value);
+  return false;
+}
+
+export function findOutlineNoneViolations(css) {
+  const cleaned = stripCssCommentsPreserveLines(css);
+  const stack = [];
+  const decls = [];
+  let tokenStart = 0;
+  let parenDepth = 0;
+  let quote = null;
+
+  const recordDeclaration = (raw, startIndex) => {
+    if (stack.length === 0) return;
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    const colonIdx = trimmed.indexOf(':');
+    if (colonIdx === -1) return;
+    const prop = trimmed.slice(0, colonIdx).trim().toLowerCase();
+    if (prop !== 'outline' && prop !== 'outline-style' && prop !== 'outline-width') return;
+    const value = trimmed.slice(colonIdx + 1).trim();
+    const leadingWs = raw.length - raw.trimStart().length;
+    const declOffset = startIndex + leadingWs;
+    const line = cleaned.slice(0, declOffset).split('\n').length;
+    const selector = stack
+      .filter((b) => !b.isAtRule)
+      .map((b) => b.header.replace(/\s+/g, ' '))
+      .join(' > ');
+    decls.push({ line, selector: selector || '<root>', property: prop, value });
+  };
+
+  for (let i = 0; i < cleaned.length; i++) {
+    const ch = cleaned[i];
+    if (quote) {
+      if (ch === '\\' && i + 1 < cleaned.length) {
+        i++;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+    } else if (ch === '(') {
+      parenDepth++;
+    } else if (ch === ')') {
+      parenDepth = Math.max(0, parenDepth - 1);
+    } else if (ch === '{' && parenDepth === 0) {
+      const header = cleaned.slice(tokenStart, i).trim();
+      stack.push({ header, isAtRule: header.startsWith('@') });
+      tokenStart = i + 1;
+    } else if (ch === '}' && parenDepth === 0) {
+      recordDeclaration(cleaned.slice(tokenStart, i), tokenStart);
+      stack.pop();
+      tokenStart = i + 1;
+    } else if (ch === ';' && parenDepth === 0) {
+      recordDeclaration(cleaned.slice(tokenStart, i), tokenStart);
+      tokenStart = i + 1;
+    }
+  }
+
+  // Collect selectors that render a visible (non-suppressed) outline so delegated
+  // `:focus-visible` -> `:focus-visible <descendant>` patterns (e.g. Switch track) can be verified.
+  const visibleOutlineSelectors = new Set();
+  for (const d of decls) {
+    if (d.property === 'outline' && !isOutlineSuppressionDeclaration(d.property, d.value)) {
+      for (const sel of splitSelectorList(d.selector)) {
+        visibleOutlineSelectors.add(sel.replace(/\s+/g, ' ').trim());
+      }
+    }
+  }
+
+  const hasDelegatedDescendantOutline = (sel) => {
+    const norm = sel.replace(/\s+/g, ' ').trim();
+    if (!/:focus-visible$/i.test(norm)) return false;
+    const prefix = `${norm} `;
+    for (const candidate of visibleOutlineSelectors) {
+      if (candidate.startsWith(prefix)) return true;
+    }
+    return false;
+  };
+
+  const violations = [];
+  for (const d of decls) {
+    if (!isOutlineSuppressionDeclaration(d.property, d.value)) continue;
+    const selectors = splitSelectorList(d.selector);
+    const allApproved =
+      selectors.length > 0 &&
+      selectors.every(
+        (sel) =>
+          FOCUS_NOT_VISIBLE_RE.test(sel) ||
+          FOCUS_RING_WITHIN_INNER_RE.test(sel) ||
+          hasDelegatedDescendantOutline(sel),
+      );
+    if (!allApproved) {
+      violations.push(d);
+    }
+  }
+
+  return violations;
+}
+
 export function findAccessibleNameViolations(src) {
   const violations = [];
   const tagRe = /<(IconButton|Button|button)(?=[\s/>])/g;
@@ -613,6 +725,9 @@ export function runDesignSystemChecks(opts = {}) {
             ['handoff.targetInk on handoff.barSurface', t.handoff.targetInk, t.handoff.barSurface, 4.5],
             ['handoff.orbInk on handoff.barSurface', t.handoff.orbInk, t.handoff.barSurface, 4.5],
             ['handoff.secondaryInk on surface.card', t.handoff.secondaryInk, t.surface.card, 4.5],
+            ['handoff.targetBorder on handoff.barSurface', t.handoff.targetBorder, t.handoff.barSurface, 3.0],
+            ['handoff.timerWarnBorder on handoff.barSurface', t.handoff.timerWarnBorder, t.handoff.barSurface, 3.0],
+            ['handoff.timerExpiredBorder on handoff.barSurface', t.handoff.timerExpiredBorder, t.handoff.barSurface, 3.0],
           ]
         : []),
     ];
@@ -849,6 +964,7 @@ export function runDesignSystemChecks(opts = {}) {
   }
 
   // 7b. Enforce dark-capable foreground CSS declarations use --hi0-accent-text (not fill-only --hi0-accent)
+  // 7c. Reject unapproved `outline: none` / `outline: 0` across feature CSS and apps/space-console/src/components/arc/
   for (const full of walkFiles(consoleSrcRoot, ['.css'])) {
     const relPath = relative(repoRoot, full).replace(/\\/g, '/');
     const css = readFileSync(full, 'utf8');
@@ -856,6 +972,16 @@ export function runDesignSystemChecks(opts = {}) {
       failures.push(
         `[ACCENT CONTRAST] ${relPath}:${v.line} (${v.selector}) uses fill-only --hi0-accent on "${v.property}: ${v.value}". Use var(--hi0-accent-text) for dark-capable foreground text/icons.`,
       );
+    }
+    if (
+      relPath !== 'apps/space-console/src/styles/generated-tokens.css' &&
+      !relPath.startsWith('apps/space-console/src/vendor/arc/')
+    ) {
+      for (const v of findOutlineNoneViolations(css)) {
+        failures.push(
+          `[FOCUS OUTLINE] ${relPath}:${v.line} (${v.selector}) suppresses focus indicator with "${v.property}: ${v.value}". Use --hi0-focus-ring or .hi0-focus-ring-within (WCAG 2.2 SC 2.4.7 / F78).`,
+        );
+      }
     }
   }
 

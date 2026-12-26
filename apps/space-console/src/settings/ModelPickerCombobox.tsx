@@ -260,7 +260,7 @@ export function ModelPickerCombobox({
       }
     >
       <div className="hi0-mpick__head">
-        <div className="hi0-mpick__search-wrap">
+        <div className="hi0-mpick__search-wrap hi0-focus-ring-within">
           <Search size={13.5} className="hi0-mpick__search-ico" aria-hidden="true" />
           <Combobox.Input
             ref={searchInputRef}

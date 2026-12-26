@@ -34,6 +34,10 @@
   position: relative;
   width: 100%;
   height: 100%;
+}
+
+.hi0-desktop-main:focus:not(:focus-visible),
+.hi0-hub-offline:focus:not(:focus-visible) {
   outline: none;
 }
 
@@ -47,7 +51,6 @@
   background: var(--hi0-canvas);
   color: var(--hi0-ink);
   user-select: none;
-  outline: none;
 }
 
 .hi0-hub-offline__card {
@@ -1691,7 +1694,6 @@
   letter-spacing: -0.005em;
   text-align: left;
   cursor: pointer;
-  outline: none;
   transition: background-color 110ms var(--ease-standard), color 110ms var(--ease-standard);
 }
 
@@ -1700,11 +1702,11 @@
 .hi0-ctx-menu__item[data-highlighted]:not([data-disabled]) {
   background: var(--hi0-control-hover);
   color: var(--hi0-ink-strong);
-  outline: none;
 }
 
 .hi0-ctx-menu__item:focus-visible:not(:disabled):not([data-disabled]) {
-  box-shadow: inset 0 0 0 1.5px var(--hi0-focus-ring);
+  outline: var(--hi0-focus-ring-width, 2px) solid var(--hi0-focus-ring, var(--hi0-accent));
+  outline-offset: -2px;
 }
 
 .hi0-ctx-menu__item:active:not(:disabled):not([data-disabled]) {

@@ -25,11 +25,9 @@
   font-size: var(--text-control, 13px);
   line-height: 1.5;
   resize: vertical;
-  outline: none;
   transition:
     border-color var(--duration-fast, 120ms) var(--ease-standard),
-    background-color var(--duration-fast, 120ms) var(--ease-standard),
-    box-shadow var(--duration-fast, 120ms) var(--ease-standard);
+    background-color var(--duration-fast, 120ms) var(--ease-standard);
 }
 
 .compact {
@@ -50,7 +48,8 @@
 .textarea:focus-visible {
   border-color: var(--hi0-accent, var(--accent));
   background: var(--hi0-card, var(--surface));
-  box-shadow: 0 0 0 2px var(--hi0-accent-soft, var(--accent-subtle));
+  outline: var(--hi0-focus-ring-width, 2px) solid var(--hi0-focus-ring, var(--focus-ring));
+  outline-offset: var(--hi0-focus-ring-offset, 2px);
 }
 
 .textarea[aria-invalid="true"] {
@@ -59,7 +58,8 @@
 
 .textarea[aria-invalid="true"]:focus-visible {
   border-color: var(--hi0-danger, var(--danger));
-  box-shadow: 0 0 0 2px var(--hi0-danger-soft, rgba(201, 56, 56, 0.14));
+  outline: var(--hi0-focus-ring-width, 2px) solid var(--hi0-danger, var(--danger));
+  outline-offset: var(--hi0-focus-ring-offset, 2px);
 }
 
 .textarea:disabled {

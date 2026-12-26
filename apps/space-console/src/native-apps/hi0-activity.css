@@ -1730,7 +1730,6 @@
   color: var(--hi0-ink-strong);
   font-family: inherit;
   font-size: 12.5px;
-  outline: none;
 }
 
 :root[data-theme='dark'] .hi0-act-rail__search-input {

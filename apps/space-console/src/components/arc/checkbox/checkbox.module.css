@@ -10,7 +10,7 @@
   .box[data-state="checked"]:hover:not(:disabled) { background: var(--hi0-accent-hover, var(--accent-strong)); border-color: var(--hi0-accent-hover, var(--accent-strong)); }
   .box.danger[data-state="checked"]:hover:not(:disabled) { filter: brightness(0.94); }
 }
-.box:focus-visible { outline: 2px solid var(--hi0-accent, var(--focus-ring)); outline-offset: 2px; }
+.box:focus-visible { outline: var(--hi0-focus-ring-width, 2px) solid var(--hi0-focus-ring, var(--focus-ring)); outline-offset: var(--hi0-focus-ring-offset, 2px); }
 .box.danger:focus-visible { outline-color: var(--hi0-danger, var(--danger)); }
 .indicator { display: inline-grid; place-items: center; line-height: 0; }
 .copy { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }

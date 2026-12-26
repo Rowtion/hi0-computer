@@ -160,11 +160,11 @@
   gap: 8px;
   cursor: pointer;
   text-align: left;
-  outline: none;
 }
 
 .hi0-di-pill-main:focus-visible {
-  box-shadow: inset 0 0 0 1.5px #58a0f8;
+  outline: var(--hi0-focus-ring-width, 2px) solid var(--hi0-focus-ring, var(--hi0-accent));
+  outline-offset: -2px;
   border-radius: var(--radius-pill);
 }
 
@@ -240,11 +240,11 @@
   gap: 9px;
   cursor: pointer;
   text-align: left;
-  outline: none;
 }
 
 .hi0-di-pill-btn:focus-visible {
-  box-shadow: inset 0 0 0 1.5px #4d9cff;
+  outline: var(--hi0-focus-ring-width, 2px) solid var(--hi0-focus-ring, var(--hi0-accent));
+  outline-offset: -2px;
   border-radius: var(--radius-pill);
 }
 

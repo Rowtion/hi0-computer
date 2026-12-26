@@ -977,7 +977,7 @@ export function Hi0ActivityApp({
       >
         {!railCollapsed ? (
           <div className="hi0-act-rail__controls">
-            <div className="hi0-act-rail__search">
+            <div className="hi0-act-rail__search hi0-focus-ring-within">
               <Search size={13} className="hi0-act-rail__search-icon" aria-hidden="true" />
               <input
                 ref={searchInputRef}
