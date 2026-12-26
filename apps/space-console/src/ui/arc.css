@@ -5,12 +5,6 @@
  * are compiled from `packages/design-system/tokens.json`.
  */
 
-.shell, :root {
-  --hi0-surface: var(--hi0-canvas);
-  --hi0-raised: var(--hi0-card);
-  --hi0-muted: var(--hi0-sunken);
-}
-
 :where(.arc-ui):focus-visible,
 :where(.arc-ui) :focus-visible:where(:not([role="option"], [role="menuitem"], [role="switch"], [tabindex="-1"])) {
   outline: var(--hi0-focus-ring-width, 2px) solid var(--hi0-focus-ring, var(--hi0-accent));

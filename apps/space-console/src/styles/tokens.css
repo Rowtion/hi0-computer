@@ -8,15 +8,6 @@
 
 :root {
   --hi0-target-min: 24px;
-  --measure-chat: 46rem;
-  --measure-prose: min(66ch, 38rem);
-  --inset-panel: clamp(1rem, 2.5vw, 1.5rem);
-  --surface-reading: var(--hi0-canvas);
-  --surface-control: var(--hi0-card);
-  --surface-overlay: var(--hi0-card);
-  --shell-max: 1120px;
-  --shell-max-split: 1360px;
-  --command-height: 8.5rem;
   --hi0-voice-pill-clearance: 0px;
 
   /* Unified desktop & overlay z-index scale (onboarding: 6000, Windows caption controls: 6200) */
@@ -54,7 +45,5 @@
 @media (prefers-reduced-motion: reduce) {
   :root {
     --duration-fast: 1ms;
-    --duration-normal: 1ms;
-    --duration-slow: 1ms;
   }
 }

@@ -14,14 +14,9 @@
   --text-control: 13px;
   --text-small: 14px;
   --text-body: 15px;
-  --text-title: 18px;
-  --text-section: 22px;
-  --text-display: clamp(1.75rem, 1.1rem + 2vw, 2.75rem);
 
-  --leading-tight: 1.2;
   --leading-ui: 1.42;
   --leading-body: 1.6;
-  --leading-reading: 1.8;
 
   --space-1: 4px;
   --space-2: 8px;
@@ -50,18 +45,12 @@
   --control-height-lg: 36px;
 
   --hi0-titlebar-h: 34px;
-  --hi0-toolbar-h: 44px;
-  --hi0-sidebar-w: 220px;
 
   --duration-fast: 120ms;
-  --duration-normal: 240ms;
-  --duration-slow: 360ms;
   --ease-standard: cubic-bezier(0.22, 1, 0.36, 1);
-  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
   --ease-spring: linear(0, 0.0258, 0.09, 0.1763, 0.2732, 0.3724, 0.4683, 0.5573, 0.6376, 0.7082, 0.7689, 0.8202, 0.8628, 0.8976, 0.9256, 0.9476, 0.9648, 0.9778, 0.9875, 0.9945, 0.9994, 1.0026, 1.0047, 1.0058, 1.0062, 1.0062, 1.0059, 1.0055, 1.0049, 1.0043, 1.0036, 1.0031, 1.0025, 1.002, 1.0016, 1.0013, 1);
 
   --hi0-iridescent: linear-gradient(120deg, #42b9ff 0%, #7f9cff 28%, #d78bf9 56%, #f89ec4 80%, #66d2ff 100%);
-  --hi0-glass-blur: 0px;
 
   --hi0-focus-ring-width: 2px;
   --hi0-focus-ring-offset: 2px;
@@ -100,10 +89,6 @@
   --hi0-shadow-resting: inset 0 1px 0 rgba(255, 255, 255, 0.92), 0 1px 3px rgba(17, 19, 24, 0.035), 0 10px 28px rgba(17, 19, 24, 0.045);
   --hi0-shadow-raised: inset 0 1px 0 rgba(255, 255, 255, 0.92), 0 3px 8px rgba(17, 19, 24, 0.04), 0 22px 56px rgba(17, 19, 24, 0.068);
   --hi0-shadow-float: inset 0 1px 0 rgba(255, 255, 255, 0.92), 0 12px 28px rgba(17, 19, 24, 0.07), 0 32px 72px rgba(17, 19, 24, 0.10);
-  /* Switch 2 Borderless Minimalist Icon System (Zero Base Plate) */
-  --hi0-icon-neutral: #555B68;
-  --hi0-icon-terminal: #1C1F26;
-  --hi0-icon-fill-opacity: 0.15;
   /* Warning Handoff & Approval Banner Tokens (light) */
   --hi0-handoff-bar-bg: #FFFBF2;
   --hi0-handoff-bar-ink: #451A03;
@@ -170,10 +155,6 @@
   --hi0-shadow-resting: inset 0 1px 0 rgba(196, 226, 248, 0.11), 0 8px 24px rgba(0, 0, 0, 0.72), 0 20px 52px rgba(0, 0, 0, 0.82);
   --hi0-shadow-raised: inset 0 1px 0 rgba(196, 226, 248, 0.14), 0 12px 34px rgba(0, 0, 0, 0.84), 0 36px 88px rgba(0, 0, 0, 0.92);
   --hi0-shadow-float: inset 0 1px 0 rgba(196, 226, 248, 0.18), 0 18px 46px rgba(0, 0, 0, 0.90), 0 44px 102px rgba(0, 0, 0, 0.96);
-  /* Switch 2 Borderless Minimalist Icon System (Zero Base Plate) */
-  --hi0-icon-neutral: #95A5B8;
-  --hi0-icon-terminal: #DCE6F2;
-  --hi0-icon-fill-opacity: 0.2;
   /* Warning Handoff & Approval Banner Tokens (dark) */
   --hi0-handoff-bar-bg: radial-gradient(85% 92% at 50% -26%, rgb(251 191 36 / 15%), transparent 68%), linear-gradient(180deg, #13110D 0%, #0B0A09 100%);
   --hi0-handoff-bar-ink: #FEF3C7;
@@ -241,10 +222,6 @@
   --hi0-shadow-resting: inset 0 1px 0 rgba(196, 226, 248, 0.11), 0 8px 24px rgba(0, 0, 0, 0.72), 0 20px 52px rgba(0, 0, 0, 0.82);
   --hi0-shadow-raised: inset 0 1px 0 rgba(196, 226, 248, 0.14), 0 12px 34px rgba(0, 0, 0, 0.84), 0 36px 88px rgba(0, 0, 0, 0.92);
   --hi0-shadow-float: inset 0 1px 0 rgba(196, 226, 248, 0.18), 0 18px 46px rgba(0, 0, 0, 0.90), 0 44px 102px rgba(0, 0, 0, 0.96);
-  /* Switch 2 Borderless Minimalist Icon System (Zero Base Plate) */
-  --hi0-icon-neutral: #95A5B8;
-  --hi0-icon-terminal: #DCE6F2;
-  --hi0-icon-fill-opacity: 0.2;
   /* Warning Handoff & Approval Banner Tokens (dark) */
   --hi0-handoff-bar-bg: radial-gradient(85% 92% at 50% -26%, rgb(251 191 36 / 15%), transparent 68%), linear-gradient(180deg, #13110D 0%, #0B0A09 100%);
   --hi0-handoff-bar-ink: #FEF3C7;
@@ -311,10 +288,6 @@
   --hi0-shadow-resting: inset 0 1px 0 rgba(255, 255, 255, 0.92), 0 1px 3px rgba(17, 19, 24, 0.035), 0 10px 28px rgba(17, 19, 24, 0.045);
   --hi0-shadow-raised: inset 0 1px 0 rgba(255, 255, 255, 0.92), 0 3px 8px rgba(17, 19, 24, 0.04), 0 22px 56px rgba(17, 19, 24, 0.068);
   --hi0-shadow-float: inset 0 1px 0 rgba(255, 255, 255, 0.92), 0 12px 28px rgba(17, 19, 24, 0.07), 0 32px 72px rgba(17, 19, 24, 0.10);
-  /* Switch 2 Borderless Minimalist Icon System (Zero Base Plate) */
-  --hi0-icon-neutral: #555B68;
-  --hi0-icon-terminal: #1C1F26;
-  --hi0-icon-fill-opacity: 0.15;
   /* Warning Handoff & Approval Banner Tokens (light) */
   --hi0-handoff-bar-bg: #FFFBF2;
   --hi0-handoff-bar-ink: #451A03;
