@@ -1208,8 +1208,8 @@ export function ManagedSessionDetailView({
                     <img src={img.previewUrl} alt="" className="hi0-msess__att-thumb" />
                     <span className="hi0-msess__att-name">{img.name}</span>
                     <ChromeButton
-                      className="hi0-msess__att-remove"
-                      aria-label={t('activity.managed.removeAttachmentAria')}
+                      className="hi0-msess__att-remove hi0-icon-hit-24"
+                      aria-label={t('activity.managed.removeAttachmentAria', { name: img.name })}
                       onClick={() => removeImage(idx)}
                     >
                       <X size={11} aria-hidden="true" />
@@ -1225,8 +1225,8 @@ export function ManagedSessionDetailView({
                     <Paperclip size={11.5} aria-hidden="true" />
                     <span className="hi0-msess__att-name">{file.name}</span>
                     <ChromeButton
-                      className="hi0-msess__att-remove"
-                      aria-label={t('activity.managed.removeAttachmentAria')}
+                      className="hi0-msess__att-remove hi0-icon-hit-24"
+                      aria-label={t('activity.managed.removeAttachmentAria', { name: file.name })}
                       onClick={() => removeFile(file.id)}
                     >
                       <X size={11} aria-hidden="true" />

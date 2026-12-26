@@ -436,6 +436,7 @@
   "managed.orb.pastedTextChip": "已粘贴文本 · {{count}} 字",
   "managed.orb.pastedTextFallback": "请处理已粘贴的文本内容。",
   "managed.orb.attachFile": "添加图片或文件到工作区",
+  "managed.orb.removeAttachmentAria": "移除附件 {{name}}",
   "managed.orb.dropHint": "松开即可放入 Hi0 工作区",
   "managed.orb.stagedInWorkspace": "已放入 {{count}} 个文件到工作区",
   "managed.orb.deliveredAria": "已传达给 Hi0",

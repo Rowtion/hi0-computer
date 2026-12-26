@@ -254,7 +254,7 @@
   "activity.managed.exportJson": "Export JSON (.json)",
   "activity.managed.rerunAction": "Re-run",
   "activity.managed.attachFileAria": "Attach image or file",
-  "activity.managed.removeAttachmentAria": "Remove attachment",
+  "activity.managed.removeAttachmentAria": "Remove attachment {{name}}",
   "activity.queue.railLabel": "Queue & Schedules",
   "activity.queue.title": "Queue & Schedules",
   "activity.queue.subtitle": "Persistent priority queue and one-shot or recurring cron automation",
