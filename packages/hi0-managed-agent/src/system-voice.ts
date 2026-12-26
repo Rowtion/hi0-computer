@@ -381,6 +381,7 @@ function normalizeSettingsRouteChoice(raw: unknown): Hi0SettingsRouteTarget | un
   if (/^agent$|model|provider|模型|服务商/.test(clean)) return 'agent';
   if (/^connectors$|slack|telegram|github|连接器/.test(clean)) return 'connectors';
   if (/^mcp$/.test(clean)) return 'mcp';
+  if (/^resources$|cpu|memory|ram|dpi|hidpi|lodpi|display|资源|内存|缩放/.test(clean)) return 'resources';
   if (/^network$|firewall|egress|allowlist|网络|防火墙/.test(clean)) return 'network';
   if (/^about$|关于/.test(clean)) return 'general/about';
   if (/^diagnostics$|doctor|logs|诊断|日志/.test(clean)) return 'general/diagnostics';

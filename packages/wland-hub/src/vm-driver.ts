@@ -926,6 +926,20 @@ const DEFAULT_STATUS_CACHE_TTL_MS = 15_000;
 
 export type RuntimeImageFormat = 'oci' | 'wsl-rootfs' | 'wsl-vhdx';
 
+export type DisplayScalingMode = 'auto' | 'hidpi' | 'lodpi';
+
+export function normalizeDisplayScalingMode(
+  raw: unknown,
+  fallback: DisplayScalingMode = 'auto',
+): DisplayScalingMode {
+  if (typeof raw !== 'string') return fallback;
+  const clean = raw.trim().toLowerCase();
+  if (clean === 'auto' || clean === 'hidpi' || clean === 'lodpi') {
+    return clean;
+  }
+  return fallback;
+}
+
 export abstract class BaseHttpGuestVmDriver {
   abstract readonly runtime: VmRuntimeKind;
   get imageFormat(): RuntimeImageFormat {
@@ -940,6 +954,7 @@ export abstract class BaseHttpGuestVmDriver {
   memory: string;
   readonly shmSize: string;
   cpus: number;
+  displayScaling: DisplayScalingMode = 'auto';
   readonly baseDataDir: string;
   workspaceDir: string;
   linkedFolders: LinkedHostFolder[];
@@ -2645,6 +2660,36 @@ export abstract class BaseHttpGuestVmDriver {
     }
   }
 
+  setDisplayScaling(mode: DisplayScalingMode): void {
+    const normalized = normalizeDisplayScalingMode(mode, 'auto');
+    if (normalized !== this.displayScaling) {
+      this.displayScaling = normalized;
+      this.invalidateProbeCache({ keepEngine: true });
+    }
+  }
+
+  /**
+   * Resolves the HI0_CHROMIUM_LODPI value passed to the guest VM/container.
+   *
+   * Precedence:
+   * 1. Explicit non-empty `process.env.HI0_CHROMIUM_LODPI` (developer override)
+   * 2. Saved `displayScaling` preference ('hidpi' -> '0', 'lodpi' -> '1')
+   * 3. Driver default (`defaultChromiumLodpi`, e.g. '1' on Apple Container, 'auto' on Docker/WSL)
+   */
+  protected resolveChromiumLodpiEnvValue(defaultChromiumLodpi: string): string {
+    const envOverride = (process.env.HI0_CHROMIUM_LODPI || '').trim();
+    if (envOverride) {
+      return envOverride;
+    }
+    if (this.displayScaling === 'hidpi') {
+      return '0';
+    }
+    if (this.displayScaling === 'lodpi') {
+      return '1';
+    }
+    return defaultChromiumLodpi;
+  }
+
   setEgressPolicy(policy: NetworkEgressPolicy): void {
     this.egressPolicy = normalizeNetworkEgressPolicy(policy);
   }
@@ -3624,9 +3669,7 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
     if (hostGid !== undefined) {
       args.push('-e', `HI0_HOST_GID=${hostGid}`);
     }
-    const lodpi =
-      (process.env.HI0_CHROMIUM_LODPI || options.defaultChromiumLodpi).trim() ||
-      options.defaultChromiumLodpi;
+    const lodpi = this.resolveChromiumLodpiEnvValue(options.defaultChromiumLodpi);
     args.push('-e', `HI0_CHROMIUM_LODPI=${lodpi}`);
     if (this.egressPolicy) {
       args.push(

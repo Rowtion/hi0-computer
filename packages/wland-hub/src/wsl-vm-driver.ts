@@ -1766,7 +1766,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
 
     const gpuMode = (process.env.HI0_GPU || 'auto').trim() || 'auto';
     const chromiumGpu = (process.env.HI0_CHROMIUM_GPU || '1').trim() || '1';
-    const chromiumLodpi = (process.env.HI0_CHROMIUM_LODPI || 'auto').trim() || 'auto';
+    const chromiumLodpi = this.resolveChromiumLodpiEnvValue('auto');
 
     // Pass all host-to-guest runtime parameters via `env` argv + UTF-8 base64 for paths
     // (immune to Chinese/non-ASCII Windows ACP codepages and spaces in usernames).

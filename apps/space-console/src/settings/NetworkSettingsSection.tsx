@@ -43,12 +43,14 @@ export interface NetworkSettingsSectionProps {
   active: boolean;
   restarting?: boolean;
   onRestartVm?: () => void;
+  hideRestartBanner?: boolean;
 }
 
 export function NetworkSettingsSection({
   active,
   restarting = false,
   onRestartVm,
+  hideRestartBanner = false,
 }: NetworkSettingsSectionProps) {
   const { t, locale } = useI18n();
   const { announce } = useLiveAnnouncer();
@@ -105,10 +107,10 @@ export function NetworkSettingsSection({
   }, [announce, egressError]);
 
   useEffect(() => {
-    if (restartRequired) {
+    if (restartRequired && !hideRestartBanner) {
       announce(t('settings.resources.restartNotice'), { politeness: 'polite' });
     }
-  }, [announce, restartRequired, t]);
+  }, [announce, hideRestartBanner, restartRequired, t]);
 
   const saveNetworkPolicy = async (next: {
     mode?: NetworkEgressMode;
@@ -304,7 +306,7 @@ export function NetworkSettingsSection({
           </div>
         ) : null}
 
-        {restartRequired && onRestartVm ? (
+        {!hideRestartBanner && restartRequired && onRestartVm ? (
           <div className="hi0-macset__row">
             <Alert tone="warning" role="" title={t('settings.resources.restartNotice')} />
             <div className="hi0-macset__row-right">

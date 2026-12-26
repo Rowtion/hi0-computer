@@ -9,6 +9,7 @@ export const SETTINGS_ROUTES = [
   'connectors',
   'agent',
   'mcp',
+  'resources',
   'network',
 ] as const;
 

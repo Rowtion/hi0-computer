@@ -204,8 +204,10 @@ import {
 } from './users.js';
 import {
   computeDynamicResourceQuota,
+  normalizeDisplayScalingMode,
   VmLifecycleError,
   type CreateVmSnapshotOptions,
+  type DisplayScalingMode,
   type GuestAppInfo,
   type GuestPythonSpawnOptions,
   type VmSnapshotInfo,
@@ -370,6 +372,7 @@ export type VmController = McpVmController & {
   setTheme?: (theme: 'light' | 'dark') => Promise<Record<string, unknown>>;
   getEnvironment?: () => Promise<Record<string, unknown>>;
   setResourceQuota?: (quota: { cpus?: number; memoryGb?: number }) => void;
+  setDisplayScaling?: (mode: DisplayScalingMode) => void;
   setEgressPolicy?: (policy: NetworkEgressPolicy) => void;
   setEgressProxyEndpoint?: (endpoint: ContainerEgressProxyEndpoint | null) => void;
   setEgressProxyEndpointResolver?: (
@@ -1169,6 +1172,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         cpuCores: dynamicQuota.cpuCores,
         memoryGb: dynamicQuota.memoryGb,
       },
+      displayScaling: 'auto',
       network: {
         mode: 'all',
         allowedDomains: [],
@@ -1216,11 +1220,13 @@ export async function createHubServer(options: HubServerOptions = {}) {
         : undefined;
       const externalAgentAccess =
         typeof raw.externalAgentAccess === 'boolean' ? raw.externalAgentAccess : true;
+      const displayScaling = normalizeDisplayScalingMode(raw.displayScaling, 'auto');
       return {
         language: lang,
         externalAgentAccess,
         resourceQuotaMode: isManualQuota ? 'manual' : 'auto',
         resourceQuota: { cpuCores: cpu, memoryGb: mem },
+        displayScaling,
         network,
         scenes,
         ...(wallpaper ? { wallpaper } : {}),
@@ -1237,6 +1243,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
   currentTheme = systemPreferences.theme ?? null;
   currentThemePreference = systemPreferences.themePreference ?? null;
   let appliedQuota = { ...systemPreferences.resourceQuota };
+  let appliedDisplayScaling: DisplayScalingMode = systemPreferences.displayScaling ?? 'auto';
   const degradedSubsystemsMap = new Map<string, DegradedSubsystemEntry>();
   const getDegradedSubsystems = (): DegradedSubsystemEntry[] =>
     Array.from(degradedSubsystemsMap.values());
@@ -1264,6 +1271,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     cpus: systemPreferences.resourceQuota.cpuCores,
     memoryGb: systemPreferences.resourceQuota.memoryGb,
   });
+  options.vm?.setDisplayScaling?.(systemPreferences.displayScaling ?? 'auto');
   options.vm?.setEgressPolicy?.({
     mode: systemPreferences.network.mode,
     allowedDomains: systemPreferences.network.allowedDomains,
@@ -1396,7 +1404,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
   function isQuotaRestartRequired(): boolean {
     return (
       systemPreferences.resourceQuota.cpuCores !== appliedQuota.cpuCores ||
-      systemPreferences.resourceQuota.memoryGb !== appliedQuota.memoryGb
+      systemPreferences.resourceQuota.memoryGb !== appliedQuota.memoryGb ||
+      (systemPreferences.displayScaling ?? 'auto') !== appliedDisplayScaling
     );
   }
 
@@ -1421,6 +1430,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       cpus: next.resourceQuota.cpuCores,
       memoryGb: next.resourceQuota.memoryGb,
     });
+    options.vm?.setDisplayScaling?.(next.displayScaling ?? 'auto');
     syncWorkspaceLocaleFile(next.language);
     if (!preferencesStorePath) return;
     try {
@@ -2485,6 +2495,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
     normalizeNetworkPrefs,
     normalizeScenes,
     getAppliedQuota: () => appliedQuota,
+    getDefaultResourceQuota: () => computeDynamicResourceQuota(hostCpuCores, hostMemoryGb),
+    getAppliedDisplayScaling: () => appliedDisplayScaling,
     getLastEgressStatus: () => lastEgressStatus,
     isQuotaRestartRequired,
     applyAndRecordEgressPolicy: (policy) => applyAndRecordEgressPolicy(policy),
@@ -3519,6 +3531,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         cachedAppsSnapshot = null;
         iconStore.clear();
         appliedQuota = { ...systemPreferences.resourceQuota };
+        appliedDisplayScaling = systemPreferences.displayScaling ?? 'auto';
         healGuestRelaysAfterVmRestart();
         sendJson(res, 200, { ok: true, vm, control: arbiter.getSnapshot() });
       } catch (err) {
@@ -3540,6 +3553,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         cachedAppsSnapshot = null;
         iconStore.clear();
         appliedQuota = { ...systemPreferences.resourceQuota };
+        appliedDisplayScaling = systemPreferences.displayScaling ?? 'auto';
         healGuestRelaysAfterVmRestart();
         sendJson(res, 200, { ok: true, vm, control: arbiter.getSnapshot() });
       } catch (err) {
@@ -3587,6 +3601,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         cachedAppsSnapshot = null;
         iconStore.clear();
         appliedQuota = { ...systemPreferences.resourceQuota };
+        appliedDisplayScaling = systemPreferences.displayScaling ?? 'auto';
         healGuestRelaysAfterVmRestart();
         sendJson(res, 200, { ok: true, vm, control: arbiter.getSnapshot() });
       } catch (err) {
@@ -3690,6 +3705,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         cachedAppsSnapshot = null;
         iconStore.clear();
         appliedQuota = { ...systemPreferences.resourceQuota };
+        appliedDisplayScaling = systemPreferences.displayScaling ?? 'auto';
         healGuestRelaysAfterVmRestart();
         sendJson(res, 200, {
           ok: true,
@@ -4988,6 +5004,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
             cachedAppsSnapshot = null;
             iconStore.clear();
             appliedQuota = { ...systemPreferences.resourceQuota };
+            appliedDisplayScaling = systemPreferences.displayScaling ?? 'auto';
             healGuestRelaysAfterVmRestart();
           } finally {
             options.bootstrap?.setVmReconfiguring?.(false);

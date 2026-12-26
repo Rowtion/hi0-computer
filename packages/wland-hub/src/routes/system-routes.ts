@@ -44,7 +44,11 @@ import {
   hasConfiguredUpdatePublicKeys,
   parseAllowedExternalHostUrl,
 } from '../update-checker.js';
-import type { VmStatus } from '../vm-driver.js';
+import {
+  normalizeDisplayScalingMode,
+  type DisplayScalingMode,
+  type VmStatus,
+} from '../vm-driver.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -380,6 +384,7 @@ export interface SystemPreferences {
     cpuCores: number;
     memoryGb: number;
   };
+  displayScaling?: DisplayScalingMode;
   network: {
     mode: NetworkEgressMode;
     allowedDomains: string[];
@@ -491,6 +496,8 @@ export function createSystemRouteHandler(deps: {
   ) => SystemPreferences['network'];
   normalizeScenes: (value: unknown, fallback: OnboardingSceneId[]) => OnboardingSceneId[];
   getAppliedQuota: () => { cpuCores: number; memoryGb: number };
+  getDefaultResourceQuota?: () => { cpuCores: number; memoryGb: number };
+  getAppliedDisplayScaling?: () => DisplayScalingMode;
   getLastEgressStatus: () => NetworkEgressApplyStatus;
   isQuotaRestartRequired: () => boolean;
   applyAndRecordEgressPolicy: (policy: NetworkEgressPolicy) => Promise<NetworkEgressApplyStatus>;
@@ -1162,11 +1169,18 @@ export function createSystemRouteHandler(deps: {
     }
 
     if (req.method === 'GET' && url.pathname === '/api/system/preferences') {
+      const currentPrefs = deps.getSystemPreferences();
+      const defaultQuota = deps.getDefaultResourceQuota?.() ?? currentPrefs.resourceQuota;
+      const displayScalingEnvOverride = (process.env.HI0_CHROMIUM_LODPI || '').trim() || null;
       deps.sendJson(res, 200, {
         ok: true,
         persisted: Boolean(deps.preferencesStorePath && existsSync(deps.preferencesStorePath)),
-        preferences: deps.getSystemPreferences(),
+        preferences: currentPrefs,
         appliedQuota: deps.getAppliedQuota(),
+        appliedDisplayScaling:
+          deps.getAppliedDisplayScaling?.() ?? currentPrefs.displayScaling ?? 'auto',
+        defaultQuota,
+        displayScalingEnvOverride,
         egressStatus: deps.getLastEgressStatus(),
         restartRequired: deps.isQuotaRestartRequired(),
         limits: {
@@ -1183,6 +1197,10 @@ export function createSystemRouteHandler(deps: {
       const currentPrefs = deps.getSystemPreferences();
       const body = (await deps.readJsonBody(req).catch(() => ({}))) as Record<string, unknown>;
       const nextLang = deps.normalizeLanguage(body.language, currentPrefs.language);
+      const requestedQuotaMode =
+        body.resourceQuotaMode === 'auto' || body.resourceQuotaMode === 'manual'
+          ? body.resourceQuotaMode
+          : undefined;
       const hasExplicitQuota =
         Boolean(
           body.resourceQuota &&
@@ -1195,14 +1213,33 @@ export function createSystemRouteHandler(deps: {
         ? body.resourceQuota
         : {}) as Record<string, unknown>;
       const maxMem = Math.max(4, Math.floor(deps.hostMemoryGb * 0.75));
-      const nextCpu =
-        typeof quotaIn.cpuCores === 'number' && Number.isFinite(quotaIn.cpuCores)
-          ? Math.max(1, Math.min(deps.hostCpuCores, Math.round(quotaIn.cpuCores)))
-          : currentPrefs.resourceQuota.cpuCores;
-      const nextMem =
-        typeof quotaIn.memoryGb === 'number' && Number.isFinite(quotaIn.memoryGb)
-          ? Math.max(2, Math.min(maxMem, Math.round(quotaIn.memoryGb)))
-          : currentPrefs.resourceQuota.memoryGb;
+      const defaultQuota = deps.getDefaultResourceQuota?.() ?? currentPrefs.resourceQuota;
+      let nextQuotaMode: 'auto' | 'manual';
+      let nextCpu: number;
+      let nextMem: number;
+      if (requestedQuotaMode === 'auto') {
+        nextQuotaMode = 'auto';
+        nextCpu = defaultQuota.cpuCores;
+        nextMem = defaultQuota.memoryGb;
+      } else if (requestedQuotaMode === 'manual' || hasExplicitQuota) {
+        nextQuotaMode = 'manual';
+        nextCpu =
+          typeof quotaIn.cpuCores === 'number' && Number.isFinite(quotaIn.cpuCores)
+            ? Math.max(1, Math.min(deps.hostCpuCores, Math.round(quotaIn.cpuCores)))
+            : currentPrefs.resourceQuota.cpuCores;
+        nextMem =
+          typeof quotaIn.memoryGb === 'number' && Number.isFinite(quotaIn.memoryGb)
+            ? Math.max(2, Math.min(maxMem, Math.round(quotaIn.memoryGb)))
+            : currentPrefs.resourceQuota.memoryGb;
+      } else {
+        nextQuotaMode = currentPrefs.resourceQuotaMode ?? 'auto';
+        nextCpu = currentPrefs.resourceQuota.cpuCores;
+        nextMem = currentPrefs.resourceQuota.memoryGb;
+      }
+      const nextDisplayScaling =
+        body.displayScaling !== undefined
+          ? normalizeDisplayScalingMode(body.displayScaling, currentPrefs.displayScaling ?? 'auto')
+          : (currentPrefs.displayScaling ?? 'auto');
 
       const nextNetwork = deps.normalizeNetworkPrefs(body.network, currentPrefs.network);
       const networkChanged =
@@ -1232,8 +1269,9 @@ export function createSystemRouteHandler(deps: {
         ...currentPrefs,
         language: nextLang,
         externalAgentAccess: nextExternalAccess,
-        resourceQuotaMode: hasExplicitQuota ? 'manual' : (currentPrefs.resourceQuotaMode ?? 'auto'),
+        resourceQuotaMode: nextQuotaMode,
         resourceQuota: { cpuCores: nextCpu, memoryGb: nextMem },
+        displayScaling: nextDisplayScaling,
         network: nextNetwork,
         scenes: nextScenes,
         ...(nextLiveVoice ? { liveVoice: nextLiveVoice } : {}),
@@ -1260,10 +1298,16 @@ export function createSystemRouteHandler(deps: {
           })
         : deps.getLastEgressStatus();
 
+      const updatedPrefs = deps.getSystemPreferences();
+      const displayScalingEnvOverride = (process.env.HI0_CHROMIUM_LODPI || '').trim() || null;
       deps.sendJson(res, 200, {
         ok: true,
-        preferences: deps.getSystemPreferences(),
+        preferences: updatedPrefs,
         appliedQuota: deps.getAppliedQuota(),
+        appliedDisplayScaling:
+          deps.getAppliedDisplayScaling?.() ?? updatedPrefs.displayScaling ?? 'auto',
+        defaultQuota,
+        displayScalingEnvOverride,
         egressStatus,
         restartRequired: deps.isQuotaRestartRequired(),
         limits: {
