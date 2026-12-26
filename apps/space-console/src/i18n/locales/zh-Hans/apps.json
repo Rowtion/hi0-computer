@@ -322,5 +322,15 @@
   "activity.queue.runCount_other": "已运行 {{count}} 次",
   "activity.queue.validationPrompt": "请输入任务指令。",
   "activity.queue.validationRunAt": "请选择有效的日期和时间。",
-  "activity.queue.validationCron": "请输入有效的 5 段 Cron 表达式。"
+  "activity.queue.validationCron": "请输入有效的 5 段 Cron 表达式。",
+  "managed.budget.validationInvalid": "请输入大于 0 的步数或花费上限，或将对应项留空。",
+  "managed.budget.updateError": "无法更新会话预算",
+  "managed.session.deleteError": "无法删除会话",
+  "activity.queue.refreshError": "无法刷新队列与定时任务",
+  "activity.queue.enqueueError": "无法将任务加入队列",
+  "activity.queue.updateTaskError": "无法更新队列任务",
+  "activity.queue.deleteTaskError": "无法删除队列任务",
+  "activity.queue.createScheduleError": "无法创建定时计划",
+  "activity.queue.updateScheduleError": "无法更新定时计划",
+  "activity.queue.deleteScheduleError": "无法删除定时计划"
 }

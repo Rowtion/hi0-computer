@@ -1224,6 +1224,7 @@ export function Hi0ActivityApp({
               schedules={managed.schedules}
               blockedByHumanLock={managed.queueBlockedByHumanLock}
               lastError={managed.lastError}
+              onDismissError={managed.clearLastError}
               onRefresh={managed.refreshQueue}
               onEnqueueTask={managed.enqueueTask}
               onUpdateQueuedTask={managed.updateQueuedTask}
@@ -1263,6 +1264,7 @@ export function Hi0ActivityApp({
                   outputsByRel={outputByRel}
                   sending={managed.sending}
                   lastError={managed.lastError}
+                  onDismissError={managed.clearLastError}
                   onOpenOutput={onOpenOutput}
                   onCreateSession={handleCreateManagedSession}
                   onRerunSession={async (promptText) => {
@@ -1272,14 +1274,15 @@ export function Hi0ActivityApp({
                     void managed.sendPrompt(promptText, 'prompt', { sessionId: created.id });
                   }}
                   onDeleteSession={async (id) => {
-                    const ok = await managed.deleteSession(id);
-                    if (ok) {
+                    const res = await managed.deleteSession(id);
+                    if (res.ok) {
                       const nextFirst = managed.sessions.find((s) => s.id !== id);
                       setManagedViewId(nextFirst ? nextFirst.id : '__empty__');
                       if (nextFirst) {
                         void managed.selectSession(nextFirst.id);
                       }
                     }
+                    return res;
                   }}
                   onSendPrompt={(text, mode, sid, images) =>
                     managed.sendPrompt(text, mode, {

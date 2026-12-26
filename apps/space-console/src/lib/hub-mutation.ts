@@ -1,4 +1,4 @@
-import { hubFetch, type HubFetchInit } from './hub-auth';
+import { hubFetch, requestMcpViewerTokenRefresh, type HubFetchInit } from './hub-auth';
 
 export type HubMutationResult<T = Record<string, unknown>> =
   | { ok: true; data: T; status: number }
@@ -10,6 +10,8 @@ interface HubMutationOptions {
   fetchImpl?: typeof fetch;
   /** Optional payload validator applied after HTTP 2xx and `ok !== false` checks. */
   validate?: (data: unknown) => boolean;
+  /** Optional response hook (e.g. for reading response headers like Content-Disposition). */
+  onResponse?: (res: Response) => void;
 }
 
 function extractErrorMessage(record: Record<string, unknown> | null): string | null {
@@ -43,6 +45,11 @@ export async function hubMutate<T = Record<string, unknown>>(
       error: thrown || options.fallbackError,
       status: 0,
     };
+  }
+
+  options.onResponse?.(res);
+  if (res.status === 401) {
+    requestMcpViewerTokenRefresh();
   }
 
   let parsed: unknown = null;

@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
   ArrowUpRight,
   CalendarClock,
@@ -12,8 +12,9 @@ import {
   Trash2,
   XCircle,
 } from 'lucide-react';
-import { Button, IconButton, Input, Select, Textarea, type SelectOption } from '../ui';
+import { Alert, Button, IconButton, Input, Select, Textarea, type SelectOption } from '../ui';
 import { useI18n } from '../i18n';
+import type { HubMutationResult } from '../lib/hub-mutation';
 import type {
   ManagedQueuedTask,
   ManagedScheduleMisfirePolicy,
@@ -27,6 +28,7 @@ interface ManagedQueueScheduleViewProps {
   schedules: readonly ManagedTaskSchedule[];
   blockedByHumanLock: boolean;
   lastError: string | null;
+  onDismissError?: () => void;
   onRefresh: () => Promise<unknown>;
   onEnqueueTask: (input: {
     title?: string;
@@ -44,7 +46,7 @@ interface ManagedQueueScheduleViewProps {
       scheduledFor?: number | null;
     },
   ) => Promise<ManagedQueuedTask | null>;
-  onDeleteQueuedTask: (taskId: string) => Promise<boolean>;
+  onDeleteQueuedTask: (taskId: string) => Promise<boolean | HubMutationResult<unknown>>;
   onCreateSchedule: (input: {
     title?: string;
     prompt: string;
@@ -69,7 +71,7 @@ interface ManagedQueueScheduleViewProps {
       status?: 'active' | 'paused' | 'cancelled';
     },
   ) => Promise<ManagedTaskSchedule | null>;
-  onDeleteSchedule: (scheduleId: string) => Promise<boolean>;
+  onDeleteSchedule: (scheduleId: string) => Promise<boolean | HubMutationResult<unknown>>;
   onOpenSession?: (sessionId: string) => void;
 }
 
@@ -187,6 +189,7 @@ export function ManagedQueueScheduleView({
   schedules,
   blockedByHumanLock,
   lastError,
+  onDismissError,
   onRefresh,
   onEnqueueTask,
   onUpdateQueuedTask,
@@ -200,7 +203,14 @@ export function ManagedQueueScheduleView({
   const [activeTab, setActiveTab] = useState<'queue' | 'schedules'>('queue');
   const [refreshing, setRefreshing] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const [dismissedLastError, setDismissedLastError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (!lastError) {
+      setDismissedLastError(null);
+    }
+  }, [lastError]);
   const [busyIds, setBusyIds] = useState<Record<string, boolean>>({});
 
   // Queue form state
@@ -412,7 +422,8 @@ export function ManagedQueueScheduleView({
     }
   };
 
-  const activeError = formError || lastError;
+  const visibleLastError = lastError && lastError !== dismissedLastError ? lastError : null;
+  const activeError = formError || visibleLastError;
 
   return (
     <div className="hi0-qs-view">
@@ -490,10 +501,16 @@ export function ManagedQueueScheduleView({
       ) : null}
 
       {activeError ? (
-        <div className="hi0-qs-banner hi0-qs-banner--error" role="alert">
-          <XCircle size={14} aria-hidden="true" />
-          <span>{activeError}</span>
-        </div>
+        <Alert
+          tone="danger"
+          open
+          title={activeError}
+          onDismiss={() => {
+            setFormError(null);
+            setDismissedLastError(lastError);
+            onDismissError?.();
+          }}
+        />
       ) : null}
 
       {activeTab === 'queue' ? (

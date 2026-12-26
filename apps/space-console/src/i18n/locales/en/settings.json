@@ -618,5 +618,8 @@
   "settings.diagnostics.check.agentSkill.pass": "Installed and ready",
   "settings.diagnostics.check.agentSkill.warnPartial": "Installed for some AI apps, missing in others",
   "settings.diagnostics.check.agentSkill.warnMissing": "Not installed yet",
-  "settings.diagnostics.check.agentSkill.advice": "Open AI Apps & Connections to connect your AI apps and install the skill automatically."
+  "settings.diagnostics.check.agentSkill.advice": "Open AI Apps & Connections to connect your AI apps and install the skill automatically.",
+  "settings.voice.saveError": "Couldn’t save voice and subtitle settings",
+  "settings.general.replayVoiceAwakeningError": "Couldn’t reset Voice Awakening",
+  "settings.agent.effortSwitchError": "Couldn’t update effort mode"
 }

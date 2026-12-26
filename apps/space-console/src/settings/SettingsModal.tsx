@@ -18,6 +18,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, m, useReducedMotion } from 'motion/react';
 import { isSettingsRouteId, type SettingsRouteId } from '@hi0/protocol';
 import {
+  Alert,
   Badge,
   Button,
   Checkbox,
@@ -36,8 +37,10 @@ import { Hi0ComputerMark } from '../components/Hi0BootLogo';
 import { SurfaceErrorBoundary } from '../components/SurfaceErrorBoundary';
 import { RollingNumber } from '../agent-island';
 import { useActionFeedback } from '../lib/action-feedback';
+import { formatUserError, type FormattedUserError } from '../lib/error-format';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { hubFetch } from '../lib/hub-auth';
+import { hubMutate } from '../lib/hub-mutation';
 import {
   formatUpdateSpeed,
   openUpdateExternalUrl,
@@ -243,6 +246,8 @@ export function SettingsModal({
   const [clearBrowserConfirmOpen, setClearBrowserConfirmOpen] = useState(false);
   const [clearingBrowserData, setClearingBrowserData] = useState(false);
   const [browserClearStatus, setBrowserClearStatus] = useState<'idle' | 'done' | 'error'>('idle');
+  const [replayingVoiceBootstrap, setReplayingVoiceBootstrap] = useState(false);
+  const [voiceReplayError, setVoiceReplayError] = useState<FormattedUserError | null>(null);
   const [snapshots, setSnapshots] = useState<VmSnapshotItem[]>([]);
   const [snapshotLimits, setSnapshotLimits] = useState<VmSnapshotLimitsInfo | null>(null);
   const [snapshotsLoading, setSnapshotsLoading] = useState(false);
@@ -1281,6 +1286,16 @@ export function SettingsModal({
                 {/* General -> Reset & Maintenance */}
                 {currentRoute === 'general/maintenance' ? (
                   <section className="hi0-macset__section" data-section="general-maintenance">
+                    {voiceReplayError ? (
+                      <Alert
+                        tone="danger"
+                        open
+                        title={voiceReplayError.summary}
+                        onDismiss={() => setVoiceReplayError(null)}
+                      >
+                        {voiceReplayError.hint}
+                      </Alert>
+                    ) : null}
                     <div className="hi0-macset__group">
                       {onReplayVoiceBootstrap ? (
                         <div className="hi0-macset__row">
@@ -1297,11 +1312,40 @@ export function SettingsModal({
                               size="sm"
                               variant="secondary"
                               data-action="replay-voice-awakening"
+                              disabled={replayingVoiceBootstrap}
                               onClick={() => {
-                                void hubFetch('/api/space/voice-bootstrap/reset', {
-                                  method: 'POST',
-                                }).catch(() => null);
-                                onReplayVoiceBootstrap();
+                                if (replayingVoiceBootstrap) return;
+                                const fallbackError = t(
+                                  'settings.general.replayVoiceAwakeningError',
+                                );
+                                setReplayingVoiceBootstrap(true);
+                                setVoiceReplayError(null);
+                                void hubMutate('/api/space/voice-bootstrap/reset', {
+                                  init: { method: 'POST' },
+                                  fallbackError,
+                                })
+                                  .then((result) => {
+                                    if (!result.ok) {
+                                      const rawInput =
+                                        result.status >= 400 && result.error === fallbackError
+                                          ? `HTTP ${result.status}`
+                                          : result.error;
+                                      const formatted = formatUserError(rawInput, {
+                                        fallbackMessage: fallbackError,
+                                        locale,
+                                      });
+                                      setVoiceReplayError(formatted);
+                                      announce(formatted.message, {
+                                        politeness: 'assertive',
+                                        dedupeKey: 'settings:replay-voice-awakening-error',
+                                      });
+                                      return;
+                                    }
+                                    onReplayVoiceBootstrap();
+                                  })
+                                  .finally(() => {
+                                    setReplayingVoiceBootstrap(false);
+                                  });
                               }}
                             >
                               <RotateCcw size={13} aria-hidden="true" />
