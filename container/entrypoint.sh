@@ -85,25 +85,27 @@ except Exception:
 ' /usr/lib/wsl/lib/nvidia-smi /run/hi0-gui/gpu.json </dev/null >/dev/null 2>&1 &
 fi
 
-# WSL2 cgroupv2 confinement: prepare dedicated cgroup before firewall rules reference it
+# WSL2 cgroupv2 confinement: boot_setup.py already created the validated cgroup
+# directory and applied firewall rules; resolve the path here with zero forks for
+# the cgroup.procs write before exec setpriv.
 _WSL_CGROUP_DIR=""
 if [ "${HI0_WSL_MODE:-0}" = "1" ] && [ -f /sys/fs/cgroup/cgroup.controllers ]; then
-  case "$HI0_WSL_CGROUP_PATH" in
+  _cg_norm="$HI0_WSL_CGROUP_PATH"
+  while [ "$_cg_norm" != "/" ] && [ "${_cg_norm%/}" != "$_cg_norm" ]; do
+    _cg_norm="${_cg_norm%/}"
+  done
+  case "$_cg_norm" in
     /*)
-      _cg_norm="$(printf '%s' "$HI0_WSL_CGROUP_PATH" | sed 's:/*$::')"
-      if [ -n "$_cg_norm" ] && [ "$_cg_norm" != "/" ] \
-        && printf '%s' "$_cg_norm" | grep -Eq '^/[A-Za-z0-9._/-]+$' \
-        && ! printf '%s' "$_cg_norm" | grep -q '\.\.'; then
-        _WSL_CGROUP_DIR="/sys/fs/cgroup${_cg_norm}"
-        mkdir -p "$_WSL_CGROUP_DIR" 2>/dev/null || _WSL_CGROUP_DIR=""
-      fi
+      case "$_cg_norm" in
+        "/"|*..*|*[!A-Za-z0-9._/-]*) ;;
+        *)
+          if [ -d "/sys/fs/cgroup${_cg_norm}" ]; then
+            _WSL_CGROUP_DIR="/sys/fs/cgroup${_cg_norm}"
+          fi
+          ;;
+      esac
       ;;
   esac
-fi
-
-# Apply egress LAN/metadata firewall and sync proxy files as root before launching guest processes
-if [ -x /usr/local/bin/hi0-firewall.sh ]; then
-  /usr/local/bin/hi0-firewall.sh --refresh-if-changed || true
 fi
 
 cat >/run/hi0-gui-session.sh <<'HI0_GUI_SESSION_EOF'

@@ -380,14 +380,21 @@ test('P0-1: Ed25519 manifest signing, CLI keygen/sign, and fail-closed verificat
   }
 });
 
-test('P0-3b: single-source firewall.sh loads cleanly and stays byte-for-byte identical between container/firewall.sh and dist/firewall.sh', () => {
+test('P0-3b: single-source firewall.sh loads cleanly and stays byte-for-byte identical between container/firewall.sh, container/hi0_guest/firewall.py, and dist/firewall.sh', () => {
   const containerPath = join(import.meta.dirname, '..', '..', '..', 'container', 'firewall.sh');
+  const firewallPyPath = join(import.meta.dirname, '..', '..', '..', 'container', 'hi0_guest', 'firewall.py');
   const distPath = join(import.meta.dirname, '..', 'dist', 'firewall.sh');
   const resolvedPath = resolveFirewallScriptPath();
   assert.ok(resolvedPath && existsSync(resolvedPath));
   const loaded = loadFirewallScript();
   const containerSrc = readFileSync(containerPath, 'utf8');
   assert.equal(loaded, containerSrc);
+  const pyMarker = "<<'PY'\n";
+  const pyStart = containerSrc.indexOf(pyMarker);
+  const pyEnd = containerSrc.lastIndexOf('\nPY');
+  assert.ok(pyStart >= 0 && pyEnd > pyStart, 'container/firewall.sh must embed Python heredoc');
+  const embeddedPy = `${containerSrc.slice(pyStart + pyMarker.length, pyEnd)}\n`;
+  assert.equal(embeddedPy, readFileSync(firewallPyPath, 'utf8'));
   if (existsSync(distPath)) {
     assert.equal(readFileSync(distPath, 'utf8'), containerSrc);
   }

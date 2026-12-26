@@ -122,10 +122,24 @@ await runCheck('Workspace dist artifacts present', async () => {
   for (const rel of required) {
     assert.ok(existsSync(join(ROOT, rel)), `Missing built artifact: ${rel} (run pnpm build first)`);
   }
-  const fwSrc = sha256File(join(ROOT, 'container/firewall.sh'));
+  const fwSrcPath = join(ROOT, 'container/firewall.sh');
+  const fwPyPath = join(ROOT, 'container/hi0_guest/firewall.py');
+  const fwSrc = sha256File(fwSrcPath);
   const fwDist = sha256File(join(ROOT, 'packages/wland-hub/dist/firewall.sh'));
   assert.equal(fwDist, fwSrc, 'packages/wland-hub/dist/firewall.sh is out of sync with container/firewall.sh');
-  return `v${version}, firewall.sh synced`;
+  assert.ok(existsSync(fwPyPath), 'Missing container/hi0_guest/firewall.py');
+  const fwShText = readFileSync(fwSrcPath, 'utf8');
+  const pyMarker = "<<'PY'\n";
+  const pyStart = fwShText.indexOf(pyMarker);
+  const pyEnd = fwShText.lastIndexOf('\nPY');
+  assert.ok(pyStart >= 0 && pyEnd > pyStart, 'container/firewall.sh is missing embedded Python block');
+  const embeddedPy = `${fwShText.slice(pyStart + pyMarker.length, pyEnd)}\n`;
+  assert.equal(
+    embeddedPy,
+    readFileSync(fwPyPath, 'utf8'),
+    'container/firewall.sh embedded Python is out of sync with container/hi0_guest/firewall.py',
+  );
+  return `v${version}, firewall.sh + firewall.py synced`;
 });
 
 // 2. macOS app bundle & DMG freshness (checked if present or --require-dmg)

@@ -13,6 +13,7 @@ from unittest import mock
 
 CONTAINER_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 FIREWALL_SH = os.path.join(CONTAINER_DIR, "firewall.sh")
+FIREWALL_PY = os.path.join(CONTAINER_DIR, "hi0_guest", "firewall.py")
 
 
 def _extract_firewall_python() -> str:
@@ -46,8 +47,10 @@ def _write_fake_iptables_bin(
     bin_dir: str,
     *,
     include_restore: bool = True,
+    include_save: bool = True,
     include_ip6tables: bool = True,
     restore_fail: bool = False,
+    save_fail: bool = False,
     iptables_fail: bool = False,
     ip6tables_fail: bool = False,
     delay_sec: float = 0.0,
@@ -158,6 +161,8 @@ LOCK_PATH = STATE_PATH + ".lock"
 FAIL = {restore_fail!r}
 FAIL_V4 = {iptables_fail!r}
 FAIL_V6 = {ip6tables_fail!r}
+REJECT_CGROUP = {reject_cgroup_match!r}
+REJECT_CONNTRACK = {reject_conntrack!r}
 DELAY_SEC = {delay_sec!r}
 stdin_text = sys.stdin.read()
 
@@ -172,6 +177,12 @@ with open(LOCK_PATH, "a", encoding="utf-8") as _lf:
     if FAIL or (BASE == "iptables" and FAIL_V4) or (BASE == "ip6tables" and FAIL_V6):
         sys.stderr.write("restore simulated failure\\n")
         sys.exit(2)
+    if REJECT_CGROUP and "-m cgroup" in stdin_text:
+        sys.stderr.write("iptables-restore: No chain/target/match by that name (cgroup)\\n")
+        sys.exit(1)
+    if REJECT_CONNTRACK and ("-m conntrack" in stdin_text or "-m state" in stdin_text):
+        sys.stderr.write("iptables-restore: No conntrack/state match\\n")
+        sys.exit(1)
 
     state = {{"chains": {{}}, "hooks": {{}}}}
     if os.path.isfile(STATE_PATH):
@@ -179,6 +190,7 @@ with open(LOCK_PATH, "a", encoding="utf-8") as _lf:
             state = json.load(f)
 
     chains = state.setdefault("chains", {{}}).setdefault(BASE, {{}})
+    hooks = state.setdefault("hooks", {{}}).setdefault(BASE, [])
     for line in stdin_text.splitlines():
         line = line.strip()
         if line.startswith(":") and " " in line:
@@ -190,9 +202,72 @@ with open(LOCK_PATH, "a", encoding="utf-8") as _lf:
         elif line.startswith("-A "):
             parts = line.split(None, 2)
             chains.setdefault(parts[1], []).append(parts[2] if len(parts) > 2 else "")
+        elif line.startswith("-I "):
+            parts = line.split()
+            if len(parts) >= 4:
+                spec = " ".join([parts[1], *parts[3:]])
+                hooks.insert(0, spec)
+        elif line.startswith("-D "):
+            parts = line.split()
+            if len(parts) >= 2:
+                spec = " ".join(parts[1:])
+                if spec in hooks:
+                    hooks.remove(spec)
 
     with open(STATE_PATH, "w", encoding="utf-8") as f:
         json.dump(state, f)
+    sys.exit(0)
+"""
+
+    fake_save = f"""#!/usr/bin/env python3
+import fcntl, json, os, sys, time
+
+TOOL = os.path.basename(sys.argv[0])
+BASE = TOOL.replace("-save", "")
+LOG_PATH = {log_path!r}
+STATE_PATH = {state_path!r}
+LOCK_PATH = STATE_PATH + ".lock"
+FAIL = {save_fail!r}
+FAIL_V4 = {iptables_fail!r}
+FAIL_V6 = {ip6tables_fail!r}
+DELAY_SEC = {delay_sec!r}
+
+if DELAY_SEC > 0:
+    time.sleep(DELAY_SEC)
+
+with open(LOCK_PATH, "a", encoding="utf-8") as _lf:
+    fcntl.flock(_lf.fileno(), fcntl.LOCK_EX)
+    with open(LOG_PATH, "a", encoding="utf-8") as f:
+        f.write(json.dumps({{"tool": TOOL, "args": sys.argv[1:]}}) + "\\n")
+
+    if FAIL or (BASE == "iptables" and FAIL_V4) or (BASE == "ip6tables" and FAIL_V6):
+        sys.stderr.write("save simulated failure\\n")
+        sys.exit(2)
+
+    state = {{"chains": {{}}, "hooks": {{}}}}
+    if os.path.isfile(STATE_PATH):
+        with open(STATE_PATH, "r", encoding="utf-8") as f:
+            state = json.load(f)
+
+    chains = state.get("chains", {{}}).get(BASE, {{}})
+    hooks = state.get("hooks", {{}}).get(BASE, [])
+    lines = [
+        "*filter",
+        ":INPUT ACCEPT [0:0]",
+        ":FORWARD ACCEPT [0:0]",
+        ":OUTPUT ACCEPT [0:0]",
+        ":DOCKER-USER - [0:0]",
+    ]
+    for cname in chains:
+        if cname not in ("INPUT", "FORWARD", "OUTPUT", "DOCKER-USER"):
+            lines.append(f":{{cname}} - [0:0]")
+    for h in hooks:
+        lines.append(f"-A {{h}}")
+    for cname, rules in chains.items():
+        for r in rules:
+            lines.append(f"-A {{cname}} {{r}}")
+    lines.append("COMMIT")
+    sys.stdout.write("\\n".join(lines) + "\\n")
     sys.exit(0)
 """
 
@@ -207,6 +282,11 @@ with open(LOCK_PATH, "a", encoding="utf-8") as _lf:
             with open(rp, "w", encoding="utf-8") as f:
                 f.write(fake_restore)
             os.chmod(rp, 0o755)
+        if include_save:
+            sp = os.path.join(bin_dir, f"{name}-save")
+            with open(sp, "w", encoding="utf-8") as f:
+                f.write(fake_save)
+            os.chmod(sp, 0o755)
 
 
 class TestFirewallHardening(unittest.TestCase):
@@ -1164,6 +1244,179 @@ class TestFirewallHardening(unittest.TestCase):
             self.assertFalse(st3["unchanged"])
             with open(etc_env_file, encoding="utf-8") as f:
                 self.assertEqual(f.read(), "GDK_BACKEND=wayland\n")
+
+    def test_firewall_module_and_script_have_byte_level_parity(self) -> None:
+        self.assertTrue(os.path.isfile(FIREWALL_PY))
+        with open(FIREWALL_PY, encoding="utf-8") as f:
+            module_src = f.read()
+        embedded_src = _extract_firewall_python()
+        self.assertEqual(
+            embedded_src,
+            module_src,
+            "container/firewall.sh embedded Python must match container/hi0_guest/firewall.py byte-for-byte",
+        )
+
+    def test_batched_iptables_restore_commits_rules_and_hooks_in_single_call_per_family(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = os.path.join(tmp, "bin")
+            os.makedirs(bin_dir)
+            log_path = os.path.join(tmp, "ipt.log")
+            state_path = os.path.join(tmp, "state.json")
+            status_file = os.path.join(tmp, "status.json")
+            run_policy = os.path.join(tmp, "policy.json")
+            lock_file = os.path.join(tmp, "fw.lock")
+            proxy_env = os.path.join(tmp, "proxy.env")
+            _write_fake_iptables_bin(
+                bin_dir,
+                include_restore=True,
+                include_save=True,
+                include_ip6tables=True,
+                log_path=log_path,
+                state_path=state_path,
+            )
+            env_overrides = {
+                "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+                "HI0_FIREWALL_STATUS_FILE": status_file,
+                "HI0_EGRESS_RUN_POLICY_FILE": run_policy,
+                "HI0_EGRESS_LOCK_FILE": lock_file,
+                "HI0_PROXY_ENV_FILE": proxy_env,
+                "HI0_WSL_MODE": "0",
+            }
+            mod = _load_firewall_module(env_overrides)
+            with mock.patch.dict(os.environ, env_overrides, clear=False):
+                mod.main(["--refresh-if-changed"])
+
+            with open(status_file, encoding="utf-8") as f:
+                st = json.load(f)
+            self.assertTrue(st["ok"])
+            self.assertTrue(st["firewallActive"])
+            self.assertTrue(st["ipv6Active"])
+            self.assertEqual(st["applyMethod"], "restore")
+
+            with open(log_path, encoding="utf-8") as f:
+                entries = [json.loads(ln) for ln in f.read().splitlines()]
+            tool_counts: dict[str, int] = {}
+            for e in entries:
+                tool_counts[e["tool"]] = tool_counts.get(e["tool"], 0) + 1
+            self.assertEqual(tool_counts.get("iptables-save"), 1)
+            self.assertEqual(tool_counts.get("iptables-restore"), 1)
+            self.assertEqual(tool_counts.get("ip6tables-save"), 1)
+            self.assertEqual(tool_counts.get("ip6tables-restore"), 1)
+            self.assertEqual(tool_counts.get("iptables", 0), 0)
+            self.assertEqual(tool_counts.get("ip6tables", 0), 0)
+
+            with open(state_path, encoding="utf-8") as f:
+                ipt_state = json.load(f)
+            for fam in ("iptables", "ip6tables"):
+                hooks = ipt_state["hooks"][fam]
+                self.assertIn("OUTPUT -j HI0_EGRESS", hooks)
+                self.assertIn("DOCKER-USER -j HI0_EGRESS", hooks)
+                self.assertIn("FORWARD -j HI0_EGRESS", hooks)
+
+    def test_batched_wsl2_cgroupv2_hooks_stale_uid_cleanup_and_save_unavailable_fallback(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = os.path.join(tmp, "bin")
+            cg_root = os.path.join(tmp, "cgroup")
+            os.makedirs(bin_dir)
+            os.makedirs(cg_root)
+            with open(
+                os.path.join(cg_root, "cgroup.controllers"), "w", encoding="utf-8"
+            ) as f:
+                f.write("cpu memory pids\n")
+            log_path = os.path.join(tmp, "ipt.log")
+            state_path = os.path.join(tmp, "state.json")
+            status_file = os.path.join(tmp, "status.json")
+            run_policy = os.path.join(tmp, "policy.json")
+            lock_file = os.path.join(tmp, "fw.lock")
+            proxy_env = os.path.join(tmp, "proxy.env")
+
+            # Seed stale uid-fallback hook before cold boot in WSL2 cgroupv2 mode
+            with open(state_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "chains": {"iptables": {}},
+                        "hooks": {
+                            "iptables": [
+                                "OUTPUT -m owner --uid-owner 1000 -j HI0_EGRESS"
+                            ]
+                        },
+                    },
+                    f,
+                )
+            _write_fake_iptables_bin(
+                bin_dir,
+                include_restore=True,
+                include_save=True,
+                include_ip6tables=False,
+                log_path=log_path,
+                state_path=state_path,
+            )
+            env = {
+                **os.environ,
+                "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+                "HI0_FIREWALL_STATUS_FILE": status_file,
+                "HI0_EGRESS_RUN_POLICY_FILE": run_policy,
+                "HI0_EGRESS_LOCK_FILE": lock_file,
+                "HI0_PROXY_ENV_FILE": proxy_env,
+                "HI0_CGROUP_ROOT": cg_root,
+                "HI0_WSL_MODE": "1",
+                "HI0_WSL_CGROUP_PATH": "/hi0-computer",
+            }
+            p1 = subprocess.run(
+                [FIREWALL_SH, json.dumps({"mode": "none"})],
+                check=False,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(p1.returncode, 0, p1.stderr)
+            st1 = json.loads(p1.stdout.strip().splitlines()[-1])
+            self.assertTrue(st1["ok"])
+            self.assertEqual(st1["wslConfinement"], "cgroupv2")
+            self.assertEqual(st1["applyMethod"], "restore")
+
+            with open(log_path, encoding="utf-8") as f:
+                entries = [json.loads(ln) for ln in f.read().splitlines()]
+            self.assertEqual(
+                [e["tool"] for e in entries], ["iptables-save", "iptables-restore"]
+            )
+            with open(state_path, encoding="utf-8") as f:
+                hooks = json.load(f)["hooks"]["iptables"]
+            self.assertIn("OUTPUT -m cgroup --path /hi0-computer -j HI0_EGRESS", hooks)
+            self.assertFalse(any("--uid-owner" in h for h in hooks))
+
+            # When iptables-save is unavailable, falls back cleanly to ensure_hooks
+            os.unlink(os.path.join(bin_dir, "iptables-save"))
+            os.unlink(state_path)
+            _write_fake_iptables_bin(
+                bin_dir,
+                include_restore=True,
+                include_save=False,
+                include_ip6tables=False,
+                log_path=log_path,
+                state_path=state_path,
+            )
+            p2 = subprocess.run(
+                [FIREWALL_SH, json.dumps({"mode": "all"})],
+                check=False,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(p2.returncode, 0, p2.stderr)
+            st2 = json.loads(p2.stdout.strip().splitlines()[-1])
+            self.assertTrue(st2["ok"])
+            self.assertEqual(st2["applyMethod"], "restore")
+            self.assertEqual(st2["wslConfinement"], "cgroupv2")
+            with open(state_path, encoding="utf-8") as f:
+                hooks2 = json.load(f)["hooks"]["iptables"]
+            self.assertIn("OUTPUT -m cgroup --path /hi0-computer -j HI0_EGRESS", hooks2)
 
 
 if __name__ == "__main__":
