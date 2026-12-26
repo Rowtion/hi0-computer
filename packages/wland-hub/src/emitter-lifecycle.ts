@@ -293,3 +293,123 @@ export function registerProcessFaultHandlers(
     }
   };
 }
+
+const WS_READY_STATE_OPEN = 1;
+const WS_READY_STATE_CLOSING = 2;
+const WS_READY_STATE_CLOSED = 3;
+
+export interface GuardedWebSocketLike {
+  readyState: number;
+  send(data: string, cb?: (err?: Error) => void): void;
+  terminate?: () => void;
+  close?: (code?: number, data?: string) => void;
+}
+
+interface SendWebSocketSafelyOptions<T extends GuardedWebSocketLike = GuardedWebSocketLike> {
+  clients?: Set<T>;
+  logger?: (message: string) => void;
+  logWhenNotOpen?: boolean;
+  onError?: (err: unknown) => void;
+}
+
+function disposeBrokenWebSocket(ws: GuardedWebSocketLike): void {
+  try {
+    if (typeof ws.terminate === 'function') {
+      ws.terminate();
+    } else if (typeof ws.close === 'function') {
+      ws.close();
+    }
+  } catch {
+    // Ignore secondary teardown errors on an already-broken socket
+  }
+}
+
+/**
+ * Send a text payload over a Hub WebSocket safely:
+ * - Verifies `ws.readyState === WebSocket.OPEN` before calling `ws.send`.
+ * - Wraps `ws.send` in `try/catch` and handles asynchronous send callback errors.
+ * - On any sync/async error, emits a structured diagnostic via `logEmitterError`,
+ *   removes the broken socket from `options.clients` if provided, and safely
+ *   terminates or closes the socket.
+ */
+export function sendWebSocketSafely<T extends GuardedWebSocketLike>(
+  ws: T,
+  payload: string,
+  context: EmitterErrorContext,
+  options?: SendWebSocketSafelyOptions<T>,
+): boolean {
+  if (ws.readyState !== WS_READY_STATE_OPEN) {
+    if (options?.logWhenNotOpen) {
+      logEmitterError(
+        {
+          ...context,
+          detail: context.detail
+            ? `${context.detail}; readyState=${ws.readyState}`
+            : `readyState=${ws.readyState}`,
+        },
+        new Error(`WebSocket is not open (readyState=${ws.readyState})`),
+        options.logger,
+      );
+    }
+    if (
+      options?.logWhenNotOpen ||
+      ws.readyState === WS_READY_STATE_CLOSING ||
+      ws.readyState === WS_READY_STATE_CLOSED
+    ) {
+      options?.clients?.delete(ws);
+    }
+    return false;
+  }
+
+  let handledFailure = false;
+  const handleFailure = (phase: 'sync' | 'async', err: unknown): void => {
+    if (handledFailure) return;
+    handledFailure = true;
+    logEmitterError(
+      {
+        ...context,
+        detail: context.detail ? `${context.detail}; phase=${phase}` : `phase=${phase}`,
+      },
+      err,
+      options?.logger,
+    );
+    options?.clients?.delete(ws);
+    disposeBrokenWebSocket(ws);
+    try {
+      options?.onError?.(err);
+    } catch {
+      // Isolate caller error hook
+    }
+  };
+
+  try {
+    ws.send(payload, (err?: Error) => {
+      if (err) {
+        handleFailure('async', err);
+      }
+    });
+    return !handledFailure;
+  } catch (err) {
+    handleFailure('sync', err);
+    return false;
+  }
+}
+
+/**
+ * Fan out a serialized WebSocket payload to a client set using `sendWebSocketSafely`
+ * so a single failing socket never aborts delivery to remaining open clients.
+ */
+export function broadcastWebSocketSafely<T extends GuardedWebSocketLike>(
+  clients: Set<T>,
+  payload: string,
+  context: EmitterErrorContext,
+  options?: Omit<SendWebSocketSafelyOptions<T>, 'clients'>,
+): number {
+  let sentCount = 0;
+  for (const client of Array.from(clients)) {
+    if (sendWebSocketSafely(client, payload, context, { ...options, clients })) {
+      sentCount += 1;
+    }
+  }
+  return sentCount;
+}
