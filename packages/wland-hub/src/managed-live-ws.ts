@@ -977,6 +977,7 @@ export function createManagedLiveWebSocketController(
       }
     >();
     const saveGenerationByOutputId = new Map<string, number>();
+    let sessionEpoch = 0;
     const MAX_CONCURRENT_UI_SYNTHESES = 4;
     const emitTerminalUiSynthesisFrame = (params: {
       sessionId: string;
@@ -1249,6 +1250,7 @@ export function createManagedLiveWebSocketController(
      * so state never leaks across `session.switch` boundaries.
      */
     const resetSessionState = (): void => {
+      sessionEpoch += 1;
       clearOutputStreamTimer();
       streamedOutputState = null;
       rollingOutputByQuery.clear();
@@ -1264,6 +1266,7 @@ export function createManagedLiveWebSocketController(
       activeCanvasApp = null;
       syncActiveCanvasCards([]);
       completedCanvasArtifacts.clear();
+      saveGenerationByOutputId.clear();
       const hadActiveSyntheses = activeUiSyntheses.size > 0;
       abortAllUiSyntheses();
       if (hadActiveSyntheses) {
@@ -1851,6 +1854,7 @@ export function createManagedLiveWebSocketController(
           }
           clearOutputStreamTimer();
           const synthesisSessionId = activeSessionId;
+          const originEpoch = sessionEpoch;
           const cleanTargetId =
             typeof targetOutputId === 'string' && /^[a-zA-Z0-9_-]{4,64}$/.test(targetOutputId.trim())
               ? targetOutputId.trim()
@@ -1888,6 +1892,12 @@ export function createManagedLiveWebSocketController(
           }
 
           const synthAbort = new AbortController();
+          const isSynthesisDeliveryAlive = (): boolean =>
+            !cleanedUp &&
+            !synthAbort.signal.aborted &&
+            sessionEpoch === originEpoch &&
+            activeSessionId === synthesisSessionId &&
+            clientWs.readyState === WebSocket.OPEN;
           const theme = deps.getCurrentTheme?.() === 'light' ? 'light' : 'dark';
           const effectiveKind: 'auto' | 'app' | 'dashboard' | undefined =
             kind && kind !== 'auto'
@@ -2022,7 +2032,7 @@ export function createManagedLiveWebSocketController(
                 domain: s.domain,
               }));
 
-            if (synthMode === 'dashboard' && cardSources.length > 0 && clientWs.readyState === WebSocket.OPEN) {
+            if (synthMode === 'dashboard' && cardSources.length > 0 && isSynthesisDeliveryAlive()) {
               sendClientJson({
                 type: 'live.sources',
                 sessionId: synthesisSessionId,
@@ -2077,11 +2087,7 @@ export function createManagedLiveWebSocketController(
                   outputId,
                   signal: synthAbort.signal,
                   onProgress: (progress) => {
-                    if (
-                      cleanedUp ||
-                      synthAbort.signal.aborted ||
-                      clientWs.readyState !== WebSocket.OPEN
-                    ) {
+                    if (!isSynthesisDeliveryAlive()) {
                       return;
                     }
                     sendClientJson(
@@ -2129,9 +2135,8 @@ export function createManagedLiveWebSocketController(
               }
 
               if (
-                cleanedUp ||
-                synthAbort.signal.aborted ||
-                clientWs.readyState !== WebSocket.OPEN
+                !isSynthesisDeliveryAlive() ||
+                activeUiSyntheses.get(outputId)?.abort !== synthAbort
               ) {
                 return;
               }
@@ -2208,11 +2213,9 @@ export function createManagedLiveWebSocketController(
                   }
                   if (
                     (savedPath || previewUrl) &&
-                    !cleanedUp &&
-                    !synthAbort.signal.aborted &&
+                    isSynthesisDeliveryAlive() &&
                     !activeUiSyntheses.has(outputId) &&
-                    saveGenerationByOutputId.get(outputId) === saveGen &&
-                    clientWs.readyState === WebSocket.OPEN
+                    saveGenerationByOutputId.get(outputId) === saveGen
                   ) {
                     sendClientJson({
                       type: 'live.output',
@@ -2245,11 +2248,7 @@ export function createManagedLiveWebSocketController(
                   outputId,
                   signal: synthAbort.signal,
                   onDelta: (rawDelta) => {
-                    if (
-                      cleanedUp ||
-                      synthAbort.signal.aborted ||
-                      clientWs.readyState !== WebSocket.OPEN
-                    ) {
+                    if (!isSynthesisDeliveryAlive()) {
                       return;
                     }
                     const fencedDelta = fenceExtractor.push(rawDelta);
@@ -2301,11 +2300,7 @@ export function createManagedLiveWebSocketController(
               }
             }
 
-            if (
-              cleanedUp ||
-              synthAbort.signal.aborted ||
-              clientWs.readyState !== WebSocket.OPEN
-            ) {
+            if (!isSynthesisDeliveryAlive()) {
               return;
             }
 
@@ -2329,6 +2324,13 @@ export function createManagedLiveWebSocketController(
               if (saved?.path) {
                 savedPath = saved.path;
               }
+            }
+
+            if (
+              !isSynthesisDeliveryAlive() ||
+              activeUiSyntheses.get(outputId)?.abort !== synthAbort
+            ) {
+              return;
             }
 
             try {
@@ -2379,7 +2381,7 @@ export function createManagedLiveWebSocketController(
             } catch (err) {
               const safeErr = redactSecretText(err instanceof Error ? err.message : String(err));
               console.warn('[hi0-live] background synthesize_intelligent_ui failed:', safeErr);
-              if (!synthAbort.signal.aborted) {
+              if (isSynthesisDeliveryAlive()) {
                 emitTerminalUiSynthesisFrame({
                   sessionId: synthesisSessionId,
                   outputId,
@@ -2392,9 +2394,13 @@ export function createManagedLiveWebSocketController(
             } finally {
               if (activeUiSyntheses.get(outputId)?.abort === synthAbort) {
                 activeUiSyntheses.delete(outputId);
-              }
-              if (activeUiSyntheses.size === 0) {
-                emitLiveActivity('idle');
+                if (
+                  activeUiSyntheses.size === 0 &&
+                  sessionEpoch === originEpoch &&
+                  activeSessionId === synthesisSessionId
+                ) {
+                  emitLiveActivity('idle');
+                }
               }
             }
           })();
@@ -2415,6 +2421,7 @@ export function createManagedLiveWebSocketController(
         renderLiveOutput: async ({ output }) => {
           clearOutputStreamTimer();
           const originSessionId = activeSessionId;
+          const originEpoch = sessionEpoch;
           let savedPath: string | undefined;
           if (output.saveToOutputs && deps.saveLiveOutput) {
             const saved = await deps
@@ -2429,7 +2436,7 @@ export function createManagedLiveWebSocketController(
             }
           }
 
-          if (cleanedUp || activeSessionId !== originSessionId) {
+          if (cleanedUp || sessionEpoch !== originEpoch || activeSessionId !== originSessionId) {
             return savedPath ? { savedOutputPath: savedPath } : {};
           }
 
