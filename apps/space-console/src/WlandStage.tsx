@@ -4568,7 +4568,8 @@ export const WlandStage = memo(function WlandStage({
         </div>
       ) : null}
 
-      {waylandReady || hasEverBeenReady ? (
+      {(waylandReady || hasEverBeenReady) &&
+      (waylandSpatialCards.length > 0 || !unifiedSpatialStage || desktopAudioState.ducked) ? (
         <StageAudioControl
           volume={desktopAudioState.volume}
           muted={desktopAudioState.muted}

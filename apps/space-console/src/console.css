@@ -756,8 +756,10 @@
 /* Guest Desktop Audio Control (bottom-right stage pill) */
 .hi0-stage-audio-control {
   position: fixed;
-  right: 18px;
-  bottom: 18px;
+  right: 64px;
+  bottom: var(--space-4);
+  min-height: 38px;
+  box-sizing: border-box;
   z-index: 3850;
   display: inline-flex;
   align-items: center;
