@@ -1107,7 +1107,10 @@ export class ManagedSessionStore {
       }
       const legacy = row?.api_key?.trim();
       if (legacy) {
-        if (!this.dbPath || this.secretStore.isPersistent !== false) {
+        if (
+          (!this.dbPath || this.secretStore.isPersistent !== false) &&
+          this.secretStore.isReady?.() !== false
+        ) {
           try {
             this.secretStore.set(providerId, legacy);
             this.db
@@ -1158,7 +1161,10 @@ export class ManagedSessionStore {
       const legacyAccess = row?.oauth_access_token?.trim();
       const legacyRefresh = row?.oauth_refresh_token?.trim() || undefined;
       if (legacyAccess) {
-        if (!this.dbPath || this.secretStore!.isPersistent !== false) {
+        if (
+          (!this.dbPath || this.secretStore!.isPersistent !== false) &&
+          this.secretStore!.isReady?.() !== false
+        ) {
           try {
             this.secretStore!.setOAuth!(providerId, {
               accessToken: legacyAccess,

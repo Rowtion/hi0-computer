@@ -2448,6 +2448,8 @@ test('ManagedSessionStore defers legacy plaintext migration until secretStore.on
 
     // 2. Reopen with a secretStore that starts NOT ready and exposes onReady()
     let ready = false;
+    let setCallsWhileNotReady = 0;
+    let setOAuthCallsWhileNotReady = 0;
     const keys = new Map<string, string>();
     const oauth = new Map<string, ProviderOAuthSecretPair>();
     const listeners = new Set<() => void>();
@@ -2468,7 +2470,10 @@ test('ManagedSessionStore defers legacy plaintext migration until secretStore.on
       handles: () => true,
       get: (pid) => (ready ? (keys.get(pid) ?? null) : null),
       set: (pid, secret) => {
-        if (!ready) throw new Error('Vault not ready');
+        if (!ready) {
+          setCallsWhileNotReady += 1;
+          throw new Error('Vault not ready');
+        }
         keys.set(pid, secret);
       },
       delete: (pid) => {
@@ -2476,7 +2481,10 @@ test('ManagedSessionStore defers legacy plaintext migration until secretStore.on
       },
       getOAuth: (pid) => (ready ? (oauth.get(pid) ?? null) : null),
       setOAuth: (pid, tokens) => {
-        if (!ready) throw new Error('Vault not ready');
+        if (!ready) {
+          setOAuthCallsWhileNotReady += 1;
+          throw new Error('Vault not ready');
+        }
         oauth.set(pid, tokens);
       },
       deleteOAuth: (pid) => {
@@ -2486,10 +2494,14 @@ test('ManagedSessionStore defers legacy plaintext migration until secretStore.on
 
     const store = new ManagedSessionStore({ dbPath, secretStore: deferredSecretStore });
     try {
-      // Before readiness: plaintext rows remain intact and listener is registered
+      // Before readiness: plaintext rows remain intact, listener is registered, and reads do not trigger vault writes
       assert.equal(listeners.size, 1);
       assert.equal(keys.size, 0);
       assert.equal(oauth.size, 0);
+      assert.equal(store.isProviderConfigured('openai'), true);
+      assert.equal(store.isProviderConfigured('codex'), true);
+      assert.equal(setCallsWhileNotReady, 0);
+      assert.equal(setOAuthCallsWhileNotReady, 0);
       const beforeRows = store.db
         .prepare(
           'SELECT provider_id, api_key, oauth_access_token, oauth_refresh_token FROM provider_credentials',

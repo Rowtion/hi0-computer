@@ -754,6 +754,7 @@ test('Hub startup bounds warmup wait on locked/hung keychain, preserves backoff,
   const workspaceDir = join(root, 'workspace');
   const helperPath = join(root, 'switchable-hub-helper.mjs');
   const statePath = join(root, 'helper-state.json');
+  const callsLogPath = join(root, 'helper-get-calls.log');
 
   const geminiKey = 'AIzaSyUnlockedLaterKey1234567890abcd';
   const legacyOpenAiKey = 'sk-openai-legacy-unlocked-later-7777';
@@ -776,24 +777,24 @@ test('Hub startup bounds warmup wait on locked/hung keychain, preserves backoff,
     JSON.stringify({
       failGet: true,
       delayMs: 30,
-      getCalls: 0,
       accounts: {
         'gemini-api-key': geminiKey,
       },
     }),
     'utf8',
   );
+  writeFileSync(callsLogPath, '', 'utf8');
   writeFileSync(
     helperPath,
     `#!/usr/bin/env node
-import { readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 const statePath = ${JSON.stringify(statePath)};
+const callsLogPath = ${JSON.stringify(callsLogPath)};
 const state = JSON.parse(readFileSync(statePath, 'utf8'));
 const action = process.argv[3];
 const account = process.argv[4];
 if (action === 'get') {
-  state.getCalls += 1;
-  writeFileSync(statePath, JSON.stringify(state));
+  appendFileSync(callsLogPath, account + '\\n');
   setTimeout(() => {
     if (state.failGet) process.exit(1);
     const val = state.accounts?.[account];
@@ -818,9 +819,12 @@ if (action === 'get') {
     JSON.parse(readFileSync(statePath, 'utf8')) as {
       failGet: boolean;
       delayMs: number;
-      getCalls: number;
       accounts: Record<string, string>;
     };
+  const readGetCalls = () =>
+    readFileSync(callsLogPath, 'utf8')
+      .split('\n')
+      .filter((line) => line.trim().length > 0);
 
   const bootStartedAt = performance.now();
   const hub = await createHubServer({
@@ -833,8 +837,8 @@ if (action === 'get') {
       nativeHelperPath: helperPath,
       nativeBackend: 'macos-keychain',
       nativeHelperTimeoutMs: 2_000,
-      failureBackoffBaseMs: 500,
-      failureBackoffMaxMs: 1_500,
+      failureBackoffBaseMs: 1_000,
+      failureBackoffMaxMs: 2_000,
     },
   });
   const bootElapsedMs = performance.now() - bootStartedAt;
@@ -843,8 +847,17 @@ if (action === 'get') {
     assert.ok(bootElapsedMs < 1_500, `Expected bounded degraded startup, took ${bootElapsedMs}ms`);
     const headers = { 'X-Hi0-Session-Token': hub.sessionToken };
 
+    // Await completion of any still-in-flight startup warmup before snapshotting call count
+    const firstStatusRes = await fetch(`${hub.url}/api/status`, { headers });
+    assert.equal(firstStatusRes.status, 200);
+    const callsAfterWarmup = readGetCalls();
+    assert.equal(
+      callsAfterWarmup.length,
+      2,
+      `Expected exactly 2 startup warmup helper calls (gemini + provider), got ${JSON.stringify(callsAfterWarmup)}`,
+    );
+
     // Inside failure backoff window: repeated GET /api/gemini/key must not spawn extra helper calls
-    const callsAfterBoot = readState().getCalls;
     for (let i = 0; i < 4; i++) {
       const res = await fetch(`${hub.url}/api/gemini/key`, { headers });
       assert.equal(res.status, 200);
@@ -852,8 +865,8 @@ if (action === 'get') {
       assert.equal(body.configured, false);
     }
     assert.equal(
-      readState().getCalls,
-      callsAfterBoot,
+      readGetCalls().length,
+      callsAfterWarmup.length,
       'GET /api/gemini/key inside backoff window must not spawn native helper',
     );
 
@@ -875,7 +888,7 @@ if (action === 'get') {
     unlocked.failGet = false;
     unlocked.delayMs = 20;
     writeFileSync(statePath, JSON.stringify(unlocked), 'utf8');
-    await new Promise((r) => setTimeout(r, 560));
+    await new Promise((r) => setTimeout(r, 1_080));
 
     // Next GET /api/status awaits post-backoff refreshAsync(), reports configured, and triggers deferred migration!
     const statusRes = await fetch(`${hub.url}/api/status`, { headers });
