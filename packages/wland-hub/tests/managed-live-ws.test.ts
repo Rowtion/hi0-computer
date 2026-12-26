@@ -7605,4 +7605,490 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     assert.match(String(metaFrame.previewUrl), /^http:\/\/127\.0\.0\.1:59011\/preview\/earlytok\/out\/.*\.html$/);
     assert.equal('html' in metaFrame, false, 'Lightweight metadata update must omit duplicate html');
   });
+
+  it('buffers early webrtc.offer, webrtc.fallback, non-WebRTC frames, disconnects, and overflow floods until superseded bridge binding completes', async () => {
+    const baseDir = makeTempDir('pre-bind-buffer');
+    const workspaceDir = join(baseDir, 'workspace');
+    mkdirSync(workspaceDir, { recursive: true });
+
+    let upstreamConnections = 0;
+    let activeUpstreamSocket: WebSocket | null = null;
+    const upstreamMessagesByConn: Array<Array<Record<string, unknown>>> = [];
+    const upstreamHttp = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamHttp });
+    upstreamWss.on('connection', (sock) => {
+      const connMessages: Array<Record<string, unknown>> = [];
+      upstreamConnections += 1;
+      const connId = upstreamConnections;
+      upstreamMessagesByConn.push(connMessages);
+      activeUpstreamSocket = sock;
+      sock.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        connMessages.push(msg);
+        if (msg.event_type === 'interaction.create') {
+          sock.send(
+            JSON.stringify({
+              event_type: 'interaction.created',
+              interaction_id: `int_prebind_ws_${connId}`,
+            }),
+          );
+        }
+      });
+    });
+    await new Promise<void>((resolve) => upstreamHttp.listen(0, '127.0.0.1', resolve));
+    const upstreamPort = (upstreamHttp.address() as AddressInfo).port;
+    closers.push(
+      () =>
+        new Promise<void>((resolve) => {
+          for (const c of upstreamWss.clients) c.terminate();
+          upstreamWss.close(() => upstreamHttp.close(() => resolve()));
+        }),
+    );
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+      initialControlLocked: false,
+      hostBrowser: null,
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyPreBindBufferTestKey00001',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const session = hub.managedAgentHost.createSession({ title: 'Pre-Bind Buffer Session' });
+
+    let createCalls = 0;
+    let abortedCreateCalls = 0;
+    let webrtcExchangeCalls = 0;
+    const testHttp = createServer();
+    await new Promise<void>((resolve) => testHttp.listen(0, '127.0.0.1', resolve));
+    const livePort = (testHttp.address() as AddressInfo).port;
+    const liveCtrl = createManagedLiveWebSocketController({
+      host: hub.managedAgentHost,
+      getServerPort: () => livePort,
+      authenticateRequest: () => ({ kind: 'session', canControl: true }),
+      arbiter: hub.arbiter,
+      heartbeatIntervalMs: 0,
+      fetchImpl: (async (url, init) => {
+        const u = String(url);
+        if (u.endsWith('/interactions')) {
+          createCalls += 1;
+          const callNum = createCalls;
+          init?.signal?.addEventListener(
+            'abort',
+            () => {
+              abortedCreateCalls += 1;
+            },
+            { once: true },
+          );
+          await new Promise((r) => setTimeout(r, 15));
+          if (init?.signal?.aborted) {
+            throw new Error('aborted');
+          }
+          return new Response(JSON.stringify({ id: `int_prebind_rtc_${callNum}` }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (u.includes(':webrtc')) {
+          webrtcExchangeCalls += 1;
+          return new Response(
+            JSON.stringify({
+              answer_sdp: 'v=0\r\ns=prebind-answer\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n',
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return new Response('{}', { status: 404 });
+      }) as typeof fetch,
+    });
+    testHttp.on('upgrade', (req, socket, head) => {
+      liveCtrl.handleUpgrade(req, socket, head, new URL(req.url ?? '/', `http://127.0.0.1:${livePort}`));
+    });
+    closers.push(async () => {
+      await liveCtrl.close();
+      await new Promise<void>((resolve) => testHttp.close(() => resolve()));
+    });
+
+    // Helper to gate the next transport.detach() call so bindBridgeToSession stays pending
+    // deterministically while the superseding client sends early frames.
+    const originalDetach = GeminiLiveDuplexTransport.prototype.detach;
+    let detachGate: Promise<void> | null = null;
+    let detachEnteredCount = 0;
+    GeminiLiveDuplexTransport.prototype.detach = async function (
+      this: GeminiLiveDuplexTransport,
+    ): Promise<void> {
+      const gate = detachGate;
+      if (gate) {
+        detachGate = null;
+        detachEnteredCount += 1;
+        await gate;
+      }
+      return originalDetach.call(this);
+    };
+    closers.push(async () => {
+      GeminiLiveDuplexTransport.prototype.detach = originalDetach;
+    });
+
+    const armDetachGate = (): { release: () => void; enteredBefore: number } => {
+      let release!: () => void;
+      const enteredBefore = detachEnteredCount;
+      detachGate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return { release, enteredBefore };
+    };
+
+    const connectClient = async (query: string) => {
+      const messages: Array<Record<string, unknown>> = [];
+      let closeCode = -1;
+      const ws = new WebSocket(
+        `ws://127.0.0.1:${livePort}/api/managed/live?sessionId=${encodeURIComponent(session.id)}${query}`,
+        { headers: { Origin: `http://127.0.0.1:${livePort}` } },
+      );
+      closers.push(async () => {
+        if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+          ws.close();
+        }
+      });
+      ws.on('message', (data, isBinary) => {
+        if (isBinary) return;
+        messages.push(JSON.parse(data.toString('utf8')) as Record<string, unknown>);
+      });
+      ws.on('close', (code) => {
+        closeCode = code;
+      });
+      await new Promise<void>((resolve) => ws.once('open', resolve));
+      return {
+        ws,
+        messages,
+        getCloseCode: () => closeCode,
+      };
+    };
+
+    // Establish initial active WebSocket bridge on `session`
+    const initialClient = await connectClient('');
+    await waitForCondition(
+      () => initialClient.messages.some((m) => m.type === 'live.ready'),
+      2_000,
+      'initial client live.ready',
+    );
+    assert.equal(upstreamConnections, 1);
+
+    // 1. Superseded bridge + early webrtc.offer during pending bindBridgeToSession
+    const gate1 = armDetachGate();
+    const offerClient = await connectClient('&transport=webrtc&model=gemini-live-1');
+    await waitForCondition(
+      () => detachEnteredCount > gate1.enteredBefore,
+      2_000,
+      'superseded bridge entered detach for early offer',
+    );
+    offerClient.ws.send(
+      JSON.stringify({
+        type: 'webrtc.offer',
+        handshakeEpoch: 1,
+        offerSdp: 'v=0\r\ns=early-offer\r\n',
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(createCalls, 0, 'WebRTC prep must not start before bindBridgeToSession finishes');
+    assert.equal(webrtcExchangeCalls, 0);
+
+    gate1.release();
+    await waitForCondition(
+      () =>
+        initialClient.getCloseCode() === 4409 &&
+        offerClient.messages.some((m) => m.type === 'webrtc.answer'),
+      2_500,
+      'early webrtc.offer answered after binding',
+    );
+    const earlyAnswer = offerClient.messages.find((m) => m.type === 'webrtc.answer')!;
+    assert.equal(earlyAnswer.handshakeEpoch, 1);
+    assert.equal(earlyAnswer.interactionId, 'int_prebind_rtc_1');
+    assert.equal(createCalls, 1, 'early offer must reuse single post-bind prep');
+    assert.equal(abortedCreateCalls, 0, 'early offer prep must not be aborted');
+    assert.equal(webrtcExchangeCalls, 1);
+
+    // 2. Superseded bridge + early webrtc.fallback during pending bindBridgeToSession
+    const createCallsBeforeFallback = createCalls;
+    const upstreamBeforeFallback = upstreamConnections;
+    const gate2 = armDetachGate();
+    const fallbackClient = await connectClient('&transport=webrtc&model=gemini-live-1');
+    await waitForCondition(
+      () => detachEnteredCount > gate2.enteredBefore,
+      2_000,
+      'superseded bridge entered detach for early fallback',
+    );
+    fallbackClient.ws.send(
+      JSON.stringify({
+        type: 'webrtc.fallback',
+        handshakeEpoch: 1,
+        reason: 'early_ice_unavailable',
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(
+      upstreamConnections,
+      upstreamBeforeFallback,
+      'WebSocket attach must not start before bindBridgeToSession finishes',
+    );
+
+    gate2.release();
+    await waitForCondition(
+      () =>
+        offerClient.getCloseCode() === 4409 &&
+        fallbackClient.messages.some((m) => m.type === 'live.ready' && m.transport === 'websocket'),
+      2_500,
+      'early webrtc.fallback reaches live.ready',
+    );
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(
+      createCalls,
+      createCallsBeforeFallback,
+      'speculative WebRTC prep must be skipped when webrtc.fallback is already queued',
+    );
+    assert.equal(
+      upstreamConnections,
+      upstreamBeforeFallback + 1,
+      'attachWebSocketUpstream must run exactly once for early webrtc.fallback',
+    );
+    assert.equal(
+      fallbackClient.messages.filter((m) => m.type === 'live.error' && m.code === 'attach_failed')
+        .length,
+      0,
+      'early webrtc.fallback must emit zero attach_failed errors',
+    );
+    assert.equal(fallbackClient.getCloseCode(), -1, 'fallback client must remain connected');
+
+    // 3. Client closes while bindBridgeToSession is pending -> buffered frames dropped, zero prep/attach
+    const createCallsBeforeCancel = createCalls;
+    const upstreamBeforeCancel = upstreamConnections;
+    const gate3 = armDetachGate();
+    const cancelledClient = await connectClient('&transport=webrtc&model=gemini-live-1');
+    await waitForCondition(
+      () => detachEnteredCount > gate3.enteredBefore,
+      2_000,
+      'superseded bridge entered detach for cancelled client',
+    );
+    cancelledClient.ws.send(
+      JSON.stringify({
+        type: 'webrtc.offer',
+        handshakeEpoch: 1,
+        offerSdp: 'v=0\r\ns=cancelled-offer\r\n',
+      }),
+    );
+    cancelledClient.ws.close(1000, 'tab closed');
+    await waitForCondition(() => cancelledClient.getCloseCode() !== -1, 1_500, 'cancelled client closed');
+
+    gate3.release();
+    await waitForCondition(
+      () => fallbackClient.getCloseCode() === 4409,
+      2_000,
+      'previous bridge torn down',
+    );
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(createCalls, createCallsBeforeCancel, 'closed pre-bind client must not start WebRTC prep');
+    assert.equal(
+      upstreamConnections,
+      upstreamBeforeCancel,
+      'closed pre-bind client must not attach WebSocket upstream',
+    );
+
+    // 4. Non-WebRTC client sends early live.capabilities + binary PCM frames during bindBridgeToSession
+    const wsHolder = await connectClient('');
+    await waitForCondition(
+      () => wsHolder.messages.some((m) => m.type === 'live.ready'),
+      2_000,
+      'wsHolder live.ready',
+    );
+    const gate4 = armDetachGate();
+    const nonWebRtcClient = await connectClient('');
+    await waitForCondition(
+      () => detachEnteredCount > gate4.enteredBefore,
+      2_000,
+      'wsHolder entered detach for non-WebRTC early frames',
+    );
+    const pcmChunkA = Buffer.alloc(320, 0x1a);
+    const pcmChunkB = Buffer.alloc(320, 0x2b);
+    nonWebRtcClient.ws.send(JSON.stringify({ type: 'live.capabilities', deltaTranscript: true }));
+    nonWebRtcClient.ws.send(pcmChunkA, { binary: true });
+    nonWebRtcClient.ws.send(pcmChunkB, { binary: true });
+
+    gate4.release();
+    await waitForCondition(
+      () =>
+        wsHolder.getCloseCode() === 4409 &&
+        nonWebRtcClient.messages.some((m) => m.type === 'live.ready'),
+      2_500,
+      'non-WebRTC client live.ready after bind',
+    );
+    const nonWebRtcUpstreamMsgs = upstreamMessagesByConn[upstreamMessagesByConn.length - 1]!;
+    const expectedCombinedPcm = Buffer.concat([pcmChunkA, pcmChunkB]);
+    const getCombinedUpstreamPcm = (): Buffer =>
+      Buffer.concat(
+        nonWebRtcUpstreamMsgs
+          .filter((m) => m.event_type === 'input.audio.append' && typeof m.data === 'string')
+          .map((m) => Buffer.from(m.data as string, 'base64')),
+      );
+    await waitForCondition(
+      () => getCombinedUpstreamPcm().includes(expectedCombinedPcm),
+      2_500,
+      'queued binary PCM frames forwarded to upstream in FIFO order',
+    );
+
+    // Verify early `live.capabilities` (`deltaTranscript: true`) took effect
+    activeUpstreamSocket!.send(
+      JSON.stringify({
+        event_type: 'output.transcript.start',
+        transcript_id: 'tr_prebind_cap',
+        source: 'model',
+      }),
+    );
+    activeUpstreamSocket!.send(
+      JSON.stringify({
+        event_type: 'output.transcript.delta',
+        transcript_id: 'tr_prebind_cap',
+        text: 'Delta ',
+      }),
+    );
+    activeUpstreamSocket!.send(
+      JSON.stringify({
+        event_type: 'output.transcript.delta',
+        transcript_id: 'tr_prebind_cap',
+        text: 'works',
+      }),
+    );
+    activeUpstreamSocket!.send(
+      JSON.stringify({
+        event_type: 'output.transcript.stop',
+        transcript_id: 'tr_prebind_cap',
+      }),
+    );
+    await waitForCondition(
+      () =>
+        nonWebRtcClient.messages.some(
+          (m) => m.type === 'transcript.output' && m.final === true && m.text === 'Delta works',
+        ),
+      2_000,
+      'final transcript.output emitted after early live.capabilities',
+    );
+    const preBindDeltaFrames = nonWebRtcClient.messages.filter(
+      (m) => m.type === 'transcript.output' && m.final === false,
+    );
+    assert.ok(
+      preBindDeltaFrames.length >= 1,
+      'early live.capabilities(deltaTranscript: true) must enable delta-only non-final frames',
+    );
+    for (const frame of preBindDeltaFrames) {
+      assert.equal(frame.text, undefined);
+      assert.equal(typeof frame.delta, 'string');
+    }
+
+    // 5a. Pre-bind queue frame-count overflow (>128 frames) closes safely with 1008 and zero upstream work
+    const floodSession = hub.managedAgentHost.createSession({ title: 'Pre-Bind Flood Session' });
+    const connectFloodClient = async (query: string) => {
+      const messages: Array<Record<string, unknown>> = [];
+      let closeCode = -1;
+      const ws = new WebSocket(
+        `ws://127.0.0.1:${livePort}/api/managed/live?sessionId=${encodeURIComponent(floodSession.id)}${query}`,
+        { headers: { Origin: `http://127.0.0.1:${livePort}` } },
+      );
+      closers.push(async () => {
+        if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+          ws.close();
+        }
+      });
+      ws.on('message', (data, isBinary) => {
+        if (isBinary) return;
+        messages.push(JSON.parse(data.toString('utf8')) as Record<string, unknown>);
+      });
+      ws.on('close', (code) => {
+        closeCode = code;
+      });
+      await new Promise<void>((resolve) => ws.once('open', resolve));
+      return {
+        ws,
+        messages,
+        getCloseCode: () => closeCode,
+      };
+    };
+
+    const holderForCountFlood = await connectFloodClient('');
+    await waitForCondition(
+      () => holderForCountFlood.messages.some((m) => m.type === 'live.ready'),
+      2_000,
+      'holderForCountFlood live.ready',
+    );
+    const createCallsBeforeCountFlood = createCalls;
+    const upstreamBeforeCountFlood = upstreamConnections;
+    const gate5a = armDetachGate();
+    const countFloodClient = await connectFloodClient('&transport=webrtc&model=gemini-live-1');
+    await waitForCondition(
+      () => detachEnteredCount > gate5a.enteredBefore,
+      2_000,
+      'previous bridge entered detach for frame-count flood',
+    );
+    for (let i = 0; i < 130; i += 1) {
+      if (countFloodClient.ws.readyState !== WebSocket.OPEN) break;
+      countFloodClient.ws.send(JSON.stringify({ type: 'ping', seq: i }));
+    }
+    await waitForCondition(
+      () => countFloodClient.getCloseCode() === 1008,
+      2_000,
+      'frame-count flood closed with 1008',
+    );
+    assert.ok(
+      countFloodClient.messages.some(
+        (m) => m.type === 'live.error' && m.code === 'pre_bind_queue_overflow',
+      ),
+      'frame-count flood must emit pre_bind_queue_overflow',
+    );
+    gate5a.release();
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(createCalls, createCallsBeforeCountFlood);
+    assert.equal(upstreamConnections, upstreamBeforeCountFlood);
+
+    // 5b. Pre-bind queue byte-limit overflow (>2 MiB) closes safely with 1008 and zero upstream work
+    const holderForByteFlood = await connectFloodClient('');
+    await waitForCondition(
+      () => holderForByteFlood.messages.some((m) => m.type === 'live.ready'),
+      2_000,
+      'holderForByteFlood live.ready',
+    );
+    const createCallsBeforeByteFlood = createCalls;
+    const upstreamBeforeByteFlood = upstreamConnections;
+    const gate5b = armDetachGate();
+    const byteFloodClient = await connectFloodClient('&transport=webrtc&model=gemini-live-1');
+    await waitForCondition(
+      () => detachEnteredCount > gate5b.enteredBefore,
+      2_000,
+      'holder entered detach for byte-limit flood',
+    );
+    const bigChunk = Buffer.alloc(750 * 1024, 0x55);
+    for (let i = 0; i < 3; i += 1) {
+      if (byteFloodClient.ws.readyState !== WebSocket.OPEN) break;
+      byteFloodClient.ws.send(bigChunk, { binary: true });
+    }
+    await waitForCondition(
+      () => byteFloodClient.getCloseCode() === 1008,
+      2_000,
+      'byte-limit flood closed with 1008',
+    );
+    assert.ok(
+      byteFloodClient.messages.some(
+        (m) => m.type === 'live.error' && m.code === 'pre_bind_queue_overflow',
+      ),
+      'byte-limit flood must emit pre_bind_queue_overflow',
+    );
+    gate5b.release();
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(createCalls, createCallsBeforeByteFlood);
+    assert.equal(upstreamConnections, upstreamBeforeByteFlood);
+  });
 });

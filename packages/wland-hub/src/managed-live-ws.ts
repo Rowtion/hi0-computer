@@ -72,6 +72,8 @@ const STAGE_PRUNE_TARGETS_TIMEOUT_MS = 800;
 const STAGE_HYDRATION_TARGETS_TIMEOUT_MS = 1_000;
 const STAGE_HYDRATION_EVAL_TIMEOUT_MS = 1_500;
 const MAX_WS_PAYLOAD_BYTES = 1 * 1024 * 1024;
+const MAX_PRE_BIND_QUEUED_FRAMES = 128;
+const MAX_PRE_BIND_QUEUED_BYTES = 2 * 1024 * 1024;
 const DEFAULT_WS_HEARTBEAT_INTERVAL_MS = 15_000;
 const DEFAULT_WS_HEARTBEAT_MAX_MISSED_PONGS = 2;
 const DEFAULT_WS_BACKPRESSURE_SOFT_BYTES = 256 * 1024;
@@ -80,6 +82,50 @@ const MAX_PREROLL_WAV_BASE64_CHARS = 600_000;
 const GEMINI_PREROLL_TRANSCRIBE_MODEL = 'gemini-transcribe-1';
 /** Rolling 30s @ 16 kHz mono Int16LE in-memory ring buffer (`960,000 bytes`) for on-demand `capture_live_audio_clip` DSP inspection. */
 const MAX_ROLLING_MIC_CLIP_BYTES = 30 * GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ * 2;
+
+interface QueuedPreBindFrame {
+  data: WebSocket.RawData;
+  isBinary: boolean;
+  bytes: number;
+}
+
+function getRawWsDataByteLength(data: WebSocket.RawData): number {
+  if (Buffer.isBuffer(data)) return data.byteLength;
+  if (data instanceof ArrayBuffer) return data.byteLength;
+  if (Array.isArray(data)) {
+    let total = 0;
+    for (const chunk of data) {
+      total += chunk.byteLength;
+    }
+    return total;
+  }
+  return 0;
+}
+
+function decodeRawWsText(data: WebSocket.RawData): string {
+  if (Buffer.isBuffer(data)) return data.toString('utf8');
+  if (typeof data === 'string') return data;
+  if (data instanceof ArrayBuffer) return Buffer.from(data).toString('utf8');
+  if (Array.isArray(data)) return Buffer.concat(data).toString('utf8');
+  return '';
+}
+
+function hasQueuedWebRtcFallback(frames: readonly QueuedPreBindFrame[]): boolean {
+  for (const frame of frames) {
+    if (frame.isBinary) continue;
+    const rawText = decodeRawWsText(frame.data);
+    if (!rawText) continue;
+    try {
+      const parsed = JSON.parse(rawText) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object' && parsed.type === 'webrtc.fallback') {
+        return true;
+      }
+    } catch {
+      // Ignore malformed JSON; standard handler will also ignore it
+    }
+  }
+  return false;
+}
 
 async function transcribePreRollWavWithGemini(
   wavBase64: string,
@@ -2865,6 +2911,14 @@ export function createManagedLiveWebSocketController(
     };
     activeStageControllers.add(handleStageControlPush);
 
+    let bridgeBound = false;
+    const preBindQueue: QueuedPreBindFrame[] = [];
+    let preBindQueuedBytes = 0;
+    const clearPreBindQueue = (): void => {
+      preBindQueue.length = 0;
+      preBindQueuedBytes = 0;
+    };
+
     let teardownWebRtcSignaling: (() => void) | null = null;
     const truncateWsCloseReason = (reason: string, maxBytes = 120): string => {
       const buf = Buffer.from(reason, 'utf8');
@@ -2878,6 +2932,7 @@ export function createManagedLiveWebSocketController(
     }): Promise<void> => {
       if (cleanedUp) return;
       cleanedUp = true;
+      clearPreBindQueue();
       teardownWebRtcSignaling?.();
       flushPendingAssistantTranscripts();
       activeBridges.delete(clientBridge);
@@ -3615,9 +3670,8 @@ export function createManagedLiveWebSocketController(
       }
     };
 
-    clientWs.on('message', (data, isBinary) => {
+    const handleClientMessage = (data: WebSocket.RawData, isBinary: boolean): void => {
       if (cleanedUp) return;
-      clientBridge.missedPongs = 0;
 
       if (isBinary) {
         if (webrtcActiveMode) return;
@@ -3664,13 +3718,7 @@ export function createManagedLiveWebSocketController(
         return;
       }
 
-      const rawText = Buffer.isBuffer(data)
-        ? data.toString('utf8')
-        : typeof data === 'string'
-          ? data
-          : Array.isArray(data)
-            ? Buffer.concat(data).toString('utf8')
-            : '';
+      const rawText = decodeRawWsText(data);
       if (!rawText) return;
 
       let parsed: Record<string, unknown>;
@@ -4183,6 +4231,41 @@ export function createManagedLiveWebSocketController(
           timestamp: Date.now(),
         });
       }
+    };
+
+    clientWs.on('message', (data, isBinary) => {
+      if (cleanedUp) return;
+      clientBridge.missedPongs = 0;
+
+      if (!bridgeBound) {
+        const frameBytes = getRawWsDataByteLength(data);
+        if (
+          preBindQueue.length >= MAX_PRE_BIND_QUEUED_FRAMES ||
+          preBindQueuedBytes + frameBytes > MAX_PRE_BIND_QUEUED_BYTES
+        ) {
+          const attemptedFrames = preBindQueue.length + 1;
+          const attemptedBytes = preBindQueuedBytes + frameBytes;
+          clearPreBindQueue();
+          console.warn(
+            `[hi0-live] pre_bind_queue_overflow session=${activeSessionId} frames=${attemptedFrames} bytes=${attemptedBytes}`,
+          );
+          sendClientJson({
+            type: 'live.error',
+            code: 'pre_bind_queue_overflow',
+            error: 'Too many frames received before session binding completed.',
+          });
+          void teardownClient({
+            code: 1008,
+            reason: 'Pre-bind frame buffer limit exceeded',
+          });
+          return;
+        }
+        preBindQueue.push({ data, isBinary, bytes: frameBytes });
+        preBindQueuedBytes += frameBytes;
+        return;
+      }
+
+      handleClientMessage(data, isBinary);
     });
 
     // Warm ShadowCompositor asynchronously in the background so `transport.attach(...)`
@@ -4205,14 +4288,37 @@ export function createManagedLiveWebSocketController(
 
     await bindBridgeToSession(clientBridge, activeSessionId);
     if (cleanedUp) {
+      clearPreBindQueue();
       return;
     }
+
+    const queuedPreBindFrames = preBindQueue.splice(0);
+    preBindQueuedBytes = 0;
+    const replayPreBindFrames = (): void => {
+      for (const frame of queuedPreBindFrames) {
+        if (cleanedUp) {
+          break;
+        }
+        handleClientMessage(frame.data, frame.isBinary);
+      }
+    };
 
     if (webrtcActiveMode) {
       // Kick off Google `POST /v1beta/interactions` immediately at t=0ms in parallel with
       // browser microphone acquisition + SDP offer generation so total WebRTC join is ~1 RTT!
+      // Skip speculative prep when a queued `webrtc.fallback` is already pending replay.
       webrtcHandshakeEpoch += 1;
-      startPendingWebRtcPrep(webrtcHandshakeEpoch);
+      if (!hasQueuedWebRtcFallback(queuedPreBindFrames)) {
+        startPendingWebRtcPrep(webrtcHandshakeEpoch);
+      }
+      bridgeBound = true;
+      replayPreBindFrames();
+      return;
+    }
+
+    bridgeBound = true;
+    replayPreBindFrames();
+    if (cleanedUp) {
       return;
     }
 
