@@ -3534,3 +3534,368 @@ test('Act 0 onboarding exposes multi-provider selector, Gemini fast path, keyles
   resetManagedAgentStoreForTest();
 });
 
+test('ManagedSessionDetailView transitions from null to loaded session and back to null under one React key without hook-order errors', async () => {
+  // 1. Static AST guard: zero React hook calls after any early return in ManagedSessionDetailView
+  const ts = (await import('typescript')).default;
+  const detailPath = resolve(consoleRoot, 'src/managed-agent/ManagedSessionDetailView.tsx');
+  const detailSource = readFileSync(detailPath, 'utf8');
+  const sf = ts.createSourceFile(detailPath, detailSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+
+  let targetBody: import('typescript').Block | null = null;
+  for (const stmt of sf.statements) {
+    if (ts.isFunctionDeclaration(stmt) && stmt.name?.text === 'ManagedSessionDetailView' && stmt.body) {
+      targetBody = stmt.body;
+      break;
+    }
+  }
+  assert.ok(targetBody, 'Expected ManagedSessionDetailView function declaration');
+
+  const isHookCall = (node: import('typescript').Node): string | null => {
+    if (!ts.isCallExpression(node)) return null;
+    const expr = node.expression;
+    if (ts.isIdentifier(expr) && /^use[A-Z]/.test(expr.text)) return expr.text;
+    if (ts.isPropertyAccessExpression(expr) && ts.isIdentifier(expr.name) && /^use[A-Z]/.test(expr.name.text)) {
+      return expr.name.text;
+    }
+    return null;
+  };
+  const containsReturn = (stmt: import('typescript').Statement): boolean => {
+    let found = false;
+    const walk = (n: import('typescript').Node) => {
+      if (found || ts.isFunctionLike(n)) return;
+      if (ts.isReturnStatement(n)) {
+        found = true;
+        return;
+      }
+      ts.forEachChild(n, walk);
+    };
+    walk(stmt);
+    return found;
+  };
+  const hooksInStatement = (stmt: import('typescript').Statement): string[] => {
+    const found: string[] = [];
+    const walk = (n: import('typescript').Node) => {
+      if (ts.isFunctionLike(n)) return;
+      const hook = isHookCall(n);
+      if (hook) found.push(hook);
+      ts.forEachChild(n, walk);
+    };
+    walk(stmt);
+    return found;
+  };
+
+  let seenEarlyReturn = false;
+  for (const stmt of targetBody.statements) {
+    const hooks = hooksInStatement(stmt);
+    if (seenEarlyReturn && hooks.length > 0) {
+      assert.fail(`ManagedSessionDetailView calls React hook(s) [${hooks.join(', ')}] after an early return`);
+    }
+    if (containsReturn(stmt)) seenEarlyReturn = true;
+  }
+
+  // 2. Real React 19 client transition in Chromium: session={null} -> loaded -> null under one stable key
+  const { existsSync, mkdtempSync, rmSync } = await import('node:fs');
+  const { spawn } = await import('node:child_process');
+  const { createServer: createNetServer } = await import('node:net');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { createServer: createViteServer } = await import('vite');
+
+  const chromeBin = [
+    process.env.CHROME_BIN,
+    '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  ].find((p): p is string => Boolean(p) && existsSync(p!));
+
+  if (!chromeBin) {
+    return;
+  }
+
+  const allocateFreePort = () =>
+    new Promise<number>((res, rej) => {
+      const srv = createNetServer();
+      srv.unref();
+      srv.on('error', rej);
+      srv.listen(0, '127.0.0.1', () => {
+        const addr = srv.address();
+        if (!addr || typeof addr !== 'object') {
+          srv.close(() => rej(new Error('Failed to allocate port')));
+          return;
+        }
+        const { port } = addr;
+        srv.close((err) => (err ? rej(err) : res(port)));
+      });
+    });
+
+  const harnessCode = `
+import React, { Component, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import { I18nProvider, setLocale } from '/src/i18n/index.tsx';
+import { ManagedSessionDetailView } from '/src/managed-agent/ManagedSessionDetailView.tsx';
+
+const LOADED_SESSION = {
+  id: 'sess-hydrate-1',
+  agentId: 'default-operator',
+  title: 'Hydrated Research Task',
+  status: 'idle',
+  provider: 'anthropic',
+  model: 'claude-sonnet-5-5',
+  createdAt: 1700000000000,
+  updatedAt: 1700000005000,
+  messages: [
+    {
+      id: 'm-user-1',
+      sessionId: 'sess-hydrate-1',
+      role: 'user',
+      text: 'Summarize Q4 metrics',
+      createdAt: 1700000001000,
+    },
+    {
+      id: 'm-asst-1',
+      sessionId: 'sess-hydrate-1',
+      role: 'assistant',
+      text: 'Q4 revenue grew 24% YoY.',
+      createdAt: 1700000004000,
+    },
+  ],
+};
+
+class Trap extends Component {
+  constructor(props) {
+    super(props);
+    this.state = { error: null };
+  }
+  static getDerivedStateFromError(error) {
+    return { error: error instanceof Error ? error.message : String(error) };
+  }
+  render() {
+    if (this.state.error) {
+      return <div data-testid="hook-error">{this.state.error}</div>;
+    }
+    return this.props.children;
+  }
+}
+
+function Harness() {
+  const [session, setSession] = useState(null);
+  window.__detailHarness = {
+    setLoaded: () => setSession(LOADED_SESSION),
+    setNull: () => setSession(null),
+  };
+  return (
+    <I18nProvider>
+      <Trap>
+        <div data-testid="detail-host">
+          <ManagedSessionDetailView
+            key="pane-managed-sess-hydrate-1"
+            configured={true}
+            session={session}
+            streaming={null}
+            onCreateSession={() => undefined}
+            onDeleteSession={() => undefined}
+            onRerunSession={() => undefined}
+            onOpenOutput={() => undefined}
+            onSendPrompt={() => undefined}
+            onSteer={() => undefined}
+            onCancel={() => undefined}
+            onAnswerQuestion={() => Promise.resolve(true)}
+          />
+        </div>
+      </Trap>
+    </I18nProvider>
+  );
+}
+
+void setLocale('en', { persist: false, syncStorage: false }).then(() => {
+  createRoot(document.getElementById('root')).render(<Harness />);
+});
+`;
+
+  const userDataDir = mkdtempSync(join(tmpdir(), 'hi0-detail-hooks-test-'));
+  const vitePort = await allocateFreePort();
+  const vite = await createViteServer({
+    root: consoleRoot,
+    cacheDir: resolve(consoleRoot, 'node_modules/.vite-test-detail-hooks'),
+    logLevel: 'silent',
+    server: { port: vitePort, strictPort: false, host: '127.0.0.1' },
+    plugins: [
+      {
+        name: 'detail-hooks-test-harness',
+        enforce: 'pre',
+        configureServer(server) {
+          server.middlewares.use(async (req, res, next) => {
+            if (req.url === '/__detail_hooks__.html') {
+              const rawHtml =
+                '<!doctype html><html><body><div id="root"></div><script type="module" src="/__detail_hooks__.tsx"></script></body></html>';
+              const html = await server.transformIndexHtml(req.url, rawHtml);
+              res.setHeader('Content-Type', 'text/html; charset=utf-8');
+              res.end(html);
+              return;
+            }
+            next();
+          });
+        },
+        resolveId(id) {
+          if (id === '/__detail_hooks__.tsx') return '/__detail_hooks__.tsx';
+          return null;
+        },
+        load(id) {
+          if (id === '/__detail_hooks__.tsx') return harnessCode;
+          return null;
+        },
+      },
+    ],
+  });
+
+  let chrome: import('node:child_process').ChildProcess | null = null;
+  let ws: WebSocket | null = null;
+
+  try {
+    await vite.listen();
+    const addr = vite.httpServer?.address();
+    assert.ok(addr && typeof addr === 'object');
+    const cdpPort = await allocateFreePort();
+    chrome = spawn(
+      chromeBin,
+      [
+        '--headless=new',
+        '--no-sandbox',
+        '--disable-gpu',
+        '--disable-dev-shm-usage',
+        `--remote-debugging-port=${cdpPort}`,
+        `--user-data-dir=${userDataDir}`,
+        `http://127.0.0.1:${addr.port}/__detail_hooks__.html`,
+      ],
+      { stdio: 'ignore' },
+    );
+
+    const waitFor = async <T>(fn: () => Promise<T>, pred: (v: T) => boolean, ms = 20_000): Promise<T> => {
+      const start = Date.now();
+      while (Date.now() - start < ms) {
+        const val = await fn();
+        if (pred(val)) return val;
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      return fn();
+    };
+
+    const targets = await waitFor(
+      async () => {
+        try {
+          const r = await fetch(`http://127.0.0.1:${cdpPort}/json`);
+          return r.ok ? ((await r.json()) as Array<{ type: string; webSocketDebuggerUrl?: string }>) : [];
+        } catch {
+          return [];
+        }
+      },
+      (list) => list.some((t) => t.type === 'page' && Boolean(t.webSocketDebuggerUrl)),
+    );
+    const pageTarget = targets.find((t) => t.type === 'page' && t.webSocketDebuggerUrl);
+    assert.ok(pageTarget?.webSocketDebuggerUrl);
+
+    ws = new WebSocket(pageTarget.webSocketDebuggerUrl);
+    let nextId = 1;
+    const pending = new Map<number, { res: (v: unknown) => void; rej: (e: Error) => void }>();
+    ws.addEventListener('message', (ev) => {
+      const msg = JSON.parse(String(ev.data)) as { id?: number; result?: unknown; error?: { message?: string } };
+      if (typeof msg.id === 'number') {
+        const entry = pending.get(msg.id);
+        if (entry) {
+          pending.delete(msg.id);
+          if (msg.error) entry.rej(new Error(msg.error.message || 'CDP error'));
+          else entry.res(msg.result);
+        }
+      }
+    });
+    await new Promise<void>((res, rej) => {
+      ws!.addEventListener('open', () => res());
+      ws!.addEventListener('error', (e) => rej(new Error(String(e))));
+    });
+    const evalInPage = async <T>(expression: string): Promise<T> => {
+      const id = nextId++;
+      const res = await new Promise<{ result?: { value?: T }; exceptionDetails?: { text?: string } }>((res, rej) => {
+        pending.set(id, { res: res as (v: unknown) => void, rej });
+        ws!.send(
+          JSON.stringify({
+            id,
+            method: 'Runtime.evaluate',
+            params: { expression, awaitPromise: true, returnByValue: true },
+          }),
+        );
+      });
+      if (res.exceptionDetails) {
+        throw new Error(res.exceptionDetails.text || 'Runtime.evaluate failed');
+      }
+      return res.result?.value as T;
+    };
+
+    // Phase 1: initial null session renders empty state cleanly
+    const initial = await waitFor(
+      () =>
+        evalInPage<{ ready: boolean; emptyVisible: boolean; error: string | null }>(`(() => ({
+          ready: Boolean(window.__detailHarness && document.querySelector('[data-testid="detail-host"]')),
+          emptyVisible: Boolean(document.querySelector('.hi0-msess__empty-wrap')),
+          error: document.querySelector('[data-testid="hook-error"]')?.textContent ?? null,
+        }))()`),
+      (s) => s.ready && s.emptyVisible,
+    );
+    assert.equal(initial.error, null, `Unexpected error on initial null render: ${initial.error}`);
+    assert.equal(initial.emptyVisible, true);
+
+    // Phase 2: hydrate null -> loaded session under the same React key
+    await evalInPage('window.__detailHarness.setLoaded()');
+    const hydrated = await waitFor(
+      () =>
+        evalInPage<{ title: string; hasPrompt: boolean; error: string | null }>(`(() => ({
+          title: document.querySelector('.hi0-msess__title')?.textContent ?? '',
+          hasPrompt: Boolean(document.body.textContent?.includes('Summarize Q4 metrics')),
+          error: document.querySelector('[data-testid="hook-error"]')?.textContent ?? null,
+        }))()`),
+      (s) => Boolean(s.error) || (s.title.includes('Hydrated Research Task') && s.hasPrompt),
+    );
+    assert.equal(hydrated.error, null, `Hook-order error on null -> loaded transition: ${hydrated.error}`);
+    assert.match(hydrated.title, /Hydrated Research Task/);
+    assert.equal(hydrated.hasPrompt, true);
+
+    // Phase 3: evict/delete loaded -> null under the same React key
+    await evalInPage('window.__detailHarness.setNull()');
+    const evicted = await waitFor(
+      () =>
+        evalInPage<{ emptyVisible: boolean; error: string | null }>(`(() => ({
+          emptyVisible: Boolean(document.querySelector('.hi0-msess__empty-wrap')),
+          error: document.querySelector('[data-testid="hook-error"]')?.textContent ?? null,
+        }))()`),
+      (s) => Boolean(s.error) || s.emptyVisible,
+    );
+    assert.equal(evicted.error, null, `Hook-order error on loaded -> null transition: ${evicted.error}`);
+    assert.equal(evicted.emptyVisible, true);
+  } finally {
+    try {
+      ws?.close();
+    } catch {
+      // Ignore
+    }
+    if (chrome) {
+      const exitPromise = new Promise<void>((res) => {
+        chrome!.once('exit', () => res());
+        setTimeout(() => res(), 2000);
+      });
+      try {
+        chrome.kill('SIGKILL');
+      } catch {
+        // Ignore
+      }
+      await exitPromise;
+    }
+    await vite.close();
+    try {
+      rmSync(userDataDir, { recursive: true, force: true });
+    } catch {
+      // Ignore
+    }
+  }
+});
+

@@ -36,6 +36,7 @@ import {
 } from '../agent-island';
 import { OutputFileIcon } from '../components/OutputFileIcon';
 import { OutputThumbnail } from '../components/OutputThumbnail';
+import { SurfaceErrorBoundary } from '../components/SurfaceErrorBoundary';
 import { StatusBadge, VisuallyHidden } from '../ui';
 import { useI18n } from '../i18n';
 import { formatActivitySummary } from '../lib/activity-summary';
@@ -1211,33 +1212,45 @@ export function Hi0ActivityApp({
         style={{ '--hi0-sheet-pad': railCollapsed ? '28px' : '34px' } as CSSProperties}
       >
         {galleryViewActive ? (
-          <OutputsGalleryView
-            outputs={recentOutputs}
-            searchFocusSignal={searchFocusSignal}
-            onOpenOutput={onOpenOutput}
-            onCreateSession={() => void handleCreateManagedSession()}
-          />
+          <SurfaceErrorBoundary
+            surfaceName={t('apps.files')}
+            presentation="inline"
+            resetKey={`gallery:${galleryFocusSignal ?? 0}`}
+          >
+            <OutputsGalleryView
+              outputs={recentOutputs}
+              searchFocusSignal={searchFocusSignal}
+              onOpenOutput={onOpenOutput}
+              onCreateSession={() => void handleCreateManagedSession()}
+            />
+          </SurfaceErrorBoundary>
         ) : queueViewActive ? (
           <div className="hi0-act-sheet__scroll">
-            <ManagedQueueScheduleView
-              queuedTasks={managed.queuedTasks}
-              schedules={managed.schedules}
-              blockedByHumanLock={managed.queueBlockedByHumanLock}
-              lastError={managed.lastError}
-              onRefresh={managed.refreshQueue}
-              onEnqueueTask={managed.enqueueTask}
-              onUpdateQueuedTask={managed.updateQueuedTask}
-              onDeleteQueuedTask={managed.deleteQueuedTask}
-              onCreateSchedule={managed.createSchedule}
-              onUpdateSchedule={managed.updateSchedule}
-              onDeleteSchedule={managed.deleteSchedule}
-              onOpenSession={(sessionId) => {
-                setQueueViewActive(false);
-                setGalleryViewActive(false);
-                setManagedViewId(sessionId);
-                void managed.selectSession(sessionId);
-              }}
-            />
+            <SurfaceErrorBoundary
+              surfaceName={t('activity.queue.title')}
+              presentation="inline"
+              resetKey={queueViewActive ? 'queue' : ''}
+            >
+              <ManagedQueueScheduleView
+                queuedTasks={managed.queuedTasks}
+                schedules={managed.schedules}
+                blockedByHumanLock={managed.queueBlockedByHumanLock}
+                lastError={managed.lastError}
+                onRefresh={managed.refreshQueue}
+                onEnqueueTask={managed.enqueueTask}
+                onUpdateQueuedTask={managed.updateQueuedTask}
+                onDeleteQueuedTask={managed.deleteQueuedTask}
+                onCreateSchedule={managed.createSchedule}
+                onUpdateSchedule={managed.updateSchedule}
+                onDeleteSchedule={managed.deleteSchedule}
+                onOpenSession={(sessionId) => {
+                  setQueueViewActive(false);
+                  setGalleryViewActive(false);
+                  setManagedViewId(sessionId);
+                  void managed.selectSession(sessionId);
+                }}
+              />
+            </SurfaceErrorBoundary>
           </div>
         ) : (
         <div className="hi0-act-sheet__scroll">
@@ -1255,46 +1268,52 @@ export function Hi0ActivityApp({
               transition={{ duration: 0.15, ease: [0.16, 1, 0.3, 1] }}
             >
               {managedViewId !== null ? (
-                <ManagedSessionDetailView
-                  configured={managed.configured}
-                  session={activeManagedSession}
-                  streaming={activeManagedStreaming}
-                  taskOutputs={activeManagedOutputs}
-                  outputsByRel={outputByRel}
-                  sending={managed.sending}
-                  lastError={managed.lastError}
-                  onOpenOutput={onOpenOutput}
-                  onCreateSession={handleCreateManagedSession}
-                  onRerunSession={async (promptText) => {
-                    const created = await managed.createNewSession();
-                    if (!created) return;
-                    setManagedViewId(created.id);
-                    void managed.sendPrompt(promptText, 'prompt', { sessionId: created.id });
-                  }}
-                  onDeleteSession={async (id) => {
-                    const ok = await managed.deleteSession(id);
-                    if (ok) {
-                      const nextFirst = managed.sessions.find((s) => s.id !== id);
-                      setManagedViewId(nextFirst ? nextFirst.id : '__empty__');
-                      if (nextFirst) {
-                        void managed.selectSession(nextFirst.id);
+                <SurfaceErrorBoundary
+                  surfaceName={t('apps.activity')}
+                  presentation="inline"
+                  resetKey={managedViewId ?? ''}
+                >
+                  <ManagedSessionDetailView
+                    configured={managed.configured}
+                    session={activeManagedSession}
+                    streaming={activeManagedStreaming}
+                    taskOutputs={activeManagedOutputs}
+                    outputsByRel={outputByRel}
+                    sending={managed.sending}
+                    lastError={managed.lastError}
+                    onOpenOutput={onOpenOutput}
+                    onCreateSession={handleCreateManagedSession}
+                    onRerunSession={async (promptText) => {
+                      const created = await managed.createNewSession();
+                      if (!created) return;
+                      setManagedViewId(created.id);
+                      void managed.sendPrompt(promptText, 'prompt', { sessionId: created.id });
+                    }}
+                    onDeleteSession={async (id) => {
+                      const ok = await managed.deleteSession(id);
+                      if (ok) {
+                        const nextFirst = managed.sessions.find((s) => s.id !== id);
+                        setManagedViewId(nextFirst ? nextFirst.id : '__empty__');
+                        if (nextFirst) {
+                          void managed.selectSession(nextFirst.id);
+                        }
                       }
+                    }}
+                    onSendPrompt={(text, mode, sid, images) =>
+                      managed.sendPrompt(text, mode, {
+                        sessionId: sid,
+                        ...(images && images.length > 0 ? { images } : {}),
+                      })
                     }
-                  }}
-                  onSendPrompt={(text, mode, sid, images) =>
-                    managed.sendPrompt(text, mode, {
-                      sessionId: sid,
-                      ...(images && images.length > 0 ? { images } : {}),
-                    })
-                  }
-                  onSteer={(text, sid) => managed.steer(text, sid)}
-                  onCancel={(sid) => managed.cancel(sid)}
-                  onAnswerQuestion={(reqId, answers, action, sid) =>
-                    managed.answerQuestion(reqId, answers, action, sid)
-                  }
-                  onUpdateBudget={(sid, budget) => managed.updateSessionBudget(sid, budget)}
-                  onOpenAgentSettings={onOpenAgentSettings}
-                />
+                    onSteer={(text, sid) => managed.steer(text, sid)}
+                    onCancel={(sid) => managed.cancel(sid)}
+                    onAnswerQuestion={(reqId, answers, action, sid) =>
+                      managed.answerQuestion(reqId, answers, action, sid)
+                    }
+                    onUpdateBudget={(sid, budget) => managed.updateSessionBudget(sid, budget)}
+                    onOpenAgentSettings={onOpenAgentSettings}
+                  />
+                </SurfaceErrorBoundary>
               ) : primaryStory ? (
                 <>
                   {renderPrimaryRun(primaryStory)}

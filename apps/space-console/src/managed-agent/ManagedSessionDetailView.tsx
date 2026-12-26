@@ -668,6 +668,16 @@ export function ManagedSessionDetailView({
     setOpenThoughts((prev) => ({ ...prev, [msgId]: !prev[msgId] }));
   }, []);
 
+  const messages =
+    session && 'messages' in session && Array.isArray(session.messages)
+      ? session.messages
+      : EMPTY_DETAIL_MESSAGES;
+
+  const firstUserPrompt = useMemo(() => {
+    const firstUser = messages.find((m) => m.role === 'user' && m.text.trim().length > 0);
+    return firstUser?.text.trim() ?? '';
+  }, [messages]);
+
   if (!session) {
     return (
       <div className="hi0-msess__empty-wrap">
@@ -696,10 +706,6 @@ export function ManagedSessionDetailView({
     session.status === 'waiting_question' ||
     session.status === 'waiting_human';
 
-  const messages =
-    'messages' in session && Array.isArray(session.messages)
-      ? session.messages
-      : EMPTY_DETAIL_MESSAGES;
   const updatedClock = formatClockTime(session.updatedAt, false);
   const displayTitle = resolveTaskDisplayTitle(
     session,
@@ -730,11 +736,6 @@ export function ManagedSessionDetailView({
             : session.status === 'cancelled'
               ? t('managed.status.cancelled')
               : t('managed.status.completed');
-
-  const firstUserPrompt = useMemo(() => {
-    const firstUser = messages.find((m) => m.role === 'user' && m.text.trim().length > 0);
-    return firstUser?.text.trim() ?? '';
-  }, [messages]);
 
   const hasPendingAttachments = pendingImages.length > 0 || pendingFiles.length > 0;
   const canSubmitIdle =
