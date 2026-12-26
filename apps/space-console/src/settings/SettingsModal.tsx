@@ -34,8 +34,10 @@ import {
 } from '../ui';
 import { Hi0ComputerMark } from '../components/Hi0BootLogo';
 import { SurfaceErrorBoundary } from '../components/SurfaceErrorBoundary';
+import { TechnicalDetailsDisclosure } from '../components/TechnicalDetailsDisclosure';
 import { RollingNumber } from '../agent-island';
 import { useActionFeedback } from '../lib/action-feedback';
+import { formatUserError, type FormattedUserError } from '../lib/error-format';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { hubFetch } from '../lib/hub-auth';
 import {
@@ -252,13 +254,14 @@ export function SettingsModal({
   const [snapshotRestoringId, setSnapshotRestoringId] = useState<string | null>(null);
   const [snapshotDeletingId, setSnapshotDeletingId] = useState<string | null>(null);
   const [restoreConfirmSnapshotId, setRestoreConfirmSnapshotId] = useState<string | null>(null);
-  const [snapshotError, setSnapshotError] = useState<string | null>(null);
+  const [snapshotError, setSnapshotError] = useState<FormattedUserError | null>(null);
   const [updateInfo, setUpdateInfo] = useState<Hi0UpdateInfo | null>(initialUpdateInfo);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [bootstrapSnapshot, setBootstrapSnapshot] = useState<RuntimeBootstrapSnapshot | null>(
     initialBootstrapSnapshot,
   );
   const [restartingRuntimeUpdate, setRestartingRuntimeUpdate] = useState(false);
+  const [runtimeRestartError, setRuntimeRestartError] = useState<FormattedUserError | null>(null);
   const reducedMotion = useReducedMotion() ?? false;
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const clearBrowserTriggerRef = useRef<HTMLButtonElement | null>(null);
@@ -297,7 +300,12 @@ export function SettingsModal({
       };
       if (!res.ok || !data.ok) {
         if (res.status !== 501) {
-          setSnapshotError(data.error ?? t('settings.general.checkpointLoadError'));
+          setSnapshotError(
+            formatUserError(data.error || `HTTP ${res.status}`, {
+              fallbackMessage: t('settings.general.checkpointLoadError'),
+              locale,
+            }),
+          );
         }
         return;
       }
@@ -305,12 +313,17 @@ export function SettingsModal({
       if (data.limits) {
         setSnapshotLimits(data.limits);
       }
-    } catch {
-      setSnapshotError(t('settings.general.checkpointLoadError'));
+    } catch (err) {
+      setSnapshotError(
+        formatUserError(err, {
+          fallbackMessage: t('settings.general.checkpointLoadError'),
+          locale,
+        }),
+      );
     } finally {
       setSnapshotsLoading(false);
     }
-  }, [t]);
+  }, [locale, t]);
 
   useEffect(() => {
     if (open && route === 'general/maintenance') {
@@ -339,7 +352,12 @@ export function SettingsModal({
         error?: string;
       };
       if (!res.ok || !data.ok) {
-        setSnapshotError(data.error ?? t('settings.general.checkpointCreateError'));
+        setSnapshotError(
+          formatUserError(data.error || `HTTP ${res.status}`, {
+            fallbackMessage: t('settings.general.checkpointCreateError'),
+            locale,
+          }),
+        );
         return;
       }
       setSnapshotName('');
@@ -351,8 +369,13 @@ export function SettingsModal({
       if (data.limits) {
         setSnapshotLimits(data.limits);
       }
-    } catch {
-      setSnapshotError(t('settings.general.checkpointCreateError'));
+    } catch (err) {
+      setSnapshotError(
+        formatUserError(err, {
+          fallbackMessage: t('settings.general.checkpointCreateError'),
+          locale,
+        }),
+      );
     } finally {
       setSnapshotCreating(false);
     }
@@ -372,12 +395,22 @@ export function SettingsModal({
         error?: string;
       };
       if (!res.ok || !data.ok) {
-        setSnapshotError(data.error ?? t('settings.general.checkpointRestoreError'));
+        setSnapshotError(
+          formatUserError(data.error || `HTTP ${res.status}`, {
+            fallbackMessage: t('settings.general.checkpointRestoreError'),
+            locale,
+          }),
+        );
         return;
       }
       onSnapshotRestored?.();
-    } catch {
-      setSnapshotError(t('settings.general.checkpointRestoreError'));
+    } catch (err) {
+      setSnapshotError(
+        formatUserError(err, {
+          fallbackMessage: t('settings.general.checkpointRestoreError'),
+          locale,
+        }),
+      );
     } finally {
       setSnapshotRestoringId(null);
     }
@@ -401,7 +434,12 @@ export function SettingsModal({
         error?: string;
       };
       if (!res.ok || !data.ok) {
-        setSnapshotError(data.error ?? t('settings.general.checkpointDeleteError'));
+        setSnapshotError(
+          formatUserError(data.error || `HTTP ${res.status}`, {
+            fallbackMessage: t('settings.general.checkpointDeleteError'),
+            locale,
+          }),
+        );
         return;
       }
       if (Array.isArray(data.snapshots)) {
@@ -412,8 +450,13 @@ export function SettingsModal({
       if (data.limits) {
         setSnapshotLimits(data.limits);
       }
-    } catch {
-      setSnapshotError(t('settings.general.checkpointDeleteError'));
+    } catch (err) {
+      setSnapshotError(
+        formatUserError(err, {
+          fallbackMessage: t('settings.general.checkpointDeleteError'),
+          locale,
+        }),
+      );
     } finally {
       setSnapshotDeletingId(null);
     }
@@ -521,13 +564,17 @@ export function SettingsModal({
         if (!next) return;
         if (restartingRuntimeUpdate && next.phase === 'ready' && !next.stagedUpdateReady) {
           setRestartingRuntimeUpdate(false);
+          setRuntimeRestartError(null);
           announce(t('settings.update.runtimeRestartSuccess'), { politeness: 'polite' });
         } else if (restartingRuntimeUpdate && next.phase === 'error') {
           setRestartingRuntimeUpdate(false);
-          notifyWarning(
-            t('settings.update.runtimeRestartFailed'),
-            next.error || t('desktop.error.serviceUnavailable'),
-          );
+          const formatted = formatUserError(next.error, {
+            fallbackMessage: t('settings.update.runtimeRestartFailed'),
+            locale,
+            context: 'setup',
+          });
+          setRuntimeRestartError(formatted);
+          notifyWarning(formatted.summary, formatted.hint || undefined);
         }
       });
     }, 1200);
@@ -539,12 +586,14 @@ export function SettingsModal({
     backgroundUpdateStatus,
     fetchBootstrapSnapshot,
     announce,
+    locale,
     notifyWarning,
     t,
   ]);
 
   const handleRestartStagedRuntime = useCallback(async () => {
     setRestartingRuntimeUpdate(true);
+    setRuntimeRestartError(null);
     announce(t('settings.update.runtimeApplying'), { politeness: 'polite' });
     const result = await requestBootstrapStart(
       hubFetch,
@@ -552,17 +601,24 @@ export function SettingsModal({
     );
     if (!result.ok) {
       setRestartingRuntimeUpdate(false);
-      notifyWarning(t('settings.update.runtimeRestartFailed'), result.error);
+      const formatted = formatUserError(result.error, {
+        fallbackMessage: t('settings.update.runtimeRestartFailed'),
+        locale,
+        context: 'setup',
+      });
+      setRuntimeRestartError(formatted);
+      notifyWarning(formatted.summary, formatted.hint || undefined);
       return;
     }
     if (result.bootstrap) {
       setBootstrapSnapshot(result.bootstrap);
       if (result.bootstrap.phase === 'ready' && !result.bootstrap.stagedUpdateReady) {
         setRestartingRuntimeUpdate(false);
+        setRuntimeRestartError(null);
         announce(t('settings.update.runtimeRestartSuccess'), { politeness: 'polite' });
       }
     }
-  }, [announce, notifyWarning, t]);
+  }, [announce, locale, notifyWarning, t]);
 
   useEscapeLayer(
     open && clearBrowserConfirmOpen,
@@ -1205,6 +1261,15 @@ export function SettingsModal({
                                 </Button>
                               </div>
                             ) : null}
+                            {runtimeRestartError ? (
+                              <div className="hi0-macset__row-error" role="alert">
+                                <span>{runtimeRestartError.message}</span>
+                                <TechnicalDetailsDisclosure
+                                  compact
+                                  details={runtimeRestartError.technicalDetail}
+                                />
+                              </div>
+                            ) : null}
                           </div>
                         );
                       })()}
@@ -1554,7 +1619,11 @@ export function SettingsModal({
 
                         {snapshotError ? (
                           <div className="hi0-macset__row-error" role="alert">
-                            {snapshotError}
+                            <span>{snapshotError.message}</span>
+                            <TechnicalDetailsDisclosure
+                              compact
+                              details={snapshotError.technicalDetail}
+                            />
                           </div>
                         ) : null}
 

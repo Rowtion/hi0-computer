@@ -180,12 +180,22 @@ test('Settings and Onboarding views route raw errors and technical identifiers t
     resolve(consoleRoot, 'src/onboarding/Hi0Onboarding.tsx'),
     'utf8',
   );
+  const queueScheduleSrc = readFileSync(
+    resolve(consoleRoot, 'src/native-apps/ManagedQueueScheduleView.tsx'),
+    'utf8',
+  );
+  const settingsModalSrc = readFileSync(
+    resolve(consoleRoot, 'src/settings/SettingsModal.tsx'),
+    'utf8',
+  );
 
   for (const [name, src] of [
     ['UninstallSection.tsx', uninstallSrc],
     ['NetworkSettingsSection.tsx', networkSrc],
     ['ExternalAgentAccessRow.tsx', externalRowSrc],
     ['Hi0Onboarding.tsx', onboardingSrc],
+    ['ManagedQueueScheduleView.tsx', queueScheduleSrc],
+    ['SettingsModal.tsx', settingsModalSrc],
   ] as const) {
     assert.match(src, /\bformatUserError\(/, `${name} should use formatUserError`);
     assert.match(

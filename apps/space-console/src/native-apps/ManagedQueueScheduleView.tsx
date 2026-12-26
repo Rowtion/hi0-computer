@@ -1,7 +1,9 @@
-import { useMemo, useState, type FormEvent } from 'react';
+import { useId, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   ArrowUpRight,
+  Calendar,
   CalendarClock,
+  ChevronRight,
   Clock,
   Lock,
   Pause,
@@ -10,10 +12,39 @@ import {
   Plus,
   RefreshCw,
   Trash2,
+  X,
   XCircle,
 } from 'lucide-react';
-import { Button, IconButton, Input, Select, Textarea, type SelectOption } from '../ui';
-import { useI18n } from '../i18n';
+import {
+  Button,
+  DisclosureButton,
+  IconButton,
+  Input,
+  OverlayDialog,
+  Select,
+  Textarea,
+  ToggleButton,
+  type SelectOption,
+} from '../ui';
+import { useI18n, type MessageKey } from '../i18n';
+import { formatUserError } from '../lib/error-format';
+import { TechnicalDetailsDisclosure } from '../components/TechnicalDetailsDisclosure';
+import { TimezoneCombobox } from './TimezoneCombobox';
+import {
+  WEEKDAY_ORDER,
+  buildCronFromVisual,
+  computeNextCronRuns,
+  formatRecurrenceSummary,
+  formatRunPreviewDateTime,
+  formatScheduleRuleChip,
+  getDefaultTimezone,
+  getShortTimezoneLabel,
+  isValidCronExpression,
+  isValidTimezone,
+  parseCronToVisual,
+  type RecurrenceFrequency,
+  type VisualRecurrenceState,
+} from './schedule-recurrence';
 import type {
   ManagedQueuedTask,
   ManagedScheduleMisfirePolicy,
@@ -75,25 +106,27 @@ interface ManagedQueueScheduleViewProps {
 
 const PRIORITIES: readonly ManagedTaskPriority[] = ['URGENT', 'HIGH', 'MEDIUM', 'LOW'];
 
-const CRON_PRESETS = [
-  { expr: '0 8 * * 1-5', labelKey: 'activity.queue.scheduleForm.presetWeekdays8' },
-  { expr: '0 9 * * *', labelKey: 'activity.queue.scheduleForm.presetDaily9' },
-  { expr: '0 * * * *', labelKey: 'activity.queue.scheduleForm.presetHourly' },
-  { expr: '0 9 * * 1', labelKey: 'activity.queue.scheduleForm.presetMonday9' },
-] as const;
+const FREQUENCIES: readonly { value: RecurrenceFrequency; labelKey: MessageKey }[] = [
+  { value: 'hourly', labelKey: 'activity.queue.scheduleForm.freqHourly' },
+  { value: 'daily', labelKey: 'activity.queue.scheduleForm.freqDaily' },
+  { value: 'weekly', labelKey: 'activity.queue.scheduleForm.freqWeekly' },
+  { value: 'monthly', labelKey: 'activity.queue.scheduleForm.freqMonthly' },
+];
 
-function getDefaultTimezone(): string {
-  try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
-  } catch {
-    return 'UTC';
-  }
-}
+const DEFAULT_VISUAL_RECURRENCE: VisualRecurrenceState = {
+  frequency: 'weekly',
+  minute: 0,
+  time: '08:00',
+  weekdays: [1, 2, 3, 4, 5],
+  dayOfMonth: 1,
+};
+
+const DEFAULT_CRON = buildCronFromVisual(DEFAULT_VISUAL_RECURRENCE);
 
 function toDatetimeLocalValue(ms: number | null | undefined, timezone?: string): string {
   if (!ms || !Number.isFinite(ms)) return '';
   const tz = timezone?.trim();
-  if (tz) {
+  if (tz && isValidTimezone(tz)) {
     try {
       const parts = new Intl.DateTimeFormat('en-CA', {
         timeZone: tz,
@@ -114,7 +147,7 @@ function toDatetimeLocalValue(ms: number | null | undefined, timezone?: string):
         return `${y}-${m}-${d}T${h}:${min}`;
       }
     } catch {
-      // Fall back to browser local timezone below if custom timezone string is incomplete
+      // Fall back to browser local timezone below
     }
   }
   const d = new Date(ms);
@@ -128,6 +161,7 @@ function parseDatetimeLocalValue(raw: string, timezone?: string): number | null 
   const tz = timezone?.trim();
   const match = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/);
   if (tz && match) {
+    if (!isValidTimezone(tz)) return null;
     try {
       const year = Number(match[1]);
       const month = Number(match[2]);
@@ -196,10 +230,15 @@ export function ManagedQueueScheduleView({
   onDeleteSchedule,
   onOpenSession,
 }: ManagedQueueScheduleViewProps) {
-  const { t, tp, formatDate } = useI18n();
+  const { locale, t, tp, formatDate } = useI18n();
+  const drawerTitleId = useId();
+  const advancedPanelId = useId();
+  const drawerContentRef = useRef<HTMLDivElement | null>(null);
+
   const [activeTab, setActiveTab] = useState<'queue' | 'schedules'>('queue');
   const [refreshing, setRefreshing] = useState(false);
-  const [formError, setFormError] = useState<string | null>(null);
+  const [queueFormError, setQueueFormError] = useState<string | null>(null);
+  const [drawerError, setDrawerError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [busyIds, setBusyIds] = useState<Record<string, boolean>>({});
 
@@ -209,15 +248,20 @@ export function ManagedQueueScheduleView({
   const [queuePriority, setQueuePriority] = useState<ManagedTaskPriority>('MEDIUM');
   const [queueRunAt, setQueueRunAt] = useState('');
 
-  // Schedule form state
+  // Schedule drawer state
+  const [scheduleDrawerOpen, setScheduleDrawerOpen] = useState(false);
   const [editingScheduleId, setEditingScheduleId] = useState<string | null>(null);
   const [schedTitle, setSchedTitle] = useState('');
   const [schedPrompt, setSchedPrompt] = useState('');
   const [schedPriority, setSchedPriority] = useState<ManagedTaskPriority>('MEDIUM');
   const [schedType, setSchedType] = useState<ManagedTaskScheduleType>('cron');
   const [schedRunAt, setSchedRunAt] = useState('');
-  const [schedCron, setSchedCron] = useState('0 8 * * 1-5');
+  const [schedCron, setSchedCron] = useState(DEFAULT_CRON);
+  const [visualState, setVisualState] = useState<VisualRecurrenceState>(DEFAULT_VISUAL_RECURRENCE);
+  const [isCustomCron, setIsCustomCron] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [schedTimezone, setSchedTimezone] = useState(() => getDefaultTimezone());
+  const [timezoneTouched, setTimezoneTouched] = useState(false);
   const [schedMisfire, setSchedMisfire] = useState<ManagedScheduleMisfirePolicy>('coalesce');
 
   const priorityOptions = useMemo<SelectOption[]>(
@@ -241,6 +285,26 @@ export function ManagedQueueScheduleView({
     [t],
   );
 
+  const hourlyMinuteOptions = useMemo<SelectOption[]>(() => {
+    const standard = [0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55];
+    const set = new Set<number>(standard);
+    if (visualState.minute >= 0 && visualState.minute <= 59) {
+      set.add(visualState.minute);
+    }
+    return Array.from(set)
+      .sort((a, b) => a - b)
+      .map((m) => ({ value: String(m), label: `:${String(m).padStart(2, '0')}` }));
+  }, [visualState.minute]);
+
+  const dayOfMonthOptions = useMemo<SelectOption[]>(
+    () =>
+      Array.from({ length: 31 }, (_, i) => {
+        const day = i + 1;
+        return { value: String(day), label: String(day) };
+      }),
+    [],
+  );
+
   const activeQueueCount = useMemo(
     () =>
       queuedTasks.filter(
@@ -254,6 +318,32 @@ export function ManagedQueueScheduleView({
     () => schedules.filter((item) => item.status === 'active' || item.status === 'paused').length,
     [schedules],
   );
+
+  const formattedLastError = useMemo(() => {
+    if (!lastError) return null;
+    return formatUserError(lastError, {
+      locale,
+      fallbackMessage: t('activity.queue.errorFallback'),
+    });
+  }, [lastError, locale, t]);
+
+  const timezoneValid = useMemo(() => isValidTimezone(schedTimezone), [schedTimezone]);
+  const timezoneInlineError =
+    timezoneTouched && !timezoneValid ? t('activity.queue.validationTimezone') : null;
+
+  const cronValid = useMemo(() => isValidCronExpression(schedCron), [schedCron]);
+
+  const upcomingRuns = useMemo(() => {
+    if (!scheduleDrawerOpen || schedType !== 'cron') return [];
+    if (!cronValid || !timezoneValid) return [];
+    return computeNextCronRuns(schedCron, schedTimezone, 3);
+  }, [scheduleDrawerOpen, schedType, cronValid, timezoneValid, schedCron, schedTimezone]);
+
+  const previewSummary = useMemo(() => {
+    const base = formatRecurrenceSummary(schedCron, locale, t);
+    const tzShort = timezoneValid ? getShortTimezoneLabel(schedTimezone) : '';
+    return tzShort ? `${base} (${tzShort})` : base;
+  }, [schedCron, locale, t, timezoneValid, schedTimezone]);
 
   const runWithBusy = async (id: string, fn: () => Promise<unknown>) => {
     setBusyIds((prev) => ({ ...prev, [id]: true }));
@@ -279,15 +369,15 @@ export function ManagedQueueScheduleView({
 
   const handleEnqueueSubmit = async (ev: FormEvent) => {
     ev.preventDefault();
-    setFormError(null);
+    setQueueFormError(null);
     const prompt = queuePrompt.trim();
     if (!prompt) {
-      setFormError(t('activity.queue.validationPrompt'));
+      setQueueFormError(t('activity.queue.validationPrompt'));
       return;
     }
     const scheduledFor = queueRunAt.trim() ? parseDatetimeLocalValue(queueRunAt) : null;
     if (queueRunAt.trim() && scheduledFor === null) {
-      setFormError(t('activity.queue.validationRunAt'));
+      setQueueFormError(t('activity.queue.validationRunAt'));
       return;
     }
     setSubmitting(true);
@@ -316,38 +406,108 @@ export function ManagedQueueScheduleView({
     setSchedPriority('MEDIUM');
     setSchedType('cron');
     setSchedRunAt('');
-    setSchedCron('0 8 * * 1-5');
+    setVisualState(DEFAULT_VISUAL_RECURRENCE);
+    setSchedCron(DEFAULT_CRON);
+    setIsCustomCron(false);
+    setAdvancedOpen(false);
     setSchedTimezone(getDefaultTimezone());
+    setTimezoneTouched(false);
     setSchedMisfire('coalesce');
-    setFormError(null);
+    setDrawerError(null);
+  };
+
+  const closeScheduleDrawer = () => {
+    setScheduleDrawerOpen(false);
+    resetScheduleForm();
+  };
+
+  const openNewScheduleDrawer = () => {
+    resetScheduleForm();
+    setActiveTab('schedules');
+    setScheduleDrawerOpen(true);
   };
 
   const startEditSchedule = (sched: ManagedTaskSchedule) => {
-    setActiveTab('schedules');
+    const tz = sched.timezone || getDefaultTimezone();
+    const expr = sched.cronExpression || DEFAULT_CRON;
+    const parsedVisual = parseCronToVisual(expr);
     setEditingScheduleId(sched.id);
     setSchedTitle(sched.title);
     setSchedPrompt(sched.prompt);
     setSchedPriority(sched.priority);
     setSchedType(sched.scheduleType);
-    setSchedRunAt(toDatetimeLocalValue(sched.scheduledFor, sched.timezone || getDefaultTimezone()));
-    setSchedCron(sched.cronExpression || '0 8 * * 1-5');
-    setSchedTimezone(sched.timezone || getDefaultTimezone());
+    setSchedRunAt(toDatetimeLocalValue(sched.scheduledFor, tz));
+    setSchedCron(expr);
+    if (parsedVisual) {
+      setVisualState(parsedVisual);
+      setIsCustomCron(false);
+      setAdvancedOpen(false);
+    } else {
+      setVisualState(DEFAULT_VISUAL_RECURRENCE);
+      setIsCustomCron(true);
+      setAdvancedOpen(true);
+    }
+    setSchedTimezone(tz);
+    setTimezoneTouched(false);
     setSchedMisfire(sched.misfirePolicy);
-    setFormError(null);
+    setDrawerError(null);
+    setScheduleDrawerOpen(true);
+  };
+
+  const updateVisualRecurrence = (next: VisualRecurrenceState) => {
+    setVisualState(next);
+    setIsCustomCron(false);
+    setSchedCron(buildCronFromVisual(next));
+  };
+
+  const handleToggleWeekday = (day: number) => {
+    const exists = visualState.weekdays.includes(day);
+    let nextDays: number[];
+    if (exists) {
+      if (visualState.weekdays.length <= 1) return;
+      nextDays = visualState.weekdays.filter((d) => d !== day);
+    } else {
+      nextDays = [...visualState.weekdays, day].sort((a, b) => a - b);
+    }
+    updateVisualRecurrence({
+      ...visualState,
+      frequency: 'weekly',
+      weekdays: nextDays,
+    });
+  };
+
+  const handleAdvancedCronChange = (raw: string) => {
+    setSchedCron(raw);
+    const parsed = parseCronToVisual(raw);
+    if (parsed) {
+      setVisualState(parsed);
+      setIsCustomCron(false);
+    } else {
+      setIsCustomCron(true);
+    }
   };
 
   const handleScheduleSubmit = async (ev: FormEvent) => {
     ev.preventDefault();
-    setFormError(null);
+    setDrawerError(null);
+    setTimezoneTouched(true);
+
     const prompt = schedPrompt.trim();
     if (!prompt) {
-      setFormError(t('activity.queue.validationPrompt'));
+      setDrawerError(t('activity.queue.validationPrompt'));
       return;
     }
+
+    const tz = schedTimezone.trim();
+    if (!isValidTimezone(tz)) {
+      setDrawerError(t('activity.queue.validationTimezone'));
+      return;
+    }
+
     if (schedType === 'once') {
-      const scheduledFor = parseDatetimeLocalValue(schedRunAt, schedTimezone.trim() || 'UTC');
+      const scheduledFor = parseDatetimeLocalValue(schedRunAt, tz);
       if (scheduledFor === null) {
-        setFormError(t('activity.queue.validationRunAt'));
+        setDrawerError(t('activity.queue.validationRunAt'));
         return;
       }
       setSubmitting(true);
@@ -360,7 +520,7 @@ export function ManagedQueueScheduleView({
               scheduleType: 'once',
               scheduledFor,
               cronExpression: null,
-              timezone: schedTimezone.trim() || 'UTC',
+              timezone: tz,
               misfirePolicy: schedMisfire,
             })
           : await onCreateSchedule({
@@ -369,10 +529,12 @@ export function ManagedQueueScheduleView({
               priority: schedPriority,
               scheduleType: 'once',
               scheduledFor,
-              timezone: schedTimezone.trim() || 'UTC',
+              timezone: tz,
               misfirePolicy: schedMisfire,
             });
-        if (res) resetScheduleForm();
+        if (res) {
+          closeScheduleDrawer();
+        }
       } finally {
         setSubmitting(false);
       }
@@ -380,10 +542,11 @@ export function ManagedQueueScheduleView({
     }
 
     const cronExpr = schedCron.trim();
-    if (!cronExpr) {
-      setFormError(t('activity.queue.validationCron'));
+    if (!cronExpr || !isValidCronExpression(cronExpr)) {
+      setDrawerError(t('activity.queue.validationCron'));
       return;
     }
+
     setSubmitting(true);
     try {
       const res = editingScheduleId
@@ -394,7 +557,7 @@ export function ManagedQueueScheduleView({
             scheduleType: 'cron',
             scheduledFor: null,
             cronExpression: cronExpr,
-            timezone: schedTimezone.trim() || 'UTC',
+            timezone: tz,
             misfirePolicy: schedMisfire,
           })
         : await onCreateSchedule({
@@ -403,16 +566,16 @@ export function ManagedQueueScheduleView({
             priority: schedPriority,
             scheduleType: 'cron',
             cronExpression: cronExpr,
-            timezone: schedTimezone.trim() || 'UTC',
+            timezone: tz,
             misfirePolicy: schedMisfire,
           });
-      if (res) resetScheduleForm();
+      if (res) {
+        closeScheduleDrawer();
+      }
     } finally {
       setSubmitting(false);
     }
   };
-
-  const activeError = formError || lastError;
 
   return (
     <div className="hi0-qs-view">
@@ -433,7 +596,7 @@ export function ManagedQueueScheduleView({
               data-active={activeTab === 'queue' ? 'true' : 'false'}
               onClick={() => {
                 setActiveTab('queue');
-                setFormError(null);
+                setQueueFormError(null);
               }}
             >
               <Clock size={13.5} aria-hidden="true" />
@@ -452,7 +615,7 @@ export function ManagedQueueScheduleView({
               data-active={activeTab === 'schedules' ? 'true' : 'false'}
               onClick={() => {
                 setActiveTab('schedules');
-                setFormError(null);
+                setQueueFormError(null);
               }}
             >
               <CalendarClock size={13.5} aria-hidden="true" />
@@ -479,6 +642,18 @@ export function ManagedQueueScheduleView({
               aria-hidden="true"
             />
           </IconButton>
+
+          <Button
+            type="button"
+            variant="primary"
+            size="sm"
+            className="hi0-qs-btn hi0-qs-btn--primary"
+            data-testid="new-schedule-btn"
+            onClick={openNewScheduleDrawer}
+          >
+            <Plus size={14} aria-hidden="true" />
+            <span>{t('activity.queue.newScheduleAction')}</span>
+          </Button>
         </div>
       </header>
 
@@ -489,10 +664,24 @@ export function ManagedQueueScheduleView({
         </div>
       ) : null}
 
-      {activeError ? (
+      {queueFormError ? (
         <div className="hi0-qs-banner hi0-qs-banner--error" role="alert">
-          <XCircle size={14} aria-hidden="true" />
-          <span>{activeError}</span>
+          <XCircle size={14} className="hi0-qs-banner__icon" aria-hidden="true" />
+          <div className="hi0-qs-banner__content">
+            <span>{queueFormError}</span>
+          </div>
+        </div>
+      ) : formattedLastError ? (
+        <div
+          className="hi0-qs-banner hi0-qs-banner--error"
+          role="alert"
+          data-testid="queue-error-banner"
+        >
+          <XCircle size={14} className="hi0-qs-banner__icon" aria-hidden="true" />
+          <div className="hi0-qs-banner__content">
+            <span>{formattedLastError.message}</span>
+            <TechnicalDetailsDisclosure compact details={formattedLastError.technicalDetail} />
+          </div>
         </div>
       ) : null}
 
@@ -579,6 +768,12 @@ export function ManagedQueueScheduleView({
                 const canReprioritize = task.status === 'queued' || task.status === 'paused';
                 const canCancel = task.status === 'queued' || task.status === 'paused';
                 const canDelete = task.status !== 'running';
+                const formattedTaskError = task.error
+                  ? formatUserError(task.error, {
+                      locale,
+                      fallbackMessage: t('activity.queue.taskErrorFallback'),
+                    })
+                  : null;
 
                 return (
                   <article
@@ -709,6 +904,16 @@ export function ManagedQueueScheduleView({
                       <p className="hi0-qs-card__prompt">{task.prompt}</p>
                     ) : null}
 
+                    {formattedTaskError ? (
+                      <div className="hi0-qs-card__error-box" role="alert">
+                        <span className="hi0-qs-card__error">{formattedTaskError.message}</span>
+                        <TechnicalDetailsDisclosure
+                          compact
+                          details={formattedTaskError.technicalDetail}
+                        />
+                      </div>
+                    ) : null}
+
                     <div className="hi0-qs-card__meta">
                       <span>
                         {t('activity.queue.queuedAt', {
@@ -722,7 +927,6 @@ export function ManagedQueueScheduleView({
                           })}
                         </span>
                       ) : null}
-                      {task.error ? <span className="hi0-qs-card__error">{task.error}</span> : null}
                     </div>
                   </article>
                 );
@@ -732,156 +936,6 @@ export function ManagedQueueScheduleView({
         </div>
       ) : (
         <div className="hi0-qs-body">
-          <form className="hi0-qs-form" onSubmit={(ev) => void handleScheduleSubmit(ev)}>
-            <div className="hi0-qs-form__head">
-              <span className="hi0-qs-form__title">
-                {editingScheduleId
-                  ? t('activity.queue.scheduleForm.editTitle')
-                  : t('activity.queue.scheduleForm.newTitle')}
-              </span>
-              {editingScheduleId ? (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  className="hi0-qs-btn"
-                  onClick={resetScheduleForm}
-                >
-                  {t('activity.queue.scheduleForm.cancelEdit')}
-                </Button>
-              ) : null}
-            </div>
-
-            <div className="hi0-qs-form__grid">
-              <div className="hi0-qs-field hi0-qs-field--wide">
-                <Textarea
-                  label={t('activity.queue.form.promptLabel')}
-                  className="hi0-qs-textarea"
-                  rows={2}
-                  value={schedPrompt}
-                  onChange={(ev) => setSchedPrompt(ev.target.value)}
-                  placeholder={t('activity.queue.form.promptPlaceholder')}
-                  required
-                />
-              </div>
-
-              <div className="hi0-qs-field">
-                <Input
-                  label={t('activity.queue.form.titleLabel')}
-                  type="text"
-                  className="hi0-qs-input"
-                  value={schedTitle}
-                  onChange={(ev) => setSchedTitle(ev.target.value)}
-                  placeholder={t('activity.queue.form.titlePlaceholder')}
-                />
-              </div>
-
-              <div className="hi0-qs-field">
-                <Select
-                  label={t('activity.queue.form.priorityLabel')}
-                  className="hi0-qs-select"
-                  size="sm"
-                  value={schedPriority}
-                  options={priorityOptions}
-                  onValueChange={(val) => setSchedPriority(val as ManagedTaskPriority)}
-                />
-              </div>
-
-              <div className="hi0-qs-field">
-                <Select
-                  label={t('activity.queue.scheduleForm.typeLabel')}
-                  className="hi0-qs-select"
-                  size="sm"
-                  value={schedType}
-                  options={scheduleTypeOptions}
-                  onValueChange={(val) => setSchedType(val as ManagedTaskScheduleType)}
-                />
-              </div>
-
-              {schedType === 'cron' ? (
-                <div className="hi0-qs-field hi0-qs-field--wide">
-                  <Input
-                    label={t('activity.queue.scheduleForm.cronLabel')}
-                    type="text"
-                    className="hi0-qs-input hi0-qs-input--mono"
-                    value={schedCron}
-                    onChange={(ev) => setSchedCron(ev.target.value)}
-                    placeholder={t('activity.queue.scheduleForm.cronPlaceholder')}
-                    required
-                  />
-                  <div className="hi0-qs-presets">
-                    {CRON_PRESETS.map((preset) => (
-                      <Button
-                        key={preset.expr}
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        className="hi0-qs-preset-chip"
-                        data-active={schedCron.trim() === preset.expr ? 'true' : 'false'}
-                        onClick={() => setSchedCron(preset.expr)}
-                      >
-                        {t(preset.labelKey)}
-                      </Button>
-                    ))}
-                  </div>
-                </div>
-              ) : (
-                <div className="hi0-qs-field">
-                  <Input
-                    label={t('activity.queue.form.runAfterLabel')}
-                    type="datetime-local"
-                    className="hi0-qs-input"
-                    value={schedRunAt}
-                    onChange={(ev) => setSchedRunAt(ev.target.value)}
-                    required
-                  />
-                </div>
-              )}
-
-              <div className="hi0-qs-field">
-                <Input
-                  label={t('activity.queue.scheduleForm.timezoneLabel')}
-                  type="text"
-                  className="hi0-qs-input hi0-qs-input--mono"
-                  value={schedTimezone}
-                  onChange={(ev) => setSchedTimezone(ev.target.value)}
-                />
-              </div>
-
-              <div className="hi0-qs-field">
-                <Select
-                  label={t('activity.queue.scheduleForm.misfireLabel')}
-                  className="hi0-qs-select"
-                  size="sm"
-                  value={schedMisfire}
-                  options={misfirePolicyOptions}
-                  onValueChange={(val) =>
-                    setSchedMisfire(val as ManagedScheduleMisfirePolicy)
-                  }
-                />
-              </div>
-            </div>
-
-            <div className="hi0-qs-form__footer">
-              <Button
-                type="submit"
-                variant="primary"
-                size="sm"
-                className="hi0-qs-btn hi0-qs-btn--primary"
-                disabled={submitting}
-              >
-                <CalendarClock size={14} aria-hidden="true" />
-                <span>
-                  {submitting
-                    ? t('activity.queue.form.submitting')
-                    : editingScheduleId
-                      ? t('activity.queue.scheduleForm.saveAction')
-                      : t('activity.queue.scheduleForm.createAction')}
-                </span>
-              </Button>
-            </div>
-          </form>
-
           {schedules.length === 0 ? (
             <div className="hi0-qs-empty">
               <p className="hi0-qs-empty__title">{t('activity.queue.schedulesEmpty')}</p>
@@ -894,6 +948,13 @@ export function ManagedQueueScheduleView({
                 const canPause = sched.status === 'active';
                 const canResume = sched.status === 'paused';
                 const canCancel = sched.status === 'active' || sched.status === 'paused';
+                const ruleSummary = formatScheduleRuleChip(
+                  sched.scheduleType,
+                  sched.cronExpression,
+                  sched.timezone,
+                  locale,
+                  t,
+                );
 
                 return (
                   <article
@@ -911,9 +972,8 @@ export function ManagedQueueScheduleView({
                           {t(`activity.queue.scheduleStatus.${sched.status}`)}
                         </span>
                         <span className="hi0-qs-rule-chip">
-                          {sched.scheduleType === 'cron'
-                            ? `${sched.cronExpression ?? ''} · ${sched.timezone}`
-                            : `${t('activity.queue.scheduleForm.typeOnce')} · ${sched.timezone}`}
+                          <Calendar size={12} aria-hidden="true" />
+                          <span>{ruleSummary}</span>
                         </span>
                       </div>
 
@@ -1030,6 +1090,425 @@ export function ManagedQueueScheduleView({
           )}
         </div>
       )}
+
+      <OverlayDialog
+        open={scheduleDrawerOpen}
+        onOpenChange={(next) => {
+          if (!next) closeScheduleDrawer();
+        }}
+        aria-labelledby={drawerTitleId}
+        onOpenAutoFocus={(ev) => {
+          ev.preventDefault();
+          const firstField =
+            drawerContentRef.current?.querySelector<HTMLElement>('textarea') ??
+            drawerContentRef.current?.querySelector<HTMLElement>('input, button');
+          firstField?.focus({ preventScroll: true });
+        }}
+        asChild
+      >
+        <div
+          className="hi0-qs-drawer-backdrop arc-ui"
+          onMouseDown={(ev) => {
+            if (ev.target === ev.currentTarget) {
+              closeScheduleDrawer();
+            }
+          }}
+        >
+          <div
+            ref={drawerContentRef}
+            className="hi0-qs-drawer"
+            data-testid="schedule-drawer"
+          >
+            <div className="hi0-qs-drawer__header">
+              <h2 id={drawerTitleId} className="hi0-qs-drawer__title">
+                {editingScheduleId
+                  ? t('activity.queue.scheduleForm.editTitle')
+                  : t('activity.queue.scheduleForm.newTitle')}
+              </h2>
+              <IconButton
+                type="button"
+                variant="ghost"
+                size="sm"
+                aria-label={t('activity.queue.scheduleForm.closeDrawer')}
+                onClick={closeScheduleDrawer}
+              >
+                <X size={16} aria-hidden="true" />
+              </IconButton>
+            </div>
+
+            <form
+              className="hi0-qs-drawer__form"
+              onSubmit={(ev) => void handleScheduleSubmit(ev)}
+            >
+              <div className="hi0-qs-drawer__body">
+                {drawerError ? (
+                  <div className="hi0-qs-banner hi0-qs-banner--error" role="alert">
+                    <XCircle size={14} className="hi0-qs-banner__icon" aria-hidden="true" />
+                    <div className="hi0-qs-banner__content">
+                      <span>{drawerError}</span>
+                    </div>
+                  </div>
+                ) : null}
+
+                <div className="hi0-qs-field">
+                  <Textarea
+                    label={t('activity.queue.form.promptLabel')}
+                    className="hi0-qs-textarea"
+                    rows={3}
+                    value={schedPrompt}
+                    onChange={(ev) => setSchedPrompt(ev.target.value)}
+                    placeholder={t('activity.queue.form.promptPlaceholder')}
+                    required
+                  />
+                </div>
+
+                <div className="hi0-qs-drawer__row hi0-qs-drawer__row--title-priority">
+                  <div className="hi0-qs-field">
+                    <Input
+                      label={t('activity.queue.form.titleLabel')}
+                      type="text"
+                      className="hi0-qs-input"
+                      value={schedTitle}
+                      onChange={(ev) => setSchedTitle(ev.target.value)}
+                      placeholder={t('activity.queue.form.titlePlaceholder')}
+                    />
+                  </div>
+
+                  <div className="hi0-qs-field">
+                    <Select
+                      label={t('activity.queue.form.priorityLabel')}
+                      className="hi0-qs-select"
+                      size="sm"
+                      value={schedPriority}
+                      options={priorityOptions}
+                      onValueChange={(val) => setSchedPriority(val as ManagedTaskPriority)}
+                    />
+                  </div>
+                </div>
+
+                <div className="hi0-qs-field">
+                  <Select
+                    label={t('activity.queue.scheduleForm.typeLabel')}
+                    className="hi0-qs-select"
+                    size="sm"
+                    value={schedType}
+                    options={scheduleTypeOptions}
+                    onValueChange={(val) => setSchedType(val as ManagedTaskScheduleType)}
+                  />
+                </div>
+
+                {schedType === 'cron' ? (
+                  <>
+                    <div className="hi0-qs-field">
+                      <span className="hi0-qs-field__label">
+                        {t('activity.queue.scheduleForm.repeatLabel')}
+                      </span>
+                      <div
+                        className="hi0-qs-freq-group"
+                        role="group"
+                        aria-label={t('activity.queue.scheduleForm.repeatLabel')}
+                      >
+                        {FREQUENCIES.map((freq) => {
+                          const active = !isCustomCron && visualState.frequency === freq.value;
+                          return (
+                            <ToggleButton
+                              key={freq.value}
+                              pressed={active}
+                              className="hi0-qs-freq-btn"
+                              data-active={active ? 'true' : 'false'}
+                              onClick={() =>
+                                updateVisualRecurrence({
+                                  ...visualState,
+                                  frequency: freq.value,
+                                })
+                              }
+                            >
+                              {t(freq.labelKey)}
+                            </ToggleButton>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {!isCustomCron && visualState.frequency === 'hourly' ? (
+                      <div className="hi0-qs-field">
+                        <Select
+                          label={t('activity.queue.scheduleForm.minuteLabel')}
+                          className="hi0-qs-select"
+                          size="sm"
+                          value={String(visualState.minute)}
+                          options={hourlyMinuteOptions}
+                          onValueChange={(val) =>
+                            updateVisualRecurrence({
+                              ...visualState,
+                              frequency: 'hourly',
+                              minute: Number(val),
+                            })
+                          }
+                        />
+                      </div>
+                    ) : null}
+
+                    {!isCustomCron && visualState.frequency === 'daily' ? (
+                      <div className="hi0-qs-field">
+                        <Input
+                          label={t('activity.queue.scheduleForm.timeLabel')}
+                          type="time"
+                          className="hi0-qs-input tabular-nums"
+                          value={visualState.time}
+                          onChange={(ev) =>
+                            updateVisualRecurrence({
+                              ...visualState,
+                              frequency: 'daily',
+                              time: ev.target.value || '08:00',
+                            })
+                          }
+                        />
+                      </div>
+                    ) : null}
+
+                    {!isCustomCron && visualState.frequency === 'weekly' ? (
+                      <div className="hi0-qs-drawer__row hi0-qs-drawer__row--days-time">
+                        <div className="hi0-qs-field">
+                          <span className="hi0-qs-field__label">
+                            {t('activity.queue.scheduleForm.daysLabel')}
+                          </span>
+                          <div
+                            className="hi0-qs-weekdays"
+                            role="group"
+                            aria-label={t('activity.queue.scheduleForm.daysLabel')}
+                          >
+                            {WEEKDAY_ORDER.map((day) => {
+                              const active = visualState.weekdays.includes(day);
+                              return (
+                                <ToggleButton
+                                  key={day}
+                                  pressed={active}
+                                  className="hi0-qs-weekday-pill"
+                                  data-active={active ? 'true' : 'false'}
+                                  aria-label={t(
+                                    `activity.queue.weekday.long.${day}` as MessageKey,
+                                  )}
+                                  onClick={() => handleToggleWeekday(day)}
+                                >
+                                  {t(`activity.queue.weekday.letter.${day}` as MessageKey)}
+                                </ToggleButton>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        <div className="hi0-qs-field hi0-qs-field--time">
+                          <Input
+                            label={t('activity.queue.scheduleForm.timeLabel')}
+                            type="time"
+                            className="hi0-qs-input tabular-nums"
+                            value={visualState.time}
+                            onChange={(ev) =>
+                              updateVisualRecurrence({
+                                ...visualState,
+                                frequency: 'weekly',
+                                time: ev.target.value || '08:00',
+                              })
+                            }
+                          />
+                        </div>
+                      </div>
+                    ) : null}
+
+                    {!isCustomCron && visualState.frequency === 'monthly' ? (
+                      <div className="hi0-qs-drawer__row hi0-qs-drawer__row--equal">
+                        <div className="hi0-qs-field">
+                          <Select
+                            label={t('activity.queue.scheduleForm.dayOfMonthLabel')}
+                            className="hi0-qs-select"
+                            size="sm"
+                            value={String(visualState.dayOfMonth)}
+                            options={dayOfMonthOptions}
+                            onValueChange={(val) =>
+                              updateVisualRecurrence({
+                                ...visualState,
+                                frequency: 'monthly',
+                                dayOfMonth: Number(val),
+                              })
+                            }
+                          />
+                        </div>
+                        <div className="hi0-qs-field">
+                          <Input
+                            label={t('activity.queue.scheduleForm.timeLabel')}
+                            type="time"
+                            className="hi0-qs-input tabular-nums"
+                            value={visualState.time}
+                            onChange={(ev) =>
+                              updateVisualRecurrence({
+                                ...visualState,
+                                frequency: 'monthly',
+                                time: ev.target.value || '08:00',
+                              })
+                            }
+                          />
+                        </div>
+                      </div>
+                    ) : null}
+
+                    <TimezoneCombobox
+                      label={t('activity.queue.scheduleForm.timezoneLabel')}
+                      value={schedTimezone}
+                      error={timezoneInlineError}
+                      onChange={(nextTz) => {
+                        setSchedTimezone(nextTz);
+                        setTimezoneTouched(true);
+                      }}
+                    />
+
+                    <div className="hi0-qs-preview" data-testid="upcoming-runs-preview">
+                      <div className="hi0-qs-preview__head">
+                        <span className="hi0-qs-preview__title">
+                          {t('activity.queue.scheduleForm.upcomingRunsTitle')}
+                        </span>
+                        <span className="hi0-qs-preview__summary">{previewSummary}</span>
+                      </div>
+                      {upcomingRuns.length > 0 ? (
+                        <ul className="hi0-qs-preview__list tabular-nums">
+                          {upcomingRuns.map((ts) => (
+                            <li key={ts} className="hi0-qs-preview__item">
+                              <span className="hi0-qs-preview__dot" aria-hidden="true" />
+                              <span>{formatRunPreviewDateTime(ts, schedTimezone, locale)}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      ) : (
+                        <p className="hi0-qs-preview__empty">
+                          {t('activity.queue.scheduleForm.upcomingRunsUnavailable')}
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="hi0-qs-field">
+                      <Select
+                        label={t('activity.queue.scheduleForm.misfireLabel')}
+                        className="hi0-qs-select"
+                        size="sm"
+                        value={schedMisfire}
+                        options={misfirePolicyOptions}
+                        onValueChange={(val) =>
+                          setSchedMisfire(val as ManagedScheduleMisfirePolicy)
+                        }
+                      />
+                    </div>
+
+                    <div className="hi0-qs-advanced">
+                      <DisclosureButton
+                        expanded={advancedOpen}
+                        controlsId={advancedPanelId}
+                        aria-label={t('activity.queue.scheduleForm.advancedToggle')}
+                        className="hi0-qs-advanced__toggle"
+                        onClick={() => setAdvancedOpen((prev) => !prev)}
+                      >
+                        <ChevronRight
+                          size={14}
+                          className="hi0-qs-advanced__chevron"
+                          data-open={advancedOpen ? 'true' : 'false'}
+                          aria-hidden="true"
+                        />
+                        <span>{t('activity.queue.scheduleForm.advancedToggle')}</span>
+                      </DisclosureButton>
+
+                      {advancedOpen ? (
+                        <div id={advancedPanelId} className="hi0-qs-advanced__panel">
+                          {isCustomCron ? (
+                            <p className="hi0-qs-advanced__notice">
+                              {t('activity.queue.scheduleForm.advancedCustomNotice')}
+                            </p>
+                          ) : null}
+                          <Input
+                            label={t('activity.queue.scheduleForm.cronLabel')}
+                            type="text"
+                            className="hi0-qs-input hi0-qs-input--mono tabular-nums"
+                            value={schedCron}
+                            onChange={(ev) => handleAdvancedCronChange(ev.target.value)}
+                            placeholder={t('activity.queue.scheduleForm.cronPlaceholder')}
+                          />
+                          {!cronValid ? (
+                            <p className="hi0-qs-field__error" role="alert">
+                              {t('activity.queue.validationCron')}
+                            </p>
+                          ) : null}
+                        </div>
+                      ) : null}
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="hi0-qs-field">
+                      <Input
+                        label={t('activity.queue.form.runAfterLabel')}
+                        type="datetime-local"
+                        className="hi0-qs-input"
+                        value={schedRunAt}
+                        onChange={(ev) => setSchedRunAt(ev.target.value)}
+                        required
+                      />
+                    </div>
+
+                    <TimezoneCombobox
+                      label={t('activity.queue.scheduleForm.timezoneLabel')}
+                      value={schedTimezone}
+                      error={timezoneInlineError}
+                      onChange={(nextTz) => {
+                        setSchedTimezone(nextTz);
+                        setTimezoneTouched(true);
+                      }}
+                    />
+
+                    <div className="hi0-qs-field">
+                      <Select
+                        label={t('activity.queue.scheduleForm.misfireLabel')}
+                        className="hi0-qs-select"
+                        size="sm"
+                        value={schedMisfire}
+                        options={misfirePolicyOptions}
+                        onValueChange={(val) =>
+                          setSchedMisfire(val as ManagedScheduleMisfirePolicy)
+                        }
+                      />
+                    </div>
+                  </>
+                )}
+              </div>
+
+              <div className="hi0-qs-drawer__footer">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="hi0-qs-btn"
+                  onClick={closeScheduleDrawer}
+                >
+                  {t('activity.queue.scheduleForm.cancelEdit')}
+                </Button>
+                <Button
+                  type="submit"
+                  variant="primary"
+                  size="sm"
+                  className="hi0-qs-btn hi0-qs-btn--primary"
+                  disabled={submitting}
+                >
+                  <CalendarClock size={14} aria-hidden="true" />
+                  <span>
+                    {submitting
+                      ? t('activity.queue.form.submitting')
+                      : editingScheduleId
+                        ? t('activity.queue.scheduleForm.saveAction')
+                        : t('activity.queue.scheduleForm.createAction')}
+                  </span>
+                </Button>
+              </div>
+            </form>
+          </div>
+        </div>
+      </OverlayDialog>
     </div>
   );
 }
