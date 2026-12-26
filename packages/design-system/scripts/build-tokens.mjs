@@ -77,6 +77,13 @@ function renderThemeVars(t, mode) {
     `  --hi0-icon-neutral: ${t.icon.neutral};`,
     `  --hi0-icon-terminal: ${t.icon.terminal};`,
     `  --hi0-icon-fill-opacity: ${t.icon.fillOpacity};`,
+    ...(t.matte
+      ? [
+          `  /* Transparency Matte Backdrop Tokens (${mode}) */`,
+          `  --hi0-matte-base: ${t.matte.base};`,
+          `  --hi0-matte-check: ${t.matte.check};`,
+        ]
+      : []),
     ...(t.handoff
       ? [
           `  /* Warning Handoff & Approval Banner Tokens (${mode}) */`,

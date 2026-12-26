@@ -508,3 +508,14 @@ export function Demo({ appsLabel, launchpadLabel }: { appsLabel: string; launchp
     `Expected 2 A11Y LABEL IN NAME violations, got ${labelViolations.length}: ${JSON.stringify(labelViolations)}`,
   );
 });
+
+test('tokens.json defines dark transparency matte tokens and build-tokens.mjs emits them for dark selectors', async () => {
+  const { compileTokensTargets } = await import('../scripts/build-tokens.mjs');
+  const tokens = JSON.parse(readFileSync(resolve(pkgRoot, 'tokens.json'), 'utf8'));
+  assert.equal(tokens.themes.dark.matte?.base, '#F3F5F8');
+  assert.equal(tokens.themes.dark.matte?.check, '#E7EBF0');
+
+  const compiledCss = compileTokensTargets()['apps/space-console/src/styles/generated-tokens.css'];
+  assert.match(compiledCss, /--hi0-matte-base:\s*#F3F5F8;/);
+  assert.match(compiledCss, /--hi0-matte-check:\s*#E7EBF0;/);
+});

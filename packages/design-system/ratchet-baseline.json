@@ -87,7 +87,7 @@
       "pixelRadii": 4
     },
     "apps/space-console/src/components/space-quick-look.css": {
-      "hardcodedColors": 94,
+      "hardcodedColors": 88,
       "pixelRadii": 11
     },
     "apps/space-console/src/components/stage-live-stream.css": {
