@@ -73,10 +73,6 @@ function renderThemeVars(t, mode) {
     `  --hi0-shadow-resting: ${t.shadow.resting};`,
     `  --hi0-shadow-raised: ${t.shadow.raised};`,
     `  --hi0-shadow-float: ${t.shadow.float};`,
-    `  /* Switch 2 Borderless Minimalist Icon System (Zero Base Plate) */`,
-    `  --hi0-icon-neutral: ${t.icon.neutral};`,
-    `  --hi0-icon-terminal: ${t.icon.terminal};`,
-    `  --hi0-icon-fill-opacity: ${t.icon.fillOpacity};`,
     ...(t.handoff
       ? [
           `  /* Warning Handoff & Approval Banner Tokens (${mode}) */`,
@@ -217,14 +213,9 @@ function buildConsoleTokensCss() {
   --text-control: ${typography.scale.control};
   --text-small: ${typography.scale.small};
   --text-body: ${typography.scale.body};
-  --text-title: ${typography.scale.title};
-  --text-section: ${typography.scale.section};
-  --text-display: ${typography.scale.display};
 
-  --leading-tight: ${typography.leading.tight};
   --leading-ui: ${typography.leading.ui};
   --leading-body: ${typography.leading.body};
-  --leading-reading: ${typography.leading.reading};
 
   --space-1: ${space['1']};
   --space-2: ${space['2']};
@@ -253,18 +244,12 @@ function buildConsoleTokensCss() {
   --control-height-lg: ${control.height.lg};
 
   --hi0-titlebar-h: ${layout.titlebarHeight};
-  --hi0-toolbar-h: ${layout.toolbarHeight};
-  --hi0-sidebar-w: ${layout.sidebarWidth};
 
   --duration-fast: ${motion.durationFast};
-  --duration-normal: ${motion.durationNormal};
-  --duration-slow: ${motion.durationSlow};
   --ease-standard: ${motion.easeStandard};
-  --ease-out: ${motion.easeOut};
   --ease-spring: ${motion.easeSpring};
 
   --hi0-iridescent: ${signature.iridescentGradient};
-  --hi0-glass-blur: ${signature.glassBlur};
 
   --hi0-focus-ring-width: ${focus.ringWidth};
   --hi0-focus-ring-offset: ${focus.ringOffset};
