@@ -1,3 +1,5 @@
+import { AlertTriangle } from 'lucide-react';
+import { m, useReducedMotion } from 'motion/react';
 import {
   createContext,
   forwardRef,
@@ -9,6 +11,7 @@ import {
   useRef,
   useState,
   type ButtonHTMLAttributes,
+  type ComponentType,
   type Dispatch,
   type HTMLAttributes,
   type InputHTMLAttributes,
@@ -19,6 +22,9 @@ import {
   type RefObject,
   type SetStateAction,
 } from 'react';
+import { OverlayDialog } from '../components/arc/dialog/overlay-dialog';
+import { motionTokens } from '../components/arc/motion-tokens';
+import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 
 type VisuallyHiddenElement = 'span' | 'div' | 'h1' | 'h2' | 'p';
 
@@ -720,3 +726,295 @@ export const InertLayer = forwardRef<HTMLElement, InertLayerProps>(function Iner
     </Component>
   );
 });
+
+interface ConfirmActionButtonProps {
+  ref?: Ref<HTMLButtonElement>;
+  size?: 'sm' | 'md' | 'lg';
+  variant?: 'danger' | 'primary' | 'secondary' | 'ghost';
+  className?: string;
+  loading?: boolean;
+  disabled?: boolean;
+  'data-action'?: string;
+  onClick?: () => void;
+  children?: ReactNode;
+}
+
+const DefaultConfirmActionButton = forwardRef<HTMLButtonElement, ConfirmActionButtonProps>(
+  function DefaultConfirmActionButton(
+    { size: _size, variant: _variant, loading, disabled, children, ...props },
+    ref,
+  ) {
+    return (
+      <ChromeButton ref={ref} disabled={disabled || loading} {...props}>
+        {children}
+      </ChromeButton>
+    );
+  },
+);
+
+export interface ConfirmAlertDialogProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  title: ReactNode;
+  description?: ReactNode;
+  cancelLabel: ReactNode;
+  confirmLabel: ReactNode;
+  confirmIcon?: ReactNode;
+  onConfirm: () => void;
+  confirmVariant?: 'danger' | 'primary' | 'secondary';
+  confirmDataAction?: string;
+  busy?: boolean;
+  returnFocusRef?: RefObject<HTMLElement | null>;
+  escapePriority?: number;
+  dialogDataAttrs?: Record<string, string | undefined>;
+  wide?: boolean;
+  titleId?: string;
+  descriptionId?: string;
+  /** Optional styled Button component (bound by `src/ui/index.tsx` to Arc `Button`). */
+  ActionButton?: ComponentType<ConfirmActionButtonProps>;
+}
+
+/**
+ * Reusable modal confirmation alert dialog built on `OverlayDialog`.
+ * Enforces `role="alertdialog"`, `aria-modal="true"`, Escape coordination at
+ * `ESCAPE_LAYER_PRIORITY.SETTINGS_CONFIRM`, initial focus on the safe Cancel control,
+ * and focus restoration to `returnFocusRef` on close.
+ */
+export function ConfirmAlertDialog({
+  open,
+  onOpenChange,
+  title,
+  description,
+  cancelLabel,
+  confirmLabel,
+  confirmIcon,
+  onConfirm,
+  confirmVariant = 'danger',
+  confirmDataAction,
+  busy = false,
+  returnFocusRef,
+  escapePriority = ESCAPE_LAYER_PRIORITY.SETTINGS_CONFIRM,
+  dialogDataAttrs,
+  wide = false,
+  titleId,
+  descriptionId,
+  ActionButton = DefaultConfirmActionButton,
+}: ConfirmAlertDialogProps) {
+  const reactId = useId();
+  const resolvedTitleId = titleId ?? `hi0-confirm-title-${reactId}`;
+  const resolvedDescId = descriptionId ?? `hi0-confirm-desc-${reactId}`;
+  const cancelButtonRef = useRef<HTMLButtonElement | null>(null);
+  const reducedMotion = useReducedMotion() ?? false;
+
+  useEscapeLayer(open, escapePriority, () => {
+    if (!busy) {
+      onOpenChange(false);
+    }
+    return true;
+  });
+
+  return (
+    <OverlayDialog
+      open={open}
+      onOpenChange={(nextOpen) => {
+        if (!busy) {
+          onOpenChange(nextOpen);
+        }
+      }}
+      role="alertdialog"
+      aria-labelledby={resolvedTitleId}
+      aria-describedby={description ? resolvedDescId : undefined}
+      returnFocusRef={returnFocusRef}
+      onOpenAutoFocus={(ev) => {
+        ev.preventDefault();
+        cancelButtonRef.current?.focus({ preventScroll: true });
+      }}
+      onEscapeKeyDown={(ev) => {
+        ev.preventDefault();
+      }}
+      asChild
+    >
+      <m.div
+        key={`overlay-confirm-${resolvedTitleId}`}
+        className="hi0-macset__confirm-overlay hi0-macset__confirm-modal arc-ui"
+        initial={{ opacity: 0 }}
+        animate={{ opacity: 1 }}
+        exit={{ opacity: 0 }}
+        transition={{ duration: reducedMotion ? 0 : motionTokens.duration.fast }}
+        onPointerDown={(ev) => {
+          if (ev.target === ev.currentTarget && !busy) {
+            onOpenChange(false);
+          }
+        }}
+      >
+        <m.div
+          className={
+            wide
+              ? 'hi0-macset__confirm-dialog hi0-macset__confirm-dialog--wide hi0-macset__inline-confirm'
+              : 'hi0-macset__confirm-dialog hi0-macset__inline-confirm'
+          }
+          {...dialogDataAttrs}
+          initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 8, scale: 0.97 }}
+          animate={{ opacity: 1, y: 0, scale: 1 }}
+          exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 4, scale: 0.98 }}
+          transition={
+            reducedMotion
+              ? { duration: 0 }
+              : {
+                  default: motionTokens.spring.smooth,
+                  opacity: {
+                    duration: motionTokens.duration.fast,
+                    ease: [...motionTokens.ease.enter],
+                  },
+                }
+          }
+        >
+          <div className="hi0-macset__inline-confirm-head">
+            <span className="hi0-macset__inline-confirm-ico" aria-hidden="true">
+              <AlertTriangle size={15} />
+            </span>
+            <div className="hi0-macset__inline-confirm-copy">
+              <strong id={resolvedTitleId} className="hi0-macset__inline-confirm-title">
+                {title}
+              </strong>
+              {description ? (
+                <p id={resolvedDescId} className="hi0-macset__inline-confirm-desc">
+                  {description}
+                </p>
+              ) : null}
+            </div>
+          </div>
+          <div className="hi0-macset__inline-confirm-actions">
+            <ActionButton
+              ref={cancelButtonRef}
+              size="sm"
+              variant="secondary"
+              disabled={busy}
+              onClick={() => onOpenChange(false)}
+            >
+              {cancelLabel}
+            </ActionButton>
+            <ActionButton
+              size="sm"
+              variant={confirmVariant}
+              loading={busy}
+              disabled={busy}
+              data-action={confirmDataAction}
+              onClick={onConfirm}
+            >
+              {confirmIcon}
+              <span>{confirmLabel}</span>
+            </ActionButton>
+          </div>
+        </m.div>
+      </m.div>
+    </OverlayDialog>
+  );
+}
+
+interface UseViewFocusTransitionOptions<TView extends string> {
+  /** Whether the surface hosting the views is currently active/open. */
+  active: boolean;
+  /** Current route or step identifier. */
+  viewKey: TView;
+  /** Primary target (view heading or container with `tabIndex={-1}`) to focus on forward transitions. */
+  targetRef: RefObject<HTMLElement | null>;
+  /** Optional fallback container if `targetRef.current` is unavailable. */
+  fallbackRef?: RefObject<HTMLElement | null>;
+  /**
+   * Optional resolver for back navigation when the originating trigger element was
+   * unmounted and remounted (for example in keyed route stacks).
+   */
+  resolveBackTarget?: (fromView: TView, toView: TView) => HTMLElement | null;
+}
+
+/**
+ * Manages keyboard focus across route switches and multi-step view transitions.
+ * Moves programmatic focus to the active view heading or container (`tabIndex={-1}`)
+ * when `viewKey` changes, and restores focus to the originating trigger on back navigation.
+ */
+export function useViewFocusTransition<TView extends string>({
+  active,
+  viewKey,
+  targetRef,
+  fallbackRef,
+  resolveBackTarget,
+}: UseViewFocusTransitionOptions<TView>) {
+  const prevViewRef = useRef<TView | null>(null);
+  const wasActiveRef = useRef(false);
+  const storedTriggerRef = useRef<HTMLElement | null>(null);
+  const pendingBackRef = useRef(false);
+  const resolveBackTargetRef = useRef(resolveBackTarget);
+  resolveBackTargetRef.current = resolveBackTarget;
+
+  const captureTrigger = useCallback((triggerEl?: HTMLElement | null) => {
+    const candidate =
+      triggerEl ??
+      (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null);
+    storedTriggerRef.current = candidate;
+    pendingBackRef.current = false;
+  }, []);
+
+  const markBackNavigation = useCallback(() => {
+    pendingBackRef.current = true;
+  }, []);
+
+  const reset = useCallback(() => {
+    storedTriggerRef.current = null;
+    pendingBackRef.current = false;
+    prevViewRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    if (!active) {
+      wasActiveRef.current = false;
+      prevViewRef.current = null;
+      pendingBackRef.current = false;
+      storedTriggerRef.current = null;
+      return;
+    }
+
+    if (!wasActiveRef.current) {
+      wasActiveRef.current = true;
+      prevViewRef.current = viewKey;
+      return;
+    }
+
+    const fromView = prevViewRef.current;
+    if (fromView === null || fromView === viewKey) {
+      prevViewRef.current = viewKey;
+      return;
+    }
+
+    prevViewRef.current = viewKey;
+
+    if (pendingBackRef.current) {
+      pendingBackRef.current = false;
+      const stored = storedTriggerRef.current;
+      storedTriggerRef.current = null;
+      const backTarget =
+        (stored && stored.isConnected ? stored : null) ??
+        resolveBackTargetRef.current?.(fromView, viewKey) ??
+        null;
+      if (backTarget && backTarget.isConnected) {
+        focusFallbackTarget(backTarget);
+        return;
+      }
+    }
+
+    const forwardTarget =
+      (targetRef.current && targetRef.current.isConnected ? targetRef.current : null) ??
+      (fallbackRef?.current && fallbackRef.current.isConnected ? fallbackRef.current : null);
+    if (forwardTarget) {
+      focusFallbackTarget(forwardTarget);
+    }
+  }, [active, viewKey, targetRef, fallbackRef]);
+
+  return {
+    captureTrigger,
+    markBackNavigation,
+    reset,
+  };
+}

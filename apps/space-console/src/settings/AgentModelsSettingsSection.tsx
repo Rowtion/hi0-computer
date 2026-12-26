@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { AlertTriangle, Trash2 } from 'lucide-react';
-import { Alert, Badge, Button, Input, SegmentedControl } from '../ui';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Trash2 } from 'lucide-react';
+import { Alert, Badge, Button, ConfirmAlertDialog, Input, SegmentedControl } from '../ui';
 import { useI18n, type MessageKey } from '../i18n';
 import { hubFetch } from '../lib/hub-auth';
 import type { OnboardingSetupStep } from '../onboarding/Hi0Onboarding';
@@ -115,6 +115,8 @@ export function AgentModelsSettingsSection({
   const [removingVoiceKey, setRemovingVoiceKey] = useState(false);
   const [confirmRemoveVoice, setConfirmRemoveVoice] = useState(false);
   const [voiceFeedbackError, setVoiceFeedbackError] = useState<string | null>(null);
+  const voiceRemoveTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const providerRemoveTriggerRef = useRef<HTMLButtonElement | null>(null);
 
   const effortValue: 'auto_fast' | 'medium' | 'high' =
     managed.config.effortMode === 'medium' || managed.config.effortMode === 'high'
@@ -448,10 +450,13 @@ export function AgentModelsSettingsSection({
                     <span>{t('settings.agent.voiceUpdateKeyAction')}</span>
                   </Button>
                   <Button
+                    ref={voiceRemoveTriggerRef}
                     size="sm"
                     variant="ghost"
                     className="hi0-agset-compact__remove-btn"
                     data-action="remove-gemini-voice-key"
+                    aria-haspopup="dialog"
+                    aria-expanded={geminiVoiceReady && confirmRemoveVoice}
                     loading={removingVoiceKey}
                     onClick={() => {
                       setVoiceKeyEditorOpen(false);
@@ -536,51 +541,23 @@ export function AgentModelsSettingsSection({
             </div>
           ) : null}
 
-          {geminiVoiceReady && confirmRemoveVoice ? (
-            <div
-              className="hi0-macset__inline-confirm-wrap"
-              role="alertdialog"
-              aria-label={t('settings.agent.voiceRemoveConfirmTitle')}
-              data-confirm-remove-voice="true"
-            >
-              <div className="hi0-macset__inline-confirm">
-                <div className="hi0-macset__inline-confirm-head">
-                  <span className="hi0-macset__inline-confirm-ico" aria-hidden="true">
-                    <AlertTriangle size={15} />
-                  </span>
-                  <div className="hi0-macset__inline-confirm-copy">
-                    <strong className="hi0-macset__inline-confirm-title">
-                      {t('settings.agent.voiceRemoveConfirmTitle')}
-                    </strong>
-                    <p className="hi0-macset__inline-confirm-desc">
-                      {connectedCards.length <= 1 && connectedCards[0]?.id === 'gemini'
-                        ? `${t('settings.agent.voiceRemoveConfirmDesc')} ${t('settings.agent.removeLastConfirmDesc')}`
-                        : t('settings.agent.voiceRemoveConfirmDesc')}
-                    </p>
-                  </div>
-                </div>
-                <div className="hi0-macset__inline-confirm-actions">
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    disabled={removingVoiceKey}
-                    onClick={() => setConfirmRemoveVoice(false)}
-                  >
-                    <span>{t('common.cancel')}</span>
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="danger"
-                    data-action="confirm-remove-gemini-voice-key"
-                    loading={removingVoiceKey}
-                    onClick={() => void handleRemoveVoiceKey()}
-                  >
-                    <span>{t('settings.agent.removeAction')}</span>
-                  </Button>
-                </div>
-              </div>
-            </div>
-          ) : null}
+          <ConfirmAlertDialog
+            open={geminiVoiceReady && confirmRemoveVoice}
+            onOpenChange={setConfirmRemoveVoice}
+            returnFocusRef={voiceRemoveTriggerRef}
+            dialogDataAttrs={{ 'data-confirm-remove-voice': 'true' }}
+            title={t('settings.agent.voiceRemoveConfirmTitle')}
+            description={
+              connectedCards.length <= 1 && connectedCards[0]?.id === 'gemini'
+                ? `${t('settings.agent.voiceRemoveConfirmDesc')} ${t('settings.agent.removeLastConfirmDesc')}`
+                : t('settings.agent.voiceRemoveConfirmDesc')
+            }
+            cancelLabel={t('common.cancel')}
+            confirmLabel={t('settings.agent.removeAction')}
+            confirmDataAction="confirm-remove-gemini-voice-key"
+            busy={removingVoiceKey}
+            onConfirm={() => void handleRemoveVoiceKey()}
+          />
 
           {!voiceKeyEditorOpen && voiceFeedbackError ? (
             <div style={{ padding: '0 16px 12px' }}>
@@ -647,62 +624,19 @@ export function AgentModelsSettingsSection({
                       className="hi0-agset-compact__remove-btn"
                       data-action="remove-provider"
                       aria-label={t('settings.agent.removeProviderAria', { name: displayName })}
+                      aria-haspopup="dialog"
+                      aria-expanded={isConfirmingRemove}
                       loading={removingId === card.id}
-                      onClick={() => handleRequestRemoveCard(card)}
+                      onClick={(ev) => {
+                        providerRemoveTriggerRef.current = ev.currentTarget;
+                        handleRequestRemoveCard(card);
+                      }}
                     >
                       <Trash2 size={12.5} aria-hidden="true" />
                       <span>{t('settings.agent.removeAction')}</span>
                     </Button>
                   </div>
                 </div>
-
-                {isConfirmingRemove ? (
-                  <div
-                    className="hi0-macset__inline-confirm-wrap"
-                    role="alertdialog"
-                    aria-label={t('settings.agent.removeLastConfirmTitle', {
-                      provider: displayName,
-                    })}
-                    data-confirm-remove-provider={card.id}
-                  >
-                    <div className="hi0-macset__inline-confirm">
-                      <div className="hi0-macset__inline-confirm-head">
-                        <span className="hi0-macset__inline-confirm-ico" aria-hidden="true">
-                          <AlertTriangle size={15} />
-                        </span>
-                        <div className="hi0-macset__inline-confirm-copy">
-                          <strong className="hi0-macset__inline-confirm-title">
-                            {t('settings.agent.removeLastConfirmTitle', {
-                              provider: displayName,
-                            })}
-                          </strong>
-                          <p className="hi0-macset__inline-confirm-desc">
-                            {t('settings.agent.removeLastConfirmDesc')}
-                          </p>
-                        </div>
-                      </div>
-                      <div className="hi0-macset__inline-confirm-actions">
-                        <Button
-                          size="sm"
-                          variant="secondary"
-                          disabled={removingId === card.id}
-                          onClick={() => setConfirmRemoveId(null)}
-                        >
-                          <span>{t('common.cancel')}</span>
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="danger"
-                          data-action="confirm-remove-provider"
-                          loading={removingId === card.id}
-                          onClick={() => void handleRemoveCard(card)}
-                        >
-                          <span>{t('settings.agent.removeLastConfirmAction')}</span>
-                        </Button>
-                      </div>
-                    </div>
-                  </div>
-                ) : null}
 
                 {cardErr ? (
                   <div style={{ padding: '0 16px 12px' }}>
@@ -712,6 +646,38 @@ export function AgentModelsSettingsSection({
               </div>
             );
           })}
+          {(() => {
+            const confirmRemoveCard =
+              connectedCards.find((card) => card.id === confirmRemoveId) ?? null;
+            const confirmDisplayName = confirmRemoveCard
+              ? resolveProviderLabel(confirmRemoveCard.id, confirmRemoveCard.label)
+              : '';
+            return (
+              <ConfirmAlertDialog
+                open={Boolean(confirmRemoveCard)}
+                onOpenChange={(nextOpen) => {
+                  if (!nextOpen) setConfirmRemoveId(null);
+                }}
+                returnFocusRef={providerRemoveTriggerRef}
+                dialogDataAttrs={
+                  confirmRemoveCard
+                    ? { 'data-confirm-remove-provider': confirmRemoveCard.id }
+                    : undefined
+                }
+                title={t('settings.agent.removeLastConfirmTitle', {
+                  provider: confirmDisplayName,
+                })}
+                description={t('settings.agent.removeLastConfirmDesc')}
+                cancelLabel={t('common.cancel')}
+                confirmLabel={t('settings.agent.removeLastConfirmAction')}
+                confirmDataAction="confirm-remove-provider"
+                busy={Boolean(confirmRemoveCard && removingId === confirmRemoveCard.id)}
+                onConfirm={() => {
+                  if (confirmRemoveCard) void handleRemoveCard(confirmRemoveCard);
+                }}
+              />
+            );
+          })()}
         </div>
       ) : null}
     </div>

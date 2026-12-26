@@ -6,6 +6,7 @@ import { useEffect, useRef } from 'react';
  */
 export const ESCAPE_LAYER_PRIORITY = {
   SYSTEM_CONTEXT_MENU: 6100,
+  OVERLAY_ERROR_RECOVERY: 6050,
   ONBOARDING: 6000,
   LAUNCHER: 4500,
   SETTINGS_CONFIRM: 4460,

@@ -4799,7 +4799,9 @@ export function App() {
                             data-running={isRunning}
                             onClick={() => handleLauncherItemActivate(item.id)}
                             onContextMenu={(ev) => {
-                              if (hasTileMenu) openAppContextMenu(ev, item, 'launcher');
+                              if (hasTileMenu) {
+                                openAppContextMenu(ev, item, 'launcher', undefined, ev.currentTarget);
+                              }
                             }}
                           >
                             <span className="hi0-launcher__icon">
@@ -4814,13 +4816,29 @@ export function App() {
                               type="button"
                               className="hi0-launcher__tile-menu"
                               aria-label={t('desktop.launcher.manageTileAria', { title })}
+                              aria-haspopup="menu"
+                              aria-expanded={Boolean(
+                                contextMenu &&
+                                  contextMenu.triggerEl?.classList?.contains(
+                                    'hi0-launcher__tile-menu',
+                                  ) &&
+                                  contextMenu.triggerEl
+                                    ?.closest?.('[data-app]')
+                                    ?.getAttribute('data-app') === item.id,
+                              )}
                               title={title}
                               onClick={(ev) => {
                                 const rect = ev.currentTarget.getBoundingClientRect();
-                                openAppContextMenu(ev, item, 'launcher', {
-                                  x: Math.round(rect.left),
-                                  y: Math.round(rect.bottom + 4),
-                                });
+                                openAppContextMenu(
+                                  ev,
+                                  item,
+                                  'launcher',
+                                  {
+                                    x: Math.round(rect.left),
+                                    y: Math.round(rect.bottom + 4),
+                                  },
+                                  ev.currentTarget,
+                                );
                               }}
                             >
                               <MoreHorizontal size={13} strokeWidth={2.1} aria-hidden="true" />

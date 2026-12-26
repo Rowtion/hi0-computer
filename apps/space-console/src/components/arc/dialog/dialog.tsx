@@ -2,12 +2,13 @@
 
 import { Dialog as DialogPrimitive } from "radix-ui";
 import { createContext, useCallback, useContext, useLayoutEffect, useRef, useState } from "react";
-import type { ComponentPropsWithoutRef, ReactNode, RefObject } from "react";
+import type { ComponentPropsWithoutRef, ReactNode } from "react";
 import { AnimatePresence, m, useReducedMotion } from "motion/react";
 import type { Transition } from "motion/react";
 import { X } from "lucide-react";
 import { motionTokens } from "../motion-tokens";
 import { OverlayDragStrip } from "../../OverlayDragStrip";
+import { OverlayDialog as BaseOverlayDialog, type OverlayDialogProps } from "./overlay-dialog";
 import styles from "./dialog.module.css";
 
 /** Mirrors the open state so the content can stay mounted while it animates out, and retarget mid-flight if it is reopened or closed early. */
@@ -148,20 +149,7 @@ export function DialogContent({
   </AnimatePresence>;
 }
 
-export interface OverlayDialogProps
-  extends Omit<ComponentPropsWithoutRef<typeof DialogPrimitive.Content>, "children"> {
-  open: boolean;
-  onOpenChange?: (open: boolean) => void;
-  /** Whether the dialog traps focus and marks background siblings inert via aria-hidden. Defaults to true. */
-  modal?: boolean;
-  /** Optional portal mount container (defaults to document.body). */
-  container?: HTMLElement | null;
-  /** Optional fallback ref to restore focus to when closing (used if opener unmounts or is explicitly specified). */
-  returnFocusRef?: RefObject<HTMLElement | null>;
-  /** Keep content mounted during AnimatePresence exit transitions. Defaults to true. */
-  forceMount?: true;
-  children: ReactNode;
-}
+export type { OverlayDialogProps };
 
 /**
  * Headless modal overlay primitive built on Radix UI Dialog.
@@ -169,88 +157,7 @@ export interface OverlayDialogProps
  * stacked modal Escape scoping, background aria-hidden isolation, and focus restoration
  * while allowing full-screen or custom-styled motion/react surfaces via `asChild` + `forceMount`.
  */
-export function OverlayDialog({
-  open,
-  onOpenChange,
-  modal = true,
-  container,
-  returnFocusRef,
-  asChild = false,
-  forceMount = true,
-  onOpenAutoFocus,
-  onCloseAutoFocus,
-  onPointerDownOutside,
-  children,
-  ...props
-}: OverlayDialogProps) {
-  const change = useRef({ open, at: 0 });
-  const wasOpenRef = useRef(false);
-  const previousFocusRef = useRef<HTMLElement | null>(null);
-
-  useLayoutEffect(() => {
-    change.current = { open, at: performance.now() };
-    if (open && !wasOpenRef.current) {
-      const active = typeof document !== "undefined" ? document.activeElement : null;
-      previousFocusRef.current =
-        active instanceof HTMLElement &&
-        active !== document.body &&
-        active !== document.documentElement
-          ? active
-          : null;
-    }
-    wasOpenRef.current = open;
-  }, [open]);
-
-  const handlePointerDownOutside: OverlayDialogProps["onPointerDownOutside"] = (event) => {
-    onPointerDownOutside?.(event);
-    if (!change.current.open || event.detail.originalEvent.timeStamp < change.current.at) {
-      event.preventDefault();
-    }
-  };
-
-  const handleCloseAutoFocus: OverlayDialogProps["onCloseAutoFocus"] = (event) => {
-    onCloseAutoFocus?.(event);
-    if (event.defaultPrevented) return;
-    event.preventDefault();
-    const target =
-      (previousFocusRef.current && previousFocusRef.current.isConnected
-        ? previousFocusRef.current
-        : null) ??
-      (returnFocusRef?.current && returnFocusRef.current.isConnected
-        ? returnFocusRef.current
-        : null);
-    previousFocusRef.current = null;
-    target?.focus({ preventScroll: true });
-  };
-
-  const content = (
-    <DialogPrimitive.Content
-      {...props}
-      aria-modal={modal ? true : undefined}
-      onOpenAutoFocus={onOpenAutoFocus}
-      onCloseAutoFocus={handleCloseAutoFocus}
-      onPointerDownOutside={handlePointerDownOutside}
-      asChild={asChild}
-      forceMount={forceMount}
-    >
-      {children}
-    </DialogPrimitive.Content>
-  );
-
-  return (
-    <DialogPrimitive.Root open={open} onOpenChange={onOpenChange} modal={modal}>
-      <AnimatePresence>
-        {open ? (
-          typeof document === "undefined" ? (
-            content
-          ) : (
-            <DialogPrimitive.Portal key="overlay-dialog" container={container} forceMount={forceMount}>
-              {content}
-            </DialogPrimitive.Portal>
-          )
-        ) : null}
-      </AnimatePresence>
-    </DialogPrimitive.Root>
-  );
+export function OverlayDialog({ modal = true, ...props }: OverlayDialogProps) {
+  return <BaseOverlayDialog {...props} modal={modal} aria-modal={modal ? true : undefined} />;
 }
 
