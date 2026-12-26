@@ -20,14 +20,19 @@ DEV_TUNNEL_IDLE_TIMEOUT_SEC = float(
 _DEV_PORT_RESERVED = {
     48080,
     48081,
-    int(os.environ.get("HI0_DISPLAY_PORT", "48080")),
-    int(os.environ.get("HI0_GUEST_LAUNCHER_PORT", "48081")),
+    48082,
+    int(os.environ.get("HI0_DISPLAY_PORT", "48080") or "48080"),
+    int(os.environ.get("HI0_GUEST_LAUNCHER_PORT", "48081") or "48081"),
+    int(os.environ.get("HI0_AUDIO_PORT", "48082") or "48082"),
 }
 
 
 def _is_allowed_dev_port(port: int) -> bool:
     launcher_port = int(launcher_attr("LAUNCHER_PORT", 48081))
     if port in _DEV_PORT_RESERVED or port == launcher_port:
+        return False
+    raw_audio_port = (os.environ.get("HI0_AUDIO_PORT") or "").strip()
+    if raw_audio_port.isdigit() and port == int(raw_audio_port):
         return False
     if 9222 <= port <= 9299:
         return False

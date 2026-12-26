@@ -34,6 +34,8 @@ function isSilenceAudioFrame(data: RawData): boolean {
 interface AudioMuxOptions {
   upstreamWsUrl: string;
   handshakeTimeoutMs?: number;
+  authHeaders?: Record<string, string>;
+  getAuthHeaders?: () => Record<string, string>;
 }
 
 /**
@@ -47,6 +49,8 @@ interface AudioMuxOptions {
 export class AudioMux {
   private upstreamWsUrl: string;
   private readonly handshakeTimeoutMs: number;
+  private readonly authHeaders?: Record<string, string>;
+  private readonly getAuthHeaders?: () => Record<string, string>;
   private readonly viewers = new Set<WebSocket>();
   private upstream: WebSocket | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -63,6 +67,8 @@ export class AudioMux {
       options.handshakeTimeoutMs > 0
         ? Math.round(options.handshakeTimeoutMs)
         : DEFAULT_UPSTREAM_HANDSHAKE_TIMEOUT_MS;
+    this.authHeaders = options.authHeaders;
+    this.getAuthHeaders = options.getAuthHeaders;
   }
 
   get viewerCount(): number {
@@ -76,6 +82,10 @@ export class AudioMux {
   setUpstreamWsUrl(url: string): void {
     if (!url || url === this.upstreamWsUrl) return;
     this.upstreamWsUrl = url;
+    this.refreshUpstream();
+  }
+
+  refreshUpstream(): void {
     this.disconnectUpstream();
     if (this.viewers.size > 0 && !this.closed) {
       this.connectUpstream();
@@ -111,16 +121,33 @@ export class AudioMux {
     }
   }
 
+  private resolveAuthHeaders(): Record<string, string> | undefined {
+    const merged: Record<string, string> = {};
+    if (this.authHeaders) {
+      for (const [k, v] of Object.entries(this.authHeaders)) {
+        if (k && v) merged[k] = v;
+      }
+    }
+    if (this.getAuthHeaders) {
+      for (const [k, v] of Object.entries(this.getAuthHeaders() ?? {})) {
+        if (k && v) merged[k] = v;
+      }
+    }
+    return Object.keys(merged).length > 0 ? merged : undefined;
+  }
+
   private connectUpstream(): void {
     if (this.closed || this.viewers.size === 0 || this.upstream) {
       return;
     }
     this.clearReconnectTimer();
 
+    const headers = this.resolveAuthHeaders();
     let upstream: WebSocket;
     try {
       upstream = new WebSocket(this.upstreamWsUrl, {
         handshakeTimeout: this.handshakeTimeoutMs,
+        ...(headers ? { headers } : {}),
       });
     } catch {
       this.scheduleReconnect();

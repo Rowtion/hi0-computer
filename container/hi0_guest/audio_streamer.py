@@ -20,6 +20,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import hashlib
+import hmac
 import json
 import os
 import selectors
@@ -33,6 +34,17 @@ import time
 from collections import deque
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Protocol
+
+_THIS_DIR = os.path.dirname(os.path.abspath(__file__))
+_PARENT_DIR = os.path.dirname(_THIS_DIR)
+if _PARENT_DIR not in sys.path:
+    sys.path.insert(0, _PARENT_DIR)
+
+from hi0_guest.http_lite import (
+    get_expected_launcher_token,
+    init_launcher_token,
+    read_token_file_no_symlink,
+)
 
 if TYPE_CHECKING:
     import ctypes
@@ -67,9 +79,24 @@ OPUS_SET_SIGNAL_REQUEST = 4024
 OPUS_SIGNAL_MUSIC = 3002
 
 
+DEFAULT_LAUNCHER_SECRET_FILE = "/run/hi0-launcher-secrets/token"
+
+
 def _log(msg: str) -> None:
     sys.stderr.write(f"[hi0-audio] {msg}\n")
     sys.stderr.flush()
+
+
+def _extract_auth_token(headers: dict[str, str]) -> str:
+    """Extract launcher token from Authorization: Bearer <token> or X-Hi0-Launcher-Token."""
+    auth_header = (headers.get("authorization") or "").strip()
+    if auth_header:
+        parts = auth_header.split(None, 1)
+        if len(parts) == 2 and parts[0].lower() == "bearer":
+            bearer_token = parts[1].strip()
+            if bearer_token:
+                return bearer_token
+    return (headers.get("x-hi0-launcher-token") or "").strip()
 
 
 def _which(name: str) -> str | None:
@@ -527,6 +554,7 @@ class DesktopAudioStreamer:
         capture_read_timeout: float = DEFAULT_CAPTURE_READ_TIMEOUT_S,
         sink_setup_max_wait_sec: float = 10.0,
         sink_setup_retry_sec: float = 0.25,
+        auth_token: str | None = None,
     ) -> None:
         self.host = host
         self.port = port
@@ -535,6 +563,7 @@ class DesktopAudioStreamer:
         self.channels = channels
         self.frame_duration_ms = frame_duration_ms
         self.silence_hangover_frames = max(0, silence_hangover_frames)
+        self._auth_token = auth_token
         effective_queue_size = (
             client_queue_size
             if client_queue_size is not None
@@ -678,6 +707,11 @@ class DesktopAudioStreamer:
                 deadline = time.monotonic() + self._ws_frame_timeout_s
         return bytes(buf)
 
+    def _expected_auth_token(self) -> str:
+        if self._auth_token is not None:
+            return self._auth_token.strip()
+        return get_expected_launcher_token()
+
     def _handle_client(self, sock: socket.socket) -> None:
         sock.settimeout(5.0)
         try:
@@ -696,6 +730,20 @@ class DesktopAudioStreamer:
                 if ":" in line:
                     k, v = line.split(":", 1)
                     headers[k.strip().lower()] = v.strip()
+            if headers.get("origin", "").strip():
+                sock.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                sock.close()
+                return
+            expected_token = self._expected_auth_token()
+            provided_token = _extract_auth_token(headers)
+            if (
+                not expected_token
+                or not provided_token
+                or not hmac.compare_digest(provided_token, expected_token)
+            ):
+                sock.sendall(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+                sock.close()
+                return
             ws_key = headers.get("sec-websocket-key")
             if not ws_key:
                 sock.sendall(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
@@ -1084,7 +1132,15 @@ def _parse_args(argv: list[str] | None = None) -> _AudioStreamerArgs:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
-    streamer = DesktopAudioStreamer(host=args.host, port=args.port, sink_name=args.sink)
+    token = init_launcher_token()
+    if not token:
+        token = read_token_file_no_symlink(DEFAULT_LAUNCHER_SECRET_FILE)
+    streamer = DesktopAudioStreamer(
+        host=args.host,
+        port=args.port,
+        sink_name=args.sink,
+        auth_token=token,
+    )
 
     def _handle_signal(_signum: int, _frame: object) -> None:
         streamer.request_shutdown()

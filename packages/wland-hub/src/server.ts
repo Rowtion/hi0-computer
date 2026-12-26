@@ -384,6 +384,7 @@ export type VmController = McpVmController & {
   memory?: string;
   vmName?: string;
   launcherPort?: number;
+  audioPort?: number;
   getLauncherAuthHeaders?: () => Record<string, string>;
   runtime?: VmRuntimeKind;
   guestArch?: GuestArch;
@@ -2286,12 +2287,17 @@ export async function createHubServer(options: HubServerOptions = {}) {
           ? options.vm.launcherPort
           : null,
       getLauncherAuthHeaders: () => options.vm?.getLauncherAuthHeaders?.() ?? {},
+      getReservedPorts: () =>
+        typeof options.vm?.audioPort === 'number' && options.vm.audioPort > 0
+          ? [options.vm.audioPort]
+          : [],
       getHubPort: () => actualPort ?? port,
       configFilePath: options.baseDataDir
         ? resolveDevPortsConfigPath(options.baseDataDir)
         : undefined,
     });
   devPortProxyRef = devPortProxy;
+  let audioMuxRef: AudioMux | null = null;
 
   const healGuestRelaysAfterVmRestart = () => {
     shellRuns.cancelAllRunning();
@@ -2301,6 +2307,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     void getOrCreateCodeModeDispatcher()?.warmup();
     options.vm?.invalidateStatusCache?.();
     void options.vm?.warmupShellDispatcher?.();
+    audioMuxRef?.refreshUpstream();
     void applyAndRecordEgressPolicy({
       mode: systemPreferences.network.mode,
       allowedDomains: systemPreferences.network.allowedDomains,
@@ -4831,7 +4838,17 @@ export async function createHubServer(options: HubServerOptions = {}) {
   const activityWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
   const hostBrowserWss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
 
-  const audioMux = new AudioMux({ upstreamWsUrl: upstreamAudioWsUrl });
+  const audioMux = new AudioMux({
+    upstreamWsUrl: upstreamAudioWsUrl,
+    getAuthHeaders: () => {
+      const headers = options.vm?.getLauncherAuthHeaders?.() ?? {};
+      const token = (headers['X-Hi0-Launcher-Token'] ?? '').trim();
+      return token && !headers.Authorization
+        ? { ...headers, Authorization: `Bearer ${token}` }
+        : headers;
+    },
+  });
+  audioMuxRef = audioMux;
 
   attachServerErrorGuard(controlWss, { subsystem: 'hub-server', operation: 'wss.control' });
   attachServerErrorGuard(displayWss, { subsystem: 'hub-server', operation: 'wss.display' });

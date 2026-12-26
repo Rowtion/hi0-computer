@@ -35,14 +35,27 @@ const PORTLESS_SUFFIX = '.hi0.localhost';
 const VALID_ALIAS_RE = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
 const DEFAULT_PORTLESS_HTTP_TIMEOUT_MS = 30_000;
 
-export function isValidDevPort(port: number): boolean {
-  return (
-    Number.isInteger(port) &&
-    port !== 48080 &&
-    port !== 48081 &&
-    !(port >= 9222 && port <= 9299) &&
-    (port === 80 || port === 443 || (port >= 1024 && port <= 65535))
-  );
+export function isValidDevPort(port: number, extraReservedPorts?: Iterable<number>): boolean {
+  if (
+    !Number.isInteger(port) ||
+    port === 48080 ||
+    port === 48081 ||
+    port === 48082 ||
+    (port >= 9222 && port <= 9299) ||
+    !(port === 80 || port === 443 || (port >= 1024 && port <= 65535))
+  ) {
+    return false;
+  }
+  const envAudioPort = Number((process.env.HI0_AUDIO_PORT ?? '').trim());
+  if (Number.isInteger(envAudioPort) && envAudioPort > 0 && port === envAudioPort) {
+    return false;
+  }
+  if (extraReservedPorts) {
+    for (const reserved of extraReservedPorts) {
+      if (port === reserved) return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -198,6 +211,7 @@ function buildForwardedRawHeaders(
 export interface DevPortProxyManagerOptions {
   getLauncherPort: () => number | null;
   getLauncherAuthHeaders?: () => Record<string, string>;
+  getReservedPorts?: () => Iterable<number>;
   getHubPort: () => number;
   configFilePath?: string;
   /** Optional timeout in ms for proxied portless HTTP requests (default 30000ms). */
@@ -218,6 +232,7 @@ interface ActiveHostForward {
 export class DevPortProxyManager {
   private readonly getLauncherPort: () => number | null;
   private readonly getLauncherAuthHeaders?: () => Record<string, string>;
+  private readonly getReservedPorts?: () => Iterable<number>;
   private readonly getHubPort: () => number;
   private readonly configFilePath?: string;
   private readonly httpRequestTimeoutMs: number;
@@ -234,6 +249,7 @@ export class DevPortProxyManager {
   constructor(options: DevPortProxyManagerOptions) {
     this.getLauncherPort = options.getLauncherPort;
     this.getLauncherAuthHeaders = options.getLauncherAuthHeaders;
+    this.getReservedPorts = options.getReservedPorts;
     this.getHubPort = options.getHubPort;
     this.configFilePath = options.configFilePath;
     this.httpRequestTimeoutMs =
@@ -257,7 +273,11 @@ export class DevPortProxyManager {
         for (const [name, port] of Object.entries(raw.aliases)) {
           const cleanName = name.trim().toLowerCase();
           const num = Number(port);
-          if (VALID_ALIAS_RE.test(cleanName) && !/^\d+$/.test(cleanName) && isValidDevPort(num)) {
+          if (
+            VALID_ALIAS_RE.test(cleanName) &&
+            !/^\d+$/.test(cleanName) &&
+            this.isAllowedPort(num)
+          ) {
             this.aliases.set(cleanName, num);
           }
         }
@@ -281,6 +301,10 @@ export class DevPortProxyManager {
     }
   }
 
+  private isAllowedPort(port: number): boolean {
+    return isValidDevPort(port, this.getReservedPorts?.());
+  }
+
   setAlias(rawName: string, port: number): { ok: boolean; alias?: string; port?: number; error?: string } {
     const name = rawName.trim().toLowerCase();
     if (!VALID_ALIAS_RE.test(name) || /^\d+$/.test(name)) {
@@ -289,7 +313,7 @@ export class DevPortProxyManager {
         error: 'Alias must be 1-32 lowercase alphanumeric/hyphen characters and not purely numeric.',
       };
     }
-    if (!isValidDevPort(port)) {
+    if (!this.isAllowedPort(port)) {
       return { ok: false, error: `Invalid or reserved guest port: ${port}` };
     }
     this.aliases.set(name, port);
@@ -335,7 +359,7 @@ export class DevPortProxyManager {
     if (
       !Number.isInteger(guestPort) ||
       guestPort < 1024 ||
-      !isValidDevPort(guestPort) ||
+      !this.isAllowedPort(guestPort) ||
       (hubPort > 0 && guestPort === hubPort)
     ) {
       return {
@@ -472,7 +496,7 @@ export class DevPortProxyManager {
 
   async resolvePortForHost(parsed: ParsedPortlessHost): Promise<number | null> {
     if (parsed.directPort !== null) {
-      if (!isValidDevPort(parsed.directPort)) return null;
+      if (!this.isAllowedPort(parsed.directPort)) return null;
       if (this.hasActiveOAuthCallback(parsed.directPort)) return parsed.directPort;
       // Only allow proxying to explicitly aliased or actively discovered guest dev ports
       for (const aliasedPort of this.aliases.values()) {
@@ -485,15 +509,15 @@ export class DevPortProxyManager {
       return null;
     }
     const explicit = this.aliases.get(parsed.label);
-    if (explicit !== undefined) return isValidDevPort(explicit) ? explicit : null;
+    if (explicit !== undefined) return this.isAllowedPort(explicit) ? explicit : null;
     const ports = await this.discoverPorts(false);
     const bySuggested = ports.find((p) => p.suggestedName?.trim().toLowerCase() === parsed.label);
-    if (bySuggested && isValidDevPort(bySuggested.port)) return bySuggested.port;
+    if (bySuggested && this.isAllowedPort(bySuggested.port)) return bySuggested.port;
     // Retry once fresh in case a server just started
     const fresh = await this.discoverPorts(true);
     const found =
       fresh.find((p) => p.suggestedName?.trim().toLowerCase() === parsed.label)?.port ?? null;
-    return found && isValidDevPort(found) ? found : null;
+    return found && this.isAllowedPort(found) ? found : null;
   }
 
   async openTunnel(guestPort: number): Promise<{ socket: net.Socket; initialData: Buffer }> {
@@ -830,7 +854,7 @@ export class DevPortProxyManager {
     guestPort: number,
     requestedHostPort?: number,
   ): Promise<{ ok: boolean; hostPort?: number; guestPort?: number; url?: string; error?: string }> {
-    if (!isValidDevPort(guestPort)) {
+    if (!this.isAllowedPort(guestPort)) {
       return { ok: false, error: `Invalid or reserved guest port: ${guestPort}` };
     }
     const desiredHostPort = requestedHostPort ?? guestPort;
@@ -841,6 +865,8 @@ export class DevPortProxyManager {
       (desiredHostPort !== 0 && hubPort > 0 && desiredHostPort === hubPort) ||
       desiredHostPort === 48080 ||
       desiredHostPort === 48081 ||
+      desiredHostPort === 48082 ||
+      (desiredHostPort !== 0 && !this.isAllowedPort(desiredHostPort)) ||
       (desiredHostPort >= 9222 && desiredHostPort <= 9299)
     ) {
       return { ok: false, error: `Invalid or reserved hostPort: ${String(desiredHostPort)}` };
