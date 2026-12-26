@@ -286,16 +286,7 @@ async function handleToolCall(
 
 function isOutOfBandStdioRequest(msg: JsonRpcRequest): boolean {
   const method = msg.method ?? '';
-  if (
-    method === 'ping' ||
-    method === 'tools/list' ||
-    method === 'resources/list' ||
-    method === 'resources/templates/list' ||
-    method === 'resources/read' ||
-    method === 'prompts/list' ||
-    method === 'prompts/get' ||
-    method.startsWith('notifications/')
-  ) {
+  if (method.startsWith('notifications/')) {
     return true;
   }
   if (method === 'tools/call') {
@@ -303,17 +294,8 @@ function isOutOfBandStdioRequest(msg: JsonRpcRequest): boolean {
     if (toolName === 'human_takeover') {
       return true;
     }
-    if (toolName === 'hi0_execute') {
-      const args =
-        msg.params?.arguments && typeof msg.params.arguments === 'object'
-          ? (msg.params.arguments as Record<string, unknown>)
-          : {};
-      if (args.code === undefined || (typeof args.code === 'string' && !args.code.trim())) {
-        return true;
-      }
-    }
   }
-  return false;
+  return isConcurrentReadOnlyMcpRequest(msg);
 }
 
 export function startMcpStdioServer(hubUrl = process.env.HI0_HUB_URL ?? DEFAULT_HI0_HUB_URL): void {
@@ -623,7 +605,7 @@ export function startMcpStdioServer(hubUrl = process.env.HI0_HUB_URL ?? DEFAULT_
         }
       });
 
-    if (isOutOfBandStdioRequest(msg) || isConcurrentReadOnlyMcpRequest(msg)) {
+    if (isOutOfBandStdioRequest(msg)) {
       void safeDispatch();
     } else {
       writeChain = writeChain.then(safeDispatch).catch(() => {});
