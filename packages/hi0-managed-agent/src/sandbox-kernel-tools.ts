@@ -632,6 +632,55 @@ function isProbablyBinary(buf: Buffer): boolean {
   return suspicious / sampleLen > 0.25;
 }
 
+function isAsciiString(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    if (value.charCodeAt(i) > 0x7f) return false;
+  }
+  return true;
+}
+
+function bufferIndexOfAsciiCaseInsensitive(haystack: Buffer, needleLower: Buffer): number {
+  const nLen = needleLower.length;
+  if (nLen === 0) return 0;
+  const maxStart = haystack.length - nLen;
+  if (maxStart < 0) return -1;
+
+  const firstLower = needleLower[0]!;
+  const firstUpper = firstLower >= 0x61 && firstLower <= 0x7a ? firstLower - 32 : firstLower;
+
+  if (nLen === 1) {
+    if (firstLower === firstUpper) {
+      return haystack.indexOf(firstLower);
+    }
+    const idxLower = haystack.indexOf(firstLower);
+    const idxUpper = haystack.indexOf(firstUpper);
+    if (idxLower === -1) return idxUpper;
+    if (idxUpper === -1) return idxLower;
+    return idxLower < idxUpper ? idxLower : idxUpper;
+  }
+
+  for (let i = 0; i <= maxStart; i += 1) {
+    const b0 = haystack[i]!;
+    if (b0 !== firstLower && b0 !== firstUpper) continue;
+    let j = 1;
+    for (; j < nLen; j += 1) {
+      let b = haystack[i + j]!;
+      if (b >= 0x41 && b <= 0x5a) b += 32;
+      if (b !== needleLower[j]) break;
+    }
+    if (j === nLen) return i;
+  }
+  return -1;
+}
+
+function extractGrepLineText(content: string, lineStart: number, lineEnd: number): string {
+  const textEnd =
+    lineEnd < content.length && lineEnd > lineStart && content.charCodeAt(lineEnd - 1) === 0x0d
+      ? lineEnd - 1
+      : lineEnd;
+  return content.slice(lineStart, Math.min(textEnd, lineStart + 500));
+}
+
 async function openConfinedReadHandle(
   filePath: string,
   directoryMessage = 'Target path is a directory, not a file.',
@@ -1928,6 +1977,10 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
         const offset = clampInt(input.offset, 0, 0, 1_000_000);
         const contextLines = clampInt(input.context_lines, 0, 0, MAX_GREP_CONTEXT_LINES);
 
+        if (input.pattern.includes('\n') || input.pattern.includes('\r')) {
+          return `No matches found for "${input.pattern}" in ${resolved.virtualPath}.`;
+        }
+
         const filteredCandidates = includeMatcher
           ? filesToScan.filter((candidate) => {
               const matchTarget = includeHasSlash
@@ -1937,16 +1990,56 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
             })
           : filesToScan;
 
+        const isAsciiNeedle = isAsciiString(needle);
+        const needleBuf =
+          !caseInsensitive && !input.pattern.includes('\uFFFD')
+            ? Buffer.from(input.pattern, 'utf8')
+            : null;
+        const asciiLowerNeedleBuf =
+          caseInsensitive && isAsciiNeedle ? Buffer.from(needle, 'ascii') : null;
+
+        const earlyExitEnabled = mode === 'matches' || mode === 'files_with_matches';
+        const targetItems = earlyExitEnabled ? offset + headLimit + 1 : Number.POSITIVE_INFINITY;
+        const step = Math.max(1, needle.length);
+
         const perFileResults: Array<{
           virtualPath: string;
           count: number;
           blocks: string[];
+          truncated: boolean;
         } | null> = new Array(filteredCandidates.length).fill(null);
+        const completed = new Uint8Array(filteredCandidates.length);
         let nextCandidateIdx = 0;
+        let completedPrefix = 0;
+        let prefixItems = 0;
+        let prefixTruncated = false;
+        let stopEarly = false;
+
+        const markCompleted = (idx: number): void => {
+          completed[idx] = 1;
+          while (completedPrefix < filteredCandidates.length && completed[completedPrefix] === 1) {
+            const item = perFileResults[completedPrefix];
+            if (item) {
+              if (mode === 'files_with_matches') {
+                prefixItems += 1;
+              } else if (mode === 'matches') {
+                prefixItems += item.blocks.length;
+                if (item.truncated) {
+                  prefixTruncated = true;
+                }
+              }
+            }
+            completedPrefix += 1;
+            if (earlyExitEnabled && (prefixItems >= targetItems || prefixTruncated)) {
+              stopEarly = true;
+              break;
+            }
+          }
+        };
 
         const scanWorker = async (): Promise<void> => {
           while (true) {
-            if (context.signal?.aborted) return;
+            if (context.signal?.aborted || stopEarly) return;
             const currentIdx = nextCandidateIdx;
             nextCandidateIdx += 1;
             if (currentIdx >= filteredCandidates.length) return;
@@ -1959,58 +2052,192 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
               });
               rawBuf = res.data;
             } catch {
+              if (context.signal?.aborted || stopEarly) return;
+              markCompleted(currentIdx);
               continue;
             }
-            if (context.signal?.aborted) return;
-            if (isProbablyBinary(rawBuf)) continue;
+            if (context.signal?.aborted || stopEarly) return;
+            if (isProbablyBinary(rawBuf)) {
+              markCompleted(currentIdx);
+              continue;
+            }
 
-            const content = rawBuf.toString('utf8');
-            const haystackWhole = caseInsensitive ? content.toLowerCase() : content;
-            if (!haystackWhole.includes(needle)) continue;
-
-            const lines = content.split(/\r?\n/);
-            const matchedLineIndices: number[] = [];
-            let fileMatchCount = 0;
-
-            for (let idx = 0; idx < lines.length; idx += 1) {
-              const line = lines[idx]!;
-              const hayLine = caseInsensitive ? line.toLowerCase() : line;
-              let searchPos = 0;
-              let foundOnLine = false;
-              while (searchPos <= hayLine.length) {
-                const hit = hayLine.indexOf(needle, searchPos);
-                if (hit === -1) break;
-                foundOnLine = true;
-                fileMatchCount += 1;
-                searchPos = hit + Math.max(1, needle.length);
+            if (needleBuf !== null) {
+              if (rawBuf.indexOf(needleBuf) === -1) {
+                markCompleted(currentIdx);
+                continue;
               }
-              if (foundOnLine) {
-                matchedLineIndices.push(idx);
+              if (mode === 'files_with_matches') {
+                perFileResults[currentIdx] = {
+                  virtualPath: candidate.virtualPath,
+                  count: 1,
+                  blocks: [],
+                  truncated: false,
+                };
+                markCompleted(currentIdx);
+                continue;
+              }
+            } else if (asciiLowerNeedleBuf !== null) {
+              if (bufferIndexOfAsciiCaseInsensitive(rawBuf, asciiLowerNeedleBuf) === -1) {
+                markCompleted(currentIdx);
+                continue;
+              }
+              if (mode === 'files_with_matches') {
+                perFileResults[currentIdx] = {
+                  virtualPath: candidate.virtualPath,
+                  count: 1,
+                  blocks: [],
+                  truncated: false,
+                };
+                markCompleted(currentIdx);
+                continue;
               }
             }
 
-            if (fileMatchCount === 0) continue;
+            const content = rawBuf.toString('utf8');
+            const haystack = caseInsensitive ? content.toLowerCase() : content;
+            let hit = haystack.indexOf(needle, 0);
+            if (hit === -1) {
+              markCompleted(currentIdx);
+              continue;
+            }
+
+            if (mode === 'files_with_matches') {
+              perFileResults[currentIdx] = {
+                virtualPath: candidate.virtualPath,
+                count: 1,
+                blocks: [],
+                truncated: false,
+              };
+              markCompleted(currentIdx);
+              continue;
+            }
+
+            if (mode === 'count') {
+              let fileMatchCount = 0;
+              while (hit !== -1) {
+                fileMatchCount += 1;
+                hit = haystack.indexOf(needle, hit + step);
+              }
+              perFileResults[currentIdx] = {
+                virtualPath: candidate.virtualPath,
+                count: fileMatchCount,
+                blocks: [],
+                truncated: false,
+              };
+              markCompleted(currentIdx);
+              continue;
+            }
+
+            const matchedLines: Array<{ lineIdx: number; lineStart: number; lineEnd: number }> = [];
+            let lineNum = 0;
+            let lastLineStart = 0;
+            let fileMatchCount = 0;
+            let fileTruncated = false;
+
+            while (hit !== -1) {
+              if (matchedLines.length >= targetItems) {
+                fileTruncated = true;
+                break;
+              }
+              let nlIdx = haystack.indexOf('\n', lastLineStart);
+              while (nlIdx !== -1 && nlIdx < hit) {
+                lineNum += 1;
+                lastLineStart = nlIdx + 1;
+                nlIdx = haystack.indexOf('\n', lastLineStart);
+              }
+              const lineStart = lastLineStart;
+              const lineEnd = nlIdx === -1 ? haystack.length : nlIdx;
+              fileMatchCount += 1;
+              let nextHit = haystack.indexOf(needle, hit + step);
+              while (nextHit !== -1 && nextHit < lineEnd) {
+                fileMatchCount += 1;
+                nextHit = haystack.indexOf(needle, nextHit + step);
+              }
+              matchedLines.push({ lineIdx: lineNum, lineStart, lineEnd });
+              if (nlIdx === -1) break;
+              lineNum += 1;
+              lastLineStart = nlIdx + 1;
+              hit = nextHit;
+            }
+
+            if (matchedLines.length === 0) {
+              markCompleted(currentIdx);
+              continue;
+            }
+
+            const aligned = haystack.length === content.length;
+            if (!aligned) {
+              let cLineNum = 0;
+              let cLineStart = 0;
+              for (const entry of matchedLines) {
+                let cNl = content.indexOf('\n', cLineStart);
+                while (cLineNum < entry.lineIdx && cNl !== -1) {
+                  cLineNum += 1;
+                  cLineStart = cNl + 1;
+                  cNl = content.indexOf('\n', cLineStart);
+                }
+                entry.lineStart = cLineStart;
+                entry.lineEnd = cNl === -1 ? content.length : cNl;
+              }
+            }
 
             const blocks: string[] = [];
-            if (mode === 'matches') {
-              const hitSet = new Set(matchedLineIndices);
-              for (const lineIdx of matchedLineIndices) {
-                if (contextLines === 0) {
-                  const textLine = (lines[lineIdx] ?? '').slice(0, 500);
-                  blocks.push(`${candidate.virtualPath}:${lineIdx + 1}: ${textLine}`);
-                } else {
-                  const startCtx = Math.max(0, lineIdx - contextLines);
-                  const endCtx = Math.min(lines.length - 1, lineIdx + contextLines);
-                  const blockLines: string[] = [];
-                  for (let c = startCtx; c <= endCtx; c += 1) {
-                    const sepChar = hitSet.has(c) ? ':' : '-';
-                    const textLine = (lines[c] ?? '').slice(0, 500);
-                    blockLines.push(
-                      `${candidate.virtualPath}${sepChar}${c + 1}${sepChar} ${textLine}`,
-                    );
-                  }
-                  blocks.push(blockLines.join('\n'));
+            if (contextLines === 0) {
+              for (const entry of matchedLines) {
+                const textLine = extractGrepLineText(content, entry.lineStart, entry.lineEnd);
+                blocks.push(`${candidate.virtualPath}:${entry.lineIdx + 1}: ${textLine}`);
+              }
+            } else {
+              const hitSet = new Set(matchedLines.map((m) => m.lineIdx));
+              const lastMatchedLineIdx = matchedLines[matchedLines.length - 1]!.lineIdx;
+              for (const entry of matchedLines) {
+                const beforeLines: Array<{ lineIdx: number; text: string }> = [];
+                let curStart = entry.lineStart;
+                let curIdx = entry.lineIdx;
+                for (let k = 0; k < contextLines && curStart > 0; k += 1) {
+                  const prevEnd = curStart - 1;
+                  const prevNl = prevEnd > 0 ? content.lastIndexOf('\n', prevEnd - 1) : -1;
+                  const prevStart = prevNl === -1 ? 0 : prevNl + 1;
+                  curIdx -= 1;
+                  beforeLines.push({
+                    lineIdx: curIdx,
+                    text: extractGrepLineText(content, prevStart, prevEnd),
+                  });
+                  curStart = prevStart;
                 }
+                beforeLines.reverse();
+
+                const blockLines: string[] = [];
+                for (const b of beforeLines) {
+                  const sepChar = hitSet.has(b.lineIdx) ? ':' : '-';
+                  blockLines.push(`${candidate.virtualPath}${sepChar}${b.lineIdx + 1}${sepChar} ${b.text}`);
+                }
+
+                const matchedText = extractGrepLineText(content, entry.lineStart, entry.lineEnd);
+                blockLines.push(`${candidate.virtualPath}:${entry.lineIdx + 1}: ${matchedText}`);
+
+                let curEnd = entry.lineEnd;
+                let curAfterIdx = entry.lineIdx;
+                for (let k = 0; k < contextLines && curEnd < content.length; k += 1) {
+                  const nextStart = curEnd + 1;
+                  const nextNl = content.indexOf('\n', nextStart);
+                  const nextEnd = nextNl === -1 ? content.length : nextNl;
+                  curAfterIdx += 1;
+                  const isHit =
+                    hitSet.has(curAfterIdx) ||
+                    (fileTruncated &&
+                      curAfterIdx > lastMatchedLineIdx &&
+                      (aligned
+                        ? haystack.slice(nextStart, nextEnd).includes(needle)
+                        : content.slice(nextStart, nextEnd).toLowerCase().includes(needle)));
+                  const sepChar = isHit ? ':' : '-';
+                  const afterText = extractGrepLineText(content, nextStart, nextEnd);
+                  blockLines.push(`${candidate.virtualPath}${sepChar}${curAfterIdx + 1}${sepChar} ${afterText}`);
+                  curEnd = nextEnd;
+                }
+
+                blocks.push(blockLines.join('\n'));
               }
             }
 
@@ -2018,7 +2245,9 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
               virtualPath: candidate.virtualPath,
               count: fileMatchCount,
               blocks,
+              truncated: fileTruncated,
             };
+            markCompleted(currentIdx);
           }
         };
 
@@ -2027,10 +2256,12 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
           await Promise.all(Array.from({ length: workerCount }, () => scanWorker()));
         }
 
+        const assembleLimit = stopEarly ? completedPrefix : filteredCandidates.length;
         const matchedFiles: Array<{ virtualPath: string; count: number }> = [];
         const matchBlocks: string[] = [];
         let totalOccurrences = 0;
-        for (const item of perFileResults) {
+        for (let i = 0; i < assembleLimit; i += 1) {
+          const item = perFileResults[i];
           if (!item) continue;
           totalOccurrences += item.count;
           matchedFiles.push({ virtualPath: item.virtualPath, count: item.count });
@@ -2045,9 +2276,16 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
           return `No matches found for "${input.pattern}" in ${resolved.virtualPath}.`;
         }
 
+        const truncated =
+          earlyExitEnabled &&
+          !context.signal?.aborted &&
+          (prefixTruncated || completedPrefix < filteredCandidates.length);
+
         if (mode === 'files_with_matches') {
           const page = matchedFiles.slice(offset, offset + headLimit).map((f) => f.virtualPath);
-          const footer = `[Showing ${page.length} of ${matchedFiles.length} matching files (${totalOccurrences} total matches)]`;
+          const footer = truncated
+            ? `[Showing ${page.length} of ${matchedFiles.length}+ matching files (truncated; increase head_limit or offset to view more)]`
+            : `[Showing ${page.length} of ${matchedFiles.length} matching files]`;
           return truncateHeadTailUtf8(`${page.join('\n')}\n${footer}`, MAX_TOOL_RESULT_BYTES).text;
         }
 
@@ -2061,7 +2299,9 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
 
         const page = matchBlocks.slice(offset, offset + headLimit);
         const joiner = contextLines > 0 ? '\n--\n' : '\n';
-        const footer = `[Showing ${page.length} of ${matchBlocks.length} matching lines (${totalOccurrences} occurrences across ${matchedFiles.length} files)]`;
+        const footer = truncated
+          ? `[Showing ${page.length} of ${matchBlocks.length}+ matching lines (truncated; increase head_limit or offset to view more)]`
+          : `[Showing ${page.length} of ${matchBlocks.length} matching lines (${totalOccurrences} occurrences across ${matchedFiles.length} files)]`;
         return truncateHeadTailUtf8(`${page.join(joiner)}\n${footer}`, MAX_TOOL_RESULT_BYTES).text;
       },
     ),
