@@ -3105,6 +3105,20 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       });
     }
 
+    const flushPendingUserTranscript = (): void => {
+      if (this.bidiUserTurnDone) return;
+      const finalText = this.bidiUserTranscriptBuf.trim();
+      if (!finalText) return;
+      this.bidiUserTurnDone = true;
+      this.emit({
+        type: 'audio.transcript.input',
+        sessionId,
+        text: finalText,
+        final: true,
+        timestamp: Date.now(),
+      });
+    };
+
     const inputTrans =
       (serverContent.inputTranscription as { text?: unknown; finished?: unknown } | undefined) ??
       (serverContent.input_transcription as { text?: unknown; finished?: unknown } | undefined);
@@ -3132,6 +3146,8 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
         final: isUserFinal,
         timestamp: Date.now(),
       });
+    } else if (inputTrans?.finished) {
+      flushPendingUserTranscript();
     }
 
     const outputTrans =
@@ -3141,20 +3157,26 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       outputTrans && typeof outputTrans.text === 'string'
         ? sanitizeLiveTranscriptText(outputTrans.text)
         : '';
-    if (cleanOutputTransText) {
-      if (this.bidiUserTranscriptBuf) {
-        this.bidiUserTurnDone = true;
-      }
+    const isOutputFinal = Boolean(outputTrans?.finished);
+    if (cleanOutputTransText || (isOutputFinal && this.bidiModelQueryId)) {
+      flushPendingUserTranscript();
       if (!this.bidiModelQueryId) {
         this.bidiModelQueryId = `bidi_tr_${randomUUID().slice(0, 8)}`;
       }
-      this.bidiModelTranscriptBuf += cleanOutputTransText;
+      if (cleanOutputTransText) {
+        this.bidiModelTranscriptBuf += cleanOutputTransText;
+      }
+      const queryId = this.bidiModelQueryId;
+      if (isOutputFinal) {
+        this.bidiModelTranscriptBuf = '';
+        this.bidiModelQueryId = '';
+      }
       this.emit({
         type: 'audio.transcript.output',
         sessionId,
-        queryId: this.bidiModelQueryId,
+        queryId,
         delta: cleanOutputTransText,
-        final: Boolean(outputTrans?.finished),
+        final: isOutputFinal,
         timestamp: Date.now(),
       });
     }
@@ -3207,20 +3229,19 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     }
 
     if (serverContent.turnComplete === true || serverContent.turn_complete === true) {
-      if (this.bidiUserTranscriptBuf) {
-        this.bidiUserTurnDone = true;
-      }
+      flushPendingUserTranscript();
       if (this.bidiModelQueryId) {
+        const queryId = this.bidiModelQueryId;
+        this.bidiModelTranscriptBuf = '';
+        this.bidiModelQueryId = '';
         this.emit({
           type: 'audio.transcript.output',
           sessionId,
-          queryId: this.bidiModelQueryId,
+          queryId,
           delta: '',
           final: true,
           timestamp: Date.now(),
         });
-        this.bidiModelTranscriptBuf = '';
-        this.bidiModelQueryId = '';
       }
     }
   }

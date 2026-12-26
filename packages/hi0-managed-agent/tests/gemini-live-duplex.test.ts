@@ -5102,4 +5102,133 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       process.off('uncaughtException', onUncaught);
     }
   });
+
+  it('finalizes Bidi input transcripts on empty terminators, outputTranscription, and turnComplete without duplicate output finals', async () => {
+    let serverPeer: MockWsPeer | null = null;
+    const server = await startMockWsServer((peer, hooks) => {
+      serverPeer = peer;
+      hooks.onJson((msg) => {
+        if ('setup' in msg) {
+          peer.sendJson({ setupComplete: {} });
+        }
+      });
+    });
+    cleanups.push(() => server.close());
+
+    const events: ManagedDuplexAudioEvent[] = [];
+    const transport = new GeminiLiveDuplexTransport({
+      preferredMode: 'bidi',
+      model: 'models/gemini-4-live',
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyBidiFinalsTest_01',
+        baseUrl: `${server.baseUrl}/v1beta`,
+      }),
+    });
+    cleanups.push(() => transport.detach());
+    transport.subscribe((ev) => events.push(ev));
+
+    await transport.attach({ sessionId: 'msess_bidi_finals' }, () => ({
+      sessionId: 'msess_bidi_finals',
+      isRunning: false,
+      recentMessages: [],
+    }));
+    const peer = serverPeer as MockWsPeer | null;
+    assert.ok(peer);
+
+    // Case 1: Empty inputTranscription terminator with finished: true + outputTranscription.finished: true followed by turnComplete
+    peer.sendJson({
+      serverContent: { inputTranscription: { text: 'Check the weather', finished: false } },
+    });
+    peer.sendJson({
+      serverContent: { inputTranscription: { text: '', finished: true } },
+    });
+    peer.sendJson({
+      serverContent: { outputTranscription: { text: 'It is sunny today.', finished: true } },
+    });
+    peer.sendJson({
+      serverContent: { turnComplete: true },
+    });
+
+    // Case 2: Implicit user finalization when outputTranscription arrives without inputTranscription.finished,
+    // plus empty outputTranscription terminator with finished: true followed by turnComplete
+    peer.sendJson({
+      serverContent: { inputTranscription: { text: 'Set a timer' } },
+    });
+    peer.sendJson({
+      serverContent: { outputTranscription: { text: 'Timer set for 5 minutes.', finished: false } },
+    });
+    peer.sendJson({
+      serverContent: { outputTranscription: { text: '', finished: true } },
+    });
+    peer.sendJson({
+      serverContent: { turnComplete: true },
+    });
+
+    // Case 3: Implicit user finalization on turnComplete without outputTranscription
+    peer.sendJson({
+      serverContent: { inputTranscription: { text: 'Never mind' } },
+    });
+    peer.sendJson({
+      serverContent: { turnComplete: true },
+    });
+
+    // Case 4: modelTurn.parts text without outputTranscription still finalizes on turnComplete
+    peer.sendJson({
+      serverContent: {
+        modelTurn: {
+          parts: [{ text: 'Fallback model turn text.' }],
+        },
+      },
+    });
+    peer.sendJson({
+      serverContent: { turnComplete: true },
+    });
+
+    await waitForCondition(
+      () =>
+        events.filter((e) => e.type === 'audio.transcript.output' && e.final).length >= 3 &&
+        events.filter((e) => e.type === 'audio.transcript.input' && e.final).length >= 3,
+      1_500,
+      'all Bidi final input and output transcript events',
+    );
+    await new Promise((r) => setTimeout(r, 40));
+
+    const inputFinals = events
+      .filter((e): e is Extract<ManagedDuplexAudioEvent, { type: 'audio.transcript.input' }> =>
+        e.type === 'audio.transcript.input' && e.final,
+      )
+      .map((e) => e.text);
+    assert.deepEqual(inputFinals, [
+      'Check the weather',
+      'Set a timer',
+      'Never mind',
+    ]);
+
+    const outputEvents = events.filter(
+      (e): e is Extract<ManagedDuplexAudioEvent, { type: 'audio.transcript.output' }> =>
+        e.type === 'audio.transcript.output',
+    );
+    const outputFinals = outputEvents.filter((e) => e.final);
+    assert.equal(
+      outputFinals.length,
+      3,
+      `Expected exactly 3 final output transcript events (no duplicate on turnComplete), got ${outputFinals.length}`,
+    );
+
+    const textByQuery = new Map<string, string>();
+    for (const ev of outputEvents) {
+      assert.ok(ev.queryId, 'Bidi output transcript event must have a queryId');
+      textByQuery.set(ev.queryId, (textByQuery.get(ev.queryId) ?? '') + ev.delta);
+    }
+    assert.deepEqual(
+      outputFinals.map((e) => textByQuery.get(e.queryId ?? '')),
+      [
+        'It is sunny today.',
+        'Timer set for 5 minutes.',
+        'Fallback model turn text.',
+      ],
+    );
+
+    await transport.detach();
+  });
 });
